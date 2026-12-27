@@ -142,8 +142,9 @@ pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, 
   holder's host then starts the group under its own recorded claim, after stopping a running
   child that holds that pair, and does nothing when its recorded pair is another one. The
   head passes `expect`, so every open permit settles `HeadDead` and no destination can use
-  it. A holder that does not answer gets no such order; recovery then goes to an eligible
-  host that has not refused. Laws `fleet_drain_to_a_host_without_the_app_ends`,
+  it. The controller's own host receives the order over its catalog's operator socket. A holder that does not answer gets no such order; recovery then goes to an eligible
+  host that has not refused. Laws `fleet_refused_move_returns_to_the_controllers_own_host`,
+  `fleet_drain_to_a_host_without_the_app_ends`,
   `fleet_refused_move_ends_after_controller_restart`,
   `fleet_target_restarted_twice_does_not_strand_the_move` and
   `holder_takes_its_place_back_under_its_own_continue`.
@@ -652,7 +653,10 @@ can request local founder placement, which also verifies its Catalog attestation
   slots it offers and a count of its durable commits in this incarnation. The report is
   volatile and bound to the link-pinned `(node, incarnation)`. A node is a destination only
   while it is `Serving`, healthy, connected, and its current incarnation's report is
-  younger than one healthy-observer window. The controller charges one slot of a node for
+  younger than one healthy-observer window. The controller's own host has no link to itself.
+  It is a destination for placement, moves, drains and recovery while it is `Serving` and its
+  catalog is enrolled; its slots and allowances come from that catalog, and its incarnation is
+  the catalog's. A move onto it is sent over the catalog's operator socket. The controller charges one slot of a node for
   each Place it holds and each open permit that targets it, and issues no permit to a node with no free slot (`TargetFull`).
   It keeps these charges per node in memory, with the node's held Places and its incoming
   permits: built from its committed rows when it starts, and moved from a Place's old row to
@@ -676,7 +680,7 @@ can request local founder placement, which also verifies its Catalog attestation
   with no destination stays on the draining node and the drain stays incomplete.
   A drain does not choose a host whose current incarnation has refused the Place. The refusal
   counts until the Place changes holder, that host restarts, or the operator drains the node
-  again. A Place keeps its last 8 refusals, each reason cut to 120 bytes.
+  again or ends its drain. A Place keeps its last 8 refusals, each reason cut to 120 bytes.
 - **New durable placement.** Intersect mandatory sites and approved targets with the
   existing admission, hard affinity, slot, dedicated core, network and Store requirements.
   A volatile observation can exclude an option but cannot grant a right. Keep explicit
@@ -849,8 +853,16 @@ can request local founder placement, which also verifies its Catalog attestation
   - Per Place, the refusals `(node, incarnation, reason)` and, when no move has started, why
     the controller could not start one.
   - The controller `(node, incarnation)` that answered.
+- **Ending a drain.** The operator can end a drain. The controller commits the member back
+  to `Serving`, so it is a destination again, and drops the drain's refusals and waits. A
+  permit already issued stays open and settles as any other; a Place without one stays on
+  the node. For an edge host the DNS withdrawal ends with the drain, including a withdrawal
+  whose drain was never accepted. Ending the drain of a node that is not draining succeeds
+  and changes nothing. A waiter on the ended drain stops with exit 1. Laws
+  `fleet_ended_drain_keeps_places_and_finishes_permitted_moves` and
+  `fleet_drain_withdraws_dns_first`.
 - **Operator requests.** The controller answers these requests (`live_control.operator`):
-  the record of every roster member; a drain of one node; the record for a drain
+  the record of every roster member; a drain of one node; the end of that drain; the record for a drain
   receipt; and revocation of an invited seat. A drain commits the roster's drain intent
   before it answers with the record and a receipt `(node, controller, controller incarnation)`. It says
   the drain is accepted, never that it is completed. The same drain again returns the same
@@ -962,9 +974,9 @@ can request local founder placement, which also verifies its Catalog attestation
   Place and signed order. For a move it stores the permit with the verdict before
   the move pump sends a signed order. Admission and delivery have distinct results.
   An eligible remote node must be serving, reachable, recently heard and have a free slot.
-  A new assignment may also use a serving local founder with a free slot.
-  The optional node list restricts eligibility. A move excludes the current holder and
-  the controller's local node before ranking, and follows the fenced head protocol.
+  The controller's own host must be serving and have a free slot.
+  The optional node list restricts eligibility. A move excludes the current holder
+  before ranking, and follows the fenced head protocol.
   Automatic selection follows FLT-4 "Destination choice".
 - **Minting a token.** `hirsel fleet invite --state DIR [--failure-domain LABEL] [--expires-at UNIX_MS]
   [--json]` prints a single-use token: it admits one binding, and presenting that
@@ -1046,7 +1058,9 @@ can request local founder placement, which also verifies its Catalog attestation
   record every 200 ms on a new connection and prints the record once it is completed. It
   exits 75 when the receipt is refused as stale, when the controller stops answering for
   5 seconds, or when DURATION passes first; the same command then rereads the drain.
-  A node the roster does not hold exits 1.
+  It exits 1 when the drain was ended first. A node the roster does not hold exits 1.
+  `hirsel fleet drain NODE --end --state DIR [--json]` ends the drain and exits 0, also on a
+  node that is not draining.
 - With `DIR/identity/dns.hdata` present, the controller publishes the configured public
   addresses of healthy, serving edge hosts. The file is a `host_v1.FleetDnsSteering`
   with `record_name`, `address_zone`, `provider` and `edges`. The provider uses the

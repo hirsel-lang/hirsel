@@ -218,6 +218,8 @@ type LocalDeliveryOutcome: send =
     | LocalDeliveryTaken
     | LocalDeliveryRefused(String)
     | LocalMoveTaken
+    | LocalMoveRefused(String)
+    | LocalMoveStale(u64)
     | LocalDeliveryRetry
 
 type LocalDeliveryResult: send {
@@ -260,7 +262,9 @@ fn local_delivery_worker_task(
             At(clock, std.clock.deadline_after_ms(now, HEAD_OP_MS)),
         ) {
             Some(NodeAnswer(node)) if node.enrolled == Some(target_node) => {
-                if node.incarnation > order.incarnation && !moving {
+                if node.incarnation != order.incarnation && moving {
+                    LocalMoveStale(node.incarnation)
+                } else if node.incarnation > order.incarnation {
                     LocalDeliveryResign(node.incarnation)
                 } else if node.incarnation != order.incarnation {
                     LocalDeliveryRetry
@@ -325,7 +329,7 @@ fn local_delivery_worker_task(
                                 ErrorAnswer(class, words),
                             ) if platform.operator.order_refusal_final(class) => {
                                 if moving {
-                                    LocalDeliveryRetry
+                                    LocalMoveRefused(move_refusal_words(target_node, class, words))
                                 } else {
                                     LocalDeliveryRefused(clone(words))
                                 }
@@ -1086,6 +1090,19 @@ pub fn move_refusal_words(node: u64, class: platform.operator.Class, words: Stri
     take why
 }
 
+fn undecided_order(c: Control, place: u64, generation: u64, incarnation: u64) -> Option[Delivery] {
+    let Some(Hot(h)) = map.get(c.places, place) else {
+        return None
+    }
+    let hd = view h.delivery?
+    if hd.row.outcome != None
+        || hd.row.order.generation != generation
+        || hd.row.order.incarnation != incarnation {
+        return None
+    }
+    Some(clone(hd.row))
+}
+
 pub fn delivery_pump(
     mut d: Deliveries,
     mut c: Control,
@@ -1102,31 +1119,45 @@ pub fn delivery_pump(
     }
     for take res in take completed {
         let LocalDeliveryResult(place, generation, incarnation, outcome: take outcome) = take res
-        let mut row = if let Some(Hot(h)) = map.get(c.places, place) {
-            match view h.delivery {
-                Some(hd) => clone(hd.row),
-                None => continue,
-            }
-        } else {
-            continue
-        }
-        if row.outcome != None
-            || row.order.generation != generation
-            || row.order.incarnation != incarnation {
-            continue
-        }
         match take outcome {
             LocalDeliveryResign(next_incarnation) => {
-                let _ = resign_order(mut d, mut c, mut db, row, next_incarnation)?
+                if let Some(row) = undecided_order(c, place, generation, incarnation) {
+                    let _ = resign_order(mut d, mut c, mut db, row, next_incarnation)?
+                }
             },
             LocalDeliveryTaken => {
-                row.outcome = Some(Taken)
-                save_delivery(mut c, d, mut db, place, take row)?
+                if let Some(mut row) = undecided_order(c, place, generation, incarnation) {
+                    row.outcome = Some(Taken)
+                    save_delivery(mut c, d, mut db, place, take row)?
+                }
             },
             LocalDeliveryRefused(take words) => {
-                if host_requested_place(c, db, place)? {
-                    row.outcome = Some(Refusal(take words))
-                    order_refused(mut d, mut c, mut db, place, take row)?
+                if let Some(mut row) = undecided_order(c, place, generation, incarnation) {
+                    if host_requested_place(c, db, place)? {
+                        row.outcome = Some(Refusal(take words))
+                        order_refused(mut d, mut c, mut db, place, take row)?
+                    }
+                }
+            },
+            LocalMoveRefused(take why) => {
+                if load_place(mut c, d, db, place)? {
+                    move_refused(
+                        mut c,
+                        mut db,
+                        hub,
+                        place,
+                        c.me,
+                        incarnation,
+                        generation,
+                        take why,
+                    )?
+                }
+            },
+            LocalMoveStale(running) => {
+                if let Some((known, _)) = c.founder {
+                    if known != running {
+                        c.founder = None
+                    }
                 }
             },
             LocalMoveTaken | LocalDeliveryRetry => (),
@@ -1348,7 +1379,7 @@ fn move_claims(
     for entry in row.kernel.outbox {
         if let IssueClaim(target, inc, generation, auth) = entry.cmd {
             if let Some(m) = host_links.member(hub, target) {
-                if m.incarnation == inc && m.status == Serving {
+                if host_incarnation(c, m) == Some(inc) && m.status == Serving {
                     list.push(mut out, (target, inc, generation, auth))
                 }
             }
@@ -1427,6 +1458,9 @@ pub fn move_pump(
         if let Some(mut hd) = entry.delivery {
             hd.moved_at = now
             for (target, inc, generation, auth) in claims {
+                if target == c.me && hd.local_inflight_generation == Some(generation) {
+                    continue
+                }
                 let order = Order(
                     group: clone(dep_group),
                     place,
@@ -1481,7 +1515,10 @@ pub fn move_pump(
             }
             if local_delivery_ready(mut d, c, net, clock) {
                 if let Some(w) = view d.local_delivery_worker {
-                    let _ = channel.try_send(w.jobs, take job)
+                    let generation = job.order.generation
+                    if let Ok(()) = channel.try_send(w.jobs, take job) {
+                        set_local_inflight(mut c, place, generation)
+                    }
                 }
             }
         }

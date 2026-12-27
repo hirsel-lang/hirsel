@@ -52,8 +52,12 @@ node: incarnation, `serving`, `draining` or `drained`, Places held, incoming per
 owed releases and, per reason, the Places that stayed awake past their idle deadline
 (`awake`, RUNNER-SPEC §14.4), as the node last reported them. `hirsel fleet drain NODE --state DIR [--wait[=DURATION]] [--json]` closes
 admission to NODE and prints `drain accepted` with the receipt. `--wait` returns once the
-record is completed, and exits 75 if the receipt went stale, the controller stopped
-answering or DURATION passed.
+record is completed, exits 75 if the receipt went stale, the controller stopped
+answering or DURATION passed, and exits 1 if the drain was ended first.
+`hirsel fleet drain NODE --end --state DIR [--json]` ends the drain: NODE admits Places
+again and its DNS withdrawal ends. Moves already permitted finish, and Places that have not
+moved stay on NODE. On a node that is not draining it exits 0 and changes nothing. `--end`
+refuses `--wait`.
 
 `hirsel fleet remove --place P --state DIR [--wait[=DURATION]] [--json]` requests
 [Place removal](fleet.md#removing-a-place). With `--json`, the command prints one

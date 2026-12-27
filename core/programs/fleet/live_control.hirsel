@@ -1297,10 +1297,10 @@ fn prepare_move(
     let Some(m) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
     }
-    if target == c.me || m.status != Serving {
+    if m.status != Serving {
         return Error(TargetNotServing)
     }
-    if host_links.health(hub, target) != Healthy || !host_links.connected(hub, target) {
+    if !reachable(hub, target) {
         return Error(TargetUnhealthy)
     }
     let Some(seen) = fresh_witness(c, hub, target) else {
@@ -1337,12 +1337,27 @@ fn prepare_move(
     )) {
         return Error(TargetFull)
     }
-    let attempt = authorize_move(c.policy, mut row, authority, target, m.incarnation)?
+    let attempt = authorize_move(c.policy, mut row, authority, target, seen2.incarnation)?
     Ok((take row, attempt))
 }
 
 fn fresh_witness(c: Control, hub: host_links.HostLinks, node: u64) -> Option[Witness] {
     let m = host_links.member(hub, node)?
+    if node == c.me {
+        let (incarnation, metadata_bytes) = c.founder?
+        let now = host_links.boot_now(hub)
+        return Some(Witness(
+            node,
+            incarnation,
+            metadata_bytes,
+            progress: 0,
+            heard_ns: now,
+            sample_age_ns: 0,
+            advanced_ns: now,
+            net: c.founder_net,
+            cores: c.founder_cores,
+        ))
+    }
     let seen = option.copied(map.get(c.witness, node))?
     let remaining = int.saturating_sub(WITNESS_NS, seen.sample_age_ns)
     if seen.incarnation != m.incarnation
@@ -1355,8 +1370,10 @@ fn fresh_witness(c: Control, hub: host_links.HostLinks, node: u64) -> Option[Wit
 fn reachable(hub: host_links.HostLinks, node: u64) -> bool {
     if let Some(m) = host_links.member(hub, node) {
         return m.status == Serving
-            && host_links.health(hub, node) == Healthy
-            && host_links.connected(hub, node)
+            && (
+                node == host_links.local_node(hub)
+                    || (host_links.health(hub, node) == Healthy && host_links.connected(hub, node))
+            )
     }
     false
 }
@@ -1431,8 +1448,9 @@ fn move_spent(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> bool {
             continue
         }
         if let Some(m) = host_links.member(hub, permit.target_node) {
-            if m.incarnation == permit.target_incarnation {
-                return false
+            match host_incarnation(c, m) {
+                Some(now) if now != permit.target_incarnation => (),
+                None | Some(..) => return false,
             }
         }
     }
@@ -1471,8 +1489,9 @@ pub fn move_refused(
     let mut kept: List[MoveRefusal] = list.new()
     for old in refusals_of(row) {
         if let Some(m) = host_links.member(hub, old.node) {
-            if placement_incarnation(c, m) == old.incarnation {
-                list.push(mut kept, clone(old))
+            match host_incarnation(c, m) {
+                Some(now) if now != old.incarnation => (),
+                None | Some(..) => list.push(mut kept, clone(old)),
             }
         }
     }
@@ -1502,7 +1521,7 @@ fn holder_order(
     let primary = row.kernel.open_permits[0]
     Some((
         source,
-        placement_incarnation(c, m),
+        host_incarnation(c, m)?,
         primary.generation,
         fleet_kernel.move_kernel.ClaimAuth(
             expect: Some(primary.expect),
@@ -1532,6 +1551,18 @@ fn forget_refusals(mut c: Control, mut db: store.Db, node: u64) -> Result[(), Mo
     Ok(())
 }
 
+fn forget_drain(mut c: Control, mut db: store.Db, node: u64) -> Result[(), MoveError] waits {
+    let _ = map.remove(mut c.drain_again, node)
+    for place in ordered_hot_places(c, 0) {
+        if let Some(row) = hot_row(c, place) {
+            if row.kernel.incumbent_node == node {
+                let _ = map.remove(mut c.drain_waits, place)
+            }
+        }
+    }
+    forget_refusals(mut c, mut db, node)
+}
+
 pub fn settled(c: Control, db: store.Db, place: u64) -> bool waits {
     match map.get(c.places, place) {
         Some(Hot(entry)) => {
@@ -1556,9 +1587,18 @@ pub fn settled(c: Control, db: store.Db, place: u64) -> bool waits {
     row.head_store != None && list.len(row.kernel.open_permits) == 0
 }
 
-fn transfer(c: Control, permit: fleet_kernel.move_kernel.PermitRow) -> Transfer noalloc {
+fn transfer(
+    c: Control,
+    hub: host_links.HostLinks,
+    permit: fleet_kernel.move_kernel.PermitRow,
+) -> Transfer {
+    let latest = if permit.target_node == c.me {
+        fresh_witness(c, hub, c.me)
+    } else {
+        option.copied(map.get(c.witness, permit.target_node))
+    }
     let mut witness: Option[Witness] = None
-    if let Some(seen) = option.copied(map.get(c.witness, permit.target_node)) {
+    if let Some(seen) = latest {
         if seen.incarnation == permit.target_incarnation {
             witness = Some(seen)
         }
@@ -1623,7 +1663,7 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
                     mut places,
                     PlaceDrain(
                         place,
-                        disposition: MovingOut(transfer(c, r.kernel.open_permits[0])),
+                        disposition: MovingOut(transfer(c, hub, r.kernel.open_permits[0])),
                         refusals: refusals_of(r),
                         waiting: None,
                     ),
@@ -1634,7 +1674,7 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
         let mut arriving: Option[Transfer] = None
         for permit in r.kernel.open_permits {
             if permit.target_node == node {
-                arriving = Some(transfer(c, permit))
+                arriving = Some(transfer(c, hub, permit))
             }
         }
         if let Some(t) = arriving {
@@ -1742,6 +1782,7 @@ pub type DrainReceipt: codec + key + send {
 pub type OperatorAsk: codec + send =
     FleetStatus
     | DrainNode(u64)
+    | EndDrain(u64)
     | DrainRecord(DrainReceipt)
     | PlaceCommand(platform.operator.Placement)
     | DeployRecord(u64)
@@ -1774,6 +1815,8 @@ pub type OperatorAnswer: codec + send =
     )
     | DrainAccepted(DrainReceipt, DrainStatus)
     | DrainRecorded(DrainStatus)
+    | DrainEnded(DrainReceipt, DrainStatus)
+    | DrainEndNotRecorded(u64)
     | StaleController(u64, u64)
     | UnknownNode(u64)
     | NotDrainable(u64)
@@ -1991,7 +2034,7 @@ pub fn operator(
             match host_links.configure(mut hub, mut db, cell, SetDrain(node, true)) {
                 Ok(_) => {
                     if let Some(mut configured) = c.dns {
-                        steering.after_drain(mut configured, mut db, node)
+                        let _ = steering.after_drain(mut configured, mut db, node)
                     }
                     map.insert(mut c.drain_again, node, true)
                     c.scheduler.drain.again = true
@@ -2016,6 +2059,47 @@ pub fn operator(
                         | fleet_kernel.roster.WrongIdentity
                         | fleet_kernel.roster.Storage,
                 ) => NotDrainable(node),
+            }
+        },
+        EndDrain(node) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            let Some(member) = host_links.member(hub, node) else {
+                return UnknownNode(node)
+            }
+            if member.status != Serving && member.status != Draining {
+                return NotDrainable(node)
+            }
+            match host_links.configure(mut hub, mut db, cell, SetDrain(node, false)) {
+                Ok(_) => (),
+                Error(Unknown) => return UnknownNode(node),
+                Error(NotPinned) => return NotController,
+                Error(
+                    fleet_kernel.roster.Full
+                        | fleet_kernel.roster.Conflict
+                        | fleet_kernel.roster.Removed
+                        | fleet_kernel.roster.Stale
+                        | fleet_kernel.roster.WrongIdentity
+                        | fleet_kernel.roster.Storage,
+                ) => return DrainEndNotRecorded(node),
+            }
+            if let Some(mut configured) = c.dns {
+                if !steering.after_drain(mut configured, mut db, node) {
+                    return DrainEndNotRecorded(node)
+                }
+            }
+            if let Error(_) = forget_drain(mut c, mut db, node) {
+                return DrainEndNotRecorded(node)
+            }
+            match drain_status(c, hub, node) {
+                Some(
+                    take status,
+                ) => DrainEnded(
+                    DrainReceipt(node, controller: me, controller_incarnation: incarnation),
+                    take status,
+                ),
+                None => UnknownNode(node),
             }
         },
         WithdrawInvite(key) => {
@@ -2199,12 +2283,15 @@ pub fn control_pump_at(
                 let Some(m) = host_links.member(hub, target) else {
                     continue
                 }
+                let Some(incarnation) = host_incarnation(c, m) else {
+                    continue
+                }
                 match fleet_kernel.move_kernel.request_permit(
                     c.policy,
                     mut row.kernel,
                     RecoverPrimary,
                     target,
-                    m.incarnation,
+                    incarnation,
                     primary.generation,
                 ) {
                     Authorized(_) => save(mut c, mut db, place, clone(row), None)?,

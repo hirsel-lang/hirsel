@@ -317,12 +317,20 @@ fn seed_place(
         first_renew_ns: 50000000,
         wait_unit: Nanoseconds,
     )
-    let pair = if node == 1 {
+    let pair = if node == cl.controller + 1 {
         result.unwrap(live.worker_genesis(mut cl.w1, clock, random, place, cfg, 0u64, 999u64))
     } else {
         result.unwrap(live.worker_genesis(mut cl.w2, clock, random, place, cfg, 0u64, 999u64))
     }
-    result.unwrap(live.assign(mut cl.control, mut cl.deliveries, mut cl.db, place, node, 5 + node))
+    result
+        .unwrap(live.assign(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        place,
+        node,
+        5 + node - cl.controller,
+    ))
     if pair.epoch != 1 || routed(cl, place) != (node, 1) {
         fail("fixture: the controller did not bind the Place to its genesis head")
     }
@@ -365,7 +373,7 @@ fn seed_group_on(
         first_renew_ns: 50000000,
         wait_unit: Nanoseconds,
     )
-    let pair = if node == 1 {
+    let pair = if node == cl.controller + 1 {
         result.unwrap(live.worker_genesis(mut cl.w1, clock, random, place, cfg, 0u64, 999u64))
     } else {
         result.unwrap(live.worker_genesis(mut cl.w2, clock, random, place, cfg, 0u64, 999u64))
@@ -378,7 +386,7 @@ fn seed_group_on(
         cl.root.hub,
         placement(int.narrow(place), place, Some(node), group, false),
     )
-        != Ok((node, 5 + node))
+        != Ok((node, 5 + node - cl.controller))
         || pair.epoch != 1
         || routed(cl, place) != (node, 1) {
         fail("fixture: the controller did not deploy the Place onto its genesis head")
@@ -2605,6 +2613,395 @@ fn fleet_cold_registration_is_host_scoped(
     }
     if drain_of(cl, 1u64).held != held {
         fail("registering a cold child consumed a slot")
+    }
+    move_done(take cl)
+}
+
+/// Apart from every link incarnation, so an order that names the wrong one is never taken.
+const OWN_CATALOG: u64 = 9
+
+/// The controller's own host: its Catalog on the operator socket, and the Places it serves.
+type OwnHost {
+    worker: live.Worker,
+    restarts: Sender[u64],
+    starts: Receiver[(u64, Bytes)],
+    catalog: Task[()],
+    _wake: Receiver[()]
+}
+
+/// The controller's own host is node 1 here: a Catalog refuses to be node 0.
+fn own_cluster(network: Net, clock: Clock, random: Random, tasks: Tasks) -> MoveCluster waits {
+    let db = law_memory(clock, random)
+    move_cluster_under(network, clock, random, tasks, 1, PLACES, take db, None)
+}
+
+fn own_host(mut cl: MoveCluster, group: String) -> OwnHost waits {
+    start_cluster_controller(mut cl)
+    result.unwrap(live.places_open(mut cl.control, cl.deliveries, cl.db))
+    cl.control.bucket = live.test_coordinates()
+    let (restarts, take starting): (Sender[u64], Receiver[u64]) = channel.new(2u64)
+    result.unwrap(channel.send(restarts, OWN_CATALOG))
+    let (
+        take launched,
+        take starts,
+    ): (Sender[(u64, Bytes)], Receiver[(u64, Bytes)]) = channel.new(64u64)
+    let catalog = task.spawn(
+        cl.tasks,
+        bytes 134217728u64,
+        result.unwrap(host.listen_unix(cl.network, "fleet", "operator.sock", 8u16)),
+        cl.clock,
+        cl.random,
+        cl.controller,
+        clone(group),
+        take starting,
+        take launched,
+        serve_founder_platform,
+    )
+    let (wake, take woken): (Sender[()], Receiver[()]) = channel.new(1u64)
+    live.control_wake(mut cl.control, take wake)
+    let worker = live.open_worker(
+        cl.controller,
+        PLACES * 4096,
+        cl.tasks,
+        fleet_bucket(cl.network, cl.port, cl.key),
+        20000000,
+    )
+    let mut own = OwnHost(
+        worker: take worker,
+        restarts: take restarts,
+        starts: take starts,
+        catalog: take catalog,
+        _wake: take woken,
+    )
+    cl.deliveries.local_catalog_net = Some(cl.network)
+    if let Error(
+        why,
+    ) = live.test_founder_enroll(mut cl.control, cl.deliveries, mut cl.db, cl.root.hub) {
+        fail("fixture: the own Catalog did not enroll: \(live.move_error_kind(why))")
+    }
+    let start = host.mono_ns(cl.clock)
+    while !map.contains(cl.control.witness, cl.controller + 1)
+        || !map.contains(cl.control.witness, cl.controller + 2) {
+        own_step(mut cl, mut own, true)
+        check_time(cl.clock, start, "workers did not report to the new controller")
+    }
+    own
+}
+
+/// One turn of the cluster and of the controller's own host, which holds back its launches
+/// while `launching` is false.
+fn own_step(mut cl: MoveCluster, mut own: OwnHost, launching: bool) waits {
+    move_step(mut cl, cl.clock, cl.random)
+    result
+        .unwrap(live.place_pump(
+        mut cl.deliveries,
+        mut cl.control,
+        mut cl.db,
+        cl.root.hub,
+        cl.clock,
+    ))
+    if launching {
+        while let Ok((place, take claim)) = channel.try_receive(own.starts) {
+            let _ = result
+                .unwrap(live.worker_launch(
+                mut own.worker,
+                mut cl.root.hub,
+                cl.clock,
+                cl.random,
+                place,
+                claim,
+            ))
+        }
+    }
+    result.unwrap(live.worker_poll(mut own.worker, mut cl.root.hub, cl.clock))
+}
+
+fn own_done(take cl: MoveCluster, take own: OwnHost) -> Result[(), ()] waits {
+    let OwnHost(catalog: take catalog, ..) = take own
+    let _ = task.cancel_join(take catalog)
+    move_done(take cl)
+}
+
+fn start_drain(mut cl: MoveCluster, node: u64) waits {
+    let DrainAccepted(_, _) = operator_ask(mut cl, DrainNode(node)) else {
+        fail("the drain of node \(node) was not accepted")
+    }
+}
+
+fn end_drain(mut cl: MoveCluster, node: u64) waits {
+    let DrainEnded(_, status) = operator_ask(mut cl, EndDrain(node)) else {
+        fail("the drain of node \(node) did not end")
+    }
+    assert(!status.accepted && !status.completed && !status.blocked)
+    for place in status.places {
+        assert(place.waiting == None && list.len(place.refusals) == 0)
+    }
+}
+
+fn own_wait(mut cl: MoveCluster, mut own: OwnHost, place: u64, at: (u64, u64), why: String) waits {
+    let start = host.mono_ns(cl.clock)
+    while routed(cl, place) != at || !live.settled(cl.control, cl.db, place) {
+        own_step(mut cl, mut own, true)
+        check_time(cl.clock, start, why)
+    }
+}
+
+fn own_rest(mut cl: MoveCluster, mut own: OwnHost) waits {
+    let start = host.mono_ns(cl.clock)
+    while host.mono_ns(cl.clock) - start < 300000000u64 {
+        own_step(mut cl, mut own, true)
+    }
+}
+
+@test
+fn fleet_drain_moves_a_place_onto_the_controllers_own_host_and_back(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    start_drain(mut cl, 1)
+    start_drain(mut cl, 3)
+    start_drain(mut cl, 2)
+    own_rest(mut cl, mut own)
+    if routed(cl, 1) != (2, 1) || drain_of(cl, 1).incoming_permits != 0 {
+        fail("a draining host was chosen")
+    }
+    assert(drain_of(cl, 2).places[0].waiting != None)
+    end_drain(mut cl, 1)
+    end_drain(mut cl, 1)
+    own_wait(mut cl, mut own, 1, (1, 2), "the drain did not use the controller's own host")
+    if !drain_of(cl, 2).completed || live.holding(own.worker, 1) == None {
+        fail("the controller's own host does not serve the Place")
+    }
+    end_drain(mut cl, 2)
+    start_drain(mut cl, 1)
+    own_wait(mut cl, mut own, 1, (2, 3), "the host of an ended drain took no Place again")
+    if !drain_of(cl, 1).completed {
+        fail("the drain of the controller's own host did not complete")
+    }
+    check_acked(mut cl, clock, random, 1, acked)
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_refused_move_returns_to_the_controllers_own_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    cl.host2 = Some(fleet_host(clock, random, 3, 7, "other"))
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    own_wait(mut cl, mut own, 1, (1, 2), "fixture: the Place did not reach the own host")
+    start_drain(mut cl, 2)
+    start_drain(mut cl, 1)
+    own_wait(mut cl, mut own, 1, (1, 3), "the controller's own host did not take its Place back")
+    let status = drain_of(cl, 1)
+    if !status.blocked
+        || status.held != 1
+        || status.places[0].refusals
+            != [live.MoveRefusal(node: 3, incarnation: 7, why: "host 3 has no release of this App")]
+        || live.holding(own.worker, 1) == None {
+        fail("the own host does not serve the Place that the other host refused")
+    }
+    end_drain(mut cl, 2)
+    own_wait(mut cl, mut own, 1, (2, 4), "the taken-back Place could not move again")
+    check_acked(mut cl, clock, random, 1, acked)
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_move_that_the_controllers_own_catalog_refuses_ends(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "other")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    start_drain(mut cl, 3)
+    start_drain(mut cl, 2)
+    own_wait(mut cl, mut own, 1, (2, 2), "a move that the own Catalog refused did not end")
+    let status = drain_of(cl, 2)
+    if !status.blocked
+        || status.places[0].refusals
+            != [
+                live.MoveRefusal(
+                    node: 1,
+                    incarnation: OWN_CATALOG,
+                    why: "host 1 has no release of this App",
+                ),
+            ] {
+        fail("the drain does not name the own Catalog's refusal")
+    }
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_lost_target_moves_the_place_to_the_controllers_own_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 3)
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    cl.deaf1 = true
+    let _ = result.unwrap(ask_move(mut cl, 1, 2))
+    start_drain(mut cl, 3)
+    result.unwrap(host_links.shutdown(mut cl.b.hub, mut cl.b.socket, clock))
+    cl.offline1 = true
+    own_wait(mut cl, mut own, 1, (1, 2), "the own host did not replace the lost target")
+    end_drain(mut cl, 3)
+    start_drain(mut cl, 1)
+    own_wait(mut cl, mut own, 1, (3, 3), "the replaced Place could not move again")
+    check_acked(mut cl, clock, random, 1, acked)
+    own_done(take cl, take own)
+}
+
+/// The controller process, its Catalog, or both start again while a move onto their host is open.
+fn restarted_own_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    controller: bool,
+    catalog: bool,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    let asked = host.mono_ns(clock)
+    while host.mono_ns(clock) - asked < 200000000u64 {
+        own_step(mut cl, mut own, false)
+    }
+    if catalog {
+        live.founder_watch_start(mut cl.deliveries)
+        own_step(mut cl, mut own, false)
+        result.unwrap(channel.send(own.restarts, OWN_CATALOG + 2))
+        while let Ok(_) = channel.try_receive(own.starts) {}
+    }
+    if controller {
+        restart_control(mut cl)
+        cl.control.founder = None
+        cl.deliveries.local_catalog_net = None
+        for _ in 0u64 .. 20u64 {
+            own_step(mut cl, mut own, false)
+        }
+        if drain_of(cl, 1).incoming_permits != 1 || drain_of(cl, 3).incoming_permits != 0 {
+            fail("a controller that has not reached its Catalog gave the move to another host")
+        }
+        cl.deliveries.local_catalog_net = Some(network)
+    }
+    own_wait(mut cl, mut own, 1, (1, 2), "the move onto the own host did not survive the restart")
+    start_drain(mut cl, 3)
+    start_drain(mut cl, 1)
+    own_wait(mut cl, mut own, 1, (2, 3), "the Place could not leave the own host")
+    check_acked(mut cl, clock, random, 1, acked)
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_move_onto_the_controllers_own_host_survives_the_controller(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    restarted_own_host(network, clock, random, tasks, true, false)
+}
+
+@test
+fn fleet_move_onto_the_controllers_own_host_follows_its_new_catalog(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    restarted_own_host(network, clock, random, tasks, false, true)
+}
+
+@test
+fn fleet_controller_restarted_during_its_own_drain_takes_a_refused_place_back(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    cl.host2 = Some(fleet_host(clock, random, 3, 7, "other"))
+    cl.lose_refusals = true
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    own_wait(mut cl, mut own, 1, (1, 2), "fixture: the Place did not reach the own host")
+    start_drain(mut cl, 2)
+    start_drain(mut cl, 1)
+    let start = host.mono_ns(clock)
+    while drain_of(cl, 3).incoming_permits != 1 {
+        own_step(mut cl, mut own, true)
+        check_time(clock, start, "the drain asked no host")
+    }
+    restart_control(mut cl)
+    cl.control.founder = None
+    cl.lose_refusals = false
+    own_wait(mut cl, mut own, 1, (1, 3), "a draining own host did not take its Place back")
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_ended_drain_keeps_places_and_finishes_permitted_moves(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 1)
+    let _ = seed_place(mut cl, clock, random, 1, 1)
+    let _ = seed_place(mut cl, clock, random, 2, 1)
+    start_drain(mut cl, 1)
+    let start = host.mono_ns(clock)
+    while drain_of(cl, 2).incoming_permits != 1 {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the drain asked no host")
+    }
+    end_drain(mut cl, 1)
+    let (moved, kept) = if drain_of(cl, 1).places[0].disposition == OnNode {
+        (2u64, 1u64)
+    } else {
+        (1u64, 2u64)
+    }
+    while routed(cl, moved) != (2, 2) || !live.settled(cl.control, cl.db, moved) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "a permitted move did not finish after the drain ended")
+    }
+    if routed(cl, kept) != (1, 1) || drain_of(cl, 1).held != 1 || drain_of(cl, 1).accepted {
+        fail("the ended drain moved a Place that had no permit")
+    }
+    let UnknownNode(9) = operator_ask(mut cl, EndDrain(9)) else {
+        fail("a node the roster does not have ended a drain")
     }
     move_done(take cl)
 }
