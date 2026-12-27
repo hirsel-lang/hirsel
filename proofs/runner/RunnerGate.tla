@@ -8,15 +8,16 @@
  * is the number n, so two executions of one position never agree by chance.
  * The journal is the record sequence: no group boundary is stored.
  *
- * Seal rule (completion-clocked): the head hands the unsealed records to the
- * writer when no write is in flight. A write in flight is the only thing
- * that delays a seal, so the next group seals at write completion. There is
- * no count and no timer. The byte cap can hand a proper prefix of the open
- * group to an idle writer (Cap), and the head can close its group of outcome
- * rows while a write is in flight (Close: an event boundary, an empty inbox).
- * Write depth is one. The writer is idle again once the device holds
- * its write (WriteDone, the buffer back); its acknowledgement reaches the head
- * later (Ack), so the next group can be handed before the head has taken it.
+ * Seal rule (completion-clocked): with no write in flight, the head hands its
+ * unsealed records to the writer immediately. While the first write is in
+ * flight, a second group waits for 32 frames or 32 KiB of staged bytes before
+ * it is handed over, unless an already-sealed group is waiting. The byte cap
+ * can hand a proper prefix of the open group to an idle writer (Cap), and the
+ * head can close its group of outcome rows while a write is in flight (Close:
+ * an event boundary, an empty inbox). Write depth is one. The writer is idle
+ * again once the device holds its write (WriteDone, the buffer back); its
+ * acknowledgement reaches the head later (Ack), so the next group can be
+ * handed before the head has taken it.
  *
  * G1: a row leaves the process only after the cumulative acknowledgement
  * covers the commit it depends on, and rows leave in commit order.

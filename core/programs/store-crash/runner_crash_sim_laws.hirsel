@@ -344,6 +344,12 @@ fn run_ending(
                 }
                 seen.floor = version
             }
+        } else if string.starts_with(line, "FLOOR ") {
+            let version = digits(string.slice(line, 6u64, string.byte_len(line)))?
+            if version < seen.floor {
+                bad = "runner_crash: reopened durable floor regressed"
+            }
+            seen.floor = version
         } else if line == "ARM" {
             armed = true
         } else if line == "DONE" {
@@ -958,4 +964,96 @@ fn runner_deadline(
     let third = crash_sim(tasks, seed_grant)
     let third_rig = rig(third.clock, third.random, tasks, third.net, trace_sink)
     deadline_twice(third_rig, take image, BeforeReply)
+}
+
+// A recovery open is itself a durable operation when the first crash leaves a
+// torn journal tail. Cut that recovery before its first write/barrier, power
+// cut the resulting image, and require the following reopen to retain the same
+// acknowledged prefix and execute every ordered effect exactly once.
+@test
+fn runner_order_double_crash_during_recovery(
+    tasks: Tasks,
+    seed_grant: Env,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let sim = crash_sim(tasks, seed_grant)
+    let rig = rig(sim.clock, sim.random, tasks, sim.net, trace_sink)
+    let (base, start) = initialized(rig, "runner-order")?
+
+    let mut first: Option[std.sim.fs.Fs] = None
+    let mut acknowledged_floor = 0u64
+    for k in 0u64 .. 32u64 {
+        let mut seen = clone(start)
+        let ran = run_phase(
+            rig,
+            clone(base),
+            std.sim.world.plan(9001u64 + k),
+            "write",
+            "runner-order",
+            mut seen,
+            Some(k),
+        )?
+        if ran.cut && seen.floor > start.floor {
+            let mut image = clone(ran.image)
+            let mut plan = std.sim.world.plan(9101u64 + k)
+            std.sim.fs.crash(mut image, mut plan)
+            acknowledged_floor = seen.floor
+            first = Some(take image)
+            break
+        }
+    }
+    let Some(take first_image) = take first else {
+        return Error("runner-order double crash: no cut after an acknowledged ordered call")
+    }
+
+    // Confirm this image really requires recovery writes. This prevents the
+    // law from silently degrading into a second ordinary reopen test.
+    let mut probe_seen = clone(start)
+    let probe = run_phase(
+        rig,
+        clone(first_image),
+        std.sim.world.plan(9201u64),
+        "read",
+        "runner-order",
+        mut probe_seen,
+        None,
+    )?
+    if probe.counts.writes == 0u64 && probe.counts.barriers == 0u64 {
+        return Error("runner-order double crash: recovery performed no durable operation")
+    }
+
+    let mut recovering_seen = clone(start)
+    let recovering = run_phase(
+        rig,
+        clone(first_image),
+        std.sim.world.plan(9301u64),
+        "read",
+        "runner-order",
+        mut recovering_seen,
+        Some(0u64),
+    )?
+    if !recovering.cut {
+        return Error("runner-order double crash: recovery cut did not fire")
+    }
+    let mut second_image = clone(recovering.image)
+    let mut second_plan = std.sim.world.plan(9401u64)
+    std.sim.fs.crash(mut second_image, mut second_plan)
+
+    let mut final_seen = clone(start)
+    let final = run_phase(
+        rig,
+        take second_image,
+        std.sim.world.plan(9501u64),
+        "read",
+        "runner-order",
+        mut final_seen,
+        None,
+    )?
+    if final_seen.floor < acknowledged_floor {
+        return Error("runner-order double crash: acknowledged durable prefix regressed")
+    }
+    if final.cut {
+        return Error("runner-order double crash: final recovery unexpectedly cut")
+    }
+    Ok(())
 }
