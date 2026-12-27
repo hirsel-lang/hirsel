@@ -35,6 +35,7 @@ pub type Profile {
     release: bool,
     scope: List[String],
     sites: Map[String, Site],
+    referenced: Map[String, bool],
     tests: Map[String, Test],
     // Passed and failed runs that reached each site.
     counts: Map[String, (u64, u64)],
@@ -53,7 +54,6 @@ pub type Target {
 // The runs one profile may select. Reading a selection visits each of its seeds.
 const RUN_LIMIT: u64 = 16777216
 
-// Format 3 had the arms of `?` on an `Option` the other way round.
 const FORMAT: u64 = 5
 
 pub fn empty(target: String, release: bool, by_run: bool) -> Profile {
@@ -62,6 +62,7 @@ pub fn empty(target: String, release: bool, by_run: bool) -> Profile {
         release,
         scope: [],
         sites: map.new(),
+        referenced: map.new(),
         tests: map.new(),
         counts: map.new(),
         unobserved: 0,
@@ -400,6 +401,53 @@ fn rows_json(index: Map[String, u64], held: List[Run]) -> String {
     array(out)
 }
 
+type FileCounts: plain {
+    entered: u64,
+    functions: u64,
+    taken: u64,
+    arms: u64,
+}
+
+fn file_key(scope: List[String], s: Site) -> String {
+    if list.len(scope) > 1 {
+        for package in scope {
+            if string.starts_with(s.definition, "\(package)/") {
+                return "\(package)/\(s.file)"
+            }
+        }
+    }
+    clone(s.file)
+}
+
+fn reached_by(p: Profile) -> Map[String, List[String]] {
+    let mut seeds: Map[(String, String), Test] = map.new()
+    if let Some(rows) = view p.rows {
+        for run in rows {
+            for key in run.hits {
+                let pair = (clone(run.name), clone(key))
+                let mut held = option.unwrap_or(map.remove(mut seeds, pair), blank_test())
+                result.unwrap(add_selected(mut held, run.name, run.seed))
+                map.insert(mut seeds, take pair, take held)
+            }
+        }
+    }
+    let mut by: Map[String, List[String]] = map.new()
+    for name in sorted(p.tests) {
+        let test = option.unwrap(map.get(p.tests, name))
+        for (key, _) in test.hits {
+            let ranges = if let Some(held) = map.get(seeds, (clone(name), clone(key))) {
+                ",\"seeds\":\(seeds_json(held))"
+            } else {
+                ""
+            }
+            let mut rows = option.unwrap_or(map.remove(mut by, key), [])
+            list.push(mut rows, "{\"definition\":\(q(name)),\"build\":0\(ranges)}")
+            map.insert(mut by, clone(key), take rows)
+        }
+    }
+    take by
+}
+
 // `targets` narrows the uncovered list and marks its rows. Totals never change.
 pub fn report(
     p: Profile,
@@ -414,6 +462,13 @@ pub fn report(
     let mut tests: List[String] = []
     let mut uncovered: List[String] = []
     let mut lines = ""
+    let mut files: Map[String, FileCounts] = map.new()
+    let mut unreferenced: List[String] = []
+    let mut by = if json {
+        reached_by(p)
+    } else {
+        map.new()
+    }
     let mut entered = 0u64
     let mut taken = 0u64
     for i in 0u64 .. list.len(keys) {
@@ -423,22 +478,42 @@ pub fn report(
         let (passed, failed) = map.get_or(p.counts, key, (0u64, 0u64))
         let entry = s.arm == ""
         let place = "\"definition\":\(q(s.definition)),\"file\":\(q(s.file)),\"line\":\(s.line),\"col\":\(s.col),\"end_line\":\(s.end_line),\"end_col\":\(s.end_col)"
+        let file = file_key(p.scope, s)
+        let mut counts = map.get_or(
+            files,
+            file,
+            FileCounts(entered: 0, functions: 0, taken: 0, arms: 0),
+        )
         let kind = if entry {
+            counts.functions += 1
+            let referenced = map.contains(p.referenced, s.definition) || passed + failed != 0
+            if !referenced {
+                list.push(mut unreferenced, "{\(place)}")
+            }
             list.push(
-                mut functions, "{\(place),\"src\":\(q(s.src)),\"entered_runs\":\(passed + failed)}",
+                mut functions, "{\(place),\"src\":\(q(s.src)),\"referenced\":\(referenced),\"entered_runs\":\(passed + failed)}",
             )
             if passed + failed != 0 {
+                counts.entered += 1
                 entered += 1
             }
             "\"kind\":\"entry\""
         } else {
+            counts.arms += 1
             if passed + failed != 0 {
+                counts.taken += 1
                 taken += 1
             }
             "\"kind\":\"arm\",\"arm\":\(q(s.arm)),\"function\":\(q(s.definition))"
         }
         let site = "\"site\":\(q(key)),\(kind),\(place)"
-        list.push(mut sites, "{\(site),\"passed_runs\":\(passed),\"failed_runs\":\(failed)}")
+        map.insert(mut files, take file, counts)
+        if json {
+            let names = option.unwrap_or(map.remove(mut by, key), [])
+            list.push(
+                mut sites, "{\(site),\"passed_runs\":\(passed),\"failed_runs\":\(failed),\"reached_by\":\(array(names))}",
+            )
+        }
         let shown = match view targets {
             Some(ranges) => targeted(ranges, s),
             None => true,
@@ -472,8 +547,21 @@ pub fn report(
     }
     let nf = list.len(functions)
     let na = list.len(keys) - nf
-    let alone = only(p)
+    let mut file_rows: List[String] = []
+    for path in sorted(files) {
+        let f = option.unwrap(map.get(files, path))
+        if json {
+            list.push(
+                mut file_rows, "{\"file\":\(q(path)),\"functions\":\(totals(f.entered, f.functions)),\"arms\":\(totals(f.taken, f.arms))}",
+            )
+        } else {
+            string.push(
+                mut lines, "  \(path)  functions \(f.entered)/\(f.functions), arms \(f.taken)/\(f.arms)\n",
+            )
+        }
+    }
     if !json {
+        let alone = only(p)
         for name in sorted(p.tests) {
             let test = option.unwrap(map.get(p.tests, name))
             let mut nf = 0u64
@@ -511,7 +599,7 @@ pub fn report(
     let build = "{\"engine\":\"direct\",\"optimize\":\(p.release),\"target\":\(q(p.target))}"
     let run_info = "\"selection\":{\"tests\":\(list.len(tests)),\"runs\":\(selected),\"digest\":\(q(id))},\"runs\":\(runs),\"failed_runs\":\(failures),\"unobserved_runs\":\(p.unobserved)"
     let total = "{\"functions\":\(totals(entered, nf)),\"arms\":\(totals(taken, na))}"
-    "{\"hirsel_coverage\":\(FORMAT),\"builds\":[\(build)],\"scope\":\(strings(p.scope)),\(run_info),\"totals\":\(total),\"functions\":\(array(functions)),\"sites\":\(array(sites)),\"tests\":\(array(tests))\(by_run),\"uncovered\":\(array(uncovered))\(extra)}"
+    "{\"hirsel_coverage\":\(FORMAT),\"builds\":[\(build)],\"scope\":\(strings(p.scope)),\(run_info),\"totals\":\(total),\"files\":\(array(file_rows)),\"unreferenced\":\(array(unreferenced)),\"functions\":\(array(functions)),\"sites\":\(array(sites)),\"tests\":\(array(tests))\(by_run),\"uncovered\":\(array(uncovered))\(extra)}"
 }
 
 pub fn difference(base: Profile, current: Profile, json: bool) -> String {
@@ -738,6 +826,10 @@ fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
         if map.contains(sources, name) {
             return Error("duplicate function")
         }
+        let referenced = std.json.bool_field(row, "referenced") ?=> |_| clone(bad)
+        if referenced {
+            map.insert(mut profile.referenced, clone(name), true)
+        }
         map.insert(mut sources, take name, take src)
     }
     let sites = std.json.array_field(doc, "sites") ?=> |_| clone(bad)
@@ -852,6 +944,9 @@ pub fn merge(mut left: Profile, right: Profile) -> Result[(), String] {
     }
     for (_, site) in right.sites {
         add_site(mut left, site)?
+    }
+    for (name, _) in right.referenced {
+        map.insert(mut left.referenced, clone(name), true)
     }
     for (name, from) in right.tests {
         let mut into = option.unwrap_or(map.remove(mut left.tests, name), blank_test())

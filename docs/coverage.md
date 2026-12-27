@@ -44,6 +44,7 @@ coverage: functions 2/3, arms 1/4
   grades.hirsel:9:4 local/app@1/grades/spare#e never entered
   grades.hirsel:10:8 local/app@1/grades/spare@30-36.0:no function not entered
   grades.hirsel:10:8 local/app@1/grades/spare@30-36.0:yes function not entered
+  grades.hirsel  functions 2/3, arms 1/4
   local/app@1/grades/high  coverage 2 fn, 1 arms, 3 only
 ```
 
@@ -130,6 +131,8 @@ A function's key is `PATH#e`. An arm's key is `PATH@START-END.N:yes` or `:no`. `
 are the byte offsets of the decision from the function's name, so an edit elsewhere in the file
 doesn't change the key. `N` is 0 for an ordinary decision, 1 for the second decision of an inclusive
 range, and 1 and 2 for the left and right operands of a short-circuit expression.
+
+**File totals** count functions and arms in each file. With multiple packages the file name includes the package path.
 
 **Test totals** come last, over all runs of each test. `3 only` is the number of sites that no other
 test in the report reached. It includes the test function itself.
@@ -219,8 +222,10 @@ A profile is one JSON document. `--coverage-out` and `hirsel coverage merge -o` 
 | `selection` | the number of tests and runs, and a digest of their names and seeds |
 | `runs`, `failed_runs`, `unobserved_runs` | how many runs were counted, how many of those failed, and how many were lost |
 | `totals` | `reached` and `total` for `functions` and `arms` |
-| `functions` | each function's position, `src` (a digest of its source) and `entered_runs` |
-| `sites` | each site's key, position, `passed_runs` and `failed_runs` |
+| `files` | each file with its own function and arm totals |
+| `functions` | each function's position, `src` (a digest of its source), `referenced` and `entered_runs` |
+| `unreferenced` | functions outside the selected tests' call graph, with their positions |
+| `sites` | each site's key, position, `passed_runs`, `failed_runs` and `reached_by` (test definitions and builds, with the exact seeds when run rows are kept) |
 | `uncovered` | the unreached sites with their `state`, and `"target": true` when a targets file selected them |
 | `tests` | each test's seeds, as inclusive ranges with `null` for a run without a seed, its run counts and `reached` |
 | `run_rows` | with `--coverage-runs`, each run's test, seed, verdict and `reached` |
