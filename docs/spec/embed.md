@@ -299,9 +299,8 @@ the reason it cannot be contained, and no other Hirsel outcome may end the host:
    boundary, which iOS does not offer.
 4. Any other fault. It is passed to the host's previous action, and that action decides.
 
-**Faults and signal stacks.** The embed runtime does not install a fault action yet, so the
-host's own action takes every fault. By design the runtime installs its fault action once per
-process. For an unrelated fault it preserves the host's preceding action,
+**Faults and signal stacks.** The runtime installs its fault action once per process, at the
+first `start` that passes validation. Every fault goes on to the host's preceding action,
 including its mask, reset behavior and signature, as defined by
 [POSIX `sigaction`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigaction.html).
 A synchronous hardware fault whose preceding action is `SIG_IGN` takes the

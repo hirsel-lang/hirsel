@@ -3,11 +3,14 @@
 #include "fixture.h"
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 _Static_assert(HIRSEL_EMBED_ABI == 4 && sizeof(hirsel_runtime) == 8 && sizeof(hirsel_session) == 16, "v4");
@@ -282,6 +285,57 @@ static void independent_sessions(void) {
     cfg.client_bytes /= 2;
 }
 
+static volatile sig_atomic_t forwarded;
+
+static void preceding(int sig, siginfo_t *info, void *context) {
+    sigset_t mask;
+    if (sig == SIGSEGV && info && info->si_signo == sig && context &&
+        !sigprocmask(SIG_SETMASK, NULL, &mask) && sigismember(&mask, SIGUSR1))
+        ++forwarded;
+}
+
+static void count(int sig) {
+    if (sig == SIGSEGV) forwarded += 10;
+}
+
+static void die_by(struct sigaction action) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        const struct rlimit none = {0, 0};
+        assert(!setrlimit(RLIMIT_CORE, &none));
+        alarm(20);
+        assert(!sigaction(SIGSEGV, &action, NULL));
+        stop(start());
+        if (action.sa_handler != SIG_DFL) assert(!raise(SIGSEGV));
+        assert(forwarded == (action.sa_handler == count ? 10 : 0));
+        if (action.sa_handler == SIG_IGN) {
+            const volatile char *p = mmap(NULL, 1, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            assert(p != MAP_FAILED);
+            (void)*p;
+        } else {
+            (void)raise(SIGSEGV);
+        }
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+}
+
+static void replaced_handler(void) {
+    struct sigaction host = {.sa_handler = count}, ours, live;
+    assert(!raise(SIGSEGV) && forwarded == 1);
+    assert(!sigemptyset(&host.sa_mask) && !sigaction(SIGSEGV, &host, &ours));
+    unsigned before = launches;
+    reject(&cfg, HIRSEL_REFUSED);
+    assert(report.len == 20 && !memcmp(reason, "FaultHandlerReplaced", 20) && launches == before);
+    assert(!sigaction(SIGSEGV, NULL, &live) && live.sa_handler == count);
+    assert(!raise(SIGSEGV) && forwarded == 11);
+    assert(!sigaction(SIGSEGV, &ours, NULL));
+    stop(start());
+    assert(!raise(SIGSEGV) && forwarded == 12);
+}
+
 int main(void) {
     uint8_t fp[32];
     install_image(ECHO, fp);
@@ -289,11 +343,18 @@ int main(void) {
     hirsel_bytes manifest = hirsel_embed_v4_manifest();
     const char expected[] = "{\"entries\":[],\"tables\":[],\"version\":2}";
     assert(manifest.len == sizeof expected - 1 && !memcmp(manifest.ptr, expected, manifest.len));
+    die_by((struct sigaction){.sa_handler = SIG_DFL});
+    die_by((struct sigaction){.sa_handler = SIG_IGN});
+    die_by((struct sigaction){.sa_handler = count, .sa_flags = SA_RESETHAND});
+    struct sigaction prior = {.sa_sigaction = preceding, .sa_flags = SA_SIGINFO};
+    assert(!sigemptyset(&prior.sa_mask) && !sigaddset(&prior.sa_mask, SIGUSR1));
+    assert(!sigaction(SIGSEGV, &prior, NULL));
     arguments();
     frames();
     independent_sessions();
     stop_race(0);
     stop_race(1);
+    replaced_handler();
     assert(!memcmp(manifest.ptr, expected, manifest.len));
     puts("embed v4 ABI, retained frames and cooperative stop passed");
 }
