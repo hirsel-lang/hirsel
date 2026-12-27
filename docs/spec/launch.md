@@ -3913,6 +3913,13 @@ the session has not begun. The platform host logs the cause of each session it e
 each opening it refused, at most one line for each cause in 10 seconds. A session that the
 client closed is not logged.
 
+**Ping and Pong on a published origin.** The host answers a client's Ping frame with a Pong
+frame that carries the same data (RFC 6455 §5.5.2). It reads no frame of the client while an
+operation of the client waits for its answer, so a Ping sent in that time is answered after it.
+At most one Pong waits behind the output before it: a later Ping replaces its data, as RFC 6455
+§5.5.3 permits. The host ignores a Pong. Neither frame reaches the Place, renews the permission
+or counts as an operation.
+
 Front traffic remains subject to the application's `Caller` policy. A Place can
 instead call an entry of another birth through a `Ref`, which does not use `Reach.base` or
 `Net`.
