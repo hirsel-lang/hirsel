@@ -57,7 +57,7 @@ the gate red even if standalone guest execution succeeds.
   [kernel inventory](../../hirsel-rt-kernel/symbols.tsv), and all runtime
   exports and 10 disjoint PQ exports across architectures. It checks all
   37 addresses in each
-  `HIRSEL_LSH_ABI03` table against the order in `native_launcher.hirsel`,
+  `HIRSEL_LSH_ABI03` table against the order in `launcher_abi.hirsel`,
   both in the shells and in the bound CLIs. The stripped x86-64 CLI
   uses its shell's symbols. The audit checks ELF dependencies, symbols
   when present and embedded strings for Rust, SQLite, libcurl and OpenSSL.
