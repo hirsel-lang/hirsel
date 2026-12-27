@@ -8,19 +8,12 @@ type Flow {
     access: Bytes,
     loans: List[u32],
     rows: LoanRows,
-    slots: Bytes,
-    // What a place's value was made from, and whether it was left behind
-    // by the pointer that names it.
-    derived: Bytes,
-    active: Bytes,
+    // The columns of `at`, one after another.
+    marks: Bytes,
+    at: Columns,
     consumed: Bytes,
     anchors: List[u64],
     unrelated: Bytes,
-    guards: Bytes,
-    // Bits 0/1 mean unbound, 2/3 bound, in the true/false flag halves.
-    bindings: Bytes,
-    stale_reads: Bytes,
-    stale_pointers: Bytes,
     // Pairs of tracked places that may hold one value, bucketed by first end.
     links: List[List[u64]],
     link_count: u64,
@@ -30,6 +23,20 @@ type Flow {
     lent: List[u64],
     // Places a call was given and may hand back, by call.
     given: List[u32],
+}
+
+// Where the byte columns joined by union start in `marks`. The one of the
+// slots is first.
+type Columns: plain {
+    // What a place's value was made from, and whether it was left behind
+    // by the pointer that names it.
+    derived: u64,
+    active: u64,
+    guards: u64,
+    // Bits 0/1 mean unbound, 2/3 bound, in the true/false flag halves.
+    bindings: u64,
+    stale_reads: u64,
+    stale_pointers: u64,
 }
 
 fn guard_dropped(s: u8, strong: bool) -> u8 {
@@ -395,15 +402,17 @@ fn no_flow() -> Flow {
         access: list.new(),
         loans: list.new(),
         rows: no_rows(),
-        slots: list.new(),
-        derived: list.new(),
-        active: list.new(),
+        marks: list.new(),
+        at: Columns(
+            derived: 0,
+            active: 0,
+            guards: 0,
+            bindings: 0,
+            stale_reads: 0,
+            stale_pointers: 0,
+        ),
         consumed: list.new(),
         anchors: list.new(),
-        guards: list.new(),
-        bindings: list.new(),
-        stale_reads: list.new(),
-        stale_pointers: list.new(),
         links: list.new(),
         link_count: 0,
         link_bits: list.new(),
@@ -414,12 +423,21 @@ fn no_flow() -> Flow {
 
 // A copy of a state without the row table.
 fn copy_flow(state: Flow) -> Flow {
-    let mut next = copy_rest(state)
-    next.access = clone(state.access)
-    next.loans = clone(state.loans)
-    next.consumed = clone(state.consumed)
-    next.anchors = clone(state.anchors)
-    take next
+    Flow(
+        unrelated: clone(state.unrelated),
+        access: clone(state.access),
+        loans: clone(state.loans),
+        rows: no_rows(),
+        marks: clone(state.marks),
+        at: state.at,
+        consumed: clone(state.consumed),
+        anchors: clone(state.anchors),
+        links: clone(state.links),
+        link_count: state.link_count,
+        link_bits: clone(state.link_bits),
+        lent: clone(state.lent),
+        given: clone(state.given),
+    )
 }
 
 // A copy of what a stored input does not keep as pages.
@@ -429,15 +447,10 @@ fn copy_rest(state: Flow) -> Flow {
         access: list.new(),
         loans: list.new(),
         rows: no_rows(),
-        slots: clone(state.slots),
-        derived: clone(state.derived),
-        active: clone(state.active),
+        marks: clone(state.marks),
+        at: state.at,
         consumed: list.new(),
         anchors: list.new(),
-        guards: clone(state.guards),
-        bindings: clone(state.bindings),
-        stale_reads: clone(state.stale_reads),
-        stale_pointers: clone(state.stale_pointers),
         links: clone(state.links),
         link_count: state.link_count,
         link_bits: clone(state.link_bits),
@@ -458,11 +471,10 @@ fn fork(mut now: Flow) -> Flow {
 fn last_arm(mut now: Flow, places: bool, guarded: bool, params: bool) -> Flow {
     let next = replace(mut now, no_flow())
     if places || guarded {
-        now.guards = clone(next.guards)
-        now.bindings = clone(next.bindings)
+        now.marks = clone(next.marks)
+        now.at = next.at
     }
     if places {
-        now.derived = clone(next.derived)
         now.given = clone(next.given)
     }
     if params {
@@ -500,25 +512,7 @@ fn join_flow(
         if join_pages(work.base, mut work.pages, mut held.pages, mut state, mut d)? {
             changed = true
         }
-        if union_bits(mut held.rest.slots, state.slots) {
-            changed = true
-        }
-        if union_bits(mut held.rest.derived, state.derived) {
-            changed = true
-        }
-        if union_bits(mut held.rest.active, state.active) {
-            changed = true
-        }
-        if union_bits(mut held.rest.guards, state.guards) {
-            changed = true
-        }
-        if union_bits(mut held.rest.bindings, state.bindings) {
-            changed = true
-        }
-        if union_bits(mut held.rest.stale_reads, state.stale_reads) {
-            changed = true
-        }
-        if union_bits(mut held.rest.stale_pointers, state.stale_pointers) {
+        if union_bits(mut held.rest.marks, state.marks) {
             changed = true
         }
         if union_bits(mut held.rest.unrelated, state.unrelated) {
@@ -1137,7 +1131,7 @@ fn check_slots(
     bi: u64,
 ) -> Result[(), AdmissionError] {
     let mut scan = slot_cursor()
-    if let Some(s) = ended_slot(now.slots, o, local_id(b, r), mut scan) {
+    if let Some(s) = ended_slot(list.slice(now.marks, 0, now.at.derived), o, local_id(b, r), mut scan) {
         return Error(invalid_block(f, bi, "s\(s) is used after its storage ends"))
     }
     Ok(())
@@ -1147,12 +1141,12 @@ fn invalidate_anchors(mut now: Flow, slot: u64) {
     if list.is_empty(now.anchors) {
         return
     }
-    let n = list.len(now.slots)
+    let n = now.at.derived
     for s in 0u64 .. n {
         if !contains_slot(now.anchors, s * row_bits(n), slot) {
             continue
         }
-        now.slots[s] = now.slots[s] | 1
+        now.marks[s] = now.marks[s] | 1
     }
 }
 
@@ -1200,7 +1194,7 @@ fn retag_place(
     let mut fresh: List[u64] = list.new()
     let mut unset: List[u64] = list.new()
     for q in ids_at(dg.names.below, node) {
-        if drop_parent(w, dg.names.tracked[q]) == Some(node) && (now.derived[q] & EMPTIED) != 0 {
+        if drop_parent(w, dg.names.tracked[q]) == Some(node) && (now.marks[now.at.derived + q] & EMPTIED) != 0 {
             list.push(mut unset, dg.names.tracked[q])
         }
     }
@@ -1229,7 +1223,7 @@ fn retag_place(
         }
         if has_node(unset, part) {
             mark_place(dg, mut now, q, true, true)
-            now.derived[q] = now.derived[q] & (EMPTIED ^ 255)
+            now.marks[now.at.derived + q] = now.marks[now.at.derived + q] & (EMPTIED ^ 255)
         }
         if let Some(from) = whole {
             hand_down(dg, mut now, from, q)
@@ -1239,7 +1233,7 @@ fn retag_place(
     for q in fresh {
         reset_place(dg, mut now, q, false)
         if dg.names.tracked[q] != node {
-            now.derived[q] = EMPTIED
+            now.marks[now.at.derived + q] = EMPTIED
         }
     }
     end_links(dg, mut now, fresh, mut spent)?
@@ -1257,7 +1251,7 @@ fn write_place(
     case: Option[u32],
     mut spent: u64,
 ) -> Result[(), AdmissionError] {
-    let n = list.len(now.slots)
+    let n = now.at.derived
     let id = local_id(b, r)
     let pos = id * row_bits(n)
     let names = view dg.names
@@ -1293,7 +1287,7 @@ fn write_place(
         let DropRootNode(_) = names.words.paths[ids_at(names.words.names, id)[0]] else {
             continue
         }
-        now.slots[slot] = now.slots[slot] & 2
+        now.marks[slot] = now.marks[slot] & 2
         clear_slots(mut now.anchors, slot * row_bits(n), row_bits(n))
     }
     Ok(())
@@ -1307,7 +1301,7 @@ fn keep_from(
     source: Reference,
     carried: bool,
 ) {
-    let n = list.len(now.slots)
+    let n = now.at.derived
     if carried && list.is_empty(now.anchors) {
         return
     }
@@ -1740,7 +1734,7 @@ fn step_flow(
             check_owned(dg, p, raw, m, now, local_id(b, refs[1]), refs[1].id, f, bi, 0, false)?
         }
     }
-    let n = list.len(now.slots)
+    let n = now.at.derived
     for v in results {
         let id: u64 = int.widen(v.id)
         now.consumed[id] = 0
@@ -1752,19 +1746,19 @@ fn step_flow(
     }
     if t == 12 {
         if let Some(ri) = dg.read_idx[int.widen(refs[0].id)] {
-            now.stale_reads[ri] = 0
+            now.marks[now.at.stale_reads + ri] = 0
         }
     }
     if t == 11 {
         check_way(dg, now, local_id(b, refs[0]), refs[0].id, f, bi)?
     } else if t == 14 {
         let k: u64 = int.widen(refs[0].id)
-        now.slots[k] = 0
+        now.marks[k] = 0
         reset_slot(dg, mut now, k, false, mut work.link_work)?
         clear_slots(mut now.anchors, k * row_bits(n), row_bits(n))
     } else if t == 15 {
         let k: u64 = int.widen(refs[0].id)
-        now.slots[k] = now.slots[k] | 2
+        now.marks[k] = now.marks[k] | 2
         invalidate_anchors(mut now, k)
         reset_slot(dg, mut now, k, true, mut work.link_work)?
     } else if t == 47 {
@@ -1914,7 +1908,7 @@ fn step_flow(
 // that leaves a guard on the flag it reads with none is never taken.
 fn flag_refutes(dg: DropGuards, now: Flow, f: u32, mask: u8) -> bool {
     for p in 0u64 .. list.len(dg.guard_slots) {
-        if dg.guard_slots[p] == OnFlag(f) && (now.guards[p] & mask) == 0 {
+        if dg.guard_slots[p] == OnFlag(f) && (now.marks[now.at.guards + p] & mask) == 0 {
             return true
         }
     }
@@ -1938,7 +1932,7 @@ fn anchored_local(now: Flow, owned: Bytes) -> bool {
     if list.is_empty(now.anchors) {
         return false
     }
-    let n = list.len(now.slots)
+    let n = now.at.derived
     let base = (n - 1) * row_bits(n)
     let mut scan = slot_cursor()
     while let Some(k) = next_slot(now.anchors, base, n - 1, mut scan) {
@@ -1964,7 +1958,7 @@ fn terminate_flow(
     bi: u64,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    let n = list.len(now.slots)
+    let n = now.at.derived
     let term = view b.blocks[bi].term
     for j in 0u64 .. list.len(term.row.refs) {
         let r = view term.row.refs[j]
@@ -1994,7 +1988,7 @@ fn terminate_flow(
             let mut flag: Option[u32] = None
             if term.opcode == 1 {
                 if let Some(ri) = dg.read_idx[int.widen(term.row.refs[0].id)] {
-                    if let FlagRead(slot) = dg.reads[ri] && now.stale_reads[ri] == 0 {
+                    if let FlagRead(slot) = dg.reads[ri] && now.marks[now.at.stale_reads + ri] == 0 {
                         flag = Some(slot)
                     }
                 }
@@ -2105,7 +2099,7 @@ fn terminate_flow(
                 }
             }
         }
-        if (now.slots[n - 1] & 1) != 0 {
+        if (now.marks[n - 1] & 1) != 0 {
             return Error(invalid_block(f, bi, "returns a dest view whose anchor may be dropped"))
         }
     }
@@ -2227,20 +2221,29 @@ fn ordered_flow(
     }
     let mut handles: List[u32] = list.with_capacity(loan_pages * PAGE_LOANS)
     list.fill(mut handles, loan_pages * PAGE_LOANS, 0u32)
+    let guards = n + list.len(dg.names.tracked) + list.len(dg.borrows)
+    let stale = guards + list.len(dg.guard_slots) + list.len(dg.binding_slots)
+    let at = Columns(
+        derived: n,
+        active: n + list.len(dg.names.tracked),
+        guards: guards,
+        bindings: guards + list.len(dg.guard_slots),
+        stale_reads: stale,
+        stale_pointers: stale + list.len(dg.reads),
+    )
+    let mut marks: Bytes = list.with_capacity(at.stale_pointers + dg.loaded.count)
+    list.fill(mut marks, guards, 0u8)
+    list.fill(mut marks, stale - guards, 3u8)
+    list.fill(mut marks, list.len(dg.reads) + dg.loaded.count, 1u8)
     let mut initial = Flow(
         unrelated: filled(origins, 1),
         access: take access,
         loans: take handles,
         rows: no_rows(),
         consumed: filled(value_pages * PAGE_BYTES, 0),
-        slots: filled(n, 0),
-        derived: filled(list.len(dg.names.tracked), 0),
-        active: filled(list.len(dg.borrows), 0),
+        marks: take marks,
+        at: at,
         anchors: list.new(),
-        guards: filled(list.len(dg.guard_slots), 3u8),
-        bindings: filled(list.len(dg.binding_slots), 3u8),
-        stale_reads: filled(list.len(dg.reads), 1),
-        stale_pointers: filled(dg.loaded.count, 1),
         links: list.new(),
         link_count: 0,
         link_bits: zeros(link_words),
