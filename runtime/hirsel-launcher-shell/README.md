@@ -257,12 +257,16 @@ the read end at fd 7 and `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`, the only
 form the Direct child accepts. Any other version, an empty descriptor or one
 over 64 KiB is refused before spawn.
 
-## Test spaces
+## Writable directories
 
-`open_test_space(path)` (slot 36) opens the file system that a job mounted for one test, and is the
-only operation that opens an absolute directory for writing. The path is exactly `/tests/<digits>`,
+`open_test_space(path)` (slot 36) opens the file system that a job mounted for one test.
+The test runner supplies exactly `/tests/<digits>`. The path
 crosses no link, and names a directory that this user owns with mode 0700. A path that does not
-exist is `NotFound`, and anything else is `Denied`. Only the test runner calls it.
+exist is `NotFound`, and anything else is `Denied`.
+
+The tape exporter uses the same slot with the distinct request `outputs:/absolute/parent`.
+It opens that directory without following links. The exporter checks the leaf, stages
+the files and publishes them through this handle. The replay receives no new grant.
 
 ## Test working directories
 

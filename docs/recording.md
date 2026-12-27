@@ -682,7 +682,9 @@ same. The operator can also request this on `hirsel tape replay --state STATE`, 
 with `--unit`, if the pinned image supports output export. The native kit refuses `--outputs`
 with `--tape`, `--unit` or `--candidate`.
 
-DIR must be new. Hirsel publishes it with owner-only access
+DIR must be new. On the native kit, an absolute DIR names a leaf in an existing
+parent directory reached without following symbolic links. Only the exporter
+opens that parent. Hirsel publishes DIR with owner-only access
 after all selected streams seal. A divergence, unsupported image, or export
 failure leaves the destination absent. A pre-existing destination is preserved.
 
