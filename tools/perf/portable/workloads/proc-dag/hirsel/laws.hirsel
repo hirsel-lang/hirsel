@@ -1,0 +1,258 @@
+fn spawn_worker(e: Exec) -> (Proc, WriteHalf, ReadHalf, ReadHalf) waits {
+    let launch = Launch(
+        program: "worker",
+        args: [],
+        env: [],
+        dir: "root",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let spawned = result.unwrap(std.process.spawn(e, launch))
+    let Spawned(
+        take child,
+        Some(take input),
+        Some(take output),
+        Some(take errors),
+    ) = take spawned else {
+        fail("missing worker pipes")
+    }
+    (take child, take input, take output, take errors)
+}
+
+fn drain_pipe(take pipe: ReadHalf, clock: Clock) -> Bytes waits {
+    let mut r = take pipe
+    let until = At(clock, host.mono_ns(clock) + 10000000000)
+    let mut out: Bytes = list.with_capacity(65536)
+    loop {
+        list.reserve(mut out, 16384)
+        let n = result.unwrap(host.recv_bounded(mut r, mut out, 16384, until))
+        if n == 0 {
+            break
+        }
+    }
+    take out
+}
+
+@test
+fn nonzero_exit_code_preservation(e: Exec, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 5000000000)
+    let codes: List[u8] = [0u8, 1u8, 2u8, 7u8, 42u8, 126u8, 127u8, 255u8]
+    for code in codes {
+        let (take p0, take w0, take o0, take e0) = spawn_worker(e)
+        let mut p = take p0
+        let mut w = take w0
+        let mut out = take o0
+        let mut err = take e0
+        let sent = result.unwrap(host.send_pair(mut w, [1u8, code, 0u8, 0u8], b"", until))
+        assert(sent == 4)
+        let ob = result.unwrap(main.receive(mut out, until))
+        let eb = result.unwrap(main.receive(mut err, until))
+        assert(ob == (code ^ 0x55u8))
+        assert(eb == (code ^ 0xaau8))
+        let Exited(got) = result.unwrap(std.process.wait(mut p, until)) else {
+            fail("expected Exited")
+        }
+        assert(got == code)
+        result.unwrap(main.eof(mut out, until))
+        result.unwrap(main.eof(mut err, until))
+    }
+
+    // Also test proc-dag's own step() on node (index 0 -> exit 0, index 12 -> exit 7)
+    let mut log: Bytes = []
+    let n0 = result.unwrap(main.step(e, c, 5u8, 0u8, mut log))
+    assert(log[2] == 0u8)
+    let _ = result.unwrap(main.step(e, c, n0, 12u8, mut log))
+    assert(log[5] == 7u8)
+}
+
+@test
+fn stderr_vs_stdout_strict_separation(e: Exec, c: Clock, t: Tasks) waits {
+    let until = At(c, host.mono_ns(c) + 5000000000)
+    let (take p0, take w0, take o0, take e0) = spawn_worker(e)
+    let mut p = take p0
+    let mut w = take w0
+    // Mode 2: 32 KiB stdout and 32 KiB stderr interleaved in 1 KiB chunks, exit code 19
+    assert(result.unwrap(host.send_pair(mut w, [2u8, 32u8, 19u8, 73u8], b"", until)) == 4)
+    drop(take w)
+    let out_task = task.spawn(t, bytes 2097152, take o0, c, drain_pipe)
+    let err_task = task.spawn(t, bytes 2097152, take e0, c, drain_pipe)
+    let out_bytes = result.unwrap(task.join(take out_task))
+    let err_bytes = result.unwrap(task.join(take err_task))
+    let Exited(code) = result.unwrap(std.process.wait(mut p, until)) else {
+        fail("expected Exited")
+    }
+    assert(code == 19u8)
+    assert(list.len(out_bytes) == 32768)
+    assert(list.len(err_bytes) == 32768)
+    for k in 0u64 .. 32u64 {
+        for i in 0u64 .. 1024u64 {
+            let idx = k * 1024 + i
+            assert(out_bytes[idx] == int.truncate((k * 31 + i + 19) & 255))
+            assert(err_bytes[idx] == int.truncate((k * 17 + i * 3 + 73) & 255))
+        }
+    }
+}
+
+@test
+fn large_over_64kib_stdout_and_stderr_without_deadlock(e: Exec, c: Clock, t: Tasks) waits {
+    let until = At(c, host.mono_ns(c) + 10000000000)
+    let (take p0, take w0, take o0, take e0) = spawn_worker(e)
+    let mut p = take p0
+    let mut w = take w0
+    // Mode 3: 256 KiB (0x0100) on stdout AND 256 KiB on stderr — 4x Linux pipe buffer!
+    assert(result.unwrap(host.send_pair(mut w, [3u8, 1u8, 0u8, 0u8], b"", until)) == 4)
+    drop(take w)
+    let out_task = task.spawn(t, bytes 4194304, take o0, c, drain_pipe)
+    let err_task = task.spawn(t, bytes 4194304, take e0, c, drain_pipe)
+    let out_bytes = result.unwrap(task.join(take out_task))
+    let err_bytes = result.unwrap(task.join(take err_task))
+    let Exited(code) = result.unwrap(std.process.wait(mut p, until)) else {
+        fail("expected Exited(0)")
+    }
+    assert(code == 0u8)
+    assert(list.len(out_bytes) == 262144)
+    assert(list.len(err_bytes) == 262144)
+    for k in 0u64 .. 256u64 {
+        for i in 0u64 .. 1024u64 {
+            let idx = k * 1024 + i
+            assert(out_bytes[idx] == int.truncate((k * 13 + i + 1) & 255))
+            assert(err_bytes[idx] == int.truncate((k * 29 + i + 7) & 255))
+        }
+    }
+}
+
+@test
+fn hard_timeout_sigkill_and_clean_reaping(e: Exec, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 5000000000)
+    // Mode 4 ignores SIGTERM and blocks indefinitely; must timeout, SIGKILL, and reap cleanly
+    let (take p0, take w0, take o0, take e0) = spawn_worker(e)
+    let mut p = take p0
+    let mut w = take w0
+    let mut out = take o0
+    let mut err = take e0
+    assert(result.unwrap(host.send_pair(mut w, [4u8, 0x7eu8, 0u8, 0u8], b"", until)) == 4)
+    assert(result.unwrap(main.receive(mut out, until)) == 0x7eu8)
+    let Error(TimedOut) = std.process.wait(mut p, At(c, host.mono_ns(c) + 10000000)) else {
+        fail("expected TimedOut on hanging child")
+    }
+    result.unwrap(std.process.kill(mut p))
+    let Signalled(sig) = result.unwrap(std.process.wait(mut p, until)) else {
+        fail("expected Signalled(9) after kill")
+    }
+    assert(sig == 9)
+    result.unwrap(main.eof(mut out, until))
+    result.unwrap(main.eof(mut err, until))
+
+    // Also verify proc-dag's own step() timeout + SIGKILL path (index 63 -> status 137)
+    let mut log: Bytes = []
+    let _ = result.unwrap(main.step(e, c, 9u8, 63u8, mut log))
+    assert(list.len(log) == 3 && log[2] == 137u8)
+}
+
+fn fanout_job(e: Exec, c: Clock, t: Tasks, id: u64) -> u64 waits {
+    let until = At(c, host.mono_ns(c) + 10000000000)
+    let kind = id % 4
+    let (take p0, take w0, take o0, take e0) = spawn_worker(e)
+    let mut p = take p0
+    let mut w = take w0
+    if kind == 0 {
+        // Success (exit 0)
+        assert(result.unwrap(host.send_pair(mut w, [1u8, 0u8, 0u8, 0u8], b"", until)) == 4)
+        let mut out = take o0
+        let mut err = take e0
+        assert(result.unwrap(main.receive(mut out, until)) == 0x55u8)
+        assert(result.unwrap(main.receive(mut err, until)) == 0xaau8)
+        let Exited(0) = result.unwrap(std.process.wait(mut p, until)) else {
+            fail("fanout expected Exited(0)")
+        }
+        return 1000 + id
+    }
+    if kind == 1 {
+        // Nonzero failure exit code
+        let code: u8 = int.truncate(10 + id)
+        assert(result.unwrap(host.send_pair(mut w, [1u8, code, 0u8, 0u8], b"", until)) == 4)
+        let mut out = take o0
+        let mut err = take e0
+        assert(result.unwrap(main.receive(mut out, until)) == (code ^ 0x55u8))
+        assert(result.unwrap(main.receive(mut err, until)) == (code ^ 0xaau8))
+        let Exited(got) = result.unwrap(std.process.wait(mut p, until)) else {
+            fail("fanout expected Exited(code)")
+        }
+        assert(got == code)
+        return 2000 + id
+    }
+    if kind == 2 {
+        // Large 96 KiB stdout + 96 KiB stderr
+        assert(result.unwrap(host.send_pair(mut w, [3u8, 0u8, 96u8, 0u8], b"", until)) == 4)
+        drop(take w)
+        let ot = task.spawn(t, bytes 2097152, take o0, c, drain_pipe)
+        let et = task.spawn(t, bytes 2097152, take e0, c, drain_pipe)
+        let ob = result.unwrap(task.join(take ot))
+        let eb = result.unwrap(task.join(take et))
+        assert(list.len(ob) == 98304 && list.len(eb) == 98304)
+        let Exited(0) = result.unwrap(std.process.wait(mut p, until)) else {
+            fail("fanout bulk expected Exited(0)")
+        }
+        return 3000 + id
+    }
+    // kind == 3: Hard timeout -> SIGKILL + reap
+    let tag: u8 = int.truncate(id)
+    assert(result.unwrap(host.send_pair(mut w, [4u8, tag, 0u8, 0u8], b"", until)) == 4)
+    let mut out = take o0
+    let mut err = take e0
+    assert(result.unwrap(main.receive(mut out, until)) == tag)
+    let Error(TimedOut) = std.process.wait(mut p, At(c, host.mono_ns(c) + 5000000)) else {
+        fail("fanout expected TimedOut")
+    }
+    result.unwrap(std.process.kill(mut p))
+    let Signalled(9) = result.unwrap(std.process.wait(mut p, until)) else {
+        fail("fanout expected Signalled(9)")
+    }
+    result.unwrap(main.eof(mut out, until))
+    result.unwrap(main.eof(mut err, until))
+    4000 + id
+}
+
+@test
+fn rapid_concurrent_fanout_mixed_success_fail_bulk_timeout(
+    e: Exec,
+    c: Clock,
+    t: Tasks,
+    cores: Cores,
+) waits {
+    // Wave 1: 24 concurrent tasks mixed across success / fail / bulk >64KiB / timeout+SIGKILL
+    let mut jobs: List[Task[u64]] = []
+    for id in 0u64 .. 24u64 {
+        list.push(
+            mut jobs,
+            task.spawn(t, bytes 8388608, e, c, t, id, fanout_job),
+        )
+    }
+    let mut total = 0u64
+    let mut expect = 0u64
+    for id in 0u64 .. 24u64 {
+        expect += ((id % 4) + 1) * 1000 + id
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        total += result.unwrap(task.join(take job))
+    }
+    assert(total == expect)
+
+    // Wave 2: 8 parallel multi-core units via spawn_unit_on
+    let mut units: List[Task[u64]] = []
+    for id in 0u64 .. 8u64 {
+        list.push(
+            mut units,
+            task.spawn_unit_on(t, cores, bytes 8388608, e, c, t, id, fanout_job),
+        )
+    }
+    let mut utotal = 0u64
+    let mut uexpect = 0u64
+    for id in 0u64 .. 8u64 {
+        uexpect += ((id % 4) + 1) * 1000 + id
+    }
+    while let Some(take job) = list.pop(mut units) {
+        utotal += result.unwrap(task.join(take job))
+    }
+    assert(utotal == uexpect)
+}
