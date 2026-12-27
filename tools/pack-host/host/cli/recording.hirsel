@@ -5,29 +5,69 @@ pub type Hash = Inline[u8, 32]
 // the entire blob stream after verifying every digest.
 pub type Scan {
     details: String,
+    summary_json: String,
     retained: Bytes,
     blobs: Map[Hash, u64],
     frames: u64,
     show: bool,
 }
 
+type Frame: key {
+    tag: u8,
+    gap: u64,
+    task: u64,
+    request: Bytes,
+    answer: Bytes,
+}
+
+type HeaderInfo {
+    kind: u8,
+    identity: String,
+    revision: String,
+    tape_id: String,
+    limit: u64,
+    policy: u32,
+    bound: u64,
+    chooser: u8,
+    arg: Bytes,
+    grants: Bytes,
+}
+
 fn number(raw: Bytes, mut at: u64) -> Result[u64, String] {
     pkg_archive_core.read_uleb(raw, mut at, int.U64_MAX)
 }
 
-fn byte_list(data: Bytes) -> String {
-    let mut out = "["
-    for i in 0u64 .. list.len(data) {
-        if i != 0 {
-            string.push(mut out, ", ")
-        }
-        string.push(mut out, "\(data[i])")
+fn kind_name(kind: u8) -> String {
+    if kind == 1 {
+        "Run"
+    } else {
+        "Call"
     }
-    string.push(mut out, "]")
-    take out
 }
 
-fn header(raw: Bytes, mut state: Scan) -> Result[(), String] {
+fn frame_name(tag: u8) -> String {
+    let names = [
+        "ENTRY",
+        "ISSUE",
+        "DONE",
+        "OP",
+        "WAKE",
+        "CANCEL",
+        "CHOOSE",
+        "GRANT",
+        "OBSERVE",
+        "DATA",
+        "END",
+        "WAIT",
+        "REPEAT",
+        "RETIRED",
+        "TAKE",
+        "TURN",
+    ]
+    clone(names[int.widen::[u8, u64](tag & 15)])
+}
+
+fn header(raw: Bytes) -> Result[HeaderInfo, String] {
     if list.len(raw) < 19 || list.word_le::[u16](raw, 0) != 36 || (raw[2] != 1 && raw[2] != 2) {
         return Error("unsupported recording header")
     }
@@ -50,13 +90,18 @@ fn header(raw: Bytes, mut state: Scan) -> Result[(), String] {
     if !list.is_empty(grants) || at != list.len(raw) {
         return Error("unsupported or malformed recording grants")
     }
-    if state.show {
-        let id = std.hex.encode_slice(raw, 3, 19)
-        let rev = std.sha256.hex_of(revision)
-        state
-            .details = "format 36  kind \(raw[2])\nidentity \(string.lossy_utf8(identity))\nrevision \(rev)\ntape_id \(id)\nlimit \(limit)  charge_policy \(policy)  bound \(bound1)  chooser \(chooser)  arg_bytes \(list.len(arg))\narg \(byte_list(arg))  grants []\n"
-    }
-    Ok(())
+    Ok(HeaderInfo(
+        kind: raw[2],
+        identity: string.lossy_utf8(identity),
+        revision: std.sha256.hex_of(revision),
+        tape_id: std.hex.encode_slice(raw, 3, 19),
+        limit,
+        policy,
+        bound: bound1,
+        chooser,
+        arg: clone(arg),
+        grants: clone(grants),
+    ))
 }
 
 type Blob {
@@ -66,7 +111,12 @@ type Blob {
     hash: std.sha256.Sha256,
 }
 
-fn chunks(raw: Bytes, mut state: Scan, mut blob: Blob) -> Result[(), String] {
+fn chunks(
+    raw: Bytes,
+    mut state: Scan,
+    mut blob: Blob,
+    mut blob_order: List[(Hash, u64)],
+) -> Result[(), String] {
     let mut at = 0u64
     while at < list.len(raw) {
         let tag = raw[at]
@@ -99,30 +149,24 @@ fn chunks(raw: Bytes, mut state: Scan, mut blob: Blob) -> Result[(), String] {
                 return Error("blob digest mismatch")
             }
             map.insert(mut state.blobs, blob.digest, blob.size)
-            if state.show {
-                string.push(
-                    mut state
-                        .details, "BLOB sha256:\(std.sha256.hex_of(blob.digest)) kind=RawBytes bytes=\(blob.size)\n",
-                )
-            }
+            list.push(mut blob_order, (blob.digest, blob.size))
         }
     }
     Ok(())
 }
 
-fn ending(data: Bytes, mut at: u64) -> Result[String, String] {
-    let gap = number(data, mut at)?
+fn ending(data: Bytes, mut at: u64) -> Result[(), String] {
     if list.len(data) - at < 2 || data[at] != 0 || data[at + 1] > 3 {
         return Error("bad end frame")
     }
     let kind = data[at + 1]
     at += 2
     let mut n = number(data, mut at)?
-    let mut spare = ""
+    let mut spare = false
     if n == 18 {
-        let first = number(data, mut at)?
-        let second = number(data, mut at)?
-        spare = " spare=[\(first), \(second)]"
+        let _ = number(data, mut at)?
+        let _ = number(data, mut at)?
+        spare = true
         n = number(data, mut at)?
     }
     if n > 17 {
@@ -141,19 +185,14 @@ fn ending(data: Bytes, mut at: u64) -> Result[String, String] {
     if kind == 3 {
         let mut i = 0u64
         let _ = number(payload, mut i)?
-        if i != list.len(payload) || n == 17 || !string.is_empty(spare) || charge != 0 {
+        if i != list.len(payload) || n == 17 || spare || charge != 0 {
             return Error("bad deadlock")
         }
     }
-    let how = if n == 17 {
-        "Digest"
-    } else {
-        "Literal"
-    }
-    Ok("END gap=\(gap) kind=\(kind) outcome=\(how)(\(byte_list(payload)))\(spare) charge=\(charge)")
+    Ok(())
 }
 
-fn frames(raw: Bytes, last: bool, mut state: Scan) -> Result[(), String] {
+fn frames(raw: Bytes, last: bool, mut state: Scan, mut history: List[Frame]) -> Result[(), String] {
     let mut at = 0u64
     let mut count = 0u64
     let mut chooses = 0u64
@@ -162,22 +201,41 @@ fn frames(raw: Bytes, last: bool, mut state: Scan) -> Result[(), String] {
     while at < list.len(raw) {
         let tag = raw[at]
         at += 1
-        let mut n = 1u64
-        let mut detail = ""
         match tag {
             6 => {
                 let gap = number(raw, mut at)?
-                let index = number(raw, mut at)?
-                chooses += 1
-                if state.show {
-                    detail = "CHOOSE gap=\(gap) index=\(index)"
+                let body = at
+                let _ = number(raw, mut at)?
+                if 1u64 > 1048576 - count {
+                    return Error("invalid frame count")
                 }
+                chooses += 1
+                list.push(
+                    mut history,
+                    Frame(
+                        tag: 6,
+                        gap,
+                        task: 0,
+                        request: [],
+                        answer: clone(list.slice(raw, body, at)),
+                    ),
+                )
+                count += 1
+                state.frames += 1
             },
             12 if chooses >= 2 => {
-                n = number(raw, mut at)?
-                if state.show {
-                    detail = "REPEAT count=\(n)"
+                let n = number(raw, mut at)?
+                if n == 0 || n > 1048576 - count {
+                    return Error("invalid frame count")
                 }
+                let pair = list.len(history) - 2
+                for i in 0u64 .. n {
+                    let item = clone(history[pair + i % 2])
+                    list.push(mut history, take item)
+                }
+                chooses = 0
+                count += n
+                state.frames += n
             },
             11 | 27 | 15 | 31 | 47 | 63 => {
                 let gap = number(raw, mut at)?
@@ -187,37 +245,41 @@ fn frames(raw: Bytes, last: bool, mut state: Scan) -> Result[(), String] {
                 let Some(t) = task_id else {
                     return Error("missing task id")
                 }
-                if state.show {
-                    detail = if tag & 15 == 11 {
-                        "WAIT gap=\(gap) task=\(t)"
-                    } else {
-                        "TURN gap=\(gap) task=\(t) slice=\(tag & 32 != 0)"
-                    }
+                if 1u64 > 1048576 - count {
+                    return Error("invalid frame count")
                 }
+                chooses = 0
+                list.push(mut history, Frame(tag: tag & 239, gap, task: t, request: [], answer: []))
+                count += 1
+                state.frames += 1
             },
             10 if last => {
-                detail = ending(raw, mut at)?
+                let gap = number(raw, mut at)?
+                let body = at
+                ending(raw, mut at)?
                 if at != list.len(raw) {
                     return Error("data after END")
                 }
+                if 1u64 > 1048576 - count {
+                    return Error("invalid frame count")
+                }
+                chooses = 0
+                list.push(
+                    mut history,
+                    Frame(
+                        tag: 10,
+                        gap,
+                        task: 0,
+                        request: clone(list.slice(raw, body, at)),
+                        answer: [],
+                    ),
+                )
+                count += 1
+                state.frames += 1
                 ended = true
             },
             _ => return Error("unsupported or misplaced frame \(tag)"),
         }
-        if n == 0 || n > 1048576 - count {
-            return Error("invalid frame count")
-        }
-        if tag != 6 {
-            chooses = 0
-        }
-        if state.show {
-            if string.byte_len(state.details) > 8388608 {
-                return Error("inspection exceeds output budget")
-            }
-            string.push(mut state.details, "\(state.frames+1) \(detail)\n")
-        }
-        count += n
-        state.frames += n
     }
     if last != ended {
         return Error("missing END")
@@ -225,12 +287,120 @@ fn frames(raw: Bytes, last: bool, mut state: Scan) -> Result[(), String] {
     Ok(())
 }
 
+fn frame_counts(history: List[Frame]) -> List[(String, u64)] {
+    let mut totals: Inline[u64, 16] = [0; 16]
+    for f in history {
+        let kind = int.widen::[u8, u64](f.tag & 15)
+        totals[kind] = totals[kind] + 1
+    }
+    let mut out: List[(String, u64)] = []
+    for kind in 0u8 .. 16 {
+        let n = totals[int.widen::[u8, u64](kind)]
+        if n != 0 {
+            list.push(mut out, (frame_name(kind), n))
+        }
+    }
+    take out
+}
+
+fn repeated(history: List[Frame], at: u64) -> u64 {
+    let mut n = 0u64
+    while at >= 2
+        && at + n < list.len(history)
+        && history[at - 1].tag == 6
+        && history[at - 2].tag == 6
+        && history[at + n] == history[at + n - 2] {
+        n += 1
+    }
+    n
+}
+
+fn push_frames(mut out: String, history: List[Frame]) -> Result[(), String] {
+    let mut i = 0u64
+    while i < list.len(history) {
+        let position = i + 1
+        let n = repeated(history, i)
+        if n > 1 {
+            string.push(mut out, "\(position) REPEAT count=\(n)\n")
+            i += n
+        } else {
+            let f = history[i]
+            if string.byte_len(out) + 2 * (list.len(f.request) + list.len(f.answer)) > 8388608 {
+                return Error("inspection exceeds output budget")
+            }
+            let pump = f.tag & 64 != 0
+            let slice = f.tag & 32 != 0
+            string.push(
+                mut out, "\(position) \(frame_name(f.tag)) gap=\(f.gap) task=\(f.task) pump=\(pump) slice=\(slice) request=\(std.hex.encode(f.request)) answer=\(std.hex.encode(f.answer))\n",
+            )
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+fn format_inspection(
+    info: HeaderInfo,
+    history: List[Frame],
+    blob_order: List[(Hash, u64)],
+    full: bool,
+) -> Result[(String, String), String] {
+    let kind = kind_name(info.kind)
+    let mut text = "This recording is credential-bearing. Treat it as a secret.\nformat 36  kind \(kind)\nidentity \(info.identity)\nrevision \(info.revision)\ntape_id \(info.tape_id)\nlimit \(info.limit)  charge_policy \(info.policy)  bound \(info.bound)  chooser \(info.chooser)  arg_bytes \(list.len(info.arg))  grant_bytes \(list.len(info.grants))\n"
+    let mut json = "{\"credential_bearing\":true,\"format\":36,\"kind\":\"\(kind)\",\"identity\":\(quoted(info.identity)),\"arg_bytes\":\(list.len(info.arg)),\"grant_bytes\":\(list.len(info.grants)),\"units\":[{\"unit\":\"root\",\"state\":\"recorded\",\"frames\":{"
+    if full {
+        string.push(
+            mut text, "arg \(std.hex.encode(info.arg))  grants \(std.hex.encode(info.grants))\n",
+        )
+    }
+    string.push(mut text, "root recorded")
+    let counts = frame_counts(history)
+    for k in 0u64 .. list.len(counts) {
+        let (name, n) = counts[k]
+        if k != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "\"\(name)\":\(n)")
+        string.push(mut text, " \(name)=\(n)")
+    }
+    string.push(mut text, "\n")
+    if full {
+        push_frames(mut text, history)?
+    }
+    string.push(mut json, "}}],\"blobs\":[")
+    for i in 0u64 .. list.len(blob_order) {
+        let (digest, size) = blob_order[i]
+        if i != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "{\"kind\":\"RawBytes\",\"bytes\":\(size)}")
+        let digest_text = if full {
+            "sha256:\(std.sha256.hex_of(digest)) "
+        } else {
+            ""
+        }
+        string.push(mut text, "BLOB \(digest_text)kind=RawBytes bytes=\(size)\n")
+    }
+    string.push(mut json, "]}")
+    Ok((take text, take json))
+}
+
 pub fn scan(data: Bytes, show: bool, prune1: bool) -> Result[Scan, String] {
-    let mut state = Scan(details: "", retained: [], blobs: map.new(), frames: 0, show)
+    let mut state = Scan(
+        details: "",
+        summary_json: "",
+        retained: [],
+        blobs: map.new(),
+        frames: 0,
+        show,
+    )
     if list.len(data) < 47 {
         return Error("truncated recording")
     }
     let mut blob = Blob(digest: [0; 32], size: 0, left: 0, hash: std.sha256.start())
+    let mut blob_order: List[(Hash, u64)] = []
+    let mut history: List[Frame] = []
+    let mut info: Option[HeaderInfo] = None
     let mut at = 0u64
     let mut root = 0u64
     let mut next_blob = 0u64
@@ -259,20 +429,17 @@ pub fn scan(data: Bytes, show: bool, prune1: bool) -> Result[Scan, String] {
                 if flag != 0 {
                     return Error("bad header flags")
                 }
-                header(raw, mut state)?
+                info = Some(header(raw)?)
             } else {
-                if root == 1 && show {
-                    string.push(mut state.details, "root\n")
-                }
                 ended = flag == 2
-                frames(raw, ended, mut state)?
+                frames(raw, ended, mut state, mut history)?
             }
             if prune1 {
                 list.append(mut state.retained, list.slice(data, at, end + 8))
             }
             root += 1
         } else if stream == 4294967295 && root > 0 && flag == 0 && seq == next_blob {
-            chunks(raw, mut state, mut blob)?
+            chunks(raw, mut state, mut blob, mut blob_order)?
             next_blob += 1
         } else {
             return Error("unsupported stream or invalid sequence at \(at)")
@@ -282,6 +449,15 @@ pub fn scan(data: Bytes, show: bool, prune1: bool) -> Result[Scan, String] {
     if !ended || blob.left != 0 {
         return Error("truncated recording")
     }
+    let Some(take header_info) = take info else {
+        return Error("truncated recording")
+    }
+    let (
+        take details,
+        take summary_json,
+    ) = format_inspection(header_info, history, blob_order, show)?
+    state.details = take details
+    state.summary_json = take summary_json
     Ok(take state)
 }
 
@@ -289,6 +465,7 @@ pub type Job {
     path: String,
     out: Option[String],
     inspect: bool,
+    credentials: bool,
     pruning: bool,
 }
 
@@ -333,13 +510,10 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
     if pruning && !keep {
         return Error("supply at least one --drop-unit UNIT or --keep-last-epochs N")
     }
-    if inspect && !credentials {
-        return Error("tape inspect requires --include-credentials")
-    }
-    if (inspect || pruning) && out == None {
+    if out == None && (credentials || pruning) {
         return Error("expected --out FILE")
     }
-    Ok(Job(path: clone(path), out: take out, inspect, pruning))
+    Ok(Job(path: clone(path), out: take out, inspect, credentials, pruning))
 }
 
 fn quoted(text: String) -> String {
@@ -376,8 +550,24 @@ fn success(
 }
 
 pub fn answer(cmd: table.Command, request: Job, data: Bytes, json: bool) -> Result[Answer, String] {
-    let state = scan(data, request.inspect, request.pruning)?
+    let state = scan(data, request.credentials, request.pruning)?
     let n = map.len(state.blobs)
+    if request.inspect {
+        let Some(out) = view request.out else {
+            let text = match string.strip_suffix(state.details, "\n") {
+                Some(rest) => clone(rest),
+                None => clone(state.details),
+            }
+            return Ok(Answer(
+                publish: None,
+                output: success(cmd, json, state.summary_json, text, false),
+            ))
+        }
+        return Ok(Answer(
+            publish: Some((clone(out), clone(string.as_bytes(state.details)))),
+            output: success(cmd, json, "{\"file\":\(quoted(out))}", clone(out), true),
+        ))
+    }
     let Some(out) = view request.out else {
         return Ok(Answer(
             publish: None,
@@ -387,12 +577,6 @@ pub fn answer(cmd: table.Command, request: Job, data: Bytes, json: bool) -> Resu
                 "Consistent",
                 false,
             ),
-        ))
-    }
-    if request.inspect {
-        return Ok(Answer(
-            publish: Some((clone(out), clone(string.as_bytes(state.details)))),
-            output: success(cmd, json, "{\"file\":\(quoted(out))}", clone(out), true),
         ))
     }
     Ok(Answer(
