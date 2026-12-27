@@ -84,9 +84,8 @@ def build(output, work, archives):
     helper_image, = (compiler.parent / 'runtime' / TARGET).glob('*/hirsel-exec-helper')
     helpers = compiler.parent / 'libexec/hirsel'
     retain = helpers / 'store_retain'
-    validator = helpers / 'hirsel-precompile'
     profiler_image = helpers / 'prof'
-    for binary in (compiler, helper_image, retain, validator, profiler_image):
+    for binary in (compiler, helper_image, retain, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
     kit = link_kit_tree(work)
     scratch = work / 'install'
@@ -109,7 +108,6 @@ def build(output, work, archives):
     run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name, '--no-debug-bundle',
          '-o', reader], env=install, stdout=subprocess.DEVNULL)
     hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
-    shutil.copy2(validator, output / 'libexec/hirsel/hirsel-precompile')
     hdata.programs(output / 'hirsel', scratch, 'darwin', output=output / 'libexec/hirsel')
     shutil.copy2(retain, output / 'libexec/hirsel/store_retain')
 

@@ -49,7 +49,6 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/store_desk` | the Hirsel Store desk's read-only Directory source, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/supervisor` | the launcher's lifetime supervisor, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/store_control` | the Runner's cold cutover Store owner, linked with the shipped runtime archive | Hirsel |
-| `libexec/hirsel/hirsel-precompile` | the bounded Hirsel validator for contained Wasm | Hirsel |
 | `libexec/hirsel/store_retain` | the permitted Store publication receiver and statically linked Hirsel Store entry | Hirsel |
 | `libexec/hirsel/prof` | the native Hirsel sampling supervisor and HPROF reader | Hirsel |
 | `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
@@ -281,10 +280,6 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the Runner's cold cutover Store owner, linked with the shipped runtime archive",
    "path": "libexec/hirsel/store_control"
-  },
-  {
-   "contents": "the bounded Hirsel validator for contained Wasm",
-   "path": "libexec/hirsel/hirsel-precompile"
   },
   {
    "contents": "the permitted Store publication receiver and statically linked Hirsel Store entry",

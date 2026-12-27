@@ -11,8 +11,8 @@ Set `build` to the directory containing `rt-build`, target archives and export l
 from `tools/self-hosting/bootstrap_zero_rust.sh`. Set `kits` to the parent
 of `linux-x86_64` and `linux-arm64` in the layout of
 `tools/self-hosting/build_3target_kits.sh`. Each stage supplies `hirsel`,
-`toolchain/launcher-shell`, `lib/libhirsel_core_rt.a`, the target PQ archive,
-`runtime/*/*/hirsel-exec-helper` and `libexec/hirsel/hirsel-precompile`.
+`toolchain/launcher-shell`, `lib/libhirsel_core_rt.a`, the target PQ archive
+and `runtime/*/*/hirsel-exec-helper`.
 The x86-64 stage also needs the locked `toolchain/compiler` workspace
 and the Tasks shell bound at staging time (see below).
 
@@ -38,10 +38,8 @@ the gate red even if standalone guest execution succeeds.
   On ARM the controller starts the ARM helper under QEMU. The helper
   executes the static emulator, which launches the designated ARM child in
   a private directory.
-* The precompiler protocol returns a verdict. Only a single zero byte
-  permits the original request body to reach the admission package's Wasm
-  interpreter. The target plan selects validation. The host selects the
-  interpreter architecture.
+* The admission package's Wasm interpreter, built for each architecture,
+  runs the same modules and must return the same answers.
 * The x86 Direct fixture builds the checkout's TLS record and handshake routines.
   The forked peers share a fresh test wrapping key and transfer the
   certificate pin over a private pipe. TCP carries hybrid TLS and HTTP.

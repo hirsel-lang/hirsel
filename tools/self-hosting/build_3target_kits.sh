@@ -113,9 +113,9 @@ for target in "${targets[@]}"; do
     fi
     programs "$pinned" "${names[@]}"
     if [[ $target == linux-* ]]; then
-        programs "$support" hirsel-exec-helper hirsel-precompile
+        programs "$support" hirsel-exec-helper
     else
-        programs "$support" hirsel-exec-helper hirsel-precompile store_retain
+        programs "$support" hirsel-exec-helper store_retain
         install -m400 "$support/hirsel-exec-helper" "$t/targets/aarch64-apple-darwin/"
     fi
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
@@ -133,7 +133,6 @@ for target in "${targets[@]}"; do
     # refuses hardlinks.
     mkdir -p "$dest/libexec/hirsel"
     for name in "${names[@]}"; do install -m500 "$pinned/$name" "$dest/libexec/hirsel/"; done
-    install -m500 "$support/hirsel-precompile" "$dest/libexec/hirsel/"
     if [[ $target == darwin-arm64 ]]; then
         install -m500 "$support/store_retain" "$dest/libexec/hirsel/"
     fi

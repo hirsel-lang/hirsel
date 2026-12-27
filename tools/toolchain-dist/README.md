@@ -78,9 +78,8 @@ An identical request verifies the kit digest and returns the receipt. An
 existing directory with a mismatched receipt or kit digest causes a refusal.
 
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
-archives. The same native build supplies the Store receiver and the bounded
-Wasm precompiler for each host. The three-target kit builder packages these
-helpers directly. The receiver is a native build with each target's Sim shell.
+archives. The same native build supplies the Store receiver for each host.
+The three-target kit builder packages these helpers directly. The receiver is a native build with each target's Sim shell.
 The macOS host links against `libSystem.tbd`.
 
 For an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
@@ -431,8 +430,8 @@ the embedded runtime archive, which Apple SDK packages link, from `--runtime-arc
 programs link the shells under `toolchain/`. The bundle ships `hirsel`, its `toolchain/`, the runtime,
 Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
-come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec,
-precompile and Store images. The kit inspection checks the architecture,
+come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec
+and Store images. The kit inspection checks the architecture,
 entry points and system imports before packaging. Every Mach-O is
 built with `MACOSX_DEPLOYMENT_TARGET` from the macOS target record and carries an
 ad-hoc signature. The bundle includes `notices/` and `hirsel-build.json` with the
@@ -449,7 +448,7 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 | File | Linked libraries | LC_RPATH | Other |
 |---|---|---|---|
 | `hirsel` | libSystem | none | |
-| `libexec/hirsel/store_retain`, `libexec/hirsel/hirsel-precompile`, `libexec/hirsel/prof`, `runtime/<target>/<sha256>/hirsel-exec-helper` | libSystem | none | cross-linked native helpers |
+| `libexec/hirsel/store_retain`, `libexec/hirsel/prof`, `runtime/<target>/<sha256>/hirsel-exec-helper` | libSystem | none | cross-linked native helpers |
 | `toolchain/lsp/hirsel-lsp`, `toolchain/libexec/hirsel/{dev-control,place-starter,secret-tool}`, `toolchain/targets/<target>/hirsel-exec-helper`, `toolchain/launcher-shell` | libSystem | none | |
 | `toolchain/tasks-shell`, `toolchain/targets/<target>/{tasks-shell,exec-shell}` | nothing | none | MH_OBJECT, unsigned; a program links it |
 | the other `libexec/hirsel/*` and the programs the check builds | a subset of the link kit's libraries | none | no initializer entries |
