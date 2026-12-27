@@ -45,7 +45,8 @@ pub type Action: send =
     // Read a finished Prepare's report: the group directory, its export and the bound.
     | ReadReport(u64, String, String, u64)
     // Measure how much a Prepare has written: the group directory and its export.
-    | MeasureExport(u64, String, String)
+    // The files directly in a directory of the group, or in the group's own.
+    | MeasureWritten(u64, String, Option[String])
     // One control record for the ingress, which host-run frames and forwards.
     | OrderIngress(Bytes)
     // Hand the ingress a child's Front with the group's listener, or none.
@@ -133,7 +134,7 @@ type Run {
 type PrepareStep = NotPreparing | Preparing | Reporting
 
 // When a Describe, Preview or Prepare that shows no progress is stopped. A Prepare shows it by
-// writing its export or by taking the orders of a row migration.
+// writing its export or by taking the orders of a row migration, a first start by writing its Store.
 type Limit {
     due: u64,
     written: Option[u64],
@@ -777,12 +778,28 @@ fn start_limit(l: State, op: u64, mut run: Run, mut out: List[Action]) {
         PrepareMode(_, export, _) => {
             run.limit = Some(Limit(due: limit_due(l), written: None, measuring: true))
             let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-            list.push(mut out, MeasureExport(op, take leaf, clone(export)))
+            list.push(mut out, MeasureWritten(op, take leaf, Some(clone(export))))
         },
-        launcher.InstallMode(..)
-            | launcher.ServingMode(..)
+        // A Store in a bucket is written where this launcher cannot see it.
+        ServingMode(_, serve) => if serve.activation == 0 && option.is_none(run.launch.seat) {
+            run.limit = Some(Limit(due: limit_due(l), written: None, measuring: true))
+            let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
+            list.push(mut out, MeasureWritten(op, take leaf, None))
+        },
+        launcher.InstallMode(..) | launcher.StoreControlMode(..) | launcher.ReaderMode(..) => (),
+    }
+}
+
+// The export that a limited helper writes, or `None` within for the group's own directory.
+fn written_directory(mode: launcher.Mode) -> Option[Option[String]] {
+    match mode {
+        PrepareMode(_, export, _) => Some(Some(clone(export))),
+        ServingMode(..) => Some(None),
+        launcher.DescribeMode(..)
+            | launcher.PreviewMode(..)
+            | launcher.InstallMode(..)
             | launcher.StoreControlMode(..)
-            | launcher.ReaderMode(..) => (),
+            | launcher.ReaderMode(..) => None,
     }
 }
 
@@ -844,17 +861,13 @@ fn limits_passed(mut l: State, mut out: List[Action]) {
             continue
         }
         let mut run = take held
-        let export = if let PrepareMode(_, export, _) = view run.launch.mode {
-            Some(clone(export))
-        } else {
-            None
-        }
+        let export = written_directory(run.launch.mode)
         if let Some(take name) = take export {
             if let Some(mut limit) = run.limit {
                 limit.measuring = true
             }
             let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-            list.push(mut out, MeasureExport(op, take leaf, take name))
+            list.push(mut out, MeasureWritten(op, take leaf, take name))
             put_run(mut l, op, take run)
         } else {
             put_run(mut l, op, take run)
@@ -874,7 +887,7 @@ fn stop_late(mut l: State, op: u64, mut out: List[Action]) {
         put_run(mut l, op, take run)
         list.push(
             mut out,
-            Complain("a helper of \(child.group.name) made no progress for \(seconds) s"),
+            Complain("a process of \(child.group.name) made no progress for \(seconds) s"),
         )
         signal_child(mut l, child, true, mut out)
     }
@@ -887,8 +900,8 @@ fn speaks(run: Run) -> bool noalloc {
     }
 }
 
-// Packs, journals and the report are all direct entries of an export.
-fn export_size(groups: Dir, path: String) -> Option[u64] waits {
+// Packs, journals and the report are all direct entries of a Store or an export.
+fn files_size(groups: Dir, path: String) -> Option[u64] waits {
     let Ok(take opened) = std.dir.entries(groups, Some(clone(path))) else {
         return None
     }
@@ -1350,7 +1363,11 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
         None
     }
     if let Some(why) = view run.stopped {
-        tell(mut out, Refused(clone(run.child), Image(clone(why))))
+        if let Serving(_) = run.child.role {
+            tell(mut out, Placed(clone(run.child), PlaceRefused("its first start was \(why)")))
+        } else {
+            tell(mut out, Refused(clone(run.child), Image(clone(why))))
+        }
     }
     ended(mut l, op, run.child, status, report, oom, mut out)
 }
@@ -1572,6 +1589,9 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
                 return
             }
         },
+    }
+    if let PlaceOpened(..) = view reply {
+        run.limit = None
     }
     put_run(mut l, op, take run)
     if let PlaceOpened(..) = view reply {
@@ -4313,8 +4333,11 @@ pub fn serve(
                         }
                         handle_report(mut l, ReportRead(op, take report), mut next)
                     },
-                    MeasureExport(op, group, export) => {
-                        let written = export_size(groups, "\(group)/\(export)")
+                    MeasureWritten(op, group, export) => {
+                        let written = match export {
+                            Some(name) => files_size(groups, "\(group)/\(name)"),
+                            None => files_size(groups, group),
+                        }
                         handle_report(mut l, ExportMeasured(op, written), mut next)
                     },
                     DrainStream(op) => {

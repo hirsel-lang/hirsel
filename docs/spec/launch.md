@@ -4801,7 +4801,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
   Preview answer once, so for them that is their whole time. A Prepare also makes progress
   by writing its export or by taking the orders of a row migration, so a long copy of a large
   Store runs on. The launcher then reports the helper as refused, with the reason, before its
-  end: the deploy fails at that step and OLD keeps serving.
+  end: the deploy fails at that step and OLD keeps serving. The first start of a group with
+  a Directory Store has the same limit until it opens, and makes progress by writing its
+  Store. The launcher reports the reason as `PlaceRefused` before its end. The first start of
+  a group with a seat has no such limit, because its Store is written in a bucket.
 
   An install start selects `Genesis` (activation 1 on an empty store) or
   `Standalone(v)` (install exactly at the next store version `v`). The check
