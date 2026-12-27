@@ -27,7 +27,8 @@
  * 4. Multi-threaded fallback (boot-owned block skipped, worker-owned block freed to worker heap).
  * 5. Tracing enabled (both buffer and header trace records emitted on fd 198).
  *
- * Then the mappings the boot thread keeps and the pages it returns, how a worker's page is found,
+ * Then the mappings the boot thread keeps and the pages it returns, that it can free what the
+ * compiler's parallel dispatch copied out of a worker, how a worker's page is found,
  * 4 and 8 workers at once on a boot heap they cannot write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
  * on a double free and on a write to a free block. */
 __asm__(".section .text.observer,\"ax\"\n"
@@ -43,6 +44,10 @@ __asm__(".section .text.observer,\"ax\"\n"
         ".section .text.free,\"ax\"\n"
         "heap_free:\n"
         ".include \"compiler/hirsel-compiler/native_heap.s\"\n"
+        ".section .text.dispatch,\"ax\"\n"
+        "dispatch:\n"
+        ".incbin \"parallel_dispatch.bin\"\n"
+        "dispatch_end:\n"
         ".section .text.observer,\"ax\"\n"
         "ret\n"
         ".att_syntax\n.text\n");
@@ -643,6 +648,43 @@ static void kept_mappings(void) {
 static void unmapped(Word base) {
     unsigned char resident;
     assert(mincore((void *)base, 4096, &resident) == -1 && errno == ENOMEM);
+}
+
+/* A list a worker made, after its two header words, and the header it returns. */
+static struct Out worker_list(Word *closure, Word worker) {
+    static _Alignas(16) Word block[1026];
+    static Word header[3] = {0, 8192, 8192};
+    assert(closure[0] == 11 && worker == 3);
+    header[0] = (Word)(block + 2);
+    memset(block + 2, 0x5a, 8192);
+    return (struct Out){(Word)header, 0};
+}
+
+/* The dispatch's last routine runs one worker and copies its list to a mapping. Its only call has
+ * no target until the compiler links it. */
+static void dispatched_list(void) {
+    extern unsigned char dispatch[], dispatch_end[];
+    unsigned char *entry = 0, *call = 0;
+    for (unsigned char *p = dispatch; p + 5 <= dispatch_end; p++) {
+        if (!memcmp(p, "\x55\x48\x89\xe5", 4)) entry = p;
+        if (!memcmp(p, "\xe8\0\0\0\0", 5)) {
+            assert(!call);
+            call = p;
+        }
+    }
+    assert(entry && call > entry);
+    Word page = (Word)call & -4096;
+    assert(!mprotect((void *)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC));
+    int32_t target = (int32_t)((Word)worker_list - (Word)(call + 5));
+    memcpy(call + 1, &target, 4);
+    reset_state(state);
+    Word got[3] = {0}, request[3] = {3, 11, 0};
+    Word failed = ((Word(*)(Word, Word *, Word *))entry)(0, got, request);
+    assert(!failed && got[1] == 8192);
+    for (Word i = 0; i < 1024; i++) assert(((Word *)got[0])[i] == 0x5a5a5a5a5a5a5a5aULL);
+    assert(!heap_free((void *)got[0]).status);
+    assert(state[CACHE_W] == 16 && state[CACHE_W + 2] == got[0] - 32);
+    empty_boot();
 }
 
 static void growth_charges(void) {
@@ -1507,6 +1549,7 @@ int main(void) {
 
     open_workers();
     kept_mappings();
+    dispatched_list();
     growth_charges();
     shared_growth();
     refuse_syscall(SYS_mmap);

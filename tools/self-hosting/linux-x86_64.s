@@ -4919,7 +4919,8 @@
     ja .Lbridge_fail_free
     mov [rax], rbx
     xor edx, edx
-    mov [rax + 8], rdx
+    # The caller of the dispatch is the one owner of what a worker hands back.
+    mov qword ptr [rax + 8], 1
     mov qword ptr [rax + 16], 255
     mov [rax + 24], rdx
     lea rdi, [rax + 32]
