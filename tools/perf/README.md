@@ -55,6 +55,23 @@ functions. `mine/whole_stack.md` keeps a row or a reason for every vein baseline
 sweep loses a workload's evidence, its rows keep their last figures, flagged with the kit
 those came from.
 
+`Priority` is `0.35 * share + 0.65 * bench gap leverage`. The share is the vein's cycle
+share, or its instruction share when no cycles were counted. The leverage sums, over the
+apps a vein is in, its cycle share there times `max(0, 1 - 1 / ratio)`, where `ratio` is how
+far Hirsel is behind that app's external peer. A run against the base kit is a regression
+check and never counts as a peer.
+
+A portable workload takes its ratio from its own paired run. A classic suite takes it from
+the newest live receipt for that suite, from the row of the case the miner profiles;
+`tools/perf/model/bench.hirsel` holds the map and the rule. A bench loses weight as it ages,
+when it measured another kit and when its receipt is unqualified. `VEINS.md` prints each one
+with its peer and `[fresh]`, `[stale]` or `[missing]`, and lists those to measure again
+under "Peer benches to run again". `mine/veins.json` has the same in `peer_benches` and
+`flags`, beside `weights` and `veins`.
+
+The live receipts are read from `--bench-dir`, or from the `live` directory beside the
+receipt directory when there is one.
+
 Useful forms are as follows.
 
 ```sh
@@ -69,6 +86,10 @@ bin/hirsel-perf "$POLICY" mine --workloads compiler,parquet --hosts box-1
 
 # render an existing receipt directory
 bin/hirsel-perf "$POLICY" mine --render /path/to/hirsel-perf-snapshots/mine
+
+# take the external peer ratios from another directory of live receipts
+bin/hirsel-perf "$POLICY" mine --render /path/to/scratch/mine \
+  --bench-dir /path/to/hirsel-perf-snapshots/live
 ```
 
 `git_line_diff` is excluded from ordinary admission. Forecast-only candidates do

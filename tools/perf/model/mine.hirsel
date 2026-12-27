@@ -283,6 +283,9 @@ pub fn compare_paired(
     Ok(take comparison)
 }
 
+/// The reference of a run that compares two kits. Its ratio finds regressions and is no peer gap.
+pub const BASE_KIT: String = "base kit"
+
 /// Fraction of the run's cycles above the peer. An interval crossing parity is unresolved.
 pub fn peer_gap(paired: Option[PairedEstimate]) -> Option[f64] {
     let Some(e) = paired else {
@@ -794,6 +797,7 @@ pub type Part {
     apps: List[String],
     functions: u64,
     sample_count: u64,
+    priority: f64,
     cycle_share: Option[f64],
     insn_share: Option[f64],
     leverage_score: Option[f64]
@@ -805,11 +809,20 @@ pub type Breakdown {
     functions: List[Part]
 }
 
+/// What one app gives a vein, before the division by all profiled apps.
+pub type AppShare {
+    workload_id: String,
+    cycle_share: Option[f64],
+    leverage_score: Option[f64]
+}
+
+/// `leverage_score` is the part of the cycles spent above the apps' external peers.
 pub type Vein {
     key: VeinKey,
     findings: List[JoinedFinding],
-    distinct_apps: u64,
+    apps: List[AppShare],
     sample_count: u64,
+    priority: f64,
     cycle_share: Option[f64],
     insn_share: Option[f64],
     leverage_score: Option[f64],
@@ -843,11 +856,23 @@ fn valid(f: JoinedFinding) -> bool {
     true
 }
 
-fn contribution(f: JoinedFinding) -> Option[f64] {
-    let (Some(share), Some(gap)) = (f.cycle_share, peer_gap(f.paired)) else {
+/// Never reads `f.paired`, which can be the ratio to the base kit.
+fn contribution(f: JoinedFinding, benches: Map[String, bench.PeerBench]) -> Option[f64] {
+    let (Some(share), Some(b)) = (f.cycle_share, map.get(benches, f.workload_id)) else {
         return None
     }
-    Some(share * gap)
+    bench.leverage(share, b)
+}
+
+/// How much a vein's priority takes from its share of every app's cycles, and how much from the
+/// cycles it spends above external peers. A vein no bench covers still ranks by its heat.
+pub const UNIVERSAL_WEIGHT: f64 = 0.35
+
+pub const BENCH_GAP_WEIGHT: f64 = 0.65
+
+fn priority_score(cycles: Option[f64], insns: Option[f64], leverage: Option[f64]) -> f64 {
+    let universal = option.unwrap_or(cycles, option.unwrap_or(insns, 0.0))
+    UNIVERSAL_WEIGHT * universal + BENCH_GAP_WEIGHT * option.unwrap_or(leverage, 0.0)
 }
 
 fn add_share(a: Option[f64], b: Option[f64]) -> Option[f64] {
@@ -892,8 +917,8 @@ fn location(f: JoinedFinding) -> Location {
 
 fn prefer(a: JoinedFinding, b: JoinedFinding) -> bool {
     let score = order.compare(
-        (score_key(contribution(a)), score_key(a.cycle_share), score_key(a.insn_share), a.samples),
-        (score_key(contribution(b)), score_key(b.cycle_share), score_key(b.insn_share), b.samples),
+        (score_key(a.cycle_share), score_key(a.insn_share), a.samples),
+        (score_key(b.cycle_share), score_key(b.insn_share), b.samples),
     )
     if score != Equal {
         return score == Greater
@@ -939,18 +964,18 @@ fn rank_order(a: Vein, b: Vein) -> Order {
     order.compare(
         (
             a.key.rest,
-            score_key(b.leverage_score),
+            order.key_f64(b.priority),
             score_key(b.cycle_share),
             score_key(b.insn_share),
-            b.distinct_apps,
+            list.len(b.apps),
             b.sample_count,
         ),
         (
             b.key.rest,
-            score_key(a.leverage_score),
+            order.key_f64(a.priority),
             score_key(a.cycle_share),
             score_key(a.insn_share),
-            a.distinct_apps,
+            list.len(a.apps),
             a.sample_count,
         ),
     )
@@ -985,8 +1010,8 @@ fn part(share: Option[f64], apps: u64) -> Option[f64] {
 fn part_order(a: Part, b: Part) -> Order {
     std.order.then(
         order.compare(
-            (score_key(b.leverage_score), score_key(b.cycle_share), score_key(b.insn_share)),
-            (score_key(a.leverage_score), score_key(a.cycle_share), score_key(a.insn_share)),
+            (order.key_f64(b.priority), score_key(b.cycle_share), score_key(b.insn_share)),
+            (order.key_f64(a.priority), score_key(a.cycle_share), score_key(a.insn_share)),
         ),
         order.compare((b.sample_count, clone(a.name)), (a.sample_count, clone(b.name))),
     )
@@ -995,6 +1020,7 @@ fn part_order(a: Part, b: Part) -> Order {
 /// The parts of `findings` by function, or by whose code they are.
 fn parts(
     findings: List[JoinedFinding],
+    benches: Map[String, bench.PeerBench],
     by_function: bool,
     cycle_apps: u64,
     insn_apps: u64,
@@ -1027,6 +1053,7 @@ fn parts(
                         apps: [],
                         functions: 0,
                         sample_count: 0,
+                        priority: 0.0,
                         cycle_share: None,
                         insn_share: None,
                         leverage_score: None,
@@ -1047,15 +1074,36 @@ fn parts(
         }
         out[i].cycle_share = add_share(out[i].cycle_share, part(f.cycle_share, cycle_apps))
         out[i].insn_share = add_share(out[i].insn_share, part(f.insn_share, insn_apps))
-        out[i].leverage_score = add_share(out[i].leverage_score, part(contribution(f), cycle_apps))
+        out[i]
+            .leverage_score = add_share(
+            out[i].leverage_score,
+            part(contribution(f, benches), cycle_apps),
+        )
+    }
+    for i in 0u64 .. list.len(out) {
+        out[i]
+            .priority = priority_score(out[i].cycle_share, out[i].insn_share, out[i].leverage_score)
     }
     list.sort_stable(mut out, part_order)
     out
 }
 
+/// The app furthest above its peer first, then the hottest.
+fn app_order(a: AppShare, b: AppShare) -> Order {
+    order.compare(
+        (score_key(b.leverage_score), score_key(b.cycle_share), clone(a.workload_id)),
+        (score_key(a.leverage_score), score_key(a.cycle_share), clone(b.workload_id)),
+    )
+}
+
 /// Groups findings by cause. A vein's shares are of all profiled apps together, each app weighing
-/// the same, so no share passes 1 however many apps the vein touches.
-pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
+/// the same, so no share passes 1 however many apps the vein touches. `benches` says how far each
+/// app is behind an external peer.
+pub fn cluster(findings: List[JoinedFinding], benches: List[bench.PeerBench]) -> List[Vein] {
+    let mut by_app: Map[String, bench.PeerBench] = map.new()
+    for b in benches {
+        map.put(mut by_app, clone(b.workload_id), clone(b))
+    }
     let mut out: List[Vein] = []
     let mut cycle_apps: Map[String, bool] = map.new()
     let mut insn_apps: Map[String, bool] = map.new()
@@ -1073,8 +1121,9 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
                 Vein(
                     key: clone(key),
                     findings: [],
-                    distinct_apps: 0,
+                    apps: [],
                     sample_count: 0,
+                    priority: 0.0,
                     leverage_score: None,
                     cycle_share: None,
                     insn_share: None,
@@ -1088,13 +1137,24 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
             )
         }
         let i = list.len(out) - 1
-        let count = list.len(out[i].findings)
-        if count == 0 || out[i].findings[count - 1].workload_id != f.workload_id {
-            out[i].distinct_apps += 1
+        let count = list.len(out[i].apps)
+        if count == 0 || out[i].apps[count - 1].workload_id != f.workload_id {
+            list.push(
+                mut out[i].apps,
+                AppShare(
+                    workload_id: clone(f.workload_id),
+                    cycle_share: None,
+                    leverage_score: None,
+                ),
+            )
         }
+        let a = list.len(out[i].apps) - 1
+        let gained = contribution(f, by_app)
+        out[i].apps[a].cycle_share = add_share(out[i].apps[a].cycle_share, f.cycle_share)
+        out[i].apps[a].leverage_score = add_share(out[i].apps[a].leverage_score, gained)
         out[i].cycle_share = add_share(out[i].cycle_share, f.cycle_share)
         out[i].insn_share = add_share(out[i].insn_share, f.insn_share)
-        out[i].leverage_score = add_share(out[i].leverage_score, contribution(f))
+        out[i].leverage_score = add_share(out[i].leverage_score, gained)
         list.push(mut out[i].findings, clone(f))
     }
     for i in 0u64 .. list.len(out) {
@@ -1102,11 +1162,14 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
         out[i].cycle_share = part(out[i].cycle_share, map.len(cycle_apps))
         out[i].insn_share = part(out[i].insn_share, map.len(insn_apps))
         out[i].leverage_score = part(out[i].leverage_score, map.len(cycle_apps))
+        out[i]
+            .priority = priority_score(out[i].cycle_share, out[i].insn_share, out[i].leverage_score)
+        list.sort_stable(mut out[i].apps, app_order)
         if out[i].key.rest {
             let found = view out[i].findings
             let made = Breakdown(
-                codes: parts(found, false, map.len(cycle_apps), map.len(insn_apps)),
-                functions: parts(found, true, map.len(cycle_apps), map.len(insn_apps)),
+                codes: parts(found, by_app, false, map.len(cycle_apps), map.len(insn_apps)),
+                functions: parts(found, by_app, true, map.len(cycle_apps), map.len(insn_apps)),
             )
             out[i].breakdown = Some(made)
         }
@@ -1120,6 +1183,13 @@ fn optional_share(mut b: std.json.Builder, name: String, share: Option[f64]) {
         Some(x) => std.json.builder_field_f64(mut b, name, x),
         None => std.json.builder_field_null(mut b, name),
     }
+}
+
+fn external_gap(f: JoinedFinding) -> Option[f64] {
+    if f.peer_name == BASE_KIT {
+        return None
+    }
+    peer_gap(f.paired)
 }
 
 pub fn json_site(mut b: std.json.Builder, f: JoinedFinding) {
@@ -1141,7 +1211,7 @@ pub fn json_site(mut b: std.json.Builder, f: JoinedFinding) {
     std.json.builder_field_u64(mut b, "lost_samples", f.lost_samples)
     optional_share(mut b, "cycle_share", f.cycle_share)
     optional_share(mut b, "insn_share", f.insn_share)
-    optional_share(mut b, "peer_gap", peer_gap(f.paired))
+    optional_share(mut b, "peer_gap", external_gap(f))
     if let Some(e) = f.paired {
         result.unwrap(std.json.builder_field_raw(mut b, "paired", measurement.json(e)))
     } else {
@@ -1168,9 +1238,10 @@ fn json_parts(mut b: std.json.Builder, name: String, parts: List[Part], most: u6
         std.json.builder_field_str(mut b, "code", code_name(p.code))
         std.json.builder_field_u64(mut b, "functions", p.functions)
         std.json.builder_field_u64(mut b, "sample_count", p.sample_count)
+        std.json.builder_field_f64(mut b, "priority", p.priority)
         optional_share(mut b, "cycle_share", p.cycle_share)
         optional_share(mut b, "insn_share", p.insn_share)
-        optional_share(mut b, "leverage_score", p.leverage_score)
+        optional_share(mut b, "bench_gap_leverage", p.leverage_score)
         std.json.builder_field_array(mut b, "apps")
         for app in p.apps {
             std.json.builder_string(mut b, app)
@@ -1181,26 +1252,71 @@ fn json_parts(mut b: std.json.Builder, name: String, parts: List[Part], most: u6
     std.json.end_array(mut b)
 }
 
-pub fn render_veins_json(veins: List[Vein]) -> String {
+fn json_bench(mut b: std.json.Builder, x: bench.PeerBench) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "workload_id", x.workload_id)
+    std.json.builder_field_str(mut b, "source", bench.source_name(x.source))
+    std.json.builder_field_str(mut b, "freshness", bench.freshness_name(bench.freshness(x)))
+    match x.found {
+        Ok(m) => {
+            std.json.builder_field_str(mut b, "peer_name", m.peer_name)
+            std.json.builder_field_str(mut b, "row", m.row)
+            std.json.builder_field_f64(mut b, "hirsel_vs_peer", m.ratio)
+            optional_share(mut b, "excess_above_peer", m.excess)
+            std.json.builder_field_f64(mut b, "weight", bench.weight(m))
+            std.json.builder_field_str(mut b, "kit_sha", m.kit_sha)
+            std.json.builder_field_u64(mut b, "measured_at", m.measured_at)
+            std.json.builder_field_bool(mut b, "qualified", m.qualified)
+        },
+        Error(why) => std.json.builder_field_str(mut b, "missing", why),
+    }
+    std.json.end_object(mut b)
+}
+
+/// `peer_benches` has every workload. `flags` has those whose peer must be measured again.
+pub fn render_veins_json(veins: List[Vein], benches: List[bench.PeerBench]) -> String {
     let mut b = std.json.builder()
-    std.json.begin_array(mut b)
+    std.json.begin_object(mut b)
+    std.json.builder_field_object(mut b, "weights")
+    std.json.builder_field_f64(mut b, "universal", UNIVERSAL_WEIGHT)
+    std.json.builder_field_f64(mut b, "bench_gap", BENCH_GAP_WEIGHT)
+    std.json.end_object(mut b)
+    std.json.builder_field_array(mut b, "flags")
+    for x in benches {
+        if let Some(why) = bench.flag(x) {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "workload_id", x.workload_id)
+            std.json.builder_field_str(mut b, "freshness", bench.freshness_name(bench.freshness(x)))
+            std.json.builder_field_str(mut b, "why", why)
+            std.json.end_object(mut b)
+        }
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "peer_benches")
+    for x in benches {
+        json_bench(mut b, x)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "veins")
     for v in veins {
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "pass", v.key.pass)
         std.json.builder_field_str(mut b, "reason", v.key.reason)
         std.json.builder_field_str(mut b, "kind", kind_name(v.key.kind))
         std.json.builder_field_u64(mut b, "sample_count", v.sample_count)
+        std.json.builder_field_f64(mut b, "priority", v.priority)
         optional_share(mut b, "cycle_share", v.cycle_share)
         optional_share(mut b, "insn_share", v.insn_share)
         std.json.builder_field_str(mut b, "owner", owner_name(v.owner))
-        optional_share(mut b, "leverage_score", v.leverage_score)
-        std.json.builder_field_u64(mut b, "distinct_apps", v.distinct_apps)
+        optional_share(mut b, "bench_gap_leverage", v.leverage_score)
+        std.json.builder_field_u64(mut b, "distinct_apps", list.len(v.apps))
         std.json.builder_field_array(mut b, "apps")
-        for i in 0u64 .. list.len(v.findings) {
-            let f = view v.findings[i]
-            if i == 0 || f.workload_id != v.findings[i - 1].workload_id {
-                std.json.builder_string(mut b, f.workload_id)
-            }
+        for a in v.apps {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "workload_id", a.workload_id)
+            optional_share(mut b, "cycle_share", a.cycle_share)
+            optional_share(mut b, "bench_gap_leverage", a.leverage_score)
+            std.json.end_object(mut b)
         }
         std.json.end_array(mut b)
         if let Some(made) = v.breakdown {
@@ -1219,6 +1335,7 @@ pub fn render_veins_json(veins: List[Vein]) -> String {
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
+    std.json.end_object(mut b)
     std.json.finish_builder(take b)
 }
 
@@ -1244,7 +1361,13 @@ pub fn markdown_site(mut out: String, f: JoinedFinding) {
     string.push(
         mut out, " · \(f.samples) exclusive samples (\(confidence(f))) · \(f.exclusive_period)/\(f.total_period) period",
     )
-    if let Some(gap) = peer_gap(f.paired) {
+    if f.peer_name == BASE_KIT {
+        if let Some(e) = f.paired {
+            string.push(mut out, " · ")
+            bench.push_ratio(mut out, e.cycles_ratio)
+            string.push(mut out, " of the base kit")
+        }
+    } else if let Some(gap) = external_gap(f) {
         string.push(mut out, " · peer gap ")
         std.float.push_fixed64(mut out, 100.0 * gap, 2u64)
         string.push(mut out, "%")
@@ -1260,40 +1383,93 @@ pub fn markdown_site(mut out: String, f: JoinedFinding) {
 }
 
 const VEIN_HEADER: String =
-    "| Kind | Pass | Reason | Owner | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---|---:|---:|---:|---:|---:|\n"
+    "| Kind | Pass | Reason | Owner | Apps | Samples | Priority | Cycle share | Instruction share | Bench gap leverage | Peer bench |\n|---|---|---|---|---:|---:|---:|---:|---:|---:|---|\n"
 
-fn push_shares(mut out: String, shares: List[Option[f64]]) {
-    for value in shares {
+/// How many apps' benches a vein's row names.
+const TOP_BENCHES: u64 = 2u64
+
+fn push_shares(
+    mut out: String,
+    priority: f64,
+    cycles: Option[f64],
+    insns: Option[f64],
+    leverage: Option[f64],
+) {
+    for value in [Some(priority), cycles, insns, leverage] {
         match value {
             Some(x) => std.float.push_fixed64(mut out, x, 5u64),
             None => string.push(mut out, "—"),
         }
         string.push(mut out, " | ")
     }
-    string.push(mut out, "\n")
 }
 
-fn vein_row(mut out: String, v: Vein) {
+fn vein_row(mut out: String, v: Vein, benches: List[bench.PeerBench]) {
     let k = view v.key
     string.push(
-        mut out, "| \(kind_name(k.kind)) | \(cell(k.pass)) | \(cell(k.reason)) | \(owner_name(v.owner)) | \(v.distinct_apps) | \(v.sample_count) | ",
+        mut out, "| \(kind_name(k.kind)) | \(cell(k.pass)) | \(cell(k.reason)) | \(owner_name(v.owner)) | \(list.len(v.apps)) | \(v.sample_count) | ",
     )
-    push_shares(mut out, [v.cycle_share, v.insn_share, v.leverage_score])
+    push_shares(mut out, v.priority, v.cycle_share, v.insn_share, v.leverage_score)
+    for i in 0u64 .. order.min(list.len(v.apps), TOP_BENCHES) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        let id = view v.apps[i].workload_id
+        let mut said = "\(id) [missing]"
+        for b in benches {
+            if b.workload_id == id {
+                said = bench.label(b)
+            }
+        }
+        string.push(mut out, cell(said))
+    }
+    if list.len(v.apps) > TOP_BENCHES {
+        string.push(mut out, ", +\(list.len(v.apps) - TOP_BENCHES)")
+    }
+    string.push(mut out, " |\n")
+}
+
+fn flag_table(mut out: String, benches: List[bench.PeerBench]) {
+    let mut any = false
+    for b in benches {
+        let Some(why) = bench.flag(b) else {
+            continue
+        }
+        if !any {
+            any = true
+            string.push(
+                mut out,
+                "\n## Peer benches to run again\n\nA missing bench gives its workload no leverage. A stale one gives the part under Counts.\n\n| Workload | Peer bench | Source | Kit | Counts | Why |\n|---|---|---|---|---:|---|\n",
+            )
+        }
+        string.push(
+            mut out, "| \(cell(b.workload_id)) | \(cell(bench.label(b))) | \(bench.source_name(b.source)) | ",
+        )
+        match b.found {
+            Ok(m) => {
+                string.push(mut out, "\(cell(m.kit_sha)) | ")
+                std.float.push_fixed64(mut out, bench.weight(m), 2u64)
+            },
+            Error(_) => string.push(mut out, "— | —"),
+        }
+        string.push(mut out, " | \(cell(why)) |\n")
+    }
 }
 
 fn breakdown_tables(mut out: String, v: Vein, made: Breakdown) {
     string.push(
-        mut out, "\n### \(kind_name(v.key.kind)) · \(cell(v.key.pass)) \(cell(v.key.reason)), by code\n\n| Code | Functions | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---:|---:|---:|---:|---:|---:|\n",
+        mut out, "\n### \(kind_name(v.key.kind)) · \(cell(v.key.pass)) \(cell(v.key.reason)), by code\n\n| Code | Functions | Apps | Samples | Priority | Cycle share | Instruction share | Bench gap leverage |\n|---|---:|---:|---:|---:|---:|---:|---:|\n",
     )
     for p in made.codes {
         string.push(
             mut out, "| \(cell(p.name)) | \(p.functions) | \(list.len(p.apps)) | \(p.sample_count) | ",
         )
-        push_shares(mut out, [p.cycle_share, p.insn_share, p.leverage_score])
+        push_shares(mut out, p.priority, p.cycle_share, p.insn_share, p.leverage_score)
+        string.push(mut out, "\n")
     }
     let shown = order.min(list.len(made.functions), TOP_PARTS)
     string.push(
-        mut out, "\nTop \(shown) of \(list.len(made.functions)) functions:\n\n| Function | Code | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---:|---:|---:|---:|\n",
+        mut out, "\nTop \(shown) of \(list.len(made.functions)) functions:\n\n| Function | Code | Apps | Samples | Priority | Cycle share | Instruction share | Bench gap leverage |\n|---|---|---|---:|---:|---:|---:|---:|\n",
     )
     for i in 0u64 .. shown {
         let p = view made.functions[i]
@@ -1305,11 +1481,12 @@ fn breakdown_tables(mut out: String, v: Vein, made: Breakdown) {
             string.push(mut out, cell(p.apps[n]))
         }
         string.push(mut out, " | \(p.sample_count) | ")
-        push_shares(mut out, [p.cycle_share, p.insn_share, p.leverage_score])
+        push_shares(mut out, p.priority, p.cycle_share, p.insn_share, p.leverage_score)
+        string.push(mut out, "\n")
     }
 }
 
-fn report(veins: List[Vein], details: bool) -> String {
+fn report(veins: List[Vein], benches: List[bench.PeerBench], details: bool) -> String {
     let mut out = if details {
         "# Optimization veins\n\n"
     } else {
@@ -1317,24 +1494,29 @@ fn report(veins: List[Vein], details: bool) -> String {
     }
     string.push(
         mut out,
-        "Shares are of all profiled apps together, each app weighing the same. Paired leverage is the part of those cycles spent above the peer.\n\n",
+        "Shares are of all profiled apps together, each app weighing the same. Bench gap leverage is the part of those cycles spent above an external peer, less what a stale bench loses. Priority is ",
     )
+    std.float.push_fixed64(mut out, UNIVERSAL_WEIGHT, 2u64)
+    string.push(mut out, " of the cycle share plus ")
+    std.float.push_fixed64(mut out, BENCH_GAP_WEIGHT, 2u64)
+    string.push(mut out, " of the leverage. A peer bench is Hirsel's cost over the peer's.\n\n")
     string.push(mut out, VEIN_HEADER)
     let mut rest = false
     for v in veins {
         if v.key.rest {
             rest = true
         } else {
-            vein_row(mut out, v)
+            vein_row(mut out, v, benches)
         }
     }
+    flag_table(mut out, benches)
     if rest {
         string.push(
             mut out, "\n## Everything else\n\nFunctions below each app's \(HOT_FUNCTIONS) hottest, and samples no function claims. These rows have no single cause.\n\n\(VEIN_HEADER)",
         )
         for v in veins {
             if v.key.rest {
-                vein_row(mut out, v)
+                vein_row(mut out, v, benches)
             }
         }
         for v in veins {
@@ -1360,10 +1542,10 @@ fn report(veins: List[Vein], details: bool) -> String {
     out
 }
 
-pub fn render_veins_markdown(veins: List[Vein]) -> String {
-    report(veins, true)
+pub fn render_veins_markdown(veins: List[Vein], benches: List[bench.PeerBench]) -> String {
+    report(veins, benches, true)
 }
 
-pub fn render_latest(veins: List[Vein]) -> String {
-    report(veins, false)
+pub fn render_latest(veins: List[Vein], benches: List[bench.PeerBench]) -> String {
+    report(veins, benches, false)
 }

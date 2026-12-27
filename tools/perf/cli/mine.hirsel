@@ -335,6 +335,11 @@ fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
     )
 }
 
+// The case name of a portable workload's receipt, and the kit of a reference that is no Hirsel kit.
+const PORTABLE_CASE: String = "portable"
+
+const EXTERNAL_KIT: String = "external"
+
 fn mine_dir(d: Dir, path: String, create: bool) -> Result[Dir, Fail] waits {
     let name = data_path(d, path)?
     if create {
@@ -361,6 +366,109 @@ fn data_path(d: Dir, path: String) -> Result[String, Fail] waits {
         return Error(Invalid("\(path) outside data grant \(root)"))
     }
     Ok(string.from(rel))
+}
+
+/// The live receipts beside the miner's own, or where `--bench-dir` says. Only a named directory
+/// has to exist.
+fn bench_dir(d: Dir, path: String, named: Option[String]) -> Result[Option[Dir], Fail] waits {
+    if let Some(name) = named {
+        return Ok(Some(mine_dir(d, name, false)?))
+    }
+    let beside = match string.rsplit_once(path, "/") {
+        Some((parent, _)) => "\(parent)/live",
+        None => "live",
+    }
+    Ok(result.ok(mine_dir(d, beside, false)))
+}
+
+// A receipt that cannot be read leaves its suite without a bench, which the report flags.
+fn live_receipts(dir: Option[Dir]) -> List[model.live.Receipt] waits {
+    let mut out: List[model.live.Receipt] = []
+    let Some(d) = dir else {
+        return out
+    }
+    let mut entries: List[std.dir.Entry] = []
+    let _ = std.dir.list(d, mut entries, None)
+    for entry in entries {
+        if string.ends_with(entry.name, ".json") {
+            if let Ok(raw) = need_text(d, entry.name, EVIDENCE_OUTPUT_MAX) {
+                if let Ok(take receipt) = model.live.read(raw) {
+                    list.push(mut out, take receipt)
+                }
+            }
+        }
+    }
+    take out
+}
+
+/// How far a workload the miner ran beside an external peer is behind it. A run against the base
+/// kit gives None.
+fn mined_pair(row: MineReceipt, kit: String, now: u64) -> Option[model.bench.PeerBench] {
+    let (Some(run), Some(peer), Some(t)) = (row.candidate, row.reference, row.timing) else {
+        return None
+    }
+    let external = row.case_name == PORTABLE_CASE || peer.kit_sha == EXTERNAL_KIT
+    if !external || model.mine.pair_gate(run, peer) != model.mine.DigestMatched {
+        return None
+    }
+    let mut ratio = t.median_cycle_ratio
+    let mut low: Option[f64] = None
+    for f in row.findings {
+        if let Some(e) = f.paired {
+            ratio = e.cycles_ratio
+            low = Some(e.cycles_low)
+            break
+        }
+    }
+    Some(model.bench.from_pair(
+        row.id,
+        peer.peer_name,
+        ratio,
+        low,
+        run.kit_sha,
+        row.recorded,
+        kit,
+        now,
+    ))
+}
+
+/// One bench for each workload of the portfolio and each receipt. The miner's own run beside a
+/// peer is of the profiled program on the profiled kit, so it goes before a live receipt.
+pub fn peer_benches(
+    rows: List[MineReceipt],
+    planned: List[String],
+    live: List[model.live.Receipt],
+    kit: String,
+    now: u64,
+) -> List[model.bench.PeerBench] {
+    let mut ids = clone(planned)
+    for row in rows {
+        if !list.contains(ids, row.id) {
+            list.push(mut ids, clone(row.id))
+        }
+    }
+    let mut out: List[model.bench.PeerBench] = []
+    for id in ids {
+        let mut found: Option[model.bench.PeerBench] = None
+        for row in rows {
+            if row.id == id {
+                found = mined_pair(row, kit, now)
+            }
+        }
+        if option.is_none(found) {
+            if let Some(c) = model.bench.case_of(id) {
+                found = Some(model.bench.from_live(c, live, kit, now))
+            }
+        }
+        list.push(
+            mut out,
+            option.unwrap_or(
+                found,
+                model.bench.missing(id, MinedPair, "the miner has no run beside its peer"),
+            ),
+        )
+    }
+    take out
 }
 
 fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] waits {
@@ -412,7 +520,10 @@ fn receipt_digest(r: model.mine.WorkloadReceipt) -> Option[String] {
     }
 }
 
-pub fn mine_markdown(rows: List[MineReceipt]) -> (String, String, u64) {
+pub fn mine_markdown(
+    rows: List[MineReceipt],
+    benches: List[model.bench.PeerBench],
+) -> (String, String, u64) {
     let mut findings: List[model.mine.JoinedFinding] = []
     let mut table =
         "\n## Live portfolio\n\n| Workload | Host / P-core | Reference | instructions:u ± MAD | cycles:u ± MAD | Paired cycles B/A · MAD | Digest | Peak samples |\n|---|---|---|---:|---:|---|---|---:|\n"
@@ -470,9 +581,9 @@ pub fn mine_markdown(rows: List[MineReceipt]) -> (String, String, u64) {
             string.push(mut details, "- \(mine_cell(msg))\n")
         }
     }
-    let veins = model.mine.cluster(findings)
-    let json = model.mine.render_veins_json(veins)
-    let md = model.mine.render_veins_markdown(veins)
+    let veins = model.mine.cluster(findings, benches)
+    let json = model.mine.render_veins_json(veins, benches)
+    let md = model.mine.render_veins_markdown(veins, benches)
     ("\(md)\(table)\(details)", json, list.len(veins))
 }
 
@@ -551,9 +662,27 @@ fn publish_mine(
     env: Env,
     path: String,
     d: Dir,
+    live: Option[Dir],
     rows: List[MineReceipt],
 ) -> Result[Report, Fail] waits {
-    let (md, json, n) = mine_markdown(clone(rows))
+    let portfolio = mine.manifest.load_portfolio(env.data)
+    let mut ids: List[String] = []
+    if let Ok(p) = portfolio {
+        for w in p.workloads {
+            list.push(mut ids, clone(w.id))
+        }
+    }
+    let mut kits: List[String] = []
+    for row in rows {
+        if let Some(receipt) = row.candidate {
+            if model.mine.digest_gate(receipt) == model.mine.DigestMatched {
+                list.push(mut kits, clone(receipt.kit_sha))
+            }
+        }
+    }
+    let kit = coverage_kit(kits)
+    let benches = peer_benches(rows, ids, live_receipts(live), kit, env.now)
+    let (md, json, n) = mine_markdown(clone(rows), benches)
     let ranked = runtime_board(env, d, rows)
     let runtime_json = model.whole_stack.render_json(clone(ranked))
     let runtime_md = model.whole_stack.render_markdown(ranked)
@@ -572,11 +701,9 @@ fn publish_mine(
     put(d, "VEINS.md", preserve_snapshot(old_md, combined, "veins"))?
     let mut inputs: List[model.coverage.Workload] = []
     let mut findings: List[model.mine.JoinedFinding] = []
-    let mut kits: List[String] = []
     for row in rows {
         if let Some(receipt) = row.candidate {
             if model.mine.digest_gate(receipt) == model.mine.DigestMatched {
-                list.push(mut kits, clone(receipt.kit_sha))
                 list.push(
                     mut inputs,
                     model.coverage.Workload(
@@ -590,8 +717,7 @@ fn publish_mine(
             list.push(mut findings, clone(finding))
         }
     }
-    let planned = planned_axes(rows, mine.manifest.load_portfolio(env.data))
-    let kit = coverage_kit(kits)
+    let planned = planned_axes(rows, portfolio)
     if kit != "" && !list.is_empty(inputs) {
         let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings, planned)
         if matrix.active_workloads > 0u64 {
@@ -1989,7 +2115,7 @@ fn timed_receipt(
     let t = evaluate_interleaved_ab(j.id, j.cpu, j.load, r.rounds, DEFAULT_MAX_MAD)
     let external = !j.compare && f.peer != ""
     let label = if j.compare {
-        "base kit"
+        model.mine.BASE_KIT
     } else {
         clone(f.reference)
     }
@@ -2002,7 +2128,7 @@ fn timed_receipt(
         j,
         w,
         if external {
-            "external"
+            EXTERNAL_KIT
         } else {
             clone(ids[1])
         },
@@ -2854,7 +2980,7 @@ fn mine_portable_receipt(
         wasm32_digest: None,
     )
     let mut r = empty_receipt(j.id, j.box, now)
-    r.case_name = "portable"
+    r.case_name = PORTABLE_CASE
     r.status = "measured"
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
@@ -3331,6 +3457,7 @@ fn sweep(
     env: Env,
     planned: mine.driver.MineSweepPlan,
     path: String,
+    live: Option[Dir],
     compare: bool,
     plan_only: bool,
 ) -> Result[Report, Fail] waits {
@@ -3535,5 +3662,5 @@ fn sweep(
         }
     }
     put(d, "index.json", model.measurement.json(ids))?
-    publish_mine(env, path, d, rows)
+    publish_mine(env, path, d, live, rows)
 }

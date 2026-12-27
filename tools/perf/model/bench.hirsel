@@ -1,0 +1,285 @@
+// How far each mined workload is behind another implementation. A run against the base kit finds
+// regressions and says nothing here: 1.00x of our own last kit is not parity with a peer.
+
+pub const DAY_S: u64 = 86400u64
+
+/// The age at which a measurement counts half.
+const HALF_AGE_S: u64 = 7u64 * DAY_S
+
+/// What a measurement keeps when another kit made it, and when its bench did not qualify it.
+const OTHER_KIT: f64 = 0.7
+
+const UNQUALIFIED: f64 = 0.7
+
+/// The live row that runs the program the miner profiles for a workload.
+///
+/// A suite's receipt has many rows and the profile is of one case, so that case's own row is the
+/// suite's ratio. A geomean would mix in programs whose cycles are not in the profile, and the
+/// worst row would blame decode for what encode costs. When several rows have the name, the one
+/// furthest behind counts. `compiler` builds a project no peer can build, so its row is the same
+/// job on other programs.
+pub type Case: key {
+    workload_id: String,
+    suite: String,
+    row: String
+}
+
+pub fn cases() -> List[Case] {
+    let mut out: List[Case] = []
+    for (
+        id,
+        suite,
+        row,
+    ) in [
+        ("http", "http", "h1/plaintext-x16"),
+        ("store_keynote2", "store-micro", "store/r3"),
+        ("codecs", "codecs", "flate/decompress-deflate-1m"),
+        ("awfy_langarena", "awfy", "Richards"),
+        ("json", "json", "sums-plain/decode"),
+        ("physics", "physics", "crowd/scene-0"),
+        ("parquet", "parquet", "taxi/zstd/proj/w16"),
+        ("public_crypto", "quic-tls-crypto/public-crypto", "x25519/agree-rfc7748"),
+        ("compiler", "language-index", "compile-96-programs"),
+    ] {
+        list.push(mut out, Case(workload_id: clone(id), suite: clone(suite), row: clone(row)))
+    }
+    out
+}
+
+pub fn case_of(workload_id: String) -> Option[Case] {
+    for c in cases() {
+        if c.workload_id == workload_id {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+/// Where a ratio comes from: a live bench receipt, or the miner's own run beside the peer.
+pub type Source: key = LiveBench | MinedPair
+
+pub fn source_name(s: Source) -> String {
+    match s {
+        LiveBench => "live",
+        MinedPair => "mined",
+    }
+}
+
+pub type Freshness: key = Fresh | Stale | Missing
+
+pub fn freshness_name(f: Freshness) -> String {
+    match f {
+        Fresh => "fresh",
+        Stale => "stale",
+        Missing => "missing",
+    }
+}
+
+/// `ratio` is Hirsel's cost over the peer's. `excess` is the part of Hirsel's cycles above the
+/// peer, or None when Hirsel looks behind and the measurement does not prove it.
+pub type Measured {
+    peer_name: String,
+    row: String,
+    ratio: f64,
+    excess: Option[f64],
+    kit_sha: String,
+    measured_at: u64,
+    qualified: bool,
+    same_kit: bool,
+    age_s: u64
+}
+
+pub type PeerBench {
+    workload_id: String,
+    source: Source,
+    found: Result[Measured, String]
+}
+
+pub fn excess_above(ratio: f64) -> f64 {
+    if !float.is_finite(ratio) || ratio <= 1.0 {
+        return 0.0
+    }
+    1.0 - 1.0 / ratio
+}
+
+/// Live receipts shorten a kit's revision.
+fn same_kit(a: String, b: String) -> bool {
+    string.byte_len(a) >= 7
+        && string.byte_len(b) >= 7
+        && (string.starts_with(a, b) || string.starts_with(b, a))
+}
+
+fn age(at: u64, now: u64) -> u64 {
+    // A bench can finish after the sweep that reads it began.
+    int.saturating_sub(now, at)
+}
+
+/// The part of its gap a measurement still vouches for: 1 when new, falling smoothly with age.
+pub fn weight(m: Measured) -> f64 {
+    let half: f64 = float.from_int(HALF_AGE_S)
+    let mut w = half / (half + float.from_int(m.age_s))
+    if !m.same_kit {
+        w = w * OTHER_KIT
+    }
+    if !m.qualified {
+        w = w * UNQUALIFIED
+    }
+    w
+}
+
+pub fn freshness(b: PeerBench) -> Freshness {
+    match b.found {
+        Ok(m) => if m.same_kit && m.age_s <= DAY_S {
+            Fresh
+        } else {
+            Stale
+        },
+        Error(_) => Missing,
+    }
+}
+
+/// The part of `cycle_share` spent above the peer, by how far the bench can be trusted.
+pub fn leverage(cycle_share: f64, b: PeerBench) -> Option[f64] {
+    match b.found {
+        Ok(m) => match m.excess {
+            Some(x) if x > 0.0 => Some(cycle_share * x * weight(m)),
+            Some(_) | None => None,
+        },
+        Error(_) => None,
+    }
+}
+
+/// The bench of a classic workload from the newest receipt of its suite.
+pub fn from_live(c: Case, receipts: List[live.Receipt], kit: String, now: u64) -> PeerBench {
+    let mut newest: Option[live.Receipt] = None
+    for r in receipts {
+        if r.suite != c.suite {
+            continue
+        }
+        let later = match newest {
+            Some(held) => r.measured_at > held.measured_at,
+            None => true,
+        }
+        if later {
+            newest = Some(clone(r))
+        }
+    }
+    let found = match newest {
+        None => Error("no live receipt for \(c.suite)"),
+        Some(r) if r.refusal != "" => Error("the \(c.suite) receipt has \(r.refusal)"),
+        Some(
+            r,
+        ) if r.measured_at
+            > int.saturating_add(
+                now,
+                DAY_S,
+            ) => Error("the \(c.suite) receipt is dated in the future"),
+        Some(r) => {
+            let mut worst: Option[live.Row] = None
+            for x in r.rows {
+                let further = match worst {
+                    Some(held) => x.ratio > held.ratio,
+                    None => true,
+                }
+                if x.workload == c.row && further {
+                    worst = Some(clone(x))
+                }
+            }
+            match worst {
+                None => Error("the \(c.suite) receipt has no usable row \(c.row)"),
+                Some(
+                    x,
+                ) => Ok(Measured(
+                    peer_name: clone(x.peer_name),
+                    row: clone(x.workload),
+                    ratio: x.ratio,
+                    excess: Some(excess_above(x.ratio)),
+                    kit_sha: clone(r.kit_sha),
+                    measured_at: r.measured_at,
+                    qualified: r.qualified,
+                    same_kit: same_kit(r.kit_sha, kit),
+                    age_s: age(r.measured_at, now),
+                )),
+            }
+        },
+    }
+    PeerBench(workload_id: clone(c.workload_id), source: LiveBench, found: found)
+}
+
+/// The bench of a workload the miner ran beside its peer. `low` is the least the ratio can be.
+/// Without it the ratio is shown and carries no leverage.
+pub fn from_pair(
+    workload_id: String,
+    peer_name: String,
+    ratio: f64,
+    low: Option[f64],
+    kit_sha: String,
+    measured_at: u64,
+    kit: String,
+    now: u64,
+) -> PeerBench {
+    let proven = excess_above(option.unwrap_or(low, 1.0))
+    PeerBench(
+        workload_id: clone(workload_id),
+        source: MinedPair,
+        found: Ok(Measured(
+            peer_name: clone(peer_name),
+            row: clone(workload_id),
+            ratio: ratio,
+            excess: if ratio > 1.0 && proven <= 0.0 {
+                None
+            } else {
+                Some(proven)
+            },
+            kit_sha: clone(kit_sha),
+            measured_at: measured_at,
+            qualified: true,
+            same_kit: same_kit(kit_sha, kit),
+            age_s: age(measured_at, now),
+        )),
+    )
+}
+
+pub fn missing(workload_id: String, source: Source, why: String) -> PeerBench {
+    PeerBench(workload_id: clone(workload_id), source: source, found: Error(clone(why)))
+}
+
+/// Why a workload's peer has to be measured again, or None.
+pub fn flag(b: PeerBench) -> Option[String] {
+    let m = match b.found {
+        Ok(m) => m,
+        Error(why) => return Some(clone(why)),
+    }
+    if freshness(b) == Fresh || b.source == MinedPair && m.ratio <= 1.0 {
+        return None
+    }
+    let mut why = if m.same_kit {
+        "\(m.age_s / DAY_S) days old"
+    } else {
+        "measured on another kit"
+    }
+    if !m.qualified {
+        string.push(mut why, ", not qualified by its bench")
+    }
+    if m.ratio > 1.0 {
+        string.push(mut why, ", behind the peer")
+    }
+    Some(why)
+}
+
+pub fn push_ratio(mut out: String, ratio: f64) {
+    std.float.push_fixed64(mut out, ratio, 2u64)
+    string.push(mut out, "x")
+}
+
+/// `http 3.29x Axum [stale]`
+pub fn label(b: PeerBench) -> String {
+    let mut out = clone(b.workload_id)
+    if let Ok(m) = b.found {
+        string.push(mut out, " ")
+        push_ratio(mut out, m.ratio)
+        string.push(mut out, " \(m.peer_name)")
+    }
+    string.push(mut out, " [\(freshness_name(freshness(b)))]")
+    out
+}
