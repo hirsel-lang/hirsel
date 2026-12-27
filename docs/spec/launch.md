@@ -502,7 +502,7 @@ App, `--workspace`, `--inputs`, `--recipe`, `--emit recipe`, `--remote`,
 `--logical-charge-report` and the settings `build.workers` and `build.native.instance_limit`.
 
 The manifest names the Place's release recipe. Recipes do not yet carry Runner's layouts, so a
-build that `--emit recipe` refuses with `unsupported CoreIR layout` is refused with the same reason
+build that `--emit recipe` refuses for a value it cannot carry is refused with the same reason
 here, and writes neither file.
 
 - `describe` is the preview child's `Describe`: digest, target, `n_place` and
