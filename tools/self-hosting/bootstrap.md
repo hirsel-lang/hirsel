@@ -177,7 +177,8 @@ hirsel self-host check
 
 It puts the whole program together as a stage does, checks it for this machine and prints the first
 refusal with its file and line. Files of the packages under `compiler/` are named within their
-package. It generates no code and stages no kit, so a fault that only code generation finds still
+package. Then it checks secret-tool, place-starter, dev-control and hirsel-lsp, which a stage
+compiles from sources of their own, and starts a refusal with the name of the helper. It generates no code and stages no kit, so a fault that only code generation finds still
 needs a stage. As with `hirsel check`, the compiler is that of the kit that runs it, not the
 checkout's.
 
