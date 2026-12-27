@@ -421,3 +421,304 @@ fn unneeded(
     }
     gone
 }
+
+// The body with what each loop worth a copy computes handed, as parameters, to the blocks it
+// leaves for early, so that a copy can leave for them too.
+fn closed_exits(b: ir.Body, f: PrFlow, s: Sums, loops: List[Turning]) -> Option[ir.Body] {
+    let mut owned: Option[ir.Body] = None
+    let mut idom: List[u64] = ir.empty_list()
+    let mut closed: List[bool] = ir.empty_list()
+    for q in view loops {
+        if loop_size(b, q) > LOOP_INSTS || !natural_loop(f, q) {
+            continue
+        }
+        let u = turned(b, s, q)
+        if leaves_alone(b, f, q, u) {
+            continue
+        }
+        let Some(c) = counted(b, s, q, u) else {
+            continue
+        }
+        if b.task_base != 0 && option.is_none(turn_steps(b, f, q, c)) {
+            continue
+        }
+        if list.is_empty(idom) {
+            idom = pr_idoms(f, list.len(b.blocks))
+            ir.fill(mut closed, list.len(b.blocks), false)
+        }
+        let Some(exits) = exits_to_close(b, f, idom, q, u, mut closed) else {
+            continue
+        }
+        if option.is_none(view owned) {
+            owned = Some(ir.dup(b))
+        }
+        if let Some(mut w) = owned {
+            for x in exits {
+                close_exit(b, f, idom, u, x, mut w)
+            }
+        }
+    }
+    take owned
+}
+
+// The blocks loop `q` leaves for early past which something reads what it computes, or None
+// when such a reader can be reached around them. `closed` marks the blocks another exit names
+// values for already.
+fn exits_to_close(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    q: Turning,
+    u: Turned,
+    mut closed: List[bool],
+) -> Option[List[u64]] {
+    let mut early: List[u64] = ir.empty_list()
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(b.blocks), false)
+    for t in q.blocks {
+        if closed[t] {
+            return None
+        }
+        for x in f.succs[t] {
+            if !q.inside[x] && t != q.head && !seen[x] {
+                seen[x] = true
+                ir.push(mut early, x)
+            }
+        }
+    }
+    let mut pending = clone(early)
+    let mut exits: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut pending) {
+        for x in f.succs[t] {
+            if !q.inside[x] && !seen[x] {
+                seen[x] = true
+                ir.push(mut pending, x)
+            }
+        }
+        block_uses(b, t, mut uses)
+        let mut reads = false
+        for v in uses {
+            reads = reads || u.within[v]
+        }
+        if !reads {
+            continue
+        }
+        let mut from = PR_NONE
+        for x in early {
+            if pr_dominates(idom, x, t) {
+                from = x
+            }
+        }
+        if from == PR_NONE || f.exc[from] {
+            return None
+        }
+        for p in f.preds[from] {
+            if !q.inside[p] {
+                return None
+            }
+        }
+        let mut had = false
+        for x in exits {
+            had = had || x == from
+        }
+        if !had {
+            ir.push(mut exits, from)
+        }
+    }
+    for t in f.order {
+        for x in exits {
+            if closed[t] && pr_dominates(idom, x, t) {
+                return None
+            }
+        }
+    }
+    for t in f.order {
+        for x in exits {
+            if pr_dominates(idom, x, t) {
+                closed[t] = true
+            }
+        }
+    }
+    Some(take exits)
+}
+
+fn block_uses(b: ir.Body, t: u64, mut uses: List[u64]) {
+    let mut defs: List[u64] = ir.empty_list()
+    ir.clear(mut uses)
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        ir.operands(b, b.insts[i], mut uses, mut defs)
+    }
+    ir.terminator_uses(b, t, mut uses)
+}
+
+// Gives block `x` a parameter for each value of the loop read there or past it.
+fn close_exit(b: ir.Body, f: PrFlow, idom: List[u64], u: Turned, x: u64, mut w: ir.Body) {
+    let mut k = Copied(
+        value: ir.empty_list(),
+        address: ir.empty_list(),
+        block: ir.empty_list(),
+        out: ir.empty_list(),
+        flushes: PR_NONE,
+    )
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    let mut inside: List[u64] = ir.empty_list()
+    let mut was: List[ir.ValueId] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut params: List[ir.ValueId] = ir.empty_list()
+    let had = b.blocks[x].params
+    for i in int.widen(had.start) .. ir.end(had) {
+        ir.push(mut params, b.pool[i])
+    }
+    for t in f.order {
+        if !pr_dominates(idom, x, t) {
+            continue
+        }
+        ir.push(mut inside, t)
+        block_uses(b, t, mut uses)
+        for v in uses {
+            if u.within[v] && k.value[v] == v {
+                let named = fresh_value(mut w)
+                k.value[v] = ir.value_name(named)
+                ir.push(mut was, value_of(v))
+                ir.push(mut params, named)
+            }
+        }
+    }
+    let opened = pk_pool(mut w, params)
+    w.blocks[x].params = opened
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        if int.widen(edge.target.id) != x {
+            continue
+        }
+        let mut args: List[ir.ValueId] = ir.empty_list()
+        for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+            ir.push(mut args, b.pool[i])
+        }
+        ir.extend(mut args, was)
+        let passed = pk_pool(mut w, args)
+        w.edges[e].args = passed
+    }
+    // An address computed from one of them gets a row of its own, as the loop may use the row.
+    let mut renamed = clone(u.within)
+    let mut defs: List[u64] = ir.empty_list()
+    for t in inside {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut uses)
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+            let mut reads = false
+            for v in uses {
+                reads = reads || renamed[v]
+            }
+            if reads {
+                let next = closed_inst(b, mut k, b.insts[i], mut renamed, mut w)
+                w.insts[i] = next
+            }
+        }
+        closed_term(b, k, t, mut w)
+    }
+}
+
+fn closed_inst(
+    b: ir.Body,
+    mut k: Copied,
+    inst: ir.Inst,
+    mut renamed: List[bool],
+    mut w: ir.Body,
+) -> ir.Inst {
+    match inst {
+        ir.Place(address: a, fail: fail) => {
+            let name = ir.address_name(b, a)
+            if renamed[name] {
+                return ir.Place(address: placed(k, a), fail: fail)
+            }
+            renamed[name] = true
+            copied_inst(b, mut k, inst, None, mut w)
+        }
+        ir.Drop(address: a, fail: fail) => ir.Drop(address: placed(k, a), fail: fail),
+        ir.Call(call: c) => {
+            let next = copied_inst(b, mut k, inst, None, mut w)
+            let row = list.len(w.calls) - 1
+            w.calls[row].callee = match b.calls[int.widen(c.id)].callee {
+                ir.Indirect(v) => ir.Indirect(copied(k, v)),
+                ir.Closure(a) => ir.Closure(placed(k, a)),
+                ir.Direct(n) => ir.Direct(n),
+                ir.TaskEntry(n) => ir.TaskEntry(n),
+                ir.Runtime(r) => ir.Runtime(r),
+                ir.Import(
+                    row: n,
+                    context: context,
+                    indirect: indirect,
+                ) => ir.Import(row: n, context: context, indirect: indirect),
+            }
+            next
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Tick(..) => copied_inst(b, mut k, inst, None, mut w),
+    }
+}
+
+fn closed_term(b: ir.Body, k: Copied, t: u64, mut w: ir.Body) {
+    let term = b.blocks[t].term
+    let next = match term {
+        ir.Jump(e) => {
+            closed_edge(b, k, e, mut w)
+            term
+        }
+        ir.Branch(condition: v, yes: y, no: n) => {
+            closed_edge(b, k, y, mut w)
+            closed_edge(b, k, n, mut w)
+            ir.Branch(condition: copied(k, v), yes: y, no: n)
+        }
+        ir.Switch(value: v, arms: arms, otherwise: o) => {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                closed_edge(b, k, b.arms[i].edge, mut w)
+            }
+            closed_edge(b, k, o, mut w)
+            ir.Switch(value: copied(k, v), arms: arms, otherwise: o)
+        }
+        ir.Return(r) => ir.Return(closed_values(b, k, r, mut w)),
+        ir.Raise(cause: cause, cleanup: cleanup) => {
+            let why = match cause {
+                ir.Fail(a) => ir.Fail(placed(k, a)),
+                ir.Unwrap(Some(a)) => ir.Unwrap(Some(placed(k, a))),
+                ir.Assert(
+                    op: op,
+                    text: x,
+                    left: l,
+                    right: r,
+                ) => ir.Assert(op: op, text: placed(k, x), left: placed(k, l), right: placed(k, r)),
+                ir.Capacity(
+                    requested: q,
+                    available: a,
+                ) => ir.Capacity(requested: copied(k, q), available: copied(k, a)),
+                ir.Unwrap(None) | ir.Bounds | ir.Recorded | ir.Stack => cause,
+            }
+            ir.Raise(cause: why, cleanup: cleanup)
+        }
+        ir.Propagate | ir.Unreachable => term,
+    }
+    w.blocks[t].term = next
+}
+
+fn closed_edge(b: ir.Body, k: Copied, e: ir.EdgeId, mut w: ir.Body) {
+    let at: u64 = int.widen(e.id)
+    let args = closed_values(b, k, b.edges[at].args, mut w)
+    w.edges[at].args = args
+}
+
+fn closed_values(b: ir.Body, k: Copied, r: ir.Range, mut w: ir.Body) -> ir.Range {
+    let mut values: List[ir.ValueId] = ir.empty_list()
+    for i in int.widen(r.start) .. ir.end(r) {
+        ir.push(mut values, copied(k, b.pool[i]))
+    }
+    pk_pool(mut w, values)
+}
