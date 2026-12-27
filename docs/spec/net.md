@@ -2391,8 +2391,12 @@ its own socket ceiling. Receive timestamps require a live Clock. It admits
 the kernel charges, entry list and state bytes before preparation. Refusal
 of any entry releases the entire incoming batch without delivering any part.
 
+The transferred TCP options are the ones the kernel reports for the
+descriptor. A stream that was already reset moves with an unspecified peer
+address and port 0, so its new owner observes the reset.
+
 Deadlines and cancellation apply until the complete offer or preparation
-has been sent. After that point only the broker's decision or loss of the
+has been sent. Before that point they roll the whole offer back. After it only the broker's decision or loss of the
 channel settles the operation. On rollback the original process receives
 all entries with their charges intact. Commit closes its originals before
 acknowledging the fence. A successor cannot read, write or accept before

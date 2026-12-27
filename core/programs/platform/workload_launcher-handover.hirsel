@@ -1,0 +1,949 @@
+// Moves plain TCP sockets from a serving process to its replacement (NET-21). host-run
+// relays each process's private stream and holds the descriptors. Every decision is here.
+//
+// A batch belongs to the launcher from the moment its offer is complete. It then outlives the
+// exporter, waits for a claim by the same group and id, and closes when it expires.
+const MAX_SOCKETS: u32 = 4096
+
+const MAX_SOCKET_STATE: u32 = 65536
+
+const MAX_TOTAL_STATE: u64 = 16777216
+
+// How long an exporter may take from the request to its complete offer.
+const OFFER_MS: u64 = 2000
+
+const FENCE_MS: u64 = 500
+
+const OLD_EXIT_MS: u64 = 2000
+
+const ESCROW_TTL_MS: u64 = 30000
+
+// Descriptors host-run keeps free for its other work.
+const SPARE_DESCRIPTORS: u64 = 64
+
+const HANDOVER_VERSIONS: u64 = 65537
+
+const HANDOVER_FRAME: u64 = 131076
+
+const NO_OVERLAP: String = "this host moves sockets only through escrow"
+
+type HeldSocket {
+    frame: Bytes,
+    fd: u64,
+}
+
+type ExportStep =
+    CheckingTarget
+    | AwaitingOffer
+    | TakingSockets
+    | AwaitingFence
+    // Stopping the exporter now could end the migration it is still installing.
+    | AwaitingCutover
+    | AwaitingExit
+    | AwaitingReap
+
+type SocketExport {
+    id: u64,
+    step: ExportStep,
+    count: u32,
+    total: u64,
+    taken: u64,
+    sockets: List[HeldSocket],
+    due: Option[u64],
+}
+
+type ClaimStep =
+    AwaitingClaimant
+    // The next frame to send: the opening, each socket, then the end.
+    | Delivering(u64)
+    | AwaitingPreparation
+    | Activating(u32)
+
+type HandoverSide {
+    child: launcher.Child,
+    claimant: bool,
+    hello: bool,
+    waiting: List[Bytes],
+    sending: bool,
+    export: Option[SocketExport],
+    // The room a claimant named in its claim.
+    room: Option[u32],
+    claim: Option[(u64, ClaimStep)],
+}
+
+type SocketBatch {
+    group: launcher.Group,
+    id: u64,
+    total: u64,
+    sockets: List[HeldSocket],
+    // None until the exporter's exit is known.
+    expires: Option[u64],
+}
+
+type HandoverState {
+    sides: Map[u64, HandoverSide],
+    claimants: std.set.Set[launcher.Child],
+    // Each image check, by the exporter that waits for it.
+    checks: Map[u64, u64],
+    batches: List[SocketBatch],
+}
+
+fn handover_initial() -> HandoverState {
+    HandoverState(
+        sides: map.new(),
+        claimants: std.set.new(),
+        checks: map.new(),
+        batches: list.new(),
+    )
+}
+
+fn after_ms(l: State, ms: u64) -> u64 {
+    l.now + ms * 1000000
+}
+
+fn handover_frame(tag: u8, fields: Bytes) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(7 + list.len(fields))
+    std.codec.put_u32(mut frame, int.narrow(list.len(fields) + 3))
+    list.append(mut frame, [1, 0, tag])
+    list.append(mut frame, fields)
+    take frame
+}
+
+fn id_frame(tag: u8, id: u64) -> Bytes {
+    let mut fields: Bytes = list.new()
+    std.codec.put_u64(mut fields, id)
+    handover_frame(tag, fields)
+}
+
+fn abort_frame(id: u64, code: u8, why: String) -> Bytes {
+    let mut fields: Bytes = list.new()
+    std.codec.put_u64(mut fields, id)
+    list.push(mut fields, code)
+    list.append(mut fields, string.as_bytes(why))
+    handover_frame(10, fields)
+}
+
+fn batch_frame(tag: u8, id: u64, count: u32, total: u64) -> Bytes {
+    let mut fields: Bytes = list.new()
+    std.codec.put_u64(mut fields, id)
+    std.codec.put_u32(mut fields, count)
+    std.codec.put_u64(mut fields, total)
+    handover_frame(tag, fields)
+}
+
+fn request_frame(id: u64) -> Bytes {
+    let mut fields: Bytes = list.new()
+    std.codec.put_u64(mut fields, id)
+    std.codec.put_u64(mut fields, OFFER_MS)
+    std.codec.put_u32(mut fields, MAX_SOCKETS)
+    std.codec.put_u32(mut fields, MAX_SOCKET_STATE)
+    std.codec.put_u64(mut fields, MAX_TOTAL_STATE)
+    handover_frame(2, fields)
+}
+
+// The request id, sequence and state length of one offered socket.
+fn socket_header(frame: Bytes) -> Option[(u64, u32, u64)] {
+    let n = list.len(frame)
+    if n < 23 {
+        return None
+    }
+    let mut at = 7u64
+    let id = result.ok(std.codec.take_u64(frame, mut at))?
+    let seq = result.ok(std.codec.take_u32(frame, mut at))?
+    let origin: u64 = match (frame[19u64], frame[20u64], frame[21u64]) {
+        (0, 0, _) | (1, 2, _) => 2,
+        (0, 1, 4) => 7,
+        (0, 1, 6) => 19,
+        _ => return None,
+    }
+    let head = 21 + origin + 41
+    if n < head {
+        return None
+    }
+    Some((id, seq, n - head))
+}
+
+fn drop_sockets(sockets: List[HeldSocket], mut out: List[Action]) {
+    for s in sockets {
+        list.push(mut out, HandoverDrop(s.fd))
+    }
+}
+
+fn batch_at(h: HandoverState, g: launcher.Group, id: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(h.batches) {
+        if h.batches[i].id == id && launcher.same_group(h.batches[i].group, g) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Forget one batch and close its sockets here.
+fn release_batch(mut h: HandoverState, g: launcher.Group, id: u64, mut out: List[Action]) {
+    let mut kept: List[SocketBatch] = list.new()
+    for take b in replace(mut h.batches, list.new()) {
+        if b.id == id && launcher.same_group(b.group, g) {
+            drop_sockets(b.sockets, mut out)
+        } else {
+            list.push(mut kept, take b)
+        }
+    }
+    h.batches = take kept
+}
+
+// Hand host-run the next frame once it has written the last one.
+fn send_next(h: HandoverState, mut side: HandoverSide, op: u64, mut out: List[Action]) {
+    if side.sending {
+        return
+    }
+    if !list.is_empty(side.waiting) {
+        let frame = list.remove(mut side.waiting, 0)
+        side.sending = true
+        list.push(mut out, HandoverSend(op, 0, take frame))
+        return
+    }
+    let Some((id, Delivering(next))) = side.claim else {
+        return
+    }
+    let Some(at) = batch_at(h, side.child.group, id) else {
+        return
+    }
+    let batch = view h.batches[at]
+    let count = list.len(batch.sockets)
+    side.sending = true
+    if next == 0 {
+        let first = batch_frame(13, id, int.narrow(count), batch.total)
+        list.push(mut out, HandoverSend(op, 0, take first))
+        side.claim = Some((id, Delivering(1)))
+    } else if next <= count {
+        let held = view batch.sockets[next - 1]
+        let mut frame = clone(held.frame)
+        frame[6u64] = 14
+        list.push(mut out, HandoverSend(op, held.fd, take frame))
+        side.claim = Some((id, Delivering(next + 1)))
+    } else {
+        list.push(mut out, HandoverSend(op, 0, id_frame(15, id)))
+        side.claim = Some((id, AwaitingPreparation))
+    }
+}
+
+fn put_side(mut l: State, op: u64, take side: HandoverSide, mut out: List[Action]) {
+    let mut held = take side
+    send_next(l.handover, mut held, op, mut out)
+    map.insert(mut l.handover.sides, op, take held)
+}
+
+fn open_side(mut l: State, op: u64, child: launcher.Child, claimant: bool) {
+    map.insert(
+        mut l.handover.sides,
+        op,
+        HandoverSide(
+            child: clone(child),
+            claimant,
+            hello: false,
+            waiting: list.new(),
+            sending: false,
+            export: None,
+            room: None,
+            claim: None,
+        ),
+    )
+}
+
+// Whether a start gets a handover stream, and as a claimant.
+fn handover_mode(
+    l: State,
+    child: launcher.Child,
+    launch: launcher.Launch,
+    process: Process,
+    versions: u64,
+) -> Option[bool] {
+    let (Serving(_), Lifecycle) = (child.role, process.stream) else {
+        return None
+    }
+    if versions != HANDOVER_VERSIONS
+        || option.is_some(process.pool)
+        || option.is_some(launch.recording) {
+        return None
+    }
+    Some(std.set.contains(l.handover.claimants, child))
+}
+
+fn refuse_export(
+    child: launcher.Child,
+    id: u64,
+    take why: launcher.HandoverRefusal,
+    mut out: List[Action],
+) {
+    tell(mut out, HandoverRefused(clone(child), id, take why))
+}
+
+fn export_sockets(
+    mut l: State,
+    take c: launcher.Child,
+    id: u64,
+    assembly: Inline[u8, 32],
+    mut out: List[Action],
+) {
+    let found = match endpoint(l, c) {
+        Some(op) => match map.remove(mut l.handover.sides, op) {
+            Some(take side) => Some((op, take side)),
+            None => None,
+        },
+        None => None,
+    }
+    let Some((op, take held)) = take found else {
+        refuse_export(
+            c,
+            id,
+            HandoverRejected("the running version does not move its sockets"),
+            mut out,
+        )
+        return
+    }
+    let mut side = take held
+    if !side.hello || option.is_some(side.export) || option.is_some(side.claim) {
+        let why = "the running version has not asked to hand over its sockets"
+        refuse_export(c, id, HandoverRejected(why), mut out)
+    } else {
+        let check = fresh_op(mut l)
+        map.insert(mut l.handover.checks, check, op)
+        side
+            .export = Some(SocketExport(
+            id,
+            step: CheckingTarget,
+            count: 0,
+            total: 0,
+            taken: 0,
+            sockets: list.new(),
+            due: Some(after_ms(l, OFFER_MS)),
+        ))
+        let mut record: Bytes = list.with_capacity(32)
+        for byte in assembly {
+            list.push(mut record, byte)
+        }
+        list.push(mut out, Resolve(check, take record))
+    }
+    put_side(mut l, op, take side, mut out)
+}
+
+// None when host-run cannot read the new version's image.
+fn target_checked(mut l: State, check: u64, versions: Option[u64], mut out: List[Action]) {
+    let Some(op) = map.remove(mut l.handover.checks, check) else {
+        return
+    }
+    let Some(take held) = map.remove(mut l.handover.sides, op) else {
+        return
+    }
+    let mut side = take held
+    if let Some(take found) = replace(mut side.export, None) {
+        let mut export = take found
+        if let CheckingTarget = export.step {
+            if versions == Some(HANDOVER_VERSIONS) {
+                export.step = AwaitingOffer
+                list.push(mut side.waiting, request_frame(export.id))
+                side.export = Some(take export)
+            } else {
+                let why: launcher.HandoverRefusal = if option.is_some(versions) {
+                    VersionMismatch
+                } else {
+                    HandoverRejected("the new version's image cannot be read")
+                }
+                refuse_export(side.child, export.id, take why, mut out)
+            }
+        } else {
+            side.export = Some(take export)
+        }
+    }
+    put_side(mut l, op, take side, mut out)
+}
+
+fn holds_offer(step: ExportStep) -> bool noalloc {
+    match step {
+        CheckingTarget | AwaitingOffer | TakingSockets => false,
+        AwaitingFence | AwaitingCutover | AwaitingExit | AwaitingReap => true,
+    }
+}
+
+// Give an incomplete export back to its process.
+fn cancel_export(
+    mut side: HandoverSide,
+    code: u8,
+    detail: String,
+    take why: launcher.HandoverRefusal,
+    mut out: List[Action],
+) {
+    if let Some(take export) = replace(mut side.export, None) {
+        drop_sockets(export.sockets, mut out)
+        if let CheckingTarget = export.step {
+            ()
+        } else {
+            list.push(mut side.waiting, abort_frame(export.id, code, detail))
+        }
+        refuse_export(side.child, export.id, take why, mut out)
+    }
+}
+
+// The process broke the protocol, or its stream ended.
+fn side_closed(mut l: State, op: u64, take held: HandoverSide, mut out: List[Action]) {
+    let mut side = take held
+    if let Some(take export) = replace(mut side.export, None) {
+        if holds_offer(export.step) {
+            side.export = Some(take export)
+        } else {
+            drop_sockets(export.sockets, mut out)
+            refuse_export(side.child, export.id, HandoverFailed, mut out)
+        }
+    }
+    if let Some((id, step)) = replace(mut side.claim, None) {
+        match step {
+            AwaitingClaimant
+                | Delivering(_)
+                | AwaitingPreparation => tell(
+                mut out,
+                HandoverClaimRetained(clone(side.child), id, HandoverFailed),
+            ),
+            // The batch is spent and the process may never learn that it owns it.
+            Activating(_) => tell(mut out, HandoverClaimLost(clone(side.child), id)),
+        }
+    }
+    if option.is_some(side.export) {
+        // Its end still reports the batch.
+        side.hello = false
+        side.waiting = list.new()
+        side.sending = true
+        map.insert(mut l.handover.sides, op, take side)
+    }
+}
+
+fn violated(mut l: State, op: u64, take side: HandoverSide, mut out: List[Action]) {
+    list.push(mut out, HandoverClose(op))
+    side_closed(mut l, op, take side, mut out)
+}
+
+// Stop a fenced exporter once its Store has answered the cutover.
+fn exporter_done(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.handover.sides, op) else {
+        return
+    }
+    let mut side = take held
+    let mut leave = false
+    if let Some(take found) = replace(mut side.export, None) {
+        let mut export = take found
+        if let AwaitingCutover = export.step {
+            if !supervision.cutting(l.supervisor, side.child) {
+                export.step = AwaitingExit
+                export.due = Some(after_ms(l, OLD_EXIT_MS))
+                leave = true
+            }
+        }
+        side.export = Some(take export)
+    }
+    let child = clone(side.child)
+    put_side(mut l, op, take side, mut out)
+    if leave {
+        stop(mut l, child, mut out)
+    }
+}
+
+fn start_claim(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
+    let child = launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode))
+    if option.is_none(supervision.inspect(l.supervisor, child)) {
+        let _ = std.set.insert(mut l.handover.claimants, clone(child))
+    }
+    start(mut l, take launch, mut out)
+    if !alive(l, child) {
+        let _ = std.set.remove(mut l.handover.claimants, child)
+    }
+}
+
+fn claim_sockets(mut l: State, take c: launcher.Child, id: u64, mut out: List[Action]) {
+    let batch = batch_at(l.handover, c.group, id)
+    let taken = match endpoint(l, c) {
+        Some(op) => match map.remove(mut l.handover.sides, op) {
+            Some(take side) => Some((op, take side)),
+            None => None,
+        },
+        None => None,
+    }
+    let Some((op, take held)) = take taken else {
+        if option.is_some(batch) {
+            let why = "the new version does not take over sockets"
+            tell(mut out, HandoverClaimRetained(take c, id, HandoverRejected(why)))
+        } else {
+            tell(mut out, HandoverClaimLost(take c, id))
+        }
+        return
+    }
+    let mut side = take held
+    if option.is_none(batch) {
+        no_batch(mut side)
+        tell(mut out, HandoverClaimLost(take c, id))
+    } else if claimed(l.handover, c.group, id) {
+        let why = "another process holds the claim to this batch"
+        tell(mut out, HandoverClaimRetained(take c, id, HandoverRejected(why)))
+    } else if !side.claimant || option.is_some(side.claim) {
+        let why = "the process is not waiting for a batch"
+        tell(mut out, HandoverClaimRetained(take c, id, HandoverRejected(why)))
+    } else {
+        side.claim = Some((id, AwaitingClaimant))
+        side.claimant = false
+        deliver(l.handover, mut side, op, mut out)
+    }
+    put_side(mut l, op, take side, mut out)
+}
+
+fn claimed(h: HandoverState, g: launcher.Group, id: u64) -> bool {
+    for (_, side) in h.sides {
+        if let Some((held, _)) = side.claim {
+            if held == id && launcher.same_group(side.child.group, g) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Let a claimant start without sockets, whether or not it has asked yet.
+fn no_batch(mut side: HandoverSide) {
+    side.claimant = false
+    if option.is_some(side.room) {
+        side.room = None
+        list.push(mut side.waiting, handover_frame(12, b""))
+    }
+}
+
+// Begin once the Catalog has named the batch and the process has asked for it.
+fn deliver(h: HandoverState, mut side: HandoverSide, op: u64, mut out: List[Action]) {
+    let (Some(room), Some((id, AwaitingClaimant))) = (side.room, side.claim) else {
+        return
+    }
+    let count = match batch_at(h, side.child.group, id) {
+        Some(at) => list.len(h.batches[at].sockets),
+        None => 0,
+    }
+    side.room = None
+    if count > int.widen(room) {
+        side.claim = None
+        list.push(mut side.waiting, abort_frame(id, 3, ""))
+        tell(mut out, HandoverClaimRetained(clone(side.child), id, HeadroomExhausted))
+    } else {
+        side.claim = Some((id, Delivering(0)))
+    }
+}
+
+fn rejection(code: u8, text: Bytes) -> launcher.HandoverRefusal {
+    match code {
+        10 => VersionMismatch,
+        8 => HeadroomExhausted,
+        _ => match string.view_utf8(text) {
+            Some(why) if why != "" => HandoverRejected(clone(why)),
+            Some(_) | None => HandoverFailed,
+        },
+    }
+}
+
+type SideStep = SideGoes | SideBreaks
+
+fn handover_received(
+    mut l: State,
+    op: u64,
+    fd: u64,
+    room: u64,
+    take frame: Bytes,
+    mut out: List[Action],
+) {
+    let Some(take held) = map.remove(mut l.handover.sides, op) else {
+        if fd != 0 {
+            list.push(mut out, HandoverDrop(fd))
+        }
+        return
+    }
+    let mut side = take held
+    let step = side_frame(mut l, mut side, op, fd, room, take frame, mut out)
+    match option.unwrap_or(step, SideBreaks) {
+        SideGoes => {
+            put_side(mut l, op, take side, mut out)
+            exporter_done(mut l, op, mut out)
+        },
+        SideBreaks => violated(mut l, op, take side, mut out),
+    }
+}
+
+// Applies one frame. None and `SideBreaks` both end the stream. Any descriptor of a frame
+// that is not kept is closed here.
+fn side_frame(
+    mut l: State,
+    mut side: HandoverSide,
+    op: u64,
+    fd: u64,
+    room: u64,
+    take frame: Bytes,
+    mut out: List[Action],
+) -> Option[SideStep] {
+    let n = list.len(frame)
+    let known = n >= 7 && frame[4u64] == 1 && frame[5u64] == 0
+    if !known || (fd != 0) != (frame[6u64] == 6) {
+        if fd != 0 {
+            list.push(mut out, HandoverDrop(fd))
+        }
+        return None
+    }
+    let tag = frame[6u64]
+    if tag == 6 {
+        return Some(socket_offered(mut side, fd, take frame, mut out))
+    }
+    let mut at = 7u64
+    match tag {
+        1 if n == 15 => {
+            let wire = result.ok(std.codec.take_u16(frame, mut at))?
+            let layout = result.ok(std.codec.take_u16(frame, mut at))?
+            if wire != 1 || layout != 1 {
+                return None
+            }
+            side.hello = true
+            return Some(SideGoes)
+        },
+        11 if n == 11 => {
+            let asked = result.ok(std.codec.take_u32(frame, mut at))?
+            let named = match side.claim {
+                Some((_, AwaitingClaimant)) => true,
+                Some((_, Delivering(_) | AwaitingPreparation | Activating(_))) => return None,
+                None => side.claimant,
+            }
+            if named {
+                side.room = Some(asked)
+                deliver(l.handover, mut side, op, mut out)
+            } else {
+                list.push(mut side.waiting, handover_frame(12, b""))
+            }
+            return Some(SideGoes)
+        },
+        _ => (),
+    }
+    let id = result.ok(std.codec.take_u64(frame, mut at))?
+    match tag {
+        3 | 4 | 7 | 9 => Some(export_frame(mut l, mut side, tag, id, room, frame, mut out)),
+        16 if n == 15 => {
+            let Some((claimed, AwaitingPreparation)) = side.claim else {
+                return if option.is_none(side.claim) {
+                    Some(SideGoes)
+                } else {
+                    None
+                }
+            }
+            if claimed != id {
+                return Some(SideGoes)
+            }
+            let Some(index) = batch_at(l.handover, side.child.group, id) else {
+                return None
+            }
+            let count: u32 = int.narrow(list.len(l.handover.batches[index].sockets))
+            // host-run closes its copies before it sends the activation that follows.
+            release_batch(mut l.handover, side.child.group, id, mut out)
+            list.push(mut side.waiting, id_frame(18, id))
+            side.claim = Some((id, Activating(count)))
+            Some(SideGoes)
+        },
+        17 if n >= 16 => {
+            let Some((claimed, step)) = side.claim else {
+                return Some(SideGoes)
+            }
+            if claimed != id {
+                return Some(SideGoes)
+            }
+            if let Activating(_) = step {
+                return None
+            }
+            side.claim = None
+            side.room = None
+            let why = rejection(frame[15u64], list.slice(frame, 16, n))
+            tell(mut out, HandoverClaimRetained(clone(side.child), id, take why))
+            Some(SideGoes)
+        },
+        _ => None,
+    }
+}
+
+fn socket_offered(
+    mut side: HandoverSide,
+    fd: u64,
+    take frame: Bytes,
+    mut out: List[Action],
+) -> SideStep {
+    let header = socket_header(frame)
+    if let Some((id, seq, state)) = header {
+        if let Some(take found) = replace(mut side.export, None) {
+            let mut export = take found
+            if let TakingSockets = export.step {
+                let kept = export.id == id
+                    && int.widen(seq) == list.len(export.sockets)
+                    && seq < export.count
+                    && state <= int.widen(MAX_SOCKET_STATE)
+                    && state <= export.total - export.taken
+                if kept {
+                    export.taken += state
+                    list.push(mut export.sockets, HeldSocket(frame: take frame, fd))
+                    side.export = Some(take export)
+                    return SideGoes
+                }
+            }
+            let stale = export.id != id
+            side.export = Some(take export)
+            list.push(mut out, HandoverDrop(fd))
+            return if stale {
+                SideGoes
+            } else {
+                SideBreaks
+            }
+        }
+        // The rest of an offer this side has already given back.
+        list.push(mut out, HandoverDrop(fd))
+        return SideGoes
+    }
+    list.push(mut out, HandoverDrop(fd))
+    SideBreaks
+}
+
+fn export_frame(
+    mut l: State,
+    mut side: HandoverSide,
+    tag: u8,
+    id: u64,
+    room: u64,
+    frame: Bytes,
+    mut out: List[Action],
+) -> SideStep {
+    let Some(take found) = replace(mut side.export, None) else {
+        return SideGoes
+    }
+    let mut export = take found
+    if export.id != id {
+        side.export = Some(take export)
+        return SideGoes
+    }
+    let n = list.len(frame)
+    let step = export.step
+    match (tag, step) {
+        (3, AwaitingOffer | TakingSockets) => {
+            drop_sockets(export.sockets, mut out)
+            refuse_export(side.child, id, rejection(0, list.slice(frame, 15, n)), mut out)
+            return SideGoes
+        },
+        (4, AwaitingOffer) if n == 27 => {
+            let count: u32 = list.word_le(frame, 15)
+            let total: u64 = list.word_le(frame, 19)
+            if count > MAX_SOCKETS || total > MAX_TOTAL_STATE {
+                side.export = Some(take export)
+                return SideBreaks
+            }
+            if int.widen(count) + SPARE_DESCRIPTORS > room {
+                side.export = Some(take export)
+                cancel_export(mut side, 3, "", HeadroomExhausted, mut out)
+                return SideGoes
+            }
+            export.count = count
+            export.total = total
+            export.step = TakingSockets
+            list.push(mut side.waiting, id_frame(5, id))
+        },
+        (7, TakingSockets) if n == 15 => {
+            if list.len(export.sockets) != int.widen(export.count) || export.taken != export.total {
+                side.export = Some(take export)
+                return SideBreaks
+            }
+            list.push(
+                mut l.handover.batches,
+                SocketBatch(
+                    group: clone(side.child.group),
+                    id,
+                    total: export.total,
+                    sockets: replace(mut export.sockets, list.new()),
+                    expires: None,
+                ),
+            )
+            export.step = AwaitingFence
+            export.due = Some(after_ms(l, FENCE_MS))
+            list.push(mut side.waiting, id_frame(8, id))
+        },
+        (9, AwaitingFence) if n == 15 => {
+            export.step = AwaitingCutover
+            export.due = None
+        },
+        (
+            _,
+            CheckingTarget
+                | AwaitingOffer
+                | TakingSockets
+                | AwaitingFence
+                | AwaitingCutover
+                | AwaitingExit
+                | AwaitingReap,
+        ) => {
+            side.export = Some(take export)
+            return SideBreaks
+        },
+    }
+    side.export = Some(take export)
+    SideGoes
+}
+
+fn handover_sent(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.handover.sides, op) else {
+        return
+    }
+    let mut side = take held
+    side.sending = false
+    if list.is_empty(side.waiting) {
+        if let Some((id, Activating(count))) = side.claim {
+            // The process owns the sockets now and must opt in again before it can export.
+            side.claim = None
+            side.claimant = false
+            side.hello = false
+            tell(mut out, HandoverClaimed(clone(side.child), id, count))
+        }
+    }
+    put_side(mut l, op, take side, mut out)
+}
+
+fn handover_closed(mut l: State, op: u64, mut out: List[Action]) {
+    if let Some(take side) = map.remove(mut l.handover.sides, op) {
+        side_closed(mut l, op, take side, mut out)
+    }
+}
+
+// The process is gone. The batch it completed waits for a claim from now on.
+fn handover_ended(
+    mut l: State,
+    op: u64,
+    child: launcher.Child,
+    mut out: List[Action],
+) -> Option[(u64, launcher.HandoverDecision)] {
+    let _ = std.set.remove(mut l.handover.claimants, child)
+    let Some(take side) = map.remove(mut l.handover.sides, op) else {
+        return None
+    }
+    side_closed(mut l, op, take side, mut out)
+    let Some(take left) = map.remove(mut l.handover.sides, op) else {
+        return None
+    }
+    let Some(export) = left.export else {
+        return None
+    }
+    let due = after_ms(l, ESCROW_TTL_MS)
+    let Some(at) = batch_at(l.handover, child.group, export.id) else {
+        return Some((export.id, ActivationLost))
+    }
+    l.handover.batches[at].expires = Some(due)
+    Some((export.id, EscrowHeld(export.count)))
+}
+
+fn release_group(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    let mut ids: List[u64] = list.new()
+    for b in l.handover.batches {
+        if launcher.same_group(b.group, g) {
+            list.push(mut ids, b.id)
+        }
+    }
+    for id in ids {
+        end_batch(mut l, g, id, mut out)
+    }
+}
+
+// Close a batch nobody has taken, and end the claim that was still preparing it.
+fn end_batch(mut l: State, g: launcher.Group, id: u64, mut out: List[Action]) {
+    release_batch(mut l.handover, g, id, mut out)
+    let mut ops: List[u64] = list.new()
+    for (op, side) in l.handover.sides {
+        let bound = match side.claim {
+            Some((claimed, _)) => claimed == id,
+            None => side.claimant,
+        }
+        if bound && launcher.same_group(side.child.group, g) {
+            list.push(mut ops, op)
+        }
+    }
+    for op in ops {
+        if let Some(take held) = map.remove(mut l.handover.sides, op) {
+            let mut side = take held
+            if option.is_none(side.claim) {
+                no_batch(mut side)
+            } else {
+                if let Some((_, AwaitingClaimant)) = side.claim {
+                    no_batch(mut side)
+                } else {
+                    side.room = None
+                    list.push(mut side.waiting, abort_frame(id, 0, ""))
+                }
+                side.claim = None
+                tell(mut out, HandoverClaimLost(clone(side.child), id))
+            }
+            put_side(mut l, op, take side, mut out)
+        }
+    }
+}
+
+fn handover_due(l: State) -> Option[u64] {
+    let mut next: Option[u64] = None
+    for (_, side) in l.handover.sides {
+        if let Some(export) = side.export {
+            if let Some(due) = export.due {
+                next = Some(order.min(due, option.unwrap_or(next, due)))
+            }
+        }
+    }
+    for b in l.handover.batches {
+        if let Some(due) = b.expires {
+            next = Some(order.min(due, option.unwrap_or(next, due)))
+        }
+    }
+    next
+}
+
+fn handover_passed(mut l: State, mut out: List[Action]) {
+    let mut late: List[u64] = list.new()
+    for (op, side) in l.handover.sides {
+        if let Some(export) = side.export {
+            if let Some(due) = export.due {
+                if due <= l.now {
+                    list.push(mut late, op)
+                }
+            }
+        }
+    }
+    for op in late {
+        if let Some(take held) = map.remove(mut l.handover.sides, op) {
+            let mut side = take held
+            let mut kill = false
+            if let Some(take found) = replace(mut side.export, None) {
+                let mut export = take found
+                kill = holds_offer(export.step)
+                if kill {
+                    export.step = AwaitingReap
+                    export.due = None
+                }
+                side.export = Some(take export)
+            }
+            let child = clone(side.child)
+            if !kill {
+                let why = "the offer was not complete in time"
+                cancel_export(mut side, 1, why, HandoverRejected(clone(why)), mut out)
+            }
+            put_side(mut l, op, take side, mut out)
+            if kill {
+                signal_child(mut l, child, true, mut out)
+            }
+        }
+    }
+    let mut gone: List[(launcher.Group, u64)] = list.new()
+    for b in l.handover.batches {
+        if let Some(due) = b.expires {
+            if due <= l.now {
+                list.push(mut gone, (clone(b.group), b.id))
+            }
+        }
+    }
+    for (g, id) in gone {
+        end_batch(mut l, g, id, mut out)
+    }
+}

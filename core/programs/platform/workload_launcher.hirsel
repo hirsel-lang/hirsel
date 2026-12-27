@@ -21,6 +21,8 @@ pub type Process: send {
     args: List[String],
     input: Bytes,
     stream_listener: Option[u64],
+    // Whether the process gets a handover stream, and as the claimant of a batch.
+    handover: Option[bool],
 }
 
 pub type Action: send =
@@ -51,11 +53,15 @@ pub type Action: send =
     | ClosePlaces(u64)
     // Sweep the release files. These generations are held as well as the Catalog's roots.
     | SweepAssets(List[Bytes])
+    // One whole frame on a child's handover stream, with a held descriptor or 0.
+    | HandoverSend(u64, u64, Bytes)
+    | HandoverDrop(u64)
+    | HandoverClose(u64)
     | Complain(String)
 
 pub type Report: send =
-// The recipe, its Place allowance, and whether the image is packed.
-    ImageResolved(u64, Bytes, u64, bool)
+// The recipe, its Place allowance, whether the image is packed and its handover versions.
+    ImageResolved(u64, Bytes, u64, bool, u64)
     | AssemblyEvent(u64, launcher.Event)
     | AssemblyClosed(u64)
     | ProcessStarted(u64)
@@ -83,6 +89,10 @@ pub type Report: send =
     // The stream ended, or the child does not read its answers.
     | PlacesClosed(u64)
     | JournalOffered(u64, u64)
+    // The descriptor host-run holds, or 0, then its free room beside a plain frame.
+    | HandoverFrame(u64, u64, u64, Bytes)
+    | HandoverSent(u64)
+    | HandoverClosed(u64)
 
 type Step =
     Resolving(bool)
@@ -176,12 +186,11 @@ pub opaque type State {
     queued_calls: List[PlacesCall],
     sent_calls: Map[u64, SentCall],
     withdrawals: List[Withdrawal],
-    front: FrontState
+    front: FrontState,
+    handover: HandoverState
 }
 
 const INSTALL_ANSWER_BYTES: u64 = 16
-
-const NO_HANDOVER: String = "this host does not move sockets between processes"
 
 pub fn initial() -> State {
     State(
@@ -216,6 +225,7 @@ pub fn initial() -> State {
         sent_calls: map.new(),
         withdrawals: list.new(),
         front: front_initial(),
+        handover: handover_initial(),
     )
 }
 
@@ -483,7 +493,7 @@ fn forget(mut l: State, child: launcher.Child) -> bool {
 fn abandon(mut l: State, op: u64, mut out: List[Action]) {
     let _ = turn(mut l, SpawnFailed(op))
     if let Some(take run) = take_run(mut l, op) {
-        ended(mut l, run.child, Unconfirmed, None, None, mut out)
+        ended(mut l, op, run.child, Unconfirmed, None, None, mut out)
     }
 }
 
@@ -491,6 +501,7 @@ fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Actio
     let _ = turn(mut l, SpawnFailed(op))
     places_lost(mut l, op, mut out)
     if let Some(take run) = take_run(mut l, op) {
+        let _ = handover_ended(mut l, op, run.child, mut out)
         let _ = forget(mut l, run.child)
         front_invalidate_child(mut l, run.child)
         supervision.record(mut l.supervisor, RefusedChild(clone(run.child)))
@@ -502,18 +513,30 @@ fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Actio
 
 fn ended(
     mut l: State,
+    op: u64,
     child: launcher.Child,
     status: launcher.Status,
     report: Option[Option[u64]],
     oom_kills: Option[u64],
     mut out: List[Action],
 ) {
+    let batch = handover_ended(mut l, op, child, mut out)
     let ordered_stop = forget(mut l, child)
     front_invalidate_child(mut l, child)
     let end = launcher.End(status, report, readable: false, oom_kills, ordered_stop)
     let _ = supervision.suspend_front(mut l.supervisor, child)
     supervision.record(mut l.supervisor, EndedChild(clone(child), end))
-    tell(mut out, Ended(clone(child), end))
+    match (batch, status) {
+        (Some((id, decision)), Unconfirmed) => {
+            tell(mut out, HandoverCleanupFailed(clone(child), id, decision, ExitCollection))
+            tell(mut out, Ended(clone(child), end))
+        },
+        (
+            Some((id, decision)),
+            Code(_) | Signal(_)
+        ) => tell(mut out, HandoverEnded(clone(child), end, id, decision)),
+        (None, Unconfirmed | Code(_) | Signal(_)) => tell(mut out, Ended(clone(child), end)),
+    }
     cutover_events(mut l, Lost(clone(child)), mut out)
     move_front(mut l, child.group, mut out)
     watch(mut l, child.group, mut out)
@@ -637,6 +660,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
         args: take words,
         input: take input,
         stream_listener: None,
+        handover: None,
     )
 }
 
@@ -730,6 +754,7 @@ fn resolved(
     recipe: Bytes,
     n_place: u64,
     packed: bool,
+    versions: u64,
     mut out: List[Action],
 ) {
     let Some(take held) = take_run(mut l, op) else {
@@ -778,6 +803,10 @@ fn resolved(
         return
     }
     run.closed = false
+    process.handover = handover_mode(l, run.child, run.launch, process, versions)
+    if let Some(claimant) = process.handover {
+        open_side(mut l, op, run.child, claimant)
+    }
     if option.is_some(process.seat) {
         run.step = OfferingJournal(take process, None, false)
         list.push(mut out, OfferJournal(op))
@@ -1150,7 +1179,7 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
     } else {
         None
     }
-    ended(mut l, run.child, status, report, oom, mut out)
+    ended(mut l, op, run.child, status, report, oom, mut out)
 }
 
 fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
@@ -1386,6 +1415,7 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
     } else if let PlaceCutover(..) = view reply {
         if let PlaceCutover(take token, take outcome) = take reply {
             cutover_events(mut l, Answer(clone(child), take token, take outcome), mut out)
+            exporter_done(mut l, op, mut out)
         }
     } else if let PlaceMailboxDepth(_, _) | PlaceHistory(_, _) = view reply {
         ()
@@ -1708,12 +1738,15 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             )
         },
         JournalOffered(op, transfer) => journal_offered(mut l, op, transfer, mut out),
-        ImageResolved(
-            op,
-            take recipe,
-            n_place,
-            packed,
-        ) => resolved(mut l, op, recipe, n_place, packed, mut out),
+        ImageResolved(op, _, _, _, versions) if map.contains(l.handover.checks, op) => {
+            target_checked(mut l, op, Some(versions), mut out)
+        },
+        ProcessFailed(op, ..) if map.contains(l.handover.checks, op) => {
+            target_checked(mut l, op, None, mut out)
+        },
+        ImageResolved(op, take recipe, n_place, packed, versions) => {
+            resolved(mut l, op, recipe, n_place, packed, versions, mut out)
+        },
         ProcessStarted(op) => started(mut l, op, mut out),
         ProcessFailed(op, code, errno) => {
             let width = match map.get(l.runs, op) {
@@ -1778,6 +1811,11 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         },
         PlacesTooLarge(op) => list.push(mut out, AnswerPlaces(op, [STATUS_UNAVAILABLE])),
         PlacesClosed(op) => places_lost(mut l, op, mut out),
+        HandoverFrame(op, fd, room, take frame) => {
+            handover_received(mut l, op, fd, room, take frame, mut out)
+        },
+        HandoverSent(op) => handover_sent(mut l, op, mut out),
+        HandoverClosed(op) => handover_closed(mut l, op, mut out),
     }
 }
 
@@ -2545,6 +2583,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             for c in group_children(l, g) {
                 stop(mut l, c, mut out)
             }
+            release_group(mut l, g, mut out)
             tell(mut out, Closed(take g))
         },
         Retire(take g) => {
@@ -2559,20 +2598,13 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             for c in children {
                 stop(mut l, c, mut out)
             }
+            release_group(mut l, g, mut out)
             if list.is_empty(children) {
                 tell(mut out, Retired(take g))
             }
         },
         Start(take launch) => start(mut l, take launch, mut out),
-        StartClaim(
-            launch,
-        ) => tell(
-            mut out,
-            Refused(
-                launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode)),
-                Unbuilt(NO_HANDOVER),
-            ),
-        ),
+        StartClaim(take launch) => start_claim(mut l, take launch, mut out),
         StartCapture(
             launch,
             ..,
@@ -2583,9 +2615,13 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
                 Unbuilt("this host does not record executions"),
             ),
         ),
-        WarmOverlap(take c, _, id) | ExportToEscrow(take c, id, _) | ClaimEscrow(take c, id) => {
-            tell(mut out, HandoverRefused(take c, id, HandoverRejected(NO_HANDOVER)))
+        WarmOverlap(take c, _, id) => {
+            tell(mut out, HandoverRefused(take c, id, HandoverRejected(NO_OVERLAP)))
         },
+        ExportToEscrow(take c, id, assembly) => {
+            export_sockets(mut l, take c, id, assembly, mut out)
+        },
+        ClaimEscrow(take c, id) => claim_sockets(mut l, take c, id, mut out),
         Stop(c) => stop(mut l, c, mut out),
         Kill(c) => signal_child(mut l, c, true, mut out),
         SuspendServing(c) => if let Serving(_) = c.role {
@@ -3208,7 +3244,9 @@ fn custody_frame(kind: u32, op: u64, a: u64, b: u64, body: Bytes) -> Bytes {
 
 pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> Option[Report] {
     match kind {
-        1 if list.len(body) == 32 && b <= 1 => Some(ImageResolved(op, take body, a, b == 1)),
+        1 if list.len(body) == 32 && b >> 32 <= 1 => {
+            Some(ImageResolved(op, take body, a, b >> 32 == 1, b & 0xffffffff))
+        },
         2 => Some(ProcessStarted(op)),
         3 => Some(ProcessFailed(op, a, b)),
         4 => {
@@ -3238,6 +3276,9 @@ pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> O
         )),
         8 => Some(ListenerReady(op)),
         9 => Some(JournalOffered(op, a)),
+        10 => Some(HandoverFrame(op, a, b, take body)),
+        11 => Some(HandoverSent(op)),
+        12 => Some(HandoverClosed(op)),
         _ => None,
     }
 }
@@ -3255,6 +3296,8 @@ fn read_custody_frame(mut input: ReadHalf) -> Option[Report] waits {
     let b = result.ok(std.codec.take_u64(head, mut at))?
     let limit = if kind == 5 {
         INGRESS_NOTICE_BYTES
+    } else if kind == 10 {
+        HANDOVER_FRAME
     } else {
         32
     }
@@ -3554,6 +3597,13 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     }
     if option.is_some(process.stream_listener) {
         mode |= 16
+    }
+    if let Some(claimant) = process.handover {
+        mode |= if claimant {
+            64
+        } else {
+            32
+        }
     }
     if option.is_some(process.assets) {
         push_text(mut body, "HIRSEL_ASSETS=5")
@@ -3879,6 +3929,21 @@ pub fn serve(
                     Complain(why) => {
                         let _ = stderr.write(err, "hirsel launcher: \(why)\n")
                     },
+                    HandoverSend(op, fd, take body) => {
+                        let frame = custody_frame(15, op, fd, 0, body)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    HandoverDrop(fd) => {
+                        let frame = custody_frame(16, 0, fd, 0, [])
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    HandoverClose(op) => {
+                        let frame = custody_frame(17, op, 0, 0, [])
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
                     Resolve(op, assembly) => {
                         let mut body: Bytes = list.new()
                         push_text(mut body, "\(assembly:x)")
@@ -3948,6 +4013,7 @@ pub fn serve(
                             args: list.new(),
                             input: take order,
                             stream_listener: None,
+                            handover: None,
                         )
                         match open_child(groups, tasks, n, op, process, to) {
                             Opened(take side) => {

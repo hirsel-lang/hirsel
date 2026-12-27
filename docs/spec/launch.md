@@ -1095,9 +1095,13 @@ stateless group. Catalog hot deploys use the Store protocol above. The
 owner starts NEW as a claimant and waits for its start before requesting
 overlap. A pre-commit refusal leaves OLD in charge. Only an activated
 successor can be selected. The launcher bounds OLD's lifetime after the
-fence even if the owner stops reading events.
+fence even if the owner stops reading events. The workload launcher of a
+Linux host moves sockets only through escrow. It answers `WarmOverlap` with
+`HandoverRefused`, and OLD keeps its sockets.
 
-The launcher resolves these positive settings at host start. The
+The workload launcher uses the defaults below. No session message carries
+these settings to it yet, so the host refuses an override by name instead of
+ignoring it. The
 [operator reference](../operator-settings.md#host-handover-max-sockets)
 lists their ranges.
 
@@ -2100,9 +2104,9 @@ The launcher reads an exporter's hello without waiting and refuses a process
 that has not sent one before any `HandoverRequest`, leaving it the sole owner
 of its sockets. The launcher refuses live claims on a recording launch. A
 normal start is cold. `StartClaim` selects a claimant. These explicit session
-orders preserve the Store ownership rules. The session tags are 50 for
-`StartClaim`, 51 for `WarmOverlap`, 52 for `ExportToEscrow` and 53 for
-`ClaimEscrow`. Events 56 through 61 are `HandoverEnded`, `HandoverClaimed`,
+orders preserve the Store ownership rules. The session tags are 49 for
+`StartClaim`, 50 for `WarmOverlap`, 51 for `ExportToEscrow` and 52 for
+`ClaimEscrow`. Events 55 through 60 are `HandoverEnded`, `HandoverClaimed`,
 `HandoverRefused`, `HandoverCleanupFailed`, `HandoverClaimRetained` and
 `HandoverClaimLost`, respectively. The host diagnoses malformed tags before
 closing the session.
@@ -2135,6 +2139,13 @@ request id, sequence, item count and total state before accepting a batch.
   a hung predecessor. It closes the escrow copies before activation and
   bounds the remaining lifetime of an acknowledged predecessor, escalating
   from termination to kill.
+* An exporter has 2000 ms from the request to its complete offer. A late or
+  invalid offer, or an exit before `OfferEnd`, moves nothing: the launcher
+  drops the descriptors it received and refuses the export.
+* The exporter of an escrow batch may still be installing the migration when
+  it acknowledges the fence. The launcher stops it only after both the fence
+  and its cutover answer, and kills it `host.handover.old_exit_timeout_ms`
+  later. A missing fence is killed after `host.handover.fence_timeout_ms`.
 * A predecessor that dies after `OfferEnd` can still supply the entire batch.
   The launcher reports its exit and the committed, held or lost outcome in a
   single `HandoverEnded` event. Its decision is a u32 tag, 0 for
