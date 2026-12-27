@@ -35,25 +35,25 @@ fn grow(
     lb: Admission,
     refs: List[Reference],
     mut b: hcompiler.ir.Body,
-    mut out: RawOut,
+    mut out: BodyOut,
 ) -> Result[Split, String] {
     let Carrier(ft) = carrier_kind(raw, shapes, lb, refs[2]) else {
         return Error("Grow of a non-carrier")
     }
-    if raw[ft] != 3 {
+    if raw[ft] != 3 && raw[ft] != 22 {
         return Error("Grow of a non-sequence")
     }
     let stride = element_size(raw, shapes, placements, ft + 1)?
     if stride == 0 {
         return Error("Grow at zero stride")
     }
-    let p = locate(mut b, mut out, address(refs[2]))
+    let p = locate(mut b, mut out.raw, address(refs[2]))
     let charge = value(refs[3])
     let has_flag = raw[refs[3].end] == 1
     let flag = if has_flag {
         value(refs[4])
     } else {
-        constant(mut b, mut out, 0)
+        constant(mut b, mut out.raw, 0)
     }
     let i: u64 = if has_flag {
         5
@@ -64,10 +64,23 @@ fn grow(
     let cap = value(refs[i])
     let moved = value(refs[i + 1])
     let refund = value(refs[i + 2])
-    let n = sequence_size(mut b, mut out, cap, stride)
-    let aligned = constant(mut b, mut out, align)
-    let by = constant(mut b, mut out, stride)
-    let kind = constant(mut b, mut out, native_kind(raw, shapes, ft + 1))
+    let n = storage_size(raw, shapes, placements, ft, cap, mut b, mut out)?
+    let aligned = constant(mut b, mut out.raw, align)
+    let kind = constant(mut b, mut out.raw, native_kind(raw, shapes, ft + 1))
+    if raw[ft] == 22 {
+        let reserved = constant(mut b, mut out.raw, 0)
+        let requested = fresh(mut out.raw)
+        import_call(
+            mut b,
+            out.rows.alloc,
+            true,
+            true,
+            [reserved, n, aligned, charge, flag, kind],
+            [value(refs[0]), requested, value(refs[1])],
+        )
+        return Ok(GrowColumns(ft: ft, header: p, data: value(refs[0]), cap: cap, refund: refund))
+    }
+    let by = constant(mut b, mut out.raw, stride)
     import_call(
         mut b,
         row_of("hirsel_core_grow_cold"),
@@ -560,6 +573,77 @@ fn closed(
     Ok(())
 }
 
+fn column_fields(raw: Bytes, shapes: Shapes, ft: u64) -> List[u64] {
+    if raw[ft + 1] == 1 {
+        let mut at = ft + 2
+        let row = view shapes[leb(raw, mut at)]
+        if !row.is_variant && !list.is_empty(row.field_ranges) {
+            let mut fields: List[u64] = []
+            for f in row.field_ranges {
+                list.push(mut fields, f.start)
+            }
+            return take fields
+        }
+    }
+    [ft + 1]
+}
+
+fn column_extent(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    cap: hcompiler.ir.ValueId,
+    stride: u64,
+) -> hcompiler.ir.ValueId {
+    let (ops, next, n) = region_offset(cap, [stride], false, false, out.fresh)
+    list.append(mut b.insts, ops)
+    out.fresh = next
+    n
+}
+
+// The allocation was admitted as one block. Relocate just the live prefix
+// of each column and publish the new header before refunding the old block.
+fn move_columns(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    ft: u64,
+    header: hcompiler.ir.ValueId,
+    data: hcompiler.ir.ValueId,
+    cap: hcompiler.ir.ValueId,
+    refund: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[(), String] {
+    let old = load_word(mut b, mut out.raw, header, 0)
+    let len = load_word(mut b, mut out.raw, header, 8)
+    let before = load_word(mut b, mut out.raw, header, 16)
+    let mut src = old
+    let mut dst = data
+    for field in column_fields(raw, shapes, ft) {
+        let width = element_size(raw, shapes, placements, field)?
+        if width == 0 {
+            continue
+        }
+        let stride = constant(mut b, mut out.raw, width)
+        let used = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, len, stride)
+        let room = column_extent(mut b, mut out.raw, cap, width)
+        import_call(mut b, out.rows.memmove, false, false, [dst, src, used], [])
+        clear_new(mut b, mut out, dst, room, Some(used))
+        let previous = column_extent(mut b, mut out.raw, before, width)
+        src = wrapping(mut b, mut out.raw, hcompiler.ir.Add, src, previous)
+        dst = wrapping(mut b, mut out.raw, hcompiler.ir.Add, dst, room)
+    }
+    store_word(mut b, header, 0, data)
+    store_word(mut b, header, 16, cap)
+    let free = if native_kind(raw, shapes, ft + 1) == 0 {
+        "hirsel_core_free_value"
+    } else {
+        "hirsel_core_free_box"
+    }
+    import_call(mut b, row_of(free), true, false, [old, refund], [])
+    Ok(())
+}
+
 fn storage_size(
     raw: Bytes,
     shapes: Shapes,
@@ -582,17 +666,8 @@ fn storage_size(
     if map_storage {
         list.push(mut strides, map_entry(raw, shapes, placements, ft)?.stride)
     } else if raw[ft] == 22 {
-        if raw[ft + 1] == 1 {
-            let mut cursor = ft + 2
-            let row = view shapes[leb(raw, mut cursor)]
-            if !row.is_variant {
-                for f in row.field_ranges {
-                    list.push(mut strides, element_size(raw, shapes, placements, f.start)?)
-                }
-            }
-        }
-        if list.is_empty(strides) {
-            list.push(mut strides, element_size(raw, shapes, placements, ft + 1)?)
+        for field in column_fields(raw, shapes, ft) {
+            list.push(mut strides, element_size(raw, shapes, placements, field)?)
         }
     } else {
         return Error("capacity on non-carrier storage")
