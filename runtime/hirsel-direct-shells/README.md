@@ -905,7 +905,8 @@ It consumes the [private prefix](../../docs/spec/launch.md) and exposes the
 remaining arguments verbatim through `args_len` and `args_get`. An explicit
 `--hirsel-n-place=16777216` sets field 16 even though field 0 then equals
 the default. Describe sets field 5. Preview also supplies fields 6–8 from
-stdin, bounded by the allowance. Place Store and Prepare paths must match
+stdin, bounded by the allowance. Field 37 is 1 when the launch keeps
+read-only asset directories closed. Place Store and Prepare paths must match
 the first supplied directory. Unknown fields, out-of-range byte indices
 and absent metadata (including retention, embedded input and the macOS image digest)
 return zero. No additional import slot is required.
