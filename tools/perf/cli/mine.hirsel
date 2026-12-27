@@ -20,6 +20,10 @@ pub fn mine_plan(
 
 pub const MIN_INTERLEAVED_ROUNDS: u64 = 5u64
 
+// Portable rows are bounded receipts. Keep child capture below the local
+// process admission budget while leaving room for every workload report.
+pub const PORTABLE_OUTPUT_MAX: u64 = 8388608u64
+
 pub const DEFAULT_MAX_MAD: f64 = 0.02
 
 pub type Arm: codec + key = BaseA | CandidateB
@@ -301,7 +305,8 @@ pub type MineReceipt: codec {
     timing: Option[InterleavedSummary],
     census: Option[model.mine.StructuralSummary],
     profile_samples: u64,
-    findings: List[model.mine.JoinedFinding]
+    findings: List[model.mine.JoinedFinding],
+    observations: List[model.coverage.Observation]
 }
 
 fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
@@ -319,28 +324,42 @@ fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
         census: None,
         profile_samples: 0,
         findings: [],
+        observations: [],
     )
 }
 
 fn mine_dir(d: Dir, path: String, create: bool) -> Result[Dir, Fail] waits {
-    let mut name = clone(path)
-    if string.starts_with(path, "/") {
-        let root = std.dir.root(d) ?=> |_| Unavailable("cannot resolve data grant")
-        let prefix = if root == "/" {
-            "/"
-        } else {
-            "\(root)/"
-        }
-        let Some(rel) = string.strip_prefix(path, prefix) else {
-            return Error(Invalid("\(path) outside data grant \(root)"))
-        }
-        name = string.from(rel)
-    }
+    let name = data_path(d, path)?
     if create {
         subdir(d, name)
     } else {
         Ok(std.dir.narrow(d, name) ?=> |_| Invalid("cannot open receipts under \(path)"))
     }
+}
+
+fn data_path(d: Dir, path: String) -> Result[String, Fail] waits {
+    if !string.starts_with(path, "/") {
+        return Ok(clone(path))
+    }
+    // The installed CLI's launch directory is the `/workspace` grant.  Keep the
+    // public absolute paths stable even when the capability does not expose a
+    // root string to the program.
+    if path == "/workspace" {
+        return Ok(string.from("."))
+    }
+    if let Some(rel) = string.strip_prefix(path, "/workspace/") {
+        return Ok(string.from(rel))
+    }
+    let root = std.dir.root(d) ?=> |_| Unavailable("cannot resolve data grant")
+    let prefix = if root == "/" {
+        "/"
+    } else {
+        "\(root)/"
+    }
+    let Some(rel) = string.strip_prefix(path, prefix) else {
+        return Error(Invalid("\(path) outside data grant \(root)"))
+    }
+    Ok(string.from(rel))
 }
 
 fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] waits {
@@ -476,7 +495,10 @@ fn publish_mine(
                 }
                 list.push(
                     mut inputs,
-                    model.coverage.Workload(receipt: clone(receipt), observations: []),
+                    model.coverage.Workload(
+                        receipt: clone(receipt),
+                        observations: clone(row.observations),
+                    ),
                 )
             }
         }
@@ -529,7 +551,9 @@ fn join_mine(xs: List[String], sep: String) -> String {
 }
 
 fn kit_word(path: String) -> String {
-    if path == args.SHARED_KIT || path == "/home/sam/.cache/hirsel/self-host/hirsel" {
+    if path == args.SHARED_KIT
+        || path == "/home/sam/.cache/hirsel/self-host"
+        || path == "/home/sam/.cache/hirsel/self-host/hirsel" {
         return "\"$HOME/.cache/hirsel/self-host/hirsel\""
     }
     let mut s = "'"
@@ -541,6 +565,126 @@ fn kit_word(path: String) -> String {
 fn ssh_args(box: String, cmd: String) -> List[String] {
     let argv = mine.fanout.build_ssh_argv(box, cmd)
     clone(list.slice(argv, 1, list.len(argv)))
+}
+
+fn portable_workload(w: mine.manifest.Workload) -> bool {
+    string.starts_with(w.entry, "tools/perf/portable/workloads/")
+        && string.ends_with(w.entry, "/workload.json")
+}
+
+fn portable_member(w: mine.manifest.Workload) -> Option[String] {
+    if !portable_workload(w) {
+        return None
+    }
+    let Some(rest) = string.strip_prefix(w.entry, "tools/perf/portable/workloads/") else {
+        return None
+    }
+    let Some(dir) = string.strip_suffix(rest, "/workload.json") else {
+        return None
+    }
+    let direct = "portable/workloads/\(dir)"
+    let nested = "\(direct)/hirsel"
+    // Workloads with a package below the directory use the nested member. The
+    // fan-in package keeps its package manifest at the workload root.
+    if w.id == "fanin_contention" {
+        Some(direct)
+    } else {
+        Some(nested)
+    }
+}
+
+fn portable_archive(
+    env: Env,
+    path: String,
+    workloads: List[mine.manifest.Workload],
+) -> Result[String, Fail] waits {
+    let rel = data_path(env.data, path)?
+    // Keep retries isolated. A failed extraction can leave some of the source
+    // directories renamed below `runner`, and the directory capability does
+    // not provide a recursive remove operation for cleanup.
+    let stage = "\(rel)/portable-stage-\(env.now)"
+    let source = "\(rel)/portable-source.tar.gz"
+    let archive = "\(rel)/portable.tar.gz"
+    let abs_stage = "/workspace/\(stage)"
+    let abs_source = "/workspace/\(source)"
+    let abs_archive = "/workspace/\(archive)"
+    let d = subdir(env.data, rel)?
+    let _ = subdir(env.data, "\(stage)/runner")?
+    let _ = exec(
+        env,
+        TAR,
+        [
+            "-czf",
+            clone(abs_source),
+            "-C",
+            CHECKOUT,
+            "tools/perf/portable",
+            "tools/perf/model",
+            "tools/perf/host",
+            "core/vendor",
+        ],
+        "",
+        1200u64,
+    )?
+    let _ = exec(env, TAR, ["-xf", clone(abs_source), "-C", clone(abs_stage)], "", 1200u64)?
+    core.host.rename_dir(env.data, "\(stage)/tools/perf/portable", "\(stage)/runner/portable")
+        ?=> |e| Unavailable("stage portable runner: \(host.durable.io_text(e))")
+    core.host.rename_dir(env.data, "\(stage)/tools/perf/model", "\(stage)/runner/model")
+        ?=> |e| Unavailable("stage portable model: \(host.durable.io_text(e))")
+    core.host.rename_dir(env.data, "\(stage)/tools/perf/host", "\(stage)/runner/host")
+        ?=> |e| Unavailable("stage portable host: \(host.durable.io_text(e))")
+    core.host.rename_dir(env.data, "\(stage)/core/vendor", "\(stage)/runner/vendor")
+        ?=> |e| Unavailable("stage portable vendor: \(host.durable.io_text(e))")
+    let runner = subdir(env.data, "\(stage)/runner")?
+    put(runner, "hirsel.hdata", "pkg_v1.Workspace(members: [\"portable\", \"model\", \"host\"])\n")?
+    let commit = option.unwrap_or(clone(env.head), "0000000000000000000000000000000000000000")
+    put(
+        subdir(env.data, stage)?,
+        "bundle.json", "{\"commit\":\"\(commit)\",\"landed_at\":\(env.now),\"toolchain\":\"shared-kit\"}\n",
+    )?
+    let _ = exec(env, TAR, ["-czf", clone(abs_archive), "-C", clone(abs_stage), "."], "", 1200u64)?
+    Ok(archive)
+}
+
+fn portable_spec(box: String, cmd: String, max: u64) -> host.command.Spec {
+    let mut argv: List[Bytes] = list.new()
+    for a in ssh_args(box, cmd) {
+        list.push(mut argv, string.into_bytes(clone(a)))
+    }
+    host.command.Spec(
+        program: SSH,
+        args: take argv,
+        env: list.new(),
+        dir: DATA,
+        path: "",
+        stdout_max: max,
+        stderr_max: 65536u64,
+        timeout_ns: 0u64,
+    )
+}
+
+fn portable_run(env: Env, j: MineJob, archive: String) -> Result[String, String] waits {
+    let mut body = std.file.open(env.data, archive, Read)
+        ?=> |e| "cannot open portable archive: \(host.durable.io_text(e))"
+    let root = "$HOME/.cache/hirsel-scratch/\(j.scratch)"
+    let cmd = "set -eu; d=\(root); rm -rf -- \"$d\"; mkdir -p \"$d/toolchain\"; tar -xzf - -C \"$d\"; ln -s \"$HOME/.cache/hirsel/self-host/hirsel\" \"$d/toolchain/hirsel\"; ln -s \"$HOME/.cache/hirsel/self-host/toolchain\" \"$d/toolchain/toolchain\"; cd \"$d\"; h=\"$HOME/.cache/hirsel/self-host/hirsel\"; printf 'KIT_SHA %s\\n' \"$(basename \"$(dirname \"$(readlink -f \"$h\")\")\")\"; \"$h\" lock runner/portable --offline --package-store runner/vendor; \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase prepare --rows \(j.id); \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase measure --rows \(j.id); for f in $(find \"$d/results\" -type f); do case \"$f\" in */report.md|*/result.json) cat \"$f\";; esac; done"
+    let deadline = core.host.mono_ns(env.c) + 3600u64 * 1000000000u64
+    let reply = transport.stream(
+        env.e,
+        env.c,
+        portable_spec(j.box, cmd, PORTABLE_OUTPUT_MAX),
+        mut body,
+        PORTABLE_OUTPUT_MAX,
+        deadline,
+    )?
+    if reply.truncated {
+        return Error("portable runner output exceeded capture limit")
+    }
+    let text = string.from_utf8(clone(reply.stdout)) ?=> |_| "portable runner output is not UTF-8"
+    if !string.contains(text, "PASSED:") {
+        return Error("portable runner failed: \(string.trim(text))")
+    }
+    Ok(text)
 }
 
 fn on_box(env: Env, box: String, cmd: String, seconds: u64) -> Result[String, Fail] waits {
@@ -755,7 +899,9 @@ type MineJob: send {
     base: String,
     compare: bool,
     rounds: u64,
-    mirror: bool
+    mirror: bool,
+    portable: bool,
+    portable_archive: String
 }
 
 fn job_prefix(j: MineJob, f: Fixture) -> String {
@@ -1162,6 +1308,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
         ,
     )
     string.push(mut s, "\n")
+    string.push(mut s, "cp marked/.build-id/*/*.debug debug\n")
     if j.id == "parquet" {
         string.push(
             mut s,
@@ -1170,11 +1317,11 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     }
     if j.id == "http" {
         string.push(
-            mut s, "port=$((41000+$$%8000))\n\(pin) \"$h\" prof exec ./plain/app --duration 3 --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-1000]\" >/dev/null\nwait \"$profiler\" || test -s run.hprof\n",
+            mut s, "port=$((41000+$$%8000))\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --duration 3 --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-1000]\" >/dev/null\nwait \"$profiler\" || test -s run.hprof\n",
         )
     } else {
         string.push(
-            mut s, "\(pin) \"$h\" prof exec ./plain/app --out run.hprof --set host.prof.cpu_hz=$hz -- \(f.profile) >&2\n",
+            mut s, "\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- \(f.profile) >&2\n",
         )
         string.push(
             mut s,
@@ -1206,7 +1353,293 @@ type RemoteRun: send {
     profile: bool,
     arm: bool,
     wasm: Option[String],
+    portable_raw: String,
     issues: List[String]
+}
+
+type PortableMetric {
+    row: String,
+    engine: String,
+    digest: String,
+    instructions: u64,
+    cycles: u64,
+    branch_misses: Option[u64],
+    cache_misses: Option[u64]
+}
+
+fn mine_portable_kit(raw: String) -> Option[String] {
+    for line in split_mine(raw, "\n") {
+        if let Some(value) = string.strip_prefix(line, "KIT_SHA ") {
+            if string.trim(value) != "" {
+                return Some(string.from(string.trim(value)))
+            }
+        }
+    }
+    None
+}
+
+fn mine_portable_result_json(raw: String) -> Option[String] {
+    for line in split_mine(raw, "\n") {
+        if string.starts_with(string.trim(line), "{\"schema\":\"hirsel.perf.result/3\"") {
+            return Some(string.from(string.trim(line)))
+        }
+    }
+    None
+}
+
+fn mine_portable_metrics(
+    raw: String,
+    id: String,
+) -> Result[(String, List[PortableMetric]), String] {
+    let Some(kit) = mine_portable_kit(raw) else {
+        return Error("portable result omitted KIT_SHA")
+    }
+    let Some(json) = mine_portable_result_json(raw) else {
+        return Error("portable result JSON is missing")
+    }
+    region r {
+        let doc = std.json.parse(r, json) ?=> |_| "portable result JSON is invalid"
+        let rows = std.json.array_field(doc, "rows") ?=> |_| "portable result has no rows"
+        let mut out: List[PortableMetric] = []
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            let Some(row) = std.json.array_get(rows, i) else {
+                continue
+            }
+            let row_name = std.json.text_field(row, "row") ?=> |_| "portable row has no name"
+            if !string.starts_with(row_name, "\(id)/") {
+                continue
+            }
+            if std.json.text_field(row, "status") != Ok(string.from("ok")) {
+                continue
+            }
+            let engine = std.json.text_field(row, "engine") ?=> |_| "portable row has no engine"
+            let digest = std.json.text_field(row, "workload_sha256")
+                ?=> |_| "portable row has no source digest"
+            let instructions = std.json.u64_field(row, "raw_instructions")
+                ?=> |_| "portable row has no instructions counter"
+            let cycles = std.json.u64_field(row, "raw_cycles")
+                ?=> |_| "portable row has no cycles counter"
+            if instructions == 0u64 || cycles == 0u64 {
+                continue
+            }
+            list.push(
+                mut out,
+                PortableMetric(
+                    row: clone(row_name),
+                    engine: clone(engine),
+                    digest: clone(digest),
+                    instructions: instructions,
+                    cycles: cycles,
+                    branch_misses: if let Ok(v) = std.json.u64_field(row, "raw_branch_misses") {
+                        Some(v)
+                    } else {
+                        None
+                    },
+                    cache_misses: if let Ok(v) = std.json.u64_field(row, "raw_cache_misses") {
+                        Some(v)
+                    } else {
+                        None
+                    },
+                ),
+            )
+        }
+        if list.is_empty(out) {
+            return Error("portable result has no measured PMU rows")
+        }
+        Ok((clone(kit), take out))
+    }
+}
+
+fn mine_portable_receipt(
+    j: MineJob,
+    w: mine.manifest.Workload,
+    raw: String,
+    now: u64,
+) -> Result[MineReceipt, String] {
+    let (kit, rows) = mine_portable_metrics(raw, j.id)?
+    let mut candidates: List[PortableMetric] = list.new()
+    let mut references: List[PortableMetric] = list.new()
+    for xi in 0u64 .. list.len(rows) {
+        let x = view rows[xi]
+        if x.engine != "hirsel" {
+            continue
+        }
+        for yi in 0u64 .. list.len(rows) {
+            let y = view rows[yi]
+            if y.row == x.row && y.engine != "hirsel" {
+                list.push(mut candidates, clone(x))
+                list.push(mut references, clone(y))
+                break
+            }
+        }
+    }
+    if list.is_empty(candidates) || list.len(candidates) != list.len(references) {
+        return Error("portable result has no Hirsel and peer row pair")
+    }
+    let mut c_insns: List[u64] = list.new()
+    let mut c_cycles: List[u64] = list.new()
+    let mut p_insns: List[u64] = list.new()
+    let mut p_cycles: List[u64] = list.new()
+    let mut c_branch: List[u64] = list.new()
+    let mut c_cache: List[u64] = list.new()
+    let mut rounds: List[PairSample] = list.new()
+    let mut source = ""
+    for i in 0u64 .. list.len(candidates) {
+        let c = view candidates[i]
+        let p = view references[i]
+        list.push(mut c_insns, c.instructions)
+        list.push(mut c_cycles, c.cycles)
+        list.push(mut p_insns, p.instructions)
+        list.push(mut p_cycles, p.cycles)
+        if let Some(v) = c.branch_misses {
+            list.push(mut c_branch, v)
+        }
+        if let Some(v) = c.cache_misses {
+            list.push(mut c_cache, v)
+        }
+        if source == "" {
+            source = clone(c.digest)
+        }
+        list.push(
+            mut rounds,
+            PairSample(
+                round: i,
+                a_cycles: p.cycles,
+                b_cycles: c.cycles,
+                a_instructions: p.instructions,
+                b_instructions: c.instructions,
+                a_digest: clone(p.digest),
+                b_digest: clone(c.digest),
+            ),
+        )
+    }
+    let (ci, cim) = median_mad(c_insns)
+    let (cc, ccm) = median_mad(c_cycles)
+    let (pi, pim) = median_mad(p_insns)
+    let (pc, pcm) = median_mad(p_cycles)
+    let Some(c) = list.get(candidates, 0u64) else {
+        return Error("portable candidate rows disappeared")
+    }
+    let Some(p) = list.get(references, 0u64) else {
+        return Error("portable peer rows disappeared")
+    }
+    let mode = w.peer_modes[0].mode
+    let mut cp = model.mine.no_pmu()
+    cp.instructions = Some(ci)
+    cp.cycles = Some(cc)
+    if !list.is_empty(c_branch) {
+        cp.branch_misses = Some(model.stats.median_lower(take c_branch))
+    }
+    if !list.is_empty(c_cache) {
+        cp.llc_misses = Some(model.stats.median_lower(take c_cache))
+    }
+    let mut pp = model.mine.no_pmu()
+    pp.instructions = Some(pi)
+    pp.cycles = Some(pc)
+    if source == "" {
+        source = clone(p.digest)
+    }
+    let candidate_receipt = model.mine.WorkloadReceipt(
+        workload_id: clone(j.id),
+        axis: mine_axis(w.axis),
+        kit_sha: clone(kit),
+        source_sha: clone(source),
+        cpu_model: clone(j.cpu_model),
+        pinned_core: j.cpu,
+        digest_status: model.mine.DigestMatched,
+        output_digest: Some(clone(source)),
+        state_digest: None,
+        peer_name: clone(w.peer_label),
+        peer_mode: mode,
+        instructions_median: Some(ci),
+        instructions_mad: Some(cim),
+        cycles_median: Some(cc),
+        cycles_mad: Some(ccm),
+        pmu: model.mine.pmu(cp),
+        arm64_static: None,
+        wasm32_digest: None,
+    )
+    let reference_receipt = model.mine.WorkloadReceipt(
+        workload_id: clone(j.id),
+        axis: mine_axis(w.axis),
+        kit_sha: clone(kit),
+        source_sha: clone(source),
+        cpu_model: clone(j.cpu_model),
+        pinned_core: j.cpu,
+        digest_status: model.mine.DigestMatched,
+        output_digest: Some(clone(source)),
+        state_digest: None,
+        peer_name: clone(p.engine),
+        peer_mode: mode,
+        instructions_median: Some(pi),
+        instructions_mad: Some(pim),
+        cycles_median: Some(pc),
+        cycles_mad: Some(pcm),
+        pmu: model.mine.pmu(pp),
+        arm64_static: None,
+        wasm32_digest: None,
+    )
+    let mut r = empty_receipt(j.id, j.box, now)
+    r.case_name = "portable"
+    r.status = "measured"
+    r.candidate = Some(take candidate_receipt)
+    r.reference = Some(take reference_receipt)
+    let mut cycle_ratios: List[f64] = list.new()
+    let mut insn_ratios: List[f64] = list.new()
+    for sample in rounds {
+        list.push(
+            mut cycle_ratios,
+            float.from_int(sample.b_cycles) / float.from_int(sample.a_cycles),
+        )
+        list.push(
+            mut insn_ratios,
+            float.from_int(sample.b_instructions) / float.from_int(sample.a_instructions),
+        )
+    }
+    let Some((cycle_ratio, relative_mad)) = paired_ratio_mad(cycle_ratios) else {
+        return Error("portable rows have no positive cycle ratio")
+    }
+    let Some(insn_ratio) = median_f64(insn_ratios) else {
+        return Error("portable rows have no positive instruction ratio")
+    }
+    r.rounds = take rounds
+    r
+        .timing = Some(InterleavedSummary(
+        workload_id: clone(j.id),
+        pcore_cpu: j.cpu,
+        load1_milli: j.load,
+        rounds: list.len(r.rounds),
+        median_cycle_ratio: cycle_ratio,
+        relative_mad: relative_mad,
+        max_mad: DEFAULT_MAX_MAD,
+        median_insn_ratio: insn_ratio,
+        insns_admitted: true,
+        cycles_qualification: if list.len(r.rounds) >= MIN_INTERLEAVED_ROUNDS {
+            Qualified
+        } else {
+            TooFewRounds
+        },
+        digests_matched: true,
+        reason: "portable runner paired live Hirsel and peer rows",
+    ))
+    if let Some(v) = cp.branch_misses {
+        list.push(
+            mut r.observations,
+            model.coverage.ExecutedSamples(axis: model.vocab.BranchMissRate, samples: v, total: ci),
+        )
+    }
+    if let Some(v) = cp.llc_misses {
+        list.push(
+            mut r.observations,
+            model.coverage.ExecutedSamples(
+                axis: model.vocab.LlcMissPointerChase,
+                samples: v,
+                total: ci,
+            ),
+        )
+    }
+    list.push(mut r.diagnostics, "portable runner completed checked live rows")
+    Ok(take r)
 }
 
 fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
@@ -1216,14 +1649,24 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
         profile: false,
         arm: false,
         wasm: None,
+        portable_raw: "",
         issues: [],
     )
-    let Some(f) = fixture(j.id) else {
-        list.push(mut r.issues, "No staged benchmark command for \(j.id)")
-        return take r
-    }
     let Ok(text) = need_text(env.briefs, "tools/pick-box.reserved", 1048576) else {
         list.push(mut r.issues, "could not recheck host reservations")
+        return take r
+    }
+    if j.portable {
+        match portable_run(env, j, j.portable_archive) {
+            Ok(take output) => {
+                r.portable_raw = take output
+            },
+            Error(why) => list.push(mut r.issues, clone(why)),
+        }
+        return take r
+    }
+    let Some(f) = fixture(j.id) else {
+        list.push(mut r.issues, "No staged benchmark command for \(j.id)")
         return take r
     }
     let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
@@ -1290,7 +1733,8 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
 
 fn image_bytes(env: Env, j: MineJob, path: String) -> Result[Bytes, String] waits {
     let cmd = "cd $HOME/.cache/hirsel-scratch/\(j.scratch) && cat \(path)"
-    let run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, 134217728) ?=> |e| fail_text(e)
+    let run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, PORTABLE_OUTPUT_MAX)
+        ?=> |e| fail_text(e)
     if !host.command.clean(run) || list.is_empty(run.stdout.data) {
         return Error("missing or oversized \(path) from \(j.box)")
     }
@@ -1352,7 +1796,8 @@ fn analyze_mine(
     if !remote.profile {
         return Ok(())
     }
-    let marked = image_bytes(env, j, "xray")?
+    let marked = image_bytes(env, j, "marked/app")?
+    let debug = image_bytes(env, j, "debug")?
     let costs = image_bytes(env, j, "costs.json")?
     let top = image_bytes(env, j, "top.json")?
     let equal = runners.mine_census.marker_images_equal(plain, marked)?
@@ -1366,13 +1811,7 @@ fn analyze_mine(
         return Error("missing reference receipt")
     }
     let comparison = model.mine.compare_peer(b, peer)
-    let joined = runners.mine_census.join_costs(
-        plain,
-        marked,
-        Some(clone(marked)),
-        costs,
-        Some(top),
-    )
+    let joined = runners.mine_census.join_costs(plain, debug, Some(clone(marked)), costs, Some(top))
         ?=> |e| runners.mine_census.error_text(e)
     let findings = runners.mine_census.findings(joined, comparison) ?=> |e| e
     for finding in findings {
@@ -1412,6 +1851,13 @@ fn finish_mine(
             e,
         ) = on_box(env, j.box, "rm -rf -- \"$HOME/.cache/hirsel-scratch/\(j.scratch)\"", 15) {
             list.push(mut r.diagnostics, "scratch cleanup: \(fail_text(e))")
+        }
+    } else if remote.portable_raw != "" {
+        match mine_portable_receipt(j, w, remote.portable_raw, env.now) {
+            Ok(take portable) => {
+                r = take portable
+            },
+            Error(e) => list.push(mut r.diagnostics, "portable receipt: \(e)"),
         }
     }
     for msg in remote.issues {
@@ -1454,6 +1900,17 @@ fn sweep(
     let mut jobs: List[MineJob] = []
     let mut used: Map[String, List[u64]] = map.new()
     let run_id = core.host.mono_ns(env.c)
+    let mut portable_selected: List[mine.manifest.Workload] = []
+    for w in planned.selected_workloads {
+        if portable_workload(w) {
+            list.push(mut portable_selected, clone(w))
+        }
+    }
+    let portable_archive_path = if list.is_empty(portable_selected) {
+        ""
+    } else {
+        portable_archive(env, path, portable_selected)?
+    }
     for i in 0u64 .. list.len(planned.fanout.assignments) {
         let a = view planned.fanout.assignments[i]
         let w = work_case(planned, a.workload_id)?
@@ -1495,11 +1952,16 @@ fn sweep(
         let mut topo = clone(m.topo)
         let mut free: List[mine.pcore.CoreEntry] = []
         for core in m.topo.cores {
-            if !list.contains(assigned, core.cpu_id) {
+            if !list.contains(assigned, core.cpu_id)
+                && (m.topo.kind != mine.pcore.HybridIntel || core.is_pcore) {
                 list.push(mut free, clone(core))
             }
         }
-        topo.cores = take free
+        topo.cores = if list.is_empty(free) {
+            clone(m.topo.cores)
+        } else {
+            take free
+        }
         let core = mine.pcore.select_pcore(topo, busy) ?=> |why| Unavailable(clone(why))
         for entry in topo.cores {
             if entry.core_id == core.core_id && entry.package_id == core.package_id {
@@ -1526,6 +1988,8 @@ fn sweep(
                 compare: compare,
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: w.cross_isa_mirror,
+                portable: portable_workload(w),
+                portable_archive: clone(portable_archive_path),
             ),
         )
     }
