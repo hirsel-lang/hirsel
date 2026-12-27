@@ -93,13 +93,8 @@ fn bound_defs(b: ir.Body, f: PrFlow) -> Option[List[u64]] {
     Some(take defs)
 }
 
-fn bound_graph(
-    b: ir.Body,
-    take defs: List[u64],
-    f: PrFlow,
-    start_slot: u64,
-    end_slot: u64,
-) -> BoundGraph {
+// The slot each address names whole, or `PR_NONE` when another route can also reach that slot.
+fn bound_slots(b: ir.Body) -> List[u64] {
     let exposed = exposed_slots(b)
     let mut slots: List[u64] = []
     for row in b.addresses {
@@ -109,10 +104,20 @@ fn bound_graph(
         }
         ir.push(mut slots, slot)
     }
+    slots
+}
+
+fn bound_graph(
+    b: ir.Body,
+    take defs: List[u64],
+    f: PrFlow,
+    start_slot: u64,
+    end_slot: u64,
+) -> BoundGraph {
     BoundGraph(
         start: ir.value_name(ir.param(b, 0, start_slot)),
         end: ir.value_name(ir.param(b, 0, end_slot)),
-        slots: take slots,
+        slots: bound_slots(b),
         defs: take defs,
         dom: pr_idoms(f, list.len(b.blocks)),
     )
@@ -995,29 +1000,98 @@ pkg fn bounds_current(p: Program, edges: List[u32], queries: List[u32]) -> premi
     premises.Match
 }
 
-fn success_block(b: ir.Body, f: PrFlow, t: u64, tag: ir.ValueId) -> Option[u64] {
-    let ir.Switch(value: v, arms: arms, ..) = b.blocks[t].term else {
-        return None
-    }
-    if v != tag {
-        return None
-    }
-    for j in int.widen(arms.start) .. ir.end(arms) {
-        if b.arms[j].key == 1 {
-            let e: u64 = int.widen(b.arms[j].edge.id)
-            let to: u64 = int.widen(b.edges[e].target.id)
-            if to != 0 && f.tested[to] && f.src[e] == t {
-                return Some(to)
+fn success_block(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    t: u64,
+    tag: ir.ValueId,
+) -> Option[u64] {
+    let mut out: Option[ir.EdgeId] = None
+    match b.blocks[t].term {
+        ir.Switch(value: v, arms: arms, ..) if v == tag => {
+            for j in int.widen(arms.start) .. ir.end(arms) {
+                if b.arms[j].key == 1 {
+                    out = Some(b.arms[j].edge)
+                    break
+                }
             }
         }
+        ir.Branch(condition: v, yes: yes, no: no) => {
+            let k = defs[ir.value_name(v)]
+            if k == PR_NONE {
+                return None
+            }
+            if let ir.Compare(op: op, left: l, right: r, ..) = b.insts[k] && l == tag {
+                let one = defs[ir.value_name(r)]
+                if one != PR_NONE && b.insts[one] == ir.Const(result: r, bits: 1) {
+                    if op == ir.Eq {
+                        out = Some(yes)
+                    } else if op == ir.Ne {
+                        out = Some(no)
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-    None
+    let Some(edge) = out else {
+        return None
+    }
+    let e: u64 = int.widen(edge.id)
+    let to: u64 = int.widen(b.edges[e].target.id)
+    if to != 0 && f.tested[to] && f.src[e] == t {
+        Some(to)
+    } else {
+        None
+    }
+}
+
+// Whether `v` is `payload`, or block `to` reads it from the slot where `t`, its only way in, left it.
+fn holds_payload(
+    b: ir.Body,
+    slots: List[u64],
+    defs: List[u64],
+    t: u64,
+    to: u64,
+    payload: ir.ValueId,
+    v: ir.ValueId,
+) -> bool {
+    if v == payload {
+        return true
+    }
+    let k = defs[ir.value_name(v)]
+    let range = b.blocks[to].insts
+    if k == PR_NONE || k < int.widen(range.start) || k >= ir.end(range) {
+        return false
+    }
+    let ir.Read(address: a, ..) = b.insts[k] else {
+        return false
+    }
+    let slot = slots[int.widen(a.id)]
+    if slot == PR_NONE {
+        return false
+    }
+    let mut held = false
+    let before = b.blocks[t].insts
+    for j in int.widen(before.start) .. ir.end(before) {
+        if let ir.Store(address: dst, value: x) = b.insts[j] && slots[int.widen(dst.id)] == slot {
+            held = x == payload
+        }
+    }
+    for j in int.widen(range.start) .. k {
+        if let ir.Store(address: dst, ..) = b.insts[j] && slots[int.widen(dst.id)] == slot {
+            return false
+        }
+    }
+    held
 }
 
 fn bound_uses(
     b: ir.Body,
     f: PrFlow,
     defs: List[u64],
+    slots: List[u64],
     t: u64,
     row: ir.CallRow,
     shape: u64,
@@ -1033,7 +1107,7 @@ fn bound_uses(
         return
     }
     let at: u64 = int.widen(row.results.start)
-    let Some(to) = success_block(b, f, t, b.pool[at]) else {
+    let Some(to) = success_block(b, f, defs, t, b.pool[at]) else {
         return
     }
     let payload = b.pool[at + 1]
@@ -1052,11 +1126,13 @@ fn bound_uses(
             right: y,
             fail: Some(_),
             ..,
-        ) = b.insts[j] && (x == payload || y == payload) {
-            let other = if x == payload {
+        ) = b.insts[j] {
+            let other = if holds_payload(b, slots, defs, t, to, payload, x) {
                 y
-            } else {
+            } else if holds_payload(b, slots, defs, t, to, payload, y) {
                 x
+            } else {
+                continue
             }
             let k = defs[ir.value_name(other)]
             if k != PR_NONE && (b.insts[k] == ir.Const(result: other, bits: 1)) {
@@ -1068,21 +1144,23 @@ fn bound_uses(
         let k = defs[ir.value_name(v)]
         if k != PR_NONE {
             if let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[k] {
-                if (op == ir.Le && l == start && r == payload)
-                    || (op == ir.Ge && l == payload && r == start) {
+                let low = holds_payload(b, slots, defs, t, to, payload, l)
+                let high = holds_payload(b, slots, defs, t, to, payload, r)
+                if (op == ir.Le && l == start && high)
+                    || (op == ir.Ge && low && r == start) {
                     ir.push(mut proposals, (START_LE, Decide(block: to, taken: true)))
-                } else if (op == ir.Gt && l == start && r == payload)
-                    || (op == ir.Lt && l == payload && r == start) {
+                } else if (op == ir.Gt && l == start && high)
+                    || (op == ir.Lt && low && r == start) {
                     ir.push(mut proposals, (START_LE, Decide(block: to, taken: false)))
-                } else if (op == ir.Lt && l == payload && r == end)
-                    || (op == ir.Le && l == payload && r == end)
-                    || (op == ir.Gt && l == end && r == payload)
-                    || (op == ir.Ge && l == end && r == payload) {
+                } else if (op == ir.Lt && low && r == end)
+                    || (op == ir.Le && low && r == end)
+                    || (op == ir.Gt && l == end && high)
+                    || (op == ir.Ge && l == end && high) {
                     ir.push(mut proposals, (BELOW_END, Decide(block: to, taken: true)))
-                } else if (op == ir.Ge && l == payload && r == end)
-                    || (op == ir.Gt && l == payload && r == end)
-                    || (op == ir.Le && l == end && r == payload)
-                    || (op == ir.Lt && l == end && r == payload) {
+                } else if (op == ir.Ge && low && r == end)
+                    || (op == ir.Gt && low && r == end)
+                    || (op == ir.Le && l == end && high)
+                    || (op == ir.Lt && l == end && high) {
                     ir.push(mut proposals, (BELOW_END, Decide(block: to, taken: false)))
                 }
             }
@@ -1115,6 +1193,7 @@ fn use_bounds(mut core: Core, p: Program) -> Result[(), ir.Invalid] {
         let Some(take defs) = bound_defs(b, f) else {
             return Ok(())
         }
+        let slots = bound_slots(b)
         let mut place = 0u64
         for t in 0u64 .. list.len(b.blocks) {
             let range = b.blocks[t].insts
@@ -1137,7 +1216,7 @@ fn use_bounds(mut core: Core, p: Program) -> Result[(), ir.Invalid] {
                                     pack_bound_shape(4, 1, 2),
                                 )
                                 let mut proposals: List[(u32, Rewrite)] = []
-                                bound_uses(b, f, defs, t, row, shape, mut proposals)
+                                bound_uses(b, f, defs, slots, t, row, shape, mut proposals)
                                 let mut asked = 0u32
                                 for (bit, rewrite) in proposals {
                                     asked = asked | bit
