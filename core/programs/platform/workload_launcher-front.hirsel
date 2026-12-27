@@ -2,6 +2,9 @@
 // workload_launcher. All ingress orders leave through OrderIngress and all
 // Catalog replies leave through Tell(Front(..)).
 
+// The Close a Runner sends when its Place ends (docs/spec/launch.md).
+const CLOSE_PLACE_STOPPED: u16 = 1012
+
 const INGRESS_ABORT: u8 = 6
 
 const INGRESS_UPGRADE: u8 = 7
@@ -342,6 +345,15 @@ fn front_socket_timed_order(kind: u8, conn: u64, serial: u64, expires: u64, body
     take order
 }
 
+// The order that ends a connection. The listener sends `close` to a client whose session began.
+fn front_abort_order(flight: FrontFlight, close: Option[u16]) -> Action {
+    let mut code: Bytes = list.new()
+    if let Some(value) = close {
+        std.codec.put_u16(mut code, value)
+    }
+    OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, code))
+}
+
 fn abort_flight(mut l: State, id: u64, mut out: List[Action]) {
     let Some(take held) = map.remove(mut l.front.flights, id) else {
         return
@@ -352,10 +364,7 @@ fn abort_flight(mut l: State, id: u64, mut out: List[Action]) {
         let FlightOpen(take state, _) = take prior else {
             fail("unreachable FlightOpen")
         }
-        list.push(
-            mut out,
-            OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, list.new())),
-        )
+        list.push(mut out, front_abort_order(flight, Some(CLOSE_PLACE_STOPPED)))
         FlightOpen(take state, true)
     } else {
         take prior
@@ -389,7 +398,7 @@ fn finish_exchange(mut l: State, exchange: FrontExchange, mut out: List[Action])
     map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
 }
 
-fn release_front(mut l: State, id: u64, mut out: List[Action]) {
+fn release_front(mut l: State, id: u64, close: Option[u16], mut out: List[Action]) {
     let Some(take held) = map.remove(mut l.front.flights, id) else {
         return
     }
@@ -404,15 +413,7 @@ fn release_front(mut l: State, id: u64, mut out: List[Action]) {
         },
         FlightOpen(take state, false) => {
             flight.phase = FlightOpen(take state, true)
-            list.push(
-                mut out,
-                OrderIngress(front_socket_order(
-                    INGRESS_ABORT,
-                    flight.conn,
-                    flight.serial,
-                    list.new(),
-                )),
-            )
+            list.push(mut out, front_abort_order(flight, close))
         },
         FlightOpen(take state, true) => {
             flight.phase = FlightOpen(take state, true)
@@ -421,10 +422,16 @@ fn release_front(mut l: State, id: u64, mut out: List[Action]) {
     map.insert(mut l.front.flights, id, take flight)
 }
 
+// Ends a running session because its run or its Place is gone.
+fn drop_session(mut l: State, id: u64, take why: String, mut out: List[Action]) {
+    front_tell(mut out, FrontDropped(id, take why))
+    release_front(mut l, id, Some(CLOSE_PLACE_STOPPED), mut out)
+}
+
 // Ends an opening whose session has not begun, with the reason for the operator.
 fn drop_opening(mut l: State, id: u64, take why: String, mut out: List[Action]) {
     front_tell(mut out, FrontDropped(id, take why))
-    release_front(mut l, id, mut out)
+    release_front(mut l, id, None, mut out)
 }
 
 fn flight_for_exchange(l: State, exchange: FrontExchange) -> Option[u64] {
@@ -917,7 +924,7 @@ fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
+        drop_session(mut l, id, "the connection does not wait for output", mut out)
         return
     }
     let valid_slot = match map.get(l.front.slots, exchange) {
@@ -931,7 +938,7 @@ fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[
         None => false,
     }
     if !valid_slot {
-        release_front(mut l, id, mut out)
+        drop_session(mut l, id, "the Place's run no longer serves the connection", mut out)
         return
     }
     let Some(take held) = map.remove(mut l.front.flights, id) else {
@@ -970,7 +977,7 @@ fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
+        release_front(mut l, id, None, mut out)
         return
     }
     let valid_slot = match map.get(l.front.slots, exchange) {
@@ -981,7 +988,7 @@ fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List
         None => false,
     }
     if !valid_slot {
-        release_front(mut l, id, mut out)
+        release_front(mut l, id, None, mut out)
         return
     }
     let Some(take held) = map.remove(mut l.front.flights, id) else {
@@ -1089,7 +1096,7 @@ fn forget_fronts(mut l: State, g: launcher.Group, mut out: List[Action]) {
     for exchange in ended {
         let _ = map.remove(mut l.front.slots, exchange)
         if let Some(id) = flight_for_exchange(l, exchange) {
-            release_front(mut l, id, mut out)
+            drop_session(mut l, id, "the Place was removed", mut out)
         }
     }
 }
@@ -1222,11 +1229,29 @@ fn front_opening(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: Lis
 }
 
 fn front_stopped(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: List[Action]) {
-    if !list.is_empty(rest) {
+    // The listener names the Close code only when it ended the session itself.
+    let mut at = 0u64
+    let own = if list.is_empty(rest) {
+        None
+    } else {
+        let Ok(code) = std.codec.take_u16(rest, mut at) else {
+            return
+        }
+        Some(code)
+    }
+    if at != list.len(rest) {
         return
     }
     let Some(id) = map.remove(mut l.front.sockets, FrontSocket(conn, serial)) else {
         return
+    }
+    if let Some(code) = own {
+        let why = if code == 4401u16 {
+            "the permission expired"
+        } else {
+            "the listener refused the client's WebSocket input with Close \(code)"
+        }
+        front_tell(mut out, FrontDropped(id, take why))
     }
     let Some(take held) = map.remove(mut l.front.flights, id) else {
         return

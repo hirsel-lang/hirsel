@@ -41,12 +41,17 @@ type H1RelayedState {
     leg_done: bool,
 }
 
+// A protected connection between two reads: before its 101, before the relay answered the
+// first frame, in a session, or with its last frame queued and the code to report.
+type ProtectedStep = Unopened | Opening | Begun | Closing(Option[u16])
+
 type H1Phase =
     H1Head(Box[H1HeadState])
     | H1Resolving(Box[H1ResolvingState])
     | H1Browser(u64, u64, BrowserMethod, bool)
-    | H1ProtectedHead(u64, u64)
-    | H1ProtectedHello(u64, u64, Box[std.websocket.Decoder])
+    | H1ProtectedHead(u64, u64, ProtectedStep)
+    // Whether the session began, so whether the relay answered the first frame.
+    | H1ProtectedHello(u64, u64, bool, Box[std.websocket.Decoder])
     | H1Direct(Box[H1DirectState])
     | H1Relayed(Box[H1RelayedState])
     | H1Upgraded(u64, Option[Box[(u64, LegId, Sender[FrontEvent])]], u64)
@@ -68,24 +73,42 @@ fn h1_set_credit(mut group: EdgeTransportLoop, id: u64, credit: u64) {
     }
 }
 
+// The serial of a protected connection, and the Close code when the ingress itself ended
+// its session.
+fn h1_protected_end(group: EdgeTransportLoop, id: u64) -> Option[(u64, Bytes)] {
+    let Some(conn) = map.get(group.clients.h1_readers, id) else {
+        return None
+    }
+    let mut why: Bytes = list.new()
+    match view conn.phase {
+        H1ProtectedHead(serial, _, Closing(Some(code))) => {
+            std.codec.put_u16(mut why, code)
+            Some((serial, take why))
+        },
+        H1Browser(serial, ..)
+            | H1ProtectedHead(serial, _, Unopened | Opening | Begun | Closing(None))
+            | H1ProtectedHello(serial, ..) => Some((serial, take why)),
+        runner.H1Head(..)
+            | runner.H1Resolving(..)
+            | runner.H1Direct(..)
+            | runner.H1Relayed(..)
+            | runner.H1Upgraded(..)
+            | runner.H1Framed(..)
+            | runner.H1Ending => None,
+    }
+}
+
 fn h1_finish(mut group: EdgeTransportLoop, id: u64, mut dest: FrontDestination) -> bool waits {
     match dest {
         ViaLink(mut site) => finish_front_client(mut group, mut site, id),
         ThroughLanes => {
-            let browser = match map.get(group.clients.h1_readers, id) {
-                Some(conn) => if let H1Browser(serial, ..) = view conn.phase {
-                    Some(serial)
-                } else {
-                    None
-                },
-                None => None,
-            }
+            let ended = h1_protected_end(group, id)
             let _ = remove_front_transport(mut group, id, true)
-            if let Some(serial) = browser {
+            if let Some((serial, take why)) = take ended {
                 // try_send-drop-ok: a lost physical receipt leaves the owner pending.
                 let _ = channel.try_send(
                     group.events,
-                    H1Protected(INGRESS_STOPPED, id, serial, list.new()),
+                    H1Protected(INGRESS_STOPPED, id, serial, take why),
                 )
             }
             true
@@ -387,7 +410,7 @@ fn h1_step_head(
                     let mut data = clone(key)
                     if carrier == DirectWire {
                         list.append(mut data, conn.buffered)
-                        conn.phase = H1ProtectedHead(1u64, deadline)
+                        conn.phase = H1ProtectedHead(1u64, deadline, Unopened)
                     } else {
                         let request = match browser_parse(conn.buffered, head, carrier) {
                             Ok(take value) => take value,
@@ -1355,13 +1378,13 @@ fn h1_on_order(
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
-        H1ProtectedHead(a, b) => {
-            conn.phase = H1ProtectedHead(a, b)
+        H1ProtectedHead(a, b, c) => {
+            conn.phase = H1ProtectedHead(a, b, c)
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
-        H1ProtectedHello(a, b, take c) => {
-            conn.phase = H1ProtectedHello(a, b, take c)
+        H1ProtectedHello(a, b, c, take d) => {
+            conn.phase = H1ProtectedHello(a, b, c, take d)
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
@@ -1436,14 +1459,26 @@ fn h1_on_shared_piece(
     }
     let mut conn = take held
     match replace(mut conn.phase, H1Ending) {
-        H1ProtectedHello(serial, expiry, take held_decoder) => {
+        H1ProtectedHello(serial, expiry, begun, take held_decoder) => {
             let mut decoder = take held_decoder
             let mut cursor = 0u64
+            let step = if begun {
+                Begun
+            } else {
+                Opening
+            }
             h1_set_credit(mut group, id, 0u64)
-            if !is_eof && host.mono_ns(group.clock) < expiry {
+            if is_eof {
+                conn.phase = H1ProtectedHead(serial, expiry, step)
+                map.insert(mut group.clients.h1_readers, id, take conn)
+                h1_cut_protected(mut group, id, serial)
+                return true
+            }
+            let mut refused = 4401u16
+            if host.mono_ns(group.clock) < expiry {
                 match std.websocket.next(mut decoder, piece, mut cursor) {
                     Need => {
-                        conn.phase = H1ProtectedHello(serial, expiry, take decoder)
+                        conn.phase = H1ProtectedHello(serial, expiry, begun, take decoder)
                         map.insert(mut group.clients.h1_readers, id, take conn)
                         let maximum = protected_hello_max(group.limits.frame)
                         h1_set_credit(mut group, id, maximum)
@@ -1451,28 +1486,46 @@ fn h1_on_shared_piece(
                     },
                     Message(take frame) => {
                         conn.buffered = clone(list.slice(piece, cursor, list.len(piece)))
-                        conn.phase = H1ProtectedHead(serial, expiry)
                         if let Ok(
                             (),
                         ) = channel.try_send(
                             group.events,
                             H1Protected(INGRESS_HELLO, id, serial, take frame),
                         ) {
+                            conn.phase = H1ProtectedHead(serial, expiry, step)
                             map.insert(mut group.clients.h1_readers, id, take conn)
                             return true
                         }
+                        refused = 1013u16
                     },
-                    std.websocket.Text(..)
-                        | std.websocket.Ping(..)
-                        | std.websocket.Pong(..)
-                        | std.websocket.Closed(..)
-                        | std.websocket.Reject(..)
-                        | std.websocket.Ended => {},
+                    std.websocket.Closed(control) => {
+                        // RFC 6455 section 5.5.1: answer with the code the client sent.
+                        let mut reply = b"\x88"
+                        list.push(mut reply, (int.truncate(control.len) : u8))
+                        std.websocket.control(control, mut reply)
+                        conn.phase = H1ProtectedHead(serial, expiry, step)
+                        map.insert(mut group.clients.h1_readers, id, take conn)
+                        if front_writer_order(mut group, id, CloseFrame(take reply, true)) {
+                            h1_protected_closing(mut group, id, None)
+                        } else {
+                            h1_cut_protected(mut group, id, serial)
+                        }
+                        return true
+                    },
+                    std.websocket.Reject(code) => {
+                        refused = code
+                    },
+                    std.websocket.Text(..) | std.websocket.Ping(..) | std.websocket.Pong(..) => {
+                        refused = 1003u16
+                    },
+                    std.websocket.Ended => {
+                        refused = 1002u16
+                    },
                 }
             }
-            conn.phase = H1ProtectedHead(serial, expiry)
+            conn.phase = H1ProtectedHead(serial, expiry, step)
             map.insert(mut group.clients.h1_readers, id, take conn)
-            h1_cut_protected(mut group, id, serial)
+            h1_close_protected(mut group, id, serial, refused, true)
             true
         },
         H1Framed(session, None) => {
@@ -1674,8 +1727,8 @@ fn h1_on_shared_piece(
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
-        H1ProtectedHead(a, b) => {
-            conn.phase = H1ProtectedHead(a, b)
+        H1ProtectedHead(a, b, c) => {
+            conn.phase = H1ProtectedHead(a, b, c)
             map.insert(mut group.clients.h1_readers, id, take conn)
             true
         },
@@ -1694,8 +1747,8 @@ fn h1_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
             H1Head(h) => h.deadline,
             H1Resolving(r) => r.deadline,
             H1Browser(_, expiry, ..)
-                | H1ProtectedHead(_, expiry)
-                | H1ProtectedHello(_, expiry, _) => expiry,
+                | H1ProtectedHead(_, expiry, _)
+                | H1ProtectedHello(_, expiry, ..) => expiry,
             H1Direct(d) if !d.ex.body_done => d.body_deadline,
             H1Relayed(r) if !r.reuse_asked && !r.ex.body_done => r.body_deadline,
             runner.H1Direct(..)
@@ -1721,11 +1774,16 @@ fn h1_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
         let mut conn = take held
         match replace(mut conn.phase, H1Ending) {
             H1Browser(serial, expiry, ..)
-                | H1ProtectedHead(serial, expiry)
-                | H1ProtectedHello(serial, expiry, _) => {
-                conn.phase = H1ProtectedHead(serial, expiry)
+                | H1ProtectedHead(serial, expiry, Unopened | Opening | Closing(_))
+                | H1ProtectedHello(serial, expiry, false, _) => {
+                conn.phase = H1ProtectedHead(serial, expiry, Unopened)
                 map.insert(mut group.clients.h1_readers, id, take conn)
                 h1_cut_protected(mut group, id, serial)
+            },
+            H1ProtectedHead(serial, expiry, Begun) | H1ProtectedHello(serial, expiry, true, _) => {
+                conn.phase = H1ProtectedHead(serial, expiry, Begun)
+                map.insert(mut group.clients.h1_readers, id, take conn)
+                h1_close_protected(mut group, id, serial, 4401u16, true)
             },
             H1Resolving(_) => {
                 let _ = h1_answer_close(
@@ -1783,19 +1841,10 @@ fn h1_remove_reader(mut group: EdgeTransportLoop, id: u64) waits {
 }
 
 fn h1_cut_protected(mut group: EdgeTransportLoop, id: u64, serial: u64) waits {
-    let owned = match map.get(group.clients.h1_readers, id) {
-        Some(
-            conn,
-        ) => if let H1Browser(s, ..)
-            | H1ProtectedHead(s, _)
-            | H1ProtectedHello(s, _, _) = view conn.phase {
-            serial == s
-        } else {
-            false
-        },
-        None => false,
+    let Some((held, take why)) = h1_protected_end(group, id) else {
+        return
     }
-    if !owned || !front_writer_is_shared_stream(group, id) {
+    if held != serial || !front_writer_is_shared_stream(group, id) {
         return
     }
     h1_set_credit(mut group, id, 0u64)
@@ -1803,8 +1852,73 @@ fn h1_cut_protected(mut group: EdgeTransportLoop, id: u64, serial: u64) waits {
     let _ = remove_front_transport(mut group, id, false)
     if stopped {
         // try_send-drop-ok: a lost physical receipt leaves the owner pending.
-        let _ = channel.try_send(group.events, H1Protected(INGRESS_STOPPED, id, serial, list.new()))
+        let _ = channel.try_send(group.events, H1Protected(INGRESS_STOPPED, id, serial, take why))
     }
+}
+
+// The connection only waits for its last frame, which the writer holds under its own deadline.
+fn h1_protected_closing(mut group: EdgeTransportLoop, id: u64, why: Option[u16]) {
+    let Some(take held) = map.remove(mut group.clients.h1_readers, id) else {
+        return
+    }
+    let mut conn = take held
+    let owner = if let H1ProtectedHead(serial, expiry, _)
+        | H1ProtectedHello(serial, expiry, ..) = view conn.phase {
+        Some((serial, expiry))
+    } else {
+        None
+    }
+    if let Some((serial, expiry)) = owner {
+        conn.phase = H1ProtectedHead(serial, expiry, Closing(why))
+    }
+    map.insert(mut group.clients.h1_readers, id, take conn)
+}
+
+// Ends a session from the host's side. Output not yet on the wire is dropped, because the
+// permission for it may be gone. A connection that cannot take a Close now is cut, and so is
+// one whose session has not begun. `own` says that no order from the launcher asked for this.
+fn h1_close_protected(
+    mut group: EdgeTransportLoop,
+    id: u64,
+    serial: u64,
+    code: u16,
+    own: bool,
+) waits {
+    let Some(conn) = map.get(group.clients.h1_readers, id) else {
+        return
+    }
+    let step = if let H1ProtectedHead(held, _, step) = view conn.phase {
+        if held == serial {
+            step
+        } else {
+            Unopened
+        }
+    } else if let H1ProtectedHello(held, _, true, _) = view conn.phase {
+        if held == serial {
+            Begun
+        } else {
+            Unopened
+        }
+    } else {
+        Unopened
+    }
+    match step {
+        Closing(_) => return,
+        Begun => {
+            h1_set_credit(mut group, id, 0u64)
+            let why = if own {
+                Some(code)
+            } else {
+                None
+            }
+            h1_protected_closing(mut group, id, why)
+            if front_writer_last_frame(mut group, id, front_close_frame(code)) {
+                return
+            }
+        },
+        Unopened | Opening => {},
+    }
+    h1_cut_protected(mut group, id, serial)
 }
 
 // std.websocket payload caps are powers of two; the group frame is a byte budget.
@@ -1825,7 +1939,7 @@ fn h1_upgrade_protected(
 ) waits {
     let expiry = match map.get(group.clients.h1_readers, id) {
         Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, deadline) if s == serial => deadline,
+            H1ProtectedHead(s, deadline, Unopened) if s == serial => deadline,
             runner.H1Head(..)
                 | runner.H1Resolving(..)
                 | runner.H1Browser(..)
@@ -1851,6 +1965,7 @@ fn h1_upgrade_protected(
             .phase = H1ProtectedHello(
             serial,
             expiry,
+            false,
             box.new(std.websocket.decoder(Server, maximum)),
         )
         map.insert(mut group.clients.h1_readers, id, take conn)
@@ -1869,7 +1984,7 @@ fn h1_output_protected(
 ) waits {
     let deadline = match map.get(group.clients.h1_readers, id) {
         Some(conn) => match view conn.phase {
-            H1ProtectedHead(s, end) if s == serial => end,
+            H1ProtectedHead(s, end, Opening | Begun) if s == serial => end,
             runner.H1Head(..)
                 | runner.H1Resolving(..)
                 | runner.H1Browser(..)
@@ -1900,7 +2015,13 @@ fn h1_output_protected(
     }
     let mut conn = take held
     let tail = replace(mut conn.buffered, list.new())
-    conn.phase = H1ProtectedHello(serial, expiry, box.new(std.websocket.decoder(Server, maximum)))
+    conn
+        .phase = H1ProtectedHello(
+        serial,
+        expiry,
+        true,
+        box.new(std.websocket.decoder(Server, maximum)),
+    )
     map.insert(mut group.clients.h1_readers, id, take conn)
     if list.len(tail) == 0u64 {
         h1_set_credit(mut group, id, maximum)

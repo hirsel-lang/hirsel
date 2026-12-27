@@ -1,11 +1,11 @@
-// Why an opening ended before its session began. The client only sees the connection close, so the
-// operator reads the cause here. No line carries bytes of the request or of a credential.
+// Why an opening ended before its session began, and why the host ended a running session. The
+// client sees the connection close, or a Close code, so the operator reads the cause here. No line carries bytes of the request or of a credential.
 const FRONT_REFUSAL_ROWS: u64 = 8
 
 type FrontRefusals {
     since_ns: Option[u64],
-    // The refused opening and its cause, with how often it was seen.
-    rows: List[(String, u64)],
+    // What ended, the connection and the cause, with how often it was seen.
+    rows: List[(String, String, u64)],
     more: u64,
 }
 
@@ -33,19 +33,19 @@ fn front_refusal_reason(why: Refused) -> String {
     }
 }
 
-fn note_front_refusal(mut h: Host, opening: String, why: String, now_ns: u64) {
+fn note_front_refusal(mut h: Host, ending: String, opening: String, why: String, now_ns: u64) {
     if option.is_none(h.front_refusals.since_ns) {
         h.front_refusals.since_ns = Some(now_ns)
     }
     let text = "\(opening): \(why)"
     for i in 0u64 .. list.len(h.front_refusals.rows) {
-        if h.front_refusals.rows[i].0 == text {
-            h.front_refusals.rows[i].1 = int.saturating_add(h.front_refusals.rows[i].1, 1u64)
+        if h.front_refusals.rows[i].0 == ending && h.front_refusals.rows[i].1 == text {
+            h.front_refusals.rows[i].2 = int.saturating_add(h.front_refusals.rows[i].2, 1u64)
             return
         }
     }
     if list.len(h.front_refusals.rows) < FRONT_REFUSAL_ROWS {
-        list.push(mut h.front_refusals.rows, (take text, 1u64))
+        list.push(mut h.front_refusals.rows, (clone(ending), take text, 1u64))
     } else {
         h.front_refusals.more = int.saturating_add(h.front_refusals.more, 1u64)
     }
@@ -62,7 +62,8 @@ fn front_refusal_timer(h: Host, base: Option[u64]) -> Option[u64] {
     }
 }
 
-/// The openings refused in the last 10 s, at most one line for each cause.
+/// The openings refused and the sessions the host ended in the last 10 s, at most one line for
+/// each cause.
 pub fn front_refusal_lines(mut h: Host, now_ns: u64) -> List[String] {
     let mut lines: List[String] = list.new()
     let Some(since) = h.front_refusals.since_ns else {
@@ -76,14 +77,12 @@ pub fn front_refusal_lines(mut h: Host, now_ns: u64) -> List[String] {
         more,
         ..,
     ) = replace(mut h.front_refusals, no_front_refusals())
-    for (text, count) in rows {
-        list.push(
-            mut lines, "hirsel platform: opening refused, \(count) in the last 10 s: \(text)\n",
-        )
+    for (ending, text, count) in rows {
+        list.push(mut lines, "hirsel platform: \(ending), \(count) in the last 10 s: \(text)\n")
     }
     if more != 0u64 {
         list.push(
-            mut lines, "hirsel platform: opening refused, \(more) more in the last 10 s for other causes or Places\n",
+            mut lines, "hirsel platform: openings refused or sessions ended, \(more) more in the last 10 s for other causes or Places\n",
         )
     }
     take lines
@@ -121,7 +120,105 @@ fn front_opening_name(birth: String, surface: String) -> String {
 fn note_flight_refusal(mut h: Host, flight: FrontRelay, why: String, now_ns: u64) {
     let peer = view flight.open.challenge.peer
     let opening = front_opening_name(peer.birth, peer.surface)
-    note_front_refusal(mut h, opening, why, now_ns)
+    note_front_refusal(mut h, "opening refused", opening, why, now_ns)
+}
+
+// Where the event came from that a running session failed on.
+type SessionStep = SessionExpiry | SessionInput | SessionRenewal | SessionAnswer
+
+// None when the connection has no running Wire session.
+fn front_session_step(flight: FrontRelay, step: FrontStep) -> Option[SessionStep] {
+    if !front_session_runs(flight) {
+        return None
+    }
+    if let ExpiredFront = view step {
+        return Some(SessionExpiry)
+    }
+    Some(
+        match view flight.stage {
+            ServingFront => SessionInput,
+            ConsultingFront(_) => SessionRenewal,
+            platform.ReservingFront
+                | platform.WakingFront
+                | platform.ReadingAsset
+                | platform.WritingAsset
+                | platform.ClassifyingFront
+                | platform.UpgradingFront
+                | platform.AttachingFront(..)
+                | platform.WaitingFront(..)
+                | platform.ClosingFront => SessionAnswer,
+        },
+    )
+}
+
+fn front_session_runs(flight: FrontRelay) -> bool {
+    if option.is_some(flight.browser) || option.is_some(front_opening_step(flight)) {
+        return false
+    }
+    if let ClosingFront = view flight.stage {
+        return false
+    }
+    true
+}
+
+// The Close code and the reason for a session the host ends. 4401 makes the client open again
+// with its credential, so the Hub decides anew.
+fn front_session_end(
+    mut h: Host,
+    flight: FrontRelay,
+    step: SessionStep,
+    why: Refused,
+    now: Now,
+) -> (u16, String) waits {
+    if let SessionExpiry = step {
+        return (4401u16, "the permission expired")
+    }
+    if option.is_none(serving_ready(h, flight.open.scope.birth)) {
+        return (1012u16, "the Place is not running")
+    }
+    if let Error(take gone) = front_dispatch_cached(mut h, flight.open, None, now.wall_ms) {
+        return (4401u16, "the permission no longer holds: \(front_refusal_reason(gone))")
+    }
+    let fits = if let Unknown = view why {
+        false
+    } else {
+        true
+    }
+    match step {
+        SessionExpiry
+            | SessionRenewal => (
+            4401u16, "the permission was not renewed: \(front_refusal_reason(why))",
+        ),
+        SessionInput => if fits {
+            (1008u16, "the client's frame was refused: \(front_refusal_reason(why))")
+        } else {
+            (1002u16, "the client sent a frame that a relayed session does not take")
+        },
+        SessionAnswer => if fits {
+            (1011u16, "the Place's answer was refused: \(front_refusal_reason(why))")
+        } else {
+            (1011u16, "the Place's answer does not fit the request")
+        },
+    }
+}
+
+fn note_session_end(mut h: Host, flight: FrontRelay, why: String, now_ns: u64) {
+    let peer = view flight.open.challenge.peer
+    let session = front_opening_name(peer.birth, peer.surface)
+    note_front_refusal(mut h, "session ended by the host", session, why, now_ns)
+}
+
+// Counts the end of an opening or of a running session. False when the connection was neither.
+fn note_flight_end(mut h: Host, flight: FrontRelay, why: String, now_ns: u64) -> bool {
+    if let Some(until) = front_opening_step(flight) {
+        note_flight_refusal(mut h, flight, "\(until): \(why)", now_ns)
+        return true
+    }
+    let runs = front_session_runs(flight)
+    if runs {
+        note_session_end(mut h, flight, why, now_ns)
+    }
+    runs
 }
 
 // An opening refused before it had a flight. Births nobody published share one row, so
@@ -132,6 +229,7 @@ fn note_open_refusal(mut h: Host, birth: String, why: Refused, now_ns: u64) wait
         Ok(None) => {
             note_front_refusal(
                 mut h,
+                "opening refused",
                 "a Place with no published surface",
                 front_refusal_reason(why),
                 now_ns,
@@ -141,6 +239,7 @@ fn note_open_refusal(mut h: Host, birth: String, why: Refused, now_ns: u64) wait
         Error(read) => {
             note_front_refusal(
                 mut h,
+                "opening refused",
                 "a Place whose record could not be read",
                 front_refusal_reason(read),
                 now_ns,
@@ -156,6 +255,7 @@ fn note_open_refusal(mut h: Host, birth: String, why: Refused, now_ns: u64) wait
             _,
         ) => note_front_refusal(
             mut h,
+            "opening refused",
             front_opening_name(birth, name),
             front_refusal_reason(why),
             now_ns,

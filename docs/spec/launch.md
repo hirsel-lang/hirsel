@@ -3888,6 +3888,26 @@ wake rules apply to authorized routes that permit wake:
 The owner of the Place route agreed these three on 2026-12-01. They change one earlier
 rule of that route: a registered cold Place used to answer 404 or 503.
 
+**The end of a session on a published origin.** The host answers a client's Close frame with
+a Close frame that carries the same code, then closes the connection (RFC 6455 §5.5.1). When
+the host ends a session that already began, it sends one of these codes:
+
+| Code | Cause |
+|------|-------|
+| 1002 | The client's bytes are no valid frame, or the frame is not one that a relayed session takes |
+| 1003 | A WebSocket message that is not binary |
+| 1008 | The session's permission does not cover the client's operation |
+| 1011 | The Place's answer does not fit the session |
+| 1012 | The Place or its publication stopped |
+| 1013 | The host has no room for the client's next frame |
+| 4401 | The permission expired, was withdrawn or was not renewed. The client opens again with its credential, and the Hub decides anew |
+
+The Close replaces output that has not started. The connection closes without a Close frame
+when a frame is half written, when the client does not read until the write deadline, or when
+the session has not begun. The platform host logs the cause of each session it ended and of
+each opening it refused, at most one line for each cause in 10 seconds. A session that the
+client closed is not logged.
+
 Front traffic remains subject to the application's `Caller` policy. A Place can
 instead call an entry of another birth through a `Ref`, which does not use `Reach.base` or
 `Net`.
