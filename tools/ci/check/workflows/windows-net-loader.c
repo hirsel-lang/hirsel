@@ -1,13 +1,17 @@
-// Linux x86-64 consumer of the Windows Net, Exec, Tasks, Cores and Process laws. Map the just-built PE away
+// Linux x86-64 consumer of the Windows Net, Exec, Tasks, Cores, Process and Dir laws. Map the just-built PE away
 // from its preferred base and bind its named imports to Microsoft ABI thunks.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <netinet/tcp.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <iconv.h>
 #include <uchar.h>
@@ -29,7 +33,7 @@ static unsigned queries, releases, created, closed, sends, waits, cleanups;
 static int last_error, loopback, task_guest, exec_guest, smoke, pipe_child;
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
-static int cores_guest, process_guest, console_guest;
+static int cores_guest, process_guest, console_guest, dirs_guest;
 static void check_parallel(void);
 static uint64_t ticks = 1;
 
@@ -762,10 +766,9 @@ static WIN int worker_close(struct worker_handle *h) {
 }
 static WIN unsigned processors(unsigned group) { CHECK(group == 65535); return 2; }
 static WIN unsigned tls_alloc(void) { CHECK(!allocated_tls++); return 0; }
-static WIN int tls_free(unsigned key) { if (key == 65535 && !allocated_tls) return 1; CHECK(!key && allocated_tls-- == 1 && joined == threads); return 1; }
-static WIN void *tls_get(unsigned key) { (void)key; return scheduler; }
+static WIN int tls_free(unsigned key) { CHECK(!key && allocated_tls-- == 1 && joined == threads); return 1; }
+static WIN void *tls_get(unsigned key) { if (key || !allocated_tls) abort(); return scheduler; }
 static WIN int tls_set(unsigned key, void *s) {
-    if (key == 65535 && !s && !allocated_tls) return 1;
     CHECK(!key && !scheduler && s && allocated_tls);
     scheduler = s;
     return 1;
@@ -905,6 +908,169 @@ static WIN void direct_finish(unsigned status) {
     exit(0);
 }
 
+// The Dir law works on a real tree. Every opening call resolves the parent of
+// its path here and must stay below the grant, whatever the guest checked.
+#define DIRS "target/windows-dirs"
+#define FILE_BASE 0x1000
+static unsigned files, files_closed, finds, finds_closed, link_looks;
+static int dos_error(void) {
+    last_error = errno == ENOENT ? 2 : errno == ENOTDIR ? 3 : errno == EEXIST ? 183 :
+                 errno == ENOTEMPTY ? 145 : errno == EBADF ? 6 : 5;
+    return 0;
+}
+static char *native_path(const char *path, char *out, int opening) {
+    size_t n = strlen(path);
+    CHECK(n < PATH_MAX && !strchr(path, '/') && !strstr(path, ".."));
+    for (size_t i = 0; i <= n; ++i) out[i] = path[i] == '\\' ? '/' : path[i];
+    CHECK(!strncmp(out, DIRS, sizeof DIRS - 1) && (!out[sizeof DIRS - 1] || out[sizeof DIRS - 1] == '/'));
+    if (opening && strcmp(out, DIRS)) {
+        char parent[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
+        strcpy(parent, out);
+        *strrchr(parent, '/') = 0;
+        CHECK(realpath(DIRS, root));
+        if (realpath(parent, real)) {
+            size_t length = strlen(root);
+            CHECK(!strncmp(real, root, length) && (!real[length] || real[length] == '/'));
+        }
+    }
+    return out;
+}
+static unsigned dos_attributes(const char *path, const struct stat *st) {
+    struct stat target;
+    if (S_ISLNK(st->st_mode)) return path && !stat(path, &target) && S_ISDIR(target.st_mode) ? 0x410 : 0x400;
+    return S_ISDIR(st->st_mode) ? 0x10 : 0x80;
+}
+static uint64_t dos_time(const struct stat *st) {
+    return (uint64_t)st->st_mtim.tv_sec * 10000000 + st->st_mtim.tv_nsec / 100 + 116444736000000000;
+}
+static WIN int dir_attributes(const char *path, int level, unsigned *out) {
+    char name[PATH_MAX];
+    struct stat st;
+    CHECK(!level);
+    if (lstat(native_path(path, name, 0), &st)) return dos_error();
+    uint64_t time = dos_time(&st);
+    memset(out, 0, 36);
+    out[0] = dos_attributes(name, &st);
+    memcpy(out + 5, &time, 8);
+    if (S_ISREG(st.st_mode)) out[8] = st.st_size;
+    if (S_ISLNK(st.st_mode)) ++link_looks;
+    return 1;
+}
+static WIN uint64_t dir_open(const char *path, unsigned access, unsigned share, void *security,
+                             unsigned disposition, unsigned flags, void *template) {
+    char name[PATH_MAX];
+    struct stat st;
+    CHECK(!security && !template && disposition >= 1 && disposition <= 4);
+    native_path(path, name, 1);
+    int found = !lstat(name, &st);
+    if (found && S_ISLNK(st.st_mode)) CHECK(flags & 0x200000);
+    if (found && S_ISDIR(st.st_mode) && !(flags & 0x2000000)) { last_error = 5; return -1; }
+    static const int how[] = {0, O_CREAT | O_EXCL, O_CREAT | O_TRUNC, 0, O_CREAT};
+    int mode = !access ? O_PATH | O_NOFOLLOW : how[disposition] |
+               ((access & 0x80000000) && !(access & 0x7fffffff) ? O_RDONLY : access & 0x80000000 ? O_RDWR : O_WRONLY);
+    int fd = open(name, mode | O_CLOEXEC, 0600);
+    if (fd < 0) { dos_error(); return -1; }
+    ++files;
+    return FILE_BASE + fd;
+}
+static WIN int dir_close(uint64_t h) {
+    CHECK(h >= FILE_BASE && !close(h - FILE_BASE));
+    ++files_closed;
+    return 1;
+}
+static WIN int dir_information(uint64_t h, unsigned *out) {
+    struct stat st;
+    CHECK(!fstat(h - FILE_BASE, &st));
+    uint64_t time = dos_time(&st);
+    memset(out, 0xaa, 52);
+    out[0] = S_ISLNK(st.st_mode) ? 0x410 : dos_attributes(NULL, &st);
+    memcpy(out + 5, &time, 8);
+    out[7] = st.st_dev;
+    out[8] = 0;
+    out[9] = S_ISREG(st.st_mode) ? st.st_size : 0;
+    out[11] = st.st_ino >> 32;
+    out[12] = st.st_ino;
+    return 1;
+}
+static WIN int dir_read(uint64_t h, void *to, unsigned len, unsigned *n, void *over) {
+    ssize_t got = read(h - FILE_BASE, to, len);
+    if (got < 0) return dos_error();
+    *n = got;
+    return 1;
+}
+static WIN int dir_write(uint64_t h, const void *from, unsigned len, unsigned *n, void *over) {
+    ssize_t put = write(h - FILE_BASE, from, len);
+    if (put < 0) return dos_error();
+    *n = put;
+    return 1;
+}
+static WIN int dir_seek(uint64_t h, int64_t to, int64_t *at, unsigned whence) {
+    off_t now = lseek(h - FILE_BASE, to, whence);
+    if (now < 0) return dos_error();
+    if (at) *at = now;
+    return 1;
+}
+static int next_name(DIR *d, unsigned *out) {
+    struct dirent *e = readdir(d);
+    if (!e) { last_error = 18; return 0; }
+    struct stat st;
+    CHECK(!fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && strlen(e->d_name) < 260);
+    memset(out, 0, 320);
+    out[0] = S_ISLNK(st.st_mode) ? 0x410 : dos_attributes(NULL, &st);
+    strcpy((char *)out + 44, e->d_name);
+    return 1;
+}
+static WIN DIR *dir_first(const char *pattern, unsigned *out) {
+    char name[PATH_MAX];
+    native_path(pattern, name, 1);
+    size_t n = strlen(name);
+    CHECK(n > 2 && !strcmp(name + n - 2, "/*"));
+    name[n - 2] = 0;
+    DIR *d = opendir(name);
+    if (!d) { dos_error(); return (DIR *)-1; }
+    ++finds;
+    CHECK(next_name(d, out));
+    return d;
+}
+static WIN int dir_next(DIR *d, unsigned *out) { return next_name(d, out); }
+static WIN int dir_done(DIR *d) { CHECK(!closedir(d)); ++finds_closed; return 1; }
+static WIN int dir_make(const char *path, void *security) {
+    char name[PATH_MAX];
+    return !mkdir(native_path(path, name, 1), 0700) || dos_error();
+}
+static WIN int dir_unmake(const char *path) {
+    char name[PATH_MAX];
+    return !rmdir(native_path(path, name, 1)) || dos_error();
+}
+static WIN int dir_unlink(const char *path) {
+    char name[PATH_MAX];
+    return !unlink(native_path(path, name, 1)) || dos_error();
+}
+static WIN int dir_move(const char *from, const char *to, unsigned flags) {
+    char a[PATH_MAX], b[PATH_MAX];
+    return !rename(native_path(from, a, 1), native_path(to, b, 1)) || dos_error();
+}
+static WIN int dir_mark(const char *path, unsigned attributes) {
+    char name[PATH_MAX];
+    struct stat st;
+    return !lstat(native_path(path, name, 1), &st) || dos_error();
+}
+static WIN void dir_finish(unsigned status) {
+    if (status) fprintf(stderr, "Dir guest exit %u (error %d)\n", status, last_error);
+    CHECK(!status && files > 100 && finds >= 2 && link_looks);
+    CHECK(files_closed == files && finds_closed == finds && !live_blocks);
+    struct dirent *e;
+    unsigned left = 0;
+    DIR *d = opendir(DIRS);
+    CHECK(d);
+    while ((e = readdir(d))) left += strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
+    closedir(d);
+    CHECK(left == 1 && !access("target/windows-secret", F_OK));
+    printf("Win64 Dir views: %u checks, %u/%u files closed, %u/%u listings closed, %u live blocks\n",
+           checks, files_closed, files, finds_closed, finds, live_blocks);
+    exit(0);
+}
+
 static WIN uint64_t unused_import(void) { return 0; }
 static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } pool_imports[] = {
@@ -913,6 +1079,17 @@ static void *thunk(const char *name) {
         {"GetActiveProcessorCount", processors}, {"TlsAlloc", tls_alloc}, {"TlsGetValue", tls_get},
         {"TlsSetValue", tls_set}, {"TlsFree", tls_free},
     };
+    static const struct { const char *name; void *fn; } dir_imports[] = {
+        {"GetFileAttributesExA", dir_attributes}, {"CreateFileA", dir_open}, {"CloseHandle", dir_close},
+        {"GetFileInformationByHandle", dir_information}, {"ReadFile", dir_read}, {"WriteFile", dir_write},
+        {"SetFilePointerEx", dir_seek}, {"FindFirstFileA", dir_first}, {"FindNextFileA", dir_next},
+        {"FindClose", dir_done}, {"CreateDirectoryA", dir_make}, {"RemoveDirectoryA", dir_unmake},
+        {"DeleteFileA", dir_unlink}, {"MoveFileExA", dir_move}, {"SetFileAttributesA", dir_mark},
+        {"GetLastError", error}, {"ExitProcess", dir_finish},
+    };
+    if (dirs_guest)
+        for (size_t i = 0; i < sizeof dir_imports / sizeof *dir_imports; ++i)
+            if (!strcmp(name, dir_imports[i].name)) return dir_imports[i].fn;
     if (cores_guest)
         for (size_t i = 0; i < sizeof pool_imports / sizeof *pool_imports; ++i)
             if (!strcmp(name, pool_imports[i].name)) return pool_imports[i].fn;
@@ -990,6 +1167,9 @@ int main(int argc, char **argv) {
     } else if (argc == 3 && (!strcmp(argv[1], "--ctrl-c") || !strcmp(argv[1], "--break") || !strcmp(argv[1], "--close"))) {
         console_guest = !strcmp(argv[1], "--ctrl-c") ? 1 : !strcmp(argv[1], "--break") ? 2 : 3;
         task_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--dirs")) {
+        dirs_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--net")) {
         loopback = 1;

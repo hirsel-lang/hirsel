@@ -502,7 +502,7 @@ const FN_EXEC_STORE_FILE: u64 = 128
 
 const FN_EXEC_WIDE: u64 = 129
 
-const FN_EXEC_INIT: u64 = FN_TASK_END
+const FN_EXEC_INIT: u64 = FN_DIRS_END
 
 const FN_EXEC_PLAN: u64 = FN_EXEC_INIT + 1
 
@@ -643,7 +643,7 @@ type Win64EntryArgKind: key =
     | EntryTasks
     | EntryCores(u64)
     | EntryProcess
-    | EntryDir(u64, u64, bool)
+    | EntryDir(u64, u64, u64)
     | EntryEnv(u64, u64)
     | EntryNet(u64, u64)
     | EntryExec(u64, u64, List[(u64, u64)])
@@ -2594,20 +2594,23 @@ fn win32_put_byte(mut a: NetCode, base: u8, disp: i64, byte: u64) {
 }
 
 fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
-    // (dir, relative header, 1024-byte destination, allow_dot). Keep room
-    // for the wildcard appended by directory enumeration.
+    // (dir, relative header, 1024-byte destination, final). `final` 1 accepts
+    // `.` and 2 accepts a link as the last component, never above it. Keep
+    // room for the wildcard appended by directory enumeration.
     let mut a = net_begin(
         [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
-        40,
+        48,
         4,
     )?
     let bad = net_label(mut a)
     let denied = net_label(mut a)
+    let link = net_label(mut a)
     let missing = net_label(mut a)
     let long = net_label(mut a)
     let not_dir = net_label(mut a)
     let success = net_label(mut a)
     let done = net_label(mut a)
+    net_keep(mut a, 48, machine.R9)
     win32_slot(mut a, true, bad)
     net_load(mut a, machine.RDI, machine.RAX, 0)
     net_mov(mut a, machine.R12, machine.RAX)
@@ -2633,7 +2636,7 @@ fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.R14, 1, CC_NE, append)
     net_byte(mut a, machine.RAX, machine.R13, 0)
     net_branch_imm(mut a, machine.RAX, 46, CC_NE, append)
-    net_branch_zero(mut a, machine.R9, CC_E, denied)
+    net_branch_imm(mut a, machine.R9, 1, CC_NE, denied)
     net_jump(mut a, probe)
 
     net_place(mut a, append)
@@ -2701,7 +2704,7 @@ fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
     net_kept(mut a, machine.RAX, 40)
     net_imm(mut a, machine.RCX, 0x410)
     net_op(mut a, OP_AND, machine.RAX, machine.RCX)
-    net_branch_imm(mut a, machine.RAX, 0x400, CC_AE, denied)
+    net_branch_imm(mut a, machine.RAX, 0x400, CC_AE, link)
     net_branch_rr(mut a, machine.RDI, machine.RSI, CC_E, success)
     net_branch_zero(mut a, machine.RAX, CC_E, not_dir)
     win32_put_byte(mut a, machine.RDI, 0, 92)
@@ -2710,6 +2713,11 @@ fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
     net_call(mut a, FN_WIN32_ERRNO)
     net_branch_rr(mut a, machine.RDI, machine.RSI, CC_NE, done)
     net_branch_imm(mut a, machine.RAX, -2, CC_NE, done)
+    net_jump(mut a, success)
+    net_place(mut a, link)
+    net_branch_rr(mut a, machine.RDI, machine.RSI, CC_NE, denied)
+    net_kept(mut a, machine.RAX, 48)
+    net_branch_imm(mut a, machine.RAX, 2, CC_NE, denied)
     net_place(mut a, success)
     net_imm(mut a, machine.RAX, 0)
     net_jump(mut a, done)
@@ -5115,6 +5123,8 @@ fn emit_win32_stdin_wait() -> Result[Win64DirectFunction, String] {
     ))
 }
 
+const WIN_ENTRIES_SINGLE: i64 = 24
+
 fn emit_win32_dir_entries() -> Result[Win64DirectFunction, String] {
     // Args: rcx = dir, rdx = some_flag (0 = None -> ".", 1 = Some), r8 = path_hdr.
     // Opens a Win32 FindFirstFileA handle confined to `dir` (rejecting symlinks
@@ -5338,6 +5348,11 @@ fn emit_win32_entries_next() -> Result[Win64DirectFunction, String] {
     // Main enumeration loop
     let next_loop = list.len(code)
 
+    // A served metadata listing takes one row at a time.
+    emit_load_mem64(mut code, machine.RAX, machine.R12, WIN_ENTRIES_SINGLE)
+    emit_alu_rr(mut code, OP_AND, machine.RAX, machine.R14)
+    let row_ready = emit_jcc_rel32(mut code, CC_NE)
+
     // If eof != 0, finish with count
     emit_load_mem64(mut code, machine.RAX, machine.R12, 16)
     emit_test_rr(mut code, machine.RAX, machine.RAX)
@@ -5492,6 +5507,7 @@ fn emit_win32_entries_next() -> Result[Win64DirectFunction, String] {
     let done_einval = emit_jmp_rel32(mut code)
 
     // Success / EOF / partial commit
+    patch_local_rel32(mut code, row_ready, list.len(code))
     patch_local_rel32(mut code, hit_eof, list.len(code))
     patch_local_rel32(mut code, no_handle1, list.len(code))
     patch_local_rel32(mut code, no_handle2, list.len(code))
@@ -9224,16 +9240,17 @@ fn emit_win32_task_wait(name: String, offset: i64) -> Result[Win64DirectFunction
 }
 
 // descriptor_wait([op, fd, operand, mode, site], out[4]). The common
-// lowerer uses this path for sync and for writes to durable files.
+// lowerer uses mode 8 for sync and for writes to durable files. Any other
+// mode is a served directory request.
 fn emit_win32_task_host_op() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.RBX, machine.R12], 0, 4)?
     let result = net_label(mut a)
     let done = net_label(mut a)
-    let unsupported = net_label(mut a)
+    let served = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RDX)
     net_zero_words(mut a, machine.R12, 4)
     net_load(mut a, machine.R10, machine.RCX, 24)
-    net_branch_imm(mut a, machine.R10, 8, CC_NE, unsupported)
+    net_branch_imm(mut a, machine.R10, 8, CC_NE, served)
     net_load(mut a, machine.R10, machine.RCX, 0)
     net_load(mut a, machine.RBX, machine.RCX, 8)
     net_load(mut a, machine.R9, machine.RCX, 16)
@@ -9271,10 +9288,12 @@ fn emit_win32_task_host_op() -> Result[Win64DirectFunction, String] {
         }
         net_place(mut a, next)
     }
-    net_place(mut a, unsupported)
     net_imm(mut a, machine.RAX, 0xffffffffffffffdau64) // -ENOSYS
     net_place(mut a, result)
     net_store(mut a, machine.R12, 0, machine.RAX)
+    net_jump(mut a, done)
+    net_place(mut a, served)
+    net_call(mut a, FN_SERVED_DIR)
     net_place(mut a, done)
     net_finish(take a, "task_host_op")
 }
@@ -10300,7 +10319,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_direct_lea_data(mut code, mut relocs, machine.RAX, DATA_TASK_CTX)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
-            EntryDir(rdata_off, len, read_only) => {
+            EntryDir(rdata_off, len, rights) => {
                 emit_direct_lea_rdata(mut code, mut relocs, machine.RAX, rdata_off)
                 emit_store_rbp(mut code, grant_hdr_disp, machine.RAX)
                 emit_mov_imm64(mut code, machine.RAX, len)
@@ -10308,18 +10327,12 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_mov_imm64(mut code, machine.RAX, 0)
                 emit_store_rbp(mut code, grant_hdr_disp + 16, machine.RAX)
                 emit_lea_rbp(mut code, machine.RCX, grant_hdr_disp)
-                emit_mov_imm64(
-                    mut code,
-                    machine.RDX,
-                    if read_only {
-                        WIN32_READ_ONLY_DIR
-                    } else {
-                        0u64
-                    },
-                )
+                emit_mov_imm64(mut code, machine.RDX, rights)
                 emit_direct_call_fn(mut code, mut relocs, FN_DIR_GRANT)
                 emit_test_rr(mut code, machine.RAX, machine.RAX)
                 ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, 0x08u8)) // js (< 0)
+                emit_mov_imm64(mut code, machine.RCX, rights)
+                emit_alu_rr(mut code, OP_OR, machine.RAX, machine.RCX)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
             EntryEnv(rdata_off, len) => {
@@ -10671,8 +10684,6 @@ fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
         Some(FN_TASK_LIST_TRY_RESERVE)
     } else if name == "task_map_try_alloc" {
         Some(FN_TASK_MAP_TRY_ALLOC)
-    } else if name == "task_hostfile_drop" {
-        Some(FN_FILE_CLOSE)
     } else if name == "task_args_len" {
         Some(FN_TASK_ARGS_LEN)
     } else if name == "task_args_get" {
@@ -10688,6 +10699,8 @@ fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
     } else if name == "task_host_op" {
         Some(FN_TASK_HOST_OP)
     } else if let Some(idx) = win_task_runtime(name) {
+        Some(idx)
+    } else if let Some(idx) = win_dir_runtime(name) {
         Some(idx)
     } else if name == "file_zero_at" {
         Some(FN_FILE_ZERO_AT)
@@ -11742,11 +11755,11 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
     let supported = (
         cores
             || process
+            || c.bindings.dir_views
             || check.served_has(c.served, check.ServedSleep) && check.entry_takes(c, types.CLOCK)
     )
         && !check.served_has(c.served, check.ServedClock)
         && !check.served_has(c.served, check.ServedKeyOps)
-        && !c.bindings.dir_views
         && (!c.bindings.unit_pool || cores)
         && list.is_empty(c.bindings.foreign_modes)
         && list.is_empty(c.bindings.disclosures)
@@ -12028,16 +12041,28 @@ fn plan_win64_entry(
                 || native.entry_param_type(grants[grant_idx]) != Some(check.launch_grant(c, ty)) {
                 return Error("entry capability Dir requires a matching grant")
             }
-            let native.Directory(native.Literal(mode), path) = view grants[grant_idx] else {
-                return Error(
+            let (rights, path) = match view grants[grant_idx] {
+                native.Directory(native.Literal(mode), path) => {
+                    let view_cwd = if c.bindings.dir_views && mode == native.ReadWrite {
+                        VIEW_CWD
+                    } else {
+                        0u64
+                    }
+                    (win_view_grant(mode, 0) | view_cwd, path)
+                },
+                native.Directory(
+                    native.ViewDirectory(mode, held),
+                    path,
+                ) if (held & check.INSPECT_RIGHTS) == held => (win_view_grant(mode, held), path),
+                _ => return Error(
                     "directory grant variant is not yet supported on target x86_64-pc-windows-msvc",
-                )
+                ),
             }
             if string.is_empty(path) || ir.contains_text(path, "\0") {
                 return Error("invalid Dir grant path for target x86_64-pc-windows-msvc")
             }
             let (off, len) = append_win64_rdata_text(mut rdata, path)
-            ir.push(mut explicit_args, EntryDir(off, len, mode == native.ReadOnly))
+            ir.push(mut explicit_args, EntryDir(off, len, rights))
             grant_idx += 1
             continue
         }
@@ -12678,6 +12703,7 @@ pub fn compile_win64_standalone(
         emit_win32_exec_wide()?,
     ]
     win_task_functions(mut functions)?
+    win_dir_functions(mut functions)?
     for take f in take library {
         ir.push(mut functions, take f)
     }
