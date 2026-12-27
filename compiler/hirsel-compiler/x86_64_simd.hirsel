@@ -1399,6 +1399,8 @@ type YmmOp =
     | JoinLow(u8, u64)
     | JoinHigh(u64, u8)
     | KeepWord(u8, machine.Sum)
+    // Half of a pair, 0 the low one, stored to its frame slot.
+    | KeepSlot(u64, u8)
     | LoadPair(machine.Sum)
     | SplatPair(machine.PackOp, u8)
     | StorePair(machine.Sum)
@@ -1854,6 +1856,7 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
                 | x86_64.JoinLow(..)
                 | x86_64.JoinHigh(..)
                 | x86_64.KeepWord(..)
+                | x86_64.KeepSlot(..)
                 | x86_64.LoadPair(..)
                 | x86_64.SplatPair(..)
                 | x86_64.StorePair(..)
@@ -2070,7 +2073,7 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
                 continue
             }
         }
-        if let StorePair(_) = y.steps[i].op {
+        if let StorePair(_) | KeepSlot(..) = y.steps[i].op {
             continue
         }
         if free == 0 {
@@ -2202,6 +2205,7 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
         }
         match step.op {
             KeepWord(r, x) => load_at_op(mut a, r, x, 8, false)?,
+            KeepSlot(s, half) => keep_half(mut a, at, s, l, half)?,
             JoinHalves(x, z) => vex_rr(mut a, 5, 3, false, 0x38, d, x, z, Some(1))?,
             JoinSlots(lo, hi) => ymm_slots(mut a, at, d, lo, hi)?,
             JoinLow(x, s) => ymm_beside(mut a, at, d, x, s)?,
@@ -2294,6 +2298,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinLow(..)
                         | x86_64.JoinHigh(..)
                         | x86_64.KeepWord(..)
+                        | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
                         | x86_64.StorePair(..)
@@ -2305,6 +2310,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.JoinLow(..)
                         | x86_64.JoinHigh(..)
                         | x86_64.KeepWord(..)
+                        | x86_64.KeepSlot(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
                         | x86_64.StorePair(..)
@@ -2384,6 +2390,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                     | x86_64.JoinLow(..)
                     | x86_64.JoinHigh(..)
                     | x86_64.KeepWord(..)
+                    | x86_64.KeepSlot(..)
                     | x86_64.SplatPair(..)
                     | x86_64.DotBytes => return Error(Shape(block: at.block, op: at.op)),
             }
@@ -2510,6 +2517,115 @@ fn find_half(y: YmmPlan, value: u64) -> Option[(u64, u8)] {
 }
 
 // Pairs a wanted half with the later one that adds the fewest steps, in either order.
+// Store each kept half as soon as its pair is made and nothing later reads memory it could
+// change, so that the pair can give up its register.
+fn early_keeps(mut y: YmmPlan) {
+    if list.len(y.groups) != 1 {
+        return
+    }
+    let mut keeps: List[(u64, u64, u64, u8)] = []
+    let mut exits: List[(machine.Loc, u64, u8)] = []
+    for (to, step, half) in view y.exits {
+        let machine.Slot(s) = to else {
+            ir.push(mut exits, (to, step, half))
+            continue
+        }
+        let mut after = step
+        for k in step + 1 .. list.len(y.steps) {
+            let reads = match y.steps[k].op {
+                LoadPair(_) | KeepWord(..) => true,
+                JoinSlots(a, b) => pack_slots_overlap(a, s) || pack_slots_overlap(b, s),
+                JoinLow(_, a) | JoinHigh(a, _) => pack_slots_overlap(a, s),
+                x86_64.JoinHalves(..)
+                    | x86_64.KeepSlot(..)
+                    | x86_64.SplatPair(..)
+                    | x86_64.StorePair(..)
+                    | x86_64.ComputePair(..)
+                    | x86_64.RotateBytes(..)
+                    | x86_64.DotBytes => false,
+            }
+            if reads {
+                after = k
+            }
+        }
+        ir.push(mut keeps, (after, step, s, half))
+    }
+    y.exits = take exits
+    let mut order: List[u64] = []
+    for k in 0u64 .. list.len(y.steps) {
+        ir.push(mut order, k)
+    }
+    order_steps(mut y, order, keeps)
+}
+
+// Put the steps in `order`, with each kept half stored after the step its entry names first.
+fn order_steps(mut y: YmmPlan, order: List[u64], keeps: List[(u64, u64, u64, u8)]) {
+    let steps = ir.dup(y.steps)
+    list.clear(mut y.steps)
+    let mut moved: List[u64] = []
+    ir.fill(mut moved, list.len(steps), NO_YMM)
+    for k in order {
+        let l = if steps[k].left == NO_YMM {
+            NO_YMM
+        } else {
+            moved[steps[k].left]
+        }
+        let r = if steps[k].right == NO_YMM {
+            NO_YMM
+        } else {
+            moved[steps[k].right]
+        }
+        moved[k] = ymm_step(mut y, steps[k].op, l, r)
+        for (after, step, s, half) in view keeps {
+            if after == k {
+                let _ = ymm_step(mut y, KeepSlot(s, half), moved[step], NO_YMM)
+            }
+        }
+    }
+    for i in 0u64 .. list.len(y.exits) {
+        y.exits[i].1 = moved[y.exits[i].1]
+    }
+    y.groups[0] = list.len(y.steps)
+}
+
+// Join the register halves that end here before anything else, since each pair gives up a
+// register, and read memory only where a value is first needed.
+fn lean_order(mut y: YmmPlan, live: u64) {
+    let n = list.len(y.steps)
+    let mut order: List[u64] = []
+    let mut placed: List[u64] = []
+    ir.fill(mut placed, n, 0)
+    for k in 0u64 .. n {
+        if let JoinHalves(
+            l,
+            h,
+        ) = y.steps[k].op && l != h && (live >> 16) & (reg_bit(l) | reg_bit(h)) == 0 {
+            ir.push(mut order, k)
+            placed[k] = 1
+        }
+    }
+    for k in 0u64 .. n {
+        if let LoadPair(_) | JoinSlots(..) = y.steps[k].op && y.steps[k].last != k {
+            continue
+        }
+        for x in [y.steps[k].left, y.steps[k].right, k] {
+            if x != NO_YMM && placed[x] == 0 {
+                ir.push(mut order, x)
+                placed[x] = 1
+            }
+        }
+    }
+    order_steps(mut y, order, [])
+}
+
+fn settle_ymm(mut y: YmmPlan, live: u64) -> bool {
+    early_keeps(mut y)
+    for (_, step, _) in view y.exits {
+        y.steps[step].last = list.len(y.steps)
+    }
+    color_ymm(mut y, live)
+}
+
 fn pair_wanted(mut y: YmmPlan, wants: List[(machine.Loc, u64)], i: u64) -> Option[()] {
     let (_, value) = wants[i]
     let mut best: Option[YmmPlan] = None
@@ -3063,13 +3179,18 @@ fn ymm_schedule(
         }
     }
     finish_group(mut y, mut regs, stores, false, written & live, kept)?
-    for (_, step, _) in view y.exits {
-        y.steps[step].last = list.len(y.steps)
+    let mut lean = ir.dup(y)
+    if settle_ymm(mut y, live) {
+        return Some(take y)
     }
-    if !color_ymm(mut y, live) {
+    if list.len(lean.groups) != 1 {
         return None
     }
-    Some(take y)
+    lean_order(mut lean, live)
+    if !settle_ymm(mut lean, live) {
+        return None
+    }
+    Some(take lean)
 }
 
 // Slot facts count named word reads. A lowered frame address can also
