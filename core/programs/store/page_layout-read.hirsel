@@ -71,28 +71,40 @@ pkg fn value_at(page: Arc[Page], slot: u64) -> Option[View[Bytes]] in page noall
     }
 }
 
-pkg fn lookup_leaf_slot(
+fn find_position(
     root: Arc[Page],
     key: Bytes,
-) -> Option[(View[Arc[Page]], u64)] in root noalloc {
-    let raw = view root.image.raw
-    let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = indexed_search(raw, root.heads, key, fields)
-    if fields & 255 == 0 {
-        if hit {
-            return Some((view root, at))
+) -> Result[(View[Arc[Page]], u64), PagePtr] in root noalloc {
+    let mut node = view root
+    loop forever {
+        let raw = view node.image.raw
+        let fields: u64 = list.word_le(raw, 0)
+        let position = indexed_position(raw, node.heads, key, fields)
+        if fields & 255 == 0 || position == 0 {
+            return Ok((node, position))
         }
+        let child = if position > 65535 {
+            position & 65535
+        } else {
+            position - 1
+        }
+        match view node.kids[child] {
+            HotPage(kid) => {
+                node = kid
+            },
+            ColdPage(ptr) => return Error(ptr),
+        }
+    }
+}
+
+pkg fn lookup_row(root: Arc[Page], key: Bytes) -> Option[page_inline.RowValue] in root noalloc {
+    let Ok((leaf, position)) = find_position(root, key) else {
+        fail("page: cold child requires a resolver")
+    }
+    if position <= 65535 {
         return None
     }
-    if at == 0 {
-        return None
-    }
-    let child = if hit {
-        at
-    } else {
-        at - 1
-    }
-    lookup_leaf_slot(hot_child(root.kids[child]), key)
+    page_inline.read_cell(leaf, position >> 16)
 }
 
 // Reuse a validated resident row route when the same key is read again in a
@@ -118,32 +130,18 @@ pkg fn lookup_mixed_leaf(
     root: Arc[Page],
     key: Bytes,
 ) -> Result[Option[(View[Arc[Page]], u64)], PagePtr] in root noalloc {
-    let raw = view root.image.raw
-    let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = indexed_search(raw, root.heads, key, fields)
-    if fields & 255 == 0 {
-        if hit {
-            return Ok(Some((view root, at)))
-        }
+    let (leaf, position) = find_position(root, key)?
+    if position <= 65535 {
         return Ok(None)
     }
-    if at == 0 {
-        return Ok(None)
-    }
-    let child = if hit {
-        at
-    } else {
-        at - 1
-    }
-    match view root.kids[child] {
-        HotPage(kid) => lookup_mixed_leaf(kid, key),
-        ColdPage(ptr) => Error(ptr),
-    }
+    Ok(Some((leaf, position & 65535)))
 }
 
 pkg fn lookup(root: Arc[Page], key: Bytes) -> Option[View[Bytes]] in root noalloc {
-    let (leaf, slot) = lookup_leaf_slot(root, key)?
-    value_at(leaf, slot)
+    match lookup_row(root, key)? {
+        ResidentValue(data) => Some(data),
+        ExternalValue(_) => fail("page: cold blob requires a resolver"),
+    }
 }
 
 pkg fn collection_child(root: Arc[Page], key: Bytes) -> Option[View[Arc[Page]]] in root noalloc {
@@ -427,7 +425,13 @@ fn refresh_heads(mut page: Page) {
 }
 
 pkg fn search_with_heads(raw: Bytes, heads: List[u64], key: Bytes) -> (u64, bool) noalloc {
-    indexed_search(raw, heads, key, list.word_le(raw, 0))
+    let position = indexed_position(raw, heads, key, list.word_le(raw, 0))
+    (position & 65535, position > 65535)
+}
+
+// The low 16 bits hold the lower bound. Only a hit has a nonzero cell offset.
+fn matched_position(slot: u64, cell: u64) -> u64 noalloc {
+    (cell << 16) | slot
 }
 
 fn indexed_short(
@@ -437,7 +441,7 @@ fn indexed_short(
     fields: u64,
     p: u64,
     width: u64,
-) -> (u64, bool) noalloc {
+) -> u64 noalloc {
     let n = list.len(heads)
     let first = first_key_slot(int.truncate(fields))
     let whole: u64 = if width == 4 {
@@ -453,9 +457,9 @@ fn indexed_short(
         let needle = (whole >> shift) << shift
         if prefix != needle {
             return if prefix < needle {
-                (n, false)
+                n
             } else {
-                (first, false)
+                first
             }
         }
     }
@@ -466,17 +470,23 @@ fn indexed_short(
         let shift = 64 - 8 * tail
         let slot = int.wrapping_sub(wanted >> shift, base >> shift)
         if slot < n {
-            let at = u16_at(raw, list.len(raw) - 2 * (n - slot))
+            // Read the predicted key and the directory in parallel. Variable-size rows
+            // can put arbitrary value bytes here, so require both offset and key.
+            let end = list.len(raw) - 2 * n
+            let start = HEADER + p
+            let at = start + slot * ((end - start) / n)
             let packed: u64 = list.word_le(raw, at - 1)
+            let actual: u16 = list.word_le(raw, end + 2 * slot)
             let mask = (1u64 << (16 + 8 * tail)) - 1
-            if ((packed >> 8) & mask) == (tail | (int.swap_bytes(wanted) << 16)) {
-                return (slot, true)
+            if at == int.widen(actual)
+                && ((packed >> 8) & mask) == (tail | (int.swap_bytes(wanted) << 16)) {
+                return matched_position(slot, at + 2 + tail)
             }
         }
     } else if first != 0 && n >= 4 {
         let base = heads[1u64]
         if wanted < base {
-            return (1, false)
+            return 1
         }
         let stride = heads[2u64] - base
         if stride != 0 {
@@ -484,48 +494,61 @@ fn indexed_short(
             if slot < n - 1
                 && heads[slot + 1] < wanted
                 && (slot + 2 == n || heads[slot + 2] > wanted) {
-                return (slot + 2, false)
+                return slot + 2
             }
         }
     }
-    compact_heads(raw, heads, key, fields, first, wanted, tail)
+    head_position(raw, heads, key, p, first, wanted)
 }
 
-fn compact_heads(
+fn head_position(
     raw: Bytes,
     heads: List[u64],
     key: Bytes,
-    fields: u64,
+    p: u64,
     first: u64,
     wanted: u64,
-    tail: u64,
-) -> (u64, bool) noalloc {
+) -> u64 noalloc {
     let n = list.len(heads)
     let mut lo = first
-    let mut remaining = n - lo + 1
-    while remaining > 1 forever {
-        let half = remaining / 2
-        let next = lo + half
-        lo = if heads[next - 1] < wanted {
-            next
+    let mut remaining = n - lo
+    while remaining != 0 forever {
+        let half = (remaining - 1) / 2
+        let mid = lo + half
+        lo = if heads[mid] < wanted {
+            mid + 1
         } else {
             lo
         }
-        remaining -= half
+        remaining = remaining / 2
     }
     if lo == n || heads[lo] != wanted {
-        return (lo, false)
+        return lo
     }
-    // Padded heads tie for a key and its zero extensions.
     let at = u16_at(raw, list.len(raw) - 2 * (n - lo))
     let stored = u16_at(raw, at)
-    if stored >= tail {
-        return (lo, stored == tail)
+    let tail = list.len(key) - p
+    if tail <= 8 || stored <= 8 {
+        if stored == tail {
+            return matched_position(lo, at + 2 + stored)
+        }
+        if stored > tail {
+            return lo
+        }
+    } else {
+        match list.compare_bytes(
+            list.slice(raw, at + 10, at + 2 + stored),
+            list.slice(key, p + 8, list.len(key)),
+        ) {
+            Less => (),
+            Greater => return lo,
+            Equal => return matched_position(lo, at + 2 + stored),
+        }
     }
     if lo + 1 == n || heads[lo + 1] != wanted {
-        return (lo + 1, false)
+        return lo + 1
     }
-    tied_heads(raw, heads, key, (fields >> 32) & 65535, wanted, lo + 1)
+    tied_heads(raw, heads, key, p, wanted, lo + 1)
 }
 
 // The lower bound on padded heads already ruled out every smaller head.
@@ -537,7 +560,7 @@ fn tied_heads(
     prefix: u64,
     wanted: u64,
     start: u64,
-) -> (u64, bool) noalloc {
+) -> u64 noalloc {
     let tail = list.len(key) - prefix
     let offsets = list.len(raw) - 2 * list.len(heads)
     let mut lo = start
@@ -565,130 +588,71 @@ fn tied_heads(
             Greater => {
                 hi = mid
             },
-            Equal => return (mid, true),
+            Equal => return matched_position(mid, at + 2 + width),
         }
     }
-    (lo, false)
+    lo
 }
 
-fn indexed_search(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> (u64, bool) noalloc {
+fn indexed_position(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> u64 noalloc {
     let width = list.len(key)
-    let p = (fields >> 32) & 65535
-    if list.len(heads) >= 2 && p < width && width < p + 8 {
-        if width == 4 || width == 8 {
-            return indexed_short(raw, heads, key, fields, p, width)
-        }
-        if width > 8 {
-            let first = first_key_slot(int.truncate(fields))
-            match list.compare_bytes(list.slice(raw, HEADER, HEADER + p), list.slice(key, 0, p)) {
-                Less => return (list.len(heads), false),
-                Greater => return (first, false),
-                Equal => (),
-            }
-            let word: u64 = list.word_be(key, width - 8)
-            let tail = width - p
-            return compact_heads(raw, heads, key, fields, first, word << (64 - tail * 8), tail)
-        }
-    }
-    indexed_wide(raw, heads, key, fields)
-}
-
-fn indexed_wide(raw: Bytes, heads: List[u64], key: Bytes, fields: u64) -> (u64, bool) noalloc {
     let p = (fields >> 32) & 65535
     let n = list.len(heads)
-    let width = list.len(key)
-    if n == 0 || width < p + 8 {
-        return search_slots(raw, key, fields)
+    if n == 0 || width < p {
+        let (slot, hit) = search_slots(raw, key, fields)
+        if hit {
+            return matched_position(slot, raw_cell_offset(raw, slot))
+        }
+        return slot
     }
-    let mut lo = first_key_slot(int.truncate(fields))
+    if (width == 8 || width == 4) && p < width && n >= 2 {
+        return indexed_short(raw, heads, key, fields, p, width)
+    }
+    let first = first_key_slot(int.truncate(fields))
     if p != 0 {
-        if p <= 8 {
+        if p <= 8 && width >= 8 {
             let shift = 64 - p * 8
             let stored: u64 = list.word_be(raw, HEADER + p - 8)
             let needle: u64 = list.word_be(key, 0)
             let prefix = stored << shift
             let wanted = (needle >> shift) << shift
             if prefix < wanted {
-                return (n, false)
+                return n
             }
             if prefix > wanted {
-                return (lo, false)
+                return first
             }
         } else {
             match list.compare_bytes(list.slice(raw, HEADER, HEADER + p), list.slice(key, 0, p)) {
-                Less => return (n, false),
-                Greater => return (lo, false),
+                Less => return n,
+                Greater => return first,
                 Equal => (),
             }
         }
     }
-    let wanted: u64 = list.word_be(key, p)
-    let mut remaining = n - lo + 1
-    while remaining > 1 forever {
-        let half = remaining / 2
-        let next = lo + half
-        lo = if heads[next - 1] < wanted {
-            next
-        } else {
-            lo
-        }
-        remaining -= half
+    let wanted: u64 = if width >= p + 8 {
+        list.word_be(key, p)
+    } else {
+        suffix_word(key, width - p)
     }
-    if lo == n || heads[lo] != wanted {
-        return (lo, false)
-    }
-    let at = u16_at(raw, list.len(raw) - 2 * (n - lo))
-    let tail = u16_at(raw, at)
-    if tail == 8 && width == p + 8 {
-        return (lo, true)
-    }
-    if tail >= 8 {
-        match list.compare_bytes(
-            list.slice(raw, at + 10, at + 2 + tail),
-            list.slice(key, p + 8, width),
-        ) {
-            Less => (),
-            Greater => return (lo, false),
-            Equal => return (lo, true),
-        }
-    }
-    lo += 1
-    if lo == n || heads[lo] != wanted {
-        return (lo, false)
-    }
-    tied_heads(raw, heads, key, p, wanted, lo)
+    head_position(raw, heads, key, p, first, wanted)
 }
 
 pkg fn lookup_resident_row(
     root: Arc[Page],
     key: Bytes,
 ) -> Result[Option[View[Bytes]], ()] in root noalloc {
-    let raw = view root.image.raw
-    let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = indexed_search(raw, root.heads, key, fields)
-    if fields & 255 != 0 {
-        if at == 0 {
-            return Ok(None)
-        }
-        let child = if hit {
-            at
-        } else {
-            at - 1
-        }
-        return match view root.kids[child] {
-            HotPage(kid) => lookup_resident_row(kid, key),
-            ColdPage(_) => Error(()),
-        }
-    }
-    if !hit {
+    let (leaf, position) = find_position(root, key) ?=> |_| ()
+    let cell = position >> 16
+    if cell == 0 {
         return Ok(None)
     }
-    let cell = raw_cell_offset(raw, at)
+    let raw = view leaf.image.raw
     if let Some(value) = raw_inline_value(raw, cell) {
         return Ok(Some(value))
     }
     let slot: u16 = list.word_le(raw, cell + 41)
-    match view root.blobs[int.widen(slot)] {
+    match view leaf.blobs[int.widen(slot)] {
         HotBlob(contents) => Ok(Some(view contents)),
         ColdBlob(_) => Error(()),
     }
@@ -912,7 +876,9 @@ pkg fn walk_position(
 ) -> Option[(View[Arc[Page]], u64, u64)] in root noalloc {
     let raw = view root.image.raw
     let fields: u64 = list.word_le(raw, 0)
-    let (at, hit) = indexed_search(raw, root.heads, key, fields)
+    let position = indexed_position(raw, root.heads, key, fields)
+    let at = position & 65535
+    let hit = position > 65535
     if fields & 255 == 0 {
         if !hit {
             return None
