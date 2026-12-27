@@ -21,7 +21,8 @@ The first comment in `main.hirsel` names the workloads where the problem was fou
 native compiler does instead. It has no measurements, since they change with each toolchain.
 
 `vein.hdata` is the manifest of every vein. To build one, copy it as `hirsel.hdata` beside a copy of
-`main.hirsel` and run `hirsel build . --release --grant Args --grant Stdout -o vein`. Build the twin
+`main.hirsel` and run `hirsel build . --release --grant Args --grant Stdout -o vein`, with `--grant Tasks`
+if `main` takes `Tasks`. Only such a program pays step charges in its loops. Build the twin
 with `-O3 -ffp-contract=off`, and check that a twin with one lane or operand swapped prints another line.
 
 One problem has one vein. When another workload meets it, add the workload's name to the comment.
