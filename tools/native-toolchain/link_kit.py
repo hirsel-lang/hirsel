@@ -160,8 +160,8 @@ def system_maps(root, registry, abi, toolchain):
 def check_abi_entry(plan, targets, maps, name, entry):
     entries, platform = plan["entries"], plan["platform"]
     kind = entry["kind"]
-    prototype = entries[entry["entry"]] if "entry" in entry else entry
-    if kind != "FixedData" and name != "objc_msgSend" and not prototype.get("signature"):
+    prototype = entries[entry["entry"]] if entry.get("entry") else entry
+    if kind in ("Direct", "Vulkan", "ObjC") and name != "objc_msgSend" and not prototype.get("signature"):
         raise SystemExit(f"{name}: missing native signature")
     if kind == "Vulkan":
         resolver = {"instance": "vkGetInstanceProcAddr", "device": "vkGetDeviceProcAddr"}[entry["scope"]]
@@ -169,8 +169,9 @@ def check_abi_entry(plan, targets, maps, name, entry):
             raise SystemExit(f"{name}: wrong Vulkan resolver")
     elif kind == "ObjC":
         selector = entry.get("selector", name)
+        dispatch = plan.get("dispatch")
         if (not entry["receivers"] or selector.count(":") + 1 != entry["signature"].count(",")
-                or entries[plan["dispatch"]["messenger"]]["prototypeFrom"] != kind):
+                or dispatch and entries[dispatch["messenger"]]["prototypeFrom"] != kind):
             raise SystemExit(f"{name}: invalid Objective-C prototype")
     elif kind in ("Direct", "FixedData"):
         lib, symbol = entry["library"], entry["symbol"]
@@ -200,11 +201,15 @@ def check_system_abi(toolchain=None):
 
     abi = read(root / "system-abi.json")
     registry = read(root / "system-libraries.json")
-    if abi["version"] != 1 or set(abi["providers"]) != {
-            "gfx/vulkan@0", "gfx/metal@1", "miniaudio/coreaudio@1", "miniaudio/pipewire@1"}:
+    expected_providers = {
+        "gfx/vulkan@0", "gfx/metal@1", "miniaudio/coreaudio@1",
+        "miniaudio/pipewire@1", "ui/darwin@1",
+    }
+    providers = abi.get("providers")
+    if abi["version"] != 1 or not isinstance(providers, dict) or set(providers) != expected_providers:
         raise SystemExit("incomplete system ABI catalog")
     maps = system_maps(root, registry, abi, toolchain)
-    for provider, plan in abi["providers"].items():
+    for provider, plan in providers.items():
         platform, entries = plan["platform"], plan["entries"]
         targets = {t for t, spec in abi["targets"].items() if spec["platform"] == platform}
         base = "glibc" if platform == "linux" else "libSystem"
@@ -212,7 +217,8 @@ def check_system_abi(toolchain=None):
         if not targets or sorted(used) != plan["system"] or not used <= registry[platform].keys():
             raise SystemExit(f"{provider}: wrong system library set")
         for key, binding in (plan["bindings"] | entries).items():
-            if "entry" in binding and entries.get(binding["entry"], {}).get("kind") != "Direct":
+            if ("entry" in binding and binding["entry"]
+                    and entries.get(binding["entry"], {}).get("kind") != "Direct"):
                 raise SystemExit(f"{provider}: unresolved direct entry for {key}")
         ids = [e["id"] for e in entries.values() if "id" in e]
         if provider == "gfx/metal@1":
