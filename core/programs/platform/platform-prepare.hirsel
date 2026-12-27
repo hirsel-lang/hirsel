@@ -216,6 +216,8 @@ fn prepare_release(
                         note_start_stream_need(mut tx, call_env.10, clone(call_env.14), call_env.5)?
                         (gen, Control(owed), false)
                     },
+                    // The start or the clean stop has not settled: the hold relaunches OLD.
+                    Dirty(gen) if waking => (gen, Warm, false),
                     Clean(_) if waking => {
                         let (marked, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         pin_start(mut tx, call_env.10, marked, gen, marked.assembly, at_s)?
@@ -286,14 +288,7 @@ fn prepare_release(
     }
     let (attempt, starts, old, woke) = match decided(mut h, take made) {
         Ok(take started) => started,
-        Error(e) => {
-            if let Busy(_) = view e {
-                if option.is_none(control) && run_failed(v, None) {
-                    return Error(Denied("the installed version is not running: \(v.last)"))
-                }
-            }
-            return Error(e)
-        },
+        Error(e) => return Error(e),
     }
     let mut out: List[launcher.Request] = list.new()
     if !starts {
@@ -368,8 +363,19 @@ fn prepare_release(
         held: take held,
         rows: None,
         lost: false,
+        hold_until: int.saturating_add(
+            h.observed_mono_ns,
+            int.saturating_mul(h.policy.admission_ms, 1000000u64),
+        ),
     )
     set_prep(mut h, name, Some(take p))
+    if wakes && !woke {
+        let mut state = vol_read(h, name)
+        state.clean_pending = None
+        vol_put(mut h, name, take state)
+        dequeue(mut h, name)
+        launch_or_retry(mut h, name, false, h.observed_mono_ns, mut out)
+    }
     if woke {
         if let Error(err) = launch_woken_old(mut h, name, g, old, mut out) {
             if retryable_store_error(err) {
@@ -454,6 +460,66 @@ fn serves_ready(h: Host, name: String, gen: u64) -> bool {
 
 fn hold_command(attempt: launcher.Attempt) -> runner.HostCommand {
     HostHold(attempt_bytes(attempt))
+}
+
+/// Ends a deploy whose OLD neither came up nor stopped within the admission limit.
+fn hold_expired(mut h: Host, name: String, mut out: List[launcher.Request]) waits {
+    let Some(take p) = prep_of(h, name) else {
+        return
+    }
+    let v = vol_read(h, name)
+    let doing = match view v.run {
+        Some(run) => match run.phase {
+            Requested | Started => "still starting",
+            Ready(_) => "running but did not agree to wait for the update",
+        },
+        None => if option.is_some(v.retry_at) {
+            "waiting for its next start (\(v.last))"
+        } else {
+            "waiting for room to start"
+        },
+    }
+    let waited_s = h.policy.admission_ms / 1000u64
+    prep_fail_as(
+        mut h,
+        name,
+        take p, "the installed version was \(doing) after \(waited_s) seconds; nothing changed, so the same deploy can be repeated",
+        BusyClass,
+        option.is_some(v.run),
+        mut out,
+    )
+}
+
+/// What a deploy that cannot begin now is waiting for.
+fn begin_refusal(h: Host, name: String, e: Refused) -> String waits {
+    let Busy(_) = view e else {
+        return refused_text(e)
+    }
+    let v = vol_read(h, name)
+    let deploying = option.is_some(v.cut) || option.is_some(v.prep) || option.is_some(v.control)
+    let copying = option.is_some(v.backup) || map.contains(h.captures, name)
+    if group_unread(h, name) {
+        "Platform cannot read this group's records yet and is retrying; repeat the deploy"
+    } else if copying {
+        "a copy of this group is being made; repeat the deploy when it has finished"
+    } else if deploying {
+        "another deploy of this group is in progress; repeat this one when it has finished"
+    } else {
+        match deploy_outcome(h, name) {
+            Some(
+                platform.Preparing(..) | platform.Pending(..) | platform.Undecided(..),
+            ) =>
+                "another deploy of this group is in progress; repeat this one when it has finished",
+            None
+                | Some(
+                    platform.Installed(..)
+                        | platform.Failed(..)
+                        | platform.ColdInstalling(..)
+                        | platform.ColdInstalled(..),
+                ) =>
+                "this group's first installation has not finished; repeat the deploy when it has",
+        }
+    }
 }
 
 fn holds_old(h: Host, name: String, gen: u64) -> bool {
@@ -2019,6 +2085,8 @@ type Prep {
     rows: Option[RowHistory],
     // OLD or the host ended first, which says nothing about NEW.
     lost: bool,
+    // When a deploy in `Holding` stops waiting for OLD.
+    hold_until: u64,
 }
 
 fn deploy_owner(name: String, incarnation: u64, gen: u64, control: bool) -> launcher.Child {
