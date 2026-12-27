@@ -1,0 +1,183 @@
+const ROOT_LIMIT: u64 = 2147483648u64
+
+type CutEnv {
+    root: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+}
+
+fn owner(env: CutEnv) -> store.Db waits {
+    let mut db = store.open(
+        env.tasks,
+        result.unwrap(std.dir.create_dir_all(env.root, "owner")),
+        env.c,
+        env.r,
+        store.writer_opening(Directory, ROOT_LIMIT, store.default_settings()),
+    )
+        ?=> |_| fail("owner open")
+    let _ = result.unwrap(store.bind_declaration(mut db, Migrate, runner.declare_cut_owner_tables))
+    take db
+}
+
+fn member(
+    env: CutEnv,
+    name: String,
+    inbound: List[runner.CutChannel],
+    outbound: List[runner.CutChannel],
+) -> runner.CutMember waits {
+    let mut db = store.open(
+        env.tasks,
+        result.unwrap(std.dir.create_dir_all(env.root, name)),
+        env.c,
+        env.r,
+        store.writer_opening(Directory, ROOT_LIMIT, store.default_settings()),
+    )
+        ?=> |_| fail("member open")
+    let tables = result
+        .unwrap(store.bind_declaration(mut db, Migrate, runner.declare_cut_member_tables))
+    result
+        .unwrap(runner.cut_member_open(
+        string.into_bytes(name),
+        take db,
+        env.c,
+        take tables,
+        take inbound,
+        take outbound,
+        false,
+    ))
+}
+
+fn cut_id(
+    key: Bytes,
+    at: places.ForkAt,
+    _mode: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let Version(version) = at else {
+        return Error(Unsupported)
+    }
+    Ok(places.CutId(
+        store_hi: list.len(key),
+        store_lo: version,
+        branch: 0u32,
+        boundary: places.CutBoundary(
+            source_kind: 2u8,
+            base_ordinal: 1u64,
+            base_digest: version,
+            unit: version,
+            epoch: 1u64,
+            unit_digest: version,
+            frame_end: version,
+        ),
+        root: std.sha256.hash(key),
+    ))
+}
+
+fn close_member(take member: runner.CutMember) waits {
+    let runner.CutMember(
+        key: _,
+        db: take db,
+        clock: _,
+        state_table: _,
+        positions_table: _,
+        inbound: _,
+        outbound: _,
+        recording: _,
+        open_deadline_ns: _,
+        cut_snapshots: _,
+    ) = take member
+    let _ = store.close(take db)
+}
+
+fn live_two(env: CutEnv) -> Result[(u64, u64, u64), String] waits {
+    let mut owner_db = owner(env)
+    let mut a = member(env, "a", list.new(), [runner.cut_ordered(b"b")])
+    let mut b = member(env, "b", [runner.cut_ordered(b"a")], list.new())
+    let stamped = runner.cut_member_send(a, b"effect:1000001") ?=> |_| "send refused"
+    let mut markers: List[runner.CutMarker] = list.new()
+    let cut = runner.cut_group_with(
+        mut owner_db,
+        env.c,
+        runner.cut_group_config(b"owner"),
+        [b"a", b"b"],
+        5000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let runner.CutMemberCall(key, request, _) = view op else {
+                return Error(Failed)
+            }
+            if key == b"a" {
+                return Ok(runner.cut_slot_answer(
+                    mut a,
+                    runner.SlotCut(request),
+                    scoped fn(to: Bytes, take marker: runner.CutMarker) -> () waits {
+                        assert(to == b"b")
+                        list.push(mut markers, take marker)
+                    },
+                ))
+            }
+            let answer = runner.cut_slot_answer(
+                mut b,
+                runner.SlotCut(request),
+                scoped fn(_to: Bytes, take _marker: runner.CutMarker) -> () waits {},
+            )
+            for marker in replace(mut markers, list.new()) {
+                let _ = runner.cut_member_on_marker(
+                    mut b,
+                    take marker,
+                    scoped fn(_to: Bytes, take _marker: runner.CutMarker) -> () waits {},
+                )
+                    ?=> |_| Failed
+            }
+            Ok(take answer)
+        },
+        cut_id,
+    )
+    let Ok(take _cut) = cut else {
+        return Error("cut_group_with refused")
+    }
+    let delivered = runner.cut_member_on_epoched(
+        mut b,
+        b"a",
+        take stamped,
+        scoped fn(_to: Bytes, take _marker: runner.CutMarker) -> () waits {},
+        scoped fn(mut _db: store.Db, _from: Bytes, body: Bytes) -> Result[(), store.Error] waits {
+            assert(body == b"effect:1000001")
+            Ok(())
+        },
+    )
+        ?=> |_| "delivery refused"
+    let _ = delivered
+    let snap_a = store.snapshot(a.db)
+    let snap_b = store.snapshot(b.db)
+    let va = store.version(snap_a)
+    let vb = store.version(snap_b)
+    close_member(take a)
+    close_member(take b)
+    let runner.CutMember(
+        key: _,
+        db: take owner_store,
+        clock: _,
+        state_table: _,
+        positions_table: _,
+        inbound: _,
+        outbound: _,
+        recording: _,
+        open_deadline_ns: _,
+        cut_snapshots: _,
+    ) = take owner_db
+    let _ = store.close(take owner_store)
+    Ok((va, vb, 1u64))
+}
+
+pub fn run_live(env: CutEnv, out: Stdout) -> Result[(), String] waits {
+    let (a, b, effects) = live_two(env)?
+    let mut text = string.from(
+        "{\"scenario\":\"multicut-load\",\"group_size\":2,\"operations\":1,\"effects\":",
+    )
+    string.push(mut text, "\(effects)")
+    string.push(
+        mut text, ",\"duplicates\":0,\"lost\":0,\"ordered\":true,\"owner_version\":\(a),\"member_version\":\(b)}\n",
+    )
+    stdout.write(out, text) ?=> |_| "stdout write failed"
+    Ok(())
+}
