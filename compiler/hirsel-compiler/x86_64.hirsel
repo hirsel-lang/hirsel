@@ -1516,6 +1516,76 @@ fn unread_bound(p: machine.Plan, i: u64, j: u64) -> bool {
     false
 }
 
+// `h * (2^k + 1) + x` as `(h + x) + (h << k)`, the step of a hash that waits for its last
+// word: two cycles around the loop where a multiply and an add take four. It needs a register
+// to hold the first sum, or `h` or the product to be read no more.
+fn mul_add_op(
+    mut a: Asm,
+    p: machine.Plan,
+    i: u64,
+    m: MulImm,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> Result[Option[u64], EncodeFault] {
+    let ops = view p.blocks[i].ops
+    let Some((count, 0x01)) = near_power(m.imm) else {
+        return Ok(None)
+    }
+    let k = past_meta(ops, m.end)
+    if mul_stride(m.imm) != None || k >= list.len(ops) {
+        return Ok(None)
+    }
+    let machine.Arith(op: machine.Add, dst: d, src: s) = ops[k] else {
+        return Ok(None)
+    }
+    if d == s || d != m.dst && s != m.dst {
+        return Ok(None)
+    }
+    let x = if d == m.dst {
+        s
+    } else {
+        d
+    }
+    if x == m.src || m.src == machine.RSP || x == machine.RSP || m.dst == machine.RSP {
+        return Ok(None)
+    }
+    let end = if m.wide {
+        k + 1
+    } else if let Some((low_end, _)) = low_result(ops, k) {
+        low_end
+    } else {
+        return Ok(None)
+    }
+    if !flags_dead(ops, end - 1) {
+        return Ok(None)
+    }
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    let live = live_at(p, ins, mut scratch.tail, i, end)
+    let own = m.src == m.dst
+    if !own && live & reg_bit(m.src) != 0 || d != m.dst && live & reg_bit(m.dst) != 0 {
+        return Ok(None)
+    }
+    let mut sum = d
+    if own && d == m.dst {
+        let Some(spare) = free_reg(live | reg_bit(d) | reg_bit(machine.R10)) else {
+            return Ok(None)
+        }
+        sum = spare
+    }
+    let both = machine.Sum(base: x, index: m.src, shift: 0, offset: 0)
+    sum_op(mut a, (false, m.wide, [0x8Du8]), sum, both)?
+    low_op(mut a, [0xC1], 4, m.src, m.wide, false)?
+    byte(mut a, count)?
+    if sum == d {
+        low_op(mut a, [0x01], m.src, d, m.wide, false)?
+    } else {
+        low_op(mut a, [0x01], sum, d, m.wide, false)?
+    }
+    Ok(Some(end))
+}
+
 fn float_to_int(mut a: Asm, wide: bool) -> Result[(), EncodeFault] {
     xmm_move(mut a, 0x6E, wide, 0, machine.RDX)?
     if !wide {
@@ -5315,7 +5385,10 @@ fn encode_entry_with(
                         continue
                     }
                     if let Some(m) = mul_imm(blk.ops, j) {
-                        resume = mul_imm_op(mut a, p, i, m, mut ins, mut scratch)?
+                        resume = match mul_add_op(mut a, p, i, m, mut ins, mut scratch)? {
+                            Some(end) => end,
+                            None => mul_imm_op(mut a, p, i, m, mut ins, mut scratch)?,
+                        }
                         held = None
                         copied = None
                         stored = None
