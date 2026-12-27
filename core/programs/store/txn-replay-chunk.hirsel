@@ -17,6 +17,10 @@ type RawCommit {
     version: u64,
     wall: u64,
     count: u64,
+    data_count: u64,
+    data_start: u64,
+    stream_count: u64,
+    stream_start: u64,
     section: u8,
     start: u64
 }
@@ -80,7 +84,9 @@ fn next_raw_commit(
             ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
             ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
         }
-        if list.len(raw) < 26 || raw[20u64] != 1u8 || (raw[21u64] != 0u8 && raw[21u64] != 1u8) {
+        if list.len(raw) < 26
+            || (raw[20u64] != 1u8 && raw[20u64] != 2u8)
+            || (raw[21u64] != 0u8 && raw[21u64] != 1u8) {
             return Error(NeedFallback)
         }
         let br: u32 = list.word_le(raw, 0)
@@ -96,6 +102,7 @@ fn next_raw_commit(
             return Error(ChunkFault(format.disk_fault(file, 0, Malformed)))
         }
         let mut op_at = 22u64
+        let section_count = raw[20u64]
         let section = raw[21u64]
         let count_limit = if section == 0u8 {
             9u64
@@ -106,6 +113,87 @@ fn next_raw_commit(
             Ok(n) => n,
             Error(take problem) => return Error(ChunkFault(take problem)),
         }
+        let mut data_count = if section == 0u8 {
+            count
+        } else {
+            0u64
+        }
+        let mut data_start = if section == 0u8 {
+            op_at
+        } else {
+            0u64
+        }
+        let mut stream_count = if section == 1u8 {
+            count
+        } else {
+            0u64
+        }
+        let mut stream_start = if section == 1u8 {
+            op_at
+        } else {
+            0u64
+        }
+        if section_count == 2u8 {
+            if section != 0u8 {
+                return Error(NeedFallback)
+            }
+            // Locate the second section without materializing the data rows.
+            // The data runner performs the authoritative decode below.
+            let mut scan = op_at
+            for _ in 0 .. count {
+                let kind = match format.disk_number(file, raw, mut scan, 1) {
+                    Ok(v) => v,
+                    Error(take problem) => return Error(ChunkFault(take problem)),
+                }
+                if kind != 1 && kind != 2 && kind != 3 && kind != 4 {
+                    return Error(ChunkFault(format.disk_fault(file, scan, Malformed)))
+                }
+                if kind == 3 {
+                    if list.len(raw) - scan < 20 {
+                        return Error(ChunkFault(format.disk_fault(file, scan, Malformed)))
+                    }
+                    scan += 20
+                    continue
+                }
+                let _ = match format.skip_disk_blob(file, raw, mut scan, 4096) {
+                    Ok(pair) => pair,
+                    Error(take problem) => return Error(ChunkFault(take problem)),
+                }
+                let prior = match format.disk_number(file, raw, mut scan, 4) {
+                    Ok(v) => v,
+                    Error(take problem) => return Error(ChunkFault(take problem)),
+                }
+                if kind == 4 {
+                    if list.len(raw) - scan < 64 {
+                        return Error(ChunkFault(format.disk_fault(file, scan, Malformed)))
+                    }
+                    scan += 64
+                } else if kind == 1 {
+                    let _ = match format.skip_disk_blob(
+                        file,
+                        raw,
+                        mut scan,
+                        types.FORMAT_VALUE_MAX,
+                    ) {
+                        Ok(pair) => pair,
+                        Error(take problem) => return Error(ChunkFault(take problem)),
+                    }
+                }
+                let _ = prior
+            }
+            if scan >= list.len(raw) || raw[scan] != 1u8 {
+                return Error(NeedFallback)
+            }
+            scan += 1
+            stream_count = match format.disk_count(file, raw, mut scan, 5) {
+                Ok(n) => n,
+                Error(take problem) => return Error(ChunkFault(take problem)),
+            }
+            if stream_count > 8 {
+                return Error(NeedFallback)
+            }
+            stream_start = scan
+        }
         if count > 8 {
             return Error(NeedFallback)
         }
@@ -114,19 +202,40 @@ fn next_raw_commit(
             end,
             version: commit_version,
             wall,
-            count,
-            section,
+            count: if section_count == 2u8 {
+                stream_count
+            } else {
+                count
+            },
+            data_count,
+            data_start,
+            stream_count,
+            stream_start,
+            section: if section_count == 2u8 {
+                2u8
+            } else {
+                section
+            },
             start: if p.op_cursor == 0 {
-                op_at
+                if section_count == 2u8 || section == 1u8 {
+                    stream_start
+                } else {
+                    data_start
+                }
             } else {
                 p.byte_cursor
             },
         )
-        if count != 0 {
+        if frame.count != 0 || frame.data_count != 0 {
             return Ok(frame)
         }
-        if op_at != list.len(raw) {
-            return Error(ChunkFault(format.disk_fault(file, op_at, Malformed)))
+        let frame_end = if section_count == 2u8 {
+            stream_start
+        } else {
+            op_at
+        }
+        if frame_end != list.len(raw) {
+            return Error(ChunkFault(format.disk_fault(file, frame_end, Malformed)))
         }
         accept_raw_commit(mut p, frame)
     }
@@ -583,11 +692,11 @@ pkg fn journal_apply_raw_chunk_in_place(
                         break
                     },
                 }
-                let plain_target_cid = if is_coll_map {
-                    let raw = match frame.payload {
-                        ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
-                        ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
-                    }
+                let raw = match frame.payload {
+                    ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
+                    ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
+                }
+                let plain_target_cid = if is_coll_map && frame.section == 0u8 {
                     raw_table_target(owned_roots.collections, raw, frame.start)
                 } else {
                     None
@@ -671,7 +780,40 @@ pkg fn journal_apply_raw_chunk_in_place(
                         },
                     }
                 }
-                if frame.section == 1u8 {
+                if frame.section == 2u8 && frame.data_count != 0u64 {
+                    let data_raw = list.slice(raw, 0, frame.stream_start - 5)
+                    let mut data_at = frame.data_start
+                    let mut data_op = 0u64
+                    let mut data_node = p.next_node
+                    let mut data_fallback = false
+                    let res = apply_raw_data_ops(
+                        file,
+                        data_raw,
+                        frame.data_count,
+                        value_limit,
+                        defer_canonical,
+                        mut owned_roots.collections,
+                        mut data_node,
+                        mut data_op,
+                        mut data_at,
+                        mut data_fallback,
+                        load,
+                    )
+                    p.next_node = data_node
+                    if let Error(take problem) = take res {
+                        stop_kind = ChunkFault(take problem)
+                        break
+                    }
+                    if data_fallback {
+                        stop_kind = NeedFallback
+                        break
+                    }
+                    if data_at != list.len(data_raw) {
+                        stop_kind = ChunkFault(format.disk_fault(file, data_at, Malformed))
+                        break
+                    }
+                }
+                if frame.stream_count != 0u64 || frame.section == 2u8 {
                     let mut stream_stop = ChunkDone
                     let mut stream_stamp = match catalog.stamp_after(p.next_node) {
                         Ok(s) => s,
@@ -713,10 +855,6 @@ pkg fn journal_apply_raw_chunk_in_place(
                             break
                         },
                     }
-                }
-                let raw = match frame.payload {
-                    ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
-                    ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                 }
                 let mut cur_at = frame.start
                 let mut cur_op = p.op_cursor
