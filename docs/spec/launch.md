@@ -1537,7 +1537,10 @@ places: Some(PlacesSettings(
 
 The [image ceiling](../launch-settings.md#host-places-image-bytes) covers the assembled
 executable or serving module of one open template. Publication limits apply per build,
-law gate and Describe child within the remaining operator admission deadline. The class
+law gate and Describe child within the remaining operator admission deadline while input
+arrives. Once input is complete, each completed worker step resets the deadline to
+`admission_ms` after that report. A live worker that reports no completed work does not
+reset it. The class
 approval, tenant quotas and host envelope still apply. A plain `hirsel run` has no open
 publication stage.
 
@@ -2884,7 +2887,8 @@ the request's original deadline ([`host.operator.admission_ms`](../launch-settin
 deadline without input fails durably `Invalid`. A complete input goes on without its
 connection: EOF only detaches the observer, and a later Begin or Status reads the outcome. A
 wall alarm expires active admission stages at their deadline. Expiry fails the request
-durably, releases the launcher attempt and kills a template Describe child if one is active. A
+durably, releases the launcher attempt and kills a template Describe child if one is active.
+The failure detail names the stage and how long it went without a completed progress report. A
 new launcher session (`Hello`) cancels every running admission; its owner is told
 `Error(Busy)` and resends the same Begin. An admission refusal (overlap memory) and `AdmissionFailed`
 are D's durable `Failed`. A request held in AwaitDecision has no attempt and no deadline: it
@@ -3110,8 +3114,9 @@ nothing:
 
    No `--laws` strength row is read: a row is never an input to acceptance (R28,
    [laws](../laws.md)). The gate runs inside the admission deadline and holds one of the
-   launcher's four admission slots while it runs. The launcher takes the deadline from
-   `Admit`, so the gate has only the time left after upload and publication. A `check` or
+   launcher's four admission slots while it runs. Its child deadline is renewed only by
+   completed test reports. The launcher takes the deadline from `Admit`, so the gate has only
+   the time left after upload and publication. A `check` or
    `test` child still running
    at the deadline is killed with its process group, and the verdict is `Red` with the one
    row `the tests had not all ended by the admission deadline`.
