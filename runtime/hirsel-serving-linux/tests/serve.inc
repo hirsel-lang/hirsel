@@ -22,4 +22,3 @@ extern fn memmove(dst: u64, src: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_sha512_blocks(state: u64, data: u64, n: u64) noalloc
 extern fn hirsel_core_sha1_compress(state: u64, data: u64, n: u64) noalloc
 extern fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc
-extern fn hirsel_core_place_link_close(ctx: u64, handle: u64, mask: u64, site: u64) -> Reply noalloc
