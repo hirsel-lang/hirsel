@@ -684,6 +684,8 @@ type Touch {
     reset: Option[u64],
     // A set case, as its row in the list of what each leaves to write.
     case: Option[u64],
+    // A call that says whether it wrote its row, as its place in the list of those.
+    asks: Option[u64],
 }
 
 fn touch_place(
@@ -870,14 +872,85 @@ type Writes {
     guards: List[u64],
     // The flag, plus one, that each slot keeps.
     guard_of: List[u32],
+    // The rows that calls write only where they answer so, and for each value one more
+    // than twice the call whose answer it is, and one more again where zero says written.
+    asked: List[u64],
+    answers: List[u32],
     words: u64,
 }
 
 // The state at a point: a word per 64 places, then for every flag that a branch reads
 // what is written whenever that flag is true. Its last word is all ones while the flag
-// cannot be true, and then no other word of it matters.
+// cannot be true, and then no other word of it matters. The words after those have a
+// bit per asked row whose storage stands as its call left it.
 fn state_words(w: Writes) -> u64 {
+    asked_words(w) + (list.len(w.asked) + 63) / 64
+}
+
+fn asked_words(w: Writes) -> u64 {
     w.words + list.len(w.guards) * (w.words + 1)
+}
+
+// Whether zero, rather than anything else, is how an operation answers that it wrote
+// its row. The others that write a row do so whenever they return.
+fn written_on_zero(raw: Bytes, c: Call) -> Option[bool] {
+    if c.results.start == c.results.end {
+        return None
+    }
+    match runtime_tag(raw, c) {
+        8 | 100 => Some(false),
+        1 | 9 | 54 | 55 | 84 | 106 | 130 | 207 | 208 | 209 => Some(true),
+        _ => None,
+    }
+}
+
+// A widened answer, or one compared with zero, is still the answer.
+fn pass_answer(raw: Bytes, mut w: Writes, inst: Instruction) {
+    let r = view inst.operands.refs
+    let mut from: u64 = int.widen(r[1].id)
+    let mut flips = false
+    if inst.opcode == 6 {
+        let op = raw[r[0].end]
+        let other: u64 = int.widen(r[2].id)
+        if op > 1 {
+            return
+        }
+        if w.constants[other] != 1 {
+            if w.constants[from] != 1 {
+                return
+            }
+            from = other
+        }
+        flips = op == 0
+    }
+    let answer = w.answers[from]
+    if answer != 0 {
+        w.answers[int.widen(r[0].id)] = if flips {
+            ((answer - 1) ^ 1) + 1
+        } else {
+            answer
+        }
+    }
+}
+
+// Where the answer `v` is zero, or is not, what its call says it wrote is written.
+fn answered(w: Writes, u: Unwritten, v: u32, zero: bool, mut now: List[u64]) {
+    let answer = w.answers[int.widen(v)]
+    if answer == 0 || ((answer - 1) & 1 == 1) != zero {
+        return
+    }
+    let k: u64 = int.widen((answer - 1) / 2)
+    if (now[asked_words(w) + k / 64] >> (k % 64)) & 1 == 0 {
+        return
+    }
+    for j in 0u64 .. list.len(w.guards) + 1 {
+        let from = if j == 0 {
+            0u64
+        } else {
+            w.words + (j - 1) * (w.words + 1)
+        }
+        set_places(u, w.asked[k], true, mut now, from)
+    }
 }
 
 fn write_facts(
@@ -892,7 +965,7 @@ fn write_facts(
     let slots = list.len(b.slots)
     let values = list.len(b.values)
     let count = list.len(b.instructions)
-    charge(mut d, slots * 4 + values * 5 + count * 88)?
+    charge(mut d, slots * 4 + values * 9 + count * 104)?
     let mut w = Writes(
         touched: Touched(reads: list.with_capacity(count), writes: list.with_capacity(count)),
         insts: list.with_capacity(count + 1),
@@ -901,8 +974,11 @@ fn write_facts(
         flags: list.with_capacity(values),
         guards: list.new(),
         guard_of: list.with_capacity(slots),
+        asked: list.new(),
+        answers: list.with_capacity(values),
         words: list.len(u.ready),
     )
+    list.fill(mut w.answers, values, 0u32)
     list.fill(mut w.flags, values, 0u32)
     list.fill(mut w.guard_of, slots, 0u32)
     for inst in b.instructions {
@@ -917,6 +993,27 @@ fn write_facts(
         let reads = list.len(w.touched.reads)
         let writes = list.len(w.touched.writes)
         let reset = touches(raw, m, b, p, u, effects, inst, mut w.touched, mut d)?
+        let mut asks: Option[u64] = None
+        if inst.opcode == 6 || inst.opcode == 7 {
+            pass_answer(raw, mut w, inst)
+        } else if inst.opcode == 17 && list.len(w.touched.writes) != writes {
+            let call = view b.calls[int.widen(r[0].id)]
+            if let Some(zero) = written_on_zero(raw, call) {
+                charge(mut d, 8)?
+                let k = list.len(w.asked)
+                asks = Some(k)
+                list.push(mut w.asked, w.touched.writes[writes])
+                list.truncate(mut w.touched.writes, writes)
+                w.answers[
+                    int.widen(call.row.refs[call.results.start].id)
+                ] = int.narrow::[u64, u32](2 * k + 1)
+                    + if zero {
+                        1
+                    } else {
+                        0
+                    }
+            }
+        }
         let mut case: Option[u64] = None
         if inst.opcode == 25 && list.len(w.touched.writes) != writes {
             let mut at = r[0].end
@@ -935,7 +1032,10 @@ fn write_facts(
                 list.push(mut w.cases, take open)
             }
         }
-        list.push(mut w.insts, Touch(reads: reads, writes: writes, reset: reset, case: case))
+        list.push(
+            mut w.insts,
+            Touch(reads: reads, writes: writes, reset: reset, case: case, asks: asks),
+        )
     }
     list.push(
         mut w.insts,
@@ -944,6 +1044,7 @@ fn write_facts(
             writes: list.len(w.touched.writes),
             reset: None,
             case: None,
+            asks: None,
         ),
     )
     for block in b.blocks {
@@ -981,6 +1082,9 @@ fn rewritten(w: Writes, node: u64, from: u64, to: u64) -> bool {
         if w.insts[i].reset == Some(node) {
             return true
         }
+        if let Some(k) = w.insts[i].asks && w.asked[k] == node {
+            return true
+        }
         for j in w.insts[i].writes .. w.insts[i + 1].writes {
             if w.touched.writes[j] == node {
                 return true
@@ -1009,7 +1113,7 @@ fn set_places(u: Unwritten, k: u64, on: bool, mut now: List[u64], from: u64) {
     }
 }
 
-fn apply_writes(w: Writes, u: Unwritten, b: LocalBody, i: u64, mut now: List[u64]) {
+fn apply_writes(w: Writes, p: Places, u: Unwritten, b: LocalBody, i: u64, mut now: List[u64]) {
     let touch = view w.insts[i]
     for j in 0u64 .. list.len(w.guards) + 1 {
         let from = if j == 0 {
@@ -1030,6 +1134,25 @@ fn apply_writes(w: Writes, u: Unwritten, b: LocalBody, i: u64, mut now: List[u64
             for part in w.cases[c] {
                 now[from + part.word] = now[from + part.word] & ~part.bits
             }
+        }
+    }
+    let base = asked_words(w)
+    let mut stale = touch.reset
+    if option.is_some(touch.case) {
+        stale = Some(node_root(p, u, w.touched.writes[touch.writes]))
+    }
+    if let Some(root) = stale {
+        for k in 0u64 .. list.len(w.asked) {
+            if node_root(p, u, w.asked[k]) == root {
+                now[base + k / 64] = now[base + k / 64] & ~(1u64 << (k % 64))
+            }
+        }
+    }
+    if let Some(k) = touch.asks {
+        now[base + k / 64] = now[base + k / 64] | (1u64 << (k % 64))
+        let s = w.asked[k]
+        if s < u.slots && w.guard_of[s] != 0 {
+            flag_set(w, s, 0, mut now)
         }
     }
     if list.is_empty(w.guards) {
@@ -1109,6 +1232,7 @@ fn write_edge(
 
 fn solve_writes(
     w: Writes,
+    p: Places,
     u: Unwritten,
     b: LocalBody,
     mut d: Debit,
@@ -1132,23 +1256,31 @@ fn solve_writes(
             if let Some(target) = fail_target(b, b.instructions[i]) {
                 write_edge(mut pass, target, now, mut d)?
             }
-            apply_writes(w, u, b, i, mut now)
+            apply_writes(w, p, u, b, i, mut now)
         }
         let term = view block.term
         if term.opcode == 1 {
             let r = view term.row.refs
             let guard: u64 = int.widen(w.flags[int.widen(r[0].id)])
+            let mut yes = clone(now)
             if guard != 0 {
                 let from = w.words + (guard - 1) * (w.words + 1)
-                let mut yes = clone(now)
                 for k in 0u64 .. w.words {
                     yes[k] = yes[k] | now[from + k]
                 }
-                write_edge(mut pass, successor(b, r[1]), yes, mut d)?
-            } else {
-                write_edge(mut pass, successor(b, r[1]), now, mut d)?
             }
+            answered(w, u, r[0].id, false, mut yes)
+            write_edge(mut pass, successor(b, r[1]), yes, mut d)?
+            answered(w, u, r[0].id, true, mut now)
             write_edge(mut pass, successor(b, r[2]), now, mut d)?
+        } else if term.opcode == 2 {
+            let r = view term.row.refs
+            for k in 0u64 .. list.len(term.arms) {
+                let mut arm = clone(now)
+                answered(w, u, r[0].id, term.arms[k] == 0, mut arm)
+                write_edge(mut pass, successor(b, r[k + 1]), arm, mut d)?
+            }
+            write_edge(mut pass, successor(b, r[list.len(term.arms) + 1]), now, mut d)?
         } else {
             for r in term.row.refs {
                 if r.kind == EdgeRef || r.kind == BlockRef {
@@ -1214,7 +1346,7 @@ fn written(
     let held = d.decoded
     let u = unwritten_places(raw, m, b, sig, p, mut d)?
     let w = write_facts(raw, m, b, p, u, effects, mut d)?
-    let pass = solve_writes(w, u, b, mut d)?
+    let pass = solve_writes(w, p, u, b, mut d)?
     for bi in 0u64 .. list.len(b.blocks) {
         if pass.visited[bi] == 0 {
             continue
@@ -1223,7 +1355,7 @@ fn written(
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             check_reads(p, u, now, w.touched.reads, w.insts[i].reads, w.insts[i + 1].reads, f, bi)?
-            apply_writes(w, u, b, i, mut now)
+            apply_writes(w, p, u, b, i, mut now)
         }
         if block.term.opcode == 3 && builds && !is_written(u, now, u.first) {
             return Error(invalid_block(f, bi, "returns without writing all of its result"))
