@@ -487,7 +487,10 @@ admits connections. A changed surface or origin needs a new approval.
 The manager explicitly exposes a service with `places.expose`. The host
 refuses a surface, path or origin outside the declaration, and an admission
 other than `ByHub` with the surface's name. That name is a `runner.place_entry`
-of the manager. It receives each connection's `runner.FrontConsult` and
+of the manager. The manager's startup plan must also list the entry in `calls`
+with `runner.triggers.place_entry`, and its `StartupLive` must supply the `call`
+mint. Otherwise its Runner denies every consult and the host closes every
+connection. The entry receives each connection's `runner.FrontConsult` and
 answers with a `runner.WireDecision`. Its `instance` and `rights` must match a
 `places.grant` on the open publication, or the host closes the connection. A
 new publication needs a new grant. The host asks again after it has started a
