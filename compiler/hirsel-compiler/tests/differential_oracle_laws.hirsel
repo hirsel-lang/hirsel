@@ -1572,6 +1572,7 @@ fn do_x86_backend_run(
             )
         }
         let mut tight = clone(plan)
+        x86_64.rewrite_arithmetic(b, live, mut tight)
         if omit_frames {
             x86_64.sink_bank_consts(b, false, mut tight)
             x86_64.tighten(mut tight)
@@ -4171,4 +4172,180 @@ fn a_value_an_evaluated_body_reads_outlives_a_write_to_its_place() {
         do_comptime_check(name, program, expected)
     }
     assert(wrong == "", wrong)
+}
+
+// The words of type `t` where a width goes wrong: its ends, and each side of the powers of two
+// around the widths narrower than it.
+fn do_edge_words(t: u64) -> List[String] {
+    let ty = do_int_type_name(t)
+    let w = do_int_width(t)
+    let signed = do_int_signed(t)
+    let mut out: List[String] = ["0\(ty)", do_int_min_expr(t), do_int_max_expr(t)]
+    let top = if signed {
+        w - 1
+    } else {
+        w
+    }
+    for k in [1u64, 2u64, 7u64, 8u64, 15u64, 16u64, 30u64, 31u64, 32u64, 62u64, 63u64] {
+        if k >= top {
+            break
+        }
+        let power = 1u64 << ir.narrow(k)
+        for word in [power - 1, power, power + 1] {
+            list.push(mut out, "\(word)\(ty)")
+            if signed {
+                list.push(mut out, "-\(word)\(ty)")
+            }
+        }
+    }
+    if signed {
+        list.push(mut out, "\(do_int_min_expr(t)) + 1\(ty)")
+    } else {
+        list.push(mut out, "\(do_int_max_expr(t)) - 1\(ty)")
+    }
+    take out
+}
+
+fn do_edge_table(name: String, ty: String, words: List[String]) -> String {
+    let mut arms = ""
+    for i in 0u64 .. list.len(words) {
+        string.push(mut arms, "\(i) => \(words[i]), ")
+    }
+    "fn \(name)(i: u64) -> \(ty) { match i { \(arms)_ => 0\(ty) } }\n"
+}
+
+fn do_edge_head(t: u64) -> String {
+    let ty = do_int_type_name(t)
+    let words = do_edge_words(t)
+    "\(do_to_u64_fn("word", ty, do_int_signed(t)))\(do_edge_table("edge", ty, words))fn mix(h: u64, x: u64) -> u64 { int.wrapping_add(int.wrapping_mul(h, 0x9E3779B97F4A7C15u64), x) }\n"
+}
+
+// Every engine folds what `probe` gives for the boundary words `from .. to` into one word.
+fn do_each_edge(tag: String, t: u64, probe: String, from: u64, to: u64) {
+    let _ = do_verify_program(
+        tag, "\(do_edge_head(t))\(probe)fn compute() -> u64 {\n    let mut h = 1u64\n    for i in \(from)u64 .. \(to) { h = mix(h, probe(edge(i))) }\n    h\n}\n",
+        true,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+// These four laws take every integer width through its boundary words, and hold the plans the
+// encoder writes to what the closed engine says.
+@test
+fn every_width_divides_its_boundary_words_by_each_one_the_compiler_sees() {
+    for t in 0u64 .. 8 {
+        let ty = do_int_type_name(t)
+        let words = do_edge_words(t)
+        for d in words {
+            if d == "0\(ty)" || d == "int.U\(do_int_width(t))_MIN" {
+                continue
+            }
+            let least = if do_int_signed(t) {
+                "    if \(d) == -1\(ty) && a == \(do_int_min_expr(t)) { return 77 }\n"
+            } else {
+                ""
+            }
+            do_each_edge(
+                "\(ty) by \(d)",
+                t, "fn probe(a: \(ty)) -> u64 {\n\(least)    mix(word(a / (\(d))), word(a % (\(d))))\n}\n",
+                0,
+                list.len(words),
+            )
+        }
+    }
+}
+
+@test
+fn every_width_divides_its_boundary_words_by_each_one_it_is_handed() {
+    for t in 0u64 .. 8 {
+        let ty = do_int_type_name(t)
+        let n = list.len(do_edge_words(t))
+        let least = do_int_min_expr(t)
+        let faults = if do_int_signed(t) {
+            "b == 0\(ty) || b == -1\(ty) && a == \(least)"
+        } else {
+            "b == 0\(ty)"
+        }
+        for i in 0u64 .. n {
+            do_each_edge(
+                "\(ty) into edge \(i)",
+                t, "fn probe(b: \(ty)) -> u64 {\n    let a = edge(\(i))\n    if \(faults) { return 77 }\n    mix(word(a / b), word(a % b))\n}\n",
+                0,
+                n,
+            )
+        }
+        let mut stops: List[
+            (String, String, DoOutcome),
+        ] = [("/", "0", DoTrap(DoDivision)), ("%", "0", DoTrap(DoDivision))]
+        if do_int_signed(t) {
+            list.push(mut stops, ("/", "-1", DoTrap(DoOverflow)))
+            list.push(mut stops, ("%", "-1", DoOk(0)))
+        }
+        for (op, by, want) in stops {
+            let got = do_verify_program(
+                "\(least) \(op) \(by)", "\(do_to_u64_fn("word", ty, do_int_signed(t)))fn probe(a: \(ty), b: \(ty)) -> u64 { word(a \(op) b) }\nfn compute() -> u64 { probe(\(least), \(by)\(ty)) }\n",
+                true,
+                false,
+                false,
+                false,
+                false,
+            )
+            assert(got == want, "\(least) \(op) \(by): \(do_outcome_text(got))")
+        }
+    }
+}
+
+@test
+fn every_width_shifts_its_boundary_words_by_each_count() {
+    for t in 0u64 .. 8 {
+        let ty = do_int_type_name(t)
+        let w = do_int_width(t)
+        let n = list.len(do_edge_words(t))
+        let mut fixed = ""
+        for count in [0u64, 1u64, w / 2, w - 1] {
+            string.push(
+                mut fixed, "    h = mix(mix(h, word(a << \(count))), word(a >> \(count)))\n",
+            )
+        }
+        do_each_edge(
+            "\(ty) by a count the compiler sees",
+            t, "fn probe(a: \(ty)) -> u64 {\n    let mut h = 1u64\n\(fixed)    h\n}\n",
+            0,
+            n,
+        )
+        let mut from = 0u64
+        while from < n {
+            let to = if n - from < 8 {
+                n
+            } else {
+                from + 8
+            }
+            do_each_edge(
+                "\(ty) by every count",
+                t, "fn probe(a: \(ty)) -> u64 {\n    let mut h = 1u64\n    let mut k = 0\(ty)\n    for _ in 0u64 .. \(w) {\n        h = mix(mix(h, word(a << k)), word(a >> k))\n        k = k + 1\(ty)\n    }\n    h\n}\n",
+                from,
+                to,
+            )
+            from = to
+        }
+    }
+}
+
+// A scan's word is lost to it in `spent` and read again in `kept`.
+@test
+fn every_width_scans_its_boundary_words() {
+    for t in 0u64 .. 8 {
+        let ty = do_int_type_name(t)
+        for scan in ["trailing_zeros", "leading_zeros", "count_ones"] {
+            do_each_edge(
+                "\(ty) \(scan)",
+                t, "fn spent(a: \(ty)) -> u64 { int.widen(int.\(scan)(a)) }\nfn kept(a: \(ty)) -> u64 {\n    let n: u64 = int.widen(int.\(scan)(a))\n    let m: u64 = if a == 0\(ty) { 99 } else { int.widen(int.\(scan)(a)) }\n    mix(mix(n, m), word(a))\n}\nfn probe(a: \(ty)) -> u64 { mix(spent(a), kept(a)) }\n",
+                0,
+                list.len(do_edge_words(t)),
+            )
+        }
+    }
 }
