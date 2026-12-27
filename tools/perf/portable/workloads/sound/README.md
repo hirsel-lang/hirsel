@@ -3,7 +3,7 @@
 Run `bash hirsel-perf/run --rows sound` in a Linux x86-64 bundle with GCC,
 GNU Make, AVX2 and OpenSSL development headers. Select one row with e.g.
 `--rows sound/hrtf-16`. Each runs on one thread. The driver uses
-[hirsel.ai/sound](https://github.com/hirsel-lang/miniaudio/tree/87a1078dfaf56d4025120a21189d387ff6ed6a0f/sound)
+[hirsel.ai/sound](https://github.com/hirsel-lang/miniaudio/tree/314aa14f754db53516ce7194c190f9224248df3d/sound)
 at the content root in [its manifest](hirsel/hirsel.hdata).
 
 Every case uses 1, 16 or 64 voices and 240-frame stereo output blocks.
@@ -52,7 +52,7 @@ The driver generates original PCM from integer polynomials under the
 repository license. [side.ir](side.ir) is row 152 of the package's compact
 KEMAR measurements, little-endian i16 pairs from Bill Gardner and Keith
 Martin, MIT Media Lab, *HRTF Measurements of a KEMAR Dummy-Head Microphone*,
-May 1994, copyright MIT Media Laboratory. [Use terms](https://github.com/hirsel-lang/miniaudio/blob/87a1078dfaf56d4025120a21189d387ff6ed6a0f/vendor/kemar/LICENSE).
+May 1994, copyright MIT Media Laboratory. [Use terms](https://github.com/hirsel-lang/miniaudio/blob/314aa14f754db53516ce7194c190f9224248df3d/vendor/kemar/LICENSE).
 The shared corpus contains 64 mono and stereo blocks, three dry mixes
 and that impulse in binary32. Hirsel verifies the impulse against its own
 lookup. Setup creates full PCM oracles with native miniaudio and the scalar
