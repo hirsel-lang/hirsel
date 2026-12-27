@@ -550,6 +550,7 @@ int main(void) {
         dup2(fileno(out), 1); dup2(fileno(out), 2);
         fclose(out);
         int hold = open("/dev/null", O_RDONLY);
+        assert(dup2(hold, 0) == 0); // A preview launch reads stdin to its end.
         while (hold < 5) hold = dup(hold);
         struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
         socklen_t n = sizeof at;

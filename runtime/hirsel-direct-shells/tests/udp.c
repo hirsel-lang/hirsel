@@ -186,6 +186,8 @@ static void exercise(Word ctx, Body body) {
     }
     Address local = hirsel_core_host_udp_local_addr(ctx, a.value, 0);
     assert(!local.error && local.lo == a.lo && local.port == a.port);
+    Word small[4] = {4UL | (256UL << 32)};
+    assert(hirsel_core_host_udp_open(ctx, child, false, small, 0).error == 0x1600000008);
     Word mobile = ok(hirsel_core_host_udp_open(ctx, child, false, opts, 0));
     assert(hirsel_core_host_udp_try_recv(ctx, mobile, &buf, &packets, 0).error == 1);
     Word tx[6] = {0, 1, 4, 0x0300000a0000UL, 0, 4000UL << 16 | 2UL << 32};
