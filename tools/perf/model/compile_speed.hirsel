@@ -50,6 +50,14 @@ pub type CompileReport: codec + key {
 
 pub type CompileError: codec + key = WrongSchema | Missing(String) | Invalid(String)
 
+pub fn error_text(e: CompileError) -> String {
+    match e {
+        WrongSchema => "wrong schema",
+        Missing(at) => "missing \(at)",
+        Invalid(at) => "invalid \(at)",
+    }
+}
+
 fn text(x: std.json.Json, name: String) -> Result[String, CompileError] {
     Ok(std.json.text_field(x, name) ?=> |_| Missing(clone(name)))
 }
@@ -130,10 +138,137 @@ fn stages(x: std.json.Json) -> Result[List[CompileStage], CompileError] {
     Ok(take out)
 }
 
+// How many times a build gave `reason` for checking a body again.
+fn reason_count(result: std.json.Json, reason: String) -> u64 {
+    match std.json.pointer(result, "/invalidation/reasons/\(reason)") {
+        Some(n) => option.unwrap_or(std.json.as_u64(n), 0u64),
+        None => 0u64,
+    }
+}
+
+fn response_kind(result: std.json.Json, compiled: u64, rechecked: u64) -> EditKind {
+    if reason_count(result, "no_saved_revision") > 0u64 {
+        Cold
+    } else if reason_count(result, "signature_changed") > 0u64 {
+        Signature
+    } else if reason_count(result, "instances_changed") > 0u64 {
+        GenericInstance
+    } else if reason_count(result, "body_changed") + reason_count(result, "new_body") > 0u64 {
+        BodyOnly
+    } else if compiled == 0u64 && rechecked == 0u64 {
+        WarmNoOp
+    } else {
+        Cold
+    }
+}
+
+// The reason most bodies were checked again, the first by name of those that tie.
+fn main_reason(result: std.json.Json) -> String {
+    let Some(Obj(given)) = std.json.pointer(result, "/invalidation/reasons") else {
+        return ""
+    }
+    let reasons = std.json.index(given)
+    let mut best = ""
+    let mut most = 0u64
+    let mut at = 0u64
+    while let Some((name, value)) = std.json.shown(reasons, at) {
+        let n = option.unwrap_or(std.json.as_u64(value), 0u64)
+        if n > most || n == most && n > 0u64 && name < best {
+            best = clone(name)
+            most = n
+        }
+        at += 1u64
+    }
+    best
+}
+
+fn response_stage(name: String, ns: u64, work: u64, reused: u64, cause: String) -> CompileStage {
+    CompileStage(
+        name: clone(name),
+        wall_ns: ns,
+        queue_ns: 0,
+        worker_work_ns: 0,
+        work_done: work,
+        reused_bodies: reused,
+        changed_body_work: 0,
+        invalidation: BodyKeyCause(key: "", cause: clone(cause), first_difference: ""),
+    )
+}
+
+// What `hirsel build --json --report-phases` prints. Its phases follow one another, so they add up
+// to the wall time. A stage inside a phase is named under it, and one that was not timed is left out.
+fn build_response(
+    doc: std.json.Json,
+    result: std.json.Json,
+) -> Result[CompileReport, CompileError] {
+    if std.json.u64_field(doc, "exit") != Ok(0u64) {
+        return Error(Invalid("exit"))
+    }
+    let phases = std.json.array_field(result, "phases") ?=> |_| Missing("phases")
+    let counters = std.json.field(result, "counters") ?=> |_| Missing("counters")
+    let compiled = count(counters, "compiled")?
+    let reused = count(counters, "reused")?
+    let rechecked = count(counters, "rechecked")?
+    let kept = match std.json.pointer(result, "/invalidation/reused") {
+        Some(n) => std.json.as_u64(n) ?=> |_| Invalid("invalidation.reused"),
+        None => 0u64,
+    }
+    let cause = main_reason(result)
+    let mut wall = 0u64
+    let mut out: List[CompileStage] = list.new()
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(phases), 0u64) {
+        let Some(row) = std.json.array_get(phases, i) else {
+            return Error(Invalid("phases"))
+        }
+        let name = text(row, "name")?
+        let ns = count(row, "ns")?
+        wall = int.saturating_add(wall, ns)
+        list.push(
+            mut out,
+            match name {
+                "check" => response_stage(name, ns, rechecked, kept, cause),
+                "lower" | "codegen" | "lower_codegen" => {
+                    response_stage(name, ns, compiled, reused, "")
+                },
+                _ => response_stage(name, ns, 0, 0, ""),
+            },
+        )
+    }
+    if list.is_empty(out) {
+        return Error(Invalid("phases"))
+    }
+    if let Some(nested) = std.json.field(result, "stages") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(nested), 0u64) {
+            let Some(row) = std.json.array_get(nested, i) else {
+                return Error(Invalid("stages"))
+            }
+            let name = text(row, "name")?
+            let within = std.json.opt_text_field(row, "within") ?=> |_| Invalid("within")
+            let elapsed = std.json.opt_u64_field(row, "elapsed_ns") ?=> |_| Invalid("elapsed_ns")
+            if let (Some(parent), Some(ns)) = (within, elapsed) {
+                list.push(mut out, response_stage("\(parent)/\(name)", ns, 0, 0, ""))
+            }
+        }
+    }
+    Ok(CompileReport(
+        schema: "report-phases",
+        project: "unknown",
+        edit_kind: response_kind(result, compiled, rechecked),
+        wall_ns: wall,
+        queue_ns: 0,
+        replay_floor_ns: 0,
+        stages: take out,
+    ))
+}
+
+/// Reads a compile report, or the response of `hirsel build --json --report-phases`.
 pub fn parse_report(raw: String) -> Result[CompileReport, CompileError] {
     region g {
         let Ok(doc) = std.json.parse(g, raw) else {
             return Error(Invalid("JSON"))
+        }
+        if let Some(result) = std.json.field(doc, "result") {
+            return build_response(doc, result)
         }
         let payload = doc
         let schema = option.unwrap_or(
@@ -171,6 +306,38 @@ pub fn parse_report(raw: String) -> Result[CompileReport, CompileError] {
             stages: stages(payload)?,
         ))
     }
+}
+
+/// A report that `parse_report` reads back.
+pub fn report_json(r: CompileReport) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "schema", r.schema)
+    std.json.builder_field_str(mut b, "project", r.project)
+    std.json.builder_field_str(mut b, "edit_kind", edit_kind_name(r.edit_kind))
+    std.json.builder_field_u64(mut b, "wall_ns", r.wall_ns)
+    std.json.builder_field_u64(mut b, "queue_ns", r.queue_ns)
+    std.json.builder_field_u64(mut b, "replay_floor_ns", r.replay_floor_ns)
+    std.json.builder_field_array(mut b, "stages")
+    for stage in r.stages {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", stage.name)
+        std.json.builder_field_u64(mut b, "wall_ns", stage.wall_ns)
+        std.json.builder_field_u64(mut b, "queue_ns", stage.queue_ns)
+        std.json.builder_field_u64(mut b, "worker_work_ns", stage.worker_work_ns)
+        std.json.builder_field_u64(mut b, "work_done", stage.work_done)
+        std.json.builder_field_u64(mut b, "reused_bodies", stage.reused_bodies)
+        std.json.builder_field_u64(mut b, "changed_body_work", stage.changed_body_work)
+        std.json.builder_field_object(mut b, "invalidation")
+        std.json.builder_field_str(mut b, "key", stage.invalidation.key)
+        std.json.builder_field_str(mut b, "cause", stage.invalidation.cause)
+        std.json.builder_field_str(mut b, "first_difference", stage.invalidation.first_difference)
+        std.json.end_object(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
 }
 
 pub type CompileVein: codec + key {

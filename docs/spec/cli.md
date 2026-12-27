@@ -1596,6 +1596,23 @@ these differences:
 Use `--emit-evidence --json` on a local x86-64 Linux package executable for
 build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 `--product`, `--image`, `--show-settings` and `--manifest`.
+`result.native.evidence.whole_stack` then has one row in `rows` for each linked function, sorted by
+`function`:
+
+| Field | Value |
+| --- | --- |
+| `compiler_revision`, `target_cpu`, `runtime_abi_revision` | The compiler, the processor level and the runtime that the row holds for. |
+| `function`, `body_digest` | The function's name, and the SHA-256 digest of its machine code before the link. |
+| `grants` | The capability types among its parameters. |
+| `noalloc`, `waits` | Whether it is declared `noalloc`, and 1 when it is declared `waits` or else 0. |
+| `body_steps` | The places in its body that charge work. |
+| `free_call`, `small_task_leaf` | Whether a call to it charges nothing, and whether it runs without a stack check. |
+| `ir_counts` | The `calls`, `drops`, `ticks`, `places`, `reads`, `stores` and `branches` in its body. |
+| `frame_bytes`, `code_bytes` | Its static frame and its machine code. |
+| `homes` | The registers it `saves` because a call destroys them, the places it `loads` them back, and the values left `unhoused`, in memory. |
+| `runtime_import_classes` | The kinds of runtime function it calls: `Pure`, `Metered`, `Task` and `Provider`. |
+| `remarks` | The optimizations that native selection missed, each as `KIND: REASON`. |
+
 A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does.
 
 `--withhold AT=GRANT` builds a recipe without one grant that the manifest lists. `AT` is the grant's

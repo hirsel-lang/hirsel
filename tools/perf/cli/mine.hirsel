@@ -606,10 +606,11 @@ fn optional_board_text(d: Dir, names: List[String]) -> String waits {
     ""
 }
 
-fn sidecar_rows(d: Dir) -> List[model.whole_stack.SidecarRow] waits {
+// Each saved row with the workload whose build made it, or None for a file that names none.
+fn sidecar_rows(d: Dir) -> List[(Option[String], model.whole_stack.SidecarRow)] waits {
     let mut entries: List[std.dir.Entry] = []
     let _ = std.dir.list(d, mut entries, None)
-    let mut out: List[model.whole_stack.SidecarRow] = list.new()
+    let mut out: List[(Option[String], model.whole_stack.SidecarRow)] = list.new()
     for entry in entries {
         if !string.starts_with(entry.name, "whole_stack") && entry.name != "evidence.json" {
             continue
@@ -617,33 +618,52 @@ fn sidecar_rows(d: Dir) -> List[model.whole_stack.SidecarRow] waits {
         let Ok(raw) = need_text(d, entry.name, EVIDENCE_OUTPUT_MAX) else {
             continue
         }
+        let workload = sidecar_workload(entry.name)
         if let Ok(rows) = model.whole_stack.parse(raw) {
             for row in rows {
-                list.push(mut out, clone(row))
+                list.push(mut out, (clone(workload), clone(row)))
             }
         }
     }
     list.sort_stable(
         mut out,
-        scoped fn(a: model.whole_stack.SidecarRow, b: model.whole_stack.SidecarRow) -> Order {
-            order.compare(model.whole_stack.digest_key(a), model.whole_stack.digest_key(b))
+        scoped fn(
+            a: (Option[String], model.whole_stack.SidecarRow),
+            b: (Option[String], model.whole_stack.SidecarRow),
+        ) -> Order {
+            order.compare(model.whole_stack.digest_key(a.1), model.whole_stack.digest_key(b.1))
         },
     )
     out
 }
 
+fn sidecar_workload(name: String) -> Option[String] {
+    let rest = string.strip_prefix(name, "whole_stack_")?
+    let id = string.strip_suffix(rest, ".json")?
+    Some(string.from(id))
+}
+
 fn compile_reports(d: Dir) -> List[model.compile_speed.CompileReport] waits {
-    let raw = optional_board_text(
-        d,
-        ["compile_stats.report_json", "compile_speed.json", "report-phases.json"],
-    )
-    if raw == "" {
-        return []
+    let mut entries: List[std.dir.Entry] = []
+    let _ = std.dir.list(d, mut entries, None)
+    let mut names: List[String] = []
+    for entry in entries {
+        if entry.name == "compile_stats.report_json"
+            || string.starts_with(entry.name, "report-phases")
+                && string.ends_with(entry.name, ".json") {
+            list.push(mut names, clone(entry.name))
+        }
     }
-    match model.compile_speed.parse_report(raw) {
-        Ok(report) => [report],
-        Error(_) => [],
+    list.sort(mut names, order.compare)
+    let mut out: List[model.compile_speed.CompileReport] = []
+    for name in names {
+        if let Ok(raw) = need_text(d, name, EVIDENCE_OUTPUT_MAX) {
+            if let Ok(take report) = model.compile_speed.parse_report(raw) {
+                list.push(mut out, take report)
+            }
+        }
     }
+    take out
 }
 
 fn receipt_digest_matches(rows: List[MineReceipt], workload: String) -> bool {
@@ -715,8 +735,11 @@ fn runtime_board(env: Env, d: Dir, rows: List[MineReceipt]) -> (String, String) 
     let sidecars = sidecar_rows(d)
     let baselines = baseline_ratios(env)
     let mut sites: List[model.whole_stack.RuntimeSite] = list.new()
-    for sidecar in sidecars {
+    for (workload, sidecar) in sidecars {
         for baseline in baselines {
+            if let Some(id) = workload && id != baseline.workload {
+                continue
+            }
             let (share, samples) = runtime_site_share(rows, baseline.workload, sidecar.function)
             let mut joined = model.whole_stack.join_baseline_ratio(
                 clone(baseline),
@@ -1703,7 +1726,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     let mut s = job_prefix(j, f)
     string.push(
-        mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release --prof-markers --emit-evidence --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
+        mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release --prof-markers --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
     )
     string.push(
         mut s,
@@ -2522,6 +2545,31 @@ fn static_image(raw: Bytes) -> Result[model.mine.StructuralSummary, String] {
     Ok(runners.census.summary(image))
 }
 
+/// The files the boards read for workload `id`, by name, made from `response`, what its marked
+/// build printed, and why any is missing.
+pub fn sidecars(id: String, response: String) -> (List[(String, String)], List[String]) {
+    let mut files: List[(String, String)] = []
+    let mut failed: List[String] = []
+    match model.whole_stack.parse(response) {
+        Ok(
+            rows,
+        ) => list.push(mut files, ("whole_stack_\(id).json", model.whole_stack.document(rows))),
+        Error(e) => list.push(mut failed, "whole-stack rows: \(model.whole_stack.error_text(e))"),
+    }
+    match model.compile_speed.parse_report(response) {
+        Ok(take parsed) => {
+            let mut report = take parsed
+            report.project = clone(id)
+            list.push(
+                mut files,
+                ("report-phases_\(id).json", model.compile_speed.report_json(report)),
+            )
+        },
+        Error(e) => list.push(mut failed, "compile phases: \(model.compile_speed.error_text(e))"),
+    }
+    (files, failed)
+}
+
 fn analyze_mine(
     env: Env,
     d: Dir,
@@ -2586,10 +2634,20 @@ fn analyze_mine(
     let debug = image_bytes(env, j, "debug")?
     let costs = image_bytes(env, j, "costs.json")?
     let top = image_bytes(env, j, "top.json")?
-    if let Ok(sidecar) = image_bytes(env, j, "evidence.json") {
-        if let Ok(text) = string.from_utf8(sidecar) {
-            let _ = put(d, "whole_stack_\(j.id).json", text)
-        }
+    match image_bytes(env, j, "evidence.json") {
+        Ok(data) => {
+            let response = string.from_utf8(data) ?=> |_| "the build report is not UTF-8"
+            let (files, failed) = sidecars(j.id, response)
+            for (name, text) in files {
+                if let Error(e) = put(d, name, text) {
+                    list.push(mut r.diagnostics, fail_text(e))
+                }
+            }
+            for why in failed {
+                list.push(mut r.diagnostics, clone(why))
+            }
+        },
+        Error(e) => list.push(mut r.diagnostics, "build report: \(e)"),
     }
     let equal = runners.mine_census.marker_images_equal(plain, marked)?
     if !equal {

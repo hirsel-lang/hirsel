@@ -109,13 +109,24 @@ fn fn_label(m: source.syntax.Module, c: check.Checked, f: u64) -> String {
     ir.cat2("fn#", ir.int_text(f))
 }
 
-fn digest_prefix(d: Digest) -> String {
+fn put_hex_word(mut out: String, w: u32) {
     let digits = "0123456789abcdef"
-    let w = d[0]
-    let mut out = ""
     for shift in [28u32, 24u32, 20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
         let nib: u64 = int.widen((w >> shift) & 15u32)
         ir.put_text(mut out, ir.slice_text(digits, nib, nib + 1))
+    }
+}
+
+fn digest_prefix(d: Digest) -> String {
+    let mut out = ""
+    put_hex_word(mut out, d[0])
+    out
+}
+
+fn digest_text(d: Digest) -> String {
+    let mut out = ""
+    for w in d {
+        put_hex_word(mut out, w)
     }
     out
 }
@@ -345,6 +356,287 @@ pub fn whole_stack_v1_json(rows: List[WholeStackRow]) -> String {
 /// so changing presentation order cannot silently alter a body's identity.
 pub fn whole_stack_v1_digest(row: WholeStackRow) -> Digest {
     check.digest_bytes(string.as_bytes(whole_stack_row_json(row)))
+}
+
+/// What every whole-stack row of one build has in common.
+pub type WholeStackBuild {
+    compiler_revision: String,
+    target_cpu: String,
+    runtime_abi_revision: String
+}
+
+// The name a profile gives the function, where the definition has a source name.
+fn whole_stack_name(m: source.syntax.Module, id: u64, d: Definition) -> String {
+    if let Named(..) = d {
+        if id < list.len(m.functions) && !list.is_empty(m.packages) {
+            return check.def_path(m, id)
+        }
+    }
+    definition_label(d)
+}
+
+fn whole_stack_import(name: String, providers: List[(String, u64)]) -> WholeStackImportClass {
+    for metered in ["task_tick", "task_work_steps", "task_stack_check"] {
+        if name == metered {
+            return Metered
+        }
+    }
+    for (provider, _) in providers {
+        if name == ir.cat2("task_", provider) {
+            return Provider
+        }
+    }
+    if string.starts_with(name, "live_") {
+        return Provider
+    }
+    if string.starts_with(name, "task_") {
+        return Task
+    }
+    Pure
+}
+
+fn whole_stack_imports(b: ir.Body, providers: List[(String, u64)]) -> List[WholeStackImportClass] {
+    let mut pure = false
+    let mut metered = false
+    let mut task = false
+    let mut provider = false
+    for row in b.calls {
+        let class = match row.callee {
+            ir.Runtime(
+                r,
+            ) => whole_stack_import(
+                ir.slice_text(b.spelling, int.widen(r.start), ir.end(r)),
+                providers,
+            ),
+            ir.Import(..) => Provider,
+            ir.TaskEntry(..) => Task,
+            ir.Direct(..) | ir.Indirect(..) | ir.Closure(..) => continue,
+        }
+        match class {
+            Pure => {
+                pure = true
+            },
+            Metered => {
+                metered = true
+            },
+            Task => {
+                task = true
+            },
+            Provider => {
+                provider = true
+            },
+        }
+    }
+    let mut out: List[WholeStackImportClass] = ir.empty_list()
+    for (seen, class) in [(pure, Pure), (metered, Metered), (task, Task), (provider, Provider)] {
+        if seen {
+            ir.push(mut out, class)
+        }
+    }
+    take out
+}
+
+// The operations of `b`, and how many of its ticks take a step rather than check the stack.
+fn whole_stack_counts(b: ir.Body) -> (WholeStackIrCounts, u64) {
+    let mut n = WholeStackIrCounts(
+        calls: 0,
+        drops: 0,
+        ticks: 0,
+        places: 0,
+        reads: 0,
+        stores: 0,
+        branches: 0,
+    )
+    let mut steps = 0u64
+    for inst in b.insts {
+        match inst {
+            ir.Call(..) => {
+                n.calls += 1
+            },
+            ir.Drop(..) => {
+                n.drops += 1
+            },
+            ir.Tick(stack: stack, ..) => {
+                n.ticks += 1
+                if stack == None {
+                    steps += 1
+                }
+            },
+            ir.Place(..) => {
+                n.places += 1
+            },
+            ir.Read(..) => {
+                n.reads += 1
+            },
+            ir.Store(..) => {
+                n.stores += 1
+            },
+            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Locate(..) => {}
+        }
+    }
+    for block in b.blocks {
+        match block.term {
+            ir.Branch(..) | ir.Switch(..) => {
+                n.branches += 1
+            },
+            ir.Jump(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {}
+        }
+    }
+    (n, steps)
+}
+
+fn whole_stack_homes(
+    b: ir.Body,
+    arm: bool,
+    mut notes: List[lower.DecisionNote],
+) -> Result[WholeStackHomes, String] {
+    let homes = if arm {
+        let Ok((_, native)) = direct_aarch64.selection_noted(b, mut notes) else {
+            return Error("whole-stack rows: missing allocation")
+        }
+        direct_aarch64.native_homes(native)
+    } else {
+        let Ok((_, take homes, _)) = direct.native_selection_noted(b, mut notes) else {
+            return Error("whole-stack rows: missing allocation")
+        }
+        take homes
+    }
+    let loads = view homes.loads
+    Ok(WholeStackHomes(
+        saves: list.len(homes.saves),
+        loads: list.len(loads.insts)
+            + list.len(loads.terms)
+            + list.len(loads.edges)
+            + list.len(loads.stubs),
+        unhoused: list.len(homes.unhoused),
+    ))
+}
+
+fn whole_stack_remarks(notes: List[lower.DecisionNote]) -> List[String] {
+    let mut out: List[String] = ir.empty_list()
+    for note in notes {
+        if note.outcome != "missed" {
+            continue
+        }
+        let text = ir.cat3(note.kind, ": ", note.reason)
+        let mut seen = false
+        for prior in out {
+            if prior == text {
+                seen = true
+            }
+        }
+        if !seen {
+            ir.push(mut out, take text)
+        }
+    }
+    take out
+}
+
+// The capabilities among the parameters.
+fn whole_stack_grants(m: source.syntax.Module, c: check.Checked, id: u64) -> List[String] {
+    let mut out: List[String] = ir.empty_list()
+    if id >= list.len(c.signatures) {
+        return take out
+    }
+    for ty in c.signatures[id].params {
+        if !types.is_grant(ty) && check.grants_empty(check.program_capability(ty)) {
+            continue
+        }
+        let text = types.type_text(m, c.tys, ty)
+        let mut seen = false
+        for prior in out {
+            if prior == text {
+                seen = true
+            }
+        }
+        if !seen {
+            ir.push(mut out, take text)
+        }
+    }
+    take out
+}
+
+/// A row for each function of the checked link, in function then body digest order. It selects
+/// each body's code again, so only a build that asks for the rows should call it. `s` must have
+/// kept its bodies.
+pub fn whole_stack_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: Session,
+    build: WholeStackBuild,
+) -> Result[List[WholeStackRow], String] {
+    if !s.retain_ir {
+        return Error("whole-stack rows need a session that keeps its bodies")
+    }
+    let Some(link) = checked_link(s) else {
+        return Error("whole-stack rows need a checked link")
+    }
+    let providers = direct.provider_ops()
+    let declared = list.len(m.functions)
+    let mut out: List[WholeStackRow] = ir.empty_list()
+    for slot in 0u64 .. list.len(s.inputs.rows) {
+        if slot + 1 >= list.len(link.members) {
+            return Error("whole-stack rows: a compiled member is missing from the link")
+        }
+        let item = view link.members[slot + 1]
+        let member.Function(number) = item.header.origin else {
+            continue
+        }
+        let Some(cs) = member.code_section(item) else {
+            continue
+        }
+        let id: u64 = int.widen(number)
+        let row = view s.inputs.rows[slot]
+        let b = input_body(row)
+        if list.is_empty(b.blocks) {
+            return Error("whole-stack rows: a body was not kept")
+        }
+        let (counts, steps) = whole_stack_counts(b)
+        let (take compiled, _) = evidence.compiled_body(b)?
+        let mut notes: List[lower.DecisionNote] = ir.empty_list()
+        let homes = whole_stack_homes(compiled, member.is_arm64(item.header.target), mut notes)?
+        let sec = item.sections[cs]
+        let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+        ir.push(
+            mut out,
+            WholeStackRow(
+                compiler_revision: ir.dup(build.compiler_revision),
+                target_cpu: ir.dup(build.target_cpu),
+                runtime_abi_revision: ir.dup(build.runtime_abi_revision),
+                body_digest: digest_text(check.digest_bytes(code)),
+                function: whole_stack_name(m, id, input_definition(row)),
+                grants: whole_stack_grants(m, c, id),
+                noalloc: id < declared && m.functions[id].noalloc,
+                waits: if id < declared && m.functions[id].waits {
+                    1
+                } else {
+                    0
+                },
+                body_steps: steps,
+                free_call: id < list.len(c.signatures) && check.free_call(m, c, id),
+                small_task_leaf: id < declared && check.unchecked_leaf(m, c, id),
+                ir_counts: counts,
+                frame_bytes: item.exec.frame,
+                homes: homes,
+                runtime_import_classes: whole_stack_imports(b, providers),
+                code_bytes: sec.len,
+                remarks: whole_stack_remarks(notes),
+                worker_work_ns: None,
+                queue_ns: None,
+            ),
+        )
+    }
+    list.sort_stable(
+        mut out,
+        fn(a: WholeStackRow, b: WholeStackRow) -> Order {
+            if a.function != b.function {
+                order.compare(a.function, b.function)
+            } else {
+                order.compare(a.body_digest, b.body_digest)
+            }
+        },
+    )
+    Ok(take out)
 }
 
 type LoweringKey: key + codec = FnKey(Digest) | HelperKey(action: u8, ty: Digest)
