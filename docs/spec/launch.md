@@ -212,8 +212,8 @@ give the entry parameter the same authority as `host.read_only`.
   A replay, a describe launch and a launch whose directories are rebound (the dry
   run and the prepare launch) create nothing. For `check --against`, the
   `release-snapshot` and `snapshot-dry-run` operations use a private Store
-  copy. They leave read-only asset directories closed even when a matching
-  child exists. The Store never stands in for an asset directory. On an
+  copy. They, a describe launch and a preview launch leave read-only asset directories
+  closed even when a matching child exists. The Store never stands in for an asset directory. On an
   ordinary launch a missing read-only path refuses with status 103.
 - **Recording.** The directory is the `Dir` grant's root, as a path grant's is; a
   recording holds the grant, not where it was resolved.

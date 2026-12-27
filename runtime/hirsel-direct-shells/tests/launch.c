@@ -242,6 +242,18 @@ static void cwd_grants(void) {
     assert(!chdir("..") && !rmdir("launch-store"));
 }
 
+// Describe binds no grant, so it starts where the Place has no asset directory.
+static void described_without_assets(void) {
+    const char *args[] = {"--hirsel-n-place=16777216", "--hirsel-describe", NULL};
+    Word dirs[] = {(Word)"/granted", 8, (Word)"\0ro:absent", 10};
+    params[0] = 0;
+    params[1] = 1;
+    granted = 1;
+    writes = 0;
+    launch(Describe, 2, args, dirs, 2);
+    granted = 0;
+}
+
 static void preview(enum Case scenario, const char *limit) {
     int fds[2], saved = dup(0);
     assert(saved >= 0 && !pipe(fds) && dup2(fds[0], 0) == 0);
@@ -278,6 +290,7 @@ int main(int argc, char **argv) {
         "--hirsel-install-child=42", "--hirsel-describe");
     RUN(Prepare, 0, "--hirsel-prepare", "/granted", ID, DIGEST, "ff00");
     unserved();
+    described_without_assets();
     RUN(Verify, 0, "--hirsel-store-verify", "/granted");
     RUN(Refuse, 0, "--hirsel-store-verify", "/other");
     cwd_grants();
