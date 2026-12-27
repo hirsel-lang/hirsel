@@ -161,7 +161,7 @@ fn wide_access(ops: List[machine.Op], j: u64) -> Option[(machine.Op, u64)] {
     } else {
         return Some((ops[j], j + 1))
     }
-    let k = past_meta(ops, j + 1)
+    let k = past_reloads(ops, j + 1)
     if k >= list.len(ops) {
         return None
     }
@@ -266,7 +266,7 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
             }
             let at = At(block: b, op: j)
             if let machine.Branch(cond: c, to: t) = ops[j] {
-                let k = past_meta(ops, j + 1)
+                let k = past_silent(ops, j + 1)
                 let last = k >= list.len(ops)
                 let other = if last {
                     b + 1
@@ -304,6 +304,11 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
                 vectors += 1
             } else if !wide_scalar(o) {
                 return None
+            }
+            for k in j + 1 .. after {
+                if let machine.MovePack(..) = ops[k] {
+                    list.push(mut w.events, (at, WideRun(ops[k])))
+                }
             }
             list.push(mut w.events, (at, WideRun(o)))
             if list.len(w.events) > WIDE_OPS {
@@ -567,6 +572,22 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
     }
     if half != None {
         return None
+    }
+    // A kept half waits for its other half: only a memory access or a way out can see its slot.
+    for i in 0u64 .. list.len(w.sinks) {
+        let (e, sink) = w.sinks[i]
+        if let WideKeep(..) = sink {
+            let mut last = e
+            while last + 1 < list.len(w.events) {
+                if let WideLeave(..)
+                    | WideRun(machine.LoadAt(..))
+                    | WideRun(machine.StoreAt(..)) = w.events[last + 1].1 {
+                    break
+                }
+                last += 1
+            }
+            w.sinks[i] = (last, sink)
+        }
     }
     for r in 0u8 .. 16 {
         if written & reg_bit(r) != 0 {
@@ -901,8 +922,7 @@ fn wide_scratch(w: WideLoop, canonical: bool) -> u64 {
     let mut steps: List[YmmStep] = []
     for step in view w.steps {
         if let WidePack(op, n) = step.op {
-            let nan = op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64
-            if nan && canonical {
+            if wide_nan(op) && canonical {
                 continue
             }
             list.push(
@@ -970,6 +990,18 @@ fn wide_color(mut w: WideLoop) -> bool {
             ir.map_insert(mut goal, next, head)
         }
     }
+    // A pair tested in place shares its input's register, which the turn may already name.
+    for k in 0u64 .. n {
+        let WideMake(i) = items[n - 1 - k] else {
+            continue
+        }
+        let l = w.steps[i].left
+        if l != NO_YMM && last[l] == n - 1 - k && wide_mends(w, i) && !map.contains(goal, l) {
+            if let Some(head) = ir.map_get(goal, i) {
+                ir.map_insert(mut goal, l, head)
+            }
+        }
+    }
     for i in 0u64 .. list.len(w.steps) {
         let WideHead(x, z) = w.steps[i].op else {
             continue
@@ -1014,6 +1046,8 @@ fn wide_color(mut w: WideLoop) -> bool {
             ))
             if let Some(head) = ir.map_get(goal, i) && free & reg_bit(w.steps[head].reg) != 0 {
                 r = w.steps[head].reg
+            } else if wide_mends(w, i) && free & reg_bit(w.steps[w.steps[i].left].reg) != 0 {
+                r = w.steps[w.steps[i].left].reg
             }
             w.steps[i].reg = r
             free = free & ~reg_bit(r)
@@ -1152,7 +1186,37 @@ fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
     Ok(true)
 }
 
-fn wide_make(mut a: Asm, at: At, w: WideLoop, i: u64) -> Result[(), EncodeFault] {
+// A test for NaN lanes in the loop, and the pair its cold path clears.
+type WideMend {
+    field: u64,
+    pair: u8,
+    held: u8,
+}
+
+fn wide_nan(op: machine.PackOp) -> bool {
+    op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64
+}
+
+// Whether the pair may be tested by a branch: the plan names a register there only where
+// nothing reads the flags. A blend in the loop would add its delay to every carried sum.
+fn wide_mends(w: WideLoop, i: u64) -> bool {
+    if let WidePack(op, _) = w.steps[i].op && wide_nan(op) {
+        if let WideRun(o) = w.events[w.steps[i].at].1 {
+            if let machine.Pack(op: named, count: Some(_), ..) = o {
+                return named == op
+            }
+        }
+    }
+    false
+}
+
+fn wide_make(
+    mut a: Asm,
+    at: At,
+    w: WideLoop,
+    i: u64,
+    mut mends: List[WideMend],
+) -> Result[(), EncodeFault] {
     let step = w.steps[i]
     let d = step.reg
     let l = if step.left == NO_YMM {
@@ -1202,6 +1266,17 @@ fn wide_make(mut a: Asm, at: At, w: WideLoop, i: u64) -> Result[(), EncodeFault]
                 5
             } else {
                 4
+            }
+            if wide_mends(w, i) {
+                if d != l {
+                    vex_rr(mut a, 4, 1, false, 0x28, d, 0, l, None)?
+                }
+                vex_rr(mut a, pp, 1, false, 0xC2, 1, d, d, Some(3))?
+                // vtestps or vtestpd
+                vex_rr(mut a, 5, 2, false, 0x0A + pp, 1, 0, 1, None)?
+                insn(mut a, b"\x0f\x85")?
+                list.push(mut mends, WideMend(field: list.len(a.bytes), pair: d, held: held))
+                return le32(mut a, 0)
             }
             vex_rr(mut a, pp, 1, false, 0xC2, 1, l, l, Some(3))?
             vex_rr(mut a, 5, 3, false, 0x4A, d, l, held, Some(1 << 4))
@@ -1307,6 +1382,7 @@ fn wide_body(
     let opened = list.len(a.insns)
     let items = wide_items(w)
     let mut after: List[(u64, u64, u64)] = []
+    let mut mends: List[WideMend] = []
     let mut end: Option[(u64, u64)] = None
     for step in 0u64 .. n {
         let e = (turn + step) % n
@@ -1319,24 +1395,14 @@ fn wide_body(
         for item in view items {
             match item {
                 WideMake(i) => if w.steps[i].at == e {
-                    wide_make(mut a, at, w, i)?
+                    wide_make(mut a, at, w, i, mut mends)?
                 },
                 WideDrain(i) => if w.sinks[i].0 == e {
                     let (step, side) = w.drains[i]
                     let r = w.steps[step].reg
                     match w.sinks[i].1 {
                         WideStore(x, _, _) => ymm_memory(mut a, 1, 0x7F, r, 0x7E, x)?,
-                        WideKeep(t, _) => {
-                            let Some(x) = pack_slot(t) else {
-                                return Ok(None)
-                            }
-                            if side == 0 {
-                                ymm_memory(mut a, 1, 0x7F, r, 0x7A, x)?
-                            } else {
-                                ymm_memory(mut a, 3, 0x39, r, 0x7D, x)?
-                                byte(mut a, 1)?
-                            }
-                        }
+                        WideKeep(t, _) => keep_half(mut a, at, t, r, side)?,
                     }
                 },
                 WideGo(_) => {}
@@ -1383,6 +1449,11 @@ fn wide_body(
         if list.len(a.insns) - from > most {
             most = list.len(a.insns) - from
         }
+    }
+    for m in mends {
+        patch_stub(mut a, home, m.field, row)?
+        vex_rr(mut a, 5, 3, false, 0x4A, m.pair, m.pair, m.held, Some(1 << 4))?
+        jump_back(mut a, m.field + 4)?
     }
     Ok(Some(WideCost(once: opened - first + most, round: closed - opened)))
 }
@@ -1482,9 +1553,9 @@ fn wide_plan(
     let Some(cost) = wide_body(mut trial, p, w, 0, None)? else {
         return Ok(None)
     }
-    // Five more run once: two tests, their branches and the exit's jump. Two rounds must
+    // Five more run once: two tests, their branches and the exit's jump. Four rounds must
     // repay them, since the loop's count is unknown here.
-    if cost.round + (cost.once + 5 + YMM_CLEAR) / 2 > list.len(halves.insns) {
+    if cost.round + (cost.once + 5 + YMM_CLEAR) / 4 > list.len(halves.insns) {
         return Ok(None)
     }
     Ok(Some(take w))

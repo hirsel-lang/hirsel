@@ -1360,6 +1360,27 @@ fn emit_lane_pick(mut a: Asm, t: LanePick) -> Result[(), EncodeFault] {
     vector_pair(mut a, t.wide, opcode, t.dst, second, None)
 }
 
+// The first op from `k` on that encodes to anything.
+fn past_silent(ops: List[machine.Op], k: u64) -> u64 {
+    let mut i = k
+    while i < list.len(ops) && silent(ops[i]) {
+        i += 1
+    }
+    i
+}
+
+// The access an address belongs to: a vector may be reloaded for it after the address is made.
+fn past_reloads(ops: List[machine.Op], k: u64) -> u64 {
+    let mut j = past_silent(ops, k)
+    while j < list.len(ops) {
+        let machine.MovePack(dst: machine.Reg(_), ..) = ops[j] else {
+            break
+        }
+        j = past_silent(ops, j + 1)
+    }
+    j
+}
+
 // Pair checked XMM versions between memory writes. A read cannot be delayed
 // across a store, even if its first use comes in a later group.
 type HalfValue =
@@ -1374,6 +1395,9 @@ type HalfValue =
 type YmmOp =
     JoinHalves(u8, u8)
     | JoinSlots(u64, u64)
+    // A register beside a frame slot, with the register's half low or high.
+    | JoinLow(u8, u64)
+    | JoinHigh(u64, u8)
     | KeepWord(u8, machine.Sum)
     | LoadPair(machine.Sum)
     | SplatPair(machine.PackOp, u8)
@@ -1398,7 +1422,7 @@ type YmmPlan {
     pinned: u64,
     groups: List[u64],
     shuffle: bool,
-    exits: List[(u8, u64, u8)],
+    exits: List[(machine.Loc, u64, u8)],
 }
 
 type YmmRun {
@@ -1494,7 +1518,7 @@ fn ymm_access(ops: List[machine.Op], j: u64, words: bool) -> Option[(machine.Op,
             | machine.Expect(..)
             | machine.Define(..) => return None,
     }
-    let k = past_meta(ops, j + 1)
+    let k = past_reloads(ops, j + 1)
     if k >= list.len(ops) {
         return None
     }
@@ -1670,6 +1694,14 @@ fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
             ymm_step(mut y, JoinHalves(l, h), NO_YMM, NO_YMM)
         }
         (SlotHalf(l), SlotHalf(h)) => ymm_step(mut y, JoinSlots(l, h), NO_YMM, NO_YMM),
+        (IncomingHalf(l), SlotHalf(h)) => {
+            y.pinned = y.pinned | reg_bit(l)
+            ymm_step(mut y, JoinLow(l, h), NO_YMM, NO_YMM)
+        }
+        (SlotHalf(l), IncomingHalf(h)) => {
+            y.pinned = y.pinned | reg_bit(h)
+            ymm_step(mut y, JoinHigh(l, h), NO_YMM, NO_YMM)
+        }
         (SplatHalf(op, x), SplatHalf(other, z)) if op == other && x == z => {
             if x >= 16 {
                 y.pinned = y.pinned | reg_bit(x - 16)
@@ -1819,6 +1851,8 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
             }
             x86_64.JoinHalves(..)
                 | x86_64.JoinSlots(..)
+                | x86_64.JoinLow(..)
+                | x86_64.JoinHigh(..)
                 | x86_64.KeepWord(..)
                 | x86_64.LoadPair(..)
                 | x86_64.SplatPair(..)
@@ -1935,6 +1969,19 @@ fn ymm_scratch(steps: List[YmmStep]) -> u64 {
     scratch
 }
 
+// The incoming registers a step reads.
+fn incoming_reads(op: YmmOp) -> u64 {
+    if let JoinHalves(l, h) = op {
+        reg_bit(l) | reg_bit(h)
+    } else if let JoinLow(x, _) | JoinHigh(_, x) = op {
+        reg_bit(x)
+    } else if let SplatPair(_, x) = op && x >= 16 {
+        reg_bit(x - 16)
+    } else {
+        0
+    }
+}
+
 fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
     let scratch = ymm_scratch(y.steps)
     let busy = (live >> 16) | y.pinned
@@ -1942,6 +1989,17 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
         return false
     }
     let mut free = 0xFFFFu64 & ~(busy | scratch)
+    // An incoming register the region outlives holds a pair after its last read.
+    let mut spent: List[u64] = []
+    let mut later = live >> 16
+    let mut s = list.len(y.steps)
+    ir.fill(mut spent, s, 0)
+    while s != 0 {
+        s -= 1
+        let reads = incoming_reads(y.steps[s].op)
+        spent[s] = reads & ~later
+        later = later | reads
+    }
     let mut cache: Inline[u64, 16] = [NO_YMM; 16]
     let mut next: List[u64] = []
     let mut pending: Map[i32, u64] = map.new()
@@ -1971,6 +2029,7 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
         if let KeepWord(..) = y.steps[i].op {
             continue
         }
+        free = free | spent[i]
         let l = y.steps[i].left
         let r = y.steps[i].right
         if l != NO_YMM && y.steps[l].last == i {
@@ -2070,6 +2129,27 @@ fn pack_slot(s: u64) -> Option[machine.Sum] {
     ))
 }
 
+// Pair register `x`, low, with slot `s`, high.
+// One half of a pair stored in its frame slot.
+fn keep_half(mut a: Asm, at: At, s: u64, y: u8, half: u8) -> Result[(), EncodeFault] {
+    let Some(x) = pack_slot(s) else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    if half == 0 {
+        return ymm_memory(mut a, 1, 0x7F, y, 0x7A, x)
+    }
+    ymm_memory(mut a, 3, 0x39, y, 0x7D, x)?
+    byte(mut a, 1)
+}
+
+fn ymm_beside(mut a: Asm, at: At, d: u8, x: u8, s: u64) -> Result[(), EncodeFault] {
+    let Some(z) = pack_slot(s) else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    ymm_memory(mut a, 3, 0x38, d, 5 | ((~x & 15) << 3), z)?
+    byte(mut a, 1)
+}
+
 fn ymm_slots(mut a: Asm, at: At, d: u8, lo: u64, hi: u64) -> Result[(), EncodeFault] {
     let (Some(x), Some(z)) = (pack_slot(lo), pack_slot(hi)) else {
         return Error(Shape(block: at.block, op: at.op))
@@ -2124,6 +2204,11 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
             KeepWord(r, x) => load_at_op(mut a, r, x, 8, false)?,
             JoinHalves(x, z) => vex_rr(mut a, 5, 3, false, 0x38, d, x, z, Some(1))?,
             JoinSlots(lo, hi) => ymm_slots(mut a, at, d, lo, hi)?,
+            JoinLow(x, s) => ymm_beside(mut a, at, d, x, s)?,
+            JoinHigh(s, x) => {
+                ymm_beside(mut a, at, d, x, s)?
+                vex_rr(mut a, 5, 3, true, 0x00, d, 0, d, Some(0x4E))?
+            }
             SplatPair(op, x) => pack_insns_v3(mut a, at, op, None, d + 16, x, x, 4)?,
             LoadPair(x) => ymm_memory(mut a, 1, 0x6F, d, 0x7E, x)?,
             StorePair(x) => ymm_memory(mut a, 1, 0x7F, l, 0x7E, x)?,
@@ -2164,8 +2249,15 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
     if table {
         insn(mut a, b"\x58")?
     }
-    for (dst, value, half) in view y.exits {
-        vex_rr(mut a, 5, 3, false, 0x39, y.steps[value].reg, 0, dst, Some(half))?
+    for (to, value, half) in view y.exits {
+        if let machine.Slot(s) = to {
+            keep_half(mut a, at, s, y.steps[value].reg, half)?
+        }
+    }
+    for (to, value, half) in view y.exits {
+        if let machine.Reg(r) = to {
+            vex_rr(mut a, 5, 3, false, 0x39, y.steps[value].reg, 0, r - 16, Some(half))?
+        }
     }
     insn(mut a, b"\xc5\xf8\x77")
 }
@@ -2199,6 +2291,8 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                 (
                     x86_64.JoinHalves(..)
                         | x86_64.JoinSlots(..)
+                        | x86_64.JoinLow(..)
+                        | x86_64.JoinHigh(..)
                         | x86_64.KeepWord(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
@@ -2208,6 +2302,8 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.DotBytes,
                     x86_64.JoinHalves(..)
                         | x86_64.JoinSlots(..)
+                        | x86_64.JoinLow(..)
+                        | x86_64.JoinHigh(..)
                         | x86_64.KeepWord(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
@@ -2285,6 +2381,8 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                 }
                 x86_64.JoinHalves(..)
                     | x86_64.JoinSlots(..)
+                    | x86_64.JoinLow(..)
+                    | x86_64.JoinHigh(..)
                     | x86_64.KeepWord(..)
                     | x86_64.SplatPair(..)
                     | x86_64.DotBytes => return Error(Shape(block: at.block, op: at.op)),
@@ -2389,12 +2487,59 @@ fn ymm_code(
     )))
 }
 
+// The first pair holding a half, and which side of it that half is.
+fn find_half(y: YmmPlan, value: u64) -> Option[(u64, u8)] {
+    let mut found: Option[(u64, u8)] = None
+    for ((lo, hi), step) in view y.pairs {
+        if lo != value && hi != value {
+            continue
+        }
+        if let Some((first, _)) = found && first < step {
+            continue
+        }
+        found = Some((
+            step,
+            if lo == value {
+                0u8
+            } else {
+                1u8
+            },
+        ))
+    }
+    found
+}
+
+// Pairs a wanted half with the later one that adds the fewest steps, in either order.
+fn pair_wanted(mut y: YmmPlan, wants: List[(machine.Loc, u64)], i: u64) -> Option[()] {
+    let (_, value) = wants[i]
+    let mut best: Option[YmmPlan] = None
+    let mut least = NO_YMM
+    for j in i + 1 .. list.len(wants) {
+        let (_, other) = wants[j]
+        for flip in [false, true] {
+            let (lo, hi) = if flip {
+                (other, value)
+            } else {
+                (value, other)
+            }
+            let mut t = ir.dup(y)
+            if pair_halves(mut t, lo, hi, 0) != None && list.len(t.steps) < least {
+                least = list.len(t.steps)
+                best = Some(take t)
+            }
+        }
+    }
+    y = best?
+    Some(())
+}
+
 fn finish_group(
     mut y: YmmPlan,
     mut regs: Inline[u64, 32],
     stores: List[(machine.Sum, u64)],
     more: bool,
     live: u64,
+    kept: List[(u64, u64)],
 ) -> Option[()] {
     if list.is_empty(stores) || list.len(stores) % 2 != 0 {
         return None
@@ -2409,35 +2554,22 @@ fn finish_group(
         let value = pair_halves(mut y, l, h, 0)?
         ir.push(mut outputs, (x, value))
     }
-    let mut needed = live & ~0xFFFFu64
-    while needed != 0 {
-        let r: u8 = ir.narrow(int.trailing_zeros(needed))
-        needed = needed & (needed - 1)
-        let value = regs[int.widen(r)]
-        let mut first = NO_YMM
-        let mut half = 0u8
-        for ((lo, hi), step) in view y.pairs {
-            if (lo == value || hi == value) && step < first {
-                first = step
-                half = if lo == value {
-                    0u8
-                } else {
-                    1u8
-                }
-            }
+    let mut wants: List[(machine.Loc, u64)] = []
+    for r in 16u8 .. 32 {
+        if live & reg_bit(r) != 0 {
+            ir.push(mut wants, (machine.Reg(r), regs[int.widen(r)]))
         }
-        if first != NO_YMM {
-            ir.push(mut y.exits, (r - 16, first, half))
-        } else {
-            if needed == 0 {
-                return None
-            }
-            let h: u8 = ir.narrow(int.trailing_zeros(needed))
-            let pair = pair_halves(mut y, value, regs[int.widen(h)], 0)?
-            ir.push(mut y.exits, (r - 16, pair, 0))
-            ir.push(mut y.exits, (h - 16, pair, 1))
-            needed = needed & (needed - 1)
+    }
+    for (s, value) in view kept {
+        ir.push(mut wants, (machine.Slot(s), value))
+    }
+    for i in 0u64 .. list.len(wants) {
+        let (to, value) = wants[i]
+        if find_half(y, value) == None {
+            pair_wanted(mut y, wants, i)?
         }
+        let (step, half) = find_half(y, value)?
+        ir.push(mut y.exits, (to, step, half))
     }
     // A scalar input can remain live independently of its packed copy.
     // Restore it after reading all input vectors and before writing outputs.
@@ -2532,7 +2664,10 @@ fn slot_unwritten(raw: List[machine.Op], s: u64) -> bool {
     }
     let start: i64 = int.widen(z.offset)
     for o in view raw {
-        if let machine.MovePack(dst: machine.Slot(t), ..) = o && pack_slots_overlap(s, t) {
+        if let machine.MovePack(
+            dst: machine.Slot(t),
+            ..,
+        ) = o && s != t && pack_slots_overlap(s, t) {
             return false
         }
         if let machine.StoreAt(at: x, width: w, ..) = o && x.base == machine.RBP {
@@ -2545,7 +2680,13 @@ fn slot_unwritten(raw: List[machine.Op], s: u64) -> bool {
     true
 }
 
-fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) -> Option[YmmPlan] {
+fn ymm_schedule(
+    raw: List[machine.Op],
+    live: u64,
+    keeps: List[u64],
+    shuffle: bool,
+    words: bool,
+) -> Option[YmmPlan] {
     let mut y = YmmPlan(
         halves: [],
         pairs: map.new(),
@@ -2792,7 +2933,7 @@ fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) ->
         match o {
             machine.LoadAt(dst: d, at: x, ..) => {
                 if !list.is_empty(stores) {
-                    finish_group(mut y, mut regs, stores, true, 0)?
+                    finish_group(mut y, mut regs, stores, true, 0, [])?
                     list.clear(mut stores)
                 }
                 regs[int.widen(d)] = list.len(y.halves)
@@ -2914,7 +3055,14 @@ fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) ->
                 | machine.Define(..) => return None,
         }
     }
-    finish_group(mut y, mut regs, stores, false, written & live)?
+    // A slot read before the region first writes it may hold a value from the last round.
+    let mut kept: List[(u64, u64)] = []
+    for (off, value) in view spills {
+        if list.contains(keeps, off) || map.contains(incoming, off) {
+            ir.push(mut kept, (off, value))
+        }
+    }
+    finish_group(mut y, mut regs, stores, false, written & live, kept)?
     for (_, step, _) in view y.exits {
         y.steps[step].last = list.len(y.steps)
     }
@@ -3166,12 +3314,17 @@ fn scan_ymm(
                     }
                     frame = frame && frame_pair(x)
                 }
+                for k in j + 1 .. next {
+                    if let machine.MovePack(..) = ops[k] {
+                        ir.push(mut raw, ops[k])
+                    }
+                }
                 ir.push(mut raw, o)
                 j = next
                 continue
             }
             match ops[j] {
-                machine.Origin(..) | machine.Expect(..) | machine.Define(..) => {
+                machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
                     j += 1
                     continue
                 }
@@ -3351,7 +3504,6 @@ fn scan_ymm(
                     | machine.Ret
                     | machine.Trap
                     | machine.Origin(..)
-                    | machine.Term
                     | machine.Expect(..)
                     | machine.Define(..) => break,
             }
@@ -3368,16 +3520,20 @@ fn scan_ymm(
         if words && (spills || !local_ymm_words(p, i, first, j)) {
             continue
         }
+        // Slots written here and read elsewhere, which leave with their last value.
+        let mut keeps: List[u64] = []
         if spills {
             let facts = slot_facts(p)
             let mut local = true
             for o in view raw {
-                if let machine.MovePack(dst: machine.Slot(s), ..) = o {
-                    if !only_read_in(facts, ops, first, j, s)
-                        || !only_read_in(facts, ops, first, j, s - 8)
-                        || !isolated_pack_spill(p, s) {
+                if let machine.MovePack(dst: machine.Slot(s), ..) = o && !list.contains(keeps, s) {
+                    if !isolated_pack_spill(p, s) {
                         local = false
                         break
+                    }
+                    if !only_read_in(facts, ops, first, j, s)
+                        || !only_read_in(facts, ops, first, j, s - 8) {
+                        ir.push(mut keeps, s)
                     }
                 }
             }
@@ -3389,7 +3545,9 @@ fn scan_ymm(
             find_live_ins(p, mut ins, mut scratch)
         }
         let live = live_at(p, ins, mut tail, i, j)
-        if let Some(take y) = ymm_schedule(raw, live, frame && shuffle && stores > 2, words) {
+        if let Some(
+            take y,
+        ) = ymm_schedule(raw, live, keeps, frame && shuffle && stores > 2, words) {
             let at = At(block: i, op: first)
             if let Some(take run) = ymm_code(p, at, y, raw, v3, j, live)? {
                 ir.push(mut runs, take run)
