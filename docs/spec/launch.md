@@ -4674,11 +4674,25 @@ stops before NEW starts, NEW opens the same Store, and no live handover is used.
 Preview and Prepare helpers run under NEW's memory. A packed group whose release states a
 memory limit has one pool on the host, so its worker runs no other group and holds exactly
 that limit for all of the class's Places. A dedicated group holds its limit per instance.
-OLD leaves the worker idle, and it is ended when NEW asks for another limit. Before a packed
-start, the host reads the pool's limit and measured use and refuses the Place with
-`Refused(Memory(limit, use, asked))` when the measured use has no room for its request. A
-race can still let the kernel end a pool, in which case every Place in it ends and the cause
-names the limit and `app.memory`. The groups of a tenant that state no limit share
+OLD leaves the worker idle, and it is ended when NEW asks for another limit.
+
+**Room in a pool.** The launcher holds a packed start while its pool has no room for it. The first
+Place of an empty pool starts at once. For any other, the launcher asks host-run for the pool's
+limit and use, and the start goes ahead when `use + allowances + asked` is at most the limit.
+`asked` is the Place's memory allowance (`n_place`), and `allowances` is that of the pool's starts
+which have not reported `PlaceOpened`. `use` is what the kernel can't take back: `memory.current`
+without the file pages of `memory.stat`. Held starts go in the order they arrived. The launcher asks
+again when a Place of the pool opens or ends or another start arrives, never on a timer. A held start
+stays `Starting`: its callers wait until their own deadline, as for any start in the launcher's
+queue. The launcher writes one line that names the pool and `Memory(limit, use, asked)`.
+
+A Place that grows after its start can still take the pool past its limit. The kernel then ends the
+pool with every Place in it, and the cause names the limit and `app.memory`. After such an end with N
+Places the pool holds at most N - max(1, N/8), and at least one. Another such end lowers that again.
+It lasts until a start brings a release or limit that the pool has not ended with, or the launcher
+restarts. A host without cgroups, such as macOS, measures nothing and holds no start.
+
+The groups of a tenant that state no limit share
 the tenant's pool. Created Places run in the pool their class line selects. Its worker keeps the limit
 it was started with while any Place runs in it, so a class whose Places each need their own limit
 selects `Process`. A deploy that does not install keeps
