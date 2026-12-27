@@ -12,6 +12,102 @@ type Serving {
     bindings: Bytes,
     factory: Bytes,
     revision: Digest,
+    root: Digest,
+    prepare: Pin,
+}
+
+// What an image's root Prepare entry must be for the recipe's Serve export.
+type Pin {
+    member: Digest,
+    signature: Digest,
+    waits: bool,
+    name: Bytes,
+    revision: Digest,
+}
+
+fn framed(domain: String, parts: List[Bytes]) -> Digest {
+    let mut state = std.sha256.start()
+    mod.wire.hash_part(mut state, string.as_bytes(domain))
+    for part in parts {
+        mod.wire.hash_part(mut state, part)
+    }
+    std.sha256.finish(state)
+}
+
+fn code_revision(address: Digest) -> Digest {
+    framed("hirsel.code-revision.v2", [clone(inline.as_list(address))])
+}
+
+// The root enters under its Serve function's name with `$prepare$` before the item name.
+fn prepare_member(id: admission.publication.Identity) -> Result[Digest, String] {
+    let path = string.as_bytes(id.definition)
+    let mut shown: Bytes = []
+    let mut item: Option[u64] = None
+    let mut at = 0u64
+    while at < list.len(path) {
+        if path[at] == b'%' {
+            if list.len(path) - at < 3
+                || !std.hex.decode(mut shown, list.slice(path, at + 1, at + 3)) {
+                return Error("invalid Serve identity")
+            }
+            at += 3
+        } else {
+            list.push(mut shown, path[at])
+            if path[at] == b'/' {
+                item = Some(list.len(shown))
+            }
+            at += 1
+        }
+    }
+    let Some(cut) = item else {
+        return Error("invalid Serve identity")
+    }
+    let mut name: Bytes = clone(list.slice(shown, 0, cut))
+    list.append(mut name, b"$prepare$")
+    list.append(mut name, list.slice(shown, cut, list.len(shown)))
+    Ok(admission
+        .publication
+        .compute_digest(admission.publication.Identity(
+        definition: string.from_utf8(take name) ?=> |_| "invalid Serve identity",
+        dictionaries: clone(id.dictionaries),
+        closures: clone(id.closures),
+    )))
+}
+
+// `factory` is Serve's own callable header with a ServingEntry after its parameters.
+fn prepare_pin(
+    main: admission.publication.Export,
+    path: String,
+    factory: Bytes,
+    params: List[admission.publication.Parameter],
+) -> Result[Pin, String] {
+    let entry = b"core@1/places/ServingEntry"
+    let open = 1 + string.byte_len(path)
+    let Some(at) = std.list.find_bytes(factory, open, entry) else {
+        return Error("invalid serving factory descriptor")
+    }
+    let tail = list.slice(factory, at + list.len(entry), list.len(factory))
+    let end = if list.is_empty(params) {
+        at
+    } else {
+        at - 1
+    }
+    let mut name: Bytes = [3u8]
+    list.append(mut name, string.as_bytes(main.target.identity.definition))
+    list.append(mut name, list.slice(factory, open, end))
+    list.append(mut name, tail)
+    let mut signed: List[Bytes] = [clone(inline.as_list(main.signature))]
+    for p in params {
+        list.push(mut signed, clone(string.as_bytes(p.ty)))
+        list.push(mut signed, clone(string.as_bytes(p.name)))
+    }
+    Ok(Pin(
+        member: prepare_member(main.target.identity)?,
+        signature: framed("hirsel.prepare-entry.v1", signed),
+        waits: list.starts_with(tail, b")waits"),
+        name: take name,
+        revision: code_revision(main.target.address),
+    ))
 }
 
 // entry_annex has already decoded main. Recover its complete StaticFn identity,
@@ -111,7 +207,7 @@ fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving
     if launch.n_place == 0 || launch.n_place > launch.root_limit {
         return Error("not a serving Place")
     }
-    let mut factory: Option[(String, Digest)] = None
+    let mut factory: Option[(u64, String, Digest)] = None
     for i in 0u64 .. list.len(c.recipe.exports) {
         let e = view c.recipe.exports[i]
         if i > 0 && e.name == c.recipe.exports[i - 1].name {
@@ -121,12 +217,12 @@ fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving
             if e.name != "main" {
                 return Error("unexpected Place export")
             }
-            factory = Some((clone(links[2].identity.definition), links[2].address))
+            factory = Some((i, clone(links[2].identity.definition), links[2].address))
         } else if let admission.publication.Program = view e.role {
             return Error("not a serving Place")
         }
     }
-    let Some((take name, address)) = factory else {
+    let Some((serve, take name, address)) = factory else {
         return Error("not a serving Place")
     }
     let Some(main) = admission.publication.serving_body_hint(c, mut d) else {
@@ -149,17 +245,14 @@ fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving
     let plan = admit_serving.launch_plan(launch, params, true, validate)
         ?=> |e| admission.publication.publication_error(e)
     let bindings = slot_bindings(plan)?
-    let domain = b"hirsel.code-revision.v2"
-    let mut revision: Bytes = []
-    list.put_word_le(mut revision, list.len(domain))
-    list.append(mut revision, domain)
-    list.put_word_le(mut revision, 32u64)
-    list.append(mut revision, inline.as_list(address))
+    let prepare = prepare_pin(c.recipe.exports[serve], name, identity, params)?
     Ok(Serving(
         launch: clone(launch),
         bindings: take bindings,
         factory: take identity,
-        revision: std.sha256.hash(revision),
+        revision: code_revision(address),
+        root: recipe,
+        prepare: take prepare,
     ))
 }
 
@@ -192,6 +285,7 @@ fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] wait
     if m.header.target != machine
         || launch.target != triple
         || !mod.mod_format.is_packed(m.header.codegen)
+        || m.header.coreir != serving.root
         || m.header.policy != 0
         || m.header.abi != mod.mod_format.abi()
         || mod.mod_format.align_bytes(m.header.text_align) > 4096
@@ -209,6 +303,7 @@ fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] wait
         }
     }
     let mut factory: Option[u32] = None
+    let mut prepare: Option[u32] = None
     for e in m.entries {
         if e.role == mod.mod_format.ServingFactory {
             factory = Some(e.text)
@@ -216,10 +311,24 @@ fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] wait
             if d.name != serving.factory || d.revision != Some(serving.revision) {
                 return Error("assembly factory does not match recipe")
             }
+        } else if e.role == mod.mod_format.Prepare {
+            prepare = Some(e.text)
+            let pin = view serving.prepare
+            let d = mod.mod_format.descriptor(m, e)?
+            if e.identity != pin.member
+                || e.signature != pin.signature
+                || e.waits != pin.waits
+                || d.name != pin.name
+                || d.revision != Some(pin.revision) {
+                return Error("assembly Prepare does not match recipe")
+            }
         }
     }
     let Some(start) = factory else {
         return Error("missing serving factory")
+    }
+    let Some(preparing) = prepare else {
+        return Error("missing root Prepare")
     }
     let Some(bind) = activate else {
         return Error("missing activation")
@@ -250,6 +359,7 @@ fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] wait
         int.widen(table.align),
         descriptor(m, table.fact)?,
         descriptor(m, table.release)?,
+        int.widen(preparing),
     ]
     for word in header {
         list.put_word_le(mut plan, word)

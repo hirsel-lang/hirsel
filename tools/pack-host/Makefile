@@ -18,7 +18,7 @@ helpers:
 	awk -f $(PACK)/worker/rows.awk $(PACK)/check/program/pool_rows.hirsel compiler/hirsel-packed-place/rows.hirsel > $(OUT)/rows.hirsel
 	$(BUILD) $(OUT)/rows.hirsel > $(OUT)/rows.o
 	$(BUILD) $(DIRECT)/kernel.hirsel $(PACK)/worker/{interrupt,memory}.hirsel > $(OUT)/kernel.o
-	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,orders,bindings,output,leaves}.hirsel > $(OUT)/capabilities.o
+	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,prepare,orders,bindings,output,leaves}.hirsel > $(OUT)/capabilities.o
 	$(RT_BUILD) --runtime-link --target=$(TARGET) --emit=program hirsel_core_pack_main \
 	    $(OUT)/kernel.o $(DIRECT)/platform.o $(OUT)/capabilities.o $(DIRECT)/core.o $(OUT)/rows.o > $(OUT)/pack-worker
 	chmod 500 $(OUT)/pack-worker $(OUT)/pack-check

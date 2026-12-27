@@ -1,0 +1,150 @@
+// A root Prepare runs the same packed image as Serving, on an export of the running
+// version's Store. The launcher names the export below the Place's scratch directory.
+// "--hirsel-prepare"
+const prepare_word: Inline[u64, 2] = [0x6c65737269682d2d, 0x657261706572702d]
+
+@private_kernel
+fn pack_prepares(input: u64) -> bool noalloc {
+    let args = rt.load64(input + 8)
+    rt.load64(input + 16) != 0
+        && rt.load64(args + 8) == 16
+        && same(rt.load64(args), rt.global(prepare_word), 16)
+}
+
+@private_kernel
+fn pack_export_name(p: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n
+        && (
+            (rt.load8(p + i) | 32) - 97 < 26
+                || rt.load8(p + i) - 48 < 10
+                || rt.load8(p + i) == 45
+                || rt.load8(p + i) == 95
+        ) {
+        i = i + 1
+    }
+    n != 0 && i == n
+}
+
+@private_kernel
+fn pack_part(p: u64, src: u64, n: u64) -> u64 noalloc {
+    let at = put_short(p, n)
+    if n != 0 {
+        rt.copy(at, src, n)
+    }
+    at + n
+}
+
+@private_kernel
+fn pack_hex_part(p: u64, hex: u64, n: u64) -> u64 noalloc {
+    let at = put_short(p, n)
+    let mut i = 0
+    while i < n {
+        rt.store8(at + i, launch_unhex(hex, n, i))
+        i = i + 1
+    }
+    at + n
+}
+
+// Takes `--hirsel-prepare <export> <attempt> <image> <fates>` off the launch words, moves
+// scratch to the export and writes the Runner's PackedPrepareFields. The allowance is left
+// for the ordinary words.
+@private_kernel
+fn pack_prepare_launch(p: u64, input: u64) -> bool noalloc {
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let args = rt.load64(input + 8)
+    let mut ok = rt.load64(input + 16) == 6 && slot.seat_size == 0 && slot.places == 0
+    if ok {
+        let name = rt.load64(args + 16)
+        let attempt = rt.load64(args + 32)
+        let image = rt.load64(args + 48)
+        let fates = rt.load64(args + 64)
+        let held = rt.load64(args + 72)
+        ok = pack_export_name(name, rt.load64(args + 24))
+            && rt.load64(args + 40) == 32
+            && launch_hex(attempt, 32)
+            && rt.load64(args + 56) == 64
+            && launch_hex(image, 64)
+            && launch_hex(fates, held)
+        let mut i = 0
+        while ok && i < 32 {
+            ok = launch_unhex(image, 32, i)
+                == rt.load8(p + rt.offset_of(PackedSlot, image) + i)
+            i = i + 1
+        }
+        if ok {
+            let flags = pack_open_dir_flags(rt.linux_arm64() == 1)
+            let fd = rt.syscall(257, slot.scratch, name, flags, 0)
+            ok = rt.sys_errno(fd) == 0
+            if ok {
+                let closed = c.hirsel_core_host_close(slot.scratch)
+                slot.scratch = fd
+            }
+        }
+        if ok {
+            let target = rt.load64(input + 96)
+            slot.fields = c.calloc(1, 108 + target + held / 2)
+            ok = slot.fields != 0
+            if ok {
+                let mut at = put_word(slot.fields, rt.load64(slot.plan + 8))
+                at = pack_part(at, rt.load64(input + 216), 32)
+                at = pack_part(at, p + rt.offset_of(PackedSlot, image), 32)
+                at = pack_part(at, rt.load64(input + 88), target)
+                at = pack_hex_part(at, attempt, 16)
+                at = pack_hex_part(at, fates, held / 2)
+                slot.fields_size = at - slot.fields
+                rt.store64(args, rt.load64(args + 80))
+                rt.store64(args + 8, rt.load64(args + 88))
+                rt.store64(input + 16, 1)
+            }
+        }
+    }
+    ok
+}
+
+// The run of a root Prepare. The program has no Front and no place registry, and takes the
+// launcher's stream as its own session.
+@private_kernel
+fn pack_prepare(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
+    let p = rt.borrow(PackedConfig, cfg).slot
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let state = rt.borrow_mut(ServingStart, rt.borrow(LiveConfig, cfg).serving_start)
+    let lock = p + rt.offset_of(PackedSlot, lock)
+    let session = adopt_received(ctx, state.control - 1, 2)
+    state.control = 0
+    link_lock(lock)
+    let admitted = session.value != 0 && session.error == 0 && pack_admitted(ctx, cfg, p)
+    if admitted {
+        slot.session = session.value
+    }
+    link_unlock(lock)
+    let mut status = 1u8
+    if admitted {
+        let code = [slot.text + rt.load64(slot.plan + 104)]
+        status = rt.borrow(PlacesEntry, rt.ptr(code)).run(ctx, cfg, out)
+    }
+    link_lock(lock)
+    slot.ctx = 0
+    link_unlock(lock)
+    status
+}
+
+@private_kernel
+fn pack_slot_of(ctx: u64) -> u64 noalloc {
+    rt.borrow(PackedConfig, config_of(ctx)).slot
+}
+
+// A view of the slot's buffer, which outlives the run.
+@private_kernel
+pub fn hirsel_core_prepare_fields(ctx: u64, out: u64) noalloc {
+    let slot = rt.borrow(PackedSlot, pack_slot_of(ctx))
+    rt.store64(out, slot.fields)
+    rt.store64(out + 8, slot.fields_size)
+    rt.store64(out + 16, 0)
+}
+
+// The session leaves its slot once.
+@private_kernel
+pub fn hirsel_core_prepare_session(ctx: u64) -> u64 noalloc {
+    rt.atomic_exchange64(pack_slot_of(ctx) + rt.offset_of(PackedSlot, session), 0, AcqRel)
+}

@@ -14,9 +14,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { SLOTS = ROWS*8, TEXT = 4096, DATA = SLOTS+64, HEAD = 144 };
+enum { SLOTS = ROWS*8, TEXT = 4096, DATA = SLOTS+64, HEAD = 152 };
 enum { MAPPED = 10, REFUSED = 11 };
-enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, BINDINGS = 17 };
+enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, PREPARE, BINDINGS = 18 };
 static int pool;
 
 static uint64_t send_plan(const uint64_t *head, const uint32_t *fixes, size_t nf) {
@@ -87,8 +87,8 @@ int main(int argc, char **argv) {
         expect(head,sites,2,site >= SLOTS ? MAPPED : REFUSED,"first fixup",site);
     }
     const struct { int field; uint64_t last; } offsets[] = {
-        {BIND,TEXT-1},{START,TEXT-1},{FACT,DATA-8},{RELEASE,DATA-8}};
-    for (int i=0; i<4; ++i) {
+        {BIND,TEXT-1},{START,TEXT-1},{PREPARE,TEXT-1},{FACT,DATA-8},{RELEASE,DATA-8}};
+    for (int i=0; i<5; ++i) {
         const int field = offsets[i].field;
         const uint64_t last = offsets[i].last, held = head[field];
         const uint64_t values[] = {last,last+1,UINT32_MAX,UINT64_MAX-7,UINT64_MAX};
@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
             head[field] = values[k];
             expect(head,fixes,2,k ? REFUSED : MAPPED,"entry offset",values[k]);
         }
-        if (i > 1) {
+        if (i > 2) {
             head[field] = SLOTS-1;
             expect(head,fixes,2,REFUSED,"entry offset",SLOTS-1);
         }
