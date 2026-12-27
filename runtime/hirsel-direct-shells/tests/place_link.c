@@ -2,12 +2,14 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -481,6 +483,27 @@ static Word begin(Word ctx, Word *handle) {
     return s.task;
 }
 
+static void *late_answer(void *id) {
+    assert(!usleep(300000));
+    call_reply(*(Word *)id, 0, "b", 1);
+    return NULL;
+}
+
+// Calls while another task waits on the stream. The answer comes after both have
+// gone idle, so waiting must cost no processor time and must not miss it.
+static void idle_call(Word ctx, Word handle, Word id) {
+    Bytes out = {0};
+    struct timespec from, to;
+    pthread_t peer;
+    assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &from));
+    assert(!pthread_create(&peer, NULL, late_answer, &id));
+    Word code = tag(call(ctx, handle, 0, 5000, &out));
+    assert(!pthread_join(peer, NULL) && !clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &to));
+    assert(!code && out.len == 1 && out.data[0] == 'b');
+    assert((to.tv_sec - from.tv_sec) * 1000000000L + to.tv_nsec - from.tv_nsec < 100000000L);
+    clear(&out);
+}
+
 static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     (void)ignored;
     Word a = hirsel_core_entry_grant(cfg, 21, 0), b = hirsel_core_entry_grant(cfg, 21, 1);
@@ -558,6 +581,28 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     called(++id, 2, 9, 1000, 0);
     Join j = hirsel_core_join(ctx, task, &value, 0);
     assert(!j.kind && !j.status && value == 'a');
+
+    // The task that reads the stream delivers another's answer, and one that
+    // is cancelled leaves the stream to the task that still waits.
+    unsigned char cancel[17];
+    task = begin(ctx, &a);
+    called(++id, 1, 5, 10000, 0);
+    Word first = id;
+    idle_call(ctx, b, ++id);
+    called(id, 2, 9, 5000, 0);
+    Word second = begin(ctx, &b);
+    called(++id, 2, 9, 10000, 0);
+    hirsel_core_cancel(ctx, task);
+    j = hirsel_core_join(ctx, task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(recv(channel[1], cancel, sizeof cancel, MSG_WAITALL) == 17);
+    assert(word(cancel) == 9 && cancel[8] == 11 && word(cancel + 9) == first);
+    pthread_t peer;
+    assert(!pthread_create(&peer, NULL, late_answer, &id));
+    j = hirsel_core_join(ctx, second, &value, 0);
+    assert(!j.kind && !j.status && value == 'b' && !pthread_join(peer, NULL));
+    call_reply(first, 20, NULL, 0);
 
     // Revoking x withdraws its descendant z, waits for z's call and leaves
     // the sibling y and their parent working.
@@ -663,7 +708,6 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     j = hirsel_core_join(ctx, task, &value, 0);
     assert(!j.status && j.kind == 2 && j.causes);
     hirsel_core_causes_drop(j.causes);
-    unsigned char cancel[17];
     assert(recv(channel[1], cancel, sizeof cancel, MSG_WAITALL) == 17);
     assert(word(cancel) == 9 && cancel[8] == 11 && word(cancel + 9) == id);
     // Cancelled and expired requests retain credit until their answers arrive.

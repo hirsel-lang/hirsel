@@ -55,6 +55,8 @@ type LinkService {
     count: u64,
     last: u64,
     newest: u64,
+    reading: u64,
+    waiters: u64,
     ends: Inline[u64, 256],
     seed: Inline[u64, 3],
     parts: Inline[u64, 9],
@@ -111,9 +113,32 @@ fn link_status(code: u64) -> Outcome noalloc {
     result(code, 0, 0)
 }
 
+// Wait until the descriptor is ready, the time passes or the task is cancelled.
+// Without a descriptor, or if it cannot be watched, only give the others a turn.
 @private_kernel
-fn link_pause(ctx: u64, fd: u64, events: u64) noalloc {
-    if !c.hirsel_core_direct_yield(ctx) {
+fn link_pause(ctx: u64, fd: u64, events: u64, until: u64) noalloc {
+    let waited = fd != 0
+        && rt.sys_errno(
+            c.hirsel_core_io_wait(
+                ctx,
+                fd,
+                if events == 1 {
+                    1
+                } else {
+                    2
+                },
+                0,
+                if until == 0 {
+                    0xffffffffffffffff
+                } else {
+                    until
+                },
+                0,
+                true,
+            ),
+        )
+            == 0
+    if !waited && !c.hirsel_core_direct_yield(ctx) {
         let row = rt.stack_alloc(8, 8)
         rt.store64(row, fd | (events << 32))
         let ignored = c.hirsel_core_host_poll(
@@ -299,10 +324,98 @@ fn link_answer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
     valid
 }
 
+// One task at a time reads the stream and waits on its descriptor. Any other
+// waits here until the word at `watch` is set, or for any change if that is zero.
+type LinkWaiter {
+    next: u64,
+    ctx: u64,
+    watch: u64,
+    word: Inline[u64, 3]
+}
+
+@private_kernel
+fn link_wake(slot: u64) noalloc {
+    let p = rt.load64(slot)
+    let w = rt.borrow(LinkWaiter, p)
+    rt.store64(slot, w.next)
+    c_void.hirsel_core_link_wake(w.ctx, p + rt.offset_of(LinkWaiter, word))
+}
+
+@private_kernel
+fn link_rouse(service: u64, all: bool) noalloc {
+    let mut slot = service + rt.offset_of(LinkService, waiters)
+    while rt.load64(slot) != 0 {
+        let watch = rt.borrow(LinkWaiter, rt.load64(slot)).watch
+        if all || watch == 0 || rt.load64(watch) != 0 {
+            link_wake(slot)
+        } else {
+            slot = rt.load64(slot)
+        }
+    }
+}
+
+// A task that stops waiting leaves the stream to one that still does.
+@private_kernel
+fn link_leave(service: u64) noalloc {
+    let s = rt.borrow(LinkService, service)
+    if s.reading == 0 && s.waiters != 0 {
+        link_wake(service + rt.offset_of(LinkService, waiters))
+    }
+}
+
+// Called with the lock held after a step found nothing to read, or while
+// another task reads. Releases the lock.
+@private_kernel
+fn link_rest(ctx: u64, service: u64, watch: u64, until: u64) noalloc {
+    let s = rt.borrow_mut(LinkService, service)
+    if s.reading == 0 {
+        s.reading = 1
+        link_unlock(service)
+        link_pause(ctx, s.fd, 1, until)
+        link_lock(service)
+        s.reading = 0
+    } else {
+        let p = rt.stack_alloc(bytes[LinkWaiter], 8)
+        rt.zero(p, bytes[LinkWaiter])
+        let w = rt.borrow_mut(LinkWaiter, p)
+        w.next = s.waiters
+        w.ctx = ctx
+        w.watch = watch
+        s.waiters = p
+        link_unlock(service)
+        c_void.hirsel_core_link_park(
+            ctx,
+            p + rt.offset_of(LinkWaiter, word),
+            if until == 0 {
+                0xffffffffffffffff
+            } else {
+                until
+            },
+        )
+        link_lock(service)
+        let mut slot = service + rt.offset_of(LinkService, waiters)
+        while rt.load64(slot) != 0 && rt.load64(slot) != p {
+            slot = rt.load64(slot)
+        }
+        if rt.load64(slot) == p {
+            rt.store64(slot, w.next)
+        }
+    }
+    link_unlock(service)
+}
+
+@private_kernel
+fn link_readable(fd: u64) -> bool noalloc {
+    let row = rt.stack_alloc(8, 8)
+    rt.store64(row, fd | (1 << 32))
+    c.hirsel_core_host_poll(row, 1, 0) == 1
+}
+
 @private_kernel
 fn link_break(service: u64) noalloc {
     let s = rt.borrow_mut(LinkService, service)
     s.broken = 1
+    link_rouse(service, true)
     link_packet_drop(service + rt.offset_of(LinkService, packets))
     let stopped = c.hirsel_core_host_shutdown(s.fd, 2)
 }
@@ -361,6 +474,9 @@ fn link_step(service: u64) -> bool noalloc {
             link_packet_drop(packet)
             rt.zero(packet, bytes[LinkPacket])
         }
+    }
+    if rc != 0 {
+        link_rouse(service, false)
     }
     rc != 0
 }
@@ -437,11 +553,20 @@ fn link_wait(
             )
             pending = false
         } else {
-            progress = link_step(service)
+            progress = s.reading == 0 && link_step(service)
         }
-        link_unlock(service)
         if pending && !progress {
-            link_pause(ctx, s.fd, 1)
+            let watch = if row == 0 {
+                service + rt.offset_of(LinkService, count)
+            } else {
+                reply + 8
+            }
+            link_rest(ctx, service, watch, until)
+        } else {
+            if !pending {
+                link_leave(service)
+            }
+            link_unlock(service)
         }
     }
     r
@@ -504,9 +629,7 @@ fn link_issue_admit(
             r = link_status(5)
         } else if management && row == 0 {
             let pending = service + rt.offset_of(LinkService, management)
-            if rt.load64(pending) != 0 {
-                let progress = link_step(service)
-            } else if s.writing == 0 {
+            if rt.load64(pending) == 0 && s.writing == 0 {
                 row = pending
                 s.writing = 1
             }
@@ -515,7 +638,11 @@ fn link_issue_admit(
             // Cancelled callers no longer drive reads. Drain an already
             // queued completion before deciding the source window is full.
             let mut steps = 0
-            while free == 0 && steps < 16 && s.broken == 0 && link_step(service) {
+            while free == 0
+                && steps < 16
+                && s.broken == 0
+                && s.reading == 0
+                && link_step(service) {
                 free = link_flight(service, 0)
                 steps = steps + 1
             }
@@ -525,7 +652,10 @@ fn link_issue_admit(
             } else if s.broken != 0 || s.request == 0xffffffffffffffff {
                 r = link_status(5)
             } else if free == 0 {
-                r = link_status(10)
+                // What the reader has yet to take in can still free a row.
+                if s.reading == 0 || !link_readable(s.fd) {
+                    r = link_status(10)
+                }
             } else if grant == 0 {
                 row = free
                 s.writing = 1
@@ -592,18 +722,19 @@ fn link_issue_admit(
             }
             s.writing = 0
             link_flush_cancels(service)
+            link_rouse(service, false)
         }
-        link_unlock(service)
-        if sent < n && r.status == 0u8 && r.value == 0 && needs_confirm == 0u8 {
-            link_pause(
-                ctx,
-                s.fd,
-                if row == 0 {
-                    0
-                } else {
-                    4
-                },
-            )
+        let more = sent < n && r.status == 0u8 && r.value == 0 && needs_confirm == 0u8
+        if more && row == 0 && (s.reading != 0 || !link_step(service)) {
+            link_rest(ctx, service, 0, until)
+        } else {
+            if !more && sent < n {
+                link_leave(service)
+            }
+            link_unlock(service)
+            if more && row != 0 {
+                link_pause(ctx, s.fd, 4, until)
+            }
         }
     }
     if needs_confirm != 0u8 {
