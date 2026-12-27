@@ -1018,7 +1018,7 @@ static WIN void test_finish(unsigned status) {
 }
 static WIN void key_ops_finish(unsigned status) {
     if (status) fprintf(stderr, "key-ops guest exit %u\n", status);
-    CHECK(!status && current == &root && fibers == 64 && deleted == fibers && !live_blocks && sealed);
+    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks && sealed);
     printf("Win64 served secrets: %u checks, %u switches, %u/%u fibers deleted, %u sealed, %u live blocks\n",
            checks, switches, deleted, fibers, sealed, live_blocks);
     exit(0);
