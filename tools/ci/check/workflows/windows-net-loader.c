@@ -43,7 +43,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest, pq_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -2085,6 +2085,30 @@ static WIN void ml_dsa_finish(unsigned status) {
            checks, entropy_draws, verified, forged, lattices, (unsigned)privates, live_blocks);
     exit(0);
 }
+// The seeds of RFC 8032, section 7.1, tests 1 and 2. The guest makes keys of them
+// with no provider, and no freed block may hold one or what SHA-512 makes of it.
+static void scalars_start(void) {
+    static const char *const seeds[] = {
+        "\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60",
+        "\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb",
+    };
+    for (size_t n = 0; n < sizeof seeds / sizeof *seeds; ++n) make_private((const unsigned char *)seeds[n], 32, 1);
+    points_made = 1;
+}
+static WIN void scalars_finish(unsigned status) {
+    if (status) fprintf(stderr, "Scalars guest exit %u\n", status);
+    CHECK(!status && !live_blocks && !fibers && !entropy_draws);
+    printf("Win64 scalars and seeds: %u checks, %u secrets cleared, %u live blocks\n",
+           checks, (unsigned)privates, live_blocks);
+    exit(0);
+}
+static WIN void verifiers_finish(unsigned status) {
+    if (status) fprintf(stderr, "Verifiers guest exit %u\n", status);
+    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks && ec_signed);
+    printf("Win64 verifiers: %u checks, %u entropy draws, %u P-256 signatures of the host, %u/%u fibers deleted, "
+           "%u live blocks\n", checks, entropy_draws, ec_signed, deleted, fibers, live_blocks);
+    exit(0);
+}
 static WIN uint64_t unused_import(void) { return 0; }
 static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } pool_imports[] = {
@@ -2130,6 +2154,11 @@ static void *thunk(const char *name) {
     if (ml_dsa_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
         if (!strcmp(name, "ExitProcess")) return ml_dsa_finish;
+    }
+    if (scalars_guest && !strcmp(name, "ExitProcess")) return scalars_finish;
+    if (verifiers_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "ExitProcess")) return verifiers_finish;
     }
     if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
@@ -2221,6 +2250,13 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--ml-dsa")) {
         task_guest = ml_dsa_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--scalars")) {
+        scalars_guest = 1;
+        scalars_start();
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--verifiers")) {
+        task_guest = verifiers_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--served-net-ops")) {
         served_net_guest = 1;

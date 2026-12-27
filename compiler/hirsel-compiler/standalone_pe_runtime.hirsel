@@ -249,7 +249,10 @@ const DATA_SHARES: u64 = DATA_NET_LAYERS + 8
 // The text of an assertion that has none, which each one that fails writes.
 const DATA_ASSERT: u64 = DATA_SHARES + 8
 
-const DATA_STATICS_START: u64 = DATA_ASSERT + 8
+// What SHA-256 found the processor to have, or 0 before the first.
+const DATA_SHA_PROBE: u64 = DATA_ASSERT + 8
+
+const DATA_STATICS_START: u64 = DATA_SHA_PROBE + 8
 
 // Reserve virtual memory in `.data` for both `STATIC_ROOM` (0x2ff000) and the
 // `NamedRoom`/`RelativeRoom` 4 KiB native state pages (`0x2ff000..0x301000`),
@@ -533,7 +536,7 @@ const FN_EXEC_STORE_FILE: u64 = 128
 
 const FN_EXEC_WIDE: u64 = 129
 
-const FN_EXEC_INIT: u64 = FN_DSA_END
+const FN_EXEC_INIT: u64 = FN_ROUTINES_END
 
 const FN_EXEC_PLAN: u64 = FN_EXEC_INIT + 1
 
@@ -9946,36 +9949,56 @@ const WIN_EXEC_SOURCE: String =
     #|
 
 fn win_exec_library(statics: Win64StaticsPlan) -> Result[List[Win64DirectFunction], String] {
-    let mut m = check.read(ir.dup(string.as_bytes(WIN_EXEC_SOURCE)), 1048576)
-        ?=> |_| "cannot parse Windows Exec library"
-    let c = check.check(mut m) ?=> |r| "Windows Exec library at \(r.span.start): \(r.message)"
+    win_library(
+        WIN_EXEC_SOURCE,
+        "win_exec",
+        ["exec_init", "exec_plan", "exec_narrow", "exec_release"],
+        FN_EXEC_INIT,
+        statics,
+    )
+}
+
+// The functions of `text` that `roots` reach, the roots first, from the index
+// `first`.
+fn win_library(
+    text: String,
+    label: String,
+    roots: List[String],
+    first: u64,
+    statics: Win64StaticsPlan,
+) -> Result[List[Win64DirectFunction], String] {
+    let mut m = check.read(ir.dup(string.as_bytes(text)), 1048576)
+        ?=> |_| "cannot parse the \(label) library"
+    let c = check.check(mut m) ?=> |r| "\(label) library at \(r.span.start): \(r.message)"
     if !list.is_empty(c.statics) {
-        return Error("unexpected Windows Exec library static")
+        return Error("unexpected static in the \(label) library")
     }
     let bodies = native.bodies(m, c, member.X86_64Windows)?
     let mut order: List[u32] = ir.empty_list()
-    for name in ["exec_init", "exec_plan", "exec_narrow", "exec_release"] {
+    for name in roots {
         for i in 0u64 .. list.len(m.functions) {
             if check.spelled(m, m.functions[i].name, name) {
                 ir.push(mut order, int.narrow(i))
             }
         }
     }
-    if list.len(order) != 4 {
-        return Error("missing Windows Exec operation")
+    if list.len(order) != list.len(roots) {
+        return Error("missing operation of the \(label) library")
     }
-    for i in 0u64 .. list.len(bodies) {
-        if !list.contains(order, int.narrow(i)) {
-            ir.push(mut order, int.narrow(i))
+    for i in 0u64 .. list.len(roots) {
+        for id in collect_reachable_direct(bodies, order[i]) {
+            if !list.contains(order, id) {
+                ir.push(mut order, id)
+            }
         }
     }
     let mut ids: List[(u32, u64)] = ir.empty_list()
     for i in 0u64 .. list.len(order) {
-        ir.push(mut ids, (order[i], FN_EXEC_INIT + i))
+        ir.push(mut ids, (order[i], first + i))
     }
     let mut out: List[Win64DirectFunction] = ir.empty_list()
     for id in order {
-        let f = compile_win64_direct_body("win_exec_\(id)", bodies[int.widen(id)], ids, statics)?
+        let f = compile_win64_direct_body("\(label)_\(id)", bodies[int.widen(id)], ids, statics)?
         ir.push(mut out, take f)
     }
     Ok(take out)
@@ -11038,6 +11061,10 @@ fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
         Some(idx)
     } else if let Some(idx) = win_kem_runtime(name) {
         Some(idx)
+    } else if let Some(idx) = win_routine_runtime(name) {
+        Some(idx)
+    } else if name == "task_mldsa65_verify" {
+        Some(FN_DSA_VERIFY)
     } else if name == "task_scram_io" {
         Some(FN_SCRAM_IO)
     } else if name == "static_base" {
@@ -11731,7 +11758,7 @@ fn compile_win64_direct_body(
                     let mut handled_inline = false
                     if let ir.Runtime(r) = call.callee {
                         let rname = runtime_spelling(b, r)
-                        if rname == "select" && arg_count == 3 && res_count == 1 {
+                        if rname == "select_word" && arg_count == 3 && res_count == 1 {
                             emit_direct_arg_load(
                                 mut code,
                                 layout,
@@ -11755,7 +11782,7 @@ fn compile_win64_direct_body(
                             let res = b.pool[int.widen(call.results.start)]
                             emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
                             handled_inline = true
-                        } else if rname == "mul_wide" && arg_count == 2 && res_count == 2 {
+                        } else if rname == "u64_mul_wide" && arg_count == 2 && res_count == 2 {
                             emit_direct_arg_load(
                                 mut code,
                                 layout,
@@ -11771,8 +11798,52 @@ fn compile_win64_direct_body(
                             emit_mul_u64_rax(mut code, machine.RCX)
                             let r0 = b.pool[int.widen(call.results.start)]
                             let r1 = b.pool[int.widen(call.results.start) + 1]
+                            emit_store_rbp(mut code, direct_val_disp(layout, r0), machine.RDX)
+                            emit_store_rbp(mut code, direct_val_disp(layout, r1), machine.RAX)
+                            handled_inline = true
+                        } else if rname == "u64_div_wide" && arg_count == 3 && res_count == 2 {
+                            // The caller has checked that the quotient fits.
+                            for (
+                                at,
+                                reg,
+                            ) in [(0u64, machine.RDX), (1u64, machine.RAX), (2u64, machine.RCX)] {
+                                emit_direct_arg_load(
+                                    mut code,
+                                    layout,
+                                    b.args[int.widen(call.args.start) + at],
+                                    reg,
+                                )
+                            }
+                            emit_div_u64_rax(mut code, machine.RCX)
+                            let r0 = b.pool[int.widen(call.results.start)]
+                            let r1 = b.pool[int.widen(call.results.start) + 1]
                             emit_store_rbp(mut code, direct_val_disp(layout, r0), machine.RAX)
                             emit_store_rbp(mut code, direct_val_disp(layout, r1), machine.RDX)
+                            handled_inline = true
+                        } else if (rname == "f32_canonical" || rname == "f64_canonical")
+                            && arg_count == 1
+                            && res_count == 1 {
+                            // A NaN is above infinity once its sign is shifted out.
+                            let (sign, infinity, nan) = if rname == "f32_canonical" {
+                                (33u8, 0xff00000000000000u64, 0x7fc00000u64)
+                            } else {
+                                (1u8, 0xffe0000000000000u64, 0x7ff8000000000000u64)
+                            }
+                            emit_direct_arg_load(
+                                mut code,
+                                layout,
+                                b.args[int.widen(call.args.start)],
+                                machine.RAX,
+                            )
+                            emit_mov_rr(mut code, machine.RCX, machine.RAX)
+                            ir.put_bytes(mut code, b"\x48\xc1\xe1") // shl rcx, imm8
+                            ir.push(mut code, sign)
+                            emit_mov_imm64(mut code, machine.RDX, infinity)
+                            emit_cmp_rr(mut code, machine.RCX, machine.RDX)
+                            emit_mov_imm64(mut code, machine.RDX, nan)
+                            emit_cmovcc(mut code, 0x07u8, machine.RAX, machine.RDX)
+                            let res = b.pool[int.widen(call.results.start)]
+                            emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
                             handled_inline = true
                         } else if rname == "u64_leading_zeros" && arg_count == 1 && res_count == 1 {
                             emit_direct_arg_load(
@@ -11852,6 +11923,8 @@ fn compile_win64_direct_body(
                             let res = b.pool[int.widen(call.results.start)]
                             emit_store_rbp(mut code, direct_val_disp(layout, res), machine.RAX)
                             handled_inline = true
+                        } else if rname == "fail_status" && res_count == 0 {
+                            handled_inline = true
                         } else if rname == "fail_status" && res_count == 1 {
                             emit_load_rbp(mut code, machine.RAX, layout.status_disp)
                             let res = b.pool[int.widen(call.results.start)]
@@ -11904,7 +11977,7 @@ fn compile_win64_direct_body(
                             },
                             ir.Runtime(r) => {
                                 let rname = runtime_spelling(b, r)
-                                let Some(rt_idx) = lookup_win32_runtime_fn(rname) else {
+                                let Some(rt_idx) = win_runtime_function(fn_map, rname) else {
                                     return Error(
                                         "runtime operation `\(rname)` is not yet supported on target x86_64-pc-windows-msvc",
                                     )
@@ -13187,8 +13260,9 @@ pub fn compile_win64_standalone(
     if needs_exec {
         library = win_exec_library(statics)?
     }
-    entry_plan.entry_fn_idx += list.len(library)
     let mut fn_map: List[(u32, u64)] = ir.empty_list()
+    win_policy_library(m, c, bodies, reachable, statics, FN_EXEC_INIT, mut library, mut fn_map)?
+    entry_plan.entry_fn_idx += list.len(library)
     for i in 0u64 .. list.len(reachable) {
         ir.push(mut fn_map, (reachable[i], entry_plan.entry_fn_idx + i))
     }
@@ -13336,6 +13410,7 @@ pub fn compile_win64_standalone(
     win_keccak_functions(mut functions)?
     win_kem_functions(mut functions)?
     win_dsa_functions(mut functions)?
+    win_routine_functions(mut functions)?
     for take f in take library {
         ir.push(mut functions, take f)
     }
