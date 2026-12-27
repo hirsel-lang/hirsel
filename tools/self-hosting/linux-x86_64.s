@@ -170,7 +170,7 @@
     cmp r8, 9
     je .Lregular
     cmp r8, 7
-    je .Ldevice_read
+    je .Ldevice
     test r9, r9
     jnz .Ldenied
     mov QWORD PTR [rbp-16], 438     # 0666, subject to umask
@@ -202,7 +202,10 @@
     mov QWORD PTR [rbp-8], 12        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
     jmp .Lpath
 .Ldirectory:
-    or r11d, 0x230000                # O_PATH | O_NOFOLLOW | O_DIRECTORY
+    mov r11d, 0x2b0000               # O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY
+    jmp .Lpath
+.Ldevice:
+    mov r11d, 0x280000               # O_PATH | O_CLOEXEC
 .Lpath:
     mov [rbp-24], r11
     beneath_path .Ldenied, .Llong
@@ -214,6 +217,8 @@
     js .Ldone
     cmp r8, 8
     je .Lchild
+    cmp r8, 7
+    je .Lnamed
     # Bit 32 permits reading, bit 33 writing. Zero is a moved-out handle.
     mov rdx, 0x100000000
     test r8, r8
@@ -284,6 +289,7 @@
     je .Ldirect_tag
     cmp rax, -95
     je .Ldirect_tag
+.Lrefuse:
     mov r8, rax
     mov eax, 3
     syscall
@@ -293,9 +299,10 @@
     mov rax, 0xa00000000             # writable + Direct even on fallback
     or rax, rdi
     jmp .Ldone
-.Ldevice_read:
+.Lnamed:
+    mov edi, eax
     mov rax, -0x40000001            # -DEVICE_READ_UNAVAILABLE
-    jmp .Ldone
+    jmp .Lrefuse
 .Lunsupported:
     mov rax, -95
     jmp .Ldone

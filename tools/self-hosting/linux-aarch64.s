@@ -1728,7 +1728,7 @@
     mov x9, x2
     and x10, x0, #0x100000000
     mov w0, w0
-    mov x11, #0x80000
+    mov x11, #0x80000               // O_CLOEXEC
     mov x12, #0
     cbz x9, .Lpath
     cmp x9, #8
@@ -1736,7 +1736,7 @@
     cmp x9, #9
     b.eq .Lregular
     cmp x9, #7
-    b.eq .Ldevice_read
+    b.eq .Ldevice
     cbnz x10, .Ldenied
     mov x12, #438
     cmp x9, #1
@@ -1765,6 +1765,9 @@
 .Lregular:
     orr x11, x11, #0x8000           // O_NOFOLLOW
     orr x11, x11, #0x800            // O_NONBLOCK
+    b .Lpath
+.Ldevice:
+    mov x11, #0x280000              // O_PATH | O_CLOEXEC
     b .Lpath
 .Ldirectory:
     orr x11, x11, #0x4000
@@ -1832,6 +1835,8 @@
     tbnz x0, #63, .Ldone
     cmp x9, #8
     b.eq .Lrights
+    cmp x9, #7
+    b.eq .Lnamed
     mov x10, #0x100000000
     cbz x9, .Lrights
     cmp x9, #9
@@ -1893,11 +1898,12 @@
     b.eq .Lbuffered
     cmn x0, #95
     b.eq .Lbuffered
+    add sp, sp, #272
+.Lrefuse:
     mov x10, x0
     mov x0, x13
     mov x8, #57
     svc #0
-    add sp, sp, #272
     mov x0, x10
     finish
 .Lbuffered:
@@ -1912,9 +1918,10 @@
 .Llong:
     mov x0, #-36
     finish
-.Ldevice_read:
+.Lnamed:
+    mov x13, x0
     movn x0, #0x4000, lsl #16       // -DEVICE_READ_UNAVAILABLE
-    b .Ldone
+    b .Lrefuse
 .Lunsupported:
     mov x0, #-95
     finish

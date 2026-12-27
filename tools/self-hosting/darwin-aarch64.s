@@ -1605,7 +1605,7 @@
     cmp x20, #9
     b.eq .Ldo_regular
     cmp x20, #7
-    b.eq .Ldo_device_read
+    b.eq .Ldo_device
     cbnz x21, .Ldo_denied
     mov x23, #438                   // 0666
     cmp x20, #1
@@ -1629,6 +1629,10 @@
     b .Ldo_path
 .Ldo_both:
     add w22, w22, #0x202            // O_RDWR | O_CREAT
+    b .Ldo_path
+.Ldo_device:
+    movz w22, #0x9004               // O_EVTONLY | O_RESOLVE_BENEATH | O_NONBLOCK
+    movk w22, #0x0100, lsl #16      // O_CLOEXEC
     b .Ldo_path
 .Ldo_dir:
     movk w22, #0x4110, lsl #16      // O_SEARCH | O_CLOEXEC | O_DIRECTORY
@@ -1679,6 +1683,8 @@
     mov w0, w0
     cmp x20, #8
     b.eq .Ldo_rights
+    cmp x20, #7
+    b.eq .Ldo_named
     mov x21, #0x100000000
     cbz x20, .Ldo_rights
     cmp x20, #9
@@ -1707,10 +1713,11 @@
     b.eq .Ldo_direct
     cmp w0, #95
     b.eq .Ldo_direct
-    neg x20, x0
+    neg x24, x0
+.Ldo_refuse:
     mov w0, w19
     bl close
-    mov x0, x20
+    mov x0, x24
     b .Ldo_done
 .Ldo_direct:
     mov w0, w19
@@ -1737,9 +1744,10 @@
 .Ldo_long:
     mov x0, #-36
     b .Ldo_done
-.Ldo_device_read:
-    movn x0, #0x4000, lsl #16       // -DEVICE_READ_UNAVAILABLE
-    b .Ldo_done
+.Ldo_named:
+    mov w19, w0
+    movn x24, #0x4000, lsl #16      // -DEVICE_READ_UNAVAILABLE
+    b .Ldo_refuse
 .Ldo_unsupported:
     mov x0, #-95
     b .Ldo_done
