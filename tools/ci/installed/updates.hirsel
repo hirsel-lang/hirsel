@@ -925,43 +925,63 @@ fn digests(h: Host, path: String) -> Result[List[(String, String)], String] wait
     }
 }
 
-fn saved_page(path: String, digest: String) -> bool {
-    let suffix = "/\(string.slice(digest, 0, 2))/page-\(digest)"
-    let Some(history) = std.string.strip_suffix(path, suffix) else {
-        return false
-    }
-    let Some((packs, version)) = std.string.rsplit_once(history, "/history.v") else {
-        return false
-    }
-    if !std.string.ends_with(packs, "/packs") || string.is_empty(version) {
-        return false
-    }
-    for digit in string.as_bytes(version) {
-        if digit < b'0' || digit > b'9' {
-            return false
+/// The file and the last byte of each object that builds saved, from the table of the file that
+/// holds them all.
+fn saved_objects(
+    h: Host,
+    files: List[(String, String)],
+) -> Result[List[(String, u64)], String] waits {
+    let mut out: List[(String, u64)] = []
+    for (path, _) in files {
+        if !std.string.ends_with(path, "/state.hbin") {
+            continue
+        }
+        let data = image(h, path)?
+        let (first, second): (u64, u64) = (list.word_le(data, 16), list.word_le(data, 4096 + 16))
+        let slot = if first >= second {
+            0u64
+        } else {
+            4096
+        }
+        let (
+            table,
+            rows,
+        ): (u64, u64) = (list.word_le(data, slot + 32), list.word_le(data, slot + 40))
+        for i in 0u64 .. rows {
+            let row = table + i * 48
+            let (
+                at,
+                size,
+            ): (u64, u64) = (list.word_le(data, row + 32), list.word_le(data, row + 40))
+            if at == 0 || size == 0 {
+                continue
+            }
+            let name = std.hex.encode(list.slice(data, row, row + 32))
+            tool.verdict.expect(
+                std.digest.sha256_hex(list.slice(data, at, at + size))
+                    == name, "\(path) has a damaged object at \(at)",
+            )?
+            list.push(mut out, (clone(path), at + size - 1))
         }
     }
-    true
+    Ok(take out)
 }
 
-/// Changes the last byte of each file that holds compiled functions, or changes it back.
-fn damage(h: Host, files: List[(String, String)]) -> Result[u64, String] waits {
-    let mut n = 0u64
-    for (path, digest) in files {
-        if !saved_page(path, digest) {
-            continue
-        }
+/// Changes the last byte of each object, or changes it back.
+fn damage(h: Host, objects: List[(String, u64)]) -> Result[(), String] waits {
+    let mut i = 0u64
+    while i < list.len(objects) {
+        let path = clone(objects[i].0)
         let mut data = image(h, path)?
-        if list.is_empty(data) {
-            continue
+        while i < list.len(objects) && objects[i].0 == path {
+            let last = objects[i].1
+            data[last] = data[last] ^ 1
+            i += 1
         }
-        let last = list.len(data) - 1
-        data[last] = data[last] ^ 1
         std.file.remove(h.root, path) ?=> |_| "cannot remove \(path)"
         std.file.write(h.root, path, data) ?=> |_| "cannot write \(path)"
-        n += 1
     }
-    Ok(n)
+    Ok(())
 }
 
 /// A build with a selection judges it even when all the other code is saved, and changes nothing
@@ -1031,21 +1051,20 @@ fn warm(h: Host) -> Result[(), String] waits {
         digests(h, saved)? == before,
         "a build with a selection changed what is saved",
     )?
-    let pages = damage(h, before)?
-    tool.verdict.expect(pages > 0, "no compiled function is saved")?
+    let objects = saved_objects(h, before)?
+    tool.verdict.expect(!list.is_empty(objects), "no compiled function is saved")?
+    damage(h, objects)?
     let damaged = digests(h, saved)?
     let (again, all) = counts(build(["--selection", CHOICE], "pick-cold")?)?
     tool.verdict.expect(again == 0, "\(again) functions came from damaged files")?
     tool.verdict.expect(few < all, "a build with a selection checked all \(all) bodies again")?
     tool.verdict.expect(digests(h, saved)? == damaged, "a build with a selection repaired a file")?
-    let _ = damage(h, before)?
-    tool.verdict.expect(digests(h, saved)? == before, "could not restore the saved pages")?
+    damage(h, objects)?
+    tool.verdict.expect(digests(h, saved)? == before, "could not restore the saved objects")?
     let mut unproved = 0u64
-    for (path, digest) in before {
-        let one: List[(String, String)] = [(clone(path), clone(digest))]
-        if damage(h, one)? == 0 {
-            continue
-        }
+    for (path, last) in objects {
+        let one: List[(String, u64)] = [(clone(path), last)]
+        damage(h, one)?
         let marked = digests(h, saved)?
         let (kept, checked) = counts(build(["--selection", CHOICE], "pick-part")?)?
         if kept == first && checked > few {
@@ -1053,19 +1072,25 @@ fn warm(h: Host) -> Result[(), String] waits {
         }
         tool.verdict.expect(
             image(h, "updates/pick-part")?
-                == image(h, "updates/pick-cold")?, "the program depends on \(path)",
+                == image(
+                    h,
+                    "updates/pick-cold",
+                )?, "the program depends on the object before \(last)",
         )?
         tool.verdict.expect(
-            digests(h, saved)? == marked, "a build with a selection repaired \(path)",
+            digests(h, saved)?
+                == marked, "a build with a selection repaired the object before \(last)",
         )?
-        let _ = damage(h, one)?
+        damage(h, one)?
     }
     tool.verdict.expect(unproved > 0, "no saved check was read")?
-    tool.verdict.expect(digests(h, saved)? == before, "a saved page stayed damaged")?
+    tool.verdict.expect(digests(h, saved)? == before, "a saved object stayed damaged")?
     let restored = counts(build(["--selection", CHOICE], "pick-restored")?)?
-    tool.verdict.expect(restored == (first, few), "the restored pages did not restore reuse")?
-    stdout.write(h.out, "Restored \(pages) saved pages and reused \(first) functions\n")
-        ?=> |_| "cannot report restored pages"
+    tool.verdict.expect(restored == (first, few), "the restored objects did not restore reuse")?
+    stdout.write(
+        h.out, "Restored \(list.len(objects)) saved objects and reused \(first) functions\n",
+    )
+        ?=> |_| "cannot report restored objects"
     tool.verdict.expect(
         image(h, "updates/pick-warm")? == image(h, "updates/pick-cold")?,
         "the program depends on what is saved",
