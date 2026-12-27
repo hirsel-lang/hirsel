@@ -177,8 +177,8 @@ When records were overwritten before the cursor caught up, `tail` reports a gap 
 continues from the host's resynced cursor. A serving group whose host does not have
 telemetry enabled is refused with `invalid_input`.
 
-`hirsel rollback --revision REV [--plan] [--plan-out FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--request-id D] [--json]`
-returns an App to the earlier deployment revision `REV`, without `app.hirsel` on disk. `REV` is the
+`hirsel rollback --revision REV [--plan] [--plan-out FILE] [--context NAME|/FILE] [--request-id D] [--json]`
+plans the return of an App to the earlier deployment revision `REV`, without `app.hirsel` on disk. `REV` is the
 64-character hexadecimal digest of one of the 7 revisions before the current head. The host keeps the
 code of those revisions, and refuses the current head, an older revision and an unknown one before it
 writes anything ([launch.md](launch.md#release-recipe-and-host-assembly)). `--plan` gives the same
@@ -200,9 +200,9 @@ source deploy that leaves a member out, it keeps running and keeps its Store. Th
 gets its release of `REV` back. A rollback that needs a group which has since been retired is refused.
 [Installed Apps](app.md#installing-an-app-archive) retire and restore members instead.
 
-Save and review the rollback with `hirsel rollback --revision REV --plan-out rollback.json`. Submit
-exactly that plan with `hirsel op decide @rollback.json`. Without `--plan` or `--plan-out`, a source
-App's rollback is submitted at once.
+The command only plans: it exits 0 with `Planned`, or `AlreadyAt` if nothing would change, and the App
+stays as it is. Save the plan with `--plan-out rollback.json`, review it, and submit exactly that plan
+with `hirsel op decide @rollback.json [--wait]`.
 
 ## Debug commands
 
