@@ -2381,6 +2381,9 @@ fn scan(
                 pc += tail
                 need(code, pc, 4)?
                 pc += 4
+            } else if op == 0xF7 && group == 4 && wide {
+                // The one form of the group with a factor in memory.
+                pc += modrm_tail(code, pc)?
             } else if code[pc] >> 6 != 3 || op == 0xF7 && group == 1 {
                 return Error(Undecodable(at: at))
             } else {
@@ -2783,7 +2786,7 @@ fn x86_sites(
                 return Error(Unreferenced(insn: x.at))
             }
         }
-        if x.opcode == 0xFF && is_jump(m, x) && !x86_table(m, lengths, x.at) {
+        if x.opcode == 0xFF && is_jump(m, x) && !x86_table(m, lengths, insns, x.at) {
             return Error(BranchTarget(insn: x.at))
         }
         let Some(d) = x.rel else {
@@ -2878,42 +2881,106 @@ fn table_entries(m: member.Member, at: u64, count: u64) -> Option[List[u64]] {
     Some(take out)
 }
 
-// Whether the jump at `at` takes an index that was compared to the last slot of a table, all
-// of whose entries name instructions.
-fn x86_table(m: member.Member, lengths: List[u64], at: u64) -> bool {
-    if at < 24 {
-        return false
+// The last slot that the compare and branch right before `lea` let `index` name.
+fn compared_index(m: member.Member, lengths: List[u64], lea: u64, index: u8) -> Option[u64] {
+    if lea < 10 {
+        return None
     }
-    let short = length_at(lengths, at - 24) == 4
-    if !short && at < 27 {
-        return false
+    let short = length_at(lengths, lea - 10) == 4
+    if !short && lea < 13 {
+        return None
     }
-    let cmp = if short {
-        at - 24
+    let above = lea - 6
+    let (cmp, form): (u64, u8) = if short {
+        (lea - 10, 0x83)
     } else {
-        at - 27
+        (lea - 13, 0x81)
     }
-    let (above, lea, load, add) = (at - 20, at - 14, at - 7, at - 3)
+    if length_at(lengths, cmp) != above - cmp
+        || length_at(lengths, above) != 6
+        || code_byte(m, cmp) != 0x48 | (index >> 3)
+        || code_byte(m, cmp + 1) != form
+        || code_byte(m, cmp + 2) != 0xF8 | (index & 7)
+        || code_byte(m, above) != 0x0F
+        || code_byte(m, above + 1) != 0x87 {
+        return None
+    }
+    if !short {
+        return Some(code_word(m, cmp + 3))
+    }
+    let span = code_byte(m, cmp + 3)
+    if span > 127 {
+        return None
+    }
+    Some(int.widen(span))
+}
+
+// The most the instruction right before `lea` leaves in `index`, or in rax when a copy of it
+// stands between. No branch may enter past that instruction, as it would skip the bound.
+fn masked_index(
+    m: member.Member,
+    lengths: List[u64],
+    insns: List[Insn],
+    lea: u64,
+    index: u8,
+) -> Option[u64] {
+    let code = m.sections[member.code_section(m)?].start
+    let mut end = lea
+    let mut from = insn_before(lengths, end)?
+    let mut held = index
+    if index == machine.R10
+        && end - from == 3
+        && code_byte(m, from) == 0x49
+        && code_byte(m, from + 1) == 0x89
+        && code_byte(m, from + 2) == 0xC2 {
+        held = machine.RAX
+        end = from
+        from = insn_before(lengths, end)?
+    }
+    let most = most_left(m.bytes, code + from, code + end, held)?
+    for x in insns {
+        if let Some(d) = x.rel {
+            let to: u64 = int.truncate(int.wrapping_add(int.truncate::[u64, i64](x.at + x.len), d))
+            if to > from && to <= lea + 14 {
+                return None
+            }
+        }
+    }
+    Some(most)
+}
+
+fn insn_before(lengths: List[u64], end: u64) -> Option[u64] {
+    for n in 1u64 .. 16 {
+        if n > end {
+            return None
+        }
+        let size = length_at(lengths, end - n)
+        if size != 0 {
+            return if size == n {
+                Some(end - n)
+            } else {
+                None
+            }
+        }
+    }
+    None
+}
+
+// Whether the jump at `at` takes an index that cannot pass the last slot of a table, all of
+// whose entries name instructions.
+fn x86_table(m: member.Member, lengths: List[u64], insns: List[Insn], at: u64) -> bool {
+    if at < 14 {
+        return false
+    }
+    let (lea, load, add) = (at - 14, at - 7, at - 3)
     let rex = code_byte(m, load)
     let slot = code_byte(m, load + 3)
-    let form: u8 = if short {
-        0x83
-    } else {
-        0x81
-    }
     let index = ((rex & 2) << 2) | ((slot >> 3) & 7)
     if index == machine.RAX
         || index == machine.RSP
-        || length_at(lengths, cmp) != above - cmp
-        || length_at(lengths, above) != 6
         || length_at(lengths, lea) != 7
         || length_at(lengths, load) != 4
         || length_at(lengths, add) != 3
-        || code_byte(m, cmp) != 0x48 | ((rex >> 1) & 1)
-        || code_byte(m, cmp + 1) != form
-        || code_byte(m, cmp + 2) != 0xF8 | ((slot >> 3) & 7)
-        || code_byte(m, above) != 0x0F
-        || code_byte(m, above + 1) != 0x87
         || code_byte(m, lea) != 0x48
         || code_byte(m, lea + 1) != 0x8D
         || code_byte(m, lea + 2) != 0x05
@@ -2926,12 +2993,11 @@ fn x86_table(m: member.Member, lengths: List[u64], at: u64) -> bool {
         || code_byte(m, add + 2) != 0xD0 {
         return false
     }
-    let span = if short {
-        int.widen(code_byte(m, cmp + 3))
+    let span = if let Some(n) = compared_index(m, lengths, lea, index) {
+        n
+    } else if let Some(n) = masked_index(m, lengths, insns, lea, index) {
+        n
     } else {
-        code_word(m, cmp + 3)
-    }
-    if short && span > 127 {
         return false
     }
     let by = signed_bits(int.truncate(code_word(m, lea + 3)), 32)

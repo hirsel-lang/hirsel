@@ -2677,3 +2677,136 @@ fn simd_aes_round_and_clmul_lower_to_hardware_with_cpu_feature_gate() -> Result[
     }
     Ok(())
 }
+
+fn way_word(i: u64, x: u64) -> u64 {
+    match i % 3 {
+        0 => x ^ (1000 + i),
+        1 => int.wrapping_add(x, 77 * i),
+        _ => int.wrapping_sub(x, 31 * i),
+    }
+}
+
+// A match on `key` with arms 0 to `count` less one, each with its own work, and a last `_`.
+// The last keeps `w` past the match if it is `kept`.
+fn way_member(key: String, count: u64, kept: bool, v3: bool) -> member.Member {
+    let mut src = "fn f(w: u64, x: u64) -> u64 {\n    match \(key) {\n"
+    for i in 0u64 .. count {
+        let work = match i % 3 {
+            0 => "x ^ \(1000 + i)",
+            1 => "int.wrapping_add(x, \(77 * i))",
+            _ => "int.wrapping_sub(x, \(31 * i))",
+        }
+        string.push(mut src, "        \(i) => \(work),\n")
+    }
+    string.push(
+        mut src,
+        if kept {
+            "        _ => w ^ x,\n    }\n}\n"
+        } else {
+            "        _ => x >> 3,\n    }\n}\n"
+        },
+    )
+    tier_member(do_rewrite_bodies(src, [clone(cost_bodies(src)[0])])[0], v3)
+}
+
+// The code offset of a member's one jump through a table.
+fn table_jump(m: member.Member) -> u64 {
+    let code = code_of(m)
+    let mut found: List[u64] = []
+    for insn in decoded(code) {
+        if insn.opcode == 0xFF && insn.len == 2 && code[insn.at + 1] == 0xE0 {
+            list.push(mut found, insn.at)
+        }
+    }
+    assert(list.len(found) == 1)
+    found[0]
+}
+
+@test
+fn x86_a_table_drops_its_compare_only_when_no_key_can_pass_it() {
+    let cases: List[
+        (String, u64, u64, bool),
+    ] = [
+        ("w & 7", 7, 7, false),
+        ("w & 7", 8, 7, false),
+        ("w & 7", 12, 7, false),
+        ("w & 7", 6, 7, true),
+        ("w & 15", 8, 15, true),
+        ("w", 8, int.U64_MAX, true),
+        ("w & 511", 511, 511, false),
+        ("w & 511", 510, 511, true),
+        ("int.truncate::[u64, u8](w)", 255, 255, false),
+        ("int.truncate::[u64, u8](w)", 200, 255, true),
+    ]
+    for (key, count, mask, guarded) in cases {
+        for (kept, v3) in [(false, false), (false, true), (true, false), (true, true)] {
+            let m = way_member(key, count, kept, v3)
+            let code = code_of(m)
+            let at = table_jump(m)
+            let compared = code[at - 20] == 0x0F && code[at - 19] == 0x87
+            assert(compared == guarded, "\(key) over \(count) arms")
+            let mut probes: List[u64] = [int.U64_MAX, 1u64 << 63, (1u64 << 32) | 5, 0x1_0000_0100]
+            for w in 0u64 .. count + 10 {
+                list.push(mut probes, w)
+                list.push(mut probes, w | (1u64 << 40))
+            }
+            for w in probes {
+                let x = 0x9123_4567_89AB_CDEFu64
+                let i = w & mask
+                let want = if i < count {
+                    way_word(i, x)
+                } else if kept {
+                    w ^ x
+                } else {
+                    x >> 3
+                }
+                let jumps: u64 = if guarded && i >= count {
+                    0
+                } else {
+                    1
+                }
+                assert(byte_run(m, 0x40_0000, [w, x]) == (want, 0, jumps), "\(key) of \(w)")
+            }
+        }
+    }
+}
+
+@test
+fn x86_a_table_without_a_compare_is_refused_unless_its_key_is_masked_to_it() {
+    let m = way_member("w & 7", 7, true, false)
+    let code = m.sections[option.unwrap(member.code_section(m))].start
+    let at = table_jump(m)
+    let mut mask = 0u64
+    for insn in decoded(code_of(m)) {
+        if insn.at < at && insn.opcode == 0x83 {
+            mask = insn.at
+        }
+    }
+    // `and rax, 7`, whose number is its last byte.
+    assert(list.word_le::[u32](m.bytes, code + mask) == 0x07E08348)
+    assert(checked_with(m, []) == Ok(()))
+    assert(table_refused(with_word(m, code + mask, 8 << 24), at))
+    assert(table_refused(with_word(m, code + mask, 0xF1 << 24), at))
+    // `or rax, 7`, then `and rcx, 7`.
+    assert(table_refused(with_word(m, code + mask, int.wrapping_sub(0u32, 0x18 << 16)), at))
+    assert(table_refused(with_word(m, code + mask, 1 << 16), at))
+    let table = code + at - 7 + int.widen(list.word_le::[u32](m.bytes, code + at - 11))
+    for slot in 0u64 .. 8 {
+        assert(table_refused(with_word(m, table + 4 * slot, 1), at))
+    }
+    // A jump past the mask, in place of the copy before it.
+    assert(code_of(m)[mask - 3] == 0x48 && code_of(m)[mask - 2] == 0x89)
+    let mut past = clone(m)
+    past.bytes[code + mask - 3] = 0xEB
+    past.bytes[code + mask - 2] = 5
+    past.bytes[code + mask - 1] = 0x90
+    let mut insns: List[u64] = []
+    for start in m.exec.insns {
+        list.push(mut insns, start)
+        if start == mask - 3 {
+            list.push(mut insns, mask - 1)
+        }
+    }
+    past.exec.insns = take insns
+    assert(table_refused(past, at))
+}

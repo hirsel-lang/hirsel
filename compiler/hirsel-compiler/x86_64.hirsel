@@ -4371,8 +4371,16 @@ fn encode_entry(
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
     scratch.tail.block = int.U64_MAX
+    let mut sunk: Option[machine.Plan] = None
+    if !v3 {
+        sunk = sink_factors(p, exits)
+    }
     let out = encode_entry_with(
-        p,
+        if let Some(q) = view sunk {
+            view q
+        } else {
+            view p
+        },
         id,
         revision,
         callback,
@@ -4882,7 +4890,7 @@ fn encode_entry_with(
             }
             if j == table_at {
                 if let Some(exit) = view exits.tables[i] {
-                    table_exit(mut a, p, At(block: i, op: j), exit)?
+                    table_exit(mut a, p, At(block: i, op: j), starts[i], exit)?
                     break
                 }
             }
@@ -6515,24 +6523,58 @@ fn count_fast(mut a: Asm, index: u32, n: u64, mut overflow: List[bool]) -> Resul
     insn(mut a, b"\x75\xec")
 }
 
-fn table_exit(mut a: Asm, p: machine.Plan, at: At, exit: LookupExit) -> Result[(), EncodeFault] {
+fn table_exit(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    from: u64,
+    exit: LookupExit,
+) -> Result[(), EncodeFault] {
     match view exit.table {
         Results(
             dst: dst,
             to: to,
             values: values,
         ) => lookup_exit(mut a, p, at, exit.src, dst, to, values),
-        Jumps(
-            low: low,
-            span: span,
-            other: other,
-            to: ways,
-        ) => jump_exit_ops(mut a, p, at, exit.src, low, span, other, ways),
+        Jumps(low: low, span: span, other: other, to: ways) => {
+            let most = if low == 0 {
+                table_key(a, p, at, from, exit)
+            } else {
+                None
+            }
+            jump_exit_ops(mut a, p, at, exit.src, low, span, other, ways, most)
+        }
     }
 }
 
+// The most the key of the table at `at` can be, as the instruction right before it leaves it.
+// The code of this block starts at `from`.
+fn table_key(a: Asm, p: machine.Plan, at: At, from: u64, exit: LookupExit) -> Option[u64] {
+    let ops = view p.blocks[at.block].ops
+    let k = preceding_op(ops, at.op)?
+    let mut o = ops[k]
+    if let Some((i, load)) = exit.input && i == k {
+        o = load
+    }
+    let machine.ArithImm(op: machine.And, dst: made, ..)
+        | machine.LoadAt(dst: made, width: 1, signed: false, ..)
+        | machine.LoadNarrow(dst: made, width: 1, signed: false)
+        | machine.Extend(dst: made, width: 1, signed: false, ..) = o else {
+        return None
+    }
+    if made != exit.src || list.is_empty(a.insns) {
+        return None
+    }
+    let last = a.insns[list.len(a.insns) - 1]
+    if last < from {
+        return None
+    }
+    direct_check.most_left(a.bytes, last, list.len(a.bytes), made)
+}
+
 // Each entry is the way from the table to its block, so the member needs no reference to
-// itself.
+// itself. A key of at most `most` that the table holds needs no compare, and one key past its
+// last slot takes a slot of its own. The check of the bytes finds that bound again.
 fn jump_exit_ops(
     mut a: Asm,
     p: machine.Plan,
@@ -6542,7 +6584,19 @@ fn jump_exit_ops(
     span: u64,
     other: u64,
     ways: List[u64],
+    most: Option[u64],
 ) -> Result[(), EncodeFault] {
+    let mut slots = ir.dup(ways)
+    let bounded = if let Some(top) = most {
+        if top == span + 1 && top < 1024 {
+            if let machine.Fail(..) = p.blocks[other].kind {} else {
+                ir.push(mut slots, other)
+            }
+        }
+        top < list.len(slots)
+    } else {
+        false
+    }
     let mut index = src
     if low != 0 {
         index = machine.R10
@@ -6578,13 +6632,15 @@ fn jump_exit_ops(
         index = machine.R10
         op(mut a, p, at, machine.Move(dst: machine.Reg(index), src: machine.Reg(src)))?
     }
-    op(mut a, p, at, machine.CmpImm(left: index, imm: ir.narrow(span)))?
-    op(mut a, p, at, machine.Branch(cond: machine.Above, to: other))?
+    if !bounded {
+        op(mut a, p, at, machine.CmpImm(left: index, imm: ir.narrow(span)))?
+        op(mut a, p, at, machine.Branch(cond: machine.Above, to: other))?
+    }
     start(mut a)
     for x in b"\x48\x8d\x05" {
         byte(mut a, x)?
     }
-    ir.push(mut a.jumps, (list.len(a.bytes), ir.dup(ways)))
+    ir.push(mut a.jumps, (list.len(a.bytes), take slots))
     le32(mut a, 0)?
     start(mut a)
     byte(mut a, rex(true, machine.R10, 0) | ((index >> 3) << 1))?

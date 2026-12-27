@@ -4126,6 +4126,108 @@ fn loaded_factor(ops: List[machine.Op], k: u64, r: u8) -> Option[(u8, u64)] {
     None
 }
 
+// The register and place of the word that op `k` loads, and the op after the product of it and
+// the word in `r`, if rax can hold that word when the place is read.
+fn second_factor(ops: List[machine.Op], k: u64, r: u8) -> Option[(u8, machine.Sum, u64)] {
+    let machine.LoadAt(dst: s, at: y, width: 8, ..) = ops[k] else {
+        return None
+    }
+    if s >= 16 || y.base == machine.RAX || y.index == machine.RAX || y.base == r || y.index == r {
+        return None
+    }
+    let mut after = k + 1
+    let (other, end) = loaded_factor(ops, next_op(ops, mut after)?, s)?
+    if other != r {
+        return None
+    }
+    Some((s, y, end))
+}
+
+// The loads of both factors of the product at op `u`, as (first, second), with the second
+// right before the copies the product reads, if the first can move down to it.
+fn factor_loads(p: machine.Plan, ops: List[machine.Op], u: u64) -> Option[(u64, u64)] {
+    let machine.Wide(op: machine.UMul) = ops[u] else {
+        return None
+    }
+    let next = preceding_op(ops, u)?
+    let pair = preceding_op(ops, next)?
+    let second = preceding_op(ops, pair)?
+    let machine.LoadAt(dst: r, at: x, width: 8, ..) = ops[second] else {
+        return None
+    }
+    if r >= 16 || x.base == machine.RAX || x.index == machine.RAX {
+        return None
+    }
+    let (other, _) = loaded_factor(ops, pair, r)?
+    if other == machine.RAX {
+        return None
+    }
+    let (mut reads, mut writes) = reg_effect(p, ops, second)
+    let mut k = second
+    loop {
+        k = preceding_op(ops, k)?
+        let (read, wrote) = reg_effect(p, ops, k)
+        if let machine.LoadAt(dst: d, width: 8, ..) = ops[k] && d == other {
+            if reads & wrote != 0 || writes & (read | wrote) != 0 {
+                return None
+            }
+            return Some((k, second))
+        }
+        let (
+            machine.LoadAt(..)
+                | machine.Address(..)
+                | machine.Imm(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.Extend(..)
+                | machine.Move(dst: machine.Reg(_), ..)
+        ) = ops[k] else {
+            return None
+        }
+        reads = reads | read
+        writes = writes | wrote
+    }
+}
+
+// The plan with the load of a wide product's first factor right before that of its second,
+// where the product can read the second from memory. Only loads and sums of words are passed,
+// so memory is the same at both places. Nothing if no load moves.
+fn sink_factors(p: machine.Plan, exits: NativeExits) -> Option[machine.Plan] {
+    let mut out: Option[machine.Plan] = None
+    for i in 0u64 .. list.len(p.blocks) {
+        if !list.is_empty(exits.tables) && option.is_some(exits.tables[i]) {
+            continue
+        }
+        for u in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Wide(op: machine.UMul) = p.blocks[i].ops[u] else {
+                continue
+            }
+            let ops = if let Some(q) = view out {
+                view q.blocks[i].ops
+            } else {
+                view p.blocks[i].ops
+            }
+            let Some((first, second)) = factor_loads(p, ops, u) else {
+                continue
+            }
+            if preceding_op(ops, second) == Some(first) {
+                continue
+            }
+            if option.is_none(out) {
+                out = Some(clone(p))
+            }
+            if let Some(mut q) = out {
+                let load = q.blocks[i].ops[first]
+                for k in first + 1 .. second {
+                    q.blocks[i].ops[k - 1] = q.blocks[i].ops[k]
+                }
+                q.blocks[i].ops[second - 1] = load
+            }
+        }
+    }
+    take out
+}
+
 fn scalar_operand(
     mut a: Asm,
     p: machine.Plan,
@@ -4146,6 +4248,19 @@ fn scalar_operand(
     }
     if let machine.LoadAt(dst: r, at: x, width: width, signed: signed) = ops[j] {
         // The product with BMI2 names both of its results instead.
+        if !v3 && r < 16 && width == 8 {
+            if let Some((s, y, end)) = second_factor(ops, k, r) {
+                if end <= limit
+                    && (r == machine.RDX || dead_word(p, mut ins, mut scratch, i, end, r))
+                    && (s == machine.RDX || dead_word(p, mut ins, mut scratch, i, end, s))
+                    && dead_word(p, mut ins, mut scratch, i, end, machine.R10) {
+                    let load = machine.LoadAt(dst: machine.RAX, at: x, width: 8, signed: signed)
+                    op(mut a, p, At(block: i, op: j), load)?
+                    sum_op(mut a, (false, true, [0xF7]), 4, y)?
+                    return Ok(Some(end))
+                }
+            }
+        }
         if !v3 && r < 16 {
             if let Some((other, end)) = loaded_factor(ops, k, r) {
                 if end <= limit
