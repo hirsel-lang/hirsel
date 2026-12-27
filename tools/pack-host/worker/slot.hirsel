@@ -158,78 +158,83 @@ fn pack_same(a: u64, b: u64, n: u64) -> bool noalloc {
     i == n
 }
 
-// A file with the text of the image, shared with a running Place that has the same text, or
-// zero where each Place keeps its own copy.
+// Reads and drops the rest of a plan that does not fit, so that the launcher can finish
+// sending and take the refusal.
 @private_kernel
-fn pack_text(host: u64, text: u64, size: u64) -> u64 noalloc {
-    let mut file = 0
-    let mut q = rt.borrow(PackHost, host).head
-    while q != 0 && file == 0 {
-        let peer = rt.borrow(PackedSlot, q)
-        if peer.text_file != 0
-            && peer.text_size == size
-            && pack_same(peer.text, text, size) {
-            file = pack_pin(peer.text_file)
+fn pack_skip(channel: u64, size: u64) -> u64 noalloc {
+    let page = rt.stack_alloc(4096, 8)
+    let mut left = size
+    let mut ok = true
+    while ok && left != 0 {
+        let part = if left < 4096 {
+            left
+        } else {
+            4096
         }
-        q = peer.next
+        ok = pack_read(channel, page, part)
+        left = left - part
     }
-    if file == 0 {
-        file = pack_text_file(text, size)
+    if ok {
+        11
+    } else {
+        pack_refused(8, 0)
     }
-    file
 }
 
-// The checker relocates against a zero base. Only absolute pointers need
-// the worker's mapping address. Text is never writable while executable.
+// Maps the text from the slot's file, or from the file of a running Place that has the
+// same text.
 @private_kernel
-fn pack_map(host: u64, p: u64) -> bool noalloc {
+fn pack_text(host: u64, p: u64) -> bool noalloc {
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let size = slot.text_size
+    let mut ok = pack_text_map(slot.text, size, slot.text_file)
+    let mut q = rt.borrow(PackHost, host).head
+    while ok && q != 0 {
+        let peer = rt.borrow(PackedSlot, q)
+        q = peer.next
+        if peer.text_file != 0
+            && peer.text_size == size
+            && pack_same(peer.text, slot.text, size) {
+            let file = pack_pin(peer.text_file)
+            let closed = c.hirsel_core_host_close(slot.text_file)
+            slot.text_file = file
+            ok = rt.sys_errno(file) == 0 && pack_text_map(slot.text, size, file)
+            q = 0
+        }
+    }
+    ok
+}
+
+// Reads the image that follows the plan's lists into a mapping of its own. The checker
+// relocates against a zero base. Only absolute pointers need the worker's mapping address.
+// Text is never writable while executable.
+@private_kernel
+fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
     let slot = rt.borrow_mut(PackedSlot, p)
     let plan = slot.plan
-    let ng = rt.load64(plan + 16)
-    let nb = rt.load64(plan + 144)
-    let nt = rt.load64(plan + 24)
-    let nd = rt.load64(plan + 32)
-    let ni = rt.load64(plan + 40)
-    let nf = rt.load64(plan + 48)
-    let imports = plan + 152 + ng + nb
-    let fixes = imports + ni * 4
-    let text = fixes + nf * 4
     let offset = c.hirsel_core_pack_data_offset(nt, pack_mac())
     let size = offset + nd
-    let rows = c.hirsel_core_pack_rows()
-    // Each count fits the plan, so none of the sums above can wrap.
-    let mut ok = ng <= slot.n
-        && nb <= slot.n
-        && ni <= slot.n
-        && nf <= slot.n
-        && nt <= slot.n
-        && nd <= slot.n
-        && nt != 0
-        && nd >= pack_slots()
-        && text + nt + nd == plan + slot.n
-        && rt.load64(plan + 56) < nt
-        && rt.load64(plan + 64) < nt
-        && rt.load64(plan + 104) < nt
-        && pack_word(rt.load64(plan + 88), nd)
-        && pack_word(rt.load64(plan + 96), nd)
-    if ok {
-        let base = pack_pages(size)
-        ok = rt.sys_errno(base) == 0
-        if ok {
-            slot.text = base
-            slot.data = base + offset
-            slot.extent = size
-            let totals = rt.borrow_mut(PackHost, host)
-            totals.images = totals.images + size
-            c_void.hirsel_core_pack_memory_image(size, true)
-            slot.text_file = pack_text(host, text, nt)
-            slot.text_size = nt
-            if slot.text_file == 0 {
-                rt.copy(base, text, nt)
-            } else {
-                ok = rt.sys_errno(slot.text_file) == 0 && pack_text_map(base, nt, slot.text_file)
-            }
-            rt.copy(slot.data, text + nt, nd)
+    let base = pack_pages(size)
+    let mut code = pack_refused(8, 0)
+    if rt.sys_errno(base) != 0 {
+        code = pack_skip(slot.channel, nt + nd)
+    } else {
+        slot.text = base
+        slot.data = base + offset
+        slot.extent = size
+        slot.text_size = nt
+        let totals = rt.borrow_mut(PackHost, host)
+        totals.images = totals.images + size
+        c_void.hirsel_core_pack_memory_image(size, true)
+        if pack_text_read(slot.channel, base, nt, p + rt.offset_of(PackedSlot, text_file))
+            && pack_read(slot.channel, slot.data, nd) {
+            let mut ok = slot.text_file == 0
+                || (rt.sys_errno(slot.text_file) == 0 && pack_text(host, p))
+            let ni = rt.load64(plan + 40)
+            let nf = rt.load64(plan + 48)
+            let imports = plan + 152 + rt.load64(plan + 16) + rt.load64(plan + 144)
+            let fixes = imports + ni * 4
+            let rows = c.hirsel_core_pack_rows()
             let mut i = 0
             while ok && i < ni {
                 let row = rt.load32(imports + i * 4)
@@ -251,21 +256,66 @@ fn pack_map(host: u64, p: u64) -> bool noalloc {
                 i = i + 1
             }
             ok = ok && pack_seal(base, offset, slot.data, nd)
-            if ok {
-                // The run reads the plan's head and lists. The image is mapped.
-                let kept = text - plan
-                let head = c.calloc(1, kept)
-                if head != 0 {
-                    rt.copy(head, plan, kept)
-                    c_void.free(plan)
-                    slot.plan = head
-                    totals.records = totals.records - (slot.n - kept)
-                    slot.n = kept
-                }
+            code = if ok {
+                0
+            } else if rt.sys_errno(slot.text_file) != 0 {
+                pack_refused(9, 0)
+            } else {
+                11
             }
         }
     }
-    ok
+    code
+}
+
+// Reads the plan from the channel and maps its image. Answers 0 or a refusal, which is
+// check 8 if the channel ended first.
+@private_kernel
+fn pack_load(host: u64, p: u64) -> u64 noalloc {
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let n = slot.n
+    let head = rt.stack_alloc(152, 8)
+    let mut code = pack_refused(8, 0)
+    if pack_read(slot.channel, head, 152) {
+        let ng = rt.load64(head + 16)
+        let nb = rt.load64(head + 144)
+        let nt = rt.load64(head + 24)
+        let nd = rt.load64(head + 32)
+        let ni = rt.load64(head + 40)
+        let nf = rt.load64(head + 48)
+        // Each count fits the plan, so none of the sums can wrap.
+        let fits = ng <= n
+            && nb <= n
+            && ni <= n
+            && nf <= n
+            && nt <= n
+            && nd <= n
+            && nt != 0
+            && nd >= pack_slots()
+            && 152 + ng + nb + ni * 4 + nf * 4 + nt + nd == n
+            && rt.load64(head + 56) < nt
+            && rt.load64(head + 64) < nt
+            && rt.load64(head + 104) < nt
+            && pack_word(rt.load64(head + 88), nd)
+            && pack_word(rt.load64(head + 96), nd)
+        if fits {
+            // The run reads the plan's head and lists. Only they stay outside the image.
+            let kept = n - nt - nd
+            slot.plan = c.calloc(1, kept)
+            if slot.plan != 0 {
+                slot.n = kept
+                let totals = rt.borrow_mut(PackHost, host)
+                totals.records = totals.records + kept
+                rt.copy(slot.plan, head, 152)
+                if pack_read(slot.channel, slot.plan + 152, kept - 152) {
+                    code = pack_map(host, p, nt, nd)
+                }
+            }
+        } else {
+            code = pack_skip(slot.channel, n - 152)
+        }
+    }
+    code
 }
 
 // The host's failure 10, the check that refused in the next byte and a value above them.

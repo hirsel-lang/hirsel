@@ -1,6 +1,7 @@
 /* The worker maps each plan or refuses it with 11 before any write outside the image.
    The launch words are empty, so a mapped plan is refused later with 10, whose next byte
    is the check: 10 for launch words that are not valid.
+   A socket cannot hold the text, so a refusal must take the whole plan first.
    ROWS is the number of rows in the compiler's function table. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -15,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { SLOTS = ROWS*8, TEXT = 4096, DATA = SLOTS+64, HEAD = 152 };
+enum { SLOTS = ROWS*8, TEXT = 1<<18, DATA = SLOTS+64, HEAD = 152 };
 enum { MAPPED = 10 | 10 << 8, REFUSED = 11 };
 enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, PREPARE, BINDINGS = 18 };
 static int pool;
@@ -107,7 +108,7 @@ int main(int argc, char **argv) {
     const struct { int field; uint64_t unit; } counts[] = {{GRANTS,1},{NT,1},{ND,1},{NI,4},{NF,4},{BINDINGS,1}};
     for (int a=0; a<6; ++a) for (int b=0; b<6; ++b) {
         if (a == b) continue;
-        for (uint64_t skew=1<<14; skew; skew<<=10) {
+        for (uint64_t skew=TEXT*4; skew; skew<<=10) {
             uint64_t bad[HEAD/8];
             memcpy(bad,head,sizeof bad);
             bad[counts[a].field] += skew/counts[a].unit;
