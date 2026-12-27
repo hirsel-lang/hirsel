@@ -57,7 +57,9 @@ It prints `HIRSEL_CONFINED=1` and nothing else.
   rights. Any other program is refused.
 * **Rights and limits:** no capabilities, no new privileges, no core file, and the limits
   given. Memory is 16777216 to 140737488355328 bytes of address space, CPU time 1 to 86400
-  seconds and open descriptors 3 to 65536, none above the caller's hard limits.
+  seconds and open descriptors 3 to 65536, none above the caller's hard limits. Reserved
+  space counts as memory: glibc can reserve 128 MiB for each thread that allocates, besides
+  its stack, and a thread that no longer fits fails to start with `EAGAIN`.
 * **Environment:** exactly `HIRSEL_CONFINED=1`.
 * **Descriptors:** 0, 1 and 2 only. `verify` accepts pipes and the null device. `run` also
   accepts files, other character devices and Unix sockets, which the helper can then use.

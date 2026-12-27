@@ -54,6 +54,10 @@ static void push(Words *w, const char *word) {
     w->argv[w->n] = NULL;
 }
 static void pushes(Words *w, char *const *more) { while (*more) push(w, *more++); }
+static void drop_word(Words *w, const char *word, const char *with) {
+    for (unsigned i = 0; i < w->n; ++i) if (!strcmp(w->argv[i], word)) { w->argv[i] = (char *)with; return; }
+    assert(false);
+}
 
 static void complain(const char *what) {
     fprintf(stderr, "confine: %s: status %d, %zu bytes, stderr %s\n", what, result.code, result.n, result.err);
@@ -297,11 +301,13 @@ static void escapes(Words confined, bool verify) {
     assert(held > 20);
 }
 
-// The payload spans several pipe buffers, and the helper decodes it on four threads.
+// The payload spans several pipe buffers, and the helper decodes it on four threads. glibc
+// reserves up to 128 MiB for each one that allocates, which 256 MiB cannot always hold.
 static void decodes(Words w, const char *self) {
     static char data[200001];
     for (size_t i = 0; i < sizeof data; ++i) data[i] = (char)(i * 71 ^ i >> 8);
     lay_out();
+    drop_word(&w, "--memory=268435456", "--memory=1073741824");
     push(&w, "decode"); push(&w, "1"); push(&w, "1"); push(&w, self);
     launch(&w, NULL, data, sizeof data);
     bool same = !result.code && result.n == sizeof data;
@@ -593,10 +599,6 @@ static Words contained(char **tools, const char *without, char *const *more, boo
     return w;
 }
 
-static void drop_word(Words *w, const char *word, const char *with) {
-    for (unsigned i = 0; i < w->n; ++i) if (!strcmp(w->argv[i], word)) { w->argv[i] = (char *)with; return; }
-    assert(false);
-}
 static void file_input(void) { dup2(open("open/font", O_RDONLY), 0); }
 
 static void verifies(char **tools) {

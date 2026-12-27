@@ -32,7 +32,12 @@
 // One attempt per run. Exit 0 means it worked, 99 that the kernel refused it, and any other
 // code that the attempt was never made. The harness judges the effect from outside.
 #define TRY(e) do { if ((long)(e) < 0) return 99; } while (0)
-#define NEED(e) do { if ((long)(e) < 0) return 97; } while (0)
+#define NEED(e, call) do { if ((long)(e) < 0) return broken(97, call); } while (0)
+
+static int broken(int code, const char *call) {
+    dprintf(2, "%s: %s\n", call, strerror(errno));
+    return code;
+}
 
 static pid_t victim;
 static int port;
@@ -81,7 +86,7 @@ static int dial(int family) {
 static int again(void) {
     int fd = open(self, O_RDONLY);
     char *argv[] = {self, "again", NULL}, *envp[] = {NULL};
-    NEED(fd);
+    NEED(fd, "open the helper");
     syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
     execve(self, argv, envp);
     return 99;
@@ -139,17 +144,18 @@ static void *decode_part(void *arg) {
 
 static int decode(void) {
     int fd = open("open/font", O_RDONLY);
-    NEED(fd);
+    NEED(fd, "open open/font");
     if (getpgrp() < 0) return 93;
     for (int i = 3; i < 64; ++i) if (i != fd && fcntl(i, F_GETFD) != -1) return 94;
-    if (read(fd, table, sizeof table) != sizeof table) return 98;
+    if (read(fd, table, sizeof table) != sizeof table) return broken(98, "read open/font");
     for (ssize_t n; (n = read(0, input + length, sizeof input - length)) > 0;) length += n;
     pthread_t t[4];
-    for (size_t i = 0; i < 4; ++i) if (pthread_create(t + i, NULL, decode_part, (void *)i)) return 97;
-    for (size_t i = 0; i < 4; ++i) if (pthread_join(t[i], NULL)) return 96;
+    for (size_t i = 0; i < 4; ++i)
+        if ((errno = pthread_create(t + i, NULL, decode_part, (void *)i))) return broken(97, "pthread_create");
+    for (size_t i = 0; i < 4; ++i) if ((errno = pthread_join(t[i], NULL))) return broken(96, "pthread_join");
     for (size_t done = 0; done < length;) {
         ssize_t n = write(1, input + done, length - done);
-        if (n <= 0) return 95;
+        if (n <= 0) return broken(95, "write");
         done += n;
     }
     return 0;
@@ -157,7 +163,7 @@ static int decode(void) {
 
 static int descriptor(int (*act)(int)) {
     int fd = open("open/font", O_RDONLY);
-    NEED(fd);
+    NEED(fd, "open open/font");
     TRY(act(fd));
     return 0;
 }
