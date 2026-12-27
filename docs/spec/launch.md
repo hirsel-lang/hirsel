@@ -5957,6 +5957,10 @@ is catalog data.
 - A wildcard is one `front` name of one group, written and checked as any other name.
   Two groups cannot hold the same wildcard and path binding (`NameTaken`). A group may hold an exact name
   that another group's wildcard covers, and that name is then the exact group's alone.
+- An accepted deployment revision holds the names of its members from its save until it ends,
+  before any member changes. So does any other open operation. A second group that asks for a
+  held name is refused with nothing changed (`NameHeld`). One revision cannot move a name from
+  one of its members to another (`NameMoves`), because members change one at a time.
 - The route and the certificate are each picked by this order, separately. A name whose
   exact certificate is not yet issued completes its handshake with a wildcard certificate
   that covers it, and still routes to the exact name's group.

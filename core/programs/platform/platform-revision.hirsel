@@ -486,14 +486,12 @@ fn deployment_validate_graph(roots: List[DeploymentMemberRow]) -> Result[(), Dep
     Ok(())
 }
 
-type DeploymentRoutes {
-    claims: runner.EdgeRouteClaims,
-    listeners: List[(String, Addr)],
-    edge: List[runner.EdgeFeedRow]
+type DeploymentListeners {
+    bound: List[(String, Addr)]
 }
 
 fn deployment_listener(
-    mut routes: DeploymentRoutes,
+    mut listeners: DeploymentListeners,
     name: String,
     listen: String,
 ) -> Result[(), DeploymentError] {
@@ -501,7 +499,7 @@ fn deployment_listener(
         return Error(DeploymentInvalid("invalid member listener \(listen) for \(name)"))
     }
     if addr.port != 0u16 {
-        for (other, prior_addr) in routes.listeners {
+        for (other, prior_addr) in listeners.bound {
             if prior_addr.port == addr.port
                 && (
                     prior_addr.ip == addr.ip
@@ -513,60 +511,41 @@ fn deployment_listener(
                 return Error(DeploymentConflict("listener \(listen) for \(name) overlaps \(other)"))
             }
         }
-        list.push(mut routes.listeners, (string.from(name), addr))
+        list.push(mut listeners.bound, (string.from(name), addr))
     }
     Ok(())
 }
 
-fn deployment_route(
-    mut routes: DeploymentRoutes,
+fn deployment_listeners(
+    mut listeners: DeploymentListeners,
     name: String,
-    incarnation: u64,
     listen: String,
     stream_listen: String,
-    fronts: List[operator.Front],
-    idle_ms: u64,
 ) -> Result[(), DeploymentError] {
-    check_front_listeners(listen, stream_listen, fronts)
-        ?=> |e| DeploymentStore(FrontConfig(take e))
     if listen != "" || stream_listen == "" {
-        deployment_listener(mut routes, name, listen)?
+        deployment_listener(mut listeners, name, listen)?
     }
     if stream_listen != "" {
-        deployment_listener(mut routes, name, stream_listen)?
-    }
-    for f in fronts {
-        let row = edge_feed_row(name, incarnation, stream_listen, f, idle_ms)
-        check_front(mut routes.claims, row) ?=> |e| DeploymentStore(FrontConfig(take e))
-        list.push(mut routes.edge, take row)
+        deployment_listener(mut listeners, name, stream_listen)?
     }
     Ok(())
 }
 
-fn deployment_validate_routes(
+/// Check the listeners and the tenant quota of the members this revision creates.
+fn deployment_validate_new(
     h: Host,
     roots: List[operator.DeploymentMember],
 ) -> Result[(), DeploymentError] waits {
-    let mut routes = DeploymentRoutes(
-        claims: runner.edge_route_claims(),
-        listeners: list.new(),
-        edge: list.new(),
-    )
+    let mut listeners = DeploymentListeners(bound: list.new())
     let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
     let snap = store.snapshot(h.db)
     let mut cursor = st(store.scan(rd, snap, h.t.groups, Unbounded, Unbounded))
         ?=> |e| DeploymentStore(take e)
     while let Some((name, g)) = st(store.next(rd, mut cursor)) ?=> |e| DeploymentStore(take e) {
         if !group_is_place(g) {
-            deployment_route(
-                mut routes,
-                name,
-                g.incarnation,
-                g.listen,
-                g.stream_listen,
-                g.fronts,
-                h.policy.idle_ms,
-            )?
+            check_front_listeners(g.listen, g.stream_listen, g.fronts)
+                ?=> |e| DeploymentStore(FrontConfig(take e))
+            deployment_listeners(mut listeners, name, g.listen, g.stream_listen)?
         }
     }
     let mut tenants: Map[String, u64] = map.new()
@@ -578,15 +557,9 @@ fn deployment_validate_routes(
         if !valid_tenant_key(spec.tenant) || subject.name != spec.name {
             return Error(DeploymentInvalid("invalid registration for \(subject.name)"))
         }
-        deployment_route(
-            mut routes,
-            subject.name,
-            0u64,
-            spec.listen,
-            spec.stream_listen,
-            spec.fronts,
-            h.policy.idle_ms,
-        )?
+        check_front_listeners(spec.listen, spec.stream_listen, spec.fronts)
+            ?=> |e| DeploymentStore(FrontConfig(take e))
+        deployment_listeners(mut listeners, subject.name, spec.listen, spec.stream_listen)?
         let added = 1u64
             + match map.get(tenants, spec.tenant) {
                 Some(n) => n,
@@ -604,15 +577,6 @@ fn deployment_validate_routes(
             }
         }
         map.insert(mut tenants, string.from(spec.tenant), added)
-    }
-    let DeploymentRoutes(edge: take edge, ..) = take routes
-    if let None = runner
-        .encode_edge_routes(runner.EdgeRoutesTable(
-        catalog: store.snapshot_identity(snap),
-        position: store.version(snap),
-        rows: take edge,
-    )) {
-        return Error(DeploymentStore(FrontConfig(TableFull)))
     }
     Ok(())
 }
@@ -1080,6 +1044,7 @@ fn deployment_save(
     let mut names: Map[String, ()] = map.new()
     let mut requests: List[Bytes] = list.new()
     let mut roots: List[DeploymentMemberRow] = list.new()
+    let mut sites: List[GroupSites] = list.new()
     for root in plan.roots {
         let (id, subject, spec, create) = deployment_intent(root)?
         if list.len(id) != 16u64 || subject.name == "" || subject.name == CERTS_GROUP {
@@ -1112,9 +1077,12 @@ fn deployment_save(
         }
         list.push(mut requests, take id)
         list.push(mut roots, take member)
+        if !root.job {
+            list.push(mut sites, group_sites(spec))
+        }
     }
     deployment_validate_graph(roots)?
-    deployment_validate_routes(h, plan.roots)?
+    deployment_validate_new(h, plan.roots)?
     let revision = DeploymentRevision(
         park: None,
         author: clone(principal),
@@ -1135,8 +1103,10 @@ fn deployment_save(
                 store.copy_env(digest),
                 store.copy_env(revision),
                 store.copy_env(roots),
+                store.copy_env(sites),
             ),
             fn(mut tx, e) -> Result[List[(String, GroupRow, bool)], Refused] {
+                check_group_sites(tx, e.0, e.4)?
                 let removed = install_record(mut tx, e.0, e.2, e.1)?
                 for i in 0 .. list.len(e.3) {
                     st(store.put(mut tx, e.0.deployment_members, e.2.requests[i], clone(e.3[i])))?

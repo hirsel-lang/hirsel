@@ -10,6 +10,10 @@ pub type FrontError: send =
     NoNames
     | InvalidName(String)
     | NameTaken(String)
+    /// The name, the member that serves it and the member of the same revision that asks for it.
+    | NameMoves(String, String, String)
+    /// The name and the group whose unfinished change asked for it first.
+    | NameHeld(String, String)
     | InvalidListener(String)
     | InvalidPolicy
     | ChallengeForIp(String)
@@ -214,38 +218,194 @@ fn check_front_listeners(
     Ok(())
 }
 
-fn check_front_registration(
-    tx: store.Tx,
-    t: Tables,
+/// The sites a group serves, or serves once its accepted change is installed.
+type GroupSites: codec + send {
     group: String,
     listen: String,
     stream_listen: String,
     fronts: List[operator.Front],
-) -> Result[(), Refused] {
-    check_front_listeners(listen, stream_listen, fronts) ?=> |e| FrontConfig(take e)
-    if list.len(fronts) == 0u64 {
+}
+
+fn group_sites(spec: operator.Registration) -> GroupSites {
+    GroupSites(
+        group: string.from(spec.name),
+        listen: string.from(spec.listen),
+        stream_listen: string.from(spec.stream_listen),
+        fronts: resolve_fronts(spec.fronts),
+    )
+}
+
+fn site_rows(sites: GroupSites, idle_ms: u64) -> List[runner.EdgeFeedRow] {
+    let mut out: List[runner.EdgeFeedRow] = list.with_capacity(list.len(sites.fronts))
+    for f in sites.fronts {
+        list.push(mut out, edge_feed_row(sites.group, 0u64, sites.stream_listen, f, idle_ms))
+    }
+    take out
+}
+
+/// The name that two groups cannot both serve.
+fn site_clash(
+    left: List[runner.EdgeFeedRow],
+    right: List[runner.EdgeFeedRow],
+) -> Result[Option[String], Refused] {
+    let mut claims = runner.edge_route_claims()
+    for row in left {
+        runner.claim_edge_route(mut claims, row) ?=> |e| FrontConfig(front_route_error(take e))
+    }
+    for row in right {
+        let claimed = runner.claim_edge_route(mut claims, row)
+        if let Error(EdgeNameTaken(name)) = view claimed {
+            return Ok(Some(clone(name)))
+        }
+        (take claimed) ?=> |e| FrontConfig(front_route_error(take e))
+    }
+    Ok(None)
+}
+
+fn request_sites(begin: Bytes) -> Option[GroupSites] {
+    let ask = decode_deploy(begin)?
+    if let BeginAsk(_, _, _, _, _, spec, _) | RegisterAsk(_, spec, _, _, _, _, _) = view ask {
+        return Some(group_sites(spec))
+    }
+    None
+}
+
+/// The sites of every accepted change that has not ended: open requests, and members of a
+/// deployment's current revision whose request has yet to begin. A revision with a failed
+/// member has ended.
+fn held_sites(tx: store.Tx, t: Tables) -> Result[List[GroupSites], Refused] {
+    let mut out: List[GroupSites] = list.new()
+    let mut active = store.range(tx, t.active, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((_, id)) = st(store.next_in(tx, mut active))? {
+        let Some(request) = st(store.fetch(tx, t.requests, id))? else {
+            continue
+        }
+        if let Done(_) = request.status {
+            continue
+        }
+        if let Some(take sites) = request_sites(request.begin) {
+            list.push(mut out, take sites)
+        }
+    }
+    let mut heads = store.range(tx, t.deployment_heads, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((_, head)) = st(store.next_in(tx, mut heads))? {
+        let Some(revision) = st(store.fetch(tx, t.deployment_revisions, head))? else {
+            continue
+        }
+        let mut waiting: List[GroupSites] = list.new()
+        let mut ended = false
+        for id in revision.requests {
+            let Some(member) = st(store.fetch(tx, t.deployment_members, id))? else {
+                continue
+            }
+            if member.job || member.already_at {
+                continue
+            }
+            if option.is_some(member.dispatch_failure) {
+                ended = true
+                break
+            }
+            match st(store.fetch(tx, t.requests, id))? {
+                Some(request) => if let Done(phase) = request.status {
+                    if let InstalledPhase(..) = phase {
+
+                    } else {
+                        ended = true
+                        break
+                    }
+                },
+                None => if let Some(take sites) = request_sites(member.begin) {
+                    list.push(mut waiting, take sites)
+                },
+            }
+        }
+        if !ended {
+            for sites in waiting {
+                list.push(mut out, clone(sites))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Refuse the change unless its groups can serve `wanted` beside every site that is installed or
+/// held. A group's installed sites stay its own until its cutover, and members change one at a
+/// time, so one revision cannot move a name between two of its members.
+fn check_group_sites(tx: store.Tx, t: Tables, wanted: List[GroupSites]) -> Result[(), Refused] {
+    let mut any = false
+    for sites in wanted {
+        check_front_listeners(sites.listen, sites.stream_listen, sites.fronts)
+            ?=> |e| FrontConfig(take e)
+        any = any || !list.is_empty(sites.fronts)
+    }
+    if !any {
         return Ok(())
     }
     let idle_ms = match st(store.fetch(tx, t.config, 0u64))? {
         Some(cfg) => cfg.idle_ms,
         None => 60000u64,
     }
-    let mut claims = runner.edge_route_claims()
-    let mut edge_rows: List[runner.EdgeFeedRow] = list.new()
-    let mut rows = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
-    while let Some((other_name, g)) = st(store.next_in(tx, mut rows))? {
-        for other in g.fronts {
-            let row = edge_feed_row(other_name, g.incarnation, g.stream_listen, other, idle_ms)
-            runner.claim_edge_route(mut claims, row) ?=> |e| FrontConfig(front_route_error(take e))
-            if option.is_none(g.retiring) && !group_is_place(g) && other_name != group {
-                list.push(mut edge_rows, take row)
+    let mut ours: Map[String, ()] = map.new()
+    let mut proposed: List[(String, List[runner.EdgeFeedRow])] = list.new()
+    let mut table: List[runner.EdgeFeedRow] = list.new()
+    for sites in wanted {
+        map.insert(mut ours, clone(sites.group), ())
+        let rows = site_rows(sites, idle_ms)
+        let mut own = runner.edge_route_claims()
+        for row in rows {
+            check_front(mut own, row) ?=> |e| FrontConfig(take e)
+            list.push(mut table, clone(row))
+        }
+        for (_, earlier) in proposed {
+            if let Some(take name) = site_clash(earlier, rows)? {
+                return Error(FrontConfig(NameTaken(take name)))
+            }
+        }
+        list.push(mut proposed, (clone(sites.group), take rows))
+    }
+    let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((other, g)) = st(store.next_in(tx, mut groups))? {
+        if list.is_empty(g.fronts) {
+            continue
+        }
+        let installed = GroupSites(
+            group: clone(other),
+            listen: clone(g.listen),
+            stream_listen: clone(g.stream_listen),
+            fronts: clone(g.fronts),
+        )
+        let rows = site_rows(installed, idle_ms)
+        let sibling = map.contains(ours, other)
+        for (group, asked) in proposed {
+            if group == other {
+                continue
+            }
+            if let Some(take name) = site_clash(rows, asked)? {
+                return Error(FrontConfig(
+                    if sibling {
+                        NameMoves(take name, clone(other), clone(group))
+                    } else {
+                        NameTaken(take name)
+                    },
+                ))
+            }
+        }
+        if !sibling && option.is_none(g.retiring) && !group_is_place(g) {
+            for row in rows {
+                list.push(mut table, clone(row))
             }
         }
     }
-    for f in fronts {
-        let proposed = edge_feed_row(group, 0u64, stream_listen, f, idle_ms)
-        check_front(mut claims, proposed) ?=> |e| FrontConfig(take e)
-        list.push(mut edge_rows, take proposed)
+    for held in held_sites(tx, t)? {
+        if map.contains(ours, held.group) {
+            continue
+        }
+        let rows = site_rows(held, idle_ms)
+        for (_, asked) in proposed {
+            if let Some(take name) = site_clash(rows, asked)? {
+                return Error(FrontConfig(NameHeld(take name, clone(held.group))))
+            }
+        }
     }
     let Some(
         _,
@@ -253,7 +413,7 @@ fn check_front_registration(
         .encode_edge_routes(runner.EdgeRoutesTable(
         catalog: store.StoreId(hi: 0u64, lo: 0u64),
         position: 0u64,
-        rows: take edge_rows,
+        rows: take table,
     )) else {
         return Error(FrontConfig(TableFull))
     }
