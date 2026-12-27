@@ -2289,7 +2289,7 @@ fn running_step(
     expect(found.order.attempt == attempt, "the answer names another attempt")
     match found.state {
         PrepareRunning(step, count) => Some((step, count)),
-        PrepareReady | PrepareServing(_) | PrepareRefused(_) => None,
+        PrepareReady | PrepareServing(_) | PrepareRefused(_) | PrepareHeld(_) => None,
     }
 }
 
@@ -2297,7 +2297,7 @@ fn refused_for(report: Option[operator.PrepareReport]) -> Option[operator.Prepar
     let found = report?
     match found.state {
         PrepareRefused(why) => Some(clone(why)),
-        PrepareRunning(..) | PrepareReady | PrepareServing(_) => None,
+        PrepareRunning(..) | PrepareReady | PrepareServing(_) | PrepareHeld(_) => None,
     }
 }
 
@@ -2925,6 +2925,12 @@ fn upgrade_built(mut r: Rig, raw: Bytes) -> launcher.Attempt waits {
 
 /// Brings an ordered upgrade to its cut.
 fn upgrade_to_cut(mut r: Rig, old: launcher.Child, raw: Bytes) waits {
+    upgrade_to_import(mut r, old, raw, list.new())
+    decide_no_horizon(mut r)
+}
+
+/// Takes the ordered release to its migration of a copy of the App's Store.
+fn upgrade_to_import(mut r: Rig, old: launcher.Child, raw: Bytes, changes: List[String]) waits {
     let a = upgrade_built(mut r, raw)
     old_says(mut r, old, PlaceHeld(true))
     helper_answers(
@@ -2944,20 +2950,134 @@ fn upgrade_to_cut(mut r: Rig, old: launcher.Child, raw: Bytes) waits {
         helper_child(old, PrepareMode(a, "export-1", list.new())),
         plan_bytes(operator.no_triggers()),
     )
+    let mut said: List[Bytes] = list.new()
+    for change in changes {
+        // A migration names a table after this byte.
+        let mut key = b"\x01"
+        list.append(mut key, string.as_bytes(change))
+        list.push(mut said, take key)
+    }
     let imported = runner.ImportedMigration(
         digest: digest_of(list.new()),
-        changes: list.new(),
+        changes: take said,
         plan_digest: image_three(),
     )
     old_says(mut r, old, PlaceImported(image_three(), take imported))
-    decide_no_horizon(mut r)
+}
+
+/// What the holder asks an operator to decide.
+fn held_for(report: Option[operator.PrepareReport]) -> Option[operator.Preview] {
+    let found = report?
+    match found.state {
+        PrepareHeld(raw) => operator.read_preview(raw),
+        PrepareRunning(..) | PrepareReady | PrepareServing(_) | PrepareRefused(_) => None,
+    }
+}
+
+/// The record that host 1 makes when an operator approves `preview`.
+fn approved_release(record: AdmissionRecord, preview: operator.Preview) -> AdmissionRecord {
+    let mut next = clone(record)
+    next.entries = Some(clone(preview.entries))
+    next
+        .decided = Some(operator.Decision(
+        gate_toolchain: None,
+        tree: None,
+        root: None,
+        stage: PreparedStage,
+        grants: clone(preview.grants),
+        approvals: None,
+        migration: clone(preview.migration),
+        triggers: clone(preview.triggers),
+        classes: list.new(),
+        sizing: clone(preview.sizing),
+    ))
+    next
+}
+
+@test
+fn a_holder_waits_for_the_decision_that_its_release_needs(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let (take home, record) = home_release(c, rnd)
+    let first = signed_record(home, record)
+    let release = next_release(record, first)
+    let raw = signed_record(home, release)
+    let dropped: List[String] = ["orders.note"]
+    for restarted in [false, true] {
+        let mut r = holding_host(c, rnd, first)
+        let old = last(r, "edge")
+        let order = upgrade_order(r, raw, 2u64)
+        let _ = ask_prepare(mut r, rnd, order)
+        upgrade_to_import(mut r, old, raw, dropped)
+        expect(launcher.forwards(r.f) == 0u64, "a migration began without its decision")
+        old_says(mut r, old, PlaceAborted)
+        if restarted {
+            r = restarted_host(take r)
+            let _ = ask_prepare(mut r, rnd, order)
+            give_record(mut r, raw)
+        }
+        let Some(asked) = held_for(edge_report(mut r)) else {
+            fail("the holder did not report the decision that it waits for")
+        }
+        let Some(migration) = view asked.migration else {
+            fail("the holder hides the migration that it asks about")
+        }
+        expect(migration.changes == dropped, "the holder reports another migration")
+        let g = option.unwrap(must(group_row(r.h, "edge"), "the App"))
+        expect(
+            g.assembly == image_two() && edge_head(r) == Some(digest_of(first)),
+            "a held release changed the App",
+        )
+        if restarted {
+            unplug(mut r)
+            continue
+        }
+        let approved = signed_record(home, approved_release(release, asked))
+        let other: List[String] = ["orders.price"]
+        for attempt in 3u64 .. 5u64 {
+            let changes = if attempt == 3u64 {
+                clone(other)
+            } else {
+                clone(dropped)
+            }
+            let next = upgrade_order(r, approved, attempt)
+            let _ = ask_prepare(mut r, rnd, next)
+            upgrade_to_import(mut r, old, approved, changes)
+            if attempt == 3u64 {
+                old_says(mut r, old, PlaceAborted)
+                let Some(again) = held_for(edge_report(mut r)) else {
+                    fail("an approval was used for another migration")
+                }
+                let Some(changed) = view again.migration else {
+                    fail("the holder hides the changed migration")
+                }
+                expect(changed.changes == other, "the changed migration is not shown")
+            }
+        }
+        decide_no_horizon(mut r)
+        expect(launcher.forwards(r.f) == 1u64, "the approved migration did not reach its cut")
+        answer(mut r, old, CutInstalled(2u64, true))
+        finish(mut r, old, Code(0i32), Some(None))
+        expect(
+            serving_since(edge_report(mut r), 4u64) == Some(2u64)
+                && edge_head(r) == Some(digest_of(approved)),
+            "the approved release was not installed",
+        )
+        unplug(mut r)
+    }
+    Ok(())
 }
 
 fn serving_since(report: Option[operator.PrepareReport], attempt: u64) -> Option[u64] {
     let found = report?
     match found.state {
         PrepareServing(activation) if found.order.attempt == attempt => Some(activation),
-        PrepareServing(_) | PrepareRunning(..) | PrepareReady | PrepareRefused(_) => None,
+        PrepareServing(_)
+            | PrepareRunning(..)
+            | PrepareReady
+            | PrepareRefused(_)
+            | PrepareHeld(_) => None,
     }
 }
 
@@ -3257,7 +3377,7 @@ fn a_deploy_of_an_app_on_another_host_ends_once_with_its_answer(
     rnd: Random,
 ) -> Result[(), ()] waits {
     let installed = bytes_of(32u64, 0x21u8)
-    for fault in 0u64 .. 4u64 {
+    for fault in 0u64 .. 5u64 {
         let mut r = record_rig(c, rnd)
         add(mut r, "g", "t")
         must(enroll(mut r.h, 7u64, join_seed()), "enroll the Catalog host")
@@ -3341,6 +3461,54 @@ fn a_deploy_of_an_app_on_another_host_ends_once_with_its_answer(
             r.a = next
             assembled_new(mut r)
             let (fresh, _) = record_for_holder(mut r, calls, d)
+            digest = take fresh
+        }
+        if fault == 4u64 {
+            let mut asked = operator.no_preview()
+            let dropped: List[String] = ["orders.note"]
+            asked
+                .migration = Some(operator.Migration(
+                digest: digest_of(b"orders"),
+                changes: clone(dropped),
+                plan_digest: image_two(),
+            ))
+            let raw = option.unwrap(operator.preview_bytes(asked))
+            controller_says(mut r, d, Some(UpgradeHeld(node: 8u64, preview: raw)))
+            r = restarted_host(take r)
+            calls = watch_controller(mut r)
+            let Some(AwaitDecision(take shown)) = status_of(mut r, d) else {
+                fail("the holder's question is not shown to the operator")
+            }
+            let Some(migration) = view shown.migration else {
+                fail("the operator does not see the migration")
+            }
+            expect(
+                migration.changes == dropped
+                    && rooted_at(r, image(), 1u64)
+                    && option.is_none(controller_ask(calls, d)),
+                "the operator sees another decision than the holder asked for",
+            )
+            let _ = decide_with(mut r, d, take shown, Approve(runner.fate.none()))
+            let Some((next, _, _)) = last_admit_deadline(r) else {
+                fail("the approval did not continue the release")
+            }
+            feed(
+                mut r,
+                [Admitted(next, image_two(), summary_of(1u64, 1u64, launcher.no_grants()), "")],
+            )
+            r.a = next
+            assembled_new(mut r)
+            let (fresh, decided) = record_for_holder(mut r, calls, d)
+            let Some(plan) = view decided.decided else {
+                fail("the holder does not get the operator's decision")
+            }
+            let Some(agreed) = view plan.migration else {
+                fail("the record names no migration")
+            }
+            expect(
+                agreed.changes == dropped && fresh != digest,
+                "the record carries another decision",
+            )
             digest = take fresh
         }
         controller_says(mut r, d, Some(UpgradeServing(node: 8u64, activation: 7u64)))

@@ -660,10 +660,17 @@ deploy. A release of an App that this host serves asks nobody.
   deploy with the holder's reason, as it does on this host.
 - **Moves.** A move, a co-move and a Prepare of the App are refused as `UpgradeOpen` while an
   upgrade is open. An upgrade is refused while another host prepares to take the App.
-- **Approvals.** A release that needs an operator's decision on the holder is refused there.
+- **Decisions.** When the holder's release needs an operator, for example for a migration that
+  drops a table, the holder's request is held and its report is `PrepareHeld(preview)`. The
+  controller ends that upgrade as undecided and answers `UpgradeHeld(node, preview)`. The Catalog
+  then holds its own request and shows that preview. An approval builds a new record that carries
+  the decision (`decided`), and that record is ordered like any other. The holder applies the
+  decision only to the migration that it names and otherwise asks again. A preview over 256 KiB
+  is refused.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
 `a_holder_installs_an_ordered_release_over_its_app`,
+`a_holder_waits_for_the_decision_that_its_release_needs`,
 `a_deploy_of_an_app_on_another_host_ends_once_with_its_answer` and
 `a_first_deploy_to_another_host_ends_once_with_its_answer`.
 
