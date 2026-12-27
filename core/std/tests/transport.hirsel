@@ -1,0 +1,1035 @@
+fn small_config() -> std.transport.Config {
+    std.transport.Config(
+        max_bidi_streams: 2,
+        max_uni_streams: 2,
+        max_frame_bytes: 16,
+        max_stream_window: 10,
+        max_session_buffer: 64,
+        max_datagram_bytes: 12,
+    )
+}
+
+fn drain_events(mut s: std.transport.Session) -> List[std.transport.Event] {
+    let mut out: List[std.transport.Event] = list.new()
+    while let Some(take ev) = std.transport.poll_event(mut s) {
+        list.push(mut out, take ev)
+    }
+    take out
+}
+
+fn feed_chunked_ws(
+    mut ws: std.transport.WebSocketAdapter,
+    mut s: std.transport.Session,
+    wire: Bytes,
+    step: u64,
+) -> Result[(), std.transport.Error] {
+    let total = list.len(wire)
+    let mut pos = 0u64
+    while pos < total {
+        let end = order.min(pos + step, total)
+        let piece = clone(list.slice(wire, pos, end))
+        std.transport.ws_feed_wire(mut ws, mut s, piece)?
+        pos = end
+    }
+    Ok(())
+}
+
+fn feed_chunked_tcp(
+    mut tcp: std.transport.TcpFramedAdapter,
+    mut s: std.transport.Session,
+    wire: Bytes,
+    step: u64,
+) -> Result[(), std.transport.Error] {
+    let total = list.len(wire)
+    let mut pos = 0u64
+    while pos < total {
+        let end = order.min(pos + step, total)
+        let piece = clone(list.slice(wire, pos, end))
+        std.transport.tcp_feed_wire(mut tcp, mut s, piece)?
+        pos = end
+    }
+    Ok(())
+}
+
+type ParityMode: key = ModeWt | ModeWsWire | ModeWsMsg | ModeTcp
+
+type ParityTranscript: key {
+    client_bidi: u64,
+    client_uni: u64,
+    server_bidi: u64,
+    server_uni: u64,
+    queued_open_sid: u64,
+    server_read_bidi: Bytes,
+    server_read_uni: Bytes,
+    client_read_bidi: Bytes,
+    client_read_uni: Bytes,
+    server_datagram: Bytes,
+    client_datagram: Bytes,
+    reset_err: Result[std.transport.ReadOutcome, std.transport.Error],
+    stop_err: Result[std.transport.WriteOutcome, std.transport.Error],
+    server_terminal: Option[std.transport.TerminalError],
+    client_terminal: Option[std.transport.TerminalError],
+    server_pending: u64,
+    client_pending: u64,
+    server_queued_send: u64,
+    client_queued_send: u64,
+    server_buf_recv: u64,
+    client_buf_recv: u64,
+}
+
+fn wt_deliver_one(mut from: std.transport.Session, mut to: std.transport.Session) -> bool {
+    let mut moved = false
+    while let Some(take action) = std.transport.wt_poll_action(mut from) {
+        let to_id = std.transport.session_id(to)
+        let input: Option[std.transport.WtInput] = match action {
+            Dial(..) | AbortSession(..) => None,
+            OpenStream(_, sid, kind) => Some(WtOpenStream(to_id, sid, kind)),
+            StreamData(_, sid, take data, fin) => Some(WtData(to_id, sid, take data, fin)),
+            ResetStream(_, sid, code) => Some(WtReset(to_id, sid, code)),
+            StopStream(_, sid, code) => Some(WtStop(to_id, sid, code)),
+            WindowUpdate(_, sid, delta) => Some(WtWindow(to_id, sid, delta)),
+            Datagram(_, take data) => Some(WtDatagram(to_id, take data)),
+            CloseSession(_, code, take reason) => Some(WtClose(to_id, code, take reason)),
+        }
+        if let Some(take ev) = input {
+            result.unwrap(std.transport.wt_feed(mut to, ev))
+            moved = true
+        }
+    }
+    moved
+}
+
+fn pump_pair(
+    mode: ParityMode,
+    mut client: std.transport.Session,
+    mut server: std.transport.Session,
+    mut c_ws: std.transport.WebSocketAdapter,
+    mut s_ws: std.transport.WebSocketAdapter,
+    mut c_tcp: std.transport.TcpFramedAdapter,
+    mut s_tcp: std.transport.TcpFramedAdapter,
+    mut mask_seq: u8,
+) {
+    loop {
+        let mut progress = false
+        match mode {
+            ModeWt => {
+                if wt_deliver_one(mut client, mut server) {
+                    progress = true
+                }
+                if wt_deliver_one(mut server, mut client) {
+                    progress = true
+                }
+            },
+            ModeWsWire => {
+                let mut c2s: Bytes = list.new()
+                loop {
+                    let mask: Inline[u8, 4] = [mask_seq, mask_seq ^ 0x55, mask_seq ^ 0xaa, 0x37]
+                    mask_seq = int.wrapping_add(mask_seq, 1)
+                    if !result
+                        .unwrap(std.transport.ws_poll_wire(mut c_ws, mut client, mut c2s, mask)) {
+                        break
+                    }
+                    progress = true
+                }
+                if !list.is_empty(c2s) {
+                    result.unwrap(feed_chunked_ws(mut s_ws, mut server, c2s, 3))
+                }
+                let mut s2c: Bytes = list.new()
+                loop {
+                    let mask: Inline[u8, 4] = [0, 0, 0, 0]
+                    if !result
+                        .unwrap(std.transport.ws_poll_wire(mut s_ws, mut server, mut s2c, mask)) {
+                        break
+                    }
+                    progress = true
+                }
+                if !list.is_empty(s2c) {
+                    result.unwrap(feed_chunked_ws(mut c_ws, mut client, s2c, 1))
+                }
+            },
+            ModeWsMsg => {
+                loop {
+                    let mut msg: Bytes = list.new()
+                    if !result.unwrap(std.transport.ws_poll_message(mut client, mut msg)) {
+                        break
+                    }
+                    result.unwrap(std.transport.ws_feed_message(mut server, msg))
+                    progress = true
+                }
+                loop {
+                    let mut msg: Bytes = list.new()
+                    if !result.unwrap(std.transport.ws_poll_message(mut server, mut msg)) {
+                        break
+                    }
+                    result.unwrap(std.transport.ws_feed_message(mut client, msg))
+                    progress = true
+                }
+            },
+            ModeTcp => {
+                let mut c2s: Bytes = list.new()
+                while result.unwrap(std.transport.tcp_poll_wire(mut c_tcp, mut client, mut c2s)) {
+                    progress = true
+                }
+                if !list.is_empty(c2s) {
+                    result.unwrap(feed_chunked_tcp(mut s_tcp, mut server, c2s, 5))
+                }
+                let mut s2c: Bytes = list.new()
+                while result.unwrap(std.transport.tcp_poll_wire(mut s_tcp, mut server, mut s2c)) {
+                    progress = true
+                }
+                if !list.is_empty(s2c) {
+                    result.unwrap(feed_chunked_tcp(mut c_tcp, mut client, s2c, 1))
+                }
+            },
+        }
+        if !progress {
+            break
+        }
+    }
+}
+
+fn run_parity_trace(mode: ParityMode) -> ParityTranscript {
+    let cfg = small_config()
+    let adapter: std.transport.AdapterKind = match mode {
+        ModeWt => WebTransport,
+        ModeWsWire | ModeWsMsg => WebSocket,
+        ModeTcp => TcpFramed,
+    }
+    let mut alloc = std.transport.allocator()
+    let cid = std.transport.next_session_id(mut alloc)
+    let sid = std.transport.next_session_id(mut alloc)
+    assert(cid.value == 1 && sid.value == 2)
+    let mut client = result.unwrap(std.transport.session(cid, Client, adapter, cfg))
+    let mut server = result.unwrap(std.transport.session(sid, Server, adapter, cfg))
+    let mut c_ws = result.unwrap(std.transport.ws_adapter(Client, cfg.max_frame_bytes))
+    let mut s_ws = result.unwrap(std.transport.ws_adapter(Server, cfg.max_frame_bytes))
+    let mut c_tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    let mut s_tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    let mut mask_seq = 1u8
+
+    let c_op = result.unwrap(std.transport.connect(mut client))
+    let s_op = result.unwrap(std.transport.connect(mut server))
+    assert(std.transport.poll_action(mut client) == Some(Dial(cid, c_op)))
+    assert(std.transport.poll_action(mut server) == Some(Dial(sid, s_op)))
+    result.unwrap(std.transport.on_connected(mut client, cid, c_op))
+    result.unwrap(std.transport.on_connected(mut server, sid, s_op))
+    let _ = drain_events(mut client)
+    let _ = drain_events(mut server)
+
+    let Ok(Opened(cb0)) = std.transport.open_stream(mut client, Bidi) else {
+        fail("client bidi open")
+    }
+    let Ok(Opened(cu0)) = std.transport.open_stream(mut client, Uni) else {
+        fail("client uni open")
+    }
+    let Ok(Opened(sb0)) = std.transport.open_stream(mut server, Bidi) else {
+        fail("server bidi open")
+    }
+    let Ok(Opened(su0)) = std.transport.open_stream(mut server, Uni) else {
+        fail("server uni open")
+    }
+
+    assert(cb0.value == 0 && cu0.value == 2 && sb0.value == 1 && su0.value == 3)
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+
+    // Interleave an RFC 6455 Ping in raw WebSocket mode to verify control-frame transparency.
+    if mode == ModeWsWire {
+        let mut ping_enc = std.websocket.client_encoder(128)
+        let mut ping_wire: Bytes = list.new()
+        result
+            .unwrap(std.websocket.encode_client(
+            mut ping_enc,
+            mut ping_wire,
+            true,
+            9,
+            b"hb",
+            [1, 2, 3, 4],
+        ))
+        result.unwrap(std.transport.ws_feed_wire(mut s_ws, mut server, ping_wire))
+        pump_pair(
+            mode,
+            mut client,
+            mut server,
+            mut c_ws,
+            mut s_ws,
+            mut c_tcp,
+            mut s_tcp,
+            mut mask_seq,
+        )
+    }
+
+    // Client now holds 2 active bidi streams (cb0 local + sb0 remote == max_bidi_streams = 2).
+    assert(std.transport.try_open_stream(mut client, Bidi) == Error(StreamLimit))
+    let Ok(OpenPending(pending_open)) = std.transport.open_stream(mut client, Bidi) else {
+        fail("expected pending open at limit")
+    }
+    let Ok(OpenPending(cancel_open)) = std.transport.open_stream(mut client, Bidi) else {
+        fail("expected second pending open")
+    }
+    assert(std.transport.cancel_op(mut client, cancel_open) == Ok(CancelledOp(OpenStreamOp(Bidi))))
+    assert(pending_open.value > 0)
+
+    // Write 14 bytes over window=10: first 10 bytes immediately, next 4 queued, plus a cancelled write.
+    assert(std.transport.write_stream(mut client, cb0, b"0123456789abcd") == Ok(Written(10)))
+    assert(std.transport.try_write_stream(mut client, cb0, b"abcd") == Error(WouldBlock))
+    let Ok(WritePending(kept_write)) = std.transport.write_stream(mut client, cb0, b"abcd") else {
+        fail("expected WritePending")
+    }
+    let Ok(WritePending(drop_write)) = std.transport.write_stream(mut client, cb0, b"DROPME") else {
+        fail("expected second WritePending")
+    }
+    assert(std.transport.cancel_op(mut client, drop_write) == Ok(CancelledOp(WriteOp(cb0))))
+    assert(std.transport.session_stats(client).queued_send_bytes == 4)
+    assert(kept_write.value > 0)
+
+    assert(std.transport.write_stream(mut client, cu0, b"uni-c") == Ok(Written(5)))
+    result.unwrap(std.transport.finish_stream(mut client, cu0))
+    assert(std.transport.write_stream(mut server, su0, b"uni-s") == Ok(Written(5)))
+    result.unwrap(std.transport.finish_stream(mut server, su0))
+    assert(std.transport.write_stream(mut server, cb0, b"reply") == Ok(Written(5)))
+    result.unwrap(std.transport.finish_stream(mut server, cb0))
+
+    assert(std.transport.send_datagram(mut client, b"dg-c2s") == Ok(()))
+    assert(std.transport.send_datagram(mut server, b"dg-s2c") == Ok(()))
+    assert(std.transport.send_datagram(mut client, b"0123456789abc") == Error(MessageTooLarge))
+
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+
+    // Server reads first 6 bytes of cb0 -> emits WindowUpdate(6) -> flushes client's queued "abcd"!
+    let mut server_read_bidi: Bytes = list.new()
+    let Ok(Data(part1)) = std.transport.try_read_stream(mut server, cb0, 6) else {
+        fail("server read part1")
+    }
+    list.append(mut server_read_bidi, part1)
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+    let Ok(Data(part2)) = std.transport.try_read_stream(mut server, cb0, 32) else {
+        fail("server read part2")
+    }
+    list.append(mut server_read_bidi, part2)
+    result.unwrap(std.transport.finish_stream(mut client, cb0))
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+    assert(std.transport.try_read_stream(mut server, cb0, 32) == Ok(Finished))
+
+    // Client drains server's reply on cb0 and its FIN -> cb0 reclaims -> pending_open fires!
+    let mut client_datagram: Bytes = list.new()
+    for ev in drain_events(mut client) {
+        if let DatagramReceived(_, d) = ev {
+            client_datagram = clone(d)
+        }
+    }
+    let Ok(Data(client_read_bidi)) = std.transport.try_read_stream(mut client, cb0, 32) else {
+        fail("client read reply")
+    }
+    assert(std.transport.try_read_stream(mut client, cb0, 32) == Ok(Finished))
+    let client_events = drain_events(mut client)
+    let mut queued_open_sid = 9999u64
+    for ev in client_events {
+        if let StreamOpened(_, opened_id, Bidi) = ev {
+            queued_open_sid = opened_id.value
+        }
+    }
+    assert(queued_open_sid == 4)
+
+    let Ok(Data(server_read_uni)) = std.transport.try_read_stream(mut server, cu0, 32) else {
+        fail("server read cu0")
+    }
+    assert(std.transport.try_read_stream(mut server, cu0, 32) == Ok(Finished))
+    let Ok(Data(client_read_uni)) = std.transport.try_read_stream(mut client, su0, 32) else {
+        fail("client read su0")
+    }
+    assert(std.transport.try_read_stream(mut client, su0, 32) == Ok(Finished))
+
+    // Reset and Stop semantics on sb0.
+    result.unwrap(std.transport.reset_stream(mut server, sb0, 404))
+    result.unwrap(std.transport.stop_stream(mut server, sb0, 505))
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+    let reset_err = std.transport.try_read_stream(mut client, sb0, 16)
+    let stop_err = std.transport.write_stream(mut client, sb0, b"nope")
+    assert(reset_err == Error(Terminal(Reset(404))))
+    assert(stop_err == Error(Terminal(Stopped(505))))
+
+    let mut server_datagram: Bytes = list.new()
+    for ev in drain_events(mut server) {
+        if let DatagramReceived(_, d) = ev {
+            server_datagram = clone(d)
+        }
+    }
+    for ev in drain_events(mut client) {
+        if let DatagramReceived(_, d) = ev {
+            client_datagram = clone(d)
+        }
+    }
+
+    // Graceful close with application code + UTF-8 reason.
+    result.unwrap(std.transport.close(mut client, 4201, "bye-parity"))
+    pump_pair(mode, mut client, mut server, mut c_ws, mut s_ws, mut c_tcp, mut s_tcp, mut mask_seq)
+    if mode == ModeWsWire {
+        result.unwrap(std.transport.ws_feed_eof(mut s_ws, mut server))
+        result.unwrap(std.transport.ws_feed_eof(mut c_ws, mut client))
+    } else if mode == ModeTcp {
+        result.unwrap(std.transport.tcp_feed_eof(mut s_tcp, mut server))
+        result.unwrap(std.transport.tcp_feed_eof(mut c_tcp, mut client))
+    }
+
+    let c_stats = std.transport.session_stats(client)
+    let s_stats = std.transport.session_stats(server)
+    ParityTranscript(
+        client_bidi: cb0.value,
+        client_uni: cu0.value,
+        server_bidi: sb0.value,
+        server_uni: su0.value,
+        queued_open_sid,
+        server_read_bidi,
+        server_read_uni,
+        client_read_bidi,
+        client_read_uni,
+        server_datagram,
+        client_datagram,
+        reset_err,
+        stop_err,
+        server_terminal: clone(s_stats.terminal),
+        client_terminal: clone(c_stats.terminal),
+        server_pending: s_stats.pending_ops,
+        client_pending: c_stats.pending_ops,
+        server_queued_send: s_stats.queued_send_bytes,
+        client_queued_send: c_stats.queued_send_bytes,
+        server_buf_recv: s_stats.buffered_recv_bytes,
+        client_buf_recv: c_stats.buffered_recv_bytes,
+    )
+}
+
+@test
+fn session_and_stream_id_invariants() {
+    let mut alloc = std.transport.allocator()
+    let s1 = std.transport.next_session_id(mut alloc)
+    let s2 = std.transport.next_session_id(mut alloc)
+    let s3 = std.transport.next_session_id(mut alloc)
+    assert(s1.value == 1 && s2.value == 2 && s3.value == 3)
+    let Error(
+        InvalidConfig,
+    ) = std.transport.session(
+        std.transport.SessionId(value: 0),
+        Client,
+        WebTransport,
+        small_config(),
+    ) else {
+        fail("expected InvalidConfig for SessionId(0)")
+    }
+
+    for seq in 0u64 .. 6 {
+        let cb = result.unwrap(std.transport.make_stream_id(Client, Bidi, seq))
+        let sb = result.unwrap(std.transport.make_stream_id(Server, Bidi, seq))
+        let cu = result.unwrap(std.transport.make_stream_id(Client, Uni, seq))
+        let su = result.unwrap(std.transport.make_stream_id(Server, Uni, seq))
+        assert(cb.value == seq * 4 && sb.value == seq * 4 + 1)
+        assert(cu.value == seq * 4 + 2 && su.value == seq * 4 + 3)
+        assert(std.transport.stream_is_bidi(cb) && !std.transport.stream_is_uni(cb))
+        assert(std.transport.stream_is_uni(cu) && !std.transport.stream_is_bidi(cu))
+        assert(std.transport.stream_initiator(cb) == Client)
+        assert(std.transport.stream_initiator(sb) == Server)
+        assert(std.transport.stream_sequence(su) == seq)
+    }
+    assert(
+        std.transport.make_stream_id(Client, Bidi, (std.transport.MAX_STREAM_ID >> 2) + 1)
+            == Error(StreamLimit),
+    )
+
+    let mut s = result.unwrap(std.transport.session(s1, Client, WebTransport, small_config()))
+    let op = result.unwrap(std.transport.connect(mut s))
+    assert(std.transport.on_connected(mut s, s2, op) == Error(WrongSession))
+    result.unwrap(std.transport.on_connected(mut s, s1, op))
+
+    // Wrong-session peer injection must fail without closing s1.
+    assert(
+        std.transport.on_peer_open_stream(mut s, s2, std.transport.StreamId(value: 1), Bidi)
+            == Error(WrongSession),
+    )
+    assert(std.transport.session_terminal(s) == None)
+
+    // Direction rules: client uni is write-only; server uni is read-only.
+    let Ok(Opened(cu)) = std.transport.open_stream(mut s, Uni) else {
+        fail("open client uni")
+    }
+    assert(std.transport.try_read_stream(mut s, cu, 8) == Error(WrongDirection))
+    assert(std.transport.stop_stream(mut s, cu, 1) == Error(WrongDirection))
+
+    result
+        .unwrap(std.transport.on_peer_open_stream(mut s, s1, std.transport.StreamId(value: 3), Uni))
+    assert(
+        std.transport.write_stream(mut s, std.transport.StreamId(value: 3), b"x")
+            == Error(WrongDirection),
+    )
+    assert(
+        std.transport.finish_stream(mut s, std.transport.StreamId(value: 3))
+            == Error(WrongDirection),
+    )
+    assert(
+        std.transport.reset_stream(mut s, std.transport.StreamId(value: 3), 1)
+            == Error(WrongDirection),
+    )
+
+    // Duplicate remote stream ID latches Protocol(PROTO_DUPLICATE_STREAM).
+    assert(
+        std.transport.on_peer_open_stream(mut s, s1, std.transport.StreamId(value: 3), Uni)
+            == Error(Terminal(Protocol(std.transport.PROTO_DUPLICATE_STREAM))),
+    )
+    assert(
+        std.transport.session_terminal(s) == Some(Protocol(std.transport.PROTO_DUPLICATE_STREAM)),
+    )
+
+    // Wrong initiator remote stream ID latches Protocol(PROTO_BAD_STREAM_ID).
+    let mut s_bad = result.unwrap(std.transport.session(s2, Client, WebTransport, small_config()))
+    let op2 = result.unwrap(std.transport.connect(mut s_bad))
+    result.unwrap(std.transport.on_connected(mut s_bad, s2, op2))
+    assert(
+        std.transport.on_peer_open_stream(mut s_bad, s2, std.transport.StreamId(value: 0), Bidi)
+            == Error(Terminal(Protocol(std.transport.PROTO_BAD_STREAM_ID))),
+    )
+}
+
+@test
+fn cancellation_connect_open_read_write() {
+    let mut alloc = std.transport.allocator()
+    let id1 = std.transport.next_session_id(mut alloc)
+    let mut s1 = result.unwrap(std.transport.session(id1, Client, WebTransport, small_config()))
+    let c_op = result.unwrap(std.transport.connect(mut s1))
+    let Ok(OpenPending(o_op)) = std.transport.open_stream(mut s1, Bidi) else {
+        fail("expected pending open while connecting")
+    }
+    assert(std.transport.cancel_op(mut s1, o_op) == Ok(CancelledOp(OpenStreamOp(Bidi))))
+    assert(std.transport.cancel_op(mut s1, o_op) == Ok(AlreadySettled))
+    assert(std.transport.cancel_op(mut s1, std.transport.OpId(value: 0)) == Error(UnknownOp))
+    assert(std.transport.cancel_op(mut s1, std.transport.OpId(value: 999)) == Error(UnknownOp))
+
+    // Cancel connect latches Cancelled and rejects stale on_connected.
+    assert(std.transport.cancel_op(mut s1, c_op) == Ok(CancelledOp(ConnectOp)))
+    assert(std.transport.session_terminal(s1) == Some(Cancelled))
+    assert(std.transport.session_stats(s1).pending_ops == 0)
+    assert(std.transport.on_connected(mut s1, id1, c_op) == Error(Terminal(Cancelled)))
+
+    // Cancel pending read preserves subsequent arriving bytes; cancel pending write frees buffer cleanly.
+    let id2 = std.transport.next_session_id(mut alloc)
+    let mut s2 = result.unwrap(std.transport.session(id2, Client, WebTransport, small_config()))
+    let op2 = result.unwrap(std.transport.connect(mut s2))
+    result.unwrap(std.transport.on_connected(mut s2, id2, op2))
+    let Ok(Opened(st)) = std.transport.open_stream(mut s2, Bidi) else {
+        fail("open st")
+    }
+    let Ok(ReadPending(r_op)) = std.transport.read_stream(mut s2, st, 16) else {
+        fail("expected ReadPending")
+    }
+    assert(std.transport.cancel_op(mut s2, r_op) == Ok(CancelledOp(ReadOp(st))))
+    assert(std.transport.session_stats(s2).pending_ops == 0)
+    result.unwrap(std.transport.on_peer_stream_data(mut s2, id2, st, b"hello", false))
+    assert(std.transport.try_read_stream(mut s2, st, 16) == Ok(Data(b"hello")))
+
+    assert(std.transport.write_stream(mut s2, st, b"0123456789") == Ok(Written(10)))
+    let Ok(WritePending(w_op)) = std.transport.write_stream(mut s2, st, b"discard") else {
+        fail("expected WritePending")
+    }
+    assert(std.transport.session_stats(s2).queued_send_bytes == 7)
+    assert(std.transport.cancel_op(mut s2, w_op) == Ok(CancelledOp(WriteOp(st))))
+    assert(std.transport.session_stats(s2).queued_send_bytes == 0)
+    assert(std.transport.session_stats(s2).pending_ops == 0)
+    result.unwrap(std.transport.on_peer_window_update(mut s2, id2, st, 10))
+    assert(std.transport.write_stream(mut s2, st, b"fresh") == Ok(Written(5)))
+}
+
+@test
+fn latched_terminal_errors_session_and_streams() {
+    let mut alloc = std.transport.allocator()
+    let id = std.transport.next_session_id(mut alloc)
+    let mut s = result.unwrap(std.transport.session(id, Client, WebTransport, small_config()))
+    let op = result.unwrap(std.transport.connect(mut s))
+    result.unwrap(std.transport.on_connected(mut s, id, op))
+
+    // Independent stream-half terminal latching survives stream reclamation.
+    let Ok(Opened(st)) = std.transport.open_stream(mut s, Bidi) else {
+        fail("open st")
+    }
+    result.unwrap(std.transport.on_peer_reset_stream(mut s, id, st, 77))
+    assert(std.transport.try_read_stream(mut s, st, 16) == Error(Terminal(Reset(77))))
+    // Send half is still healthy until finished or stopped.
+    assert(std.transport.write_stream(mut s, st, b"still-ok") == Ok(Written(8)))
+    result.unwrap(std.transport.finish_stream(mut s, st))
+    assert(std.transport.session_stats(s).active_bidi_streams == 0)
+    // Even after reclamation, reading st still returns exact Reset(77)!
+    assert(std.transport.try_read_stream(mut s, st, 16) == Error(Terminal(Reset(77))))
+    assert(std.transport.read_stream(mut s, st, 16) == Error(Terminal(Reset(77))))
+
+    // Session-level terminal latch preserves FIRST error and rejects all later calls.
+    result.unwrap(std.transport.abort(mut s, "first-fault"))
+    assert(std.transport.close(mut s, 1000, "second") == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.abort(mut s, "third") == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.open_stream(mut s, Bidi) == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.try_open_stream(mut s, Uni) == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.write_stream(mut s, st, b"x") == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.read_stream(mut s, st, 8) == Error(Terminal(Aborted("first-fault"))))
+    assert(std.transport.send_datagram(mut s, b"x") == Error(Terminal(Aborted("first-fault"))))
+    let st_after = std.transport.session_stats(s)
+    assert(st_after.terminal == Some(Aborted("first-fault")))
+    assert(
+        st_after.pending_ops == 0
+            && st_after.queued_send_bytes == 0
+            && st_after.buffered_recv_bytes == 0,
+    )
+    assert(st_after.active_bidi_streams == 0 && st_after.active_uni_streams == 0)
+}
+
+@test
+fn differential_fallback_parity_all_adapters() {
+    let wt = run_parity_trace(ModeWt)
+    let ws_wire = run_parity_trace(ModeWsWire)
+    let ws_msg = run_parity_trace(ModeWsMsg)
+    let tcp = run_parity_trace(ModeTcp)
+
+    assert(wt.server_read_bidi == b"0123456789abcd")
+    assert(wt.server_read_uni == b"uni-c")
+    assert(wt.client_read_bidi == b"reply")
+    assert(wt.client_read_uni == b"uni-s")
+    assert(wt.server_datagram == b"dg-c2s")
+    assert(wt.client_datagram == b"dg-s2c")
+    assert(wt.server_terminal == Some(Closed(4201, "bye-parity")))
+    assert(wt.client_terminal == Some(Closed(4201, "bye-parity")))
+    assert(wt.server_pending == 0 && wt.client_pending == 0)
+    assert(wt.server_queued_send == 0 && wt.client_queued_send == 0)
+    assert(wt.server_buf_recv == 0 && wt.client_buf_recv == 0)
+
+    assert(ws_wire == wt)
+    assert(ws_msg == wt)
+    assert(tcp == wt)
+}
+
+@test
+fn adversarial_wire_errors_parity() {
+    let cfg = small_config()
+    let mut alloc = std.transport.allocator()
+
+    // Unexpected EOF latches Protocol(PROTO_UNEXPECTED_EOF) on both WebSocket and TcpFramed.
+    let id_ws = std.transport.next_session_id(mut alloc)
+    let mut s_ws = result.unwrap(std.transport.session(id_ws, Server, WebSocket, cfg))
+    let op_ws = result.unwrap(std.transport.connect(mut s_ws))
+    result.unwrap(std.transport.on_connected(mut s_ws, id_ws, op_ws))
+    let mut ws = result.unwrap(std.transport.ws_adapter(Server, cfg.max_frame_bytes))
+    assert(
+        std.transport.ws_feed_eof(mut ws, mut s_ws)
+            == Error(Terminal(Protocol(std.transport.PROTO_UNEXPECTED_EOF))),
+    )
+
+    let id_tcp = std.transport.next_session_id(mut alloc)
+    let mut s_tcp = result.unwrap(std.transport.session(id_tcp, Server, TcpFramed, cfg))
+    let op_tcp = result.unwrap(std.transport.connect(mut s_tcp))
+    result.unwrap(std.transport.on_connected(mut s_tcp, id_tcp, op_tcp))
+    let mut tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    assert(
+        std.transport.tcp_feed_eof(mut tcp, mut s_tcp)
+            == Error(Terminal(Protocol(std.transport.PROTO_UNEXPECTED_EOF))),
+    )
+
+    // Oversize TCP frame prefix latches Protocol(PROTO_OVERSIZE) before reading payload.
+    let id_over = std.transport.next_session_id(mut alloc)
+    let mut s_over = result.unwrap(std.transport.session(id_over, Server, TcpFramed, cfg))
+    let op_over = result.unwrap(std.transport.connect(mut s_over))
+    result.unwrap(std.transport.on_connected(mut s_over, id_over, op_over))
+    let mut tcp_over = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    assert(
+        std.transport.tcp_feed_wire(mut tcp_over, mut s_over, b"\x00\x10\x00\x00")
+            == Error(Terminal(Protocol(std.transport.PROTO_OVERSIZE))),
+    )
+
+    // Invalid envelope tag latches Protocol(PROTO_BAD_FRAME) identically on WS and TCP.
+    let id_bad = std.transport.next_session_id(mut alloc)
+    let mut s_bad = result.unwrap(std.transport.session(id_bad, Server, WebSocket, cfg))
+    let op_bad = result.unwrap(std.transport.connect(mut s_bad))
+    result.unwrap(std.transport.on_connected(mut s_bad, id_bad, op_bad))
+    assert(
+        std.transport.ws_feed_message(mut s_bad, b"\xff")
+            == Error(Terminal(Protocol(std.transport.PROTO_BAD_FRAME))),
+    )
+
+    // Raw WebSocket Close(1001, "away") without prior envelope latches Closed(1001, "away").
+    let id_raw = std.transport.next_session_id(mut alloc)
+    let mut s_raw = result.unwrap(std.transport.session(id_raw, Client, WebSocket, cfg))
+    let op_raw = result.unwrap(std.transport.connect(mut s_raw))
+    result.unwrap(std.transport.on_connected(mut s_raw, id_raw, op_raw))
+    let mut ws_raw = result.unwrap(std.transport.ws_adapter(Client, cfg.max_frame_bytes))
+    let mut enc = std.websocket.server_encoder(128)
+    let mut close_wire: Bytes = list.new()
+    result.unwrap(std.websocket.encode_server(mut enc, mut close_wire, true, 8, b"\x03\xe9away"))
+    result.unwrap(std.transport.ws_feed_wire(mut ws_raw, mut s_raw, close_wire))
+    assert(std.transport.session_terminal(s_raw) == Some(Closed(1001, "away")))
+
+    // WebSocket Text frame is refused with Protocol(PROTO_BAD_FRAME).
+    let id_txt = std.transport.next_session_id(mut alloc)
+    let mut s_txt = result.unwrap(std.transport.session(id_txt, Client, WebSocket, cfg))
+    let op_txt = result.unwrap(std.transport.connect(mut s_txt))
+    result.unwrap(std.transport.on_connected(mut s_txt, id_txt, op_txt))
+    let mut ws_txt = result.unwrap(std.transport.ws_adapter(Client, cfg.max_frame_bytes))
+    let mut txt_enc = std.websocket.server_encoder(128)
+    let mut txt_wire: Bytes = list.new()
+    result.unwrap(std.websocket.encode_server(mut txt_enc, mut txt_wire, true, 1, b"text"))
+    assert(
+        std.transport.ws_feed_wire(mut ws_txt, mut s_txt, txt_wire)
+            == Error(Terminal(Protocol(std.transport.PROTO_BAD_FRAME))),
+    )
+}
+
+@test
+fn chunk_split_parity_prop() {
+    let mut rng = std.rand.new(0x5452414e53504f52u64, 0x4c414e4533u64)
+    let cfg = std.transport.Config(
+        max_bidi_streams: 4,
+        max_uni_streams: 4,
+        max_frame_bytes: 32,
+        max_stream_window: 24,
+        max_session_buffer: 256,
+        max_datagram_bytes: 24,
+    )
+    for round in 0u64 .. 24 {
+        let len = (std.rand.next(mut rng) % 48) + 1
+        let mut payload: Bytes = list.with_capacity(len)
+        for _ in 0u64 .. len {
+            list.push(mut payload, int.truncate(std.rand.next(mut rng)))
+        }
+        let step = (std.rand.next(mut rng) % 7) + 1
+
+        let mut results: List[Bytes] = list.new()
+        for mode in [ModeWt, ModeWsWire, ModeTcp] {
+            let adapter: std.transport.AdapterKind = match mode {
+                ModeWt => WebTransport,
+                ModeWsWire | ModeWsMsg => WebSocket,
+                ModeTcp => TcpFramed,
+            }
+            let mut c = result
+                .unwrap(std.transport.session(
+                std.transport.SessionId(value: 1),
+                Client,
+                adapter,
+                cfg,
+            ))
+            let mut s = result
+                .unwrap(std.transport.session(
+                std.transport.SessionId(value: 2),
+                Server,
+                adapter,
+                cfg,
+            ))
+            let c_op = result.unwrap(std.transport.connect(mut c))
+            let s_op = result.unwrap(std.transport.connect(mut s))
+            result
+                .unwrap(std.transport.on_connected(mut c, std.transport.SessionId(value: 1), c_op))
+            result
+                .unwrap(std.transport.on_connected(mut s, std.transport.SessionId(value: 2), s_op))
+            let mut c_ws = result.unwrap(std.transport.ws_adapter(Client, cfg.max_frame_bytes))
+            let mut s_ws = result.unwrap(std.transport.ws_adapter(Server, cfg.max_frame_bytes))
+            let mut c_tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+            let mut s_tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+
+            let Ok(Opened(st)) = std.transport.open_stream(mut c, Bidi) else {
+                fail("open stream")
+            }
+            let mut sent = 0u64
+            let mut received: Bytes = list.new()
+            let mut mask_seq: u8 = int.truncate(round + 1)
+            while sent < list.len(payload) {
+                let tail = clone(list.slice(payload, sent, list.len(payload)))
+                match std.transport.try_write_stream(mut c, st, tail) {
+                    Ok(n) => {
+                        sent += n
+                    },
+                    Error(WouldBlock) => {},
+                    Error(
+                        Terminal(..)
+                            | WrongSession
+                            | UnknownStream
+                            | WrongDirection
+                            | StreamLimit
+                            | MessageTooLarge
+                            | InvalidConfig
+                            | InvalidState
+                            | UnknownOp,
+                    ) => fail("unexpected write error"),
+                }
+                match mode {
+                    ModeWt => {
+                        let _ = wt_deliver_one(mut c, mut s)
+                    },
+                    ModeWsWire => {
+                        let mut w: Bytes = list.new()
+                        loop {
+                            let mask: Inline[u8, 4] = [mask_seq, 0x13, 0x79, mask_seq ^ 0xff]
+                            mask_seq = int.wrapping_add(mask_seq, 1)
+                            if !result
+                                .unwrap(std.transport.ws_poll_wire(mut c_ws, mut c, mut w, mask)) {
+                                break
+                            }
+                        }
+                        if !list.is_empty(w) {
+                            result.unwrap(feed_chunked_ws(mut s_ws, mut s, w, step))
+                        }
+                    },
+                    ModeTcp => {
+                        let mut w: Bytes = list.new()
+                        while result.unwrap(std.transport.tcp_poll_wire(mut c_tcp, mut c, mut w)) {}
+                        if !list.is_empty(w) {
+                            result.unwrap(feed_chunked_tcp(mut s_tcp, mut s, w, step))
+                        }
+                    },
+                    ModeWsMsg => {},
+                }
+                while let Ok(Data(chunk)) = std.transport.try_read_stream(mut s, st, 9) {
+                    list.append(mut received, chunk)
+                }
+                match mode {
+                    ModeWt => {
+                        let _ = wt_deliver_one(mut s, mut c)
+                    },
+                    ModeWsWire => {
+                        let mut w: Bytes = list.new()
+                        while result
+                            .unwrap(std.transport.ws_poll_wire(
+                            mut s_ws,
+                            mut s,
+                            mut w,
+                            [0, 0, 0, 0],
+                        )) {}
+                        if !list.is_empty(w) {
+                            result.unwrap(feed_chunked_ws(mut c_ws, mut c, w, step))
+                        }
+                    },
+                    ModeTcp => {
+                        let mut w: Bytes = list.new()
+                        while result.unwrap(std.transport.tcp_poll_wire(mut s_tcp, mut s, mut w)) {}
+                        if !list.is_empty(w) {
+                            result.unwrap(feed_chunked_tcp(mut c_tcp, mut c, w, step))
+                        }
+                    },
+                    ModeWsMsg => {},
+                }
+            }
+            list.push(mut results, take received)
+        }
+        assert(results[0] == payload)
+        assert(results[1] == payload)
+        assert(results[2] == payload)
+    }
+}
+
+type NativePeerJob: send {
+    listener: Listener,
+    clock: Clock,
+    random: Random,
+    deadline: u64,
+    use_ws: bool,
+}
+
+fn native_echo_server(take job: NativePeerJob) -> Result[Bytes, String] waits {
+    let NativePeerJob(listener: take listener, clock, random, deadline, use_ws) = take job
+    let mut listening = take listener
+    let until = At(clock, deadline)
+    let (take stream, _) = result.unwrap(host.accept(mut listening, until))
+    let (take r, take w) = net.split(take stream)
+    let mut reader = take r
+    let mut writer = take w
+    let cfg = small_config()
+    let adapter: std.transport.AdapterKind = if use_ws {
+        WebSocket
+    } else {
+        TcpFramed
+    }
+    let mut s = result
+        .unwrap(std.transport.session(std.transport.SessionId(value: 2), Server, adapter, cfg))
+    let op = result.unwrap(std.transport.connect(mut s))
+    result.unwrap(std.transport.on_connected(mut s, std.transport.SessionId(value: 2), op))
+    let mut tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    let mut ws = result.unwrap(std.transport.ws_adapter(Server, cfg.max_frame_bytes))
+    let mut collected: Bytes = list.new()
+    let mut echoed = false
+    loop {
+        let got = if use_ws {
+            result.unwrap(std.transport.recv_ws(mut ws, mut s, mut reader, until))
+        } else {
+            result.unwrap(std.transport.recv_tcp(mut tcp, mut s, mut reader, until))
+        }
+        while let Ok(
+            Data(chunk),
+        ) = std.transport.try_read_stream(mut s, std.transport.StreamId(value: 0), 32) {
+            list.append(mut collected, chunk)
+        }
+        if !echoed
+            && std.transport.try_read_stream(mut s, std.transport.StreamId(value: 0), 32)
+                == Ok(Finished) {
+            let mut reply = b"echo:"
+            list.append(mut reply, collected)
+            let mut off = 0u64
+            while off < list.len(reply) {
+                let n = result
+                    .unwrap(std.transport.try_write_stream(
+                    mut s,
+                    std.transport.StreamId(value: 0),
+                    clone(list.slice(reply, off, list.len(reply))),
+                ))
+                off += n
+                if off < list.len(reply) {
+                    if use_ws {
+                        let _ = result
+                            .unwrap(std.transport.flush_ws(
+                            mut ws,
+                            mut s,
+                            mut writer,
+                            random,
+                            until,
+                        ))
+                        let _ = result
+                            .unwrap(std.transport.recv_ws(mut ws, mut s, mut reader, until))
+                    } else {
+                        let _ = result
+                            .unwrap(std.transport.flush_tcp(mut tcp, mut s, mut writer, until))
+                        let _ = result
+                            .unwrap(std.transport.recv_tcp(mut tcp, mut s, mut reader, until))
+                    }
+                }
+            }
+            result.unwrap(std.transport.finish_stream(mut s, std.transport.StreamId(value: 0)))
+            echoed = true
+        }
+        if use_ws {
+            let _ = result.unwrap(std.transport.flush_ws(mut ws, mut s, mut writer, random, until))
+        } else {
+            let _ = result.unwrap(std.transport.flush_tcp(mut tcp, mut s, mut writer, until))
+        }
+        if !got {
+            break
+        }
+    }
+    if std.transport.session_terminal(s) != Some(Closed(4202, "native-done")) {
+        return Error("wrong server terminal")
+    }
+    Ok(take collected)
+}
+
+fn run_native_loopback(
+    n: Net,
+    c: Clock,
+    random: Random,
+    tasks: Tasks,
+    use_ws: bool,
+) -> Bytes waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let until = At(c, deadline)
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let job = task.spawn(
+        tasks,
+        bytes 1048576,
+        NativePeerJob(listener: take listener, clock: c, random, deadline, use_ws),
+        native_echo_server,
+    )
+    let sock = result.unwrap(host.connect(n, addr, until))
+    let (take r, take w) = net.split(take sock)
+    let mut reader = take r
+    let mut writer = take w
+    let cfg = small_config()
+    let adapter: std.transport.AdapterKind = if use_ws {
+        WebSocket
+    } else {
+        TcpFramed
+    }
+    let mut s = result
+        .unwrap(std.transport.session(std.transport.SessionId(value: 1), Client, adapter, cfg))
+    let op = result.unwrap(std.transport.connect(mut s))
+    result.unwrap(std.transport.on_connected(mut s, std.transport.SessionId(value: 1), op))
+    let mut tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    let mut ws = result.unwrap(std.transport.ws_adapter(Client, cfg.max_frame_bytes))
+
+    let Ok(Opened(st)) = std.transport.open_stream(mut s, Bidi) else {
+        fail("open st")
+    }
+    assert(std.transport.write_stream(mut s, st, b"hello-live") == Ok(Written(10)))
+    result.unwrap(std.transport.finish_stream(mut s, st))
+    if use_ws {
+        let _ = result.unwrap(std.transport.flush_ws(mut ws, mut s, mut writer, random, until))
+    } else {
+        let _ = result.unwrap(std.transport.flush_tcp(mut tcp, mut s, mut writer, until))
+    }
+
+    let mut reply: Bytes = list.new()
+    loop {
+        if use_ws {
+            let _ = result.unwrap(std.transport.recv_ws(mut ws, mut s, mut reader, until))
+        } else {
+            let _ = result.unwrap(std.transport.recv_tcp(mut tcp, mut s, mut reader, until))
+        }
+        while let Ok(Data(chunk)) = std.transport.try_read_stream(mut s, st, 32) {
+            list.append(mut reply, chunk)
+        }
+        if use_ws {
+            let _ = result.unwrap(std.transport.flush_ws(mut ws, mut s, mut writer, random, until))
+        } else {
+            let _ = result.unwrap(std.transport.flush_tcp(mut tcp, mut s, mut writer, until))
+        }
+        if std.transport.try_read_stream(mut s, st, 32) == Ok(Finished) {
+            break
+        }
+    }
+    result.unwrap(std.transport.close(mut s, 4202, "native-done"))
+    if use_ws {
+        let _ = result.unwrap(std.transport.flush_ws(mut ws, mut s, mut writer, random, until))
+    } else {
+        let _ = result.unwrap(std.transport.flush_tcp(mut tcp, mut s, mut writer, until))
+    }
+    let _ = net.finish(take writer, take reader, c, deadline)
+    let server_got = result.unwrap(result.unwrap(task.join(take job)))
+    assert(server_got == b"hello-live")
+    take reply
+}
+
+@test
+fn native_loopback_tcp_and_ws_parity(n: Net, c: Clock, random: Random, tasks: Tasks) waits {
+    let tcp_reply = run_native_loopback(n, c, random, tasks, false)
+    let ws_reply = run_native_loopback(n, c, random, tasks, true)
+    assert(tcp_reply == b"echo:hello-live")
+    assert(ws_reply == tcp_reply)
+}
+
+type CancelRecvJob: send {
+    reader: ReadHalf,
+    clock: Clock,
+    deadline: u64,
+}
+
+fn blocked_recv_worker(take job: CancelRecvJob) -> Result[bool, std.transport.Error] waits {
+    let CancelRecvJob(reader: take r, clock, deadline) = take job
+    let mut reader = take r
+    let cfg = small_config()
+    let mut s = result
+        .unwrap(std.transport.session(std.transport.SessionId(value: 1), Client, TcpFramed, cfg))
+    let op = result.unwrap(std.transport.connect(mut s))
+    result.unwrap(std.transport.on_connected(mut s, std.transport.SessionId(value: 1), op))
+    let mut tcp = result.unwrap(std.transport.tcp_adapter(cfg.max_frame_bytes))
+    let out = std.transport.recv_tcp(mut tcp, mut s, mut reader, At(clock, deadline))
+    assert(std.transport.session_terminal(s) == Some(Cancelled))
+    out
+}
+
+@test
+fn native_task_cancel_latches_cancelled(n: Net, c: Clock, tasks: Tasks) waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let until = At(c, deadline)
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut listening = take listener
+    let client_sock = result.unwrap(host.connect(n, addr, until))
+    let (take server_sock, _) = result.unwrap(host.accept(mut listening, until))
+    let (take cr, take cw) = net.split(take client_sock)
+    let mut worker = task.spawn(
+        tasks,
+        bytes 1048576,
+        CancelRecvJob(reader: take cr, clock: c, deadline),
+        blocked_recv_worker,
+    )
+    std.clock.sleep_ns(c, 20000000)
+    task.cancel(mut worker)
+    let outcome = result.unwrap(task.join(take worker))
+    assert(outcome == Error(Terminal(Cancelled)))
+    let _ = take cw
+    let _ = take server_sock
+}
