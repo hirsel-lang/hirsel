@@ -1854,7 +1854,7 @@ fn confirm(
             request: take request,
             attempt: attempt,
             incarnation: incarnation,
-            deadline_ms: deadline_ms,
+            deadline_ms: _,
             approved: take approved,
             genesis: genesis,
             stage: take stage,
@@ -1872,7 +1872,7 @@ fn confirm(
             request: take request,
             attempt: attempt,
             incarnation: incarnation,
-            deadline_ms: deadline_ms,
+            deadline_ms: int.saturating_add(h.observed_ms, h.policy.admission_ms),
             approved: take approved,
             genesis: genesis,
             stage: take next_stage,
@@ -1911,28 +1911,31 @@ pub fn detach(mut h: Host, conn: u64) -> List[launcher.Request] waits {
         let Some(adm) = admission_of(h, name, d) else {
             continue
         }
-        let missing = match view adm.stage {
-            Uploading(ended, target, ..) => !ended
-                || if let FetchRecipeOnMiss(..) = view target {
-                    true
-                } else {
-                    false
-                },
-            StagingAssets(ended) => !ended,
-            Confirming(..) | ReceivingSource(_) | ReceivingRecipe(..) => true,
-            Assembling(..) | Describing(..) => false,
-        }
-        if missing {
+        if awaits_input(adm) {
             if let Some(a) = admit_launcher_attempt(adm) {
                 list.push(mut out, Release(a))
             }
             let mut v = vol_read(h, name)
             v.admit = None
             vol_put(mut h, name, take v)
-            admission_stopped(mut h, name, d)
+            admission_stopped(mut h, name, d, false)
         }
     }
     out
+}
+
+fn awaits_input(adm: Admitting) -> bool {
+    match view adm.stage {
+        Uploading(ended, target, ..) => !ended
+            || if let FetchRecipeOnMiss(..) = view target {
+                true
+            } else {
+                false
+            },
+        StagingAssets(ended) => !ended,
+        Confirming(..) | ReceivingSource(_) | ReceivingRecipe(..) => true,
+        Assembling(..) | Describing(..) => false,
+    }
 }
 
 fn deploy_admission(h: Host, name: String) -> Option[AdmitStage] {
@@ -2004,8 +2007,9 @@ fn waiting_plan(h: Host, d: Bytes, r: RequestRow) -> Option[operator.Decision] w
     }
 }
 
-/// Keeps the deadline of an open request whose admission stopped before it ended.
-fn admission_stopped(mut h: Host, name: String, d: Bytes) waits {
+/// Keeps the deadline of an open request whose admission stopped before it ended. A build that lost
+/// its worker starts its time again (`fresh`).
+fn admission_stopped(mut h: Host, name: String, d: Bytes, fresh: bool) waits {
     let Ok(Some(r)) = request_row(h, d) else {
         return
     }
@@ -2013,8 +2017,33 @@ fn admission_stopped(mut h: Host, name: String, d: Bytes) waits {
         return
     }
     if option.is_none(admission_of(h, name, d)) && option.is_none(deploy_of(h, name, d)) {
-        map.insert(mut h.stopped, clone(d), r.deadline_ms)
+        let deadline = if fresh {
+            renew_request(mut h, d)
+        } else {
+            r.deadline_ms
+        }
+        map.insert(mut h.stopped, clone(d), deadline)
     }
+}
+
+fn renew_request(mut h: Host, d: Bytes) -> u64 waits {
+    let deadline = int.saturating_add(h.observed_ms, h.policy.admission_ms)
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(d), deadline, store.copy_env(t)),
+            fn(mut tx, env) -> Result[u64, Refused] {
+                let mut row = st(store.fetch(tx, env.2.requests, env.0))? ?=> |_| Missing("request")
+                row.deadline_ms = order.max(row.deadline_ms, env.1)
+                let renewed = row.deadline_ms
+                st(store.put(mut tx, env.2.requests, env.0, row))?
+                Ok(renewed)
+            },
+        )
+    }
+    result.unwrap_or(decided(mut h, take made), deadline)
 }
 
 fn expire_stopped(mut h: Host, now_ms: u64) -> bool waits {
@@ -2058,7 +2087,7 @@ fn interrupted(mut h: Host, name: String) waits {
         return
     }
     vol_put(mut h, name, take v)
-    admission_stopped(mut h, name, adm.request)
+    admission_stopped(mut h, name, adm.request, !awaits_input(adm))
     if let Some(conn) = owner_of(h, adm.request) {
         let _ = map.remove(mut h.owners, adm.request)
         let _ = map.remove(mut h.shown, adm.request)

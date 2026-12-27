@@ -90,7 +90,7 @@ Makes an idle Place eligible for passivation. Pending durable wake obligations s
 
 Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 600000 milliseconds.
 
-Bounds a new admission from its first Begin while source, recipe or confirmation input is arriving. Once input is complete, the deadline is `admission_ms` after the last completed worker step. Each valid completed step report resets it. A looping or live-but-silent worker does not extend the deadline. Reattachment keeps the recorded deadline.
+Bounds a new admission from its first Begin while source, recipe or confirmation input is arriving. Once input is complete, the deadline is `admission_ms` after the last completed worker step. Each valid completed step report resets it. The launcher and the assembly worker apply the same interval between completed steps of an assembly. A looping or live-but-silent worker does not extend the deadline. Reattachment keeps the recorded deadline. A build that a new launcher session or a host restart stopped gets the whole interval again from that session.
 
 <a id="host-operator-cutover-pause-ms"></a>
 
@@ -290,7 +290,7 @@ Bounds the memory (`HIRSEL_MEMORY_LIMIT`) of each Source publish build child and
 
 Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 300000 milliseconds.
 
-Bounds the initial wall-clock interval of each Source publish build child and law-gate child, inside `host.operator.admission_ms`. After input completes, completed worker reports reset the same interval. Expiry kills the child's whole process group.
+Bounds the wall-clock time of each Source publish build child and law-gate child, inside `host.operator.admission_ms`. For the image build and Describe it bounds the time between completed steps, and each completed step starts it again. Expiry kills the child's whole process group.
 
 <a id="host-fleet-background"></a>
 

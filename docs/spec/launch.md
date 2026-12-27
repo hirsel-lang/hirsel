@@ -1541,10 +1541,12 @@ places: Some(PlacesSettings(
 
 The [image ceiling](../launch-settings.md#host-places-image-bytes) covers the assembled
 executable or serving module of one open template. Publication limits apply per build,
-law gate and Describe child within the remaining operator admission deadline while input
-arrives. Once input is complete, each completed worker step resets the deadline to
-`admission_ms` after that report. A live worker that reports no completed work does not
-reset it. The class
+law gate and Describe child. The source build and the law gate also end at the admission
+deadline the launcher received with `Admit`. Once input is complete, each completed worker
+step resets the host's deadline to `admission_ms` after that report. The assembly worker
+follows the same rule for the image and its Describe: it stops a child that completes nothing
+for the shorter of `admission_ms` and `host.places.publish.wall_ms`, however long the whole
+assembly takes. A live worker that reports no completed work resets neither. The class
 approval, tenant quotas and host envelope still apply. A plain `hirsel run` has no open
 publication stage.
 
@@ -2896,7 +2898,10 @@ wall alarm expires active admission stages at their deadline. Expiry fails the r
 durably, releases the launcher attempt and kills a template Describe child if one is active.
 The failure detail names the stage and how long it went without a completed progress report. A
 new launcher session (`Hello`) cancels every running admission; its owner is told
-`Error(Busy)` and resends the same Begin. An admission refusal (overlap memory) and `AdmissionFailed`
+`Error(Busy)` and resends the same Begin. A build whose input was complete gets a new
+deadline, `admission_ms` after that session starts, so neither its first run nor the time
+without a launcher counts. A host that restarts does the same for every request it finds
+open. An admission refusal (overlap memory) and `AdmissionFailed`
 are D's durable `Failed`. A request held in AwaitDecision has no attempt and no deadline: it
 outlives its connection and the host's restart, and ends at a Decide or when a later Begin of
 its group supersedes it (`Failed(Denied)`).
@@ -3120,9 +3125,9 @@ nothing:
 
    No `--laws` strength row is read: a row is never an input to acceptance (R28,
    [laws](../laws.md)). The gate runs inside the admission deadline and holds one of the
-   launcher's four admission slots while it runs. Its child deadline is renewed only by
-   completed test reports. The launcher takes the deadline from `Admit`, so the gate has only
-   the time left after upload and publication. A `check` or
+   launcher's four admission slots while it runs. The launcher takes the deadline from `Admit`, so the
+   gate has only the time left after upload and publication, and a completed test does not
+   extend it. A `check` or
    `test` child still running
    at the deadline is killed with its process group, and the verdict is `Red` with the one
    row `the tests had not all ended by the admission deadline`.
@@ -4703,13 +4708,16 @@ read it from the same serving record. Fleet's claim protocol is specified in
      approval text waits for the operator to confirm exactly that text. An untrusted
      author's deploy is source only, without Foreign or `Exec` grants, and is refused
      before `Admit`. The host checks NEW's preview against the target and allowance, and records its identity digest.
-  4. `Assemble(attempt, code_prefix)` builds and syncs the image and its assembly record; when
+  4. `Assemble(attempt, code_prefix, stall_ms)` builds and syncs the image and its assembly record; when
      `code_prefix` is `Some`, the launcher then publishes the recipe's closure and recipe to
      the Fleet bucket's code prefix (`code_publish`) before answering. The assembly worker
      has no bucket authority. It assembles, then lists every closure object to the launcher
      with the kept prior recipes that also hold it. The helper skips an object that a
-     published prior holds. A closure the worker cannot list, or a publish that fails or
-     passes the deadline, answers `CodeMissing`.
+     published prior holds. `stall_ms` is the host's `admission_ms`: the worker and the
+     launcher each end the attempt when that long passes without a completed step. The packed
+     compiler reports its steps as a count that only rises, and the worker forwards each new
+     count, at most one a second, as a `CodeListed` with no objects. A closure the worker cannot
+     list, or a publish that fails or completes nothing for `stall_ms`, answers `CodeMissing`.
      `Assembled(attempt, assembly, digest, fetch, assembly_ns)` answers it with the
      assembly name, the image digest and the fetch and assembly times in nanoseconds. The
      launcher then holds a reservation of the assembly for the attempt until the host

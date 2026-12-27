@@ -692,7 +692,7 @@ fn first_assembly(ctx: Context, mut k: Desk, root: Hash) -> Result[Bytes, String
         DECIDED.wall_ms + 60000,
     )
     let _ = worker_answers(ctx, mut k, take first)?
-    let _ = worker_answers(ctx, mut k, Assemble(id, None))?
+    let _ = worker_answers(ctx, mut k, Assemble(id, None, DECIDED.wall_ms + 60000))?
     if list.is_empty(k.assembly) {
         return Error("the first release was not assembled")
     }
@@ -738,8 +738,9 @@ fn decided(
             stock(code, given.next) ?=> |why| Unassembled(take why)
             Ok(std.digest.to_hex(given.next.root))
         },
+        progress: scoped fn(_: Attempt) waits {},
         packed: scoped fn(
-            _: u64,
+            mut _: Window,
             _: Option[Attempt],
             _: packed.packed_wire.Command,
             take _: Bytes,
@@ -928,7 +929,9 @@ fn a_packed_reply_longer_than_one_read_arrives_whole(tasks: Tasks) waits {
         path: "",
         io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
     )
-    let Ok(Spawned(take proc, _, Some(take half), Some(take error_half))) = exec.spawn(e, launch) else {
+    let Ok(
+        Spawned(take proc, _, Some(take half), Some(take error_half)),
+    ) = exec.spawn(e, launch) else {
         fail("the packed compiler did not start")
     }
     let mut child = take proc
@@ -943,7 +946,9 @@ fn a_packed_reply_longer_than_one_read_arrives_whole(tasks: Tasks) waits {
         match take event {
             Output(take chunk) => list.append(mut got, chunk),
             Error(take chunk) => list.append(mut got_errors, chunk),
-            OutputDone | ErrorDone => { ends += 1 },
+            OutputDone | ErrorDone => {
+                ends += 1
+            },
             Lost => fail("a stream was lost"),
         }
     }
@@ -957,4 +962,119 @@ fn a_packed_reply_longer_than_one_read_arrives_whole(tasks: Tasks) waits {
     drop(take e)
     let _ = result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
+}
+
+type Listening: send {
+    from: Receiver[PackedChunk],
+    clock: Clock,
+    window_ms: u64,
+}
+
+type Heard: send {
+    ended_ms: u64,
+    told_ms: List[u64],
+    said: Result[(Bytes, String), String],
+}
+
+fn listen(take l: Listening) -> Heard waits {
+    let Listening(from: take from, clock, window_ms) = take l
+    let mut w = window(clock, window_ms)
+    let mut told: List[u64] = []
+    let said = packed_output(
+        from,
+        clock,
+        mut w,
+        scoped fn() waits {
+            list.push(mut told, host.mono_ns(clock) / 1000000)
+        },
+    )
+    Heard(ended_ms: host.mono_ns(clock) / 1000000, told_ms: take told, said: take said)
+}
+
+// What the worker hears when the compiler writes each chunk at its time.
+fn heard(tasks: Tasks, chunks: List[(u64, PackedChunk)]) -> Heard waits {
+    let (time, take_hand) = provide.clock(0, 1000)
+    let mut hand = take take_hand
+    let (to, from): (Sender[PackedChunk], Receiver[PackedChunk]) = channel.new(4)
+    let hearing = Listening(from: take from, clock: time, window_ms: 60000)
+    let worker = task.spawn(tasks, bytes 1048576, take hearing, listen)
+    let mut now = 0u64
+    for (at, chunk) in chunks {
+        while let Some(due) = clock.idle(mut hand) {
+            if due > at * 1000000 {
+                break
+            }
+            clock.advance_to(mut hand, due)
+        }
+        if at > now {
+            clock.advance_to(mut hand, at * 1000000)
+            now = at
+        }
+        let _ = channel.try_send(to, clone(chunk))
+    }
+    while let Some(due) = clock.idle(mut hand) {
+        clock.advance_to(mut hand, due)
+    }
+    result.unwrap(task.join(take worker))
+}
+
+fn done(n: u64) -> PackedChunk {
+    Error(clone(string.as_bytes("hirsel-progress packed \(n)\n")))
+}
+
+// The limit is 60 s without completed work.
+@test
+fn a_packed_build_ends_only_when_its_compiler_completes_nothing(tasks: Tasks) waits {
+    let working = heard(
+        tasks,
+        [
+            (50000, done(1)),
+            (50400, done(2)),
+            (110000, done(3)),
+            (169000, done(4)),
+            (228000, Output(b"image")),
+            (228000, OutputDone),
+            (228000, ErrorDone),
+        ],
+    )
+    let Ok((reply, errors)) = view working.said else {
+        fail("a compiler that kept reporting was ended")
+    }
+    assert(reply == b"image" && errors == "" && working.ended_ms == 228000)
+    // The second report came within a second of the first, and reaches the host after it.
+    assert(working.told_ms == [50000, 51000, 110000, 169000])
+
+    let once: List[(u64, PackedChunk)] = [(50000, done(1))]
+    // Saying the same count again completes nothing.
+    let repeating: List[
+        (u64, PackedChunk),
+    ] = [(50000, done(1)), (90000, done(1)), (100000, Error(b"still here\n"))]
+    for silent in [once, repeating] {
+        let ended = heard(tasks, silent)
+        assert(result.is_err(ended.said) && ended.ended_ms == 110000)
+    }
+}
+
+@test
+fn a_long_compiler_error_is_cut_between_characters(tasks: Tasks) waits {
+    let mut long: Bytes = list.filled(8187, 120)
+    list.append(mut long, string.as_bytes("éé rest\n"))
+    let ended = heard(
+        tasks,
+        [
+            (0, Error(b"n\xc3")),
+            (1, Error(b"\xa9\n")),
+            (2, Error(take long)),
+            (3, OutputDone),
+            (3, ErrorDone),
+        ],
+    )
+    let Ok((_, errors)) = view ended.said else {
+        fail("the error text was lost")
+    }
+    let mut kept = "né\n"
+    for _ in 0u64 .. 8187 {
+        string.push(mut kept, "x")
+    }
+    assert(errors == kept)
 }

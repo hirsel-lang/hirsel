@@ -13,19 +13,27 @@ fn reserved(size: u64) -> Result[Bytes, String] {
 
 type PackedChunk: send = Output(Bytes) | Error(Bytes) | OutputDone | ErrorDone | Lost
 
-fn read_packed_stream(
-    take stream: ReadHalf,
-    take to: Sender[PackedChunk],
-    is_error: bool,
-) waits {
+fn read_packed_stream(take stream: ReadHalf, take to: Sender[PackedChunk], is_error: bool) waits {
     let mut pipe = take stream
-    let size = if is_error { 4096u64 } else { 65536u64 }
+    let size = if is_error {
+        4096u64
+    } else {
+        65536u64
+    }
     loop {
         // The receive fills only capacity that is already there, and the last buffer was sent.
         let mut data: Bytes = list.with_capacity(size)
         let event = match host.recv_bounded(mut pipe, mut data, size, Never) {
-            Ok(0) => if is_error { ErrorDone } else { OutputDone },
-            Ok(_) => if is_error { Error(take data) } else { Output(take data) },
+            Ok(0) => if is_error {
+                ErrorDone
+            } else {
+                OutputDone
+            },
+            Ok(_) => if is_error {
+                Error(take data)
+            } else {
+                Output(take data)
+            },
             Error(_) => Lost,
         }
         let more = match view event {
@@ -66,19 +74,108 @@ fn read_packed_streams(
     (take from, take output_reader, take error_reader)
 }
 
-fn owned_text_slice(text: String, lo: u64, hi: u64) -> String {
-    match string.from_utf8(clone(list.slice(string.as_bytes(text), lo, hi))) {
-        Ok(take s) => take s,
-        Error(_) => string.new(),
-    }
+fn progress_count(line: String) -> Option[u64] {
+    result.ok(int.parse(string.strip_prefix(line, "hirsel-progress packed ")?))
 }
 
-fn progress_count(text: String) -> Option[u64] {
-    let Some(rest) = string.strip_prefix(text, "hirsel-progress packed ") else {
-        return None
+const PACKED_ERROR_BYTES: u64 = 8192
+
+// What the packed compiler says on its error stream: reports of completed work, and the text
+// that explains a failure.
+type PackedErrors {
+    line: Bytes,
+    text: String,
+    count: u64,
+}
+
+fn packed_line(mut errors: PackedErrors) -> bool {
+    let line = string.lossy_utf8(replace(mut errors.line, []))
+    if let Some(count) = progress_count(line) {
+        let more = count > errors.count
+        errors.count = order.max(errors.count, count)
+        return more
     }
-    let end = option.unwrap_or(string.find(rest, 0, "\n"), string.byte_len(rest))
-    result.ok(int.parse(string.slice(rest, 0, end)))
+    if errors.text != "" {
+        string.push(mut errors.text, "\n")
+    }
+    string.push(mut errors.text, line)
+    string.truncate_fit(mut errors.text, PACKED_ERROR_BYTES)
+    false
+}
+
+// True when the chunk ends a report of more completed work. A line longer than the kept text
+// is no report, so its bytes never pile up.
+fn packed_errors(mut errors: PackedErrors, chunk: Bytes) -> bool {
+    let mut more = false
+    for b in chunk {
+        if b == 10 {
+            more = packed_line(mut errors) || more
+        } else {
+            list.push(mut errors.line, b)
+            if list.len(errors.line) > 2 * PACKED_ERROR_BYTES {
+                let _ = packed_line(mut errors)
+            }
+        }
+    }
+    more
+}
+
+// Reads both streams to their ends. Each report of more completed work renews the window and
+// reaches the host, at most once a second: a report that comes sooner is told when the second
+// has passed.
+fn packed_output(
+    from: Receiver[PackedChunk],
+    clock: Clock,
+    mut w: Window,
+    progress: scoped fn() waits,
+) -> Result[(Bytes, String), String] waits {
+    let mut reply: Bytes = []
+    let mut errors = PackedErrors(line: [], text: "", count: 0)
+    let mut output_done = false
+    let mut error_done = false
+    let mut owed = false
+    let mut quiet_until = 0u64
+    while !output_done || !error_done {
+        let wake = if owed {
+            order.min(w.end, quiet_until)
+        } else {
+            w.end
+        }
+        match channel.receive_until(from, At(clock, wake)) {
+            Ok(Output(take chunk)) => {
+                if list.len(chunk) > 268436480 - list.len(reply) {
+                    return Error("packed compiler reply too large")
+                }
+                list.append(mut reply, chunk)
+            },
+            Ok(Error(take chunk)) => if packed_errors(mut errors, chunk) {
+                renew(clock, mut w)
+                owed = true
+            },
+            Ok(OutputDone) => {
+                output_done = true
+            },
+            Ok(ErrorDone) => {
+                error_done = true
+            },
+            Error(Empty) => (),
+            Ok(Lost) | Error(Closed) => return Error("packed compiler output lost"),
+        }
+        let now = host.mono_ns(clock)
+        if now >= w.end {
+            return Error("packed compiler stopped after \(stalled(w))")
+        }
+        if owed && now >= quiet_until {
+            owed = false
+            quiet_until = int.saturating_add(now, 1000000000)
+            progress()
+        }
+    }
+    if !list.is_empty(errors.line) {
+        let _ = packed_line(mut errors)
+    }
+    let PackedErrors(text: take text, ..) = take errors
+    Ok((take reply, take text))
 }
 
 // Encodes a `packed_wire.PackedRequestHeader` with trailing framed `bodies`. The bodies
@@ -173,7 +270,8 @@ fn inspect_image(
     digest: Hash,
     image: Bytes,
     describe: bool,
-    attempt: Option[Attempt],
+    attempt: Attempt,
+    mut w: Window,
 ) -> Result[Option[Bytes], Failure] waits {
     if let Some(p) = view r.publish {
         if list.len(image) > p.image_bytes {
@@ -182,9 +280,18 @@ fn inspect_image(
     } else if !describe {
         return Ok(None)
     }
-    let end = child_deadline(ctx, r.deadline, r.publish)
-    let result = describe_image(ctx, mut seen, r.root, r.packed, digest, image, end, None, attempt)
-    child_time(ctx, end, r.deadline, r.publish, DescribeChild)?
+    let result = describe_image(
+        ctx,
+        mut seen,
+        r.root,
+        r.packed,
+        digest,
+        image,
+        mut w,
+        None,
+        Some(attempt),
+    )
+    step_ended(ctx, attempt, mut w, r.publish, DescribeChild)?
     Ok(Some((take result) ?=> |why| Unassembled(take why)))
 }
 
@@ -225,7 +332,7 @@ fn evaluate(
             | platform.launcher.StoreControlMode(..)
             | platform.launcher.ReaderMode(..) => None,
     }
-    let end = int.saturating_add(host.mono_ns(ctx.clock), platform.DEFAULT_ADMISSION_MS * 1000000)
+    let mut w = window(ctx.clock, platform.DEFAULT_ADMISSION_MS)
     let attempt = match view launch.mode {
         DescribeMode(a) => Some(a),
         PreviewMode(a, _) => Some(a),
@@ -235,9 +342,9 @@ fn evaluate(
             | platform.launcher.StoreControlMode(..)
             | platform.launcher.ReaderMode(..) => None,
     }
-    let answer = evaluate_record(ctx, mut seen, launch.assembly, end, take preview, attempt)
-    if host.mono_ns(ctx.clock) >= end {
-        return Refused(take child, Image("the evaluation deadline passed"))
+    let answer = evaluate_record(ctx, mut seen, launch.assembly, mut w, take preview, attempt)
+    if host.mono_ns(ctx.clock) >= w.end {
+        return Refused(take child, Image("the evaluation stopped after \(stalled(w))"))
     }
     match take answer {
         Ok(take raw) => Answered(take child, take raw),
@@ -249,7 +356,7 @@ fn evaluate_record(
     ctx: Context,
     mut seen: admission.publication.CheckedBodies,
     assembly: Bytes,
-    end: u64,
+    mut w: Window,
     take preview: Option[Bytes],
     attempt: Option[Attempt],
 ) -> Result[Bytes, String] waits {
@@ -258,7 +365,17 @@ fn evaluate_record(
         return Error("the assembly is not a packed image")
     }
     let image = get(ctx.root, "images/\(std.digest.to_hex(record.image))", 268435456)?
-    describe_image(ctx, mut seen, record.recipe, true, record.image, image, end, take preview, attempt)
+    describe_image(
+        ctx,
+        mut seen,
+        record.recipe,
+        true,
+        record.image,
+        image,
+        mut w,
+        take preview,
+        attempt,
+    )
 }
 
 // A `preview` holds the previous release's entries and its Store's catalog, and the answer is
@@ -270,7 +387,7 @@ fn describe_image(
     is_packed: bool,
     digest: Hash,
     image: Bytes,
-    end: u64,
+    mut w: Window,
     take preview: Option[Bytes],
     attempt: Option[Attempt],
 ) -> Result[Bytes, String] waits {
@@ -301,10 +418,9 @@ fn describe_image(
     )
     // The child is this kit's too: the host pins both programs before it starts this one.
     let known = match admission.publication.body_record(seen) {
-        Some(take rows) => Some(packed.packed_wire.CheckedRows(
-            digest: std.sha256.hash(rows),
-            rows: take rows,
-        )),
+        Some(
+            take rows,
+        ) => Some(packed.packed_wire.CheckedRows(digest: std.sha256.hash(rows), rows: take rows)),
         None => None,
     }
     let (take command, take input) = if is_packed {
@@ -337,7 +453,7 @@ fn describe_image(
         let c: std.codec.Codec[packed.packed_wire.DescribeExecutableRequest] = std.codec.of()
         (packed.packed_wire.DescribeExecutable, request_bytes(c, request)?)
     }
-    let raw = ctx.packed(end, attempt, command, take input)?
+    let raw = ctx.packed(mut w, attempt, command, take input)?
     let reply: packed.packed_wire.DescribeReply = read(raw)?
     match take reply {
         packed.packed_wire.Described(take result) => {
@@ -366,8 +482,7 @@ fn describe_image(
 
 fn packed_call(
     p: Programs,
-    until: u64,
-    attempt: Option[Attempt],
+    mut w: Window,
     command: packed.packed_wire.Command,
     take data: Bytes,
     progress: scoped fn() waits,
@@ -402,83 +517,22 @@ fn packed_call(
     let mut child = take proc
     let mut input = take pipe
     let (from, output_reader, error_reader) = read_packed_streams(p.tasks, take half, take errors)
-    let end = At(p.clock, until)
-    net.send_all(mut input, data, b"", end) ?=> |_| "packed compiler input lost"
+    net.send_all(mut input, data, b"", At(p.clock, w.end)) ?=> |_| "packed compiler input lost"
     drop(take input)
+    // The request was read from the store and the compiler has it all.
+    renew(p.clock, mut w)
+    progress()
     drop(take data)
-    let mut reply: Bytes = []
-    let mut errors: String = string.new()
-    let mut pending_error: String = string.new()
-    let mut output_done = false
-    let mut error_done = false
-    let mut progress_seen = 0u64
-    let mut progress_reported = 0u64
-    while !output_done || !error_done {
-        match channel.receive_until(from, end) {
-            Ok(Output(take chunk)) => {
-                if list.len(chunk) > 268436480 - list.len(reply) {
-                    return Error("packed compiler reply too large")
-                }
-                list.append(mut reply, chunk)
-            },
-            Ok(Error(take chunk)) => {
-                string.push(mut pending_error, string.lossy_utf8(chunk))
-                if string.byte_len(pending_error) > 8192u64 {
-                    if string.byte_len(errors) < 8192u64 {
-                        let room = 8192u64 - string.byte_len(errors)
-                        string.push(mut errors, string.slice(pending_error, 0, order.min(room, string.byte_len(pending_error))))
-                    }
-                    pending_error = string.new()
-                }
-                while let Some(at) = string.find(pending_error, 0, "\n") {
-                    let whole = replace(mut pending_error, string.new())
-                    let line = owned_text_slice(whole, 0, at)
-                    if let Some(count) = progress_count(line) {
-                        if count > progress_seen {
-                            progress_seen = count
-                            let now = host.mono_ns(p.clock)
-                            if progress_reported == 0u64 || now - progress_reported >= 1000000000u64 {
-                                progress_reported = now
-                                progress()
-                            }
-                        }
-                    } else if string.byte_len(errors) < 8192u64 {
-                        let room = 8192u64 - string.byte_len(errors)
-                        string.push(mut errors, string.slice(line, 0, order.min(room, string.byte_len(line))))
-                    }
-                    let whole_len = string.byte_len(whole)
-                    pending_error = owned_text_slice(whole, at + 1u64, whole_len)
-                }
-            },
-            Ok(OutputDone) => { output_done = true },
-            Ok(ErrorDone) => { error_done = true },
-            Error(Empty) => return Error("packed compiler output timed out"),
-            Ok(Lost) | Error(Closed) => return Error("packed compiler output lost"),
-        }
-    }
+    let (take reply, errors) = packed_output(from, p.clock, mut w, progress)?
     let _ = task.join(take output_reader)
     let _ = task.join(take error_reader)
-    if string.byte_len(pending_error) != 0u64 {
-        if string.byte_len(errors) < 8192u64 {
-            let room = 8192u64 - string.byte_len(errors)
-            string.push(mut errors, string.slice(pending_error, 0, order.min(room, string.byte_len(pending_error))))
-        }
-        if let Some(count) = progress_count(pending_error) {
-            if count > progress_seen {
-                progress_seen = count
-                let now = host.mono_ns(p.clock)
-                if progress_reported == 0u64 || now - progress_reported >= 1000000000u64 {
-                    progress_reported = now
-                    progress()
-                }
-            }
-        }
-    }
-    let ended = match exec.wait(mut child, end) {
+    let ended = match exec.wait(mut child, At(p.clock, w.end)) {
         Ok(Exited(0)) => return Ok(take reply),
         Ok(Exited(code)) => "packed compiler exited with status \(code)",
         // Nothing here sends SIGKILL, so the kernel sent it at the worker's memory limit.
-        Ok(Signalled(9)) => "packed compiler was killed: the assembly worker reached its memory limit",
+        Ok(
+            Signalled(9),
+        ) => "packed compiler was killed: the assembly worker reached its memory limit",
         Ok(Signalled(signal)) => "packed compiler was stopped by signal \(signal)",
         Error(_) => "packed compiler did not finish in time",
     }
@@ -492,10 +546,15 @@ fn packed_image(
     ctx: Context,
     attempt: Attempt,
     r: Ready,
-    end: u64,
+    mut w: Window,
 ) -> Result[(Hash, Hash, Bytes, Bytes), String] waits {
     let input = packed_request(ctx.root, r, packed_toolchain(ctx), ctx.packed_compiler)?
-    let raw = ctx.packed(end, Some(attempt), packed.packed_wire.AssemblePacked(offline_pack7: false), take input)?
+    let raw = ctx.packed(
+        mut w,
+        Some(attempt),
+        packed.packed_wire.AssemblePacked(offline_pack7: false),
+        take input,
+    )?
     let reply: packed.packed_wire.PackedReply = std.codec.decode(std.codec.of(), raw)
         ?=> |_| "invalid packed compiler reply"
     match take reply {
