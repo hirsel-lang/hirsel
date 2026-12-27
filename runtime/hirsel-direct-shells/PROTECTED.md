@@ -11,11 +11,14 @@ operand points to native u64 words. A cancelled caller gets status 1.
 | 2 reference | Cred | `key, generation, role, until` | reference Secret |
 | 3 commit | Cred | `access, refresh, generation, attempt, until` | 0 |
 | 4 use | Cred | `access, generation, until` | 0 |
+| 10 acquire | Cred | `facts*, until` | access Secret, and the refresh Secret in `written` |
+| 11 renew | Cred | `refresh, generation, attempt, facts*, until` | as mode 10 |
+| 12 use direct | Cred | `access, generation, until` | 0 |
 
 `until` is `kind, clock, deadline_ns`, as for op 223. In mode 2, role 1 is access and
 2 is refresh. Mode 1 appends 104 bytes to the `expected` buffer.
 
-| Error | Mode 0 | Modes 1 to 4 |
+| Error | Mode 0 | Modes 1 to 4 and 10 to 12 |
 |---:|---|---|
 | 1 | Denied | Refused |
 | 2 | Invalid | Uncertain |
@@ -94,6 +97,12 @@ compare each credential are linked. A begin closes the previous generation. A
 failed commit or delivery closes the issuer, and later calls return Uncertain.
 Access ends 30 seconds after issue. The issuer remembers which bytes it bound, not
 the bytes themselves, and never holds them alive.
+
+Modes 10 to 12 serve code recipes, which carry no protected kernel. The shell
+checks the refresh child, retires its generation and issues both new children in
+one call, so no reply or reference reaches the caller and no linked contract is
+needed. The children carry the same rights as those of modes 1 to 4. `facts` is
+five words: account, payer, scope, expiry in wall milliseconds, and generation.
 
 # Terminal, plaintext delivery and capture
 

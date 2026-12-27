@@ -256,6 +256,31 @@ fn issuer_close(cfg: u64, s: u64) noalloc {
     release(cfg)
 }
 
+// The caller holds the run lock. An admitted issue is pending under the next
+// generation: a lost response must never make the predecessor usable again.
+@private_kernel
+fn issuer_advance(s: u64, generation: u64, attempt: u64, time: u64) -> u64 noalloc {
+    let issue = rt.borrow_mut(Issuer, s)
+    if time == 0xffffffffffffffff {
+        1
+    } else if issue.state == 1 || issue.state == 3 {
+        2
+    } else if generation != 0xffffffffffffffff
+        && (if issue.state == 0 {
+            generation == 0 && attempt == 0
+        } else {
+            generation == issue.generation && attempt > issue.attempt && time >= issue.issued
+        }) {
+        issue.state = 1
+        issue.generation = generation + 1
+        issue.attempt = attempt
+        issue.issued = time
+        0
+    } else {
+        1
+    }
+}
+
 @private_kernel
 fn issuer_begin(ctx: u64, cfg: u64, s: u64, words: u64, site: u64) -> Outcome noalloc {
     let generation = rt.load64(words)
@@ -272,22 +297,9 @@ fn issuer_begin(ctx: u64, cfg: u64, s: u64, words: u64, site: u64) -> Outcome no
         let frame = rt.stack_alloc(168, 8)
         let mut begun = false
         acquire(cfg)
-        let issue = rt.borrow_mut(Issuer, s)
-        if time == 0xffffffffffffffff {
-            answer = result(0, 1, 0)
-        } else if issue.state == 1 || issue.state == 3 {
-            answer = result(0, 2, 0)
-        } else if generation != 0xffffffffffffffff
-            && (if issue.state == 0 {
-                generation == 0 && attempt == 0
-            } else {
-                generation == issue.generation && attempt > issue.attempt && time >= issue.issued
-            }) {
-            // A lost response must never make the predecessor usable again.
-            issue.state = 1
-            issue.generation = generation + 1
-            issue.attempt = attempt
-            issue.issued = time
+        let error = issuer_advance(s, generation, attempt, time)
+        answer = result(0, error, 0)
+        if error == 0 {
             issuer_header(s, frame)
             issuer_credential(s, true, frame + 104)
             issuer_credential(s, false, frame + 136)
@@ -432,5 +444,102 @@ fn issuer_io(ctx: u64, cred: u64, words: u64, mode: u8, site: u64) -> Outcome no
         issuer_commit(cfg, s, words)
     } else {
         issuer_use(cfg, s, words)
+    }
+}
+
+// Modes 10 and 11 issue both children here, so no reply reaches the caller.
+// The operand is (facts, until) or (refresh, generation, attempt, facts, until).
+@private_kernel
+fn issuer_exchange(
+    ctx: u64,
+    cfg: u64,
+    s: u64,
+    key: u64,
+    generation: u64,
+    attempt: u64,
+    facts: u64,
+    until: u64,
+) -> Outcome noalloc {
+    let access = contract_record(ctx, rt.global(access_right), 82, 32, 0)
+    let refresh = contract_record(ctx, rt.global(refresh_right), 78, 32, 0)
+    let mut error = 1
+    if access.ptr != 0 && refresh.ptr != 0 {
+        let time = issuer_now(until)
+        acquire(cfg)
+        error = if generation == 0 {
+            0
+        } else {
+            issuer_authorize(cfg, s, key, generation, false, time)
+        }
+        if error == 0 {
+            error = issuer_advance(s, generation, attempt, time)
+        }
+        if error == 0 {
+            let issue = rt.borrow(Issuer, s)
+            issuer_credential(s, true, material(access.ptr))
+            issuer_credential(s, false, material(refresh.ptr))
+            let words = [7, 11, 1, issuer_expiry(time), issue.generation]
+            rt.copy(facts, rt.ptr(words), 40)
+        }
+        release(cfg)
+    }
+    if error == 0 {
+        let value = insert(cfg, access.ptr)
+        let written = insert(cfg, refresh.ptr)
+        acquire(cfg)
+        let issue = rt.borrow_mut(Issuer, s)
+        issue.access = issuer_backing(cfg, value, rt.global(access_right), 82)
+        issue.refresh = issuer_backing(cfg, written, rt.global(refresh_right), 78)
+        issue.state = 2
+        release(cfg)
+        result(value, 0, written)
+    } else {
+        if access.ptr != 0 {
+            destroy(access.ptr)
+        }
+        if refresh.ptr != 0 {
+            destroy(refresh.ptr)
+        }
+        result(0, error, 0)
+    }
+}
+
+// Op 254 modes 10 to 12, for a caller that holds no protected kernel.
+@private_kernel
+fn issuer_direct(ctx: u64, cred: u64, words: u64, mode: u8) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let until = words
+        + if mode == 10u8 {
+            8
+        } else if mode == 11u8 {
+            32
+        } else {
+            16
+        }
+    let mut s = 0
+    if issuer_admits(ctx, cred, until) {
+        acquire(cfg)
+        s = lookup(cfg, cred, 29)
+        release(cfg)
+    }
+    if s == 0 {
+        result(0, 1, 0)
+    } else if mode == 10u8 {
+        issuer_exchange(ctx, cfg, s, 0, 0, 0, rt.load64(words), until)
+    } else if mode == 12u8 {
+        issuer_use(cfg, s, words)
+    } else if rt.load64(words + 8) == 0 || rt.load64(words + 16) == 0 {
+        result(0, 1, 0)
+    } else {
+        issuer_exchange(
+            ctx,
+            cfg,
+            s,
+            rt.load64(words),
+            rt.load64(words + 8),
+            rt.load64(words + 16),
+            rt.load64(words + 24),
+            until,
+        )
     }
 }
