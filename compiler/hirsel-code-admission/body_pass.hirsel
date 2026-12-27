@@ -13,10 +13,10 @@ scoped type BodyPass {
     seen: CheckedBodies,
 }
 
-/// Bodies one command has found clean, so that a later recipe with the same
-/// body and annex need not check them again. It holds only what this process
-/// checked. A recipe's own bytes are still hashed, and whatever depends on the
-/// recipe is still checked for each one.
+/// Bodies found clean, so that a later recipe with the same body and annex need
+/// not check them again. It holds what this process checked, and what
+/// `recalled_bodies` read. A recipe's own bytes are still hashed, and whatever
+/// depends on the recipe is still checked for each one.
 pub type CheckedBodies {
     limits: Option[Limits],
     rows: Map[SharedKey, SharedBody],
@@ -25,6 +25,9 @@ pub type CheckedBodies {
     cap: u64,
     // A row was left out for want of room.
     full: bool,
+    // Counts the releases, and tells whether this one checked a body itself.
+    release: u64,
+    grew: bool,
 }
 
 pub fn checked_bodies() -> CheckedBodies {
@@ -35,11 +38,122 @@ pub fn checked_bodies() -> CheckedBodies {
 /// limit. Once one has no room, the next recipe starts with none, so a process
 /// that checks many recipes keeps those of the latest ones.
 pub fn checked_bodies_within(cap: u64) -> CheckedBodies {
-    CheckedBodies(limits: None, rows: map.new(), held: 0, cap: cap, full: false)
+    CheckedBodies(
+        limits: None,
+        rows: map.new(),
+        held: 0,
+        cap: cap,
+        full: false,
+        release: 1,
+        grew: false,
+    )
 }
 
 // What a row takes besides its CleanBody.
 const ROW_BYTES: u64 = 128
+
+type KnownBodies: codec {
+    limits: Inline[u64, 7],
+    rows: List[KnownRow],
+}
+
+type KnownRow: codec {
+    body: Inline[u8, 32],
+    annex: Inline[u8, 32],
+    runner: bool,
+    places: bool,
+    room: u64,
+    row: Bytes,
+}
+
+fn limit_row(l: Limits) -> Inline[u64, 7] {
+    [
+        l.recipe_bytes,
+        l.closure_objects,
+        l.object_bytes,
+        l.decoded_bytes,
+        l.members,
+        l.edges,
+        l.nesting,
+    ]
+}
+
+/// Starts another release, for `body_record`. The store keeps its bodies.
+pub fn next_release(mut seen: CheckedBodies) {
+    seen.release += 1
+    seen.grew = false
+}
+
+/// The bodies that this release met, whether or not it had to check them, as
+/// far as the store has had room for them. None if there are none.
+pub fn body_record(seen: CheckedBodies) -> Option[Bytes] {
+    let mut rows: List[KnownRow] = list.with_capacity(map.len(seen.rows))
+    for (k, s) in seen.rows {
+        if s.met == seen.release {
+            list.push(
+                mut rows,
+                KnownRow(
+                    body: k.body,
+                    annex: k.annex,
+                    runner: k.runner,
+                    places: k.places,
+                    room: s.room,
+                    row: clone(s.row),
+                ),
+            )
+        }
+    }
+    if list.is_empty(rows) {
+        return None
+    }
+    let codec: std.codec.Codec[KnownBodies] = std.codec.of()
+    let record = KnownBodies(limits: limit_row(view seen.limits?), rows: take rows)
+    let mut out: Bytes = list.with_capacity(seen.held)
+    result.ok(std.codec.encode(codec, mut out, record))?
+    Some(take out)
+}
+
+/// The bodies of a `body_record`. Its bytes are believed, so they must come from
+/// a program with the same admission code. Bytes that are no record hold none.
+pub fn recalled_bodies(raw: Bytes) -> CheckedBodies {
+    let codec: std.codec.Codec[KnownBodies] = std.codec.of()
+    let Ok(KnownBodies(limits: l, rows: take known)) = std.codec.decode(codec, raw) else {
+        return checked_bodies()
+    }
+    let mut held = 0u64
+    let mut rows: Map[SharedKey, SharedBody] = map.new()
+    map.reserve(mut rows, list.len(known))
+    for take r in take known {
+        let KnownRow(body, annex, runner, places, room, row: take row) = take r
+        held += list.len(row) + ROW_BYTES
+        map.insert(
+            mut rows,
+            SharedKey(body, annex, runner, places),
+            SharedBody(row: take row, room, met: 0),
+        )
+    }
+    if held > l[3] / 8 {
+        return checked_bodies()
+    }
+    let limits = Limits(
+        recipe_bytes: l[0],
+        closure_objects: l[1],
+        object_bytes: l[2],
+        decoded_bytes: l[3],
+        members: l[4],
+        edges: l[5],
+        nesting: l[6],
+    )
+    CheckedBodies(
+        limits: Some(take limits),
+        rows: take rows,
+        held,
+        cap: int.U64_MAX,
+        full: false,
+        release: 1,
+        grew: false,
+    )
+}
 
 // Everything the result of a shareable body depends on.
 type SharedKey: key {
@@ -54,6 +168,8 @@ type SharedBody {
     row: Bytes,
     // The check fits in this much of the decode limit.
     room: u64,
+    // The last release that has it.
+    met: u64,
 }
 
 fn shared_key(r: Recipe, i: u64) -> SharedKey {
@@ -99,18 +215,14 @@ fn shareable(r: Recipe, s: BodySummary) -> bool {
 // starts again.
 fn fit_limits(mut seen: CheckedBodies, l: Limits) {
     if let Some(o) = view seen.limits {
-        if !seen.full
-            && o.recipe_bytes == l.recipe_bytes
-            && o.closure_objects == l.closure_objects
-            && o.object_bytes == l.object_bytes
-            && o.decoded_bytes == l.decoded_bytes
-            && o.members == l.members
-            && o.edges == l.edges
-            && o.nesting == l.nesting {
+        if !seen.full && limit_row(o) == limit_row(l) {
             return
         }
     }
+    let (release, grew) = (seen.release, seen.grew)
     seen = checked_bodies_within(seen.cap)
+    seen.release = release
+    seen.grew = grew
     seen.limits = Some(clone(l))
 }
 
@@ -540,6 +652,14 @@ fn next_clean(
         if !shareable(c.recipe, body.summary) {
             return None
         }
+        let release = seen.release
+        let _ = map.update(
+            mut seen.rows,
+            shared_key(c.recipe, i),
+            scoped fn(mut s: SharedBody) -> () {
+                s.met = release
+            },
+        )
         take body
     } else {
         a.read[w] = at + n
@@ -551,11 +671,12 @@ fn next_clean(
                 seen.full = true
             } else {
                 seen.held += n + ROW_BYTES
+                seen.grew = true
                 let room = d.limits.decoded_bytes - a.starts[w]
                 map.insert(
                     mut seen.rows,
                     shared_key(c.recipe, i),
-                    SharedBody(row: clone(row), room: room),
+                    SharedBody(row: clone(row), room: room, met: seen.release),
                 )
             }
         }
