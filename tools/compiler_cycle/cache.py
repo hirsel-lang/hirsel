@@ -806,7 +806,8 @@ def _each_program(cli: Path, names: tuple[str, ...], target: str, root: Path) ->
         if name in ("dev", "seed", "release"):
             if loaded is None:
                 loaded = product(root / "tools/toolchain-dist/product.hdata", cli)
-            each += loaded["programs"]["dev"] if name == "dev" else target_programs(loaded, target)
+            served = target_programs(loaded, target)
+            each += [n for n in loaded["programs"]["dev"] if n in served] if name == "dev" else served
         else:
             each.append(name)
     return list(dict.fromkeys(each))

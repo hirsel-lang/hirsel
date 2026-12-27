@@ -1,0 +1,1061 @@
+// The macOS half of the serving supervisor, for local development: `hirsel dev` and a
+// Platform on this machine. An installed host is Linux only, and `hosted_main` refuses it.
+//
+// Children start suspended from a private clone of their verified image, each in its own
+// session. A child's descriptor is a kernel queue that becomes readable when it ends.
+// macOS has no parent-death signal, so a guard process takes its place: it holds the state
+// directory's lock and ends every child that is still running when host-run is gone. The
+// next start is refused until it has finished.
+extern fn renameat(from: i32, old: u64, to: i32, new: u64) -> i32 noalloc
+extern fn _NSGetArgv() -> u64 noalloc
+extern fn minherit(data: u64, n: u64, inherit: i32) -> i32 noalloc
+extern fn umask(mask: u16) -> u16 noalloc
+extern fn waitid(kind: u32, pid: u32, info: u64, options: i32) -> i32 noalloc
+extern fn _exit(code: i32) noalloc
+
+type DarwinStat {
+    device: u32,
+    mode: u16,
+    links: u16,
+    inode: u64,
+    uid: u32,
+    gid: u32,
+    rdev: u32,
+    padding: u32,
+    times: Inline[u64, 8],
+    size: u64,
+    blocks: u64,
+    block_size: u32,
+    flags: u32,
+    spare: Inline[u64, 2],
+}
+
+type DarwinSignal {
+    signal: u32,
+    error: u32,
+    code: u32,
+    pid: u32,
+    uid: u32,
+    status: u32,
+    tail: Inline[u64, 10],
+}
+
+type DarwinTask {
+    sizes: Inline[u64, 2],
+    user: u64,
+    system: u64,
+    tail: Inline[u64, 8],
+}
+
+type DarwinAddress {
+    size: u8,
+    family: u8,
+}
+
+type DarwinSpawn {
+    actions: u64,
+    attributes: u64,
+    pid: u64,
+    mask: u64,
+    sources: Inline[u32, 20],
+}
+
+// A child the guard ends when host-run is gone, or no longer ends.
+type GuardNote {
+    pid: u32,
+    ended: u32,
+}
+
+// "/dev/null"
+const null_path: Inline[u64, 2] = [0x6c756e2f7665642f, 0x6c]
+
+// "clones"
+const clones_leaf: Inline[u64, 1] = [0x73656e6f6c63]
+
+// "aarch64-apple-darwin"
+const catalog_mac: Inline[u64, 3] = [0x2d34366863726161, 0x61642d656c707061, 0x6e697772]
+
+@private_kernel
+fn catalog_target() -> u64 noalloc {
+    rt.global(catalog_mac)
+}
+
+// "guard"
+const guard_word: Inline[u64, 1] = [0x6472617567]
+
+// "host-run: macOS serves only `hirsel dev`; an installed host needs Linux\n"
+const usage: Inline[u64, 10] = [0x6e75722d74736f68, 0x20534f63616d203a, 0x6f20736576726573, 0x7269686020796c6e, 0x60766564206c6573, 0x736e69206e61203b, 0x682064656c6c6174, 0x6465656e2074736f, 0xa78756e694c2073, 0x0]
+
+// Shared code names the current directory with Linux's number.
+@private_kernel
+fn folder(dir: u64) -> i32 noalloc {
+    if dir == 0 - 100 {
+        -2i32
+    } else {
+        rt.i32(dir)
+    }
+}
+
+@private_kernel
+fn os_read(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_read(fd, data, n)
+}
+
+@private_kernel
+fn os_write(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_write(fd, data, n)
+}
+
+@private_kernel
+fn os_read_at(fd: u64, data: u64, n: u64, at: u64) -> u64 noalloc {
+    hirsel_core_host_pread(fd, data, n, at)
+}
+
+@private_kernel
+fn os_close(fd: u64) -> u64 noalloc {
+    hirsel_core_host_close(fd)
+}
+
+@private_kernel
+fn os_end(fd: u64) -> u64 noalloc {
+    hirsel_core_host_lseek(fd, 0, 2)
+}
+
+@private_kernel
+fn stat_of(rc: u64, found: u64, out: u64) -> u64 noalloc {
+    if rc == 0 {
+        let stat = rt.borrow(DarwinStat, found)
+        rt.zero(out, bytes[ServingStat])
+        let shown = rt.borrow_mut(ServingStat, out)
+        shown.links = rt.u32(stat.links)
+        shown.uid = stat.uid
+        shown.gid = stat.gid
+        shown.mode = stat.mode
+        shown.inode = stat.inode
+        shown.size = stat.size
+    }
+    rc
+}
+
+// Both fill a `ServingStat`.
+@private_kernel
+fn os_stat(fd: u64, out: u64) -> u64 noalloc {
+    let found = rt.stack_alloc(bytes[DarwinStat], 8)
+    stat_of(hirsel_core_host_fstat(fd, found), found, out)
+}
+
+@private_kernel
+fn os_stat_name(dir: u64, name: u64, out: u64) -> u64 noalloc {
+    let found = rt.stack_alloc(bytes[DarwinStat], 8)
+    stat_of(status(c.fstatat(folder(dir), name, found, 32i32)), found, out)
+}
+
+@private_kernel
+fn os_file_flags(fd: u64) -> u64 noalloc {
+    hirsel_core_host_fcntl(fd, 3, 0)
+}
+
+@private_kernel
+fn os_close_on_exec(fd: u64) -> u64 noalloc {
+    hirsel_core_host_fcntl(fd, 2, 1)
+}
+
+@private_kernel
+fn os_duplicate(fd: u64, minimum: u64) -> u64 noalloc {
+    hirsel_core_host_fcntl(fd, 67, minimum)
+}
+
+@private_kernel
+fn os_lock(fd: u64) -> u64 noalloc {
+    hirsel_core_host_flock(fd, 6)
+}
+
+@private_kernel
+fn os_sync(fd: u64) -> u64 noalloc {
+    hirsel_core_host_sync(fd)
+}
+
+@private_kernel
+fn os_open_null() -> u64 noalloc {
+    status(c.openat(-2i32, rt.global(null_path), 0x1000002i32, 0u32))
+}
+
+@private_kernel
+fn os_create(dir: u64, name: u64) -> u64 noalloc {
+    status(c.openat(rt.i32(dir), name, 0x1000601i32, 384u32))
+}
+
+@private_kernel
+fn os_rename(dir: u64, from: u64, to: u64) -> u64 noalloc {
+    status(c.renameat(rt.i32(dir), from, rt.i32(dir), to))
+}
+
+@private_kernel
+fn os_make_directory(dir: u64, name: u64) -> u64 noalloc {
+    hirsel_core_host_mkdirat(dir, name, 448)
+}
+
+@private_kernel
+fn os_remove_directory(dir: u64, name: u64) -> u64 noalloc {
+    hirsel_core_host_unlinkat(dir, name, 0x80)
+}
+
+@private_kernel
+fn os_remove_file(dir: u64, name: u64) -> u64 noalloc {
+    status(c.unlinkat(folder(dir), name, 0i32))
+}
+
+@private_kernel
+fn os_enter(dir: u64) -> u64 noalloc {
+    hirsel_core_host_fchdir(dir)
+}
+
+@private_kernel
+fn os_umask(mask: u64) -> u64 noalloc {
+    rt.u64(c.umask(rt.u16(mask)))
+}
+
+@private_kernel
+fn os_working_directory(path: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_getcwd(path, n)
+}
+
+// `hirsel dev` runs a private copy of this program, so the kit is where the Catalog's program is.
+@private_kernel
+fn os_program(path: u64, n: u64) -> u64 noalloc {
+    let catalog = rt.load64(rt.load64(c._NSGetArgv()) + bytes[u64] * 3)
+    let mut end = length(catalog)
+    while end != 0 && rt.load8(catalog + end - 1) != 47 {
+        end = end - 1
+    }
+    if end + 8 > n {
+        0 - 63
+    } else {
+        rt.copy(path, catalog, end)
+        rt.store64(path + end, 0x6e75722d74736f68)
+        end + 8
+    }
+}
+
+@private_kernel
+fn os_map(n: u64) -> u64 noalloc {
+    hirsel_core_host_mmap(0, n, 3, 0x1002, 0 - 1, 0)
+}
+
+@private_kernel
+fn os_map_file(fd: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_mmap(0, n, 1, 2, fd, 0)
+}
+
+@private_kernel
+fn os_unmap(data: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_munmap(data, n)
+}
+
+@private_kernel
+fn os_keep_from_fork(data: u64, n: u64) -> u64 noalloc {
+    status(c.minherit(data, n, 2i32))
+}
+
+// `signals` turned core files off for this process.
+@private_kernel
+fn os_keep_from_dump(data: u64, n: u64) -> u64 noalloc {
+    0
+}
+
+@private_kernel
+fn os_random(data: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_getrandom(data, n, 0)
+}
+
+@private_kernel
+fn os_clock(out: u64) -> u64 noalloc {
+    hirsel_core_host_clock_gettime(6, out)
+}
+
+@private_kernel
+fn os_pid() -> u64 noalloc {
+    hirsel_core_host_getpid()
+}
+
+@private_kernel
+fn os_user() -> u64 noalloc {
+    rt.u64(c.geteuid())
+}
+
+@private_kernel
+fn os_nonblocking_pipe(out: u64) -> u64 noalloc {
+    let mut rc = hirsel_core_host_pipe(out)
+    if rc == 0 {
+        let made = rt.borrow(ServingPair, out)
+        let first = hirsel_core_host_fcntl(rt.u64(made.first), 4, 4)
+        let second = hirsel_core_host_fcntl(rt.u64(made.second), 4, 5)
+    }
+    rc
+}
+
+// A pipe here grows to 64 KiB on its own.
+@private_kernel
+fn os_widen_pipe(fd: u64) -> u64 noalloc {
+    65536
+}
+
+// Shared code names families as Linux does: 1 is a Unix socket, 2 version 4, 10 version 6.
+@private_kernel
+fn native_family(family: u64) -> u64 noalloc {
+    if family == 10 {
+        30
+    } else {
+        family
+    }
+}
+
+// An address here starts with its length and a one-byte family.
+@private_kernel
+fn native_address(addr: u64, n: u64, out: u64) -> u64 noalloc {
+    rt.copy(out, addr, n)
+    let head = rt.borrow_mut(DarwinAddress, out)
+    head.size = rt.u8(n)
+    head.family = rt.u8(native_family(rt.load16(addr)))
+    out
+}
+
+// A nonblocking socket. `kind` is 1 for a stream and 2 for datagrams.
+@private_kernel
+fn os_socket(family: u64, kind: u64) -> u64 noalloc {
+    hirsel_core_host_socket(native_family(family), kind | 0x80800, 0)
+}
+
+@private_kernel
+fn os_blocking_socket(family: u64) -> u64 noalloc {
+    hirsel_core_host_socket(native_family(family), 0x80001, 0)
+}
+
+@private_kernel
+fn os_connect(fd: u64, addr: u64, n: u64) -> u64 noalloc {
+    let native = rt.stack_alloc(128, 8)
+    hirsel_core_host_sys_connect(fd, native_address(addr, n, native), n)
+}
+
+@private_kernel
+fn os_bind(fd: u64, addr: u64, n: u64) -> u64 noalloc {
+    let native = rt.stack_alloc(128, 8)
+    hirsel_core_host_bind(fd, native_address(addr, n, native), n)
+}
+
+@private_kernel
+fn os_listen(fd: u64, backlog: u64) -> u64 noalloc {
+    hirsel_core_host_sys_listen(fd, backlog)
+}
+
+@private_kernel
+fn os_accept(listener: u64) -> u64 noalloc {
+    let fd = hirsel_core_host_accept4(listener, 0, 0, 0x80000)
+    if rt.sys_errno(fd) == 0 {
+        // It takes the listener's nonblocking flag, which Linux does not pass on.
+        let blocking = hirsel_core_host_fcntl(fd, 4, 2)
+    }
+    fd
+}
+
+@private_kernel
+fn os_shutdown(fd: u64) -> u64 noalloc {
+    hirsel_core_host_shutdown(fd, 2)
+}
+
+@private_kernel
+fn os_socket_name(fd: u64, addr: u64, size: u64) -> u64 noalloc {
+    let rc = hirsel_core_host_getsockname(fd, addr, size)
+    if rc == 0 {
+        let family = rt.u64(rt.borrow(DarwinAddress, addr).family)
+        rt.store16(
+            addr,
+            if family == 30 {
+                10
+            } else {
+                family
+            },
+        )
+    }
+    rc
+}
+
+@private_kernel
+fn os_reuse_address(fd: u64, value: u64) -> u64 noalloc {
+    hirsel_core_host_setsockopt(fd, 0xffff, 4, value, 4)
+}
+
+@private_kernel
+fn os_only_version_6(fd: u64, value: u64) -> u64 noalloc {
+    hirsel_core_host_setsockopt(fd, 41, 27, value, 4)
+}
+
+@private_kernel
+fn os_pair(kind: u64, out: u64) -> u64 noalloc {
+    let mut rc = status(c.socketpair(1i32, rt.i32(kind), 0i32, out))
+    if rc == 0 {
+        let first = rt.u64(rt.borrow(ServingPair, out).first)
+        let second = rt.u64(rt.borrow(ServingPair, out).second)
+        rc = configure(first, 0)
+        if rc == 0 {
+            rc = configure(second, 0)
+        }
+        if rc != 0 {
+            close_fd(first)
+            close_fd(second)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn os_stream_pair(out: u64) -> u64 noalloc {
+    os_pair(1, out)
+}
+
+@private_kernel
+fn os_datagram_pair(out: u64) -> u64 noalloc {
+    os_pair(2, out)
+}
+
+// Datagrams here arrive in order and report the end of the peer after the last one.
+@private_kernel
+fn os_message_pair(out: u64) -> u64 noalloc {
+    os_pair(2, out)
+}
+
+// Neither waits.
+@private_kernel
+fn os_send(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    hirsel_core_host_socket_send(fd, data, n, 0x80080)
+}
+
+@private_kernel
+fn os_receive(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    let got = hirsel_core_host_recv(fd, data, n, 0x80)
+    if got == 0 - 54 {
+        0
+    } else {
+        got
+    }
+}
+
+// The whole size of the next message, even where it is above `n`.
+@private_kernel
+fn os_receive_whole(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    let cell = rt.stack_alloc(8, 8)
+    let size = rt.stack_alloc(8, 8)
+    rt.store32(cell, 0)
+    rt.store32(size, 4)
+    let sized = hirsel_core_host_getsockopt(fd, 0xffff, 0x1020, cell, size)
+    if sized == 0 && rt.load32(cell) > n {
+        rt.load32(cell)
+    } else {
+        os_receive(fd, data, n)
+    }
+}
+
+@private_kernel
+fn os_send_file(to: u64, from: u64, offset: u64, n: u64) -> u64 noalloc {
+    let part = rt.stack_alloc(16384, 8)
+    let got = hirsel_core_host_pread(
+        from,
+        part,
+        if n < 16384 {
+            n
+        } else {
+            16384
+        },
+        rt.load64(offset),
+    )
+    if bad(got) || got == 0 {
+        got
+    } else {
+        let sent = hirsel_core_host_socket_send(to, part, got, 0x80080)
+        if !bad(sent) {
+            rt.store64(offset, rt.load64(offset) + sent)
+        }
+        sent
+    }
+}
+
+// What a call that would wait answers.
+@private_kernel
+fn os_again() -> u64 noalloc {
+    0 - 35
+}
+
+// Fill a `ServingPeer` with the process that made the connection.
+@private_kernel
+fn os_peer(fd: u64, peer: u64, length: u64) -> u64 noalloc {
+    let rc = hirsel_core_host_peer(fd, peer)
+    rt.store32(length, 12)
+    rc
+}
+
+// A file with no name. Its writer has ended before anything reads it, so `os_seal` has nothing
+// left to hold back.
+@private_kernel
+fn os_private_file(name: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(32, 8)
+    let dir = clones()
+    let mut fd = dir
+    if !bad(dir) {
+        rt.store64(path, 0x656c6966)
+        fd = status(c.openat(rt.i32(dir), path, 0x1000e02i32, 384u32))
+        let removed = os_remove_file(dir, path)
+        close_fd(dir)
+    }
+    fd
+}
+
+@private_kernel
+fn os_seal(fd: u64) -> u64 noalloc {
+    0
+}
+
+// Read-only, close-on-exec and through no symbolic link. `flags` may ask not to wait.
+@private_kernel
+fn opened(dir: u64, path: u64, flags: u64) -> u64 noalloc {
+    let native = if (flags & 0x800) != 0 {
+        0x21000004
+    } else {
+        0x21000000
+    }
+    status(c.openat(folder(dir), path, rt.i32(native), 0u32))
+}
+
+@private_kernel
+fn directory(dir: u64, path: u64) -> u64 noalloc {
+    status(c.openat(folder(dir), path, 0x21100000i32, 0u32))
+}
+
+// Host-run's end of the guard's pipe, above every descriptor a child table names.
+@private_kernel
+fn guard_fd() -> u64 noalloc {
+    250
+}
+
+// A queue that becomes readable at SIGINT or SIGTERM. Core files are off, so a value a
+// supervisor holds never reaches one.
+@private_kernel
+fn signals() -> u64 noalloc {
+    let mask = rt.stack_alloc(16, 8)
+    rt.zero(mask, 16)
+    let small = hirsel_core_host_setrlimit(4, mask)
+    rt.store32(mask, 0x5002)
+    let queue = hirsel_core_host_kqueue()
+    let mut rc = small
+    if rc == 0 {
+        rc = hirsel_core_host_pthread_sigmask(1, mask, 0)
+    }
+    if rc == 0 && !bad(queue) {
+        rc = hirsel_core_host_change(queue, 2, 0xfffa, 1, 0, 0, 0)
+        if rc == 0 {
+            rc = hirsel_core_host_change(queue, 15, 0xfffa, 1, 0, 0, 0)
+        }
+    }
+    if rc == 0 || bad(queue) {
+        queue
+    } else {
+        close_fd(queue)
+        rc
+    }
+}
+
+@private_kernel
+fn clones() -> u64 noalloc {
+    directory(0 - 100, rt.global(clones_leaf))
+}
+
+@private_kernel
+fn plan_source(plan: u64, i: u64) -> u64 noalloc {
+    plan + rt.offset_of(DarwinSpawn, sources) + i * bytes[u32]
+}
+
+// Start `path` suspended with `sources` as its descriptors 0 and up. Nothing else is inherited.
+@private_kernel
+fn spawned(plan: u64, path: u64, cwd: u64, argv: u64, env: u64) -> u64 noalloc {
+    let actions = plan + rt.offset_of(DarwinSpawn, actions)
+    let attributes = plan + rt.offset_of(DarwinSpawn, attributes)
+    let mask = plan + rt.offset_of(DarwinSpawn, mask)
+    let mut rc = c.posix_spawn_file_actions_init(actions)
+    if rc == 0i32 {
+        if cwd != 0 {
+            rc = c.posix_spawn_file_actions_addfchdir_np(actions, rt.i32(cwd))
+        }
+        let mut i = 0
+        while rc == 0i32 && i < bytes[ServingDescriptors] / bytes[u32] {
+            let src = rt.load32(plan_source(plan, i))
+            if src != 0 {
+                rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(src), rt.i32(i))
+            }
+            i = i + 1
+        }
+        if rc == 0i32 {
+            rc = c.posix_spawnattr_init(attributes)
+        }
+        if rc == 0i32 {
+            // SETSID, SETSIGDEF, SETSIGMASK, START_SUSPENDED and CLOEXEC_DEFAULT
+            rc = c.posix_spawnattr_setflags(attributes, 0x448ci16)
+            // Every signal but SIGKILL and SIGSTOP
+            rt.store32(mask, 0x7ffefeff)
+            if rc == 0i32 {
+                rc = c.posix_spawnattr_setsigdefault(attributes, mask)
+            }
+            rt.store32(mask, 0)
+            if rc == 0i32 {
+                rc = c.posix_spawnattr_setsigmask(attributes, mask)
+            }
+            if rc == 0i32 {
+                rc = c.posix_spawn(
+                    plan + rt.offset_of(DarwinSpawn, pid),
+                    path,
+                    actions,
+                    attributes,
+                    argv,
+                    env,
+                )
+            }
+            let dropped = c.posix_spawnattr_destroy(attributes)
+        }
+        let dropped = c.posix_spawn_file_actions_destroy(actions)
+    }
+    if rc == 0i32 {
+        rt.load32(plan + rt.offset_of(DarwinSpawn, pid))
+    } else {
+        direct(rc)
+    }
+}
+
+@private_kernel
+fn clone_name(queue: u64, out: u64) -> u64 noalloc {
+    rt.store8(out, 99)
+    let end = format_number(out + 1, queue)
+    rt.store8(end, 0)
+    out
+}
+
+// A private clone of a verified image, named after the queue of the child that runs it.
+@private_kernel
+fn image_clone(image: u64, queue: u64, path: u64) -> u64 noalloc {
+    let name = rt.stack_alloc(32, 8)
+    let dir = clones()
+    let mut rc = dir
+    if !bad(dir) {
+        let named = clone_name(queue, name)
+        let stale = os_remove_file(dir, name)
+        rc = hirsel_core_host_fclonefileat(image, dir, name, 0)
+        if rc != 0 {
+            rc = image_copy(image, dir, name)
+        }
+        if rc == 0 {
+            let fd = opened(dir, name, 0)
+            rc = fd
+            if !bad(fd) {
+                rc = hirsel_core_host_fchmod(fd, 0o500)
+                if rc == 0 {
+                    rc = hirsel_core_host_fcntl(fd, 50, path)
+                }
+                close_fd(fd)
+            }
+        }
+        close_fd(dir)
+    }
+    rc
+}
+
+@private_kernel
+fn image_copy(image: u64, dir: u64, name: u64) -> u64 noalloc {
+    let part = rt.stack_alloc(16384, 8)
+    let to = status(c.openat(rt.i32(dir), name, 0x1000a01i32, 448u32))
+    let mut rc = to
+    if !bad(to) {
+        let mut at = 0
+        let mut n = hirsel_core_host_pread(image, part, 16384, 0)
+        while !bad(n) && n != 0 {
+            let wrote = hirsel_core_host_write(to, part, n)
+            at = at + n
+            n = if wrote == n {
+                hirsel_core_host_pread(image, part, 16384, at)
+            } else {
+                0 - 5
+            }
+        }
+        rc = n
+        close_fd(to)
+    }
+    rc
+}
+
+@private_kernel
+fn guard_note(pid: u64, ended: u64) -> bool noalloc {
+    let note = rt.stack_alloc(bytes[GuardNote], 8)
+    rt.store32(note + rt.offset_of(GuardNote, pid), pid)
+    rt.store32(note + rt.offset_of(GuardNote, ended), ended)
+    hirsel_core_host_write(guard_fd(), note, bytes[GuardNote]) == bytes[GuardNote]
+}
+
+@private_kernel
+fn child_start(child: u64, image: u64, cwd: u64, argv: u64, env: u64, table: u64) -> u64 noalloc {
+    let plan = rt.stack_alloc(bytes[DarwinSpawn], 8)
+    let path = rt.stack_alloc(1024, 8)
+    rt.zero(plan, bytes[DarwinSpawn])
+    rt.zero(child, bytes[ServingChild])
+    let entry = rt.borrow_mut(ServingChild, child)
+    let slots = bytes[ServingDescriptors] / bytes[u32]
+    let queue = hirsel_core_host_kqueue()
+    let mut rc = queue
+    if !bad(queue) {
+        rc = image_clone(image, queue, path)
+        let mut i = 0
+        while !bad(rc) && i < slots {
+            // An empty slot below 3 passes on the standard stream this process has there.
+            let src = if rt.load32(table + i * 4) == 0 && i < 3 {
+                i
+            } else {
+                rt.load32(table + i * 4)
+            }
+            if (src != 0 || i == 0) && hirsel_core_host_fcntl(src, 1, 0) != 0 - 9 {
+                rc = os_duplicate(src, slots)
+                if !bad(rc) {
+                    rt.store32(plan_source(plan, i), rc)
+                }
+            }
+            i = i + 1
+        }
+        if !bad(rc) {
+            rc = spawned(plan, path, cwd, argv, env)
+        }
+        i = 0
+        while i < slots {
+            let src = rt.load32(plan_source(plan, i))
+            if src != 0 {
+                close_fd(src)
+            }
+            i = i + 1
+        }
+        if !bad(rc) {
+            let pid = rc
+            let watched = hirsel_core_host_watch_child(queue, pid, pid)
+            if watched != 0
+                || !guard_note(pid, 0)
+                || hirsel_core_host_signal(pid, 19) != 0 {
+                let killed = hirsel_core_host_signal(pid, 9)
+                let used = hirsel_core_host_reap_usage(pid)
+                let told = guard_note(pid, 1)
+                rc = if watched == 0 {
+                    0 - 5
+                } else {
+                    watched
+                }
+            }
+        }
+        if bad(rc) {
+            clone_drop(queue)
+            close_fd(queue)
+        } else {
+            entry.pidfd = rt.u32(queue)
+            entry.pid = rc
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn clone_drop(queue: u64) noalloc {
+    let name = rt.stack_alloc(32, 8)
+    let dir = clones()
+    if !bad(dir) {
+        let removed = os_remove_file(dir, clone_name(queue, name))
+        close_fd(dir)
+    }
+}
+
+@private_kernel
+fn launch(
+    child: u64,
+    root: u64,
+    leaf: u64,
+    image: u64,
+    argv: u64,
+    env: u64,
+    table: u64,
+) -> bool noalloc {
+    !bad(child_start(child, image, 0, argv, env, table))
+}
+
+// `kit` asks for the confinement of an assembly worker. macOS has none for it.
+@private_kernel
+fn node_start(
+    node: u64,
+    root: u64,
+    leaf: u64,
+    sink: u64,
+    kit: u64,
+    image: u64,
+    cwd: u64,
+    argv: u64,
+    env: u64,
+    table: u64,
+) -> u64 noalloc {
+    child_start(node, image, cwd, argv, env, table)
+}
+
+@private_kernel
+fn child_signal(child: u64, signal: u64) -> u64 noalloc {
+    let pid = rt.borrow(ServingChild, child).pid
+    if signal == 9 {
+        let group = hirsel_core_host_kill(0 - pid, 9)
+    }
+    hirsel_core_host_signal(pid, signal)
+}
+
+// Fill a `ServingSignal` for a child that ended.
+@private_kernel
+fn child_reap(child: u64, out: u64, options: u64) -> u64 noalloc {
+    let info = rt.stack_alloc(bytes[DarwinSignal], 8)
+    let entry = rt.borrow(ServingChild, child)
+    rt.zero(info, bytes[DarwinSignal])
+    rt.zero(out, bytes[ServingSignal])
+    if (options & 1) != 0 && !wait_event(rt.u64(entry.pidfd), 1, 0) {
+        0
+    } else {
+        // The queue reports the end just before a wait can see it, so this one may wait. The
+        // child keeps its number until the guard no longer ends it.
+        let mut rc = 0 - 4
+        while rc == 0 - 4 {
+            rc = status(c.waitid(1u32, rt.u32(entry.pid), info, 0x24i32))
+        }
+        let found = rt.borrow(DarwinSignal, info)
+        let shown = rt.borrow_mut(ServingSignal, out)
+        shown.code = found.code
+        shown.pid = found.pid
+        shown.status = found.status
+        if rc == 0 && (options & 0x1000000) == 0 {
+            let told = guard_note(entry.pid, 1)
+            let used = hirsel_core_host_reap_usage(entry.pid)
+            clone_drop(rt.u64(entry.pidfd))
+        }
+        rc
+    }
+}
+
+// End every process the child left in its group.
+@private_kernel
+fn child_group_stop(child: u64, root: u64) -> bool noalloc {
+    let killed = hirsel_core_host_kill(0 - rt.borrow(ServingChild, child).pid, 9)
+    true
+}
+
+@private_kernel
+fn child_group_end(child: u64, root: u64, ok: bool) -> bool noalloc {
+    ok
+}
+
+@private_kernel
+fn child_cpu(child: u64) -> u64 noalloc {
+    let task = rt.stack_alloc(bytes[DarwinTask], 8)
+    rt.zero(task, bytes[DarwinTask])
+    let got = hirsel_core_host_proc_pidinfo(
+        rt.borrow(ServingChild, child).pid,
+        4,
+        0,
+        task,
+        bytes[DarwinTask],
+    )
+    // Apple silicon counts 24 million ticks a second.
+    (rt.borrow(DarwinTask, task).user + rt.borrow(DarwinTask, task).system) / 24000
+}
+
+@private_kernel
+fn os_pipe(out: u64) -> u64 noalloc {
+    hirsel_core_host_pipe(out)
+}
+
+@private_kernel
+fn os_nonblocking(fd: u64) -> u64 noalloc {
+    hirsel_core_host_fcntl(fd, 4, 4)
+}
+
+// The path of an open file. `path` holds at least 1024 bytes.
+@private_kernel
+fn os_descriptor_path(fd: u64, path: u64, n: u64) -> u64 noalloc {
+    let rc = hirsel_core_host_fcntl(fd, 50, path)
+    if rc == 0 {
+        length(path)
+    } else {
+        rc
+    }
+}
+
+// `child_signal` ends the group with the child.
+@private_kernel
+fn child_group_kill(child: u64, root: u64) -> bool noalloc {
+    true
+}
+
+// Processes left by a workload go to the system, so none of them show up here.
+@private_kernel
+fn child_ended(info: u64) -> u64 noalloc {
+    0
+}
+
+@private_kernel
+fn child_take(pid: u64) -> u64 noalloc {
+    0 - 10
+}
+
+// A start before this one left its children to the guard.
+@private_kernel
+fn recover_workloads(root: u64) -> bool noalloc {
+    root == 0
+}
+
+@private_kernel
+fn recover(root: u64, leaf: u64) -> bool noalloc {
+    root == 0
+}
+
+// macOS bounds no process's memory, and `hirsel dev` applies no limit on Linux either.
+@private_kernel
+fn child_limit(child: u64, root: u64, limit: u64, worker: bool) -> bool noalloc {
+    true
+}
+
+// A program here makes its own name lookups.
+@private_kernel
+fn image_resolver(image: u64, n: u64, env: u64, place: bool, compiler: u64) -> u64 noalloc {
+    0
+}
+
+@private_kernel
+fn apple() -> bool noalloc {
+    true
+}
+
+// Nothing is adopted here: a process whose parent ended goes to the system.
+@private_kernel
+fn reap_adopted() -> bool noalloc {
+    true
+}
+
+// How many more descriptors this process may open.
+@private_kernel
+fn descriptor_room() -> u64 noalloc {
+    let limit = rt.stack_alloc(bytes[ServingLimits], 8)
+    let open = hirsel_core_host_proc_pidinfo(hirsel_core_host_getpid(), 1, 0, 0, 0) / 8
+    let known = hirsel_core_host_getrlimit(8, limit) == 0
+    let soft = rt.borrow(ServingLimits, limit).soft
+    let cap = if soft < shelf_size() {
+        soft
+    } else {
+        shelf_size()
+    }
+    if known && open < cap {
+        cap - open
+    } else {
+        0
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_compiler_launch(base: u64, root: u64, limits: u64) -> u64 noalloc {
+    0 - 38
+}
+
+// Start the guard. It holds `dir`, whose lock this process took, on descriptor 4.
+@private_kernel
+fn guard_children(dir: u64) -> bool noalloc {
+    let pair = rt.stack_alloc(bytes[ServingPair], 8)
+    let plan = rt.stack_alloc(bytes[DarwinSpawn], 8)
+    let path = rt.stack_alloc(4096, 8)
+    let args = [rt.global(guard_word), rt.global(guard_word), 0]
+    let empty = [0]
+    rt.zero(plan, bytes[DarwinSpawn])
+    let made = os_make_directory(dir, rt.global(clones_leaf))
+    let n = hirsel_core_host_proc_pidpath(hirsel_core_host_getpid(), path, 4095)
+    let mut ok = (made == 0 || made == 0 - 17) && !bad(n) && hirsel_core_host_pipe(pair) == 0
+    if ok {
+        let input = rt.u64(rt.borrow(ServingPair, pair).first)
+        let output = rt.u64(rt.borrow(ServingPair, pair).second)
+        rt.store8(path + n, 0)
+        let slots = bytes[ServingDescriptors] / bytes[u32]
+        let reader = os_duplicate(input, slots)
+        let held = os_duplicate(dir, slots)
+        rt.store32(plan_source(plan, 3), reader)
+        rt.store32(plan_source(plan, 4), held)
+        ok = !bad(reader) && !bad(held) && os_duplicate(output, guard_fd()) == guard_fd()
+        if ok {
+            let pid = spawned(plan, path, 0, rt.ptr(args), rt.ptr(empty))
+            ok = !bad(pid) && hirsel_core_host_signal(pid, 19) == 0
+        }
+        close_fd(reader)
+        close_fd(held)
+        close_fd(input)
+        close_fd(output)
+    }
+    ok
+}
+
+// Note each child until host-run closes the pipe by ending, then end those still running.
+@private_kernel
+fn guard_main() noalloc {
+    let note = rt.stack_alloc(bytes[GuardNote], 8)
+    let table = os_map(guard_slots() * 4)
+    let mut more = !bad(table)
+    while more {
+        let n = hirsel_core_host_read(3, note, bytes[GuardNote])
+        if n == bytes[GuardNote] {
+            let pid = rt.load32(note + rt.offset_of(GuardNote, pid))
+            let ended = rt.load32(note + rt.offset_of(GuardNote, ended)) != 0
+            let mut i = 0
+            while i < guard_slots()
+                && rt.load32(table + i * 4)
+                    != (
+                        if ended {
+                            pid
+                        } else {
+                            0
+                        }
+                    ) {
+                i = i + 1
+            }
+            if i < guard_slots() {
+                rt.store32(
+                    table + i * 4,
+                    if ended {
+                        0
+                    } else {
+                        pid
+                    },
+                )
+            }
+        } else if n != 0 - 4 {
+            more = false
+        }
+    }
+    let mut i = 0
+    while !bad(table) && i < guard_slots() {
+        let pid = rt.load32(table + i * 4)
+        if pid != 0 {
+            let group = hirsel_core_host_kill(0 - pid, 9)
+            let killed = hirsel_core_host_signal(pid, 9)
+        }
+        i = i + 1
+    }
+    c_void._exit(0i32)
+}
+
+@private_kernel
+fn guard_slots() -> u64 noalloc {
+    4096
+}
+
+@private_kernel
+fn hosted_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
+    if argc == 2i32 && equal(rt.load64(argv + bytes[u64]), rt.global(guard_word), 6) {
+        guard_main()
+    }
+    report(rt.global(usage))
+}

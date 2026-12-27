@@ -5266,6 +5266,24 @@ That is the same limit as direct-child tracking on Linux, stated here for operat
 cgroup inventory a successor recovers, `cgroup.kill` and the `cgroup_lifecycle` law do not
 apply. Directory watches use `EVFILT_VNODE` on directory descriptors where Linux uses inotify.
 
+A Mac serves Apps for local development only. `host-run` takes only the start that `hirsel dev`
+makes there, `STATE dev-launcher PLATFORM SETTINGS PORT`. It refuses every other start with exit 78
+before it starts a child: an installed host, a handover to a second `host-run`, recovery by a
+successor and a systemd activation need Linux. What a child of `hirsel dev` has on each system:
+
+| Linux | macOS |
+|---|---|
+| The kernel ends it when `host-run` dies | A guard process holds a pipe from `host-run` and the lock of the state directory. When the pipe closes it kills every recorded child and its process group. The next start is refused until the guard has ended |
+| No memory limit, because development uses no cgroup. An installed host applies `app.memory` or refuses the workload | The same: no memory limit |
+| Only the descriptors it is given | The same (`POSIX_SPAWN_CLOEXEC_DEFAULT`) |
+| It gains no rights from a set-user-ID program (`no_new_privs`) | It can gain them |
+| Landlock and seccomp keep an App install worker from the network and from files outside its job | The worker has the user's own rights, as `hirsel build` does |
+| `compile_module` compiles in a confined worker | It is refused as `Unsupported` ([packing](packing.md)) |
+| Packed code is never writable and executable at once. A refused change of its protection refuses the start | The same |
+
+`hirsel dev` says at its start that memory limits are not applied, and on macOS also that install
+workers are not confined and set-user-ID programs are not blocked. With `--json` it prints neither.
+
 A Runner Place built for macOS builds, runs, tests and keeps its Store without a launcher. One
 launch input needs Linux and is refused with exit 103 and a line that names it: a Store command
 whose path is matched through the current directory. The compiler refuses `place.n_place`,
