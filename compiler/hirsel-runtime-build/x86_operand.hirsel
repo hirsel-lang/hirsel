@@ -1524,73 +1524,110 @@ type Part {
     value: source.syntax.ExprId,
 }
 
+// Whether each word can be built in a register. A record of whole words gains nothing.
 fn packable_record(types: Types, parts: List[Part], size: u64) -> bool {
     if size > 16 {
         return false
     }
+    let mut narrow = false
     for p in parts {
         let n = size_of_kind(types, p.field.kind)
         if !(integer(p.field.kind) || p.field.kind == Truth) || p.field.offset % 8 + n > 8 {
             return false
         }
+        narrow = narrow || n < 8
     }
-    true
+    narrow
 }
 
-fn pack_store(mut image: Image, mut frame: Frame, home: Home, off: u64, size: u64) {
+// Stores the low `size` bytes of a constant, or of rax, which it shifts away.
+fn store_word(
+    mut code: Bytes,
+    mut frame: Frame,
+    home: Home,
+    off: u64,
+    size: u64,
+    value: Option[u64],
+    at_hand: bool,
+) {
     let mut at = 0u64
-    for width in [8u64, 4u64, 2u64, 1u64] {
-        if size - at >= width {
-            home_store(mut image.code, mut frame, home, off + at, width, None, true)
-            if size - at > width {
-                digit_op(mut image.code, 0xc1, 5, 0)
-                list.push(mut image.code, int.narrow(width * 8))
+    for n in [8u64, 4u64, 2u64, 1u64] {
+        if size - at >= n {
+            let part = if let Some(v) = value {
+                Some(v >> (at * 8))
+            } else {
+                None
             }
-            at += width
+            home_store(mut code, mut frame, home, off + at, n, part, at_hand || at != 0)
+            if option.is_none(value) && size - at > n {
+                digit_op(mut code, 0xc1, 5, 0)
+                list.push(mut code, low8(n * 8))
+            }
+            at += n
         }
     }
 }
 
-fn pack_word(
+fn word_size(size: u64, word: u64) -> u64 {
+    if size - word * 8 > 8 {
+        8
+    } else {
+        size - word * 8
+    }
+}
+
+// Evaluates every field in source order before the first store, so a field may read what
+// the record overwrites.
+fn assemble_packed(
     m: source.syntax.Module,
     parts: List[Part],
     folded: List[bool],
-    word: u64,
-    left: u64,
-    known: u64,
+    known: List[u64],
+    size: u64,
     home: Home,
-    acc: u64,
-    field: u64,
     mut frame: Frame,
     mut image: Image,
 ) -> Result[(), String] {
-    set_register(mut image.code, 0, known)
-    save(mut image.code, mut frame, acc)
+    let words = list.len(known)
+    let acc = reserve(mut frame, words)?
+    let mut begun: List[bool] = []
+    list.fill(mut begun, words, false)
     for i in 0u64 .. list.len(parts) {
-        if folded[i] || parts[i].field.offset / 8 != word {
+        if folded[i] {
             continue
         }
         let p = view parts[i]
-        let n = size_of_kind(image.types, p.field.kind)
         if expression(m, p.value, mut frame, mut image)? != p.field.kind {
             return Error("constructor field type mismatch")
         }
-        if n < 8 {
-            combine_word(mut image.code, 0, 4, 0x23, (1u64 << (n * 8)) - 1)
+        let w = p.field.offset / 8
+        let shift = p.field.offset % 8 * 8
+        let bits = size_of_kind(image.types, p.field.kind) * 8
+        if shift + bits < 64 {
+            combine_word(mut image.code, 0, 4, 0x23, (1u64 << bits) - 1)
         }
-        let shift = (p.field.offset % 8) * 8
         if shift != 0 {
             digit_op(mut image.code, 0xc1, 4, 0)
-            list.push(mut image.code, int.narrow(shift))
+            list.push(mut image.code, low8(shift))
         }
-        save(mut image.code, mut frame, field)
-        restore(mut image.code, mut frame, acc, 0)
-        restore(mut image.code, mut frame, field, 1)
-        joined(mut image.code, 0x0b, 0, 1)
-        save(mut image.code, mut frame, acc)
+        if begun[w] {
+            restore(mut image.code, mut frame, acc + w, 1)
+            joined(mut image.code, 0x0b, 0, 1)
+        } else if known[w] != 0 {
+            combine_word(mut image.code, 0, 1, 0x0b, known[w])
+        }
+        save(mut image.code, mut frame, acc + w)
+        begun[w] = true
     }
-    restore(mut image.code, mut frame, acc, 0)
-    pack_store(mut image, mut frame, home, word * 8, left)
+    for w in 0u64 .. words {
+        let value = if begun[w] {
+            restore(mut image.code, mut frame, acc + w, 0)
+            None
+        } else {
+            Some(known[w])
+        }
+        store_word(mut image.code, mut frame, home, w * 8, word_size(size, w), value, false)
+    }
     Ok(())
 }
 
@@ -1664,37 +1701,18 @@ fn assemble(
         }
         list.push(mut folded, fold)
     }
-    let packed = !direct && small && packable_record(image.types, parts, size)
-    if packed {
-        let acc = reserve(mut frame, 1)?
-        let field = reserve(mut frame, 1)?
-        for w in 0u64 .. words {
-            let mut left = size - w * 8
-            if left > 8 {
-                left = 8
-            }
-            pack_word(m, parts, folded, w, left, known[w], home, acc, field, mut frame, mut image)?
-        }
+    if packable_record(image.types, parts, size) {
+        assemble_packed(m, parts, folded, known, size, home, mut frame, mut image)?
     } else {
         let mut at_hand = false
         if small {
             for w in 0u64 .. words {
-                let mut left = size - w * 8
-                if left > 8 {
-                    left = 8
-                }
+                let left = word_size(size, w)
                 if !fixed[w] && written[w] == (1u64 << left) - 1 {
                     continue
                 }
-                let mut at = 0u64
-                for n in [8u64, 4u64, 2u64, 1u64] {
-                    if left - at >= n {
-                        let v = known[w] >> (at * 8)
-                        home_store(mut image.code, mut frame, home, w * 8 + at, n, Some(v), at_hand)
-                        at_hand = true
-                        at += n
-                    }
-                }
+                store_word(mut image.code, mut frame, home, w * 8, left, Some(known[w]), at_hand)
+                at_hand = true
             }
         } else {
             home_address(mut image.code, mut frame, home, 0, 7)

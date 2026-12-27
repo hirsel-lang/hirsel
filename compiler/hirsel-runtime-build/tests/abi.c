@@ -315,8 +315,30 @@ static void operands(void) {
     }
 }
 
+typedef struct { uint32_t a; int16_t b; _Bool d; uint32_t e; } Mixed;
+typedef struct { uint16_t a, b; } Halves;
+typedef struct { uint32_t a; word b; } Uneven;
+extern Mixed hirsel_core_ordered(word (*)(void));
+extern Halves hirsel_core_flip_halves(Halves);
+extern Uneven hirsel_core_flip_uneven(Uneven);
+
+static word next(void) {
+    static word count;
+    return ++count;
+}
+
+static void records(void) {
+    Mixed m = hirsel_core_ordered(next);
+    assert(m.a == 1 && m.b == -2 && m.d && m.e == 4);
+    Halves h = hirsel_core_flip_halves((Halves){NARROW16, 7});
+    assert(h.a == 7 && h.b == NARROW16);
+    Uneven u = hirsel_core_flip_uneven((Uneven){NARROW32, BEFORE});
+    assert(u.a == (uint32_t)BEFORE && u.b == NARROW32);
+}
+
 static void matrix(void) {
     moves();
+    records();
     quotients();
     operands();
     GUARDED(Receiver, self);
@@ -454,8 +476,15 @@ static void secondary(void) {
     abort();
 }
 
+typedef struct __attribute__((packed)) { uint8_t a; uint16_t b; uint8_t d; } Loose;
+extern Loose hirsel_core_loose(uint8_t, uint16_t, uint8_t);
+
 int main(void) {
     matrix();
+    GUARDED(Loose, loose);
+    loose.value = hirsel_core_loose(NARROW8, NARROW16, 7);
+    CHECK(loose);
+    assert(loose.value.a == NARROW8 && loose.value.b == NARROW16 && loose.value.d == 7);
     assert(hirsel_core_cross(-4) == -3);
     assert(hirsel_core_dispatch(twice, -9) == -18);
     assert(hirsel_core_table(&(Ops){twice}, -8) == -16);
