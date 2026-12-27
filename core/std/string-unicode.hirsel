@@ -14,7 +14,13 @@ const NORM_CCC_FAST: Inline[u8, 128] = build_norm_ccc_fast()
 
 const NORM_COMP_HASH: Inline[u64, 2048] = build_norm_comp_hash()
 
-const FOLD_LOW: Inline[u16, 1280] = build_fold_low()
+// For each scalar below U+0500 whose case mapping is one scalar of two UTF-8 bytes, like
+// itself: those bytes, first byte low. 0 for every other scalar.
+const UPPER_LOW: Inline[u16, 1280] = build_case_low(0)
+
+const LOWER_LOW: Inline[u16, 1280] = build_case_low(1)
+
+const FOLD_LOW: Inline[u16, 1280] = build_case_low(2)
 
 fn build_norm_decomp_arr() -> Inline[u64, 5982] {
     let data = bytebuf.as_bytes(NORM_DECOMPOSITION)
@@ -86,21 +92,25 @@ fn build_norm_comp_hash() -> Inline[u64, 2048] {
     out
 }
 
-fn build_fold_low() -> Inline[u16, 1280] {
+fn build_case_low(table: u8) -> Inline[u16, 1280] {
     let mut out: Inline[u16, 1280] = [0; 1280]
-    for i in 0u64 .. 1280 {
+    for i in 0x80u64 .. 1280 {
         let c = option.unwrap(char.from_u32(int.narrow(i)))
-        out[i] = match fold_case(c) {
-            CaseIdentity => 0u16,
-            CaseScalar(mapped) => {
-                let v = char.to_u32(mapped)
-                if v < 0x800 {
-                    int.truncate(v)
-                } else {
-                    0xffffu16
-                }
-            },
-            CaseExpansion(_, _) => 0xffffu16,
+        let mapping = if table == 0 {
+            upper_case(c)
+        } else if table == 1 {
+            lower_case(c)
+        } else {
+            fold_case(c)
+        }
+        let mapped = match mapping {
+            CaseIdentity => c,
+            CaseScalar(mapped) => mapped,
+            CaseExpansion(_, _) => 'a',
+        }
+        if char.utf8_len(mapped) == 2 {
+            let v = char.to_u32(mapped)
+            out[i] = int.truncate(0x80c0 | (v >> 6) | ((v & 63) << 8))
         }
     }
     out
@@ -196,6 +206,8 @@ fn compose_pair_fast(a: u32, b: u32) -> u32 noalloc {
 }
 
 type NormState {
+    stage: Inline[u8, 256],
+    staged: u64,
     starter: u32,
     inline_marks: Inline[u32, 32],
     inline_len: u64,
@@ -208,8 +220,125 @@ fn norm_compare_ccc(a: u32, b: u32) -> Order noalloc {
     order.compare(a >> 21, b >> 21)
 }
 
-fn norm_append_scalar(mut out: String, code: u32) {
-    string.push_char(mut out, option.unwrap(char.from_u32(code)))
+fn norm_unstage(mut out: String, mut state: NormState) {
+    push_text_bytes(mut out, bytebuf.view_inline(state.stage, 0, state.staged))
+    state.staged = 0
+}
+
+fn norm_append_scalar(mut out: String, mut state: NormState, code: u32) {
+    if state.staged > 252 {
+        norm_unstage(mut out, mut state)
+    }
+    let (word, width) = utf8_word(code)
+    inline.set_word_le(mut state.stage, state.staged, word)
+    state.staged += width
+}
+
+// Appends s[lo .. hi], which is in the form already.
+fn norm_append_span(mut out: String, mut state: NormState, s: String, lo: u64, hi: u64) {
+    let input = string.as_bytes(s)
+    let len = hi - lo
+    if len > 64 || list.len(input) - lo < 64 {
+        norm_unstage(mut out, mut state)
+        string.push(mut out, string.slice(s, lo, hi))
+        return
+    }
+    if state.staged > 192 {
+        norm_unstage(mut out, mut state)
+    }
+    let first: Simd[u8, 32] = list.lanes(input, lo)
+    inline.set_lanes(mut state.stage, state.staged, first)
+    if len > 32 {
+        let second: Simd[u8, 32] = list.lanes(input, lo + 32)
+        inline.set_lanes(mut state.stage, state.staged + 32, second)
+    }
+    state.staged += len
+}
+
+// Appends the change to the scalar at `dirty` when it needs no state: a mark after an ASCII
+// letter, a scalar that decomposes between clean ones, or a run of Hangul syllables. Returns
+// where that ends, or None with nothing appended.
+fn norm_alone(
+    mut out: String,
+    mut state: NormState,
+    s: String,
+    copied: u64,
+    dirty: u64,
+    form: u64,
+) -> Option[u64] {
+    let input = string.as_bytes(s)
+    let n = list.len(input)
+    let (code, next) = norm_scalar(input, dirty)
+    if !state.compose && code >= NORM_HANGUL_BASE && code < NORM_HANGUL_END {
+        norm_append_span(mut out, mut state, s, copied, dirty)
+        let mut syllable = code - NORM_HANGUL_BASE
+        let mut at = next
+        loop {
+            let trailing = syllable % NORM_T_COUNT
+            norm_append_scalar(mut out, mut state, NORM_L_BASE + syllable / NORM_LV_COUNT)
+            norm_append_scalar(
+                mut out,
+                mut state,
+                NORM_V_BASE + (syllable / NORM_T_COUNT) % NORM_V_COUNT,
+            )
+            if trailing != 0 {
+                norm_append_scalar(mut out, mut state, NORM_T_BASE + trailing)
+            }
+            if at == n || input[at] < 0xea {
+                return Some(at)
+            }
+            let (code, after) = norm_scalar(input, at)
+            if code < NORM_HANGUL_BASE || code >= NORM_HANGUL_END {
+                return Some(at)
+            }
+            syllable = code - NORM_HANGUL_BASE
+            at = after
+        }
+    }
+    if next < n && input[next] >= 0x80 {
+        let (after, _) = norm_scalar(input, next)
+        if norm_dirty(after, form) {
+            return None
+        }
+    }
+    if state.compose {
+        if code < 0x300 || code >= 0x340 || dirty == copied || input[dirty - 1] >= 0x80 {
+            return None
+        }
+        let pair = compose_pair_fast(int.widen(input[dirty - 1]), code)
+        if pair == NORM_NO_SCALAR {
+            norm_append_span(mut out, mut state, s, copied, next)
+        } else {
+            norm_append_span(mut out, mut state, s, copied, dirty - 1)
+            norm_append_scalar(mut out, mut state, pair)
+        }
+        return Some(next)
+    }
+    let record = decomp_record_fast(code)
+    let span = (
+        if form == 3 {
+            record >> 21
+        } else {
+            record
+        }
+    )
+        & 0x1fffff
+    let start = span >> 6
+    let width = span & 63
+    if width == 0 {
+        norm_append_span(mut out, mut state, s, copied, next)
+        return Some(next)
+    }
+    if width > 32 {
+        return None
+    }
+    let (first, _) = norm_scalar(string.as_bytes(NORM_DECOMPOSED), start)
+    if combining_class_fast(first) != 0 {
+        return None
+    }
+    norm_append_span(mut out, mut state, s, copied, dirty)
+    norm_append_span(mut out, mut state, NORM_DECOMPOSED, start, start + width)
+    Some(next)
 }
 
 fn norm_sort_inline(mut marks: Inline[u32, 32], len: u64) noalloc {
@@ -235,7 +364,7 @@ fn norm_flush(mut out: String, mut state: NormState, next: u32) {
                     return
                 }
             }
-            norm_append_scalar(mut out, state.starter)
+            norm_append_scalar(mut out, mut state, state.starter)
         }
         state.starter = next
         return
@@ -276,10 +405,10 @@ fn norm_flush(mut out: String, mut state: NormState, next: u32) {
             }
         }
         if state.starter != NORM_NO_SCALAR {
-            norm_append_scalar(mut out, state.starter)
+            norm_append_scalar(mut out, mut state, state.starter)
         }
         for i in 0 .. retained {
-            norm_append_scalar(mut out, state.inline_marks[i] & NORM_SCALAR_MASK)
+            norm_append_scalar(mut out, mut state, state.inline_marks[i] & NORM_SCALAR_MASK)
         }
         state.inline_len = 0
         state.starter = next
@@ -320,10 +449,10 @@ fn norm_flush(mut out: String, mut state: NormState, next: u32) {
         }
     }
     if state.starter != NORM_NO_SCALAR {
-        norm_append_scalar(mut out, state.starter)
+        norm_append_scalar(mut out, mut state, state.starter)
     }
-    for mark in state.extra_marks {
-        norm_append_scalar(mut out, mark & NORM_SCALAR_MASK)
+    for i in 0 .. list.len(state.extra_marks) {
+        norm_append_scalar(mut out, mut state, state.extra_marks[i] & NORM_SCALAR_MASK)
     }
     list.clear(mut state.extra_marks)
     state.inline_len = 0
@@ -369,6 +498,11 @@ fn norm_decompose(mut out: String, mut state: NormState, code: u32, compatibilit
         norm_flush(mut out, mut state, code)
         return
     }
+    if code >= 0x300 && code < 0x340 {
+        // Marks with no decomposition.
+        norm_push_mark(mut state, combining_class_fast(code), code)
+        return
+    }
     if code >= NORM_HANGUL_BASE && code < NORM_HANGUL_END {
         let syllable = code - NORM_HANGUL_BASE
         norm_flush(mut out, mut state, NORM_L_BASE + syllable / NORM_LV_COUNT)
@@ -404,6 +538,9 @@ fn norm_decompose(mut out: String, mut state: NormState, code: u32, compatibilit
 fn ascii_run_end(input: Bytes, start: u64) -> u64 noalloc {
     let n = list.len(input)
     let mut at = start
+    if at < n && input[at] >= 0x80 {
+        return at
+    }
     while n - at >= 32 {
         let v: Simd[u8, 32] = list.lanes(input, at)
         if simd.bitmask(v) != 0 {
@@ -420,19 +557,83 @@ fn ascii_run_end(input: Bytes, start: u64) -> u64 noalloc {
     at
 }
 
+// The scalar at `at` and the position after it.
+fn norm_scalar(input: Bytes, at: u64) -> (u32, u64) noalloc {
+    let x = input[at]
+    if x < 0x80 {
+        return (int.widen(x), at + 1)
+    }
+    if x < 0xe0 {
+        return ((int.widen(x & 0x1f) << 6) | int.widen(input[at + 1] & 0x3f), at + 2)
+    }
+    if x < 0xf0 {
+        return (
+            (int.widen(x & 0x0f) << 12)
+                | (int.widen(input[at + 1] & 0x3f) << 6)
+                | int.widen(input[at + 2] & 0x3f),
+            at + 3,
+        )
+    }
+    (
+        (int.widen(x & 0x07) << 18)
+            | (int.widen(input[at + 1] & 0x3f) << 12)
+            | (int.widen(input[at + 2] & 0x3f) << 6)
+            | int.widen(input[at + 3] & 0x3f),
+        at + 4,
+    )
+}
+
+fn norm_dirty(code: u32, form: u64) -> bool noalloc {
+    let pages = bytebuf.as_bytes(NORM_DIRTY_PAGES)
+    let block: u64 = int.widen(code >> 6)
+    if block >= list.len(pages) {
+        return false
+    }
+    let row: u64 = int.widen(pages[block])
+    (NORM_DIRTY[row * 4 + form] >> int.widen(code & 63)) & 1 != 0
+}
+
+// The first scalar from `from` on that the form may change or join to the one before it,
+// and the last scalar before that, or `from`. Both are the end of input when there is none.
+fn norm_next_dirty(input: Bytes, from: u64, form: u64) -> (u64, u64) noalloc {
+    let n = list.len(input)
+    let mut base = from
+    let mut at = from
+    while at < n {
+        if input[at] < 0x80 {
+            at = ascii_run_end(input, at + 1)
+            base = at - 1
+            continue
+        }
+        let (code, next) = norm_scalar(input, at)
+        if norm_dirty(code, form) {
+            return (base, at)
+        }
+        base = at
+        at = next
+    }
+    (n, n)
+}
+
+// Text may be cut before a scalar that is not dirty (UAX #15, "Stable Code Points"): what is
+// clean is copied, and only the stretch around each dirty scalar is rebuilt.
 fn push_normalized_fast(mut out: String, s: String, form: NormalizationForm) {
     let input = string.as_bytes(s)
     let n = list.len(input)
-    if n == 0 {
+    let (index, compatibility, compose) = match form {
+        NFC => (0u64, false, true),
+        NFD => (1u64, false, false),
+        NFKC => (2u64, true, true),
+        NFKD => (3u64, true, false),
+    }
+    let (mut base, mut dirty) = norm_next_dirty(input, 0, index)
+    if dirty == n {
+        string.push(mut out, s)
         return
     }
-    let (compatibility, compose) = match form {
-        NFC => (false, true),
-        NFD => (false, false),
-        NFKC => (true, true),
-        NFKD => (true, false),
-    }
     let mut state = NormState(
+        stage: [0; 256],
+        staged: 0,
         starter: NORM_NO_SCALAR,
         inline_marks: [0; 32],
         inline_len: 0,
@@ -440,225 +641,271 @@ fn push_normalized_fast(mut out: String, s: String, form: NormalizationForm) {
         needs_sort: false,
         compose,
     )
-    let mut at: u64 = 0
+    let mut copied: u64 = 0
+    while dirty < n {
+        copied = match norm_alone(mut out, mut state, s, copied, dirty, index) {
+            Some(end) => end,
+            None => {
+                norm_append_span(mut out, mut state, s, copied, base)
+                let mut at = base
+                while at < n {
+                    let (code, next) = norm_scalar(input, at)
+                    if at > dirty && !norm_dirty(code, index) {
+                        break
+                    }
+                    norm_decompose(mut out, mut state, code, compatibility)
+                    at = next
+                }
+                norm_flush(mut out, mut state, NORM_NO_SCALAR)
+                at
+            },
+        }
+        let (next_base, next_dirty) = norm_next_dirty(input, copied, index)
+        base = next_base
+        dirty = next_dirty
+    }
+    norm_append_span(mut out, mut state, s, copied, n)
+    norm_unstage(mut out, mut state)
+}
+
+fn push_text_bytes(mut out: String, raw: Bytes) {
+    string.push(mut out, option.unwrap(string.view_utf8(raw)))
+}
+
+// The bytes of w with the ASCII letters from `first` in the other case.
+fn flip_ascii_word(w: u64, first: u8) -> u64 noalloc {
+    let ones: u64 = 0x0101010101010101
+    let start: u64 = int.widen(first)
+    let low = w & 0x7f7f7f7f7f7f7f7f
+    let from = int.wrapping_add(low, (128 - start) * ones)
+    let after = int.wrapping_add(low, (102 - start) * ones)
+    w ^ (((from ^ after) & ~w & 0x8080808080808080) >> 2)
+}
+
+// Whether no scalar that starts with x and next has a case mapping: U+3000 to U+9FFF and
+// U+AC00 to U+D7FF. core/tools/unicode_tables checks these ranges, the two-byte scalars
+// from 0xd7 on, and that those from 0xd0 and 0xd1 map to one scalar of two bytes.
+fn caseless(x: u8, next: u8) -> bool noalloc {
+    x >= 0xe3 && x <= 0xed && (x != 0xea || next >= 0xb0)
+}
+
+// The UTF-8 bytes of a scalar, first byte low, and how many there are.
+fn utf8_word(v: u32) -> (u32, u64) noalloc {
+    if v < 0x80 {
+        return (v, 1)
+    }
+    if v < 0x800 {
+        return (0x80c0 | (v >> 6) | ((v & 63) << 8), 2)
+    }
+    if v < 0x10000 {
+        return (0x8080e0 | (v >> 12) | (((v >> 6) & 63) << 8) | ((v & 63) << 16), 3)
+    }
+    (
+        0x808080f0
+            | (v >> 18)
+            | (((v >> 12) & 63) << 8)
+            | (((v >> 6) & 63) << 16)
+            | ((v & 63) << 24),
+        4,
+    )
+}
+
+// The byte length of s from `start` on, mapped.
+fn converted_len(
+    s: String,
+    start: u64,
+    low: Inline[u16, 1280],
+    map_case: fn(char) -> CaseMapping,
+) -> u64 {
+    let input = string.as_bytes(s)
+    let n = list.len(input)
+    let tail: Simd[i8, 32] = simd.splat(-65)
+    let wide_first: Simd[i8, 32] = simd.splat(-29)
+    let wide_last: Simd[i8, 32] = simd.splat(-19)
+    let mixed: Simd[u8, 32] = simd.splat(0xea)
+    let pair: Simd[u8, 32] = simd.splat(0xfe)
+    let cyrillic: Simd[u8, 32] = simd.splat(0xd0)
+    let mut total = n - start
+    let mut at = start
     while at < n {
         let x = input[at]
         if x < 0x80 {
-            if state.starter != NORM_NO_SCALAR {
-                if state.inline_len == 0 {
-                    norm_append_scalar(mut out, state.starter)
-                    state.starter = NORM_NO_SCALAR
-                } else {
-                    norm_flush(mut out, mut state, NORM_NO_SCALAR)
-                }
-            }
-            let run = at
-            at = ascii_run_end(input, at)
-            if at == n {
-                string.push(mut out, string.slice(s, run, n))
-                return
-            }
-            let last_ascii = at - 1
-            if last_ascii > run {
-                string.push(mut out, string.slice(s, run, last_ascii))
-            }
-            state.starter = int.widen(input[last_ascii])
+            at = ascii_run_end(input, at + 1)
             continue
         }
-        let code: u32 = if x < 0xe0 {
-            let v: u32 = (int.widen(x & 0x1f) << 6) | int.widen(input[at + 1] & 0x3f)
-            at += 2
-            v
-        } else if x < 0xf0 {
-            let v: u32 = (int.widen(x & 0x0f) << 12)
-                | (int.widen(input[at + 1] & 0x3f) << 6)
-                | int.widen(input[at + 2] & 0x3f)
+        if n - at >= 32 && (x >= 0xe3 || x & 0xfe == 0xd0) {
+            // Stops at a lead byte that is outside 0xd0, 0xd1, 0xe3 to 0xe9 and 0xeb to 0xed.
+            let v: Simd[u8, 32] = list.lanes(input, at)
+            let signed: Simd[i8, 32] = simd.cast(v)
+            let lead: Simd[u8, 32] = simd.cast(simd.lt(tail, signed))
+            let below: Simd[u8, 32] = simd.cast(simd.lt(signed, wide_first))
+            let above: Simd[u8, 32] = simd.cast(simd.lt(wide_last, signed))
+            let other = (below & ~simd.eq(v & pair, cyrillic)) | above | simd.eq(v, mixed)
+            let stops: u64 = int.widen(simd.bitmask(v & lead & other))
+            let run: u64 = int.widen(int.trailing_zeros(stops | 0x100000000))
+            if run != 0 {
+                at += run
+                while at < n && input[at] & 0xc0 == 0x80 {
+                    at += 1
+                }
+                continue
+            }
+        }
+        let next = input[at + 1]
+        if x < 0xe0 {
+            if x >= 0xd7
+                || (x < 0xd4 && low[(int.widen(x & 31) << 6) | int.widen(next & 63)] != 0) {
+                at += 2
+                continue
+            }
+        } else if caseless(x, next) {
             at += 3
-            v
-        } else {
-            let v: u32 = (int.widen(x & 0x07) << 18)
-                | (int.widen(input[at + 1] & 0x3f) << 12)
-                | (int.widen(input[at + 2] & 0x3f) << 6)
-                | int.widen(input[at + 3] & 0x3f)
-            at += 4
-            v
-        }
-        if !compatibility {
-            if code >= 0x300
-                && code < 0x370
-                && code != 0x340
-                && code != 0x341
-                && code != 0x343
-                && code != 0x344 {
-                let class: u32 = int.widen(NORM_CCC_FAST[code - 0x300])
-                if class == 0 {
-                    norm_flush(mut out, mut state, code)
-                } else {
-                    norm_push_mark(mut state, class, code)
-                }
-                continue
-            }
-            if code < 0xc0 {
-                norm_flush(mut out, mut state, code)
-                continue
-            }
-            if code >= 0x1100 && code < 0x1200 {
-                norm_flush(mut out, mut state, code)
-                continue
-            }
-        }
-        norm_decompose(mut out, mut state, code, compatibility)
-    }
-    norm_flush(mut out, mut state, NORM_NO_SCALAR)
-}
-
-// Single-pass case folding when `out` already owns >= byte_len(s) spare bytes.
-// Maintains `byte_len(out) + (n - at) <= cap`, so it never grows or fails with
-// Capacity; returns false with `out` truncated back to `orig_len` if an expanding
-// scalar needs more room than `cap` holds.
-fn push_case_fold_in_spare(mut out: String, s: String, orig_len: u64, cap: u64) -> bool {
-    let input = string.as_bytes(s)
-    let n = list.len(input)
-    let mut at: u64 = 0
-    while at < n {
-        let x = input[at]
-        if x < 0x80 {
-            let run = at
-            at = ascii_run_end(input, at)
-            push_ascii_case(mut out, s, run, at, b'A')
             continue
         }
-        if x <= 0xd3 {
-            let code: u64 = (int.widen(x & 0x1f) << 6) | int.widen(input[at + 1] & 0x3f)
-            let mapped = FOLD_LOW[code]
-            if mapped == 0 {
-                string.push(mut out, string.slice(s, at, at + 2))
-                at += 2
-                continue
-            }
-            if mapped != 0xffff {
-                string.push_char(mut out, option.unwrap(char.from_u32(int.widen(mapped))))
-                at += 2
-                continue
-            }
-        }
         let (c, next) = option.unwrap(string.next_scalar(s, at))
-        let remaining = n - next
-        match fold_case(c) {
-            CaseIdentity => {
-                let w = next - at
-                if cap - string.byte_len(out) < w + remaining {
-                    string.truncate(mut out, orig_len)
-                    return false
-                }
-                string.push(mut out, string.slice(s, at, next))
-            },
-            CaseScalar(mapped) => {
-                let w = char.utf8_len(mapped)
-                if cap - string.byte_len(out) < w + remaining {
-                    string.truncate(mut out, orig_len)
-                    return false
-                }
-                string.push_char(mut out, mapped)
-            },
-            CaseExpansion(start, width) => {
-                if cap - string.byte_len(out) < width + remaining {
-                    string.truncate(mut out, orig_len)
-                    return false
-                }
-                string.push(mut out, string.slice(FOLD_EXPANSIONS, start, start + width))
-            },
-        }
-        at = next
-    }
-    true
-}
-
-fn push_case_fold_fast(mut out: String, s: String) {
-    let input = string.as_bytes(s)
-    let n = list.len(input)
-    if n == 0 {
-        return
-    }
-    let orig_len = string.byte_len(out)
-    let cap = list.capacity(string.as_bytes(out))
-    if cap > orig_len && cap - orig_len >= n {
-        if push_case_fold_in_spare(mut out, s, orig_len, cap) {
-            return
-        }
-    }
-    // Exact-measure pass using FOLD_LOW before reserving once.
-    let ascii_end = ascii_run_end(input, 0)
-    let mut total = ascii_end
-    let mut at = ascii_end
-    while at < n {
-        let x = input[at]
-        if x < 0x80 {
-            let end = ascii_run_end(input, at)
-            total += end - at
-            at = end
-            continue
-        }
-        if x <= 0xd3 {
-            let code: u64 = (int.widen(x & 0x1f) << 6) | int.widen(input[at + 1] & 0x3f)
-            let mapped = FOLD_LOW[code]
-            if mapped == 0 {
-                total += 2
-                at += 2
-                continue
-            }
-            if mapped != 0xffff {
-                total += if mapped < 0x80 {
-                    1u64
-                } else {
-                    2u64
-                }
-                at += 2
-                continue
-            }
-        }
-        let (c, next) = option.unwrap(string.next_scalar(s, at))
-        total += match fold_case(c) {
+        let width = match map_case(c) {
             CaseIdentity => next - at,
             CaseScalar(mapped) => char.utf8_len(mapped),
             CaseExpansion(_, width) => width,
         }
+        total = total + width - (next - at)
         at = next
     }
-    string.reserve(mut out, total)
-    push_ascii_case(mut out, s, 0, ascii_end, b'A')
-    at = ascii_end
+    total
+}
+
+// Appends s with each scalar mapped. The output gathers in `stage`. Text that fits there is
+// appended once; the first time it fills, the rest is measured and the whole reserved.
+fn push_converted(
+    mut out: String,
+    s: String,
+    low: Inline[u16, 1280],
+    map_case: fn(char) -> CaseMapping,
+    expansions: String,
+    first: u8,
+) {
+    let input = string.as_bytes(s)
+    let n = list.len(input)
+    if string.is_empty(out) && ascii_run_end(input, 0) == n {
+        string.push(mut out, s)
+        if first == b'a' {
+            string.make_ascii_upper(mut out)
+        } else {
+            string.make_ascii_lower(mut out)
+        }
+        return
+    }
+    let bias: Simd[u8, 32] = simd.splat(int.wrapping_add(first, 128))
+    let limit: Simd[i8, 32] = simd.splat(-102i8)
+    let flip: Simd[u8, 32] = simd.splat(32)
+    let tail: Simd[i8, 32] = simd.splat(-65)
+    let wide_first: Simd[i8, 32] = simd.splat(-29)
+    let wide_last: Simd[i8, 32] = simd.splat(-19)
+    let mixed: Simd[u8, 32] = simd.splat(0xea)
+    let mut stage: Inline[u8, 256] = [0; 256]
+    let mut used: u64 = 0
+    let mut reserved = false
+    let mut at: u64 = 0
     while at < n {
+        if used > 224 {
+            if !reserved {
+                string.reserve(mut out, used + converted_len(s, at, low, map_case))
+                reserved = true
+            }
+            push_text_bytes(mut out, bytebuf.view_inline(stage, 0, used))
+            used = 0
+        }
         let x = input[at]
+        if x < 0x80 && n - at >= 8 {
+            let w: u64 = list.word_le(input, at)
+            let high = w & 0x8080808080808080
+            if high != 0 || n - at < 32 {
+                inline.set_word_le(mut stage, used, flip_ascii_word(w, first))
+                let run: u64 = if high == 0 {
+                    8
+                } else {
+                    int.widen(int.trailing_zeros(high) >> 3)
+                }
+                at += run
+                used += run
+                continue
+            }
+        }
+        if n - at >= 32 && (x < 0x80 || (x >= 0xe3 && x <= 0xed)) {
+            let v: Simd[u8, 32] = list.lanes(input, at)
+            let shifted: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v, bias))
+            let mask: Simd[u8, 32] = simd.cast(simd.lt(shifted, limit))
+            inline.set_lanes(mut stage, used, v ^ (mask & flip))
+            // Stops at a lead byte that is outside 0xe3 to 0xe9 and 0xeb to 0xed.
+            let signed: Simd[i8, 32] = simd.cast(v)
+            let lead: Simd[u8, 32] = simd.cast(simd.lt(tail, signed))
+            let below: Simd[u8, 32] = simd.cast(simd.lt(signed, wide_first))
+            let above: Simd[u8, 32] = simd.cast(simd.lt(wide_last, signed))
+            let stops: u64 = int.widen(simd.bitmask(v & lead & (below | above | simd.eq(v, mixed))))
+            let mut run: u64 = int.widen(int.trailing_zeros(stops | 0x100000000))
+            if run == 32 && n - at > 32 {
+                while input[at + run] & 0xc0 == 0x80 {
+                    run -= 1
+                }
+            }
+            if run != 0 {
+                at += run
+                used += run
+                continue
+            }
+        }
         if x < 0x80 {
-            let run = at
-            at = ascii_run_end(input, at)
-            push_ascii_case(mut out, s, run, at, b'A')
+            stage[used] = if int.wrapping_sub(x, first) < 26 {
+                x ^ 32
+            } else {
+                x
+            }
+            at += 1
+            used += 1
             continue
         }
-        if x <= 0xd3 {
-            let code: u64 = (int.widen(x & 0x1f) << 6) | int.widen(input[at + 1] & 0x3f)
-            let mapped = FOLD_LOW[code]
-            if mapped == 0 {
-                string.push(mut out, string.slice(s, at, at + 2))
+        if x < 0xe0 {
+            let next = input[at + 1]
+            let pair = if x < 0xd4 {
+                low[(int.widen(x & 31) << 6) | int.widen(next & 63)]
+            } else if x >= 0xd7 {
+                int.widen(x) | (int.widen(next) << 8)
+            } else {
+                0
+            }
+            if pair != 0 {
+                inline.set_word_le(mut stage, used, pair)
                 at += 2
+                used += 2
                 continue
             }
-            if mapped != 0xffff {
-                string.push_char(mut out, option.unwrap(char.from_u32(int.widen(mapped))))
-                at += 2
-                continue
-            }
+        } else if n - at >= 4 && caseless(x, input[at + 1]) {
+            let w: u32 = list.word_le(input, at)
+            inline.set_word_le(mut stage, used, w)
+            at += 3
+            used += 3
+            continue
         }
         let (c, next) = option.unwrap(string.next_scalar(s, at))
-        match fold_case(c) {
-            CaseIdentity => string.push(mut out, string.slice(s, at, next)),
-            CaseScalar(mapped) => string.push_char(mut out, mapped),
-            CaseExpansion(
-                start,
-                width,
-            ) => string.push(mut out, string.slice(FOLD_EXPANSIONS, start, start + width)),
+        match map_case(c) {
+            CaseIdentity => {
+                let (word, width) = utf8_word(char.to_u32(c))
+                inline.set_word_le(mut stage, used, word)
+                used += width
+            },
+            CaseScalar(mapped) => {
+                let (word, width) = utf8_word(char.to_u32(mapped))
+                inline.set_word_le(mut stage, used, word)
+                used += width
+            },
+            CaseExpansion(start, width) => {
+                for i in start .. start + width {
+                    stage[used] = string.as_bytes(expansions)[i]
+                    used += 1
+                }
+            },
         }
         at = next
     }
+    push_text_bytes(mut out, bytebuf.view_inline(stage, 0, used))
 }
