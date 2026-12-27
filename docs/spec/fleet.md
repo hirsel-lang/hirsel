@@ -1400,18 +1400,20 @@ together before enabling remote legs. There is no protocol fallback.
   revocation on the control stream. A new tenure admits only authorities granted to it. The
   serving host holds each route authority by peer and route epoch, bound to the peer's
   incarnation, and accepts only authorities issued by the Fleet controller, the `HC-8`
-  route-authority issuer. Revoking one authority resets the sessions admitted under it and
+  route-authority issuer. A grant sent again unchanged binds its authority to the peer's current
+  roster incarnation. Revoking one authority resets the sessions admitted under it and
   refuses its reconnection, while sessions under the peer's other authorities continue.
 - **Controller issuance.** The controller issues one route grant per reading peer and Place
   when it admits that peer's reader plan. A grant names the Place, its directory key, the
-  serving node with its host incarnation, the peer with its roster incarnation, the Place tenure
-  `(epoch, holder)` and a route epoch that only rises for that peer and Place. The controller signs the grant with the
+  serving node and the peer, each with its host incarnation, the Place tenure `(epoch, holder)`
+  and a route epoch that only rises for that peer and Place. The controller signs the grant with the
   Fleet key and that signature is the route authority's token. The grant is durable in the
   control Store before it is sent. The controller sends it to the serving host and to the
-  peer; each host verifies the Fleet signature and that the order names its own node and
+  peer; each host verifies the Fleet signature and that the order names its own node and host
   incarnation before its link helper applies it. The peer dials the serving node at that node's
-  roster incarnation. Unless the serving node runs the controller, the peer refuses a grant whose
-  serving incarnation differs from it.
+  roster incarnation, and the serving host admits the peer at the peer's. Each refuses a grant
+  whose incarnation for the other end differs from that end's roster incarnation, unless that end
+  runs the controller.
 - **Selective revocation.** The controller revokes a grant, durably and with a signed
   revocation, when the peer leaves the reader plan, when either incarnation changes, or when
   the Place's serving node or tenure changes. It resends unacknowledged orders every second and

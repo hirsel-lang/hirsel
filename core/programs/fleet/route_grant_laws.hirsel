@@ -884,7 +884,7 @@ fn fleet_route_grants_same_host_synthetic(
 
 const FOUNDER: u64 = 1
 
-const FOUNDER_READER: u64 = 3
+const FOUNDER_PEER: u64 = 3
 
 /// The founder's Platform on its operator socket. A number on `restarts` opens it again at that
 /// incarnation before the next ask.
@@ -892,6 +892,7 @@ fn serve_founder_platform(
     take listener: UnixListener,
     clock: Clock,
     random: Random,
+    take group: String,
     take restarts: Receiver[u64],
 ) waits {
     let mut listening = take listener
@@ -902,7 +903,16 @@ fn serve_founder_platform(
             return
         }
         while let Ok(incarnation) = channel.try_receive(restarts) {
-            held = Some(fleet_host(clock, random, FOUNDER, incarnation, "orders"))
+            let mut settings = live.test_fleet_settings()
+            settings.capacity_bytes = Some(1048576u64)
+            held = Some(configured_host(
+                clock,
+                random,
+                FOUNDER,
+                incarnation,
+                clone(group),
+                settings,
+            ))
         }
         let (take input, take output) = net.split(take socket)
         let mut source = take input
@@ -914,7 +924,7 @@ fn serve_founder_platform(
             fail("fixture: the founder's Platform was asked before it started")
         }
         asked += 1
-        let now = platform.Now(wall_ms: 1000000, mono_ns: asked)
+        let now = platform.Now(wall_ms: 1000000, mono_ns: host.mono_ns(clock))
         if let Some(mut serving) = held {
             let _ = platform.link_asked(mut serving, asked, body, now)
             for sent in platform.outgoing(mut serving, asked) {
@@ -931,8 +941,8 @@ fn serve_founder_platform(
     }
 }
 
-/// The founder's ingress with one local holder, which answers each frame with `ack:` and the frame.
-fn founder_ingress(network: Net, tasks: Tasks) -> (place_data_remote.IngressLink, Task[()]) waits {
+/// An ingress with one local holder, which answers each frame with `ack:` and the frame.
+fn holder_ingress(network: Net, tasks: Tasks) -> (place_data_remote.IngressLink, Task[()]) waits {
     let (take helper, take ingress) = seat_stream(network)
     let holding = task.spawn(
         tasks,
@@ -978,19 +988,36 @@ fn founder_routes(random: Random, take link: place_data_remote.IngressLink) -> l
     )
 }
 
-fn founder_turn(mut cl: MoveCluster, mut founder: live.RouteHost, mut reader: RouteEnd) waits {
+/// One turn of the founder and of the other host. `reads` has the founder read that host's Place:
+/// its placement pump then samples its Platform, plans its readers and grants their routes.
+fn founder_turn(
+    mut cl: MoveCluster,
+    mut founder: live.RouteHost,
+    mut other: RouteEnd,
+    reads: bool,
+) waits {
     move_step(mut cl, cl.clock, cl.random)
     let now = host_links.boot_now(cl.c.hub)
-    if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut reader.book, now) {
+    if let Some((take nonce, challenge)) = place_data_remote.route_challenge(mut other.book, now) {
         live.send(mut cl.c.hub, FOUNDER, 0, RouteChallenge(take nonce, challenge))
     }
-    for (order, signature) in route_mail(mut reader.pages, FOUNDER, cl.c.incoming) {
-        if let Some(done) = route_receive(mut reader, mut cl.c.hub, FOUNDER, order, signature) {
+    for (order, signature) in route_mail(mut other.pages, FOUNDER, cl.c.incoming) {
+        if let Some(done) = route_receive(mut other, mut cl.c.hub, FOUNDER, order, signature) {
             live.send(mut cl.c.hub, FOUNDER, 0, RouteSettled(done.0, done.1, done.2, done.3))
         }
     }
-    // Only route orders reach this Platform. The cluster's other local asks stay switched off.
+    // Only these asks reach this Platform. The cluster's other local asks stay switched off.
     cl.deliveries.local_catalog_net = Some(cl.network)
+    if reads {
+        result
+            .unwrap(live.place_pump(
+            mut cl.deliveries,
+            mut cl.control,
+            mut cl.db,
+            cl.root.hub,
+            cl.clock,
+        ))
+    }
     if !live.route_local_pump(
         mut cl.control,
         cl.deliveries,
@@ -1002,50 +1029,75 @@ fn founder_turn(mut cl: MoveCluster, mut founder: live.RouteHost, mut reader: Ro
         fail("the founder's route stream ended")
     }
     cl.deliveries.local_catalog_net = None
-    list.clear(mut reader.events)
-    host_links.place_data_events(mut cl.c.hub, mut reader.events)
+    list.clear(mut other.events)
+    host_links.place_data_events(mut cl.c.hub, mut other.events)
     if !place_data_remote.pump_route_link(
-        mut reader.link,
-        mut reader.bridge,
-        reader.book,
+        mut other.link,
+        mut other.bridge,
+        other.book,
         mut cl.c.hub,
         cl.clock,
-        clone(reader.events),
+        clone(other.events),
     ) {
-        fail("the reader's route stream ended")
+        fail("the other host's route stream ended")
     }
 }
 
 fn founder_carries(
     mut cl: MoveCluster,
     mut founder: live.RouteHost,
-    mut reader: RouteEnd,
+    mut other: RouteEnd,
     directory: runner.FrontDirectory,
+    reads: bool,
     payload: Bytes,
 ) waits {
+    let holder = if reads {
+        FOUNDER_PEER
+    } else {
+        FOUNDER
+    }
     let mut wanted = b"ack:"
     list.extend(mut wanted, payload)
     let started = host.mono_ns(cl.clock)
     let mut advertised = false
     while !advertised {
-        founder_turn(mut cl, mut founder, mut reader)
+        founder_turn(mut cl, mut founder, mut other, reads)
         let soon = At(cl.clock, std.clock.deadline_after_ms(host.mono_ns(cl.clock), 200))
         advertised = runner.front_directory_remote_holder(directory, b"orders", soon)
-            == Some(FOUNDER)
-        check_time(cl.clock, started, "the founder's Place was never advertised to its reader")
+            == Some(holder)
+        check_time(cl.clock, started, "the Place was never advertised to its reader")
+    }
+    let peer = if reads {
+        FOUNDER
+    } else {
+        FOUNDER_PEER
+    }
+    let mut installed = false
+    while !installed {
+        for row in result.unwrap(live.route_rows(cl.control, cl.db)) {
+            if row.grant.peer_node == peer
+                && row.revoked == None
+                && route_applied(other, row.grant) {
+                installed = true
+            }
+        }
+        if !installed {
+            founder_turn(mut cl, mut founder, mut other, reads)
+            check_time(cl.clock, started, "the other host never installed the route")
+        }
     }
     let (take dialing, results) = route_dial(cl.tasks, directory, cl.clock, payload, false)
     let dialed = host.mono_ns(cl.clock)
     loop {
-        founder_turn(mut cl, mut founder, mut reader)
+        founder_turn(mut cl, mut founder, mut other, reads)
         if let Ok(note) = channel.try_receive(results) {
             let DialReplied(reply) = note else {
-                fail("the founder's Place refused its reader")
+                fail("the Place refused its reader")
             }
             assert(reply == wanted)
             break
         }
-        check_time(cl.clock, dialed, "the founder's Place did not answer its reader")
+        check_time(cl.clock, dialed, "the Place did not answer its reader")
     }
     let _ = task.join(take dialing)
 }
@@ -1055,8 +1107,10 @@ fn founder_carries(
 fn founder_restart(
     mut cl: MoveCluster,
     mut founder: live.RouteHost,
-    mut reader: RouteEnd,
-    take holding: Task[()],
+    mut other: RouteEnd,
+    directory: runner.FrontDirectory,
+    reads: bool,
+    take ingress: Task[()],
     incarnation: u64,
     host_incarnation: u64,
 ) -> Task[()] waits {
@@ -1065,7 +1119,7 @@ fn founder_restart(
         mut founder.bridge,
         mut cl.root.hub,
     )
-    let _ = task.join(take holding)
+    let _ = task.join(take ingress)
     result.unwrap(host_links.shutdown(mut cl.root.hub, mut cl.root.socket, cl.clock))
     cl
         .root
@@ -1101,43 +1155,29 @@ fn founder_restart(
     let mut retired = replace(mut cl.control, take successor)
     live.control_detach_heads(mut retired)
     cl.control.founder = Some((host_incarnation, 4 * 4096))
-    let (take link, take serving) = founder_ingress(cl.network, cl.tasks)
+    let (take link, take serving) = if reads {
+        law_ingress(directory, cl.network, cl.clock, cl.tasks)
+    } else {
+        holder_ingress(cl.network, cl.tasks)
+    }
     founder = founder_routes(cl.random, take link)
+    list.clear(mut other.applied)
     let started = host.mono_ns(cl.clock)
     while !map.contains(cl.control.witness, 2)
-        || !map.contains(cl.control.witness, FOUNDER_READER)
+        || !map.contains(cl.control.witness, FOUNDER_PEER)
         || option.unwrap(host_links.member(cl.c.hub, FOUNDER)).incarnation != incarnation {
-        founder_turn(mut cl, mut founder, mut reader)
+        founder_turn(mut cl, mut founder, mut other, reads)
         check_time(cl.clock, started, "the hosts did not rejoin the restarted controller")
     }
     take serving
 }
 
-/// The founder's roster incarnation counts its controller's starts and a grant names its Platform's.
-/// A reader on another host gets its payload back while the two agree, after a restart of the
-/// controller alone, and after a restart of both, which ends the earlier grant.
-@test
-fn fleet_founder_place_reads_survive_restarts(
-    network: Net,
-    clock: Clock,
-    random: Random,
-    tasks: Tasks,
-) -> Result[(), ()] waits {
-    let db = law_memory(clock, random)
-    let mut cl = move_cluster_under(network, clock, random, tasks, FOUNDER, PLACES, take db, None)
-    cl.w1.check_ns = 3600000000000
-    cl.control.founder = Some((5, 4 * 4096))
-    let (starts, take starting): (Sender[u64], Receiver[u64]) = channel.new(2u64)
-    result.unwrap(channel.send(starts, 5u64))
-    let platform_task = task.spawn(
-        tasks,
-        bytes 134217728u64,
-        result.unwrap(host.listen_unix(network, "fleet", "operator.sock", 8u16)),
-        clock,
-        random,
-        take starting,
-        serve_founder_platform,
-    )
+/// Puts Place 1 with its registered readers on `holder`.
+fn founder_place(
+    mut cl: MoveCluster,
+    holder: u64,
+    incarnation: u64,
+) -> platform.operator.RegistrationRow waits {
     let cfg = lease_directory.DirectoryConfig(
         partition_id: 1,
         drift_ppm: 200,
@@ -1146,21 +1186,27 @@ fn fleet_founder_place_reads_survive_restarts(
         first_renew_ns: 50000000,
         wait_unit: Nanoseconds,
     )
-    let _ = result.unwrap(live.worker_genesis(mut cl.w1, clock, random, 1, cfg, 0u64, 999u64))
+    let _ = if holder == FOUNDER {
+        cl.w1.check_ns = 3600000000000
+        result.unwrap(live.worker_genesis(mut cl.w1, cl.clock, cl.random, 1, cfg, 0u64, 999u64))
+    } else {
+        cl.w2.check_ns = 3600000000000
+        result.unwrap(live.worker_genesis(mut cl.w2, cl.clock, cl.random, 1, cfg, 0u64, 999u64))
+    }
     assert(
         live.place_command(
             mut cl.control,
             mut cl.deliveries,
             mut cl.db,
             cl.root.hub,
-            placement(1, 1, Some(FOUNDER), "orders", false),
+            placement(1, 1, Some(holder), "orders", false),
         )
-            == Ok((FOUNDER, 5)),
+            == Ok((holder, incarnation)),
     )
-    let placed = host.mono_ns(clock)
-    while routed(cl, 1) != (FOUNDER, 1) {
-        move_step(mut cl, clock, random)
-        check_time(clock, placed, "the controller did not read the Place's head")
+    let placed = host.mono_ns(cl.clock)
+    while routed(cl, 1) != (holder, 1) {
+        move_step(mut cl, cl.clock, cl.random)
+        check_time(cl.clock, placed, "the controller did not read the Place's head")
     }
     let (order, _) = deploy_record(mut cl, 1)
     law_put_incumbent(mut cl, order.generation)
@@ -1175,35 +1221,80 @@ fn fleet_founder_place_reads_survive_restarts(
             policy: Everywhere,
         )),
     )
-    live.test_founder_registration(mut cl.control, mut cl.deliveries, mut cl.db, 5, registered)
+    live.test_registration(
+        mut cl.control,
+        mut cl.deliveries,
+        mut cl.db,
+        holder,
+        incarnation,
+        registered,
+    )
+    registered
+}
+
+fn founder_clocks(mut cl: MoveCluster) {
     cl.root.signed_renewal = true
     cl.c.signed_renewal = true
-    host_links.set_boot_clock(mut cl.root.hub, clock)
-    host_links.set_boot_clock(mut cl.b.hub, clock)
-    host_links.set_boot_clock(mut cl.c.hub, clock)
-    let mut reader = route_end(clock, random, FOUNDER_READER, 7)
+    host_links.set_boot_clock(mut cl.root.hub, cl.clock)
+    host_links.set_boot_clock(mut cl.b.hub, cl.clock)
+    host_links.set_boot_clock(mut cl.c.hub, cl.clock)
+}
+
+/// The founder's roster incarnation counts its controller's starts and a grant names its Platform's.
+/// A reader on another host gets its payload back while the two agree, after a restart of the
+/// controller alone, and after a restart of both, which ends the earlier grant.
+@test
+fn fleet_founder_place_reads_survive_restarts(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let db = law_memory(clock, random)
+    let mut cl = move_cluster_under(network, clock, random, tasks, FOUNDER, PLACES, take db, None)
+    cl.control.founder = Some((5, 4 * 4096))
+    let (starts, take starting): (Sender[u64], Receiver[u64]) = channel.new(2u64)
+    result.unwrap(channel.send(starts, 5u64))
+    let platform_task = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        result.unwrap(host.listen_unix(network, "fleet", "operator.sock", 8u16)),
+        clock,
+        random,
+        "orders",
+        take starting,
+        serve_founder_platform,
+    )
+    let registered = founder_place(mut cl, FOUNDER, 5)
+    founder_clocks(mut cl)
+    let mut reader = route_end(clock, random, FOUNDER_PEER, 7)
     let (take directory, take directory_task) = result.unwrap(runner.front_directory(tasks, None))
     let (take reader_link, take reader_ingress) = law_ingress(directory, network, clock, tasks)
     reader.link = Some(take reader_link)
-    let (take link, take serving) = founder_ingress(network, tasks)
+    let (take link, take serving) = holder_ingress(network, tasks)
     let mut holding = take serving
     let mut founder = founder_routes(random, take link)
 
-    assert(route_reader_report(mut cl, FOUNDER_READER, 1, true) == 1)
-    let first = option.unwrap(route_row(cl, FOUNDER_READER, 1))
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 1, true) == 1)
+    let first = option.unwrap(route_row(cl, FOUNDER_PEER, 1))
     assert(first.grant.serving_node == FOUNDER && first.grant.serving_incarnation == 5)
-    founder_carries(mut cl, mut founder, mut reader, directory, b"level")
+    founder_carries(mut cl, mut founder, mut reader, directory, false, b"level")
 
-    holding = founder_restart(mut cl, mut founder, mut reader, take holding, 6, 5)
-    founder_carries(mut cl, mut founder, mut reader, directory, b"apart")
+    holding = founder_restart(mut cl, mut founder, mut reader, directory, false, take holding, 6, 5)
+    founder_carries(mut cl, mut founder, mut reader, directory, false, b"apart")
+    let RegisteredRecord(
+        Some(_),
+    ) = operator_ask(mut cl, Registered(FOUNDER, GroupRegistration("orders"))) else {
+        fail("the founder's registration was lost with its controller's restart")
+    }
 
     result.unwrap(channel.send(starts, 6u64))
-    holding = founder_restart(mut cl, mut founder, mut reader, take holding, 7, 6)
-    live.test_founder_registration(mut cl.control, mut cl.deliveries, mut cl.db, 6, registered)
-    assert(route_reader_report(mut cl, FOUNDER_READER, 2, true) == 1)
-    let next = option.unwrap(route_row(cl, FOUNDER_READER, 2))
+    holding = founder_restart(mut cl, mut founder, mut reader, directory, false, take holding, 7, 6)
+    live.test_registration(mut cl.control, mut cl.deliveries, mut cl.db, FOUNDER, 6, registered)
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 2, true) == 1)
+    let next = option.unwrap(route_row(cl, FOUNDER_PEER, 2))
     assert(next.revoked == None && next.grant.serving_incarnation == 6)
-    founder_carries(mut cl, mut founder, mut reader, directory, b"after")
+    founder_carries(mut cl, mut founder, mut reader, directory, false, b"after")
 
     let Some(
         ErrorAnswer(..),
@@ -1237,7 +1328,7 @@ fn fleet_founder_place_reads_survive_restarts(
     let replaying = host.mono_ns(clock)
     let mut denied = false
     while !denied {
-        founder_turn(mut cl, mut founder, mut reader)
+        founder_turn(mut cl, mut founder, mut reader, false)
         for ev in reader.events {
             if let PlaceDataSessionRefused(node: from, stream: s, why, ..) = ev {
                 if from == FOUNDER && s == replayed {
@@ -1264,6 +1355,112 @@ fn fleet_founder_place_reads_survive_restarts(
     let _ = task.cancel_join(take platform_task)
     drop(take directory)
     let _ = task.join(take directory_task)
+    move_done(take cl)
+}
+
+/// The same three phases with the founder as the reader of a Place on another host.
+@test
+fn fleet_founder_reads_another_hosts_place(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let db = law_memory(clock, random)
+    let mut cl = move_cluster_under(network, clock, random, tasks, FOUNDER, PLACES, take db, None)
+    cl.control.founder = Some((5, 4 * 4096))
+    let (starts, take starting): (Sender[u64], Receiver[u64]) = channel.new(2u64)
+    result.unwrap(channel.send(starts, 5u64))
+    let platform_task = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        result.unwrap(host.listen_unix(network, "fleet", "operator.sock", 8u16)),
+        clock,
+        random,
+        "local",
+        take starting,
+        serve_founder_platform,
+    )
+    let _ = founder_place(mut cl, FOUNDER_PEER, 7)
+    founder_clocks(mut cl)
+    let mut holder = route_end(clock, random, FOUNDER_PEER, 7)
+    let (take holder_link, take holding) = holder_ingress(network, tasks)
+    holder.link = Some(take holder_link)
+    let (take directory, take directory_task) = result.unwrap(runner.front_directory(tasks, None))
+    let (take link, take serving) = law_ingress(directory, network, clock, tasks)
+    let mut ingress = take serving
+    let mut founder = founder_routes(random, take link)
+
+    founder_carries(mut cl, mut founder, mut holder, directory, true, b"level")
+    let first = option.unwrap(route_row(cl, FOUNDER, 1))
+
+    ingress = founder_restart(mut cl, mut founder, mut holder, directory, true, take ingress, 6, 5)
+    founder_carries(mut cl, mut founder, mut holder, directory, true, b"apart")
+
+    result.unwrap(channel.send(starts, 6u64))
+    ingress = founder_restart(mut cl, mut founder, mut holder, directory, true, take ingress, 7, 6)
+    founder_carries(mut cl, mut founder, mut holder, directory, true, b"after")
+    let Some(
+        ErrorAnswer(..),
+    ) = platform.operator.exchange(
+        network,
+        "fleet",
+        "operator.sock",
+        RouteOrderAsk(GrantRoute(clone(first.grant)), clone(first.signature)),
+        65536,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000)),
+    ) else {
+        fail("the restarted Platform took a grant from before its restart")
+    }
+
+    place_data_remote.close_ingress_link(
+        option.unwrap(replace(mut founder.link, None)),
+        mut founder.bridge,
+        mut cl.root.hub,
+    )
+    place_data_remote.close_ingress_link(
+        option.unwrap(replace(mut holder.link, None)),
+        mut holder.bridge,
+        mut cl.c.hub,
+    )
+    let _ = task.join(take holding)
+    let _ = task.join(take ingress)
+    let _ = task.cancel_join(take platform_task)
+    drop(take directory)
+    let _ = task.join(take directory_task)
+    move_done(take cl)
+}
+
+/// The founder's Platform is unknown to its controller for a while, and holds a count above the
+/// roster's. Its readers' routes are fenced meanwhile and must come back with it.
+@test
+fn fleet_founder_grants_return_with_its_platform(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let db = law_memory(clock, random)
+    let mut cl = move_cluster_under(network, clock, random, tasks, FOUNDER, PLACES, take db, None)
+    cl.control.founder = Some((9, 4 * 4096))
+    let _ = founder_place(mut cl, FOUNDER, 9)
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 1, true) == 1)
+    let first = option.unwrap(route_row(cl, FOUNDER_PEER, 1))
+    assert(first.revoked == None && first.grant.serving_incarnation == 9)
+
+    cl.control.founder = None
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 2, true) == 1)
+    let unknown = host.mono_ns(clock)
+    while option.is_none(option.unwrap(route_row(cl, FOUNDER_PEER, 1)).revoked) {
+        move_step(mut cl, clock, random)
+        check_time(clock, unknown, "the route outlived the count it names")
+    }
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 3, true) == 1)
+
+    cl.control.founder = Some((9, 4 * 4096))
+    assert(route_reader_report(mut cl, FOUNDER_PEER, 4, true) == 1)
+    let back = option.unwrap(route_row(cl, FOUNDER_PEER, 2))
+    assert(back.revoked == None && back.grant.serving_incarnation == 9)
     move_done(take cl)
 }
 
