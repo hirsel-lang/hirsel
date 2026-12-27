@@ -1749,10 +1749,6 @@ size then also has `copied_bytes` under `dynamic`. Each execution stops the thre
 compare the times of a counting run. Without `--count` nothing is counted, and a host that
 cannot count says so in `warnings` and leaves `executions` null.
 
-In this repository, `hirsel-perf codegen-census costliest --observed` ranks avoidable work over
-the `--json` results of several captures. See
-[the measurement tools](../../tools/perf/README.md#ranking-avoidable-work).
-
 ### Export
 
 `prof export --format pprof` writes an uncompressed pprof protobuf to the
