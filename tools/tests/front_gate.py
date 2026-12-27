@@ -6,8 +6,8 @@ its `reload_wake` input and checks coalescing, the queued marker, listener and
 executable identity, and that `--check-config` and an unreserved entry keep
 ordinary SIGHUP delivery. `hup` reloads the unmodified Front with
 `kill -HUP <MainPID>` only. Every reload attempt opens `state/reload.json` once;
-the law makes that path a FIFO, so the blocking writer open returns exactly when
-one attempt is in progress and holds it there until the manifest is written.
+the law makes that path a FIFO and holds its write end, so an attempt that has
+opened it stays in progress until the manifest is written and the end is closed.
 Policies, epochs, status codes and refusal lines all come from the inputs
 written here. front's own tests/native_reload.py leaves this path to these laws.
 """
@@ -30,8 +30,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("fixtures") / "front.tar.gz"
-REVISION = "a56c0bdda0abe36bfff8e4b00e2e869b7eec318f"
-SHA256 = "8357b947f2d84bcb5e2a99b37829c0fbc3d09f66e8571ef7ecefde79a4ee92aa"
+REVISION = "257e6f2ebf57f13cc9382f0547c49afd42058733"
+SHA256 = "53579bde1a2fb3273f9118cb1c3c57fbb71324424e0218071ee4976ea4bde53e"
 
 
 def input_path(name):
@@ -143,7 +143,8 @@ def listeners(pid):
     listening = set()
     for table in ("net/tcp", "net/tcp6", "net/unix"):
         unix = table == "net/unix"
-        for line in proc(pid, table).read_text().splitlines()[1:]:
+        # An abstract socket's name is any bytes, and the table lists the whole host's.
+        for line in proc(pid, table).read_bytes().decode(errors="replace").split("\n")[1:-1]:
             row = line.split()
             if row[3] == ("00010000" if unix else "0A"):
                 listening.add(f"socket:[{row[6 if unix else 9]}]")
@@ -494,13 +495,20 @@ class Front:
         path = self.state / "reload.json"
         path.unlink(missing_ok=True)
         os.mkfifo(path, 0o600)
+        # Held before the signal: Front's open does not wait for a writer, its read does.
+        writer = os.fdopen(os.open(path, os.O_RDWR), "wb", buffering=0)
         kill(self.child, signal.SIGHUP)
-        opened = queue.Queue()
-        threading.Thread(target=lambda: opened.put(open(path, "wb", buffering=0)), daemon=True).start()
-        try:
-            return opened.get(timeout=WAIT)
-        except queue.Empty:
-            raise AssertionError("no attempt opened reload.json") from None
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
+            for fd in proc(self.child.pid, "fd").iterdir():
+                try:
+                    if os.path.samestat(os.stat(fd), os.fstat(writer.fileno())):
+                        return writer
+                except FileNotFoundError:
+                    continue
+            time.sleep(0.002)
+        writer.close()
+        raise AssertionError("no attempt opened reload.json")
 
     def attempt(self, body):
         with self.hold() as writer:
