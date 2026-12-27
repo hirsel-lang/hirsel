@@ -1,0 +1,304 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+type Kernel: key = Voice | Mix | Filter | Hrtf | Reverb | Graph | Pitch
+
+fn device(frame: u64) -> sound.DeviceClock {
+    sound.DeviceClock(
+        epoch: 1,
+        route: 1,
+        rate: 96000,
+        period: 240,
+        frames: frame,
+        underruns: 0,
+        observed_ns: frame * 10000,
+    )
+}
+
+fn prepare(raw: Bytes, voices: u64) -> Result[(sound.Plan, List[sound.Event]), sound.Error] {
+    let mut inputs: List[sound.Input] = list.new()
+    let mut events: List[sound.Event] = list.new()
+    let mut nodes: List[sound.Node] = list.new()
+    let mut bus = 0u64
+    for v in 0u64 .. voices {
+        let start = 61440 + 1920 * v
+        list.push(
+            mut inputs,
+            sound.Input(
+                format: sound.Format(rate: 48000, channels: 2),
+                source: Clip(pcm: clone(list.slice(raw, start, start + 1920)), looping: true),
+                spatial: false,
+            ),
+        )
+        let pan = if v % 2 == 0 {
+            0.25f32
+        } else {
+            -0.25f32
+        }
+        list.push(mut events, sound.Event(epoch: 1, frame: 0, slot: v, action: Start))
+        list.push(
+            mut events,
+            sound.Event(epoch: 1, frame: 0, slot: v, action: Pan(target: pan, frames: 0)),
+        )
+        let tap = list.len(nodes)
+        list.push(mut nodes, Tap(v))
+        list.push(mut nodes, Scale(input: tap, gain: 0.75))
+        if v > 0 {
+            list.push(mut nodes, Bus(a: bus, b: tap + 1))
+        }
+        bus = list.len(nodes) - 1
+    }
+    let plan = sound.prepare(
+        sound.Publication(epoch: 1, first: 0, generation: 1),
+        sound.create_mixer(voices)?,
+        take inputs,
+        4 * voices,
+        0,
+    )?
+    let graph = sound.route(
+        take plan,
+        nodes,
+        bus,
+        sound.GraphBounds(scratch_pairs: 2, delay_pairs: 0),
+    )?
+    Ok((take graph, take events))
+}
+
+fn mixer(row: Kernel, voices: u64) -> Result[sound.Mixer, sound.Error] {
+    let mut m = sound.create_mixer(voices)?
+    sound.set_reverb(mut m, 0.375, 8.0)?
+    for v in 0u64 .. voices {
+        let side = if v % 2 == 0 {
+            2.0f32
+        } else {
+            -2.0f32
+        }
+        let pos = if row == Hrtf {
+            sound.vec3(side, 0.0, 0.0)
+        } else {
+            sound.vec3(0.0, 0.0, -2.0)
+        }
+        sound.set_voice_spatial(
+            mut m,
+            v,
+            pos,
+            sound.vec3(0.0, 0.0, 0.0),
+            1.0,
+            100.0,
+            1.0,
+            1.0,
+            Inverse,
+            0,
+        )?
+        sound.set_voice_flags(mut m, v, true, row == Hrtf, 0.75)?
+        if row == Filter {
+            let _ = sound.set_voice_occlusion(mut m, v, 6.0)?
+        }
+    }
+    Ok(take m)
+}
+
+fn render(
+    row: Kernel,
+    mut m: sound.Mixer,
+    mut plan: sound.Plan,
+    mut p: sound.Producer,
+    events: List[sound.Event],
+    mono: List[Bytes],
+    mut blocks: List[Bytes],
+) -> Result[(), sound.Error] {
+    let ready: List[sound.Ready] = []
+    let none: List[sound.Event] = []
+    let voices = list.len(mono)
+    for i in 0u64 .. list.len(blocks) {
+        match row {
+            Voice | Filter => {
+                let v = i % voices
+                let _ = sound.render_voice(mut m, v, mono[v], mut blocks[i])?
+            },
+            Mix | Hrtf => for v in 0u64 .. voices {
+                let _ = sound.mix_add(mut m, v, mono[v], mut blocks[i])?
+            },
+            Reverb => {
+                let _ = sound.apply_reverb(mut m, mut blocks[i])?
+            },
+            Graph => {
+                let span = sound.Frames(epoch: 1, first: i * 240, count: 240)
+                if i == 0 {
+                    let _ = sound.render(mut plan, span, events, ready, mut blocks[i], 0)?
+                } else {
+                    let _ = sound.render(mut plan, span, none, ready, mut blocks[i], 0)?
+                }
+            },
+            Pitch => {
+                sound.observe(mut p, device(i * 240))?
+                let Some(b) = sound.produce(mut p, ready, mut blocks[i])? else {
+                    return Error(BadArg)
+                }
+                if b.count != 120 || b.output_frames != 240 || b.discard {
+                    return Error(BadArg)
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(name) = args.get(argv, 0) else {
+        return Error("missing kernel")
+    }
+    let Some(n) = args.get(argv, 1) else {
+        return Error("missing voice count")
+    }
+    let Some(count) = args.get(argv, 2) else {
+        return Error("missing block count")
+    }
+    let row: Kernel = match name {
+        "voice" => Voice,
+        "mix" => Mix,
+        "filter" => Filter,
+        "hrtf" => Hrtf,
+        "reverb" => Reverb,
+        "graph" => Graph,
+        "pitch" => Pitch,
+        _ => return Error("invalid kernel"),
+    }
+    let voices: u64 = int.parse(n) ?=> |_| string.from("voice count")
+    let bus = match voices {
+        1 => 0u64,
+        16 => 1u64,
+        64 => 2u64,
+        _ => return Error("invalid voices")
+    }
+    let rounds: u64 = int.parse(count) ?=> |_| string.from("block count")
+    let size = rounds
+        * if row == Voice || row == Filter {
+            voices
+        } else {
+            1u64
+        }
+    if size == 0 || size > 8192 {
+        return Error("invalid blocks")
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "corpus") ?=> |_| string.from("read corpus")
+    if list.len(raw) != 191104 {
+        return Error("corpus size")
+    }
+    let mut ir: Bytes = list.new()
+    list.fill(mut ir, 1024, 0)
+    let _ = sound.hrtf_lookup_ir(90.0, 0.0, mut ir) ?=> |_| string.from("IR lookup")
+    if ir != list.slice(raw, 190080, 191104) {
+        return Error("IR mismatch")
+    }
+    let mut mono: List[Bytes] = list.new()
+    for v in 0u64 .. voices {
+        list.push(mut mono, clone(list.slice(raw, v * 960, v * 960 + 960)))
+    }
+    let mut blank: Bytes = list.new()
+    if row == Reverb {
+        let start = 184320 + bus * 1920
+        blank = clone(list.slice(raw, start, start + 1920))
+    } else {
+        list.fill(mut blank, 1920, 0)
+    }
+    let mut blocks: List[Bytes] = list.with_capacity(size)
+    for _ in 0u64 .. size {
+        list.push(mut blocks, clone(blank))
+    }
+    let mut m = mixer(row, voices) ?=> |_| string.from("mixer")
+    let (mut plan, events) = prepare(raw, voices) ?=> |_| string.from("graph")
+    let (source, starts) = prepare(raw, voices) ?=> |_| string.from("source")
+    let mut p = sound.producer(take source, device(0), sound.policy(1920))
+        ?=> |_| string.from("producer")
+    for e in starts {
+        sound.enqueue(mut p, e) ?=> |_| string.from("start")
+    }
+    let dir = match args.get(argv, 3) {
+        Some(path) => clone(path),
+        None => string.from(".")
+    }
+    let ctl = "\(dir)/perf.ctl"
+    let ack = "\(dir)/perf.ack"
+    let fifo = result.is_ok(std.dir.stat(d, ctl))
+    if fifo {
+        perf_toggle(d, ctl, ack, "enable\n")?
+    }
+    let start = host.mono_ns(c)
+    let answer = render(row, mut m, mut plan, mut p, events, mono, mut blocks)
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        perf_toggle(d, ctl, ack, "disable\n")?
+    }
+    answer ?=> |_| string.from("render failed")
+    let mut gold: Bytes = list.new()
+    std.file.read(d, mut gold, "\(name)-\(n).gold") ?=> |_| string.from("read oracle")
+    if list.len(gold) != size * 1920 {
+        return Error("oracle size")
+    }
+    for i in 0u64 .. size {
+        if blocks[i] != list.slice(gold, i * 1920, i * 1920 + 1920) {
+            for j in 0u64 .. 480 {
+                let got: u32 = list.word_le(blocks[i], j * 4)
+                let want: u32 = list.word_le(gold, i * 1920 + j * 4)
+                if got != want {
+                    return Error(
+                        "\(name) block \(i) sample \(j) got \(got:08x) expected \(want:08x)",
+                    )
+                }
+            }
+        }
+    }
+    let input = std.digest.sha256_hex(raw)
+    let hash = std.digest.sha256_hex(gold)
+    let units = rounds
+        * 240
+        * if row == Reverb {
+            1u64
+        } else {
+            voices
+        }
+    stdout.write(
+        out, "{\"units\":\(units),\"bytes\":\(list.len(gold)),\"input\":\"\(input)\",\"sha256\":\"\(hash)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
