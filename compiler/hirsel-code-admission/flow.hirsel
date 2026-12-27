@@ -115,15 +115,62 @@ type Worklist {
     pages: LoanRows,
     queued: Bytes,
     settled: Bytes,
+    // Blocks that more than one block sends to.
+    joined: Bytes,
     cost: u64,
     link_work: u64,
+    // The most that the pages of a state can charge, and what is left to
+    // charge so for states that are kept whole.
+    page_cost: u64,
+    page_room: u64,
+    // How many more states may be kept whole at once.
+    whole: u64,
 }
 
 // A stored input: its `access`, `consumed`, `anchors` and `loans`, in that
-// order, as handles of interned pages, and everything else as it was.
+// order, as handles of interned pages, and everything else as it was. One
+// that is `whole` has no pages.
 type Held {
+    whole: bool,
     pages: List[u32],
     rest: Flow,
+}
+
+// Whether to keep the first input of a block whole: it is taken out as it was
+// put in, unless the same block sends another one.
+fn keeps_whole(mut work: Worklist, target: u64, mut d: Debit) -> bool {
+    if work.whole == 0
+        || work.joined[target] != 0
+        || work.page_cost > work.page_room
+        || work.page_cost > d.limits.decoded_bytes - d.decoded {
+        return false
+    }
+    work.whole -= 1
+    work.page_room -= work.page_cost
+    d.decoded += work.page_cost
+    true
+}
+
+// Stores a state as pages that was kept whole.
+fn split_whole(mut work: Worklist, target: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    if let Some(mut held) = work.incoming[target] {
+        if held.whole {
+            held.whole = false
+            work.whole += 1
+            settle_rows(mut work.pages, mut d)?
+            held.pages = hold_pages(work.base, mut work.pages, held.rest)
+            drop_paged(mut held.rest)
+            settle_rows(mut work.pages, mut d)?
+        }
+    }
+    Ok(())
+}
+
+fn drop_paged(mut rest: Flow) {
+    rest.access = list.new()
+    rest.loans = list.new()
+    rest.consumed = list.new()
+    rest.anchors = list.new()
 }
 
 // The input being stepped. Most pages of a state it sends are still equal to
@@ -425,15 +472,21 @@ fn last_arm(mut now: Flow, places: bool, guarded: bool, params: bool) -> Flow {
     take next
 }
 
+// The pages of a first input, or that it is kept whole.
+type FirstInput {
+    whole: bool,
+    pages: List[u32],
+}
+
 // Joins a state into what `target` already holds. A first input is only
-// charged here: the caller stores the pages returned for it with the rest,
-// by copy or by move.
+// charged here: the caller stores what is returned for it with the state, by
+// copy or by move.
 fn join_flow(
     mut work: Worklist,
     target: u64,
     mut state: Flow,
     mut d: Debit,
-) -> Result[Option[List[u32]], AdmissionError] {
+) -> Result[Option[FirstInput], AdmissionError] {
     if work.settled[target] != 0 {
         return Error(noncanonical(
             "f\(work.function): b\(target) is reached again after it settled",
@@ -442,6 +495,7 @@ fn join_flow(
     settle_rows(mut state.rows, mut d)?
     let mut changed = false
     settle_rows(mut work.pages, mut d)?
+    split_whole(mut work, target, mut d)?
     if let Some(mut held) = work.incoming[target] {
         if join_pages(work.base, mut work.pages, mut held.pages, mut state, mut d)? {
             changed = true
@@ -486,13 +540,17 @@ fn join_flow(
         }
     } else {
         charge(mut d, work.cost + (state.link_count + list.len(state.lent)) * 8)?
+        if keeps_whole(mut work, target, mut d) {
+            work.queued[target] = 1
+            return Ok(Some(FirstInput(whole: true, pages: list.new())))
+        }
         settle_rows(mut state.rows, mut d)?
         settle_rows(mut work.pages, mut d)?
         let pages = hold_pages(work.base, mut work.pages, state)
         settle_rows(mut work.pages, mut d)?
         settle_rows(mut state.rows, mut d)?
         work.queued[target] = 1
-        return Ok(Some(take pages))
+        return Ok(Some(FirstInput(whole: false, pages: take pages)))
     }
     if changed {
         work.queued[target] = 1
@@ -506,8 +564,15 @@ fn send_flow(
     mut state: Flow,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    if let Some(take pages) = join_flow(mut work, target, mut state, mut d)? {
-        work.incoming[target] = Some(Held(pages: take pages, rest: copy_rest(state)))
+    if let Some(
+        FirstInput(whole: whole, pages: take pages),
+    ) = join_flow(mut work, target, mut state, mut d)? {
+        let rest = if whole {
+            copy_flow(state)
+        } else {
+            copy_rest(state)
+        }
+        work.incoming[target] = Some(Held(whole: whole, pages: take pages, rest: take rest))
     }
     Ok(())
 }
@@ -523,12 +588,11 @@ fn send_last(
     let mut last = take state
     let sent = join_flow(mut work, target, mut last, mut d)
     rows = replace(mut last.rows, no_rows())
-    if let Some(take pages) = sent? {
-        last.access = list.new()
-        last.loans = list.new()
-        last.consumed = list.new()
-        last.anchors = list.new()
-        work.incoming[target] = Some(Held(pages: take pages, rest: take last))
+    if let Some(FirstInput(whole: whole, pages: take pages)) = sent? {
+        if !whole {
+            drop_paged(mut last)
+        }
+        work.incoming[target] = Some(Held(whole: whole, pages: take pages, rest: take last))
     }
     Ok(())
 }
@@ -2064,11 +2128,18 @@ fn flow(
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let held = d.decoded
-    if let Ok(_) = ordered_flow(p, raw, m, b, sig, recipes, f, false, mut d) {
+    let Error(why) = ordered_flow(p, raw, m, b, sig, recipes, f, false, true, mut d) else {
         return Ok(())
     }
     d.decoded = held
-    ordered_flow(p, raw, m, b, sig, recipes, f, true, mut d)
+    // States kept whole charge more than their pages may need.
+    if let Limit(_) = why {
+        if let Ok(_) = ordered_flow(p, raw, m, b, sig, recipes, f, false, false, mut d) {
+            return Ok(())
+        }
+        d.decoded = held
+    }
+    ordered_flow(p, raw, m, b, sig, recipes, f, true, false, mut d)
 }
 
 fn ordered_flow(
@@ -2080,6 +2151,7 @@ fn ordered_flow(
     recipes: Bytes,
     f: u64,
     by_index: bool,
+    whole: bool,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let held = d.decoded
@@ -2146,7 +2218,7 @@ fn ordered_flow(
     let held_cost = cost - paged + page_total * 4
     let access_gap = access_pages * PAGE_BYTES - list.len(access)
     list.fill(mut access, access_gap, 0u8)
-    let components = block_components(b, by_index, mut d)?
+    let mut components = block_components(b, by_index, mut d)?
     let o = local_origins(b, sig, components, n, mut d)?
     let mut rows = if p.loan_count == 0 {
         no_rows()
@@ -2209,8 +2281,17 @@ fn ordered_flow(
         pages: new_rows(PAGE_WORDS * 10, mut d)?,
         queued: filled(count, 0),
         settled: filled(count, 0),
+        joined: replace(mut components.joined, list.new()),
         cost: held_cost,
         link_work: 0,
+        // A page and its share of the table that finds it.
+        page_cost: page_total * (PAGE_WORDS * 10 + 8 + 32),
+        page_room: (d.limits.decoded_bytes - d.decoded) / 4,
+        whole: if whole {
+            64
+        } else {
+            0
+        },
     )
     for _ in 0u64 .. count {
         list.push(mut work.incoming, None)
@@ -2221,10 +2302,8 @@ fn ordered_flow(
     settle_rows(mut work.pages, mut d)?
     let entry = hold_pages(work.base, mut work.pages, initial)
     settle_rows(mut work.pages, mut d)?
-    initial.access = list.new()
-    initial.loans = list.new()
-    initial.consumed = list.new()
-    work.incoming[0] = Some(Held(pages: take entry, rest: take initial))
+    drop_paged(mut initial)
+    work.incoming[0] = Some(Held(whole: false, pages: take entry, rest: take initial))
     work.queued[0] = 1
     for g in 0u64 .. list.len(components.groups) {
         let group = view components.groups[g]
@@ -2240,24 +2319,30 @@ fn ordered_flow(
                 again = repeats
                 // Only a joined block in a loop needs its input again. Any other
                 // gets a new one whenever the block before it runs again.
-                let keeps = repeats && components.joined[bi] != 0
+                let keeps = repeats && work.joined[bi] != 0
                 let input = if keeps {
                     clone(work.incoming[bi])
                 } else {
                     replace(mut work.incoming[bi], None)
                 }
-                let Some(Held(pages: take pages, rest: take start)) = take input else {
+                let Some(
+                    Held(whole: whole, pages: take pages, rest: take start),
+                ) = take input else {
                     return Error(noncanonical_in(m, f, "b\(bi) has no incoming state"))
                 }
                 if !keeps {
                     d.decoded -= held_cost + (start.link_count + list.len(start.lent)) * 8
                 }
-                load_pages(mut work.base, work.pages, pages)
                 let mut now = take start
-                now.access = clone(work.base.access)
-                now.loans = clone(work.base.loans)
-                now.consumed = clone(work.base.consumed)
-                now.anchors = base_anchors(work.base)
+                if whole {
+                    work.whole += 1
+                } else {
+                    load_pages(mut work.base, work.pages, pages)
+                    now.access = clone(work.base.access)
+                    now.loans = clone(work.base.loans)
+                    now.consumed = clone(work.base.consumed)
+                    now.anchors = base_anchors(work.base)
+                }
                 now.rows = replace(mut rows, no_rows())
                 settle_rows(mut now.rows, mut d)?
                 let block = view b.blocks[bi]
