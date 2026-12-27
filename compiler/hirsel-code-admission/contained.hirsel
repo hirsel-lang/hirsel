@@ -468,3 +468,201 @@ fn compile_contained(
     d.decoded = held
     take verdict
 }
+
+pub type ReleaseCall {
+    symbol: String,
+    args: Bytes,
+    result: Option[u8],
+}
+
+pub fn release_calls(leaf: ForeignLeaf, mut d: Debit) -> Result[List[ReleaseCall], AdmissionError] {
+    let Wasm(imports: table, ..) = view leaf.code else {
+        return Error(Unsupported("native provider in a contained release"))
+    }
+    if !list.is_empty(table.rows) {
+        return Error(Unsupported("contained release requires callback bindings"))
+    }
+    let mut calls: List[ReleaseCall] = []
+    for (id, header) in leaf.functions {
+        let WasmCall(
+            invocation: WasmInvoke(instance: false, state: None, args, reply: GuestReply(reply)),
+            ..,
+        ) = parse_wasm_header(header, table, mut d)? else {
+            return Error(Unsupported("contained release requires a scalar call"))
+        }
+        let mut params: Bytes = []
+        for arg in args {
+            let ScalarArg(tag) = arg else {
+                return Error(Unsupported("contained release requires scalar arguments"))
+            }
+            list.push(mut params, tag)
+        }
+        let result = match reply {
+            UnitReply => None,
+            ScalarReply(tag) => Some(tag),
+            NewReply(..) => return Error(Unsupported("contained release cannot return a handle")),
+        }
+        let name = foreign_name(id.definition)?
+        let symbol = source.content.guest_symbol(table.binding, leaf.symbols, name)
+        list.push(mut calls, ReleaseCall(symbol: take symbol, args: take params, result))
+    }
+    Ok(take calls)
+}
+
+pub type ReleaseInstance {
+    machine: WasmMachine,
+    calls: List[ReleaseCall],
+    resident: u64,
+    exports: List[u64],
+    initialize: Option[u64],
+    fresh: bool,
+}
+
+pub fn release_instance(
+    c: Candidate,
+    leaf: ForeignLeaf,
+    room: u64,
+    mut d: Debit,
+) -> Result[ReleaseInstance, AdmissionError] {
+    let Wasm(module: obj, imports: table) = view leaf.code else {
+        return Error(Unsupported("native provider in Describe"))
+    }
+    let raw = held_object(c, 4, obj)?
+    let lowered = checked_wasm(leaf, raw, mut d)?
+    let _ = contained_target(c.recipe.launch.target)?
+    let calls = release_calls(leaf, mut d)?
+    match view lowered {
+        Some(data) => build_instance(data, calls, table, room, mut d),
+        None => build_instance(raw, calls, table, room, mut d),
+    }
+}
+
+fn build_instance(
+    raw: Bytes,
+    calls: List[ReleaseCall],
+    table: Imports,
+    room: u64,
+    mut d: Debit,
+) -> Result[ReleaseInstance, AdmissionError] {
+    let m = wasm_module(raw, mut d)?
+    let mut exports: List[u64] = []
+    for call in calls {
+        let Some((ExportFunction, index)) = wasm_export_get(m, call.symbol) else {
+            return Error(Binding("missing contained export"))
+        }
+        list.push(mut exports, index)
+    }
+    let name = if table.binding.initialize == "" {
+        "_initialize"
+    } else {
+        string.from(table.binding.initialize)
+    }
+    let initialize = if let Some((ExportFunction, i)) = wasm_export_get(m, name) {
+        Some(i)
+    } else {
+        None
+    }
+    let resident = wasm_initial_bytes(m)
+    if resident > room {
+        return Error(Refused("Describe allocation"))
+    }
+    let machine = wasm_machine(raw, m, room - resident, mut d)?
+    Ok(ReleaseInstance(
+        machine: take machine,
+        calls: clone(calls),
+        resident,
+        exports: take exports,
+        initialize,
+        fresh: source.content.wasm_instances_mode(table.binding)
+            == Some(source.content.WasmPerCall),
+    ))
+}
+
+fn release_invoke(
+    mut w: WasmMachine,
+    index: u64,
+    args: List[u64],
+    mut room: u64,
+) -> Result[Result[u64, u64], AdmissionError] {
+    if list.len(args) != list.len(w.types[w.functions[index]].params) {
+        return Error(Binding("contained argument count"))
+    }
+    w.allowance = room
+    wasm_set_fuel(mut w, 0xffffffffffffffff)
+    let mut event = wasm_call(mut w, index, args)
+    loop {
+        match event {
+            WasmReturned(values) => return Ok(Ok(
+                if list.is_empty(values) {
+                    0
+                } else {
+                    values[0]
+                },
+            )),
+            WasmTrapped(t) => return match wasm_trap_word(t) {
+                BoundaryGuest(word) => Ok(Error(word)),
+                BoundaryFail(take why) => Error(Refused(take why)),
+            },
+            WasmCheckpoint(left) => {
+                task.check_cancel()
+                event = wasm_grant(mut w, left)
+            },
+            WasmAdmit(n) => {
+                let allowed = n <= int.saturating_sub(room, w.used)
+                if allowed {
+                    room -= n
+                    w.allowance = room
+                }
+                event = wasm_admit(mut w, allowed)
+            },
+            WasmHostMemory => return Error(Refused("contained Wasm memory exceeds capacity")),
+            WasmCalled(..) => return Error(Unsupported("unexpected contained import")),
+        }
+    }
+}
+
+pub fn release_call(
+    mut guest: ReleaseInstance,
+    ordinal: u64,
+    args: List[u64],
+    available: u64,
+) -> Result[Result[u64, u64], AdmissionError] {
+    if ordinal >= list.len(guest.exports) {
+        return Error(Binding("contained export index"))
+    }
+    let mut room = available
+    if let Some(i) = replace(mut guest.initialize, None) {
+        if let Error(word) = release_invoke(mut guest.machine, i, [], mut room)? {
+            return Ok(Error(word))
+        }
+    }
+    let call = view guest.calls[ordinal]
+    if list.len(args) != list.len(call.args) {
+        return Error(Binding("contained argument count"))
+    }
+    let mut words: List[u64] = []
+    for i in 0u64 .. list.len(args) {
+        let v = args[i]
+        let word = match call.args[i] {
+            2 => wasm_unsigned(wasm_signed(v, 8), 32),
+            3 => wasm_unsigned(wasm_signed(v, 16), 32),
+            4 | 8 => v & 0xffffffff,
+            6 => v & 255,
+            7 => v & 65535,
+            5 | 9 => v,
+            10 => wasm_canon_f32(v),
+            11 => wasm_canon_f64(v),
+            _ => return Error(Binding("invalid guest lane")),
+        }
+        list.push(mut words, word)
+    }
+    let index = guest.exports[ordinal]
+    let outcome = release_invoke(mut guest.machine, index, words, mut room)?
+    guest.resident += available - room
+    match (outcome, call.result) {
+        (Ok(v), Some(10)) => Ok(Ok(wasm_canon_f32(v))),
+        (Ok(v), Some(11)) => Ok(Ok(wasm_canon_f64(v))),
+        (Ok(v), Some(_) | None) => Ok(Ok(v)),
+        (Error(stop), Some(_) | None) => Ok(Error(stop)),
+    }
+}

@@ -13,6 +13,7 @@ pub type Prepared {
     c: check.Checked,
     entry: u32,
     origin: check.RecipeOrigin,
+    guests: Map[u64, Bytes],
     target: String,
     root_limit: u64,
     n_place: u64,
@@ -359,12 +360,19 @@ fn prepare_member(
         }
         check.env_patterns(names)?
     }
-    let check.MemberInput(dirs: take dirs, ..) = take input
+    let check.MemberInput(dirs: take dirs, foreign: take providers, ..) = take input
+    let mut guests: Map[u64, Bytes] = map.new()
+    for take (unit, code) in providers {
+        if let check.ContainedCode(check.ContainedModule(data: Some(take raw), ..)) = take code {
+            map.insert(mut guests, unit, take raw)
+        }
+    }
     Ok(Prepared(
         m: take m,
         c: take c,
         entry: entry.row,
         origin: take origin,
+        guests: take guests,
         target: ir.dup(options.target),
         root_limit: root,
         n_place: place,
@@ -793,19 +801,24 @@ fn declare_factory(
 
 const SERVING_ENTRY_KIND: u32 = 0x40000000
 
-type SystemLeaf {
+type ForeignLeaf {
     wire: Bytes,
     interface: String,
     binding: Hash,
+    guest: Option[Bytes],
 }
 
-fn system_binding(target: String, mut functions: List[(u32, Bytes, Hash)]) -> Hash {
+fn sort_functions(mut functions: List[(u32, Bytes, Hash)]) {
     list.sort_stable(
         mut functions,
         fn(a: (u32, Bytes, Hash), b: (u32, Bytes, Hash)) -> Order {
             list.compare_bytes(a.1, b.1)
         },
     )
+}
+
+fn system_binding(target: String, mut functions: List[(u32, Bytes, Hash)]) -> Hash {
+    sort_functions(mut functions)
     let mut pins: List[Hash] = []
     for (_, _, address) in functions {
         list.push(mut pins, address)
@@ -827,12 +840,12 @@ pub fn system_grant(
     Ok(system_binding(target, mut functions))
 }
 
-fn system_leaves(
+fn foreign_leaves(
     plan: Prepared,
     groups: List[List[closed.Normalized]],
     mut addresses: Map[u32, Hash],
-) -> Result[List[SystemLeaf], String] {
-    let mut leaves: List[SystemLeaf] = []
+) -> Result[List[ForeignLeaf], String] {
+    let mut leaves: List[ForeignLeaf] = []
     if list.is_empty(plan.c.foreign) {
         return Ok(take leaves)
     }
@@ -858,41 +871,72 @@ fn system_leaves(
         let Some(take ids) = map.remove(mut by_unit, row.unit) else {
             continue
         }
-        let Some(code) = check.system_table(row) else {
-            return Error("release recipes require a System provider for reached foreign calls")
-        }
-        let (_, targets) = source.system_plan.decode(code)?
         let first = ids[0].0
         let definition = check.normal_definition(plan.m, first)?
         let Some((module, _)) = string.rsplit_once(definition, "/") else {
-            return Error("invalid System module")
+            return Error("invalid foreign module")
         }
         let ty = plan.c.signatures[int.widen(first)].params[0]
         let Some(take interface) = check.recipe_interface(plan.m, plan.c, ty) else {
-            return Error("invalid System interface")
+            return Error("invalid foreign interface")
         }
         let mut wire: Bytes = []
         text(mut wire, module)
         text(mut wire, row.prefix)
-        list.append(mut wire, code)
         let mut functions = take ids
-        for (id, _, _) in functions {
-            let name = check.token_text(plan.m, plan.m.functions[int.widen(id)].name)
-            let _ = source.system_plan.binding(targets, plan.target, name)?
+        let mut guest: Option[Bytes] = None
+        let binding = if row.contained {
+            let Some(raw) = map.get(plan.guests, int.widen(row.unit)) else {
+                return Error("missing pinned Wasm module")
+            }
+            if !list.is_empty(row.callbacks) {
+                return Error("contained release requires callback bindings")
+            }
+            let pin = sha256.hash(raw)
+            ir.push(mut wire, 1)
+            let at = list.len(wire)
+            put_hash(mut wire, pin)
+            if let Some(expected) = view row.code {
+                if list.slice(wire, at, at + 32) != expected {
+                    return Error("contained module does not match its pin")
+                }
+            } else {
+                return Error("missing Wasm pin")
+            }
+            bytebuf.append_uleb(mut wire, list.len(raw))
+            contained_table(mut wire, row)
+            sort_functions(mut functions)
+            guest = Some(clone(raw))
+            pin
+        } else {
+            let Some(code) = check.system_table(row) else {
+                return Error(
+                    "release recipes require a System or Wasm provider for reached foreign calls",
+                )
+            }
+            let (_, targets) = source.system_plan.decode(code)?
+            list.append(mut wire, code)
+            for (id, _, _) in functions {
+                let name = check.token_text(plan.m, plan.m.functions[int.widen(id)].name)
+                let _ = source.system_plan.binding(targets, plan.target, name)?
+            }
+            system_binding(plan.target, mut functions)
         }
-        let binding = system_binding(plan.target, mut functions)
         bytebuf.append_uleb(mut wire, list.len(functions))
         for (_, record, _) in functions {
             list.append(mut wire, record)
         }
-        list.push(mut leaves, SystemLeaf(wire: take wire, interface: take interface, binding))
+        list.push(
+            mut leaves,
+            ForeignLeaf(wire: take wire, interface: take interface, binding, guest: take guest),
+        )
     }
     if !map.is_empty(by_unit) {
         return Error("missing provider for foreign call")
     }
     list.sort_stable(
         mut leaves,
-        fn(a: SystemLeaf, b: SystemLeaf) -> Order {
+        fn(a: ForeignLeaf, b: ForeignLeaf) -> Order {
             list.compare_bytes(a.wire, b.wire)
         },
     )
@@ -922,7 +966,7 @@ pub fn emit_recipe_with_refs(
     name_sources(plan, mut groups)
     let Inputs(sources: take sources, toolchain: take tools) = inputs(plan, groups)?
     let mut addresses: Map[u32, Hash] = map.new()
-    let leaves = system_leaves(plan, groups, mut addresses)?
+    let leaves = foreign_leaves(plan, groups, mut addresses)?
     let mut spec = launch(plan, take policy)?
     let f = view plan.m.functions[int.widen(plan.entry)]
     let mut bound = 0u64

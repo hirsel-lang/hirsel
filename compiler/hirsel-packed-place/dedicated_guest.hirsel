@@ -1,0 +1,178 @@
+type GuestCall {
+    offset: u32,
+    signature: admission.publication.ReleaseCall,
+}
+
+pkg type Guests {
+    calls: Map[Hash, GuestCall],
+    addresses: Map[Hash, bool],
+    text: Bytes,
+    data: Bytes,
+    fixups: List[hirsel_mod.DataFixup],
+}
+
+fn guest_scalar(lane: u8) -> Result[contained.native.GuestScalar, String] {
+    match lane {
+        2 => Ok(contained.native.GuestI8),
+        3 => Ok(contained.native.GuestI16),
+        4 => Ok(contained.native.GuestI32),
+        5 | 9 => Ok(contained.native.GuestInt64),
+        6 => Ok(contained.native.GuestU8),
+        7 => Ok(contained.native.GuestU16),
+        8 => Ok(contained.native.GuestU32),
+        10 => Ok(contained.native.GuestF32),
+        11 => Ok(contained.native.GuestF64),
+        _ => Error("invalid guest lane"),
+    }
+}
+
+pkg fn compile_guests(c: Bundle, mut d: Debit) -> Result[Guests, String] {
+    let target = match c.recipe.launch.target {
+        "x86_64-unknown-linux-gnu" => contained.native.X86_64,
+        "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin" => contained.native.AArch64,
+        _ => return Error("unsupported contained target"),
+    }
+    let mut guests = Guests(
+        calls: map.new(),
+        addresses: map.new(),
+        text: [],
+        data: [0; 8],
+        fixups: [],
+    )
+    for leaf in c.recipe.foreign_modules {
+        let admission.publication.Wasm(module: obj, imports: table) = view leaf.code else {
+            return Error("expected a contained provider")
+        }
+        let held = d.decoded
+        let raw = admission.publication.member(c, 4, obj) ?=> |f| admit_serving.fault_text(f)
+        let calls = admission.publication.release_calls(leaf, mut d)
+            ?=> |f| admit_serving.fault_text(f)
+        if list.len(calls) != list.len(leaf.addresses) {
+            return Error("missing contained call addresses")
+        }
+        let mut headers: List[contained.native.GuestHeader] = []
+        for i in 0u64 .. list.len(calls) {
+            let spec = view calls[i]
+            let mut args: List[contained.native.GuestArg] = []
+            for lane in spec.args {
+                list.push(mut args, contained.native.Scalar(guest_scalar(lane)?))
+            }
+            let result = match spec.result {
+                Some(t) => contained.native.Value(guest_scalar(t)?),
+                None => contained.native.Nothing,
+            }
+            list.push(
+                mut headers,
+                contained.native.GuestHeader(
+                    symbol: clone(spec.symbol),
+                    site: clone(leaf.functions[i].0.definition),
+                    args: take args,
+                    result,
+                ),
+            )
+        }
+        let policy = admission.publication.GuestPolicy(
+            stateful: false,
+            binding: clone(table.binding),
+        )
+        let placed = contained.native.place(
+            target,
+            raw,
+            obj.hash,
+            leaf.module,
+            leaf.symbols,
+            headers,
+            [],
+            policy,
+            mut d,
+        )?
+        d.decoded = held
+        let image = view placed.image
+        let text: u64 = int.widen(aligned(mut guests.text, 16)?)
+        let data = hirsel_mod.slot_bytes() + int.widen::[u32, u64](aligned(mut guests.data, 8)?)
+        list.append(mut guests.text, image.text)
+        // The artifact's exclusive code end is itself an in-section relocation.
+        list.append(mut guests.text, [0u8; 4])
+        list.append(mut guests.data, image.data)
+        for addr in image.addresses {
+            let kind = if addr.text {
+                hirsel_mod.Abs64Text
+            } else {
+                hirsel_mod.Abs64Data
+            }
+            let base = if addr.text {
+                text
+            } else {
+                data
+            }
+            list.push(
+                mut guests.fixups,
+                hirsel_mod.DataFixup(site: narrow(data + addr.at)?, kind, addend: base + addr.to),
+            )
+        }
+        for i in 0u64 .. list.len(calls) {
+            let key = member(leaf.functions[i].0)
+            let offset = narrow(data + placed.calls[i])?
+            map.insert(mut guests.addresses, leaf.addresses[i], true)
+            map.insert(mut guests.calls, key, GuestCall(offset, signature: clone(calls[i])))
+        }
+    }
+    list.sort(
+        mut guests.fixups,
+        fn(a: hirsel_mod.DataFixup, b: hirsel_mod.DataFixup) -> Order {
+            order.compare(a.site, b.site)
+        },
+    )
+    Ok(take guests)
+}
+
+fn guest_wrappers(
+    a: Admitted,
+    body: u64,
+    guests: Guests,
+    target: Target,
+    mut seen: Map[Hash, bool],
+    mut pages: List[Page],
+    mut out: List[Reached],
+) -> Result[(), String] {
+    for f in 0u64 .. list.len(a.module.functions) {
+        let row = view a.module.functions[f]
+        if option.is_some(row.body) {
+            continue
+        }
+        let (name, key) = instance(a.module, f)?
+        let Some(call) = map.get(guests.calls, key) else {
+            continue
+        }
+        if map.contains(seen, key) {
+            continue
+        }
+        map.insert(mut seen, key, true)
+        let sig = view a.module.tables.signatures[int.widen(row.signature)]
+        let g = core_direct.guest_entry(a.module, a.placements, sig, call.signature)?
+        let mut code = packed_body(target, name, passed(name, take g)?, 0, false)?
+        // The dedicated shell owns this slot just beyond the packed import table.
+        for j in 0u64 .. list.len(code.refs) {
+            if let hcompiler.member.Slot(
+                slot,
+            ) = code.refs[j].target && int.widen(slot) == rows.COUNT {
+                code.refs[j].target = hcompiler.member.Pool(1)
+            }
+        }
+        list.push(
+            mut out,
+            Reached(
+                name: take name,
+                identity: key,
+                def: Def(body, function: f, flags: 0, inline: NoInline),
+                code: retain_code(mut pages, code, None)?,
+                data: [
+                    (0u32, GuestOffset(call.offset)),
+                    (1u32, GuestOffset(narrow(hirsel_mod.slot_bytes())?)),
+                ],
+                descriptor: [],
+            ),
+        )
+    }
+    Ok(())
+}

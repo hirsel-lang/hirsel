@@ -141,7 +141,7 @@ pkg const MAIN_ERROR_ROW: String = "hirsel_core_raise_unwrap"
 
 /// Where an entry finds one grant: in a slot of the launch's grant table, as a handle or as
 /// the holder kept there, or nowhere because the launch has no row for it.
-pub type EntryGrant = Handle(u64) | Holder(u64) | Absent
+pub type EntryGrant = Handle(u64) | Holder(u64) | Marker | Absent
 
 /// The result placement of a direct process entry, with optional Show program length
 /// for an error other than `Exit` (the entry's one constant).
@@ -198,22 +198,7 @@ pkg fn process_entry(
             Some((tag, p.cases[1][0], shown, report))
         },
     }
-    if !list.is_empty(grants) {
-        let base = load_word(mut b, mut out, config, 24)
-        for grant in grants {
-            list.push(
-                mut args,
-                match grant {
-                    Handle(slot) => load_word(mut b, mut out, base, count(slot * 8)),
-                    Holder(slot) => {
-                        let at = memory_at(mut b, base, count(slot * 8), 8)
-                        locate(mut b, mut out, at)
-                    },
-                    Absent => constant(mut b, mut out, 0),
-                },
-            )
-        }
-    }
+    let mut activated: Option[hcompiler.ir.ValueId] = None
     if let ServingFactory(..) = view entry {
         let role = constant(mut b, mut out, 4)
         let serving = fresh(mut out)
@@ -229,6 +214,32 @@ pkg fn process_entry(
             failed,
         )
         c = begin(b, start)
+        activated = Some(serving)
+    }
+    if !list.is_empty(grants) {
+        let base = load_word(mut b, mut out, config, 24)
+        for grant in grants {
+            list.push(
+                mut args,
+                match grant {
+                    Handle(slot) => load_word(mut b, mut out, base, count(slot * 8)),
+                    Holder(slot) => {
+                        let at = memory_at(mut b, base, count(slot * 8), 8)
+                        locate(mut b, mut out, at)
+                    },
+                    Marker => {
+                        let slot = temporary(mut b, 0, 8)?
+                        let addr = slot_ptr(mut b, mut out, slot)
+                        let zero = constant(mut b, mut out, 0)
+                        store_word(mut b, addr, 0, zero)
+                        addr
+                    },
+                    Absent => constant(mut b, mut out, 0),
+                },
+            )
+        }
+    }
+    if let Some(serving) = activated {
         list.push(mut args, serving)
     }
     invoke_entry(mut b, mut out, target, args, None, failed)?
@@ -598,4 +609,135 @@ fn unit_entry(
         store_word(mut b, entry, at + 32, len)
     }
     Ok(entry)
+}
+
+fn guest_tag(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    dest: hcompiler.ir.ValueId,
+    tag: admission.publication.Tag,
+    arm: u64,
+) {
+    let v = match tag.niche {
+        Some(n) => {
+            if n.dataful == arm {
+                return
+            }
+            int.wrapping_add(n.start, arm - n.first)
+        },
+        None => arm,
+    }
+    let bits = constant(mut b, mut out, v)
+    let at = memory_at(mut b, dest, count(tag.offset), int.narrow(tag.width))
+    list.push(mut b.insts, hcompiler.ir.Store(address: at, value: bits))
+}
+
+pkg fn guest_entry(
+    m: admission.publication.Module,
+    placements: Placements,
+    sig: admission.publication.SignatureRow,
+    call: admission.publication.ReleaseCall,
+) -> Result[hcompiler.ir.Body, String] {
+    let Some(t) = admission.publication.sig_dest(sig) else {
+        return Error("missing guest result")
+    }
+    let Some(result) = view placements[int.widen(t)] else {
+        return Error("unplaced guest result")
+    }
+    let Some(tag) = result.tag else {
+        return Error("untagged guest result")
+    }
+    let shape = view m.tables.shapes[int.widen(t)]
+    let Some(e) = layout_at(shape, shape.field_ranges[1].start + 1) else {
+        return Error("missing guest stop")
+    }
+    let Some(err) = view placements[int.widen(e)] else {
+        return Error("unplaced guest stop")
+    }
+    let Some(stop) = err.tag else {
+        return Error("untagged guest stop")
+    }
+    let mut b = hcompiler.ir.empty()
+    let n = list.len(call.args) + 2
+    let (keep, _, spill) = call_shape(n, 0)
+    let params = if spill > 0 {
+        keep + 1
+    } else {
+        keep
+    }
+    let mut out = raw_out(1, count(params))
+    let entry = entry_params(mut b, params)
+    let dest = hcompiler.ir.ValueId(id: 0)
+    let frame = temporary(mut b, 0, 16 * list.len(call.args) + 8)?
+    let args = slot_ptr(mut b, mut out, frame)
+    let zero = constant(mut b, mut out, 0)
+    for i in 2u64 .. n {
+        let v = if i < keep {
+            hcompiler.ir.ValueId(id: count(i))
+        } else {
+            load_word(mut b, mut out, hcompiler.ir.ValueId(id: count(keep)), count(8 * (i - keep)))
+        }
+        store_word(mut b, args, count(16 * (i - 2)), v)
+        store_word(mut b, args, count(16 * (i - 2) + 8), zero)
+    }
+    let reply = cleanup_pointer(mut b, mut out, args, 16 * list.len(call.args))
+    let desc = fresh(mut out)
+    symbol(mut b, hcompiler.ir.DataBase(0), desc)
+    let status = fresh(mut out)
+    import_call(
+        mut b,
+        count(rows.COUNT),
+        true,
+        false,
+        [desc, zero, zero, args, reply, zero],
+        [status],
+    )
+    let mask = constant(mut b, mut out, 255)
+    let code = wrapping(mut b, mut out, hcompiler.ir.BitAnd, status, mask)
+    let stopped = new_block(mut out)
+    let ok = split_on(
+        mut b,
+        mut out,
+        entry.id,
+        entry.params,
+        entry.start,
+        hcompiler.ir.Ne,
+        code,
+        stopped,
+    )
+    let success = begin(b, ok)
+    guest_tag(mut b, mut out, dest, tag, 0)
+    if let Some(lane) = call.result {
+        let (size, _) = lane_layout(lane)?
+        let word = load_word(mut b, mut out, reply, 0)
+        let at = memory_at(mut b, dest, count(result.cases[0][0]), int.narrow(size))
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: word))
+    }
+    complete(mut b, mut out, success, hcompiler.ir.Return(empty_range()))
+    let handler = begin(b, stopped)
+    let two = constant(mut b, mut out, 2)
+    let failed = new_block(mut out)
+    let bad = compare_words(mut b, mut out, hcompiler.ir.Ne, code, two)
+    let typed = branch_on(mut b, mut out, handler.id, handler.params, handler.start, bad, failed)
+    let failure = begin(b, failed)
+    complete(
+        mut b,
+        mut out,
+        failure,
+        hcompiler.ir.Raise(cause: hcompiler.ir.Recorded, cleanup: None),
+    )
+    let caught = begin(b, typed)
+    guest_tag(mut b, mut out, dest, tag, 1)
+    let word = load_word(mut b, mut out, reply, 0)
+    let offset = result.cases[1][0]
+    let at = memory_at(mut b, dest, count(offset + stop.offset), int.narrow(stop.width))
+    list.push(mut b.insts, hcompiler.ir.Store(address: at, value: word))
+    let upper = memory_at(mut b, reply, 4, 4)
+    let exit = fresh(mut out)
+    list.push(mut b.insts, hcompiler.ir.Read(result: exit, address: upper))
+    let payload = memory_at(mut b, dest, count(offset + err.cases[9][0]), 4)
+    list.push(mut b.insts, hcompiler.ir.Store(address: payload, value: exit))
+    complete(mut b, mut out, caught, hcompiler.ir.Return(empty_range()))
+    finish_blocks(mut b, out)?
+    Ok(take b)
 }
