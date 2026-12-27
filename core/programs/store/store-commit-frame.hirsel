@@ -100,7 +100,11 @@ fn commit_layout(draft: txn.Prepared, base: pages.PageTree) -> CommitLayout {
 
 // The Head must resolve priors against the deciding tree before publication.
 // Only owned bytes and scalar descriptors cross into the Log Unit.
-fn stage_data_rows(mut out: Bytes, draft: txn.Prepared, layout: CommitLayout) {
+fn stage_data_rows(
+    mut out: Bytes,
+    draft: txn.Prepared,
+    layout: CommitLayout,
+) -> Result[(), Capacity] {
     let deltas = txn.prepared_plan_deltas(draft)
     let n = pages.data_row_count(draft.ops)
     stage_section(mut out, 0, n)
@@ -117,10 +121,7 @@ fn stage_data_rows(mut out: Bytes, draft: txn.Prepared, layout: CommitLayout) {
             } else {
                 trim.dropped
             }
-            list.append(mut out, op.key)
-            list.push(mut out, 3u8)
-            list.put_word_le(mut out, trim.floor)
-            list.put_word_le(mut out, dropped)
+            format.encode_log_trim(mut out, op.key, trim.floor, dropped)
             continue
         }
         let prior = if let Some(TieredPrior(width)) = delta {
@@ -137,61 +138,25 @@ fn stage_data_rows(mut out: Bytes, draft: txn.Prepared, layout: CommitLayout) {
                 format.stored_prior(pages.get_page_row(base, op.key))
             }
         }
-        if let Some(SealedChunk(chunk)) = view op.value {
-            let width: u32 = int.narrow(list.len(op.key))
-            list.put_word_le(mut out, width)
-            list.push(mut out, 4u8)
-            list.put_word_le(mut out, prior)
-            list.append(mut out, op.key)
-            let place = chunk.place
-            list.put_word_le(mut out, place.stamp)
-            list.put_word_le(mut out, place.len)
-            list.put_word_le(mut out, place.checksum)
-            list.put_word_le(mut out, place.pack)
-            list.put_word_le(mut out, place.offset)
-            list.put_word_le(mut out, place.epoch)
-            list.put_word_le(mut out, place.pack_len)
-            list.put_word_le(mut out, place.digest)
-        } else {
-            stage_row(mut out, op.key, pages.data_row_value_bytes(draft.ops, slot), Some(prior))
-        }
+        format.encode_data_op_in(
+            mut out,
+            pages.data_rows_arena(draft.ops),
+            op.key,
+            op.value,
+            Some(prior),
+        )?
     }
+    Ok(())
 }
 
 fn stage_section(mut out: Bytes, kind: u8, count: u64) {
     let width: u32 = int.narrow(count)
-    list.put_word_le(mut out, width)
     list.push(mut out, kind)
-}
-
-fn stage_row(mut out: Bytes, key: Bytes, value: Option[View[Bytes]], prior: Option[u32]) {
-    let width: u32 = int.narrow(list.len(key))
     list.put_word_le(mut out, width)
-    list.push(
-        mut out,
-        if option.is_some(value) {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    if let Some(raw) = value {
-        let n: u32 = int.narrow(list.len(raw))
-        if let Some(p) = prior {
-            let pair: u64 = int.widen(p) | (int.widen(n) << 32)
-            list.put_word_le(mut out, pair)
-        } else {
-            list.put_word_le(mut out, n)
-        }
-    } else if let Some(p) = prior {
-        list.put_word_le(mut out, p)
-    }
-    list.append(mut out, key)
-    if let Some(raw) = value {
-        list.append(mut out, raw)
-    }
 }
 
+// Writes the final frame. The Log Unit fills the zero check once it knows the
+// segment and offset.
 fn stage_commit(
     mut out: Bytes,
     draft: txn.Prepared,
@@ -199,10 +164,11 @@ fn stage_commit(
     layout: CommitLayout,
 ) -> Result[(), Capacity] {
     let start = list.len(out)
-    list.put_word_le(mut out, (layout.size - 16) << 32)
+    list.put_word_le(mut out, 0x00010011u64 | ((layout.size - 16) << 32))
+    list.put_word_le(mut out, 0u64)
+    list.put_word_le(mut out, ci.id.branch)
     list.put_word_le(mut out, ci.id.version)
     list.put_word_le(mut out, ci.at)
-    list.put_word_le(mut out, ci.id.branch)
     let mut sections = 0u8
     if layout.data {
         sections += 1
@@ -217,39 +183,31 @@ fn stage_commit(
         sections += 1
     }
     list.push(mut out, sections)
-    list.put_word_le(mut out, 0u64)
     if layout.data {
-        stage_data_rows(mut out, draft, layout)
+        stage_data_rows(mut out, draft, layout)?
     }
     let rows = view draft.stream_ops
+    let arena = pages.data_rows_arena(rows)
     if layout.streams > 0 {
         stage_section(mut out, 1, layout.streams)
         let order = pages.data_order(rows)?
         for i in 0 .. pages.data_row_count(rows) {
-            let slot = pager.ordered_slot(order, i)
-            let row = pages.data_row(rows, slot)
+            let row = pager.ordered_row(rows, order, i)
             if !list.is_empty(row.key) {
-                stage_row(mut out, row.key, pages.data_row_value_bytes(rows, slot), None)
+                format.encode_data_op_in(mut out, arena, row.key, row.value, None)?
             }
         }
     }
     if let Some(slot) = layout.control {
         stage_section(mut out, 2, 1)
-        stage_row(mut out, b"", pages.data_row_value_bytes(rows, slot), None)
+        let row = pages.data_row(rows, slot)
+        format.encode_data_op_in(mut out, arena, row.key, row.value, None)?
     }
     if layout.keyed != 0 {
         let Some(keyed) = view draft.keyed else {
             fail("store: missing keyed edits")
         }
-        stage_section(mut out, 3, list.len(keyed.edits))
-        for edit in keyed.edits {
-            list.push(mut out, edit.tree)
-            let value: Option[View[Bytes]] = match view edit.value {
-                Some(raw) => Some(view raw),
-                None => None,
-            }
-            stage_row(mut out, edit.key, value, None)
-        }
+        format.encode_keyed_edits(mut out, keyed.edits)?
     }
     assert(list.len(out) == start + layout.size)
     Ok(())
@@ -511,9 +469,9 @@ fn encode_for_admission(
     }
 }
 
-// An oversized frame cannot enter the command inbox. Keep its immutable
-// input in the write grant and receive the encoded bytes in bounded pieces.
-// A compression miss returns no pieces and leaves the sealed raw frame intact.
+// An oversized frame cannot enter the command inbox. The Log Unit reads it from
+// the write grant and returns its check, after the compressed bytes in bounded
+// pieces when compression shrank it.
 fn render_large_commit(
     state: journal.DirJournalState,
     mut raw: Bytes,
@@ -548,8 +506,8 @@ fn render_large_commit(
                 if len < journal.COMMIT_PART {
                     if at != 0 {
                         list.truncate(mut raw, at)
-                        list.set_word_le(mut raw, 8, check)
                     }
+                    list.set_word_le(mut raw, 8, check)
                     return Ok(())
                 }
             },
@@ -559,9 +517,9 @@ fn render_large_commit(
     }
 }
 
-// Raw group slots are encoded at publication. Candidates need their exact
-// length for admission. Their reply borrows the worker's received-chunk grant
-// until it is appended to the group, without a second caller-sized allocation.
+// Compression candidates need their exact length for admission. Their reply
+// borrows the worker's received-chunk grant until it is appended to the group,
+// without a second caller-sized allocation.
 fn size_directory_commit(db: Db, mut ran: RanDraft) -> Result[(), Error] waits {
     let Some(Detached(payload)) = view ran.draft.frame else {
         return Ok(())
@@ -584,10 +542,7 @@ fn size_directory_commit(db: Db, mut ran: RanDraft) -> Result[(), Error] waits {
     }
     if size > limit {
         let mut out = take raw
-        render_large_commit(directory, mut out, false)?
-        if compress {
-            render_large_commit(directory, mut out, true)?
-        }
+        render_large_commit(directory, mut out, compress)?
         ran.draft.frame = Some(Detached(take out))
         return Ok(())
     }

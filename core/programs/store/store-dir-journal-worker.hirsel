@@ -401,117 +401,6 @@ fn append_oversized_part(
     Ok(())
 }
 
-// Every staged row is a descriptor, key and body. Emit the tag and width,
-// move the key in front of the prior/length pair and leave the body in place.
-// The same edits can stream a detached record through a bounded buffer.
-type CommitEdit {
-    prefix: Inline[u8, 37],
-    width: u64,
-    key: u64,
-    suffix: u64,
-    body: u64,
-}
-
-fn commit_header(raw: Bytes, start: u64) -> CommitEdit noalloc {
-    let len: u32 = list.word_le(raw, start + 4)
-    let version: u64 = list.word_le(raw, start + 8)
-    let at: u64 = list.word_le(raw, start + 16)
-    let branch: u32 = list.word_le(raw, start + 24)
-    let mut prefix: Inline[u8, 37] = [0u8; 37]
-    inline.set_word_le(mut prefix, 0, 0x00010011u32)
-    inline.set_word_le(mut prefix, 4, len)
-    inline.set_word_le(mut prefix, 16, branch)
-    inline.set_word_le(mut prefix, 20, version)
-    inline.set_word_le(mut prefix, 28, at)
-    prefix[36] = raw[start + 28]
-    CommitEdit(prefix, width: 37, key: 0, suffix: 0, body: 0)
-}
-
-type CommitCursor {
-    section: u8,
-    remaining: u32,
-}
-
-fn commit_edit(raw: Bytes, at: u64, mut cursor: CommitCursor) -> CommitEdit noalloc {
-    let mut head: Inline[u8, 37] = [0u8; 37]
-    if cursor.remaining == 0 {
-        cursor.section = raw[at + 4]
-        cursor.remaining = list.word_le(raw, at)
-        head[0] = cursor.section
-        inline.set_word_le(mut head, 1, cursor.remaining)
-        return CommitEdit(prefix: head, width: 5, key: 0, suffix: 0, body: 0)
-    }
-    cursor.remaining -= 1
-    let tree = if cursor.section == 3 {
-        1u64
-    } else {
-        0u64
-    }
-    if tree != 0 {
-        head[0] = raw[at]
-    }
-    let width: u32 = list.word_le(raw, at + tree)
-    let kind = raw[at + tree + 4]
-    if kind == 3 {
-        let floor: u64 = list.word_le(raw, at + 5)
-        let dropped: u64 = list.word_le(raw, at + 13)
-        head[0] = 3u8
-        inline.set_word_le(mut head, 1, width)
-        inline.set_word_be(mut head, 5, floor)
-        inline.set_word_be(mut head, 13, dropped)
-        return CommitEdit(prefix: head, width: 21, key: 0, suffix: 0, body: 0)
-    }
-    head[tree] = if kind == 0 {
-        2u8
-    } else {
-        kind
-    }
-    inline.set_word_le(mut head, tree + 1, width)
-    let mut suffix = if cursor.section == 0 {
-        4u64
-    } else {
-        0u64
-    }
-    let mut body = 0u64
-    if kind == 1 {
-        let len: u32 = list.word_le(raw, at + tree + 5 + suffix)
-        body = int.widen(len)
-        suffix += 4
-    } else if kind == 4 {
-        body = format.DIRECT_BLOB_BYTES
-    }
-    CommitEdit(prefix: head, width: tree + 5, key: int.widen(width), suffix, body)
-}
-
-pkg fn encode_group_commit(mut buf: Bytes, start: u64, end: u64) noalloc {
-    let kind: u16 = list.word_le(buf, start)
-    if kind != 0u16 {
-        return
-    }
-    let header = commit_header(buf, start)
-    list.copy_from_slice(mut buf, start, inline.as_list(header.prefix))
-    let mut cursor = CommitCursor(section: 0, remaining: 0)
-    let mut at = start + 37
-    while at < end limit end {
-        let edit = commit_edit(buf, at, mut cursor)
-        list.copy_from_slice(mut buf, at, list.slice(inline.as_list(edit.prefix), 0, edit.width))
-        at += edit.width
-        if edit.suffix != 0 {
-            if edit.suffix == 8 {
-                let both: u64 = list.word_le(buf, at)
-                list.copy_within(mut buf, at + 8, at, edit.key)
-                list.set_word_le(mut buf, at + edit.key, both)
-            } else {
-                let one: u32 = list.word_le(buf, at)
-                list.copy_within(mut buf, at + 4, at, edit.key)
-                list.set_word_le(mut buf, at + edit.key, one)
-            }
-        }
-        at += edit.key + edit.suffix + edit.body
-    }
-    assert(at == end && cursor.remaining == 0)
-}
-
 pkg const COMMIT_PART: u64 = 8192
 
 fn emit_commit_part(
@@ -535,48 +424,6 @@ fn emit_commit_part(
         }
     }
     true
-}
-
-fn encode_large_commit(
-    raw: Bytes,
-    ctx: format.DiskContext,
-    offset: u64,
-    reply: core.Client[(u64, Bytes)],
-) -> Result[(), store.Error] waits {
-    let header = commit_header(raw, 0)
-    let mut check = types
-        .capacity(format.disk_check_start(ctx, offset, inline.as_list(header.prefix)))?
-    let mut part: Bytes = list.with_capacity(COMMIT_PART)
-    list.append(mut part, inline.as_list(header.prefix))
-    std.check.add(mut check, part, 16, 37)
-    let mut cursor = CommitCursor(section: 0, remaining: 0)
-    let mut at = 37u64
-    let end = list.len(raw)
-    while at < end limit end {
-        let edit = commit_edit(raw, at, mut cursor)
-        let key = at + edit.width + edit.suffix
-        let body = key + edit.key
-        if !emit_commit_part(
-            mut part,
-            mut check,
-            reply,
-            list.slice(inline.as_list(edit.prefix), 0, edit.width),
-        )
-            || !emit_commit_part(mut part, mut check, reply, list.slice(raw, key, body))
-            || !emit_commit_part(mut part, mut check, reply, list.slice(raw, at + edit.width, key))
-            || !emit_commit_part(
-                mut part,
-                mut check,
-                reply,
-                list.slice(raw, body, body + edit.body),
-            ) {
-            return Ok(())
-        }
-        at = body + edit.body
-    }
-    assert(at == end && cursor.remaining == 0)
-    let _ = conn.send(reply, (std.check.finish(check), take part))
-    Ok(())
 }
 
 fn compress_commit(mut zstd: manifest.JournalZstdEncoder, raw: Bytes) -> bool {
@@ -648,7 +495,6 @@ fn seal_group_frames(
     while pos < size limit size {
         let payload_len: u32 = list.word_le(active, pos + 4)
         let frame_len = 16u64 + int.widen(payload_len)
-        encode_group_commit(mut active, pos, pos + frame_len)
         format.seal_frame_with_binding(
             mut active,
             pos,
@@ -1104,8 +950,6 @@ fn log_unit_run(
         match take next_message {
             Some(EncodeCommit(take rows, take reply)) => {
                 let mut raw = take rows
-                let size = list.len(raw)
-                encode_group_commit(mut raw, 0, size)
                 if compress_commit(mut zstd, raw) {
                     list.set_word_le(mut raw, 0, compressed_header(list.len(zstd.out)))
                     list.truncate(mut raw, 16)
@@ -1116,9 +960,7 @@ fn log_unit_run(
             },
             Some(EncodeLarge(take raw, offset, compress, take reply)) => {
                 let ctx = format.DiskContext(store: id, role: 2, seq)
-                if !compress {
-                    encode_large_commit(raw, ctx, offset, reply)?
-                } else if compress_commit(mut zstd, raw) {
+                if compress && compress_commit(mut zstd, raw) {
                     let mut part: Bytes = list.with_capacity(COMMIT_PART)
                     list.put_word_le(mut part, compressed_header(list.len(zstd.out)))
                     list.put_word_le(mut part, 0u64)
@@ -1127,7 +969,9 @@ fn log_unit_run(
                         let _ = conn.send(reply, (std.check.finish(check), take part))
                     }
                 } else {
-                    let _ = conn.send(reply, (0u64, list.new()))
+                    let mut check = types.capacity(format.disk_check_start(ctx, offset, raw))?
+                    std.check.add(mut check, raw, 16, list.len(raw))
+                    let _ = conn.send(reply, (std.check.finish(check), list.new()))
                 }
                 continue
             },
