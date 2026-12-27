@@ -1,0 +1,170 @@
+fn sv_lower(text: String) -> (source.syntax.Module, check.Checked, List[ir.Body]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("sv unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail("sv refused: \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("sv lowering: \(why)"),
+    }
+    (take m, take c, take bodies)
+}
+
+fn sv_fn_index(m: source.syntax.Module, name: String) -> u64 {
+    for i in 0u64 .. list.len(m.functions) {
+        if check.spelled(m, m.functions[i].name, name) {
+            return i
+        }
+    }
+    fail("sv missing \(name)")
+}
+
+fn sv_simplify(b: ir.Body) -> ir.Body {
+    let original = clone(b)
+    match lower.simplify(b) {
+        Ok(lower.Simplified(body: Some(take done), ..)) => take done,
+        Ok(lower.Simplified(body: None, ..)) => take original,
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+}
+
+fn sv_stores(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Store(..) = inst {
+            n += 1
+        }
+    }
+    n
+}
+
+fn sv_wide_slots(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for words in b.slot_words {
+        if words > 1 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn sv_drops(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Drop(..) = inst {
+            n += 1
+        }
+    }
+    n
+}
+
+fn sv_calls(b: ir.Body, name: String) -> u64 {
+    let mut n = 0u64
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && ir.spelled(b, r, name) {
+            n += 1
+        }
+    }
+    n
+}
+
+@test
+fn private_slice_headers_promote_each_whole_word_and_keep_output() {
+    let source =
+        #|fn main() -> u64 {
+        #|    let xs: Bytes = [3, 5, 7, 11, 13, 17]
+        #|    let row = list.slice(xs, 1, 5)
+        #|    let mut total = 0u64
+        #|    for x in row { total += int.widen(x) }
+        #|    total
+        #|}
+        #|
+    let (m, _, raw) = sv_lower(source)
+    let main = sv_fn_index(m, "main")
+    let done = sv_simplify(raw[main])
+    assert(true)
+    assert(sv_wide_slots(done) == 0, graph.print(done))
+    assert(sv_stores(done) < sv_stores(raw[main]), graph.print(done))
+    assert(rn_run(source).result == Some([36u64]))
+}
+
+@test
+fn partial_address_escape_keeps_the_aggregate_header() {
+    let source =
+        #|fn keep(mut row: List[u8]) { list.push(mut row, 19) }
+        #|fn main() -> u64 {
+        #|    let mut xs: List[u8] = [3, 5, 7, 11]
+        #|    let mut row = clone(list.slice(xs, 1, 3))
+        #|    keep(mut row)
+        #|    int.widen(row[0]) + int.widen(row[1])
+        #|}
+        #|
+    let (m, _, raw) = sv_lower(source)
+    let main = sv_fn_index(m, "main")
+    let done = sv_simplify(raw[main])
+    assert(sv_calls(done, "list_reserve") > 0, graph.print(done))
+    assert(rn_run(source).result == Some([12u64]))
+}
+
+@test
+fn conditional_mutation_keeps_the_header_words_distinct() {
+    let source =
+        #|fn choose(flag: bool) -> u64 {
+        #|    let mut row: List[u8] = [3, 5, 7, 11]
+        #|    if flag { row[1] = 23 }
+        #|    int.widen(row[0]) + int.widen(row[1])
+        #|}
+        #|fn main() -> u64 { choose(false) }
+        #|
+    let (m, _, raw) = sv_lower(source)
+    let main = sv_fn_index(m, "main")
+    let done = sv_simplify(raw[main])
+    assert(sv_stores(done) >= sv_stores(raw[main]), graph.print(done))
+    assert(rn_run(source).result == Some([8u64]))
+}
+
+@test
+fn drop_and_alias_paths_are_not_split() {
+    let source =
+        #|scoped type Holder { row: View[List[u8]] }
+        #|fn main() -> u64 {
+        #|    let mut xs: List[u8] = [3, 5, 7, 11]
+        #|    let total = {
+        #|        let h = Holder(row: list.slice(xs, 1, 3))
+        #|        int.widen::[u8, u64](h.row[0])
+        #|            + int.widen::[u8, u64](h.row[1])
+        #|    }
+        #|    total
+        #|}
+        #|
+    let (m, _, raw) = sv_lower(source)
+    let main = sv_fn_index(m, "main")
+    let done = sv_simplify(raw[main])
+    assert(sv_drops(done) == sv_drops(raw[main]), graph.print(done))
+    assert(rn_run(source).result == Some([12u64]))
+}
+
+@test
+fn scalar_trace_filter_does_not_report_register_calls_as_wide_results() {
+    let source =
+        #|fn main() -> u64 {
+        #|    let a = int.wrapping_add(4u64, 5u64)
+        #|    let b = int.wrapping_mul(a, 3u64)
+        #|    b
+        #|}
+        #|
+    let (m, _, raw) = sv_lower(source)
+    let main = sv_fn_index(m, "main")
+    for inst in raw[main].insts {
+        if let ir.Call(call: c) = inst {
+            assert(raw[main].calls[int.widen(c.id)].results.len == 0, graph.print(raw[main]))
+        }
+    }
+    assert(rn_run(source).result == Some([27u64]))
+}
