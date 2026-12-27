@@ -656,24 +656,18 @@ fn header_check(mut d: Decoder) -> u16 noalloc {
 
 fn length_check(mut d: Decoder) -> u16 noalloc {
     let tag = d.header[1] & 127
-    let mut length: u64 = int.widen(tag)
-    if tag >= 126 {
-        length = 0
-        if tag == 127 && d.header[2] & 128 != 0 {
-            return 1002
-        }
-        for i in 2 .. d.length_end {
-            let b: u64 = int.widen(d.header[i])
-            length = (length << 8) | b
-        }
-        if tag == 126 && length < 126 || tag == 127 && length < 65536 {
-            return 1002
-        }
+    let length: u64 = if tag < 126 {
+        int.widen(tag)
+    } else if tag == 126 {
+        let short: u16 = inline.word_be(d.header, 2)
+        int.widen(short)
+    } else {
+        inline.word_be(d.header, 2)
     }
-    if length > d.max {
-        return 1009
+    if tag == 126 && length < 126 || tag == 127 && length < 65536 || length >> 63 != 0 {
+        return 1002
     }
-    if d.opcode < 8 && length > d.max - list.len(d.message) {
+    if length > d.max || d.opcode < 8 && length > d.max - list.len(d.message) {
         return 1009
     }
     d.length = length
@@ -714,28 +708,40 @@ fn room(mut d: Decoder, arriving: u64, max: u64) {
     }
 }
 
-fn append_masked(mut out: Bytes, input: Bytes, mask: Inline[u8, 4], phase: u64) {
-    let mut word: u64 = 0
-    for i in 0 .. 4u64 {
-        let x: u64 = int.widen(mask[(phase + i) % 4])
-        word |= x << (i * 8)
-    }
-    word |= word << 32
+fn append_masked(mut out: Bytes, input: Bytes, mask: u32) {
     let n = list.len(input)
     let mut i: u64 = 0
-    let words: Simd[u64, 4] = simd.splat(word)
+    let words: Simd[u32, 8] = simd.splat(mask)
     let key: Simd[u8, 32] = simd.cast(words)
-    while n - i >= 32 {
+    while n - i >= 64 {
+        let a: Simd[u8, 32] = list.lanes(input, i)
+        let b: Simd[u8, 32] = list.lanes(input, i + 32)
+        list.put_lanes(mut out, a ^ key, 32)
+        list.put_lanes(mut out, b ^ key, 32)
+        i += 64
+    }
+    if n - i >= 32 {
         let block: Simd[u8, 32] = list.lanes(input, i)
         list.put_lanes(mut out, block ^ key, 32)
         i += 32
     }
-    while n - i >= 8 {
+    if n - i >= 16 {
+        let half: Simd[u32, 4] = simd.splat(mask)
+        let key16: Simd[u8, 16] = simd.cast(half)
+        let block: Simd[u8, 16] = list.lanes(input, i)
+        list.put_lanes(mut out, block ^ key16, 16)
+        i += 16
+    }
+    let low: u64 = int.widen(mask)
+    let mut word = low | (low << 32)
+    if n - i >= 8 {
         list.put_word_le(mut out, list.word_le(input, i) ^ word)
         i += 8
     }
     while i < n {
-        let _ = list.push(mut out, input[i] ^ mask[(phase + i) % 4])
+        let byte: u8 = int.truncate(word)
+        list.push(mut out, input[i] ^ byte)
+        word >>= 8
         i += 1
     }
 }
@@ -819,9 +825,9 @@ fn decode_next(
                 if cursor == list.len(b) {
                     return Need
                 }
-                d.header[d.have] = b[cursor]
-                d.have += 1
-                cursor += 1
+                let used = read_head_part(mut d, b, cursor)
+                d.have += used
+                cursor += used
                 if d.have == 2 {
                     let code = header_check(mut d)
                     if code != 0 {
@@ -839,11 +845,7 @@ fn decode_next(
         }
         let available = list.len(b) - cursor
         let remaining = d.length - d.received
-        let count = if available < remaining {
-            available
-        } else {
-            remaining
-        }
+        let count = order.min(available, remaining)
         if d.opcode >= 8 {
             for i in 0 .. count {
                 let mask: u8 = if d.masked {
@@ -887,11 +889,9 @@ fn decode_next(
             room(mut d, count, max)
             let input = list.slice(b, cursor, cursor + count)
             if d.masked {
-                let mut mask: Inline[u8, 4] = [0; 4]
-                for i in 0 .. 4u64 {
-                    mask[i] = d.header[d.length_end + i]
-                }
-                append_masked(mut d.message, input, mask, d.received % 4)
+                let mask: u32 = inline.word_le(d.header, d.length_end)
+                let shift: u32 = int.truncate((d.received % 4) * 8)
+                append_masked(mut d.message, input, int.rotate_right(mask, shift))
             } else {
                 list.append(mut d.message, input)
             }
@@ -1044,10 +1044,9 @@ fn encode_frame(
     }
     if let Some(key) = mask {
         write_head(mut out, n, fin, opcode, true)
-        for i in 0 .. 4u64 {
-            let _ = list.push(mut out, key[i])
-        }
-        append_masked(mut out, payload, key, 0)
+        let word: u32 = inline.word_le(key, 0)
+        list.put_word_le(mut out, word)
+        append_masked(mut out, payload, word)
     } else {
         write_head(mut out, n, fin, opcode, false)
         list.append(mut out, payload)
@@ -1068,51 +1067,52 @@ fn encode_frame(
     Ok(())
 }
 
+// Read one field at most so a bad length leaves the mask unread.
+fn read_head_part(mut d: Decoder, b: Bytes, at: u64) -> u64 noalloc {
+    let available = list.len(b) - at
+    if (d.have == 0 || d.have == 2 && d.length_end == 4) && available >= 2 {
+        let pair: u16 = list.word_le(b, at)
+        inline.set_word_le(mut d.header, d.have, pair)
+        return 2
+    }
+    if d.have == d.length_end && available >= 4 {
+        let mask: u32 = list.word_le(b, at)
+        inline.set_word_le(mut d.header, d.have, mask)
+        return 4
+    }
+    if d.have == 2 && d.length_end == 10 && available >= 8 {
+        let long: u64 = list.word_le(b, at)
+        inline.set_word_le(mut d.header, 2, long)
+        return 8
+    }
+    d.header[d.have] = b[at]
+    1
+}
+
 fn write_head(mut out: Bytes, n: u64, fin: bool, opcode: u8, masked: bool) {
-    let wide: u64 = if n < 126 {
-        0
+    let first: u16 = int.widen(opcode)
+    let mut head = first << 8
+    if fin {
+        head |= 0x8000
+    }
+    let mut base = 2u64
+    if masked {
+        head |= 0x80
+        base = 6
+    }
+    if n < 126 {
+        list.reserve(mut out, n + base)
+        let short: u16 = int.truncate(n)
+        list.put_word_be(mut out, head | short)
     } else if n <= 65535 {
-        2
+        list.reserve(mut out, n + base + 2)
+        let prefix: u32 = int.widen(head | 126)
+        let length: u32 = int.truncate(n)
+        list.put_word_be(mut out, (prefix << 16) | length)
     } else {
-        8
-    }
-    let head: u64 = 2
-        + wide
-        + if masked {
-            4
-        } else {
-            0
-        }
-    let needed = n + head
-    list.reserve(mut out, needed)
-    let _ = list.push(
-        mut out,
-        opcode
-            | if fin {
-                128
-            } else {
-                0
-            },
-    )
-    let tag: u8 = if wide == 0 {
-        int.narrow(n)
-    } else if wide == 2 {
-        126
-    } else {
-        127
-    }
-    let _ = list.push(
-        mut out,
-        tag
-            | if masked {
-                128
-            } else {
-                0
-            },
-    )
-    for i in 0 .. wide {
-        let x: u8 = int.truncate(n >> ((wide - i - 1) * 8))
-        let _ = list.push(mut out, x)
+        list.reserve(mut out, n + base + 8)
+        list.put_word_be(mut out, head | 127)
+        list.put_word_be(mut out, n)
     }
 }
 
