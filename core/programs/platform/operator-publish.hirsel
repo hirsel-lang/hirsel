@@ -2,8 +2,8 @@ const UPLOAD_CHUNK: u64 = 262144
 
 const TURN_RETRY_NS: u64 = 250000000
 
-// How long a host gets to say what it does with a request.
-const PHASE_MS: u64 = 10000
+// How long the host gets to answer the post-wait status probe.
+const PROBE_MS: u64 = 250
 
 /// How long a publication waits for its host. The host ends its own work on a request, and gives
 /// each root its own time, so a client that ends before it only loses the answer.
@@ -292,21 +292,32 @@ fn send_needed(
             list.push(mut header, tag)
             list.append(mut header, hash)
             list.put_word_le(mut header, list.len(body))
-            upload(mut link, mut up, header, until) ?=> |e| lost(root, e)
+            upload(mut link, mut up, header, until) ?=> |e| lost(root, e, until)
         }
-        upload(mut link, mut up, body, until) ?=> |e| lost(root, e)
+        upload(mut link, mut up, body, until) ?=> |e| lost(root, e, until)
     }
     if framed {
-        upload(mut link, mut up, b"\x00", until) ?=> |e| lost(root, e)
+        upload(mut link, mut up, b"\x00", until) ?=> |e| lost(root, e, until)
     }
-    flush_upload(mut link, mut up, until) ?=> |e| lost(root, e)
-    let end = bounded_ask(EndAsk(clone(root.id), need.attempt)) ?=> |e| lost(root, e)
-    send_ask(mut link, end, until) ?=> |e| lost(root, e)
+    flush_upload(mut link, mut up, until) ?=> |e| lost(root, e, until)
+    let end = bounded_ask(EndAsk(clone(root.id), need.attempt)) ?=> |e| lost(root, e, until)
+    send_ask(mut link, end, until) ?=> |e| lost(root, e, until)
     Ok(())
 }
 
-fn lost(root: RootAsk, why: ExchangeFailure) -> PublishError {
-    Client(UnknownOutcome(clone(root.id), why))
+fn wait_failure(take why: ExchangeFailure, until: Until) -> ExchangeFailure {
+    if let Unavailable = view why {
+        if let At(clock, deadline) = until {
+            if host.mono_ns(clock) >= deadline {
+                return WaitEnded
+            }
+        }
+    }
+    take why
+}
+
+fn lost(root: RootAsk, take why: ExchangeFailure, until: Until) -> PublishError {
+    Client(UnknownOutcome(clone(root.id), wait_failure(take why, until)))
 }
 
 fn settled(take phase: Phase, placing: bool) -> Option[MemberOutcome] {
@@ -353,10 +364,11 @@ fn follow(
     until: Until,
 ) -> Result[MemberOutcome, PublishError] waits {
     let begin: Ask = PinnedAsk(client.catalog.hi, client.catalog.lo, clone(root.frame))
-    send_ask(mut link, bounded_ask(begin) ?=> |e| Client(Exchange(e)), until) ?=> |e| lost(root, e)
+    send_ask(mut link, bounded_ask(begin) ?=> |e| Client(Exchange(wait_failure(e, until))), until)
+        ?=> |e| lost(root, e, until)
     let mut need: Option[Needed] = None
     loop {
-        let answer = receive(mut link, client.reply_bytes, until) ?=> |e| lost(root, e)
+        let answer = receive(mut link, client.reply_bytes, until) ?=> |e| lost(root, e, until)
         match take answer {
             StateAnswer(d, _, _, _, take phase) if d == root.id => {
                 if let Some(take outcome) = settled(take phase, placing) {
@@ -389,7 +401,7 @@ fn follow(
                     Some(AttestedInput(named))
                         | Some(
                             PublicationInput(named),
-                        ) if named != shown => return Error(lost(root, Malformed)),
+                        ) if named != shown => return Error(lost(root, Malformed, until)),
                     None
                         | Some(
                             operator.AttestedInput(..)
@@ -406,8 +418,8 @@ fn follow(
                     attempt,
                     clone(bytebuf.view_inline(digest, 0, 32)),
                 )
-                send_ask(mut link, bounded_ask(confirm) ?=> |e| lost(root, e), until)
-                    ?=> |e| lost(root, e)
+                send_ask(mut link, bounded_ask(confirm) ?=> |e| lost(root, e, until), until)
+                    ?=> |e| lost(root, e, until)
             },
             PlanAnswer(..) => return Error(PlanChanged),
             AlreadyAtAnswer(
@@ -530,7 +542,7 @@ fn follow(
                 | operator.AppGuestHandoffAnswer(..)
                 | operator.AppGuestReaderAnswer(..)
                 | operator.AppGuestFrameAnswer(..)
-                | operator.AppGuestUnsubscribedAnswer => return Error(lost(root, Malformed)),
+                | operator.AppGuestUnsubscribedAnswer => return Error(lost(root, Malformed, until)),
         }
     }
 }
@@ -621,13 +633,40 @@ fn publish_root(
                 }
             }
         }
-        if let WhileWorking(..) = patience && ran_out(outcome, until) {
+        if ran_out(outcome, until) {
             if let Some(step) = root_step(client, root, patience) {
-                // A step the host does not end by itself is waited out once.
-                if step == Timed || told != Some(step) {
-                    told = Some(step)
-                    until = wait_end(patience)
-                    continue
+                match patience {
+                    Once(_) => match step {
+                        Ended => {
+                            until = match patience {
+                                Once(
+                                    At(clock, _),
+                                ) => At(
+                                    clock,
+                                    std.clock.deadline_after_ms(host.mono_ns(clock), PROBE_MS),
+                                ),
+                                Once(Never) => Never,
+                                WhileWorking(..) => wait_end(patience),
+                            }
+                            continue
+                        },
+                        Unbegun => (),
+                        Timed | Starting | Undecided | StoreWait | Retiring => {
+                            return Error(Client(UnknownOutcome(clone(root.id), WaitEnded)))
+                        }
+                    },
+                    WhileWorking(..) => {
+                        // A step the host does not end by itself is waited out once.
+                        if step == Unbegun {
+                            ()
+                        } else if step == Timed || told != Some(step) {
+                            told = Some(step)
+                            until = wait_end(patience)
+                            continue
+                        } else {
+                            return Error(Client(UnknownOutcome(clone(root.id), WaitEnded)))
+                        }
+                    },
                 }
             }
         }
@@ -642,7 +681,7 @@ fn join_root(
     approve: scoped fn(Shown) -> bool waits,
     until: Until,
 ) -> Result[MemberOutcome, PublishError] waits {
-    let mut link = connect(client.route, until) ?=> |e| Client(Exchange(e))
+    let mut link = connect(client.route, until) ?=> |e| Client(Exchange(wait_failure(e, until)))
     let outcome = follow(mut link, client, root, false, object, approve, until)
     hang_up(take link)
     take outcome
@@ -664,7 +703,11 @@ fn ran_out(outcome: Result[MemberOutcome, PublishError], until: Until) -> bool {
         return false
     }
     if let Error(
-        Client(UnknownOutcome(_, Unavailable) | Exchange(Unavailable) | Refusal(BusyClass, _)),
+        Client(
+            UnknownOutcome(_, Unavailable | WaitEnded)
+                | Exchange(Unavailable | WaitEnded)
+                | Refusal(BusyClass, _),
+        ),
     ) = view outcome {
         // A busy root returns when no retry fits.
         return int.saturating_add(host.mono_ns(clock), TURN_RETRY_NS) >= deadline
@@ -686,10 +729,11 @@ type OpenStep: key =
 
 // None when the host does not answer.
 fn root_step(client: OperatorClient, root: RootAsk, patience: Patience) -> Option[OpenStep] waits {
-    let WhileWorking(clock, _) = patience else {
-        return None
+    let clock = match patience {
+        Once(At(clock, _)) | WhileWorking(clock, _) => clock,
+        Once(Never) => return None,
     }
-    let until: Until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), PHASE_MS))
+    let until: Until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), PROBE_MS))
     let status = match operation_status(client, root.id, until) {
         Ok(take status) => take status,
         Error(NotRecorded) => return Some(Unbegun),
