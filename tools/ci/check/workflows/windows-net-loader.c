@@ -31,7 +31,7 @@
 
 static _Atomic unsigned checks;
 static unsigned queries, releases, created, closed, sends, waits, cleanups;
-static int last_error, loopback, task_guest, exec_guest, smoke, pipe_child;
+static int last_error, loopback, narrow_guest, task_guest, exec_guest, smoke, pipe_child;
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
@@ -934,12 +934,19 @@ static WIN void task_finish(unsigned status) {
                checks, switches, deleted, fibers, live_blocks);
         exit(0);
     }
+    if (narrow_guest) {
+        CHECK(!status && fibers && deleted == fibers && !live_blocks);
+        CHECK(created && closed == created && cleanups == 1 && queries == 1 && releases == queries);
+        printf("Win64 narrowed Net: %u checks, %u/%u sockets closed, %u/%u fibers deleted, %u live blocks\n",
+               checks, closed, created, deleted, fibers, live_blocks);
+        exit(0);
+    }
     if (loopback) {
         CHECK(fibers == 67 && deleted == fibers && cleanups == 1);
         CHECK(created == 70 && closed == created && received == 2 && sent == 2);
         CHECK(peak_read >= 65 && mixed >= 2 && clock_bound && socket_bound && timeouts == 3);
         CHECK(udp_reads == 2 && udp_sends == 2 && capped && probes && accepts == 131);
-        CHECK(!sleeps && ticks == 6000001 && live_blocks + 2 == startup_blocks + 1);
+        CHECK(!sleeps && ticks == 6000001 && !live_blocks);
         printf("Win64 Tasks+Net: %u checks, %u switches, %u selects (%u mixed, %u peak reads), "
                "%u/%u sockets closed, %u/%u fibers deleted\n",
                checks, switches, waits, mixed, peak_read, closed, created, deleted, fibers);
@@ -1369,6 +1376,9 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tasks-net")) {
         task_guest = loopback = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--net-narrow")) {
+        task_guest = loopback = narrow_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tasks")) {
         task_guest = 1;

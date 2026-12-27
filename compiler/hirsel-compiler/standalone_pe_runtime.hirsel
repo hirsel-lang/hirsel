@@ -218,7 +218,10 @@ const DATA_PROCESSES: u64 = DATA_PROCESS_LOCK + 8
 
 const DATA_PROCESS_ID: u64 = DATA_PROCESSES + 8
 
-const DATA_STATICS_START: u64 = DATA_PROCESS_ID + 8
+// The layers of every narrowed Net, which last as long as the program.
+const DATA_NET_LAYERS: u64 = DATA_PROCESS_ID + 8
+
+const DATA_STATICS_START: u64 = DATA_NET_LAYERS + 8
 
 // Reserve virtual memory in `.data` for both `STATIC_ROOM` (0x2ff000) and the
 // `NamedRoom`/`RelativeRoom` 4 KiB native state pages (`0x2ff000..0x301000`),
@@ -891,6 +894,12 @@ fn emit_shr_cl(mut code: Bytes, dst: u8) {
     ir.push(mut code, win64_rex(true, 0, 0, dst))
     ir.push(mut code, 0xd3u8)
     ir.push(mut code, win64_modrm(3, 5, dst))
+}
+
+fn emit_shl_cl(mut code: Bytes, dst: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0xd3u8)
+    ir.push(mut code, win64_modrm(3, 4, dst))
 }
 
 fn emit_and_imm32(mut code: Bytes, dst: u8, imm: u32) {
@@ -6087,7 +6096,68 @@ fn emit_win32_wsa_map_code() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "win32_wsa_map_code")
 }
 
-// Args: RCX = an IPv4 address. Returns RAX = 1 when it is globally routable.
+// A live Net is the address of [rows, count] and a provided one a cell's handle.
+// Narrowing makes a layer, [rows, count, parent, root, next layer] with its rows
+// behind it, and tags its address with NARROWED. An operation needs a rule in
+// every layer down to the root. A 32-byte row starts [kind, ...] and is
+//   0, 1, 6, 7  family, prefix bits, public only, u16 low, u16 high, hi, lo
+//   2, 3        pattern kind, 0, 0, u16 low, u16 high, key offset, key length
+//   10          what it admits, 0, 0, u32 0, u32 receive, u32 send, u32 busy
+const NARROWED: u64 = 2
+
+const LAYER_PARENT: i64 = 16
+
+const LAYER_ROOT: i64 = 24
+
+const LAYER_NEXT: i64 = 32
+
+const LAYER_BYTES: u64 = 40
+
+const GRANT_TLS: u64 = 2
+
+const GRANT_RESOLVE: u64 = 3
+
+const GRANT_CEILING: u64 = 10
+
+// What a socket ceiling must admit beside its three sizes.
+const NEEDS_TUNING: u64 = 1
+
+const NEEDS_SOFTWARE_STAMPS: u64 = 2
+
+const NEEDS_HARDWARE_STAMPS: u64 = 4
+
+const NEEDS_DEFAULT_DSCP: u64 = 8
+
+// `net` = the address of its layer, or go to `root` when it has none. Uses RAX.
+fn net_layer(mut a: NetCode, net: u8, root: u64) {
+    net_mov(mut a, machine.RAX, net)
+    emit_shr_imm8(mut a.code, machine.RAX, 48)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](NARROWED), CC_NE, root)
+    emit_shl_imm8(mut a.code, net, 16)
+    emit_shr_imm8(mut a.code, net, 16)
+}
+
+// `net` = the Net under every layer of it. Uses RAX.
+fn net_root(mut a: NetCode, net: u8) {
+    let root = net_label(mut a)
+    net_layer(mut a, net, root)
+    net_load(mut a, net, net, LAYER_ROOT)
+    net_place(mut a, root)
+}
+
+// Go to `refused` unless every ceiling of `net` admits `needs`.
+fn net_needs(mut a: NetCode, net: u8, needs: u64, refused: u64) {
+    net_mov(mut a, machine.RCX, net)
+    net_imm(mut a, machine.RDX, needs)
+    net_imm(mut a, machine.R8, 0)
+    net_imm(mut a, machine.R9, 0)
+    net_arg(mut a, 4, machine.R8)
+    net_call(mut a, FN_NET_CEILING)
+    net_branch_zero(mut a, machine.RAX, CC_E, refused)
+}
+
+// Args: RCX = an IPv4 address, RDX = its prefix length. Returns RAX = 1 unless
+// the prefix lies inside a block that is not globally routable.
 fn emit_win32_net_public_v4() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([], 0, 0)?
     let private = net_label(mut a)
@@ -6110,9 +6180,12 @@ fn emit_win32_net_public_v4() -> Result[Win64DirectFunction, String] {
         (7i32, 29u8), // 224.0.0.0/3
     ]
     for (lead, below) in blocks {
+        let wider = net_label(mut a)
+        net_branch_imm(mut a, machine.RDX, 32 - int.widen::[u8, i32](below), CC_B, wider)
         net_mov(mut a, machine.R10, machine.RCX)
         emit_shr_imm8(mut a.code, machine.R10, below)
         net_branch_imm(mut a, machine.R10, lead, CC_E, private)
+        net_place(mut a, wider)
     }
     net_imm(mut a, machine.RAX, 1)
     net_jump(mut a, done)
@@ -6128,59 +6201,77 @@ fn net_high_bits(mut a: NetCode, src: u8, shift: u8, value: i32, cc: u8, label: 
     net_branch_imm(mut a, machine.R10, value, cc, label)
 }
 
-// Args: RCX = family, RDX = hi, R8 = lo. Returns RAX = 1 when globally
-// routable, judging an IPv6 transition address by the IPv4 it carries.
+// Args: RCX = family, RDX = hi, R8 = lo, R9 = prefix length. Returns RAX = 1
+// unless the prefix lies inside a block that is not globally routable, judging
+// an IPv6 transition prefix by the IPv4 one it carries.
 fn emit_win32_net_public_range() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.RBX, machine.R12], 0, 1)?
+    let mut a = net_begin([machine.RBX, machine.R12, machine.R13], 0, 4)?
     let v6 = net_label(mut a)
     let teredo = net_label(mut a)
+    let carried = net_label(mut a)
     let sixto4 = net_label(mut a)
     let native6 = net_label(mut a)
+    let public = net_label(mut a)
     let private = net_label(mut a)
     let done = net_label(mut a)
     net_mov(mut a, machine.RBX, machine.R8)
     net_mov(mut a, machine.R12, machine.RDX)
+    net_mov(mut a, machine.R13, machine.R9)
+    net_branch_zero(mut a, machine.R13, CC_E, public)
     net_branch_zero(mut a, machine.RCX, CC_NE, v6)
     net_mov(mut a, machine.RCX, machine.RBX)
+    net_mov(mut a, machine.RDX, machine.R13)
     net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
     net_jump(mut a, done)
 
     // 64:ff9b::/96
     net_place(mut a, v6)
-    net_imm(mut a, machine.R10, 0x0064ff9b00000000u64)
-    net_branch_rr(mut a, machine.R12, machine.R10, CC_NE, teredo)
+    net_prefix_of(mut a, 0x0064ff9b00000000)
+    net_branch_rr(mut a, machine.R12, machine.RAX, CC_NE, teredo)
     net_high_bits(mut a, machine.RBX, 32, 0i32, CC_NE, teredo)
     net_mov(mut a, machine.RCX, machine.RBX)
-    net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
+    net_public_carried(mut a, 96, public)
     net_jump(mut a, done)
 
     // 2001::/32 carries the server, then the client inverted.
     net_place(mut a, teredo)
-    net_high_bits(mut a, machine.R12, 32, 0x20010000i32, CC_NE, sixto4)
+    net_high_bits(mut a, machine.R12, 32, 0x20010000i32, CC_E, carried)
+    net_branch_imm(mut a, machine.R13, 32, CC_A, sixto4)
+    net_prefix_of(mut a, 0x2001000000000000)
+    net_branch_rr(mut a, machine.R12, machine.RAX, CC_E, public)
+    net_jump(mut a, sixto4)
+    net_place(mut a, carried)
     emit_mov_r32_r32(mut a.code, machine.RCX, machine.R12)
-    net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
+    net_public_carried(mut a, 32, public)
     net_branch_zero(mut a, machine.RAX, CC_E, done)
     net_imm(mut a, machine.RCX, NO_SOCKET)
     net_op(mut a, OP_XOR, machine.RCX, machine.RBX)
     emit_mov_r32_r32(mut a.code, machine.RCX, machine.RCX)
-    net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
+    net_public_carried(mut a, 96, public)
     net_jump(mut a, done)
 
     // 2002::/16
     net_place(mut a, sixto4)
+    net_branch_imm(mut a, machine.R13, 16, CC_B, native6)
     net_high_bits(mut a, machine.R12, 48, 0x2002i32, CC_NE, native6)
     net_mov(mut a, machine.RCX, machine.R12)
     emit_shr_imm8(mut a.code, machine.RCX, 16)
     emit_mov_r32_r32(mut a.code, machine.RCX, machine.RCX)
-    net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
+    net_public_carried(mut a, 16, public)
     net_jump(mut a, done)
 
     // 2000::/3 without 2001::/23, 2001:db8::/32 and 3fff::/20.
     net_place(mut a, native6)
+    net_branch_imm(mut a, machine.R13, 3, CC_B, private)
     net_high_bits(mut a, machine.R12, 61, 1i32, CC_NE, private)
-    net_high_bits(mut a, machine.R12, 41, 0x100080i32, CC_E, private)
-    net_high_bits(mut a, machine.R12, 32, 0x20010db8i32, CC_E, private)
-    net_high_bits(mut a, machine.R12, 44, 0x3fff0i32, CC_E, private)
+    let blocks: List[(i32, u8)] = [(0x100080i32, 41u8), (0x20010db8i32, 32u8), (0x3fff0i32, 44u8)]
+    for (lead, below) in blocks {
+        let wider = net_label(mut a)
+        net_branch_imm(mut a, machine.R13, 64 - int.widen::[u8, i32](below), CC_B, wider)
+        net_high_bits(mut a, machine.R12, below, lead, CC_E, private)
+        net_place(mut a, wider)
+    }
+    net_place(mut a, public)
     net_imm(mut a, machine.RAX, 1)
     net_jump(mut a, done)
     net_place(mut a, private)
@@ -6189,18 +6280,41 @@ fn emit_win32_net_public_range() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "win32_net_public_range")
 }
 
+// RAX = the first R13 bits of `word`, where R13 is not 0. Uses RCX.
+fn net_prefix_of(mut a: NetCode, word: u64) {
+    net_imm(mut a, machine.RAX, 64)
+    net_mov(mut a, machine.RCX, machine.R13)
+    net_at_most(mut a, machine.RCX, machine.RAX)
+    net_op(mut a, OP_SUB, machine.RAX, machine.RCX)
+    net_mov(mut a, machine.RCX, machine.RAX)
+    net_imm(mut a, machine.RAX, word)
+    emit_shr_cl(mut a.code, machine.RAX)
+    emit_shl_cl(mut a.code, machine.RAX)
+}
+
+// RAX = whether the IPv4 address in RCX is public as far as a prefix of R13 bits
+// reaches into it from bit `at`, or go to `public` when it does not.
+fn net_public_carried(mut a: NetCode, at: i32, public: u64) {
+    net_branch_imm(mut a, machine.R13, at + 1, CC_B, public)
+    net_mov(mut a, machine.RDX, machine.R13)
+    emit_sub_imm32(mut a.code, machine.RDX, at)
+    net_call(mut a, FN_WIN32_NET_PUBLIC_V4)
+}
+
 // Args: RCX = net, RDX = direction, R8 = family, R9 = hi, [rbp+48] = lo,
-// [rbp+56] = port. Returns RAX = 0 refused, 1 allowed, or 2 allowed only by a
-// public-only rule, whose caller must also refuse this host's own addresses.
+// [rbp+56] = port. Returns RAX = 0 refused, 1 allowed, or 2 where some layer
+// allows it only by a public-only rule, whose caller must also refuse this
+// host's own addresses. A provided root allows every address with one spelling.
 // Port 0 on a bind direction asks whether any port is allowed.
 fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(
         [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
-        8,
-        3,
+        24,
+        4,
     )?
     let v6 = net_label(mut a)
     let ranged = net_label(mut a)
+    let layer = net_label(mut a)
     let scan = net_label(mut a)
     let port_ok = net_label(mut a)
     let addressed = net_label(mut a)
@@ -6209,6 +6323,8 @@ fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
     let matched = net_label(mut a)
     let next = net_label(mut a)
     let scanned = net_label(mut a)
+    let admitted = net_label(mut a)
+    let every = net_label(mut a)
     let refused = net_label(mut a)
     let done = net_label(mut a)
     net_mov(mut a, machine.RBX, machine.RDX)
@@ -6216,9 +6332,9 @@ fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.RSI, machine.R9)
     emit_load_rbp(mut a.code, machine.R12, 48i64)
     emit_load_rbp(mut a.code, machine.R13, 56i64)
-    net_branch_zero(mut a, machine.RCX, CC_E, refused)
-    net_load(mut a, machine.R14, machine.RCX, 0)
-    net_load(mut a, machine.R15, machine.RCX, 8)
+    net_keep(mut a, 16, machine.RCX)
+    net_imm(mut a, machine.RAX, 1)
+    net_keep(mut a, 24, machine.RAX)
     net_branch_imm(mut a, machine.R13, 65535i32, CC_A, refused)
     net_branch_imm(mut a, machine.RDI, 1i32, CC_E, v6)
     net_branch(mut a, CC_A, refused)
@@ -6237,13 +6353,23 @@ fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
     net_high_bits(mut a, machine.R12, 32, 0xffffi32, CC_E, refused)
 
     net_place(mut a, ranged)
-    net_imm(mut a, machine.RAX, 0)
-    net_keep(mut a, 8, machine.RAX)
-    net_branch_imm(mut a, machine.RBX, 1i32, CC_E, scan)
-    net_branch_imm(mut a, machine.RBX, 6i32, CC_E, scan)
+    net_branch_imm(mut a, machine.RBX, 1i32, CC_E, layer)
+    net_branch_imm(mut a, machine.RBX, 6i32, CC_E, layer)
     net_mov(mut a, machine.R10, machine.RSI)
     net_op(mut a, OP_OR, machine.R10, machine.R12)
     net_branch_zero(mut a, machine.R10, CC_E, refused)
+
+    net_place(mut a, layer)
+    net_kept(mut a, machine.R14, 16)
+    net_branch_zero(mut a, machine.R14, CC_E, refused)
+    clock_if_virtual(mut a, machine.R14, every)
+    let root = net_label(mut a)
+    net_layer(mut a, machine.R14, root)
+    net_place(mut a, root)
+    net_load(mut a, machine.R15, machine.R14, 8)
+    net_load(mut a, machine.R14, machine.R14, 0)
+    net_imm(mut a, machine.RAX, 0)
+    net_keep(mut a, 8, machine.RAX)
 
     net_place(mut a, scan)
     net_branch_zero(mut a, machine.R15, CC_E, scanned)
@@ -6293,8 +6419,8 @@ fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
 
     net_place(mut a, matched)
     net_byte(mut a, machine.R10, machine.R14, 3)
+    net_branch_zero(mut a, machine.R10, CC_E, admitted)
     net_imm(mut a, machine.RAX, 1)
-    net_branch_zero(mut a, machine.R10, CC_E, done)
     net_keep(mut a, 8, machine.RAX)
     net_place(mut a, next)
     emit_add_imm32(mut a.code, machine.R14, 32i32)
@@ -6307,9 +6433,19 @@ fn emit_win32_net_check_rule() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.RCX, machine.RDI)
     net_mov(mut a, machine.RDX, machine.RSI)
     net_mov(mut a, machine.R8, machine.R12)
+    net_imm(mut a, machine.R9, 128) // the whole address in either family
     net_call(mut a, FN_WIN32_NET_PUBLIC_RANGE)
     net_branch_zero(mut a, machine.RAX, CC_E, refused)
     net_imm(mut a, machine.RAX, 2)
+    net_keep(mut a, 24, machine.RAX)
+    net_place(mut a, admitted)
+    net_kept(mut a, machine.RCX, 16)
+    net_layer(mut a, machine.RCX, every)
+    net_load(mut a, machine.RAX, machine.RCX, LAYER_PARENT)
+    net_keep(mut a, 16, machine.RAX)
+    net_jump(mut a, layer)
+    net_place(mut a, every)
+    net_kept(mut a, machine.RAX, 24)
     net_jump(mut a, done)
     net_place(mut a, refused)
     net_imm(mut a, machine.RAX, 0)
@@ -6446,24 +6582,48 @@ fn emit_win32_resolve_key() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "win32_resolve_key")
 }
 
-// RCX = Net, RDX = normalized key, R8 = payload length.
+// RCX = Net, RDX = normalized key, R8 = payload length, R9 = GRANT_RESOLVE, or
+// GRANT_TLS for a handshake with the system's roots, whose socket connected to
+// the port before [rbp+48], or to none when that is 0.
 fn emit_win32_resolve_permit() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.RBX, machine.RSI, machine.RDI], 0, 0)?
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13, machine.R14],
+        0,
+        0,
+    )?
     let no = net_label(mut a)
     let yes = net_label(mut a)
     let done = net_label(mut a)
     let next = net_label(mut a)
     let wild = net_label(mut a)
     let compare = net_label(mut a)
-    net_branch_zero(mut a, machine.RCX, CC_E, no)
+    let granted = net_label(mut a)
+    let ported = net_label(mut a)
+    let root = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.R9)
+    emit_load_rbp(mut a.code, machine.R14, 48i64)
+    emit_sub_imm32(mut a.code, machine.R14, 1i32)
+    let layer = net_here(mut a)
+    net_branch_zero(mut a, machine.R12, CC_E, no)
+    clock_if_virtual(mut a, machine.R12, yes)
+    net_mov(mut a, machine.RCX, machine.R12)
+    net_layer(mut a, machine.RCX, root)
+    net_place(mut a, root)
     net_load(mut a, machine.R9, machine.RCX, 0)
     net_load(mut a, machine.R10, machine.RCX, 8)
     let scan = net_here(mut a)
     net_branch_zero(mut a, machine.R10, CC_E, no)
     net_byte(mut a, machine.RAX, machine.R9, 0)
-    net_branch_imm(mut a, machine.RAX, 3, CC_NE, next)
+    net_branch_rr(mut a, machine.RAX, machine.R13, CC_NE, next)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](GRANT_TLS), CC_NE, ported)
+    emit_load_mem(mut a.code, machine.RAX, machine.R9, 4, 2, false)
+    net_branch_rr(mut a, machine.RAX, machine.R14, CC_A, next)
+    emit_load_mem(mut a.code, machine.RAX, machine.R9, 6, 2, false)
+    net_branch_rr(mut a, machine.RAX, machine.R14, CC_B, next)
+    net_place(mut a, ported)
     net_byte(mut a, machine.RAX, machine.R9, 1)
-    net_branch_imm(mut a, machine.RAX, 4, CC_E, yes)
+    net_branch_imm(mut a, machine.RAX, 4, CC_E, granted)
     net_load(mut a, machine.RBX, machine.R9, 16)
     net_mov(mut a, machine.RSI, machine.RDX)
     net_byte(mut a, machine.R11, machine.RDX, 0)
@@ -6489,7 +6649,10 @@ fn emit_win32_resolve_permit() -> Result[Win64DirectFunction, String] {
     emit_add_imm32(mut a.code, machine.RDI, 1)
     emit_sub_imm32(mut a.code, machine.RBX, 1)
     net_branch(mut a, CC_NE, byte)
-    net_jump(mut a, yes)
+    net_place(mut a, granted)
+    net_layer(mut a, machine.R12, yes)
+    net_load(mut a, machine.R12, machine.R12, LAYER_PARENT)
+    net_jump(mut a, layer)
     net_place(mut a, next)
     emit_add_imm32(mut a.code, machine.R9, 32)
     emit_sub_imm32(mut a.code, machine.R10, 1)
@@ -6686,6 +6849,7 @@ fn emit_win32_task_host_resolve() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.R8, machine.RAX)
     net_load(mut a, machine.RCX, machine.R12, 0)
     net_local(mut a, machine.RDX, 264)
+    net_imm(mut a, machine.R9, GRANT_RESOLVE)
     net_call(mut a, FN_WIN32_RESOLVE_PERMIT)
     net_branch_zero(mut a, machine.RAX, CC_E, denied)
     net_deadline_check(mut a, machine.R12, 24, timed_out)
@@ -7683,7 +7847,7 @@ fn emit_win32_task_net_tcp_io() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(
         [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
         120,
-        3,
+        5,
     )?
     let denied = net_label(mut a)
     let unsupported = net_label(mut a)
@@ -7706,10 +7870,17 @@ fn emit_win32_task_net_tcp_io() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.R15, 1, CC_NE, unsupported)
     net_load(mut a, machine.RCX, machine.R12, 8)
     net_entry(mut a, machine.RCX, Some(0u64), 2, 0, machine.RBX, denied)
+    net_load(mut a, machine.RAX, machine.RBX, 16)
+    net_needs(mut a, machine.RAX, NEEDS_TUNING, denied)
     net_load(mut a, machine.RBX, machine.RBX, 0)
     net_tcp_update(mut a, invalid, unsupported, answer)
 
     net_place(mut a, open)
+    net_load(mut a, machine.RCX, machine.R12, 8)
+    net_mov(mut a, machine.RDX, machine.R14)
+    emit_add_imm32(mut a.code, machine.RDX, 40)
+    net_call(mut a, FN_TCP_CEILING)
+    net_branch_zero(mut a, machine.RAX, CC_E, denied)
     net_validate_tcp(mut a, invalid, unsupported, exhausted)
     net_local(mut a, machine.RCX, 120)
     net_load(mut a, machine.RAX, machine.R12, 8)
@@ -8195,25 +8366,25 @@ fn emit_win32_net_address(
     net_finish(take a, name)
 }
 
-// task_net_policy([op, net, data, mode, site], out[4]). Only `permits_connect`
-// (243) is served; the other policy members are refused.
+// task_net_policy([op, net, data, 0, site], out[4]). Narrowing takes a list of
+// rules, and `permits_connect` [family, hi, lo, port].
 fn emit_win32_task_net_policy() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.R12, machine.R13], 0, 6)?
-    let denied = net_label(mut a)
-    let failed = net_label(mut a)
-    let done = net_label(mut a)
+    let permits = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RCX)
     net_mov(mut a, machine.R13, machine.RDX)
-    net_zero_words(mut a, machine.R13, 4)
     net_load(mut a, machine.RAX, machine.R12, 0)
-    net_branch_imm(mut a, machine.RAX, 243i32, CC_NE, denied)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](POLICY_NARROW), CC_NE, permits)
+    net_call(mut a, FN_NET_NARROW)
+    task_exit(mut a)
+    net_place(mut a, permits)
+    net_zero_words(mut a, machine.R13, 4)
     net_load(mut a, machine.RCX, machine.R12, 8)
     net_load(mut a, machine.R10, machine.R12, 16)
     net_check_words(mut a, FN_WIN32_NET_CHECK_RULE, machine.RCX, 0, machine.R10, 0)
     net_imm(mut a, machine.RCX, 1)
     net_at_most(mut a, machine.RAX, machine.RCX)
     net_store(mut a, machine.R13, 0, machine.RAX)
-    net_outcome(mut a, machine.R13, 4, denied, failed, done)
     net_finish(take a, "task_net_policy")
 }
 
@@ -8341,8 +8512,15 @@ fn emit_win32_live_udp_socket(name: String, bound: bool) -> Result[Win64DirectFu
     }
     net_mov(mut a, machine.RCX, machine.R14)
     net_call(mut a, FN_WIN32_UDP_OPTIONS)
-    net_branch_zero(mut a, machine.RAX, CC_NE, failed)
+    net_mov(mut a, machine.RSI, machine.RAX)
     net_mov(mut a, machine.RDI, machine.R11)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](NET_INVALID), CC_E, failed)
+    net_load(mut a, machine.RCX, machine.R12, 56)
+    net_mov(mut a, machine.RDX, machine.R14)
+    net_call(mut a, FN_UDP_CEILING)
+    net_branch_zero(mut a, machine.RAX, CC_E, denied)
+    net_mov(mut a, machine.RAX, machine.RSI)
+    net_branch_zero(mut a, machine.RAX, CC_NE, failed)
     if bound {
         net_mov(mut a, machine.RCX, machine.R12)
         emit_add_imm32(mut a.code, machine.RCX, 56i32)
@@ -8417,6 +8595,10 @@ fn emit_win32_udp_packet() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.RDI, machine.RCX)
     net_mov(mut a, machine.RBX, machine.RDX)
     net_mov(mut a, machine.R15, machine.R9)
+    net_mov(mut a, machine.R13, machine.R8)
+    net_load(mut a, machine.RAX, machine.RDI, 16)
+    net_needs(mut a, machine.RAX, NEEDS_DEFAULT_DSCP, refused)
+    net_mov(mut a, machine.R8, machine.R13)
     net_byte(mut a, machine.RAX, machine.RBX, 0)
     net_branch_zero(mut a, machine.RAX, CC_NE, refused)
     net_byte(mut a, machine.RAX, machine.RBX, 45) // dscp needs its own grant
@@ -10454,7 +10636,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_store_rbp(mut code, slot_disp, machine.R12)
             },
             EntryNet(rdata_off, rule_count) => {
-                emit_mov_imm64(mut code, machine.RCX, 16)
+                emit_mov_imm64(mut code, machine.RCX, LAYER_BYTES)
                 emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
                 emit_test_rr(mut code, machine.RDX, machine.RDX)
                 ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, 0x05u8))
@@ -10463,6 +10645,10 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_store_mem64(mut code, machine.R12, 0, machine.RAX)
                 emit_mov_imm64(mut code, machine.RAX, rule_count)
                 emit_store_mem64(mut code, machine.R12, 8, machine.RAX)
+                // The shutdown frees the grant with the layers over it.
+                emit_direct_load_data(mut code, mut relocs, machine.RAX, DATA_NET_LAYERS)
+                emit_store_mem64(mut code, machine.R12, LAYER_NEXT, machine.RAX)
+                emit_direct_store_data(mut code, mut relocs, DATA_NET_LAYERS, machine.R12)
                 emit_store_rbp(mut code, slot_disp, machine.R12)
             },
             EntryExec(rdata_off, len, roots) => {
@@ -12868,7 +13054,7 @@ pub fn compile_win64_standalone(
     let reachable = collect_reachable_direct(bodies, entry_id)
     let mut statics = plan_win64_statics(c, bodies, reachable)?
     for fid in reachable {
-        win_port_check(c, bodies[int.widen(fid)], statics)?
+        win_port_check(bodies[int.widen(fid)], statics)?
     }
     let mut entry_plan = plan_win64_entry(
         m,
