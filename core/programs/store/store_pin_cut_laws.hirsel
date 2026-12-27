@@ -1,0 +1,282 @@
+// AP16 for an online cut: Pin orders the rotation and the head commits on in the
+// successor; MANIFEST names the cut only once the pinned frames and the
+// successor are durable.
+
+fn pin_cut_law_options() -> OpenPlan {
+    let mut options = journal_crash_options()
+    options.group_commits = 1
+    options.group_bytes = 65536
+    options.checkpoint_bytes = 131072
+    options.journal_limit = 524288
+    options
+        .settings
+        .limits = Some(StoreLimits(frame: 8192 + types.LIMIT_FRAME_ROOM, value: 8192, meta: 4096))
+    take options
+}
+
+// Rows `0 .. n` for some `n` in `low ..= high`.
+fn pin_cut_law_prefix(mut db: Db, low: u64, high: u64, label: String) -> Result[u64, Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let reading = reader(db)?
+    let at = snapshot(db)
+    let mut n = 0u64
+    while n < high && get(reading, at, rows, n)? == Some(n + 10) limit high {
+        n += 1
+    }
+    for key in n .. high + 1 {
+        if get(reading, at, rows, key)? != None {
+            fail("\(label): row \(key) outlived the missing row \(n)")
+        }
+    }
+    if n < low {
+        fail("\(label): \(low) rows were acknowledged, \(n) recovered")
+    }
+    Ok(n)
+}
+
+// Every read is a disk round trip, so a publish that did not wait lands here.
+fn pin_cut_law_release(d: Dir, take before: Bytes, take release: Sender[()]) -> bool waits {
+    let mut same = true
+    for _ in 0u64 .. 64 {
+        same = same && result.unwrap(manifest.read_page_manifest_bytes(d)) == before
+    }
+    result.unwrap(channel.send(release, ()))
+    same
+}
+
+// With the Log Unit held before the pinned group, then before the rotation
+// alone, the cut runs up to its retirement and the head keeps committing. A
+// tour leases the pinned segment, so the retirement reads it to its end.
+@test
+fn pin_cut_commits_on_and_publish_waits(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for open_group in [true, false] {
+        let dir = disk_test_directory(d)
+        let options = pin_cut_law_options()
+        let mut db = open_funded(tasks, dir, c, r, clone(options))?
+        let schema = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        durable(mut db, schema)?
+        let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        begin_head_maintenance(mut db)
+        for key in 0u64 .. 4 {
+            let done = journal_put_ticket(mut db, rows, key)?
+            durable(mut db, done)?
+        }
+        let FixtureSyncLatch(
+            submitted: take submitted,
+            release: take release,
+            forwarder: take forwarder,
+        ) = fixture_hold_group(mut db, tasks)
+        let mut pinned_rows = 4u64
+        let mut pinned: Option[Ticket] = None
+        if open_group {
+            pinned = Some(journal_put_ticket(mut db, rows, 4)?)
+            pinned_rows = 5
+        }
+        let segment = file_seq(db)
+        let tour = begin_scrub(mut db)?
+        let generation = db.accounting.checkpointed
+        let before = manifest.read_page_manifest_bytes(dir)?
+        tend2_pin(mut db)?
+        assert(
+            result.unwrap(channel.receive(submitted))
+                == if open_group {
+                    1u32
+                } else {
+                    0u32
+                },
+        )
+        assert(file_seq(db) == segment + 1 && file_end(db) == 72)
+        let after = journal_put_ticket(mut db, rows, pinned_rows)?
+        assert(file_seq(db) == segment + 1 && file_end(db) > 72)
+        let mut quanta = 0u64
+        loop forever {
+            let Some(flight) = view db.tend.flight else {
+                fail("the cut installed while the Log Unit was held")
+            }
+            if let WorkRetire(..) = view flight.work {
+                if option.is_none(db.tend.releasing) {
+                    break
+                }
+            }
+            let _ = tend_cut(mut db, db.limits.frame)?
+            quanta += 1
+            assert(quanta < 4096)
+        }
+        acknowledge(mut db)?
+        if let Some(ticket) = pinned {
+            assert(!ticket_acknowledged(db, ticket)?)
+        }
+        assert(!ticket_acknowledged(db, after)? && head_cut_waiting(db))
+        let releaser = task.spawn(
+            tasks,
+            bytes 1048576,
+            dir,
+            clone(before),
+            take release,
+            pin_cut_law_release,
+        )
+        let Retire = tend_cut(mut db, db.limits.frame)? else {
+            fail("the cut did not retire once released")
+        }
+        let Publish = tend_cut(mut db, db.limits.frame)? else {
+            fail("the cut did not publish once released")
+        }
+        assert(result.unwrap(task.join(take releaser)))
+        if let Some(ticket) = pinned {
+            assert(ticket_acknowledged(db, ticket)?)
+        }
+        drain_head_maintenance(mut db)?
+        assert(tour.segments[list.len(tour.segments) - 1].0 == segment)
+        assert(db.accounting.checkpointed == generation + 1)
+        assert(manifest.read_page_manifest_bytes(dir)? != before)
+        durable(mut db, after)?
+        close_without_cut(take db)?
+        result.unwrap(task.join(take forwarder))
+        let mut reopened = open_funded(tasks, dir, c, r, take options with { create: false })?
+        let _ = pin_cut_law_prefix(
+            mut reopened,
+            pinned_rows + 1,
+            pinned_rows + 1, "pin cut, open group \(open_group)",
+        )?
+        close(take reopened)?
+    }
+    Ok(())
+}
+
+type PinCutRun {
+    acked: u64,
+    issued: u64
+}
+
+fn pin_cut_law_acks(mut db: Db, tickets: List[Ticket], mut seen: PinCutRun) -> Result[(), Error] {
+    acknowledge(mut db)?
+    for i in seen.acked .. list.len(tickets) {
+        if !ticket_acknowledged(db, tickets[i])? {
+            break
+        }
+        seen.acked = i + 1
+    }
+    Ok(())
+}
+
+// Two online cuts. Each pins over an unacknowledged commit and takes two more
+// into the successor before it runs to its install and removals.
+fn pin_cut_law_cuts(mut db: Db, mut seen: PinCutRun) -> Result[(), Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let mut tickets: List[Ticket] = list.new()
+    begin_head_maintenance(mut db)
+    for _ in 0u64 .. 2 {
+        for position in 0u64 .. 3 {
+            let key = seen.issued
+            // A cut commit can still reach the disk.
+            seen.issued += 1
+            list.push(mut tickets, journal_put_ticket(mut db, rows, key)?)
+            if position == 0 {
+                tend2_pin(mut db)?
+            }
+        }
+        let mut quanta = 0u64
+        while has_tend_flight(db) || removals_owed(db) != 0 limit 4096 {
+            if has_tend_flight(db) {
+                let _ = tend_cut(mut db, db.limits.frame)?
+            } else {
+                let _ = remove_quantum(mut db, db.limits.frame)?
+            }
+            pin_cut_law_acks(mut db, tickets, mut seen)?
+            quanta += 1
+        }
+        assert(quanta < 4096)
+    }
+    durable(mut db, tickets[list.len(tickets) - 1])?
+    pin_cut_law_acks(mut db, tickets, mut seen)
+}
+
+fn pin_cut_law_powered_off(take problem: Error) -> Result[(), Error] {
+    if let Io(_) | Poisoned(_) = view problem {
+        return Ok(())
+    }
+    Error(take problem)
+}
+
+// Power is cut before every write and barrier the two cuts issue, through the
+// rotation, the wait at retirement, the publish and the removals. The Log Unit and
+// the cut worker run beside each other, so a cut's index names no fixed
+// operation; the sweep ends at the first run that finishes.
+@test
+fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let options = pin_cut_law_options()
+    let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_ROOM)
+    let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), clone(options))?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    close(take db)?
+    let initial = sim_disk_unmount(take d, take server)
+    let again_options = take options with { create: false }
+    let mut cut_rotation = false
+    let mut cut_publish = false
+    let mut k = 0u64
+    loop forever {
+        let W2Gate(
+            root: take root,
+            server: take serving,
+            arm: take arm,
+            counts: _,
+        ) = w2_gate(tasks, c, clone(initial), W2_ROOM)
+        let hit = w2_arm(arm, k, WriteOrBarrier)
+        let mut seen = PinCutRun(acked: 0, issued: 0)
+        let mut finished = false
+        match open_funded(tasks, root, c, provide.random(W2_SEED), clone(again_options)) {
+            Ok(take opened) => {
+                let mut live = take opened
+                let cuts = pin_cut_law_cuts(mut live, mut seen)
+                let ran = w2_unverified(mut live, take cuts)
+                finished = result.is_ok(ran)
+                if let Error(take problem) = ran {
+                    pin_cut_law_powered_off(take problem)?
+                    abort_cut_flight(mut live)
+                    drop(take live)
+                } else {
+                    finished = result.is_ok(close_without_cut(take live))
+                }
+            },
+            Error(take problem) => pin_cut_law_powered_off(take problem)?,
+        }
+        let image = sim_disk_unmount(take root, take serving)
+        let stop = csim_stopped(image, hit, k)
+        if let Some(at) = view stop {
+            cut_rotation = cut_rotation || (seen.issued > 1 && string.ends_with(at.path, ".end"))
+            cut_publish = cut_publish || string.starts_with(at.path, "/MANIFEST")
+        }
+        for keep in [false, true] {
+            let (
+                again,
+                served,
+            ) = sim_disk_mount(tasks, c, csim_persist(image, keep), std.sim.world.plan(2), W2_ROOM)
+            let mut reopened = open_funded(
+                tasks,
+                again,
+                c,
+                provide.random(W2_SEED),
+                clone(again_options),
+            )?
+            let _ = pin_cut_law_prefix(
+                mut reopened,
+                seen.acked,
+                seen.issued, "power cut \(k), landed writes kept \(keep)",
+            )?
+            close(take reopened)?
+            let _ = scrub_directory(again, c)?
+            let _ = sim_disk_unmount(take again, take served)
+        }
+        if option.is_none(stop) {
+            assert(finished && seen.acked == 6 && cut_rotation && cut_publish)
+            return Ok(())
+        }
+        k += 1
+    }
+}

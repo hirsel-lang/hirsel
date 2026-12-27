@@ -406,7 +406,8 @@ type CutFlight {
     // `accounting.changes` at the pin: N1's test that the head still names
     // the generation.
     changes: u64,
-    drain_groups: u64,
+    // The last frame handed over before the rotation. Publish waits for it.
+    frame: u64,
     started: u64,
     remaining: u64,
     steps: u64,
@@ -651,8 +652,15 @@ fn cut_signal(work: CutWork) -> Option[View[Receiver[()]]] in work {
     }
 }
 
-fn cut_pending(work: CutWork) -> bool {
-    match cut_signal(work) {
+// Whether the next quantum would wait: for its worker, or at Retire for the
+// pinned frames and the rotation.
+fn cut_pending(db: Db, flight: CutFlight) -> bool {
+    if let WorkRetire(..) = view flight.work {
+        return option.is_none(db.tend.releasing)
+            && !pin_settled(db, flight.frame)
+            && option.is_none(journal_poison(db))
+    }
+    match cut_signal(flight.work) {
         Some(done) => !bg_cut_ready(done),
         None => false,
     }
@@ -671,7 +679,7 @@ pub fn head_cut_waiting(db: Db) -> bool {
     let Some(flight) = view db.tend.flight else {
         return false
     }
-    if !cut_pending(flight.work) {
+    if !cut_pending(db, flight) {
         return false
     }
     let DiskDb(state) = view db.mode else {
@@ -799,8 +807,10 @@ fn work_stage(work: CutWork) -> CutStage {
     }
 }
 
-// TEND-5 Pin. It drains the journal through the last frame sent, resets
-// `since`, rotates to the successor segment and shares the holder records.
+// TEND-5 Pin. It hands over the open group, orders the rotation behind it,
+// resets `since` and shares the holder records. It waits for no write of its
+// own: `settle_pin` holds the retirement, and so the publish, until both are
+// durable.
 fn pin_cut(
     mut db: Db,
     take requested: HolderDelta,
@@ -837,12 +847,9 @@ fn pin_cut(
         WorkParticipants
     }
     let started = host.mono_ns(db.clock)
-    let final_item = Ticket(
-        store: db.store,
-        open: open_token(db),
-        mark: Journal(db.frame_seq, 0, 0),
-    )
-    let drain_groups = durable_groups(mut db, final_item)?
+    journal_poll(mut db)?
+    // A refused cut can leave its rotation unanswered.
+    settle_rotation(mut db)?
     let Some(generation) = int.checked_add(db.accounting.checkpointed, 1) else {
         return Error(Limit(Ids))
     }
@@ -862,14 +869,6 @@ fn pin_cut(
             file_end(db)
         }
         disk_rotate(mut db, seq, previous)?
-        edit_disk(
-            mut db.mode,
-            scoped fn(mut state: DiskState) {
-                if let DirJournal(mut directory) = state.backend {
-                    journal.set_segment(mut directory, seq)
-                }
-            },
-        )
     }
     note_relief_progress(mut db)
     if cut_trace_active(db) {
@@ -887,7 +886,7 @@ fn pin_cut(
         slots: take slots,
         covered: queue_accounting(disk_state(db)).uncovered,
         changes: db.accounting.changes,
-        drain_groups,
+        frame: db.frame_seq,
         started,
         remaining: initial_cut_steps(db, loading, frames),
         steps: 0,
@@ -1638,6 +1637,8 @@ fn plan_quantum(
                     record: take record,
                 ))
             }
+            // A leased segment is read here up to the end its successor names.
+            settle_pin(mut db, flight.frame)?
             let retire_t0 = if cut_trace_active(db) {
                 host.mono_ns(db.clock)
             } else {
@@ -2697,8 +2698,10 @@ fn drive_cut_with_limit(
         return Ok(published)
     }
     let flight = pin_cut(mut db, take delta, target, pack_bytes, limit)?
+    // The caller waits for this cut, so a failed journal refuses it before it
+    // writes a pack.
+    settle_pin(mut db, flight.frame)?
     let started = flight.started
-    let drain_groups = flight.drain_groups
     db.tend.flight = Some(take flight)
     let Some(ticket) = finish_cut_flight(mut db, write_seal, mut emitted_out)? else {
         fail("store: a pinned cut ends at its install")
@@ -2741,7 +2744,6 @@ fn drive_cut_with_limit(
             pause_ns: installed - started,
             removal_ns: host.mono_ns(db.clock) - installed,
             removal_attempts: attempts,
-            drain_groups,
         ))
     }
     Ok(ticket)

@@ -121,6 +121,7 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `UniqueHeads` | §1.9; §11.13 | No two heads share a name or a branch id, and the next branch id is past every id a head or a replayable journal frame holds. |
 | `AckedSurvives` (`StoreCommitPath`) | §3.6; L3 | A commit that was acknowledged, or that an earlier open served, is in every later open, also when one MANIFEST slot is lost. |
 | `PrefixOnly` | §3.3 | An open serves a prefix of what the crashed writer had committed. |
+| `CutCovered` | AP16 step 4; §3.5 | A cut publishes only over acknowledged commits and a following segment whose HEADER, END and names are durable. |
 | `AnswerSurvives` | §3.2; §11.12 | A call that returned with a cut's generation finds that generation, or a later one, after a crash. |
 | `NoFalseCorrupt` | §3.4 | No crash makes an open refuse. Only a damaged frame may; one lost slot may not. At every step each index file that either MANIFEST slot or the running writer names has a durable name. |
 | `DamageRefused` | §3.4, the residual | After a process death, an acknowledged frame that has gone bad is refused, never dropped as a torn tail. |
@@ -173,7 +174,7 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 270,388 distinct states, depth 22, about 6 min on 2 workers |
 | `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
 | `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes, stepped cuts) | no error; 2,475 distinct states, under 1 s on 8 workers |
-| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 9,805,347 distinct states, depth 68, 3 min 20 s on 2 workers. Its witnesses are reached. All 17 mutants were caught with the index chain enabled |
+| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 9,606,757 distinct states, depth 67, 3 min 34 s on 8 workers. Its 10 witnesses are reached and its 21 mutants caught |
 | `StoreHeadClaim` (`head_claim`: three opens, each writing only its CLAIM entry) | no error; 752,311 distinct states, depth 30, 15 s on 2 workers |
 | `StoreHeadClaim` (`head_claim_writes`: two opens, three more writes) | no error; 63,975 distinct states, depth 37, 2 s on 2 workers. The module's 9 mutants are caught and its 6 witnesses reached, each in under 3 s |
 | `StorePurge` (`purge`: two values, one pin, one lease, seven files, one crash) | no error; 17,237,086 distinct states, depth 54, 8 min 15 s on 2 workers. Its witnesses are reached. All 10 mutants were caught with the index chain enabled |
@@ -513,6 +514,12 @@ each unsynced name, write or END on its own, either outcome; END may also come b
 settled frame or one MANIFEST slot may then go bad.
 
 Between groups the worker may also write zeros past the last frame, and later groups land on them.
+
+A pin only orders the rotation. Commits go on, and the worker creates the next segment once the
+pinned commits are acknowledged. The cut writes its index file meanwhile and publishes only after
+both. `CutCovered` states that rule directly, and four mutants break it: a publish that waits for
+neither or for the acknowledgements alone, a rotation that starts beside a group in flight, and a
+later frame that overtakes the rotation.
 
 The checkpoint index is a chain of files. The run starts with two of them, from earlier checkpoints.
 A cut writes a third and moves any choice of the older tables into it, so either old file, both or

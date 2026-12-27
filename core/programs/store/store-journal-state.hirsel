@@ -10,7 +10,15 @@ pkg type DirJournalMsg: send + cross =
     | Rotate(u64, u64)
     | Barrier
 
-pkg type DirAck: send + cross = DirJournaled(u64, u64) | DirCoalesced(u64, u64) | DirBroken(IoError)
+pkg type DirAck: send + cross =
+    DirJournaled(u64, u64)
+    | DirCoalesced(u64, u64)
+    | DirRotated(u64)
+    | DirBroken(IoError)
+
+// Two groups in a write, two queued, a sealed prefix and an oversized frame
+// from this admission, one rotation, then a terminal failure.
+pkg const DIR_ACK_SLOTS: u64 = 8
 
 pkg type QueueAccounting {
     journaled: u64,
@@ -52,6 +60,9 @@ pkg opaque type DirJournalState {
     file_end: u64,
     segment_created: bool,
     prev_end: u64,
+    // The predecessor's end while the Log Unit has yet to report `file_seq`
+    // durable. At most one rotation is outstanding.
+    rotating: Option[u64],
     group: GroupHead,
     head_managed: bool,
     journal: core.Client[DirJournalMsg],
@@ -81,9 +92,7 @@ pkg type DirJournalChannels {
 }
 
 pkg fn dir_journal_channels() -> Result[DirJournalChannels, Capacity] {
-    // Two groups in a write, two queued, a sealed prefix and an oversized
-    // frame from this admission, then a terminal failure.
-    let (acks, received): (core.Client[DirAck], Inbox[DirAck]) = conn.new(7, bytes 0)?
+    let (acks, received): (core.Client[DirAck], Inbox[DirAck]) = conn.new(DIR_ACK_SLOTS, bytes 0)?
     let (
         ready,
         waiting,
@@ -257,6 +266,7 @@ pkg fn start_directory_with(
         file_end: 72,
         segment_created,
         prev_end,
+        rotating: None,
         group: take group,
         head_managed: false,
         journal: take frames,
@@ -324,10 +334,13 @@ pkg fn segment_prev_end(state: DirJournalState) -> u64 {
     state.prev_end
 }
 
-pkg fn set_segment(mut state: DirJournalState, seq: u64) {
-    state.file_seq = seq
-    state.file_end = 72
-    state.segment_created = true
+pkg fn rotating(state: DirJournalState) -> Option[u64] {
+    state.rotating
+}
+
+pkg fn finish_rotation(mut state: DirJournalState, seq: u64) {
+    assert(seq == state.file_seq && option.is_some(state.rotating))
+    state.rotating = None
 }
 
 pkg fn advance_offset(mut state: DirJournalState, size: u64) {
@@ -439,24 +452,19 @@ pkg fn dir_sync_notices(mut state: DirJournalState) -> Option[Inbox[()]] {
     replace(mut state.synced, None)
 }
 
-pkg fn rotate(
-    mut state: DirJournalState,
-    seq: u64,
-    previous: u64,
-) -> Result[bool, store.Error] waits {
-    submit_group(state, true)?
+/// Orders the successor segment behind every submitted frame and moves the head
+/// into it. The Log Unit answers `DirRotated(seq)` once the successor is durable.
+/// False when the Log Unit has ended.
+pkg fn rotate(mut state: DirJournalState, seq: u64, previous: u64) -> bool waits {
+    assert(option.is_none(state.rotating) && group_sealed(state))
     if let Error(_) = conn.send(state.journal, Rotate(seq, previous)) {
-        return Ok(true)
+        return false
     }
-    match receive_written(state) {
-        Ok(Written) => Ok(false),
-        Ok(WriteFailed(e)) => {
-            requeue_written(state, WriteFailed(e))
-            Ok(true)
-        },
-        // The Log Unit ended without a notice, as on cancellation.
-        Error(_) => Ok(true),
-    }
+    state.rotating = Some(previous)
+    state.file_seq = seq
+    state.file_end = 72
+    state.segment_created = true
+    true
 }
 
 pkg fn close_directory(

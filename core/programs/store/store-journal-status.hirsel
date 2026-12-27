@@ -1,4 +1,8 @@
-type JournalAck: send = Journaled(u64, u64) | Broken(IoError) | ObjectAck(object_writer.ObjectAck)
+type JournalAck: send =
+    Journaled(u64, u64)
+    | Rotated(u64)
+    | Broken(IoError)
+    | ObjectAck(object_writer.ObjectAck)
 
 type ObjectScrubReader: send {
     reach: pager.PackReach,
@@ -297,8 +301,26 @@ fn segment_prev_end(db: Db) -> u64 {
     }
 }
 
+// The predecessor's end while the Log Unit still owes the current segment.
+fn rotating_from(db: Db) -> Option[u64] {
+    if let DiskDb(state) = view db.mode {
+        match view state.backend {
+            DirJournal(directory) => journal.rotating(directory),
+            ObjectJournal(_) => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn rotation_pending(db: Db) -> bool {
+    option.is_some(rotating_from(db))
+}
+
+// The newest segment known to be on disk. The successor of an unfinished
+// rotation may have no file yet.
 fn active_disk_seq(db: Db) -> u64 {
-    if segment_created(db) {
+    if segment_created(db) && !rotation_pending(db) {
         file_seq(db)
     } else {
         int.saturating_sub(file_seq(db), 1u64)
@@ -306,11 +328,29 @@ fn active_disk_seq(db: Db) -> u64 {
 }
 
 fn active_disk_end(db: Db) -> u64 {
+    if let Some(previous) = rotating_from(db) {
+        return previous
+    }
     if segment_created(db) {
         file_end(db)
     } else {
         segment_prev_end(db)
     }
+}
+
+// The acknowledged end of `active_disk_seq`. Bytes in flight behind an
+// unfinished rotation belong to the successor first.
+fn active_disk_acked(db: Db) -> u64 {
+    if !segment_created(db) {
+        return segment_prev_end(db)
+    }
+    let ahead = if rotation_pending(db) {
+        file_end(db) - 72
+    } else {
+        0
+    }
+    let unacked = int.saturating_sub(disk_inflight_bytes(db), ahead)
+    order.max(72u64, int.saturating_sub(active_disk_end(db), unacked))
 }
 
 fn advance_frame_offset(mut state: DiskState, size: u64) {
@@ -395,6 +435,7 @@ fn dir_ack(ack: journal.DirAck) -> JournalAck {
     match ack {
         DirJournaled(seq, written) => Journaled(seq, written),
         DirCoalesced(seq, written) => Journaled(seq, written),
+        DirRotated(seq) => Rotated(seq),
         DirBroken(e) => Broken(e),
     }
 }
@@ -755,16 +796,47 @@ fn wait_ticket_groups(mut db: Db, mark: Mark, prior: u64) -> Result[u64, Error] 
     while !covered(db, mark) forever {
         let _ = submit_journal_group(mut db, true)?
         let ack = journal_receive(db)
+        groups += acked_groups(ack)
         journal_ack(mut db, take ack) ?=> durable_latch_error
-        groups += 1
     }
     Ok(groups)
+}
+
+fn acked_groups(ack: JournalAck) -> u64 {
+    match ack {
+        Journaled(..) | ObjectAck(_) => 1,
+        Rotated(_) | Broken(_) => 0,
+    }
+}
+
+// Waits until the Log Unit reports the outstanding rotation durable.
+fn settle_rotation(mut db: Db) -> Result[(), Error] waits {
+    while rotation_pending(db) forever {
+        healthy(db)?
+        let ack = journal_receive(db)
+        journal_ack(mut db, take ack)?
+    }
+    Ok(())
+}
+
+// AP16 step 4: a MANIFEST may name the pinned prefix and the segment after it
+// only once both are durable.
+fn settle_pin(mut db: Db, frame: u64) -> Result[(), Error] waits {
+    let pinned = Ticket(store: db.store, open: open_token(db), mark: Journal(frame, 0, 0))
+    let _ = durable_groups(mut db, pinned)?
+    settle_rotation(mut db)?
+    healthy(db)
+}
+
+fn pin_settled(db: Db, frame: u64) -> bool {
+    covered(db, Journal(frame, 0, 0)) && !rotation_pending(db)
 }
 
 fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
     let acknowledged = match ack {
         Journaled(n, _) => Some(n),
         ObjectAck(ObjectJournaled(n, _, _)) => Some(n),
+        Rotated(_) => None,
         store.Journaled(..)
             | store.Broken(..)
             | store.ObjectAck(
@@ -789,6 +861,12 @@ fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
                             queue.acked_bytes = bytes_out
                         },
                     )
+                    Ok(())
+                },
+                Rotated(seq) => {
+                    if let DirJournal(mut directory) = state.backend {
+                        journal.finish_rotation(mut directory, seq)
+                    }
                     Ok(())
                 },
                 ObjectAck(ObjectJournaled(n, bytes_out, journal_entries)) => {
@@ -833,8 +911,8 @@ fn journal_poll_groups(mut db: Db) -> Result[u64, Error] {
 fn journal_drain_groups(mut db: Db) -> Result[u64, Error] {
     let mut groups = 0u64
     while let Some(take ack) = close_ack(db) forever {
+        groups += acked_groups(ack)
         journal_ack(mut db, take ack)?
-        groups += 1
     }
     healthy(db)?
     Ok(groups)

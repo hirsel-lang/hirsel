@@ -6,9 +6,11 @@
  *
  * The journal is a chain of segments, each with an END file. The worker writes
  * a group, writes END, then acknowledges; END is synced later. A cut's pin
- * waits for every acknowledgement and rotates to a new segment; its MANIFEST
- * then replaces one slot, syncs the directory, replaces the other slot, syncs
- * again, and only then are the covered segments removed. Between groups the
+ * orders a rotation behind the commits it covers and the writer goes on: the
+ * worker creates the next segment once those commits are acknowledged, and
+ * later commits go there. The cut's MANIFEST waits for both. It then replaces
+ * one slot, syncs the directory, replaces the other slot, syncs again, and
+ * only then are the covered segments removed. Between groups the
  * worker may write zeros past the last frame, and a later group lands on them
  * (§3.3a). A zero is no frame, so a reader stops at the first. An open selects the
  * newest valid slot, syncs the directory (O1), reads the segments, completes
@@ -51,7 +53,9 @@ Mutants == {"none", "ack_before_sync", "end_before_sync", "end_after_ack", "end_
             "end_before_header", "publish_live_head", "remove_before_mirror",
             "answer_after_primary", "recovery_skips_o1", "recovery_skips_mirror",
             "recovery_skips_sync", "middle_tail_ok", "keeps_orphan_end",
-            "retire_with_frames", "zeros_over_tail", "zeros_beside_group", "end_covers_zeros"}
+            "retire_with_frames", "zeros_over_tail", "zeros_beside_group", "end_covers_zeros",
+            "publish_before_ack", "publish_before_rotated", "rotate_before_ack",
+            "frames_before_rotate"}
 ASSUME Mutant \in Mutants
 
 Bad == -1       \* an unreadable frame, END or slot
@@ -87,7 +91,8 @@ VARIABLES
     w,          \* the worker: phase, frames in its group, groups since END's sync,
                 \* frames before the zeros it is writing (0: no step runs)
     cur,        \* writer memory: the segment the worker writes
-    mk,         \* the segment being created: [n, step]; n = 0 for none
+    mk,         \* the segment being created: [n, step]; n = 0 for none, step = Ordered
+                \* while a pin's rotation waits behind the commits it covers
     cut,        \* the cut in flight
     pub,        \* the slot publication in flight
     man,        \* writer memory: the installed MANIFEST
@@ -136,21 +141,24 @@ SyncFiles == [f \in Files |-> IF files[f] = 1 THEN 2 ELSE files[f]]
 -----------------------------------------------------------------------------
 \* The writer and the journal worker.
 
-\* The pin quantum holds the writer until the rotation is done.
-Blocked == mk.n # 0
+Ordered == -1
+\* The worker creates a segment between groups, so nothing else of its own runs.
+Creating == mk.n # 0 /\ mk.step # Ordered
+\* A commit issued after the pin is behind the rotation in the worker's queue.
+Queued == IF mk.step = Ordered /\ Mutant # "frames_before_rotate" THEN Len(cut.base) ELSE Len(head)
 
 Commit ==
-    /\ mode = "open" /\ ~Blocked /\ top < MaxCommit
+    /\ mode = "open" /\ top < MaxCommit
     /\ top' = top + 1
     /\ head' = Append(head, top + 1)
     /\ UNCHANGED <<seg, slot, files, mode, sent, w, cur, mk, cut, pub, man, end, ghost>>
 
 \* One group's write, submitted and not complete.
 Write ==
-    /\ mode = "open" /\ w.ph = "idle" /\ sent < Len(head)
+    /\ mode = "open" /\ ~Creating /\ w.ph = "idle" /\ sent < Queued
     /\ w.since < EndGroups \/ Mutant = "end_never_synced"
     \* The group uses up the zeros, or some are left past it.
-    /\ \E k \in 1..Min(MaxGroup, Len(head) - sent), z \in {0, seg[cur].z} :
+    /\ \E k \in 1..Min(MaxGroup, Queued - sent), z \in {0, seg[cur].z} :
         /\ seg' = [seg EXCEPT ![cur].f = @ \o SubSeq(head, sent + 1, sent + k), ![cur].z = z,
                               ![cur].endc = IF Mutant = "end_before_sync"
                                             THEN Len(seg[cur].f) + k ELSE @]
@@ -195,14 +203,14 @@ Late ==
 
 \* Due at the group limit; the deadline and an empty queue may run it earlier.
 SyncEnd ==
-    /\ mode = "open" /\ w.ph = "idle" /\ w.since > 0 /\ Mutant # "end_never_synced"
+    /\ mode = "open" /\ ~Creating /\ w.ph = "idle" /\ w.since > 0 /\ Mutant # "end_never_synced"
     /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc]
     /\ w' = [w EXCEPT !.since = 0]
     /\ UNCHANGED <<slot, files, mode, top, head, sent, cur, mk, cut, pub, man, end, ghost>>
 
 \* A zero step, after an acknowledgement. The worker takes no group before it ends.
 ZeroStep ==
-    /\ mode = "open" /\ w.ph = "idle" /\ w.z = 0
+    /\ mode = "open" /\ ~Creating /\ w.ph = "idle" /\ w.z = 0
     /\ seg[cur].z = 0 /\ Len(seg[cur].f) > 0
     /\ w' = [w EXCEPT !.z = Len(seg[cur].f),
                       !.ph = IF Mutant = "zeros_beside_group" THEN "idle" ELSE "zeroing"]
@@ -233,7 +241,7 @@ Made(n, prev, step) ==
 PrevEnd == IF mode = "open" THEN Len(seg[cur].f) ELSE end
 
 Create ==
-    /\ mk.n # 0 /\ mk.step < 5
+    /\ mk.n # 0 /\ mk.step \in 0..4
     /\ mode \in {"open", "create"}
     /\ seg' = Made(mk.n, PrevEnd, mk.step + 1)
     /\ slot' = IF mk.step = 4 THEN SyncSlots(slot) ELSE slot
@@ -244,18 +252,25 @@ Create ==
 -----------------------------------------------------------------------------
 \* The tended cut.
 
-\* AP16 step 0 drains the journal, then the rotation settles END.
+\* The pin takes the head's commits and orders the rotation behind them.
 Pin ==
-    /\ mode = "open" /\ ~Blocked /\ cut.st = "idle" /\ pub.step = 0
+    /\ mode = "open" /\ cut.st = "idle" /\ pub.step = 0
     /\ man.gen < MaxGen /\ cur < MaxSeg
     /\ \A n \in Segs : n < man.first => seg[n].j = 0
-    /\ w.ph = "idle" /\ w.z = 0
-    /\ sent = Len(head)
+    /\ cut' = [Idle EXCEPT !.st = "pinned", !.base = head, !.seg = cur + 1]
+    /\ mk' = [n |-> cur + 1, step |-> Ordered]
+    /\ UNCHANGED <<seg, slot, files, mode, top, head, sent, w, cur, pub, man, end, ghost>>
+
+\* The worker reaches the rotation after every group before it, and settles END.
+Rotate ==
+    /\ mode = "open" /\ mk.n # 0 /\ mk.step = Ordered
+    /\ sent >= Len(cut.base)
+    /\ w.ph = "idle" \/ (Mutant = "rotate_before_ack" /\ w.ph = "writing")
+    /\ w.z = 0
     /\ seg' = [seg EXCEPT ![cur].endd = seg[cur].endc, ![cur].z = 0]
     /\ w' = [w EXCEPT !.since = 0]
-    /\ cut' = [Idle EXCEPT !.st = "pinned", !.base = head, !.seg = cur + 1]
-    /\ mk' = [n |-> cur + 1, step |-> 0]
-    /\ UNCHANGED <<slot, files, mode, top, head, sent, cur, pub, man, end, ghost>>
+    /\ mk' = [mk EXCEPT !.step = 0]
+    /\ UNCHANGED <<slot, files, mode, top, head, sent, cur, cut, pub, man, end, ghost>>
 
 Rotated ==
     /\ mode = "open" /\ mk.n # 0 /\ mk.step = 5
@@ -266,7 +281,7 @@ Rotated ==
 \* The new index file is written and synced under another name, then renamed. `move` is
 \* the old tables the cleaner puts into it.
 WriteIndex ==
-    /\ mode = "open" /\ ~Blocked /\ cut.st = "pinned" /\ pub.step = 0
+    /\ mode = "open" /\ cut.st = "pinned" /\ pub.step = 0
     /\ LET f == man.gen + 2
        IN /\ files' = [files EXCEPT ![f] = 1]
           /\ \E move \in SUBSET {1, 2} :
@@ -274,9 +289,13 @@ WriteIndex ==
                                   !.idx = [i \in 1..3 |-> IF i = 3 \/ i \in move THEN f ELSE man.idx[i]]]
     /\ UNCHANGED <<seg, slot, mode, top, head, sent, w, cur, mk, pub, man, end, ghost>>
 
+\* The covered commits are acknowledged, and the segment that follows them is whole.
+CutAcked == Len(acked) >= Len(cut.base) \/ Mutant = "publish_before_ack"
+CutRotated == mk.n = 0 \/ Mutant \in {"publish_before_ack", "publish_before_rotated"}
+
 \* The directory's sync settles the packs and the index file. Commits have run since the pin.
 Publish ==
-    /\ mode = "open" /\ ~Blocked /\ cut.st = "indexed" /\ pub.step = 0
+    /\ mode = "open" /\ CutAcked /\ CutRotated /\ cut.st = "indexed" /\ pub.step = 0
     /\ files' = SyncFiles /\ slot' = SyncSlots(slot) /\ seg' = SyncNames(seg)
     /\ pub' = [step |-> 1, slot |-> (man.gen + 1) % 2,
                m |-> [gen |-> man.gen + 1, first |-> cut.seg, idx |-> cut.idx,
@@ -319,7 +338,7 @@ LateMirror ==
 Unnamed == {f \in Files : files[f] # 0 /\ f < man.idx[3] /\ f \notin Range(man.idx)}
 \* They go first, as `queue_removals` puts packs before segments.
 RemoveIndex ==
-    /\ mode = "open" /\ ~Blocked
+    /\ mode = "open"
     /\ \E f \in Unnamed :
         /\ \A g \in Unnamed : f <= g
         /\ files' = [files EXCEPT ![f] = 0]
@@ -327,7 +346,7 @@ RemoveIndex ==
 
 \* One covered segment and its END, oldest first.
 Remove ==
-    /\ mode = "open" /\ ~Blocked /\ Unnamed = {}
+    /\ mode = "open" /\ Unnamed = {}
     /\ \E n \in Segs :
         /\ n < man.first /\ seg[n].j # 0
         /\ \A k \in 1..(n-1) : seg[k].j = 0
@@ -525,7 +544,7 @@ DamageSlot ==
 Next ==
     \/ Commit \/ Write \/ Durable \/ WriteEnd \/ Ack \/ Late \/ SyncEnd
     \/ ZeroStep \/ ZerosLand
-    \/ Create \/ Pin \/ Rotated \/ WriteIndex \/ Publish \/ Slots \/ Install \/ LateMirror \/ Remove \/ RemoveIndex
+    \/ Create \/ Pin \/ Rotate \/ Rotated \/ WriteIndex \/ Publish \/ Slots \/ Install \/ LateMirror \/ Remove \/ RemoveIndex
     \/ Select \/ ReadJournal \/ Mirror \/ Retire \/ RecoveryPublished \/ Sweep \/ Open
     \/ ProcessDeath \/ PowerCut \/ DamageFrame \/ DamageSlot
 
@@ -550,6 +569,12 @@ IndexHeld ==
 \* No crash refuses an open. Only a damaged frame may.
 NoFalseCorrupt == /\ fault # "slots" /\ (fault = "journal" => damage = "frame")
                   /\ IndexHeld
+\* AP16 step 4: a cut publishes over acknowledged commits and a segment already durable.
+CutCovered ==
+    mode = "open" /\ pub.step > 0 =>
+        /\ cut.st = "publishing" => Len(acked) >= Len(cut.base)
+        /\ seg[pub.m.first].hdr = 1 /\ seg[pub.m.first].endd >= 0
+        /\ seg[pub.m.first].j = 2 /\ seg[pub.m.first].e = 2
 \* §3.4: a process death leaves no acknowledged frame whose damage goes unseen.
 DamageRefused == fault # "silent"
 \* §3.4: past a whole END, at most end_groups groups are at risk.
@@ -558,6 +583,7 @@ LossBounded == fault # "unbounded"
 \* Reachability witnesses (violated means reached).
 NoGroupOnZeros == ~(mode = "open" /\ w.ph = "written" /\ seg[cur].z = 1)
 NoCommitInCut == ~(mode = "open" /\ pub.step = 4 /\ Len(head) > Len(pub.m.base))
+NoCommitInRotation == ~(mode = "open" /\ mk.n # 0 /\ Len(head) > Len(cut.base))
 NoSplitSlots  == ~(mode = "retire" /\ pub.step = 3 /\ pub.m.gen > slot[1 - pub.slot].v.gen
                    /\ slot[1 - pub.slot].v.gen > 0)
 NoIdleRetire  == ~(mode = "retire" /\ pub.step = 1)
