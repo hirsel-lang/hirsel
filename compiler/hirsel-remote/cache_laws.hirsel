@@ -598,6 +598,255 @@ fn cross_depot(kind: Depot, top: Dir) -> Result[(), String] waits {
     Ok(())
 }
 
+// One build as the command line runs it: read what the depot has, make the rest, publish that.
+// `stored` gets each pack the depot was sent and how it answered.
+fn build(
+    kind: Depot,
+    d: Dir,
+    remote: cli.depot_cache.Remote,
+    builder: cli.depot_cache.Builder,
+    program: cli.depot_cache.Program,
+    parts: List[cli.depot_cache.Member],
+    mut stored: List[(Bytes, u16)],
+    refuse: scoped fn(cli.depot_cache.Ask) -> bool,
+) -> Result[(), String] waits {
+    let key = cli.depot_cache.builder_key(builder)
+    let ask = scoped fn(ask: cli.depot_cache.Ask) -> Result[cli.depot_cache.Answer, String] waits {
+        if refuse(ask) {
+            return Ok(cli.depot_cache.Answer(status: 403, tag: None, body: []))
+        }
+        let got = answer(kind, d, key, ask)?
+        if let Some(data) = view ask.body {
+            if string.starts_with(ask.path, "/m/p/") {
+                list.push(mut stored, (clone(data), got.status))
+            }
+        }
+        Ok(take got)
+    }
+    let got = cli.depot_cache.receive(
+        remote,
+        program,
+        scoped fn(_: Bytes) -> bool {
+            false
+        },
+        ask,
+    )?
+    let mut all: List[Bytes] = []
+    let mut made: List[cli.depot_cache.Member] = []
+    for part in parts {
+        list.push(mut all, clone(part.fingerprint))
+        if !std.list.any(
+            got,
+            scoped fn(other: cli.depot_cache.Member) -> bool {
+                other.fingerprint == part.fingerprint
+            },
+        ) {
+            list.push(mut made, clone(part))
+        }
+    }
+    let mut oversized: List[cli.depot_cache.Oversized] = []
+    cli.depot_cache.publish(
+        remote,
+        builder,
+        program,
+        all,
+        made,
+        7,
+        mut oversized,
+        scoped fn() -> bool {
+            false
+        },
+        ask,
+    )
+}
+
+// The directory a depot keeps a pack's file in, and the file's name.
+fn pack_file(kind: Depot, d: Dir, data: Bytes) -> (Dir, String) waits {
+    let hash = std.sha256.hex(data)
+    match kind {
+        Served => (d, "p-\(hash)"),
+        Directory => (result.unwrap(host.open_dir(d, "m/p")), take hash),
+    }
+}
+
+type Harm: key = Flipped | Short | Gone
+
+/// A build that has to make a listed record again stores it again, whichever record it is and
+/// whatever happened to it. Intact records are never sent twice, and neither is one the depot
+/// only refused to send.
+@test
+fn a_damaged_record_is_published_again(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let top = result.unwrap(std.dir.create_temp(root, mut name))
+    let builder = seeded(9)
+    let key = cli.depot_cache.builder_key(builder)
+    let app = compiled(b"app", b"one")
+    let parts: List[cli.depot_cache.Member] = [member(1, 40), member(2, 900), member(3, 300)]
+    let mut members_list: Bytes = []
+    for part in parts {
+        list.append(mut members_list, part.fingerprint)
+    }
+    let open = scoped fn(_: cli.depot_cache.Ask) -> bool {
+        false
+    }
+    let mut round = 0u64
+    for kind in [Served, Directory] {
+        for harm in [Flipped, Short, Gone] {
+            for hurt in [clone(parts[0].data), clone(parts[1].data), clone(members_list)] {
+                round += 1
+                let room = scoped fn(child: String) -> Dir waits {
+                    result.unwrap(std.dir.create_dir_all(top, "\(round)/\(child)"))
+                }
+                let depot = room("depot")
+                let own = trusting(room("own"), [clone(key)])
+                let mut sent: List[(Bytes, u16)] = []
+                result.unwrap(build(kind, depot, own, builder, app, parts, mut sent, open))
+                assert(list.len(sent) == 1 && sent[0].1 == 201)
+                // The next build finds the pack listed and keeps its index.
+                result.unwrap(build(kind, depot, own, builder, app, parts, mut sent, open))
+                assert(list.len(sent) == 1)
+
+                let whole = clone(sent[0].0)
+                let at = option.unwrap(std.list.find_bytes(whole, 0, hurt))
+                let (files, file) = pack_file(kind, depot, whole)
+                match harm {
+                    Flipped => {
+                        let mut data = clone(whole)
+                        data[at + 5] ^= 1
+                        result.unwrap(std.file.replace(files, file, data))
+                    },
+                    Short => result
+                        .unwrap(std.file.replace(files, file, list.slice(whole, 0, at + 5))),
+                    Gone => result.unwrap(std.file.remove(files, file)),
+                }
+
+                // Reads refused for now say nothing about what is stored.
+                let refused = build(
+                    kind,
+                    depot,
+                    own,
+                    builder,
+                    app,
+                    parts,
+                    mut sent,
+                    scoped fn(ask: cli.depot_cache.Ask) -> bool {
+                        option.is_some(ask.range)
+                    },
+                )
+                assert(result.is_ok(refused) && list.len(sent) == 1)
+
+                let mut tries = 0u64
+                let mut asked = 0u64
+                loop {
+                    let fresh = trusting(room("reader-\(tries)"), [clone(key)])
+                    if same_members(download(kind, depot, fresh, key, app, [], mut asked), parts) {
+                        break
+                    }
+                    // Only the member list hides damage behind it, so two builds always do.
+                    assert(tries < 2)
+                    tries += 1
+                    result.unwrap(build(kind, depot, own, builder, app, parts, mut sent, open))
+                }
+                assert(tries != 0)
+                if harm == Flipped {
+                    assert(list.len(sent) == 2)
+                    for data in [clone(parts[0].data), clone(parts[1].data), clone(parts[2].data)] {
+                        let again = option.is_some(std.list.find_bytes(sent[1].0, 0, data))
+                        assert(again == (data == hurt))
+                    }
+                }
+                let healed = list.len(sent)
+                result.unwrap(build(kind, depot, own, builder, app, parts, mut sent, open))
+                assert(list.len(sent) == healed)
+            }
+        }
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+/// The bytes at a pack's path count as that pack only if they are. An upload that stopped before
+/// its catalog finds them intact, or replaces them, before it lists the pack.
+@test
+fn an_upload_replaces_other_bytes_at_its_packs_path(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let top = result.unwrap(std.dir.create_temp(root, mut name))
+    let builder = seeded(10)
+    let key = cli.depot_cache.builder_key(builder)
+    let app = compiled(b"app", b"one")
+    let parts: List[cli.depot_cache.Member] = [member(1, 40), member(2, 900)]
+    for kind in [Served, Directory] {
+        for harm in 0u64 .. 7 {
+            let room = scoped fn(child: String) -> Dir waits {
+                result.unwrap(std.dir.create_dir_all(top, "\(kind==Served)-\(harm)/\(child)"))
+            }
+            let depot = room("depot")
+            let own = trusting(room("own"), [clone(key)])
+            let mut sent: List[(Bytes, u16)] = []
+            let stopped = build(
+                kind,
+                depot,
+                own,
+                builder,
+                app,
+                parts,
+                mut sent,
+                scoped fn(ask: cli.depot_cache.Ask) -> bool {
+                    option.is_some(ask.body) && string.starts_with(ask.path, "/m/c/")
+                },
+            )
+            assert(result.is_err(stopped) && list.len(sent) == 1 && sent[0].1 == 201)
+            let whole = clone(sent[0].0)
+            let size = list.len(whole)
+            let (files, file) = pack_file(kind, depot, whole)
+            let mut data = clone(whole)
+            match harm {
+                0 => {},
+                1 => list.clear(mut data),
+                2 => {
+                    data = clone(list.slice(whole, 0, size / 2))
+                },
+                3 => {
+                    data = clone(list.slice(whole, 0, size - 1))
+                },
+                4 => {
+                    data[30] ^= 1
+                },
+                5 => {
+                    data[size - 100] ^= 1
+                },
+                _ => list.push(mut data, 0),
+            }
+            result.unwrap(std.file.replace(files, file, data))
+            result
+                .unwrap(build(
+                kind,
+                depot,
+                own,
+                builder,
+                app,
+                parts,
+                mut sent,
+                scoped fn(_: cli.depot_cache.Ask) -> bool {
+                    false
+                },
+            ))
+            let expected = if harm == 0 {
+                412u16
+            } else {
+                201u16
+            }
+            assert(list.len(sent) == 2 && sent[1].0 == whole && sent[1].1 == expected)
+            let mut held: Bytes = []
+            result.unwrap(std.file.read_bounded(files, mut held, file, 65536))
+            assert(held == whole)
+            let mut asked = 0u64
+            let reader = trusting(room("reader"), [clone(key)])
+            assert(same_members(download(kind, depot, reader, key, app, [], mut asked), parts))
+        }
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
 @test
 fn a_missing_pack_restarts_the_upload_once(root: Dir) waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)

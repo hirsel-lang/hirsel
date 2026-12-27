@@ -122,18 +122,25 @@ pub fn handle(
         limit,
         req,
         req.body,
-        scoped fn(
-            name: String,
-            op: Operation,
-        ) -> Result[Option[(Shared[Bytes], String)], u16] waits {
+        scoped fn(name: String, op: Operation) -> Result[Held, u16] waits {
             if let Commit(_, _) = op {
                 std.file.replace(d, name, req.body) ?=> |_| 500u16
-                return Ok(None)
+                return Ok(Nothing)
             }
             let Some(take data) = read(d, name, limit)? else {
-                return Ok(None)
+                return Ok(Nothing)
             }
-            Ok(Some((shared.new(take data), "")))
+            // A read sends what is stored and its client checks it. A pack to be written is
+            // compared with its name here.
+            if let Some(
+                hash,
+            ) = string.strip_prefix(
+                req.path,
+                "/m/p/",
+            ) && req.method == "PUT" && std.sha256.hex(data) != hash {
+                return Ok(Damaged(""))
+            }
+            Ok(Intact(shared.new(take data), ""))
         },
         scoped fn(data: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
             Ok(packs.prove(packs.Claim(body: shared.share(data), signer: clone(signer))))
@@ -152,6 +159,10 @@ pub fn handle(
 
 pkg type Operation = Fetch(Option[String]) | Commit(Option[String], String)
 
+/// What a backing store has under a name, with its version. `Damaged` bytes are not the pack
+/// their name says, so the pack is missing, and a write of it replaces that version.
+pkg type Held = Nothing | Damaged(String) | Intact(Shared[Bytes], String)
+
 // A backing store's opaque version guards the write transaction. Clients
 // always see SHA-256 entity tags, regardless of the backend's ETag format.
 pkg fn backed(
@@ -159,7 +170,7 @@ pkg fn backed(
     limit: u64,
     req: wire.Request,
     body: Shared[Bytes],
-    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+    access: scoped fn(String, Operation) -> Result[Held, u16] waits,
     prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
     dispatch(
@@ -180,7 +191,7 @@ fn dispatch(
     limit: u64,
     req: wire.Request,
     body: Bytes,
-    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+    access: scoped fn(String, Operation) -> Result[Held, u16] waits,
     prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
     incoming: scoped fn() -> Result[packs.Proof, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
@@ -204,7 +215,15 @@ fn dispatch(
     let catalog = option.is_none(expected)
     let mut version: Option[String] = None
     let mut previous: Option[Shared[Bytes]] = None
-    if let Some((take data, take etag)) = access(name, Fetch(clone(expected)))? {
+    let current = match access(name, Fetch(clone(expected)))? {
+        Nothing => None,
+        Damaged(take etag) => {
+            version = Some(take etag)
+            None
+        },
+        Intact(take data, take etag) => Some((take data, take etag)),
+    }
+    if let Some((take data, take etag)) = take current {
         version = Some(take etag)
         if !catalog && req.method != "GET" {
             return Error(412)
@@ -260,8 +279,9 @@ fn dispatch(
                     continue
                 }
             }
-            let Some(
-                (pack, _),
+            let Intact(
+                pack,
+                _,
             ) = access("\(prefix)p-\(listing.digest)", Fetch(Some(clone(listing.digest))))? else {
                 return Error(409)
             }
@@ -291,7 +311,7 @@ fn commit(
     name: String,
     version: Option[String],
     digest: String,
-    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+    access: scoped fn(String, Operation) -> Result[Held, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
     let _ = access(name, Commit(clone(version), clone(digest)))?
     let mut answer = wire.reply(201)

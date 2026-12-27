@@ -2759,7 +2759,9 @@ every entry's SHA-256; a reader requires exactly the keys it lists, so a pack
 is refused when any signature fails. The ML-DSA-87 algorithm tag is reserved
 and refused. A pack of an older format is refused. An HTTP depot answers `GET` with `Range` (206), tags a catalog
 with an `ETag` and answers `If-None-Match` (304), and refuses with 412 a `PUT`
-whose `If-None-Match: *` or `If-Match` does not hold. If a catalog `PUT`
+whose `If-None-Match: *` or `If-Match` does not hold. A stored file that does not
+hash to the name of its pack is not that pack: `If-None-Match: *` holds and the
+`PUT` replaces it, so a 412 there means the pack is stored intact. If a catalog `PUT`
 returns 409 because a pack is missing, the publisher uploads its packs
 again and retries the catalog once with the same condition. A 404 on a
 pack range read is a cache miss.
@@ -2844,7 +2846,10 @@ The following trust rules apply.
   what it built itself when it ends, in the background: the entries its own
   catalog does not list yet, as new packs, then the catalog extended by a
   conditional write, read again and retried when another writer moved it
-  first. A request that exits waits for its writes up to [`host.remote.drain_s`](../launch-settings.md#host-remote-drain-s)
+  first. If the builder also trusts its own key and had to make an entry that
+  its catalog lists, it reads that entry back and uploads it again if every
+  stored copy is damaged or gone. A reader tries the other packs that list an
+  entry when one copy fails its check. A request that exits waits for its writes up to [`host.remote.drain_s`](../launch-settings.md#host-remote-drain-s)
   and drops the rest; a request `hirsel serve` answers never waits for them. A
   401 or 403 on a write stops the request's writes and none of its reads. A
   received record is never signed again.

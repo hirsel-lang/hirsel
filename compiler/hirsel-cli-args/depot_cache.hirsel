@@ -29,9 +29,14 @@ type Catalog {
 
 type Shelved {
     path: String,
+    kept: String,
     index: Bytes,
     layout: depot_pack.Layout,
 }
+
+// What the packs that list a record gave for it. A record stays `Lost` until one gives it intact,
+// or one was not read at all.
+type Copy = Lost | Unread | Intact(Bytes)
 
 /// One native member of a program: its content fingerprint and its encoding.
 pub type Member {
@@ -270,9 +275,10 @@ fn load_index(
     }
     let path = pack_path(space, listed.digest)
     let name = kept_index(listed)
-    if let Some(take data) = read_kept(r, "\(dir)/\(name)", size) {
+    let kept = "\(dir)/\(name)"
+    if let Some(take data) = read_kept(r, kept, size) {
         if let Some(layout) = depot_pack.check_index(data, listed.size, key) {
-            return Ok(Some(Shelved(path: take path, index: take data, layout)))
+            return Ok(Some(Shelved(path: take path, kept: take kept, index: take data, layout)))
         }
     }
     let answer = ask(Ask(
@@ -295,7 +301,7 @@ fn load_index(
         write_kept(r, dir, name, answer.body)
     }
     let Answer(body: take index, ..) = take answer
-    Ok(Some(Shelved(path: take path, index: take index, layout)))
+    Ok(Some(Shelved(path: take path, kept: take kept, index: take index, layout)))
 }
 
 fn forget_unlisted(r: Remote, dir: String, packs: List[depot_pack.Listed]) waits {
@@ -326,16 +332,29 @@ fn shelve(
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[Catalog, String] waits {
     let catalog = refresh(r, write, space, key, ask)?
+    load_indexes(r, write, space, key, catalog.packs, mut shelf, ask)?
+    if write {
+        forget_unlisted(r, kept_dir(r, space, key), catalog.packs)
+    }
+    Ok(take catalog)
+}
+
+fn load_indexes(
+    r: Remote,
+    write: bool,
+    space: String,
+    key: Bytes,
+    packs: List[depot_pack.Listed],
+    mut shelf: List[Shelved],
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[(), String] waits {
     let dir = kept_dir(r, space, key)
-    for pack in catalog.packs {
+    for pack in packs {
         if let Some(take loaded) = load_index(r, write, space, key, dir, pack, ask)? {
             list.push(mut shelf, take loaded)
         }
     }
-    if write {
-        forget_unlisted(r, dir, catalog.packs)
-    }
-    Ok(take catalog)
+    Ok(())
 }
 
 fn find(pack: Shelved, name: Bytes) -> Option[u64] {
@@ -355,14 +374,14 @@ fn find(pack: Shelved, name: Bytes) -> Option[u64] {
     None
 }
 
-// The records at the given rows of one pack, each checked against its signed digest. A refused
-// or damaged range only leaves its records out.
+// The records at the given rows of one pack, each checked against its signed digest. Damaged,
+// short and absent bytes leave a record as it was. One over a limit or refused is `Unread`.
 fn read_rows(
     pack: Shelved,
     take rows: List[(u64, u64)],
     limits: Limits,
     mut budget: u64,
-    mut found: List[Option[Bytes]],
+    mut found: List[Copy],
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[(), String] waits {
     let mut wanted: List[(u64, u64)] = []
@@ -371,6 +390,8 @@ fn read_rows(
         if size <= limits.record_bytes && size <= budget {
             budget -= size
             list.push(mut wanted, (row, slot))
+        } else {
+            found[slot] = Unread
         }
     }
     std.list.sort(
@@ -407,13 +428,44 @@ fn read_rows(
                 let at = depot_pack.row_at(pack.index, row) - start
                 let data = list.slice(answer.body, at, at + depot_pack.row_size(pack.index, row))
                 if depot_pack.digest(data) == depot_pack.row_hash(pack.index, pack.layout, row) {
-                    found[wanted[i].1] = Some(clone(data))
+                    found[wanted[i].1] = Intact(clone(data))
                 }
+            }
+        } else if answer.status != 206 && answer.status != 404 && answer.status != 416 {
+            for i in first .. next {
+                found[wanted[i].1] = Unread
             }
         }
         first = next
     }
     Ok(())
+}
+
+// One copy of each named record. A pack is asked only for what no pack before it gave.
+fn gather(
+    shelf: List[Shelved],
+    names: List[Bytes],
+    limits: Limits,
+    mut budget: u64,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[List[Copy], String] waits {
+    let mut found: List[Copy] = []
+    for _ in names {
+        list.push(mut found, Lost)
+    }
+    for pack in shelf {
+        let mut rows: List[(u64, u64)] = []
+        for i in 0u64 .. list.len(names) {
+            if let Intact(_) = view found[i] {
+                continue
+            }
+            if let Some(at) = find(pack, names[i]) {
+                list.push(mut rows, (at, i))
+            }
+        }
+        read_rows(pack, take rows, limits, mut budget, mut found, ask)?
+    }
+    Ok(take found)
 }
 
 // Every program record starts with its program. The rest of its name is a digest prefix of the
@@ -485,20 +537,16 @@ pub fn receive_members(
         return Ok(take members)
     }
     let mut budget = r.settings.limits.work_bytes
-    let mut listed: List[Option[Bytes]] = [None]
+    let mut listed: List[Copy] = [Lost]
     read_rows(shelf[pack], [(row, 0)], r.settings.limits, mut budget, mut listed, ask)?
-    let Some(rows) = view listed[0] else {
+    let Intact(rows) = view listed[0] else {
         return Ok(take members)
     }
     if list.len(rows) % DIGEST != 0 {
         return Ok(take members)
     }
     let mut wanted: List[Bytes] = []
-    let mut found: List[Option[Bytes]] = []
-    let mut places: List[List[(u64, u64)]] = []
-    for _ in shelf {
-        list.push(mut places, [])
-    }
+    let mut names: List[Bytes] = []
     let mut seen: Map[Bytes, bool] = map.new()
     for i in 0u64 .. list.len(rows) / DIGEST {
         let fingerprint = list.slice(rows, i * DIGEST, i * DIGEST + DIGEST)
@@ -506,21 +554,12 @@ pub fn receive_members(
             continue
         }
         map.insert(mut seen, clone(fingerprint), true)
-        let name = member_name(program, fingerprint)
-        for j in 0u64 .. list.len(shelf) {
-            if let Some(at) = find(shelf[j], name) {
-                list.push(mut places[j], (at, list.len(wanted)))
-                list.push(mut wanted, clone(fingerprint))
-                list.push(mut found, None)
-                break
-            }
-        }
+        list.push(mut names, member_name(program, fingerprint))
+        list.push(mut wanted, clone(fingerprint))
     }
-    for j in 0u64 .. list.len(shelf) {
-        read_rows(shelf[j], clone(places[j]), r.settings.limits, mut budget, mut found, ask)?
-    }
+    let found = gather(shelf, names, r.settings.limits, mut budget, ask)?
     for i in 0u64 .. list.len(wanted) {
-        if let Some(data) = view found[i] {
+        if let Intact(data) = view found[i] {
             list.push(mut members, Member(fingerprint: clone(wanted[i]), data: clone(data)))
         }
     }
@@ -564,26 +603,86 @@ fn oversized_entry(limits: Limits, entry: String, size: u64) -> Option[Oversized
     Some(Oversized(entry: clone(entry), size, setting: clone(setting), limit))
 }
 
-// Splits what the builder's own packs lack into packs of at most `blob_bytes` of entries. An
-// entry that no pack may hold goes to `oversized` instead.
+fn shelved(shelf: List[Shelved], name: Bytes) -> bool {
+    std.list.any(
+        shelf,
+        scoped fn(pack: Shelved) -> bool {
+            option.is_some(find(pack, name))
+        },
+    )
+}
+
+// The names of the listed records `members` shows to be damaged. A builder that trusts its own
+// key asked for every member the latest record names, so having to make one again is the sign to
+// read it back. Any other upload reads nothing here.
+fn damaged(
+    r: Remote,
+    key: Bytes,
+    shelf: List[Shelved],
+    program: Program,
+    members: List[Member],
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[Map[Bytes, bool], String] waits {
+    let mut lost: Map[Bytes, bool] = map.new()
+    if !std.list.contains(r.settings.trusted, key) {
+        return Ok(take lost)
+    }
+    let mut made: Map[Bytes, Bytes] = map.new()
+    for part in members {
+        let name = member_name(program, part.fingerprint)
+        if shelved(shelf, name) {
+            map.insert(mut made, clone(part.fingerprint), take name)
+        }
+    }
+    if map.len(made) == 0 {
+        return Ok(take lost)
+    }
+    let Some((pack, row)) = newest(shelf, program) else {
+        return Ok(take lost)
+    }
+    let mut budget = r.settings.limits.work_bytes
+    let mut listed: List[Copy] = [Lost]
+    read_rows(shelf[pack], [(row, 0)], r.settings.limits, mut budget, mut listed, ask)?
+    let rows = match view listed[0] {
+        Intact(data) => data,
+        Lost => {
+            map.insert(mut lost, clone(depot_pack.row_name(shelf[pack].index, row)), true)
+            return Ok(take lost)
+        },
+        Unread => return Ok(take lost),
+    }
+    let mut names: List[Bytes] = []
+    for i in 0u64 .. list.len(rows) / DIGEST {
+        if let Some(name) = map.get(made, list.slice(rows, i * DIGEST, i * DIGEST + DIGEST)) {
+            list.push(mut names, clone(name))
+        }
+    }
+    let found = gather(shelf, names, r.settings.limits, mut budget, ask)?
+    for i in 0u64 .. list.len(names) {
+        match view found[i] {
+            Lost => map.insert(mut lost, clone(names[i]), true),
+            Intact(_) | Unread => {},
+        }
+    }
+    Ok(take lost)
+}
+
+// Splits what the builder's own packs lack, and what is `lost` in them, into packs of at most
+// `blob_bytes` of entries. An entry that no pack may hold goes to `oversized` instead.
 fn missing(
     r: Remote,
     shelf: List[Shelved],
     program: Program,
     fingerprints: List[Bytes],
     members: List[Member],
+    lost: Map[Bytes, bool],
     now_ms: u64,
     mut oversized: List[Oversized],
 ) -> List[List[depot_pack.Entry]] {
     let mut entries: List[depot_pack.Entry] = []
     for part in members {
         let name = member_name(program, part.fingerprint)
-        if std.list.any(
-            shelf,
-            scoped fn(pack: Shelved) -> bool {
-                option.is_some(find(pack, name))
-            },
-        ) {
+        if shelved(shelf, name) && !map.contains(lost, name) {
             continue
         }
         if let Some(
@@ -600,9 +699,16 @@ fn missing(
         list.push(mut entries, depot_pack.Entry(name: take name, payload: clone(part.data)))
     }
     let mut name = program_name(program)
-    let recorded = match newest(shelf, program) {
-        Some((i, j)) => list.slice(depot_pack.row_name(shelf[i].index, j), 0, 24) == name,
-        None => false,
+    let mut recorded = false
+    let mut stamp = now_ms
+    if let Some((i, j)) = newest(shelf, program) {
+        let row = depot_pack.row_name(shelf[i].index, j)
+        if list.slice(row, 0, 24) == name {
+            recorded = !map.contains(lost, row)
+            // A reader takes the latest record, so one that replaces another has to be later.
+            let last: u64 = list.word_be(row, 24)
+            stamp = order.max(now_ms, int.saturating_add(last, 1))
+        }
     }
     let mut rows: Bytes = []
     for fingerprint in fingerprints {
@@ -617,7 +723,7 @@ fn missing(
         ) {
             list.push(mut oversized, take over)
         } else {
-            list.put_word_be(mut name, now_ms)
+            list.put_word_be(mut name, stamp)
             list.push(mut entries, depot_pack.Entry(name: take name, payload: take rows))
         }
     }
@@ -654,6 +760,7 @@ fn store_packs(
         }
         let data = depot_pack.seal_pack(clone(entries), b.public, sign)
         let digest = depot_pack.digest(data)
+        // 412 says the depot holds these very bytes: it replaces any others at a pack's path.
         let answer = ask(Ask(
             path: pack_path(space, digest),
             range: None,
@@ -676,10 +783,11 @@ fn store_packs(
     Ok(take added)
 }
 
-/// Writes the members this builder's own catalog lacks as new packs, then the catalog that
-/// lists them, again whenever another writer moved it first. A depot that deleted an old pack
-/// before the catalog listed it gets the packs once more. Every entry over a size limit is left
-/// out and added to `oversized`, whether or not the rest is stored. An error says why it stopped.
+/// Writes the members this builder's own catalog lacks, and those damaged in every pack it lists,
+/// as new packs, then the catalog that lists them, again whenever another writer moved it first.
+/// A depot that deleted an old pack before the catalog listed it gets the packs once more. Every
+/// entry over a size limit is left out and added to `oversized`, whether or not the rest is
+/// stored. An error says why it stopped.
 pub fn publish(
     r: Remote,
     b: Builder,
@@ -695,7 +803,22 @@ pub fn publish(
     let path = catalog_path(r.domain, space, b.public)
     let mut shelf: List[Shelved] = []
     let mut current = shelve(r, true, space, b.public, mut shelf, ask)?
-    let packs = missing(r, shelf, program, fingerprints, members, now_ms, mut oversized)
+    let lost = damaged(r, b.public, shelf, program, members, ask)?
+    if map.len(lost) != 0 {
+        // The damage may reach a pack's index, which only the kept copy would hide. A pack whose
+        // index no reader can load holds nothing.
+        for pack in shelf {
+            for (name, _) in lost {
+                if option.is_some(find(pack, name)) {
+                    let _ = std.file.remove(r.keep, pack.kept)
+                    break
+                }
+            }
+        }
+        list.clear(mut shelf)
+        load_indexes(r, true, space, b.public, current.packs, mut shelf, ask)?
+    }
+    let packs = missing(r, shelf, program, fingerprints, members, lost, now_ms, mut oversized)
     if list.is_empty(packs) {
         return Ok(())
     }
@@ -753,7 +876,16 @@ pub fn publish(
     Error("other writers kept moving this builder's catalog")
 }
 
-/// Answers from a depot kept as a directory. `write` replaces one file atomically, and its
+// Whether `rel` is a pack's path and names bytes other than those of `tag`.
+fn mislaid(rel: String, tag: String) -> bool {
+    let Some((space, name)) = std.string.rsplit_once(rel, "/") else {
+        return false
+    }
+    (space == "p" || string.ends_with(space, "/p")) && tag != "\"\(name)\""
+}
+
+/// Answers from a depot kept as a directory. A write that asks for an absent pack also replaces
+/// a file that is not the pack its path names. `write` replaces one file atomically, and its
 /// caller holds the directory's lock across the whole call.
 pub fn directory_answer(
     at: Option[Dir],
@@ -814,7 +946,10 @@ pub fn directory_answer(
         return Ok(Answer(status: 200, tag: take tag, body: take data))
     }
     let holds = match view want.when {
-        Absent => option.is_none(tag),
+        Absent => match view tag {
+            Some(current) => mislaid(rel, current),
+            None => true,
+        },
         Same(known) => tag == Some(clone(known)),
         depot_cache.Always | depot_cache.Changed(..) => false,
     }
