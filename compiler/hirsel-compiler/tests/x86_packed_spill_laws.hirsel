@@ -741,7 +741,6 @@ fn wide_rounds(m: member.Member) -> u64 {
     found
 }
 
-// One mask of a pair's lanes each turn.
 // Two vectors of products added to a buffer of bytes each turn.
 fn mixed_kernel() -> String {
     #|fn f(from: Inline[u8, 512], mut out: Inline[u8, 512], gain: f32, n: u64) noalloc {
@@ -761,6 +760,28 @@ fn mixed_kernel() -> String {
     #|
 }
 
+// The same over lists. A turn is checked first, so a second copy of the loop keeps those checks.
+fn mixed_bytes() -> String {
+    #|fn f(from: Bytes, mut out: Bytes, gain: f32) noalloc {
+    #|    let volume: Simd[f32, 8] = simd.splat(gain)
+    #|    for i in 0u64 .. list.len(from) / 64 {
+    #|        let q = i * 64
+    #|        let _: Simd[u8, 32] = list.lanes(out, q + 32)
+    #|        let _: Simd[u8, 32] = list.lanes(from, q + 32)
+    #|        let x0 = simd.from_bits((simd.cast((list.lanes(from, q) : Simd[u8, 32])) : Simd[u32, 8]))
+    #|        let x1 = simd.from_bits((simd.cast((list.lanes(from, q + 32) : Simd[u8, 32])) : Simd[u32, 8]))
+    #|        let a0 = simd.from_bits((simd.cast((list.lanes(out, q) : Simd[u8, 32])) : Simd[u32, 8]))
+    #|        let a1 = simd.from_bits((simd.cast((list.lanes(out, q + 32) : Simd[u8, 32])) : Simd[u32, 8]))
+    #|        let y0 = simd.add(a0, simd.mul(x0, volume))
+    #|        let y1 = simd.add(a1, simd.mul(x1, volume))
+    #|        list.set_lanes(mut out, q, (simd.cast(simd.to_bits(y0)) : Simd[u8, 32]))
+    #|        list.set_lanes(mut out, q + 32, (simd.cast(simd.to_bits(y1)) : Simd[u8, 32]))
+    #|    }
+    #|}
+    #|
+}
+
+// One mask of a pair's lanes each turn.
 fn mask_kernel(item: String, lanes: u64) -> String {
     "fn f(a: List[\(item)], k: Simd[\(item), \(lanes)], n: u64) -> u64 noalloc {\n    let mut s = 0u64\n    for i in 0u64 .. n {\n        let v: Simd[\(item), \(lanes)] = list.lanes(a, (i & 7) * \(lanes))\n        s = int.wrapping_add(int.wrapping_mul(s, 3), simd.bitmask(simd.eq(v, k)))\n    }\n    s\n}\n"
 }
@@ -1050,11 +1071,53 @@ fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
     }
 }
 
+// How many times `m` copies a 256-bit register through `vpor` with itself.
+fn self_copies(m: member.Member) -> u64 {
+    let code = code_of(m)
+    let mut found = 0u64
+    for i in decoded(code) {
+        let k = i.at
+        let (last, high) = if code[k] == 0xC5 {
+            (k + 1, 0u8)
+        } else if code[k] == 0xC4 && code[k + 1] & 31 == 1 {
+            (k + 2, (~code[k + 1] >> 5 & 1) << 3)
+        } else {
+            continue
+        }
+        let rm = code[last + 2]
+        if code[last] & 4 != 0
+            && code[last + 1] == 0xEB
+            && rm >> 6 == 3
+            && ~code[last] >> 3 & 15 == rm & 7 | high {
+            found += 1
+        }
+    }
+    found
+}
+
+@test
+fn x86_two_vectors_stored_in_a_turn_share_one_nan_test() {
+    let b = compiled_packed_body(mixed_bytes())
+    let (m, _) = encoded_body(b)
+    for code in [m, encoded_v3(b)] {
+        let mut tests = 0u64
+        for op in ymm_opcodes(code) {
+            if op == 0x20E {
+                tests += 1
+            }
+        }
+        // One in the loop that keeps its checks and one in the loop that needs none.
+        assert(tests == 2, "\(tests) tests")
+        assert(self_copies(code) == 0)
+    }
+}
+
 // A list built here leaves a register fewer, so a half is reloaded between its address and its store.
-// Taking the address of one slot leaves every slot to be stored where it is written.
-fn take_address(mut p: machine.Plan) {
+// Taking the address of a slot leaves the slots it reaches, those above it, to be stored where they
+// are written.
+fn take_address(mut p: machine.Plan, slot: u64) {
     let last = list.len(p.blocks) - 1
-    list.insert(mut p.blocks[last].ops, 0, machine.Lea(dst: machine.R10, slot: 8))
+    list.insert(mut p.blocks[last].ops, 0, machine.Lea(dst: machine.R10, slot: slot))
     list.insert(mut p.blocks[last].ops, 1, machine.Store(src: 0))
 }
 
@@ -1113,10 +1176,33 @@ fn x86_wide_loops_accept_a_reload_after_the_address_it_is_stored_to() {
         }
     }
     assert(late == 1)
-    for addressed in [false, true] {
+    let mut top = 1u64 << 32
+    let mut bottom = 0u64
+    for block in view p.blocks {
+        for o in view block.ops {
+            if let machine.MovePack(dst: machine.Slot(s), ..) = o {
+                if s < top {
+                    top = s
+                }
+                if s > bottom {
+                    bottom = s
+                }
+            }
+        }
+    }
+    assert(top >= 24 && bottom > top)
+    for (
+        slot,
+        addressed,
+    ) in [
+        ((None : Option[u64]), false),
+        (Some(top - 16), false),
+        (Some(bottom - 8), true),
+        (Some(bottom), true),
+    ] {
         let mut q = clone(p)
-        if addressed {
-            take_address(mut q)
+        if let Some(s) = slot {
+            take_address(mut q, s)
         }
         // The runtime calls that grow the list are not part of this member.
         let m = result.unwrap(x86_64.encode_target(b, live, take q, 0, false))
