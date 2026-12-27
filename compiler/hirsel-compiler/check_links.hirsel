@@ -335,10 +335,77 @@ fn descriptor_type(m: source.syntax.Module, tys: List[u32], e: u32) -> u32 {
     tys[int.widen(arg(m, args, 0).value.index)]
 }
 
+// Read each unread body that `lay_out_descriptors` needs: those that name a function as a value, as
+// a described function has its row from there, and those a revision is made of.
+fn read_described(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    r: Recording,
+    local_base: List[u32],
+    mut stats: compile_stats.CheckStats,
+) -> Result[bool, Refusal] {
+    let revisions = list.contains(c.item.kind, CODE_REVISION)
+    if map.len(c.unread.rows) == 0 || !revisions && !list.contains(c.item.kind, CODE_IDENTITY) {
+        return Ok(true)
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let body = m.functions[i].body
+        if unread_flags(c.unread, body) & CALLABLE_SITES != 0
+            && !read_body(m, mut c, mut idx, r, local_base, body, mut stats)? {
+            return Ok(false)
+        }
+    }
+    if !revisions {
+        return Ok(true)
+    }
+    let decoder = data_decoder_fns(m)
+    let ends = outermost(m)
+    let mut made = no_reach(m, c)
+    // A value that is only dropped names its finalizer nowhere.
+    push_cleanups(m, true, mut made.work)
+    for (
+        _,
+        target,
+    ) in described_targets(m, c.item.kind, c.item.types, c.item.target, revision_types(m, c)) {
+        let _ = follow_from(m, c, decoder, ends, mut made, target, true)
+    }
+    for i in 0u64 .. list.len(made.functions) {
+        // A program that serves is linked with functions it does not name.
+        if (made.serves || made.functions[i])
+            && !signature_only(m.functions[i])
+            && !read_body(m, mut c, mut idx, r, local_base, m.functions[i].body, mut stats)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// A table laid out while an unread body names a function as a value could lack its row.
+fn need_described_read(c: Checked) {
+    for (_, row) in c.unread.rows {
+        if c.unread.saved[int.widen::[u32, u64](row) + 4] & CALLABLE_SITES != 0 {
+            fail("described the functions of an unread body")
+        }
+    }
+}
+
+// The types of the functions whose revisions the program asks for.
+fn revision_types(m: source.syntax.Module, c: Ctx) -> List[bool] {
+    let mut needed: List[bool] = ir.empty_list()
+    ir.fill(mut needed, list.len(c.tys), false)
+    for e in 0u64 .. list.len(c.item.kind) {
+        if c.item.kind[e] == CODE_REVISION {
+            needed[int.widen(descriptor_type(m, c.item.types, ir.narrow(e)))] = true
+        }
+    }
+    take needed
+}
+
 // List the revisions a build may refuse in the order it comes to them: those that the program
 // starting at `entry` asks for and that reach what no revision can hold. Linking costs as much as
 // a build of the function, so only these are linked. Whether one links is only known then, so a doubt too many
-// refuses nothing. Decode each unread body they are made of. False when only a check of every body can tell.
+// refuses nothing. False when only a check of every body can tell.
 fn doubt_revisions(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -348,6 +415,9 @@ fn doubt_revisions(
     local_base: List[u32],
     mut stats: compile_stats.CheckStats,
 ) -> Result[bool, Refusal] {
+    if !read_described(m, mut c, mut idx, r, local_base, mut stats)? {
+        return Ok(false)
+    }
     let Some(main) = entry else {
         return Ok(true)
     }
@@ -355,13 +425,7 @@ fn doubt_revisions(
     if m.functions[int.widen(main)].test || !list.contains(c.item.kind, CODE_REVISION) {
         return Ok(true)
     }
-    let mut needed: List[bool] = ir.empty_list()
-    ir.fill(mut needed, list.len(c.tys), false)
-    for e in 0u64 .. list.len(c.item.kind) {
-        if c.item.kind[e] == CODE_REVISION {
-            needed[int.widen(descriptor_type(m, c.item.types, ir.narrow(e)))] = true
-        }
-    }
+    let needed = revision_types(m, c)
     let decoder = data_decoder_fns(m)
     let ends = outermost(m)
     let mut cleanups = no_reach(m, c)
@@ -400,26 +464,6 @@ fn doubt_revisions(
             }
         }
     }
-    if list.is_empty(c.unread.doubts) || map.len(c.unread.rows) == 0 {
-        return Ok(true)
-    }
-    let mut made = no_reach(m, c)
-    // A value that is only dropped names its finalizer nowhere.
-    push_cleanups(m, true, mut made.work)
-    for (_, target) in c.unread.doubts {
-        let _ = follow_from(m, c, decoder, ends, mut made, target, true)
-    }
-    // A program that serves is linked with functions it does not name.
-    if made.serves {
-        return Ok(false)
-    }
-    for i in 0u64 .. list.len(made.functions) {
-        if made.functions[i]
-            && !signature_only(m.functions[i])
-            && !read_body(m, mut c, mut idx, r, local_base, m.functions[i].body, mut stats)? {
-            return Ok(false)
-        }
-    }
     Ok(unread_fits(m, c))
 }
 
@@ -446,14 +490,7 @@ fn refuse_revisions(m: source.syntax.Module, c: Checked) -> Option[Refusal] {
         if !value_made(c, int.widen(target)) {
             continue
         }
-        let mut members: List[u32] = ir.empty_list()
-        let linked = release.linked_revision(m, c, mut facts, target, mut members)
-        for f in members {
-            if ir.map_contains(c.unread.rows, m.functions[int.widen(f)].body.index) {
-                fail("linked an unread body")
-            }
-        }
-        let Error(said) = linked else {
+        let Error(said) = read_revision(m, c, mut facts, target) else {
             continue
         }
         return Some(refuse(
@@ -464,6 +501,23 @@ fn refuse_revisions(m: source.syntax.Module, c: Checked) -> Option[Refusal] {
         ))
     }
     None
+}
+
+// The revision of function `target`, whose bodies `read_described` has read.
+fn read_revision(
+    m: source.syntax.Module,
+    c: Checked,
+    mut facts: closed.ProgramFacts,
+    target: u32,
+) -> Result[Bytes, String] {
+    let mut members: List[u32] = ir.empty_list()
+    let linked = release.linked_revision(m, c, mut facts, target, mut members)
+    for f in members {
+        if ir.map_contains(c.unread.rows, m.functions[int.widen(f)].body.index) {
+            fail("linked an unread body")
+        }
+    }
+    take linked
 }
 
 // A type's number depends on what else a check read, so the text keeps only its name or place.
