@@ -4388,6 +4388,10 @@
     mov rax, rdi
     finish
 
+.section .text.parallel_leave,"ax"
+    xor eax, eax
+    finish
+
 .section .text.parallel_cpus,"ax"
     mov ecx, STATE
     mov rax, [rcx + PAR_CPUS]
