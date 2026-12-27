@@ -668,3 +668,336 @@ fn native_fma_matches_exact_integer_products_in_every_lane() {
         assert(float.to_bits64(simd.extract(m, 3)) == source.closed_vm.fused(11, b, b, c))
     }
 }
+
+fn compiled_packed_body(src: String) -> ir.Body {
+    let raw = clone(cost_bodies(src)[0])
+    let mut work = lower.no_passes()
+    match lower.compiled_body(raw, mut work, still_clock) {
+        Ok(Some(take b)) => b,
+        Ok(None) => raw,
+        Error(_) => fail("compiled_body failed"),
+    }
+}
+
+fn count_pack_op(b: ir.Body, want: machine.PackOp) -> u64 {
+    let mut n = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.inline_pack(b, k) == Some(want) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_canonical_calls(b: ir.Body, wide: bool) -> u64 {
+    let mut n = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.inline_float(b, k) == Some((machine.FCanonical, wide)) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_x86_canon_and_pack(b: ir.Body, want: machine.PackOp) -> (u64, u64) {
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("x86 native selection failed")
+    }
+    if let Error(f) = direct_check.native_plan(b, p) {
+        fail("x86 native plan failed: \(direct_error.plan_fault_text(f, b, p))")
+    }
+    let mut canons = 0u64
+    let mut packs = 0u64
+    for blk in p.blocks {
+        for op in blk.ops {
+            if let machine.CanonFloat(..) = op {
+                canons += 1
+            } else if let machine.Pack(op: po, ..) = op && po == want {
+                packs += 1
+            }
+        }
+    }
+    let Ok(_) = x86_64.encode_native(b, live, take p, 0) else {
+        fail("x86 native encoding failed")
+    }
+    (canons, packs)
+}
+
+@test
+fn comparison_mask_selects_elide_redundant_sign_extensions() {
+    // Two selects sharing one `simd.lt` mask (Box3D narrow-phase pattern): zero PackSarI32 / psrad.
+    let f32_two_selects =
+        #|fn f(best: Simd[f32, 4], v: Simd[f32, 4], a: Simd[f32, 4], b: Simd[f32, 4]) -> (Simd[f32, 4], Simd[f32, 4]) noalloc {
+        #|    let better = simd.lt(v, best)
+        #|    (simd.select(better, v, best), simd.select(better, a, b))
+        #|}
+        #|
+    let b_f32 = compiled_packed_body(f32_two_selects)
+    assert(count_pack_op(b_f32, machine.PackSarI32) == 0, graph.print(b_f32))
+    let (_, psrad_n) = count_x86_canon_and_pack(b_f32, machine.PackSarI32)
+    assert(psrad_n == 0)
+
+    // Bitwise combinators and phi-merged comparison masks stay uniform-32.
+    let f32_phi_and_bits =
+        #|fn f(flag: bool, a: Simd[f32, 4], b: Simd[f32, 4], c: Simd[f32, 4]) -> Simd[f32, 4] noalloc {
+        #|    let m = if flag {
+        #|        simd.lt(a, b) & ~simd.eq(a, c)
+        #|    } else {
+        #|        simd.le(b, c) ^ simd.eq(a, b)
+        #|    }
+        #|    simd.select(m, a, b)
+        #|}
+        #|
+    let b_phi = compiled_packed_body(f32_phi_and_bits)
+    assert(count_pack_op(b_phi, machine.PackSarI32) == 0, graph.print(b_phi))
+
+    // 64-bit comparison mask elides PackSignI64.
+    let f64_mask =
+        #|fn f(a: Simd[f64, 2], b: Simd[f64, 2], x: Simd[f64, 2], y: Simd[f64, 2]) -> Simd[f64, 2] noalloc {
+        #|    let m = simd.lt(a, b)
+        #|    simd.select(m, x, y)
+        #|}
+        #|
+    let b_f64 = compiled_packed_body(f64_mask)
+    assert(count_pack_op(b_f64, machine.PackSignI64) == 0, graph.print(b_f64))
+
+    // Direct IR coverage for 16-bit (`PackSarI16`) and 8-bit (`PackGtI8(0, m)`) masks,
+    // plus raw non-mask retention and operand-order soundness.
+    let ir_i16_mask =
+        #|graph v1
+        #|values 20
+        #|b0(v0, v1, v2, v3):
+        #|  v4, v5 = call rt.v128_eq_i16 (v0, v1, v2, v3)
+        #|  v6 = const 15
+        #|  v7, v8 = call rt.v128_sar_i16 (v4, v5, v6)
+        #|  return v7, v8
+        #|
+    let b_i16 = with_whole_vectors(load(ir_i16_mask))
+    assert(count_pack_op(b_i16, machine.PackSarI16) == 0, graph.print(b_i16))
+
+    let ir_i16_raw =
+        #|graph v1
+        #|values 20
+        #|b0(v0, v1, v2, v3):
+        #|  v4, v5 = call rt.v128_add_i16 (v0, v1, v2, v3)
+        #|  v6 = const 15
+        #|  v7, v8 = call rt.v128_sar_i16 (v4, v5, v6)
+        #|  return v7, v8
+        #|
+    let b_raw16 = with_whole_vectors(load(ir_i16_raw))
+    assert(count_pack_op(b_raw16, machine.PackSarI16) == 1, graph.print(b_raw16))
+
+    let ir_i8_mask =
+        #|graph v1
+        #|values 20
+        #|b0(v0, v1, v2, v3):
+        #|  v4, v5 = call rt.v128_eq_i8 (v0, v1, v2, v3)
+        #|  v6, v7 = call rt.v128_zero ()
+        #|  v8, v9 = call rt.v128_gt_i8 (v6, v7, v4, v5)
+        #|  return v8, v9
+        #|
+    let b_i8 = with_whole_vectors(load(ir_i8_mask))
+    assert(count_pack_op(b_i8, machine.PackGtI8) == 0, graph.print(b_i8))
+
+    let ir_i8_raw =
+        #|graph v1
+        #|values 20
+        #|b0(v0, v1, v2, v3):
+        #|  v4, v5 = call rt.v128_add_i8 (v0, v1, v2, v3)
+        #|  v6, v7 = call rt.v128_zero ()
+        #|  v8, v9 = call rt.v128_gt_i8 (v6, v7, v4, v5)
+        #|  return v8, v9
+        #|
+    let b_raw8 = with_whole_vectors(load(ir_i8_raw))
+    assert(count_pack_op(b_raw8, machine.PackGtI8) == 1, graph.print(b_raw8))
+
+    // Wrong operand order `gt_i8(m, 0)` is NOT sign-extension of `m` (it is always 0 for {0, -1}) and must NOT fold to `m`.
+    let ir_i8_reversed =
+        #|graph v1
+        #|values 20
+        #|b0(v0, v1, v2, v3):
+        #|  v4, v5 = call rt.v128_eq_i8 (v0, v1, v2, v3)
+        #|  v6, v7 = call rt.v128_zero ()
+        #|  v8, v9 = call rt.v128_gt_i8 (v4, v5, v6, v7)
+        #|  return v8, v9
+        #|
+    let b_i8_rev = with_whole_vectors(load(ir_i8_reversed))
+    assert(count_pack_op(b_i8_rev, machine.PackGtI8) == 1, graph.print(b_i8_rev))
+
+    // Raw non-mask integer vectors MUST retain their sign-extension shifts/compares.
+    let raw_u32 =
+        #|fn f(m: Simd[u32, 4], x: Simd[f32, 4], y: Simd[f32, 4]) -> Simd[f32, 4] noalloc {
+        #|    simd.select(m, x, y)
+        #|}
+        #|
+    let b_raw32 = compiled_packed_body(raw_u32)
+    assert(count_pack_op(b_raw32, machine.PackSarI32) == 1, graph.print(b_raw32))
+
+    let raw_u64 =
+        #|fn f(m: Simd[u64, 2], x: Simd[f64, 2], y: Simd[f64, 2]) -> Simd[f64, 2] noalloc {
+        #|    simd.select(m, x, y)
+        #|}
+        #|
+    let b_raw64 = compiled_packed_body(raw_u64)
+    assert(count_pack_op(b_raw64, machine.PackSignI64) == 1, graph.print(b_raw64))
+
+    // Lane-width soundness: a uniform-16 mask is NOT uniform-32, and a uniform-32 mask is NOT uniform-64.
+    let cross_16_to_32 =
+        #|fn f(a: Simd[u16, 8], b: Simd[u16, 8], x: Simd[f32, 4], y: Simd[f32, 4]) -> Simd[f32, 4] noalloc {
+        #|    let m16 = simd.eq(a, b)
+        #|    let m32: Simd[u32, 4] = simd.cast(m16)
+        #|    simd.select(m32, x, y)
+        #|}
+        #|
+    let b_c1632 = compiled_packed_body(cross_16_to_32)
+    assert(count_pack_op(b_c1632, machine.PackSarI32) == 1, graph.print(b_c1632))
+
+    let cross_32_to_64 =
+        #|fn f(a: Simd[u32, 4], b: Simd[u32, 4], x: Simd[f64, 2], y: Simd[f64, 2]) -> Simd[f64, 2] noalloc {
+        #|    let m32 = simd.eq(a, b)
+        #|    let m64: Simd[u64, 2] = simd.cast(m32)
+        #|    simd.select(m64, x, y)
+        #|}
+        #|
+    let b_c3264 = compiled_packed_body(cross_32_to_64)
+    assert(count_pack_op(b_c3264, machine.PackSignI64) == 1, graph.print(b_c3264))
+}
+
+@test
+fn proven_non_nan_from_bits_elides_canonicalization_and_preserves_nans() {
+    // Box3D narrow-phase loop pattern: `i < 16` bounded `u32` + two `simd.select`s on `simd.lt`.
+    let box3d_loop =
+        #|fn argmin(mut best: Simd[f32, 4], step: Simd[f32, 4], n: u32) -> Simd[f32, 4] noalloc {
+        #|    let mut index: Simd[f32, 4] = simd.splat(0.0f32)
+        #|    let mut v = best
+        #|    for i in 1u32 .. n {
+        #|        if i >= 16u32 { break }
+        #|        v = simd.add(v, step)
+        #|        let better = simd.lt(v, best)
+        #|        best = simd.select(better, v, best)
+        #|        index = simd.select(better, simd.splat(float.from_bits32(i)), index)
+        #|    }
+        #|    index
+        #|}
+        #|
+    let b_loop = compiled_packed_body(box3d_loop)
+    assert(count_pack_op(b_loop, machine.PackSarI32) == 0, graph.print(b_loop))
+    assert(count_canonical_calls(b_loop, false) == 0, graph.print(b_loop))
+    let (canons_loop, psrad_loop) = count_x86_canon_and_pack(b_loop, machine.PackSarI32)
+    assert(canons_loop == 0 && psrad_loop == 0)
+
+    // u8/u16 masked values, non-NaN constants, +Inf (0x7f800000), and f64 equivalents elide canonicalization.
+    let masked_f32 =
+        #|fn f(x: u32, y: u32) -> Simd[f32, 4] noalloc {
+        #|    let a: Simd[f32, 4] = simd.splat(float.from_bits32(x & 0xffu32))
+        #|    let b: Simd[f32, 4] = simd.splat(float.from_bits32(y & 0xffffu32))
+        #|    simd.add(a, b)
+        #|}
+        #|
+    let b_masked = compiled_packed_body(masked_f32)
+    assert(count_canonical_calls(b_masked, false) == 0, graph.print(b_masked))
+    let (canons_masked, _) = count_x86_canon_and_pack(b_masked, machine.PackSarI32)
+    assert(canons_masked == 0)
+
+    let inf_and_const =
+        #|fn f(flag: bool) -> Simd[f32, 4] noalloc {
+        #|    let bits = if flag { 0x7f800000u32 } else { 0x3f800000u32 }
+        #|    simd.splat(float.from_bits32(bits))
+        #|}
+        #|
+    let b_inf = compiled_packed_body(inf_and_const)
+    assert(count_canonical_calls(b_inf, false) == 0, graph.print(b_inf))
+
+    let f64_bounded =
+        #|fn f(x: u64, n: u64) -> Simd[f64, 2] noalloc {
+        #|    let mut acc: Simd[f64, 2] = simd.splat(float.from_bits64(x & 0xffffffffu64))
+        #|    for i in 0u64 .. n {
+        #|        if i >= 16u64 { break }
+        #|        acc = simd.add(acc, simd.splat(float.from_bits64(i)))
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let b_f64 = compiled_packed_body(f64_bounded)
+    assert(count_canonical_calls(b_f64, true) == 0, graph.print(b_f64))
+    let (canons_f64, _) = count_x86_canon_and_pack(b_f64, machine.PackSignI64)
+    assert(canons_f64 == 0)
+
+    // Guarded signed i32 with BOTH `x >= 0` and `x < 16` elides canonicalization.
+    let signed_nonneg =
+        #|fn f(x: i32) -> Simd[f32, 4] noalloc {
+        #|    if x >= 0i32 && x < 16i32 {
+        #|        simd.splat(float.from_bits32(int.truncate(x)))
+        #|    } else {
+        #|        simd.splat(0.0f32)
+        #|    }
+        #|}
+        #|
+    let b_snonneg = compiled_packed_body(signed_nonneg)
+    assert(count_canonical_calls(b_snonneg, false) == 0, graph.print(b_snonneg))
+
+    // Unbounded u32 / u64 MUST retain canonicalization.
+    let unbounded_u32 =
+        #|fn f(x: u32) -> Simd[f32, 4] noalloc {
+        #|    simd.splat(float.from_bits32(x))
+        #|}
+        #|
+    let b_unb32 = compiled_packed_body(unbounded_u32)
+    assert(count_canonical_calls(b_unb32, false) == 1, graph.print(b_unb32))
+
+    let unbounded_u64 =
+        #|fn f(x: u64) -> Simd[f64, 2] noalloc {
+        #|    simd.splat(float.from_bits64(x))
+        #|}
+        #|
+    let b_unb64 = compiled_packed_body(unbounded_u64)
+    assert(count_canonical_calls(b_unb64, true) == 1, graph.print(b_unb64))
+
+    // Signed `x < 16i32` WITHOUT `x >= 0` can be negative (e.g. -1 -> 0xffffffff NaN): MUST retain canonicalization.
+    let signed_neg =
+        #|fn f(x: i32) -> Simd[f32, 4] noalloc {
+        #|    if x < 16i32 {
+        #|        simd.splat(float.from_bits32(int.truncate(x)))
+        #|    } else {
+        #|        simd.splat(0.0f32)
+        #|    }
+        #|}
+        #|
+    let b_sneg = compiled_packed_body(signed_neg)
+    assert(count_canonical_calls(b_sneg, false) == 1, graph.print(b_sneg))
+
+    // Non-canonical NaN bit patterns MUST still canonicalize to canonical quiet NaN at runtime.
+    let runtime_check =
+        #|fn probe_nan32(x: u32) -> u32 noalloc {
+        #|    let v: Simd[f32, 4] = simd.splat(float.from_bits32(x))
+        #|    float.to_bits32(simd.extract(v, 0))
+        #|}
+        #|fn probe_neg32(x: i32) -> u32 noalloc {
+        #|    if x < 16i32 {
+        #|        let v: Simd[f32, 4] = simd.splat(float.from_bits32(int.truncate(x)))
+        #|        float.to_bits32(simd.extract(v, 0))
+        #|    } else {
+        #|        0u32
+        #|    }
+        #|}
+        #|fn probe_nan64(x: u64) -> u64 noalloc {
+        #|    let v: Simd[f64, 2] = simd.splat(float.from_bits64(x))
+        #|    float.to_bits64(simd.extract(v, 0))
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let a = probe_nan32(0x7f800001u32)
+        #|    let b = probe_nan32(0x7fc00000u32)
+        #|    let c = probe_nan32(0xffc12345u32)
+        #|    let d = probe_neg32(-1i32)
+        #|    let e = probe_nan64(0x7ff0000000000001u64)
+        #|    let f = probe_nan64(0xfff8000000001234u64)
+        #|    let _ = stdout.write(out, "\(a)|\(b)|\(c)|\(d)|\(e)|\(f)")
+        #|    7
+        #|}
+        #|
+    assert(rn_gave(
+        runtime_check,
+        7,
+        "2143289344|2143289344|2143289344|2143289344|9221120237041090560|9221120237041090560",
+    ))
+}

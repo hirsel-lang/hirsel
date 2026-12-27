@@ -52,14 +52,26 @@ type Pk {
 
 pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut any = false
+    let mut any_canon = false
     for row in b.calls {
-        if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
-            any = true
-            break
+        if let ir.Runtime(r) = row.callee {
+            if machine.pack_spelled(b, r) != None {
+                any = true
+            } else if ir.spelled(b, r, "f32_canonical") || ir.spelled(b, r, "f64_canonical") {
+                any_canon = true
+            }
         }
     }
     if !any && !pk_copy_candidate(b) {
-        return None
+        if !any_canon {
+            return None
+        }
+        let mut w = ir.dup(b)
+        if !pk_elide_canonical(mut w) {
+            return None
+        }
+        pk_unused(mut w)
+        return Some(w)
     }
     let mut p = pk_facts(b, mut known)?
     if any {
@@ -70,10 +82,22 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         pk_block(b, mut w, mut p, t)
     }
     if !any && list.is_empty(p.wide_block) {
-        return None
+        if !any_canon {
+            return None
+        }
+        let mut w2 = ir.dup(b)
+        if !pk_elide_canonical(mut w2) {
+            return None
+        }
+        pk_unused(mut w2)
+        return Some(w2)
     }
     pk_build(b, mut w, p)
     pk_canonical(mut w)
+    pk_elide_masks(mut w)
+    if any_canon {
+        let _ = pk_elide_canonical(mut w)
+    }
     pk_unused(mut w)
     pk_early(mut w)
     Some(w)
@@ -2180,4 +2204,1508 @@ fn pk_early_large(mut w: ir.Body) {
         w.insts = take insts
         w.origins = take origins
     }
+}
+
+// Uniform full-lane mask lattice for 128-bit vectors: every lane of width W is all-0s or
+// all-1s. Wider uniformity strictly implies narrower uniformity, so bitwise AND is meet.
+const PK_MASK_NONE: u8 = 0
+
+const PK_MASK_8: u8 = 1
+
+const PK_MASK_16: u8 = 3
+
+const PK_MASK_32: u8 = 7
+
+const PK_MASK_64: u8 = 15
+
+const PK_MASK_TOP: u8 = 255
+
+fn pk_has_mask(have: u8, need: u8) -> bool {
+    have != PK_MASK_TOP && (have & need) == need
+}
+
+fn pk_word_uniform(bits: u64) -> u8 {
+    if bits == 0 || bits == PK_ONES {
+        return PK_MASK_64
+    }
+    let lo32 = bits & 0xffffffff
+    let hi32 = bits >> 32
+    if (lo32 == 0 || lo32 == 0xffffffff) && (hi32 == 0 || hi32 == 0xffffffff) {
+        return PK_MASK_32
+    }
+    let mut u16_ok = true
+    for i in 0u64 .. 4 {
+        let lane = (bits >> (i * 16)) & 0xffff
+        if lane != 0 && lane != 0xffff {
+            u16_ok = false
+            break
+        }
+    }
+    if u16_ok {
+        return PK_MASK_16
+    }
+    for i in 0u64 .. 8 {
+        let lane = (bits >> (i * 8)) & 0xff
+        if lane != 0 && lane != 0xff {
+            return PK_MASK_NONE
+        }
+    }
+    PK_MASK_8
+}
+
+fn pk_const_of(consts: List[Option[u64]], v: u64) -> Option[u64] {
+    if v < list.len(consts) {
+        consts[v]
+    } else {
+        None
+    }
+}
+
+fn pk_op_uniform(
+    op: machine.PackOp,
+    w: ir.Body,
+    row: ir.CallRow,
+    consts: List[Option[u64]],
+    masks: List[u8],
+) -> u8 {
+    match op {
+        machine.PackZero
+            | machine.PackOnes
+            | machine.PackEqI64
+            | machine.PackGtI64
+            | machine.PackEqF64
+            | machine.PackLtF64
+            | machine.PackLeF64
+            | machine.PackSignI64 => PK_MASK_64,
+        machine.PackEqI32
+            | machine.PackGtI32
+            | machine.PackEqF32
+            | machine.PackLtF32
+            | machine.PackLeF32 => PK_MASK_32,
+        machine.PackEqI16 | machine.PackGtI16 => PK_MASK_16,
+        machine.PackEqI8 | machine.PackGtI8 => PK_MASK_8,
+        machine.PackSarI32 => {
+            let a = pk_arg(w, row, 0)
+            let cnt = pk_arg(w, row, 1)
+            if pk_const_of(consts, cnt) == Some(31) {
+                PK_MASK_32
+            } else if masks[a] == PK_MASK_TOP {
+                PK_MASK_TOP
+            } else if (masks[a] & PK_MASK_32) == PK_MASK_32 {
+                PK_MASK_32
+            } else {
+                PK_MASK_NONE
+            }
+        }
+        machine.PackSarI16 => {
+            let a = pk_arg(w, row, 0)
+            let cnt = pk_arg(w, row, 1)
+            if pk_const_of(consts, cnt) == Some(15) {
+                PK_MASK_16
+            } else if masks[a] == PK_MASK_TOP {
+                PK_MASK_TOP
+            } else if (masks[a] & PK_MASK_16) == PK_MASK_16 {
+                PK_MASK_16
+            } else {
+                PK_MASK_NONE
+            }
+        }
+        machine.PackAnd
+            | machine.PackOr
+            | machine.PackXor
+            | machine.PackAndNot
+            | machine.PackLowLow
+            | machine.PackHighHigh
+            | machine.PackLowHigh
+            | machine.PackHighLow => {
+            let a = pk_arg(w, row, 0)
+            let b = pk_arg(w, row, 1)
+            masks[a] & masks[b]
+        }
+        machine.PackLowI32 | machine.PackHighI32 | machine.PackEvenI32 | machine.PackOddI32 => {
+            let a = pk_arg(w, row, 0)
+            let b = pk_arg(w, row, 1)
+            let m = masks[a] & masks[b]
+            if m == PK_MASK_TOP {
+                PK_MASK_TOP
+            } else {
+                m & PK_MASK_32
+            }
+        }
+        machine.PackLookI8 | machine.PackPickI8 => {
+            let a = pk_arg(w, row, 0)
+            if masks[a] == PK_MASK_TOP {
+                PK_MASK_TOP
+            } else {
+                masks[a] & PK_MASK_8
+            }
+        }
+        machine.PackSplatI8 => match pk_const_of(consts, pk_arg(w, row, 0)) {
+            Some(c) => {
+                let byte = c & 0xff
+                if byte == 0 || byte == 0xff {
+                    PK_MASK_64
+                } else {
+                    PK_MASK_NONE
+                }
+            }
+            None => PK_MASK_NONE,
+        },
+        machine.PackSplatI16 => match pk_const_of(consts, pk_arg(w, row, 0)) {
+            Some(c) => {
+                let h = c & 0xffff
+                pk_word_uniform(h | (h << 16) | (h << 32) | (h << 48))
+            }
+            None => PK_MASK_NONE,
+        },
+        machine.PackSplatI32 => match pk_const_of(consts, pk_arg(w, row, 0)) {
+            Some(c) => {
+                let d = c & 0xffffffff
+                pk_word_uniform(d | (d << 32))
+            }
+            None => PK_MASK_NONE,
+        },
+        machine.PackSplatI64 => match pk_const_of(consts, pk_arg(w, row, 0)) {
+            Some(c) => pk_word_uniform(c),
+            None => PK_MASK_NONE,
+        },
+        machine.PackJoin => match (
+            pk_const_of(consts, pk_arg(w, row, 0)),
+            pk_const_of(consts, pk_arg(w, row, 1)),
+        ) {
+            (Some(lo), Some(hi)) => pk_word_uniform(lo) & pk_word_uniform(hi),
+            (Some(_), None) | (None, Some(_)) | (None, None) => PK_MASK_NONE,
+        },
+        machine.PackAddI8
+            | machine.PackAddI16
+            | machine.PackAddI32
+            | machine.PackAddI64
+            | machine.PackSubI8
+            | machine.PackSubI16
+            | machine.PackSubI32
+            | machine.PackSubI64
+            | machine.PackUaddsI8
+            | machine.PackUaddsI16
+            | machine.PackSaddsI8
+            | machine.PackSaddsI16
+            | machine.PackUsubsI8
+            | machine.PackUsubsI16
+            | machine.PackSsubsI8
+            | machine.PackSsubsI16
+            | machine.PackMulI8
+            | machine.PackMulI16
+            | machine.PackMulhiI16
+            | machine.PackMaddI16
+            | machine.PackMaddsI8
+            | machine.PackMaddI8
+            | machine.PackSadI8
+            | machine.PackMulI32
+            | machine.PackPackssI16
+            | machine.PackPackusI16
+            | machine.PackPackssI32
+            | machine.PackPackusI32
+            | machine.PackShlI16
+            | machine.PackShlI32
+            | machine.PackShlI64
+            | machine.PackShrI16
+            | machine.PackShrI32
+            | machine.PackShrI64
+            | machine.PackAddF32
+            | machine.PackAddF64
+            | machine.PackSubF32
+            | machine.PackSubF64
+            | machine.PackMulF32
+            | machine.PackMulAddF32
+            | machine.PackMulAddF64
+            | machine.PackMulF64
+            | machine.PackDivF32
+            | machine.PackDivF64
+            | machine.PackSqrtF32
+            | machine.PackSqrtF64
+            | machine.PackMinF32
+            | machine.PackMinF64
+            | machine.PackMaxF32
+            | machine.PackMaxF64
+            | machine.PackWidenLowF32
+            | machine.PackWidenHighF32
+            | machine.PackNarrowF64
+            | machine.PackFromI32F32
+            | machine.PackFromI32F64
+            | machine.PackCanonicalF32
+            | machine.PackCanonicalF64
+            | machine.PackLow
+            | machine.PackHigh
+            | machine.PackMaskI8
+            | machine.PackMaskI16
+            | machine.PackMaskI32
+            | machine.PackMaskI64 => PK_MASK_NONE,
+    }
+}
+
+fn pk_op_is_zero(
+    op: machine.PackOp,
+    w: ir.Body,
+    row: ir.CallRow,
+    consts: List[Option[u64]],
+    is_zero: List[bool],
+) -> bool {
+    if op == machine.PackZero {
+        return true
+    }
+    if op == machine.PackSplatI8 {
+        if let Some(c) = pk_const_of(consts, pk_arg(w, row, 0)) {
+            return (c & 0xff) == 0
+        }
+        return false
+    }
+    if op == machine.PackSplatI16 {
+        if let Some(c) = pk_const_of(consts, pk_arg(w, row, 0)) {
+            return (c & 0xffff) == 0
+        }
+        return false
+    }
+    if op == machine.PackSplatI32 {
+        if let Some(c) = pk_const_of(consts, pk_arg(w, row, 0)) {
+            return (c & 0xffffffff) == 0
+        }
+        return false
+    }
+    if op == machine.PackSplatI64 {
+        return pk_const_of(consts, pk_arg(w, row, 0)) == Some(0)
+    }
+    if op == machine.PackJoin {
+        return pk_const_of(consts, pk_arg(w, row, 0)) == Some(0)
+            && pk_const_of(consts, pk_arg(w, row, 1)) == Some(0)
+    }
+    if op == machine.PackAnd {
+        let a = pk_arg(w, row, 0)
+        let b = pk_arg(w, row, 1)
+        return is_zero[a] || is_zero[b]
+    }
+    false
+}
+
+fn pk_incoming_edges(w: ir.Body, flow: PrFlow) -> List[List[u64]] {
+    let mut into: List[List[u64]] = list.with_capacity(list.len(w.blocks))
+    for _ in 0u64 .. list.len(w.blocks) {
+        ir.push(mut into, ir.empty_list())
+    }
+    for e in 0u64 .. list.len(w.edges) {
+        if flow.src[e] != PR_NONE {
+            ir.push(mut into[int.widen(w.edges[e].target.id)], e)
+        }
+    }
+    take into
+}
+
+// Drops redundant sign-extension mask ops (`PackSarI32(_, 31)`, `PackSarI16(_, 15)`,
+// `PackSignI64(_)`, `PackGtI8(0, _)`) when their operand is already a uniform full-lane mask.
+fn pk_elide_masks(mut w: ir.Body) {
+    if w.packed.len == 0 {
+        return
+    }
+    let mut candidate = false
+    for k in 0u64 .. list.len(w.insts) {
+        if let Some(op) = machine.inline_pack(w, k) {
+            if op == machine.PackSarI32
+                || op == machine.PackSarI16
+                || op == machine.PackSignI64
+                || op == machine.PackGtI8 {
+                candidate = true
+                break
+            }
+        }
+    }
+    if !candidate {
+        return
+    }
+    let Some(flow) = pr_flow(pr_exits(w)) else {
+        return
+    }
+    let nvals: u64 = int.widen(w.values)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, nvals, None)
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Const(result: r, bits: bits) = w.insts[k] {
+            consts[ir.value_name(r)] = Some(bits)
+        }
+    }
+    let into = pk_incoming_edges(w, flow)
+    let mut masks: List[u8] = ir.empty_list()
+    ir.fill(mut masks, nvals, PK_MASK_NONE)
+    let mut is_zero: List[bool] = ir.empty_list()
+    ir.fill(mut is_zero, nvals, false)
+    for t in flow.order {
+        if t == 0 {
+            continue
+        }
+        let ps = w.blocks[t].params
+        for j in 0u64 .. int.widen(ps.len) {
+            let v = ir.param(w, t, j)
+            if machine.is_wide(w, v) {
+                masks[ir.value_name(v)] = PK_MASK_TOP
+                is_zero[ir.value_name(v)] = true
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for t in flow.order {
+            if t != 0 {
+                let ps = w.blocks[t].params
+                for j in 0u64 .. int.widen(ps.len) {
+                    let v = ir.param(w, t, j)
+                    if !machine.is_wide(w, v) {
+                        continue
+                    }
+                    let name = ir.value_name(v)
+                    let mut meet = PK_MASK_TOP
+                    let mut all_zero = true
+                    for e in into[t] {
+                        let arg = ir.value_name(w.pool[int.widen(w.edges[e].args.start) + j])
+                        meet = meet & masks[arg]
+                        if !is_zero[arg] {
+                            all_zero = false
+                        }
+                    }
+                    if meet != masks[name] {
+                        masks[name] = meet
+                        changed = true
+                    }
+                    if all_zero != is_zero[name] {
+                        is_zero[name] = all_zero
+                        changed = true
+                    }
+                }
+            }
+            let r = w.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                let Some(op) = machine.inline_pack(w, k) else {
+                    continue
+                }
+                if !machine.pack_wide(op) {
+                    continue
+                }
+                let ir.Call(call: c) = w.insts[k] else {
+                    continue
+                }
+                let row = w.calls[int.widen(c.id)]
+                let dst = ir.value_name(w.pool[int.widen(row.results.start)])
+                let next_mask = pk_op_uniform(op, w, row, consts, masks)
+                if next_mask != masks[dst] {
+                    masks[dst] = next_mask
+                    changed = true
+                }
+                let next_zero = pk_op_is_zero(op, w, row, consts, is_zero)
+                if next_zero != is_zero[dst] {
+                    is_zero[dst] = next_zero
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, nvals)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut any = false
+    for t in flow.order {
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            let Some(op) = machine.inline_pack(w, k) else {
+                continue
+            }
+            let ir.Call(call: c) = w.insts[k] else {
+                continue
+            }
+            let row = w.calls[int.widen(c.id)]
+            let dst = ir.value_name(w.pool[int.widen(row.results.start)])
+            let src: Option[u64] = if op == machine.PackSarI32 {
+                let x = pk_arg(w, row, 0)
+                let cnt = pk_arg(w, row, 1)
+                if pk_const_of(consts, cnt) == Some(31) && pk_has_mask(masks[x], PK_MASK_32) {
+                    Some(x)
+                } else {
+                    None
+                }
+            } else if op == machine.PackSarI16 {
+                let x = pk_arg(w, row, 0)
+                let cnt = pk_arg(w, row, 1)
+                if pk_const_of(consts, cnt) == Some(15) && pk_has_mask(masks[x], PK_MASK_16) {
+                    Some(x)
+                } else {
+                    None
+                }
+            } else if op == machine.PackSignI64 {
+                let x = pk_arg(w, row, 0)
+                if pk_has_mask(masks[x], PK_MASK_64) {
+                    Some(x)
+                } else {
+                    None
+                }
+            } else if op == machine.PackGtI8 {
+                let zero = pk_arg(w, row, 0)
+                let x = pk_arg(w, row, 1)
+                if is_zero[zero] && pk_has_mask(masks[x], PK_MASK_8) {
+                    Some(x)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            if let Some(x) = src && pr_resolve(to, x) != dst {
+                to[dst] = x
+                gone[k] = true
+                any = true
+            }
+        }
+    }
+    if any {
+        pr_remove(mut w, to, gone)
+    }
+}
+
+// Non-NaN proof for scalar `f32_canonical` and `f64_canonical`: tracks proven zero bits
+// (`~may_one`) and unsigned upper bounds (`max_u`), refined by dominating branch guards.
+type PkBound: plain {
+    may_one: u64,
+    max_u: u64
+}
+
+type PkGuard: plain {
+    value: u64,
+    op: ir.CompareOp,
+    signed: bool,
+    rhs_const: bool,
+    bound: u64
+}
+
+fn pk_top_bound() -> PkBound {
+    PkBound(may_one: PK_ONES, max_u: PK_ONES)
+}
+
+fn pk_mask_for_max(u: u64) -> u64 {
+    let mut m = u
+    m = m | (m >> 1)
+    m = m | (m >> 2)
+    m = m | (m >> 4)
+    m = m | (m >> 8)
+    m = m | (m >> 16)
+    m = m | (m >> 32)
+    m
+}
+
+fn pk_tighten(b: PkBound) -> PkBound {
+    let max1 = if b.may_one < b.max_u {
+        b.may_one
+    } else {
+        b.max_u
+    }
+    let may1 = b.may_one & pk_mask_for_max(max1)
+    let max2 = if may1 < max1 {
+        may1
+    } else {
+        max1
+    }
+    PkBound(may_one: may1, max_u: max2)
+}
+
+fn pk_join_bound(a: PkBound, c: PkBound) -> PkBound {
+    let max_u = if a.max_u > c.max_u {
+        a.max_u
+    } else {
+        c.max_u
+    }
+    pk_tighten(PkBound(may_one: a.may_one | c.may_one, max_u: max_u))
+}
+
+fn pk_meet_bound(a: PkBound, c: PkBound) -> PkBound {
+    let max_u = if a.max_u < c.max_u {
+        a.max_u
+    } else {
+        c.max_u
+    }
+    pk_tighten(PkBound(may_one: a.may_one & c.may_one, max_u: max_u))
+}
+
+fn pk_bound_leq(a: PkBound, c: PkBound) -> bool {
+    (a.may_one & ~c.may_one) == 0 && a.max_u <= c.max_u
+}
+
+fn pk_non_nan(wide: bool, b: PkBound) -> bool {
+    if wide {
+        b.max_u <= 0x7ff0000000000000
+            || (b.may_one & 0x7ff0000000000000) != 0x7ff0000000000000
+            || (b.may_one & 0x000fffffffffffff) == 0
+    } else {
+        let fits_u32 = b.max_u <= 0xffffffff || (b.may_one >> 32) == 0
+        fits_u32
+            && (
+                b.max_u <= 0x7f800000
+                    || (b.may_one & 0x7f800000) != 0x7f800000
+                    || (b.may_one & 0x007fffff) == 0
+            )
+    }
+}
+
+fn pk_int_unsigned(ty: ir.Int) -> bool {
+    match ty {
+        ir.U64 | ir.U32 | ir.U16 | ir.U8 => true,
+        ir.I64 | ir.I32 | ir.I16 | ir.I8 => false,
+    }
+}
+
+fn pk_int_mask(ty: ir.Int) -> u64 {
+    match ty {
+        ir.U64 | ir.I64 => PK_ONES,
+        ir.U32 | ir.I32 => 0xffffffff,
+        ir.U16 | ir.I16 => 0xffff,
+        ir.U8 | ir.I8 => 0xff,
+    }
+}
+
+fn pk_int_width(ty: ir.Int) -> u64 {
+    match ty {
+        ir.U64 | ir.I64 => 64,
+        ir.U32 | ir.I32 => 32,
+        ir.U16 | ir.I16 => 16,
+        ir.U8 | ir.I8 => 8,
+    }
+}
+
+fn pk_swap_compare(op: ir.CompareOp) -> ir.CompareOp {
+    match op {
+        ir.Eq => ir.Eq,
+        ir.Ne => ir.Ne,
+        ir.Lt => ir.Gt,
+        ir.Le => ir.Ge,
+        ir.Gt => ir.Lt,
+        ir.Ge => ir.Le,
+    }
+}
+
+fn pk_binary_bound(
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    a: PkBound,
+    c: PkBound,
+    right_const: Option[u64],
+) -> PkBound {
+    match op {
+        ir.BitAnd => {
+            let max_u = if a.max_u < c.max_u {
+                a.max_u
+            } else {
+                c.max_u
+            }
+            pk_tighten(PkBound(may_one: a.may_one & c.may_one, max_u: max_u))
+        }
+        ir.BitOr | ir.BitXor => {
+            let m = a.may_one | c.may_one
+            pk_tighten(PkBound(may_one: m, max_u: m))
+        }
+        ir.Shr => if pk_int_unsigned(ty) {
+            match right_const {
+                Some(
+                    s,
+                ) if s
+                    < pk_int_width(
+                        ty,
+                    ) => pk_tighten(PkBound(may_one: a.may_one >> s, max_u: a.max_u >> s)),
+                Some(_) | None => pk_top_bound(),
+            }
+        } else {
+            pk_top_bound()
+        },
+        ir.Shl => if pk_int_unsigned(ty) {
+            match right_const {
+                Some(s) if s < pk_int_width(ty) => {
+                    let m = (a.may_one << s) & pk_int_mask(ty)
+                    pk_tighten(PkBound(may_one: m, max_u: m))
+                }
+                Some(_) | None => pk_top_bound(),
+            }
+        } else {
+            pk_top_bound()
+        },
+        ir.Rem => if pk_int_unsigned(ty) && c.max_u > 0 {
+            let lim = if a.max_u < c.max_u - 1 {
+                a.max_u
+            } else {
+                c.max_u - 1
+            }
+            pk_tighten(PkBound(may_one: PK_ONES, max_u: lim))
+        } else {
+            pk_top_bound()
+        },
+        ir.Div => if pk_int_unsigned(ty) {
+            let lim = match right_const {
+                Some(d) if d > 0 => a.max_u / d,
+                Some(_) | None => a.max_u,
+            }
+            pk_tighten(PkBound(may_one: PK_ONES, max_u: lim))
+        } else {
+            pk_top_bound()
+        },
+        ir.Min => if pk_int_unsigned(ty) {
+            let lim = if a.max_u < c.max_u {
+                a.max_u
+            } else {
+                c.max_u
+            }
+            pk_tighten(PkBound(may_one: a.may_one | c.may_one, max_u: lim))
+        } else {
+            pk_top_bound()
+        },
+        ir.Max => if pk_int_unsigned(ty) {
+            let lim = if a.max_u > c.max_u {
+                a.max_u
+            } else {
+                c.max_u
+            }
+            pk_tighten(PkBound(may_one: a.may_one | c.may_one, max_u: lim))
+        } else {
+            pk_top_bound()
+        },
+        ir.Add => if a.max_u <= PK_ONES - c.max_u {
+            let sum = a.max_u + c.max_u
+            if ty == ir.U64 || ty == ir.I64 || (pk_int_unsigned(ty) && sum <= pk_int_mask(ty)) {
+                pk_tighten(PkBound(may_one: PK_ONES, max_u: sum))
+            } else {
+                pk_top_bound()
+            }
+        } else {
+            pk_top_bound()
+        },
+        ir.Mul => if a.max_u == 0 || c.max_u == 0 {
+            PkBound(may_one: 0, max_u: 0)
+        } else if a.max_u <= 0xffffffff && c.max_u <= 0xffffffff {
+            let prod = a.max_u * c.max_u
+            if ty == ir.U64 || ty == ir.I64 || (pk_int_unsigned(ty) && prod <= pk_int_mask(ty)) {
+                pk_tighten(PkBound(may_one: PK_ONES, max_u: prod))
+            } else {
+                pk_top_bound()
+            }
+        } else {
+            pk_top_bound()
+        },
+        ir.Sub => if c.max_u == 0 {
+            a
+        } else {
+            pk_top_bound()
+        },
+    }
+}
+
+fn pk_read_bound(w: ir.Body, a: ir.AddressId) -> PkBound {
+    let row = w.addresses[int.widen(a.id)]
+    if row.steps.len == 0 {
+        return pk_top_bound()
+    }
+    match w.steps[ir.end(row.steps) - 1] {
+        ir.Lane(offset: _, width: width, signed: false) => if width == 1 {
+            PkBound(may_one: 0xff, max_u: 0xff)
+        } else if width == 2 {
+            PkBound(may_one: 0xffff, max_u: 0xffff)
+        } else if width == 4 {
+            PkBound(may_one: 0xffffffff, max_u: 0xffffffff)
+        } else {
+            pk_top_bound()
+        },
+        ir.Lane(offset: _, width: _, signed: true)
+            | ir.Field(_)
+            | ir.Index(_)
+            | ir.Element(_)
+            | ir.Byte(_)
+            | ir.Deref => pk_top_bound(),
+    }
+}
+
+fn pk_call_bound(w: ir.Body, k: u64, bounds: List[PkBound]) -> PkBound {
+    if let Some(op) = machine.inline_pack(w, k) {
+        if op == machine.PackMaskI8 {
+            return PkBound(may_one: 0xffff, max_u: 0xffff)
+        }
+        if op == machine.PackMaskI16 {
+            return PkBound(may_one: 0xff, max_u: 0xff)
+        }
+        if op == machine.PackMaskI32 {
+            return PkBound(may_one: 0x0f, max_u: 0x0f)
+        }
+        if op == machine.PackMaskI64 {
+            return PkBound(may_one: 0x03, max_u: 0x03)
+        }
+        return pk_top_bound()
+    }
+    if machine.inline_select(w, k) {
+        let ir.Call(call: c) = w.insts[k] else {
+            return pk_top_bound()
+        }
+        let row = w.calls[int.widen(c.id)]
+        let y = pk_arg(w, row, 1)
+        let n = pk_arg(w, row, 2)
+        return pk_join_bound(bounds[y], bounds[n])
+    }
+    if let Some((op, wide)) = machine.inline_float(w, k) {
+        return match op {
+            machine.FEq | machine.FLt | machine.FLe => PkBound(may_one: 1, max_u: 1),
+            machine.FCanonical => if !wide {
+                PkBound(may_one: 0xffffffff, max_u: 0xffffffff)
+            } else {
+                pk_top_bound()
+            },
+            machine.FAdd
+                | machine.FSub
+                | machine.FMul
+                | machine.FDiv
+                | machine.FSqrt
+                | machine.FFromI64
+                | machine.FFromU64
+                | machine.FWiden
+                | machine.FNarrow => pk_top_bound(),
+        }
+    }
+    pk_top_bound()
+}
+
+fn pk_inst_bound(
+    w: ir.Body,
+    k: u64,
+    consts: List[Option[u64]],
+    bounds: List[PkBound],
+) -> Option[(u64, PkBound)] {
+    match w.insts[k] {
+        ir.Const(
+            result: r,
+            bits: bits,
+        ) => Some((ir.value_name(r), PkBound(may_one: bits, max_u: bits))),
+        ir.Compare(
+            op: _,
+            ty: _,
+            result: r,
+            left: _,
+            right: _,
+        ) => Some((ir.value_name(r), PkBound(may_one: 1, max_u: 1))),
+        ir.Read(result: r, address: a) => if machine.is_wide(w, r) {
+            None
+        } else {
+            Some((ir.value_name(r), pk_read_bound(w, a)))
+        },
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: _) => {
+            let lv = ir.value_name(l)
+            let rv = ir.value_name(x)
+            let b = pk_binary_bound(op, ty, bounds[lv], bounds[rv], pk_const_of(consts, rv))
+            Some((ir.value_name(r), b))
+        }
+        ir.Call(call: c) => {
+            let row = w.calls[int.widen(c.id)]
+            if row.results.len != 1 {
+                return None
+            }
+            let r = w.pool[int.widen(row.results.start)]
+            if machine.is_wide(w, r) {
+                return None
+            }
+            Some((ir.value_name(r), pk_call_bound(w, k, bounds)))
+        }
+        ir.Literal(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => None,
+    }
+}
+
+fn pk_edge_dominates(flow: PrFlow, parent: u64, tgt: u64) -> bool {
+    if flow.exc[tgt] {
+        return false
+    }
+    for p in flow.preds[tgt] {
+        if p != parent && !pr_dominates(flow.idom, tgt, p) {
+            return false
+        }
+    }
+    true
+}
+
+fn pk_extract_guards(
+    w: ir.Body,
+    def_inst: List[u64],
+    consts: List[Option[u64]],
+    cond: u64,
+    taken: bool,
+    depth: u64,
+    mut out: List[PkGuard],
+) {
+    if depth == 0 || cond >= list.len(def_inst) {
+        return
+    }
+    let k = def_inst[cond]
+    if k == PR_NONE {
+        return
+    }
+    match w.insts[k] {
+        ir.Compare(op: raw_op, ty: ty, result: _, left: l, right: x) => {
+            let op = if taken {
+                raw_op
+            } else {
+                ir.opposite(raw_op)
+            }
+            let lv = ir.value_name(l)
+            let rv = ir.value_name(x)
+            let lc = pk_const_of(consts, lv)
+            let rc = pk_const_of(consts, rv)
+            if op == ir.Eq && rc == Some(0) {
+                pk_extract_guards(w, def_inst, consts, lv, false, depth - 1, mut out)
+            } else if op == ir.Eq && lc == Some(0) {
+                pk_extract_guards(w, def_inst, consts, rv, false, depth - 1, mut out)
+            } else if op == ir.Ne && rc == Some(0) {
+                pk_extract_guards(w, def_inst, consts, lv, true, depth - 1, mut out)
+            } else if op == ir.Ne && lc == Some(0) {
+                pk_extract_guards(w, def_inst, consts, rv, true, depth - 1, mut out)
+            }
+            let signed = !pk_int_unsigned(ty)
+            if let Some(c) = rc {
+                ir.push(
+                    mut out,
+                    PkGuard(value: lv, op: op, signed: signed, rhs_const: true, bound: c),
+                )
+            } else if let Some(c) = lc {
+                ir.push(
+                    mut out,
+                    PkGuard(
+                        value: rv,
+                        op: pk_swap_compare(op),
+                        signed: signed,
+                        rhs_const: true,
+                        bound: c,
+                    ),
+                )
+            } else {
+                ir.push(
+                    mut out,
+                    PkGuard(value: lv, op: op, signed: signed, rhs_const: false, bound: rv),
+                )
+                ir.push(
+                    mut out,
+                    PkGuard(
+                        value: rv,
+                        op: pk_swap_compare(op),
+                        signed: signed,
+                        rhs_const: false,
+                        bound: lv,
+                    ),
+                )
+            }
+        }
+        ir.Binary(op: bop, ty: _, result: _, left: l, right: x, fail: _) => {
+            let lv = ir.value_name(l)
+            let rv = ir.value_name(x)
+            match bop {
+                ir.BitXor => {
+                    if pk_const_of(consts, rv) == Some(1) {
+                        pk_extract_guards(w, def_inst, consts, lv, !taken, depth - 1, mut out)
+                    } else if pk_const_of(consts, lv) == Some(1) {
+                        pk_extract_guards(w, def_inst, consts, rv, !taken, depth - 1, mut out)
+                    }
+                }
+                ir.BitAnd => if taken {
+                    pk_extract_guards(w, def_inst, consts, lv, true, depth - 1, mut out)
+                    pk_extract_guards(w, def_inst, consts, rv, true, depth - 1, mut out)
+                },
+                ir.BitOr => if !taken {
+                    pk_extract_guards(w, def_inst, consts, lv, false, depth - 1, mut out)
+                    pk_extract_guards(w, def_inst, consts, rv, false, depth - 1, mut out)
+                },
+                ir.Add | ir.Sub | ir.Mul | ir.Div | ir.Rem | ir.Shl | ir.Shr | ir.Min | ir.Max => {}
+            }
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => {}
+    }
+}
+
+fn pk_collect_guards(
+    w: ir.Body,
+    flow: PrFlow,
+    def_inst: List[u64],
+    consts: List[Option[u64]],
+    block: u64,
+    mut out: List[PkGuard],
+) {
+    let mut cur = block
+    while cur != 0 && flow.idom[cur] != cur {
+        let parent = flow.idom[cur]
+        if let ir.Branch(condition: cond, yes: yes_e, no: no_e) = w.blocks[parent].term {
+            let yes_t: u64 = int.widen(w.edges[int.widen(yes_e.id)].target.id)
+            let no_t: u64 = int.widen(w.edges[int.widen(no_e.id)].target.id)
+            if yes_t != no_t {
+                if cur == yes_t && pk_edge_dominates(flow, parent, yes_t) {
+                    pk_extract_guards(w, def_inst, consts, ir.value_name(cond), true, 4, mut out)
+                } else if cur == no_t && pk_edge_dominates(flow, parent, no_t) {
+                    pk_extract_guards(w, def_inst, consts, ir.value_name(cond), false, 4, mut out)
+                }
+            }
+        }
+        cur = parent
+    }
+}
+
+fn pk_apply_guards(
+    w: ir.Body,
+    def_inst: List[u64],
+    consts: List[Option[u64]],
+    v: u64,
+    base: PkBound,
+    guards: List[PkGuard],
+) -> PkBound {
+    let mut b = base
+    let mut min_u = 0u64
+    // Pass 1: exact equalities, unsigned bounds (upper & lower), and signed non-negativity.
+    for g in guards {
+        if !g.rhs_const || g.value != v {
+            continue
+        }
+        if g.op == ir.Eq {
+            b = pk_meet_bound(b, PkBound(may_one: g.bound, max_u: g.bound))
+            if g.bound > min_u {
+                min_u = g.bound
+            }
+        } else if !g.signed {
+            match g.op {
+                ir.Lt => if g.bound > 0 {
+                    b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: g.bound - 1))
+                },
+                ir.Le => {
+                    b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: g.bound))
+                }
+                ir.Ge => if g.bound > min_u {
+                    min_u = g.bound
+                },
+                ir.Gt => if g.bound < PK_ONES && g.bound + 1 > min_u {
+                    min_u = g.bound + 1
+                },
+                ir.Eq | ir.Ne => {}
+            }
+        } else {
+            match g.op {
+                ir.Ge => if (g.bound >> 63) == 0 {
+                    b = pk_meet_bound(
+                        b,
+                        PkBound(may_one: 0x7fffffffffffffff, max_u: 0x7fffffffffffffff),
+                    )
+                    if g.bound > min_u {
+                        min_u = g.bound
+                    }
+                },
+                ir.Gt => if (g.bound >> 63) == 0 || g.bound == PK_ONES {
+                    b = pk_meet_bound(
+                        b,
+                        PkBound(may_one: 0x7fffffffffffffff, max_u: 0x7fffffffffffffff),
+                    )
+                    if (g.bound >> 63) == 0 && g.bound + 1 > min_u {
+                        min_u = g.bound + 1
+                    }
+                },
+                ir.Eq | ir.Ne | ir.Lt | ir.Le => {}
+            }
+        }
+    }
+    // Pass 2: signed upper bounds apply only once `v` is proven non-negative (sign bit 0).
+    if (b.may_one >> 63) == 0 {
+        for g in guards {
+            if !g.rhs_const || g.value != v || !g.signed {
+                continue
+            }
+            match g.op {
+                ir.Lt => if g.bound > 0 && (g.bound >> 63) == 0 {
+                    b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: g.bound - 1))
+                },
+                ir.Le => if (g.bound >> 63) == 0 {
+                    b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: g.bound))
+                },
+                ir.Eq | ir.Ne | ir.Gt | ir.Ge => {}
+            }
+        }
+    }
+    // Pass 3: unsigned upper bounds on `sub(v, c)` when `v >= c` is proven (loop versioning).
+    if min_u > 0 {
+        for g in guards {
+            if !g.rhs_const || g.signed || g.value == v || g.value >= list.len(def_inst) {
+                continue
+            }
+            if g.op != ir.Le && g.op != ir.Lt {
+                continue
+            }
+            let sk = def_inst[g.value]
+            if sk == PR_NONE {
+                continue
+            }
+            let ir.Binary(
+                op: ir.Sub,
+                ty: sub_ty,
+                result: _,
+                left: sl,
+                right: sr,
+                fail: _,
+            ) = w.insts[sk] else {
+                continue
+            }
+            if ir.value_name(sl) != v {
+                continue
+            }
+            if sub_ty != ir.U64 && sub_ty != ir.I64 {
+                continue
+            }
+            let Some(c) = pk_const_of(consts, ir.value_name(sr)) else {
+                continue
+            }
+            if min_u < c {
+                continue
+            }
+            let lim = if g.op == ir.Le {
+                g.bound
+            } else if g.bound > 0 {
+                g.bound - 1
+            } else {
+                continue
+            }
+            if lim <= PK_ONES - c {
+                b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: lim + c))
+            }
+        }
+    }
+    b
+}
+
+fn pk_bounds_at(
+    w: ir.Body,
+    flow: PrFlow,
+    into: List[List[u64]],
+    def_inst: List[u64],
+    def_block: List[u64],
+    param_idx: List[u64],
+    consts: List[Option[u64]],
+    global: List[PkBound],
+    v: u64,
+    guards: List[PkGuard],
+    depth: u64,
+) -> PkBound {
+    let mut b = pk_apply_guards(w, def_inst, consts, v, global[v], guards)
+    if depth == 0 {
+        return b
+    }
+    for g in guards {
+        if g.rhs_const || g.value != v || g.bound == v {
+            continue
+        }
+        if g.op == ir.Eq || (!g.signed && (g.op == ir.Lt || g.op == ir.Le)) {
+            let ob = pk_bounds_at(
+                w,
+                flow,
+                into,
+                def_inst,
+                def_block,
+                param_idx,
+                consts,
+                global,
+                g.bound,
+                guards,
+                depth - 1,
+            )
+            if g.op == ir.Eq {
+                b = pk_meet_bound(b, ob)
+            } else if g.op == ir.Le {
+                b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: ob.max_u))
+            } else if g.op == ir.Lt && ob.max_u > 0 {
+                b = pk_meet_bound(b, PkBound(may_one: PK_ONES, max_u: ob.max_u - 1))
+            }
+        }
+    }
+    let k = def_inst[v]
+    if k != PR_NONE {
+        let refined = match w.insts[k] {
+            ir.Binary(op: op, ty: ty, result: _, left: l, right: x, fail: _) => {
+                let lv = ir.value_name(l)
+                let rv = ir.value_name(x)
+                let lb = pk_bounds_at(
+                    w,
+                    flow,
+                    into,
+                    def_inst,
+                    def_block,
+                    param_idx,
+                    consts,
+                    global,
+                    lv,
+                    guards,
+                    depth - 1,
+                )
+                let rb = pk_bounds_at(
+                    w,
+                    flow,
+                    into,
+                    def_inst,
+                    def_block,
+                    param_idx,
+                    consts,
+                    global,
+                    rv,
+                    guards,
+                    depth - 1,
+                )
+                pk_binary_bound(op, ty, lb, rb, pk_const_of(consts, rv))
+            }
+            ir.Call(call: c) if machine.inline_select(w, k) => {
+                let row = w.calls[int.widen(c.id)]
+                let y = pk_arg(w, row, 1)
+                let n = pk_arg(w, row, 2)
+                let yb = pk_bounds_at(
+                    w,
+                    flow,
+                    into,
+                    def_inst,
+                    def_block,
+                    param_idx,
+                    consts,
+                    global,
+                    y,
+                    guards,
+                    depth - 1,
+                )
+                let nb = pk_bounds_at(
+                    w,
+                    flow,
+                    into,
+                    def_inst,
+                    def_block,
+                    param_idx,
+                    consts,
+                    global,
+                    n,
+                    guards,
+                    depth - 1,
+                )
+                pk_join_bound(yb, nb)
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => b,
+        }
+        b = pk_meet_bound(b, refined)
+        return pk_apply_guards(w, def_inst, consts, v, b, guards)
+    }
+    let idx = param_idx[v]
+    let t = def_block[v]
+    if idx != PR_NONE && t != 0 && t != PR_NONE && !list.is_empty(into[t]) {
+        let mut acyclic = true
+        for e in into[t] {
+            if pr_dominates(flow.idom, t, flow.src[e]) {
+                acyclic = false
+                break
+            }
+        }
+        if acyclic {
+            let mut joined = PkBound(may_one: 0, max_u: 0)
+            let mut first = true
+            for e in into[t] {
+                let src = flow.src[e]
+                let mut edge_guards: List[PkGuard] = ir.empty_list()
+                pk_collect_guards(w, flow, def_inst, consts, src, mut edge_guards)
+                if let ir.Branch(condition: cond, yes: yes_e, no: no_e) = w.blocks[src].term {
+                    let yid: u64 = int.widen(yes_e.id)
+                    let nid: u64 = int.widen(no_e.id)
+                    if yid != nid {
+                        if e == yid {
+                            pk_extract_guards(
+                                w,
+                                def_inst,
+                                consts,
+                                ir.value_name(cond),
+                                true,
+                                4,
+                                mut edge_guards,
+                            )
+                        } else if e == nid {
+                            pk_extract_guards(
+                                w,
+                                def_inst,
+                                consts,
+                                ir.value_name(cond),
+                                false,
+                                4,
+                                mut edge_guards,
+                            )
+                        }
+                    }
+                }
+                let arg = ir.value_name(w.pool[int.widen(w.edges[e].args.start) + idx])
+                let ab = pk_bounds_at(
+                    w,
+                    flow,
+                    into,
+                    def_inst,
+                    def_block,
+                    param_idx,
+                    consts,
+                    global,
+                    arg,
+                    edge_guards,
+                    depth - 1,
+                )
+                joined = if first {
+                    first = false
+                    ab
+                } else {
+                    pk_join_bound(joined, ab)
+                }
+            }
+            if !first {
+                b = pk_meet_bound(b, joined)
+            }
+        }
+    }
+    pk_apply_guards(w, def_inst, consts, v, b, guards)
+}
+
+// Elides scalar `f32_canonical` / `f64_canonical` calls whose input is provably non-NaN
+// (and zero-extended to 32 bits for `f32_canonical`).
+fn pk_elide_canonical(mut w: ir.Body) -> bool {
+    let mut sites: List[(u64, bool)] = ir.empty_list()
+    for k in 0u64 .. list.len(w.insts) {
+        if let Some((machine.FCanonical, wide)) = machine.inline_float(w, k) {
+            ir.push(mut sites, (k, wide))
+        }
+    }
+    if list.is_empty(sites) {
+        return false
+    }
+    let Some(flow) = pr_flow(pr_exits(w)) else {
+        return false
+    }
+    let nvals: u64 = int.widen(w.values)
+    let mut def_inst: List[u64] = ir.empty_list()
+    ir.fill(mut def_inst, nvals, PR_NONE)
+    let mut def_block: List[u64] = ir.empty_list()
+    ir.fill(mut def_block, nvals, PR_NONE)
+    let mut param_idx: List[u64] = ir.empty_list()
+    ir.fill(mut param_idx, nvals, PR_NONE)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, nvals, None)
+    let mut inst_block: List[u64] = ir.empty_list()
+    ir.fill(mut inst_block, list.len(w.insts), PR_NONE)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for j in 0u64 .. int.widen(ps.len) {
+            let name = ir.value_name(ir.param(w, t, j))
+            if def_block[name] != PR_NONE {
+                return false
+            }
+            def_block[name] = t
+            param_idx[name] = j
+        }
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            inst_block[k] = t
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[k], mut uses, mut defs)
+            for d in defs {
+                if d < nvals {
+                    if def_block[d] != PR_NONE {
+                        return false
+                    }
+                    def_block[d] = t
+                    def_inst[d] = k
+                }
+            }
+            if let ir.Const(result: res, bits: bits) = w.insts[k] {
+                consts[ir.value_name(res)] = Some(bits)
+            }
+        }
+    }
+    let into = pk_incoming_edges(w, flow)
+    let mut bounds: List[PkBound] = ir.empty_list()
+    ir.fill(mut bounds, nvals, pk_top_bound())
+    for t in flow.order {
+        if t == 0 {
+            continue
+        }
+        let ps = w.blocks[t].params
+        for j in 0u64 .. int.widen(ps.len) {
+            let v = ir.param(w, t, j)
+            if !machine.is_wide(w, v) {
+                bounds[ir.value_name(v)] = PkBound(may_one: 0, max_u: 0)
+            }
+        }
+    }
+    // Optimistic fixed point with widening, followed by sound post-fixed-point check and narrowing.
+    let mut converged = false
+    for iter in 0u64 .. 6 {
+        let mut changed = false
+        for t in flow.order {
+            if t != 0 && !list.is_empty(into[t]) {
+                let ps = w.blocks[t].params
+                for j in 0u64 .. int.widen(ps.len) {
+                    let v = ir.param(w, t, j)
+                    if machine.is_wide(w, v) {
+                        continue
+                    }
+                    let name = ir.value_name(v)
+                    let mut joined = PkBound(may_one: 0, max_u: 0)
+                    let mut first = true
+                    for e in into[t] {
+                        let arg = ir.value_name(w.pool[int.widen(w.edges[e].args.start) + j])
+                        joined = if first {
+                            first = false
+                            bounds[arg]
+                        } else {
+                            pk_join_bound(joined, bounds[arg])
+                        }
+                    }
+                    if iter >= 2
+                        && (
+                            joined.max_u > bounds[name].max_u
+                                || (joined.may_one & ~bounds[name].may_one) != 0
+                        ) {
+                        joined = pk_top_bound()
+                    }
+                    if joined.may_one != bounds[name].may_one
+                        || joined.max_u != bounds[name].max_u {
+                        bounds[name] = joined
+                        changed = true
+                    }
+                }
+            }
+            let r = w.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some((dst, next)) = pk_inst_bound(w, k, consts, bounds) {
+                    if next.may_one != bounds[dst].may_one || next.max_u != bounds[dst].max_u {
+                        bounds[dst] = next
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        for i in 0u64 .. nvals {
+            bounds[i] = pk_top_bound()
+        }
+        for t in flow.order {
+            let r = w.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some((dst, next)) = pk_inst_bound(w, k, consts, bounds) {
+                    bounds[dst] = next
+                }
+            }
+        }
+    }
+    // Narrowing from the verified post-fixed point recovers tight bounds after widening.
+    for _ in 0u64 .. 2 {
+        for t in flow.order {
+            if t != 0 && !list.is_empty(into[t]) {
+                let ps = w.blocks[t].params
+                for j in 0u64 .. int.widen(ps.len) {
+                    let v = ir.param(w, t, j)
+                    if machine.is_wide(w, v) {
+                        continue
+                    }
+                    let name = ir.value_name(v)
+                    let mut joined = PkBound(may_one: 0, max_u: 0)
+                    let mut first = true
+                    for e in into[t] {
+                        let arg = ir.value_name(w.pool[int.widen(w.edges[e].args.start) + j])
+                        joined = if first {
+                            first = false
+                            bounds[arg]
+                        } else {
+                            pk_join_bound(joined, bounds[arg])
+                        }
+                    }
+                    if pk_bound_leq(joined, bounds[name]) {
+                        bounds[name] = joined
+                    }
+                }
+            }
+            let r = w.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some((dst, next)) = pk_inst_bound(w, k, consts, bounds) {
+                    if pk_bound_leq(next, bounds[dst]) {
+                        bounds[dst] = next
+                    }
+                }
+            }
+        }
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, nvals)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut any = false
+    for (k, wide) in sites {
+        let t = inst_block[k]
+        if t == PR_NONE || !flow.reach[t] {
+            continue
+        }
+        let ir.Call(call: c) = w.insts[k] else {
+            continue
+        }
+        let row = w.calls[int.widen(c.id)]
+        let arg = pk_arg(w, row, 0)
+        let res_v = w.pool[int.widen(row.results.start)]
+        let dst = ir.value_name(res_v)
+        if arg == PR_NONE
+            || machine.is_wide(w, res_v)
+            || machine.is_wide(w, ir.ValueId(id: ir.narrow(arg))) {
+            continue
+        }
+        let mut guards: List[PkGuard] = ir.empty_list()
+        pk_collect_guards(w, flow, def_inst, consts, t, mut guards)
+        let b = pk_bounds_at(
+            w,
+            flow,
+            into,
+            def_inst,
+            def_block,
+            param_idx,
+            consts,
+            bounds,
+            arg,
+            guards,
+            8,
+        )
+        if pk_non_nan(wide, b) && pr_resolve(to, arg) != dst {
+            to[dst] = arg
+            gone[k] = true
+            any = true
+        }
+    }
+    if any {
+        pr_remove(mut w, to, gone)
+    }
+    any
 }
