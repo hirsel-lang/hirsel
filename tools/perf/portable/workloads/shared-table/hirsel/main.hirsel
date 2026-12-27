@@ -1,0 +1,225 @@
+const CHILD: u64 = 1048576
+
+const SERVICES: u64 = 256
+
+const SLOTS: u64 = 512
+
+const REQUESTS: u64 = 131072
+
+const LOOKUPS: u64 = 256
+
+const QUEUE: u64 = 64
+
+type Service: plain {
+    id: u64,
+    endpoint: u64,
+    load: u64
+}
+
+type Table: shareable + cross {
+    slots: List[Service]
+}
+
+type Update: plain + cross {
+    id: u64,
+    load: u64
+}
+
+type Share: plain + cross {
+    first: u64,
+    step: u64,
+    every: u64
+}
+
+fn mix(x: u64) -> u64 {
+    let a = int.wrapping_add(x, 0x9e3779b97f4a7c15)
+    let b = int.wrapping_mul(a ^ (a >> 30), 0xbf58476d1ce4e5b9)
+    let c = int.wrapping_mul(b ^ (b >> 27), 0x94d049bb133111eb)
+    c ^ (c >> 31)
+}
+
+fn service_id(n: u64) -> u64 {
+    mix(n) | 1
+}
+
+fn slot_of(slots: List[Service], id: u64) -> u64 {
+    let mut at = (id >> 32) % SLOTS
+    for _ in 0u64 .. SLOTS {
+        if slots[at].id == id || slots[at].id == 0 {
+            return at
+        }
+        at = (at + 1) % SLOTS
+    }
+    fail("the table is full")
+}
+
+fn registry() -> List[Service] {
+    let mut slots: List[Service] = list.with_capacity(SLOTS)
+    for _ in 0u64 .. SLOTS {
+        list.push(mut slots, Service(id: 0, endpoint: 0, load: 0))
+    }
+    for n in 0u64 .. SERVICES {
+        let id = service_id(n)
+        let at = slot_of(slots, id)
+        slots[at] = Service(id: id, endpoint: mix(id), load: 0)
+    }
+    slots
+}
+
+fn serve(share: Share, take table: Reader[Table], take updates: Client[Update]) -> u64 waits {
+    let mut sum = 0u64
+    let mut seen = 0u64
+    let mut request = share.first
+    while request < REQUESTS {
+        let seed = mix(request)
+        {
+            let now = posted.read(table)
+            assert(now.version >= seen)
+            seen = now.version
+            let mut x = seed
+            for _ in 0u64 .. LOOKUPS {
+                x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+                let id = service_id((x >> 33) % SERVICES)
+                let found = now.value.slots[slot_of(now.value.slots, id)]
+                assert(found.id == id)
+                sum = int.wrapping_add(sum, found.endpoint ^ x)
+            }
+        }
+        if seed % share.every == 0 {
+            let id = service_id((seed >> 33) % SERVICES)
+            result.unwrap(conn.send(updates, Update(id: id, load: seed >> 48)))
+        }
+        request += share.step
+    }
+    sum
+}
+
+fn round(n: u64, every: u64, t: Tasks, c: Cores) -> (u64, u64) waits {
+    let mut slots = registry()
+    let (publisher, reader) = posted.new(shared.new(Table(slots: clone(slots))))
+    let (client, inbox) = result.unwrap(conn.new::[Update](QUEUE, bytes 0))
+    let mut workers = result.unwrap(task.set::[u64](n))
+    for first in 0u64 .. n {
+        let _ = task.add(
+            mut workers,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes CHILD,
+                Share(first: first, step: n, every: every),
+                posted.reader(reader),
+                conn.client(client),
+                serve,
+            ),
+        )
+    }
+    drop(take client)
+    let mut version = 1u64
+    while let Ok(update) = conn.receive(inbox) {
+        let at = slot_of(slots, update.id)
+        slots[at].load += update.load
+        version = posted.publish(publisher, shared.new(Table(slots: clone(slots))))
+    }
+    let mut sum = 0u64
+    for _ in 0u64 .. n {
+        let Done(_, Ok(value)) = task.next(mut workers, Never) else {
+            fail("worker failed")
+        }
+        sum = int.wrapping_add(sum, value)
+    }
+    let last = posted.read(reader)
+    assert(last.version == version)
+    for s in last.value.slots {
+        sum = int.wrapping_add(int.wrapping_mul(sum, 31), s.endpoint ^ s.load)
+    }
+    (sum, version - 1)
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("CORES EVERY ROUNDS check|time [DIR]")
+    }
+    let n: u64 = int.parse(text) ?=> |_| "number"
+    Ok(n)
+}
+
+fn run(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let n = number(argv, 0)?
+    let every = number(argv, 1)?
+    let rounds = number(argv, 2)?
+    if n == 0 || n > 8 || every == 0 {
+        return Error("CORES is 1 to 8 and EVERY is positive")
+    }
+    let mut dir: Option[String] = None
+    if let Some(at) = args.get(argv, 4) {
+        if result.is_ok(std.dir.stat(d, "\(at)/perf.ctl")) {
+            dir = Some(clone(at))
+        }
+    }
+    if let Some(at) = dir {
+        toggle(d, at, "enable\n")?
+    }
+    let start = host.mono_ns(clock)
+    let mut digest = 0u64
+    let mut updates = 0u64
+    for _ in 0u64 .. rounds {
+        let (sum, published) = round(n, every, t, c)
+        digest = int.wrapping_add(int.wrapping_mul(digest, 31), sum)
+        updates += published
+    }
+    let ns = host.mono_ns(clock) - start
+    if let Some(at) = dir {
+        toggle(d, at, "disable\n")?
+    }
+    let shown = if args.get(argv, 3) == Some("check") {
+        0u64
+    } else {
+        ns
+    }
+    let counts = "\"ops\":\(rounds * REQUESTS),\"updates\":\(updates)"
+    stdout.write(out, "{\(counts),\"digest\":\"\(digest)\",\"kernel_ns\":\(shown)}\n")
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, t, c, clock, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
