@@ -1065,6 +1065,18 @@ def add_programs(kit: Path, programs: Path, *, images: Path | None = None, fetch
     return kit
 
 
+# `hirsel docs` reads this sidecar beside a compiler that no release stamped.
+KIT_DOCS = "share/hirsel/docs"
+
+
+def _write_docs(kit: Path, root: Path, commit: str) -> None:
+    """Write the offline docs of `root` into `kit`. They name its CLI by digest, so this follows the last stamp."""
+    proc = subprocess.run([str(kit / "hirsel"), "toolchain-docs", _within(kit, root), "--source-root", ".",
+                           "--tag", "v0.0.0-dev", "--commit", commit], cwd=root, capture_output=True, text=True)
+    if proc.returncode:
+        raise Refused(f"cannot write the kit's docs ({proc.returncode}): {proc.stderr.strip()}")
+
+
 def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root: Path = ROOT,
               seed: Path | None = None) -> Path:
     """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
@@ -1113,6 +1125,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             built = build_programs(kit, _host_target(), work / "programs", *programs, root=root,
                                    shared=True, reuse=[held for held in (out, seed.parent) if _is_kit(held)])
             add_programs(kit, built, images=images, fetched=True)
+        _write_docs(kit, root, commit if key is not None else "0" * 40)
         if (kit / KIT_INPUTS).exists():
             # Its first line binds it to record.json, which now names the stamped CLI.
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)

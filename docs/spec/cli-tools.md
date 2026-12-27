@@ -1939,8 +1939,21 @@ machine seal. It preserves current application and certificate key generations.
 
 ### Offline documentation
 
-`hirsel docs` searches, views, and exports the signed offline documentation sidecar
-bundled with the running Hirsel installation under `<Installed.root>/share/hirsel/docs/`.
+`hirsel docs` searches, views, and exports the offline documentation of the running compiler.
+It reads the first of these that applies:
+
+| Compiler | Documents | `origin.trust` |
+| --- | --- | --- |
+| Installed | the signed sidecar in `<Installed.root>/share/hirsel/docs/` | `signed_release` |
+| In a kit from `tools/compiler-cycle kit`, with no release stamp | the unsigned sidecar in the kit's `share/hirsel/docs/` | `local_kit` |
+| Any other | the guides `index`, `primer`, `first-day` and `cookbook`, and the rules of each specification, all built into the compiler | `embedded` |
+
+An installation whose sidecar is missing is refused; it does not fall back. A compiler with a
+release stamp never reads an unsigned sidecar. A kit's sidecar must name the running
+compiler's SHA-256, and its blobs are checked as a release's are. If it names another
+compiler, the documents built in answer. `origin.commit` is `null` when the documents come
+from an edited checkout or the compiler has no commit. `docs dump` needs a sidecar.
+
 The compiler resolves `<Installed.root>` from its physical executable path, so extracted
 release tarballs, managed toolchain generations, and Homebrew keg installations
 (`bin/hirsel -> ../Cellar/hirsel/<ver>/libexec/hirsel`) locate the sidecar identically.
@@ -1951,10 +1964,12 @@ hirsel docs show guide/primer
 hirsel docs dump ./hirsel-docs --json
 ```
 
-For a subsection, pass its `ID#anchor` from `hirsel docs search` to `hirsel docs show`.
+For a subsection, pass its `ID#anchor` from `hirsel docs search` to `hirsel docs show`. The
+anchor that GitHub gives the heading and an `<a id>` in the document work too, and so does
+`.md` after a guide or specification ID, as in `spec/hdata.md#program`.
 On earlier releases without `hirsel docs`, run `hirsel explain primer` offline.
 
-Before reading or decompressing any `.zst` bundle, `hirsel docs` verifies
+Before reading or decompressing any `.zst` bundle of an installation, `hirsel docs` verifies
 `share/hirsel/docs/manifest.v1` against the compiled-in release trust anchor
 ([signed release statements](release-statements.md#documentation-sidecar-manifest)),
 requires exact agreement with the running compiler's release tag and executable SHA-256,
@@ -2016,7 +2031,7 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 
 | Condition | `error.code` | Exit |
 | --- | --- | --- |
-| Missing installation or `manifest.v1` | `missing_file` | `66` |
+| Installation without `manifest.v1`, or `docs dump` without a sidecar | `missing_file` | `66` |
 | Validly signed sidecar for another release tag or compiler binary | `release_mismatch` | `1` |
 | Bad signature, untrusted signer, hash/size mismatch, symlink, or corrupt zstd | `integrity_failure` | `6` |
 | Unknown document ID or anchor | `invalid_input` | `1` |
@@ -2025,6 +2040,13 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 
 Run `hirsel explain index` for the task map (`guide/index`). The compiler embeds
 `index`, `primer`, `first-day` and `cookbook`. All four work offline without the sidecar.
+
+`hirsel explain` also takes the `guide/...` and `spec/...` IDs of `hirsel docs`, with an
+optional `.md` and `#anchor`. It prints a guide that the compiler embeds from there and any
+other document from the sidecar. With `--json`, `result` is `{"name": ID, "text": TEXT}`.
+An unknown anchor prints the whole document with a warning. Without a sidecar, a
+specification shows its rules. A document the compiler does not hold at all is refused with
+exit `2`, its URL, and `hirsel explain index`.
 
 `hirsel explain --agent-bundle` prints one text of about 80 KB: the task map, the primer,
 the usage and description of every command, the ID and title of every rule, and the names of

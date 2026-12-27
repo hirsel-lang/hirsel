@@ -1769,6 +1769,10 @@ fn serve_command(
                 Some(take docs) => Some(supplied.StartupDocs(take docs)),
                 None => clone(startup),
             }
+            // A guide or specification that the compiler does not carry whole.
+            if let Some(take shown) = explain_startup(commands, action) {
+                return reply(framed, out, err, shown)
+            }
             let action = if let Invoke(request) = action {
                 let mut given = if framed {
                     clone(request)
@@ -3272,7 +3276,8 @@ fn running_release(
     Ok(take release)
 }
 
-// The driver answers `hirsel docs` from the verified sidecar of the installation it runs from.
+// The driver answers `hirsel docs` from the verified sidecar of the installation it runs from, the
+// one in its self-host kit, or the documents it carries.
 fn docs_startup(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -3285,15 +3290,85 @@ fn docs_startup(
     if let Docs() = commands[request.command].invocation {} else {
         return None
     }
-    let physical = scoped fn() -> Result[Bytes, IoError] waits {
-        generation_platform.image()
+    let (cmd, json) = match startup_cmds.validate_docs_request(commands, request) {
+        Ok(take pair) => take pair,
+        Error(out) => return Some(clone(out)),
     }
-    let host_target = scoped fn() -> String {
-        prepared_host_target()
-    }
-    let Ok(image) = current_image(physical, host_target) else {
+    Some(
+        match docs_source() {
+            Ok(take source) => docs_reply(d, launcher, commands, request, cmd, json, source),
+            Error(Lost) => startup_cmds.docs_missing_output(cmd, json, true, ""),
+            Error(
+                Unread((code, exit, field, detail)),
+            ) => startup_cmds.docs_error_output(
+                cmd,
+                json,
+                clone(exit),
+                clone(code),
+                clone(field),
+                clone(detail),
+            ),
+        },
+    )
+}
+
+// A guide or specification that the compiler does not carry whole, from the sidecar beside it.
+fn explain_startup(
+    commands: List[table.Command],
+    action: parse.Action,
+) -> Option[render.Output] waits {
+    let Invoke(request) = action else {
         return None
     }
+    if let Explain() = commands[request.command].invocation {} else {
+        return None
+    }
+    let topic = clone(request.positional)?
+    let (id, _) = diag.doc_selector(topic)?
+    for flag in ["--list", "--shape", "--agent-bundle"] {
+        if parse.has_option(commands, request, flag) {
+            return None
+        }
+    }
+    if diag.carries_guide(diag_data.guides_text(), id) {
+        return None
+    }
+    let Ok(source) = docs_source() else {
+        return None
+    }
+    if let Embedded = source.place {
+        return None
+    }
+    sdk_cli.explain_docs(
+        source.place,
+        sdk_cli.DocsRequest(
+            command: "explain",
+            json: parse.has_option(commands, request, "--json"),
+            operand: take topic,
+            section: None,
+            limit: 1,
+            release: clone(source.release),
+            commit: clone(source.commit),
+            compiler: clone(source.compiler),
+        ),
+    )
+}
+
+type DocsSource {
+    place: sdk_cli.DocsPlace,
+    release: String,
+    commit: Option[String],
+    compiler: String,
+}
+
+// `Lost` is an installation without its sidecar.
+type DocsUnread = Lost | Unread((String, render.Exit, Option[String], String))
+
+fn docs_blocked(detail: String) -> DocsUnread {
+    Unread(("filesystem", Class(Blocked()), None, clone(detail)))
+}
+
+fn docs_source() -> Result[DocsSource, DocsUnread] waits {
     let named = scoped fn(path: Bytes) -> Result[bool, IoError] waits {
         generation_platform.named(path)
     }
@@ -3306,7 +3381,43 @@ fn docs_startup(
     let open = scoped fn(dir: Dir, name: String) -> Result[HostFile, IoError] waits {
         generation_platform.open(dir, name)
     }
-    Some(docs_reply(d, launcher, commands, request, image, named, slot, home, open))
+    let path = generation_platform.image()
+        ?=> |e| docs_blocked("locate running compiler: \(io_message(e))")
+    let image = PhysicalImage(path: take path, target: prepared_host_target())
+    let installed = discover(image, named, home, open) ?=> |why| docs_blocked(why)
+    let end = parent_end(image.path, list.len(image.path))
+    let exe_dir = home(list.slice(image.path, 0, end))
+        ?=> |e| docs_blocked("cannot open the directory of the running compiler: \(io_message(e))")
+    let place = match installed {
+        Some((dir, _, _)) => match sdk_cli.docs_dir(dir) {
+            Some(docs) => sdk_cli.Release(docs),
+            None => return Error(Lost),
+        },
+        None => {
+            let mut found = sdk_cli.Embedded
+            if let Ok(None) = embedded_release(read_slot_bytes(slot)) {
+                if let Some(docs) = sdk_cli.kit_docs_dir(exe_dir) {
+                    found = sdk_cli.Kit(docs)
+                }
+            }
+            found
+        },
+    }
+    let (
+        take release,
+        take commit,
+        _,
+        _,
+    ) = observe_install_facts(image, named, slot, home, open) ?=> |why| Unread(clone(why))
+    let mut compiler = ""
+    if let Embedded = place {} else {
+        // The manifest names the compiler image it documents, so hash the file this process runs.
+        let base = string.lossy_utf8(list.slice(image.path, end + 1, list.len(image.path)))
+        let raw = read_record(open, exe_dir, base)
+            ?=> |e| docs_blocked("cannot read the running compiler: \(io_message(e))")
+        compiler = std.sha256.hex(raw)
+    }
+    Ok(DocsSource(place, release: take release, commit: take commit, compiler: take compiler))
 }
 
 fn docs_reply(
@@ -3314,68 +3425,10 @@ fn docs_reply(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
-    image: PhysicalImage,
-    named: Named,
-    slot: ReadSlot,
-    home: generation.Home,
-    open: generation.Open,
+    cmd: String,
+    json: bool,
+    source: DocsSource,
 ) -> render.Output waits {
-    let (cmd, json) = match startup_cmds.validate_docs_request(commands, request) {
-        Ok(take pair) => take pair,
-        Error(out) => return clone(out),
-    }
-    let shown = display_image_path(image.path)
-    let installed = match discover(image, named, home, open) {
-        Ok(take found) => take found,
-        Error(
-            why,
-        ) => return startup_cmds.docs_error_output(
-            cmd,
-            json,
-            Class(Blocked()),
-            "filesystem",
-            None,
-            why,
-        ),
-    }
-    let Some((dir, _, _)) = installed else {
-        return startup_cmds.docs_missing_output(cmd, json, false, shown)
-    }
-    let Some(docs) = sdk_cli.docs_dir(dir) else {
-        return startup_cmds.docs_missing_output(cmd, json, true, shown)
-    }
-    let release = match observe_install_facts(image, named, slot, home, open) {
-        Ok((take release, _, _, _)) => take release,
-        Error(
-            (code, exit, field, detail),
-        ) => return startup_cmds.docs_error_output(
-            cmd,
-            json,
-            clone(exit),
-            clone(code),
-            clone(field),
-            clone(detail),
-        ),
-    }
-    // The manifest names the compiler image it documents, so hash the file this process runs.
-    let end = parent_end(image.path, list.len(image.path))
-    let base = string.lossy_utf8(list.slice(image.path, end + 1, list.len(image.path)))
-    let hashed = match home(list.slice(image.path, 0, end)) {
-        Ok(exe_dir) => read_record(open, exe_dir, base),
-        Error(e) => Error(e),
-    }
-    let compiler = match hashed {
-        Ok(raw) => std.sha256.hex(raw),
-        Error(
-            e,
-        ) => return startup_cmds.docs_error_output(
-            cmd,
-            json,
-            Class(Blocked()),
-            "filesystem",
-            None, "cannot read the running compiler: \(io_message(e))",
-        ),
-    }
     let limit = match startup_cmds.cli_opt_value(commands, request, "--limit") {
         Some(raw) => option.unwrap(startup_cmds.parse_docs_limit(raw)),
         None => 20,
@@ -3386,13 +3439,14 @@ fn docs_reply(
         operand: option.unwrap(clone(request.positional)),
         section: startup_cmds.cli_opt_value(commands, request, "--section"),
         limit,
-        release: take release,
-        compiler: take compiler,
+        release: clone(source.release),
+        commit: clone(source.commit),
+        compiler: clone(source.compiler),
     )
     let store = startup_cmds.cli_opt_value(commands, request, "--package-store")
     sdk_cli.serve_docs(
         d,
-        docs,
+        source.place,
         req,
         scoped fn() -> docs_overlay.Overlay waits {
             pkg_archive.package_docs(d, launcher, store)
