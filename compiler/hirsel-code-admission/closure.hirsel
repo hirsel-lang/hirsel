@@ -1,12 +1,31 @@
 type PoolOrder {
     ids: List[u32],
-    positions: Map[u32, u32],
+    // The place of each id in `ids`, or NOWHERE.
+    positions: List[u32],
     capacity: u64,
     cost: u64,
 }
 
 fn pool_order() -> PoolOrder {
-    PoolOrder(ids: list.new(), positions: map.new(), capacity: 0, cost: 0)
+    PoolOrder(ids: list.new(), positions: list.new(), capacity: 0, cost: 0)
+}
+
+fn place_of(pool: PoolOrder, id: u32) -> Option[u32] noalloc {
+    let i: u64 = int.widen(id)
+    if i < list.len(pool.positions) && pool.positions[i] != NOWHERE {
+        Some(pool.positions[i])
+    } else {
+        None
+    }
+}
+
+fn forget(mut pool: PoolOrder) noalloc {
+    for id in pool.ids {
+        pool.positions[int.widen(id)] = NOWHERE
+    }
+    list.clear(mut pool.ids)
+    pool.capacity = 0
+    pool.cost = 0
 }
 
 type Closure {
@@ -49,14 +68,18 @@ fn remember(mut pool: PoolOrder, id: u32, mut d: Debit) -> Result[(), AdmissionE
         }
     }
     row(mut d, n, 4)?
-    let local: u32 = int.truncate(n)
-    map.insert(mut pool.positions, id, local)
+    let slot: u64 = int.widen(id)
+    let known = list.len(pool.positions)
+    if slot >= known {
+        list.fill(mut pool.positions, slot + 1 - known, NOWHERE)
+    }
+    pool.positions[slot] = int.truncate(n)
     list.push(mut pool.ids, id)
     Ok(())
 }
 
 fn visit_type(mut c: Closure, id: u32, need: u8, mut d: Debit) -> Result[(), AdmissionError] {
-    if let Some(pos) = map.get(c.shapes.positions, id) {
+    if let Some(pos) = place_of(c.shapes, id) {
         let n: u64 = int.widen(pos)
         let prior = c.flags[n]
         if (prior & need) == need {
@@ -126,13 +149,13 @@ fn closure_refs(
         match kind {
             LayoutRef => visit_type(mut c, id, 0, mut d)?,
             SignatureRef => {
-                if let None = map.get(c.signatures.positions, id) {
+                if let None = place_of(c.signatures, id) {
                     remember(mut c.signatures, id, mut d)?
                     queue_refs(mut work, m.tables.signatures[int.widen(id)].wire.refs)
                 }
             },
             PointeeRef => {
-                if let None = map.get(c.pointees.positions, id) {
+                if let None = place_of(c.pointees, id) {
                     remember(mut c.pointees, id, mut d)?
                     queue_refs(mut work, m.tables.pointees[int.widen(id)].wire.refs)
                 }
@@ -175,13 +198,25 @@ fn closure_hook(
     Ok(())
 }
 
-fn number_closure(m: Module, root: u32, kind: u8, mut d: Debit) -> Result[Closure, AdmissionError] {
-    let mut c = closure_order()
+// Numbers the closure of a type into `c`, whatever it held before.
+fn number_closure(
+    m: Module,
+    root: u32,
+    kind: u8,
+    mut c: Closure,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    forget(mut c.shapes)
+    forget(mut c.signatures)
+    forget(mut c.pointees)
+    list.clear(mut c.flags)
+    list.clear(mut c.pending)
+    c.stack = growth()
     visit_type(mut c, root, kind, mut d)?
     while let Some(id) = list.pop(mut c.pending) {
         c.stack.len -= 1
         let n: u64 = {
-            let Some(pos) = map.get(c.shapes.positions, id) else {
+            let Some(pos) = place_of(c.shapes, id) else {
                 return Error(noncanonical("t\(id) has no place in its closure"))
             }
             int.widen(pos)
@@ -203,12 +238,17 @@ fn number_closure(m: Module, root: u32, kind: u8, mut d: Debit) -> Result[Closur
             closure_hook(m, mut c, r.hooks.key_codec, true, mut d)?
         }
     }
-    Ok(take c)
+    Ok(())
 }
 
 type ClosureWire {
     data: Bytes,
     growth: Growth,
+}
+
+// Its bytes are charged by the caller, once they are written.
+fn uncharged_wire() -> ClosureWire {
+    ClosureWire(data: list.new(), growth: Growth(len: 0, capacity: int.U64_MAX))
 }
 
 fn wide_count(mut w: ClosureWire, n: u64, mut d: Debit) -> Result[(), AdmissionError] {
@@ -237,9 +277,9 @@ fn wide_data(mut w: ClosureWire, data: Bytes, mut d: Debit) -> Result[(), Admiss
 
 fn mapped_id(c: Closure, link: Reference) -> Result[u32, AdmissionError] {
     let local = match link.kind {
-        LayoutRef => map.get(c.shapes.positions, link.id),
-        SignatureRef => map.get(c.signatures.positions, link.id),
-        PointeeRef => map.get(c.pointees.positions, link.id),
+        LayoutRef => place_of(c.shapes, link.id),
+        SignatureRef => place_of(c.signatures, link.id),
+        PointeeRef => place_of(c.pointees, link.id),
         ResultPtrRef
             | StaticRef
             | InstanceRef
@@ -260,17 +300,15 @@ fn mapped_id(c: Closure, link: Reference) -> Result[u32, AdmissionError] {
 fn wide_row(
     mut w: ClosureWire,
     raw: Bytes,
-    m: Module,
     refs: List[Reference],
-    encoding: Span,
+    codes: List[Encoding],
     lo: u64,
     hi: u64,
     c: Closure,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let mut at = lo
-    for i in encoding.start .. encoding.end {
-        let item = view m.tables.encodings[i]
+    for item in codes {
         let start = match item {
             Variant(pos) => pos,
             Length(pos) => pos,
@@ -381,7 +419,44 @@ fn wide_hook(
         wide_id(mut w, mapped_id(c, arg)?, mut d)?
     }
     let sig = view m.tables.signatures[int.widen(f.signature)]
-    wide_row(mut w, raw, m, sig.wire.refs, sig.encoding, sig.wire.start, sig.wire.end, c, mut d)
+    wide_codes(mut w, raw, m, sig.wire, sig.encoding, c, mut d)
+}
+
+fn wide_codes(
+    mut w: ClosureWire,
+    raw: Bytes,
+    m: Module,
+    wire: RowWire,
+    encoding: Span,
+    c: Closure,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let codes = list.slice(m.tables.encodings, encoding.start, encoding.end)
+    wide_row(mut w, raw, wire.refs, codes, wire.start, wire.end, c, mut d)
+}
+
+// The row up to its hooks.
+fn wide_fixed(
+    mut w: ClosureWire,
+    raw: Bytes,
+    links: List[Reference],
+    codes: List[Encoding],
+    r: TypeRow,
+    c: Closure,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    wide_row(mut w, raw, links, codes, r.wire.start, r.held_at, c, mut d)?
+    for _ in 0u64 .. 3 {
+        wide_byte(mut w, 0, mut d)?
+    }
+    wide_data(mut w, list.slice(raw, r.grant_at, r.grant_at + 8), mut d)?
+    wide_byte(mut w, raw[r.grant_at + 8] & 5, mut d)?
+    // An absent held type has only the flag. Avoid scanning every field again.
+    if raw[r.held_at] == 0 {
+        wide_byte(mut w, 0, mut d)
+    } else {
+        wide_row(mut w, raw, links, codes, r.held_at, r.hook_at, c, mut d)
+    }
 }
 
 fn wide_shape(
@@ -393,17 +468,21 @@ fn wide_shape(
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let r = view m.tables.types[int.widen(c.shapes.ids[pos])]
-    wide_row(mut w, raw, m, links_of(m.tables, r), r.encoding, r.wire.start, r.held_at, c, mut d)?
-    for _ in 0u64 .. 3 {
-        wide_byte(mut w, 0, mut d)?
-    }
-    wide_data(mut w, list.slice(raw, r.grant_at, r.grant_at + 8), mut d)?
-    wide_byte(mut w, raw[r.grant_at + 8] & 5, mut d)?
-    // An absent held type has only the flag. Avoid scanning every field again.
-    if raw[r.held_at] == 0 {
-        wide_byte(mut w, 0, mut d)?
+    let links = links_of(m.tables, r)
+    if let Some(form) = view r.fixed.form {
+        if w.growth.capacity == int.U64_MAX {
+            let base = list.len(w.data)
+            list.append(mut w.data, form.data)
+            for i in 0u64 .. list.len(form.spots) {
+                list.set_word_le(mut w.data, base + form.spots[i], mapped_id(c, links[i])?)
+            }
+            w.growth.len += list.len(form.data)
+        } else {
+            wide_fixed(mut w, raw, links, row_codes(raw, r, d)?, r, c, mut d)?
+        }
     } else {
-        wide_row(mut w, raw, m, links_of(m.tables, r), r.encoding, r.held_at, r.hook_at, c, mut d)?
+        let codes = list.slice(m.tables.encodings, r.encoding.start, r.encoding.end)
+        wide_fixed(mut w, raw, links, codes, r, c, mut d)?
     }
     for hook in [r.hooks.drop, r.hooks.clone] {
         if let Some(h) = hook {
@@ -442,7 +521,27 @@ fn closure_digest(
     c: Closure,
     mut d: Debit,
 ) -> Result[Inline[u8, 32], AdmissionError] {
-    let mut w = ClosureWire(data: list.new(), growth: growth())
+    let mut w = uncharged_wire()
+    let written = closure_wire(mut w, raw, m, c, mut d)
+    // Growing to `n` bytes keeps less than `2 * n` and holds less than `3 * n`
+    // at once. Near the limit, charge each step to refuse where it is passed.
+    let n = list.len(w.data)
+    if result.is_err(written) || n > (d.limits.decoded_bytes - d.decoded) / 3 {
+        w = ClosureWire(data: list.new(), growth: growth())
+        closure_wire(mut w, raw, m, c, mut d)?
+    } else {
+        d.decoded += 2 * n
+    }
+    Ok(hash_parts("hirsel.core-closure.v5", b"", w.data))
+}
+
+fn closure_wire(
+    mut w: ClosureWire,
+    raw: Bytes,
+    m: Module,
+    c: Closure,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
     wide_count(mut w, list.len(c.shapes.ids), mut d)?
     for i in 0u64 .. list.len(c.shapes.ids) {
         wide_shape(mut w, raw, m, c, i, mut d)?
@@ -450,14 +549,14 @@ fn closure_digest(
     wide_count(mut w, list.len(c.signatures.ids), mut d)?
     for id in c.signatures.ids {
         let r = view m.tables.signatures[int.widen(id)]
-        wide_row(mut w, raw, m, r.wire.refs, r.encoding, r.wire.start, r.wire.end, c, mut d)?
+        wide_codes(mut w, raw, m, r.wire, r.encoding, c, mut d)?
     }
     wide_count(mut w, list.len(c.pointees.ids), mut d)?
     for id in c.pointees.ids {
         let r = view m.tables.pointees[int.widen(id)]
-        wide_row(mut w, raw, m, r.wire.refs, r.encoding, r.wire.start, r.wire.end, c, mut d)?
+        wide_codes(mut w, raw, m, r.wire, r.encoding, c, mut d)?
     }
-    Ok(hash_parts("hirsel.core-closure.v5", b"", w.data))
+    Ok(())
 }
 
 fn closure_hash(
@@ -468,7 +567,8 @@ fn closure_hash(
     mut d: Debit,
 ) -> Result[Inline[u8, 32], AdmissionError] {
     let held = d.decoded
-    let c = number_closure(m, root, kind, mut d)?
+    let mut c = closure_order()
+    number_closure(m, root, kind, mut c, mut d)?
     let h = closure_digest(raw, m, c, mut d)?
     d.decoded = held
     Ok(h)
