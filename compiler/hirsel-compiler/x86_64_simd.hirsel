@@ -2185,7 +2185,17 @@ fn ymm_table(mut a: Asm) -> Result[(), EncodeFault] {
     le32(mut a, 0)
 }
 
-fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
+// A pair whose NaN lanes are rare, tested by the branch at `field` and repaired out of line.
+type YmmMend {
+    field: u64,
+    op: machine.PackOp,
+    pair: u8,
+}
+
+// `test` says that nothing reads the flags here, so a branch may look for NaN lanes. Clearing
+// them in line would delay every value that depends on the result.
+fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend], EncodeFault] {
+    let mut mends: List[YmmMend] = []
     let mut masks: Inline[u64, 4] = [NO_YMM; 4]
     let mut table = false
     for step in view y.steps {
@@ -2225,6 +2235,9 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
                 }
                 ymm_memory(mut a, 1, opcode, d, 5 | ((~l & 15) << 3), x)?
             }
+            ComputePair(op, _) if test && wide_nan(op) => {
+                ir.push(mut mends, YmmMend(field: ymm_nan(mut a, op, d, l)?, op: op, pair: d))
+            }
             ComputePair(op, n) => pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)?,
             RotateBytes(n) => {
                 let key: u64 = int.widen(n)
@@ -2263,7 +2276,17 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
             vex_rr(mut a, 5, 3, false, 0x39, y.steps[value].reg, 0, r - 16, Some(half))?
         }
     }
-    insn(mut a, b"\xc5\xf8\x77")
+    insn(mut a, b"\xc5\xf8\x77")?
+    Ok(take mends)
+}
+
+fn ymm_mends(mut a: Asm, at: At, mends: List[YmmMend]) -> Result[(), EncodeFault] {
+    for m in mends {
+        patch_stub(mut a, at, m.field, 0)?
+        pack_insns_v3(mut a, at, m.op, None, m.pair + 16, m.pair + 16, m.pair + 16, 4)?
+        jump_back(mut a, m.field + 4)?
+    }
+    Ok(())
 }
 
 // If every group has the same local dataflow, encode the portable path
@@ -2432,6 +2455,7 @@ fn ymm_code(
     v3: bool,
     end: u64,
     live: u64,
+    test: bool,
 ) -> Result[Option[YmmRun], EncodeFault] {
     let mut halves = assembler(p.frame, Cached, v3)
     for o in view raw {
@@ -2439,16 +2463,23 @@ fn ymm_code(
     }
     let mut a = assembler(p.frame, Cached, v3)
     if v3 {
-        ymm_body(mut a, at, y)?
+        let mends = ymm_body(mut a, at, y, test)?
         if list.len(a.insns) + YMM_CLEAR >= list.len(halves.insns) {
             return Ok(None)
+        }
+        if !list.is_empty(mends) {
+            insn(mut a, b"\xe9")?
+            let over = list.len(a.bytes)
+            le32(mut a, 0)?
+            ymm_mends(mut a, at, mends)?
+            patch_stub(mut a, at, over, 0)?
         }
     } else {
         probe_cmp(mut a, native.AVX2_PROBE, 3)?
         insn(mut a, b"\x0f\x85")?
         let slow = list.len(a.bytes)
         le32(mut a, 0)?
-        ymm_body(mut a, at, y)?
+        let mends = ymm_body(mut a, at, y, test)?
         insn(mut a, b"\xe9")?
         // The probe test, its branch and this jump run every time the region does.
         if list.len(a.insns) + YMM_CLEAR >= list.len(halves.insns) {
@@ -2456,6 +2487,7 @@ fn ymm_code(
         }
         let done = list.len(a.bytes)
         le32(mut a, 0)?
+        ymm_mends(mut a, at, mends)?
         patch_stub(mut a, at, slow, 0)?
         probe_cmp(mut a, native.AVX2_PROBE, 1)?
         insn(mut a, b"\x0f\x84")?
@@ -3635,7 +3667,8 @@ fn scan_ymm(
             j += 1
             continue
         }
-        if stores < 2 || packed < 2 || !v3 && !flags_dead(ops, j - 1) {
+        let test = flags_dead(ops, j - 1)
+        if stores < 2 || packed < 2 || !v3 && !test {
             continue
         }
         if words && (spills || !local_ymm_words(p, i, first, j)) {
@@ -3670,7 +3703,7 @@ fn scan_ymm(
             take y,
         ) = ymm_schedule(raw, live, keeps, frame && shuffle && stores > 2, words) {
             let at = At(block: i, op: first)
-            if let Some(take run) = ymm_code(p, at, y, raw, v3, j, live)? {
+            if let Some(take run) = ymm_code(p, at, y, raw, v3, j, live, test)? {
                 ir.push(mut runs, take run)
             }
         }
