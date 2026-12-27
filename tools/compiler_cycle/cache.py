@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -71,6 +72,154 @@ def cache_root() -> Path:
             raise Refused("Hirsel's user cache needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME")
         base = home / ".cache"
     return base / "hirsel"
+
+
+# How many finished entries of each kind the local store keeps, the least recently used going first.
+LOCAL_ENTRIES = {"linked-shells": 64, "core-kits": 12}
+# One stored tree: each path with its mode and its bytes, or None for a directory.
+Tree = dict[str, tuple[int, bytes | None]]
+
+
+def _local_store(kind: str) -> Path | None:
+    """The directory of finished `kind` entries in the user cache, or None when it is off or cannot be written."""
+    if os.environ.get("HIRSEL_LOCAL_CACHE") == "0":
+        return None
+    try:
+        store = cache_root() / "compiler-cycle-local" / kind
+        store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (OSError, Refused):
+        return None
+    return store if os.access(store, os.W_OK | os.X_OK) else None
+
+
+def _discard(entry: Path) -> None:
+    """Remove a stored entry so that no reader sees part of it."""
+    gone = entry.with_name(f".gone-{entry.name}-{os.getpid()}-{time.monotonic_ns()}")
+    try:
+        entry.rename(gone)
+    except OSError:
+        return
+    shutil.rmtree(gone, ignore_errors=True)
+
+
+def _keep(kind: str, key: str, tree: Tree) -> None:
+    """Store `tree` under `key` in one rename. A store that fails costs only a later miss."""
+    store = _local_store(kind)
+    if store is None:
+        return
+    try:
+        with tempfile.TemporaryDirectory(dir=store, prefix=".new-") as held:
+            new = Path(held) / key
+            new.mkdir()
+            rows = []
+            for name, (mode, data) in sorted(tree.items()):
+                rows.append([name, mode, None if data is None else sha256_bytes(data)])
+                if data is not None:
+                    (new / rows[-1][2]).write_bytes(data)
+            listed = canonical_json(rows)
+            (new / "entry.json").write_bytes(sha256_bytes(listed).encode() + b"\n" + listed)
+            if os.environ.get("HIRSEL_FRESH") == "1":
+                _discard(store / key)
+            try:
+                new.rename(store / key)
+            except OSError as exc:
+                # Another run stored this key first.
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+        entries = []
+        for entry in store.iterdir():
+            try:
+                entries.append((entry.stat().st_mtime, entry))
+            except FileNotFoundError:
+                continue
+        entries.sort(reverse=True)
+        for _, entry in [row for row in entries if not row[1].name.startswith(".")][LOCAL_ENTRIES[kind]:]:
+            _discard(entry)
+        for used, entry in entries:
+            # A run that was killed left these.
+            if entry.name.startswith(".") and time.time() - used > 86400:
+                shutil.rmtree(entry, ignore_errors=True)
+    except OSError as exc:
+        print(f"compiler-cycle: {kind} entry not kept: {exc}", file=sys.stderr)
+
+
+def _recall(kind: str, key: str) -> Tree | None:
+    """The tree stored under `key`, or None when there is no whole one. HIRSEL_FRESH=1 finds none."""
+    store = _local_store(kind)
+    if store is None or os.environ.get("HIRSEL_FRESH") == "1" or not (store / key).is_dir():
+        return None
+    entry = store / key
+    try:
+        digest, _, listed = _read_regular_nofollow(entry / "entry.json").partition(b"\n")
+        if sha256_bytes(listed).encode() != digest:
+            raise ValueError("its list is damaged")
+        tree: Tree = {}
+        for name, mode, sha256 in json.loads(listed):
+            data = None if sha256 is None else _read_regular_nofollow(entry / sha256)
+            if data is not None and sha256_bytes(data) != sha256:
+                raise ValueError(f"{name} is damaged")
+            tree[name] = (mode, data)
+        os.utime(entry)
+        return tree
+    except (OSError, Refused, ValueError) as exc:
+        print(f"compiler-cycle: {kind} entry {key} ignored: {exc}", file=sys.stderr)
+        _discard(entry)
+        return None
+
+
+# HIRSEL_* settings that choose where, when or how fast a build runs. Every other one is part of a key.
+NEUTRAL_ENV = re.compile(r"HIRSEL|HIRSEL_(BIN|CACHE_DIR|OFFLINE|REMOTE|FRESH|LOCAL_CACHE|JOBS|MAX_JOBS|CYCLE_JOBS|"
+                         r"MEMORY_LIMIT|NO_RESIDENT|MAX_RESIDENTS|RESIDENT_\w+)")
+# What gcc reads beside its arguments.
+CC_ENV = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LD_RUN_PATH", "SOURCE_DATE_EPOCH")
+
+
+def _key(kind: str, *fields: bytes) -> str:
+    """A key of `fields`, this machine's target, the settings a build can read and the C tools that link."""
+    h = hashlib.sha256(f"hirsel.{kind}.v1\0".encode())
+    settings = [f"{name}={value}" for name, value in sorted(os.environ.items())
+                if name in CC_ENV or name.startswith("HIRSEL") and not NEUTRAL_ENV.fullmatch(name)]
+    tools = []
+    for tool in ("gcc", "ld"):
+        path = shutil.which(tool)
+        tools.append(b"none" if path is None else path.encode() + b"\0" + subprocess.run(
+            [path, "--version"], capture_output=True).stdout)
+    for field in (_host_target().encode(), canonical_json(settings), *tools, *fields):
+        _hash_field(h, field)
+    return h.hexdigest()
+
+
+def _files_digest(files: Iterable[tuple[bytes, bytes]]) -> bytes:
+    h = hashlib.sha256()
+    for name, data in files:
+        _hash_field(h, name)
+        _hash_field(h, hashlib.sha256(data).digest())
+    return h.digest()
+
+
+def _tree_of(path: Path) -> Tree:
+    """The files and directories under `path`. A kit holds no symlink."""
+    tree: Tree = {}
+    for each in sorted(path.rglob("*")):
+        st = each.lstat()
+        tree[str(each.relative_to(path))] = (stat.S_IMODE(st.st_mode),
+                                             None if stat.S_ISDIR(st.st_mode) else _read_regular_nofollow(each))
+    return tree
+
+
+def _put_tree(tree: Tree, dest: Path) -> None:
+    """Write `tree` as the new directory `dest`. A CLI refuses a program with a second hard link, so these are copies."""
+    dest.mkdir(mode=0o700)
+    for name, (mode, data) in sorted(tree.items()):
+        path = dest / name
+        if data is None:
+            path.mkdir(mode=0o700)
+        else:
+            path.write_bytes(data)
+            path.chmod(mode)
+    for name, (mode, data) in tree.items():
+        if data is None:
+            (dest / name).chmod(mode)
 
 
 def staged_hirsel_dir(root: Path = ROOT) -> Path:
@@ -201,49 +350,68 @@ def _staged_exec_runtime(kit: Path) -> tuple[bytes, bytes] | None:
     return _read_regular_nofollow(shell_path, max_bytes=64 << 20), helper
 
 
+def _linker_step(what: str, argv: list[str], *, cli: Path, work: Path, cwd: Path, stdout=subprocess.PIPE) -> bytes:
+    proc = subprocess.run(argv, cwd=cwd, env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work)), stdout=stdout,
+                          stderr=subprocess.PIPE)
+    if proc.returncode:
+        raise Refused(f"{what} failed: {proc.stderr.decode(errors='replace').strip()}")
+    return proc.stdout or b""
+
+
+@contextmanager
+def _linker_work(root: Path, name: str) -> Iterator[Path]:
+    """A new directory outside the checkout workspace for linking `name`."""
+    (root / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=f".{name}-") as work:
+        yield Path(work).resolve()
+
+
+def _rt_build(runtime: list[str]) -> str:
+    return str(Path(runtime[1]).with_name("rt-build"))
+
+
 def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
     """Link the Linux x86-64 Sim shell for this checkout's Tasks ABI with `cli`."""
-    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".tasks-shell-") as work:
-        work_path = Path(work).resolve()
-        runtime = _runtime_driver(root, cli, work_path)
-        proc = subprocess.run([*runtime, "direct", "runtime", str(work_path / "runtime-tools/rt-build"),
-                               str(work_path), str(cli)], cwd=root,
-                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
-                              capture_output=True, text=True)
-        if proc.returncode:
-            raise Refused(f"Tasks shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(work_path / "sim.shell", max_bytes=64 << 20)
+    with _linker_work(root, "tasks-shell") as work:
+        return _direct_shell(cli, root, _runtime_driver(root, cli, work), work, "Tasks")
 
 
-def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[bytes, bytes]]:
+def _direct_shell(cli: Path, root: Path, runtime: list[str], work: Path, name: str, *options: str) -> bytes:
+    _linker_step(f"{name} shell build", [*runtime, "direct", "runtime", _rt_build(runtime), str(work), str(cli),
+                                         *options], cli=cli, work=work, cwd=root)
+    return _read_regular_nofollow(work / "sim.shell", max_bytes=64 << 20)
+
+
+def build_direct_shells(cli: Path, root: Path, runtime: list[str]) -> tuple[bytes, tuple[bytes, bytes]]:
     """Link the Linux x86-64 Sim shell for this checkout's Tasks ABI and its Exec shell and helper with `cli`.
 
     The helper links against this checkout's Linux x86-64 runtime archive, as the kit builder installs it."""
-    (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".direct-shells-") as work:
-        out = Path(work).resolve()
-        env = dict(os.environ, HIRSEL=str(cli), TMPDIR=str(out))
+    with _linker_work(root, "direct-shells") as work:
+        tasks = _direct_shell(cli, root, runtime, work, "Tasks")
+        exec_shell = _read_regular_nofollow(work / "exec.shell", max_bytes=64 << 20)
+        listed = _linker_step("runtime input listing", [*runtime, "inputs", "runtime", "linux-x86_64", "ordinary"],
+                              cli=cli, work=work, cwd=root)
+        with open(work / "libhirsel_rt_linux_x86_64.a", "wb") as archive:
+            _linker_step("runtime archive build", [_rt_build(runtime), "--runtime-build", "--target=linux-x86_64",
+                                                   "--emit=archive", *listed.decode().splitlines()],
+                         cli=cli, work=work, cwd=root / "runtime", stdout=archive)
+        _linker_step("Exec helper build", [*runtime, "exec-helper", "runtime", _rt_build(runtime), str(work),
+                                           str(work / "helpers"), ""], cli=cli, work=work, cwd=root)
+        return tasks, (exec_shell, _read_regular_nofollow(work / "helpers/linux-x86_64/hirsel-exec-helper",
+                                                          max_bytes=64 << 20))
 
-        def step(what: str, argv: list[str], *, cwd: Path = root, stdout=subprocess.PIPE) -> bytes:
-            proc = subprocess.run(argv, cwd=cwd, env=env, stdout=stdout, stderr=subprocess.PIPE)
-            if proc.returncode:
-                raise Refused(f"{what} failed: {proc.stderr.decode(errors='replace').strip()}")
-            return proc.stdout or b""
 
-        runtime = _runtime_driver(root, cli, out)
-        step("Tasks shell build", [*runtime, "direct", "runtime", str(out / "runtime-tools/rt-build"),
-                                   str(out), str(cli)])
-        tasks = _read_regular_nofollow(out / "sim.shell", max_bytes=64 << 20)
-        exec_shell = _read_regular_nofollow(out / "exec.shell", max_bytes=64 << 20)
-        listed = step("runtime input listing", [*runtime, "inputs", "runtime", "linux-x86_64", "ordinary"])
-        with open(out / "libhirsel_rt_linux_x86_64.a", "wb") as archive:
-            step("runtime archive build", [str(out / "runtime-tools/rt-build"), "--runtime-build", "--target=linux-x86_64",
-                                           "--emit=archive", *listed.decode().splitlines()],
-                     cwd=root / "runtime", stdout=archive)
-        step("Exec helper build", [*runtime, "exec-helper", "runtime", str(out / "runtime-tools/rt-build"), str(out),
-                                   str(out / "helpers"), ""])
-        helper = _read_regular_nofollow(out / "helpers/linux-x86_64/hirsel-exec-helper", max_bytes=64 << 20)
-        return tasks, (exec_shell, helper)
+def build_variant_shell(cli: Path, root: Path, runtime: list[str], variant: str) -> bytes:
+    with _linker_work(root, f"{variant}-shell") as work:
+        return _direct_shell(cli, root, runtime, work, variant, "x86_64", f"--{variant}")
+
+
+def build_launcher_shell(cli: Path, root: Path, runtime: list[str]) -> bytes:
+    """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
+    with _linker_work(root, "launcher-shell") as work:
+        _linker_step("launcher shell build", [*runtime, "launcher", "runtime", _rt_build(runtime), "linux-x86_64",
+                                              str(work)], cli=cli, work=work, cwd=root)
+        return _read_regular_nofollow(work / "linux-x86_64", max_bytes=64 << 20)
 
 
 def _compiler_digest(cli: Path) -> str:
@@ -254,41 +422,12 @@ def _compiler_digest(cli: Path) -> str:
     raise Refused(f"{cli} names no compiler")
 
 
-def build_variant_shell(cli: Path, root: Path, variant: str) -> bytes:
-    (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=f".{variant}-shell-") as work:
-        work_path = Path(work).resolve()
-        runtime = _runtime_driver(root, cli, work_path)
-        proc = subprocess.run([*runtime, "direct", "runtime", str(work_path / "runtime-tools/rt-build"),
-                               str(work_path), str(cli), "x86_64", f"--{variant}"], cwd=root,
-                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
-                              capture_output=True, text=True)
-        if proc.returncode:
-            raise Refused(f"{variant} shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(work_path / "sim.shell", max_bytes=64 << 20)
-
-
 def _variant_shell(kit: Path, variant: str) -> bytes:
     data = _read_regular_nofollow(kit / f"toolchain/{variant}-shell", max_bytes=64 << 20)
     record = json.loads(_read_regular_nofollow(kit / "record.json"))
     if record.get(f"{variant}_shell_digest") != sha256_bytes(data):
         raise Refused(f"{kit} {variant}-shell digest mismatch")
     return data
-
-
-def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
-    """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
-    (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".launcher-shell-") as work:
-        work_path = Path(work).resolve()
-        runtime = _runtime_driver(root, cli, work_path)
-        proc = subprocess.run([*runtime, "launcher", "runtime", str(work_path / "runtime-tools/rt-build"),
-                               "linux-x86_64", str(work_path)], cwd=root,
-                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
-                              capture_output=True, text=True)
-        if proc.returncode:
-            raise Refused(f"launcher shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(work_path / "linux-x86_64", max_bytes=64 << 20)
 
 
 def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
@@ -355,23 +494,53 @@ def _cycle_jobs() -> int:
     return max(1, requested)
 
 
+# Every tree of the checkout that linking a shell reads, with the workspace files above the packages it builds.
+SHELL_TREES = ("compiler", "core/vendor", "hirsel.hdata", "hirsel.lock", "runtime", "tools/compiler_cycle",
+               "tools/lib/atomic.py", "tools/lib/hashutil.py", "tools/self-hosting")
+
+
+def _cli_files(cli: Path) -> Iterator[tuple[bytes, bytes]]:
+    """`cli` and what it builds with. It starts the language server and the kit's programs only on request."""
+    kit = cli.parent
+    yield b"hirsel", _read_regular_nofollow(cli)
+    for part in ("toolchain", "core-packages"):
+        for path in sorted((kit / part).rglob("*")):
+            name = path.relative_to(kit)
+            if path.is_file() and name.parts[:2] not in (("toolchain", "libexec"), ("toolchain", "lsp")):
+                yield os.fsencode(name), path.read_bytes()
+
+
 def link_shells(cli: Path, root: Path = ROOT) -> Shells:
-    """The core shells of this checkout, linked with `cli` side by side.
+    """The core shells of this checkout, linked with `cli` side by side by one build of the linker's driver.
 
     `cli` compiles the linker that makes them, so a fault in its compiler can reach their bytes. Hosts other than
-    Linux x86-64 link the Tasks shell and keep the launcher of their seed."""
+    Linux x86-64 link the Tasks shell and keep the launcher of their seed. The local store keeps the shells under a
+    key of `cli`, its toolchain and SHELL_TREES."""
     if not _links_every_shell():
         return {"tasks_shell": build_tasks_shell(cli, root)}
-    with ThreadPoolExecutor(_cycle_jobs()) as pool:
-        launcher = pool.submit(build_launcher_shell, cli, root)
-        direct = pool.submit(build_direct_shells, cli, root)
-        recording = pool.submit(build_variant_shell, cli, root, "recording")
-        memory = pool.submit(build_variant_shell, cli, root, "memory")
-        observing = pool.submit(build_variant_shell, cli, root, "profile")
+
+    def key() -> str:
+        return _key("linked-shells", _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
+
+    asked = key()
+    if (held := _recall("linked-shells", asked)) is not None:
+        kept = {name: data for name, (_, data) in held.items()}
+        return {**{name: kept[name] for name in kept if name.endswith("_shell")},
+                "exec_runtime": (kept["exec"], kept["exec_helper"])}
+    with _linker_work(root, "shell-driver") as work, ThreadPoolExecutor(max(6, _cycle_jobs())) as pool:
+        runtime = _runtime_driver(root, cli, work)
+        launcher = pool.submit(build_launcher_shell, cli, root, runtime)
+        direct = pool.submit(build_direct_shells, cli, root, runtime)
+        recording, memory, observing = (pool.submit(build_variant_shell, cli, root, runtime, variant)
+                                        for variant in ("recording", "memory", "profile"))
         tasks, exec_runtime = direct.result()
-        return {"launcher_shell": launcher.result(), "tasks_shell": tasks, "exec_runtime": exec_runtime,
-                "recording_shell": recording.result(), "memory_shell": memory.result(),
-                "observing_shell": observing.result()}
+        shells = {"launcher_shell": launcher.result(), "tasks_shell": tasks, "recording_shell": recording.result(),
+                  "memory_shell": memory.result(), "observing_shell": observing.result()}
+    # An edit during the link could have reached only some of the shells.
+    if key() == asked:
+        files = {**shells, "exec": exec_runtime[0], "exec_helper": exec_runtime[1]}
+        _keep("linked-shells", asked, {name: (0o400, data) for name, data in files.items()})
+    return {**shells, "exec_runtime": exec_runtime}
 
 
 def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | None = None,
@@ -384,12 +553,12 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
     remote = {} if remote_client is None else {"remote_client": remote_client}
     cli = dest / "hirsel"
     guess = None
-    first_receipt = None
     if _links_every_shell():
         guess = next(filter(None, (_held_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
     if guess is not None:
         try:
-            first_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            shells = link_shells(cli, root)
         except Refused as exc:
             # Either the seed refuses these shells, or it takes them and the CLI it stages refuses its own.
             if not any(why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
@@ -399,18 +568,16 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             # needs a Tasks shell; the seed has its own.
             shutil.rmtree(dest, ignore_errors=True)
             guess = link_shells(seed, root)
-            first_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            shells = link_shells(cli, root)
     else:
         shutil.rmtree(dest, ignore_errors=True)
-        first_receipt = _stage_from_seed(dest, root=root, seed=seed)
-    first = sha256_bytes(cli.read_bytes())
-    if guess is not None and _stage_matches_fixed_point(dest, guess, first_receipt):
-        shells = guess
-    else:
+        _stage_from_seed(dest, root=root, seed=seed)
         shells = link_shells(cli, root)
-        stage_hirsel(dest, root=root, seed=cli, **shells, **remote)
-        if (shells != guess or sha256_bytes(cli.read_bytes()) != first) and link_shells(cli, root) != shells:
-            raise Refused("the staged compiler does not link the shells it was staged with")
+    first = sha256_bytes(cli.read_bytes())
+    stage_hirsel(dest, root=root, seed=cli, **shells, **remote)
+    if (shells != guess or sha256_bytes(cli.read_bytes()) != first) and link_shells(cli, root) != shells:
+        raise Refused("the staged compiler does not link the shells it was staged with")
     for held in (dest / KIT_PROGRAMS).iterdir():
         # An older seed also stages programs that a kit now gets on request.
         if held.name not in STAGE_PROGRAMS:
@@ -423,38 +590,6 @@ def _pins_known_to(seed: Path, shells: Shells) -> Shells:
     if record.is_file() and "observing_shell_digest" in json.loads(_read_regular_nofollow(record)):
         return shells
     return {name: shells[name] for name in ("launcher_shell", "tasks_shell", "exec_runtime")}
-
-
-def _stage_matches_fixed_point(kit: Path, shells: Shells, receipt: dict | None) -> bool:
-    """Return whether the first stage already has the requested fixed-point bytes."""
-    record_path = kit / "record.json"
-    cli = kit / "hirsel"
-    if not record_path.is_file() or not cli.is_file() or receipt is None:
-        return False
-    if receipt.get("driver_fixpoint") not in {"compared", "reused"}:
-        return False
-    try:
-        record = json.loads(_read_regular_nofollow(record_path))
-        cli_digest = sha256_bytes(_read_regular_nofollow(cli, max_bytes=64 << 20))
-        if (receipt.get("driver_digest") != record.get("driver_digest")
-                or record.get("digest") != cli_digest
-                or record.get("driver_digest") != _compiler_digest(cli)):
-            return False
-        for name, data in shells.items():
-            if name == "exec_runtime":
-                if _staged_exec_runtime(kit) != data:
-                    return False
-                continue
-            assert isinstance(data, bytes)
-            leaf = name.removesuffix("_shell")
-            path = kit / f"toolchain/{leaf}-shell"
-            if _read_regular_nofollow(path, max_bytes=64 << 20) != data:
-                return False
-            if record.get(f"{leaf}_shell_digest") != sha256_bytes(data):
-                return False
-    except (OSError, Refused, ValueError, json.JSONDecodeError):
-        return False
-    return True
 
 
 # What the programs of a kit are built from beside KIT_TREES.
@@ -528,6 +663,24 @@ def _publish_kit(kit: Path, key: str, *, root: Path, compiler: str, archive: Pat
                            _within(archive, root)], cwd=root, capture_output=True, text=True)
     archive.unlink()
     return sent.stderr.strip() or None if sent.returncode else None
+
+
+def _recall_kit(key: str, kit: Path, inputs: bytes) -> bool:
+    """Restore the kit stored under `key` to the new directory `kit` if it is whole and was staged from `inputs`."""
+    tree = _recall("core-kits", key)
+    if tree is None:
+        return False
+    _put_tree(tree, kit)
+    record = json.loads(_read_regular_nofollow(kit / "record.json"))
+    shells = _held_shells(kit)
+    pins = {} if shells is None else {f"{name}_digest": sha256_bytes(data) for name, data in shells.items()
+                                      if isinstance(data, bytes)}
+    if (_read_regular_nofollow(kit / KIT_INPUTS) == _input_list(kit, inputs)
+            and record.get("digest") == sha256_bytes(_read_regular_nofollow(kit / "hirsel"))
+            and (pins or not _links_every_shell()) and all(record.get(name) == pin for name, pin in pins.items())):
+        return True
+    shutil.rmtree(kit)
+    return False
 
 
 def check_compiler_library(kit: Path, *, root: Path = ROOT) -> None:
@@ -659,50 +812,71 @@ def _each_program(cli: Path, names: tuple[str, ...], target: str, root: Path) ->
     return list(dict.fromkeys(each))
 
 
-def _reuse_program_cache(top: Path, reuse: Path | None, rows: dict) -> None:
-    """Seed the warm program cache from an earlier kit when exact keys agree."""
-    if reuse is None:
-        return
-    try:
-        record = json.loads(_read_regular_nofollow(reuse / "record.json"))
-        if _compiler_digest(reuse / "hirsel") != record.get("driver_digest"):
+def _reuse_programs(top: Path, kits: Iterable[Path], rows: dict) -> set[str]:
+    """Put the images that `kits` hold under the exact keys of `rows` in the program cache, and name them.
+
+    They were not built here, so they join the fetched ones, which a release or seed is refused."""
+    found = set()
+    for kit in kits:
+        try:
+            prior = json.loads(_read_regular_nofollow(kit / "record.json")).get("programs", {})
+            for name, row in rows.items():
+                old = prior.get(name)
+                if name in found or old is None or any(old[field] != row[field] for field in ("key", "compiler", "shells")):
+                    continue
+                image = _read_regular_nofollow(kit / KIT_PROGRAMS / name, max_bytes=256 << 20)
+                if sha256_bytes(image) != old["sha256"]:
+                    continue
+                _keep_fetched(top, row["key"], image)
+                found.add(name)
+        except (OSError, Refused, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return found
+
+
+def _keep_fetched(top: Path, key: str, image: bytes) -> None:
+    digest = sha256_bytes(image)
+    atomic_write_bytes(top / "cache/images" / digest, image, mode=0o600)
+    atomic_write_bytes(top / "cache/fetched" / key, digest.encode(), mode=0o600)
+
+
+# The program cache keeps this many bytes of images, and all of those used in the last day.
+PROGRAM_CACHE_BYTES = 8 << 30
+
+
+@contextmanager
+def _program_cache(top: Path) -> Iterator[None]:
+    """Hold the program cache of `top` for one run, then drop its least recently used images when no other run holds it."""
+    with open(top / "cache.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
             return
-        prior = record.get("programs", {})
-        if not isinstance(prior, dict):
-            return
-        images = top / "cache/images"
-        keys = top / "cache/programs"
-        images.mkdir(parents=True, exist_ok=True)
-        keys.mkdir(parents=True, exist_ok=True)
-        for name, row in rows.items():
-            old = prior.get(name)
-            if not isinstance(old, dict) or any(old.get(field) != row.get(field)
-                                               for field in ("key", "compiler", "shells")):
-                continue
-            image_path = reuse / KIT_PROGRAMS / name
-            if not image_path.is_file():
-                continue
-            image = _read_regular_nofollow(image_path, max_bytes=256 << 20)
-            if sha256_bytes(image) != old.get("sha256"):
-                continue
-            if not (isinstance(old.get("key"), str) and isinstance(old.get("sha256"), str)
-                    and re.fullmatch(r"[0-9a-f]{64}", old["key"])
-                    and re.fullmatch(r"[0-9a-f]{64}", old["sha256"])):
-                continue
-            atomic_write_bytes(images / old["sha256"], image, mode=0o600)
-            atomic_write_bytes(keys / old["key"], old["sha256"].encode(), mode=0o600)
-    except (OSError, Refused, ValueError, json.JSONDecodeError, TypeError):
-        return
+        images = sorted(((path.stat(), path) for path in (top / "cache/images").iterdir()),
+                        key=lambda row: row[0].st_mtime, reverse=True)
+        held, dropped = 0, set()
+        for st, path in images:
+            held += st.st_size
+            if held > PROGRAM_CACHE_BYTES and time.time() - st.st_mtime > 86400:
+                path.unlink()
+                dropped.add(path.name)
+        if dropped:
+            for kind in ("programs", "fetched"):
+                for path in (top / "cache" / kind).iterdir():
+                    if path.read_text() in dropped:
+                        path.unlink()
 
 
 def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = ROOT,
-                   shared: bool = False, reuse: Path | None = None) -> Path:
+                   shared: bool = False, reuse: Iterable[Path] = ()) -> Path:
     """Build programs `names` for `target` with this machine's `kit` into the new directory `out`, beside a PROGRAM_LIST.
 
     The name `dev` stands for all that serving a Place with `hirsel dev` and calling it starts.
 
     The user cache keeps each under a key of everything it is built from. A `shared` call also takes images from the
-    remote cache and sends it those it built from a commit. Releases and seeds carry only programs built for them."""
+    kits `reuse` and the remote cache, and sends the latter those it built from a commit. Releases and seeds carry only programs built for them."""
     if target != _host_target() and not _links_every_shell():
         raise Refused(f"programs for {target} are built on Linux x86-64")
     if out.exists():
@@ -712,7 +886,7 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
     top.mkdir(parents=True, exist_ok=True)
     builds = cache_root() / "program-builds"
     builds.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=top, prefix="run-") as held:
+    with _program_cache(top), tempfile.TemporaryDirectory(dir=top, prefix="run-") as held:
         run = Path(held)
         # A CLI refuses to start a program file that has a second hard link, so these are copies.
         shutil.copytree(kit, run / "kit", symlinks=True)
@@ -741,7 +915,8 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
         missed = {}
         if shared:
             missed = {name: row for name, row in ask("keys").items() if row["source"] == "absent"}
-            _reuse_program_cache(top, reuse, missed)
+            for name in _reuse_programs(top, reuse, missed):
+                del missed[name]
             with ThreadPoolExecutor(_cycle_jobs()) as pool:
                 for name, found in zip(missed, pool.map(lambda name: _fetch_program(
                         cli, top, name, missed[name], root), missed)):
@@ -752,6 +927,7 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
             if sha256_bytes(image) != row["sha256"]:
                 raise Refused(f"the program builder's {name} does not match its digest")
             atomic_write_bytes(out / name, image, mode=0o500)
+            os.utime(top / "cache/images" / row["sha256"])
             if row["source"] == "kept":
                 row["source"] = "built"
         unsent = [name for name, row in missed.items() if row["source"] == "absent"]
@@ -799,8 +975,7 @@ def _fetch_program(cli: Path, top: Path, name: str, row: dict, root: Path) -> bo
     if stated != {"name": name, "key": row["key"], "sha256": digest, "compiler": row["compiler"],
                   "shells": row["shells"], "commit": stated.get("commit")}:
         raise Refused(f"the published {name} does not match its key {row['key']}")
-    atomic_write_bytes(top / "cache/images" / digest, image, mode=0o600)
-    atomic_write_bytes(top / "cache/fetched" / row["key"], digest.encode(), mode=0o600)
+    _keep_fetched(top, row["key"], image)
     return True
 
 
@@ -893,6 +1068,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
               seed: Path | None = None) -> Path:
     """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
 
+    The local store keeps what was staged under a key of the seed, KIT_TREES and the remote client, committed or not.
     Then add `programs`, each of which has a key of its own. `out` may hold an earlier kit, which it replaces. A checkout
     that edits KIT_TREES only stages."""
     start = time.monotonic()
@@ -911,7 +1087,9 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
     with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".kit-") as held:
         work = Path(held)
         kit, archive = work / "kit", work / "archive"
-        missed = "the checkout edits its sources" if key is None else _fetch_kit(
+        local = _key("core-kit", _files_digest(_cli_files(seed)), inputs, remote or b"")
+        kept = _recall_kit(local, kit, inputs)
+        missed = None if kept else "the checkout edits its sources" if key is None else _fetch_kit(
             kit, key, root=root, seed=seed, compiler=compiler, archive=archive)
         unsent = None
         if missed is not None:
@@ -920,6 +1098,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             if _kit_inputs(root) != inputs:
                 raise Refused("the kit's sources changed while it was staged")
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
+            _keep("core-kits", local, _tree_of(kit))
             if key is not None:
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
         elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
@@ -931,7 +1110,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             atomic_write_bytes(kit / "revision", f"{commit}\n".encode(), mode=0o400)
         if programs:
             built = build_programs(kit, _host_target(), work / "programs", *programs, root=root,
-                                   shared=True, reuse=out if _is_kit(out) else None)
+                                   shared=True, reuse=[held for held in (out, seed.parent) if _is_kit(held)])
             add_programs(kit, built, images=images, fetched=True)
         if (kit / KIT_INPUTS).exists():
             # Its first line binds it to record.json, which now names the stamped CLI.
@@ -942,7 +1121,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             kit.rename(out)
         else:
             _install_kit(kit, out)
-    how = "fetched" if missed is None else f"staged ({missed})"
+    how = "kept" if kept else "fetched" if missed is None else f"staged ({missed})"
     print(f"compiler-cycle: kit {key or 'uncommitted'} {how} in {time.monotonic() - start:.1f} s"
           + (f"; not published: {unsent}" if unsent else ""), file=sys.stderr)
     return out
