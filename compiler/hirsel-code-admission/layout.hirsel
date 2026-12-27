@@ -105,28 +105,114 @@ type PoolLayout: plain {
     layout: Option[SizeAlign],
 }
 
-// The layouts found so far for the first types of a pack.
+// What the bodies checked so far found out about the types of a pack. A body
+// names each of them once, and holds the bytes of its row but for local ids
+// and hooks.
 type PoolLayouts {
+    // The layouts of the first types.
     rows: List[Option[PoolLayout]],
+    // For each type: 2 or 3 as in zero_rows, or 0 while unknown.
+    zero: Bytes,
+    // For each type: 1 when another one has its closed name.
+    twin: Bytes,
+    // For each type: the rules it is known to keep.
+    kept: Bytes,
 }
+
+// The word a row is carried as is its own.
+const KEEPS_FORM: u8 = 1
+
+// No field of the row is a columnar list.
+const KEEPS_NO_COLUMN: u8 = 2
+
+// Its fields keep its marks, where the rows they name drop as in `rows`.
+const KEEPS_MARKS: u8 = 4
 
 fn pool_layouts(types: u64) -> PoolLayouts {
     let n = if types > 8192 { 8192u64 } else { types }
     let mut rows: List[Option[PoolLayout]] = list.with_capacity(n)
     for _ in 0u64 .. n { list.push(mut rows, None) }
-    PoolLayouts(rows: take rows)
+    PoolLayouts(rows: take rows, zero: filled(types, 0), twin: filled(types, 0), kept: filled(types, 0))
+}
+
+fn closed_name(name: String) -> bool {
+    for ch in string.as_bytes(name) {
+        if ch == 36 { return false }
+    }
+    true
+}
+
+fn pack_layouts(shapes: List[ShapeRow]) -> PoolLayouts {
+    let mut known = pool_layouts(list.len(shapes))
+    let mut names: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(shapes) {
+        let name = view shapes[i].name
+        if !closed_name(name) { continue }
+        if let Some(first) = map.get(names, name) {
+            known.twin[first] = 1
+            known.twin[i] = 1
+            continue
+        }
+        map.insert(mut names, string.from(name), i)
+    }
+    take known
+}
+
+// Whether two types of the body may have one closed name.
+fn may_repeat_names(shapes: List[u32], known: PoolLayouts) -> bool {
+    if list.is_empty(shapes) { return true }
+    for id in shapes {
+        if known.twin[int.widen(id)] != 0 { return true }
+    }
+    false
+}
+
+fn keeps(shapes: List[u32], known: PoolLayouts, i: u64, rule: u8) -> bool {
+    !list.is_empty(shapes) && (known.kept[int.widen(shapes[i])] & rule) != 0
+}
+
+fn learn_kept(shapes: List[u32], mut known: PoolLayouts, i: u64, rule: u8) {
+    if !list.is_empty(shapes) {
+        let at: u64 = int.widen(shapes[i])
+        known.kept[at] = known.kept[at] | rule
+    }
 }
 
 fn fixed_recipes(raw: Bytes, m: Module, mut d: Debit) -> Result[(List[Option[SizeAlign]], Bytes), AdmissionError] {
     let mut none = pool_layouts(0)
-    pooled_recipes(raw, m, [], mut none, mut d)
+    let (take layouts, take states, _) = pooled_recipes(raw, m, [], mut none, mut d)?
+    Ok((take layouts, take states))
+}
+
+// Fills in the layouts and drop states of a body whose types are all known
+// with its hooks. The walk below makes the same charges.
+fn known_recipes(m: Module, shapes: List[u32], known: PoolLayouts, mut layouts: List[Option[SizeAlign]], mut seen: Bytes, mut d: Debit) -> bool {
+    if list.is_empty(shapes) { return false }
+    let mut storage = 0u64
+    for i in 0u64 .. list.len(shapes) {
+        let at: u64 = int.widen(shapes[i])
+        if at >= list.len(known.rows) { return false }
+        let Some(prior) = known.rows[at] else { return false }
+        if prior.hook != option.is_some(m.tables.shapes[i].hooks.drop) { return false }
+        storage = int.saturating_add(storage, int.saturating_add(prior.storage, 328))
+    }
+    if storage > d.limits.decoded_bytes - d.decoded { return false }
+    d.decoded += storage
+    for i in 0u64 .. list.len(shapes) {
+        if let Some(prior) = known.rows[int.widen(shapes[i])] {
+            layouts[i] = prior.layout
+            seen[i] = if prior.drops { 3u8 } else { 2u8 }
+        }
+    }
+    true
 }
 
 // Layouts with each row's drop state: 3 when its recipe has a drop. `shapes`
-// gives each row's type in the pack that `known` is for, or is empty.
-fn pooled_recipes(raw: Bytes, m: Module, shapes: List[u32], mut known: PoolLayouts, mut d: Debit) -> Result[(List[Option[SizeAlign]], Bytes), AdmissionError] {
+// gives each row's type in the pack that `known` is for, or is empty. Last, 1
+// for each row whose facts may differ from those in `known`.
+fn pooled_recipes(raw: Bytes, m: Module, shapes: List[u32], mut known: PoolLayouts, mut d: Debit) -> Result[(List[Option[SizeAlign]], Bytes, Bytes), AdmissionError] {
     let n = list.len(m.tables.shapes)
-    let zero = zero_rows(raw, m, mut d)?
+    let zero = pooled_zero_rows(raw, m, shapes, known, mut d)?
     charge(mut d, n*41)?
     let mut layouts: List[Option[SizeAlign]] = list.with_capacity(n)
     let mut stack: List[(u64, u64)] = list.with_capacity(n)
@@ -134,6 +220,9 @@ fn pooled_recipes(raw: Bytes, m: Module, shapes: List[u32], mut known: PoolLayou
     // 1 where a row's facts may differ from those in `known`.
     let mut apart = filled(n, 0)
     for _ in 0u64 .. n { list.push(mut layouts, None) }
+    if known_recipes(m, shapes, known, mut layouts, mut seen, mut d) {
+        return Ok((take layouts, take seen, take apart))
+    }
     for i in 0u64 .. n {
         if seen[i] != 0 { continue }
         list.push(mut stack, (i, 0u64))
@@ -187,7 +276,11 @@ fn pooled_recipes(raw: Bytes, m: Module, shapes: List[u32], mut known: PoolLayou
             }
         }
     }
-    Ok((take layouts, take seen))
+    // No row stands in a cycle, so what a type holds inline decides its state.
+    for i in 0u64 .. list.len(shapes) {
+        known.zero[int.widen(shapes[i])] = zero[i]
+    }
+    Ok((take layouts, take seen, take apart))
 }
 
 fn layout_value(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], inst: Instruction) -> Result[Option[u64], AdmissionError] {
@@ -290,6 +383,18 @@ fn zero_rows(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, AdmissionErro
             if !deferred { zero[id] = state }
         }
     }
+    Ok(take zero)
+}
+
+fn pooled_zero_rows(raw: Bytes, m: Module, shapes: List[u32], known: PoolLayouts, mut d: Debit) -> Result[Bytes, AdmissionError] {
+    if list.is_empty(shapes) { return zero_rows(raw, m, mut d) }
+    let mut zero: Bytes = list.with_capacity(list.len(shapes))
+    for id in shapes {
+        let state = known.zero[int.widen(id)]
+        if state == 0 { return zero_rows(raw, m, mut d) }
+        list.push(mut zero, state)
+    }
+    charge(mut d, list.len(shapes)*17)?
     Ok(take zero)
 }
 
