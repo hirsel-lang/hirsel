@@ -2158,17 +2158,28 @@ fn refusal_core_reads_only_written_places() -> Result[(), String] {
     cr_assert_refuses(cr_lent_local([true, true], 1), "s0 is used after its storage ends")?
     // A whole needs every part of it, and a set case every field it holds.
     let unwritten = "is read on a path that does not write it"
-    for sum in [false, true] {
-        cr_assert_accepts(cr_assembled(sum, false, [1, 0]))?
-        cr_assert_refuses(cr_assembled(sum, false, [1]), unwritten)?
-        cr_assert_refuses(cr_assembled(sum, false, []), unwritten)?
-        cr_assert_accepts(cr_assembled(sum, true, [1, 0]))?
-        cr_assert_refuses(
-            cr_assembled(sum, true, [1]),
-            "returns without writing all of its result",
-        )?
-        cr_assert_refuses(cr_assembled(sum, true, []), "returns without writing all of its result")?
+    for (sum, taken) in [(false, false), (true, false), (false, true), (true, true)] {
+        // An address that nobody uses writes nothing.
+        cr_assert_accepts(cr_assembled(sum, false, taken, [1, 0]))?
+        cr_assert_refuses(cr_assembled(sum, false, taken, [1]), unwritten)?
+        cr_assert_refuses(cr_assembled(sum, false, taken, []), unwritten)?
+        cr_assert_accepts(cr_assembled(sum, true, taken, [1, 0]))?
+        for fields in [b"\x01", b""] {
+            cr_assert_refuses(
+                cr_assembled(sum, true, taken, fields),
+                "returns without writing all of its result",
+            )?
+        }
     }
+    // Setting the case that a place holds keeps its fields, and any other set or a change
+    // through a pointer to the place does not.
+    cr_assert_accepts(cr_sum_set([Set(0), Store(0), Store(1), Set(0)]))?
+    cr_assert_accepts(cr_sum_set([Set(0), Store(0), Point, Set(0), StoreThere]))?
+    cr_assert_refuses(cr_sum_set([Set(0), Store(0), Store(1), Set(1), Set(0)]), unwritten)?
+    cr_assert_refuses(
+        cr_sum_set([Set(0), Store(0), Store(1), PointWhole, SetThere(1), Set(0)]),
+        unwritten,
+    )?
     // A record in a case is written field by field, and an empty one stands in for no other.
     cr_assert_accepts(cr_nested_case([0, 1, 2]))?
     for fields in [b"\x00\x02", b"\x00\x01"] {
@@ -2242,9 +2253,70 @@ fn cr_received(zero: bool, first: bool, again: bool) -> Bytes {
     cp_marked(take out, 0, 1)
 }
 
+type CrSumStep: key = Set(u8) | Store(u8) | Point | StoreThere | PointWhole | SetThere(u8)
+
+// Take `steps` on a local sum whose first case has two fields, and lend it: set a case or
+// store a field by its name, take a pointer to the second field and store there, or take
+// one to the whole and set a case there.
+fn cr_sum_set(steps: List[CrSumStep]) -> Bytes {
+    let whole: Bytes = b"\x00\x00\x00\x01\x00"
+    let mut c = CrOps(
+        shapes: [
+            (
+                "app@1/m/Pair",
+                b"\x00\x00\x01\x02\x04Node\x02\x01x\x00\x09\x01y\x00\x09\x05Close\x00",
+            ),
+        ],
+        sigs: [b"\x00\x00\x00\x00\x00", b"\x01\x01\x01\x00\x01\x00\x00\x00\x00"],
+        pointees: [],
+        params: 0,
+        hooks: b"",
+        statics: [],
+        values: [b"\x00\x09"],
+        slots: [b"\x01\x00"],
+        addrs: [clone(whole)],
+        insts: [b"\x0e\x00", b"\x0b\x00\x00", cr_const(0, 7)],
+    )
+    for step in steps {
+        let (op, address, more): (u8, Bytes, Bytes) = match step {
+            Set(case) => (0x19, clone(whole), [case]),
+            Store(field) => (0x0d, [0, 0, 1, 2, 0, field, 0, 0, 9], b"\x00"),
+            Point => (0x12, b"\x00\x00\x01\x02\x00\x01\x00\x00\x09", b""),
+            StoreThere => (0x0d, b"\x01\x01\x00\x00\x00\x09", b"\x00"),
+            PointWhole => (0x12, clone(whole), b""),
+            SetThere(case) => (0x19, b"\x01\x01\x00\x01\x00", [case]),
+        }
+        let mut a = 0u8
+        if address != whole {
+            a = int.narrow::[u64, u8](list.len(c.addrs))
+            list.push(mut c.insts, [0x0b, a, 0])
+            list.push(mut c.addrs, take address)
+        }
+        if op == 0x12 {
+            list.push(mut c.insts, [op, 1, a])
+            list.push(mut c.values, b"\x01\x00")
+            list.push(
+                mut c.pointees,
+                if step == Point {
+                    b"\x00\x00\x00\x09"
+                } else {
+                    b"\x00\x01\x00"
+                },
+            )
+        } else {
+            let mut row: Bytes = [op, a]
+            list.append(mut row, more)
+            list.push(mut c.insts, take row)
+        }
+    }
+    list.push(mut c.insts, b"\x11\x00")
+    list.push(mut c.insts, b"\x0f\x00")
+    sv_ops_with_callees(c, [b"\x00\x01\x01\x01\x01\x00\x00\x00"], b"\x01\x01\x00\x00")
+}
+
 // Store the named fields of a record or of a sum's first case, in the result or
 // in a local that is then lent.
-fn cr_assembled(sum: bool, result: bool, fields: Bytes) -> Bytes {
+fn cr_assembled(sum: bool, result: bool, taken: bool, fields: Bytes) -> Bytes {
     let (base, word) = if result {
         (1u8, 1u8)
     } else {
@@ -2273,6 +2345,9 @@ fn cr_assembled(sum: bool, result: bool, fields: Bytes) -> Bytes {
             },
         )
     }
+    if taken {
+        list.push(mut insts, [0x12, word + 1, 0])
+    }
     let mut c = CrOps(
         shapes: [
             (
@@ -2298,6 +2373,9 @@ fn cr_assembled(sum: bool, result: bool, fields: Bytes) -> Bytes {
         c.sigs = [b"\x00\x00\x01\x00\x00\x00"]
         c.pointees = [b"\x00\x01\x00"]
         c.values = [b"\x01\x00", b"\x00\x09"]
+        if taken {
+            list.push(mut c.values, b"\x01\x00")
+        }
         c.insts = insts
         return cr_ops_body(c)
     }
@@ -2305,6 +2383,10 @@ fn cr_assembled(sum: bool, result: bool, fields: Bytes) -> Bytes {
     list.push(mut insts, b"\x0f\x00")
     c.sigs = [b"\x00\x00\x00\x00\x00", b"\x01\x01\x01\x00\x01\x00\x00\x00\x00"]
     c.values = [b"\x00\x09"]
+    if taken {
+        c.pointees = [b"\x00\x01\x00"]
+        list.push(mut c.values, b"\x01\x00")
+    }
     c.slots = [b"\x01\x00"]
     c.insts = insts
     sv_ops_with_callees(c, [b"\x00\x01\x01\x01\x01\x00\x00\x00"], b"\x01\x01\x00\x00")
