@@ -261,6 +261,10 @@ fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
     if cached.fd != 0 {
         close_fd(cached.fd)
     }
+    let image_fd = rt.borrow(PackedPool, pool).image_fd
+    if image_fd != 0 {
+        close_fd(image_fd)
+    }
     let worker = rt.borrow(PackedPool, pool)
     let size = bytes[PackedPool] + worker.key_size + worker.limit_size
     let freed = os_unmap(pool, size)
@@ -361,6 +365,7 @@ fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
                 worker.channel = rt.u64(rt.borrow(ServingPair, pair).first)
                 worker.key_size = n
                 worker.limit_size = m
+                worker.image_fd = 0
                 rt.copy(pool + bytes[PackedPool], key, n)
                 rt.copy(pool + bytes[PackedPool] + n, limit, m)
                 rt.zero(table, bytes[ServingDescriptors])
@@ -438,6 +443,8 @@ fn packed_start(
     let args = find(key, 0) + 1
     let block = rt.stack_alloc(bytes[CheckedPlan], 8)
     let identity = record + rt.offset_of(AssemblyRecord, identity)
+    let image_name = rt.stack_alloc(72, 8)
+    hex_text(image_name, record + rt.offset_of(AssemblyRecord, image), 32)
     let mut node = join_pool(s, key, limit)
     let existing = if node == 0 {
         0
@@ -445,7 +452,37 @@ fn packed_start(
         node_pool(node)
     }
     let cached = existing != 0 && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
-    let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
+    let mut image_fd = if cached {
+        os_duplicate(rt.borrow(PackedPool, existing).image_fd, 0)
+    } else {
+        object_fd(rt.borrow(ServingSession, s).dir, rt.global(image_dir), image_name)
+    }
+    let image_status = if !bad(image_fd) && !cached {
+        check_image_status(image_fd, image_name)
+    } else if !bad(image_fd) {
+        1
+    } else {
+        2
+    }
+    let image_error = if bad(image_fd) { rt.sys_errno(image_fd) } else { 0 }
+    let image_ok = !bad(image_fd) && image_status == 1
+    if image_status == 0 && !bad(image_fd) && !cached {
+        close_fd(image_fd)
+        let removed = object_remove(
+            rt.borrow(ServingSession, s).dir,
+            rt.global(image_dir),
+            image_name,
+        )
+        image_fd = 0 - 1
+    }
+    let mut keep_image = false
+    let mut code = if image_error != 0 {
+        pool_refused(8, image_error)
+    } else if image_status == 2 {
+        pool_refused(8, 0)
+    } else if !image_ok {
+        pool_refused(3, 0)
+    } else if key == args - 1 || (counts & 0xffffffff) == 0 {
         pool_refused(1, 0)
     } else if cached {
         rt.copy(block, existing + rt.offset_of(PackedPool, plan), bytes[CheckedPlan])
@@ -504,9 +541,13 @@ fn packed_start(
                     rt.store32(fds + bytes[u32] * 2, cwd)
                     rt.store32(fds + bytes[u32] * 3, rt.u64(rt.borrow(ServingPair, front).second))
                     let mut count = 4
-                    if places != 0 {
-                        rt.store32(fds + bytes[u32] * 4, places)
+                    if os_worker_image_fd() {
+                        rt.store32(fds + bytes[u32] * 4, image_fd)
                         count = 5
+                    }
+                    if places != 0 {
+                        rt.store32(fds + count * 4, places)
+                        count = count + 1
                     }
                     if tree != 0 {
                         rt.store32(fds + count * 4, tree)
@@ -575,6 +616,12 @@ fn packed_start(
                                 }
                                 rt.copy(held, block, bytes[CheckedPlan])
                                 rt.copy(pool + rt.offset_of(PackedPool, identity), identity, 64)
+                                let old_image = rt.borrow(PackedPool, pool).image_fd
+                                if old_image != 0 {
+                                    close_fd(old_image)
+                                }
+                                worker.image_fd = image_fd
+                                keep_image = true
                             }
                         }
                     }
@@ -600,6 +647,9 @@ fn packed_start(
         if code != 0 && !cached {
             close_fd(checked.fd)
         }
+    }
+    if !keep_image && !bad(image_fd) {
+        close_fd(image_fd)
     }
     code
 }

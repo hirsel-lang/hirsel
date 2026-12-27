@@ -4697,7 +4697,17 @@ applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
 verified Serve entry and its launch plan to select the artifact. Admission reports that decision to the deploy preview, including
 the reason for a dedicated process. A recorded execution uses a dedicated process.
 A packed Place uses the Front for TCP listening and holds only per-execution grants.
-On Linux, the running Places of one worker that have the same text map one sealed copy of it.
+On Linux, images are published by an atomic rename into the content-addressed image
+store and are never written in place. The launcher opens and checks the image once per
+pool, then passes that descriptor to the pack worker. The worker never opens a path.
+Every Place using the same image maps the text directly from that descriptor, so one
+file-backed copy is shared by Places in one worker and across workers. The text begins
+at a target-page-aligned offset and includes its trap padding in the checked image
+digest. A later replacement or unlink installs a different inode while open descriptors
+and existing mappings remain valid, so a running Place cannot observe changed bytes. If
+the disk mapping cannot be read after its pages are reclaimed, the worker and all of its
+Places end. macOS keeps its platform file path and uses the same mapping when the
+platform supports it.
 For every group, admission refuses a directory grant exposing launcher state or the
 operator listener, and a Unix grant naming a private state endpoint or that listener.
 Relative paths resolve in the assigned work directory. Startup checks the opened
