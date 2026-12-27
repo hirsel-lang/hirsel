@@ -129,49 +129,51 @@ fn float_input_wide(op: machine.FloatOp, wide: bool) -> bool {
     op == machine.FNarrow || wide && op != machine.FWiden
 }
 
-// Per-value NaN canonicalization obligation when a float-bank value crosses to an
-// observer. Width facts are collected separately from the non-canonical bit fact so
-// an input parameter, read, or unknown result is conservative without forcing every
-// scalar arithmetic value out of the bank. Edge propagation is deliberately bidirectional
-// because a loop parameter is an alias of each incoming edge argument.
+// Per-value NaN canonicalization obligation when a float-bank value crosses to a
+// non-float consumer: CANON_NONE if untouched by float math, CANON_F32/CANON_F64
+// if every reaching definition is either a single-precision-safe constant/from-int
+// or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
 pkg fn bank_canon(b: ir.Body) -> List[u8] {
     let n = ir.names(b)
-    let mut may64: List[bool] = ir.empty_list()
-    let mut may32: List[bool] = ir.empty_list()
-    let mut width64: List[bool] = ir.empty_list()
-    let mut width32: List[bool] = ir.empty_list()
-    ir.fill(mut may64, n, false)
-    ir.fill(mut may32, n, false)
-    ir.fill(mut width64, n, false)
-    ir.fill(mut width32, n, false)
+    let mut dirty64: List[bool] = ir.empty_list()
+    let mut dirty32: List[bool] = ir.empty_list()
+    let mut safe64: List[bool] = ir.empty_list()
+    let mut safe32: List[bool] = ir.empty_list()
+    ir.fill(mut dirty64, n, false)
+    ir.fill(mut dirty32, n, false)
+    ir.fill(mut safe64, n, false)
+    ir.fill(mut safe32, n, false)
+    for t in 1u64 .. list.len(b.blocks) {
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let x = ir.value_name(ir.param(b, t, p))
+            safe64[x] = true
+            safe32[x] = true
+        }
+    }
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
         match view b.insts[k] {
-            ir.Const(..) => {}
+            ir.Const(result: r, bits: bits) => {
+                let x = ir.value_name(r)
+                safe64[x] = is_canon_f64(bits)
+                safe32[x] = is_canon_f32(bits)
+            }
             ir.Call(
                 ..,
             ) => if let Some((op, wide)) = machine.inline_float(b, k) && !bank_compare(op) {
                 ir.clear(mut uses)
                 ir.clear(mut defs)
                 ir.operands(b, b.insts[k], mut uses, mut defs)
-                let in_f64 = float_input_wide(op, wide)
-                for x in uses {
-                    if in_f64 {
-                        width64[x] = true
-                    } else {
-                        width32[x] = true
-                    }
-                }
                 let x = defs[0]
                 let out_f64 = float_output_wide(op, wide)
-                width64[x] = out_f64
-                width32[x] = !out_f64
-                if bank_math(op) {
+                safe64[x] = out_f64
+                safe32[x] = !out_f64
+                if !from_integer(op) {
                     if out_f64 {
-                        may64[x] = true
+                        dirty64[x] = true
                     } else {
-                        may32[x] = true
+                        dirty32[x] = true
                     }
                 }
             },
@@ -183,47 +185,8 @@ pkg fn bank_canon(b: ir.Body) -> List[u8] {
                 | ir.Locate(..)
                 | ir.Store(..)
                 | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
+                | ir.Tick(..) => {}
         }
-    }
-    // Unknown scalar boundaries can carry an arbitrary NaN payload. Mark their values
-    // non-canonical after direct float uses have supplied the precision. This includes reads and
-    // calls that feed arithmetic, while explicit integer conversions remain clean above.
-    for k in 0u64 .. list.len(b.insts) {
-        match view b.insts[k] {
-            ir.Read(result: r, ..) => {
-                let x = ir.value_name(r)
-                may64[x] = width64[x]
-                may32[x] = width32[x]
-            }
-            ir.Call(..) if machine.inline_float(b, k) == None => {
-                ir.clear(mut defs)
-                ir.operands(b, b.insts[k], mut uses, mut defs)
-                for x in defs {
-                    may64[x] = width64[x]
-                    may32[x] = width32[x]
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
-    // Entry parameters are unknown values too. Their precision was inferred from their
-    // direct float uses above, so this preserves the bank fast path while forcing the
-    // first true observer through the existing canonical transfer.
-    for p in 0u64 .. int.widen(b.blocks[0].params.len) {
-        let x = ir.value_name(ir.param(b, 0, p))
-        may64[x] = width64[x]
-        may32[x] = width32[x]
     }
     let mut changed = true
     while changed {
@@ -236,91 +199,37 @@ pkg fn bank_canon(b: ir.Body) -> List[u8] {
             for j in 0u64 .. int.widen(e.args.len) {
                 let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
                 let to = ir.value_name(ir.param(b, t, j))
-                if width64[to] && !width64[from] {
-                    width64[from] = true
+                if !safe64[from] && safe64[to] {
+                    safe64[to] = false
                     changed = true
                 }
-                if width32[to] && !width32[from] {
-                    width32[from] = true
+                if !safe32[from] && safe32[to] {
+                    safe32[to] = false
                     changed = true
                 }
-            }
-        }
-    }
-    // Re-seed unknown sources after the width fixed point. In particular, an entry
-    // parameter may acquire its width only by flowing backwards from a loop parameter.
-    for k in 0u64 .. list.len(b.insts) {
-        match view b.insts[k] {
-            ir.Const(result: r, bits: bits) => {
-                let x = ir.value_name(r)
-                if width64[x] {
-                    may64[x] = !is_canon_f64(bits)
+                if dirty64[from] && !dirty64[to] {
+                    dirty64[to] = true
+                    changed = true
                 }
-                if width32[x] {
-                    may32[x] = !is_canon_f32(bits)
-                }
-            }
-            ir.Read(result: r, ..) => {
-                let x = ir.value_name(r)
-                may64[x] = width64[x]
-                may32[x] = width32[x]
-            }
-            ir.Call(..) if machine.inline_float(b, k) == None => {
-                ir.clear(mut defs)
-                ir.operands(b, b.insts[k], mut uses, mut defs)
-                for x in defs {
-                    may64[x] = width64[x]
-                    may32[x] = width32[x]
-                }
-            }
-            ir.Const(..)
-                | ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
-        }
-    }
-    for p in 0u64 .. int.widen(b.blocks[0].params.len) {
-        let x = ir.value_name(ir.param(b, 0, p))
-        may64[x] = width64[x]
-        may32[x] = width32[x]
-    }
-    let mut may_changed = true
-    while may_changed {
-        may_changed = false
-        for e in view b.edges {
-            let t: u64 = int.widen(e.target.id)
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                let to = ir.value_name(ir.param(b, t, j))
-                if may64[from] && !may64[to] {
-                    may64[to] = true
-                    may_changed = true
-                }
-                if may32[from] && !may32[to] {
-                    may32[to] = true
-                    may_changed = true
+                if dirty32[from] && !dirty32[to] {
+                    dirty32[to] = true
+                    changed = true
                 }
             }
         }
     }
     let mut out: List[u8] = list.with_capacity(n)
     for x in 0u64 .. n {
-        let tag = if !may64[x] && !may32[x] {
+        let tag = if !dirty64[x] && !dirty32[x] {
             CANON_NONE
-        } else if may64[x] && !may32[x] {
-            if width64[x] {
+        } else if dirty64[x] && !dirty32[x] {
+            if safe64[x] {
                 CANON_F64
             } else {
                 CANON_ONLY_F64
             }
-        } else if may32[x] && !may64[x] {
-            if width32[x] {
+        } else if dirty32[x] && !dirty64[x] {
+            if safe32[x] {
                 CANON_F32
             } else {
                 CANON_ONLY_F32
