@@ -124,7 +124,7 @@ fn fact(kind: Kind, key: String, package: String, slot: String, value: String) -
         program: false,
         amount: 0,
         origin: 0,
-        site_slot: None,
+        site_slots: [],
     )
 }
 
@@ -183,12 +183,7 @@ pkg fn site_ref(host: String, path: String, owner: PlaceRef) -> SiteRef {
 }
 
 pkg fn origin_site(host: Origin, path: String, owner: PlaceRef) -> SiteRef {
-    SiteRef(
-        binding: Some(SiteSlot(key: string.from(host.key), kind: OneHost)),
-        host: "",
-        path: string.from(path),
-        owner: clone(owner),
-    )
+    SiteRef(binding: Some(one_host(host)), host: "", path: string.from(path), owner: clone(owner))
 }
 
 pkg fn suffix_site(host: SuffixSlot, path: String, owner: PlaceRef) -> SiteRef {
@@ -200,15 +195,26 @@ pkg fn suffix_site(host: SuffixSlot, path: String, owner: PlaceRef) -> SiteRef {
     )
 }
 
+fn one_host(host: Origin) -> SiteSlot {
+    SiteSlot(key: string.from(host.key), kind: OneHost)
+}
+
+fn slots_of(s: SiteRef) -> List[SiteSlot] {
+    match view s.binding {
+        Some(slot) => [clone(slot)],
+        None => [],
+    }
+}
+
 pkg fn site_publication(s: SiteRef) -> Decl {
     let mut row = fact(Publish, s.owner.key, s.owner.package, s.host, s.path)
-    row.site_slot = clone(s.binding)
+    row.site_slots = slots_of(s)
     one(take row)
 }
 
 fn binding(p: ProgramRef, name: String, s: SiteRef, required: bool) -> Decl {
     let mut row = fact(Link, p.key, p.package, name, s.host)
-    row.site_slot = clone(s.binding)
+    row.site_slots = slots_of(s)
     row.peer = string.from(s.owner.key)
     row.selector = string.from(s.owner.package)
     row.required = required
@@ -323,7 +329,7 @@ pub fn tool(p: ProgramRef, input: String, tool: ProgramRef) -> Decl {
 
 pub fn route_tool(site: SiteRef, tool: ProgramRef) -> Decl {
     let mut row = fact(RouteTool, site.owner.key, site.owner.package, site.host, site.path)
-    row.site_slot = clone(site.binding)
+    row.site_slots = slots_of(site)
     row.peer = string.from(tool.key)
     row.selector = string.from(tool.package)
     one(take row)
@@ -390,6 +396,10 @@ pub fn network(p: PlaceRef, allowed: NetAllowances) -> Decl {
     ])
 }
 
+/// A page origin that may open a surface: a fixed one such as `https://studio.example`, or the
+/// host name the operator gives `origin(key)`.
+pub type SurfaceOrigin = Fixed(String) | Slot(Origin)
+
 /// Let browsers at the listed HTTPS origins reach one surface of the Place. `wake` lets a
 /// request wake a stopped Place.
 pub fn surface(
@@ -397,7 +407,7 @@ pub fn surface(
     name: String,
     serving: Serving,
     path: String,
-    origins: List[String],
+    origins: List[SurfaceOrigin],
     wake: bool,
 ) -> Decl {
     let mut row = fact(Surface, p.key, p.package, name, path)
@@ -405,7 +415,19 @@ pub fn surface(
         Wire => "wire",
         Assets => "assets",
     }
-    row.address = join(origins)
+    // The line of a slot is empty until `project_site` fills it, so no fixed origin can be
+    // mistaken for one.
+    let mut lines: List[String] = []
+    for origin in origins {
+        match view origin {
+            Fixed(name) => list.push(mut lines, string.from(name)),
+            Slot(host) => {
+                list.push(mut lines, "")
+                list.push(mut row.site_slots, one_host(host))
+            },
+        }
+    }
+    row.address = join(lines)
     row.amount = list.len(origins)
     row.required = wake
     one(take row)
@@ -469,7 +491,7 @@ pkg fn turn_publication(host: String, owner: PlaceRef, ttl: u64, origin: Option[
     let mut row = fact(Publish, owner.key, owner.package, host, "/")
     row.protocol = Turn
     if let Some(slot) = view origin {
-        row.site_slot = Some(SiteSlot(key: string.from(slot.key), kind: OneHost))
+        row.site_slots = [one_host(slot)]
     }
     row.amount = ttl
     one(take row)
@@ -477,7 +499,7 @@ pkg fn turn_publication(host: String, owner: PlaceRef, ttl: u64, origin: Option[
 
 pkg fn private_site(site: SiteRef) -> Decl {
     let mut row = fact(Publish, site.owner.key, site.owner.package, site.host, site.path)
-    row.site_slot = clone(site.binding)
+    row.site_slots = slots_of(site)
     row.required = true
     one(take row)
 }
@@ -606,33 +628,58 @@ pub fn located(d: Decl, site: u64) -> Decl {
 
 pub fn region_placement(p: PlaceRef, location: Region) -> Decl {
     let mut row = fact(Placement, p.key, p.package, "", "")
-    row.site_slot = Some(SiteSlot(key: string.from(location.key), kind: Location))
+    row.site_slots = [SiteSlot(key: string.from(location.key), kind: Location)]
     one(take row)
+}
+
+/// The name the operator gives `slot`, or a placeholder in the reserved `.invalid` domain.
+fn site_name(slot: SiteSlot, values: List[SiteValue]) -> String {
+    for supplied in values {
+        if supplied.slot.key == slot.key && supplied.slot.kind == slot.kind {
+            return string.from(supplied.value)
+        }
+    }
+    let label = if slot.kind == Wildcard {
+        "*.slot-"
+    } else {
+        "slot-"
+    }
+    "\(label)\(slot.key).invalid"
+}
+
+/// The origins of a surface, with the empty lines filled from its slots in order.
+fn surface_origins(row: Fact, values: List[SiteValue]) -> String {
+    let mut lines: List[String] = []
+    let mut filled = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(row.address, at, "\n") {
+        at = next
+        if string.is_empty(line) && filled < list.len(row.site_slots) {
+            list.push(mut lines, "https://\(site_name(row.site_slots[filled], values))")
+            filled += 1
+        } else {
+            list.push(mut lines, string.from(line))
+        }
+    }
+    join(lines)
 }
 
 pub fn project_site(a: App, s: Selection, values: List[SiteValue]) -> Projection {
     let mut bound = clone(a)
     for i in 0 .. list.len(a.rows) {
-        let Some(slot) = view a.rows[i].site_slot else {
+        if list.is_empty(a.rows[i].site_slots) {
             continue
         }
-        let mut value = if slot.kind == Wildcard {
-            "*.slot-"
-        } else {
-            "slot-"
-        }
-        string.push(mut value, slot.key)
-        string.push(mut value, ".invalid")
-        for supplied in values {
-            if supplied.slot.key == slot.key && supplied.slot.kind == slot.kind {
-                value = string.from(supplied.value)
-            }
-        }
+        let slot = view a.rows[i].site_slots[0]
         match a.rows[i].kind {
+            Surface => {
+                bound.rows[i].address = surface_origins(a.rows[i], values)
+            },
             Placement => {
-                bound.rows[i].value = take value
+                bound.rows[i].value = site_name(slot, values)
             },
             Link => {
+                let mut value = site_name(slot, values)
                 string.push(mut value, a.rows[i].value)
                 bound.rows[i].value = take value
             },
@@ -668,9 +715,8 @@ pub fn project_site(a: App, s: Selection, values: List[SiteValue]) -> Projection
                 | Manage
                 | Publications
                 | Network
-                | Surface
                 | AssetBytes => {
-                bound.rows[i].slot = take value
+                bound.rows[i].slot = site_name(slot, values)
             },
         }
     }

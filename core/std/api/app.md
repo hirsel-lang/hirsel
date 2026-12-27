@@ -35,7 +35,8 @@ A configuration requires `memory`. `rooms` lists the rooms a birth may select an
 both are allowed without it. `network` and `asset_bytes` add resources. Publish a
 wildcard [HTTP site](http.md) owned by the configuration to give each birth its own
 browser origin, in either room. `surface` then lets exact HTTPS origins reach one
-Wire surface or one immutable asset directory. A declaration alone never opens
+Wire surface or one immutable asset directory. An origin is `Fixed("https://studio.example")`,
+or `Slot(origin("web"))` for the host name that the operator binds to `web`. A declaration alone never opens
 an ingress.
 
 Without a publisher the code is pinned and a release needs its recipe. With one,
