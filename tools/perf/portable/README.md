@@ -148,6 +148,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
+| [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |
 | `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |

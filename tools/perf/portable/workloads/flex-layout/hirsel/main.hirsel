@@ -1,0 +1,195 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn add(
+    mut tree: ui_core.arena.RetainedTree[u32],
+    parent: u32,
+    ops: List[ui_core.style.StyleOp],
+) -> u32 {
+    let id = ui_core.arena.alloc_node(mut tree, KindBox, 0, parent)
+    tree.styles[int.widen(id)] = ui_core.style.resolve_ops(ops).layout
+    if parent == ui_core.arena.NONE_NODE {
+        tree.root = id
+    } else {
+        ui_core.arena.append_child(mut tree, parent, id)
+    }
+    id
+}
+
+fn row(mut tree: ui_core.arena.RetainedTree[u32], parent: u32, p: Bytes, depth: u8) {
+    let gap: f32 = float.from_int(p[1])
+    let h: f32 = float.from_int(p[5])
+    let id = if parent == ui_core.arena.NONE_NODE {
+        add(mut tree, parent, [Row, Wrap, Gap(gap), WPct(1.0)])
+    } else {
+        add(
+            mut tree,
+            parent,
+            [Row, Wrap, Gap(gap), H(float.from_int(p[6])), FlexBasis(0.0), FlexGrow(1.0)],
+        )
+    }
+    let _ = add(mut tree, id, [W(float.from_int(p[2])), H(h)])
+    if depth > 1 {
+        row(mut tree, id, p, depth - 1)
+    } else {
+        let _ = add(mut tree, id, [W(float.from_int(p[3])), H(h), Shrink(1.0)])
+    }
+    let _ = add(mut tree, id, [W(float.from_int(p[4])), H(h)])
+}
+
+fn solve(
+    mut tree: ui_core.arena.RetainedTree[u32],
+    mut resources: ui_core.root.RenderRoot[u32],
+    width: f32,
+) -> bool {
+    let id = tree.root
+    let size = ui_core.layout.measure_node(
+        mut tree,
+        mut resources.fonts,
+        resources.images,
+        id,
+        width,
+        ui_core.style.INF_SIZE,
+        false,
+    )
+    let visited = ui_core.layout.layout_node(
+        mut tree,
+        mut resources.fonts,
+        resources.images,
+        id,
+        ui_core.geom.rect(0.0, 0.0, size.w, size.h),
+        1.0,
+        false,
+    )
+    visited != 0 && float.eq(tree.local_rects[0].w, width)
+}
+
+fn snapshot(tree: ui_core.arena.RetainedTree[u32], mut pixels: Bytes) -> Result[(), String] {
+    for r in tree.local_rects {
+        for value in [r.x, r.y, r.w, r.h] {
+            let px: u16 = float.to_int(value) ?=> |_| string.from("coordinate out of range")
+            if !float.eq(value, float.from_int(px)) {
+                return Error("fractional pixel")
+            }
+            std.codec.put_u16(mut pixels, px)
+        }
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(path) = args.get(argv, 0) else {
+        return Error("missing tree")
+    }
+    let Some(mode) = args.get(argv, 1) else {
+        return Error("missing mode")
+    }
+    let Some(text) = args.get(argv, 2) else {
+        return Error("missing count")
+    }
+    let rounds: u64 = int.parse(text) ?=> |_| string.from("bad count")
+    let full = mode == "full"
+    if (!full && mode != "resize") || rounds == 0 || rounds > 1000000 || (full && rounds > 2048) {
+        return Error("bad mode or count")
+    }
+    let mut p: Bytes = list.new()
+    std.file.read(d, mut p, path) ?=> |_| string.from("read tree")
+    if list.len(p) != 9 || (p[0] != 8 && p[0] != 64) {
+        return Error("bad tree")
+    }
+    let side: f32 = float.from_int(p[0] - 1)
+        * (float.from_int(p[2]) + 2.0 * float.from_int(p[1]) + float.from_int(p[4]))
+    let widths = [side + float.from_int(p[7]), side + float.from_int(p[8])]
+    let count = if full {
+        rounds
+    } else {
+        1u64
+    }
+    let mut resources: ui_core.root.RenderRoot[u32] = ui_core.root.root_new(1.0, 1.0, 1.0)
+    let mut trees: List[ui_core.arena.RetainedTree[u32]] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let mut tree: ui_core.arena.RetainedTree[u32] = ui_core.arena.tree_new()
+        row(mut tree, ui_core.arena.NONE_NODE, p, p[0])
+        list.push(mut trees, take tree)
+    }
+    if !full && !solve(mut trees[0], mut resources, widths[1]) {
+        return Error("initial layout")
+    }
+    let verify = rounds == 2
+    let mut result_bytes: Bytes = list.new()
+    let mut fifo = false
+    if let Some(dir) = args.get(argv, 3) {
+        fifo = result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl"))
+        if fifo {
+            perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "enable\n")?
+        }
+    }
+    let start = host.mono_ns(c)
+    for i in 0 .. rounds {
+        let index = if full {
+            i
+        } else {
+            0u64
+        }
+        if !solve(mut trees[index], mut resources, widths[i & 1]) {
+            return Error("width unchanged")
+        }
+        if verify {
+            snapshot(trees[index], mut result_bytes)?
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        let dir = option.unwrap(args.get(argv, 3))
+        perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "disable\n")?
+    }
+    if verify {
+        let hex = std.hex.encode(result_bytes)
+        stdout.write(out, "\(hex)\n") ?=> |_| string.from("stdout")
+    } else {
+        for tree in trees {
+            snapshot(tree, mut result_bytes)?
+        }
+        let digest = std.digest.sha256_hex(result_bytes)
+        stdout.write(out, "{\"trees\":\(rounds),\"sha256\":\"\(digest)\",\"kernel_ns\":\(ns)}\n")
+            ?=> |_| string.from("stdout")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
