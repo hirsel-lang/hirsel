@@ -562,9 +562,11 @@
     mov [r8 + CACHE + 8], rdx
 .endm
 
-# Zero ends the list. Only links in 1..65535 fail this unsigned range check.
+# Zero ends the list. Only links in 1..65535 fail this unsigned range check. A
+# prefetch of zero does not fault.
 .macro pop_free head
     mov rdx, [rax + 8]
+    prefetcht0 [rdx]
     lea rcx, [rdx - 1]
     cmp rcx, 65535
     jae .Lnext_ok\@
