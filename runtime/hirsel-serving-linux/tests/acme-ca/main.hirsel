@@ -1,12 +1,13 @@
-// A private ACME CA (RFC 8555) on loopback, for the `certs` suite: `acme-ca PORT HTTP_PORT`.
-// It writes its site root and its issuing root to `ca.pem` and prints one line for each order, validation and
-// certificate. An exact name must answer http-01 on HTTP_PORT. A wildcard order is `ready` at
-// once, as RFC 8555 section 7.1.3 allows for an account the CA already trusts with the name.
-// The file `lifetime` holds the seconds a certificate lasts.
+// A private ACME CA (RFC 8555) on loopback, for the `certs` suite: `acme-ca PORT`. It writes
+// its site root and its issuing root to `ca.pem` and prints one line for each order, challenge
+// and certificate. An exact name gets tls-alpn-01: the line gives the digest the name must
+// present (RFC 8737), and the caller writes the file `proved-N` once it has seen it. A wildcard
+// order is `ready` at once, as RFC 8555 section 7.1.3 allows for a name the account has already
+// proved. The file `lifetime` holds the seconds a certificate lasts.
 type Order {
     name: String,
     proved: bool,
-    refused: bool,
+    asked: bool,
     chain: Bytes
 }
 
@@ -14,6 +15,7 @@ type Ca {
     base: String,
     issuer: std.x509_build.Issuer,
     nonce: u64,
+    thumbprint: String,
     orders: List[Order]
 }
 
@@ -91,8 +93,6 @@ fn order_text(ca: Ca, n: u64) -> String {
     let order = ca.orders[n]
     let status = if !list.is_empty(order.chain) {
         "valid"
-    } else if order.refused {
-        "invalid"
     } else if order.proved {
         "ready"
     } else {
@@ -109,46 +109,26 @@ fn order_text(ca: Ca, n: u64) -> String {
 fn challenge_text(ca: Ca, n: u64) -> String {
     let status = if ca.orders[n].proved {
         "valid"
-    } else if ca.orders[n].refused {
-        "invalid"
+    } else if ca.orders[n].asked {
+        "processing"
     } else {
         "pending"
     }
-    "{\"type\":\"http-01\",\"url\":\"\(ca.base)/chall/\(n)\",\"token\":\"acme-ca-token-\(n)\",\"status\":\"\(status)\"}"
+    "{\"type\":\"tls-alpn-01\",\"url\":\"\(ca.base)/chall/\(n)\",\"token\":\"acme-ca-token-\(n)\",\"status\":\"\(status)\"}"
 }
 
 fn authz_text(ca: Ca, n: u64) -> String {
     let status = if ca.orders[n].proved {
         "valid"
-    } else if ca.orders[n].refused {
-        "invalid"
     } else {
         "pending"
     }
     "{\"status\":\"\(status)\",\"identifier\":{\"type\":\"dns\",\"value\":\"\(ca.orders[n].name)\"},\"challenges\":[\(challenge_text(ca, n))]}"
 }
 
-// RFC 8555 section 8.3: the key authorization starts with the token, at the well-known path.
-fn proves(network: Net, name: String, n: u64, port: u16, until: Until) -> bool waits {
-    let Ok(take socket) = host.connect(network, std.net.localhost(port), until) else {
-        return false
-    }
-    let (take r, take w) = net.split(take socket)
-    let mut reader = take r
-    let mut writer = take w
-    let head = "GET /.well-known/acme-challenge/acme-ca-token-\(n) HTTP/1.1\r\nHost: \(name)\r\nConnection: close\r\n\r\n"
-    if result.is_err(std.net.send_all(mut writer, string.as_bytes(head), b"", until)) {
-        return false
-    }
-    let mut got: Bytes = []
-    while let Ok(size) = host.recv_bounded(mut reader, mut got, 4096, until) {
-        if size == 0 || list.len(got) > 16384 {
-            break
-        }
-    }
-    let text = string.lossy_utf8_range(got, 0, list.len(got))
-    string.starts_with(text, "HTTP/1.1 200")
-        && option.is_some(std.string.split_once(text, "\r\n\r\nacme-ca-token-\(n)."))
+// RFC 8737 section 3: what the challenge certificate's acmeIdentifier must hold.
+fn proof(thumbprint: String, n: u64) -> String {
+    std.sha256.hex(string.as_bytes("acme-ca-token-\(n).\(thumbprint)"))
 }
 
 // The P-256 point in the request's SubjectPublicKeyInfo (RFC 5480).
@@ -201,10 +181,7 @@ fn answer(
     d: Dir,
     clock: Clock,
     random: Random,
-    network: Net,
     out: Stdout,
-    http_port: u16,
-    until: Until,
 ) -> Reply waits {
     let base = clone(ca.base)
     if path == "/dir" {
@@ -219,6 +196,20 @@ fn answer(
     let raw = decoded(option.unwrap_or(between(text, "\"payload\":\"", "\""), ""))
     let payload = string.lossy_utf8_range(raw, 0, list.len(raw))
     if path == "/account" {
+        let head = decoded(option.unwrap_or(between(text, "\"protected\":\"", "\""), ""))
+        let jwk = string.lossy_utf8_range(head, 0, list.len(head))
+        let x = option.unwrap_or(between(jwk, "\"x\":\"", "\""), "")
+        let y = option.unwrap_or(between(jwk, "\"y\":\"", "\""), "")
+        // RFC 7638: the account key's required members, in order.
+        let members = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"\(x)\",\"y\":\"\(y)\"}"
+        let mut thumbprint = string.new()
+        let mut digest: Bytes = []
+        let _ = std.hex.decode(
+            mut digest,
+            string.as_bytes(std.sha256.hex(string.as_bytes(members))),
+        )
+        std.base64.encode_url_unpadded(mut thumbprint, digest)
+        ca.thumbprint = take thumbprint
         let mut made = ok("{\"status\":\"valid\"}")
         made.status = "201 Created"
         made.location = "\(base)/account/1"
@@ -231,10 +222,7 @@ fn answer(
         let wildcard = string.starts_with(name, "*.")
         let n = list.len(ca.orders)
         let _ = stdout.write(out, "order \(n) \(name)\n")
-        list.push(
-            mut ca.orders,
-            Order(name: take name, proved: wildcard, refused: false, chain: []),
-        )
+        list.push(mut ca.orders, Order(name: take name, proved: wildcard, asked: false, chain: []))
         let mut made = ok(order_text(ca, n))
         made.status = "201 Created"
         made.location = "\(base)/order/\(n)"
@@ -252,6 +240,9 @@ fn answer(
     if n >= list.len(ca.orders) {
         return problem("malformed")
     }
+    if ca.orders[n].asked && result.is_ok(std.dir.stat(d, "proved-\(n)")) {
+        ca.orders[n].proved = true
+    }
     if kind == "order" {
         return ok(order_text(ca, n))
     }
@@ -259,12 +250,10 @@ fn answer(
         return ok(authz_text(ca, n))
     }
     if kind == "chall" {
-        if payload == "{}" && !ca.orders[n].proved {
-            let name = clone(ca.orders[n].name)
-            let proved = proves(network, name, n, http_port, until)
-            ca.orders[n].proved = proved
-            ca.orders[n].refused = !proved
-            let _ = stdout.write(out, "http-01 \(n) \(name) \(proved)\n")
+        if payload == "{}" && !ca.orders[n].asked {
+            ca.orders[n].asked = true
+            let digest = proof(ca.thumbprint, n)
+            let _ = stdout.write(out, "tls-alpn-01 \(n) \(ca.orders[n].name) \(digest)\n")
         }
         return ok(challenge_text(ca, n))
     }
@@ -301,12 +290,11 @@ pub fn main(
     network: Net,
 ) -> Result[(), Exit] waits {
     let port = result.unwrap(int.parse::[u16](option.unwrap(args.get(argv, 0))))
-    let http_port = result.unwrap(int.parse::[u16](option.unwrap(args.get(argv, 1))))
     let now = host.wall_ms(clock) / 1000 * 1000
     let from = option.unwrap(std.time.from_unix_ms(now - 3600000))
     let to = option.unwrap(std.time.from_unix_ms(now + 86400000))
     let mut site = result.unwrap(std.https.run_ca(random, "Private test CA site", from, to))
-    let mut public: Bytes = []
+    let mut public: Bytes = list.with_capacity(65)
     let key = result.unwrap(secret.sign_key(P256, random, "sign(p256)", mut public))
     let issuer = std.x509_build.Issuer(
         key: take key,
@@ -327,7 +315,13 @@ pub fn main(
         [Dns("localhost"), Address(V4(127, 0, 0, 1))],
     ))
     let server = option.unwrap(std.https.server([take identity]))
-    let mut ca = Ca(base: "https://localhost:\(port)", issuer: take issuer, nonce: 0, orders: [])
+    let mut ca = Ca(
+        base: "https://127.0.0.1:\(port)",
+        issuer: take issuer,
+        nonce: 0,
+        thumbprint: "",
+        orders: [],
+    )
     let (take owned, _) = result.unwrap(host.listen(network, std.net.localhost(port), 16))
     let mut listener = take owned
     result.unwrap(stdout.write(out, "ready\n"))
@@ -342,19 +336,7 @@ pub fn main(
         let Some((method, path, body)) = request(mut reader, until) else {
             continue
         }
-        let reply = answer(
-            mut ca,
-            method,
-            path,
-            body,
-            d,
-            clock,
-            random,
-            network,
-            out,
-            http_port,
-            until,
-        )
+        let reply = answer(mut ca, method, path, body, d, clock, random, out)
         ca.nonce += 1
         let place = if reply.location == "" {
             ""

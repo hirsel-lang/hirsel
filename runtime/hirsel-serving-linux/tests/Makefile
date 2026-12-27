@@ -662,6 +662,139 @@ sealed-start:
 	parent=
 	echo "Live host pre-boot Secret, post-boot rotation and Cred passed"
 
+# A host with certificate settings runs `certs@1` and serves HTTPS (certs.md, CERT-9). The kit
+# also needs certs_host. The host and a private CA share a network namespace that has loopback
+# alone, and the host trusts that CA in place of the system's roots. Needs sudo and openssl.
+# Every folder above OUT must be private, and the suite leaves its files there.
+.PHONY: certs
+certs:
+	@test -n "$(OUT)"
+	umask 077
+	cli=$$(realpath "$(HIRSEL)")
+	mkdir -p "$(OUT)"
+	root=$$(realpath "$(OUT)")
+	unit=hirsel-certs-$$$$
+	stop_certs() {
+	    rc=$$?
+	    test "$$rc" = 0 || { tail -c 1500 "$$root/host.log"; cat "$$root/ca/log"; } >&2 || :
+	    sudo -n systemctl stop "$$unit.service" "$$unit-ca.service" 2>/dev/null || :
+	    wait || :
+	}
+	trap stop_certs EXIT
+	cp -R $(HERE)/acme-ca "$$root/ca"
+	cd "$$root"
+	"$$cli" lock ca --offline
+	"$$cli" build ca --frozen --dir . --grant Args --grant Stdout --grant Clock --grant Random \
+	    --grant 'Net=Listen 127.0.0.1/32 1-65535' -o ca/acme-ca
+	"$$cli" new app --place >/dev/null
+	cat > app/app.hirsel <<-'END'
+	pub fn compose() -> app.App {
+	    let place = app.place("site", ".")
+	    app.new("site", [app.host(place, app.Process), app.memory(place, 3221225472u64),
+	        app.place_assets(place, "web", "web"),
+	        http.publish(http.site("www.test", place)), http.publish(http.site("*.wild.test", place))])
+	}
+	END
+	"$$cli" lock app --offline
+	mkdir state config operator
+	export XDG_CONFIG_HOME=$$root/config XDG_STATE_HOME=$$root/operator
+	seal() { "$$cli" secret "$$@" --state state; }
+	seal init --recovery-recipient de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+	recipient=$$(seal status | grep -o 'recipient=[0-9a-f]*' | head -1 | cut -d= -f2)
+	seal edge-key 1 --recipient "$$recipient" | seal set edge.1 --encrypted
+	printf made-up-dns-token | seal set cf
+	cat > settings.hdata <<-'END'
+	host_v1.Host(
+	    edge: Some(EdgeSettings(kek: [1])),
+	    certs: Some(CertSettings(
+	        directory: Some("https://127.0.0.1:14000/dir"),
+	        contact: Some("mailto:ops@www.test"),
+	        terms_agreed: Some(true),
+	        dns: Some([DnsEntry(name: "wild", provider: Cloudflare(zone_id: "made-up", token: Sealed("cf")))]),
+	    )),
+	)
+	END
+	contained() {
+	    local name=$$1; shift
+	    sudo -n systemd-run --quiet --collect --wait --pipe --same-dir --unit="$$name" \
+	        --uid="$$(id -u)" --gid="$$(id -g)" -p PrivateNetwork=yes -p RuntimeMaxSec=1200 "$$@"
+	}
+	inside() { sudo -n nsenter --net="/proc/$$(systemctl show -P MainPID "$$unit-ca.service")/ns/net" "$$@"; }
+	# RFC 8737: the ingress must present the digest the CA expects before the CA is told so.
+	validate() {
+	    while read -r kind n name digest; do
+	        echo "$$kind $$n $$name $$digest" >> log
+	        if test "$$kind" = tls-alpn-01; then
+	            inside openssl s_client -connect 127.0.0.1:18443 -servername "$$name" -alpn acme-tls/1 </dev/null 2>/dev/null \
+	                | openssl x509 -outform DER | od -An -v -tx1 | tr -d ' \n' | grep -q "2b0601050507011f0101ff04220420$$digest" \
+	                && touch "proved-$$n" || echo "unproved $$n" >> log
+	        fi
+	    done
+	}
+	echo 86400 > ca/lifetime
+	(cd ca && contained "$$unit-ca" ./acme-ca 14000 2>&1 | validate) &
+	for i in {1..100}; do test -s ca/ca.pem && grep -q ready ca/log && break; sleep .1; done
+	host() {
+	    contained "$$unit" -p "JoinsNamespaceOf=$$unit-ca.service" -p "After=$$unit-ca.service" \
+	        -p "BindReadOnlyPaths=$$root/ca/ca.pem:/etc/ssl/certs/ca-certificates.crt" \
+	        -p Delegate=yes -p DelegateSubgroup=hirsel-launcher -p KillMode=mixed \
+	        --setenv=HOME="$$HOME" --setenv=XDG_CONFIG_HOME="$$XDG_CONFIG_HOME" \
+	        -- "$$cli" host run --state state --ports 18080,18443 --settings settings.hdata >>host.log 2>&1 &
+	    parent=$$!
+	    for i in {1..300}; do
+	        if "$$cli" login state --local >login.log 2>&1; then return; fi
+	        if ! test -d "/proc/$$parent"; then break; fi
+	        sleep .1
+	    done
+	    cat login.log >&2
+	    return 1
+	}
+	fetch() { inside curl -sS --max-time 5 --cacert ca/ca.pem --connect-to "$$1:443:127.0.0.1:18443" "https://$$1/"; }
+	serial() {
+	    inside openssl s_client -connect 127.0.0.1:18443 -servername "$$1" -CAfile ca/ca.pem -verify_hostname "$$1" \
+	        -verify_return_error </dev/null 2>/dev/null | openssl x509 -noout -serial
+	}
+	served() {
+	    for i in {1..600}; do
+	        if fetch "$$1" 2>fetch.log | grep -q '<title>Hirsel Place</title>'; then return; fi
+	        sleep .1
+	    done
+	    cat fetch.log >&2
+	    return 1
+	}
+	host
+	# The first certificate lasts two minutes, so its renewal is due after about 80 seconds.
+	echo 120 > ca/lifetime
+	for i in {1..5}; do
+	    if (cd app && "$$cli" deploy app.hirsel --wait --json) >reply; then break; else rc=$$?; fi
+	    if test "$$rc" != 75 || test "$$i" = 5; then tail -c 1500 reply; exit 1; fi
+	    python3 -c 'import json,subprocess,sys; a=next(n["argv"] for n in json.load(open("reply"))["next"] if "--approve" in n["argv"]); assert a[1:3]==["op","decide"]; subprocess.run([sys.argv[1],*a[1:]],check=True)' "$$cli" >>approved
+	done
+	served www.test
+	served a.wild.test
+	first=$$(serial www.test)
+	sudo -n systemctl stop "$$unit.service"
+	wait "$$parent" || :
+	host
+	served www.test
+	served a.wild.test
+	test "$$(serial www.test)" = "$$first"
+	test "$$(grep -c '^order' ca/log)" = 2
+	echo 86400 > ca/lifetime
+	for i in {1..1200}; do
+	    if test "$$(serial www.test)" != "$$first"; then break; fi
+	    sleep .1
+	done
+	test "$$(serial www.test)" != "$$first"
+	served www.test
+	# Nothing was looked up, and no address outside loopback was tried.
+	inside cat /proc/net/snmp > traffic
+	counter() { awk -v p="$$1:" -v f="$$2" '$$1==p && !h {split($$0,k); h=1; next} $$1==p {for (i in k) if (k[i]==f) print $$i}' traffic; }
+	test "$$(counter Ip OutNoRoutes) $$(counter Udp OutDatagrams)" = '0 0'
+	if grep -rq made-up-dns-token host.log state/catalog reply; then exit 1; fi
+	cat ca/log
+	echo "Exact and wildcard HTTPS, restart and renewal passed"
+
 # Installed Linux CLI, with the catalog helpers plus fleet_pair. Use a private
 # parent for the workstation and host even when the checkout is group-writable.
 PAIR_PORT ?= 17443
