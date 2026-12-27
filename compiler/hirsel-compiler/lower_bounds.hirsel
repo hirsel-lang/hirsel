@@ -3025,11 +3025,627 @@ fn span_branch(
     ir.push(mut w.raises, 0)
 }
 
+// A word less a constant, whose failure leaves the block.
+type CheckedLess: plain {
+    whole: u64,
+    less: u64,
+    block: u64,
+    inst: u64,
+}
+
+type RoomFacts {
+    defs: List[u64],
+    // The block that defines each word, or `PR_NONE`.
+    home: List[u64],
+    // Of the start and the end of every block, as `split_idoms` numbers them.
+    dom: List[u64],
+    taken: List[CheckedLess],
+}
+
+// That `word + room` stays within `whole` each time the block taking `word` is entered.
+type RoomClaim: plain {
+    word: u64,
+    whole: u64,
+    room: u64,
+}
+
+const ROOM_STEPS: u64 = 64
+
+fn order_when(b: ir.Body, defs: List[u64], c: ir.ValueId, holds: bool) -> Option[Order] {
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = mask_inst(b, defs, c)? else {
+        return None
+    }
+    let (x, y) = (ir.value_name(l), ir.value_name(r))
+    match (op, holds) {
+        (ir.Lt, true) | (ir.Ge, false) => Some(Order(low: x, high: y, strict: true)),
+        (ir.Gt, true) | (ir.Le, false) => Some(Order(low: y, high: x, strict: true)),
+        (ir.Le, true) | (ir.Gt, false) => Some(Order(low: x, high: y, strict: false)),
+        (ir.Ge, true) | (ir.Lt, false) => Some(Order(low: y, high: x, strict: false)),
+        (ir.Eq, true) | (ir.Eq, false) | (ir.Ne, true) | (ir.Ne, false) => None,
+    }
+}
+
+// What the one test that leads into block `t` proves there.
+fn entry_order(b: ir.Body, f: PrFlow, defs: List[u64], t: u64) -> Option[Order] {
+    if !f.tested[t] || f.exc[t] || list.len(f.preds[t]) != 1 {
+        return None
+    }
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[f.preds[t][0]].term else {
+        return None
+    }
+    let yes = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == t
+    let no = int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == t
+    if yes == no {
+        return None
+    }
+    order_when(b, defs, c, yes)
+}
+
+fn step_over(strict: bool) -> u64 {
+    if strict {
+        1
+    } else {
+        0
+    }
+}
+
+// The least `whole` can be, by a test of it or a subtraction from it that has not failed.
+fn floor_at(b: ir.Body, f: PrFlow, q: RoomFacts, whole: u64, t: u64) -> u64 {
+    let mut least = option.unwrap_or(bits_made(b, q.defs, whole), 0)
+    for row in q.taken {
+        if row.whole == whole
+            && row.less > least
+            && (row.block == t || pr_dominates(q.dom, row.block * 2 + 1, t * 2)) {
+            least = row.less
+        }
+    }
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(o) = entry_order(b, f, q.defs, d) && o.high == whole {
+            if let Some(low) = bits_made(b, q.defs, o.low) {
+                least = more(least, added(low, step_over(o.strict)))
+            }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE {
+            break
+        }
+        d = q.dom[d * 2] / 2
+    }
+    least
+}
+
+// How far `o.low` stays below `whole` at the end of block `t`, where `o` holds.
+fn room_under(b: ir.Body, f: PrFlow, q: RoomFacts, o: Order, whole: u64, t: u64) -> Option[u64] {
+    let over = step_over(o.strict)
+    if o.high == whole {
+        return Some(over)
+    }
+    if let Some(high) = bits_made(b, q.defs, o.high) {
+        let least = floor_at(b, f, q, whole, t)
+        return if least >= high {
+            Some(added(least - high, over))
+        } else {
+            None
+        }
+    }
+    let less = less_than(b, f, q, o.high, whole, t)?
+    Some(added(less, over))
+}
+
+// The constant that `x` is less than `whole` by, when the subtraction cannot have wrapped.
+fn less_than(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, whole: u64, t: u64) -> Option[u64] {
+    if q.defs[x] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Sub, ty: ty, left: l, right: r, fail: lost, ..) = b.insts[q.defs[x]] else {
+        return None
+    }
+    if ir.value_name(l) != whole || ty != ir.U64 && ty != ir.I64 {
+        return None
+    }
+    let less = bits_made(b, q.defs, ir.value_name(r))?
+    if ty == ir.U64 && lost != None || floor_at(b, f, q, whole, t) >= less {
+        Some(less)
+    } else {
+        None
+    }
+}
+
+// The most `x` can be, by the masks, shifts and narrow reads that make it.
+fn most_made(b: ir.Body, defs: List[u64], x: u64, depth: u64) -> u64 {
+    if defs[x] == PR_NONE {
+        return int.U64_MAX
+    }
+    match b.insts[defs[x]] {
+        ir.Const(bits: bits, ..) => bits,
+        ir.Binary(
+            op: ir.BitAnd,
+            left: l,
+            right: r,
+            ..,
+        ) if depth
+            > 0 => fewer(
+            most_made(b, defs, ir.value_name(l), depth - 1),
+            most_made(b, defs, ir.value_name(r), depth - 1),
+        ),
+        ir.Binary(op: ir.Shr, ty: ir.U64, left: l, right: r, ..) if depth > 0 => {
+            match bits_made(b, defs, ir.value_name(r)) {
+                Some(by) if by < 64 => most_made(b, defs, ir.value_name(l), depth - 1) >> by,
+                None | Some(_) => int.U64_MAX,
+            }
+        }
+        ir.Read(address: a, ..) => {
+            let steps = b.addresses[int.widen(a.id)].steps
+            if steps.len == 0 {
+                return int.U64_MAX
+            }
+            match b.steps[ir.end(steps) - 1] {
+                ir.Byte(_) => 255,
+                ir.Lane(width: w, signed: false, ..) if w <= 4 => (1u64 << (int.widen(w) * 8)) - 1,
+                ir.Field(..)
+                    | ir.Index(..)
+                    | ir.Element(..)
+                    | ir.Lane(..)
+                    | ir.Deref => int.U64_MAX,
+            }
+        }
+        ir.Compare(..) => 1,
+        ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => int.U64_MAX,
+    }
+}
+
+// Whether `x + room` is at most `whole` at the end of block `t`, with no wrap. A block that
+// takes `x` has it when every edge in passes such a word, each turn of a loop resting on the
+// turn before. `whole` must then stand before that block, so that no turn changes it.
+fn has_room(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    x: u64,
+    whole: u64,
+    room: u64,
+    t: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> bool {
+    if left == 0 {
+        return false
+    }
+    left -= 1
+    if x == whole {
+        return room == 0
+    }
+    if let Some(end) = int.checked_add(most_made(b, q.defs, x, 4), room) {
+        if end <= floor_at(b, f, q, whole, t) {
+            return true
+        }
+    }
+    for claim in claims {
+        if claim.word == x && claim.whole == whole {
+            return claim.room >= room
+        }
+    }
+    let mut d = t
+    for _ in 0u64 .. ROOM_STEPS {
+        if order_leaves(b, f, q, entry_order(b, f, q.defs, d), x, whole, room, t) {
+            return true
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE {
+            break
+        }
+        d = q.dom[d * 2] / 2
+    }
+    if q.defs[x] == PR_NONE {
+        return passed_room(b, f, q, x, whole, room, mut claims, mut left)
+    }
+    match b.insts[q.defs[x]] {
+        ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: l, right: r, ..) => {
+            let (u, v) = (ir.value_name(l), ir.value_name(r))
+            for (base, step) in [(u, v), (v, u)] {
+                if let Some(end) = int.checked_add(most_made(b, q.defs, step, 4), room) {
+                    if has_room(b, f, q, base, whole, end, t, mut claims, mut left) {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        ir.Binary(op: ir.Sub, ..) => match less_than(b, f, q, x, whole, t) {
+            Some(less) => less >= room,
+            None => false,
+        },
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let ir.Runtime(r) = row.callee else {
+                return false
+            }
+            if row.results.len != 1 || row.args.len != 3 || !ir.spelled(b, r, machine.SELECT_WORD) {
+                return false
+            }
+            let from: u64 = int.widen(row.args.start)
+            let ir.ByValue(cond) = b.args[from] else {
+                return false
+            }
+            for (at, holds) in [(from + 1, true), (from + 2, false)] {
+                let ir.ByValue(arm) = b.args[at] else {
+                    return false
+                }
+                let y = ir.value_name(arm)
+                if !order_leaves(b, f, q, order_when(b, q.defs, cond, holds), y, whole, room, t)
+                    && !has_room(b, f, q, y, whole, room, t, mut claims, mut left) {
+                    return false
+                }
+            }
+            true
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => false,
+    }
+}
+
+fn order_leaves(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    order: Option[Order],
+    x: u64,
+    whole: u64,
+    room: u64,
+    t: u64,
+) -> bool {
+    let Some(o) = order else {
+        return false
+    }
+    if o.low != x {
+        return false
+    }
+    match room_under(b, f, q, o, whole, t) {
+        Some(least) => least >= room,
+        None => false,
+    }
+}
+
+fn passed_room(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    x: u64,
+    whole: u64,
+    room: u64,
+    mut claims: List[RoomClaim],
+    mut left: u64,
+) -> bool {
+    let (head, stands) = (q.home[x], q.home[whole])
+    if head == PR_NONE
+        || head == 0
+        || f.exc[head]
+        || stands == PR_NONE
+        || stands == head
+        || !pr_dominates(q.dom, stands * 2 + 1, head * 2) {
+        return false
+    }
+    let i = pr_param_index(b, head, value_of(x))
+    if i == PR_NONE {
+        return false
+    }
+    ir.push(mut claims, RoomClaim(word: x, whole: whole, room: room))
+    let mut all = true
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        let from = f.src[e]
+        if from == PR_NONE || int.widen::[u32, u64](edge.target.id) != head {
+            continue
+        }
+        let y = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+        let order = if let ir.Branch(condition: c, yes: yes, no: no) = b.blocks[from].term {
+            if yes == no {
+                None
+            } else {
+                order_when(b, q.defs, c, int.widen::[u32, u64](yes.id) == e)
+            }
+        } else {
+            None
+        }
+        if !order_leaves(b, f, q, order, y, whole, room, from)
+            && !has_room(b, f, q, y, whole, room, from, mut claims, mut left) {
+            all = false
+            break
+        }
+    }
+    let _ = list.pop(mut claims)
+    all
+}
+
+fn order_kept(b: ir.Body, f: PrFlow, q: RoomFacts, o: Order, t: u64) -> bool {
+    let over = step_over(o.strict)
+    let mut claims: List[RoomClaim] = []
+    let mut left = ROOM_STEPS
+    if q.defs[o.high] != PR_NONE {
+        if let ir.Binary(
+            op: ir.Sub,
+            ty: ir.U64 | ir.I64,
+            left: l,
+            right: r,
+            ..,
+        ) = b.insts[q.defs[o.high]] {
+            // Room for what is taken also shows that the subtraction is exact.
+            if let Some(less) = bits_made(b, q.defs, ir.value_name(r)) {
+                if let Some(room) = int.checked_add(less, over) {
+                    let whole = ir.value_name(l)
+                    if has_room(b, f, q, o.low, whole, room, t, mut claims, mut left) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    has_room(b, f, q, o.low, o.high, over, t, mut claims, mut left)
+}
+
+fn stops_range(b: ir.Body, e: ir.EdgeId) -> bool {
+    match b.blocks[int.widen(b.edges[int.widen(e.id)].target.id)].term {
+        ir.Raise(cause: ir.Bounds, ..) | ir.Unreachable => true,
+        ir.Raise(..)
+            | ir.Jump(_)
+            | ir.Branch(..)
+            | ir.Switch(..)
+            | ir.Return(_)
+            | ir.Propagate => false,
+    }
+}
+
+// Whether block `t` ends in a range test, and the way it goes on.
+fn range_way(b: ir.Body, t: u64) -> Option[bool] {
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+        return None
+    }
+    let (yes, no) = (stops_range(b, y), stops_range(b, n))
+    if yes == no {
+        None
+    } else {
+        Some(no)
+    }
+}
+
+fn room_facts(b: ir.Body, f: PrFlow, take defs: List[u64]) -> RoomFacts {
+    let mut home: List[u64] = []
+    ir.fill(mut home, list.len(defs), PR_NONE)
+    let mut taken: List[CheckedLess] = []
+    for t in f.order {
+        let block = b.blocks[t]
+        for j in int.widen(block.params.start) .. ir.end(block.params) {
+            home[ir.value_name(b.pool[j])] = t
+        }
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Binary(
+                op: ir.Sub,
+                ty: ir.U64,
+                left: l,
+                right: r,
+                fail: Some(_),
+                ..,
+            ) = b.insts[k] {
+                if let Some(less) = bits_made(b, defs, ir.value_name(r)) {
+                    ir.push(
+                        mut taken,
+                        CheckedLess(whole: ir.value_name(l), less: less, block: t, inst: k),
+                    )
+                }
+            }
+        }
+    }
+    let mut at: List[u64] = []
+    ir.fill(mut at, list.len(b.insts), PR_NONE)
+    for t in f.order {
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            at[k] = t
+        }
+    }
+    for v in 0u64 .. list.len(defs) {
+        if defs[v] != PR_NONE {
+            home[v] = at[defs[v]]
+        }
+    }
+    let dom = split_idoms(f, list.len(b.blocks))
+    RoomFacts(defs: take defs, home: take home, dom: take dom, taken: take taken)
+}
+
+fn loops_around(loops: List[Turning], t: u64) -> u64 {
+    let mut n = 0u64
+    for q in view loops {
+        if q.inside[t] {
+            n += 1
+        }
+    }
+    n
+}
+
+// Where the subtraction `row` is first known to succeed, in the fewest loops: the block and
+// the instruction it may precede.
+fn less_place(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    loops: List[Turning],
+    row: CheckedLess,
+) -> Option[(u64, u64)] {
+    let mut best: Option[(u64, u64)] = None
+    let mut depth = PR_NONE
+    let mut d = row.block
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(o) = entry_order(b, f, q.defs, d) && o.high == row.whole {
+            if let Some(low) = bits_made(b, q.defs, o.low) {
+                let around = loops_around(loops, d)
+                if added(low, step_over(o.strict)) >= row.less && around < depth {
+                    best = Some((d, int.widen(b.blocks[d].insts.start)))
+                    depth = around
+                }
+            }
+        }
+        if d == 0 || q.dom[d * 2] == PR_NONE {
+            break
+        }
+        d = q.dom[d * 2] / 2
+    }
+    for other in q.taken {
+        let first = other.block == row.block && other.inst < row.inst
+            || other.block != row.block && pr_dominates(q.dom, other.block * 2 + 1, row.block * 2)
+        if other.whole == row.whole && other.less >= row.less && first {
+            let around = loops_around(loops, other.block)
+            if around < depth {
+                best = Some((other.block, other.inst + 1))
+                depth = around
+            }
+        }
+    }
+    best
+}
+
+// Drops range tests that hold because a word stays a constant below the length, and the
+// failure of a subtraction that an earlier test or subtraction shows to succeed. Such a
+// subtraction also leaves the loops its answer does not change in.
+fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if list.len(b.origins) != list.len(b.insts) {
+        return None
+    }
+    let mut asks = false
+    for t in 0u64 .. list.len(b.blocks) {
+        asks = asks || range_way(b, t) != None
+    }
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Sub, ty: ir.U64, fail: Some(_), ..) = inst {
+            asks = true
+        }
+    }
+    if !asks || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let Some(take defs) = bound_defs(b, f) else {
+        return None
+    }
+    let q = room_facts(b, f, take defs)
+    let mut ways: List[(u64, bool)] = []
+    for t in f.order {
+        let Some(way) = range_way(b, t) else {
+            continue
+        }
+        let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+            continue
+        }
+        if let Some(o) = order_when(b, q.defs, c, way) && order_kept(b, f, q, o, t) {
+            ir.push(mut ways, (t, way))
+        }
+    }
+    let loops = loop_groups(b, f, false, None)
+    let mut places: List[(CheckedLess, u64, u64)] = []
+    for row in q.taken {
+        if let Some((block, inst)) = less_place(b, f, q, loops, row) {
+            ir.push(mut places, (row, block, inst))
+        }
+    }
+    if list.is_empty(ways) && list.is_empty(places) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for (t, way) in ways {
+        rw_apply(mut w, Decide(block: t, taken: way))
+    }
+    let mut moved: List[(u64, u64, u64)] = []
+    for (row, block, inst) in places {
+        rw_apply(mut w, Unchecked(inst: row.inst))
+        if b.task_base == 0 && loops_around(loops, block) < loops_around(loops, row.block) {
+            ir.push(mut moved, (row.inst, block, inst))
+        }
+    }
+    if !list.is_empty(moved) {
+        move_differences(mut w, q.defs, moved)
+    }
+    Some(take w)
+}
+
+// Each `(inst, block, before)` moves a word less a constant to stand before `before`.
+fn move_differences(mut w: ir.Body, defs: List[u64], moved: List[(u64, u64, u64)]) {
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(w.insts), false)
+    for (inst, _, _) in moved {
+        gone[inst] = true
+    }
+    let mut insts: List[ir.Inst] = []
+    let mut origins: List[ir.Origin] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        let range = w.blocks[t].insts
+        let end = ir.end(range)
+        for k in int.widen(range.start) .. end + 1 {
+            for (from, block, before) in moved {
+                if block != t || before != k {
+                    continue
+                }
+                let ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: l,
+                    right: x,
+                    fail: lost,
+                ) = w.insts[from] else {
+                    continue
+                }
+                let Some(bits) = bits_made(w, defs, ir.value_name(x)) else {
+                    continue
+                }
+                let less = fresh_value(mut w)
+                ir.push(mut insts, ir.Const(result: less, bits: bits))
+                ir.push(
+                    mut insts,
+                    ir.Binary(op: op, ty: ty, result: r, left: l, right: less, fail: lost),
+                )
+                ir.push(mut origins, w.origins[from])
+                ir.push(mut origins, w.origins[from])
+            }
+            if k < end && !gone[k] {
+                ir.push(mut insts, w.insts[k])
+                ir.push(mut origins, w.origins[k])
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+}
+
 fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let settled = settled_room(b, mut known)
     let mut notes = replace(mut known.notes, None)
-    let out = grouped_bounds_noted(b, mut known, mut notes)
+    let out = match view settled {
+        Some(w) => grouped_bounds_noted(w, mut known, mut notes),
+        None => grouped_bounds_noted(b, mut known, mut notes),
+    }
     known.notes = take notes
-    take out
+    if out == None {
+        settled
+    } else {
+        take out
+    }
 }
 
 fn grouped_bounds_noted(b: ir.Body, mut known: Known, mut notes: Option[Asker]) -> Option[ir.Body] {
