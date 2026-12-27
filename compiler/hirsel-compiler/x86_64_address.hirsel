@@ -1094,6 +1094,26 @@ fn guarded_sum(x: machine.Sum, d: u8, y: machine.Sum) -> Option[machine.Sum] {
     Some(sum)
 }
 
+fn only_predecessor(p: machine.Plan, scratch: BackendScratch, t: u64) -> Option[u64] {
+    if t == 0 || t >= list.len(scratch.links) {
+        return None
+    }
+    let edge = scratch.links[t].first
+    if edge >= list.len(scratch.edges)
+        || scratch.edges[edge].pred == t
+        || scratch.edges[edge].next != int.U64_MAX {
+        return None
+    }
+    let mut prev = t - 1
+    while prev > 0 && list.is_empty(p.blocks[prev].ops) {
+        prev -= 1
+    }
+    if !departs(p.blocks[prev].ops) {
+        return None
+    }
+    Some(scratch.edges[edge].pred)
+}
+
 fn guarded_use(
     p: machine.Plan,
     ins: List[u64],
@@ -1103,20 +1123,7 @@ fn guarded_use(
     d: u8,
     x: machine.Sum,
 ) -> Option[(u64, u64, machine.Op)] {
-    if t == 0 || t == i || t >= list.len(scratch.links) {
-        return None
-    }
-    let edge = scratch.links[t].first
-    if edge >= list.len(scratch.edges)
-        || scratch.edges[edge].pred != i
-        || scratch.edges[edge].next != int.U64_MAX {
-        return None
-    }
-    let mut prev = t - 1
-    while prev > 0 && list.is_empty(p.blocks[prev].ops) {
-        prev -= 1
-    }
-    if !departs(p.blocks[prev].ops) {
+    if only_predecessor(p, scratch, t)? != i {
         return None
     }
     let arm = view p.blocks[t].ops
@@ -1214,6 +1221,112 @@ fn fold_guarded(
     Some(())
 }
 
+// A variable shift ties its count to CL. Once that count dies, the masked
+// index can stay in the shifted register instead of moving back to RCX.
+fn shifted_index(
+    ops: List[machine.Op],
+    j: u64,
+    live: u64,
+) -> Option[(u64, u64, machine.Op, machine.Op)] {
+    let machine.LoadAt(dst: dst, at: x, width: w, signed: sign) = ops[j] else {
+        return None
+    }
+    let mask = preceding_op(ops, j)?
+    let machine.ArithImm(op: machine.And, dst: d, imm: n) = ops[mask] else {
+        return None
+    }
+    let move_at = preceding_op(ops, mask)?
+    let (to, s) = word_move(ops, move_at)?
+    if to != d
+        || d != x.index
+        || s == d
+        || s == machine.RSP
+        || x.base == s
+        || x.base == d
+        || live & ~reg_bit(dst) & (reg_bit(d) | reg_bit(s)) != 0 {
+        return None
+    }
+    let shift = preceding_op(ops, move_at)?
+    let machine.Shift(dst: r, ..) = ops[shift] else {
+        return None
+    }
+    if r != s {
+        return None
+    }
+    let mut at = x
+    at.index = s
+    Some((
+        move_at,
+        mask,
+        machine.ArithImm(op: machine.And, dst: s, imm: n),
+        machine.LoadAt(dst: dst, at: at, width: w, signed: sign),
+    ))
+}
+
+// The checked index and its access may be in consecutive blocks. Follow
+// only an unconditional transfer with no other way into the access.
+fn packed_offset(
+    p: machine.Plan,
+    scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    live: u64,
+) -> Option[(u64, u64, machine.Op)] {
+    let arm = view p.blocks[i].ops
+    let mut previous = preceding_op(arm, j)
+    if let Some(at) = previous {
+        // A lane copy can carry an identity pack until encoding.
+        if let machine.Pack(
+            op: machine.PackOr | machine.PackAnd,
+            dst: d,
+            left: l,
+            right: r,
+            ..,
+        ) = arm[at] && d >= machine.XMM0 && d == l && d == r {
+            previous = preceding_op(arm, at)
+        }
+    }
+    let (from, k) = if let Some(at) = previous {
+        (i, at)
+    } else {
+        let pred = only_predecessor(p, scratch, i)?
+        let ops = view p.blocks[pred].ops
+        let end = preceding_op(ops, list.len(ops))?
+        let machine.Jump(to: t) = ops[end] else {
+            return None
+        }
+        if t != i || scratch.links[pred].tail {
+            return None
+        }
+        (pred, preceding_op(ops, end)?)
+    }
+    let ops = view p.blocks[from].ops
+    let (d, x) = if let machine.Address(dst: r, at: a) = ops[k] {
+        (r, a)
+    } else if let machine.ArithImm(op: machine.Add, dst: r, imm: n) = ops[k] {
+        if !flags_dead(ops, k) || from != i && !flags_dead(arm, j) {
+            return None
+        }
+        (r, shifted(only(r), int.widen(n))?)
+    } else {
+        return None
+    }
+    if live & reg_bit(d) != 0 || x.base == machine.NO_REG || x.index != machine.NO_REG {
+        return None
+    }
+    if let machine.LoadAt(dst: r, at: y, width: 16, signed: sign) = arm[j] {
+        return Some((
+            from,
+            k,
+            machine.LoadAt(dst: r, at: guarded_sum(x, d, y)?, width: 16, signed: sign),
+        ))
+    }
+    let machine.StoreAt(src: r, at: y, width: 16) = arm[j] else {
+        return None
+    }
+    Some((from, k, machine.StoreAt(src: r, at: guarded_sum(x, d, y)?, width: 16)))
+}
+
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
 fn fold_updates(
@@ -1225,10 +1338,39 @@ fn fold_updates(
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
-        if kinds[i] & ADDRESS_FORM == 0 {
+        if kinds[i] & (ADDRESS_FORM | PACK_OP | NARROW_STORE) == 0 {
             continue
         }
         for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.LoadAt(..) | machine.StoreAt(width: 16, ..) = p.blocks[i].ops[j] {
+                if list.is_empty(ins) {
+                    solve_live(p, mut ins, mut scratch, true)
+                }
+                let live = live_at(p, ins, mut scratch.tail, i, j + 1)
+                let ops = view p.blocks[i].ops
+                if let machine.LoadAt(width: 16, ..) | machine.StoreAt(..) = ops[j] {
+                    let Some((from, k, access)) = packed_offset(p, scratch, i, j, live) else {
+                        continue
+                    }
+                    p.blocks[from].ops[k] = machine.Term
+                    p.blocks[i].ops[j] = access
+                    if from != i {
+                        scratch.links[from].dirty = true
+                        ir.clear(mut ins)
+                        scratch.tail.block = int.U64_MAX
+                    }
+                } else {
+                    let Some((move_at, mask, and_op, access)) = shifted_index(ops, j, live) else {
+                        continue
+                    }
+                    p.blocks[i].ops[move_at] = machine.Term
+                    p.blocks[i].ops[mask] = and_op
+                    p.blocks[i].ops[j] = access
+                }
+                scratch.links[i].dirty = true
+                changed = true
+                continue
+            }
             let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
                 continue
             }

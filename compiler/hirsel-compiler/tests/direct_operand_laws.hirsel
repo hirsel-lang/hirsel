@@ -1630,6 +1630,157 @@ fn a_result_compares_with_zero_as_its_own_word() {
 
 // A 64-bit shift reads six bits of its count, so only there may a count lose its `& 63`.
 @test
+fn x86_private_spill_stores_survive_only_where_a_reader_can_observe_them() {
+    let slot = machine.Slot(24)
+    for mode in ["private", "buffer", "reload", "edge"] {
+        let mut p = frame_plan(64, 8)
+        let mut ops: List[machine.Op] = [machine.Move(dst: slot, src: machine.Reg(machine.RDI))]
+        if mode == "buffer" {
+            list.push(mut ops, machine.Lea(dst: machine.RDI, slot: 24))
+        }
+        list.push(mut ops, machine.Call(member.Function(1), machine.passes(1)))
+        if mode == "edge" {
+            list.push(mut ops, machine.Test(machine.RAX))
+            list.push(mut ops, machine.Branch(cond: machine.Equal, to: 2))
+            list.push(
+                mut p.blocks,
+                machine.MBlock(
+                    kind: machine.Exit,
+                    ops: [machine.Move(dst: machine.Reg(machine.RAX), src: slot), machine.Ret],
+                ),
+            )
+        }
+        if mode == "reload" {
+            list.push(mut ops, machine.ArithSlot(op: machine.Add, dst: machine.RAX, slot: 24))
+        }
+        list.push(mut ops, machine.Move(dst: slot, src: machine.Reg(machine.RAX)))
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: slot))
+        list.push(mut ops, machine.Ret)
+        p.blocks[1].ops = take ops
+        let before = encoded(p, 0, 0)
+        x86_64.drop_spill_stores(mut p)
+        let after = encoded(p, 0, 0)
+        let store = b"\x48\x89\x7d\xe0"
+        assert(list.len(find_bytes(code_of(before), store)) == 1)
+        assert(list.is_empty(find_bytes(code_of(after), store)) == (mode == "private"))
+        for x in [0u64, 1u64, 1u64 << 63, int.U64_MAX] {
+            let first = byte_run_call(before, 0x40_0000, [x], mode == "buffer")
+            let second = byte_run_call(after, 0x40_0000, [x], mode == "buffer")
+            assert(first == second)
+        }
+    }
+}
+
+@test
+fn x86_wrapping_count_chains_observe_only_the_required_bits() {
+    for mode in ["sub", "add", "chain", "narrow", "flags", "whole"] {
+        let first = if mode == "narrow" {
+            31i32
+        } else {
+            63i32
+        }
+        let op = if mode == "add" {
+            machine.Add
+        } else {
+            machine.Sub
+        }
+        let mut ops: List[
+            machine.Op,
+        ] = [
+            br_move(machine.RAX, machine.RDI),
+            br_move(machine.RCX, machine.RSI),
+            machine.ArithImm(op: machine.And, dst: machine.RCX, imm: first),
+            machine.Shift(op: machine.ShiftRight, dst: machine.RAX),
+            machine.ArithImm(op: op, dst: machine.RCX, imm: 7),
+        ]
+        if mode == "flags" {
+            list.push(
+                mut ops,
+                machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RSI),
+            )
+        }
+        if mode != "whole" {
+            list.push(mut ops, machine.ArithImm(op: machine.And, dst: machine.RCX, imm: 63))
+        }
+        if mode == "chain" {
+            list.push(mut ops, machine.Shift(op: machine.ShiftRight, dst: machine.RAX))
+            list.push(mut ops, machine.Arith(op: machine.Sub, dst: machine.RCX, src: machine.RSI))
+            list.push(mut ops, machine.ArithImm(op: machine.And, dst: machine.RCX, imm: 63))
+        }
+        list.push(mut ops, machine.Shift(op: machine.ShiftLeft, dst: machine.RAX))
+        list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RCX))
+        let mut p = word_sequence(take ops)
+        let before = code_of(encoded(p, 0, 0))
+        x86_64.tighten(mut p)
+        let after = code_of(encoded(p, 0, 0))
+        let masks = list.len(find_bytes(after, b"\x48\x83\xe1\x3f"))
+        assert(
+            masks
+                == if mode == "flags" {
+                    2u64
+                } else {
+                    1u64
+                },
+        )
+        assert(!list.is_empty(find_bytes(after, b"\x48\x83\xe1\x1f")) == (mode == "narrow"))
+        for n in [0u64, 1u64, 7u64, 32u64, 63u64, 64u64, 65u64, 128u64, int.U64_MAX] {
+            let x = 0x8100_1234_9876_50EFu64
+            assert(word_result(before, x, n) == word_result(after, x, n))
+        }
+    }
+}
+
+@test
+fn x86_masked_table_indexes_reuse_only_a_dead_shift_result() {
+    for live in [machine.NO_REG, machine.RAX, machine.RCX] {
+        let mut ops: List[
+            machine.Op,
+        ] = [
+            br_move(machine.RAX, machine.RDI),
+            br_move(machine.RCX, machine.RSI),
+            machine.Shift(op: machine.ShiftRight, dst: machine.RAX),
+            br_move(machine.RCX, machine.RAX),
+            machine.ArithImm(op: machine.And, dst: machine.RCX, imm: 1023),
+            machine.LoadAt(
+                dst: machine.RSI,
+                at: machine.Sum(base: machine.RDX, index: machine.RCX, shift: 2, offset: 0),
+                width: 4,
+                signed: false,
+            ),
+        ]
+        if live != machine.NO_REG {
+            list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RSI, src: live))
+        }
+        list.push(mut ops, br_move(machine.RAX, machine.RSI))
+        let mut p = word_sequence(take ops)
+        let before = encoded(p, 0, 0)
+        x86_64.tighten(mut p)
+        let after = encoded(p, 0, 0)
+        assert(
+            list.is_empty(find_bytes(code_of(after), b"\x48\x89\xc1")) == (live == machine.NO_REG),
+        )
+        for n in [0u64, 1u64, 63u64, 64u64, 71u64] {
+            let x = 0x8800_7711_5544_03FFu64
+            let shifted = x >> (n & 63)
+            for member_code in [clone(before), clone(after)] {
+                let mut image = clone(member_code)
+                let base = 0x40_0000u64
+                let arg = base + list.len(image.bytes) - 4 * (shifted & 1023)
+                ir.put_word_le(mut image.bytes, 73u32)
+                let extra = if live == machine.RAX {
+                    shifted
+                } else if live == machine.RCX {
+                    shifted & 1023
+                } else {
+                    0u64
+                }
+                assert(byte_run(image, base, [x, n, arg]) == (int.wrapping_add(73, extra), 0, 0))
+            }
+        }
+    }
+}
+
+@test
 fn a_masked_shift_count_is_masked_wherever_it_is_read() {
     let ends = (1u64 << 63) + 1
     for (

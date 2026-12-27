@@ -158,6 +158,99 @@ pkg fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScra
     }
 }
 
+// One bit per aligned word in the near part of the frame. More distant
+// slots are left alone, keeping the scan independent of the frame size.
+fn spill_bit(s: u64) -> u64 {
+    if s >= 512 || s % 8 != 0 {
+        return 0
+    }
+    1u64 << (s / 8)
+}
+
+// Native calls pass their arguments in registers. Imports can also use
+// stack words. A frame address can escape before the first store, and the
+// plan does not record how many words a pointer covers.
+fn private_spills(p: machine.Plan) -> u64 {
+    let stack = reg_bit(machine.RBP) | reg_bit(machine.RSP)
+    let mut written = 0u64
+    let mut repeated = 0u64
+    for block in view p.blocks {
+        for j in 0u64 .. list.len(block.ops) {
+            let o = block.ops[j]
+            if let machine.Lea(..)
+                | machine.FrameAddress(..)
+                | machine.Invoke
+                | machine.Call(member.Slot(_) | member.Pool(_), _) = o {
+                return 0
+            }
+            if let machine.Call(_, passed) = o {
+                if passed & stack != 0 {
+                    return 0
+                }
+                continue
+            }
+            if reg_effect(p, block.ops, j).0 & stack != 0 {
+                return 0
+            }
+            if let machine.Move(
+                dst: machine.Slot(s),
+                ..,
+            ) = o && s >= frame.HOMES && s < p.frame && s != p.status {
+                let bit = spill_bit(s)
+                repeated = repeated | (written & bit)
+                written = written | bit
+            }
+        }
+    }
+    repeated
+}
+
+// Scan backwards after layout and spill promotion. A word is dead only
+// when every path overwrites it before a read or closes the private frame.
+// Back edges start with no proof, so one reverse walk is conservative.
+pkg fn drop_spill_stores(mut p: machine.Plan) {
+    if p.frame <= frame.HOMES {
+        return
+    }
+    let private = private_spills(p)
+    if private == 0 {
+        return
+    }
+    let mut before: List[u64] = []
+    ir.fill(mut before, list.len(p.blocks), 0)
+    let mut dead = 0u64
+    let mut i = list.len(p.blocks)
+    while i != 0 {
+        i -= 1
+        let mut j = list.len(p.blocks[i].ops)
+        while j != 0 {
+            j -= 1
+            let o = p.blocks[i].ops[j]
+            if let machine.Ret | machine.Trap = o {
+                dead = private
+            } else if let machine.Jump(to: t) = o {
+                dead = before[t]
+            } else if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
+                dead = dead & before[t]
+                if let machine.TaskGuard(site: machine.Slot(s), ..) = o {
+                    dead = dead & ~spill_bit(s)
+                }
+            } else if let machine.Move(dst: machine.Slot(s), src: machine.Reg(_)) = o {
+                let bit = spill_bit(s) & private
+                if dead & bit != 0 {
+                    p.blocks[i].ops[j] = machine.Term
+                }
+                dead = dead | bit
+            } else if let machine.MovePack(src: machine.Slot(s), ..) = o {
+                dead = dead & ~(spill_bit(s) | spill_bit(s - 8))
+            } else if let Some((s, _)) = read_home(o) {
+                dead = dead & ~spill_bit(s)
+            }
+        }
+        before[i] = dead
+    }
+}
+
 // Every read of this spill must follow a store in the same straight-line block.
 // The frame may be reused on either side, but no exit can observe a missing store.
 fn local_spills(
