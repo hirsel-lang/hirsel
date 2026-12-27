@@ -286,7 +286,9 @@ static uint8_t abort_wait(Word ctx, Word *result, Word *input) {
 
 static uint8_t cancel_sleep(Word ctx, Word *result, Word *input) {
     (void)result;
-    return hirsel_core_host_sleep_until(ctx, *input, UINT64_MAX, 19).status;
+    assert(hirsel_core_host_sleep_until(ctx, *input, UINT64_MAX, 19).status == 1);
+    hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+    return hirsel_core_host_clock(ctx, 11, *input, 0, 0, 19).status;
 }
 
 static uint8_t tick(Word ctx, Word *result, Word *input) {
@@ -361,6 +363,7 @@ static uint8_t supplied(Word ctx, Word config, Word out) {
     (void)out;
     assert(!hirsel_core_entry_grant(config, 2, 0));
     check_epoch(ctx, 3, 0);
+    assert(hirsel_core_host_clock(ctx, 11, 3, 0, 0, 0).error == 1);
     assert(hirsel_core_host_io(ctx, 248, 3, 0, 0, 0).error == 1);
     Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
     assert(clock.value && clock.written && !clock.status && !clock.error);
