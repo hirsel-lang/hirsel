@@ -7,7 +7,7 @@ type SizeAlign: key {
     niche: Option[Niche],
 }
 
-fn row_repr(raw: Bytes, row: ShapeRow) -> Result[u8, AdmissionError] {
+fn row_repr(raw: Bytes, row: TypeRow) -> Result[u8, AdmissionError] {
     let mut at = row.wire.start
     let n = count(raw, mut at)?
     Ok(raw[at+n])
@@ -47,7 +47,7 @@ fn field_layout(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], field: 
         align = word_bytes(lane_scalar(raw[at]))
     } else if kind == 1 {
         let id: u64 = int.widen(index(raw, mut at)?)
-        let repr = row_repr(raw, m.tables.shapes[id])?
+        let repr = row_repr(raw, m.tables.types[id])?
         if borrowed && repr == 3 {
             size = 32
             logical = Some(16u64)
@@ -142,11 +142,11 @@ fn closed_name(name: String) -> bool {
     true
 }
 
-fn pack_layouts(shapes: List[ShapeRow]) -> PoolLayouts {
+fn pack_layouts(shapes: List[TypeRow]) -> PoolLayouts {
     let mut known = pool_layouts(list.len(shapes))
     let mut names: Map[String, u64] = map.new()
     for i in 0u64 .. list.len(shapes) {
-        let name = view shapes[i].name
+        let name = view shapes[i].fixed.name
         if !closed_name(name) { continue }
         if let Some(first) = map.get(names, name) {
             known.twin[first] = 1
@@ -214,7 +214,7 @@ fn known_recipes(m: Module, shapes: List[u32], known: PoolLayouts, mut layouts: 
         let at: u64 = int.widen(shapes[i])
         if at >= list.len(known.rows) { return false }
         let Some(prior) = known.rows[at] else { return false }
-        if prior.hook != option.is_some(m.tables.shapes[i].hooks.drop) { return false }
+        if prior.hook != option.is_some(m.tables.types[i].hooks.drop) { return false }
         storage = int.saturating_add(storage, int.saturating_add(prior.storage, 328))
     }
     if storage > d.limits.decoded_bytes - d.decoded { return false }
@@ -245,7 +245,7 @@ fn pooled_recipes_inner(
     keep: bool,
     mut d: Debit,
 ) -> Result[PooledRecipes, AdmissionError] {
-    let n = list.len(m.tables.shapes)
+    let n = list.len(m.tables.types)
     let zero = pooled_zero_rows(raw, m, shapes, known, mut d)?
     charge(mut d, n*41)?
     let mut layouts: List[Option[SizeAlign]] = list.with_capacity(n)
@@ -271,15 +271,15 @@ fn pooled_recipes_inner(
         list.push(mut stack, (i, 0u64))
         seen[i] = 1
         while let Some((id, next)) = list.pop(mut stack) {
-            let row = view m.tables.shapes[id]
+            let row = view m.tables.types[id]
             let mut deferred = false
-            for j in next .. list.len(row.field_ranges) {
-                let mut at = row.field_ranges[j].start
+            for j in next .. list.len(fields_of(m.tables, row)) {
+                let mut at = fields_of(m.tables, row)[j].start
                 while raw[at] == 7 || raw[at] == 11 || raw[at] == 15 { at += 1 }
                 if raw[at] != 1 { continue }
                 at += 1
                 let child: u64 = int.widen(index(raw, mut at)?)
-                if seen[child] == 1 { return Error(InvalidCoreIr("layout: Cycle { ty: \"\(row.name)\" }")) }
+                if seen[child] == 1 { return Error(InvalidCoreIr("layout: Cycle { ty: \"\(row.fixed.name)\" }")) }
                 if seen[child] != 0 {
                     apart[id] = apart[id] | apart[child]
                     continue
@@ -310,7 +310,7 @@ fn pooled_recipes_inner(
                     apart[id] = 1
                 }
                 let held = d.decoded
-                let drops = recipe_storage(raw, row, seen, zero, mut d)?
+                let drops = recipe_storage(raw, m.tables, row, seen, zero, mut d)?
                 let storage = d.decoded - held
                 seen[id] = if drops { 3u8 } else { 2u8 }
                 let layout = fixed_row(raw, m, layouts, row, seen, zero)?
@@ -355,7 +355,7 @@ fn layout_value(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], inst: I
     }
     let id: u64 = int.widen(r[1].id)
     if query == 1 {
-        let repr = row_repr(raw, m.tables.shapes[id])?
+        let repr = row_repr(raw, m.tables.types[id])?
         if repr == 1 || repr == 2 { return Ok(Some(8u64)) }
     }
     let Some(layout) = layouts[id] else { return Ok(None) }
@@ -368,16 +368,16 @@ fn layout_value(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], inst: I
 // The normal decoder's field charges cover storage for the input.
 // Computed recipes also retain one offset per field and the cleanup
 // paths of owning fields. Inline rows have already been visited here.
-fn recipe_storage(raw: Bytes, row: ShapeRow, seen: Bytes, zero: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
+fn recipe_storage(raw: Bytes, t: Tables, row: TypeRow, seen: Bytes, zero: Bytes, mut d: Debit) -> Result[bool, AdmissionError] {
     let repr = row_repr(raw, row)?
-    let cases = list.len(row.cases)
-    let fields = list.len(row.field_ranges)
+    let cases = list.len(row.fixed.cases)
+    let fields = list.len(fields_of(t, row))
     if repr == 3 {
         charge(mut d, 3*(24*cases + 32*fields))?
         return Ok(false)
     }
     let mut drops = 0u64
-    for field in row.field_ranges {
+    for field in fields_of(t, row) {
         let needed = field_drops(raw, field, seen, zero)?
         if needed { drops += 1 }
     }
@@ -411,7 +411,7 @@ fn zero_field(raw: Bytes, field: Span, zero: Bytes) -> Result[bool, AdmissionErr
 // Rust `ZeroSizes`: an inline record is zero sized when it is neither a
 // resource nor compact and each of its fields is. A cycle proves nothing.
 fn zero_rows(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, AdmissionError] {
-    let n = list.len(m.tables.shapes)
+    let n = list.len(m.tables.types)
     charge(mut d, n*17)?
     let mut zero = filled(n, 0)
     let mut stack: List[(u64, u64)] = list.with_capacity(n)
@@ -420,13 +420,13 @@ fn zero_rows(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, AdmissionErro
         list.push(mut stack, (i, 0u64))
         zero[i] = 1
         while let Some((id, next)) = list.pop(mut stack) {
-            let row = view m.tables.shapes[id]
+            let row = view m.tables.types[id]
             let repr = row_repr(raw, row)?
             let mut state = if row.is_variant || repr == 1 || repr == 3 { 2u8 } else { 3u8 }
             let mut deferred = false
-            for j in next .. list.len(row.field_ranges) {
+            for j in next .. list.len(fields_of(m.tables, row)) {
                 if state == 2 { break }
-                let Some(base) = array_base(raw, row.field_ranges[j]) else { continue }
+                let Some(base) = array_base(raw, fields_of(m.tables, row)[j]) else { continue }
                 if raw[base.start] != 1 { state = 2; break }
                 let mut at = base.start+1
                 let child: u64 = int.widen(index(raw, mut at)?)
@@ -495,16 +495,16 @@ pub fn layout_constants(
 
 // Rust `measure::has_buffer` over the inline rows a type holds.
 fn row_buffer(raw: Bytes, m: Module, ty: u64, mut d: Debit) -> Result[bool, AdmissionError] {
-    let n = list.len(m.tables.shapes)
+    let n = list.len(m.tables.types)
     charge(mut d, n*9)?
     let mut seen = filled(n, 0)
     let mut stack: List[u64] = list.with_capacity(n)
     list.push(mut stack, ty)
     seen[ty] = 1
     while let Some(id) = list.pop(mut stack) {
-        let row = view m.tables.shapes[id]
+        let row = view m.tables.types[id]
         if row_repr(raw, row)? == 3 { continue }
-        for field in row.field_ranges {
+        for field in fields_of(m.tables, row) {
             let Some(base) = array_base(raw, field) else { continue }
             let t = raw[base.start]
             if t == 30 || t == 32 { return Ok(true) }
@@ -524,9 +524,9 @@ fn row_buffer(raw: Bytes, m: Module, ty: u64, mut d: Debit) -> Result[bool, Admi
 /// are plain: without a drop, a resource representation or a buffer.
 pub fn type_layout(raw: Bytes, m: Module, ty: u32, mut d: Debit) -> Result[(u64, u64, bool), AdmissionError] {
     let id: u64 = int.widen(ty)
-    if id >= list.len(m.tables.shapes) { return Error(Malformed("type outside normal form table")) }
+    if id >= list.len(m.tables.types) { return Error(Malformed("type outside normal form table")) }
     let (take layouts, take seen) = fixed_recipes(raw, m, mut d)?
-    let repr = row_repr(raw, m.tables.shapes[id])?
+    let repr = row_repr(raw, m.tables.types[id])?
     let (size, align) = if repr == 1 { (8u64, 8u64) } else {
         let Some(l) = layouts[id] else { return Error(Malformed("type has no fixed layout")) }
         (l.size, l.align)

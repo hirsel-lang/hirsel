@@ -1,8 +1,15 @@
 pub type Tables {
+    types: List[TypeRow],
+    // The same rows whole, for a reader outside this package. Only a body that
+    // `decode_body` or `reread_body` returns has them.
     shapes: List[ShapeRow],
     signatures: List[SignatureRow],
     pointees: List[PointeeRow],
     instances: List[InstanceRow],
+    // What the shape rows name and where their fields stand, one row after the
+    // other.
+    links: List[Reference],
+    fields: List[Span],
     // What the shape, signature and pointee rows keep, one after the other.
     encodings: List[Encoding],
     layout_costs: List[u64],
@@ -174,6 +181,126 @@ pub type ShapeRow {
     cost: u64,
 }
 
+// Where a shape row stands, and its span of the table's links.
+pub type TypeWire {
+    start: u64,
+    end: u64,
+    refs: Span,
+}
+
+// What a shape row says that its place in a body does not change.
+pub type TypeFixed: shareable + send {
+    name: String,
+    cases: List[Span],
+}
+
+// A shape row of a decoded table. Its links and fields stand in the table's
+// lists, and a row read from a pack shares its fixed part with the pool, so a
+// body's row allocates nothing.
+pub type TypeRow {
+    wire: TypeWire,
+    encoding: Span,
+    layout_costs: Span,
+    fixed: Arc[TypeFixed],
+    is_variant: bool,
+    field_ranges: Span,
+    held_at: u64,
+    hook_at: u64,
+    hooks: ShapeHooks,
+    grant_at: u64,
+    presentation: Option[u64],
+    // What decoding the row charged.
+    cost: u64,
+}
+
+pub type ShapeTable {
+    rows: List[TypeRow],
+    links: List[Reference],
+    fields: List[Span],
+}
+
+fn shape_table(n: u64) -> ShapeTable {
+    ShapeTable(rows: list.with_capacity(n), links: list.new(), fields: list.new())
+}
+
+fn fields_of(t: Tables, row: TypeRow) -> View[List[Span]] in t noalloc {
+    list.slice(t.fields, row.field_ranges.start, row.field_ranges.end)
+}
+
+fn links_of(t: Tables, row: TypeRow) -> View[List[Reference]] in t noalloc {
+    list.slice(t.links, row.wire.refs.start, row.wire.refs.end)
+}
+
+fn keep_shape(mut t: ShapeTable, take s: ShapeRow) {
+    let ShapeRow(
+        wire: RowWire(start: start, end: end, refs: take refs),
+        encoding: take encoding,
+        layout_costs: take layout_costs,
+        name: take name,
+        is_variant: is_variant,
+        cases: take cases,
+        field_ranges: take field_ranges,
+        held_at: held_at,
+        hook_at: hook_at,
+        hooks: take hooks,
+        grant_at: grant_at,
+        presentation: presentation,
+        cost: cost,
+    ) = take s
+    let link = list.len(t.links)
+    let field = list.len(t.fields)
+    for r in refs {
+        list.push(mut t.links, clone(r))
+    }
+    list.append(mut t.fields, field_ranges)
+    list.push(
+        mut t.rows,
+        TypeRow(
+            wire: TypeWire(start: start, end: end, refs: Span(start: link, end: list.len(t.links))),
+            encoding: take encoding,
+            layout_costs: take layout_costs,
+            fixed: arc.new(TypeFixed(name: take name, cases: take cases)),
+            is_variant: is_variant,
+            field_ranges: Span(start: field, end: list.len(t.fields)),
+            held_at: held_at,
+            hook_at: hook_at,
+            hooks: take hooks,
+            grant_at: grant_at,
+            presentation: presentation,
+            cost: cost,
+        ),
+    )
+}
+
+fn whole_rows(mut t: Tables) {
+    let mut out: List[ShapeRow] = list.with_capacity(list.len(t.types))
+    for r in t.types {
+        let mut refs: List[Reference] = []
+        list.append(mut refs, links_of(t, r))
+        let mut fields: List[Span] = []
+        list.append(mut fields, fields_of(t, r))
+        list.push(
+            mut out,
+            ShapeRow(
+                wire: RowWire(start: r.wire.start, end: r.wire.end, refs: take refs),
+                encoding: clone(r.encoding),
+                layout_costs: clone(r.layout_costs),
+                name: clone(r.fixed.name),
+                is_variant: r.is_variant,
+                cases: clone(r.fixed.cases),
+                field_ranges: take fields,
+                held_at: r.held_at,
+                hook_at: r.hook_at,
+                hooks: clone(r.hooks),
+                grant_at: r.grant_at,
+                presentation: r.presentation,
+                cost: r.cost,
+            ),
+        )
+    }
+    t.shapes = take out
+}
+
 pub type SignatureReturn = Diverges | Returns(values: List[ReturnSpec], dest: Option[u32])
 
 pub type SignatureRow {
@@ -258,17 +385,21 @@ fn kept_rows[T](rows: Option[List[T]]) -> u64 {
 
 fn tables(
     take r: RowRead,
-    take shapes: List[ShapeRow],
+    take shapes: ShapeTable,
     take signatures: List[SignatureRow],
     take pointees: List[PointeeRow],
     take instances: List[InstanceRow],
 ) -> Tables {
     let RowRead(encoding: take encoding, layout_costs: take costs, ..) = take r
+    let ShapeTable(rows: take rows, links: take links, fields: take fields) = take shapes
     Tables(
-        shapes: take shapes,
+        types: take rows,
+        shapes: [],
         signatures: take signatures,
         pointees: take pointees,
         instances: take instances,
+        links: take links,
+        fields: take fields,
         encodings: option.unwrap_or(take encoding, []),
         layout_costs: option.unwrap_or(take costs, []),
     )
@@ -670,13 +801,16 @@ fn pooled_shape_row(
     raw: Bytes,
     mut at: u64,
     mut r: RowRead,
+    mut t: ShapeTable,
     pool: Tables,
-    p: ShapeRow,
-) -> Result[ShapeRow, AdmissionError] {
+    p: TypeRow,
+) -> Result[(), AdmissionError] {
     let codes = kept_rows(r.encoding)
     let costs = kept_rows(r.layout_costs)
     let first = at
-    let mut refs: List[Reference] = list.with_capacity(list.len(p.wire.refs))
+    let link = list.len(t.links)
+    let field = list.len(t.fields)
+    let from = links_of(pool, p)
     if let Some(mut enc) = r.encoding {
         let mut was = p.wire.start
         for i in p.encoding.start .. p.encoding.end {
@@ -684,12 +818,12 @@ fn pooled_shape_row(
                 Variant(pos) => list.push(mut enc, Variant(at + (pos - was))),
                 Length(pos) => list.push(mut enc, Length(at + (pos - was))),
                 IndexAt(slot) => {
-                    let link = view p.wire.refs[slot]
+                    let link = view from[slot]
                     let start = at + (link.start - was)
                     at = start
                     let id = index(raw, mut at)?
                     list.push(
-                        mut refs,
+                        mut t.links,
                         Reference(kind: clone(link.kind), id: id, start: start, end: at),
                     )
                     list.push(mut enc, IndexAt(slot))
@@ -704,34 +838,52 @@ fn pooled_shape_row(
             list.slice(pool.layout_costs, p.layout_costs.start, p.layout_costs.end),
         )
     }
+    let now = list.slice(t.links, link, list.len(t.links))
     let mut m = Moved(was: p.wire.start, now: first, link: 0)
-    let mut field_ranges: List[Span] = list.with_capacity(list.len(p.field_ranges))
-    for f in p.field_ranges {
-        let start = moved_to(mut m, p.wire.refs, refs, f.start)
-        let end = moved_to(mut m, p.wire.refs, refs, f.end)
-        list.push(mut field_ranges, Span(start: start, end: end))
+    for f in fields_of(pool, p) {
+        let start = moved_to(mut m, from, now, f.start)
+        let end = moved_to(mut m, from, now, f.end)
+        list.push(mut t.fields, Span(start: start, end: end))
     }
-    let held_at = moved_to(mut m, p.wire.refs, refs, p.held_at)
-    let hook_at = moved_to(mut m, p.wire.refs, refs, p.hook_at)
+    let held_at = moved_to(mut m, from, now, p.held_at)
+    let hook_at = moved_to(mut m, from, now, p.hook_at)
     at = hook_at
     let hooks = shape_hooks(raw, mut at)?
     let grant_at = at
     at += p.wire.end - p.grant_at
-    Ok(ShapeRow(
-        wire: RowWire(start: first, end: at, refs: take refs),
-        encoding: Span(start: codes, end: kept_rows(r.encoding)),
-        layout_costs: Span(start: costs, end: kept_rows(r.layout_costs)),
-        name: clone(p.name),
-        is_variant: p.is_variant,
-        cases: clone(p.cases),
-        field_ranges: take field_ranges,
-        held_at: held_at,
-        hook_at: hook_at,
-        hooks: take hooks,
-        grant_at: grant_at,
-        presentation: None,
-        cost: p.cost,
-    ))
+    list.push(
+        mut t.rows,
+        TypeRow(
+            wire: TypeWire(start: first, end: at, refs: Span(start: link, end: list.len(t.links))),
+            encoding: Span(start: codes, end: kept_rows(r.encoding)),
+            layout_costs: Span(start: costs, end: kept_rows(r.layout_costs)),
+            fixed: arc.share(p.fixed),
+            is_variant: p.is_variant,
+            field_ranges: Span(start: field, end: list.len(t.fields)),
+            held_at: held_at,
+            hook_at: hook_at,
+            hooks: take hooks,
+            grant_at: grant_at,
+            presentation: None,
+            cost: p.cost,
+        ),
+    )
+    Ok(())
+}
+
+fn pooled_room(mut t: ShapeTable, mut r: RowRead, pool: Tables, ids: List[u32]) {
+    let (mut links, mut fields, mut codes, mut costs) = (0u64, 0u64, 0u64, 0u64)
+    for id in ids {
+        let p = view pool.types[int.widen(id)]
+        links += p.wire.refs.end - p.wire.refs.start
+        fields += p.field_ranges.end - p.field_ranges.start
+        codes += p.encoding.end - p.encoding.start
+        costs += p.layout_costs.end - p.layout_costs.start
+    }
+    t.links = list.with_capacity(links)
+    t.fields = list.with_capacity(fields)
+    r.encoding = Some(list.with_capacity(codes))
+    r.layout_costs = Some(list.with_capacity(costs))
 }
 
 // The shape table of a body that `unpack_body` wrote from pool rows `ids`.
@@ -744,22 +896,23 @@ fn pooled_shape_rows(
     mut r: RowRead,
     pool: Tables,
     ids: List[u32],
-) -> Result[List[ShapeRow], AdmissionError] {
+) -> Result[ShapeTable, AdmissionError] {
     let n = vector(raw, mut at, d, 2)?
-    let mut out: List[ShapeRow] = list.with_capacity(n)
+    let mut out = shape_table(n)
+    pooled_room(mut out, mut r, pool, ids)
     for i in 0u64 .. n {
-        let p = view pool.shapes[int.widen(ids[i])]
-        let into = if p.wire.end - p.grant_at == 9
+        let p = view pool.types[int.widen(ids[i])]
+        if p.wire.end - p.grant_at == 9
             && int.saturating_mul(p.cost, 2) <= d.limits.decoded_bytes - d.decoded {
             d.decoded += p.cost
-            pooled_shape_row(raw, mut at, mut r, pool, p)?
+            pooled_shape_row(raw, mut at, mut r, mut out, pool, p)?
         } else {
             next_row(mut r, at)
-            shape_row(raw, mut at, mut d, mut r, true)?
+            let into = shape_row(raw, mut at, mut d, mut r, true)?
+            keep_shape(mut out, take into)
         }
         charge(mut d, 184)?
         row(mut d, i, 8)?
-        list.push(mut out, take into)
     }
     Ok(take out)
 }
@@ -971,38 +1124,27 @@ fn instance_row(
     Ok(InstanceRow(wire: take wire, identity: take id))
 }
 
-fn shape_rows_mode(
-    raw: Bytes,
-    mut at: u64,
-    mut d: Debit,
-    mut r: RowRead,
-    packed: bool,
-    keep_details: bool,
-) -> Result[List[ShapeRow], AdmissionError] {
-    let mut out: List[ShapeRow] = list.new()
-    let n = vector(raw, mut at, d, 2)?
-    for i in 0u64 .. n {
-        next_row(mut r, at)
-        let into = shape_row(raw, mut at, mut d, mut r, keep_details)?
-        if packed {
-            row(mut d, i, 184)?
-        } else {
-            charge(mut d, 184)?
-            row(mut d, i, 8)?
-        }
-        list.push(mut out, take into)
-    }
-    Ok(take out)
-}
-
 fn shape_rows(
     raw: Bytes,
     mut at: u64,
     mut d: Debit,
     mut r: RowRead,
     packed: bool,
-) -> Result[List[ShapeRow], AdmissionError] {
-    shape_rows_mode(raw, mut at, mut d, mut r, packed, true)
+) -> Result[ShapeTable, AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out = shape_table(0)
+    for i in 0u64 .. n {
+        next_row(mut r, at)
+        let into = shape_row(raw, mut at, mut d, mut r, true)?
+        if packed {
+            row(mut d, i, 184)?
+        } else {
+            charge(mut d, 184)?
+            row(mut d, i, 8)?
+        }
+        keep_shape(mut out, take into)
+    }
+    Ok(take out)
 }
 
 // Packing needs the same wire grammar and charges, but does not consume the
@@ -1013,7 +1155,16 @@ fn pack_shape_rows(
     mut d: Debit,
 ) -> Result[List[ShapeRow], AdmissionError] {
     let mut r = row_read(at)
-    shape_rows_mode(raw, mut at, mut d, mut r, false, false)
+    let mut out: List[ShapeRow] = list.new()
+    let n = vector(raw, mut at, d, 2)?
+    for i in 0u64 .. n {
+        next_row(mut r, at)
+        let into = shape_row(raw, mut at, mut d, mut r, false)?
+        charge(mut d, 184)?
+        row(mut d, i, 8)?
+        list.push(mut out, take into)
+    }
+    Ok(take out)
 }
 
 fn signature_rows(
@@ -1083,7 +1234,7 @@ fn leaf_end(raw: Bytes, t: u8, mut at: u64) -> Result[(), AdmissionError] {
     Ok(())
 }
 
-fn carried_at(raw: Bytes, row: ShapeRow) -> Result[u64, AdmissionError] {
+fn carried_at(raw: Bytes, row: TypeRow) -> Result[u64, AdmissionError] {
     let mut at = row.wire.start
     let size = count(raw, mut at)?
     at += size
