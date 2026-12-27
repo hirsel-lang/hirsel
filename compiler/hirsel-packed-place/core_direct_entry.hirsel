@@ -308,8 +308,17 @@ pkg fn refuse_factory(n: u64, length: u64) -> hcompiler.ir.Body {
     take b
 }
 
-// A task starts with a code pointer followed by the moved input. TaskLayout
-// describes the full input buffer but charges only the input's logical size.
+// A task starts with a code pointer and the worker's own site, followed by the
+// moved input. TaskLayout describes the full input buffer but charges only the
+// input's logical size.
+fn input_offset(align: u64) -> u64 {
+    if align < 16 {
+        16
+    } else {
+        align
+    }
+}
+
 fn task_layout(
     raw: Bytes,
     shapes: Shapes,
@@ -336,16 +345,13 @@ fn spawn_arguments(
     args: List[hcompiler.ir.ValueId],
     at: admission.publication.SpawnPlaces,
     slots: u64,
+    site: u64,
     mut b: hcompiler.ir.Body,
     mut out: BodyOut,
 ) -> Result[List[hcompiler.ir.ValueId], String] {
     let (size, align) = task_layout(raw, shapes, placements, x)?
     let (returned, alignment) = task_layout(raw, shapes, placements, r)?
-    let offset = if align < 8 {
-        8u64
-    } else {
-        align
-    }
+    let offset = input_offset(align)
     let mut packed_size = checked_sum(offset, size)?
     let mut result_size = returned
     let mut tagged = false
@@ -361,6 +367,8 @@ fn spawn_arguments(
     let slot = temporary(mut b, slots, packed_size)?
     let input = slot_ptr(mut b, mut out.raw, slot)
     store_word(mut b, input, 0, args[at.callback])
+    let position = constant(mut b, mut out.raw, site)
+    store_word(mut b, input, 8, position)
     if size != 0 {
         let data = cleanup_pointer(mut b, mut out.raw, input, offset)
         copy_block(mut b, mut out, data, args[at.input], size, true)
@@ -374,7 +382,12 @@ fn spawn_arguments(
     let mut words: List[hcompiler.ir.ValueId] = [args[at.tasks], args[at.limit], input, entry]
     let logical = logical_shape(raw, shapes, placements, int.widen(x))?
     let result_logical = logical_shape(raw, shapes, placements, int.widen(r))?
-    for n in [packed_size, offset, logical, 0u64, result_size, alignment, result_logical] {
+    let input_align = if align < 8 {
+        8u64
+    } else {
+        align
+    }
+    for n in [packed_size, input_align, logical, 0u64, result_size, alignment, result_logical] {
         list.push(mut words, constant(mut b, mut out.raw, n))
     }
     list.push(mut words, drain_ref(mut b, mut out.raw, mut out.requests, DrainClean(r)))
@@ -469,13 +482,50 @@ fn task_entry(
     r: u32,
     split: bool,
     tagged: bool,
+    mut requests: List[Request],
 ) -> Result[Recipe, String] {
     let mut b = hcompiler.ir.empty()
     let mut out = raw_out(1, 3)
-    let c = entry_params(mut b, 3)
+    let mut c = entry_params(mut b, 3)
     let failed = new_block(mut out)
     let result = hcompiler.ir.ValueId(id: 1)
     let input = hcompiler.ir.ValueId(id: 2)
+    let (_, align) = task_layout(raw, shapes, placements, x)?
+    let offset = input_offset(align)
+    // CONC-3: the worker owns its input only once it is entered.
+    let site = load_word(mut b, mut out, input, 8)
+    let stopped = fresh(mut out)
+    import_call(mut b, row_of("hirsel_core_poll_cancel"), true, false, [site], [stopped])
+    let mask = constant(mut b, mut out, 255)
+    let status = wrapping(mut b, mut out, hcompiler.ir.BitAnd, stopped, mask)
+    let cancelled = new_block(mut out)
+    let entered = split_on(
+        mut b,
+        mut out,
+        c.id,
+        c.params,
+        c.start,
+        hcompiler.ir.Ne,
+        status,
+        cancelled,
+    )
+    let unused = begin(b, cancelled)
+    if !plain(raw, shapes, x) {
+        let data = cleanup_pointer(mut b, mut out, input, offset)
+        let drop = recipe_ref(mut b, mut out, mut requests, FieldDrop(x))
+        let args = hcompiler.ir.Range(start: count(list.len(b.args)), len: 1)
+        list.push(mut b.args, hcompiler.ir.ByValue(data))
+        emit_call(
+            mut b,
+            hcompiler.ir.Indirect(drop),
+            args,
+            empty_range(),
+            Some(hcompiler.ir.BlockId(id: failed)),
+        )
+    }
+    jump(mut b, mut out, unused, failed)
+    c = begin(b, entered)
+    let first = list.len(b.args)
     let code = load_word(mut b, mut out, input, 0)
     let returned = task_word(raw, shapes[int.widen(r)])
     if let Address = returned {
@@ -483,12 +533,6 @@ fn task_entry(
     }
     let env = constant(mut b, mut out, 0)
     list.push(mut b.args, hcompiler.ir.ByValue(env))
-    let (_, align) = task_layout(raw, shapes, placements, x)?
-    let offset = if align < 8 {
-        8u64
-    } else {
-        align
-    }
     if split {
         let Some(p) = view placements[int.widen(x)] else {
             return Error("missing task payload")
@@ -514,14 +558,14 @@ fn task_entry(
     if let Vector = returned {
         list.push(mut b.args, hcompiler.ir.ByValue(result))
     }
-    let (keep, _, words) = call_shape(list.len(b.args), 1)
-    let _ = arguments(mut b, mut out, 0, keep, words, 0)?
+    let (keep, _, words) = call_shape(list.len(b.args) - first, 1)
+    let _ = arguments(mut b, mut out, first, keep, words, 0)?
     let v = fresh(mut out)
     let results = match returned {
         Scalar(_) | Vector => pool_values(mut b, [v]),
         Absent | Address => empty_range(),
     }
-    let args = hcompiler.ir.Range(start: 0, len: count(list.len(b.args)))
+    let args = hcompiler.ir.Range(start: count(first), len: count(list.len(b.args) - first))
     emit_call(
         mut b,
         hcompiler.ir.Indirect(code),
@@ -576,10 +620,8 @@ fn unit_entry(
         let row = view shapes[t]
         let shift = if k == 1 {
             0u64
-        } else if p.align < 8 {
-            8u64
         } else {
-            p.align
+            input_offset(p.align)
         }
         let (start, length) = if k == 1 {
             (0u64, p.size)
