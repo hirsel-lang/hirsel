@@ -147,6 +147,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
+| `sat` | A CDCL SAT solver that takes the same search steps as MiniSat 2.2, on random, pigeonhole, multiplier, colouring and planning formulas |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
 

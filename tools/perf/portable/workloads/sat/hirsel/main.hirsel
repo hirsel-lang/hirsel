@@ -1,0 +1,252 @@
+const USAGE: u8 = 2
+
+const FAILED: u8 = 1
+
+const MAX_INPUT_BYTES: u64 = 200000000
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let Some(s) = args.get(argv, i) else {
+        return None
+    }
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    match parsed {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn numbers(argv: Args, from: u64) -> Option[List[u64]] {
+    let mut out: List[u64] = list.new()
+    for i in from .. args.len(argv) {
+        let Some(n) = number(argv, i) else {
+            return None
+        }
+        list.push(mut out, n)
+    }
+    Some(take out)
+}
+
+fn instance(family: String, p: List[u64]) -> Option[cnf.Formula] {
+    match (string.from(family), list.len(p)) {
+        ("random3", 3) => Some(instances.random3(p[0], p[1], p[2])),
+        ("pigeonhole", 1) => Some(instances.pigeonhole(p[0])),
+        ("colouring", 4) => Some(instances.colouring(p[0], p[1], p[2], p[3])),
+        ("multiplier", 1) => Some(instances.multiplier_miter(p[0])),
+        ("reachability", 4) => Some(instances.reachability(p[0], p[1], p[2], p[3])),
+        _ => None,
+    }
+}
+
+fn perf_toggle(d: Dir, ctl: String, ack: String, command: String) -> bool waits {
+    let Ok(mut to) = std.file.open(d, string.from(ctl), Write) else {
+        return false
+    }
+    let sent = result.is_ok(std.file.write_all(mut to, string.as_bytes(command)))
+    if result.is_err(std.file.close(take to)) || !sent {
+        return false
+    }
+    let Ok(mut from) = std.file.open(d, string.from(ack), Read) else {
+        return false
+    }
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 {
+        match std.file.read_into(mut from, mut got) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => break,
+        }
+    }
+    result.is_ok(std.file.close(take from)) && got == b"ack\n\x00"
+}
+
+fn load(f: cnf.Formula) -> solver.Solver {
+    let mut s = solver.new(solver.defaults())
+    let mut lits: List[u32] = list.new()
+    for l in f.lits {
+        if l == 0 {
+            let _ = solver.add_clause(mut s, mut lits)
+            list.clear(mut lits)
+        } else {
+            let v = int.unsigned_abs(l) - 1
+            while v >= solver.var_count(s) {
+                solver.add_var(mut s)
+            }
+            list.push(
+                mut lits,
+                int.narrow(
+                    2 * v
+                        + if l < 0 {
+                            1
+                        } else {
+                            0
+                        },
+                ),
+            )
+        }
+    }
+    s
+}
+
+fn run(
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+    path: String,
+    rounds: u64,
+    model_path: Option[String],
+    fifo: Option[(String, String)],
+) -> Result[(), Exit] waits {
+    let f = read(d, path)?
+    let mut gate: Option[(String, String)] = None
+    if let Some((ctl, ack)) = fifo {
+        if result.is_ok(std.dir.stat(d, clone(ctl))) && result.is_ok(std.dir.stat(d, clone(ack))) {
+            gate = Some((clone(ctl), clone(ack)))
+        }
+    }
+
+    let mut restarts: u64 = 0
+    let mut conflicts: u64 = 0
+    let mut decisions: u64 = 0
+    let mut propagations: u64 = 0
+    let mut learnt_literals: u64 = 0
+    let mut unminimized: u64 = 0
+    let mut removed: u64 = 0
+    let mut last: Option[(solver.Solver, solver.Answer, List[u8])] = None
+    if let Some((ctl, ack)) = gate {
+        if !perf_toggle(d, ctl, ack, "enable\n") {
+            return Error(Exit(status: FAILED))
+        }
+    }
+    let start = host.mono_ns(c)
+    for _ in 0 .. rounds {
+        last = None
+        let mut s = load(f)
+        let (answer, model) = if solver.simplify(mut s) {
+            solver.solve(mut s)
+        } else {
+            (Unsatisfiable, list.new())
+        }
+        restarts += s.stats.restarts
+        conflicts += s.stats.conflicts
+        decisions += s.stats.decisions
+        propagations += s.stats.propagations
+        learnt_literals += s.stats.learnt_literals
+        unminimized += s.stats.unminimized_literals
+        removed += s.stats.removed_clauses
+        last = Some((take s, answer, take model))
+    }
+    let ns = host.mono_ns(c) - start
+    if let Some((ctl, ack)) = gate {
+        if !perf_toggle(d, ctl, ack, "disable\n") {
+            return Error(Exit(status: FAILED))
+        }
+    }
+
+    let Some((s, answer, model)) = last else {
+        return Error(Exit(status: USAGE))
+    }
+    let name = match answer {
+        Satisfiable => "SAT",
+        Unsatisfiable => "UNSAT",
+        Unknown => "UNKNOWN",
+    }
+    if let Some(p) = model_path {
+        let mut text = string.new()
+        if answer == Satisfiable {
+            for v in 0 .. list.len(model) {
+                string.push(
+                    mut text,
+                    if solver.is_true(model, v) {
+                        ""
+                    } else {
+                        "-"
+                    },
+                )
+                string.push(mut text, "\(v + 1) ")
+            }
+            string.push(mut text, "0\n")
+        } else {
+            string.push(mut text, "UNSAT\n")
+        }
+        std.file.write(d, clone(p), string.as_bytes(text)) ?=> |_| Exit(status: FAILED)
+    }
+    let mut line = "{\"answer\":\"\(name)\",\"rounds\":\(rounds),\"restarts\":\(restarts)"
+    string.push(mut line, ",\"conflicts\":\(conflicts),\"decisions\":\(decisions)")
+    string.push(mut line, ",\"propagations\":\(propagations)")
+    string.push(mut line, ",\"learnt_literals\":\(learnt_literals)")
+    string.push(mut line, ",\"unminimized_literals\":\(unminimized)")
+    string.push(mut line, ",\"removed_clauses\":\(removed)")
+    string.push(mut line, ",\"live_learnts\":\(solver.learnt_count(s))")
+    string.push(mut line, ",\"state\":\"\(solver.state_digest(s):016x)\",\"kernel_ns\":\(ns)}\n")
+    stdout.write(out, line) ?=> |_| Exit(status: FAILED)
+    Ok(())
+}
+
+fn read(d: Dir, path: String) -> Result[cnf.Formula, Exit] waits {
+    let mut data: Bytes = list.new()
+    std.file.read_bounded(d, mut data, string.from(path), MAX_INPUT_BYTES)
+        ?=> |_| Exit(status: FAILED)
+    let Some(f) = cnf.parse(data) else {
+        return Error(Exit(status: FAILED))
+    }
+    Ok(take f)
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: USAGE))
+    }
+    if mode == "generate" {
+        let Some(family) = args.get(argv, 1) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(p) = numbers(argv, 2) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(f) = instance(family, p) else {
+            return Error(Exit(status: USAGE))
+        }
+        stdout.write(out, cnf.write(f)) ?=> |_| Exit(status: FAILED)
+        return Ok(())
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error(Exit(status: USAGE))
+    }
+    if mode == "solve" {
+        let Some(rounds) = number(argv, 2) else {
+            return Error(Exit(status: USAGE))
+        }
+        let mut model: Option[String] = None
+        let mut fifo: Option[(String, String)] = None
+        let mut i: u64 = 3
+        while let Some(word) = args.get(argv, i) {
+            if word == "--perf-fifo" {
+                let Some(ctl) = args.get(argv, i + 1) else {
+                    return Error(Exit(status: USAGE))
+                }
+                let Some(ack) = args.get(argv, i + 2) else {
+                    return Error(Exit(status: USAGE))
+                }
+                fifo = Some((clone(ctl), clone(ack)))
+                i += 3
+            } else {
+                model = Some(clone(word))
+                i += 1
+            }
+        }
+        return run(d, c, out, path, rounds, model, fifo)
+    }
+    if mode == "check" {
+        let Some(model_path) = args.get(argv, 2) else {
+            return Error(Exit(status: USAGE))
+        }
+        let f = read(d, path)?
+        let model = read(d, model_path)?.lits
+        let n = list.len(model) - 1
+        if model[n] != 0 || !cnf.satisfies(f, list.slice(model, 0, n)) {
+            return Error(Exit(status: FAILED))
+        }
+        return Ok(())
+    }
+    Error(Exit(status: USAGE))
+}

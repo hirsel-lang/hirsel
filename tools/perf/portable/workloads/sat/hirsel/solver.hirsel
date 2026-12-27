@@ -1,0 +1,1096 @@
+// Ported from the MiniSat 2.2 core solver at 37dc6c67e2af26379d88ce349eb9c4c6160e8543.
+//
+// MiniSat -- Copyright (c) 2003-2006, Niklas Een, Niklas Sorensson
+//            Copyright (c) 2007-2010  Niklas Sorensson
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to
+// permit persons to whom the Software is furnished to do so, subject to
+// the following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+// OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+// WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+/// A CDCL solver that takes the same steps as MiniSat: the same decisions, conflicts, learnt
+/// clauses, restarts and removals, in the same order. Assumptions, released variables and the
+/// asynchronous interrupt are left out.
+
+/// A literal is `2 * variable`, plus 1 when negated.
+const NO_LITERAL: u32 = 0xfffffffe
+
+/// What `value` gives for a literal. An unassigned one gives 2 or 3.
+const TRUE: u8 = 0
+
+const FALSE: u8 = 1
+
+const UNASSIGNED: u8 = 2
+
+const NO_CLAUSE: u32 = 0xffffffff
+
+/// A clause is a run of words in the arena: a header, its literals and, when learnt, its activity
+/// as an `f32`. The header is `size << 5` and these flags.
+const REMOVED: u32 = 1
+
+const LEARNT: u32 = 4
+
+const HAS_EXTRA: u32 = 8
+
+const MOVED: u32 = 16
+
+const SIZE_SHIFT: u32 = 5
+
+const ARENA_WORDS: u64 = 1048576
+
+pub type Options {
+    var_decay: f64,
+    clause_decay: f64,
+    random_var_freq: f64,
+    random_seed: f64,
+    luby_restart: bool,
+    /// 0 keeps learnt clauses whole, 1 drops literals implied by one reason, 2 by any chain.
+    minimize: u8,
+    /// 0 forgets phases, 1 keeps those of the last level, 2 keeps all.
+    phase_saving: u8,
+    garbage_frac: f64,
+    min_learnts: f64,
+    restart_first: f64,
+    restart_inc: f64,
+    max_conflicts: u64,
+    max_propagations: u64
+}
+
+pub fn defaults() -> Options noalloc {
+    Options(
+        var_decay: 0.95,
+        clause_decay: 0.999,
+        random_var_freq: 0.0,
+        random_seed: 91648253.0,
+        luby_restart: true,
+        minimize: 2,
+        phase_saving: 2,
+        garbage_frac: 0.20,
+        min_learnts: 0.0,
+        restart_first: 100.0,
+        restart_inc: 2.0,
+        max_conflicts: 0xffffffffffffffff,
+        max_propagations: 0xffffffffffffffff,
+    )
+}
+
+pub type Stats {
+    restarts: u64,
+    conflicts: u64,
+    decisions: u64,
+    propagations: u64,
+    learnt_literals: u64,
+    unminimized_literals: u64,
+    removed_clauses: u64
+}
+
+pub type Answer: key = Satisfiable | Unsatisfiable | Unknown
+
+type Watcher {
+    clause: u32,
+    blocker: u32
+}
+
+type Assignment {
+    reason: u32,
+    level: u32
+}
+
+type Pending {
+    next: u64,
+    lit: u32
+}
+
+pub type Solver {
+    options: Options,
+    stats: Stats,
+    ok: bool,
+    arena: List[u32],
+    wasted: u64,
+    clauses: List[u32],
+    learnts: List[u32],
+    clause_literals: u64,
+    learnt_literals: u64,
+    /// The clauses to visit when a literal becomes true.
+    watches: List[List[Watcher]],
+    /// Literals whose watch list may name removed clauses.
+    stale: List[bool],
+    stale_list: List[u32],
+    values: List[u8],
+    assignments: List[Assignment],
+    trail: List[u32],
+    levels: List[u64],
+    head: u64,
+    activity: List[f64],
+    order: order.Order,
+    phase: List[bool],
+    user_phase: List[u8],
+    decision: List[bool],
+    seen: List[u8],
+    pending: List[Pending],
+    to_clear: List[u32],
+    var_inc: f64,
+    clause_inc: f64,
+    simplified_at: i64,
+    simplify_after: i64,
+    max_learnts: f64,
+    adjust_after: f64,
+    adjust_count: u64,
+    progress: f64
+}
+
+pub fn new(options: Options) -> Solver {
+    Solver(
+        options: options,
+        stats: Stats(
+            restarts: 0,
+            conflicts: 0,
+            decisions: 0,
+            propagations: 0,
+            learnt_literals: 0,
+            unminimized_literals: 0,
+            removed_clauses: 0,
+        ),
+        ok: true,
+        arena: list.with_capacity(ARENA_WORDS),
+        wasted: 0,
+        clauses: list.new(),
+        learnts: list.new(),
+        clause_literals: 0,
+        learnt_literals: 0,
+        watches: list.new(),
+        stale: list.new(),
+        stale_list: list.new(),
+        values: list.new(),
+        assignments: list.new(),
+        trail: list.new(),
+        levels: list.new(),
+        head: 0,
+        activity: list.new(),
+        order: order.empty(),
+        phase: list.new(),
+        user_phase: list.new(),
+        decision: list.new(),
+        seen: list.new(),
+        pending: list.new(),
+        to_clear: list.new(),
+        var_inc: 1.0,
+        clause_inc: 1.0,
+        simplified_at: -1,
+        simplify_after: 0,
+        max_learnts: 0.0,
+        adjust_after: 0.0,
+        adjust_count: 0,
+        progress: 0.0,
+    )
+}
+
+fn at(x: u32) -> u64 noalloc {
+    int.widen(x)
+}
+
+fn var(l: u32) -> u64 noalloc {
+    int.widen(l >> 1)
+}
+
+fn value(values: List[u8], l: u32) -> u8 noalloc {
+    values[var(l)] ^ int.truncate(l & 1)
+}
+
+fn size(header: u32) -> u64 noalloc {
+    int.widen(header >> SIZE_SHIFT)
+}
+
+fn level(s: Solver) -> u32 noalloc {
+    int.narrow(list.len(s.levels))
+}
+
+pub fn var_count(s: Solver) -> u64 noalloc {
+    list.len(s.values)
+}
+
+pub fn learnt_count(s: Solver) -> u64 noalloc {
+    list.len(s.learnts)
+}
+
+/// The value of variable `v` in the model of the last satisfiable answer.
+pub fn is_true(model: List[u8], v: u64) -> bool noalloc {
+    model[v] == TRUE
+}
+
+pub fn add_var(mut s: Solver) {
+    let v: u32 = int.narrow(list.len(s.values))
+    for _ in 0u64 .. 2 {
+        list.push(mut s.watches, list.new())
+        list.push(mut s.stale, false)
+    }
+    list.push(mut s.values, UNASSIGNED)
+    list.push(mut s.assignments, Assignment(reason: NO_CLAUSE, level: 0))
+    list.push(mut s.activity, 0.0)
+    list.push(mut s.seen, UNSEEN)
+    list.push(mut s.phase, true)
+    list.push(mut s.user_phase, UNASSIGNED)
+    list.push(mut s.decision, true)
+    order.grow(mut s.order)
+    order.insert(mut s.order, s.activity, v)
+}
+
+/// Adds a clause at level zero, dropping false and repeated literals. False when the formula is
+/// now contradictory.
+pub fn add_clause(mut s: Solver, mut lits: List[u32]) -> bool {
+    if !s.ok {
+        return false
+    }
+    sort.unstable(
+        mut lits,
+        fn(a: u32, b: u32) -> bool {
+            a < b
+        },
+    )
+    let mut last = NO_LITERAL
+    let mut kept: u64 = 0
+    for i in 0 .. list.len(lits) {
+        let l = lits[i]
+        let v = value(s.values, l)
+        if v == TRUE || l == last ^ 1 {
+            return true
+        }
+        if v != FALSE && l != last {
+            last = l
+            lits[kept] = l
+            kept += 1
+        }
+    }
+    list.truncate(mut lits, kept)
+    if kept == 0 {
+        s.ok = false
+    } else if kept == 1 {
+        assign(mut s, lits[0], NO_CLAUSE)
+        let conflict = propagate(mut s)
+        s.ok = conflict == NO_CLAUSE
+    } else {
+        let c = allocate(mut s.arena, lits, false)
+        list.push(mut s.clauses, c)
+        attach(mut s, c)
+    }
+    s.ok
+}
+
+fn allocate(mut arena: List[u32], lits: List[u32], learnt: bool) -> u32 {
+    let c: u32 = int.narrow(list.len(arena))
+    let n: u32 = int.narrow(list.len(lits))
+    list.push(
+        mut arena,
+        (n << SIZE_SHIFT)
+            | if learnt {
+                LEARNT | HAS_EXTRA
+            } else {
+                0
+            },
+    )
+    list.append(mut arena, lits)
+    if learnt {
+        list.push(mut arena, 0)
+    }
+    c
+}
+
+fn attach(mut s: Solver, c: u32) {
+    let header = s.arena[at(c)]
+    let a = s.arena[at(c) + 1]
+    let b = s.arena[at(c) + 2]
+    list.push(mut s.watches[at(a ^ 1)], Watcher(clause: c, blocker: b))
+    list.push(mut s.watches[at(b ^ 1)], Watcher(clause: c, blocker: a))
+    if header & LEARNT != 0 {
+        s.learnt_literals += size(header)
+    } else {
+        s.clause_literals += size(header)
+    }
+}
+
+fn mark_stale(mut s: Solver, l: u32) {
+    if !s.stale[at(l)] {
+        s.stale[at(l)] = true
+        list.push(mut s.stale_list, l)
+    }
+}
+
+/// Whether `c` is the reason its first literal is true.
+fn locked(s: Solver, c: u32) -> bool noalloc {
+    let first = s.arena[at(c) + 1]
+    value(s.values, first) == TRUE && s.assignments[var(first)].reason == c
+}
+
+fn remove(mut s: Solver, c: u32) {
+    let header = s.arena[at(c)]
+    let a = s.arena[at(c) + 1]
+    let b = s.arena[at(c) + 2]
+    s.stats.removed_clauses += 1
+    mark_stale(mut s, a ^ 1)
+    mark_stale(mut s, b ^ 1)
+    if header & LEARNT != 0 {
+        s.learnt_literals -= size(header)
+    } else {
+        s.clause_literals -= size(header)
+    }
+    if locked(s, c) {
+        s.assignments[var(a)].reason = NO_CLAUSE
+    }
+    s.arena[at(c)] = header | REMOVED
+    s.wasted += words(header)
+}
+
+/// The words a clause takes in the arena.
+fn words(header: u32) -> u64 noalloc {
+    1
+        + size(header)
+        + if header & HAS_EXTRA != 0 {
+            1
+        } else {
+            0
+        }
+}
+
+/// Drops the watches of removed clauses from `l`'s list.
+fn clean(mut s: Solver, l: u32) {
+    let ws = replace(mut s.watches[at(l)], list.new())
+    let mut kept = take ws
+    let mut j: u64 = 0
+    for i in 0 .. list.len(kept) {
+        let w = kept[i]
+        if s.arena[at(w.clause)] & REMOVED == 0 {
+            kept[j] = w
+            j += 1
+        }
+    }
+    list.truncate(mut kept, j)
+    s.watches[at(l)] = take kept
+    s.stale[at(l)] = false
+}
+
+fn backtrack(mut s: Solver, to: u64) {
+    if list.len(s.levels) <= to {
+        return
+    }
+    let bottom = s.levels[to]
+    let last = s.levels[list.len(s.levels) - 1]
+    let mut i = list.len(s.trail)
+    while i > bottom {
+        i -= 1
+        let l = s.trail[i]
+        let v = l >> 1
+        s.values[at(v)] = UNASSIGNED
+        if s.options.phase_saving > 1 || (s.options.phase_saving == 1 && i > last) {
+            s.phase[at(v)] = l & 1 == 1
+        }
+        offer(mut s, v)
+    }
+    s.head = bottom
+    list.truncate(mut s.trail, bottom)
+    list.truncate(mut s.levels, to)
+}
+
+fn offer(mut s: Solver, v: u32) {
+    if !order.contains(s.order, v) && s.decision[at(v)] {
+        order.insert(mut s.order, s.activity, v)
+    }
+}
+
+/// A number in `0 .. 1`. The seed must not be 0.
+fn random(mut seed: f64) -> f64 noalloc {
+    seed *= 1389796.0
+    seed -= float.trunc(seed / 2147483647.0) * 2147483647.0
+    seed / 2147483647.0
+}
+
+fn decide(mut s: Solver) -> u32 {
+    let mut next = NO_CLAUSE
+    if random(mut s.options.random_seed) < s.options.random_var_freq
+        && !list.is_empty(s.order.heap) {
+        let n: f64 = float.from_int(list.len(s.order.heap))
+        let pick: Result[
+            u64,
+            FloatError,
+        ] = float.to_int(float.trunc(random(mut s.options.random_seed) * n))
+        next = s.order.heap[result.unwrap(pick)]
+    }
+    while next == NO_CLAUSE || s.values[at(next)] != UNASSIGNED || !s.decision[at(next)] {
+        if list.is_empty(s.order.heap) {
+            return NO_LITERAL
+        }
+        next = order.pop(mut s.order, s.activity)
+    }
+    let user = s.user_phase[at(next)]
+    let negative = if user != UNASSIGNED {
+        user == TRUE
+    } else {
+        s.phase[at(next)]
+    }
+    next * 2
+        + if negative {
+            1
+        } else {
+            0
+        }
+}
+
+/// What minimization knows of a variable.
+const UNSEEN: u8 = 0
+
+const SOURCE: u8 = 1
+
+const REDUNDANT: u8 = 2
+
+const NEEDED: u8 = 3
+
+/// Fills `learnt` with the clause of the conflict's first unique implication point, its asserting
+/// literal first, and returns the level to go back to.
+fn analyze(mut s: Solver, conflict: u32, mut learnt: List[u32]) -> u64 {
+    let here = level(s)
+    let mut open: u64 = 0
+    let mut p = NO_LITERAL
+    let mut reason = conflict
+    let mut index = list.len(s.trail)
+    list.clear(mut learnt)
+    list.push(mut learnt, NO_LITERAL)
+    loop {
+        let header = s.arena[at(reason)]
+        if header & LEARNT != 0 {
+            bump_clause(mut s, reason)
+        }
+        let first = at(reason) + 1
+        let from: u64 = if p == NO_LITERAL {
+            0
+        } else {
+            1
+        }
+        for j in from .. size(header) {
+            let q = s.arena[first + j]
+            let v = var(q)
+            if s.seen[v] == UNSEEN && s.assignments[v].level > 0 {
+                bump_var(mut s, q >> 1)
+                s.seen[v] = SOURCE
+                if s.assignments[v].level >= here {
+                    open += 1
+                } else {
+                    list.push(mut learnt, q)
+                }
+            }
+        }
+        loop {
+            index -= 1
+            if s.seen[var(s.trail[index])] != UNSEEN {
+                break
+            }
+        }
+        p = s.trail[index]
+        reason = s.assignments[var(p)].reason
+        s.seen[var(p)] = UNSEEN
+        open -= 1
+        if open == 0 {
+            break
+        }
+    }
+    learnt[0] = p ^ 1
+
+    list.clear(mut s.to_clear)
+    list.append(mut s.to_clear, learnt)
+    let whole = list.len(learnt)
+    minimize(mut s, mut learnt)
+    s.stats.unminimized_literals += whole
+    s.stats.learnt_literals += list.len(learnt)
+
+    let mut target: u64 = 0
+    if list.len(learnt) > 1 {
+        let mut highest: u64 = 1
+        for i in 2 .. list.len(learnt) {
+            if s.assignments[var(learnt[i])].level > s.assignments[var(learnt[highest])].level {
+                highest = i
+            }
+        }
+        list.swap(mut learnt, 1, highest)
+        target = int.widen(s.assignments[var(learnt[1])].level)
+    }
+    for l in s.to_clear {
+        s.seen[var(l)] = UNSEEN
+    }
+    target
+}
+
+fn minimize(mut s: Solver, mut learnt: List[u32]) {
+    if s.options.minimize == 0 {
+        return
+    }
+    let mut j: u64 = 1
+    for i in 1 .. list.len(learnt) {
+        let l = learnt[i]
+        let reason = s.assignments[var(l)].reason
+        let keep = reason == NO_CLAUSE
+            || if s.options.minimize == 2 {
+                !redundant(mut s, l)
+            } else {
+                has_other_source(s, reason)
+            }
+        if keep {
+            learnt[j] = l
+            j += 1
+        }
+    }
+    list.truncate(mut learnt, j)
+}
+
+fn has_other_source(s: Solver, reason: u32) -> bool noalloc {
+    let first = at(reason) + 1
+    for k in 1 .. size(s.arena[at(reason)]) {
+        let v = var(s.arena[first + k])
+        if s.seen[v] == UNSEEN && s.assignments[v].level > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the other literals of the learnt clause imply `l`, by any chain of reasons.
+fn redundant(mut s: Solver, l: u32) -> bool {
+    let mut p = l
+    let mut clause = at(s.assignments[var(p)].reason)
+    let mut n = size(s.arena[clause])
+    let mut i: u64 = 1
+    list.clear(mut s.pending)
+    loop {
+        if i < n {
+            let q = s.arena[clause + 1 + i]
+            let v = var(q)
+            let seen = s.seen[v]
+            let from = s.assignments[v]
+            if from.level == 0 || seen == SOURCE || seen == REDUNDANT {
+                i += 1
+                continue
+            }
+            if from.reason == NO_CLAUSE || seen == NEEDED {
+                list.push(mut s.pending, Pending(next: 0, lit: p))
+                for e in s.pending {
+                    if s.seen[var(e.lit)] == UNSEEN {
+                        s.seen[var(e.lit)] = NEEDED
+                        list.push(mut s.to_clear, e.lit)
+                    }
+                }
+                return false
+            }
+            list.push(mut s.pending, Pending(next: i, lit: p))
+            i = 1
+            p = q
+            clause = at(from.reason)
+            n = size(s.arena[clause])
+        } else {
+            if s.seen[var(p)] == UNSEEN {
+                s.seen[var(p)] = REDUNDANT
+                list.push(mut s.to_clear, p)
+            }
+            let Some(e) = list.pop(mut s.pending) else {
+                return true
+            }
+            i = e.next + 1
+            p = e.lit
+            clause = at(s.assignments[var(p)].reason)
+            n = size(s.arena[clause])
+        }
+    }
+}
+
+fn assign(mut s: Solver, l: u32, reason: u32) {
+    let v = var(l)
+    s.values[v] = int.truncate(l & 1)
+    s.assignments[v] = Assignment(reason: reason, level: level(s))
+    list.push(mut s.trail, l)
+}
+
+/// Visits the clauses that watch each newly true literal. Returns a clause that became false, or
+/// `NO_CLAUSE`.
+fn propagate(mut s: Solver) -> u32 {
+    let mut conflict = NO_CLAUSE
+    let mut visited: u64 = 0
+    while s.head < list.len(s.trail) {
+        let p = s.trail[s.head]
+        s.head += 1
+        visited += 1
+        if s.stale[at(p)] {
+            clean(mut s, p)
+        }
+        let false_lit = p ^ 1
+        // No clause moves to this list while it is visited, because `p` is true.
+        let mut ws = replace(mut s.watches[at(p)], list.new())
+        let n = list.len(ws)
+        let mut i: u64 = 0
+        let mut j: u64 = 0
+        while i < n {
+            let w = ws[i]
+            i += 1
+            if value(s.values, w.blocker) == TRUE {
+                ws[j] = w
+                j += 1
+                continue
+            }
+            let c = at(w.clause)
+            let mut first = s.arena[c + 1]
+            if first == false_lit {
+                first = s.arena[c + 2]
+                s.arena[c + 1] = first
+                s.arena[c + 2] = false_lit
+            }
+            let kept = Watcher(clause: w.clause, blocker: first)
+            let first_value = value(s.values, first)
+            if first != w.blocker && first_value == TRUE {
+                ws[j] = kept
+                j += 1
+                continue
+            }
+            let end = c + 1 + size(s.arena[c])
+            let mut k = c + 3
+            while k < end && value(s.values, s.arena[k]) == FALSE {
+                k += 1
+            }
+            if k < end {
+                let l = s.arena[k]
+                s.arena[c + 2] = l
+                s.arena[k] = false_lit
+                list.push(mut s.watches[at(l ^ 1)], kept)
+                continue
+            }
+            ws[j] = kept
+            j += 1
+            if first_value == FALSE {
+                conflict = w.clause
+                s.head = list.len(s.trail)
+                while i < n {
+                    ws[j] = ws[i]
+                    i += 1
+                    j += 1
+                }
+            } else {
+                assign(mut s, first, w.clause)
+            }
+        }
+        list.truncate(mut ws, j)
+        s.watches[at(p)] = take ws
+    }
+    s.stats.propagations += visited
+    s.simplify_after -= int.narrow(visited)
+    conflict
+}
+
+fn bump_var(mut s: Solver, v: u32) {
+    let raised = s.activity[at(v)] + s.var_inc
+    s.activity[at(v)] = raised
+    if raised > 1e100 {
+        for i in 0 .. list.len(s.activity) {
+            s.activity[i] *= 1e-100
+        }
+        s.var_inc *= 1e-100
+    }
+    if order.contains(s.order, v) {
+        order.raise(mut s.order, s.activity, v)
+    }
+}
+
+fn activity_at(arena: List[u32], c: u32) -> u64 noalloc {
+    at(c) + 1 + size(arena[at(c)])
+}
+
+fn clause_activity(arena: List[u32], c: u32) -> f64 noalloc {
+    float.widen(float.from_bits32(arena[activity_at(arena, c)]))
+}
+
+fn set_clause_activity(mut arena: List[u32], c: u32, x: f64) noalloc {
+    let place = activity_at(arena, c)
+    arena[place] = float.to_bits32(float.narrow(x))
+}
+
+fn bump_clause(mut s: Solver, c: u32) {
+    set_clause_activity(mut s.arena, c, clause_activity(s.arena, c) + s.clause_inc)
+    if clause_activity(s.arena, c) > 1e20 {
+        for l in s.learnts {
+            set_clause_activity(mut s.arena, l, clause_activity(s.arena, l) * 1e-20)
+        }
+        s.clause_inc *= 1e-20
+    }
+}
+
+/// Whether `a` goes before `b` when the least useful learnt clauses come first.
+fn less_useful(arena: List[u32], a: u32, b: u32) -> bool noalloc {
+    size(arena[at(a)]) > 2
+        && (size(arena[at(b)]) == 2 || clause_activity(arena, a) < clause_activity(arena, b))
+}
+
+/// Removes half the learnt clauses, except binary ones and reasons.
+fn reduce(mut s: Solver) {
+    let mut learnts = replace(mut s.learnts, list.new())
+    let n = list.len(learnts)
+    let floor = s.clause_inc / float.from_int(n)
+    sort.unstable(
+        mut learnts,
+        fn(a: u32, b: u32) -> bool {
+            less_useful(s.arena, a, b)
+        },
+    )
+    let mut kept: u64 = 0
+    for i in 0 .. n {
+        let c = learnts[i]
+        if size(s.arena[at(c)]) > 2
+            && !locked(s, c)
+            && (i < n / 2 || clause_activity(s.arena, c) < floor) {
+            remove(mut s, c)
+        } else {
+            learnts[kept] = c
+            kept += 1
+        }
+    }
+    list.truncate(mut learnts, kept)
+    s.learnts = take learnts
+    collect_if_wasteful(mut s)
+}
+
+fn satisfied(s: Solver, c: u32) -> bool noalloc {
+    let first = at(c) + 1
+    for k in 0 .. size(s.arena[at(c)]) {
+        if value(s.values, s.arena[first + k]) == TRUE {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes the satisfied clauses of `cs` and the false literals of the others.
+fn remove_satisfied(mut s: Solver, mut cs: List[u32]) {
+    let mut kept: u64 = 0
+    for i in 0 .. list.len(cs) {
+        let c = cs[i]
+        if satisfied(s, c) {
+            remove(mut s, c)
+        } else {
+            trim(mut s, c)
+            cs[kept] = c
+            kept += 1
+        }
+    }
+    list.truncate(mut cs, kept)
+}
+
+fn trim(mut s: Solver, c: u32) {
+    let first = at(c) + 1
+    let mut header = s.arena[at(c)]
+    let mut k: u64 = 2
+    while k < size(header) {
+        if value(s.values, s.arena[first + k]) == FALSE {
+            let last = first + size(header) - 1
+            s.arena[first + k] = s.arena[last]
+            if header & HAS_EXTRA != 0 {
+                s.arena[last] = s.arena[last + 1]
+            }
+            header -= 1 << SIZE_SHIFT
+            s.arena[at(c)] = header
+        } else {
+            k += 1
+        }
+    }
+}
+
+/// Removes satisfied clauses at level zero. False when the formula is contradictory.
+pub fn simplify(mut s: Solver) -> bool {
+    if !s.ok || propagate(mut s) != NO_CLAUSE {
+        s.ok = false
+        return false
+    }
+    let assigned: i64 = int.narrow(list.len(s.trail))
+    if assigned == s.simplified_at || s.simplify_after > 0 {
+        return true
+    }
+    let mut learnts = replace(mut s.learnts, list.new())
+    remove_satisfied(mut s, mut learnts)
+    s.learnts = take learnts
+    let mut clauses = replace(mut s.clauses, list.new())
+    remove_satisfied(mut s, mut clauses)
+    s.clauses = take clauses
+    collect_if_wasteful(mut s)
+
+    let mut free: List[u32] = list.new()
+    for v in 0 .. var_count(s) {
+        if s.decision[v] && s.values[v] == UNASSIGNED {
+            list.push(mut free, int.narrow(v))
+        }
+    }
+    order.rebuild(mut s.order, s.activity, free)
+    s.simplified_at = assigned
+    s.simplify_after = int.narrow(s.clause_literals + s.learnt_literals)
+    true
+}
+
+fn collect_if_wasteful(mut s: Solver) {
+    let used: f64 = float.from_int(list.len(s.arena))
+    if float.from_int(s.wasted) > used * s.options.garbage_frac {
+        collect(mut s)
+    }
+}
+
+/// Copies a live clause once and returns where it is now.
+fn relocate(mut old: List[u32], mut new: List[u32], c: u32) -> u32 {
+    let header = old[at(c)]
+    if header & MOVED != 0 {
+        return old[at(c) + 1]
+    }
+    let to: u32 = int.narrow(list.len(new))
+    list.append(mut new, list.slice(old, at(c), at(c) + words(header)))
+    old[at(c)] = header | MOVED
+    old[at(c) + 1] = to
+    to
+}
+
+/// Copies the live clauses to a new arena, in the order the watch lists name them.
+fn collect(mut s: Solver) {
+    let mut new: List[u32] = list.with_capacity(list.len(s.arena) - s.wasted)
+    for i in 0 .. list.len(s.stale_list) {
+        let l = s.stale_list[i]
+        if s.stale[at(l)] {
+            clean(mut s, l)
+        }
+    }
+    list.clear(mut s.stale_list)
+    for l in 0 .. list.len(s.watches) {
+        for i in 0 .. list.len(s.watches[l]) {
+            let c = s.watches[l][i].clause
+            s.watches[l][i].clause = relocate(mut s.arena, mut new, c)
+        }
+    }
+    for i in 0 .. list.len(s.trail) {
+        let v = var(s.trail[i])
+        let c = s.assignments[v].reason
+        if c != NO_CLAUSE && (s.arena[at(c)] & MOVED != 0 || locked(s, c)) {
+            s.assignments[v].reason = relocate(mut s.arena, mut new, c)
+        }
+    }
+    relocate_list(mut s.arena, mut new, mut s.learnts)
+    relocate_list(mut s.arena, mut new, mut s.clauses)
+    s.arena = take new
+    s.wasted = 0
+}
+
+fn relocate_list(mut old: List[u32], mut new: List[u32], mut cs: List[u32]) {
+    let mut kept: u64 = 0
+    for i in 0 .. list.len(cs) {
+        let c = cs[i]
+        if old[at(c)] & REMOVED == 0 {
+            cs[kept] = relocate(mut old, mut new, c)
+            kept += 1
+        }
+    }
+    list.truncate(mut cs, kept)
+}
+
+fn learn(mut s: Solver, learnt: List[u32]) {
+    let mut reason = NO_CLAUSE
+    if list.len(learnt) > 1 {
+        reason = allocate(mut s.arena, learnt, true)
+        list.push(mut s.learnts, reason)
+        attach(mut s, reason)
+        bump_clause(mut s, reason)
+    }
+    assign(mut s, learnt[0], reason)
+    s.var_inc *= 1.0 / s.options.var_decay
+    s.clause_inc *= 1.0 / s.options.clause_decay
+    s.adjust_count -= 1
+    if s.adjust_count == 0 {
+        s.adjust_after *= 1.5
+        let count: Result[u64, FloatError] = float.to_int(float.trunc(s.adjust_after))
+        s.adjust_count = result.unwrap(count)
+        s.max_learnts *= 1.1
+    }
+}
+
+fn within_budget(s: Solver) -> bool noalloc {
+    s.stats.conflicts < s.options.max_conflicts && s.stats.propagations < s.options.max_propagations
+}
+
+/// Searches until an answer or `limit` conflicts, whichever is first.
+fn search(mut s: Solver, limit: u64, mut learnt: List[u32]) -> Answer {
+    let mut conflicts: u64 = 0
+    s.stats.restarts += 1
+    loop {
+        let conflict = propagate(mut s)
+        if conflict != NO_CLAUSE {
+            s.stats.conflicts += 1
+            conflicts += 1
+            if list.is_empty(s.levels) {
+                return Unsatisfiable
+            }
+            let target = analyze(mut s, conflict, mut learnt)
+            backtrack(mut s, target)
+            learn(mut s, learnt)
+            continue
+        }
+        if conflicts >= limit || !within_budget(s) {
+            s.progress = estimate(s)
+            backtrack(mut s, 0)
+            return Unknown
+        }
+        if list.is_empty(s.levels) && !simplify(mut s) {
+            return Unsatisfiable
+        }
+        let learnts: f64 = float.from_int(list.len(s.learnts))
+        let assigned: f64 = float.from_int(list.len(s.trail))
+        if learnts - assigned >= s.max_learnts {
+            reduce(mut s)
+        }
+        s.stats.decisions += 1
+        let next = decide(mut s)
+        if next == NO_LITERAL {
+            return Satisfiable
+        }
+        list.push(mut s.levels, list.len(s.trail))
+        assign(mut s, next, NO_CLAUSE)
+    }
+}
+
+/// The share of the search space that is behind the current trail.
+fn estimate(s: Solver) -> f64 noalloc {
+    let vars: f64 = float.from_int(var_count(s))
+    let mut weight: f64 = 1.0
+    let mut sum: f64 = 0.0
+    let mut from: u64 = 0
+    for i in 0 .. list.len(s.levels) + 1 {
+        let to = if i < list.len(s.levels) {
+            s.levels[i]
+        } else {
+            list.len(s.trail)
+        }
+        sum += weight * float.from_int(to - from)
+        weight /= vars
+        from = to
+    }
+    sum / vars
+}
+
+/// `base` to the power that the Luby sequence has at `index`.
+fn luby(base: f64, index: u64) -> f64 noalloc {
+    let mut width: u64 = 1
+    let mut power: u64 = 0
+    while width < index + 1 {
+        width = 2 * width + 1
+        power += 1
+    }
+    let mut x = index
+    while width - 1 != x {
+        width = (width - 1) >> 1
+        power -= 1
+        x %= width
+    }
+    raise_to(base, power)
+}
+
+fn raise_to(base: f64, power: u64) -> f64 noalloc {
+    let mut out: f64 = 1.0
+    for _ in 0 .. power {
+        out *= base
+    }
+    out
+}
+
+/// Searches for a model, which is one value for each variable when there is one.
+pub fn solve(mut s: Solver) -> (Answer, List[u8]) {
+    let mut model: List[u8] = list.new()
+    if !s.ok {
+        return (Unsatisfiable, take model)
+    }
+    let third: f64 = 1.0 / 3.0
+    s.max_learnts = float.from_int(list.len(s.clauses)) * third
+    if s.max_learnts < s.options.min_learnts {
+        s.max_learnts = s.options.min_learnts
+    }
+    s.adjust_after = 100.0
+    s.adjust_count = 100
+    let mut learnt: List[u32] = list.new()
+    let mut answer: Answer = Unknown
+    let mut runs: u64 = 0
+    while answer == Unknown && within_budget(s) {
+        let scale = if s.options.luby_restart {
+            luby(s.options.restart_inc, runs)
+        } else {
+            raise_to(s.options.restart_inc, runs)
+        }
+        let limit: Result[
+            u64,
+            FloatError,
+        ] = float.to_int(float.trunc(scale * s.options.restart_first))
+        answer = search(mut s, result.unwrap(limit), mut learnt)
+        runs += 1
+    }
+    if answer == Satisfiable {
+        list.append(mut model, s.values)
+    } else if answer == Unsatisfiable {
+        s.ok = false
+    }
+    backtrack(mut s, 0)
+    (answer, take model)
+}
+
+fn mix(mut h: u64, w: u64) noalloc {
+    h = int.wrapping_mul(h ^ w, 0x9e3779b97f4a7c15)
+    h ^= h >> 32
+}
+
+fn mix_words(mut h: u64, ws: List[u32]) noalloc {
+    mix(mut h, list.len(ws))
+    for w in ws {
+        mix(mut h, int.widen(w))
+    }
+}
+
+/// A digest of all that decides the next step: clauses, watch lists, activities and the heap, each
+/// in order. Two solvers agree on it only when they searched alike.
+pub fn state_digest(s: Solver) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    mix(mut h, list.len(s.arena))
+    mix(mut h, s.wasted)
+    for w in s.arena {
+        mix(mut h, int.widen(w))
+    }
+    mix_words(mut h, s.clauses)
+    mix_words(mut h, s.learnts)
+    mix_words(mut h, s.trail)
+    for v in 0 .. var_count(s) {
+        for l in 2 * v .. 2 * v + 2 {
+            mix(mut h, list.len(s.watches[l]))
+            for w in s.watches[l] {
+                mix(mut h, int.widen(w.clause))
+                mix(mut h, int.widen(w.blocker))
+            }
+        }
+        mix(mut h, float.to_bits64(s.activity[v]))
+        mix(
+            mut h,
+            if s.phase[v] {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    mix_words(mut h, s.order.heap)
+    mix(mut h, float.to_bits64(s.var_inc))
+    mix(mut h, float.to_bits64(s.clause_inc))
+    mix(mut h, float.to_bits64(s.options.random_seed))
+    h
+}
