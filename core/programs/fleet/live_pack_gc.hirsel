@@ -713,6 +713,7 @@ fn gc_pack_kept(pools: Map[String, PoolMarks], key: String) -> Option[bool] {
 }
 
 type GcSweep: send {
+    observed_ms: u64,
     before: Map[Bytes, u64],
     after: Map[Bytes, u64],
     partial: List[u8],
@@ -736,7 +737,7 @@ fn gc_due(mut sweep: GcSweep, take row: Bytes, now_ms: u64, grace_ms: u64) -> bo
     if map.contains(sweep.after, row) {
         return false
     }
-    let first = option.unwrap_or(option.copied(map.get(sweep.before, row)), now_ms)
+    let first = option.unwrap_or(option.copied(map.get(sweep.before, row)), sweep.observed_ms)
     if now_ms >= first && now_ms - first >= grace_ms && sweep.budget > 0 {
         sweep.budget -= 1
         return true
@@ -837,7 +838,8 @@ type PackGcJob: send {
     tokens_milli: u64,
     grace_ms: u64,
     max_deletes: u64,
-    now_ms: u64
+    now_ms: u64,
+    clock: Option[Clock]
 }
 
 type PackGcDone: send {
@@ -856,17 +858,21 @@ type PackGcWorker {
 fn pack_gc_s3_work(
     mut client: s3.Client,
     root: s3.Bucket,
-    fleet: Bytes,
-    doomed: List[CutGeneration],
-    pins: Map[(u64, Bytes), GcSource],
-    pinned_cuts: List[(CutGeneration, CutPin)],
-    owned_cuts: Map[String, ()],
-    take before: Map[Bytes, u64],
-    tokens_milli: u64,
-    grace_ms: u64,
-    max_deletes: u64,
-    now_ms: u64,
+    take job: PackGcJob,
 ) -> Result[(GcRound, GcSweep, u64), MoveError] waits {
+    let PackGcJob(
+        fleet: take fleet,
+        doomed: take doomed,
+        pins: take pins,
+        pinned_cuts: take pinned_cuts,
+        owned_cuts: take owned_cuts,
+        before: take before,
+        tokens_milli,
+        grace_ms,
+        max_deletes,
+        now_ms,
+        clock,
+    ) = take job
     let mut tokens = tokens_milli
     let mut round = gc_round()
     let cut_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
@@ -878,7 +884,14 @@ fn pack_gc_s3_work(
             list.push(mut round.frozen, clone(hex))
         }
     }
+    // A cut may start and its parent drop a pack after the job snapshots its pins.
+    // Age old sightings at that snapshot, but start new grace only after the marks.
+    let observed_ms = match clock {
+        Some(time) => std.order.max(now_ms, host.wall_ms(time)),
+        None => now_ms,
+    }
     let mut sweep = GcSweep(
+        observed_ms,
         before: take before,
         after: map.new(),
         partial: list.new(),
@@ -908,32 +921,8 @@ fn pack_gc_worker_task(
 ) waits {
     let mut client = s3.attach(take requests, None)
     while let Ok(take job) = channel.receive(jobs) {
-        let PackGcJob(
-            fleet: take fleet,
-            doomed: take doomed,
-            pins: take pins,
-            pinned_cuts: take pinned_cuts,
-            owned_cuts: take owned_cuts,
-            before: take before,
-            tokens_milli,
-            grace_ms,
-            max_deletes,
-            now_ms,
-        ) = take job
-        let done = match pack_gc_s3_work(
-            mut client,
-            root,
-            fleet,
-            doomed,
-            pins,
-            pinned_cuts,
-            owned_cuts,
-            take before,
-            tokens_milli,
-            grace_ms,
-            max_deletes,
-            now_ms,
-        ) {
+        let tokens_milli = job.tokens_milli
+        let done = match pack_gc_s3_work(mut client, root, take job) {
             Ok(
                 (take round, take sweep, left),
             ) => PackGcDone(ran: Some((take round, take sweep)), tokens_milli: left),
@@ -962,15 +951,46 @@ pub fn pack_gc_round(
     fleet: Bytes,
     now_ms: u64,
 ) -> Result[GcRound, MoveError] waits {
+    let job = pack_gc_prepare(mut c, mut db, fleet, now_ms, None)?
+    pack_gc_run(mut c, mut db, take job)
+}
+
+fn pack_gc_prepare(
+    mut c: Control,
+    mut db: store.Db,
+    fleet: Bytes,
+    now_ms: u64,
+    clock: Option[Clock],
+) -> Result[PackGcJob, MoveError] waits {
     let doomed = cut_pins_expire(c, mut db, now_ms)?
     reap_cut_index(c, mut db)?
-    let Some(root) = clone(c.heads.root) else {
-        return Ok(gc_round())
-    }
     let pins = pack_gc_pins(c, db)?
     let (take pinned_cuts, take owned_cuts) = gc_cut_inventory(c, db)?
     let before = gc_sightings(c, db)?
     refill(mut c.gc_lists, now_ms)
+    Ok(PackGcJob(
+        fleet: clone(fleet),
+        doomed: take doomed,
+        pins: take pins,
+        pinned_cuts: take pinned_cuts,
+        owned_cuts: take owned_cuts,
+        before: take before,
+        tokens_milli: c.gc_lists.tokens_milli,
+        grace_ms: c.pack_gc.grace_ms,
+        max_deletes: c.pack_gc.max_deletes,
+        now_ms,
+        clock,
+    ))
+}
+
+fn pack_gc_run(
+    mut c: Control,
+    mut db: store.Db,
+    take job: PackGcJob,
+) -> Result[GcRound, MoveError] waits {
+    let Some(root) = clone(c.heads.root) else {
+        return Ok(gc_round())
+    }
     let mut client = match replace(mut c.heads.turn, None) {
         Some(take held) => take held,
         None => {
@@ -980,20 +1000,7 @@ pub fn pack_gc_round(
             take started
         },
     }
-    let ran = pack_gc_s3_work(
-        mut client,
-        root,
-        fleet,
-        doomed,
-        pins,
-        pinned_cuts,
-        owned_cuts,
-        take before,
-        c.gc_lists.tokens_milli,
-        c.pack_gc.grace_ms,
-        c.pack_gc.max_deletes,
-        now_ms,
-    )
+    let ran = pack_gc_s3_work(mut client, root, take job)
     return_turn_client(mut c, take client)
     let (take round, take sweep, tokens_left) = ran?
     c.gc_lists.tokens_milli = tokens_left
@@ -1307,7 +1314,8 @@ pub fn pack_gc_pump(
     }
     c.pack_gc_due_ms = int.saturating_add(now_ms, PACK_GC_PERIOD_MS)
     if option.is_none(c.heads.wake) || option.is_none(c.heads.tasks) {
-        let _ = pack_gc_round(mut c, mut db, fleet_key(d), now_ms)?
+        let job = pack_gc_prepare(mut c, mut db, fleet_key(d), now_ms, Some(clock))?
+        let _ = pack_gc_run(mut c, mut db, take job)?
         return Ok(())
     }
     if option.is_none(c.pack_gc_worker) {
@@ -1346,24 +1354,7 @@ pub fn pack_gc_pump(
             busy: false,
         ))
     }
-    let doomed = cut_pins_expire(c, mut db, now_ms)?
-    reap_cut_index(c, mut db)?
-    let pins = pack_gc_pins(c, db)?
-    let (take pinned_cuts, take owned_cuts) = gc_cut_inventory(c, db)?
-    let before = gc_sightings(c, db)?
-    refill(mut c.gc_lists, now_ms)
-    let job = PackGcJob(
-        fleet: fleet_key(d),
-        doomed: take doomed,
-        pins: take pins,
-        pinned_cuts: take pinned_cuts,
-        owned_cuts: take owned_cuts,
-        before: take before,
-        tokens_milli: c.gc_lists.tokens_milli,
-        grace_ms: c.pack_gc.grace_ms,
-        max_deletes: c.pack_gc.max_deletes,
-        now_ms,
-    )
+    let job = pack_gc_prepare(mut c, mut db, fleet_key(d), now_ms, Some(clock))?
     if let Some(mut w) = c.pack_gc_worker {
         if let Ok(()) = channel.try_send(w.jobs, take job) {
             w.busy = true

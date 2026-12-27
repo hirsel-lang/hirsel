@@ -1884,6 +1884,120 @@ fn cut_law_mount(
     take picked
 }
 
+fn cut_law_begin(
+    mut law: JanitorLaw,
+    tenant: Bytes,
+    point: store.RestorePoint,
+    until: u64,
+    t0: u64,
+) -> live.CutGeneration waits {
+    let Ok(
+        staged,
+    ) = live.cut_stage_begin(
+        mut law.control,
+        mut law.db,
+        gc_fleet(),
+        clone(tenant),
+        point,
+        [9u8; 16],
+        9,
+        [0u8; 32],
+        0,
+        1u64 << 22,
+        until,
+        t0,
+    ) else {
+        fail("cut stage law: a retained cut was not staged")
+    }
+    take staged
+}
+
+fn cut_law_finish(
+    mut law: JanitorLaw,
+    staged: live.CutGeneration,
+    clock: Clock,
+) -> live.CutPin waits {
+    let mut pinned: Option[live.CutPin] = None
+    let mut pumps = 0u64
+    while option.is_none(pinned) limit 64 {
+        assert(pumps < 64)
+        pumps += 1
+        let _ = result.unwrap(live.cut_stage_pump(mut law.control, gc_fleet(), mut law.db, clock))
+        if let Some(row) = cut_row(law, staged) {
+            if let CutPinned(..) = view row.phase {
+                pinned = Some(row)
+            }
+        }
+    }
+    let Some(row) = pinned else {
+        fail("cut stage law: the copy never pinned")
+    }
+    take row
+}
+
+@test
+fn fleet_gc_staging_cut_gets_grace_after_the_parent_head_is_read(
+    directory: Dir,
+    system: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut law = janitor_law(directory, system, random, tasks, s3.bucket.spec(9513))
+    let grace = law.control.pack_gc.grace_ms
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tenant = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tenant))
+    let point = cut_law_point(law.objects, system, random, tasks, ck, clone(pool), false, false)
+    let Some(id) = store.restore_point_cut(point) else {
+        fail("cut stage law: a mounted point names no cut")
+    }
+    let mut parent = janitor_client(law.objects, tasks, random, "place/9/")
+    let Ok(reached) = store.cut_reach(mut parent, id, clone(pool), 1u64 << 22, 4096, 30000) else {
+        fail("cut stage law: the parent's cut does not reach")
+    }
+    assert(map.len(reached) != 0)
+    gc_set_hold(mut law, 9, Some(gc_hold(9, clone(tenant))))
+    let start = host.wall_ms(system)
+    let (time, mut hand) = provide.clock(host.mono_ns(system), start)
+    let held = live.hold_pack_gc(mut law.control, mut law.db, gc_fleet(), time)
+    let t0 = start + grace
+    clock.set_wall(mut hand, t0)
+    let until = t0 + 4 * grace
+    let staged = cut_law_begin(mut law, tenant, point, until, t0)
+
+    let replacement = s3.bucket.start(tasks, system, s3.bucket.spec(9514))
+    let client = janitor_client(replacement, tasks, random, "place/9/")
+    let fresh = cut_law_parent(take client, system, random, tasks, ck, pool)
+    result.unwrap(store.close(take fresh))
+    let mut next = janitor_client(replacement, tasks, random, "place/9/")
+    for name in cut_law_names(mut next) {
+        law_store(mut parent, name, option.unwrap(law_fetch(mut next, name)))
+    }
+    drop(take next)
+    let _ = s3.bucket.finish(take replacement)
+    let pass = live.finish_pack_gc(mut law.control, mut law.db, take held)
+    assert(pass.failed == 0 && list.len(pass.frozen) == 0)
+    let mut packs = gc_pool(law, tasks, random, tenant)
+    let before = cut_law_names(mut packs)
+    let seen = gc_seen(law)
+    for (name, _) in reached {
+        assert(map.contains(seen, "p\(std.hex.encode(tenant))/\(name)"))
+    }
+    gc_round_at(mut law, t0 + 1)
+    assert(cut_law_names(mut packs) == before)
+    clock.set_wall(mut hand, t0 + 2)
+    let _ = cut_law_finish(mut law, staged, time)
+    gc_round_at(mut law, t0 + grace)
+    for (name, _) in reached {
+        assert(option.is_some(law_fetch(mut packs, name)))
+    }
+    drop(take parent)
+    drop(take packs)
+    let _ = janitor_report(take law)
+    Ok(())
+}
+
 @test
 fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     directory: Dir,
@@ -1907,39 +2021,8 @@ fn fleet_cut_stage_copies_its_cut_and_pins_only_its_packs(
     }
     let t0 = host.wall_ms(clock)
     let until = t0 + 4 * grace
-    let Ok(
-        staged,
-    ) = live.cut_stage_begin(
-        mut law.control,
-        mut law.db,
-        gc_fleet(),
-        clone(tenant),
-        point,
-        [9u8; 16],
-        9,
-        [0u8; 32],
-        0,
-        1u64 << 22,
-        until,
-        t0,
-    ) else {
-        fail("cut stage law: a retained cut was not staged")
-    }
-    let mut pinned: Option[live.CutPin] = None
-    let mut pumps = 0u64
-    while option.is_none(pinned) limit 64 {
-        assert(pumps < 64)
-        pumps += 1
-        let _ = result.unwrap(live.cut_stage_pump(mut law.control, gc_fleet(), mut law.db, clock))
-        if let Some(row) = cut_row(law, staged) {
-            if let CutPinned(..) = view row.phase {
-                pinned = Some(row)
-            }
-        }
-    }
-    let Some(row) = pinned else {
-        fail("cut stage law: the copy never pinned")
-    }
+    let staged = cut_law_begin(mut law, tenant, point, until, t0)
+    let row = cut_law_finish(mut law, staged, clock)
     let CutPinned(staged_bytes, index) = view row.phase else {
         fail("cut stage law: expected CutPinned")
     }
