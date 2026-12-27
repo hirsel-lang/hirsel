@@ -14,7 +14,7 @@ endif
 endif
 R := $(OUT)/rt/rt-build
 KIT := $(dir $(HIRSEL))
-COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-linux-custody/*.hirsel \
+COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-serving-linux/platform/linux.hirsel runtime/hirsel-linux-custody/*.hirsel \
     runtime/hirsel-rt-host/native/linux_amd64.hirsel \
     runtime/hirsel-rt-tls/bare/sha256.hirsel runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel \
     runtime/hirsel-launcher-shell/native/resolve_names.hirsel
@@ -86,25 +86,25 @@ packed-tree:
 
 .PHONY: serving-layout-guard
 serving-layout-guard:
-	@if grep -Pzl 'rt\.(?:load|store|atomic_|zero|copy|wipe)\w*\(\s*[\w.]+(?:\([^()]*\))?(?:\s*\+\s*rt\.offset_of\([^)]+\))?\s*[+-]\s*[0-9]' runtime/hirsel-serving-linux/*.hirsel; then
+	@if grep -Pzl 'rt\.(?:load|store|atomic_|zero|copy|wipe)\w*\(\s*[\w.]+(?:\([^()]*\))?(?:\s*\+\s*rt\.offset_of\([^)]+\))?\s*[+-]\s*[0-9]' runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-serving-linux/platform/*.hirsel; then
 	    echo "Raw serving field offset. Use the typed layout." >&2
 	    exit 1
 	else
 	    test $$? = 1
 	fi
-	@if grep -nE '\bjournal_op\b|CustodyNode[^;]*\.(op|assembly|pool)\b|offset_of\(CustodyNode,[[:space:]]*(op|assembly|pool)\)' runtime/hirsel-serving-linux/*.hirsel; then
+	@if grep -nE '\bjournal_op\b|CustodyNode[^;]*\.(op|assembly|pool)\b|offset_of\(CustodyNode,[[:space:]]*(op|assembly|pool)\)' runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-serving-linux/platform/*.hirsel; then
 	    echo "Duplicate CustodyNode op/role fields or journal_op sentinel. Use NodeRole and session_has_op." >&2
 	    exit 1
 	else
 	    test $$? = 1
 	fi
-	@if grep -Pzl 'type\s+WorkerJob\s*\{[^}]*\b(?:seat|leader|held|ready|exited)\s*:|WorkerJob[^;\n]*\.(?:seat|leader|held|ready|exited)\b|offset_of\(\s*WorkerJob\s*,\s*(?:seat|leader|held|ready|exited)\s*\)' runtime/hirsel-serving-linux/*.hirsel; then
+	@if grep -Pzl 'type\s+WorkerJob\s*\{[^}]*\b(?:seat|leader|held|ready|exited)\s*:|WorkerJob[^;\n]*\.(?:seat|leader|held|ready|exited)\b|offset_of\(\s*WorkerJob\s*,\s*(?:seat|leader|held|ready|exited)\s*\)' runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-serving-linux/platform/*.hirsel; then
 	    echo "Duplicate WorkerJob seat/leader/held or poll-turn ready/exited fields. Use WorkerBinding and WorkerService.events." >&2
 	    exit 1
 	else
 	    test $$? = 1
 	fi
-	@files=$$(ls runtime/hirsel-{serving-linux,job-broker,job-launcher,prof-native,confine}/*.hirsel runtime/hirsel-job-{broker,launcher}/tests/*.hirsel tools/pack-host/native/supervise_linux.hirsel)
+	@files=$$(ls runtime/hirsel-{serving-linux,job-broker,job-launcher,prof-native,confine}/*.hirsel runtime/hirsel-serving-linux/platform/*.hirsel runtime/hirsel-job-{broker,launcher}/tests/*.hirsel tools/pack-host/native/supervise_linux.hirsel)
 	if grep -Pzl 'rt\.syscall\(\s*(?:436|157,\s*(?:1|4|36|38|39)|72,\s*[^,]+,\s*103[34])\s*,|os_fcntl\(\s*[^,]+,\s*103[34]\s*,' $$files \
 	    || grep -Pzl 'rt\.syscall\(\s*319\s*,' $$(grep -vx runtime/hirsel-confine/verify.hirsel <<<"$$files"); then
 	    echo "Raw close_range, memfd, seal or prctl call. Use runtime/hirsel-linux-custody." >&2

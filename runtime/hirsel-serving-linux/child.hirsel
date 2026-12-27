@@ -48,20 +48,6 @@ type ServingSignal {
     tail: Inline[u64, 12],
 }
 
-type ServingClone {
-    flags: u64,
-    pidfd: u64,
-    child_tid: u64,
-    parent_tid: u64,
-    exit_signal: u64,
-    stack: u64,
-    stack_size: u64,
-    tls: u64,
-    set_tid: u64,
-    set_tid_size: u64,
-    cgroup: u64,
-}
-
 type ServingLimits {
     soft: u64,
     hard: u64,
@@ -95,11 +81,6 @@ type ServingMessage {
     descriptors: Inline[u32, 16],
 }
 
-type ServingExec {
-    descriptors: Inline[u64, 20],
-    empty_path: u64,
-}
-
 @private_kernel
 fn serving_poll(base: u64, index: u64) -> u64 noalloc {
     base + index * bytes[ServingPoll]
@@ -130,197 +111,13 @@ fn wait_event(fd: u64, events: u64, ms: u64) -> bool noalloc {
     c.hirsel_core_host_poll(entry, 1, ms) == 1 && (serving_events(entry, 0) & events) != 0
 }
 
-// Recover only a known leaf, under the locked state-specific root. Never
-// traverse another delegation or delete an unknown child.
-@private_kernel
-fn recover(root: u64, leaf: u64) -> bool noalloc {
-    let old = directory(root, leaf)
-    if bad(old) {
-        old == 0 - 2
-    } else {
-        let drained = linux_group_stop(old)
-        close_fd(old)
-        drained && rt.syscall(263, root, leaf, 512) == 0
-    }
-}
-
-@private_kernel
-fn leaf_fd(root: u64, leaf: u64) -> u64 noalloc {
-    if rt.syscall(258, root, leaf, 448) != 0 {
-        0 - 1
-    } else {
-        let fd = directory(root, leaf)
-        if bad(fd) {
-            let removed = rt.syscall(263, root, leaf, 512)
-        }
-        fd
-    }
-}
-
-// Pin all sources above the reserved slots before installing any of them.
-// Child signals and fds are reset before the exec of the opened host image.
-// Returns only on failure, with the error number.
-@private_kernel
-fn exec_child(parent: u64, image: u64, argv: u64, env: u64, table: u64) -> u64 noalloc {
-    let buf = rt.stack_alloc(bytes[ServingExec], 8)
-    rt.zero(buf, bytes[ServingExec])
-    let mut rc = 0 - 1
-    let mut ok = linux_die_with(parent)
-        && linux_no_new_privileges()
-        && rt.syscall(14, 2, buf, 0, 8) == 0
-    if ok && image == 0 {
-        let done = rt.syscall(231, 0)
-    }
-    let exe = rt.syscall(72, image, 1030, bytes[ServingDescriptors] / bytes[u32])
-    ok = ok && !bad(exe) && linux_close_at_exec() == 0
-    let mut i = 0
-    while ok && i < bytes[ServingDescriptors] / bytes[u32] {
-        let src = rt.load32(table + i * 4)
-        if src != 0 {
-            let dup = rt.syscall(72, src, 1030, bytes[ServingDescriptors] / bytes[u32])
-            ok = !bad(dup)
-            rt.store64(buf + i * 8, dup)
-        }
-        i = i + 1
-    }
-    i = 0
-    while ok && i < bytes[ServingDescriptors] / bytes[u32] {
-        let src = rt.load64(buf + i * 8)
-        if src != 0 {
-            ok = rt.syscall(292, src, i, 0) == i
-        }
-        i = i + 1
-    }
-    if ok {
-        rc = rt.syscall(322, exe, buf + rt.offset_of(ServingExec, empty_path), argv, env, 4096)
-    }
-    0 - rc
-}
-
-// "cgroup.procs"
-const procs_file: Inline[u64, 2] = [0x702e70756f726763, 0x73636f72]
-
-// "0", the writing process
-const self_pid: Inline[u64, 1] = [0x30]
-
-// Container filters hide clone3 but allow clone. The child joins its group before
-// anything else and reports the result. A failed join returns an error here, with
-// the child reaped, so a caller sees the same thing as a failed clone3.
-// `flags` holds namespace flags, which clone takes too.
-@private_kernel
-fn clone_joined(child: u64, group: u64, flags: u64) -> u64 noalloc {
-    let pair = rt.stack_alloc(bytes[ServingPair], 8)
-    let cell = rt.stack_alloc(128, 8)
-    let mut pid = rt.syscall(293, pair, 0x80000)
-    if pid == 0 {
-        let input = rt.u64(rt.borrow(ServingPair, pair).first)
-        let output = rt.u64(rt.borrow(ServingPair, pair).second)
-        // CLONE_PIDFD | SIGCHLD
-        pid = rt.syscall(56, 0x1011 | flags, 0, child)
-        if pid == 0 {
-            close_fd(input)
-            let joined = write_control(group, rt.global(procs_file), rt.global(self_pid), 1)
-            let rc = if joined {
-                0
-            } else {
-                0 - 5
-            }
-            rt.store64(cell, rc)
-            let told = rt.syscall(1, output, cell, 8)
-            close_fd(output)
-            if rc != 0 || told != 8 {
-                let failed = rt.syscall(231, 127)
-            }
-        } else {
-            close_fd(output)
-            if !bad(pid) {
-                let mut n = rt.syscall(0, input, cell, 8)
-                while n == 0 - 4 {
-                    n = rt.syscall(0, input, cell, 8)
-                }
-                let rc = if n == 8 {
-                    rt.load64(cell)
-                } else {
-                    0 - 5
-                }
-                if rc != 0 {
-                    let pidfd = rt.u64(rt.borrow(ServingChild, child).pidfd)
-                    let killed = rt.syscall(424, pidfd, 9, 0, 0)
-                    while c.hirsel_core_host_reap(pidfd, cell, 0) == 0 - 4 {}
-                    close_fd(pidfd)
-                    rt.store32(child + rt.offset_of(ServingChild, pidfd), 0)
-                    pid = rc
-                }
-            }
-            close_fd(input)
-        }
-    }
-    pid
-}
-
-@private_kernel
-fn clone_leaf(child: u64, root: u64, leaf: u64, flags: u64) -> u64 noalloc {
-    let group = if root == 0 {
-        0
-    } else {
-        leaf_fd(root, leaf)
-    }
-    rt.zero(child, bytes[ServingChild])
-    let mut pid = 0 - 1
-    if !bad(group) {
-        if root == 0 {
-            pid = rt.syscall(56, 0x1011, 0, child)
-        } else {
-            let args = rt.stack_alloc(bytes[ServingClone], 8)
-            rt.zero(args, bytes[ServingClone])
-            rt.store64(args + rt.offset_of(ServingClone, flags), 0x200001000 | flags)
-            rt.store64(args + rt.offset_of(ServingClone, pidfd), child)
-            rt.store64(args + rt.offset_of(ServingClone, exit_signal), 17)
-            rt.store64(args + rt.offset_of(ServingClone, cgroup), group)
-            pid = rt.syscall(435, args, bytes[ServingClone])
-            if pid == 0 - 38 {
-                pid = clone_joined(child, group, flags)
-            }
-        }
-        if !bad(pid) {
-            rt.store64(child + rt.offset_of(ServingChild, pid), pid)
-            rt.store64(child + rt.offset_of(ServingChild, group), group)
-            rt.store64(child + rt.offset_of(ServingChild, leaf), leaf)
-        } else if root != 0 {
-            close_fd(group)
-            let removed = rt.syscall(263, root, leaf, 512)
-        }
-    }
-    pid
-}
-
-@private_kernel
-fn launch(
-    child: u64,
-    root: u64,
-    leaf: u64,
-    image: u64,
-    argv: u64,
-    env: u64,
-    table: u64,
-) -> bool noalloc {
-    let parent = rt.syscall(39)
-    let pid = clone_leaf(child, root, leaf, 0)
-    if pid == 0 {
-        let error = exec_child(parent, image, argv, env, table)
-        let failed = rt.syscall(231, 127)
-    }
-    !bad(pid)
-}
-
 @private_kernel
 fn retire(child: u64, root: u64, probe: bool) -> bool noalloc {
     let pidfd = rt.u64(rt.borrow(ServingChild, child).pidfd)
-    let group = rt.borrow(ServingChild, child).group
     let status = rt.stack_alloc(bytes[ServingSignal], 8)
     let mut ok = true
     if !probe {
-        let term = rt.syscall(424, pidfd, 15, 0, 0)
+        let term = child_signal(child, 15)
     }
     if !wait_event(
         pidfd,
@@ -331,13 +128,11 @@ fn retire(child: u64, root: u64, probe: bool) -> bool noalloc {
             5000
         },
     ) {
-        let killed = rt.syscall(424, pidfd, 9, 0, 0)
+        let killed = child_signal(child, 9)
         ok = !probe && wait_event(pidfd, 1, 1000)
     }
-    if root != 0 {
-        ok = linux_group_stop(group) && ok
-    }
-    let rc = c.hirsel_core_host_reap(pidfd, status, 1)
+    ok = child_group_stop(child, root) && ok
+    let rc = child_reap(child, status, 1)
     ok = ok
         && rc == 0
         && rt.u64(rt.borrow(ServingSignal, status).pid) == rt.borrow(ServingChild, child).pid
@@ -349,18 +144,5 @@ fn retire(child: u64, root: u64, probe: bool) -> bool noalloc {
                 )
         )
     close_fd(pidfd)
-    if root != 0 {
-        close_fd(group)
-        ok = ok && rt.syscall(263, root, rt.borrow(ServingChild, child).leaf, 512) == 0
-    }
-    ok
-}
-
-@private_kernel
-fn reap_adopted() -> bool noalloc {
-    let mut rc = rt.syscall(61, 0 - 1, 0, 1, 0)
-    while rc > 0 && !bad(rc) {
-        rc = rt.syscall(61, 0 - 1, 0, 1, 0)
-    }
-    rc == 0 - 10
+    child_group_end(child, root, ok)
 }
