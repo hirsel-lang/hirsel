@@ -484,6 +484,19 @@ fn wide_shape(
         let codes = list.slice(m.tables.encodings, r.encoding.start, r.encoding.end)
         wide_fixed(mut w, raw, links, codes, r, c, mut d)?
     }
+    wide_hooks(mut w, raw, m, c, pos, mut d)
+}
+
+// The row from its hooks on.
+fn wide_hooks(
+    mut w: ClosureWire,
+    raw: Bytes,
+    m: Module,
+    c: Closure,
+    pos: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let r = view m.tables.types[int.widen(c.shapes.ids[pos])]
     for hook in [r.hooks.drop, r.hooks.clone] {
         if let Some(h) = hook {
             wide_byte(mut w, 1, mut d)?
@@ -546,6 +559,17 @@ fn closure_wire(
     for i in 0u64 .. list.len(c.shapes.ids) {
         wide_shape(mut w, raw, m, c, i, mut d)?
     }
+    wide_tables(mut w, raw, m, c, mut d)
+}
+
+// The signatures and pointees of a closure, after its shapes.
+fn wide_tables(
+    mut w: ClosureWire,
+    raw: Bytes,
+    m: Module,
+    c: Closure,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
     wide_count(mut w, list.len(c.signatures.ids), mut d)?
     for id in c.signatures.ids {
         let r = view m.tables.signatures[int.widen(id)]
@@ -557,6 +581,119 @@ fn closure_wire(
         wide_codes(mut w, raw, m, r.wire, r.encoding, c, mut d)?
     }
     Ok(())
+}
+
+// Closures that several packs hold, each under its own row numbers.
+type WalkMemo {
+    // The forms of shape rows, numbered as first met.
+    forms: Map[DigestKey, u32],
+    // The hash of a closure, by its walk_key.
+    hashes: Map[DigestKey, Inline[u8, 32]],
+}
+
+// Bounds what the memo holds, which no budget is charged.
+const WALKS: u64 = 32768
+
+fn walk_memo() -> WalkMemo {
+    WalkMemo(forms: map.new(), hashes: map.new())
+}
+
+fn form_number(form: WideForm, mut walks: WalkMemo) -> Option[u32] {
+    let mut spots: Bytes = list.with_capacity(8 * list.len(form.spots) + 8)
+    list.put_word_le(mut spots, list.len(form.spots))
+    for spot in form.spots {
+        list.put_word_le(mut spots, spot)
+    }
+    let key = digest_key(hash_parts("hirsel.shape-form", spots, form.data))
+    if let Some(n) = map.get(walks.forms, key) {
+        return Some(n)
+    }
+    let n = map.len(walks.forms)
+    if n >= 2 * WALKS {
+        return None
+    }
+    map.insert(mut walks.forms, key, int.truncate(n))
+    Some(int.truncate(n))
+}
+
+// Names all that closure_wire would write, and gives its length: the number of
+// each shape's form stands for the form. `rows` places the shapes in their pack
+// and `numbers` keeps the form of each pack row, one higher, once it is known.
+fn walk_key(
+    raw: Bytes,
+    m: Module,
+    c: Closure,
+    rows: List[u32],
+    mut numbers: List[u32],
+    mut walks: WalkMemo,
+    mut d: Debit,
+) -> Option[(DigestKey, u64)] {
+    let mut w = uncharged_wire()
+    let mut stood_for = 0u64
+    for pos in 0u64 .. list.len(c.shapes.ids) {
+        let id = c.shapes.ids[pos]
+        let r = view m.tables.types[int.widen(id)]
+        let form = view r.fixed.form?
+        let at: u64 = int.widen(rows[int.widen(id)])
+        if numbers[at] == 0 {
+            numbers[at] = form_number(form, mut walks)? + 1
+        }
+        let links = links_of(m.tables, r)
+        let named = 4 + 4 * list.len(links)
+        list.put_word_le(mut w.data, numbers[at])
+        for link in links {
+            let Ok(local) = mapped_id(c, link) else {
+                return None
+            }
+            list.put_word_le(mut w.data, local)
+        }
+        stood_for += list.len(form.data)
+        if stood_for < named {
+            return None
+        }
+        stood_for -= named
+        if let Error(_) = wide_hooks(mut w, raw, m, c, pos, mut d) {
+            return None
+        }
+    }
+    if let Error(_) = wide_tables(mut w, raw, m, c, mut d) {
+        return None
+    }
+    let mut count: Bytes = list.with_capacity(8)
+    list.put_word_le(mut count, list.len(c.shapes.ids))
+    let length = 8 + stood_for + list.len(w.data)
+    Some((digest_key(hash_parts("hirsel.closure-walk", count, w.data)), length))
+}
+
+// The digest of a closure of a packed body, as closure_digest gives and charges it.
+fn walk_digest(
+    raw: Bytes,
+    m: Module,
+    c: Closure,
+    rows: List[u32],
+    mut numbers: List[u32],
+    mut walks: WalkMemo,
+    mut d: Debit,
+) -> Result[Inline[u8, 32], AdmissionError] {
+    // A short closure is hashed sooner than it is named.
+    if list.len(c.shapes.ids) < 6 {
+        return closure_digest(raw, m, c, mut d)
+    }
+    let Some((key, length)) = walk_key(raw, m, c, rows, mut numbers, mut walks, mut d) else {
+        return closure_digest(raw, m, c, mut d)
+    }
+    if length > (d.limits.decoded_bytes - d.decoded) / 3 {
+        return closure_digest(raw, m, c, mut d)
+    }
+    if let Some(h) = map.get(walks.hashes, key) {
+        d.decoded += 2 * length
+        return Ok(h)
+    }
+    let h = closure_digest(raw, m, c, mut d)?
+    if map.len(walks.hashes) < WALKS {
+        map.insert(mut walks.hashes, key, h)
+    }
+    Ok(h)
 }
 
 fn closure_hash(
