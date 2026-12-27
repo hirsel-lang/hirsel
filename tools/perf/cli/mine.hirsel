@@ -1,0 +1,766 @@
+pub fn mine_plan(
+    root: Dir, kit: Option[String], base: String, ids: List[String], hosts: Option[List[String]],
+    dry: bool, reserved: String, now: u64,
+) -> Result[mine.driver.MineSweepPlan, String] waits {
+    let mut portfolio = mine.manifest.load_portfolio(root)?
+    for i in 0u64 .. list.len(portfolio.workloads) {
+        portfolio.workloads[i].needs_idle_box = false
+    }
+    let mut req = mine.driver.default_sweep_request(option.unwrap_or(clone(kit), args.SHARED_KIT),base)
+    req.workloads = clone(ids)
+    req.hosts_override = clone(hosts)
+    mine.driver.plan_sweep(portfolio,req,reserved,now)
+}
+
+pub type MineReceipt: codec {
+    id: String,
+    host: String,
+    case_name: String,
+    recorded: u64,
+    status: String,
+    diagnostics: List[String],
+    candidate: Option[model.mine.WorkloadReceipt],
+    reference: Option[model.mine.WorkloadReceipt],
+    rounds: List[mine.interleave.PairSample],
+    timing: Option[mine.interleave.InterleavedSummary],
+    census: Option[model.mine.StructuralSummary],
+    profile_samples: u64,
+    findings: List[model.mine.JoinedFinding]
+}
+
+fn empty_receipt(id:String, box:String, now:u64) -> MineReceipt {
+    MineReceipt(id:clone(id),host:clone(box),case_name:"",recorded:now,status:"unavailable",
+        diagnostics:[],candidate:None,reference:None,rounds:[],timing:None,census:None,
+        profile_samples:0,findings:[])
+}
+
+fn mine_dir(d:Dir, path:String, create:bool) -> Result[Dir, Fail] waits {
+    let mut name = clone(path)
+    if string.starts_with(path, "/") {
+        let root = std.dir.root(d) ?=> |_| Unavailable("cannot resolve data grant")
+        let prefix = if root == "/" { "/" } else { "\(root)/" }
+        let Some(rel) = string.strip_prefix(path, prefix) else {
+            return Error(Invalid("\(path) outside data grant \(root)"))
+        }
+        name = string.from(rel)
+    }
+    if create { subdir(d,name) } else {
+        Ok(std.dir.narrow(d,name) ?=> |_| Invalid("cannot open receipts under \(path)"))
+    }
+}
+
+fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] waits {
+    let ids: List[String] = model.measurement.decode(need_text(d, "index.json", 1048576)?)
+        ?=> |_| Invalid("invalid mine index")
+    let mut rows: List[MineReceipt] = []
+    let mut seen: List[String] = []
+    for id in ids {
+        if list.contains(seen,id) || string.trim(id) == "" {
+            return Error(Invalid("invalid or duplicate workload \(id)"))
+        }
+        list.push(mut seen,clone(id))
+        let raw = need_text(d, "\(id).json", 67108864)?
+        let row: MineReceipt = model.measurement.decode(raw) ?=> |_| Invalid("invalid receipt \(id)")
+        if row.id != id {
+            return Error(Invalid("wrong workload in \(id).json"))
+        }
+        list.push(mut rows, take row)
+    }
+    if list.is_empty(rows) { return Error(Invalid("empty mine index")) }
+    Ok(take rows)
+}
+
+fn count_text(n:Option[u64]) -> String {
+    match n { Some(v) => "\(v)", None => "—" }
+}
+
+fn mine_cell(text: String) -> String {
+    let mut single = ""
+    let mut escaped = ""
+    std.string.push_replaced(mut single,text,"\n"," ")
+    std.string.push_replaced(mut escaped,single,"|","\\|")
+    take escaped
+}
+
+fn receipt_digest(r:model.mine.WorkloadReceipt) -> Option[String] {
+    if option.is_some(r.state_digest) { clone(r.state_digest) } else { clone(r.output_digest) }
+}
+
+pub fn mine_markdown(rows:List[MineReceipt]) -> (String,String,u64) {
+    let mut findings: List[model.mine.JoinedFinding] = []
+    let mut table = "\n## Live portfolio\n\n| Workload | Host / P-core | Reference | instructions:u ± MAD | cycles:u ± MAD | Paired cycles B/A · MAD | Digest | Peak samples |\n|---|---|---|---:|---:|---|---|---:|\n"
+    let mut details = "\n## Evidence\n"
+    for r in rows {
+        string.push(mut details,"\n### \(r.id) · \(r.status)\n\n")
+        if let (Some(b),Some(a),Some(t)) = (r.candidate,r.reference,r.timing) {
+            let digest = option.unwrap_or(receipt_digest(b),"—")
+            let verdict = model.mine.digest_status_name(model.mine.pair_gate(b,a))
+            let mut ratio = ""
+            std.float.push_fixed64(mut ratio,t.median_cycle_ratio,4)
+            string.push(mut ratio," · ")
+            std.float.push_fixed64(mut ratio,t.relative_mad*100.0,2)
+            string.push(mut ratio, if t.cycles_qualification == mine.interleave.Qualified { "% accepted" } else { "% withheld" })
+            string.push(mut table,"| \(r.id) | \(r.host)/\(b.pinned_core) | \(mine_cell(a.peer_name)) | \(count_text(b.instructions_median)) ± \(count_text(b.instructions_mad)) | \(count_text(b.cycles_median)) ± \(count_text(b.cycles_mad)) | \(ratio) | \(verdict) | \(r.profile_samples) |\n")
+            string.push(mut details,"\(mine_cell(r.case_name)) · \(b.cpu_model) · \(t.rounds) pairs · epoch \(r.recorded)\n\nKit \u{60}\(b.kit_sha)\u{60} · source \u{60}\(b.source_sha)\u{60} · digest \u{60}\(digest)\u{60} (\(verdict))\n\n")
+            string.push(mut details,"Reference instructions \(count_text(a.instructions_median)), cycles \(count_text(a.cycles_median)). Candidate branch misses \(count_text(b.pmu.counters.branch_misses)).\n\n")
+            if model.mine.pair_gate(b,a) == model.mine.DigestMatched && t.digests_matched {
+                for f in r.findings {
+                    if f.workload_id == r.id { list.push(mut findings,clone(f)) }
+                }
+            }
+            if let Some(arm) = b.arm64_static {
+                string.push(mut details,"ARM64 static · \(arm.instructions) instructions, \(arm.neon) NEON.\n\n")
+            }
+            if let Some(wasm) = b.wasm32_digest {
+                string.push(mut details,"Wasm32 digest · \(wasm)\n\n")
+            }
+        } else {
+            string.push(mut table,"| \(r.id) | \(r.host) | \(r.status) | — | — | — | — | — |\n")
+        }
+        if let Some(s) = r.census {
+            string.push(mut details,"x86-64 static · \(s.instructions) instructions, scalar FP/int \(s.scalar_fp)/\(s.scalar_int), packed FP XMM/YMM \(s.packed_xmm)/\(s.packed_ymm), packed int XMM/YMM \(s.packed_int_xmm)/\(s.packed_int_ymm), stack stores/loads \(s.stack_stores)/\(s.stack_loads), dead spills \(s.dead_spill_stores), bounds \(s.bounds_checks), copies/bytes \(s.bulk_copies)/\(s.copied_bytes), calls \(s.calls), alloc \(s.allocator_calls), retain/release \(s.retain_calls)/\(s.release_calls), indirect \(s.indirect_branches).\n\n")
+        }
+        for msg in r.diagnostics { string.push(mut details,"- \(mine_cell(msg))\n") }
+    }
+    let veins = model.mine.cluster(findings)
+    let json = model.mine.render_veins_json(veins)
+    let md = model.mine.render_veins_markdown(veins)
+    ("\(md)\(table)\(details)",json,list.len(veins))
+}
+
+fn publish_mine(env:Env, path:String, d:Dir, rows:List[MineReceipt]) -> Result[Report, Fail] waits {
+    let (md,json,n) = mine_markdown(rows)
+    put(d,"veins.json",json)?
+    put(d,"VEINS.md",md)?
+    let mut inputs: List[model.coverage.Workload] = []
+    let mut findings: List[model.mine.JoinedFinding] = []
+    let mut kit = ""
+    for row in rows {
+        if let Some(receipt) = row.candidate {
+            if model.mine.digest_gate(receipt) == model.mine.DigestMatched {
+                if kit == "" { kit = clone(receipt.kit_sha) }
+                list.push(mut inputs, model.coverage.Workload(receipt: clone(receipt), observations: []))
+            }
+        }
+        for finding in row.findings { list.push(mut findings, clone(finding)) }
+    }
+    if kit != "" {
+        let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings)
+        put(d,"coverage.json",model.coverage.encode_coverage_json(matrix))?
+    }
+    if path == args.MINE_DIR {
+        let parent = mine_dir(env.data,"/workspace/notes/hirsel-perf-snapshots",true)?
+        put(parent,"VEINS.md",md)?
+        if kit != "" {
+            let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings)
+            put(parent,"coverage.json",model.coverage.encode_coverage_json(matrix))?
+        }
+    }
+    let mut s = "mine · \(list.len(rows)) receipts, \(n) ranked veins under \(path)\n"
+    for row in rows {
+        string.push(mut s,"\(row.id) \(row.host) \(row.status) · \(row.profile_samples) peak samples\n")
+        for msg in row.diagnostics { string.push(mut s,"  \(mine_cell(msg))\n") }
+    }
+    let mut report = said(s)
+    if n == 0 { report.refused = Some(Unavailable("no digest-verified findings reached the sample floor")) }
+    Ok(take report)
+}
+
+
+fn split_mine(s:String, sep:String) -> List[String] {
+    let mut at = 0u64
+    let mut xs: List[String] = []
+    while let Some((x,n)) = string.next_split(s,at,sep) {
+        at = n
+        list.push(mut xs,string.from(x))
+    }
+    take xs
+}
+
+fn join_mine(xs:List[String],sep:String) -> String {
+    let mut s = ""
+    std.string.join(mut s,xs,sep)
+    take s
+}
+
+fn kit_word(path:String) -> String {
+    if path == args.SHARED_KIT || path == "/home/sam/.cache/hirsel/self-host/hirsel" {
+        return "\"$HOME/.cache/hirsel/self-host/hirsel\""
+    }
+    let mut s = "'"
+    std.string.push_replaced(mut s,path,"'","'\\''")
+    string.push(mut s,"'")
+    take s
+}
+
+fn ssh_args(box:String,cmd:String) -> List[String] {
+    let argv = mine.fanout.build_ssh_argv(box,cmd)
+    clone(list.slice(argv,1,list.len(argv)))
+}
+
+fn on_box(env:Env,box:String,cmd:String,seconds:u64) -> Result[String,Fail] waits {
+    exec(env,SSH,ssh_args(box,cmd),"",seconds)
+}
+
+type Machine {
+    model:String,
+    topo:mine.pcore.Topology,
+    inputs:List[String],
+    load:u64,
+    busy:List[u64]
+}
+
+fn cabinet(env:Env,box:String) -> Result[Machine,Fail] waits {
+    let probe =
+        #|set -eu
+        #|awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo
+        #|awk '/Cpus_allowed_list/{print $2}' /proc/self/status
+        #|if test -r /sys/devices/cpu_core/cpus; then head -1 /sys/devices/cpu_core/cpus; else echo -; fi
+        #|awk '{printf "%.0f\n",$1*1000}' /proc/loadavg
+        #|for t in /sys/devices/system/cpu/cpu[0-9]*/topology; do
+        #|  n=$(basename "$(dirname "$t")")
+        #|  read -r c <"$t/core_id"; read -r p <"$t/physical_package_id"; read -r s <"$t/thread_siblings_list"
+        #|  echo "cpu ${n#cpu} $c $p $s"
+        #|done
+        #|ps -eLo psr=,stat= | awk '$2~/^R/{print "busy",$1}' | sort -u
+        #|cd "$HOME/.cache/hirsel-bench-peers" || exit 0
+        #|for d in sources/* codecs http-src parquet; do if test -d "$d"; then echo "input $d"; fi; done
+    let raw = on_box(env,box,probe,15)?
+    let xs = split_mine(string.trim(raw),"\n")
+    if list.len(xs)<5 { return Error(Unavailable("incomplete CPU topology on \(box)")) }
+    let mut files: List[mine.pcore.SysfsCpuFile] = []
+    let mut inputs: List[String] = []
+    let mut busy: List[u64] = []
+    for line in xs {
+        let f = split_mine(line," ")
+        if list.len(f)==5 && f[0]=="cpu" {
+            let cpu = int.parse_uint(f[1],10) ?=> |_| Producer("invalid cpu \(line)")
+            list.push(mut files,mine.pcore.SysfsCpuFile(cpu_id:cpu,core_id_text:clone(f[2]),package_id_text:clone(f[3]),capacity_text:None,thread_siblings_list:clone(f[4])))
+        }
+        if list.len(f)==2 && f[0]=="input" { list.push(mut inputs,clone(f[1])) }
+        if list.len(f)==2 && f[0]=="busy" {
+            if let Ok(n) = int.parse_uint(f[1],10) { list.push(mut busy,n) }
+        }
+    }
+    let snap = mine.pcore.SysfsCpuSnapshot(host:clone(box),cpuinfo_model:clone(xs[0]),allowed_cpus_text:clone(xs[1]),cpu_core_cpus_text:if xs[2]=="-" { None } else { Some(clone(xs[2])) },cpu_atom_cpus_text:None,per_cpu:take files)
+    let topo = mine.pcore.parse_topology(snap) ?=> |why| Unavailable(clone(why))
+    Ok(Machine(model:clone(xs[0]),topo:take topo,inputs:take inputs,load:int.parse_uint(xs[3],10) ?=> |_| Producer("invalid load on \(box)"),busy:take busy))
+}
+
+type Fixture {
+    name:String,
+    root:String,
+    build:String,
+    timed:String,
+    profile:String,
+    peer:String,
+    reference:String
+}
+
+fn fixture(id:String) -> Option[Fixture] {
+    let (name,root,build,timed,profile,peer,reference) = match id {
+        "json" => ("sums-plain/decode","sources/json","sums --grant Stdout","plain decode 120","plain decode 68000","$p/json-serde/json-serde-peer sums-plain decode 120","serde_json"),
+        "codecs" => ("flate/decompress-deflate-1m","codecs","flate-src/hirsel --dir \"$p/codecs/flate-data\" --grant Clock --grant Stdout","decode raw dec/deflate-1m.bin 40","decode raw dec/deflate-1m.bin 12000","$p/codecs/peer_libdeflate decode raw $p/codecs/flate-data/dec/deflate-1m.bin 40","libdeflate"),
+        "awfy_langarena" => ("AWFY Richards","sources/awfy","hirsel --set build.root_limit=67108864","Richards 1 80 10000","Richards 1 28000 10000","$p/awfy-rust/awfy-rust-harness Richards 1 80","AWFY rustc -O"),
+        "compiler" => ("hjq/no-op release build","sources/hjq",". --grant Stdin --grant Stdout --grant Stderr --dir .","","","","shared compiler"),
+        "store_keynote2" => ("store/r3 (including setup)","sources/store-","programs/store --package-store vendor --frozen --entry store@1/bench/main --dir . --grant Clock --grant Random --grant Tasks --grant Stdout --set build.root_limit=1073741824","R3","R3","$p/store-redb/store-redb-peer r3","redb 2.6"),
+        "http" => ("H1 plaintext · 16 requests","http-src","server --approve sha256:10311fb56cd9c78f41adb350dc1a27f2610c778e9c4c38091e48886812e6db1e","$port 512 60000","","$p/http-axum/axum-peer plain $port","Axum H1"),
+        "physics" => ("crowd/scene-0 16 characters, 128 bodies","sources/physics","bench --entry local/physics_bench@0/crowd/main --grant Clock --grant Stdout","16 60 0 1","16 8000 0 1","","shared physics"),
+        "public_crypto" => ("X25519 agreement, checked vector","sources/public_crypto","bench","x25519 1200","x25519 220000","","shared X25519"),
+        "parquet" => ("taxi/zstd/proj","parquet","build/stage/driver --locked --set build.root_limit=25769803776 --set build.workers=1 --dir . --grant Stdout --grant Tasks --grant Clock","","","$p/parquet/build/bin/pqrs taxi proj zstd 1 0 1 $p/parquet/repo/data/taxi-zstd.parquet /dev/null $p/parquet/repo/datasets/MANIFEST.json","Arrow Rust"),
+        _ => return None,
+    }
+    Some(Fixture(name:name,root:root,build:build,timed:timed,profile:profile,peer:peer,reference:reference))
+}
+
+fn has_inputs(m:Machine,root:String) -> bool {
+    for s in m.inputs {
+        if s==root || root=="sources/store-" && string.starts_with(s,root) { return true }
+    }
+    false
+}
+
+fn mine_axis(a:model.vocab.Axis) -> model.vocab.Axis { clone(a) }
+
+type MineJob: send {
+    box:String, id:String, cpu:u64, cpu_model:String, load:u64, hybrid:bool,
+    scratch:String, kit:String, base:String, compare:bool, rounds:u64, mirror:bool
+}
+
+fn job_prefix(j:MineJob, f:Fixture) -> String {
+    let root = if j.id == "store_keynote2" {
+        "$(ls -td \"$p\"/sources/store-* | head -1)"
+    } else { "\"$p/\(f.root)\"" }
+    let head =
+        #|set -eu
+        #|export LC_ALL=C HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
+        #|p="$HOME/.cache/hirsel-bench-peers"
+    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\nsrc=\(root)\nh=\(kit_word(j.kit))\na=\(kit_word(j.base))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
+}
+
+fn measure_cmd(j:MineJob,f:Fixture) -> String {
+    let pin = join_mine(mine.interleave.pin_command(j.cpu,[]).argv," ")
+    let mut events:List[String] = []
+    for e in required_events() {
+        list.push(mut events, if j.hybrid { host.counters.on_core(e) } else { clone(e) })
+    }
+    let perf = "\(pin) perf stat --no-big-num -x ';' -o counts -e \(join_mine(events,",")) --"
+    let mut s = job_prefix(j,f)
+    string.push(mut s,
+        #|mkdir -p "$d"/plain "$d"/marked "$d"/base
+        #|cd "$src"
+        #|test -x "$h" || { echo "missing kit $h" >&2; exit 1; }
+        #|head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1
+        #|head -1 "$(dirname "$a")/revision" 2>/dev/null || sha256sum "$a" | cut -d' ' -f1
+        #|find . -type f \( -name '*.hirsel' -o -name hirsel.hdata -o -name hirsel.lock \) -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+    )
+    string.push(mut s,"\n")
+    let use_base = j.compare || f.peer==""
+    if j.id != "compiler" {
+        string.push(mut s,"\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
+        if use_base {
+            if j.kit == j.base { string.push(mut s,"cp \"$d/plain/app\" \"$d/base/app\"\n") }
+            else { string.push(mut s,"\"$a\" build \(f.build) --release -o \"$d/base/app\" >&2\n") }
+        }
+    }
+    string.push(mut s,"cd \"$d\"\n")
+    if j.id=="store_keynote2" { string.push(mut s,"printf xx >gate\n") }
+    if j.id=="parquet" {
+        string.push(mut s,"ln \"$p/parquet/repo/data/taxi-zstd.parquet\" taxi.parquet\nprintf 'read zstd 1 0 1 taxi.parquet 131072\\ncols tpep_pickup_datetime trip_distance fare_amount total_amount\\n' >mode.txt\n")
+    }
+    if j.id=="http" { string.push(mut s,"port=$((31000+$$%8000))\n") }
+    for (_,arm) in mine.interleave.schedule_arms(j.rounds) {
+        let b = arm == mine.interleave.CandidateB
+        let image = if b { "plain/app" } else { "base/app" }
+        let target = if b || use_base { "\(image) \(f.timed)" } else { clone(f.peer) }
+        string.push(mut s,"printf '\\n@sample\\n'\n")
+        if j.id=="compiler" {
+            let compiler = if b { "$h" } else { "$a" }
+            string.push(mut s,"(cd \"$src\" && \(pin) perf stat --no-big-num -x ';' -o \"$d/counts\" -e \(join_mine(events,",")) -- \"\(compiler)\" build \(f.build) --release -o \"$d/\(image)\" >&2)\n\(image) -nc '[1.5,2.5,-1.5,-2.5,1.2] | map(round)' >answer\n")
+        } else if j.id=="http" {
+            string.push(mut s,"port=$((port+1))\n\(perf) timeout 2 \(target) >/dev/null & srv=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-16]\" >answer\nwait \"$srv\" || test $? = 124\n")
+        } else {
+            string.push(mut s,"\(perf) \(target) >answer\n")
+        }
+        string.push(mut s,"tail -c 8192 answer\nprintf '\\n@counts\\n'\ncat counts\n")
+    }
+    take s
+}
+
+fn required_events() -> List[String] {
+    ["cycles:u","instructions:u","branch-misses:u"]
+}
+
+
+fn digest_fields(d:std.json.Json, keys:List[String]) -> Result[String,String] {
+    let mut s = ""
+    for k in keys {
+        if let Ok(v) = std.json.u64_field(d,k) {
+            string.push(mut s,"\(k)=\(v)\n")
+        } else if let Ok(v) = std.json.text_field(d,k) {
+            string.push(mut s,"\(k)=\(v)\n")
+        } else { return Error("missing oracle field \(k)") }
+    }
+    Ok(take s)
+}
+
+fn parquet_answer(answer:String) -> Result[String,String] {
+    let mut parts:List[String] = []
+    if string.starts_with(answer,"{") {
+        region g {
+            let d = std.json.parse(g,answer) ?=> |_| "invalid Arrow result"
+            let sums = std.json.object_field(d,"sums") ?=> |_| "missing sums"
+            let n = std.json.u64_field(sums,"rows") ?=> |_| "missing row count"
+            list.push(mut parts,"rows=\(n)")
+            let cols = std.json.object_field(sums,"cols") ?=> |_| "missing columns"
+            for c in ["tpep_pickup_datetime","trip_distance","fare_amount","total_amount"] {
+                let Some(std.json.Arr(vs)) = std.json.field(cols,c) else { return Error("missing \(c)") }
+                let mut values: List[String] = []
+                for v in vs {
+                    let Some(value) = std.json.as_u64(v) else { return Error("invalid \(c) value") }
+                    list.push(mut values,"\(value)")
+                }
+                list.push(mut parts,"\(c)=\(join_mine(values,","))")
+            }
+        }
+    } else {
+        for line in split_mine(answer,"\n") {
+            if string.starts_with(line,"rows=") { parts = split_mine(string.trim(line)," ") }
+        }
+    }
+    if list.len(parts)!=5 { return Error("incomplete projection result") }
+    list.sort_ordered(mut parts)
+    Ok(join_mine(parts," "))
+}
+
+fn oracle(id:String,answer:String) -> Result[String,String] {
+    if id=="parquet" { return parquet_answer(answer) }
+    if id=="json" || id=="codecs" || id=="public_crypto" {
+        region g {
+            let doc = std.json.parse(g,answer) ?=> |_| "invalid \(id) answer"
+            if id=="json" { return digest_fields(doc,["rows","bytes"]) }
+            if id=="public_crypto" { return digest_fields(doc,["workload","operations","bytes_per_op"]) }
+            return digest_fields(doc,["bytes","members","crc32","adler32"])
+        }
+    }
+    if id=="awfy_langarena" && (answer=="verified" || string.contains(answer,"Richards: iterations=1 runtime:") && string.contains(answer,"Total Runtime:") && !string.contains(answer,"incorrect")) {
+        return Ok("AWFY Richards verified")
+    }
+    if id=="compiler" && answer=="[2,3,-2,-3,1]" { return Ok(clone(answer)) }
+    if id=="physics" {
+        if let Some((_,value)) = string.split_once(answer,"digest=") {
+            let n = int.parse_uint(string.trim(value),10) ?=> |_| "invalid scene digest"
+            return Ok("\(n)")
+        }
+    }
+    if id=="http" {
+        let mut expected = ""
+        for _ in 0u64 .. 16u64 { string.push(mut expected,"Hello, World!") }
+        if answer==expected { return Ok(take expected) }
+    }
+    if id=="store_keynote2" {
+        for line in split_mine(answer,"\n") {
+            let words = split_mine(line," ")
+            if list.len(words)>=3 && words[0]=="DONE" { return Ok(clone(words[1])) }
+        }
+    }
+    Error("unverified \(id) answer: \(answer)")
+}
+
+pub fn mine_digest(id:String,answer:String) -> Result[String,String] {
+    let canonical = oracle(id,string.trim(answer))?
+    if string.is_empty(canonical) { return Error("empty digest input") }
+    Ok(std.sha256.hex(string.as_bytes(canonical)))
+}
+
+type Trial {
+    cycles:u64, insns:u64, misses:u64, digest:String
+}
+
+fn trial(id:String,raw:String) -> Result[Trial,String] {
+    let Some((answer,counts)) = string.split_once(raw,"\n@counts\n") else { return Error("missing perf counters") }
+    let digest = mine_digest(id,answer)?
+    let xs = host.counters.parse_either(counts,required_events()) ?=> |e| host.counters.count_error_text(e)
+    if xs[0].value==0 || xs[1].value==0 { return Error("empty perf window") }
+    Ok(Trial(cycles:xs[0].value,insns:xs[1].value,misses:xs[2].value,digest:take digest))
+}
+
+fn median_mad(xs:List[u64]) -> (u64,u64) {
+    let m = model.stats.median_lower(clone(xs))
+    let mut delta:List[u64] = []
+    for x in xs { list.push(mut delta,order.max(m,x)-order.min(m,x)) }
+    (m,model.stats.median_lower(take delta))
+}
+
+fn arm_receipt(j:MineJob,w:mine.manifest.Workload,kit:String,source:String,label:String,mode:model.vocab.PeerMode,values:List[Trial]) -> model.mine.WorkloadReceipt {
+    let mut cycles:List[u64] = []
+    let mut insns:List[u64] = []
+    let mut misses:List[u64] = []
+    let mut status:model.mine.DigestStatus = DigestMatched
+    for v in values {
+        list.push(mut cycles,v.cycles)
+        list.push(mut insns,v.insns)
+        list.push(mut misses,v.misses)
+        if v.digest!=values[0].digest { status=DigestMismatch }
+    }
+    let (c,cm) = median_mad(cycles)
+    let (i,im) = median_mad(insns)
+    let mut pmu = model.mine.no_pmu()
+    pmu.instructions=Some(i)
+    pmu.cycles=Some(c)
+    pmu.branch_misses=Some(model.stats.median_lower(take misses))
+    let state = w.digest_mode == mine.manifest.StateDigest
+    model.mine.WorkloadReceipt(workload_id:clone(j.id),axis:mine_axis(w.axis),kit_sha:clone(kit),source_sha:clone(source),cpu_model:clone(j.cpu_model),pinned_core:j.cpu,digest_status:status,output_digest:if state { None } else { Some(clone(values[0].digest)) },state_digest:if state { Some(clone(values[0].digest)) } else { None },peer_name:clone(label),peer_mode:mode,instructions_median:Some(i),instructions_mad:Some(im),cycles_median:Some(c),cycles_mad:Some(cm),pmu:model.mine.pmu(pmu),arm64_static:None,wasm32_digest:None)
+}
+
+fn timed_receipt(j:MineJob,w:mine.manifest.Workload,f:Fixture,raw:String,now:u64) -> Result[MineReceipt,String] {
+    let blocks = split_mine(raw,"\n@sample\n")
+    if list.len(blocks)!=1+j.rounds*2 { return Error("incomplete interleaved run") }
+    let ids = split_mine(string.trim(blocks[0]),"\n")
+    if list.len(ids)!=3 { return Error("missing source or kit identity") }
+    let mut a:List[Trial]=[]
+    let mut b:List[Trial]=[]
+    let mut r = empty_receipt(j.id,j.box,now)
+    r.case_name=clone(f.name)
+    for i in 0u64 .. j.rounds {
+        let x=trial(j.id,blocks[1+2*i])?
+        let y=trial(j.id,blocks[2+2*i])?
+        list.push(mut r.rounds,mine.interleave.PairSample(round:i,a_cycles:x.cycles,b_cycles:y.cycles,a_instructions:x.insns,b_instructions:y.insns,a_digest:clone(x.digest),b_digest:clone(y.digest)))
+        list.push(mut a,take x)
+        list.push(mut b,take y)
+    }
+    let t = mine.interleave.evaluate_interleaved_ab(j.id,j.cpu,j.load,r.rounds,mine.interleave.DEFAULT_MAX_MAD)
+    let external = !j.compare && f.peer!=""
+    let label = if j.compare { "base kit" } else { clone(f.reference) }
+    let mode:model.vocab.PeerMode = if external && w.peer_is_simd { SIMD } else { Native }
+    let reference = arm_receipt(j,w,if external { "external" } else { clone(ids[1]) },ids[2],label,mode,a)
+    let run = arm_receipt(j,w,ids[0],ids[2],label,mode,b)
+    let checked = model.mine.compare_peer(run,reference)
+    r.status = if checked.receipt.digest_status==model.mine.DigestMatched && t.digests_matched { "measured" } else { "digest mismatch" }
+    if !j.compare && f.peer=="" {
+        list.push(mut r.diagnostics,"\(w.peer_label) unavailable for this case. A and B use the shared kit for repeatability.")
+    }
+    if t.cycles_qualification!=mine.interleave.Qualified { list.push(mut r.diagnostics,clone(t.reason)) }
+    r.reference=Some(take reference)
+    r.candidate=Some(clone(checked.receipt))
+    r.timing=Some(take t)
+    Ok(take r)
+}
+
+
+fn profile_cmd(j:MineJob,f:Fixture) -> String {
+    let pin = join_mine(mine.interleave.pin_command(j.cpu,[]).argv," ")
+    let mut s = job_prefix(j,f)
+    string.push(mut s,"cd \"$src\"\n\"$h\" build \(f.build) --release --prof-markers --emit-evidence --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n")
+    string.push(mut s,
+        #|if readelf -WS marked/app | grep -q '\.debug_hirsel_remarks'; then
+        #|  cp marked/app xray
+        #|else
+        #|  objcopy --dump-section .debug_hirsel_remarks=remarks marked/.build-id/*/*.debug debug-copy
+        #|  objcopy --add-section .debug_hirsel_remarks=remarks marked/app xray
+        #|fi
+        #|read -r max < /proc/sys/kernel/perf_event_max_sample_rate
+        #|hz=$((max > 4000 ? 3000 : max * 3 / 4))
+    )
+    string.push(mut s,"\n")
+    if j.id=="parquet" {
+        string.push(mut s,"printf 'read zstd 1 0 25 taxi.parquet 131072\\ncols tpep_pickup_datetime trip_distance fare_amount total_amount\\n' >mode.txt\n")
+    }
+    if j.id=="http" {
+        string.push(mut s,"port=$((41000+$$%8000))\n\(pin) \"$h\" prof exec ./plain/app --duration 3 --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-1000]\" >/dev/null\nwait \"$profiler\" || test -s run.hprof\n")
+    } else {
+        string.push(mut s,"\(pin) \"$h\" prof exec ./plain/app --out run.hprof --set host.prof.cpu_hz=$hz -- \(f.profile) >&2\n")
+        string.push(mut s,"\"$h\" prof costs run.hprof --limit 100000 --json > costs.json\n\"$h\" prof top run.hprof --by self --limit 100000 --json > top.json\n")
+    }
+    take s
+}
+
+fn cross_cmd(j:MineJob, f:Fixture, wasm:bool) -> String {
+    let mut s = job_prefix(j,f)
+    string.push(mut s,"cd \"$src\"\n")
+    if wasm {
+        let pkg = split_mine(f.build," ")
+        string.push(mut s,"\"$h\" build \(pkg[0]) --release --emit wasm --target \(mine.cross_isa.TARGET_WASM32) -o \"$d/app.wasm\" >&2\ncd \"$d\"\nwasmtime app.wasm \(f.timed)\n")
+    } else {
+        string.push(mut s,"\"$h\" build \(f.build) --release --target \(mine.cross_isa.TARGET_ARM64) -o \"$d/arm\" >&2\n")
+    }
+    take s
+}
+
+type RemoteRun:send {
+    job:MineJob, raw:String, profile:bool, arm:bool, wasm:Option[String], issues: List[String]
+}
+
+fn remote_run(take env:Env,take j:MineJob) -> RemoteRun waits {
+    let mut r = RemoteRun(job:clone(j),raw:"",profile:false,arm:false,wasm:None,issues:[])
+    let Some(f) = fixture(j.id) else {
+        list.push(mut r.issues,"No staged benchmark command for \(j.id)")
+        return take r
+    }
+    let Ok(text) = need_text(env.briefs,"tools/pick-box.reserved",1048576) else {
+        list.push(mut r.issues,"could not recheck host reservations")
+        return take r
+    }
+    let active = mine.fanout.parse_reservations(text,core.host.wall_ms(env.c)/1000)
+    if list.contains(mine.fanout.active_reserved_hosts(active),j.box) {
+        list.push(mut r.issues,"host reserved after planning")
+        return take r
+    }
+    match on_box(env,j.box,measure_cmd(j,f),if j.compare { 80u64 } else { 180u64 }) {
+        Ok(take raw) => { r.raw = take raw },
+        Error(e) => {
+            list.push(mut r.issues,"measurement: \(fail_text(e))")
+            return take r
+        },
+    }
+    if j.id=="compiler" {
+        list.push(mut r.issues,"No X-ray twin for the shared compiler binary. Counters cover compilation, the digest covers the built hjq query.")
+    } else {
+        match on_box(env,j.box,profile_cmd(j,f),if j.compare { 90u64 } else { 180u64 }) {
+            Ok(_) => { r.profile = true },
+            Error(e) => list.push(mut r.issues,"profile: \(fail_text(e))"),
+        }
+    }
+    if j.mirror {
+        match on_box(env,j.box,cross_cmd(j,f,false),60) {
+            Ok(_) => { r.arm = true },
+            Error(e) => list.push(mut r.issues,"ARM64: \(fail_text(e))"),
+        }
+        match on_box(env,j.box,cross_cmd(j,f,true),60) {
+            Ok(take output) => { r.wasm = Some(take output) },
+            Error(e) => list.push(mut r.issues,"Wasm32: \(fail_text(e))"),
+        }
+    }
+    take r
+}
+
+fn image_bytes(env:Env,j:MineJob,path:String) -> Result[Bytes,String] waits {
+    let cmd = "cd $HOME/.cache/hirsel-scratch/\(j.scratch) && cat \(path)"
+    let run = spawn_bounded(env,SSH,ssh_args(j.box,cmd),"",45,134217728) ?=> |e| fail_text(e)
+    if !host.command.clean(run) || list.is_empty(run.stdout.data) {
+        return Error("missing or oversized \(path) from \(j.box)")
+    }
+    Ok(clone(run.stdout.data))
+}
+
+fn static_image(raw:Bytes) -> Result[model.mine.StructuralSummary,String] {
+    let image = runners.census.census_elf(raw,[])?
+    Ok(runners.census.summary(image))
+}
+
+fn analyze_mine(env:Env, d:Dir, remote:RemoteRun, mut r:MineReceipt) -> Result[(),String] waits {
+    let j = view remote.job
+    let Some(original) = r.candidate else { return Ok(()) }
+    let mut b = clone(original)
+    if let Some(output) = remote.wasm {
+        match mine_digest(j.id,output) {
+            Ok(digest) => {
+                let x = option.unwrap_or(receipt_digest(b),"")
+                b.wasm32_digest=Some(clone(digest))
+                if mine.cross_isa.verify_wasm_digest(x,digest)!=mine.cross_isa.DigestMatched {
+                    b.digest_status=DigestMismatch
+                    r.status="Wasm32 digest mismatch"
+                    list.push(mut r.diagnostics,"Wasm32 answer differs from x86-64")
+                }
+            },
+            Error(e) => list.push(mut r.diagnostics,"Wasm32 digest: \(e)"),
+        }
+    }
+    if remote.arm {
+        match image_bytes(env,j,"arm") {
+            Ok(data) => match static_image(data) {
+                Ok(summary) => { b.arm64_static=Some(summary) },
+                Error(e) => list.push(mut r.diagnostics,"ARM64 census: \(e)"),
+            },
+            Error(e) => list.push(mut r.diagnostics,"ARM64: \(e)"),
+        }
+    }
+    r.candidate=Some(clone(b))
+    if j.id=="compiler" { return Ok(()) }
+    let plain = image_bytes(env,j,"plain/app")?
+    match static_image(plain) {
+        Ok(summary) => { r.census = Some(summary) },
+        Error(e) => list.push(mut r.diagnostics,"census: \(e)"),
+    }
+    if !remote.profile { return Ok(()) }
+    let marked = image_bytes(env,j,"xray")?
+    let costs = image_bytes(env,j,"costs.json")?
+    let top = image_bytes(env,j,"top.json")?
+    let equal = runners.mine_census.marker_images_equal(plain,marked)?
+    if !equal {
+        list.push(mut r.diagnostics,"Marker code differs. The profile and counters use the plain release image.")
+    }
+    let Some(peer) = r.reference else { return Error("missing reference receipt") }
+    let comparison = model.mine.compare_peer(b,peer)
+    let joined = runners.mine_census.join_costs(plain,marked,Some(clone(marked)),costs,Some(top)) ?=> |e| runners.mine_census.error_text(e)
+    let findings = runners.mine_census.findings(joined,comparison)?=> |e| e
+    for finding in findings {
+        r.profile_samples=order.max(r.profile_samples,finding.samples)
+        list.push(mut r.findings,clone(finding))
+    }
+    if r.profile_samples < model.mine.SAMPLE_TARGET { list.push(mut r.diagnostics,"No function reached \(model.mine.SAMPLE_TARGET) samples.") }
+    Ok(())
+}
+
+fn finish_mine(env:Env,d:Dir,remote:RemoteRun,w:mine.manifest.Workload) -> MineReceipt waits {
+    let j = view remote.job
+    let mut r = empty_receipt(j.id,j.box,env.now)
+    if let Some(f) = fixture(j.id) {
+        if remote.raw!="" {
+            match timed_receipt(j,w,f,remote.raw,env.now) {
+                Ok(take row) => { r = take row },
+                Error(e) => list.push(mut r.diagnostics,"invalid measurement: \(e)"),
+            }
+            if let Error(e) = put(d,"\(j.id).stat",remote.raw) { list.push(mut r.diagnostics,fail_text(e)) }
+        }
+        if let Error(e) = analyze_mine(env,d,remote,mut r) { list.push(mut r.diagnostics,"evidence: \(e)") }
+        if let Error(e) = on_box(env,j.box,"rm -rf -- \"$HOME/.cache/hirsel-scratch/\(j.scratch)\"",15) {
+            list.push(mut r.diagnostics,"scratch cleanup: \(fail_text(e))")
+        }
+    }
+    for msg in remote.issues { list.push(mut r.diagnostics,clone(msg)) }
+    take r
+}
+
+
+fn work_case(plan:mine.driver.MineSweepPlan,id:String) -> Result[mine.manifest.Workload,Fail] {
+    for w in plan.selected_workloads {
+        if w.id==id { return Ok(clone(w)) }
+    }
+    Error(Invalid("unplanned workload \(id)"))
+}
+
+fn sweep(env:Env,planned:mine.driver.MineSweepPlan,path:String,compare:bool,plan_only:bool) -> Result[Report,Fail] waits {
+    let mut plan = clone(planned)
+    if plan_only { return Ok(said(mine.driver.render_sweep_plan(plan))) }
+    let mut machines:Map[String,Machine] = map.new()
+    let mut info = ""
+    for box in planned.fanout.available_hosts {
+        match cabinet(env,box) {
+            Ok(take m) => map.put(mut machines,clone(box),take m),
+            Error(e) => string.push(mut info,"\(box) topology unavailable: \(fail_text(e))\n"),
+        }
+    }
+    if map.len(machines)==0 { return Error(Unavailable(info)) }
+    let mut jobs:List[MineJob]=[]
+    let mut used:Map[String,List[u64]]=map.new()
+    let run_id = core.host.mono_ns(env.c)
+    for i in 0u64 .. list.len(planned.fanout.assignments) {
+        let a = view planned.fanout.assignments[i]
+        let w = work_case(planned,a.workload_id)?
+        let mut target=clone(a.host)
+        let mut score= int.U64_MAX
+        for box in planned.fanout.available_hosts {
+            let Some(m)=map.get(machines,box) else { continue }
+            let mut weight = if box==a.host { 0u64 } else { 1u64 }
+            if let Some(f) = fixture(a.workload_id) {
+                if !has_inputs(m,f.root) { weight+=1000 }
+            }
+            if let Some(cpus) = map.get(used,box) { weight+=list.len(cpus) }
+            if weight<score { score=weight; target=clone(box) }
+        }
+        let Some(m) = map.get(machines,target) else { return Error(Unavailable("no topology for \(target)")) }
+        let mut busy = clone(m.busy)
+        let mut assigned: List[u64]=[]
+        if let Some(cpus) = map.get(used,target) {
+            for cpu in cpus { list.push(mut busy,cpu); list.push(mut assigned,cpu) }
+        }
+        let mut topo = clone(m.topo)
+        let mut free:List[mine.pcore.CoreEntry] = []
+        for core in m.topo.cores {
+            if !list.contains(assigned,core.cpu_id) { list.push(mut free,clone(core)) }
+        }
+        topo.cores=take free
+        let core = mine.pcore.select_pcore(topo,busy) ?=> |why| Unavailable(clone(why))
+        for entry in topo.cores {
+            if entry.core_id==core.core_id && entry.package_id==core.package_id { list.push(mut assigned,entry.cpu_id) }
+        }
+        map.put(mut used,clone(target),take assigned)
+        plan.fanout.assignments[i].host=clone(target)
+        string.push(mut info,"  \(w.id) · \(target) · taskset -c \(core.cpu_id) setarch -R · \(m.topo.kind==mine.pcore.HybridIntel) hybrid\n")
+        list.push(mut jobs,MineJob(box:take target,id:clone(w.id),cpu:core.cpu_id,cpu_model:clone(m.model),load:m.load,hybrid:m.topo.kind==mine.pcore.HybridIntel,scratch:"mine-\(run_id)-\(w.id)",kit:clone(plan.fanout.kit_path),base:clone(plan.fanout.base_kit),compare:compare,rounds:mine.interleave.MIN_INTERLEAVED_ROUNDS,mirror:w.cross_isa_mirror))
+    }
+    let d = mine_dir(env.data,path,true)?
+    let mut pending:TaskSet[RemoteRun] = task.set(list.len(jobs)) ?=> |_| Unavailable("cannot schedule mining jobs")
+    for j in jobs {
+        let _ = task.add(mut pending,task.spawn(env.tasks,bytes 33554432,clone(env),clone(j),remote_run))
+    }
+    let mut rows:List[MineReceipt]=[]
+    let mut ids:List[String]=[]
+    for _ in jobs {
+        match task.next(mut pending,Never) {
+            Done(_,Ok(take run)) => {
+                let w=work_case(plan,run.job.id)?
+                let row=finish_mine(env,d,run,w)
+                put(d,"\(row.id).json",model.measurement.json(row))?
+                list.push(mut ids,clone(row.id))
+                list.push(mut rows,take row)
+            },
+            Done(_,Error(Failed(causes))) => return Error(Producer(std.task.causes_text(causes))),
+            Done(_,Error(Cancelled(..))) | TimedOut | Empty => return Error(Producer("lost mining job")),
+        }
+    }
+    put(d,"index.json",model.measurement.json(ids))?
+    publish_mine(env,path,d,rows)
+}
+
