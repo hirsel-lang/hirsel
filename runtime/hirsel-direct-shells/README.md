@@ -1492,7 +1492,8 @@ records may follow in either version, in any order:
 | 6 | any | `kdf` | permanent key document: empty `Token`, `never` |
 | 7 | 0, 1 | `kdf` | key document |
 
-Set 3 is a closed list. A bucket holder is a version-2 seat.
+Set 3 is a closed list, defined in `../hirsel-launcher-shell/native/seat_rights.hirsel`. A
+bucket holder is a version-2 seat.
 
 | Number | Policy | Value | Seat | Read through |
 |---:|---|---|---|---|

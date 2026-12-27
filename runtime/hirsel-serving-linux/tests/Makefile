@@ -17,7 +17,7 @@ KIT := $(dir $(HIRSEL))
 COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-serving-linux/platform/linux.hirsel runtime/hirsel-linux-custody/*.hirsel \
     runtime/hirsel-rt-host/native/linux_amd64.hirsel \
     runtime/hirsel-rt-tls/bare/sha256.hirsel runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel \
-    runtime/hirsel-launcher-shell/native/resolve_names.hirsel
+    runtime/hirsel-launcher-shell/native/{resolve_names,seat_rights}.hirsel
 
 .PHONY: packed-tree
 packed-tree:
@@ -118,6 +118,7 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
+	cc -std=c11 -O1 -Wall -Wextra -Werror $(HERE)/seat_rights.c $(OUT)/direct/runtime.o -pthread -Wl,-z,noexecstack -o $(OUT)/seat-rights
 	cat runtime/hirsel-direct-shells/context_prefix.inc $(HERE)/keys.hirsel > $(OUT)/keys.hirsel
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(OUT)/keys.hirsel > $(OUT)/keys.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_map_keys $(OUT)/keys.o > $(OUT)/map-keys
@@ -126,6 +127,7 @@ packed: serving-layout-guard
 	(
 	    cd $(OUT)
 	    ./laws
+	    ./laws 2 | ./seat-rights
 	    ./plan ./pack-worker
 	    # Only an ancestor of the worker may open its memory, so this shell opens it.
 	    place_keys() {

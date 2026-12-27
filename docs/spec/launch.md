@@ -6371,7 +6371,7 @@ transfer never share a transfer number. It offers only while no fork runs and no
 transfer waits. The Catalog answers with `Request::ForkLinkDecision(transfer, attempt,
 generation, refusal)`: `None` starts the worker with the bucket coordinates and its link
 descriptors (`ForkReader::{Place, Code}`, `BucketFounder::{Place, Code}`, set-3 fields
-`FORK_PLACE_LINK` and `FORK_CODE_LINK`) and no credential; any other decision, a lost
+`SeatForkPlace` and `SeatForkCode`) and no credential; any other decision, a lost
 helper or a Catalog restart closes every pair and answers the dispatch empty. A dispatch
 under tape, without a helper, bucket or checkpoint custody record, or for another custody
 tenant gets its digest alone with no offer. See [Fork links](fleet.md#the-seats-journal-slot).
@@ -6379,13 +6379,15 @@ tenant gets its digest alone with no offer. See [Fork links](fleet.md#the-seats-
 <a id="journal-slot-right"></a>
 
 **Journal slot right.** A streamed [Fleet seat](fleet.md#the-seats-journal-slot)
-carries three connected Unix stream descriptors as one right, in fixed order:
+carries three connected Unix stream descriptors as one right, in fixed order. The launcher
+and the child's runtime take every set-3 field and these descriptors from one table,
+`runtime/hirsel-launcher-shell/native/seat_rights.hirsel`:
 
 | Slot position | Dedicated fd | Set-3 field | Role |
 |---|---|---|---|
-| 1 | `10` | `10` (`SEAT_JOURNAL_DATA`) | Attachment and frame chunks |
-| 2 | `11` | `11` (`SEAT_JOURNAL_CONTROL`) | Head, settle, fence and detach reports toward the helper, and grants, acknowledgements, polls, settle requests and terminal outcomes back to the child |
-| 3 | `14` | `13` (`SEAT_JOURNAL_OBJECT`) | Object link: object requests from the Place to the helper's lane pool and their replies back to the Place |
+| 1 | `10` | `10` (`SeatJournalData`) | Attachment and frame chunks |
+| 2 | `11` | `11` (`SeatJournalControl`) | Head, settle, fence and detach reports toward the helper, and grants, acknowledgements, polls, settle requests and terminal outcomes back to the child |
+| 3 | `14` | `13` (`SeatJournalObject`) | Object link: object requests from the Place to the helper's lane pool and their replies back to the Place |
 
 `F_open` stays **3** descriptors per open streamed child (4 with a local objects cache):
 the object-link descriptor takes the place of the child's direct S3 lane socket, and the
@@ -6432,7 +6434,7 @@ right. A missing, extra or malformed descriptor — including an old two-descrip
 refuses the start. The secret-rights pipe still encodes only secret records. Neither
 the group's entry nor `runner.secret_rights()` can take a slot.
 
-A dedicated streamed child's seat also carries a text record, label 14 in set 3, holding its
+A dedicated streamed child's seat also carries a text record, label 14 in set 3 (`SeatCeiling`), holding its
 class line's `memory_bytes` in decimal (`18446744073709551615` when the line names none). The
 child has no pack host, so its seat answers each `workspace_widen` up to that ceiling from the
 child's own Unit, and `workspace_release` keeps nothing ([PACK-18](packing.md#pack-18-parked-unit-density)).
