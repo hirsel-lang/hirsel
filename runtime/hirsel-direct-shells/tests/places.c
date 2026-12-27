@@ -28,7 +28,7 @@ typedef struct Places {
     struct Places *parent;
     Word operations, closed, length;
     struct Places *strongest;
-    Word generation;
+    Word generation, keyed;
     unsigned char prefix[];
 } Places;
 typedef struct PlaceRef {
@@ -118,6 +118,17 @@ static Places *restricted(Word ctx, Places *parent, Word mask) {
     Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, mask, 1, 7);
     assert(!r.status && !r.error && r.value);
     return (Places *)r.value;
+}
+
+static Places *within(Word ctx, Places *parent, const void *data, size_t n) {
+    Bytes b = {data, n, n};
+    Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, (Word)&b, 0, 7);
+    assert(!r.status && !r.error && r.value && !r.written);
+    Places *p = (Places *)r.value;
+    assert(p != parent && p->parent == parent && p->param == parent->param);
+    assert(p->provider == parent->provider && p->length == n);
+    assert(!n || !memcmp(p->prefix, data, n));
+    return p;
 }
 
 static Word generation(Word ctx, Word handle) {
@@ -210,12 +221,12 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         assert(manage(ctx, root, req, sizeof req, &output) == 4);
     }
     silent();
-    static const struct { int op; Word right; } rows[] = {{1,1},{1,1},{3,2},{15,2},{2,4},{6,16},{17,128}};
+    static const struct { int op; Word right; } rows[] = {{1,1},{1,1},{3,2},{15,2},{2,4},{5,8},{14,8},{6,16},{17,128}};
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; ++i) {
         unsigned char req[160] = {rows[i].op, 7};
         Word n = 9;
         if (rows[i].op == 3) n += 9;
-        else if (rows[i].op == 17) n += field(req + n, "x", 1);
+        else if (rows[i].op == 5 || rows[i].op == 14 || rows[i].op == 17) n += field(req + n, "x", 1);
         else {
             n += field(req + n, "a\0b", 3);
             if (rows[i].op == 1) { ++n; n += field(req + n, "seed", 4); }
@@ -229,8 +240,9 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         silent();
         answer("\004", 1);
         assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n, &output) == 4 && !output.len);
-        request(frame, n + 33);
-        assert(!memcmp(frame, req, n) && !get(frame + n) && get(frame + n + 8) == 1);
+        // Dropping operations leaves no key prefix for the launcher to refuse.
+        request(frame, n + 25);
+        assert(!memcmp(frame, req, n) && !memcmp(frame + n, (char[25]){0}, 25));
         if (rows[i].op == 2) {
             req[9 + 11 + 40] = '0';
             assert(manage(ctx, root, req, n, &output) == 4);
@@ -288,6 +300,25 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     assert(!memcmp(frame, ensure, 46) && !get(tail) && get(tail + 8) == 3);
     assert(get(tail + 16) == 3 && !memcmp(tail + 24, "a\0b", 3));
     assert(get(tail + 27) == 1 && tail[35] == 'a' && !get(tail + 36) && !get(tail + 44) && !tail[52]);
+
+    // A prefix reaches the launcher in either order with the dropped operations.
+    unsigned char look[69] = {15, 7}, drop[77] = {2, 7};
+    Word seen = 9 + field(look + 9, "a\0b", 3), gone = 9 + field(drop + 9, "a\0b", 3);
+    memcpy(look + seen, place, 41), memcpy(drop + gone, place, 41);
+    seen += 41, gone += 41 + 16;
+    Places *orders[] = {restricted(ctx, a, 2), within(ctx, restricted(ctx, root, 2), "a\0b", 3)};
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(manage(ctx, orders[i], drop, gone, &output) == 4);
+        look[17] = 'z';
+        assert(manage(ctx, orders[i], look, seen, &output) == 4);
+        look[17] = 'a';
+        silent();
+        answer("\004", 1);
+        assert(manage(ctx, orders[i], look, seen, &output) == 4);
+        request(frame, seen + 36);
+        assert(!memcmp(frame, look, seen) && !get(frame + seen) && get(frame + seen + 8) == 1);
+        assert(get(frame + seen + 16) == 3 && !memcmp(frame + seen + 24, "a\0b", 3));
+    }
     stage[0] = 5;
     answer("\000bad", 4);
     assert(manage(ctx, root, stage, sizeof stage, &output) == 25);
@@ -619,17 +650,6 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     return 0;
 }
 
-static Places *within(Word ctx, Places *parent, const void *data, size_t n) {
-    Bytes b = {data, n, n};
-    Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, (Word)&b, 0, 7);
-    assert(!r.status && !r.error && r.value && !r.written);
-    Places *p = (Places *)r.value;
-    assert(p != parent && p->parent == parent && p->param == parent->param);
-    assert(p->provider == parent->provider && p->length == n);
-    assert(!n || !memcmp(p->prefix, data, n));
-    return p;
-}
-
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     ++runs;
@@ -666,7 +686,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 2, 7).error == 1);
     assert(hirsel_core_limit_enter(ctx, 32).ptr);
     Outcome full = hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 0, 7);
-    assert(!full.status && full.error == 2 && full.value == 41 && full.written == 32);
+    assert(!full.status && full.error == 2 && full.value == 49 && full.written == 32);
     hirsel_core_limit_exit(ctx);
     assert(within(ctx, a, NULL, 0)->operations == 16383);
     generations(ctx, root, empty);

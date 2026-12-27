@@ -2055,11 +2055,12 @@ a Bytes header. The new Places in `value` retains a copy of the binary
 prefix, its parent and the original provider until run teardown. Its
 operation mask is empty when the prefix conflicts with any ancestor. A
 shorter or empty prefix cannot widen authority.
-The current limit pays 40 bytes plus the new prefix length. Capacity
+The current limit pays 48 bytes plus the new prefix length. Capacity
 returns error 2 with requested and available in `value` and `written`.
 An invalid parent or null header returns error 1. Mode 1 takes a mask of
 the [management rights](#places-management) and returns a Places that keeps
-only those its parent also has.
+only those its parent also has. It adds no prefix: the launcher receives only
+the prefixes that mode 0 added, and the runtime refuses the dropped operations.
 
 Mode 2 with a zero operand is `places.generation`. It returns the namespace
 generation bound to the handle in `value` and sends nothing. An invalid

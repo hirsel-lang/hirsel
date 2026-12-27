@@ -560,7 +560,9 @@ sending birth on every request.
 new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`
 and the children returned by `list`. Narrowing twice keeps both prefixes and never
 restores a dropped operation. Publication, staging and service operations name no key, so
-they answer `Error(Denied)` through a grant narrowed by `within`. The prefix is a byte prefix and the test knows nothing of how a
+they answer `Error(Denied)` through a grant narrowed by `within`, even by an empty prefix. A
+grant that only `restrict` narrowed still publishes, stages and controls services with the
+operations it keeps. The prefix is a byte prefix and the test knows nothing of how a
 key was built, so a caller that builds composite keys must make them prefix-free: with
 keys of the form tenant id followed by session id, `within(sessions, "ab")` also reaches
 the sessions of tenant `abc`. In `hirsel.ai/tenants@1`, keys are built only by `keys.join`, which
