@@ -654,13 +654,18 @@ deploy. A release of an App that this host serves asks nobody.
   `PrepareServing` when it had cut over, and otherwise `PrepareRefused(Interrupted)`. The
   Catalog then keeps the request open with its approvals, and the same command starts a fresh
   attempt with a new record. Without it the request fails after `host.operator.admission_ms`.
+- **The first deploy.** A deploy that places the App on another host waits the same way for the
+  record that it was placed with. The controller answers `UpgradeRunning` until the App has its
+  Place and has opened its Store, and then asks the holder once. A failed first start ends the
+  deploy with the holder's reason, as it does on this host.
 - **Moves.** A move, a co-move and a Prepare of the App are refused as `UpgradeOpen` while an
   upgrade is open. An upgrade is refused while another host prepares to take the App.
 - **Decisions.** A release that needs an operator's decision on the holder is refused there.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
-`a_holder_installs_an_ordered_release_over_its_app` and
-`a_deploy_of_an_app_on_another_host_ends_once_with_its_answer`.
+`a_holder_installs_an_ordered_release_over_its_app`,
+`a_deploy_of_an_app_on_another_host_ends_once_with_its_answer` and
+`a_first_deploy_to_another_host_ends_once_with_its_answer`.
 
 ### The three stale-open races
 

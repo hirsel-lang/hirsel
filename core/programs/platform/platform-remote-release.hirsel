@@ -18,7 +18,12 @@ type RemoteWait {
 }
 
 /// How the holder ended a release. One that it stopped leaves the request open.
-type RemoteEnd: codec + send = RemoteServes(u64) | RemoteFails(String) | RemoteStops(String)
+type RemoteEnd: codec + send =
+    RemoteServes(u64)
+    | RemoteFails(String)
+    | RemoteStops(String)
+    // No other host has the App's first release.
+    | RemoteLeaves
 
 /// A built release of an App that this host does not serve, until its holder is known and its
 /// record is in the bucket.
@@ -392,6 +397,9 @@ fn remote_told(
         Some(UpgradeServing(activation, ..)) => Some(RemoteServes(activation)),
         Some(UpgradeRefused(why)) => Some(RemoteFails(clone(why))),
         Some(UpgradeInterrupted(why)) => Some(RemoteStops(clone(why))),
+        Some(UpgradeUnplaced | UpgradeHere | UpgradeElsewhere(..)) if awaits_store(h, name) => {
+            Some(RemoteLeaves)
+        },
         Some(UpgradeUnplaced | UpgradeHere | UpgradeElsewhere(..)) => {
             Some(RemoteFails("the App moved before its host took the release; deploy it again"))
         },
@@ -431,12 +439,15 @@ fn settle_remote(
                 let Some(row) = st(store.fetch(tx, t.requests, env.2))? else {
                     return Ok(())
                 }
+                if let Done(AwaitStorePhase(report)) = view row.status {
+                    return settle_first(mut tx, t, env.1, env.2, row, report, env.3)
+                }
                 let Open = row.status else {
                     return Ok(())
                 }
                 let activation = match view env.3 {
                     RemoteServes(at) => at,
-                    RemoteStops(_) => return Ok(()),
+                    RemoteStops(_) | RemoteLeaves => return Ok(()),
                     RemoteFails(why) => {
                         let failed: operator.Phase = FailedPhase(
                             InvalidClass,
@@ -464,6 +475,90 @@ fn settle_remote(
         )
     }
     decided(mut h, take made)
+}
+
+/// Ends the App's first deploy with what its host reported, as its first opening here would.
+fn settle_first(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    request: Bytes,
+    row: RequestRow,
+    waited: operator.Report,
+    end: RemoteEnd,
+) -> Result[(), Refused] {
+    if st(store.fetch(tx, t.active, name))? != Some(clone(request)) {
+        return Ok(())
+    }
+    let mut g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+    if g.incarnation != row.group.incarnation || !unopened(g) {
+        return Ok(())
+    }
+    let mut report = clone(waited)
+    match end {
+        RemoteStops(_) | RemoteLeaves => return Ok(()),
+        RemoteFails(why) => {
+            report.pause = StartFailed(clone(why))
+        },
+        RemoteServes(activation) => {
+            g.activation = activation
+            activate_genesis(mut tx, t, name, mut g, activation)?
+            index_release(mut tx, t, g, activation, g.assembly)?
+            st(store.put(mut tx, t.groups, name, g))?
+        },
+    }
+    let phase: operator.Phase = InstalledPhase(g.activation, clone(g.assembly), take report)
+    finish_request(mut tx, t, name, request, phase)
+}
+
+/// Waits for another host to open the App that this command places there.
+fn expect_first(mut h: Host, command: operator.Placement) -> Result[(), Refused] waits {
+    let name = view command.group
+    let Some(nodes) = view command.allowed else {
+        return Ok(())
+    }
+    if list.len(nodes) != 1u64 {
+        return Ok(())
+    }
+    let node = nodes[0]
+    if enrolled(h) == Some(node) || !awaits_store(h, name) {
+        return Ok(())
+    }
+    let reader = st(store.reader(h.db))?
+    let Some(request) = st(store.get(reader, store.snapshot(h.db), h.t.active, name))? else {
+        return Ok(())
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(name), store.copy_env(request), command.place, node),
+            fn(mut tx, env) -> Result[bool, Refused] {
+                let t = view env.0
+                let Some(
+                    RequestRow(status: Done(AwaitStorePhase(report)), ..),
+                ) = st(store.fetch(tx, t.requests, env.2))? else {
+                    return Ok(false)
+                }
+                let Some(g) = st(store.fetch(tx, t.groups, env.1))? else {
+                    return Ok(false)
+                }
+                let saved = RemoteRelease(
+                    place: env.3,
+                    node: env.4,
+                    assembly: clone(g.assembly),
+                    report,
+                )
+                st(store.put(mut tx, t.remote_releases, env.2, saved))?
+                Ok(true)
+            },
+        )
+    }
+    if decided(mut h, take made)? {
+        wait_remote(mut h, request, name, command.place)
+    }
+    Ok(())
 }
 
 /// Changes the App's row as a cutover on this host would.
