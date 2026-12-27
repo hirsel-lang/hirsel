@@ -38,6 +38,9 @@ pkg type TieredCompaction: send {
     spent_bytes: u64,
     spent_ops: u64,
     spent_ms: u64,
+    // Packs in which this cut's probe or drain met a frame that fails its
+    // pointer. The install adds them to the damage set (§11.17).
+    found: List[u64],
     // The pack sequence the next Tiered-idle cut's inventory scan starts at
     // (§13.6 "Tiered-idle cuts", TEND-2). Memory only: an open starts at 0.
     idle_from: u64
@@ -51,6 +54,7 @@ pkg fn no_tiered_compaction() -> TieredCompaction {
         spent_bytes: 0,
         spent_ops: 0,
         spent_ms: 0,
+        found: list.new(),
         idle_from: 0,
     )
 }
@@ -71,8 +75,8 @@ pkg type RepairCopy =
     )
 
 // §11.17 "Classes 3-4": what a repairing probe reads beyond the pack's own
-// bytes and the pager's copy. A cut makes one; it is empty unless a tour
-// found damage.
+// bytes and the pager's copy. A cut makes one; it is empty unless a tour, an
+// earlier cut or this one found damage.
 pkg type TieredRepairReads {
     // The damage set. A probe of one of these packs repairs.
     damaged: Map[u64, ()],
@@ -83,6 +87,9 @@ pkg type TieredRepairReads {
     // Copies that verified, by stamp, so a frame the cut loads again costs no
     // second read.
     verified: Map[u64, Arc[format.TieredFrame]],
+    // The pack outside the damage set whose frame failed the last load. The
+    // cut starts its probes again with that pack in the set.
+    suspect: Option[u64],
     // The damaged frame (pack, offset) whose last load found no copy, and
     // whether the account ran out before every source was read.
     failed: Option[(u64, u64)],
@@ -110,6 +117,7 @@ pkg fn no_repair_reads() -> TieredRepairReads {
         owner: store.StoreId(hi: 0, lo: 0),
         ops_left: 0,
         verified: map.new(),
+        suspect: None,
         failed: None,
         stalled: false,
         passed: map.new(),
@@ -133,6 +141,7 @@ pkg fn repair_reads(
         owner,
         ops_left,
         verified: map.new(),
+        suspect: None,
         failed: None,
         stalled: false,
         passed: map.new(),
@@ -207,6 +216,7 @@ fn compact_fold(
         return Error(Corrupt(take fault))
     }
     if !map.contains(reads.damaged, wanted.pack) {
+        reads.suspect = Some(wanted.pack)
         return Error(Corrupt(take fault))
     }
     reads.failed = Some((wanted.pack, wanted.offset))
@@ -329,6 +339,7 @@ pkg type TieredCompactStep {
     spent_bytes: u64,
     spent_ops: u64,
     spent_ms: u64,
+    found: List[u64],
     idle_from: u64
 }
 
@@ -959,7 +970,10 @@ pkg fn compact_probes(
         }
         let mut walk = take cursor
         let rows_before = walk.rows
-        let repairing = map.contains(work.reads.damaged, seq)
+        // A path to this pack's frames can cross a damaged frame of another
+        // pack, so any damage makes every probe of the cut a repairing one.
+        let repairing = map.len(work.reads.damaged) != 0
+        let listed_damaged = map.contains(work.reads.damaged, seq)
         let mut before: Option[(TieredProbeCursor, TieredCompactWork)] = None
         if repairing {
             before = Some((clone(walk), compact_saved(work)?))
@@ -983,9 +997,16 @@ pkg fn compact_probes(
         let finished = match take walked {
             Ok(done) => done,
             Error(take problem) => {
-                if let Corrupt(
-                    fault,
-                ) = view problem && repairing && compact_index_fault(fault, seq)? {
+                let index_fault = if let Corrupt(fault) = view problem {
+                    compact_index_fault(fault, seq)?
+                } else {
+                    false
+                }
+                if index_fault && !listed_damaged {
+                    work.reads.suspect = Some(seq)
+                    return Error(take problem)
+                }
+                if index_fault {
                     // §13.6 "Damaged packs": a PACK_INDEX frame has no pointer,
                     // so no source supplies it. The pack's probe decides nothing
                     // this round, its cursor stays, and every frame it has not
@@ -1022,7 +1043,7 @@ pkg fn compact_probes(
         if let Some(passes) = map.remove(mut work.reads.passed, seq) {
             walk.passed += passes
         }
-        if finished && repairing {
+        if finished && listed_damaged {
             // The latest finished attempt's count replaces the last one.
             types.capacity(map.try_reserve(mut unrepaired, 1))?
             let _ = map.insert(mut unrepaired, seq, walk.passed)

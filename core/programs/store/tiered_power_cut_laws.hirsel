@@ -1,0 +1,242 @@
+// Power cuts through live Tiered cuts whose probe moves every frame of pack P
+// and retires it. The pin `s` holds the rows P was written with, a live Snapshot
+// holds those and main's one overwrite, and a commit lands on each side of every cut.
+// The last cuts run after both holders are gone and must remove P's file.
+
+const TIERED_POWER_ROUNDS: u64 = 3
+
+const TIERED_POWER_KEYS: u64 = 1000
+
+type TieredPowerSeen {
+    acked: u64,
+    issued: u64,
+    unpinning: bool,
+    unpinned: bool
+}
+
+fn tiered_power_options(base: OpenPlan) -> OpenPlan {
+    let mut options: OpenPlan = clone(base)
+    options.probe_budget = 2
+    options.create = false
+    take options
+}
+
+fn tiered_power_edits(fixture: GateFixture) -> Map[u64, u8] {
+    let mut edits: Map[u64, u8] = map.new()
+    map.insert(mut edits, fixture.leaves[1u64].first, 1u8)
+    take edits
+}
+
+fn tiered_power_init(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[GateFixture, Error] waits {
+    let fixture = gate_l88_fixture(d, c, r, tasks)?
+    let mut idle: OpenPlan = clone(fixture.options)
+    idle.probe_budget = 0
+    let mut db = open_funded(tasks, d, c, r, idle)?
+    let s = snapshot(db)
+    gate_put(mut db, fixture.rows, fixture.leaves[1u64].first, 1)?
+    let _ = pin(mut db, "s", s)?
+    drop(take s)
+    if !compact_listed(db, fixture.pack) {
+        fail("tiered power cut: P is listed before the probe runs")
+    }
+    close(take db)?
+    Ok(take fixture)
+}
+
+fn tiered_power_commit(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    mut seen: TieredPowerSeen,
+) -> Result[Ticket, Error] waits {
+    let key = TIERED_POWER_KEYS + seen.issued
+    // A commit the power cut stops can still reach the disk.
+    seen.issued += 1
+    let Committed(
+        done,
+    ) = run(
+        mut db,
+        Some(100000000),
+        copy_env((clone(rows), key)),
+        fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, compact_value_of(env.1, 2, 48))
+        },
+    )? else {
+        fail("tiered power cut: a commit beside the cut was refused")
+    }
+    Ok(done.ticket)
+}
+
+fn tiered_power_holders(db: Db, held: Snapshot, fixture: GateFixture) -> Result[(), Error] waits {
+    let reading = reader(db)?
+    if get(reading, held, fixture.rows, TIERED_POWER_KEYS)? != None {
+        fail("tiered power cut: a later commit entered the held Snapshot")
+    }
+    drop(take reading)
+    gate_snapshot_rows(db, held, fixture.rows, tiered_power_edits(fixture), map.new())?
+    gate_pin_rows(db, "s", fixture.rows, map.new())
+}
+
+fn tiered_power_write(
+    d: Dir,
+    mut db: Db,
+    fixture: GateFixture,
+    take held: Snapshot,
+    mut seen: TieredPowerSeen,
+) -> Result[(), Error] waits {
+    let rows = view fixture.rows
+    let file = manifest.paged_pack_path(fixture.pack)?
+    let mut rounds = 0u64
+    while rounds < TIERED_POWER_ROUNDS || compact_listed(db, fixture.pack) forever {
+        assert(rounds < 64)
+        let _ = tiered_power_commit(mut db, rows, mut seen)?
+        let _ = checkpoint(mut db)?
+        let after = tiered_power_commit(mut db, rows, mut seen)?
+        durable(mut db, after)?
+        seen.acked = seen.issued
+        tiered_power_holders(db, held, fixture)?
+        rounds += 1
+    }
+    if !journal.disk_exists(d, file)? {
+        fail("tiered power cut: P's file went while a Snapshot still read it")
+    }
+    drop(take held)
+    seen.unpinning = true
+    let _ = unpin(mut db, "s")?
+    seen.unpinned = true
+    let _ = checkpoint(mut db)?
+    if journal.disk_exists(d, file)? {
+        fail("tiered power cut: P's file outlived its last holder")
+    }
+    Ok(())
+}
+
+// Opens what a power cut left. Every acknowledged commit is there, no commit is
+// there without the ones before it, and the pin reads its own rows for as long
+// as its release was not acknowledged. Once P retires its file goes too.
+fn tiered_power_check(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    fixture: GateFixture,
+    seen: TieredPowerSeen,
+    label: String,
+) -> Result[(), Error] waits {
+    let (d, server) = w2_mount(tasks, c, take image, std.sim.world.plan(2), W2_TIERED_ROOM, None)
+    let options = tiered_power_options(fixture.options)
+    let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), options)?
+    let _ = gate_walk_all(d, db, fixture.rows.id)?
+    let head = snapshot(db)
+    let reading = reader(db)?
+    let mut n = 0u64
+    for i in 0 .. seen.issued + 1 {
+        let key = TIERED_POWER_KEYS + i
+        match get(reading, head, fixture.rows, key)? {
+            Some(value) => {
+                if i != n || value != compact_value_of(key, 2, 48) {
+                    fail("\(label): commit \(i) is torn or outlived commit \(n)")
+                }
+                n += 1
+            },
+            None => (),
+        }
+    }
+    if n < seen.acked || n > seen.issued {
+        fail("\(label): recovered \(n) commits, \(seen.acked) acknowledged of \(seen.issued)")
+    }
+    drop(take reading)
+    gate_snapshot_rows(db, head, fixture.rows, tiered_power_edits(fixture), map.new())?
+    drop(take head)
+    if let Some(_) = pinned(db, "s") {
+        if seen.unpinned {
+            fail("\(label): the released pin came back")
+        }
+        gate_pin_rows(db, "s", fixture.rows, map.new())?
+    } else if !seen.unpinning {
+        fail("\(label): the pin was lost")
+    }
+    let _ = gate_settle(d, mut db, fixture.rows.id, fixture.pack, 4 * fixture.frames + 8)?
+    // The cut that retires P still leases the generation before it, so the
+    // file goes at the next one.
+    let _ = checkpoint(mut db)?
+    if journal.disk_exists(d, manifest.paged_pack_path(fixture.pack)?)? {
+        fail("\(label): the retired pack's file stayed behind")
+    }
+    gate_snapshot_rows(db, snapshot(db), fixture.rows, tiered_power_edits(fixture), map.new())?
+    close(take db)?
+    let _ = scrub_directory(d, c)?
+    let _ = sim_disk_unmount(take d, take server)
+    Ok(())
+}
+
+fn tiered_power_sweep(tasks: Tasks, shard: u64, shards: u64) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let (
+        d,
+        server,
+    ) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_TIERED_ROOM, None)
+    let fixture = tiered_power_init(d, c, provide.random(W2_SEED), tasks)?
+    let initial = sim_disk_unmount(take d, take server)
+    let options = tiered_power_options(fixture.options)
+    let mut k = shard
+    loop forever {
+        let W2Gate(
+            root: take root,
+            server: take serving,
+            arm: take arm,
+            counts: _,
+        ) = w2_gate(tasks, c, clone(initial), W2_TIERED_ROOM)
+        let hit = w2_arm(arm, k, WriteOrBarrier)
+        let mut seen = TieredPowerSeen(acked: 0, issued: 0, unpinning: false, unpinned: false)
+        let mut finished = false
+        match open_funded(tasks, root, c, provide.random(W2_SEED), options) {
+            Ok(take opened) => {
+                let mut live = take opened
+                let held = snapshot(live)
+                let wrote = tiered_power_write(root, mut live, fixture, take held, mut seen)
+                if let Error(take problem) = w2_unverified(mut live, take wrote) {
+                    drop(take live)
+                    pin_cut_law_powered_off(take problem)?
+                } else {
+                    finished = result.is_ok(close(take live))
+                }
+            },
+            Error(take problem) => pin_cut_law_powered_off(take problem)?,
+        }
+        let image = sim_disk_unmount(take root, take serving)
+        let stop = csim_stopped(image, hit, k)
+        for keep in [false, true] {
+            let label = "tiered power cut \(k), landed writes kept \(keep)"
+            tiered_power_check(tasks, c, csim_persist(image, keep), fixture, seen, label)?
+        }
+        if option.is_none(stop) {
+            assert(finished && seen.unpinned)
+            return Ok(())
+        }
+        k += shards
+    }
+}
+
+@test
+fn tiered_compaction_recovers_from_every_power_cut_1(tasks: Tasks) -> Result[(), Error] waits {
+    tiered_power_sweep(tasks, 0, 4)
+}
+
+@test
+fn tiered_compaction_recovers_from_every_power_cut_2(tasks: Tasks) -> Result[(), Error] waits {
+    tiered_power_sweep(tasks, 1, 4)
+}
+
+@test
+fn tiered_compaction_recovers_from_every_power_cut_3(tasks: Tasks) -> Result[(), Error] waits {
+    tiered_power_sweep(tasks, 2, 4)
+}
+
+@test
+fn tiered_compaction_recovers_from_every_power_cut_4(tasks: Tasks) -> Result[(), Error] waits {
+    tiered_power_sweep(tasks, 3, 4)
+}

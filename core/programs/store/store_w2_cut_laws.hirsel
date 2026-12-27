@@ -77,7 +77,7 @@ fn w2_unverified[T](mut db: Db, take ran: Result[T, Error]) -> Result[T, Error] 
 }
 
 fn w2_text(scenario: String, what: String, e: Error) -> String {
-    "W2 \(scenario) \(what) returned \(csim_error_name(e))"
+    "W2 \(scenario) \(what) returned \(refusal_text(e))"
 }
 
 // A mount whose port carries a whole-file read of the largest file the
@@ -1326,6 +1326,146 @@ fn w2_eio_reopen(tasks: Tasks, c: Clock, initial: std.sim.fs.Fs) -> Result[u64, 
     Ok(cases)
 }
 
+// Opens the store on a crashed image as its next writer would, then
+// checkpoints and closes it. True when it did all three.
+fn w2_recover(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    scenario: String,
+) -> Result[bool, String] waits {
+    let mut options = if scenario == "catch-up" {
+        lcu_crash_options()
+    } else if string.starts_with(scenario, "publication-") {
+        csim_publication_options()
+    } else {
+        disk_crash_options(scenario)
+    }
+    options.create = false
+    let mut db = match open_funded(tasks, d, c, r, options) {
+        Ok(take db) => take db,
+        Error(take problem) => {
+            // A genesis cut can leave no store to recover.
+            if let NotFound = view problem {
+                return Ok(scenario == "genesis")
+            }
+            return w2_wrote(scenario, Error(take problem))
+        },
+    }
+    let cut = checkpoint(mut db)
+    if let Error(take problem) = w2_unverified(mut db, take cut) {
+        drop(take db)
+        return w2_wrote(scenario, Error(take problem))
+    }
+    w2_wrote(scenario, close(take db))
+}
+
+// The files of an image by name, None when it also holds a directory.
+fn w2_files(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    room: u64,
+) -> Result[Option[Map[String, Bytes]], String] waits {
+    let (d, server) = w2_mount(tasks, c, clone(image), std.sim.world.plan(1), room, None)
+    let mut listed: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut listed, None) ?=> |_| "W2: the crashed directory did not list"
+    let files = twin_files(d)?
+    let _ = sim_disk_unmount(take d, take server)
+    Ok(
+        if map.len(files) == list.len(listed) {
+            Some(take files)
+        } else {
+            None
+        },
+    )
+}
+
+// Power fails again while the store recovers from a power cut. For every cut of
+// the write phase, every write and barrier of the reopening, its checkpoint
+// and its close is cut in turn. The second reopening must hold the state the
+// first cut left: a new state that an uninterrupted recovery finds may not be lost,
+// and an old one stays the old state or a prefix of the new one. A cut that
+// leaves the files and the required state of the cut before it is not swept again.
+// The slow scenarios split the write phase's cuts between shards.
+fn w2_recovery_sweep(
+    tasks: Tasks,
+    scenario: String,
+    shard: u64,
+    shards: u64,
+) -> Result[(), String] waits {
+    let (c, _) = provide.clock(0, 0)
+    let room = w2_room(scenario)
+    let (d, server) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), room, None)
+    let initiated = w2_init(d, c, provide.random(W2_SEED), tasks, scenario)
+    let initial = sim_disk_unmount(take d, take server)
+    let account = initiated?
+    let uncut = w2_run(tasks, c, initial, scenario, 0, None)?
+    let operations = list.len(uncut.served)
+    drop(take uncut)
+    let last = shard + 1 == shards
+    let high = operations * (shard + 1) / shards
+    let mut recut = false
+    let mut swept: Option[(Map[String, Bytes], bool)] = None
+    let mut k = operations * shard / shards
+    while last || k < high forever {
+        let run = w2_run(tasks, c, initial, scenario, k, Some(WriteOrBarrier))
+            ?=> |e| "\(e) in the write phase of cut \(k)"
+        let crashed = csim_persist(run.image, false)
+        let held = w2_check(tasks, c, crashed, scenario, true, account)
+        let required_new = run.acked || result.is_ok(held)
+        let files = w2_files(tasks, c, crashed, room)?
+        let repeated = if let (Some((old, new)), Some(now)) = (view swept, view files) {
+            new == required_new && same_files(old, now)
+        } else {
+            false
+        }
+        swept = match take files {
+            Some(take now) => Some((take now, required_new)),
+            None => None,
+        }
+        let mut j = 0u64
+        while !repeated forever {
+            let W2Gate(
+                root: take root,
+                server: take serving,
+                arm: take arm,
+                counts: _,
+            ) = w2_gate(tasks, c, clone(crashed), room)
+            let hit = w2_arm(arm, j, WriteOrBarrier)
+            let recovered = w2_recover(root, c, provide.random(W2_SEED), tasks, scenario)
+            let image = sim_disk_unmount(take root, take serving)
+            let stop = csim_stopped(image, hit, j)
+            let label = "cut \(k), recovery cut \(j)"
+            let finished = recovered ?=> |e| "\(e) after \(label)"
+            for keep in [false, true] {
+                w2_check(tasks, c, csim_persist(image, keep), scenario, required_new, account)
+                    ?=> |e| "\(e) after \(label), landed writes kept \(keep)"
+            }
+            if option.is_none(stop) {
+                if !finished {
+                    return Error("W2 \(scenario): the uncut recovery after cut \(k) failed")
+                }
+                break
+            }
+            recut = true
+            j += 1
+        }
+        if option.is_none(run.at) {
+            if !run.acked || !recut {
+                return Error("W2 \(scenario): the sweep cut no recovery or never acknowledged")
+            }
+            return Ok(())
+        }
+        k += 1
+    }
+    if !recut {
+        return Error("W2 \(scenario): shard \(shard) cut no recovery")
+    }
+    Ok(())
+}
+
 fn w2_law(tasks: Tasks, scenario: String) -> Result[(), String] waits {
     w2_shard(tasks, scenario, 0, 1)
 }
@@ -1452,6 +1592,141 @@ fn test_w2_cuts_hot_index_build_7(tasks: Tasks) -> Result[(), String] waits {
 @test
 fn test_w2_cuts_hot_index_build_8(tasks: Tasks) -> Result[(), String] waits {
     w2_shard(tasks, "hot-index-build", 7, 8)
+}
+
+@test
+fn test_w2_recovery_cuts_checkpoint(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "checkpoint", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_gap(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "gap", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_oversize(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "oversize", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_schema(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "schema", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_genesis(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "genesis", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_branches(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "branches", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_migrate(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "migrate", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_install(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "install", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_index_build_1(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "index-build", 0, 3)
+}
+
+@test
+fn test_w2_recovery_cuts_index_build_2(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "index-build", 1, 3)
+}
+
+@test
+fn test_w2_recovery_cuts_index_build_3(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "index-build", 2, 3)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_1(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 0, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_2(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 1, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_3(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 2, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_4(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 3, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_5(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 4, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_6(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 5, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_7(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 6, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_8(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 7, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_9(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 8, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_10(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 9, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_11(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 10, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_catch_up_12(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "catch-up", 11, 12)
+}
+
+@test
+fn test_w2_recovery_cuts_publication_retain(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "publication-retain", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_publication_release(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "publication-release", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_publication_export(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "publication-export", 0, 1)
+}
+
+@test
+fn test_w2_recovery_cuts_refusal(tasks: Tasks) -> Result[(), String] waits {
+    w2_recovery_sweep(tasks, "refusal", 0, 1)
 }
 
 @test

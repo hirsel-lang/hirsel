@@ -1,0 +1,246 @@
+// One frame of pack P rots while a compaction probe is due to move all of P.
+// The damage costs reads of exactly the rows under that frame, every cut
+// publishes, and the damage is named, not passed over in silence. A commit
+// plan pins the leaves beside its own (§13.3), so the writes here go to a leaf
+// that is not beside the damaged one.
+
+type TieredRot: key = LastByte | LostWrite | CutShort
+
+fn tiered_rot_name(rot: TieredRot) -> String {
+    match rot {
+        LastByte => "last byte",
+        LostWrite => "lost write",
+        CutShort => "cut short",
+    }
+}
+
+fn tiered_rot(d: Dir, path: String, at: u64, wire: u64, rot: TieredRot) -> Result[(), Error] waits {
+    let mut raw = manifest.disk_read_paged_file(d, path, 67108864)?
+    match rot {
+        LastByte => {
+            raw[at + 15 + wire] = raw[at + 15 + wire] ^ 1u8
+        },
+        LostWrite => for i in at .. at + 16 + wire {
+            raw[i] = 0u8
+        },
+        CutShort => for i in at + 8 + wire / 2 .. at + 16 + wire {
+            raw[i] = 0u8
+        },
+    }
+    manifest.disk_write_synced(d, path, raw)
+}
+
+fn tiered_rot_rows(
+    db: Db,
+    fixture: GateFixture,
+    hurt: GateLeaf,
+    edits: Map[u64, u8],
+    label: String,
+) -> Result[(), Error] waits {
+    let file = manifest.paged_pack_path(fixture.pack)?
+    let reading = reader(db)?
+    let at = snapshot(db)
+    for key in 0u64 .. 160 {
+        let got = get(reading, at, fixture.rows, key)
+        if key >= hurt.first && key < hurt.first + hurt.rows {
+            if let Error(Corrupt(fault)) = view got {
+                if fault.file == file && fault.offset == hurt.at.offset {
+                    continue
+                }
+            }
+            fail("\(label): row \(key) lies under the damage and must name its frame")
+        }
+        if got? != Some(compact_value_of(key, map.get_or(edits, key, 0u8), 48)) {
+            fail("\(label): healthy row \(key) is wrong")
+        }
+    }
+    Ok(())
+}
+
+fn tiered_rot_case(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    fixture: GateFixture,
+    k: u64,
+    rot: TieredRot,
+) -> Result[(), Error] waits {
+    let label = "tiered damage \(tiered_rot_name(rot)) to leaf \(k)"
+    let (
+        d,
+        server,
+    ) = w2_mount(tasks, c, clone(initial), std.sim.world.plan(3), W2_TIERED_ROOM, None)
+    let hurt = view fixture.leaves[k]
+    let file = manifest.paged_pack_path(fixture.pack)?
+    tiered_rot(d, file, hurt.at.offset, int.widen(hurt.at.wire), rot)?
+    let mut edits: Map[u64, u8] = map.new()
+    let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), fixture.options)?
+    tiered_rot_rows(db, fixture, hurt, edits, "\(label), opened")?
+    let mut healthy: Option[u64] = None
+    for j in 0 .. list.len(fixture.leaves) {
+        if j + 1 < k || j > k + 1 {
+            healthy = Some(fixture.leaves[j].first)
+        }
+    }
+    for round in 0u64 .. 2 * fixture.frames + 4 {
+        let edit: u8 = int.truncate(round + 1)
+        if let Some(key) = healthy {
+            gate_put(mut db, fixture.rows, key, edit)?
+            map.insert(mut edits, key, edit)
+        }
+        if let Error(take problem) = checkpoint(mut db) {
+            trust_opt_out("tiered/damage", mut db)
+            drop(take db)
+            fail("\(label): cut \(round) did not publish: \(csim_error_name(problem))")
+        }
+        tiered_rot_rows(db, fixture, hurt, edits, "\(label), cut \(round)")?
+    }
+    if !compact_listed(db, fixture.pack) {
+        fail("\(label): the pack that holds the damaged frame was retired")
+    }
+    if repair_status(mut db).damaged != 1 {
+        fail("\(label): the cuts passed the damage and named nothing")
+    }
+    let mut faults: List[Fault] = list.new()
+    let mut tour = begin_scrub(mut db)?
+    let _ = scrub_to_end(mut tour, 1048576, mut faults)?
+    drop(take tour)
+    if list.len(faults) != 1 || faults[0u64].file != file || faults[0u64].offset != hurt.at.offset {
+        fail("\(label): the tour must name that frame and no other")
+    }
+    trust_opt_out("tiered/damage", mut db)
+    close(take db)?
+    let mut again = open_funded(tasks, d, c, provide.random(W2_SEED), fixture.options)?
+    tiered_rot_rows(again, fixture, hurt, edits, "\(label), reopened")?
+    trust_opt_out("tiered/damage", mut again)
+    close(take again)?
+    let _ = sim_disk_unmount(take d, take server)
+    Ok(())
+}
+
+@test
+fn a_damaged_cold_frame_costs_only_its_own_rows(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let (
+        d,
+        server,
+    ) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_TIERED_ROOM, None)
+    let fixture = gate_l88_fixture(d, c, provide.random(W2_SEED), tasks)?
+    let initial = sim_disk_unmount(take d, take server)
+    for k in 0 .. list.len(fixture.leaves) {
+        for rot in [LastByte, LostWrite, CutShort] {
+            tiered_rot_case(tasks, c, initial, fixture, k, rot)?
+        }
+    }
+    Ok(())
+}
+
+fn tiered_dead_rot_append(mut db: Db, events: Log[Bytes], body: u8) -> Result[(), Error] waits {
+    let log: Log[Bytes] = clone(events)
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000000),
+        copy_env((take log, body)),
+        fn(mut tx: Tx, env: (Log[Bytes], u8)) -> Result[(), Error] {
+            let _ = append(mut tx, env.0, [env.1])?
+            Ok(())
+        },
+    )? else {
+        fail("tiered damage: an append beside a damaged dead frame was refused")
+    }
+    Ok(())
+}
+
+fn tiered_dead_rot_log(
+    db: Db,
+    events: Log[Bytes],
+    first: u64,
+    count: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let reading = reader(db)?
+    let at = snapshot(db)
+    let held = log_bounds(reading, at, events)?
+    if held.first != first || held.next != first + count {
+        fail("\(label): the Log runs from \(held.first) to \(held.next)")
+    }
+    for i in 0 .. count {
+        let wanted: Bytes = [int.truncate(i)]
+        if log_get(reading, at, events, first + i)? != Some(wanted) {
+            fail("\(label): entry \(first + i) is wrong")
+        }
+    }
+    Ok(())
+}
+
+// A trim drops the whole Log, so its Cold tree waits in the free queue, and one
+// leaf of that dead tree is damaged. No reader can reach the frame. It may
+// keep its own row queued, but not one later cut, append or free.
+@test
+fn a_damaged_dead_frame_stops_no_cut(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let trimmed = 120u64
+    let floor = 200135528u64
+    for rot in [LastByte, LostWrite, CutShort] {
+        let label = "tiered damage \(tiered_rot_name(rot)) to a dead leaf"
+        let (
+            d,
+            server,
+        ) = w2_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_TIERED_ROOM, None)
+        let events = l87_cold_log(d, c, provide.random(W2_SEED), tasks, floor, trimmed, 48)?
+        let options = l87_options(floor, 4096)?
+        let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), options)?
+        let (leaf, _) = l87_first_leaf(d, db, events.binding.id)?
+        close(take db)?
+        let file = manifest.paged_pack_path(leaf.pack)?
+        tiered_rot(d, file, leaf.offset, int.widen(leaf.wire), rot)?
+        db = open_funded(tasks, d, c, provide.random(W2_SEED), options)?
+        let log: Log[Bytes] = clone(events)
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(100000000),
+            copy_env((take log, trimmed)),
+            fn(mut tx: Tx, env: (Log[Bytes], u64)) -> Result[(), Error] {
+                trim_before(mut tx, env.0, env.1)
+            },
+        )? else {
+            fail("\(label): the trim commits")
+        }
+        for round in 0u64 .. 4 {
+            tiered_dead_rot_append(mut db, events, int.truncate(round))?
+            if let Error(take problem) = checkpoint(mut db) {
+                trust_opt_out("tiered/damage", mut db)
+                drop(take db)
+                fail("\(label): cut \(round) did not publish: \(csim_error_name(problem))")
+            }
+            tiered_dead_rot_log(db, events, trimmed, round + 1, "\(label), cut \(round)")?
+        }
+        let mut waiting = 0u64
+        for (_, row) in l87_queue(db)? {
+            if let TieredPage(ptr) = row.target {
+                if ptr.pack != leaf.pack || ptr.offset != leaf.offset {
+                    fail("\(label): a healthy dead page was not freed")
+                }
+                waiting += 1
+            }
+        }
+        if waiting != 1 {
+            fail("\(label): the damaged page's row must stay queued")
+        }
+        if repair_status(mut db).damaged != 1 {
+            fail("\(label): the drain passed the damage and named nothing")
+        }
+        trust_opt_out("tiered/damage", mut db)
+        close(take db)?
+        let mut again = open_funded(tasks, d, c, provide.random(W2_SEED), options)?
+        tiered_dead_rot_log(again, events, trimmed, 4, "\(label), reopened")?
+        trust_opt_out("tiered/damage", mut again)
+        close(take again)?
+        let _ = sim_disk_unmount(take d, take server)
+    }
+    Ok(())
+}

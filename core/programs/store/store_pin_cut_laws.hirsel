@@ -148,27 +148,54 @@ fn pin_cut_commits_on_and_publish_waits(
     Ok(())
 }
 
+const PIN_CUT_SEEDED: u64 = 3
+
 type PinCutRun {
     acked: u64,
     issued: u64
 }
 
+// `held` is the store as it was before the first cut: the seeded rows and
+// none of the rows committed since.
+fn pin_cut_law_held(
+    db: Db,
+    held: Snapshot,
+    rows: Table[u64, u64],
+    issued: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let reading = reader(db)?
+    for key in 0 .. issued + 1 {
+        let wanted: Option[u64] = if key < PIN_CUT_SEEDED {
+            Some(key + 10)
+        } else {
+            None
+        }
+        if get(reading, held, rows, key)? != wanted {
+            fail("\(label): row \(key) is not what it was when the reader began")
+        }
+    }
+    Ok(())
+}
+
 fn pin_cut_law_acks(mut db: Db, tickets: List[Ticket], mut seen: PinCutRun) -> Result[(), Error] {
     acknowledge(mut db)?
-    for i in seen.acked .. list.len(tickets) {
+    for i in seen.acked - PIN_CUT_SEEDED .. list.len(tickets) {
         if !ticket_acknowledged(db, tickets[i])? {
             break
         }
-        seen.acked = i + 1
+        seen.acked = PIN_CUT_SEEDED + i + 1
     }
     Ok(())
 }
 
 // Two online cuts. Each pins over an unacknowledged commit and takes two more
-// into the successor before it runs to its install and removals.
+// into the successor before it runs to its install and removals. A Snapshot
+// from before them reads the same rows after every quantum.
 fn pin_cut_law_cuts(mut db: Db, mut seen: PinCutRun) -> Result[(), Error] waits {
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     let mut tickets: List[Ticket] = list.new()
+    let held = snapshot(db)
     begin_head_maintenance(mut db)
     for _ in 0u64 .. 2 {
         for position in 0u64 .. 3 {
@@ -188,6 +215,7 @@ fn pin_cut_law_cuts(mut db: Db, mut seen: PinCutRun) -> Result[(), Error] waits 
                 let _ = remove_quantum(mut db, db.limits.frame)?
             }
             pin_cut_law_acks(mut db, tickets, mut seen)?
+            pin_cut_law_held(db, held, rows, seen.issued, "a Snapshot across the cut")?
             quanta += 1
         }
         assert(quanta < 4096)
@@ -206,14 +234,23 @@ fn pin_cut_law_powered_off(take problem: Error) -> Result[(), Error] {
 // Power is cut before every write and barrier the two cuts issue, through the
 // rotation, the wait at retirement, the publish and the removals. The Log Unit and
 // the cut worker run beside each other, so a cut's index names no fixed
-// operation; the sweep ends at the first run that finishes.
+// operation; the sweep ends at the first run that finishes. The pin `s` holds
+// the seeded rows and reads exactly them after every recovery.
 @test
 fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] waits {
     let (c, _) = provide.clock(0, 0)
     let options = pin_cut_law_options()
     let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_ROOM)
     let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), clone(options))?
-    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let seeding = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    durable(mut db, seeding)?
+    let seeded = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    for key in 0 .. PIN_CUT_SEEDED {
+        let _ = journal_put_ticket(mut db, seeded, key)?
+    }
+    let s = snapshot(db)
+    let _ = pin(mut db, "s", s)?
+    drop(take s)
     close(take db)?
     let initial = sim_disk_unmount(take d, take server)
     let again_options = take options with { create: false }
@@ -228,7 +265,7 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
             counts: _,
         ) = w2_gate(tasks, c, clone(initial), W2_ROOM)
         let hit = w2_arm(arm, k, WriteOrBarrier)
-        let mut seen = PinCutRun(acked: 0, issued: 0)
+        let mut seen = PinCutRun(acked: PIN_CUT_SEEDED, issued: PIN_CUT_SEEDED)
         let mut finished = false
         match open_funded(tasks, root, c, provide.random(W2_SEED), clone(again_options)) {
             Ok(take opened) => {
@@ -269,12 +306,19 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
                 seen.acked,
                 seen.issued, "power cut \(k), landed writes kept \(keep)",
             )?
+            let label = "pin s, power cut \(k), landed writes kept \(keep)"
+            let Some(held) = pinned(reopened, "s") else {
+                fail("\(label): the pin was lost")
+            }
+            let rows = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
+            pin_cut_law_held(reopened, held, rows, seen.issued, label)?
+            drop(take held)
             close(take reopened)?
             let _ = scrub_directory(again, c)?
             let _ = sim_disk_unmount(take again, take served)
         }
         if option.is_none(stop) {
-            assert(finished && seen.acked == 6 && cut_rotation && cut_publish)
+            assert(finished && seen.acked == PIN_CUT_SEEDED + 6 && cut_rotation && cut_publish)
             return Ok(())
         }
         k += 1
