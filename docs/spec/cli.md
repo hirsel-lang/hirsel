@@ -1077,6 +1077,8 @@ An App release binds a Place's `Places` parameters to configurations through `ap
 The deploy preview includes these grants, the child bound, memory allowance and removal disposition.
 See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and [Place classes](launch.md#place-classes).
 
+A deploy can change a Place's memory and arguments. The plan shows each as `+ memory: N bytes` or `+ args: [...]` with the old value on a `-` line, holds for a decision, and [restarts the Place](launch.md#the-launcher) on its existing Store. A changed listener or other fixed setting is refused by name.
+
 The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor, and holds for a decision. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, hold for a decision that states the class and its count of registered children.
 
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.

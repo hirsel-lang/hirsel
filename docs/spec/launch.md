@@ -4508,6 +4508,18 @@ inventory after restart, local expiry and an application reply provide no such
 evidence. Missing receipts stay pending across restart. Missing or corrupt
 durable state refuses the query.
 
+**Memory and arguments.** A group's memory limit and its arguments belong to its release. A
+deploy that changes one shows the old and new values as `memory: N bytes` and `args: [...]`
+in the grant diff and holds for a decision, which covers exactly those values. More memory
+must also fit the host's `capacity_bytes` beside what other groups plan, checked at
+admission and again before the cutover order. Such a deploy always restarts the Place: OLD
+stops before NEW starts, NEW opens the same Store, and no live handover is used. NEW's
+Preview and Prepare helpers run under NEW's memory. A deploy that does not install keeps
+OLD's memory and arguments, and a rollback proposes those of the release it names. The
+name, tenant, trust, listeners, recording, Fronts, affinity and network allowances of an
+installed group stay fixed. A deploy that changes one is `Error(Conflict)`, naming each
+changed setting with its old and new value. For Fronts these are the host names.
+
 **Serving executor.** The launcher resolves the admitted recipe named by the selected
 assembly. The launcher
 applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
@@ -4674,9 +4686,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
      limit beside the approved OLD recipe's, the grant diff against OLD's recipe,
      the dedicated executor reason (absent for a packed release), the recipe's target and place allowance, the gate's `Green(tree, H, toolchain)` when
      the admission ran it, and the approval text (foreign archives and `Exec` profiles).
-     The host records the green verdict in D's row and decides the approvals from it. OLD and NEW serve side by
-     side through the cutover, so the two root limits together must fit the group's
-     memory limit, or the host answers `Refused(Memory)`, which releases the attempt. A
+     The host records the green verdict in D's row and decides the approvals from it. The request's memory
+     limit must hold NEW's root limit. When memory and arguments are unchanged, OLD and NEW
+     can serve side by side through the cutover, so the two root limits together must fit
+     it. Otherwise the host answers `Refused(Memory)`, which releases the attempt. A
      nonempty grant diff the operator has not approved holds the request for a decision
      ("Deploy preview"). The host can issue `HoldAdmission(attempt)` for an admitted recipe
      named by a publication or attested input. The launcher can retain its verified closure

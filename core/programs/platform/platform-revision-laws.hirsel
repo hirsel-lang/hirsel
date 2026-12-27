@@ -14,7 +14,8 @@ fn deployment_validation_precedes_dispatch(c: Clock, rnd: Random) -> Result[(), 
     add(mut r, "api", "t")
     add(mut r, "worker", "t")
     let mut changed = fixture_policy(r, "api")
-    changed.memory = Some(17u64)
+    let was = clone(changed.listen)
+    changed.listen = "127.0.0.1:17"
     let target = must(subject_of(r.h, "api"), "observe group")
     let intent = operator
         .ask_bytes(BeginAsk(
@@ -49,6 +50,21 @@ fn deployment_validation_precedes_dispatch(c: Clock, rnd: Random) -> Result[(), 
         errored(r, 98u64, ConflictClass) && admits(r) == 0u64,
         "Begin admitted a changed binding",
     )
+    for conn in [97u64, 98u64] {
+        expect(
+            list.any(
+                got_on(r, conn),
+                fn(reply: operator.Answer) -> bool {
+                    if let ErrorAnswer(_, why) = reply {
+                        why == "a deploy cannot change listen from \"\(was)\" to \"127.0.0.1:17\""
+                    } else {
+                        false
+                    }
+                },
+            ),
+            "the refusal does not name the changed setting",
+        )
+    }
     send(mut r, 99u64, StatusAsk(request_id(509u64)))
     expect(errored(r, 99u64, UnknownRequestClass), "binding refusal reserved a request")
     let db = deployment_law_root(r, "db", 501u64, [deployment_law_edge("api", DependencyStarted)])
@@ -683,6 +699,338 @@ fn deployment_law_root_with(
     )
 }
 
+// A host creates every group by a request, and rollback reads the release's settings from it.
+fn deployment_law_registered(mut r: Rig, name: String, id: u64) waits {
+    add(mut r, name, "t")
+    let made = deployment_law_root_with(r, name, id, image(), list.new(), list.new())
+    let ask = operator.decode_ask(made.begin)
+    let Some(BeginAsk(_, target, input, _, _, _, _)) = view ask else {
+        fail("the root is not a Begin")
+    }
+    let (requested, _) = operator.begin_parts(input)
+    let row = RequestRow(
+        principal: OperatorPrincipal(Uid(0u32)),
+        begin: clone(made.begin),
+        group: group_of(target.name, target.generation),
+        input: take requested,
+        attempt: launcher.Attempt(hi: 0u64, lo: id),
+        deadline_ms: 0u64,
+        status: Done(InstalledPhase(1u64, image(), operator.no_report())),
+        approved: launcher.no_grants(),
+        class_approval: None,
+        admission_plan: None,
+        prepared_plan: None,
+        entries: None,
+        approved_entries: None,
+        fates: None,
+        shown: list.new(),
+        gate: None,
+        dedicated: false,
+        assets: None,
+    )
+    let saved = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(t), request_id(id), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0.requests, e.1, e.2))
+            },
+        )
+    }
+    let _ = must(decided(mut r.h, take saved), "record the registration")
+}
+
+fn allowance_member(
+    r: Rig,
+    id: u64,
+    take spec: operator.Registration,
+    recipe: Bytes,
+) -> operator.DeploymentMember waits {
+    let target = must(subject_of(r.h, "api"), "read deployment subject")
+    let frame = operator
+        .ask_bytes(BeginAsk(
+        request_id(id),
+        take target,
+        AttestedBegin(clone(recipe)),
+        list.new(),
+        list.new(),
+        take spec,
+        false,
+    ))
+    let digest = digest_of(frame)
+    operator.DeploymentMember(
+        begin: take frame,
+        intent_digest: take digest,
+        dependencies: list.new(),
+        job: false,
+    )
+}
+
+fn allowance_spec(r: Rig, memory: u64, arg: String) -> operator.Registration waits {
+    let mut spec = fixture_policy(r, "api")
+    spec.memory = Some(memory)
+    spec.args = [string.from(arg)]
+    take spec
+}
+
+fn allowance_group(c: Clock, rnd: Random, take read: Bytes) -> Rig waits {
+    let mut r = rig(c, rnd, 8u64)
+    let reqs = must(
+        add_group(
+            mut r.h,
+            NewGroup(
+                name: "api",
+                tenant: "t",
+                author: Trusted,
+                listen: "127.0.0.1:0",
+                fronts: list.new(),
+                memory: Some(100u64),
+                assembly: image(),
+                activation: 1u64,
+                args: ["--one"],
+                record: None,
+            ),
+        ),
+        "add_group",
+    )
+    pump(mut r, take reqs)
+    op_wake(mut r, "api")
+    let old = last(r, "api")
+    old_says(
+        mut r,
+        old,
+        PlaceOpened(runner.PlaceReady(
+            version: 1u64,
+            store_hi: 1u64,
+            store_lo: 2u64,
+            release: release_at(1u64),
+            ready_ns: 0u64,
+            ingress_sockets: 0u64,
+            read: take read,
+            describe: list.new(),
+        )),
+    )
+    r
+}
+
+fn serves_allowance(r: Rig, memory: u64, arg: String) -> bool {
+    let starts = serving_launches(r, "api")
+    let l = view starts[list.len(starts) - 1u64]
+    let ServingMode(_, serve) = view l.mode else {
+        return false
+    }
+    l.memory == Some(memory) && l.args == [string.from(arg)] && serve.store_id == Some((1u64, 2u64))
+}
+
+// Approve exactly the reviewed change, then prepare NEW up to OLD's cutover order. OLD's 50 and
+// NEW's 60 exceed every allowance here, so only a cutover that stops OLD first can fit.
+fn allowance_cut(
+    mut r: Rig,
+    root: operator.DeploymentMember,
+    was: (u64, String),
+    now: (u64, String),
+    key: Bytes,
+    head: u64,
+) -> (launcher.Child, u64) waits {
+    let conn = deployment_law_send(mut r, root)
+    let first = r.a
+    feed(mut r, [Admitted(first, clone(key), summary_of(60u64, 50u64, launcher.no_grants()), "")])
+    let Some(AwaitDecision(shown)) = phase_on(r, conn) else {
+        fail("a changed allowance did not stop for review")
+    }
+    expect(
+        shown.grants.added == ["memory: \(now.0) bytes", "args: [\"\(now.1)\"]"]
+            && shown.grants.dropped == ["memory: \(was.0) bytes", "args: [\"\(was.1)\"]"],
+        "the review does not name the old and new memory and arguments",
+    )
+    let ask = operator.decode_ask(root.begin)
+    let Some(BeginAsk(id, _, _, _, _, _, _)) = view ask else {
+        fail("the root is not a Begin")
+    }
+    let mut other = clone(shown)
+    other.grants.added = ["memory: \(now.0 + 1u64) bytes", "args: [\"\(now.1)\"]"]
+    let asked = list.len(r.asked)
+    let wrong = decide_with(mut r, id, take other, Approve(runner.fate.none()))
+    let mut resent = false
+    for x in got_on(r, wrong) {
+        if let PlanAnswer(..) = x {
+            resent = true
+        }
+    }
+    expect(
+        resent && option.is_none(phase_on(r, wrong)) && list.len(r.asked) == asked,
+        "an approval of another memory was applied",
+    )
+    let owner = decide_with(mut r, id, take shown, Approve(runner.fate.none()))
+    let again = r.a
+    feed(mut r, [Admitted(again, clone(key), summary_of(60u64, 50u64, launcher.no_grants()), "")])
+    let before = list.len(r.sent)
+    let old = deployment_law_prepare_after(mut r, "api", again, clone(key), head)
+    for i in before .. list.len(r.sent) {
+        let l = view r.sent[i]
+        let allowed = match view l.mode {
+            DescribeMode(_) => was.0,
+            PreviewMode(..) | PrepareMode(..) => now.0,
+            launcher.ServingMode(..)
+                | launcher.InstallMode(..)
+                | launcher.StoreControlMode(..)
+                | launcher.ReaderMode(..) => fail("NEW was started beside OLD"),
+        }
+        expect(l.memory == Some(allowed), "a helper ran under the other release's memory")
+    }
+    (old, owner)
+}
+
+fn allowance_install(
+    mut r: Rig,
+    root: operator.DeploymentMember,
+    was: (u64, String),
+    now: (u64, String),
+    head: u64,
+) waits {
+    let (old, owner) = allowance_cut(mut r, root, was, now, image_two(), head)
+    let started = launches(r, "api")
+    answer(mut r, old, CutInstalled(head + 1u64, true))
+    expect(launches(r, "api") == started, "NEW was started before OLD ended")
+    finish(mut r, old, Code(0i32), Some(None))
+    expect(
+        launches(r, "api") == started + 1u64 && serves_allowance(r, now.0, now.1),
+        "NEW does not serve the same Store under its own memory and arguments",
+    )
+    answer_opened(mut r, "api", head + 1u64)
+    expect(is_installed(phase_on(r, owner)), "the changed allowance did not install")
+}
+
+fn allowance_revision(
+    mut r: Rig,
+    previous: Option[Bytes],
+    root: operator.DeploymentMember,
+) -> Bytes waits {
+    r.conns += 1u64
+    let conn = r.conns
+    send(
+        mut r,
+        conn,
+        DeploymentSaveAsk(operator.DeploymentPlan(
+            installation: None,
+            name: "app",
+            previous: clone(previous),
+            parallel: 1u64,
+            roots: [clone(root)],
+        )),
+    )
+    deployment_law_saved(r, conn)
+}
+
+@test
+fn memory_and_arguments_follow_their_release(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = allowance_group(c, rnd, cutover_read(1u64))
+    let one = (100u64, "--one")
+    let two = (70u64, "--two")
+    let three = (90u64, "--three")
+    let second = allowance_member(r, 931u64, allowance_spec(r, two.0, two.1), image_two())
+    let rev2 = allowance_revision(mut r, None, second)
+    allowance_install(mut r, second, one, two, 1u64)
+    let third = allowance_member(r, 932u64, allowance_spec(r, three.0, three.1), image_two())
+    let rev3 = allowance_revision(mut r, Some(clone(rev2)), third)
+    allowance_install(mut r, third, two, three, 2u64)
+    for (revision, label) in [(clone(rev2), "a named"), (rev3, "the current")] {
+        let plan = deployment_law_rollback_plan(mut r, revision)
+        let RollbackRelease(_, reg, at, _, _) = view plan.roots[0u64].action else {
+            fail("\(label) revision has no release to roll back to")
+        }
+        expect(
+            at == 2u64
+                && reg.memory == Some(two.0)
+                && reg.args
+                    == [
+                        string.from(two.1),
+                    ], "rollback of \(label) revision does not carry its release's memory and arguments",
+        )
+    }
+    let plan = deployment_law_rollback_plan(mut r, rev2)
+    let RollbackRelease(_, reg, _, _, recipe) = view plan.roots[0u64].action else {
+        fail("the rollback names no release")
+    }
+    let back = allowance_member(r, 933u64, clone(reg), recipe)
+    allowance_install(mut r, back, three, two, 3u64)
+    unplug(mut r)
+    Ok(())
+}
+
+// Both releases are one assembly, so only the activation tells which one the Store holds.
+@test
+fn a_failed_activation_keeps_the_old_allowance(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = allowance_group(c, rnd, claim_read(1u64, 1u8))
+    let one = (100u64, "--one")
+    let two = (70u64, "--two")
+    let root = allowance_member(r, 941u64, allowance_spec(r, two.0, two.1), image())
+    let (old, _) = allowance_cut(mut r, root, one, two, image(), 1u64)
+    finish(mut r, old, Code(1i32), None)
+    expect(serves_allowance(r, two.0, two.1), "NEW was probed under OLD's memory or arguments")
+    let probe = last(r, "api")
+    old_says(mut r, probe, PlaceCurrent(1u64, claim_read(1u64, 1u8)))
+    finish(mut r, probe, Code(1i32), None)
+    expect(serves_allowance(r, one.0, one.1), "OLD was probed under NEW's memory or arguments")
+    let kept = last(r, "api")
+    old_says(
+        mut r,
+        kept,
+        PlaceOpened(runner.PlaceReady(
+            version: 1u64,
+            store_hi: 1u64,
+            store_lo: 2u64,
+            release: release_at(1u64),
+            ready_ns: 0u64,
+            ingress_sockets: 0u64,
+            read: claim_read(2u64, 2u8),
+            describe: list.new(),
+        )),
+    )
+    let g = option.unwrap(must(group_row(r.h, "api"), "read the group"))
+    expect(
+        g.memory == Some(one.0) && g.args == [string.from(one.1)] && g.activation == 1u64,
+        "a release that never installed left its memory or arguments behind",
+    )
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn memory_that_does_not_fit_leaves_old_serving(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    for (
+        memory,
+        capacity,
+        why,
+    ) in [
+        (59u64, 0u64, "Refused(Memory)"),
+        (
+            101u64,
+            100u64,
+            "memory 101 bytes does not fit the host: 0 of its 100 bytes are planned for others",
+        ),
+    ] {
+        let mut r = allowance_group(c, rnd, cutover_read(1u64))
+        r.h.policy.capacity_bytes = capacity
+        let old = last(r, "api")
+        let root = allowance_member(r, 951u64, allowance_spec(r, memory, "--one"), image_two())
+        let conn = deployment_law_send(mut r, root)
+        let a = r.a
+        feed(mut r, [Admitted(a, image_two(), summary_of(60u64, 0u64, launcher.no_grants()), "")])
+        expect(phase_failed(phase_on(r, conn), DeniedClass, why), "refusal of \(memory) bytes")
+        expect(
+            ordered(r, old) == 0u64
+                && launches(r, "api") == 1u64
+                && helpers_started(r)
+                    == 0u64, "refusing \(memory) bytes disturbed the running Place",
+        )
+        unplug(mut r)
+    }
+    Ok(())
+}
+
 @test
 fn deployment_already_at_mixed_and_identical(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let mut r = rig(c, rnd, 4u64)
@@ -992,9 +1340,9 @@ fn deployment_rollback_resolves_current_and_historical_revisions(
     rnd: Random,
 ) -> Result[(), ()] waits {
     let mut r = rig(c, rnd, 8u64)
-    add(mut r, "db", "t")
-    add(mut r, "api", "t")
-    add(mut r, "job", "t")
+    deployment_law_registered(mut r, "db", 1901u64)
+    deployment_law_registered(mut r, "api", 1902u64)
+    deployment_law_registered(mut r, "job", 1903u64)
     send(mut r, 300u64, DeploymentRollbackAsk(b"short"))
     expect(errored(r, 300u64, InvalidClass), "short rollback digest was accepted")
     send(mut r, 301u64, DeploymentRollbackAsk(image_three()))
@@ -1358,7 +1706,7 @@ fn deployment_window_accepts_exactly_what_collection_keeps(
     rnd: Random,
 ) -> Result[(), ()] waits {
     let mut r = rig(c, rnd, 8u64)
-    add(mut r, "api", "t")
+    deployment_law_registered(mut r, "api", 1901u64)
     let mut history: List[Bytes] = list.new()
     let mut images: List[Bytes] = list.new()
     let mut previous: Option[Bytes] = None
