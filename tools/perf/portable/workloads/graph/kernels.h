@@ -290,6 +290,24 @@ static std::optional<unsigned> bucket_shift(const Graph &g) {
     return weights > degrees ? std::min<size_t>((weights - degrees) / count, 63) : 0;
 }
 
+// Puts the vertices of a full bucket in order of ID, so that a scan reads memory from start to end.
+// True if they all have one cost, so that they also settle in that order.
+static bool sort_ids(std::vector<Word> &near, const std::vector<Wide> &distance) {
+    std::vector<Wide> held(distance.size() / 64 + 1);
+    for (const Word v : near) held[v / 64] |= Wide(1) << v % 64;
+    const Wide cost = distance[near[0]];
+    bool alike = true;
+    near.clear();
+    for (size_t i = 0; i < held.size(); ++i) {
+        for (Wide left = held[i]; left; left &= left - 1) {
+            const Word v = 64 * i + __builtin_ctzll(left);
+            alike = alike && distance[v] == cost;
+            near.push_back(v);
+        }
+    }
+    return alike;
+}
+
 // Without a shift each bucket is one cost, and its vertices settle in order of ID. That is only
 // needed for weights of zero: otherwise the predecessor is the one with the least cost and ID.
 static std::optional<Path> search(const Graph &g, bool both, Word source, Word target, std::optional<unsigned> width) {
@@ -305,9 +323,13 @@ static std::optional<Path> search(const Graph &g, bool both, Word source, Word t
     near.push_back(source);
     std::optional<IdSet> open;
     if (ordered) open.emplace(n);
+    // How many vertices at the start of near settle in the order they have there. An ordered search
+    // leaves both this and the place in near at zero, so its vertices always do.
+    size_t alike = 0;
     bool overflow = false;
     size_t budget = 2 * g.to.size();
     do {
+        alike = !ordered && near.size() > n / 32 + 1024 && sort_ids(near, distance) ? near.size() : 0;
         const Wide bucket = later.bucket;
         if (ordered) for (const Word v : near) open->insert(v);
         for (size_t head = 0;;) {
@@ -334,14 +356,15 @@ static std::optional<Path> search(const Graph &g, bool both, Word source, Word t
                 const Wide weight = g.weight[i], candidate = cost + weight;
                 const Word w = g.to[i];
                 const Wide best = distance[w];
-                if (candidate > best || (ordered && candidate == best && best != MAX)) continue;
+                if (candidate > best) continue;
                 if (candidate < cost) {
                     overflow = true;
                     continue;
                 }
-                if (candidate == best && previous[w] != n) {
+                if (candidate == best && (best != MAX || previous[w] != n)) {
+                    if (head <= alike) continue;
                     const Word old = previous[w];
-                    if (!ordered && (distance[old] > cost || (distance[old] == cost && old > v))) previous[w] = v;
+                    if (distance[old] > cost || (distance[old] == cost && old > v)) previous[w] = v;
                     continue;
                 }
                 if (!weight && !ordered) return search(g, both, source, target, {});
