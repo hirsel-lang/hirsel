@@ -1268,12 +1268,14 @@ static void nested_names(Word ctx, Word dir, Word ro) {
         assert(!lstat("full/leaf/ref", &st) && stat.inode == st.st_ino);
         stat = hirsel_core_host_stat(ctx, 46, views[v], &link, 0, 0);
         assert(!stat.outcome.error && stat.outcome.kind == 2);
-        denied(hirsel_core_host_op(ctx, 0, views[v], &link, 0, 0));
         assert(hirsel_core_host_stat(ctx, 46, views[v], &inside, 0, 0).inode == st.st_ino);
-        file = ok(hirsel_core_host_op(ctx, 0, views[v], v ? &nested : &inside, 0, 0));
-        buf.len = 0;
-        assert(ok(hirsel_core_host_op(ctx, 1, file, &buf, 0, 0)) == 4 && !memcmp(bytes, "main", 4));
-        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        Buffer *names[] = {&nested, &inside, &link};
+        for (unsigned i = 0; i < 3; ++i) {
+            file = ok(hirsel_core_host_op(ctx, 0, views[v], names[i], 0, 0));
+            buf.len = 0;
+            assert(ok(hirsel_core_host_op(ctx, 1, file, &buf, 0, 0)) == 4 && !memcmp(bytes, "main", 4));
+            ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        }
         for (unsigned i = 0; i < 2; ++i) {
             assert(hirsel_core_host_stat(ctx, 46, views[v], &missing[i], 0, 0).outcome.error == 1);
             assert(hirsel_core_host_op(ctx, 0, views[v], &missing[i], 0, 0).error == 1);

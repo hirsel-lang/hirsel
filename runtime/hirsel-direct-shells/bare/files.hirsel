@@ -432,20 +432,48 @@ fn protected_entry(cfg: u64, dir: u64, name: u64) -> bool noalloc {
     }
 }
 
+// Links must stay below base, which the kernel decides. A pipe waits for its peer, so a
+// protected one is refused before the open. ReadDevice only names its entry.
 @private_kernel
-fn open_from_parent(base: u64, path: u64, leaf: u64, access: u8, permissions: u64) -> u64 noalloc {
-    let parent = pin_parent(base, path, leaf, false)
-    if rt.sys_errno(parent) != 0 {
-        parent
+fn open_entry(
+    ctx: u64,
+    base: u64,
+    path: u64,
+    mode: u8,
+    permissions: u64,
+    st: u64,
+    site: u64,
+) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    let mut refused = false
+    if mode != 3u8 && mode != 7u8 && rt.borrow(LiveConfig, cfg).secret_files_len != 0 {
+        let entry = named_beneath(base, path, entry_flags())
+        if rt.sys_errno(entry) == 0 {
+            refused = c.hirsel_core_host_fstat(entry, st) != 0 || protected_leaf(cfg, st)
+            let closed = c.hirsel_core_host_close(entry)
+        }
+    }
+    if base > 0x7fffffff {
+        // A Dir without a descriptor is closed.
+        0 - 9
+    } else if refused {
+        0 - 13
+    } else if mode == 7u8 {
+        named_beneath(base, path, entry_flags())
     } else {
-        let opened = leaf_open(parent, leaf, access, permissions)
-        unpin(base, parent)
-        opened
+        let how = rt.stack_alloc(24, 8)
+        let flags = open_flags(mode)
+        let mut fd = c.hirsel_core_host_beneath(base, path, flags, permissions, 1, how)
+        while rt.sys_errno(fd) == 4 && c.hirsel_core_poll_cancel(ctx, site) == 0u8 {
+            fd = c.hirsel_core_host_beneath(base, path, flags, permissions, 1, how)
+        }
+        fd
     }
 }
 
-// Only a plain open (op 0) and a regular open (op 81) take a nested name. The regular open
-// follows no link in it.
+// Only a plain open (op 0) and a regular open (op 81) take a nested name. The plain open
+// follows links and takes any kind of entry. The others follow no link in the last component
+// and take regular files, and op 81 follows none at all.
 @private_kernel
 fn regular(
     ctx: u64,
@@ -489,21 +517,18 @@ fn regular(
             c.hirsel_core_host_beneath(base, path, file_flags(), 0, 0, rt.stack_alloc(24, 8))
         } else {
             let leaf = copy_path_leaf(name, path)
-            if !apple() && op == 0u8 && mode == 0u8 && leaf != path {
-                let opened = named_beneath(base, path, file_flags())
-                if rt.sys_errno(opened) == 0 {
-                    opened
-                } else {
-                    open_from_parent(base, path, leaf, access, permissions)
-                }
+            if op == 0u8 {
+                open_entry(ctx, base, path, mode, permissions, st, site)
             } else {
-                open_from_parent(base, path, leaf, access, permissions)
+                leaf_open(base, leaf, access, permissions)
             }
         }
-        if rt.sys_errno(fd) != 0 {
+        if op == 0u8 && rt.sys_errno(fd) == 4 {
+            cancelled()
+        } else if rt.sys_errno(fd) != 0 {
             directory_error(fd)
         } else if c.hirsel_core_host_fstat(fd, st) != 0
-            || (stat_mode(st) & 0xf000) != 0x8000
+            || ((stat_mode(st) & 0xf000) != 0x8000 && (op != 0u8 || !has_path(fd, path)))
             || protected_leaf(cfg, st) {
             let closed = c.hirsel_core_host_close(fd)
             result(0, 2, 0)
@@ -512,7 +537,8 @@ fn regular(
             let device_read_unavailable = 0x40000001
             result(0, (device_read_unavailable << 32) | 5, 0)
         } else {
-            let truncated = if mode == 1u8 || mode == 5u8 || mode == 6u8 {
+            let truncated = if (mode == 1u8 || mode == 5u8 || mode == 6u8)
+                && (stat_mode(st) & 0xf000) == 0x8000 {
                 truncate_file(fd)
             } else {
                 0

@@ -165,8 +165,16 @@ Op 214 and the path form of 17 refuse every symlink. Listing and sync work on
 every view. The others return `Denied` on a read-only one. Removing a tree
 unlinks symlinks without following them.
 
-`host_op` 0 (open) and `host_stat` 46 take nested names under the same rule. Open also refuses a symlink as the last component, while stat describes
-the link itself. A read-only view opens files only for reading.
+`host_op` 0 (open) and `host_stat` 46 take nested names under the same rule. Open
+follows a symlink in the last component too, so a dangling one is `NotFound` or
+names the file to create, and `CreateNew` returns `Exists` for any link. Stat
+describes the link itself. Open takes every kind of entry: a named pipe waits
+for its peer, which holds the calling thread, and a directory opens for `Read` but gives
+`Other(21)` when read or opened for writing. `ReadDevice` opens nothing and
+returns `Other(0x40000001)` for an entry that exists. A protected secret file is
+`Denied` before a pipe can wait. `host_dir_entry` 81 (regular open) follows no
+symlink and takes only regular files. A read-only view opens files only for
+reading.
 
 ## Scheduler operations
 
