@@ -36,6 +36,7 @@ static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
 static int served_clock_cores_guest;
+static int served_net_guest;
 static int test_guest, test_failure_guest;
 static int key_ops_guest;
 static unsigned test_report_bytes, test_report_writes;
@@ -920,6 +921,12 @@ static WIN void task_finish(unsigned status) {
                handles + freed_events, threads + events, deleted, fibers, live_blocks);
         exit(0);
     }
+    if (served_net_guest) {
+        CHECK(fibers == 2 && deleted == fibers && !live_blocks);
+        printf("Win64 Served Net: %u checks, %u/%u fibers deleted, 0 live blocks\n",
+               checks, deleted, fibers);
+        exit(0);
+    }
     if (process_guest) {
         CHECK(installed == 1 && removed == 1 && !console_handler);
         CHECK(fibers == 3 && deleted == fibers && !live_blocks);
@@ -1324,6 +1331,10 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--served-key-ops")) {
         key_ops_guest = 1;
+        task_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--served-net-ops")) {
+        served_net_guest = 1;
         task_guest = 1;
         argv++;
     } else if (argc == 3 && (!strcmp(argv[1], "--test-pass") || !strcmp(argv[1], "--test-fail"))) {
