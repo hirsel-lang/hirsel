@@ -1573,8 +1573,7 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
     let empty = option.unwrap(history_reader(store))
     assert(empty.index.count == 0)
     let received = result.unwrap(std.codec.decode(codec, wire))
-    let mut newest: Map[Bytes, u64] = map.new()
-    commit_generation(store, take received, 0, false, mut newest)?
+    commit_alone(store, take received)?
     assert(save_component_fixture(store, data, n)? == refs)
     drop(take hand)
     let _ = server
@@ -2738,8 +2737,7 @@ fn publisher_pages_round_trip_around_every_boundary_and_reject_damage(
         result.unwrap(std.codec.encode(codec, mut actual, received))
         assert(actual == expected)
         let (_, take build) = take received
-        let mut newest: Map[Bytes, u64] = map.new()
-        commit_generation(store, take build, 0, false, mut newest)?
+        commit_alone(store, take build)?
         let rows = revisions(store, identity("a1"), 0, mut timed)
         assert(rows[0].members == [(std.sha256.hash(data), n)])
         let Some(take restored) = read_pages(store, rows[0].members) else {
@@ -2864,7 +2862,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     }
     assert(option.is_none(reserve_publication(store, 10, key("overflow"), None)?))
     let first = key("target-0")
-    previous_publication(store, first, Some(clone(first)), 11, mut notes, mut tiers)
+    previous_publication(store, first, Some(clone(first)), 11, mut notes, mut tiers, mut timed)
     assert(notes == "" && tiers[0].reason == Some("generation 0.0 queued"))
     assert(list.is_empty(revisions(store, first, 0, mut timed)))
     let mut pending: List[Generation] = []
@@ -2892,7 +2890,12 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
             assert(result.is_ok(saved))
         },
     )
-    previous_publication(store, first, Some(clone(first)), 12, mut notes, mut tiers)
+    let mut grown = 0u64
+    for i in 0u64 .. 2 {
+        grown += option.unwrap(slot_record(store, i)).4.grown
+    }
+    assert(HBIN_START + grown == history_bytes(store)?)
+    previous_publication(store, first, Some(clone(first)), 12, mut notes, mut tiers, mut timed)
     assert(notes == "" && tiers[1].reason == Some("generation 0.0 committed"))
     for i in 0u64 .. 2 {
         let target = key("target-\(i)")
@@ -2909,7 +2912,8 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     result.unwrap(host.close(take file))
     assert(option.is_none(open_publication(store, damaged)))
     finish_publication(store, take slot, SaveFailed("invalid stream"))
-    previous_publication(store, key("target-2"), Some(key("target-2")), 13, mut notes, mut tiers)
+    let third = key("target-2")
+    previous_publication(store, third, Some(clone(third)), 13, mut notes, mut tiers, mut timed)
     assert(string.contains(notes, "generation 2.2 failed: invalid stream"))
     assert(list.is_empty(revisions(store, key("target-2"), 0, mut timed)))
     previous_publication(
@@ -2919,6 +2923,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         QUEUE_NS + 20,
         mut notes,
         mut tiers,
+        mut timed,
     )
     assert(string.contains(notes, "generation 3.3 dropped"))
     for i in 3u64 .. PUBLICATION_SLOTS {
@@ -3530,6 +3535,83 @@ fn claims_in_turn(take job: Claimer) -> Result[u64, String] waits {
         }
     }
     Ok(claimed)
+}
+
+fn commit_alone(
+    store: self_host.BuildCache,
+    take ready: PreparedRevision,
+) -> Result[(), String] waits {
+    let mut timed = compile_stats.sections(false)
+    let mut newest: Map[Bytes, u64] = map.new()
+    let mut held = hold_history(store, mut timed)?
+    let saved = commit_generation(store, mut held, take ready, 0, false, mut newest)
+    let _ = release_history(store, take held, mut timed)
+    saved
+}
+
+fn claims_one(take job: Claimer) -> Result[u64, String] waits {
+    let store = opened(job.disk, job.seed)?
+    let ticket = channel.receive(job.receive) ?=> |_| "no ticket"
+    let Some(take slot) = take_ticket(store, ticket) else {
+        return Error("the publisher never got its slot")
+    }
+    if option.is_none(open_publication(store, ticket)) {
+        return Error("the stream was gone")
+    }
+    finish_publication(store, take slot, SaveCommitted)
+    Ok(1)
+}
+
+// A publisher can take longer to start than a ticket stays good, and one that runs already can have
+// the ticket before the build lets go of the slot.
+@test
+fn a_generation_keeps_its_slot_until_its_publisher_has_the_ticket(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 9)?
+    let mut timed = compile_stats.sections(false)
+    let (send, receive): (Sender[PublicationTicket], Receiver[PublicationTicket]) = channel.new(1)
+    let job = Claimer(disk, seed: 3, receive: take receive)
+    let publisher = task.spawn(tasks, bytes 16777216, take job, claims_one)
+    let slot = option.unwrap(reserve_publication(store, 0, key("mine"), None)?)
+    let ticket = stage_publication(store, slot, generation_fixture(b"member")?, mut timed)?
+    let sent = hand_off(
+        store,
+        take slot,
+        ticket,
+        scoped fn(_: Bytes) -> SaveState waits {
+            let later = result.unwrap(reserve_publication(store, QUEUE_NS * 2, key("other"), None))
+            assert(option.unwrap(later).number != ticket.0)
+            result.unwrap(channel.send(send, ticket))
+            assert(option.is_none(claim_publication(store, ticket)))
+            SaveQueued
+        },
+    )
+    assert(sent == SaveQueued)
+    let claimed = task.join(take publisher) ?=> |_| "the publisher crashed"
+    let _ = claimed?
+    let unsent = option.unwrap(reserve_publication(store, 8, key("mine"), None)?)
+    let ticket = stage_publication(store, unsent, generation_fixture(b"member")?, mut timed)?
+    let refused = SaveDropped("no publisher")
+    let sent = hand_off(
+        store,
+        take unsent,
+        ticket,
+        scoped fn(_: Bytes) -> SaveState waits {
+            clone(refused)
+        },
+    )
+    assert(sent == refused && option.unwrap(slot_record(store, ticket.0)).3 == refused)
+    assert(result.is_err(host.stat(disk, slot_path(store, ticket.0))))
+    assert(option.is_none(take_ticket(store, ticket)))
+    drop(take hand)
+    let _ = server
+    Ok(())
 }
 
 @test
