@@ -62,6 +62,12 @@ public protocol FrameTransport: Sendable {
     func send(_ bytes: Data) async throws
     func receive(limit: Int) async throws -> Data
     func close()
+    /// Whether the connection is known to have ended, though `receive` may still owe earlier frames.
+    var hasEnded: Bool { get }
+    /// Calls `done`, once or more, after everything the peer sent before this call has reached
+    /// this end, so `hasEnded` reports a Close among it. A connection that ends first need not
+    /// call it.
+    func catchUp(_ done: @escaping @Sendable () -> Void)
 }
 
 private final class WebSocketTransport: FrameTransport {
@@ -108,6 +114,13 @@ private final class WebSocketTransport: FrameTransport {
         socket.cancel(with: .normalClosure, reason: nil)
         session.invalidateAndCancel()
     }
+
+    var hasEnded: Bool { socket.closeCode != .invalid || socket.state != .running }
+
+    // The peer answers a Ping after everything it sent before, a Close included.
+    func catchUp(_ done: @escaping @Sendable () -> Void) {
+        socket.sendPing { _ in done() }
+    }
 }
 
 private struct PartialRecord: Sendable {
@@ -122,10 +135,24 @@ private enum AssemblyStep: Sendable {
     case invalid
 }
 
+private enum Arrival: Sendable {
+    case bytes(Data, arrivalUs: UInt64)
+    case ended(UInt32, fromPeer: Bool)
+}
+
 private struct LiveLink: Sendable {
     let attempt: UInt64
     let transport: any FrameTransport
     var receiver: Task<Void, Never>? = nil
+    /// Read from the transport and not yet given to the kernel, oldest first.
+    var arrivals: [Arrival] = []
+    var arrivedBytes = 0
+    /// When the reader was last known to have everything the peer had sent; nil after it stopped
+    /// reading for want of budget.
+    var caughtUp: ContinuousClock.Instant? = .now
+    /// The kernel's outstanding clock request, answered once the reader has caught up.
+    var clock: UInt64? = nil
+    var catchingUp = false
     /// A record arriving as Pieces: inert until its last byte, then one Batch carrying a Complete.
     var assembling: PartialRecord? = nil
     var sender: Task<Void, Never>? = nil
@@ -195,6 +222,10 @@ public actor RemoteSession {
     private var waiter: (UUID, CheckedContinuation<Void, Never>)?
     private var opening: CheckedContinuation<Void, any Error>?
     private var pulling = false
+    private var delivering = false
+    /// After this long without a frame the program may have been suspended, so what arrived
+    /// meanwhile can still be unread.
+    private var quietLimit: Duration = .seconds(10)
 #if HIRSEL_TAP
     private var tapHook: (@Sendable (StepInput, StepOutput) -> Void)?
     /// The Tap product's only way in. A plain build has neither this method nor the field.
@@ -214,7 +245,10 @@ public actor RemoteSession {
         self.connect = connect
         self.credential = credential
         self.state = ClientState(place: place, nonce: .random(in: .min ... .max))
+        state.readsFirst = true
     }
+
+    package func setQuietLimit(_ limit: Duration) { quietLimit = limit }
 
     deinit { link.close() }
 
@@ -304,7 +338,9 @@ public actor RemoteSession {
             else { opening.resume() }
         }
         for effect in output.effects { perform(effect) }
+        deliverIfReady()
         readIfReady()
+        answerClock()
         if output.pull == nil { wake() }
         return output
     }
@@ -327,8 +363,9 @@ public actor RemoteSession {
             hangup()
             _ = apply(.completed(effect.operation, .done))
         case .clock:
-            let milliseconds = Date().timeIntervalSince1970 * 1_000
-            _ = apply(.completed(effect.operation, .time(UInt64(max(0, milliseconds)))))
+            guard case var .up(live) = link else { return }
+            live.clock = effect.operation
+            link = .up(live)
         case .waitUntil, .storage:
             _ = apply(.completed(effect.operation, .failed("CapabilityUnavailable")))
         }
@@ -397,27 +434,93 @@ public actor RemoteSession {
         sendIfReady()
     }
 
+    /// Reads ahead of the host within its budget, so a Close behind a page it still holds is seen.
     private func readIfReady() {
-        guard case var .up(live) = link, live.receiver == nil, state.canReceive else { return }
+        guard case var .up(live) = link, live.receiver == nil else { return }
+        if case .ended? = live.arrivals.last { return }
+        let limit = state.receiveLimit
+        guard (state.canReceive && live.arrivals.isEmpty)
+                || state.canReadAhead(bytes: live.arrivedBytes + limit, frames: live.arrivals.count + 1) else {
+            live.caughtUp = nil
+            link = .up(live)
+            return
+        }
         let id = live.attempt
         let transport = live.transport
-        let limit = state.receiveLimit
         live.receiver = Task { [weak self] in
             do {
                 let bytes = try await transport.receive(limit: limit)
-                try await self?.received(id, FrameCodec.decode(bytes))
+                await self?.arrived(id, .bytes(bytes, arrivalUs: DispatchTime.now().uptimeNanoseconds / 1000))
             } catch TransportFailure.closed(let code, let fromPeer) {
-                await self?.lost(id, code, fromPeer: fromPeer)
+                await self?.arrived(id, .ended(code, fromPeer: fromPeer))
             } catch {
-                await self?.lost(id, 1007, fromPeer: false)
+                await self?.arrived(id, .ended(1007, fromPeer: false))
             }
         }
         link = .up(live)
     }
 
-    private func received(_ id: UInt64, _ frame: Frame) {
+    private func arrived(_ id: UInt64, _ arrival: Arrival) {
         guard case var .up(live) = link, live.attempt == id else { return }
         live.receiver = nil
+        live.arrivals.append(arrival)
+        if case let .bytes(bytes, _) = arrival {
+            live.arrivedBytes += bytes.count
+            if let caughtUp = live.caughtUp, .now - caughtUp <= quietLimit { live.caughtUp = .now }
+        }
+        link = .up(live)
+        deliverIfReady()
+        readIfReady()
+        answerClock()
+    }
+
+    private func deliverIfReady() {
+        guard !delivering else { return }
+        delivering = true
+        defer { delivering = false }
+        while state.canReceive, case var .up(live) = link, !live.arrivals.isEmpty {
+            let arrival = live.arrivals.removeFirst()
+            if case let .bytes(bytes, _) = arrival { live.arrivedBytes -= bytes.count }
+            link = .up(live)
+            switch arrival {
+            case let .bytes(bytes, arrivalUs):
+                if let frame = try? FrameCodec.decode(bytes) { received(live.attempt, frame, arrivalUs) }
+                else { lost(live.attempt, 1007, fromPeer: false) }
+            case let .ended(code, fromPeer):
+                lost(live.attempt, code, fromPeer: fromPeer)
+            }
+        }
+    }
+
+    /// The kernel marks a call sent when its clock request is answered. A Close already here
+    /// must come first: its loss drops the request and the call waits for the next connection.
+    private func answerClock(confirmed: Bool = false) {
+        guard case var .up(live) = link, let operation = live.clock, live.receiver != nil,
+              live.arrivals.isEmpty, !live.catchingUp, !live.transport.hasEnded else { return }
+        if let caughtUp = live.caughtUp, confirmed || .now - caughtUp <= quietLimit {
+            live.clock = nil
+            link = .up(live)
+            let milliseconds = Date().timeIntervalSince1970 * 1_000
+            _ = apply(.completed(operation, .time(UInt64(max(0, milliseconds)))))
+            return
+        }
+        let id = live.attempt
+        live.caughtUp = .now
+        live.catchingUp = true
+        link = .up(live)
+        live.transport.catchUp { [weak self] in Task { await self?.caughtUp(id) } }
+    }
+
+    private func caughtUp(_ id: UInt64) {
+        guard case var .up(live) = link, live.attempt == id, live.catchingUp else { return }
+        live.catchingUp = false
+        if live.caughtUp != nil { live.caughtUp = .now }
+        link = .up(live)
+        answerClock(confirmed: true)
+    }
+
+    private func received(_ id: UInt64, _ frame: Frame, _ arrivalUs: UInt64) {
+        guard case var .up(live) = link, live.attempt == id else { return }
         var whole = frame
         switch frame {
         case let .piece(transfer, total, offset, data):
@@ -428,7 +531,6 @@ public actor RemoteSession {
                 return
             case .incomplete:
                 link = .up(live)
-                readIfReady()
                 return
             case let .complete(record):
                 whole = record
@@ -443,7 +545,7 @@ public actor RemoteSession {
             break
         }
         link = .up(live)
-        _ = apply(.received(id, whole), arrivalUs: DispatchTime.now().uptimeNanoseconds / 1000)
+        _ = apply(.received(id, whole), arrivalUs: arrivalUs)
     }
 
     private func lost(_ id: UInt64, _ code: UInt32, fromPeer: Bool = true) {

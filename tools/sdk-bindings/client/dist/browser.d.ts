@@ -1,6 +1,7 @@
 export interface Socket {
     binaryType: string;
     readonly bufferedAmount?: number;
+    readonly readyState?: number;
     onopen: ((event?: unknown) => void) | null;
     onmessage: ((event: {
         data: unknown;

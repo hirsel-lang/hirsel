@@ -753,6 +753,21 @@ export abstract class Session {
   }
   private readonly enqueuePump = () => { this.enqueueVoid(this.runPump); };
   private readonly runPump = () => { this.pumpQueued = false; return this.pump(); };
+  // A socket that has seen its Close drops what it is given, before its close event runs.
+  protected linked(): boolean { return this.socket !== undefined && (this.socket.readyState ?? 1) === 1; }
+  // A call written on a lost connection can only settle LocallyUnknown. A program that was blocked
+  // or suspended can submit before its host delivers a Close that is already here, so after a
+  // silence its socket events go first. The second turn follows a whole poll of the event loop.
+  protected mayIssue(): boolean {
+    if (!this.linked()) return false;
+    if (!this.probe?.silent) return true;
+    if (!this.pumpQueued) {
+      this.pumpQueued = true;
+      afterTurn(() => afterTurn(this.caughtUp));
+    }
+    return false;
+  }
+  private readonly caughtUp = () => { this.probe?.caughtUp(); this.enqueuePump(); };
   protected scheduleIssue(): void {
     if (!this.issueQueued && this.queues.width > 1 && (!this.workTail || this.workFns[this.workTail - 1] !== this.runPump)) {
       this.issueQueued = true;
@@ -773,7 +788,7 @@ export abstract class Session {
   }
   private readonly runIssue = () => {
     this.issueQueued = false;
-    if (this.phase.tag !== 'Ready' || !this.window || !this.canCall() || this.queues.deadlines.dueClock(this.clock)) return;
+    if (this.phase.tag !== 'Ready' || !this.window || !this.canCall() || this.queues.deadlines.dueClock(this.clock) || !this.mayIssue()) return;
     return this.ordered.pump(this.window);
   };
   protected drop(_call: QueuedCall, _why: {error?: unknown}): Promise<void> { return absent(); }

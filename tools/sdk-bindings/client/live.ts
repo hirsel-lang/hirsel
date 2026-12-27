@@ -498,6 +498,7 @@ export class Client extends Session implements EventTransport {
     return this.queues.sweep().then(() => this.pumpAfterSweep(epoch, window));
   }
   private pumpAfterSweep(epoch: number, window: SendWindow): void | Promise<void> {
+    if (!this.mayIssue()) return;
     const done = this.ordered.pump(window);
     return done instanceof Promise ? this.finishAfterIssue(done, epoch, window) : this.pumpFinish(epoch, window);
   }
@@ -672,7 +673,7 @@ export class Client extends Session implements EventTransport {
   }
   private sendCallFrame(epoch: number, calls: CallItem[], waiting: readonly QueuedCall[],
     updates: Array<{intent: bigint; phase: IntentPhase}> = []): void {
-    if (!current(this.phase, {epoch}) || !this.window) return;
+    if (!current(this.phase, {epoch}) || !this.window || !this.linked()) return;
     const local: LocalItem[] = [];
     const defaultDeadline = this.settings.deadlineMs;
     for (const call of waiting) {

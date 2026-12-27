@@ -311,3 +311,161 @@ fn live_next_stops_at_deadline_page_or_end() -> Result[(), ()] {
     }
     Ok(())
 }
+
+type Traffic {
+    claims: List[(wire.StreamId, u64)],
+    calls: u64,
+    unknown: u64,
+}
+
+fn traffic(mut seen: Traffic, _input: wire.StepInput, out: wire.StepOutput, _now: u64) {
+    for effect in out.effects {
+        if let Send(QueueResume(claim)) = effect.request {
+            list.push(mut seen.claims, (claim.stream, claim.epoch))
+        }
+        if let Send(Call(starts, _)) = effect.request {
+            seen.calls += list.len(starts)
+        }
+    }
+    if let Some(Page(page)) = out.pull {
+        if let Gap(gap) = page.unit {
+            seen.unknown += list.len(gap.fates)
+        }
+        if let Batch(batch) = page.unit {
+            seen.unknown += list.len(batch.fates)
+        }
+    }
+}
+
+/// A host on nonblocking sockets: it takes a ready read before it writes, and stops where poll(2)
+/// would block.
+fn service(mut s: WebSocket, mut d: Session[Traffic], mut arrived: Bytes, now_us: u64) -> Io {
+    loop {
+        let io = poll(mut s, mut d, now_us, 0, entropy)
+        let Transfer(id, reading, writing) = io else {
+            return io
+        }
+        if reading && !list.is_empty(arrived) {
+            assert(feed(mut s, id, arrived))
+            arrived = list.new()
+            continue
+        }
+        if !writing {
+            return io
+        }
+        let size = list.len(output(s))
+        written(mut s, id, size)
+    }
+}
+
+fn place_connection() -> Bytes {
+    let mut data = accepted_head()
+    list.append(mut data, b"Sec-WebSocket-Protocol: hirsel.17\r\n\r\n")
+    let limits = wire.QueueLimits(item_bytes: 65536, positions: 64, retained_bytes: 65536)
+    let credit = wire.CallCredit(calls: 1, byte_count: 65536, share_calls: 1, share_bytes: 65536)
+    let welcome: wire.Frame = Welcome(
+        wire.Caller(issuer: 2, subject: b"one"),
+        2,
+        credit,
+        61440,
+        65536,
+        b"",
+        "test",
+        1,
+        0,
+        100000,
+        wire.StoreId(hi: 2, lo: 3),
+        4,
+        limits,
+    )
+    server_message(mut data, welcome)
+    server_message(mut data, Placed(Ready(3)))
+    take data
+}
+
+fn owned(d: Session[Traffic], handle: u64) -> Bytes {
+    let claims = observer(d).claims
+    let mut data: Bytes = list.new()
+    let (stream, epoch) = claims[list.len(claims) - 1]
+    server_message(mut data, QueueReady(stream, epoch, Owned(handle, None, None)))
+    take data
+}
+
+@test
+fn a_close_that_arrived_before_a_once_call_leaves_the_call_for_the_next_connection() -> Result[
+    (),
+    (),
+] {
+    let want = wire.Want(identity: [3], args_fp: 1, result_fp: 2, recovery: Some(Unrecovered))
+    let budget = wire.Budget(bytes: 65536, work: 1024)
+    for close in [b"\x88\x02\x03\xf5", b"\x88\x02\x03\xe9"] {
+        for queue in [b"", b"q"] {
+            let entry = kernel.EntryValidation(
+                want: clone(want),
+                arguments: accepted,
+                result: accepted,
+                slots: list.new(),
+                role: kernel.Compute,
+            )
+            let mut d = session(
+                kernel.PlaceConfiguration(
+                    digest: b"",
+                    target: "test",
+                    allowance: 1,
+                    entries: [take entry],
+                ),
+                1,
+                Traffic(claims: list.new(), calls: 0, unknown: 0),
+                traffic,
+            )
+            reconnecting(mut d)
+            let config = wire.Open(
+                required: [SessionMemory, Live],
+                hard: wire.Budget(bytes: 1000000, work: 10000),
+                reserve: wire.Budget(bytes: 1024, work: 32),
+            )
+            assert(submit(mut d, Open(take config), 0) == None)
+            let mut s = result.unwrap(websocket("ws://example.com/hirsel", "hirsel.17", 500))
+            assert(poll(mut s, mut d, 1, 0, entropy) == Connect(2, 501))
+            dialed(mut s, 2)
+            let mut arrived = place_connection()
+            assert(service(mut s, mut d, mut arrived, 2) == Transfer(2, true, false))
+            assert(kernel.phase(state(d)) == Active)
+            let mut idle = clone(close)
+            if list.is_empty(queue) {
+                arrived = take idle
+                assert(
+                    submit(mut d, Call([9], clone(want), [5], Some(1000), clone(queue)), 30000000)
+                        == None,
+                )
+            } else {
+                assert(
+                    submit(mut d, Call([9], clone(want), [5], Some(1000), clone(queue)), 3) == None,
+                )
+                assert(service(mut s, mut d, mut arrived, 3) == Transfer(2, true, false))
+                arrived = owned(d, 7)
+                list.append(mut arrived, idle)
+            }
+            assert(service(mut s, mut d, mut arrived, 30000000) == Shutdown(2))
+            while let Page(page) = pull(mut d, budget, 30000001) {
+                assert(submit(mut d, Release(page.id), 30000001) == None)
+            }
+            assert(observer(d).calls == 0 && observer(d).unknown == 0)
+            assert(poll(mut s, mut d, 30000002, 0, entropy) == Idle)
+            let Connect(attempt, _) = poll(mut s, mut d, 31000000, 0, entropy) else {
+                fail("missing redial")
+            }
+            dialed(mut s, attempt)
+            arrived = place_connection()
+            assert(service(mut s, mut d, mut arrived, 31000001) == Transfer(attempt, true, false))
+            if !list.is_empty(queue) {
+                arrived = owned(d, 8)
+                assert(
+                    service(mut s, mut d, mut arrived, 31000002) == Transfer(attempt, true, false),
+                )
+            }
+            assert(observer(d).calls == 1)
+        }
+    }
+    Ok(())
+}

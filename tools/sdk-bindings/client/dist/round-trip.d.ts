@@ -16,7 +16,10 @@ export declare class LinkProbe {
     private nonce;
     private sentUs?;
     private timer?;
+    private heardUs;
     constructor(clock: Clock, codec: Codec<Frame>, write: (bytes: Uint8Array) => void);
+    get silent(): boolean;
+    caughtUp(): void;
     private nowUs;
     start(): void;
     stop(): void;

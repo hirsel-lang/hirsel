@@ -41,6 +41,15 @@ final class LocalTransport: FrameTransport {
     func close() { _ = hirsel_embed_v4_hangup(handle) }
     deinit { close() }
 
+    var hasEnded: Bool {
+        var seq: UInt64 = 0
+        guard let flags = try? wait(UInt32(HIRSEL_READY_END), &seq) else { return true }
+        return flags & UInt32(HIRSEL_READY_END) != 0
+    }
+
+    // The pipe is in this process, so `hasEnded` is already current.
+    func catchUp(_ done: @escaping @Sendable () -> Void) { done() }
+
     @discardableResult private func wait(_ interest: UInt32, _ seq: inout UInt64) throws -> UInt32 {
         try Self.wait(handle, interest, &seq)
     }

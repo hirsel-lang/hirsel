@@ -208,6 +208,11 @@ public struct ClientState: Sendable {
 
     private var frameLimit = 262_144
 
+    /// Set by a driver that answers `.clock` only once it has read everything its connection
+    /// holds. Every call then waits for that answer, so one submitted after an unread Close is
+    /// still unsent when the loss arrives.
+    package var readsFirst = false
+
     public init(place: PlaceConfiguration, nonce: UInt64) {
         self.place = place
         self.nonce = nonce
@@ -215,6 +220,12 @@ public struct ClientState: Sendable {
 
     public var canReceive: Bool {
         phase.attempt != nil && queued.isEmpty && held.isEmpty
+    }
+
+    /// Whether the budget holds this read-ahead beside the pages the host has not released.
+    package func canReadAhead(bytes: Int, frames: Int) -> Bool {
+        guard let open, !awaitingWelcome else { return false }
+        return (used + Budget(bytes: UInt64(bytes), work: UInt64(frames))).fits(open.hard - open.reserve)
     }
 
     public var receiveLimit: Int {
@@ -651,6 +662,10 @@ public struct ClientState: Sendable {
             }
             guard conn.spentCalls < credit.calls, cost <= credit.byte_count - conn.spentBytes else {
                 head = cost
+                break
+            }
+            if readsFirst && keyedNow == nil {
+                if !inFlight.values.contains(.clock) { _ = effect(.clock, &effects) }
                 break
             }
             let frame: Frame

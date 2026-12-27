@@ -11,6 +11,8 @@ private final class MockTransport: FrameTransport, @unchecked Sendable {
     private var receiveWaiter: CheckedContinuation<Data, any Error>?
     private var sentFrames: [Frame] = []
     private var sendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var unread: Result<Data, any Error>?
+    private var ended = false
     private var _closeCount = 0
     private var _startCount = 0
     private let onStart: (@Sendable () -> Void)?
@@ -32,12 +34,57 @@ private final class MockTransport: FrameTransport, @unchecked Sendable {
         let waiter: CheckedContinuation<Data, any Error>? = lock.withLock {
             if let current = receiveWaiter {
                 receiveWaiter = nil
+                if case .failure = result { ended = true }
                 return current
             }
             incoming.append(result)
             return nil
         }
         waiter?.resume(with: result)
+    }
+
+    /// Arrives without being read: by a program that was suspended, or, with `known`, by a
+    /// transport that has seen the end and not yet reported it.
+    func leaveUnread(_ result: Result<Data, any Error>, known: Bool) {
+        lock.withLock {
+            unread = result
+            ended = known
+        }
+    }
+
+    func readAll() {
+        let result = lock.withLock {
+            defer { unread = nil }
+            return unread
+        }
+        if let result { enqueue(result) }
+    }
+
+    var hasEnded: Bool { lock.withLock { ended } }
+
+    /// Gives up after a while, for a session that is not reading.
+    func waitForEnd() async throws {
+        for _ in 0..<200 where !hasEnded { try await Task.sleep(for: .milliseconds(1)) }
+    }
+
+    func catchUp(_ done: @escaping @Sendable () -> Void) {
+        lock.withLock { if case .failure? = unread { ended = true } }
+        readAll()
+        done()
+    }
+
+    func waitForCalls(_ count: Int) async {
+        while true {
+            let frames = sent
+            if Self.calls(frames) >= count { return }
+            await waitForSendCount(frames.count + 1)
+        }
+    }
+
+    static func calls(_ frames: [Frame]) -> Int {
+        frames.reduce(0) { total, frame in
+            if case let .call(starts, _) = frame { total + starts.count } else { total }
+        }
     }
 
     func enqueueFrame(_ frame: Frame) throws {
@@ -80,7 +127,11 @@ private final class MockTransport: FrameTransport, @unchecked Sendable {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let immediate: Result<Data, any Error>? = lock.withLock {
-                    if !incoming.isEmpty { return incoming.removeFirst() }
+                    if !incoming.isEmpty {
+                        let next = incoming.removeFirst()
+                        if case .failure = next { ended = true }
+                        return next
+                    }
                     receiveWaiter = continuation
                     return nil
                 }
@@ -105,6 +156,13 @@ private final class MockTransport: FrameTransport, @unchecked Sendable {
         }
         waiter?.resume(throwing: TransportFailure.closed(1006, fromPeer: false))
     }
+}
+
+private final class Dials: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [MockTransport]
+    init(_ transports: [MockTransport]) { waiting = transports }
+    func next() -> MockTransport { lock.withLock { waiting.removeFirst() } }
 }
 
 final class StateMachineTests: XCTestCase {
@@ -427,6 +485,72 @@ final class StateMachineTests: XCTestCase {
         }
         await session.release(endPage.id)
         XCTAssertEqual(transport.closeCount, 1)
+    }
+
+    private enum UnreadClose: CaseIterable {
+        case behindHeldPage, behindWaitingFrame, seenByTransport, behindSuspension
+    }
+
+    func testCloseThatArrivedFirstLeavesOnceCallsForTheNextConnection() async throws {
+        for place in UnreadClose.allCases {
+            for code in [UInt32(1013), 1001] {
+                let first = MockTransport(), second = MockTransport()
+                let dials = Dials([first, second])
+                let session = RemoteSession(place: makePlace()) { _, opened, _ in
+                    Task { opened(subprotocolName) }
+                    return dials.next()
+                }
+                let config = openConfig
+                let opening = Task { try await session.submit(.open(config)) }
+                await first.waitForSendCount(1)
+                try first.enqueueFrame(makeWelcome(epoch: 1))
+                for slot in UInt32(0)..<4 { try first.enqueueFrame(.placed(.ready(slot))) }
+                try await opening.value
+                try first.enqueueFrame(.batch(1, .holder, 0, [], [], [], [], nil, nil))
+                guard case let .page(page) = try await session.next(bigBudget) else { return XCTFail("expected a page") }
+
+                let close = Result<Data, any Error>.failure(TransportFailure.closed(code, fromPeer: true))
+                switch place {
+                case .behindHeldPage:
+                    first.enqueue(close)
+                    try await first.waitForEnd()
+                case .behindWaitingFrame:
+                    try first.enqueueFrame(.batch(2, .holder, 0, [], [], [], [], nil, nil))
+                    first.enqueue(close)
+                    try await first.waitForEnd()
+                case .seenByTransport:
+                    await session.release(page.id)
+                    first.leaveUnread(close, known: true)
+                case .behindSuspension:
+                    await session.release(page.id)
+                    await session.setQuietLimit(.zero)
+                    first.leaveUnread(close, known: false)
+                }
+                try await session.submit(.call(Data([1]), unrecoveredWant, Data([7]), 5_000, Data()))
+                try await session.submit(.call(Data([2]), grantedWant, Data([8]), 5_000, Data()))
+                first.readAll()
+                await session.release(page.id)
+
+                var lost: PublishedGap?
+                while lost == nil {
+                    guard case let .page(next) = try await session.next(bigBudget) else { return XCTFail("expected a page") }
+                    if case let .gap(gap) = next.unit { lost = gap }
+                    await session.release(next.id)
+                }
+                XCTAssertEqual(MockTransport.calls(first.sent), 0, "\(place) \(code)")
+                guard lost?.fates == [] else {
+                    XCTFail("\(place) \(code): \(lost?.fates ?? [])")
+                    continue
+                }
+
+                try await session.submit(.reconnect)
+                await second.waitForSendCount(1)
+                try second.enqueueFrame(makeWelcome(epoch: 2))
+                for slot in UInt32(0)..<4 { try second.enqueueFrame(.placed(.ready(slot))) }
+                await second.waitForCalls(2)
+                await session.close()
+            }
+        }
     }
 
     func testRemoteSessionReentrantHangupInReceivedLeavesLinkDown() async throws {

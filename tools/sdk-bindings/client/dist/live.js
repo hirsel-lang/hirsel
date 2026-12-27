@@ -859,6 +859,8 @@ export class Client extends Session {
      * @returns {void | Promise<void>}
      */
     pumpAfterSweep(epoch, window) {
+        if (!this.mayIssue())
+            return;
         const done = this.ordered.pump(window);
         return done instanceof Promise ? this.finishAfterIssue(done, epoch, window) : this.pumpFinish(epoch, window);
     }
@@ -1183,7 +1185,7 @@ export class Client extends Session {
      * @returns {void}
      */
     sendCallFrame(epoch, calls, waiting, updates = []) {
-        if (!current(this.phase, { epoch }) || !this.window)
+        if (!current(this.phase, { epoch }) || !this.window || !this.linked())
             return;
         /**
          * @type {LocalItem[]}

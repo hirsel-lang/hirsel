@@ -112,6 +112,7 @@ export function delayingSocketForTest(options = {}) {
             get binaryType() { return socket.binaryType; },
             set binaryType(value) { socket.binaryType = value; },
             get bufferedAmount() { return heldBytes + (socket.bufferedAmount ?? 0); },
+            get readyState() { return socket.readyState; },
             onopen: null, onmessage: null, onclose: null, onerror: null,
             send(data) {
                 if (!sending)

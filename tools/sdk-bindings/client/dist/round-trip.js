@@ -29,6 +29,8 @@ export function observeRoundTrip(previous, sampleUs) {
 }
 // The first probes come quickly so a new session has an estimate within a second.
 const settleSamples = 8, settleMs = 100, steadyMs = 1000;
+// A live link in a running program answers a probe within this time.
+const silentUs = 2 * steadyMs * 1000;
 // One socket's probe: one Ping outstanding at a time, each answered by a Pong with its nonce.
 export class LinkProbe {
     clock;
@@ -48,6 +50,10 @@ export class LinkProbe {
      */
     timer;
     /**
+     * @type {number}
+     */
+    heardUs;
+    /**
      * @param {Clock} clock
      * @param {Codec<Frame>} codec
      * @param {(bytes: Uint8Array) => void} write
@@ -56,7 +62,17 @@ export class LinkProbe {
         this.clock = clock;
         this.codec = codec;
         this.write = write;
+        this.heardUs = this.nowUs();
     }
+    /**
+     * @returns {boolean}
+     */
+    get silent() { return this.nowUs() - this.heardUs > silentUs; }
+    // The program has taken every socket event its host held.
+    /**
+     * @returns {void}
+     */
+    caughtUp() { this.heardUs = this.nowUs(); }
     /**
      * @returns {number}
      */
@@ -128,6 +144,7 @@ export class LinkProbe {
         }
         if (frame.tag !== 'Pong')
             return false;
+        this.heardUs = nowUs;
         if (this.sentUs === undefined || frame.value !== this.nonce)
             return true;
         this.estimate = observeRoundTrip(this.estimate, Math.max(0, nowUs - this.sentUs));

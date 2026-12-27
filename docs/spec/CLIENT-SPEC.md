@@ -48,6 +48,8 @@ The host submits commands. Drivers submit received frames, transport loss and co
 
 **Clock.** `Time(ms)` and `WaitUntil(ms)` carry Unix wall-clock milliseconds, the unit of `StreamId.t` and `StreamFuture(at)`. The clock driver completes `WaitUntil(ms)` with `Done` once its clock reads at least `ms`.
 
+**Read before write.** A call lost after its one transmission becomes `LocallyUnknown`, so the transport driver takes what its connection already holds before a call is marked sent. A driver turns on the step's read-first rule. The step then leaves every new call undispatched behind a `Clock` request. The driver withholds that completion until it has read the connection empty, and a `Lost` found there retires the request. The call stays unsent and goes to the next connection. A driver that makes no such request holds the call itself until its reader has caught up. A close still in flight cannot be seen.
+
 **Storage.** Before the step emits the `Send` for a recovered call, the storage driver has persisted that intent's identity, position and arguments. §6 states when a stored intent is first written. The step settles a Fate in storage before it publishes it. An attempt refusal leaves a numbered intent at its original position for retry. A terminal refusal committed at that position advances the queue.
 
 **Capabilities.** At open, the port names each capability the host requires and checks it against its profile. The step returns `CapabilityUnavailable(capability)` when the port cannot supply one. TypeScript has session-memory and crash-durable profiles. Swift and Rust have session-memory profiles.

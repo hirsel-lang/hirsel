@@ -1,6 +1,6 @@
 import { empty } from './fifo.js';
 /**
- * @typedef {{ binaryType: string; readonly bufferedAmount?: number; onopen: ((event?: unknown) => void) | null; onmessage: ((event: {data: unknown}) => void) | null; onclose: ((event: {code: number; reason?: string}) => void) | null; onerror: ((event?: unknown) => void) | null; send(data: Uint8Array): void; close(code?: number, reason?: string): void }} Socket
+ * @typedef {{ binaryType: string; readonly bufferedAmount?: number; readonly readyState?: number; onopen: ((event?: unknown) => void) | null; onmessage: ((event: {data: unknown}) => void) | null; onclose: ((event: {code: number; reason?: string}) => void) | null; onerror: ((event?: unknown) => void) | null; send(data: Uint8Array): void; close(code?: number, reason?: string): void }} Socket
  */
 /**
  * @param {string} url

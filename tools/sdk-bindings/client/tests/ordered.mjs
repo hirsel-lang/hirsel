@@ -1278,3 +1278,63 @@ test('MemoryLedger issueSingle and 1-row direct adjacent settle stay synchronous
     assert.equal(sentOne, 1);
   } finally { await lease.release(); }
 });
+
+for (const [name, waiting] of [
+  ['its host has already read', link => { link.readyState = 2; setImmediate(link.closed); }],
+  // One poll of the event loop reads the socket, after the submission that ended the silence.
+  ['a stalled program has not read', link => setImmediate(() => { link.readyState = 2; link.closed(); })],
+]) {
+  test(`a Close ${name} leaves an idle once call for the next connection`, async t => {
+    let us = 0;
+    const clock = {now: () => Date.now(), random: () => 0, monotonicUs: () => us,
+      set: (fn, ms) => setTimeout(fn, Math.min(ms, 1)), clear: id => clearTimeout(id)};
+    for (const [code, kind] of [[1013, 'transact'], [1001, 'transact'], [1013, 'granted'], [1001, 'granted']]) {
+      const once = {...want, recovery: kind === 'transact' ? {tag: 'Some', value: {tag: 'Unrecovered'}} : none}, links = [];
+      const client = await sdk.Client.open({
+        storage: new sdk.MemoryStorage(), clock, url: 'wss://service.invalid/', wants: [once], kinds: [kind],
+        socket() {
+          const at = links.length;
+          const link = {readyState: 1, bufferedAmount: 0, calls: 0, close() {},
+            closed: () => { link.readyState = 3; link.onclose({code}); },
+            send(raw) {
+              if (link.readyState !== 1) return;
+              const frame = Frame.decode(raw), emit = reply => link.onmessage({data: Frame.encode(reply)});
+              if (frame.tag === 'Hello') {
+                emit({tag: 'Welcome', values: [{issuer: 1, subject: new Uint8Array(16)}, 1n,
+                  {calls: 4n, byte_count: 65536n, share_calls: 4, share_bytes: 65536n}, 65536, 65536n,
+                  bytes(3), 'test', 1024n, 14000000n, 5184000000n, {hi: 0n, lo: 0n}, 0,
+                  {item_bytes: 65524, positions: 64, retained_bytes: 65536n}]});
+                emit({tag: 'Placed', value: {tag: 'Ready', value: 0}});
+              } else if (frame.tag === 'QueueResume') {
+                const {stream, epoch, settled} = frame.value;
+                emit({tag: 'QueueReady', values: [stream, epoch, {tag: 'Owned', values: [BigInt(at + 1), settled, settled]}]});
+              } else if (frame.tag === 'Call') {
+                for (const {tag, values: [, start]} of frame.values[0]) {
+                  link.calls++;
+                  // A connection the Runner has closed answers nothing.
+                  if (link.dying) continue;
+                  const value = {tag: 'Returned', value: start.arg};
+                  if (tag === 'StreamStart') emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [{stream: start.stream, p: start.p, outcome: value}], [], [], none, none]});
+                  else emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [],
+                    [{handle: start.handle, epoch: start.epoch, position: start.position, send_id: BigInt(link.calls - 1), result: {tag: 'OnceDecided', value}}], none, none]});
+                }
+              }
+            }};
+          links.push(link);
+          queueMicrotask(() => link.onopen());
+          return link;
+        },
+      });
+      t.after(() => client.close());
+      await client.whenReady();
+      const submit = n => client.call(once, bytes(n), raw => raw[0]);
+      assert.deepEqual(await submit(1), {tag: 'Returned', value: 1});
+      await new Promise(done => setTimeout(done, 5));
+      us += 30_000_000;
+      links[0].dying = true;
+      waiting(links[0]);
+      assert.deepEqual(await submit(2), {tag: 'Returned', value: 2});
+      assert.deepEqual(links.map(link => link.calls), [1, 1]);
+    }
+  });
+}

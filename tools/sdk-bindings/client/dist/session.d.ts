@@ -183,6 +183,9 @@ export declare abstract class Session {
     protected schedulePump(): void;
     private readonly enqueuePump;
     private readonly runPump;
+    protected linked(): boolean;
+    protected mayIssue(): boolean;
+    private readonly caughtUp;
     protected scheduleIssue(): void;
     private issueQueued;
     private workIdle;
