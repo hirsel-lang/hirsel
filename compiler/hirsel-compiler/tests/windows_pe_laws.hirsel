@@ -515,7 +515,10 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     let k_count = list.len(k_imports)
     let b_count = list.len(b_imports)
     let w_count = list.len(w_imports)
-    assert(k_count == 41)
+    assert(k_count == 45)
+    for api in ["ConvertThreadToFiber", "CreateFiber", "SwitchToFiber", "DeleteFiber"] {
+        assert(list.contains(k_imports, api))
+    }
     for api in [
         "CreatePipe",
         "SetHandleInformation",
@@ -1589,7 +1592,7 @@ fn windows_net_grant_refused_without_matching_grant() -> Result[(), String] {
             ) => fail("expected Windows unsupported Net rule refusal"),
     }
 
-    // Tasks + Net is still refused honestly (Tasks runtime not yet supported on Windows).
+    // A Tasks + Net root still requires both grants.
     let tasks_net_src =
         #|pub fn main(t: Tasks, n: Net) -> Result[(), Exit] waits {
         #|    let _ = t
@@ -1598,6 +1601,13 @@ fn windows_net_grant_refused_without_matching_grant() -> Result[(), String] {
         #|}
         #|
     let (m_tn, c_tn) = check_windows_program_module(tasks_net_src)?
+    win_pe_clock_dir_program(
+        tasks_net_src,
+        [
+            option.unwrap(native.grant("Tasks")),
+            option.unwrap(native.grant("Net=Connect 127.0.0.1/32 1-65535")),
+        ],
+    )?
     let pin_tn = standalone.Pin(
         target: member.X86_64Windows,
         shell_digest: Some(clone(desc)),
@@ -1657,7 +1667,7 @@ fn windows_net_grant_refused_without_matching_grant() -> Result[(), String] {
                     | standalone.VerifyTruncated
                     | standalone.KernelRefused(..)
                     | standalone.CompileFailed(..),
-            ) => fail("expected Windows Tasks + Net refusal"),
+            ) => fail("expected missing Tasks grant refusal"),
     }
     Ok(())
 }
@@ -1972,4 +1982,180 @@ fn windows_pe_exec_probe() -> Result[(), String] {
     let net = option.unwrap(native.grant("Net=Resolve localhost"))
     let other = option.unwrap(native.grant("Exec=other"))
     win_pe_clock_dir_program(src, [take clock, take net, take grant, take other])
+}
+
+@test
+fn windows_pe_tasks_smoke() -> Result[(), String] {
+    let src =
+        #|fn ping(take tx: Sender[u64], take rx: Receiver[u64]) -> u64 waits {
+        #|    let Ok(()) = channel.send(tx, 20) else { return 0 }
+        #|    let Ok(reply) = channel.receive(rx) else { return 0 }
+        #|    reply + 1
+        #|}
+        #|fn delay(take c: Clock, take ns: u64, take tx: Sender[u64], take n: u64) -> u64 waits {
+        #|    let end = host.mono_ns(c) + ns
+        #|    let Ok(()) = host.wait_until(c, end) else { return 0 }
+        #|    if host.mono_ns(c) < end { return 0 }
+        #|    let Ok(()) = channel.send(tx, n) else { return 0 }
+        #|    n
+        #|}
+        #|fn blocked(take rx: Receiver[u64], take ready: Sender[u64]) -> u64 waits {
+        #|    let Ok(()) = channel.send(ready, 1) else { return 0 }
+        #|    task.check_cancel()
+        #|    let _ = channel.receive(rx)
+        #|    task.check_cancel()
+        #|    0
+        #|}
+        #|fn discard(take rx: Receiver[u64]) { let _ = rx }
+        #|fn interrupted(take c: Clock, take tx: Sender[u64]) -> u64 waits {
+        #|    let Error(Aborted) = host.wait_until(c, host.mono_ns(c) + 5000000000) else { return 0 }
+        #|    let Ok(()) = channel.try_send(tx, 5) else { return 0 }
+        #|    task.check_cancel()
+        #|    1
+        #|}
+        #|fn abandon(take h: Task[Sender[u64]]) { let _ = h }
+        #|fn give(take tx: Sender[u64]) -> Sender[u64] { take tx }
+        #|fn shut(take tx: Sender[u64]) -> bool waits {
+        #|    let Error(Closed(8)) = channel.send(tx, 8) else { return false }
+        #|    true
+        #|}
+        #|fn broken(take n: u64) -> u64 {
+        #|    if n == 7 { fail("worker") }
+        #|    n
+        #|}
+        #|pub fn main(t: Tasks, c: Clock) -> Result[(), Exit] waits {
+        #|    let (tx, rx) = channel.new::[u64](1)
+        #|    let (back, replies) = channel.new::[u64](1)
+        #|    let Error(Empty) = channel.try_receive(rx) else { return Error(Exit(status: 1)) }
+        #|    let Ok(()) = channel.try_send(tx, 10) else { return Error(Exit(status: 2)) }
+        #|    let Error(Full(11)) = channel.try_send(tx, 11) else { return Error(Exit(status: 3)) }
+        #|    let child = task.spawn(t, bytes 65536, take tx, take replies, ping)
+        #|    let Error(take pending) = task.try_join(take child) else { return Error(Exit(status: 4)) }
+        #|    host.sleep_until(c, host.mono_ns(c) + 1000000)
+        #|    if channel.depth(rx) != 1 { return Error(Exit(status: 23)) }
+        #|    let Ok(10) = channel.receive(rx) else { return Error(Exit(status: 5)) }
+        #|    let Ok(20) = channel.receive(rx) else { return Error(Exit(status: 6)) }
+        #|    let Ok(()) = channel.send(back, 41) else { return Error(Exit(status: 7)) }
+        #|    let Ok(42) = task.join(take pending) else { return Error(Exit(status: 8)) }
+        #|    let Error(Closed) = channel.try_receive(rx) else { return Error(Exit(status: 9)) }
+        #|    let Error(Closed(2)) = channel.try_send(back, 2) else { return Error(Exit(status: 10)) }
+        #|    let (clock_tx, clock_rx) = channel.new::[u64](2)
+        #|    let limit = host.mono_ns(c) + 2000000
+        #|    let Error(Empty) = channel.receive_until(clock_rx, At(c, limit)) else { return Error(Exit(status: 11)) }
+        #|    if host.mono_ns(c) < limit { return Error(Exit(status: 12)) }
+        #|    let slow = task.spawn(t, bytes 65536, c, 120000000u64, channel.sender(clock_tx), 2u64, delay)
+        #|    let fast = task.spawn(t, bytes 65536, c, 3000000u64, take clock_tx, 1u64, delay)
+        #|    let Ok(1) = channel.receive_until(clock_rx, Never) else { return Error(Exit(status: 13)) }
+        #|    let Ok(2) = channel.receive(clock_rx) else { return Error(Exit(status: 14)) }
+        #|    let Ok(2) = task.join(take slow) else { return Error(Exit(status: 15)) }
+        #|    let Ok(Ok(1)) = task.try_join(take fast) else { return Error(Exit(status: 16)) }
+        #|    let Error(Closed) = channel.try_receive(clock_rx) else { return Error(Exit(status: 17)) }
+        #|    let (hold, wait) = channel.new::[u64](1)
+        #|    let (ready, signal) = channel.new::[u64](1)
+        #|    let mut sleeper = task.spawn(t, bytes 65536, take wait, take ready, blocked)
+        #|    let Ok(1) = channel.receive(signal) else { return Error(Exit(status: 18)) }
+        #|    task.cancel(mut sleeper)
+        #|    let Error(Cancelled(_)) = task.join(take sleeper) else { return Error(Exit(status: 19)) }
+        #|    let Error(Closed(3)) = channel.try_send(hold, 3) else { return Error(Exit(status: 20)) }
+        #|    let bad = task.spawn(t, bytes 65536, 7u64, broken)
+        #|    let Error(Failed(causes)) = task.join(take bad) else { return Error(Exit(status: 21)) }
+        #|    let mut seen = 0u64
+        #|    for cause in causes {
+        #|        if let Fail(msg) = cause.kind && msg == "worker" { seen += 1 }
+        #|    }
+        #|    if seen != 1 { return Error(Exit(status: 24)) }
+        #|    let (a, b) = channel.new::[u64](1)
+        #|    let owned = task.spawn(t, bytes 65536, take a, give)
+        #|    host.sleep_until(c, host.mono_ns(c) + 1000000)
+        #|    abandon(take owned)
+        #|    let Error(Closed) = channel.try_receive(b) else { return Error(Exit(status: 25)) }
+        #|    let (send, close) = channel.new::[u64](1)
+        #|    let Ok(()) = channel.send(send, 7) else { return Error(Exit(status: 26)) }
+        #|    let writer = task.spawn(t, bytes 65536, take send, shut)
+        #|    host.sleep_until(c, host.mono_ns(c) + 1000000)
+        #|    discard(take close)
+        #|    let Ok(true) = task.join(take writer) else { return Error(Exit(status: 27)) }
+        #|    let refused = bound bytes 64 { task.try_spawn(t, bytes 1, 2u64, broken) }
+        #|    let Ok(Error((cap, 2))) = refused else { return Error(Exit(status: 28)) }
+        #|    if cap.available != 64 { return Error(Exit(status: 29)) }
+        #|    let isolated = isolate(fn() -> u64 { broken(7) })
+        #|    let Ok(Error(_)) = isolated else { return Error(Exit(status: 30)) }
+        #|    let short = bound steps 0 { broken(0) }
+        #|    let Error(OutOfTime(steps: 0, ..)) = short else { return Error(Exit(status: 31)) }
+        #|    let limited = bound steps 1 { task.spawn(t, bytes 4096, 9u64, broken) }
+        #|    let Ok(take little) = take limited else { return Error(Exit(status: 40)) }
+        #|    let Error(Failed(reasons)) = task.join(take little) else { return Error(Exit(status: 41)) }
+        #|    let mut exhausted = false
+        #|    for cause in reasons {
+        #|        if let OutOfTime(1) = cause.kind { exhausted = true }
+        #|    }
+        #|    if !exhausted { return Error(Exit(status: 42)) }
+        #|    let mut xs: List[u64] = []
+        #|    let Ok(()) = list.try_reserve(mut xs, 12) else { return Error(Exit(status: 32)) }
+        #|    if list.len(xs) != 0 { return Error(Exit(status: 33)) }
+        #|    list.push(mut xs, 9)
+        #|    let tiny = bound bytes 8 { list.try_reserve(mut xs, 100) }
+        #|    let Ok(Error(no)) = tiny else { return Error(Exit(status: 34)) }
+        #|    if no.available != 8 || list.len(xs) != 1 || xs[0] != 9 { return Error(Exit(status: 35)) }
+        #|    let mut table: Map[u64, u64] = map.new()
+        #|    let small = bound bytes 1 { map.try_reserve(mut table, 100) }
+        #|    let Ok(Error(_)) = small else { return Error(Exit(status: 36)) }
+        #|    let Ok(()) = map.try_reserve(mut table, 4) else { return Error(Exit(status: 37)) }
+        #|    let (wake, proof) = channel.new::[u64](1)
+        #|    let mut timer = task.spawn(t, bytes 65536, c, take wake, interrupted)
+        #|    host.sleep_until(c, host.mono_ns(c) + 1000000)
+        #|    task.cancel(mut timer)
+        #|    let Error(Cancelled(_)) = task.join(take timer) else { return Error(Exit(status: 38)) }
+        #|    let Ok(5) = channel.try_receive(proof) else { return Error(Exit(status: 39)) }
+        #|    let (left, right) = channel.new::[u64](1)
+        #|    let dropped = task.spawn(t, bytes 4096, take left, give)
+        #|    abandon(take dropped)
+        #|    let Error(Closed) = channel.try_receive(right) else { return Error(Exit(status: 43)) }
+        #|    let (boxed, unbox) = channel.new::[Sender[u64]](2)
+        #|    let (inner, outer) = channel.new::[u64](1)
+        #|    let Ok(()) = channel.send(boxed, take inner) else { return Error(Exit(status: 44)) }
+        #|    drop(take unbox)
+        #|    let Error(Closed) = channel.try_receive(outer) else { return Error(Exit(status: 45)) }
+        #|    let (last, end) = channel.new::[u64](1)
+        #|    discard(take end)
+        #|    let Error(Closed(4)) = channel.send(last, 4) else { return Error(Exit(status: 22)) }
+        #|    Ok(())
+        #|}
+        #|
+    let grants: List[
+        native.Grant,
+    ] = [option.unwrap(native.grant("Tasks")), option.unwrap(native.grant("Clock"))]
+    let (m, c) = check_windows_program_module(src)?
+    assert(result.is_err(standalone.compile_win64_standalone(m, c, [])))
+    let image = standalone.compile_win64_standalone(m, c, grants)?
+    for name in [b"ConvertThreadToFiber", b"CreateFiber", b"SwitchToFiber", b"DeleteFiber"] {
+        assert(option.is_some(win_pe_find_bytes(image, name)))
+    }
+    win_pe_clock_dir_program(src, grants)
+}
+
+@test
+fn windows_pe_tasks_with_direct_capabilities() -> Result[(), String] {
+    let src =
+        #|fn worker(take n: u64) -> u64 { n + 1 }
+        #|pub fn main(t: Tasks, clk: Clock, rnd: Random, out: Stdout, err: Stderr,
+        #|            d: Dir, e: Env, n: Net, execs: Exec) -> Result[(), Exit] waits {
+        #|    let h = task.spawn(t, bytes 4096, 8u64, worker)
+        #|    let Ok(9) = task.join(take h) else { return Error(Exit(status: 1)) }
+        #|    Ok(())
+        #|}
+        #|
+    let mut grants: List[native.Grant] = ir.empty_list()
+    for spec in [
+        "Tasks",
+        "Clock",
+        "Random",
+        "Dir=.",
+        "Env=MODE",
+        "Net=Resolve localhost",
+        "Exec=child",
+    ] {
+        ir.push(mut grants, option.unwrap(native.grant(spec)))
+    }
+    win_pe_clock_dir_program(src, grants)
 }

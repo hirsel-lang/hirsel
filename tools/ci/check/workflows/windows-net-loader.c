@@ -1,4 +1,4 @@
-// Linux x86-64 consumer of the Windows Net and Exec laws. Map the just-built PE away
+// Linux x86-64 consumer of the Windows Net, Exec and Tasks laws. Map the just-built PE away
 // from its preferred base and bind its named imports to Microsoft ABI thunks.
 #include <arpa/inet.h>
 #include <iconv.h>
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 
 #define WIN __attribute__((ms_abi))
 #define CHECK(test) do { \
@@ -17,15 +18,20 @@
 
 static unsigned checks, queries, releases, created, closed, sends, waits, cleanups;
 static int last_error;
+static unsigned live_blocks, startup_blocks;
 static uint64_t ticks = 1;
 
 static WIN uint64_t heap(void) { return 1; }
 static WIN char *command_line(void) { return "windows-probe.exe"; }
 static WIN int frequency(uint64_t *v) { *v = 1000000000; return 1; }
 static WIN int counter(uint64_t *v) { *v = ticks; return 1; }
-static WIN void *allocate(void *h, int flags, size_t n) { return calloc(1, n); }
+static WIN void *allocate(void *h, int flags, size_t n) {
+    void *p = calloc(1, n);
+    if (p) ++live_blocks;
+    return p;
+}
 static WIN void *resize(void *h, int flags, void *p, size_t n) { return realloc(p, n); }
-static WIN int release(void *h, int flags, void *p) { free(p); return 1; }
+static WIN int release(void *h, int flags, void *p) { if (p) --live_blocks; free(p); return 1; }
 static WIN int startup(int v, void *data) { CHECK(v == 0x202); return 0; }
 static WIN int cleanup(void) { ++cleanups; return 0; }
 static WIN int error(void) { return last_error; }
@@ -396,8 +402,81 @@ static WIN void exec_finish(unsigned status) {
            smoke ? "smoke" : "probe", checks, attempts, waits, retired, issued);
     exit(0);
 }
+// swapcontext saves the calling Win64 thunk's stack, including the compiler's
+// nonvolatile register saves. The simulated clock advances only during Sleep.
+typedef void (WIN *fiber_entry)(void *);
+struct fiber {
+    ucontext_t context;
+    fiber_entry start;
+    void *arg;
+};
+static struct fiber root, *current;
+static int task_guest;
+static unsigned fibers, deleted, switches, sleeps;
+
+static WIN void *convert_fiber(void *arg) {
+    CHECK(!current && !arg);
+    current = &root;
+    startup_blocks = live_blocks;
+    return current;
+}
+static void fiber_main(void) {
+    current->start(current->arg);
+    CHECK(0 && "fiber returned");
+}
+static WIN void *create_fiber(size_t size, fiber_entry start, void *arg) {
+    CHECK(current && start && arg && size >= 65536);
+    struct fiber *f = calloc(1, sizeof *f);
+    CHECK(f && getcontext(&f->context) == 0);
+    f->context.uc_stack.ss_sp = malloc(size);
+    CHECK(f->context.uc_stack.ss_sp);
+    f->context.uc_stack.ss_size = size;
+    f->start = start;
+    f->arg = arg;
+    makecontext(&f->context, fiber_main, 0);
+    ++fibers;
+    return f;
+}
+static WIN void switch_fiber(struct fiber *next) {
+    struct fiber *from = current;
+    CHECK(next && next != from && ++switches < 1000);
+    current = next;
+    CHECK(swapcontext(&from->context, &next->context) == 0);
+    CHECK(current == from);
+}
+static WIN void delete_fiber(struct fiber *f) {
+    CHECK(f && f != &root && f != current && deleted < fibers);
+    ++deleted;
+    free(f->context.uc_stack.ss_sp);
+    free(f);
+}
+static WIN void task_sleep(uint32_t ms) {
+    static const unsigned expected[] = {1, 2, 3, 117, 1, 1, 1};
+    CHECK(sleeps < sizeof expected / sizeof *expected && ms == expected[sleeps]);
+    ++sleeps;
+    ticks += (uint64_t)ms * 1000000;
+}
+static WIN void task_finish(unsigned status) {
+    if (status) fprintf(stderr, "Tasks guest exit %u (%u switches, %u sleeps)\n", status, switches, sleeps);
+    CHECK(!status && current == &root);
+    CHECK(fibers == 10 && deleted == fibers);
+    CHECK(live_blocks == startup_blocks);
+    CHECK(sleeps == 7 && ticks == 126000001);
+    printf("Win64 Tasks: %u checks, %u switches, %u sleeps, %u/%u fibers deleted\n",
+           checks, switches, sleeps, deleted, fibers);
+    exit(0);
+}
+
 static WIN void unexpected(void) { fputs("unexpected PE import\n", stderr); exit(1); }
 static void *thunk(const char *name) {
+    static const struct { const char *name; void *fn; } task_imports[] = {
+        {"ConvertThreadToFiber", convert_fiber}, {"CreateFiber", create_fiber},
+        {"SwitchToFiber", switch_fiber}, {"DeleteFiber", delete_fiber},
+        {"Sleep", task_sleep}, {"ExitProcess", task_finish},
+    };
+    if (task_guest)
+        for (size_t i = 0; i < sizeof task_imports / sizeof *task_imports; ++i)
+            if (!strcmp(name, task_imports[i].name)) return task_imports[i].fn;
     static const struct { const char *name; void *fn; } exec_imports[] = {
         {"GetFileAttributesExA", attributes}, {"MultiByteToWideChar", wide},
         {"CreateFileA", nul}, {"CreatePipe", create_pipe}, {"SetHandleInformation", clear_inherit},
@@ -434,7 +513,10 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--smoke"))) {
+    if (argc == 3 && !strcmp(argv[1], "--tasks")) {
+        task_guest = 1;
+        argv++;
+    } else if (argc == 3 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--smoke"))) {
         exec_guest = 1;
         smoke = !strcmp(argv[1], "--smoke");
         argv++;
