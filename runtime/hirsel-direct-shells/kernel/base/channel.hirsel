@@ -489,6 +489,20 @@ pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
     }
 }
 
+// Most items are a few words, for which starting a string copy costs more than the copy.
+@private_kernel
+fn copy_item(to: u64, from: u64, n: u64) noalloc {
+    if n > 64 || (n & 7) != 0 {
+        rt.copy(to, from, n)
+    } else {
+        let mut at = 0
+        while at < n {
+            rt.store64(to + at, rt.load64(from + at))
+            at = at + 8
+        }
+    }
+}
+
 @private_kernel
 fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
     let n = rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire)
@@ -498,7 +512,7 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
         } else if n == rt.borrow(ChannelCommon, p).capacity {
             1u8
         } else {
-            rt.copy(
+            copy_item(
                 ring_step(p, p + rt.offset_of(PlainChannel, tail), bytes[PlainChannel]),
                 data,
                 rt.borrow(ChannelCommon, p).stride,
@@ -507,7 +521,7 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
             0u8
         }
     } else if n != 0 {
-        rt.copy(
+        copy_item(
             data,
             ring_step(p, channel_head(p), bytes[PlainChannel]),
             rt.borrow(ChannelCommon, p).stride,
@@ -807,6 +821,64 @@ pub fn hirsel_core_conn_send_rec(
     hirsel_core_conn_send(ctx, p, data, site, true)
 }
 
+// A try on a copy-only connection where nobody waits for room. False decides nothing and
+// changes nothing.
+@private_kernel
+fn send_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
+    let conn = rt.borrow_mut(ConnChannel, p)
+    if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
+        spin_lock_slow(channel_lock(p))
+    }
+    let n = conn.common.depth
+    let ready = n < conn.common.capacity
+        && conn.common.open != 0
+        && conn.room_waiters == 0
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+    let mut owed = 0
+    if ready {
+        let item = connection_slot(p, n)
+        rt.store64(item, 0)
+        copy_item(item + 8, data, conn.common.stride - 8)
+        rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+        progress(ctx)
+        if conn.ring.receivers != 0 {
+            owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+        }
+        if conn.watch != 0 {
+            owed = owed | wake_watch(p)
+        }
+    }
+    unlock_ring(p, owed)
+    ready
+}
+
+@private_kernel
+fn receive_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
+    let conn = rt.borrow_mut(ConnChannel, p)
+    if rt.atomic_cas64(channel_lock(p), 0, 1, SeqCst) != 0 {
+        spin_lock_slow(channel_lock(p))
+    }
+    let n = conn.common.depth
+    let ready = n != 0
+        && conn.room_waiters == 0
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+    let mut owed = 0
+    if ready {
+        copy_item(
+            data,
+            ring_step(p, p + rt.offset_of(ConnChannel, ring), bytes[ConnChannel]) + 8,
+            conn.common.stride - 8,
+        )
+        rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
+        progress(ctx)
+        if n > 1 && conn.ring.receivers != 0 {
+            owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+        }
+    }
+    unlock_ring(p, owed)
+    ready
+}
+
 @private_kernel
 fn receive_item(
     ctx: u64,
@@ -835,6 +907,11 @@ fn receive_item(
         waiting = false
         if wait && hirsel_core_poll_cancel(ctx, site) != 0u8 {
             r.kind = 256
+        } else if wait
+            && rt.borrow(ConnChannel, p).copy_only != 0
+            && rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) != 0
+            && receive_copy(ctx, p, data) {
+            r.kind = 0
         } else {
             lock_connection(ctx, p)
             let mut owed = 0
@@ -852,7 +929,7 @@ fn receive_item(
                     }
                 }
                 if admission.ptr != 0 {
-                    rt.copy(
+                    copy_item(
                         data,
                         ring_step(p, channel_head(p), bytes[ConnChannel]) + 8,
                         rt.borrow(ChannelCommon, p).stride - 8,
@@ -944,6 +1021,8 @@ pub fn hirsel_core_conn_receive(
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
         && ring_refuses(p, 0, false) {
         ReceiveOutcome(kind: 3, available: 0)
+    } else if !wait && rt.borrow(ConnChannel, p).copy_only != 0 && receive_copy(ctx, p, data) {
+        ReceiveOutcome(kind: 0, available: 0)
     } else {
         receive_item(ctx, p, data, site, wait, false, 0, 0)
     }
