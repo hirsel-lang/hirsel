@@ -242,7 +242,9 @@ stack limit, and the caller then continues (FAIL-17). ABI revision 23 removes th
 for protected calls, which are a host operation (SECRET-2). ABI revision 24 lists the
 dispatchers of the handler table in place of binding candidates (PACK-17). ABI revision 25 adds
 `hirsel_core_try_receive_many`, `hirsel_core_try_send_many` and `hirsel_core_try_relay` as task
-imports. Installation requires the matching ABI digest. Older identities are not rewritten.
+imports. ABI revision 26 adds `hirsel_core_reached`, which gives a failure inside a core
+function the site of the call that reached it (FAIL-2). Installation requires the matching ABI
+digest. Older identities are not rewritten.
 
 ### Fixups
 

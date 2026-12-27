@@ -333,6 +333,8 @@ void hirsel_core_raise_assert(HirselCoreContext *, uint64_t site,
 /* Capacity(c) for a refused admission: requested and available at 0 and 8. */
 void hirsel_core_raise_capacity(HirselCoreContext *, uint64_t site,
     uint64_t requested, uint64_t available);
+/* Gives site to the causes that have none and were recorded since the running finalizer began. */
+void hirsel_core_reached(HirselCoreContext *, uint64_t site);
 HirselCoreCauseCell *hirsel_core_causes_take(HirselCoreContext *);
 void hirsel_core_causes_drop(HirselCoreCauseCell *);
 const HirselCoreCauseCell *hirsel_core_cause_next(const HirselCoreCauseCell *);

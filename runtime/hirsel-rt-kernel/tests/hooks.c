@@ -229,6 +229,53 @@ static void causes(void) {
     hirsel_core_context_free(ctx);
 }
 
+extern void hirsel_core_finalizer_begin(W,W), hirsel_core_finalizer_end(W,W), hirsel_core_resource_free(W,W);
+extern void hirsel_core_reached(W,W);
+extern Allocation hirsel_core_resource_alloc(W,W,W,W,W);
+static W resource(W ctx) {
+    W p = hirsel_core_resource_alloc(ctx,8,8,8,65536).pointer;
+    assert(p);
+    return p;
+}
+// A core call at site that fails with a cause that has no site yet.
+static void failed(W ctx,W site) {
+    hirsel_core_raise_builtin(ctx,1,0);
+    hirsel_core_reached(ctx,site);
+}
+// FAIL-2: a failure in a core function has the site of the call that reached it. The drops that
+// the failure causes have calls of their own, whose sites differ.
+static void reached(void) {
+    W ctx = hirsel_core_context_new(1048576), all[4];
+    hirsel_core_task_bind(ctx);
+    assert(hirsel_core_isolate_enter(ctx).entered);
+    for (W i = 0; i < 4; i++) all[i] = resource(ctx);
+    failed(ctx,1);
+    hirsel_core_raise_builtin(ctx,1,0);
+    hirsel_core_finalizer_begin(ctx,all[0]);
+    failed(ctx,3);
+    hirsel_core_raise_builtin(ctx,1,0);
+    hirsel_core_finalizer_begin(ctx,all[1]);
+    hirsel_core_finalizer_begin(ctx,all[2]);
+    assert(hirsel_core_isolate_enter(ctx).entered);
+    failed(ctx,20);
+    caught(ctx,20,20);
+    failed(ctx,5);
+    hirsel_core_finalizer_end(ctx,all[2]);
+    failed(ctx,6);
+    hirsel_core_finalizer_end(ctx,all[1]);
+    hirsel_core_raise_builtin(ctx,1,7);
+    hirsel_core_reached(ctx,4);
+    hirsel_core_finalizer_begin(ctx,all[3]);
+    failed(ctx,8);
+    hirsel_core_finalizer_end(ctx,all[3]);
+    hirsel_core_finalizer_end(ctx,all[0]);
+    hirsel_core_reached(ctx,2);
+    failed(ctx,9);
+    caught(ctx,1,9);
+    for (W i = 0; i < 4; i++) hirsel_core_resource_free(all[i],8);
+    hirsel_core_context_free(ctx);
+}
+
 static B exit_code;
 static B leave(W ctx,W cfg,B *out) {
     (void)ctx, (void)cfg;
@@ -360,7 +407,7 @@ int main(int argc,char **argv) {
     else if (!strcmp(argv[1],"observers")) observe();
     else if (!strcmp(argv[1],"serving")) serving();
     else if (!strcmp(argv[1],"statuses")) statuses();
-    else if (!strcmp(argv[1],"causes")) causes();
+    else if (!strcmp(argv[1],"causes")) { causes(); reached(); }
     else if (!strcmp(argv[1],"refused")) refusals();
     else if (!strcmp(argv[1],"services")) {
         service_tests();
