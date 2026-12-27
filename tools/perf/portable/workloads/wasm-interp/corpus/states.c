@@ -1,7 +1,7 @@
 unsigned run(unsigned n) {
     unsigned x = 17;
     for (unsigned i = 0; i < n; ++i) {
-        switch ((x ^ i) & 15) {
+        switch (((x ^ i) * 2654435761u) >> 28) {
         case 0: x += 17; break;
         case 1: x ^= x << 13; break;
         case 2: x *= 31; break;
