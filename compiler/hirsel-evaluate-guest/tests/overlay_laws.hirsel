@@ -1156,7 +1156,7 @@ fn put_short(mut out: Bytes, text: String) {
 
 fn encoded_library(
     name: String,
-    bindings: List[(String, String)],
+    bindings: List[(String, String, Option[Bytes])],
     member: String,
     mod_name: String,
     text: String,
@@ -1171,11 +1171,17 @@ fn encoded_library(
         b"\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10",
     )
     list.push(mut out, int.narrow(list.len(bindings)))
-    for (alias, pkg) in bindings {
+    for (alias, pkg, pin) in bindings {
         put_short(mut out, alias)
         put_short(mut out, pkg)
         list.push(mut out, 1)
-        list.push(mut out, 0)
+        match pin {
+            Some(root) => {
+                list.push(mut out, 1)
+                list.append(mut out, root)
+            }
+            None => list.push(mut out, 0),
+        }
     }
     list.push(mut out, 1)
     put_short(mut out, member)
@@ -1186,29 +1192,65 @@ fn encoded_library(
     take out
 }
 
-fn single_closure(encoded: Bytes) -> Bytes {
-    let root = source.library.id(encoded)
-    let packed = zstd_bytes(encoded)
+// The closure of `encoded`, whose first library is the head.
+fn closure_of(encoded: List[Bytes]) -> Bytes {
     let mut out: Bytes = b"HIRSCLOS\x01"
     list.push(mut out, source.bundle.LIBRARY)
-    list.append(mut out, root)
-    list.push(mut out, 1)
-    list.push(mut out, source.bundle.LIBRARY)
-    list.append(mut out, root)
-    let mut rem = list.len(packed)
-    loop {
-        let mut byte: u8 = int.narrow(rem & 127)
-        rem = rem >> 7
-        if rem != 0 {
-            byte = byte | 128
+    list.append(mut out, source.library.id(encoded[0]))
+    list.push(mut out, int.narrow(list.len(encoded)))
+    for lib in encoded {
+        list.push(mut out, source.bundle.LIBRARY)
+        list.append(mut out, source.library.id(lib))
+        let packed = zstd_bytes(lib)
+        let mut rem = list.len(packed)
+        loop {
+            let mut byte: u8 = int.narrow(rem & 127)
+            rem = rem >> 7
+            if rem != 0 {
+                byte = byte | 128
+            }
+            list.push(mut out, byte)
+            if rem == 0 {
+                break
+            }
         }
-        list.push(mut out, byte)
-        if rem == 0 {
-            break
-        }
+        list.append(mut out, packed)
     }
-    list.append(mut out, packed)
     take out
+}
+
+// A published library cannot be edited, so its `_` arm over a closed type is accepted there
+// and refused in the guest's own source.
+@test
+fn guest_binds_a_published_library_that_does_not_name_every_variant(
+    std: Dir,
+) -> Result[(), ()] waits {
+    let app = installed(std)
+    let score =
+        "pub type Color = Red | Green\npub fn score(c: Color) -> u64 { match c { Red => 2, _ => 1 } }\n"
+    let old = encoded_library("foo.bar/old", [], "lib.hirsel", "lib", score)
+    let head = encoded_library(
+        "foo.bar/bot",
+        [("old", "foo.bar/old", Some(clone(list.slice(source.library.id(old), 0, 32))))],
+        "bot.hirsel",
+        "bot",
+        "pub fn tick(n: u64) -> u64 { n }\n",
+    )
+    let archive = closure_of([take head, take old])
+    let call = scoped fn(text: String) -> Bytes {
+        worker_frame(text, word_guest_pin(), "tick", b"\x29\0\0\0\0\0\0\0", 10000, 10000)
+    }
+    let bound = call("pub fn tick(n: u64) -> u64 { n + old.lib.score(old.lib.Green) }")
+    let Ok(good) = archive_call(app, take bound, archive, b"") else {
+        fail("a published library is refused")
+    }
+    assert(good.run.outcome == Ok(b"\x2a\0\0\0\0\0\0\0"))
+    let own = call("\(score)pub fn tick(n: u64) -> u64 { n + score(Green) }")
+    let Error(Rejection(row)) = archive_call(app, take own, archive, b"") else {
+        fail("the guest's own source is not held to the rule")
+    }
+    assert(row.rule == "LANG-17" && row.at.file == "bot.hirsel", row.message)
+    Ok(())
 }
 
 @test
@@ -1230,12 +1272,12 @@ fn guest_worker_opens_toolchain_packages_lazily_and_refuses_damaged_parts(
     }
     let head = encoded_library(
         "foo.bar/uses_store",
-        [("std", "std"), ("store", "store")],
+        [("std", "std", None), ("store", "store", None)],
         "bot.hirsel",
         "bot",
         "pub fn tick(n: u64) -> u64 { n }\n",
     )
-    let closure = single_closure(head)
+    let closure = closure_of([head])
     let mut using_store = worker_frame(
         "pub fn tick(n: u64) -> u64 { store.lib.bonus(n) }",
         word_guest_pin(),
