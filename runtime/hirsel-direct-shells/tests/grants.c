@@ -306,17 +306,17 @@ static void check_bounds(Word cause, Word site) {
     hirsel_core_causes_drop(cause);
 }
 
-typedef struct { Word receiver, clock; bool connection; } Timed;
+typedef struct { Word receiver, clock, kind; bool connection; } Timed;
 
 static uint8_t timed_receive(Word ctx, Word *result, Word *input) {
     Timed *t = (Timed *)*input;
     if (t->connection) {
         Pair r = hirsel_core_conn_receive_until(ctx, t->receiver, result, 1, t->clock, 73, 21);
-        assert(r.first == 0 || r.first == 256);
-        return r.first >> 8;
+        t->kind = r.first;
+        return 0;
     }
     ReceiveUntil r = hirsel_core_receive_until(ctx, t->receiver, result, 1, t->clock, 73, 21);
-    assert(r.status || !r.kind);
+    t->kind = r.kind;
     return r.status;
 }
 
@@ -328,7 +328,7 @@ static void timed_channel(Word ctx, bool connection) {
     assert(hirsel_core_limit_enter(ctx, 16384).ptr);
     Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
     assert(clock.value && clock.written);
-    Timed t = {c.receiver, clock.value, connection};
+    Timed t = {c.receiver, clock.value, UINT64_MAX, connection};
     hirsel_core_hostfile_drop(ctx, clock.written);
     Word task = spawn(ctx, timed_receive, (Word)&t);
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_try_join(ctx, task, &value).kind == 3);
@@ -340,14 +340,14 @@ static void timed_channel(Word ctx, bool connection) {
         assert(!sent.status && sent.transferred);
     }
     Join j = hirsel_core_join(ctx, task, &value, 1);
-    assert(!j.status && !j.kind && !j.causes && value == message);
+    assert(!j.status && !j.kind && !j.causes && !t.kind && value == message);
 
+    // An Until on a withdrawn clock has passed, so the open empty queue answers Empty.
     task = spawn(ctx, timed_receive, (Word)&t);
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_try_join(ctx, task, &value).kind == 3);
     hirsel_core_limit_exit(ctx);
     j = hirsel_core_join(ctx, task, &value, 1);
-    assert(!j.status && j.kind == 1);
-    check_bounds(j.causes, 21);
+    assert(!j.status && !j.kind && !j.causes && t.kind == (connection ? 3 : 1));
     if (connection) {
         hirsel_core_client_drop(ctx, c.sender);
         assert(!hirsel_core_inbox_drop(ctx, c.receiver));

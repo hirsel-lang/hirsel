@@ -1266,9 +1266,9 @@ static Word tripwire, tripwire_size;
 static int wire[2];
 static atomic_int tripped;
 
-// A quiet scan reads the clock of a sleeping task only in its last pass, after
-// it has read every newer task. The descriptor becomes ready at that moment, and
-// the poller has time to retire the wait before the scan goes on.
+// A quiet scan reads whether a sleeping task's wait has ended only in its last
+// pass, after it has read every newer task. The descriptor becomes ready at that
+// moment, and the poller has time to retire the wait before the scan goes on.
 static void trip(int sig, siginfo_t *info, void *context) {
     (void)context;
     if ((Word)info->si_addr - tripwire >= tripwire_size) {
@@ -1302,30 +1302,59 @@ static uint8_t reads_then_calls(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+// Sleeps with the frames below its padding at one place in their pages for one
+// `*input`, and moved up by as much as `*input` grows.
+static uint8_t perched(Word ctx, Word *result, Word *input) {
+    Word top = (Word)__builtin_alloca(16);
+    volatile char *pad = __builtin_alloca(tripwire_size + ((top - *input) & (tripwire_size - 1)));
+    pad[0] = 1;
+    Outcome r = hirsel_core_host_wait_until(ctx, clocks[0].value, UINT64_MAX, 0);
+    assert(!r.status && r.error == 7 && pad[0] == 1);
+    *result = r.error;
+    return 0;
+}
+
+// The ticket of the clock's only wait, once its task has parked. Word 7 says
+// whether the wait has ended.
+static Word *parked_ticket(Word ctx, Word cell) {
+    Outcome next = hirsel_core_clock_idle(ctx, clocks[0].hand, 0);
+    assert(!next.status && next.written == 1 && next.value == UINT64_MAX);
+    return (Word *)((Word *)cell)[6];
+}
+
 // A server hears the end only if no task can still call it. The last descriptor
 // wait may end while the scan runs, and its task is then about to call.
 static uint8_t last_descriptor(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     tripwire_size = (Word)sysconf(_SC_PAGESIZE);
-    // The middle clock's page holds nothing but clocks.
-    Word spares = tripwire_size / 48;
-    for (Word i = 0; i < spares; ++i) {
-        Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
-        assert(clock.value && clock.written);
-        if (i == spares / 2) clocks[0].value = clock.value;
-    }
-    Word cell = hirsel_core_provider_pin(ctx, clocks[0].value);
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    assert(clock.value && clock.written);
+    clocks[0].value = clock.value;
+    clocks[0].hand = clock.written;
+    Word cell = hirsel_core_provider_pin(ctx, clock.value);
     assert(cell);
-    tripwire = cell & ~(tripwire_size - 1);
+    Word sleeper = place(ctx, 0, perched, 0);
+    Word *ticket = parked_ticket(ctx, cell), *word = ticket - 128;
+    while (word < ticket + 128 && (word[0] || word[1] != ((Word)ticket | 1) || word[2] != UINT64_MAX)) ++word;
+    assert(word < ticket + 128);
+    // Every pass reads the wait word. A page boundary between it and the ticket's
+    // word leaves the last pass alone on the tripwire.
+    Word split = (Word)(word > ticket ? word : ticket + 7) & ~15UL;
+    long apart = word - ticket;
+    hirsel_core_cancel(ctx, sleeper);
+    assert(collect(ctx, sleeper) == 7);
+    // The scan reads the oldest task last.
+    sleeper = place(ctx, 0, perched, -split);
+    ticket = parked_ticket(ctx, cell);
     hirsel_core_provider_unpin(cell);
+    tripwire = (Word)(ticket + 7) & ~(tripwire_size - 1);
+    assert(((Word)(ticket + apart) & ~(tripwire_size - 1)) != tripwire);
     Outcome dir = hirsel_core_provide_dir(ctx, 16384, 0);
     assert(dir.value && dir.written && !pipe(wire));
     directory = dir.value;
     atomic_store(&tripped, 0);
     struct sigaction caught = {.sa_sigaction=trip, .sa_flags=SA_SIGINFO | SA_ONSTACK}, prior;
     assert(!sigaction(SIGSEGV, &caught, &prior));
-    // The scan reads the oldest task last.
-    Word sleeper = place(ctx, 0, forever, 0);
     Word caller = place(ctx, 0, reads_then_calls, 5);
     assert(serve(ctx, dir.written) == 1);
     assert(collect(ctx, caller) == 5);
