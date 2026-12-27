@@ -422,6 +422,235 @@ fn lasting(b: ir.Body, s: Sums, u: Turned, r: ir.ValueId, a: ir.AddressId) -> Op
     Some(at)
 }
 
+// What each value was read by or returned from, and the values that are no address.
+type Handed {
+    made: List[u64],
+    plain: List[bool]
+}
+
+fn handed(b: ir.Body, s: Sums) -> Handed {
+    let mut made: List[u64] = ir.empty_list()
+    ir.fill(mut made, ir.names(b), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Read(result: r, ..) => {
+                made[ir.value_name(r)] = i
+            }
+            ir.Call(call: c) => {
+                let results = b.calls[int.widen(c.id)].results
+                for k in int.widen(results.start) .. ir.end(results) {
+                    made[ir.value_name(b.pool[k])] = i
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    let mut joins: List[(u64, u64)] = ir.empty_list()
+    let plain = compute_non_ptr(b, s, mut joins)
+    Handed(made: take made, plain: take plain)
+}
+
+fn read_from(b: ir.Body, s: Sums, h: Handed, v: u64) -> Option[HeldWord] {
+    if v >= list.len(h.made) || h.made[v] == PR_NONE {
+        return None
+    }
+    let ir.Read(address: a, ..) = b.insts[h.made[v]] else {
+        return None
+    }
+    let mut at = held_at(b, s, a)?
+    if !whole_word(at) {
+        return None
+    }
+    at.value = v
+    Some(at)
+}
+
+// The words a direct call's handles were read from, when it takes nothing else but numbers.
+// `mut` passes where a handle lies, and a helper that changes a handle's own words, or fills
+// in a header, returns nothing or takes an address no word held.
+fn lent_words(b: ir.Body, s: Sums, h: Handed, row: ir.CallRow) -> Option[List[HeldWord]] {
+    if !is_direct_call(row) || row.results.len == 0 {
+        return None
+    }
+    let mut out: List[HeldWord] = ir.empty_list()
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        let ir.ByValue(v) = b.args[i] else {
+            return None
+        }
+        if !h.plain[ir.value_name(v)] {
+            ir.push(mut out, read_from(b, s, h, ir.value_name(v))?)
+        }
+    }
+    Some(take out)
+}
+
+// The words the loop takes a list from. Another read of one may only hand the list on.
+fn listed_words(b: ir.Body, s: Sums, q: Turning, u: Turned) -> List[HeldWord] {
+    let mut out: List[HeldWord] = ir.empty_list()
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(result: r, address: a) = b.insts[i] {
+                if let Some(at) = lasting(b, s, u, r, a) && list_word(s, at) {
+                    ir.push(mut out, at)
+                }
+            }
+        }
+    }
+    out
+}
+
+// What a read takes from a word in `listed`, or from the list such a word holds, named as the
+// read there names it, and the root this read has.
+fn listed_beside(
+    b: ir.Body,
+    s: Sums,
+    h: Handed,
+    u: Turned,
+    listed: List[HeldWord],
+    a: ir.AddressId,
+) -> Option[(HeldWord, u64)] {
+    let at = held_at(b, s, a)?
+    for x in listed {
+        if same_word(x, at) {
+            return Some((x, at.root))
+        }
+    }
+    if !whole_word(at) || at.offset % 8 != 0 || at.offset >= LIST_BYTES {
+        return None
+    }
+    let home = read_from(b, s, h, at.root)?
+    for x in listed {
+        if same_word(x, home) {
+            let mut own = at
+            own.root = x.value
+            for y in u.stores {
+                if may_overlap(s, own, y) {
+                    return None
+                }
+            }
+            return Some((own, at.root))
+        }
+    }
+    None
+}
+
+// Whether a call lent the list read from `lent` leaves `at` alone. It reaches what that list
+// owns, which is neither the object the list was read from, nor another list of that object,
+// nor the lent list's own words.
+fn outlasts(
+    b: ir.Body,
+    s: Sums,
+    h: Handed,
+    listed: List[HeldWord],
+    at: HeldWord,
+    lent: HeldWord,
+) -> bool {
+    let mut holds = list_word(s, lent)
+    for x in listed {
+        holds = holds || same_word(x, lent)
+    }
+    if !holds {
+        return false
+    }
+    if own_word(s, at) {
+        if at.root == lent.value {
+            return true
+        }
+        return match read_from(b, s, h, at.root) {
+            Some(home) => home.root == lent.root,
+            None => false,
+        }
+    }
+    list_word(s, at) && at.root == lent.root
+}
+
+fn entry_word(b: ir.Body, s: Sums, q: Turning, v: ir.ValueId) -> Option[u64] {
+    let name = ir.value_name(v)
+    if s.root[name] == PR_NONE {
+        return Some(s.offset[name])
+    }
+    let k = pr_param_index(b, q.head, v)
+    if k == PR_NONE {
+        return None
+    }
+    let mut out: Option[u64] = None
+    for e in q.into {
+        let args = b.edges[e].args
+        if k >= int.widen(args.len) {
+            return None
+        }
+        let arg = ir.value_name(b.pool[int.widen(args.start) + k])
+        if s.root[arg] != PR_NONE || out != None && out != Some(s.offset[arg]) {
+            return None
+        }
+        out = Some(s.offset[arg])
+    }
+    out
+}
+
+fn entry_edge(b: ir.Body, s: Sums, q: Turning, u: Turned, t: u64) -> Option[u64] {
+    match b.blocks[t].term {
+        ir.Jump(e) => Some(int.widen(e.id)),
+        ir.Branch(condition: v, yes: y, no: n) => {
+            let d = u.def[ir.value_name(v)]
+            if d == PR_NONE {
+                return None
+            }
+            let ir.Compare(op: op, ty: ty, left: l, right: x, ..) = b.insts[d] else {
+                return None
+            }
+            let left = entry_word(b, s, q, l)?
+            let right = entry_word(b, s, q, x)?
+            match rw_compare(op, ty, left, right) {
+                Ok(true) => Some(int.widen(y.id)),
+                Ok(false) => Some(int.widen(n.id)),
+                Error(_) => None,
+            }
+        }
+        ir.Switch(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => None,
+    }
+}
+
+// The objects the first turn reads before anything but a call it returns from can stop it.
+fn sure_roots(b: ir.Body, s: Sums, q: Turning, u: Turned) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    let mut t = q.head
+    for _ in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            let mut returns = false
+            if let ir.Call(call: c) = inst {
+                let k: u64 = int.widen(c.id)
+                returns = s.pause[k] || is_direct_call(b.calls[k])
+            }
+            if !returns && (!still_inst(b, s, inst) || ir.fail_of(b, inst) != None) {
+                return take out
+            }
+            if let ir.Read(address: a, ..) = inst {
+                if let Some(at) = held_at(b, s, a) {
+                    ir.push(mut out, at.root)
+                }
+            }
+        }
+        let Some(e) = entry_edge(b, s, q, u, t) else {
+            return take out
+        }
+        t = int.widen(b.edges[e].target.id)
+        if t == q.head || !q.inside[t] {
+            return take out
+        }
+    }
+    out
+}
+
 fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> List[u64] {
     let mut way: List[u64] = [t]
     while list.len(way) < HELD_WORDS {
@@ -2166,6 +2395,7 @@ fn lead_reads(
         }
     }
     let mut any = false
+    let mut names: Option[Handed] = None
     for q in view loops {
         if !natural_loop(f, q) {
             continue
@@ -2215,6 +2445,8 @@ fn lead_reads(
         let mut reserve_only = true
         let mut pauses = false
         let mut reserved: List[u64] = ir.empty_list()
+        let mut lent: List[HeldWord] = ir.empty_list()
+        let mut calls_out = false
         for t in q.blocks {
             for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
                 let inst = b.insts[i]
@@ -2233,11 +2465,31 @@ fn lead_reads(
                         ir.push(mut reserved, target)
                         continue
                     }
+                    if reserve_only && !list.is_empty(s.list) {
+                        if option.is_none(view names) {
+                            names = Some(handed(b, s))
+                        }
+                        if let Some(h) = view names {
+                            if let Some(words) = lent_words(b, s, h, b.calls[int.widen(c.id)]) {
+                                // What is called may pause.
+                                pauses = true
+                                calls_out = true
+                                list.append(mut lent, words)
+                                continue
+                            }
+                        }
+                    }
                 }
                 reserve_only = false
             }
         }
         let u = turned(b, s, q)
+        let mut listed: List[HeldWord] = ir.empty_list()
+        let mut sure: List[u64] = ir.empty_list()
+        if calls_out && reserve_only {
+            listed = listed_words(b, s, q, u)
+            sure = sure_roots(b, s, q, u)
+        }
         retain = retain || reads_invariant(b, s, q, u, list.len(loops) == 1)
         let mut held: List[HeldWord] = ir.empty_list()
         let mut known_roots: List[u64] = ir.empty_list()
@@ -2276,6 +2528,15 @@ fn lead_reads(
                 held[j].value = pr_resolve(to, held[j].value)
             }
         }
+        if let Some(h) = view names {
+            for root in sure {
+                if root < b_values
+                    && !u.within[root]
+                    && (h.made[root] != PR_NONE || s.given[root]) {
+                    ir.push(mut known_roots, pr_resolve(to, root))
+                }
+            }
+        }
         let mut led: List[(u64, u64)] = ir.empty_list()
         let mut hoisted_val: List[bool] = ir.empty_list()
         ir.fill(mut hoisted_val, b_values, false)
@@ -2310,23 +2571,34 @@ fn lead_reads(
                         }
                     }
                     ir.Read(result: r, address: a) => {
-                        let Some(take at) = lasting(b, s, u, r, a) else {
+                        let name = ir.value_name(r)
+                        let mut root = PR_NONE
+                        let mut found = lasting(b, s, u, r, a)
+                        if let Some(at) = found {
+                            root = at.root
+                        } else if let Some(h) = view names && !list.is_empty(listed) {
+                            if let Some((at, from)) = listed_beside(b, s, h, u, listed, a) {
+                                root = from
+                                found = Some(at)
+                            }
+                        }
+                        let Some(at) = found else {
                             continue
                         }
-                        let is_slot = at.root >= SLOT_ROOTS
+                        let is_slot = root >= SLOT_ROOTS
                         let mut word = at
-                        if !is_slot && at.root < list.len(u.within) && u.within[at.root] {
+                        if !is_slot && root < list.len(u.within) && u.within[root] {
                             word.root = PR_NONE
                             for (old, new) in led {
-                                if old == at.root {
+                                if old == root {
                                     word.root = new
                                 }
                             }
                             if word.root == PR_NONE {
                                 continue
                             }
-                        } else if !is_slot && at.root < b_values {
-                            word.root = pr_resolve(to, at.root)
+                        } else if !is_slot && root < b_values {
+                            word.root = pr_resolve(to, root)
                         }
                         if !loop_still {
                             let mut stays = fixed_header(s, at)
@@ -2334,6 +2606,11 @@ fn lead_reads(
                                 stays = !pauses || unshared(s, at)
                                 for x in reserved {
                                     stays = stays && outgrown(s, at, x)
+                                }
+                                if let Some(h) = view names {
+                                    for x in lent {
+                                        stays = stays && outlasts(b, s, h, listed, at, x)
+                                    }
                                 }
                             }
                             if !stays {
@@ -2365,14 +2642,14 @@ fn lead_reads(
                             word.value = value
                             ir.push(mut held, word)
                         }
-                        if bare_handle(s, at.root) && s.list[at.value] {
+                        if bare_handle(s, at.root) && list_word(s, at) || listed_in(sure, name) {
                             ir.push(mut known_roots, value)
                         }
-                        to[at.value] = value
+                        to[name] = value
                         gone[i] = true
-                        hoisted_val[at.value] = true
+                        hoisted_val[name] = true
                         any = true
-                        ir.push(mut led, (at.value, value))
+                        ir.push(mut led, (name, value))
                     }
                     ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
                         if !can_hoist_pure
