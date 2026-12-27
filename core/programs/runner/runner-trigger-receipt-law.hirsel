@@ -370,8 +370,11 @@ fn live_op_schema(mut d: store.Declare) -> Result[LiveOpTables, store.Error] {
     ))
 }
 
+type LiveOpSupport: send = SignalOnly | MintReservation(Bytes) | ObservedTriggers(triggers.Tables)
+
 type LiveOpGrant: send {
     entered: Sender[ReceiptEntry],
+    support: LiveOpSupport,
 }
 
 fn live_op_mint(
@@ -379,7 +382,7 @@ fn live_op_mint(
     _h: LiveOpTables,
     _ctx: runner.TriggerContext,
 ) -> Result[LiveOpGrant, Capacity] {
-    Ok(LiveOpGrant(entered: channel.sender(entered)))
+    Ok(LiveOpGrant(entered: channel.sender(entered), support: SignalOnly))
 }
 
 fn live_op_record_effect(
@@ -556,6 +559,8 @@ fn live_op_run(
     runner.operate(take settings, take stop, status, Some(take watch))
 }
 
+type LiveOpCase: key = DefaultRemainder | CappedStore | MintLimit | ParentHandoff
+
 fn live_op_make_config(
     dir: Dir,
     place_clock: Clock,
@@ -565,8 +570,40 @@ fn live_op_make_config(
     trace_sink: Telemetry,
     entered: Sender[ReceiptEntry],
     take selection: runner.Selection,
-    capped_store: bool,
+    scenario: LiveOpCase,
 ) -> LiveOpConfig {
+    let (
+        place,
+        mint,
+        mint_bytes,
+        take entries,
+    ): (
+        StaticFn[
+            fn(mut runner.Registry[LiveOpGrant, LiveOpTables]) -> Result[(), runner.RegisterError],
+        ],
+        fn(
+            Sender[ReceiptEntry],
+            LiveOpTables,
+            runner.TriggerContext,
+        ) -> Result[LiveOpGrant, Capacity],
+        u64,
+        triggers.Entries,
+    ) = match scenario {
+        DefaultRemainder
+            | CappedStore => (
+            code.describe(live_op_place),
+            live_op_mint,
+            65536u64,
+            live_op_entries(),
+        ),
+        MintLimit => (
+            code.describe(tight_mint_live_place),
+            tight_mint_live,
+            98304u64,
+            tight_mint_live_entries(),
+        ),
+        ParentHandoff => (code.describe(a20_place), a20_mint, 65536u64, a20_entries()),
+    }
     let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
     session.n_pool = 4194304u64
     let mut sizes = store.default_settings()
@@ -574,7 +611,7 @@ fn live_op_make_config(
     sizes.limits = Some(small)
     sizes.checkpoint_bytes = Some(65536u64)
     sizes.group_bytes = Some(65536u64)
-    if capped_store {
+    if scenario != DefaultRemainder {
         sizes.pack_bytes = Some(65536u64)
         sizes.resident_limit = Some(1048576u64)
         sizes.journal_limit = Some(65536u64 + small.frame)
@@ -583,7 +620,7 @@ fn live_op_make_config(
         backing: runner.disk_backing(dir),
         sizes: take sizes,
         selection: take selection,
-        place: code.describe(live_op_place),
+        place,
         n_place: 1048576u64,
         schema: code.describe(live_op_schema),
         session,
@@ -601,8 +638,8 @@ fn live_op_make_config(
         grants: Some(runner.Grants(
             attempt: Some(runner.Mint(
                 seed: channel.sender(entered),
-                mint: live_op_mint,
-                mint_bytes: 65536u64,
+                mint,
+                mint_bytes,
                 mint_steps: runner.DEFAULT_STEPS,
             )),
             call: None,
@@ -610,7 +647,7 @@ fn live_op_make_config(
             bind: None,
         )),
         triggers: Some(runner.TriggerConfig(
-            entries: live_op_entries(),
+            entries: take entries,
             author: store.Caller(issuer: 0u8, subject: list.new()),
         )),
         idle: None,
@@ -627,6 +664,7 @@ fn live_op_open(
     tasks: Tasks,
     net: Net,
 ) -> (ReceiptPlace, client.Client) waits {
+    let registered = settings.place
     let (place, address) = live_op_start(take settings, root_bytes, tasks)
     let c = result
         .unwrap(client.client_at(
@@ -635,7 +673,7 @@ fn live_op_open(
         net,
         client_clock,
         random,
-        result.unwrap(client.entry_keys(live_op_place)),
+        result.unwrap(client.entry_keys(registered)),
         std.wsock.defaults(std.http_origin.native_origin()),
         address,
         b"127.0.0.1",
@@ -734,7 +772,7 @@ fn operate_capacity_return_wakeup_without_clock_and_stop_reopen(
         trace_sink,
         to,
         Current(0u64),
-        true,
+        CappedStore,
     )
     let min_root = result.unwrap(runner.operate_task_bytes(probe_cfg))
     let base_plan = result.unwrap(runner.place_operation_plan(probe_cfg, min_root))
@@ -913,7 +951,7 @@ fn operate_capacity_return_wakeup_without_clock_and_stop_reopen(
         trace_sink,
         to,
         Reopen,
-        true,
+        CappedStore,
     )
     let (place_r1, c_r1_open) = live_op_open(take cfg_r1, root_16m, real_clock, random, tasks, net)
     let mut c_r1 = take c_r1_open
@@ -944,7 +982,7 @@ fn operate_capacity_return_wakeup_without_clock_and_stop_reopen(
         trace_sink,
         to,
         Reopen,
-        true,
+        CappedStore,
     )
     let (place_r2, c_r2_open) = live_op_open(take cfg_r2, root_16m, real_clock, random, tasks, net)
     let mut c_r2 = take c_r2_open
@@ -986,7 +1024,7 @@ fn operate_default_remainder_exact_fit_launches_max_op(
         trace_sink,
         to,
         Current(0u64),
-        false,
+        DefaultRemainder,
     )
     let min_root = result.unwrap(runner.operate_task_bytes(cfg))
     let (place, c_open) = live_op_open(take cfg, min_root, real_clock, random, tasks, net)
@@ -1009,29 +1047,27 @@ fn operate_default_remainder_exact_fit_launches_max_op(
     Ok(())
 }
 
-type TightMintGrant: send {
-    entered: Sender[ReceiptEntry],
-    held: Bytes,
-}
-
 fn tight_mint_live(
     entered: Sender[ReceiptEntry],
     _h: LiveOpTables,
     _ctx: runner.TriggerContext,
-) -> Result[TightMintGrant, Capacity] {
+) -> Result[LiveOpGrant, Capacity] {
     let mut held: Bytes = list.new()
     list.try_reserve(mut held, 65536u64)?
     list.fill(mut held, 65536u64, 3u8)
-    Ok(TightMintGrant(entered: channel.sender(entered), held: take held))
+    Ok(LiveOpGrant(entered: channel.sender(entered), support: MintReservation(take held)))
 }
 
 fn tight_mint_live_body(
-    g: TightMintGrant,
+    g: LiveOpGrant,
     _ctx: runner.TriggerContext,
     _caller: runner.Caller,
     take run: u64,
 ) -> Result[u64, Capacity] waits {
-    let _ = list.len(g.held)
+    let MintReservation(held) = g.support else {
+        fail("tight mint did not retain its reservation")
+    }
+    assert(list.len(held) == 65536u64)
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
     result.unwrap(channel.send(g.entered, ReceiptEntry(run, resume: take resume)))
     let _ = channel.receive(wait)
@@ -1069,7 +1105,7 @@ fn tight_mint_live_arm(
 }
 
 fn tight_mint_live_place(
-    mut reg: runner.Registry[TightMintGrant, LiveOpTables],
+    mut reg: runner.Registry[LiveOpGrant, LiveOpTables],
 ) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(
         mut reg,
@@ -1080,17 +1116,6 @@ fn tight_mint_live_place(
     runner.transact_recovered(mut reg, tight_mint_live_arm, 131072u64, runner.DEFAULT_STEPS)?
     runner.query(mut reg, live_op_read_state, runner.slots(), 131072u64, runner.DEFAULT_STEPS)?
     runner.granted_attempt(mut reg, tight_mint_live_body, 1048576u64, runner.DEFAULT_STEPS)
-}
-
-type TightMintConfig = runner.PlaceConfig[TightMintGrant, LiveOpTables, Sender[ReceiptEntry], ()]
-
-fn tight_mint_run(
-    take settings: TightMintConfig,
-    take stop: Receiver[()],
-    take status: Latest[runner.Status],
-    take watch: Sender[Receiver[runner.Phase]],
-) -> Result[runner.Ended, runner.StartError] waits {
-    runner.operate(take settings, take stop, status, Some(take watch))
 }
 
 @test
@@ -1108,94 +1133,21 @@ fn operate_mint_bound_refuses_second_concurrent_attempt_terminally(
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
     let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
     let (place_clock, _frozen_hand) = provide.clock(0u64, 1000u64)
-    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
-    session.n_pool = 4194304u64
-    let small = store.small_place_limits()
-    let mut sizes = store.default_settings()
-    sizes.limits = Some(small)
-    sizes.checkpoint_bytes = Some(65536u64)
-    sizes.group_bytes = Some(65536u64)
-    sizes.pack_bytes = Some(65536u64)
-    sizes.resident_limit = Some(1048576u64)
-    sizes.journal_limit = Some(65536u64 + small.frame)
-    let cfg: TightMintConfig = runner.PlaceConfig(
-        backing: runner.disk_backing(dir),
-        sizes: take sizes,
-        selection: Current(0u64),
-        place: code.describe(tight_mint_live_place),
-        n_place: 1048576u64,
-        schema: code.describe(live_op_schema),
-        session,
-        max_sessions: 1u64,
-        proxies: list.new(),
-        publisher_bytes: Some(1048576u64),
-        listen: Network(std.net.localhost(0u16)),
-        net,
-        tasks,
-        clock: place_clock,
+    let cfg = live_op_make_config(
+        dir,
+        place_clock,
         random,
-        telemetry: trace_sink,
-        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
-        wire: Some(runner.wire_plain(plain_probe_caller, 4096u64, 65536u64)),
-        grants: Some(runner.Grants(
-            attempt: Some(runner.Mint(
-                seed: channel.sender(to),
-                mint: tight_mint_live,
-                mint_bytes: 98304u64,
-                mint_steps: runner.DEFAULT_STEPS,
-            )),
-            call: None,
-            claim: None,
-            bind: None,
-        )),
-        triggers: Some(runner.TriggerConfig(
-            entries: tight_mint_live_entries(),
-            author: store.Caller(issuer: 0u8, subject: list.new()),
-        )),
-        idle: None,
-        http: None,
-        members: None,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Current(0u64),
+        MintLimit,
     )
     let min_root = result.unwrap(runner.operate_task_bytes(cfg))
     let root_bytes = min_root + 8388608u64
-    let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let (
-        watch,
-        phases,
-    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
-    let status = result.unwrap(runner.status_root())
-    let running = task.spawn(
-        tasks,
-        bytes root_bytes,
-        take cfg,
-        take halt,
-        latest.handle(status),
-        take watch,
-        tight_mint_run,
-    )
-    let events = result.unwrap(channel.receive(phases))
-    loop {
-        match channel.receive(events) {
-            Ok(Ready) => break,
-            Ok(Starting(_)) => (),
-            _ => fail("A12 place did not become ready"),
-        }
-    }
-    let mut c = result
-        .unwrap(client.client_at(
-        tasks,
-        client.worker_cost(SocketWithProvider),
-        net,
-        real_clock,
-        random,
-        result.unwrap(client.entry_keys(tight_mint_live_place)),
-        std.wsock.defaults(std.http_origin.native_origin()),
-        managed_address(latest.read(status)),
-        b"127.0.0.1",
-        runner.credential.fixed(fixture.token(b"\x01")),
-        None,
-        5000u64,
-    ))
+    let (place, opened) = live_op_open(take cfg, root_bytes, real_clock, random, tasks, net)
+    let mut c = take opened
     let arm = client.transact_entry(tight_mint_live_arm)
     let _ = result.unwrap(client.call(mut c, arm, 1u64, 5000u32))
     let b1 = live_op_receive(entered, real_clock)
@@ -1218,7 +1170,7 @@ fn operate_mint_bound_refuses_second_concurrent_attempt_terminally(
     let (out3, _) = live_op_wait_settled(mut c, tasks, 3u64)
     assert(option.is_some(out3))
     client.close(take c)
-    live_op_stop_any(ReceiptPlace(running: take running, stop: take stop))
+    live_op_stop_any(take place)
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
@@ -1227,22 +1179,18 @@ const APP_CALLS_PER_ANSWER_CAP: u64 = 2u64
 
 const APP_CALLS_LIMIT_ERROR: u32 = 429u32
 
-type AppPolicyTables: shareable + send {
-    answer_calls: store.Table[u64, u64],
-}
-
-fn app_policy_schema(mut d: store.Declare) -> Result[AppPolicyTables, store.Error] {
+fn app_policy_schema(mut d: store.Declare) -> Result[store.Table[u64, u64], store.Error] {
     let calls: store.TableDecl[u64, u64] = store.declare_table(mut d, "app_answer_calls")?
-    Ok(AppPolicyTables(answer_calls: store.finish(mut d, take calls)?))
+    store.finish(mut d, take calls)
 }
 
 fn app_policy_call_for_answer(
     mut tx: store.Tx,
-    h: AppPolicyTables,
+    answer_calls: store.Table[u64, u64],
     _caller: runner.Caller,
     take answer_id: u64,
 ) -> Result[u64, u32] {
-    let used = match store.fetch(tx, h.answer_calls, answer_id) ?=> |_| 1u32 {
+    let used = match store.fetch(tx, answer_calls, answer_id) ?=> |_| 1u32 {
         Some(n) => n,
         None => 0u64,
     }
@@ -1250,17 +1198,17 @@ fn app_policy_call_for_answer(
         return Error(APP_CALLS_LIMIT_ERROR)
     }
     let next = used + 1u64
-    store.put(mut tx, h.answer_calls, answer_id, next) ?=> |_| 2u32
+    store.put(mut tx, answer_calls, answer_id, next) ?=> |_| 2u32
     Ok(next)
 }
 
 fn app_policy_place(
-    mut reg: runner.Registry[(), AppPolicyTables],
+    mut reg: runner.Registry[(), store.Table[u64, u64]],
 ) -> Result[(), runner.RegisterError] {
     runner.transact_recovered(mut reg, app_policy_call_for_answer, 131072u64, runner.DEFAULT_STEPS)
 }
 
-type AppPolicyConfig = runner.PlaceConfig[(), AppPolicyTables, (), ()]
+type AppPolicyConfig = runner.PlaceConfig[(), store.Table[u64, u64], (), ()]
 
 fn app_policy_run(
     take settings: AppPolicyConfig,
@@ -1388,17 +1336,12 @@ fn operate_app_policy_control_under_ample_memory(
     Ok(())
 }
 
-type A20Grant: send {
-    entered: Sender[ReceiptEntry],
-    tables: LiveOpTables,
-}
-
 fn a20_mint(
     entered: Sender[ReceiptEntry],
     h: LiveOpTables,
     _ctx: runner.TriggerContext,
-) -> Result[A20Grant, Capacity] {
-    Ok(A20Grant(entered: channel.sender(entered), tables: clone(h)))
+) -> Result[LiveOpGrant, Capacity] {
+    Ok(LiveOpGrant(entered: channel.sender(entered), support: ObservedTriggers(clone(h.triggers))))
 }
 
 fn a20_entries() -> triggers.Entries {
@@ -1422,15 +1365,16 @@ fn a20_entries() -> triggers.Entries {
 }
 
 fn a20_child_body(
-    g: A20Grant,
+    g: LiveOpGrant,
     ctx: runner.TriggerContext,
     _who: runner.Caller,
     take parent_id: triggers.Id,
 ) -> Result[u64, Capacity] waits {
+    let ObservedTriggers(tables) = g.support else {
+        fail("parent and child attempts require trigger tables")
+    }
     let (reader, snap) = result.unwrap(runner.trigger_snapshot(ctx))
-    let Some(
-        Returned(_),
-    ) = result.unwrap(triggers.outcome(reader, snap, g.tables.triggers, parent_id)) else {
+    let Some(Returned(_)) = result.unwrap(triggers.outcome(reader, snap, tables, parent_id)) else {
         fail("A20 child did not observe parent Returned outcome")
     }
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -1440,7 +1384,7 @@ fn a20_child_body(
 }
 
 fn a20_payload_child_body(
-    g: A20Grant,
+    g: LiveOpGrant,
     _ctx: runner.TriggerContext,
     _who: runner.Caller,
     take input: (u64, Bytes),
@@ -1497,7 +1441,7 @@ fn a20_parent_arm_impos(
 }
 
 fn a20_parent_body(
-    g: A20Grant,
+    g: LiveOpGrant,
     ctx: runner.TriggerContext,
     _who: runner.Caller,
     take mode: u64,
@@ -1526,10 +1470,13 @@ fn a20_parent_body(
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
     result.unwrap(channel.send(g.entered, ReceiptEntry(run: 902u64, resume: take resume)))
     let _ = channel.receive(wait)
+    let ObservedTriggers(tables) = g.support else {
+        fail("parent and child attempts require trigger tables")
+    }
     let (reader, snap) = result.unwrap(runner.trigger_snapshot(ctx))
     let Some(
         OutOfBytes(req, avail),
-    ) = result.unwrap(triggers.outcome(reader, snap, g.tables.triggers, child_id)) else {
+    ) = result.unwrap(triggers.outcome(reader, snap, tables, child_id)) else {
         fail("A20 active parent did not observe impossible child OutOfBytes")
     }
     assert(req > avail && avail > LIVE_OP_8M_ALLOWANCE)
@@ -1556,7 +1503,9 @@ fn a20_arm_parent(
     Ok(mode)
 }
 
-fn a20_place(mut reg: runner.Registry[A20Grant, LiveOpTables]) -> Result[(), runner.RegisterError] {
+fn a20_place(
+    mut reg: runner.Registry[LiveOpGrant, LiveOpTables],
+) -> Result[(), runner.RegisterError] {
     runner.use_trigger_tables(
         mut reg,
         fn(h: LiveOpTables) -> triggers.Tables {
@@ -1591,17 +1540,6 @@ fn a20_place(mut reg: runner.Registry[A20Grant, LiveOpTables]) -> Result[(), run
     )
 }
 
-type A20Config = runner.PlaceConfig[A20Grant, LiveOpTables, Sender[ReceiptEntry], ()]
-
-fn a20_run(
-    take settings: A20Config,
-    take stop: Receiver[()],
-    take status: Latest[runner.Status],
-    take watch: Sender[Receiver[runner.Phase]],
-) -> Result[runner.Ended, runner.StartError] waits {
-    runner.operate(take settings, take stop, status, Some(take watch))
-}
-
 @test
 fn operate_planned_a20_parent_child_handoff_and_impossible_child(
     parent: Dir,
@@ -1621,93 +1559,20 @@ fn operate_planned_a20_parent_child_handoff_and_impossible_child(
     let dir = result.unwrap(host.mkdtemp(parent, mut name))
     let (to, entered): (Sender[ReceiptEntry], Receiver[ReceiptEntry]) = channel.new(8u64)
     let (place_clock, _frozen_hand) = provide.clock(0u64, 1000u64)
-    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
-    session.n_pool = 4194304u64
-    let small = store.small_place_limits()
-    let mut sizes = store.default_settings()
-    sizes.limits = Some(small)
-    sizes.checkpoint_bytes = Some(65536u64)
-    sizes.group_bytes = Some(65536u64)
-    sizes.pack_bytes = Some(65536u64)
-    sizes.resident_limit = Some(1048576u64)
-    sizes.journal_limit = Some(65536u64 + small.frame)
-    let cfg: A20Config = runner.PlaceConfig(
-        backing: runner.disk_backing(dir),
-        sizes: take sizes,
-        selection: Current(0u64),
-        place: code.describe(a20_place),
-        n_place: 1048576u64,
-        schema: code.describe(live_op_schema),
-        session,
-        max_sessions: 1u64,
-        proxies: list.new(),
-        publisher_bytes: Some(1048576u64),
-        listen: Network(std.net.localhost(0u16)),
-        net,
-        tasks,
-        clock: place_clock,
+    let cfg = live_op_make_config(
+        dir,
+        place_clock,
         random,
-        telemetry: trace_sink,
-        stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64),
-        wire: Some(runner.wire_plain(plain_probe_caller, 4096u64, 65536u64)),
-        grants: Some(runner.Grants(
-            attempt: Some(runner.Mint(
-                seed: channel.sender(to),
-                mint: a20_mint,
-                mint_bytes: 65536u64,
-                mint_steps: runner.DEFAULT_STEPS,
-            )),
-            call: None,
-            claim: None,
-            bind: None,
-        )),
-        triggers: Some(runner.TriggerConfig(
-            entries: a20_entries(),
-            author: store.Caller(issuer: 0u8, subject: list.new()),
-        )),
-        idle: None,
-        http: None,
-        members: None,
+        tasks,
+        net,
+        trace_sink,
+        to,
+        Current(0u64),
+        ParentHandoff,
     )
     let min_root = result.unwrap(runner.operate_task_bytes(cfg))
-    let (stop, halt): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let (
-        watch,
-        phases,
-    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
-    let status = result.unwrap(runner.status_root())
-    let running = task.spawn(
-        tasks,
-        bytes min_root,
-        take cfg,
-        take halt,
-        latest.handle(status),
-        take watch,
-        a20_run,
-    )
-    let events = result.unwrap(channel.receive(phases))
-    loop {
-        match channel.receive(events) {
-            Ok(Ready) => break,
-            Ok(Starting(_)) => (),
-            _ => fail("A20 place did not become ready"),
-        }
-    }
-    let mut c = result
-        .unwrap(client.client_at(
-        tasks,
-        client.worker_cost(SocketWithProvider),
-        net,
-        real_clock,
-        random,
-        result.unwrap(client.entry_keys(a20_place)),
-        std.wsock.defaults(std.http_origin.native_origin()),
-        managed_address(latest.read(status)),
-        b"127.0.0.1",
-        runner.credential.fixed(fixture.token(b"\x01")),
-        None,
-        5000u64,
-    ))
+    let (place, opened) = live_op_open(take cfg, min_root, real_clock, random, tasks, net)
+    let mut c = take opened
     let arm = client.transact_entry(a20_arm_parent)
 
     // (a)+(b1): parent settles via trigger_call_finish arming child, child waits until parent joins.
@@ -1740,7 +1605,7 @@ fn operate_planned_a20_parent_child_handoff_and_impossible_child(
     assert(option.is_some(out_p2))
 
     client.close(take c)
-    live_op_stop_any(ReceiptPlace(running: take running, stop: take stop))
+    live_op_stop_any(take place)
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
