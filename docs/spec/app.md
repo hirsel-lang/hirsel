@@ -404,11 +404,12 @@ The plan asks the saved host context, or `--context NAME`, and changes nothing. 
 | `root`, `declarations`, `release` | The App's identity, and the signed name and version, or null. |
 | `members` | Each member's group on the host, `app-INSTALL_ID-MEMBER`. |
 | `permissions` | Every reviewed offer: member, key, kind, interface, identity and review text. |
+| `publications` | Each App publication's host member, Places class, source member, tree digest, asset generation and reviewed offers. |
 | `previous` | The revision the plan replaces, or null for a first install. |
 | `changes` | The old and new roots and releases, and the members and permission offers added, removed or changed. A changed offer gives both versions. |
 | `inputs` | The archive with its digest, settings, recipes and stores, or the retained revision for a rollback. Both record the context. |
 
-`result.revision` is the whole installation as the host would save it. The settings are those of an ordinary deployment. Every member has one tenant: `deploy.tenant`, or `default` without it. Bind a locally built recipe with `--recipe MEMBER=HASH` and `--code-store DIR`. An archive that publishes a site can't be installed yet.
+`result.revision` is the whole installation as the host would save it. The settings are those of an ordinary deployment. Every member has one tenant: `deploy.tenant`, or `default` without it. Bind a locally built recipe with `--recipe MEMBER=HASH` and `--code-store DIR`. An archive may publish a site through its reviewed `app.publication` rows. Bind every operator site slot with `--set deploy.origin.NAME=HOST` or `--set 'deploy.suffix.NAME=*.HOST'` during the install plan. The archive never claims that name by itself. A site publication moves with the installation revision, and removing one stops serving it. The plan reports its tree and asset generation and any public reach change for review.
 
 Plan another archive under the same tenant and name to update the installation. Keep the revision from the first plan if you might need it again.
 
