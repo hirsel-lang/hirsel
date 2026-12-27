@@ -106,8 +106,49 @@ fn wait_code(pid: u64) -> u64 noalloc {
     }
 }
 
+// Take a tag byte from `fd` and put the descriptors it carries at `ends`. A closed peer
+// answers zero.
+@private_kernel
+fn take_call(fd: u64, ends: u64) -> u64 noalloc {
+    let tag = rt.stack_alloc(8, 8)
+    let part = rt.stack_alloc(16, 8)
+    let rights = rt.stack_alloc(24, 8)
+    let msg = rt.stack_alloc(56, 8)
+    rt.zero(rights, 24)
+    rt.zero(msg, 56)
+    rt.store64(tag, 0)
+    rt.store64(part, tag)
+    rt.store64(part + 8, 1)
+    rt.store64(msg + 16, part)
+    rt.store64(msg + 24, 1)
+    rt.store64(msg + 32, rights)
+    rt.store64(msg + 40, 24)
+    let mut rc = -1i64
+    while rc == -1i64 {
+        rc = c.recvmsg(rt.i32(fd), msg, 0i32)
+        check(rc != -1i64 || rt.errno() == 4)
+    }
+    if rc == 1i64 {
+        let head = rights_at()
+        let n = rt.load32(rights)
+        check(n == head + 4 || n == head + 8)
+        let mut i = 0
+        while 4 * i < n - head {
+            let end = rt.load32(rights + head + 4 * i)
+            // The program opens both ends nonblocking.
+            check(close_on_exec(end) && c.fcntl(rt.i32(end), 4i32, 0i32) == 0i32)
+            rt.store64(ends + 8 * i, end)
+            i = i + 1
+        }
+    }
+    rt.load8(tag)
+}
+
 // A peer named @ gives the child a socket on fd 32. The checked driver
 // must inspect the selected inode while the child is blocked on that socket.
+// Operation 5 takes a compiler call: its stream goes to end `n` and its producer's to the
+// next. Operation 6 makes the others act on end `n`, and end 0 is the socket itself.
+// Operation 7 closes the current end.
 @private_kernel
 fn fixture(driver: u64, argv: u64, files: u64) -> u64 noalloc {
     let pair = rt.stack_alloc(8, 8)
@@ -119,21 +160,26 @@ fn fixture(driver: u64, argv: u64, files: u64) -> u64 noalloc {
     let stat = rt.stack_alloc(144, 8)
     check(transfer(driver, header, 8, false))
     let size = rt.load64(header)
-    check(size > 0 && size <= 4096 && transfer(driver, data, size, false))
+    check(size <= 4096 && transfer(driver, data, size, false))
     check(transfer(fd, data, size, true))
+    let ends = rt.stack_alloc(64, 8)
+    rt.zero(ends, 64)
+    rt.store64(ends, fd)
+    let mut current = 0
     let child = spawn(argv, files, other)
     check(c.close(other) == 0)
     let mut active = true
     while active && transfer(driver, header, 16, false) {
         let op = rt.load64(header)
         let n = rt.load64(header + 8)
+        let end = rt.load64(ends + 8 * current)
         check(n < 4096)
         if op == 0 {
             active = false
         } else if op == 1 {
-            check(transfer(driver, data, n, false) && transfer(fd, data, n, true))
+            check(transfer(driver, data, n, false) && transfer(end, data, n, true))
         } else if op == 2 {
-            let got = transfer(fd, data, n, false)
+            let got = transfer(end, data, n, false)
             rt.store8(
                 header,
                 if got {
@@ -147,14 +193,29 @@ fn fixture(driver: u64, argv: u64, files: u64) -> u64 noalloc {
                 check(transfer(driver, data, n, true))
             }
         } else if op == 3 {
-            check(c.shutdown(fd, 1) == 0)
+            check(c.shutdown(end, 1) == 0)
+        } else if op == 5 {
+            check(n > 0 && n < 7)
+            rt.store8(header, take_call(fd, ends + 8 * n))
+            check(transfer(driver, header, 1, true))
+        } else if op == 6 {
+            check(n < 8)
+            current = n
+        } else if op == 7 {
+            check(end != 0 && c.close(end) == 0)
+            rt.store64(ends + 8 * current, 0)
         } else {
             check(op == 4 && n > 0 && transfer(driver, data, n, false))
             rt.store8(data + n, 0)
             check(c.lstat(data, stat) == 0 && transfer(driver, stat, 16, true))
         }
     }
-    check(c.close(fd) == 0)
+    let mut i = 0
+    while i < 8 {
+        let end = rt.load64(ends + 8 * i)
+        check(end == 0 || c.close(end) == 0)
+        i = i + 1
+    }
     wait_code(child)
 }
 
