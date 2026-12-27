@@ -613,6 +613,56 @@ fn app_published_target(
     Ok(Some((take name, take selected, clone(projection.digest))))
 }
 
+fn app_serving_revision(
+    h: Host,
+    rd: store.Reader,
+    snap: store.Snapshot,
+    head: Bytes,
+    member: String,
+    selected: operator.DeploymentSelection,
+) -> Result[Option[(Bytes, operator.InstallPlan)], DeploymentError] waits {
+    let mut next: Option[Bytes] = Some(clone(head))
+    while let Some(take digest) = replace(mut next, None) {
+        let Some(
+            revision,
+        ) = st(store.get(rd, snap, h.t.deployment_revisions, digest))
+            ?=> |e| DeploymentStore(take e) else {
+            return Error(DeploymentStore(Missing("deployment revision")))
+        }
+        if let Some(state) = view revision.installation {
+            let plan = view state.plan
+            if list.contains(plan.members, member) {
+                for id in revision.requests {
+                    let Some(
+                        row,
+                    ) = st(store.get(rd, snap, h.t.deployment_members, id))
+                        ?=> |e| DeploymentStore(take e) else {
+                        return Error(DeploymentStore(Missing("deployment revision member")))
+                    }
+                    let matches = match view row.candidate.selection {
+                        Some(candidate) => deployment_same_release(candidate, selected),
+                        None => false,
+                    }
+                    let pending = match (
+                        view row.candidate.selection,
+                        view row.predecessor.selection,
+                    ) {
+                        (Some(candidate), Some(predecessor)) => {
+                            deployment_same_release(candidate, predecessor)
+                        },
+                        (Some(_), None) | (None, _) => false,
+                    }
+                    if row.name == member && matches && !pending {
+                        return Ok(Some((take digest, clone(plan))))
+                    }
+                }
+            }
+        }
+        next = clone(revision.previous)
+    }
+    Ok(None)
+}
+
 fn app_target(
     h: Host,
     tenant: String,
@@ -650,15 +700,35 @@ fn app_target(
     }
     if plan.tenant != tenant
         || plan.alias != alias
-        || option.is_some(install_child_open_in(h, rd, snap, head, true)?) {
+        || (
+            option.is_some(install_child_open_in(h, rd, snap, head, true)?)
+                && !list.contains(plan.members, member)
+        ) {
         return Ok(None)
     }
     let mut name = "\(revision.name)-\(member)"
     let mut published: Option[(operator.DeploymentSelection, Bytes)] = None
+    let mut serving: Option[(Bytes, operator.InstallPlan)] = None
     if list.contains(plan.members, member) {
-        if !app_active_in(h, rd, snap, revision, name)? {
+        let Some(group) = group_row(h, name) ?=> |e| DeploymentStore(take e) else {
             return Ok(None)
         }
+        let desired = deployment_selection(h, name, group)?
+        let selected = if let Some(RetainedRelease(assembly, activation, ..)) = view group.retained {
+            if !install_settled(h, revision)? {
+                operator.DeploymentSelection(
+                    incarnation: group.incarnation,
+                    activation: option.unwrap_or(activation, desired.activation),
+                    assembly: clone(assembly),
+                    generation: None,
+                )
+            } else {
+                desired
+            }
+        } else {
+            desired
+        }
+        serving = app_serving_revision(h, rd, snap, head, member, selected)?
     } else {
         let Some(
             (child, selected, digest),
@@ -679,6 +749,31 @@ fn app_target(
     }
     if verified.member.member != member {
         return Ok(None)
+    }
+    if let Some((take serving_head, serving_plan)) = take serving {
+        if plan_bytes(verified.offers) != plan_bytes(member_offers(serving_plan, member)) {
+            return Ok(None)
+        }
+        let generation = run_gen(h, name) ?=> |_| DeploymentUnknown
+        let scope = operator.AppScope(
+            tenant: clone(tenant),
+            alias: clone(alias),
+            install_id: clone(serving_plan.install_id),
+            revision: take serving_head,
+            root: clone(serving_plan.root),
+            release: clone(serving_plan.release),
+            member: clone(member),
+            birth: g.incarnation,
+            activation: g.activation,
+            generation,
+            digest: clone(verified.digest),
+        )
+        let page = operator.AppPermissions(
+            version: 1u32,
+            scope: take scope,
+            projection: clone(verified),
+        )
+        return Ok(Some((take page, take name)))
     }
     if let Some((selected, digest)) = view published {
         if verified.digest != digest
