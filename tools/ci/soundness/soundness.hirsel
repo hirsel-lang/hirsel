@@ -62,7 +62,10 @@ type State {
     last_checked_sha: String,
     failing_tests: List[String],
     last_checked_at: i64,
+    infra_fault: String,
 }
+
+const INFRA_PREFIX: String = "GUARD3_INFRA:"
 
 fn load(root: Dir) -> Result[State, String] waits {
     let mut raw = string.new()
@@ -70,7 +73,7 @@ fn load(root: Dir) -> Result[State, String] waits {
         Ok(()) => decode(raw),
         Error(
             Io(NotFound),
-        ) => Ok(State(last_checked_sha: "", failing_tests: [], last_checked_at: 0)),
+        ) => Ok(State(last_checked_sha: "", failing_tests: [], last_checked_at: 0, infra_fault: "")),
         Error(
             std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
                 | std.file.NotUtf8,
@@ -196,6 +199,9 @@ fn is_infra_text(raw: String) -> bool {
         "remote pool unavailable",
         "remote transport failed",
         "remote snapshot exceeds",
+        "remote request is too large",
+        "request is too large",
+        "payload too large",
         "remote test pool",
         "no trusted remote client",
         "no pool settings found",
@@ -218,6 +224,12 @@ fn is_infra_text(raw: String) -> bool {
         "http 502",
         "http 503",
         "http 504",
+        "status 413",
+        "status 429",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
         "connection refused",
         "connection reset",
         "connection closed",
@@ -251,9 +263,37 @@ fn is_infra_text(raw: String) -> bool {
 }
 
 fn is_infra_error(msg: String) -> bool {
-    string.starts_with(msg, "remote pool unavailable")
+    string.starts_with(msg, INFRA_PREFIX)
+        || string.starts_with(msg, "remote pool unavailable")
         || string.contains(msg, "launch or timeout failure")
+        || string.contains(msg, "truncated output")
+        || string.contains(msg, "terminated by signal")
+        || string.contains(msg, "missing test rows")
+        || string.contains(msg, "invalid test JSON")
+        || string.contains(msg, "missing results")
+        || string.contains(msg, "unexpected, repeated or unexecuted")
         || is_infra_text(msg)
+}
+
+fn infra_fault(pkg: String, selected: u64, executed: u64, detail: String) -> String {
+    "\(INFRA_PREFIX)\(pkg) executed \(executed)/\(selected): \(excerpt(detail))"
+}
+
+fn guard_targets() -> List[String] {
+    [VERIFY]
+}
+
+fn held_state(take sha: String, take failing: List[String], now: i64, fault: String) -> State {
+    State(
+        last_checked_sha: sha,
+        failing_tests: failing,
+        last_checked_at: now,
+        infra_fault: clone(fault),
+    )
+}
+
+fn should_page_fault(old_fault: String, fault: String) -> bool {
+    old_fault != fault
 }
 
 fn is_infra_marker(id: String) -> bool {
@@ -323,19 +363,19 @@ fn parse(
     err: String,
 ) -> Result[Report, String] {
     if code == 75 || (code != 0 && is_infra_text(err)) {
-        return Error("remote pool unavailable \(excerpt(err)) \(excerpt(raw))")
+        return Error(infra_fault(pkg, list.len(expected), 0, "\(excerpt(err)) \(excerpt(raw))"))
     }
     let mut errors: List[(String, String)] = []
     let mut seen: List[String] = []
     region r {
         let Ok(doc) = std.json.parse(r, raw) else {
             if code != 0 && is_infra_text(raw) {
-                return Error("remote pool unavailable \(excerpt(raw))")
+                return Error(infra_fault(pkg, list.len(expected), 0, excerpt(raw)))
             }
             if code != 0 && string.trim(err) != "" {
                 return Ok(Report(ran: 0, errors: [(marker(pkg, err), excerpt(err))]))
             }
-            return Error("\(pkg) invalid test JSON")
+            return Error(infra_fault(pkg, list.len(expected), 0, "invalid test JSON"))
         }
         let mut transport_diag = false
         if let Ok(Arr(diags)) = std.json.array_field(doc, "diagnostics") {
@@ -351,22 +391,22 @@ fn parse(
             let blocked = std.json.text_field(error, "exit_class") == Ok("blocked")
                 || std.json.text_field(error, "code") == Ok("unavailable")
             if transport_diag || blocked || is_infra_text(message) {
-                return Error("remote pool unavailable \(excerpt(message))")
+                return Error(infra_fault(pkg, list.len(expected), 0, excerpt(message)))
             }
             if code == 0 {
-                return Error("missing results for \(pkg)")
+                return Error(infra_fault(pkg, list.len(expected), 0, "missing results for \(pkg)"))
             }
             return Ok(Report(ran: 0, errors: [(marker(pkg, message), excerpt(message))]))
         }
         let Ok(Arr(rows)) = std.json.array_field(payload, "tests") else {
-            return Error("missing test rows")
+            return Error(infra_fault(pkg, list.len(expected), 0, "missing test rows"))
         }
         for row in rows {
             let id = std.json.text_field(row, "definition") ?=> |_| "missing definition"
             if !list.contains(expected, id)
                 || list.contains(seen, id)
                 || std.json.text_field(row, "source") != Ok("executed") {
-                return Error("unexpected, repeated or unexecuted \(id)")
+                return Error(infra_fault(pkg, list.len(expected), list.len(seen), "unexpected, repeated or unexecuted \(id)"))
             }
             list.push(mut seen, clone(id))
             if !(std.json.bool_field(row, "passed") ?=> |_| "missing verdict") {
@@ -381,13 +421,33 @@ fn parse(
                 list.push(mut errors, (clone(id), reason))
             }
         }
+        if list.len(seen) < list.len(expected) {
+            // A zero-row nonzero result with a real diagnostic is a genuine
+            // compile failure. Any partial execution is an infrastructure
+            // refusal because the remaining laws have no verdict.
+            if list.is_empty(seen) && code != 0 && !transport_diag {
+                let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
+                let msg = std.json.text_field(e, "message") ?=> |_| "missing diagnostic"
+                if !is_infra_text(msg) {
+                    return Ok(Report(ran: 0, errors: [(marker(pkg, msg), excerpt(msg))]))
+                }
+            }
+            let detail = if let Ok(e) = std.json.object_field(doc, "error") {
+                result.unwrap_or(std.json.text_field(e, "message"), "incomplete execution")
+            } else if string.trim(err) != "" {
+                clone(err)
+            } else {
+                "incomplete execution"
+            }
+            return Error(infra_fault(pkg, list.len(expected), list.len(seen), detail))
+        }
         if code != 0 && list.is_empty(errors) {
             let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
             let msg = std.json.text_field(e, "message") ?=> |_| "missing diagnostic"
             let blocked = std.json.text_field(e, "exit_class") == Ok("blocked")
                 || std.json.text_field(e, "code") == Ok("unavailable")
             if transport_diag || blocked || is_infra_text(msg) {
-                return Error("remote pool unavailable \(excerpt(msg))")
+                return Error(infra_fault(pkg, list.len(expected), list.len(seen), excerpt(msg)))
             }
             list.push(mut errors, (marker(pkg, msg), excerpt(msg)))
         } else if list.is_empty(seen) || list.len(seen) != list.len(expected) {
@@ -698,7 +758,15 @@ fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] wait
     let batches = chunk_ids(ids, MAX_REMOTE_BATCH)
     let mut total = Report(ran: 0, errors: [])
     for batch in batches {
-        let part = tests_batch(h, pkg, batch)?
+        let part = match tests_batch(h, pkg, batch) {
+            Ok(report) => report,
+            Error(e) => {
+                if is_infra_error(e) {
+                    return Error(infra_fault(pkg, list.len(ids), total.ran, e))
+                }
+                return Error(e)
+            },
+        }
         if merge_report(mut total, part) {
             break
         }
@@ -935,12 +1003,64 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
         last_checked_sha: clone(head),
         last_checked_at: now,
         failing_tests: clone(old.failing_tests),
+        infra_fault: "",
     )
     if !force && ancestor && list.is_empty(history(h, base, head, false)?) {
         log(h, "no-op \(head) no relevant changes")
     } else {
-        let std_ran = std_ready(h, head)?
-        let report = all(h, std_ran)?
+        let std_ran = match std_ready(h, head) {
+            Ok(ran) => ran,
+            Error(fault) if is_infra_error(fault) => {
+                let held = held_state(
+                    clone(old.last_checked_sha),
+                    clone(old.failing_tests),
+                    now,
+                    fault,
+                )
+                if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
+                    let message =
+                        "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
+                    notify(h, guard_targets(), message)?
+                } else {
+                    log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
+                }
+                if h.dry {
+                    log(h, "dry-run state held at \(held.last_checked_sha)")
+                } else {
+                    std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
+                        ?=> |_| "cannot replace state.json"
+                }
+                return Ok(())
+            },
+            Error(e) => return Error(e),
+        }
+        let report = match all(h, std_ran) {
+            Ok(report) => report,
+            Error(fault) if is_infra_error(fault) => {
+                let held = held_state(
+                    clone(old.last_checked_sha),
+                    clone(old.failing_tests),
+                    now,
+                    fault,
+                )
+                if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
+                    let message =
+                        "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
+                    notify(h, guard_targets(), message)?
+                } else {
+                    log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
+                }
+                if h.dry {
+                    log(h, "dry-run state held at \(held.last_checked_sha)")
+                } else {
+                    std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
+                        ?=> |_| "cannot replace state.json"
+                }
+                return Ok(())
+            },
+            Error(e) => return Error(e),
+        }
+        state.infra_fault = ""
         state.failing_tests = next_failures(report, old.failing_tests, std_ran)
         let delta = difference(state.failing_tests, old.failing_tests)
         log(
@@ -949,7 +1069,7 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
         if base == "" {
             log(h, "cold baseline, no pages \(encode(state))")
         } else if !list.is_empty(delta) {
-            alert(
+            match alert(
                 h,
                 if ancestor {
                     clone(base)
@@ -959,7 +1079,32 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
                 head,
                 delta,
                 report,
-            )?
+            ) {
+                Ok(()) => (),
+                Error(fault) if is_infra_error(fault) => {
+                    let held = held_state(
+                        clone(old.last_checked_sha),
+                        clone(old.failing_tests),
+                        now,
+                        fault,
+                    )
+                    if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
+                        let message =
+                            "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
+                        notify(h, guard_targets(), message)?
+                    } else {
+                        log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
+                    }
+                    if h.dry {
+                        log(h, "dry-run state held at \(held.last_checked_sha)")
+                    } else {
+                        std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
+                            ?=> |_| "cannot replace state.json"
+                    }
+                    return Ok(())
+                },
+                Error(e) => return Error(e),
+            }
         }
     }
     if h.dry {
@@ -1022,6 +1167,9 @@ fn encode(state: State) -> String {
     }
     std.json.end_array(mut b)
     std.json.builder_field_i64(mut b, "last_checked_at", state.last_checked_at)
+    if state.infra_fault != "" {
+        std.json.builder_field_str(mut b, "infra_fault", state.infra_fault)
+    }
     std.json.end_object(mut b)
     std.json.finish_builder(take b)
 }
@@ -1049,6 +1197,12 @@ fn decode(raw: String) -> Result[State, String] {
                 return Error("invalid revision")
             }
         }
-        Ok(State(last_checked_sha: sha, last_checked_at: at, failing_tests: difference(ids, [])))
+        let fault = result.unwrap_or(std.json.text_field(doc, "infra_fault"), "")
+        Ok(State(
+            last_checked_sha: sha,
+            last_checked_at: at,
+            failing_tests: difference(ids, []),
+            infra_fault: fault,
+        ))
     }
 }
