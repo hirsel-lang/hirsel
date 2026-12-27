@@ -2785,10 +2785,103 @@ fn rewrite_outside_head_uses(mut w: ir.Body, q: Turning, map_to: List[u64], b_bl
     }
 }
 
-// An invariant conversion in the first arm of a loop is required only if
-// the loop enters that arm. Replay the pure entry test before checking it.
-// The skipped arm leaves immediately and can never reach a backedge.
-fn lead_narrow_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
+// A check that settles alike every turn: `input` is what it tests, `bound` what it tests against.
+type LeadCheck: plain {
+    at: u64,
+    input: u64,
+    bound: u64,
+}
+
+// The first instruction of `r` that can fail or leave a mark, if it is a check of loop `u`'s
+// unchanging words whose failure needs nothing the loop makes.
+fn lead_check(b: ir.Body, f: PrFlow, q: Turning, u: Turned, r: ir.Range) -> Option[LeadCheck] {
+    for at in int.widen(r.start) .. ir.end(r) {
+        let inst = b.insts[at]
+        if let ir.Read(..) = inst {
+            continue
+        }
+        if guard_pure_stay_inst(inst) {
+            continue
+        }
+        let mut input = PR_NONE
+        let mut bound = PR_NONE
+        if let ir.Binary(op: op, right: count, ..) = inst && (op == ir.Shl || op == ir.Shr) {
+            input = ir.value_name(count)
+            bound = input
+        } else if let ir.Call(call: id) = inst && machine.inline_narrow(b, at) {
+            let row = b.calls[int.widen(id.id)]
+            let mut same: List[u64] = ir.empty_list()
+            pr_grow(mut same, int.widen(b.values))
+            input = call_word(b, same, row, 0)
+            bound = call_word(b, same, row, 1)
+        } else {
+            return None
+        }
+        let to = ir.fail_of(b, inst)?
+        if u.within[input]
+            || u.within[bound] && licm_const_bits(b, u, bound) == None
+            || ir.cleaning(b.origins[at])
+            || !fails_outside(b, f, q, u, int.widen(to.id)) {
+            return None
+        }
+        return Some(LeadCheck(at: at, input: input, bound: bound))
+    }
+    None
+}
+
+// Whether all that runs from block `t` on lies outside loop `q` and uses no word it makes.
+fn fails_outside(b: ir.Body, f: PrFlow, q: Turning, u: Turned, t: u64) -> bool {
+    let mut seen: List[u64] = [t]
+    let mut uses: List[u64] = ir.empty_list()
+    let mut i = 0u64
+    while i < list.len(seen) {
+        let at = seen[i]
+        if q.inside[at] {
+            return false
+        }
+        block_uses(b, at, mut uses)
+        for v in uses {
+            if v < list.len(u.within) && u.within[v] {
+                return false
+            }
+        }
+        for next in view f.succs[at] {
+            if !listed_in(seen, next) {
+                ir.push(mut seen, next)
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// Every block of loop `q` but its head comes after the shift at `at`, so that count passes there
+// for the same width and any wider one.
+fn steady_shifts(b: ir.Body, q: Turning, at: u64, mut w: ir.Body) {
+    let ir.Binary(ty: first, right: count, ..) = b.insts[at] else {
+        return
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Binary(
+                op: op,
+                ty: ty,
+                right: x,
+                ..,
+            ) = b.insts[
+                i
+            ] && (op == ir.Shl || op == ir.Shr)
+                && x == count
+                && direct_bits(ty) >= direct_bits(first) {
+                w.insts[i] = unchecked(b.insts[i])
+            }
+        }
+    }
+}
+
+// A check of unchanging words that the first turn makes before anything else is made once,
+// before the loop. Where the loop may take no turn, its entry test is replayed first.
+fn lead_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
     if !natural_loop(f, q) || list.len(q.into) != 1 {
         return None
     }
@@ -2814,33 +2907,9 @@ fn lead_narrow_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
     if stay == q.head || list.len(f.preds[stay]) != 1 {
         return None
     }
-    let r = b.blocks[stay].insts
-    let mut at: u64 = int.widen(r.start)
-    while at < ir.end(r) && guard_pure_stay_inst(b.insts[at]) {
-        at += 1
-    }
-    if at == ir.end(r) || !machine.inline_narrow(b, at) {
-        return None
-    }
-    let ir.Call(call: id) = b.insts[at] else {
-        return None
-    }
-    let row = b.calls[int.widen(id.id)]
-    let Some(fail_to) = row.fail else {
-        return None
-    }
-    let cleanup = b.blocks[int.widen(fail_to.id)]
-    if cleanup.term != ir.Propagate || cleanup.insts.len != 0 || ir.cleaning(b.origins[at]) {
-        return None
-    }
-    let mut to: List[u64] = ir.empty_list()
-    pr_grow(mut to, int.widen(b.values))
-    let input = call_word(b, to, row, 0)
-    let bound = call_word(b, to, row, 1)
     let u = turn_defs(b, q, None)
-    if u.within[input] || (u.within[bound] && licm_const_bits(b, u, bound) == None) {
-        return None
-    }
+    let check = lead_check(b, f, q, u, b.blocks[stay].insts)?
+    let at = check.at
     let mut defs: List[u64] = ir.empty_list()
     let mut uses: List[u64] = ir.empty_list()
     for i in int.widen(head.insts.start) .. ir.end(head.insts) {
@@ -2856,12 +2925,18 @@ fn lead_narrow_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
         ir.operands(b, inst, mut uses, mut defs)
     }
     let mut w = ir.dup(b)
-    let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, list.len(b.insts), false)
-    gone[at] = true
-    let dst = ir.value_name(b.pool[int.widen(row.results.start)])
-    to[dst] = input
-    pr_apply(mut w, to, gone)
+    if let ir.Call(call: id) = b.insts[at] {
+        let mut to: List[u64] = ir.empty_list()
+        pr_grow(mut to, int.widen(b.values))
+        let mut gone: List[bool] = ir.empty_list()
+        ir.fill(mut gone, list.len(b.insts), false)
+        gone[at] = true
+        let results = b.calls[int.widen(id.id)].results
+        to[ir.value_name(b.pool[int.widen(results.start)])] = check.input
+        pr_apply(mut w, to, gone)
+    } else {
+        steady_shifts(b, q, at, mut w)
+    }
     let mut k = Copied(
         value: ir.empty_list(),
         address: ir.empty_list(),
@@ -2899,14 +2974,20 @@ fn lead_narrow_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
     let mid = list.len(w.insts)
     ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(start, mid), term: term))
     ir.push(mut w.raises, 0)
-    if u.within[bound] {
-        let bits = licm_const_bits(b, u, bound)?
+    if u.within[check.bound] {
+        let bits = licm_const_bits(b, u, check.bound)?
         let limit = fresh_value(mut w)
-        k.value[bound] = ir.value_name(limit)
+        k.value[check.bound] = ir.value_name(limit)
         ir.push(mut w.insts, ir.Const(result: limit, bits: bits))
-        ir.push(mut w.origins, b.origins[u.def[bound]])
+        ir.push(mut w.origins, b.origins[u.def[check.bound]])
     }
-    let guard = copied_inst(b, mut k, b.insts[at], None, mut w)
+    // The count stands in for the shifted word, which the first turn may yet have to make.
+    let guard = if let ir.Binary(op: op, ty: ty, right: x, fail: fail, ..) = b.insts[at] {
+        let unread = fresh_value(mut w)
+        ir.Binary(op: op, ty: ty, result: unread, left: x, right: x, fail: fail)
+    } else {
+        copied_inst(b, mut k, b.insts[at], None, mut w)
+    }
     ir.push(mut w.insts, guard)
     ir.push(mut w.origins, b.origins[at])
     let pass = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
@@ -3374,7 +3455,7 @@ fn hoist_loop_guards_step(b: ir.Body, mut known: Known) -> Option[ir.Body] {
 fn first_loop_guard(b: ir.Body, f: PrFlow, loops: List[Turning]) -> Option[ir.Body] {
     let idom = view f.idom
     for q in view loops {
-        if let Some(take w) = lead_narrow_guard(b, f, q) {
+        if let Some(take w) = lead_guard(b, f, q) {
             return Some(take w)
         }
         if let Some(take w) = hoist_one_loop_guard(b, f, idom, q) {

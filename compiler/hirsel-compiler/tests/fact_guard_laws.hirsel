@@ -551,6 +551,121 @@ fn a_cursor_put_back_in_range_each_turn_needs_every_way_in_to_be() {
     )
 }
 
+// Whether some loop of `b` turns without testing a shift count.
+fn shifts_unchecked(b: ir.Body) -> bool {
+    let mut color: List[u8] = []
+    for block in b.blocks {
+        let mut tests = 0u8
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if let ir.Binary(op: ir.Shl, fail: Some(_), ..)
+                | ir.Binary(op: ir.Shr, fail: Some(_), ..) = b.insts[i] {
+                tests = 2
+            }
+        }
+        list.push(mut color, tests)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if color[t] == 0 && has_cycle_from(b, t, mut color) {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn a_loops_steady_shift_count_is_tested_once_and_only_if_it_turns() {
+    let src =
+        #|fn mix(mut xs: List[u64], n: u64, width: u32) -> u64 {
+        #|    let (mut a, mut b) = (240u32, 4080u32)
+        #|    for _ in 0u64 .. n {
+        #|        a = int.wrapping_add(a ^ (b >> width), 5)
+        #|        b = int.wrapping_add(b ^ (a >> width), 9)
+        #|    }
+        #|    xs[0] = 1
+        #|    int.widen(a) * 65536 + int.widen(b)
+        #|}
+        #|
+    let cases: List[
+        (List[List[u64]], List[u64], (Option[List[u64]], u64)),
+    ] = [
+        ([[8]], [0, 32], ends(15732720)),
+        ([[8]], [0, 4294967295], ends(15732720)),
+        ([[8]], [1, 31], ends(16060409)),
+        ([[8]], [2, 4], ends(15732734)),
+        ([[8]], [3, 0], ends(17567764)),
+        ([[8]], [1, 32], traps(OVER)),
+        ([[8]], [2, 64], traps(OVER)),
+        ([[8]], [2, 4294967295], traps(OVER)),
+    ]
+    assert(shifts_unchecked(guarded(src, true, cases)))
+    // A failure that has the function's own list to free frees it from before the loop too.
+    let owning = swap(
+        swap(src, "    for _ in", "    let ys: List[u64] = [n, 1]\n    for _ in"),
+        "xs[0] = 1",
+        "xs[0] = ys[1]",
+    )
+    assert(shifts_unchecked(guarded(owning, true, cases)))
+}
+
+@test
+fn a_loops_shift_count_waits_for_all_its_turn_does_first() {
+    let src =
+        #|fn turn(mut xs: List[u64], n: u64, width: u64) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. n {
+        #|        xs[i] = i + 7
+        #|        sum += xs[i] >> width
+        #|    }
+        #|    sum
+        #|}
+        #|
+    // The store before a failing count stays, and a failing index comes before the count.
+    let _ = guarded(
+        src,
+        true,
+        [
+            ([[1, 2, 3]], [3, 1], ends(11)),
+            ([[1, 2, 3]], [3, 64], traps(OVER)),
+            ([[1, 2, 3]], [0, 64], ends(0)),
+            ([[]], [1, 64], traps(PAST_END)),
+        ],
+    )
+    // A turn that skips the shift does not test its count.
+    let _ = guarded(
+        swap(
+            swap(src, "        xs[i] = i + 7\n", "        if i == 2 {\n"),
+            "xs[i] >> width\n",
+            "xs[i] >> width\n        }\n",
+        ),
+        true,
+        [
+            ([[1, 2, 8]], [2, 64], ends(0)),
+            ([[1, 2, 8]], [3, 64], traps(OVER)),
+            ([[1, 2, 8]], [3, 1], ends(4)),
+        ],
+    )
+    // Passing the wide shift that comes first leaves the narrow one to its own test.
+    let _ = guarded(
+        swap(
+            src,
+            "xs[i] = i + 7\n        sum += xs[i] >> width",
+            "sum += 90 >> width\n        xs[i] = i + 7\n        let low: u32 = 90\n        sum += int.widen(low >> int.narrow(width))",
+        ),
+        true,
+        [
+            ([[1, 2, 3]], [2, 1], ends(180)),
+            ([[1, 2, 3]], [2, 32], traps(OVER)),
+            ([[1, 2, 3]], [2, 64], traps(OVER)),
+        ],
+    )
+    // A count that grows is tested as it grows.
+    let _ = guarded(
+        swap(src, "xs[i] = i + 7\n        sum += xs[i] >> width", "sum += 90 >> (width + i)"),
+        true,
+        [([[1]], [2, 1], ends(67)), ([[1]], [4, 60], ends(0)), ([[1]], [5, 60], traps(OVER))],
+    )
+}
+
 @test
 fn a_shift_count_that_passed_a_narrower_width_passes_a_wider_one_only() {
     let src =
@@ -624,5 +739,82 @@ fn a_failed_shift_proves_nothing_about_its_count_where_the_failure_leads() {
     for bodies in [clone(raw), led] {
         assert(guard_end(bodies, [], false, [4080, 4]).result == Some([255]))
         assert(guard_end(bodies, [], false, [4080, 64]).status == PAST_END)
+    }
+}
+
+fn plain_sum(result: u32, left: u32, right: u32) -> ir.Inst {
+    ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        result: rv_v(result),
+        left: rv_v(left),
+        right: rv_v(right),
+        fail: None,
+    )
+}
+
+// `for i in 0 .. n { x = x >> count }` over `x = n`, whose failure returns `x + i` through two
+// blocks, the second using no word of the turn.
+@test
+fn a_shift_whose_failure_reads_its_turn_is_tested_in_the_turn() {
+    let mut g = ir.empty()
+    g.values = 11
+    g
+        .pool = [
+        rv_v(0),
+        rv_v(1),
+        rv_v(2),
+        rv_v(0),
+        rv_v(3),
+        rv_v(4),
+        rv_v(8),
+        rv_v(6),
+        rv_v(9),
+        rv_v(10),
+        rv_v(4),
+    ]
+    g
+        .insts = [
+        ir.Const(result: rv_v(2), bits: 0),
+        ir.Compare(op: ir.Lt, ty: ir.U64, result: rv_v(5), left: rv_v(3), right: rv_v(0)),
+        ir.Binary(
+            op: ir.Shr,
+            ty: ir.U64,
+            result: rv_v(6),
+            left: rv_v(4),
+            right: rv_v(1),
+            fail: Some(ir.BlockId(id: 3)),
+        ),
+        ir.Const(result: rv_v(7), bits: 1),
+        plain_sum(8, 3, 7),
+        plain_sum(9, 4, 3),
+    ]
+    g
+        .edges = [
+        rv_edge(1, 2, 2),
+        rv_edge(2, 0, 0),
+        rv_edge(5, 0, 0),
+        rv_edge(1, 6, 2),
+        rv_edge(4, 8, 1),
+    ]
+    g
+        .blocks = [
+        rv_block(ir.Range(start: 0, len: 2), 0, 1, ir.Jump(ir.EdgeId(id: 0))),
+        rv_block(
+            ir.Range(start: 4, len: 2),
+            1,
+            1,
+            ir.Branch(condition: rv_v(5), yes: ir.EdgeId(id: 1), no: ir.EdgeId(id: 2)),
+        ),
+        rv_block(rv_none(), 2, 3, ir.Jump(ir.EdgeId(id: 3))),
+        rv_block(rv_none(), 5, 1, ir.Jump(ir.EdgeId(id: 4))),
+        rv_block(ir.Range(start: 9, len: 1), 6, 0, ir.Return(ir.Range(start: 9, len: 1))),
+        rv_block(rv_none(), 6, 0, ir.Return(ir.Range(start: 10, len: 1))),
+    ]
+    let raw: List[ir.Body] = [rv_finish(take g)]
+    let led = led_loops(raw)
+    for bodies in [clone(raw), led] {
+        assert(guard_end(bodies, [], false, [2, 0]).result == Some([2]))
+        assert(guard_end(bodies, [], false, [3, 64]).result == Some([3]))
     }
 }
