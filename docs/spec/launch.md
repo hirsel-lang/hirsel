@@ -4602,11 +4602,13 @@ cgroups before it answers. An owner number up to that one is never accepted
 again. A finished publication is not registered. Missing or corrupt
 durable state refuses the query.
 
-**Memory and arguments.** A group's memory limit and its arguments belong to its release. A
-deploy that changes one shows the old and new values as `memory: N bytes` and `args: [...]`
-in the grant diff and holds for a decision, which covers exactly those values. More memory
-must also fit the host's `capacity_bytes` beside what other groups plan, checked at
-admission and again before the cutover order. Such a deploy always restarts the Place: OLD
+**Memory, arguments and sites.** A group's memory limit, its arguments and its sites (Fronts)
+belong to its release. A deploy that changes one shows the old and new values as
+`memory: N bytes`, `args: [...]` and one `site: NAME/PATH ...` line for each site with all its
+settings in the grant diff, and holds for a decision, which covers exactly those values. New
+sites take effect in the transaction that installs the release: until then OLD's sites serve.
+More memory must also fit the host's `capacity_bytes` beside what other groups plan, checked at
+admission and again before the cutover order. A deploy that changes memory or arguments always restarts the Place: OLD
 stops before NEW starts, NEW opens the same Store, and no live handover is used. NEW's
 Preview and Prepare helpers run under NEW's memory. A packed Place's worker process holds
 the limit. A packed group whose release states a memory limit has a pool of its own, so its
@@ -4615,10 +4617,14 @@ it is ended when NEW asks for another limit. The groups of a tenant that state n
 the tenant's pool. Created Places run in the pool their class line selects. Its worker keeps the limit
 it was started with while any Place runs in it, so a class whose Places each need their own limit
 selects `Process`. A deploy that does not install keeps
-OLD's memory and arguments, and a rollback proposes those of the release it names. The
-name, tenant, trust, listeners, recording, Fronts, affinity and network allowances of an
+OLD's memory, arguments and sites, and a rollback proposes those of the release it names. The
+name, tenant, trust, listeners, recording, affinity and network allowances of an
 installed group stay fixed. A deploy that changes one is `Error(Conflict)`, naming each
-changed setting with its old and new value. For Fronts these are the host names.
+changed setting with its old and new value. A first stream or TURN site, or the removal of
+the last one, changes the stream listener, so it is refused too. The [names of the
+sites](#routing-by-sni) are checked before anything changes. Class lines take effect at the
+approval, so a class can use a new suffix site only in a later deploy, and a suffix site
+stays while a class or an open publication uses it.
 
 **Serving executor.** The launcher resolves the admitted recipe named by the selected
 assembly. The launcher

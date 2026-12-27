@@ -95,14 +95,115 @@ fn quoted_list(values: List[String]) -> String {
     out
 }
 
-fn front_names(fronts: List[operator.Front]) -> String {
-    let mut names: List[String] = list.new()
+fn policy_text(policy: runner.EdgePolicy) -> String {
+    let mut out = match policy.exposure {
+        Public => "public",
+        Private => "private",
+    }
+    if !list.is_empty(policy.methods) {
+        string.push(mut out, ", methods \(quoted_list(policy.methods))")
+    }
+    if !policy.allow_query {
+        string.push(mut out, ", no query")
+    }
+    if let Some(peer) = view policy.trusted_peer {
+        string.push(
+            mut out, ", client from \(quoted_text(peer.header)) of \(quoted_list(peer.cidrs))",
+        )
+    }
+    if let Some(rate) = view policy.rate {
+        string.push(
+            mut out, ", \(rate.requests:d) requests in \(rate.window_ms:d)ms with burst \(rate.burst:d) for \(rate.clients_max:d) clients",
+        )
+    }
+    if let Some(most) = policy.concurrent_max {
+        string.push(mut out, ", \(most:d) at once")
+    }
+    if let Some(most) = policy.body_max {
+        string.push(mut out, ", body \(most:d) bytes")
+    }
+    if let Some(most) = policy.body_timeout_ms {
+        string.push(mut out, ", body in \(most:d)ms")
+    }
+    for field in policy.headers {
+        string.push(mut out, ", header \(quoted_text(field.name)) \(quoted_text(field.value))")
+    }
+    if policy.strip_cookie {
+        string.push(mut out, ", no cookies")
+    }
+    take out
+}
+
+/// One line for each site, with every setting of it, so that equal lines are equal sites.
+fn site_lines(fronts: List[operator.Front]) -> List[String] {
+    let mut out: List[String] = list.new()
     for front in fronts {
-        for name in front.names {
-            list.push(mut names, string.from(name.name))
+        for named in front.names {
+            let name = lower_front_name(named.name)
+            let challenge = match operator.front_challenge(named) {
+                Http01 => "http-01",
+                TlsAlpn01 => "tls-alpn-01",
+                Dns01 => "dns-01",
+            }
+            match view front.forward {
+                Http(policies) => for policy in policies {
+                    let path = option.unwrap_or(clone(policy.prefix), "/")
+                    list.push(mut out, "site: \(name)\(path) \(policy_text(policy)), \(challenge)")
+                },
+                Stream => list.push(mut out, "site: \(name) stream, \(challenge)"),
+                Turn(
+                    lifetime,
+                ) => list.push(mut out, "site: \(name) turn \(lifetime:d)s, \(challenge)"),
+            }
         }
     }
-    quoted_list(names)
+    take out
+}
+
+fn same_sites(g: GroupRow, spec: operator.Registration) -> bool {
+    plan_bytes(g.fronts) == plan_bytes(resolve_fronts(spec.fronts))
+}
+
+/// Why the sites of `spec` cannot replace the installed ones. The class lines take effect at
+/// their approval and the sites at the cutover, so a class needs its suffix site in both.
+fn site_refusal(
+    h: Host,
+    name: String,
+    g: GroupRow,
+    spec: operator.Registration,
+) -> Result[Option[String], Refused] waits {
+    if same_sites(g, spec) {
+        return Ok(None)
+    }
+    let live = live_classes(h, name)?
+    for (param, c) in live {
+        let Some(Suffix(site)) = view c.line.origin else {
+            continue
+        }
+        if result.is_ok(checked_class_origin(site, spec.fronts)) {
+            continue
+        }
+        let mut open: List[String] = list.new()
+        for service in c.services {
+            if !service_settled(service) && !list.contains(open, service.birth) {
+                list.push(mut open, clone(service.birth))
+            }
+        }
+        if !list.is_empty(open) {
+            return Ok(Some(
+                "\(name) cannot give up site \(site): Places `\(param)` has open publications of \(quoted_list(open)) on it",
+            ))
+        }
+    }
+    if let Some(why) = class_refusal(spec.classes, spec.fronts) {
+        return Ok(Some(why))
+    }
+    if let Some(why) = class_refusal(spec.classes, g.fronts) {
+        return Ok(Some(
+            "\(why), and \(name) serves it only after this update: use it in a later one",
+        ))
+    }
+    Ok(config_refusals(live, spec.classes, g.tenant, name, option.is_some(fleet_bucket(h))))
 }
 
 fn record_text(record: Option[operator.Record]) -> String {
@@ -161,13 +262,6 @@ fn fixed_changes(name: String, g: GroupRow, spec: operator.Registration) -> List
         plan_bytes(was.record) == plan_bytes(now.record),
         record_text(was.record),
         record_text(now.record),
-    )
-    note_fixed(
-        mut out,
-        "fronts",
-        plan_bytes(was.fronts) == plan_bytes(now.fronts),
-        front_names(was.fronts),
-        front_names(now.fronts),
     )
     note_fixed(
         mut out,

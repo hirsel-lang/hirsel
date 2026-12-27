@@ -772,7 +772,31 @@ fn allowance_spec(r: Rig, memory: u64, arg: String) -> operator.Registration wai
     let mut spec = fixture_policy(r, "api")
     spec.memory = Some(memory)
     spec.args = [string.from(arg)]
+    spec.fronts = allowance_sites(arg)
     take spec
+}
+
+// Every release has a site of its own and shares a name on a path of its own.
+fn allowance_sites(arg: String) -> List[operator.Front] {
+    let name = string.from(option.unwrap(string.strip_prefix(arg, "--")))
+    let mut rule = origin_rule()
+    rule.prefix = Some("/\(name)")
+    [
+        front_with("\(name).example", Http([origin_rule()])),
+        front_with("shared.example", Http([take rule])),
+    ]
+}
+
+fn allowance_routed(r: Rig, arg: String) -> bool waits {
+    let mut found: List[operator.Front] = list.new()
+    let mut rows = 0u64
+    for route in must(routing_table(r.h), "read the routes") {
+        if route.group == "api" {
+            found = clone(route.fronts)
+            rows += 1u64
+        }
+    }
+    rows == 1u64 && plan_bytes(found) == plan_bytes(resolve_fronts(allowance_sites(arg)))
 }
 
 fn allowance_group(c: Clock, rnd: Random, take read: Bytes) -> Rig waits {
@@ -792,7 +816,11 @@ fn allowance_added(mut r: Rig, name: String, memory: u64) waits {
                 tenant: "t",
                 author: Trusted,
                 listen: "127.0.0.1:0",
-                fronts: list.new(),
+                fronts: if name == "api" {
+                    allowance_sites("--one")
+                } else {
+                    list.new()
+                },
                 memory: Some(memory),
                 assembly: image(),
                 activation: 1u64,
@@ -896,17 +924,23 @@ fn allowance_cut(
     let Some(AwaitDecision(shown)) = phase_on(r, conn) else {
         fail("a changed allowance did not stop for review")
     }
+    let review = fn(value: (u64, String)) -> List[String] {
+        let mut lines: List[String] = ["memory: \(value.0) bytes", "args: [\"\(value.1)\"]"]
+        for line in site_lines(allowance_sites(value.1)) {
+            list.push(mut lines, clone(line))
+        }
+        take lines
+    }
     expect(
-        shown.grants.added == ["memory: \(now.0) bytes", "args: [\"\(now.1)\"]"]
-            && shown.grants.dropped == ["memory: \(was.0) bytes", "args: [\"\(was.1)\"]"],
-        "the review does not name the old and new memory and arguments",
+        shown.grants.added == review(now) && shown.grants.dropped == review(was),
+        "the review does not name the old and new memory, arguments and sites",
     )
     let ask = operator.decode_ask(root.begin)
     let Some(BeginAsk(id, _, _, _, _, _, _)) = view ask else {
         fail("the root is not a Begin")
     }
     let mut other = clone(shown)
-    other.grants.added = ["memory: \(now.0 + 1u64) bytes", "args: [\"\(now.1)\"]"]
+    other.grants.added[0u64] = "memory: \(now.0 + 1u64) bytes"
     let asked = list.len(r.asked)
     let wrong = decide_with(mut r, id, take other, Approve(runner.fate.none()))
     let mut resent = false
@@ -950,7 +984,9 @@ fn allowance_install(
     let started = launches(r, "api")
     answer(mut r, old, CutInstalled(head + 1u64, true))
     expect(launches(r, "api") == started, "NEW was started before OLD ended")
+    expect(allowance_routed(r, was.1), "OLD lost its sites before the cutover")
     finish(mut r, old, Code(0i32), Some(None))
+    expect(allowance_routed(r, now.1), "NEW was installed without its sites")
     expect(
         launches(r, "api") == started + 1u64 && serves_allowance(r, now.0, now.1),
         "NEW does not serve the same Store under its own memory and arguments",
@@ -1009,10 +1045,11 @@ fn memory_and_arguments_follow_their_release(c: Clock, rnd: Random) -> Result[()
         expect(
             at == 2u64
                 && reg.memory == Some(two.0)
-                && reg.args
-                    == [
-                        string.from(two.1),
-                    ], "rollback of \(label) revision does not carry its release's memory and arguments",
+                && reg.args == [string.from(two.1)]
+                && plan_bytes(resolve_fronts(reg.fronts))
+                    == plan_bytes(resolve_fronts(allowance_sites(
+                        two.1,
+                    ))), "rollback of \(label) revision does not carry its release's settings",
         )
     }
     let plan = deployment_law_rollback_plan(mut r, rev2)
@@ -1060,41 +1097,69 @@ fn an_update_does_not_list_the_bucket_credential(c: Clock, rnd: Random) -> Resul
     Ok(())
 }
 
-// Both releases are one assembly, so only the activation tells which one the Store holds.
+// Both releases are one assembly, so only the activation tells which one the Store holds. A host
+// that stops at the cutover finds out after its restart, just before or just after the commit.
 @test
-fn a_failed_activation_keeps_the_old_allowance(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    let mut r = allowance_group(c, rnd, claim_read(1u64, 1u8))
+fn an_unknown_cutover_ends_with_one_release(c: Clock, rnd: Random) -> Result[(), ()] waits {
     let one = (100u64, "--one")
     let two = (70u64, "--two")
-    let root = allowance_member(r, 941u64, allowance_spec(r, two.0, two.1), image())
-    let (old, _) = allowance_cut(mut r, root, one, two, image(), 1u64)
-    finish(mut r, old, Code(1i32), None)
-    expect(serves_allowance(r, two.0, two.1), "NEW was probed under OLD's memory or arguments")
-    let probe = last(r, "api")
-    old_says(mut r, probe, PlaceCurrent(1u64, claim_read(1u64, 1u8)))
-    finish(mut r, probe, Code(1i32), None)
-    expect(serves_allowance(r, one.0, one.1), "OLD was probed under NEW's memory or arguments")
-    let kept = last(r, "api")
-    old_says(
-        mut r,
-        kept,
-        PlaceOpened(runner.PlaceReady(
-            version: 1u64,
-            store_hi: 1u64,
-            store_lo: 2u64,
-            release: release_at(1u64),
-            ready_ns: 0u64,
-            ingress_sockets: 0u64,
-            read: claim_read(2u64, 2u8),
-            describe: list.new(),
-        )),
-    )
-    let g = option.unwrap(must(group_row(r.h, "api"), "read the group"))
-    expect(
-        g.memory == Some(one.0) && g.args == [string.from(one.1)] && g.activation == 1u64,
-        "a release that never installed left its memory or arguments behind",
-    )
-    unplug(mut r)
+    for (stops, installed) in [(false, false), (true, false), (true, true)] {
+        let mut r = allowance_group(c, rnd, claim_read(1u64, 1u8))
+        let root = allowance_member(r, 941u64, allowance_spec(r, two.0, two.1), image())
+        let (old, _) = allowance_cut(mut r, root, one, two, image(), 1u64)
+        if stops {
+            r = restart_bare(take r, 8u64)
+        } else {
+            finish(mut r, old, Code(1i32), None)
+        }
+        expect(serves_allowance(r, two.0, two.1), "NEW was probed under OLD's memory or arguments")
+        expect(allowance_routed(r, one.1), "an unknown cutover changed the sites")
+        if installed {
+            answer_installed(mut r, "api")
+        } else {
+            let probe = last(r, "api")
+            old_says(mut r, probe, PlaceCurrent(1u64, claim_read(1u64, 1u8)))
+            finish(mut r, probe, Code(1i32), None)
+            expect(
+                serves_allowance(r, one.0, one.1),
+                "OLD was probed under NEW's memory or arguments",
+            )
+            let kept = last(r, "api")
+            old_says(
+                mut r,
+                kept,
+                PlaceOpened(runner.PlaceReady(
+                    version: 1u64,
+                    store_hi: 1u64,
+                    store_lo: 2u64,
+                    release: release_at(1u64),
+                    ready_ns: 0u64,
+                    ingress_sockets: 0u64,
+                    read: claim_read(2u64, 2u8),
+                    describe: list.new(),
+                )),
+            )
+        }
+        let (memory, arg) = if installed {
+            two
+        } else {
+            one
+        }
+        let g = option.unwrap(must(group_row(r.h, "api"), "read the group"))
+        expect(
+            g.memory == Some(memory)
+                && g.args == [string.from(arg)]
+                && g.activation
+                    == if installed {
+                        2u64
+                    } else {
+                        1u64
+                    }
+                && allowance_routed(r, arg),
+            "the group mixes the settings of two releases",
+        )
+        unplug(mut r)
+    }
     Ok(())
 }
 
