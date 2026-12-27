@@ -379,8 +379,10 @@ static uint8_t widened(Word ctx, Word cfg, Word out) {
 
 // Coordinates and streams of a journal seat, which holds no bucket Cred.
 static void journal_rights(void) {
-    Word flag[] = {(Word)"--hirsel-wake", 13};
-    for (int test = 0; test < 12; ++test) {
+    // Case 4 is a Place that opens no Store, 12 a plain program and 13 a Place's install.
+    static const char *const opening[] = {"--hirsel-wake", "--hirsel-install-child=1"};
+    for (int test = 0; test < 14; ++test) {
+        Word flag[] = {(Word)opening[test == 13], strlen(opening[test == 13])};
         int fds[3];
         char names[3][16];
         for (int i = 0; i < 3; ++i) {
@@ -397,13 +399,13 @@ static void journal_rights(void) {
             {13, "fd", names[2], 0}, {12, "text", coords[4], 0}};
         // Cases 7 to 11 state a ceiling and only case 7 states a good one.
         static const char *const ceilings[] = {"1114112", "1114112", "+1", "18446744073709551616", "1"};
-        const Record ceiling = {14, test == 11 ? "wrap" : "text", ceilings[test < 7 ? 0 : test - 7], 0};
+        const Record ceiling = {14, test == 11 ? "wrap" : "text", ceilings[test < 7 || test > 11 ? 0 : test - 7], 0};
         unsigned char wire[1024] = {1};
         size_t at = 1;
         for (int i = 0; i < 7 - (test == 1) + (test == 3); ++i) at = append(wire, at, records[i]);
-        for (int i = 0; i < (test > 6) + (test == 8); ++i) at = append(wire, at, ceiling);
-        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != 4};
-        Entry body = !test ? streamed : test == 7 ? widened : unreachable;
+        for (int i = 0; i < (test > 6 && test < 12) + (test == 8); ++i) at = append(wire, at, ceiling);
+        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != 4 && test != 12, [28]=test == 4 || test == 13};
+        Entry body = !test || test > 11 ? streamed : test == 7 ? widened : unreachable;
         assert(launch(input, NULL, wire, at, body) == (body == unreachable ? 103 : 0));
         char end;
         for (int i = 0; i < 3; ++i) {
