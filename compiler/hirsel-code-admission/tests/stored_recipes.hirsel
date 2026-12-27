@@ -1,0 +1,171 @@
+// Admits every recipe and every body in a code store, and names each body refused. Recipe
+// admission stops at its first refusal; whoever changes a rule needs them all. Before a rule
+// lands, run this in bash from the repository root, with `hirsel` from a kit no older than the
+// checkout's own programs. It builds the programs we ship and admits all they hold, and it
+// fails where one does not build or a body is refused.
+//
+//   (set -e; S=target/admit_store; rm -rf $S; mkdir -p $S/code; hirsel new $S/starter --place
+//   B=(--grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout --grant Stderr)
+//   C=127.0.0.0/8; W=0.0.0.0/0; H=/proc/self/cwd; P=core/programs/platform; F=core/programs/fleet
+//   N="Net=UnixRoot ctl $H;UnixListen ctl fleet-link.sock;UnixConnect ctl custody.sock"
+//   N="$N;Connect $C 1-65535;UdpBind $W 1-65535;UdpSend $W 1-65535"
+//   M="Net=UnixRoot host $H;UnixListen host launcher.sock;UnixConnect host fleet-link.sock"
+//   M="$M;Resolve *;Connect $W 443-443;UdpSend $W 1-65535;Tls * 443-443 System"
+//   A="--frozen --package-store core/vendor"
+//   one() { hirsel build "$@" $A --emit recipe --code-store $S/code --libraries core; }
+//   (one $S/starter; one core/programs/checkbox
+//   one $P --entry platform@1/supervisor_main/main --grant Stdin --grant Stdout) & p=$!
+//   (one $P --entry platform@1/platform_main/main "${B[@]}" --grant Args --grant "$N" \
+//     --dir $H/catalog --dir $H/assets --grant ReadOnlyDir=$H/groups
+//   one $P --entry platform@1/store_tool/main "${B[@]}" --dir /proc/self/fd/8 --dir /proc/self/fd/9
+//   one $P --entry platform@1/store_desk/main --grant Clock --grant Stdin --grant Stdout \
+//     --grant Stderr --grant ReadOnlyDir=/proc/self/fd/8) & q=$!
+//   (one $F --entry hirsel.ai/fleet@1/fleet_control/main "${B[@]}" --grant "$M" \
+//     --grant 'Cred:credential=sealed:fleet_control_write kdf' --dir $H/identity --dir $H
+//   one $F --entry hirsel.ai/fleet@1/fleet_link/main --grant Clock --grant Random --grant Tasks \
+//     --grant Stderr --grant "$M" --grant 'Cred:credential=sealed:fleet_bucket kdf' --dir $H/fleet
+//   ) & r=$!
+//   hirsel test compiler/hirsel-code-admission $A --no-debug-bundle --dir . --grant Args \
+//     --entry local/hirsel_code_admission@0/publication/admit_store --grant Stdout \
+//     --grant Stderr --set build.root_limit=4294967296 -o $S/admit
+//   wait $p; wait $q; wait $r
+//   cd $S/code; seq 0 3 | xargs -P 4 -I{} ../admit {} 4)
+pub fn admit_store(a: Args, out: Stdout, err: Stderr, root: Dir) -> Result[(), Exit] waits {
+    let (Some(part), Some(parts)) = (stored_number(a, 0), stored_number(a, 1)) else {
+        let _ = stderr.write(err, "usage: admit_store PART PARTS\n")
+        return Error(Exit(status: 64))
+    }
+    match stored_refusals(root, part, parts) {
+        Ok((recipes, bodies, take refused)) => {
+            for line in refused {
+                let _ = stdout.write(out, "\(line)\n")
+            }
+            let _ = stdout.write(
+                out, "part \(part): \(recipes) recipes, \(bodies) bodies, \(list.len(refused)) refused\n",
+            )
+            if list.is_empty(refused) && recipes + bodies > 0 {
+                Ok(())
+            } else {
+                Error(Exit(status: 1))
+            }
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "admit_store: \(why)\n")
+            Error(Exit(status: 2))
+        },
+    }
+}
+
+fn stored_number(a: Args, i: u64) -> Option[u64] {
+    result.ok(int.parse::[u64](args.get(a, i)?))
+}
+
+// The assembler's own limits, so nothing is refused here that a host would take.
+fn stored_limits() -> Limits {
+    Limits(
+        recipe_bytes: 268435456,
+        closure_objects: 196608,
+        object_bytes: 2147483648,
+        decoded_bytes: 2147483648,
+        members: 65536,
+        edges: 4194304,
+        nesting: 128,
+    )
+}
+
+fn stored_refusals(
+    root: Dir,
+    part: u64,
+    parts: u64,
+) -> Result[(u64, u64, List[String]), String] waits {
+    let mut refused: List[String] = []
+    let mut names: List[std.dir.Entry] = []
+    std.dir.list(root, mut names, Some("recipes")) ?=> |_| "cannot list recipes"
+    let mut recipes = 0u64
+    for i in 0u64 .. list.len(names) {
+        if i % parts != part {
+            continue
+        }
+        recipes += 1
+        if let Error(why) = stored_recipe(root, names[i].name) {
+            list.push(mut refused, "recipe \(names[i].name): \(publication_error(why))")
+        }
+    }
+    names = []
+    std.dir.list(root, mut names, Some("bodies")) ?=> |_| "cannot list bodies"
+    let mut bodies = 0u64
+    let mut seen: Map[Inline[u8, 32], bool] = map.new()
+    for e in names {
+        let mut data: Bytes = []
+        std.file.read(root, mut data, "bodies/\(e.name)") ?=> |_| "cannot read \(e.name)"
+        let mut d = debit(stored_limits(), [0; 32])
+        let raw = inflate_pack(data, [0; 32], mut d) ?=> |f| publication_error(f)
+        let p = decode_pack(take raw, mut d) ?=> |f| publication_error(f)
+        for i in 0u64 .. list.len(p.bodies) {
+            let hash = view p.bodies[i].hash
+            if int.widen(hash[0]) % parts != part || option.is_some(map.get(seen, hash)) {
+                continue
+            }
+            map.insert(mut seen, clone(hash), true)
+            bodies += 1
+            let raw = stored_body(p, i) ?=> |f| publication_error(f)
+            let mut v = debit(stored_limits(), [0; 32])
+            if let Error(why) = verify_body(raw, mut v) {
+                let mut w = debit(stored_limits(), [0; 32])
+                let name = match decode_body(raw, mut w) {
+                    Ok(named) => function_name(named.module, 0),
+                    Error(_) => "undecoded",
+                }
+                list.push(
+                    mut refused, "body \(name) (\(list.len(raw)) bytes): \(publication_error(why))",
+                )
+            }
+        }
+    }
+    Ok((recipes, bodies, take refused))
+}
+
+fn stored_recipe(root: Dir, name: String) -> Result[(), AdmissionError] waits {
+    let kinds = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
+    let pin = std.hex.decode_fixed32(name) ?=> |_| Malformed("recipe name")
+    let mut raw: Bytes = []
+    std.file.read(root, mut raw, "recipes/\(name)") ?=> |_| IndexIo("unread recipe")
+    let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
+        let mut data: Bytes = []
+        let path = "\(kinds[int.widen(kind)])/\(std.hex.encode(inline.as_list(hash)))"
+        std.file.read_bounded(root, mut data, path, size) ?=> |_| "cannot read \(path)"
+        Ok(take data)
+    }
+    let mut d = debit(stored_limits(), pin)
+    let c = read_loose_recipe(take raw, read, mut d)?
+    for e in c.recipe.exports {
+        if let Program = view e.role {
+            let _ = reached_program(c, mut d)?
+            return Ok(())
+        }
+    }
+    let none = scoped fn(
+        _: String,
+        _: String,
+        _: u64,
+        _: u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        Error(PreparedDigest)
+    }
+    let _ = reached_serving(c, none, mut d)?
+    Ok(())
+}
+
+fn stored_body(p: Pack, i: u64) -> Result[Bytes, AdmissionError] {
+    let b = view p.bodies[i]
+    let mut w = debit(stored_limits(), [0; 32])
+    let maps = LocalMaps(
+        shapes: pool_map(list.len(p.tables.types), b.shapes, true, mut w)?,
+        signatures: pool_map(list.len(p.tables.signatures), b.signatures, false, mut w)?,
+        pointees: pool_map(list.len(p.tables.pointees), b.pointees, false, mut w)?,
+    )
+    let mut out = Output(data: list.with_capacity(16777216), limit: 16777216)
+    emit_body(mut out, p, b, maps) ?=> |_| Malformed("unpacked body")
+    let Output(data: take data, ..) = take out
+    Ok(take data)
+}
