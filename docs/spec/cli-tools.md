@@ -686,10 +686,10 @@ documented package's public API as `package.member` for the root module and
 source file and line.
 An empty set of module examples passes. Publication runs these examples before signing.
 
-Choose exactly one scope before listing, explaining or running tests in a
-package or workspace. `--all` keeps the tests selected by the other flags.
+Listing, explaining and running tests in a package or workspace take one scope.
+`--all`, the default, keeps the tests selected by the other flags.
 `--affected --since BASE` intersects those tests with the impact of a change.
-Omitting or repeating a scope, combining scopes or supplying an empty base
+Repeating a scope, combining scopes or supplying an empty base
 exits 2 before any package or cache access. Help, settings and linking an
 explicit entry with `--entry DEF -o FILE` do not select tests.
 

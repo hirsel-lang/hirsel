@@ -985,8 +985,8 @@ fn serve_link_test_entry(
     render.Output(status: 0u8, out: "built \(output_path)\n", err: "")
 }
 
-/// The interface of the standard library this toolchain holds.
-pub fn installed_standard() -> Result[String, String] waits {
+// The standard library this toolchain holds, parsed and unchecked.
+fn standard_module() -> Result[source.syntax.Module, String] waits {
     let data = prepared_run.embedded_standard()
     if !driver_call.trusted_standard(data) {
         return Error("untrusted standard library")
@@ -995,7 +995,100 @@ pub fn installed_standard() -> Result[String, String] waits {
         return Error("malformed standard library")
     }
     m.packages[int.widen(check.STD_PACKAGE)].id = "std@1"
+    Ok(take m)
+}
+
+/// The interface of the standard library this toolchain holds.
+pub fn installed_standard() -> Result[String, String] waits {
+    let m = standard_module()?
     Ok(check.library_interface(m, check.STD_PACKAGE) ?=> |r| driver_call.format_refusal(m, r))
+}
+
+/// The source files of the standard library this toolchain holds.
+pub fn installed_standard_files() -> Result[List[interface_view.SourceFile], String] waits {
+    let m = standard_module()?
+    let mut files = unit_files(m.source, m.units, check.STD_PACKAGE)
+    for i in 0u64 .. list.len(files) {
+        files[i].path = "std/\(files[i].path)"
+    }
+    Ok(take files)
+}
+
+/// The files of `text` that belong to `package`, one for each of its units.
+pub fn unit_files(
+    text: Bytes,
+    units: List[source.syntax.Unit],
+    package: u32,
+) -> List[interface_view.SourceFile] {
+    let mut files: List[interface_view.SourceFile] = []
+    for unit in units {
+        if unit.package == package {
+            list.push(
+                mut files,
+                interface_view.SourceFile(
+                    path: clone(unit.name),
+                    module: clone(unit.module),
+                    text: clone(list.slice(text, unit.start, unit.start + unit.len)),
+                ),
+            )
+        }
+    }
+    take files
+}
+
+// The source files of the library that `opts` names.
+fn library_files(
+    t: Dir,
+    opts: interface_view.LibraryInspection,
+) -> Result[List[interface_view.SourceFile], String] waits {
+    let mut root = t
+    let mut shown = ""
+    if let Some(libraries) = opts.libraries {
+        let Ok((held, _, _)) = driver_call.open_readonly_dir(clone(libraries)) else {
+            return Error("cannot open libraries directory \(libraries)")
+        }
+        root = held
+        shown = "\(libraries)/"
+    } else if opts.standard {
+        return installed_standard_files()
+    } else {
+        holds_core(t)?
+    }
+    let mut named: List[(String, List[String])] = []
+    let (take core_paths, take sources) = self_host.library_sources(root, opts.standard)?
+    if opts.standard {
+        for (path, module) in sources {
+            let Some(take parts) = dep_edit_core.dep_split_dot_module(module) else {
+                return Error("invalid std module \(module)")
+            }
+            list.push(mut named, ("std/\(path)", take parts))
+        }
+    } else {
+        for path in core_paths {
+            list.push(mut named, ("core/\(path).hirsel", dep_edit_core.dep_split_segments(path)))
+        }
+    }
+    let mut files: List[interface_view.SourceFile] = []
+    for (path, module) in named {
+        list.push(
+            mut files,
+            interface_view.SourceFile(
+                path: "\(shown)\(path)",
+                module: clone(module),
+                text: self_host.read_library_source(root, path)?,
+            ),
+        )
+    }
+    Ok(take files)
+}
+
+fn holds_core(t: Dir) -> Result[(), String] waits {
+    if !result.is_ok(host.stat(t, "core/core.hirsel")) {
+        return Error(
+            "the installed toolchain holds no core sources; --libraries names a library root",
+        )
+    }
+    Ok(())
 }
 
 fn library_interface(
@@ -1011,11 +1104,7 @@ fn library_interface(
     if opts.standard {
         return installed_standard()
     }
-    if !result.is_ok(host.stat(t, "core/core.hirsel")) {
-        return Error(
-            "the installed toolchain holds no core sources; --libraries names a library root",
-        )
-    }
+    holds_core(t)?
     source_interface(t, false)
 }
 
@@ -1106,6 +1195,37 @@ pub fn units_interface(
     Ok(check.library_interface(m, package) ?=> |r| driver_call.format_refusal(m, r))
 }
 
+fn library_answer(
+    t: Dir,
+    opts: interface_view.LibraryInspection,
+) -> Result[render.Output, String] waits {
+    if opts.source {
+        let files = library_files(t, opts)?
+        let mut modules: List[List[String]] = []
+        for file in files {
+            list.push(mut modules, clone(file.module))
+        }
+        let chosen = interface_view.library_selection(opts, modules)?
+        let id = if opts.standard {
+            "std@1"
+        } else {
+            "core@1"
+        }
+        return interface_view.show_source(id, files, chosen, opts.json)
+    }
+    let shown = library_interface(t, opts)?
+    let modules = interface_view.interface_modules(shown)?
+    interface_view.show(shown, interface_view.library_selection(opts, modules)?, opts.json)
+}
+
+// Whether the operand of `request` names a library declaration and no file or directory.
+fn names_library(d: Dir, request: parse.Request) -> bool waits {
+    let Some(path) = view request.positional else {
+        return false
+    }
+    interface_view.library_operand(path) != None && !result.is_ok(host.stat(d, path))
+}
+
 fn inspect_library(
     t: Dir,
     commands: List[table.Command],
@@ -1123,11 +1243,7 @@ fn inspect_library(
             msg,
         ),
     }
-    let shown = match library_interface(t, opts) {
-        Ok(result) => interface_view.show(result, opts.selection, opts.json),
-        Error(why) => Error(clone(why)),
-    }
-    match shown {
+    match library_answer(t, opts) {
         Ok(take output) => take output,
         Error(why) => {
             let error = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
@@ -1212,6 +1328,7 @@ pub fn serve(
         && (
             parse.has_option(commands, request, "--core")
                 || parse.has_option(commands, request, "--std")
+                || names_library(d, request)
         ) {
         return Some(inspect_library(t, commands, request))
     }

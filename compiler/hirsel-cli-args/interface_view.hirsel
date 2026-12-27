@@ -1,17 +1,32 @@
-// What `hirsel inspect` prints of a checked interface, and the part `--module` and
-// `--filter` select.
+// What `hirsel inspect` prints of a checked interface or of its source, and the part `--module`
+// and `--filter` select.
 pub type Selection {
     module: Option[String],
-    filter: Option[String]
+    filter: Option[String],
+    // The filter names a declaration, so matching none is refused.
+    named: bool
 }
 
 pub type LibraryInspection {
     standard: bool,
     // The library root to read, or the installed libraries.
     libraries: Option[String],
+    // The path after `std.` or `core.`: a module, then perhaps one of its declarations.
+    operand: List[String],
     selection: Selection,
+    source: bool,
     json: bool
 }
+
+/// One source file of an inspected package. `path` is what the output prints.
+pub type SourceFile {
+    path: String,
+    module: List[String],
+    text: Bytes
+}
+
+/// The most source text that one `--source` answer prints.
+const SOURCE_LIMIT: u64 = 65536
 
 fn once(slot: Option[String], flag: String, value: Option[String]) -> Result[String, String] {
     if option.is_some(slot) {
@@ -27,7 +42,7 @@ pub fn selection(
     commands: List[table.Command],
     request: parse.Request,
 ) -> Result[Selection, String] {
-    let mut chosen = Selection(module: None, filter: None)
+    let mut chosen = Selection(module: None, filter: None, named: false)
     for opt in request.options {
         let names = table.option_names(commands[request.command], opt.option)
         if list.contains(names, "--module") {
@@ -43,15 +58,58 @@ pub fn selection(
     Ok(take chosen)
 }
 
+/// Whether `operand` names the standard library, and its path there. `std.http.query_param`
+/// and `core.list` name library declarations; a path or an archive does not.
+pub fn library_operand(operand: String) -> Option[(bool, List[String])] {
+    if string.contains(operand, "/") || string.ends_with(operand, ".hpkg") {
+        return None
+    }
+    for (prefix, standard) in [("std.", true), ("core.", false)] {
+        if let Some(rest) = string.strip_prefix(operand, prefix) {
+            let parts = segments(rest)
+            if !list.is_empty(parts) {
+                return Some((standard, take parts))
+            }
+        }
+    }
+    None
+}
+
+/// Whether `request` asks for source text rather than an interface.
+pub fn wants_source(commands: List[table.Command], request: parse.Request) -> Result[bool, String] {
+    let source = parse.has_option(commands, request, "--source")
+    if source && parse.has_option(commands, request, "--interface") {
+        return Error("inspect takes one of --interface and --source")
+    }
+    Ok(source)
+}
+
 pub fn library_inspection(
     commands: List[table.Command],
     request: parse.Request,
 ) -> Result[LibraryInspection, String] {
-    let standard = parse.has_option(commands, request, "--std")
-    if standard == parse.has_option(commands, request, "--core") {
-        return Error("inspect takes one library selector: --core or --std")
+    let mut standard = parse.has_option(commands, request, "--std")
+    let core = parse.has_option(commands, request, "--core")
+    let mut operand: List[String] = []
+    if !standard && !core {
+        if let Some(
+            (library, take parts),
+        ) = library_operand(option.unwrap_or(clone(request.positional), "")) {
+            standard = library
+            operand = take parts
+        }
     }
-    if request.positional != None || !list.is_empty(request.arguments) {
+    if list.is_empty(operand) {
+        if standard == core {
+            return Error("inspect takes one library selector: --core or --std")
+        }
+        if request.positional != None {
+            return Error("inspect selects library sources through --libraries")
+        }
+    } else if parse.has_option(commands, request, "--module") {
+        return Error("inspect takes a module as its operand or as --module, not both")
+    }
+    if !list.is_empty(request.arguments) {
         return Error("inspect selects library sources through --libraries")
     }
     let mut libraries: Option[String] = None
@@ -66,7 +124,7 @@ pub fn library_inspection(
             }
             libraries = Some(clone(path))
         } else if !list.contains(
-            ["--core", "--std", "--interface", "--module", "--filter", "--json"],
+            ["--core", "--std", "--interface", "--source", "--module", "--filter", "--json"],
             flag,
         ) {
             return Error("unsupported library inspection option \(flag)")
@@ -75,7 +133,9 @@ pub fn library_inspection(
     Ok(LibraryInspection(
         standard: standard,
         libraries: take libraries,
+        operand: take operand,
         selection: selection(commands, request)?,
+        source: wants_source(commands, request)?,
         json: parse.has_option(commands, request, "--json"),
     ))
 }
@@ -104,6 +164,104 @@ fn prefixes(path: List[String], wanted: List[String], start: u64) -> bool {
 fn selects(path: List[String], wanted: List[String], package: String) -> bool {
     prefixes(path, wanted, 0)
         || (list.len(wanted) > 1 && wanted[0] == package && prefixes(path, wanted, 1))
+}
+
+/// What `opts` selects of a library whose modules are `modules`. The longest module path that
+/// begins the operand is its module, and one name may follow it.
+pub fn library_selection(
+    opts: LibraryInspection,
+    modules: List[List[String]],
+) -> Result[Selection, String] {
+    let parts = view opts.operand
+    if list.is_empty(parts) {
+        return Ok(clone(opts.selection))
+    }
+    let count = list.len(parts)
+    let mut held = count
+    while held > 0
+        && !list.any(
+            modules,
+            scoped fn(path) {
+                prefixes(path, list.slice(parts, 0, held), 0)
+            },
+        ) {
+        held -= 1
+    }
+    let (flag, prefix) = if opts.standard {
+        ("--std", "std")
+    } else {
+        ("--core", "core")
+    }
+    if held == 0 || count - held > 1 {
+        let name = parts[count - 1]
+        let read = if count == 1 {
+            "--module \(name)"
+        } else {
+            "--module \(new_common.joined(list.slice(parts, 0, count - 1))) --filter \(name)"
+        }
+        let mut asked = clone(prefix)
+        for part in parts {
+            string.push(mut asked, ".\(part)")
+        }
+        return Error(
+            "no package directory \(asked), and \(prefix)@1 has no such module: it reads as `hirsel inspect \(flag) \(read)`\n\nhint: search every module with `hirsel inspect \(flag) --filter \(name)`",
+        )
+    }
+    let mut chosen = clone(opts.selection)
+    chosen.module = Some(new_common.joined(list.slice(parts, 0, held)))
+    if held < count {
+        if option.is_some(chosen.filter) {
+            return Error("inspect takes a name in its operand or --filter, not both")
+        }
+        chosen.filter = Some(clone(parts[held]))
+        chosen.named = true
+    }
+    Ok(take chosen)
+}
+
+/// The path of every module in `interface_json`.
+pub fn interface_modules(interface_json: String) -> Result[List[List[String]], String] {
+    region r {
+        let mut out: List[List[String]] = []
+        let Ok(doc) = std.json.parse(r, interface_json) else {
+            return Error("invalid library interface")
+        }
+        let Some(Arr(modules)) = std.json.field(doc, "modules") else {
+            return Error("invalid library interface")
+        }
+        for m in modules {
+            let Some(Arr(parts)) = std.json.field(m, "path") else {
+                return Error("invalid library interface")
+            }
+            let mut path: List[String] = []
+            for part in parts {
+                let Some(segment) = std.json.as_text(part) else {
+                    return Error("invalid library interface")
+                }
+                list.push(mut path, clone(segment))
+            }
+            list.push(mut out, take path)
+        }
+        return Ok(take out)
+    }
+}
+
+fn unknown_module(chosen: Selection, id: String) -> String {
+    "unknown module `\(option.unwrap_or(clone(chosen.module), ""))` in \(id)"
+}
+
+fn unknown_name(chosen: Selection, id: String) -> String {
+    let name = option.unwrap_or(clone(chosen.filter), "")
+    let module = option.unwrap_or(clone(chosen.module), "")
+    let library = package_name(id)
+    "module `\(module)` in \(id) has no declaration that matches `\(name)`\n\nhint: search every module with `hirsel inspect --\(library) --filter \(name)`"
+}
+
+fn package_name(id: String) -> String {
+    match string.rsplit_once(id, "@") {
+        Some((name, _)) => clone(name),
+        None => clone(id),
+    }
 }
 
 fn mentions(value: String, needle: String) -> bool {
@@ -254,9 +412,10 @@ fn interface(doc: std.json.Json, chosen: Selection) -> Option[Result[View, Strin
         }
     }
     if !known {
-        return Some(Error(
-            "unknown module `\(option.unwrap_or(clone(chosen.module), ""))` in \(id)",
-        ))
+        return Some(Error(unknown_module(chosen, id)))
+    }
+    if chosen.named && string.is_empty(encoded) {
+        return Some(Error(unknown_name(chosen, id)))
     }
     let mut json = ""
     push_replacing(mut json, doc, "modules", encoded)?
@@ -290,4 +449,240 @@ pub fn show(
         }
         return Ok(render.Output(status: 0, out: take shown, err: ""))
     }
+}
+
+type Declaration {
+    // Empty for a file's own documentation.
+    name: String,
+    line: u64,
+    start: u64,
+    // Where its documentation, attributes and signature begin and end, which `--filter` reads.
+    documented: u64,
+    head: u64,
+    end: u64
+}
+
+fn newlines(text: Bytes, from: u64, to: u64) -> u64 {
+    let mut n = 0u64
+    for i in from .. to {
+        if text[i] == b'\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+// The top-level declarations of a file, each with the comment and the attributes above it, and
+// the file's own `//!` documentation. None when the text has no tokens to read. A file that does
+// not parse still has declarations.
+fn declarations(text: Bytes) -> Option[List[Declaration]] {
+    let Ok(toks) = source.lex.scan_source(text, source.lex.MAX_SOURCE) else {
+        return None
+    }
+    let mut out: List[Declaration] = []
+    let mut depth = 0u64
+    let mut last = 0u64
+    // The comment block that touches the next token, and whether it is documentation.
+    let mut lead: Option[(u64, bool)] = None
+    let mut open = false
+    let mut attributes = false
+    let mut keyword = ""
+    let mut line = 1u64
+    let mut counted = 0u64
+    for t in toks {
+        let kind = source.lex.kind_of(t)
+        if kind == source.lex.EOF {
+            break
+        }
+        let span = source.lex.span_of(t)
+        let start: u64 = int.widen(span.start)
+        let end = source.lex.end(span)
+        let first = depth == 0 && (start == 0 || text[start - 1] == b'\n')
+        let touching = newlines(text, last, start) <= 1
+        last = end
+        if kind == source.lex.COMMENT || kind == source.lex.DOC {
+            if !first {
+                continue
+            }
+            if end - start >= 3 && text[start + 2] == b'!' {
+                let n = list.len(out)
+                if n > 0 && string.is_empty(out[n - 1].name) && !open && touching {
+                    out[n - 1].head = end
+                    out[n - 1].end = end
+                } else {
+                    line += newlines(text, counted, start)
+                    counted = start
+                    list.push(
+                        mut out,
+                        Declaration(name: "", line, start, documented: start, head: end, end),
+                    )
+                    open = false
+                }
+                lead = None
+                continue
+            }
+            let doc = kind == source.lex.DOC
+            let joined = match lead {
+                Some((_, documented)) => touching && (documented || !doc),
+                None => false,
+            }
+            if !joined {
+                lead = Some((start, doc))
+            }
+            continue
+        }
+        let attribute = kind == source.lex.OPERATOR && source.lex.spelled(text, span, "@")
+        if first && (attribute || kind == source.lex.IDENT || kind == source.lex.KEYWORD) {
+            if !attributes {
+                let (from, documented) = match lead {
+                    Some((at, doc)) if touching => (
+                        at,
+                        if doc {
+                            at
+                        } else {
+                            start
+                        },
+                    ),
+                    None | Some(..) => (start, start),
+                }
+                line += newlines(text, counted, from)
+                counted = from
+                list.push(
+                    mut out,
+                    Declaration(name: "", line, start: from, documented, head: 0, end),
+                )
+                open = true
+                keyword = ""
+            }
+            attributes = attribute
+        }
+        lead = None
+        if open {
+            let n = list.len(out) - 1
+            out[n].end = end
+            if string.is_empty(keyword) {
+                for word in ["fn", "type", "const", "bound", "clone", "use"] {
+                    if depth == 0 && source.lex.spelled(text, span, word) {
+                        keyword = clone(word)
+                    }
+                }
+            } else if string.is_empty(out[n].name) {
+                out[n].name = if kind == source.lex.IDENT || kind == source.lex.KEYWORD {
+                    spelling(text, start, end)
+                } else {
+                    clone(keyword)
+                }
+            }
+            let body = (keyword == "fn" || keyword == "clone") && kind == source.lex.LBRACE
+                || keyword == "const" && source.lex.spelled(text, span, "=")
+            if body && depth == 0 && out[n].head == 0 {
+                out[n].head = start
+            }
+        }
+        if kind == source.lex.LPAREN || kind == source.lex.LBRACKET || kind == source.lex.LBRACE {
+            depth += 1
+        } else if (
+            kind == source.lex.RPAREN || kind == source.lex.RBRACKET || kind == source.lex.RBRACE
+        )
+            && depth > 0 {
+            depth -= 1
+        }
+    }
+    for i in 0u64 .. list.len(out) {
+        if out[i].head == 0 {
+            out[i].head = out[i].end
+        }
+        while out[i].end < list.len(text) && text[out[i].end] != b'\n' {
+            out[i].end += 1
+        }
+    }
+    Some(take out)
+}
+
+fn spelling(text: Bytes, start: u64, end: u64) -> String {
+    let mut raw: Bytes = []
+    list.append(mut raw, list.slice(text, start, end))
+    match string.from_utf8(take raw) {
+        Ok(take shown) => take shown,
+        Error(_) => "",
+    }
+}
+
+/// Prints the declarations of `files` that `chosen` selects as they are written. `id` is the
+/// package's name and version.
+pub fn show_source(
+    id: String,
+    files: List[SourceFile],
+    chosen: Selection,
+    json: bool,
+) -> Result[render.Output, String] {
+    let mut needle = clone(chosen.filter)
+    if let Some(mut wanted) = needle {
+        string.make_ascii_lower(mut wanted)
+    }
+    let package = package_name(id)
+    let mut known = option.is_none(chosen.module)
+    let mut count = 0u64
+    let mut size = 0u64
+    let mut shown = ""
+    let mut encoded = ""
+    for file in files {
+        if let Some(wanted) = view chosen.module {
+            if !selects(file.module, segments(wanted), package) {
+                continue
+            }
+            known = true
+        }
+        let Some(found) = declarations(file.text) else {
+            return Error("\(file.path): invalid Hirsel source")
+        }
+        for d in found {
+            let mut definition = clone(id)
+            for part in file.module {
+                string.push(mut definition, "/\(part)")
+            }
+            if !string.is_empty(d.name) {
+                string.push(mut definition, "/\(d.name)")
+            }
+            if let Some(wanted) = needle {
+                if !mentions(spelling(file.text, d.documented, d.head), wanted)
+                    && (string.is_empty(d.name) || !mentions(definition, wanted)) {
+                    continue
+                }
+            }
+            count += 1
+            size += d.end - d.start
+            if size > SOURCE_LIMIT {
+                continue
+            }
+            let body = spelling(file.text, d.start, d.end)
+            if count > 1 {
+                string.push(mut shown, "\n")
+                string.push(mut encoded, ",")
+            }
+            string.push(mut shown, "// \(file.path):\(d.line)\n\(body)\n")
+            string.push(mut encoded, "{\"definition\":")
+            std.json.push_quoted(mut encoded, definition)
+            string.push(mut encoded, ",\"path\":")
+            std.json.push_quoted(mut encoded, file.path)
+            string.push(mut encoded, ",\"line\":\(d.line),\"source\":")
+            std.json.push_quoted(mut encoded, body)
+            string.push(mut encoded, "}")
+        }
+    }
+    if !known {
+        return Error(unknown_module(chosen, id))
+    }
+    if chosen.named && count == 0 {
+        return Error(unknown_name(chosen, id))
+    }
+    if size > SOURCE_LIMIT {
+        return Error(
+            "\(count) declarations of \(id) match, with \(size) bytes of source; --source prints at most \(SOURCE_LIMIT)\n\nhint: narrow them with --module MODULE and --filter TEXT, or list them without --source",
+        )
+    }
+    if json {
+        return Ok(envelope("{\"package\":\(std.json.quote(id)),\"declarations\":[\(encoded)]}"))
+    }
+    Ok(render.Output(status: 0, out: take shown, err: ""))
 }

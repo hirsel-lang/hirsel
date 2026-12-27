@@ -408,7 +408,7 @@ type UnusedQuery: key {
 }
 
 type Question =
-    Interface(selection: interface_view.Selection)
+    Interface(selection: interface_view.Selection, source: bool)
     | OwnershipQuery(String)
     | References(query: ReferenceQuery)
     | UnusedAnalysis(query: UnusedQuery)
@@ -460,12 +460,18 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
         || (include_tests && !unused_family)
         || (workspace && !unused_family)
         || (transitive && option.is_none(dependents))
-        || (references && parse.has_option(commands, request, "--interface")) {
+        || (
+            references
+                && (
+                    parse.has_option(commands, request, "--interface")
+                        || parse.has_option(commands, request, "--source")
+                )
+        ) {
         return Error("conflicting inspect modes")
     }
     for flag in ["--module", "--filter"] {
         if references && parse.has_option(commands, request, flag) {
-            return Error("inspect \(flag) requires --interface")
+            return Error("inspect \(flag) requires --interface or --source")
         }
     }
     if parse.has_option(commands, request, "--driver") {
@@ -526,7 +532,10 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
     } else if let Some(take name) = take dependents {
         Ok(References(query: Dependents(name: take name, transitive)))
     } else {
-        Ok(Interface(selection: interface_view.selection(commands, request)?))
+        Ok(Interface(
+            selection: interface_view.selection(commands, request)?,
+            source: interface_view.wants_source(commands, request)?,
+        ))
     }
 }
 
@@ -592,10 +601,10 @@ fn inspect_package(
         OwnershipQuery(selector) => ownership_answer(d, t, e, path, packages, selector, json),
         References(query: query) => reference_answer(d, t, e, path, packages, query, json),
         UnusedAnalysis(query: query) => unused_answer(d, t, e, path, packages, query, json),
-        Interface(selection: selection) => match operand_interface(d, t, e, path, packages) {
-            Ok(result) => interface_view.show(result, selection, json),
-            Error(why) => Error(clone(why)),
-        },
+        Interface(
+            selection: selection,
+            source: source,
+        ) => operand_view(d, t, e, path, packages, selection, source, json),
     }
     match take answer {
         Ok(take output) => take output,
@@ -612,15 +621,59 @@ fn inspect_failure(why: String, json: bool) -> render.Output {
     }
 }
 
-// An archive and a dependency hold verified content, so their interface is read from that
-// content alone. A directory wins over a dependency of the same name.
-fn operand_interface(
+// What an inspected operand holds: the verified content of an archive or a dependency, this
+// toolchain's std, or a package of a checkout.
+type Operand =
+    Content(pkg_archive_core.DecodedContent)
+    | Standard
+    | Checkout(input: check.MemberInput, package: u32)
+
+fn operand_view(
     d: Dir,
     t: Dir,
     e: driver_call.Backend,
     path: String,
     packages: compiler_flags_core.PackageSource,
-) -> Result[String, String] waits {
+    selection: interface_view.Selection,
+    source: bool,
+    json: bool,
+) -> Result[render.Output, String] waits {
+    let held = operand(d, t, e, path, packages)?
+    if source {
+        let (id, files) = match held {
+            Content(content) => (clone(content.id), content_files(content)),
+            Standard => ("std@1", compiler_flags_cli.installed_standard_files()?),
+            Checkout(
+                input: input,
+                package: package,
+            ) => (
+                clone(input.packages[int.widen(package)].id),
+                compiler_flags_cli.unit_files(input.text, input.units, package),
+            ),
+        }
+        return interface_view.show_source(id, files, selection, json)
+    }
+    let shown = match take held {
+        Content(content) => content_interface(content)?,
+        Standard => compiler_flags_cli.installed_standard()?,
+        Checkout(input: take input, package: package) => {
+            let info = inspect_input(input)?
+            check.library_interface(info.module, package)
+                ?=> |r| driver_call.format_refusal(info.module, r)
+        },
+    }
+    interface_view.show(shown, selection, json)
+}
+
+// An archive and a dependency hold verified content, so they are read from that content alone.
+// A directory wins over a dependency of the same name.
+fn operand(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    path: String,
+    packages: compiler_flags_core.PackageSource,
+) -> Result[Operand, String] waits {
     if string.ends_with(path, ".hpkg") {
         let raw = compiler_flags_cli.read_any_file(d, path, pkg_archive_core.ARCHIVE_LIMIT)?
         let archive = pkg_archive_core.verify_installed_archive(
@@ -632,7 +685,7 @@ fn operand_interface(
             ?=> |why| "archive \(path): \(why)"
         for (root, content) in archive.entries {
             if std.digest.digest_eq(root, archive.head) {
-                return content_interface(content)
+                return Ok(Content(clone(content)))
             }
         }
         return Error("archive \(path): archive has no head entry")
@@ -666,17 +719,13 @@ fn operand_interface(
         }
         package = found
         if found == check.STD_PACKAGE {
-            return compiler_flags_cli.installed_standard()
+            return Ok(Standard)
         }
-        if let Some(content) = captured_content(raw, input.packages[int.widen(found)].id)? {
-            return content_interface(content)
+        if let Some(take content) = captured_content(raw, input.packages[int.widen(found)].id)? {
+            return Ok(Content(take content))
         }
     }
-    let info = inspect_input(input)?
-    Ok(
-        check.library_interface(info.module, package)
-            ?=> |r| driver_call.format_refusal(info.module, r),
-    )
+    Ok(Checkout(input: take input, package))
 }
 
 /// Whether the directory `path` has a manifest, readable or not. The caller's read reports one that
@@ -719,6 +768,21 @@ fn captured_content(
         }
     }
     Ok(None)
+}
+
+fn content_files(content: pkg_archive_core.DecodedContent) -> List[interface_view.SourceFile] {
+    let mut files: List[interface_view.SourceFile] = []
+    for file in pkg_archive_core.content_sources(content) {
+        list.push(
+            mut files,
+            interface_view.SourceFile(
+                path: "\(content.id)/\(file.path)",
+                module: clone(file.module),
+                text: clone(file.body),
+            ),
+        )
+    }
+    take files
 }
 
 fn content_interface(content: pkg_archive_core.DecodedContent) -> Result[String, String] {

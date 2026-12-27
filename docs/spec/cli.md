@@ -1880,6 +1880,17 @@ Workspace JSON is available for tests, including
 `--metrics`, `--manifest`,
 and `--logical-charge-report`, which name one package or one output.
 
+### Inspecting source
+
+`hirsel inspect --source` prints source text where `--interface` prints signatures. It takes the
+same operands and `--module`, `--filter` and `--json`. Each top-level declaration, private ones
+included, is printed whole with its documentation comment and attributes, after a
+`// FILE:LINE` line. `--filter` reads a declaration's path, documentation, attributes and
+signature, not its body. FILE is relative to the library root for `std` and `core`. With
+`--json`, `result` has the `package` and its `declarations`, each with a `definition`, `path`,
+`line` and `source`. A selection with more than 65536 bytes of source is refused with exit 1 and
+its size, before any of it is printed. The package need not check.
+
 ### Library sources
 
 `--libraries ROOT` names a library root: `ROOT/core`, `ROOT/std` and, under
@@ -1891,7 +1902,11 @@ and `--logical-charge-report`, which name one package or one output.
 extra, by name. Testing an edit of core takes a toolchain built from the edited tree.
 `inspect --std` prints the
 standard library this toolchain holds, or `ROOT/std` with `--libraries`; `inspect --core` prints
-the core library in the installed toolchain directory, or `ROOT/core` with `--libraries`. Every command that
+the core library in the installed toolchain directory, or `ROOT/core` with `--libraries`.
+`inspect std.MODULE` and `inspect std.MODULE.NAME` are short for `inspect --std --module MODULE`
+and `inspect --std --module MODULE --filter NAME`; `core.` selects core the same way. The longest
+module path that begins the operand is its module. A file or directory of that name wins, and
+a name that matches no declaration is refused. Every command that
 resolves a package (`check`, `fix`, `build`, `run`, `test`, `inspect`, `lock`, `update`, `remove`,
 `pack`, `vendor`, `publish` and the others that take `--libraries`) binds toolchain packages by one rule:
 
@@ -3385,7 +3400,10 @@ its own [layout](../PLACES.md). `new` prints the files it created and the comman
 run next.
 
 A directory argument such as `app` or `examples/app` creates `local/app` at
-version `1.0.0`. A relative argument with a dotted first component followed
+version `1.0.0`. An absolute directory names its package: `hirsel new /srv/work/notes`
+creates `local/notes` at version `1.0.0`, and any missing directories above it. Its last
+component must be a lowercase letter followed by lowercase letters, digits or `_`, at most 64
+in all, and no component may be a symbolic link. `--place` and `hirsel init` take a relative directory only. A relative argument with a dotted first component followed
 by `/` is read as a [scoped package name](packages.md#1-canonical-library-content).
 For example, `hirsel new github.com/sam/json` creates `json/` with package
 name `github.com/sam/json` at version `0.1.0`. An invalid scoped name is refused
