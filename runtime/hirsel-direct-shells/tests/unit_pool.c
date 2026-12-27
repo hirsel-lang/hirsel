@@ -243,6 +243,18 @@ static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Wo
     return 0;
 }
 
+enum { BURST = 48, WAVES = 8 };
+static atomic_uint burst[4];
+
+// Hold every stack of a wave until all are dirty. The units then finish back to
+// back, so a worker has to pass on stacks that it reset, and none it did not.
+static uint8_t burst_frame(Word ctx, Word *result, Word *input) {
+    assert(!sparse_frame(ctx, result, input));
+    atomic_fetch_add(&burst[*input], 1);
+    while (atomic_load(&burst[*input]) < BURST) assert(hirsel_core_direct_yield(ctx));
+    return 0;
+}
+
 static uint8_t cache_turns(Word ctx, Word *result, Word *input) {
     Word initial = budget(ctx);
     meet();
@@ -275,6 +287,12 @@ static uint8_t cache_turns(Word ctx, Word *result, Word *input) {
         assert(s.task && !s.status);
         retired[*input][round] = collect(ctx, s.task);
         assert(budget(ctx) == initial);
+    }
+    for (Word wave = 0; wave < WAVES; ++wave) {
+        Word units[BURST];
+        atomic_store(&burst[*input], 0);
+        for (unsigned i = 0; i < BURST; ++i) units[i] = launch(ctx, burst_frame, *input, 4096);
+        for (unsigned i = 0; i < BURST; ++i) assert(collect(ctx, units[i]));
     }
     *result = *input;
     return 0;

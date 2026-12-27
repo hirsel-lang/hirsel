@@ -403,6 +403,58 @@ fn flush_worker_stacks(root: u64, w: u64) noalloc {
     }
 }
 
+// Units that finish back to back take no stacks, so their worker's list fills
+// up. Reset the quarantined stacks with one call and share them. With none,
+// share clean ones, or borrow slots again after a sleep returned them.
+@private_kernel
+fn spill_worker_stacks(root: u64, w: u64) noalloc {
+    let owner = rt.borrow_mut(Worker, w)
+    let n = owner.dirty_count
+    let local = worker_pages(w, 10)
+    if n != 0 {
+        let head = owner.dirty_stacks
+        owner.dirty_stacks = 0
+        owner.dirty_count = 0
+        let obs = rt.borrow(DirectContext, root).block_observer
+        rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) - n, Relaxed)
+        let ignored = flush_dirty_batch(root, head, n, obs, false, 0)
+    } else {
+        let bin = task_stack_cache(root)
+        let list = rt.borrow_mut(WorkerPages, local)
+        lock(bin)
+        if list.head != 0 {
+            let mut moved = 0
+            let mut more = true
+            while moved < 4 && list.head != 0 && more {
+                let stack = pop_page(root, 10, local)
+                more = keep_locked(root, 10, bin, stack)
+                if more {
+                    moved = moved + 1
+                } else {
+                    push_page(root, 10, local, stack)
+                }
+            }
+        } else if list.limit == 0u32 {
+            let used = stack_cached_count(bin)
+            let limit = shared_limit(bin, 10)
+            let room = if used < limit {
+                limit - used
+            } else {
+                0
+            }
+            let grant = if room < 8 {
+                room
+            } else {
+                8
+            }
+            let lent = lent_slot(bin, 10)
+            rt.store64(lent, rt.load64(lent) + grant)
+            list.limit = rt.u32(grant)
+        }
+        unlock(bin)
+    }
+}
+
 @private_kernel
 fn keep_stack(root: u64, stack: u64, local: u64) -> bool noalloc {
     if rt.borrow(DirectContext, root).owns_pool == 0 {
@@ -825,6 +877,18 @@ fn take_stack(ctx: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn nothing_ready(ctx: u64, t: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let q_head = rt.borrow(TaskQueue, queue(ctx)).head
+    q_head == 0
+        || (
+            cx.test_run == 0
+                && rt.borrow(DirectTask, t).waiter == 0
+                && q_head == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
+        )
+}
+
+@private_kernel
 fn retire_stack(ctx: u64, t: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
     let tv = rt.borrow(DirectTask, t)
@@ -855,6 +919,13 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
             0
         }
         let batch = reserve > warm && batch_reset_enabled()
+        if batch
+            && depth == 0
+            && local != 0
+            && rt.atomic_load32(local, Relaxed) >= rt.u64(rt.borrow(WorkerPages, local).limit)
+            && nothing_ready(ctx, t) {
+            spill_worker_stacks(root, w)
+        }
         // Suspension depth cannot rule out a deep, already returned frame.
         // Quarantine shallow stacks until reset succeeds, even at depth zero.
         if reserve > warm
@@ -880,15 +951,9 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
             if obs != 0 {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
             }
-            let q_head = rt.borrow(TaskQueue, queue(ctx)).head
-            let flush_now = q_head == 0
-                || (
-                    cx.test_run == 0
-                        && tv.waiter == 0
-                        && q_head == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
-                )
             let single = rt.borrow(DirectContext, root).owns_pool == 0
             let batch_head = rt.stack_alloc(8, 8)
+            let flush_now = nothing_ready(ctx, t)
             let mut dirty_n = 0
             let mut flush_n = 0
             if single {
