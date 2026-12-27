@@ -1463,9 +1463,9 @@ kind-14 entry parameter must match the name in the OsConfig row at byte
 200 (count at 208). Before opening other grants the host consumes
 `HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
 descriptor starts with that entry Cred (set 5, ordinal 0) with the grant's
-exact policy text,
-or with the first labelled record when no `Cred` is granted. Missing or
-mismatched rights refuse launch with status 103.
+exact policy text, when one is granted. Then comes each sealed Secret in
+parameter order (set 4, its place among the Secret parameters), and then the
+labelled records. Missing or mismatched rights refuse launch with status 103.
 There is no served Cred.
 
 Any other source text is live and takes policy `mac` or `kdf`, each with an
