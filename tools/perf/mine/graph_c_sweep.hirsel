@@ -1,0 +1,259 @@
+pub const TOP: u64 = 10
+
+pub fn repositories() -> List[String] {
+    [
+        "store",
+        "http",
+        "json",
+        "parquet",
+        "git",
+        "hjq",
+        "regex",
+        "quic",
+        "physics",
+        "codecs",
+        "compiler",
+    ]
+}
+
+/// The native replay and its graph digest come from the same uninstrumented build.
+/// Both drivers print one line covering status, work units and the result digest.
+pub type HotFunction: codec {
+    repo: String,
+    symbol: String,
+    share: f64,
+    graph: String,
+    native_graph_sha256: String,
+    native_executable: String,
+    driver_c: String,
+    args: List[String],
+    expected_stdout: String,
+}
+
+pub type Comparison: codec {
+    repo: String,
+    symbol: String,
+    graph_sha256: String,
+    share: f64,
+    measurement: interleave.InterleavedSummary,
+    realised: f64,
+    leverage: f64,
+}
+
+pub type Refusal: codec {
+    repo: String,
+    symbol: String,
+    reason: String,
+}
+
+pub type Report: codec {
+    ranked: List[Comparison],
+    no_gain: List[Comparison],
+    refused: List[Refusal],
+    missing_repos: List[String],
+}
+
+fn hotter(a: HotFunction, b: HotFunction) -> Order {
+    if a.share > b.share {
+        Less
+    } else if a.share < b.share {
+        Greater
+    } else {
+        order.compare(a.symbol, b.symbol)
+    }
+}
+
+pub fn select(profiles: List[HotFunction]) -> Result[List[HotFunction], String] {
+    let targets = repositories()
+    if list.is_empty(profiles) {
+        return Error("missing graph profiles")
+    }
+    for p in profiles {
+        if !list.contains(targets, p.repo)
+            || string.trim(p.symbol) == ""
+            || !(p.share > 0.0 && p.share <= 1.0) {
+            return Error("invalid hot function \(p.repo)/\(p.symbol) or profile share")
+        }
+    }
+    let mut selected: List[HotFunction] = []
+    for repo in targets {
+        let mut top: List[HotFunction] = []
+        let mut seen: Map[String, bool] = map.new()
+        for p in profiles {
+            if p.repo != repo {
+                continue
+            }
+            if map.contains(seen, p.symbol) {
+                return Error("duplicate profile for \(repo)/\(p.symbol)")
+            }
+            map.insert(mut seen, clone(p.symbol), true)
+            if list.len(top) < TOP || hotter(p, top[TOP - 1]) == Less {
+                list.push(mut top, clone(p))
+                list.sort(mut top, hotter)
+                if list.len(top) > TOP {
+                    let _ = list.pop(mut top)
+                }
+            }
+        }
+        for item in top {
+            list.push(mut selected, clone(item))
+        }
+    }
+    Ok(selected)
+}
+
+pub fn validate(p: HotFunction) -> Result[(), String] {
+    if !(p.share > 0.0 && p.share <= 1.0) {
+        return Error("invalid profile share")
+    }
+    if string.trim(p.graph) == ""
+        || std.sha256.hex(string.as_bytes(p.graph)) != p.native_graph_sha256 {
+        return Error("native replay does not match the graph dump")
+    }
+    if !string.starts_with(p.native_executable, "/")
+        || string.trim(p.driver_c) == ""
+        || string.trim(p.expected_stdout) == "" {
+        return Error("need absolute native replay path, C driver and expected output")
+    }
+    Ok(())
+}
+
+pub fn compare(
+    p: HotFunction,
+    cpu: u64,
+    load1_milli: u64,
+    pairs: List[veins.Pair],
+) -> Result[Comparison, String] {
+    validate(p)?
+    let mut samples: List[interleave.PairSample] = []
+    for pair in pairs {
+        veins.verify(pair)?
+        if pair.hirsel.stdout != p.expected_stdout {
+            return Error("replay differs from captured result")
+        }
+        let round = list.len(samples)
+        list.push(
+            mut samples,
+            interleave.PairSample(
+                round,
+                a_cycles: pair.hirsel.cycles,
+                b_cycles: pair.peer.cycles,
+                a_instructions: pair.hirsel.instructions,
+                b_instructions: pair.peer.instructions,
+                a_digest: clone(pair.hirsel.stdout),
+                b_digest: clone(pair.peer.stdout),
+            ),
+        )
+    }
+    let measurement = interleave.evaluate_interleaved_ab(
+        "\(p.repo)/\(p.symbol)",
+        cpu,
+        load1_milli,
+        samples,
+        interleave.DEFAULT_MAX_MAD,
+    )
+    if measurement.cycles_qualification != interleave.Qualified {
+        return Error(clone(measurement.reason))
+    }
+    let realised = 1.0 - measurement.median_cycle_ratio
+    let leverage = -std.float.ln((1.0 - p.share) + p.share * measurement.median_cycle_ratio)
+    Ok(Comparison(
+        repo: clone(p.repo),
+        symbol: clone(p.symbol),
+        graph_sha256: clone(p.native_graph_sha256),
+        share: p.share,
+        measurement,
+        realised,
+        leverage,
+    ))
+}
+
+fn compile_and_measure(
+    ctx: veins.Host,
+    p: HotFunction,
+    load1_milli: u64,
+) -> Result[Comparison, String] waits {
+    validate(p)?
+    let path = "graph-\(p.native_graph_sha256)"
+    let _ = std.dir.create_dir_all(ctx.scratch, path) ?=> |_| "cannot create \(path)"
+    let (unit, _) = veins.command(ctx, path, "graph-c", [], p.graph)?
+    if string.trim(unit) == "" {
+        return Error("empty graph-c translation")
+    }
+    let args: List[
+        String,
+    ] = ["-std=c11", "-O3", "-ffp-contract=off", "-x", "c", "-", "-lm", "-o", "kernel"]
+    let _ = veins.command(ctx, path, "clang", args, "\(unit)\n\(p.driver_c)\n")?
+    let mut pairs: List[veins.Pair] = []
+    for _ in 0u64 .. interleave.MIN_INTERLEAVED_ROUNDS {
+        let pair = veins.paired(ctx, path, p.native_executable, "./kernel", p.args)?
+        if pair.hirsel.stdout != p.expected_stdout {
+            return Error("replay differs from captured result")
+        }
+        list.push(mut pairs, take pair)
+    }
+    compare(p, ctx.core.cpu_id, load1_milli, pairs)
+}
+
+fn by_leverage(a: Comparison, b: Comparison) -> Order {
+    if a.leverage > b.leverage {
+        Less
+    } else if a.leverage < b.leverage {
+        Greater
+    } else if a.repo != b.repo {
+        order.compare(a.repo, b.repo)
+    } else {
+        order.compare(a.symbol, b.symbol)
+    }
+}
+
+pub fn rank(results: List[Comparison]) -> List[Comparison] {
+    let mut winners: List[Comparison] = []
+    for r in results {
+        if r.realised > 0.0 {
+            list.push(mut winners, clone(r))
+        }
+    }
+    list.sort(mut winners, by_leverage)
+    winners
+}
+
+pub fn run(
+    ctx: veins.Host,
+    profiles: List[HotFunction],
+    load1_milli: u64,
+) -> Result[Report, String] waits {
+    if !ctx.core.is_pcore {
+        return Error("graph-c requires a selected P-core")
+    }
+    let selected = select(profiles)?
+    let mut present: List[String] = []
+    let mut results: List[Comparison] = []
+    let mut no_gain: List[Comparison] = []
+    let mut refused: List[Refusal] = []
+    for p in selected {
+        list.push(mut present, clone(p.repo))
+        match compile_and_measure(ctx, p, load1_milli) {
+            Ok(row) => {
+                if row.realised > 0.0 {
+                    list.push(mut results, take row)
+                } else {
+                    list.push(mut no_gain, take row)
+                }
+            },
+            Error(
+                reason,
+            ) => list.push(
+                mut refused,
+                Refusal(repo: clone(p.repo), symbol: clone(p.symbol), reason),
+            ),
+        }
+    }
+    let mut missing_repos: List[String] = []
+    for repo in repositories() {
+        if !list.contains(present, repo) {
+            list.push(mut missing_repos, clone(repo))
+        }
+    }
+    Ok(Report(ranked: rank(results), no_gain, refused, missing_repos))
+}
