@@ -350,6 +350,8 @@ HirselCoreAllocation hirsel_core_frame_admit(const HirselCoreContext *, uint64_t
 void hirsel_core_frame_refund(const HirselCoreContext *, uint64_t bytes);
 HirselCoreAllocation hirsel_core_admit_lent_frame(const HirselCoreContext *, uint8_t *frame, size_t bytes, uint64_t charge, bool charge_overflow);
 HirselCoreAllocation hirsel_core_alloc_private_bytes(const HirselCoreContext *, size_t bytes, uint64_t charge, bool charge_overflow);
+HirselCoreAllocation hirsel_core_alloc_dirty(const HirselCoreContext *, HirselCoreLimitRecord *, size_t bytes,
+    size_t alignment, uint64_t charge, bool charge_overflow, uint8_t kind);
 HirselCoreAllocation hirsel_core_alloc_byte_head(const HirselCoreContext *, size_t bytes, uint64_t charge, bool charge_overflow);
 HirselCoreAllocation hirsel_core_alloc_byte_tail(const HirselCoreContext *, uint8_t *head, size_t bytes, uint64_t charge, bool charge_overflow);
 HirselCoreAllocation hirsel_core_alloc_file_buffer(const HirselCoreContext *, size_t bytes, uint64_t charge, bool charge_overflow);
