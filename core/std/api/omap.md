@@ -7,20 +7,20 @@ persistent B+ tree with maximum fan-out 32 and minimum non-root occupancy 16.
 `new` allocates nothing, `snapshot` shares the root in O(1) without allocation,
 and `len` reads its entry count. `get`, `first` and `last` borrow one version.
 An update returns a new version while every held version retains its contents.
-Each leaf holds a contiguous list of Arc[Entry[K,V]] rows. Path copying
+The types decide how a node holds its entries. A key is flat when `plain[K]` holds and it is
+at most 16 bytes. Every node then keeps its keys in one list: a leaf its entries' keys, a branch
+the least key of each child. When V is plain and at most 64 bytes as well, a leaf keeps its values in
+a second list and an entry has no allocation of its own. Any other leaf holds a contiguous list
+of Arc[Entry[K,V]] rows, beside its flat keys if it has them, and path copying
 shares each unchanged row without copying its key or value. Unique node
-holders keep in-place editing, including the left half of a split. Branches
+holders keep in-place editing, including the left half of a split. Branches whose keys are not flat
 share an Arc of separator holders while boundaries stay unchanged. New
 separators retain their minimum leaf row; decoded separators retain the
 supplied key in an Arc, preserving the decoder's exact input. Rebuilding
-separators shares these holders without copying payloads. A node whose keys
-are at most 16 bytes and copy without allocating also repeats them in one flat
-list, which its search reads instead of the holders. The copy itself decides:
-it runs under `isolate` with no bytes beyond the list's own, so a node with a
-key that owns storage keeps no list and never copies a key payload. Branch search uses
-an upper bound and leaf search uses a lower bound, with a right-edge probe. Both search
+separators shares these holders without copying payloads. Branch search uses
+an upper bound and leaf search uses a lower bound. Both search
 a flat list for its last key at or below the wanted one, without a jump on key order.
-Splits and merges transfer or share row holders. Resources fail the ordinary `shareable` bound.
+Splits and merges copy or move flat entries and share row holders. Resources fail the ordinary `shareable` bound.
 Versions are sendable; last-holder release frees unreachable nodes and payloads
 through the existing constant-stack Arc worklist.
 
@@ -30,7 +30,7 @@ last issued u64, shared across all branches. Every new node receives the next
 id after its children; an exhausted counter raises checked Overflow. Both forms
 borrow m, so a raised Capacity leaves the input version valid. Failed attempts
 may consume ids, which must never be reused. Insertion moves the key and value
-into one shared row.
+into the leaf's lists or into one shared row.
 
 `remove_sorted(mut ids,m,keys)` removes every key of a strictly increasing
 list in one pass and borrows m. A node on the path of several removed keys is
@@ -40,12 +40,12 @@ the result shares m's root and issues no ids. Capacity leaves m valid.
 
 `insert_owned(mut ids,take m,take k,take v)` is a separate consuming update.
 At a unique Arc, `arc.with_unique` lends the payload for in-place edits.
-An overwrite whose entire path and row are unique moves the raw inputs only
-after acquiring those borrows, then completes without allocation. Other
-updates first move the inputs into one shared row.
+An overwrite whose entire path is unique completes without allocation when the leaf
+holds its values or the row is unique too. An insertion into a flat leaf allocates only
+when a list must grow; into any other leaf it also allocates the new row.
 The node stays allocated, including the left half of a split; a split allocates
-only the new sibling. Shared nodes use path copying. Branches retain their shared
-separator block while boundaries stay unchanged and rebuild it when they change.
+only the new sibling. Shared nodes use path copying. Branches whose keys are not flat retain
+their shared separator block while boundaries stay unchanged and rebuild it when they change.
 Capacity consumes the draft m. Keep an independent snapshot for rollback.
 Every held version and its node ids stay unchanged.
 
@@ -60,10 +60,11 @@ draft m. Keep an independent snapshot for rollback.
 
 Both insert forms return `(map, Option[Replaced[K,V]])`. New keys return
 `None`. Replacements return the value that was stored before the update, from
-the insertion descent without a second lookup or payload clone. Read it with
-`replaced_value(old) -> View[V] in old`. The opaque, sendable result moves the old value out of a unique row or
+the insertion descent without a second lookup. Read it with
+`replaced_value(old) -> View[V] in old`. The opaque, sendable result holds a flat value
+itself, moves the old value out of a unique row, or
 retains just the old shared row through its Arc, independently of its leaf.
-It allocates no extra box. Snapshots keep their previous values. A caller
+It allocates no box and clones no owned payload. Snapshots keep their previous values. A caller
 uninterested in the entry can drop the second tuple field.
 
 | form | map input | success | Capacity | reason today |
@@ -95,16 +96,14 @@ Checkpoint writers use `root` for an Arc holder and `node_id`, `node_level`,
 nodes. Node level is zero at leaves. Leaf count is the number of key/value
 pairs; branch count is the number of children and their minimum keys. Keys,
 values and children outside their count return None. Branches have no values;
-leaves have no children. A node has stamp, depth, size, a row-holder list, a flat key list,
-a child-holder list and an optional shared separator list. Leaves have rows and no children or separators;
-branches have children and separators and no rows. The logical node charge is
-136 bytes, plus list backing capacities. Each row pays one counted allocation
-for K and V and their owned payloads; shared holders never charge those payloads
-again. A full u64/u64 leaf charges 1416 bytes: 136 for the node, 256 for its
-32 holders, 256 for its flat keys and 32 times 24 for its rows. Sharing reduces path-copy work and
-payload duplication at the cost of one allocation per stored row. Consuming
-updates reserve spare leaf slots explicitly; fan-out by count stays 32.
-Checkpoint views expose keys and values independently of their holders.
+leaves have no children. A node has stamp, depth, size, its cached storage, flat key, flat value
+and row-holder lists, a child-holder list and an optional shared separator list. The logical node
+charge is 160 bytes, plus list backing capacities. An entry held in the leaf costs its bytes in the
+two flat lists and nothing else, so a full u64/u64 leaf charges 672 bytes: 160 for the node, 256 for
+its keys and 256 for its values. `storage_charge` ignores the supplied widths for such a map. Each
+row pays one counted allocation for K and V and their owned payloads; shared holders never charge
+those payloads again. Consuming updates reserve spare leaf slots explicitly; fan-out by count stays 32.
+Checkpoint views expose keys and values independently of how a leaf holds them.
 
 A checkpoint cutoff can skip a whole subtree whose id is already persisted.
 `leaf(id,take keys,take values)` and `branch(id,take low_keys,take children)`
