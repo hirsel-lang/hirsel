@@ -1484,6 +1484,307 @@ static void verify_growth_zeroes_unwritten_tail(void) {
     hirsel_core_context_free(ctx);
 }
 
+#ifdef __x86_64__
+// The list routines a compiled task program links, from the assembly it takes them from.
+__asm__(".irp name, list_new, list_one_block, list_detach, list_reserve, list_try_reserve, free_list\n"
+        ".section .text.task_\\name,\"ax\"\n"
+        "task_\\name:\n"
+        ".endr\n"
+        ".include \"tools/self-hosting/tasks-x86_64.s\"\n"
+        ".irp name, list_new, list_one_block, list_detach, list_reserve, list_try_reserve, free_list\n"
+        ".section .text.task_\\name\n"
+        "task_\\name\\()_end:\n"
+        ".endr\n"
+        ".section .text.call_routine,\"ax\"\n"
+        // call_routine(ctx, routine, words): the context goes in r14.
+        "call_routine:\n"
+        "push r14\n"
+        "mov r14, rdi\n"
+        "mov rax, rsi\n"
+        "mov r10, rdx\n"
+        "mov rdi, [r10]\n"
+        "mov rsi, [r10 + 8]\n"
+        "mov rdx, [r10 + 16]\n"
+        "mov rcx, [r10 + 24]\n"
+        "mov r8, [r10 + 32]\n"
+        "mov r9, [r10 + 40]\n"
+        "call rax\n"
+        "pop r14\n"
+        "ret\n"
+        ".att_syntax\n.text\n");
+
+typedef struct { uint64_t value, status; } Answer;
+extern Answer call_routine(Context *, const void *routine, const uint64_t *words);
+#define ROUTINE(name) extern unsigned char name[], name##_end[];
+ROUTINE(task_list_new)
+ROUTINE(task_list_one_block)
+ROUTINE(task_list_detach)
+ROUTINE(task_list_reserve)
+ROUTINE(task_list_try_reserve)
+ROUTINE(task_free_list)
+#undef ROUTINE
+#define CALL(ctx, routine, ...) call_routine(ctx, routine, (uint64_t[6]){__VA_ARGS__})
+
+static bool no_memory;
+static struct { uint64_t count, requested, available; } raised;
+
+static void *list_alloc_small(Context *ctx, uint64_t n, uint64_t charge) {
+    return no_memory ? NULL : hirsel_core_alloc_small(ctx, n, charge);
+}
+
+static Allocation list_alloc_dirty(Context *ctx, HirselCoreLimitRecord *payer, uint64_t n, uint64_t a,
+                                   uint64_t charge, bool overflow, uint8_t kind) {
+    if (no_memory) return (Allocation){0};
+    return hirsel_core_alloc_dirty(ctx, payer, n, a, charge, overflow, kind);
+}
+
+static void list_raise(Context *ctx, uint64_t site, uint64_t requested, uint64_t available) {
+    assert(ctx && !site);
+    raised.count++;
+    raised.requested = requested;
+    raised.available = available;
+}
+
+// What the placer does: the imports in instruction order, and the one call between routines.
+static void link_list_routines(void) {
+    enum { SMALL, ALLOC, DIRTY, FREE_SMALL, FREE_MISS, FREE_VALUE, REFUND, RAISE };
+    static void *imports[] = {
+        (void *)list_alloc_small, (void *)hirsel_core_alloc, (void *)list_alloc_dirty,
+        (void *)hirsel_core_free_small, (void *)hirsel_core_free_miss,
+        (void *)hirsel_core_free_value, (void *)hirsel_core_refund, (void *)list_raise};
+    const struct { unsigned char *at, *end; int count, rows[6]; } routines[] = {
+        {task_list_new, task_list_new_end, 3, {SMALL, ALLOC, RAISE}},
+        {task_list_one_block, task_list_one_block_end, 4, {SMALL, DIRTY, FREE_VALUE, RAISE}},
+        {task_list_detach, task_list_detach_end, 4, {SMALL, DIRTY, REFUND, RAISE}},
+        {task_list_reserve, task_list_reserve_end, 6,
+         {SMALL, DIRTY, FREE_SMALL, FREE_MISS, REFUND, RAISE}},
+        {task_list_try_reserve, task_list_try_reserve_end, 3, {DIRTY, FREE_VALUE, REFUND}},
+        {task_free_list, task_free_list_end, 6,
+         {FREE_SMALL, FREE_SMALL, FREE_MISS, FREE_MISS, FREE_SMALL, FREE_MISS}}};
+    for (size_t i = 0; i < sizeof routines / sizeof *routines; ++i) {
+        unsigned char *from = (unsigned char *)((uintptr_t)routines[i].at & ~(uintptr_t)4095);
+        const size_t size = (size_t)(routines[i].end - from);
+        assert(!mprotect(from, size, PROT_READ | PROT_WRITE | PROT_EXEC));
+        int found = 0;
+        for (unsigned char *p = routines[i].at; p + 5 <= routines[i].end; ++p) {
+            int32_t by;
+            if (!memcmp(p, "\xff\x15\0\0\0", 6)) {
+                assert(found < routines[i].count);
+                by = (int32_t)((unsigned char *)(imports + routines[i].rows[found++]) - (p + 6));
+                memcpy(p + 2, &by, sizeof by);
+                p += 5;
+            } else if (!memcmp(p, "\xe8\0\0\0", 5)) {
+                by = (int32_t)(task_list_reserve - (p + 5));
+                memcpy(p + 1, &by, sizeof by);
+                p += 4;
+            }
+        }
+        assert(found == routines[i].count);
+        assert(!mprotect(from, size, PROT_READ | PROT_EXEC));
+    }
+}
+
+static bool one_block(const uint64_t *list) { return list[0] == (uint64_t)(list + 4); }
+
+static uint64_t *full_list(Context *ctx, uint64_t stride, uint64_t count, uint64_t logical) {
+    Answer made = CALL(ctx, task_list_one_block, stride, count, logical, 8);
+    uint64_t *list = (uint64_t *)made.value;
+    assert(!made.status && list[1] == count && list[2] == count);
+    assert(one_block(list) == (count && stride * count <= 2016));
+    for (uint64_t i = 0; i < stride * count; ++i) ((unsigned char *)list[0])[i] = (unsigned char)(i * 7);
+    return list;
+}
+
+static void assert_items(const void *data, uint64_t size) {
+    for (uint64_t i = 0; i < size; ++i) assert(((const unsigned char *)data)[i] == (unsigned char)(i * 7));
+}
+
+static void free_list(Context *ctx, uint64_t *list) {
+    assert(!CALL(ctx, task_free_list, (uint64_t)list).status);
+}
+
+// A block with no charge names no payer: its limit may be gone before the block is.
+static void assert_unpaid(const uint64_t *block) { assert(!block[-2] && !block[-1]); }
+
+static void *free_list_elsewhere(void *list) {
+    Context *other = hirsel_core_context_new(4096);
+    hirsel_core_task_bind(other);
+    free_list(other, list);
+    hirsel_core_context_free(other);
+    return NULL;
+}
+
+// A charge is round8(capacity * logical size). It goes back to the limit that admitted it, which
+// for a limit already left is the one around it.
+static void verify_one_block_lists(void) {
+    enum { ROOT = 1 << 20, ROOM = 65536 };
+    Context *ctx = block_context(ROOT);
+    hirsel_core_task_bind(ctx);
+    static const struct { uint64_t stride, count, alignment; bool one; } edges[] = {
+        {1, 1, 1, true},     {1, 2016, 1, true},   {1, 2017, 1, false}, {8, 252, 8, true},
+        {8, 253, 8, false},  {1, 480, 1, true},    {1, 481, 1, true},   {32, 63, 32, true},
+        {64, 31, 64, false}, {8, 0, 8, false}};
+    for (size_t i = 0; i < sizeof edges / sizeof *edges; ++i) {
+        const uint64_t size = edges[i].stride * edges[i].count, charge = (size + 7) & ~7UL;
+        assert(hirsel_core_limit_enter(ctx, charge).pointer);
+        Answer made = CALL(ctx, task_list_one_block, edges[i].stride, edges[i].count, edges[i].stride,
+                           edges[i].alignment);
+        uint64_t *list = (uint64_t *)made.value;
+        assert(!made.status && list[1] == edges[i].count && list[2] == edges[i].count);
+        assert(one_block(list) == edges[i].one && !list[0] == !size && list[3] == charge);
+        assert(!size || list[0] % edges[i].alignment == 0);
+        if (size) memset((void *)list[0], 0xa5, size);
+        assert_room(ctx, 0);
+        free_list(ctx, list);
+        assert_room(ctx, charge);
+        hirsel_core_limit_exit(ctx);
+        assert_room(ctx, ROOT);
+        if (!charge) continue;
+        assert(hirsel_core_limit_enter(ctx, charge - 1).pointer);
+        raised.count = 0;
+        made = CALL(ctx, task_list_one_block, edges[i].stride, edges[i].count, edges[i].stride,
+                    edges[i].alignment);
+        assert(made.status == 255 && raised.count == 1);
+        assert(raised.requested == charge && raised.available == charge - 1);
+        assert_room(ctx, charge - 1);
+        hirsel_core_limit_exit(ctx);
+    }
+    raised.count = 0;
+    assert(CALL(ctx, task_list_one_block, 16, 1UL << 60, 16, 8).status == 255);
+    assert(raised.count == 1 && raised.requested == UINT64_MAX && raised.available == ROOT);
+    // A refused list leaves no header behind: they would have filled the first one's slab.
+    uint64_t *ends[2] = {(uint64_t *)CALL(ctx, task_list_new, 0).value};
+    for (int i = 0; i < 2 * MOST_SLOTS; ++i)
+        assert(CALL(ctx, task_list_one_block, 8, ROOT, 8, 8).status == 255);
+    ends[1] = (uint64_t *)CALL(ctx, task_list_new, 0).value;
+    assert(slabs_holding(ends, 2) == 1);
+    free_list(ctx, ends[0]);
+    free_list(ctx, ends[1]);
+    no_memory = true;
+    raised.count = 0;
+    assert(CALL(ctx, task_list_one_block, 8, 4, 8, 8).status == 255 && raised.count == 1);
+    no_memory = false;
+    assert_room(ctx, ROOT);
+
+    // Growth admits from the open limit and refunds the limit around it, once.
+    for (int fallible = 0; fallible < 2; ++fallible) {
+        assert(hirsel_core_limit_enter(ctx, ROOM).pointer);
+        uint64_t *few = full_list(ctx, 8, 4, 5), *many = full_list(ctx, 8, 252, 8);
+        assert_room(ctx, ROOM - 24 - 2016);
+        assert(hirsel_core_limit_enter(ctx, 40 + 4031).pointer);
+        uint64_t refusal[2] = {0};
+        raised.count = 0;
+        if (fallible) {
+            assert(!CALL(ctx, task_list_try_reserve, (uint64_t)few, 8, 1, 5, 4, (uint64_t)refusal).value);
+            Answer no = CALL(ctx, task_list_try_reserve, (uint64_t)many, 8, 1, 8, 4, (uint64_t)refusal);
+            assert(no.value == 1 && refusal[0] == 4032 && refusal[1] == 4031 && !raised.count);
+        } else {
+            Answer at = CALL(ctx, task_list_reserve, (uint64_t)few, 8, 1, 5, 4, 8);
+            assert(!at.status && at.value == few[0] + 32 && few[1] == 5);
+            Answer no = CALL(ctx, task_list_reserve, (uint64_t)many, 8, 1, 8, 4, 8);
+            assert(no.status == 255 && raised.requested == 4032 && raised.available == 4031);
+        }
+        assert(few[2] == 8 && few[3] == 40 && !one_block(few));
+        assert_unpaid(few);
+        assert(one_block(many) && many[1] == 252 && many[2] == 252 && many[3] == 2016);
+        assert_items((void *)few[0], 32);
+        assert_items((void *)many[0], 2016);
+        assert_room(ctx, 4031);
+        hirsel_core_limit_exit(ctx);
+        assert_room(ctx, ROOM - 40 - 2016);
+        if (fallible)
+            assert(!CALL(ctx, task_list_try_reserve, (uint64_t)many, 8, 1, 8, 4, (uint64_t)refusal).value);
+        else
+            assert(!CALL(ctx, task_list_reserve, (uint64_t)many, 8, 1, 8, 4, 8).status);
+        assert_items((void *)many[0], 2016);
+        assert_room(ctx, ROOM - 40 - 4032);
+        free_list(ctx, few);
+        assert_room(ctx, ROOM - 4032);
+        free_list(ctx, many);
+        assert_room(ctx, ROOM);
+        hirsel_core_limit_exit(ctx);
+        assert_room(ctx, ROOT);
+    }
+
+    // A limit is left while lists it paid for live on: released, grown and moved apart.
+    assert(hirsel_core_limit_enter(ctx, 80 + 88 + 800).pointer);
+    uint64_t *kept = full_list(ctx, 8, 10, 8), *grown = full_list(ctx, 8, 11, 8);
+    uint64_t *moved = full_list(ctx, 8, 100, 8);
+    assert_room(ctx, 0);
+    moved[1] = 70;
+    // No room is needed to move the items apart.
+    raised.count = 0;
+    assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && !raised.count);
+    assert_unpaid(moved);
+    assert(!one_block(moved) && moved[1] == 70 && moved[2] == 70 && moved[3] == 560);
+    assert_items((void *)moved[0], 560);
+    assert_room(ctx, 240);
+    const uint64_t data = moved[0];
+    assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && moved[0] == data);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, ROOT - 80 - 88 - 560);
+    free_list(ctx, kept);
+    assert_room(ctx, ROOT - 88 - 560);
+    assert(!CALL(ctx, task_list_reserve, (uint64_t)grown, 8, 1, 8, 4, 8).status);
+    assert_room(ctx, ROOT - 176 - 560);
+    moved[0] = 0;
+    hirsel_core_free_value(ctx, (void *)data, 560);
+    assert_room(ctx, ROOT - 176);
+    free_list(ctx, moved);
+    free_list(ctx, grown);
+    assert_room(ctx, ROOT);
+
+    // A crossing adopts a block only if it is the one list_reserve makes for that capacity.
+    uint64_t *plain = (uint64_t *)CALL(ctx, task_list_new, 0).value;
+    assert(!CALL(ctx, task_list_reserve, (uint64_t)plain, 8, 70, 8, 0, 8).status);
+    moved = full_list(ctx, 8, 70, 8);
+    assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status);
+    const uint64_t *want = (uint64_t *)plain[0], *got = (uint64_t *)moved[0];
+    assert(got[-3] == want[-3] && got[-2] == want[-2] && got[-1] == want[-1] && got[-1]);
+    free_list(ctx, plain);
+    free_list(ctx, moved);
+
+    uint64_t *empty = full_list(ctx, 8, 4, 8);
+    empty[1] = 0;
+    assert(!CALL(ctx, task_list_detach, (uint64_t)empty, 8, 8, 8).status);
+    assert(!empty[0] && !empty[2] && !empty[3]);
+    assert_unpaid(empty);
+    assert_room(ctx, ROOT);
+    free_list(ctx, empty);
+
+    // Without memory for the move the list stays as it was, and the caller hears of it.
+    uint64_t *stuck = full_list(ctx, 8, 9, 8);
+    no_memory = true;
+    raised.count = 0;
+    assert(CALL(ctx, task_list_detach, (uint64_t)stuck, 8, 8, 8).status == 255 && raised.count == 1);
+    no_memory = false;
+    assert(one_block(stuck) && stuck[1] == 9 && stuck[2] == 9 && stuck[3] == 72);
+    assert_items((void *)stuck[0], 72);
+    assert_room(ctx, ROOT - 72);
+    free_list(ctx, stuck);
+    assert_room(ctx, ROOT);
+
+    // The kernel's own growth, which adapters use to answer into a program's list.
+    uint64_t *reply = full_list(ctx, 1, 101, 1);
+    assert(hirsel_core_grow_small_bytes(ctx, reply, 300, 304, 101, 104).pointer);
+    assert(!one_block(reply) && reply[2] == 300);
+    assert_unpaid(reply);
+    assert_items((void *)reply[0], 101);
+    assert_room(ctx, ROOT - 304);
+    reply[3] = 304;
+    free_list(ctx, reply);
+    assert_room(ctx, ROOT);
+
+    uint64_t *sent = full_list(ctx, 8, 30, 8);
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, free_list_elsewhere, sent));
+    assert(!pthread_join(worker, NULL));
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, ROOT);
+    hirsel_core_context_free(ctx);
+}
+#endif
+
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     observed = false;
@@ -1492,6 +1793,10 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
     assert(!probe.pointer);
     verify_free_small_miss(ctx, probe.capacity.available, SHORT_PATH);
+#ifdef __x86_64__
+    verify_one_block_lists();
+    hirsel_core_task_bind(ctx);
+#endif
     return 0;
 }
 
@@ -1508,6 +1813,10 @@ int main(int argc, char **argv) {
     verify_blocks();
     verify_dirty_list_storage();
     verify_growth_zeroes_unwritten_tail();
+#ifdef __x86_64__
+    link_list_routines();
+    verify_one_block_lists();
+#endif
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);

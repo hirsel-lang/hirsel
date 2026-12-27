@@ -20,6 +20,9 @@
 .equ LAST_CLASS, 184
 # A list header takes 32 bytes, so its blocks wait on this class's list.
 .equ HEADER_CLASS, 2
+# A list made in one block has its storage this far from its header.
+.equ LIST_STORAGE, 32
+.equ LIST_STORAGE_LIMIT, 2016
 .equ HEADER_FREE, FREE-STATE+8*HEADER_CLASS
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
@@ -1340,6 +1343,9 @@
     mov rax, [r15]
     test rax, rax
     je \fallback
+    lea rdx, [r15 + LIST_STORAGE]
+    cmp rax, rdx
+    je \fallback
     movzx edx, byte ptr [rax - 16]
     cmp edx, DIRECT_CLASS
     jne \fallback
@@ -1525,6 +1531,9 @@
     jne .Lcopy_tail
 .Lrelease:
     mov rdi, [r15]
+    lea rax, [r15 + LIST_STORAGE]
+    cmp rdi, rax
+    je .Lleave_storage
     release known=1, resolved=1
 .Lfirst:
     mov [r15], r9
@@ -1534,6 +1543,14 @@
     add rax, r12
     add [r15 + 8], rbx
     jmp .Lgrown
+    # The storage in the header's block stays with the header and is charged no more.
+.Lleave_storage:
+    lea rdi, [r15 - 16]
+    mov rsi, [rdi]
+    refund
+    xor eax, eax
+    mov [rdi + 8], rax
+    jmp .Lfirst
 .Loverflow:
     mov rax, -1
     jmp .Lrefuse
@@ -1558,6 +1575,148 @@
     jns .Lres_go
     jmp .Lres_trap
 
+.section .text.list_one_block,"ax"
+    # list_one_block(stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items
+    # as list_new and list_reserve leave it, with its storage in the header's block if it fits.
+    push r15
+    push r13
+    sub rsp, 24
+    mov r8, rdx
+    mov rax, rsi
+    mul rdi
+    jo .Lapart
+    lea r9, [rax - 1]
+    cmp r9, LIST_STORAGE_LIMIT
+    jae .Lapart
+    cmp rcx, 16
+    ja .Lapart
+    lea r9, [rax + LIST_STORAGE]
+    mov rax, rsi
+    mul r8
+    jo .Lapart
+    add rax, 7
+    jc .Lapart
+    and rax, -8
+    mov r15, rax
+    mov r13, rsi
+    mov rsi, r9
+.Ltake_block:
+    load_state rdi, rax
+    allocate r15, .Lone_denied, 40, zero=0, resolved=1
+    xor edx, edx
+    mov [rax + 24], rdx
+    test r13, r13
+    je .Lreserve_apart
+    lea rcx, [rax + LIST_STORAGE]
+    mov [rax], rcx
+    mov [rax + 8], r13
+    mov [rax + 16], r13
+.Lone_made:
+    add rsp, 24
+    pop r13
+    pop r15
+    ret
+.Lapart:
+    mov [rsp], rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 16], r8
+    mov esi, LIST_STORAGE
+    xor r15d, r15d
+    xor r13d, r13d
+    jmp .Ltake_block
+.Lreserve_apart:
+    mov [rax], rdx
+    mov [rax + 8], rdx
+    mov [rax + 16], rdx
+    mov r13, rax
+    mov rdi, rax
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
+    mov rcx, [rsp + 16]
+    xor r8d, r8d
+    # The placer binds this call to list_reserve.
+    .byte 0xe8
+    .long 0
+    mov rax, r13
+    test edx, edx
+    je .Lone_made
+    mov rdi, r13
+    release known=1, header=1
+.Lone_denied:
+    mov edx, 7
+    jmp .Lone_made
+    host_memory
+
+.section .text.list_detach,"ax"
+    # list_detach(list=rdi, stride=rsi, logical=rdx) moves storage out of the header's block into
+    # one of exactly the list's items, with their part of the charge. It admits nothing, so no
+    # limit refuses it. The bytes left behind are uncharged: the caller releases the header next.
+    lea rax, [rdi + LIST_STORAGE]
+    cmp [rdi], rax
+    je .Linside
+    xor eax, eax
+    xor edx, edx
+    ret
+.Linside:
+    mov r9d, STATE
+    cmp qword ptr [STATE + MT_FLAG], 0
+    je .Ldet_go
+    worker_state r9, rax, .Ldet_boot
+    check_owner r9, r10, r10b, [rdi-9], .Ldet_trap
+.Ldet_go:
+    push r15
+    push r13
+    push r12
+    push rbx
+    mov r15, rdi
+    mov rdi, r9
+    mov rcx, [r15 + 8]
+    imul rsi, rcx
+    imul rdx, rcx
+    add rdx, 7
+    and rdx, -8
+    mov r13, rdx
+    mov r12, rsi
+    xor ebx, ebx
+    xor eax, eax
+    mov r11, rdi
+    test rsi, rsi
+    je .Lmoved
+    allocate rbx, .Ldet_denied, 32, zero=0, resolved=1
+    mov r11, rdi
+    movzx ecx, byte ptr [rax - 16]
+    mov rdx, [r15 - 16]
+    and rdx, -256
+    or rdx, rcx
+    mov [rax - 16], rdx
+    mov [rax - 8], r13
+    # Both payloads are whole multiples of 16 bytes.
+    add r12, 15
+    and r12, -16
+.Lmove_items:
+    movups xmm0, [r15 + r12 + LIST_STORAGE - 16]
+    movups [rax + r12 - 16], xmm0
+    sub r12, 16
+    jne .Lmove_items
+.Lmoved:
+    mov [r15], rax
+    mov rax, [r15 + 8]
+    mov [r15 + 16], rax
+    lea rdi, [r15 - 16]
+    sub [rdi + 8], r13
+    mov rsi, [rdi]
+    refund
+    xor eax, eax
+    mov [rdi + 8], rax
+    finish .Ldet_denied, rbx, r12, r13, r15
+.Ldet_trap:
+    ud2
+.Ldet_boot:
+    mov rax, [rdi - 16]
+    test rax, rax
+    jns .Ldet_go
+    jmp .Ldet_trap
+
 .section .text.free,"ax"
     release give=1
     xor eax, eax
@@ -1574,6 +1733,9 @@
     load_state r11, rdx
     mov rdi, [r9]
     test rdi, rdi
+    je .Lheader
+    lea rax, [r9 + LIST_STORAGE]
+    cmp rdi, rax
     je .Lheader
     push r11
     release known=1, give=1, resolved=1, caller=8

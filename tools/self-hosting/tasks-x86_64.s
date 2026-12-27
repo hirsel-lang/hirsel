@@ -2,6 +2,9 @@
 # these as ordinary members. Each IMPORT must be bound by the verified placer.
 .intel_syntax noprefix
 .equ STATE, 0x3ff000
+# A list made in one block has its storage this far from its header.
+.equ LIST_STORAGE, 32
+.equ LIST_STORAGE_LIMIT, 2016
 .macro IMPORT
     call [rip+0]
 .endm
@@ -815,6 +818,9 @@
     mov rsi, [rdi]
     test rsi, rsi
     je .Ltfl_hdr
+    lea rax, [rdi+LIST_STORAGE]
+    cmp rsi, rax
+    je .Ltfl_one
     mov rdx, [rdi+24]
     mov rdi, r14
     IMPORT
@@ -845,6 +851,23 @@
     xor edx, edx
     mov rdi, r14
     IMPORT
+    add rsp, 24
+    xor edx, edx
+    ret
+.Ltfl_one:
+    mov rsi, rdi
+    mov rdx, [rdi+24]
+    mov [rsp+16], rdx
+    mov rdi, r14
+    IMPORT
+    movzx eax, al
+    test eax, eax
+    jne .Ltfl_freed
+    mov rsi, [rsp+8]
+    mov rdx, [rsp+16]
+    mov rdi, r14
+    IMPORT
+.Ltfl_freed:
     add rsp, 24
     xor edx, edx
     ret
@@ -974,6 +997,9 @@
     test rsi, rsi
     je .Ltlr_commit
     mov rdx, [r8+24]
+    lea rax, [r8+LIST_STORAGE]
+    cmp rsi, rax
+    je .Ltlr_leave
     mov rdi, r14
     IMPORT
     movzx eax, al
@@ -1001,6 +1027,15 @@
     add rsp, 120
     xor edx, edx
     ret
+    # The storage in the header's block stays with the header and is charged no more.
+.Ltlr_leave:
+    mov rdi, [r8-8]
+    mov rsi, rdx
+    xor eax, eax
+    mov [r8-16], rax
+    mov [r8-8], rax
+    IMPORT
+    jmp .Ltlr_commit
 .Ltlr_oom:
     mov rdi, r14
     xor esi, esi
@@ -1008,6 +1043,211 @@
     mov rcx, [rsp+32]
     IMPORT
     add rsp, 120
+    mov edx, 255
+    ret
+
+.section .text.task_list_one_block
+    # Native (stride=rdi, count=rsi, logical=rdx, alignment=rcx) -> a list of count items as
+    # task_list_new and task_list_reserve leave it, with its storage in the header's block if it fits.
+    sub rsp, 104
+    mov r8, rdx
+    mov rax, rsi
+    mul rdi
+    jo .Ltlo_apart
+    lea r9, [rax-1]
+    cmp r9, LIST_STORAGE_LIMIT
+    jae .Ltlo_apart
+    cmp rcx, 32
+    ja .Ltlo_apart
+    lea r10, [rax+LIST_STORAGE]
+    mov rax, rsi
+    mul r8
+    jo .Ltlo_apart
+    add rax, 7
+    jb .Ltlo_apart
+    and rax, -8
+    mov [rsp+48], rsi
+.Ltlo_take:
+    mov [rsp+56], rax
+    mov [rsp+64], r10
+    mov rdi, r14
+    mov rsi, r10
+    mov rdx, rax
+    IMPORT
+    test rax, rax
+    jne .Ltlo_got
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov rcx, [rsp+64]
+    mov r8d, 32
+    mov r9, [rsp+56]
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltlo_oom
+.Ltlo_got:
+    mov rcx, [rsp+48]
+    mov rdx, [rsp+56]
+    mov [rax+24], rdx
+    xor edx, edx
+    test rcx, rcx
+    je .Ltlo_reserve
+    lea r8, [rax+LIST_STORAGE]
+    mov [rax], r8
+    mov [rax+8], rcx
+    mov [rax+16], rcx
+    add rsp, 104
+    ret
+.Ltlo_apart:
+    mov [rsp+72], rdi
+    mov [rsp+80], rsi
+    mov [rsp+88], r8
+    mov [rsp+96], rcx
+    xor eax, eax
+    mov [rsp+48], rax
+    mov r10d, LIST_STORAGE
+    jmp .Ltlo_take
+.Ltlo_reserve:
+    mov [rax], rdx
+    mov [rax+8], rdx
+    mov [rax+16], rdx
+    mov [rsp+64], rax
+    mov rdi, rax
+    mov rsi, [rsp+72]
+    mov rdx, [rsp+80]
+    mov rcx, [rsp+88]
+    xor r8d, r8d
+    mov r9, [rsp+96]
+    # The placer binds this call to task_list_reserve.
+    .byte 0xe8
+    .long 0
+    mov rax, [rsp+64]
+    test edx, edx
+    jne .Ltlo_undo
+    add rsp, 104
+    ret
+.Ltlo_undo:
+    # The refusal is already raised.
+    mov rdi, r14
+    mov rsi, rax
+    xor edx, edx
+    IMPORT
+    jmp .Ltlo_refused
+.Ltlo_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+.Ltlo_refused:
+    add rsp, 104
+    mov edx, 255
+    ret
+
+.section .text.task_list_detach
+    # Native (l=rdi, stride=rsi, logical=rdx, alignment=rcx). Moves storage out of the header's
+    # block into one of exactly the list's items, with their part of the charge and its payer. It
+    # admits nothing, so no limit refuses it. A refused block raises and leaves the list as it was.
+    # The bytes left behind are uncharged: the caller releases the header next.
+    lea rax, [rdi+LIST_STORAGE]
+    cmp [rdi], rax
+    je .Ltld_inside
+    xor edx, edx
+    ret
+.Ltld_inside:
+    sub rsp, 88
+    mov [rsp+48], rdi
+    mov [rsp+72], rcx
+    mov rax, [rdi+8]
+    imul rdx, rax
+    add rdx, 7
+    and rdx, -8
+    mov [rsp+56], rdx
+    imul rsi, rax
+    mov [rsp+64], rsi
+    xor eax, eax
+    test rsi, rsi
+    je .Ltld_empty
+    mov rdi, r14
+    xor edx, edx
+    IMPORT
+    test rax, rax
+    jne .Ltld_got
+    mov QWORD PTR [rsp], 0
+    mov QWORD PTR [rsp+8], 0
+    lea rdi, [rsp+16]
+    mov rsi, r14
+    xor edx, edx
+    mov rcx, [rsp+64]
+    mov r8, [rsp+72]
+    xor r9d, r9d
+    IMPORT
+    mov rax, [rsp+16]
+    test rax, rax
+    je .Ltld_oom
+.Ltld_got:
+    mov r8, [rsp+48]
+    lea rsi, [r8+LIST_STORAGE]
+    mov r9, rax
+    mov rcx, [rsp+64]
+.Ltld_cp16:
+    cmp rcx, 16
+    jb .Ltld_cp8
+    movups xmm0, [rsi]
+    movups [r9], xmm0
+    add rsi, 16
+    add r9, 16
+    sub rcx, 16
+    jmp .Ltld_cp16
+.Ltld_cp8:
+    cmp rcx, 8
+    jb .Ltld_cp1
+    mov r10, [rsi]
+    mov [r9], r10
+    add rsi, 8
+    add r9, 8
+    sub rcx, 8
+.Ltld_cp1:
+    test rcx, rcx
+    je .Ltld_charge
+    movzx r10d, BYTE PTR [rsi]
+    mov BYTE PTR [r9], r10b
+    add rsi, 1
+    add r9, 1
+    sub rcx, 1
+    jmp .Ltld_cp1
+.Ltld_charge:
+    mov rdx, [rsp+56]
+    mov rdi, [r8-8]
+    mov [rax-16], rdx
+    mov [rax-8], rdi
+.Ltld_empty:
+    mov r8, [rsp+48]
+    mov rdx, [rsp+56]
+    mov rdi, [r8-8]
+    mov rsi, [r8+24]
+    sub rsi, rdx
+    mov [r8], rax
+    mov rcx, [r8+8]
+    mov [r8+16], rcx
+    mov [r8+24], rdx
+    xor eax, eax
+    mov [r8-16], rax
+    mov [r8-8], rax
+    IMPORT
+    add rsp, 88
+    xor edx, edx
+    ret
+.Ltld_oom:
+    mov rdi, r14
+    xor esi, esi
+    mov rdx, [rsp+24]
+    mov rcx, [rsp+32]
+    IMPORT
+    add rsp, 88
     mov edx, 255
     ret
 
@@ -1222,6 +1462,9 @@
     test rsi, rsi
     je .Ltltr_commit
     mov rdx, [r8+24]
+    lea rax, [r8+LIST_STORAGE]
+    cmp rsi, rax
+    je .Ltltr_leave
     mov rdi, r14
     IMPORT
 .Ltltr_commit:
@@ -1236,6 +1479,15 @@
     xor eax, eax
     xor edx, edx
     ret
+    # The storage in the header's block stays with the header and is charged no more.
+.Ltltr_leave:
+    mov rdi, [r8-8]
+    mov rsi, rdx
+    xor eax, eax
+    mov [r8-16], rax
+    mov [r8-8], rax
+    IMPORT
+    jmp .Ltltr_commit
 .Ltltr_oom:
     mov r8, [rsp+88]
     mov rax, [rsp+24]

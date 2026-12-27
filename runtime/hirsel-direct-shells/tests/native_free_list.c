@@ -29,7 +29,8 @@
  *
  * Then the mappings the boot thread keeps and the pages it returns, that the
  * compiler's parallel dispatch keeps only what its workers hand back, how a worker's page is found,
- * 4 and 8 workers at once on a boot heap they cannot write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
+ * 4 and 8 workers at once on a boot heap they cannot write, lists whose storage starts in their
+ * header's block, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
  * on a double free and on a write to a free block. */
 __asm__(".section .text.observer,\"ax\"\n"
         "observer:\n"
@@ -39,6 +40,10 @@ __asm__(".section .text.observer,\"ax\"\n"
         "list_new:\n"
         ".section .text.list_reserve,\"ax\"\n"
         "list_reserve:\n"
+        ".section .text.list_one_block,\"ax\"\n"
+        "list_one_block:\n"
+        ".section .text.list_detach,\"ax\"\n"
+        "list_detach:\n"
         ".section .text.map_alloc,\"ax\"\n"
         "map_alloc:\n"
         ".section .text.free,\"ax\"\n"
@@ -151,6 +156,8 @@ struct Out {
 };
 extern struct Out list_new(void);
 extern struct Out list_reserve(Word *header, Word stride, Word more, Word width, Word least);
+extern struct Out list_one_block(Word stride, Word count, Word width, Word alignment);
+extern struct Out list_detach(Word *header, Word stride, Word width);
 extern struct Out map_alloc(Word size, Word charge);
 extern struct Out heap_free(void *payload);
 extern struct Out free_list(void *header);
@@ -314,6 +321,29 @@ static struct Object take_list(Word stride, Word width, Word first) {
     return o;
 }
 
+static int inside(const struct Object *o) {
+    return o->at[0] == (Word)(o->at + 4);
+}
+
+/* A full list of `items` made in one call. */
+static struct Object take_full(Word stride, Word width, Word items, Word first) {
+    struct Out got = list_one_block(stride, items, width, 8);
+    assert(got.status == 0);
+    struct Object o = {(Word *)got.value, 0, rounded(items * width, 8), first, stride, width, items};
+    assert(o.at[1] == items && o.at[2] == items);
+    assert(inside(&o) == (items && items * stride <= 2016));
+    stamp((Word *)o.at[0], items * (stride / 8), first);
+    return o;
+}
+
+static void detach(struct Object *o) {
+    const Word capacity = inside(o) ? o->items : o->at[2];
+    struct Out got = list_detach(o->at, o->stride, o->width);
+    assert(got.status == 0 && !inside(o));
+    assert(o->at[1] == o->items && o->at[2] == capacity && !o->at[0] == !capacity);
+    o->charge = rounded(capacity * o->width, 8);
+}
+
 static void check(const struct Object *o) {
     if (o->stride)
         intact((Word *)o->at[0], o->items * o->stride / 8, o->first);
@@ -408,6 +438,10 @@ static void audit(Word id, const struct Object *held, Word count) {
         }
         const Word *items = o->stride ? (Word *)o->at[0] : o->at;
         if (!items) continue;
+        if (o->stride && inside(o)) {
+            assert(o->at[-1] == o->charge);
+            continue;
+        }
         assert(items[-1] == o->charge);
         if ((items[-2] & 255) == 255) {
             assert(items[-2] >> 56 == (id ? 192 | id : 0));
@@ -496,13 +530,17 @@ static void *contending(void *raw) {
                 assert(got.value == 0 && got.status == 0);
                 check(theirs);
             }
+        } else if (o->at && o->stride && r % 32 == 1) {
+            detach(o);
         } else if (o->at && o->stride && o->items < 4000 && r % 4) {
             push(o, 1 + r / 8 % 200);
         } else if (o->at) {
             drop(o);
         } else if (r % 3 == 0) {
             const Word stride = 8 * (1 + r / 8 % 4);
-            *o = take_list(stride, stride - r / 64 % 8, first);
+            const Word width = stride - r / 64 % 8;
+            *o = r / 512 % 2 ? take_full(stride, width, r / 1024 % 90, first)
+                             : take_list(stride, width, first);
         } else {
             *o = take(some_size(&seed), r / 8 % 5000, first);
         }
@@ -842,6 +880,116 @@ static void growth_charges(void) {
     assert(state[LIMIT_W] == UINT64_MAX && inner[0] == 101 && outer[0] == ~state[ROOT_LIMIT_W]);
     drop(&o);
     assert(state[LIMIT_W] == ~needed && inner[0] == 101 && outer[0] == ~state[ROOT_LIMIT_W]);
+    empty_boot();
+}
+
+/* The compiler places the constructor's call to list_reserve. */
+static void place_reserve_call(void) {
+    uint8_t *at = (uint8_t *)(Word)list_one_block;
+    while (memcmp(at, "\xe8\0\0\0", 5)) at++;
+    void *page = (void *)((Word)at & -4096);
+    assert(!mprotect(page, 8192, 7));
+    const int32_t by = (int32_t)((Word)list_reserve - (Word)(at + 5));
+    memcpy(at + 1, &by, sizeof by);
+    assert(!mprotect(page, 8192, 5));
+}
+
+/* A charge is round8(capacity * width) and goes back to the limit it was admitted under. */
+static void one_block_lists(void) {
+    place_reserve_call();
+    reset_state(state);
+    static const struct {
+        Word stride, count, alignment, inside;
+    } edges[] = {{1, 1, 1, 1},      {1, 2016, 1, 1},   {1, 2017, 1, 0},  {8, 252, 8, 1},
+                 {8, 253, 8, 0},    {16, 126, 16, 1},  {32, 63, 32, 0},  {8, 0, 8, 0},
+                 {2016, 1, 16, 1},  {2024, 1, 8, 0}};
+    for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
+        const Word size = edges[i].stride * edges[i].count;
+        for (int full = 0; full < 2; full++) {
+            state[LIMIT_W] = full ? ~rounded(size, 8) : 0;
+            struct Out got =
+                list_one_block(edges[i].stride, edges[i].count, edges[i].stride, edges[i].alignment);
+            Word *at = (Word *)got.value;
+            assert(!got.status && at[1] == edges[i].count && at[2] == edges[i].count);
+            assert((at[0] == (Word)(at + 4)) == edges[i].inside && !at[0] == !size);
+            assert(state[LIMIT_W] == (full ? UINT64_MAX : rounded(size, 8)));
+            if (size) memset((void *)at[0], 0xa5, size);
+            free_list(at);
+            assert(state[LIMIT_W] == (full ? ~rounded(size, 8) : 0));
+        }
+        if (!size) continue;
+        state[LIMIT_W] = ~(rounded(size, 8) - 1);
+        assert(list_one_block(edges[i].stride, edges[i].count, edges[i].stride, edges[i].alignment)
+                   .status == 7);
+        assert(state[CAUSE_REQ_W] == rounded(size, 8));
+        assert(state[CAUSE_REQ_W + 1] == rounded(size, 8) - 1);
+        assert(state[LIMIT_W] == ~(rounded(size, 8) - 1));
+        state[LIMIT_W] = 0;
+        audit(0, 0, 0);
+    }
+    assert(list_one_block(16, 1ULL << 60, 16, 8).status == 7 && state[CAUSE_REQ_W] == UINT64_MAX);
+    assert(!state[LIMIT_W]);
+    audit(0, 0, 0);
+    empty_boot();
+
+    /* An inner limit admits what the lists grow to, and an outer one has the rest. */
+    state[EPOCH_W] = 0x100;
+    struct Object held[] = {take(100, 1000, 1), take_full(8, 5, 4, 100), take_full(8, 8, 252, 200),
+                            take_full(24, 13, 9, 900), take_full(8, 8, 8, 1200)};
+    enum { LISTS = sizeof held / sizeof *held };
+    const Word first = 1000 + 24 + 2016 + 120 + 64;
+    assert(state[LIMIT_W] == first);
+    audit(0, held, LISTS);
+    Word outer[] = {state[LIMIT_W], 0, 0x200};
+    state[BOUND_W] = (Word)outer;
+    state[EPOCH_W] = 0x200;
+    state[LIMIT_W] = UINT64_MAX - 40 - 4032;
+    push(held + 1, 1);
+    push(held + 2, 1);
+    assert(outer[0] == first - 24 - 2016 && state[LIMIT_W] == UINT64_MAX);
+    check(held + 1);
+    check(held + 2);
+
+    /* With no room left the items still move, and their charge stays where it was. */
+    held[3].items = held[3].at[1] = 7;
+    detach(held + 3);
+    held[4].items = held[4].at[1] = 0;
+    detach(held + 4);
+    assert(held[3].charge == 96 && !held[4].charge && !held[4].at[0]);
+    assert(outer[0] == 1000 + 96 && state[LIMIT_W] == UINT64_MAX);
+    check(held + 3);
+    Word *moved = (Word *)held[3].at[0];
+    detach(held + 3);
+    assert(held[3].at[0] == (Word)moved);
+    held[3].at[0] = 0;
+    free_list(held[3].at);
+    assert(outer[0] == 1000 + 96);
+    intact(moved, 21, 900);
+    heap_free(moved);
+    assert(outer[0] == 1000 && state[LIMIT_W] == UINT64_MAX);
+    held[3].at = 0;
+    drop(held + 1);
+    drop(held + 2);
+    drop(held + 4);
+    assert(outer[0] == 1000 && state[LIMIT_W] == UINT64_MAX - 40 - 4032);
+    state[BOUND_W] = 0;
+    state[EPOCH_W] = 0x100;
+    state[LIMIT_W] = outer[0];
+    audit(0, held, 1);
+    drop(held);
+    audit(0, 0, 0);
+
+    /* With one item and a capacity of 255 the header reads like a mapping with one owner. */
+    struct Out got = list_one_block(1, 255, 1, 1);
+    Word *at = (Word *)got.value;
+    at[1] = 1;
+    *(uint8_t *)at[0] = 7;
+    assert(!list_reserve(at, 1, 300000, 1, 4).status);
+    assert(at[0] != (Word)(at + 4) && at[2] == 300001 && *(uint8_t *)at[0] == 7);
+    assert(state[LIMIT_W] == 300008);
+    free_list(at);
+    assert(!state[LIMIT_W]);
+    audit(0, 0, 0);
     empty_boot();
 }
 
@@ -1275,6 +1423,14 @@ static void boot_reserves_worker(void) {
     list_reserve(theirs, 8, 1, 8, 4);
 }
 
+static void detach_other_worker(void) {
+    become(1);
+    Word *theirs = (Word *)list_one_block(8, 4, 8, 8).value;
+    become(2);
+    arm();
+    list_detach(theirs, 8, 8);
+}
+
 static void grow_foreign_backing(void) {
     become(1);
     struct Object o = take_list(8, 8, 1);
@@ -1410,6 +1566,7 @@ static void misuse(void) {
         CASE(reserve_foreign),
         CASE(reserve_other_worker),
         CASE(boot_reserves_worker),
+        CASE(detach_other_worker),
         CASE(grow_foreign_backing),
         CASE(worker_twice),
 #ifdef HIRSEL_DEBUG_HEAP
@@ -1676,6 +1833,7 @@ int main(void) {
     dispatched_list();
     dispatched_mappings();
     growth_charges();
+    one_block_lists();
     shared_growth();
     refuse_syscall(SYS_mmap);
     refuse_syscall(SYS_mremap);

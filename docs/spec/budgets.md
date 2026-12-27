@@ -340,6 +340,12 @@ are a safety contract, not an observable to match: a body that fits under `bound
 its logical charges fits on every engine and at every optimisation level, and a build may
 admit what the logical charges would refuse.
 
+One case holds memory that no limit is charged for. A build may put a list's first storage in the block of
+the list's own header. When such a list grows, its first storage is refunded as MEM-26 says, but its bytes
+stay held until the list is freed. They are at most 2016 bytes, and always fewer than the storage the
+list is then charged for: no operation moves a grown list to smaller storage. Where a list is packed for
+another task or raised as a failure, its header, with those bytes, is freed at once.
+
 ### MEM-33: Reading a logical charge
 
 A program reads the logical charges of MEM-24 from the
