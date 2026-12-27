@@ -268,10 +268,14 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   `br#".."#`) therefore has type `Bytes`: it admits its length as `List[u8]` storage and
   copies its bytes, and a refusal raises `Capacity`. A byte-string literal that is
   only read uses read-only static backing instead: an argument to an unmarked
-  parameter whose result does not borrow from it, an operand of a comparison, the
+  parameter, an operand of a comparison, the
   base of an index expression, the source of a `for` without `take`, a map lookup
   key, and the bytes that `list.append`, `list.append_within`, `list.copy_from_slice`, `list.len`,
-  `list.is_empty`, `list.get`, `list.find_byte` and `list.starts_with_at` read.
+  `list.is_empty`, `list.get`, `list.slice`, `list.find_byte` and `list.starts_with_at` read.
+  So does one that stands where a written type has a `View[Bytes]`: in a function's result, a
+  `let` with a type, a payload or a field. A view of static backing derives from every anchor
+  (OWN-20). Elsewhere the literal is an owned list, and a view of it ends with that list. So does
+  the payload of an `Error` in a function's result, which its caller owns.
   Parentheses and a `Bytes` ascription preserve this use. The borrowed list has
   length and capacity equal to the literal's byte count. Static backing charges
   nothing during ordinary execution, so a `noalloc` function can use it. A computed constant pays the literal's logical charge (MEM-34).

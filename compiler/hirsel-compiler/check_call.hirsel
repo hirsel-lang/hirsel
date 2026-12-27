@@ -2343,7 +2343,7 @@ fn call_with(
             kernel_operand(m, mut c, arg(m, args, 0), sig_params[0])
                 ?=> |r| attach_callee_definition(m, r, a, def, i)
         } else {
-            lend_arg(m, mut c, arg(m, args, i), def.result)
+            lend_arg(m, mut c, arg(m, args, i))
             let param = at_call(m, mut c, def.params, args, sig_params[i])?
             let written = m.params[low(def.params) + i].ty
             let _ = written_arg(m, mut c, args, i, param, written)
@@ -2460,20 +2460,116 @@ pub fn lend(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) {
     }
 }
 
-/// An unmarked argument lends its literal when `result` cannot borrow from it.
-pub fn lend_arg(
+/// Lends every byte literal that ends up in a view of `e`, a value of the written type `t`. Without
+/// a type, `e` holds only views. Nothing would release a copy that only a view names.
+pub fn lend_result(
     m: source.syntax.Module,
     mut c: Ctx,
-    a: source.syntax.Arg,
-    result: Option[source.syntax.TypeId],
+    e: source.syntax.ExprId,
+    t: Option[source.syntax.TypeId],
 ) {
-    if a.mode != source.syntax.PLAIN {
-        return
+    match source.syntax.expr(m, e) {
+        If(yes: a, no: Some(b), ..) => {
+            lend_result(m, mut c, a, t)
+            lend_result(m, mut c, b, t)
+        }
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                lend_result(m, mut c, m.arms[i].body, t)
+            }
+        }
+        Block(..) | Loop(..) => {
+            for x in block_ends(m, e) {
+                lend_result(m, mut c, x, t)
+            }
+        }
+        Bound(body: b, ..) | StepBound(body: b, ..) | Entered(body: b, ..) => {
+            lend_result(m, mut c, b, t)
+        }
+        Literal(..) | Ascribe(..) | Moved(..) => {
+            let lent = match t {
+                Some(t) => if let Named(name: n, args: r) = source.syntax.type_expr_of(m, t) {
+                    borrowed_view(m, n, r)
+                } else {
+                    false
+                },
+                None => true,
+            }
+            if lent {
+                lend(m, mut c, viewed(m, e))
+            }
+        }
+        Tuple(items: r, ..) => {
+            let Some(t) = t else {
+                for i in low(r) .. high(r) {
+                    lend_result(m, mut c, m.args[i].value, None)
+                }
+                return
+            }
+            if let TupleType(items: ts, ..) = source.syntax.type_expr_of(m, t) && ts.len == r.len {
+                for i in 0u64 .. int.widen(r.len) {
+                    lend_result(m, mut c, m.args[low(r) + i].value, Some(m.type_args[low(ts) + i]))
+                }
+            }
+        }
+        Call(callee: f, args: r, ..) if r.len == 1 => {
+            let Some(t) = t else {
+                return
+            }
+            let (
+                Name(token: k),
+                Named(name: n, args: ts),
+            ) = (source.syntax.expr(m, f), source.syntax.type_expr_of(m, t)) else {
+                return
+            }
+            // The caller owns what an `Error` carries.
+            let views = spelled(m, n, "Option") && spelled(m, k, "Some")
+                || spelled(m, n, "Result") && spelled(m, k, "Ok")
+            if views && ts.len > 0 && !own_type(m, n) {
+                lend_result(m, mut c, m.args[low(r)].value, Some(m.type_args[low(ts)]))
+            }
+        }
+        source.syntax.Name(..)
+            | Unit(..)
+            | source.syntax.Unary(..)
+            | source.syntax.Binary(..)
+            | source.syntax.Call(..)
+            | source.syntax.Field(..)
+            | source.syntax.Index(..)
+            | source.syntax.If(condition: _, yes: _, no: None, token: _)
+            | source.syntax.Return(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Update(..) => {}
     }
-    if let Some(r) = result && mentions_view(m, r) {
-        return
+}
+
+fn viewed(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
+    if let Moved(mode: md, operand: x, ..) = source.syntax.expr(m, e) && md == source.syntax.VIEW {
+        x
+    } else {
+        e
     }
-    lend(m, mut c, a.value)
+}
+
+/// An unmarked argument is only read, by the call or by a view that it returns.
+pub fn lend_arg(m: source.syntax.Module, mut c: Ctx, a: source.syntax.Arg) {
+    if a.mode == source.syntax.PLAIN {
+        lend(m, mut c, a.value)
+    }
 }
 
 /// A built-in's argument that it reads and never keeps.
@@ -2484,7 +2580,7 @@ pub fn read_arg(
     i: u64,
     want: u32,
 ) -> Result[u32, Refusal] {
-    lend_arg(m, mut c, arg(m, args, i), None)
+    lend_arg(m, mut c, arg(m, args, i))
     view_arg(m, mut c, args, i, want)
 }
 
@@ -2748,6 +2844,9 @@ fn record_value(
         let a = m.args[i]
         let k = low(def.fields) + int.widen(c.item.arg_field[i])
         let view_field = def.is_scoped && direct_view(m, m.fields[k].ty)
+        if def.is_scoped {
+            lend_result(m, mut c, a.value, Some(m.fields[k].ty))
+        }
         match field_value(m, mut c, a.value, c.field_ty[k]) {
             Ok(got) => {
                 if def.is_scoped {
