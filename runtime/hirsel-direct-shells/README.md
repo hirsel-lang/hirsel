@@ -1537,7 +1537,7 @@ and the synthetic issuer.
 
 ## Signing keys from sealed seeds
 
-Call `hirsel_core_host_io(ctx, 226, seed, operand, 0, site)`. The operand
+Call `hirsel_core_host_io(ctx, 225, seed, operand, 0, site)`. The operand
 points to three native u64 words `[alg, uses*, public*]`. Each pointer
 addresses a buffer header `[data, len, capacity]`. The global ELF function
 `hirsel_core_secret_sign_key_from_seed(ctx, alg, seed, uses, public, site)`
