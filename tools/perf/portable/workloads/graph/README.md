@@ -31,7 +31,7 @@ the last one found) and the last vertex settled by Dijkstra's algorithm.
 |---|---|---|
 | `build` | Check endpoints, mirror edges and sort the rows by destination and weight | `.undirected` |
 | `path` | Path with the fewest arcs to the last vertex found | `.undirected` |
-| `reach` | Reachability of the vertex the search cannot reach | `.undirected` |
+| `reach` | Reachability of the vertex the search cannot reach, which visits every vertex it can | `.directed` |
 | `dijkstra` | Least-cost path to the last vertex settled | `.undirected` |
 | `scc` | Tarjan components, sinks first | `.directed` |
 | `components` | Connected components, numbered by smallest vertex | `.undirected` |

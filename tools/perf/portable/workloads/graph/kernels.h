@@ -13,7 +13,6 @@ struct Edge { Wide from, to, weight; };
 struct Graph {
     std::vector<Word> offsets, to;
     std::vector<Wide> weight;
-    Wide heaviest = 0;
     size_t n() const { return offsets.size() - 1; }
 };
 struct Path { Wide cost; std::vector<Wide> vertices; };
@@ -47,7 +46,6 @@ static Graph build(size_t n, const std::vector<Edge> &edges, bool both) {
         if (e.from >= n || e.to >= n) refuse("vertex");
         const bool mirrored = both && e.from != e.to;
         if (mirrored && ++m > UINT32_MAX) refuse("arcs");
-        g.heaviest = std::max(g.heaviest, e.weight);
         for (unsigned d = 0; d < digits; ++d) {
             ++counts[d * radix + (e.to >> width * d & mask)];
             if (mirrored || !both) ++counts[half + d * radix + (e.from >> width * d & mask)];
@@ -94,30 +92,153 @@ static Graph build(size_t n, const std::vector<Edge> &edges, bool both) {
     return g;
 }
 
-// The first vertex to reach each one, or n. Stops once the target has one.
-static std::vector<Word> search(const Graph &g, Word source, Word target) {
-    const Word n = g.n();
-    std::vector<Word> previous(n, n), queue(n);
-    previous[source] = source;
-    if (source == target) return previous;
-    queue[0] = source;
-    for (size_t head = 0, tail = 1; head < tail; ++head) {
-        const Word v = queue[head];
+// One end of a two-ended search, with its vertices in the order found.
+struct Side {
+    std::vector<Word> marks, queue;
+    size_t start = 0;
+    Side(Word n, Word root, Word mark) : marks(n) {
+        queue.reserve(n);
+        queue.push_back(root);
+        marks[root] = mark;
+    }
+    size_t level() const { return queue.size() - start; }
+};
+
+// Adds the next level. The source side has no depth: it marks a vertex with the first one to find
+// it, plus 1, and stops where the sides meet.
+static bool expand(const Graph &g, bool both, Side &near, const Side &far, Word goal, Word depth) {
+    const size_t begin = near.start, stop = near.queue.size();
+    near.start = stop;
+    bool met = false;
+    for (size_t head = begin; head < stop; ++head) {
+        if (head + 16 < stop) {
+            __builtin_prefetch(&g.offsets[near.queue[head + 16]]);
+            __builtin_prefetch(g.to.data() + g.offsets[near.queue[head + 8]]);
+        }
+        const Word v = near.queue[head], mark = depth ? depth : v + 1;
         for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
             const Word w = g.to[i];
-            if (previous[w] == n) {
-                previous[w] = v;
-                if (w == target) return previous;
-                queue[tail++] = w;
+            if (near.marks[w]) continue;
+            near.marks[w] = mark;
+            near.queue.push_back(w);
+            if (w == goal || (both && far.marks[w])) {
+                if (!depth) return true;
+                met = true;
             }
         }
     }
-    return previous;
+    return met;
 }
 
-static bool reachable(const Graph &g, Word source, Word target) {
-    return search(g, source, target)[target] != g.n();
+// The first shortest path in the order of its vertices.
+static std::optional<std::vector<Wide>> route(const Graph &g, bool both, Word source, Word target) {
+    if (source == target) return std::vector<Wide>{source};
+    Side front(g.n(), source, source + 1), back(g.n(), target, 1);
+    for (Word depth = 1;;) {
+        if (!front.level() || !back.level()) return {};
+        if (!both || front.level() <= back.level()) {
+            if (expand(g, both, front, back, target, 0)) break;
+        } else if (expand(g, both, back, front, source, ++depth)) {
+            break;
+        }
+    }
+    size_t at = front.start;
+    while (!back.marks[front.queue[at]]) ++at;
+    Word v = front.queue[at];
+    std::vector<Wide> out{v};
+    while (v != source) out.push_back(v = front.marks[v] - 1);
+    std::reverse(out.begin(), out.end());
+    v = front.queue[at];
+    for (Word left = back.marks[v]; --left;) {
+        size_t i = g.offsets[v];
+        while (back.marks[g.to[i]] != left) ++i;
+        out.push_back(v = g.to[i]);
+    }
+    return out;
 }
+
+static bool reachable(const Graph &g, bool both, Word source, Word target) {
+    return route(g, both, source, target).has_value();
+}
+
+static std::optional<Path> hops(const Graph &g, bool both, Word source, Word target) {
+    auto vertices = route(g, both, source, target);
+    if (!vertices) return {};
+    const Wide cost = vertices->size() - 1;
+    return Path{cost, std::move(*vertices)};
+}
+
+// A complete tree of 64-way bitmaps that remembers the leaf with its least member.
+struct IdSet {
+    size_t leaves = 0, first = SIZE_MAX;
+    std::vector<Wide> words;
+    explicit IdSet(size_t n) {
+        for (Wide width = 1; width * 64 < n; width *= 64) leaves += width;
+        words.resize(leaves + n / 64 + 1);
+    }
+    bool empty() const { return first == SIZE_MAX; }
+    void insert(size_t id) {
+        size_t word = leaves + id / 64, bit = id % 64;
+        first = std::min(first, word);
+        for (;; bit = (word - 1) % 64, word = (word - 1) / 64) {
+            const Wide old = words[word];
+            words[word] = old | Wide(1) << bit;
+            if (old || !word) return;
+        }
+    }
+    size_t take_least() {
+        size_t word = first;
+        const size_t least = 64 * (word - leaves) + __builtin_ctzll(words[word]);
+        if (words[word] &= words[word] - 1) return least;
+        while (!words[word] && word) {
+            word = (word - 1) / 64;
+            words[word] &= words[word] - 1;
+        }
+        if (!words[word]) {
+            first = SIZE_MAX;
+            return least;
+        }
+        while (word < leaves) word = 64 * word + 1 + __builtin_ctzll(words[word]);
+        first = word;
+        return least;
+    }
+};
+
+// Vertices by cost, then ID. A cost above the least waits in the slot of the highest hexadecimal
+// digit where the two differ.
+struct Frontier {
+    Wide cost = 0;
+    IdSet open, waiting{256};
+    std::vector<std::vector<Word>> slots;
+    explicit Frontier(size_t n) : open(n) {}
+    void add(Word v, Wide at) {
+        const Wide apart = at ^ cost;
+        if (!apart) return open.insert(v);
+        const unsigned digit = (63 - __builtin_clzll(apart)) / 4;
+        const size_t slot = 16 * digit + (at >> 4 * digit & 15);
+        if (slot >= slots.size()) slots.resize(slot + 1);
+        if (slots[slot].empty()) waiting.insert(slot);
+        slots[slot].push_back(v);
+    }
+    std::optional<Word> take_nearest(const Graph &g, const std::vector<Wide> &distance) {
+        while (open.empty()) {
+            if (waiting.empty()) return {};
+            const size_t slot = waiting.take_least();
+            const unsigned shift = slot / 16 * 4;
+            cost = ((cost >> shift & ~Wide(15)) | slot % 16) << shift;
+            const size_t count = slots[slot].size();
+            for (size_t i = 0; i < count; ++i) {
+                if (i + 16 < count) __builtin_prefetch(&distance[slots[slot][i + 16]]);
+                const Word v = slots[slot][i];
+                if (distance[v] < cost) continue;
+                __builtin_prefetch(&g.offsets[v]);
+                add(v, distance[v]);
+            }
+            slots[slot].clear();
+        }
+        return open.take_least();
+    }
+};
 
 static std::vector<Wide> walk(const std::vector<Word> &previous, Word v) {
     std::vector<Wide> out{v};
@@ -126,82 +247,18 @@ static std::vector<Wide> walk(const std::vector<Word> &previous, Word v) {
     return out;
 }
 
-static std::optional<Path> hops(const Graph &g, Word source, Word target) {
-    const auto previous = search(g, source, target);
-    if (previous[target] == g.n()) return {};
-    auto vertices = walk(previous, target);
-    const Wide cost = vertices.size() - 1;
-    return Path{cost, std::move(vertices)};
-}
-
-// A four-way heap of distinct keys.
-template<class K>
-struct Heap {
-    std::vector<K> keys;
-    void push(K key) {
-        size_t i = keys.size();
-        keys.push_back(key);
-        while (i) {
-            const size_t above = (i - 1) / 4;
-            if (!(key < keys[above])) break;
-            keys[i] = keys[above];
-            i = above;
-        }
-        keys[i] = key;
-    }
-    K pop() {
-        const K least = keys[0], key = keys.back();
-        keys.pop_back();
-        const size_t n = keys.size();
-        if (!n) return least;
-        size_t i = 0;
-        for (;;) {
-            const size_t child = 4 * i + 1;
-            size_t best = child;
-            if (child + 3 < n) {
-                const size_t a = child + (keys[child + 1] < keys[child]);
-                const size_t b = child + 2 + (keys[child + 3] < keys[child + 2]);
-                best = keys[b] < keys[a] ? b : a;
-            } else {
-                if (child >= n) break;
-                for (size_t j = child + 1; j < n; ++j)
-                    if (keys[j] < keys[best]) best = j;
-            }
-            if (!(keys[best] < key)) break;
-            keys[i] = keys[best];
-            i = best;
-        }
-        keys[i] = key;
-        return least;
-    }
-};
-
-struct Packed {
-    using Key = Wide;
-    unsigned bits;
-    Key pack(Wide cost, Wide v) const { return cost << bits | v; }
-    std::pair<Wide, Wide> unpack(Key key) const { return {key >> bits, key & ((Wide(1) << bits) - 1)}; }
-};
-
-struct Pair {
-    using Key = std::pair<Wide, Wide>;
-    Key pack(Wide cost, Wide v) const { return {cost, v}; }
-    Key unpack(Key key) const { return key; }
-};
-
-template<class Form>
-static std::optional<Path> settle(const Graph &g, Word source, Word target, Form form) {
+static std::optional<Path> dijkstra(const Graph &g, bool both, Word source, Word target) {
     const Word n = g.n();
     std::vector<Word> previous(n, n);
     std::vector<Wide> distance(n, MAX);
-    Heap<typename Form::Key> open;
     previous[source] = source;
     distance[source] = 0;
-    open.push(form.pack(0, source));
+    Frontier frontier(n);
+    frontier.open.insert(source);
     bool overflow = false;
-    while (!open.keys.empty()) {
-        const auto [cost, v] = form.unpack(open.pop());
-        if (cost != distance[v]) continue;
+    while (const auto nearest = frontier.take_nearest(g, distance)) {
+        const Word v = *nearest;
+        const Wide cost = frontier.cost;
         if (v == target) return Path{cost, walk(previous, v)};
         for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
             const Word w = g.to[i];
@@ -211,22 +268,15 @@ static std::optional<Path> settle(const Graph &g, Word source, Word target, Form
                 continue;
             }
             const Wide candidate = cost + weight;
-            if (candidate < distance[w] || previous[w] == n) {
+            if (candidate < distance[w] || (candidate == MAX && previous[w] == n)) {
                 previous[w] = v;
                 distance[w] = candidate;
-                open.push(form.pack(candidate, w));
+                frontier.add(w, candidate);
             }
         }
     }
-    if (overflow && reachable(g, source, target)) refuse("distance");
+    if (overflow && reachable(g, both, source, target)) refuse("distance");
     return {};
-}
-
-static std::optional<Path> dijkstra(const Graph &g, Word source, Word target) {
-    const Wide n = g.n();
-    const unsigned bits = 64 - __builtin_clzll(n);
-    if (g.heaviest <= (MAX >> bits) / n) return settle(g, source, target, Packed{bits});
-    return settle(g, source, target, Pair{});
 }
 
 // Tarjan with one word per vertex. Open vertices hold low links counting up from 1 and closed
@@ -302,33 +352,25 @@ static Components weak(const Graph &g, bool both) {
     return out;
 }
 
-// The ready set is a complete tree of 64-way bitmaps, so its least member takes one step per level.
 static std::optional<std::vector<Wide>> topological(const Graph &g) {
     const Word n = g.n();
     std::vector<Word> incoming(n);
     for (Word w : g.to) ++incoming[w];
-    size_t leaves = 0;
-    for (Wide width = 1; width * 64 < n; width *= 64) leaves += width;
-    std::vector<Wide> bits(leaves + n / 64 + 1);
-    auto insert = [&](size_t v) {
-        for (size_t word = leaves + v / 64, bit = v % 64;; bit = (word - 1) % 64, word = (word - 1) / 64) {
-            const Wide old = bits[word];
-            bits[word] = old | Wide(1) << bit;
-            if (old || !word) return;
-        }
-    };
+    IdSet ready(n);
     for (Word v = 0; v < n; ++v)
-        if (!incoming[v]) insert(v);
+        if (!incoming[v]) ready.insert(v);
     std::vector<Wide> out;
     out.reserve(n);
-    while (bits[0]) {
-        size_t word = 0;
-        while (word < leaves) word = 64 * word + 1 + __builtin_ctzll(bits[word]);
-        const size_t v = 64 * (word - leaves) + __builtin_ctzll(bits[word]);
-        while (!(bits[word] &= bits[word] - 1) && word) word = (word - 1) / 64;
+    while (!ready.empty()) {
+        const size_t v = ready.take_least();
         out.push_back(v);
-        for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i)
-            if (!--incoming[g.to[i]]) insert(g.to[i]);
+        for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
+            const Word w = g.to[i];
+            if (!--incoming[w]) {
+                __builtin_prefetch(&g.offsets[w]);
+                ready.insert(w);
+            }
+        }
     }
     if (out.size() != n) return {};
     return out;

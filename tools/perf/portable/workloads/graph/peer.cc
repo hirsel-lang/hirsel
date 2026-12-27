@@ -125,8 +125,8 @@ int main(int argc, char **argv) {
         struct stat st;
         if (!stat(argv[5], &st) && !stat(argv[6], &st)) w.ctl = argv[5], w.ack = argv[6];
     }
-    const bool both = op != "scc" && op != "topo";
-    const std::string kind = both ? ".undirected" : op == "scc" ? ".directed" : ".dag";
+    const bool both = op != "reach" && op != "scc" && op != "topo";
+    const std::string kind = both ? ".undirected" : op == "topo" ? ".dag" : ".directed";
     const auto cases = read_cases(argv[2] + kind);
     std::vector<Graph> graphs;
     size_t arcs = 0;
@@ -138,9 +138,9 @@ int main(int argc, char **argv) {
     const size_t k = cases.size();
     Wide ns;
     if (op == "build") ns = measure(w, k, result, [&](size_t i) { return build(cases[i].n, cases[i].edges, both); });
-    else if (op == "path") ns = measure(w, k, result, [&](size_t i) { return hops(graphs[i], cases[i].source, cases[i].last); });
-    else if (op == "reach") ns = measure(w, k, result, [&](size_t i) { return reachable(graphs[i], cases[i].source, cases[i].miss); });
-    else if (op == "dijkstra") ns = measure(w, k, result, [&](size_t i) { return dijkstra(graphs[i], cases[i].source, cases[i].far); });
+    else if (op == "path") ns = measure(w, k, result, [&](size_t i) { return hops(graphs[i], both, cases[i].source, cases[i].last); });
+    else if (op == "reach") ns = measure(w, k, result, [&](size_t i) { return reachable(graphs[i], both, cases[i].source, cases[i].miss); });
+    else if (op == "dijkstra") ns = measure(w, k, result, [&](size_t i) { return dijkstra(graphs[i], both, cases[i].source, cases[i].far); });
     else if (op == "scc") ns = measure(w, k, result, [&](size_t i) { return strong(graphs[i]); });
     else if (op == "components") ns = measure(w, k, result, [&](size_t i) { return weak(graphs[i], both); });
     else if (op == "topo") ns = measure(w, k, result, [&](size_t i) { return topological(graphs[i]); });
