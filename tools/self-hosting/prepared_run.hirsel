@@ -1607,34 +1607,23 @@ pub fn read_join(
     let bad = "Fleet enrollment unavailable or untrusted"
     require_programs(["fleet_link", "fleet_join"])?
     let image = host_image_path(launcher, "fleet_link") ?=> |_| bad
-    let pin = serving_pin("fleet_join")?
-    let (
-        take file,
-        specs,
-        take ids,
-    ) = prepare_libexec(
+    let started = spawn_bound(
         launcher,
-        "libexec/hirsel/fleet_join",
-        pin,
+        "fleet_join",
         "",
         [clone(state), "fleet_join"],
+        [dev, ino],
+        string.as_bytes(token),
         9,
-        268435456,
-    )
-        ?=> |_| bad
-    let mut bound = take ids
-    list.push(mut bound, dev)
-    list.push(mut bound, ino)
-    let started = issue_piped(file, launcher.toolchain, specs, string.as_bytes(token), bound)
-    let _ = host.close(take file)
-    let (take child, take output, take errors) = (take started) ?=> |_| bad
-    let mut proc = take child
-    let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
-        return Error(bad)
+    )?
+    let (status, reply, diagnostic) = helper_answer(take started, 65568)
+    if status == 75 && token != "" {
+        return Error("no answer from the Fleet controller; repeat up with the same --join token")
     }
-    let reply = captured_with_limit(take output, 65568) ?=> |_| bad
-    let diagnostic = captured_with_limit(take errors, 1024) ?=> |_| bad
-    if !list.is_empty(diagnostic) {
+    if status == 77 && token != "" {
+        return Error(secret_vault.JOIN_REFUSED)
+    }
+    if status != 0 || !list.is_empty(diagnostic) {
         return Error(bad)
     }
     decode_join_reply(reply, image, token == "")
@@ -1709,33 +1698,159 @@ fn decode_join_reply(
     Ok((take projection, take verified))
 }
 
+// Slot 16 mode 10 creates both directories for the account admitted by
+// activation. Re-enter the installed CLI as that account, with a private stdin.
+pub fn enroll_service(
+    launcher: Launcher,
+    cli: String,
+    state: String,
+    token: String,
+    listen: Option[String],
+    uid: u64,
+    gid: u64,
+) -> Result[(), String] waits {
+    let bad = "cannot run Fleet enrollment as the hirsel service account"
+    let words: List[
+        String,
+    ] = [
+        "/etc/systemd/system",
+        clone(cli),
+        clone(state),
+        "/var/lib/hirsel-credentials",
+        option.unwrap_or(clone(listen), "-"),
+    ]
+    let started = spawn_bound(
+        launcher,
+        "host-units",
+        "",
+        words,
+        [14, uid, gid],
+        string.as_bytes(token),
+        10,
+    )
+        ?=> |_| bad
+    let (status, _, _) = helper_answer(take started, 0)
+    match status {
+        0 => Ok(()),
+        64 => Error("the first join requires --fleet-listen IP:PORT"),
+        65 => Error("--fleet-listen differs from the saved join address"),
+        75 => Error("no answer from the Fleet controller; repeat up with the same --join token"),
+        77 => Error(secret_vault.JOIN_REFUSED),
+        _ => Error(bad),
+    }
+}
+
+fn catalog_public(
+    launcher: Launcher,
+    state: String,
+    held: Dir,
+    dev: u64,
+    ino: u64,
+) -> Result[Bytes, String] waits {
+    let bad = "cannot prepare the Fleet catalog key"
+    // A repeat on a running host must not reopen its catalog for writing.
+    if let Error(NotFound) = host.stat(held, "catalog/public.key") {
+        let started = spawn_bound(
+            launcher,
+            "platform_main",
+            state,
+            ["platform_main", "catalog-key"],
+            [dev, ino],
+            b"",
+            5,
+        )?
+        let (status, _, _) = helper_answer(take started, 0)
+        if status != 0 {
+            return Error(bad)
+        }
+    }
+    let mut key: Bytes = []
+    let _ = std.file.read_bounded(held, mut key, "catalog/public.key", 32) ?=> |_| bad
+    if list.len(key) != 32 {
+        return Error(bad)
+    }
+    Ok(take key)
+}
+
 pub fn install_join(
     launcher: Launcher,
     state: String,
     token: String,
-    units: String,
+    listen: Option[String],
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[(), String] waits {
-    let needed: List[String] = ["host-units", "host-run", "fleet_ask"]
-    require_programs(needed)?
-    for name in needed {
-        let _ = host_image_path(launcher, name) ?=> |_| "missing pinned joined host helper"
-    }
-    let _ = readonly_dir(units) ?=> |_| "cannot open units directory"
+    let credentials = "/var/lib/hirsel-credentials"
+    let (private, device, inode) = readonly_dir(credentials) ?=> |_| "cannot open Fleet credentials"
     let (held, dev, ino) = readonly_dir(state) ?=> |_| "cannot open private join state"
-    let mut authority: Bytes = []
-    let _ = std.file.read_bounded(held, mut authority, "fleet/join.authority", 176)
-        ?=> |_| "cannot read fleet/join.authority"
+    let stored = if let Error(NotFound) = host.stat(private, "listen") {
+        None
+    } else {
+        Some(retained_bytes(credentials, "listen", "missing saved listen address", 80)?)
+    }
+    let address = secret_vault.join_listen(listen, stored)?
+    let fleet = "\(state)/fleet"
+    for name in ["fleet", "catalog", "assets"] {
+        match private_dir(held, name) {
+            Ok(()) | Error(Exists) => (),
+            Error(
+                NotFound | Denied | Closed | Other(..) | NoSpace,
+            ) => return Error("cannot prepare private host directories"),
+        }
+    }
+    keep_private_object(launcher, credentials, "listen", string.as_bytes(address))?
+    let recipient = secret_vault.found(state, io)?
+    let catalog = catalog_public(launcher, state, held, dev, ino)?
+    let mut frame = clone(b"FJI1")
+    list.append(mut frame, catalog)
+    list.append(mut frame, recipient)
+    list.put_word_le(mut frame, int.narrow::[u64, u32](string.byte_len(address)))
+    list.append(mut frame, string.as_bytes(address))
+    list.append(mut frame, string.as_bytes(token))
+    let start = spawn_bound(
+        launcher,
+        "fleet_join",
+        "",
+        [clone(credentials), "fleet_join"],
+        [device, inode],
+        clone(frame),
+        9,
+    )
+    secret_crypto.zero_bytes(mut frame)
+    let (code, _, _) = helper_answer((take start)?, 0)
+    if code != 0 {
+        return Error("cannot prepare the Fleet join binding")
+    }
+    let mut binding = retained_bytes(credentials, "binding", "missing Fleet join binding", 65536)?
     let enroll = scoped fn() -> Result[(Bytes, Bytes), String] waits {
-        let _ = read_join(launcher, state, dev, ino, token)?
+        let _ = read_join(clone(launcher), clone(state), dev, ino, clone(token))?
         // Only the reread reports the digest of the verified record.
-        let (_, take verified) = read_join(launcher, state, dev, ino, "")?
+        let (_, take verified) = read_join(clone(launcher), clone(state), dev, ino, "")?
         let mut record: Bytes = []
         let _ = std.file.read_bounded(held, mut record, "fleet/enrollment", 1048576)
             ?=> |_| "cannot read the Fleet enrollment"
         Ok((take record, take verified))
     }
-    secret_vault.join(state, authority, enroll, io)
+    let answer = secret_vault.join_bound(
+        state,
+        token,
+        address,
+        clone(binding),
+        scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
+            keep_private_object(clone(launcher), clone(fleet), name, data)
+        },
+        scoped fn(name: String) -> Result[(), String] waits {
+            let path = match name {
+                "listen" | "binding" => "\(credentials)/\(name)",
+                "sealed/host" => "\(state)/\(name)",
+                _ => "\(fleet)/\(name)",
+            }
+            private_file(launcher, path, b"", RemoveFile)
+        },
+        enroll,
+        io,
+    )
+    secret_crypto.zero_bytes(mut binding)
+    take answer
 }
 
 // Mode 5 verifies the state directory on the descriptor used for chdir.

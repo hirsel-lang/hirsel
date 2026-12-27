@@ -2376,12 +2376,12 @@ opens. A deploy without a tenant rate limit does not charge the rate meter.
 
 ### Starting the host
 
-Run `sudo hirsel up` from an installed release on a Linux systemd host. The installer
+Run `sudo hirsel up` from an installed release on a Linux systemd host. To join an existing Fleet on a fresh host, run `sudo hirsel up --join TOKEN --fleet-listen IP:PORT`. The first join requires the listen address, which is stored under `/var/lib/hirsel-credentials`; retries reuse it and refuse a different address. The installer
 creates the persistent service account `hirsel` and installs `hirsel.service` with
 `Delegate=yes`. Its socket units default to TCP 80, TCP 443 and UDP 443, and can be
 configured with `--ports HTTP[,HTTPS[,QUIC]]`, `--state DIR` and `--units DIR` (for
-example, `--ports 8080` behind a TLS-terminating ingress). Passing `--fleet-listen IP:PORT`
-installs a managed founder controller unit (`hirsel-fleet-control.service`) running
+example, `--ports 8080` behind a TLS-terminating ingress). Without `--join`, passing
+`--fleet-listen IP:PORT` installs a managed founder controller unit (`hirsel-fleet-control.service`) running
 `hirsel fleet control --state DIR --listen IP:PORT --founder` alongside
 `hirsel host run --external-controller`. Passing `--invitation FILE` writes a single-use
 operator invitation to a new mode-0600 file once the service is ready. The

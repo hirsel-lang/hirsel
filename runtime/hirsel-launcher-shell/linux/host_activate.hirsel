@@ -456,6 +456,134 @@ fn act_dispatch(out: u64, image: u64, dir: u64, args: u64, ids: u64) -> Reply no
     }
 }
 
+// "/usr/bin/setpriv"
+const act_setpriv: Inline[u64, 3] = [0x6e69622f7273752f, 0x766972707465732f, 0x0]
+
+// "--reuid=hirsel"
+const act_uid: Inline[u64, 2] = [0x3d64697565722d2d, 0x6c6573726968]
+
+// "--regid=hirsel"
+const act_gid: Inline[u64, 2] = [0x3d64696765722d2d, 0x6c6573726968]
+
+// "--clear-groups"
+const act_clear: Inline[u64, 2] = [0x2d7261656c632d2d, 0x7370756f7267]
+
+// "--reset-env"
+const act_reset_env: Inline[u64, 2] = [0x2d74657365722d2d, 0x766e65]
+
+// "--host-join"
+const act_join: Inline[u64, 2] = [0x6a2d74736f682d2d, 0x6e696f]
+
+// Publish a service-owned directory only after chown. A kill between mkdir
+// and chown must never leave a root-owned state directory blocking a retry.
+@private_kernel
+fn act_make_owned(parent: u64, name: u64, uid: u64, gid: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(48, 8)
+    let rand = rt.stack_alloc(32, 8)
+    let mut ok = false
+    if vault_draw(rand) {
+        rt.copy(tmp, rt.global(vault_temp), 5)
+        let mut i = 0
+        while i < 32 {
+            rt.store8(tmp + 5 + i, 97 + (rt.load8(rand + i) & 15))
+            i = i + 1
+        }
+        rt.store8(tmp + 37, 0)
+        if vault_make_at(parent, tmp) == 0 {
+            let fd = os_open(parent, tmp, 3, 14)
+            if !failed(fd) {
+                ok = rt.syscall(93, fd, uid, gid) == 0
+                    && vault_sync(fd) == 0
+                    && vault_create(parent, tmp, name) == 0
+                close_fd(fd)
+            }
+            if !ok {
+                let dropped = rt.syscall(263, parent, tmp, 512)
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn act_join_dir(item: u64, uid: u64, gid: u64) -> bool noalloc {
+    let p = rt.stack_alloc(4096, 8)
+    let s = rt.stack_alloc(56, 8)
+    let mut ok = false
+    if terminated(item) && count(item) > 2 && count(item) <= 4096 {
+        rt.copy(p, ptr(item), count(item))
+        let mut cut = count(item) - 1
+        while cut > 0 && rt.load8(p + cut - 1) != 47 {
+            cut = cut - 1
+        }
+        if cut > 1 && valid_part(p + cut, count(item) - 1 - cut) {
+            rt.store8(p + cut - 1, 0)
+            let parent = act_open(p, true)
+            if !failed(parent) {
+                let name = p + cut
+                let mut fd = os_open(parent, name, 3, 14)
+                if fd == 0 - 2 && act_make_owned(parent, name, uid, gid) {
+                    fd = os_open(parent, name, 3, 14)
+                }
+                if !failed(fd) {
+                    ok = facts(fd, s) == 0
+                        && rt.load64(s + 32) == uid
+                        && mode(s) == 0x41c0
+                        && join_private(fd)
+                        && vault_sync(parent) == 0
+                    close_fd(fd)
+                }
+                close_fd(parent)
+            }
+        }
+    }
+    ok
+}
+
+// The service account owns the catalog and its home holds the sealing key.
+// The invitation travels only over the child's stdin, never through systemd.
+@private_kernel
+fn act_join_worker(out: u64, dir: u64, args: u64, input: u64, ids: u64) -> Reply noalloc {
+    let uid = rt.load64(ids + 40)
+    let gid = rt.load64(ids + 48)
+    let state = rt.load64(ptr(args) + 32)
+    let credentials = rt.load64(ptr(args) + 40)
+    let listen = rt.load64(ptr(args) + 48)
+    let path_name = rt.global(act_setpriv)
+    let exe = act_open(path_name, false)
+    if failed(exe) {
+        refused(out)
+    } else {
+        let reply = if uid > 0
+            && uid < 1000
+            && gid > 0
+            && gid < 1000
+            && terminated(listen)
+            && count(listen) <= 81
+            && act_join_dir(state, uid, gid)
+            && act_join_dir(credentials, uid, gid) {
+            let argv = rt.stack_alloc(80, 8)
+            rt.store64(argv, path_name)
+            rt.store64(argv + 8, rt.global(act_uid))
+            rt.store64(argv + 16, rt.global(act_gid))
+            rt.store64(argv + 24, rt.global(act_clear))
+            rt.store64(argv + 32, rt.global(act_reset_env))
+            rt.store64(argv + 40, ptr(rt.load64(ptr(args) + 24)))
+            rt.store64(argv + 48, rt.global(act_join))
+            rt.store64(argv + 56, ptr(state))
+            rt.store64(argv + 64, ptr(listen))
+            rt.store64(argv + 72, 0)
+            let opts = rt.stack_alloc(bytes[StartOptions], 8)
+            init_start_options(opts)
+            start_streams(out, exe, dir, argv, 2, input, opts)
+        } else {
+            refused(out)
+        }
+        close_fd(exe)
+        reply
+    }
+}
+
 @private_kernel
 fn issue_activate(
     out: u64,
@@ -468,7 +596,7 @@ fn issue_activate(
     let s = rt.stack_alloc(56, 8)
     if rt.syscall(107) != 0
         || count(ids) != 7
-        || count(input) != 0
+        || count(input) > 65536
         || count(args) < 4
         || image >> 32 != 1
         || raw(image) < 3 {
@@ -496,8 +624,12 @@ fn issue_activate(
             if failed(dir) {
                 refused(out)
             } else {
-                let r = if act_files(dir) {
+                let r = if !act_files(dir) {
+                    refused(out)
+                } else if count(input) == 0 {
                     act_dispatch(out, image, dir, args, ptr(ids))
+                } else if rt.load64(ptr(ids) + 32) == 14 && count(args) == 7 {
+                    act_join_worker(out, dir, args, input, ptr(ids))
                 } else {
                     refused(out)
                 }

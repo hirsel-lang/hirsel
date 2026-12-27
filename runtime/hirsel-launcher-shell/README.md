@@ -726,17 +726,7 @@ the cases with another user's files.
 
 ### Joined Linux workers
 
-Create private `catalog/` and `fleet/` directories under the owned host state.
-Before authorizing a new worker, run the pinned `platform_main catalog-key`
-in that state directory. It opens the real catalog and atomically writes its
-32-byte attestation public key to `catalog/public.key` after closing the Store.
-Include that key, the worker vault recipient, the approved seed digest and the
-listen address in `fleet/join.authority` as described below. `up --join` makes
-the worker vault's root durable before it contacts the controller. If
-`join.authority` names another recipient it refuses without using the token and
-prints the vault's recipient to put there. The verified enrollment then supplies
-the controller's recovery public key. Repeating the command with the same token
-finishes an interrupted join.
+`up --join TOKEN --fleet-listen IP:PORT` creates the private Fleet directories, catalog key, link identity and join authority itself. It makes the vault root, authority and listen address durable before contacting the controller. The token and private key never appear in output. The verified enrollment then supplies the controller's recovery public key. Repeating the command with the same token finishes an interrupted join. A first attempt without `--fleet-listen` is refused and a retry with a different address is refused.
 
 On restart the pinned join helper returns a SHA-256 digest of the verified
 receipt before its public projection. The launcher checks the digest on

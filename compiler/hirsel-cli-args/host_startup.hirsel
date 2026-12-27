@@ -71,7 +71,7 @@ fn host_config(
     }
     let joined = map.contains(opts, "--joined") || map.contains(opts, "--join")
     let external = map.contains(opts, "--external-controller")
-        || map.contains(opts, "--fleet-listen")
+        || (map.contains(opts, "--fleet-listen") && !joined)
     if joined && external {
         return Error("a joined host cannot run a founder controller")
     }
@@ -138,6 +138,9 @@ fn installation(
     let join = optional(opts, "--join")
     if option.is_some(join) && option.is_some(recovery) {
         return Error("--recovery-recipient conflicts with --join")
+    }
+    if option.is_some(join) && map.contains(opts, "--invitation") {
+        return Error("--invitation conflicts with --join")
     }
     if let Some(token) = join {
         let Some(encoded) = string.strip_prefix(token, "hj2_") else {
@@ -304,6 +307,7 @@ fn installation_authority(install: Installation) -> Result[(), String] {
         Runner(
             _,
         ) => Error("runner installation requires systemd activation and account management"),
+        Serving(_, _, Some(token), None) if !string.is_empty(token) => Ok(()),
         Serving(
             _,
             _,
@@ -322,17 +326,15 @@ fn installation_authority(install: Installation) -> Result[(), String] {
     }
 }
 
-fn joining(install: Installation) -> bool {
-    match install.role {
-        Serving(_, None, Some(_), None) => true,
-        service_commands.Runner(..)
-            | service_commands.Serving(
-                _,
-                None | Some(..),
-                None | Some(..),
-                None | Some(..),
-            ) => false,
+// A plain up must render the enrolled role without ever needing the invitation again.
+pub fn as_joined(install: Installation) -> Installation {
+    let mut result = clone(install)
+    if let Serving(host, None, None, None) = install.role {
+        let mut joined = clone(host)
+        joined.joined = true
+        result.role = Serving(take joined, None, None, None)
     }
+    take result
 }
 
 pub fn host_units(install: Installation, cli: String) -> Result[HostInvocation, String] {
@@ -342,7 +344,9 @@ pub fn host_units(install: Installation, cli: String) -> Result[HostInvocation, 
     }
     install_dir(cli, "CLI")?
     let mut args: List[String] = [clone(cli), clone(host.state), ports_arg(host)]
-    if let Some(addr) = listen {
+    if host.joined {
+        list.push(mut args, "--joined")
+    } else if let Some(addr) = listen {
         list.push(mut args, clone(addr))
     }
     Ok(HostInvocation(
@@ -530,28 +534,6 @@ pub fn launch_with_link(
     enrolled: scoped fn(String) -> Result[FleetLink, String] waits,
     issue: scoped fn(HostInvocation) -> Result[u8, String] waits,
 ) -> render.Output waits {
-    launch_with_custody(
-        plan,
-        platform_path,
-        cli_path,
-        enrolled,
-        false,
-        scoped fn(state: String, token: String, units: String) -> Result[(), String] waits {
-            Error("no join authority")
-        },
-        issue,
-    )
-}
-
-pub fn launch_with_custody(
-    plan: Plan,
-    platform_path: scoped fn() -> Result[String, String] waits,
-    cli_path: scoped fn() -> Result[String, String] waits,
-    enrolled: scoped fn(String) -> Result[FleetLink, String] waits,
-    can_join: bool,
-    enroll: scoped fn(String, String, String) -> Result[(), String] waits,
-    issue: scoped fn(HostInvocation) -> Result[u8, String] waits,
-) -> render.Output waits {
     if let Control(state, listen, founder) = plan.operation {
         if let Error(why) = install_dir(state, "--state") {
             return blocked(plan, why)
@@ -580,10 +562,8 @@ pub fn launch_with_custody(
             Error(why) => return unavailable(plan.name, false, why),
         },
         Install(install) => {
-            if !can_join || !joining(install) {
-                if let Error(why) = installation_authority(install) {
-                    return unavailable(plan.name, false, why)
-                }
+            if let Error(why) = installation_authority(install) {
+                return unavailable(plan.name, false, why)
             }
             None
         },
@@ -615,25 +595,6 @@ pub fn launch_with_custody(
     let prepared = match plan.operation {
         Start(config) => host_run(config, platform, link),
         Install(install) => match cli_path() {
-            Ok(cli) if joining(install) => {
-                let Serving(host, None, Some(token), None) = install.role else {
-                    return missing_authority(plan)
-                }
-                let plain = Installation(
-                    units: clone(install.units),
-                    role: Serving(clone(host), None, None, None),
-                    recovery_recipient: None,
-                )
-                let Ok(take call) = host_units(plain, cli) else {
-                    return missing_authority(plan)
-                }
-                let mut units = take call
-                list.push(mut units.arguments, "--joined")
-                if let Error(why) = enroll(host.state, token, install.units) {
-                    return unavailable(plan.name, false, why)
-                }
-                Ok(take units)
-            },
             Ok(cli) => host_units(install, cli),
             Error(why) => return unavailable(plan.name, false, why),
         },
@@ -756,7 +717,7 @@ fn account_fields(row: String) -> List[String] {
 fn service_accounts(
     runner: bool,
     call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
-) -> Result[bool, String] waits {
+) -> Result[Option[(u64, u64)], String] waits {
     let names = ["hirsel", "hirsel-runner", "hirsel-test", "hirsel-build"]
     let mut missing = false
     let mut users: List[u64] = []
@@ -809,7 +770,10 @@ fn service_accounts(
         list.push(mut users, uid)
         list.push(mut groups, gid)
     }
-    Ok(missing)
+    if missing {
+        return Ok(None)
+    }
+    Ok(Some((users[0], groups[0])))
 }
 
 type UnitState {
@@ -979,6 +943,7 @@ fn activate_units(
     subjects: List[u64],
     preflight: scoped fn(List[(u64, bool, u64)]) -> Result[(), String] waits,
     prepare_local: scoped fn() -> Result[(), String] waits,
+    before_publish: scoped fn(u64, u64) -> Result[(), String] waits,
     call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
 ) -> Result[(), String] waits {
     let (preview, _) = call(PreviewUnits(runner))?
@@ -1001,11 +966,14 @@ fn activate_units(
         }
     }
     preflight(states)?
-    if service_accounts(runner, call)? {
-        if live || call(Provision(runner))?.0 != 0 || service_accounts(runner, call)? {
-            return Error("service identities unavailable")
-        }
+    let mut account = service_accounts(runner, call)?
+    if option.is_none(account) && !live && call(Provision(runner))?.0 == 0 {
+        account = service_accounts(runner, call)?
     }
+    let Some((uid, gid)) = account else {
+        return Error("service identities unavailable")
+    }
+    before_publish(uid, gid)?
     if changed && call(PublishUnits(runner))?.0 != 0 {
         return Error("cannot install managed unit files")
     }
@@ -1096,6 +1064,15 @@ pub fn activate_install(
         scoped fn() -> Result[(), String] waits {
             Ok(())
         },
+        scoped fn(
+            _: String,
+            _: String,
+            _: Option[String],
+            _: u64,
+            _: u64,
+        ) -> Result[(), String] waits {
+            Error("no join authority")
+        },
         issue,
     )
 }
@@ -1106,6 +1083,7 @@ pub fn activate_install_with(
     profile: Option[String],
     preflight: scoped fn(List[(u64, bool, u64)]) -> Result[(), String] waits,
     prepare_local: scoped fn() -> Result[(), String] waits,
+    enroll: scoped fn(String, String, Option[String], u64, u64) -> Result[(), String] waits,
     issue: scoped fn(ActivationStep, List[String]) -> Result[(u8, String), String] waits,
 ) -> Result[(), String] waits {
     if install.units != "/etc/systemd/system" {
@@ -1123,19 +1101,21 @@ pub fn activate_install_with(
             let words: List[String] = [clone(cli), "runner", clone(data)]
             (true, take words)
         },
-        Serving(host, listen, None, None) => {
-            if listen == Some("--local") {
+        Serving(host, listen, peer, None) => {
+            if !host.joined && option.is_none(peer) && listen == Some("--local") {
                 local = true
                 list.push(mut subjects, 6)
                 list.push(mut subjects, 5)
-            } else if option.is_some(listen) {
+            } else if !host.joined && option.is_none(peer) && option.is_some(listen) {
                 list.push(mut subjects, 5)
             }
             for i in 0u64 .. list.len(host.ports) {
                 list.push(mut subjects, 2 + i)
             }
             list.push(mut subjects, 0)
-            let units = host_units(install, cli)?
+            let mut rendering = clone(install)
+            rendering.role = Serving(clone(host), clone(listen), None, None)
+            let units = host_units(rendering, cli)?
             (false, clone(units.arguments))
         },
         service_commands.Runner(..)
@@ -1152,6 +1132,12 @@ pub fn activate_install_with(
         subjects,
         preflight,
         prepare_local,
+        scoped fn(uid: u64, gid: u64) -> Result[(), String] waits {
+            if let Serving(host, listen, Some(token), None) = install.role {
+                return enroll(host.state, token, listen, uid, gid)
+            }
+            Ok(())
+        },
         scoped fn(step: ActivationStep) -> Result[(u8, String), String] waits {
             match step {
                 PreviewUnits(_) | PublishUnits(_) => issue(step, args),
@@ -1174,12 +1160,23 @@ pub fn activate_install_with(
 
 pub fn independent_install(install: Installation) -> bool {
     match install.role {
-        Runner(_) | Serving(_, _, None, None) => true,
-        service_commands.Runner(..)
-            | service_commands.Serving(_, _, None | Some(..), None | Some(..)) => false,
+        Runner(_) | Serving(_, _, _, None) | Serving(_, _, Some(_), None) => true,
+        Serving(_, _, _, Some(_)) => false,
     }
 }
 
-pub fn install_refused(plan: Plan, why: String) -> render.Output {
-    unavailable(plan.name, false, why)
+pub const JOIN_UNANSWERED: String =
+    "no answer from the Fleet controller; repeat up with the same --join token"
+
+pub fn install_result(plan: Plan, result: Result[(), String]) -> render.Output {
+    let Error(why) = result else {
+        return render.Output(status: 0, out: "", err: "")
+    }
+    let mut output = unavailable(plan.name, false, why)
+    if let Install(Installation(role: Serving(_, _, Some(_), _), ..)) = plan.operation {
+        if why != JOIN_UNANSWERED {
+            output.status = 1
+        }
+    }
+    take output
 }

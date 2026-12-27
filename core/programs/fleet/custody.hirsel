@@ -33,9 +33,10 @@ pub type JoinOutput: codec + key + send {
     projection: JoinProjection
 }
 
+// The vault reads the signed body as five length-prefixed byte strings.
 type Receipt: codec {
-    authority: Authority,
-    invitation_hash: Inline[u8, 32],
+    authority: Bytes,
+    invitation_hash: Bytes,
     enrollment: Bytes,
     recovery: Bytes,
     envelope: Bytes
@@ -235,12 +236,70 @@ fn verify_enrollment(
     Ok(node)
 }
 
-fn private_install(d: Dir, record: Bytes) -> Result[(), u8] waits {
-    let mut file = host.open(d, "enrollment", CreateNew) ?=> |_| 73u8
-    host.write(mut file, record) ?=> |_| 74u8
-    host.sync(mut file) ?=> |_| 74u8
-    host.close(take file) ?=> |_| 74u8
+// The whole binding is one commit. A retry can reconstruct every file used by
+// the link from it, even if the installer died partway through publication.
+// Only the invitation digest is retained. The bearer never goes to disk.
+pkg fn prepare_join(d: Dir, c: Clock, r: Random, raw: Bytes) -> Result[(), u8] waits {
+    if list.len(raw) < 72 || list.slice(raw, 0, 4) != b"FJI1" {
+        return Error(64)
+    }
+    let mut at = 68u64
+    let address = read_framed(raw, mut at, 80)?
+    let bearer = list.slice(raw, at, list.len(raw))
+    let Some(text) = string.view_utf8(bearer) else {
+        return Error(64)
+    }
+    let Some(token) = live.join_token(text) else {
+        return Error(64)
+    }
+    let mut authority = platform.operator.seed_digest(token.seed)
+    list.append(mut authority, list.slice(raw, 4, 68))
+    list.append(mut authority, address)
+    let _ = parse_authority(authority)?
+    let hash = std.sha256.hash(bearer)
+    let mut binding = clone(b"FJB1")
+    list.append(mut binding, bytebuf.view_inline(hash, 0, 32))
+    write_framed(mut binding, authority)
+    let mut lock = host.open(d, "join.lock", Append) ?=> |_| 74u8
+    if !(host.try_lock(mut lock) ?=> |_| 74u8) {
+        return Error(73)
+    }
+    match host.stat(d, "binding") {
+        Ok(_) => {
+            let mut existing: Bytes = []
+            std.file.read_bounded(d, mut existing, "binding", 65536) ?=> |_| 74u8
+            if list.len(existing) <= list.len(binding)
+                || list.slice(existing, 0, list.len(binding)) != binding {
+                return Error(65)
+            }
+        },
+        Error(NotFound) => {
+            let Some((key, cert)) = cli_support.link_identity(c, r) else {
+                return Error(74)
+            }
+            write_framed(mut binding, key)
+            write_framed(mut binding, cert)
+            std.file.replace(d, "binding", binding) ?=> |_| 74u8
+        },
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(74),
+    }
     host.sync_dir(d) ?=> |_| 74u8
+    host.close(take lock) ?=> |_| 74u8
+    Ok(())
+}
+
+fn private_install(d: Dir, record: Bytes) -> Result[(), u8] waits {
+    // Creating the final name before writing exposed a truncated receipt on a kill.
+    let mut lock = host.open(d, "enrollment.lock", Append) ?=> |_| 74u8
+    if !(host.try_lock(mut lock) ?=> |_| 74u8) {
+        return Error(73)
+    }
+    if let Error(NotFound) = host.stat(d, "enrollment") {
+        std.file.replace(d, "enrollment", record) ?=> |_| 74u8
+    } else {
+        return Error(73)
+    }
+    host.close(take lock) ?=> |_| 74u8
     let mut saved: Bytes = []
     std.file.read_bounded(d, mut saved, "enrollment", 1048576) ?=> |_| 74u8
     if saved != record {
@@ -268,7 +327,8 @@ pkg fn joined_link(
     let pin = host_links.identity_pin(identity) ?=> |_| 65u8
     let digest = fleet_kernel.roster.pin_digest(pin)
     let local = bytebuf.view_inline(digest, 0, 32)
-    let invitation_hash = std.sha256.hash(string.as_bytes(bearer))
+    let hashed = std.sha256.hash(string.as_bytes(bearer))
+    let invitation_hash = bytebuf.view_inline(hashed, 0, 32)
     let codec: std.codec.Codec[Receipt] = std.codec.of()
     let _ = sign_receipt(identity, random, authority_raw)?
     let receipt = if list.is_empty(saved) {
@@ -297,13 +357,15 @@ pkg fn joined_link(
         ) else {
             return Error(65)
         }
-        let Joined(
+        let (
             node,
             take signature,
             take recovery,
             take envelope,
-        ) = exchange(addr, controller, proof)? else {
-            return Error(1)
+        ) = match exchange(addr, controller, proof)? {
+            Joined(id, take sig, take key, take grant) => (id, take sig, take key, take grant),
+            JoinDenied(Spent | Expired) => return Error(77),
+            JoinDenied(Invalid | Roster(..) | StoreFailure) => return Error(1),
         }
         let ask: platform.operator.Ask = EnrollAsk(
             node,
@@ -312,8 +374,8 @@ pkg fn joined_link(
             take signature,
         )
         Receipt(
-            authority: clone(authority),
-            invitation_hash,
+            authority: clone(authority_raw),
+            invitation_hash: clone(invitation_hash),
             enrollment: platform.operator.ask_bytes(ask),
             recovery: take recovery,
             envelope: take envelope,
@@ -332,7 +394,7 @@ pkg fn joined_link(
         }
         std.codec.decode(codec, body) ?=> |_| 65u8
     }
-    if receipt.authority != authority
+    if receipt.authority != authority_raw
         || (bearer != "" && receipt.invitation_hash != invitation_hash) {
         return Error(65)
     }
@@ -421,6 +483,10 @@ pub fn custody(
 ) -> Result[(), Exit] waits {
     let mut raw: Bytes = []
     std.io.read_all(input, mut raw) ?=> |_| Exit(status: 74)
+    if list.len(raw) >= 4 && list.slice(raw, 0, 4) == b"FJI1" {
+        prepare_join(d, c, r, raw) ?=> |code| Exit(status: code)
+        return Ok(())
+    }
     let parsed = decode_join_input(raw) ?=> |code| Exit(status: code)
     let key = secret.seal(clone(parsed.key), "tls_serve sign(p256)") ?=> |_| Exit(status: 65)
     let id = quic.handshake.Identity(chain: [clone(parsed.cert)], key: take key, alg: P256)

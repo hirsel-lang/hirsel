@@ -106,13 +106,14 @@ resource limits and attempt custody. Serving and joined hosts reject
 `--runner-profile`. A changed installation refuses with `RunnerBusy` while a
 slot holds custody. See [Runner installation and profiles](launch.md#runner-installation).
 
-To join an existing Fleet, run `sudo hirsel up --join <hj2_…>` on a fresh host.
+To join an existing Fleet, run `sudo hirsel up --join <hj2_…> --fleet-listen IP:PORT` on a fresh host.
 Use the single-use token printed by `hirsel fleet invite` on the controller. The
 host generates its link key locally, pins the controller from the token, and
 installs the assigned node identity before starting the service. The controller encrypts
 the bucket worker credential to the joining host. Before it first contacts the controller,
 the host makes its keys and listen address durable under `/var/lib/hirsel-credentials`, so
-every attempt with the token presents the same binding. When the controller's answer does
+every attempt with the token presents the same binding. The first attempt requires
+`--fleet-listen`, and a later different address is refused. When the controller's answer does
 not arrive, the command exits 75, and repeating it with the same token finishes the same
 enrollment, including after a kill or a failure at any later step. Repeating the
 command with the same token on the installed host preserves the running service
