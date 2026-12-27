@@ -1,0 +1,157 @@
+const WRITE: u8 = 74u8
+
+const REPEATS: u64 = 10u64
+const QUERY_REPEATS: u64 = 1000u64
+
+type Query {
+    kind: String,
+    text: String
+}
+
+type Corpus {
+    paths: List[String],
+    texts: List[String],
+    queries: List[Query]
+}
+
+fn read_lines(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = string.new()
+    match std.file.read_string(d, mut raw, path) {
+        Ok(()) => Ok(take raw),
+        Error(_) => Error("cannot read \(path)"),
+    }
+}
+
+fn load(d: Dir, large: bool) -> Corpus waits {
+    let docs = result.unwrap(read_lines(d, "docs.tsv"))
+    let queries = result.unwrap(read_lines(d, "queries.tsv"))
+    let mut paths: List[String] = list.new()
+    let mut texts: List[String] = list.new()
+    let doc_lines = string.split_lines(docs)
+    for i in 0u64 .. string.piece_count(doc_lines) {
+        let Some(line) = string.piece(doc_lines, i) else { continue }
+        let Some((path, text)) = string.split_once(line, "\t") else { continue }
+        if large {
+            for replica in 0u64 .. 10u64 {
+                list.push(mut paths, "\(path)#\(replica)")
+                list.push(mut texts, "\(text) corpus copy replica")
+            }
+        } else {
+            list.push(mut paths, clone(path))
+            list.push(mut texts, clone(text))
+        }
+    }
+    let mut out: List[Query] = list.new()
+    let query_lines = string.split_lines(queries)
+    for i in 0u64 .. string.piece_count(query_lines) {
+        let Some(line) = string.piece(query_lines, i) else { continue }
+        let Some((kind, text)) = string.split_once(line, "\t") else { continue }
+        list.push(mut out, Query(kind: clone(kind), text: clone(text)))
+    }
+    Corpus(paths: take paths, texts: take texts, queries: take out)
+}
+
+fn clauses(q: Query) -> List[search.Clause] {
+    let mut out: List[search.Clause] = list.new()
+    let words = string.split(q.text, " ")
+    for i in 0u64 .. string.piece_count(words) {
+        let Some(word) = string.piece(words, i) else {
+            continue
+        }
+        match q.kind {
+            "AND" => list.push(mut out, search.Must(clone(word))),
+            "OR" => list.push(mut out, search.Should(clone(word))),
+            _ => list.push(mut out, search.Should(clone(word))),
+        }
+    }
+    take out
+}
+
+fn debug_hits(hits: List[search.Hit[u64]]) -> String {
+    let mut out = string.new()
+    for hit in hits {
+        string.push_uint(mut out, hit.key, 10u32, 1u64, '0')
+        string.push(mut out, ":")
+        string.push_uint(mut out, int.widen(float.to_bits32(float.narrow(hit.score))), 16u32, 8u64, '0')
+        string.push(mut out, ",")
+    }
+    take out
+}
+
+fn append_u64(mut out: Bytes, value: u64) {
+    let lo: u32 = int.truncate(value)
+    let hi: u32 = int.truncate(value >> 32u64)
+    list.put_word_le(mut out, lo)
+    list.put_word_le(mut out, hi)
+}
+
+fn result_bytes(q: Query, hits: List[search.Hit[u64]], mut out: Bytes) {
+    list.append(mut out, string.as_bytes(q.kind))
+    list.push(mut out, 0u8)
+    list.append(mut out, string.as_bytes(q.text))
+    list.push(mut out, 0u8)
+    for hit in hits {
+        append_u64(mut out, hit.key)
+        append_u64(mut out, hit.passage)
+        list.put_word_le(mut out, float.to_bits32(float.narrow(hit.score)))
+    }
+    list.push(mut out, 255u8)
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let large = args.get(argv, 0) == Some("large")
+    let mode = args.get(argv, 1)
+    let corpus = load(d, large)
+    let analyzer = search.tokenizer(list.new())
+    let began = host.mono_ns(c)
+    let index = search.memory_index(analyzer, corpus.texts)
+    let build_ns = host.mono_ns(c) - began
+    let query_began = host.mono_ns(c)
+    let mut sink = 0u64
+    let repeats = if mode == Some("query") { QUERY_REPEATS } else { REPEATS }
+    for _ in 0u64 .. repeats {
+        for q in corpus.queries {
+            let hits = if q.kind == "text" {
+                search.memory_query(index, q.text, 20u64, search.defaults())
+            } else {
+                search.memory_query_boolean(index, clauses(q), 20u64, search.defaults())
+            }
+            sink += list.len(hits)
+        }
+    }
+    let query_ns = host.mono_ns(c) - query_began
+    let mut stream: Bytes = list.new()
+    for path in corpus.paths {
+        list.append(mut stream, string.as_bytes(path))
+        list.push(mut stream, 0u8)
+    }
+    let mut qdigests: List[String] = list.new()
+    let mut first_debug = string.new()
+    let mut qindex = 0u64
+    for q in corpus.queries {
+        let at = list.len(stream)
+        let hits = if q.kind == "text" {
+            search.memory_query(index, q.text, int.U64_MAX, search.defaults())
+        } else {
+            search.memory_query_boolean(index, clauses(q), int.U64_MAX, search.defaults())
+        }
+        if qindex == 89u64 {
+            first_debug = debug_hits(hits)
+        }
+        qindex += 1u64
+        result_bytes(q, hits, mut stream)
+        list.push(mut qdigests, std.digest.sha256_hex(list.slice(stream, at, list.len(stream))))
+    }
+    let digest = std.digest.sha256_hex(stream)
+    let mut query_digests = string.new()
+    string.join(mut query_digests, qdigests, ",")
+    stdout.write(
+        out, "{\"docs\":\(list.len(corpus.texts)),\"queries\":\(list.len(corpus.queries)),\"build_ns\":\(build_ns),\"query_ns\":\(query_ns),\"sink\":\(sink),\"digest\":\"\(digest)\",\"qdigests\":\"\(query_digests)\",\"first\":\"\(first_debug)\"}\n",
+    )
+        ?=> |_| Exit(status: WRITE)
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Random, _: Tasks) -> Result[(), Exit] waits {
+    run(argv, d, c, out)
+}
