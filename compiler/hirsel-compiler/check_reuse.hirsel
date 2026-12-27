@@ -2240,6 +2240,120 @@ fn pack_proofs(
     packed
 }
 
+// Whether this round only adds copies to one that also awaited some. While the headers
+// are settled no name, digest or outline that it found changes, so the new copies are all there
+// is to compare.
+fn follows_round(idx: RevIndex, r: Recording) -> bool {
+    idx.compared
+        && r.names == Named
+        && r.reads != StartOver
+        && !list.is_empty(r.rows)
+        && list.len(r.rows) <= list.len(idx.fn_names)
+}
+
+// What `begin_proofs` finds in a round that awaits copies, from what the round before it found.
+// Returns how many rows it compared.
+fn follow_proofs(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) -> u64 {
+    ir.clear(mut r.fresh)
+    ir.clear(mut r.kept)
+    ir.fill(mut r.kept, list.len(m.functions), false)
+    r.verified = []
+    r.copy_inputs = []
+    let known = list.len(r.rows)
+    let mut last = known
+    while last > 0 && r.rows[last - 1] == NONE {
+        last -= 1
+    }
+    let n = list.len(r.previous.proofs)
+    let mut next = if last == 0 {
+        0u64
+    } else {
+        int.widen::[u32, u64](r.rows[last - 1]) + 1
+    }
+    for i in known .. list.len(idx.fn_names) {
+        if n == 0 || !has_body(m.functions[i]) {
+            ir.push(mut r.rows, NONE)
+            continue
+        }
+        if next >= n || r.previous.proofs[next].name != idx.fn_names[i] {
+            if map.len(r.slots) == 0 {
+                for k in 0u64 .. n {
+                    index_name(mut r.slots, ir.dup(r.previous.proofs[k].name), k)
+                }
+            }
+            let Some(slot) = name_index(r.slots, idx.fn_names[i]) else {
+                ir.push(mut r.rows, NONE)
+                continue
+            }
+            next = slot
+        }
+        ir.push(mut r.rows, ir.narrow(next))
+        next += 1
+    }
+    if r.previous.schedule != [0; 8] && outline_differs(r.next, r.previous) == None {
+        ir.fill(mut r.unchanged, list.len(r.rows) - known, false)
+        return list.len(r.rows) - known
+    }
+    let mut compared = list.len(r.rows) - known
+    let mut resolved = false
+    for k in 0u64 .. list.len(r.dep_rows) {
+        if r.dep_rows[k] != NONE || r.previous.strings[k].0 > DECL_MODULE {
+            continue
+        }
+        compared += 1
+        let (kind, name) = view r.previous.strings[k]
+        let Some(row) = read_index(idx, kind, name) else {
+            continue
+        }
+        r.dep_rows[k] = row
+        if k < list.len(r.dep_digest) {
+            r.dep_digest[k] = read_digest(m, c, mut idx, kind, row, name)
+        }
+        resolved = true
+    }
+    if !resolved || r.reads != SkipUnchanged {
+        return compared
+    }
+    // A body that waited for one of them may now be as it was.
+    for i in 0u64 .. list.len(r.unchanged) {
+        if r.unchanged[i] || !r.written[i] || spells(m, r.spelled, i) {
+            continue
+        }
+        let row = view r.previous.proofs[int.widen(r.rows[i])]
+        let mut pos = row.start
+        let mut ok = true
+        let front = read_front(r.previous.strings, r.previous.blob, mut pos, mut ok, false, false)
+        let mut asked = 0u64
+        r.unchanged[i] = ok && matching_front(m, c, mut idx, r, i, front, true, true, mut asked)
+        compared += asked
+    }
+    compared
+}
+
+// The declarations whose headers the next pass checks, without those it copies or replays.
+fn walked_headers(m: source.syntax.Module, headers: HeaderPass) -> u64 {
+    let all = list.len(m.records) + list.len(m.sums) + list.len(m.functions)
+    if headers.settled {
+        return all - headers.records - headers.sums - headers.functions
+    }
+    let mut left = 0u64
+    for (
+        kind,
+        n,
+    ) in [
+        (READ_RECORD, list.len(m.records)),
+        (READ_SUM, list.len(m.sums)),
+        (READ_FUNCTION, list.len(m.functions)),
+    ] {
+        for i in 0u64 .. n {
+            if closed(headers.again, kind, i) {
+                left += 1
+            }
+        }
+    }
+    all - left
+}
+
 fn round_with_session(
     selected: Option[MemberEntry],
     mut m: source.syntax.Module,
@@ -2261,8 +2375,13 @@ fn round_with_session(
         begin_templates(m, c, mut s.recording)
     }
     let opening = compile_stats.open(mut s.stats.sections)
+    let first_pass = option.is_none(headers.counts)
     begin_headers(m, c, mut s, mut headers)
+    if first_pass {
+        rev_idx.lent_bodies = open_program_headers(m, c, mut s, mut headers)
+    }
     compile_stats.close(mut s.stats.sections, opening, "header_open", 0)
+    let walked = walked_headers(m, headers)
     compile_stats.enter(mut s.stats.sections)
     let ends = round_headers(m, mut c, schemas, selected, mut headers, mut s.recording.templates)
     compile_stats.leave(mut s.stats.sections, "header_items")
@@ -2280,8 +2399,7 @@ fn round_with_session(
             return Error(take r)
         },
     }
-    let declared = list.len(m.records) + list.len(m.sums) + list.len(m.functions)
-    compile_stats.lap(mut s.stats, compile_stats.HEADERS, declared)
+    compile_stats.lap(mut s.stats, compile_stats.HEADERS, walked)
     work.rounds += 1
     let settled_args = !list.is_empty(work.unsettled) || list.is_empty(c.generic.instances.args)
     let indexing = compile_stats.open(mut s.stats.sections)
@@ -2305,6 +2423,7 @@ fn round_with_session(
         if !one_shot {
             labels = display_prefixes(m)
         }
+        let stable_names = rev_idx.stable_headers
         index_declarations(m, c, mut rev_idx, replace(mut s.recording.copy_names, []))
         if !one_shot {
             let d = if let Some(prev) = work.bindings {
@@ -2328,8 +2447,25 @@ fn round_with_session(
             if unnamed {
                 s.recording.tiers = package_tiers(m, selected)
             }
-            begin_proofs(m, c, mut rev_idx, mut s.recording, complete, settled_args, mut s.stats)
-            compile_stats.close(mut s.stats.sections, comparing, "reuse_compare", 0)
+            let compared = if !complete
+                && stable_names
+                && rev_idx.stable_headers
+                && follows_round(rev_idx, s.recording) {
+                follow_proofs(m, c, mut rev_idx, mut s.recording)
+            } else {
+                begin_proofs(
+                    m,
+                    c,
+                    mut rev_idx,
+                    mut s.recording,
+                    complete,
+                    settled_args,
+                    mut s.stats,
+                )
+                rev_idx.compared = !complete
+                list.len(s.recording.rows) + list.len(s.recording.previous.strings)
+            }
+            compile_stats.close(mut s.stats.sections, comparing, "reuse_compare", compared)
             if complete && s.recording.paging == MayStop && reads_pages(s.recording) {
                 s.recording.paging = Stopped
                 return Ok((entry, ir.empty_list(), unread_round(s, work)))
@@ -2355,6 +2491,10 @@ fn round_with_session(
             }
             compile_stats.enter(mut s.stats.sections)
             settle_templates(m, mut c, mut s.recording, true, mut s.stats)
+            if replace(mut rev_idx.lent_bodies, false)
+                && generic_spells(m, c, s.recording.spelled) {
+                s.recording.templates.over = true
+            }
             compile_stats.leave(mut s.stats.sections, "template_settle")
             if s.recording.templates.over {
                 return Ok((entry, ir.empty_list(), unread_round(s, work)))
