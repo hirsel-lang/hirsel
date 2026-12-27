@@ -274,6 +274,53 @@ static void preexisting_ready(Word ctx, Word set) {
     close(other);
 }
 
+// A take gives one ready connection and sends it to the back while it still has
+// bytes. So a connection that becomes ready waits for at most one read of each of
+// the others, however long they stay busy and though this loop never waits.
+static void busy_and_quiet(Word ctx, Word set) {
+    enum { BUSY = 3, FIRST = 60, MEMBERS = BUSY + 1, ROUNDS = 32 };
+    static const char many[65536];
+    int others[MEMBERS], fd;
+    char data[16];
+    Buffer buf = {data, 0, sizeof data};
+    for (Word i = 0; i < MEMBERS; ++i) {
+        Outcome halves;
+        others[i] = peer(ctx, &halves, &fd);
+        hirsel_core_socket_drop(ctx, halves.written);
+        GOOD(1, halves.value, FIRST + i);
+        assert(EMPTY(20).error == 6);
+    }
+    struct pollfd reader = {fd, POLLIN, 0};
+    int quiet = others[BUSY];
+    for (int deep = 0; deep < 2; ++deep) {
+        for (int i = 0; i < BUSY; ++i) {
+            Word n = deep ? sizeof many : 1;
+            assert(write(others[i], many, n) == (ssize_t)n);
+        }
+        for (int round = 0; round < ROUNDS; ++round) {
+            for (int early = 0; early < round % MEMBERS; ++early) {
+                buf.len = 0;
+                Word name = ok(IO(6, (Word)&buf)) - FIRST;
+                assert(name < BUSY);
+                if (!deep) assert(write(others[name], many, 1) == 1);
+            }
+            assert(write(quiet, "q", 1) == 1 && poll(&reader, 1, 2000) == 1);
+            int waited = 0;
+            for (Word name = 0; name != BUSY; ++waited) {
+                assert(waited < MEMBERS);
+                buf.len = 0;
+                name = ok(IO(6, (Word)&buf)) - FIRST;
+                if (!deep && name < BUSY) assert(write(others[name], many, 1) == 1);
+            }
+            assert(buf.len == 1 && data[0] == 'q');
+        }
+    }
+    for (Word i = 0; i < MEMBERS; ++i) {
+        GOOD(4, FIRST + i);
+        close(others[i]);
+    }
+}
+
 static void blocked_writer(Word ctx, Word set, Channel ch) {
     Outcome halves;
     int fd;
@@ -1633,6 +1680,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(set && EMPTY(25).error == OTHER(22));
     unread_socket(ctx);
     preexisting_ready(ctx, set);
+    busy_and_quiet(ctx, set);
     parking(ctx);
     blocked_writer(ctx, set, ch);
     channel_kinds_and_layout(ctx, set);
