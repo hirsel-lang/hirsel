@@ -358,8 +358,11 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         except Refused as exc:
             if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
                 raise
-            # These shells have another ABI.
-            guess = None
+            # These shells have another ABI. A CLI staged without shells cannot build the linker's driver, which
+            # needs a Tasks shell; the seed has its own.
+            shutil.rmtree(dest, ignore_errors=True)
+            guess = link_shells(seed, root)
+            _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
     if guess is None:
         shutil.rmtree(dest, ignore_errors=True)
         _stage_from_seed(dest, root=root, seed=seed)
