@@ -1449,6 +1449,114 @@ fn a_profiled_run_never_uses_the_configured_remote_cache(root: Dir, x: Exec) wai
     assert(cli.exists(s, "depot"))
 }
 
+type Drained {
+    status: Option[u8],
+    ran: cli.Ran,
+    elapsed_ms: u64,
+}
+
+fn drain_site(root: Dir, x: Exec, name: String) -> cli.Site waits {
+    let s = cli.site(root, x, name)
+    cli.put(s, "app/main.hirsel", package_files.MAIN)
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.append(mut der, std.list.filled(32, 0u8))
+    cli.put_bytes(s, "builder.pk8", der)
+    s
+}
+
+// Builds as `user` while another process holds the depot `user` publishes to. `status` is the
+// build's exit within `hold_ms`, if it had one. The depot is free again after that long.
+fn build_against_held_depot(
+    s: cli.Site,
+    root: Dir,
+    c: Clock,
+    user: String,
+    signs: bool,
+    drain_s: u64,
+    hold_ms: u64,
+) -> Drained waits {
+    let signing = if signs {
+        " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
+    } else {
+        ""
+    }
+    configure_depot(s, root, user, "\(user)-depot", BUILDER, signing)
+    let config = "\(user)/config/hirsel/config.hdata"
+    let limits = "RemoteSettings(drain_s: Some(\(drain_s)), "
+    cli.put(s, config, cli.replace_all(cli.get(s, config), "RemoteSettings(", limits))
+    cli.put(s, "\(user)-depot/.lock", "")
+    let held = result.unwrap(host.open(s.home, "\(user)-depot/.lock", ReadWrite))
+    let Ok(take lock) = std.file.try_lock(take held) else {
+        fail("the depot is taken")
+    }
+    let mode = if user == "direct" {
+        "HIRSEL_NO_RESIDENT=1"
+    } else {
+        "HIRSEL_RESIDENT_TRACE=1"
+    }
+    let line = "build app -o \(user)-app --json"
+    let script = "export \(mode) HIRSEL_RESIDENT_IDLE_MS=5000 XDG_CONFIG_HOME=\"$PWD/\(user)/config\" HIRSEL_CACHE_DIR=\"$PWD/\(user)/cache\"; exec \(cli.image_path(root)) \(line)"
+    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
+    let start = host.mono_ns(c)
+    let Spawned(
+        take child,
+        _,
+        Some(take stdout),
+        Some(take stderr),
+    ) = cli.start_words(s, "shell", take words) else {
+        fail("missing child pipes")
+    }
+    let mut p = take child
+    let status = match exec.wait(mut p, At(c, std.clock.deadline_after_ms(start, hold_ms))) {
+        Ok(Exited(status)) => Some(status),
+        Error(TimedOut) => None,
+        Ok(Signalled(_)) | Error(Denied | Aborted | Other(_)) => fail("\(user): cannot wait"),
+    }
+    let elapsed_ms = (host.mono_ns(c) - start) / 1000000
+    if status == None {
+        cli.absent(s, "\(user)-depot/m")
+    }
+    assert(result.is_ok(std.file.unlock(take lock)))
+    let ran = cli.finish(line, Spawned(take p, None, Some(take stdout), Some(take stderr)))
+    if ran.status != 0 {
+        fail("\(user): \(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+    assert(string.contains(ran.err, "hirsel: resident pid ") == (user == "resident"), ran.err)
+    Drained(status: status, ran: take ran, elapsed_ms: elapsed_ms)
+}
+
+@test
+fn a_build_returns_only_once_its_remote_writes_are_complete(root: Dir, x: Exec, c: Clock) waits {
+    let s = drain_site(root, x, "drain-complete")
+    for user in ["direct", "resident"] {
+        let built = build_against_held_depot(s, root, c, user, true, 60, 8000)
+        assert(built.status == None, "\(user) returned in \(built.elapsed_ms) ms")
+        configure_depot(s, root, "\(user)-reader", "\(user)-depot", BUILDER, "")
+        assert(compiled(s, root, "\(user)-reader") == 0, user)
+    }
+}
+
+@test
+fn a_build_gives_up_its_remote_writes_after_the_drain(root: Dir, x: Exec, c: Clock) waits {
+    let s = drain_site(root, x, "drain-expires")
+    for user in ["direct", "resident"] {
+        let built = build_against_held_depot(s, root, c, user, true, 3, 25000)
+        assert(built.status == Some(0u8), "\(user) outlived its drain\n\(built.ran.err)")
+        assert(built.elapsed_ms >= 3000, "\(user) returned in \(built.elapsed_ms) ms")
+    }
+}
+
+@test
+fn a_build_without_a_signing_key_never_waits_for_the_remote(root: Dir, x: Exec, c: Clock) waits {
+    let s = drain_site(root, x, "drain-unsigned")
+    for user in ["direct", "resident"] {
+        let built = build_against_held_depot(s, root, c, user, false, 60, 25000)
+        assert(built.status == Some(0u8), "\(user) waited for a depot it cannot write")
+    }
+}
+
 @test
 fn an_exported_cache_serves_a_trusting_reader_and_never_carries_a_changed_pack(
     root: Dir,

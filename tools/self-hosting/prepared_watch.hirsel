@@ -1343,6 +1343,13 @@ type PeerRequest {
     stage: String,
 }
 
+// Asks for nothing but an answer. A resident answers one request at a time, so this answer says
+// that it has saved and uploaded what it made for the requests before.
+const SETTLED: u8 = 0
+
+// The longest single wait the resident transport takes.
+const PEER_WAIT_MS: u64 = 600000
+
 type PeerAnswer = Display(u8, String, String) | Tests(Bytes)
 
 type Service {
@@ -1545,9 +1552,12 @@ fn respond(
     if ask.key != key || workspace_key(d, launcher, ask.path) != Some(clone(key)) {
         return false
     }
-    let Some(
-        take answer,
-    ) = peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer) else {
+    let answered = if ask.kind == SETTLED {
+        Some(Display(0, "", ""))
+    } else {
+        peer_answer(d, t, clock, launcher, commands, ask, input, err, mut peer)
+    }
+    let Some(take answer) = take answered else {
         return false
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
@@ -1646,16 +1656,10 @@ pub fn daemon(
     let _ = generation_platform.resident_endpoint(key, 7)
 }
 
-fn query_peer(
-    d: Dir,
-    launcher: prepared_run.Launcher,
-    goal: driver.Goal,
-    ask: PeerRequest,
-) -> Option[driver.Served] waits {
+fn send_request(ask: PeerRequest) -> bool waits {
     let codec: std.codec.Codec[PeerWire] = std.codec.of()
     let mut raw: Bytes = []
-    let _ = result
-        .ok(std.codec.encode(
+    let encoded = std.codec.encode(
         codec,
         mut raw,
         (
@@ -1667,8 +1671,17 @@ fn query_peer(
             clone(ask.words),
             clone(ask.settings),
         ),
-    ))?
-    if !generation_platform.resident_send(raw) {
+    )
+    result.is_ok(encoded) && generation_platform.resident_send(raw)
+}
+
+fn query_peer(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    goal: driver.Goal,
+    ask: PeerRequest,
+) -> Option[driver.Served] waits {
+    if !send_request(ask) {
         return None
     }
     let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
@@ -1698,6 +1711,45 @@ fn query_peer(
         return Some(with_note(take answer, "hirsel: resident pid \(pid)\n"))
     }
     Some(take answer)
+}
+
+/// Waits at most `seconds` until the resident has uploaded what it built, and answers its notes.
+fn settle_peer(key: String, path: String, seconds: u64) -> String waits {
+    if !generation_platform.resident_endpoint(key, 1) {
+        return ""
+    }
+    let ask = PeerRequest(
+        words: [],
+        settings: "",
+        key: clone(key),
+        path: clone(path),
+        kind: SETTLED,
+        refreshed: false,
+        stage: "",
+    )
+    let mut said: Option[Bytes] = None
+    if send_request(ask) {
+        let mut left = seconds * 1000
+        while left > 0 {
+            let wait = order.min(left, PEER_WAIT_MS)
+            let began = prepared_run.now_ns()
+            said = generation_platform.resident_receive(134217728, wait)
+            left -= wait
+            // A connection that ends early has no answer to wait for.
+            if said != None || prepared_run.now_ns() - began < wait * 1000000 {
+                break
+            }
+        }
+    }
+    generation_platform.resident_disconnect()
+    let Some(take data) = take said else {
+        return ""
+    }
+    let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
+    match std.codec.decode(reply, data) {
+        Ok((_, _, _, take notes, _)) => take notes,
+        Error(_) => "",
+    }
 }
 
 pub fn connected(
@@ -1756,8 +1808,8 @@ pub fn connected(
         let ask = PeerRequest(
             words: take words,
             settings: take binding,
-            key: take key,
-            path: take path,
+            key: clone(key),
+            path: clone(path),
             kind,
             refreshed: !string.is_empty(note),
             stage: take stage,
@@ -1765,7 +1817,16 @@ pub fn connected(
         let answer = query_peer(d, launcher, goal, ask)
         generation_platform.resident_disconnect()
         if let Some(take served) = take answer {
-            return Some(with_note(take served, note))
+            let mut notes = take note
+            if let (
+                Build(..),
+                driver.Shown(shown),
+            ) = (view goal, view served) && shown.status == 0 {
+                if let Some(seconds) = self_host.upload_drain(launcher, commands, request) {
+                    string.push(mut notes, settle_peer(key, path, seconds))
+                }
+            }
+            return Some(with_note(take served, notes))
         }
     }
     if string.is_empty(note) {
