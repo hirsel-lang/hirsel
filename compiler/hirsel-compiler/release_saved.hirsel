@@ -1,0 +1,710 @@
+// The code of a recipe, kept so that the next build of the program lowers only what changed.
+// Going on from it gives the bytes and the refusals of a build that starts from nothing.
+pub type SavedCode: codec {
+    program: Inline[u32, 8],
+    types: List[Inline[u32, 8]],
+    // Each constant by name, with the key of its value.
+    constants: List[(Inline[u32, 8], Inline[u32, 8])],
+    // Each function outside the compiler by name, with its address.
+    foreign: List[(Inline[u32, 8], Hash)],
+    files: List[String],
+    tools: List[(String, String)],
+    // Callees come first.
+    groups: List[SavedGroup],
+}
+
+type SavedGroup: codec {
+    digest: Hash,
+    raw: Bytes,
+    single: bool,
+    callees: List[u32],
+    foreign: List[u32],
+    members: List[SavedMember],
+}
+
+type SavedMember: codec {
+    origin: SavedOrigin,
+    body: (Hash, u64),
+    annex: (Hash, u64),
+    // Rows of the lists of `SavedCode`.
+    file: Option[u32],
+    tool: Option[u32],
+    types: List[u32],
+    constants: List[u32],
+    // The parameters that a function takes as partial loans.
+    loans: List[(u32, source.borrow_contract.ParamAccess)],
+}
+
+// A name and the key of the code under it. A closure needs no key: only its function calls it.
+type SavedOrigin: codec =
+    FunctionAt(Inline[u32, 8], Inline[u32, 8])
+    | ClosureOf
+    | FinalizerAt(Inline[u32, 8], Inline[u32, 8])
+    | Generated
+
+/// A recipe whose objects lack the bodies and annexes that `code` had already.
+pub type SavedPublication {
+    recipe: Publication,
+    code: SavedCode,
+}
+
+// The groups of the last recipe that a new one takes over.
+type Carried {
+    rows: List[u32],
+    foreign: List[u32],
+}
+
+// What a program finds of its last recipe.
+type Recalled {
+    // Each function in a group that still stands, with that group.
+    groups: Map[u32, u32],
+    // The function that each row of `SavedCode.foreign` names now.
+    foreign: List[u32],
+}
+
+/// The recipe of `plan`, taking what still stands from `prior`. If that fails, only a build without
+/// `prior` tells whether the program is refused, and how.
+pub fn emit_recipe_saved(
+    plan: Prepared,
+    policy: Bytes,
+    prior: Option[SavedCode],
+) -> Result[SavedPublication, String] {
+    let mut facts = closed.program_facts(plan.m, plan.c)
+    let held = check.held_payload_types(plan.m, plan.c)
+    let mut idx = check.lowering_index(plan.m, plan.c, held, true, false)
+    let program = program_key(plan, facts, mut idx)
+    if let Some(code) = view prior && code.program == program {
+        let recalled = recall_code(plan, code, mut idx, mut facts)
+        return emit_code(plan, facts, mut idx, policy, program, Some(view code), recalled)
+    }
+    emit_code(
+        plan,
+        facts,
+        mut idx,
+        policy,
+        program,
+        None,
+        Recalled(groups: map.new(), foreign: ir.empty_list()),
+    )
+}
+
+fn program_key(
+    plan: Prepared,
+    facts: closed.ProgramFacts,
+    mut idx: check.LoweringIndex,
+) -> Inline[u32, 8] {
+    let mut data: Bytes = ir.empty_list()
+    text(mut data, plan.target)
+    for i in 0u64 .. list.len(plan.m.packages) {
+        let package: u32 = ir.narrow(i)
+        text(mut data, plan.m.packages[i].id)
+        if let Some(dir) = map.get(plan.origin.dirs, package) {
+            text(mut data, dir)
+        } else {
+            text(mut data, "")
+        }
+        ir.push(
+            mut data,
+            if option.is_some(map.get(plan.origin.installed, plan.m.packages[i].id)) {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    closed.program_code_key(plan.m, plan.c, facts, mut idx, mut data)
+}
+
+// Fills the address book of `facts` from the groups of `code` that would be lowered to the same
+// bytes again. A group stands if its own code, what it reads and every group it calls do.
+fn recall_code(
+    plan: Prepared,
+    code: SavedCode,
+    mut idx: check.LoweringIndex,
+    mut facts: closed.ProgramFacts,
+) -> Recalled {
+    let m = view plan.m
+    let c = view plan.c
+    let mut present: Map[Inline[u32, 8], ()] = map.new()
+    for t in types.FIRST_COMPOSITE .. list.len(c.tys) {
+        map.insert(mut present, check.lowering_type_digest(m, c, mut idx, ir.narrow(t)), ())
+    }
+    let mut types_stand: List[bool] = ir.empty_list()
+    for digest in code.types {
+        ir.push(mut types_stand, map.contains(present, digest))
+    }
+    let mut constants: Map[Inline[u32, 8], u32] = map.new()
+    for k in 0u64 .. list.len(m.constants) {
+        if let Some(name) = check.const_canonical_id(m, mut idx, k) {
+            map.insert(mut constants, name, ir.narrow(k))
+        }
+    }
+    let mut constants_stand: List[bool] = ir.empty_list()
+    for (name, key) in code.constants {
+        let now = if let Some(k) = map.get(constants, name) {
+            closed.constant_code_key(m, c, facts, mut idx, k)
+        } else {
+            None
+        }
+        ir.push(mut constants_stand, now == Some(key))
+    }
+    let mut foreign: List[u32] = ir.empty_list()
+    for (name, address) in code.foreign {
+        let mut now = check.NONE
+        if let Some(i) = check.resolve_fn_id(mut idx, name) {
+            if check.foreign_code(m, i) {
+                if let Ok(here) = foreign_address(m, c, i) && here == address {
+                    now = i
+                }
+            }
+        }
+        ir.push(mut foreign, now)
+    }
+    let mut finalizers: Map[Inline[u32, 8], Inline[u32, 8]] = map.new()
+    for r in 0u64 .. list.len(m.records) {
+        if let Some((name, key)) = closed.finalizer_code_key(m, c, facts, mut idx, ir.narrow(r)) {
+            map.insert(mut finalizers, name, key)
+        }
+    }
+    let mut stands: List[bool] = ir.empty_list()
+    let mut groups: Map[u32, u32] = map.new()
+    for g in 0u64 .. list.len(code.groups) {
+        let group = view code.groups[g]
+        let mut ok = true
+        for callee in group.callees {
+            ok = ok && stands[int.widen(callee)]
+        }
+        for i in group.foreign {
+            ok = ok && foreign[int.widen(i)] != check.NONE
+        }
+        let mut functions: List[(u32, u64)] = ir.empty_list()
+        for k in 0u64 .. list.len(group.members) {
+            if !ok {
+                break
+            }
+            let member = view group.members[k]
+            for t in member.types {
+                ok = ok && types_stand[int.widen(t)]
+            }
+            for i in member.constants {
+                ok = ok && constants_stand[int.widen(i)]
+            }
+            match view member.origin {
+                FunctionAt(name, key) => {
+                    if !ok {
+                        break
+                    }
+                    ok = false
+                    if let Some(i) = check.resolve_fn_id(mut idx, name) {
+                        ok = closed.function_code_key(m, c, facts, mut idx, i) == Some(key)
+                        ir.push(mut functions, (i, k))
+                    }
+                },
+                FinalizerAt(name, key) => {
+                    ok = ok && option.copied(map.get(finalizers, name)) == Some(key)
+                },
+                ClosureOf | Generated => {},
+            }
+        }
+        ir.push(mut stands, ok)
+        if !ok {
+            continue
+        }
+        for (i, k) in functions {
+            map.insert(mut groups, i, ir.narrow(g))
+            map.insert(mut facts.book.functions, i, member_address(group.digest, k))
+            for (param, access) in group.members[k].loans {
+                map.insert(mut facts.book.loans, (i, param), clone(access))
+            }
+        }
+    }
+    Recalled(groups: take groups, foreign: take foreign)
+}
+
+// The groups of `code` that code written now calls, with all that those call, in their order.
+fn carried_groups(code: SavedCode, from: Recalled, known: Map[u32, Hash]) -> Carried {
+    let mut reached: List[bool] = ir.empty_list()
+    ir.fill(mut reached, list.len(code.groups), false)
+    for (function, _) in known {
+        if let Some(g) = map.get(from.groups, function) {
+            reached[int.widen(g)] = true
+        }
+    }
+    let mut called: List[bool] = ir.empty_list()
+    ir.fill(mut called, list.len(code.foreign), false)
+    let mut g = list.len(code.groups)
+    while g > 0 {
+        g -= 1
+        if !reached[g] {
+            continue
+        }
+        for callee in code.groups[g].callees {
+            reached[int.widen(callee)] = true
+        }
+        for i in code.groups[g].foreign {
+            called[int.widen(i)] = true
+        }
+    }
+    let mut out = Carried(rows: ir.empty_list(), foreign: ir.empty_list())
+    for i in 0u64 .. list.len(reached) {
+        if reached[i] {
+            ir.push(mut out.rows, ir.narrow(i))
+        }
+    }
+    for i in 0u64 .. list.len(called) {
+        if called[i] {
+            ir.push(mut out.foreign, ir.narrow(i))
+        }
+    }
+    take out
+}
+
+// Lists that give each value one row.
+type SavedRows {
+    code: SavedCode,
+    types: Map[Inline[u32, 8], u32],
+    constants: Map[Inline[u32, 8], u32],
+    foreign: Map[Hash, u32],
+    files: Map[String, u32],
+    tools: Map[(String, String), u32],
+}
+
+fn saved_type(mut to: SavedRows, digest: Inline[u32, 8]) -> u32 {
+    if let Some(row) = map.get(to.types, digest) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(to.code.types))
+    map.insert(mut to.types, digest, row)
+    ir.push(mut to.code.types, digest)
+    row
+}
+
+fn saved_constant(mut to: SavedRows, name: Inline[u32, 8], key: Inline[u32, 8]) -> u32 {
+    if let Some(row) = map.get(to.constants, name) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(to.code.constants))
+    map.insert(mut to.constants, name, row)
+    ir.push(mut to.code.constants, (name, key))
+    row
+}
+
+fn saved_foreign(mut to: SavedRows, name: Inline[u32, 8], address: Hash) -> u32 {
+    if let Some(row) = map.get(to.foreign, address) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(to.code.foreign))
+    map.insert(mut to.foreign, address, row)
+    ir.push(mut to.code.foreign, (name, address))
+    row
+}
+
+fn saved_file(mut to: SavedRows, file: String) -> u32 {
+    if let Some(row) = map.get(to.files, file) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(to.code.files))
+    map.insert(mut to.files, clone(file), row)
+    ir.push(mut to.code.files, clone(file))
+    row
+}
+
+fn saved_tool(mut to: SavedRows, tool: (String, String)) -> u32 {
+    if let Some(row) = map.get(to.tools, tool) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(to.code.tools))
+    map.insert(mut to.tools, clone(tool), row)
+    ir.push(mut to.code.tools, clone(tool))
+    row
+}
+
+fn saved_rows(program: Inline[u32, 8]) -> SavedRows {
+    SavedRows(
+        code: SavedCode(
+            program: program,
+            types: ir.empty_list(),
+            constants: ir.empty_list(),
+            foreign: ir.empty_list(),
+            files: ir.empty_list(),
+            tools: ir.empty_list(),
+            groups: ir.empty_list(),
+        ),
+        types: map.new(),
+        constants: map.new(),
+        foreign: map.new(),
+        files: map.new(),
+        tools: map.new(),
+    )
+}
+
+// Adds the carried groups. The result has the row that each group of `code` takes.
+fn carry_groups(mut to: SavedRows, code: SavedCode, carried: Carried) -> Map[u32, u32] {
+    let mut rows: Map[u32, u32] = map.new()
+    for g in carried.rows {
+        let group = view code.groups[int.widen(g)]
+        let mut callees: List[u32] = ir.empty_list()
+        for callee in group.callees {
+            ir.push(mut callees, option.unwrap(option.copied(map.get(rows, callee))))
+        }
+        let mut foreign: List[u32] = ir.empty_list()
+        for i in group.foreign {
+            let (name, address) = code.foreign[int.widen(i)]
+            ir.push(mut foreign, saved_foreign(mut to, name, address))
+        }
+        let mut members: List[SavedMember] = ir.empty_list()
+        for member in group.members {
+            let mut reads: List[u32] = ir.empty_list()
+            for t in member.types {
+                ir.push(mut reads, saved_type(mut to, code.types[int.widen(t)]))
+            }
+            let mut constants: List[u32] = ir.empty_list()
+            for i in member.constants {
+                let (name, key) = code.constants[int.widen(i)]
+                ir.push(mut constants, saved_constant(mut to, name, key))
+            }
+            ir.push(
+                mut members,
+                SavedMember(
+                    origin: clone(member.origin),
+                    body: member.body,
+                    annex: member.annex,
+                    file: match member.file {
+                        Some(i) => Some(saved_file(mut to, code.files[int.widen(i)])),
+                        None => None,
+                    },
+                    tool: match member.tool {
+                        Some(i) => Some(saved_tool(mut to, code.tools[int.widen(i)])),
+                        None => None,
+                    },
+                    types: take reads,
+                    constants: take constants,
+                    loans: clone(member.loans),
+                ),
+            )
+        }
+        map.insert(mut rows, g, ir.narrow(list.len(to.code.groups)))
+        ir.push(
+            mut to.code.groups,
+            SavedGroup(
+                digest: group.digest,
+                raw: clone(group.raw),
+                single: group.single,
+                callees: take callees,
+                foreign: take foreign,
+                members: take members,
+            ),
+        )
+    }
+    take rows
+}
+
+// What the inventory of a release forgets of each member before its code is saved.
+type MemberFacts {
+    function: u32,
+    file: Option[String],
+    tool: Option[(String, String)],
+    slots: List[u32],
+}
+
+fn member_facts(
+    plan: Prepared,
+    groups: List[List[closed.Normalized]],
+) -> Result[List[List[MemberFacts]], String] {
+    let mut out: List[List[MemberFacts]] = ir.empty_list()
+    for group in groups {
+        let mut row: List[MemberFacts] = ir.empty_list()
+        for item in group {
+            ir.push(
+                mut row,
+                MemberFacts(
+                    function: item.function,
+                    file: match view item.annex.source {
+                        Some(src) => Some(clone(src.file)),
+                        None => None,
+                    },
+                    tool: package_tool(plan, plan.m.units[int.widen(item.source_unit)].package)?,
+                    slots: clone(item.slots),
+                ),
+            )
+        }
+        ir.push(mut out, take row)
+    }
+    Ok(take out)
+}
+
+fn saved_origin(
+    plan: Prepared,
+    facts: closed.ProgramFacts,
+    mut idx: check.LoweringIndex,
+    function: u32,
+    origin: closed.CodeOrigin,
+) -> Option[SavedOrigin] {
+    match origin {
+        closed.FunctionCode(i) => {
+            if i != function {
+                return Some(ClosureOf)
+            }
+            let name = check.fn_canonical_id(idx, int.widen(i))?
+            let key = closed.function_code_key(plan.m, plan.c, facts, mut idx, i)?
+            Some(FunctionAt(name, key))
+        },
+        closed.FinalizerCode(r) => {
+            let (name, key) = closed.finalizer_code_key(plan.m, plan.c, facts, mut idx, r)?
+            Some(FinalizerAt(name, key))
+        },
+        closed.GeneratedCode => Some(Generated),
+        closed.EntryCode => None,
+    }
+}
+
+// Adds a group written now, or gives nothing if one of its members or callees cannot be saved.
+fn save_group(
+    plan: Prepared,
+    facts: closed.ProgramFacts,
+    mut idx: check.LoweringIndex,
+    linked: closed.Linked,
+    loans: Map[u32, List[(u32, source.borrow_contract.ParamAccess)]],
+    members: List[MemberFacts],
+    refs: List[(Ref, Ref)],
+    rows: Map[u32, Option[u32]],
+    known: Map[u32, u32],
+    foreign: Map[u32, Hash],
+    mut to: SavedRows,
+) -> Option[(List[u32], List[u32], List[SavedMember])] {
+    let mut callees: List[u32] = ir.empty_list()
+    let mut outside: List[u32] = ir.empty_list()
+    let mut out: List[SavedMember] = ir.empty_list()
+    let Some(reads) = view linked.reads else {
+        return None
+    }
+    for k in 0u64 .. list.len(members) {
+        let member = view members[k]
+        for slot in member.slots {
+            let row = if let Some(written) = option.copied(map.get(rows, slot)) {
+                let row = written?
+                if row == check.NONE {
+                    continue
+                }
+                row
+            } else if let Some(row) = map.get(known, slot) {
+                row
+            } else {
+                let name = check.fn_canonical_id(idx, int.widen(slot))?
+                let row = saved_foreign(mut to, name, map.get(foreign, slot)?)
+                if !list.contains(outside, row) {
+                    ir.push(mut outside, row)
+                }
+                continue
+            }
+            if !list.contains(callees, row) {
+                ir.push(mut callees, row)
+            }
+        }
+        let read = map.get(reads, member.function)?
+        let origin = saved_origin(plan, facts, mut idx, member.function, read.origin)?
+        let mut held: List[u32] = ir.empty_list()
+        for t in read.types {
+            let digest = check.lowering_type_digest(plan.m, plan.c, mut idx, t)
+            ir.push(mut held, saved_type(mut to, digest))
+        }
+        let mut constants: List[u32] = ir.empty_list()
+        for i in read.constants {
+            let name = check.const_canonical_id(plan.m, mut idx, int.widen(i))?
+            let key = closed.constant_code_key(plan.m, plan.c, facts, mut idx, i)?
+            ir.push(mut constants, saved_constant(mut to, name, key))
+        }
+        let (body, annex) = refs[k]
+        ir.push(
+            mut out,
+            SavedMember(
+                origin: origin,
+                body: (body.digest, body.size),
+                annex: (annex.digest, annex.size),
+                file: match view member.file {
+                    Some(file) => Some(saved_file(mut to, file)),
+                    None => None,
+                },
+                tool: match view member.tool {
+                    Some(tool) => Some(saved_tool(mut to, tool)),
+                    None => None,
+                },
+                types: take held,
+                constants: take constants,
+                loans: match map.get(loans, member.function) {
+                    Some(rows) => clone(rows),
+                    None => [],
+                },
+            ),
+        )
+    }
+    Some((take callees, take outside, take out))
+}
+
+fn emit_code(
+    plan: Prepared,
+    facts: closed.ProgramFacts,
+    mut idx: check.LoweringIndex,
+    policy: Bytes,
+    program: Inline[u32, 8],
+    prior: Option[View[SavedCode]],
+    from: Recalled,
+) -> Result[SavedPublication, String] {
+    let mut linked = closed.nothing_linked()
+    linked.reads = Some(map.new())
+    let mut groups = closed.normalized_entry(plan.m, plan.c, facts, plan.entry, mut linked)?
+    refuse_named(groups)?
+    declare_factory(plan, mut groups)?
+    name_sources(plan, mut groups)
+    let mut to = saved_rows(program)
+    let mut known: Map[u32, u32] = map.new()
+    let mut called: List[u32] = ir.empty_list()
+    if let Some(code) = prior {
+        let carried = carried_groups(code, from, linked.known)
+        let rows = carry_groups(mut to, code, carried)
+        for (function, _) in linked.known {
+            if let Some(g) = map.get(from.groups, function) {
+                map.insert(mut known, function, option.unwrap(option.copied(map.get(rows, g))))
+            }
+        }
+        for i in carried.foreign {
+            ir.push(mut called, from.foreign[int.widen(i)])
+        }
+    }
+    let standing = list.len(to.code.groups)
+    let Inputs(
+        sources: take sources,
+        toolchain: take tools,
+    ) = code_inputs(plan, groups, to.code.files, to.code.tools)?
+    let mut foreign: Map[u32, Hash] = map.new()
+    let leaves = foreign_leaves(plan, groups, called, mut foreign)?
+    let spec = launch(plan, clone(policy))?
+    let members = member_facts(plan, groups)?
+    let mut addresses = clone(foreign)
+    for (function, at) in linked.known {
+        map.insert(mut addresses, function, at)
+    }
+    let mut release = normalized_program(
+        take groups,
+        plan.entry,
+        take sources,
+        take tools,
+        addresses,
+        map.new(),
+    )?
+    let mut inv = empty_inventory()
+    let mut places: Map[Hash, u32] = map.new()
+    for g in 0u64 .. standing {
+        map.insert(mut places, to.code.groups[g].digest, ir.narrow(g))
+    }
+    let mut loans: Map[u32, List[(u32, source.borrow_contract.ParamAccess)]] = map.new()
+    for ((function, param), access) in linked.loans {
+        let mut row = option.unwrap_or(map.remove(mut loans, function), [])
+        ir.push(mut row, (param, clone(access)))
+        map.insert(mut loans, function, take row)
+    }
+    // The row of each group written here, by member, and none for a group that is not saved.
+    let mut rows: Map[u32, Option[u32]] = map.new()
+    let mut again: Map[u32, ()] = map.new()
+    let mut next = 0u64
+    for take units in replace(mut release.groups, []) {
+        let row = view members[next]
+        next += 1
+        for item in row {
+            map.insert(mut rows, item.function, Some(check.NONE))
+        }
+        let first = list.len(inv.pairs)
+        let singles = list.len(inv.singles)
+        group(mut inv, take units)?
+        let single = list.len(inv.singles) > singles
+        let (digest, raw) = if single {
+            clone(inv.singles[singles])
+        } else {
+            let at = view inv.objects[list.len(inv.objects) - 1]
+            (at.digest, clone(at.data))
+        }
+        let refs = list.slice(inv.pairs, first, list.len(inv.pairs))
+        // A closure or a generated member of new code can be one that carried code calls too.
+        let same = option.copied(map.get(places, digest))
+        let mut saved: Option[u32] = same
+        if let Some(at) = same {
+            if int.widen(at) < standing {
+                if !same_members(to.code.groups[int.widen(at)].members, refs) {
+                    return Error("a saved group does not match its code")
+                }
+                map.insert(mut again, at, ())
+            }
+        } else if let Some(
+            (take callees, take outside, take saved_members),
+        ) = save_group(
+            plan,
+            facts,
+            mut idx,
+            linked,
+            loans,
+            row,
+            refs,
+            rows,
+            known,
+            foreign,
+            mut to,
+        ) {
+            let at: u32 = ir.narrow(list.len(to.code.groups))
+            ir.push(
+                mut to.code.groups,
+                SavedGroup(
+                    digest: digest,
+                    raw: take raw,
+                    single: single,
+                    callees: take callees,
+                    foreign: take outside,
+                    members: take saved_members,
+                ),
+            )
+            map.insert(mut places, digest, at)
+            saved = Some(at)
+        }
+        for item in row {
+            map.insert(mut rows, item.function, saved)
+        }
+    }
+    for g in 0u64 .. standing {
+        if !map.contains(again, ir.narrow(g)) {
+            carry_objects(mut inv, to.code.groups[g])
+        }
+    }
+    let recipe = publish(take release, take inv, take spec, leaves)?
+    let SavedRows(code: take code, ..) = take to
+    Ok(SavedPublication(recipe: take recipe, code: take code))
+}
+
+fn same_members(saved: List[SavedMember], refs: List[(Ref, Ref)]) -> bool {
+    if list.len(saved) != list.len(refs) {
+        return false
+    }
+    for k in 0u64 .. list.len(refs) {
+        let (body, annex) = refs[k]
+        if saved[k].body != (body.digest, body.size)
+            || saved[k].annex != (annex.digest, annex.size) {
+            return false
+        }
+    }
+    true
+}
+
+fn carry_objects(mut inv: Inventory, group: SavedGroup) {
+    for member in group.members {
+        let (body, body_size) = member.body
+        let (annex, annex_size) = member.annex
+        ir.push(
+            mut inv.pairs,
+            (Ref(digest: body, size: body_size), Ref(digest: annex, size: annex_size)),
+        )
+    }
+    if group.single {
+        ir.push(mut inv.singles, (group.digest, clone(group.raw)))
+    } else {
+        ir.push(mut inv.groups, Ref(digest: group.digest, size: list.len(group.raw)))
+        ir.push(mut inv.objects, Object(kind: 2, digest: group.digest, data: clone(group.raw)))
+    }
+}

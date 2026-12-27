@@ -797,9 +797,40 @@ pub type Inputs {
 // A source row commits to exactly the bytes indexed by the checker, independent
 // of workspace and store locations.
 pub fn inputs(plan: Prepared, groups: List[List[closed.Normalized]]) -> Result[Inputs, String] {
+    code_inputs(plan, groups, [], [])
+}
+
+// The toolchain row of code from `package`, or none for the program's own code.
+fn package_tool(plan: Prepared, package: u32) -> Result[Option[(String, String)], String] {
+    if package == check.STD_PACKAGE {
+        return Ok(Some(("std", "1")))
+    }
+    if package == check.CORE_PACKAGE {
+        return Ok(Some(("core", "1")))
+    }
+    let id = view plan.m.packages[int.widen(package)].id
+    if option.is_none(map.get(plan.origin.installed, id)) {
+        return Ok(None)
+    }
+    let Some((name, version)) = string.rsplit_once(id, "@") else {
+        return Error("invalid toolchain id")
+    }
+    Ok(Some((ir.dup(name), ir.dup(version))))
+}
+
+// The inputs of `groups` and of code that is not in them, whose files and tools are given.
+fn code_inputs(
+    plan: Prepared,
+    groups: List[List[closed.Normalized]],
+    given_files: List[String],
+    given_tools: List[(String, String)],
+) -> Result[Inputs, String] {
     let mut files: Map[String, bool] = map.new()
     let mut used: Map[u32, bool] = map.new()
-    let mut tools: List[(String, String)] = ir.empty_list()
+    let mut tools: List[(String, String)] = clone(given_tools)
+    for file in given_files {
+        ir.map_insert(mut files, ir.dup(file), true)
+    }
     for group in groups {
         for item in group {
             if let Some(src) = view item.annex.source {
@@ -810,18 +841,8 @@ pub fn inputs(plan: Prepared, groups: List[List[closed.Normalized]]) -> Result[I
                 continue
             }
             ir.map_insert(mut used, pkg, true)
-            if pkg == check.STD_PACKAGE {
-                ir.push(mut tools, ("std", "1"))
-            } else if pkg == check.CORE_PACKAGE {
-                ir.push(mut tools, ("core", "1"))
-            } else {
-                let id = view plan.m.packages[int.widen(pkg)].id
-                if option.is_some(map.get(plan.origin.installed, id)) {
-                    let Some((name, version)) = string.rsplit_once(id, "@") else {
-                        return Error("invalid toolchain id")
-                    }
-                    ir.push(mut tools, (ir.dup(name), ir.dup(version)))
-                }
+            if let Some(take tool) = package_tool(plan, pkg)? && !list.contains(tools, tool) {
+                ir.push(mut tools, take tool)
             }
         }
     }
@@ -1031,6 +1052,8 @@ fn refuse_provider(plan: Prepared, id: u32) -> Result[(), String] {
 fn foreign_leaves(
     plan: Prepared,
     groups: List[List[closed.Normalized]],
+    // Foreign functions that code outside `groups` calls.
+    others: List[u32],
     mut addresses: Map[u32, Hash],
 ) -> Result[List[ForeignLeaf], String] {
     let mut leaves: List[ForeignLeaf] = []
@@ -1038,23 +1061,28 @@ fn foreign_leaves(
         return Ok(take leaves)
     }
     let mut by_unit: Map[u32, List[(u32, Bytes, Hash)]] = map.new()
+    let mut called: List[u32] = clone(others)
     for group in groups {
         for item in group {
             for id in item.slots {
-                if int.widen::[u32, u64](id) >= list.len(plan.m.functions)
-                    || !check.foreign_code(plan.m, id)
-                    || option.is_some(map.get(addresses, id)) {
-                    continue
+                if int.widen::[u32, u64](id) < list.len(plan.m.functions)
+                    && check.foreign_code(plan.m, id) {
+                    ir.push(mut called, id)
                 }
-                let unit = plan.m.functions[int.widen(id)].unit
-                refuse_provider(plan, id)?
-                let mut ids = option.unwrap_or(map.remove(mut by_unit, unit), [])
-                let (take header, address) = foreign_record(plan.m, plan.c, id)?
-                list.push(mut ids, (id, take header, address))
-                map.insert(mut by_unit, unit, take ids)
-                map.insert(mut addresses, id, address)
             }
         }
+    }
+    for id in called {
+        if option.is_some(map.get(addresses, id)) {
+            continue
+        }
+        let unit = plan.m.functions[int.widen(id)].unit
+        refuse_provider(plan, id)?
+        let mut ids = option.unwrap_or(map.remove(mut by_unit, unit), [])
+        let (take header, address) = foreign_record(plan.m, plan.c, id)?
+        list.push(mut ids, (id, take header, address))
+        map.insert(mut by_unit, unit, take ids)
+        map.insert(mut addresses, id, address)
     }
     for row in plan.c.foreign {
         let Some(take ids) = map.remove(mut by_unit, row.unit) else {
@@ -1154,7 +1182,7 @@ pub fn emit_recipe_with_refs(
     name_sources(plan, mut groups)
     let Inputs(sources: take sources, toolchain: take tools) = inputs(plan, groups)?
     let mut addresses: Map[u32, Hash] = map.new()
-    let leaves = foreign_leaves(plan, groups, mut addresses)?
+    let leaves = foreign_leaves(plan, groups, [], mut addresses)?
     let mut spec = launch(plan, take policy)?
     let f = view plan.m.functions[int.widen(plan.entry)]
     let mut bound = 0u64
@@ -1176,7 +1204,7 @@ pub fn emit_recipe_with_refs(
     if bound != map.len(refs) {
         return Error("unexpected Ref binding")
     }
-    let program = normalized_program(
+    let mut program = normalized_program(
         take groups,
         plan.entry,
         take sources,
@@ -1184,7 +1212,8 @@ pub fn emit_recipe_with_refs(
         addresses,
         refs,
     )?
-    publish(take program, take spec, leaves)
+    let inv = inventory(replace(mut program.groups, []))?
+    publish(take program, take inv, take spec, leaves)
 }
 
 // Static archives have requirements only. The host chooses the actual
