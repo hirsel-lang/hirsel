@@ -1524,6 +1524,76 @@ type Part {
     value: source.syntax.ExprId,
 }
 
+fn packable_record(types: Types, parts: List[Part], size: u64) -> bool {
+    if size > 16 {
+        return false
+    }
+    for p in parts {
+        let n = size_of_kind(types, p.field.kind)
+        if !(integer(p.field.kind) || p.field.kind == Truth) || p.field.offset % 8 + n > 8 {
+            return false
+        }
+    }
+    true
+}
+
+fn pack_store(mut image: Image, mut frame: Frame, home: Home, off: u64, size: u64) {
+    let mut at = 0u64
+    for width in [8u64, 4u64, 2u64, 1u64] {
+        if size - at >= width {
+            home_store(mut image.code, mut frame, home, off + at, width, None, true)
+            if size - at > width {
+                digit_op(mut image.code, 0xc1, 5, 0)
+                list.push(mut image.code, int.narrow(width * 8))
+            }
+            at += width
+        }
+    }
+}
+
+fn pack_word(
+    m: source.syntax.Module,
+    parts: List[Part],
+    folded: List[bool],
+    word: u64,
+    left: u64,
+    known: u64,
+    home: Home,
+    acc: u64,
+    field: u64,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[(), String] {
+    set_register(mut image.code, 0, known)
+    save(mut image.code, mut frame, acc)
+    for i in 0u64 .. list.len(parts) {
+        if folded[i] || parts[i].field.offset / 8 != word {
+            continue
+        }
+        let p = view parts[i]
+        let n = size_of_kind(image.types, p.field.kind)
+        if expression(m, p.value, mut frame, mut image)? != p.field.kind {
+            return Error("constructor field type mismatch")
+        }
+        if n < 8 {
+            combine_word(mut image.code, 0, 4, 0x23, (1u64 << (n * 8)) - 1)
+        }
+        let shift = (p.field.offset % 8) * 8
+        if shift != 0 {
+            digit_op(mut image.code, 0xc1, 4, 0)
+            list.push(mut image.code, int.narrow(shift))
+        }
+        save(mut image.code, mut frame, field)
+        restore(mut image.code, mut frame, acc, 0)
+        restore(mut image.code, mut frame, field, 1)
+        joined(mut image.code, 0x0b, 0, 1)
+        save(mut image.code, mut frame, acc)
+    }
+    restore(mut image.code, mut frame, acc, 0)
+    pack_store(mut image, mut frame, home, word * 8, left)
+    Ok(())
+}
+
 // Builds a record or variant. Constants and padding share one store per word, so each
 // word a reader loads was written whole wherever its fields allow.
 fn assemble(
@@ -1594,52 +1664,65 @@ fn assemble(
         }
         list.push(mut folded, fold)
     }
-    let mut at_hand = false
-    if small {
+    let packed = !direct && small && packable_record(image.types, parts, size)
+    if packed {
+        let acc = reserve(mut frame, 1)?
+        let field = reserve(mut frame, 1)?
         for w in 0u64 .. words {
             let mut left = size - w * 8
             if left > 8 {
                 left = 8
             }
-            if !fixed[w] && written[w] == (1u64 << left) - 1 {
-                continue
-            }
-            let mut at = 0u64
-            for n in [8u64, 4u64, 2u64, 1u64] {
-                if left - at >= n {
-                    let v = known[w] >> (at * 8)
-                    home_store(mut image.code, mut frame, home, w * 8 + at, n, Some(v), at_hand)
-                    at_hand = true
-                    at += n
-                }
-            }
+            pack_word(m, parts, folded, w, left, known[w], home, acc, field, mut frame, mut image)?
         }
     } else {
-        home_address(mut image.code, mut frame, home, 0, 7)
-        list.append(mut image.code, b"\x31\xc0")
-        fill_fixed(mut image.code, size)
-        if let Some(t) = tag {
-            home_store(mut image.code, mut frame, home, 0, 4, Some(t), false)
-        }
-    }
-    for i in 0u64 .. list.len(parts) {
-        if folded[i] {
-            continue
-        }
-        let p = view parts[i]
-        at_hand = at_hand && option.is_some(operand(m, p.value, frame, mut image))
-        if expression(m, p.value, mut frame, mut image)? != p.field.kind {
-            return Error("constructor field type mismatch")
-        }
-        let n = size_of_kind(image.types, p.field.kind)
-        if let Data(_) = p.field.kind {
-            let _ = observe(mut image, mut frame, false, n, 0, 0)?
-            from_rax(mut image.code, 6)
-            home_address(mut image.code, mut frame, home, p.field.offset, 7)
-            copy_fixed(mut image.code, n)
+        let mut at_hand = false
+        if small {
+            for w in 0u64 .. words {
+                let mut left = size - w * 8
+                if left > 8 {
+                    left = 8
+                }
+                if !fixed[w] && written[w] == (1u64 << left) - 1 {
+                    continue
+                }
+                let mut at = 0u64
+                for n in [8u64, 4u64, 2u64, 1u64] {
+                    if left - at >= n {
+                        let v = known[w] >> (at * 8)
+                        home_store(mut image.code, mut frame, home, w * 8 + at, n, Some(v), at_hand)
+                        at_hand = true
+                        at += n
+                    }
+                }
+            }
         } else {
-            home_store(mut image.code, mut frame, home, p.field.offset, n, None, at_hand)
-            at_hand = true
+            home_address(mut image.code, mut frame, home, 0, 7)
+            list.append(mut image.code, b"\x31\xc0")
+            fill_fixed(mut image.code, size)
+            if let Some(t) = tag {
+                home_store(mut image.code, mut frame, home, 0, 4, Some(t), false)
+            }
+        }
+        for i in 0u64 .. list.len(parts) {
+            if folded[i] {
+                continue
+            }
+            let p = view parts[i]
+            at_hand = at_hand && option.is_some(operand(m, p.value, frame, mut image))
+            if expression(m, p.value, mut frame, mut image)? != p.field.kind {
+                return Error("constructor field type mismatch")
+            }
+            let n = size_of_kind(image.types, p.field.kind)
+            if let Data(_) = p.field.kind {
+                let _ = observe(mut image, mut frame, false, n, 0, 0)?
+                from_rax(mut image.code, 6)
+                home_address(mut image.code, mut frame, home, p.field.offset, 7)
+                copy_fixed(mut image.code, n)
+            } else {
+                home_store(mut image.code, mut frame, home, p.field.offset, n, None, at_hand)
+                at_hand = true
+            }
         }
     }
     frame.slots = bottom
