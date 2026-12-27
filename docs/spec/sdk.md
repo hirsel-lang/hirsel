@@ -9,7 +9,8 @@ declarations for type checking.
 The native bindings default to `sdk/main/`. Use `--output DIR` to choose another
 directory. The generator writes the shared client and declarations in the sibling
 `client/` directory. For example, `web/dist/sdk/board` and `web/dist/sdk/chat`
-both use `web/dist/sdk/client`. The generator never overwrites an existing SDK: if a file
+both use `web/dist/sdk/client`. `hirsel dev` keeps a starter Place's `web/dist/sdk` current
+([dev loop](launch.md#the-dev-loop)). `hirsel sdk ts` never overwrites an existing SDK: if a file
 differs from what this program and toolchain generate, it names the file and stops. Remove
 the old directory or choose a fresh one. If the existing client files differ from those
 in the toolchain, generate the SDKs under a fresh parent. A minimal

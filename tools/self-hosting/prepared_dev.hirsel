@@ -1039,14 +1039,16 @@ fn all_serving(places: List[app_cli.DevPlace], rows: List[release_input.Outcome]
 /// is why the first Place that does not run the release was left out. The host's rows end at the
 /// first Place that did not take the release, so a Place without a row was never reached.
 fn report(
+    d: Dir,
     session: Session,
-    places: List[app_cli.DevPlace],
+    app: app_cli.DevApp,
+    starters: List[String],
     rows: List[release_input.Outcome],
     mut announced: List[String],
 ) -> Result[Option[String], Exit] waits {
     let mut refused: Option[String] = None
     let unreached = dev_unreached_reason(rows)
-    for place in places {
+    for place in app.places {
         match classify_dev_outcome(place.key, rows, unreached) {
             DevFailed(outcome, message: why) => {
                 if option.is_none(refused) {
@@ -1063,6 +1065,9 @@ fn report(
             DevServing => {
                 if !list.contains(announced, place.key) {
                     announce(session, place)?
+                    if !session.json && list.contains(starters, place.key) {
+                        sign_in(d, session, place_dir(app, place), place)?
+                    }
                     list.push(mut announced, clone(place.key))
                 }
                 dev_event(session, place.key, "{\"state\":\"Serving\"}", "serving")?
@@ -1088,6 +1093,43 @@ fn announce(session: Session, place: app_cli.DevPlace) -> Result[(), Exit] waits
         "hirsel dev listen service=public address=\(address) place=\(place.key)\n"
     }
     stdout.write(session.out, line) ?=> main.stdout_exit
+    Ok(())
+}
+
+// Prints a link that opens the page in `dir` signed in. The page takes the token out of the
+// fragment, which a browser does not send.
+fn sign_in(
+    d: Dir,
+    session: Session,
+    dir: String,
+    place: app_cli.DevPlace,
+) -> Result[(), Exit] waits {
+    let shown = dev_launch_core.join_display_jwk(dir)
+    let opened = if dir == "." {
+        Ok(d)
+    } else {
+        std.dir.narrow(d, dir)
+    }
+    let token = match opened {
+        Ok(
+            root,
+        ) => match local_token(
+            host.read_only(root),
+            shown,
+            dev_launch_core.DEV_TOKEN_DEFAULT_SUBJECT,
+            dev_launch_core.DEV_TOKEN_DEFAULT_LIFETIME,
+        ) {
+            Ok(line) => clone(string.trim(line)),
+            Error(out) => return dev_problem(session, render.bare_reason(out.err)),
+        },
+        Error(_) => return dev_problem(session, "cannot open \(dir)"),
+    }
+    let line = "Sign in http://\(place_address(session, place.key))/#dev-token=\(token)\n"
+    if session.foreground {
+        stderr.write(session.err, line) ?=> main.stderr_exit
+    } else {
+        stdout.write(session.out, line) ?=> main.stdout_exit
+    }
     Ok(())
 }
 
@@ -1249,7 +1291,113 @@ fn asset_files(workspace: String, place: app_cli.DevPlace) -> List[(String, Byte
     take found
 }
 
-fn watched(app: app_cli.DevApp) -> List[String] {
+// The page that `hirsel new --place` writes imports its SDK from here.
+const STARTER_SDK: String = "web/dist/sdk"
+
+fn place_dir(app: app_cli.DevApp, place: app_cli.DevPlace) -> String {
+    if place.selector == "." {
+        clone(app.secrets.workspace)
+    } else {
+        app_cli.app_join_rel(app.secrets.workspace, place.selector)
+    }
+}
+
+fn regular_file(d: Dir, path: String) -> bool waits {
+    match host.stat(d, path) {
+        Ok(found) => match found.kind {
+            File => true,
+            Directory | Symlink | Other => false,
+        },
+        Error(_) => false,
+    }
+}
+
+/// The keys of the Places that `hirsel new --place` made: each has its local issuer key and its
+/// page. The session keeps their web SDK current and prints a sign-in link for them.
+fn starter_places(d: Dir, app: app_cli.DevApp) -> List[String] waits {
+    let mut keys: List[String] = []
+    for place in app.places {
+        let at = place_dir(app, place)
+        let key = app_cli.app_join_rel(at, dev_launch_core.DEV_ISSUER_KEY_FILE)
+        if regular_file(d, key)
+            && regular_file(d, app_cli.app_join_rel(at, "web/dist/index.html")) {
+            list.push(mut keys, clone(place.key))
+        }
+    }
+    take keys
+}
+
+/// Brings the web SDK of each Place in `starters` up to date with its sources, and stages it with
+/// the assets that hold it.
+fn refresh_sdks(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    mut app: app_cli.DevApp,
+    starters: List[String],
+) -> Result[(), String] waits {
+    let workspace = clone(app.secrets.workspace)
+    for i in 0u64 .. list.len(app.places) {
+        if !list.contains(starters, app.places[i].key) {
+            continue
+        }
+        let mut home = d
+        let mut named = clone(session.launcher)
+        if workspace != "." {
+            home = std.dir.narrow(d, workspace) ?=> |_| "cannot open workspace \(workspace)"
+            named = prepared_run.beneath(session.launcher, workspace)
+        }
+        let root = if app.places[i].selector == "." {
+            STARTER_SDK
+        } else {
+            "\(app.places[i].selector)/\(STARTER_SDK)"
+        }
+        let request = dev_launch_core.dev_sdk_request(
+            session.commands,
+            session.packages,
+            app.places[i].selector,
+            app.places[i].entry, "\(root)/main",
+        )
+        let files = sdk_web.refresh(home, t, named, session.commands, request)?
+        let mut assets: List[(String, Bytes)] = []
+        for (path, body) in app.places[i].assets {
+            if !generated_asset(app.places[i], path) {
+                list.push(mut assets, (clone(path), clone(body)))
+            }
+        }
+        for (path, body) in files {
+            for (slot, directory) in app.places[i].asset_dirs {
+                if let Some(rel) = string.strip_prefix(path, "\(directory)/") {
+                    list.push(mut assets, ("\(slot)/\(rel)", clone(body)))
+                }
+            }
+        }
+        list.sort_ordered(mut assets)
+        app.places[i].assets = take assets
+    }
+    Ok(())
+}
+
+// Whether the staged file `path`, at SLOT/PATH, belongs to the SDK that the session writes.
+fn generated_asset(place: app_cli.DevPlace, path: String) -> bool {
+    let root = if place.selector == "." {
+        STARTER_SDK
+    } else {
+        "\(place.selector)/\(STARTER_SDK)"
+    }
+    for (slot, directory) in place.asset_dirs {
+        if let Some(rel) = string.strip_prefix(path, "\(slot)/") {
+            if string.starts_with("\(directory)/\(rel)", "\(root)/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// An SDK that the session writes is left out: to `hirsel dev wait` its new files would be a newer
+// save.
+fn watched(app: app_cli.DevApp, starters: List[String]) -> List[String] {
     let ws = view app.secrets.workspace
     let mut files: List[
         String,
@@ -1262,8 +1410,12 @@ fn watched(app: app_cli.DevApp) -> List[String] {
         for file in place.files {
             watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
         }
+        let starter = list.contains(starters, place.key)
+        let sdk = app_cli.app_join_rel(place_dir(app, place), STARTER_SDK)
         for (path, _) in asset_files(ws, place) {
-            watch_cli.add_unique(mut files, clone(path))
+            if !starter || !string.starts_with(path, "\(sdk)/") {
+                watch_cli.add_unique(mut files, clone(path))
+            }
         }
         // The slash makes `watch_dirs` list the directory itself, so a new file there is seen.
         for (_, directory) in place.asset_dirs {
@@ -1808,7 +1960,8 @@ fn follow_app(
 ) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut app = take first
     let mut held: Option[app_cli.DevApp] = None
-    let mut files = watched(app)
+    let mut starters = starter_places(d, app)
+    let mut files = watched(app, starters)
     let mut announced: List[String] = []
     let mut program: List[Proc] = list.with_capacity(1)
     let mut running: (Bytes, List[Bytes], List[(String, Option[String])]) = ([], [], [])
@@ -1836,10 +1989,12 @@ fn follow_app(
         } else if list.is_empty(child) {
             Some(Error("the development host has stopped; restart hirsel dev"))
         } else {
+            let current = refresh_sdks(d, t, session, mut app, starters)
+            let members = session_members(d, session, app, mut seen, mut publish_stale)
             Some(
-                match session_members(d, session, app, mut seen, mut publish_stale) {
-                    Ok(members) => publish(d, session, app.secrets.key, members),
-                    Error(why) => Error(why),
+                match (take current, take members) {
+                    (Ok(()), Ok(members)) => publish(d, session, app.secrets.key, members),
+                    (Error(why), _) | (_, Error(why)) => Error(why),
                 },
             )
         }
@@ -1902,7 +2057,7 @@ fn follow_app(
         let mut failure: Option[String] = None
         match take published {
             Some(Ok(rows)) => {
-                failure = report(session, app.places, rows, mut announced)?
+                failure = report(d, session, app, starters, rows, mut announced)?
                 placed = option.is_none(failure)
                 // A refused replacement leaves the previously ready generation in place.
                 served = served || placed
@@ -2051,7 +2206,7 @@ fn follow_app(
                     failed_digest = Some(clone(edit_digest))
                     continue
                 }
-                if !same_places(app, next) {
+                if !same_places(app, next, starters) {
                     let why =
                         "the App's Places, assets, program or sealed values changed; restart hirsel dev"
                     dev_problem(session, why)?
@@ -2099,8 +2254,9 @@ fn follow_app(
             publishes = publish_places(app.places, next.places, next.entry != None, placed)
             builds = next.entry != None && (!built || !same_program(app, next))
             app = take next
+            starters = starter_places(d, app)
             failed_digest = None
-            files = watched(app)
+            files = watched(app, starters)
             break
         }
     }
@@ -2117,10 +2273,10 @@ fn reload_grants(
 }
 
 // The addresses, the state directory and the sealed values are fixed when a session starts.
-fn same_places(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
+fn same_places(a: app_cli.DevApp, b: app_cli.DevApp, starters: List[String]) -> bool {
     entry_key(a) == entry_key(b)
         && same_sealed(a.secrets, b.secrets)
-        && same_hosts(a.places, b.places)
+        && same_hosts(a.places, b.places, starters)
 }
 
 fn same_sealed(a: app_cli.SecretApp, b: app_cli.SecretApp) -> bool {
@@ -2148,7 +2304,22 @@ fn publish_places(
     !list.is_empty(next) && (!foreground || !placed || next != current)
 }
 
-fn same_hosts(a: List[app_cli.DevPlace], b: List[app_cli.DevPlace]) -> bool {
+// The assets that a session does not write itself.
+fn own_assets(place: app_cli.DevPlace, starters: List[String]) -> List[(String, Bytes)] {
+    let mut out: List[(String, Bytes)] = []
+    for (path, body) in place.assets {
+        if !list.contains(starters, place.key) || !generated_asset(place, path) {
+            list.push(mut out, (clone(path), clone(body)))
+        }
+    }
+    take out
+}
+
+fn same_hosts(
+    a: List[app_cli.DevPlace],
+    b: List[app_cli.DevPlace],
+    starters: List[String],
+) -> bool {
     if list.len(a) != list.len(b) {
         return false
     }
@@ -2163,7 +2334,7 @@ fn same_hosts(a: List[app_cli.DevPlace], b: List[app_cli.DevPlace]) -> bool {
                     && other.memory == place.memory
                     && other.withheld == place.withheld
                     && other.asset_dirs == place.asset_dirs
-                    && other.assets == place.assets
+                    && own_assets(other, starters) == own_assets(place, starters)
             },
         ) {
             return false

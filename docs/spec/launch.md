@@ -1509,6 +1509,15 @@ Place stages its checked module in the running executor and activates it at that
 writer. A dedicated Place uses ordinary install and reopen ("Place activation"). The Store
 persists across dev sessions.
 
+A Place package with the regular files `.dev-issuer.jwk` and `web/dist/index.html`, as
+`hirsel new --place` writes them, is a starter Place. Before dev publishes an edit it describes
+each starter Place and brings `web/dist/sdk/main` and `web/dist/sdk/client` up to date, so the
+Place serves the SDK of its own interface. It writes only files whose content differs, and none
+when the edit leaves the exported interface alone. A Place that does not build or describe
+itself fails the edit, and the SDK and the serving version stay. When a starter Place first
+serves, dev prints a loopback sign-in link after its address line, on stderr beside a
+foreground program and not at all with `--json`.
+
 Dev holds the public listener while it rebuilds and replays each client's Hello and
 Subscribe after the next Place serves. An upgraded Runner connection wakes when either
 socket has a frame or closes, when the active release changes, and when the proxy shuts
