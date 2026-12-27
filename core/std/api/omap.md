@@ -13,7 +13,11 @@ holders keep in-place editing, including the left half of a split. Branches
 share an Arc of separator holders while boundaries stay unchanged. New
 separators retain their minimum leaf row; decoded separators retain the
 supplied key in an Arc, preserving the decoder's exact input. Rebuilding
-separators shares these holders without copying payloads. Branch search uses
+separators shares these holders without copying payloads. A node whose keys
+are at most 16 bytes and copy without allocating also repeats them in one flat
+list, which its search reads instead of the holders. The copy itself decides:
+it runs under `isolate` with no bytes beyond the list's own, so a node with a
+key that owns storage keeps no list and never copies a key payload. Branch search uses
 an upper bound and leaf search uses a lower bound, with a right-edge probe.
 Splits and merges transfer or share row holders. Resources fail the ordinary `shareable` bound.
 Versions are sendable; last-holder release frees unreachable nodes and payloads
@@ -80,13 +84,13 @@ Checkpoint writers use `root` for an Arc holder and `node_id`, `node_level`,
 nodes. Node level is zero at leaves. Leaf count is the number of key/value
 pairs; branch count is the number of children and their minimum keys. Keys,
 values and children outside their count return None. Branches have no values;
-leaves have no children. A node has stamp, depth, size, a row-holder list, a child-holder list and an
-optional shared separator list. Leaves have rows and no children or separators;
+leaves have no children. A node has stamp, depth, size, a row-holder list, a flat key list,
+a child-holder list and an optional shared separator list. Leaves have rows and no children or separators;
 branches have children and separators and no rows. The logical node charge is
-96 bytes, plus list backing capacities. Each row pays one counted allocation
+136 bytes, plus list backing capacities. Each row pays one counted allocation
 for K and V and their owned payloads; shared holders never charge those payloads
-again. A full u64/u64 leaf charges 1120 bytes: 96 for the node, 256 for its
-32 holders and 32 times 24 for its rows. Sharing reduces path-copy work and
+again. A full u64/u64 leaf charges 1416 bytes: 136 for the node, 256 for its
+32 holders, 256 for its flat keys and 32 times 24 for its rows. Sharing reduces path-copy work and
 payload duplication at the cost of one allocation per stored row. Consuming
 updates reserve spare leaf slots explicitly; fan-out by count stays 32.
 Checkpoint views expose keys and values independently of their holders.
