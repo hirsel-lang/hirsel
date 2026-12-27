@@ -59,6 +59,10 @@ absolute index of the first match in `Bytes` at or after `start`. Any byte value
 occur in either argument. The empty needle matches at `start`, and `start` past the end
 raises `Bounds`. It takes time linear in the bytes searched plus the needle, whatever
 they hold; `string.find` is the same search over text.
+`list.byte_hits(needle: Bytes) -> ByteHits` starts a search for every match in one
+haystack, and `list.next_hit(xs, needle, mut hits, from)` returns the first match at or
+after `from`. It answers as `list.find_bytes` would, but matches near each other share
+one scan. Continue one byte after a match to include those that overlap it.
 These searches allocate nothing.
 
 `list.is_empty` checks the length. `list.filled(n, x)` admits room for n plain

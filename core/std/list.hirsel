@@ -888,7 +888,8 @@ pub fn find_slice[T: key](xs: List[T], needle: List[T]) -> Option[u64] noalloc {
 /// may occur in either, and an earlier match may overlap a later one. An empty needle is
 /// found at `start`. Fails: Bounds when start > len(xs). Alloc: nothing.
 /// Cost: O(len(xs) - start + len(needle)) worst case.
-/// For repeated searches with the same needle, use prepare_bytes and find_prepared.
+/// To find every match, use byte_hits and next_hit. To look for one needle in many
+/// haystacks, use prepare_bytes and find_prepared.
 /// Ex: `let Some(end) = list.find_bytes(head, at, b"\r\n\r\n") else { return Ok(None) }`
 pub fn find_bytes(xs: Bytes, start: u64, needle: Bytes) -> Option[u64] noalloc {
     let m = list.len(needle)
@@ -925,33 +926,37 @@ pub fn prepare_bytes(needle: Bytes) -> ByteSearch in needle noalloc {
 }
 
 /// As find_bytes, with a prepared needle. Returns an absolute index in xs.
-/// A slice has its own origin. To find overlapping matches, resume one byte
-/// past the previous start. Stop at len(xs) if the needle is empty.
-/// An empty needle matches at start. Fails: Bounds when start > len(xs).
+/// A slice has its own origin. An empty needle matches at start. To find more
+/// than one match in xs, use byte_hits. Fails: Bounds when start > len(xs).
 /// Alloc: nothing. Cost: O(len(xs) - start + len(needle)) worst case.
 /// Ex: `list.find_prepared(b"ababa", 1, list.prepare_bytes(b"aba")) == Some(2)`
 pub fn find_prepared(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] noalloc {
     let n = list.len(xs)
     let m = list.len(search.needle)
-    if m == 1 {
-        return find_byte(xs, start, n, search.needle[0])
-    }
-    if start > n || n - start < m {
-        // Only a start past the end fails.
+    if m <= 1 {
+        if m == 1 {
+            return find_byte(xs, start, n, search.needle[0])
+        }
         let _ = list.slice(xs, start, n)
-        return None
-    }
-    if m == 0 {
         return Some(start)
     }
-    let count = n - start - m + 1
+    if start > n {
+        // Only a start past the end fails.
+        let _ = list.slice(xs, start, n)
+    }
+    let room = n - start
+    if room < m {
+        return None
+    }
+    let count = room - m + 1
     if count >= 64 {
-        return find_pair_long(xs, start, search)
+        let (base, mask) = find_pair_long(xs, search.needle, search.first, search.second, start)
+        return first_in_block(base, mask)
     }
     let b1 = search.needle[search.first]
     let b2 = search.needle[search.second]
     if count < 8 {
-        for at in start .. start + count {
+        for at in start .. n - m + 1 {
             if xs[at + search.first] == b1
                 && xs[at + search.second] == b2
                 && matches_candidate(xs, at, search.needle, m) {
@@ -1011,24 +1016,165 @@ pub fn find_prepared(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] n
     None
 }
 
+// No haystack has an offset within 64 of this one.
+const NO_BLOCK: u64 = 1 << 63
+
+/// The state of a search for every match of one needle in one haystack. It keeps the last
+/// block of 64 offsets it examined, so a match close to the previous one costs no new scan.
+pub opaque type ByteHits: key + send {
+    first: u64,
+    second: u64,
+    // Bit k of mask: a match may start at base + k. None starts at the other offsets of
+    // base..base + 64.
+    base: u64,
+    mask: u64,
+}
+
+/// Starts a search for the matches of needle in one haystack, which next_hit is given.
+/// To search several haystacks for the needle, give each its own copy of the new state.
+/// Alloc: nothing. Cost: O(min(len(needle), 64)).
+/// Ex: `let mut hits = list.byte_hits(b", ")`
+pub fn byte_hits(needle: Bytes) -> ByteHits noalloc {
+    let search = prepare_bytes(needle)
+    ByteHits(first: search.first, second: search.second, base: NO_BLOCK, mask: 0)
+}
+
+/// The first match of needle that starts at or after from, or None, as find_bytes(xs, from,
+/// needle). Give every call the same xs and needle that hits was started for. Continue at
+/// the match plus len(needle) for matches that do not overlap, or plus one to include those
+/// that do. from may be any offset, also an earlier one. An empty needle matches at from.
+/// Fails: Bounds when from > len(xs). Alloc: nothing.
+/// Cost: O(distance to the match + len(needle)) worst case.
+/// Ex: `while let Some(at) = list.next_hit(text, b", ", mut hits, from) { ...; from = at + 2 }`
+pub fn next_hit(xs: Bytes, needle: Bytes, mut hits: ByteHits, from: u64) -> Option[u64] noalloc {
+    let ahead = int.wrapping_sub(from, hits.base)
+    if ahead < 64 {
+        let bits = hits.mask >> ahead
+        if bits != 0 {
+            let at = int.wrapping_add(from, int.widen(int.trailing_zeros(bits)))
+            let m = list.len(needle)
+            if m == 1 || matches_candidate(xs, at, needle, m) {
+                return Some(at)
+            }
+        }
+    }
+    if list.len(needle) == 1 {
+        return scan_byte_hits(xs, needle[0], mut hits, from)
+    }
+    scan_hits(xs, needle, mut hits, from)
+}
+
+// The first match at or after from that is not in the block hits holds. The next block is
+// kept where it has one. Beyond that block a match is far enough to search for it afresh.
+fn scan_byte_hits(xs: Bytes, byte: u8, mut hits: ByteHits, from: u64) -> Option[u64] noalloc {
+    let n = list.len(xs)
+    if from > n {
+        return find_byte(xs, from, n, byte)
+    }
+    let start = after_block(hits.base, from)
+    if start >= n {
+        return None
+    }
+    let mut mask = 0u64
+    if n - start >= 64 {
+        let v0: Simd[u8, 32] = simd.splat(byte)
+        let a: Simd[u8, 32] = list.lanes(xs, start)
+        let b: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(start, 32))
+        mask = simd.bitmask(simd.eq(a, v0)) | (simd.bitmask(simd.eq(b, v0)) << 32)
+        if mask == 0 {
+            return find_byte(xs, start + 64, n, byte)
+        }
+    } else {
+        mask = byte_mask(xs, start, n, byte)
+    }
+    hits.base = start
+    hits.mask = mask
+    first_in_block(start, mask)
+}
+
+// The same for a needle of any other length, but the first candidate has failed.
+fn scan_hits(xs: Bytes, needle: Bytes, mut hits: ByteHits, from: u64) -> Option[u64] noalloc {
+    let n = list.len(xs)
+    let m = list.len(needle)
+    if from <= n && n - from >= m && m != 0 {
+        let last = n - m
+        let mut start = from
+        let ahead = int.wrapping_sub(from, hits.base)
+        if ahead < 64 {
+            let mut bits = hits.mask >> ahead
+            while bits != 0 {
+                let at = int.wrapping_add(from, int.widen(int.trailing_zeros(bits)))
+                if matches_candidate(xs, at, needle, m) {
+                    return Some(at)
+                }
+                bits = bits & (bits - 1)
+            }
+            start = hits.base + 64
+            if start > last {
+                return None
+            }
+        }
+        if last - start >= 63 {
+            let (base, mask) = find_pair_long(xs, needle, hits.first, hits.second, start)
+            // Failed candidates of a longer needle count against the limit in
+            // find_pair_long, so its other candidates are left to a new search.
+            if m <= 32 {
+                hits.base = base
+                hits.mask = mask
+            }
+            return first_in_block(base, mask)
+        }
+        return find_prepared(
+            xs,
+            start,
+            ByteSearch(needle: view needle, first: hits.first, second: hits.second),
+        )
+    }
+    find_prepared(xs, from, ByteSearch(needle: view needle, first: 0, second: 0))
+}
+
+fn first_in_block(base: u64, mask: u64) -> Option[u64] noalloc {
+    if mask == 0 {
+        return None
+    }
+    Some(int.wrapping_add(base, int.widen(int.trailing_zeros(mask))))
+}
+
+// The offset to scan from: from, or the end of the block at base when that has from.
+fn after_block(base: u64, from: u64) -> u64 noalloc {
+    if int.wrapping_sub(from, base) < 64 {
+        base + 64
+    } else {
+        from
+    }
+}
+
 // Bit k is set when byte k of x is zero: the product gathers the eight marks.
 fn zero_byte_mask(x: u64) -> u64 noalloc {
     int.wrapping_mul(exact_zero_byte_marks(x) >> 7, 0x0102040810204080) >> 56
 }
 
-// The same search over at least 64 candidates and a needle of two bytes or more.
-fn find_pair_long(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] noalloc {
-    let m = list.len(search.needle)
+// The same search over at least 64 candidates and a needle of two bytes or more. Returns the
+// block that has the first match, as (base, mask): the match is the lowest bit, the others
+// are candidates. Mask 0 is a miss.
+fn find_pair_long(
+    xs: Bytes,
+    needle: Bytes,
+    first: u64,
+    second: u64,
+    start: u64,
+) -> (u64, u64) noalloc {
+    let m = list.len(needle)
     let last = list.len(xs) - m
     let mut from = start
     let mut misses = 0u64
     while from <= last {
-        let (base, mask) = pair_block(xs, search, start, from, last)
+        let (base, mask) = pair_block(xs, needle, first, second, start, from, last)
         let mut bits = mask
         while bits != 0 {
             let at = int.wrapping_add(base, int.widen(int.trailing_zeros(bits)))
-            if matches_candidate(xs, at, search.needle, m) {
-                return Some(at)
+            if matches_candidate(xs, at, needle, m) {
+                return (base, bits)
             }
             // A failure on a longer needle can cost m bytes. Allow two up
             // front, then one per m bytes advanced. Two-Way takes over
@@ -1037,16 +1183,19 @@ fn find_pair_long(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] noal
                 misses += 1
                 if misses > 2 + (at - start) / m {
                     if at == last {
-                        return None
+                        return (at, 0)
                     }
-                    return find_two_way(xs, at + 1, search.needle, m, last, false)
+                    return match find_two_way(xs, at + 1, needle, m, last, false) {
+                        Some(found) => (found, 1),
+                        None => (at, 0),
+                    }
                 }
             }
             bits = bits & (bits - 1)
         }
         from = int.wrapping_add(base, 64)
     }
-    None
+    (from, 0)
 }
 
 // SIMD rare-byte pair substring search, with Two-Way fallback
@@ -1415,16 +1564,18 @@ fn matches_candidate(hay: Bytes, at: u64, needle: Bytes, m: u64) -> bool noalloc
 // start..=last, at least 64 starts, and from is one of them. Mask 0 is a miss.
 fn pair_block(
     hay: Bytes,
-    search: ByteSearch,
+    needle: Bytes,
+    first: u64,
+    second: u64,
     start: u64,
     from: u64,
     last: u64,
 ) -> (u64, u64) noalloc {
-    let v1: Simd[u8, 32] = simd.splat(search.needle[search.first])
-    let v2: Simd[u8, 32] = simd.splat(search.needle[search.second])
+    let v1: Simd[u8, 32] = simd.splat(needle[first])
+    let v2: Simd[u8, 32] = simd.splat(needle[second])
     let n = last - start + 1
-    let i = start + search.first
-    let j = start + search.second
+    let i = start + first
+    let j = start + second
     let one = list.slice(hay, i, i + n)
     let two = list.slice(hay, j, j + n)
     let end = n - 64
