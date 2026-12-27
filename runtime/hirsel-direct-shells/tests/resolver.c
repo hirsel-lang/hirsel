@@ -310,6 +310,21 @@ static uint8_t standalone_any(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
+
+// A Place's Prepare and Install children keep the Net grant and lose its rules.
+static uint8_t ruleless(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Ip ips[2];
+    Buffer buf = {ips, 0, 2};
+    Outcome name = lookup(ctx, 2, "Alpha.Test", &buf);
+    Address bound = hirsel_core_host_listen(ctx, 2, 0, 0, 0x7f000001, 0, 1, 0);
+    fprintf(stderr, "lookup %zu after %u queries, listen %zu\n", name.error, queries, bound.error);
+    assert(name.error == 1 && !queries && !buf.len && bound.error == 1 && !bound.status);
+    return 0;
+}
+
 static uint8_t unreachable(Word ctx, Word cfg, Word out) {
     (void)ctx; (void)cfg; (void)out;
     assert(0);
@@ -348,6 +363,24 @@ int main(void) {
     named[0][4] = (Word)any;
     named[0][5] = 1;
     alone(solo, standalone_any);
+#define ID "0123456789abcdef0000000000000001"
+#define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    const char *children[][5] = {
+        {"--hirsel-prepare", "/granted", ID, DIGEST, "ff00"},
+        {"--hirsel-store-id=" ID, "--hirsel-install-predecessor=" DIGEST, "--hirsel-install-child=42"},
+    };
+    Word open[][11] = {{3, [4]=(Word)any, [5]=1}, {1,0,0x7f000001,32 | (65535UL<<32)}};
+    Word dir[] = {(Word)"/granted", 8};
+    for (unsigned i = 0; i < 2; ++i) {
+        Word views[10], n = 0;
+        for (; n < 5 && children[i][n]; ++n) {
+            views[2*n] = (Word)children[i][n];
+            views[2*n + 1] = strlen(children[i][n]);
+        }
+        Word child[40] = {1048576, (Word)views, n, (Word)dir, 1, 518, [7]=(Word)params, [8]=3,
+            [9]=(Word)open, [10]=2, [28]=1};
+        alone(child, ruleless);
+    }
     Word tasks[] = {9,0};
     Word sim[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
     assert(!hirsel_core_os_run(sim, 0, served));
