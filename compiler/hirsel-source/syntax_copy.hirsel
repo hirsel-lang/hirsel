@@ -974,119 +974,94 @@ fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, b
     }
 }
 
-// Copies whole chunks of rows that keep their places, up to the first that a chunk of `t`
-// holds elsewhere, and returns the next row.
-fn copy_exprs(mut t: ExprTable, held: ExprTable, from: u64, to: u64) -> u64 {
-    let mut i = from
-    while i < to {
-        let c = i >> EXPR_CHUNK_BITS
-        let start = expr_offset(held, i)
-        if c == list.len(t.chunks) {
-            list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
-            list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+// Copies rows whose references keep their places. Only their spans and `side` words may move.
+fn copy_exprs(mut t: ExprTable, held: ExprTable, from: u64, to: u64, old: u32, start: u32) {
+    let low = side_start(held, from)
+    let words = list.slice(held.side, low, side_start(held, to))
+    let before: u32 = int.narrow(low)
+    let now: u32 = int.narrow(list.len(t.side))
+    list.append(mut t.side, words)
+    if before == now && old == start {
+        list.append(mut t.rows, list.slice(held.rows, from, to))
+    } else {
+        for i in from .. to {
+            let mut r = held.rows[i]
+            r.span_start = r.span_start - old + start
+            if spills(r.tag) {
+                r.a = r.a - before + now
+            }
+            list.push(mut t.rows, r)
         }
-        if list.len(t.chunks[c]) != start {
-            return i
-        }
-        let edge = (c + 1) << EXPR_CHUNK_BITS
-        let end = if edge < to {
-            edge
-        } else {
-            to
-        }
-        list.append(
-            mut t.spans[c],
-            list.slice(held.spans[c], expr_index(i), expr_index(end - 1) + EXPR_INDEX_BYTES),
-        )
-        list.append(mut t.chunks[c], list.slice(held.chunks[c], start, expr_end(held, end - 1)))
-        t.len = end
-        i = end
     }
-    return i
+    t.len += to - from
 }
 
 fn replay_expr_rows(mut t: ExprTable, row: Held, d: Shift, start: u32, aligned: bool) {
     match row.exprs {
-        HeldWire(w) => replay_chunks(mut t, w, d, row.start, start, aligned),
+        HeldWire(w) => replay_wire(mut t, w.exprs, d, row.start, start),
+        HeldFlat(exprs: exprs, ..) => replay_wire(mut t, exprs, d, row.start, start),
         HeldModule(table: held, from: from, to: to) => {
-            let kept = if aligned && start == row.start {
-                copy_exprs(mut t, held, from, to)
-            } else {
-                from
+            if aligned {
+                copy_exprs(mut t, held, from, to, row.start, start)
+                return
             }
-            for i in kept .. to {
+            for i in from .. to {
                 let at = expr_span_row(held, i)
-                let mut pos = expr_offset(held, i)
-                replay_expr(
-                    mut t,
-                    held.chunks[i >> EXPR_CHUNK_BITS],
-                    mut pos,
-                    d,
-                    lex.Span(start: at.start - row.start + start, len: at.len),
-                )
-            }
-        },
-        HeldFlat(exprs: exprs, ..) => {
-            let mut pos = 0u64
-            while pos < list.len(exprs) {
-                let at: u32 = list.word_le(exprs, pos)
-                let len: u32 = list.word_le(exprs, pos + 4)
-                pos += 8
-                replay_expr(
-                    mut t,
-                    exprs,
-                    mut pos,
-                    d,
-                    lex.Span(start: at - row.start + start, len: len),
-                )
+                let span = lex.Span(start: at.start - row.start + start, len: at.len)
+                replay_row(mut t, held, i, d, span)
             }
         }
     }
 }
 
-// Starts a row as `add_expr` does and returns the chunk its caller must append the row to.
-// `add_expr` keeps its own copy: calling this there makes every parse slower.
-fn open_expr(mut t: ExprTable, span: lex.Span) -> u64 {
-    if t.len % EXPR_CHUNK == 0 {
-        list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
-        list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+// Moves row `i` of `held`. The commonest short rows are moved word by word.
+fn replay_row(mut t: ExprTable, held: ExprTable, i: u64, d: Shift, span: lex.Span) {
+    let r = held.rows[i]
+    if r.tag <= 1 {
+        push_row(mut t, r.tag, 0, span, moved_token(d, r.a), 0, 0)
+    } else if r.tag == 4 {
+        let left = moved_expr(d, ExprId(index: r.a)).index
+        let right = moved_expr(d, ExprId(index: r.b)).index
+        push_row(mut t, 4, r.flags, span, left, right, moved_token(d, r.c))
+    } else if r.tag == 6 {
+        let base = moved_expr(d, ExprId(index: r.a)).index
+        push_row(mut t, 6, 0, span, base, moved_token(d, r.b), 0)
+    } else {
+        let _ = add_expr(mut t, move_expr_row(d, expr_row(held, i)), span)
     }
-    let last = list.len(t.chunks) - 1
-    w_len(mut t.spans[last], list.len(t.chunks[last]))
-    w_u32(mut t.spans[last], span.start)
-    w_u32(mut t.spans[last], span.len)
-    t.len += 1
-    last
 }
 
-// Moves the row at `pos`. The commonest rows are moved word by word, in `encode_expr`'s order.
+// Moves the wire row at `pos`. The commonest rows are moved word by word, in `encode_expr`'s order.
 fn replay_expr(mut t: ExprTable, from: Bytes, mut pos: u64, d: Shift, span: lex.Span) {
     let tag = from[pos]
     if tag > 6 || tag == 2 || tag == 3 {
         let _ = add_expr(mut t, move_expr_row(d, local_expr(from, mut pos)), span)
         return
     }
-    let last = open_expr(mut t, span)
-    list.push(mut t.chunks[last], tag)
     pos += 1
+    if tag <= 1 {
+        push_row(mut t, int.widen(tag), 0, span, moved_token(d, local_word(from, mut pos)), 0, 0)
+        return
+    }
+    let mut op = 0u8
     if tag == 4 {
-        list.push(mut t.chunks[last], from[pos])
+        op = from[pos]
         pos += 1
     }
-    if tag >= 4 {
-        w_u32(mut t.chunks[last], moved_expr(d, ExprId(index: local_word(from, mut pos))).index)
-    }
+    let first = moved_expr(d, ExprId(index: local_word(from, mut pos))).index
     if tag == 4 {
-        w_u32(mut t.chunks[last], moved_expr(d, ExprId(index: local_word(from, mut pos))).index)
-    }
-    if tag == 5 {
+        let right = moved_expr(d, ExprId(index: local_word(from, mut pos))).index
+        let token = moved_token(d, local_word(from, mut pos))
+        push_row(mut t, 4, int.widen(op), span, first, right, token)
+    } else if tag == 5 {
         let at = local_word(from, mut pos)
-        w_range(
-            mut t.chunks[last],
-            moved_range(Range(start: at, len: local_word(from, mut pos)), d.old.args, d.now.args),
-        )
+        let len = local_word(from, mut pos)
+        let args = moved_range(Range(start: at, len: len), d.old.args, d.now.args)
+        open_row(mut t, 5, 0, span, first, 3)
+        push_side(mut t, args.start, args.len, moved_token(d, local_word(from, mut pos)))
+    } else {
+        push_row(mut t, 6, 0, span, first, moved_token(d, local_word(from, mut pos)), 0)
     }
-    w_u32(mut t.chunks[last], moved_token(d, local_word(from, mut pos)))
 }
 
 /// The file slot of `m` that holds function row `i`. A module split across several files shares
@@ -1524,7 +1499,7 @@ fn save_tail(
 ) {
     let wire = WireRows(
         unit: owner,
-        chunks: save_chunks(p.exprs, int.widen(before.exprs)),
+        exprs: save_wire(p.exprs, int.widen(before.exprs)),
         facts: UnitFacts(tuple: 0, arrays: [], repeats: [], vectors: [], names: []),
     )
     while list.len(rows.units) <= u {
@@ -1563,6 +1538,11 @@ fn append_parsed_units(
     mut next: Reads,
     mode: Option[DocumentMode],
 ) -> Result[(), Fault] {
+    if list.capacity(p.exprs.rows) == 0 {
+        // An expression nearly always has a token of its own.
+        let tokens = list.len(p.toks)
+        p.exprs = sized_exprs(tokens, tokens / 2)
+    }
     for u in list.len(starts) .. list.len(units) {
         let staged = u < list.len(signatures) && signatures[u]
         let unit = index_unit(mut paths, int.narrow(u), units[u], staged)

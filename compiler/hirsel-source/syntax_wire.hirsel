@@ -1805,10 +1805,10 @@ pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
     take out
 }
 
-// The offsets in each resident slice still refer to the chunk it came from.
+// `exprs` holds the rows `append_expr_rows` writes.
 type WireRows {
     unit: u32,
-    chunks: List[(Bytes, Bytes)],
+    exprs: Bytes,
     facts: UnitFacts,
 }
 
@@ -1902,53 +1902,18 @@ fn worker_rows(r: Reads, u: u64, dirty: List[bool]) -> Option[(Held, View[WireRo
     Some((unit_held(row), view w))
 }
 
-fn save_chunks(t: ExprTable, from: u64) -> List[(Bytes, Bytes)] {
-    let mut chunks: List[(Bytes, Bytes)] = []
-    let mut i = from
-    while i < t.len {
-        let c = i >> EXPR_CHUNK_BITS
-        let end = order.min(t.len, (c + 1) << EXPR_CHUNK_BITS)
-        let data = list.slice(t.chunks[c], expr_offset(t, i), expr_end(t, end - 1))
-        let spans = list.slice(t.spans[c], expr_index(i), expr_index(end - 1) + EXPR_INDEX_BYTES)
-        list.push(mut chunks, (clone(data), clone(spans)))
-        i = end
-    }
-    take chunks
+fn save_wire(t: ExprTable, from: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(20 * (t.len - from))
+    append_expr_rows(mut out, t, from)
+    take out
 }
 
-fn replay_chunks(mut t: ExprTable, w: WireRows, d: Shift, old: u32, start: u32, aligned: bool) {
-    for (data, spans) in w.chunks {
-        let n = list.len(spans) / EXPR_INDEX_BYTES
-        if !aligned {
-            let mut pos = 0u64
-            for i in 0u64 .. n {
-                let at = i * EXPR_INDEX_BYTES
-                let base: u32 = list.word_le(spans, at + 4)
-                let len: u32 = list.word_le(spans, at + 8)
-                replay_expr(mut t, data, mut pos, d, lex.Span(start: base - old + start, len: len))
-            }
-            continue
-        }
-        let c = t.len >> EXPR_CHUNK_BITS
-        if c == list.len(t.chunks) {
-            list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
-            list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
-        }
-        let before: u32 = list.word_le(spans, 0)
-        let now: u32 = int.narrow(list.len(t.chunks[c]))
-        let first = list.len(t.spans[c])
-        list.append(mut t.chunks[c], data)
-        list.append(mut t.spans[c], spans)
-        if before != now || old != start {
-            for i in 0u64 .. n {
-                let at = i * EXPR_INDEX_BYTES
-                let offset: u32 = list.word_le(spans, at)
-                let base: u32 = list.word_le(spans, at + 4)
-                list.set_word_le(mut t.spans[c], first + at, offset - before + now)
-                list.set_word_le(mut t.spans[c], first + at + 4, base - old + start)
-            }
-        }
-        t.len += n
+fn replay_wire(mut t: ExprTable, exprs: Bytes, d: Shift, old: u32, start: u32) {
+    let mut pos = 0u64
+    while pos < list.len(exprs) {
+        let at = local_word(exprs, mut pos)
+        let len = local_word(exprs, mut pos)
+        replay_expr(mut t, exprs, mut pos, d, lex.Span(start: at - old + start, len: len))
     }
 }
 
@@ -2039,6 +2004,7 @@ pub fn assemble_prefix(
         begin = stop
     }
     let mut n_tok = 0u64;
+    let mut n_ex = 0u64;
     let mut n_st = 0u64;
     let mut n_ar = 0u64;
     let mut n_ge = 0u64
@@ -2059,8 +2025,9 @@ pub fn assemble_prefix(
     let mut n_al = 0u64
     let mut ok = true
     for u in 0u64 .. order.max(pre_count, saved_count(next)) {
-        if let Some((row, _)) = worker_rows(next, u, dirty) {
+        if let Some((row, w)) = worker_rows(next, u, dirty) {
             n_tok += list.len(row.tokens)
+            n_ex += list.len(w.exprs) / EXPR_WIRE_MIN
             n_st += list.len(row.stmts)
             n_ar += list.len(row.args)
             n_ge += list.len(row.generics)
@@ -2087,7 +2054,7 @@ pub fn assemble_prefix(
         let b = view bufs[unit_owners[u]]
         let mut pos = unit_offsets[u]
         n_tok += int.widen(r_u32(b, mut pos, mut ok))
-        let _ = r_u32(b, mut pos, mut ok) // exprs (chunked)
+        n_ex += int.widen(r_u32(b, mut pos, mut ok))
         n_st += int.widen(r_u32(b, mut pos, mut ok))
         n_ar += int.widen(r_u32(b, mut pos, mut ok))
         n_ge += int.widen(r_u32(b, mut pos, mut ok))
@@ -2133,7 +2100,7 @@ pub fn assemble_prefix(
         depth: 0,
         links: 0,
         wide: 0,
-        exprs: expr_table(),
+        exprs: sized_exprs(n_ex + tail_toks / 2, n_ex * 3 / 4 + tail_toks / 4),
         stmts: list.with_capacity(n_st + extra / 12 + 256),
         args: list.with_capacity(n_ar + extra / 8 + 256),
         generics: list.with_capacity(n_ge + 64),
@@ -2220,7 +2187,7 @@ pub fn assemble_prefix(
         if let Resident(mut rows) = next.mode {
             let wire = WireRows(
                 unit: unit,
-                chunks: save_chunks(p.exprs, int.widen(now.exprs)),
+                exprs: save_wire(p.exprs, int.widen(now.exprs)),
                 facts: clone(facts[u]),
             )
             rows.units[
@@ -2403,39 +2370,219 @@ fn push_unit_tokens(
     }
 }
 
-// Keep the worker encoding in memory too. A name needs five bytes, without
-// padding every row to the size of a closure. Each chunk has its own offsets,
-// so growing the payload never moves rows from earlier chunks.
-const EXPR_CHUNK_BITS: u64 = 12
+/// One expression, 24 bytes. `tag` is its wire tag, and `flags` holds its operator or mode and
+/// its truth values. A payload of up to three words is in `a`, `b` and `c`. A longer one has its
+/// first word in `c` and the other `b` words in `ExprTable.side`, from `a` on.
+type ExprRow: plain + key {
+    tag: u16,
+    flags: u16,
+    span_start: u32,
+    span_len: u32,
+    a: u32,
+    b: u32,
+    c: u32
+}
 
-const EXPR_CHUNK: u64 = 4096
+// Above the byte that holds an operator, a mode or a scope.
+const PRESENT: u16 = 256
 
-// Three u32s per row: payload offset, source start, source length.
-const EXPR_INDEX_BYTES: u64 = 12
+const HOLDS: u16 = 512
+
+const NOALLOC: u16 = 1024
 
 pub type ExprTable {
-    chunks: List[Bytes],
-    spans: List[Bytes],
+    rows: List[ExprRow],
+    // The long payloads, in the order of their rows.
+    side: List[u32],
     len: u64
 }
 
 pub fn expr_table() -> ExprTable {
-    ExprTable(chunks: list.new(), spans: list.new(), len: 0)
+    ExprTable(rows: list.new(), side: list.new(), len: 0)
+}
+
+/// An empty table with room for `rows` expressions and `side` words of their long payloads. A
+/// read reserves both once, because growth would hold the old and the new table together.
+fn sized_exprs(rows: u64, side: u64) -> ExprTable {
+    ExprTable(rows: list.with_capacity(rows), side: list.with_capacity(side), len: 0)
+}
+
+fn push_row(mut t: ExprTable, tag: u16, flags: u16, span: lex.Span, a: u32, b: u32, c: u32) {
+    list.push(
+        mut t.rows,
+        ExprRow(
+            tag: tag,
+            flags: flags,
+            span_start: span.start,
+            span_len: span.len,
+            a: a,
+            b: b,
+            c: c,
+        ),
+    )
+    t.len += 1
+}
+
+// A row whose caller must push `more` words to `side` next.
+fn open_row(mut t: ExprTable, tag: u16, flags: u16, span: lex.Span, first: u32, more: u32) {
+    let at: u32 = int.narrow(list.len(t.side))
+    push_row(mut t, tag, flags, span, at, more, first)
+}
+
+fn push_side(mut t: ExprTable, x: u32, y: u32, z: u32) {
+    list.push(mut t.side, x)
+    list.push(mut t.side, y)
+    list.push(mut t.side, z)
+}
+
+// Whether rows with this tag keep words in `side`.
+fn spills(tag: u16) -> bool {
+    match tag {
+        5 | 8 | 9 | 11 | 12 | 13 | 18 | 19 | 24 | 26 | 27 | 33 | 34 => true,
+        _ => false,
+    }
+}
+
+fn present(e: Option[ExprId]) -> (u16, u32) {
+    match e {
+        Some(x) => (PRESENT, x.index),
+        None => (0u16, NO_BODY),
+    }
+}
+
+fn flag(v: bool, bit: u16) -> u16 {
+    if v {
+        bit
+    } else {
+        0u16
+    }
 }
 
 pub fn add_expr(mut t: ExprTable, e: Expr, span: lex.Span) -> ExprId {
-    if t.len % EXPR_CHUNK == 0 {
-        list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
-        list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+    match e {
+        Literal(token: a) => push_row(mut t, 0, 0, span, a, 0, 0),
+        Name(token: a) => push_row(mut t, 1, 0, span, a, 0, 0),
+        Unit(token: a) => push_row(mut t, 2, 0, span, a, 0, 0),
+        Unary(op: a, operand: b, token: c) => {
+            push_row(mut t, 3, int.widen(a), span, b.index, c, 0)
+        },
+        Binary(op: a, left: b, right: c, token: z) => {
+            push_row(mut t, 4, int.widen(a), span, b.index, c.index, z)
+        },
+        Call(callee: a, args: b, token: c) => {
+            open_row(mut t, 5, 0, span, a.index, 3)
+            push_side(mut t, b.start, b.len, c)
+        },
+        Field(base: a, name: b) => push_row(mut t, 6, 0, span, a.index, b, 0),
+        Index(base: a, index: b, token: c) => {
+            push_row(mut t, 7, 0, span, a.index, b.index, c)
+        },
+        If(condition: a, yes: b, no: c, token: z) => {
+            let (some, no) = present(c)
+            open_row(mut t, 8, some, span, a.index, 3)
+            push_side(mut t, b.index, no, z)
+        },
+        Block(stmts: a, tail: b, label: l, token: c) => {
+            // As on the wire, only a labelled block is wider than an If.
+            let (some, tail) = present(b)
+            if l == NO_TOKEN {
+                open_row(mut t, 9, some, span, a.start, 3)
+                push_side(mut t, a.len, tail, c)
+            } else {
+                open_row(mut t, 34, some, span, a.start, 4)
+                push_side(mut t, a.len, tail, c)
+                list.push(mut t.side, l)
+            }
+        },
+        Return(value: a, token: b) => {
+            let (some, value) = present(a)
+            push_row(mut t, 10, some, span, value, b, 0)
+        },
+        Loop(body: a, limit: b, label: l, token: c) => {
+            let (some, limit) = present(b)
+            open_row(mut t, 11, some, span, a.index, 3)
+            push_side(mut t, limit, l, c)
+        },
+        While(condition: a, body: b, limit: c, label: l, token: z) => {
+            let (some, limit) = present(c)
+            open_row(mut t, 12, some, span, a.index, 4)
+            push_side(mut t, b.index, limit, l)
+            list.push(mut t.side, z)
+        },
+        For(pattern: a, iter: b, body: c, label: l, token: z) => {
+            open_row(mut t, 13, 0, span, a.index, 4)
+            push_side(mut t, b.index, c.index, l)
+            list.push(mut t.side, z)
+        },
+        Interval(low: a, high: b, inclusive: c, token: z) => {
+            push_row(mut t, 14, flag(c, HOLDS), span, a.index, b.index, z)
+        },
+        Break(label: l, value: a, token: b) => {
+            let (some, value) = present(a)
+            push_row(mut t, 15, some, span, l, value, b)
+        },
+        Continue(label: l, token: a) => push_row(mut t, 16, 0, span, l, a, 0),
+        Try(value: a, token: b) => push_row(mut t, 17, 0, span, a.index, b, 0),
+        TryMap(value: a, param: b, mapper: c, token: z) => {
+            open_row(mut t, 18, 0, span, a.index, 3)
+            push_side(mut t, b, c.index, z)
+        },
+        Match(subject: a, arms: b, token: c) => {
+            open_row(mut t, 19, 0, span, a.index, 3)
+            push_side(mut t, b.start, b.len, c)
+        },
+        Elements(items: a, token: b) => push_row(mut t, 20, 0, span, a.start, a.len, b),
+        Repeat(value: a, count: b, token: c) => push_row(mut t, 21, 0, span, a.index, b, c),
+        Format(fields: a, token: b) => push_row(mut t, 22, 0, span, a.start, a.len, b),
+        Tuple(items: a, token: b) => push_row(mut t, 23, 0, span, a.start, a.len, b),
+        Ascribe(value: a, ty: b, token: c) => {
+            open_row(mut t, 24, 0, span, a.index, 3)
+            push_side(mut t, b.index, b.anchor, c)
+        },
+        Moved(mode: a, operand: b, token: c) => {
+            push_row(mut t, 25, int.widen(a), span, b.index, c, 0)
+        },
+        Explicit(callee: a, types: b, token: c) => {
+            open_row(mut t, 26, 0, span, a.index, 3)
+            push_side(mut t, b.start, b.len, c)
+        },
+        Closure(scope: a, params: b, result: c, waits: z, noalloc: x, body: f, token: g) => {
+            let (some, ty) = match c {
+                Some(y) => (PRESENT, y),
+                None => (0u16, TypeId(index: NO_BODY, anchor: NO_TOKEN)),
+            }
+            let flags = int.widen::[u8, u16](a) | some | flag(z, HOLDS) | flag(x, NOALLOC)
+            open_row(mut t, 27, flags, span, b.start, 5)
+            push_side(mut t, b.len, ty.index, ty.anchor)
+            list.push(mut t.side, f.index)
+            list.push(mut t.side, g)
+        },
+        Bound(size: a, body: b, token: c) => {
+            push_row(mut t, 28, 0, span, a.index, b.index, c)
+        },
+        StepBound(size: a, body: b, at_most: c, token: z) => {
+            push_row(mut t, 29, flag(c, HOLDS), span, a.index, b.index, z)
+        },
+        RegionBlock(name: a, body: b, token: c) => push_row(mut t, 30, 0, span, a, b.index, c),
+        SizeOf(ty: a, token: b) => push_row(mut t, 31, 0, span, a.index, a.anchor, b),
+        Entered(body: a, token: b) => push_row(mut t, 32, 0, span, a.index, b, 0),
+        Update(source: a, fields: b, token: c) => {
+            open_row(mut t, 33, 0, span, a.index, 3)
+            push_side(mut t, b.start, b.len, c)
+        },
+        Unset(token: a) => push_row(mut t, 35, 0, span, a, 0, 0),
     }
-    let last = list.len(t.chunks) - 1
-    let offset = list.len(t.chunks[last])
-    w_len(mut t.spans[last], offset)
-    w_u32(mut t.spans[last], span.start)
-    w_u32(mut t.spans[last], span.len)
-    encode_expr(mut t.chunks[last], e)
-    t.len += 1
     ExprId(index: int.narrow(t.len - 1))
+}
+
+// Where the words of the rows from number `n` on begin in `side`.
+fn side_start(t: ExprTable, n: u64) -> u64 {
+    for i in n .. t.len {
+        if spills(t.rows[i].tag) {
+            return int.widen(t.rows[i].a)
+        }
+    }
+    list.len(t.side)
 }
 
 /// Drops every expression from number `n` on.
@@ -2443,101 +2590,144 @@ pub fn cut_exprs(mut t: ExprTable, n: u64) {
     if n >= t.len {
         return
     }
-    let within = n % EXPR_CHUNK
-    let end = if within == 0 {
-        0u64
-    } else {
-        expr_offset(t, n)
-    }
-    let chunks = (n + EXPR_CHUNK - 1) / EXPR_CHUNK
-    list.truncate(mut t.chunks, chunks)
-    list.truncate(mut t.spans, chunks)
-    if within > 0 {
-        list.truncate(mut t.chunks[chunks - 1], end)
-        list.truncate(mut t.spans[chunks - 1], expr_index(n))
-    }
+    let words = side_start(t, n)
+    list.truncate(mut t.side, words)
+    list.truncate(mut t.rows, n)
     t.len = n
 }
 
-fn expr_index(i: u64) -> u64 {
-    (i & (EXPR_CHUNK - 1)) * EXPR_INDEX_BYTES
-}
-
-fn expr_offset(t: ExprTable, i: u64) -> u64 {
-    let off: u32 = list.word_le(t.spans[i >> EXPR_CHUNK_BITS], expr_index(i))
-    int.widen(off)
-}
-
-fn expr_end(t: ExprTable, i: u64) -> u64 {
-    if i + 1 == t.len || (i + 1) % EXPR_CHUNK == 0 {
-        list.len(t.chunks[i >> EXPR_CHUNK_BITS])
-    } else {
-        expr_offset(t, i + 1)
-    }
-}
-
 fn set_expr_span(mut t: ExprTable, i: u64, span: lex.Span) {
-    let chunk = i >> EXPR_CHUNK_BITS
-    let at = expr_index(i)
-    list.set_word_le(mut t.spans[chunk], at + 4, span.start)
-    list.set_word_le(mut t.spans[chunk], at + 8, span.len)
+    t.rows[i].span_start = span.start
+    t.rows[i].span_len = span.len
 }
 
 fn expr_span_row(t: ExprTable, i: u64) -> lex.Span {
-    let chunk = i >> EXPR_CHUNK_BITS
-    let at = expr_index(i)
-    lex.Span(start: list.word_le(t.spans[chunk], at + 4), len: list.word_le(t.spans[chunk], at + 8))
+    let r = t.rows[i]
+    lex.Span(start: r.span_start, len: r.span_len)
+}
+
+fn kept(flags: u16, index: u32) -> Option[ExprId] {
+    if flags & PRESENT == 0 {
+        None
+    } else {
+        Some(ExprId(index: index))
+    }
 }
 
 fn expr_row(t: ExprTable, i: u64) -> Expr {
-    let pos = expr_offset(t, i)
-    let buf = view t.chunks[i >> EXPR_CHUNK_BITS]
-    let tag = buf[pos]
-    if tag == NAME_TAG {
-        return Name(token: list.word_le(buf, pos + 1))
+    let r = t.rows[i]
+    if spills(r.tag) {
+        return side_expr(t.side, r)
     }
-    if tag == LITERAL_TAG {
-        return Literal(token: list.word_le(buf, pos + 1))
+    let id = ExprId(index: r.a)
+    let second = ExprId(index: r.b)
+    let range = Range(start: r.a, len: r.b)
+    match r.tag {
+        0 => Literal(token: r.a),
+        1 => Name(token: r.a),
+        2 => Unit(token: r.a),
+        3 => Unary(op: int.narrow(r.flags), operand: id, token: r.b),
+        4 => Binary(op: int.narrow(r.flags), left: id, right: second, token: r.c),
+        6 => Field(base: id, name: r.b),
+        7 => Index(base: id, index: second, token: r.c),
+        10 => Return(value: kept(r.flags, r.a), token: r.b),
+        14 => Interval(low: id, high: second, inclusive: r.flags & HOLDS != 0, token: r.c),
+        15 => Break(label: r.a, value: kept(r.flags, r.b), token: r.c),
+        16 => Continue(label: r.a, token: r.b),
+        17 => Try(value: id, token: r.b),
+        20 => Elements(items: range, token: r.c),
+        21 => Repeat(value: id, count: r.b, token: r.c),
+        22 => Format(fields: range, token: r.c),
+        23 => Tuple(items: range, token: r.c),
+        25 => Moved(mode: int.narrow(r.flags), operand: id, token: r.b),
+        28 => Bound(size: id, body: second, token: r.c),
+        29 => StepBound(size: id, body: second, at_most: r.flags & HOLDS != 0, token: r.c),
+        30 => RegionBlock(name: r.a, body: second, token: r.c),
+        31 => SizeOf(ty: TypeId(index: r.a, anchor: r.b), token: r.c),
+        32 => Entered(body: id, token: r.b),
+        35 => Unset(token: r.a),
+        _ => fail("expression tag"),
     }
-    if tag == FIELD_TAG {
-        let base = ExprId(index: list.word_le(buf, pos + 1))
-        return Field(base: base, name: list.word_le(buf, pos + 5))
+}
+
+fn side_expr(side: List[u32], r: ExprRow) -> Expr {
+    let at: u64 = int.widen(r.a)
+    let id = ExprId(index: r.c)
+    let x = side[at]
+    let y = side[at + 1]
+    let z = side[at + 2]
+    let range = Range(start: x, len: y)
+    match r.tag {
+        5 => Call(callee: id, args: range, token: z),
+        8 => If(condition: id, yes: ExprId(index: x), no: kept(r.flags, y), token: z),
+        9 | 34 => {
+            let label = if r.tag == 34 {
+                side[at + 3]
+            } else {
+                NO_TOKEN
+            }
+            let stmts = Range(start: r.c, len: x)
+            Block(stmts: stmts, tail: kept(r.flags, y), label: label, token: z)
+        }
+        11 => Loop(body: id, limit: kept(r.flags, x), label: y, token: z),
+        12 => {
+            let body = ExprId(index: x)
+            let limit = kept(r.flags, y)
+            While(condition: id, body: body, limit: limit, label: z, token: side[at + 3])
+        }
+        13 => {
+            let pattern = PatId(index: r.c)
+            let iter = ExprId(index: x)
+            let body = ExprId(index: y)
+            For(pattern: pattern, iter: iter, body: body, label: z, token: side[at + 3])
+        }
+        18 => TryMap(value: id, param: x, mapper: ExprId(index: y), token: z),
+        19 => Match(subject: id, arms: range, token: z),
+        24 => Ascribe(value: id, ty: TypeId(index: x, anchor: y), token: z),
+        26 => Explicit(callee: id, types: range, token: z),
+        27 => {
+            let result = if r.flags & PRESENT == 0 {
+                None
+            } else {
+                Some(TypeId(index: y, anchor: z))
+            }
+            Closure(
+                scope: int.narrow(r.flags & 255),
+                params: Range(start: r.c, len: x),
+                result: result,
+                waits: r.flags & HOLDS != 0,
+                noalloc: r.flags & NOALLOC != 0,
+                body: ExprId(index: side[at + 3]),
+                token: side[at + 4],
+            )
+        }
+        33 => Update(source: id, fields: range, token: z),
+        _ => fail("long expression tag"),
     }
-    if tag == CALL_TAG {
-        let callee = ExprId(index: list.word_le(buf, pos + 1))
-        let args = Range(start: list.word_le(buf, pos + 5), len: list.word_le(buf, pos + 9))
-        return Call(callee: callee, args: args, token: list.word_le(buf, pos + 13))
-    }
-    if tag == BINARY_TAG {
-        let left = ExprId(index: list.word_le(buf, pos + 2))
-        let right = ExprId(index: list.word_le(buf, pos + 6))
-        return Binary(
-            op: buf[pos + 1],
-            left: left,
-            right: right,
-            token: list.word_le(buf, pos + 10),
-        )
-    }
-    let mut at = pos
-    local_expr(buf, mut at)
 }
 
 // The scalar specializer changes If with an else arm to Block with a tail.
-// Both encode to the same width, so all ids and offsets remain stable.
+// Both keep as many words in `side`, so all ids and places remain stable.
 pub fn replace_expr_same_size(mut m: Module, id: ExprId, e: Expr) {
     let i: u64 = int.widen(id.index)
-    let pos = expr_offset(m.exprs, i)
-    let size = expr_end(m.exprs, i) - pos
-    let mut payload: Bytes = list.with_capacity(size)
-    encode_expr(mut payload, e)
-    assert(list.len(payload) == size)
-    for k in 0u64 .. size {
-        m.exprs.chunks[i >> EXPR_CHUNK_BITS][pos + k] = payload[k]
+    let old = m.exprs.rows[i]
+    let mut one = expr_table()
+    let _ = add_expr(mut one, e, expr_span_row(m.exprs, i))
+    let mut row = one.rows[0]
+    let long = spills(old.tag)
+    assert(spills(row.tag) == long)
+    if long {
+        assert(row.b == old.b)
+        for k in 0u64 .. list.len(one.side) {
+            m.exprs.side[int.widen::[u32, u64](old.a) + k] = one.side[k]
+        }
+        row.a = old.a
     }
+    m.exprs.rows[i] = row
 }
 
 fn expr_tag(t: ExprTable, i: u64) -> u8 {
-    t.chunks[i >> EXPR_CHUNK_BITS][expr_offset(t, i)]
+    int.narrow(t.rows[i].tag)
 }
 
 /// The ascription `(e : T)` written directly around expression `e`.
@@ -2546,10 +2736,7 @@ pub fn ascription(m: Module, e: ExprId) -> Option[ExprId] {
     if i + 1 >= m.exprs.len || expr_tag(m.exprs, i + 1) != ASCRIBE_TAG {
         return None
     }
-    let Ascribe(value: v, ..) = expr_row(m.exprs, i + 1) else {
-        return None
-    }
-    if v == e {
+    if m.exprs.rows[i + 1].c == e.index {
         Some(ExprId(index: e.index + 1))
     } else {
         None
@@ -2691,20 +2878,42 @@ pub fn place_unit_ascriptions(mut m: Module, u: u64) {
     }
 }
 
+// Each row is its span and then its payload. The commonest are written word by word, in
+// `encode_expr`'s order.
+// The bytes of the shortest wire row: a span, a tag and one word.
+const EXPR_WIRE_MIN: u64 = 13
+
 fn append_expr_rows(mut out: Bytes, t: ExprTable, first: u64) {
     for i in first .. t.len {
-        let span = expr_span_row(t, i)
-        w_u32(mut out, span.start)
-        w_u32(mut out, span.len)
-        list.append(
-            mut out,
-            list.slice(t.chunks[i >> EXPR_CHUNK_BITS], expr_offset(t, i), expr_end(t, i)),
-        )
+        let r = t.rows[i]
+        w_u32(mut out, r.span_start)
+        w_u32(mut out, r.span_len)
+        if r.tag > 6 || r.tag == 2 || r.tag == 3 {
+            encode_expr(mut out, expr_row(t, i))
+            continue
+        }
+        list.push(mut out, int.narrow(r.tag))
+        if r.tag == 5 {
+            let at: u64 = int.widen(r.a)
+            w_u32(mut out, r.c)
+            w_u32(mut out, t.side[at])
+            w_u32(mut out, t.side[at + 1])
+            w_u32(mut out, t.side[at + 2])
+            continue
+        }
+        if r.tag == 4 {
+            list.push(mut out, int.narrow(r.flags))
+        }
+        w_u32(mut out, r.a)
+        if r.tag > 1 {
+            w_u32(mut out, r.b)
+        }
+        if r.tag == 4 {
+            w_u32(mut out, r.c)
+        }
     }
 }
 
-// The common expression rows already have the layout of an ExprTable payload.
-// Adjust their local indices in the packed representation, a chunk at a time.
 fn placed_word(buf: Bytes, at: u64, base: u32) -> u32 {
     let v: u32 = list.word_le(buf, at)
     if v == NO_TOKEN {
@@ -2724,81 +2933,75 @@ fn read_expr_rows(
 ) -> bool {
     let first = t.len
     let mut unset = false
-    while t.len < first + count {
-        let offset = t.len % EXPR_CHUNK
-        let mut data: Bytes = if offset == 0 {
-            list.with_capacity(12 * EXPR_CHUNK)
-        } else {
-            option.unwrap(list.pop(mut t.chunks))
+    for _ in 0u64 .. count {
+        if pos + 9 > list.len(buf) {
+            return false
         }
-        let mut spans: Bytes = if offset == 0 {
-            list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK)
+        let start: u32 = list.word_le(buf, pos)
+        let span = lex.Span(start: start + base_byte, len: list.word_le(buf, pos + 4))
+        pos += 8
+        let tag = buf[pos]
+        if tag <= 2 && pos + 5 <= list.len(buf) {
+            push_row(mut t, int.widen(tag), 0, span, placed_word(buf, pos + 1, now.tokens), 0, 0)
+            pos += 5
+        } else if tag == 4 && pos + 14 <= list.len(buf) {
+            push_row(
+                mut t,
+                4,
+                int.widen(buf[pos + 1]),
+                span,
+                placed_word(buf, pos + 2, now.exprs),
+                placed_word(buf, pos + 6, now.exprs),
+                placed_word(buf, pos + 10, now.tokens),
+            )
+            pos += 14
+        } else if tag == 5 && pos + 17 <= list.len(buf) {
+            open_row(mut t, 5, 0, span, placed_word(buf, pos + 1, now.exprs), 3)
+            let args: u32 = list.word_le(buf, pos + 5)
+            push_side(
+                mut t,
+                args + now.args,
+                list.word_le(buf, pos + 9),
+                placed_word(buf, pos + 13, now.tokens),
+            )
+            pos += 17
+        } else if tag == 6 && pos + 9 <= list.len(buf) {
+            push_row(
+                mut t,
+                6,
+                0,
+                span,
+                placed_word(buf, pos + 1, now.exprs),
+                placed_word(buf, pos + 5, now.tokens),
+                0,
+            )
+            pos += 9
+        } else if (tag == 8 || tag == 9) && pos + 18 <= list.len(buf) && buf[pos + 9] == 1 {
+            let (head, next): (u32, u32) = if tag == 8 {
+                (placed_word(buf, pos + 1, now.exprs), placed_word(buf, pos + 5, now.exprs))
+            } else {
+                let stmts: u32 = list.word_le(buf, pos + 1)
+                (stmts + now.stmts, list.word_le(buf, pos + 5))
+            }
+            open_row(mut t, int.widen(tag), PRESENT, span, head, 3)
+            push_side(
+                mut t,
+                next,
+                placed_word(buf, pos + 10, now.exprs),
+                placed_word(buf, pos + 14, now.tokens),
+            )
+            pos += 18
         } else {
-            option.unwrap(list.pop(mut t.spans))
-        }
-        let stop = order.min(t.len + EXPR_CHUNK - offset, first + count)
-        while t.len < stop {
-            if pos + 9 > list.len(buf) {
+            let mut ok = true
+            let e = decode_expr(buf, mut pos, now, mut ok)
+            if !ok {
                 return false
             }
-            list.put_word_le(mut spans, int.narrow::[u64, u32](list.len(data)))
-            let span: u64 = list.word_le(buf, pos)
-            list.put_word_le(mut spans, span + int.widen::[u32, u64](base_byte))
-            pos += 8
-            let tag = buf[pos]
-            if tag <= 2 && pos + 5 <= list.len(buf) {
-                list.push(mut data, tag)
-                list.put_word_le(mut data, placed_word(buf, pos + 1, now.tokens))
-                pos += 5
-            } else if tag == 4 && pos + 14 <= list.len(buf) {
-                let head: u16 = list.word_le(buf, pos)
-                list.put_word_le(mut data, head)
-                list.put_word_le(mut data, placed_word(buf, pos + 2, now.exprs))
-                list.put_word_le(mut data, placed_word(buf, pos + 6, now.exprs))
-                list.put_word_le(mut data, placed_word(buf, pos + 10, now.tokens))
-                pos += 14
-            } else if tag == 5 && pos + 17 <= list.len(buf) {
-                list.push(mut data, tag)
-                list.put_word_le(mut data, placed_word(buf, pos + 1, now.exprs))
-                let args: u32 = list.word_le(buf, pos + 5)
-                list.put_word_le(mut data, args + now.args)
-                list.put_word_le(mut data, list.word_le::[u32](buf, pos + 9))
-                list.put_word_le(mut data, placed_word(buf, pos + 13, now.tokens))
-                pos += 17
-            } else if tag == 6 && pos + 9 <= list.len(buf) {
-                list.push(mut data, tag)
-                list.put_word_le(mut data, placed_word(buf, pos + 1, now.exprs))
-                list.put_word_le(mut data, placed_word(buf, pos + 5, now.tokens))
-                pos += 9
-            } else if (tag == 8 || tag == 9) && pos + 18 <= list.len(buf) && buf[pos + 9] == 1 {
-                list.push(mut data, tag)
-                if tag == 8 {
-                    list.put_word_le(mut data, placed_word(buf, pos + 1, now.exprs))
-                    list.put_word_le(mut data, placed_word(buf, pos + 5, now.exprs))
-                } else {
-                    let stmts: u32 = list.word_le(buf, pos + 1)
-                    list.put_word_le(mut data, stmts + now.stmts)
-                    list.put_word_le(mut data, list.word_le::[u32](buf, pos + 5))
-                }
-                list.push(mut data, 1u8)
-                list.put_word_le(mut data, placed_word(buf, pos + 10, now.exprs))
-                list.put_word_le(mut data, placed_word(buf, pos + 14, now.tokens))
-                pos += 18
-            } else {
-                let mut ok = true
-                let e = decode_expr(buf, mut pos, now, mut ok)
-                if !ok {
-                    return false
-                }
-                if let Unset(..) = e {
-                    unset = true
-                }
-                encode_expr(mut data, e)
+            if let Unset(..) = e {
+                unset = true
             }
-            t.len += 1
+            let _ = add_expr(mut t, e, span)
         }
-        list.push(mut t.chunks, take data)
-        list.push(mut t.spans, take spans)
     }
     !unset || unset_apart(t, first)
 }
