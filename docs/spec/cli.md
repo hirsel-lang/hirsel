@@ -1,5 +1,20 @@
 # Command-line interface
 
+## Resident workspace checkers
+
+Local `check`, `test`, and compatible `build` requests may reuse a
+`--resident-workspace` checker. Hirsel keeps a per-user registry below the cache
+directory and evicts the longest-idle workspace checker before exceeding the
+default cap of four. Publisher daemons use a separate key and are never evicted.
+
+`HIRSEL_RESIDENT_MAX` sets the cap, and `HIRSEL_MAX_RESIDENTS` is accepted as an
+equivalent name. Values are clamped to 16. A value of `0` disables new resident
+checkers. `HIRSEL_RESIDENT_MIN_AVAIL_MB` sets the minimum Linux `MemAvailable`
+floor before a new checker may spawn. The default is 4096 MiB, and the 15%
+`MemAvailable` to `MemTotal` floor also applies. Existing checkers remain
+reusable when the floor blocks a new process. Hosts without `/proc/meminfo`
+continue without this guard.
+
 Run `hirsel help` for the command catalog. Use `hirsel help <command>` for
 the options accepted by a command.
 
