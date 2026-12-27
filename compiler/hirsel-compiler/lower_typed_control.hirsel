@@ -909,6 +909,43 @@ fn native_projected_match(
     Some((b, parent))
 }
 
+// Whether `x` is a field or an item of a constant held in static storage.
+fn native_constant_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Field(base: b, ..) | Index(base: b, ..) => {
+            let i: u64 = int.widen(b.index)
+            c.kind[i] == check.CONSTANT && ir.map_contains(c.const_static, c.target[i])
+                || native_constant_part(m, c, b)
+        },
+        Ascribe(value: v, ..) => native_constant_part(m, c, v),
+        _ => false,
+    }
+}
+
+// Whether an arm moves an owner that its pattern names.
+fn native_arms_take(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    arms: source.syntax.Range,
+) -> bool {
+    for k in check.low(arms) .. check.high(arms) {
+        let mut locals: List[u32] = ir.empty_list()
+        patterns.bound(m, c, m.arms[k].pattern, mut locals)
+        for id in locals {
+            if ir.map_contains(ids.moved_locals, id)
+                && types.owns(m, c.tys, c.field_ty, c.local_ty[int.widen(id)], 0) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // Matching an owning field of a temporary consumes only that field. Keep
 // its siblings on the cleanup stack through every arm and failure edge.
 fn native_subject(
@@ -918,9 +955,21 @@ fn native_subject(
     mut w: Writer,
     x: source.syntax.ExprId,
     borrow: bool,
+    taken: bool,
 ) -> Result[NativeValue, Issue] {
     let Some((base, parent)) = native_projected_match(m, c, x) else {
-        return native_value(m, c, ids, mut w, x, borrow)
+        let v = native_value(m, c, ids, mut w, x, borrow)?
+        if !taken || w.terminated || v.guard != check.NONE || !native_constant_part(m, c, x) {
+            return Ok(v)
+        }
+        // The storage of a constant is static, so a name that takes a part of it owns a
+        // copy of the words.
+        let t = c.types[int.widen(x.index)]
+        let Some(layout) = declared(c, ids, t) else {
+            return Error(Layout(t))
+        }
+        let own = snapshot(mut w, layout, v.id)
+        return native_held(mut w, own, native_home(mut w, own, layout.row), layout.row)
     }
     let v = native_eval(m, c, ids, mut w, base)?
     if w.terminated {
@@ -1255,7 +1304,15 @@ fn native_match(
         payload = Some((at, layout.row))
         tag
     } else {
-        native_subject(m, c, ids, mut w, subject, native_arms_borrow(m, c, arms))?
+        native_subject(
+            m,
+            c,
+            ids,
+            mut w,
+            subject,
+            native_arms_borrow(m, c, arms),
+            native_arms_take(m, c, ids, arms),
+        )?
     }
     if w.terminated {
         return Ok(native_read(check.NONE))
@@ -1401,6 +1458,11 @@ fn native_match(
         }
         if let Some(g) = arm.guard {
             let cond = native_eval(m, c, ids, mut w, g)?
+            if w.terminated {
+                ir.truncate(mut w.owned_text, mark)
+                start(mut w, next, 0)
+                continue
+            }
             native_finish(mut w, mark)
             let yes = block(mut w)
             split(
