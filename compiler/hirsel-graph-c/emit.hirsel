@@ -2,6 +2,9 @@ const HEADER: String =
     #|#include <stdint.h>
     #|#include <string.h>
     #|#include <math.h>
+    #|#if defined(__AES__) || defined(__PCLMUL__)
+    #|#include <wmmintrin.h>
+    #|#endif
     #|#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || defined(__FAST_MATH__)
     #|#error "graph v1 requires little endian and strict floating point"
     #|#endif
@@ -178,19 +181,40 @@ fn function(mut out: String, b: c.ir.Body, id: u32) -> Result[(), String] {
             string.push(mut out, "    \(word) v\(i) HG_LOCAL;\n")
         }
     }
-    let mut slots: std.set.Set[u32] = std.set.new()
+    let mut slot_count = list.len(b.slot_words)
     for i in 0u64 .. list.len(b.addresses) {
         string.push(mut out, "    hg_word a\(i) HG_LOCAL;\n")
         if let SlotBase(s) = b.addresses[i].base {
-            if !std.set.insert(mut slots, s.id) {
-                continue
+            let need: u64 = int.widen(s.id) + 1
+            if need > slot_count {
+                slot_count = need
             }
-            let n = if int.widen(s.id) < list.len(b.slot_words) {
-                b.slot_words[int.widen(s.id)]
+        }
+    }
+    if slot_count > 0 {
+        let mut ends: List[u64] = list.with_capacity(slot_count)
+        let mut total_words = 0u64
+        for s in 0u64 .. slot_count {
+            let w: u64 = if s < list.len(b.slot_words) && b.slot_words[s] > 1 {
+                int.widen(b.slot_words[s])
             } else {
-                1u32
+                1u64
             }
-            string.push(mut out, "    hg_word slot\(s.id)[\(n)] HG_LOCAL;\n")
+            total_words += w
+            list.push(mut ends, total_words)
+        }
+        string.push(mut out, "    hg_word hg_slots[\(total_words)] HG_LOCAL;\n")
+        let mut slots: std.set.Set[u32] = std.set.new()
+        for i in 0u64 .. list.len(b.addresses) {
+            if let SlotBase(s) = b.addresses[i].base {
+                if !std.set.insert(mut slots, s.id) {
+                    continue
+                }
+                let off = total_words - ends[int.widen(s.id)]
+                string.push(
+                    mut out, "    hg_word *const slot\(s.id) HG_LOCAL = &hg_slots[\(off)];\n",
+                )
+            }
         }
     }
     string.push(mut out, "    goto b0;\n")
@@ -215,6 +239,126 @@ fn header() -> String {
 pub fn emit(b: c.ir.Body, id: u32) -> Result[String, String] {
     let mut out = header()
     function(mut out, b, id)?
+    Ok(take out)
+}
+
+pub fn emit_many(items: List[(u32, c.ir.Body)]) -> Result[String, String] {
+    let mut out = header()
+    for (id, b) in items {
+        function(mut out, b, id) ?=> |why| "f\(id): \(why)"
+    }
+    Ok(take out)
+}
+
+fn zero_clock() -> u64 {
+    0
+}
+
+fn return_arity(b: c.ir.Body) -> u32 {
+    for i in 0u64 .. list.len(b.blocks) {
+        if let Return(r) = b.blocks[i].term {
+            return r.len
+        }
+    }
+    0
+}
+
+fn push_hex_slice(mut out: String, data: Bytes, start: u64, end: u64) {
+    let digits = "0123456789abcdef"
+    for i in start .. end {
+        let b = data[i]
+        let hi: u64 = int.widen(b >> 4)
+        let lo: u64 = int.widen(b & 15)
+        string.push(mut out, string.slice(digits, hi, hi + 1))
+        string.push(mut out, string.slice(digits, lo, lo + 1))
+    }
+}
+
+pub fn translate_source(take source: String) -> Result[String, String] {
+    let mut m = match c.check.read(string.into_bytes(take source), 4194304) {
+        Ok(take ok) => take ok,
+        Error(_) => return Error("source parse failed"),
+    }
+    let checked = match c.check.check(mut m) {
+        Ok(take ok) => take ok,
+        Error(why) => return Error("source check failed: \(why.message)"),
+    }
+    let bodies = c.native.bodies(m, checked, c.member.X86_64Linux)?
+    let mut out = header()
+    let mut meta = string.new()
+    let nf = list.len(m.functions)
+    let mut work = c.lower.no_passes()
+    for i in 0u64 .. list.len(bodies) {
+        let name = if i < nf {
+            c.check.token_text(m, m.functions[i].name)
+        } else {
+            ""
+        }
+        if name == "main" {
+            continue
+        }
+        let body = match c.lower.compiled_body(clone(bodies[i]), mut work, zero_clock) {
+            Ok(Some(take w)) => take w,
+            Ok(None) => clone(bodies[i]),
+            Error(
+                take fault,
+            ) => return Error("f\(i) (\(name)): \(c.lower.rewrite_diagnostic(take fault))"),
+        }
+        if std.string.starts_with(name, "cell_") {
+            let params = body.blocks[0].params.len
+            let rets = return_arity(body)
+            string.push(mut meta, "/* MATRIX_CELL \(name) \(i) \(params) \(rets) */\n")
+        }
+        function(mut out, body, int.narrow(i)) ?=> |why| "f\(i) (\(name)): \(why)"
+    }
+    string.push(mut out, meta)
+    Ok(take out)
+}
+
+pub fn emit_target_code(take source: String, x86_v3: bool) -> Result[String, String] {
+    let mut m = match c.check.read(string.into_bytes(take source), 4194304) {
+        Ok(take ok) => take ok,
+        Error(_) => return Error("source parse failed"),
+    }
+    let checked = match c.check.check(mut m) {
+        Ok(take ok) => take ok,
+        Error(why) => return Error("source check failed: \(why.message)"),
+    }
+    let mut grants: List[c.native.Grant] = []
+    if let Some(take g) = c.native.grant("Stdout") {
+        list.push(mut grants, take g)
+    }
+    let mut s = c.native.session()
+    s.omit_frames = true
+    s.x86_v3 = x86_v3
+    let nf = list.len(m.functions)
+    for i in 0u64 .. nf {
+        if std.string.starts_with(c.check.token_text(m, m.functions[i].name), "cell_") {
+            list.push(mut s.roots, int.narrow(i))
+        }
+    }
+    let _ = c.native.standalone_target(mut s, m, checked, grants, c.member.X86_64Linux)?
+    let Some(link) = c.native.checked_link(s) else {
+        return Error("missing checked link")
+    }
+    let mut out = string.new()
+    for item in link.members {
+        if let Function(id) = item.header.origin {
+            let idx: u64 = int.widen(id)
+            if idx < nf {
+                let name = c.check.token_text(m, m.functions[idx].name)
+                if std.string.starts_with(name, "cell_") {
+                    string.push(mut out, "CODE \(name) \(id) ")
+                    for sec in item.sections {
+                        if sec.role == c.member.Code {
+                            push_hex_slice(mut out, item.bytes, sec.start, sec.start + sec.len)
+                        }
+                    }
+                    string.push(mut out, "\n")
+                }
+            }
+        }
+    }
     Ok(take out)
 }
 

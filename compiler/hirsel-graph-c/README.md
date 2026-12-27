@@ -120,3 +120,32 @@ digest. The generated function receives raw graph addresses. The C reference
 passes list descriptors by value and declares some pointers `restrict`.
 Those differences in what Clang can prove about aliasing are part of this
 comparison. Treat the split as an estimate.
+
+## Differential Primitive Matrix
+
+`matrix/runner/` is a self-contained Hirsel runner that compiles a 61-cell
+matrix of scalar, aggregate and SIMD primitives (`matrix/main.hirsel`) in one
+Hirsel release build and one `hirsel-graph-c` → `clang -O3` build, verifies
+exact output parity on every cell, disassembles both binaries with `objdump`,
+and flags instruction-count gaps, un-inlined calls, remaining bounds checks,
+and missing hardware instructions (`rol`/`ror`, BMI2 shifts, `f32` 4-byte
+packing, `cmov`/SIMD `minps`/`maxps`, baseline SSE2 shuffles without
+`pshufb`/`cpuid`, redundant `psrad` or NaN canonicalization, inline
+`aesenc`/`pclmulqdq`).
+
+```sh
+hirsel build compiler/hirsel-graph-c/matrix/runner \
+  --workspace-root compiler/hirsel-graph-c/matrix/runner \
+  --release --grant Exec=host -o /tmp/hirsel-matrix-runner
+/tmp/hirsel-matrix-runner
+/tmp/hirsel-matrix-runner --target-cpu x86-64-v3
+/tmp/hirsel-matrix-runner --compiler head
+/tmp/hirsel-matrix-runner --json
+/tmp/hirsel-matrix-runner --strict
+```
+
+By default (`--compiler auto`), `--target-cpu baseline` disassembles the
+release binary built by `$HIRSEL build --release` and `--target-cpu x86-64-v3`
+disassembles the `x86_v3` machine code emitted by the workspace's
+`hirsel-compiler` via `hirsel-graph-c`. Use `--compiler head` to inspect
+workspace `hirsel-compiler` baseline codegen before a kit roll.
