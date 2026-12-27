@@ -176,6 +176,7 @@ export declare class Queues {
     private readonly held;
     private readonly heldList;
     private readonly scan;
+    private turn;
     private active;
     private defaultQueue?;
     private readonly byKey;
@@ -200,6 +201,8 @@ export declare class Queues {
     private removeHeld;
     updateScan(queue: Queue): void;
     get allBusy(): boolean;
+    get turnQueue(): Queue | undefined;
+    giveTurn(queue: Queue): void;
     collectDispatch(queues: Queue[], needsClaim: Queue[]): Item[] | undefined;
     owned(): readonly Queue[];
     get width(): number;

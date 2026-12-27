@@ -297,6 +297,44 @@ test('opening more than 64 queues alongside a refill keeps every ready head disp
   assert.deepEqual((await storage.read()).queue, {});
 });
 
+for (const recovery of ['Recovered', 'Unrecovered'])
+test(`scarce credit gives each waiting ${recovery} queue its turn and reports the next head`, async t => {
+  const width = 40, depth = 6, credit = 5, total = width * depth;
+  const call = {...want, recovery: {tag: 'Some', value: {tag: recovery}}};
+  const {client, calls, windows, emit} = await openOrdered(t, [call], credit);
+  const settle = async ready => {
+    for (let i = 0; i < 1000 && !ready(); i++) await new Promise(setImmediate);
+    assert.ok(ready());
+    await new Promise(setImmediate);
+  };
+  const pending = [];
+  for (let seq = 0; seq < depth; seq++) for (let q = 0; q < width; q++) {
+    const args = new Uint8Array((q + seq) % 7 === 3 ? 400 : 8);
+    args.set([q, seq]);
+    pending.push(client.call(call, args, raw => raw[1], {queue: String(q)}));
+  }
+  await Promise.all(pending.map(call => call.stored));
+  await settle(() => calls.length === credit && windows.at(-1)?.head_bytes);
+  const overhead = 52 + calls[0].key.length;
+  for (let n = 0; n < total; n++) {
+    const {handle, epoch, position, send_id, arg, tag} = calls[n], {head_bytes} = windows.at(-1), sent = calls.length;
+    emit({tag: 'Batch', values: [BigInt(n + 1), {tag: 'Holder'}, 0n, [], [], [], [{handle, epoch, position, send_id,
+      result: {tag: tag === 'OnceStart' ? 'OnceDecided' : 'Decided', value: {tag: 'Returned', value: arg}}}],
+      {tag: 'Some', value: {calls: BigInt(credit + n + 1), byte_count: 65536n * BigInt(n + 2), share_calls: credit, share_bytes: 65536n}}, none]});
+    assert.deepEqual(await pending[arg[1] * width + arg[0]], {tag: 'Returned', value: arg[1]});
+    if (n >= total - 2 * width) { await settle(() => calls.length === Math.min(total, credit + n + 1)); continue; }
+    await settle(() => calls.length === sent + 1);
+    assert.equal(head_bytes, overhead + calls[sent].arg.length);
+  }
+  const next = Array(width).fill(0), last = Array(width).fill(0);
+  calls.forEach(({arg: [q, seq]}, at) => {
+    assert.equal(seq, next[q]++);
+    assert.ok(at - last[q] < 2 * width, `queue ${q} waited ${at - last[q]} sends`);
+    last[q] = at;
+  });
+  assert.deepEqual(next, Array(width).fill(depth));
+});
+
 test('revoking a busy once queue retains the unknown outcome and sends only the successor', async t => {
   const once = {...want, identity: bytes(2), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
   const {client, storage, calls, emit} = await openOrdered(t, [once], 2);

@@ -19,6 +19,7 @@ export declare class OrderedDispatch {
     private opening;
     private stagedItems;
     private stagedCount;
+    private creditStop;
     private mismatch?;
     private adjacentStamp;
     private issueStamp;
@@ -58,6 +59,7 @@ export declare class OrderedDispatch {
     private validReceiptRow;
     private canReceipt;
     private eligible;
+    private demandClaim;
     demandInto(want: WindowWant, window?: SendWindow): WindowWant;
     demand(want: WindowWant, window?: SendWindow): WindowWant;
     fillCursors(limit: number, defer: boolean): number;

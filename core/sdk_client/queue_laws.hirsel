@@ -439,3 +439,176 @@ fn disconnect_preserves_unpublished_queue_reply() -> Result[(), ()] {
     assert(pending(s)[0].phase == Retained(Runner(Refused(Deadline), 11)))
     Ok(())
 }
+
+type Exchange {
+    handles: u64,
+    sent: List[(u8, u8)],
+}
+
+// Answers every clock read and queue claim that follows from the input, and records each call sent.
+fn exchange(mut s: ClientState, mut x: Exchange, take input: wire.StepInput) {
+    let mut inputs: List[wire.StepInput] = [take input]
+    let mut at = 0u64
+    while at < list.len(inputs) {
+        let out = apply(mut s, inputs[at])
+        assert(out.refusal == None)
+        at += 1
+        if let Some(Page(page)) = view out.pull {
+            list.push(mut inputs, Host(Release(page.id)))
+        }
+        for effect in out.effects {
+            if effect.request == Clock {
+                list.push(mut inputs, Completed(effect.operation, Time(123)))
+            } else if let Send(QueueResume(claim)) = view effect.request {
+                x.handles += 1
+                list.push(
+                    mut inputs,
+                    Received(
+                        2,
+                        QueueReady(claim.stream, claim.epoch, Owned(x.handles, None, None)),
+                    ),
+                )
+            } else if let Send(Call(items, _)) = view effect.request {
+                for start in items {
+                    let arg = match view start {
+                        NumberedStart(_, item) | OnceStart(_, item) => item.arg,
+                        StreamStart(..)
+                            | LocalStart(..) => fail("a queue sent a call that is not stored"),
+                    }
+                    list.push(mut x.sent, (arg[0], arg[1]))
+                }
+            }
+        }
+    }
+}
+
+fn send_queued(mut s: ClientState, mut x: Exchange, q: u64, seq: u64, kinds: (u8, u8)) {
+    let (even, odd) = kinds
+    let slot = if (q + seq) % 2 == 0 {
+        even
+    } else {
+        odd
+    }
+    let id: Bytes = [int.narrow(q), int.narrow(seq)]
+    let mut arg = clone(id)
+    if q % 7 == 3 {
+        list.extend(mut arg, list.filled(398, 0))
+    }
+    exchange(mut s, mut x, Host(Call(take id, route(slot), take arg, Some(1000), [int.narrow(q)])))
+}
+
+@test
+fn scarce_credit_gives_every_waiting_queue_its_turn() -> Result[(), ()] {
+    let depth = 4u64
+    let scarce: List[(u32, u64)] = [(1, 100000), (5, 100000), (39, 100000), (200, 900)]
+    for (calls, byte_count) in scarce {
+        for kinds in [(3u8, 3u8), (5u8, 5u8), (3u8, 5u8)] {
+            let mut settings = config()
+            settings.reserve.work = 400
+            let mut s = routes_with(take settings)
+            let mut x = Exchange(handles: 0, sent: list.new())
+            let grant = wire.CallCredit(
+                calls: s.spent.work + int.widen(calls),
+                byte_count: s.spent.bytes + byte_count,
+                share_calls: calls,
+                share_bytes: byte_count,
+            )
+            s.credit = grant
+            for seq in 0 .. depth {
+                for q in 0 .. 40u64 {
+                    send_queued(mut s, mut x, q, seq, kinds)
+                }
+            }
+            let mut joined = 0u64
+            let mut version = 11u64
+            while !list.is_empty(s.starts) {
+                let first = clone(s.starts[0])
+                let result: wire.QueueResult = if first.once {
+                    OnceDecided(Returned(b"ok"))
+                } else {
+                    Decided(Returned(b"ok"))
+                }
+                let row = wire.QueueReply(
+                    send_id: first.id,
+                    handle: first.handle,
+                    epoch: first.epoch,
+                    position: first.position,
+                    result: take result,
+                )
+                let head = option.unwrap(s.window).head_bytes
+                let waiting = list.len(s.starts) - 1
+                exchange(
+                    mut s,
+                    mut x,
+                    Received(
+                        2,
+                        Batch(
+                            version,
+                            Holder,
+                            0,
+                            list.new(),
+                            list.new(),
+                            list.new(),
+                            [take row],
+                            None,
+                            None,
+                        ),
+                    ),
+                )
+                exchange(mut s, mut x, Host(Pull(config().hard)))
+                version += 1
+                let mut grant = s.credit
+                grant.calls += 1
+                grant.byte_count += first.cost
+                exchange(mut s, mut x, Received(2, Credit(2, grant)))
+                if head > 0 && list.len(s.starts) > waiting {
+                    assert(s.starts[waiting].cost == int.widen(head))
+                }
+                if version == 61 {
+                    joined = list.len(x.sent)
+                    for q in 40 .. 45u64 {
+                        for seq in 0 .. depth {
+                            send_queued(mut s, mut x, q, seq, kinds)
+                        }
+                    }
+                }
+            }
+            let mut next: List[u64] = list.filled(45, 0)
+            let mut last: List[u64] = list.filled(45, 0)
+            for q in 40 .. 45u64 {
+                last[q] = joined
+            }
+            for at in 0 .. list.len(x.sent) {
+                let (id, seq) = x.sent[at]
+                let q: u64 = int.widen(id)
+                assert(int.widen(seq) == next[q])
+                assert(at - last[q] < 90)
+                next[q] += 1
+                last[q] = at
+            }
+            assert(next == list.filled(45, depth))
+        }
+    }
+    Ok(())
+}
+
+// Runner closes the connection on a Window whose head exceeds its bytes.
+@test
+fn a_head_larger_than_a_full_window_stays_within_the_reported_bytes() -> Result[(), ()] {
+    let mut settings = config()
+    settings.reserve.work = 400
+    let mut s = routes_with(take settings)
+    let mut x = Exchange(handles: 0, sent: list.new())
+    for q in 0 .. 4u64 {
+        for seq in 0 .. 64u64 {
+            send_queued(mut s, mut x, q * 7, seq, (3, 3))
+        }
+    }
+    assert(list.len(s.starts) == 256)
+    let arg: Bytes = list.filled(60000, 0)
+    exchange(mut s, mut x, Host(Call([99], route(3), take arg, Some(1000), b"large")))
+    let want = option.unwrap(s.window)
+    // Call header 52 bytes and an 18-byte entry key.
+    assert(want == wire.WindowWant(calls: 256, byte_count: 60070, head_bytes: 60070))
+    Ok(())
+}

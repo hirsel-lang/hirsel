@@ -93,6 +93,7 @@ export class OrderedDispatch {
      */
     stagedItems = [];
     stagedCount = 0;
+    creditStop = false;
     /**
      * @type {(Issued) | undefined}
      */
@@ -510,6 +511,29 @@ export class OrderedDispatch {
         }
     }
     /**
+     * @param {Claim} claim
+     * @param {WindowWant} want
+     * @param {SendWindow} window
+     * @returns {void}
+     */
+    demandClaim(claim, want, window) {
+        if (claim.onceInFlight || claim.queue.items.first === undefined || idle(claim) ||
+            (claim.dispatched !== undefined && claim.queue.items.next(claim.dispatched) === undefined))
+            return;
+        const candidates = this.scratchDemand;
+        empty(candidates);
+        this.eligible(claim, candidates, callsMax - want.calls);
+        for (let i = 0; i < candidates.length; i++) {
+            const item = candidates[i], size = this.cost(item, window);
+            if (item.record.args.length > window.argumentMax || size > window.itemMax)
+                break;
+            want.calls++;
+            want.byte_count += BigInt(size);
+            want.head_bytes ||= size;
+        }
+        empty(candidates);
+    }
+    /**
      * @param {WindowWant} want
      * @param {SendWindow} [window]
      * @returns {WindowWant}
@@ -517,61 +541,43 @@ export class OrderedDispatch {
     demandInto(want, window) {
         if (!window)
             return want;
-        let { calls, byte_count, head_bytes } = want;
-        const sendCount = this.inFlight;
-        if (calls + sendCount <= callsMax) {
-            calls += sendCount;
-            byte_count += this.sends.bytes;
+        const sendCount = this.inFlight, list = this.claimList;
+        if (want.calls + sendCount <= callsMax) {
+            want.calls += sendCount;
+            want.byte_count += this.sends.bytes;
         }
         else
             for (const { bytes } of this.sends.values()) {
-                if (calls === callsMax)
+                if (want.calls === callsMax)
                     break;
-                calls++;
-                byte_count += bytes;
+                want.calls++;
+                want.byte_count += bytes;
             }
+        // The queue whose turn is next supplies the head.
+        const busy = list.length === 0 || this.host.queues.allBusy, turn = busy ? undefined : this.host.queues.turnQueue?.claim;
+        if (turn && want.calls < callsMax)
+            this.demandClaim(turn, want, window);
         if (this.opening.size) {
-            const availCalls = window.availableCalls, availBytes = window.availableBytes;
             for (const queue of this.opening) {
                 const claim = queue.claim;
                 if (claim && claim.phase !== 'claiming')
                     continue;
                 const item = queue.items.first;
-                if (!item?.durable || item.record.retained || item.record.delivery || calls >= callsMax)
+                if (!item?.durable || item.record.retained || item.record.delivery || want.calls >= callsMax)
                     continue;
                 const size = this.cost(item, window);
                 if (item.record.args.length > window.argumentMax || size > window.itemMax)
                     continue;
-                calls++;
-                byte_count += BigInt(size);
-                if (availCalls < BigInt(calls) || availBytes < byte_count)
-                    head_bytes ||= size;
+                want.calls++;
+                want.byte_count += BigInt(size);
+                if (window.availableCalls < BigInt(want.calls) || window.availableBytes < want.byte_count)
+                    want.head_bytes ||= size;
             }
         }
-        const list = this.claimList;
-        if (list.length !== 0 && calls < callsMax && !this.host.queues.allBusy) {
-            const candidates = this.scratchDemand;
-            empty(candidates);
-            for (let ci = 0; ci < list.length && calls < callsMax; ci++) {
-                const claim = list[ci];
-                if (claim.onceInFlight || claim.queue.items.first === undefined || idle(claim) ||
-                    (claim.dispatched !== undefined && claim.queue.items.next(claim.dispatched) === undefined))
-                    continue;
-                this.eligible(claim, candidates, callsMax - calls);
-                for (let i = 0; i < candidates.length; i++) {
-                    const item = candidates[i], size = this.cost(item, window);
-                    if (item.record.args.length > window.argumentMax || size > window.itemMax)
-                        break;
-                    calls++;
-                    byte_count += BigInt(size);
-                    head_bytes ||= size;
-                }
-                empty(candidates);
-            }
-        }
-        want.calls = calls;
-        want.byte_count = byte_count;
-        want.head_bytes = head_bytes;
+        if (!busy)
+            for (let i = 0; i < list.length && want.calls < callsMax; i++)
+                if (list[i] !== turn)
+                    this.demandClaim(list[i], want, window);
         return want;
     }
     /**
@@ -705,6 +711,7 @@ export class OrderedDispatch {
         }
         const queues = this.scratchQueues, needsClaim = this.scratchNeedsClaim;
         empty(queues);
+        this.creditStop = false;
         const owed = this.host.queues.collectDispatch(queues, needsClaim);
         // Recover outstanding receipts before changing ownership. Retire every
         // stale owner, even beyond the current opening window.
@@ -820,21 +827,24 @@ export class OrderedDispatch {
      * @param {readonly Item[]} [rest]
      * @returns {void | Promise<void>}
      */
-    pumpQueues(queues, window, startQueue, restClaim, rest) {
+    pumpQueues(queues, window, startQueue, restClaim, rest, restServed = false) {
         const claims = this.scratchBatchClaims, items = this.scratchBatchItems, prices = this.scratchBatchPrices;
         const hasOpening = this.opening.size !== 0;
         // The session waits for this pump before dispatching again. Keep the batch
         // through the issue write, then release it before any continuation refills it.
         let deferred = false, count = 0, size = 0, availCalls = window.availableCallsNum, availBytes = window.availableBytesNum;
         try {
-            for (let qi = startQueue; qi < queues.length; qi++) {
+            // Credit ends the scan only at a queue that has not sent, which takes the next turn.
+            dispatch: for (let qi = startQueue; qi < queues.length; qi++) {
                 const queue = queues[qi];
                 /**
                  * @type {Claim | undefined}
                  */
                 let claim;
+                let served = false;
                 if (rest && qi === startQueue) {
                     claim = restClaim;
+                    served = restServed;
                     for (let i = 0; i < rest.length; i++)
                         items.push(rest[i]);
                 }
@@ -869,25 +879,36 @@ export class OrderedDispatch {
                         if (issued === false)
                             return;
                         if (issued !== true && issued instanceof Promise) {
-                            const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, tail = items.slice(ci);
+                            const savedQueues = queues === this.scratchQueues ? queues.slice() : queues, tail = items.slice(ci), sent = served;
                             deferred = true;
                             return issued.then(ok => {
                                 this.clearDispatch();
                                 if (ok)
-                                    return this.pumpQueues(savedQueues, window, qi, claim, tail);
+                                    return this.pumpQueues(savedQueues, window, qi, claim, tail, sent);
                             }, this.rejectDispatch);
                         }
                         availCalls = window.availableCallsNum;
                         availBytes = window.availableBytesNum;
                     }
-                    if (count + 1 > availCalls || size + price > availBytes)
+                    if (count + 1 > availCalls || size + price > availBytes) {
+                        if (!served || !this.creditStop) {
+                            this.creditStop = true;
+                            this.host.queues.giveTurn(queue);
+                        }
+                        if (!served) {
+                            while (items.length > count)
+                                items.pop();
+                            break dispatch;
+                        }
                         break;
+                    }
                     if (ci !== count)
                         items[count] = item;
                     claims[count] = claim;
                     prices[count] = price;
                     count++;
                     size += price;
+                    served = true;
                 }
                 while (items.length > count)
                     items.pop();

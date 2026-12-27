@@ -440,6 +440,8 @@ export class Queues {
      * @type {number[]}
      */
     scan = [];
+    // The index in heldList that the next dispatch serves first.
+    turn = 0;
     active = 0;
     /**
      * @type {(Queue) | undefined}
@@ -546,6 +548,8 @@ export class Queues {
             (this.heldList.pop()));
             queue.heldIndex = undefined;
             const end = this.heldList.length;
+            if (this.turn === end)
+                this.turn = idx < end ? idx : 0;
             if ((end & 31) === 0)
                 this.scan.pop();
             else
@@ -581,6 +585,16 @@ export class Queues {
         return true;
     }
     /**
+     * @returns {Queue | undefined}
+     */
+    get turnQueue() { return this.heldList[this.turn]; }
+    /**
+     * @param {Queue} queue
+     * @returns {void}
+     */
+    giveTurn(queue) { if (queue.heldIndex !== undefined)
+        this.turn = queue.heldIndex; }
+    /**
      * @param {Queue[]} queues
      * @param {Queue[]} needsClaim
      * @returns {Item[] | undefined}
@@ -590,9 +604,11 @@ export class Queues {
          * @type {Item[] | undefined}
          */
         let owed;
-        const words = this.scan, owned = this.heldList;
-        for (let w = 0; w < words.length; w++) {
-            for (let bits = words[w]; bits; bits &= bits - 1) {
+        const words = this.scan, owned = this.heldList, start = this.turn >>> 5, high = -1 << this.turn;
+        // The turn's word is read twice: from the turn up first, and below it last.
+        for (let n = 0; n <= words.length && words.length; n++) {
+            const w = (start + n) % words.length;
+            for (let bits = words[w] & (n === 0 ? high : n === words.length ? ~high : -1); bits; bits &= bits - 1) {
                 const queue = owned[w * 32 + 31 - Math.clz32(bits & -bits)], claim = queue.claim;
                 const first = queue.items.first;
                 if (first?.durable && !(claim && claim.phase !== 'retired' && idle(claim))) {
@@ -1606,7 +1622,7 @@ export class Queues {
         for (const queue of held)
             queue.heldIndex = undefined;
         this.held.clear();
-        this.heldList.length = this.scan.length = 0;
+        this.heldList.length = this.scan.length = this.turn = 0;
         this.active = 0;
         this.defaultQueue = undefined;
         this.own.clear();
