@@ -96,7 +96,9 @@ const FN_TASK_CLOSE_ACCOUNT: u64 = 177
 
 const FN_TASK_STEP_RELEASE: u64 = 178
 
-const FN_TASK_END: u64 = 179
+const FN_TASK_SELECT: u64 = 179
+
+const FN_TASK_END: u64 = 180
 
 fn win_task_runtime(name: String) -> Option[u64] {
     if name == "task_spawn" {
@@ -235,6 +237,7 @@ fn win_task_functions(mut functions: List[Win64DirectFunction]) -> Result[(), St
     ir.push(mut functions, win_task_fund()?)
     ir.push(mut functions, win_task_close_account()?)
     ir.push(mut functions, win_task_step_release()?)
+    ir.push(mut functions, win_task_select()?)
     if list.len(functions) != FN_TASK_END {
         return Error("unexpected Win32 runtime size after task functions")
     }
@@ -293,6 +296,10 @@ const T_SEND: i32 = 3
 const T_RECEIVE: i32 = 4
 
 const T_SLEEP: i32 = 5
+
+const T_READ: i32 = 6
+
+const T_WRITE: i32 = 7
 
 const CH_CAP: i64 = 0
 
@@ -358,11 +365,147 @@ fn win_task_enqueue() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "task_enqueue")
 }
 
+// Winsock fd_set is a DWORD count, padding, then a compact SOCKET array.
+// No UDP datagram is live across a switch, so the three sets can borrow
+// the socket table's datagram buffer until select returns.
+const TASK_FD_BYTES: u64 = (WIN32_SOCKET_SLOTS + 1) * 8
+
+fn task_fd_add(mut a: NetCode, base: u8, full: u64) {
+    net_load(mut a, machine.RAX, base, 0)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS), CC_AE, full)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, base, 0, machine.RAX)
+    emit_shl_imm8(mut a.code, machine.RAX, 3)
+    net_op(mut a, OP_ADD, machine.RAX, base)
+    net_store(mut a, machine.RAX, 0, machine.R10)
+}
+
+fn task_fd_ready(mut a: NetCode, base: u8, ready: u64) {
+    let absent = net_label(mut a)
+    emit_load_mem(mut a.code, machine.RAX, base, 0, 4, false)
+    net_mov(mut a, machine.R11, base)
+    let scan = net_here(mut a)
+    net_branch_zero(mut a, machine.RAX, CC_E, absent)
+    emit_add_imm32(mut a.code, machine.R11, 8)
+    net_load(mut a, machine.RCX, machine.R11, 0)
+    net_branch_rr(mut a, machine.RCX, machine.R10, CC_E, ready)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_jump(mut a, scan)
+    net_place(mut a, absent)
+}
+
+// RCX is the earliest deadline or zero, RDX requests a nonblocking poll.
+// Keep FIFO links intact. A woken task's target changes from SOCKET to result.
+fn win_task_select() -> Result[Win64DirectFunction, String] {
+    if TASK_FD_BYTES * 3 > NET_SCRATCH_BYTES {
+        return Error("Win32 socket sets exceed datagram scratch space")
+    }
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        8,
+        5,
+    )?
+    let select = net_label(mut a)
+    let write = net_label(mut a)
+    let next = net_label(mut a)
+    let full = net_label(mut a)
+    let duration = net_label(mut a)
+    let failed = net_label(mut a)
+    let mark = net_label(mut a)
+    let check_write = net_label(mut a)
+    let wake = net_label(mut a)
+    let advance = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.RSI, machine.RDX)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R14, DATA_SOCKET_TABLE)
+    emit_add_imm32(mut a.code, machine.R14, int.truncate::[u64, i32](WIN32_SOCKET_SLOTS * 64))
+    net_mov(mut a, machine.R15, machine.R14)
+    emit_add_imm32(mut a.code, machine.R15, int.truncate::[u64, i32](TASK_FD_BYTES))
+    net_mov(mut a, machine.RBX, machine.R15)
+    emit_add_imm32(mut a.code, machine.RBX, int.truncate::[u64, i32](TASK_FD_BYTES))
+    for base in [machine.R14, machine.R15, machine.RBX] {
+        net_store_imm(mut a, base, 0, 0)
+    }
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R13, DATA_FIBER_HEAD)
+    let gather = net_here(mut a)
+    net_branch_zero(mut a, machine.R13, CC_E, select)
+    net_load(mut a, machine.RAX, machine.R13, T_STATE)
+    net_load(mut a, machine.R10, machine.R13, T_TARGET)
+    net_branch_imm(mut a, machine.RAX, T_WRITE, CC_E, write)
+    net_branch_imm(mut a, machine.RAX, T_READ, CC_NE, next)
+    task_fd_add(mut a, machine.R14, full)
+    net_jump(mut a, next)
+    net_place(mut a, write)
+    task_fd_add(mut a, machine.R15, full)
+    task_fd_add(mut a, machine.RBX, full)
+    net_place(mut a, next)
+    net_load(mut a, machine.R13, machine.R13, T_NEXT)
+    net_jump(mut a, gather)
+    net_place(mut a, full)
+    net_store_imm(mut a, machine.R13, T_TARGET, NET_EXHAUSTED)
+    net_store_imm(mut a, machine.R13, T_STATE, 0)
+    net_jump(mut a, done)
+
+    net_place(mut a, select)
+    net_imm(mut a, machine.RAX, 0)
+    net_branch_zero(mut a, machine.RSI, CC_NE, duration)
+    net_imm(mut a, machine.RAX, 1000000000000)
+    net_branch_zero(mut a, machine.R12, CC_E, duration)
+    net_call(mut a, FN_MONO_NS)
+    net_branch_rr(mut a, machine.RAX, machine.R12, CC_AE, done)
+    net_op(mut a, OP_SUB, machine.R12, machine.RAX)
+    net_mov(mut a, machine.RAX, machine.R12)
+    net_place(mut a, duration)
+    net_timeval(mut a, 8)
+    net_arg(mut a, 4, machine.RAX)
+    net_imm(mut a, machine.RCX, 0)
+    net_mov(mut a, machine.RDX, machine.R14)
+    net_mov(mut a, machine.R8, machine.R15)
+    net_mov(mut a, machine.R9, machine.RBX)
+    net_wsa_int(mut a, DIRECT_IAT_SELECT)
+    net_branch_zero(mut a, machine.RAX, CC_E, done)
+    net_branch(mut a, CC_S, failed)
+    net_imm(mut a, machine.R12, 0)
+    net_jump(mut a, mark)
+    net_place(mut a, failed)
+    net_call(mut a, FN_WIN32_WSA_ERRNO)
+    net_mov(mut a, machine.R12, machine.RAX)
+    net_place(mut a, mark)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R13, DATA_FIBER_HEAD)
+    let inspect = net_here(mut a)
+    net_branch_zero(mut a, machine.R13, CC_E, done)
+    net_load(mut a, machine.RAX, machine.R13, T_STATE)
+    net_branch_imm(mut a, machine.RAX, T_READ, CC_B, advance)
+    net_branch_zero(mut a, machine.R12, CC_NE, wake)
+    net_load(mut a, machine.R10, machine.R13, T_TARGET)
+    net_branch_imm(mut a, machine.RAX, T_WRITE, CC_E, check_write)
+    task_fd_ready(mut a, machine.R14, wake)
+    net_jump(mut a, advance)
+    net_place(mut a, check_write)
+    task_fd_ready(mut a, machine.R15, wake)
+    task_fd_ready(mut a, machine.RBX, wake)
+    net_jump(mut a, advance)
+    net_place(mut a, wake)
+    net_store(mut a, machine.R13, T_TARGET, machine.R12)
+    net_store_imm(mut a, machine.R13, T_STATE, 0)
+    net_place(mut a, advance)
+    net_load(mut a, machine.R13, machine.R13, T_NEXT)
+    net_jump(mut a, inspect)
+    net_place(mut a, done)
+    net_finish(take a, "task_select")
+}
+
 // A blocked entry retains its FIFO position. Recheck readiness after every
 // switch, so close, cancellation and completion never need a second wake list.
 fn win_task_schedule() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15], 0, 4)?
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        0,
+        4,
+    )?
     let scan = net_label(mut a)
+    let socket = net_label(mut a)
     let idle = net_label(mut a)
     let timer = net_label(mut a)
     let joined = net_label(mut a)
@@ -383,6 +526,7 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     emit_direct_load_data(mut a.code, mut a.relocs, machine.R13, DATA_FIBER_HEAD)
     net_imm(mut a, machine.R14, 0)
     net_imm(mut a, machine.R15, 0)
+    net_imm(mut a, machine.RSI, 0)
     let inspect = net_here(mut a)
     net_branch_zero(mut a, machine.R13, CC_E, idle)
     net_load(mut a, machine.RAX, machine.R13, T_STATE)
@@ -394,6 +538,7 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.R10, CC_NE, ready)
     net_place(mut a, shielded)
     net_load(mut a, machine.R10, machine.R13, T_TARGET)
+    net_branch_imm(mut a, machine.RAX, T_READ, CC_AE, socket)
     net_branch_imm(mut a, machine.RAX, T_SLEEP, CC_E, timer)
     net_branch_imm(mut a, machine.RAX, T_JOIN, CC_E, joined)
     net_load(mut a, machine.R11, machine.R10, CH_CLOSED)
@@ -407,6 +552,9 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RAX, machine.R10, T_STATE)
     net_branch_imm(mut a, machine.RAX, T_DONE, CC_E, ready)
     net_jump(mut a, next)
+    net_place(mut a, socket)
+    net_imm(mut a, machine.RSI, 1)
+    net_jump(mut a, timer)
     net_place(mut a, receive)
     net_branch_zero(mut a, machine.R11, CC_NE, ready)
     net_load(mut a, machine.RAX, machine.R10, CH_REFS)
@@ -426,6 +574,13 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.R13, machine.R13, T_NEXT)
     net_jump(mut a, inspect)
     net_place(mut a, idle)
+    let no_sockets = net_label(mut a)
+    net_branch_zero(mut a, machine.RSI, CC_E, no_sockets)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_imm(mut a, machine.RDX, 0)
+    net_call(mut a, FN_TASK_SELECT)
+    net_jump(mut a, scan)
+    net_place(mut a, no_sockets)
     let timed = net_label(mut a)
     net_branch_zero(mut a, machine.R15, CC_NE, timed)
     // No runnable fiber and no possible wakeup.
@@ -436,6 +591,15 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_call(mut a, FN_WAIT_UNTIL)
     net_jump(mut a, scan)
     net_place(mut a, ready)
+    // A repeatedly yielding sibling must not starve earlier socket waiters.
+    let dispatch = net_label(mut a)
+    net_branch_zero(mut a, machine.RSI, CC_E, dispatch)
+    net_load(mut a, machine.RAX, machine.R13, T_STATE)
+    net_branch_imm(mut a, machine.RAX, T_READ, CC_AE, dispatch)
+    net_imm(mut a, machine.RCX, 0)
+    net_imm(mut a, machine.RDX, 1)
+    net_call(mut a, FN_TASK_SELECT)
+    net_place(mut a, dispatch)
     net_load(mut a, machine.R10, machine.R13, T_NEXT)
     net_branch_zero(mut a, machine.R14, CC_E, first)
     net_store(mut a, machine.R14, T_NEXT, machine.R10)
@@ -470,12 +634,7 @@ fn task_park(mut a: NetCode, state: i32, target: u8, deadline: u8) {
     net_call(mut a, FN_TASK_SCHEDULE)
 }
 
-fn win_task_wait_until() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.R12], 0, 4)?
-    let aborted = net_label(mut a)
-    let done = net_label(mut a)
-    net_mov(mut a, machine.R12, machine.RCX)
-    let check = net_here(mut a)
+fn task_if_cancelled(mut a: NetCode, aborted: u64) {
     task_current(mut a, machine.R10)
     let shielded = net_label(mut a)
     net_load(mut a, machine.RAX, machine.R10, T_SHIELD)
@@ -483,6 +642,20 @@ fn win_task_wait_until() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RAX, machine.R10, T_CANCEL)
     net_branch_zero(mut a, machine.RAX, CC_NE, aborted)
     net_place(mut a, shielded)
+}
+
+fn task_if_active(mut a: NetCode, active: u64) {
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R10, DATA_TASK_CTX)
+    net_branch_zero(mut a, machine.R10, CC_NE, active)
+}
+
+fn win_task_wait_until() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.R12], 0, 4)?
+    let aborted = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    let check = net_here(mut a)
+    task_if_cancelled(mut a, aborted)
     net_call(mut a, FN_MONO_NS)
     net_branch_rr(mut a, machine.RAX, machine.R12, CC_AE, done)
     task_park(mut a, T_SLEEP, machine.R12, machine.R12)
@@ -635,6 +808,8 @@ fn win_task_join(poll: bool, drop_result: bool) -> Result[Win64DirectFunction, S
     net_mov(mut a, machine.R13, machine.RDX)
     net_mov(mut a, machine.R14, machine.R8)
     if drop_result {
+        // A consumed element of a List[Task] leaves an empty handle for cleanup.
+        net_branch_zero(mut a, machine.R12, CC_E, done)
         task_shield(mut a, true)
         net_mov(mut a, machine.RCX, machine.R12)
         net_call(mut a, FN_TASK_CANCEL)

@@ -1,6 +1,12 @@
 // Linux x86-64 consumer of the Windows Net, Exec and Tasks laws. Map the just-built PE away
 // from its preferred base and bind its named imports to Microsoft ABI thunks.
+#define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <unistd.h>
 #include <iconv.h>
 #include <uchar.h>
 #include <stdint.h>
@@ -17,7 +23,7 @@
 } while (0)
 
 static unsigned checks, queries, releases, created, closed, sends, waits, cleanups;
-static int last_error;
+static int last_error, loopback, task_guest, exec_guest, smoke, pipe_child;
 static unsigned live_blocks, startup_blocks;
 static uint64_t ticks = 1;
 
@@ -60,6 +66,12 @@ static struct info rows[] = {
 };
 static struct info *owned;
 static WIN int lookup(const char *name, const char *service, struct info *hints, struct info **out) {
+    if (loopback) {
+        CHECK(!strcmp(name, "localhost") && !owned && !*out && !service);
+        ++queries;
+        *out = owned = rows;
+        return 0;
+    }
     static const char *expected[] = {"LoCaLhOsT.", "Deep.Missing.Example.Test", "empty.host",
                                      "again.host", "invalid.host", "slow.host", "late.host", "a.example.test"};
     static const int errors[] = {0, 11001, 11004, 11002, 10022, 0, 0, 0};
@@ -97,7 +109,7 @@ static WIN uint64_t create_thread(void *attr, uint64_t stack, worker fn, void *a
     return threads;
 }
 static WIN int wait_thread(uint64_t handle, unsigned ms) {
-    CHECK(handle == threads && ms == 10);
+    CHECK(handle == threads && ms == (loopback ? 5000 : 10));
     if (handle == 2) {
         ticks += 10000000;
         return 258;
@@ -232,10 +244,170 @@ static WIN void finish(unsigned status) {
     exit(0);
 }
 
+// Real loopback traffic. Translate Winsock's counted arrays to POSIX bitsets
+// and compact the results, including the connect exception set, in place.
+static unsigned char open_fd[FD_SETSIZE];
+static unsigned peak_read, mixed, timeouts, probes, accepts, received, sent;
+static unsigned clock_bound, socket_bound, capped, udp_sends, udp_reads;
+
+static int checked_fd(uint64_t s) {
+    CHECK(s < FD_SETSIZE && open_fd[s]);
+    return (int)s;
+}
+static uint64_t track_fd(int fd) {
+    CHECK(fd >= 0 && fd < FD_SETSIZE && !open_fd[fd]);
+    open_fd[fd] = 1;
+    ++created;
+    return fd;
+}
+static int socket_result(int result) {
+    if (result < 0) {
+        CHECK(errno == EAGAIN || errno == EINPROGRESS);
+        last_error = 10035;
+    }
+    return result;
+}
+static WIN uint64_t posix_open(int family, int type, int protocol) {
+    CHECK(family == AF_INET && (type == SOCK_STREAM || type == SOCK_DGRAM) && !protocol);
+    return track_fd(socket(family, type, 0));
+}
+static WIN int posix_nonblock(uint64_t s, unsigned mode, int *on) {
+    CHECK(mode == 0x8004667e && *on == 1);
+    return ioctl(checked_fd(s), FIONBIO, on);
+}
+static WIN int posix_close(uint64_t s) {
+    CHECK(close(checked_fd(s)) == 0);
+    open_fd[s] = 0;
+    ++closed;
+    return 0;
+}
+static int option_name(int *level, int name) {
+    if (*level == 0xffff) {
+        *level = SOL_SOCKET;
+        switch (name) {
+        case 8: return SO_KEEPALIVE;
+        case 0x1001: return SO_SNDBUF;
+        case 0x1002: return SO_RCVBUF;
+        case 0x1007: return SO_ERROR;
+        }
+    } else if (*level == IPPROTO_TCP) {
+        switch (name) {
+        case 1: return TCP_NODELAY;
+        case 3: return TCP_KEEPIDLE;
+        case 16: return TCP_KEEPCNT;
+        case 17: return TCP_KEEPINTVL;
+        }
+    }
+    CHECK(0 && "unmapped socket option");
+    return 0;
+}
+static WIN int posix_option(uint64_t s, int level, int name, int *v, int len) {
+    int fd = checked_fd(s);
+    CHECK(len == 4);
+    if (level == 0xffff && name == -5) { CHECK(*v == 1); return 0; }
+    name = option_name(&level, name);
+    return setsockopt(fd, level, name, v, len);
+}
+static WIN int posix_get_option(uint64_t s, int level, int name, int *v, socklen_t *len) {
+    name = option_name(&level, name);
+    return getsockopt(checked_fd(s), level, name, v, len);
+}
+static WIN int posix_bind(uint64_t s, struct sockaddr_in *addr, int len) {
+    CHECK(len == sizeof *addr && addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    return bind(checked_fd(s), (struct sockaddr *)addr, len);
+}
+static WIN int posix_name(uint64_t s, struct sockaddr *addr, socklen_t *len) {
+    return getsockname(checked_fd(s), addr, len);
+}
+static WIN int posix_peer(uint64_t s, struct sockaddr *addr, socklen_t *len) {
+    return getpeername(checked_fd(s), addr, len);
+}
+static WIN int posix_listen(uint64_t s, int backlog) {
+    return listen(checked_fd(s), backlog);
+}
+static WIN int posix_connect(uint64_t s, struct sockaddr_in *addr, int len) {
+    CHECK(len == sizeof *addr && addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    return socket_result(connect(checked_fd(s), (struct sockaddr *)addr, len));
+}
+static WIN uint64_t posix_accept(uint64_t s, struct sockaddr *addr, socklen_t *len) {
+    int fd = socket_result(accept4(checked_fd(s), addr, len, SOCK_NONBLOCK));
+    ++accepts;
+    return fd < 0 ? UINT64_MAX : track_fd(fd);
+}
+static WIN int posix_send(uint64_t s, void *data, int n, int flags) {
+    int rc = socket_result(send(checked_fd(s), data, n, flags | MSG_NOSIGNAL));
+    if (rc > 0) sent += rc;
+    return rc;
+}
+static WIN int posix_recv(uint64_t s, void *data, int n, int flags) {
+    int rc = socket_result(recv(checked_fd(s), data, n, flags));
+    if (rc > 0) received += rc;
+    return rc;
+}
+static WIN int posix_sendto(uint64_t s, void *data, int n, int flags, struct sockaddr_in *addr, int len) {
+    CHECK(len == sizeof *addr && addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    if (task_guest && !udp_sends++) {
+        last_error = 10035;  // force a write readiness wait before the real datagram
+        return -1;
+    }
+    return socket_result(sendto(checked_fd(s), data, n, flags, (struct sockaddr *)addr, len));
+}
+static WIN int posix_recvfrom(uint64_t s, void *data, int n, int flags, struct sockaddr *addr, socklen_t *len) {
+    ++udp_reads;
+    return socket_result(recvfrom(checked_fd(s), data, n, flags, addr, len));
+}
+static WIN int posix_shutdown(uint64_t s, int how) {
+    CHECK(how == SHUT_WR);
+    return shutdown(checked_fd(s), how);
+}
+struct win_set { uint32_t count, pad; uint64_t fd[]; };
+static WIN int posix_select(int ignored, struct win_set *r, struct win_set *w,
+                            struct win_set *ex, int32_t *tv) {
+    struct win_set *in[] = {r, w, ex};
+    fd_set sets[3];
+    int max_fd = -1;
+    CHECK(!ignored && tv && tv[0] >= 0 && tv[0] <= 1000 && tv[1] >= 0 && tv[1] < 1000000);
+    for (int i = 0; i < 3; ++i) {
+        FD_ZERO(&sets[i]);
+        if (!in[i]) continue;
+        CHECK(in[i]->count <= FD_SETSIZE);
+        for (unsigned j = 0; j < in[i]->count; ++j) {
+            int fd = checked_fd(in[i]->fd[j]);
+            FD_SET(fd, &sets[i]);
+            if (fd > max_fd) max_fd = fd;
+        }
+    }
+    CHECK(max_fd >= 0);
+    CHECK(!w || (ex && w->count == ex->count && !memcmp(w->fd, ex->fd, w->count * 8)));
+    if (r && r->count > peak_read) peak_read = r->count;
+    if (r && r->count && w && w->count) ++mixed;
+    if (!tv[0] && !tv[1]) ++probes;
+    if (tv[0] == 1000 && !tv[1]) ++capped;
+    if (r && r->count == 64 && !tv[0] && tv[1] == 2000) ++clock_bound;
+    if (r && r->count == 65 && !tv[0] && tv[1] == 3000) ++socket_bound;
+    struct timeval limit = {tv[0], tv[1]};
+    int rc = select(max_fd + 1, &sets[0], &sets[1], &sets[2], &limit);
+    CHECK(rc >= 0);
+    if (!rc && (tv[0] || tv[1])) {
+        ++timeouts;
+        ticks += (uint64_t)tv[0] * 1000000000 + (uint64_t)tv[1] * 1000;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!in[i]) continue;
+        unsigned n = 0;
+        for (unsigned j = 0; j < in[i]->count; ++j) {
+            int fd = in[i]->fd[j];
+            if (FD_ISSET(fd, &sets[i])) in[i]->fd[n++] = fd;
+        }
+        in[i]->count = n;
+    }
+    ++waits;
+    return rc;
+}
+
 // Process tests share the PE mapper, heap and deterministic clock with Net.
 // Handles have distinct read/write ends. Child ends stay inheritable and the
 // parent ends must be cleared before CreateProcessW, even on a failed launch.
-static int exec_guest, smoke;
 enum kind { READ_END, WRITE_END, NUL_IN, NUL_OUT, PROCESS, THREAD };
 struct handle {
     enum kind kind;
@@ -246,7 +418,8 @@ static struct handle table[128];
 static unsigned issued, retired, pipes, clears, attempts, kills, exits, reads, writes;
 static uint64_t parent[3], process;
 static char echo[4];
-static unsigned written, consumed;
+static unsigned written, consumed, peeks, nowait, cancelled_waits;
+static uint64_t blocked_at, reply_at;
 
 static uint64_t issue(enum kind kind) {
     CHECK(++issued < sizeof table / sizeof *table);
@@ -296,8 +469,14 @@ static WIN int create_pipe(uint64_t *r, uint64_t *w, uint64_t *attr, unsigned si
 }
 static WIN int clear_inherit(uint64_t h, int mask, int flags) {
     CHECK(mask == 1 && flags == 0 && live(h)->inherit);
-    if (++clears == 2 && !smoke) { last_error = 5; return 0; }
+    if (++clears == 2 && !smoke && !task_guest) { last_error = 5; return 0; }
     table[h].inherit = 0;
+    return 1;
+}
+static WIN int set_pipe_mode(uint64_t h, unsigned *mode, void *count, void *timeout) {
+    CHECK(task_guest && live(h)->kind == WRITE_END && !table[h].inherit);
+    CHECK(*mode == 1 && !count && !timeout);
+    ++nowait;
     return 1;
 }
 static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, void *ta,
@@ -308,7 +487,12 @@ static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, vo
     static const char16_t block[] = u"FIXED=yes\0USER=value\0";
     CHECK(!pa && !ta && inherit == 1 && flags == 0x400 && image != cmd);
     CHECK(si[0] == 104 && si[7] == (UINT64_C(0x100) << 32));
-    if (smoke) {
+    if (task_guest) {
+        CHECK(!memcmp(image, u"target/windows-pipe-child.exe", sizeof u"target/windows-pipe-child.exe"));
+        CHECK(!memcmp(cmd, u"\"target/windows-pipe-child.exe\"", sizeof u"\"target/windows-pipe-child.exe\""));
+        CHECK(!env[0] && !env[1] && !memcmp(cwd, u".", sizeof u"."));
+        CHECK(nowait == attempts + 1);
+    } else if (smoke) {
         CHECK(!memcmp(image, u"target/windows-smoke.exe", sizeof u"target/windows-smoke.exe"));
         CHECK(!memcmp(cmd, u"\"target/windows-smoke.exe\"", sizeof u"\"target/windows-smoke.exe\""));
         CHECK(!env[0] && !env[1] && !memcmp(cwd, u".", sizeof u"."));
@@ -322,7 +506,7 @@ static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, vo
         uint64_t h = si[10 + i];
         struct handle *child = live(h);
         CHECK(child->inherit);
-        if (smoke ? i == 1 : attempts < 2) {
+        if (task_guest ? i < 2 : smoke ? i == 1 : attempts < 2) {
             CHECK(child->kind == (i ? WRITE_END : READ_END));
             parent[i] = i ? h - 1 : h + 1;
             CHECK(!live(parent[i])->inherit);
@@ -330,14 +514,29 @@ static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, vo
             CHECK(child->kind == (i ? NUL_OUT : NUL_IN));
         }
     }
-    if (++attempts == 1 && !smoke) { last_error = 2; return 0; }
+    if (++attempts == 1 && !smoke && !task_guest) { last_error = 2; return 0; }
     pi[0] = process = issue(PROCESS);
     pi[1] = issue(THREAD);
-    table[process].code = smoke ? 0 : 0x12a;
+    table[process].code = smoke || task_guest ? 0 : 0x12a;
     return 1;
 }
 static WIN int write_pipe(uint64_t h, const char *src, unsigned len, unsigned *n, void *over) {
     CHECK(!over && live(h)->kind == WRITE_END && h == parent[0]);
+    if (task_guest) {
+        CHECK(len == 1 && attempts == 1 && waits && live(process)->kind == PROCESS);
+        CHECK(written < 2 && *src == "ac"[written]);
+        if (!writes++) {
+            // Simulate a full byte pipe. A successful zero-byte write must yield.
+            blocked_at = ticks;
+            *n = 0;
+            return 1;
+        }
+        CHECK(ticks > blocked_at && written == consumed);
+        reply_at = ticks + 1000000;
+        ++written;
+        *n = 1;
+        return 1;
+    }
     CHECK(len == 2 && written + len <= sizeof echo);
     memcpy(echo + written, src, len);
     written += *n = len;
@@ -346,6 +545,13 @@ static WIN int write_pipe(uint64_t h, const char *src, unsigned len, unsigned *n
 }
 static WIN int peek_pipe(uint64_t h, void *buf, unsigned len, unsigned *n, unsigned *avail, void *left) {
     CHECK((h == parent[1] || h == parent[2]) && !len && !buf && !n && !left);
+    if (task_guest) {
+        CHECK(live(h)->kind == READ_END && h == parent[1]);
+        ++peeks;
+        if (attempts == 1 && written == 2) { last_error = 109; return 0; }
+        *avail = attempts == 1 && written == 1 && !consumed && ticks >= reply_at;
+        return 1;
+    }
     if (h == parent[1] && written == consumed) { last_error = 109; return 0; }
     *avail = h == parent[1] ? written - consumed : 3;
     return 1;
@@ -353,6 +559,13 @@ static WIN int peek_pipe(uint64_t h, void *buf, unsigned len, unsigned *n, unsig
 static WIN int read_pipe(uint64_t h, char *dst, unsigned len, unsigned *n, void *over) {
     CHECK(!over && live(h)->kind == READ_END);
     ++reads;
+    if (task_guest) {
+        CHECK(h == parent[1] && attempts == 1 && written == 1 && !consumed && len == 1);
+        CHECK(peeks >= 2 && ticks >= reply_at);
+        *dst = 'b';
+        *n = ++consumed;
+        return 1;
+    }
     if (h == parent[2]) {
         CHECK(len == 3);
         memcpy(dst, "err", *n = 3);
@@ -371,6 +584,11 @@ static WIN int read_pipe(uint64_t h, char *dst, unsigned len, unsigned *n, void 
 static WIN int wait_process(uint64_t h, unsigned ms) {
     static const unsigned expected[] = {0, 2, 0xfffffffe};
     CHECK(h == process && live(h)->kind == PROCESS);
+    if (task_guest) {
+        CHECK(ms == 0 && ++waits < 32);
+        if (attempts == 2) ++cancelled_waits;
+        return attempts == 1 && written == 2 ? 0 : 258;
+    }
     if (!smoke && waits < 3) { CHECK(ms == expected[waits++]); return 258; }
     CHECK(ms == 0xffffffff);
     ++waits;
@@ -384,7 +602,8 @@ static WIN int exit_code(uint64_t h, unsigned *code) {
 }
 static WIN int terminate(uint64_t h, unsigned code) {
     CHECK(h == process && live(h)->kind == PROCESS);
-    CHECK(code == (kills++ ? 137 : 143));
+    CHECK(code == (task_guest || kills ? 137 : 143));
+    ++kills;
     table[h].code = code;
     return 1;
 }
@@ -403,7 +622,7 @@ static WIN void exec_finish(unsigned status) {
     exit(0);
 }
 // swapcontext saves the calling Win64 thunk's stack, including the compiler's
-// nonvolatile register saves. The simulated clock advances only during Sleep.
+// nonvolatile register saves. Sleep and select timeouts advance the simulated clock.
 typedef void (WIN *fiber_entry)(void *);
 struct fiber {
     ucontext_t context;
@@ -411,7 +630,6 @@ struct fiber {
     void *arg;
 };
 static struct fiber root, *current;
-static int task_guest;
 static unsigned fibers, deleted, switches, sleeps;
 
 static WIN void *convert_fiber(void *arg) {
@@ -452,18 +670,77 @@ static WIN void delete_fiber(struct fiber *f) {
 }
 static WIN void task_sleep(uint32_t ms) {
     static const unsigned expected[] = {1, 2, 3, 117, 1, 1, 1};
-    CHECK(sleeps < sizeof expected / sizeof *expected && ms == expected[sleeps]);
+    if (loopback || exec_guest) {
+        CHECK(ms && ms <= 2 && sleeps < 32);
+    } else {
+        CHECK(sleeps < sizeof expected / sizeof *expected && ms == expected[sleeps]);
+    }
     ++sleeps;
     ticks += (uint64_t)ms * 1000000;
 }
 static WIN void task_finish(unsigned status) {
     if (status) fprintf(stderr, "Tasks guest exit %u (%u switches, %u sleeps)\n", status, switches, sleeps);
     CHECK(!status && current == &root);
+    if (loopback) {
+        CHECK(fibers == 67 && deleted == fibers && cleanups == 1);
+        CHECK(created == 70 && closed == created && received == 2 && sent == 2);
+        CHECK(peak_read >= 65 && mixed >= 2 && clock_bound && socket_bound && timeouts == 3);
+        CHECK(udp_reads == 2 && udp_sends == 2 && capped && probes && accepts == 131);
+        CHECK(!sleeps && ticks == 6000001 && live_blocks == startup_blocks + 1);
+        printf("Win64 Tasks+Net: %u checks, %u switches, %u selects (%u mixed, %u peak reads), "
+               "%u/%u sockets closed, %u/%u fibers deleted\n",
+               checks, switches, waits, mixed, peak_read, closed, created, deleted, fibers);
+        exit(0);
+    }
+    if (exec_guest) {
+        CHECK(fibers == 2 && deleted == fibers && attempts == 2 && exits == 1);
+        CHECK(pipes == 4 && clears == pipes && nowait == 2 && retired == issued);
+        CHECK(written == 2 && writes == 3 && reads == 1 && peeks >= 4);
+        CHECK(kills == 1 && cancelled_waits && sleeps && ticks < 20000000);
+        printf("Win64 Tasks+Exec: %u checks, %u switches, %u polls, %u peeks, "
+               "%u/%u handles closed, %u/%u fibers deleted\n",
+               checks, switches, waits, peeks, retired, issued, deleted, fibers);
+        exit(0);
+    }
     CHECK(fibers == 10 && deleted == fibers);
     CHECK(live_blocks == startup_blocks);
     CHECK(sleeps == 7 && ticks == 126000001);
     printf("Win64 Tasks: %u checks, %u switches, %u sleeps, %u/%u fibers deleted\n",
            checks, switches, sleeps, deleted, fibers);
+    exit(0);
+}
+
+static WIN uint64_t std_handle(unsigned id) {
+    CHECK(id == (unsigned)-11 || (pipe_child && id == (unsigned)-10));
+    return id == (unsigned)-11 ? 1 : 2;
+}
+static WIN int std_read(uint64_t h, char *dst, unsigned len, unsigned *n, void *over) {
+    CHECK(pipe_child && h == 2 && !over && reads < 2 && writes == reads && len == 2 - reads);
+    *dst = "ac"[reads++];
+    *n = 1;
+    return 1;
+}
+static WIN int std_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
+    static const char expected[] = "win32-net-ok:udp=14,tcp=19/13,eof=0,denied=ok\r\n";
+    CHECK(h == 1 && !over && !writes++);
+    if (pipe_child) {
+        CHECK(reads == 1 && len == 1 && *src == 'b');
+    } else {
+        CHECK(len == sizeof expected - 1 && !memcmp(src, expected, len));
+    }
+    *n = len;
+    return 1;
+}
+static WIN void direct_finish(unsigned status) {
+    if (pipe_child) {
+        CHECK(!status && reads == 2 && writes == 1);
+        printf("Win64 pipe child: %u checks, %u reads, %u writes\n", checks, reads, writes);
+    } else {
+        CHECK(status == 43 && queries == 1 && releases == 1 && !owned && writes == 1);
+        CHECK(threads == 1 && handles == threads && cleanups == 1 && created == 4 && closed == created);
+        CHECK(received == 32 && sent == 32 && waits >= 2);
+        printf("Win64 loopback: %u checks, %u selects, %u/%u sockets closed\n", checks, waits, closed, created);
+    }
     exit(0);
 }
 
@@ -480,6 +757,7 @@ static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } exec_imports[] = {
         {"GetFileAttributesExA", attributes}, {"MultiByteToWideChar", wide},
         {"CreateFileA", nul}, {"CreatePipe", create_pipe}, {"SetHandleInformation", clear_inherit},
+        {"SetNamedPipeHandleState", set_pipe_mode},
         {"CreateProcessW", launch_process}, {"ReadFile", read_pipe}, {"WriteFile", write_pipe},
         {"PeekNamedPipe", peek_pipe}, {"GetLastError", error}, {"CloseHandle", exec_close},
         {"WaitForSingleObject", wait_process}, {"GetExitCodeProcess", exit_code},
@@ -488,6 +766,23 @@ static void *thunk(const char *name) {
     if (exec_guest)
         for (size_t i = 0; i < sizeof exec_imports / sizeof *exec_imports; ++i)
             if (!strcmp(name, exec_imports[i].name)) return exec_imports[i].fn;
+    if (pipe_child || (loopback && !task_guest)) {
+        if (!strcmp(name, "GetStdHandle")) return std_handle;
+        if (!strcmp(name, "ReadFile")) return std_read;
+        if (!strcmp(name, "WriteFile")) return std_write;
+        if (!strcmp(name, "ExitProcess")) return direct_finish;
+    }
+    static const struct { const char *name; void *fn; } loop_imports[] = {
+        {"socket", posix_open}, {"ioctlsocket", posix_nonblock}, {"closesocket", posix_close},
+        {"setsockopt", posix_option}, {"getsockopt", posix_get_option}, {"bind", posix_bind},
+        {"getsockname", posix_name}, {"getpeername", posix_peer}, {"listen", posix_listen},
+        {"connect", posix_connect}, {"accept", posix_accept}, {"send", posix_send},
+        {"recv", posix_recv}, {"select", posix_select}, {"shutdown", posix_shutdown},
+        {"sendto", posix_sendto}, {"recvfrom", posix_recvfrom}, {"Sleep", task_sleep},
+    };
+    if (loopback)
+        for (size_t i = 0; i < sizeof loop_imports / sizeof *loop_imports; ++i)
+            if (!strcmp(name, loop_imports[i].name)) return loop_imports[i].fn;
     static const struct { const char *name; void *fn; } imports[] = {
         {"GetProcessHeap", heap}, {"GetCommandLineA", command_line},
         {"QueryPerformanceFrequency", frequency}, {"QueryPerformanceCounter", counter},
@@ -513,7 +808,19 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--tasks")) {
+    if (argc == 3 && !strcmp(argv[1], "--net")) {
+        loopback = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--pipe-child")) {
+        pipe_child = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--tasks-exec")) {
+        task_guest = exec_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--tasks-net")) {
+        task_guest = loopback = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--tasks")) {
         task_guest = 1;
         argv++;
     } else if (argc == 3 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--smoke"))) {
