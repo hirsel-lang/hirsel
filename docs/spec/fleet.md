@@ -2076,7 +2076,8 @@ and object link, in order) on its seat, and its set-3 right carries no bucket cr
 or `Net`. Repeating a start of
 the same live child consumes no second slot. A failed transfer or launch returns the
 unused slot. A helper admission refusal, including `Full(Slots(c))` or `Full(Pins(c))`,
-refuses the streamed start before the child opens the Store.
+refuses the streamed start before the child opens the Store. A host's stream has slots
+for 64 awake Places and one more for the janitor. A Place that goes idle frees its slot.
 
 `runner.operate` consumes the right when it opens the seat's backing with
 `store.streamed`. The open presents the seat's move envelope, including the empty
