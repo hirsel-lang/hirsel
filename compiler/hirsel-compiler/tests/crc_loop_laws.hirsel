@@ -176,3 +176,141 @@ fn byte_crc_loops_preserve_updates_effects_and_faults() {
         assert(crc_run(fast, 0, 1, 0, 12, windows) == want)
     }
 }
+
+fn check_sibling_headers(b: ir.Body, field: u32) {
+    let record = ir.param(b, 0, 0)
+    let mut handles: List[ir.ValueId] = []
+    for inst in view b.insts {
+        if let ir.Read(result: r, address: a) = inst {
+            let at = b.addresses[int.widen(a.id)]
+            if at.base == ir.ValueBase(record)
+                && at.steps.len == 1
+                && b.steps[int.widen(at.steps.start)] == ir.Field(field) {
+                list.push(mut handles, r)
+            }
+        }
+    }
+    let succs = cfg_succs(b)
+    let mut data = false
+    let mut length = false
+    for t in 0u64 .. list.len(b.blocks) {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let ir.Read(address: a, ..) = b.insts[i] else {
+                continue
+            }
+            let at = b.addresses[int.widen(a.id)]
+            if let ir.ValueBase(v) = at.base && list.contains(handles, v) {
+                for next in succs[t] {
+                    assert(!can_reach(succs, next, t))
+                }
+                assert(at.steps.len == 1)
+                let step = b.steps[int.widen(at.steps.start)]
+                data = data || step == ir.Field(0)
+                length = length || step == ir.Field(1)
+            }
+        }
+    }
+    assert(data && length)
+}
+
+@test
+fn inner_push_leaves_sibling_list_headers_outside_the_loop() {
+    let kernel =
+        #|type Table { rows: List[List[u32]], keys: List[u32], values: List[u32] }
+        #|fn scan(mut s: Table, n: u64) -> u32 {
+        #|    let mut x = 0u32
+        #|    for i in 0u64 .. n {
+        #|        let key = s.keys[int.widen(x & 7)]
+        #|        x = s.values[int.widen(key & 7)] ^ int.truncate(i)
+        #|        if x == 77 { list.push(mut s.rows[0], x) }
+        #|    }
+        #|    x
+        #|}
+        #|
+    for index in ["0", "1", "i & 1"] {
+        let fast = led_loops(cost_bodies(swap(kernel, "rows[0]", "rows[\(index)]")))
+        assert(calls_runtime(fast[0], "list_reserve"))
+        check_sibling_headers(fast[0], 1)
+        check_sibling_headers(fast[0], 2)
+    }
+}
+
+@test
+fn inner_push_refreshes_length_and_data_for_every_aliasing_index() {
+    let kernel =
+        #|type Table { tag: u64, rows: List[List[u64]] }
+        #|fn grow(mut s: Table, i: u64, k: u64, n: u64) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for j in 0u64 .. n {
+        #|        let before = list.len(s.rows[k])
+        #|        list.push(mut s.rows[i], j + 7)
+        #|        let after = list.len(s.rows[k])
+        #|        sum += before + after + s.rows[k][after - 1]
+        #|    }
+        #|    sum
+        #|}
+        #|
+    for index in ["0", "1", "i"] {
+        let fast = led_loops(cost_bodies(swap(kernel, "rows[i]", "rows[\(index)]")))
+        for i in 0u64 .. 2 {
+            if index != "i" && index != "\(i)" {
+                continue
+            }
+            for k in 0u64 .. 2 {
+                let mut vm = rn_vm()
+                let mut rows: List[u64] = []
+                for j in 0u64 .. 2 {
+                    let data = rn_alloc_words(mut vm, [41 + j])
+                    list.push(mut rows, loop_list(mut vm, data, 1))
+                }
+                let old = rn_load(vm, rows[i])
+                let data = rn_alloc_words(mut vm, rows)
+                let outer = loop_list(mut vm, data, 2)
+                let s = rn_alloc_words(mut vm, [0, outer])
+                let n = 33u64
+                let got = rn_body(mut vm, fast, 0, [s, i, k, n])
+                let want = if i == k {
+                    10 * n + 3 * n * (n - 1) / 2
+                } else {
+                    (43 + k) * n
+                }
+                assert(got == Some([want]) && vm.status == 0)
+                assert(rn_load(vm, rows[i]) != old && rn_load(vm, rows[i] + 8) == n + 1)
+                assert(rn_load(vm, rows[1 - i] + 8) == 1)
+            }
+        }
+    }
+}
+
+@test
+fn a_call_beside_an_inner_push_can_grow_the_outer_list_and_its_sibling() {
+    let fast = led_loops(cost_bodies(
+        #|type Table { rows: List[List[u64]], values: List[u64] }
+        #|fn scan(mut s: Table, n: u64) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for j in 0u64 .. n {
+        #|        list.push(mut s.rows[0], j)
+        #|        append(mut s, j)
+        #|        sum += s.rows[list.len(s.rows) - 1][0] + s.values[list.len(s.values) - 1]
+        #|    }
+        #|    sum
+        #|}
+        #|fn append(mut s: Table, j: u64) {
+        #|    list.push(mut s.rows, [j + 2])
+        #|    list.push(mut s.values, j + 1)
+        #|}
+        #|
+        ,
+    ))
+    let mut vm = rn_vm()
+    let inner = loop_list(mut vm, 0, 0)
+    let data = rn_alloc_words(mut vm, [inner])
+    let outer = loop_list(mut vm, data, 1)
+    let values = loop_list(mut vm, 0, 0)
+    let s = rn_alloc_words(mut vm, [outer, values])
+    let n = 33u64
+    let got = rn_body(mut vm, fast, 0, [s, n])
+    assert(got == Some([n * (n + 2)]) && vm.status == 0)
+    assert(rn_load(vm, outer) != data && rn_load(vm, outer + 8) == n + 1)
+    assert(rn_load(vm, inner + 8) == n && rn_load(vm, values + 8) == n)
+}
