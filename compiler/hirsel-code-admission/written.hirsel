@@ -282,71 +282,6 @@ fn initial_use(
     )
 }
 
-// Track writes to exact projections. The control-flow meet is on exact paths.
-type Touched {
-    reads: List[u64],
-    writes: List[u64],
-}
-
-// What one instruction touches: its first read and write in the lists of the
-// body, which end where those of the next instruction start.
-type Touch {
-    reads: u64,
-    writes: u64,
-    reset: Option[u64],
-}
-
-fn touch_place(
-    p: Places,
-    r: Reference,
-    mut t: Touched,
-    read: bool,
-    write: bool,
-    whole: bool,
-    mut d: Debit,
-) -> Result[(), AdmissionError] {
-    let a = view p.addresses[int.widen(r.id)].slot
-    if let Some(node) = a.deref {
-        charge(mut d, 32)?
-        list.push(mut t.reads, node)
-    }
-    let Some(target) = a.target else {
-        return Ok(())
-    }
-    if read && !target.empty {
-        charge(mut d, 32)?
-        list.push(mut t.reads, target.node)
-    }
-    if write {
-        charge(mut d, 32)?
-        list.push(
-            mut t.writes,
-            if whole {
-                p.roots[target.node]
-            } else {
-                target.node
-            },
-        )
-    }
-    Ok(())
-}
-
-fn inline_record(raw: Bytes, field: Span) -> Result[Option[u32], AdmissionError] {
-    if raw[field.start] != 1 {
-        return Ok(None)
-    }
-    let mut at = field.start + 1
-    Ok(Some(index(raw, mut at)?))
-}
-
-fn record_slot(mut p: Places, node: u64, shape: u32, mut d: Debit) -> Result[(), AdmissionError] {
-    if option.is_none(map.get(p.partial_records, node)) {
-        charge(mut d, 48)?
-        map.insert(mut p.partial_records, node, shape)
-    }
-    Ok(())
-}
-
 // The callee can name a field the caller never addresses explicitly.
 fn partial_slots(
     raw: Bytes,
@@ -383,14 +318,6 @@ fn partial_slots(
         let Some(base) = slot_node(p.addresses[addr]) else {
             continue
         }
-        let Declared(shape) = storage_type(raw, b.addresses[addr].place_at)? else {
-            continue
-        }
-        let root = p.roots[base]
-        if let Declared(t) = storage_type(raw, b.slots[root].place_at)? {
-            record_slot(mut p, root, t, mut d)?
-        }
-        record_slot(mut p, base, shape, mut d)?
         for i in 0u64 .. (list.len(access.reads) + list.len(access.writes)) {
             let path = if i < list.len(access.reads) {
                 view access.reads[i]
@@ -406,29 +333,395 @@ fn partial_slots(
     Ok(())
 }
 
-fn partial_records(
+// The places a body must write before it reads them: those of its slots, which
+// `Places` names, and those of the result it builds in place, named here after them.
+// A place's bit says that all of it is written that no place below it names, so a
+// place is written once every bit in its `below` is set. A record whose every field
+// has its own name holds nothing else, and is `ready`.
+type Unwritten {
+    slots: u64,
+    first: u64,
+    paths: List[SlotNode],
+    ids: PathIndex[SlotNode],
+    // What each address names of the result, or nothing where the body has none.
+    addresses: List[SlotPath],
+    shapes: List[u32],
+    // A place with none below it has an empty row.
+    below: List[List[PathBits]],
+    ready: List[u64],
+}
+
+// Some places, as the bits of one word of a set of them.
+type PathBits {
+    word: u64,
+    bits: u64,
+}
+
+fn add_bit(mut set: List[PathBits], k: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(set)
+    let bit = 1u64 << (k % 64)
+    if n > 0 && set[n - 1].word == k / 64 {
+        set[n - 1].bits = set[n - 1].bits | bit
+    } else {
+        charge(mut d, 16)?
+        list.push(mut set, PathBits(word: k / 64, bits: bit))
+    }
+    Ok(())
+}
+
+fn node_at(p: Places, u: Unwritten, k: u64) -> SlotNode {
+    if k < u.first {
+        p.paths[k]
+    } else {
+        u.paths[k - u.first]
+    }
+}
+
+fn node_root(p: Places, u: Unwritten, k: u64) -> u64 {
+    if k < u.first {
+        p.roots[k]
+    } else {
+        u.first
+    }
+}
+
+// Names the places of the result that this body addresses.
+fn result_places(
     raw: Bytes,
-    m: Module,
-    mut p: Places,
+    b: LocalBody,
+    p: Places,
+    mut u: Unwritten,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    if map.is_empty(p.partial_records) {
+    let to = b.blocks[0].params.refs[0].id
+    charge(mut d, 40 * list.len(b.addresses) + 40)?
+    list.push(mut u.paths, SlotRoot(u.first))
+    for i in 0u64 .. list.len(b.addresses) {
+        let base = view b.addresses[i].refs[0]
+        let mut node: Option[u64] = None
+        let mut deref: Option[u64] = None
+        let mut indexed = false
+        if base.kind == ValueRef && base.id == to {
+            node = Some(u.first)
+        } else if base.kind == AddressRef {
+            let prior = view u.addresses[int.widen(base.id)]
+            if let Some(target) = prior.target {
+                node = Some(target.node)
+            }
+            deref = prior.deref
+            indexed = prior.indexed
+        }
+        if option.is_some(node) {
+            let mut at = base.end
+            for _ in 0u64 .. number(raw, mut at)? {
+                let step = decode_path_step(raw, mut at)?
+                match step {
+                    StepDeref => {
+                        if option.is_some(node) {
+                            deref = node
+                        }
+                        node = None
+                    },
+                    StepIndex(_) | StepElement(_) | StepByteOffset(_) => {
+                        indexed = true
+                    },
+                    StepField(_) | StepCase(_, _) | StepSeqWord(_) => {
+                        let Some(parent) = node else {
+                            continue
+                        }
+                        if indexed {
+                            continue
+                        }
+                        let next = SlotAt(parent: parent, step: step)
+                        let known = child_at(u.ids, u.paths, parent - u.first, next)
+                        node = if let Some(k) = known {
+                            Some(u.first + k)
+                        } else {
+                            let k = list.len(u.paths)
+                            charge(mut d, 64)?
+                            list.push(mut u.paths, next)
+                            add_child(mut u.ids, parent - u.first, next, k)
+                            Some(u.first + k)
+                        }
+                    },
+                }
+            }
+        }
+        let empty = if let Declared(t) = storage_type(raw, b.addresses[i].place_at)? {
+            p.empty[int.widen(t)] != 0
+        } else {
+            false
+        }
+        let target = if let Some(k) = node {
+            Some(SlotTarget(node: k, empty: empty, flag: false))
+        } else {
+            None
+        }
+        list.push(mut u.addresses, SlotPath(target: target, deref: deref, indexed: indexed))
+    }
+    Ok(())
+}
+
+// The fields of a record, or of one case of a sum type.
+fn part_fields(m: Module, t: u32, case: Option[u32]) -> View[List[Span]] in m {
+    let row = view m.tables.types[int.widen(t)]
+    let c: u64 = int.widen(option.unwrap_or(case, 0))
+    let cases = view fixed_of(m.tables, row).cases
+    if row.is_variant != option.is_some(case) || c >= list.len(cases) {
+        return list.slice(fields_of(m.tables, row), 0, 0)
+    }
+    list.slice(fields_of(m.tables, row), cases[c].start, cases[c].end)
+}
+
+// The record a field keeps in place, plus one, and whether the field is empty.
+fn field_shape(raw: Bytes, p: Places, field: Span) -> Result[(u32, bool), AdmissionError] {
+    let mut at = field.start
+    if raw[at] == 11 || raw[at] == 30 {
+        at += 1
+    }
+    if raw[at] == 1 {
+        at += 1
+        let t = index(raw, mut at)?
+        return Ok((t + 1, p.empty[int.widen(t)] != 0))
+    }
+    let mut end = field.end
+    while raw[at] == 7 {
+        end -= 8
+        if list.word_le::[u64](raw, end) == 0 {
+            return Ok((0, true))
+        }
+        at += 1
+    }
+    if raw[at] == 1 {
+        at += 1
+        return Ok((0, p.empty[int.widen(index(raw, mut at)?)] != 0))
+    }
+    Ok((0, false))
+}
+
+fn full_fields(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    t: u32,
+    case: Option[u32],
+) -> Result[u32, AdmissionError] {
+    let mut full = 0u32
+    for field in part_fields(m, t, case) {
+        let (_, empty) = field_shape(raw, p, field)?
+        if !empty {
+            full += 1
+        }
+    }
+    Ok(full)
+}
+
+fn unwritten_places(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    sig: SignatureRow,
+    p: Places,
+    mut d: Debit,
+) -> Result[Unwritten, AdmissionError] {
+    let first = list.len(p.paths)
+    let mut u = Unwritten(
+        slots: list.len(b.slots),
+        first: first,
+        paths: list.new(),
+        ids: path_index(),
+        addresses: list.new(),
+        shapes: list.new(),
+        below: list.new(),
+        ready: list.new(),
+    )
+    if option.is_some(sig_dest(sig)) {
+        result_places(raw, b, p, mut u, mut d)?
+    }
+    let count = first + list.len(u.paths)
+    charge(mut d, count * 32 + count / 8 + 8)?
+    u.shapes = list.with_capacity(count)
+    u.below = list.with_capacity(count)
+    u.ready = zeros((count + 63) / 64)
+    let mut named: List[u32] = list.with_capacity(count)
+    list.fill(mut named, count, 0u32)
+    for k in 0u64 .. count {
+        list.push(mut u.below, list.new())
+        let mut shape = 0u32
+        let mut empty = false
+        match node_at(p, u, k) {
+            SlotRoot(s) => {
+                let declared = if s < u.slots {
+                    if let Declared(t) = storage_type(raw, b.slots[s].place_at)? {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                } else {
+                    sig_dest(sig)
+                }
+                if let Some(t) = declared {
+                    shape = t + 1
+                    empty = p.empty[int.widen(t)] != 0
+                }
+            },
+            SlotAt(parent: parent, step: step) => {
+                let (case, field): (Option[u32], u32) = match step {
+                    StepField(x) => (None, x),
+                    StepCase(c, x) => (Some(c), x),
+                    StepDeref
+                        | StepIndex(_)
+                        | StepElement(_)
+                        | StepByteOffset(_)
+                        | StepSeqWord(_) => (None, 0xffffffffu32),
+                }
+                if u.shapes[parent] != 0 {
+                    let fields = part_fields(m, u.shapes[parent] - 1, case)
+                    if int.widen(field) < list.len(fields) {
+                        let (inside, none) = field_shape(raw, p, fields[int.widen(field)])?
+                        shape = inside
+                        empty = none
+                        if !none && option.is_none(case) {
+                            named[parent] += 1
+                        }
+                    }
+                }
+                let mut up = parent
+                loop {
+                    if list.is_empty(u.below[up]) {
+                        add_bit(mut u.below[up], up, mut d)?
+                    }
+                    add_bit(mut u.below[up], k, mut d)?
+                    let SlotAt(parent: next, ..) = node_at(p, u, up) else {
+                        break
+                    }
+                    up = next
+                }
+            },
+        }
+        list.push(mut u.shapes, shape)
+        if empty {
+            u.ready[k / 64] = u.ready[k / 64] | (1u64 << (k % 64))
+        }
+    }
+    for k in 0u64 .. count {
+        if named[k] != 0 && named[k] == full_fields(raw, m, p, u.shapes[k] - 1, None)? {
+            u.ready[k / 64] = u.ready[k / 64] | (1u64 << (k % 64))
+        }
+    }
+    Ok(take u)
+}
+
+// What setting a sum type's case leaves to write: the fields of that case.
+fn case_fields(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    u: Unwritten,
+    node: u64,
+    case: u32,
+    mut d: Debit,
+) -> Result[List[PathBits], AdmissionError] {
+    let mut open: List[PathBits] = list.new()
+    let full = if u.shapes[node] != 0 {
+        full_fields(raw, m, p, u.shapes[node] - 1, Some(case))?
+    } else {
+        0u32
+    }
+    if full == 0 {
+        return Ok(take open)
+    }
+    let mut named = 0u32
+    for part in u.below[node] {
+        for i in 0u64 .. 64 {
+            if ((part.bits >> i) & 1) == 0 {
+                continue
+            }
+            let k = part.word * 64 + i
+            let mut at = k
+            while at != node {
+                let SlotAt(parent: up, step: step) = node_at(p, u, at) else {
+                    break
+                }
+                if up == node {
+                    if let StepCase(c, _) = step && c == case {
+                        add_bit(mut open, k, mut d)?
+                        if at == k && ((u.ready[k / 64] >> (k % 64)) & 1) == 0 {
+                            named += 1
+                        }
+                    }
+                }
+                at = up
+            }
+        }
+    }
+    if named != full {
+        let mut whole: List[PathBits] = list.new()
+        add_bit(mut whole, node, mut d)?
+        for part in open {
+            if part.word == node / 64 {
+                whole[0].bits = whole[0].bits | part.bits
+            } else {
+                charge(mut d, 16)?
+                list.push(mut whole, PathBits(word: part.word, bits: part.bits))
+            }
+        }
+        return Ok(take whole)
+    }
+    Ok(take open)
+}
+
+type Touched {
+    reads: List[u64],
+    writes: List[u64],
+}
+
+// What one instruction touches: its first read and write in the lists of the
+// body, which end where those of the next instruction start.
+type Touch {
+    reads: u64,
+    writes: u64,
+    reset: Option[u64],
+    // A set case, as its row in the list of what each leaves to write.
+    case: Option[u64],
+}
+
+fn touch_place(
+    p: Places,
+    u: Unwritten,
+    r: Reference,
+    mut t: Touched,
+    read: bool,
+    write: bool,
+    whole: bool,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let id: u64 = int.widen(r.id)
+    let mut a = view p.addresses[id].slot
+    if option.is_none(a.target) && option.is_none(a.deref) && !list.is_empty(u.addresses) {
+        a = view u.addresses[id]
+    }
+    if let Some(node) = a.deref {
+        charge(mut d, 32)?
+        list.push(mut t.reads, node)
+    }
+    let Some(target) = a.target else {
         return Ok(())
     }
-    for i in 0u64 .. list.len(p.paths) {
-        let SlotAt(parent: parent, step: StepField(field)) = p.paths[i] else {
-            continue
-        }
-        let Some(t) = map.get(p.partial_records, parent) else {
-            continue
-        }
-        let row = view m.tables.types[int.widen(t)]
-        if row.is_variant || int.widen(field) >= list.len(fields_of(m.tables, row)) {
-            continue
-        }
-        if let Some(child) = inline_record(raw, fields_of(m.tables, row)[int.widen(field)])? {
-            record_slot(mut p, i, child, mut d)?
-        }
+    if read && !target.empty {
+        charge(mut d, 32)?
+        list.push(mut t.reads, target.node)
+    }
+    if write {
+        charge(mut d, 32)?
+        list.push(
+            mut t.writes,
+            if whole {
+                node_root(p, u, target.node)
+            } else {
+                target.node
+            },
+        )
     }
     Ok(())
 }
@@ -449,9 +742,6 @@ fn touch_partial(
         let next = SlotAt(parent: node, step: StepField(field))
         node = option.unwrap(child_at(p.ids, p.paths, node, next))
     }
-    if let Some(id) = map.get(p.partial_records, node) && p.empty[int.widen(id)] != 0 {
-        return Ok(())
-    }
     charge(mut d, 32)?
     if effect == NeedsInput {
         list.push(mut t.reads, node)
@@ -466,6 +756,7 @@ fn touches(
     m: Module,
     b: LocalBody,
     p: Places,
+    u: Unwritten,
     effects: InitEffects,
     inst: Instruction,
     mut t: Touched,
@@ -475,9 +766,9 @@ fn touches(
     let op = inst.opcode
     let r = view inst.operands.refs
     match op {
-        11 => touch_place(p, r[0], mut t, false, false, false, mut d)?,
-        12 | 24 => touch_place(p, r[1], mut t, true, false, false, mut d)?,
-        13 | 25 | 42 | 54 => touch_place(p, r[0], mut t, false, true, false, mut d)?,
+        11 => touch_place(p, u, r[0], mut t, false, false, false, mut d)?,
+        12 | 24 => touch_place(p, u, r[1], mut t, true, false, false, mut d)?,
+        13 | 25 | 42 | 54 => touch_place(p, u, r[0], mut t, false, true, false, mut d)?,
         14 | 15 => {
             charge(mut d, 8)?
             reset = Some(int.widen(r[0].id))
@@ -497,7 +788,7 @@ fn touches(
                 0u64
             }
             if closure {
-                touch_place(p, call.row.refs[0], mut t, true, false, false, mut d)?
+                touch_place(p, u, call.row.refs[0], mut t, true, false, false, mut d)?
             }
             for i in call.args .. call.results.start {
                 let arg = view call.row.refs[i]
@@ -506,14 +797,14 @@ fn touches(
                 }
                 let index = i - call.args
                 if index < dest {
-                    touch_place(p, arg, mut t, false, true, false, mut d)?
+                    touch_place(p, u, arg, mut t, false, true, false, mut d)?
                     continue
                 }
                 let k = index - dest + skip
                 let param = view sig.params[k]
                 if let Some(access) = partial_access(param) {
                     let indexed = p.addresses[int.widen(arg.id)].slot.indexed
-                    touch_place(p, arg, mut t, indexed, false, false, mut d)?
+                    touch_place(p, u, arg, mut t, indexed, false, false, mut d)?
                     if indexed {
                         continue
                     }
@@ -528,33 +819,39 @@ fn touches(
                         touch_partial(p, base, access.writes[j], effect, mut t, mut d)?
                     }
                 } else {
+                    // A runtime operation only writes the row it answers in. What a table's
+                    // row is lent besides its answer, that row reads.
                     let write = is_mut_place(param)
-                    touch_place(p, arg, mut t, !write, write, false, mut d)?
+                    let read = !write
+                        || raw[call.row.start] != 2
+                        || source.recipe_operations.channel_batch_op(runtime_tag(raw, call))
+                        || k > 0 && source.recipe_operations.row_call(runtime_tag(raw, call))
+                    touch_place(p, u, arg, mut t, read, write, false, mut d)?
                 }
             }
         },
-        18 => touch_place(p, r[1], mut t, false, true, true, mut d)?,
+        18 => touch_place(p, u, r[1], mut t, false, true, true, mut d)?,
         22 | 44 => {
-            touch_place(p, r[1], mut t, true, false, false, mut d)?
-            touch_place(p, r[0], mut t, false, true, false, mut d)?
+            touch_place(p, u, r[1], mut t, true, false, false, mut d)?
+            touch_place(p, u, r[0], mut t, false, true, false, mut d)?
         },
-        23 => touch_place(p, r[2], mut t, true, true, false, mut d)?,
-        31 => touch_place(p, r[0], mut t, true, false, false, mut d)?,
+        23 => touch_place(p, u, r[2], mut t, true, true, false, mut d)?,
+        31 => touch_place(p, u, r[0], mut t, true, false, false, mut d)?,
         55 => {
             if list.len(r) > 1 && r[1].kind == AddressRef {
                 let frame = raw[r[0].end] == 8
-                touch_place(p, r[1], mut t, !frame, frame, frame, mut d)?
+                touch_place(p, u, r[1], mut t, !frame, frame, frame, mut d)?
             }
-            touch_place(p, r[0], mut t, false, true, false, mut d)?
+            touch_place(p, u, r[0], mut t, false, true, false, mut d)?
         },
         56 | 59 => {
-            touch_place(p, r[1], mut t, true, op == 59, false, mut d)?
-            touch_place(p, r[0], mut t, true, true, false, mut d)?
+            touch_place(p, u, r[1], mut t, true, op == 59, false, mut d)?
+            touch_place(p, u, r[0], mut t, true, true, false, mut d)?
         },
         57 | 58 => {
-            touch_place(p, r[0], mut t, true, true, false, mut d)?
+            touch_place(p, u, r[0], mut t, true, true, false, mut d)?
             if op == 57 {
-                touch_place(p, r[1], mut t, false, true, false, mut d)?
+                touch_place(p, u, r[1], mut t, false, true, false, mut d)?
             }
         },
         _ => {},
@@ -562,22 +859,25 @@ fn touches(
     Ok(reset)
 }
 
-// Some paths of one slot, as the bits of one word of a set of paths.
-type PathBits {
-    word: u64,
-    bits: u64,
-}
-
 type Writes {
-    by_slot: Few,
-    slot_bits: List[List[PathBits]],
     touched: Touched,
     insts: List[Touch],
-    flags: List[Option[u64]],
+    cases: List[List[PathBits]],
     constants: Bytes,
-    flag_slots: Bytes,
+    // The flag, plus one, that each value was read from where no later step of its
+    // block writes that flag before the end.
+    flags: List[u32],
+    guards: List[u64],
+    // The flag, plus one, that each slot keeps.
+    guard_of: List[u32],
     words: u64,
-    guarded: bool,
+}
+
+// The state at a point: a word per 64 places, then for every flag that a branch reads
+// what is written whenever that flag is true. Its last word is all ones while the flag
+// cannot be true, and then no other word of it matters.
+fn state_words(w: Writes) -> u64 {
+    w.words + list.len(w.guards) * (w.words + 1)
 }
 
 fn write_facts(
@@ -585,44 +885,26 @@ fn write_facts(
     m: Module,
     b: LocalBody,
     p: Places,
+    u: Unwritten,
     effects: InitEffects,
     mut d: Debit,
 ) -> Result[Writes, AdmissionError] {
     let slots = list.len(b.slots)
     let values = list.len(b.values)
     let count = list.len(b.instructions)
-    let words = (list.len(p.paths) + 63) / 64
-    charge(mut d, slots * 25 + values * 17 + count * 72)?
+    charge(mut d, slots * 4 + values * 5 + count * 88)?
     let mut w = Writes(
-        by_slot: few(slots),
-        slot_bits: list.with_capacity(slots),
         touched: Touched(reads: list.with_capacity(count), writes: list.with_capacity(count)),
         insts: list.with_capacity(count + 1),
-        flags: absent_ids(values),
+        cases: list.new(),
         constants: filled(values, 0),
-        flag_slots: filled(slots, 0),
-        words: words,
-        guarded: false,
+        flags: list.with_capacity(values),
+        guards: list.new(),
+        guard_of: list.with_capacity(slots),
+        words: list.len(u.ready),
     )
-    for i in 0u64 .. slots {
-        list.push(mut w.slot_bits, list.new())
-        if storage_type(raw, b.slots[i].place_at)? == Word(0) {
-            w.flag_slots[i] = 1
-        }
-    }
-    for i in 0u64 .. list.len(p.paths) {
-        let s = p.roots[i]
-        row(mut d, list.len(ids_at(w.by_slot, s)), 8)?
-        put_id(mut w.by_slot, s, i)
-        let n = list.len(w.slot_bits[s])
-        let bit = 1u64 << (i % 64)
-        if n > 0 && w.slot_bits[s][n - 1].word == i / 64 {
-            w.slot_bits[s][n - 1].bits = w.slot_bits[s][n - 1].bits | bit
-        } else {
-            charge(mut d, 16)?
-            list.push(mut w.slot_bits[s], PathBits(word: i / 64, bits: bit))
-        }
-    }
+    list.fill(mut w.flags, values, 0u32)
+    list.fill(mut w.guard_of, slots, 0u32)
     for inst in b.instructions {
         let r = view inst.operands.refs
         if inst.opcode == 0 {
@@ -631,40 +913,164 @@ fn write_facts(
             } else {
                 2u8
             }
-        } else if inst.opcode == 12 {
-            let a = view p.addresses[int.widen(r[1].id)].slot
-            if let Some(target) = a.target {
-                if target.flag && w.flag_slots[target.node] != 0 {
-                    w.flags[int.widen(r[0].id)] = Some(target.node)
-                }
-            }
         }
         let reads = list.len(w.touched.reads)
         let writes = list.len(w.touched.writes)
-        let reset = touches(raw, m, b, p, effects, inst, mut w.touched, mut d)?
-        list.push(mut w.insts, Touch(reads: reads, writes: writes, reset: reset))
+        let reset = touches(raw, m, b, p, u, effects, inst, mut w.touched, mut d)?
+        let mut case: Option[u64] = None
+        if inst.opcode == 25 && list.len(w.touched.writes) != writes {
+            let mut at = r[0].end
+            let open = case_fields(
+                raw,
+                m,
+                p,
+                u,
+                w.touched.writes[writes],
+                index(raw, mut at)?,
+                mut d,
+            )?
+            if !list.is_empty(open) {
+                charge(mut d, 24)?
+                case = Some(list.len(w.cases))
+                list.push(mut w.cases, take open)
+            }
+        }
+        list.push(mut w.insts, Touch(reads: reads, writes: writes, reset: reset, case: case))
     }
     list.push(
         mut w.insts,
-        Touch(reads: list.len(w.touched.reads), writes: list.len(w.touched.writes), reset: None),
+        Touch(
+            reads: list.len(w.touched.reads),
+            writes: list.len(w.touched.writes),
+            reset: None,
+            case: None,
+        ),
     )
     for block in b.blocks {
-        if block.term.opcode == 1 && option.is_some(w.flags[int.widen(block.term.row.refs[0].id)]) {
-            w.guarded = true
+        if block.term.opcode != 1 {
+            continue
+        }
+        let v = block.term.row.refs[0].id
+        let mut i = block.insts.end
+        while i > block.insts.start {
+            i -= 1
+            let inst = view b.instructions[i]
+            if inst.opcode != 12 || inst.operands.refs[0].id != v {
+                continue
+            }
+            let Some(target) = p.addresses[int.widen(inst.operands.refs[1].id)].slot.target else {
+                break
+            }
+            if !target.flag || rewritten(w, target.node, i + 1, block.insts.end) {
+                break
+            }
+            if w.guard_of[target.node] == 0 {
+                charge(mut d, 8)?
+                list.push(mut w.guards, target.node)
+                w.guard_of[target.node] = int.truncate(list.len(w.guards))
+            }
+            w.flags[int.widen(v)] = w.guard_of[target.node]
+            break
         }
     }
     Ok(take w)
 }
 
-fn apply_writes(w: Writes, i: u64, mut now: List[u64]) {
-    if let Some(slot) = w.insts[i].reset {
-        for part in w.slot_bits[slot] {
-            now[part.word] = now[part.word] & ~part.bits
+fn rewritten(w: Writes, node: u64, from: u64, to: u64) -> bool {
+    for i in from .. to {
+        if w.insts[i].reset == Some(node) {
+            return true
+        }
+        for j in w.insts[i].writes .. w.insts[i + 1].writes {
+            if w.touched.writes[j] == node {
+                return true
+            }
         }
     }
-    for j in w.insts[i].writes .. w.insts[i + 1].writes {
-        let k = w.touched.writes[j]
-        now[k / 64] = now[k / 64] | (1u64 << (k % 64))
+    false
+}
+
+fn set_places(u: Unwritten, k: u64, on: bool, mut now: List[u64], from: u64) {
+    if list.is_empty(u.below[k]) {
+        let bit = 1u64 << (k % 64)
+        now[from + k / 64] = if on {
+            now[from + k / 64] | bit
+        } else {
+            now[from + k / 64] & ~bit
+        }
+        return
+    }
+    for part in u.below[k] {
+        now[from + part.word] = if on {
+            now[from + part.word] | part.bits
+        } else {
+            now[from + part.word] & ~part.bits
+        }
+    }
+}
+
+fn apply_writes(w: Writes, u: Unwritten, b: LocalBody, i: u64, mut now: List[u64]) {
+    let touch = view w.insts[i]
+    for j in 0u64 .. list.len(w.guards) + 1 {
+        let from = if j == 0 {
+            0u64
+        } else {
+            w.words + (j - 1) * (w.words + 1)
+        }
+        if j != 0 && now[from + w.words] != 0 {
+            continue
+        }
+        if let Some(slot) = touch.reset {
+            set_places(u, slot, false, mut now, from)
+        }
+        for k in touch.writes .. w.insts[i + 1].writes {
+            set_places(u, w.touched.writes[k], true, mut now, from)
+        }
+        if let Some(c) = touch.case {
+            for part in w.cases[c] {
+                now[from + part.word] = now[from + part.word] & ~part.bits
+            }
+        }
+    }
+    if list.is_empty(w.guards) {
+        return
+    }
+    if let Some(slot) = touch.reset && w.guard_of[slot] != 0 {
+        flag_set(w, slot, 1, mut now)
+    }
+    for k in touch.writes .. w.insts[i + 1].writes {
+        let s = w.touched.writes[k]
+        if s >= u.slots || w.guard_of[s] == 0 {
+            continue
+        }
+        let inst = view b.instructions[i]
+        flag_set(
+            w,
+            s,
+            if inst.opcode == 13 {
+                w.constants[int.widen(inst.operands.refs[1].id)]
+            } else {
+                0u8
+            },
+            mut now,
+        )
+    }
+}
+
+// Sets the flag of a slot to a constant: 1 for false, 2 for true, 0 for either.
+fn flag_set(w: Writes, slot: u64, to: u8, mut now: List[u64]) {
+    let from = w.words + (int.widen(w.guard_of[slot]) - 1) * (w.words + 1)
+    for k in 0u64 .. w.words {
+        now[from + k] = if to == 1 {
+            0xffffffffffffffffu64
+        } else {
+            now[k]
+        }
+    }
+    now[from + w.words] = if to == 1 {
+        0xffffffffffffffffu64
+    } else {
+        0
     }
 }
 
@@ -690,9 +1096,6 @@ fn write_edge(
     now: List[u64],
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    if target == 0 {
-        return Ok(())
-    }
     if pass.visited[target] == 0 {
         charge(mut d, 8 * list.len(now))?
         pass.visited[target] = 1
@@ -706,14 +1109,19 @@ fn write_edge(
 
 fn solve_writes(
     w: Writes,
+    u: Unwritten,
     b: LocalBody,
-    guards: List[List[u64]],
     mut d: Debit,
 ) -> Result[WritePass, AdmissionError] {
     let n = list.len(b.blocks)
-    charge(mut d, 34 * n + 24 * w.words)?
+    let size = state_words(w)
+    charge(mut d, 34 * n + 24 * size)?
     let mut pass = WritePass(start: adjacency(n), visited: filled(n, 0), queued: filled(n, 0))
-    pass.start[0] = zeros(w.words)
+    let mut entry = zeros(size)
+    for s in w.guards {
+        flag_set(w, s, 1, mut entry)
+    }
+    pass.start[0] = take entry
     pass.visited[0] = 1
     pass.queued[0] = 1
     let mut scan = 0u64
@@ -724,19 +1132,17 @@ fn solve_writes(
             if let Some(target) = fail_target(b, b.instructions[i]) {
                 write_edge(mut pass, target, now, mut d)?
             }
-            apply_writes(w, i, mut now)
+            apply_writes(w, u, b, i, mut now)
         }
         let term = view block.term
         if term.opcode == 1 {
             let r = view term.row.refs
-            if let Some(s) = w.flags[int.widen(r[0].id)] {
+            let guard: u64 = int.widen(w.flags[int.widen(r[0].id)])
+            if guard != 0 {
+                let from = w.words + (guard - 1) * (w.words + 1)
                 let mut yes = clone(now)
                 for k in 0u64 .. w.words {
-                    if list.is_empty(guards) {
-                        yes[k] = 0xffffffffffffffffu64
-                    } else {
-                        yes[k] = yes[k] | guards[s][k]
-                    }
+                    yes[k] = yes[k] | now[from + k]
                 }
                 write_edge(mut pass, successor(b, r[1]), yes, mut d)?
             } else {
@@ -754,129 +1160,21 @@ fn solve_writes(
     Ok(take pass)
 }
 
-// A true flag proves only the writes common to all stores of true.
-// Unknown stores destroy the implication. Recompute the meet until flags
-// feeding other guarded blocks can no longer weaken one another.
-fn write_guards(
-    w: Writes,
-    b: LocalBody,
-    pass: WritePass,
-    mut d: Debit,
-) -> Result[List[List[u64]], AdmissionError] {
-    let n = list.len(b.slots)
-    charge(mut d, n * 25 + 16 * w.words)?
-    let mut next = adjacency(n)
-    let mut seen = filled(n, 0)
-    let zero = zeros(w.words)
-    for bi in 0u64 .. list.len(b.blocks) {
-        if pass.visited[bi] == 0 {
-            continue
-        }
-        let mut now = clone(pass.start[bi])
-        let block = view b.blocks[bi]
-        for i in block.insts.start .. block.insts.end {
-            let inst = view b.instructions[i]
-            for j in w.insts[i].writes .. w.insts[i + 1].writes {
-                let s = w.touched.writes[j]
-                if s >= n || w.flag_slots[s] == 0 {
-                    continue
-                }
-                let value = if inst.opcode == 13 {
-                    w.constants[int.widen(inst.operands.refs[1].id)]
-                } else {
-                    0u8
-                }
-                if value == 1 {
-                    continue
-                }
-                let proof = if value == 0 {
-                    view zero
-                } else {
-                    view now
-                }
-                if seen[s] == 0 {
-                    charge(mut d, 8 * w.words)?
-                    seen[s] = 1
-                    next[s] = clone(proof)
-                } else {
-                    let _ = meet_bits(mut next[s], proof)
-                }
-            }
-            apply_writes(w, i, mut now)
+fn is_written(u: Unwritten, now: List[u64], node: u64) -> bool {
+    if list.is_empty(u.below[node]) {
+        return (((now[node / 64] | u.ready[node / 64]) >> (node % 64)) & 1) != 0
+    }
+    for part in u.below[node] {
+        if (part.bits & ~(now[part.word] | u.ready[part.word])) != 0 {
+            return false
         }
     }
-    for i in 0u64 .. n {
-        if seen[i] == 0 && w.flag_slots[i] != 0 {
-            charge(mut d, 8 * w.words)?
-            next[i] = clone(zero)
-        }
-    }
-    Ok(take next)
-}
-
-// Only an entire record or all its nonempty fields suffice for a record
-// read. Interning gives every child a higher index than its parent.
-fn record_written(
-    raw: Bytes,
-    m: Module,
-    p: Places,
-    nodes: List[u64],
-    now: List[u64],
-    target: u64,
-    mut complete: Bytes,
-) -> Result[bool, AdmissionError] {
-    for k in nodes {
-        complete[k] = 0
-    }
-    let mut i = list.len(nodes)
-    while i != 0 {
-        i -= 1
-        let k = nodes[i]
-        if k < target {
-            break
-        }
-        let mut done = ((now[k / 64] >> (k % 64)) & 1) != 0
-        if !done {
-            if let Some(
-                t,
-            ) = map.get(p.partial_records, k) && !m.tables.types[int.widen(t)].is_variant {
-                let fields = view fields_of(m.tables, m.tables.types[int.widen(t)])
-                done = true
-                for j in 0u64 .. list.len(fields) {
-                    if let Some(
-                        id,
-                    ) = inline_record(raw, fields[j])? && p.empty[int.widen(id)] != 0 {
-                        continue
-                    }
-                    let child = SlotAt(parent: k, step: StepField(int.narrow(j)))
-                    if let Some(n) = child_at(p.ids, p.paths, k, child) && complete[n] != 0 {
-                        continue
-                    }
-                    done = false
-                    break
-                }
-            } else {
-                done = complete[k] != 0
-            }
-        }
-        complete[k] = if done {
-            1u8
-        } else {
-            0u8
-        }
-        if let SlotAt(parent: parent, ..) = p.paths[k] && done {
-            complete[parent] = 1
-        }
-    }
-    Ok(complete[target] != 0)
+    true
 }
 
 fn check_reads(
-    raw: Bytes,
-    m: Module,
-    mut complete: Bytes,
     p: Places,
-    w: Writes,
+    u: Unwritten,
     now: List[u64],
     reads: List[u64],
     from: u64,
@@ -886,25 +1184,15 @@ fn check_reads(
 ) -> Result[(), AdmissionError] {
     for j in from .. to {
         let node = reads[j]
-        let mut found = false
-        let strict = option.is_some(map.get(p.partial_records, node))
-        let nodes = ids_at(w.by_slot, p.roots[node])
-        for k in nodes {
-            if ((now[k / 64] >> (k % 64)) & 1) != 0
-                && (place_contains(p, k, node) || (!strict && place_contains(p, node, k))) {
-                found = true
-                break
-            }
+        if is_written(u, now, node) {
+            continue
         }
-        if !found && strict {
-            found = record_written(raw, m, p, nodes, now, node, mut complete)?
+        let name = if node < u.first {
+            show_place(p, node)
+        } else {
+            "the result"
         }
-        if !found {
-            return Error(invalid_block(
-                f,
-                bi, "\(show_place(p, node)) is read on a path that does not write it",
-            ))
-        }
+        return Error(invalid_block(f, bi, "\(name) is read on a path that does not write it"))
     }
     Ok(())
 }
@@ -913,81 +1201,43 @@ fn written(
     raw: Bytes,
     m: Module,
     b: LocalBody,
+    sig: SignatureRow,
     p: Places,
     effects: InitEffects,
     f: u64,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    if list.is_empty(b.slots) {
+    let builds = option.is_some(sig_dest(sig))
+    if list.is_empty(b.slots) && !builds {
         return Ok(())
     }
     let held = d.decoded
-    let w = write_facts(raw, m, b, p, effects, mut d)?
-    let mut complete: Bytes = []
-    if !map.is_empty(p.partial_records) {
-        charge(mut d, list.len(p.paths))?
-        complete = filled(list.len(p.paths), 0)
-    }
-    let mut guards: List[List[u64]] = list.new()
-    let base = d.decoded
-    loop {
-        let pass = solve_writes(w, b, guards, mut d)?
-        if w.guarded {
-            let at = d.decoded
-            let next = write_guards(w, b, pass, mut d)?
-            if next != guards {
-                guards = take next
-                d.decoded = base + (d.decoded - at)
-                continue
-            }
-            d.decoded = at
+    let u = unwritten_places(raw, m, b, sig, p, mut d)?
+    let w = write_facts(raw, m, b, p, u, effects, mut d)?
+    let pass = solve_writes(w, u, b, mut d)?
+    for bi in 0u64 .. list.len(b.blocks) {
+        if pass.visited[bi] == 0 {
+            continue
         }
-        for bi in 0u64 .. list.len(b.blocks) {
-            if pass.visited[bi] == 0 {
-                continue
-            }
-            let mut now = clone(pass.start[bi])
-            let block = view b.blocks[bi]
-            for i in block.insts.start .. block.insts.end {
-                check_reads(
-                    raw,
-                    m,
-                    mut complete,
-                    p,
-                    w,
-                    now,
-                    w.touched.reads,
-                    w.insts[i].reads,
-                    w.insts[i + 1].reads,
-                    f,
-                    bi,
-                )?
-                apply_writes(w, i, mut now)
-            }
-            if block.term.opcode == 5 {
-                for r in block.term.row.refs {
-                    if r.kind != AddressRef {
-                        continue
-                    }
-                    let mut t = Touched(reads: list.new(), writes: list.new())
-                    touch_place(p, r, mut t, true, false, false, mut d)?
-                    check_reads(
-                        raw,
-                        m,
-                        mut complete,
-                        p,
-                        w,
-                        now,
-                        t.reads,
-                        0,
-                        list.len(t.reads),
-                        f,
-                        bi,
-                    )?
+        let mut now = clone(pass.start[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            check_reads(p, u, now, w.touched.reads, w.insts[i].reads, w.insts[i + 1].reads, f, bi)?
+            apply_writes(w, u, b, i, mut now)
+        }
+        if block.term.opcode == 3 && builds && !is_written(u, now, u.first) {
+            return Error(invalid_block(f, bi, "returns without writing all of its result"))
+        }
+        if block.term.opcode == 5 {
+            for r in block.term.row.refs {
+                if r.kind != AddressRef {
+                    continue
                 }
+                let mut t = Touched(reads: list.new(), writes: list.new())
+                touch_place(p, u, r, mut t, true, false, false, mut d)?
+                check_reads(p, u, now, t.reads, 0, list.len(t.reads), f, bi)?
             }
         }
-        break
     }
     d.decoded = held
     Ok(())
