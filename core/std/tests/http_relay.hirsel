@@ -565,11 +565,28 @@ fn pooled_route(
     Ok(Reply(take reply))
 }
 
+fn made_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _s: PoolProbe,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let write: std.http.BodyWriter = fn(
+        mut _buf: Bytes,
+        flush: scoped fn(Bytes) -> bool waits,
+    ) -> bool waits {
+        flush(b"the first event, past the prefix buffer")
+            && flush(b"the second one, a little longer than that")
+    }
+    Ok(Reply(std.http.response_unmeasured(200, take write)?))
+}
+
 fn pooled_server(take listener: Listener, tasks: Tasks, take s: PoolProbe) waits {
     let mut cfg = relay_config()
     cfg.handler_bytes = 131072
     let mut routes: std.router.Builder[PoolProbe] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/relay", std.router.raw(pooled_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/made", std.router.raw(made_route)))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let (err, _sink) = std.sim.io.capture_stderr(bytes 1024, None)
@@ -639,6 +656,70 @@ fn pooled_framing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         result.unwrap(task.join(take up))
         assert(channel.depth(leases) == 0)
     }
+    true
+}
+
+// Reads one reply, false if any receive stops inside a chunk. No chunk's data holds a CRLF.
+fn receives_whole_chunks(n: Net, c: Clock, addr: Addr, request: Bytes) -> bool waits {
+    let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = At(c, after_ms(host.mono_ns(c), 750))
+    result.unwrap(std.net.send_all(mut output, request, b"", until))
+    let mut wire: Bytes = list.with_capacity(4096)
+    while reply_end(wire, false) == None {
+        let room = list.capacity(wire) - list.len(wire)
+        let got = result.unwrap(host.recv_bounded(mut input, mut wire, room, until))
+        if got == 0 || !list.ends_with(wire, b"\r\n") {
+            return false
+        }
+    }
+    let mut head = std.http1.head()
+    let mut body: Bytes = list.with_capacity(128)
+    std.http1.response(wire, mut head) == Complete
+        && dechunk(wire, head.end, mut body)
+        && body
+            == b"the first event, past the prefix bufferthe second one, a little longer than that"
+}
+
+// RFC 9112 §7.1 ends a chunk with a CRLF. A small chunk leaves in one send, so a client that
+// is already waiting never gets its data without that CRLF: relayed from a dialled upstream,
+// relayed from a pooled one, and made by a body writer.
+fn small_chunks_arrive_whole(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut steps: List[Step] = list.new()
+    for piece in [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        b"27\r\nthe first event, past the prefix buffer\r\n",
+        b"29\r\nthe second one, a little longer than that\r\n",
+        b"0\r\n\r\n",
+    ] {
+        list.push(mut steps, Send(std.http.copy_bytes(piece)))
+        list.push(mut steps, Pause(10))
+    }
+    let dialled = harness(n, c, tasks, clone(steps), 1000)
+    let relay = b"GET /relay HTTP/1.1\r\nHost: a\r\n\r\n"
+    let whole_dialled = receives_whole_chunks(n, c, dialled.proxy, relay)
+    finish(take dialled)
+    let local = std.net.localhost(0)
+    let (backend, origin) = result.unwrap(host.listen(n, local, 2))
+    let (listener, addr) = result.unwrap(host.listen(n, local, 2))
+    let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
+    let script = one_script(take steps)
+    let up = task.spawn(tasks, bytes 65536, take backend, c, take script, take tx, upstream)
+    let (
+        returned,
+        _leases,
+    ): (
+        Sender[Box[std.http_client.Connection]],
+        Receiver[Box[std.http_client.Connection]],
+    ) = channel.new(1)
+    let s = PoolProbe(n, c, origin, returned: take returned)
+    let serving = task.spawn(tasks, bytes 2097152, take listener, tasks, take s, pooled_server)
+    let whole_pooled = receives_whole_chunks(n, c, addr, relay)
+    let whole_made = receives_whole_chunks(n, c, addr, b"GET /made HTTP/1.1\r\nHost: a\r\n\r\n")
+    let _ = std.task.cancel_join(take serving)
+    result.unwrap(task.join(take up))
+    assert((whole_dialled, whole_pooled, whole_made) == (true, true, true))
     true
 }
 
