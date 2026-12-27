@@ -30,6 +30,7 @@ decoded again, because two encoders may choose different matches; `compressed_ra
 ## Reading the numbers
 
 The C reader accepts only what this archive needs: files and directories with ustar headers. The
-Hirsel reader also handles long names, extended headers and links, refuses unsafe paths, and now
-returns body offsets into the immutable archive input. The timed extraction path copies each body
-once into its output, matching the C peer.
+Hirsel reader also handles long names, extended headers and links, refuses unsafe paths, and lends
+each body from the archive input. The timed extraction path copies each body once into its output,
+matching the C peer. The Hirsel writer streams through one buffer to a sink, which here appends to
+the output, so it copies each small body twice where the C writer copies it once.
