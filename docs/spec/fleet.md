@@ -948,7 +948,11 @@ can request local founder placement, which also verifies its Catalog attestation
     `move_existing: true` moves the App with all its created Places, and a move of only some of
     them is refused as `AffinitySplit`. A drain shows the App's reason for each of them. A created
     Place that its host asks for while the App moves gets no number until the App rests on the host
-    that asks; the host repeats the want.
+    that asks; the host repeats the want. A created Place that a move ended early left on another
+    host is brought back to its App by the next drain or `MoveUnit`: only the members that are
+    away move and need slots. A created Place whose start the controller does not hold is refused
+    as `StartMissing(place)`. A created Place still waiting for its fork is never started empty:
+    a repeated ensure stays open until the fork seats it.
   - *Soft preference.* `PreferSameHost` prefers the anchor's host while below
     `fleet.place.score_max_ppm` when capacity allows, degrades gracefully to the next best
     eligible host when capacity, health or drain forces separation, and never blocks failover
@@ -960,7 +964,9 @@ can request local founder placement, which also verifies its Catalog attestation
   `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
   `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`,
   `fleet_moves_an_app_and_its_created_places_together_or_not_at_all`,
-  `created_places_join_the_unit_of_their_own_app`, and
+  `created_places_join_the_unit_of_their_own_app`,
+  `fleet_brings_a_created_place_that_an_ended_move_left_behind_to_its_app`,
+  `fleet_never_starts_empty_a_birth_that_waits_for_a_fork`, and
   `fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully`.
 - **Whole-core admission.** Each live Place row persists `CoreAllowances { dedicated: u32 }`
   (default zero). Positive demand requires `Room::Process`. Fleet refuses

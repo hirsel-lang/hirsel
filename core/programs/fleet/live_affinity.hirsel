@@ -610,7 +610,52 @@ pub fn request_co_move(
     Ok(take attempts)
 }
 
-/// The rows that give every one of `places` a permit for `target`, for one commit.
+/// The members of `unit` that do not rest on `target` yet. A move that ended early may have left
+/// some there.
+fn unit_away(
+    c: Control,
+    db: store.Db,
+    unit: List[u64],
+    target: u64,
+) -> Result[List[u64], MoveError] waits {
+    let mut away: List[u64] = list.new()
+    for p in unit {
+        let rests = match live_place_row(c, db, p)? {
+            Some(
+                row,
+            ) => row.kernel.incumbent_node == target && list.len(row.kernel.open_permits) == 0u64,
+            None => false,
+        }
+        if !rests {
+            list.push(mut away, p)
+        }
+    }
+    Ok(take away)
+}
+
+fn start_missing_words(place: u64) -> String {
+    "nothing says what the created Place \(place) starts from; remove it and create it again"
+}
+
+/// Whether another host could start the created Place of `row`.
+fn check_birth_start(c: Control, db: store.Db, row: PlaceRow) -> Result[(), MoveError] waits {
+    let Some(scope) = view row.scope else {
+        return Ok(())
+    }
+    let Some(at) = place_scope_identity(scope) else {
+        return Ok(())
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let start = store.get(reader, store.snapshot(db), c.tables.identities.starts, at)
+        ?=> |_| Storage
+    if option.is_none(start) {
+        return Error(StartMissing(row.kernel.place_id))
+    }
+    Ok(())
+}
+
+/// The rows that give every one of `places` that is not on `target` a permit for it, for one
+/// commit.
 fn prepare_co_move(
     mut c: Control,
     mut d: Deliveries,
@@ -634,6 +679,10 @@ fn prepare_co_move(
         return Error(InvalidRequest)
     }
     std.list.sort_ordered(mut unique)
+    unique = unit_away(c, db, unique, target)?
+    if list.len(unique) == 0u64 {
+        return Error(Busy)
+    }
     let _ = permit_admission(mut c, mut db, hub)?
     let Some(m) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
@@ -664,6 +713,7 @@ fn prepare_co_move(
             return Error(UpgradeOpen)
         }
         check_move_affinity(c, db, p, row, target, co_moving)?
+        check_birth_start(c, db, row)?
         let Some(
             next_demand,
         ) = combine_net_allowances(unit_demand, effective_net_allowances(row.net_allowances)) else {
@@ -799,6 +849,10 @@ fn note_drain_start(
                 note_drain_wait(mut c, unit, slots_words(target, missing, list.len(unit)))
                 return Ok(())
             }
+            if let StartMissing(place) = why {
+                note_drain_wait(mut c, unit, start_missing_words(place))
+                return Ok(())
+            }
             note_drain_wait(mut c, unit, "node \(target): \(move_error_kind(why))")
         },
     }
@@ -930,6 +984,27 @@ fn drain_prepared(
     Ok(true)
 }
 
+/// The host that already has another part of the unit, so that both parts end up there.
+fn partner_host(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    unit: List[u64],
+    leaving: u64,
+) -> Result[Option[u64], MoveError] waits {
+    for p in unit {
+        if let Some(row) = live_place_row(c, db, p)? {
+            let node = row.kernel.incumbent_node
+            if node != leaving
+                && list.len(row.kernel.open_permits) == 0u64
+                && eligible(c, hub, node) {
+                return Ok(Some(node))
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn drain_start_step(
     mut c: Control,
     mut d: Deliveries,
@@ -953,9 +1028,11 @@ fn drain_start_step(
         if m.status != Draining {
             continue
         }
-        // The App stands for the Places it created.
-        if option.is_some(birth_app(c, db, row)?) {
-            continue
+        // The App stands for the Places it created, but not for one that an ended move left here.
+        if let Some(app) = birth_app(c, db, row)? {
+            if app.kernel.incumbent_node == m.node {
+                continue
+            }
         }
         let unit = hard_unit_places(c, db, place)?
         if list.len(unit) > 1u64 {
@@ -963,31 +1040,34 @@ fn drain_start_step(
                 continue
             }
             let refusals = unit_refusals(c, db, unit)?
-            let Some(
-                target,
-            ) = destination_for_unit(
-                c,
-                hub,
-                m.node,
-                row.room,
-                list.len(unit),
-                unit_demand,
-                cores,
-                refusals,
-            ) else {
+            let chosen = match partner_host(c, db, hub, unit, m.node)? {
+                Some(node) => Some(node),
+                None => destination_for_unit(
+                    c,
+                    hub,
+                    m.node,
+                    row.room,
+                    list.len(unit),
+                    unit_demand,
+                    cores,
+                    refusals,
+                ),
+            }
+            let Some(target) = chosen else {
                 let why = no_host_words(c, hub, m.node, list.len(unit), refusals)
                 note_drain_wait(mut c, unit, why)
                 continue
             }
             drain_starts += 1
             c.drain_from = place
-            if !drain_prepared(mut c, mut db, hub, unit, target)? {
+            let away = unit_away(c, db, unit, target)?
+            if !drain_prepared(mut c, mut db, hub, away, target)? {
                 continue
             }
             let started = request_co_move(mut c, mut d, mut db, hub, unit, target)
             note_drain_start(
                 mut c,
-                unit,
+                away,
                 target,
                 match started {
                     Ok(_) => None,
