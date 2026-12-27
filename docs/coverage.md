@@ -40,7 +40,7 @@ hirsel test --all --coverage
 pass executed local/app@1/grades/high (2.072 ms)  coverage 2 fn, 1 arms
 test result: 1 passed, 0 failed, 0 timed out, 0 cached, 0 not run
 coverage: functions 2/3, arms 1/4
-  grades.hirsel:2:8 local/app@1/grades/grade@37-48.0:no arm not taken
+  grades.hirsel:2:8 local/app@1/grades/grade@37-48.0:no other arm taken
   grades.hirsel:9:4 local/app@1/grades/spare#e never entered
   grades.hirsel:10:8 local/app@1/grades/spare@30-36.0:no function not entered
   grades.hirsel:10:8 local/app@1/grades/spare@30-36.0:yes function not entered
@@ -117,13 +117,14 @@ hirsel test core --all --coverage --filter /prop/ \
 
 **The summary** gives sites reached and sites in total: `functions 2/3, arms 1/4`.
 
-**Unreached sites** follow, each with its position, its key and one of three states:
+**Unreached sites** follow, each with its position, its key and one of four states:
 
 | State | Means |
 |---|---|
 | `never entered` | no test called the function |
 | `function not entered` | the arm belongs to a function that no test called |
-| `arm not taken` | the function ran, but the decision never went this way |
+| `decision not reached` | the function ran, but no test evaluated this decision |
+| `other arm taken` | tests evaluated the decision and always went the other way |
 
 A function's key is `PATH#e`. An arm's key is `PATH@START-END.N:yes` or `:no`. `START` and `END`
 are the byte offsets of the decision from the function's name, so an edit elsewhere in the file
