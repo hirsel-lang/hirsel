@@ -248,6 +248,15 @@ fn md_source() -> String {
     #|    cell.get(at)
     #|}
     #|fn polite(n: u64) { if n == 5 { task.check_cancel() } }
+    #|fn woven(n: u64) -> u32 {
+    #|    let low: Simd[u32, 8] = simd.splat(3u32)
+    #|    let high: Simd[u32, 8] = simd.from([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])
+    #|    let first = if n > 3 { simd.wrapping_add(low, high) } else { high }
+    #|    let last = if n > 5 { first } else { simd.wrapping_add(first, high) }
+    #|    let mut xs: List[u32] = [0u32; 8]
+    #|    list.set_lanes(mut xs, 0, last)
+    #|    xs[0]
+    #|}
     #|fn swapped(mut a: Pair, mut b: Pair) -> u64 {
     #|    let old = a
     #|    a = b
@@ -362,21 +371,248 @@ fn md_inside(g: hcompiler.ir.Body) -> Result[(), String] {
     Ok(())
 }
 
-// Each jump of the recipe carries the recipe's values in its order: a native value has the
-// number of the recipe's.
+// How many whole native values stand for a value of `lane`, or None for one that is a word.
+fn md_wholes(lane: u8) -> Option[u64] {
+    if lane < 13 {
+        None
+    } else if (lane >= 21 && lane <= 28) || lane == 30 || lane == 32 {
+        Some(2)
+    } else {
+        Some(1)
+    }
+}
+
+fn md_pool(g: hcompiler.ir.Body, r: hcompiler.ir.Range) -> List[u32] {
+    let mut out: List[u32] = []
+    for i in r.start .. r.start + r.len {
+        list.push(mut out, g.pool[int.widen(i)].id)
+    }
+    out
+}
+
+fn md_follow(g: hcompiler.ir.Body, t: hcompiler.ir.Terminator) -> List[hcompiler.ir.Edge] {
+    let mut out: List[hcompiler.ir.Edge] = []
+    match t {
+        Jump(e) => list.push(mut out, g.edges[int.widen(e.id)]),
+        Branch(yes: yes, no: no, ..) => {
+            list.push(mut out, g.edges[int.widen(yes.id)])
+            list.push(mut out, g.edges[int.widen(no.id)])
+        },
+        Switch(arms: arms, otherwise: otherwise, ..) => {
+            for i in arms.start .. arms.start + arms.len {
+                list.push(mut out, g.edges[int.widen(g.arms[int.widen(i)].edge.id)])
+            }
+            list.push(mut out, g.edges[int.widen(otherwise.id)])
+        },
+        hcompiler.ir.Raise(..)
+            | hcompiler.ir.Return(..)
+            | hcompiler.ir.Propagate
+            | hcompiler.ir.Unreachable => {},
+    }
+    out
+}
+
+// The terminators that leave recipe block `i` for a block of the recipe. The blocks its
+// translation adds are numbered after the recipe's.
+fn md_exits(g: hcompiler.ir.Body, count: u64, i: u64) -> List[hcompiler.ir.Terminator] {
+    let mut out: List[hcompiler.ir.Terminator] = []
+    let mut reached: List[u64] = [i]
+    let mut at = 0u64
+    while at < list.len(reached) {
+        let term = g.blocks[reached[at]].term
+        at += 1
+        let mut leaves = false
+        for e in md_follow(g, term) {
+            let to: u64 = int.widen(e.target.id)
+            if to < count {
+                leaves = true
+            } else if !list.contains(reached, to) {
+                list.push(mut reached, to)
+            }
+        }
+        if leaves {
+            list.push(mut out, term)
+        }
+    }
+    out
+}
+
+// Where `v` is made, and the place it is read from if it is read.
+fn md_made(g: hcompiler.ir.Body, v: u32) -> Option[(u64, Option[(u32, u64)])] {
+    for i in 0u64 .. list.len(g.insts) {
+        match g.insts[i] {
+            Read(result: to, address: a) if to.id == v => {
+                let row = g.addresses[int.widen(a.id)]
+                if let hcompiler.ir.ValueBase(base) = row.base {
+                    if row.steps.len == 1 {
+                        if let Lane(offset: o, ..) = g.steps[int.widen(row.steps.start)] {
+                            return Some((i, Some((base.id, int.widen(o)))))
+                        }
+                    }
+                }
+                return Some((i, None))
+            },
+            hcompiler.ir.Call(call: c) => {
+                if list.contains(md_pool(g, g.calls[int.widen(c.id)].results), v) {
+                    return Some((i, None))
+                }
+            },
+            hcompiler.ir.Read(..)
+                | hcompiler.ir.Const(..)
+                | hcompiler.ir.Literal(..)
+                | hcompiler.ir.Binary(..)
+                | hcompiler.ir.Compare(..)
+                | hcompiler.ir.Place(..)
+                | hcompiler.ir.Locate(..)
+                | hcompiler.ir.Store(..)
+                | hcompiler.ir.Drop(..)
+                | hcompiler.ir.Tick(..) => {},
+        }
+    }
+    None
+}
+
+// Whether `ids` are the vector `r`: the parameters that took it, or its halves in the order the
+// block made or read them.
+fn md_vector(
+    lb: admission.publication.LocalBody,
+    g: hcompiler.ir.Body,
+    taken: Map[u32, List[u32]],
+    r: u32,
+    ids: List[u32],
+) -> bool {
+    if let Some(want) = map.get(taken, r) {
+        return want == ids
+    }
+    let mut last: Option[(u64, Option[(u32, u64)])] = None
+    for v in ids {
+        if v < g.packed.start || v >= g.packed.start + g.packed.len {
+            return false
+        }
+        let Some((at, place)) = md_made(g, v) else {
+            return false
+        }
+        if let Some((base, _)) = place {
+            if int.widen(base) < list.len(lb.lanes)
+                && md_wholes(lb.lanes[int.widen(base)]) != None
+                && base != r {
+                return false
+            }
+        }
+        if let Some((before, from)) = last {
+            let follows = match (from, place) {
+                (Some((x, lo)), Some((y, hi))) => x == y && hi == lo + 16,
+                (None, None) => before <= at,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
+            if !follows {
+                return false
+            }
+        }
+        last = Some((at, place))
+    }
+    true
+}
+
+// Whether the native values `ids` are the recipe's `refs`, in its order. A word has the number
+// of the recipe's.
+fn md_same(
+    lb: admission.publication.LocalBody,
+    g: hcompiler.ir.Body,
+    taken: Map[u32, List[u32]],
+    refs: List[admission.publication.Reference],
+    ids: List[u32],
+) -> bool {
+    let mut at = 0u64
+    for r in refs {
+        let wholes = md_wholes(lb.lanes[int.widen(r.id)])
+        let n = option.unwrap_or(wholes, 1)
+        if at + n > list.len(ids) {
+            return false
+        }
+        let part = list.slice(ids, at, at + n)
+        at += n
+        if wholes == None {
+            if part[0] != r.id {
+                return false
+            }
+        } else if !md_vector(lb, g, taken, r.id, part) {
+            return false
+        }
+    }
+    at == list.len(ids)
+}
+
+// Each block of the recipe takes its parameters and leaves for its successors as the recipe
+// says: the same tests, targets and values in the same order.
 fn md_carried(a: Admitted, f: u64, g: hcompiler.ir.Body) -> Result[(), String] {
     let Some(lb) = view a.module.functions[f].body else {
         return Ok(())
     }
-    for e in 0u64 .. list.len(lb.edges) {
-        let refs = view lb.edges[e].refs
-        let args = g.edges[e].args
-        let mut same = int.widen(args.len) + 1 == list.len(refs)
-        for i in 1u64 .. list.len(refs) {
-            same = same && g.pool[int.widen(args.start) + i - 1].id == refs[i].id
+    let mut taken: Map[u32, List[u32]] = map.new()
+    for i in 1u64 .. list.len(lb.blocks) {
+        let refs = view lb.blocks[i].params.refs
+        let ids = md_pool(g, g.blocks[i].params)
+        let mut at = 0u64
+        for r in refs {
+            let wholes = md_wholes(lb.lanes[int.widen(r.id)])
+            let end = at + option.unwrap_or(wholes, 1)
+            if wholes != None && end <= list.len(ids) {
+                map.insert(mut taken, r.id, clone(list.slice(ids, at, end)))
+            }
+            at = end
         }
-        if !same {
-            return Error("e\(e) does not carry the values of the recipe")
+        if !md_same(lb, g, taken, refs, ids) {
+            return Error("b\(i) does not take the values of the recipe")
+        }
+    }
+    for i in 0u64 .. list.len(lb.blocks) {
+        let term = view lb.blocks[i].term
+        let refs = view term.row.refs
+        let from = match term.opcode {
+            0 => 0u64,
+            1 | 2 => 1u64,
+            _ => list.len(refs),
+        }
+        let exits = md_exits(g, list.len(lb.blocks), i)
+        if from == list.len(refs) {
+            if !list.is_empty(exits) {
+                return Error("b\(i) goes on where the recipe ends")
+            }
+            continue
+        }
+        if list.len(exits) != 1 {
+            return Error("b\(i) leaves \(list.len(exits)) times")
+        }
+        let tested = match exits[0] {
+            Branch(condition: v, ..) => term.opcode == 1 && v.id == refs[0].id,
+            Switch(value: v, arms: arms, ..) => {
+                let mut same = term.opcode == 2
+                    && v.id == refs[0].id
+                    && int.widen(arms.len) == list.len(term.arms)
+                for k in 0u64 .. list.len(term.arms) {
+                    same = same && g.arms[int.widen(arms.start) + k].key == term.arms[k]
+                }
+                same
+            },
+            Jump(_) => term.opcode == 0,
+            hcompiler.ir.Raise(..)
+                | hcompiler.ir.Return(..)
+                | hcompiler.ir.Propagate
+                | hcompiler.ir.Unreachable => false,
+        }
+        let onward = md_follow(g, exits[0])
+        if !tested || list.len(onward) != list.len(refs) - from {
+            return Error("b\(i) does not leave as the recipe does")
+        }
+        for k in 0u64 .. list.len(onward) {
+            let e = refs[from + k].id
+            let want = view lb.edges[int.widen(e)].refs
+            let carried = md_pool(g, onward[k].args)
+            if onward[k].target.id != want[0].id
+                || !md_same(lb, g, taken, list.slice(want, 1, list.len(want)), carried) {
+                return Error("e\(e) does not carry the values of the recipe")
+            }
         }
     }
     Ok(())
