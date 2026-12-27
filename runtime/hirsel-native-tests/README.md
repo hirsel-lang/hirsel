@@ -73,6 +73,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [reactor](../hirsel-rt-reactor/README.md) | Static epoll and io_uring consumers. Both backends must work. |
 | [contained](../hirsel-rt-contained/README.md) | Build and run the checked guest client and static supervisor with a delegated user systemd unit. |
 | [profile](../hirsel-prof-native/README.md) | Darwin snapshot, CFI, ring laws and live child sampling with perf. |
+| [packed-recipes](packed_execution.hirsel) | Build the tests of `core/core` and `core/std` as packed recipes and run each one in its own process. Pass the CLI, then prefixes of test paths such as `local/coretests@1/list_laws`, or none for every test. Needs `rt-build` and `sim.shell` in `$d`. Prints every test that did not pass and a count of each reason, and writes every result to `$d/packed-recipes.txt`. A test whose grants the packed runner does not give is `omitted` with their names. |
 | [frames](archive.hirsel) | Build and run the packed module fixture and write its binary output to `$d/frames`. |
 | [bounds](archive.hirsel) | Check guarded module reads, profiler history, capture lengths, refusal writes, recipe hashes, HPROF depths and decimal output with the Linux x86-64 archive. Pass the CLI path. |
 | [native-archive](../README.md) | Run both Linux slab and pool clients, then cross-link the Darwin clients. Pass `"$LIBSYSTEM_TBD"`. |
