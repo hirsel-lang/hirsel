@@ -16,6 +16,16 @@ type RegionBinding {
 type CarrierMemory {
     words: WordPaths,
     views: List[u64],
+    // Values lent whole, each tracked by the pointers it holds.
+    lent: List[u64],
+    // The tracked parts that no pointer leads to: a view of one ends with the value.
+    stored: List[u64],
+    // Of those, the inline arrays, which a lend copies whole.
+    arrays: List[u64],
+    // The values with storage of their own, which whoever may write to one can also show in it.
+    owns: List[u64],
+    // The places whose address is kept where a later step may write through it.
+    kept: List[u64],
     tracked: List[u64],
     inputs: List[RegionInput],
     bindings: List[RegionBinding],
@@ -27,6 +37,11 @@ fn empty_memory() -> CarrierMemory {
     CarrierMemory(
         words: take words,
         views: list.new(),
+        lent: list.new(),
+        stored: list.new(),
+        arrays: list.new(),
+        owns: list.new(),
+        kept: list.new(),
         tracked: list.new(),
         inputs: list.new(),
         bindings: list.new(),
@@ -216,6 +231,14 @@ fn index_carriers(
     }
     if carried_result(sig) != None {
         index_source_fields(raw, m, b, mut p.memory, mut d)?
+        for inst in b.instructions {
+            if let Some(at) = kept_place(raw, b, p, inst) {
+                for k in 0u64 .. list.len(ids_at(p.memory.words.names, at)) {
+                    let word = ids_at(p.memory.words.names, at)[k]
+                    let _ = add_word(mut p.memory.kept, word, mut d)?
+                }
+            }
+        }
     }
     region_inputs(raw, m, b, sig, mut p.memory, mut d)?
     for inst in b.instructions {
@@ -324,8 +347,14 @@ fn index_source_fields(
             continue
         }
         let root = intern_word_slot(mut mem.words, i, mut d)?
+        // A slot of an ordinary type may hold a value lent whole.
+        let whole = row_repr(raw, m.tables.types[int.widen(t)])? != 4
+        if whole {
+            let _ = add_word(mut mem.lent, root, mut d)?
+            let _ = add_word(mut mem.owns, root, mut d)?
+        }
         reserve_rows(mut d, mut space, 1, 24)?
-        list.push(mut pending, (t, root, false))
+        list.push(mut pending, (t, root, whole))
     }
     let mut at = 0u64
     while at < list.len(pending) {
@@ -338,18 +367,40 @@ fn index_source_fields(
         if word_is_cut(mem.words, parent) {
             return Error(InvalidCoreIr("cannot resolve a carried field path"))
         }
+        let mut plain = wrapped
         for c in 0u64 .. list.len(fixed_of(m.tables, shape).cases) {
             let fields = view fixed_of(m.tables, shape).cases[c]
             for j in fields.start .. fields.end {
                 let mut pos = fields_of(m.tables, shape)[j].start
                 let mut kind = byte(raw, mut pos)?
-                let borrowed = kind == 11 || wrapped
-                if kind == 11 {
+                let mut array = false
+                let mut borrowed = wrapped
+                while kind == 7 || kind == 11 {
+                    if kind == 7 {
+                        array = true
+                    } else {
+                        borrowed = true
+                    }
                     kind = byte(raw, mut pos)?
                 }
-                if kind != 1 && kind != 30 && (!borrowed || kind == 0) {
+                if !array && (kind == 0 || kind == 23) {
                     continue
                 }
+                let child = if kind == 1 {
+                    let id = index(raw, mut pos)?
+                    Some((id, row_repr(raw, m.tables.types[int.widen(id)])?))
+                } else {
+                    None
+                }
+                let reader = match child {
+                    Some((_, repr)) => repr == 4,
+                    None => kind == 30,
+                }
+                if !borrowed && !reader {
+                    let _ = add_word(mut mem.owns, parent, mut d)?
+                    continue
+                }
+                plain = false
                 let k: u32 = int.truncate(j - fields.start)
                 let step = if shape.is_variant {
                     StepCase(int.truncate(c), k)
@@ -360,74 +411,225 @@ fn index_source_fields(
                 if word_is_cut(mem.words, word) {
                     return Error(InvalidCoreIr("cannot resolve a carried field path"))
                 }
-                if kind == 1 {
-                    let child = index(raw, mut pos)?
-                    let row = view m.tables.types[int.widen(child)]
-                    // The view wrapper around a Result covers its payload,
-                    // not the tag. Index the active alternative separately.
-                    if !borrowed || row.is_variant || row_repr(raw, row)? == 4 {
+                if let Some((id, repr)) = child && !array {
+                    // The view wrapper around a value covers the pointers it holds, not
+                    // its tag, its scalars or the place it is copied to.
+                    let inner = view m.tables.types[int.widen(id)]
+                    if reader || inner.is_variant || repr == 0 {
+                        if borrowed {
+                            let _ = add_word(mut mem.lent, word, mut d)?
+                            let _ = add_word(mut mem.owns, word, mut d)?
+                        }
                         reserve_rows(mut d, mut space, 1, 24)?
-                        list.push(mut pending, (child, word, borrowed && row.is_variant))
+                        list.push(mut pending, (id, word, borrowed))
                         continue
                     }
                 }
+                let leads = match child {
+                    Some((_, repr)) => repr == 1 || repr == 3 && !wrapped,
+                    None => leads_away(kind),
+                }
+                if array || !leads {
+                    let _ = add_word(mut mem.stored, word, mut d)?
+                }
+                if array {
+                    let _ = add_word(mut mem.arrays, word, mut d)?
+                }
                 let _ = add_word(mut mem.views, word, mut d)?
             }
+        }
+        if plain {
+            let _ = add_word(mut mem.views, parent, mut d)?
         }
     }
     d.decoded -= space.capacity * 24
     Ok(())
 }
 
-fn unrelated_source(mem: CarrierMemory, unrelated: Bytes, addr: u64, carried: bool) -> bool {
-    let w = view mem.words
-    if list.is_empty(ids_at(w.names, addr)) {
+// Whether a field of this kind is a pointer, so what it leads to does not end with the field.
+fn leads_away(kind: u8) -> bool {
+    kind >= 2 && kind <= 6
+        || kind == 9
+        || kind == 10
+        || kind == 12
+        || kind == 13
+        || kind >= 19 && kind <= 22
+        || kind == 27
+        || kind >= 30 && kind <= 35
+}
+
+// Whether `name` is part of `word` itself, with no pointer between them.
+fn word_part(w: WordPaths, word: u64, name: u64) -> bool {
+    let mut at = name
+    while at != word {
+        let up = match w.paths[at] {
+            WordAt(parent: up, step: step) => {
+                if step == StepDeref {
+                    return false
+                }
+                up
+            },
+            WordHolder(..) | WordCut(..) | WordRootNode(_) => return false,
+        }
+        at = up
+    }
+    true
+}
+
+// Whether `name` is at or under `word`, or behind a pointer of the value that `word` is part of.
+fn word_reaches(w: WordPaths, word: u64, name: u64) -> bool {
+    if word_under(w, word, name) {
         return true
     }
-    for name in ids_at(w.names, addr) {
-        // An aggregate's own storage is never established by a successful
-        // write to its borrowed fields. A broad call needs the former.
-        let mut proven = false
-        let mut aggregate = false
-        for word in mem.views {
-            if word_under(w, word, name) {
-                if unrelated[word] != 0 {
-                    return true
-                }
-                proven = true
-            } else if word_under(w, name, word) {
-                aggregate = true
-                // Bit 2 represents an inactive variant, never evidence for
-                // a direct read or for a later change of discriminant.
-                if carried && unrelated[word] & 1 != 0 {
-                    return true
-                }
+    let mut at = name
+    while let Some(up) = word_parent(w, at) {
+        if let WordAt(step: StepDeref, ..) = w.paths[at] {
+            if up != word && word_under(w, up, word) {
+                return true
             }
         }
-        if !proven && !(carried && aggregate) && (aggregate || unrelated[name] != 0) {
+        at = up
+    }
+    false
+}
+
+// How a step passes on what a place holds: as part of a value whose pointers stay lent, as
+// a copy of the place, or by the place's address.
+type Passed: plain + key = InValue | ByCopy | ByAddress
+
+fn shows_own_bytes(mem: CarrierMemory, name: u64, passed: Passed) -> bool {
+    let w = view mem.words
+    for word in mem.stored {
+        if (word_part(w, word, name) || word_under(w, name, word))
+            && !(passed == ByCopy && list.contains(mem.arrays, word)) {
             return true
         }
     }
     false
 }
 
+fn unrelated_source(mem: CarrierMemory, unrelated: Bytes, addr: u64, passed: Passed) -> bool {
+    let w = view mem.words
+    if list.is_empty(ids_at(w.names, addr)) {
+        return true
+    }
+    for name in ids_at(w.names, addr) {
+        if passed != InValue && shows_own_bytes(mem, name, passed) {
+            return true
+        }
+        // A result may show what the pointers of a value lead to, never the value's own
+        // bytes. So its address counts only when the value is lent and nothing in it is stored.
+        let carried = passed == InValue || list.contains(mem.lent, name)
+        let mut proven = false
+        let mut aggregate = false
+        for word in mem.views {
+            if word_reaches(w, word, name) {
+                if unrelated[word] & (UNPROVEN | INACTIVE) != 0 {
+                    return true
+                }
+                proven = true
+            } else if word_under(w, name, word) {
+                aggregate = true
+                // The copy keeps the tag, so an inactive case does not matter.
+                if carried && unrelated[word] & UNPROVEN != 0 {
+                    return true
+                }
+            }
+        }
+        if !proven && !(carried && aggregate) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether an address kept elsewhere can write to this place.
+fn writes_later(mem: CarrierMemory, addr: u64) -> bool {
+    let w = view mem.words
+    for name in ids_at(w.names, addr) {
+        for word in mem.kept {
+            if word_overlaps(w, word, name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The place whose address an instruction keeps where a later step may write through it.
+// No step writes through a pointer it reads from a view field.
+fn kept_place(raw: Bytes, b: LocalBody, p: Places, inst: Instruction) -> Option[u64] {
+    let r = view inst.operands.refs
+    if inst.opcode == 13 && r[1].kind == ValueRef && b.lanes[int.widen(r[1].id)] == 12 {
+        if place_storage(p.addresses[int.widen(r[0].id)].walked.access) == ViewStorage {
+            return None
+        }
+        return Some(local_id(b, r[1]))
+    }
+    if inst.opcode == 55 && raw[r[0].end] == 8 {
+        return Some(local_id(b, r[1]))
+    }
+    None
+}
+
+// A callee that may write to a value can leave a view of the value's own storage in it. What
+// it stores from another argument is named by the signature.
+fn lend_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64) {
+    let w = view mem.words
+    for name in ids_at(w.names, addr) {
+        for word in mem.owns {
+            if word_overlaps(w, word, name) {
+                write_source(mem, mut unrelated, addr, true)
+                return
+            }
+        }
+    }
+}
+
+// The marks of a word. A result may show it where none but WHERE_ACTIVE is set.
+const UNPROVEN: u8 = 1
+
+const INACTIVE: u8 = 2
+
+// Copied with an enum whose case was not looked at: proven if the enum is in this one.
+const WHERE_ACTIVE: u8 = 4
+
 fn write_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64, bad: bool) {
     let w = view mem.words
-    let bits = if bad {
-        1u8
-    } else {
-        0u8
-    }
-    if !bad && list.len(ids_at(w.names, addr)) != 1 {
+    if !bad && (writes_later(mem, addr) || list.len(ids_at(w.names, addr)) != 1) {
         return
     }
     for name in ids_at(w.names, addr) {
-        unrelated[name] = bits
+        if !bad {
+            prove_source(mem, mut unrelated, name)
+            continue
+        }
         for word in mem.views {
-            if word_under(w, name, word) || bad && word_under(w, word, name) {
-                unrelated[word] = bits
+            if word_under(w, name, word) || word_reaches(w, word, name) {
+                unrelated[word] = UNPROVEN
             }
         }
+    }
+}
+
+fn prove_source(mem: CarrierMemory, mut unrelated: Bytes, name: u64) {
+    let w = view mem.words
+    for word in mem.views {
+        if !word_under(w, name, word) {
+            continue
+        }
+        let mut mark = 0u8
+        let mut at = word
+        while at != name {
+            let WordAt(parent: up, step: step) = w.paths[at] else {
+                break
+            }
+            if let StepCase(..) = step {
+                mark = WHERE_ACTIVE
+            }
+            at = up
+        }
+        unrelated[word] = mark
     }
 }
 
@@ -441,17 +643,21 @@ fn source_step(
     raw: Bytes,
     m: Module,
     b: LocalBody,
-    mem: CarrierMemory,
+    p: Places,
     inst: Instruction,
     mut unrelated: Bytes,
 ) -> Result[(), AdmissionError] {
+    let mem = view p.memory
     let t = inst.opcode
     let r = view inst.operands.refs
+    if let Some(at) = kept_place(raw, b, p, inst) {
+        write_source(mem, mut unrelated, at, true)
+    }
     if region_block(raw, inst) {
         unrelated[value_mark(mem, r[0])] = unrelated[value_mark(mem, r[inst.results])]
     } else if t == 12 {
         if r[0].kind == ValueRef && region_handle(raw, m, value_type(b, r[0].id)) {
-            let bad = unrelated_source(mem, unrelated, local_id(b, r[1]), false)
+            let bad = unrelated_source(mem, unrelated, local_id(b, r[1]), ByAddress)
             unrelated[value_mark(mem, r[0])] = if bad {
                 1
             } else {
@@ -495,17 +701,14 @@ fn source_step(
                     mem,
                     unrelated,
                     local_id(b, call.row.refs[call.args + dest + src - skip]),
-                    false,
+                    ByAddress,
                 ) {
                 write_source(mem, mut unrelated, out, true)
             }
         }
-        if dest == 0 {
-            return Ok(())
-        }
         let mut known = false
         for a in sig.anchors {
-            if a.held != 0 {
+            if a.held != 0 || dest == 0 {
                 continue
             }
             let src: u64 = int.widen(a.param)
@@ -514,12 +717,26 @@ fn source_step(
                 break
             }
             let input = local_id(b, call.row.refs[call.args + 1 + src - skip])
-            known = !unrelated_source(mem, unrelated, input, a.source == CARRIED_SOURCE)
+            let passed = if a.source == CARRIED_SOURCE {
+                InValue
+            } else {
+                ByAddress
+            }
+            known = !unrelated_source(mem, unrelated, input, passed)
             if !known {
                 break
             }
         }
-        write_source(mem, mut unrelated, local_id(b, call.row.refs[call.args]), !known)
+        for i in call.args + dest .. call.results.start {
+            let arg = view call.row.refs[i]
+            if writes_loan(sig.params[i - call.args - dest + skip])
+                && (arg.kind == AddressRef || arg.kind == ValueRef) {
+                lend_source(mem, mut unrelated, local_id(b, arg))
+            }
+        }
+        if dest == 1 {
+            write_source(mem, mut unrelated, local_id(b, call.row.refs[call.args]), !known)
+        }
     } else if t == 22 || t == 44 || t == 55 {
         let mut bad = true
         if t == 55 {
@@ -527,7 +744,7 @@ fn source_step(
             if kind == 0 || kind == 4 || kind == 5 || kind == 13 {
                 bad = false
             } else if kind == 2 || kind == 3 || kind >= 10 && kind <= 12 {
-                bad = unrelated_source(mem, unrelated, local_id(b, r[1]), false)
+                bad = unrelated_source(mem, unrelated, local_id(b, r[1]), ByAddress)
             } else if kind == 1
                 && sequence_access(raw, m, b.addresses[int.widen(r[0].id)], OwningStorage)?
                     == RegionStorage {
@@ -541,7 +758,11 @@ fn source_step(
                 mem,
                 unrelated,
                 local_id(b, r[1]),
-                view_word || t == 44 || raw[inst.operands.end - 1] != 2,
+                if view_word || t == 44 || raw[inst.operands.end - 1] != 2 {
+                    InValue
+                } else {
+                    ByCopy
+                },
             )
         }
         write_source(mem, mut unrelated, local_id(b, r[0]), bad)
@@ -566,10 +787,10 @@ fn source_step(
                 }
                 if c != tag {
                     if list.len(ids_at(w.names, local_id(b, r[0]))) == 1 {
-                        unrelated[word] = 2
+                        unrelated[word] = INACTIVE
                     }
-                } else if unrelated[word] & 2 != 0 {
-                    unrelated[word] = 1
+                } else if unrelated[word] != 0 {
+                    unrelated[word] = UNPROVEN
                 }
             }
         }
