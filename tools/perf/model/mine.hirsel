@@ -1,0 +1,512 @@
+// Wave 1A mining model.  This file is deliberately independent of the runner so receipts can
+// be checked, joined and rendered by a consumer without opening an executable or a profile.
+
+pub const SAMPLE_TARGET: u64 = 2000u64
+
+pub type Axis: key = ScalarPeer | SimdPeer | RuntimePeer | WasmPeer
+
+pub fn axis_name(a: Axis) -> String {
+    match a {
+        ScalarPeer => "scalar",
+        SimdPeer => "simd",
+        RuntimePeer => "runtime",
+        WasmPeer => "wasm32",
+    }
+}
+
+pub type DigestStatus: key = DigestMatched | DigestMismatch | MissingDigest
+
+pub fn digest_status_name(s: DigestStatus) -> String {
+    match s {
+        DigestMatched => "matched",
+        DigestMismatch => "mismatch",
+        MissingDigest => "missing",
+    }
+}
+
+pub type PeerMode: key = Scalar | SIMD | Native | Wasm
+
+pub fn peer_mode_name(m: PeerMode) -> String {
+    match m {
+        Scalar => "scalar",
+        SIMD => "simd",
+        Native => "native",
+        Wasm => "wasm32",
+    }
+}
+
+pub type JoinStatus: key = Joined | DigestMismatchStatus | MissingDigestStatus | MarkerPerturbed | UnderSampledStatus
+
+pub fn join_status_name(s: JoinStatus) -> String {
+    match s {
+        Joined => "joined",
+        DigestMismatchStatus => "digest_mismatch",
+        MissingDigestStatus => "missing_digest",
+        MarkerPerturbed => "marker_perturbed",
+        UnderSampledStatus => "under_sampled",
+    }
+}
+
+pub type SampleDepth: key = Adequate | UnderSampled(u64)
+
+pub fn sample_depth(samples: u64) -> SampleDepth {
+    if samples >= SAMPLE_TARGET {
+        Adequate
+    } else {
+        UnderSampled((SAMPLE_TARGET + samples - 1u64) / order.max(samples, 1u64))
+    }
+}
+
+pub fn sample_depth_status(samples: u64) -> JoinStatus {
+    match sample_depth(samples) {
+        Adequate => Joined,
+        UnderSampled(_) => UnderSampledStatus,
+    }
+}
+
+pub type PmuCounters: key {
+    cycles: Option[u64],
+    instructions: Option[u64],
+    branch_misses: Option[u64],
+    l1d_misses: Option[u64],
+    llc_misses: Option[u64],
+    dtlb_misses: Option[u64],
+    fe_stalls: Option[u64],
+    be_stalls: Option[u64]
+}
+
+pub fn no_pmu() -> PmuCounters {
+    PmuCounters(
+        cycles: None,
+        instructions: None,
+        branch_misses: None,
+        l1d_misses: None,
+        llc_misses: None,
+        dtlb_misses: None,
+        fe_stalls: None,
+        be_stalls: None,
+    )
+}
+
+pub type PmuMetrics {
+    counters: PmuCounters,
+    ipc: Option[f64],
+    branch_mpki: Option[f64],
+    l1d_mpki: Option[f64],
+    llc_mpki: Option[f64],
+    dtlb_mpki: Option[f64],
+    frontend_bound: Option[f64],
+    backend_bound: Option[f64]
+}
+
+fn rate(n: Option[u64], denominator: Option[u64], scale: f64) -> Option[f64] {
+    let (Some(a), Some(b)) = (n, denominator) else {
+        return None
+    }
+    if b == 0u64 {
+        return None
+    }
+    let af: f64 = float.from_int(a)
+    let bf: f64 = float.from_int(b)
+    Some(af * scale / bf)
+}
+
+pub fn pmu(c: PmuCounters) -> PmuMetrics {
+    let ipc = match (c.instructions, c.cycles) {
+        (Some(i), Some(cy)) if cy > 0u64 => {
+            let fi: f64 = float.from_int(i)
+            let fc: f64 = float.from_int(cy)
+            Some(fi / fc)
+        },
+        _ => None,
+    }
+    PmuMetrics(
+        counters: clone(c),
+        ipc: ipc,
+        branch_mpki: rate(c.branch_misses, c.instructions, 1000.0),
+        l1d_mpki: rate(c.l1d_misses, c.instructions, 1000.0),
+        llc_mpki: rate(c.llc_misses, c.instructions, 1000.0),
+        dtlb_mpki: rate(c.dtlb_misses, c.instructions, 1000.0),
+        frontend_bound: rate(c.fe_stalls, c.cycles, 1.0),
+        backend_bound: rate(c.be_stalls, c.cycles, 1.0),
+    )
+}
+
+pub type WorkloadReceipt {
+    workload_id: String,
+    axis: Axis,
+    kit_sha: String,
+    source_sha: String,
+    cpu_model: String,
+    pinned_core: u64,
+    digest_status: DigestStatus,
+    output_digest: Option[String],
+    state_digest: Option[String],
+    peer_name: String,
+    peer_mode: PeerMode,
+    instructions_median: Option[u64],
+    instructions_mad: Option[u64],
+    cycles_median: Option[u64],
+    cycles_mad: Option[u64],
+    pmu: PmuMetrics,
+    arm64_static: Option[StructuralSummary],
+    wasm32_digest: Option[String]
+}
+
+pub fn digest_gate(r: WorkloadReceipt) -> DigestStatus {
+    match (r.digest_status, r.output_digest, r.state_digest) {
+        (DigestMatched, Some(_), _) => DigestMatched,
+        (DigestMatched, _, Some(_)) => DigestMatched,
+        (DigestMismatch, _, _) => DigestMismatch,
+        _ => MissingDigest,
+    }
+}
+
+pub type ReceiptError: key = MissingOutputDigest | MissingTimingSamples | EmptyWorkload | EmptyPeer
+
+pub fn check_receipt(r: WorkloadReceipt) -> Result[(), ReceiptError] {
+    if string.byte_len(string.trim(r.workload_id)) == 0u64 { return Error(EmptyWorkload) }
+    if string.byte_len(string.trim(r.peer_name)) == 0u64 { return Error(EmptyPeer) }
+    if digest_gate(r) == MissingDigest { return Error(MissingOutputDigest) }
+    if option.is_none(r.instructions_median) || option.is_none(r.cycles_median) {
+        return Error(MissingTimingSamples)
+    }
+    Ok(())
+}
+
+pub fn timing_eligible(r: WorkloadReceipt, markers_equal: bool) -> bool {
+    markers_equal && digest_gate(r) == DigestMatched && option.is_some(r.instructions_median)
+        && option.is_some(r.cycles_median)
+}
+
+pub fn receipt_status(r: WorkloadReceipt) -> JoinStatus {
+    match digest_gate(r) {
+        DigestMismatch => DigestMismatchStatus,
+        MissingDigest => MissingDigestStatus,
+        DigestMatched => Joined,
+    }
+}
+
+pub fn ratio(r: WorkloadReceipt, peer: WorkloadReceipt) -> Option[f64] {
+    if digest_gate(r) != DigestMatched || digest_gate(peer) != DigestMatched {
+        return None
+    }
+    let (Some(a), Some(b)) = (r.instructions_median, peer.instructions_median) else {
+        return None
+    }
+    if b == 0u64 {
+        return None
+    }
+    let af: f64 = float.from_int(a)
+    let bf: f64 = float.from_int(b)
+    Some(af / bf)
+}
+
+pub fn cycle_ratio(r: WorkloadReceipt, peer: WorkloadReceipt) -> Option[f64] {
+    if digest_gate(r) != DigestMatched || digest_gate(peer) != DigestMatched {
+        return None
+    }
+    let (Some(a), Some(b)) = (r.cycles_median, peer.cycles_median) else {
+        return None
+    }
+    if b == 0u64 {
+        return None
+    }
+    let af: f64 = float.from_int(a)
+    let bf: f64 = float.from_int(b)
+    Some(af / bf)
+}
+
+pub type StructuralSummary: key {
+    scalar_fp: u64,
+    packed_xmm: u64,
+    packed_ymm: u64,
+    scalar_int: u64,
+    packed_int_xmm: u64,
+    packed_int_ymm: u64,
+    neon: u64,
+    stack_stores: u64,
+    stack_loads: u64,
+    dead_spill_stores: u64,
+    bounds_checks: u64,
+    bulk_copies: u64,
+    copied_bytes: u64,
+    calls: u64,
+    allocator_calls: u64,
+    retain_calls: u64,
+    release_calls: u64,
+    indirect_branches: u64
+}
+
+pub fn no_structural_summary() -> StructuralSummary {
+    StructuralSummary(
+        scalar_fp: 0u64,
+        packed_xmm: 0u64,
+        packed_ymm: 0u64,
+        scalar_int: 0u64,
+        packed_int_xmm: 0u64,
+        packed_int_ymm: 0u64,
+        neon: 0u64,
+        stack_stores: 0u64,
+        stack_loads: 0u64,
+        dead_spill_stores: 0u64,
+        bounds_checks: 0u64,
+        bulk_copies: 0u64,
+        copied_bytes: 0u64,
+        calls: 0u64,
+        allocator_calls: 0u64,
+        retain_calls: 0u64,
+        release_calls: 0u64,
+        indirect_branches: 0u64,
+    )
+}
+
+pub type RemarkKey: key {
+    pass: String,
+    reason: String,
+    file: String,
+    line: u32,
+    function: String
+}
+
+pub type RemarkEvidence {
+    key: RemarkKey,
+    samples: u64,
+    static_count: u64,
+    realised: f64,
+    pathology_class: String
+}
+
+pub type JoinedFinding {
+    workload_id: String,
+    function: String,
+    remark: Option[RemarkEvidence],
+    census: StructuralSummary,
+    samples: u64,
+    status: JoinStatus,
+    scale_factor: Option[u64],
+    pmu: PmuMetrics
+}
+
+pub fn join_status(samples: u64, digest: DigestStatus, markers_equal: bool) -> JoinStatus {
+    if !markers_equal {
+        return MarkerPerturbed
+    }
+    match digest {
+        DigestMismatch => DigestMismatchStatus,
+        MissingDigest => MissingDigestStatus,
+        DigestMatched => sample_depth_status(samples),
+    }
+}
+
+pub fn make_joined(
+    r: WorkloadReceipt,
+    fn_name: String,
+    remark: Option[RemarkEvidence],
+    census: StructuralSummary,
+    samples: u64,
+    markers_equal: bool,
+) -> JoinedFinding {
+    let status = join_status(samples, digest_gate(r), markers_equal)
+    let scale = match sample_depth(samples) {
+        Adequate => None,
+        UnderSampled(n) => Some(n),
+    }
+    JoinedFinding(
+        workload_id: clone(r.workload_id),
+        function: clone(fn_name),
+        remark: clone(remark),
+        census: census,
+        samples: samples,
+        status: status,
+        scale_factor: scale,
+        pmu: clone(r.pmu),
+    )
+}
+
+pub type Owner: key = Compiler | Stdlib | Runtime | App
+
+pub fn owner_of(key: RemarkKey, pathology: String) -> Owner {
+    let file = string.trim(key.file)
+    if string.contains(file, "/std/") || string.contains(file, "/core/") {
+        return Stdlib
+    }
+    if string.contains(pathology, "alloc") || string.contains(pathology, "retain")
+        || string.contains(pathology, "release") || string.contains(pathology, "scheduler") {
+        return Runtime
+    }
+    if string.contains(pathology, "scalar") || string.contains(pathology, "spill")
+        || string.contains(pathology, "bounds") || string.contains(pathology, "copy")
+        || string.contains(pathology, "vector") || string.contains(pathology, "inline") {
+        return Compiler
+    }
+    App
+}
+
+pub fn owner_name(o: Owner) -> String {
+    match o {
+        Compiler => "Compiler",
+        Stdlib => "Stdlib",
+        Runtime => "Runtime",
+        App => "App",
+    }
+}
+
+pub type VeinKey: key {
+    pass: String,
+    reason: String,
+    pathology_class: String
+}
+
+pub type Vein {
+    key: VeinKey,
+    findings: List[JoinedFinding],
+    distinct_apps: u64,
+    leverage_score: f64,
+    owner: Owner
+}
+
+fn same_key(a: VeinKey, b: VeinKey) -> bool {
+    a.pass == b.pass && a.reason == b.reason && a.pathology_class == b.pathology_class
+}
+
+fn app_seen(xs: List[String], app: String) -> bool {
+    for x in xs {
+        if x == app {
+            return true
+        }
+    }
+    false
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn leverage(findings: List[JoinedFinding]) -> f64 {
+    let mut apps: List[String] = list.new()
+    let mut contributions: List[f64] = list.new()
+    for f in findings {
+        let Some(r) = f.remark else {
+            continue
+        }
+        let share = if f.samples == 0u64 {
+            0.0
+        } else {
+            let rs: f64 = float.from_int(r.samples)
+            let fs: f64 = float.from_int(f.samples)
+            rs / fs
+        }
+        let realised = if r.realised < 0.0 { 0.0 } else { r.realised }
+        let x = clamp(share * realised, 0.0, 0.999)
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(apps) {
+            if apps[i] == f.workload_id {
+                found = Some(i)
+                break
+            }
+        }
+        match found {
+            Some(i) => {
+                contributions[i] = clamp(contributions[i] + x, 0.0, 0.999)
+            },
+            None => {
+                list.push(mut apps, clone(f.workload_id))
+                list.push(mut contributions, x)
+            },
+        }
+    }
+    let mut score: f64 = 0.0
+    for x in contributions { score += -float.log1p(-x) }
+    score
+}
+
+pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
+    let mut out: List[Vein] = list.new()
+    for f in findings {
+        let Some(r) = f.remark else {
+            continue
+        }
+        let key = VeinKey(
+            pass: clone(r.key.pass),
+            reason: clone(r.key.reason),
+            pathology_class: clone(r.pathology_class),
+        )
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(out) {
+            if same_key(out[i].key, key) {
+                found = Some(i)
+                break
+            }
+        }
+        match found {
+            Some(i) => {
+                list.push(mut out[i].findings, clone(f))
+                out[i].leverage_score = leverage(out[i].findings)
+                let mut apps: List[String] = list.new()
+                for x in out[i].findings {
+                    if !app_seen(apps, x.workload_id) { list.push(mut apps, clone(x.workload_id)) }
+                }
+                out[i].distinct_apps = list.len(apps)
+            },
+            None => {
+                let mut findings: List[JoinedFinding] = list.new()
+                list.push(mut findings, clone(f))
+                list.push(mut out, Vein(
+                    key: key,
+                    findings: clone(findings),
+                    distinct_apps: 1u64,
+                    leverage_score: leverage(findings),
+                    owner: owner_of(r.key, r.pathology_class),
+                ))
+            },
+        }
+    }
+    out
+}
+
+pub fn render_veins_json(veins: List[Vein]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    for v in veins {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "pass", v.key.pass)
+        std.json.builder_field_str(mut b, "reason", v.key.reason)
+        std.json.builder_field_str(mut b, "pathology_class", v.key.pathology_class)
+        std.json.builder_field_str(mut b, "owner", owner_name(v.owner))
+        std.json.builder_field_f64(mut b, "leverage_score", v.leverage_score)
+        std.json.builder_field_u64(mut b, "distinct_apps", v.distinct_apps)
+        std.json.builder_field_array(mut b, "apps")
+        let mut seen: List[String] = list.new()
+        for f in v.findings {
+            if !app_seen(seen, f.workload_id) {
+                list.push(mut seen, clone(f.workload_id))
+                std.json.builder_string(mut b, f.workload_id)
+            }
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn render_veins_markdown(veins: List[Vein]) -> String {
+    let mut out = "# Optimization veins\n\n| Pass | Reason | Pathology | Owner | Apps | Leverage |\n|---|---|---|---|---:|---:|\n"
+    for v in veins {
+        let k = view v.key
+        let own = owner_name(v.owner)
+        string.push(mut out, "| \(k.pass) | \(k.reason) | \(k.pathology_class) | \(own) | \(v.distinct_apps) | \(v.leverage_score) |\n")
+    }
+    out
+}
+
+pub fn render_latest(veins: List[Vein]) -> String {
+    let mut out = "# Latest mining summary\n\n| Vein | Owner | Apps | Leverage |\n|---|---|---:|---:|\n"
+    for v in veins {
+        let k = view v.key
+        let own = owner_name(v.owner)
+        string.push(mut out, "| \(k.pass)/\(k.reason) | \(own) | \(v.distinct_apps) | \(v.leverage_score) |\n")
+    }
+    out
+}

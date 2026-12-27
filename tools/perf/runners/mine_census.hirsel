@@ -1,0 +1,193 @@
+// Wave 1A runner helpers.  The runner keeps binary parsing here and returns the typed model from
+// `model.mine`; no timing or ratio is produced before the digest and marker gates pass.
+
+pub const HPROF_FORMAT: u64 = 7u64
+
+pub type HprofSection: key {
+    tag: u64,
+    payload: Bytes
+}
+
+fn le(raw: Bytes, at: u64, width: u64) -> Option[u64] {
+    if at + width > list.len(raw) { return None }
+    let mut n = 0u64
+    for i in 0u64 .. width {
+        n |= int.widen(raw[at + i]) << (8u64 * i)
+    }
+    Some(n)
+}
+
+fn same_prefix(raw: Bytes, prefix: Bytes) -> bool {
+    list.len(raw) >= list.len(prefix) && list.slice(raw, 0u64, list.len(prefix)) == prefix
+}
+
+pub fn hprof_version(raw: Bytes) -> Result[u64, String] {
+    if !same_prefix(raw, b"HPROF\0\0\x01") {
+        return Error("not an HPROF v7 archive")
+    }
+    let Some(v) = le(raw, 8u64, 4u64) else { return Error("truncated HPROF version") }
+    if v != HPROF_FORMAT { return Error("unsupported HPROF version") }
+    Ok(v)
+}
+
+pub fn hprof_sections(raw: Bytes) -> Result[List[HprofSection], String] {
+    hprof_version(raw)?
+    if list.len(raw) < 24u64 { return Error("truncated HPROF header") }
+    let Some(flags) = le(raw, 12u64, 4u64) else { return Error("truncated HPROF flags") }
+    if flags != 0u64 { return Error("unsupported HPROF flags") }
+    let Some(count) = le(raw, 16u64, 4u64) else { return Error("truncated HPROF section count") }
+    if list.len(raw) < 4u64 { return Error("truncated HPROF checksum") }
+    let limit = list.len(raw) - 4u64
+    let mut at = 20u64
+    let mut seen: List[u64] = list.new()
+    let mut out: List[HprofSection] = list.new()
+    for _ in 0u64 .. count {
+        let (Some(tag), Some(sf), Some(length)) = (le(raw, at, 2u64), le(raw, at + 2u64, 2u64), le(raw, at + 4u64, 8u64)) else {
+            return Error("truncated HPROF section header")
+        }
+        at += 12u64
+        if sf != 0u64 || tag == 0u64 || tag > 14u64 { return Error("unsupported HPROF section") }
+        if list.contains(seen, tag) { return Error("duplicate HPROF section") }
+        list.push(mut seen, tag)
+        let Some(end) = int.checked_add(at, length) else { return Error("HPROF section overflows") }
+        if end > limit { return Error("truncated HPROF section payload") }
+        list.push(mut out, HprofSection(tag: tag, payload: clone(list.slice(raw, at, end))))
+        at = end
+    }
+    if at != limit { return Error("trailing bytes in HPROF archive") }
+    Ok(take out)
+}
+
+pub fn hprof_machine_code(raw: Bytes) -> Result[Option[Bytes], String] {
+    for s in hprof_sections(raw)? {
+        if s.tag == 14u64 { return Ok(Some(clone(s.payload))) }
+    }
+    Ok(None)
+}
+
+pub fn census_hprof(raw: Bytes, funcs: List[census.Func], arch: census.ByteArch, base: u64) -> Result[census.ByteImage, String] {
+    let Some(code) = hprof_machine_code(raw)? else { return Error("HProf v7 has no embedded machine-code section") }
+    census.scan_bytes(code, arch, base, funcs)
+}
+
+pub fn hprof_has_remarks(raw: Bytes) -> Result[bool, String] {
+    for s in hprof_sections(raw)? {
+        if s.tag == 10u64 { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// Compare executable PT_LOAD bytes, which excludes `.debug_hirsel_remarks` and every other
+// side-data section.  This is the marker perturbation guard used before timing.
+pub fn marker_images_equal(uninstrumented: Bytes, remarked: Bytes) -> Result[bool, String] {
+    let a = census.segments(uninstrumented)?
+    let b = census.segments(remarked)?
+    if list.len(a) != list.len(b) { return Ok(false) }
+    for i in 0u64 .. list.len(a) {
+        if a[i].offset != b[i].offset || a[i].vaddr != b[i].vaddr || a[i].size != b[i].size {
+            return Ok(false)
+        }
+        let ae = a[i].offset + a[i].size
+        let be = b[i].offset + b[i].size
+        if ae > list.len(uninstrumented) || be > list.len(remarked) { return Error("executable segment is truncated") }
+        if list.slice(uninstrumented, a[i].offset, ae) != list.slice(remarked, b[i].offset, be) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+pub fn require_marker_safe(uninstrumented: Bytes, remarked: Bytes) -> Result[(), String] {
+    if marker_images_equal(uninstrumented, remarked)? { Ok(()) } else {
+        Error("--prof-markers changed executable machine code; supply a dual-build timing image and remarked X-ray image")
+    }
+}
+
+pub fn marker_perturbed(uninstrumented: Bytes, remarked: Bytes) -> Result[bool, String] {
+    match marker_images_equal(uninstrumented, remarked) {
+        Ok(equal) => Ok(!equal),
+        Error(e) => Error(e),
+    }
+}
+
+pub fn classify_symbol(name: String) -> String {
+    if string.contains(name, "native_heap") || string.contains(name, "malloc") || string.contains(name, "alloc") {
+        "allocator"
+    } else if string.contains(name, "retain") {
+        "retain"
+    } else if string.contains(name, "release") || string.contains(name, "drop") {
+        "release"
+    } else {
+        "call"
+    }
+}
+
+pub fn symbol_summary(names: List[String]) -> model.mine.StructuralSummary {
+    let mut s = model.mine.no_structural_summary()
+    for n in names {
+        let k = classify_symbol(n)
+        if k == "allocator" { s.allocator_calls += 1u64 }
+        else if k == "retain" { s.retain_calls += 1u64 }
+        else if k == "release" { s.release_calls += 1u64 }
+        else { s.calls += 1u64 }
+    }
+    s
+}
+
+pub fn merge_summary(a: model.mine.StructuralSummary, b: model.mine.StructuralSummary) -> model.mine.StructuralSummary {
+    let mut s = clone(a)
+    s.scalar_fp += b.scalar_fp
+    s.packed_xmm += b.packed_xmm
+    s.packed_ymm += b.packed_ymm
+    s.scalar_int += b.scalar_int
+    s.packed_int_xmm += b.packed_int_xmm
+    s.packed_int_ymm += b.packed_int_ymm
+    s.neon += b.neon
+    s.stack_stores += b.stack_stores
+    s.stack_loads += b.stack_loads
+    s.dead_spill_stores += b.dead_spill_stores
+    s.bounds_checks += b.bounds_checks
+    s.bulk_copies += b.bulk_copies
+    s.copied_bytes += b.copied_bytes
+    s.calls += b.calls
+    s.allocator_calls += b.allocator_calls
+    s.retain_calls += b.retain_calls
+    s.release_calls += b.release_calls
+    s.indirect_branches += b.indirect_branches
+    s
+}
+
+pub fn join_receipt(
+    receipt: model.mine.WorkloadReceipt,
+    function: String,
+    samples: u64,
+    census: model.mine.StructuralSummary,
+    remark: Option[model.mine.RemarkEvidence],
+    uninstrumented: Bytes,
+    remarked: Bytes,
+) -> Result[model.mine.JoinedFinding, String] {
+    let equal = marker_images_equal(uninstrumented, remarked)?
+    Ok(model.mine.make_joined(receipt, function, remark, census, samples, equal))
+}
+
+pub fn join_hprof(
+    receipt: model.mine.WorkloadReceipt,
+    function: String,
+    samples: u64,
+    census: model.mine.StructuralSummary,
+    remark: Option[model.mine.RemarkEvidence],
+    hprof: Bytes,
+) -> Result[model.mine.JoinedFinding, String] {
+    hprof_version(hprof)?
+    let _ = hprof_machine_code(hprof)?
+    let equal = !hprof_has_remarks(hprof)?
+    Ok(model.mine.make_joined(receipt, function, remark, census, samples, equal))
+}
+
+pub fn render_veins(veins: List[model.mine.Vein]) -> (String, String, String) {
+    (
+        model.mine.render_veins_json(veins),
+        model.mine.render_veins_markdown(veins),
+        model.mine.render_latest(veins),
+    )
+}
