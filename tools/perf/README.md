@@ -14,6 +14,7 @@ $HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
   --dir "$WORKSPACE" --dir "$PERF_SITE" \
   --dir /path/to/briefs --grant Args --grant Stdout --grant Stderr \
   --grant Clock --grant Tasks \
+  --grant 'Env=HOME' \
   --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make' \
   -o "$STAGE/bin/hirsel-perf"
 ```
