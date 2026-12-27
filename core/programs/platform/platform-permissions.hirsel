@@ -258,54 +258,331 @@ fn app_permissions(
     Ok(Some(take page))
 }
 
-fn installed_member_name(take revision: DeploymentRevision, member: String) -> Option[String] {
-    match view revision.installation {
-        Some(saved) => if list.contains(saved.plan.members, member) {
-            Some("app-\(saved.plan.install_id:x)-\(member)")
-        } else {
-            None
-        },
-        None => None,
-    }
-}
+const APP_WAIT_NS: u64 = 10000000000u64
 
-fn installed_member_wake_name(
-    h: Host,
+/// An operator connection that asked for an App member which is still starting.
+type AppWait {
     tenant: String,
     alias: String,
     member: String,
-) -> Option[String] waits {
-    let Ok(Some(head)) = deployment_get(h, h.t.installations, install_key(tenant, alias)) else {
-        return None
+    until_ns: u64,
+}
+
+type AppHold = ReadyHold | MovingHold | ColdHold | StoppedHold(operator.AppStop)
+
+fn group_hold(
+    h: Host,
+    name: String,
+    expected: Option[operator.DeploymentSelection],
+) -> Result[AppHold, DeploymentError] waits {
+    let Some(g) = group_row(h, name) ?=> |e| DeploymentStore(take e) else {
+        return Ok(StoppedHold(RetiringStop))
     }
-    let Ok(revision) = deployment_current(h, head) else {
-        return None
+    if option.is_some(g.retiring) {
+        return Ok(StoppedHold(RetiringStop))
     }
-    let Some(name) = installed_member_name(clone(revision), member) else {
-        return None
+    let v = vol_read(h, name)
+    let live = deployment_selection(h, name, g)?
+    if run_failed(v, live.generation) {
+        return Ok(StoppedHold(FailedStop(
+            if string.is_empty(v.last) {
+                "it ended before it was ready"
+            } else {
+                clone(v.last)
+            },
+        )))
     }
-    let Ok(Some(group)) = group_row(h, name) else {
-        return None
+    if option.is_some(g.recovery)
+        || option.is_some(v.cut)
+        || option.is_some(v.prep)
+        || option.is_some(v.deposed)
+        || option.is_some(v.claim)
+        || option.is_some(v.control)
+        || option.is_some(v.class_install)
+        || option.is_some(v.retry_at)
+        || v.reprobe {
+        return Ok(MovingHold)
     }
-    let volume = vol_read(h, name)
+    if let Some(wanted) = view expected {
+        if !deployment_same_release(live, wanted) {
+            return Ok(StoppedHold(RefusedStop(
+                "it holds another release than the installation names",
+            )))
+        }
+    }
+    if option.is_none(v.run) {
+        return Ok(ColdHold)
+    }
+    match deployment_live(h, name, live, false) {
+        MemberReady | MemberPublicRouteReady if option.is_some(g.store_id) => Ok(ReadyHold),
+        MemberReady | MemberPublicRouteReady | MemberStarting | MemberCold => Ok(MovingHold),
+    }
+}
+
+fn phase_hold(phase: operator.Phase) -> Option[AppHold] {
+    match phase {
+        InstalledPhase(..) => None,
+        FailedPhase(_, why, _) => Some(StoppedHold(FailedStop(clone(why)))),
+        RetiringPhase | RetiredPhase => Some(StoppedHold(RetiringStop)),
+        AwaitInput(..) | AwaitConfirm(..) | AwaitDecision(..) => Some(StoppedHold(UnfinishedStop)),
+        AdmittingPhase(..)
+            | AssemblingPhase(..)
+            | PreparingPhase(..)
+            | PendingPhase(..)
+            | UndecidedPhase(..)
+            | AwaitStorePhase(..) => Some(MovingHold),
+    }
+}
+
+fn member_hold(
+    h: Host,
+    id: Bytes,
+    member: DeploymentMemberRow,
+) -> Result[AppHold, DeploymentError] waits {
+    if option.is_some(member.parked) {
+        return Ok(StoppedHold(ParkedStop))
+    }
+    if let Some(failure) = view member.dispatch_failure {
+        return Ok(StoppedHold(FailedStop(clone(failure.detail))))
+    }
+    if !member.already_at {
+        let Some(row) = deployment_request(h, id)? else {
+            return Ok(StoppedHold(UnfinishedStop))
+        }
+        if let Some(take held) = phase_hold(phase_of(h, id, row)) {
+            return Ok(take held)
+        }
+    }
+    if member.job {
+        return Ok(
+            match view member.job_result {
+                None => MovingHold,
+                Some(done) if done.succeeded => ReadyHold,
+                Some(_) => StoppedHold(FailedStop("the installation's job failed")),
+            },
+        )
+    }
+    if option.is_none(member.candidate.selection) {
+        return Ok(StoppedHold(UnfinishedStop))
+    }
+    group_hold(h, member.name, member.candidate.selection)
+}
+
+/// The members of `revision` that must serve before `root` can, in the order
+/// they were reviewed. `None` when the revision does not hold all of them.
+fn needed_members(
+    h: Host,
+    revision: DeploymentRevision,
+    root: String,
+) -> Result[Option[List[(Bytes, DeploymentMemberRow)]], DeploymentError] waits {
+    let mut needed: Map[String, ()] = map.new()
+    map.insert(mut needed, clone(root), ())
+    let mut rows: List[DeploymentMemberRow] = list.new()
+    let mut by_name: Map[String, u64] = map.new()
     for id in revision.requests {
-        let Ok(Some(saved)) = deployment_get(h, h.t.deployment_members, id) else {
+        let row = deployment_member(h, id)?
+        map.insert(mut by_name, clone(row.name), list.len(rows))
+        list.push(mut rows, take row)
+    }
+    let mut work: List[String] = [clone(root)]
+    let mut next = 0u64
+    while next < list.len(work) {
+        let Some(at) = map.get(by_name, work[next]) else {
+            return Ok(None)
+        }
+        next += 1u64
+        for edge in rows[at].dependencies {
+            if !map.contains(needed, edge.group) {
+                map.insert(mut needed, clone(edge.group), ())
+                list.push(mut work, clone(edge.group))
+            }
+        }
+    }
+    let mut found: List[(Bytes, DeploymentMemberRow)] = list.new()
+    for i in 0 .. list.len(rows) {
+        if map.contains(needed, rows[i].name) {
+            list.push(mut found, (clone(revision.requests[i]), clone(rows[i])))
+        }
+    }
+    Ok(Some(take found))
+}
+
+fn published_member(
+    h: Host,
+    head: Bytes,
+    member: String,
+) -> Result[Option[operator.DeploymentChild], DeploymentError] waits {
+    let mut after: Option[Bytes] = None
+    while let Some(child) = install_children(h, head, after)? {
+        after = Some(clone(child.request))
+        if child.member_key == member && option.is_some(child.publication) {
+            return Ok(Some(take child))
+        }
+    }
+    Ok(None)
+}
+
+/// What one installed member is doing. A Cold member that nothing holds is
+/// woken here, with every Cold member it depends on.
+fn app_member(
+    mut h: Host,
+    wait: AppWait,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[operator.AppMember, DeploymentError] waits {
+    if let Some(take page) = app_permissions(h, wait.tenant, wait.alias, wait.member)? {
+        return Ok(AppServing(take page))
+    }
+    if h.failed {
+        return Error(DeploymentStore(Missing("a durable catalog")))
+    }
+    if !h.binds_sent {
+        return Ok(AppStarting)
+    }
+    let Some(
+        head,
+    ) = deployment_get(h, h.t.installations, install_key(wait.tenant, wait.alias))? else {
+        return Ok(AppUnknownInstallation)
+    }
+    let revision = deployment_current(h, head)?
+    let Some(saved) = view revision.installation else {
+        return Error(DeploymentStore(Missing("installation")))
+    }
+    let named = list.contains(saved.plan.members, wait.member)
+    let mut child: Option[operator.DeploymentChild] = None
+    if !named {
+        child = published_member(h, head, wait.member)?
+        let mut known = clone(saved.plan.members)
+        for publication in saved.plan.publications {
+            list.push(mut known, clone(publication.member_key))
+        }
+        if option.is_none(child) && !list.contains(known, wait.member) {
+            return Ok(AppUnknownMember(take known))
+        }
+    }
+    let own = "\(revision.name)-\(wait.member)"
+    let mut cold: List[String] = list.new()
+    let mut moving = false
+    let mut root: Option[String] = Some(clone(own))
+    let mut owner = clone(revision)
+    if !named {
+        root = None
+        if let Some(link) = view child {
+            root = Some(clone(link.hub))
+            owner = install_manager(h, revision)?
+        }
+    }
+    if let Some(name) = view root {
+        let Some(needed) = needed_members(h, owner, name)? else {
+            return Ok(AppStopped(
+                clone(name),
+                RefusedStop("the installation does not hold every member it depends on"),
+            ))
+        }
+        for (id, member) in needed {
+            match member_hold(h, id, member)? {
+                ReadyHold => (),
+                MovingHold => {
+                    moving = true
+                },
+                ColdHold => list.push(mut cold, clone(member.name)),
+                StoppedHold(take why) => return Ok(AppStopped(clone(member.name), take why)),
+            }
+        }
+    }
+    if !install_children_done(h, head, true)? {
+        if install_children_done(h, head, false)? {
+            return Ok(AppStopped(
+                clone(own),
+                FailedStop("a Place that the installation publishes failed"),
+            ))
+        }
+        moving = true
+    }
+    if !named {
+        let Some(link) = view child else {
+            return Ok(
+                if moving {
+                    AppStarting
+                } else {
+                    AppStopped(clone(own), UnfinishedStop)
+                },
+            )
+        }
+        match group_hold(h, link.child.name, None)? {
+            ReadyHold => (),
+            MovingHold => {
+                moving = true
+            },
+            ColdHold => list.push(mut cold, clone(link.child.name)),
+            StoppedHold(take why) => return Ok(AppStopped(clone(link.child.name), take why)),
+        }
+    }
+    for name in cold {
+        let Error(why) = wake_cause(mut h, name, Operator, now, mut out) else {
+            moving = true
             continue
         }
-        if saved.name == name && option.is_some(saved.parked) {
-            return None
+        match why {
+            Busy(_) | QuotaBusy(..) => {
+                moving = true
+            },
+            Full(_)
+                | Invalid(_)
+                | Unknown
+                | Exists
+                | Retiring
+                | Missing(_)
+                | Denied(_)
+                | Store(_)
+                | FrontConfig(_)
+                | WrongIncarnation(_)
+                | Stale(_)
+                | Place(_)
+                | NoCredentials => return Ok(AppStopped(
+                clone(name),
+                RefusedStop(refused_text(why)),
+            )),
         }
     }
-    if option.is_some(volume.run)
-        || option.is_some(volume.control)
-        || option.is_some(volume.class_install)
-        || option.is_some(volume.cut)
-        || option.is_some(volume.last_exit)
-        || volume.failing
-        || option.is_some(group.retiring) {
-        return None
+    Ok(
+        if moving {
+            AppStarting
+        } else {
+            AppStopped(
+                take own,
+                RefusedStop("it serves other permissions than the installation approved"),
+            )
+        },
+    )
+}
+
+/// Answers each held question whose member stopped starting, and the others
+/// when their time is up.
+fn answer_app_waits(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    if map.len(h.app_waits) == 0u64 {
+        return
     }
-    Some(name)
+    let mut held: List[(u64, AppWait)] = list.new()
+    for (conn, wait) in h.app_waits {
+        list.push(mut held, (conn, clone(wait)))
+    }
+    for (conn, wait) in held {
+        // A member is served from synced rows only, and no later turn may come to look again.
+        let _ = synced(mut h)
+        match app_member(mut h, wait, now, mut out) {
+            Ok(take state) => {
+                if let AppStarting = state {
+                    if now.mono_ns < wait.until_ns {
+                        continue
+                    }
+                }
+                say(mut h, conn, AppPermissionsAnswer(take state), true)
+            },
+            Error(why) => deployment_refuse(mut h, conn, why),
+        }
+        let _ = map.remove(mut h.app_waits, conn)
+    }
 }
 
 fn app_published_target(
