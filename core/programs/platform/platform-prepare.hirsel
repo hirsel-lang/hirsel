@@ -529,6 +529,115 @@ fn holds_old(h: Host, name: String, gen: u64) -> bool {
     }
 }
 
+/// Continues a deploy that waits for OLD after OLD ended without opening or handing over. Store
+/// control takes OLD's part, so a member whose installed version cannot start can still change its
+/// version. OLD does not start again until the cutover or the abort is decided.
+fn hold_by_control(
+    mut h: Host,
+    name: String,
+    g: GroupRow,
+    gen: u64,
+    why: String,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    if !holds_old(h, name, gen) || group_is_place(g) || option.is_some(g.retiring) {
+        return false
+    }
+    let Some(p) = prep_of(h, name) else {
+        return false
+    }
+    match control_takes_hold(mut h, name, g, p, mut out) {
+        Ok(()) => {
+            let mut v = vol_read(h, name)
+            v.count += 1u64
+            v.last = string.from(why)
+            vol_put(mut h, name, take v)
+            true
+        },
+        Error(_) => {
+            let mut q = clone(p)
+            q.lost = true
+            prep_fail(mut h, name, take q, "OLD ended before the cutover: \(why)", false, mut out)
+            false
+        },
+    }
+}
+
+fn control_takes_hold(
+    mut h: Host,
+    name: String,
+    g: GroupRow,
+    p: Prep,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let selected = control_selection(g, None, clone(p.recipe))?
+    let seat = launch_seat(h, name, g.incarnation)?
+    let stream_plan = active_stream_plan(h)
+    let owed = owed_wake(h, name)
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(name),
+                store.copy_env(stream_plan),
+                (p.attempt, p.old, owed),
+            ),
+            fn(mut tx, env) -> Result[u64, Refused] {
+                let (attempt, old, due) = env.3
+                let mut d = st(store.fetch(tx, env.0.deploys, env.1))? ?=> |_| Missing("deploy")
+                let ours = if let Preparing(a) = d.outcome {
+                    same_attempt(a, attempt)
+                } else {
+                    false
+                }
+                if !ours || d.old != old {
+                    return Error(Missing("deploy"))
+                }
+                let (found, gen) = remark(mut tx, env.0, env.1)?
+                note_start_stream_need(mut tx, env.0, env.2, env.1)?
+                d.old = gen
+                d.old_claim = claim_for_generation(found, gen)
+                d.mode = Control(due)
+                st(store.put(mut tx, env.0.deploys, env.1, d))?
+                Ok(gen)
+            },
+        )
+    }
+    let gen = decided(mut h, take made)?
+    list.push(
+        mut out,
+        helper_launch(
+            name,
+            g,
+            g.assembly,
+            g.assets,
+            control_mode(gen, take selected, seat),
+            take seat,
+        ),
+    )
+    let mut q = clone(p)
+    q.control = true
+    q.old = gen
+    q.stage = Describing
+    let mut v = vol_read(h, name)
+    v.prep = Some(take q)
+    v.control = Some(gen)
+    v.retry_at = None
+    v.failing = false
+    vol_put(mut h, name, take v)
+    dequeue(mut h, name)
+    Ok(())
+}
+
+/// Whether the approval behind a Store control deploy still stands. The operator approved a
+/// release of a host member itself; a Place needs its class to still allow the release.
+fn control_approved(h: Host, name: String, g: GroupRow, assembly: Bytes) -> bool waits {
+    !group_is_place(g) || control_target_held(h, name, assembly) || rollout_held(h, name, assembly)
+}
+
 fn is_holding(p: Prep) -> bool noalloc {
     if let Holding(_) = p.stage {
         true
@@ -850,7 +959,7 @@ fn prep_description(
     match old_entries(said) {
         Ok((take entries, take exported, take old_binding)) => {
             if p.control {
-                if !control_target_held(h, name, p.assembly) && !rollout_held(h, name, p.assembly) {
+                if !control_approved(h, name, g, p.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
@@ -1324,9 +1433,7 @@ fn prep_placed(
                     );
                     return
                 }
-                if q.control
-                    && !control_target_held(h, name, q.assembly)
-                    && !rollout_held(h, name, q.assembly) {
+                if q.control && !control_approved(h, name, g, q.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
