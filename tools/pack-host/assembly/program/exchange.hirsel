@@ -12,6 +12,7 @@ type Transfer {
     header: Bytes,
     current: Option[(ObjectKey, u64, u64)],
     ended: bool,
+    prefetch: Option[WorkInput],
 }
 
 type Transfers {
@@ -181,8 +182,90 @@ fn start_transfer(
         header: [],
         current: None,
         ended: false,
+        prefetch: None,
     )
     map.insert(mut uploads.rows, id.serial, take upload)
+    Ok(needs(id.attempt, keys, 65536))
+}
+
+const PACKAGE_ARCHIVE_LIMIT: u64 = 67108864u64
+
+fn package_keys(root: Dir, approval: Approvals) -> Result[List[ObjectKey], Failure] waits {
+    let mut keys: List[ObjectKey] = []
+    for raw in approval.packages {
+        let digest = hash_of(raw) ?=> |why| Invalid(take why)
+        let key = admission.publication.Key(kind: 4u8, digest: digest)
+        match host.stat(root, object_path(4u8, digest)) {
+            Ok(info) => {
+                let File = info.kind else {
+                    return Error(Invalid("invalid archive object file"))
+                }
+                if info.size == 0u64 || info.size > PACKAGE_ARCHIVE_LIMIT {
+                    return Error(Invalid("invalid archive object size"))
+                }
+            },
+            Error(NotFound) => list.push(mut keys, key),
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+                return Error(Invalid("cannot inspect archive object"))
+            },
+        }
+    }
+    Ok(take keys)
+}
+
+fn package_store_path(digest: Hash) -> String {
+    let hex = std.digest.to_hex(digest)
+    "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+}
+
+fn materialize_packages(root: Dir, scratch: String, approval: Approvals) -> Result[(), Failure] waits {
+    if list.is_empty(approval.packages) {
+        return Ok(())
+    }
+    let store = std.dir.create_dir_all(root, "\(scratch)/packages")
+        ?=> |_| Unassembled("cannot open package store")
+    for raw in approval.packages {
+        let digest = hash_of(raw) ?=> |why| Invalid(take why)
+        let data = get(root, object_path(4u8, digest), PACKAGE_ARCHIVE_LIMIT)
+            ?=> |_| Invalid("missing package archive sha256:\(std.digest.to_hex(digest))")
+        put(store, package_store_path(digest), data)
+            ?=> |why| Unassembled(take why)
+    }
+    Ok(())
+}
+
+fn start_package_transfer(
+    ctx: Context,
+    mut uploads: Transfers,
+    id: WorkerId,
+    take input: WorkInput,
+    approval: Approvals,
+    deadline: u64,
+    take scratch: String,
+) -> Result[List[Event], Failure] waits {
+    let keys = package_keys(ctx.root, approval)?
+    if list.is_empty(keys) {
+        return Ok([])
+    }
+    let mut missing: Map[ObjectKey, u64] = map.new()
+    for key in keys {
+        map.insert(mut missing, clone(key), PACKAGE_ARCHIVE_LIMIT)
+    }
+    let transfer = Transfer(
+        id,
+        root: [0u8; 32],
+        recipe: [],
+        approval: clone(approval),
+        deadline,
+        scratch: scratch,
+        missing,
+        reserved: 0,
+        header: [],
+        current: None,
+        ended: false,
+        prefetch: Some(take input),
+    )
+    map.insert(mut uploads.rows, id.serial, take transfer)
     Ok(needs(id.attempt, keys, 65536))
 }
 
@@ -196,7 +279,7 @@ fn frame_key(header: Bytes) -> Result[ObjectKey, Failure] {
         _ => return Error(Invalid("Malformed(object tag)")),
     }
     let digest = hash_of(list.slice(header, 1, 33)) ?=> |why| Invalid(take why)
-    Ok(admission.publication.Key(kind, digest))
+    Ok(admission.publication.Key(kind: kind, digest: digest))
 }
 
 fn staged(k: ObjectKey) -> String {
@@ -232,14 +315,20 @@ fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Fai
             let mut offset = 33u64
             let length = std.codec.take_u64(t.header, mut offset)
                 ?=> |_| Invalid("Malformed(object length)")
-            if length > size {
+            if length == 0u64 || length > size {
                 return Error(Invalid("Limit(ObjectBytes)"))
             }
-            if length != size {
+            if option.is_none(t.prefetch) && length != size {
                 return Error(Invalid("Malformed(object length)"))
             }
+            if option.is_some(t.prefetch) {
+                if t.reserved > publication_limits().object_bytes - length {
+                    return Error(Invalid("Limit(StagingBytes)"))
+                }
+                t.reserved += length
+            }
             list.clear(mut t.header)
-            t.current = Some((take k, size, 0))
+            t.current = Some((take k, length, 0))
             if at == list.len(chunk) && size > 0 {
                 break
             }
@@ -272,6 +361,42 @@ fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Fai
     Ok(())
 }
 
+fn finish_package_transfer(ctx: Context, t: Transfer) -> Result[(), Failure] waits {
+    if !list.is_empty(t.header) || option.is_some(t.current) {
+        return Error(Invalid("Malformed(truncated object)"))
+    }
+    if !t.ended {
+        return Error(Invalid("Malformed(missing end tag)"))
+    }
+    for (k, _) in t.missing {
+        return Error(Invalid("Missing package archive sha256:\(std.digest.to_hex(k.digest))"))
+    }
+    for raw in t.approval.packages {
+        let digest = hash_of(raw) ?=> |why| Invalid(take why)
+        let path = object_path(4u8, digest)
+        match host.stat(ctx.root, path) {
+            Ok(info) => {
+                let File = info.kind else {
+                    return Error(Invalid("invalid archive object file"))
+                }
+                if info.size == 0u64 || info.size > PACKAGE_ARCHIVE_LIMIT {
+                    return Error(Invalid("invalid archive object size"))
+                }
+            },
+            Error(NotFound) => publish_staged(
+                ctx.root,
+                "\(t.scratch)/\(staged(admission.publication.Key(kind: 4u8, digest: digest)))",
+                path,
+            ) ?=> |why| Unassembled(take why),
+            Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+                return Error(Invalid("cannot inspect archive object"))
+            },
+        }
+    }
+    materialize_packages(ctx.root, t.scratch, t.approval)?
+    Ok(())
+}
+
 fn uploaded(
     ctx: Context,
     t: Transfer,
@@ -288,7 +413,7 @@ fn uploaded(
     }
     let dir = host.open_dir(ctx.root, t.scratch) ?=> |_| Invalid("cannot open staging")
     let read = scoped fn(kind: u8, digest: Hash, size: u64) -> Result[Bytes, String] waits {
-        let k = admission.publication.Key(kind, digest)
+        let k = admission.publication.Key(kind: kind, digest: digest)
         match host.stat(dir, staged(k)) {
             Ok(_) => get(dir, staged(k), size),
             Error(NotFound) => get(ctx.root, object_path(kind, digest), size),
