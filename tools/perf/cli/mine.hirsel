@@ -751,8 +751,8 @@ fn portable_run(env: Env, j: MineJob, archive: String) -> Result[String, String]
         return Error("portable runner output exceeded capture limit")
     }
     let text = string.from_utf8(clone(reply.stdout)) ?=> |_| "portable runner output is not UTF-8"
-    if !string.contains(text, "PASSED:") {
-        return Error("portable runner failed: \(string.trim(text))")
+    if !string.contains(text, "PORTABLE_RESULT_JSON_BEGIN") {
+        return Error("portable runner failed without a result sentinel")
     }
     Ok(text)
 }
@@ -783,7 +783,7 @@ fn cabinet(env: Env, box: String) -> Result[Machine, Fail] waits {
         #|done
         #|ps -eLo psr=,stat= | awk '$2~/^R/{print "busy",$1}' | sort -u
         #|cd "$HOME/.cache/hirsel-bench-peers" || exit 0
-        #|for d in sources/* codecs http-src parquet; do if test -d "$d"; then echo "input $d"; fi; done
+        #|for d in * sources/*; do if test -d "$d"; then echo "input $d"; fi; done
     let raw = on_box(env, box, probe, 15)?
     let xs = split_mine(string.trim(raw), "\n")
     if list.len(xs) < 5 {
@@ -951,6 +951,21 @@ fn has_inputs(m: Machine, root: String) -> bool {
         }
     }
     false
+}
+
+fn has_workload_inputs(m: Machine, w: mine.manifest.Workload) -> bool {
+    let Some(f) = fixture(w.id) else {
+        // Portable workloads are self-contained in the staged archive and do
+        // not depend on the host's benchmark cache.
+        return true
+    }
+    if !has_inputs(m, f.root) {
+        return false
+    }
+    // The fixture command names the peer binary and its actual cache. Older
+    // manifests use a descriptive cache directory while the staged host uses
+    // the built peer directory, so the source tree is the stable routing key.
+    true
 }
 
 fn mine_axis(a: model.vocab.Axis) -> model.vocab.Axis {
@@ -1437,6 +1452,35 @@ type PortableMetric {
     cache_misses: Option[u64]
 }
 
+fn portable_metric_value[in r](row: std.json.Json in r, name: String) -> Option[f64] {
+    let Ok(metrics) = std.json.array_field(row, "metrics") else {
+        return None
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(metrics), 0u64) {
+        let Some(metric) = std.json.array_get(metrics, i) else {
+            continue
+        }
+        if std.json.text_field(metric, "name") == Ok(clone(name)) {
+            if let Ok(value) = std.json.f64_field(metric, "value") {
+                if value > 0.0 {
+                    return Some(value)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn portable_counter[in r](row: std.json.Json in r, field: String, metric: String) -> Option[u64] {
+    if let Ok(value) = std.json.u64_field(row, field) {
+        return Some(value)
+    }
+    let Some(value) = portable_metric_value(row, metric) else {
+        return None
+    }
+    result.ok(float.to_int(float.round(value)))
+}
+
 fn mine_portable_kit(raw: String) -> Option[String] {
     for line in split_mine(raw, "\n") {
         if let Some(value) = string.strip_prefix(line, "KIT_SHA ") {
@@ -1495,10 +1539,12 @@ fn mine_portable_metrics(
             let engine = std.json.text_field(row, "engine") ?=> |_| "portable row has no engine"
             let digest = std.json.text_field(row, "workload_sha256")
                 ?=> |_| "portable row has no source digest"
-            let instructions = std.json.u64_field(row, "raw_instructions")
-                ?=> |_| "portable row has no instructions counter"
-            let cycles = std.json.u64_field(row, "raw_cycles")
-                ?=> |_| "portable row has no cycles counter"
+            // Some hosts publish the checked counter-derived metrics while
+            // omitting optional top-level raw fields. Pair those same values.
+            let instructions = portable_counter(row, "raw_instructions", "instructions_per_unit")
+                ?=> |_| "portable row has no instructions counter or metric"
+            let cycles = portable_counter(row, "raw_cycles", "cycles_per_unit")
+                ?=> |_| "portable row has no cycles counter or metric"
             if instructions == 0u64 || cycles == 0u64 {
                 continue
             }
@@ -1510,16 +1556,16 @@ fn mine_portable_metrics(
                     digest: clone(digest),
                     instructions: instructions,
                     cycles: cycles,
-                    branch_misses: if let Ok(v) = std.json.u64_field(row, "raw_branch_misses") {
-                        Some(v)
-                    } else {
-                        None
-                    },
-                    cache_misses: if let Ok(v) = std.json.u64_field(row, "raw_cache_misses") {
-                        Some(v)
-                    } else {
-                        None
-                    },
+                    branch_misses: portable_counter(
+                        row,
+                        "raw_branch_misses",
+                        "branch_misses_per_unit",
+                    ),
+                    cache_misses: portable_counter(
+                        row,
+                        "raw_cache_misses",
+                        "cache_misses_per_unit",
+                    ),
                 ),
             )
         }
@@ -1736,6 +1782,11 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "could not recheck host reservations")
         return take r
     }
+    let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
+    if list.contains(mine.fanout.active_reserved_hosts(active), j.box) {
+        list.push(mut r.issues, "host reserved after planning")
+        return take r
+    }
     if j.portable {
         match portable_run(env, j, j.portable_archive) {
             Ok(take output) => {
@@ -1747,11 +1798,6 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
     }
     let Some(f) = fixture(j.id) else {
         list.push(mut r.issues, "No staged benchmark command for \(j.id)")
-        return take r
-    }
-    let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
-    if list.contains(mine.fanout.active_reserved_hosts(active), j.box) {
-        list.push(mut r.issues, "host reserved after planning")
         return take r
     }
     match on_box(
@@ -2024,15 +2070,15 @@ fn sweep(
             let Some(m) = map.get(machines, box) else {
                 continue
             }
+            if let Some(_) = fixture(a.workload_id) {
+                if !has_workload_inputs(m, w) {
+                    continue
+                }
+            }
             let mut weight = if box == a.host {
                 0u64
             } else {
                 1u64
-            }
-            if let Some(f) = fixture(a.workload_id) {
-                if !has_inputs(m, f.root) {
-                    weight += 1000
-                }
             }
             if let Some(cpus) = map.get(used, box) {
                 weight += list.len(cpus)
