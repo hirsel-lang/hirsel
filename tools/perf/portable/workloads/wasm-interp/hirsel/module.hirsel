@@ -1,0 +1,282 @@
+type Signature: key {
+    params: Bytes,
+    result: u8,
+}
+
+type Function: plain {
+    signature: u64,
+    pc: u64,
+    locals: u64,
+    frame: u64,
+}
+
+type Program {
+    types: List[Signature],
+    funcs: List[Function],
+    table: List[u64],
+    has_table: bool,
+    memory: Bytes,
+    global_types: Bytes,
+    writable: Bytes,
+    globals: List[u64],
+    entry: u64,
+    code: List[Op],
+    labels: List[Target],
+    cases: List[u64],
+}
+
+fn byte(raw: Bytes, mut at: u64) -> Result[u8, String] {
+    if at >= list.len(raw) {
+        return Error("unexpected end of module")
+    }
+    let b = raw[at]
+    at += 1
+    Ok(b)
+}
+
+fn span(raw: Bytes, mut at: u64, n: u64) -> Result[u64, String] {
+    let start = at
+    if n > list.len(raw) - at {
+        return Error("truncated section")
+    }
+    at += n
+    Ok(start)
+}
+
+fn scalar(raw: Bytes, mut at: u64) -> Result[u8, String] {
+    let ty = byte(raw, mut at)?
+    if ty < 124 || ty > 127 {
+        return Error("expected scalar type")
+    }
+    Ok(ty)
+}
+
+fn literal(raw: Bytes, mut at: u64, op: u8) -> Result[u64, String] {
+    match op {
+        65 => Ok(wasm_int(raw, mut at, 32)? & 0xffffffff),
+        66 => wasm_int(raw, mut at, 64),
+        67 => Ok(int.widen(list.word_le::[u32](raw, span(raw, mut at, 4)?))),
+        68 => Ok(list.word_le(raw, span(raw, mut at, 8)?)),
+        _ => Error("expected constant"),
+    }
+}
+
+fn initializer(raw: Bytes, mut at: u64, ty: u8) -> Result[u64, String] {
+    let op = byte(raw, mut at)?
+    if op != 192 - ty {
+        return Error("expected literal initializer")
+    }
+    let x = literal(raw, mut at, op)?
+    if byte(raw, mut at)? != 11 {
+        return Error("invalid initializer")
+    }
+    Ok(x)
+}
+
+fn limits(raw: Bytes, mut at: u64, cap: u64) -> Result[u64, String] {
+    let flags = byte(raw, mut at)?
+    let n = wasm_uint(raw, mut at)?
+    if flags > 1 || n > cap {
+        return Error("unsupported limits")
+    }
+    if flags == 1 {
+        let hi = wasm_uint(raw, mut at)?
+        if hi < n || (cap == 256 && hi > 65536) {
+            return Error("invalid maximum")
+        }
+    }
+    Ok(n)
+}
+
+fn section(mut p: Program, id: u8, raw: Bytes, counted: bool) -> Result[(), String] {
+    let mut at = 0u64
+    let n = wasm_uint(raw, mut at)?
+    if n > list.len(raw) {
+        return Error("section count")
+    }
+    if id == 10 && n != list.len(p.funcs) {
+        return Error("wrong body count")
+    }
+    for i in 0u64 .. n {
+        match id {
+            1 => {
+                if byte(raw, mut at)? != 96 {
+                    return Error("expected function type")
+                }
+                let mut params: Bytes = list.new()
+                for _ in 0u64 .. wasm_uint(raw, mut at)? {
+                    list.push(mut params, scalar(raw, mut at)?)
+                }
+                let r = match wasm_uint(raw, mut at)? {
+                    0 => 64u8,
+                    1 => scalar(raw, mut at)?,
+                    _ => return Error("multiple results"),
+                }
+                list.push(mut p.types, Signature(params: take params, result: r))
+            },
+            3 => {
+                let sig = wasm_uint(raw, mut at)?
+                if sig >= list.len(p.types) {
+                    return Error("invalid signature")
+                }
+                list.push(mut p.funcs, Function(signature: sig, pc: 0, locals: 0, frame: 0))
+            },
+            4 => {
+                if n != 1 || byte(raw, mut at)? != 112 {
+                    return Error("expected single funcref table")
+                }
+                p.has_table = true
+                list.fill(mut p.table, limits(raw, mut at, 65536)?, 0)
+            },
+            5 => {
+                let pages = limits(raw, mut at, 256)?
+                if n != 1 || pages == 0 {
+                    return Error("expected nonempty memory")
+                }
+                list.fill(mut p.memory, pages * 65536, 0)
+            },
+            6 => {
+                let ty = scalar(raw, mut at)?
+                let writable = byte(raw, mut at)?
+                if writable > 1 {
+                    return Error("invalid mutability")
+                }
+                list.push(mut p.global_types, ty)
+                list.push(mut p.writable, writable)
+                list.push(mut p.globals, initializer(raw, mut at, ty)?)
+            },
+            7 => {
+                let len = wasm_uint(raw, mut at)?
+                let start = span(raw, mut at, len)?
+                let name = list.slice(raw, start, at)
+                let kind = byte(raw, mut at)?
+                let idx = wasm_uint(raw, mut at)?
+                if n > 2 {
+                    return Error("unexpected exports")
+                }
+                if name == b"run" && kind == 0 && idx < list.len(p.funcs) && p.entry == NONE {
+                    p.entry = idx
+                } else if name != b"memory" || kind != 2 || idx != 0 {
+                    return Error("unsupported export")
+                }
+            },
+            9 | 11 => {
+                if wasm_uint(raw, mut at)? != 0 {
+                    return Error("expected active segment at index zero")
+                }
+                let offset = initializer(raw, mut at, 127)?
+                let len = wasm_uint(raw, mut at)?
+                if id == 9 {
+                    if !p.has_table || offset + len > list.len(p.table) {
+                        return Error("element bounds")
+                    }
+                    for j in 0u64 .. len {
+                        let f = wasm_uint(raw, mut at)?
+                        if f >= list.len(p.funcs) {
+                            return Error("invalid table function")
+                        }
+                        p.table[offset + j] = f + 1
+                    }
+                } else {
+                    if offset + len > list.len(p.memory) {
+                        return Error("data bounds")
+                    }
+                    let start = span(raw, mut at, len)?
+                    list.copy_from_slice(mut p.memory, offset, list.slice(raw, start, at))
+                }
+            },
+            10 => {
+                let len = wasm_uint(raw, mut at)?
+                let start = span(raw, mut at, len)?
+                body(mut p, i, list.slice(raw, start, at), counted)?
+            },
+            _ => return Error("unsupported section"),
+        }
+    }
+    if at != list.len(raw) {
+        return Error("trailing section data")
+    }
+    Ok(())
+}
+
+const NONE: u64 = 0xffffffffffffffff
+
+fn translate(raw: Bytes, counted: bool) -> Result[Program, String] {
+    if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"\x00asm\x01\x00\x00\x00" {
+        return Error("invalid Wasm header")
+    }
+    let mut p = Program(
+        types: list.new(),
+        funcs: list.new(),
+        table: list.new(),
+        has_table: false,
+        memory: list.new(),
+        global_types: list.new(),
+        writable: list.new(),
+        globals: list.new(),
+        entry: NONE,
+        code: list.new(),
+        labels: list.new(),
+        cases: list.new(),
+    )
+    let mut at = 8u64
+    let mut last = 0u8
+    while at < list.len(raw) {
+        let id = byte(raw, mut at)?
+        let len = wasm_uint(raw, mut at)?
+        let start = span(raw, mut at, len)?
+        if id <= last || id == 2 || id == 8 || id > 11 {
+            return Error("unsupported or out-of-order section")
+        }
+        last = id
+        section(mut p, id, list.slice(raw, start, at), counted)?
+    }
+    if p.entry == NONE
+        || list.is_empty(p.memory)
+        || list.is_empty(p.code)
+        || p.types[p.funcs[p.entry].signature].params != b"\x7f"
+        || p.types[p.funcs[p.entry].signature].result != 127 {
+        return Error("expected memory and run(i32) -> i32")
+    }
+    Ok(take p)
+}
+
+fn wasm_uint(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    let mut value = 0u64
+    for i in 0u64 .. 5 {
+        let v = byte(raw, mut at)?
+        if i == 4 && v >= 16 {
+            return Error("integer representation too large")
+        }
+        let bits: u64 = int.widen(v & 127)
+        value = value | (bits << (7 * i))
+        if v < 128 {
+            return Ok(value)
+        }
+    }
+    Error("integer representation too long")
+}
+
+fn wasm_int(raw: Bytes, mut at: u64, width: u64) -> Result[u64, String] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift < width {
+        let b = byte(raw, mut at)?
+        let bits: u64 = int.widen(b & 127)
+        if shift + 7 >= width {
+            let sign = 1u64 << (width - shift - 1)
+            if bits >= sign && bits < 128 - sign {
+                return Error("integer too large")
+            }
+        }
+        value = value | (bits << shift)
+        shift += 7
+        if b < 128 {
+            if shift < width && b >= 64 {
+                value = value | (0xffffffffffffffffu64 << shift)
+            }
+            return Ok(value)
+        }
+    }
+    Error("integer representation too long")
+}
