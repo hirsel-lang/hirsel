@@ -187,8 +187,8 @@ row naming one is reported as uncovered.
   the runner may use. To cap the whole run, start it under a CPU list such as
   `taskset -c 0-15 hirsel_ci dev run origin/main`. Every command inherits the list and sizes its
   thread pool from it.
-* The formatter checks the package sources, manifests and core headers the change edits, not
-  the rest of their packages.
+* The `style` gate checks the format of the package sources the change edits, not the rest of
+  their packages, and of every manifest and core header.
 * A package outside every workspace can only lock itself. When it has path dependencies, the run
   copies it and their closure to `target/hirsel-ci/closure/` as one workspace, locks the copy
   offline, and checks and tests it there. Each run makes a fresh copy.
@@ -403,7 +403,7 @@ workflow's generated YAML, in registry order, and by no other workflow;
 | Gate | Check |
 |---|---|
 | lint | Graph resolution and Git whitespace checks against the base |
-| style | Native data formatting of tracked package manifests. Run `fmt` separately for source and signatures. |
+| style | Formatting of every tracked package manifest, every `core/core` signature and each package source changed since the base. Run `fmt` for the sources a change does not edit. |
 | attribution | Author and committer must match the base author. Reject coauthor and generated attribution markers. On GitHub's test merge of a pull request, the range ends at the PR head. |
 | file-size | Tracked files up to 512 KiB with named exceptions, 2,000 Hirsel lines or 1,000 other source lines, and the repository's existing explicit caps |
 | repo-hygiene | Tracked text files name no private home or workspace path, private repository, internal host or tailnet domain. A Python call or dict that sets `XDG_STATE_HOME` also sets `XDG_CACHE_HOME`, and a subscript assignment of it passes the caller's own through. |
