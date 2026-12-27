@@ -830,7 +830,7 @@ fn prep_fail(
     old_live: bool,
     mut out: List[launcher.Request],
 ) waits {
-    prep_abort(mut h, name, take p, why, InvalidClass, old_live, false, mut out)
+    prep_abort(mut h, name, take p, why, InvalidClass, old_live, RequestFails, mut out)
 }
 
 fn prep_hold(
@@ -841,7 +841,7 @@ fn prep_hold(
     old_live: bool,
     mut out: List[launcher.Request],
 ) waits {
-    prep_abort(mut h, name, take p, why, InvalidClass, old_live, true, mut out)
+    prep_abort(mut h, name, take p, why, InvalidClass, old_live, RequestHeld, mut out)
 }
 
 fn prep_fail_as(
@@ -853,7 +853,7 @@ fn prep_fail_as(
     old_live: bool,
     mut out: List[launcher.Request],
 ) waits {
-    prep_abort(mut h, name, take p, why, class, old_live, false, mut out)
+    prep_abort(mut h, name, take p, why, class, old_live, RequestFails, mut out)
 }
 
 fn prep_abort(
@@ -863,18 +863,12 @@ fn prep_abort(
     why: String,
     class: operator.Class,
     old_live: bool,
-    holding: bool,
+    end: AbortEnd,
     mut out: List[launcher.Request],
 ) waits {
     let mut q = take p
-    if let Aborting(w, c, awaiting_old, held_for_decision) = q.stage {
-        q
-            .stage = Aborting(
-            string.from(w),
-            c,
-            (awaiting_old || q.control) && old_live,
-            held_for_decision,
-        )
+    if let Aborting(w, c, awaiting_old, ends) = q.stage {
+        q.stage = Aborting(string.from(w), c, (awaiting_old || q.control) && old_live, ends)
     } else {
         let held = if let Holding(asked) = q.stage {
             asked
@@ -894,20 +888,20 @@ fn prep_abort(
         if let Some(c) = q.helper {
             list.push(mut out, Stop(clone(c)))
         }
-        q.stage = Aborting(string.from(why), clone(class), awaiting_old, holding)
+        q.stage = Aborting(string.from(why), clone(class), awaiting_old, end)
     }
     prep_finish(mut h, name, take q)
 }
 
 fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
     let failed: Option[
-        (String, operator.Class, bool, bool),
-    ] = if let Aborting(w, class, awaiting_old, holding) = p.stage {
-        Some((string.from(w), clone(class), awaiting_old, holding))
+        (String, operator.Class, bool, AbortEnd),
+    ] = if let Aborting(w, class, awaiting_old, end) = p.stage {
+        Some((string.from(w), clone(class), awaiting_old, end))
     } else {
         None
     }
-    let Some((why, class, awaiting_old, holding)) = failed else {
+    let Some((why, class, awaiting_old, end)) = failed else {
         set_prep(mut h, name, Some(take p));
         return
     }
@@ -935,13 +929,13 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                 store.copy_env(attempt),
                 store.copy_env(t),
                 store.copy_env(shown),
-                store.copy_env(holding),
+                end,
                 store.copy_env(catalog),
                 p.lost,
             ),
-            fn(mut tx, call_env) -> Result[(), Refused] {
+            fn(mut tx, call_env) -> Result[Option[Bytes], Refused] {
                 let Some(found_d) = st(store.fetch(tx, call_env.4.deploys, call_env.0))? else {
-                    return Ok(())
+                    return Ok(None)
                 }
                 let mut d = found_d
                 let ours = if let Preparing(a) = d.outcome {
@@ -950,7 +944,7 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                     false
                 }
                 if !ours {
-                    return Ok(())
+                    return Ok(None)
                 }
                 d.outcome = Failed(string.from(call_env.2), AttemptOnly(call_env.3))
                 d.preview = clone(call_env.5)
@@ -958,46 +952,68 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                     // The class tries the same release again.
                     d.class_rollout = None
                 }
-                if call_env.6 {
-                    if let Some(request) = d.request {
-                        hold_prepared(mut tx, call_env.4, request, d.preview)?
-                        return st(store.put(mut tx, call_env.4.deploys, call_env.0, d))
-                    }
-                    note_repair(
-                        mut tx,
-                        call_env.4,
-                        call_env.7,
-                        call_env.0,
-                        d,
-                        Some(clone(d.preview)),
-                    )?
+                match call_env.6 {
+                    RequestHeld => {
+                        if let Some(request) = d.request {
+                            hold_prepared(mut tx, call_env.4, request, d.preview)?
+                            st(store.put(mut tx, call_env.4.deploys, call_env.0, d))?
+                            return Ok(None)
+                        }
+                        note_repair(
+                            mut tx,
+                            call_env.4,
+                            call_env.7,
+                            call_env.0,
+                            d,
+                            Some(clone(d.preview)),
+                        )?
+                    },
+                    RequestOpen => {
+                        if let Some(request) = operator_request(tx, call_env.4, d)? {
+                            put_retryable_deploy(mut tx, call_env.4, call_env.0, d)?
+                            return Ok(Some(take request))
+                        }
+                    },
+                    RequestFails => (),
                 }
-                put_deploy(mut tx, call_env.4, call_env.0, d, call_env.1)
+                put_deploy(mut tx, call_env.4, call_env.0, d, call_env.1)?
+                Ok(None)
             },
         )
     }
-    if let Error(err) = decided(mut h, take made) {
-        let mut v = vol_read(h, name)
-        v.prep = Some(take p)
-        if retryable_store_error(err) {
-            v.prep_retry_count = int.saturating_add(v.prep_retry_count, 1u64)
-            v
-                .prep_retry_at = Some(int.saturating_add(
-                h.observed_mono_ns,
-                store_retry_delay_ns(h.policy, v.prep_retry_count),
-            ))
-        } else {
-            v.prep_retry_at = None
-            v.prep_retry_count = 0u64
-        }
-        vol_put(mut h, name, take v)
-        return
+    let open = match decided(mut h, take made) {
+        Ok(take request) => take request,
+        Error(err) => {
+            let mut v = vol_read(h, name)
+            v.prep = Some(take p)
+            if retryable_store_error(err) {
+                v.prep_retry_count = int.saturating_add(v.prep_retry_count, 1u64)
+                v
+                    .prep_retry_at = Some(int.saturating_add(
+                    h.observed_mono_ns,
+                    store_retry_delay_ns(h.policy, v.prep_retry_count),
+                ))
+            } else {
+                v.prep_retry_at = None
+                v.prep_retry_count = 0u64
+            }
+            vol_put(mut h, name, take v)
+            return
+        },
     }
     let mut v = vol_read(h, name)
     v.prep = None
     v.prep_retry_at = None
     v.prep_retry_count = 0u64
     vol_put(mut h, name, take v)
+    if let Some(request) = open {
+        admission_stopped(mut h, name, request, true)
+        ask_again(
+            mut h,
+            request,
+            "the host restarted before the cutover and switched nothing: send the same Begin again",
+        )
+    }
 }
 
 fn prep_description(
@@ -1618,8 +1634,8 @@ fn prep_placed(
                 | runner.PlacePermissionFrame(..)
                 | runner.PlaceEnded(..) => set_prep(mut h, name, Some(take q)),
         },
-        Aborting(why, class, _, holding) => if let PlaceAborted = reply {
-            q.stage = Aborting(string.from(why), class, false, holding)
+        Aborting(why, class, _, end) => if let PlaceAborted = reply {
+            q.stage = Aborting(string.from(why), class, false, end)
             prep_finish(mut h, name, take q)
         } else {
             set_prep(mut h, name, Some(take q))
@@ -2240,7 +2256,15 @@ type Stage =
     | Imported(u64, Bytes)
     | WaitingHorizon(u64, Bytes, operator.HorizonRelease)
     | WaitingRecord(u64, Bytes)
-    | Aborting(String, operator.Class, bool, bool)
+    | Aborting(String, operator.Class, bool, AbortEnd)
+
+/// What an aborted deploy leaves of its operator request.
+type AbortEnd =
+    RequestFails
+    // It waits for a decision on what the deploy found.
+    | RequestHeld
+    // A restart ended the deploy. Nothing was switched, so the same request may try again.
+    | RequestOpen
 
 /// How far the upload of the new release's admission record is.
 type PrepRecord = NotRecorded | Recording(AdmissionHead) | Recorded
