@@ -26,13 +26,18 @@ packed-tree:
 	python3 -B tools/compiler-cycle programs "$(KIT)" linux-x86_64 "$(OUT)/programs" host-run pack-worker pack-check >/dev/null
 	cp $(OUT)/programs/* $(OUT)/
 	mkdir -m700 $(OUT)/state
+	$(OUT)/rt/host $(OUT)/rt/driver direct runtime "$(abspath $(R))" "$(abspath $(OUT))/direct" "$(HIRSEL)" x86_64
+	cp $(OUT)/direct/sim.shell $(OUT)/state/tasks-shell
+	cp $(OUT)/direct/exec.shell $(OUT)/state/exec-shell
+	cp $(KIT)/toolchain/runtime/linux-x86_64/*/hirsel-exec-helper $(OUT)/state/
+	printf 'exec_v1.Policy(profiles: [("tool", Profile(image: "%s", argv0: "true", args: [[]], env: [], dirs: [("work", "/tmp")]))])\n' "$$(readlink -f "$$(type -P true)")" > $(OUT)/state/host.hdata
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
-	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(OUT)/project/
-	cp tools/pack-host/check/program/pool_rows.hirsel $(OUT)/project/fixture/
+	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
+	cp tools/pack-host/check/program/pool_rows.hirsel compiler/hirsel-packed-place/tests/provider_programs.hirsel $(OUT)/project/fixture/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(OUT)/project/mod/
-	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text"/' $(OUT)/project/hirsel.hdata
+	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-packed-place"/' $(OUT)/project/hirsel.hdata
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	cat $(HERE)/serve.inc $(HERE)/serve.hirsel > $(OUT)/serve.hirsel
@@ -48,6 +53,11 @@ packed-tree:
 	(
 	    cd state
 	    ../make-fixture > keys
+	    chmod 500 child-place env-place
+	    vars=$$(PLACE_LAW_ENV_A=first ./env-place)
+	    child=$$(./child-place '--hirsel-exec=host.hdata tool')
+	    test "$$vars" = environment
+	    test "$$child" = 'exec replies'
 	    $(MAKE) -sf "$(abspath tools/pack-host/Makefile)" launch-laws
 	    mv dedicated "objects/images/$$pin"
 	)
@@ -115,8 +125,13 @@ packed: serving-layout-guard
 	    done
 	    wait "$$parent"
 	    test "$$passed" = 1
-	    grep -Fxq 'pack-check: Stdin requires a dedicated process' messages
-	    grep -Fxq 'pack-check: DirView requires a dedicated process' messages
+	    grep -Fxq 'pack-check: Exec requires a dedicated process (ExecSpawn, ExecWait, ExecRelease, ExecSignal)' messages
+	    for grant in Stdin DirView Env Resolve UdpBind UnixRoot; do
+	        grep -Fxq "pack-check: $$grant requires a dedicated process" messages
+	    done
+	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' 'finished samples'; do
+	        test "$$(grep -Fxc "packed[000000000000004b] stdout: $$message" messages)" = 2
+	    done
 	    for id in 41 42; do
 	        letter=a
 	        if [[ $$id == 42 ]]; then letter=b; fi

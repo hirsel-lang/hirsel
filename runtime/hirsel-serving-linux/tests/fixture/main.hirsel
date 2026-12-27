@@ -1,8 +1,54 @@
 type Digest = Inline[u8, 32]
 
+const PROVIDERS: String = ", out: Stdout, tasks: Tasks, peer: places.Ref[u64, u64], n: Net"
+const CHILD: String = ", out: Stdout, tasks: Tasks, child: Exec"
+const ENVIRONMENT: String = ", out: Stdout, vars: Env"
+const NETWORK: String = ", n: Net"
+
+fn renamed(program: String, name: String) -> String {
+    let (before, after) = option.unwrap(string.split_once(program, "pub fn main("))
+    "\n\(before)fn \(name)(\(after)\n"
+}
+
+// Execute the same programs as the dedicated differential under one serving
+// factory. Only their entry names change.
+fn provider_body() -> (String, String) {
+    let mut body =
+        #|advance()
+        #|let child = result.unwrap(places.attenuate(peer, [places.Call], 0, 1))
+        #|result.unwrap(places.revoke(child, 5000))
+        #|result.unwrap(places.revoke(peer, 5000))
+        #|tcp(out, n, clock)?
+        #|shared(out, n, clock)?
+        #|
+    let mut helpers = "fn advance() { clock.advance_common(17) }\n"
+    string.push(mut helpers, renamed(TCP_OPTIONS_PROGRAM, "tcp"))
+    string.push(mut helpers, renamed(SHARED_SOCKET_PROGRAM, "shared"))
+    let programs: List[String] = [
+        PROVIDER_FILES_PROGRAM,
+        PROVIDER_PACKETS_PROGRAM,
+        SERVED_NET_PROGRAM,
+        PROVIDER_CALL_SECRET_PROGRAM,
+        REDACTION_PROGRAM,
+    ]
+    for i in 0u64 .. list.len(programs) {
+        string.push(mut helpers, renamed(programs[i], "run_\(i)"))
+        string.push(mut body, "run_\(i)(out, tasks)?\n")
+    }
+    let samples =
+        #|let Error(9) = log.finish_samples(log.observed(9)) else { fail("required") }
+        #|let b = result.unwrap(log.finish_samples(log.observed(3)))
+        #|assert(b == b"key")
+        #|result.unwrap(stdout.write_line(out, "finished samples"))
+        #|
+    string.push(mut body, samples)
+    (take body, take helpers)
+}
+
 fn recipe(
     place: bool,
     extra: String,
+    take policy: Bytes,
     path: String,
     ip: String,
     shared: String,
@@ -11,40 +57,108 @@ fn recipe(
 ) -> Result[hcompiler.release.Publication, String] {
     let head =
         #|type Registry[G: send, H: shareable + inert + send]: send { slot: Option[G], handle: Option[H] }
-        #|type BoundTable[G: send, H: shareable + inert + send]: send { registry: Registry[G, H], n_place: u64 }
+        #|type BoundTable[G: send, H: shareable + inert + send]: send { registry: Registry[G, H], n_place: u64, fact: u64, key: u64, release: u64, adopt: u64 }
+        #|type BoundAdapter[F] { word: u64 }
+        #|fn bound_adapter[F](_f: StaticFn[F]) -> BoundAdapter[F] { BoundAdapter(word: 0) }
+        #|fn bound_fact[G: send, H: shareable + inert + send](t: BoundTable[G,H], _row: u64, _field: u64) -> u64 { if t.n_place > 0 { 0 } else { 1 } }
+        #|fn bound_key[G: send, H: shareable + inert + send](_t: BoundTable[G,H], _row: u64, _at: u64) -> u64 { 0 }
+        #|fn bound_release[G: send, H: shareable + inert + send](take t: BoundTable[G,H]) { let _ = take t }
+        #|fn bound_adopt[G: send, H: shareable + inert + send](mut t: BoundTable[G,H]) -> u64 { t.n_place }
         #|fn bound_place[G: send, H: shareable + inert + send](place: StaticFn[fn(mut Registry[G,H])], n_place: u64) -> BoundTable[G,H] {
         #|    let mut registry: Registry[G,H] = Registry(slot: None, handle: None)
         #|    let run = code.callable(place)
         #|    run(mut registry)
-        #|    BoundTable(registry: take registry, n_place)
+        #|    let fact: BoundAdapter[fn(BoundTable[G,H], u64, u64) -> u64] = bound_adapter(bound_fact)
+        #|    let key: BoundAdapter[fn(BoundTable[G,H], u64, u64) -> u64] = bound_adapter(bound_key)
+        #|    let release: BoundAdapter[fn(take BoundTable[G,H])] = bound_adapter(bound_release)
+        #|    let adopt: BoundAdapter[fn(mut BoundTable[G,H]) -> u64] = bound_adapter(bound_adopt)
+        #|    BoundTable(registry: take registry, n_place, fact: fact.word, key: key.word, release: release.word, adopt: adopt.word)
         #|}
         #|fn launch_factory[G: send, H: shareable + inert + send, F](clock: Clock, place: StaticFn[fn(mut Registry[G,H])], schema: StaticFn[fn() -> H], configure: StaticFn[fn() -> FrozenBytes], factory: StaticFn[F]) -> Option[StaticFn[F]] { Some(factory) }
         #|fn register(mut registry: Registry[u64,u64]) { registry.slot = Some(1) }
         #|fn schema() -> u64 { 2 }
         #|fn no_service() -> FrozenBytes { b"" }
+        #|fn class_install_projection() -> bool { false }
+        #|fn prepare_preflight() -> Result[(), Exit] { Ok(()) }
+        #|fn select_packed_prepare(_check: StaticFn[fn() -> Result[(), Exit]]) -> bool { false }
+        #|fn prepare_projection() -> bool { select_packed_prepare(prepare_preflight) }
         #|
     let tail =
         #|    let Some(_) = launch_factory(clock, code.describe(register), code.describe(schema), code.describe(no_service), code.describe(serve)) else { return Ok(()) }
+        #|    if class_install_projection() || prepare_projection() { return Ok(()) }
         #|    Ok(())
         #|}
         #|
-    let wait = if path == "" {
-        ""
+    // Both the serving factory and the dedicated program enter the probe.
+    // Even a virtual exec.spawn imports the Exec class, outside PACK-7.
+    let dedicated = if extra == CHILD {
+        "check_child(out, tasks, child)?\n"
+    } else if extra == ENVIRONMENT {
+        "check_env(out, vars)?\n"
     } else {
-        "host.stopped(proc)\n"
+        ""
+    }
+    let (wait, helpers) = if extra == PROVIDERS {
+        provider_body()
+    } else if extra == CHILD {
+        let probe =
+            #|fn check_child(out: Stdout, tasks: Tasks, child: Exec) -> Result[(), Exit] waits {
+            #|    let io = Streams(stdin: Discard, stdout: Discard, stderr: Discard)
+            #|    let request = Launch(program: "tool", args: [], env: [], dir: "work", path: "", io)
+            #|    let Spawned(take started, _, _, _) = result.unwrap(exec.spawn(child, request))
+            #|    let mut proc = take started
+            #|    let Exited(0) = result.unwrap(exec.wait(mut proc, Never)) else { fail("exit") }
+            #|    process_provider(out, tasks)
+            #|}
+            #|
+        (clone(dedicated), "\(probe)\(renamed(PROVIDER_PROCESS_PROGRAM, "process_provider"))")
+    } else if extra == ENVIRONMENT {
+        let probe =
+            #|fn check_env(out: Stdout, vars: Env) -> Result[(), Exit] waits {
+            #|    assert(result.unwrap(env.get(vars, "PLACE_LAW_ENV_A")) == Some("first"))
+            #|    result.unwrap(stdout.write_line(out, "environment"))
+            #|    Ok(())
+            #|}
+            #|
+        (clone(dedicated), probe)
+    } else if path == "" {
+        ("", "")
+    } else {
+        ("host.stopped(proc)\n", "")
     }
     let body = if place {
-        tail
+        "\(dedicated)\(tail)"
     } else {
         "Ok(()) }"
     }
-    let source = "\(head)fn serve(clock: Clock\(extra), entry: places.ServingEntry) -> Result[(), Exit] waits {\n\(wait)Ok(()) }\npub fn main(clock: Clock\(extra)) -> Result[(), Exit] waits {\n\(body)"
+    let source = "\(head)fn serve(clock: Clock\(extra), entry: places.ServingEntry) -> Result[(), Exit] waits {\n\(wait)Ok(()) }\npub fn main(clock: Clock\(extra)) -> Result[(), Exit] waits {\n\(body)\n\(helpers)"
     let raw = clone(string.as_bytes(source))
     let size = list.len(raw)
     let mut m = hcompiler.check.read_units(take raw, ["runner"], [size], 1048576) ?=> |_| "parse"
+    if extra == PROVIDERS {
+        // Only core.log can construct the opaque observer payload.
+        let mut staged: Bytes = []
+        for u in m.units {
+            if u.name == "core.log" {
+                list.append(mut staged, list.slice(m.source, u.start, u.start + u.len))
+            }
+        }
+        list.append(mut staged, string.as_bytes(SAMPLE_PRODUCER))
+        let end = list.len(staged)
+        list.append(mut staged, string.as_bytes(source))
+        let names: List[String] = ["core.log", "runner"]
+        let (owners, take packages) = hcompiler.check.flat_graph(names)
+        m = hcompiler.check.read_staged_graph(
+            take staged, names, owners, [end, end + size], take packages, 1048576, [true, false],
+        ) ?=> |_| "cannot read sample observer"
+    }
     m.packages[2].id = "runner@1"
-    let c = hcompiler.check.check(mut m) ?=> |e| clone(e.message)
-    let groups = hcompiler.closed.normalized_program(m, c, 6)?
+    let mut c = hcompiler.check.check(mut m) ?=> |e| clone(e.message)
+    if extra == ENVIRONMENT {
+        c.bindings.env = Some("PLACE_LAW_ENV_A")
+    }
+    let Some(entry) = c.entry else { return Error("missing main") }
+    let groups = hcompiler.closed.normalized_program(m, c, entry)?
     let mut installed: Map[String, bool] = map.new()
     map.insert(mut installed, "runner@1", true)
     let settings = hcompiler.check.RecipeSettings(
@@ -62,7 +176,7 @@ fn recipe(
     let plan = hcompiler.release.Prepared(
         m: take m,
         c: take c,
-        entry: 6,
+        entry,
         origin: take origin,
         target: "x86_64-unknown-linux-gnu",
         root_limit: 67108864,
@@ -81,15 +195,23 @@ fn recipe(
                 directory(apart, true, false),
             ]
         },
-        net: if ip == "" {
+        net: if extra == NETWORK {
+            [clone(ip)]
+        } else if extra == PROVIDERS {
+            ["Listen 127.0.0.1/32 0-65535", "Connect 127.0.0.1/32 1-65535"]
+        } else if ip == "" {
             []
         } else {
             ["Connect \(ip)/32 40101-40101", "Listen \(ip)/32 0-65535"]
         },
-        policy: None,
+        policy: if extra == CHILD {
+            Some(hcompiler.check.ExecPolicy(installed: false, path: "host.hdata", profiles: ["tool"]))
+        } else {
+            None
+        },
     )
     let mut refs: Map[String, hcompiler.closed.ReferenceBinding] = map.new()
-    if path != "" {
+    if path != "" || extra == PROVIDERS {
         let mut schema: Bytes = []
         std.codec.schema(std.codec.of::[u64](), mut schema) ?=> |_| "Ref schema"
         let binding = hcompiler.closed.ReferenceBinding(
@@ -99,7 +221,7 @@ fn recipe(
         )
         map.insert(mut refs, "peer", take binding)
     }
-    hcompiler.release.emit_recipe_with_refs(plan, take groups, b"", refs)
+    hcompiler.release.emit_recipe_with_refs(plan, take groups, take policy, refs)
 }
 
 fn directory(path: String, read_only: bool, installed: bool) -> hcompiler.check.DirGrant {
@@ -333,6 +455,51 @@ fn module(
     mod.mod_format.encode_checked(m)
 }
 
+// Link the same Place release that pack-check must turn away.
+fn dedicated(
+    root: Dir,
+    p: hcompiler.release.Publication,
+    limits: admission.publication.Limits,
+    child: bool,
+) -> Result[(), String] waits {
+    let read = scoped fn(kind: u8, hash: Digest, n: u64) -> Result[Bytes, String] waits {
+        for obj in p.objects {
+            if obj.digest == hash && obj.kind == kind && list.len(obj.data) == n {
+                return Ok(clone(obj.data))
+            }
+        }
+        Error("missing release object")
+    }
+    let policy = scoped fn(path: String) -> Result[Bytes, String] waits {
+        if !child || path != "host.hdata" { return Error("unexpected policy") }
+        let mut raw: Bytes = []
+        std.file.read(root, mut raw, path) ?=> |_| "read child policy"
+        Ok(take raw)
+    }
+    let shell = scoped fn(_: String, exec: bool) -> Result[Option[packed.assemble_dedicated.RecipeShell], String] waits {
+        assert(exec == child)
+        let mut image: Bytes = []
+        let name = if exec { "exec-shell" } else { "tasks-shell" }
+        std.file.read(root, mut image, name) ?=> |_| "read shell"
+        let helper = if exec {
+            let mut raw: Bytes = []
+            std.file.read(root, mut raw, "hirsel-exec-helper") ?=> |_| "read helper"
+            Some(take raw)
+        } else {
+            None
+        }
+        Ok(Some(packed.assemble_dedicated.RecipeShell(image: take image, helper: take helper)))
+    }
+    let mut picks: Option[hcompiler.native.RecipeCode] = None
+    let image = packed.assemble_dedicated.assemble_recipe(
+        p.root, read(3, p.root, limits.recipe_bytes)?, read, limits, policy, shell, mut picks,
+    )?
+    if !image.linked { return Error("missing dedicated runtime") }
+    let name = if child { "child-place" } else { "env-place" }
+    std.file.write(root, name, image.image) ?=> |_| "write dedicated Place"
+    Ok(())
+}
+
 fn publish(
     root: Dir,
     extra: String,
@@ -342,7 +509,11 @@ fn publish(
     shipped: String,
     apart: String,
 ) -> Result[(String, Bytes), String] waits {
-    let p = recipe(true, extra, path, ip, shared, shipped, apart)?
+    let mut policy: Bytes = []
+    if extra == CHILD {
+        std.file.read(root, mut policy, "host.hdata") ?=> |_| "read child policy"
+    }
+    let p = recipe(true, extra, take policy, path, ip, shared, shipped, apart)?
     let names = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
     let mut size = 0u64
     for o in p.objects {
@@ -378,14 +549,50 @@ fn publish(
     }
     let rev = framed(b"hirsel.code-revision.v2", inline.as_list(links[2].address))
     let factory = view projection.place_names[3]
-    let image = module(root, factory, rev, false)?
+    if extra == CHILD || extra == ENVIRONMENT {
+        dedicated(root, p, limits, extra == CHILD)?
+    }
+    let image = if extra == PROVIDERS {
+        let mut bodies: List[Bytes] = []
+        for pair in c.recipe.bodies {
+            let body = admission.publication.member(c, 0, pair.body)
+                ?=> |e| admission.publication.publication_error(e)
+            list.push(mut bodies, clone(body))
+        }
+        let header = packed.packed_wire.PackedRequestHeader(
+            recipe: p.root,
+            recipe_len: size,
+            decoded_bytes: limits.decoded_bytes,
+            toolchain: [0; 32],
+            policy: 0,
+            compiler: [0; 32],
+            coreir: [0; 32],
+            limits: packed.packed_wire.Limits(
+                recipe_bytes: size,
+                closure_objects: limits.closure_objects,
+                object_bytes: limits.object_bytes,
+                decoded_bytes: limits.decoded_bytes,
+                members: limits.members,
+                edges: limits.edges,
+                nesting: limits.nesting,
+            ),
+            source: packed.packed_wire.ClosureBundle(hcompiler.release.closure(p)),
+        )
+        match packed.cli.assemble_packed(header, bodies, false) {
+            Assembled(module: digest, hmod: take raw, ..) => mod.mod_format.Written(digest, raw: take raw),
+            Unassembled(why: take why, ..) => return Error(take why),
+            Proved(..) => return Error("missing provider image"),
+        }
+    } else {
+        module(root, factory, rev, false)?
+    }
     if extra == "" {
         let missing = module(root, factory, rev, true)?
         let mismatch = module(root, factory, [0; 32], false)?
         let mut other = clone(factory)
         other[list.len(factory) - 1] = 0u8
         let wrong = module(root, other, rev, false)?
-        let program = recipe(false, "", "", "", "", "", "")?
+        let program = recipe(false, "", b"", "", "", "", "", "")?
         let mut length = 0u64
         for o in program.objects {
             write(root, names[int.widen(o.kind)], o.digest, o.data)?
@@ -451,6 +658,14 @@ fn make(root: Dir, out: Stdout) -> Result[(), String] waits {
     let (plain, raw) = publish(root, "", "", "", "", "", "")?
     let (owned, _) = publish(root, ", input: Stdin", "", "", "", "", "")?
     let (viewed, _) = publish(root, ", view_dir: Dir", "", "", "", "", "")?
+    let (providers, _) = publish(root, PROVIDERS, "", "", "", "", "")?
+    let (child, _) = publish(root, CHILD, "", "", "", "", "")?
+    let (vars, _) = publish(root, ENVIRONMENT, "", "", "", "", "")?
+    let mut sockets = ""
+    for rule in ["Resolve alpha.test", "UdpBind 127.0.0.1/32 0-65535", "UnixRoot scratch ."] {
+        let (key, _) = publish(root, NETWORK, "", rule, "", "", "")?
+        string.push(mut sockets, " \(key)")
+    }
     let mut dedicated = clone(raw)
     // The wrong-kind case names a real, runnable executable with its own digest.
     let mut executable: Bytes = []
@@ -464,7 +679,7 @@ fn make(root: Dir, out: Stdout) -> Result[(), String] waits {
     let other = framed(b"hirsel.assembly-record.v7", dedicated)
     write(root, "assemblies", other, dedicated)?
     stdout.write(
-        out, "\(linked) \(std.hex.encode(inline.as_list(other))) \(plain) \(owned) \(second) \(unowned) \(unshipped) \(unstaged) \(viewed)\n",
+        out, "\(linked) \(std.hex.encode(inline.as_list(other))) \(plain) \(owned) \(second) \(unowned) \(unshipped) \(unstaged) \(viewed) \(providers) \(child) \(vars)\(sockets)\n",
     )
         ?=> |_| "out"
     Ok(())

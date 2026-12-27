@@ -186,7 +186,7 @@ fn test_start(fd: u64, link: u64, key: u64, op: u64, state: u64) noalloc {
     rt.store8(body + 64, 0)
     rt.copy(body + 65, rt.ptr(words), 3)
     rt.store8(body + 65, op)
-    let assets = if op == 64 || op == 68 || op == 69 {
+    let assets = if op == 64 || op == 68 || op == 69 || op == 75 {
         0
     } else {
         64
@@ -214,7 +214,18 @@ fn test_start(fd: u64, link: u64, key: u64, op: u64, state: u64) noalloc {
         rt.store8(body + assets + 200, 48 + op - 10 * tens)
         request(fd, 9, op, 5, 0x200000005, body, 202 + assets)
     }
-    if state == 0 {
+    if op == 75 {
+        // The compiled factory writes its observations to mediated stdout and returns.
+        require(reply(fd, 2, op) == 0 && receive_all(fd, body, 32)
+            && rt.load64(body) == 4 && rt.borrow(CustodyFrame, body).op == op
+            && rt.borrow(CustodyFrame, body).a == 0
+            && rt.load32(body + rt.offset_of(CustodyFrame, b)) == 0, 160)
+        require(
+            rt.syscall(45, life, body, 1, 64, 0, 0) == 0
+            && rt.syscall(45, places, body, 1, 64, 0, 0) == 0, 161)
+        close_fd(places)
+        close_fd(life)
+    } else if state == 0 {
         let expected = if op >= 70 {
             10
         } else {
@@ -253,8 +264,8 @@ fn test_start(fd: u64, link: u64, key: u64, op: u64, state: u64) noalloc {
     }
 }
 
-// The first call on the launch Ref must confirm its ordinal on this slot's
-// own Places stream. Leave a second reply partially received for cancellation.
+// The first call confirms the ordinal on this slot's own Places stream.
+// Withhold the second reply until the host cancels the caller.
 @private_kernel
 fn test_reference(state: u64, op: u64, prior: u64, pending: bool) noalloc {
     let slot = rt.borrow(TestWorkload, state)
@@ -264,12 +275,13 @@ fn test_reference(state: u64, op: u64, prior: u64, pending: bool) noalloc {
         rt.copy(frame + 1, prior, 16)
     }
     require(send_all(slot.front, frame, 17), 153)
+    let places = slot.places
     let response = rt.stack_alloc(96, 8)
     rt.zero(response, 96)
     rt.store8(response + 8, 128)
     let grant = 100 + op
     if !pending {
-        require(receive_all(slot.places, frame, 37)
+        require(receive_all(places, frame, 37)
             && rt.load64(frame) == 29 && rt.load8(frame + 8) == 22
             && rt.load64(frame + 9) == 1 && rt.load64(frame + 17) == 11
             && rt.load64(frame + 29) == 0, 154)
@@ -288,10 +300,10 @@ fn test_reference(state: u64, op: u64, prior: u64, pending: bool) noalloc {
         rt.store32(binding + 65, 1)
         rt.store32(binding + 69, 60000)
         rt.store32(binding + 73, 1)
-        require(send_all(slot.places, response, 95), 155)
+        require(send_all(places, response, 95), 155)
     }
     let id = if pending { 3 } else { 2 }
-    require(receive_all(slot.places, frame, 111)
+    require(receive_all(places, frame, 111)
         && rt.load64(frame) == 103 && rt.load8(frame + 8) == 23
         && rt.load64(frame + 9) == id && rt.load64(frame + 17) == 11
         && rt.load64(frame + 29) == op - 20 && rt.load64(frame + 78) == grant
@@ -300,12 +312,23 @@ fn test_reference(state: u64, op: u64, prior: u64, pending: bool) noalloc {
     rt.store64(response, 18)
     rt.store64(response + 9, id)
     rt.store64(response + 18, op + 2)
-    if pending {
-        require(send_all(slot.places, response, 19), 157)
-    } else {
-        require(send_all(slot.places, response, 26) && receive_all(slot.front, prior, 16)
+    if !pending {
+        require(send_all(places, response, 26) && receive_all(slot.front, prior, 16)
             && rt.load64(prior) != 0 && rt.load64(prior + 8) != 0, 158)
     }
+}
+
+// Interrupt can win the race with shutdown and flush the outstanding
+// CAP-7 cancel. Accept only that exact frame, then require EOF as usual.
+@private_kernel
+fn cancelled_call(state: u64) noalloc {
+    let places = rt.borrow(TestWorkload, state).places
+    let frame = rt.stack_alloc(17, 8)
+    if rt.syscall(45, places, frame, 1, 66, 0, 0) == 1 {
+        require(receive_all(places, frame, 17) && rt.load64(frame) == 9
+            && rt.load8(frame + 8) == 11 && rt.load64(frame + 9) == 3, 164)
+    }
+    released(state)
 }
 
 // Every stream must have lost its peer by the time the exit is reported.
@@ -609,9 +632,10 @@ fn test_assembly(source: u64) noalloc {
 
 @private_kernel
 fn test_packed_workloads() noalloc {
-    let keys = rt.stack_alloc(585, 8)
+    let size = 975 // fifteen assembly keys, each 64 bytes and one separator
+    let keys = rt.stack_alloc(975, 8)
     let file = opened(0 - 100, rt.global(test_keys), 0)
-    require(!bad(file) && rt.syscall(0, file, keys, 585) == 585, 32)
+    require(!bad(file) && rt.syscall(0, file, keys, size) == size, 32)
     rt.store8(keys + 64, 0)
     install(false)
     install(true)
@@ -622,9 +646,16 @@ fn test_packed_workloads() noalloc {
     require(reply(fd, 1, 1) == 12345678 && receive_all(fd, digest, 32), 33)
     test_start(fd, link, keys + 65, 64, 0)
     test_dedicated(fd, keys + 65)
-    // Both standard input and a directory view need a dedicated process.
+    // Standard input, directory views, child execution and the process
+    // environment all require a dedicated process, as do the three
+    // socket grants for which the worker lacks a route.
     test_start(fd, link, keys + 195, 69, 0)
     test_start(fd, link, keys + 520, 69, 0)
+    let mut key = 10 * 65
+    while key < size {
+        test_start(fd, link, keys + key, 69, 0)
+        key = key + 65
+    }
     let a = rt.stack_alloc(bytes[TestWorkload], 8)
     let b = rt.stack_alloc(bytes[TestWorkload], 8)
     test_start(fd, link, keys, 65, a)
@@ -635,11 +666,13 @@ fn test_packed_workloads() noalloc {
     test_reference(a, 65, prior, true)
     request(fd, 3, 65, 9, 0, 0, 0)
     require(test_exit(fd) == 65, 151)
-    released(a)
+    cancelled_call(a)
     test_start(fd, link, keys + 260, 66, b)
     require(rt.load64(b) == warm, 152)
     test_reference(b, 66, prior, false)
     let baseline = worker_fds(warm)
+    test_start(fd, link, keys + 585, 75, 0)
+    require(worker_fds(warm) == baseline, 162)
     // A neighbouring Place's stream cannot fill a missing namespace grant.
     test_start(fd, link, keys, 70, 0)
     test_start(fd, link, keys, 65, a)
@@ -649,9 +682,11 @@ fn test_packed_workloads() noalloc {
     test_reference(a, 65, prior, true)
     request(fd, 3, 65, 9, 0, 0, 0)
     require(test_exit(fd) == 65, 35)
-    released(a)
+    cancelled_call(a)
     verify_http(rt.borrow(TestWorkload, b).front, 66)
     require(worker_fds(pid) == baseline, 159)
+    test_start(fd, link, keys + 585, 75, 0)
+    require(worker_fds(pid) == baseline, 163)
     let mut round = 0
     while round < 4 {
         test_start(fd, link, keys, 70, 0)
