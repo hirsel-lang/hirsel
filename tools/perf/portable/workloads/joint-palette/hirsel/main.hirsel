@@ -1,0 +1,193 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+type Input {
+    skeleton: math3d.skeleton.Skeleton,
+    poses: List[math3d.skeleton.Pose],
+}
+
+fn load(raw: Bytes) -> Result[Input, String] {
+    let n: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let count: u64 = int.widen(list.word_le::[u32](raw, 4))
+    let blocks = (n + 3) / 4
+    if count == 0 || list.len(raw) != 8 + 4 * n + 160 * blocks * count {
+        return Error("input size")
+    }
+    let mut parents: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut parents, list.word_le::[u32](raw, 8 + 4 * i))
+    }
+    let skeleton = math3d.skeleton.build(parents) ?=> |_| string.from("skeleton")
+    let mut poses: List[math3d.skeleton.Pose] = list.with_capacity(count)
+    for p in 0u64 .. count {
+        let mut pose = math3d.skeleton.pose(skeleton)
+        for j in 0u64 .. n {
+            let at = 8 + 4 * n + 160 * (p * blocks + j / 4) + 4 * (j % 4)
+            let mut v: Inline[f32, 10] = [0.0f32; 10]
+            for k in 0u64 .. 10 {
+                v[k] = float.from_bits32(list.word_le(raw, at + 16 * k))
+            }
+            math3d.skeleton.set_joint(
+                mut pose,
+                j,
+                math3d.vec3.new(v[0], v[1], v[2]),
+                math3d.quat.new(v[3], v[4], v[5], v[6]),
+                math3d.vec3.new(v[7], v[8], v[9]),
+            )
+                ?=> |_| string.from("pose")
+        }
+        list.push(mut poses, take pose)
+    }
+    Ok(Input(skeleton: take skeleton, poses: take poses))
+}
+
+fn compose(
+    input: Input,
+    instances: u64,
+    rounds: u64,
+    mut palette: List[math3d.Mat4],
+) -> Result[(), math3d.skeleton.Error] noalloc {
+    let n = math3d.skeleton.joint_count(input.skeleton)
+    let count = list.len(input.poses)
+    for _ in 0u64 .. rounds {
+        for i in 0u64 .. instances {
+            math3d.skeleton.local_to_model(
+                input.skeleton,
+                input.poses[i % count],
+                None,
+                math3d.skeleton.all(input.skeleton),
+                mut palette,
+                1 + i * n,
+            )?
+        }
+    }
+    Ok(())
+}
+
+fn fold(raw: Bytes) -> u32 {
+    let mut sum = 0u32
+    for byte in raw {
+        sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(byte))
+    }
+    sum
+}
+
+fn compare(what: String, got: Bytes, want: View[Bytes]) -> Result[(), String] {
+    if list.len(got) != list.len(want) {
+        return Error("\(what) size")
+    }
+    for i in 0u64 .. list.len(got) / 4 {
+        let a: u32 = list.word_le(got, i * 4)
+        let b: u32 = list.word_le(want, i * 4)
+        if a != b {
+            return Error("\(what) word \(i) got \(a:08x) expected \(b:08x)")
+        }
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let (
+        Some(name),
+        Some(size),
+        Some(count),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error("usage: hirsel NAME INSTANCES ROUNDS [DIR]")
+    }
+    let instances: u64 = int.parse(size) ?=> |_| string.from("instances")
+    let rounds: u64 = int.parse(count) ?=> |_| string.from("rounds")
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(name).pose") ?=> |_| string.from("read input")
+    let input = load(raw)?
+    let joints = instances * math3d.skeleton.joint_count(input.skeleton)
+    let guard: Simd[f32, 4] = simd.splat(5.0)
+    let mut palette: List[math3d.Mat4] = list.new()
+    list.fill(mut palette, joints + 2, math3d.Mat4(x: guard, y: guard, z: guard, w: guard))
+    let dir = match args.get(argv, 3) {
+        Some(path) => clone(path),
+        None => string.from("."),
+    }
+    let ctl = "\(dir)/perf.ctl"
+    let ack = "\(dir)/perf.ack"
+    let fifo = result.is_ok(std.dir.stat(d, ctl))
+    if fifo {
+        perf_toggle(d, ctl, ack, "enable\n")?
+    }
+    let start = host.mono_ns(c)
+    let answer = compose(input, instances, rounds, mut palette)
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        perf_toggle(d, ctl, ack, "disable\n")?
+    }
+    answer ?=> |_| string.from("compose rejected its input")
+    let mut gold: Bytes = list.new()
+    std.file.read(d, mut gold, "\(name)-\(size).gold") ?=> |_| string.from("read oracle")
+    let split = 64 * (joints + 2)
+    if list.len(gold) != split + 48 * joints {
+        return Error("oracle size")
+    }
+    let mut got: Bytes = list.new()
+    list.fill(mut got, split, 0)
+    let mut at = 0u64
+    for m in palette {
+        for v in [m.x, m.y, m.z, m.w] {
+            for e in [
+                simd.extract(v, 0),
+                simd.extract(v, 1),
+                simd.extract(v, 2),
+                simd.extract(v, 3),
+            ] {
+                list.set_word_le(mut got, at, float.to_bits32(e))
+                at += 4
+            }
+        }
+    }
+    compare("matrix", got, list.slice(gold, 0, split))?
+    let mut rows: Bytes = list.new()
+    list.fill(mut rows, 48 * joints, 0)
+    math3d.skeleton.write_affine_rows(list.slice(palette, 1, 1 + joints), mut rows, 0)
+        ?=> |_| string.from("affine rows rejected their input")
+    compare("affine row", rows, list.slice(gold, split, list.len(gold)))?
+    stdout.write(
+        out, "{\"units\":\(rounds * joints),\"bytes\":\(split),\"input\":\(fold(raw)),\"output\":\(fold(got)),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
