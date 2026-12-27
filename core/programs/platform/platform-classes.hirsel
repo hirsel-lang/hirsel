@@ -484,31 +484,89 @@ fn same_class_template(c: PlacesRow, line: operator.ClassSpec) -> bool {
         && plan_bytes(c.line.room) == plan_bytes(line.room)
 }
 
-fn stage_class(
+/// The decision outlives its connection. Until all the pinned templates are
+/// checked, none of the new class lines are visible to the Hub.
+pub type ClassApproval: codec + send {
+    plan: operator.Decision,
+    templates: List[(operator.ClassLine, Option[ClassImage])],
+}
+
+fn stage_classes(
     mut tx: store.Tx,
     t: Tables,
-    class: PlacesId,
-    line: operator.ClassSpec,
     request: Bytes,
+    row: RequestRow,
+    plan: operator.Decision,
+    opening: PlacesOpening,
     fleet: bool,
-) -> Result[(), Refused] {
-    if let Some(found) = st(store.fetch(tx, t.place_configs, class))? {
-        let mut c = found
-        if c.open && !is_published(line.code) && !same_class_template(c, line) {
-            let root = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
-            let shown = pending_line(class.param, line)
-            let moved = plan_bytes(row_line(class.param, c).origin) != plan_bytes(shown.origin)
-            if let Some(
-                why,
-            ) = config_refusal(class.param, c, shown, moved, root.tenant, class.root, fleet) {
-                return Error(Invalid(why))
+) -> Result[ClassApproval, Refused] {
+    let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(row.begin) else {
+        return Error(Missing("class proposal"))
+    }
+    let mut approval = ClassApproval(plan: clone(plan), templates: [])
+    let name = view row.group.name
+    if !list.is_empty(spec.classes) {
+        let generation = open_root(mut tx, t, name, opening)?
+        for line in spec.classes {
+            if is_published(line.code) {
+                continue
             }
-            check_fixed_cutovers(tx, t, class)?
-            c.pending = Some((clone(request), clone(line)))
-            return st(store.put(mut tx, t.place_configs, class, c))
+            let id = PlacesId(root: clone(name), generation, param: clone(line.param))
+            if let Some(found) = st(store.fetch(tx, t.place_configs, id))? {
+                let mut c = found
+                let next = operator.class_spec(line)
+                if same_class_template(c, next) && option.is_some(c.image) {
+                    continue
+                }
+                check_fixed_cutovers(tx, t, id)?
+                c.pending = Some((clone(request), take next))
+                st(store.put(mut tx, t.place_configs, id, c))?
+            }
+            list.push(mut approval.templates, (clone(line), None))
         }
     }
-    class_put(mut tx, t, class, line, None, fleet)
+    if list.is_empty(approval.templates) {
+        install_classes(mut tx, t, name, spec.classes, approval, fleet)?
+    }
+    Ok(take approval)
+}
+
+/// Close, replace and add in the transaction that advances the request. A
+/// closed class keeps its children, including their Store identities.
+fn install_classes(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    lines: List[operator.ClassLine],
+    approval: ClassApproval,
+    fleet: bool,
+) -> Result[(), Refused] {
+    let root = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+    for (id, c) in root_places(tx, t, name, root.generation)? {
+        if c.open
+            && !list.any(
+                lines,
+                fn(line: operator.ClassLine) -> bool {
+                    line.param == id.param
+                },
+            ) {
+            let _ = close_places(mut tx, t, name, root.generation, Some(clone(id.param)))?
+        }
+    }
+    for line in lines {
+        let id = PlacesId(root: clone(name), generation: root.generation, param: clone(line.param))
+        let mut built: Option[ClassImage] = None
+        for (next, image) in approval.templates {
+            if next.param == line.param {
+                let Some(ready) = view image else {
+                    return Error(Missing("class image"))
+                }
+                built = Some(clone(ready))
+            }
+        }
+        class_put(mut tx, t, id, operator.class_spec(line), built, fleet)?
+    }
+    Ok(())
 }
 
 fn discard_class_replacements(
@@ -802,37 +860,74 @@ fn class_changes(
     Ok((take g, take dropped))
 }
 
-fn refresh_class_approval(
-    mut h: Host,
-    conn: u64,
-    d: Bytes,
-    proposal: RequestRow,
-    g: GroupRow,
-    lines: List[operator.ClassLine],
-) -> bool waits {
-    let Held(shown) = view proposal.status else {
+// Compute the current review without updating a held request. An operator
+// can still inspect and refuse a proposal whose subject has disappeared.
+fn held_decision(h: Host, row: RequestRow, saved: operator.Decision) -> operator.Decision waits {
+    if let ClassStage(..) = saved.stage {
+        if let Ok(take current) = current_class_decision(h, row, saved) {
+            return take current
+        }
+    }
+    clone(saved)
+}
+
+// A retry can find either side of the commit. During assembly the original
+// review must still match. Afterwards the installed lines must be the target.
+fn approved_classes_current(h: Host, row: RequestRow) -> bool waits {
+    let Some(approval) = view row.class_approval else {
+        return true
+    }
+    if !list.is_empty(approval.templates) {
+        let Ok(current) = current_class_decision(h, row, approval.plan) else {
+            return false
+        }
+        return plan_bytes(current) == plan_bytes(approval.plan)
+    }
+    let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(row.begin) else {
         return false
     }
-    let refreshed = class_approval_facts(h, proposal.group.name, g, lines)
-    let (diff, counts) = match take refreshed {
-        Ok(take facts) => take facts,
-        Error(why) => {
-            fail_request(mut h, d, class_of(why), refused_text(why))
-            return false
-        },
+    let Ok(live) = live_classes(h, row.group.name) else {
+        return false
     }
-    let mut latest: operator.Decision = clone(shown)
+    if list.len(live) != list.len(spec.classes) || !subject_still_current(h, row) {
+        return false
+    }
+    for (param, c) in live {
+        let actual = row_line(param, c)
+        if !list.any(
+            spec.classes,
+            fn(line: operator.ClassLine) -> bool {
+                line.param == param && plan_bytes(line) == plan_bytes(actual)
+            },
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+fn current_class_decision(
+    h: Host,
+    proposal: RequestRow,
+    shown: operator.Decision,
+) -> Result[operator.Decision, Refused] waits {
+    let Some(BeginAsk(_, _, _, _, _, spec, _)) = decode_deploy(proposal.begin) else {
+        return Error(Missing("class proposal"))
+    }
+    let g = group_row(h, proposal.group.name)? ?=> |_| Unknown
+    if g.incarnation != proposal.group.incarnation || !subject_still_current(h, proposal) {
+        return Error(Invalid("the group changed after the Places decision"))
+    }
+    if !list.is_empty(spec.classes) {
+        class_needs_stream(h)?
+    }
+    let (diff, counts, base) = class_approval_facts(h, proposal.group.name, g, spec.classes)?
+    let mut latest = clone(shown)
     latest.grants = take diff
     show_withheld(mut latest.grants, proposal.input)
     latest.classes = take counts
-    if plan_bytes(latest) == plan_bytes(shown) {
-        return true
-    }
-    let reply = plan_answer(h, d, proposal, latest)
-    let _ = map.remove(mut h.owners, d)
-    let _ = hold(mut h, d, latest)
-    say(mut h, conn, take reply, true)
-    false
+    latest.stage = ClassStage(take base)
+    Ok(take latest)
 }
 
 fn class_approval_facts(
@@ -840,7 +935,7 @@ fn class_approval_facts(
     name: String,
     g: GroupRow,
     lines: List[operator.ClassLine],
-) -> Result[(launcher.Grants, List[operator.ClassCount]), Refused] waits {
+) -> Result[(launcher.Grants, List[operator.ClassCount], Bytes), Refused] waits {
     let live = live_classes(h, name)?
     if let Some(
         why,
@@ -848,7 +943,11 @@ fn class_approval_facts(
         return Error(Invalid(why))
     }
     let (diff, dropped) = class_changes(h, name, g.generation, live, g.tenant, lines)?
-    Ok((take diff, dropped_counts(live, dropped)))
+    let mut installed: List[operator.ClassLine] = []
+    for (param, row) in live {
+        list.push(mut installed, row_line(param, row))
+    }
+    Ok((take diff, dropped_counts(live, dropped), digest_of(plan_bytes(installed))))
 }
 
 fn narrowed_class(
@@ -908,7 +1007,7 @@ fn class_hold(
         refuse(mut h, conn, InvalidClass, why)
         return true
     }
-    let (grants, counts) = match class_approval_facts(h, g.name, row, spec.classes) {
+    let (grants, counts, base) = match class_approval_facts(h, g.name, row, spec.classes) {
         Ok(take changes) => take changes,
         Error(why) => {
             refuse(mut h, conn, class_of(why), refused_text(why))
@@ -918,7 +1017,13 @@ fn class_hold(
     if list.len(grants.added) == 0u64 && list.len(grants.dropped) == 0u64 {
         return false
     }
-    let mut facts = decision_of(requested, None, ClassStage, grants, operator.no_triggers())
+    let mut facts = decision_of(
+        requested,
+        None,
+        ClassStage(take base),
+        grants,
+        operator.no_triggers(),
+    )
     facts.classes = take counts
     let proposal = RequestRow(
         principal: OperatorPrincipal(clone(principal)),
@@ -929,6 +1034,7 @@ fn class_hold(
         deadline_ms: 0u64,
         status: Held(take facts),
         approved: launcher.no_grants(),
+        class_approval: None,
         admission_plan: None,
         prepared_plan: None,
         entries: None,

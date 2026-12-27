@@ -827,6 +827,11 @@ approval or a refusal. Neither option decides a retirement.
 An approval counts for exactly the plan shown. The host installs the release, and the command
 follows it for up to ten minutes. It uploads nothing.
 
+For a change of Place classes, both commands show each class added or removed. For each changed
+class they show the old and new grants, limits and code in full. An approval covers the class set
+and any held runs in that plan. If the group, its classes or the plan changed, the command exits
+75 without applying the decision. A later plan that asks for more needs its own approval.
+
 Only the submitter has the files of a new release. For a release that `hirsel deploy` submitted, add
 `--revision DIGEST` to `--approve DIGEST`, as the `next` command of the held deploy does. The host then
 saves the approval in that deployment revision and installs nothing. The command exits 0 with outcome
@@ -839,9 +844,16 @@ the revision or for a revision that is not current.
 | releases to an installed group, and waits at the admission or the prepared stage | installs the release |
 | creates a group | makes the group and installs its first release |
 | made the group, whose first release still waits | registers the group and installs its first release |
-| waits on a change of its Place classes | **Not available in this version** |
+| waits on a change of its Place classes | applies the reviewed class set, then admits and installs the release |
 | holds triggers | installs the release, and settles the held runs as the decision says |
 | is a member of a parked release | refused with exit 1 and `conflict`: the operator who parked the release decides all its members |
+
+The host checks the new pinned templates before it installs the class set in one commit.
+Repeating the approval after a restart resumes the request. It does not apply the change twice.
+Removing a class closes it to new Places. Its existing Places still run and wake on their old
+code. Changing a class keeps its Places and their Stores too. A Place whose published template
+the new class [no longer allows](launch.md#place-classes) cannot start until it moves to an
+allowed template.
 
 For a Fleet root held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
@@ -997,7 +1009,7 @@ Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE
 Every plan reports `result.topology`. It has `policy_digest`, `snapshot_revision`, `sample_age_seconds`, `reasons` and `failure_scenarios`, plus one entry per root in `roots`. Each root entry lists `required_capabilities`, eligible `regions`, the evaluated `target`, `profile`, `carrier`, `dependencies`, `headroom`, the state of each fact in `facts` and the facts not yet `Verified` in `missing_evidence`. A fact is `Verified`, `Declared` or `Unknown`. A declaration or a supplied digest whose object is not local is `Declared`, never `Verified`. An offline plan reads no snapshot and measures nothing. It reports `catalog`, `contact`, `store` and `headroom` as `Unknown`, and leaves `policy_digest`, `snapshot_revision` and `sample_age_seconds` null. The text output adds one `blocker` line: the first actionable local blocker, or `no local blocker` followed by how to plan against the Catalog. An offline plan opens no socket, starts no process and saves no operation receipt.
 An app release plan with `--offline --request-id D` also reads the parent operation this machine recorded for `D` and writes nothing. If no parent was recorded, `operation.recorded` is `false`. Otherwise `operation` carries the recorded `review_digest` and `children`, and `dispatch` is `none` before the first child could have been sent or `possible` after. When `dispatch` is `possible`, the `blocker` line is `OutcomeUnknown`, and a new plan never replaces the recorded children. If a child could have been sent but the recovery record is missing, the plan refuses with `OutcomeUnknown` and recreates nothing. A standalone package has no parent operation, so `--offline --request-id` refuses it.
 A refusal whose message starts with a typed reason gets the same `blocker REASON: next action (BOUNDARY)` line in the text output. When known, BOUNDARY names each `catalog/AUTHORITY` the operation touches (or the target authority) and the `--request-id` to resume with. The typed reasons are `NoContact`, `NoPermittedPath`, `ProfileTooLarge`, `TransitExhausted`, `OperatorRequired`, `CatalogChanged`, `AdmissionHeld`, `StoreUnreachable`, `NoIndependentWitness`, `NoEligibleTarget`, `OriginUnapproved`, `StalePlan` and `OutcomeUnknown`. The exit status and refusal code stay those of the owning command. A release deploy also prints `review DIGEST` and one `child ROLE GROUP catalog/AUTHORITY request ID (OPERATION)` line for each entry in `operation.children`.
-Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. `hirsel op decide` settles a held decision; this version decides [a held retirement](#deciding-a-held-retirement) and [a held deployment](#deciding-a-held-deployment), but approves only a later release.
+Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. `hirsel op decide` settles [a held retirement](#deciding-a-held-retirement) or [a held deployment](#deciding-a-held-deployment).
 The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree.
 For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan with `--code-store` reports `recipe_resolved: true` when it reads and checks every bound recipe locally, with the objects it reaches; a damaged recipe or one built from other sources refuses the plan. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`, and a release plan lists that slot in `unresolved`: a supplied digest whose object is not local is never reported as verified. The offline result lists roots whose templates, grants and sizing remain unchecked in `result.unchecked`. The list is empty when every root was checked. The outcome phase names any unchecked roots. The offline result also carries each root's sealed `secrets` by name and policy. Each HTTP front lists its `routes` in match order with prefix, exposure, methods and limits, header names only; each name reports `wildcard`; a TURN front reports `ttl_seconds`. The Program declares its grants.
 The operator admits an attested publisher with `--set deploy.trusted=true` or `--set deploy.trusted.MEMBER=true`; a member setting overrides the global one. The default author class admits source only.

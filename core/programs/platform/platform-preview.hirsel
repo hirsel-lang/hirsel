@@ -343,16 +343,38 @@ fn decide(
         operator.AdmissionStage
             | operator.PreparedStage
             | operator.RetirementStage(..)
-            | operator.ClassStage
+            | operator.ClassStage(..)
             | operator.RegistrationStage(..) => false,
     }
     if created && !resumed {
         create_approved(mut h, conn, d, r, now, mut out)
         return
     }
-    if let ClassStage = decision.stage {
-        classes_approved(mut h, conn, d, r, now, mut out)
+    if !approved_classes_current(h, r) {
+        refuse(mut h, conn, ConflictClass, "the approved Place classes changed")
         return
+    }
+    let changing_classes = if let ClassStage(..) = decision.stage {
+        if resumed {
+            // The first approval already staged or installed this set.
+            reattach(mut h, conn, d, r, now, mut out)
+            return
+        }
+        let latest = match current_class_decision(h, r, decision) {
+            Ok(take facts) => take facts,
+            Error(why) => {
+                refuse(mut h, conn, ConflictClass, refused_text(why))
+                return
+            },
+        }
+        if plan_bytes(latest) != plan_bytes(decision) {
+            let reply = plan_answer(h, d, r, latest)
+            say(mut h, conn, take reply, true)
+            return
+        }
+        true
+    } else {
+        false
     }
     if let RegistrationStage(_) = decision.stage {
         if needs_registration_review(h, r.group.name, d) {
@@ -389,7 +411,7 @@ fn decide(
     if fated {
         given = Some(clone(fates))
     }
-    let diff: launcher.Grants = if created {
+    let diff: launcher.Grants = if created || changing_classes {
         launcher.no_grants()
     } else {
         clone(decision.grants)
@@ -398,6 +420,12 @@ fn decide(
         refuse(mut h, conn, InvalidClass, "host.operator.admission_ms exceeds the clock")
         return
     }
+    let opening = if changing_classes {
+        Some(places_opening(h))
+    } else {
+        None
+    }
+    let fleet = option.is_some(fleet_bucket(h))
     let made = {
         let t = view h.t
         let approved = view diff
@@ -414,6 +442,8 @@ fn decide(
                 store.copy_env(gave),
                 store.copy_env(saw),
                 store.copy_env(decision),
+                opening,
+                fleet,
             ),
             fn(mut tx, call_env) -> Result[launcher.Attempt, Refused] {
                 let found = st(store.fetch(tx, call_env.2.requests, call_env.0))?
@@ -436,12 +466,29 @@ fn decide(
                         row.prepared_plan = None
                         row.approved_entries = None
                     },
-                    operator.PreparedStage | operator.RetirementStage(..) | operator.ClassStage => {
+                    ClassStage(..) => {
+                        let Some(opening) = call_env.7 else {
+                            return Error(Missing("Places namespace"))
+                        }
+                        row
+                            .class_approval = Some(
+                            stage_classes(
+                                mut tx,
+                                call_env.2,
+                                call_env.0,
+                                row,
+                                call_env.6,
+                                opening,
+                                call_env.8,
+                            )?,
+                        )
+                    },
+                    operator.PreparedStage | operator.RetirementStage(..) => {
                         row.prepared_plan = Some(clone(call_env.6))
                         row.approved_entries = clone(row.entries)
                     },
                 }
-                if let PreparedStage = call_env.6.stage {
+                if let PreparedStage | ClassStage(..) = call_env.6.stage {
                     row.fates = clone(call_env.4)
                     row.shown = clone(call_env.5)
                 } else {
@@ -461,13 +508,23 @@ fn decide(
             return
         },
     }
+    let current = if changing_classes {
+        stop_revoked_open_children(mut h, name, mut out)
+        let Ok(Some(installed)) = group_row(h, name) else {
+            fail_request(mut h, d, UnknownGroupClass, "the group was removed")
+            return
+        }
+        installed
+    } else {
+        g
+    }
     let previous: Option[launcher.Attempt] = match decision.stage {
         AdmissionStage if !resumed => Some(r.attempt),
         operator.AdmissionStage
             | operator.PreparedStage
             | operator.CreationStage
             | operator.RetirementStage(..)
-            | operator.ClassStage
+            | operator.ClassStage(..)
             | operator.RegistrationStage(..) => None,
     }
     // Keep the durable source request intact. Only this admission can use its held recipe.
@@ -480,7 +537,7 @@ fn decide(
     open_input(
         mut h,
         name,
-        g,
+        current,
         d,
         a,
         requested,
@@ -525,7 +582,7 @@ fn phase_of(h: Host, d: Bytes, r: RequestRow) -> operator.Phase waits {
         } else {
             clone(p)
         },
-        Held(decision) => AwaitDecision(clone(decision)),
+        Held(decision) => AwaitDecision(held_decision(h, r, decision)),
         Open => if let PlaceMove(..) = r.principal {
             if option.is_none(deploy_of(h, r.group.name, d)) {
                 PreparingPhase(r.attempt)

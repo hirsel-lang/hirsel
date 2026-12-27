@@ -404,32 +404,19 @@ The plan asks the saved host context, or `--context NAME`, and changes nothing. 
 | `root`, `declarations`, `release` | The App's identity, and the signed name and version, or null. |
 | `members` | Each member's group on the host, `app-INSTALL_ID-MEMBER`. |
 | `permissions` | Every reviewed offer: member, key, kind, interface, identity and review text. |
-| `previous` | The revision the plan replaces, or null for a first install. |
-| `changes` | The old and new roots and releases, and the members and permission offers added, removed or changed. A changed offer gives both versions. |
-| `inputs` | The archive with its digest, settings, recipes and stores, or the retained revision for a rollback. Both record the context. |
+| `inputs` | The archive with its digest, and the settings, recipes, stores and context of the plan. |
 
 `result.revision` is the whole installation as the host would save it. The settings are those of an ordinary deployment. Every member has one tenant: `deploy.tenant`, or `default` without it. Bind a locally built recipe with `--recipe MEMBER=HASH` and `--code-store DIR`. An archive that publishes a site can't be installed yet.
 
-Plan another archive under the same tenant and name to update the installation. Keep the revision from the first plan if you might need it again.
+`hirsel op decide @FILE` reads the archive again and submits exactly the planned revision. It refuses a changed archive and another host. If the host changed since the plan, it exits 75 and nothing is submitted. `--approve` takes the planned revision and changes nothing else. No limit can be narrowed here: make a new plan.
 
-```sh
-hirsel deploy notes-v2.hpkg --as personal --plan-out update.json --json
-hirsel op decide @update.json --wait
-hirsel rollback --revision "$FIRST_REVISION" --plan-out undo.json --json
-hirsel op decide @undo.json --wait
-```
-
-A signed release keeps its publisher lineage and name. Its version must advance the highest installed version. After rollback, the exact release at that floor is also eligible. For an unsigned installation, only its owner can replace the pin. Verify the new archive independently and give its different root with `--root sha256:HEX`. A pin cannot replace a signed release.
-
-Removing a member retires its group and keeps its Store. Its name stays with the installation. Rollback uses an earlier installed revision in the host's retention window. It restores the release and its reviewed offers, keeps completed job results and never rewinds Store data. Store compatibility checks still apply. Neither an update nor a rollback restores session consent.
-
-`hirsel op decide @FILE` checks the archive again, or asks the host for the retained revision. It submits exactly the planned revision against `previous`. It refuses another host or changed archive. If the host has moved on, the command exits 75 without submitting. `--approve` takes the planned revision. To change a limit, make a new plan.
-
-The host saves the revision and the member requests together. After a restart or a lost reply, submit the same file again. The host rejoins the saved requests and keeps completed work. Creation, admission and registration can each hold a member for [its own decision](cli.md#deciding-a-held-deployment). The command then exits 75 and names it. Decide it and submit the same file again.
-
-`hirsel deploy notes.hpkg --as personal --plan --offline` checks the archive locally. The host revision and the comparison with the installed permissions remain unresolved. Make a live plan before submitting.
+Creation, admission and registration can each hold a member for [its own decision](cli.md#deciding-a-held-deployment). The command then exits 75 and names it. Decide it, then run `hirsel op decide @review.json` again. Submitting the same plan again is safe at any time, and is also the way to learn how a submission with a lost reply ended. A different plan for a taken name is refused.
 
 Read back what the host saved with [`hirsel call --instance personal --tenant default --member KEY --list --json`](cli.md#selecting-installed-app-permissions).
+
+**Not available in this version:** `--wait`, an offline plan of an archive, and installing an update or a rollback of an installed App.
+
+`hirsel op decide` [approves](cli.md#deciding-a-held-deployment) the first or a later release of a group, including a reviewed change of its Place classes.
 
 #### The archive's bytes
 
