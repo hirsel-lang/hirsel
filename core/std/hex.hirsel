@@ -38,19 +38,7 @@ pub fn digit(b: u8) -> u8 noalloc {
     DIGITS[b]
 }
 
-// High-nibble class: 1 for '0'..'9' (0x3_), 2 for 'A'..'F'/'a'..'f' (0x4_/0x6_), 4 for all others.
-const HIGH_MASK: Inline[u8, 16] = [4, 4, 4, 1, 2, 4, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4]
-
-// Low-nibble forbidden classes: bit 0 forbids 0x3A..0x3F, bit 1 forbids low nibbles outside 1..6,
-// bit 2 forbids every high nibble other than 3, 4, 6.
-const LOW_FORBIDDEN: Inline[u8, 16] = [6, 4, 4, 4, 4, 4, 4, 6, 6, 6, 7, 7, 7, 7, 7, 7]
-
-// Offset added to the low nibble of a valid hex digit: +0 for '0'..'9', +9 for 'A'..'F'/'a'..'f'.
-const HEX_ADD: Inline[u8, 16] = [0, 0, 0, 0, 9, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-
-// Decodes up to 64 digits into `raw`, 16 at a time with the last block over the one
-// before it. False at any non-hex byte.
-fn decode_short(b: Bytes, mut raw: Inline[u8, 32]) -> bool noalloc {
+fn decode_partial[A: byte_array](b: Bytes, mut raw: A) -> bool noalloc {
     let n = list.len(b)
     if n < 16 {
         let mut bad: u8 = 0
@@ -62,57 +50,61 @@ fn decode_short(b: Bytes, mut raw: Inline[u8, 32]) -> bool noalloc {
         }
         return bad <= 15
     }
-    let high_mask: Simd[u8, 16] = simd.from(HIGH_MASK)
-    let low_forb: Simd[u8, 16] = simd.from(LOW_FORBIDDEN)
-    let hex_add: Simd[u8, 16] = simd.from(HEX_ADD)
+    let weights: Simd[i8, 16] = simd.cast((simd.splat(0x0110) : Simd[u16, 8]))
+    let dig_bias: Simd[u8, 16] = simd.splat(176)
+    let dig_lim: Simd[i8, 16] = simd.splat(-118i8)
+    let case_bit: Simd[u8, 16] = simd.splat(32)
+    let alpha_bias: Simd[u8, 16] = simd.splat(225)
+    let alpha_lim: Simd[i8, 16] = simd.splat(-122i8)
     let mask: Simd[u8, 16] = simd.splat(15)
-    let mut bad: Simd[u8, 16] = simd.splat(0)
-    let mut src: u64 = 0
+    let nine: Simd[u8, 16] = simd.splat(9)
+    let mut ok: Simd[u8, 16] = simd.splat(255)
+    let mut src = 0u64
     loop {
-        let v: Simd[u8, 16] = list.lanes(b, src)
-        let high = v >> 4
-        let low = v & mask
-        bad |= simd.swizzle(high_mask, high) & simd.swizzle(low_forb, low)
-        let pairs: Simd[u64, 2] = simd.cast(simd.wrapping_add(low, simd.swizzle(hex_add, high)))
-        let mut words: Inline[u64, 2] = [0; 2]
-        inline.set_lanes(mut words, 0, pairs)
-        inline.set_word_le(mut raw, src / 2, packed_pairs(words[0]))
-        inline.set_word_le(mut raw, src / 2 + 4, packed_pairs(words[1]))
-        if src + 16 >= n {
+        let next = if n < 32 {
+            n - 16
+        } else {
+            src + 16
+        }
+        let v0: Simd[u8, 16] = list.lanes(b, src)
+        let v1: Simd[u8, 16] = list.lanes(b, next)
+        let d0: Simd[i8, 16] = simd.cast(simd.wrapping_sub(v0, dig_bias))
+        let d1: Simd[i8, 16] = simd.cast(simd.wrapping_sub(v1, dig_bias))
+        let is_d0: Simd[u8, 16] = simd.cast(simd.lt(d0, dig_lim))
+        let is_d1: Simd[u8, 16] = simd.cast(simd.lt(d1, dig_lim))
+        let a0: Simd[i8, 16] = simd.cast(simd.wrapping_sub(v0 | case_bit, alpha_bias))
+        let a1: Simd[i8, 16] = simd.cast(simd.wrapping_sub(v1 | case_bit, alpha_bias))
+        let is_a0: Simd[u8, 16] = simd.cast(simd.lt(a0, alpha_lim))
+        let is_a1: Simd[u8, 16] = simd.cast(simd.lt(a1, alpha_lim))
+        ok &= (is_d0 | is_a0) & (is_d1 | is_a1)
+        let n0 = simd.wrapping_add(v0 & mask, is_a0 & nine)
+        let n1 = simd.wrapping_add(v1 & mask, is_a1 & nine)
+        let p0 = simd.madd_saturating_u8_i8(n0, weights)
+        let p1 = simd.madd_saturating_u8_i8(n1, weights)
+        let packed: Simd[u8, 16] = simd.pack_saturating(p0, p1)
+        if n < 32 {
+            let mut words: Inline[u64, 2] = [0; 2]
+            let pair: Simd[u64, 2] = simd.cast(packed)
+            inline.set_lanes(mut words, 0, pair)
+            inline.set_word_le(mut raw, 0, words[0])
+            inline.set_word_le(mut raw, next / 2, words[1])
             break
         }
-        src = order.min(src + 16, n - 16)
-    }
-    !simd.any(bad)
-}
-
-// The four bytes whose digits are the eight bytes of a word, each pair high digit first.
-fn packed_pairs(digits: u64) -> u32 noalloc {
-    let joined = ((digits << 4) | (digits >> 8)) & 0x00ff00ff00ff00ff
-    let halves = (joined | (joined >> 8)) & 0x0000ffff0000ffff
-    int.truncate(halves | (halves >> 16))
-}
-
-/// Appends the bytes of RFC 4648 base16 text in either case. Returns false, with out
-/// unchanged, for an odd length or any non-hex byte.
-/// Fails: Capacity, with out unchanged. Alloc: GROWTH of out by len(b) / 2, reserved before
-/// the first write. Cost: O(n). Ex: `let mut raw: Bytes = list.new(); if !hex.decode(mut raw, text) { ... }`
-pub fn decode(mut out: Bytes, b: Bytes) -> bool {
-    let n = list.len(b)
-    if n % 2 != 0 {
-        return false
-    }
-    if n == 0 {
-        return true
-    }
-    if n < 64 {
-        let mut raw: Inline[u8, 32] = [0; 32]
-        if !decode_short(b, mut raw) {
-            return false
+        inline.set_lanes(mut raw, src / 2, packed)
+        if src + 32 >= n {
+            break
         }
-        list.append(mut out, bytebuf.view_inline(raw, 0, n / 2))
-        return true
+        src = order.min(src + 32, n - 32)
     }
+    simd.bitmask(ok) == 0xffff
+}
+
+fn decode_blocks[A: byte_array](b: Bytes, mut raw: A) -> bool noalloc {
+    let n = list.len(b)
+    if n < 64 {
+        return decode_partial(b, mut raw)
+    }
+    let weights: Simd[i8, 32] = simd.cast((simd.splat(0x0110) : Simd[u16, 16]))
     let dig_bias: Simd[u8, 32] = simd.splat(176)
     let dig_lim: Simd[i8, 32] = simd.splat(-118i8)
     let case_bit: Simd[u8, 32] = simd.splat(32)
@@ -120,208 +112,13 @@ pub fn decode(mut out: Bytes, b: Bytes) -> bool {
     let alpha_lim: Simd[i8, 32] = simd.splat(-122i8)
     let mask: Simd[u8, 32] = simd.splat(15)
     let nine: Simd[u8, 32] = simd.splat(9)
-    let start = list.len(out)
-    let out_len = n / 2
-    let mut chunk: Inline[u8, 1024] = [0; 1024]
     let mut ok: Simd[u8, 32] = simd.splat(255)
-    let end = (n / 64) * 64
-    let mut src: u64 = 0
-    if n <= 2048 {
-        let mut dst: u64 = 0
-        while src < end {
-            let v0: Simd[u8, 32] = list.lanes(b, src)
-            let v1: Simd[u8, 32] = list.lanes(b, src + 32)
-            let d0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0, dig_bias))
-            let d1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1, dig_bias))
-            let is_d0: Simd[u8, 32] = simd.cast(simd.lt(d0, dig_lim))
-            let is_d1: Simd[u8, 32] = simd.cast(simd.lt(d1, dig_lim))
-            let a0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0 | case_bit, alpha_bias))
-            let a1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1 | case_bit, alpha_bias))
-            let is_a0: Simd[u8, 32] = simd.cast(simd.lt(a0, alpha_lim))
-            let is_a1: Simd[u8, 32] = simd.cast(simd.lt(a1, alpha_lim))
-            ok &= (is_d0 | is_a0) & (is_d1 | is_a1)
-            let n0 = simd.wrapping_add(v0 & mask, is_a0 & nine)
-            let n1 = simd.wrapping_add(v1 & mask, is_a1 & nine)
-            let p0: Simd[u16, 16] = simd.cast(n0)
-            let p1: Simd[u16, 16] = simd.cast(n1)
-            let w0: Simd[u8, 32] = simd.cast((p0 << 4) | (p0 >> 8))
-            let w1: Simd[u8, 32] = simd.cast((p1 << 4) | (p1 >> 8))
-            let packed = simd.shuffle(
-                w0,
-                w1,
-                [
-                    0,
-                    2,
-                    4,
-                    6,
-                    8,
-                    10,
-                    12,
-                    14,
-                    16,
-                    18,
-                    20,
-                    22,
-                    24,
-                    26,
-                    28,
-                    30,
-                    32,
-                    34,
-                    36,
-                    38,
-                    40,
-                    42,
-                    44,
-                    46,
-                    48,
-                    50,
-                    52,
-                    54,
-                    56,
-                    58,
-                    60,
-                    62,
-                ],
-            )
-            inline.set_lanes(mut chunk, dst, packed)
-            src += 64
-            dst += 32
-        }
-        if end < n {
-            let v0: Simd[u8, 32] = list.lanes(b, n - 64)
-            let v1: Simd[u8, 32] = list.lanes(b, n - 32)
-            let d0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0, dig_bias))
-            let d1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1, dig_bias))
-            let is_d0: Simd[u8, 32] = simd.cast(simd.lt(d0, dig_lim))
-            let is_d1: Simd[u8, 32] = simd.cast(simd.lt(d1, dig_lim))
-            let a0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0 | case_bit, alpha_bias))
-            let a1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1 | case_bit, alpha_bias))
-            let is_a0: Simd[u8, 32] = simd.cast(simd.lt(a0, alpha_lim))
-            let is_a1: Simd[u8, 32] = simd.cast(simd.lt(a1, alpha_lim))
-            ok &= (is_d0 | is_a0) & (is_d1 | is_a1)
-            let n0 = simd.wrapping_add(v0 & mask, is_a0 & nine)
-            let n1 = simd.wrapping_add(v1 & mask, is_a1 & nine)
-            let p0: Simd[u16, 16] = simd.cast(n0)
-            let p1: Simd[u16, 16] = simd.cast(n1)
-            let w0: Simd[u8, 32] = simd.cast((p0 << 4) | (p0 >> 8))
-            let w1: Simd[u8, 32] = simd.cast((p1 << 4) | (p1 >> 8))
-            let packed = simd.shuffle(
-                w0,
-                w1,
-                [
-                    0,
-                    2,
-                    4,
-                    6,
-                    8,
-                    10,
-                    12,
-                    14,
-                    16,
-                    18,
-                    20,
-                    22,
-                    24,
-                    26,
-                    28,
-                    30,
-                    32,
-                    34,
-                    36,
-                    38,
-                    40,
-                    42,
-                    44,
-                    46,
-                    48,
-                    50,
-                    52,
-                    54,
-                    56,
-                    58,
-                    60,
-                    62,
-                ],
-            )
-            inline.set_lanes(mut chunk, out_len - 32, packed)
-        }
-        if simd.bitmask(ok) != 0xffff_ffff {
-            return false
-        }
-        list.reserve(mut out, out_len)
-        let _ = bytebuf.append_inline(mut out, chunk, 0, out_len)
-        return true
-    }
-    list.reserve(mut out, out_len)
-    while src < end {
-        let stop = order.min(end, src + 2048)
-        let mut dst: u64 = 0
-        while src < stop {
-            let v0: Simd[u8, 32] = list.lanes(b, src)
-            let v1: Simd[u8, 32] = list.lanes(b, src + 32)
-            let d0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0, dig_bias))
-            let d1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1, dig_bias))
-            let is_d0: Simd[u8, 32] = simd.cast(simd.lt(d0, dig_lim))
-            let is_d1: Simd[u8, 32] = simd.cast(simd.lt(d1, dig_lim))
-            let a0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0 | case_bit, alpha_bias))
-            let a1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1 | case_bit, alpha_bias))
-            let is_a0: Simd[u8, 32] = simd.cast(simd.lt(a0, alpha_lim))
-            let is_a1: Simd[u8, 32] = simd.cast(simd.lt(a1, alpha_lim))
-            ok &= (is_d0 | is_a0) & (is_d1 | is_a1)
-            let n0 = simd.wrapping_add(v0 & mask, is_a0 & nine)
-            let n1 = simd.wrapping_add(v1 & mask, is_a1 & nine)
-            let p0: Simd[u16, 16] = simd.cast(n0)
-            let p1: Simd[u16, 16] = simd.cast(n1)
-            let w0: Simd[u8, 32] = simd.cast((p0 << 4) | (p0 >> 8))
-            let w1: Simd[u8, 32] = simd.cast((p1 << 4) | (p1 >> 8))
-            let packed = simd.shuffle(
-                w0,
-                w1,
-                [
-                    0,
-                    2,
-                    4,
-                    6,
-                    8,
-                    10,
-                    12,
-                    14,
-                    16,
-                    18,
-                    20,
-                    22,
-                    24,
-                    26,
-                    28,
-                    30,
-                    32,
-                    34,
-                    36,
-                    38,
-                    40,
-                    42,
-                    44,
-                    46,
-                    48,
-                    50,
-                    52,
-                    54,
-                    56,
-                    58,
-                    60,
-                    62,
-                ],
-            )
-            inline.set_lanes(mut chunk, dst, packed)
-            src += 64
-            dst += 32
-        }
-        let _ = bytebuf.append_inline(mut out, chunk, 0, dst)
-    }
-    if end < n {
-        let v0: Simd[u8, 32] = list.lanes(b, n - 64)
-        let v1: Simd[u8, 32] = list.lanes(b, n - 32)
+    let last = n - 64
+    let mut src = 0u64
+    loop {
+        let next = src + 32
+        let v0: Simd[u8, 32] = list.lanes(b, src)
+        let v1: Simd[u8, 32] = list.lanes(b, next)
         let d0: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v0, dig_bias))
         let d1: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v1, dig_bias))
         let is_d0: Simd[u8, 32] = simd.cast(simd.lt(d0, dig_lim))
@@ -333,55 +130,78 @@ pub fn decode(mut out: Bytes, b: Bytes) -> bool {
         ok &= (is_d0 | is_a0) & (is_d1 | is_a1)
         let n0 = simd.wrapping_add(v0 & mask, is_a0 & nine)
         let n1 = simd.wrapping_add(v1 & mask, is_a1 & nine)
-        let p0: Simd[u16, 16] = simd.cast(n0)
-        let p1: Simd[u16, 16] = simd.cast(n1)
-        let w0: Simd[u8, 32] = simd.cast((p0 << 4) | (p0 >> 8))
-        let w1: Simd[u8, 32] = simd.cast((p1 << 4) | (p1 >> 8))
-        let packed = simd.shuffle(
-            w0,
-            w1,
-            [
-                0,
-                2,
-                4,
-                6,
-                8,
-                10,
-                12,
-                14,
-                16,
-                18,
-                20,
-                22,
-                24,
-                26,
-                28,
-                30,
-                32,
-                34,
-                36,
-                38,
-                40,
-                42,
-                44,
-                46,
-                48,
-                50,
-                52,
-                54,
-                56,
-                58,
-                60,
-                62,
-            ],
-        )
-        inline.set_lanes(mut chunk, 0, packed)
-        let rem_out = (n - end) / 2
-        let _ = bytebuf.append_inline(mut out, chunk, 32 - rem_out, 32)
+        let p0 = simd.madd_saturating_u8_i8(n0, weights)
+        let p1 = simd.madd_saturating_u8_i8(n1, weights)
+        let packed: Simd[u8, 32] = simd.pack_saturating(p0, p1)
+        inline.set_lanes(mut raw, src / 2, packed)
+        if src == last {
+            break
+        }
+        src = order.min(src + 64, last)
     }
-    if simd.bitmask(ok) != 0xffff_ffff {
-        list.truncate(mut out, start)
+    simd.bitmask(ok) == 0xffff_ffff
+}
+
+/// Appends the bytes of RFC 4648 base16 text in either case. Returns false, with out
+/// unchanged, for an odd length or any non-hex byte.
+/// Fails: Capacity, with out unchanged. Alloc: GROWTH of out by len(b) / 2, reserved before
+/// the first write. Cost: O(n). Ex: `let mut raw: Bytes = list.new(); if !hex.decode(mut raw, text) { ... }`
+pub fn decode(mut out: Bytes, b: Bytes) -> bool {
+    let n = list.len(b)
+    if n % 2 != 0 {
         return false
+    }
+    if n == 2 {
+        let hi = DIGITS[b[0]]
+        let lo = DIGITS[b[1]]
+        if (hi | lo) > 15 {
+            return false
+        }
+        let value = (hi << 4) | lo
+        if !list.push_within(mut out, value) {
+            list.push(mut out, value)
+        }
+        return true
+    }
+    if n == 0 {
+        return true
+    }
+    let out_len = n / 2
+    if n <= 64 {
+        let mut raw: Inline[u8, 32] = [0; 32]
+        if !decode_blocks(b, mut raw) {
+            return false
+        }
+        list.append(mut out, bytebuf.view_inline(raw, 0, out_len))
+        return true
+    }
+    if n <= 256 {
+        let mut raw: Inline[u8, 128] = [0; 128]
+        if !decode_blocks(b, mut raw) {
+            return false
+        }
+        list.append(mut out, bytebuf.view_inline(raw, 0, out_len))
+        return true
+    }
+    let mut chunk: Inline[u8, 1024] = [0; 1024]
+    if n <= 2048 {
+        if !decode_blocks(b, mut chunk) {
+            return false
+        }
+        list.append(mut out, bytebuf.view_inline(chunk, 0, out_len))
+        return true
+    }
+    let start = list.len(out)
+    list.reserve(mut out, out_len)
+    let mut src = 0u64
+    while src < n {
+        let stop = order.min(src + 2048, n)
+        if !decode_blocks(list.slice(b, src, stop), mut chunk) {
+            list.truncate(mut out, start)
+            return false
+        }
+        let _ = bytebuf.append_inline(mut out, chunk, 0, (stop - src) / 2)
+        src = stop
     }
     true
 }
@@ -654,7 +474,7 @@ pub fn decode_fixed32(text: String) -> Result[Inline[u8, 32], DecodeError] noall
         return Error(InvalidLength)
     }
     let mut out: Inline[u8, 32] = [0; 32]
-    if !decode_short(b, mut out) {
+    if !decode_blocks(b, mut out) {
         return Error(InvalidDigit)
     }
     Ok(out)
