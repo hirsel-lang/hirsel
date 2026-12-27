@@ -789,6 +789,409 @@ fn turn_half(
     incoming
 }
 
+// A shift whose count is masked to its own width, which the instruction does already. It
+// stands for the ops before `end` and leaves other words in the registers `dead`.
+type MaskedShift {
+    end: u64,
+    op: machine.ShiftOp,
+    count: u8,
+    src: u8,
+    dst: u8,
+    wide: bool,
+    // The low half is all the ops keep, sign-extended.
+    signed: bool,
+    // The mask stays: a signed word shifts whole, and only the count's extension goes.
+    masked: bool,
+    dead: u64,
+}
+
+fn masked_shift(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[MaskedShift] {
+    let mut at = j
+    if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[j] {
+        let next = past(ops, j + 1)
+        if next == list.len(ops) || d >= 16 || s >= 16 || d == machine.RCX {
+            return None
+        }
+        let machine.Shift(op: machine.ShiftRight, dst: to) = ops[next] else {
+            return None
+        }
+        if to != d || !flags_dead(ops, next) || !bits_clear(p, ops, next, machine.RCX, ~31u64) {
+            return None
+        }
+        return Some(MaskedShift(
+            end: next + 1,
+            op: machine.ShiftRight,
+            count: machine.RCX,
+            src: s,
+            dst: d,
+            wide: false,
+            signed: false,
+            masked: false,
+            dead: 0,
+        ))
+    }
+    let mut copied: Option[(u8, u8)] = None
+    if let Some(m) = word_move(ops, at) {
+        copied = Some(m)
+        at = past(ops, at + 1)
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.ArithImm(op: machine.And, dst: masked, imm: mask) = ops[at] else {
+        return None
+    }
+    if mask != 31 && mask != 63 {
+        return None
+    }
+    let mut count = masked
+    if let Some((d, s)) = copied {
+        if d != masked {
+            return None
+        }
+        count = s
+    }
+    let wide = mask == 63
+    let mut now = masked
+    let mut dead = reg_bit(masked)
+    // The word shifted, once a move has put it in place, and how it was extended.
+    let mut value: Option[(u8, u8, Option[bool])] = None
+    let mut stretched = false
+    for _ in 0u64 .. 4 {
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        if let machine.Shift(op: op, dst: d) = ops[at] {
+            if now != machine.RCX || d == machine.RCX || !flags_dead(ops, at) {
+                return None
+            }
+            let mut src = d
+            let mut extended: Option[bool] = None
+            if let Some((r, s, x)) = value {
+                if r != d {
+                    return None
+                }
+                src = s
+                extended = x
+            } else if dead & reg_bit(d) != 0 {
+                return None
+            }
+            let mut t = MaskedShift(
+                end: at + 1,
+                op: op,
+                count: count,
+                src: src,
+                dst: d,
+                wide: wide,
+                signed: false,
+                masked: false,
+                dead: dead & ~reg_bit(d),
+            )
+            if wide {
+                return if extended == None {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            if op == machine.ShiftArith {
+                t.wide = true
+                t.masked = true
+                return if stretched && extended == None {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            let next = past(ops, at + 1)
+            let mut whole = false
+            if next < list.len(ops) {
+                if let machine.Extend(
+                    dst: e,
+                    src: s,
+                    width: 4,
+                    signed: x,
+                ) = ops[next] && s == d && e == d {
+                    t.end = next + 1
+                    t.signed = x
+                    whole = true
+                }
+            }
+            if op == machine.ShiftLeft {
+                return if whole {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            // Only an extended word shifts right alike in both widths.
+            return if extended == Some(false) {
+                Some(t)
+            } else {
+                None
+            }
+        }
+        let (d, s, x): (u8, u8, Option[bool]) = if let Some((d, s)) = word_move(ops, at) {
+            (d, s, None)
+        } else if let machine.Extend(dst: d, src: s, width: 4, signed: x) = ops[at] {
+            (d, s, Some(x))
+        } else {
+            return None
+        }
+        if s == now {
+            // The mask leaves nothing an extension could change.
+            if let Some((r, _, _)) = value && r == d {
+                return None
+            }
+            now = d
+            stretched = stretched || x != None
+            dead = dead | reg_bit(d)
+        } else if value == None
+            && d != machine.RCX
+            && s != machine.RCX
+            && d != now
+            && d < 16
+            && s < 16
+            && dead & reg_bit(s) == 0 {
+            value = Some((d, s, x))
+        } else {
+            return None
+        }
+    }
+    None
+}
+
+fn emit_masked_shift(mut a: Asm, t: MaskedShift, v3: bool) -> Result[(), EncodeFault] {
+    let mut count = t.count
+    if t.masked {
+        if count != machine.RCX {
+            low_op(mut a, [0x89], count, machine.RCX, false, false)?
+        }
+        low_op(mut a, [0x83], 4, machine.RCX, false, false)?
+        byte(mut a, 31)?
+        count = machine.RCX
+    }
+    if v3 {
+        let prefix: u8 = match t.op {
+            machine.ShiftLeft => 1,
+            machine.ShiftArith => 2,
+            machine.ShiftRight => 3,
+        }
+        vex_rr(mut a, prefix, 2, t.wide, 0xF7, t.dst, count, t.src, None)?
+    } else {
+        if count != machine.RCX {
+            low_op(mut a, [0x89], count, machine.RCX, false, false)?
+        }
+        if t.src != t.dst {
+            low_op(mut a, [0x89], t.src, t.dst, t.wide, false)?
+        }
+        let group: u8 = match t.op {
+            machine.ShiftLeft => 4,
+            machine.ShiftRight => 5,
+            machine.ShiftArith => 7,
+        }
+        low_op(mut a, [0xD3], group, t.dst, t.wide, false)?
+    }
+    if t.signed {
+        low_op(mut a, [0x63], t.dst, t.dst, true, false)?
+    }
+    Ok(())
+}
+
+// An answer that is the carry, added to or taken from a word: `dst` = `src` plus or minus the
+// carry, and minus `right` too when a subtraction came between. It stands for the ops before
+// `end`, but for the moves in `moves`, and leaves other words in the registers `dead`.
+type CarryIn {
+    end: u64,
+    sub: bool,
+    dst: u8,
+    src: u8,
+    right: Option[u8],
+    moves: List[(u8, u8)],
+    // How many of the moves come before the arithmetic.
+    before: u64,
+    dead: u64,
+}
+
+fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
+    let machine.SetBit(cond: machine.Below, dst: t) = ops[j] else {
+        return None
+    }
+    if t >= 16 {
+        return None
+    }
+    let mut low = reg_bit(t)
+    let mut carry = if bits_clear(p, ops, j, t, ~1u64) {
+        reg_bit(t)
+    } else {
+        0
+    }
+    let mut dead = reg_bit(t)
+    let mut moves: List[(u8, u8)] = []
+    let mut taken: Option[(u8, u8)] = None
+    let mut before = 0u64
+    // The registers that hold the difference still without its borrow.
+    let mut rest = 0u64
+    let mut at = j
+    for _ in 0u64 .. 8 {
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        if let machine.Extend(dst: d, src: s, width: 1, signed: false) = ops[at] {
+            if low & reg_bit(s) == 0 || d >= 16 {
+                return None
+            }
+            carry = carry | reg_bit(d)
+            low = low | reg_bit(d)
+            dead = dead | reg_bit(d)
+            rest = rest & ~reg_bit(d)
+            continue
+        }
+        if let Some((d, s)) = word_move(ops, at) {
+            if carry & reg_bit(s) != 0 {
+                carry = carry | reg_bit(d)
+                low = low | reg_bit(d)
+                dead = dead | reg_bit(d)
+                rest = rest & ~reg_bit(d)
+                continue
+            }
+            if low & reg_bit(s) != 0 {
+                return None
+            }
+            carry = carry & ~reg_bit(d)
+            low = low & ~reg_bit(d)
+            dead = dead & ~reg_bit(d)
+            if rest & reg_bit(s) != 0 {
+                rest = rest | reg_bit(d)
+            } else {
+                rest = rest & ~reg_bit(d)
+            }
+            list.push(mut moves, (d, s))
+            continue
+        }
+        if let machine.Address(
+            dst: d,
+            at: sum,
+        ) = ops[
+            at
+        ] && taken == None && sum.offset == 0 && sum.shift == 0 && sum.base < 16 && sum.index < 16 {
+            let (x, c) = if carry & reg_bit(sum.index) != 0 {
+                (sum.base, sum.index)
+            } else {
+                (sum.index, sum.base)
+            }
+            if carry & reg_bit(c) == 0 || low & reg_bit(x) != 0 || !flags_dead(ops, at) {
+                return None
+            }
+            return Some(CarryIn(
+                end: at + 1,
+                sub: false,
+                dst: d,
+                src: x,
+                right: None,
+                before: list.len(moves),
+                moves: take moves,
+                dead: dead & ~reg_bit(d),
+            ))
+        }
+        let machine.Arith(op: op, dst: d, src: s) = ops[at] else {
+            return None
+        }
+        if op != machine.Add && op != machine.Sub || d >= 16 || s >= 16 || d == s {
+            return None
+        }
+        let sub = op == machine.Sub
+        if !sub
+            && taken == None
+            && carry & reg_bit(d) != 0
+            && low & reg_bit(s) == 0
+            && flags_dead(ops, at) {
+            return Some(CarryIn(
+                end: at + 1,
+                sub: false,
+                dst: d,
+                src: s,
+                right: None,
+                before: list.len(moves),
+                moves: take moves,
+                dead: dead & ~reg_bit(d),
+            ))
+        }
+        if low & reg_bit(d) != 0 {
+            return None
+        }
+        if carry & reg_bit(s) != 0 {
+            if !flags_dead(ops, at) {
+                return None
+            }
+            if let Some((from, right)) = taken {
+                // Every other copy of the difference would hold the wrong word.
+                if !sub || rest & reg_bit(d) == 0 {
+                    return None
+                }
+                return Some(CarryIn(
+                    end: at + 1,
+                    sub: true,
+                    dst: from,
+                    src: from,
+                    right: Some(right),
+                    before: before,
+                    moves: take moves,
+                    dead: (dead | rest) & ~reg_bit(d),
+                ))
+            }
+            return Some(CarryIn(
+                end: at + 1,
+                sub: sub,
+                dst: d,
+                src: d,
+                right: None,
+                before: list.len(moves),
+                moves: take moves,
+                dead: dead,
+            ))
+        }
+        if !sub || taken != None || low & reg_bit(s) != 0 {
+            return None
+        }
+        taken = Some((d, s))
+        before = list.len(moves)
+        rest = reg_bit(d)
+    }
+    None
+}
+
+fn emit_carry_in(mut a: Asm, t: CarryIn) -> Result[(), EncodeFault] {
+    for k in 0u64 .. t.before {
+        let (d, s) = t.moves[k]
+        reg_op(mut a, 0x89, s, d)?
+    }
+    if t.src != t.dst {
+        reg_op(mut a, 0x89, t.src, t.dst)?
+    }
+    if let Some(r) = t.right {
+        reg_op(mut a, 0x1B, t.dst, r)?
+    } else {
+        adjust(
+            mut a,
+            t.dst,
+            if t.sub {
+                3
+            } else {
+                2
+            },
+            0,
+        )?
+    }
+    for k in t.before .. list.len(t.moves) {
+        let (d, s) = t.moves[k]
+        reg_op(mut a, 0x89, s, d)?
+    }
+    Ok(())
+}
+
 fn emit_turn(mut a: Asm, t: VariableTurn) -> Result[(), EncodeFault] {
     if t.count != machine.RCX {
         low_op(mut a, [0x89], t.count, machine.RCX, false, false)?
@@ -1159,13 +1562,116 @@ fn lower_float_comparisons(mut p: machine.Plan) {
     }
 }
 
+// Where the sum that ends block `i` begins, when the only block it leaves for starts by adding
+// a zero to it. Apart, the comparison there is out of reach of the sum's carry.
+fn trailing_sum(p: machine.Plan, i: u64, t: u64) -> Option[u64] {
+    let next = view p.blocks[t].ops
+    let first = past(next, 0)
+    if first >= list.len(next) {
+        return None
+    }
+    let machine.Arith(op: machine.Add, dst: d, src: s) = next[first] else {
+        return None
+    }
+    if d >= 16 || s >= 16 || d == s {
+        return None
+    }
+    let ops = view p.blocks[i].ops
+    let mut parts = reg_bit(d) | reg_bit(s)
+    let mut zero = false
+    let mut j = list.len(ops) - 1
+    while j > 0 {
+        j -= 1
+        if silent(ops[j]) {
+            continue
+        }
+        if let machine.Imm(dst: r, bits: n) = ops[j] && r < 16 {
+            if parts & reg_bit(r) != 0 {
+                if n != 0 || zero {
+                    return None
+                }
+                zero = true
+                parts = parts & ~reg_bit(r)
+            }
+            continue
+        }
+        if let machine.Arith(op: machine.Add, dst: r, src: _) = ops[j] && r < 16 {
+            return if zero && parts == reg_bit(r) {
+                Some(j)
+            } else {
+                None
+            }
+        }
+        let Some((r, _)) = word_move(ops, j) else {
+            return None
+        }
+        if parts & reg_bit(r) != 0 {
+            return None
+        }
+    }
+    None
+}
+
+fn join_trailing_sums(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) {
+    let mut arrive: List[u64] = []
+    for i in 1u64 .. list.len(p.blocks) {
+        let Some(t) = leaves_for(p.blocks[i].ops) else {
+            continue
+        }
+        if t >= list.len(p.blocks) || t == i || kinds[t] & BIT_RESULT == 0 {
+            continue
+        }
+        let Some(from) = trailing_sum(p, i, t) else {
+            continue
+        }
+        if list.is_empty(arrive) {
+            arrive = arrivals(p)
+        }
+        let mut before = t
+        let mut alone = arrive[t] == 1
+        while alone {
+            if before == 0 {
+                alone = false
+                break
+            }
+            before -= 1
+            if !list.is_empty(p.blocks[before].ops) {
+                alone = departs(p.blocks[before].ops)
+                break
+            }
+            alone = arrive[before] == 0
+        }
+        if !alone {
+            continue
+        }
+        let mut ops: List[machine.Op] = []
+        for j in 0u64 .. from {
+            if let machine.Origin(..) = p.blocks[i].ops[j] {
+                list.clear(mut ops)
+                list.push(mut ops, p.blocks[i].ops[j])
+            }
+        }
+        let last = list.len(p.blocks[i].ops) - 1
+        for j in from .. last {
+            list.push(mut ops, p.blocks[i].ops[j])
+        }
+        let leave = p.blocks[i].ops[last]
+        ir.truncate(mut p.blocks[i].ops, from)
+        list.push(mut p.blocks[i].ops, leave)
+        ir.extend(mut ops, replace(mut p.blocks[t].ops, []))
+        p.blocks[t].ops = take ops
+        list.clear(mut ins)
+    }
+}
+
 fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) {
+    join_trailing_sums(mut p, mut ins, kinds)
     for i in 0u64 .. list.len(p.blocks) {
         if kinds[i] & BIT_RESULT == 0 {
             continue
         }
         let mut ops = replace(mut p.blocks[i].ops, [])
-        let mut dropped = false
+        let mut dropped = settle_carries(p, mut ops)
         for j in 0u64 .. list.len(ops) {
             let machine.SetBit(cond: cond, dst: d) = ops[j] else {
                 continue
@@ -1525,6 +2031,304 @@ fn bit_test(
     true
 }
 
+// What a block knows of its words: `word` numbers equal ones alike, `zero` and `truth` hold the
+// registers known to be zero, and to be zero or one.
+type WordFacts: plain {
+    word: Inline[u64, 16],
+    next: u64,
+    zero: u64,
+    truth: u64,
+}
+
+fn fresh_word(mut w: WordFacts, r: u8) {
+    w.word[int.widen(r)] = w.next
+    w.next += 1
+    w.zero = w.zero & ~reg_bit(r)
+    w.truth = w.truth & ~reg_bit(r)
+}
+
+fn share_word(mut w: WordFacts, d: u8, s: u8) {
+    if d == s {
+        return
+    }
+    w.word[int.widen(d)] = w.word[int.widen(s)]
+    w.zero = w.zero & ~reg_bit(d)
+    w.truth = w.truth & ~reg_bit(d)
+    if w.zero & reg_bit(s) != 0 {
+        w.zero = w.zero | reg_bit(d)
+    }
+    if w.truth & reg_bit(s) != 0 {
+        w.truth = w.truth | reg_bit(d)
+    }
+}
+
+// The flags an answer reads: those of the comparison or test at op `at`, whose carry says the
+// same as `carry` asks, or never holds.
+type Answer =
+    NoAnswer
+    | Never(at: u64)
+    | SameCarry(at: u64, cond: machine.Cond)
+    | Truth(at: u64, src: u8, word: u64)
+
+// The sum or difference whose carry the flags still hold, with the words it was made from.
+type Carried = NoCarry | SumOf(word: u64, left: u64, right: u64) | LeftOver(word: u64, from: u64)
+
+fn carry_answer(w: WordFacts, c: Carried, at: u64, l: u8, r: u8) -> Answer {
+    let a = w.word[int.widen(l)]
+    let b = w.word[int.widen(r)]
+    if a == b {
+        return Never(at: at)
+    }
+    match c {
+        SumOf(word: sum, left: x, right: y) => {
+            // A sum wrapped exactly when it is below either word added.
+            if a == sum && (b == x || b == y) {
+                return SameCarry(at: at, cond: machine.Below)
+            }
+            if b == sum && (a == x || a == y) {
+                return SameCarry(at: at, cond: machine.Above)
+            }
+            NoAnswer
+        }
+        LeftOver(word: rest, from: x) => {
+            // A difference borrowed exactly when it is above the word taken from.
+            if a == rest && b == x {
+                return SameCarry(at: at, cond: machine.Above)
+            }
+            if b == rest && a == x {
+                return SameCarry(at: at, cond: machine.Below)
+            }
+            NoAnswer
+        }
+        NoCarry => NoAnswer,
+    }
+}
+
+// Limb arithmetic spells each carry as a comparison and adds the empty one that starts a
+// chain. Drop what adds zero, ask the sum itself for its carry, and copy an answer that is
+// already zero or one in place of testing it again.
+fn settle_carries(p: machine.Plan, mut ops: List[machine.Op]) -> bool {
+    let mut w = WordFacts(word: [0; 16], next: 16, zero: 0, truth: 0)
+    for r in 0u64 .. 16 {
+        w.word[r] = r
+    }
+    let mut carried: Carried = NoCarry
+    let mut asked: Answer = NoAnswer
+    let mut changed = false
+    for j in 0u64 .. list.len(ops) {
+        if silent(ops[j]) {
+            continue
+        }
+        if let machine.Arith(op: ao, dst: d, src: s) = ops[j] && d < 16 && s < 16 && d != s {
+            let left = w.zero & reg_bit(d) != 0
+            let right = w.zero & reg_bit(s) != 0
+            let sums = ao == machine.Add || ao == machine.Or || ao == machine.Xor
+            if (right && (sums || ao == machine.Sub) || left && sums) && flags_dead(ops, j) {
+                changed = true
+                if right {
+                    ops[j] = machine.Term
+                    continue
+                }
+                ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+            }
+        }
+        if let machine.Address(
+            dst: d,
+            at: sum,
+        ) = ops[j] && sum.offset == 0 && sum.shift == 0 && sum.base < 16 && sum.index < 16 {
+            let from = if w.zero & reg_bit(sum.base) != 0 {
+                sum.index
+            } else if w.zero & reg_bit(sum.index) != 0 {
+                sum.base
+            } else {
+                machine.NO_REG
+            }
+            if from != machine.NO_REG {
+                ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(from))
+                changed = true
+            }
+        }
+        if let machine.SetBit(cond: cond, dst: d) = ops[j] && d < 16 {
+            let clear = w.zero & reg_bit(d) != 0
+            if clear && flags_dead(ops, j) {
+                if let Never(at: at) = asked && (cond == machine.Below || cond == machine.Above) {
+                    ops[at] = machine.Term
+                    ops[j] = machine.Term
+                    changed = true
+                    asked = NoAnswer
+                    continue
+                }
+                if let SameCarry(at: at, cond: c) = asked && cond == c {
+                    ops[at] = machine.Term
+                    ops[j] = machine.SetBit(cond: machine.Below, dst: d)
+                    changed = true
+                }
+                if let Truth(
+                    at: at,
+                    src: s,
+                    word: word,
+                ) = asked && cond == machine.NonZero && s != d && w.word[int.widen(s)] == word {
+                    ops[at] = machine.Term
+                    ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+                    changed = true
+                    asked = NoAnswer
+                    share_word(mut w, d, s)
+                    continue
+                }
+            }
+            carried = NoCarry
+            asked = NoAnswer
+            fresh_word(mut w, d)
+            if clear {
+                w.truth = w.truth | reg_bit(d)
+            }
+            continue
+        }
+        if let machine.ArithImm(
+            op: machine.Add | machine.Sub | machine.Or | machine.Xor,
+            dst: _,
+            imm: 0,
+        ) = ops[j] && flags_dead(ops, j) {
+            ops[j] = machine.Term
+            changed = true
+            continue
+        }
+        // Zero and one read the same at every width.
+        if let machine.Extend(
+            dst: d,
+            src: s,
+            ..,
+        ) = ops[j] && d < 16 && s < 16 && w.truth & reg_bit(s) != 0 {
+            changed = true
+            if d == s {
+                ops[j] = machine.Term
+                continue
+            }
+            ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+        }
+        if let Some((d, s)) = word_move(ops, j) {
+            share_word(mut w, d, s)
+            continue
+        }
+        if let machine.Imm(dst: d, bits: n) = ops[j] && d < 16 {
+            fresh_word(mut w, d)
+            if n == 0 {
+                w.zero = w.zero | reg_bit(d)
+            }
+            if n <= 1 {
+                w.truth = w.truth | reg_bit(d)
+            }
+            continue
+        }
+        if let machine.Cmp(left: l, right: r) = ops[j] && l < 16 && r < 16 {
+            asked = carry_answer(w, carried, j, l, r)
+            carried = NoCarry
+            continue
+        }
+        if let machine.Test(r) | machine.CmpImm(left: r, imm: 0) = ops[j] && r < 16 {
+            carried = NoCarry
+            asked = if w.truth & reg_bit(r) != 0 {
+                Truth(at: j, src: r, word: w.word[int.widen(r)])
+            } else {
+                NoAnswer
+            }
+            continue
+        }
+        asked = NoAnswer
+        carried = NoCarry
+        if let machine.Arith(op: ao, dst: d, src: s) = ops[j] && d < 16 && s < 16 {
+            let left = w.word[int.widen(d)]
+            let right = w.word[int.widen(s)]
+            let both = w.truth & reg_bit(d) != 0 && w.truth & reg_bit(s) != 0
+            fresh_word(mut w, d)
+            let now = w.word[int.widen(d)]
+            if ao == machine.Add {
+                carried = SumOf(word: now, left: left, right: right)
+            } else if ao == machine.Sub {
+                carried = LeftOver(word: now, from: left)
+            } else if both && ao != machine.Mul {
+                w.truth = w.truth | reg_bit(d)
+            }
+            continue
+        }
+        let mut written = writes_of(p, ops, j) & 0xffff
+        while written != 0 {
+            let r: u64 = int.widen(int.trailing_zeros(written))
+            fresh_word(mut w, ir.narrow(r))
+            written = written & (written - 1)
+        }
+    }
+    changed
+}
+
+// A loop that only steps to the next set bit is one branch reached from two places, its own step
+// and the loop around it, and a predictor that names a branch by its address alone can lose one
+// for the other. Give the loop around it a test of its own; no path runs more operations.
+fn copy_bit_probes(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let n = list.len(p.blocks)
+    for t in 1u64 .. n {
+        let ops = view p.blocks[t].ops
+        // Words the test replaced may still stand before it.
+        let mut test = past(ops, 0)
+        while test < list.len(ops) && test < 8 {
+            if let machine.Imm(..) = ops[test] {} else if word_move(ops, test) == None {
+                break
+            }
+            test = past(ops, test + 1)
+        }
+        if test >= list.len(ops) {
+            continue
+        }
+        let machine.TestBit(..) = ops[test] else {
+            continue
+        }
+        let fork = past(ops, test + 1)
+        if fork >= list.len(ops) {
+            continue
+        }
+        let machine.Branch(cond: _, to: yes) = ops[fork] else {
+            continue
+        }
+        let end = past(ops, fork + 1)
+        let mut no = t + 1
+        if end < list.len(ops) {
+            let machine.Jump(to: to) = ops[end] else {
+                continue
+            }
+            no = to
+        }
+        while no < n && list.is_empty(p.blocks[no].ops) {
+            no += 1
+        }
+        if yes >= n || no >= n {
+            continue
+        }
+        let step = if leaves_for(p.blocks[yes].ops) == Some(t) {
+            yes
+        } else if leaves_for(p.blocks[no].ops) == Some(t) {
+            no
+        } else {
+            continue
+        }
+        let mut copied: List[machine.Op] = []
+        for k in 0u64 .. fork + 1 {
+            list.push(mut copied, ops[k])
+        }
+        list.push(mut copied, machine.Jump(to: no))
+        for i in 1u64 .. n {
+            if i == step || i == t || leaves_for(p.blocks[i].ops) != Some(t) {
+                continue
+            }
+            let last = list.len(p.blocks[i].ops) - 1
+            ir.truncate(mut p.blocks[i].ops, last)
+            ir.extend(mut p.blocks[i].ops, clone(copied))
+            scratch.links[i].dirty = true
+            scratch.tail.block = int.U64_MAX
+            list.clear(mut ins)
+        }
+    }
+}
+
 // Drop `test r, r` / `cmp r, 0` when a preceding flag-setting ALU or non-zero immediate
 // shift already set ZF and SF from `r` and every flag consumer reads only those.
 fn elide_tests(
@@ -1743,6 +2547,7 @@ fn elide_tests(
             list.clear(mut ins)
         }
     }
+    copy_bit_probes(mut p, mut ins, mut scratch)
 }
 
 // The registers op `j` writes, r10 too where it makes an address there.
