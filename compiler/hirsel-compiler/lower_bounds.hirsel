@@ -3606,8 +3606,561 @@ fn move_differences(mut w: ir.Body, defs: List[u64], moved: List[(u64, u64, u64)
     w.origins = take origins
 }
 
+// A range test in a loop of a word that only falls, or of that word less a word the loop
+// leaves alone or plus a constant. Once it holds for the word the loop starts with, it holds
+// on every turn.
+type Falling {
+    test: u64,
+    way: bool,
+    head: u64,
+    into: u64,
+    start: ir.ValueId,
+    // The instruction that subtracts, or `PR_NONE`.
+    less: u64,
+    order: Order,
+    // The constant the word itself must stay under, when there is one.
+    under: Option[u64],
+    // The blocks from the test up to the head, or none when an earlier test covers the start.
+    lead: List[u64],
+}
+
+const FALL_LEAD: u64 = 5
+
+const FALL_TESTS: u64 = 8
+
+// Whether the subtraction `k` of block `t` traps or is guarded where it would wrap.
+fn takes_exactly(b: ir.Body, f: PrFlow, q: RoomFacts, k: u64, t: u64) -> bool {
+    let ir.Binary(op: ir.Sub, ty: ty, left: l, right: r, fail: lost, ..) = b.insts[k] else {
+        return false
+    }
+    if ty != ir.U64 && ty != ir.I64 || lost != None {
+        return ty == ir.U64
+    }
+    match bits_made(b, q.defs, ir.value_name(r)) {
+        Some(less) => floor_at(b, f, q, ir.value_name(l), t) >= less,
+        None => false,
+    }
+}
+
+// Whether `y`, made in a turn of the loop at `head`, is at most the `x` that turn began with.
+fn never_above(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    y: u64,
+    x: u64,
+    head: u64,
+    mut seen: List[u64],
+    mut left: u64,
+) -> bool {
+    if y == x {
+        return true
+    }
+    let at = q.home[y]
+    if left == 0 || at == PR_NONE || at == head && q.defs[y] == PR_NONE || f.exc[at] {
+        return false
+    }
+    left -= 1
+    if !pr_dominates(q.dom, head * 2, at * 2) {
+        return false
+    }
+    if q.defs[y] != PR_NONE {
+        let ir.Binary(left: l, ..) = b.insts[q.defs[y]] else {
+            return false
+        }
+        return takes_exactly(b, f, q, q.defs[y], at)
+            && never_above(b, f, q, ir.value_name(l), x, head, mut seen, mut left)
+    }
+    for s in seen {
+        if s == y {
+            return true
+        }
+    }
+    ir.push(mut seen, y)
+    let i = pr_param_index(b, at, value_of(y))
+    if i == PR_NONE {
+        return false
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        if f.src[e] == PR_NONE || int.widen::[u32, u64](edge.target.id) != at {
+            continue
+        }
+        let z = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+        if !never_above(b, f, q, z, x, head, mut seen, mut left) {
+            return false
+        }
+    }
+    true
+}
+
+// The blocks from `t` up to `head`, when the first turn does nothing on its way to the end of
+// `t` but choose to go there or trap.
+fn falling_lead(b: ir.Body, f: PrFlow, head: u64, t: u64) -> Option[List[u64]] {
+    let mut lead: List[u64] = []
+    let mut at = t
+    loop {
+        let range = b.blocks[at].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            match b.insts[k] {
+                ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return None,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Binary(..)
+                    | ir.Place(..) => {}
+            }
+        }
+        ir.push(mut lead, at)
+        if at == head {
+            return Some(take lead)
+        }
+        if list.len(lead) == FALL_LEAD
+            || b.blocks[at].params.len != 0
+            || f.exc[at]
+            || list.len(f.preds[at]) != 1 {
+            return None
+        }
+        let from = at
+        at = f.preds[at][0]
+        match b.blocks[at].term {
+            ir.Jump(_) => {}
+            ir.Branch(yes: y, no: n, ..) => {
+                let yes = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == from
+                if yes == (int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == from) {
+                    return None
+                }
+            }
+            ir.Switch(..) | ir.Raise(..) | ir.Return(_) | ir.Propagate | ir.Unreachable => {
+                return None
+            }
+        }
+    }
+}
+
+// The word and the constant of a sum.
+fn constant_sum(b: ir.Body, q: RoomFacts, v: u64) -> Option[(u64, u64)] {
+    if q.defs[v] == PR_NONE {
+        return None
+    }
+    let inst = b.insts[q.defs[v]]
+    let ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, left: l, right: r, ..) = inst else {
+        return None
+    }
+    Some((ir.value_name(l), bits_made(b, q.defs, ir.value_name(r))?))
+}
+
+// Whether the sum `v` of a word below `top` and `plus` cannot wrap.
+fn sum_exact(b: ir.Body, q: RoomFacts, v: u64, plus: u64, top: Option[u64]) -> bool {
+    if let ir.Binary(ty: ir.U64, fail: Some(_), ..) = b.insts[q.defs[v]] {
+        return true
+    }
+    match top {
+        Some(most) => int.checked_add(most, plus) != None,
+        None => false,
+    }
+}
+
+// The least constant that tests on every way to block `from` keep `word` below.
+fn top_at(b: ir.Body, f: PrFlow, q: RoomFacts, word: u64, from: u64) -> Option[u64] {
+    let mut top: Option[u64] = None
+    // Sums need a first constant to show that they do not wrap.
+    for sums in [false, true] {
+        let mut d = from
+        for _ in 0u64 .. ROOM_STEPS {
+            if let Some(held) = entry_order(b, f, q.defs, d) {
+                if let Some(high) = bits_made(b, q.defs, held.high) {
+                    let over = added(high, 1 - step_over(held.strict))
+                    let mut found: Option[u64] = None
+                    if held.low == word {
+                        found = Some(over)
+                    } else if sums {
+                        if let Some((of, plus)) = constant_sum(b, q, held.low) {
+                            if of == word && over >= plus && sum_exact(b, q, held.low, plus, top) {
+                                found = Some(over - plus)
+                            }
+                        }
+                    }
+                    if let Some(least) = found && over != int.U64_MAX {
+                        top = Some(fewer(least, option.unwrap_or(top, least)))
+                    }
+                }
+            }
+            if d == 0 || q.dom[d * 2] == PR_NONE {
+                break
+            }
+            d = q.dom[d * 2] / 2
+        }
+    }
+    top
+}
+
+// Whether tests that lead to the end of block `from` keep `start` within `o`, where `under`
+// stands for a constant high word.
+fn start_kept(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    start: u64,
+    o: Order,
+    under: Option[u64],
+    from: u64,
+) -> bool {
+    if under == bits_made(b, q.defs, o.high) {
+        let mut d = from
+        for _ in 0u64 .. ROOM_STEPS {
+            if let Some(held) = entry_order(b, f, q.defs, d) {
+                if held.low == start && held.high == o.high && (held.strict || !o.strict) {
+                    return true
+                }
+            }
+            if d == 0 || q.dom[d * 2] == PR_NONE {
+                break
+            }
+            d = q.dom[d * 2] / 2
+        }
+    }
+    match (top_at(b, f, q, start, from), under) {
+        (Some(most), Some(high)) => most <= added(high, 1 - step_over(o.strict)),
+        (None, _) | (_, None) => false,
+    }
+}
+
+fn stands_before(b: ir.Body, q: RoomFacts, v: u64, from: u64) -> bool {
+    bits_made(b, q.defs, v) != None
+        || q.home[v] != PR_NONE && pr_dominates(q.dom, q.home[v] * 2 + 1, from * 2 + 1)
+}
+
+fn falling_test(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    loops: List[Turning],
+    o: Order,
+    way: bool,
+    t: u64,
+) -> Option[Falling] {
+    let mut x = o.low
+    let mut less = PR_NONE
+    let mut under = bits_made(b, q.defs, o.high)
+    if let Some((word, plus)) = constant_sum(b, q, x) {
+        let high = under?
+        // A sum that wraps is within its limit where the word is not.
+        if high <= plus || !sum_exact(b, q, x, plus, top_at(b, f, q, word, t)) {
+            return None
+        }
+        x = word
+        under = Some(high - plus)
+    } else if q.defs[x] != PR_NONE {
+        less = q.defs[x]
+        if !takes_exactly(b, f, q, less, q.home[x]) {
+            return None
+        }
+        let ir.Binary(left: l, ..) = b.insts[less] else {
+            return None
+        }
+        x = ir.value_name(l)
+    }
+    let head = q.home[x]
+    if head == PR_NONE || q.defs[x] != PR_NONE {
+        return None
+    }
+    let i = pr_param_index(b, head, value_of(x))
+    if i == PR_NONE {
+        return None
+    }
+    for turn in view loops {
+        if turn.head != head || !turn.inside[t] || list.len(turn.into) != 1 {
+            continue
+        }
+        let into = turn.into[0]
+        if !stands_before(b, q, o.high, f.src[into]) {
+            return None
+        }
+        if less != PR_NONE {
+            if let ir.Binary(
+                right: r,
+                ..,
+            ) = b.insts[less] && !stands_before(b, q, ir.value_name(r), f.src[into]) {
+                return None
+            }
+        }
+        let mut falls = false
+        for e in turn.back {
+            let y = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + i])
+            let mut seen: List[u64] = []
+            let mut left = ROOM_STEPS
+            if !never_above(b, f, q, y, x, head, mut seen, mut left) {
+                return None
+            }
+            falls = falls || y != x
+        }
+        if !falls {
+            return None
+        }
+        let start = b.pool[int.widen(b.edges[into].args.start) + i]
+        let mut lead: List[u64] = []
+        if !start_kept(b, f, q, ir.value_name(start), o, under, f.src[into]) {
+            lead = falling_lead(b, f, head, t)?
+        }
+        return Some(Falling(
+            test: t,
+            way: way,
+            head: head,
+            into: into,
+            start: start,
+            less: less,
+            order: o,
+            under: under,
+            lead: take lead,
+        ))
+    }
+    None
+}
+
+fn falling_word(mut w: ir.Body, defs: List[u64], v: u64, origin: ir.Origin) -> ir.ValueId {
+    let Some(bits) = bits_made(w, defs, v) else {
+        return value_of(v)
+    }
+    let made = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: made, bits: bits))
+    ir.push(mut w.origins, origin)
+    made
+}
+
+// Ends the instructions from `start` on as a block that goes to `yes` when `op` holds.
+fn falling_choice(
+    mut w: ir.Body,
+    start: u64,
+    op: ir.CompareOp,
+    left: ir.ValueId,
+    right: ir.ValueId,
+    yes: ir.EdgeId,
+    no: ir.BlockId,
+    origin: ir.Origin,
+) -> ir.BlockId {
+    let holds = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Compare(op: op, ty: ir.U64, result: holds, left: left, right: right))
+    ir.push(mut w.origins, origin)
+    let other = step_edge(mut w, no, pk_range(0, 0))
+    let at = ir.BlockId(id: ir.narrow(list.len(w.blocks)))
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: pk_range(0, 0),
+            insts: pk_range(start, list.len(w.insts)),
+            term: ir.Branch(condition: holds, yes: yes, no: other),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    at
+}
+
+// Tests a falling word once, on the way into its loop, unless an earlier test has. A word that
+// fails there runs a copy of the first turn as far as the test, which stops as that turn would.
+fn test_once(b: ir.Body, q: RoomFacts, r: Falling) -> Option[ir.Body] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[r.test].term else {
+        return None
+    }
+    if list.is_empty(r.lead) {
+        let mut w = ir.dup(b)
+        rw_apply(mut w, Decide(block: r.test, taken: r.way))
+        return Some(take w)
+    }
+    let stop = b.edges[
+        int.widen(
+            (
+                if r.way {
+                    n
+                } else {
+                    y
+                }
+            )
+                .id,
+        )
+    ]
+    let bad = b.blocks[int.widen(stop.target.id)]
+    if stop.args.len != 0 || bad.params.len != 0 || bad.insts.len != 0 {
+        return None
+    }
+    let origin = b.origins[q.defs[ir.value_name(c)]]
+    let args = b.edges[r.into].args
+    let none = pk_range(0, 0)
+    let mut w = ir.dup(b)
+    // The loop keeps one way in, so that its next test can go before it too.
+    let into = step_edge(mut w, ir.BlockId(id: ir.narrow(r.head)), args)
+    let enter = ir.BlockId(id: ir.narrow(list.len(w.blocks)))
+    let end = list.len(w.insts)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(end, end), term: ir.Jump(into)))
+    ir.push(mut w.raises, 0)
+    let mut names = RoomCopy(values: ir.empty_list(), places: ir.empty_list())
+    let params = b.blocks[r.head].params
+    for i in 0u64 .. int.widen(params.len) {
+        ir.push(
+            mut names.values,
+            (b.pool[int.widen(params.start) + i], b.pool[int.widen(args.start) + i]),
+        )
+    }
+    let mut cold = stop.target
+    let mut last: Option[ir.EdgeId] = None
+    for i in 0u64 .. list.len(r.lead) {
+        let left = list.len(r.lead) - 1 - i
+        let t = r.lead[left]
+        let next = if left > 0 {
+            r.lead[left - 1]
+        } else {
+            int.widen(stop.target.id)
+        }
+        let on = step_edge(mut w, stop.target, none)
+        let away = step_edge(mut w, enter, none)
+        let goes = if let ir.Branch(yes: taken, ..) = b.blocks[t].term {
+            int.widen::[u32, u64](b.edges[int.widen(taken.id)].target.id) == next
+        } else {
+            true
+        }
+        let made = if goes {
+            room_copied(mut w, mut names, t, on, away)?
+        } else {
+            room_copied(mut w, mut names, t, away, on)?
+        }
+        w.blocks[int.widen(made.id)].params = none
+        match last {
+            Some(e) => {
+                w.edges[int.widen(e.id)].target = made
+            }
+            None => {
+                cold = made
+            }
+        }
+        last = Some(on)
+    }
+    let mut by: Option[ir.ValueId] = None
+    if r.less != PR_NONE {
+        if let ir.Binary(right: k, ..) = b.insts[r.less] {
+            by = Some(k)
+        }
+    }
+    let mut word = r.start
+    let start = list.len(w.insts)
+    if let Some(k) = by {
+        let less = falling_word(mut w, q.defs, ir.value_name(k), origin)
+        word = fresh_value(mut w)
+        ir.push(
+            mut w.insts,
+            ir.Binary(op: ir.Sub, ty: ir.I64, result: word, left: r.start, right: less, fail: None),
+        )
+        ir.push(mut w.origins, origin)
+    }
+    let mut high = value_of(r.order.high)
+    if let Some(bits) = r.under {
+        high = fresh_value(mut w)
+        ir.push(mut w.insts, ir.Const(result: high, bits: bits))
+        ir.push(mut w.origins, origin)
+    }
+    let fine = step_edge(mut w, enter, none)
+    let op = if r.order.strict {
+        ir.Lt
+    } else {
+        ir.Le
+    }
+    let first = falling_choice(mut w, start, op, word, high, fine, cold, origin)
+    w.edges[r.into] = ir.Edge(target: first, args: none)
+    rw_apply(mut w, Decide(block: r.test, taken: r.way))
+    Some(take w)
+}
+
+fn falling_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.task_base != 0 || list.len(b.origins) != list.len(b.insts) {
+        return None
+    }
+    let mut asks = false
+    for t in 0u64 .. list.len(b.blocks) {
+        asks = asks || range_way(b, t) != None
+    }
+    if !asks || !know_flow(b, mut known) {
+        return None
+    }
+    let mut out: Option[ir.Body] = None
+    for _ in 0u64 .. FALL_TESTS {
+        let next = match view out {
+            Some(w) => falling_once(w, mut known),
+            None => falling_once(b, mut known),
+        }
+        if next == None {
+            break
+        }
+        out = take next
+    }
+    out
+}
+
+fn falling_once(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let mut made: Option[ir.Body] = None
+    if let Some(f) = view known.flow {
+        if list.is_empty(f.headers) {
+            return None
+        }
+        let loops = loop_groups(b, f, false, None)
+        if list.is_empty(loops) {
+            return None
+        }
+        let q = room_facts(b, f, bound_defs(b, f)?)
+        // Sums go first, while the test of their word still shows that they do not wrap.
+        for sums in [true, false] {
+            for t in f.order {
+                if made != None {
+                    break
+                }
+                let Some(way) = range_way(b, t) else {
+                    continue
+                }
+                let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+                    continue
+                }
+                let Some(o) = order_when(b, q.defs, c, way) else {
+                    continue
+                }
+                if (constant_sum(b, q, o.low) != None) != sums {
+                    continue
+                }
+                if let Some(r) = falling_test(b, f, q, loops, o, way, t) {
+                    made = test_once(b, q, r)
+                }
+            }
+        }
+    }
+    let Some(take w) = made else {
+        return None
+    }
+    if !know_flow(w, mut known) {
+        return None
+    }
+    // What the stop cleans up must stand before the loop too.
+    let kept = match view known.flow {
+        Some(f) => bound_defs(w, f) != None,
+        None => false,
+    }
+    if kept {
+        Some(take w)
+    } else {
+        None
+    }
+}
+
 fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let settled = settled_room(b, mut known)
+    let once = falling_tests(b, mut known)
+    let mut settled = match view once {
+        Some(w) => settled_room(w, mut known),
+        None => settled_room(b, mut known),
+    }
+    if settled == None {
+        settled = take once
+    }
     let mut notes = replace(mut known.notes, None)
     let out = match view settled {
         Some(w) => grouped_bounds_noted(w, mut known, mut notes),
