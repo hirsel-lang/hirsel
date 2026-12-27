@@ -5,7 +5,7 @@
 static uint32_t fold(const uint32_t *a, uint64_t size, uint64_t n) {
     uint32_t x = 7;
     for (uint64_t i = 0; i < n; i++) {
-        uint64_t lo = i & 31, hi = lo + (x & 15) + 1;
+        uint64_t lo = i & 31, hi = lo + ((i >> 5) & 15) + 1;
         for (uint64_t k = lo; k < hi; k++) {
             if (k >= size) abort();
             x = (x ^ a[k]) + (uint32_t)i;

@@ -8,7 +8,7 @@ int main(int argc, char **argv) {
     uint32_t a[64], x = 7;
     for (uint64_t i = 0; i < 64; i++) a[i] = i;
     for (uint64_t i = 0; i < n; i++) {
-        uint64_t lo = i & 31, hi = lo + (x & 7) + 1;
+        uint64_t lo = i & 31, hi = lo + ((i >> 5) & 7) + 1;
         if (lo > hi || hi > 64) abort();
         const uint32_t *row = a + lo;
         for (uint64_t k = 0; k < hi - lo; k++) x = (x ^ row[k]) + (uint32_t)i;
