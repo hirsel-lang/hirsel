@@ -348,7 +348,7 @@ pub type PackedRecipe {
 type OpenPack {
     pools: RowPools,
     entries: Bytes,
-    members: List[u64],
+    members: u64,
     held: u64,
 }
 
@@ -361,7 +361,7 @@ fn open() -> OpenPack {
             instances: row_pool(),
         ),
         entries: list.new(),
-        members: list.new(),
+        members: 0,
         held: 0,
     )
 }
@@ -372,7 +372,7 @@ fn seal(take p: OpenPack) -> Result[(Inline[u8, 32], Bytes), AdmissionError] {
     put_pool(mut raw, p.pools.signatures)
     put_pool(mut raw, p.pools.pointees)
     put_pool(mut raw, p.pools.instances)
-    bytebuf.append_uleb(mut raw, list.len(p.members))
+    bytebuf.append_uleb(mut raw, p.members)
     list.append(mut raw, p.entries)
     let mut frame: Bytes = list.new()
     std.zstd.encode(mut frame, raw, option.unwrap(std.zstd.checked_level(3)))
@@ -384,16 +384,127 @@ fn put_object(mut out: Bytes, obj: ObjectRef) {
     bytebuf.append_uleb(mut out, obj.len)
 }
 
+// The pack that takes bodies from one on: the body after its last, those it
+// leaves loose, and its frame unless it left all of them loose.
+type PackPart: codec {
+    end: u64,
+    loose: List[u64],
+    pack: Option[(Inline[u8, 32], Bytes)],
+}
+
+fn pack_part(
+    rows: List[BodyRef],
+    start: u64,
+    body_of: Map[Inline[u8, 32], Bytes],
+    annex_of: Map[Inline[u8, 32], Bytes],
+    pack_bytes: u64,
+    limits: Limits,
+) -> Result[PackPart, AdmissionError] {
+    let mut current = open()
+    let mut loose: List[u64] = list.new()
+    let mut i = start
+    while i < list.len(rows) {
+        let pair = view rows[i]
+        let Some(body) = map.get(body_of, pair.body.hash) else {
+            return Error(Missing(digest_key(pair.body.hash)))
+        }
+        let Some(annex) = map.get(annex_of, pair.annex.hash) else {
+            return Error(Missing(digest_key(pair.annex.hash)))
+        }
+        let mut scratch = debit(limits, [0; 32])
+        let packed = pack_body(
+            body,
+            annex,
+            pair.body.hash,
+            mut current.pools,
+            mut current.entries,
+            i + 1,
+            mut scratch,
+        )?
+        i += 1
+        if !packed {
+            list.push(mut loose, i - 1)
+            continue
+        }
+        current.members += 1
+        current.held += list.len(body)
+        if current.held >= pack_bytes {
+            break
+        }
+    }
+    let pack = if current.members == 0 {
+        None
+    } else {
+        Some(seal(take current)?)
+    }
+    Ok(PackPart(end: i, loose: take loose, pack: take pack))
+}
+
+// Where each pack from body `start` on begins, if none of them leaves a body loose.
+fn pack_starts(rows: List[BodyRef], start: u64, pack_bytes: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut left = 0u64
+    for i in start .. list.len(rows) {
+        if left == 0 {
+            list.push(mut out, i)
+            left = pack_bytes
+        }
+        left = int.saturating_sub(left, rows[i].body.len)
+    }
+    take out
+}
+
+// The packs that thread `w` of `threads` makes, each after its length. A pack
+// that failed has no bytes, and the joining thread makes it again.
+fn pack_parts(
+    rows: List[BodyRef],
+    starts: List[u64],
+    w: u64,
+    threads: u64,
+    body_of: Map[Inline[u8, 32], Bytes],
+    annex_of: Map[Inline[u8, 32], Bytes],
+    pack_bytes: u64,
+    limits: Limits,
+) -> Bytes {
+    let codec: std.codec.Codec[PackPart] = std.codec.of()
+    let mut out: Bytes = list.new()
+    let mut k = w
+    while k < list.len(starts) {
+        let mut row: Bytes = list.new()
+        if let Ok(take part) = pack_part(rows, starts[k], body_of, annex_of, pack_bytes, limits) {
+            if let Error(_) = std.codec.encode(codec, mut row, part) {
+                list.clear(mut row)
+            }
+        }
+        std.codec.put_u64(mut out, list.len(row))
+        list.append(mut out, row)
+        k += threads
+    }
+    take out
+}
+
+fn next_part(made: Bytes, mut at: u64) -> Option[PackPart] {
+    let codec: std.codec.Codec[PackPart] = std.codec.of()
+    let n = result.ok(std.codec.take_u64(made, mut at))?
+    let start = at
+    at += n
+    result.ok(std.codec.decode(codec, list.slice(made, start, at)))
+}
+
 /// Move the bodies of a recipe that names only loose bodies into packs, whose
 /// bodies share one copy of each type row. A pack takes bodies in hash order until
 /// they reach `pack_bytes`, so a reader needs one open pack at a time. Every body
 /// keeps its hash; the recipe gets a new root.
+/// `across` makes up to `workers` packs at once, as in `reached_program_across`.
+/// The result does not depend on how many.
 pub fn pack_recipe(
     raw: Bytes,
     body_of: Map[Inline[u8, 32], Bytes],
     annex_of: Map[Inline[u8, 32], Bytes],
     pack_bytes: u64,
     limits: Limits,
+    workers: u64,
+    across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
 ) -> Result[PackedRecipe, AdmissionError] {
     let mut d = debit(limits, [0; 32])
     let recipe = decode_recipe(raw, mut d)?
@@ -411,38 +522,45 @@ pub fn pack_recipe(
     let _ = bodies(raw, mut end, mut walk, 0)?
     let mut sealed: List[(Inline[u8, 32], Bytes)] = list.new()
     let mut owner = list.filled(list.len(recipe.bodies), 0u64)
-    let mut current = open()
     let mut loose: List[BodyRef] = list.new()
-    for i in 0u64 .. list.len(recipe.bodies) {
-        let pair = view recipe.bodies[i]
-        let Some(body) = map.get(body_of, pair.body.hash) else {
-            return Error(Missing(digest_key(pair.body.hash)))
+    let mut at = 0u64
+    while at < list.len(recipe.bodies) {
+        // A body left loose moves the start of every later pack, so a pack made
+        // from a wrong start is dropped and made again.
+        let starts = pack_starts(recipe.bodies, at, pack_bytes)
+        let threads = std.order.max(std.order.min(workers, list.len(starts)), 1)
+        let made = across(
+            threads,
+            scoped fn(w: u64) -> Bytes {
+                pack_parts(recipe.bodies, starts, w, threads, body_of, annex_of, pack_bytes, limits)
+            },
+        )
+        let mut read = list.filled(threads, 0u64)
+        for k in 0u64 .. list.len(starts) {
+            if starts[k] != at {
+                break
+            }
+            let given = match view made {
+                Some(parts) => next_part(parts[k % threads], mut read[k % threads]),
+                None => None,
+            }
+            let part = match take given {
+                Some(take part) => take part,
+                None => pack_part(recipe.bodies, at, body_of, annex_of, pack_bytes, limits)?,
+            }
+            let PackPart(end: end, loose: take left, pack: take pack) = take part
+            if let Some(take pack) = pack {
+                list.push(mut sealed, take pack)
+                for i in at .. end {
+                    owner[i] = list.len(sealed)
+                }
+            }
+            for i in left {
+                owner[i] = 0
+                list.push(mut loose, clone(recipe.bodies[i]))
+            }
+            at = end
         }
-        let Some(annex) = map.get(annex_of, pair.annex.hash) else {
-            return Error(Missing(digest_key(pair.annex.hash)))
-        }
-        let mut scratch = debit(limits, [0; 32])
-        if !pack_body(
-            body,
-            annex,
-            pair.body.hash,
-            mut current.pools,
-            mut current.entries,
-            i + 1,
-            mut scratch,
-        )? {
-            list.push(mut loose, clone(pair))
-            continue
-        }
-        list.push(mut current.members, i)
-        current.held += list.len(body)
-        owner[i] = list.len(sealed) + 1
-        if current.held >= pack_bytes {
-            list.push(mut sealed, seal(replace(mut current, open()))?)
-        }
-    }
-    if !list.is_empty(current.members) {
-        list.push(mut sealed, seal(take current)?)
     }
     // The recipe lists packs by hash, and a body names its pack by position.
     let mut order: List[u64] = list.new()
