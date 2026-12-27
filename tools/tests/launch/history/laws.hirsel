@@ -999,7 +999,7 @@ fn a_component_prepares_and_appends_only_the_edited_page(tasks: Tasks) -> Result
         let mut unused: List[Inline[u8, 32]] = []
         charge_blobs(mut live, mut size, refs, mut unused, false)
         let end = writer.index.end
-        hbin_commit(disk, [0; 32], mut writer, live, objects, None, [], [], 33554432, mut timed)?
+        hbin_commit(disk, [0; 32], mut writer, live, objects, None, [], [], mut timed)?
         drop(take writer)
         let mut reader = option.unwrap(hbin_open(disk, HBIN))
         assert(reader.index.end == end + prepared + list.len(reader.index.table))
@@ -1066,18 +1066,7 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
         return Error("missing sealed history manifest")
     }
     let mut timed = compile_stats.sections(false)
-    hbin_commit(
-        dir,
-        store.master,
-        mut writer,
-        live,
-        map.new(),
-        None,
-        [],
-        manifest,
-        store.capacity,
-        mut timed,
-    )?
+    hbin_commit(dir, store.master, mut writer, live, map.new(), None, [], manifest, mut timed)?
     drop(take writer)
     let mut damaged = hbin_lock(dir)?
     assert(hbin_address(damaged.index, refs[0]) == None)
@@ -1528,21 +1517,34 @@ fn launch_images_keep_their_own_table_when_programs_share_code(
 }
 
 fn save_objects(disk: Dir, objects: Objects, limit: u64) -> Result[(), String] waits {
+    commit_objects(disk, objects, [])?
+    hbin_compact(disk, limit)
+}
+
+// Saves exactly `objects`, without reusing the pages of `damaged`.
+fn commit_objects(disk: Dir, objects: Objects, damaged: List[Blob]) -> Result[(), String] waits {
     let mut live: HbinLive = map.new()
     for (hash, data) in objects {
         map.insert(mut live, hash, list.len(data))
     }
     let mut arena = hbin_lock(disk)?
+    for blob in damaged {
+        hbin_forget(mut arena.index, blob)
+    }
     let mut timed = compile_stats.sections(false)
-    hbin_commit(disk, [0; 32], mut arena, live, objects, None, [], [], limit, mut timed)
+    hbin_commit(disk, [0; 32], mut arena, live, objects, None, [], [], mut timed)
 }
 
-fn arena_save(disk: Dir, pages: List[Bytes], limit: u64) -> Result[(), String] waits {
+fn objects_of(pages: List[Bytes]) -> Objects {
     let mut objects: Objects = map.new()
     for page in pages {
         let _ = add_object(mut objects, clone(page))
     }
-    save_objects(disk, objects, limit)
+    take objects
+}
+
+fn arena_save(disk: Dir, pages: List[Bytes], limit: u64) -> Result[(), String] waits {
+    save_objects(disk, objects_of(pages), limit)
 }
 
 fn batch_fixture(
@@ -1991,7 +1993,6 @@ fn hbin_manifest_authentication_binds_each_generation_and_rejects_tampering(
             None,
             [],
             body,
-            store.capacity,
             mut timed,
         )?
         drop(take writer)
@@ -2091,7 +2092,7 @@ fn hbin_forget_preserves_empty_slot_invariants_and_rebuilds_live_entries(
     let mut objects: Objects = map.new()
     map.insert(mut objects, blob.0, clone(page))
     let mut timed = compile_stats.sections(false)
-    hbin_commit(disk, [0; 32], mut writer, live, objects, None, [], [], 33554432, mut timed)?
+    hbin_commit(disk, [0; 32], mut writer, live, objects, None, [], [], mut timed)?
     drop(take writer)
     let mut reader = option.unwrap(hbin_open(disk, HBIN))
     arena_matches(mut reader, pages)
@@ -2667,4 +2668,139 @@ fn slot_codecs_share_limits_and_round_trip_at_each_boundary() {
     assert(result.is_err(slot_take_definitions(raw, mut at)))
     at = 0
     assert(!slot_match_definitions(raw, mut at, definitions))
+}
+
+@test
+fn a_save_needs_no_lock_that_builds_share(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let store = opened(disk, 10)?
+    let held = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+    assert(option.is_none(self_host.lock_if_free(store.workspace, clone(store.lock_rel))))
+    let _ = save_component_fixture(store, mixed(5, 40000), 0)?
+    self_host.release_lock(take held)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn a_save_during_a_compaction_is_kept(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let limit = 1048576u64
+    let pages: List[Bytes] = [mixed(1, 9000), mixed(2, 700), mixed(3, 800), mixed(4, 900)]
+    std.file.write(disk, HBIN_COPY, mixed(9, 20000)) ?=> |_| "cannot leave a copy"
+    commit_objects(disk, objects_of(list.slice(pages, 0, 3)), [])?
+    commit_objects(disk, objects_of(list.slice(pages, 1, 3)), [])?
+    let damaged = (std.sha256.hash(pages[2]), list.len(pages[2]))
+    let mut arena = hbin_lock(disk)?
+    let off = option.unwrap(hbin_address(arena.index, damaged))
+    hbin_write(mut arena.file, off, [pages[2][0] ^ 1])?
+    drop(take arena)
+    let before = result.unwrap(host.stat(disk, HBIN)).inode
+    let staged = option.unwrap(hbin_stage(disk, limit)?)
+    commit_objects(disk, objects_of(list.slice(pages, 2, 4)), [damaged])?
+    hbin_swap(disk, take staged)?
+    assert(result.unwrap(host.stat(disk, HBIN)).inode != before)
+    arena_recovered(disk, 3, list.slice(pages, 2, 4))?
+    assert(result.is_err(host.stat(disk, HBIN_COPY)))
+
+    commit_objects(disk, objects_of(list.slice(pages, 0, 1)), [])?
+    commit_objects(disk, objects_of(list.slice(pages, 1, 2)), [])?
+    let late = option.unwrap(hbin_stage(disk, limit)?)
+    commit_objects(disk, map.new(), [])?
+    hbin_swap(disk, take late)?
+    arena_recovered(disk, 6, [])?
+    assert(result.is_err(host.stat(disk, HBIN_COPY)))
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+fn saves_in_turn(disk: Dir) -> Result[(), String] waits {
+    for i in 0u64 .. 12 {
+        commit_objects(disk, objects_of([mixed(i, 3000), mixed(i + 1, 3000)]), [])?
+    }
+    Ok(())
+}
+
+fn compacts_in_turn(disk: Dir) -> Result[(), String] waits {
+    for _ in 0u64 .. 12 {
+        hbin_compact(disk, 1048576)?
+        prepared_run.pause(disk, 5)
+    }
+    Ok(())
+}
+
+@test
+fn compactions_beside_a_save_lose_none_of_it(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let mut running: List[
+        Task[Result[(), String]],
+    ] = [
+        task.spawn(tasks, bytes 4194304, disk, saves_in_turn),
+        task.spawn(tasks, bytes 4194304, disk, compacts_in_turn),
+        task.spawn(tasks, bytes 4194304, disk, compacts_in_turn),
+    ]
+    while let Some(take one) = list.pop(mut running) {
+        let done = task.join(take one) ?=> |_| "a save crashed"
+        done?
+    }
+    arena_recovered(disk, 12, [mixed(11, 3000), mixed(12, 3000)])?
+    assert(result.is_err(host.stat(disk, HBIN_COPY)))
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// Each compaction rewrites the whole history, so a full one may not need one at every save.
+@test
+fn a_full_history_is_rewritten_once_in_many_saves(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 201326592)
+    let mut store = opened(disk, 11)?
+    let part = 1600000u64
+    store.capacity = part * STORE_SHARE
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    let mut rewritten = 0u64
+    let mut inode = 0u64
+    for i in 0u64 .. 160 {
+        let mut notes = ""
+        let mut timed = compile_stats.sections(false)
+        save_revision(
+            store,
+            key("member \(i)"),
+            "main",
+            None,
+            [],
+            (no_pages(), UncheckedRevision),
+            Some(mixed(i, 20000)),
+            mut notes,
+            mut timed,
+        )?
+        let now = result.unwrap(host.stat(dir, HBIN))
+        assert(now.size <= part + part / 10)
+        if i >= 100 && now.inode != inode {
+            rewritten += 1
+        }
+        inode = now.inode
+    }
+    assert(rewritten > 0 && rewritten <= 20)
+    drop(take hand)
+    let _ = server
+    Ok(())
 }

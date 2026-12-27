@@ -259,17 +259,27 @@ fn hbin_table(count: u64) -> Result[Bytes, String] {
     Ok(take table)
 }
 
-fn hbin_lock(dir: Dir) -> Result[Hbin, String] waits {
+// The current history file and its size, once no other command is saving to it.
+fn hbin_hold(dir: Dir) -> Result[(HostFile, u64), String] waits {
     loop {
         let mut file = self_host.acquire_lock(dir, HBIN, true)?
         let here = host.stat_file(mut file) ?=> |_| "cannot stat open history"
         let current = host.stat(dir, HBIN) ?=> |_| "cannot stat history"
         if current.inode == here.inode {
-            let index = option.unwrap_or(hbin_index(mut file, here.size), hbin_empty(0))
-            return Ok(Hbin(file: take file, index: take index))
+            return Ok((take file, here.size))
         }
         self_host.release_lock(take file)
     }
+}
+
+fn hbin_held(take held: (HostFile, u64)) -> Hbin waits {
+    let (take mut file, size) = take held
+    let index = option.unwrap_or(hbin_index(mut file, size), hbin_empty(0))
+    Hbin(file: take file, index: take index)
+}
+
+fn hbin_lock(dir: Dir) -> Result[Hbin, String] waits {
+    Ok(hbin_held(hbin_hold(dir)?))
 }
 
 fn hbin_write(mut file: HostFile, at: u64, data: Bytes) -> Result[(), String] waits {
@@ -286,27 +296,39 @@ fn hbin_flip(mut file: HostFile, index: HbinIndex) -> Result[(), String] waits {
     }
     if !list.is_empty(index.table) {
         hbin_write(mut file, off, index.table)?
-    } else if index.end == HBIN_START && index.generation % 2 == 1 {
-        hbin_write(mut file, HBIN_START - 1, [0])?
     }
     hbin_write(mut file, (index.generation - 1) % 2 * HBIN_SLOT, hbin_slot(index))?
     Ok(())
 }
 
+// Writes the pages of `index` to `dest`, from `start` on, and points `index` at the copies. A page
+// that lies before `seen` was copied already, to where `moved` says; a damaged one that was saved
+// again lies after it. Returns where the copies end.
 fn hbin_copy(
     mut source: HostFile,
     mut dest: HostFile,
     mut index: HbinIndex,
-) -> Result[(), String] waits {
-    let mut at = HBIN_START
+    moved: Bytes,
+    seen: u64,
+    start: u64,
+) -> Result[u64, String] waits {
+    let mut at = start
     for i in 0u64 .. list.len(index.table) / HBIN_STRIDE {
-        let field = i * HBIN_STRIDE + 32
-        let off: u64 = list.word_le(index.table, field)
+        let row = i * HBIN_STRIDE
+        let off: u64 = list.word_le(index.table, row + 32)
         if off == 0 {
             continue
         }
-        let len: u64 = list.word_le(index.table, field + 8)
-        list.set_word_le(mut index.table, field, at)
+        let hash: Option[Inline[u8, 32]] = inline.from_bytes(list.slice(index.table, row, row + 32))
+        if let Some(found) = hbin_probe(moved, option.unwrap(hash)) && off < seen {
+            let at: u64 = list.word_le(moved, found + 32)
+            if at != 0 {
+                list.set_word_le(mut index.table, row + 32, at)
+                continue
+            }
+        }
+        let len: u64 = list.word_le(index.table, row + 40)
+        list.set_word_le(mut index.table, row + 32, at)
         let mut copied = 0u64
         while copied < len {
             let n = order.min(1048576u64, len - copied)
@@ -318,23 +340,125 @@ fn hbin_copy(
             copied += n
         }
     }
-    index.end = at + hbin_manifest_len(index.manifest) + list.len(index.table)
-    hbin_flip(mut dest, index)
+    Ok(at)
 }
 
-fn hbin_compact(dir: Dir, mut source: HostFile, mut index: HbinIndex) -> Result[(), String] waits {
-    let mut tmp = string.with_capacity(12 + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut tmp, ".hbin-")
-    let mut out = std.file.create_temp(dir, mut tmp) ?=> |_| "cannot create compact history"
-    let copied = hbin_copy(mut source, mut out, mut index)
-    let closed = host.close(take out)
-    if result.is_ok(copied)
-        && result.is_ok(closed)
-        && result.is_ok(host.rename(dir, clone(tmp), HBIN)) {
+// `cache clean` keeps a temporary of this name, which another command may be writing.
+const HBIN_COPY: String = ".hirsel-tmp-history"
+
+type HbinStaged {
+    source: HostFile,
+    inode: u64,
+    file: HostFile,
+    table: Bytes,
+    seen: u64,
+    end: u64,
+}
+
+// The empty file that a compaction fills, or None while another command compacts. One name for
+// all of them leaves at most one behind when they are stopped.
+fn hbin_next(dir: Dir) -> Option[HostFile] waits {
+    loop {
+        let mut file = self_host.lock_if_free(dir, HBIN_COPY)?
+        let here = result.ok(host.stat_file(mut file))?
+        if let Ok(named) = host.stat(dir, HBIN_COPY) && named.inode == here.inode {
+            if here.size == 0 {
+                return Some(take file)
+            }
+            result.ok(host.remove(dir, HBIN_COPY))?
+        }
+        self_host.release_lock(take file)
+    }
+}
+
+// Copies the live pages while other commands go on saving: a page that an index names is never
+// written again, and they append after it.
+fn hbin_stage(dir: Dir, limit: u64) -> Result[Option[HbinStaged], String] waits {
+    let Some(seen) = hbin_open(dir, HBIN) else {
+        return Ok(None)
+    }
+    if !hbin_crowded(seen.index, limit) {
+        return Ok(None)
+    }
+    drop(take seen)
+    let Some(take mut file) = hbin_next(dir) else {
+        return Ok(None)
+    }
+    // Another compaction may have ended since.
+    let Some(take saved) = hbin_open(dir, HBIN) else {
+        return Ok(None)
+    }
+    let Hbin(file: take mut source, index: take mut index) = take saved
+    if !hbin_crowded(index, limit) {
+        let _ = host.remove(dir, HBIN_COPY)
+        return Ok(None)
+    }
+    let here = host.stat_file(mut source) ?=> |_| "cannot stat open history"
+    let seen = index.end
+    match hbin_copy(mut source, mut file, mut index, [], 0, HBIN_START) {
+        Ok(end) => {
+            let table = replace(mut index.table, [])
+            Ok(Some(HbinStaged(
+                source: take source,
+                inode: here.inode,
+                file: take file,
+                table: take table,
+                seen,
+                end,
+            )))
+        },
+        Error(take why) => {
+            let _ = host.remove(dir, HBIN_COPY)
+            Error(take why)
+        },
+    }
+}
+
+// Adds what was saved since the copy began, and puts the copy in the history's place. A history
+// that another command emptied or replaced meanwhile stays.
+fn hbin_swap(dir: Dir, take staged: HbinStaged) -> Result[(), String] waits {
+    let mut staged = take staged
+    let mut arena = hbin_lock(dir)?
+    let here = host.stat_file(mut arena.file) ?=> |_| "cannot stat open history"
+    if here.inode != staged.inode {
+        let _ = host.remove(dir, HBIN_COPY)
         return Ok(())
     }
-    let _ = host.remove(dir, take tmp)
+    let copied = hbin_copy(
+        mut arena.file,
+        mut staged.file,
+        mut arena.index,
+        staged.table,
+        staged.seen,
+        staged.end,
+    )
+    if let Ok(end) = copied {
+        arena
+            .index
+            .end = end + hbin_manifest_len(arena.index.manifest) + list.len(arena.index.table)
+        if result.is_ok(hbin_flip(mut staged.file, arena.index))
+            && result.is_ok(host.rename(dir, HBIN_COPY, HBIN)) {
+            return Ok(())
+        }
+    }
+    let _ = host.remove(dir, HBIN_COPY)
     Error("cannot compact history")
+}
+
+/// Rewrites a crowded history without what its index no longer names. The caller holds no lock.
+fn hbin_compact(dir: Dir, limit: u64) -> Result[(), String] waits {
+    if let Some(take staged) = hbin_stage(dir, limit)? {
+        hbin_swap(dir, take staged)?
+    }
+    Ok(())
+}
+
+fn hbin_crowded(index: HbinIndex, limit: u64) -> bool {
+    let tail = index.end - list.len(index.table) - hbin_manifest_len(index.manifest)
+    let dead = tail - HBIN_START - index.live_bytes
+    let pressure = index.end >= limit - limit / 10
+    let reclaim = index.live_bytes < 1048576 || dead >= order.min(HBIN_RECLAIM, limit / 4)
+    dead > 0 && (pressure || reclaim && dead > index.end / 100 * 35)
 }
 
 const HBIN_RECLAIM: u64 = 268435456
@@ -400,7 +524,6 @@ fn hbin_commit(
     output: Option[OutputRef],
     image: Bytes,
     encoded: Bytes,
-    limit: u64,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     if arena.index.generation == int.U64_MAX {
@@ -408,8 +531,11 @@ fn hbin_commit(
     }
     let next_generation = arena.index.generation + 1
     if map.is_empty(live) && list.is_empty(encoded) {
-        let mut empty = hbin_empty(next_generation)
-        return hbin_compact(dir, mut arena.file, mut empty)
+        let mut raw: Bytes = []
+        list.fill(mut raw, HBIN_START, 0)
+        let slot = hbin_slot(hbin_empty(next_generation))
+        list.copy_from_slice(mut raw, (next_generation - 1) % 2 * HBIN_SLOT, slot)
+        return publish_unsynced(dir, HBIN, raw)
     }
     let manifest = if list.is_empty(encoded) {
         Empty
@@ -457,7 +583,7 @@ fn hbin_commit(
         hbin_slot_at(mut table, at, hash, off, n)
     }
     let end = tail + list.len(table) + hbin_manifest_len(manifest)
-    let mut index = HbinIndex(
+    let index = HbinIndex(
         generation: next_generation,
         end,
         count: map.len(live),
@@ -466,13 +592,9 @@ fn hbin_commit(
         manifest: take manifest,
         forgotten: map.new(),
     )
-    let dead = tail - HBIN_START - live_bytes
-    let pressure = end >= limit - limit / 10
-    let reclaim = live_bytes < 1048576 || dead >= order.min(HBIN_RECLAIM, limit / 4)
-    if dead > 0 && (pressure || reclaim && dead > end / 100 * 35) {
-        return hbin_compact(dir, mut arena.file, mut index)
-    }
-    hbin_flip(mut arena.file, index)
+    hbin_flip(mut arena.file, index)?
+    arena.index = take index
+    Ok(())
 }
 
 fn hbin_manifest_scope(generation: u64) -> Bytes {
@@ -521,7 +643,6 @@ fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
         None,
         [],
         [],
-        store.capacity,
         mut timed,
     )
 }

@@ -157,6 +157,15 @@ fn class_present(root: Dir, rel: String) -> Result[bool, String] waits {
 
 type Eviction = (i64, String, u64, u64)
 
+type Evicted {
+    kept: u64,
+    removed: u64,
+    freed: u64,
+}
+
+// A build waits for the lock while files are removed, so it is let go between batches.
+const REMOVED_UNDER_ONE_LOCK: u64 = 256
+
 // Sort outside the lock. A publisher can replace a candidate while the walk is in progress.
 fn evict_oldest(
     root: Dir,
@@ -193,24 +202,37 @@ fn evict_oldest(
         }
     }
     list.sort_ordered(mut files)
-    let lock = self_host.acquire_lock(root, "\(rel).lock", true)?
-    let result = evict_candidates(root, name, files, kept, capacity)
-    self_host.release_lock(take lock)
-    take result
+    let mut tally = Evicted(kept: kept, removed: 0, freed: 0)
+    let mut at = 0u64
+    while tally.kept > capacity && at < list.len(files) {
+        let end = order.min(at + REMOVED_UNDER_ONE_LOCK, list.len(files))
+        let lock = self_host.acquire_lock(root, "\(rel).lock", true)?
+        let evicted = evict_candidates(root, files, at, end, capacity, mut tally)
+        self_host.release_lock(take lock)
+        evicted?
+        at = end
+    }
+    let excess = if tally.kept > capacity {
+        ", over the limit of \(capacity)"
+    } else {
+        ""
+    }
+    Ok(
+        "\(name): freed \(tally.freed) bytes in \(tally.removed) files, kept \(tally.kept) bytes\(excess)\n",
+    )
 }
 
 fn evict_candidates(
     root: Dir,
-    name: String,
     files: List[Eviction],
-    scanned: u64,
+    start: u64,
+    end: u64,
     capacity: u64,
-) -> Result[String, String] waits {
-    let mut kept = scanned
-    let mut removed = 0u64
-    let mut freed = 0u64
-    for (modified, path, size, inode) in files {
-        if kept <= capacity {
+    mut tally: Evicted,
+) -> Result[(), String] waits {
+    for i in start .. end {
+        let (modified, path, size, inode) = files[i]
+        if tally.kept <= capacity {
             break
         }
         match host.stat(root, clone(path)) {
@@ -220,11 +242,11 @@ fn evict_candidates(
                 .kind && now.inode == inode
                 && now.modified_ns == modified
                 && now.size == size {} else {
-                kept = kept - size + now.size
+                tally.kept = tally.kept - size + now.size
                 continue
             },
             Error(NotFound) => {
-                kept -= size
+                tally.kept -= size
                 continue
             },
             Error(
@@ -233,22 +255,17 @@ fn evict_candidates(
         }
         match std.file.remove(root, clone(path)) {
             Ok(()) => {
-                removed += 1
-                freed += size
+                tally.removed += 1
+                tally.freed += size
             },
             Error(NotFound) => {},
             Error(
                 Denied | Exists | Closed | Other(..) | NoSpace,
             ) => return Error("cannot remove the cache entry \(path)"),
         }
-        kept -= size
+        tally.kept -= size
     }
-    let excess = if kept > capacity {
-        ", over the limit of \(capacity)"
-    } else {
-        ""
-    }
-    Ok("\(name): freed \(freed) bytes in \(removed) files, kept \(kept) bytes\(excess)\n")
+    Ok(())
 }
 
 // None when no user cache root is configured, leaving the standalone refusal.
@@ -259,55 +276,84 @@ fn cache_clean() -> Result[Option[String], String] waits {
     let Ok(root) = prepared_run.cache_root_dir() else {
         return Ok(None)
     }
-    let mut locks: List[HostFile] = list.new()
-    let cleaned = clean_classes(root, mut locks)
-    while let Some(take lock) = list.pop(mut locks) {
-        self_host.release_lock(take lock)
-    }
-    Ok(Some(cleaned?))
+    Ok(Some(clean_classes(root)?))
 }
 
-fn clean_classes(root: Dir, mut locks: List[HostFile]) -> Result[String, String] waits {
-    let mut found: List[(String, List[(String, u64)])] = list.new()
+fn clean_classes(root: Dir) -> Result[String, String] waits {
+    let mut found: List[(String, String, List[(String, u64)])] = list.new()
     for (name, rel) in cache_classes() {
         if !class_present(root, rel)? {
             continue
         }
         if name == "store" || name == "test-passes" {
-            // A store's history is rewritten only under its lock.
-            list.push(mut locks, self_host.acquire_lock(root, "\(rel).lock", true)?)
-            let format = "\(rel)/FORMAT"
-            if let Error(NotFound) = host.stat(root, clone(format)) {
-                let dir = host.open_dir(root, clone(rel))
-                    ?=> |_| "cannot read the cache entry \(rel)"
-                if option.is_none(self_host.unfinished_formats(dir)?) {
-                    return Error("\(rel) is not a build cache of this format")
-                }
-                list.push(mut found, (clone(name), []))
+            let lock = self_host.acquire_lock(root, "\(rel).lock", true)?
+            let set_up = store_set_up(root, rel)
+            self_host.release_lock(take lock)
+            if !set_up? {
+                list.push(mut found, (clone(name), clone(rel), []))
                 continue
             }
-            let held = self_host.read_regular_bounded(root, format, root_state.FORMAT_BOUND)?
-            let root_state.Current(_) = root_state.parse_format(held) else {
-                return Error("\(rel) is not a build cache of this format")
-            }
         }
-        list.push(mut found, (clone(name), cleanable(root, rel)?))
+        list.push(mut found, (clone(name), clone(rel), cleanable(root, rel)?))
     }
     let mut text = ""
-    for (name, files) in found {
+    for (name, rel, files) in found {
         let mut freed = 0u64
-        for (path, size) in files {
-            match std.file.remove(root, path) {
-                Ok(()) | Error(NotFound) => {},
-                Error(
-                    Denied | Exists | Closed | Other(..) | NoSpace,
-                ) => return Error("cannot remove the cache entry \(path)"),
+        let mut at = 0u64
+        while at < list.len(files) {
+            let end = order.min(at + REMOVED_UNDER_ONE_LOCK, list.len(files))
+            let lock = if name == "store" || name == "test-passes" {
+                Some(self_host.acquire_lock(root, "\(rel).lock", true)?)
+            } else {
+                None
             }
-            freed += size
+            let removed = remove_files(root, files, at, end)
+            if let Some(take held) = lock {
+                self_host.release_lock(take held)
+            }
+            freed += removed?
+            at = end
         }
         string.push(mut text, "\(name): freed \(freed) bytes in \(list.len(files)) files\n")
     }
     Ok(take text)
+}
+
+// False while a store's first setup is unfinished.
+fn store_set_up(root: Dir, rel: String) -> Result[bool, String] waits {
+    let format = "\(rel)/FORMAT"
+    if let Error(NotFound) = host.stat(root, clone(format)) {
+        let dir = host.open_dir(root, clone(rel)) ?=> |_| "cannot read the cache entry \(rel)"
+        if option.is_none(self_host.unfinished_formats(dir)?) {
+            return Error("\(rel) is not a build cache of this format")
+        }
+        return Ok(false)
+    }
+    let held = self_host.read_regular_bounded(root, format, root_state.FORMAT_BOUND)?
+    let root_state.Current(_) = root_state.parse_format(held) else {
+        return Error("\(rel) is not a build cache of this format")
+    }
+    Ok(true)
+}
+
+fn remove_files(
+    root: Dir,
+    files: List[(String, u64)],
+    start: u64,
+    end: u64,
+) -> Result[u64, String] waits {
+    let mut freed = 0u64
+    for i in start .. end {
+        let (path, size) = files[i]
+        match std.file.remove(root, path) {
+            Ok(()) | Error(NotFound) => {},
+            Error(
+                Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error("cannot remove the cache entry \(path)"),
+        }
+        freed += size
+    }
+    Ok(freed)
 }
 
 // The files `cache clean` removes from one class directory.

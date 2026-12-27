@@ -2188,7 +2188,7 @@ and no `object_write` or `history_write`. `bytes` is the size before compression
 | `generation_transfer` | Writing that to the file the process reads. | Pieces written |
 | `generation_handoff` | Starting or reaching the process and telling it. | 1 |
 | `history_encode` | Encoding and hashing what the compile made. | Objects |
-| `history_lock` | Waiting for another command that is saving to the same cache. | 0 |
+| `history_lock` | Waiting for another command that is writing the same saved history. | 0 |
 | `object_write` | Writing the objects that the cache does not have. | Objects written |
 | `history_write` | Updating the index, and removing objects that no saved compile uses. | Compiles in the index |
 
@@ -2805,7 +2805,7 @@ them. Nothing else under the cache is Hirsel's.
 (under `store`), `packages`, `guest-archives`, `machine-proofs` and the test pass cache (`test-passes`).
 `hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
 that no index names and that are over an hour older than the last save. It holds the store's
-lock for a few thousand files at a time, and leaves a history alone when one of its indexes
+lock for a few hundred files at a time, and leaves a history alone when one of its indexes
 cannot be read. If the saved history takes more than half of the capacity, `gc` next drops the
 oldest saved compiles, and what only they use, until the rest fit in that half. It then evicts
 sealed build packs from `native-build-cache` until the whole directory fits its capacity, then files from `guest-archives` until that directory fits
@@ -2815,7 +2815,15 @@ directory, the bytes and files freed and the bytes kept, and says when the kept 
 compiles, packs and archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
 files, nor the shared parts of a proof, which only `cache clean` removes. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
-Commands keep the shared store to it by themselves. Its saved history takes at most half.
+Commands keep the shared store to it by themselves. Its saved history takes at most half, and
+a save keeps older compiles only while they fit in three quarters of that half. What no saved
+compile uses is removed by copying the rest to a new file, once in many saves and while other
+commands go on reading and saving.
+A command holds `native-build-cache.lock` only while it publishes a file or an index, or
+removes a few hundred files, and never while it compiles, sends or receives, or writes the saved
+history, which has a lock of its own. A command waits for a lock as long as another holds it. After
+a second it says so once on standard error: `hirsel: waiting for another hirsel command to release
+native-build-cache.lock`. The system releases the lock of a command that ends in any way.
 A command that stores a pack then removes others from that pack's directory, at most 16 at a
 time, while the directory holds over 1/256 of the other half: packs over 1 MiB first, and
 among those the longest unused. It keeps any pack stored or read within the hour before, so a

@@ -386,6 +386,33 @@ fn write_parse_record(
 
 // Another process may have dropped a page since this one loaded it, so a page in use is
 // written again when its file is gone.
+fn write_pages(
+    store: self_host.BuildCache,
+    dir: Dir,
+    cache: check.UnitParseCache,
+    made: List[(check.ParseFile, check.ParsePage)],
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    for ((hash, n), page) in made {
+        let name = parse_blob_name(hash)
+        if object_exists(dir, clone(name)) {
+            continue
+        }
+        let key = cache_auth.inline32_to_bytes(hash)
+        let ok = match view page {
+            LoadedPage(_, at) => write_parse_record(store, dir, name, key, cache.pages[at]),
+            ChangedPage(data) => write_parse_record(store, dir, name, key, data),
+        }
+        if !ok {
+            return false
+        }
+        compile_stats.handled(mut timed, 1, n)
+    }
+    true
+}
+
+// The caller holds the store's lock and has written the pages, so this writes only those that
+// another process has removed since.
 fn write_parses(
     store: self_host.BuildCache,
     dir: Dir,
@@ -398,32 +425,16 @@ fn write_parses(
     let mut rows = option.unwrap_or(read_parse_index(store, mut timed), [])
     compile_stats.leave(mut timed, "parse_read")
     compile_stats.enter(mut timed)
-    let mut files: List[check.ParseFile] = list.with_capacity(list.len(made))
-    for (file, _) in made {
-        list.push(mut files, file)
-    }
     let dropped = check.replace_parse_row(
         mut rows,
-        (clone(identity), take files),
+        (clone(identity), parse_files(made)),
         store.capacity / PARSE_SHARE,
     )
-    if !list.is_empty(rows) && rows[0].0 == identity {
-        for ((hash, n), page) in made {
-            let name = parse_blob_name(hash)
-            if object_exists(dir, clone(name)) {
-                continue
-            }
-            let key = cache_auth.inline32_to_bytes(hash)
-            let ok = match view page {
-                LoadedPage(_, at) => write_parse_record(store, dir, name, key, cache.pages[at]),
-                ChangedPage(data) => write_parse_record(store, dir, name, key, data),
-            }
-            if !ok {
-                compile_stats.leave(mut timed, "parse_write")
-                return
-            }
-            compile_stats.handled(mut timed, 1, n)
-        }
+    if !list.is_empty(rows)
+        && rows[0].0 == identity
+        && !write_pages(store, dir, cache, made, mut timed) {
+        compile_stats.leave(mut timed, "parse_write")
+        return
     }
     let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
     let mut raw: Bytes = []
@@ -437,6 +448,14 @@ fn write_parses(
         let _ = std.file.remove(dir, parse_blob_name(hash))
     }
     compile_stats.leave(mut timed, "parse_write")
+}
+
+fn parse_files(made: List[(check.ParseFile, check.ParsePage)]) -> List[check.ParseFile] {
+    let mut files: List[check.ParseFile] = list.with_capacity(list.len(made))
+    for (file, _) in made {
+        list.push(mut files, file)
+    }
+    take files
 }
 
 // The part of the store that saved parses may fill, as one in this many.
@@ -459,8 +478,19 @@ pub fn save_parse_cache(
         }
         list.push(mut made, (file, take page))
     }
-    compile_stats.leave(mut timed, "parse_write")
     let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) else {
+        compile_stats.leave(mut timed, "parse_write")
+        return
+    }
+    let mut own: List[check.ParseRow] = []
+    let _ = check.replace_parse_row(
+        mut own,
+        (clone(identity), parse_files(made)),
+        store.capacity / PARSE_SHARE,
+    )
+    let ready = list.is_empty(own) || write_pages(store, dir, cache, made, mut timed)
+    compile_stats.leave(mut timed, "parse_write")
+    if !ready {
         return
     }
     let Ok(lock) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
@@ -641,6 +671,36 @@ fn shard_name(shard: u64) -> String {
     "\(string.slice(digits, shard / 16, shard / 16 + 1))\(string.slice(digits, shard % 16, shard % 16 + 1))"
 }
 
+// Any later save can do this as well, so it gives way to whoever holds the store's lock.
+fn clean_history(store: self_host.BuildCache, dir: Dir, shard: u64) waits {
+    let Some(lock) = self_host.lock_if_free(store.workspace, clone(store.lock_rel)) else {
+        return
+    }
+    let mut timed = compile_stats.sections(false)
+    if let Some(parses) = read_parse_index(store, mut timed) {
+        let mut live: Map[String, bool] = map.new()
+        let _ = charge_parses(mut live, parses)
+        clean_shard(dir, shard, live)
+    }
+    clean_temporaries(dir)
+    clean_other_versions(store, dir)
+    self_host.release_lock(take lock)
+}
+
+// A stopped save can leave a whole copy of the history behind.
+fn clean_temporaries(dir: Dir) waits {
+    let Some(now) = modified(dir, INDEX_NAME) else {
+        return
+    }
+    for entry in some_entries(dir, None, SHARDS * 2) {
+        if entry.file
+            && string.starts_with(entry.name, ".")
+            && option.unwrap_or(modified(dir, clone(entry.name)), now) < now - STRAY_AGE_NS {
+            let _ = std.file.remove(dir, entry.name)
+        }
+    }
+}
+
 // A stopped parse save can leave files behind. Visit one shard per commit.
 fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
     let Some(now) = modified(dir, INDEX_NAME) else {
@@ -674,7 +734,8 @@ fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
 }
 
 // Empties the histories of kits with another format, a few files a save, once a day has passed
-// since their last save. A kit that still only read one checks afresh. All hold this lock.
+// since their last save. A kit that still only read one checks afresh. They write their parse
+// indexes under the lock that the caller holds.
 fn clean_other_versions(store: self_host.BuildCache, dir: Dir) waits {
     let Some(now) = modified(dir, INDEX_NAME) else {
         return
@@ -784,7 +845,7 @@ fn named_files(
 }
 
 // How many files one hold of the lock may remove, so that saves can go between.
-const COLLECTED_FILES: u64 = 4096
+const COLLECTED_FILES: u64 = 512
 
 /// Removes the old files that no index names, from this format's history and from the unsharded
 /// one before it, which kits of that format may still use. Returns the bytes and files removed.
@@ -806,13 +867,14 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) waits {
 /// that this process cannot read stays. Returns the bytes freed and the compiles dropped.
 pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64), String] waits {
     let part = limit / STORE_SHARE
-    if history_bytes(store)? <= part {
+    let before = history_bytes(store)?
+    if before <= part {
         return Ok((0, 0))
     }
-    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
-    let trimmed = keep_newest(store, part)
-    self_host.release_lock(take lock)
-    take trimmed
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
+    let dropped = keep_newest(store, dir, part)?
+    hbin_compact(dir, part)?
+    Ok((int.saturating_sub(before, history_bytes(store)?), dropped))
 }
 
 fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] waits {
@@ -827,15 +889,13 @@ fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] waits {
     }
 }
 
-fn keep_newest(store: self_host.BuildCache, part: u64) -> Result[(u64, u64), String] waits {
-    let before = history_bytes(store)?
-    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
+fn keep_newest(store: self_host.BuildCache, dir: Dir, part: u64) -> Result[u64, String] waits {
     let mut arena = hbin_lock(dir)?
     let mut timed = compile_stats.sections(false)
     let (shard, take saved) = hbin_revisions(store, arena.index, false, mut timed)
     let count = list.len(saved)
     if count == 0 {
-        return Ok((0, 0))
+        return Ok(0)
     }
     let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
     let single: std.codec.Codec[Revision] = std.codec.of()
@@ -870,9 +930,8 @@ fn keep_newest(store: self_host.BuildCache, part: u64) -> Result[(u64, u64), Str
         let index = (used, shard, take rows)
         std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
     }
-    hbin_commit(dir, store.master, mut arena, live, map.new(), None, [], encoded, part, mut timed)?
-    drop(take arena)
-    Ok((int.saturating_sub(before, history_bytes(store)?), count - kept))
+    hbin_commit(dir, store.master, mut arena, live, map.new(), None, [], encoded, mut timed)?
+    Ok(count - kept)
 }
 
 fn collect_history(
@@ -1220,6 +1279,22 @@ fn old_checks(mut rows: List[Revision], limit: u64) {
     }
 }
 
+// The part of the history that older compiles may fill. The rest is room for new ones, so that
+// the file fills up, and is compacted, once in many saves and not at each one.
+fn kept_bytes(capacity: u64) -> u64 {
+    capacity - capacity / 4
+}
+
+fn history_capacity(store: self_host.BuildCache) -> u64 {
+    if store.shared {
+        store.capacity / STORE_SHARE
+    } else {
+        store.capacity
+    }
+}
+
+// Holds the history's own lock and never the store's, which every lookup and build of a tool
+// shares. The caller calls `tidy_history` once nothing waits for this save.
 fn commit_revision(
     store: self_host.BuildCache,
     take ready: PreparedRevision,
@@ -1227,21 +1302,40 @@ fn commit_revision(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
+    if history_bytes(store)? > history_capacity(store) {
+        // A compaction that keeps failing may not let the file grow.
+        hbin_compact(dir, history_capacity(store))?
+    }
     compile_stats.enter(mut timed)
-    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+    let held = hbin_hold(dir)?
     compile_stats.leave(mut timed, "history_lock")
-    let result = write_revision(store, take ready, image, mut notes, mut timed)
-    self_host.release_lock(take lock)
-    take result
+    let cleaned = write_revision(store, dir, take held, take ready, image, mut notes, mut timed)?
+    if let Some(shard) = cleaned {
+        compile_stats.enter(mut timed)
+        clean_history(store, dir, shard)
+        compile_stats.leave(mut timed, "history_write")
+    }
+    Ok(())
 }
 
+// A failure leaves the history as it was, and the next save tries again.
+fn tidy_history(store: self_host.BuildCache) waits {
+    if let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) {
+        let _ = hbin_compact(dir, history_capacity(store))
+    }
+}
+
+// Returns the shard to clean next, or None when the revision doesn't fit.
 fn write_revision(
     store: self_host.BuildCache,
+    dir: Dir,
+    take held: (HostFile, u64),
     take ready: PreparedRevision,
     image: Bytes,
     mut notes: String,
     mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
+) -> Result[Option[u64], String] waits {
     let PreparedRevision(
         row: mut row,
         objects: mut objects,
@@ -1249,8 +1343,7 @@ fn write_revision(
         slots: take slots,
     ) = take ready
     compile_stats.enter(mut timed)
-    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
-    let mut arena = hbin_lock(dir)?
+    let mut arena = hbin_held(take held)
     let saved_parses = read_parse_index(store, mut timed)
     let (shard, take candidates) = hbin_revisions(store, arena.index, false, mut timed)
     compile_stats.leave(mut timed, "history_read")
@@ -1269,11 +1362,7 @@ fn write_revision(
     let mut candidates = take candidates
     let index_codec: std.codec.Codec[HistoryIndex] = std.codec.of()
     index_len += 16
-    let capacity = if store.shared {
-        store.capacity / STORE_SHARE
-    } else {
-        store.capacity
-    }
+    let capacity = history_capacity(store)
     let mut total = 0u64
     let mut others: List[TestProgram] = []
     let mut prior: List[Blob] = []
@@ -1336,7 +1425,12 @@ fn write_revision(
         list.clear(mut added)
         let cost = charge_added(mut live, entry, mut added, !list.is_empty(rows))
         let held = int.saturating_add(used, cost)
-        if let Some(size) = space && int.saturating_add(held, size) <= capacity {
+        let room = if list.is_empty(rows) {
+            capacity
+        } else {
+            kept_bytes(capacity)
+        }
+        if let Some(size) = space && int.saturating_add(held, size) <= room {
             index_len += n
             used += cost
             total = used + size
@@ -1345,7 +1439,7 @@ fn write_revision(
             string.push(mut notes, build_report.unsaved("this build", held, capacity))
             // An unpublishable candidate cannot supersede the last root.
             compile_stats.leave(mut timed, "history_write")
-            return Ok(())
+            return Ok(None)
         } else {
             for hash in added {
                 let _ = map.remove(mut live, hash)
@@ -1369,18 +1463,10 @@ fn write_revision(
         index.2[0].output,
         image,
         encoded,
-        capacity,
         mut timed,
     )?
     compile_stats.leave(mut timed, "object_write")
-    drop(take arena)
-    compile_stats.enter(mut timed)
-    if option.is_some(saved_parses) {
-        clean_shard(dir, shard % SHARDS, files)
-    }
-    clean_other_versions(store, dir)
-    compile_stats.leave(mut timed, "history_write")
-    Ok(())
+    Ok(Some(shard % SHARDS))
 }
 
 fn empty_pages() -> PageDirectory {
@@ -2202,6 +2288,7 @@ fn drain_generations(
         if let Some(take lock) = take flight {
             self_host.release_lock(take lock)
         }
+        tidy_history(store)
         finish(committed)
     }
 }
@@ -2342,7 +2429,11 @@ fn save_using(
         mut notes,
         mut timed,
     )?
-    commit_revision(store, take ready, image, mut notes, mut timed)
+    commit_revision(store, take ready, image, mut notes, mut timed)?
+    compile_stats.enter(mut timed)
+    tidy_history(store)
+    compile_stats.leave(mut timed, "history_write")
+    Ok(())
 }
 
 pub opaque type PreparedRevision: codec {
