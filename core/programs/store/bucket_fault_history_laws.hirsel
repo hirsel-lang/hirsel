@@ -130,7 +130,12 @@ fn fault_verdict(h: FaultHistory, required: Inline[bool, 6]) -> Result[(), Strin
     for (order, reply) in h.replays {
         match h.log[order].outcome {
             FaultAcked(first) if first == reply => (),
-            _ => return Error("a retry of attempt \(order) changed its reply"),
+            store.FaultPending
+                | store.FaultAmbiguous
+                | store.FaultRefused
+                | store.FaultAcked(
+                    ..,
+                ) => return Error("a retry of attempt \(order) changed its reply"),
         }
     }
     for read in h.reads {
@@ -161,22 +166,26 @@ type FaultTables: shareable + inert + send {
 
 fn fault_tables(mut db: Db) -> Result[FaultTables, Error] waits {
     let rows = match table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes()) {
-        Error(Missing(_)) => {
-            let (
-                rows,
-                counts,
-            ) = law_pair(
-                mut db,
-                "rows",
-                std.codec.key_u64(),
-                std.codec.of_bytes(),
-                "counts",
-                std.codec.key_u64(),
-                std.codec.of_u64(),
-            )?
-            return Ok(FaultTables(rows, counts))
+        Ok(t) => t,
+        Error(err) => {
+            if let Missing(_) = err {
+                let (
+                    rows,
+                    counts,
+                ) = law_pair(
+                    mut db,
+                    "rows",
+                    std.codec.key_u64(),
+                    std.codec.of_bytes(),
+                    "counts",
+                    std.codec.key_u64(),
+                    std.codec.of_u64(),
+                )?
+                return Ok(FaultTables(rows, counts))
+            } else {
+                return Error(err)
+            }
         },
-        other => other?,
     }
     let counts = table(mut db, "counts", std.codec.key_u64(), std.codec.of_u64())?
     Ok(FaultTables(rows, counts))
@@ -261,7 +270,8 @@ fn fault_effect(
         Ok(Committed(take done)) => take done,
         Error(Before(problem, _)) => return Error(refusal_text(problem)),
         Error(After(problem)) => return Error(refusal_text(problem)),
-        _ => fail("fault history: the keyed effect did not commit"),
+        Ok(store.Committed(..) | store.Kept(..) | store.Failed(..) | store.NoRoom(..) | Parked(..))
+            | Error(..) => fail("fault history: the keyed effect did not commit"),
     }
     if let Error(problem) = durable(mut owner.db, receipt.ticket) {
         return Error(refusal_text(problem))
@@ -289,9 +299,15 @@ fn fault_send(
         Ok(Duplicate(reply)) => return FaultReplayed(reply),
         Ok(Mismatch) => return FaultChanged,
         Ok(MissingClaim) => fail("fault history: a supplied policy was ignored"),
-        Error(Full(Resident(_))) => return FaultFull,
-        Error(Fenced(_)) => return FaultFenced,
-        Error(problem) => return FaultLost(refusal_text(problem)),
+        Error(problem) => {
+            if let Full(Resident(_)) = problem {
+                return FaultFull
+            } else if let Fenced(_) = problem {
+                return FaultFenced
+            } else {
+                return FaultLost(refusal_text(problem))
+            }
+        },
     }
     match fault_effect(mut owner, take claim, id, payload) {
         Ok(reply) => FaultDone(fresh, reply),
@@ -337,11 +353,11 @@ fn fault_must_ack(
     id: u64,
 ) -> u64 waits {
     let order = fault_log(mut h, seed, id)
-    match fault_send(mut owner, policy, id, fault_payload(seed, id)) {
-        FaultDone(true, reply) => {
-            h.log[order].outcome = FaultAcked(reply)
-        },
-        other => fail("fault history: fresh write \(id) at \(order): \(fault_answer(other))"),
+    let sent = fault_send(mut owner, policy, id, fault_payload(seed, id))
+    if let FaultDone(true, reply) = sent {
+        h.log[order].outcome = FaultAcked(clone(reply))
+    } else {
+        fail("fault history: fresh write \(id) at \(order): \(fault_answer(sent))")
     }
     order
 }
@@ -354,12 +370,12 @@ fn fault_must_replay(
     order: u64,
 ) waits {
     let id = h.log[order].id
-    match fault_send(mut owner, policy, id, fault_payload(seed, id)) {
-        FaultReplayed(reply) => {
-            list.push(mut h.replays, (order, reply))
-            h.fired[FH_DUPLICATE] = true
-        },
-        other => fail("fault history: retry of \(id) at \(order): \(fault_answer(other))"),
+    let sent = fault_send(mut owner, policy, id, fault_payload(seed, id))
+    if let FaultReplayed(reply) = sent {
+        list.push(mut h.replays, (order, clone(reply)))
+        h.fired[FH_DUPLICATE] = true
+    } else {
+        fail("fault history: retry of \(id) at \(order): \(fault_answer(sent))")
     }
 }
 
@@ -515,7 +531,16 @@ fn fault_history_run(
         (FaultDone(false, take reply), false, true) => take reply,
         (FaultDone(false, take reply), true, false) => take reply,
         (FaultReplayed(take reply), true, true) => take reply,
-        _ => fail("fault history: recovery disagreed with what the wire applied"),
+        (
+            store.FaultDone(..)
+                | store.FaultReplayed(..)
+                | store.FaultChanged
+                | store.FaultFull
+                | store.FaultFenced
+                | store.FaultLost(..),
+            _,
+            _
+        ) => fail("fault history: recovery disagreed with what the wire applied"),
     }
     h.log[order].outcome = FaultAcked(reply)
     for i in 0u64 .. order + 1 {
