@@ -981,98 +981,115 @@ type Regions {
     order: List[u64],
     low: List[u64],
     served: List[u64],
-    // One past the pending bit of each class: strong classes always, weak ones per search.
-    slots: List[u64],
     next: u64
 }
 
 fn no_regions() -> Regions {
-    Regions(
-        labels: list.new(),
-        order: list.new(),
-        low: list.new(),
-        served: list.new(),
-        slots: list.new(),
-        next: 1,
-    )
+    Regions(labels: list.new(), order: list.new(), low: list.new(), served: list.new(), next: 1)
 }
 
-// Strong classes stay pending until served. Weak ones also stop at a vertex that disables them.
-fn pending_after(
+// Extend `walk` from `at` by the shortest path in its region whose last edge `ends` accepts.
+fn extend_walk(
     graph: LivenessGraph,
-    slots: List[u64],
-    pending: List[u64],
-    edge: LivenessEdge,
-    mut after: List[u64],
-) noalloc {
-    for word in 0 .. list.len(after) {
-        after[word] = 0
-    }
-    add_enabled(graph, slots, edge.to, mut after)
-    for word in 0 .. list.len(after) {
-        let strong = strong_word(graph.strong_classes, word)
-        after[word] = (pending[word] & strong) | (after[word] & (pending[word] | strong))
-    }
-    let slot = slots[edge.class]
-    if slot != 0 {
-        let bit = 1u64 << ((slot - 1) % 64)
-        after[(slot - 1) / 64] = (after[(slot - 1) / 64] | bit) ^ bit
-    }
-}
-
-fn nothing_pending(set: List[u64]) -> bool noalloc {
-    for word in set {
-        if word != 0 {
-            return false
-        }
-    }
-    true
-}
-
-// The first closed walk from `start`, by length and then edge order, that leaves no class
-// pending. Vertices pair with interned pending sets.
-fn fair_return(graph: LivenessGraph, r: Regions, start: u64, words: u64) -> Option[List[u64]] {
-    let label = r.labels[start]
-    let mut after: List[u64] = list.filled(words, 0)
-    add_enabled(graph, r.slots, start, mut after)
-    let no_sets: List[List[u64]] = list.new()
-    let mut sets = map.index_set(no_sets)
-    let _ = map.include_owned(mut sets, clone(after))
-    let no_nodes: List[(u64, u64)] = list.new()
-    let mut nodes = map.index_set(no_nodes)
-    let _ = map.include_owned(mut nodes, (start, 0u64))
-    let mut arrivals: List[(u64, u64)] = [(0, 0)]
+    mut r: Regions,
+    at: u64,
+    ends: scoped fn(LivenessEdge) -> bool,
+    mut walk: List[u64],
+) {
+    let label = r.labels[at]
+    let base = fresh(mut r)
+    r.order[at] = base
+    let mut queue: List[u64] = [at]
     let mut cursor: u64 = 0
-    while cursor < list.len(arrivals) {
-        let (at, set) = option.unwrap(map.key_at(nodes, cursor))
-        let vertex = view graph.vertices[at]
+    while cursor < list.len(queue) {
+        let vertex = view graph.vertices[queue[cursor]]
         for i in vertex.first .. vertex.end {
             let edge = view graph.edges[i]
             if !inside(r, edge.to, label) {
                 continue
             }
-            pending_after(graph, r.slots, option.unwrap(map.key_at(sets, set)), edge, mut after)
-            if edge.to == start && nothing_pending(after) {
+            if ends(edge) {
                 let mut reverse: List[u64] = [i]
-                let mut back = cursor
-                while back != 0 {
-                    list.push(mut reverse, arrivals[back].1)
-                    back = arrivals[back].0
+                let mut back = edge.from
+                while back != at {
+                    list.push(mut reverse, r.low[back])
+                    back = graph.edges[r.low[back]].from
                 }
-                list.reverse(mut reverse)
-                return Some(take reverse)
+                while let Some(step) = list.pop(mut reverse) {
+                    list.push(mut walk, step)
+                }
+                return
             }
-            let next_set = match map.index_of(sets, after) {
-                Some(known) => known,
-                None => map.include_owned(mut sets, clone(after)),
-            }
-            if map.include_owned(mut nodes, (edge.to, next_set)) == list.len(arrivals) {
-                list.push(mut arrivals, (cursor, i))
+            if r.order[edge.to] < base {
+                r.order[edge.to] = base
+                r.low[edge.to] = i
+                list.push(mut queue, edge.to)
             }
         }
         cursor += 1
     }
-    None
+    fail("model: a fair region is not strongly connected")
+}
+
+// A class that has run is met for good, even where the walk enables it again.
+fn pay(mut debts: StrongDebts, class: u64) noalloc {
+    debts.met[class] = true
+    if debts.owed[class] {
+        debts.owed[class] = false
+        debts.count -= 1
+    }
+}
+
+// A closed walk from `start` that serves each strong class it enables, and serves or somewhere
+// disables each weak class `start` enables. One service anywhere on the walk is enough, so a
+// class that has run is never owed again. Every region that was kept has such a walk.
+fn fair_walk(graph: LivenessGraph, mut r: Regions, start: u64) -> List[u64] {
+    let mut strong = StrongDebts(
+        owed: list.filled(graph.classes + 1, false),
+        met: list.filled(graph.classes + 1, false),
+        count: 0,
+    )
+    owe_enabled(graph, start, mut strong)
+    let mut weak = weak_enabled(graph, start)
+    let mut walk: List[u64] = list.new()
+    let mut at = start
+    while list.is_empty(walk) || at != start || strong.count != 0 || !list.is_empty(weak) {
+        let taken = list.len(walk)
+        let settled = strong.count == 0
+        extend_walk(
+            graph,
+            mut r,
+            at,
+            scoped fn(edge: LivenessEdge) -> bool {
+                if !settled {
+                    strong.owed[edge.class]
+                } else if list.is_empty(weak) {
+                    edge.to == start
+                } else {
+                    discharges(graph, edge, weak[0])
+                }
+            },
+            mut walk,
+        )
+        for i in taken .. list.len(walk) {
+            let edge = view graph.edges[walk[i]]
+            pay(mut strong, edge.class)
+            owe_enabled(graph, edge.to, mut strong)
+            list.retain(
+                mut weak,
+                scoped fn(class: u64) -> bool {
+                    !discharges(graph, edge, class)
+                },
+            )
+            at = edge.to
+            // Serve a new debt from here rather than on another lap.
+            if settled && strong.count != 0 {
+                list.truncate(mut walk, i + 1)
+                break
+            }
+        }
+    }
+    take walk
 }
 
 fn strong_cycle(
@@ -1084,26 +1101,9 @@ fn strong_cycle(
     if !keep_fair_regions(graph, members, mut r, mut witnesses) {
         return None
     }
-    let mut weak: List[u64] = list.new()
     for start in members {
-        if r.labels[start] == 0 {
-            continue
-        }
-        let vertex = view graph.vertices[start]
-        for i in vertex.first .. vertex.end {
-            let class = graph.edges[i].class
-            if class != 0 && r.slots[class] == 0 {
-                list.push(mut weak, class)
-                r.slots[class] = graph.strong_classes + list.len(weak)
-            }
-        }
-        let words = (graph.strong_classes + list.len(weak) + 63) / 64
-        let cycle = fair_return(graph, r, start, words)
-        while let Some(class) = list.pop(mut weak) {
-            r.slots[class] = 0
-        }
-        if let Some(take edges) = take cycle {
-            return Some(StrongCycle(entry: start, edges: take edges))
+        if r.labels[start] != 0 {
+            return Some(StrongCycle(entry: start, edges: fair_walk(graph, mut r, start)))
         }
     }
     None
@@ -2060,16 +2060,11 @@ pub fn conforms_check[S: key, A, L: key, O: key](
 
 fn regions(graph: LivenessGraph) -> Regions {
     let vertices = list.len(graph.vertices)
-    let mut slots: List[u64] = list.filled(graph.classes + 1, 0)
-    for class in 1 .. graph.strong_classes + 1 {
-        slots[class] = class
-    }
     Regions(
         labels: list.filled(vertices, 0),
         order: list.filled(vertices, 0),
         low: list.filled(vertices, 0),
         served: list.filled(graph.classes + 1, 0),
-        slots: take slots,
         next: 1,
     )
 }
@@ -2241,23 +2236,45 @@ type StrongCycle {
     edges: List[u64]
 }
 
-fn strong_word(strong_classes: u64, word: u64) -> u64 noalloc {
-    let below = word * 64
-    if strong_classes <= below {
-        0
-    } else if strong_classes - below >= 64 {
-        18446744073709551615
-    } else {
-        (1u64 << (strong_classes - below)) - 1
+type StrongDebts {
+    owed: List[bool],
+    met: List[bool],
+    count: u64
+}
+
+fn owe_enabled(graph: LivenessGraph, at: u64, mut debts: StrongDebts) noalloc {
+    let vertex = view graph.vertices[at]
+    for i in vertex.first .. vertex.end {
+        let class = graph.edges[i].class
+        if class != 0 && class <= graph.strong_classes && !debts.owed[class] && !debts.met[class] {
+            debts.owed[class] = true
+            debts.count += 1
+        }
     }
 }
 
-fn add_enabled(graph: LivenessGraph, slots: List[u64], at: u64, mut set: List[u64]) noalloc {
+fn weak_enabled(graph: LivenessGraph, at: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
     let vertex = view graph.vertices[at]
     for i in vertex.first .. vertex.end {
-        let slot = slots[graph.edges[i].class]
-        if slot != 0 {
-            set[(slot - 1) / 64] |= 1u64 << ((slot - 1) % 64)
+        let class = graph.edges[i].class
+        if class > graph.strong_classes && !list.contains(out, class) {
+            list.push(mut out, class)
         }
     }
+    take out
+}
+
+// Taking `edge` runs the weak class or reaches a vertex that disables it.
+fn discharges(graph: LivenessGraph, edge: LivenessEdge, class: u64) -> bool noalloc {
+    if edge.class == class {
+        return true
+    }
+    let vertex = view graph.vertices[edge.to]
+    for i in vertex.first .. vertex.end {
+        if graph.edges[i].class == class {
+            return false
+        }
+    }
+    true
 }
