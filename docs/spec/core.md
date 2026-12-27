@@ -950,7 +950,9 @@ Outcome: success.
   bytes or names survive a crash is not known, and a later success of the same barrier
   says nothing about them. Each is a cancellation point at its issue only, and the host
   provider completes it at its issue ([CONC-7](tasks.md#conc-7-cancellation-points)), so
-  cancellation never interrupts one. `host.mkstemp(d, mut name) ->
+  cancellation never interrupts one. The run's other tasks keep running during a sync. It may hold up
+  the thread that runs them only while each of them waits for a task of the run, so that nothing but
+  the syncing task could make one ready. `host.mkstemp(d, mut name) ->
   Result[HostFile, IoError] waits` is `host.mkdtemp` for a regular file. It applies the same
   `host.TEMP_NAME_SPARE_BYTES` check (`Bounds` before issue), prefix rules and fresh suffix. It makes one
   exclusive create that never opens an existing file, and a result open for writing as

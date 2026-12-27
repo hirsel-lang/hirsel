@@ -21,6 +21,53 @@ fn finish_sync(root: u64) noalloc {
     }
 }
 
+// Whether only a task of the run can end this task's wait. A wait that host time can
+// end is not published or has a deadline, and one for work outside the run has
+// predicate 2. A task that is ready, cancelled or polling holds no such wait either.
+@private_kernel
+fn waits_on_run(ctx: u64) -> bool noalloc {
+    let word = waiting_word(ctx)
+    let kind = rt.borrow(IdleTask, idle_task(ctx)).predicate
+    word != 0
+        && (
+            (kind == 0 && word != activity(ctx))
+                || (
+                    (kind == 1 || kind == 3)
+                        && rt.load64(word + 8) == 0
+                        && rt.load64(word + 16) == 0xffffffffffffffff
+                )
+        )
+}
+
+// Past this many siblings, looking at each one can cost more than a helper.
+@private_kernel
+fn sync_siblings() -> u64 noalloc {
+    64
+}
+
+// A sync may block this thread when each sibling waits for another task of the
+// run: only the caller could wake one, and it is inside the sync. `closed_run` reads
+// the timer and socket counts before this reads the waits, and a poller makes a
+// wait ready before it drops its count, so a sibling it wakes shows in one of them.
+@private_kernel
+fn siblings_wait(ctx: u64) -> bool noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let mut seen = 0
+    let mut held = rt.borrow(DirectContext, root).shared_sets == 0
+        && (ctx == root || waits_on_run(root))
+    let mut at = rt.load64(queue(ctx))
+    while held && at != 0 {
+        let t = rt.borrow(DirectTask, at)
+        // A root that waits can be in its own queue.
+        if t.child != root {
+            held = seen < sync_siblings() && waits_on_run(t.child)
+            seen = seen + 1
+        }
+        at = t.next
+    }
+    held
+}
+
 // Only dequeue commits the operation. Cancellation unlinks an unissued job
 // under the same lock, and park_foreign shields the caller's frame until done.
 @private_kernel
@@ -50,7 +97,9 @@ pub fn hirsel_core_sync_wait(ctx: u64, invoke: fn(u64) -> u64, arg: u64, site: u
     if j.cancel_slot != 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
         unlock(mutex)
         rt.u64(hirsel_core_poll_cancel(ctx, site))
-    } else if !threaded() || solitary_root(ctx, mutex) {
+    } else if !threaded()
+        || solitary_root(ctx, mutex)
+        || (!turns_taped(ctx) && closed_run(root, mutex) && siblings_wait(ctx)) {
         unlock(mutex)
         invoke(arg)
     } else {

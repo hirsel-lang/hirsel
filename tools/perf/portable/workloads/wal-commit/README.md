@@ -25,9 +25,10 @@ Both engines run on one CPU, and most of the time is in the kernel or off the CP
 `instructions_per_record` and `cycles_per_record`, which count user space, show little of it.
 `ns_per_record` includes the disk, and swings with whatever else uses that disk.
 
-Hirsel syncs on a helper thread whenever a task is alive, so that other tasks run meanwhile. With one
-writer nothing else can run, and the two thread switches are a loss. C syncs on the committer's own
-thread, and pays for a thread switch per writer instead.
+Hirsel syncs on a helper thread while another task can run, or while a timer, a socket or other work
+outside the run could wake one. With one writer the other task only waits for the caller, so the caller
+syncs on its own thread. C always syncs on the committer's thread, and pays for a thread switch per
+writer instead.
 
 ## Oracle
 
