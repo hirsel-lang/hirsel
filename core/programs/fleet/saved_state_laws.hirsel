@@ -1,0 +1,849 @@
+// Every Store an installed host or controller keeps must still open with the
+// collections and types an earlier main saved in it. The `saved_*_rows` files
+// are the record of what main saved, one list of lines for each Store:
+//
+//   state N NOTE            the lines below, on top of every line above, are
+//                           what one main saved
+//   table NAME KEY VALUE    a table with its key type and value type
+//   cell NAME VALUE         a cell with its value type
+//   type PATH DEFINITION    what the type at PATH holds from this state on
+//   gone NAME               main stopped declaring NAME
+//
+// Types are written in the order of their stored bytes, so `Map[u64, String]`
+// is the words `Map`, `u64`, `String`. `sum` and `record` entries that a
+// release tombstoned start with `-`.
+//
+// Hosts keep saved Stores for as long as they run, so the record only grows.
+// A line that is there stays as it is: a failing law is fixed in the
+// declaration, or by adding the lines the law prints at the end of the list.
+type KeptStore: plain = ControllerStore | CatalogStore | SessionStore | BucketIndexStore
+
+type SavedState {
+    label: String,
+    number: u64,
+    rows: Map[String, String],
+    types: Map[String, String]
+}
+
+type Words {
+    words: List[String],
+    at: u64
+}
+
+type Shapes {
+    numbers: Map[String, u64],
+    defs: List[Bytes]
+}
+
+type Printed {
+    types: Map[String, String],
+    lines: List[String]
+}
+
+fn kept_title(kept: KeptStore) -> String {
+    string.from(
+        match kept {
+            ControllerStore => "Fleet controller Store",
+            CatalogStore => "platform Catalog",
+            SessionStore => "host session Store",
+            BucketIndexStore => "local bucket index",
+        },
+    )
+}
+
+fn kept_record(kept: KeptStore) -> (String, List[String]) {
+    match kept {
+        ControllerStore => ("saved_controller_rows.hirsel", saved_controller_rows()),
+        CatalogStore => ("saved_catalog_rows.hirsel", saved_catalog_rows()),
+        SessionStore => ("saved_host_rows.hirsel", saved_session_rows()),
+        BucketIndexStore => ("saved_host_rows.hirsel", saved_bucket_index_rows()),
+    }
+}
+
+fn split_words(text: String) -> Words {
+    let mut words: List[String] = list.new()
+    let mut word: Bytes = []
+    for byte in string.as_bytes(text) {
+        match byte {
+            b' ' | b',' | b':' | b'[' | b']' | b'(' | b')' | b'}' => end_word(mut words, mut word),
+            b'|' | b'{' => {
+                end_word(mut words, mut word)
+                list.push(mut word, byte)
+                end_word(mut words, mut word)
+            },
+            _ => list.push(mut word, byte),
+        }
+    }
+    end_word(mut words, mut word)
+    Words(words: take words, at: 0)
+}
+
+fn end_word(mut words: List[String], mut word: Bytes) {
+    if list.len(word) != 0 {
+        list.push(mut words, result.unwrap(string.from_utf8(replace(mut word, []))))
+    }
+}
+
+fn words_left(words: Words) -> bool {
+    words.at < list.len(words.words)
+}
+
+fn peek_word(words: Words) -> String {
+    if words_left(words) {
+        clone(words.words[words.at])
+    } else {
+        string.new()
+    }
+}
+
+fn next_word(mut words: Words) -> String {
+    if !words_left(words) {
+        fail("a record line ends too early")
+    }
+    words.at += 1
+    clone(words.words[words.at - 1])
+}
+
+fn replay_line(mut state: SavedState, line: String) {
+    let mut words = split_words(line)
+    let verb = next_word(mut words)
+    let name = next_word(mut words)
+    let Some((_, rest)) = string.split_once(line, name) else {
+        fail("unreachable record line")
+    }
+    match verb {
+        "table" | "cell" => {
+            if map.contains(state.rows, name) {
+                fail("the record states \(name) twice; add a `gone \(name)` line between them")
+            }
+            map.insert(mut state.rows, take name, string.from(line))
+        },
+        "type" => map.insert(mut state.types, take name, string.from(string.trim(rest))),
+        "gone" => if let None = map.remove(mut state.rows, name) {
+            fail(
+                "`gone \(name)` follows no `table` or `cell` line for it: put the deleted line back",
+            )
+        },
+        _ => fail("unknown record line: \(line)"),
+    }
+}
+
+fn plain_types() -> List[String] {
+    [
+        "unit",
+        "bool",
+        "char",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "f32",
+        "f64",
+        "String",
+    ]
+}
+
+fn plain_type_code(word: String) -> Option[u8] {
+    let names = plain_types()
+    for i in 0 .. list.len(names) {
+        if names[i] == word {
+            return Some(int.truncate(i))
+        }
+    }
+    None
+}
+
+fn tuple_size(word: String) -> Option[u64] {
+    let size: Result[u64, ParseError] = int.parse(string.strip_prefix(word, "Tuple")?)
+    match size {
+        Ok(size) => Some(size),
+        Error(_) => None,
+    }
+}
+
+fn put_count(mut out: Bytes, n: u64, width: u64) {
+    for i in 0 .. width {
+        list.push(mut out, int.truncate(n >> (8 * i)))
+    }
+}
+
+fn put_name(mut out: Bytes, name: String) {
+    put_count(mut out, string.byte_len(name), 4)
+    list.extend(mut out, string.as_bytes(name))
+}
+
+fn put_type(mut shapes: Shapes, types: Map[String, String], mut out: Bytes, mut words: Words) {
+    let word = next_word(mut words)
+    if let Some(code) = plain_type_code(word) {
+        list.push(mut out, code)
+        return
+    }
+    let parts = match word {
+        "List" => (14u8, 1u64),
+        "Map" => (15u8, 2u64),
+        "Option" => (16u8, 1u64),
+        "Result" => (17u8, 2u64),
+        _ => match tuple_size(word) {
+            Some(size) => (18u8, size),
+            None => (19u8, 0u64),
+        },
+    }
+    list.push(mut out, parts.0)
+    if parts.0 == 19 {
+        let index = define_type(mut shapes, types, word)
+        put_count(mut out, index, 4)
+        return
+    }
+    if parts.0 == 18 {
+        put_count(mut out, parts.1, 4)
+    }
+    for _ in 0 .. parts.1 {
+        put_type(mut shapes, types, mut out, mut words)
+    }
+}
+
+fn define_type(mut shapes: Shapes, types: Map[String, String], path: String) -> u64 {
+    if let Some(index) = option.copied(map.get(shapes.numbers, path)) {
+        return index
+    }
+    let Some(text) = map.get(types, path) else {
+        fail("the record uses the type \(path) and has no `type` line for it")
+    }
+    let index = list.len(shapes.defs)
+    map.insert(mut shapes.numbers, clone(path), index)
+    list.push(mut shapes.defs, [])
+    let mut words = split_words(text)
+    let mut out: Bytes = []
+    put_name(mut out, path)
+    put_count(mut out, 0, 4)
+    match next_word(mut words) {
+        "record" => {
+            let mut fields: Bytes = []
+            let mut count = 0u64
+            while words_left(words) {
+                put_entry(mut fields, next_word(mut words), 0)
+                put_type(mut shapes, types, mut fields, mut words)
+                count += 1
+            }
+            list.push(mut out, 0)
+            put_count(mut out, count, 4)
+            list.extend(mut out, fields)
+        },
+        "sum" => {
+            let mut variants: Bytes = []
+            let mut count = 0u64
+            while words_left(words) {
+                put_variant(mut shapes, types, mut variants, mut words)
+                count += 1
+            }
+            list.push(mut out, 1)
+            put_count(mut out, count, 4)
+            list.extend(mut out, variants)
+        },
+        "via" => {
+            list.push(mut out, 2)
+            put_type(mut shapes, types, mut out, mut words)
+        },
+        _ => fail("the `type` line for \(path) is not a record, sum or via"),
+    }
+    let _ = list.set(mut shapes.defs, index, take out)
+    index
+}
+
+fn put_entry(mut out: Bytes, name: String, flags: u8) {
+    match string.strip_prefix(name, "-") {
+        Some(removed) => {
+            list.push(mut out, flags + 1)
+            put_name(mut out, removed)
+        },
+        None => {
+            list.push(mut out, flags)
+            put_name(mut out, name)
+        },
+    }
+}
+
+fn put_variant(mut shapes: Shapes, types: Map[String, String], mut out: Bytes, mut words: Words) {
+    if next_word(mut words) != "|" {
+        fail("a sum in the record has a variant without `|`")
+    }
+    let name = next_word(mut words)
+    let named = peek_word(words) == "{"
+    if named {
+        let _ = next_word(mut words)
+    }
+    let mut fields: Bytes = []
+    let mut count = 0u64
+    while words_left(words) && peek_word(words) != "|" {
+        if named {
+            put_name(mut fields, next_word(mut words))
+        }
+        put_type(mut shapes, types, mut fields, mut words)
+        count += 1
+    }
+    put_entry(
+        mut out,
+        name,
+        if named {
+            2
+        } else {
+            0
+        },
+    )
+    put_count(mut out, count, 4)
+    list.extend(mut out, fields)
+}
+
+fn schema_bytes(types: Map[String, String], version: u8, mut words: Words) -> Bytes {
+    let mut shapes = Shapes(numbers: map.new(), defs: [])
+    let mut root: Bytes = []
+    put_type(mut shapes, types, mut root, mut words)
+    let mut out: Bytes = [version]
+    put_count(mut out, list.len(shapes.defs), 4)
+    for def in shapes.defs {
+        list.extend(mut out, def)
+    }
+    list.extend(mut out, root)
+    take out
+}
+
+// A catalog row as STORE-FORMAT lays it out, with one value schema numbered 0.
+fn catalog_row(types: Map[String, String], line: String, id: u64, epoch: u64) -> Bytes {
+    let mut words = split_words(line)
+    let table = next_word(mut words) == "table"
+    let _ = next_word(mut words)
+    let key: Bytes = if table {
+        schema_bytes(types, 4, mut words)
+    } else {
+        []
+    }
+    let value = schema_bytes(types, 3, mut words)
+    if words_left(words) {
+        fail("the record line has words after its types: \(line)")
+    }
+    let mut out: Bytes = [
+        if table {
+            1u8
+        } else {
+            3u8
+        },
+    ]
+    put_count(mut out, id, 4)
+    put_count(mut out, 0, 4)
+    put_count(mut out, epoch, 8)
+    put_count(mut out, list.len(key), 4)
+    list.extend(mut out, key)
+    put_count(mut out, 1, 2)
+    put_count(mut out, 0, 2)
+    put_count(mut out, std.codec.fingerprint_of(value), 8)
+    put_count(mut out, list.len(value), 4)
+    list.extend(mut out, value)
+    put_count(mut out, 1, 2)
+    put_count(mut out, 0, 8)
+    take out
+}
+
+fn state_snapshot(state: SavedState, format: u64) -> store.CatalogSnapshot {
+    let mut names: List[String] = list.new()
+    for (name, _) in state.rows {
+        list.push(mut names, clone(name))
+    }
+    list.sort_strings(mut names)
+    let mut entries: List[store.SnapshotEntry] = list.new()
+    let mut id = 1u64
+    for name in names {
+        let mut key: Bytes = [1u8]
+        list.extend(mut key, string.as_bytes(name))
+        let Some(line) = map.get(state.rows, name) else {
+            fail("unreachable record row")
+        }
+        list.push(
+            mut entries,
+            store.SnapshotEntry(
+                key: take key,
+                record: catalog_row(state.types, line, id, 1),
+                rows: 0,
+            ),
+        )
+        id += 1
+    }
+    store.CatalogSnapshot(
+        format: format,
+        describe: SAVED_DESCRIBE,
+        next_table: int.truncate(id),
+        disk: false,
+        entries: take entries,
+    )
+}
+
+fn name_at(raw: Bytes, mut at: u64) -> String {
+    let start = at + 4
+    at = start + std.codec.schema_word(raw, at)
+    result.unwrap(string.from_utf8(clone(list.slice(raw, start, at))))
+}
+
+fn type_at(raw: Bytes, paths: List[String], mut at: u64) -> String {
+    let code = raw[at]
+    at += 1
+    let plain = plain_types()
+    if int.widen(code) < list.len(plain) {
+        return clone(plain[int.widen(code)])
+    }
+    if code == 19 {
+        at += 4
+        return clone(paths[std.codec.schema_word(raw, at - 4)])
+    }
+    let mut parts = 1u64
+    let mut text = match code {
+        14 => string.from("List["),
+        15 => {
+            parts = 2
+            string.from("Map[")
+        },
+        16 => string.from("Option["),
+        17 => {
+            parts = 2
+            string.from("Result[")
+        },
+        18 => {
+            parts = std.codec.schema_word(raw, at)
+            at += 4
+            "Tuple\(parts)["
+        },
+        _ => fail("the saved state laws have no word for stored type code \(code): add one"),
+    }
+    for i in 0 .. parts {
+        if i != 0 {
+            string.push(mut text, ", ")
+        }
+        string.push(mut text, type_at(raw, paths, mut at))
+    }
+    string.push(mut text, "]")
+    take text
+}
+
+fn body_at(raw: Bytes, paths: List[String], mut at: u64) -> String {
+    let kind = raw[at]
+    at += 1
+    if kind == 2 {
+        return "via \(type_at(raw, paths, mut at))"
+    }
+    let mut text = string.from(
+        if kind == 0 {
+            "record"
+        } else {
+            "sum"
+        },
+    )
+    let count = std.codec.schema_word(raw, at)
+    at += 4
+    for i in 0 .. count {
+        let flags = raw[at]
+        at += 1
+        string.push(
+            mut text,
+            if kind == 1 {
+                " | "
+            } else if i == 0 {
+                " "
+            } else {
+                ", "
+            },
+        )
+        if flags % 2 == 1 {
+            string.push(mut text, "-")
+        }
+        string.push(mut text, name_at(raw, mut at))
+        if kind == 0 {
+            string.push(mut text, ": \(type_at(raw, paths, mut at))")
+            continue
+        }
+        let fields = std.codec.schema_word(raw, at)
+        at += 4
+        for j in 0 .. fields {
+            string.push(
+                mut text,
+                if j != 0 {
+                    ", "
+                } else if flags >= 2 {
+                    "{"
+                } else {
+                    "("
+                },
+            )
+            if flags >= 2 {
+                string.push(mut text, "\(name_at(raw, mut at)): ")
+            }
+            string.push(mut text, type_at(raw, paths, mut at))
+        }
+        if fields != 0 {
+            string.push(
+                mut text,
+                if flags >= 2 {
+                    "}"
+                } else {
+                    ")"
+                },
+            )
+        }
+    }
+    take text
+}
+
+// The root type of the description at `at`, whose definitions are added to
+// `printed`, each after the ones it uses.
+fn schema_at(mut printed: Printed, raw: Bytes, begins: u64) -> String {
+    let mut at = begins
+    let end = at + 4 + std.codec.schema_word(raw, at)
+    at += 5
+    let count = std.codec.schema_word(raw, at)
+    at += 4
+    let mut starts: List[u64] = list.new()
+    let mut paths: List[String] = list.new()
+    let mut scan = at
+    // Paths first: a definition may use one that comes later.
+    for _ in 0 .. count {
+        list.push(mut paths, name_at(raw, mut scan))
+        if std.codec.schema_word(raw, scan) != 0 {
+            fail("the saved state laws have no word for a stored generic type: add one")
+        }
+        scan += 4
+        list.push(mut starts, scan)
+        skip_body(raw, mut scan)
+    }
+    at = scan
+    let mut i = count
+    while i != 0 {
+        i -= 1
+        let mut start = starts[i]
+        let text = body_at(raw, paths, mut start)
+        match map.get(printed.types, paths[i]) {
+            Some(held) => if held != text {
+                fail("two stored types have the path \(paths[i]): \(held) and \(text)")
+            },
+            None => {
+                map.insert(mut printed.types, clone(paths[i]), clone(text))
+                list.push(mut printed.lines, clone(paths[i]))
+            },
+        }
+    }
+    let root = type_at(raw, paths, mut at)
+    if at != end {
+        fail("the saved state laws misread a stored type")
+    }
+    take root
+}
+
+fn skip_body(raw: Bytes, mut at: u64) {
+    let kind = raw[at]
+    at += 1
+    if kind == 2 {
+        at = std.codec.schema_next(raw, at)
+        return
+    }
+    let count = std.codec.schema_word(raw, at)
+    at += 4
+    for _ in 0 .. count {
+        let flags = raw[at]
+        at += 1
+        at += 4 + std.codec.schema_word(raw, at)
+        if kind == 0 {
+            at = std.codec.schema_next(raw, at)
+            continue
+        }
+        let fields = std.codec.schema_word(raw, at)
+        at += 4
+        for _ in 0 .. fields {
+            if flags >= 2 {
+                at += 4 + std.codec.schema_word(raw, at)
+            }
+            at = std.codec.schema_next(raw, at)
+        }
+    }
+}
+
+fn row_line(mut printed: Printed, name: String, raw: Bytes) -> String {
+    let verb = match raw[0] {
+        1 => "table",
+        3 => "cell",
+        _ => fail(
+            "the saved state laws have no line for collection kind \(raw[0]) of \(name): add one",
+        ),
+    }
+    let mut text = "\(verb) \(name)"
+    let mut at = 17u64
+    if raw[0] == 1 {
+        string.push(mut text, " \(schema_at(mut printed, raw, at))")
+    }
+    at += 4 + std.codec.schema_word(raw, at)
+    string.push(mut text, " \(schema_at(mut printed, raw, at + 12))")
+    take text
+}
+
+fn declared_now(taken: store.CatalogSnapshot) -> (SavedState, List[String]) {
+    let mut printed = Printed(types: map.new(), lines: [])
+    let mut rows: Map[String, String] = map.new()
+    for entry in taken.entries {
+        // An index holds nothing of its own: Migrate builds it from the rows.
+        if entry.key[0] == 2 {
+            continue
+        }
+        let name = result
+            .unwrap(string.from_utf8(clone(list.slice(entry.key, 1, list.len(entry.key)))))
+        let line = row_line(mut printed, name, entry.record)
+        let id = std.codec.schema_word(entry.record, 1)
+        let epoch = std.codec.schema_word(entry.record, 9)
+        if catalog_row(printed.types, line, id, epoch) != entry.record {
+            fail(
+                "the saved state laws cannot write the catalog row of \(name) back as it is stored",
+            )
+        }
+        map.insert(mut rows, take name, take line)
+    }
+    let Printed(types: take types, lines: take order) = take printed
+    (SavedState(label: string.new(), number: 0, rows: take rows, types: take types), take order)
+}
+
+fn empty_kept_store(clock: Clock, random: Random) -> store.Db waits {
+    let opening = store.writer_opening(Memory, 268435456, store.default_settings())
+    result.unwrap(store.memory(clock, random, opening))
+}
+
+fn declare_nothing(mut d: store.Declare) -> Result[(), store.Error] {
+    Ok(())
+}
+
+fn restored_store(state: SavedState, clock: Clock, random: Random) -> store.Db waits {
+    let mut db = empty_kept_store(clock, random)
+    let empty = result.unwrap(store.catalog_snapshot(db, SAVED_DESCRIBE))
+    let taken = state_snapshot(state, empty.format)
+    if let Error(e) = store.plan_snapshot(mut db, taken, SAVED_DESCRIBE, declare_nothing) {
+        fail("the record of \(state.label) is not a catalog: \(store.refusal_text(e))")
+    }
+    let held = result.unwrap(store.catalog_snapshot(db, SAVED_DESCRIBE))
+    if list.len(held.entries) != map.len(state.rows) {
+        fail("the record of \(state.label) was not loaded")
+    }
+    take db
+}
+
+fn refusals(d: store.Declare, e: store.Error) -> String {
+    let found = store.declaration_refusals(d)
+    if list.len(found) == 0 {
+        return store.refusal_text(e)
+    }
+    let mut text = string.new()
+    for refused in found {
+        if text != "" {
+            string.push(mut text, "\n    ")
+        }
+        string.push(mut text, store.refusal_line(refused))
+    }
+    take text
+}
+
+fn open_declared(take opened: store.Db, sessions: bool) -> Result[store.Db, String] waits {
+    let mut db = take opened
+    let mut d = store.declare_migrate(mut db) ?=> |e| store.refusal_text(e)
+    let declared = if sessions {
+        platform.local.declare_session_tables(mut d)
+    } else {
+        local_bucket.declare_index(mut d)
+    }
+    if let Error(e) = declared {
+        return Error(refusals(d, e))
+    }
+    if let Error(e) = store.refuse_undeclared(mut d) {
+        return Error(refusals(d, e))
+    }
+    let _ = store.seal(mut db, take d) ?=> |e| store.refusal_text(e)
+    Ok(take db)
+}
+
+// `controller_schema` returns only the error. The same declarations, made
+// again, name every refusal.
+fn controller_refusals(mut db: store.Db, first: store.Error) -> String waits {
+    let mut d = match store.declare_migrate(mut db) {
+        Ok(take d) => take d,
+        Error(e) => return store.refusal_text(e),
+    }
+    match controller_parts(mut d, db) {
+        Ok(()) => store.refusal_text(first),
+        Error(e) => refusals(d, e),
+    }
+}
+
+fn controller_parts(mut d: store.Declare, db: store.Db) -> Result[(), store.Error] waits {
+    let _ = host_links.declare(mut d)?
+    let _ = live.control_declare(mut d)?
+    let _ = live.delivery_declare(mut d, store.snapshot(db))?
+    let _ = steering.declare(mut d)?
+    let _ = store.declare_cell(mut d, "fleet.controller_incarnation", std.codec.of_u64())?
+    let _ = store.declare_cell(mut d, "fleet.controller_beat", std.codec.of_u64())?
+    store.refuse_undeclared(mut d)
+}
+
+fn open_kept(
+    kept: KeptStore,
+    take opened: store.Db,
+    random: Random,
+) -> Result[store.Db, String] waits {
+    let mut db = take opened
+    match kept {
+        ControllerStore => {
+            if let Error(e) = controller_schema(mut db, Migrate) {
+                return Error(controller_refusals(mut db, e))
+            }
+            Ok(take db)
+        },
+        CatalogStore => {
+            let settings = platform.settings_bytes(Some(16384u64), Some(1000u64))
+            match platform.open(take db, random, settings) {
+                Ok((take host, _)) => Ok(platform.close(take host)),
+                Error(e) => Error(platform.refused_text(e)),
+            }
+        },
+        SessionStore => open_declared(take db, true),
+        BucketIndexStore => open_declared(take db, false),
+    }
+}
+
+fn unrecorded(state: SavedState, now: SavedState, order: List[String]) -> List[String] {
+    let mut lines: List[String] = list.new()
+    for path in order {
+        let Some(text) = map.get(now.types, path) else {
+            fail("unreachable stored type")
+        }
+        if map.get(state.types, path) != Some(text) {
+            list.push(mut lines, "type \(path) \(text)")
+        }
+    }
+    let mut names: List[String] = list.new()
+    for (name, _) in state.rows {
+        list.push(mut names, clone(name))
+    }
+    for (name, _) in now.rows {
+        if !map.contains(state.rows, name) {
+            list.push(mut names, clone(name))
+        }
+    }
+    list.sort_strings(mut names)
+    for name in names {
+        let before = map.get(state.rows, name)
+        let after = map.get(now.rows, name)
+        if before == after {
+            continue
+        }
+        if let Some(_) = before {
+            list.push(mut lines, "gone \(name)")
+        }
+        if let Some(line) = after {
+            list.push(mut lines, clone(line))
+        }
+    }
+    take lines
+}
+
+fn print_unrecorded(
+    kept: KeptStore,
+    number: u64,
+    lines: List[String],
+    out: Stdout,
+) -> String waits {
+    let (file, _) = kept_record(kept)
+    let mut text = "Add these lines at the end of the \(kept_title(kept)) list in core/programs/fleet/\(file):\n        \"state \(number)\",\n"
+    let mut names = string.new()
+    for i in 0 .. list.len(lines) {
+        if string.byte_len(text) + string.byte_len(lines[i]) > OUTPUT_ROOM {
+            string.push(
+                mut text, "Then run this law again: \(list.len(lines) - i) more lines follow.\n",
+            )
+            break
+        }
+        string.push(mut text, "        \"\(lines[i])\",\n")
+        let words = split_words(lines[i])
+        string.push(mut names, "\n  \(words.words[0]) \(words.words[1])")
+    }
+    result.unwrap(stdout.write(out, text))
+    take names
+}
+
+fn check_kept(kept: KeptStore, clock: Clock, random: Random, out: Stdout) waits {
+    let (file, record) = kept_record(kept)
+    let mut state = SavedState(label: string.new(), number: 0, rows: map.new(), types: map.new())
+    let mut refused = string.new()
+    let mut last = string.new()
+    let mut i = 0u64
+    while i < list.len(record) {
+        let Some(label) = string.strip_prefix(record[i], "state \(state.number + 1)") else {
+            fail(
+                "\(file): expected `state \(state.number + 1)`, found `\(record[i])`; put back what was deleted",
+            )
+        }
+        state.number += 1
+        state.label = "state \(state.number)\(label)"
+        i += 1
+        while i < list.len(record) && !string.starts_with(record[i], "state ") {
+            replay_line(mut state, record[i])
+            i += 1
+        }
+        let old = restored_store(state, clock, random)
+        if let Error(take why) = open_kept(kept, take old, random) {
+            string.push(
+                mut refused,
+                if why == last {
+                    "\n  and by \(state.label)"
+                } else {
+                    "\n  saved by \(state.label):\n    \(why)"
+                },
+            )
+            last = take why
+        }
+    }
+    if refused != "" {
+        fail(
+            "the \(kept_title(kept)) that an earlier main saved no longer opens. Hosts hold such Stores, so fix the declaration and leave the record as it is. A collection that is gone needs store.former, or store.former_table when its rows move; one with a new name needs store.renamed; a changed type needs store.evolve.\(refused)",
+        )
+    }
+    let fresh = match open_kept(kept, empty_kept_store(clock, random), random) {
+        Ok(take db) => take db,
+        Error(why) => fail("an empty \(kept_title(kept)) does not open: \(why)"),
+    }
+    let taken = result.unwrap(store.catalog_snapshot(fresh, SAVED_DESCRIBE))
+    let (now, order) = declared_now(taken)
+    let lines = unrecorded(state, now, order)
+    if list.len(lines) != 0 {
+        let names = print_unrecorded(kept, state.number + 1, lines, out)
+        fail(
+            "the \(kept_title(kept)) saves collections or types that \(file) does not have, and hosts will hold them. Add the lines on standard output at the end of its list, and change no other line. Unrecorded:\(names)",
+        )
+    }
+}
+
+const SAVED_DESCRIBE: u32 = 14
+
+const OUTPUT_ROOM: u64 = 48000
+
+@test
+fn saved_controller_store_opens(clock: Clock, random: Random, out: Stdout) waits {
+    check_kept(ControllerStore, clock, random, out)
+}
+
+@test
+fn saved_catalog_opens(clock: Clock, random: Random, out: Stdout) waits {
+    check_kept(CatalogStore, clock, random, out)
+}
+
+@test
+fn saved_session_store_opens(clock: Clock, random: Random, out: Stdout) waits {
+    check_kept(SessionStore, clock, random, out)
+}
+
+@test
+fn saved_bucket_index_opens(clock: Clock, random: Random, out: Stdout) waits {
+    check_kept(BucketIndexStore, clock, random, out)
+}

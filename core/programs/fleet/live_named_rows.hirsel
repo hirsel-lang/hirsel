@@ -1,0 +1,237 @@
+// `fleet.removals` as rows were stored once variant payloads had field names
+// and before `Removal` held one `RemovalState`.
+type NamedRemovalPhase: codec + send was live.RemovalPhase =
+    ReadyToErase
+    | Erasing
+    | Retained(until_ms: u64)
+    | Removed
+
+type NamedRemoval: codec + send was live.Removal {
+    generation: u64,
+    phase: NamedRemovalPhase,
+    retirement: Option[store.horizon.SignedRetirement],
+    retained: Option[FormerRetainedRemoval],
+    pool: Option[Bytes]
+}
+
+fn restore_named_removal(
+    mut lookup: store.Lookup,
+    env: (),
+    take row: NamedRemoval,
+) -> Result[Removal, ()] {
+    let NamedRemoval(
+        generation,
+        phase,
+        retirement: take retirement,
+        retained: take retained,
+        pool: take pool,
+    ) = take row
+    let phase: FormerRemovalPhase = match phase {
+        ReadyToErase => ReadyToErase,
+        Erasing => Erasing,
+        Retained(until_ms) => Retained(until_ms),
+        Removed => Removed,
+    }
+    restore_removal(
+        mut lookup,
+        env,
+        FormerRemoval(
+            generation: generation,
+            phase: phase,
+            retirement: take retirement,
+            retained: take retained,
+            pool: take pool,
+        ),
+    )
+}
+
+type SpreadTombstoneSweep: codec + send was live.TombstoneSweep {
+    generation: u64,
+    namespace: platform.operator.BucketCoordinates,
+    store: Option[store.StoreId],
+    auth: store.SpreadClaimAuth,
+    pinned: store.Claim,
+    interval_ms: u64,
+    next_sweep_ms: u64
+}
+
+fn restore_tombstone_sweep(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: SpreadTombstoneSweep,
+) -> Result[TombstoneSweep, ()] {
+    let SpreadTombstoneSweep(
+        generation,
+        namespace: take namespace,
+        store: held,
+        auth,
+        pinned,
+        interval_ms,
+        next_sweep_ms,
+    ) = take row
+    let Some(claim) = store.restore_claim_auth(auth) else {
+        return Error(())
+    }
+    Ok(TombstoneSweep(
+        generation: generation,
+        namespace: take namespace,
+        store: held,
+        auth: claim,
+        pinned: pinned,
+        interval_ms: interval_ms,
+        next_sweep_ms: next_sweep_ms,
+    ))
+}
+
+type SplitForkEvidence: codec + key + send was live.ForkEvidence =
+    SplitLiveParent was LiveParent
+    | SplitPinnedBase(CutIndex) was PinnedBase
+
+type SplitForkHold: codec + key + send was live.ForkHold {
+    reservation: platform.operator.ForkReservation,
+    evidence: SplitForkEvidence,
+    inspected: Option[(platform.operator.ForkInspection, platform.operator.InspectedFork)]
+}
+
+fn restore_fork_hold(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: SplitForkHold,
+) -> Result[ForkHold, ()] {
+    let SplitForkHold(
+        reservation: take reservation,
+        evidence: take evidence,
+        inspected: take inspected,
+    ) = take row
+    let evidence: ForkEvidence = match take evidence {
+        SplitLiveParent => {
+            if option.is_some(inspected) {
+                return Error(())
+            }
+            LiveParent
+        },
+        SplitPinnedBase(take index) => PinnedBase(index: take index, inspected: take inspected),
+    }
+    Ok(ForkHold(reservation: take reservation, evidence: take evidence))
+}
+
+type SplitCutState: codec + key + send was live.CutState =
+    SplitStaging was Staging
+    | SplitPinned was Pinned
+
+type SplitCutPin: codec + send was live.CutPin {
+    tenant: Bytes,
+    point: store.RestorePoint,
+    request: Inline[u8, 16],
+    place: u64,
+    scope: Inline[u8, 32],
+    resident: u64,
+    state: SplitCutState,
+    generation: u64,
+    created_ms: u64,
+    until_ms: u64,
+    budget_bytes: u64,
+    staged_bytes: u64,
+    index: CutIndex
+}
+
+fn restore_cut_pin(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: SplitCutPin,
+) -> Result[CutPin, ()] {
+    let SplitCutPin(
+        tenant: take tenant,
+        point: take point,
+        request,
+        place,
+        scope,
+        resident,
+        state,
+        generation,
+        created_ms,
+        until_ms,
+        budget_bytes,
+        staged_bytes,
+        index: take index,
+    ) = take row
+    let phase: CutPinPhase = match state {
+        SplitStaging => CutStaging,
+        SplitPinned => CutPinned(staged_bytes: staged_bytes, index: take index),
+    }
+    Ok(CutPin(
+        tenant: take tenant,
+        point: take point,
+        request: request,
+        place: place,
+        scope: scope,
+        resident: resident,
+        generation: generation,
+        created_ms: created_ms,
+        until_ms: until_ms,
+        budget_bytes: budget_bytes,
+        phase: take phase,
+    ))
+}
+
+fn count_places(held: u64) -> u64 {
+    held / fleet_resources.vector.PLACE_METADATA_BYTES
+}
+
+fn seed_host_place_counts(
+    mut out: store.Seed,
+    mut lookup: store.Lookup,
+    env: (
+        store.FormerTable[u64, u64],
+        store.FormerTable[u64, u64],
+        store.Target[u64, HostPlaceCounts],
+    ),
+    _place: u64,
+    take asked: HostRequest,
+) -> Result[(), store.Error] {
+    let requested = option.unwrap_or(store.look_former(mut lookup, env.0, asked.node)?, 0u64)
+    let retained = option.unwrap_or(store.look_former(mut lookup, env.1, asked.node)?, 0u64)
+    if requested == 0u64 && retained == 0u64 {
+        return Ok(())
+    }
+    let counts = HostPlaceCounts(
+        requested: count_places(requested),
+        retained: count_places(retained),
+    )
+    store.emit(mut out, env.2, asked.node, counts)
+}
+
+fn carry_host_place_counts(
+    mut d: store.Declare,
+    asked: store.Table[u64, HostRequest],
+) -> Result[(), store.Error] {
+    let requested = store.former_table(
+        mut d,
+        "fleet.host_request_bytes",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let retained = store.former_table(
+        mut d,
+        "fleet.host_retained_bytes",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let counts: store.Target[
+        u64,
+        HostPlaceCounts,
+    ] = store.seed_target(mut d, "fleet.host_place_counts", std.codec.key_u64(), std.codec.of())?
+    let reads = store.read_list(2, [store.reads_former(requested), store.reads_former(retained)])
+    let env = (take requested, take retained, take counts)
+    store.seed_from(
+        mut d,
+        "fleet.host_place_counts",
+        asked,
+        [store.owns(env.2)],
+        reads,
+        env,
+        seed_host_place_counts,
+    )?
+    store.former(mut d, "fleet.host_request_bytes")?
+    store.former(mut d, "fleet.host_retained_bytes")
+}

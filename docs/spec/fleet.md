@@ -698,6 +698,16 @@ window:
   one, the same in both. A host that lost its disk opens at incarnation 1
   with no enrollment, and fleet@1 enrolls it under a fresh `NodeId`, so `(node, incarnation)`
   never repeats.
+- **Saved state stays readable.** A release opens the controller Store, the platform Catalog,
+  the host session Store and the local bucket index as any earlier release saved them.
+  `core/programs/fleet/saved_*_rows.hirsel` records, for each of these Stores, every collection
+  and stored type that main has saved. The laws in `saved_state_laws.hirsel` open each recorded
+  state with the current declarations. A collection that is no longer declared needs
+  `store.former`, `store.former_table` or `store.former_empty`; one with a new name needs
+  `store.renamed`; a value type that SEM-10 cannot read needs `store.evolve` from a kept type
+  whose `was` names the stored path (STORE-SPEC §1.2). A new collection or stored type is
+  recorded by adding the lines the law prints to the end of its list. Recorded lines are never
+  changed or removed.
 - **Derived state (volatile RAM, zero bucket commits):** heartbeats, capacity scores, route hints,
   load rankings, the hot set, per-node Place counts and the sweep cursor (`fleet@1` never holds Archetype C compute placement; see [compute.md](compute.md)).
 - **Controller takeover rule:** Only members of the restricted standby roster hold write
