@@ -19,6 +19,8 @@ type Facts {
     signed: List[bool],
     // The instruction that defines each value.
     at: List[u64],
+    // Back edges can use instructions the forward walk has not visited yet.
+    cursor_at: List[u64],
     // The block each parameter enters, and which of its parameters it is.
     enters: List[(u64, u64)],
     // A block with a unique predecessor inherits its final comparison.
@@ -65,6 +67,7 @@ fn no_facts(b: ir.Body) -> Facts {
         exact: take exact,
         signed: take signed,
         at: take at,
+        cursor_at: [],
         enters: take enters,
         path: [],
         cyclic_pair: [],
@@ -77,9 +80,20 @@ const FACT_WAYS: u64 = 4
 // What each edge into its block passes for parameter `x`, by the block it leaves, or nothing
 // when some way in isn't known.
 fn passed(b: ir.Body, f: PrFlow, to: List[u64], k: Facts, x: u64) -> List[(u64, u64)] {
+    incoming_words(b, f, to, k, x, FACT_WAYS)
+}
+
+fn incoming_words(
+    b: ir.Body,
+    f: PrFlow,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    limit: u64,
+) -> List[(u64, u64)] {
     let mut all: List[(u64, u64)] = ir.empty_list()
     let (d, n) = k.enters[x]
-    if d == PR_NONE || d == 0 || f.exc[d] || list.len(f.preds[d]) > FACT_WAYS {
+    if d == PR_NONE || d == 0 || f.exc[d] || list.len(f.preds[d]) > limit {
         return take all
     }
     list.reserve(mut all, list.len(f.preds[d]))
@@ -1227,6 +1241,21 @@ fn enter_facts(
     mut k: Facts,
     t: u64,
 ) {
+    if list.is_empty(k.cursor_at)
+        && !list.is_empty(f.headers)
+        && f.headers[t]
+        && b.blocks[t].params.len != 0 {
+        ir.fill(mut k.cursor_at, int.widen(b.values), PR_NONE)
+        for block in f.order {
+            let r = b.blocks[block].insts
+            for i in int.widen(r.start) .. ir.end(r) {
+                let v = word_result(b, b.insts[i])
+                if v < list.len(k.cursor_at) {
+                    k.cursor_at[v] = i
+                }
+            }
+        }
+    }
     if f.tested[t] {
         let order = word_edge_order(b, f, s, to, k, t * 2)
         if option.is_some(order) {
@@ -1704,13 +1733,25 @@ fn strict_unsigned_below(
     x: u64,
     t: u64,
 ) -> bool {
+    guarded_word(b, f, idom, to, k.at, x, t)
+}
+
+fn guarded_word(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    to: List[u64],
+    defs: List[u64],
+    x: u64,
+    t: u64,
+) -> bool {
     let mut node = t * 2
     for _ in 0u64 .. FACT_CLIMB {
         if starts_tested(f, node) {
             let d = node / 2
             if !f.exc[d] && list.len(f.preds[d]) == 1 {
                 if let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[f.preds[d][0]].term {
-                    let ci = k.at[pr_resolve(to, ir.value_name(cond))]
+                    let ci = defs[pr_resolve(to, ir.value_name(cond))]
                     if ci != PR_NONE {
                         if let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[ci] {
                             let holds = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id)
@@ -1754,7 +1795,12 @@ fn unit_inc_of(
     x: u64,
 ) -> bool {
     if k.at[at] == PR_NONE {
-        return false
+        let d = k.enters[x].0
+        return !list.is_empty(k.cursor_at)
+            && d != PR_NONE
+            && back_edge(f, idom, d, p)
+            && cursor_increment(b, to, k, at) == Some(x)
+            && guarded_word(b, f, idom, to, k.cursor_at, x, p)
     }
     let ir.Binary(op: ir.Add, ty: ty, left: l, right: r, fail: None, ..) = b.insts[k.at[at]] else {
         return false
@@ -1766,6 +1812,159 @@ fn unit_inc_of(
     let c = pr_resolve(to, ir.value_name(r))
     let step_one = (a == x && word_is(s, c, 1)) || (c == x && word_is(s, a, 1))
     step_one && strict_unsigned_below(b, f, idom, to, k, x, p)
+}
+
+fn cursor_increment(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[u64] {
+    let at = k.cursor_at[v]
+    if at == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ty, left: l, right: r, fail: fail_to, ..) = b.insts[at] else {
+        return None
+    }
+    if ty != ir.U64 && !(ty == ir.I64 && fail_to == None) {
+        return None
+    }
+    let a = pr_resolve(to, ir.value_name(l))
+    let c = pr_resolve(to, ir.value_name(r))
+    if bits_made(b, k.cursor_at, c) == Some(1) {
+        Some(a)
+    } else if bits_made(b, k.cursor_at, a) == Some(1) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+const CURSOR_LIMIT: u64 = 8
+
+fn require_cursors(
+    b: ir.Body,
+    idom: List[u64],
+    k: Facts,
+    p: u64,
+    j: u64,
+    i: u64,
+    mut pairs: List[(u64, u64)],
+) -> bool {
+    if j == i {
+        return true
+    }
+    if let Some(start) = bits_made(b, k.cursor_at, j) {
+        return start == 0 || start <= option.unwrap_or(bits_made(b, k.cursor_at, i), 0)
+    }
+    let d = k.enters[i].0
+    if d == PR_NONE || d == 0 || k.enters[j].0 != d || !pr_dominates(idom, 2 * d, 2 * p) {
+        return false
+    }
+    if !list.contains(pairs, (j, i)) {
+        if list.len(pairs) == CURSOR_LIMIT {
+            return false
+        }
+        list.push(mut pairs, (j, i))
+    }
+    true
+}
+
+// Prove the parameter pairs together by induction over incoming edges. Each
+// dependency names a pair already bound at the source, including nested loops.
+// Only the read cursor's strict guard licenses advancing either word.
+fn cursor_order(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    low: u64,
+    high: u64,
+) -> bool {
+    let head = k.enters[high].0
+    if list.is_empty(k.cursor_at)
+        || head == PR_NONE
+        || !f.headers[head]
+        || k.enters[low].0 != head
+        || low == high {
+        return false
+    }
+    let mut pairs: List[(u64, u64)] = [(low, high)]
+    let mut at = 0u64
+    while at < list.len(pairs) {
+        let (j, i) = pairs[at]
+        at += 1
+        let writes = incoming_words(b, f, to, k, j, CURSOR_LIMIT)
+        let reads = incoming_words(b, f, to, k, i, CURSOR_LIMIT)
+        if list.is_empty(reads) || list.len(writes) != list.len(reads) {
+            return false
+        }
+        for n in 0u64 .. list.len(reads) {
+            let (p, next) = reads[n]
+            let (source, out) = writes[n]
+            if p != source {
+                return false
+            }
+            if require_cursors(b, idom, k, p, out, next, mut pairs) {
+                continue
+            }
+            if !back_edge(f, idom, k.enters[i].0, p) {
+                let mut walk = Climb(node: 2 * p, left: FACT_CLIMB)
+                let mut ordered = false
+                while let Some((o, same)) = next_order(b, f, idom, s, to, k, mut walk) {
+                    if o.low == out && o.high == next || same && o.low == next && o.high == out {
+                        ordered = true
+                        break
+                    }
+                }
+                if ordered {
+                    continue
+                }
+            }
+            let Some(x) = cursor_increment(b, to, k, next) else {
+                return false
+            }
+            let d = k.enters[x].0
+            if d == PR_NONE {
+                return false
+            }
+            let mut guarded = false
+            for child in f.succs[d] {
+                if child != 0
+                    && f.tested[child]
+                    && pr_dominates(idom, 2 * child, 2 * p)
+                    && guarded_word(b, f, idom, to, k.cursor_at, x, child) {
+                    guarded = true
+                    break
+                }
+            }
+            if !guarded {
+                return false
+            }
+            let y = option.unwrap_or(cursor_increment(b, to, k, out), out)
+            if require_cursors(b, idom, k, p, y, x, mut pairs) {
+                continue
+            }
+            // A conditional write may join before the common read increment.
+            let join = k.enters[out].0
+            if join == PR_NONE
+                || d == join
+                || f.headers[join]
+                || !pr_dominates(idom, 2 * d, 2 * join)
+                || !pr_dominates(idom, 2 * join, 2 * p) {
+                return false
+            }
+            let choices = passed(b, f, to, k, out)
+            if list.is_empty(choices) {
+                return false
+            }
+            for (prev, arg) in choices {
+                let base = option.unwrap_or(cursor_increment(b, to, k, arg), arg)
+                if !require_cursors(b, idom, k, prev, base, x, mut pairs) {
+                    return false
+                }
+            }
+        }
+    }
+    true
 }
 
 // What a parameter starts as, when every other way into its block passes it back with only
@@ -2201,6 +2400,50 @@ fn add_const_parts(b: ir.Body, s: WordView, to: List[u64], k: Facts, v: u64) -> 
     None
 }
 
+// If the larger sum is exact, every smaller unsigned offset also fits.
+// The comparison of the larger sum alone says nothing about overflow.
+fn offset_order(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    t: u64,
+    low: u64,
+    high: u64,
+) -> Option[bool] {
+    let (base, offset) = option.unwrap_or(add_const_parts(b, s, to, k, low), (low, 0))
+    let end = if k.enters[high].0 != PR_NONE
+        && !list.is_empty(f.headers)
+        && f.headers[k.enters[high].0] {
+        started(b, f, idom, s, to, k, high, ir.Add)?
+    } else {
+        high
+    }
+    if let Some((root, width)) = add_const_parts(b, s, to, k, end) {
+        if root != base || width < offset {
+            return None
+        }
+        if exact_parts(b, to, k, end) != None
+            || k.top[base] <= int.U64_MAX - width
+            || most_at(b, f, idom, s, to, k, base, t, FACT_DEPTH) <= int.U64_MAX - width {
+            return Some(offset < width)
+        }
+    } else if let Some((ir.Add, l, r)) = exact_parts(b, to, k, end) && (base == l || base == r) {
+        let step = if base == l {
+            r
+        } else {
+            l
+        }
+        let width = lowest_at(b, f, idom, s, to, k, step, t, FACT_DEPTH)
+        if offset <= width {
+            return Some(offset < width)
+        }
+    }
+    None
+}
+
 // Whether `x <= y` at every point the edges into dominators of block `t` allow.
 fn words_below(
     b: ir.Body,
@@ -2258,6 +2501,64 @@ fn comparison_orders(
     take edges
 }
 
+// After "while i < end && a[i] ...", testing the same condition again
+// excludes the edge which skipped the read. The other exit must have
+// checked the same SSA words, including the length.
+fn checked_on_exit(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    index: u64,
+    length: u64,
+    t: u64,
+) -> bool {
+    let head = k.enters[index].0
+    if head == PR_NONE || head == 0 || list.is_empty(f.headers) || !f.headers[head] {
+        return false
+    }
+    let ir.Branch(condition: prior, yes: a, no: c) = b.blocks[head].term else {
+        return false
+    }
+    let join: u64 = int.widen(b.edges[int.widen(c.id)].target.id)
+    if join == 0
+        || join == head
+        || f.exc[join]
+        || list.len(f.preds[join]) != 2
+        || int.widen::[u32, u64](b.edges[int.widen(a.id)].target.id) == join
+        || !pr_dominates(idom, 2 * head, 2 * join) {
+        return false
+    }
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[join].term else {
+        return false
+    }
+    let pass: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    if pr_resolve(to, ir.value_name(v)) != pr_resolve(to, ir.value_name(prior))
+        || pass == 0
+        || !f.tested[pass]
+        || !pr_dominates(idom, 2 * pass, 2 * t)
+        || int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == pass {
+        return false
+    }
+    let other = if f.preds[join][0] == head {
+        f.preds[join][1]
+    } else {
+        f.preds[join][0]
+    }
+    if pr_dominates(idom, 2 * join, 2 * other) {
+        return false
+    }
+    let mut walk = Climb(node: other * 2, left: FACT_CLIMB)
+    while let Some((o, _)) = next_order(b, f, idom, s, to, k, mut walk) {
+        if o.strict && o.low == index && o.high == length {
+            return true
+        }
+    }
+    false
+}
+
 fn below_with_bounds(
     b: ir.Body,
     f: PrFlow,
@@ -2306,6 +2607,9 @@ fn below_with_bounds(
             return true
         }
     }
+    if checked_on_exit(b, f, idom, s, to, k, q.low, q.high, t) {
+        return true
+    }
     let edges = ir.slice_list(all, 0, fewer(list.len(all), FACT_EDGES))
     if !list.is_empty(edges) {
         if last_byte_fits(b, s, to, k, edges, q, bounds.cap) {
@@ -2313,6 +2617,19 @@ fn below_with_bounds(
         }
         let high_sub = edge_proves_sub_safe(b, s, to, k, edges, q.high)
         let mut reach = Reach(vals: [q.low; 16], stricts: [false; 16], count: 1)
+        for e in edges {
+            if q.low == e.low {
+                continue
+            }
+            if cursor_order(b, f, idom, s, to, k, q.low, e.low) {
+                push_reach(mut reach, s, e.high, e.strict)
+            } else if let Some(strict) = offset_order(b, f, idom, s, to, k, t, q.low, e.low) {
+                if checked_on_exit(b, f, idom, s, to, k, e.low, q.high, t) {
+                    return true
+                }
+                push_reach(mut reach, s, e.high, strict || e.strict)
+            }
+        }
         if let Some((base, off)) = add_const_parts(b, s, to, k, q.low) {
             let mut bases = Reach(vals: [base; 16], stricts: [false; 16], count: 1)
             let mut bidx = 0u64
@@ -2532,6 +2849,10 @@ fn room(
         && by_definition(b, f, idom, s, to, k, Order(low: y, high: taken, strict: false), 1)
         || equal_words(s, o.low, y)
             && by_definition(b, f, idom, s, to, k, Order(low: x, high: taken, strict: false), 1)
+        || equal_words(s, taken, x)
+            && by_definition(b, f, idom, s, to, k, Order(low: y, high: o.low, strict: false), 1)
+        || equal_words(s, taken, y)
+            && by_definition(b, f, idom, s, to, k, Order(low: x, high: o.low, strict: false), 1)
     if fits {
         whole
     } else {
@@ -3437,6 +3758,12 @@ fn never_fails(
                     if let Some((o, _)) = word_edge_order(b, f, s, to, k, node) {
                         let whole = room(b, f, idom, s, to, k, o, a, c)
                         if whole != PR_NONE && k.top[whole] <= limit {
+                            return true
+                        }
+                        if ty == ir.U64
+                            && o.strict
+                            && word_is(s, c, 1)
+                            && cursor_order(b, f, idom, s, to, k, a, o.low) {
                             return true
                         }
                     }
