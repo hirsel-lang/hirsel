@@ -249,7 +249,9 @@ fn perform(
         return Ok([take event])
     }
     if let Start(launch) = view request {
-        return Ok([evaluate(ctx, mut seen, launch)])
+        let event = evaluate(ctx, mut seen, launch)
+        keep_seen(ctx, admission_identity(ctx), seen.bodies)
+        return Ok([take event])
     }
     let order: platform.launcher.Request = match request {
         Admit(
@@ -342,7 +344,10 @@ fn perform(
                 mut events,
                 take work,
             ) {
-                Ok(take response) => take response,
+                Ok(take response) => {
+                    keep_seen(ctx, admission_identity(ctx), seen.bodies)
+                    take response
+                },
                 Error(take why) => worker_failed(mut a, id, take why),
             }
             if let Some(take e) = take event {
@@ -416,6 +421,10 @@ fn disconnect(root: Dir, mut uploads: Transfers) -> Result[(), Exit] waits {
 // The checked bodies this worker keeps between releases. Two recipes of a large App take 18 MB.
 const CHECKED_BYTES: u64 = 67108864
 
+const ADMITTED_BODIES: String = ".hirsel-admitted-bodies"
+
+const ADMITTED_BODY_MAX: u64 = CHECKED_BYTES + 1048576
+
 // What this worker verified, so that the steps of one deploy do not verify a recipe again.
 type Seen {
     bodies: admission.publication.CheckedBodies,
@@ -425,12 +434,66 @@ type Seen {
     served: Map[Hash, Previous],
 }
 
-fn nothing_seen() -> Seen {
-    Seen(
-        bodies: admission.publication.checked_bodies_within(CHECKED_BYTES),
-        held: None,
-        served: map.new(),
-    )
+fn admission_identity(ctx: Context) -> Hash {
+    let mut raw: Bytes = b"hirsel.assembly.admitted-bodies.v2"
+    list.append(mut raw, inline.as_list(ctx.toolchain))
+    list.append(mut raw, inline.as_list(ctx.packed_compiler))
+    list.append(mut raw, inline.as_list(ctx.worker))
+    list.put_word_le(mut raw, CHECKED_BYTES)
+    list.put_word_le(mut raw, platform.launcher.MAX_FRAME)
+    std.sha256.hash(raw)
+}
+
+fn recalled_seen(ctx: Context, identity: Hash) -> admission.publication.CheckedBodies {
+    let mut raw: Bytes = []
+    let Ok(()) = std.file.read_bounded(ctx.root, mut raw, ADMITTED_BODIES, ADMITTED_BODY_MAX) else {
+        return admission.publication.checked_bodies_within(CHECKED_BYTES)
+    }
+    if list.len(raw) < 72 || list.slice(raw, 0, 32) != inline.as_list(identity) {
+        return admission.publication.checked_bodies_within(CHECKED_BYTES)
+    }
+    let size = list.word_le(raw, 32)
+    if size > ADMITTED_BODY_MAX || size + 72 != list.len(raw) {
+        return admission.publication.checked_bodies_within(CHECKED_BYTES)
+    }
+    let body = list.slice(raw, 40, 40 + size)
+    if list.slice(raw, 40 + size, 72 + size) != inline.as_list(std.sha256.hash(body)) {
+        return admission.publication.checked_bodies_within(CHECKED_BYTES)
+    }
+    admission.publication.recalled_bodies_within(body, CHECKED_BYTES)
+}
+
+fn keep_seen(ctx: Context, identity: Hash, bodies: admission.publication.CheckedBodies) waits {
+    if !bodies.grew {
+        return
+    }
+    let Some(body) = admission.publication.body_record_all(bodies) else {
+        return
+    }
+    let mut raw: Bytes = list.with_capacity(72 + list.len(body))
+    list.append(mut raw, inline.as_list(identity))
+    list.put_word_le(mut raw, list.len(body))
+    list.append(mut raw, body)
+    list.append(mut raw, inline.as_list(std.sha256.hash(body)))
+    let mut tmp = ".hirsel-admitted-bodies-0"
+    let Ok(mut file) = std.file.create_temp(ctx.root, mut tmp) else {
+        return
+    }
+    if result.is_err(host.write(mut file, raw)) || result.is_err(host.sync(mut file)) {
+        let _ = host.close(take file)
+        let _ = host.remove(ctx.root, tmp)
+        return
+    }
+    if result.is_err(host.close(take file))
+        || result.is_err(host.rename(ctx.root, tmp, ADMITTED_BODIES))
+        || result.is_err(host.sync_dir(ctx.root)) {
+        let _ = host.remove(ctx.root, tmp)
+    }
+}
+
+fn nothing_seen(ctx: Context) -> Seen {
+    let identity = admission_identity(ctx)
+    Seen(bodies: recalled_seen(ctx, identity), held: None, served: map.new())
 }
 
 fn serve(ctx: Context, input: Stdin, output: Stdout) -> Result[(), Exit] waits {
@@ -439,7 +502,7 @@ fn serve(ctx: Context, input: Stdin, output: Stdout) -> Result[(), Exit] waits {
     let mut packages = packages()
     let mut ready: Map[u64, Ready] = map.new()
     let mut s = session()
-    let mut seen = nothing_seen()
+    let mut seen = nothing_seen(ctx)
     let mut uploads = Transfers(rows: map.new())
     while let Ok(take request) = next_request(ctx, mut a, mut uploads, input, output) {
         for event in perform(
