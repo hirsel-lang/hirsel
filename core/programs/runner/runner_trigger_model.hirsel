@@ -17,12 +17,17 @@ fn model_step(mut row: ModelRow, op: ModelOp) -> ModelReply {
             row = ModelRow(phase: WaitingRow, attempt: 0u64, cancel: false)
             return Written
         },
-        _ => (),
+        triggers.Start
+            | triggers.HoldRun
+            | triggers.Release
+            | triggers.Cancel
+            | triggers.Finish
+            | triggers.FinishCancel => (),
     }
     match row.phase {
         Empty => return Stale,
         Finished => return Stale,
-        _ => (),
+        triggers.WaitingRow | triggers.RunningRow | triggers.HeldRow => (),
     }
     match op {
         Start => {
@@ -31,7 +36,10 @@ fn model_step(mut row: ModelRow, op: ModelOp) -> ModelReply {
             }
             match row.phase {
                 HeldRow => return Stale,
-                _ => (),
+                triggers.Empty
+                    | triggers.WaitingRow
+                    | triggers.RunningRow
+                    | triggers.Finished => (),
             }
             row.phase = RunningRow
             row.attempt += 1u64
@@ -43,14 +51,17 @@ fn model_step(mut row: ModelRow, op: ModelOp) -> ModelReply {
                 row.phase = HeldRow
                 Changed
             },
-            _ => Stale,
+            triggers.Empty | triggers.WaitingRow | triggers.HeldRow | triggers.Finished => Stale,
         },
         Release => match row.phase {
             HeldRow => {
                 row.phase = WaitingRow
                 Changed
             },
-            _ => Unheld,
+            triggers.Empty
+                | triggers.WaitingRow
+                | triggers.RunningRow
+                | triggers.Finished => Unheld,
         },
         Cancel => {
             row.cancel = true
@@ -63,7 +74,10 @@ fn model_step(mut row: ModelRow, op: ModelOp) -> ModelReply {
             match row.phase {
                 RunningRow => (),
                 _ if row.cancel => (),
-                _ => return Stale,
+                triggers.Empty
+                    | triggers.WaitingRow
+                    | triggers.HeldRow
+                    | triggers.Finished => return Stale,
             }
             row.phase = Finished
             Changed
@@ -75,7 +89,7 @@ fn model_step(mut row: ModelRow, op: ModelOp) -> ModelReply {
             row.phase = Finished
             Changed
         },
-        _ => fail("trigger model: invalid row operation"),
+        triggers.Write | triggers.WriteUnlisted => fail("trigger model: invalid row operation"),
     }
 }
 
@@ -116,7 +130,12 @@ fn model_apply(mut tx: store.Tx, call: ModelCall) -> Result[ModelActual, Error] 
         WriteUnlisted => return Ok(Wrote(
             write(mut tx, entries.tables, empty_entries(), entries.entry, 0u64, AfterCommit)?,
         )),
-        _ => (),
+        triggers.Start
+            | triggers.HoldRun
+            | triggers.Release
+            | triggers.Cancel
+            | triggers.Finish
+            | triggers.FinishCancel => (),
     }
     let Some(pending) = view call.pending else {
         fail("trigger model: missing pending handle")
@@ -146,7 +165,7 @@ fn model_apply(mut tx: store.Tx, call: ModelCall) -> Result[ModelActual, Error] 
             finish_cancel(mut tx, entries.tables, pending)?
             Ok(Applied)
         },
-        _ => fail("trigger model: invalid row operation"),
+        triggers.Write | triggers.WriteUnlisted => fail("trigger model: invalid row operation"),
     }
 }
 
@@ -156,7 +175,25 @@ fn model_refusal(want: ModelReply, take got: Error) -> bool {
         (Stale, StaleAttempt) => true,
         (Unheld, NotHeld) => true,
         (Cancelling, CancelRequested) => true,
-        _ => false,
+        (
+            triggers.Written
+                | triggers.StartedRun
+                | triggers.Changed
+                | triggers.Unlisted
+                | triggers.Stale
+                | triggers.Unheld
+                | triggers.Cancelling,
+            triggers.Store(..)
+                | triggers.StaleAttempt
+                | triggers.MissingEntry
+                | triggers.AlreadyTriggerable
+                | triggers.AttemptLimit
+                | triggers.IndexLimit
+                | triggers.NotHeld
+                | triggers.CancelRequested
+                | triggers.NotDue
+                | triggers.WrongDiscipline
+        ) => false,
     }
 }
 
@@ -166,42 +203,66 @@ fn model_rows(law: ModelStore, snapshot: store.Snapshot) waits {
         if let Some(p) = slot.pending {
             let row = result.unwrap(pending_at(law.reader, snapshot, law.entries.tables, p.id))
             let end = result.unwrap(outcome(law.reader, snapshot, law.entries.tables, p.id))
-            match slot.expected.phase {
-                Finished => {
-                    if let Some(_) = row {
-                        fail("trigger model: finished row still pending")
-                    }
-                    match end {
-                        Some(Cancelled) if slot.expected.cancel => (),
-                        Some(Returned(raw)) if !slot.expected.cancel && list.len(raw) == 0u64 => (),
-                        _ => fail("trigger model: wrong terminal outcome"),
-                    }
-                },
-                phase => {
-                    expected_count += 1u64
-                    if let Some(_) = end {
-                        fail("trigger model: live row has an outcome")
-                    }
-                    let seen = option.unwrap(take row)
-                    let observed = match seen.stored.state {
-                        Waiting => WaitingRow,
-                        Running => RunningRow,
-                        Parked(Request(_, _, _, _)) => HeldRow,
-                        _ => fail("trigger model: unexpected revision hold"),
-                    }
-                    match (phase, observed) {
-                        (WaitingRow, WaitingRow) => (),
-                        (RunningRow, RunningRow) => (),
-                        (HeldRow, HeldRow) => (),
-                        _ => fail("trigger model: wrong row state"),
-                    }
-                    if seen.stored.attempt != slot.expected.attempt {
-                        fail("trigger model: wrong attempt number")
-                    }
-                    if seen.stored.cancel != slot.expected.cancel {
-                        fail("trigger model: wrong cancel mark")
-                    }
-                },
+            if let Finished = slot.expected.phase {
+                if let Some(_) = row {
+                    fail("trigger model: finished row still pending")
+                }
+                match end {
+                    Some(Cancelled) if slot.expected.cancel => (),
+                    Some(Returned(raw)) if !slot.expected.cancel && list.len(raw) == 0u64 => (),
+                    None
+                        | Some(
+                            triggers.BusinessError(..)
+                                | triggers.Returned(..)
+                                | triggers.Raised(..)
+                                | triggers.OutOfTime(..)
+                                | triggers.OutOfBytes(..)
+                                | triggers.Gone
+                                | triggers.Cancelled
+                                | triggers.Cap
+                                | triggers.ReplyMax(..),
+                        ) => fail("trigger model: wrong terminal outcome"),
+                }
+            } else {
+                let phase = slot.expected.phase
+                expected_count += 1u64
+                if let Some(_) = end {
+                    fail("trigger model: live row has an outcome")
+                }
+                let seen = option.unwrap(take row)
+                let observed = match seen.stored.state {
+                    Waiting => WaitingRow,
+                    Running => RunningRow,
+                    Parked(Request(_, _, _, _)) => HeldRow,
+                    triggers.Waiting
+                        | triggers.Running
+                        | triggers.Parked(
+                            triggers.Request(..) | triggers.Revision(..) | triggers.InDoubt(..),
+                        ) => fail("trigger model: unexpected revision hold"),
+                }
+                match (phase, observed) {
+                    (WaitingRow, WaitingRow) => (),
+                    (RunningRow, RunningRow) => (),
+                    (HeldRow, HeldRow) => (),
+                    (
+                        triggers.Empty
+                            | triggers.WaitingRow
+                            | triggers.RunningRow
+                            | triggers.HeldRow
+                            | triggers.Finished,
+                        triggers.Empty
+                            | triggers.WaitingRow
+                            | triggers.RunningRow
+                            | triggers.HeldRow
+                            | triggers.Finished
+                    ) => fail("trigger model: wrong row state"),
+                }
+                if seen.stored.attempt != slot.expected.attempt {
+                    fail("trigger model: wrong attempt number")
+                }
+                if seen.stored.cancel != slot.expected.cancel {
+                    fail("trigger model: wrong cancel mark")
+                }
             }
         }
     }
@@ -256,7 +317,16 @@ fn model_check(mut law: ModelStore, i: u64, op: ModelOp) waits {
                 (Unlisted, _) => fail("trigger model: write accepted an unlisted entry"),
                 (Unheld, _) => fail("trigger model: released an unheld row"),
                 (Cancelling, _) => fail("trigger model: held a cancelling row"),
-                _ => fail("trigger model: unexpected commit"),
+                (
+                    triggers.Written
+                        | triggers.StartedRun
+                        | triggers.Changed
+                        | triggers.Unlisted
+                        | triggers.Stale
+                        | triggers.Unheld
+                        | triggers.Cancelling,
+                    _
+                ) => fail("trigger model: unexpected commit"),
             }
             result.unwrap(store.durable(mut law.db, ticket))
         },
@@ -268,7 +338,14 @@ fn model_check(mut law: ModelStore, i: u64, op: ModelOp) waits {
                 fail("trigger model: refusal committed")
             }
         },
-        _ => fail("trigger model: unexpected store result"),
+        Ok(
+            store.Committed(..)
+                | store.Aborted(Undone(value: _, ticket: None | Some(..)))
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => fail("trigger model: unexpected store result"),
     }
     model_rows(law, store.snapshot(law.db))
 }
@@ -288,7 +365,19 @@ pub fn check_trigger_model(tasks: Tasks, seed: u64) waits {
     result.unwrap(allow(mut allowed, target))
     match allow(mut allowed, target) {
         Error(AlreadyTriggerable) => (),
-        _ => fail("trigger model: duplicate allow must return AlreadyTriggerable"),
+        Ok(..)
+            | Error(
+                triggers.Store(..)
+                    | triggers.StaleAttempt
+                    | triggers.MissingEntry
+                    | triggers.AlreadyTriggerable
+                    | triggers.AttemptLimit
+                    | triggers.IndexLimit
+                    | triggers.NotHeld
+                    | triggers.CancelRequested
+                    | triggers.NotDue
+                    | triggers.WrongDiscipline,
+            ) => fail("trigger model: duplicate allow must return AlreadyTriggerable"),
     }
     let mut slots: List[ModelSlot] = list.new()
     for _ in 0 .. 3u64 {
@@ -330,7 +419,10 @@ pub fn check_trigger_model(tasks: Tasks, seed: u64) waits {
         let op = match std.sim.world.pick(mut plan, 7u64) {
             0u64 => match law.slots[i].expected.phase {
                 Finished => Write,
-                _ => WriteUnlisted
+                triggers.Empty
+                    | triggers.WaitingRow
+                    | triggers.RunningRow
+                    | triggers.HeldRow => WriteUnlisted
             },
             1u64 => Start,
             2u64 => HoldRun,
