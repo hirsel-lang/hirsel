@@ -81,6 +81,38 @@ fn show_part(mut out: Bytes, label: String, at: u64, node: u64) {
     ir.put_word_le(mut out, node)
 }
 
+// Where a packed row or a part of one keeps its words: from lane `first` on.
+type ShownLanes {
+    row: data_schema.ListPacking,
+    first: u64,
+}
+
+// The byte offset and the node of part `t`, at word `at` of its parent.
+fn show_held(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut s: ShowPlan,
+    t: u32,
+    at: u64,
+    level: u64,
+    packing: Option[ShownLanes],
+) -> (u64, u64) {
+    let Some(p) = packing else {
+        return (8 * at, show_type(m, c, mut s, t, level))
+    }
+    let lane = p.row.lanes[p.first + at]
+    let offset = lane.offset - p.row.lanes[p.first].offset
+    let whole = scalar_kind(t) != None || level > DETAIL_LEVELS
+    let node = if whole {
+        show_type(m, c, mut s, t, level)
+    } else {
+        let part = ShownLanes(row: clone(p.row), first: p.first + at)
+        let row = show_row(m, c, mut s, t, level, Some(take part))
+        show_node(mut s, take row)
+    }
+    (offset, node)
+}
+
 fn show_fields(
     m: source.syntax.Module,
     c: check.Checked,
@@ -89,7 +121,7 @@ fn show_fields(
     fields: source.syntax.Range,
     start: u64,
     level: u64,
-    packing: Option[data_schema.ListPacking],
+    packing: Option[ShownLanes],
 ) {
     let mut at = start
     ir.put_word_le(mut out, check.high(fields) - check.low(fields))
@@ -101,21 +133,16 @@ fn show_fields(
             check.token_text(m, name)
         }
         let t = c.field_ty[j]
-        let node = show_type(m, c, mut s, t, level + 1)
-        let offset = match packing {
-            Some(row) => row.lanes[j - check.low(fields)].offset,
-            None => 8 * at,
-        }
+        let (offset, node) = show_held(m, c, mut s, t, at, level + 1, packing)
         show_part(mut out, label, offset, node)
         at += words(m, c, t)
     }
 }
 
-// A tagged native value keeps its case number in its first word.
-fn show_cases(count: u64) -> Bytes {
+// A tagged native value keeps its case number first, in a word unless a packed row holds it.
+fn show_cases(count: u64, width: u64) -> Bytes {
     let mut out: Bytes = ir.copy_bytes(b"\x07\x01")
     let offset: u64 = 0
-    let width: u64 = 8
     ir.put_word_le(mut out, offset)
     ir.put_word_le(mut out, width)
     ir.put_byte(mut out, 1)
@@ -168,7 +195,7 @@ fn show_row(
     mut s: ShowPlan,
     t: u32,
     level: u64,
-    packing: Option[data_schema.ListPacking],
+    packing: Option[ShownLanes],
 ) -> Bytes {
     if let Some(kind) = scalar_kind(t) {
         let mut out: Bytes = ir.copy_bytes(b"\x01")
@@ -185,7 +212,7 @@ fn show_row(
         return text_node("[secret]")
     }
     if t == types.FLOAT_ERROR {
-        let mut out = show_cases(2)
+        let mut out = show_cases(2, 8)
         show_case(mut out, "NaN", None)
         show_case(mut out, "OutOfRange", None)
         return out
@@ -218,13 +245,13 @@ fn show_row(
         types.SecretOf(_) => text_node("[secret]"),
         types.CallableOf(..) | types.StaticFnOf(_) => text_node("<fn>"),
         types.OptionOf(inner) => {
-            let mut out = show_cases(2)
+            let mut out = show_cases(2, 8)
             show_case(mut out, "None", None)
             show_case(mut out, "Some", Some(show_type(m, c, mut s, inner, level + 1)))
             out
         },
         types.ResultOf(ok: ok, err: err) => {
-            let mut out = show_cases(2)
+            let mut out = show_cases(2, 8)
             show_case(mut out, "Ok", Some(show_type(m, c, mut s, ok, level + 1)))
             show_case(mut out, "Error", Some(show_type(m, c, mut s, err, level + 1)))
             out
@@ -235,13 +262,10 @@ fn show_row(
             show_text(mut out, "")
             ir.put_word_le(mut out, list.len(items))
             let mut at = 0u64
-            for i in 0u64 .. list.len(items) {
-                let offset = match packing {
-                    Some(row) => row.lanes[i].offset,
-                    None => 8 * at,
-                }
-                show_part(mut out, "", offset, show_type(m, c, mut s, items[i], level + 1))
-                at += words(m, c, items[i])
+            for item in items {
+                let (offset, node) = show_held(m, c, mut s, item, at, level + 1, packing)
+                show_part(mut out, "", offset, node)
+                at += words(m, c, item)
             }
             out
         },
@@ -261,7 +285,8 @@ fn show_row(
                 c,
                 el,
             ) && int.widen(el) >= types.FIRST_COMPOSITE && level < DETAIL_LEVELS {
-                let row = show_row(m, c, mut s, el, level + 1, Some(take layout))
+                let lanes = ShownLanes(row: take layout, first: 0)
+                let row = show_row(m, c, mut s, el, level + 1, Some(take lanes))
                 show_node(mut s, take row)
             } else {
                 show_type(m, c, mut s, el, level + 1)
@@ -289,7 +314,13 @@ fn show_row(
             if def.sealed || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
                 return text_node(ir.cat3("<", check.token_text(m, def.name), ">"))
             }
-            let mut out = show_cases(check.high(def.variants) - check.low(def.variants))
+            let mut out = show_cases(
+                check.high(def.variants) - check.low(def.variants),
+                match packing {
+                    Some(p) => p.row.lanes[p.first].width,
+                    None => 8,
+                },
+            )
             for v in check.low(def.variants) .. check.high(def.variants) {
                 show_text(mut out, check.token_text(m, m.variants[v].name))
                 ir.put_byte(mut out, 0)

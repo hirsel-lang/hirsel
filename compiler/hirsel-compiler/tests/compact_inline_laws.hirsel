@@ -1366,7 +1366,7 @@ fn dense_scalar_tuple_lists_keep_layout_and_read_abi() -> Result[(), ()] {
     let Some(padded) = types.element(c.tys, padded_list) else {
         fail("missing padded element")
     }
-    assert(option.is_none(data_schema.list_packing(m, c, padded)))
+    assert(ci_lanes(data_schema.list_packing(m, c, padded)) == "16: 0+8 8+4 12+2 14+2")
     let (_, x86, arm) = ci_check_plan_x86_and_arm(source, "read_pairs")
     assert(ci_has_narrow_load(x86, 2, false))
     assert(ci_has_narrow_load_arm(arm, 2, false))
@@ -1374,6 +1374,413 @@ fn dense_scalar_tuple_lists_keep_layout_and_read_abi() -> Result[(), ()] {
     let ran = rn_run_object(source)
     assert(ran.result == Some([42]) && ran.leaked == 0)
     Ok(())
+}
+
+// The stride, then the offset and width of each lane.
+fn ci_lanes(packing: Option[data_schema.ListPacking]) -> String {
+    let Some(row) = packing else {
+        return "words"
+    }
+    let mut out = "\(row.stride):"
+    for lane in row.lanes {
+        string.push(mut out, " \(lane.offset)+\(lane.width)")
+    }
+    out
+}
+
+fn ci_enum(name: String, count: u64) -> String {
+    let mut out = "type \(name): key = "
+    for i in 0u64 .. count {
+        if i != 0 {
+            string.push(mut out, " | ")
+        }
+        string.push(mut out, "\(name)\(i)")
+    }
+    string.push(mut out, "\n")
+    out
+}
+
+// Each lane starts where the one before it ends, so no byte of a row goes unwritten.
+@test
+fn narrow_rows_pack_and_other_rows_keep_words() {
+    let types_text =
+        #|type Kind = Move | Join | Drop | Keep
+        #|type Held = Empty | Full(u8)
+        #|type Inner { b: u8, c: u16 }
+        #|type Pair { x: u8, y: Kind }
+        #|
+    let mut decls = "\(types_text)\(ci_enum("Byte", 256))\(ci_enum("Wide", 257))"
+    let cases: List[
+        (String, String),
+    ] = [
+        ("kind: Kind, p1: u16, p2: u32", "8: 0+2 2+2 4+4"),
+        ("a: Kind, inner: Inner, d: u32", "8: 0+1 1+1 2+2 4+4"),
+        ("a: u8, inner: (Kind, Pair), d: u32", "8: 0+1 1+1 2+1 3+1 4+4"),
+        ("a: Byte, b: u8", "2: 0+1 1+1"),
+        ("a: Wide, b: u8", "4: 0+2 2+2"),
+        ("a: u8, b: Wide", "4: 0+2 2+2"),
+        ("a: i8, b: i32", "8: 0+4 4+4"),
+        ("a: u8, b: u8, c: u32", "8: 0+2 2+2 4+4"),
+        ("a: u32, b: u8, c: u8, d: u8", "8: 0+4 4+1 5+1 6+2"),
+        ("a: u32, b: f32, c: Kind", "12: 0+4 4+4 8+4"),
+        ("a: f32, b: u64, c: u32", "words"),
+        ("a: Kind", "1: 0+1"),
+        ("a: Kind, b: u64", "words"),
+        ("a: Held, b: u8", "words"),
+        ("a: Kind, b: String", "words"),
+        ("a: Kind, b: List[u8]", "words"),
+        ("a: Kind, b: Option[u8]", "words"),
+        ("a: Kind, b: ()", "words"),
+        ("a: f64, b: f64", "words"),
+    ]
+    let mut reads = ""
+    for i in 0u64 .. list.len(cases) {
+        string.push(mut decls, "type Row\(i) { \(cases[i].0) }\n")
+        string.push(mut reads, "fn read\(i)(xs: List[Row\(i)]) -> u64 { list.len(xs) }\n")
+    }
+    let source = "\(decls)\(reads)fn kinds(xs: List[Kind]) -> u64 { list.len(xs) }\nfn main() -> u64 { 0 }\n"
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source)), 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("check failed: \(r.message)"),
+    }
+    for i in 0u64 .. list.len(cases) {
+        let el = option.unwrap(types.element(c.tys, c.signatures[i].params[0]))
+        let packing = data_schema.list_packing(m, c, el)
+        let got = ci_lanes(packing)
+        if got != cases[i].1 {
+            fail("\(cases[i].0) lies at \(got)")
+        }
+        if let Some(row) = packing {
+            let mut end = 0u64
+            for lane in row.lanes {
+                assert(lane.offset == end && lane.offset % lane.width == 0)
+                end += lane.width
+            }
+            assert(end == row.stride && row.stride % row.align == 0)
+        }
+    }
+    // A bare enum element still takes a word.
+    let el = option.unwrap(types.element(c.tys, c.signatures[list.len(cases)].params[0]))
+    assert(option.is_none(data_schema.list_packing(m, c, el)))
+}
+
+type CiKind: key = CiMove | CiJoin | CiDrop | CiKeep
+
+type CiOp: key {
+    kind: CiKind,
+    p1: u16,
+    p2: u32
+}
+
+type CiInner: key {
+    b: i8,
+    c: i16
+}
+
+type CiDeep: key {
+    a: CiKind,
+    inner: CiInner,
+    d: u32,
+    e: bool
+}
+
+fn ci_op(x: u64) -> CiOp {
+    let kinds: Inline[CiKind, 4] = [CiMove, CiJoin, CiDrop, CiKeep]
+    CiOp(
+        kind: kinds[x & 3],
+        p1: int.truncate(int.wrapping_mul(x, 7919)),
+        p2: int.truncate(int.wrapping_mul(x, 2654435761)),
+    )
+}
+
+fn ci_deep(x: u64) -> CiDeep {
+    let kinds: Inline[CiKind, 4] = [CiMove, CiJoin, CiDrop, CiKeep]
+    let inner = CiInner(
+        b: int.truncate(int.wrapping_mul(x, 37)),
+        c: int.truncate(int.wrapping_mul(x, 40503)),
+    )
+    CiDeep(
+        a: kinds[(x >> 2) & 3],
+        inner: inner,
+        d: int.truncate(int.wrapping_mul(x, 2246822519)),
+        e: x % 3 == 0,
+    )
+}
+
+fn ci_bump(mut op: CiOp) {
+    op.kind = CiDrop
+    op.p2 = ~op.p2
+}
+
+fn ci_lower(mut inner: CiInner) {
+    inner.b = -128
+}
+
+// Runs one operation on packed rows and on the numbers they were made from.
+@test
+fn packed_rows_follow_a_list_of_whole_words() {
+    let mut ops: List[CiOp] = list.new()
+    let mut deep: List[CiDeep] = list.new()
+    let mut want: List[u64] = list.new()
+    let mut x = 0x9e3779b97f4a7c15u64
+    for step in 0u64 .. 4000 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        let n = list.len(want)
+        let key = x >> 20
+        match x % 8 {
+            0 | 1 | 2 | 3 => {
+                list.push(mut ops, ci_op(key))
+                list.push(mut deep, ci_deep(key))
+                list.push(mut want, key)
+            },
+            4 => {
+                let old = list.pop(mut want)
+                assert(
+                    list.pop(mut ops)
+                        == match old {
+                            Some(k) => Some(ci_op(k)),
+                            None => None,
+                        },
+                )
+                assert(
+                    list.pop(mut deep)
+                        == match old {
+                            Some(k) => Some(ci_deep(k)),
+                            None => None,
+                        },
+                )
+            },
+            5 if n > 0 => {
+                let at = key % n
+                let old = list.set(mut want, at, key)
+                assert(list.set(mut ops, at, ci_op(key)) == ci_op(old))
+                assert(list.set(mut deep, at, ci_deep(key)) == ci_deep(old))
+            },
+            6 if n > 4 => {
+                list.copy_within(mut want, 1, 0, n / 2)
+                list.copy_within(mut ops, 1, 0, n / 2)
+                list.copy_within(mut deep, 1, 0, n / 2)
+            },
+            _ => if n > 0 {
+                let at = key % n
+                match list.get(ops, at) {
+                    Some(row) => assert(row == ci_op(want[at])),
+                    None => fail("no row"),
+                }
+                match list.get(deep, at) {
+                    Some(row) => assert(row == ci_deep(want[at])),
+                    None => fail("no row"),
+                }
+                assert(option.is_none(list.get(ops, n)))
+            },
+        }
+        if step % 256 == 0 {
+            // The same rows from other storage are equal as bytes too.
+            let mut again: List[CiOp] = list.new()
+            let mut other: List[CiDeep] = list.new()
+            for k in want {
+                list.push(mut again, ci_op(k))
+                list.push(mut other, ci_deep(k))
+            }
+            assert(again == ops && other == deep)
+            assert(clone(ops) == ops && clone(deep) == deep)
+        }
+    }
+    let n = list.len(want)
+    assert(n > 100)
+    for i in 0u64 .. n {
+        ci_bump(mut ops[i])
+        ci_lower(mut deep[i].inner)
+        deep[i].e = !deep[i].e
+    }
+    let mut seen: Map[CiOp, u64] = map.new()
+    for i in 0u64 .. n {
+        let mut op = ci_op(want[i])
+        ci_bump(mut op)
+        let mut row = ci_deep(want[i])
+        ci_lower(mut row.inner)
+        row.e = !row.e
+        assert(ops[i] == op && deep[i] == row)
+        assert(ops[i].p1 == op.p1 && deep[i].inner.c == row.inner.c && deep[i].d == row.d)
+        let dropped = match ops[i].kind {
+            CiDrop => true,
+            CiMove | CiJoin | CiKeep => false,
+        }
+        assert(dropped)
+        map.insert(mut seen, ops[i], want[i])
+        match map.get(seen, op) {
+            Some(key) => assert(key == want[i]),
+            None => fail("no key"),
+        }
+    }
+    let mut at = n / 3
+    for op in list.slice(ops, n / 3, n) {
+        assert(op == ops[at])
+        at += 1
+    }
+    assert(at == n)
+    list.fill(mut ops, 9, ci_op(6))
+    assert(list.len(ops) == n + 9 && ops[n] == ci_op(6) && ops[n + 8] == ci_op(6))
+}
+
+fn ci_code(ran: RnRan) -> u64 {
+    match ran.result {
+        Some(words) => if list.len(words) == 1 {
+            words[0]
+        } else {
+            0
+        },
+        None => 0,
+    }
+}
+
+// The evaluator runs the lowered bodies the native backends take.
+@test
+fn packed_rows_agree_in_the_evaluator() {
+    let head = ci_enum("Wide", 257)
+    let rest =
+        #|type Kind: key = Move | Join | Drop | Keep
+        #|type Inner: key { b: i8, c: u16 }
+        #|type Op: key { kind: Kind, p1: u16, p2: u32 }
+        #|type Deep: key { a: Kind, inner: Inner, d: u32 }
+        #|type Far: key { w: Wide, b: u8 }
+        #|fn code(k: Kind) -> u64 { match k { Move => 1, Join => 2, Drop => 3, Keep => 4 } }
+        #|fn same(a: List[Op], b: List[Op]) -> bool { a == b }
+        #|pub fn main() -> i64 {
+        #|    let mut ops: List[Op] = [Op(kind: Keep, p1: 65535, p2: 4294967295)]
+        #|    list.push(mut ops, Op(kind: Join, p1: 1, p2: 2))
+        #|    if code(ops[0].kind) != 4 || code(ops[1].kind) != 2 { return 1 }
+        #|    if ops[0].p1 != 65535 || ops[0].p2 != 4294967295 || ops[1].p1 != 1 { return 2 }
+        #|    ops[0].kind = Drop
+        #|    if ops[0] != Op(kind: Drop, p1: 65535, p2: 4294967295) { return 3 }
+        #|    let twin: List[Op] = [Op(kind: Drop, p1: 65535, p2: 4294967295), Op(kind: Join, p1: 1, p2: 2)]
+        #|    if !same(ops, twin) { return 4 }
+        #|    let mut keys: Map[List[Op], u64] = map.new()
+        #|    map.insert(mut keys, clone(ops), 7)
+        #|    match map.get(keys, twin) { Some(v) => if v != 7 { return 5 }, None => { return 5 } }
+        #|    let mut deep: List[Deep] = [Deep(a: Join, inner: Inner(b: -1, c: 60000), d: 5)]
+        #|    deep[0].inner.b = -128
+        #|    if deep[0] != Deep(a: Join, inner: Inner(b: -128, c: 60000), d: 5) { return 6 }
+        #|    if deep[0].inner != Inner(b: -128, c: 60000) { return 7 }
+        #|    let far: List[Far] = [Far(w: Wide0, b: 255), Far(w: Wide255, b: 1), Far(w: Wide256, b: 2)]
+        #|    if far[2].w != Wide256 || far[2].w == far[0].w || far[1].w != Wide255 { return 8 }
+        #|    if far[0].b != 255 || far[2].b != 2 { return 9 }
+        #|    42
+        #|}
+    let ran = rn_run_object("\(head)\(rest)")
+    let code = ci_code(ran)
+    assert(code == 42 && ran.leaked == 0, "evaluator returned \(code), leaked \(ran.leaked)")
+}
+
+// Every way to write a field of a packed row reaches the row.
+@test
+fn writes_to_packed_rows_reach_the_row() {
+    let source =
+        #|type Kind: key = Move | Join | Drop | Keep
+        #|type Tag: key { k: Kind, n: u8 }
+        #|type Op: key { kind: Kind, p1: u16, p2: u32 }
+        #|type Row: key { tag: Tag, wide: u32, last: Kind }
+        #|const TABLE: Inline[Op, 2] = [Op(kind: Keep, p1: 65535, p2: 4294967295), Op(kind: Join, p1: 1, p2: 2)]
+        #|fn flip(mut k: Kind) {
+        #|    k = match k {
+        #|        Move => Keep,
+        #|        Join => Drop,
+        #|        Drop => Join,
+        #|        Keep => Move,
+        #|    }
+        #|}
+        #|fn retag(mut t: Tag, k: Kind) {
+        #|    t.k = k
+        #|    t.n += 1
+        #|}
+        #|fn total(ops: List[Op]) -> u64 {
+        #|    let mut n = 0u64
+        #|    for op in ops {
+        #|        n = n * 7 + int.widen(op.p1) + int.widen(op.p2)
+        #|        if let Drop = op.kind {
+        #|            n += 1
+        #|        }
+        #|    }
+        #|    n
+        #|}
+        #|fn pick(i: u64) -> Kind {
+        #|    match i % 4 {
+        #|        0 => Move,
+        #|        1 => Join,
+        #|        2 => Drop,
+        #|        _ => Keep,
+        #|    }
+        #|}
+        #|fn sweep(seed: u64) -> u64 {
+        #|    let mut ops: List[Op] = list.new()
+        #|    let mut rows: List[Row] = list.new()
+        #|    let mut cols: Columns[Op] = columns.new()
+        #|    for i in 0u64 .. 8 {
+        #|        let op = Op(kind: pick(seed + i), p1: int.truncate(65535 - i), p2: int.truncate(i + 4294967288))
+        #|        list.push(mut ops, op)
+        #|        columns.push(mut cols, op)
+        #|        list.push(mut rows, Row(tag: Tag(k: pick(i), n: int.truncate(200 + i)), wide: op.p2, last: Keep))
+        #|    }
+        #|    ops[1].kind = Drop
+        #|    if ops[1] != Op(kind: Drop, p1: 65534, p2: 4294967289) { return 1 }
+        #|    ops[2].kind = pick(seed + 3)
+        #|    if ops[2].kind != Keep || ops[2].p1 != 65533 { return 2 }
+        #|    flip(mut ops[2].kind)
+        #|    if ops[2] != Op(kind: Move, p1: 65533, p2: 4294967290) { return 3 }
+        #|    rows[3].tag.k = Join
+        #|    rows[3].last = Drop
+        #|    if rows[3] != Row(tag: Tag(k: Join, n: 203), wide: 4294967291, last: Drop) { return 4 }
+        #|    retag(mut rows[3].tag, Move)
+        #|    if rows[3] != Row(tag: Tag(k: Move, n: 204), wide: 4294967291, last: Drop) { return 5 }
+        #|    rows[4].tag = Tag(k: Drop, n: 9)
+        #|    rows[4].wide ^= 1
+        #|    if rows[4] != Row(tag: Tag(k: Drop, n: 9), wide: 4294967293, last: Keep) { return 6 }
+        #|    let old = replace(mut rows[4].tag.k, Join)
+        #|    if old != Drop || rows[4].tag != Tag(k: Join, n: 9) { return 7 }
+        #|    let was = replace(mut ops[5].kind, Move)
+        #|    if was != Join || ops[5].kind != Move || ops[5].p1 != 65530 { return 8 }
+        #|    cols.kind[6] = Join
+        #|    if cols.kind[6] != Join || cols.p1[6] != 65529 || cols.kind[7] != pick(seed + 7) { return 9 }
+        #|    flip(mut cols.kind[6])
+        #|    cols.p2[6] = 5
+        #|    if columns.get(cols, 6) != Some(Op(kind: Drop, p1: 65529, p2: 5)) { return 10 }
+        #|    list.swap(mut ops, 0, 1)
+        #|    if ops[0].kind != Drop || ops[1].kind != pick(seed) { return 11 }
+        #|    list.copy_within(mut ops, 0, 4, 2)
+        #|    if ops[4] != ops[0] || ops[5] != ops[1] { return 12 }
+        #|    let more: List[Op] = [TABLE[0], TABLE[1]]
+        #|    list.append(mut ops, more)
+        #|    if ops[8] != TABLE[0] || ops[9].kind != Join || total(inline.as_list(TABLE)) != 30065229813 { return 13 }
+        #|    list.fill(mut ops, 2, Op(kind: Keep, p1: 3, p2: 4))
+        #|    if ops[11] != Op(kind: Keep, p1: 3, p2: 4) || list.len(ops) != 12 { return 14 }
+        #|    let few: Inline[Op, 3] = [ops[8], ops[9], ops[0]]
+        #|    if total(inline.as_list(few)) != total(inline.as_list(TABLE)) * 7 + 65534 + 4294967289 + 1 { return 15 }
+        #|    let mut pairs: Map[u64, Op] = map.new()
+        #|    map.insert(mut pairs, 1, ops[9])
+        #|    match map.get(pairs, 1) {
+        #|        Some(op) => if op.kind != Join || op.p2 != 2 { return 16 },
+        #|        None => { return 16 },
+        #|    }
+        #|    let mut both: List[(Kind, Tag, u32)] = [(Keep, Tag(k: Join, n: 255), 4294967295)]
+        #|    both[0].0 = Join
+        #|    both[0].1.k = Drop
+        #|    if both[0] != (Join, Tag(k: Drop, n: 255), 4294967295) { return 17 }
+        #|    list.sort_stable(mut ops, by_wide)
+        #|    if ops[0].p2 != 2 || ops[0].kind != Join || ops[1].kind != Keep { return 18 }
+        #|    42
+        #|}
+        #|fn by_wide(a: Op, b: Op) -> Order {
+        #|    if a.p2 < b.p2 { Less } else if a.p2 > b.p2 { Greater } else { Equal }
+        #|}
+        #|pub fn main() -> i64 { int.narrow(sweep(0)) }
+    let code = ci_code(rn_run_object(source))
+    assert(code == 42, "evaluator returned \(code)")
 }
 
 // A map keeps each key and value in whole words even when a list packs the same pair.
@@ -1421,17 +1828,48 @@ fn ci_shown_word(vm: RnVm, at: u64) -> u64 {
     list.word_le::[u64](rn_bytes_from(vm, at, 8), 0)
 }
 
+fn ci_shown_text(vm: RnVm, at: u64) -> String {
+    match string.from_utf8(rn_bytes_from(vm, at + 8, ci_shown_word(vm, at))) {
+        Ok(take text) => text,
+        Error(_) => fail("not text"),
+    }
+}
+
+// The end of the parts whose count lies at `at`.
+fn ci_parts_end(vm: RnVm, at: u64) -> u64 {
+    let mut part = at + 8
+    for _ in 0u64 .. ci_shown_word(vm, at) {
+        part += 17
+            + if rn_byte(vm, part) == 0 {
+                0
+            } else {
+                8 + ci_shown_word(vm, part + 1)
+            }
+    }
+    part
+}
+
+// The end of `count` cases at `at`.
+fn ci_cases_end(vm: RnVm, at: u64, count: u64) -> u64 {
+    let mut end = at
+    for _ in 0u64 .. count {
+        end = ci_parts_end(vm, end + 9 + ci_shown_word(vm, end))
+    }
+    end
+}
+
 // The value at `at` as node `id` of the Show program at `program` describes it, for lists,
-// unlabelled tuples and unsigned scalars.
+// records, tuples, unsigned scalars and enums.
 fn ci_shown(vm: RnVm, program: u64, id: u64, at: u64) -> String {
     let mut node = program + 24
     for _ in 0u64 .. id {
-        node += match rn_byte(vm, node) {
-            0 => 9 + ci_shown_word(vm, node + 1),
-            1 => 2,
-            3 => 17,
-            5 => 9,
-            6 => 17 + 17 * ci_shown_word(vm, node + 9),
+        node = match rn_byte(vm, node) {
+            0 => node + 9 + ci_shown_word(vm, node + 1),
+            1 => node + 2,
+            3 => node + 17,
+            5 => node + 9,
+            6 => ci_parts_end(vm, node + 9 + ci_shown_word(vm, node + 1)),
+            7 => ci_cases_end(vm, node + 27, ci_shown_word(vm, node + 19)),
             kind => fail("node \(kind)"),
         }
     }
@@ -1464,19 +1902,33 @@ fn ci_shown(vm: RnVm, program: u64, id: u64, at: u64) -> String {
         },
         5 => ci_shown(vm, program, ci_shown_word(vm, node + 1), ci_shown_word(vm, at)),
         6 => {
-            assert(ci_shown_word(vm, node + 1) == 0)
-            let mut out = "("
-            for i in 0u64 .. ci_shown_word(vm, node + 9) {
+            let mut out = "\(ci_shown_text(vm, node + 1))("
+            let mut part = node + 9 + ci_shown_word(vm, node + 1)
+            let count = ci_shown_word(vm, part)
+            part += 8
+            for i in 0u64 .. count {
                 if i != 0 {
                     string.push(mut out, ", ")
                 }
-                let part = node + 17 + 17 * i
-                assert(rn_byte(vm, part) == 0)
+                if rn_byte(vm, part) != 0 {
+                    string.push(mut out, "\(ci_shown_text(vm, part + 1)): ")
+                    part += 8 + ci_shown_word(vm, part + 1)
+                }
                 let field = at + ci_shown_word(vm, part + 1)
                 string.push(mut out, ci_shown(vm, program, ci_shown_word(vm, part + 9), field))
+                part += 17
             }
             string.push(mut out, ")")
             out
+        },
+        7 => {
+            let tag = at + ci_shown_word(vm, node + 2)
+            let mut which = 0u64
+            for k in 0u64 .. ci_shown_word(vm, node + 10) {
+                which |= rn_byte(vm, tag + k) << (8 * k)
+            }
+            assert(which < ci_shown_word(vm, node + 19), "case \(which)")
+            ci_shown_text(vm, ci_cases_end(vm, node + 27, which))
         },
         kind => fail("value \(kind)"),
     }
@@ -1484,7 +1936,7 @@ fn ci_shown(vm: RnVm, program: u64, id: u64, at: u64) -> String {
 
 // The failure text reads the same bytes the list wrote, packed or not.
 @test
-fn unwrap_text_reads_tuples_where_their_list_keeps_them() {
+fn unwrap_text_reads_rows_where_their_list_keeps_them() {
     for (
         row,
         rows,
@@ -1493,12 +1945,31 @@ fn unwrap_text_reads_tuples_where_their_list_keeps_them() {
         ("(u32, u32)", "[(1, 2), (3, 4), (5, 6)]", "[(1, 2), (3, 4), (5, 6)]"),
         ("(u8, u32, u16)", "[(1, 2, 3), (4, 5, 6)]", "[(1, 2, 3), (4, 5, 6)]"),
         ("(u64, u16)", "[(1, 2), (3, 4)]", "[(1, 2), (3, 4)]"),
+        (
+            "Op",
+            "[Op(kind: Keep, p1: 2, p2: 3), Op(kind: Join, p1: 5, p2: 6)]",
+            "[Op(kind: Keep, p1: 2, p2: 3), Op(kind: Join, p1: 5, p2: 6)]",
+        ),
+        (
+            "Deep",
+            "[Deep(a: Drop, inner: Inner(b: 1, c: 2), d: 3), Deep(a: Move, inner: Inner(b: 4, c: 5), d: 6)]",
+            "[Deep(a: Drop, inner: Inner(b: 1, c: 2), d: 3), Deep(a: Move, inner: Inner(b: 4, c: 5), d: 6)]",
+        ),
+        (
+            "(u16, (Kind, u8))",
+            "[(1, (Keep, 2)), (3, (Join, 4))]",
+            "[(1, (Keep, 2)), (3, (Join, 4))]",
+        ),
     ] {
         let rest =
             #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
             #|    let _ = result.unwrap(failed())
             #|    Ok(())
             #|}
+            #|type Kind = Move | Join | Drop | Keep
+            #|type Op { kind: Kind, p1: u16, p2: u32 }
+            #|type Inner { b: u8, c: u16 }
+            #|type Deep { a: Kind, inner: Inner, d: u32 }
         let make = "fn rows() -> List[\(row)] { \(rows) }\n"
         let fails = "fn failed() -> Result[(), List[\(row)]] waits { Error(rows()) }\n"
         let source = "\(make)\(fails)\(rest)"

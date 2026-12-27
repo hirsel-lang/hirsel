@@ -107,7 +107,7 @@ fn compile_plan(
         Some(
             Closed(ty: result_ty, layouts: result_layouts),
         ) => node(m, c, result_layouts, mut builder, result_ty)?,
-        Some(Direct(result_ty)) => direct_node(m, c, mut builder, result_ty, false)?,
+        Some(Direct(result_ty)) => direct_node(m, c, mut builder, result_ty)?,
         None => 0u32,
     }
     let mut hooks: List[source.plan.Hook] = ir.empty_list()
@@ -147,7 +147,7 @@ fn compile_plan(
 type Builder {
     nodes: List[source.plan.Node],
     seen: Map[u32, u32],
-    direct: Map[(u32, bool), u32],
+    direct: Map[u32, u32],
 }
 
 // Read the exact tag emitted by closed.measure, including the niche shared
@@ -388,7 +388,10 @@ pkg type ListLane: plain {
 pkg type ListPacking {
     stride: u64,
     align: u64,
-    lanes: List[ListLane]
+    // One lane for each word of the value, in word order.
+    lanes: List[ListLane],
+    // The first lane of each field.
+    fields: List[u64]
 }
 
 pkg fn scalar_width(t: u32) -> u64 {
@@ -405,49 +408,215 @@ pkg fn scalar_width(t: u32) -> u64 {
     }
 }
 
-// List storage only. A row is dense when neither a field nor the next row needs padding.
-pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[ListPacking] {
+// The unsigned scalar that holds the case number of a sum whose variants have no fields.
+pkg fn case_scalar(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[u32] {
     if int.widen(t) < types.FIRST_COMPOSITE {
-        if types.inline_packed_width(t) == 0 {
+        return None
+    }
+    let types.SumOf(x) = c.tys[int.widen(t)] else {
+        return None
+    }
+    let def = view m.sums[int.widen(x)]
+    if def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+        return None
+    }
+    let count = check.high(def.variants) - check.low(def.variants)
+    if count == 0 {
+        return None
+    }
+    for v in check.low(def.variants) .. check.high(def.variants) {
+        if m.variants[v].fields.len != 0 {
             return None
         }
-        let w = scalar_width(t)
-        return Some(ListPacking(stride: w, align: w, lanes: [ListLane(ty: t, offset: 0, width: w)]))
     }
-    let mut field_types: List[u32] = list.new()
+    if count <= 256 {
+        Some(types.U8)
+    } else if count <= 65536 {
+        Some(types.U16)
+    } else {
+        Some(types.U32)
+    }
+}
+
+fn row_parts(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[List[u32]] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let mut parts: List[u32] = list.new()
     if let RecordOf(r) = c.tys[int.widen(t)] {
         let def = view m.records[int.widen(r)]
         if def.is_resource || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
             return None
         }
         for i in check.low(def.fields) .. check.high(def.fields) {
-            list.push(mut field_types, c.field_ty[i])
+            list.push(mut parts, c.field_ty[i])
         }
     } else if let TupleOf(..) = c.tys[int.widen(t)] {
         for ty in types.payload(m, c.tys, c.field_ty, t, 0) {
-            list.push(mut field_types, ty)
+            list.push(mut parts, ty)
         }
     } else {
         return None
     }
-    let mut lanes: List[ListLane] = list.new()
-    let mut at = 0u64
-    let mut align = 1u64
-    for ty in field_types {
-        let w = scalar_width(ty)
-        if w == 0 || at % w != 0 {
+    if list.is_empty(parts) {
+        None
+    } else {
+        Some(take parts)
+    }
+}
+
+// Adds a lane at the first aligned offset for each scalar and case number in `t`.
+fn add_lanes(m: source.syntax.Module, c: check.Checked, t: u32, mut lanes: List[ListLane]) -> bool {
+    if let Some(parts) = row_parts(m, c, t) {
+        for ty in parts {
+            if !add_lanes(m, c, ty, mut lanes) {
+                return false
+            }
+        }
+        return true
+    }
+    let ty = match case_scalar(m, c, t) {
+        Some(word) => word,
+        None => t,
+    }
+    let w = scalar_width(ty)
+    if w == 0 {
+        return false
+    }
+    let n = list.len(lanes)
+    let end = if n == 0 {
+        0u64
+    } else {
+        lanes[n - 1].offset + lanes[n - 1].width
+    }
+    list.push(mut lanes, ListLane(ty: ty, offset: (end + w - 1) / w * w, width: w))
+    true
+}
+
+// Widens and moves lanes until they cover all `stride` bytes. Lists of plain rows compare as
+// bytes, so a row may not hold a byte that no store writes.
+fn cover_padding(mut lanes: List[ListLane], stride: u64) -> bool {
+    let mut end = stride
+    for back in 0u64 .. list.len(lanes) {
+        let i = list.len(lanes) - 1 - back
+        let lane = copy lanes[i]
+        let mut width = 0u64
+        let mut w = lane.width
+        while w <= 8 && end >= lane.offset + w {
+            if (end - w) % w == 0 {
+                width = w
+            }
+            if types.is_float(lane.ty) {
+                break
+            }
+            w *= 2
+        }
+        if width == 0 {
+            return false
+        }
+        end -= width
+        lanes[i] = ListLane(ty: lane.ty, offset: end, width: width)
+    }
+    end == 0
+}
+
+// List storage only. A row keeps its fields in order, nested ones included, each at its own
+// width or a wider one that takes the padding next to it.
+pkg fn list_packing(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[ListPacking] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        if types.inline_packed_width(t) == 0 {
             return None
         }
-        list.push(mut lanes, ListLane(ty: ty, offset: at, width: w))
-        at += w
-        if w > align {
-            align = w
+        let w = scalar_width(t)
+        return Some(ListPacking(
+            stride: w,
+            align: w,
+            lanes: [ListLane(ty: t, offset: 0, width: w)],
+            fields: [0],
+        ))
+    }
+    let parts = row_parts(m, c, t)?
+    let mut lanes: List[ListLane] = list.new()
+    let mut fields: List[u64] = list.new()
+    for ty in parts {
+        list.push(mut fields, list.len(lanes))
+        if !add_lanes(m, c, ty, mut lanes) {
+            return None
         }
     }
-    if at % align != 0 || at == 8 * list.len(lanes) {
+    let mut align = 1u64
+    let mut end = 0u64
+    for lane in lanes {
+        if lane.width > align {
+            align = lane.width
+        }
+        end = lane.offset + lane.width
+    }
+    let stride = (end + align - 1) / align * align
+    if stride >= 8 * list.len(lanes) || !cover_padding(mut lanes, stride) {
         return None
     }
-    Some(ListPacking(stride: at, align: align, lanes: take lanes))
+    Some(ListPacking(stride: stride, align: align, lanes: take lanes, fields: take fields))
+}
+
+// The part of a packed row that starts at lane `next`, which moves past it.
+fn packed_node(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut b: Builder,
+    t: u32,
+    lanes: List[ListLane],
+    mut next: u64,
+) -> Result[u32, CompileError] {
+    let Some(logical) = types.logical_size(m, c.tys, c.field_ty, t) else {
+        return Error(Layout(t))
+    }
+    let first = copy lanes[next]
+    if let Ok(word) = scalar(t) {
+        next += 1
+        return Ok(push_node(
+            mut b,
+            source.plan.Node(
+                size: first.width,
+                logical: logical,
+                align: first.width,
+                body: Number(word),
+            ),
+        ))
+    }
+    if option.is_some(case_scalar(m, c, t)) {
+        next += 1
+        let mut cases: List[source.plan.Case] = ir.empty_list()
+        for (name, _) in arms(m, c, t)? {
+            ir.push(mut cases, source.plan.Case(name: ir.dup(name), fields: ir.empty_list()))
+        }
+        let tag = source.plan.Tag(offset: 0, width: first.width, niche: None)
+        return Ok(push_node(
+            mut b,
+            source.plan.Node(
+                size: first.width,
+                logical: logical,
+                align: first.width,
+                body: Sum(tag: Some(tag), cases: take cases),
+            ),
+        ))
+    }
+    let mut fields: List[source.plan.Field] = ir.empty_list()
+    let mut align = 1u64
+    for (_, parts) in arms(m, c, t)? {
+        for (label, ty) in parts {
+            let lane = copy lanes[next]
+            let child = packed_node(m, c, mut b, ty, lanes, mut next)?
+            if b.nodes[int.widen(child)].align > align {
+                align = b.nodes[int.widen(child)].align
+            }
+            let offset = lane.offset - first.offset
+            ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset))
+        }
+    }
+    let last = copy lanes[next - 1]
+    let size = last.offset + last.width - first.offset
+    Ok(push_node(mut b, source.plan.Node(size, logical, align, body: Record(take fields))))
 }
 
 fn direct_node(
@@ -455,14 +624,13 @@ fn direct_node(
     c: check.Checked,
     mut b: Builder,
     t: u32,
-    packed: bool,
 ) -> Result[u32, CompileError] {
-    if let Some(id) = ir.map_get(b.direct, (t, packed)) {
+    if let Some(id) = ir.map_get(b.direct, t) {
         return Ok(id)
     }
     let i = list.len(b.nodes)
     let id = push_node(mut b, source.plan.Node(size: 0, logical: 0, align: 1, body: Unit))
-    ir.map_insert(mut b.direct, (t, packed), id)
+    ir.map_insert(mut b.direct, t, id)
     if t == types.UNIT {
         return Ok(id)
     }
@@ -473,14 +641,15 @@ fn direct_node(
         let text = push_node(mut b, source.plan.Node(size: 24, logical: 24, align: 8, body: Text))
         source.plan.Node(size: 8, logical: logical, align: 8, body: Boxed(text))
     } else if let Ok(word) = scalar(t) {
-        let size: u64 = if packed {
-            logical
-        } else {
-            8
-        }
-        source.plan.Node(size: size, logical: logical, align: size, body: Number(word))
+        source.plan.Node(size: 8, logical: logical, align: 8, body: Number(word))
     } else if let ListOf(child) = c.tys[int.widen(t)] {
-        let item = direct_node(m, c, mut b, child, option.is_some(list_packing(m, c, child)))?
+        let item = match list_packing(m, c, child) {
+            Some(row) => {
+                let mut next = 0u64
+                packed_node(m, c, mut b, child, row.lanes, mut next)?
+            },
+            None => direct_node(m, c, mut b, child)?,
+        }
         if words(m, c, child) == 0 {
             return Error(Layout(t))
         }
@@ -499,8 +668,8 @@ fn direct_node(
         if key_ty != types.STRING {
             return Error(Layout(t))
         }
-        let key = direct_node(m, c, mut b, key_ty, false)?
-        let value = direct_node(m, c, mut b, val_ty, false)?
+        let key = direct_node(m, c, mut b, key_ty)?
+        let value = direct_node(m, c, mut b, val_ty)?
         source.plan.Node(size: 8, logical: logical, align: 8, body: Table(key: key, value: value))
     } else {
         let tagged = match c.tys[int.widen(t)] {
@@ -548,11 +717,6 @@ fn direct_node(
                 | types.ResultOf(..)
                 | types.CallableOf(..) => true,
         }
-        let layout = if packed {
-            list_packing(m, c, t)
-        } else {
-            None
-        }
         let mut cases: List[source.plan.Case] = ir.empty_list()
         let mut body: source.plan.Body = Unit
         for (name, parts) in arms(m, c, t)? {
@@ -563,12 +727,8 @@ fn direct_node(
             }
             let mut fields: List[source.plan.Field] = ir.empty_list()
             for (label, ty) in parts {
-                let child = direct_node(m, c, mut b, ty, packed)?
-                let offset = match layout {
-                    Some(row) => row.lanes[list.len(fields)].offset,
-                    None => at,
-                }
-                ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset))
+                let child = direct_node(m, c, mut b, ty)?
+                ir.push(mut fields, source.plan.Field(name: ir.dup(label), node: child, offset: at))
                 at += 8 * words(m, c, ty)
             }
             if tagged {
@@ -583,11 +743,7 @@ fn direct_node(
                 cases: take cases,
             )
         }
-        let (size, align) = match layout {
-            Some(row) => (row.stride, row.align),
-            None => (8 * words(m, c, t), 8u64),
-        }
-        source.plan.Node(size, logical, align, body: take body)
+        source.plan.Node(size: 8 * words(m, c, t), logical, align: 8, body: take body)
     }
     b.nodes[i] = take n
     Ok(id)
