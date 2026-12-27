@@ -1,0 +1,1047 @@
+/// How long a prepared release stays on a host that hears nothing more about its Place.
+const PREPARED_KEPT_MS: u64 = 86400000u64
+
+/// How often the host itself starts an attempt again after its launcher session ended.
+const PREPARE_RESTARTS: u32 = 3u32
+
+/// What the host has to build again, as the admission record names it.
+type RecordedPair {
+    assembly: Bytes,
+    deployment: Bytes,
+    identity: Option[Bytes]
+}
+
+type PrepareStage =
+    ReadingRecord(launcher.Attempt, Bytes)
+    | PreparingRelease(request: Bytes, pair: RecordedPair)
+    | ReleasePrepared(String)
+    | PrepareStopped(operator.PrepareWhy)
+    | PrepareDropped
+    // Nobody asked for the Place in time. The same attempt may start again.
+    | PrepareExpired
+
+/// The highest attempt that this incarnation has seen for a Place.
+type Preparation {
+    order: operator.PrepareOrder,
+    stage: PrepareStage,
+    step: operator.PrepareStep,
+    count: u64,
+    restarts: u32
+}
+
+type PrepareBegun =
+    AlreadyPrepared
+    | CannotPrepare(operator.PrepareWhy)
+    | BeganPrepare(GroupRow, launcher.Attempt, Option[GroupRow])
+
+fn record_bytes(record: Inline[u8, 32]) -> Bytes {
+    clone(bytebuf.view_inline(record, 0, 32))
+}
+
+fn prepare_words(text: String) -> String {
+    let mut end = string.byte_len(text)
+    if end <= operator.PREPARE_WORDS_BYTES {
+        return string.from(text)
+    }
+    end = operator.PREPARE_WORDS_BYTES
+    while !std.string.is_boundary(text, end) {
+        end -= 1u64
+    }
+    string.from(string.slice(text, 0u64, end))
+}
+
+fn joined_words(names: List[String]) -> String {
+    let mut text = string.new()
+    std.string.join(mut text, names, ", ")
+    prepare_words(text)
+}
+
+fn host_refused(text: String) -> operator.PrepareWhy {
+    HostRefused(prepare_words(text))
+}
+
+fn is_fleet_release(row: RequestRow) -> bool {
+    match row.principal {
+        FleetRelease(_) => true,
+        OperatorPrincipal(_) | PlaceMove(..) => false,
+    }
+}
+
+fn check_prepare_order(
+    h: Host,
+    order: operator.PrepareOrder,
+    message: Bytes,
+    sig: Bytes,
+) -> Result[(), Refused] {
+    if !fleet_signed(h, message, sig) {
+        return Error(Denied("prepare signature"))
+    }
+    if enrolled(h) != Some(order.node) {
+        return Error(Denied("the prepare order names another node"))
+    }
+    if order.incarnation != h.node.incarnation {
+        return Error(WrongIncarnation(h.node.incarnation))
+    }
+    if order.place == 0u64 {
+        return Error(Denied("the prepare order names no Place"))
+    }
+    Ok(())
+}
+
+fn prepare_asked(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    sig: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    check_prepare_order(h, order, operator.prepare_message(order), sig)?
+    note_prepare_heard(mut h, order.place)
+    let Some(prior) = preparation_of(h, order.place) else {
+        read_record(mut h, fresh_preparation(order), mut out)
+        return Ok(prepare_answer(h, order.place))
+    }
+    if order.attempt < prior.order.attempt {
+        return Ok(prepare_answer(h, order.place))
+    }
+    if order.attempt == prior.order.attempt {
+        if let PrepareExpired = prior.stage {
+            read_record(mut h, fresh_preparation(order), mut out)
+        }
+        return Ok(prepare_answer(h, order.place))
+    }
+    if order.record == prior.order.record && prepare_runs(h, prior) {
+        let mut next = clone(prior)
+        next.order = clone(order)
+        map.insert(mut h.preparations, order.place, take next)
+        return Ok(prepare_answer(h, order.place))
+    }
+    stop_preparing(mut h, prior, mut out)
+    read_record(mut h, fresh_preparation(order), mut out)
+    Ok(prepare_answer(h, order.place))
+}
+
+fn prepare_status(mut h: Host, place: u64) -> operator.Answer waits {
+    if map.contains(h.prepared_heard, place) {
+        note_prepare_heard(mut h, place)
+    }
+    prepare_answer(h, place)
+}
+
+fn drop_prepared(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    sig: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    check_prepare_order(h, order, operator.drop_prepared_message(order), sig)?
+    if let Some(prior) = preparation_of(h, order.place) {
+        if prior.order.attempt > order.attempt {
+            return Ok(prepare_answer(h, order.place))
+        }
+        stop_preparing(mut h, prior, mut out)
+    }
+    remove_prepared(mut h, order.place, mut out)?
+    let mut dropped = fresh_preparation(order)
+    dropped.stage = PrepareDropped
+    map.insert(mut h.preparations, order.place, take dropped)
+    let _ = map.remove(mut h.prepared_heard, order.place)
+    Ok(prepare_answer(h, order.place))
+}
+
+fn fresh_preparation(order: operator.PrepareOrder) -> Preparation {
+    Preparation(
+        order: clone(order),
+        stage: PrepareExpired,
+        step: FetchingCode,
+        count: 0u64,
+        restarts: 0u32,
+    )
+}
+
+fn preparation_of(h: Host, place: u64) -> Option[Preparation] {
+    match map.get(h.preparations, place) {
+        Some(p) => Some(clone(p)),
+        None => None,
+    }
+}
+
+fn note_prepare_heard(mut h: Host, place: u64) {
+    let now_ms = h.observed_ms
+    map.insert(mut h.prepared_heard, place, now_ms)
+}
+
+fn prepare_answer(h: Host, place: u64) -> operator.Answer waits {
+    let Some(p) = preparation_of(h, place) else {
+        return PrepareAnswer(None)
+    }
+    let state: operator.PrepareState = match view p.stage {
+        ReadingRecord(..) => PrepareRunning(FetchingCode, p.count),
+        PreparingRelease(request, ..) => release_state(h, p, request),
+        ReleasePrepared(name) => if holds_release(h, name, p.order.record) {
+            PrepareReady
+        } else {
+            PrepareRefused(HostRefused("the host no longer holds the prepared release"))
+        },
+        PrepareStopped(why) => PrepareRefused(clone(why)),
+        PrepareDropped | PrepareExpired => return PrepareAnswer(None),
+    }
+    PrepareAnswer(Some(operator.PrepareReport(order: clone(p.order), state: take state)))
+}
+
+fn release_state(h: Host, p: Preparation, request: Bytes) -> operator.PrepareState waits {
+    let row = match request_row(h, request) {
+        Ok(Some(take row)) => take row,
+        Ok(None) => return PrepareRefused(HostRefused("the host lost the Prepare's request")),
+        Error(e) => return PrepareRefused(host_refused(refused_text(e))),
+    }
+    if let Done(FailedPhase(_, why, _)) = view row.status {
+        return PrepareRefused(
+            match p.step {
+                Building => BuildFailed(prepare_words(why)),
+                FetchingCode | CopyingSiteFiles | Checking => host_refused(why),
+            },
+        )
+    }
+    let step = match admission_of(h, row.group.name, request) {
+        Some(adm) => prepare_step(adm.stage),
+        None => p.step,
+    }
+    PrepareRunning(step, p.count)
+}
+
+/// Whether a Prepare still works for this attempt. A failed request leaves its stage in place.
+fn prepare_runs(h: Host, p: Preparation) -> bool waits {
+    match view p.stage {
+        ReadingRecord(..) => true,
+        PreparingRelease(request, ..) => match request_row(h, request) {
+            Ok(Some(RequestRow(status: Open, ..))) => true,
+            Ok(Some(RequestRow(status: Held(..) | Done(..), ..))) | Ok(None) | Error(_) => false,
+        },
+        ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => false,
+    }
+}
+
+fn holds_release(h: Host, name: String, record: Inline[u8, 32]) -> bool waits {
+    match group_row(h, name) {
+        Ok(Some(g)) => names_release(g, record_bytes(record)),
+        Ok(None) | Error(_) => false,
+    }
+}
+
+fn names_release(g: GroupRow, record: Bytes) -> bool {
+    match g.admission {
+        Some(head) => head.digest == record && !list.is_empty(g.assembly),
+        None => false,
+    }
+}
+
+fn prepare_step(stage: AdmitStage) -> operator.PrepareStep {
+    match stage {
+        ReceivingSource(..) | ReceivingRecipe(..) | Uploading(..) | Confirming(..) => FetchingCode,
+        StagingAssets(..) => CopyingSiteFiles,
+        Assembling(..) => Building,
+        Describing(..) | RecordingFirst(..) => Checking,
+    }
+}
+
+fn preparing_place(h: Host, request: Bytes) -> Option[u64] {
+    for (place, p) in h.preparations {
+        if let PreparingRelease(request: working, ..) = view p.stage {
+            if working == request {
+                return Some(place)
+            }
+        }
+    }
+    None
+}
+
+fn note_prepare_progress(mut h: Host, adm: Admitting) {
+    let Some(place) = preparing_place(h, adm.request) else {
+        return
+    }
+    let Some(take p) = map.remove(mut h.preparations, place) else {
+        return
+    }
+    let mut next = take p
+    next.step = prepare_step(adm.stage)
+    next.count += 1u64
+    map.insert(mut h.preparations, place, take next)
+}
+
+fn set_prepare_stage(mut h: Host, place: u64, take stage: PrepareStage) {
+    let Some(take p) = map.remove(mut h.preparations, place) else {
+        return
+    }
+    let mut next = take p
+    next.stage = take stage
+    next.count += 1u64
+    map.insert(mut h.preparations, place, take next)
+}
+
+/// Ends the request of a prepared release and keeps the reason for the controller.
+fn refuse_release(mut h: Host, request: Bytes, why: operator.PrepareWhy) waits {
+    if let Some(place) = preparing_place(h, request) {
+        set_prepare_stage(mut h, place, PrepareStopped(clone(why)))
+    }
+    fail_request(mut h, request, DeniedClass, operator.prepare_why_words(why))
+}
+
+fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) waits {
+    match view p.stage {
+        ReadingRecord(a, _) => list.push(mut out, Release(a)),
+        PreparingRelease(request, ..) => {
+            if let Ok(Some(row)) = request_row(h, request) {
+                let name = view row.group.name
+                if option.is_some(admission_of(h, name, request)) {
+                    let mut v = vol_read(h, name)
+                    let held = replace(mut v.admit, None)
+                    vol_put(mut h, name, take v)
+                    if let Some(adm) = held {
+                        if let Describing(..) = view adm.stage {
+                            list.push(
+                                mut out,
+                                Kill(launcher.Child(
+                                    group: group_of(name, adm.incarnation),
+                                    role: Describe(adm.attempt),
+                                )),
+                            )
+                        }
+                        if let Some(a) = admit_launcher_attempt(adm) {
+                            list.push(mut out, Release(a))
+                        }
+                    }
+                }
+            }
+            fail_request(mut h, request, ConflictClass, "a later order for the Place ended it")
+        },
+        ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => (),
+    }
+}
+
+/// Asks for the record that the order names, under an attempt of its own.
+fn read_record(mut h: Host, take p: Preparation, mut out: List[launcher.Request]) waits {
+    let mut next = take p
+    let place = next.order.place
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            store.copy_env(t),
+            fn(mut tx, t) -> Result[launcher.Attempt, Refused] {
+                fresh_attempt(mut tx, t)
+            },
+        )
+    }
+    next.stage = match decided(mut h, take made) {
+        Ok(a) => match fetch_record(h, next.order, a) {
+            Ok(take asked) => {
+                list.push(mut out, take asked)
+                ReadingRecord(a, list.new())
+            },
+            Error(why) => PrepareStopped(why),
+        },
+        Error(e) => PrepareStopped(host_refused(refused_text(e))),
+    }
+    next.count += 1u64
+    map.insert(mut h.preparations, place, take next)
+}
+
+fn fetch_record(
+    h: Host,
+    order: operator.PrepareOrder,
+    a: launcher.Attempt,
+) -> Result[launcher.Request, operator.PrepareWhy] {
+    let Some(prefix) = code_prefix(h, list.new(), None) else {
+        return Error(BucketCredentialMissing)
+    }
+    let keys: List[launcher.Wanted] = [RecordKey(record_bytes(order.record))]
+    Ok(FetchCode(a, clone(prefix.seat), take keys, true, h.policy.admission_ms))
+}
+
+fn reading_place(h: Host, a: launcher.Attempt) -> Option[u64] {
+    for (place, p) in h.preparations {
+        if let ReadingRecord(reading, _) = view p.stage {
+            if same_attempt(reading, a) {
+                return Some(place)
+            }
+        }
+    }
+    None
+}
+
+/// Takes what the launcher says about an admission record that a Prepare reads.
+fn record_fetched(
+    mut h: Host,
+    a: launcher.Attempt,
+    said: launcher.Fetched,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(place) = reading_place(h, a) else {
+        return
+    }
+    match said {
+        Piece(chunk) => record_piece(mut h, place, chunk, mut out),
+        Read => (),
+        Ended => {
+            let Some(p) = preparation_of(h, place) else {
+                return
+            }
+            let ReadingRecord(_, raw) = view p.stage else {
+                return
+            }
+            record_read(mut h, a, raw, now, mut out)
+        },
+        Unfetched(why) => {
+            list.push(mut out, Release(a))
+            set_prepare_stage(mut h, place, PrepareStopped(unfetched_why(why)))
+        },
+    }
+}
+
+fn record_piece(mut h: Host, place: u64, chunk: Bytes, mut out: List[launcher.Request]) {
+    let Some(take p) = map.remove(mut h.preparations, place) else {
+        return
+    }
+    let mut next = take p
+    if let ReadingRecord(a, raw) = view next.stage {
+        let reading = a
+        if list.len(raw) + list.len(chunk) > launcher.MAX_FRAME {
+            list.push(mut out, Release(reading))
+            next.stage = PrepareStopped(RecordInvalid("it is too large"))
+        } else {
+            let mut whole = clone(raw)
+            list.append(mut whole, chunk)
+            next.stage = ReadingRecord(reading, take whole)
+        }
+    }
+    map.insert(mut h.preparations, place, take next)
+}
+
+fn unfetched_why(why: launcher.ObjectFault) -> operator.PrepareWhy {
+    match why {
+        Missing(w) => if let RecordKey(_) = w {
+            RecordMissing
+        } else {
+            ObjectMissing(object_name(w))
+        },
+        Damaged(w) => ObjectDamaged(object_name(w)),
+        NoCredential => BucketCredentialMissing,
+        Failed(text) => host_refused(text),
+    }
+}
+
+fn object_name(w: launcher.Wanted) -> String {
+    if let RecordKey(_) = w {
+        return "the admission record"
+    }
+    "the \(launcher.wanted_kind(w)) \(std.hex.encode(launcher.object_hash(w)))"
+}
+
+/// Starts the release that a whole record names.
+fn record_read(
+    mut h: Host,
+    a: launcher.Attempt,
+    raw: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(place) = reading_place(h, a) else {
+        return
+    }
+    list.push(mut out, Release(a))
+    let Some(p) = preparation_of(h, place) else {
+        return
+    }
+    let stage = match start_release(mut h, p.order, a, raw, now, mut out) {
+        Ok(take stage) => take stage,
+        Error(why) => PrepareStopped(why),
+    }
+    if let PreparingRelease(..) = stage {
+        return
+    }
+    set_prepare_stage(mut h, place, take stage)
+}
+
+fn start_release(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    a: launcher.Attempt,
+    raw: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let record = match read_admission(raw, record_bytes(order.record)) {
+        Ok((_, take record)) => take record,
+        Error(WrongDigest) => return Error(ObjectDamaged("the admission record")),
+        Error(UnknownFormat) => return Error(RecordInvalid("this host cannot read its format")),
+        Error(WrongKey | WrongSignature) => return Error(RecordInvalid("its signature is wrong")),
+    }
+    if let Some(why) = host_lacks(h, record) {
+        return Error(why)
+    }
+    let deadline = admission_deadline(h, now)
+        ?=> |_| HostRefused("host.operator.admission_ms exceeds the clock")
+    let mut request = digest_of(plan_bytes((
+        "hirsel.fleet.prepare.v1",
+        order.place,
+        order.incarnation,
+        a.lo,
+    )))
+    list.truncate(mut request, 16u64)
+    let name = view record.app.name
+    let busy = runs_here(h, name)
+    let begun = begin_release(mut h, order, record, request, busy, deadline)
+        ?=> |e| host_refused(refused_text(e))
+    let (g, attempt, replaced) = match begun {
+        AlreadyPrepared => return Ok(ReleasePrepared(string.from(name))),
+        CannotPrepare(why) => return Error(clone(why)),
+        BeganPrepare(g, attempt, replaced) => (g, attempt, replaced),
+    }
+    if let Some(old) = replaced {
+        for more in removed_requests(mut h, name, old, true) {
+            list.push(mut out, clone(more))
+        }
+    }
+    h.node_inventory = None
+    scheduler_drops(mut h, mut out)
+    let pair = RecordedPair(
+        assembly: clone(record.assembly),
+        deployment: clone(record.deployment),
+        identity: clone(record.identity),
+    )
+    let stage = PreparingRelease(request: clone(request), pair: take pair)
+    set_prepare_stage(mut h, order.place, clone(stage))
+    list.push(mut out, bind_request(name, g))
+    open_input(
+        mut h,
+        name,
+        g,
+        request,
+        attempt,
+        PublicationInput(clone(record.recipe)),
+        None,
+        false,
+        record.foreign,
+        record.exec,
+        record.app.packages,
+        record.approved,
+        deadline,
+        now,
+        mut out,
+    )
+    Ok(take stage)
+}
+
+/// What the record alone shows this host cannot give the release.
+fn host_lacks(h: Host, record: AdmissionRecord) -> Option[operator.PrepareWhy] waits {
+    if record.toolchain != h.toolchain {
+        return Some(OtherToolchain)
+    }
+    if h.policy.bucket_credential == None {
+        return Some(BucketCredentialMissing)
+    }
+    if !list.is_empty(record.app.classes) || !list.is_empty(record.templates) {
+        return Some(HostRefused("an App that opens Places cannot be prepared yet"))
+    }
+    if (record.app.stream_listen != "" || option.is_some(record.readers)) && !h.journal.enabled {
+        return Some(StreamListenerMissing)
+    }
+    let cores = operator.dedicated(record.app.core_allowances)
+    if cores > h.capabilities.dedicated_total {
+        return Some(CoresMissing(cores))
+    }
+    let (_, why) = registration_policy_refusal(h, record.app)?
+    Some(host_refused(why))
+}
+
+/// The sources that a grant of the release reads from this host's own files or environment.
+fn unsealed_sources(bindings: List[launcher.Binding]) -> Option[operator.PrepareWhy] {
+    let mut names: List[String] = list.new()
+    for binding in bindings {
+        if binding.kind == Secret || binding.kind == Cred {
+            if let Some(source) = list.get(binding.values, 0u64) {
+                if !std.string.starts_with(source, "sealed:") {
+                    list.push(mut names, string.from(source))
+                }
+            }
+        }
+    }
+    if list.is_empty(names) {
+        None
+    } else {
+        Some(SourcesMissing(joined_words(names)))
+    }
+}
+
+/// The launcher does not say which sealed value it could not open, so this names each one that the
+/// release reads.
+fn release_unsealed(mut h: Host, c: launcher.Child, mut out: List[launcher.Request]) -> bool waits {
+    let Describe(a) = c.role else {
+        return false
+    }
+    let Some(name) = admitting_group(h, a) else {
+        return false
+    }
+    if name != c.group.name {
+        return false
+    }
+    let mut v = vol_read(h, name)
+    let Some(Admitting(request, stage: Describing(summary, ..), ..)) = view v.admit else {
+        return false
+    }
+    if !from_release(h, request) {
+        return false
+    }
+    let working = clone(request)
+    let why: operator.PrepareWhy = SecretsMissing(sealed_names(summary.bindings))
+    v.admit = None
+    vol_put(mut h, name, take v)
+    list.push(mut out, Release(a))
+    refuse_release(mut h, working, why)
+    true
+}
+
+fn sealed_names(bindings: List[launcher.Binding]) -> String {
+    let mut names: List[String] = list.new()
+    for binding in bindings {
+        if binding.kind == Secret || binding.kind == Cred {
+            if let Some(source) = list.get(binding.values, 0u64) {
+                if let Some(name) = std.string.strip_prefix(source, "sealed:") {
+                    list.push(mut names, string.from(name))
+                }
+            }
+        }
+    }
+    joined_words(names)
+}
+
+fn runs_here(h: Host, name: String) -> bool waits {
+    let v = vol_read(h, name)
+    if option.is_some(v.run)
+        || option.is_some(v.control)
+        || option.is_some(v.cut)
+        || option.is_some(v.prep)
+        || option.is_some(v.class_install)
+        || map.contains(h.captures, name) {
+        return true
+    }
+    match wake_row(h, name) {
+        Ok(Some(WakeRow(wake: Clean(_), ..))) | Ok(None) => false,
+        Ok(Some(WakeRow(wake: Dirty(_), ..))) | Error(_) => true,
+    }
+}
+
+fn begin_release(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    record: AdmissionRecord,
+    request: Bytes,
+    busy: bool,
+    deadline_ms: u64,
+) -> Result[PrepareBegun, Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(order),
+                store.copy_env(record),
+                store.copy_env(request),
+                busy,
+                deadline_ms,
+            ),
+            fn(mut tx, env) -> Result[PrepareBegun, Refused] {
+                let t = view env.0
+                let place = env.1.place
+                let record = view env.2
+                let spec = view record.app
+                let name = view spec.name
+                let digest = record_bytes(env.1.record)
+                if place_taken(tx, t, name, place)? {
+                    return Ok(CannotPrepare(HostRefused("another App of this host has the Place")))
+                }
+                let seat = st(store.fetch(tx, t.assignments, name))?
+                if let Some(held) = view seat {
+                    if held.place != place {
+                        return Ok(CannotPrepare(host_refused(refused_text(Place(held.place)))))
+                    }
+                }
+                let marker = st(store.fetch(tx, t.prepared_groups, place))?
+                let found = st(store.fetch(tx, t.groups, name))?
+                if let Some(g) = view found {
+                    if env.4 {
+                        return Ok(CannotPrepare(RunsHere))
+                    }
+                    let opened = option.is_some(st(store.fetch(tx, t.wake, name))?)
+                    if opened && option.is_none(g.retiring) && names_release(g, digest) {
+                        return Ok(AlreadyPrepared)
+                    }
+                    let prepared = marker == Some(group_of(name, g.incarnation))
+                    let (catalog, _) = store.table_identity(t.requests)
+                    let stayed = match view seat {
+                        Some(
+                            held,
+                        ) => held.group_incarnation == g.incarnation
+                            && record.catalog != (catalog.hi, catalog.lo),
+                        None => false,
+                    }
+                    if option.is_some(g.retiring) || option.is_some(g.capture_gen) {
+                        return Ok(CannotPrepare(HostRefused("the App is being removed or saved")))
+                    }
+                    if !prepared && !stayed {
+                        return Ok(CannotPrepare(HostRefused(
+                            "this host has another release or another App of that name",
+                        )))
+                    }
+                    drop_rows(mut tx, t, name, g, false, Keep)?
+                }
+                if let Some(held) = view seat {
+                    leave_seat(mut tx, t, name, held)?
+                }
+                if let Some(_) = st(store.fetch(tx, t.deleting, name))? {
+                    return Error(Retiring)
+                }
+                check_group_sites(tx, t, [group_sites(spec)])?
+                let mut u = usage_of(tx, t, spec.tenant)?
+                if let Some(q) = quota_of(tx, t, spec.tenant)? {
+                    if u.groups >= q.groups {
+                        return Error(Full(Groups(string.from(spec.tenant), q.groups)))
+                    }
+                }
+                u.groups += 1u64
+                st(store.put(mut tx, t.usage, spec.tenant, u))?
+                let mut meta = meta_of(tx, t)?
+                let mut g = registered_row(spec, meta.next_incarnation)
+                g.readers = clone(record.readers)
+                meta.next_incarnation += 1u64
+                st(store.put(mut tx, t.meta, 0u64, meta))?
+                let before = option.unwrap_or(st(store.fetch(tx, t.name_generations, name))?, 0u64)
+                st(store.put(mut tx, t.name_generations, name, g.incarnation))?
+                st(store.put(mut tx, t.groups, name, g))?
+                st(store.put(mut tx, t.prepared_groups, place, group_of(name, g.incarnation)))?
+                let attempt = fresh_attempt(mut tx, t)?
+                let ask: operator.Ask = RegisterAsk(
+                    clone(env.3),
+                    clone(spec),
+                    PublicationInput(clone(record.recipe)),
+                    clone(record.foreign),
+                    clone(record.exec),
+                    operator.Precondition(
+                        name: string.from(name),
+                        generation: before,
+                        predecessor: None,
+                        assembly: list.new(),
+                        store_id: None,
+                        policy_digest: list.new(),
+                    ),
+                    false,
+                )
+                st(store.put(
+                    mut tx,
+                    t.requests,
+                    env.3,
+                    RequestRow(
+                        principal: FleetRelease(env.1.record),
+                        begin: operator.ask_bytes(ask),
+                        group: group_of(name, g.incarnation),
+                        input: PublicationInput(clone(record.recipe)),
+                        attempt,
+                        deadline_ms: env.5,
+                        status: Open,
+                        approved: clone(record.approved),
+                        class_approval: None,
+                        admission_plan: None,
+                        prepared_plan: None,
+                        entries: None,
+                        approved_entries: clone(record.entries),
+                        fates: clone(record.fates),
+                        shown: list.new(),
+                        gate: clone(record.gate),
+                        dedicated: false,
+                        assets: None,
+                        admission: Some(AdmissionHead(serial: record.serial, digest: take digest)),
+                    ),
+                ))?
+                st(store.put(mut tx, t.active, name, env.3))?
+                Ok(BeganPrepare(g, attempt, clone(found)))
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+/// Ends an earlier stay of the App: only a later move may seat it here again.
+fn leave_seat(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    held: AssignmentRow,
+) -> Result[(), Refused] {
+    let _ = st(store.delete(mut tx, t.assignments, name))?
+    let _ = st(store.delete(mut tx, t.member_stores, name))?
+    let after = int.checked_add(held.generation, 1u64) ?=> |_| Stale(held.generation)
+    let floor = option.unwrap_or(st(store.fetch(tx, t.genesis_floors, held.place))?, 0u64)
+    st(store.put(mut tx, t.genesis_floors, held.place, order.max(floor, after)))?
+    st(store.put(mut tx, t.place_drops, (held.place, held.seated_at), ()))
+}
+
+/// Installs the prepared release when it is the recorded one. Its first start waits for the move.
+fn install_prepared(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    a: launcher.Attempt,
+    incarnation: u64,
+    take first: FirstInstall,
+    mut out: List[launcher.Request],
+) waits {
+    list.push(mut out, Release(a))
+    let Some(place) = preparing_place(h, request) else {
+        fail_request(mut h, request, ConflictClass, "no Prepare waits for this release")
+        return
+    }
+    let made = match other_release(h, place, request, first) {
+        Ok(None) => commit_prepared(mut h, name, request, incarnation, first),
+        Ok(Some(why)) => {
+            refuse_release(mut h, request, OtherRelease(prepare_words(why)))
+            return
+        },
+        Error(e) => Error(clone(e)),
+    }
+    match made {
+        Ok(()) => set_prepare_stage(mut h, place, ReleasePrepared(string.from(name))),
+        Error(e) => refuse_release(mut h, request, host_refused(refused_text(e))),
+    }
+}
+
+fn other_release(
+    h: Host,
+    place: u64,
+    request: Bytes,
+    first: FirstInstall,
+) -> Result[Option[String], Refused] waits {
+    let Some(Preparation(stage: PreparingRelease(pair, ..), ..)) = preparation_of(h, place) else {
+        return Error(Missing("the Prepare"))
+    }
+    let row = request_row(h, request)? ?=> |_| Missing("the Prepare's request")
+    if first.key != pair.assembly {
+        return Ok(Some("assembly \(first.key:x) instead of \(pair.assembly:x)"))
+    }
+    let assets = option.unwrap_or(clone(row.assets), list.new())
+    let deployment = runner.deployment_digest(first.digest, assets)
+    if deployment != pair.deployment {
+        return Ok(Some("deployment \(deployment:x) instead of \(pair.deployment:x)"))
+    }
+    if let (Some(expected), Some(binding)) = (view pair.identity, view first.selected) {
+        if binding.identity != expected {
+            return Ok(Some("release \(binding.identity:x) instead of \(expected:x)"))
+        }
+    }
+    Ok(None)
+}
+
+fn commit_prepared(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    incarnation: u64,
+    first: FirstInstall,
+) -> Result[(), Refused] waits {
+    let report = operator.Report(
+        fetch_ns: Some(first.fetch_ns),
+        assemble_ns: Some(first.assemble_ns),
+        work: Some(clone(first.work)),
+        pause: NotStarted,
+        preview: operator.no_preview(),
+    )
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(name),
+                store.copy_env(request),
+                incarnation,
+                store.copy_env(first.key),
+                store.copy_env(first.selected),
+                store.copy_env(report),
+            ),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let t = view env.0
+                let mut g = st(store.fetch(tx, t.groups, env.1))? ?=> |_| Unknown
+                if g.incarnation != env.3 || option.is_some(st(store.fetch(tx, t.wake, env.1))?) {
+                    return Error(Exists)
+                }
+                let row = st(store.fetch(tx, t.requests, env.2))? ?=> |_| Unknown
+                g.assembly = clone(env.4)
+                g.assets = clone(row.assets)
+                g.activation = 0u64
+                g.open_binding = clone(env.5)
+                select_input(mut g, tx, t, env.2)?
+                st(store.put(mut tx, t.groups, env.1, g))?
+                st(store.put(mut tx, t.wake, env.1, WakeRow(wake: Clean(None), gen: 0u64)))?
+                finish_request(
+                    mut tx,
+                    t,
+                    env.1,
+                    env.2,
+                    InstalledPhase(0u64, clone(env.4), clone(env.6)),
+                )
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+/// Deletes the stopped group that a Prepare made. A group with an assignment stays.
+fn remove_prepared(
+    mut h: Host,
+    place: u64,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), place),
+            fn(mut tx, env) -> Result[Option[(String, GroupRow)], Refused] {
+                let t = view env.0
+                let Some(marker) = st(store.fetch(tx, t.prepared_groups, env.1))? else {
+                    return Ok(None)
+                }
+                let _ = st(store.delete(mut tx, t.prepared_groups, env.1))?
+                let name = view marker.name
+                let Some(g) = st(store.fetch(tx, t.groups, name))? else {
+                    return Ok(None)
+                }
+                if g.incarnation != marker.incarnation
+                    || option.is_some(g.retiring)
+                    || option.is_some(st(store.fetch(tx, t.assignments, name))?) {
+                    return Ok(None)
+                }
+                if let Some(WakeRow(wake: Dirty(_), ..)) = st(store.fetch(tx, t.wake, name))? {
+                    return Ok(None)
+                }
+                drop_rows(mut tx, t, name, g, false, Keep)?
+                Ok(Some((string.from(name), g)))
+            },
+        )
+    }
+    if let Some((name, g)) = decided(mut h, take made)? {
+        for more in removed_requests(mut h, name, g, true) {
+            list.push(mut out, clone(more))
+        }
+        h.node_inventory = None
+    }
+    Ok(())
+}
+
+/// Starts the attempts again that a lost launcher session ended, and gives each prepared group of
+/// an earlier incarnation its time from now on.
+fn resume_preparing(mut h: Host, interrupted: List[Bytes]) waits {
+    let mut again: List[u64] = list.new()
+    for (place, p) in h.preparations {
+        let lost = match view p.stage {
+            ReadingRecord(..) => true,
+            PreparingRelease(request, ..) => list.contains(interrupted, request),
+            ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => false,
+        }
+        if lost {
+            list.push(mut again, place)
+        }
+    }
+    for place in again {
+        prepare_again(mut h, place)
+    }
+    for place in prepared_places(h) {
+        if !map.contains(h.prepared_heard, place) {
+            note_prepare_heard(mut h, place)
+        }
+    }
+}
+
+/// Starts one attempt again whose build lost its place in the launcher.
+fn resume_release(mut h: Host, request: Bytes) waits {
+    let Some(place) = preparing_place(h, request) else {
+        return
+    }
+    fail_request(mut h, request, BusyClass, "the launcher ended the build")
+    prepare_again(mut h, place)
+}
+
+fn prepare_again(mut h: Host, place: u64) waits {
+    let Some(take next) = preparation_of(h, place) else {
+        return
+    }
+    let mut next = take next
+    next.restarts += 1u32
+    if next.restarts > PREPARE_RESTARTS {
+        next.stage = PrepareStopped(HostRefused("the launcher ended each time it prepared the App"))
+        map.insert(mut h.preparations, place, take next)
+        return
+    }
+    let mut asked: List[launcher.Request] = list.new()
+    read_record(mut h, take next, mut asked)
+    for request in asked {
+        list.push(mut h.later, clone(request))
+    }
+}
+
+fn prepared_places(h: Host) -> List[u64] waits {
+    let mut places: List[u64] = list.new()
+    let reader = result.unwrap(store.reader(h.db))
+    let Ok(
+        take scanned,
+    ) = store.scan(reader, store.snapshot(h.db), h.t.prepared_groups, Unbounded, Unbounded) else {
+        return places
+    }
+    let mut rows = take scanned
+    while let Ok(Some((place, _))) = store.next(reader, mut rows) {
+        list.push(mut places, place)
+    }
+    places
+}
+
+fn prepared_timer(h: Host, prior: Option[u64]) -> Option[u64] {
+    let mut next = prior
+    for (_, heard) in h.prepared_heard {
+        let due = int.saturating_add(heard, PREPARED_KEPT_MS)
+        next = Some(
+            match next {
+                Some(at) => order.min(at, due),
+                None => due,
+            },
+        )
+    }
+    next
+}
+
+fn expire_prepared(mut h: Host, now_ms: u64, mut out: List[launcher.Request]) waits {
+    let mut due: List[u64] = list.new()
+    for (place, heard) in h.prepared_heard {
+        if int.saturating_add(heard, PREPARED_KEPT_MS) <= now_ms {
+            list.push(mut due, place)
+        }
+    }
+    for place in due {
+        let _ = map.remove(mut h.prepared_heard, place)
+        let prior = preparation_of(h, place)
+        if let Some(p) = view prior {
+            stop_preparing(mut h, p, mut out)
+        }
+        if let Error(_) = remove_prepared(mut h, place, mut out) {
+            map.insert(mut h.prepared_heard, place, now_ms)
+            continue
+        }
+        if option.is_some(prior) {
+            set_prepare_stage(mut h, place, PrepareExpired)
+        }
+    }
+}

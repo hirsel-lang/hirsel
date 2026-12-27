@@ -540,6 +540,17 @@ move.
   fetching code, copying site files, building and checking. The count grows with every object
   stored and every step done, so a long step shows progress. `PrepareReady` promises that this
   incarnation can start the release from what it holds.
+- **What the host does.** It reads the record, then builds the release through the pipeline of
+  every deploy, with the approvals that the record holds, so nobody is asked again. The built
+  assembly and the deployment have to equal the record's. The result is a stopped group with no
+  assignment. The host refuses what it cannot give by name: another Hirsel version, the bucket
+  credential, the stream listener, dedicated cores, and secrets or sources that the release
+  reads. A source outside the host's sealed values (`env:`, `file:`, `dotenv:`) belongs to the
+  App's home host, so such a release is refused with `SourcesMissing`. When the host cannot open
+  one of the sealed values, `SecretsMissing` lists every sealed name that the release reads.
+- **An App that was here before.** A stopped group of an earlier stay is replaced with the
+  record's settings and release. Its old assignment ends in the same transaction, and only a
+  move of a later generation seats the App again. A group that runs is refused with `RunsHere`.
 - **Repeats.** The host answers a repeated order with that attempt's present state. An order
   with a higher attempt replaces the one before it. An order whose attempt is below the highest
   one this incarnation has seen for the Place, in a `PrepareAsk` or a `DropPreparedAsk`, changes
@@ -551,6 +562,13 @@ move.
   and deletes the stopped group and its local copy. It never touches a group that holds or has
   held the Place under a move of this incarnation, and never deletes a bucket object.
   `PrepareAnswer(None)` says that nothing of those attempts is left. A repeat answers the same.
+- **No drop.** A host deletes a prepared group by itself 24 hours after the last order or
+  status question for its Place. A restart of the host begins those 24 hours again. The same
+  attempt may then be ordered once more.
+- **Restarts.** A host that restarts keeps a finished release and deletes a half-prepared one.
+  Its incarnation is new, so the controller signs a new order. The host reads the record and
+  checks itself again, and builds nothing when it holds that record's release. When only the
+  launcher session ends, the host starts the attempt again by itself, at most three times.
 - **Refused orders.** A wrong signature, another node and an incarnation that is not the
   host's own are answered with `ErrorAnswer(DeniedClass, words)`. The host changes nothing.
 - **Words.** Each text in a `PrepareWhy` is at most 512 bytes. It names what is missing and
