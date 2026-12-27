@@ -1,0 +1,22 @@
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef float Lane __attribute__((vector_size(32), aligned(4)));
+
+__attribute__((noinline, target_clones("avx2", "default"))) static void step(const float *xs, float *out) {
+    const Lane *x = (const Lane *)xs;
+    *(Lane *)out = x[0] - *(Lane *)out - x[1] - x[2] - x[3];
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    static float xs[7][32], ys[8];
+    uint32_t bits[8];
+    uint64_t n = strtoull(argv[1], 0, 10), sum = 0;
+    for (int i = 0; i < 224; i++) xs[i / 32][i % 32] = (float)(i * 29 % 101);
+    for (uint64_t i = 0; i < n; i++) step(xs[i % 7], ys);
+    memcpy(bits, ys, sizeof bits);
+    for (int i = 0; i < 8; i++) sum = sum * 31 + bits[i];
+    printf("%lu\n", (unsigned long)sum);
+}
