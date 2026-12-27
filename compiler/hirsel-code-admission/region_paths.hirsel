@@ -279,6 +279,7 @@ fn index_carriers(
     }
     if carried_result(sig) != None {
         index_source_fields(raw, m, b, mut p.memory, mut d)?
+        index_call_fields(raw, m, b, mut p.memory, mut d)?
         index_numbers(raw, m, b, mut p.memory, mut d)?
         for inst in b.instructions {
             if let Some(at) = kept_place(raw, b, p, inst) {
@@ -528,6 +529,62 @@ fn index_source_fields(
     Ok(())
 }
 
+// Names the fields that a call's signature tells apart: those a result is lent from, and those
+// a partial loan may write.
+fn index_call_fields(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    mut mem: CarrierMemory,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    for c in b.calls {
+        let sig = call_sig(m, c)
+        for a in sig.anchors {
+            if a.held == 0 && !list.is_empty(a.path) {
+                if let Some((_, from)) = anchor_ends(raw, m, c, a) {
+                    index_field(mut mem, local_id(b, c.row.refs[from]), a.path, mut d)?
+                }
+            }
+        }
+        let skip = if raw[c.row.start] == 4 {
+            1u64
+        } else {
+            0u64
+        }
+        let first = c.args
+            + if option.is_some(sig_dest(sig)) {
+                1u64
+            } else {
+                0u64
+            }
+        for i in first .. c.results.start {
+            let Some(access) = partial_access(sig.params[i - first + skip]) else {
+                continue
+            }
+            for path in access.writes {
+                index_field(mut mem, local_id(b, c.row.refs[i]), path, mut d)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn index_field(
+    mut mem: CarrierMemory,
+    addr: u64,
+    path: List[u32],
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    for k in 0u64 .. list.len(ids_at(mem.words.names, addr)) {
+        let mut word = ids_at(mem.words.names, addr)[k]
+        for step in path {
+            word = intern_word_step(mut mem.words, word, StepField(step), mut d)?
+        }
+    }
+    Ok(())
+}
+
 // Whether a field of this kind is a pointer, so what it leads to does not end with the field.
 fn leads_away(kind: u8) -> bool {
     kind >= 2 && kind <= 6
@@ -606,11 +663,45 @@ fn shows_own_bytes(mem: CarrierMemory, name: u64, passed: Passed) -> bool {
 }
 
 fn unrelated_source(mem: CarrierMemory, unrelated: Bytes, addr: u64, passed: Passed) -> bool {
+    unrelated_field(mem, unrelated, addr, [], passed)
+}
+
+// The field that `path` names in the place `name`, or the whole place when no word stands for it.
+fn field_word(w: WordPaths, name: u64, path: List[u32]) -> u64 {
+    let mut at = name
+    for step in path {
+        let mut next: Option[u64] = None
+        // A path comes after the one it goes on from.
+        for word in at + 1 .. list.len(w.paths) {
+            if let WordAt(parent: up, step: StepField(k)) = w.paths[word] {
+                if up == at && k == step {
+                    next = Some(word)
+                    break
+                }
+            }
+        }
+        let Some(found) = next else {
+            return name
+        }
+        at = found
+    }
+    at
+}
+
+// Whether a result lent from the field at `path` of a place may show what no input lends.
+fn unrelated_field(
+    mem: CarrierMemory,
+    unrelated: Bytes,
+    addr: u64,
+    path: List[u32],
+    passed: Passed,
+) -> bool {
     let w = view mem.words
     if list.is_empty(ids_at(w.names, addr)) {
         return true
     }
-    for name in ids_at(w.names, addr) {
+    for whole in ids_at(w.names, addr) {
+        let name = field_word(w, whole, path)
         if passed != InValue && shows_own_bytes(mem, name, passed) {
             return true
         }
@@ -671,12 +762,21 @@ fn kept_place(raw: Bytes, b: LocalBody, p: Places, inst: Instruction) -> Option[
 
 // A callee that may write to a value can leave a view of the value's own storage in it. What
 // it stores from another argument is named by the signature.
-fn lend_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64) {
+// A partial loan says which fields the call may write. The others show what they did.
+fn lend_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64, param: ParamSpec) {
     let w = view mem.words
     for name in ids_at(w.names, addr) {
         for word in mem.owns {
             if word_overlaps(w, word, name) {
-                write_source(mem, mut unrelated, addr, true)
+                let Some(access) = partial_access(param) else {
+                    write_source(mem, mut unrelated, addr, true)
+                    return
+                }
+                for whole in ids_at(w.names, addr) {
+                    for path in access.writes {
+                        lose_source(mem, mut unrelated, addr, field_word(w, whole, path))
+                    }
+                }
                 return
             }
         }
@@ -696,18 +796,23 @@ fn write_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64, bad: bool) 
     if !bad && (writes_later(mem, addr) || list.len(ids_at(w.names, addr)) != 1) {
         return
     }
+    for name in ids_at(w.names, addr) {
+        if bad {
+            lose_source(mem, mut unrelated, addr, name)
+        } else {
+            prove_source(mem, mut unrelated, name)
+        }
+    }
+}
+
+fn lose_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64, name: u64) {
+    let w = view mem.words
     // Behind a pointer, a number changes nothing that the pointer's holder shows.
     let number = mem.numbers[addr] == 1
-    for name in ids_at(w.names, addr) {
-        if !bad {
-            prove_source(mem, mut unrelated, name)
-            continue
-        }
-        for word in mem.views {
-            if word_under(w, name, word)
-                || word_reaches(w, word, name) && !(number && behind_pointer(w, word, name)) {
-                unrelated[word] = UNPROVEN
-            }
+    for word in mem.views {
+        if word_under(w, name, word)
+            || word_reaches(w, word, name) && !(number && behind_pointer(w, word, name)) {
+            unrelated[word] = UNPROVEN
         }
     }
 }
@@ -822,16 +927,16 @@ fn source_step(
             } else {
                 ByAddress
             }
-            known = !unrelated_source(mem, unrelated, input, passed)
+            known = !unrelated_field(mem, unrelated, input, a.path, passed)
             if !known {
                 break
             }
         }
         for i in call.args + dest .. call.results.start {
             let arg = view call.row.refs[i]
-            if writes_loan(sig.params[i - call.args - dest + skip])
-                && (arg.kind == AddressRef || arg.kind == ValueRef) {
-                lend_source(mem, mut unrelated, local_id(b, arg))
+            let param = view sig.params[i - call.args - dest + skip]
+            if writes_loan(param) && (arg.kind == AddressRef || arg.kind == ValueRef) {
+                lend_source(mem, mut unrelated, local_id(b, arg), param)
             }
         }
         if dest == 1 {
