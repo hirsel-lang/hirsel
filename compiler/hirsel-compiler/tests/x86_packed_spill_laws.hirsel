@@ -1653,20 +1653,6 @@ fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
         #|    list.set_lanes(mut c, 16, z)
         #|}
         #|
-    let reads =
-        #|fn f(mut d: List[u32], n: u64) {
-        #|    for i in 0u64 .. n {
-        #|        let a: Simd[u32, 8] = list.lanes(d, i % 3 * 8)
-        #|        let b: Simd[u32, 8] = list.lanes(d, 32 + i % 3 * 8)
-        #|        let low = simd.shuffle(a, b, [0, 1, 2, 3, 8, 9, 10, 11])
-        #|        let high = simd.shuffle(a, b, [4, 5, 6, 7, 12, 13, 14, 15])
-        #|        let x = simd.wrapping_add(low << 3, high ^ (low >> 5))
-        #|        let y = simd.wrapping_add(x << 7, low ^ (x >> 9))
-        #|        list.set_lanes(mut d, i % 3 * 8, simd.wrapping_add(x, y << 1))
-        #|        list.set_lanes(mut d, 32 + i % 3 * 8, simd.wrapping_add(y, high ^ (x >> 3)))
-        #|    }
-        #|}
-        #|
     let stores =
         #|fn f(mut xs: List[f32], n: u64) {
         #|    let flip: Simd[f32, 8] = simd.splat(xs[128])
@@ -1724,7 +1710,6 @@ fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
     ) in [
         ("local rows", local_rows_kernel(), 1u64),
         ("crowded values", crowded_values_kernel(), 1u64),
-        ("reads", reads, 1u64),
         ("stores", stores, 1u64),
         ("constants", constants, 1u64),
         ("strides", strides, 1u64),
@@ -2579,6 +2564,728 @@ fn x86_two_vectors_stored_in_a_turn_share_one_nan_test() {
         // One in the loop that keeps its checks and one in the loop that needs none.
         assert(tests == 2, "\(tests) tests")
         assert(self_copies(code) == 0)
+    }
+}
+
+// The VEX instructions of each innermost loop that has any: map * 256 + opcode, and 0x10000 more for
+// one on 256 bits.
+fn vex_turns(m: member.Member) -> List[List[u64]] {
+    let code = code_of(m)
+    let insns = decoded(code)
+    let mut turns: List[List[u64]] = []
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        if rel >= 0 || back.opcode == 0xE8 {
+            continue
+        }
+        let top = back.at + back.len - int.truncate::[i64, u64](-rel)
+        let mut turn: List[u64] = []
+        let mut inner = true
+        for i in insns {
+            if i.at < top || i.at >= back.at {
+                continue
+            }
+            if let Some(n) = i.rel && n < 0 && i.opcode != 0xE8 {
+                inner = false
+            }
+            let k = i.at
+            if code[k] == 0xC5 {
+                list.push(
+                    mut turn,
+                    256 + int.widen(code[k + 2]) + int.widen::[u8, u64](code[k + 1] & 4) * 0x4000,
+                )
+            } else if code[k] == 0xC4 {
+                list.push(
+                    mut turn,
+                    int.widen::[u8, u64](code[k + 1] & 31) * 256
+                        + int.widen(code[k + 3])
+                        + int.widen::[u8, u64](code[k + 2] & 4) * 0x4000,
+                )
+            }
+        }
+        // Where a loop is left it clears the upper halves.
+        if inner && !list.is_empty(turn) && times(turn, 0x177) == 0 {
+            list.push(mut turns, take turn)
+        }
+    }
+    take turns
+}
+
+fn listed(turn: List[u64]) -> String {
+    let mut s = ""
+    for x in turn {
+        string.push(mut s, "\(x) ")
+    }
+    s
+}
+
+fn times(turn: List[u64], op: u64) -> u64 {
+    let mut n = 0u64
+    for x in turn {
+        if x == op {
+            n += 1
+        }
+    }
+    n
+}
+
+// MINPS and MAXPS answer their second operand for a NaN and for two zeros. A choice that differs
+// from both there compares and blends.
+@test
+fn x86_wide_loops_choose_lanes_in_one_instruction() {
+    for (lane, count) in [("f32", 8u64), ("f64", 4u64)] {
+        for (
+            choice,
+            picks,
+        ) in [
+            ("simd.gt(a, b), a, b", 0x1015Fu64),
+            ("simd.gt(a, b), b, a", 0x1015Du64),
+            ("simd.lt(a, b), a, b", 0x1015Du64),
+            ("simd.lt(a, b), b, a", 0x1015Fu64),
+            ("simd.ge(a, b), a, b", 0x1034Au64),
+            ("simd.le(a, b), a, b", 0x1034Au64),
+            ("simd.gt(a, b), a, c", 0x1034Au64),
+        ] {
+            let v = "Simd[\(lane), \(count)]"
+            let (
+                m,
+                _,
+            ) = encoded_kernel(
+                "fn f(mut xs: List[\(lane)], n: u64) {\n    for i in 0u64 .. n {\n        let j = (i & 3) * 8\n        let (a, b, c): (\(v), \(v), \(v)) = (list.lanes(xs, j), list.lanes(xs, 32 + j), list.lanes(xs, 64 + j))\n        list.set_lanes(mut xs, 96 + j, simd.select(\(choice)))\n    }\n}\n",
+            )
+            let turns = vex_turns(m)
+            assert(!list.is_empty(turns), "\(lane) \(choice)")
+            for turn in view turns {
+                assert(times(turn, picks) == 1, "\(lane) \(choice): \(listed(turn))")
+                let blends = picks == 0x1034A
+                assert(blends == (times(turn, 0x101C2) > 0), "\(lane) \(choice): \(listed(turn))")
+                for bits in [0x101DBu64, 0x101DFu64, 0x101EBu64] {
+                    assert(times(turn, bits) == 0, "\(lane) \(choice): \(listed(turn))")
+                }
+            }
+        }
+    }
+}
+
+fn strict_singles(xs: List[u32], ys: List[u32], mut out: List[u32]) {
+    for i in 0u64 .. list.len(xs) / 8 {
+        let j = i * 8
+        let a: Simd[f32, 8] = simd.from_bits((list.lanes(xs, j) : Simd[u32, 8]))
+        let b: Simd[f32, 8] = simd.from_bits((list.lanes(ys, j) : Simd[u32, 8]))
+        list.set_lanes(mut out, j * 8, simd.to_bits(simd.select(simd.gt(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 8, simd.to_bits(simd.select(simd.gt(a, b), b, a)))
+        list.set_lanes(mut out, j * 8 + 16, simd.to_bits(simd.select(simd.lt(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 24, simd.to_bits(simd.select(simd.lt(a, b), b, a)))
+    }
+}
+
+fn other_singles(xs: List[u32], ys: List[u32], c: Simd[f32, 8], mut out: List[u32]) {
+    for i in 0u64 .. list.len(xs) / 8 {
+        let j = i * 8
+        let a: Simd[f32, 8] = simd.from_bits((list.lanes(xs, j) : Simd[u32, 8]))
+        let b: Simd[f32, 8] = simd.from_bits((list.lanes(ys, j) : Simd[u32, 8]))
+        list.set_lanes(mut out, j * 8 + 32, simd.to_bits(simd.select(simd.ge(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 40, simd.to_bits(simd.select(simd.le(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 48, simd.to_bits(simd.select(simd.gt(a, b), a, c)))
+        list.set_lanes(mut out, j * 8 + 56, simd.to_bits(simd.select(simd.gt(a, b), c, b)))
+    }
+}
+
+fn strict_doubles(xs: List[u64], ys: List[u64], mut out: List[u64]) {
+    for i in 0u64 .. list.len(xs) / 4 {
+        let j = i * 4
+        let a: Simd[f64, 4] = simd.from_bits((list.lanes(xs, j) : Simd[u64, 4]))
+        let b: Simd[f64, 4] = simd.from_bits((list.lanes(ys, j) : Simd[u64, 4]))
+        list.set_lanes(mut out, j * 8, simd.to_bits(simd.select(simd.gt(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 4, simd.to_bits(simd.select(simd.gt(a, b), b, a)))
+        list.set_lanes(mut out, j * 8 + 8, simd.to_bits(simd.select(simd.lt(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 12, simd.to_bits(simd.select(simd.lt(a, b), b, a)))
+    }
+}
+
+fn other_doubles(xs: List[u64], ys: List[u64], c: Simd[f64, 4], mut out: List[u64]) {
+    for i in 0u64 .. list.len(xs) / 4 {
+        let j = i * 4
+        let a: Simd[f64, 4] = simd.from_bits((list.lanes(xs, j) : Simd[u64, 4]))
+        let b: Simd[f64, 4] = simd.from_bits((list.lanes(ys, j) : Simd[u64, 4]))
+        list.set_lanes(mut out, j * 8 + 16, simd.to_bits(simd.select(simd.ge(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 20, simd.to_bits(simd.select(simd.le(a, b), a, b)))
+        list.set_lanes(mut out, j * 8 + 24, simd.to_bits(simd.select(simd.gt(a, b), a, c)))
+        list.set_lanes(mut out, j * 8 + 28, simd.to_bits(simd.select(simd.gt(a, b), c, b)))
+    }
+}
+
+// Every pair of both zeros, the least values each side of them, ones, the largest finite values,
+// infinities and the NaN, which `picked_index` knows by these places.
+@test
+fn x86_wide_loops_choose_the_same_bits_as_scalar_order() {
+    let singles: List[
+        u32,
+    ] = [
+        0,
+        0x80000000,
+        1,
+        0x80000001,
+        0x3F800000,
+        0xBF800000,
+        0x7F7FFFFF,
+        0xFF7FFFFF,
+        0x7F800000,
+        0x7FC00000,
+    ]
+    let doubles: List[
+        u64,
+    ] = [
+        0,
+        0x8000000000000000,
+        1,
+        0x8000000000000001,
+        0x3FF0000000000000,
+        0xBFF0000000000000,
+        0x7FEFFFFFFFFFFFFF,
+        0xFFEFFFFFFFFFFFFF,
+        0x7FF0000000000000,
+        0x7FF8000000000000,
+    ]
+    let n = 104u64
+    let mut xs: List[u32] = []
+    let mut ys: List[u32] = []
+    let mut zs: List[u64] = []
+    let mut ws: List[u64] = []
+    for k in 0u64 .. n {
+        list.push(mut xs, singles[k / 10 % 10])
+        list.push(mut ys, singles[k % 10])
+        list.push(mut zs, doubles[k / 10 % 10])
+        list.push(mut ws, doubles[k % 10])
+    }
+    let mut out: List[u32] = list.filled(n * 8, 7u32)
+    strict_singles(xs, ys, mut out)
+    other_singles(xs, ys, simd.from_bits((simd.splat(singles[2]) : Simd[u32, 8])), mut out)
+    let mut wide: List[u64] = list.filled(n * 8, 7u64)
+    strict_doubles(zs, ws, mut wide)
+    other_doubles(zs, ws, simd.from_bits((simd.splat(doubles[2]) : Simd[u64, 4])), mut wide)
+    for k in 0u64 .. n {
+        for how in 0u64 .. 8 {
+            let want = picked_index(k / 10 % 10, k % 10, how)
+            let got = out[k / 8 * 64 + how * 8 + k % 8]
+            assert(got == singles[want], "single \(how) \(k): \(got)")
+            let got = wide[k / 4 * 32 + how * 4 + k % 4]
+            assert(got == doubles[want], "double \(how) \(k): \(got)")
+        }
+    }
+}
+
+// `lone_rows` below: rows of four lanes with no second set to pair with.
+fn lone_rows_kernel() -> String {
+    #|fn f(mut x: Inline[u32, 16], n: u64) noalloc {
+    #|    let mut a: Simd[u32, 4] = inline.lanes(x, 0)
+    #|    let mut b: Simd[u32, 4] = inline.lanes(x, 4)
+    #|    let mut c: Simd[u32, 4] = inline.lanes(x, 8)
+    #|    let mut d: Simd[u32, 4] = inline.lanes(x, 12)
+    #|    for _ in 0u64 .. n {
+    #|        c = simd.wrapping_add(c, ((d ^ a) >> 12) | ((d ^ a) << 20))
+    #|        b = ((b ^ c) >> 12) | ((b ^ c) << 20)
+    #|        a = simd.wrapping_add(simd.shuffle(a, a, [3, 0, 1, 2]), b)
+    #|        d = simd.shuffle(d, d, [2, 3, 0, 1]) ^ a
+    #|        d = (d >> 12) | (d << 20)
+    #|        c = simd.wrapping_add(simd.shuffle(c, c, [1, 2, 3, 0]), d)
+    #|        b = ((b ^ c) >> 12) | ((b ^ c) << 20)
+    #|    }
+    #|    inline.set_lanes(mut x, 0, a)
+    #|    inline.set_lanes(mut x, 4, b)
+    #|    inline.set_lanes(mut x, 8, c)
+    #|    inline.set_lanes(mut x, 12, d)
+    #|}
+    #|
+}
+
+@test
+fn x86_loops_on_one_half_beside_itself_run_in_xmm_registers() {
+    let reads =
+        #|fn f(mut d: List[u32], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let a: Simd[u32, 8] = list.lanes(d, i % 3 * 8)
+        #|        let b: Simd[u32, 8] = list.lanes(d, 32 + i % 3 * 8)
+        #|        let low = simd.shuffle(a, b, [0, 1, 2, 3, 8, 9, 10, 11])
+        #|        let high = simd.shuffle(a, b, [4, 5, 6, 7, 12, 13, 14, 15])
+        #|        let x = simd.wrapping_add(low << 3, high ^ (low >> 5))
+        #|        let y = simd.wrapping_add(x << 7, low ^ (x >> 9))
+        #|        list.set_lanes(mut d, i % 3 * 8, simd.wrapping_add(x, y << 1))
+        #|        list.set_lanes(mut d, 32 + i % 3 * 8, simd.wrapping_add(y, high ^ (x >> 3)))
+        #|    }
+        #|}
+        #|
+    for (name, src) in [("lone rows", lone_rows_kernel()), ("reads", reads)] {
+        let b = compiled_packed_body(src)
+        let (m, _) = encoded_body(b)
+        for code in [m, encoded_v3(b)] {
+            assert(!list.is_empty(vex_turns(code)), name)
+            assert(list.is_empty(ymm_opcodes(code)), name)
+        }
+    }
+}
+
+fn lone_rows(mut x: Inline[u32, 16], n: u64) noalloc {
+    let mut a: Simd[u32, 4] = inline.lanes(x, 0)
+    let mut b: Simd[u32, 4] = inline.lanes(x, 4)
+    let mut c: Simd[u32, 4] = inline.lanes(x, 8)
+    let mut d: Simd[u32, 4] = inline.lanes(x, 12)
+    for _ in 0u64 .. n {
+        c = simd.wrapping_add(c, ((d ^ a) >> 12) | ((d ^ a) << 20))
+        b = ((b ^ c) >> 12) | ((b ^ c) << 20)
+        a = simd.wrapping_add(simd.shuffle(a, a, [3, 0, 1, 2]), b)
+        d = simd.shuffle(d, d, [2, 3, 0, 1]) ^ a
+        d = (d >> 12) | (d << 20)
+        c = simd.wrapping_add(simd.shuffle(c, c, [1, 2, 3, 0]), d)
+        b = ((b ^ c) >> 12) | ((b ^ c) << 20)
+    }
+    inline.set_lanes(mut x, 0, a)
+    inline.set_lanes(mut x, 4, b)
+    inline.set_lanes(mut x, 8, c)
+    inline.set_lanes(mut x, 12, d)
+}
+
+@test
+fn x86_loops_in_xmm_registers_match_scalar_lanes() {
+    let mut start: Inline[u32, 16] = [0; 16]
+    for i in 0u64 .. 16 {
+        start[i] = int.truncate(int.wrapping_mul(i + 1, 0x9E37_79B9_7F4A_7C15) >> 17)
+    }
+    for n in 0u64 .. 20 {
+        let mut want = start
+        for _ in 0u64 .. n {
+            for l in 0u64 .. 4 {
+                let turned = want[12 + l] ^ want[l]
+                want[8 + l] = int.wrapping_add(want[8 + l], turned >> 12 | turned << 20)
+                let turned = want[4 + l] ^ want[8 + l]
+                want[4 + l] = turned >> 12 | turned << 20
+            }
+            let was = want
+            for l in 0u64 .. 4 {
+                want[l] = int.wrapping_add(was[(l + 3) % 4], was[4 + l])
+                let turned = was[12 + (l + 2) % 4] ^ want[l]
+                want[12 + l] = turned >> 12 | turned << 20
+                want[8 + l] = int.wrapping_add(was[8 + (l + 1) % 4], want[12 + l])
+                let turned = was[4 + l] ^ want[8 + l]
+                want[4 + l] = turned >> 12 | turned << 20
+            }
+        }
+        let mut got = start
+        lone_rows(mut got, n)
+        assert(got == want, "\(n) turns")
+    }
+}
+
+@test
+fn x86_wide_loops_order_the_words_of_both_halves_with_one_shuffle() {
+    let turn =
+        "simd.cast(simd.shuffle(b, b, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14]))"
+    let (
+        m,
+        _,
+    ) = encoded_kernel(
+        "fn f(mut x: Simd[u32, 8], y: Simd[u32, 8], n: u64) noalloc {\n    for _ in 0u64 .. n {\n        let b: Simd[u16, 16] = simd.cast(simd.wrapping_add(x, y))\n        x = \(turn)\n    }\n}\n",
+    )
+    let turns = vex_turns(m)
+    assert(!list.is_empty(turns))
+    for turn in view turns {
+        assert(times(turn, 0x10200) == 1, "\(listed(turn))")
+        assert(times(turn, 0x10170) == 0, "\(listed(turn))")
+    }
+}
+
+type Words = Simd[u16, 16]
+
+fn turned_words(x: Words) -> Words noalloc {
+    simd.shuffle(x, x, [1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14])
+}
+
+fn mixed_words(x: Words) -> Words noalloc {
+    simd.shuffle(x, x, [2, 0, 3, 1, 5, 7, 4, 6, 10, 8, 11, 9, 13, 15, 12, 14])
+}
+
+// `few` leaves registers for the tables of bytes. `many` leaves none.
+fn few_words(mut x: Inline[u16, 224], n: u64) noalloc {
+    let mut a: Words = inline.lanes(x, 0)
+    let mut b: Words = inline.lanes(x, 16)
+    for _ in 0u64 .. n {
+        a = turned_words(simd.wrapping_add(a, b))
+        b = mixed_words(b ^ a)
+    }
+    inline.set_lanes(mut x, 0, a)
+    inline.set_lanes(mut x, 16, b)
+}
+
+fn many_words(mut x: Inline[u16, 224], n: u64) noalloc {
+    let mut a: Words = inline.lanes(x, 0)
+    let mut b: Words = inline.lanes(x, 16)
+    let mut c: Words = inline.lanes(x, 32)
+    let mut d: Words = inline.lanes(x, 48)
+    let mut e: Words = inline.lanes(x, 64)
+    let mut f: Words = inline.lanes(x, 80)
+    let mut g: Words = inline.lanes(x, 96)
+    let mut h: Words = inline.lanes(x, 112)
+    let mut i: Words = inline.lanes(x, 128)
+    let mut j: Words = inline.lanes(x, 144)
+    let mut k: Words = inline.lanes(x, 160)
+    let mut l: Words = inline.lanes(x, 176)
+    let mut m: Words = inline.lanes(x, 192)
+    let mut o: Words = inline.lanes(x, 208)
+    for _ in 0u64 .. n {
+        a = turned_words(simd.wrapping_add(a, b))
+        b = mixed_words(b ^ c)
+        c = turned_words(simd.wrapping_add(c, d))
+        d = mixed_words(d ^ e)
+        e = turned_words(simd.wrapping_add(e, f))
+        f = mixed_words(f ^ g)
+        g = turned_words(simd.wrapping_add(g, h))
+        h = mixed_words(h ^ i)
+        i = turned_words(simd.wrapping_add(i, j))
+        j = mixed_words(j ^ k)
+        k = turned_words(simd.wrapping_add(k, l))
+        l = mixed_words(l ^ m)
+        m = turned_words(simd.wrapping_add(m, o))
+        o = mixed_words(o ^ a)
+    }
+    inline.set_lanes(mut x, 0, a)
+    inline.set_lanes(mut x, 16, b)
+    inline.set_lanes(mut x, 32, c)
+    inline.set_lanes(mut x, 48, d)
+    inline.set_lanes(mut x, 64, e)
+    inline.set_lanes(mut x, 80, f)
+    inline.set_lanes(mut x, 96, g)
+    inline.set_lanes(mut x, 112, h)
+    inline.set_lanes(mut x, 128, i)
+    inline.set_lanes(mut x, 144, j)
+    inline.set_lanes(mut x, 160, k)
+    inline.set_lanes(mut x, 176, l)
+    inline.set_lanes(mut x, 192, m)
+    inline.set_lanes(mut x, 208, o)
+}
+
+@test
+fn x86_wide_word_shuffles_match_scalar_lanes_with_and_without_spare_registers() {
+    let mut start: Inline[u16, 224] = [0; 224]
+    for i in 0u64 .. 224 {
+        start[i] = int.truncate(int.wrapping_mul(i + 1, 0x9E37_79B9_7F4A_7C15) >> 23)
+    }
+    let mixed: Inline[u64, 8] = [2, 0, 3, 1, 5, 7, 4, 6]
+    for n in 0u64 .. 12 {
+        for rows in [2u64, 14u64] {
+            let mut want = start
+            for _ in 0u64 .. n {
+                for r in 0u64 .. rows {
+                    let was = want
+                    let next = (r + 1) % rows * 16
+                    for l in 0u64 .. 16 {
+                        let from = if r % 2 == 0 {
+                            l ^ 1
+                        } else {
+                            l / 8 * 8 + mixed[l % 8]
+                        }
+                        let (p, q) = (was[r * 16 + from], was[next + from])
+                        want[r * 16 + l] = if r % 2 == 0 {
+                            int.wrapping_add(p, q)
+                        } else {
+                            p ^ q
+                        }
+                    }
+                }
+            }
+            let mut got = start
+            if rows == 2 {
+                few_words(mut got, n)
+            } else {
+                many_words(mut got, n)
+            }
+            assert(got == want, "\(rows) rows, \(n) turns")
+        }
+    }
+}
+
+// `rows` sums stored after all are made.
+fn sums_kernel(rows: u64) -> String {
+    let mut s =
+        "fn f(mut xs: List[f32], n: u64) {\n    let k: Simd[f32, 8] = list.lanes(xs, 0)\n    for i in 0u64 .. n {\n        let j = 32 + (i & 3) * 64\n"
+    for r in 0u64 .. rows {
+        string.push(
+            mut s, "        let x\(r): Simd[f32, 8] = simd.add((list.lanes(xs, j + \(16 * r)) : Simd[f32, 8]), k)\n",
+        )
+    }
+    for r in 0u64 .. rows {
+        string.push(mut s, "        list.set_lanes(mut xs, j + \(16 * r), x\(r))\n")
+    }
+    string.push(mut s, "    }\n}\n")
+    s
+}
+
+// `four_sums` below.
+fn four_sums_kernel() -> String {
+    #|fn f(mut rows: List[Inline[Simd[f32, 4], 4]], ks: List[Inline[Simd[f32, 4], 4]], n: u64) {
+    #|    for i in 0u64 .. n {
+    #|        let (r, k) = (rows[i], ks[i])
+    #|        let (x, y) = (simd.add(r[0], k[0]), simd.add(r[1], k[1]))
+    #|        let (z, w) = (simd.add(r[2], k[2]), simd.add(r[3], k[3]))
+    #|        let (a, b) = (simd.shuffle(x, y, [0u8, 4, 1, 5]), simd.shuffle(z, w, [0u8, 4, 1, 5]))
+    #|        let (c, d) = (simd.shuffle(x, y, [2u8, 6, 3, 7]), simd.shuffle(z, w, [2u8, 6, 3, 7]))
+    #|        let (e, f) = (simd.shuffle(a, b, [0u8, 1, 4, 5]), simd.shuffle(a, b, [2u8, 3, 6, 7]))
+    #|        let (g, h) = (simd.shuffle(c, d, [0u8, 1, 4, 5]), simd.shuffle(c, d, [2u8, 3, 6, 7]))
+    #|        rows[i] = [e, f, g, h]
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn x86_vectors_stored_in_a_turn_share_one_nan_test_however_many() {
+    let mut kernels: List[(String, String)] = [("lone rows", four_sums_kernel())]
+    for rows in [2u64, 3u64, 4u64] {
+        list.push(mut kernels, ("\(rows) rows", sums_kernel(rows)))
+    }
+    for (name, src) in view kernels {
+        let (m, _) = encoded_kernel(clone(src))
+        let turns = vex_turns(m)
+        assert(!list.is_empty(turns), name)
+        for turn in view turns {
+            let tests = times(turn, 0x1020E) + times(turn, 0x217)
+            assert(tests == 1, "\(name): \(listed(turn))")
+        }
+    }
+}
+
+type Lane4 = Simd[f32, 4]
+
+fn four_sums(mut rows: List[Inline[Lane4, 4]], ks: List[Inline[Lane4, 4]], n: u64) {
+    for i in 0u64 .. n {
+        let (r, k) = (rows[i], ks[i])
+        let (x, y) = (simd.add(r[0], k[0]), simd.add(r[1], k[1]))
+        let (z, w) = (simd.add(r[2], k[2]), simd.add(r[3], k[3]))
+        let (a, b) = (simd.shuffle(x, y, [0u8, 4, 1, 5]), simd.shuffle(z, w, [0u8, 4, 1, 5]))
+        let (c, d) = (simd.shuffle(x, y, [2u8, 6, 3, 7]), simd.shuffle(z, w, [2u8, 6, 3, 7]))
+        let (e, f) = (simd.shuffle(a, b, [0u8, 1, 4, 5]), simd.shuffle(a, b, [2u8, 3, 6, 7]))
+        let (g, h) = (simd.shuffle(c, d, [0u8, 1, 4, 5]), simd.shuffle(c, d, [2u8, 3, 6, 7]))
+        rows[i] = [e, f, g, h]
+    }
+}
+
+fn three_wide_sums(mut xs: List[f64], ks: List[f64], n: u64) {
+    for i in 0u64 .. n {
+        let j = i * 16
+        let a: Simd[f64, 4] = simd.add((list.lanes(xs, j) : Simd[f64, 4]), list.lanes(ks, j))
+        let b: Simd[
+            f64,
+            4,
+        ] = simd.add((list.lanes(xs, j + 4) : Simd[f64, 4]), list.lanes(ks, j + 4))
+        let c: Simd[
+            f64,
+            4,
+        ] = simd.add((list.lanes(xs, j + 8) : Simd[f64, 4]), list.lanes(ks, j + 8))
+        list.set_lanes(mut xs, j, a)
+        list.set_lanes(mut xs, j + 4, b)
+        list.set_lanes(mut xs, j + 8, c)
+    }
+}
+
+fn quads(xs: List[f32], at: u64) -> Inline[Lane4, 4] {
+    [list.lanes(xs, at), list.lanes(xs, at + 4), list.lanes(xs, at + 8), list.lanes(xs, at + 12)]
+}
+
+// Adding opposite infinities leaves a NaN with its sign set, which memory must never hold. One lane
+// in each turn has it, and its neighbours hold both zeros.
+@test
+fn x86_a_nan_in_any_lane_of_a_shared_test_is_stored_canonical() {
+    let (up, down): (f32, f32) = (float.from_bits32(0x7F800000), float.from_bits32(0xFF800000))
+    let (
+        high,
+        low,
+    ): (f64, f64) = (float.from_bits64(0x7FF0000000000000), float.from_bits64(0xFFF0000000000000))
+    let mut xs: List[f32] = []
+    let mut ks: List[f32] = []
+    let mut zs: List[f64] = []
+    let mut ws: List[f64] = []
+    for i in 0u64 .. 17 {
+        for l in 0u64 .. 16 {
+            let negative = l % 2 == 1
+            let (x, z): (f32, f64) = if negative {
+                (-0.0, -0.0)
+            } else {
+                (0.0, 0.0)
+            }
+            list.push(
+                mut xs,
+                if i == l {
+                    up
+                } else {
+                    x
+                },
+            )
+            list.push(
+                mut ks,
+                if i == l {
+                    down
+                } else {
+                    x
+                },
+            )
+            list.push(
+                mut zs,
+                if i == l {
+                    low
+                } else {
+                    z
+                },
+            )
+            list.push(
+                mut ws,
+                if i == l {
+                    high
+                } else {
+                    z
+                },
+            )
+        }
+    }
+    let mut rows: List[Inline[Lane4, 4]] = []
+    let mut steps: List[Inline[Lane4, 4]] = []
+    for i in 0u64 .. 17 {
+        list.push(mut rows, quads(xs, i * 16))
+        list.push(mut steps, quads(ks, i * 16))
+    }
+    four_sums(mut rows, steps, 17)
+    for i in 0u64 .. 17 {
+        for r in 0u64 .. 4 {
+            list.set_lanes(mut xs, i * 16 + r * 4, rows[i][r])
+        }
+    }
+    three_wide_sums(mut zs, ws, 17)
+    for i in 0u64 .. 17 {
+        for l in 0u64 .. 16 {
+            // `four_sums` stores its rows as columns.
+            let k = l % 4 * 4 + l / 4
+            let want = if i == k {
+                0x7FC00000u32
+            } else if k % 2 == 1 {
+                0x80000000
+            } else {
+                0
+            }
+            assert(float.to_bits32(xs[i * 16 + l]) == want, "f32 turn \(i) lane \(l)")
+            if l >= 12 {
+                continue
+            }
+            let want = if i == l {
+                0x7FF8000000000000u64
+            } else if l % 2 == 1 {
+                0x8000000000000000
+            } else {
+                0
+            }
+            assert(float.to_bits64(zs[i * 16 + l]) == want, "f64 turn \(i) lane \(l)")
+        }
+    }
+}
+
+// Eight events a turn of the rounds, one a line of scalar work and four for the loop itself.
+fn long_kernel(rounds: u64, lines: u64) -> String {
+    let mut s =
+        "fn f(mut x: Simd[u32, 8], m: Simd[u32, 8], n: u64) -> u64 noalloc {\n    let mut a = x\n    let k = m\n    let mut s = n\n    for i in 0u64 .. n {\n"
+    for _ in 0u64 .. rounds {
+        string.push(mut s, "        a = simd.wrapping_add((a >> 7) | (a << 25), k)\n")
+    }
+    for i in 0u64 .. lines {
+        string.push(
+            mut s,
+            if i % 2 == 0 {
+                "        s = int.wrapping_mul(s, 3)\n"
+            } else {
+                "        s = s ^ i\n"
+            },
+        )
+    }
+    string.push(mut s, "    }\n    x = a\n    s\n}\n")
+    s
+}
+
+@test
+fn x86_wide_loops_hold_4096_events_and_no_more() {
+    for (lines, wide) in [(4u64, true), (5u64, false)] {
+        let (m, _) = encoded_kernel(long_kernel(511, lines))
+        assert(list.is_empty(ymm_opcodes(m)) != wide, "\(511 * 8 + lines + 4) events")
+    }
+}
+
+type Lane8 = Simd[u32, 8]
+
+fn round_lanes(a: Lane8, k: Lane8) -> Lane8 noalloc {
+    simd.wrapping_add((a >> 7) | (a << 25), k)
+}
+
+fn eight_rounds(a: Lane8, k: Lane8, l: Lane8) -> Lane8 noalloc {
+    let b = round_lanes(round_lanes(round_lanes(round_lanes(a, k), l), k), k)
+    round_lanes(round_lanes(round_lanes(round_lanes(b, l), l), k), l)
+}
+
+fn many_rounds(mut x: Inline[u32, 8], k: Lane8, l: Lane8, n: u64) noalloc {
+    let mut a: Lane8 = inline.lanes(x, 0)
+    for _ in 0u64 .. n {
+        a = eight_rounds(eight_rounds(eight_rounds(eight_rounds(a, k, l), l, k), k, l), k, l)
+        a = eight_rounds(eight_rounds(eight_rounds(eight_rounds(a, l, k), l, k), k, l), l, k)
+        a = eight_rounds(eight_rounds(eight_rounds(eight_rounds(a, k, l), k, l), l, k), k, l)
+        a = eight_rounds(eight_rounds(eight_rounds(eight_rounds(a, l, k), k, l), k, l), l, k)
+        a = eight_rounds(eight_rounds(eight_rounds(eight_rounds(a, k, l), l, k), l, k), k, l)
+    }
+    inline.set_lanes(mut x, 0, a)
+}
+
+// One turn holds 160 rounds: 1280 events, each lane checked against the same rounds one at a time.
+@test
+fn x86_long_wide_loops_match_scalar_lanes() {
+    let swaps = [
+        false,
+        true,
+        false,
+        false,
+        true,
+        true,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false,
+    ]
+    let first = [false, true, false, false, true, true, false, true]
+    let k: Inline[u32, 8] = [1, 0x80000000, 3, 0xFFFFFFFF, 5, 0x12345678, 7, 8]
+    let l: Inline[u32, 8] = [9, 10, 0x7FFFFFFF, 12, 0xDEADBEEF, 14, 15, 0]
+    for n in 0u64 .. 4 {
+        let mut x: Inline[u32, 8] = [0, 1, 0x80, 0xFFFFFFFF, 0x80000000, 77, 0x7F, 0xCAFEBABE]
+        let mut want = x
+        many_rounds(mut x, inline.lanes(k, 0), inline.lanes(l, 0), n)
+        for _ in 0u64 .. n {
+            for swap in swaps {
+                for other in first {
+                    for i in 0u64 .. 8 {
+                        let add = if other == swap {
+                            k[i]
+                        } else {
+                            l[i]
+                        }
+                        want[i] = int.wrapping_add((want[i] >> 7) | (want[i] << 25), add)
+                    }
+                }
+            }
+        }
+        assert(x == want, "\(n) turns")
     }
 }
 
