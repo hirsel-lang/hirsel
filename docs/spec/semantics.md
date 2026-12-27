@@ -976,6 +976,12 @@ The float operation table gives the comparison result types.
   `simd.wrapping_mul`, `simd.saturating_add` and `simd.saturating_sub` take two vectors of
   one type and apply their `int` namesakes to each lane. `+`, `-`, `*`, `/`, `%`, unary `-`
   and the comparison operators are refused on vectors.
+- **Order.** `simd.min(a, b)` and `simd.max(a, b)` take two vectors of one integer type and
+  give the lesser or greater of each pair of lanes, compared as `T`, signed or unsigned. On
+  x86-64, lanes of up to 32 bits are `pminub`, `pmaxub`, `pminsw` and `pmaxsw`, or a short
+  SSE2 sequence for the others; at v3 each is one of the `vpmins`, `vpminu`, `vpmaxs` and
+  `vpmaxu` forms. On ARM64 they are `smin`, `umin`, `smax` and `umax`. 64-bit lanes compare
+  and select on both. The float forms are in the table below.
 - **Widening and narrowing.** Each product below is exact: an `i16` times an `i16` always
   fits in an `i32`.
   - `simd.mulhi_i16(a, b)` takes two `Simd[i16, n]` and returns a `Simd[i16, n]` whose
@@ -1017,6 +1023,11 @@ The float operation table gives the comparison result types.
   they do not; `lt` compares as `T`, signed or unsigned.
 - **Making.** `simd.splat(x)` puts the `T` `x` in every lane of the expected vector type, and
   `simd.from(a)` turns an `Inline[T, n]` into a `Simd[T, n]`, lane i from element i.
+- **Halves.** `simd.join(lo, hi)` takes two 128-bit vectors of one type `Simd[T, n]` and
+  returns the `Simd[T, 2n]` whose lane i is lane i of `lo` when i < n and lane i − n of `hi`
+  otherwise. `simd.low(v)` and `simd.high(v)` take a 256-bit `Simd[T, 2n]` and return its
+  first and its last n lanes as a `Simd[T, n]`. All three take integer and float lanes and
+  keep every bit; no other sizes are accepted.
 - **Swizzle.** `simd.swizzle(t, i)` takes a table `t: Simd[T, m]`, where `T` is `u8` or `i8`,
   and indices `i: Simd[u8, n]`, where `m` and `n` are each 16 or 32, and returns a
   `Simd[T, n]` whose lane k is lane `i[k]` of `t` when `i[k] < m`, and 0 otherwise.
