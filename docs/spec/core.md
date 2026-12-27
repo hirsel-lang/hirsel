@@ -826,9 +826,11 @@ Outcome: success.
   removed is restored. `host.rename(d, from, to)` gives the regular file or symbolic link
   `from` the name `to`, both in the one `Dir` `d`, replacing an absent name, regular file or
   symbolic link at `to`. The link itself is moved or replaced, and its target is never
-  followed, opened or changed. A directory or any other kind of entry at either final
-  component is `Denied`. The final component of either path is not followed as a symbolic
-  link. It returns `NotFound` when `from` is absent, and `Denied` when `from` is a directory
+  followed, opened or changed. Moving a symbolic link as `from` requires the `CreateLink`
+  right on `d`; without it the result is `Denied`. Replacing a symbolic link at `to` with a
+  regular file does not require `CreateLink`. A directory or any other kind of entry at
+  either final component is `Denied`. The final component of either path is not followed as
+  a symbolic link. It returns `NotFound` when `from` is absent, and `Denied` when `from` is a directory
   or other kind, or `to` names a directory or other kind. On an error it renames nothing.
   When both names identify the same file or symbolic link it succeeds and changes nothing.
   Native hosts inspect the final kinds before `renameat`; if a concurrent change wins that
