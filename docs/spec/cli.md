@@ -354,9 +354,13 @@ different pinned host. Add `--json` for the whole page:
 
 `selection` is null until the member is active. An unknown installation or member exits 1, and
 an installation that changed during the read exits 75.
-Listing opens no session. Select the complete `selection` string for one
-reviewed offer. A permission key alone can name multiple operations.
-The other commands in this section still report `unavailable`.
+Listing opens no session. If the selected member is `Cold`, listing asks the
+host to wake it through the ordinary cold-wake path and waits for the existing
+call timeout. Parked, stopped and failed members stay stopped and are reported
+as inactive with their saved state. A timeout exits 75. Select the complete
+`selection` string for one reviewed offer. A permission key alone can name
+multiple operations. `hirsel mcp --instance` remains unavailable until its
+session transport is implemented.
 
 ```sh
 hirsel call --instance work --tenant test --member api --allow "$SELECTION" -- main/double --arg 7

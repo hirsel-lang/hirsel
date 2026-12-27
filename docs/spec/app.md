@@ -689,8 +689,8 @@ Removing and later approving the selection again does not revive that request.
 
 The host opens the caller's session with `AppHostedSessionAsk` and approves the
 selection with a consent edit. The standalone CLI lists an installed member's offers with
-`call --instance --list`. It still reports `unavailable` for the other forms of `call --instance`
-and for `mcp --instance`.
+`call --instance --list` and invokes entries through the same operator session,
+consent and dispatch requests. It still reports `unavailable` for `mcp --instance`.
 
 A serving class child can use its own `places.Seed` in a Process or Packed
 execution. It needs no `Places` grant or child class of its own. Approve the
