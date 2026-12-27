@@ -115,7 +115,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Reuse `WritePage`, `Written` | `checkpoint_pages` and `atomic_write_rel`; each page is staged once |
 | Reuse `Lock`, `Repair`, `Root` | `acquire_lock`, a second look at the pages, and the root's rename. The root is replaced only if its digest is still the pinned one, or if there is none to read |
 | Reuse `Reclaim`, `Damage` | the capacity sweep, and a page `lookup_pack` refuses |
-| Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel` |
+| Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel`. Only first visits are saved and replayed |
 | Plan demand | `demanded`, `left_out` and `few_read` in `lower_demand.hirsel`: callers in the current program, reached or not. A test program counts only the callers its tests reach, and lowers no other body: that is `words` in `CompilerShared` |
 | Plan `Lower` | `member_body_key` and `release_key`, and discovery from the current roots |
 | Output `Take`, `Emit` | `keep_pages`, and the fragment cache with the origin its producer wrote |
@@ -130,6 +130,23 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Shared `Leave` | `leave_module` |
 | Shared `over` | the request loop in `prepared_cli.hirsel`. Only recorded runs go on after a failure, and they share no check |
 
+## Plans the compiler made
+
+`proof_trace_plan` in `compiler/hirsel-compiler/tests/plan_trace_laws.hirsel` writes each of the 96
+programs of `CompilerPlan` as source and plans it from the plan before, one edit at a time.
+`TraceCompilerPlan` accepts the 96 builds only if a run of the model leaves out the same words with
+the same number of observed and replayed bodies. The checker runs it on a [fresh
+report](../gate/check/README.md#running-it-locally), and again with one word left out that `main`
+reads, which must stop at that build.
+
+The compiler sees less than the model in one place. It keeps the result of a call in a stack slot
+and does not follow a constant word through it, so a caller that hands on one word of a callee's
+result returns that word. `SlotConstants` says so. A result that is returned whole keeps its
+constants (`return_laws.hirsel`).
+
+The trace does not cover the image (`Lower` after the words are fixed), nor the saved rows of
+`CompilerReuse`, `CompilerOutput` and `CompilerShared`.
+
 ## Found by the models
 
 - A builder that waits until all its staged pages are present can be swept for ever. It writes each
@@ -142,6 +159,8 @@ them yet, so those actions are the contract for that writer. The rest names code
   whose own tests serve no stream was given a scheduler because another program's test serves one.
   The drop code of an erased value has a case for each payload that another program's test erases.
   Each fact that shapes a program must come from what its own tests reach (`Beside`).
+- `CompilerPlan` once saved what the last visit to a function saw. The compiler saves the first. The
+  trace showed it: the compiler replayed a first visit for which the model had no row that fits.
 - A held state is about one module. If the run went on after a refused program, a later one could
   leave its own module there (`Continue`, which needs four programs).
 

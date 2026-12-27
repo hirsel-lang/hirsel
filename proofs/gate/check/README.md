@@ -69,7 +69,7 @@ proofs_check lean core-ir
 
 `hirsel test proofs/gate/check --all -j 2` runs the checker's laws.
 
-## Fresh Store, Runner and Fleet traces
+## Fresh Store, Runner, Fleet and compiler traces
 
 Run these commands from the checkout root with the helper above. Give each
 run an empty directory under `target` and stop on the first failure. Keep the
@@ -101,6 +101,11 @@ hirsel test core/programs/fleet "${common[@]}" \
     $(printf -- '--exact hirsel.ai/fleet@1/laws/proof_trace_%s ' credits control topology admission evidence issuer) \
     --test-outputs "$run/fleet.json.outputs" >"$run/fleet.json"
 proofs_check fleet --trace-only --workers 2 --trace-from-tests "$run/fleet.json"
+
+hirsel test compiler/hirsel-compiler "${common[@]}" \
+    --exact local/hirsel_compiler@0/laws/proof_trace_plan \
+    --test-outputs "$run/plan.json.outputs" >"$run/plan.json"
+proofs_check compiler-reuse --module CompilerPlan --trace-only --trace-from-tests "$run/plan.json"
 ```
 
 The checker requires a complete successful v2 report with zero cached, failed,

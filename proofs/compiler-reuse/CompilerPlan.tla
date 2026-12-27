@@ -29,9 +29,9 @@ VARIABLES
     prog,       \* the current program
     pc,
     plan,       \* the plan being made
-    rows,       \* what the last build observed at each function's last visit
+    rows,       \* what the last build observed at each function's first visit
     mask,       \* the last build's demand
-    seen,       \* what this build observed so far
+    seen,       \* what this build's first visits observed so far
     reach,      \* the functions the last finished image holds
     frags,      \* the last lowering of each function and of Main
     builds
@@ -169,8 +169,9 @@ Fits(i, row) ==
 
 Advance(i, same, words, wakes) ==
     /\ plan' = Visit(plan, i, Callees(prog, i), same, words, wakes)
-    /\ seen' = [seen EXCEPT ![i] = [body |-> Body(prog, i), same |-> same, words |-> words,
-                                    visible |-> Visible(prog, i, plan.known)]]
+    /\ seen' = IF seen[i] /= NoRow THEN seen
+               ELSE [seen EXCEPT ![i] = [body |-> Body(prog, i), same |-> same, words |-> words,
+                                         visible |-> Visible(prog, i, plan.known)]]
     /\ UNCHANGED <<prog, pc, rows, mask, reach, frags, builds>>
 
 (* Observe the body. The result waits for its turn, so it saw what the turn sees. *)
@@ -181,11 +182,11 @@ Observe ==
            same == Constants(prog, i, known)
        IN Advance(i, same, LeftOut(same, WarmDemand(i)), TRUE)
 
-(* Take the saved observation, under the demand of this build. *)
+(* Take the saved observation, under the demand of this build. A woken function is observed. *)
 Replay ==
     /\ pc = "plan" /\ plan.queue /= <<>>
     /\ LET i == Head(plan.queue) IN
-        /\ rows[i] /= NoRow
+        /\ rows[i] /= NoRow /\ seen[i] = NoRow
         /\ Fits(i, rows[i])
         /\ LET same == rows[i].same
                words == IF Fault = "OldWords" THEN rows[i].words ELSE LeftOut(same, WarmDemand(i))
