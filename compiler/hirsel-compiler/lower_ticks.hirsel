@@ -8,7 +8,8 @@
 // tick then takes one away, and is slow when the result is negative.
 //
 // Where `split_loops` made a copy that doesn't tick, the copy takes only the turns before the
-// next slow tick. The loop itself takes that tick, and then goes back to the copy's tests.
+// next slow tick. The loop itself takes that tick, and then goes back to the copy's tests. When
+// that tick is not the last of its turn, the end of the turn finds more steps than it began with.
 
 // More new ways out than this cost more code than the loop saves.
 const STEP_EXITS: u64 = 16
@@ -257,6 +258,10 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
             if q.inside[to] && first[to] != PR_NONE {
                 let row = b.edges[e]
                 let again = copy_start(k, to)
+                let mut began = PR_NONE
+                if again != to && pr_dominates(f.idom, to, t) && ticks_inside(b, f, to, t, tick) {
+                    began = first[to]
+                }
                 turn_back(
                     mut w,
                     mut k,
@@ -267,6 +272,7 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
                     row,
                     ir.BlockId(id: ir.narrow(again)),
                     first[again] != PR_NONE,
+                    began,
                     b.origins[tick],
                 )
                 continue
@@ -326,32 +332,181 @@ fn step_access(b: ir.Body, inst: ir.Inst) -> bool {
     }
 }
 
-// Whether a loop takes one step at the end of every turn and reaches the runtime nowhere
-// else, so that its count alone says how many steps it took.
-fn ticks_each_turn(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> bool {
+// The steps a loop takes on every whole turn, and those its turn has taken where a block starts.
+type TurnSteps {
+    each: u64,
+    before: List[u64]
+}
+
+// The steps of a loop that takes as many whichever way a turn goes, the last at its end, and
+// reaches the runtime nowhere else, so that its count alone says how many steps it took.
+fn turn_steps(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> Option[TurnSteps] {
     let FixedStep(step) = c.step else {
-        return false
+        return None
     }
     if step & (step - 1) != 0 || !holds_steps(b, q, []) {
-        return false
+        return None
     }
-    let mut all = 0u64
+    let mut before: List[u64] = ir.empty_list()
+    ir.fill(mut before, list.len(b.blocks), PR_NONE)
+    let mut after = clone(before)
+    before[q.head] = 0
     for t in q.blocks {
+        if t != q.head {
+            for p in f.preds[t] {
+                if after[p] == PR_NONE || before[t] != PR_NONE && before[t] != after[p] {
+                    return None
+                }
+                before[t] = after[p]
+            }
+        }
+        let mut taken = before[t]
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             if is_tick(b, i) {
-                all += 1
+                taken += 1
+            }
+        }
+        after[t] = taken
+    }
+    let mut each = 0u64
+    for e in q.back {
+        let t = f.src[e]
+        let (_, on) = closing_tick(b, t)?
+        if on != e || each != 0 && after[t] != each {
+            return None
+        }
+        each = after[t]
+    }
+    Some(TurnSteps(each: each, before: take before))
+}
+
+// A block on the way to `to`, with `width` values to hand on, that a copy leaves by once its
+// counter has lost one step for each whole turn since `g.counter`. It takes the other steps of
+// those turns, and the `taken` steps of the turn the copy left.
+fn settle_block(mut w: ir.Body, g: Front, taken: u64, to: u64, width: u64) -> u64 {
+    let mut params: List[ir.ValueId] = ir.empty_list()
+    for _ in 0u64 .. width {
+        let v = fresh_value(mut w)
+        ir.push(mut params, v)
+    }
+    let next = fresh_edge(mut w, to, params)
+    let range = pk_pool(mut w, params)
+    let at = step_word(mut w)
+    let into = step_word(mut w)
+    let left = fresh_value(mut w)
+    let turns = fresh_value(mut w)
+    let others = fresh_value(mut w)
+    let more = fresh_value(mut w)
+    let part = fresh_value(mut w)
+    let all = fresh_value(mut w)
+    let rest = fresh_value(mut w)
+    let start = list.len(w.insts)
+    for inst in [
+        ir.Place(address: at, fail: None),
+        ir.Read(result: left, address: at),
+        ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64,
+            result: turns,
+            left: value_of(g.counter),
+            right: left,
+            fail: None,
+        ),
+        ir.Const(result: others, bits: g.each - 1),
+        ir.Binary(op: ir.Mul, ty: ir.I64, result: more, left: turns, right: others, fail: None),
+        ir.Const(result: part, bits: taken),
+        ir.Binary(op: ir.Add, ty: ir.I64, result: all, left: more, right: part, fail: None),
+        ir.Binary(op: ir.Sub, ty: ir.I64, result: rest, left: left, right: all, fail: None),
+        ir.Place(address: into, fail: None),
+        ir.Store(address: into, value: rest),
+    ] {
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, g.origin)
+    }
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: range, insts: pk_range(start, list.len(w.insts)), term: ir.Jump(next)),
+    )
+    ir.push(mut w.raises, 0)
+    list.len(w.blocks) - 1
+}
+
+// The settling block for `taken` steps on the way to `to`, shared when it hands nothing on.
+fn settled_way(
+    mut w: ir.Body,
+    g: Front,
+    taken: u64,
+    to: u64,
+    width: u64,
+    mut made: List[(u64, u64, u64)],
+) -> ir.BlockId {
+    if width == 0 {
+        for (steps, on, at) in made {
+            if steps == taken && on == to {
+                return ir.BlockId(id: ir.narrow(at))
             }
         }
     }
-    for e in q.back {
-        let Some((_, on)) = closing_tick(b, f.src[e]) else {
-            return false
+    let at = settle_block(mut w, g, taken, to, width)
+    if width == 0 {
+        ir.push(mut made, (taken, to, at))
+    }
+    ir.BlockId(id: ir.narrow(at))
+}
+
+// The loop to copy when a turn takes more than one step: as written, but each way out of the
+// middle of a turn goes by a settling block in `w`. The head's own way out goes to `g.home`.
+fn settled_ways(
+    b: ir.Body,
+    q: Turning,
+    steps: TurnSteps,
+    g: Front,
+    mut w: ir.Body,
+) -> (ir.Body, Turning) {
+    let mut out = ir.dup(b)
+    let mut made: List[(u64, u64, u64)] = ir.empty_list()
+    let mut edges: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        let mut taken = steps.before[t]
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if is_tick(b, i) {
+                taken += 1
+                continue
+            }
+            if let Some(to) = ir.fail_of(b, b.insts[i]) {
+                let at = settled_way(mut w, g, taken, int.widen(to.id), 0, mut made)
+                let inst = retain_rewrite_fail(mut out, b.insts[i], at)
+                out.insts[i] = inst
+            }
         }
-        if on != e {
-            return false
+        if t == q.head {
+            continue
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            let row = b.edges[e]
+            let to: u64 = int.widen(row.target.id)
+            if !q.inside[to] {
+                let at = settled_way(mut w, g, taken, to, int.widen(row.args.len), mut made)
+                out.edges[e].target = at
+            }
         }
     }
-    all == list.len(q.back)
+    let mut inside = clone(q.inside)
+    while list.len(inside) < list.len(w.blocks) {
+        ir.push(mut inside, false)
+    }
+    (
+        take out,
+        Turning(
+            head: q.head,
+            blocks: clone(q.blocks),
+            inside: take inside,
+            into: clone(q.into),
+            back: clone(q.back),
+        ),
+    )
 }
 
 // The one way from outside into a loop with a copy.
@@ -373,10 +528,13 @@ fn home_block(b: ir.Body, q: Turning, mut w: ir.Body) -> u64 {
 // counter is one more than the steps that don't.
 fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w: ir.Body) {
     let at = step_word(mut w)
-    let counter = ir.value_name(fresh_value(mut w))
+    let mut counter = g.counter
+    if counter == PR_NONE {
+        counter = ir.value_name(fresh_value(mut w))
+    }
     ir.push(mut g.insts, ir.Place(address: at, fail: None))
     ir.push(mut g.insts, ir.Read(result: value_of(counter), address: at))
-    let least = front_constant(mut w, mut g, TASK_TURNS + 1)
+    let least = front_constant(mut w, mut g, TASK_TURNS * g.each + 1)
     let enough = fresh_value(mut w)
     ir.push(
         mut g.insts,
@@ -394,8 +552,16 @@ fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w
     let shift = front_constant(mut w, mut g, int.widen(int.trailing_zeros(step)))
     let span = front_word(mut w, mut g, ir.Sub, last, count)
     let turns = front_word(mut w, mut g, ir.Shr, span, shift)
-    let two = front_constant(mut w, mut g, 2)
-    let quiet = front_word(mut w, mut g, ir.Sub, counter, two)
+    let quiet = if g.each == 1 {
+        let two = front_constant(mut w, mut g, 2)
+        front_word(mut w, mut g, ir.Sub, counter, two)
+    } else {
+        let one = front_constant(mut w, mut g, 1)
+        let steps = front_word(mut w, mut g, ir.Sub, counter, one)
+        let each = front_constant(mut w, mut g, g.each)
+        let whole = front_word(mut w, mut g, ir.Div, steps, each)
+        front_word(mut w, mut g, ir.Sub, whole, one)
+    }
     let mut fits = PR_NONE
     front_less(mut w, mut g, turns, quiet, mut fits)
     let next = list.len(w.blocks) + 1
@@ -410,6 +576,9 @@ fn stop_at_tick(c: Counted, step: u64, last: u64, lead: u64, mut g: Front, mut w
     g.last = last
     let bound = front_word(mut w, mut g, ir.Add, last, lead)
     g.bound = bound
+    if g.settle != PR_NONE {
+        g.home = g.settle
+    }
 }
 
 // The block of a way out of a copy, on its way by `next`: takes from the counter one step for
@@ -587,7 +756,8 @@ fn pay_step(
 
 // Ticks at the end of block `at`, which leaves by `e`, whose row was `row`. Both ways go
 // straight there, so no value has to be in the same place after them. A slow tick goes to
-// `again`, where the counter is a parameter when `held`.
+// `again`, where the counter is a parameter when `held`. So does a turn that ends with no fewer
+// steps than the `began` it started with, where that is a value: a tick inside it was slow.
 fn turn_back(
     mut w: ir.Body,
     mut k: Ticking,
@@ -598,6 +768,7 @@ fn turn_back(
     row: ir.Edge,
     again: ir.BlockId,
     held: bool,
+    began: u64,
     origin: ir.Origin,
 ) {
     let (paid, more) = take_step(mut w, mut k, at, steps, origin)
@@ -611,7 +782,62 @@ fn turn_back(
     let back = step_edge(mut w, again, back_args)
     w.blocks[slow].term = ir.Jump(back)
     let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), ir.Range(start: 0, len: 0))
-    w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
+    if began == PR_NONE {
+        w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
+        return
+    }
+    let none = ir.Range(start: 0, len: 0)
+    let test = step_block(mut w, mut k)
+    let quiet = step_edge(mut w, ir.BlockId(id: ir.narrow(test)), none)
+    w.blocks[at].term = ir.Branch(condition: more, yes: quiet, no: slow_edge)
+    let fewer = fresh_value(mut w)
+    ir.push(
+        mut k.insts[test],
+        ir.Compare(
+            op: ir.Lt,
+            ty: ir.I64,
+            result: fewer,
+            left: value_of(paid),
+            right: value_of(began),
+        ),
+    )
+    ir.push(mut k.origins[test], origin)
+    let drew = step_block(mut w, mut k)
+    let mut on_args = row.args
+    if held {
+        on_args = with_steps(mut w, row.args, paid)
+    } else {
+        write_steps(mut w, mut k, drew, paid, 1, origin)
+    }
+    let on = step_edge(mut w, again, on_args)
+    w.blocks[drew].term = ir.Jump(on)
+    let drew_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(drew)), none)
+    w.blocks[test].term = ir.Branch(condition: fewer, yes: e, no: drew_edge)
+}
+
+// Whether a tick other than `last` lies on a way from `head` to the end of block `t`.
+fn ticks_inside(b: ir.Body, f: PrFlow, head: u64, t: u64, last: u64) -> bool {
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(b.blocks), false)
+    seen[head] = true
+    let mut pending: List[u64] = [head, t]
+    while let Some(x) = ir.pop(mut pending) {
+        for i in int.widen(b.blocks[x].insts.start) .. ir.end(b.blocks[x].insts) {
+            if i != last && is_tick(b, i) {
+                return true
+            }
+        }
+        if x == head {
+            continue
+        }
+        for p in f.preds[x] {
+            if !seen[p] {
+                seen[p] = true
+                ir.push(mut pending, p)
+            }
+        }
+    }
+    false
 }
 
 // The block that writes `steps` back and goes on to `to`.

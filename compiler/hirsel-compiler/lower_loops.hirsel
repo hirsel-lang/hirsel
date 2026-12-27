@@ -3435,11 +3435,19 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
             }
         }
         if size > LOOP_INSTS {
+            if option.is_some(view notes) {
+                let most = evidence_cap("insns", size, LOOP_INSTS)
+                note_loop_miss(b, q, "loop_too_large", Profitability, most, mut notes)
+            }
             refuse_loop(b, s, q, LoopTooLarge, mut notes)
             continue
         }
         let u = turned(b, s, q)
         let Some(c) = counted_noted(b, s, q, u, mut notes) else {
+            if option.is_some(view notes) {
+                let ways = evidence_kv_str("back_edges", ir.int_text(list.len(q.back)))
+                note_loop_miss(b, q, "loop_not_counted", Unsupported, ways, mut notes)
+            }
             continue
         }
         if !leaves_alone(b, f, q, u) {
@@ -3449,7 +3457,12 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
             refuse_loop(b, s, q, ResultUsedAfterEarlyExit, mut notes)
             continue
         }
-        if b.task_base != 0 && !ticks_each_turn(b, f, q, c) {
+        let steps = if b.task_base == 0 {
+            None
+        } else {
+            turn_steps(b, f, q, c)
+        }
+        if b.task_base != 0 && option.is_none(view steps) {
             if option.is_some(view notes) {
                 for t in q.blocks {
                     let span = b.blocks[t].insts
@@ -3472,7 +3485,7 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
             owned = Some(ir.dup(b))
         }
         if let Some(mut w) = owned {
-            let entry = split_loop(b, f, s, bounds, q, u, c, mut w, mut notes)
+            let entry = split_loop(b, f, s, bounds, q, u, c, steps, mut w, mut notes)
             if entry != PR_NONE {
                 any = true
                 ir.push(mut starts, (q.head, entry))
@@ -3485,6 +3498,49 @@ fn split_loops(b: ir.Body, mut known: Known, mut starts: List[(u64, u64)]) -> Op
     } else {
         None
     }
+}
+
+// Notes why no lanes came of a loop that may have no count, where its head turns away. A loop
+// of a task with no ticks is asked twice, and noted once.
+fn note_loop_miss(
+    b: ir.Body,
+    q: Turning,
+    why: String,
+    kind: ReasonKind,
+    evidence: String,
+    mut notes: Option[Asker],
+) {
+    let mut place = 0u32
+    for t in q.blocks {
+        let mut i = ir.end(b.blocks[t].insts)
+        while place == 0 && i > int.widen(b.blocks[t].insts.start) {
+            i -= 1
+            place = place_of(b, i)
+        }
+    }
+    if let Some(n) = view notes {
+        for d in n.notes.decisions {
+            if d.place == place && d.kind == "direct_vectorize" {
+                return
+            }
+        }
+    }
+    note_decision(
+        mut notes,
+        place,
+        "direct_vectorize",
+        "missed",
+        "loops",
+        why,
+        kind,
+        evidence,
+        0,
+        0,
+        0,
+        "",
+        "loops.lane_work",
+        "lane_work",
+    )
 }
 
 // The count a loop's head tests, when every way back adds one power of two or any other
@@ -3752,6 +3808,11 @@ type Front {
     tested_floor: u64,
     // Where the loop starts when a test refuses its range or the copy ends.
     home: u64,
+    // In a task whose turns take more than one step: the steps of a turn, the counter the copy
+    // starts with, and the settling block before `home`.
+    each: u64,
+    counter: u64,
+    settle: u64,
     origin: ir.Origin
 }
 
@@ -3764,11 +3825,12 @@ fn split_loop(
     q: Turning,
     u: Turned,
     c: Counted,
+    steps: Option[TurnSteps],
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> u64 {
     let from = body_sizes(w)
-    let entry = try_split(b, f, s, bounds, q, u, c, mut w, mut notes)
+    let entry = try_split(b, f, s, bounds, q, u, c, steps, mut w, mut notes)
     if entry != PR_NONE {
         return entry
     }
@@ -3812,6 +3874,9 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
         floor: 0,
         tested_floor: 0,
         home: q.head,
+        each: 1,
+        counter: PR_NONE,
+        settle: PR_NONE,
         origin: if head.insts.len == 0 {
             ir.origin(0, false, 0)
         } else {
@@ -3841,6 +3906,7 @@ fn try_split(
     q: Turning,
     u: Turned,
     c: Counted,
+    steps: Option[TurnSteps],
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> u64 {
@@ -3856,6 +3922,13 @@ fn try_split(
     if b.task_base != 0 {
         ir.clear(mut g.held)
         g.home = home_block(b, q, mut w)
+    }
+    let mut ways: Option[(ir.Body, Turning)] = None
+    if let Some(turn) = view steps && turn.each > 1 {
+        g.each = turn.each
+        g.counter = ir.value_name(fresh_value(mut w))
+        g.settle = settle_block(mut w, g, 0, g.home, int.widen(head.params.len))
+        ways = Some(settled_ways(b, q, turn, g, mut w))
     }
     for _ in 0u64 .. int.widen(head.params.len) {
         let v = fresh_value(mut w)
@@ -3875,6 +3948,9 @@ fn try_split(
         }
         if t == q.head {
             if !certain || !start_count(b, s, q, u, c, mut g, mut w) {
+                if option.is_some(view notes) {
+                    note_lane_miss(b, q, u, "range_not_known_before_loop", mut notes)
+                }
                 refuse_loop(b, s, q, RangeNotKnownBeforeLoop, mut notes)
                 return PR_NONE
             }
@@ -3889,6 +3965,9 @@ fn try_split(
         }
         t = int.widen(b.edges[e].target.id)
         if !q.inside[t] {
+            if option.is_some(view notes) {
+                note_lane_miss(b, q, u, "first_turn_leaves", mut notes)
+            }
             refuse_loop(b, s, q, FirstTurnLeaves, mut notes)
             return PR_NONE
         }
@@ -3960,7 +4039,10 @@ fn try_split(
         let into = fresh_edge(mut w, list.len(w.blocks) + 1, params)
         close_block(mut w, mut g, ir.Jump(into))
     }
-    let names = copy_loop(b, q, u, c, g, settled, mut w)
+    let names = match view ways {
+        Some((body, turning)) => copy_loop(body, turning, u, c, g, settled, mut w),
+        None => copy_loop(b, q, u, c, g, settled, mut w),
+    }
     if let Some(mut n) = notes {
         let ask = n.copied
         ask(b, s, q, u, c, g, settled, names, mut n.notes)
