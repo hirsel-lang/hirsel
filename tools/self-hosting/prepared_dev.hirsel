@@ -465,8 +465,10 @@ type Session {
     // The App's state directory, from the working directory and from the root.
     root: String,
     state: String,
-    // The served Place's address, or "" when the App has none.
+    // The first Place's address, or "" when the App has none, and the address of each Place by key.
+    // The Place's own listener holds it: the host's front edge routes names, and an IP is none.
     address: String,
+    addresses: Map[String, String],
     // What follows `--`, for the foreground program or else for the only Place.
     arguments: List[String],
     commands: List[table.Command],
@@ -615,11 +617,15 @@ fn write_addresses(
             ) => return Error("cannot create \(session.root)/\(at)"),
         }
         let dir = host.open_dir(root, at) ?=> |_| "cannot open \(session.root)/\(at)"
-        let text = "{\"place\":\(std.json.quote(place.key)),\"public\":\"\(session.address)\",\"link\":null,\"edges\":{},\"session\":\"\(id)\",\"pid\":\(pid)}\n"
+        let text = "{\"place\":\(std.json.quote(place.key)),\"public\":\"\(place_address(session, place.key))\",\"link\":null,\"edges\":{},\"session\":\"\(id)\",\"pid\":\(pid)}\n"
         std.file.replace(dir, "addresses.json", string.as_bytes(text))
             ?=> |_| "cannot write \(session.root)/\(at)/addresses.json"
     }
     Ok(())
+}
+
+fn place_address(session: Session, key: String) -> String {
+    clone(option.unwrap(map.get(session.addresses, key)))
 }
 
 fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) waits {
@@ -653,6 +659,7 @@ fn session_members(
 ) -> Result[List[release_input.Member], String] waits {
     let mut members: List[release_input.Member] = []
     for place in app.places {
+        let address = place_address(session, place.key)
         let mut files = match app_cli.dev_files(d, app.secrets.workspace, place) {
             Ok(take files) => take files,
             Error(take why) => {
@@ -682,17 +689,17 @@ fn session_members(
         let mut args = if session.foreground {
             []
         } else {
-            release_input.place_args(session.arguments, session.address)
+            release_input.place_args(session.arguments, address)
         }
         list.push(mut args, "--origin")
-        list.push(mut args, "http://\(session.address)")
+        list.push(mut args, "http://\(address)")
         list.push(
             mut members,
             release_input.Member(
                 name: clone(place.key),
                 tenant: clone(place.key),
                 trusted: true,
-                listen: "127.0.0.1:0",
+                listen: clone(address),
                 stream_listen: "",
                 package: clone(place.selector),
                 entry: clone(place.entry),
@@ -955,19 +962,19 @@ fn report(
 }
 
 fn announce(session: Session, place: app_cli.DevPlace) -> Result[(), Exit] waits {
+    let address = place_address(session, place.key)
     if session.foreground && !session.json {
         stderr.write(
-            session
-                .err, "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n",
+            session.err, "hirsel dev listen service=public address=\(address) place=\(place.key)\n",
         )
             ?=> main.stderr_exit
         return Ok(())
     }
     let line = if session.json {
         let at = std.json.quote(place.key)
-        "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(session.address)\"}}\n"
+        "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(address)\"}}\n"
     } else {
-        "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n"
+        "hirsel dev listen service=public address=\(address) place=\(place.key)\n"
     }
     stdout.write(session.out, line) ?=> main.stdout_exit
     Ok(())
@@ -1398,7 +1405,8 @@ fn listening() -> Result[List[u64], String] waits {
     Ok(take ports)
 }
 
-fn free_port(random: Random, wanted: u64) -> Result[u64, String] waits {
+// `held` names the ports this session has already chosen.
+fn free_port(random: Random, wanted: u64, held: List[u64]) -> Result[u64, String] waits {
     let taken = listening()?
     if wanted != 0 {
         if list.contains(taken, wanted) {
@@ -1411,7 +1419,7 @@ fn free_port(random: Random, wanted: u64) -> Result[u64, String] waits {
         host.random(random, mut seed)
         // Below the range the system hands to outgoing connections.
         let port = 20000 + int.widen::[u16, u64](list.word_le::[u16](seed, 0)) % 12000
-        if !list.contains(taken, port) {
+        if !list.contains(taken, port) && !list.contains(held, port) {
             return Ok(port)
         }
     }
@@ -1469,6 +1477,7 @@ fn serve_app(
             root: "",
             state: "",
             address: "",
+            addresses: map.new(),
             arguments: clone(parsed.arguments),
             commands: clone(ask.commands),
             foreground: true,
@@ -1483,13 +1492,27 @@ fn serve_app(
     }
     let mut sealed = take rights
     let (wanted, _) = dev_history(d, root, parsed.port)
-    let port = match free_port(random, wanted) {
-        Ok(port) => port,
-        Error(why) => {
-            secret_crypto.zero_bytes(mut sealed)
-            return Ok(blocked(why))
-        },
+    let mut ports: List[u64] = []
+    let mut addresses: Map[String, String] = map.new()
+    for i in 0 .. list.len(app.places) + 1 {
+        let asked = if i == 0 {
+            wanted
+        } else {
+            0
+        }
+        let port = match free_port(random, asked, ports) {
+            Ok(port) => port,
+            Error(why) => {
+                secret_crypto.zero_bytes(mut sealed)
+                return Ok(blocked(why))
+            },
+        }
+        list.push(mut ports, port)
+        if i < list.len(app.places) {
+            map.insert(mut addresses, clone(app.places[i].key), "127.0.0.1:\(port)")
+        }
     }
+    let host_port = ports[list.len(app.places)]
     let state = match absolute(root) {
         Ok(state) => state,
         Error(why) => {
@@ -1497,7 +1520,7 @@ fn serve_app(
             return Ok(blocked(why))
         },
     }
-    let started = start_dev_host(launcher, state, clone(parsed.host_settings), port, sealed)
+    let started = start_dev_host(launcher, state, clone(parsed.host_settings), host_port, sealed)
     secret_crypto.zero_bytes(mut sealed)
     let mut child: List[Proc] = list.with_capacity(1)
     match take started {
@@ -1512,7 +1535,8 @@ fn serve_app(
         err,
         root: take root,
         state: take state,
-        address: "127.0.0.1:\(port)",
+        address: "127.0.0.1:\(ports[0])",
+        addresses: take addresses,
         arguments: clone(parsed.arguments),
         commands: clone(ask.commands),
         foreground: app.entry != None,
