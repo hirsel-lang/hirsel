@@ -1,0 +1,622 @@
+type ProxyRun: send {
+    bound: Listener,
+    upstream: Addr,
+    authority: String,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    stop: Receiver[u64]
+}
+
+fn run_proxy_task(take p: ProxyRun) waits {
+    let ProxyRun(
+        bound: take bound,
+        upstream,
+        authority: take authority,
+        n,
+        c,
+        tasks,
+        err,
+        stop: take stop,
+    ) = take p
+    result
+        .unwrap(serve_proxy(
+        take bound,
+        upstream,
+        take authority,
+        n,
+        c,
+        tasks,
+        err,
+        Some(take stop),
+    ))
+}
+
+fn read_http_head(mut r: ReadHalf, mut buf: Bytes, until: Until) -> Result[u64, String] waits {
+    while list.len(buf) < 65536 {
+        if let Some(pos) = std.list.find_bytes(buf, 0, b"\r\n\r\n") {
+            return Ok(pos + 4)
+        }
+        let n = host.recv_bounded(mut r, mut buf, 4096, until) ?=> |_| "recv failed"
+        if n == 0 {
+            return Error("eof before head")
+        }
+    }
+    Error("head too large")
+}
+
+fn parse_chunked_body(raw: Bytes) -> Result[Bytes, String] {
+    let mut out: Bytes = []
+    let mut pos = 0u64
+    loop {
+        let Some(crlf) = std.list.find_bytes(raw, pos, b"\r\n") else {
+            return Error("missing chunk size crlf")
+        }
+        let hex_line = result.ok(string.from_utf8(clone(list.slice(raw, pos, crlf))))
+        let Some(line) = hex_line else {
+            return Error("bad utf8 chunk size")
+        }
+        let mut size = 0u64
+        for b in string.as_bytes(line) {
+            if b == b';' {
+                break
+            }
+            let d: u64 = if b >= b'0' && b <= b'9' {
+                int.widen(b - b'0')
+            } else if b >= b'a' && b <= b'f' {
+                int.widen(b - b'a') + 10u64
+            } else if b >= b'A' && b <= b'F' {
+                int.widen(b - b'A') + 10u64
+            } else {
+                return Error("bad hex digit")
+            }
+            size = size * 16 + d
+        }
+        pos = crlf + 2
+        if size == 0 {
+            if pos + 2 <= list.len(raw) && raw[pos] == b'\r' && raw[pos + 1] == b'\n' {
+                return Ok(take out)
+            }
+            return Error("missing final chunk crlf")
+        }
+        if pos + size + 2 > list.len(raw) {
+            return Error("truncated chunk payload")
+        }
+        list.append(mut out, list.slice(raw, pos, pos + size))
+        if raw[pos + size] != b'\r' || raw[pos + size + 1] != b'\n' {
+            return Error("bad chunk terminator")
+        }
+        pos = pos + size + 2
+    }
+}
+
+fn send_and_read_all(n: Net, addr: Addr, req: Bytes, until: Until) -> Bytes waits {
+    let sock = result.unwrap(host.connect(n, addr, until))
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+    result.unwrap(std.net.send_all(mut w, req, b"", until))
+    let mut got: Bytes = list.with_capacity(4096)
+    loop {
+        list.reserve(mut got, 16384)
+        let Ok(k) = host.recv_bounded(mut r, mut got, 16384, until) else {
+            break
+        }
+        if k == 0 {
+            break
+        }
+    }
+    take got
+}
+
+fn upstream_chunked(take l: Listener, c: Clock) waits {
+    let mut listener = take l
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let Ok((take sock, _)) = host.accept(mut listener, until) else {
+        return
+    }
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+    let mut req: Bytes = list.with_capacity(8192)
+    let Ok(_) = read_http_head(mut r, mut req, until) else {
+        return
+    }
+    let _ = std.net.send_all(
+        mut w,
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Kind: mixed\r\n\r\n",
+        b"",
+        until,
+    )
+    // Small 1-byte and 5-byte chunks
+    let _ = std.net.send_all(mut w, b"1\r\nA\r\n", b"", until)
+    let _ = std.net.send_all(mut w, b"5\r\nhello\r\n", b"", until)
+    // Large 131072-byte (0x20000) chunk
+    let mut big: Bytes = list.with_capacity(131072)
+    for i in 0u64 .. 131072u64 {
+        list.push(mut big, int.truncate((i * 31 + 7) & 255))
+    }
+    let _ = std.net.send_all(mut w, b"20000\r\n", big, until)
+    let _ = std.net.send_all(mut w, b"\r\n3\r\nEND\r\n0\r\n\r\n", b"", until)
+}
+
+@test
+fn chunked_transfer_encoding_small_and_large_chunks(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) waits {
+    let (take up_l, up_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take px_l, px_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let up_task = task.spawn(tasks, bytes 4194304, take up_l, c, upstream_chunked)
+    let px_task = task.spawn(
+        tasks,
+        bytes 536870912,
+        ProxyRun(
+            bound: take px_l,
+            upstream: up_addr,
+            authority: string.from("127.0.0.1"),
+            n,
+            c,
+            tasks,
+            err,
+            stop: take stop_rx,
+        ),
+        run_proxy_task,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let raw = send_and_read_all(
+        n,
+        px_addr,
+        b"GET /bytes/chunked HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        until,
+    )
+    let _ = channel.try_send(stop_tx, 0)
+    let _ = task.join(take up_task)
+    let _ = task.join(take px_task)
+
+    let Some(sep) = std.list.find_bytes(raw, 0, b"\r\n\r\n") else {
+        fail("missing response header separator")
+    }
+    let head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, sep))))
+    assert(std.string.starts_with(head, "HTTP/1.1 200 "))
+    assert(std.string.contains(head, "X-Kind: mixed"))
+    let body_raw = clone(list.slice(raw, sep + 4, list.len(raw)))
+    let payload = if std.string.contains(head, "Transfer-Encoding: chunked")
+        || std.string.contains(head, "transfer-encoding: chunked") {
+        result.unwrap(parse_chunked_body(body_raw))
+    } else {
+        take body_raw
+    }
+    assert(list.len(payload) == 1 + 5 + 131072 + 3)
+    assert(list.slice(payload, 0, 6) == b"Ahello")
+    for i in 0u64 .. 131072u64 {
+        assert(payload[6 + i] == int.truncate((i * 31 + 7) & 255))
+    }
+    assert(list.slice(payload, 6 + 131072, list.len(payload)) == b"END")
+}
+
+fn upstream_zero_bodies(take l: Listener, c: Clock) waits {
+    let mut listener = take l
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    for _ in 0u64 .. 3u64 {
+        let Ok((take sock, _)) = host.accept(mut listener, until) else {
+            return
+        }
+        let (take r0, take w0) = net.split(take sock)
+        let mut r = take r0
+        let mut w = take w0
+        loop {
+            let mut req: Bytes = list.with_capacity(8192)
+            let Ok(_) = read_http_head(mut r, mut req, until) else {
+                break
+            }
+            if let Some(_) = std.list.find_bytes(req, 0, b"/bytes/zero-cl ") {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Zero: cl\r\n\r\n",
+                    b"",
+                    until,
+                )
+            } else if let Some(_) = std.list.find_bytes(req, 0, b"/bytes/zero-chunk ") {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Zero: chunk\r\n\r\n0\r\n\r\n",
+                    b"",
+                    until,
+                )
+            } else {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 204 No Content\r\nX-Zero: 204\r\nConnection: close\r\n\r\n",
+                    b"",
+                    until,
+                )
+                return
+            }
+        }
+    }
+}
+
+@test
+fn zero_length_bodies_content_length_chunked_and_204(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) waits {
+    let (take up_l, up_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take px_l, px_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let up_task = task.spawn(tasks, bytes 2097152, take up_l, c, upstream_zero_bodies)
+    let px_task = task.spawn(
+        tasks,
+        bytes 536870912,
+        ProxyRun(
+            bound: take px_l,
+            upstream: up_addr,
+            authority: string.from("127.0.0.1"),
+            n,
+            c,
+            tasks,
+            err,
+            stop: take stop_rx,
+        ),
+        run_proxy_task,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    for (
+        path,
+        status_prefix,
+        tag,
+    ) in [
+        ("/bytes/zero-cl", "HTTP/1.1 200 ", "X-Zero: cl"),
+        ("/bytes/zero-chunk", "HTTP/1.1 200 ", "X-Zero: chunk"),
+        ("/bytes/zero-204", "HTTP/1.1 204 ", "X-Zero: 204"),
+    ] {
+        let req = string.into_bytes(
+            "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        let raw = send_and_read_all(n, px_addr, req, until)
+        let Some(sep) = std.list.find_bytes(raw, 0, b"\r\n\r\n") else {
+            fail("missing separator")
+        }
+        let head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, sep))))
+        assert(std.string.starts_with(head, status_prefix))
+        assert(std.string.contains(head, tag))
+        let tail = clone(list.slice(raw, sep + 4, list.len(raw)))
+        if std.string.contains(head, "Transfer-Encoding: chunked")
+            || std.string.contains(head, "transfer-encoding: chunked") {
+            let decoded = result.unwrap(parse_chunked_body(tail))
+            assert(list.is_empty(decoded))
+        } else {
+            assert(list.is_empty(tail))
+        }
+    }
+    let _ = channel.try_send(stop_tx, 0)
+    let _ = task.join(take px_task)
+    let _ = task.join(take up_task)
+}
+
+fn upstream_hop_by_hop(take l: Listener, c: Clock, take seen_req: Sender[Bytes]) waits {
+    let mut listener = take l
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let Ok((take sock, _)) = host.accept(mut listener, until) else {
+        return
+    }
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+    let mut req: Bytes = list.with_capacity(8192)
+    let Ok(head_end) = read_http_head(mut r, mut req, until) else {
+        return
+    }
+    let _ = channel.try_send(seen_req, clone(list.slice(req, 0, head_end)))
+    let _ = std.net.send_all(
+        mut w,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, X-Up-Hop\r\nKeep-Alive: timeout=9\r\nTE: trailers\r\nX-Up-Hop: strip-me\r\nX-End-To-End: kept\r\n\r\nok",
+        b"",
+        until,
+    )
+}
+
+@test
+fn hop_by_hop_headers_stripped_in_both_directions(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) waits {
+    let (take up_l, up_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take px_l, px_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (seen_tx, seen_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let up_task = task.spawn(tasks, bytes 2097152, take up_l, c, take seen_tx, upstream_hop_by_hop)
+    let px_task = task.spawn(
+        tasks,
+        bytes 536870912,
+        ProxyRun(
+            bound: take px_l,
+            upstream: up_addr,
+            authority: string.from("127.0.0.1"),
+            n,
+            c,
+            tasks,
+            err,
+            stop: take stop_rx,
+        ),
+        run_proxy_task,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let req =
+        b"GET /bytes/hop HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close, X-Client-Hop\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nX-Client-Hop: drop-req\r\nX-Client-Keep: preserve-req\r\n\r\n"
+    let raw = send_and_read_all(n, px_addr, req, until)
+    let seen_bytes = result.unwrap(channel.receive(seen_rx))
+    let _ = channel.try_send(stop_tx, 0)
+    let _ = task.join(take up_task)
+    let _ = task.join(take px_task)
+
+    // Verify upstream received end-to-end request header, NOT hop-by-hop headers
+    let up_req = result.unwrap(string.from_utf8(take seen_bytes))
+    assert(std.string.contains(up_req, "X-Client-Keep: preserve-req"))
+    assert(!std.string.contains(up_req, "Keep-Alive:"))
+    assert(!std.string.contains(up_req, "TE:"))
+    assert(!std.string.contains(up_req, "X-Client-Hop:"))
+    assert(!std.string.contains(up_req, "drop-req"))
+
+    // Verify client received end-to-end response header, NOT upstream hop-by-hop headers
+    let Some(sep) = std.list.find_bytes(raw, 0, b"\r\n\r\n") else {
+        fail("missing response separator")
+    }
+    let resp_head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, sep))))
+    let resp_body = list.slice(raw, sep + 4, list.len(raw))
+    assert(std.string.starts_with(resp_head, "HTTP/1.1 200 "))
+    assert(std.string.contains(resp_head, "X-End-To-End: kept"))
+    assert(!std.string.contains(resp_head, "Keep-Alive:"))
+    assert(!std.string.contains(resp_head, "TE:"))
+    assert(!std.string.contains(resp_head, "X-Up-Hop:"))
+    assert(!std.string.contains(resp_head, "strip-me"))
+    assert(resp_body == b"ok")
+}
+
+fn upstream_errors(take l: Listener, c: Clock) waits {
+    let mut listener = take l
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    for _ in 0u64 .. 4u64 {
+        let Ok((take sock, _)) = host.accept(mut listener, until) else {
+            return
+        }
+        let (take r0, take w0) = net.split(take sock)
+        let mut r = take r0
+        let mut w = take w0
+        loop {
+            let mut req: Bytes = list.with_capacity(8192)
+            let Ok(_) = read_http_head(mut r, mut req, until) else {
+                break
+            }
+            if let Some(_) = std.list.find_bytes(req, 0, b"/bytes/404 ") {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nX-Origin: 404\r\n\r\nnot found",
+                    b"",
+                    until,
+                )
+            } else if let Some(_) = std.list.find_bytes(req, 0, b"/bytes/418 ") {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 6\r\nConnection: close\r\nX-Origin: 418\r\n\r\nteapot",
+                    b"",
+                    until,
+                )
+                break
+            } else if let Some(_) = std.list.find_bytes(req, 0, b"/bytes/500 ") {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nX-Origin: 500\r\n\r\nboom",
+                    b"",
+                    until,
+                )
+            } else {
+                let _ = std.net.send_all(
+                    mut w,
+                    b"HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Origin: 503\r\n\r\n4\r\nbusy\r\n0\r\n\r\n",
+                    b"",
+                    until,
+                )
+                return
+            }
+        }
+    }
+}
+
+@test
+fn upstream_4xx_5xx_status_and_body_passthrough(n: Net, c: Clock, tasks: Tasks, err: Stderr) waits {
+    let (take up_l, up_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take px_l, px_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let up_task = task.spawn(tasks, bytes 2097152, take up_l, c, upstream_errors)
+    let px_task = task.spawn(
+        tasks,
+        bytes 536870912,
+        ProxyRun(
+            bound: take px_l,
+            upstream: up_addr,
+            authority: string.from("127.0.0.1"),
+            n,
+            c,
+            tasks,
+            err,
+            stop: take stop_rx,
+        ),
+        run_proxy_task,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    for (
+        path,
+        prefix,
+        hdr,
+        body,
+    ) in [
+        ("/bytes/404", "HTTP/1.1 404 ", "X-Origin: 404", b"not found"),
+        ("/bytes/418", "HTTP/1.1 418 ", "X-Origin: 418", b"teapot"),
+        ("/bytes/500", "HTTP/1.1 500 ", "X-Origin: 500", b"boom"),
+        ("/bytes/503", "HTTP/1.1 503 ", "X-Origin: 503", b"busy"),
+    ] {
+        let req = string.into_bytes(
+            "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        let raw = send_and_read_all(n, px_addr, req, until)
+        let Some(sep) = std.list.find_bytes(raw, 0, b"\r\n\r\n") else {
+            fail("missing separator")
+        }
+        let head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, sep))))
+        assert(std.string.starts_with(head, prefix))
+        assert(std.string.contains(head, hdr))
+        let tail = clone(list.slice(raw, sep + 4, list.len(raw)))
+        let got_body = if std.string.contains(head, "Transfer-Encoding: chunked")
+            || std.string.contains(head, "transfer-encoding: chunked") {
+            result.unwrap(parse_chunked_body(tail))
+        } else {
+            take tail
+        }
+        assert(got_body == body)
+    }
+    let _ = channel.try_send(stop_tx, 0)
+    let _ = task.join(take px_task)
+    let _ = task.join(take up_task)
+}
+
+fn upstream_abort_and_recover(take l: Listener, c: Clock, take aborted: Sender[u64]) waits {
+    let mut listener = take l
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let mut chunk_data: Bytes = list.with_capacity(65536)
+    list.fill(mut chunk_data, 65536, b'X')
+    // First connection: stream large chunks until proxy closes after client disconnects
+    if let Ok((take sock, _)) = host.accept(mut listener, until) {
+        let (take r0, take w0) = net.split(take sock)
+        let mut r = take r0
+        let mut w = take w0
+        let mut req: Bytes = list.with_capacity(8192)
+        if let Ok(_) = read_http_head(mut r, mut req, until) {
+            let _ = std.net.send_all(
+                mut w,
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"",
+                until,
+            )
+            let mut broke = false
+            for _ in 0u64 .. 128u64 {
+                if result.is_err(std.net.send_all(mut w, b"10000\r\n", chunk_data, until))
+                    || result.is_err(std.net.send_all(mut w, b"\r\n", b"", until)) {
+                    broke = true
+                    break
+                }
+            }
+            if broke {
+                let _ = channel.try_send(aborted, 1)
+            }
+        }
+    }
+    // Subsequent clean requests must succeed on fresh/pooled upstream connections
+    for _ in 0u64 .. 4u64 {
+        let Ok((take sock, _)) = host.accept(mut listener, until) else {
+            return
+        }
+        let (take r0, take w0) = net.split(take sock)
+        let mut r = take r0
+        let mut w = take w0
+        loop {
+            let mut req: Bytes = list.with_capacity(8192)
+            let Ok(_) = read_http_head(mut r, mut req, until) else {
+                break
+            }
+            let _ = std.net.send_all(
+                mut w,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrecovered",
+                b"",
+                until,
+            )
+        }
+    }
+}
+
+@test
+fn client_disconnect_mid_stream_does_not_leak_or_poison_pool(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) waits {
+    let (take up_l, up_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take px_l, px_addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (stop_tx, stop_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (aborted_tx, aborted_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let up_task = task.spawn(
+        tasks,
+        bytes 4194304,
+        take up_l,
+        c,
+        take aborted_tx,
+        upstream_abort_and_recover,
+    )
+    let px_task = task.spawn(
+        tasks,
+        bytes 536870912,
+        ProxyRun(
+            bound: take px_l,
+            upstream: up_addr,
+            authority: string.from("127.0.0.1"),
+            n,
+            c,
+            tasks,
+            err,
+            stop: take stop_rx,
+        ),
+        run_proxy_task,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+
+    // Start streaming request, read only first few bytes, then drop socket mid-stream
+    let sock = result.unwrap(host.connect(n, px_addr, until))
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+    result
+        .unwrap(std.net.send_all(
+        mut w,
+        b"GET /bytes/abort HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        b"",
+        until,
+    ))
+    let mut partial: Bytes = list.with_capacity(256)
+    let got_n = result.unwrap(host.recv_bounded(mut r, mut partial, 256, until))
+    assert(got_n > 0)
+    drop(take w)
+    drop(take r)
+
+    // Verify upstream saw the broken connection (not leaked!)
+    assert(result.unwrap(channel.receive(aborted_rx)) == 1)
+
+    // Verify proxy continues serving subsequent requests cleanly with healthy pool
+    for _ in 0u64 .. 4u64 {
+        let raw = send_and_read_all(
+            n,
+            px_addr,
+            b"GET /bytes/ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            until,
+        )
+        let Some(sep) = std.list.find_bytes(raw, 0, b"\r\n\r\n") else {
+            fail("missing separator after recovery")
+        }
+        let head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, sep))))
+        assert(std.string.starts_with(head, "HTTP/1.1 200 "))
+        assert(list.slice(raw, sep + 4, list.len(raw)) == b"recovered")
+    }
+
+    let _ = channel.try_send(stop_tx, 0)
+    let _ = task.join(take px_task)
+    drop(take up_task)
+}

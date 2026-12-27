@@ -1,0 +1,327 @@
+fn resp_cmd(parts: List[Bytes]) -> Bytes {
+    let mut out: Bytes = []
+    list.append(mut out, string.as_bytes("*\(list.len(parts))\r\n"))
+    for p in parts {
+        list.append(mut out, string.as_bytes("$\(list.len(p))\r\n"))
+        list.append(mut out, p)
+        list.append(mut out, b"\r\n")
+    }
+    take out
+}
+
+fn eval_stream(mut db: Store, mut resp3: bool, wire: Bytes, chunk: u64) -> Bytes {
+    let mut input: Bytes = []
+    let mut out: Bytes = []
+    let mut fields: List[Span] = []
+    let mut at = 0u64
+    while at < list.len(wire) {
+        let stop = std.order.min(at + chunk, list.len(wire))
+        list.append(mut input, list.slice(wire, at, stop))
+        at = stop
+        let mut used = 0u64
+        while used < list.len(input) {
+            let mut end = used
+            match parse(input, mut end, mut fields) {
+                Ok(()) => execute(mut db, input, fields, mut resp3, mut out),
+                Error(More) => break,
+                Error(Invalid) => {
+                    list.append(mut out, b"-ERR protocol error\r\n")
+                    used = list.len(input)
+                    break
+                },
+            }
+            used = end
+        }
+        let left = list.len(input) - used
+        list.copy_within(mut input, used, 0, left)
+        list.truncate(mut input, left)
+    }
+    assert(list.is_empty(input))
+    take out
+}
+
+@test
+fn binary_safe_bulk_strings_crlf_and_nul() {
+    let mut db: Store = map.new()
+    let mut resp3 = false
+    let key: Bytes = [b'k', 0u8, b'\r', b'\n', b'1', 255u8]
+    let val: Bytes = [0u8, b'a', b'\r', b'\n', b'$', b'0', b'\r', b'\n', 0u8, 128u8]
+    let mut wire: Bytes = []
+    list.append(mut wire, resp_cmd([b"SET", clone(key), clone(val)]))
+    list.append(mut wire, resp_cmd([b"GET", clone(key)]))
+    let got = eval_stream(mut db, mut resp3, wire, 4096)
+    let mut expect: Bytes = []
+    list.append(mut expect, b"+OK\r\n")
+    list.append(mut expect, string.as_bytes("$\(list.len(val))\r\n"))
+    list.append(mut expect, val)
+    list.append(mut expect, b"\r\n")
+    assert(got == expect)
+}
+
+@test
+fn empty_strings_as_key_and_value() {
+    let mut db: Store = map.new()
+    let mut resp3 = false
+    let mut wire: Bytes = []
+    list.append(mut wire, resp_cmd([b"SET", b"", b""]))
+    list.append(mut wire, resp_cmd([b"GET", b""]))
+    list.append(mut wire, resp_cmd([b"SET", b"emptyval", b""]))
+    list.append(mut wire, resp_cmd([b"GET", b"emptyval"]))
+    list.append(mut wire, resp_cmd([b"MGET", b"", b"emptyval", b"absent"]))
+    let got = eval_stream(mut db, mut resp3, wire, 4096)
+    assert(got == b"+OK\r\n$0\r\n\r\n+OK\r\n$0\r\n\r\n*3\r\n$0\r\n\r\n$0\r\n\r\n$-1\r\n")
+}
+
+@test
+fn nil_missing_get_and_mget_resp2_and_resp3() {
+    let mut db: Store = map.new()
+    let mut resp3 = false
+    let mut wire: Bytes = []
+    list.append(mut wire, resp_cmd([b"GET", b"missing"]))
+    list.append(mut wire, resp_cmd([b"SET", b"present", b"val"]))
+    list.append(mut wire, resp_cmd([b"MGET", b"missing", b"present", b"other"]))
+    list.append(mut wire, resp_cmd([b"HELLO", b"3"]))
+    list.append(mut wire, resp_cmd([b"GET", b"missing"]))
+    list.append(mut wire, resp_cmd([b"MGET", b"missing", b"present", b"other"]))
+    let got = eval_stream(mut db, mut resp3, wire, 4096)
+    assert(resp3)
+    assert(
+        got
+            == b"$-1\r\n+OK\r\n*3\r\n$-1\r\n$3\r\nval\r\n$-1\r\n%2\r\n$6\r\nserver\r\n$6\r\nhirsel\r\n$5\r\nproto\r\n:3\r\n_\r\n*3\r\n_\r\n$3\r\nval\r\n_\r\n",
+    )
+}
+
+@test
+fn incr_negative_zero_overflow_and_non_integer_errors() {
+    let mut db: Store = map.new()
+    let mut resp3 = false
+    let mut wire: Bytes = []
+    // Missing key -> 0 + 1 = 1
+    list.append(mut wire, resp_cmd([b"INCR", b"fresh"]))
+    // Negative numbers including i64::MIN
+    list.append(mut wire, resp_cmd([b"SET", b"neg", b"-2"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"neg"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"neg"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"neg"]))
+    list.append(mut wire, resp_cmd([b"SET", b"min64", b"-9223372036854775808"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"min64"]))
+    // Overflow at i64::MAX must error and preserve stored value
+    list.append(mut wire, resp_cmd([b"SET", b"max64", b"9223372036854775807"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"max64"]))
+    list.append(mut wire, resp_cmd([b"GET", b"max64"]))
+    // Non-integers and non-canonical forms must error
+    for (
+        k,
+        v,
+    ) in [
+        (b"s1", b"abc"),
+        (b"s2", b""),
+        (b"s3", b"01"),
+        (b"s4", b"+1"),
+        (b"s5", b" 1"),
+        (b"s6", b"9223372036854775808"),
+        (b"s7", b"-9223372036854775809"),
+        (b"s8", b"1\x00"),
+    ] {
+        list.append(mut wire, resp_cmd([b"SET", clone(k), clone(v)]))
+        list.append(mut wire, resp_cmd([b"INCR", clone(k)]))
+    }
+    let got = eval_stream(mut db, mut resp3, wire, 4096)
+    let mut expect: Bytes = []
+    list.append(
+        mut expect,
+        b":1\r\n+OK\r\n:-1\r\n:0\r\n:1\r\n+OK\r\n:-9223372036854775807\r\n+OK\r\n-ERR increment or decrement would overflow\r\n$19\r\n9223372036854775807\r\n",
+    )
+    for _ in 0u64 .. 8u64 {
+        list.append(mut expect, b"+OK\r\n-ERR value is not an integer or out of range\r\n")
+    }
+    assert(got == expect)
+}
+
+@test
+fn pipelined_mixed_commands_1byte_and_odd_chunk_boundaries() {
+    let mut wire: Bytes = []
+    list.append(mut wire, resp_cmd([b"ping"]))
+    list.append(mut wire, resp_cmd([b"Set", b"bin", [b'x', b'\r', b'\n', 0u8, b'y']]))
+    list.append(mut wire, resp_cmd([b"iNcR", b"c"]))
+    list.append(mut wire, resp_cmd([b"INCR", b"c"]))
+    list.append(mut wire, resp_cmd([b"hElLo", b"3"]))
+    list.append(mut wire, resp_cmd([b"mGeT", b"bin", b"c", b"nope"]))
+    list.append(mut wire, resp_cmd([b"GET", b"nope"]))
+    let expect =
+        b"+PONG\r\n+OK\r\n:1\r\n:2\r\n%2\r\n$6\r\nserver\r\n$6\r\nhirsel\r\n$5\r\nproto\r\n:3\r\n*3\r\n$5\r\nx\r\n\x00y\r\n$1\r\n2\r\n_\r\n_\r\n"
+    for chunk in [1u64, 2u64, 3u64, 5u64, 7u64, 13u64] {
+        let mut db: Store = map.new()
+        let mut resp3 = false
+        let got = eval_stream(mut db, mut resp3, wire, chunk)
+        assert(got == expect)
+    }
+}
+
+@test
+fn malformed_frame_and_command_error_handling() {
+    let bad_frames: List[
+        Bytes,
+    ] = [
+        b"+PING\r\n",
+        b"$3\r\nfoo\r\n",
+        b"GARBAGE\r\n",
+        b"*0\r\n",
+        b"*257\r\n",
+        b"*-1\r\n",
+        b"*abc\r\n",
+        b"*1\rX",
+        b"*1\r\n$abc\r\n",
+        b"*1\r\n$-1\r\n",
+        b"*1\r\n$65537\r\n",
+        b"*1\r\n$4\r\nPINGXX",
+        b"*1\r\n$4\r\nPING\rX",
+        b"*1\r\n$4\r\nPINGX\n",
+        b"*\r\n",
+        b"*1\r\n$\r\n",
+    ]
+    let mut fields: List[Span] = []
+    for frame in bad_frames {
+        let mut pos = 0u64
+        let Error(Invalid) = parse(frame, mut pos, mut fields) else {
+            fail("expected Invalid for malformed frame")
+        }
+    }
+    // Truncated frames must request More, not Invalid
+    let partial_frames: List[
+        Bytes,
+    ] = [
+        b"",
+        b"*",
+        b"*1",
+        b"*1\r",
+        b"*1\r\n",
+        b"*1\r\n$",
+        b"*1\r\n$4\r",
+        b"*1\r\n$4\r\nPI",
+        b"*1\r\n$4\r\nPING",
+        b"*1\r\n$4\r\nPING\r",
+    ]
+    for frame in partial_frames {
+        let mut pos = 0u64
+        let Error(More) = parse(frame, mut pos, mut fields) else {
+            fail("expected More for partial frame")
+        }
+    }
+    // Unsupported commands and wrong arities
+    let mut db: Store = map.new()
+    let mut resp3 = false
+    let mut wire: Bytes = []
+    list.append(mut wire, resp_cmd([b"DEL", b"k"]))
+    list.append(mut wire, resp_cmd([b"PING", b"extra"]))
+    list.append(mut wire, resp_cmd([b"GET"]))
+    list.append(mut wire, resp_cmd([b"GET", b"a", b"b"]))
+    list.append(mut wire, resp_cmd([b"SET", b"a"]))
+    list.append(mut wire, resp_cmd([b"INCR"]))
+    list.append(mut wire, resp_cmd([b"MGET"]))
+    list.append(mut wire, resp_cmd([b"HELLO", b"2"]))
+    let got = eval_stream(mut db, mut resp3, wire, 4096)
+    let mut expect: Bytes = []
+    for _ in 0u64 .. 8u64 {
+        list.append(mut expect, b"-ERR unsupported command or arity\r\n")
+    }
+    assert(got == expect)
+}
+
+fn accept_one(take l: Listener, take queue: Sender[Batch]) waits {
+    let mut listener = take l
+    let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+        return
+    }
+    client(take socket, take queue)
+}
+
+@test
+fn tcp_loopback_1byte_trickle_and_malformed_frame(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (tx, rx): (Sender[Batch], Receiver[Batch]) = channel.new(16)
+    let state = task.spawn(tasks, bytes 4194304, take rx, owner)
+    let server = task.spawn(tasks, bytes 2097152, take listener, channel.sender(tx), accept_one)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let socket = result.unwrap(host.connect(n, addr, until))
+    let (take reader, take writer) = net.split(take socket)
+    let mut r = take reader
+    let mut w = take writer
+
+    let mut pipeline: Bytes = []
+    list.append(mut pipeline, resp_cmd([b"SET", b"k\r\n0", [0u8, b'\r', b'\n', b'z']]))
+    list.append(mut pipeline, resp_cmd([b"INCR", b"cnt"]))
+    list.append(mut pipeline, resp_cmd([b"HELLO", b"3"]))
+    list.append(mut pipeline, resp_cmd([b"MGET", b"k\r\n0", b"cnt", b"missing"]))
+
+    // Trickle 1 byte at a time over real loopback TCP
+    for i in 0u64 .. list.len(pipeline) {
+        result.unwrap(std.net.send_all(mut w, list.slice(pipeline, i, i + 1), b"", until))
+    }
+
+    let expect =
+        b"+OK\r\n:1\r\n%2\r\n$6\r\nserver\r\n$6\r\nhirsel\r\n$5\r\nproto\r\n:3\r\n*3\r\n$4\r\n\x00\r\nz\r\n$1\r\n1\r\n_\r\n"
+    let mut got: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut r, mut got, list.len(expect), until)))
+    assert(got == expect)
+
+    // Send malformed frame over same TCP connection and verify protocol error response
+    result.unwrap(std.net.send_all(mut w, b"*1\r\n$4\r\nPINGXX", b"", until))
+    let err_expect = b"-ERR protocol error\r\n"
+    let mut err_got: Bytes = []
+    assert(result.unwrap(std.net.read_exact(mut r, mut err_got, list.len(err_expect), until)))
+    assert(err_got == err_expect)
+
+    drop(take w)
+    drop(take r)
+    drop(take tx)
+    let _ = task.join(take server)
+    let _ = task.join(take state)
+}
+
+@test
+fn tcp_loopback_large_pipeline_exceeds_output_flush_threshold(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (tx, rx): (Sender[Batch], Receiver[Batch]) = channel.new(16)
+    let state = task.spawn(tasks, bytes 4194304, take rx, owner)
+    let server = task.spawn(tasks, bytes 2097152, take listener, channel.sender(tx), accept_one)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let socket = result.unwrap(host.connect(n, addr, until))
+    let (take reader, take writer) = net.split(take socket)
+    let mut r = take reader
+    let mut w = take writer
+
+    let mut payload: Bytes = list.with_capacity(4096)
+    for i in 0u64 .. 4096u64 {
+        list.push(mut payload, int.truncate(65 + (i % 26)))
+    }
+    let mut pipeline: Bytes = []
+    list.append(mut pipeline, resp_cmd([b"SET", b"big", clone(payload)]))
+    for _ in 0u64 .. 20u64 {
+        list.append(mut pipeline, resp_cmd([b"GET", b"big"]))
+    }
+    result.unwrap(std.net.send_all(mut w, pipeline, b"", until))
+
+    let mut one_reply: Bytes = []
+    list.append(mut one_reply, b"$4096\r\n")
+    list.append(mut one_reply, payload)
+    list.append(mut one_reply, b"\r\n")
+    let mut expect: Bytes = []
+    list.append(mut expect, b"+OK\r\n")
+    for _ in 0u64 .. 20u64 {
+        list.append(mut expect, one_reply)
+    }
+    let mut got: Bytes = list.with_capacity(list.len(expect))
+    assert(result.unwrap(std.net.read_exact(mut r, mut got, list.len(expect), until)))
+    assert(got == expect)
+
+    drop(take w)
+    drop(take r)
+    drop(take tx)
+    let _ = task.join(take server)
+    let _ = task.join(take state)
+}

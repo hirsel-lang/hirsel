@@ -1,0 +1,449 @@
+fn ws_handshake(n: Net, addr: Addr, until: Until) -> (ReadHalf, WriteHalf, Bytes) waits {
+    let sock = result.unwrap(host.connect(n, addr, until))
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+    let req =
+        b"GET /hirsel HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: hirsel.17\r\n\r\n"
+    result.unwrap(std.net.send_all(mut w, req, b"", until))
+    let mut head: Bytes = list.with_capacity(4096)
+    loop {
+        if let Some(sep) = std.list.find_bytes(head, 0, b"\r\n\r\n") {
+            let line = result.unwrap(string.from_utf8(clone(list.slice(head, 0, sep))))
+            assert(std.string.starts_with(line, "HTTP/1.1 101 "))
+            assert(std.string.contains(line, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+            let extra = clone(list.slice(head, sep + 4, list.len(head)))
+            return (take r, take w, take extra)
+        }
+        let got = result.unwrap(host.recv_bounded(mut r, mut head, 4096 - list.len(head), until))
+        assert(got > 0)
+    }
+}
+
+fn recv_ws_event(
+    mut r: ReadHalf,
+    mut dec: std.websocket.Decoder,
+    mut buf: Bytes,
+    mut pos: u64,
+    until: Until,
+) -> std.websocket.Event waits {
+    loop {
+        if pos < list.len(buf) {
+            let ev = std.websocket.next(mut dec, buf, mut pos)
+            match ev {
+                Need => (),
+                Text(_)
+                    | Message(_)
+                    | Ping(_)
+                    | Pong(_)
+                    | Closed(_)
+                    | Reject(_)
+                    | Ended => return take ev,
+            }
+        }
+        list.clear(mut buf)
+        pos = 0
+        list.reserve(mut buf, 16384)
+        let n = result.unwrap(host.recv_bounded(mut r, mut buf, 16384, until))
+        assert(n > 0)
+    }
+}
+
+fn fanout_runner(take l: Listener, count: u64, take done: Sender[bool]) waits {
+    let mut listener = take l
+    let ok = result.is_ok(serve_fanout(mut listener, count))
+    let _ = channel.try_send(done, ok)
+}
+
+@test
+fn fragmented_multiframe_text_and_binary_with_1byte_trickle() {
+    let mut enc = std.websocket.client_encoder(4096)
+    let mut wire: Bytes = []
+    // Binary message split into 3 fragments
+    result.unwrap(std.websocket.encode_client(mut enc, mut wire, false, 2, b"alpha-", [1, 2, 3, 4]))
+    result.unwrap(std.websocket.encode_client(mut enc, mut wire, false, 0, b"beta-", [5, 6, 7, 8]))
+    result
+        .unwrap(std.websocket.encode_client(mut enc, mut wire, true, 0, b"gamma", [9, 10, 11, 12]))
+    // Text message with 4-byte UTF-8 emoji (F0 9F 9A 80) split across continuation frames!
+    let utf8_a: Bytes = [b'h', b'i', b' ', 0xf0u8, 0x9fu8]
+    let utf8_b: Bytes = [0x9au8, 0x80u8, b'!']
+    result
+        .unwrap(std.websocket.encode_client(
+        mut enc,
+        mut wire,
+        false,
+        1,
+        utf8_a,
+        [0xaa, 0xbb, 0xcc, 0xdd],
+    ))
+    result
+        .unwrap(std.websocket.encode_client(
+        mut enc,
+        mut wire,
+        true,
+        0,
+        utf8_b,
+        [0x11, 0x22, 0x33, 0x44],
+    ))
+
+    // Feed 1 byte at a time into Server decoder
+    let mut dec = std.websocket.decoder(Server, 4096)
+    let mut got_bin: Bytes = []
+    let mut got_txt: Bytes = []
+    for i in 0u64 .. list.len(wire) {
+        let mut pos = 0u64
+        match std.websocket.next(mut dec, list.slice(wire, i, i + 1), mut pos) {
+            Need => (),
+            Message(take p) => {
+                got_bin = take p
+            },
+            Text(take p) => {
+                got_txt = take p
+            },
+            Ping(_)
+                | Pong(_)
+                | Closed(_)
+                | Reject(_)
+                | Ended => fail("unexpected event during fragmented decode"),
+        }
+    }
+    assert(got_bin == b"alpha-beta-gamma")
+    assert(got_txt == string.as_bytes("hi 🚀!"))
+}
+
+@test
+fn interleaved_ping_pong_mid_fragment_over_live_fanout(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let (done_tx, done_rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let srv = task.spawn(tasks, bytes 4194304, take listener, 2u64, take done_tx, fanout_runner)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+
+    let (take s1_r0, take s1_w, take s1_extra) = ws_handshake(n, addr, until)
+    let (take s2_r0, take s2_w, take s2_extra) = ws_handshake(n, addr, until)
+    let (take pub_r0, take pub_w0, take pub_extra) = ws_handshake(n, addr, until)
+    let mut s1_r = take s1_r0
+    let mut s2_r = take s2_r0
+    let mut pub_r = take pub_r0
+    let mut pub_w = take pub_w0
+    let mut pub_enc = std.websocket.client_encoder(131072)
+    let mut out: Bytes = []
+
+    // Start fragmented binary message (FIN=0, opcode=2)
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut out,
+        false,
+        2,
+        b"part1:",
+        [0x12, 0x34, 0x56, 0x78],
+    ))
+    // Interleave masked Ping (FIN=1, opcode=9) mid-fragment!
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut out,
+        true,
+        9,
+        b"heartbeat-42",
+        [0xde, 0xad, 0xbe, 0xef],
+    ))
+    // Interleave unsolicited Pong (FIN=1, opcode=10) mid-fragment!
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut out,
+        true,
+        10,
+        b"unsolicited",
+        [0x01, 0x02, 0x03, 0x04],
+    ))
+    // Finish fragmented message (FIN=1, opcode=0)
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut out,
+        true,
+        0,
+        b"part2",
+        [0x99, 0x88, 0x77, 0x66],
+    ))
+    result.unwrap(std.net.send_all(mut pub_w, out, b"", until))
+
+    // Publisher must receive Pong echoing "heartbeat-42"
+    let mut pub_dec = std.websocket.decoder(Client, 131072)
+    let mut pub_buf = take pub_extra
+    let mut pub_pos = 0u64
+    let Pong(
+        pong_ctrl,
+    ) = recv_ws_event(mut pub_r, mut pub_dec, mut pub_buf, mut pub_pos, until) else {
+        fail("expected Pong reply to interleaved Ping")
+    }
+    let mut pong_payload: Bytes = []
+    std.websocket.control(pong_ctrl, mut pong_payload)
+    assert(pong_payload == b"heartbeat-42")
+
+    // Both subscribers must receive the reassembled binary message "part1:part2"
+    let mut d1 = std.websocket.decoder(Client, 131072)
+    let mut b1 = take s1_extra
+    let mut p1 = 0u64
+    let Message(take m1) = recv_ws_event(mut s1_r, mut d1, mut b1, mut p1, until) else {
+        fail("sub1 expected Message")
+    }
+    assert(m1 == b"part1:part2")
+
+    let mut d2 = std.websocket.decoder(Client, 131072)
+    let mut b2 = take s2_extra
+    let mut p2 = 0u64
+    let Message(take m2) = recv_ws_event(mut s2_r, mut d2, mut b2, mut p2, until) else {
+        fail("sub2 expected Message")
+    }
+    assert(m2 == b"part1:part2")
+
+    // Clean close with status 1000
+    list.clear(mut out)
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut out,
+        true,
+        8,
+        [3u8, 232u8],
+        [0x55, 0x66, 0x77, 0x88],
+    ))
+    result.unwrap(std.net.send_all(mut pub_w, out, b"", until))
+
+    let Closed(
+        c_pub,
+    ) = recv_ws_event(mut pub_r, mut pub_dec, mut pub_buf, mut pub_pos, until) else {
+        fail("publisher expected Close echo")
+    }
+    let mut cp: Bytes = []
+    std.websocket.control(c_pub, mut cp)
+    assert(cp == [3u8, 232u8])
+
+    let Closed(c1) = recv_ws_event(mut s1_r, mut d1, mut b1, mut p1, until) else {
+        fail("sub1 expected Close")
+    }
+    let Closed(c2) = recv_ws_event(mut s2_r, mut d2, mut b2, mut p2, until) else {
+        fail("sub2 expected Close")
+    }
+    let mut cp1: Bytes = []
+    std.websocket.control(c1, mut cp1)
+    assert(cp1 == [3u8, 232u8])
+    let mut cp2: Bytes = []
+    std.websocket.control(c2, mut cp2)
+    assert(cp2 == [3u8, 232u8])
+
+    drop(take s1_w)
+    drop(take s2_w)
+    drop(take pub_w)
+    assert(result.unwrap(channel.receive(done_rx)))
+    let _ = task.join(take srv)
+}
+
+@test
+fn payload_length_boundaries_0_125_126_65535_65536_live_roundtrip(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 16))
+    let (done_tx, done_rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let srv = task.spawn(tasks, bytes 4194304, take listener, 1u64, take done_tx, fanout_runner)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+
+    let (take sub_r0, take sub_w, take sub_extra) = ws_handshake(n, addr, until)
+    let (take pub_r0, take pub_w0, take pub_extra) = ws_handshake(n, addr, until)
+    let mut sub_r = take sub_r0
+    let mut pub_r = take pub_r0
+    let mut pub_w = take pub_w0
+    let mut pub_enc = std.websocket.client_encoder(131072)
+    let mut sub_dec = std.websocket.decoder(Client, 131072)
+    let mut sub_buf = take sub_extra
+    let mut sub_pos = 0u64
+
+    let lengths: List[u64] = [0u64, 125u64, 126u64, 65535u64, 65536u64]
+    let expected_len_bytes: List[u8] = [0u8, 125u8, 126u8, 126u8, 127u8]
+    for idx in 0u64 .. list.len(lengths) {
+        let len = lengths[idx]
+        let mut payload: Bytes = list.with_capacity(len)
+        for i in 0u64 .. len {
+            list.push(mut payload, int.truncate((i * 131 + idx * 17 + 3) & 255))
+        }
+        let mut wire: Bytes = list.with_capacity(len + 16)
+        result
+            .unwrap(std.websocket.encode_client(
+            mut pub_enc,
+            mut wire,
+            true,
+            2,
+            payload,
+            [int.truncate(idx + 1), 0xa5, 0x5a, 0xff],
+        ))
+        // Verify RFC 6455 wire header length encoding (7-bit / 16-bit / 64-bit)
+        assert((wire[1] & 0x80) == 0x80)
+        assert((wire[1] & 0x7f) == expected_len_bytes[idx])
+        result.unwrap(std.net.send_all(mut pub_w, wire, b"", until))
+
+        let Message(
+            take got,
+        ) = recv_ws_event(mut sub_r, mut sub_dec, mut sub_buf, mut sub_pos, until) else {
+            fail("expected Message for boundary length")
+        }
+        assert(got == payload)
+    }
+
+    // Close cleanly
+    let mut close_wire: Bytes = []
+    result
+        .unwrap(std.websocket.encode_client(
+        mut pub_enc,
+        mut close_wire,
+        true,
+        8,
+        [3u8, 233u8],
+        [1, 2, 3, 4],
+    ))
+    result.unwrap(std.net.send_all(mut pub_w, close_wire, b"", until))
+    let mut pub_dec = std.websocket.decoder(Client, 131072)
+    let mut pub_buf = take pub_extra
+    let mut pub_pos = 0u64
+    let Closed(
+        c_echo,
+    ) = recv_ws_event(mut pub_r, mut pub_dec, mut pub_buf, mut pub_pos, until) else {
+        fail("expected Close echo 1001")
+    }
+    let mut ce: Bytes = []
+    std.websocket.control(c_echo, mut ce)
+    assert(ce == [3u8, 233u8])
+
+    drop(take sub_w)
+    drop(take pub_w)
+    assert(result.unwrap(channel.receive(done_rx)))
+    let _ = task.join(take srv)
+}
+
+@test
+fn masking_key_roundtrip_and_unmasked_client_rejection() {
+    let masks: List[
+        Inline[u8, 4],
+    ] = [
+        [0x00, 0x00, 0x00, 0x00],
+        [0xff, 0xff, 0xff, 0xff],
+        [0x12, 0x34, 0x56, 0x78],
+        [0xde, 0xad, 0xbe, 0xef],
+    ]
+    let mut payload: Bytes = []
+    for i in 0u64 .. 257u64 {
+        list.push(mut payload, int.truncate(i & 255))
+    }
+    for mask in masks {
+        let mut enc = std.websocket.client_encoder(4096)
+        let mut wire: Bytes = []
+        result.unwrap(std.websocket.encode_client(mut enc, mut wire, true, 2, payload, mask))
+        // Verify payload bytes on wire are XORed with mask
+        let hdr_len = 8u64 // 2 header + 2 ext16 + 4 mask (for len 257)
+        for i in 0u64 .. list.len(payload) {
+            assert(wire[hdr_len + i] == (payload[i] ^ mask[i % 4]))
+        }
+        let mut dec = std.websocket.decoder(Server, 4096)
+        let mut pos = 0u64
+        let Message(take decoded) = std.websocket.next(mut dec, wire, mut pos) else {
+            fail("expected decoded masked message")
+        }
+        assert(decoded == payload)
+    }
+
+    // Server MUST reject unmasked client frames with 1002
+    let mut srv_enc = std.websocket.server_encoder(4096)
+    let mut unmasked: Bytes = []
+    result.unwrap(std.websocket.encode_server(mut srv_enc, mut unmasked, true, 2, b"nope"))
+    let mut srv_dec = std.websocket.decoder(Server, 4096)
+    let mut pos = 0u64
+    let Reject(code) = std.websocket.next(mut srv_dec, unmasked, mut pos) else {
+        fail("expected Reject(1002) for unmasked client frame")
+    }
+    assert(code == 1002)
+}
+
+@test
+fn close_frame_status_codes_valid_and_invalid_autobahn() {
+    // Valid close codes: empty, 1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4999
+    let valid_codes: List[u16] = [1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4999]
+    for code in valid_codes {
+        let mut enc = std.websocket.client_encoder(4096)
+        let mut wire: Bytes = []
+        let payload: Bytes = [int.truncate(code >> 8), int.truncate(code & 255), b'b', b'y', b'e']
+        result
+            .unwrap(std.websocket.encode_client(
+            mut enc,
+            mut wire,
+            true,
+            8,
+            payload,
+            [0x11, 0x22, 0x33, 0x44],
+        ))
+        let mut dec = std.websocket.decoder(Server, 4096)
+        let mut pos = 0u64
+        let Closed(ctrl) = std.websocket.next(mut dec, wire, mut pos) else {
+            fail("expected valid Closed event")
+        }
+        let mut got: Bytes = []
+        std.websocket.control(ctrl, mut got)
+        assert(got == payload)
+    }
+
+    // Empty close frame (0 bytes) is valid per RFC 6455
+    let mut enc0 = std.websocket.client_encoder(4096)
+    let mut wire0: Bytes = []
+    result.unwrap(std.websocket.encode_client(mut enc0, mut wire0, true, 8, b"", [1, 2, 3, 4]))
+    let mut dec0 = std.websocket.decoder(Server, 4096)
+    let mut pos0 = 0u64
+    let Closed(ctrl0) = std.websocket.next(mut dec0, wire0, mut pos0) else {
+        fail("expected empty Closed event")
+    }
+    let mut got0: Bytes = []
+    std.websocket.control(ctrl0, mut got0)
+    assert(list.is_empty(got0))
+
+    // Invalid close codes sent raw on wire MUST be rejected by decoder with 1002
+    let invalid_codes: List[u16] = [0, 999, 1004, 1005, 1006, 1015, 2999, 5000]
+    for code in invalid_codes {
+        // Construct masked close frame manually: FIN|8, MASK|2, mask=[0,0,0,0], code_hi, code_lo
+        let raw: Bytes = [
+            0x88u8,
+            0x82u8,
+            0,
+            0,
+            0,
+            0,
+            int.truncate(code >> 8),
+            int.truncate(code & 255),
+        ]
+        let mut dec = std.websocket.decoder(Server, 4096)
+        let mut pos = 0u64
+        let Reject(rc) = std.websocket.next(mut dec, raw, mut pos) else {
+            fail("expected Reject for invalid close code")
+        }
+        assert(rc == 1002)
+    }
+
+    // 1-byte close payload MUST be rejected with 1002
+    let raw1: Bytes = [0x88u8, 0x81u8, 0, 0, 0, 0, 0x03u8]
+    let mut dec1 = std.websocket.decoder(Server, 4096)
+    let mut pos1 = 0u64
+    let Reject(rc1) = std.websocket.next(mut dec1, raw1, mut pos1) else {
+        fail("expected Reject(1002) for 1-byte close payload")
+    }
+    assert(rc1 == 1002)
+
+    // Invalid UTF-8 in close reason MUST be rejected with 1007
+    let raw_utf8: Bytes = [0x88u8, 0x84u8, 0, 0, 0, 0, 0x03u8, 0xe8u8, 0xffu8, 0xfeu8]
+    let mut dec2 = std.websocket.decoder(Server, 4096)
+    let mut pos2 = 0u64
+    let Reject(rc2) = std.websocket.next(mut dec2, raw_utf8, mut pos2) else {
+        fail("expected Reject(1007) for invalid UTF-8 close reason")
+    }
+    assert(rc2 == 1007)
+}

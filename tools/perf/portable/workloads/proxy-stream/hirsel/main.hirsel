@@ -1,0 +1,190 @@
+type Upstream = Box[std.http_client.Connection]
+
+type RequestSlot = (Sender[Option[Upstream]], u64)
+
+type Pool: send {
+    network: Net,
+    clock: Clock,
+    upstream: Addr,
+    authority: String,
+    idle: Receiver[Upstream],
+    requests: Receiver[RequestSlot]
+}
+
+fn recycle(take p: Pool) waits {
+    loop {
+        let Ok((take slot, end)) = channel.receive(p.requests) else {
+            return
+        }
+        let connection = match channel.try_receive(p.idle) {
+            Ok(take old) => Some(take old),
+            Error(
+                _,
+            ) => match std.http_client.open_relay(
+                p.network,
+                p.upstream,
+                p.authority,
+                p.clock,
+                end,
+            ) {
+                Ok(take c) => Some(box.new(take c)),
+                Error(_) => None,
+            },
+        }
+        let _ = channel.try_send(slot, take connection)
+    }
+}
+
+type Service: send {
+    checkout: Sender[RequestSlot],
+    release: Sender[Upstream]
+}
+
+fn forward(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    s: Service,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let end = std.http.handler_deadline(req)
+    let mut raw_fields: List[(Bytes, Bytes)] = []
+    std.http.relay_fields(req, mut raw_fields)
+    let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(raw_fields))
+    for take (name, value) in take raw_fields {
+        let Ok(take key) = string.from_utf8(take name) else {
+            return std.http.empty_reply(400, true)
+        }
+        list.push(mut headers, std.http_client.Header(name: take key, value: Public(take value)))
+    }
+    let Ok(take ask) = std.http_client.relay_request(req, take headers) else {
+        return std.http.empty_reply(400, true)
+    }
+    let (tx, rx): (Sender[Option[Upstream]], Receiver[Option[Upstream]]) = channel.new(1)
+    let Ok(()) = channel.send(s.checkout, (take tx, end)) else {
+        return std.http.empty_reply(503, true)
+    }
+    let Ok(Some(take upstream)) = channel.receive(rx) else {
+        return std.http.empty_reply(502, true)
+    }
+    let mut up = take upstream
+    if result.is_err(std.http_client.start(mut up, ask, end))
+        || result.is_err(std.http_client.finish_request(mut up, 4194304)) {
+        return std.http.empty_reply(502, true)
+    }
+    let status = std.http_client.status(std.http_client.head(up))
+    let mut fields: List[(Bytes, Bytes)] = []
+    std.http_client.relay_fields(up, mut fields)
+    let mut reply = if std.http_client.keeps_alive(up) {
+        std.http.response_pooled(status, take up, 30000, channel.sender(s.release))?
+    } else {
+        std.http.response_relayed(status, box.unbox(take up), 30000)?
+    }
+    for (name, value) in fields {
+        std.http.header(mut reply, name, value)?
+    }
+    Ok(Reply(take reply))
+}
+
+fn serve_proxy(
+    take bound: Listener,
+    upstream: Addr,
+    take authority: String,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    take stop: Option[Receiver[u64]],
+) -> Result[(), std.http.ServeError] waits {
+    let (release, idle): (Sender[Upstream], Receiver[Upstream]) = channel.new(64)
+    let (checkout, requests): (Sender[RequestSlot], Receiver[RequestSlot]) = channel.new(64)
+    let pool = task.spawn(
+        tasks,
+        bytes 16777216,
+        Pool(
+            clock: c,
+            network: n,
+            upstream: upstream,
+            authority: take authority,
+            idle: take idle,
+            requests: take requests,
+        ),
+        recycle,
+    )
+    let mut routes: std.router.Builder[Service] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/bytes/{n}", std.router.raw(forward)))
+    let mut config = std.http.defaults()
+    config.handler_bytes = 262144
+    let res = std.http.serve_with_factory(
+        [take bound],
+        c,
+        tasks,
+        err,
+        take config,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> Service {
+            Service(checkout: channel.sender(checkout), release: channel.sender(release))
+        },
+        take stop,
+    )
+    drop(take checkout)
+    drop(take release)
+    let _ = task.join(take pool)
+    res
+}
+
+/// Ends the proxy when the load has finished, whatever its result.
+fn watch(take load: netload.load.Load, take stop: Sender[u64]) -> Result[String, String] waits {
+    let said = netload.load.finish(take load)
+    let _ = channel.try_send(stop, 1000)
+    take said
+}
+
+fn run(
+    argv: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (take bound, at) = host.listen(n, std.net.localhost(0), 1024) ?=> |_| "cannot listen"
+    let mut load = netload.load.start(e, clock, [at.port], argv)?
+    let origin = netload.load.number(mut load)?
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let watcher = task.spawn(tasks, bytes 1048576, take load, take tx, watch)
+    serve_proxy(
+        take bound,
+        std.net.localhost(origin), "127.0.0.1:\(origin)",
+        n,
+        clock,
+        tasks,
+        err,
+        Some(take rx),
+    )
+        ?=> |_| "the proxy failed"
+    let line = task.join(take watcher) ?=> |_| "the load did not end"
+    stdout.write(out, line?) ?=> |_| "cannot write the result"
+    Ok(())
+}
+
+pub type Exit: send {
+    status: u8,
+}
+
+pub fn main(
+    argv: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, n, clock, tasks, e, out, err) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

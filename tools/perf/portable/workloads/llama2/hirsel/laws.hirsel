@@ -1,0 +1,164 @@
+fn approx_eq(a: f32, b: f32, tol: f32) -> bool {
+    float.eq(a, a) && float.eq(b, b) && float.le(float.abs(a - b), tol)
+}
+
+@test
+fn byte_fallback_and_merges() {
+    let vocab = tokenizer(vocabulary(), 384)
+    let ids = encode(vocab, "Once upon a time")
+    let expected: List[u64] = [1, 357, 361, 362, 366]
+    assert(ids == expected)
+    let bytes_ids = encode(vocab, "é")
+    let fallback: List[u64] = [1, 259, 198, 172]
+    assert(bytes_ids == fallback)
+}
+
+@test
+fn signed_groups_and_rounding() {
+    let mut a = Activations(q: std.list.filled(16, 0i16), scales: zeros(2))
+    let x: List[
+        f32,
+    ] = [127.0, -127.0, 1.5, -1.5, 0.5, -0.5, 0.0, 0.0, 254.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    quantize(mut a, x, 8)
+    let expected: List[i16] = [127, -127, 2, -2, 1, -1, 0, 0, 127, 0, 0, 0, 0, 0, 0, 0]
+    assert(a.q == expected)
+    let store = Storage(q: clone(expected), scales: [1.0, 0.5], packed: list.new())
+    let w = Tensor(base: 0, rows: 1, cols: 16)
+    let mut out = zeros(1)
+    matvec(store, mut out, w, x, a, 8)
+    assert(float.eq(out[0], 48397.0f32))
+}
+
+@test
+fn q8_0_quantize_error_bounds_and_block_boundaries() {
+    // Exercise block boundary sizes: 8, 16, 24, 32 (SIMD unroll), 40 (32+8 tail), 64 (2x32)
+    for group in [8u64, 16u64, 24u64, 32u64, 40u64, 64u64] {
+        let cols = group * 3
+        let mut x: List[f32] = list.with_capacity(cols)
+        for i in 0u64 .. cols {
+            // Middle block is all-zero to test zero-scale stability
+            if i >= group && i < 2 * group {
+                list.push(mut x, 0.0f32)
+            } else {
+                let signed: i64 = int.narrow((i * 37 + 11) % 201) - 100
+                let v: f32 = float.from_int(signed) * 0.03125f32
+                list.push(mut x, v)
+            }
+        }
+        let mut a = Activations(q: std.list.filled(cols, 0i16), scales: zeros(3))
+        quantize(mut a, x, group)
+
+        // Zero block must have exact 0 scale and 0 quantized values (no NaN)
+        assert(float.eq(a.scales[1], 0.0f32))
+        for j in group .. 2 * group {
+            assert(a.q[j] == 0i16)
+        }
+        // Error bound on every element: |x[j] - q[j]*scale[b]| <= 0.5 * scale[b] + eps
+        for b in 0u64 .. 3 {
+            let sc = a.scales[b]
+            assert(float.eq(sc, sc) && float.ge(sc, 0.0f32))
+            for j in b * group .. (b + 1) * group {
+                assert(a.q[j] >= -127i16 && a.q[j] <= 127i16)
+                let dq: f32 = float.from_int(a.q[j]) * sc
+                assert(approx_eq(dq, x[j], 0.5f32 * sc + 1.0e-5f32))
+            }
+        }
+
+        // Cross-check SIMD Q8 matvec against exact scalar reference across 2 rows
+        let rows = 2u64
+        let mut wq: List[i16] = list.with_capacity(rows * cols)
+        let mut wscales: List[f32] = list.with_capacity(rows * 3)
+        for r in 0u64 .. rows {
+            for b in 0u64 .. 3 {
+                let bs: f32 = float.from_int(r * 3 + b + 1) * 0.015625f32
+                list.push(mut wscales, bs)
+            }
+            for j in 0u64 .. cols {
+                let v: i16 = int.narrow(((r * 53 + j * 19 + 7) % 255)) - 127i16
+                list.push(mut wq, v)
+            }
+        }
+        let store = Storage(q: clone(wq), scales: clone(wscales), packed: list.new())
+        let w = Tensor(base: 0, rows: rows, cols: cols)
+        let mut out = zeros(rows)
+        matvec(store, mut out, w, x, a, group)
+        for r in 0u64 .. rows {
+            let mut ref_sum = 0.0f32
+            for b in 0u64 .. 3 {
+                let mut dot = 0i32
+                for j in b * group .. (b + 1) * group {
+                    let xj: i32 = int.widen(a.q[j])
+                    let wj: i32 = int.widen(wq[r * cols + j])
+                    dot += xj * wj
+                }
+                ref_sum += float.from_int(dot) * wscales[r * 3 + b] * a.scales[b]
+            }
+            assert(approx_eq(out[r], ref_sum, 1.0e-4f32))
+        }
+    }
+
+    // Invalid Q8 checkpoint headers are rejected cleanly
+    let mut bad_group = checkpoint(32, 2)
+    // Set group size at offset 37 to 12 (not a multiple of 8)
+    bad_group[37] = 12
+    bad_group[38] = 0
+    bad_group[39] = 0
+    bad_group[40] = 0
+    assert(result.is_err(model(bad_group)))
+}
+
+fn build_bpe_vocab(score_ab: f32, score_bc: f32, include_abc: bool, score_abc: f32) -> Vocab {
+    let mut buf: Bytes = list.new()
+    list.put_word_le(mut buf, 16u32)
+    entry(mut buf, "<unk>", 0.0f32)
+    entry(mut buf, "<s>", 0.0f32)
+    entry(mut buf, "</s>", 0.0f32)
+    for i in 0u64 .. 256 {
+        entry(mut buf, "<b\(i)>", 0.0f32)
+    }
+    // id 259=" ", 260="a", 261="b", 262="c", 263="ab", 264="bc", [265="abc"]
+    entry(mut buf, " ", 0.0f32)
+    entry(mut buf, "a", 0.0f32)
+    entry(mut buf, "b", 0.0f32)
+    entry(mut buf, "c", 0.0f32)
+    entry(mut buf, "ab", score_ab)
+    entry(mut buf, "bc", score_bc)
+    if include_abc {
+        entry(mut buf, "abc", score_abc)
+        tokenizer(buf, 266)
+    } else {
+        tokenizer(buf, 265)
+    }
+}
+
+@test
+fn bpe_merge_priority_and_utf8_byte_fallback() {
+    // 1. Higher score on "ab" (10) beats "bc" (5), then chained merge into "abc" (1)
+    let v_ab_chain = build_bpe_vocab(10.0f32, 5.0f32, true, 1.0f32)
+    let want_abc: List[u64] = [1, 259, 265]
+    assert(encode(v_ab_chain, "abc") == want_abc)
+
+    // 2. Without "abc", merge priority strictly selects higher-scoring pair
+    let v_ab = build_bpe_vocab(10.0f32, 5.0f32, false, 0.0f32)
+    let want_ab_c: List[u64] = [1, 259, 263, 262]
+    assert(encode(v_ab, "abc") == want_ab_c)
+
+    let v_bc = build_bpe_vocab(5.0f32, 10.0f32, false, 0.0f32)
+    let want_a_bc: List[u64] = [1, 259, 260, 264]
+    assert(encode(v_bc, "abc") == want_a_bc)
+
+    // 3. Empty string produces BOS only (no dummy space prefix)
+    let want_empty: List[u64] = [1]
+    assert(encode(v_ab, "") == want_empty)
+
+    // 4. Multi-byte UTF-8 byte fallback: 2-byte "é", 3-byte "€", 4-byte "😀", and mixed "a€é"
+    // "€" = 0xe2 0x82 0xac -> byte ids 229, 133, 175
+    let want_euro: List[u64] = [1, 259, 229, 133, 175]
+    assert(encode(v_ab, "€") == want_euro)
+    // "😀" = 0xf0 0x9f 0x98 0x80 -> byte ids 243, 162, 155, 131
+    let want_grin: List[u64] = [1, 259, 243, 162, 155, 131]
+    assert(encode(v_ab, "😀") == want_grin)
+    // Mixed ASCII + 3-byte + 2-byte
+    let want_mixed: List[u64] = [1, 259, 260, 229, 133, 175, 198, 172]
+    assert(encode(v_ab, "a€é") == want_mixed)
+}

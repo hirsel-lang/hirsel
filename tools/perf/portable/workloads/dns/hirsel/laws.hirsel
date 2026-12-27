@@ -1,0 +1,327 @@
+fn dns_header(id: u16, flags: u16, qd: u16, an: u16, ns: u16, ar: u16) -> Bytes {
+    [
+        int.truncate(id >> 8),
+        int.truncate(id & 255),
+        int.truncate(flags >> 8),
+        int.truncate(flags & 255),
+        int.truncate(qd >> 8),
+        int.truncate(qd & 255),
+        int.truncate(an >> 8),
+        int.truncate(an & 255),
+        int.truncate(ns >> 8),
+        int.truncate(ns & 255),
+        int.truncate(ar >> 8),
+        int.truncate(ar & 255),
+    ]
+}
+
+@test
+fn label_compression_pointers_decode_and_encode() {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+    // Build a multi-record response with chained compression pointers:
+    // Question at offset 12: 5 "bench" 4 "test" 0  (offset 12..24), QTYPE=1, QCLASS=1
+    // Answer 1 at offset 28: ptr -> 12 (0xC0 0x0C), A, IN, TTL=60, RDLEN=4, 192.0.2.1
+    // Answer 2: label "sub" + ptr -> 12 (0x03 's' 'u' 'b' 0xC0 0x0C), CNAME -> ptr to offset 18 ("test")
+    let mut pkt = dns_header(0x1234, dnswire.wire.QR | dnswire.wire.AA, 1, 2, 0, 0)
+    // Question (offset 12): bench.test
+    list.append(mut pkt, [5u8, b'b', b'e', b'n', b'c', b'h', 4u8, b't', b'e', b's', b't', 0u8])
+    list.append(mut pkt, [0u8, 1u8, 0u8, 1u8])
+    // Answer 1: ptr to 12 (bench.test)
+    list.append(mut pkt, [0xc0u8, 0x0cu8, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1])
+    // Answer 2: "sub" + ptr to 12 -> sub.bench.test, CNAME -> "alt" + ptr to 18 (test) -> alt.test
+    list.append(
+        mut pkt,
+        [
+            3u8,
+            b's',
+            b'u',
+            b'b',
+            0xc0u8,
+            0x0cu8,
+            0,
+            5,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            6,
+            3,
+            b'a',
+            b'l',
+            b't',
+            0xc0u8,
+            0x12u8,
+        ],
+    )
+    let msg = result.unwrap(dnswire.wire.decode(pkt))
+    assert(msg.id == 0x1234)
+    assert(list.len(msg.questions) == 1)
+    assert(dnswire.name.equal(msg.questions[0].owner, zone))
+    assert(list.len(msg.answers) == 2)
+    assert(dnswire.name.equal(msg.answers[0].owner, zone))
+    let sub = result.unwrap(dnswire.name.parse("sub.bench.test"))
+    let alt = result.unwrap(dnswire.name.parse("alt.test"))
+    assert(dnswire.name.equal(msg.answers[1].owner, sub))
+    let Cname(target) = msg.answers[1].data else {
+        fail("expected Cname rdata")
+    }
+    assert(dnswire.name.equal(target, alt))
+
+    // Verify compressed encoding of an answer is strictly smaller than uncompressed
+    let q = dnswire.wire.query(clone(zone), 1, 0x4242)
+    let q_wire = result.unwrap(dnswire.wire.encode(q, false))
+    let reply_wire = option.unwrap(answer(q_wire, zone))
+    let reply_msg = result.unwrap(dnswire.wire.decode(reply_wire))
+    let uncompressed = result.unwrap(dnswire.wire.encode(reply_msg, false))
+    assert(list.len(reply_wire) < list.len(uncompressed))
+}
+
+@test
+fn compression_pointer_loop_and_invalid_pointer_rejection() {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+
+    // 1. Self-referential pointer at offset 12 -> 0xC0 0x0C
+    let mut self_loop = dns_header(1, 0, 1, 0, 0, 0)
+    list.append(mut self_loop, [0xc0u8, 0x0cu8, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(self_loop)))
+    assert(answer(self_loop, zone) == None)
+
+    // 2. Mutual 2-node cycle: offset 12 -> 14, offset 14 -> 12
+    let mut cycle2 = dns_header(2, 0, 1, 0, 0, 0)
+    list.append(mut cycle2, [0xc0u8, 0x0eu8, 0xc0u8, 0x0cu8, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(cycle2)))
+    assert(answer(cycle2, zone) == None)
+
+    // 3. Label followed by self-pointer back to that same label (infinite label expansion)
+    let mut label_loop = dns_header(3, 0, 1, 0, 0, 0)
+    list.append(mut label_loop, [1u8, b'a', 0xc0u8, 0x0cu8, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(label_loop)))
+
+    // 4. Forward pointer pointing past current position / out of bounds
+    let mut fwd = dns_header(4, 0, 1, 0, 0, 0)
+    list.append(mut fwd, [0xc0u8, 0x40u8, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(fwd)))
+
+    // 5. Pointer pointing into header (offset 0)
+    let mut into_hdr = dns_header(5, 0, 1, 0, 0, 0)
+    list.append(mut into_hdr, [0xc0u8, 0x00u8, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(into_hdr)))
+
+    // 6. Reserved label type bits (0x40 / 0x80)
+    let mut bad_bits = dns_header(6, 0, 1, 0, 0, 0)
+    list.append(mut bad_bits, [0x41u8, b'a', 0, 0, 1, 0, 1])
+    assert(result.is_err(dnswire.wire.decode(bad_bits)))
+}
+
+@test
+fn truncated_packet_rejection() {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+    let q = dnswire.wire.query(clone(zone), 1, 0x7777)
+    let valid_q = result.unwrap(dnswire.wire.encode(q, false))
+
+    // Every strict prefix of a valid query (0 .. len-1) MUST be rejected!
+    for cut in 0u64 .. list.len(valid_q) {
+        let trunc = clone(list.slice(valid_q, 0, cut))
+        assert(result.is_err(dnswire.wire.decode(trunc)))
+        assert(answer(trunc, zone) == None)
+    }
+
+    // Truncated compression pointer (single 0xC0 byte at EOF)
+    let mut trunc_ptr = dns_header(9, 0, 1, 0, 0, 0)
+    list.push(mut trunc_ptr, 0xc0u8)
+    assert(result.is_err(dnswire.wire.decode(trunc_ptr)))
+
+    // Answer RR with RDLENGTH claiming 4 bytes for A record but only 2 bytes present
+    let mut trunc_rr = dns_header(10, dnswire.wire.QR, 0, 1, 0, 0)
+    list.append(
+        mut trunc_rr,
+        [4u8, b't', b'e', b's', b't', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0],
+    )
+    assert(result.is_err(dnswire.wire.decode(trunc_rr)))
+}
+
+@test
+fn case_insensitive_qname_matching_all_rr_types() {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+    let variants = ["bench.test", "BENCH.TEST", "BeNcH.TeSt", "bEnCh.tEsT."]
+    for name_text in variants {
+        let qname = result.unwrap(dnswire.name.parse(name_text))
+        // A (1)
+        let q_a = result
+            .unwrap(dnswire.wire.encode(dnswire.wire.query(clone(qname), 1, 0x101), false))
+        let r_a = result.unwrap(dnswire.wire.decode(option.unwrap(answer(q_a, zone))))
+        assert(r_a.id == 0x101)
+        assert(dnswire.wire.rcode(r_a) == 0)
+        assert((r_a.flags & dnswire.wire.QR) != 0)
+        assert((r_a.flags & dnswire.wire.AA) != 0)
+        assert(list.len(r_a.answers) == 1)
+        let A(ip4) = r_a.answers[0].data else {
+            fail("expected A record")
+        }
+        assert(ip4 == 0xc0000201)
+
+        // AAAA (28)
+        let q_aaaa = result
+            .unwrap(dnswire.wire.encode(dnswire.wire.query(clone(qname), 28, 0x102), false))
+        let r_aaaa = result.unwrap(dnswire.wire.decode(option.unwrap(answer(q_aaaa, zone))))
+        assert(dnswire.wire.rcode(r_aaaa) == 0)
+        assert(list.len(r_aaaa.answers) == 1)
+        let Aaaa(hi, lo) = r_aaaa.answers[0].data else {
+            fail("expected AAAA record")
+        }
+        assert(hi == 0x20010db800000000 && lo == 1)
+
+        // TXT (16)
+        let q_txt = result
+            .unwrap(dnswire.wire.encode(dnswire.wire.query(take qname, 16, 0x103), false))
+        let r_txt = result.unwrap(dnswire.wire.decode(option.unwrap(answer(q_txt, zone))))
+        assert(dnswire.wire.rcode(r_txt) == 0)
+        assert(list.len(r_txt.answers) == 1)
+        let Txt(chunks) = r_txt.answers[0].data else {
+            fail("expected TXT record")
+        }
+        assert(list.len(chunks) == 1 && chunks[0] == b"benchmark")
+    }
+}
+
+@test
+fn nxdomain_vs_noerror_nodata_empty_answer() {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+
+    // Nonexistent domain -> NXDOMAIN (RCODE 3) with 0 answers
+    for missing in ["missing.test", "sub.bench.test", "other.example"] {
+        let name = result.unwrap(dnswire.name.parse(missing))
+        let q = result.unwrap(dnswire.wire.encode(dnswire.wire.query(take name, 1, 0x200), false))
+        let r = result.unwrap(dnswire.wire.decode(option.unwrap(answer(q, zone))))
+        assert(dnswire.wire.rcode(r) == 3)
+        assert((r.flags & dnswire.wire.QR) != 0)
+        assert((r.flags & dnswire.wire.AA) != 0)
+        assert(list.is_empty(r.answers))
+    }
+
+    // Existing domain (bench.test) with unserved RR types -> NOERROR (RCODE 0) with 0 answers!
+    for rr_type in [2u16, 5u16, 15u16, 33u16] {
+        let q = result
+            .unwrap(dnswire.wire.encode(dnswire.wire.query(clone(zone), rr_type, 0x201), false))
+        let r = result.unwrap(dnswire.wire.decode(option.unwrap(answer(q, zone))))
+        assert(dnswire.wire.rcode(r) == 0)
+        assert((r.flags & dnswire.wire.QR) != 0)
+        assert((r.flags & dnswire.wire.AA) != 0)
+        assert(list.is_empty(r.answers))
+    }
+
+    // RD bit preservation: RD=1 -> RD=1, RD=0 -> RD=0
+    let mut q_rd = dnswire.wire.query(clone(zone), 1, 0x202)
+    q_rd.flags = dnswire.wire.RD
+    let r_rd = result
+        .unwrap(dnswire
+        .wire
+        .decode(option.unwrap(answer(result.unwrap(dnswire.wire.encode(q_rd, false)), zone))))
+    assert((r_rd.flags & dnswire.wire.RD) != 0)
+
+    let mut q_nord = dnswire.wire.query(clone(zone), 1, 0x203)
+    q_nord.flags = 0
+    let r_nord = result
+        .unwrap(dnswire
+        .wire
+        .decode(option.unwrap(answer(result.unwrap(dnswire.wire.encode(q_nord, false)), zone))))
+    assert((r_nord.flags & dnswire.wire.RD) == 0)
+}
+
+fn tcp_one(take l: Listener) waits {
+    let zone = result.unwrap(dnswire.name.parse("bench.test"))
+    let mut listener = take l
+    let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+        return
+    }
+    stream(take socket, zone)
+}
+
+@test
+fn tcp_2byte_length_prefix_framing_pipelined_and_1byte_trickle(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let srv = task.spawn(tasks, bytes 2097152, take listener, tcp_one)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let sock = result.unwrap(host.connect(n, addr, until))
+    let (take r0, take w0) = net.split(take sock)
+    let mut r = take r0
+    let mut w = take w0
+
+    // Pipeline 3 queries over one TCP connection with 2-byte big-endian length prefixes:
+    // 1. BeNcH.TeSt A -> NOERROR + A
+    // 2. bench.test MX -> NOERROR + empty answer
+    // 3. absent.test A -> NXDOMAIN
+    let q1 = result
+        .unwrap(dnswire.wire.encode(
+        dnswire.wire.query(result.unwrap(dnswire.name.parse("BeNcH.TeSt")), 1, 0xaaa1),
+        false,
+    ))
+    let q2 = result
+        .unwrap(dnswire.wire.encode(
+        dnswire.wire.query(result.unwrap(dnswire.name.parse("bench.test")), 15, 0xaaa2),
+        false,
+    ))
+    let q3 = result
+        .unwrap(dnswire.wire.encode(
+        dnswire.wire.query(result.unwrap(dnswire.name.parse("absent.test")), 1, 0xaaa3),
+        false,
+    ))
+
+    let mut wire: Bytes = []
+    for q in [q1, q2, q3] {
+        let len = list.len(q)
+        list.push(mut wire, int.truncate(len >> 8))
+        list.push(mut wire, int.truncate(len & 255))
+        list.append(mut wire, q)
+    }
+
+    // Send 1 byte at a time to stress TCP 2-byte length-prefix framing across arbitrary chunk splits
+    for i in 0u64 .. list.len(wire) {
+        result.unwrap(std.net.send_all(mut w, list.slice(wire, i, i + 1), b"", until))
+    }
+
+    // Read all 3 length-prefixed responses
+    let mut replies: List[dnswire.wire.Message] = []
+    for _ in 0u64 .. 3u64 {
+        let mut pfx: Bytes = []
+        assert(result.unwrap(std.net.read_exact(mut r, mut pfx, 2, until)))
+        let sz: u64 = int.widen(pfx[0]) * 256 + int.widen(pfx[1])
+        assert(sz >= 12)
+        let mut body: Bytes = list.with_capacity(sz)
+        assert(result.unwrap(std.net.read_exact(mut r, mut body, sz, until)))
+        list.push(mut replies, result.unwrap(dnswire.wire.decode(body)))
+    }
+
+    assert(
+        replies[0].id == 0xaaa1
+            && dnswire.wire.rcode(replies[0]) == 0
+            && list.len(replies[0].answers) == 1,
+    )
+    assert(
+        replies[1].id == 0xaaa2
+            && dnswire.wire.rcode(replies[1]) == 0
+            && list.is_empty(replies[1].answers),
+    )
+    assert(
+        replies[2].id == 0xaaa3
+            && dnswire.wire.rcode(replies[2]) == 3
+            && list.is_empty(replies[2].answers),
+    )
+
+    // Send a 2-byte length prefix claiming a truncated 4-byte packet -> server must reject & close cleanly
+    result.unwrap(std.net.send_all(mut w, [0u8, 4u8, 1u8, 2u8, 3u8, 4u8], b"", until))
+    let mut eof_buf: Bytes = list.with_capacity(16)
+    let tail_n = result.unwrap(host.recv_bounded(mut r, mut eof_buf, 16, until))
+    assert(tail_n == 0)
+
+    drop(take w)
+    drop(take r)
+    let _ = task.join(take srv)
+}

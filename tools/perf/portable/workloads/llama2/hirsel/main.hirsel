@@ -1,0 +1,150 @@
+pub type Exit: send {
+    status: u8,
+}
+
+const USAGE: String =
+    "generate KV_HEADS | trace CHECKPOINT TOKENIZER PROMPT STEPS OUT | time CHECKPOINT TOKENIZER PROMPT STEPS PASSES [DIR]"
+
+fn read(root: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut blob: Bytes = list.new()
+    std.file.read(root, mut blob, path) ?=> |_| "cannot read \(path)"
+    Ok(take blob)
+}
+
+fn write(root: Dir, path: String, blob: Bytes) -> Result[(), String] waits {
+    std.file.write(root, path, blob) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn infer(m: Model, mut s: State, prompt: List[u64], mut tokens: List[u32], mut scores: List[f32]) {
+    let mut token = prompt[0]
+    for pos in 0 .. list.len(tokens) {
+        let best = forward(m, mut s, token, pos)
+        token = if pos + 1 < list.len(prompt) {
+            prompt[pos + 1]
+        } else {
+            best
+        }
+        tokens[pos] = int.narrow(token)
+        list.copy_from_slice(mut scores, pos * m.vocab, s.logits)
+    }
+}
+
+fn digest(seed: u64, tokens: List[u32], scores: List[f32]) -> u64 {
+    let mut h = seed
+    for id in tokens {
+        h = int.wrapping_mul(h ^ int.widen(id), 1099511628211)
+    }
+    for score in scores {
+        h = int.wrapping_mul(h ^ int.widen(float.to_bits32(score)), 1099511628211)
+    }
+    h
+}
+
+fn trace(prompt: List[u64], tokens: List[u32], scores: List[f32]) -> Bytes {
+    let mut data: Bytes = list.new()
+    let count: u32 = int.narrow(list.len(prompt))
+    list.put_word_le(mut data, count)
+    for id in prompt {
+        let v: u32 = int.narrow(id)
+        list.put_word_le(mut data, v)
+    }
+    for id in tokens {
+        list.put_word_le(mut data, id)
+    }
+    for score in scores {
+        list.put_word_le(mut data, float.to_bits32(score))
+    }
+    take data
+}
+
+fn run(argv: Args, root: Dir, out: Stdout, clock: Clock) -> Result[(), String] waits {
+    let words = args.len(argv)
+    if words == 0 {
+        return Error(USAGE)
+    }
+    let mode = option.unwrap(args.get(argv, 0))
+    if mode == "generate" && words == 2 {
+        let kv: u64 = int.parse(option.unwrap(args.get(argv, 1))) ?=> |_| USAGE
+        if kv != 2 && kv != 4 {
+            return Error("choose 2 or 4 KV heads")
+        }
+        write(root, "fp\(kv).bin", checkpoint(0, kv))?
+        write(root, "q\(kv).bin", checkpoint(32, kv))?
+        return write(root, "tok.bin", vocabulary())
+    }
+    if !(mode == "trace" && words == 6 || mode == "time" && (words == 6 || words == 7)) {
+        return Error(USAGE)
+    }
+    let m = model(read(root, option.unwrap(args.get(argv, 1)))?)?
+    let v = tokenizer(read(root, option.unwrap(args.get(argv, 2)))?, m.vocab)
+    let prompt = encode(v, option.unwrap(args.get(argv, 3)))
+    let steps: u64 = int.parse(option.unwrap(args.get(argv, 4))) ?=> |_| USAGE
+    if steps > m.seq || steps < list.len(prompt) {
+        return Error("invalid run dimensions")
+    }
+    let mut s = state(m)
+    let mut tokens = std.list.filled(steps, 0u32)
+    let mut scores = zeros(steps * m.vocab)
+    let last = option.unwrap(args.get(argv, 5))
+    if mode == "trace" {
+        infer(m, mut s, prompt, mut tokens, mut scores)
+        return write(root, last, trace(prompt, tokens, scores))
+    }
+    let passes: u64 = int.parse(last) ?=> |_| USAGE
+    let mut window = args.get(argv, 6)
+    if let Some(dir) = window {
+        // The runner makes no pipes when it profiles.
+        if result.is_err(std.dir.stat(root, "\(dir)/perf.ctl")) {
+            window = None
+        } else {
+            toggle(root, dir, "enable\n")?
+        }
+    }
+    let start = host.mono_ns(clock)
+    let mut h = 14695981039346656037u64
+    for _ in 0u64 .. passes {
+        infer(m, mut s, prompt, mut tokens, mut scores)
+        h = digest(h, tokens, scores)
+    }
+    let ns = host.mono_ns(clock) - start
+    if let Some(dir) = window {
+        toggle(root, dir, "disable\n")?
+    }
+    stdout.write(out, "{\"tokens\":\(steps * passes),\"digest\":\"\(h)\",\"kernel_ns\":\(ns)}\n")
+        ?=> |_| "cannot write the result"
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    root: Dir,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, root, out, clock) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

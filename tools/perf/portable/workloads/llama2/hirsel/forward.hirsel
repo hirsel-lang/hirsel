@@ -1,0 +1,168 @@
+type State {
+    x: List[f32],
+    xb: List[f32],
+    tmp: List[f32],
+    q: List[f32],
+    k: List[f32],
+    v: List[f32],
+    h: List[f32],
+    gate: List[f32],
+    keys: List[f32],
+    values: List[f32],
+    scores: List[f32],
+    logits: List[f32],
+    a: Activations,
+    freq: List[f32]
+}
+
+fn zeros(n: u64) -> List[f32] {
+    std.list.filled(n, 0.0f32)
+}
+
+fn state(m: Model) -> State {
+    let n = m.kv * m.seq * m.layers
+    let size = m.dim / m.heads
+    let mut freq = zeros(size / 2)
+    let width: f32 = float.from_int(size)
+    for i in 0 .. size / 2 {
+        let j: f32 = float.from_int(2 * i)
+        freq[i] = 1.0f32 / std.float.pow_f32(10000.0f32, j / width)
+    }
+    let cap = m.dim + m.hidden
+    State(
+        x: zeros(m.dim),
+        xb: zeros(m.dim),
+        tmp: zeros(m.dim),
+        q: zeros(m.dim),
+        k: zeros(m.kv),
+        v: zeros(m.kv),
+        h: zeros(m.hidden),
+        gate: zeros(m.hidden),
+        keys: zeros(n),
+        values: zeros(n),
+        scores: zeros(m.seq),
+        logits: zeros(m.vocab),
+        a: Activations(q: std.list.filled(cap, 0i16), scales: zeros(cap)),
+        freq: take freq,
+    )
+}
+
+fn norm(mut out: List[f32], x: List[f32], weight: List[f32], base: u64) {
+    let mut sum = 0.0f32
+    for v in x {
+        sum += v * v
+    }
+    let n: f32 = float.from_int(list.len(x))
+    let scale = 1.0f32 / float.sqrt(sum / n + 0.00001f32)
+    for i in 0 .. list.len(x) {
+        out[i] = weight[base + i] * (scale * x[i])
+    }
+}
+
+fn rotate(mut x: List[f32], i: u64, s: f32, c: f32) {
+    let a = x[i]
+    let b = x[i + 1]
+    x[i] = a * c - b * s
+    x[i + 1] = a * s + b * c
+}
+
+fn softmax(mut scores: List[f32], n: u64) {
+    let mut max = scores[0]
+    for i in 1 .. n {
+        if float.gt(scores[i], max) {
+            max = scores[i]
+        }
+    }
+    let mut sum = 0.0f32
+    for i in 0 .. n {
+        let v = std.float.exp_f32(scores[i] - max)
+        scores[i] = v
+        sum += v
+    }
+    for i in 0 .. n {
+        scores[i] /= sum
+    }
+}
+
+fn attention(m: Model, mut s: State, l: u64, pos: u64) {
+    let size = m.dim / m.heads
+    let t: f32 = float.from_int(pos)
+    for pair in 0 .. size / 2 {
+        let (sin, cos) = std.float.sin_cos_f32(t * s.freq[pair])
+        for h in 0 .. m.heads {
+            let i = h * size + 2 * pair
+            rotate(mut s.q, i, sin, cos)
+            if i < m.kv {
+                rotate(mut s.k, i, sin, cos)
+            }
+        }
+    }
+    let off = l * m.seq * m.kv
+    list.copy_from_slice(mut s.keys, off + pos * m.kv, s.k)
+    list.copy_from_slice(mut s.values, off + pos * m.kv, s.v)
+    let share = m.dim / m.kv
+    let scale: f32 = float.sqrt(float.from_int(size))
+    list.fill_slice(mut s.xb, 0, m.dim, 0.0f32)
+    for h in 0 .. m.heads {
+        let q = h * size
+        let base = off + (h / share) * size
+        for step in 0 .. pos + 1 {
+            let k = base + step * m.kv
+            let mut score = 0.0f32
+            for i in 0 .. size {
+                score += s.q[q + i] * s.keys[k + i]
+            }
+            s.scores[step] = score / scale
+        }
+        softmax(mut s.scores, pos + 1)
+        for step in 0 .. pos + 1 {
+            let k = base + step * m.kv
+            let weight = s.scores[step]
+            for i in 0 .. size {
+                s.xb[q + i] += weight * s.values[k + i]
+            }
+        }
+    }
+}
+
+fn forward(m: Model, mut s: State, token: u64, pos: u64) -> u64 {
+    let n = m.layers
+    let gs = m.group
+    list.copy_from_slice(mut s.x, 0, list.slice(m.tokens, token * m.dim, (token + 1) * m.dim))
+    for l in 0 .. n {
+        norm(mut s.xb, s.x, m.att_norm, l * m.dim)
+        quantize(mut s.a, s.xb, gs)
+        matvec(m.store, mut s.q, m.weights[l], s.xb, s.a, gs)
+        matvec(m.store, mut s.k, m.weights[n + l], s.xb, s.a, gs)
+        matvec(m.store, mut s.v, m.weights[2 * n + l], s.xb, s.a, gs)
+        attention(m, mut s, l, pos)
+        quantize(mut s.a, s.xb, gs)
+        matvec(m.store, mut s.tmp, m.weights[3 * n + l], s.xb, s.a, gs)
+        for i in 0 .. m.dim {
+            s.x[i] += s.tmp[i]
+        }
+        norm(mut s.xb, s.x, m.ffn_norm, l * m.dim)
+        quantize(mut s.a, s.xb, gs)
+        matvec(m.store, mut s.h, m.weights[4 * n + l], s.xb, s.a, gs)
+        matvec(m.store, mut s.gate, m.weights[6 * n + l], s.xb, s.a, gs)
+        for i in 0 .. m.hidden {
+            let v = s.h[i]
+            s.h[i] = v * (1.0f32 / (1.0f32 + std.float.exp_f32(-v))) * s.gate[i]
+        }
+        quantize(mut s.a, s.h, gs)
+        matvec(m.store, mut s.tmp, m.weights[5 * n + l], s.h, s.a, gs)
+        for i in 0 .. m.dim {
+            s.x[i] += s.tmp[i]
+        }
+    }
+    norm(mut s.xb, s.x, m.final_norm, 0)
+    quantize(mut s.a, s.xb, gs)
+    matvec(m.store, mut s.logits, m.classifier, s.xb, s.a, gs)
+    let mut best = 0u64
+    for i in 1 .. m.vocab {
+        if float.gt(s.logits[i], s.logits[best]) {
+            best = i
+        }
+    }
+    best
+}

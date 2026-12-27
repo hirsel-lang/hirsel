@@ -1,0 +1,257 @@
+type Span = (u64, u64)
+
+type Store = Map[Bytes, Bytes]
+
+type Buffer: send {
+    input: Bytes,
+    output: Bytes,
+    resp3: bool
+}
+
+type Batch: send {
+    buffer: Buffer,
+    reply: Sender[Buffer]
+}
+
+type Parse = More | Invalid
+
+fn length(buf: Bytes, mut pos: u64, marker: u8) -> Result[u64, Parse] {
+    if pos == list.len(buf) {
+        return Error(More)
+    }
+    if buf[pos] != marker {
+        return Error(Invalid)
+    }
+    pos += 1
+    let start = pos
+    let mut n = 0u64
+    while pos < list.len(buf) {
+        let c = buf[pos]
+        if c == 13 {
+            if pos + 1 == list.len(buf) {
+                return Error(More)
+            }
+            if pos == start || buf[pos + 1] != 10 {
+                return Error(Invalid)
+            }
+            pos += 2
+            return Ok(n)
+        }
+        if c < 48 || c > 57 {
+            return Error(Invalid)
+        }
+        n = n * 10 + int.widen(c - 48)
+        if n > 65536 {
+            return Error(Invalid)
+        }
+        pos += 1
+    }
+    Error(More)
+}
+
+fn parse(buf: Bytes, mut pos: u64, mut fields: List[Span]) -> Result[(), Parse] {
+    list.clear(mut fields)
+    let count = length(buf, mut pos, 42)?
+    if count == 0 || count > 256 {
+        return Error(Invalid)
+    }
+    for _ in 0 .. count {
+        let size = length(buf, mut pos, 36)?
+        let end = pos + size
+        if end + 2 > list.len(buf) {
+            return Error(More)
+        }
+        if buf[end] != 13 || buf[end + 1] != 10 {
+            return Error(Invalid)
+        }
+        list.push(mut fields, (pos, end))
+        pos = end + 2
+    }
+    Ok(())
+}
+
+fn part(buf: Bytes, span: Span) -> View[Bytes] in buf noalloc {
+    list.slice(buf, span.0, span.1)
+}
+
+fn number(db: Store, key: Bytes) -> Option[i64] {
+    let Some(v) = map.get(db, key) else {
+        return Some(0)
+    }
+    let text = string.view_utf8(v)?
+    let n: i64 = result.ok(int.parse(text))?
+    if text != "\(n)" {
+        return None
+    }
+    Some(n)
+}
+
+fn execute(mut db: Store, buf: Bytes, fields: List[Span], mut resp3: bool, mut out: Bytes) {
+    let cmd = part(buf, fields[0])
+    let count = list.len(fields)
+    if count == 1 && std.http1.equal_ascii(cmd, b"PING") {
+        list.append(mut out, b"+PONG\r\n")
+    } else if count == 2 && std.http1.equal_ascii(cmd, b"HELLO") && part(buf, fields[1]) == b"3" {
+        resp3 = true
+        list.append(mut out, b"%2\r\n$6\r\nserver\r\n$6\r\nhirsel\r\n$5\r\nproto\r\n:3\r\n")
+    } else if count == 3 && std.http1.equal_ascii(cmd, b"SET") {
+        map.insert(mut db, clone(part(buf, fields[1])), clone(part(buf, fields[2])))
+        list.append(mut out, b"+OK\r\n")
+    } else if count == 2 && std.http1.equal_ascii(cmd, b"INCR") {
+        let key = part(buf, fields[1])
+        let Some(n) = number(db, key) else {
+            list.append(mut out, b"-ERR value is not an integer or out of range\r\n")
+            return
+        }
+        let Some(next) = int.checked_add(n, 1) else {
+            list.append(mut out, b"-ERR increment or decrement would overflow\r\n")
+            return
+        }
+        map.insert(mut db, clone(key), string.into_bytes("\(next)"))
+        list.append(mut out, string.as_bytes(":\(next)\r\n"))
+    } else if (count == 2 && std.http1.equal_ascii(cmd, b"GET"))
+        || (count >= 2 && std.http1.equal_ascii(cmd, b"MGET")) {
+        if std.http1.equal_ascii(cmd, b"MGET") {
+            list.append(mut out, string.as_bytes("*\(count - 1)\r\n"))
+        }
+        for i in 1 .. count {
+            if let Some(value) = map.get(db, part(buf, fields[i])) {
+                list.append(mut out, string.as_bytes("$\(list.len(value))\r\n"))
+                list.append(mut out, value)
+                list.append(mut out, b"\r\n")
+            } else if resp3 {
+                list.append(mut out, b"_\r\n")
+            } else {
+                list.append(mut out, b"$-1\r\n")
+            }
+        }
+    } else {
+        list.append(mut out, b"-ERR unsupported command or arity\r\n")
+    }
+}
+
+fn owner(take inbox: Receiver[Batch]) waits {
+    let mut db: Store = map.new()
+    let mut fields: List[Span] = list.with_capacity(8)
+    loop {
+        let Ok(Batch(buffer: take buffer, reply: take reply)) = channel.receive(inbox) else {
+            return
+        }
+        let mut b = take buffer
+        let mut used = 0u64
+        while used < list.len(b.input) && list.len(b.output) < 65536 {
+            let mut end = used
+            match parse(b.input, mut end, mut fields) {
+                Ok(()) => execute(mut db, b.input, fields, mut b.resp3, mut b.output),
+                Error(More) => break,
+                Error(Invalid) => {
+                    list.append(mut b.output, b"-ERR protocol error\r\n")
+                    used = list.len(b.input)
+                    break
+                },
+            }
+            used = end
+        }
+        let left = list.len(b.input) - used
+        list.copy_within(mut b.input, used, 0, left)
+        list.truncate(mut b.input, left)
+        let _ = channel.try_send(reply, take b)
+    }
+}
+
+fn client(take socket: Socket, take queue: Sender[Batch]) waits {
+    let (take reader, take writer) = net.split(take socket)
+    let mut r = take reader
+    let mut w = take writer
+    let (tx, rx): (Sender[Buffer], Receiver[Buffer]) = channel.new(1)
+    let mut b = Buffer(
+        input: list.with_capacity(65536),
+        output: list.with_capacity(8192),
+        resp3: false,
+    )
+    loop {
+        if list.len(b.output) < 65536 {
+            if list.len(b.input) >= 65536 {
+                return
+            }
+            let room = 65536 - list.len(b.input)
+            let Ok(
+                size,
+            ) = host.recv_bounded(mut r, mut b.input, std.order.min(room, 8192), Never) else {
+                return
+            }
+            if size == 0 {
+                return
+            }
+        }
+        list.clear(mut b.output)
+        let Ok(()) = channel.send(queue, Batch(buffer: take b, reply: channel.sender(tx))) else {
+            return
+        }
+        let Ok(take next) = channel.receive(rx) else {
+            return
+        }
+        b = take next
+        let Ok(()) = std.net.send_all(mut w, b.output, b"", Never) else {
+            return
+        }
+    }
+}
+
+fn serve(take l: Listener, tasks: Tasks) waits {
+    let mut listener = take l
+    let (tx, rx): (Sender[Batch], Receiver[Batch]) = channel.new(256)
+    let _state = task.spawn(tasks, bytes 536870912, take rx, owner)
+    let mut open: List[Task[()]] = []
+    loop {
+        let Ok((take socket, _)) = host.accept(mut listener, Never) else {
+            return
+        }
+        let mut live: List[Task[()]] = []
+        for take t in take open {
+            if let Error(take t) = task.try_join(take t) {
+                list.push(mut live, take t)
+            }
+        }
+        open = take live
+        list.push(
+            mut open,
+            task.spawn(tasks, bytes 1048576, take socket, channel.sender(tx), client),
+        )
+    }
+}
+
+fn run(
+    argv: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let (take listener, at) = host.listen(n, std.net.localhost(0), 1024) ?=> |_| "cannot listen"
+    let _server = task.spawn(tasks, bytes 805306368, take listener, tasks, serve)
+    let line = netload.load.finish(netload.load.start(e, clock, [at.port], argv)?)?
+    stdout.write(out, line) ?=> |_| "cannot write the result"
+    Ok(())
+}
+
+pub type Exit: send {
+    status: u8,
+}
+
+pub fn main(
+    argv: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, n, clock, tasks, e, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

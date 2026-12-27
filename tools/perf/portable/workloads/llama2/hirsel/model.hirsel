@@ -1,0 +1,284 @@
+type Storage: cross + shareable {
+    packed: List[f32],
+    q: List[i16],
+    scales: List[f32]
+}
+
+type Tensor: plain + cross + shareable {
+    base: u64,
+    rows: u64,
+    cols: u64
+}
+
+type Model: cross + shareable {
+    store: Storage,
+    dim: u64,
+    hidden: u64,
+    layers: u64,
+    heads: u64,
+    kv: u64,
+    vocab: u64,
+    seq: u64,
+    group: u64,
+    tokens: List[f32],
+    att_norm: List[f32],
+    ffn_norm: List[f32],
+    final_norm: List[f32],
+    weights: List[Tensor],
+    classifier: Tensor
+}
+
+fn read_dim(b: Bytes, pos: u64) -> u64 {
+    let v: u32 = list.word_le(b, pos)
+    int.widen(v)
+}
+
+fn floats(b: Bytes, mut pos: u64, n: u64) -> List[f32] {
+    let mut values: List[f32] = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut values, float.from_bits32(list.word_le(b, pos)))
+        pos += 4
+    }
+    take values
+}
+
+fn tensor(mut store: Storage, b: Bytes, mut pos: u64, rows: u64, cols: u64, group: u64) -> Tensor {
+    let n = rows * cols
+    let base = list.len(store.packed) + list.len(store.q)
+    if group == 0 {
+        list.reserve(mut store.packed, n)
+        for block in 0 .. rows / 4 {
+            for j in 0 .. cols {
+                for lane in 0u64 .. 4 {
+                    let i = (4 * block + lane) * cols + j
+                    list.push(mut store.packed, float.from_bits32(list.word_le(b, pos + 4 * i)))
+                }
+            }
+        }
+        pos += 4 * n
+    } else {
+        list.reserve(mut store.q, n)
+        for i in 0 .. n {
+            let v: i8 = list.word_le(b, pos + i)
+            list.push(mut store.q, int.widen(v))
+        }
+        pos += n
+        list.append(mut store.scales, floats(b, mut pos, n / group))
+    }
+    Tensor(base: base, rows: rows, cols: cols)
+}
+
+fn model(b: Bytes) -> Result[Model, String] {
+    let quant = read_dim(b, 0) == 0x616b3432
+    let off = if quant {
+        8u64
+    } else {
+        0u64
+    }
+    let d = read_dim(b, off)
+    let hidden = read_dim(b, off + 4)
+    let layers = read_dim(b, off + 8)
+    let heads = read_dim(b, off + 12)
+    let kv_heads = read_dim(b, off + 16)
+    let signed: i32 = list.word_le(b, off + 20)
+    let vocab = int.unsigned_abs(signed)
+    let seq = read_dim(b, off + 24)
+    let shared = if quant {
+        b[36] != 0
+    } else {
+        signed > 0
+    }
+    let group = if quant {
+        read_dim(b, 37)
+    } else {
+        0u64
+    }
+    if quant
+        && (
+            read_dim(b, 4) != 2
+                || group == 0
+                || group > 32768
+                || group % 8 != 0
+                || d % group != 0
+                || hidden % group != 0
+        ) {
+        return Error("unsupported Q8 checkpoint")
+    }
+    if kv_heads == 0
+        || heads == 0
+        || heads % kv_heads != 0
+        || d % (2 * heads) != 0
+        || vocab % 4 != 0
+        || hidden % 4 != 0
+        || d % 4 != 0 {
+        return Error("incompatible transformer shape")
+    }
+    let kv = d * kv_heads / heads
+    if kv % 4 != 0 {
+        return Error("KV width must be a multiple of four")
+    }
+    let mut pos = if quant {
+        256u64
+    } else {
+        28u64
+    }
+    let mut tokens: List[f32] = list.new()
+    if !quant {
+        tokens = floats(b, mut pos, vocab * d)
+    }
+    let att = floats(b, mut pos, layers * d)
+    let mut ffn: List[f32] = list.new()
+    let mut last: List[f32] = list.new()
+    let mut store = Storage(packed: list.new(), q: list.new(), scales: list.new())
+    let mut embedding = 28u64
+    if quant {
+        ffn = floats(b, mut pos, layers * d)
+        last = floats(b, mut pos, d)
+        embedding = pos
+        let _ = tensor(mut store, b, mut pos, vocab, d, group)
+        list.reserve(mut tokens, vocab * d)
+        for i in 0 .. vocab * d {
+            let f: f32 = float.from_int(store.q[i])
+            list.push(mut tokens, f * store.scales[i / group])
+        }
+    }
+    let rows: List[u64] = [d, kv, kv, d, hidden, d, hidden]
+    let mut weights: List[Tensor] = list.with_capacity(7 * layers)
+    for i in 0 .. list.len(rows) {
+        if i == 4 && !quant {
+            ffn = floats(b, mut pos, layers * d)
+        }
+        let cols = if i == 5 {
+            hidden
+        } else {
+            d
+        }
+        for _ in 0 .. layers {
+            list.push(mut weights, tensor(mut store, b, mut pos, rows[i], cols, group))
+        }
+    }
+    if !quant {
+        last = floats(b, mut pos, d)
+        pos += 4 * seq * (d / heads)
+    }
+    if shared {
+        pos = embedding
+    }
+    let classifier = if shared && quant {
+        Tensor(base: 0, rows: vocab, cols: d)
+    } else {
+        tensor(mut store, b, mut pos, vocab, d, group)
+    }
+    Ok(Model(
+        store: take store,
+        dim: d,
+        hidden: hidden,
+        layers: layers,
+        heads: heads,
+        kv: kv,
+        vocab: vocab,
+        seq: seq,
+        group: group,
+        tokens: take tokens,
+        att_norm: take att,
+        ffn_norm: take ffn,
+        final_norm: take last,
+        weights: take weights,
+        classifier: take classifier,
+    ))
+}
+
+type Activations {
+    q: List[i16],
+    scales: List[f32]
+}
+
+fn quantize(mut a: Activations, x: List[f32], group: u64) {
+    if group == 0 {
+        return
+    }
+    for b in 0 .. list.len(x) / group {
+        let start = b * group
+        let mut max = 0.0f32
+        for j in start .. start + group {
+            let v = float.abs(x[j])
+            if float.gt(v, max) {
+                max = v
+            }
+        }
+        let scale = max / 127.0f32
+        a.scales[b] = scale
+        for j in start .. start + group {
+            let v = if float.eq(scale, 0.0f32) {
+                0.0f32
+            } else {
+                float.round(x[j] / scale)
+            }
+            a.q[j] = result.unwrap(float.to_int(v))
+        }
+    }
+}
+
+fn matvec(store: Storage, mut out: List[f32], w: Tensor, x: List[f32], a: Activations, group: u64) {
+    if group == 0 {
+        for i in 0 .. w.rows / 4 {
+            let mut sum: Simd[f32, 4] = simd.splat(0.0f32)
+            let base = w.base + i * 4 * w.cols
+            let mut j = 0u64
+            while j < w.cols {
+                let v0: Simd[f32, 4] = list.lanes(store.packed, base + 4 * j + 0)
+                let s0: Simd[f32, 4] = simd.splat(x[j + 0])
+                sum = simd.add(sum, simd.mul(v0, s0))
+                let v1: Simd[f32, 4] = list.lanes(store.packed, base + 4 * j + 4)
+                let s1: Simd[f32, 4] = simd.splat(x[j + 1])
+                sum = simd.add(sum, simd.mul(v1, s1))
+                let v2: Simd[f32, 4] = list.lanes(store.packed, base + 4 * j + 8)
+                let s2: Simd[f32, 4] = simd.splat(x[j + 2])
+                sum = simd.add(sum, simd.mul(v2, s2))
+                let v3: Simd[f32, 4] = list.lanes(store.packed, base + 4 * j + 12)
+                let s3: Simd[f32, 4] = simd.splat(x[j + 3])
+                sum = simd.add(sum, simd.mul(v3, s3))
+                j += 4
+            }
+            list.set_lanes(mut out, 4 * i, sum)
+        }
+    } else {
+        let blocks = w.cols / group
+        let offset = w.base / group
+        for i in 0 .. w.rows {
+            let mut sum = 0.0f32
+            let row = w.base + i * w.cols
+            for b in 0 .. blocks {
+                let mut acc: Simd[i32, 4] = simd.splat(0i32)
+                let mut j = b * group
+                let end = j + group
+                while j + 32 <= end {
+                    let x0: Simd[i16, 8] = list.lanes(a.q, j + 0)
+                    let w0: Simd[i16, 8] = list.lanes(store.q, row + j + 0)
+                    acc = simd.wrapping_add(acc, simd.madd_i16(x0, w0))
+                    let x1: Simd[i16, 8] = list.lanes(a.q, j + 8)
+                    let w1: Simd[i16, 8] = list.lanes(store.q, row + j + 8)
+                    acc = simd.wrapping_add(acc, simd.madd_i16(x1, w1))
+                    let x2: Simd[i16, 8] = list.lanes(a.q, j + 16)
+                    let w2: Simd[i16, 8] = list.lanes(store.q, row + j + 16)
+                    acc = simd.wrapping_add(acc, simd.madd_i16(x2, w2))
+                    let x3: Simd[i16, 8] = list.lanes(a.q, j + 24)
+                    let w3: Simd[i16, 8] = list.lanes(store.q, row + j + 24)
+                    acc = simd.wrapping_add(acc, simd.madd_i16(x3, w3))
+                    j += 32
+                }
+                while j < end {
+                    let xq: Simd[i16, 8] = list.lanes(a.q, j)
+                    let wq: Simd[i16, 8] = list.lanes(store.q, row + j)
+                    acc = simd.wrapping_add(acc, simd.madd_i16(xq, wq))
+                    j += 8
+                }
+                let mut lanes: Inline[i32, 4] = [0; 4]
+                inline.set_lanes(mut lanes, 0, acc)
+                let dot: f32 = float.from_int(lanes[0] + lanes[1] + lanes[2] + lanes[3])
+                sum += dot * store.scales[offset + i * blocks + b] * a.scales[b]
+            }
+            out[i] = sum
+        }
+    }
+}

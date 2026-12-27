@@ -152,6 +152,11 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
+| [`llama2`](workloads/llama2/README.md) | Text generation with a small Llama 2 decoder in FP32 and Q8, with the same logits as llama2.c |
+| [`resp-kv`](workloads/resp-kv/README.md) | A key-value server for a subset of RESP with one and with 16 commands to a batch, against C |
+| [`ws-fanout`](workloads/ws-fanout/README.md) | WebSocket messages from one publisher to 50 and 500 subscribers, against C |
+| [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
+| [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
 | [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
