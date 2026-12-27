@@ -1658,7 +1658,8 @@ source in a file that is after the first comparison, and the new root is compare
 too. Otherwise it is after every other grant is accepted. A describe launch, a
 Store operation and a prepare launch create nothing, and the word of a missing
 `path` stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
-and `snapshot-dry-run` never open a `\0ro:path`, and its word stays zero. `\0in:path` starts at the running
+and `snapshot-dry-run` never open a `\0ro:path`, and its word stays zero. Each operation on a
+`Dir` grant with such a path then fails with `Closed`. `\0in:path` starts at the running
 image's directory. That directory must still hold the running image, and no link or
 `..` may leave it. Any other failure refuses with exit 103 before a source is read.
 Without a source, stderr names the path as for a `ScopedDir`.
