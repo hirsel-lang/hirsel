@@ -10,6 +10,191 @@ fn task_root_lowers(source: String) -> Result[(), ()] {
     Ok(())
 }
 
+fn bounded_bulk_copy(take data: Bytes, n: u64, credits: u64) -> Result[(u8, u64), OutOfTime] {
+    bound steps credits {
+        let mut row = take data
+        list.copy_within(mut row, 0, 1, n)
+        (row[1], runtime.remaining_steps())
+    }
+}
+
+@test
+fn bulk_work_charges_started_pages_before_writing() {
+    let mut row: Bytes = [0; 8194]
+    row[0] = 77
+    let rows: List[
+        (u64, u64),
+    ] = [(0, 1), (1, 2), (4095, 2), (4096, 2), (4097, 3), (8192, 3), (8193, 4)]
+    for (n, cost) in rows {
+        let Error(short) = bounded_bulk_copy(clone(row), n, cost - 1) else {
+            fail("unpaid copy of \(n) bytes")
+        }
+        assert(short.steps == cost - 1)
+        let first = if n == 0 {
+            0u8
+        } else {
+            77u8
+        }
+        for extra in [0u64, 1u64, 65536u64] {
+            assert(result.unwrap(bounded_bulk_copy(clone(row), n, cost + extra)) == (first, extra))
+        }
+    }
+}
+
+fn bounded_bulk_equal(a: Bytes, b: Bytes, credits: u64) -> Result[(bool, u64), OutOfTime] {
+    bound steps credits {
+        (a == b, runtime.remaining_steps())
+    }
+}
+
+@test
+fn bulk_work_without_a_call_weight_charges_both_byte_lengths() {
+    let rows: List[(u64, u64, u64)] = [(0, 0, 0), (0, 1, 1), (2048, 2048, 1), (2048, 2049, 2)]
+    for (x, y, cost) in rows {
+        let mut a: Bytes = []
+        let mut b: Bytes = []
+        list.fill(mut a, x, 12)
+        list.fill(mut b, y, 12)
+        for extra in [0u64, 1u64] {
+            assert(result.unwrap(bounded_bulk_equal(a, b, cost + extra)) == (x == y, extra))
+        }
+        if cost != 0 {
+            let Error(short) = bounded_bulk_equal(a, b, cost - 1) else {
+                fail("unpaid comparison")
+            }
+            assert(short.steps == cost - 1)
+        }
+    }
+}
+
+fn bulk_turns(take data: Bytes, rounds: u64, credits: u64) -> Result[(u8, u64), OutOfTime] {
+    bound steps credits {
+        let mut row = take data
+        for i in 0u64 .. rounds {
+            list.copy_within(mut row, 0, 64, 32 + (i & 31))
+        }
+        (row[64], runtime.remaining_steps())
+    }
+}
+
+@test
+fn bulk_work_keeps_the_scheduler_turn_and_the_exhaustion_site() {
+    let mut row: Bytes = [0; 128]
+    row[0] = 87
+    for rounds in [21845u64, 21846u64, 43691u64] {
+        let paid = rounds * 3
+        for extra in [0u64, 1u64] {
+            let run = bulk_turns(clone(row), rounds, paid + extra)
+            assert(result.unwrap(run) == (87u8, extra))
+        }
+        let Error(tick) = bulk_turns(clone(row), rounds, paid - 1) else {
+            fail("missed the final back edge")
+        }
+        let Error(short) = bulk_turns(clone(row), rounds, paid - 2) else {
+            fail("missed the copy with one credit")
+        }
+        let Error(empty) = bulk_turns(clone(row), rounds, paid - 3) else {
+            fail("missed the copy with zero credits")
+        }
+        assert(tick.steps == paid - 1 && short.steps == paid - 2 && empty.steps == paid - 3)
+        assert(short.site == empty.site && tick.site != short.site)
+    }
+}
+
+@test
+fn bulk_work_passes_whole_rows_to_the_scheduler_only_at_the_window_boundary() {
+    let rows =
+        #|fn charge(code: u64, n: u64) {}
+        #|fn weighted(n: u64) -> u64 { charge(10, n); n }
+        #|fn shifted(n: u64) -> u64 { charge(14, n); n }
+        #|fn main(tasks: Tasks) -> u64 waits { 0 }
+        #|
+    let mut m = result.unwrap(check.read(clone(string.as_bytes(rows)), 1048576))
+    let mut c = result.unwrap(check.check(mut m))
+    let charge: u32 = ir.narrow(wf_fn_index(m, "charge"))
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] == check.FUNCTION && c.target[i] == charge {
+            c.kind[i] = check.WORK_STEPS
+        }
+    }
+    let mut p = lower.program(m, c)
+    for (name, shift, weight) in [("weighted", 0u64, 64u64), ("shifted", 8u64, 2048u64)] {
+        let id: u32 = ir.narrow(wf_fn_index(m, name))
+        let lower.Core(body: take raw, ..) = result.unwrap(lower.core(m, c, id, mut p))
+        let bodies = led_loops([raw])
+        let probe = fill_call_probe(bodies[0], "task_work_steps")
+        let stride = 1u64 << shift
+        for n in [
+            0u64,
+            1u64,
+            stride,
+            stride + 1,
+            2 * stride,
+            int.U64_MAX - 64,
+            int.U64_MAX - 63,
+            int.U64_MAX,
+        ] {
+            let cost = int.saturating_add(int.div_ceil(n, stride), weight)
+            let limit = order.min(cost, int.U64_MAX - 2)
+            for left in [limit - 1, limit, limit + 1] {
+                let mut vm = rn_vm()
+                rn_store(mut vm, RN_WINDOW, left + 1)
+                rn_store(mut vm, RN_STEPS, left + 1)
+                let out = option.unwrap(rn_exec(mut vm, [], probe, [n]))
+                if left > cost {
+                    assert(out == [n] && rn_load(vm, RN_STEPS) == left - cost)
+                } else {
+                    assert(list.len(out) == 4 && out[0] == n && out[1] == shift && out[2] == weight)
+                    assert(out[3] != 0 && rn_load(vm, RN_STEPS) == left)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn bulk_work_folds_bounded_widths_and_skips_unmetered_copies() {
+    let source =
+        #|fn slide(mut row: Bytes, i: u64) -> u64 {
+        #|    let start = (i & 1) * 64
+        #|    let width = 32 + (i & 31)
+        #|    list.copy_within(mut row, start, 64 - start, width)
+        #|    width
+        #|}
+        #|
+    let plain = lowered_first_body(source)
+    assert(!calls_runtime(plain, "task_work_steps"))
+    for a in plain.addresses {
+        assert(a.base != ir.ContextBase)
+    }
+    let raw = lowered_first_body("\(source)fn main(tasks: Tasks) -> u64 waits { 0 }\n")
+    let bodies = led_loops([raw])
+    let b = view bodies[0]
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Shr, ..) = inst {
+            fail(graph.print(b))
+        }
+    }
+    let probe = fill_call_probe(b, "task_work_steps")
+    for i in 0u64 .. 32 {
+        let mut vm = rn_vm()
+        let data = rn_alloc(mut vm, 128)
+        let header = loop_list(mut vm, data, 128)
+        let held = rn_alloc_words(mut vm, [header])
+        let start = (i & 1) * 64
+        let dst = data + 64 - start
+        rn_put_byte(mut vm, data + start, 42)
+        rn_store(mut vm, RN_WINDOW, 4)
+        rn_store(mut vm, RN_STEPS, 3)
+        let slow = option.unwrap(rn_exec(mut vm, [], probe, [held, i]))
+        assert(list.len(slow) == 4 && slow[0] == 32 + i && slow[1] == 12 && slow[2] == 1)
+        assert(rn_load(vm, RN_STEPS) == 2 && rn_byte(vm, dst) == 0)
+        rn_store(mut vm, RN_STEPS, 4)
+        assert(rn_exec(mut vm, [], probe, [held, i]) == Some([32 + i]))
+        assert(rn_load(vm, RN_STEPS) == 1 && rn_byte(vm, dst) == 42)
+    }
+}
+
 @test
 fn a_task_root_builds_repeated_lists() -> Result[(), ()] {
     let source =
