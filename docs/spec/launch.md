@@ -466,9 +466,12 @@ store holds held runs:
 
 A prepare launch takes `--hirsel-prepare <absolute-export-dir> <attempt> <image-digest> <fates>`<!-- doc-ref: external -->
 as its place arguments. The attempt and image digest use lowercase hex for 16 and
-32 bytes. `<fates>` is the lowercase hex of the deploy's `Fates` in the value codec, which is
-the request's `held` field. The native launcher binds directory designations to that export
-directory. The child receives no listener or private endpoint. The place
+32 bytes. The attempt's bytes are its high word, then its low word, each little-endian, as
+the export's stamp holds them. `<fates>` is the lowercase hex of the deploy's `Fates` in the value codec, which is
+the request's `held` field. The export directory is the child's working directory, and
+the launcher gives its physical path. The Place's `Dir(".")` therefore opens the export.
+Its read-only directories stay closed, and any other writable directory refuses the start.
+The child receives no listener or private endpoint, and what it prints is dropped. The place
 passes the scratch directory to `runner.prepare_deploy`. It verifies the image
 key, stages the migration, validates both handle sets, and
 syncs `PREPARED` before exiting.

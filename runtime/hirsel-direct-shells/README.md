@@ -349,7 +349,9 @@ directory from the open Store handle. The runtime requires the absolute Store
 argument to equal the physical working directory and never opens that argument.
 The directory must belong to the effective user and exclude group and other
 access. Explicit repair allows group and other read and search access, but
-still rejects writes by either. Prepare requires an explicit absolute grant.
+still rejects writes by either. Prepare follows the same rule with the export as its
+working directory, or takes an explicit absolute grant. Its read-only directories stay
+closed, so they may have any path.
 
 The TLS test connects a Hirsel client and server in separate processes for
 X25519 and X25519MLKEM768. It then tests both roles against the external
@@ -1660,7 +1662,7 @@ source in a file that is after the first comparison, and the new root is compare
 too. Otherwise it is after every other grant is accepted. A describe launch, a
 Store operation and a prepare launch create nothing, and the word of a missing
 `path` stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
-and `snapshot-dry-run` never open a `\0ro:path`, and its word stays zero. Each operation on a
+and `snapshot-dry-run` and a prepare launch never open a `\0ro:path`, and its word stays zero. Each operation on a
 `Dir` grant with such a path then fails with `Closed`. `\0in:path` starts at the running
 image's directory. That directory must still hold the running image, and no link or
 `..` may leave it. Any other failure refuses with exit 103 before a source is read.

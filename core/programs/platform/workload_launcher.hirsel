@@ -1,7 +1,11 @@
 // Answers the Catalog's launcher requests for dedicated and packed workloads.
 // This process decides what runs. host-run owns workers, image checks and cgroups, and
 // this side reaches it only through the custody stream.
-pub type ChildStream: send = Lifecycle | AnswerOnly(u64)
+pub type ChildStream: send =
+    Lifecycle
+    | AnswerOnly(u64)
+    // The answer is a file the child leaves, named from the groups directory. Its output is dropped.
+    | AnswerFile(String, u64)
 
 pub type Process: send {
     group: String,
@@ -270,8 +274,7 @@ fn unsupported(launch: launcher.Launch) -> Option[String] {
         } else {
             None
         },
-        DescribeMode(_) | PreviewMode(..) => None,
-        PrepareMode(..) => Some("this host does not prepare exports"),
+        DescribeMode(_) | PreviewMode(..) | PrepareMode(..) => None,
         StoreControlMode(..) => Some("this host does not run Store control"),
         ReaderMode(..) => Some("this host has no bucket credentials for a Reader"),
     }
@@ -571,10 +574,18 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
             input = clone(previous)
             stream = AnswerOnly(n_place)
         },
-        launcher.DescribeMode(..)
-            | launcher.PrepareMode(..)
-            | launcher.StoreControlMode(..)
-            | launcher.ReaderMode(..) => {
+        PrepareMode(attempt, export, fates) => {
+            list.push(mut words, take places)
+            list.push(mut words, "--hirsel-prepare")
+            // host-run puts the export's path and the image digest here.
+            list.push(mut words, clone(export))
+            list.push(mut words, std.hex.encode(launcher.attempt_bytes(attempt)))
+            list.push(mut words, "")
+            list.push(mut words, "\(fates:x)")
+            let leaf = option.unwrap(launcher.group_leaf(launch.group.name))
+            stream = AnswerFile("\(leaf)/\(export)/TRIGGERS", n_place)
+        },
+        launcher.DescribeMode(..) | launcher.StoreControlMode(..) | launcher.ReaderMode(..) => {
             list.push(mut words, take places)
             list.push(mut words, "--hirsel-describe")
             stream = AnswerOnly(n_place)
@@ -646,6 +657,18 @@ fn resolved(
         list.push(mut l.evaluations, op)
         evaluate_next(mut l, mut out)
         return
+    }
+    if let PrepareMode(..) = run.launch.mode {
+        if packed {
+            put_run(mut l, op, take run)
+            refuse(
+                mut l,
+                op,
+                Unbuilt("this host does not prepare a packed Place's export"),
+                mut out,
+            )
+            return
+        }
     }
     if let ServingMode(_, serve) = run.launch.mode {
         let version = if serve.activation == 0 {
@@ -866,6 +889,7 @@ fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
         11 => Image("the assembly is not a packed image"),
         7 => Spawn("the launcher has no room for the child's stream"),
         14 => Spawn(no_memory_limit("this Place")),
+        15 => Spawn("the export to prepare cannot be opened"),
         _ => Spawn("the process did not start (error \(errno))"),
     }
 }
@@ -3101,20 +3125,40 @@ fn read_custody(take half: ReadHalf, take to: Sender[Feed]) -> () waits {
 type ChildReader: send {
     op: u64,
     input: Receiver[ReadHalf],
-    // The byte bound of a single answer, or None for lifecycle frames.
-    answer: Option[u64],
+    groups: Dir,
+    stream: ChildStream,
     to: Sender[Feed]
 }
 
+fn drain(mut input: ReadHalf) -> bool waits {
+    let mut chunk: Bytes = list.with_capacity(4096)
+    loop {
+        list.clear(mut chunk)
+        match host.recv_bounded(mut input, mut chunk, 4096, Never) {
+            Ok(0) => return true,
+            Ok(_) => (),
+            Error(_) => return false,
+        }
+    }
+}
+
 fn read_child(take seed: ChildReader) -> () waits {
-    let ChildReader(op, input: take opened, answer, to: take to) = take seed
+    let ChildReader(op, input: take opened, groups, stream, to: take to) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
     let mut input = take half
     let mut clean = true
-    match answer {
-        Some(bound) => {
+    match stream {
+        AnswerFile(path, bound) => {
+            // The output ends when the child exits, after it has synced the file.
+            clean = drain(mut input)
+            let mut raw: Bytes = list.new()
+            if clean && result.is_ok(std.file.read_bounded(groups, mut raw, path, bound)) {
+                let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
+            }
+        },
+        AnswerOnly(bound) => {
             let mut raw: Bytes = list.new()
             loop {
                 let mut chunk: Bytes = list.with_capacity(4096)
@@ -3133,7 +3177,7 @@ fn read_child(take seed: ChildReader) -> () waits {
                 let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
             }
         },
-        None => {
+        Lifecycle => {
             let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
             while let Some(take body) = launcher.read_frame(mut input, Never) {
                 let Ok(take reply) = std.codec.decode(codec, body) else {
@@ -3344,6 +3388,7 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
             1
         },
         AnswerOnly(_) => 2,
+        AnswerFile(..) => 130,
     }
     if option.is_some(process.stream_listener) {
         mode |= 16
@@ -3375,12 +3420,14 @@ type Opening = Opened(ChildSide) | NoRoom | NoCustody
 // host-run accepts the child's stream while it handles the start request, so
 // the stream must be connected and named first. A stream that no start follows
 // would be taken for the next child's, so both tasks are funded before it opens.
-fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed]) -> Opening waits {
-    let answer = if let AnswerOnly(bound) = process.stream {
-        Some(bound)
-    } else {
-        None
-    }
+fn open_child(
+    groups: Dir,
+    tasks: Tasks,
+    n: Net,
+    op: u64,
+    process: Process,
+    to: Sender[Feed],
+) -> Opening waits {
     let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
     let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
     let (
@@ -3392,7 +3439,13 @@ fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed])
     ) = task.try_spawn(
         tasks,
         bytes 33554432,
-        ChildReader(op, input: take input, answer, to: channel.sender(to)),
+        ChildReader(
+            op,
+            input: take input,
+            groups,
+            stream: clone(process.stream),
+            to: channel.sender(to),
+        ),
         read_child,
     ) else {
         return NoRoom
@@ -3412,9 +3465,9 @@ fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed])
         let _ = task.cancel_join(take reading)
         return NoRoom
     }
-    let open = match answer {
-        None => Some(take commands),
-        Some(_) => None,
+    let open = match process.stream {
+        Lifecycle => Some(take commands),
+        AnswerOnly(_) | AnswerFile(..) => None,
     }
     let mut side = ChildSide(
         commands: take open,
@@ -3511,8 +3564,10 @@ fn close_child(take side: ChildSide) waits {
     let _ = task.cancel_join(take writing)
 }
 
+// `files` holds release files, and `groups` each group's Store directory.
 pub fn serve(
     files: Dir,
+    groups: Dir,
     tasks: Tasks,
     c: Clock,
     n: Net,
@@ -3691,7 +3746,7 @@ pub fn serve(
                                 continue
                             },
                         }
-                        match open_child(tasks, n, op, process, to) {
+                        match open_child(groups, tasks, n, op, process, to) {
                             Opened(take side) => {
                                 map.insert(mut sides, op, take side)
                                 running = running
@@ -3732,7 +3787,7 @@ pub fn serve(
                             input: take order,
                             stream_listener: None,
                         )
-                        match open_child(tasks, n, op, process, to) {
+                        match open_child(groups, tasks, n, op, process, to) {
                             Opened(take side) => {
                                 map.insert(mut sides, op, take side)
                                 let frame = custody_frame(11, op, CODE_PUBLISH_HELPER, 0, [])

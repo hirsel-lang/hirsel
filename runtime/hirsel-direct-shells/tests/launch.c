@@ -193,6 +193,9 @@ static void run(enum Case scenario, Word skip, const char **argv) {
     launch(scenario, skip, argv, dir, 1);
 }
 
+#define ID "0123456789abcdef0000000000000001"
+#define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 static void cwd_grants(void) {
     assert(!mkdir("launch-store", 0700) && !chdir("launch-store"));
     char cwd[4096];
@@ -212,12 +215,19 @@ static void cwd_grants(void) {
     dirs[2] = (Word)"web";
     dirs[3] = 3;
     launch(Refuse, 0, args, dirs, 2);
+    // Prepare starts in the export, and no read-only root of the Place opens there.
+    const char *prepare[] = {"--hirsel-prepare", cwd, ID, DIGEST, "ff00", NULL};
+    launch(Refuse, 0, prepare, dirs, 2);
+    dirs[2] = (Word)"\0ro:/srv/web";
+    dirs[3] = 12;
+    launch(Prepare, 0, prepare, dirs, 2);
+    launch(Refuse, 0, args, dirs, 2);
+    prepare[1] = "/other";
+    launch(Refuse, 0, prepare, dirs, 2);
     assert(!chdir("..") && !rmdir("launch-store"));
 }
 
 #define RUN(s, skip, ...) run(s, skip, (const char *[]){__VA_ARGS__, NULL})
-#define ID "0123456789abcdef0000000000000001"
-#define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 static void preview(enum Case scenario, const char *limit) {
     int fds[2], saved = dup(0);

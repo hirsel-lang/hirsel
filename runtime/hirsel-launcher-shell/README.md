@@ -597,7 +597,7 @@ The existing platform_main product grants are
 
 ```text
 --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout --grant Stderr
---dir /proc/self/cwd/catalog
+--dir /proc/self/cwd/catalog --dir /proc/self/cwd/assets --grant ReadOnlyDir=/proc/self/cwd/groups
 --grant 'Net=UnixRoot ctl /proc/self/cwd;UnixConnect ctl launcher.sock;UnixConnect ctl custody.sock;UnixConnect ctl placement.sock;UnixListen ctl operator.sock;UnixConnect ctl launcher-operator.sock;UnixListen ctl fleet-link.sock;UnixListen ctl fleet-journal.sock;Connect 127.0.0.0/8 1-65535;Connect ::1/128 1-65535'
 ```
 
