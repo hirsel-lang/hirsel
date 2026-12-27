@@ -2942,7 +2942,10 @@ without a launcher counts. A host that restarts does the same for every request 
 open. An admission refusal (overlap memory) and `AdmissionFailed`
 are D's durable `Failed`. A request held in AwaitDecision has no attempt and no deadline: it
 outlives its connection and the host's restart, and ends at a Decide or when a later Begin of
-its group supersedes it (`Failed(Denied)`).
+its group supersedes it (`Failed(Denied)`). The host of a `hirsel dev` session is the one
+exception: nobody resumes or decides what an earlier session left behind. When it starts, it
+ends every open or held request that has no recorded cutover (`Failed(Denied)`), and the new
+session submits its current sources. A request with a recorded cutover is recovered as usual.
 
 An approved request that loses its connection before the host has all it needs, its launcher
 session, or its host waits for a decision again. Its status stays `Open`, and Status and Plan
