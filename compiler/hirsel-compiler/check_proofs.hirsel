@@ -53,7 +53,8 @@ type RecordingMode: plain + key =
 type NameState: plain + key =
     Unnamed
     | Named
-    // The schedule is that of `previous`, so every name and number stands for what it did.
+    // The copies are those of `previous` in the same order, so every name and number stands for
+    // what it did.
     | Ordered
 
 type BodyReads: plain + key =
@@ -62,6 +63,15 @@ type BodyReads: plain + key =
     | SkipUnchanged
     // This round cannot be accepted, and the next reads every body.
     | StartOver
+
+// Whether a build may stop for the saved proofs that it left on pages. One that goes on without
+// them checks those bodies again.
+type Paging: plain + key =
+    GoesOn
+    | MayStop
+    | Stopped
+    // They were loaded because the copies were not those of the saved check.
+    | Loaded
 
 // The field types and signatures of one round, and what they were settled under.
 type BoundRows {
@@ -84,6 +94,9 @@ type Recording {
     body_pages: PendingPages[RowStream],
     copy_names: List[String],
     copy_inputs: Bytes,
+    // The schedule that `previous` was saved with, when only the first askers differ from it.
+    restated: Option[Digest],
+    paging: Paging,
     verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
     restored_names: List[u32],
@@ -136,6 +149,8 @@ fn no_recording() -> Recording {
         body_pages: no_pending(0),
         copy_names: [],
         copy_inputs: [],
+        restated: None,
+        paging: GoesOn,
         verified: [],
         undo_rows: [],
         restored_names: [],
@@ -367,17 +382,20 @@ fn quiet_now(r: Recording, quiet: List[u32]) -> Option[List[u32]] {
     Some(take out)
 }
 
+// Two digests: one of the copies in order, and one of the body that asked for each first. The
+// second decides which edits a later build may resume over, but no name, number or proof.
 fn instance_inputs(m: source.syntax.Module, c: Ctx) -> Bytes {
     let g = view c.generic.instances
     let mut buf: Bytes = []
+    let mut makers: Bytes = []
     put_ids(mut buf, g.batches)
     put_u64(mut buf, list.len(g.rows))
     for row in g.rows {
         put_u8(mut buf, row.kind)
         put_u32(mut buf, row.template)
         put_u32(mut buf, row.len)
-        put_u32(mut buf, row.maker)
         put_u32(mut buf, row.parent)
+        put_u32(mut makers, row.maker)
     }
     put_ids(mut buf, g.args)
     // settle_types transplants every argument before the headers, children first.
@@ -406,6 +424,7 @@ fn instance_inputs(m: source.syntax.Module, c: Ctx) -> Bytes {
     }
     let mut out: Bytes = []
     put_digest(mut out, digest_bytes(buf))
+    put_digest(mut out, digest_bytes(makers))
     take out
 }
 
@@ -418,10 +437,22 @@ fn reuse_schedule(m: source.syntax.Module, c: Ctx, mut r: Recording) -> bool {
     let Some(inputs) = view r.previous.facts.copy_inputs else {
         return false
     }
-    if r.copy_inputs != inputs.data {
-        return false
+    if let Some(schedule) = replace(mut r.restated, None) {
+        r.previous.schedule = schedule
     }
-    if !list.is_empty(c.generic.instances.rows)
+    if r.copy_inputs != inputs.data {
+        if list.len(inputs.data) != 64
+            || ir.slice_list(r.copy_inputs, 0, 32) != ir.slice_list(inputs.data, 0, 32) {
+            return false
+        }
+        let Ok(take rows) = pack_copies(m, c) else {
+            return false
+        }
+        r.next.schedule = digest_bytes(rows)
+        r.schedule_rows = take rows
+        r.restated = Some(r.previous.schedule)
+        r.previous.schedule = r.next.schedule
+    } else if !list.is_empty(c.generic.instances.rows)
         && (list.is_empty(r.schedule_rows) || r.next.schedule != r.previous.schedule) {
         let Some(saved) = view r.previous.facts.schedule else {
             return false
@@ -514,6 +545,21 @@ fn begin_proofs(
             declaration_order(m)
         }
     }
+}
+
+// Whether the complete round would read a proof that is still on a page.
+fn reads_pages(r: Recording) -> bool {
+    let unread = r.names == Ordered && r.reads == SkipUnchanged
+    for row in view r.previous.proofs {
+        if row.start < PROOF_STRIDE {
+            continue
+        }
+        let i: u64 = int.widen(row.quiet[0])
+        if !unread || i < list.len(r.unchanged) && r.unchanged[i] && !certified(r, i) {
+            return true
+        }
+    }
+    false
 }
 
 fn note_unchanged(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
@@ -1291,7 +1337,6 @@ fn replay_proof(
         return Ok(false)
     }
     let row = view r.previous.proofs[int.widen(r.rows[i])]
-    let blob = view r.previous.blob
     if !unchanged && row.key != key {
         miss = if stats.enabled {
             key_miss(m, c, mut idx, r.changes, i, row.key)
@@ -1304,6 +1349,11 @@ fn replay_proof(
         return Ok(true)
     }
     miss.reason = compile_stats.UNREADABLE
+    let columns_due = complete && !requested(c)
+    if row.start >= PROOF_STRIDE && !columns_due && (unchanged || map.len(r.changes.by_name) == 0) {
+        return replay_requests(m, mut c, idx, i, r, row)
+    }
+    let blob = view r.previous.blob
     if row.start > list.len(blob) || row.len > list.len(blob) - row.start {
         return Ok(false)
     }
@@ -1396,6 +1446,49 @@ fn replay_proof(
     compile_stats.decoded(mut stats, before_columns, native.sample(counter), 1, pos - front_end)
     // The replay looks again at the names of a body that may have changed.
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, asked, 0)
+    Ok(fits)
+}
+
+// Ask for the copies of a body that is as it was and whose proof is on a page. Its prefix has the requests.
+// The complete round still compares what the body read.
+fn replay_requests(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    r: Recording,
+    row: ProofRow,
+) -> Result[bool, Refusal] {
+    if !row.asks {
+        return Ok(true)
+    }
+    let Some(data) = resident_prefix(r.previous, row) else {
+        return Ok(false)
+    }
+    let mut pos = 0u64
+    let mut ok = true
+    let front = read_front(r.previous.strings, data, mut pos, mut ok, true, false)
+    if !ok {
+        return Ok(false)
+    }
+    let asks = unpack_asks(r.previous.strings, front.names, data, mut pos, mut ok)
+    if !ok || list.is_empty(asks.visits) {
+        return Ok(false)
+    }
+    enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+    c.item.tracing = true
+    let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
+    let first = token_of(m, m.functions[i].body)
+    let fits = match replay_visit(m, mut c, idx, first, remapped, asks.generic_reqs, asks.visits)? {
+        Some(ready) => !ready || !missing,
+        None => false,
+    }
+    c.item.tracing = false
+    leave_items(mut c)
+    ir.clear(mut c.item.trace)
+    if !fits {
+        ir.clear(mut c.item.asked)
+    }
     Ok(fits)
 }
 
@@ -2182,10 +2275,15 @@ fn marked_views(m: source.syntax.Module, c: Ctx, nodes: BodyNodes) -> List[u32] 
     take views
 }
 
-// Keep only the names, types and literals needed at this point in
-// numbering order. The complete proof, including its validated reads
-// and requests, stays together on its page.
-fn numbering_prefix(strings: List[(u64, String)], raw: Bytes, literals: bool) -> Option[Bytes] {
+// Keep only the names, types, requests and literals needed at this point in
+// numbering order. A round that finds the copies again asks for them from here.
+// The complete proof, including its validated reads, stays together on its page.
+fn numbering_prefix(
+    strings: List[(u64, String)],
+    raw: Bytes,
+    asks: bool,
+    literals: bool,
+) -> Option[Bytes] {
     let mut at = 0u64
     let mut ok = true
     let front = read_front(strings, raw, mut at, mut ok, true, false)
@@ -2201,13 +2299,27 @@ fn numbering_prefix(strings: List[(u64, String)], raw: Bytes, literals: bool) ->
     let mut out: Bytes = list.with_capacity(names + at - from + 4)
     ir.extend(mut out, ir.slice_list(raw, 0, names))
     put_var(mut out, 0)
-    ir.extend(mut out, ir.slice_list(raw, from, at))
-    if literals {
+    let pool = at
+    if asks || literals {
         at = from
         let _ = unpack_asks(strings, front.names, raw, mut at, mut ok)
         if !ok || at >= list.len(raw) {
             return None
         }
+    }
+    ir.extend(
+        mut out,
+        ir.slice_list(
+            raw,
+            from,
+            if asks {
+                at
+            } else {
+                pool
+            },
+        ),
+    )
+    if literals {
         let start = at
         let n = par_rd_u64(raw, mut at, mut ok)
         if !ok || n >= list.len(raw) - at {
@@ -2218,8 +2330,10 @@ fn numbering_prefix(strings: List[(u64, String)], raw: Bytes, literals: bool) ->
         if !ok || at >= list.len(raw) {
             return None
         }
-        put_var(mut out, 0)
-        put_var(mut out, 0)
+        if !asks {
+            put_var(mut out, 0)
+            put_var(mut out, 0)
+        }
         ir.extend(mut out, ir.slice_list(raw, start, at))
     }
     Some(take out)
@@ -2258,9 +2372,10 @@ pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] 
             cold = false
             if quiet[4] & INLINE_HINT == 0 {
                 let raw = ir.slice_list(old, start, start + n)
+                let asks = cp.proofs[i].asks
                 if let Some(
                     take prefix,
-                ) = numbering_prefix(cp.strings, raw, quiet[2] != 0) && list.len(prefix) < n {
+                ) = numbering_prefix(cp.strings, raw, asks, quiet[2] != 0) && list.len(prefix) < n {
                     cp.proofs[i].prefix = (list.len(cp.blob) << 32) | list.len(prefix)
                     ir.extend(mut cp.blob, prefix)
                     cold = true
@@ -2386,7 +2501,9 @@ pub fn restore_proofs(
             return false
         }
         if row.prefix != 0 {
-            let Some(take expected) = numbering_prefix(cp.strings, data, row.quiet[2] != 0) else {
+            let Some(
+                take expected,
+            ) = numbering_prefix(cp.strings, data, row.asks, row.quiet[2] != 0) else {
                 return false
             }
             let Some(prefix) = resident_prefix(cp, row) else {
@@ -2782,13 +2899,14 @@ fn number_unread_inputs(
     if !ok || pos >= list.len(data) {
         return false
     }
-    // The ordered schedule includes the template, arguments, maker and
-    // parent of every instance. A certified unchanged body cannot add a
+    // The ordered schedule includes the template, arguments and parent
+    // of every instance. A certified unchanged body cannot add a
     // request here. Its types and literals still take their original places.
     let visit = row.asks && !(r.names == Ordered && certified(r, i))
-    if visit || row.quiet[2] != 0 {
+    if visit || row.quiet[2] != 0 || external && row.asks {
         let asks = unpack_asks(cp.strings, front.names, data, mut pos, mut ok)
-        if !ok || pos >= list.len(data) {
+        let ends = external && row.quiet[2] == 0
+        if !ok || ends != (pos == list.len(data)) || pos > list.len(data) {
             return false
         }
         let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
