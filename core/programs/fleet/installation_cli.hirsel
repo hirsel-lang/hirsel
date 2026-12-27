@@ -1017,9 +1017,215 @@ fn publications_json(rows: List[platform.operator.InstallPublication]) -> Option
     Some(take out)
 }
 
+/// Whether the host finished installing this member of a revision, and the member opened.
+fn landed(row: platform.operator.DeploymentReceipt, job: bool) -> bool {
+    if job {
+        return match view row.job {
+            Some(result) => result.succeeded,
+            None => false,
+        }
+    }
+    let installed = match view row.phase {
+        Some(phase) => if let InstalledPhase(..) = phase {
+            true
+        } else {
+            false
+        },
+        None => true,
+    }
+    installed && opened(row.candidate)
+}
+
+/// A release that never opened its Store has activation 0.
+fn opened(selection: Option[platform.operator.DeploymentSelection]) -> bool {
+    match selection {
+        Some(found) => found.activation != 0,
+        None => false,
+    }
+}
+
+fn same_release(
+    a: Option[platform.operator.DeploymentSelection],
+    b: Option[platform.operator.DeploymentSelection],
+) -> bool {
+    let (Some(x), Some(y)) = (view a, view b) else {
+        return false
+    }
+    x.incarnation == y.incarnation && x.activation == y.activation && x.assembly == y.assembly
+}
+
+/// What ran when `plan` was made, as one deployment plan, or None when nothing did. A revision
+/// that was refused or failed may have installed some of its members or none. So each member comes
+/// from the revision that installed it, and the published sites come from the last revision that
+/// took effect as a whole. The list names each member that is not at the release the plan names.
+///
+/// `saved` is the revision of `plan` when the host already has it. Its members may have moved
+/// since, so what each one replaced is read from its receipt.
+fn installed_base(
+    plan: platform.operator.DeploymentPlan,
+    saved: Option[Bytes],
+    ask: scoped fn(platform.operator.Ask) -> Result[platform.operator.Answer, PublishRefusal] waits,
+) -> Result[
+    (Option[platform.operator.DeploymentPlan], List[(String, String)]),
+    PublishRefusal,
+] waits {
+    let bad = (65u8, "the host did not report an installation")
+    let receipts = scoped fn(
+        digest: Bytes,
+    ) -> Result[List[platform.operator.DeploymentReceipt], PublishRefusal] waits {
+        let DeploymentStatusAnswer(
+            _,
+            _,
+            take rows,
+        ) = ask(DeploymentStatusAsk(clone(digest)))? else {
+            return Error(clone(bad))
+        }
+        Ok(take rows)
+    }
+    let mut replaced: Map[String, Option[platform.operator.DeploymentSelection]] = map.new()
+    if let Some(digest) = view saved {
+        for row in receipts(digest)? {
+            map.insert(mut replaced, clone(row.name), clone(row.predecessor))
+        }
+    }
+    let mut found: Map[String, ()] = map.new()
+    let mut base: Option[platform.operator.DeploymentPlan] = None
+    let mut behind: List[(String, String)] = []
+    let mut sites: Option[List[platform.operator.InstallPublication]] = None
+    let mut next = clone(plan.previous)
+    while let Some(digest) = replace(mut next, None) {
+        let InstallationIntentAnswer(revision) = ask(InstallationIntentAsk(clone(digest)))? else {
+            return Error(clone(bad))
+        }
+        let rows = receipts(digest)?
+        if list.len(rows) != list.len(revision.roots) {
+            return Error(clone(bad))
+        }
+        let mut whole = true
+        let mut missing = false
+        for i in 0 .. list.len(rows) {
+            let row = view rows[i]
+            let done = landed(row, revision.roots[i].job)
+            whole = whole && done
+            if map.contains(found, row.name) {
+                continue
+            }
+            if !revision.roots[i].job {
+                let ran = match map.get(replaced, row.name) {
+                    Some(selection) => clone(selection),
+                    None if option.is_some(saved) => clone(row.candidate),
+                    None => clone(row.selected),
+                }
+                if !opened(ran) {
+                    map.insert(mut found, clone(row.name), ())
+                    continue
+                }
+                if !done || !same_release(ran, row.candidate) {
+                    missing = true
+                    continue
+                }
+            } else if !done {
+                missing = true
+                continue
+            }
+            map.insert(mut found, clone(row.name), ())
+            let mut into = match replace(mut base, None) {
+                Some(take held) => take held,
+                None => {
+                    let mut held = clone(revision)
+                    held.roots = []
+                    if let Some(install) = view revision.installation {
+                        let mut empty = clone(install)
+                        empty.members = []
+                        empty.permissions = []
+                        empty.publications = []
+                        held.installation = Some(take empty)
+                    }
+                    take held
+                },
+            }
+            list.push(mut into.roots, clone(revision.roots[i]))
+            if let Some(from) = view revision.installation {
+                let mut held = replace(mut into.installation, None) ?=> |_| clone(bad)
+                let key = view from.members[i]
+                if held.root != from.root {
+                    list.push(mut behind, (clone(key), release_label(from)))
+                }
+                for offer in from.permissions {
+                    if offer.member == key {
+                        list.push(mut held.permissions, clone(offer))
+                    }
+                }
+                list.push(mut held.members, clone(key))
+                into.installation = Some(take held)
+            }
+            base = Some(take into)
+        }
+        if option.is_none(base) && !missing {
+            break
+        }
+        if let Some(install) = view revision.installation {
+            if option.is_none(sites) && whole && children_landed(digest, install, ask)? {
+                sites = Some(clone(install.publications))
+            }
+        } else {
+            sites = Some([])
+        }
+        if !missing && option.is_some(sites) {
+            break
+        }
+        next = clone(revision.previous)
+    }
+    let Some(take held) = take base else {
+        return Ok((None, []))
+    }
+    let mut whole = take held
+    if let Some(take install) = replace(mut whole.installation, None) {
+        let mut shown = take install
+        for row in option.unwrap_or(take sites, []) {
+            if list.contains(shown.members, row.hub) {
+                list.push(mut shown.publications, clone(row))
+            }
+        }
+        whole.installation = Some(take shown)
+    }
+    Ok((Some(take whole), take behind))
+}
+
+/// Whether every Place that revision `digest` moved to its published release arrived there.
+fn children_landed(
+    digest: Bytes,
+    install: platform.operator.InstallPlan,
+    ask: scoped fn(platform.operator.Ask) -> Result[platform.operator.Answer, PublishRefusal] waits,
+) -> Result[bool, PublishRefusal] waits {
+    if list.is_empty(install.publications) {
+        return Ok(true)
+    }
+    let mut after: Option[Bytes] = None
+    loop {
+        let DeploymentChildAnswer(
+            child,
+            phase,
+            _,
+        ) = ask(DeploymentChildAsk(clone(digest), clone(after)))? else {
+            return Error((65, "the host did not report an installation"))
+        }
+        let Some(moved) = view child else {
+            return Ok(true)
+        }
+        if let Some(state) = view phase {
+            if let InstalledPhase(..) = state {} else {
+                return Ok(false)
+            }
+        }
+        after = Some(clone(moved.request))
+    }
+}
+
 fn install_review(
     revision: String,
     base: Option[platform.operator.DeploymentPlan],
+    behind: List[(String, String)],
     plan: platform.operator.DeploymentPlan,
     desired: platform.operator.DeploymentPlan,
 ) -> Result[String, PublishRefusal] {
@@ -1041,6 +1247,11 @@ fn install_review(
         installed_release(mut before, old.release)
         string.push(mut before, "}")
         string.push(mut summary, "from \(std.json.quote(release_label(old)))\n")
+        for (key, label) in behind {
+            string.push(
+                mut summary, "  member \(std.json.quote(key)) still runs \(std.json.quote(label))\n",
+            )
+        }
         previous = clone(old.permissions)
         previous_publications = clone(old.publications)
         previous_reach = site_reach(prior) ?=> |_| invalid
@@ -1388,10 +1599,23 @@ fn planned_installation(
             if wanted != "-" && (revision != wanted || plan.previous != previous) {
                 return Error(clone(stale))
             }
-            let Some(head) = view plan.previous else {
-                return Error(clone(bad))
+            let saved = if current {
+                Some(platform.operator.revision_digest(catalog, plan))
+            } else {
+                None
             }
-            let header = rollback_review(revision, digest, operation, intent(head)?, plan)?
+            let (base, _) = installed_base(plan, saved, ask)?
+            let running = option.unwrap_or(
+                take base,
+                platform.operator.DeploymentPlan(
+                    name: clone(plan.name),
+                    previous: None,
+                    parallel: 0,
+                    roots: [],
+                    installation: None,
+                ),
+            )
+            let header = rollback_review(revision, digest, operation, running, plan)?
             return Ok((take header, take plan, current))
         }
     }
@@ -1477,13 +1701,15 @@ fn planned_installation(
     if wanted != "-" && revision != wanted {
         return Error(clone(stale))
     }
-    let base = match view plan.previous {
-        None => None,
-        Some(digest) => Some(intent(digest)?),
+    let saved = if rejoin {
+        clone(head)
+    } else {
+        None
     }
+    let (base, behind) = installed_base(plan, saved, ask)?
     let header = match view retained {
-        Some(original) => install_review(revision, base, plan, original)?,
-        None => install_review(revision, base, plan, plan)?,
+        Some(original) => install_review(revision, base, behind, plan, original)?,
+        None => install_review(revision, base, behind, plan, plan)?,
     }
     Ok((take header, take plan, rejoin))
 }

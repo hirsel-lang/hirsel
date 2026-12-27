@@ -617,6 +617,37 @@ fn model_workload(name: String, failure: Option[String]) -> platform.operator.An
     ))
 }
 
+fn model_selection(
+    group: platform.operator.Precondition,
+) -> Option[platform.operator.DeploymentSelection] {
+    let activation = group.predecessor?
+    if activation == 0 {
+        return None
+    }
+    Some(platform.operator.DeploymentSelection(
+        incarnation: group.generation,
+        activation,
+        assembly: clone(group.assembly),
+        generation: None,
+    ))
+}
+
+/// Receipts as the host reports them: `selected` is what each group runs now.
+fn model_rows(
+    h: ModelHost,
+    rows: List[platform.operator.DeploymentReceipt],
+) -> List[platform.operator.DeploymentReceipt] {
+    let mut out: List[platform.operator.DeploymentReceipt] = []
+    for row in rows {
+        let mut now = clone(row)
+        if let Some(group) = map.get(h.groups, row.name) {
+            now.selected = model_selection(group)
+        }
+        list.push(mut out, take now)
+    }
+    take out
+}
+
 fn model_answer(h: ModelHost, ask: platform.operator.Ask) -> Option[platform.operator.Answer] {
     match ask {
         ObserveGroupAsk(name) => Some(PreconditionAnswer(clone(map.get(h.groups, name)?))),
@@ -626,7 +657,7 @@ fn model_answer(h: ModelHost, ask: platform.operator.Ask) -> Option[platform.ope
             ) => Some(DeploymentStatusAnswer(
                 clone(digest),
                 h.head == Some(clone(digest)),
-                clone(rows),
+                model_rows(h, rows),
             )),
             None => Some(ErrorAnswer(UnknownRequestClass, "unknown deployment revision")),
         },
@@ -916,11 +947,13 @@ fn model_save(
                         | platform.operator.AppGuestUnsubscribeAsk(..),
                 ) => fail("a root creates or updates a member"),
         }
-        list.push(mut rows, model_receipt(name, stages[i]))
+        let mut row = model_receipt(name, stages[i])
+        let mut group = clone(option.unwrap(map.get(h.groups, name)))
+        row.predecessor = model_selection(group)
         if stages[i] == Unsent || stages[i] == Proposed {
+            list.push(mut rows, take row)
             continue
         }
-        let mut group = clone(option.unwrap(map.get(h.groups, name)))
         if creates {
             group.generation += 1
             group.predecessor = Some(0)
@@ -929,7 +962,9 @@ fn model_save(
         if stages[i] == InstalledStage {
             group.predecessor = Some(option.unwrap(group.predecessor) + 1)
             group.assembly = clone(bytebuf.view_inline(std.sha256.hash(digest), 0, 32))
+            row.candidate = model_selection(group)
         }
+        list.push(mut rows, take row)
         map.insert(mut h.groups, take name, take group)
     }
     map.insert(mut h.plans, clone(digest), clone(plan))
@@ -1496,6 +1531,21 @@ fn a_source_app_plans_its_rollback_and_names_a_member_it_leaves_running() waits 
     }
 }
 
+fn reviewed_changes(review: String) -> (MemberChanges, OfferChanges) {
+    region r {
+        let doc = result.unwrap(std.json.parse(r, clone(review)))
+        let facts = option.unwrap(std.json.field(doc, "installation"))
+        let changes = option.unwrap(std.json.field(facts, "changes"))
+        let mut members = ""
+        std.json.push_json(mut members, option.unwrap(std.json.field(changes, "members")))
+        let mut permissions = ""
+        std.json.push_json(mut permissions, option.unwrap(std.json.field(changes, "permissions")))
+        (option.unwrap(execution_input(members)), option.unwrap(execution_input(permissions)))
+    }
+}
+
+/// A refused or failed revision leaves its members where they were, so a plan is compared with what
+/// each member runs and not with the revision saved last.
 @test
 fn an_update_shows_every_widened_or_replaced_permission() waits {
     let release = installing_release(
@@ -1540,7 +1590,27 @@ fn an_update_shows_every_widened_or_replaced_permission() waits {
         }
         model_answer(host, body)
     }
-    let (_, first, _) = result.unwrap(planned_installation(catalog, release, None, None, "-", ask))
+    let (
+        _,
+        refused,
+        _,
+    ) = result.unwrap(planned_installation(catalog, release, None, None, "-", ask))
+    let nothing = Some(result
+        .unwrap(model_save(mut host, catalog, refused, [FailedStage, FailedStage])))
+    let mut retry = clone(release)
+    let mut renamed = clone(install)
+    renamed.plan.operation = [9u8; 16]
+    retry.installation = Some(take renamed)
+    settled = false
+    let (
+        review,
+        first,
+        _,
+    ) = result.unwrap(planned_installation(catalog, retry, None, nothing, "-", ask))
+    let (members, permissions) = reviewed_changes(review)
+    assert(members.added == ["web", "api"] && list.is_empty(members.changed))
+    assert(permissions.added == prior && list.is_empty(permissions.changed))
+    settled = true
     let base = Some(result
         .unwrap(model_save(mut host, catalog, first, [InstalledStage, InstalledStage])))
     let mut again = installing_release(
@@ -1645,6 +1715,22 @@ fn an_update_shows_every_widened_or_replaced_permission() waits {
     let Error((75, _)) = stale else {
         fail("a stale review could submit against another head")
     }
+    let mut rows = clone(option.unwrap(map.get(host.members, digest)))
+    rows[1].phase = Some(FailedPhase(InvalidClass, "no", platform.operator.no_report()))
+    map.insert(mut host.members, clone(digest), take rows)
+    settled = false
+    let mut rest = clone(next)
+    let mut later = option.unwrap(clone(next.installation))
+    later.plan.operation = [8u8; 16]
+    rest.installation = Some(take later)
+    let (
+        review,
+        _,
+        _,
+    ) = result.unwrap(planned_installation(catalog, rest, None, Some(digest), "-", ask))
+    let (members, permissions) = reviewed_changes(review)
+    assert(list.is_empty(members.added) && members.changed == ["api"])
+    assert(permissions.added == [clone(extra)] && list.is_empty(permissions.changed))
 }
 
 @test
