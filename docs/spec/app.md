@@ -432,7 +432,7 @@ hirsel deploy notes.hpkg --as personal --set deploy.origin.web=new.example --pla
 hirsel op decide @move.json --wait
 ```
 
-This is an update like any other: it has its own revision, its own approval and a rollback, which restores the old settings. Each plan states all the settings. One that you leave out goes back to its default, and the plan lists it as removed. A setting that is fixed for an installed member, such as `deploy.trusted` or `deploy.listen`, still refuses the plan. A member whose own configuration stays the same keeps running. Release jobs run again.
+This is an update like any other: it has its own revision, its own approval and a rollback, which restores the old settings. Each plan states all the settings. One that you leave out goes back to its default, and the plan lists it as removed. A setting that is fixed for an installed member, such as `deploy.trusted` or `deploy.listen`, still refuses the plan. A member whose own configuration stays the same keeps running. A release job runs again with each update, but not with a rollback. The host accepts an update or a rollback only after the job's result is recorded with `DeploymentJobResult`, and no `hirsel` command records one yet, so an App with a release job cannot be updated with the CLI.
 
 The same release with the same settings is refused as already installed. After a failed update it is a new attempt. Settings are kept in the plan and shown in it, so do not put a secret in one.
 
