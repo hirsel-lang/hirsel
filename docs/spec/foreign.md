@@ -563,7 +563,8 @@ in leaves. An archive's bytes are an object of the code store, named
 by that SHA-256, and they are transferred, reserved, collected and reassembled as the
 recipe's other objects are. [Launch](launch.md#release-recipe-and-host-assembly) defines the
 recipe root. A leaf has no form for a bundle library, because a recipe has no application bundle to ship one
-in: a release recipe refuses a module any of whose rows lists one. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
+in: a release recipe refuses a module any of whose rows lists one. It also refuses a reached
+contained module that imports host functions or has `Owned` instances. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
 no foreign function has an empty foreign modules part.
 Its foreign archives part holds the pins its entry grants select, if any. Recipe admission walks the leaves as launch's admission steps 6 and 7 say. So
 `hirsel build --recipe R` links exactly the pinned bytes the addresses select, and two
