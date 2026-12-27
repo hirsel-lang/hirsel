@@ -1,0 +1,329 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn perf_fifo_ready(d: Dir, fifo: Option[(String, String)]) -> Option[(String, String)] waits {
+    let Some((ctl, ack)) = fifo else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, clone(ctl))) && result.is_ok(std.dir.stat(d, clone(ack))) {
+        Some((clone(ctl), clone(ack)))
+    } else {
+        None
+    }
+}
+
+fn digest(seed: u64, octets: Bytes) -> u64 {
+    let mut h = seed
+    for b in octets {
+        h = int.wrapping_mul(h ^ int.widen(b), 1099511628211)
+    }
+    h
+}
+
+fn toggle(d: Dir, fifo: Option[(String, String)], command: String) -> Result[(), String] waits {
+    if let Some((ctl, ack)) = fifo {
+        perf_toggle(d, clone(ctl), clone(ack), command)?
+    }
+    Ok(())
+}
+
+type Op = Clear | Draw(u64, math3d.Mat4) | Query(u64, u64)
+
+type Mesh {
+    vertices: List[math3d.Vec3],
+    indices: List[u32]
+}
+
+type Rect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    w: f32
+}
+
+type Corpus {
+    width: u32,
+    height: u32,
+    near_w: f32,
+    meshes: List[Mesh],
+    ops: List[Op],
+    rects: List[Rect],
+    triangles: u64
+}
+
+type Mode = Whole | Queries
+
+fn word(raw: Bytes, mut at: u64) -> u32 {
+    at += 4
+    list.word_le(raw, at - 4)
+}
+
+fn count(raw: Bytes, mut at: u64) -> u64 {
+    int.widen(word(raw, mut at))
+}
+
+fn real(raw: Bytes, mut at: u64) -> f32 {
+    float.from_bits32(word(raw, mut at))
+}
+
+fn column(raw: Bytes, mut at: u64) -> math3d.Vec4 {
+    let x = real(raw, mut at)
+    let y = real(raw, mut at)
+    let z = real(raw, mut at)
+    math3d.vec4.new(x, y, z, real(raw, mut at))
+}
+
+fn load(raw: Bytes) -> Result[Corpus, String] {
+    let mut at: u64 = 0
+    if list.len(raw) < 28 || word(raw, mut at) != 0x31434f4du32 {
+        return Error("not a corpus")
+    }
+    let width = word(raw, mut at)
+    let height = word(raw, mut at)
+    let near_w = real(raw, mut at)
+    let meshes = count(raw, mut at)
+    let ops = count(raw, mut at)
+    let rects = count(raw, mut at)
+    let mut c = Corpus(
+        width: width,
+        height: height,
+        near_w: near_w,
+        meshes: list.new(),
+        ops: list.new(),
+        rects: list.new(),
+        triangles: 0,
+    )
+    for _ in 0u64 .. meshes {
+        let vertices = count(raw, mut at)
+        let triangles = count(raw, mut at)
+        let mut mesh = Mesh(vertices: list.new(), indices: list.new())
+        for _ in 0u64 .. vertices {
+            let x = real(raw, mut at)
+            let y = real(raw, mut at)
+            list.push(mut mesh.vertices, math3d.vec3.new(x, y, real(raw, mut at)))
+        }
+        for _ in 0u64 .. 3 * triangles {
+            list.push(mut mesh.indices, word(raw, mut at))
+        }
+        list.push(mut c.meshes, take mesh)
+    }
+    for _ in 0u64 .. ops {
+        let kind = word(raw, mut at)
+        let first = count(raw, mut at)
+        let n = count(raw, mut at)
+        let x = column(raw, mut at)
+        let y = column(raw, mut at)
+        let z = column(raw, mut at)
+        let m = math3d.mat4.from_cols(x, y, z, column(raw, mut at))
+        list.push(
+            mut c.ops,
+            match kind {
+                0u32 => Clear,
+                1u32 => {
+                    if 3 * n != list.len(c.meshes[first].indices) {
+                        return Error("a draw must use its whole mesh")
+                    }
+                    c.triangles += n
+                    Draw(first, m)
+                },
+                2u32 => Query(first, n),
+                _ => return Error("unknown operation"),
+            },
+        )
+    }
+    for _ in 0u64 .. rects {
+        let x0 = real(raw, mut at)
+        let y0 = real(raw, mut at)
+        let x1 = real(raw, mut at)
+        let y1 = real(raw, mut at)
+        list.push(mut c.rects, Rect(x0: x0, y0: y0, x1: x1, y1: y1, w: real(raw, mut at)))
+    }
+    if at != list.len(raw) {
+        return Error("trailing corpus bytes")
+    }
+    Ok(take c)
+}
+
+fn buffer(c: Corpus) -> Result[math3d.occlusion.OcclusionBuffer, String] {
+    Ok(math3d.occlusion.new(c.width, c.height, c.near_w) ?=> |_| string.from("buffer refused"))
+}
+
+fn ask(b: math3d.occlusion.OcclusionBuffer, c: Corpus, first: u64, n: u64, mut answers: Bytes) {
+    for i in first .. first + n {
+        let r = c.rects[i]
+        answers[i] = match math3d.occlusion.test_rect(b, r.x0, r.y0, r.x1, r.y1, r.w) {
+            math3d.occlusion.Visible => 0u8,
+            math3d.occlusion.Occluded => 1u8,
+        }
+    }
+}
+
+fn draw(mut b: math3d.occlusion.OcclusionBuffer, c: Corpus, mesh: u64, m: math3d.Mat4) {
+    math3d.occlusion.render_triangles(mut b, m, c.meshes[mesh].vertices, c.meshes[mesh].indices)
+}
+
+fn play(mut b: math3d.occlusion.OcclusionBuffer, c: Corpus, mut answers: Bytes) {
+    for op in c.ops {
+        match op {
+            Clear => math3d.occlusion.clear(mut b),
+            Draw(mesh, m) => draw(mut b, c, mesh, m),
+            Query(first, n) => ask(b, c, first, n, mut answers),
+        }
+    }
+}
+
+type Drawn {
+    b: math3d.occlusion.OcclusionBuffer,
+    first: u64,
+    count: u64
+}
+
+fn drawn_frames(c: Corpus) -> Result[List[Drawn], String] {
+    let mut all: List[Drawn] = list.new()
+    for op in c.ops {
+        if let Clear = op {
+            list.push(mut all, Drawn(b: buffer(c)?, first: 0, count: 0))
+        }
+        let last = list.len(all) - 1
+        match op {
+            Clear => (),
+            Draw(mesh, m) => draw(mut all[last].b, c, mesh, m),
+            Query(first, n) => {
+                if all[last].count == 0 {
+                    all[last].first = first
+                }
+                all[last].count += n
+            },
+        }
+    }
+    Ok(take all)
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(name) = args.get(argv, 0) else {
+        return Error("missing mode")
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error("missing corpus")
+    }
+    let Some(times) = args.get(argv, 2) else {
+        return Error("missing count")
+    }
+    let Some(oracle) = args.get(argv, 3) else {
+        return Error("missing oracle")
+    }
+    let mode = match name {
+        "frame" => Whole,
+        "query" => Queries,
+        _ => return Error("unknown mode"),
+    }
+    let reps: u64 = int.parse(times) ?=> |_| string.from("invalid count")
+    if reps == 0 {
+        return Error("zero repetitions")
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, clone(path), 16777216) ?=> |_| string.from("corpus read")
+    let c = load(raw)?
+    let queries = list.len(c.rects)
+    let mut answers: Bytes = list.filled(queries, 255u8)
+    let mut fifo: Option[(String, String)] = None
+    if let Some(flag) = args.get(argv, 4) {
+        let Some(ctl) = args.get(argv, 5) else {
+            return Error("missing ctl")
+        }
+        let Some(ack) = args.get(argv, 6) else {
+            return Error("missing ack")
+        }
+        if flag != "--perf-fifo" {
+            return Error("invalid option")
+        }
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let mut b = buffer(c)?
+    let frames = match mode {
+        Whole => list.new(),
+        Queries => drawn_frames(c)?,
+    }
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. reps {
+        match mode {
+            Whole => play(mut b, c, mut answers),
+            Queries => for f in frames {
+                ask(f.b, c, f.first, f.count, mut answers)
+            },
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    let mut gold: Bytes = list.new()
+    std.file.read_bounded(d, mut gold, clone(oracle), 1048576) ?=> |_| string.from("oracle read")
+    if list.len(gold) != queries {
+        return Error("wrong answer count")
+    }
+    let mut wrong: u64 = 0
+    for i in 0u64 .. queries {
+        if answers[i] != gold[i] {
+            wrong += 1
+            if wrong == 1 {
+                stdout.write(out, "first: query \(i) got \(answers[i]), expected \(gold[i])\n")
+                    ?=> |_| string.from("stdout")
+            }
+        }
+    }
+    if wrong != 0 {
+        return Error("\(wrong) of \(queries) answers differ")
+    }
+    let units = reps
+        * (
+            match mode {
+                Whole => c.triangles,
+                Queries => queries,
+            }
+        )
+    let input = digest(14695981039346656037, raw)
+    let answered = digest(14695981039346656037, answers)
+    stdout.write(
+        out, "{\"units\":\(units),\"queries\":\(queries),\"input\":\"\(input:016x)\",\"oracle\":\"\(answered:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
