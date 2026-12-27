@@ -39,6 +39,8 @@ type MoveCluster {
     w2: live.Worker,
     host2: Option[platform.Host],
     child2: Option[platform.launcher.Child],
+    lose_refusals: bool,
+    deaf1: bool,
     tasks: Tasks,
     network: Net,
     clock: Clock,
@@ -272,6 +274,8 @@ fn move_cluster_under(
         w2: take w2,
         host2: None,
         child2: None,
+        lose_refusals: false,
+        deaf1: false,
         tasks,
         network,
         clock,
@@ -342,6 +346,17 @@ fn seed_group(
     place: u64,
     group: String,
 ) -> fleet_kernel.move_kernel.HeadPair waits {
+    seed_group_on(mut cl, clock, random, place, group, 1)
+}
+
+fn seed_group_on(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    place: u64,
+    group: String,
+    node: u64,
+) -> fleet_kernel.move_kernel.HeadPair waits {
     let cfg = lease_directory.DirectoryConfig(
         partition_id: place,
         drift_ppm: 200,
@@ -350,22 +365,33 @@ fn seed_group(
         first_renew_ns: 50000000,
         wait_unit: Nanoseconds,
     )
-    let pair = result
-        .unwrap(live.worker_genesis(mut cl.w1, clock, random, place, cfg, 0u64, 999u64))
+    let pair = if node == 1 {
+        result.unwrap(live.worker_genesis(mut cl.w1, clock, random, place, cfg, 0u64, 999u64))
+    } else {
+        result.unwrap(live.worker_genesis(mut cl.w2, clock, random, place, cfg, 0u64, 999u64))
+    }
     cl.answer1 = Some(Taken)
     if live.place_command(
         mut cl.control,
         mut cl.deliveries,
         mut cl.db,
         cl.root.hub,
-        placement(int.narrow(place), place, Some(1), group, false),
+        placement(int.narrow(place), place, Some(node), group, false),
     )
-        != Ok((1, 6))
+        != Ok((node, 5 + node))
         || pair.epoch != 1
-        || routed(cl, place) != (1, 1) {
+        || routed(cl, place) != (node, 1) {
         fail("fixture: the controller did not deploy the Place onto its genesis head")
     }
     pair
+}
+
+/// A holder's order names its own head, and its host's start continues it.
+fn asks_continue(claim: Bytes) -> bool {
+    match live.envelope_claim(claim) {
+        Some(auth) => auth.class == Continue,
+        None => false,
+    }
 }
 
 fn move_step(mut cl: MoveCluster, clock: Clock, random: Random) waits {
@@ -447,6 +473,9 @@ fn move_step(mut cl: MoveCluster, clock: Clock, random: Random) waits {
     if !cl.offline1 {
         tick(mut cl.b, clock)
         for e in cl.b.incoming {
+            if cl.deaf1 {
+                continue
+            }
             if let PlaceMessage(node: from, incarnation: inc, nonce: id, msg: msg) = e {
                 result.unwrap(live.worker_place(mut cl.w1, mut cl.b.hub, clock, from, inc, id, msg))
             }
@@ -474,6 +503,17 @@ fn move_step(mut cl: MoveCluster, clock: Clock, random: Random) waits {
                 if let Some(
                     (_, take order, take claim, take signature),
                 ) = live.move_order(from, cl.controller, data) {
+                    if asks_continue(claim) {
+                        let _ = result
+                            .unwrap(live.worker_launch(
+                            mut cl.w1,
+                            mut cl.b.hub,
+                            clock,
+                            random,
+                            order.place,
+                            claim,
+                        ))
+                    }
                     list.push(
                         mut cl.moves1,
                         MovedOrder(order: take order, claim: take claim, signature: take signature),
@@ -503,10 +543,23 @@ fn move_step(mut cl: MoveCluster, clock: Clock, random: Random) waits {
                         generation: order.generation,
                         scope: clone(order.scope),
                     )
-                    let Ok(
-                        take launches,
-                    ) = platform.assign_move(mut h, moved, claim, signature) else {
-                        fail("node 2's host refused the controller's signed move")
+                    let launches = match platform.assign_move(mut h, moved, claim, signature) {
+                        Ok(take started) => take started,
+                        Error(why) => {
+                            let platform.Unknown = why else {
+                                fail("node 2's host refused the controller's signed move")
+                            }
+                            if !cl.lose_refusals {
+                                live.move_answer(
+                                    mut cl.c.hub,
+                                    cl.controller,
+                                    order.place,
+                                    order.generation,
+                                    live.move_refusal_words(order.node, UnknownGroupClass, ""),
+                                )
+                            }
+                            continue
+                        },
                     }
                     let Ok(Some(place)) = platform.group_place(h, order.group) else {
                         fail("node 2's host recorded no Place for the moved group")
@@ -534,6 +587,21 @@ fn move_step(mut cl: MoveCluster, clock: Clock, random: Random) waits {
                 }
             }
             if !hosted {
+                if let Some(
+                    (place, _, take claim, _),
+                ) = live.move_order(from, cl.controller, data) {
+                    if asks_continue(claim) {
+                        let _ = result
+                            .unwrap(live.worker_launch(
+                            mut cl.w2,
+                            mut cl.c.hub,
+                            clock,
+                            random,
+                            place,
+                            claim,
+                        ))
+                    }
+                }
                 result
                     .unwrap(live.worker_message(mut cl.w2, mut cl.c.hub, clock, random, from, data))
             }
@@ -2194,6 +2262,173 @@ fn fleet_operator_drain_receipt(
     if node != 0 || incarnation != 5 {
         fail("the refusal names another controller")
     }
+    move_done(take cl)
+}
+
+/// A new controller process has only what the Store kept.
+fn restart_control(mut cl: MoveCluster) waits {
+    cl.control.draining = map.new()
+    result.unwrap(live.places_open(mut cl.control, cl.deliveries, cl.db))
+}
+
+fn refused_drain(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    restart_before_answer: bool,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    cl.host2 = Some(fleet_host(clock, random, 2, 7, "other"))
+    cl.lose_refusals = restart_before_answer
+    let _ = seed_group(mut cl, clock, random, 1, "a")
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    let DrainAccepted(receipt, _) = operator_ask(mut cl, DrainNode(1)) else {
+        fail("drain was not accepted")
+    }
+    let start = host.mono_ns(clock)
+    if restart_before_answer {
+        while drain_of(cl, 2).incoming_permits != 1 {
+            move_step(mut cl, clock, random)
+            check_time(clock, start, "the drain asked no host")
+        }
+        let asked = host.mono_ns(clock)
+        while host.mono_ns(clock) - asked < 200000000u64 {
+            move_step(mut cl, clock, random)
+        }
+        restart_control(mut cl)
+        cl.lose_refusals = false
+    }
+    let mut blocked = drain_of(cl, 1)
+    while !blocked.blocked {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "a drain to a host without the App did not end")
+        let DrainRecorded(read) = operator_ask(mut cl, DrainRecord(receipt)) else {
+            fail("the issuing controller refused its receipt")
+        }
+        blocked = take read
+    }
+    restart_control(mut cl)
+    let ended = host.mono_ns(clock)
+    while host.mono_ns(clock) - ended < 300000000u64 {
+        move_step(mut cl, clock, random)
+    }
+    let status = drain_of(cl, 1)
+    if !status.blocked
+        || status.completed
+        || status.held != 1
+        || drain_of(cl, 2).incoming_permits != 0
+        || list.len(status.places) != 1
+        || status.places[0].disposition != OnNode
+        || status.places[0].refusals
+            != [
+                live.MoveRefusal(node: 2, incarnation: 7, why: "host 2 has no release of this App"),
+            ] {
+        fail("the ended drain does not name the refusing host and its reason")
+    }
+    if routed(cl, 1) != (1, 2) || !live.settled(cl.control, cl.db, 1) {
+        fail("the holder did not take its own head once after the refusal")
+    }
+    let mut logged = 0u64
+    for line in live.drain_move_log(mut cl.control) {
+        if string.contains(line, "place 1 stays with node 1: host 2 has no release of this App") {
+            logged += 1
+        }
+    }
+    if logged != 1 {
+        fail("the controller did not log the refusal once")
+    }
+    check_acked(mut cl, clock, random, 1, acked)
+    cl.host2 = Some(fleet_host(clock, random, 2, 7, "a"))
+    let DrainAccepted(_, again) = operator_ask(mut cl, DrainNode(1)) else {
+        fail("a repeated drain was refused")
+    }
+    if again.blocked {
+        fail("a repeated drain reads the earlier refusal as its own")
+    }
+    let retried = host.mono_ns(clock)
+    while !drain_of(cl, 1).completed || !live.settled(cl.control, cl.db, 1) {
+        move_step(mut cl, clock, random)
+        check_time(clock, retried, "a repeated drain did not move the App to the ready host")
+    }
+    if routed(cl, 1) != (2, 3) {
+        fail("the repeated drain did not move the Place once")
+    }
+    check_acked(mut cl, clock, random, 1, acked)
+    move_done(take cl)
+}
+
+@test
+fn fleet_drain_to_a_host_without_the_app_ends(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    refused_drain(network, clock, random, tasks, false)
+}
+
+@test
+fn fleet_refused_move_ends_after_controller_restart(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    refused_drain(network, clock, random, tasks, true)
+}
+
+fn restart_node1(mut cl: MoveCluster, clock: Clock, random: Random, incarnation: u64) waits {
+    result.unwrap(host_links.shutdown(mut cl.b.hub, mut cl.b.socket, clock))
+    cl
+        .b
+        .hub = result
+        .unwrap(host_links.open_links(
+        clock,
+        random,
+        1,
+        incarnation,
+        0,
+        copy_key(cl.spare_key),
+        clone(cl.initial),
+        host_links.transport_defaults(),
+        host_links.compute_transport_defaults(),
+    ))
+    let start = host.mono_ns(clock)
+    while option.unwrap(host_links.member(cl.root.hub, 1)).incarnation != incarnation
+        || !host_links.connected(cl.root.hub, 1)
+        || !host_links.connected(cl.b.hub, 2) {
+        admit_round(mut cl.root, clock, mut cl.db, cl.cell)
+        tick(mut cl.b, clock)
+        tick(mut cl.c, clock)
+        check_time(clock, start, "new target incarnation did not join")
+    }
+}
+
+@test
+fn fleet_target_restarted_twice_does_not_strand_the_move(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let _ = claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    cl.deaf1 = true
+    restart_node1(mut cl, clock, random, 9)
+    let start = host.mono_ns(clock)
+    while drain_of(cl, 1).incoming_permits != 2 {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the restarted target got no recovery permit")
+    }
+    restart_node1(mut cl, clock, random, 11)
+    cl.deaf1 = false
+    expect_recovery(mut cl, clock, random, 2)
     move_done(take cl)
 }
 

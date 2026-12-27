@@ -128,6 +128,25 @@ pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, 
   it before sending the claim. An eligible new incarnation of the target can contend,
   as can another eligible worker or the previous holder itself. Every contender opens
   the Place's Store under its permit, and the head CAS admits one.
+- **A refused permit.** A destination that will never start the Place answers its `MoveAsk`
+  with a refusal class that `operator.order_refusal_final` calls final (every class but
+  `BusyClass` and `StoreClass`). Its link sends the controller
+  `MoveRefused(place, generation, reason)`. The controller hears it only from the target of
+  an open permit, at its pinned incarnation and the permit's generation, and commits
+  `(node, incarnation, reason)` in the Place row. A refusal settles nothing: the permit
+  stays open until the head passes its `expect`.
+- **Take-back.** A move is spent when each of its open permits was refused or names an
+  incarnation its target no longer has, and either one was refused or both permit slots are
+  used. While the holder answers, the controller stops sending the spent permits and sends
+  the holder a signed `Move` whose claim is `Continue(expect = the permits' expect)`. The
+  holder's host then starts the group under its own recorded claim, after stopping a running
+  child that holds that pair, and does nothing when its recorded pair is another one. The
+  head passes `expect`, so every open permit settles `HeadDead` and no destination can use
+  it. A holder that does not answer gets no such order; recovery then goes to an eligible
+  host that has not refused. Laws `fleet_drain_to_a_host_without_the_app_ends`,
+  `fleet_refused_move_ends_after_controller_restart`,
+  `fleet_target_restarted_twice_does_not_strand_the_move` and
+  `holder_takes_its_place_back_under_its_own_continue`.
 - A recovery permit takes its primary's generation. Authorizing a permit raises the
   Place's desired generation to the permit's, so every later order of the Place, a
   re-signed one included, takes a generation above every permit's, open or settled.
@@ -655,6 +674,9 @@ can request local founder placement, which also verifies its Catalog attestation
   the effective Room on the Placement or signed want. Fleet persists it on the Place row
   across moves and reconstructs per-node pool membership with the slot counts. A Place
   with no destination stays on the draining node and the drain stays incomplete.
+  A drain does not choose a host whose current incarnation has refused the Place. The refusal
+  counts until the Place changes holder, that host restarts, or the operator drains the node
+  again. A Place keeps its last 8 refusals, each reason cut to 120 bytes.
 - **New durable placement.** Intersect mandatory sites and approved targets with the
   existing admission, hard affinity, slot, dedicated core, network and Store requirements.
   A volatile observation can exclude an option but cannot grant a right. Keep explicit
@@ -821,6 +843,11 @@ can request local founder placement, which also verifies its Catalog attestation
     (with the permit's attempt, target `(node, incarnation)`, generation, and the target
     incarnation's last report with the controller times it was last heard and last
     advanced).
+  - `blocked`: accepted, not completed, no permit is open for a Place of the node, none of
+    the Places it still holds has a host to go to, and at least one of them was refused.
+    `fleet drain --wait` then exits 1 with the reasons.
+  - Per Place, the refusals `(node, incarnation, reason)` and, when no move has started, why
+    the controller could not start one.
   - The controller `(node, incarnation)` that answered.
 - **Operator requests.** The controller answers these requests (`live_control.operator`):
   the record of every roster member; a drain of one node; the record for a drain

@@ -6,8 +6,21 @@ pub type PlaceRow: codec + key + send {
     room: runner.ResolvedRoom,
     affinity: Option[platform.operator.PlaceAffinity] = None,
     net_allowances: Option[platform.operator.NetAllowances] = None,
-    core_allowances: Option[platform.operator.CoreAllowances] = None
+    core_allowances: Option[platform.operator.CoreAllowances] = None,
+    refused: Option[List[MoveRefusal]] = None
 }
+
+/// A host's final refusal of a move, kept until the Place has a new holder or the drain is asked
+/// again.
+pub type MoveRefusal: codec + key + send {
+    node: u64,
+    incarnation: u64,
+    why: String
+}
+
+const MOVE_REFUSALS: u64 = 8
+
+const REFUSAL_BYTES: u64 = 120
 
 const HEAD_NS: u64 = 100000000
 
@@ -41,7 +54,9 @@ pub type Disposition: codec + key + send = OnNode | MovingOut(Transfer) | Moving
 
 pub type PlaceDrain: codec + key + send {
     place: u64,
-    disposition: Disposition
+    disposition: Disposition,
+    refusals: List[MoveRefusal],
+    waiting: Option[String]
 }
 
 pub type DrainStatus: codec + send {
@@ -51,6 +66,7 @@ pub type DrainStatus: codec + send {
     controller_incarnation: u64,
     accepted: bool,
     completed: bool,
+    blocked: bool,
     dns: steering.Status,
     held: u64,
     incoming_permits: u64,
@@ -238,6 +254,9 @@ pub type Control {
     read_from: u64,
     drain_from: u64,
     draining: Map[u64, bool],
+    drain_again: Map[u64, bool],
+    move_log: List[String],
+    drain_waits: Map[u64, String],
     scheduler: Scheduler,
     source: Option[HeadSource],
     witness: Map[u64, Witness],
@@ -632,6 +651,12 @@ fn fixed_control_row_bytes() -> u64 {
     list.fill(mut max_scope, 254u64, 0u8)
     let mut max_pool: Bytes = list.new()
     list.fill(mut max_pool, 16u64, 0u8)
+    let mut longest = ""
+    string.push_repeat(mut longest, "x", REFUSAL_BYTES)
+    let mut refusals: List[MoveRefusal] = list.new()
+    for _ in 0 .. MOVE_REFUSALS {
+        list.push(mut refusals, MoveRefusal(node: 0, incarnation: 0, why: clone(longest)))
+    }
     let row = PlaceRow(
         kernel: take kernel,
         head_store: Some(store.StoreId(hi: 0, lo: 0)),
@@ -641,6 +666,7 @@ fn fixed_control_row_bytes() -> u64 {
         affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 0u64)),
         net_allowances: Some(platform.operator.default_net_allowances()),
         core_allowances: Some(platform.operator.CoreAllowances(dedicated: 0)),
+        refused: Some(take refusals),
     )
     let rooms: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
     let process = result.unwrap(std.codec.encoded_len(rooms, Process))
@@ -761,6 +787,9 @@ pub fn control_open(
         read_from: 0,
         drain_from: 0,
         draining: map.new(),
+        drain_again: map.new(),
+        move_log: list.new(),
+        drain_waits: map.new(),
         scheduler: Scheduler(
             sweep: Sweep(rows: 0, cursor: 0, next_at: 0, out: 0),
             drain: DrainPass(active: false, cursor: 0, again: false),
@@ -1021,6 +1050,11 @@ fn head_seen(
     if row.head_store == None
         || kernel.known_head != row.kernel.known_head
         || list.len(kernel.open_permits) != list.len(row.kernel.open_permits) {
+        let refused = if kernel.incumbent_node == row.kernel.incumbent_node {
+            clone(row.refused)
+        } else {
+            None
+        }
         let mut winner: Option[u64] = None
         for permit in row.kernel.open_permits {
             if let SettledWon(_) = fleet_kernel.move_kernel.settle_permit(permit, head) {
@@ -1040,6 +1074,7 @@ fn head_seen(
                 affinity: clone(row.affinity),
                 net_allowances: clone(row.net_allowances),
                 core_allowances: clone(row.core_allowances),
+                refused: take refused,
             ),
             winner,
         )?
@@ -1137,6 +1172,7 @@ pub fn assign(
             affinity: None,
             net_allowances: None,
             core_allowances: None,
+            refused: None,
         ),
         None,
     )?
@@ -1213,6 +1249,13 @@ fn authorize_move(
     incarnation: u64,
 ) -> Result[fleet_kernel.move_kernel.Id16, MoveError] {
     let generation = row.kernel.desired_generation + 1
+    let mut refusals: List[MoveRefusal] = list.new()
+    for old in refusals_of(row) {
+        if old.node != target {
+            list.push(mut refusals, clone(old))
+        }
+    }
+    row.refused = Some(take refusals)
     match fleet_kernel.move_kernel.request_permit(
         policy,
         mut row.kernel,
@@ -1328,7 +1371,165 @@ fn recovery_target(
     db: store.Db,
     row: PlaceRow,
 ) -> Result[Option[u64], MoveError] waits {
-    affinity_recovery_target(c, hub, db, row)
+    let primary = row.kernel.open_permits[0]
+    if !refused_by(refusals_of(row), primary.target_node, primary.target_incarnation) {
+        return affinity_recovery_target(c, hub, db, row)
+    }
+    let source = row.kernel.incumbent_node
+    if holder_answers(c, hub, source) {
+        return Ok(None)
+    }
+    if list.len(hard_unit_places(c, db, row.kernel.place_id)?) > 1u64 {
+        return Ok(None)
+    }
+    Ok(destination_prefer(
+        c,
+        hub,
+        source,
+        row.room,
+        preferred_anchor_node(c, db, row)?,
+        effective_net_allowances(row.net_allowances),
+        platform.operator.dedicated(row.core_allowances),
+        refusals_of(row),
+    ))
+}
+
+fn refusals_of(row: PlaceRow) -> List[MoveRefusal] {
+    match view row.refused {
+        Some(kept) => clone(kept),
+        None => list.new(),
+    }
+}
+
+fn refused_by(refusals: List[MoveRefusal], node: u64, incarnation: u64) -> bool noalloc {
+    for refusal in refusals {
+        if refusal.node == node && refusal.incarnation == incarnation {
+            return true
+        }
+    }
+    false
+}
+
+fn holder_answers(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
+    let Some(m) = host_links.member(hub, node) else {
+        return false
+    }
+    (m.status == Serving || m.status == Draining)
+        && (
+            node == c.me
+                || (host_links.health(hub, node) == Healthy && host_links.connected(hub, node))
+        )
+}
+
+/// No open permit can win any more: each was refused, or names an incarnation that is gone while
+/// no recovery permit is left. The holder's own Continue settles them.
+fn move_spent(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> bool {
+    let mut refused = false
+    for permit in row.kernel.open_permits {
+        if refused_by(refusals_of(row), permit.target_node, permit.target_incarnation) {
+            refused = true
+            continue
+        }
+        if let Some(m) = host_links.member(hub, permit.target_node) {
+            if m.incarnation == permit.target_incarnation {
+                return false
+            }
+        }
+    }
+    refused || list.len(row.kernel.open_permits) >= fleet_kernel.move_kernel.MAX_OPEN_PERMITS
+}
+
+pub fn move_refused(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    from: u64,
+    incarnation: u64,
+    generation: u64,
+    take why: String,
+) -> Result[(), MoveError] waits {
+    let Some(mut row) = hot_row(c, place) else {
+        return Ok(())
+    }
+    let mut asked = false
+    for permit in row.kernel.open_permits {
+        if permit.target_node == from
+            && permit.target_incarnation == incarnation
+            && permit.generation == generation {
+            asked = true
+        }
+    }
+    if !asked || refused_by(refusals_of(row), from, incarnation) {
+        return Ok(())
+    }
+    string.truncate_fit(mut why, REFUSAL_BYTES)
+    list.push(
+        mut c
+            .move_log, "hirsel fleet control: place \(place) stays with node \(row.kernel.incumbent_node): \(why)\n",
+    )
+    let mut kept: List[MoveRefusal] = list.new()
+    for old in refusals_of(row) {
+        if let Some(m) = host_links.member(hub, old.node) {
+            if placement_incarnation(c, m) == old.incarnation {
+                list.push(mut kept, clone(old))
+            }
+        }
+    }
+    if list.len(kept) == MOVE_REFUSALS {
+        let _ = list.remove(mut kept, 0u64)
+    }
+    list.push(mut kept, MoveRefusal(node: from, incarnation, why: take why))
+    row.refused = Some(take kept)
+    save(mut c, mut db, place, take row, None)?
+    set_sent_at(mut c, place, 0)
+    Ok(())
+}
+
+/// The order that asks an answering holder to continue its own head after a spent move.
+fn holder_order(
+    c: Control,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+) -> Option[(u64, u64, u64, fleet_kernel.move_kernel.ClaimAuth)] {
+    let source = row.kernel.incumbent_node
+    if list.len(row.kernel.open_permits) == 0
+        || !move_spent(c, hub, row)
+        || !holder_answers(c, hub, source) {
+        return None
+    }
+    let m = host_links.member(hub, source)?
+    let primary = row.kernel.open_permits[0]
+    Some((
+        source,
+        placement_incarnation(c, m),
+        primary.generation,
+        fleet_kernel.move_kernel.ClaimAuth(
+            expect: Some(primary.expect),
+            attempt: primary.attempt,
+            class: Continue,
+        ),
+    ))
+}
+
+pub fn drain_move_log(mut c: Control) -> List[String] {
+    replace(mut c.move_log, list.new())
+}
+
+fn forget_refusals(mut c: Control, mut db: store.Db, node: u64) -> Result[(), MoveError] waits {
+    for place in ordered_hot_places(c, 0) {
+        let Some(mut row) = hot_row(c, place) else {
+            continue
+        }
+        if row.kernel.incumbent_node != node
+            || row.refused == None
+            || list.len(row.kernel.open_permits) != 0 {
+            continue
+        }
+        row.refused = None
+        save(mut c, mut db, place, take row, None)?
+    }
+    Ok(())
 }
 
 pub fn settled(c: Control, db: store.Db, place: u64) -> bool waits {
@@ -1369,6 +1570,13 @@ fn transfer(c: Control, permit: fleet_kernel.move_kernel.PermitRow) -> Transfer 
         generation: permit.generation,
         witness,
     )
+}
+
+fn drain_wait(c: Control, place: u64) -> Option[String] {
+    match map.get(c.drain_waits, place) {
+        Some(why) => Some(clone(why)),
+        None => None,
+    }
 }
 
 pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[DrainStatus] {
@@ -1416,6 +1624,8 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
                     PlaceDrain(
                         place,
                         disposition: MovingOut(transfer(c, r.kernel.open_permits[0])),
+                        refusals: refusals_of(r),
+                        waiting: None,
                     ),
                 )
             }
@@ -1428,14 +1638,35 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
             }
         }
         if let Some(t) = arriving {
-            list.push(mut places, PlaceDrain(place, disposition: MovingIn(t)))
+            list.push(
+                mut places,
+                PlaceDrain(
+                    place,
+                    disposition: MovingIn(t),
+                    refusals: refusals_of(r),
+                    waiting: None,
+                ),
+            )
         }
     }
     for place in on_node_places {
         if list.len(places) >= DRAIN_LIST {
             break
         }
-        list.push(mut places, PlaceDrain(place, disposition: OnNode))
+        let refusals: List[MoveRefusal] = if let Some(Hot(entry)) = map.get(c.places, place) {
+            refusals_of(entry.row)
+        } else {
+            list.new()
+        }
+        list.push(
+            mut places,
+            PlaceDrain(
+                place,
+                disposition: OnNode,
+                refusals: take refusals,
+                waiting: drain_wait(c, place),
+            ),
+        )
     }
     let counts = load_of(c, node)
     let held = counts.held
@@ -1456,6 +1687,12 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
         controller_incarnation: host_links.local_incarnation(hub),
         accepted,
         completed: accepted && held == 0 && incoming == 0,
+        blocked: accepted
+            && incoming == 0
+            && !c.scheduler.drain.active
+            && !map.contains(c.drain_again, node)
+            && list.len(transfer_places) == 0
+            && no_place_can_leave(c, hub, node, on_node_places),
         dns: take dns,
         held,
         incoming_permits: incoming,
@@ -1465,6 +1702,35 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
         as_of_ns: host_links.boot_now(hub),
         failure_domain: m.failure_domain,
     ))
+}
+
+/// A refused Place is left and no Place on the node has a host to go to.
+fn no_place_can_leave(c: Control, hub: host_links.HostLinks, node: u64, places: List[u64]) -> bool {
+    let mut refused = false
+    for place in places {
+        let Some(Hot(entry)) = map.get(c.places, place) else {
+            continue
+        }
+        let r = view entry.row
+        if r.head_store == None {
+            return false
+        }
+        refused = refused || list.len(refusals_of(r)) != 0
+        if destination_prefer(
+            c,
+            hub,
+            node,
+            r.room,
+            None,
+            effective_net_allowances(r.net_allowances),
+            platform.operator.dedicated(r.core_allowances),
+            refusals_of(r),
+        )
+            != None {
+            return false
+        }
+    }
+    refused
 }
 
 pub type DrainReceipt: codec + key + send {
@@ -1727,6 +1993,9 @@ pub fn operator(
                     if let Some(mut configured) = c.dns {
                         steering.after_drain(mut configured, mut db, node)
                     }
+                    map.insert(mut c.drain_again, node, true)
+                    c.scheduler.drain.again = true
+                    c.scheduler.drain.active = true
                     match drain_status(c, hub, node) {
                         Some(
                             take status,
@@ -1955,7 +2224,7 @@ pub fn control_pump_at(
     }
     drain_start_step(mut c, mut d, mut db, hub)?
     sweep_step(mut c, db, now)?
-    drain_pass_step(mut c, mut d, db)?
+    drain_pass_step(mut c, mut d, mut db)?
     let _ = retained_due_step(mut c, d, mut db, mut hub, now_ms)?
     route_pump(mut c, d, mut db, mut hub, now)?
     Ok(())
@@ -2047,6 +2316,11 @@ pub fn control_message(
                 send_stream(mut hub, from, ReaderPlanOrder(take plan, take signature))
             }
             route_sync(mut c, d, mut db, hub, from, incarnation)?
+        },
+        MoveRefused(place, generation, take why) => {
+            if load_place(mut c, d, db, place)? {
+                move_refused(mut c, mut db, hub, place, from, incarnation, generation, take why)?
+            }
         },
         RouteSettled(peer, place, route_epoch, revoked) => {
             if route_member(hub, from, incarnation) {

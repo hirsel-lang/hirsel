@@ -598,6 +598,11 @@ platform_main launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
 platform_main dev-launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
 ```
 
+A host joined to a Fleet (`hirsel host run --joined`) starts it as
+`platform_main catalog UID LISTEN SETTINGS` instead, next to a Fleet link process.
+That form has no `workloads` process and sets no operator bounds, so a deploy through its
+own operator socket ends with "operator bounds are unavailable".
+
 The existing platform_main product grants are
 
 ```text
