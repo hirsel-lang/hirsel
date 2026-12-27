@@ -43,7 +43,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -96,6 +96,42 @@ static void make_private(const unsigned char *bytes, size_t size, int raw) {
     memcpy(it->bytes, bytes, it->size = size);
     it->raw = raw;
 }
+// The PQ guest's draws are the bytes 0, 1, 2 and so on. A FIPS 203 and RFC 7748
+// written in Python from their texts makes from them the key material of the
+// hybrid and of ML-KEM-1024, each followed by what a client gets when bit 0 of
+// byte 0 or of byte 1080 of the server's answer is changed.
+static struct { const char *bytes; size_t size; unsigned seen; } material[] = {
+    {"\x42\xf5\x58\xb0\xbc\x5d\x70\x0a\x91\x1b\x0f\xc6\x7f\x62\x37\x6f\x7a\xee\x46\x67\xf1\x96\x9e\x03\xf1\x8b\xdf\xdf\x3c\x59\xfb\xdc"
+     "\x04\xc3\x04\xfb\x1c\xa8\x3c\xee\x75\xe2\x06\x34\x42\x31\xf3\x37\x97\xe0\x7d\x99\x29\xdb\x67\x09\x94\xb7\xc6\xfb\xeb\x1d\xc2\x55", 64},
+    {"\x9e\x51\x56\x2e\x9a\x58\x1c\x5c\x19\x71\x0d\xd3\x15\x7c\x05\x82\xed\xe6\x8f\xfb\xf0\x76\x9e\xc5\x3a\xd7\xe4\x39\xd1\xa9\xbe\xec"
+     "\x04\xc3\x04\xfb\x1c\xa8\x3c\xee\x75\xe2\x06\x34\x42\x31\xf3\x37\x97\xe0\x7d\x99\x29\xdb\x67\x09\x94\xb7\xc6\xfb\xeb\x1d\xc2\x55", 64},
+    {"\x73\x81\x78\x20\xf4\xc6\x21\x0d\xf5\x1c\xb7\x8d\x24\xc7\x55\x4b\x4d\x15\xa4\x08\x3f\x05\xb0\xad\x42\xe8\x08\x20\x95\x68\x67\x2c"
+     "\x04\xc3\x04\xfb\x1c\xa8\x3c\xee\x75\xe2\x06\x34\x42\x31\xf3\x37\x97\xe0\x7d\x99\x29\xdb\x67\x09\x94\xb7\xc6\xfb\xeb\x1d\xc2\x55", 64},
+    {"\x73\x8a\x88\xcd\x9a\x25\x86\x1e\x9a\x37\xc6\x5a\x67\xec\x1b\x39\xf0\x69\xae\xd9\x64\x6e\xde\x89\x41\x0a\xce\x47\xa9\x6a\x9b\x57", 32},
+    {"\x43\x30\x19\x4f\x74\x2a\x4b\xa7\x5a\x49\x6a\x26\xfa\x17\x69\x70\xe7\x99\x07\xa3\x6d\xf3\xf6\x98\x84\xc6\x3a\x16\x64\x03\x62\x99", 32},
+    {"\x86\x07\x40\xb4\xc9\x46\x8e\xe0\xba\xff\xa5\x75\x09\x33\xff\x9e\xb8\xe3\xa4\x13\x90\x58\x23\x09\x00\xb8\xe1\x30\x5a\x18\x8e\x31", 32},
+};
+#define MATERIAL (sizeof material / sizeof *material)
+// What the guest must also clear: the seeds, then for each group the seed of its
+// key's noise, the coins and the start of the encoded secret.
+static const char *const pq_secrets[] = {
+    "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f",
+    "\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f",
+    "\x40\x41\x42\x43\x44\x45\x46\x47\x48\x49\x4a\x4b\x4c\x4d\x4e\x4f\x50\x51\x52\x53\x54\x55\x56\x57\x58\x59\x5a\x5b\x5c\x5d\x5e\x5f",
+    "\x3b\xe6\x52\xe1\xc6\x2c\x09\xcc\xd0\x84\x94\xaa\x24\xd1\x18\xe2\x21\xce\x1d\xcd\xea\xaa\x72\x8c\x10\x13\xd9\xee\x1a\xb3\x7d\x5b",
+    "\x41\x47\xa6\x9a\xed\x98\x1c\x0b\xb9\xf0\x1c\x5f\x4a\xc6\x1b\x24\x2a\x7c\x7e\x07\x10\xc2\xfd\x87\x15\x37\x9b\x92\x25\xdc\x90\x85",
+    "\x27\xd2\xa7\x7f\x33\x75\x6f\x61\x20\x8e\xf1\x13\xab\xe8\x25\x95\x87\x3d\x4a\xbc\x73\x0e\x5b\x5d\x67\x95\x29\xbf\x6a\x4c\xeb\x63",
+    "\xe7\xd3\x7f\x4d\xe0\xd8\x1f\xc6\xf4\x90\x1f\x5d\x8b\x9c\x83\x4c\x58\x1f\x78\x09\x72\x49\x78\x37\x9a\x05\x94\xb7\x0b\x6f\x71\x77",
+    "\xea\x95\x39\x8d\x61\x1b\xa2\x44\x87\x6b\xc1\xaa\x2f\xab\xe4\xa4\xab\x6f\xe4\x1e\x3c\x80\x22\x3d\x00\xf2\x47\xd6\x95\x98\xf9\xce",
+    "\xf7\x7b\x7f\x6b\x15\xc7\x3f\xe2\xcc\x54\x6b\x67\xfb\x77\x4c\xa1\x9b\x42\xcd\x46\x3e\xa9\xfb\xb9\x84\xca\x47\x7a\x77\xb6\xc7\x10",
+};
+static void pq_start(void) {
+    for (size_t n = 0; n < MATERIAL; ++n)
+        for (size_t at = 0; at < material[n].size; at += 32)
+            make_private((const unsigned char *)material[n].bytes + at, 32, 0);
+    for (size_t n = 0; n < sizeof pq_secrets / sizeof *pq_secrets; ++n)
+        make_private((const unsigned char *)pq_secrets[n], 32, 0);
+}
 // The start of the plaintext that AES-GCM wrote before it refused a tag. The
 // guest must clear it before it next asks for a block or a key.
 static struct { const void *at; size_t size; unsigned char bytes[16]; } unproved;
@@ -127,11 +163,18 @@ static int holds(void *p, size_t i) {
     return held[i].size && memmem(p, malloc_usable_size(p), held[i].bytes, held[i].size) != NULL;
 }
 static void track(void *from, void *to) {
-    if (!key_ops_guest) return;
+    if (!key_ops_guest && !pq_guest) return;
     size_t i = 0;
     while (i < sizeof blocks / sizeof *blocks && blocks[i] != from) ++i;
     CHECK(i < sizeof blocks / sizeof *blocks);
     blocks[i] = to;
+    for (size_t n = 0; pq_guest && n < MATERIAL; ++n) {
+        unsigned copies = 0;
+        for (i = 0; i < sizeof blocks / sizeof *blocks; ++i)
+            copies += blocks[i] && memmem(blocks[i], malloc_usable_size(blocks[i]), material[n].bytes, material[n].size);
+        if (copies > material[n].seen) material[n].seen = copies;
+    }
+    if (pq_guest) return;
     for (size_t n = 0; n < HELD; ++n) {
         if (n && held[n].seen > 1) continue;
         unsigned copies = 0;
@@ -148,16 +191,18 @@ static void track(void *from, void *to) {
 // The guest computes with keys on its stack. No word of a key that is not of the
 // first or last 8 bytes, which it may clamp, may be below its frames, in either
 // byte order, when it next hashes, asks for a block or gives one back. This looks
-// for the last keys only.
+// for the last keys only. The PQ guest may leave no word of its secrets.
 static __attribute__((noinline)) void unstacked(void) {
     const uint64_t *top = __builtin_frame_address(0);
     unsigned left = 0;
     for (size_t n = privates > 32 ? privates - 32 : 0; n < privates; ++n) {
         if (private[n].raw) continue;
-        uint64_t word;
-        memcpy(&word, private[n].bytes + (private[n].size == 30 ? 7 : 8), 8);
-        uint64_t turned = __builtin_bswap64(word);
-        for (size_t at = 1; at < 512; ++at) left += top[-(ptrdiff_t)at] == word || top[-(ptrdiff_t)at] == turned;
+        for (size_t part = pq_guest ? 0 : 1; part < (pq_guest ? 4 : 2); ++part) {
+            uint64_t word;
+            memcpy(&word, private[n].bytes + 8 * part - (private[n].size == 30), 8);
+            uint64_t turned = __builtin_bswap64(word);
+            for (size_t at = 1; at < 512; ++at) left += top[-(ptrdiff_t)at] == word || top[-(ptrdiff_t)at] == turned;
+        }
     }
     CHECK(!left);
 }
@@ -188,7 +233,7 @@ static WIN int release(void *h, int flags, void *p) {
     return 1;
 }
 static WIN void *resize(void *h, int flags, void *p, size_t n) {
-    if (!key_ops_guest) return realloc(p, n);
+    if (!key_ops_guest && !pq_guest) return realloc(p, n);
     // The system moves a block without clearing the old one.
     void *moved = allocate(h, flags, n);
     CHECK(moved);
@@ -950,6 +995,11 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     static uint64_t state = 88172645463325252;
     CHECK(!algorithm && flags == 2);
     ++entropy_draws;
+    if (pq_guest) {
+        CHECK(n == 32 || n == 64 || n == 96);
+        for (unsigned i = 0; i < n; ++i) to[i] = i;
+        return 0;
+    }
     for (unsigned i = 0; i < n; ++i) {
         state ^= state << 13;
         state ^= state >> 7;
@@ -1840,6 +1890,16 @@ static WIN int trap_write(uint64_t h, char *src, unsigned len, unsigned *n, void
     *n = len;
     return 1;
 }
+static WIN void pq_finish(unsigned status) {
+    if (status) fprintf(stderr, "PQ guest exit %u\n", status);
+    CHECK(!status && !live_blocks && entropy_draws);
+    // Both sides had the same key material at once, and only the client that of
+    // a changed answer.
+    for (size_t n = 0; n < MATERIAL; ++n) CHECK(material[n].seen == (n % 3 ? 1 : 2));
+    printf("Win64 PQ exchange: %u checks, %u entropy draws, %u kinds of key material, %u secrets cleared, %u live blocks\n",
+           checks, entropy_draws, (unsigned)MATERIAL, (unsigned)privates, live_blocks);
+    exit(0);
+}
 static WIN void trap_finish(unsigned status) {
     CHECK(status == 101 && writes == 1);
     printf("Win64 ML-DSA-65: refused by name, exit 101\n");
@@ -1882,6 +1942,10 @@ static void *thunk(const char *name) {
     if (key_ops_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
         if (!strcmp(name, "ExitProcess")) return key_ops_finish;
+    }
+    if (pq_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "ExitProcess")) return pq_finish;
     }
     if (ml_dsa_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
@@ -1972,6 +2036,10 @@ int main(int argc, char **argv) {
     } else if (argc == 3 && !strcmp(argv[1], "--served-key-ops")) {
         key_ops_guest = 1;
         task_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--pq-exchange")) {
+        task_guest = pq_guest = 1;
+        pq_start();
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--ml-dsa")) {
         task_guest = ml_dsa_guest = 1;
