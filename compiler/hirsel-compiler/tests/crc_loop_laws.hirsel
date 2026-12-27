@@ -314,3 +314,452 @@ fn a_call_beside_an_inner_push_can_grow_the_outer_list_and_its_sibling() {
     assert(rn_load(vm, outer) != data && rn_load(vm, outer + 8) == n + 1)
     assert(rn_load(vm, inner + 8) == n && rn_load(vm, values + 8) == n)
 }
+
+type PickRun: key {
+    result: Option[List[u64]],
+    status: u64,
+    steps: (u64, u64),
+    // Every block still live: where it is, then its words.
+    held: List[List[u64]]
+}
+
+fn pick_run(
+    bodies: List[ir.Body],
+    k: u64,
+    words: List[u64],
+    room: u64,
+    args: List[u64],
+    windows: u64,
+) -> (PickRun, u64) {
+    let mut vm = rn_vm()
+    rn_store(mut vm, RN_WINDOW, 5)
+    rn_store(mut vm, RN_STEPS, 5)
+    rn_store(mut vm, RN_WINDOWS, windows)
+    let data = rn_alloc(mut vm, 8 * (list.len(words) + room))
+    for i in 0u64 .. list.len(words) {
+        rn_store(mut vm, data + 8 * i, words[i])
+    }
+    let header = rn_alloc_words(mut vm, [data, list.len(words), list.len(words) + room])
+    let mut given: List[u64] = [rn_alloc_words(mut vm, [header])]
+    for x in args {
+        list.push(mut given, x)
+    }
+    let result = rn_body(mut vm, bodies, k, given)
+    let mut held: List[List[u64]] = []
+    let mut at = RN_HEAP
+    while at < vm.next {
+        if let Some(size) = option.copied(map.get(vm.live, at)) {
+            let mut row: List[u64] = [at]
+            for w in 0u64 .. size / 8 {
+                list.push(mut row, rn_load(vm, at + 8 * w))
+            }
+            list.push(mut held, take row)
+        }
+        at += 16
+    }
+    let steps = (rn_load(vm, RN_STEPS), rn_load(vm, RN_WINDOWS))
+    (PickRun(result: take result, status: vm.status, steps: steps, held: take held), vm.fuel)
+}
+
+// Whether a choice among many leads back to itself.
+fn chooses_each_turn(b: ir.Body) -> bool {
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Switch(..) = b.blocks[t].term else {
+            continue
+        }
+        let mut met: List[bool] = []
+        list.fill(mut met, list.len(b.blocks), false)
+        let mut pending: List[u64] = [t]
+        while let Some(x) = list.pop(mut pending) {
+            let mut out: List[ir.EdgeId] = []
+            match b.blocks[x].term {
+                ir.Jump(e) => list.push(mut out, e),
+                ir.Branch(yes: y, no: n, ..) => {
+                    list.push(mut out, y)
+                    list.push(mut out, n)
+                }
+                ir.Switch(arms: arms, otherwise: o, ..) => {
+                    for i in int.widen(arms.start) .. ir.end(arms) {
+                        list.push(mut out, b.arms[i].edge)
+                    }
+                    list.push(mut out, o)
+                }
+                ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {}
+            }
+            for e in out {
+                let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                if to == t {
+                    return true
+                }
+                if !met[to] {
+                    met[to] = true
+                    list.push(mut pending, to)
+                }
+            }
+        }
+    }
+    false
+}
+
+const PICK_KERNELS: String =
+    #|type Op = Union | Intersection | Difference | Xor
+    #|fn plain(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        let y = seed ^ i
+    #|        x = int.rotate_left(match op {
+    #|            Union => x | y,
+    #|            Intersection => x & y,
+    #|            Difference => x & ~y,
+    #|            Xor => x ^ y,
+    #|        }, 7) ^ i
+    #|        buf[i & 7] = x
+    #|    }
+    #|    x
+    #|}
+    #|fn aliased(mut buf: List[u64], k: u64, seed: u64, n: u64) -> u64 {
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        x = match buf[k] {
+    #|            0 => int.wrapping_add(x, i),
+    #|            1 => int.wrapping_mul(x, 5),
+    #|            2 => x ^ (i << 3),
+    #|            _ => int.rotate_left(x, 9),
+    #|        }
+    #|        buf[i & 7] = (x >> 2) & 3
+    #|    }
+    #|    x
+    #|}
+    #|fn mutated(mut buf: List[u64], first: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut op = first
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        x = match op {
+    #|            Union => int.wrapping_add(x, i),
+    #|            Intersection => int.wrapping_mul(x, 5),
+    #|            Difference => x ^ (i << 3),
+    #|            Xor => int.rotate_left(x, 9),
+    #|        }
+    #|        if x & 5 == 1 { op = Difference }
+    #|        if x & 5 == 4 { op = Xor }
+    #|        buf[i & 7] = x
+    #|    }
+    #|    x
+    #|}
+    #|fn leaves(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        match op {
+    #|            Union => {
+    #|                if i == 5 { return x ^ 77 }
+    #|                x = int.wrapping_add(x, i)
+    #|            }
+    #|            Intersection => {
+    #|                if i == 6 { break }
+    #|                x = int.wrapping_mul(x, 5)
+    #|            }
+    #|            Difference => { buf[i] = x }
+    #|            Xor => { x = x / (9 - i) }
+    #|        }
+    #|        buf[0] = int.wrapping_add(buf[0], x)
+    #|    }
+    #|    x
+    #|}
+    #|fn owned(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut kept: List[u64] = []
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        match op {
+    #|            Union => { list.push(mut kept, x ^ i) }
+    #|            Intersection => {
+    #|                let held = [x, i, seed]
+    #|                if i == 6 { return held[i & 1] }
+    #|                x = int.wrapping_add(x, held[i % 3])
+    #|            }
+    #|            Difference => {
+    #|                list.push(mut kept, i)
+    #|                x = buf[i]
+    #|            }
+    #|            Xor => { kept = [x, i, list.len(kept)] }
+    #|        }
+    #|    }
+    #|    for j in 0u64 .. list.len(kept) { x = int.rotate_left(x, 5) ^ kept[j] }
+    #|    x
+    #|}
+    #|fn ends(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut log = [seed, n]
+    #|    let mut x = seed
+    #|    for i in 0u64 .. n {
+    #|        match op {
+    #|            Union => {
+    #|                if i == 5 {
+    #|                    if seed & 2 == 0 { log[1] = seed } else { log[0] ^= n }
+    #|                    return x ^ log[0] ^ log[1]
+    #|                }
+    #|                x = int.wrapping_add(x, i)
+    #|            }
+    #|            Intersection => { x = int.wrapping_mul(x, 5) }
+    #|            Difference => { x = x / (9 - i) }
+    #|            Xor => { x ^= i << 3 }
+    #|        }
+    #|        buf[0] = int.wrapping_add(buf[0], x)
+    #|    }
+    #|    x
+    #|}
+    #|fn twice(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut x = seed
+    #|    let mut z = 0u64
+    #|    for i in 0u64 .. n {
+    #|        if seed & 1 == 0 { x ^= i } else { z ^= x }
+    #|        match op {
+    #|            Union => { x = int.wrapping_add(x, i) }
+    #|            Xor => { x = int.wrapping_mul(x, 3) }
+    #|            Intersection | Difference => {}
+    #|        }
+    #|        if x & 2 == 0 { continue }
+    #|        match op {
+    #|            Union | Intersection => { z = int.wrapping_add(z, x) }
+    #|            Difference => { buf[z & 7] = i }
+    #|            Xor => { z ^= i }
+    #|        }
+    #|    }
+    #|    x ^ z
+    #|}
+    #|fn pair(mut buf: List[u64], op: Op, seed: u64, n: u64) -> u64 {
+    #|    let mut x = seed
+    #|    let mut i = 0u64
+    #|    while i < n {
+    #|        match op {
+    #|            Union => {
+    #|                if x & 3 == 3 { break }
+    #|                x = int.wrapping_add(x, i)
+    #|            }
+    #|            Intersection => { x = int.wrapping_mul(x, 5) }
+    #|            Difference => {
+    #|                if x & 4 == i & 4 { break }
+    #|                x ^= i << 3
+    #|            }
+    #|            Xor => { x = int.rotate_left(x, 9) }
+    #|        }
+    #|        i += 1
+    #|    }
+    #|    while i < 12 {
+    #|        match op {
+    #|            Union => { x = int.wrapping_mul(x, 3) }
+    #|            Intersection => { x ^= i }
+    #|            Difference => { x = int.wrapping_add(x, i) }
+    #|            Xor => { x = int.rotate_left(x, 5) }
+    #|        }
+    #|        i += 1
+    #|    }
+    #|    x
+    #|}
+    #|
+
+const PICK_TASK: String =
+    #|fn work(n: u64) -> u64 { n }
+    #|fn main(tasks: Tasks) -> u64 waits {
+    #|    let h = task.spawn(tasks, bytes 65536, 1u64, work)
+    #|    match task.join(take h) { Ok(n) => n, Error(_) => 0 }
+    #|}
+    #|
+
+@test
+fn a_loop_split_by_a_choice_keeps_every_result_exit_and_owned_block() {
+    for tail in ["", PICK_TASK] {
+        let raw = cost_bodies("\(PICK_KERNELS)\(tail)")
+        let fast = led_loops(raw)
+        assert((raw[0].task_base != 0) == (tail != ""))
+        for k in 0u64 .. 8 {
+            for op in 0u64 .. 4 {
+                for n in [0u64, 1u64, 2u64, 3u64, 6u64, 8u64, 9u64, 10u64, 33u64] {
+                    for (
+                        seed,
+                        len,
+                    ) in [(0x572a6b1f03d49c8eu64, 8u64), (7u64, 8u64), (12u64, 40u64)] {
+                        let mut words: List[u64] = []
+                        for i in 0u64 .. len {
+                            list.push(mut words, (i * 7 + seed) & 3)
+                        }
+                        let args: List[u64] = [op, seed, n]
+                        for windows in [0u64, 2u64, 64u64] {
+                            let (want, _) = pick_run(raw, k, words, 0, args, windows)
+                            let (got, _) = pick_run(fast, k, words, 0, args, windows)
+                            if got != want {
+                                fail("kernel \(k) differs for \(op), \(seed), \(n), \(windows)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_loop_split_by_a_choice_pays_for_choosing_once() {
+    let arms = ["x | y", "x & y", "x & ~y", "x ^ y"]
+    let all = "match op { Union => \(arms[0]), Intersection => \(arms[1]), Difference => \(arms[2]), Xor => \(arms[3]) }"
+    // The word stands before the loop, or the loop's first turn loads it.
+    for (stands, first) in [(true, 0u64), (false, 1u64)] {
+        let kernel = fn(name: String, choice: String) -> String {
+            let mut src = "fn \(name)(mut seen: List[u64], \(if stands { "op: Op, " } else { "" })seed: u64, n: u64) -> u64 {\n"
+            src = "\(src)    let mut sum = list.len(seen)\n"
+            src = "\(src)    for \(if stands { "_ in 0u64 .. 4" } else { "op in [Union, Intersection, Difference, Xor]" }) {\n"
+            src = "\(src)        let mut x = seed\n        for i in 0u64 .. n {\n            let y = seed ^ i\n"
+            src = "\(src)            let v = \(choice)\n            x = int.rotate_left(v, 7) ^ i\n        }\n"
+            "\(src)        sum = int.wrapping_add(sum, x)\n    }\n    sum\n}\n"
+        }
+        let mut src = "type Op = Union | Intersection | Difference | Xor\n\(kernel("choose", all))"
+        for i in 0u64 .. 4 {
+            src = "\(src)\(kernel("only_\(i)", arms[i]))"
+        }
+        let fast = led_loops(cost_bodies(src))
+        // Over the four words, what choosing costs more than each arm alone.
+        let paid = fn(n: u64) -> u64 {
+            let mut chose = 0u64
+            let mut alone = 0u64
+            for op in 0u64 .. 4 {
+                let args: List[u64] = if stands {
+                    [op, 9u64, n]
+                } else {
+                    [9u64, n]
+                }
+                let (_, left) = pick_run(fast, 0, [], 0, args, 0)
+                chose += left
+                let (_, left) = pick_run(fast, op + 1, [], 0, args, 0)
+                alone += left
+            }
+            alone - chose
+        }
+        for n in [1u64, 2u64, 3u64, 30u64] {
+            if paid(n) != paid(first) {
+                fail("choosing cost \(paid(n)) over \(n) turns and \(paid(first)) over \(first)")
+            }
+        }
+    }
+}
+
+@test
+fn a_loop_too_large_to_split_by_a_choice_stays_whole() {
+    for (steps, split) in [(2u64, true), (60u64, false)] {
+        let mut src =
+            "type Op = Union | Intersection | Difference | Xor\nfn choose(op: Op, seed: u64, n: u64) -> u64 {\n"
+        src = "\(src)    let mut x = seed\n    for i in 0u64 .. n {\n        match op {\n"
+        src = "\(src)            Union => { x |= i }\n            Intersection => { x &= seed ^ i }\n"
+        src = "\(src)            Difference => { x ^= i }\n            Xor => {\n"
+        for j in 0u64 .. steps {
+            src = "\(src)                x = int.wrapping_mul(x ^ i, \(2 * j + 12345)) ^ (x >> \(j % 31 + 1))\n"
+        }
+        src = "\(src)            }\n        }\n    }\n    x\n}\n"
+        assert(chooses_each_turn(led_loops(cost_bodies(src))[0]) != split)
+    }
+}
+
+const ROOM_KERNELS: String =
+    #|fn bits(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    while left != 0 {
+    #|        let at: u64 = int.widen(int.trailing_zeros(left))
+    #|        list.push(mut out, int.wrapping_add(base, at))
+    #|        left &= left - 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|fn counted(mut out: List[u64], from: u64, n: u64) -> u64 {
+    #|    for i in from .. n { list.push(mut out, i ^ 21) }
+    #|    list.len(out)
+    #|}
+    #|fn some(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    while left != 0 {
+    #|        let at: u64 = int.widen(int.trailing_zeros(left))
+    #|        if (at ^ base) % 3 != 0 { list.push(mut out, at) }
+    #|        left &= left - 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|fn cleared(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    while left != 0 {
+    #|        let at: u64 = int.widen(int.trailing_zeros(left))
+    #|        if at == base { list.clear(mut out) }
+    #|        list.push(mut out, at)
+    #|        left &= left - 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|fn doubled(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    while left != 0 {
+    #|        list.push(mut out, left)
+    #|        list.push(mut out, base)
+    #|        left &= left - 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|fn replaced(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    while left != 0 {
+    #|        if left & 127 == base { out = [left] }
+    #|        list.push(mut out, left)
+    #|        left &= left - 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|fn refilled(mut out: List[u64], word: u64, base: u64) -> u64 {
+    #|    let mut left = word
+    #|    let mut turns = 0u64
+    #|    while left != 0 && turns < 300 {
+    #|        list.push(mut out, left)
+    #|        left &= left - 1
+    #|        if left == 0 { left = base }
+    #|        turns += 1
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|
+
+@test
+fn a_push_loop_with_room_leaves_the_list_a_testing_loop_leaves() {
+    for tail in ["", PICK_TASK] {
+        let raw = cost_bodies("\(ROOM_KERNELS)\(tail)")
+        let fast = led_loops(raw)
+        for k in 0u64 .. 7 {
+            for room in [0u64, 1u64, 5u64, 31u64, 32u64, 63u64, 64u64, 65u64, 130u64] {
+                for word in [
+                    0u64,
+                    1u64,
+                    1u64 << 63,
+                    0xffffffffu64,
+                    int.U64_MAX,
+                    0xb162d1f0138130a5u64,
+                ] {
+                    for base in [0u64, 5u64, 63u64, 96u64] {
+                        let args: List[u64] = if k == 1 {
+                            [word & 7, base]
+                        } else {
+                            [word, base]
+                        }
+                        let (want, _) = pick_run(raw, k, [3, 4], room, args, 9)
+                        let (got, _) = pick_run(fast, k, [3, 4], room, args, 9)
+                        if got != want {
+                            fail("kernel \(k) differs with room for \(room), \(word), \(base)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Neither run grows the list. Only the first knows it before the loop.
+@test
+fn a_push_loop_with_room_for_every_bit_tests_it_once() {
+    let fast = led_loops(cost_bodies(ROOM_KERNELS))
+    let word = int.U64_MAX >> 1
+    let (wide, cheap) = pick_run(fast, 0, [], 64, [word, 9], 0)
+    let (tight, tested) = pick_run(fast, 0, [], 63, [word, 9], 0)
+    assert(wide.result == Some([63]) && tight.result == Some([63]))
+    assert(cheap >= tested + 63)
+}
