@@ -196,6 +196,102 @@ fn generated_name(family: String, id: Hash) -> String {
     result.unwrap(string.from_utf8(take name))
 }
 
+// The code of a generated body. `text` numbers what the body refers to by its first use and names
+// each function it reaches, so bodies that compile alike have one text whichever function they
+// serve. `callbacks` are the references to callbacks of its function's group, in that order.
+type GeneratedCode {
+    text: Hash,
+    callbacks: List[u32],
+}
+
+fn generated_code(
+    a: Admitted,
+    owner: Hash,
+    count: u64,
+    family: String,
+    payload: Bytes,
+    graph: hcompiler.ir.Body,
+) -> Result[GeneratedCode, String] {
+    let mut g = clone(graph)
+    let mut callbacks: List[u32] = []
+    let mut state = hirsel_mod.framed(b"hirsel.direct.generated.v1")
+    add_part(mut state, string.as_bytes(family))
+    add_part(mut state, payload)
+    let n = list.len(a.module.functions)
+    for i in 0u64 .. list.len(g.calls) {
+        if let hcompiler.ir.Direct(f) = g.calls[i].callee {
+            if int.widen(f) >= n {
+                return Error("missing generated cleanup")
+            }
+            add_part(mut state, wide(instance(a.module, int.widen(f))?.1))
+            g.calls[i].callee = hcompiler.ir.Direct(int.narrow(i))
+        }
+    }
+    for i in 0u64 .. list.len(g.addresses) {
+        match g.addresses[i].base {
+            hcompiler.ir.FunctionBase(f) => {
+                if int.widen(f) < n {
+                    add_part(mut state, wide(instance(a.module, int.widen(f))?.1))
+                } else {
+                    add_part(mut state, [])
+                    list.push(mut callbacks, f)
+                }
+                g.addresses[i].base = hcompiler.ir.FunctionBase(int.narrow(i))
+            },
+            hcompiler.ir.DataBase(k) => {
+                if int.widen::[u32, u64](0xffffffffu32 - k) < count {
+                    add_part(mut state, [])
+                    list.push(mut callbacks, k)
+                    g.addresses[i].base = hcompiler.ir.DataBase(int.narrow(i))
+                } else {
+                    // A constant is numbered within its own function.
+                    add_part(mut state, wide(owner))
+                }
+            },
+            hcompiler.ir.SlotBase(..)
+                | hcompiler.ir.ValueBase(..)
+                | hcompiler.ir.BaseAddress(..)
+                | hcompiler.ir.StackBase
+                | hcompiler.ir.ContextBase => {},
+        }
+    }
+    add_part(mut state, string.as_bytes(hcompiler.graph.print(g)))
+    Ok(GeneratedCode(text: std.sha256.finish(state), callbacks: take callbacks))
+}
+
+// The identity of callback `root`: its code and that of every callback it reaches, numbered in
+// the order a walk from it first meets them, so a cycle has one identity in every group.
+fn callback_identity(codes: List[GeneratedCode], root: u64) -> Result[Hash, String] {
+    let mut met: Map[u64, u64] = map.new()
+    map.insert(mut met, root, 0u64)
+    let mut order: List[u64] = [root]
+    let mut state = hirsel_mod.framed(b"hirsel.direct.recipe.v2")
+    let mut at = 0u64
+    while at < list.len(order) {
+        let code = view codes[order[at]]
+        add_part(mut state, wide(code.text))
+        for callback in code.callbacks {
+            let next: u64 = int.widen(0xffffffffu32 - callback)
+            if next >= list.len(codes) {
+                return Error("missing recipe reference")
+            }
+            let number = if let Some(k) = map.get(met, next) {
+                k
+            } else {
+                let k = list.len(order)
+                map.insert(mut met, next, k)
+                list.push(mut order, next)
+                k
+            }
+            let mut word: Bytes = []
+            list.put_word_le(mut word, number)
+            add_part(mut state, word)
+        }
+        at += 1
+    }
+    Ok(std.sha256.finish(state))
+}
+
 fn calls_unknown(g: hcompiler.ir.Body) -> bool {
     for c in g.calls {
         if let hcompiler.ir.Indirect(_) = c.callee {
@@ -309,29 +405,33 @@ fn reach(
             take prepared,
             take forwarded,
         ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut leaves)?
-        // The entire ordered group binds local references, including cycles.
-        let mut state = hirsel_mod.framed(b"hirsel.direct.recipes.v1")
+        let mut codes: List[GeneratedCode] = []
         for cb in callbacks {
-            add_part(mut state, string.as_bytes(hcompiler.graph.print(cb.graph)))
-            if let core_direct.Resume(payload) = cb.kind {
-                add_part(mut state, payload)
+            let payload = if let core_direct.Resume(descriptor) = cb.kind {
+                clone(descriptor)
             } else {
-                add_part(mut state, [])
+                []
             }
-            add_part(mut state, string.as_bytes(recipe_family(cb.kind)))
-            for call in callees(a, cb.graph, [])? {
-                if let Some((path, target)) = call {
-                    add_part(mut state, wide(target))
-                    list.push(mut work, (clone(path), target))
+            list.push(
+                mut codes,
+                generated_code(
+                    a,
+                    id,
+                    list.len(callbacks),
+                    recipe_family(cb.kind),
+                    payload,
+                    cb.graph,
+                )?,
+            )
+            for take call in callees(a, cb.graph, [])? {
+                if let Some(take callee) = take call {
+                    list.push(mut work, take callee)
                 }
             }
         }
-        let group = std.sha256.finish(state)
         let mut recipes: List[Hash] = []
         for i in 0u64 .. list.len(callbacks) {
-            let mut slot: Bytes = []
-            list.put_word_le(mut slot, i)
-            list.push(mut recipes, parts("hirsel.direct.recipe.v1", [wide(group), take slot]))
+            list.push(mut recipes, callback_identity(codes, i)?)
         }
         for i in 0u64 .. list.len(callbacks) {
             let key = recipes[i]
@@ -371,10 +471,12 @@ fn reach(
         }
         let mut drops: List[(String, Hash)] = []
         for (_, graph) in generated {
-            let code = hcompiler.graph.print(graph)
-            let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v1")
-            add_part(mut state, string.as_bytes(code))
-            add_part(mut state, wide(group))
+            let code = generated_code(a, id, list.len(callbacks), "drop", [], graph)?
+            let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
+            add_part(mut state, wide(code.text))
+            for callback in code.callbacks {
+                add_part(mut state, wide(recipe_key(recipes, callback)?))
+            }
             let key = std.sha256.finish(state)
             let symbol = generated_name("drop", key)
             list.push(mut drops, (clone(symbol), key))
