@@ -871,7 +871,7 @@ static void verify_new_blocks_are_zero(void) {
 static void verify_class_edges(void) {
     static const struct { size_t last, stride; } classes[] = {
         {256, 288}, {320, 352}, {384, 416}, {448, 480}, {512, 544},
-        {544, 608}, {608, 672}, {672, 736}, {736, 800}, {800, 864}, {928, 992}, {1024, 1088},
+        {544, 608}, {608, 672}, {672, 736}, {736, 800}, {800, 864}, {928, 992}, {1088, 1152},
         {1280, 1344}, {1536, 1600}, {1728, 1792}, {1952, 2016}, {2240, 2304},
         {2624, 2688}, {3136, 3200}, {3968, 4032}, {4096, 4160},
     };
@@ -947,6 +947,12 @@ static void free_stamped(uint64_t *p, size_t n, uint64_t stamp) {
     hirsel_core_free(p, charge_of(n));
 }
 
+// Releases a block as a compiled program does on the unit that owns it.
+static void drop_stamped(Context *ctx, uint64_t *p, size_t n, uint64_t stamp) {
+    assert(p[0] == stamp && p[n / 8 - 1] == stamp);
+    if (!hirsel_core_free_small(ctx, p, charge_of(n))) hirsel_core_free_miss(ctx, p, charge_of(n));
+}
+
 struct Batch {
     uint64_t **blocks;
     size_t from, to, step, n;
@@ -1000,8 +1006,9 @@ static void mark_blocks(uint64_t **blocks, size_t from, size_t to) {
 
 // A full slab whose returned slots reach an eighth hands them out before another slab is
 // mapped, whichever thread returned them. One with every slot back leaves its class.
+// The owner returns the last `own` of the slots and another thread those before them.
 // Returns the slots of the class's slabs.
-static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
+static size_t verify_full_slab(size_t n, size_t returned, size_t own) {
     static uint64_t *blocks[5 * MOST_SLOTS];
     Context *ctx = block_context(8UL << 20);
     hirsel_core_task_bind(ctx);
@@ -1014,16 +1021,17 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
     }
     mark_blocks(blocks, 0, made);
     size_t slots = starts[1] - starts[0];
-    uint64_t *low = blocks[starts[0]], *high = blocks[starts[1] - 1];
-    struct Batch batch = {blocks, starts[0], starts[0] + returned, 1, n, NULL};
-    pthread_t thread;
-    if (remote) {
+    uint64_t *low = blocks[starts[0]], *high = blocks[starts[1] - 1], *last = blocks[starts[2]];
+    struct Batch batch = {blocks, starts[0], starts[0] + returned - own, 1, n, NULL};
+    if (own < returned) {
+        pthread_t thread;
         assert(!pthread_create(&thread, NULL, free_batch, &batch));
         assert(!pthread_join(thread, NULL));
-    } else {
-        free_batch(&batch);
     }
-    if (returned == slots && (remote || CLASSES == 1)) {
+    for (size_t i = batch.to; i < batch.to + own; ++i) drop_stamped(ctx, blocks[i], n, i);
+    // The owner may keep eight of the blocks it frees for itself before its slab sees one.
+    size_t kept = SHORT_PATH && !observed && n <= 512 ? (own < 8 ? own : 8) : 0;
+    if (returned == slots && (!own || CLASSES == 1)) {
 #ifdef __x86_64__
         assert(!block_held(low));
 #endif
@@ -1036,8 +1044,9 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
         size_t end = starts[2] + slots + returned;
         for (; made < end; ++made) {
             blocks[made] = stamped(ctx, n, made);
-            if (made >= starts[2] + slots && returned * 8 >= slots)
-                assert(blocks[made] >= low && blocks[made] <= high);
+            if ((returned - kept) * 8 >= slots)
+                assert((blocks[made] >= low && blocks[made] <= high)
+                       || (blocks[made] >= last && blocks[made] - last <= high - low));
         }
     }
     for (size_t i = 0; i < made; ++i)
@@ -1076,8 +1085,9 @@ static void verify_slabs_follow_live_blocks(size_t n, size_t slots, bool remote)
         }
         for (size_t i = 0; i < FREERS; ++i) {
             batches[i] = (struct Batch){now, i, burst, FREERS, n, NULL};
-            if (!remote) free_batch(&batches[i]);
-            else assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+            for (size_t k = i; !remote && k < burst; k += FREERS) drop_stamped(ctx, now[k], n, k);
+            if (!remote) continue;
+            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
         }
     }
     for (size_t i = 0; remote && i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
@@ -1118,7 +1128,7 @@ static void verify_close_during_returns(const size_t *slots) {
         pthread_barrier_wait(&start);
         for (size_t i = count; i < count + more; ++i) blocks[i] = stamped(ctx, n, i);
         mark_blocks(blocks, count, count + more);
-        for (size_t i = count; i < count + more - 1; ++i) free_stamped(blocks[i], n, i);
+        for (size_t i = count; i < count + more - 1; ++i) drop_stamped(ctx, blocks[i], n, i);
         hirsel_core_context_free(ctx);
         for (size_t i = 0; i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
         assert(!pthread_barrier_destroy(&start));
@@ -1198,7 +1208,7 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
         }
         for (size_t k = 0; k < extra; ++k) {
             hirsel_core_refunds_drain(ctx);
-            free_stamped(owner_blocks[k], n, count + k);
+            drop_stamped(ctx, owner_blocks[k], n, count + k);
         }
         for (size_t i = 0; i < STRESS_FREERS; ++i) assert(!pthread_join(threads[i], NULL));
         assert(!pthread_barrier_destroy(&start));
@@ -1213,7 +1223,8 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
 // both root-context reuse (`new_ctx == old_ctx`) and unbound (`tls == 0`) frees, including
 // zero-charge blocks where `unit_root == s + 40` is the sole guard on the local free path.
 static void verify_context_aba_reuse(const size_t *slots) {
-    enum { ROUNDS = 64 };
+    // Enough of a full slab outlives the unit that the slab still lent the unit's cache.
+    enum { ROUNDS = 64, OUTLIVING = 10 };
     static uint64_t *aba_blocks[3 * MOST_SLOTS];
     size_t aba_hits = 0;
     for (size_t round = 0; round < ROUNDS; ++round) {
@@ -1223,6 +1234,7 @@ static void verify_context_aba_reuse(const size_t *slots) {
         size_t per_slab = slots[c];
         size_t full_idx = (n <= 96 && CLASSES > 1) ? 63 : 0;
         size_t count = (n <= 96 && CLASSES > 1 ? 63 + per_slab : 2 * per_slab) + 3;
+        size_t full_end = full_idx + (per_slab < OUTLIVING ? per_slab : OUTLIVING);
         assert(count <= sizeof(aba_blocks) / sizeof(aba_blocks[0]));
         uint64_t room = 16UL << 20;
         Context *old_ctx = block_context(room);
@@ -1233,12 +1245,11 @@ static void verify_context_aba_reuse(const size_t *slots) {
         uint64_t *unbound_blk = aba_blocks[count - 3];
         uint64_t *fast_blk = aba_blocks[count - 2];
         uint64_t *free_blk = aba_blocks[count - 1];
-        uint64_t full_stamp = 0x10000ULL + round * 1024ULL + full_idx;
         uint64_t unbound_stamp = 0x10000ULL + round * 1024ULL + (count - 3);
         uint64_t fast_stamp = 0x10000ULL + round * 1024ULL + (count - 2);
         uint64_t free_stamp = 0x10000ULL + round * 1024ULL + (count - 1);
         for (size_t i = 0; i < count; ++i) {
-            if (i != full_idx && i < count - 3)
+            if ((i < full_idx || i >= full_end) && i < count - 3)
                 free_stamped(aba_blocks[i], n, 0x10000ULL + round * 1024ULL + i);
         }
 #ifndef NO_EMITTERS
@@ -1289,7 +1300,12 @@ static void verify_context_aba_reuse(const size_t *slots) {
         hirsel_core_free_miss(new_ctx, zero_blk, 0);
 #endif
         free_stamped(free_blk, n, free_stamp);
-        free_stamped(full_blk, n, full_stamp);
+        for (size_t i = full_idx; i < full_end; ++i) {
+            uint64_t *p = aba_blocks[i], stamp = 0x10000ULL + round * 1024ULL + i;
+            assert(p[0] == stamp && p[n / 8 - 1] == stamp);
+            assert(!hirsel_core_free_small(new_ctx, p, charge));
+            hirsel_core_free_miss(new_ctx, p, charge);
+        }
         hirsel_core_refunds_drain(new_ctx);
         assert_room(new_ctx, room);
         hirsel_core_context_free(new_ctx);
@@ -1389,14 +1405,88 @@ static void verify_active_slab_cl0_churn(const size_t *slots) {
     }
 }
 
+struct Loose {
+    void *p;
+    uint64_t charge;
+};
+
+static void *free_loose(void *arg) {
+    struct Loose *one = arg;
+    hirsel_core_free(one->p, one->charge);
+    return NULL;
+}
+
+// Random blocks of random sizes against a model of the live ones, returned by the owner's
+// short path, its general path or another thread. A block handed out twice, or to a request
+// it has no room for, overwrites a live one. The room left is always the limit less the live
+// charges, so a request is refused exactly when it needs more than that.
+static void verify_against_live_blocks(void) {
+    enum { LIVE = 600, STEPS = 60000, ROOM = 48 << 10 };
+    static const size_t sizes[] = {
+        1, 32, 33, 64, 96, 97, 224, 225, 256, 257, 320, 321, 384, 385, 448, 449, 512, 513, 1088,
+    };
+    static struct { unsigned char *p; size_t n, charge; unsigned char fill; } live[LIVE];
+    memset(live, 0, sizeof live);
+    Context *ctx = block_context(ROOM);
+    hirsel_core_task_bind(ctx);
+    uint64_t seed = 88172645463325252ULL, room = ROOM;
+    size_t refused = 0;
+    for (size_t step = 0; step < STEPS + LIVE; ++step) {
+        seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+        size_t at = step < STEPS ? seed % LIVE : step - STEPS;
+        uint64_t pick = seed >> 32;
+        if (!live[at].p && step < STEPS) {
+            // Requests cluster, so that one class at a time fills and empties its slabs.
+            size_t n = sizes[(step / 512 * 7 + pick % 3) % (sizeof sizes / sizeof *sizes)];
+            size_t charge = pick / 3 % 8 ? n : 0;
+            unsigned char *p = NULL;
+            if (SHORT_PATH && !observed) p = hirsel_core_alloc_small(ctx, n, charge);
+            if (!p) {
+                Allocation a = hirsel_core_alloc(ctx, NULL, n, 8, charge, false, 0);
+                p = a.pointer;
+                if (!p) assert(a.capacity.requested == charge && a.capacity.available == room);
+            }
+            assert(!p == (charge > room));
+            if (!p) { ++refused; continue; }
+            for (size_t k = 0; k < n; ++k) assert(!p[k]);
+            live[at].p = p, live[at].n = n, live[at].charge = charge;
+            live[at].fill = (unsigned char)(1 + step % 255);
+            memset(p, live[at].fill, n);
+            room -= charge;
+        } else if (live[at].p) {
+            unsigned char *p = live[at].p;
+            for (size_t k = 0; k < live[at].n; ++k) assert(p[k] == live[at].fill);
+            live[at].p = NULL;
+            room += live[at].charge;
+            if (pick % 16 == 0) {
+                pthread_t thread;
+                struct Loose one = {p, live[at].charge};
+                assert(!pthread_create(&thread, NULL, free_loose, &one));
+                assert(!pthread_join(thread, NULL));
+                hirsel_core_refunds_drain(ctx);
+            } else if (pick % 16 == 1) {
+                hirsel_core_free(p, live[at].charge);
+            } else if (!hirsel_core_free_small(ctx, p, live[at].charge)) {
+                hirsel_core_free_miss(ctx, p, live[at].charge);
+            }
+        }
+        assert_room(ctx, room);
+    }
+    assert(refused && room == ROOM);
+    hirsel_core_context_free(ctx);
+}
+
 static void verify_slab_reuse(void) {
     size_t slots[CLASSES];
     for (size_t c = 0; c < CLASSES; ++c) {
         size_t n = slab_payloads[c];
-        slots[c] = verify_full_slab(n, 1, false);
+        slots[c] = verify_full_slab(n, 1, 1);
         for (size_t returned = 1; returned <= slots[c]; ++returned) {
-            verify_full_slab(n, returned, false);
-            verify_full_slab(n, returned, true);
+            verify_full_slab(n, returned, returned);
+            verify_full_slab(n, returned, 0);
+            // The last slots back are the owner's own: the eight it may keep, the one that
+            // sends those back, and one more.
+            if (returned <= 10) verify_full_slab(n, slots[c], returned);
         }
         verify_slabs_follow_live_blocks(n, slots[c], false);
         verify_slabs_follow_live_blocks(n, slots[c], true);
@@ -1405,6 +1495,7 @@ static void verify_slab_reuse(void) {
     verify_concurrent_refund_and_slab_stress(slots);
     verify_context_aba_reuse(slots);
     verify_active_slab_cl0_churn(slots);
+    verify_against_live_blocks();
 }
 
 static void verify_blocks(void) {

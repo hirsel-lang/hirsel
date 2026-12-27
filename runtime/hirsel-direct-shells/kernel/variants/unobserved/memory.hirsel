@@ -158,12 +158,11 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
         if !direct {
             discard(p)
         } else {
-            if rt.borrow(DirectContext, tls).unit_root
-                == rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire) {
-                rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
-                rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
+            let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+            if owner >> 2 << 2 == rt.borrow(DirectContext, tls).unit_root {
+                recycle_slot(s, slot)
             } else {
-                return_slot(s, slot)
+                return_slots(s, slot, slot, 1)
             }
         }
     }
@@ -211,59 +210,94 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     }
 }
 
-// On a miss nothing changed. The paired caller handles lent frames and
-// releases without repeating the fast test.
+// A plain block whose slab names no cache, or which another task of the unit paid for.
 @private_kernel
-pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
+fn free_to_slab(ctx: u64, p: u64, charge: u64) -> bool noalloc {
     let slot = p - bytes[BlockHeader]
     let mut freed = false
-    if rt.load64(ctx + rt.offset_of(DirectContext, lent_frames)) == 0
-        && rt.load64(slot + rt.offset_of(BlockHeader, flags)) == 0 {
-        let s = rt.load64(slot + rt.offset_of(BlockHeader, base))
-        let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
-        let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
-        if unit != 0
-            && (owner == unit || owner == unit + 2)
-            && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
-            let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
-            if charge == 0
-                || (
-                    payer != 0
-                        && (
-                            payer == rt.load64(ctx + rt.offset_of(DirectContext, payer))
-                                || unit
-                                    == rt.atomic_load64(
-                                        payer + rt.offset_of(DirectPayer, unit),
-                                        Acquire,
-                                    )
-                        )
-                        && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding))
-                ) {
-                if owner == unit {
-                    rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
-                    rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
-                    freed = true
-                } else {
-                    // This unit alone can reopen or close this full slab.
-                    // Leave both visits and a racing remote return to free_miss.
-                    let addr = s + rt.offset_of(DirectSlab, inbox)
-                    let inbox = rt.atomic_load64(addr, Acquire)
-                    let slots = 256 - rt.load64(s + rt.offset_of(DirectSlab, fresh))
-                    let returned = (inbox >> 56) + 1
-                    if returned != slots && returned != reuse_point(slots) {
-                        rt.store64(slot, inbox_first(inbox))
-                        freed = rt.atomic_cas64(addr, inbox, push_inbox(inbox, slot), AcqRel)
-                            == inbox
-                        if !freed {
-                            rt.store64(slot, s)
-                        }
+    let s = rt.load64(slot + rt.offset_of(BlockHeader, base))
+    let unit = rt.load64(ctx + rt.offset_of(DirectContext, unit_root))
+    let owner = rt.atomic_load64(s + rt.offset_of(DirectSlab, owner), Acquire)
+    if unit != 0
+        && (owner == unit || owner == unit + 2)
+        && rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0 {
+        let payer = rt.load64(slot + rt.offset_of(BlockHeader, payer))
+        if charge == 0
+            || (
+                payer != 0
+                    && (
+                        payer == rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                            || unit
+                                == rt.atomic_load64(
+                                    payer + rt.offset_of(DirectPayer, unit),
+                                    Acquire,
+                                )
+                    )
+                    && charge <= rt.load64(payer + rt.offset_of(DirectPayer, outstanding))
+            ) {
+            if owner == unit {
+                rt.store64(slot, rt.load64(s + rt.offset_of(DirectSlab, local_free)))
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), slot)
+                freed = true
+            } else {
+                // This unit alone can reopen or close this full slab.
+                // Leave its last slots, both visits and a racing remote return to free_miss.
+                let addr = s + rt.offset_of(DirectSlab, inbox)
+                let inbox = rt.atomic_load64(addr, Acquire)
+                let fresh = rt.load64(s + rt.offset_of(DirectSlab, fresh))
+                let counted = inbox + (1 << 56)
+                if !nearly_empty(counted, fresh) && counted >> 56 != reuse_point(256 - fresh) {
+                    rt.store64(slot, inbox_first(inbox))
+                    freed = rt.atomic_cas64(addr, inbox, push_inbox(counted, slot), AcqRel)
+                        == inbox
+                    if !freed {
+                        rt.store64(slot, s)
                     }
                 }
-                if freed && charge != 0 {
-                    credit_balance(payer, charge)
-                }
+            }
+            if freed && charge != 0 {
+                credit_balance(payer, charge)
             }
         }
     }
     freed
+}
+
+// On a miss nothing changed. The paired caller handles lent frames and
+// releases without repeating the fast test. A slab names a cache only while
+// it belongs to an open unit, so finding this unit's proves ownership. Another
+// unit may clear that name at any time, so it is read once.
+@private_kernel
+pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
+    let slot = p - bytes[BlockHeader]
+    if rt.load64(ctx + rt.offset_of(DirectContext, lent_frames)) != 0
+        || rt.load64(slot + rt.offset_of(BlockHeader, flags)) != 0 {
+        false
+    } else {
+        let head = rt.atomic_load64(rt.load64(slot) + rt.offset_of(DirectSlab, cache), Relaxed)
+        // The distance back from the unit's last cache.
+        if rt.load64(ctx + rt.offset_of(DirectContext, unit_root)) + rt.offset_of(DirectContext, cached) + 56 - head
+            >= bytes[Inline[u64, 8]] {
+            // A name of another unit's cache leaves nothing to try here.
+            head == 0 && free_to_slab(ctx, slot + bytes[BlockHeader], charge)
+        } else if rt.load64(ctx + rt.offset_of(DirectContext, plain_blocks)) != 0
+            && rt.load64(slot + rt.offset_of(BlockHeader, payer))
+                == rt.load64(ctx + rt.offset_of(DirectContext, payer))
+            && charge
+                <= rt.load64(
+                    rt.load64(ctx + rt.offset_of(DirectContext, payer))
+                        + rt.offset_of(DirectPayer, outstanding),
+                ) {
+            if (rt.load64(head) & 8) != 0 {
+                uncache(head)
+            }
+            let first = rt.load64(head)
+            rt.store64(slot + rt.offset_of(BlockHeader, charge), first)
+            rt.store64(head, (first & 31) + slot + 1)
+            credit_balance(rt.load64(ctx + rt.offset_of(DirectContext, payer)), charge)
+            true
+        } else {
+            free_to_slab(ctx, slot + bytes[BlockHeader], charge)
+        }
+    }
 }
