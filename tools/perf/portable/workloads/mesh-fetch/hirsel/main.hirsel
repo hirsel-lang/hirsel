@@ -1,0 +1,206 @@
+fn perf_toggle(d: Dir, work: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(work)/perf.ctl", Write)
+        ?=> |_| string.from("cannot open perf.ctl")
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| string.from("perf.ctl")
+    std.file.close(take ctl) ?=> |_| string.from("perf.ctl")
+    let mut ack = std.file.open(d, "\(work)/perf.ack", Read) ?=> |_| string.from("perf.ack")
+    let mut got: Bytes = []
+    while list.len(got) < 5 {
+        let mut part: Bytes = list.with_capacity(5 - list.len(got))
+        let n = std.file.read_into(mut ack, mut part) ?=> |_| string.from("perf.ack")
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+        list.extend(mut got, part)
+    }
+    std.file.close(take ack) ?=> |_| string.from("perf.ack")
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+type Input {
+    stride: u64,
+    vertices: Bytes,
+    // Counted from the first vertex of the draw, in the width under test.
+    indices: Bytes,
+    format: gfx.mesh.IndexFormat,
+    draws: List[gfx.mesh.DrawRange],
+}
+
+fn word(raw: Bytes, i: u64) -> u64 noalloc {
+    int.widen(list.word_le::[u32](raw, i * 4))
+}
+
+fn decode(raw: Bytes, format: gfx.mesh.IndexFormat) -> Result[Input, String] {
+    if list.len(raw) < 16 {
+        return Error("header")
+    }
+    let stride = word(raw, 0)
+    let vertex_bytes = stride * word(raw, 1)
+    let count = word(raw, 2)
+    let draw_count = word(raw, 3)
+    if list.len(raw) != 16 + draw_count * 16 + count * 4 + vertex_bytes {
+        return Error("length")
+    }
+    let mut draws: List[gfx.mesh.DrawRange] = list.with_capacity(draw_count)
+    for i in 1u64 .. draw_count + 1 {
+        list.push(
+            mut draws,
+            gfx.mesh.DrawRange(
+                first_index: word(raw, i * 4),
+                index_count: word(raw, i * 4 + 1),
+                first_vertex: word(raw, i * 4 + 2),
+                vertex_count: word(raw, i * 4 + 3),
+            ),
+        )
+    }
+    let base = 4 + draw_count * 4
+    let mut indices: Bytes = list.with_capacity(count * 4)
+    for i in base .. base + count {
+        match format {
+            U16 => {
+                let Some(x) = (int.try_narrow(word(raw, i)) : Option[u16]) else {
+                    return Error("index width")
+                }
+                list.put_word_le(mut indices, x)
+            },
+            U32 => list.put_word_le(mut indices, list.word_le::[u32](raw, i * 4)),
+        }
+    }
+    let mut vertices: Bytes = list.with_capacity(vertex_bytes)
+    list.extend(mut vertices, list.slice(raw, (base + count) * 4, list.len(raw)))
+    Ok(Input(stride: stride, vertices: vertices, indices: indices, format: format, draws: draws))
+}
+
+type Op = Dedup | Fetch
+
+fn apply(x: Input, op: Op) -> Result[gfx.mesh.DrawMesh, gfx.mesh.MeshError] {
+    match op {
+        Dedup => gfx.mesh.dedup_draws(x.vertices, x.stride, x.indices, x.format, Draw, x.draws),
+        Fetch => gfx.mesh.order_draws(x.vertices, x.stride, x.indices, x.format, Draw, x.draws),
+    }
+}
+
+fn measure(x: Input, op: Op, passes: u64) -> Result[u64, gfx.mesh.MeshError] {
+    let mut kept: u64 = 0
+    for _ in 0u64 .. passes {
+        let mesh = apply(x, op)?
+        kept += list.len(mesh.vertices) / x.stride
+    }
+    Ok(kept)
+}
+
+// The draws as the mesh file and the peer hold them.
+fn draw_words(draws: List[gfx.mesh.DrawRange]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(draws) * 16)
+    for d in draws {
+        for x in [d.first_index, d.index_count, d.first_vertex, d.vertex_count] {
+            list.put_word_le(mut out, (int.narrow(x) : u32))
+        }
+    }
+    out
+}
+
+fn fold(h: u64, b: Bytes) -> u64 noalloc {
+    let mut x = h
+    for c in b {
+        x = int.wrapping_mul(x ^ int.widen(c), 1099511628211)
+    }
+    x
+}
+
+fn encode(stride: u64, mesh: gfx.mesh.DrawMesh, format: gfx.mesh.IndexFormat) -> Bytes {
+    let width: u64 = match format {
+        U16 => 2,
+        U32 => 4,
+    }
+    let count = list.len(mesh.indices) / width
+    let mut out: Bytes = []
+    for x in [stride, list.len(mesh.vertices) / stride, count, list.len(mesh.draws)] {
+        list.put_word_le(mut out, (int.narrow(x) : u32))
+    }
+    list.extend(mut out, draw_words(mesh.draws))
+    for i in 0u64 .. count {
+        let x: u32 = match format {
+            U16 => int.widen(list.word_le::[u16](mesh.indices, i * 2)),
+            U32 => list.word_le::[u32](mesh.indices, i * 4),
+        }
+        list.put_word_le(mut out, x)
+    }
+    list.extend(mut out, mesh.vertices)
+    out
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let usage = "usage: FILE dedup|fetch 32|16 PASSES [WORK [OUT]]"
+    let (
+        Some(path),
+        Some(name),
+        Some(bits),
+        Some(text),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2), args.get(argv, 3)) else {
+        return Error(usage)
+    }
+    let op = match name {
+        "dedup" => Dedup,
+        "fetch" => Fetch,
+        _ => return Error(usage),
+    }
+    let format: gfx.mesh.IndexFormat = match bits {
+        "16" => U16,
+        "32" => U32,
+        _ => return Error(usage),
+    }
+    let passes: u64 = int.parse(text) ?=> |_| string.from(usage)
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| string.from("input")
+    let x = decode(raw, format)?
+    let work = match args.get(argv, 4) {
+        Some(w) => string.from(w),
+        None => string.from(""),
+    }
+    let fifo = work != "" && result.is_ok(std.dir.stat(d, "\(work)/perf.ctl"))
+    if fifo {
+        perf_toggle(d, work, "enable\n")?
+    }
+    let start = host.mono_ns(c)
+    let kept = measure(x, op, passes) ?=> |_| string.from("mesh refused")
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        perf_toggle(d, work, "disable\n")?
+    }
+    let mesh = apply(x, op) ?=> |_| string.from("mesh refused")
+    let vertices = list.len(mesh.vertices) / x.stride
+    if kept != vertices * passes {
+        return Error("vertex count changed between passes")
+    }
+    let hash = fold(
+        fold(fold(14695981039346656037, draw_words(mesh.draws)), mesh.indices),
+        mesh.vertices,
+    )
+    let indices = passes
+        * list.len(x.indices)
+        / match format {
+            U16 => 2u64,
+            U32 => 4,
+        }
+    let saved = list.len(x.vertices) - list.len(mesh.vertices)
+    stdout.write(
+        out, "{\"indices\":\(indices),\"vertices\":\(vertices),\"saved_bytes\":\(saved),\"hash\":\"\(hash)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    if let Some(to) = args.get(argv, 5) {
+        std.file.write(d, to, encode(x.stride, mesh, format)) ?=> |_| string.from("output")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
