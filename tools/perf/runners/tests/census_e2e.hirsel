@@ -1,10 +1,10 @@
 // From tools/perf/mine/veins/inner-push-reloads-headers and its vein.hdata as
-// hirsel.hdata, grant Stdout. Build --release --report-frames -o workload.
+// hirsel.hdata, grant Stdout. Build --release --report-frames -o workload --json > build.json.
 // hirsel prof exec ./workload --debug . --pmu cycles,instructions --out test.hprof -- 200000000
 // hirsel prof costs test.hprof --limit 100000 --json > costs.json
 // hirsel prof top test.hprof --by self --limit 100000 --json > top.json
-// hirsel build tools/perf/runners --entry local/perf_runners@1/census_e2e/main --grant ReadOnlyDir=. --grant Stdout -o census-e2e
-// ./census-e2e
+// hirsel build tools/perf/runners --entry local/perf_runners@1/census_e2e/main --dir . -o census-e2e
+// ./census-e2e && head census-result.txt
 
 fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
     let mut raw: Bytes = []
@@ -12,8 +12,31 @@ fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
     Ok(take raw)
 }
 
-pub fn main(d: Dir, out: Stdout) -> Result[(), String] waits {
+fn release(d: Dir, plain: Bytes) -> Result[(), String] waits {
+    let raw = read(d, "build.json")?
+    let Some(source) = string.view_utf8(raw) else {
+        return Error("invalid build receipt")
+    }
+    region heap {
+        let doc = std.json.parse(heap, source) ?=> |_| "invalid build JSON"
+        let Some(native) = std.json.pointer(doc, "/result/native") else {
+            return Error("missing native build")
+        }
+        let Some(plan) = std.json.field(native, "plan") else {
+            return Error("missing build plan")
+        }
+        if std.json.text_field(doc, "exit_class") != Ok("ok")
+            || std.json.text_field(plan, "profile") != Ok("release")
+            || std.json.text_field(native, "identity") != Ok(std.digest.sha256_hex(plain)) {
+            return Error("expected the matching compiler-produced release image")
+        }
+        Ok(())
+    }
+}
+
+pub fn main(d: Dir) -> Result[(), String] waits {
     let plain = read(d, "workload")?
+    release(d, plain)?
     let Some(id) = census.build_id(plain)? else {
         return Error("missing release build ID")
     }
@@ -23,15 +46,18 @@ pub fn main(d: Dir, out: Stdout) -> Result[(), String] waits {
         return Error("expected a detached debug file")
     }
     let control = read(d, "census-e2e")?
-    if result.is_ok(mine_census.check_images(control, debug, None)) {
+    let Error(InvalidImage(why)) = mine_census.check_images(control, debug, None) else {
         return Error("accepted a different executable's build ID")
     }
-    let Error(refusal) = mine_census.check_images(control, debug, Some(clone(plain))) else {
-        return Error("accepted different executable text")
+    if !string.contains(why, "build ID") {
+        return Error(why)
     }
-    if !string.contains(refusal, "MarkerPerturbed")
-        || !mine_census.check_images(plain, debug, Some(clone(plain)))? {
-        return Error("failed marker comparison: \(refusal)")
+    let Error(MarkerPerturbed) = mine_census.check_images(control, debug, Some(clone(plain))) else {
+        return Error("failed to distinguish different executable text")
+    }
+    if !mine_census.check_images(plain, debug, Some(clone(plain)))
+        ?=> |e| mine_census.error_text(e) {
+        return Error("rejected identical text")
     }
     let remarks = remarks.read_remarks(debug)?
     let run = mine_census.join_costs(
@@ -40,7 +66,8 @@ pub fn main(d: Dir, out: Stdout) -> Result[(), String] waits {
         None,
         read(d, "costs.json")?,
         Some(read(d, "top.json")?),
-    )?
+    )
+        ?=> |e| mine_census.error_text(e)
     let p = view run.profile
     let Some(lost) = p.lost_samples else {
         return Error("missing sample loss count")
@@ -63,9 +90,36 @@ pub fn main(d: Dir, out: Stdout) -> Result[(), String] waits {
             }
         }
         period += site.period
-        if option.is_none(site.cycle_share) || option.is_some(site.insn_share) {
+        if site.sample_count > 0
+            && (option.is_none(site.cycle_share) || option.is_some(site.insn_share)) {
             return Error("wrong primary event attribution")
         }
+    }
+    let ranked = mine_census.cost_profile(p)?
+    let mut omitted = 0u64
+    let mut hot_count = 0u64
+    let mut cost_count = 0u64
+    let mut keys: Map[String, bool] = map.new()
+    for site in ranked.sites {
+        if map.contains(keys, site.site_id) {
+            return Error("duplicate cost site")
+        }
+        map.insert(mut keys, clone(site.site_id), true)
+        omitted += site.unmapped_sites
+        if let Some(weight) = site.exclusive {
+            if option.is_none(site.remark) {
+                hot_count += weight.samples
+            } else {
+                cost_count += weight.samples
+            }
+        }
+    }
+    if ranked.lost_samples != lost
+        || ranked.event != Cycles
+        || omitted != p.unmapped_sites
+        || cost_count != mapped
+        || hot_count != unmapped {
+        return Error("ranking lost exclusive, unmapped or omitted evidence")
     }
     let mut body = false
     for f in run.image.functions {
@@ -75,14 +129,11 @@ pub fn main(d: Dir, out: Stdout) -> Result[(), String] waits {
                 && f.coverage.decoded_bytes == f.coverage.total_bytes
         }
     }
-    stdout.write(
-        out, "build_id=\(id) remarks=\(list.len(remarks)) costs=\(p.rows) unplaced_sites=\(p.unmapped_sites) event=\(p.event) samples=\(p.total.samples) mapped=\(mapped) unmapped=\(unmapped) lost=\(lost) period=\(period)\n",
+    let mut report = "build_id=\(id) remarks=\(list.len(remarks)) costs=\(p.rows) unplaced_sites=\(p.unmapped_sites) event=\(p.event) samples=\(p.total.samples) mapped=\(mapped) unmapped=\(unmapped) lost=\(lost) period=\(period)\n"
+    string.push(
+        mut report, "decoded_bytes=\(c.decoded_bytes) total_bytes=\(c.total_bytes) unknown_opcodes=\(c.unknown_opcodes) instructions=\(s.instructions) bounds_checks=\(s.bounds_checks) allocator_calls=\(s.allocator_calls)\n",
     )
-        ?=> |_| "output"
-    stdout.write(
-        out, "decoded_bytes=\(c.decoded_bytes) total_bytes=\(c.total_bytes) unknown_opcodes=\(c.unknown_opcodes) bounds_checks=\(s.bounds_checks) allocator_calls=\(s.allocator_calls)\n",
-    )
-        ?=> |_| "output"
+    std.file.write(d, "census-result.txt", string.as_bytes(report)) ?=> |_| "cannot write result"
     if list.is_empty(remarks)
         || p.rows == 0
         || !checked

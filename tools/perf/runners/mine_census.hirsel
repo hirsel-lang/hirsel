@@ -1,4 +1,5 @@
 pub type HotSite {
+    site_id: Option[String],
     function: String,
     row: Option[costs.CostRow],
     sample_count: u64,
@@ -15,7 +16,9 @@ pub type Profile {
     event: String,
     total: costs.Sampled,
     lost_samples: Option[u64],
+    verdict: Option[String],
     warnings: List[String],
+    counted_period: Option[u64],
     counters: model.mine.PmuCounters,
     rows: u64,
     unmapped_sites: u64,
@@ -64,9 +67,18 @@ pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] 
     Ok(true)
 }
 
+pub type CensusError: key = InvalidImage(String) | MarkerPerturbed | InvalidCosts(String)
+
+pub fn error_text(e: CensusError) -> String {
+    match e {
+        InvalidImage(why) | InvalidCosts(why) => clone(why),
+        MarkerPerturbed => "MarkerPerturbed: generated machine code changed",
+    }
+}
+
 /// A detached file identifies the executable that produced its remarks. A separate
 /// marker build must also have the same executable text as the timing build.
-pub fn check_images(plain: Bytes, debug: Bytes, marked: Option[Bytes]) -> Result[bool, String] {
+fn compare_images(plain: Bytes, debug: Bytes, marked: Option[Bytes]) -> Result[bool, String] {
     remarks.check_uninstrumented_image(plain)?
     if !remarks.has_remarks_section(debug)? {
         return Error("missing .debug_hirsel_remarks")
@@ -85,8 +97,17 @@ pub fn check_images(plain: Bytes, debug: Bytes, marked: Option[Bytes]) -> Result
         let id = census.matched_debug(plain, debug)?
         !string.is_empty(id)
     }
+    Ok(equal)
+}
+
+pub fn check_images(
+    plain: Bytes,
+    debug: Bytes,
+    marked: Option[Bytes],
+) -> Result[bool, CensusError] {
+    let equal = compare_images(plain, debug, marked) ?=> |why| InvalidImage(why)
     if !equal {
-        return Error("MarkerPerturbed: generated machine code changed")
+        return Error(MarkerPerturbed)
     }
     Ok(equal)
 }
@@ -120,7 +141,27 @@ fn counters(q: std.json.Json) -> Result[model.mine.PmuCounters, String] {
     ))
 }
 
+fn event_kind(event: String) -> Option[model.mine.CostEvent] {
+    match event {
+        "cycles" | "cpu-cycles" | "cycles:u" | "cpu-cycles:u" => Some(Cycles),
+        "instructions" | "instructions:u" => Some(Instructions),
+        _ => None,
+    }
+}
+
+fn identity(data: std.json.Json) -> String {
+    let mut key = string.new()
+    for part in ["file", "line", "col", "kind", "outcome", "reason", "fact", "static", "sites"] {
+        if let Some(value) = std.json.field(data, part) {
+            std.json.push_json(mut key, value)
+        }
+        string.push_char(mut key, '\n')
+    }
+    std.digest.sha256_hex(string.as_bytes(key))
+}
+
 fn hot_site(
+    take id: Option[String],
     cap: costs.Capture,
     function: String,
     take row: Option[costs.CostRow],
@@ -128,23 +169,25 @@ fn hot_site(
 ) -> HotSite {
     let period: f64 = float.from_int(hit.period)
     let total: f64 = float.from_int(cap.total.period)
-    let share = Some(period / total)
-    let event = match string.strip_suffix(cap.event, ":u") {
-        Some(s) => clone(s),
-        None => clone(cap.event),
+    let share = if let Some(cost) = view row && option.is_none(cost.exclusive) {
+        None
+    } else {
+        Some(period / total)
     }
+    let event = event_kind(cap.event)
     let unmapped = option.is_none(row)
     HotSite(
+        site_id: take id,
         function: clone(function),
         row: take row,
         period: hit.period,
         sample_count: hit.samples,
-        cycle_share: if event == "cycles" || event == "cpu-cycles" {
+        cycle_share: if event == Some(Cycles) {
             share
         } else {
             None
         },
-        insn_share: if event == "instructions" {
+        insn_share: if event == Some(Instructions) {
             share
         } else {
             None
@@ -169,6 +212,7 @@ fn residuals(
     cap: costs.Capture,
     residual: costs.Sampled,
     claimed: Weights,
+    leaf_only: bool,
     q: std.json.Json,
     top: Bytes,
 ) -> Result[costs.Sampled, String] {
@@ -219,7 +263,7 @@ fn residuals(
             }
             map.insert(mut seen, clone(name), true)
             budget -= period
-            if period == 0 || period != inclusive {
+            if !leaf_only || period == 0 || period != inclusive {
                 continue
             }
             let mut weight = costs.Sampled(samples: samples, period: period)
@@ -228,7 +272,7 @@ fn residuals(
             }
             if weight.samples > 0 {
                 left = subtract(left, weight)?
-                list.push(mut sites, hot_site(cap, name, None, weight))
+                list.push(mut sites, hot_site(Some("unmapped:\(name)"), cap, name, None, weight))
             }
         }
         Ok(left)
@@ -266,6 +310,29 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             || costs.count(q, "/cpu_enabled")? != 1 {
             return Error("invalid primary event")
         }
+        if let Some(status) = costs.opt_count(q, "/exit_status")? {
+            if status != 0 {
+                return Error("failed profiled workload")
+            }
+        }
+        let mut counted: Option[u64] = None
+        if let Some(Arr(classes)) = std.json.field(q, "cpu_classes") {
+            let mut found = false
+            for c in classes {
+                if field(c, "/event") == Some(clone(cap.event)) {
+                    if found
+                        || costs.count(c, "/total/period")? != cap.total.period
+                        || costs.count(c, "/total/samples")? != cap.total.samples {
+                        return Error("inconsistent primary event totals")
+                    }
+                    found = true
+                    counted = costs.opt_count(c, "/sampling/counted_period")?
+                }
+            }
+            if !found {
+                return Error("missing primary event coverage")
+            }
+        }
         let Some(Arr(rows)) = std.json.pointer(doc, "/result/result/rows") else {
             return Error("missing cost rows")
         }
@@ -287,7 +354,10 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             if row.unplaced > n {
                 return Error("more unmapped sites than emitted sites")
             }
-            unplaced += row.unplaced
+            let Some(sum) = int.checked_add(unplaced, row.unplaced) else {
+                return Error("unmapped site count overflow")
+            }
+            unplaced = sum
             let hit = option.unwrap_or(row.exclusive, costs.Sampled(samples: 0, period: 0))
             if let Some(exclusive) = std.json.pointer(data, "/dynamic/exclusive") {
                 unique(exclusive)?
@@ -323,15 +393,16 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
                 clone(name),
                 costs.Sampled(samples: w.samples + hit.samples, period: w.period + hit.period),
             )
-            list.push(mut sites, hot_site(cap, name, Some(clone(row)), hit))
+            list.push(mut sites, hot_site(Some(identity(data)), cap, name, Some(clone(row)), hit))
         }
         if let Some(report) = view top {
-            if leaf_only {
-                left = residuals(mut sites, cap, left, claimed, q, report)?
-            }
+            left = residuals(mut sites, cap, left, claimed, leaf_only, q, report)?
         }
-        if left.samples != 0 || left.period != 0 {
-            list.push(mut sites, hot_site(cap, "[unmapped]", None, left))
+        if left.samples == 0 && left.period != 0 {
+            return Error("unclaimed period without samples")
+        }
+        if left.samples != 0 {
+            list.push(mut sites, hot_site(None, cap, "[unmapped]", None, left))
         }
         Ok(Profile(
             image_digest: take digest,
@@ -340,7 +411,9 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             event: clone(cap.event),
             total: cap.total,
             lost_samples: costs.opt_count(q, "/samples_lost")?,
+            verdict: field(q, "/verdict"),
             warnings: clone(cap.warnings),
+            counted_period: counted,
             counters: counters(q)?,
             rows: list.len(cap.rows),
             unmapped_sites: unplaced,
@@ -355,14 +428,97 @@ pub fn join_costs(
     marked: Option[Bytes],
     raw: Bytes,
     top: Option[Bytes],
-) -> Result[Mining, String] {
+) -> Result[Mining, CensusError] {
     let equal = check_images(plain, debug, marked)?
-    let profile = prof_costs(raw, top)?
+    let profile = prof_costs(raw, top) ?=> |why| InvalidCosts(why)
+    let id = census.build_id(plain) ?=> |why| InvalidImage(why)
     if profile.image_digest != std.digest.sha256_hex(plain)
-        || profile.build_id != census.build_id(plain)?
+        || profile.build_id != id
         || profile.sidecar_digest != Some(std.digest.sha256_hex(debug)) {
-        return Error("prof costs does not match the timing image and sidecar")
+        return Error(InvalidCosts("prof costs does not match the timing image and sidecar"))
     }
-    let image = census.census_elf(plain, census.dwarf_functions(debug)?)?
+    let ranges = census.dwarf_functions(debug) ?=> |why| InvalidImage(why)
+    let image = census.census_elf(plain, ranges) ?=> |why| InvalidImage(why)
     Ok(Mining(profile: take profile, image: take image, markers_equal: equal))
+}
+
+pub fn cost_profile(p: Profile) -> Result[model.mine.CostProfile, String] {
+    let Some(event) = event_kind(p.event) else {
+        return Error("ranking needs cycles or instructions, got \(p.event)")
+    }
+    let Some(lost) = p.lost_samples else {
+        return Error("profile does not report sample losses")
+    }
+    let mut sites: List[model.mine.CostSite] = []
+    for site in p.sites {
+        // The model derives the aggregate remainder once from total minus identified sites.
+        let Some(id) = site.site_id else {
+            continue
+        }
+        let mut cost = model.mine.CostSite(
+            site_id: clone(id),
+            function: clone(site.function),
+            col: 0,
+            remark: None,
+            unmapped_sites: 0,
+            exclusive: Some(model.mine.CostSamples(
+                samples: site.sample_count,
+                period: site.period,
+            )),
+        )
+        if let Some(row) = site.row {
+            let Some(line) = int.try_narrow::[u64, u32](row.line) else {
+                return Error("invalid cost line")
+            }
+            cost.col = row.col
+            cost.unmapped_sites = row.unplaced
+            if option.is_none(row.exclusive) {
+                cost.exclusive = None
+            }
+            cost
+                .remark = Some(model.mine.RemarkEvidence(
+                key: model.mine.RemarkKey(
+                    pass: clone(row.kind),
+                    reason: option.unwrap_or(clone(row.reason), clone(row.outcome)),
+                    file: clone(row.file),
+                    line: line,
+                    function: clone(site.function),
+                ),
+                static_count: row.places,
+            ))
+        }
+        list.push(mut sites, take cost)
+    }
+    Ok(model.mine.CostProfile(
+        event: event,
+        total: model.mine.CostSamples(samples: p.total.samples, period: p.total.period),
+        lost_samples: lost,
+        truncated: false,
+        sites: take sites,
+    ))
+}
+
+pub fn findings(
+    run: Mining,
+    comparison: model.mine.PeerComparison,
+) -> Result[List[model.mine.JoinedFinding], String] {
+    let mut measured = clone(comparison)
+    measured.receipt.pmu = model.mine.pmu(run.profile.counters)
+    let mut out = model.mine.from_costs(measured, cost_profile(run.profile)?, run.markers_equal)?
+    let mut functions: Map[String, Option[u64]] = map.new()
+    for i in 0u64 .. list.len(run.image.functions) {
+        let name = view run.image.functions[i].function.name
+        let index = if map.contains(functions, name) {
+            None
+        } else {
+            Some(i)
+        }
+        map.put(mut functions, clone(name), index)
+    }
+    for i in 0u64 .. list.len(out) {
+        if let Some(Some(at)) = map.get(functions, out[i].function) {
+            out[i].census = run.image.functions[at].structural
+        }
+    }
+    Ok(take out)
 }
