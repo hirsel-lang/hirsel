@@ -244,6 +244,7 @@ fn tighten_with(
     if any & PACK_OP != 0 {
         forward_pack_scratch(mut p, mut ins, mut scratch)
     }
+    drop_unread_constants(mut p, mut ins, machine.R15, true)
     if any & ZERO_WORD != 0 {
         lift_zeros(mut p, kinds)
         if any & BIT_RESULT != 0 {
@@ -2139,6 +2140,7 @@ fn compact_jumps(mut p: machine.Plan) {
 
 // Whether block `t` starts by adding a register to a sum of two that block `i` made. An access
 // takes two registers, so apart the second addition still folds into it and joined neither does.
+// A sum compared at once asks for a carry and is no address.
 fn splits_sum(p: machine.Plan, i: u64, t: u64) -> bool {
     let next = view p.blocks[t].ops
     let mut at = past(next, 0)
@@ -2155,6 +2157,15 @@ fn splits_sum(p: machine.Plan, i: u64, t: u64) -> bool {
     }
     let machine.Arith(op: machine.Add, dst: d, src: s) = next[at] else {
         return false
+    }
+    let after = past(next, at + 1)
+    if after < list.len(next) {
+        if let machine.Cmp(
+            left: l,
+            right: r,
+        ) = next[after] && (l == d || l == s || r == d || r == s) {
+            return false
+        }
     }
     if parts == 0 {
         parts = reg_bit(d)
@@ -3408,6 +3419,90 @@ fn drop_dead_words(
             // local transfer masks. Establish those before reusing them.
             find_live_ins(p, mut ins, mut scratch)
             fresh = true
+        }
+    }
+}
+
+fn read_from(reads: List[bool], t: u64) -> bool {
+    t >= list.len(reads) || reads[t]
+}
+
+// Whether `r` is read again after op `from` of block `i`, given that for the entry of each
+// block and whether a return reads it.
+fn read_after(
+    p: machine.Plan,
+    reads: List[bool],
+    r: u8,
+    returned: bool,
+    i: u64,
+    from: u64,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let bit = reg_bit(r)
+    let mut read = read_from(reads, i + 1)
+    let mut j = list.len(ops)
+    while j > from {
+        j -= 1
+        if silent(ops[j]) {
+            continue
+        }
+        if let machine.Jump(to: t) = ops[j] {
+            read = read_from(reads, t)
+        } else if let machine.Branch(to: t, ..) = ops[j] {
+            read = read || read_from(reads, t)
+        } else if let machine.Ret = ops[j] {
+            read = returned
+        } else if let machine.Trap = ops[j] {
+            read = false
+        } else if let machine.Call(
+            member.Function(_) | member.Runtime(_),
+            _,
+        ) = ops[j] && r == machine.R15 {
+            continue
+        } else {
+            let (used, defs) = reg_effect(p, ops, j)
+            read = used & bit != 0 || read && defs & bit == 0
+            if let machine.TaskGuard(to: t, ..) = ops[j] {
+                read = read || read_from(reads, t)
+            }
+        }
+    }
+    read
+}
+
+// Remove constants in `r` that nothing reads again, where liveness has to assume a reader. It
+// counts every return as one of r11, for a second result, and every call as one of r15, for
+// the context that contained code keeps there. A constant in r15 shows that this plan keeps
+// none, and then a call only gives the register back.
+fn drop_unread_constants(mut p: machine.Plan, mut ins: List[u64], r: u8, returned: bool) {
+    let mut found: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let machine.Imm(dst: d, ..) = p.blocks[i].ops[j] && d == r {
+                list.push(mut found, (i, j))
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return
+    }
+    let mut reads: List[bool] = []
+    list.fill(mut reads, list.len(p.blocks), false)
+    let mut changed = true
+    while changed {
+        changed = false
+        for k in 0u64 .. list.len(reads) {
+            let i = list.len(reads) - 1 - k
+            if !reads[i] && read_after(p, reads, r, returned, i, 0) {
+                reads[i] = true
+                changed = true
+            }
+        }
+    }
+    for (i, j) in found {
+        if !read_after(p, reads, r, returned, i, j + 1) {
+            p.blocks[i].ops[j] = machine.Term
+            list.clear(mut ins)
         }
     }
 }

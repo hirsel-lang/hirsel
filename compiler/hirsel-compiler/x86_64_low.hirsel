@@ -1174,6 +1174,871 @@ fn emit_carry_in(mut a: Asm, t: CarryIn) -> Result[(), EncodeFault] {
     Ok(())
 }
 
+// What a register of a carry chain holds. A node is its place in `ChainWalk.nodes`, and the
+// first sixteen are the words the registers held when the chain began.
+type ChainNode: key =
+    Unknown
+    | Number(u64)
+    // `x` plus `y`, or less it.
+    | Total(sub: bool, x: u64, y: u64)
+    // Whether that one step carries or borrows, as a word.
+    | CarryOf(u64)
+    // Whether either step does, for a total whose left side is a total too.
+    | WholeOf(u64)
+    // That word in the low byte only.
+    | LowOf(u64)
+
+type Operand: key = InRegister(u8) | InFrame(u64) | AsNumber(i32)
+
+type CarryFrom: key = NoCarryIn | FlagIn | OneIn
+
+type ChainStep =
+    Put(dst: u8, src: Operand)
+    | Keep(slot: u64, src: u8)
+    // `dst` = `x` plus or minus `y` and the carry, which leaves its own carry.
+    | Limb(sub: bool, from: CarryFrom, dst: u8, x: Operand, y: Operand)
+    // The carry of `x` less `y`.
+    | Ask(x: Operand, y: Operand)
+    | Flag(dst: u8)
+
+type ChainFlags = NotAsked | Compared(u64, u64) | Carries(u64)
+
+type Chain {
+    end: u64,
+    steps: List[ChainStep],
+}
+
+type ChainWalk {
+    nodes: List[ChainNode],
+    // The node each register holds in the plan, and in the steps so far. They part where a
+    // step would change the carry flag.
+    want: Inline[u64, 16],
+    have: Inline[u64, 16],
+    // Registers a `Put` copied from a place that may still hold the node.
+    copied: u64,
+    cells: List[(u64, u64)],
+    steps: List[ChainStep],
+    // The carry in the flag.
+    flag: Option[u64],
+    asked: ChainFlags,
+    // How many limbs took their carry from the flag.
+    links: u64,
+    opened: bool,
+}
+
+fn chain_node(mut w: ChainWalk, n: ChainNode) -> u64 {
+    for k in 16u64 .. list.len(w.nodes) {
+        if w.nodes[k] == n {
+            return k
+        }
+    }
+    list.push(mut w.nodes, n)
+    list.len(w.nodes) - 1
+}
+
+fn chain_total(mut w: ChainWalk, sub: bool, x: u64, y: u64) -> u64 {
+    let (l, r) = if !sub && y < x {
+        (y, x)
+    } else {
+        (x, y)
+    }
+    chain_node(mut w, Total(sub: sub, x: l, y: r))
+}
+
+fn chain_cell(mut w: ChainWalk, slot: u64) -> u64 {
+    for (at, v) in view w.cells {
+        if at == slot {
+            return v
+        }
+    }
+    list.push(mut w.nodes, Unknown)
+    let v = list.len(w.nodes) - 1
+    list.push(mut w.cells, (slot, v))
+    v
+}
+
+fn chain_number(mut w: ChainWalk, n: i32) -> u64 {
+    chain_node(mut w, Number(int.truncate(int.widen::[i32, i64](n))))
+}
+
+fn is_carry(w: ChainWalk, v: u64) -> bool {
+    match w.nodes[v] {
+        CarryOf(_) | WholeOf(_) => true,
+        Number(n) => n <= 1,
+        Unknown | Total(..) | LowOf(_) => false,
+    }
+}
+
+// Where the steps so far leave node `v`, in `near` before another register and in a copy last.
+fn chain_place(w: ChainWalk, v: u64, near: u8) -> Option[Operand] {
+    if let Number(n) = w.nodes[v] {
+        let signed: i64 = int.truncate(n)
+        return Some(AsNumber(int.try_narrow(signed)?))
+    }
+    let near_at: u64 = int.widen(near)
+    let mut spare: Option[Operand] = None
+    let mut first: Option[Operand] = None
+    for r in 0u64 .. 16 {
+        if w.have[r] != v {
+            continue
+        }
+        let here = Some(InRegister(ir.narrow(r)))
+        if w.copied & (1u64 << r) != 0 {
+            if spare == None || r == near_at {
+                spare = here
+            }
+        } else if first == None || r == near_at {
+            first = here
+        }
+    }
+    if first != None {
+        return first
+    }
+    for (slot, held) in view w.cells {
+        if held == v {
+            return Some(InFrame(slot))
+        }
+    }
+    spare
+}
+
+fn chain_held(mut w: ChainWalk, d: u8, v: u64, copied: bool) {
+    w.have[int.widen(d)] = v
+    w.copied = if copied {
+        w.copied | reg_bit(d)
+    } else {
+        w.copied & ~reg_bit(d)
+    }
+}
+
+// The plan writes `v` to `d`. A word the steps have nowhere stays unwritten.
+fn chain_put(mut w: ChainWalk, d: u8, v: u64) {
+    w.want[int.widen(d)] = v
+    if w.have[int.widen(d)] == v {
+        return
+    }
+    if let Some(src) = chain_place(w, v, d) {
+        list.push(mut w.steps, Put(dst: d, src: src))
+        chain_held(mut w, d, v, true)
+    } else if w.flag == Some(v) {
+        list.push(mut w.steps, Flag(dst: d))
+        chain_held(mut w, d, v, false)
+    }
+}
+
+// The carry of `l` less `r`, which is also what a total compared with its own side asks.
+fn chain_below(mut w: ChainWalk, l: u64, r: u64) -> u64 {
+    if let Total(sub: true, x: x, ..) = w.nodes[r] && x == l {
+        return chain_node(mut w, CarryOf(r))
+    }
+    if let Total(sub: false, x: x, y: y) = w.nodes[l] && (x == r || y == r) {
+        return chain_node(mut w, CarryOf(l))
+    }
+    let less = chain_total(mut w, true, l, r)
+    chain_node(mut w, CarryOf(less))
+}
+
+// The carry of a limb from the carries `a` and `b` of its two steps. At most one is set.
+fn chain_whole(mut w: ChainWalk, a: u64, b: u64) -> Option[u64] {
+    for (one, two) in [(a, b), (b, a)] {
+        let (CarryOf(s), CarryOf(t)) = (w.nodes[one], w.nodes[two]) else {
+            return None
+        }
+        let (Total(sub: under, ..), Total(sub: over, x: x, y: y)) = (w.nodes[s], w.nodes[t]) else {
+            return None
+        }
+        if under == over && (x == s && is_carry(w, y) || !over && y == s && is_carry(w, x)) {
+            return Some(chain_node(mut w, WholeOf(t)))
+        }
+    }
+    None
+}
+
+// The plan writes `x` plus or minus `y` to `d`, leaving its flags when `sets`.
+fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, late: bool) -> bool {
+    if !sub {
+        if let Some(whole) = chain_whole(mut w, x, y) {
+            if sets {
+                w.asked = NotAsked
+            }
+            chain_put(mut w, d, whole)
+            return true
+        }
+    }
+    let v = chain_total(mut w, sub, x, y)
+    let own = chain_node(mut w, CarryOf(v))
+    w.want[int.widen(d)] = v
+    if sets {
+        w.asked = Carries(own)
+    }
+    if !w.opened {
+        w.opened = true
+        if late {
+            return true
+        }
+        let (Some(l), Some(r)) = (chain_place(w, x, d), chain_place(w, y, d)) else {
+            return false
+        }
+        list.push(mut w.steps, Limb(sub: sub, from: NoCarryIn, dst: d, x: l, y: r))
+        chain_held(mut w, d, v, false)
+        w.flag = Some(own)
+        return true
+    }
+    let (rest, from) = if w.flag == Some(y) {
+        (x, FlagIn)
+    } else if !sub && w.flag == Some(x) {
+        (y, FlagIn)
+    } else if w.nodes[y] == Number(1) {
+        (x, OneIn)
+    } else if !sub && w.nodes[x] == Number(1) {
+        (y, OneIn)
+    } else {
+        return true
+    }
+    if let Some(l) = chain_place(w, rest, d) {
+        if from == OneIn {
+            return true
+        }
+        list.push(mut w.steps, Limb(sub: sub, from: from, dst: d, x: l, y: AsNumber(0)))
+        w.flag = Some(own)
+    } else {
+        let Total(sub: under, x: p, y: q) = w.nodes[rest] else {
+            return true
+        }
+        if under != sub {
+            return true
+        }
+        let (Some(l), Some(r)) = (chain_place(w, p, d), chain_place(w, q, d)) else {
+            return true
+        }
+        list.push(mut w.steps, Limb(sub: sub, from: from, dst: d, x: l, y: r))
+        let whole = chain_node(mut w, WholeOf(v))
+        w.flag = Some(whole)
+    }
+    chain_held(mut w, d, v, false)
+    w.links += 1
+    true
+}
+
+// Follow op `j`, or say that the chain ends before it.
+fn follow_chain(
+    mut w: ChainWalk,
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    late: bool,
+) -> bool {
+    if let machine.Move(dst: machine.Reg(d), src: s) = ops[j] && d < 16 {
+        let v = match s {
+            machine.Reg(r) => if r < 16 {
+                w.want[int.widen(r)]
+            } else {
+                return false
+            },
+            machine.Slot(slot) => chain_cell(mut w, slot),
+        }
+        chain_put(mut w, d, v)
+        return true
+    }
+    if let machine.Move(dst: machine.Slot(slot), src: machine.Reg(s)) = ops[j] && s < 16 {
+        let v = w.want[int.widen(s)]
+        if w.have[int.widen(s)] != v {
+            return false
+        }
+        let _ = chain_cell(mut w, slot)
+        for k in 0u64 .. list.len(w.cells) {
+            if w.cells[k].0 == slot {
+                w.cells[k] = (slot, v)
+            }
+        }
+        list.push(mut w.steps, Keep(slot: slot, src: s))
+        // A word only the slot held may be gone, so no copy counts on its source.
+        w.copied = 0
+        return true
+    }
+    if let machine.Imm(dst: d, bits: n) = ops[j] && d < 16 {
+        let v = chain_node(mut w, Number(n))
+        chain_put(mut w, d, v)
+        return true
+    }
+    if let machine.Arith(op: ao, dst: d, src: s) = ops[j] && d < 16 && s < 16 {
+        let x = w.want[int.widen(d)]
+        let y = w.want[int.widen(s)]
+        if ao == machine.Or && w.opened {
+            let Some(whole) = chain_whole(mut w, x, y) else {
+                return false
+            }
+            w.asked = NotAsked
+            chain_put(mut w, d, whole)
+            return true
+        }
+        if ao != machine.Add && ao != machine.Sub {
+            return false
+        }
+        return chain_sum(mut w, d, ao == machine.Sub, x, y, true, late)
+    }
+    if let machine.ArithSlot(
+        op: ao,
+        dst: d,
+        slot: slot,
+    ) = ops[j] && d < 16 && (ao == machine.Add || ao == machine.Sub) {
+        let y = chain_cell(mut w, slot)
+        return chain_sum(mut w, d, ao == machine.Sub, w.want[int.widen(d)], y, true, late)
+    }
+    if let machine.ArithImm(
+        op: ao,
+        dst: d,
+        imm: n,
+    ) = ops[j] && d < 16 && (ao == machine.Add || ao == machine.Sub) {
+        let y = chain_number(mut w, n)
+        return chain_sum(mut w, d, ao == machine.Sub, w.want[int.widen(d)], y, true, late)
+    }
+    if let machine.Address(dst: d, at: sum) = ops[j] && d < 16 && sum.base < 16 {
+        let base = w.want[int.widen(sum.base)]
+        let under = sum.offset < 0 && sum.offset > int.I32_MIN
+        let step = chain_number(
+            mut w,
+            if under {
+                -sum.offset
+            } else {
+                sum.offset
+            },
+        )
+        if sum.index == machine.NO_REG {
+            return chain_sum(mut w, d, under, base, step, false, late)
+        }
+        if sum.index >= 16 || sum.shift != 0 {
+            return false
+        }
+        let index = w.want[int.widen(sum.index)]
+        if sum.offset == 0 {
+            return chain_sum(mut w, d, false, base, index, false, late)
+        }
+        if !w.opened {
+            return false
+        }
+        let x = chain_total(mut w, false, base, index)
+        return chain_sum(mut w, d, under, x, step, false, late)
+    }
+    if let machine.Cmp(left: l, right: r) = ops[j] && w.opened {
+        w.asked = Compared(w.want[int.widen(l)], w.want[int.widen(r)])
+        return true
+    }
+    if let machine.CmpSlot(reg: r, slot: slot, first: first) = ops[j] && w.opened {
+        let x = w.want[int.widen(r)]
+        let y = chain_cell(mut w, slot)
+        w.asked = if first {
+            Compared(y, x)
+        } else {
+            Compared(x, y)
+        }
+        return true
+    }
+    if let machine.CmpImm(left: l, imm: n) = ops[j] && w.opened {
+        let y = chain_number(mut w, n)
+        w.asked = Compared(w.want[int.widen(l)], y)
+        return true
+    }
+    if let machine.SetBit(cond: c, dst: d) = ops[j] && d < 16 {
+        let bit = match w.asked {
+            NotAsked => return false,
+            Compared(l, r) => if c == machine.Below {
+                chain_below(mut w, l, r)
+            } else if c == machine.Above {
+                chain_below(mut w, r, l)
+            } else {
+                return false
+            },
+            Carries(v) => if c == machine.Below {
+                v
+            } else {
+                return false
+            },
+        }
+        let whole = is_carry(w, w.want[int.widen(d)]) || bits_clear(p, ops, j, d, ~255u64)
+        if whole {
+            chain_put(mut w, d, bit)
+        } else {
+            let low = chain_node(mut w, LowOf(bit))
+            w.want[int.widen(d)] = low
+        }
+        return true
+    }
+    if let machine.Extend(dst: d, src: s, width: 1, signed: false) = ops[j] && d < 16 && s < 16 {
+        let v = w.want[int.widen(s)]
+        if let LowOf(bit) = w.nodes[v] {
+            chain_put(mut w, d, bit)
+            return true
+        }
+        if is_carry(w, v) {
+            chain_put(mut w, d, v)
+            return true
+        }
+    }
+    false
+}
+
+// The register op `j` changes by adding or subtracting a word.
+fn steps_word(o: machine.Op) -> Option[u8] {
+    if let machine.Arith(op: ao, dst: d, ..)
+        | machine.ArithSlot(op: ao, dst: d, ..)
+        | machine.ArithImm(
+            op: ao,
+            dst: d,
+            ..,
+        ) = o && d < 16 && (ao == machine.Add || ao == machine.Sub) {
+        return Some(d)
+    }
+    None
+}
+
+fn opens_chain(o: machine.Op) -> bool {
+    if let machine.Address(dst: d, at: sum) = o {
+        return d < 16 && sum.shift == 0
+    }
+    if let machine.Cmp(..) | machine.CmpSlot(..) | machine.CmpImm(..) = o {
+        return true
+    }
+    steps_word(o) != None
+}
+
+// The question a carry chain that begins at op `j` first asks: a sum, the copy of a word that
+// starts one, or a comparison, with an answer that is a carry soon after it.
+fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.Cond] {
+    let copied = if let machine.Move(dst: machine.Reg(d), src: _) = ops[j] {
+        let at = past(ops, j + 1)
+        d < 16 && at < limit && steps_word(ops[at]) == Some(d)
+    } else {
+        false
+    }
+    if !copied && !opens_chain(ops[j]) {
+        return None
+    }
+    let mut at = j
+    for _ in 0u64 .. 12 {
+        at = past(ops, at + 1)
+        if at >= limit {
+            return None
+        }
+        if let machine.SetBit(cond: c, ..) = ops[at] {
+            if c == machine.Below || c == machine.Above {
+                return Some(c)
+            }
+            return None
+        }
+        if let machine.Move(..) | machine.Imm(..) = ops[at] {
+            continue
+        }
+        if !opens_chain(ops[at]) {
+            return None
+        }
+    }
+    None
+}
+
+fn operand_bit(o: Operand) -> u64 {
+    match o {
+        InRegister(r) => reg_bit(r),
+        InFrame(_) | AsNumber(_) => 0,
+    }
+}
+
+// The registers a step reads and the one it writes.
+fn step_effect(s: ChainStep) -> (u64, u64) {
+    match s {
+        Put(dst: d, src: x) => (operand_bit(x), reg_bit(d)),
+        Keep(src: r, ..) => (reg_bit(r), 0),
+        Limb(dst: d, x: x, y: y, ..) => (operand_bit(x) | operand_bit(y), reg_bit(d)),
+        Ask(x: x, y: y) => (operand_bit(x) | operand_bit(y), 0),
+        Flag(dst: d) => (0, reg_bit(d)),
+    }
+}
+
+fn renamed(o: Operand, from: u8, to: u8) -> Operand {
+    if o == InRegister(from) {
+        InRegister(to)
+    } else {
+        o
+    }
+}
+
+// The steps `count` first leave, but for the words nothing reads, with registers `live` after.
+fn needed_steps(steps: List[ChainStep], count: u64, live: u64) -> List[ChainStep] {
+    let mut kept: List[ChainStep] = []
+    let mut need = live
+    let mut k = count
+    while k > 0 {
+        k -= 1
+        let (reads, writes) = step_effect(steps[k])
+        if let Put(..) | Flag(..) = steps[k] && need & writes == 0 {
+            continue
+        }
+        need = (need & ~writes) | reads
+        list.push(mut kept, steps[k])
+    }
+    let mut out: List[ChainStep] = []
+    while let Some(s) = list.pop(mut kept) {
+        list.push(mut out, s)
+    }
+    take out
+}
+
+// Give the word a step makes the register that a later copy moves it to.
+fn land_steps(mut steps: List[ChainStep], live: u64) {
+    let mut c = 0u64
+    while c < list.len(steps) {
+        let at = c
+        c += 1
+        let Put(dst: d, src: InRegister(s)) = steps[at] else {
+            continue
+        }
+        let mut need = live
+        for k in 0u64 .. list.len(steps) - at - 1 {
+            let (reads, writes) = step_effect(steps[list.len(steps) - 1 - k])
+            need = (need & ~writes) | reads
+        }
+        if need & reg_bit(s) != 0 {
+            continue
+        }
+        let mut made: Option[u64] = None
+        let mut k = at
+        while k > 0 {
+            k -= 1
+            let (reads, writes) = step_effect(steps[k])
+            if writes == reg_bit(s) {
+                made = Some(k)
+                break
+            }
+            if (reads | writes) & reg_bit(d) != 0 {
+                break
+            }
+        }
+        let Some(first) = made else {
+            continue
+        }
+        let first_step = match steps[first] {
+            Put(src: x, ..) => Put(dst: d, src: x),
+            Flag(..) => Flag(dst: d),
+            Limb(sub: sub, from: from, x: x, y: y, ..) => {
+                if sub && y == InRegister(d) && x != y {
+                    continue
+                }
+                Limb(sub: sub, from: from, dst: d, x: x, y: y)
+            }
+            Keep(..) | Ask(..) => continue,
+        }
+        steps[first] = first_step
+        for k in first + 1 .. at {
+            steps[k] = match steps[k] {
+                Put(dst: to, src: x) => Put(dst: to, src: renamed(x, s, d)),
+                Keep(slot: slot, src: r) => Keep(
+                    slot: slot,
+                    src: if r == s {
+                        d
+                    } else {
+                        r
+                    },
+                ),
+                Limb(
+                    sub: sub,
+                    from: from,
+                    dst: to,
+                    x: x,
+                    y: y,
+                ) => Limb(sub: sub, from: from, dst: to, x: renamed(x, s, d), y: renamed(y, s, d)),
+                Ask(x: x, y: y) => Ask(x: renamed(x, s, d), y: renamed(y, s, d)),
+                Flag(dst: to) => Flag(dst: to),
+            }
+        }
+        for k in at + 1 .. list.len(steps) {
+            steps[k - 1] = steps[k]
+        }
+        let rest = list.len(steps) - 1
+        list.truncate(mut steps, rest)
+        c = at
+    }
+}
+
+// The operands of a limb in the order that keeps its destination's old word, if one does.
+fn limb_sides(sub: bool, dst: u8, x: Operand, y: Operand) -> Option[(Operand, Operand)] {
+    let to = InRegister(dst)
+    if x == to || y != to {
+        return Some((x, y))
+    }
+    if sub {
+        None
+    } else {
+        Some((y, x))
+    }
+}
+
+// The most bytes of an instruction on a register and `o`.
+fn operand_bytes(o: Operand) -> u64 {
+    match o {
+        InRegister(_) => 3,
+        InFrame(_) => 8,
+        AsNumber(n) => if short_imm(n) {
+            4
+        } else {
+            7
+        },
+    }
+}
+
+// The instructions of a step and the most bytes they take, if it has any.
+fn step_cost(s: ChainStep) -> Option[(u64, u64)] {
+    match s {
+        Put(src: x, ..) => Some((
+            1,
+            match x {
+                InRegister(_) | InFrame(_) => operand_bytes(x),
+                AsNumber(_) => 7,
+            },
+        )),
+        Keep(..) => Some((1, 8)),
+        Flag(..) => Some((2, 8)),
+        Ask(x: AsNumber(_), ..) | Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) => None,
+        Ask(x: InFrame(_), y: InRegister(_)) => Some((1, 8)),
+        Ask(x: InRegister(_), y: y) => Some((1, operand_bytes(y))),
+        Limb(sub: sub, from: from, dst: d, x: x, y: y) => {
+            let (l, r) = limb_sides(sub, d, x, y)?
+            let mut insns = 1u64
+            let mut room = operand_bytes(r)
+            if l != InRegister(d) {
+                let (more, wide) = step_cost(Put(dst: d, src: l))?
+                insns += more
+                room += wide
+            }
+            if from == OneIn {
+                insns += 1
+                room += 4
+            }
+            Some((insns, room))
+        }
+    }
+}
+
+// Whether `o` works on a word of the chain. One that only copies another word is left to
+// the ops after the chain, which may take it in.
+fn chain_word(w: ChainWalk, o: machine.Op) -> bool {
+    if let machine.Imm(..) = o {
+        return false
+    }
+    if let machine.Move(dst: machine.Reg(d), ..) = o {
+        return match w.nodes[w.want[int.widen(d)]] {
+            Total(..) | CarryOf(_) | WholeOf(_) => true,
+            Unknown | Number(_) | LowOf(_) => false,
+        }
+    }
+    true
+}
+
+// The chain of limbs that begins at op `j` and takes every carry but the first from the flag,
+// when that is shorter than the plan's own words for the carries.
+fn carry_chain(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    at: At,
+    limit: u64,
+    asked: machine.Cond,
+) -> Option[Chain] {
+    let ops = view p.blocks[at.block].ops
+    for late in [false, true] {
+        let mut w = ChainWalk(
+            nodes: [],
+            want: [0; 16],
+            have: [0; 16],
+            copied: 0,
+            cells: [],
+            steps: [],
+            flag: None,
+            asked: NotAsked,
+            links: 0,
+            opened: false,
+        )
+        for r in 0u64 .. 16 {
+            list.push(mut w.nodes, Unknown)
+            w.want[r] = r
+            w.have[r] = r
+        }
+        let mut best: Option[(u64, u64)] = None
+        let mut j = at.op
+        for n in 0u64 .. 128 {
+            j = if n == 0 {
+                j
+            } else {
+                past(ops, j + 1)
+            }
+            if j >= limit || n == 24 && w.links == 0 {
+                break
+            }
+            if n == 0 && !late && steps_word(ops[j]) == None {
+                if let Some((x, y)) = compared_places(ops[j]) {
+                    let (l, r) = if asked == machine.Above {
+                        (y, x)
+                    } else {
+                        (x, y)
+                    }
+                    let left = chain_operand(mut w, l)
+                    let right = chain_operand(mut w, r)
+                    w.opened = true
+                    w.asked = if asked == machine.Above {
+                        Compared(right, left)
+                    } else {
+                        Compared(left, right)
+                    }
+                    let less = chain_below(mut w, left, right)
+                    w.flag = Some(less)
+                    list.push(mut w.steps, Ask(x: l, y: r))
+                    continue
+                }
+            }
+            if !follow_chain(mut w, p, ops, j, late) {
+                break
+            }
+            if w.links == 0 || !chain_word(w, ops[j]) || !flags_dead(ops, j) {
+                continue
+            }
+            let live = live_at(p, ins, mut tail, at.block, j + 1)
+            let mut agrees = true
+            for r in 0u64 .. 16 {
+                if live & (1u64 << r) != 0 && w.want[r] != w.have[r] {
+                    agrees = false
+                    break
+                }
+            }
+            if agrees {
+                best = Some((j + 1, list.len(w.steps)))
+            }
+        }
+        let Some((end, count)) = best else {
+            continue
+        }
+        let live = live_at(p, ins, mut tail, at.block, end)
+        let mut steps = needed_steps(w.steps, count, live)
+        land_steps(mut steps, live)
+        let mut plan_insns = 0u64
+        let mut plan_bytes = 0u64
+        for k in at.op .. end {
+            if !silent(ops[k]) {
+                plan_insns += 1
+                plan_bytes += op_max_bytes(ops[k])
+            }
+        }
+        let mut insns = 0u64
+        let mut room = 0u64
+        let mut fits = true
+        for s in view steps {
+            if let Some((n, size)) = step_cost(s) {
+                insns += n
+                room += size
+            } else {
+                fits = false
+            }
+        }
+        if fits && insns < plan_insns && room <= plan_bytes {
+            return Some(Chain(end: end, steps: take steps))
+        }
+    }
+    None
+}
+
+fn compared_places(o: machine.Op) -> Option[(Operand, Operand)] {
+    if let machine.Cmp(left: l, right: r) = o {
+        return Some((InRegister(l), InRegister(r)))
+    }
+    if let machine.CmpSlot(reg: r, slot: slot, first: first) = o {
+        return Some(
+            if first {
+                (InFrame(slot), InRegister(r))
+            } else {
+                (InRegister(r), InFrame(slot))
+            },
+        )
+    }
+    if let machine.CmpImm(left: l, imm: n) = o {
+        return Some((InRegister(l), AsNumber(n)))
+    }
+    None
+}
+
+fn chain_operand(mut w: ChainWalk, o: Operand) -> u64 {
+    match o {
+        InRegister(r) => w.want[int.widen(r)],
+        InFrame(slot) => chain_cell(mut w, slot),
+        AsNumber(n) => chain_number(mut w, n),
+    }
+}
+
+// `opcode` or group `group` of an instruction with register `r` and operand `o`.
+fn operand_op(
+    mut a: Asm,
+    at: At,
+    opcode: u8,
+    group: u8,
+    r: u8,
+    o: Operand,
+) -> Result[(), EncodeFault] {
+    match o {
+        InRegister(s) => reg_op(mut a, opcode, r, s),
+        InFrame(slot) => frame_op(mut a, at, opcode, r, slot),
+        AsNumber(n) => adjust(mut a, r, group, n),
+    }
+}
+
+// `dst` = `src`, leaving the flags alone.
+fn put_operand(mut a: Asm, at: At, dst: u8, src: Operand) -> Result[(), EncodeFault] {
+    match src {
+        InRegister(s) => if s == dst {
+            Ok(())
+        } else {
+            reg_op(mut a, 0x89, s, dst)
+        },
+        InFrame(slot) => frame_op(mut a, at, 0x8B, dst, slot),
+        AsNumber(n) => {
+            low_op(mut a, [0xC7], 0, dst, n < 0, false)?
+            le32(mut a, int.truncate(n))
+        }
+    }
+}
+
+fn emit_chain(mut a: Asm, at: At, steps: List[ChainStep]) -> Result[(), EncodeFault] {
+    for s in view steps {
+        match s {
+            Put(dst: d, src: x) => put_operand(mut a, at, d, x)?,
+            Keep(slot: slot, src: r) => frame_op(mut a, at, 0x89, r, slot)?,
+            Flag(dst: d) => {
+                set_bit(mut a, machine.Below, d)?
+                low_op(mut a, [0x0F, 0xB6], d, d, false, true)?
+            }
+            Ask(x: InRegister(l), y: y) => operand_op(mut a, at, 0x3B, 7, l, y)?,
+            Ask(x: InFrame(slot), y: InRegister(r)) => frame_op(mut a, at, 0x39, r, slot)?,
+            Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) | Ask(x: AsNumber(_), ..) => {
+                return Error(Shape(block: at.block, op: at.op))
+            }
+            Limb(sub: sub, from: from, dst: d, x: x, y: y) => {
+                let Some((l, r)) = limb_sides(sub, d, x, y) else {
+                    return Error(Shape(block: at.block, op: at.op))
+                }
+                put_operand(mut a, at, d, l)?
+                if from == OneIn {
+                    // No stack pointer is the greatest word, so this only sets the carry.
+                    adjust(mut a, machine.RSP, 7, -1)?
+                }
+                let (opcode, group): (u8, u8) = match (sub, from == NoCarryIn) {
+                    (false, true) => (0x03, 0),
+                    (false, false) => (0x13, 2),
+                    (true, true) => (0x2B, 5),
+                    (true, false) => (0x1B, 3),
+                }
+                operand_op(mut a, at, opcode, group, d, r)?
+            }
+        }
+    }
+    Ok(())
+}
+
 fn emit_turn(mut a: Asm, t: VariableTurn) -> Result[(), EncodeFault] {
     if t.count != machine.RCX {
         low_op(mut a, [0x89], t.count, machine.RCX, false, false)?
