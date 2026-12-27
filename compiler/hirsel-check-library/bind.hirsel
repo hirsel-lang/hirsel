@@ -1,13 +1,197 @@
-// Writes a kit's `hirsel-check-library.toolchain`: a u64 length and that many zstd bytes. The
-// input is u64 length framed parts: the kit's compiler identity in hexadecimal, its std
-// capture, then the .hpkg of each toolchain package a library may bind.
+// Writes a kit's `hirsel-check-library.toolchain`: a u64 length and that many bytes.
+// The body is u64-length-framed standalone zstd parts (each with its own XXH64 checksum):
+// part 0 is metadata (compiler identity, std module index, precomputed std internal imports,
+// and std capture order); part 1 is non-std-module capture entries; parts 2..2+M-1 are one
+// frame per std module; part 2+M is the toolchain .hpkg packages.
 
 fn put_part(mut out: Bytes, part: Bytes) {
     list.put_word_le(mut out, list.len(part))
     list.append(mut out, part)
 }
 
+fn put_u32(mut out: Bytes, n: u32) {
+    list.put_word_le(mut out, n)
+}
+
+fn put_bytes32(mut out: Bytes, data: Bytes) {
+    put_u32(mut out, int.narrow(list.len(data)))
+    list.append(mut out, data)
+}
+
+fn read_bytes32(raw: Bytes, mut at: u64) -> Option[Bytes] {
+    if list.len(raw) - at < 4 {
+        return None
+    }
+    let n: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    if n > list.len(raw) - at {
+        return None
+    }
+    at += n
+    Some(clone(list.slice(raw, at - n, at)))
+}
+
+fn hdata_literal(doc: source.hdata.Document, id: source.hdata.NodeId) -> Option[String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind != source.hdata.LITERAL {
+        return None
+    }
+    let span = source.lex.span_of(source.hdata.token(doc, n.token))
+    let start: u64 = int.widen(span.start)
+    let text = string.view_utf8(list.slice(doc.source, start, source.lex.end(span)))?
+    let inner = string.strip_suffix(string.strip_prefix(text, "\"")?, "\"")?
+    Some(clone(inner))
+}
+
+fn std_manifest_modules(take manifest: Bytes) -> Option[Map[String, String]] {
+    let Ok(take doc) = source.hdata.read(take manifest, source.hdata.limits()) else {
+        return None
+    }
+    let root = source.hdata.root()
+    let mut out: Map[String, String] = map.new()
+    for k in 0u32 .. source.hdata.node(doc, root).count {
+        let id = source.hdata.child(doc, root, k)
+        let field = source.hdata.node(doc, id)
+        if field.kind != source.hdata.LABELLED {
+            continue
+        }
+        let span = source.lex.span_of(source.hdata.token(doc, field.token))
+        let label = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
+        if label != b"sources" {
+            continue
+        }
+        let rows = source.hdata.child(doc, id, 0)
+        for i in 0u32 .. source.hdata.node(doc, rows).count {
+            let row = source.hdata.child(doc, rows, i)
+            let file = hdata_literal(doc, source.hdata.child(doc, row, 0))?
+            let module = hdata_literal(doc, source.hdata.child(doc, row, 1))?
+            map.insert(mut out, take file, take module)
+        }
+    }
+    Some(take out)
+}
+
+fn zstd_part(data: Bytes, level: std.zstd.Level) -> Bytes {
+    let mut out: Bytes = []
+    std.zstd.encode(mut out, data, level)
+    take out
+}
+
+fn pack_std(
+    capture: Bytes,
+    compiler: String,
+    level: std.zstd.Level,
+) -> Result[(Bytes, Bytes, List[Bytes]), String] {
+    let mut entries: List[(String, Bytes)] = []
+    let mut names: Map[String, String] = map.new()
+    let mut found_manifest = false
+    let mut at = 0u64
+    while at < list.len(capture) {
+        let Some(path_bytes) = read_bytes32(capture, mut at) else {
+            return Error("truncated std capture")
+        }
+        let Ok(take path) = string.from_utf8(take path_bytes) else {
+            return Error("non-UTF-8 path in std capture")
+        }
+        let Some(body) = read_bytes32(capture, mut at) else {
+            return Error("truncated std capture")
+        }
+        if path == "hirsel.hdata" {
+            let Some(take parsed) = std_manifest_modules(clone(body)) else {
+                return Error("invalid std manifest")
+            }
+            names = take parsed
+            found_manifest = true
+        }
+        list.push(mut entries, (take path, take body))
+    }
+    if !list.is_empty(capture) && !found_manifest {
+        return Error("std capture lacks hirsel.hdata")
+    }
+    let mut module_names: List[String] = []
+    let mut module_index: Map[String, u32] = map.new()
+    let mut module_files: List[List[(String, Bytes)]] = []
+    let mut extra_raw: Bytes = []
+    let mut order: List[(u8, u32, u32)] = []
+    for (path, body) in entries {
+        if path != "hirsel.hdata" {
+            if let Some(module) = map.get(names, path) {
+                let m: u32 = match map.get(module_index, module) {
+                    Some(idx) => idx,
+                    None => {
+                        let idx: u32 = int.narrow(list.len(module_names))
+                        map.insert(mut module_index, clone(module), idx)
+                        list.push(mut module_names, clone(module))
+                        list.push(mut module_files, [])
+                        idx
+                    },
+                }
+                let f: u32 = int.narrow(list.len(module_files[int.widen(m)]))
+                list.push(mut module_files[int.widen(m)], (clone(path), clone(body)))
+                list.push(mut order, (1u8, m, f))
+                continue
+            }
+        }
+        put_bytes32(mut extra_raw, string.as_bytes(path))
+        put_bytes32(mut extra_raw, body)
+        list.push(mut order, (0u8, 0u32, 0u32))
+    }
+    let mut mod_slots: Map[String, List[u64]] = map.new()
+    for m in 0u64 .. list.len(module_names) {
+        map.insert(mut mod_slots, clone(module_names[m]), [m])
+    }
+    let mut meta_raw: Bytes = []
+    put_bytes32(mut meta_raw, string.as_bytes(compiler))
+    put_u32(mut meta_raw, int.narrow(list.len(module_names)))
+    let mut mod_frames: List[Bytes] = list.with_capacity(list.len(module_names))
+    for m in 0u64 .. list.len(module_names) {
+        put_bytes32(mut meta_raw, string.as_bytes(module_names[m]))
+        let files = view module_files[m]
+        put_u32(mut meta_raw, int.narrow(list.len(files)))
+        let mut needed: Map[String, bool] = map.new()
+        let mut pending: List[u64] = []
+        let mut mod_raw: Bytes = []
+        for (path, body) in files {
+            put_bytes32(mut meta_raw, string.as_bytes(path))
+            put_bytes32(mut mod_raw, body)
+            hcompiler.check.standard_paths(
+                body,
+                map.new(),
+                true,
+                mod_slots,
+                mut needed,
+                mut pending,
+            )
+                ?=> |why| "std@1: \(why)"
+        }
+        let mut imports: List[u32] = []
+        for k in 0u64 .. list.len(module_names) {
+            if k != m && option.is_some(map.get(needed, module_names[k])) {
+                list.push(mut imports, int.narrow(k))
+            }
+        }
+        put_u32(mut meta_raw, int.narrow(list.len(imports)))
+        for imp in imports {
+            put_u32(mut meta_raw, imp)
+        }
+        list.push(mut mod_frames, zstd_part(mod_raw, level))
+    }
+    put_u32(mut meta_raw, int.narrow(list.len(order)))
+    for (kind, a, b) in order {
+        list.push(mut meta_raw, kind)
+        if kind == 1u8 {
+            put_u32(mut meta_raw, a)
+            put_u32(mut meta_raw, b)
+        }
+    }
+    Ok((zstd_part(meta_raw, level), zstd_part(extra_raw, level), take mod_frames))
+}
+
 fn bound(data: Bytes) -> Result[Bytes, String] {
+    bound_with_level(data, option.unwrap(std.zstd.checked_level(19)))
+}
+
+fn bound_with_level(data: Bytes, level: std.zstd.Level) -> Result[Bytes, String] {
     let mut parts: List[Bytes] = []
     let mut at = 0u64
     while at < list.len(data) {
@@ -32,9 +216,8 @@ fn bound(data: Bytes) -> Result[Bytes, String] {
         policy: source.content.policy(source.content.Release(major: 0, minor: 0, patch: 0)),
         toolchain_head: true,
     )
-    let mut raw: Bytes = []
-    put_part(mut raw, string.as_bytes(compiler))
-    put_part(mut raw, parts[1])
+    let (take meta_zstd, take extra_zstd, take mod_frames) = pack_std(parts[1], compiler, level)?
+    let mut packages_raw: Bytes = []
     let mut roots: Map[String, Bytes] = map.new()
     for i in 2u64 .. list.len(parts) {
         let head = source.bundle.named_root(source.bundle.LIBRARY, parts[i])
@@ -50,13 +233,19 @@ fn bound(data: Bytes) -> Result[Bytes, String] {
                 continue
             }
             map.insert(mut roots, take id, clone(lib.root))
-            put_part(mut raw, lib.encoded)
+            put_part(mut packages_raw, lib.encoded)
         }
     }
-    let mut packed: Bytes = []
-    std.zstd.encode(mut packed, raw, option.unwrap(std.zstd.checked_level(19)))
+    let packages_zstd = zstd_part(packages_raw, level)
+    let mut body: Bytes = []
+    put_part(mut body, meta_zstd)
+    put_part(mut body, extra_zstd)
+    for frame in mod_frames {
+        put_part(mut body, frame)
+    }
+    put_part(mut body, packages_zstd)
     let mut out: Bytes = []
-    put_part(mut out, packed)
+    put_part(mut out, body)
     Ok(take out)
 }
 

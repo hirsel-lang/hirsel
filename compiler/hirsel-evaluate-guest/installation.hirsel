@@ -1,6 +1,8 @@
 // What the kit gives this worker: the toolchain file `hirsel-check-library __bind-toolchain`
-// writes, a zstd body of u64 length framed parts. They are the kit's compiler identity in
-// hexadecimal, its std capture, then the .hpkg of each toolchain package a guest may bind.
+// writes, as u64-length-framed standalone zstd parts (each with its own XXH64 checksum):
+// part 0 is metadata (compiler identity, std module index, precomputed std internal imports,
+// and std capture order); part 1 is non-std-module capture entries; parts 2..2+M-1 are one
+// frame per std module; part 2+M is the toolchain .hpkg packages.
 const LIMIT: u64 = 67108864
 
 const WINDOW: u64 = 134217728
@@ -23,13 +25,17 @@ fn parts(raw: Bytes) -> Option[List[Bytes]] {
     Some(take out)
 }
 
-// One u32 length framed field of the capture.
-fn captured(raw: Bytes, mut at: u64) -> Option[Bytes] {
+fn read_u32(raw: Bytes, mut at: u64) -> Option[u32] {
     if list.len(raw) - at < 4 {
         return None
     }
-    let n: u64 = int.widen(list.word_le::[u32](raw, at))
+    let n: u32 = list.word_le(raw, at)
     at += 4
+    Some(n)
+}
+
+fn captured(raw: Bytes, mut at: u64) -> Option[Bytes] {
+    let n: u64 = int.widen(read_u32(raw, mut at)?)
     if n > list.len(raw) - at {
         return None
     }
@@ -37,118 +43,134 @@ fn captured(raw: Bytes, mut at: u64) -> Option[Bytes] {
     Some(clone(list.slice(raw, at - n, at)))
 }
 
-fn literal(doc: source.hdata.Document, id: source.hdata.NodeId) -> Option[String] {
-    let n = source.hdata.node(doc, id)
-    if n.kind != source.hdata.LITERAL {
+fn decode_zstd(frame: Bytes) -> Option[Bytes] {
+    let mut raw: Bytes = []
+    let Ok(_) = std.zstd.decode(mut raw, frame, LIMIT, WINDOW) else {
         return None
     }
-    let span = source.lex.span_of(source.hdata.token(doc, n.token))
-    let start: u64 = int.widen(span.start)
-    let text = string.view_utf8(list.slice(doc.source, start, source.lex.end(span)))?
-    let inner = string.strip_suffix(string.strip_prefix(text, "\"")?, "\"")?
-    Some(clone(inner))
+    Some(take raw)
 }
 
-// The module of each file the std manifest lists.
-fn modules(take manifest: Bytes) -> Option[Map[String, String]] {
-    let Ok(take doc) = source.hdata.read(take manifest, source.hdata.limits()) else {
-        return None
+fn decode_std_module(module: StandardModule) -> Option[List[Bytes]] {
+    let raw = decode_zstd(module.frame)?
+    let expected = list.len(module.paths)
+    let mut out: List[Bytes] = list.with_capacity(expected)
+    let mut at = 0u64
+    for _ in 0u64 .. expected {
+        list.push(mut out, captured(raw, mut at)?)
     }
-    let root = source.hdata.root()
-    let mut out: Map[String, String] = map.new()
-    for k in 0u32 .. source.hdata.node(doc, root).count {
-        let id = source.hdata.child(doc, root, k)
-        let field = source.hdata.node(doc, id)
-        if field.kind != source.hdata.LABELLED {
-            continue
-        }
-        let span = source.lex.span_of(source.hdata.token(doc, field.token))
-        let label = list.slice(doc.source, int.widen(span.start), source.lex.end(span))
-        if label != b"sources" {
-            continue
-        }
-        let rows = source.hdata.child(doc, id, 0)
-        for i in 0u32 .. source.hdata.node(doc, rows).count {
-            let row = source.hdata.child(doc, rows, i)
-            let file = literal(doc, source.hdata.child(doc, row, 0))?
-            let module = literal(doc, source.hdata.child(doc, row, 1))?
-            map.insert(mut out, take file, take module)
-        }
+    if at != list.len(raw) {
+        return None
     }
     Some(take out)
 }
 
-fn standard(capture: Bytes) -> Option[List[StandardSource]] {
-    let mut at = 0u64
-    let mut names: Map[String, String] = map.new()
-    let mut out: List[StandardSource] = []
-    while at < list.len(capture) {
-        let Ok(take path) = string.from_utf8(captured(capture, mut at)?) else {
+fn load_packages(frame: Bytes) -> Option[Map[String, source.library.Library]] {
+    let raw = decode_zstd(frame)?
+    let rows = parts(raw)?
+    let policy = source.content.policy(source.content.Release(major: 0, minor: 0, patch: 0))
+    let mut packages: Map[String, source.library.Library] = map.new()
+    for row in rows {
+        let Ok(
+            take content,
+        ) = source.content.decode_library(row, policy, "toolchain package", true) else {
             return None
         }
-        let text = captured(capture, mut at)?
-        // The manifest is the capture's first file.
-        if path == "hirsel.hdata" {
-            names = modules(take text)?
-            continue
-        }
-        let Some(module) = map.get(names, path) else {
-            continue
-        }
-        list.push(mut out, StandardSource(path: take path, module: clone(module), text: take text))
+        let lib = source.library.Library(
+            root: source.library.id(row),
+            encoded: clone(row),
+            content: take content,
+        )
+        map.insert(mut packages, source.library.identity(lib), take lib)
     }
-    Some(take out)
-}
-
-// The files of each std module, by their place in `standard`.
-fn module_files(standard: List[StandardSource]) -> Map[String, List[u64]] {
-    let mut out: Map[String, List[u64]] = map.new()
-    for i in 0u64 .. list.len(standard) {
-        let mut files = option.unwrap_or(map.remove(mut out, standard[i].module), [])
-        list.push(mut files, i)
-        map.insert(mut out, clone(standard[i].module), take files)
-    }
-    take out
+    Some(take packages)
 }
 
 /// Reads the toolchain file's body. `None` means it is not one.
 pub fn installation(body: Bytes, running: source.content.Release) -> Option[Installation] {
-    let mut raw: Bytes = []
-    let Ok(_) = std.zstd.decode(mut raw, body, LIMIT, WINDOW) else {
+    let rows = parts(body)?
+    if list.len(rows) < 3 {
         return None
     }
-    let rows = parts(raw)?
-    if list.len(rows) < 2 {
-        return None
-    }
-    let compiler = string.view_utf8(rows[0])?
+    let meta = decode_zstd(rows[0])?
+    let mut at = 0u64
+    let compiler_bytes = captured(meta, mut at)?
+    let compiler = string.view_utf8(compiler_bytes)?
     let Ok(take digest) = std.hex.decode_string(compiler) else {
         return None
     }
     if list.len(digest) != 32 {
         return None
     }
-    // The kit fixes every input below, so its compiler identity stands for each of them.
     let mut kit: Inline[u8, 32] = [0; 32]
     for i in 0u64 .. 32 {
         kit[i] = digest[i]
     }
-    let policy = source.content.policy(source.content.Release(major: 0, minor: 0, patch: 0))
-    let mut packages: Map[String, source.library.Library] = map.new()
-    for i in 2u64 .. list.len(rows) {
-        let Ok(
-            take content,
-        ) = source.content.decode_library(rows[i], policy, "toolchain package", true) else {
+    let module_count: u64 = int.widen(read_u32(meta, mut at)?)
+    if list.len(rows) != 3 + module_count {
+        return None
+    }
+    let mut modules: Map[String, u32] = map.new()
+    let mut std_modules: List[StandardModule] = list.with_capacity(module_count)
+    for m in 0u64 .. module_count {
+        let name_bytes = captured(meta, mut at)?
+        let Ok(take name) = string.from_utf8(take name_bytes) else {
             return None
         }
-        let lib = source.library.Library(
-            root: source.library.id(rows[i]),
-            encoded: clone(rows[i]),
-            content: take content,
+        let file_count: u64 = int.widen(read_u32(meta, mut at)?)
+        let mut paths: List[String] = list.with_capacity(file_count)
+        for _ in 0u64 .. file_count {
+            let path_bytes = captured(meta, mut at)?
+            let Ok(take path) = string.from_utf8(take path_bytes) else {
+                return None
+            }
+            list.push(mut paths, take path)
+        }
+        let import_count: u64 = int.widen(read_u32(meta, mut at)?)
+        let mut imports: List[u32] = list.with_capacity(import_count)
+        for _ in 0u64 .. import_count {
+            let imp = read_u32(meta, mut at)?
+            if int.widen(imp) >= module_count {
+                return None
+            }
+            list.push(mut imports, imp)
+        }
+        map.insert(mut modules, clone(name), int.narrow(m))
+        list.push(
+            mut std_modules,
+            StandardModule(
+                name: take name,
+                paths: take paths,
+                imports: take imports,
+                frame: clone(rows[2 + m]),
+            ),
         )
-        map.insert(mut packages, source.library.identity(lib), take lib)
     }
-    let sources = standard(rows[1])?
+    let capture_count: u64 = int.widen(read_u32(meta, mut at)?)
+    let mut std_order: List[(u32, u32)] = list.with_capacity(capture_count)
+    for _ in 0u64 .. capture_count {
+        if at >= list.len(meta) {
+            return None
+        }
+        let kind = meta[at]
+        at += 1
+        if kind == 0u8 {
+            continue
+        }
+        if kind != 1u8 {
+            return None
+        }
+        let m = read_u32(meta, mut at)?
+        let f = read_u32(meta, mut at)?
+        if int.widen(m) >= module_count
+            || int.widen(f) >= list.len(std_modules[int.widen(m)].paths) {
+            return None
+        }
+        list.push(mut std_order, (m, f))
+    }
+    if at != list.len(meta) {
+        return None
+    }
     Some(Installation(
         running: running,
         environment: hcompiler.closed.GuestEnvironment(
@@ -163,8 +185,9 @@ pub fn installation(body: Bytes, running: source.content.Release) -> Option[Inst
             declared: kit,
             host_functions: kit,
         ),
-        modules: module_files(sources),
-        standard: take sources,
-        packages: take packages,
+        modules: take modules,
+        std_modules: take std_modules,
+        std_order: take std_order,
+        package_frame: clone(rows[2 + module_count]),
     ))
 }

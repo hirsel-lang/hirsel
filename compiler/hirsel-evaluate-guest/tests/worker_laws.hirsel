@@ -125,18 +125,31 @@ fn field(mut out: Bytes, data: Bytes) {
     list.append(mut out, data)
 }
 
-// The toolchain file a kit holds, made from the std library in the checkout.
-fn installed(std_dir: Dir) -> guest_worker.Installation waits {
+fn put_u32(mut out: Bytes, n: u32) {
+    list.put_word_le(mut out, n)
+}
+
+fn zstd_bytes(data: Bytes) -> Bytes {
+    let Some(level) = std.zstd.checked_level(1) else {
+        fail("level")
+    }
+    let mut out: Bytes = []
+    std.zstd.encode(mut out, data, level)
+    take out
+}
+
+fn read_std_sources(std_dir: Dir) -> List[(String, String, Bytes)] waits {
     let mut manifest = string.new()
     let Ok(_) = std.file.read_string(std_dir, mut manifest, "hirsel.hdata") else {
         fail("cannot read the std manifest")
     }
-    let mut capture: Bytes = []
-    field(mut capture, b"hirsel.hdata")
-    field(mut capture, string.as_bytes(manifest))
+    let mut out: List[(String, String, Bytes)] = []
     let mut rest = string.from(manifest)
     while let Some((_, after)) = string.split_once(rest, "        (\"") {
-        let Some((path, following)) = string.split_once(after, "\"") else {
+        let Some((path, mid)) = string.split_once(after, "\", \"") else {
+            fail("a source row lacks module")
+        }
+        let Some((module, following)) = string.split_once(mid, "\"") else {
             fail("a source row does not end")
         }
         if string.ends_with(path, ".hirsel") {
@@ -144,19 +157,102 @@ fn installed(std_dir: Dir) -> guest_worker.Installation waits {
             let Ok(_) = std.file.read_string(std_dir, mut body, path) else {
                 fail("cannot read \(path)")
             }
-            field(mut capture, string.as_bytes(path))
-            field(mut capture, string.as_bytes(body))
+            list.push(
+                mut out,
+                (string.from(path), string.from(module), string.into_bytes(take body)),
+            )
         }
         rest = string.from(following)
     }
-    let mut raw: Bytes = []
-    part(mut raw, b"0101010101010101010101010101010101010101010101010101010101010101")
-    part(mut raw, capture)
-    let Some(level) = std.zstd.checked_level(1) else {
-        fail("level")
+    take out
+}
+
+fn pack_toolchain_body(sources: List[(String, String, Bytes)], packages: List[Bytes]) -> Bytes {
+    let mut module_names: List[String] = []
+    let mut module_index: Map[String, u32] = map.new()
+    let mut module_files: List[List[(String, Bytes)]] = []
+    let mut order: List[(u32, u32)] = []
+    for (path, module, body) in sources {
+        let m: u32 = match map.get(module_index, module) {
+            Some(idx) => idx,
+            None => {
+                let idx: u32 = int.narrow(list.len(module_names))
+                map.insert(mut module_index, clone(module), idx)
+                list.push(mut module_names, clone(module))
+                list.push(mut module_files, [])
+                idx
+            },
+        }
+        let f: u32 = int.narrow(list.len(module_files[int.widen(m)]))
+        list.push(mut module_files[int.widen(m)], (clone(path), clone(body)))
+        list.push(mut order, (m, f))
     }
-    let mut file: Bytes = []
-    std.zstd.encode(mut file, raw, level)
+    let mut mod_slots: Map[String, List[u64]] = map.new()
+    for m in 0u64 .. list.len(module_names) {
+        map.insert(mut mod_slots, clone(module_names[m]), [m])
+    }
+    let mut meta_raw: Bytes = []
+    field(mut meta_raw, b"0101010101010101010101010101010101010101010101010101010101010101")
+    put_u32(mut meta_raw, int.narrow(list.len(module_names)))
+    let mut mod_frames: List[Bytes] = list.with_capacity(list.len(module_names))
+    for m in 0u64 .. list.len(module_names) {
+        field(mut meta_raw, string.as_bytes(module_names[m]))
+        let files = view module_files[m]
+        put_u32(mut meta_raw, int.narrow(list.len(files)))
+        let mut needed: Map[String, bool] = map.new()
+        let mut pending: List[u64] = []
+        let mut mod_raw: Bytes = []
+        for (path, body) in files {
+            field(mut meta_raw, string.as_bytes(path))
+            field(mut mod_raw, body)
+            let Ok(
+                (),
+            ) = hcompiler.check.standard_paths(
+                body,
+                map.new(),
+                true,
+                mod_slots,
+                mut needed,
+                mut pending,
+            ) else {
+                fail("standard_paths failed for \(path)")
+            }
+        }
+        let mut imports: List[u32] = []
+        for k in 0u64 .. list.len(module_names) {
+            if k != m && option.is_some(map.get(needed, module_names[k])) {
+                list.push(mut imports, int.narrow(k))
+            }
+        }
+        put_u32(mut meta_raw, int.narrow(list.len(imports)))
+        for imp in imports {
+            put_u32(mut meta_raw, imp)
+        }
+        list.push(mut mod_frames, zstd_bytes(mod_raw))
+    }
+    put_u32(mut meta_raw, int.narrow(list.len(order)))
+    for (m, f) in order {
+        list.push(mut meta_raw, 1u8)
+        put_u32(mut meta_raw, m)
+        put_u32(mut meta_raw, f)
+    }
+    let mut packages_raw: Bytes = []
+    for pkg in packages {
+        part(mut packages_raw, pkg)
+    }
+    let mut body: Bytes = []
+    part(mut body, zstd_bytes(meta_raw))
+    part(mut body, zstd_bytes(b""))
+    for frame in mod_frames {
+        part(mut body, frame)
+    }
+    part(mut body, zstd_bytes(packages_raw))
+    take body
+}
+
+// The toolchain file a kit holds, made from the std library in the checkout.
+fn installed(std_dir: Dir) -> guest_worker.Installation waits {
+    let file = pack_toolchain_body(read_std_sources(std_dir), [])
     let running = source.content.Release(major: 0, minor: 0, patch: 0)
     let Some(take app) = guest_worker.installation(file, running) else {
         fail("the toolchain file does not read")

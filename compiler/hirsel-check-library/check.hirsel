@@ -4,11 +4,20 @@ const WINDOW: u64 = 134217728
 
 const STANDARD: String = "std@1"
 
+type PackedStd {
+    extra_frame: Bytes,
+    module_paths: List[List[String]],
+    module_frames: List[Bytes],
+    order: List[(u8, u32, u32)],
+}
+
 /// The kit's compiler identity, std capture and the packages a library may bind.
 type Toolchain {
     compiler: String,
     standard: Bytes,
-    packages: List[source.library.Library]
+    packages: List[source.library.Library],
+    packed_std: Option[PackedStd],
+    packed_packages: Option[Bytes],
 }
 
 fn unverified(take why: source.bundle.Refusal, running: String) -> Stop {
@@ -91,42 +100,215 @@ fn release_row(lib: source.library.Library) -> registry.manifest.Library {
     )
 }
 
-/// Decodes the body `bind` wrote. The kit's own packages meet its release, so their minimums
-/// are not compared with it.
-fn toolchain(body: Bytes) -> Toolchain {
-    let policy = source.content.policy(source.content.Release(major: 0, minor: 0, patch: 0))
-    let mut raw: Bytes = []
-    result.unwrap(std.zstd.decode(mut raw, body, LIMIT, WINDOW))
-    let mut parts: List[Bytes] = []
+fn read_u32(raw: Bytes, mut at: u64) -> Option[u32] {
+    if list.len(raw) - at < 4 {
+        return None
+    }
+    let n: u32 = list.word_le(raw, at)
+    at += 4
+    Some(n)
+}
+
+fn body_parts(raw: Bytes) -> Option[List[Bytes]] {
+    let mut out: List[Bytes] = []
     let mut at = 0u64
     while at < list.len(raw) {
+        if list.len(raw) - at < 8 {
+            return None
+        }
         let n: u64 = list.word_le(raw, at)
-        list.push(mut parts, clone(list.slice(raw, at + 8, at + 8 + n)))
-        at += 8 + n
+        at += 8
+        if n > list.len(raw) - at {
+            return None
+        }
+        list.push(mut out, clone(list.slice(raw, at, at + n)))
+        at += n
     }
-    let mut packages: List[source.library.Library] = []
-    while list.len(parts) > 2 {
-        let part = option.unwrap(list.pop(mut parts))
-        let content = result
-            .unwrap(source.content.decode_library(part, policy, "toolchain package", true))
+    Some(take out)
+}
+
+fn decode_zstd(frame: Bytes) -> Option[Bytes] {
+    let mut raw: Bytes = []
+    let Ok(_) = std.zstd.decode(mut raw, frame, LIMIT, WINDOW) else {
+        return None
+    }
+    Some(take raw)
+}
+
+fn parse_toolchain(body: Bytes) -> Option[Toolchain] {
+    let parts = body_parts(body)?
+    if list.len(parts) < 3 {
+        return None
+    }
+    let meta = decode_zstd(parts[0])?
+    let mut at = 0u64
+    let compiler_bytes = read_bytes32(meta, mut at)?
+    let Ok(take compiler) = string.from_utf8(take compiler_bytes) else {
+        return None
+    }
+    let Ok(digest) = std.hex.decode_string(compiler) else {
+        return None
+    }
+    if list.len(digest) != 32 {
+        return None
+    }
+    let module_count: u64 = int.widen(read_u32(meta, mut at)?)
+    if list.len(parts) != 3 + module_count {
+        return None
+    }
+    let mut module_paths: List[List[String]] = list.with_capacity(module_count)
+    for _ in 0u64 .. module_count {
+        let _ = read_bytes32(meta, mut at)?
+        let file_count: u64 = int.widen(read_u32(meta, mut at)?)
+        let mut paths: List[String] = list.with_capacity(file_count)
+        for _ in 0u64 .. file_count {
+            let p_bytes = read_bytes32(meta, mut at)?
+            let Ok(take p) = string.from_utf8(take p_bytes) else {
+                return None
+            }
+            list.push(mut paths, take p)
+        }
+        let import_count: u64 = int.widen(read_u32(meta, mut at)?)
+        for _ in 0u64 .. import_count {
+            let imp: u64 = int.widen(read_u32(meta, mut at)?)
+            if imp >= module_count {
+                return None
+            }
+        }
+        list.push(mut module_paths, take paths)
+    }
+    let capture_count: u64 = int.widen(read_u32(meta, mut at)?)
+    let mut order: List[(u8, u32, u32)] = list.with_capacity(capture_count)
+    for _ in 0u64 .. capture_count {
+        if at >= list.len(meta) {
+            return None
+        }
+        let kind = meta[at]
+        at += 1
+        if kind == 0u8 {
+            list.push(mut order, (0u8, 0u32, 0u32))
+        } else if kind == 1u8 {
+            let m = read_u32(meta, mut at)?
+            let f = read_u32(meta, mut at)?
+            if int.widen(m) >= module_count
+                || int.widen(f) >= list.len(module_paths[int.widen(m)]) {
+                return None
+            }
+            list.push(mut order, (1u8, m, f))
+        } else {
+            return None
+        }
+    }
+    if at != list.len(meta) {
+        return None
+    }
+    let mut module_frames: List[Bytes] = list.with_capacity(module_count)
+    for m in 0u64 .. module_count {
+        list.push(mut module_frames, clone(parts[2 + m]))
+    }
+    Some(Toolchain(
+        compiler: take compiler,
+        standard: [],
+        packages: [],
+        packed_std: Some(PackedStd(
+            extra_frame: clone(parts[1]),
+            module_paths: take module_paths,
+            module_frames: take module_frames,
+            order: take order,
+        )),
+        packed_packages: Some(clone(parts[2 + module_count])),
+    ))
+}
+
+fn toolchain(body: Bytes) -> Result[Toolchain, Stop] {
+    match parse_toolchain(body) {
+        Some(take kit) => Ok(take kit),
+        None => Error(stop(UNAVAILABLE, "the toolchain file is damaged")),
+    }
+}
+
+fn decode_standard(packed: PackedStd) -> Option[Bytes] {
+    let extra_raw = decode_zstd(packed.extra_frame)?
+    let mut extra_entries: List[(Bytes, Bytes)] = []
+    let mut eat = 0u64
+    while eat < list.len(extra_raw) {
+        let p = read_bytes32(extra_raw, mut eat)?
+        let b = read_bytes32(extra_raw, mut eat)?
+        list.push(mut extra_entries, (take p, take b))
+    }
+    let module_count = list.len(packed.module_frames)
+    let mut mod_bodies: List[List[Bytes]] = list.with_capacity(module_count)
+    for m in 0u64 .. module_count {
+        let raw = decode_zstd(packed.module_frames[m])?
+        let expected = list.len(packed.module_paths[m])
+        let mut bodies: List[Bytes] = list.with_capacity(expected)
+        let mut at = 0u64
+        for _ in 0u64 .. expected {
+            list.push(mut bodies, read_bytes32(raw, mut at)?)
+        }
+        if at != list.len(raw) {
+            return None
+        }
+        list.push(mut mod_bodies, take bodies)
+    }
+    let mut out: Bytes = []
+    let mut next_extra = 0u64
+    for (kind, m, f) in packed.order {
+        if kind == 0u8 {
+            if next_extra >= list.len(extra_entries) {
+                return None
+            }
+            put_bytes32(mut out, extra_entries[next_extra].0)
+            put_bytes32(mut out, extra_entries[next_extra].1)
+            next_extra += 1
+        } else {
+            put_bytes32(mut out, string.as_bytes(packed.module_paths[int.widen(m)][int.widen(f)]))
+            put_bytes32(mut out, mod_bodies[int.widen(m)][int.widen(f)])
+        }
+    }
+    if next_extra != list.len(extra_entries) {
+        return None
+    }
+    Some(take out)
+}
+
+fn loaded_standard(kit: Toolchain) -> Result[Bytes, Stop] {
+    match view kit.packed_std {
+        None => Ok(clone(kit.standard)),
+        Some(packed) => match decode_standard(packed) {
+            Some(take raw) => Ok(take raw),
+            None => Error(stop(UNAVAILABLE, "the toolchain file is damaged")),
+        },
+    }
+}
+
+fn decode_packages(frame: Bytes) -> Option[List[source.library.Library]] {
+    let policy = source.content.policy(source.content.Release(major: 0, minor: 0, patch: 0))
+    let raw = decode_zstd(frame)?
+    let rows = body_parts(raw)?
+    let mut packages: List[source.library.Library] = list.with_capacity(list.len(rows))
+    for part in rows {
+        let Ok(
+            take content,
+        ) = source.content.decode_library(part, policy, "toolchain package", true) else {
+            return None
+        }
         list.push(
             mut packages,
             source.library.Library(
                 root: source.library.id(part),
-                encoded: take part,
+                encoded: clone(part),
                 content: take content,
             ),
         )
     }
-    let standard = option.unwrap(list.pop(mut parts))
-    let compiler = result.unwrap(string.from_utf8(option.unwrap(list.pop(mut parts))))
-    Toolchain(compiler: take compiler, standard: take standard, packages: take packages)
+    Some(take packages)
 }
 
 /// Adds the toolchain packages `libraries` reach and reports whether they reach std.
 fn add_toolchain(
     mut libraries: List[source.library.Library],
-    shipped: List[source.library.Library],
+    kit: Toolchain,
 ) -> Result[bool, Stop] {
     let mut owners: Map[String, Bytes] = map.new()
     for lib in libraries {
@@ -139,6 +321,7 @@ fn add_toolchain(
         map.insert(mut owners, take id, clone(lib.root))
     }
     let mut standard = false
+    let mut decoded_packages: Option[List[source.library.Library]] = None
     let mut next = 0u64
     while next < list.len(libraries) {
         let mut wanted: List[(String, Option[Bytes])] = []
@@ -165,6 +348,18 @@ fn add_toolchain(
                     }
                 }
                 continue
+            }
+            if option.is_none(decoded_packages) {
+                if let Some(frame) = view kit.packed_packages {
+                    let Some(take loaded) = decode_packages(frame) else {
+                        return Error(stop(UNAVAILABLE, "the toolchain file is damaged"))
+                    }
+                    decoded_packages = Some(take loaded)
+                }
+            }
+            let shipped = match view decoded_packages {
+                Some(loaded) => loaded,
+                None => view kit.packages,
             }
             let mut found = false
             for lib in shipped {
@@ -282,8 +477,8 @@ fn check(
         list.push(mut rows, release_row(lib))
     }
     registry.manifest.check_history(rows[0].root, rows, history) ?=> |why| rejected(why)
-    let capture = if add_toolchain(mut libraries, kit.packages)? {
-        clone(kit.standard)
+    let capture = if add_toolchain(mut libraries, kit)? {
+        loaded_standard(kit)?
     } else {
         []
     }

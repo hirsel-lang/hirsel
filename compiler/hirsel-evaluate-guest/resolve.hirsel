@@ -1,10 +1,17 @@
+pub type StandardModule {
+    name: String,
+    paths: List[String],
+    imports: List[u32],
+    frame: Bytes,
+}
+
 pub type Installation {
     running: source.content.Release,
     environment: hcompiler.closed.GuestEnvironment,
-    standard: List[StandardSource],
-    // Places in `standard`, by module.
-    modules: Map[String, List[u64]],
-    packages: Map[String, source.library.Library],
+    modules: Map[String, u32],
+    std_modules: List[StandardModule],
+    std_order: List[(u32, u32)],
+    package_frame: Bytes,
 }
 
 pub type ResolveIssue =
@@ -35,20 +42,22 @@ fn published(lib: source.library.Library) -> Inline[u8, 32] {
     std.sha256.finish(hash)
 }
 
-// The generated adapter is among `files`. Its std.guest.adapt call starts discovery
-// even when the submitted sources name no std modules.
 fn named_modules(
     files: List[hcompiler.closed.GuestSource],
     packages: List[source.syntax.Package],
     installation: Installation,
-) -> Result[Map[String, bool], ResolveIssue] {
-    let modules = view installation.modules
+) -> Result[List[bool], ResolveIssue] {
     for name in ["guest", "codec"] {
-        if option.is_none(map.get(modules, name)) {
+        if option.is_none(map.get(installation.modules, name)) {
             return Error(Service("installed std@1: missing \(name)"))
         }
     }
-    let mut needed: Map[String, bool] = map.new()
+    let module_count = list.len(installation.std_modules)
+    let mut slots: Map[String, List[u64]] = map.new()
+    for m in 0u64 .. module_count {
+        map.insert(mut slots, clone(installation.std_modules[m].name), [m])
+    }
+    let mut needed_names: Map[String, bool] = map.new()
     let mut pending: List[u64] = []
     for row in 0u64 .. list.len(packages) {
         let mut aliases: Map[String, bool] = map.new()
@@ -57,23 +66,39 @@ fn named_modules(
                 map.insert(mut aliases, clone(b.alias), true)
             }
         }
-        // A module of the package hides an alias of the same name.
         for file in files {
             if int.widen(file.owner.package) == row {
                 let _ = map.remove(mut aliases, file.owner.module[0])
             }
         }
+        if map.len(aliases) == 0 {
+            continue
+        }
         for file in files {
             if int.widen(file.owner.package) == row {
-                named(file.text, aliases, false, modules, mut needed, mut pending)?
+                named(file.text, aliases, false, slots, mut needed_names, mut pending)?
             }
         }
     }
-    while let Some(i) = list.pop(mut pending) {
-        let text = view installation.standard[i].text
-        named(text, map.new(), true, modules, mut needed, mut pending)?
+    let mut reached: List[bool] = list.with_capacity(module_count)
+    list.fill(mut reached, module_count, false)
+    let mut work: List[u64] = list.with_capacity(list.len(pending))
+    for idx in pending {
+        if !reached[idx] {
+            reached[idx] = true
+            list.push(mut work, idx)
+        }
     }
-    Ok(take needed)
+    while let Some(idx) = list.pop(mut work) {
+        for next in installation.std_modules[idx].imports {
+            let k: u64 = int.widen(next)
+            if !reached[k] {
+                reached[k] = true
+                list.push(mut work, k)
+            }
+        }
+    }
+    Ok(take reached)
 }
 
 fn named(
@@ -96,38 +121,55 @@ fn named(
     Ok(())
 }
 
-// Adds the units of `needed`, in the order the std manifest lists them.
 fn standard_sources(
     mut files: List[hcompiler.closed.GuestSource],
-    standard: List[StandardSource],
-    needed: Map[String, bool],
-) {
-    for f in standard {
-        if option.is_none(map.get(needed, f.module)) {
+    installation: Installation,
+    reached: List[bool],
+) -> Result[(), ResolveIssue] {
+    let module_count = list.len(installation.std_modules)
+    let mut decoded: List[List[Bytes]] = list.with_capacity(module_count)
+    for m in 0u64 .. module_count {
+        if !reached[m] {
+            list.push(mut decoded, [])
             continue
         }
+        let Some(take bodies) = decode_std_module(installation.std_modules[m]) else {
+            return Error(Service("the toolchain file is damaged"))
+        }
+        list.push(mut decoded, take bodies)
+    }
+    for (m, f) in installation.std_order {
+        let mi: u64 = int.widen(m)
+        if !reached[mi] {
+            continue
+        }
+        let fi: u64 = int.widen(f)
+        let mod_info = view installation.std_modules[mi]
+        let path = view mod_info.paths[fi]
+        let module = view mod_info.name
         list.push(
             mut files,
             hcompiler.closed.GuestSource(
-                logical: "@toolchain/std@1/\(f.path)",
+                logical: "@toolchain/std@1/\(path)",
                 owner: source.syntax.Owner(
                     package: hcompiler.check.STD_PACKAGE,
-                    module: hcompiler.check.components(f.module),
+                    module: hcompiler.check.components(module),
                 ),
-                module: "std.\(f.module)",
-                path: "std@1/\(f.module)",
-                text: clone(f.text),
+                module: "std.\(module)",
+                path: "std@1/\(module)",
+                text: clone(decoded[mi][fi]),
             ),
         )
     }
+    Ok(())
 }
 
 fn toolchain(
     id: String,
-    installation: Installation,
+    packages: Map[String, source.library.Library],
     mut roots: std.sha256.Sha256,
 ) -> Result[source.library.Closure, ResolveIssue] {
-    let Some(lib) = map.get(installation.packages, id) else {
+    let Some(lib) = map.get(packages, id) else {
         return Error(Service("the evaluate worker does not carry toolchain package \(id)"))
     }
     stamp(mut roots, lib.root)
@@ -316,14 +358,24 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
     )
     map.insert(mut graph.rows, "std@1", hcompiler.check.STD_PACKAGE)
     add_archive(mut graph, mut files, a, false)?
+    let mut loaded_packages: Option[Map[String, source.library.Library]] = None
     let mut next = 0u64
     while next < list.len(graph.needed) {
-        let pkg = toolchain(graph.needed[next], installation, mut roots)?
+        if option.is_none(loaded_packages) {
+            let Some(take decoded) = load_packages(installation.package_frame) else {
+                return Error(Service("the toolchain file is damaged"))
+            }
+            loaded_packages = Some(take decoded)
+        }
+        let Some(pkgs) = view loaded_packages else {
+            fail("loaded toolchain packages missing")
+        }
+        let pkg = toolchain(graph.needed[next], pkgs, mut roots)?
         add_archive(mut graph, mut files, pkg, true)?
         next += 1
     }
     let needed = named_modules(files, graph.packages, installation)?
-    standard_sources(mut files, installation.standard, needed)
+    standard_sources(mut files, installation, needed)?
     let Some(head_row) = package_row(graph, id) else {
         fail("missing head package")
     }
