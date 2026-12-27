@@ -19,6 +19,7 @@ type result struct {
 	Digest    uint64   `json:"digest"`
 	Elapsed   int64    `json:"total_ns"`
 	Completed uint64   `json:"completed"`
+	Settled   uint64   `json:"settled"`
 	Cancelled uint64   `json:"cancelled"`
 	Dropped   uint64   `json:"dropped"`
 	sum       uint64
@@ -155,10 +156,11 @@ func timerProducer(base int, started chan<- chan time.Time) result {
 					timer.Stop()
 					return
 				case <-timer.C:
-					panic("missed timer cancellation")
+					// The timer won the race with cancellation.
 				}
+			} else {
+				<-timer.C
 			}
-			<-timer.C
 			late := time.Since(deadline)
 			if late < 0 {
 				panic("early timer")
@@ -173,14 +175,18 @@ func timerProducer(base int, started chan<- chan time.Time) result {
 	jobs.Wait()
 	for i := count - 1; i >= 0; i-- {
 		w := outcomes[i]
-		if i%2 == 0 {
+		id := uint64(base + i + 1)
+		if w.id == 0 && i%2 == 0 {
 			r.Cancelled++
+			r.sum += id
 			continue
 		}
-		if w.id != uint64(base+i+1) {
+		if w.id != id {
 			panic("wrong timer")
 		}
-		r.Latency = append(r.Latency, w.late)
+		if i%2 == 1 {
+			r.Latency = append(r.Latency, w.late)
+		}
 		r.sum += w.id
 		r.Completed++
 	}
@@ -211,6 +217,9 @@ func timers(p, n int) result {
 			r.Cancelled += b.Cancelled
 			r.Completed += b.Completed + 1
 		}
+	}
+	if r.Cancelled == 0 {
+		panic("no timer cancelled")
 	}
 	return r
 }
@@ -291,7 +300,8 @@ func run(mode string, p, n int) result {
 		panic("unknown family")
 	}
 	r.Messages = len(r.Latency)
-	r.Digest = r.sum + 1000003*r.Completed + 1000033*r.Cancelled + 1000037*r.Dropped
+	r.Settled = r.Completed + r.Cancelled
+	r.Digest = r.sum + 1000003*r.Settled + 1000037*r.Dropped
 	return r
 }
 

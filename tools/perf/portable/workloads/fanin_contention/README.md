@@ -37,8 +37,8 @@ three times for measurement. The runner rotates the starting engine.
 * **timers** gives each of p producers eight timer tasks per wave. All target
   the same absolute monotonic deadline 10 ms after all p producers report
   ready. Each producer spawns eight local tasks in its Hirsel unit or eight
-  Tokio tasks or goroutines in the shared pool. Cancel
-  odd IDs, join all tasks and record the 1,024 surviving timers' wake lateness
+  Tokio tasks or goroutines in the shared pool. Request cancellation of odd
+  IDs, join all tasks and record the 1,024 even timers’ wake lateness
   relative to the deadline. The programmed wait is included in throughput.
   Tokio rounds timers to its clock tick. Go arms relative timers from
   `time.Until(deadline)`. No engine uses a virtual clock.
@@ -61,13 +61,13 @@ All three preallocate latency arrays, take monotonic timestamps at the same
 boundaries and store one integer per observation. The runner computes p50
 and p99 from these arrays. The perf FIFO brackets the family including task
 setup, joins and validation, excluding process startup and JSON output.
-`cycles_per_message` divides user cycles by delivered messages, fired timers
+`cycles_per_message` divides user cycles by delivered messages, even timers
 or round trips. Multiply `throughput` (messages/ns) by 1,000 for millions/s.
 
 ## Exact checks
 
 Let k = p × n, where n is messages per producer or waves. The digest adds
-1,000,003 per successful join, 1,000,033 per cancelled task and 1,000,037 per
+1,000,003 per joined task (completed or cancelled) and 1,000,037 per
 dropped offer to the observed sum. The following identities generate the
 manifest constants.
 
@@ -75,10 +75,16 @@ manifest constants.
 |---|---:|---:|---:|---:|
 | fanout | k(k+1)/2 | p | 0 | 0 |
 | cancel | 10k² | 0 | 3k | k |
-| timers | 4k(4k+1) | 5k | 4k | 0 |
+| timers | 8k(8k+1)/2 | 9k−a | a | 0 |
 | reply | k(k+1)/2 + 3k | p+3 | 0 | 0 |
 
 For cancel, the four accepted IDs in group j sum to 20j+10 for j from 0 to
-k−1. For timers, the surviving IDs are 2,4,…,8k and k producers also join. Smoke runs each family at
+k−1. For timers, a is the number of cancelled odd IDs. An odd timer can win
+the race if the producer is preempted. Count its checked ID on wake or its
+assigned ID on cancelled join, exactly once. Every even ID must fire. All
+8k timers and k producers must settle, and a run with no cancellations fails.
+The runner records a separately so missed cancellations remain visible.
+
+Smoke runs each family at
 p = 1,4,16,64 with 16 messages per producer or one wave and checks all 16
 digests separately.

@@ -29,10 +29,7 @@ impl Run {
         }
     }
     fn digest(&self) -> u64 {
-        self.sum
-            + 1_000_003 * self.completed
-            + 1_000_033 * self.cancelled
-            + 1_000_037 * self.dropped
+        self.sum + 1_000_003 * (self.completed + self.cancelled) + 1_000_037 * self.dropped
     }
 }
 fn now(origin: Instant) -> u64 {
@@ -171,15 +168,21 @@ async fn timer_producer(base: usize, announce: Sender<Sender<Instant>>) -> Run {
         job.abort();
     }
     for (i, job) in jobs.into_iter().enumerate().rev() {
-        if i % 2 == 0 {
-            assert!(job.await.unwrap_err().is_cancelled());
-            r.cancelled += 1;
-        } else {
-            let (id, late) = job.await.unwrap();
-            assert_eq!(id, base + i + 1);
-            r.sum += id as u64;
-            r.latency.push(late);
-            r.completed += 1;
+        let id = base + i + 1;
+        match job.await {
+            Ok((fired, late)) => {
+                assert_eq!(fired, id);
+                if i % 2 == 1 {
+                    r.latency.push(late);
+                }
+                r.completed += 1;
+                r.sum += fired as u64;
+            }
+            Err(err) => {
+                assert!(i % 2 == 0 && err.is_cancelled());
+                r.cancelled += 1;
+                r.sum += id as u64;
+            }
         }
     }
     r
@@ -212,6 +215,7 @@ async fn timers(p: usize, n: usize) -> Run {
             r.completed += b.completed + 1;
         }
     }
+    assert!(r.cancelled > 0);
     r
 }
 
@@ -327,10 +331,11 @@ async fn benchmark() {
         perf(b"disable\n");
     }
     println!(
-        r#"{{"messages":{},"digest":{},"total_ns":{},"completed":{},"cancelled":{},"dropped":{},"latency_ns":{:?}}}"#,
+        r#"{{"messages":{},"digest":{},"total_ns":{},"settled":{},"completed":{},"cancelled":{},"dropped":{},"latency_ns":{:?}}}"#,
         r.latency.len(),
         r.digest(),
         elapsed,
+        r.completed + r.cancelled,
         r.completed,
         r.cancelled,
         r.dropped,
