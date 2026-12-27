@@ -290,8 +290,8 @@ fn instructions_beyond_the_base_isa_run_only_behind_the_start_gate() -> Result[(
     Ok(())
 }
 
-// The processor `move_bytes` runs on: `probe` is the kept answer about the wide registers and
-// `dirty` whether their upper halves are in use. A read outside `src` or a write outside `dst`,
+// The processor `move_bytes` and `fill_bytes` run on: `probe` is the kept answer about the wide
+// registers, or 4 when the start has checked for them and the code must not ask, and `dirty` whether their upper halves are in use. A read outside `src` or a write outside `dst`,
 // each `n` bytes of `mem`, stops the law.
 type MoveCpu {
     regs: List[u64],
@@ -311,7 +311,7 @@ const MOVE_BASE: u64 = 0x10000000
 
 fn move_read(c: MoveCpu, addr: u64, width: u64) -> u64 {
     if addr == native.AVX2_PROBE {
-        assert(width == 4 && c.probe != 0)
+        assert(width == 4 && (c.probe == 1 || c.probe == 3))
         return c.probe
     }
     let mut v = 0u64
@@ -332,6 +332,38 @@ fn move_write(mut c: MoveCpu, addr: u64, v: u64, width: u64) {
 }
 
 fn move_vector(code: Bytes, pc: u64, mut c: MoveCpu) -> u64 {
+    if code[pc] == 0x66 {
+        assert(!c.dirty)
+        if code[pc + 1] == 0x48 {
+            // movq xmm0, rsi
+            assert(code[pc + 2] == 0x0F && code[pc + 3] == 0x6E && code[pc + 4] == 0xC6)
+            for k in 0u64 .. 16 {
+                c.vectors[k] = if k < 8 {
+                    int.truncate(c.regs[int.widen(machine.RSI)] >> 8 * k)
+                } else {
+                    0
+                }
+            }
+            return pc + 5
+        }
+        // punpcklqdq xmm0, xmm0
+        assert(code[pc + 1] == 0x0F && code[pc + 2] == 0x6C && code[pc + 3] == 0xC0)
+        for k in 0u64 .. 8 {
+            c.vectors[8 + k] = c.vectors[k]
+        }
+        return pc + 4
+    }
+    if code[pc] == 0xC4 {
+        // vpbroadcastb ymm0, xmm0
+        assert(list.word_le::[u32](code, pc) == 0x787DE2C4 && code[pc + 4] == 0xC0)
+        assert(c.probe >= 3)
+        for k in 0u64 .. 32 {
+            c.vectors[k] = c.vectors[0]
+        }
+        c.dirty = true
+        c.wide = true
+        return pc + 5
+    }
     let vex = code[pc] == 0xC5
     if vex && code[pc + 1] == 0xF8 {
         assert(code[pc + 2] == 0x77)
@@ -343,7 +375,7 @@ fn move_vector(code: Bytes, pc: u64, mut c: MoveCpu) -> u64 {
     // A 16-byte instruction runs slowly while the upper halves are in use.
     assert(
         if vex {
-            code[pc + 1] == 0xFE && c.probe == 3
+            code[pc + 1] == 0xFE && c.probe >= 3
         } else {
             code[pc + 1] == 0x0F && !c.dirty
         },
@@ -369,7 +401,7 @@ fn move_vector(code: Bytes, pc: u64, mut c: MoveCpu) -> u64 {
 fn move_exec(code: Bytes, mut c: MoveCpu) {
     let mut pc = 0u64
     for _ in 0u64 .. 100000 {
-        if code[pc] == 0xC5 || code[pc] == 0xF3 {
+        if list.contains([0x66u8, 0xC4u8, 0xC5u8, 0xF3u8], code[pc]) {
             pc = move_vector(code, pc, mut c)
             continue
         }
@@ -461,8 +493,7 @@ fn move_exec(code: Bytes, mut c: MoveCpu) {
             if op == 0x83 || op == 0x81 {
                 what = 8 * (m >> 3 & 7) + 1
                 if op == 0x83 {
-                    assert(code[pc] < 128)
-                    b = int.widen(code[pc])
+                    b = sign_of(int.widen(code[pc]), 8) & mask
                     pc += 1
                 } else {
                     b = int.widen(list.word_le::[u32](code, pc))
@@ -472,6 +503,7 @@ fn move_exec(code: Bytes, mut c: MoveCpu) {
             }
             let (v, keep) = match what {
                 0x01 => (int.wrapping_add(a, b) & mask, true),
+                0x21 => (a & b, true),
                 0x29 => (int.wrapping_sub(a, b) & mask, true),
                 0x39 => (int.wrapping_sub(a, b) & mask, false),
                 0x31 => (a ^ b, true),
@@ -559,6 +591,60 @@ fn move_bytes_moves_every_length_with_and_without_wide_registers() -> Result[(),
     }
     // Without this the last round could pass on the narrow loop alone.
     assert(wide)
+    Ok(())
+}
+
+@test
+fn fill_bytes_fills_every_length_with_and_without_wide_registers() -> Result[(), ()] {
+    let mut lens: List[u64] = [511, 512, 513, 4095, 4096, 4199]
+    for n in 0u64 .. 321 {
+        list.push(mut lens, n)
+    }
+    for (
+        closed,
+        v3,
+        probe,
+    ) in [(true, false, 0u64), (false, false, 1u64), (false, false, 3u64), (false, true, 4u64)] {
+        let member = result.unwrap(native.fill_bytes_member(direct.FIRST_RUNTIME, closed, v3))
+        for n in lens {
+            for dst in [0u64, 1u64, 8u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64] {
+                let mut mem: Bytes = list.new()
+                list.fill(mut mem, dst + n + 33, 0x3C)
+                let mut want = clone(mem)
+                for k in 0u64 .. n {
+                    want[dst + k] = 0xA5
+                }
+                let mut regs: List[u64] = list.new()
+                for r in 0u64 .. 16 {
+                    list.push(mut regs, copy_reg_start(r))
+                }
+                let kept = clone(regs)
+                regs[int.widen(machine.RDI)] = MOVE_BASE + dst
+                regs[int.widen(machine.RSI)] = 0xA5A5A5A5A5A5A5A5
+                regs[int.widen(machine.RDX)] = n
+                let mut c = MoveCpu(
+                    regs: take regs,
+                    vectors: [0u8; 192],
+                    mem: take mem,
+                    // A fill reads no memory but the probe.
+                    src: int.U64_MAX,
+                    dst: dst,
+                    n: n,
+                    probe: probe,
+                    dirty: false,
+                    wide: false,
+                    zero: false,
+                    below: false,
+                )
+                move_exec(member.bytes, mut c)
+                assert(c.mem == want && !c.dirty && c.wide == (probe >= 3 && n >= 128))
+                assert(c.regs[int.widen(machine.RAX)] == 0 && c.regs[int.widen(machine.RDX)] == 0)
+                for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+                    assert(c.regs[r] == kept[r])
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1225,7 +1311,12 @@ fn x86_ymm_pairs_are_gated_and_signed_products_use_widening() {
 
 @test
 fn x86_ymm_decoder_requires_complete_widening_and_permutation_encodings() {
-    for code in [b"\xc4\xe2\x7d\x20\xc1", b"\xc4\xe2\x7d\x02\xc2", b"\xc4\xe3\xfd\x00\xc0\xd8", b"\xc4\xe3\x75\x4a\xd3\x40"] {
+    for code in [
+        b"\xc4\xe2\x7d\x20\xc1",
+        b"\xc4\xe2\x7d\x02\xc2",
+        b"\xc4\xe3\xfd\x00\xc0\xd8",
+        b"\xc4\xe3\x75\x4a\xd3\x40",
+    ] {
         let ops = decoded(code)
         assert(list.len(ops) == 1 && ops[0].len == list.len(code))
         for n in 1u64 .. list.len(code) {
@@ -1234,7 +1325,14 @@ fn x86_ymm_decoder_requires_complete_widening_and_permutation_encodings() {
             }
         }
     }
-    for bad in [b"\xc4\xe3\x7d\x00\xc0\xd8", b"\xc4\xe3\xf9\x00\xc0\xd8", b"\xc4\xe2\x75\x20\xc1", b"\xc4\xe3\xf5\x4a\xd3\x40", b"\xc4\xe3\x75\x4a\xd3\x41", b"\xc4\xe3\x74\x4a\xd3\x40"] {
+    for bad in [
+        b"\xc4\xe3\x7d\x00\xc0\xd8",
+        b"\xc4\xe3\xf9\x00\xc0\xd8",
+        b"\xc4\xe2\x75\x20\xc1",
+        b"\xc4\xe3\xf5\x4a\xd3\x40",
+        b"\xc4\xe3\x75\x4a\xd3\x41",
+        b"\xc4\xe3\x74\x4a\xd3\x40",
+    ] {
         if let Ok(_) = direct_check.decode(bad) {
             fail("invalid VEX operands")
         }
