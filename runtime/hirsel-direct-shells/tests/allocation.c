@@ -12,6 +12,72 @@
 #include <unistd.h>
 #ifdef __x86_64__
 #include "held.c"
+
+static bool unmapped(const void *p) {
+    unsigned char vec;
+    return mincore((void *)held_page(p), 1, &vec) == -1 && errno == ENOMEM;
+}
+
+#ifdef NO_EMITTERS
+// An archive with the embedding takes every block from its host's calloc and returns it through
+// free (docs/spec/embed.md). Whether the pages then leave the address space is up to the host,
+// so there the law reads the host's books. Every other archive maps its blocks and unmaps them.
+extern const char hirsel_embed_archive_start[] __attribute__((weak));
+void *__libc_calloc(size_t count, size_t size);
+void __libc_free(void *p);
+static struct { uintptr_t from, to; bool marked; } lent[4096];
+static size_t lent_count;
+static pthread_mutex_t books = PTHREAD_MUTEX_INITIALIZER;
+
+static bool embeds(void) { return hirsel_embed_archive_start != NULL; }
+
+void *calloc(size_t count, size_t size) {
+    void *p = __libc_calloc(count, size);
+    if (!p) return NULL;
+    pthread_mutex_lock(&books);
+    if (lent_count == sizeof lent / sizeof *lent) abort();
+    lent[lent_count].from = (uintptr_t)p;
+    lent[lent_count].to = (uintptr_t)p + count * size;
+    lent[lent_count++].marked = false;
+    pthread_mutex_unlock(&books);
+    return p;
+}
+
+void free(void *p) {
+    pthread_mutex_lock(&books);
+    for (size_t i = 0; p && i < lent_count; ++i)
+        if (lent[i].from == (uintptr_t)p) { lent[i] = lent[--lent_count]; break; }
+    pthread_mutex_unlock(&books);
+    __libc_free(p);
+}
+
+// Whether the host still lends the block that holds p, or one marked since it was lent.
+static bool on_loan(const void *p, bool mark, bool marked) {
+    bool found = false;
+    pthread_mutex_lock(&books);
+    for (size_t i = 0; !found && i < lent_count; ++i)
+        if ((uintptr_t)p >= lent[i].from && (uintptr_t)p < lent[i].to) {
+            lent[i].marked |= mark;
+            found = !marked || lent[i].marked;
+            break;
+        }
+    pthread_mutex_unlock(&books);
+    return found;
+}
+
+// A marked block comes from the one allocator its archive was linked with.
+static void mark_block(const void *p) {
+    assert(on_loan(p, true, false) == embeds());
+    if (!embeds()) mark_held(p);
+}
+
+static bool block_held(const void *p) { return embeds() ? on_loan(p, false, true) : still_held(p); }
+static bool block_gone(const void *p) { return embeds() ? !on_loan(p, false, false) : unmapped(p); }
+#else
+static void mark_block(const void *p) { mark_held(p); }
+static bool block_held(const void *p) { return still_held(p); }
+static bool block_gone(const void *p) { return unmapped(p); }
+#endif
 #endif
 
 typedef HirselCoreContext Context;
@@ -734,9 +800,7 @@ static void verify_extended_bins_and_slabs(void) {
         }
         for (int i = 0; i < 5; ++i) hirsel_core_free(ptrs[i], n);
 #ifdef __x86_64__
-        unsigned char vec;
-        void *evicted = (void *)((uintptr_t)ptrs[4] & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1));
-        assert(mincore(evicted, 1, &vec) == -1 && errno == ENOMEM);
+        assert(block_gone(ptrs[4]));
 #endif
         void *reused[4];
         for (int i = 0; i < 4; ++i) {
@@ -769,10 +833,8 @@ static void verify_extended_bins_and_slabs(void) {
 
     // Slabs that close with every slot returned leave with their context.
 #ifdef __x86_64__
-    unsigned char vec;
-    uintptr_t page = ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1);
-    assert(mincore((void *)((uintptr_t)held[0] & page), 1, &vec) == -1 && errno == ENOMEM);
-    assert(mincore((void *)((uintptr_t)held[HELD - 1] & page), 1, &vec) == -1 && errno == ENOMEM);
+    assert(block_gone(held[0]));
+    assert(block_gone(held[HELD - 1]));
 #endif
 }
 
@@ -928,7 +990,7 @@ static size_t slabs_holding(uint64_t **blocks, size_t count) {
 static void mark_blocks(uint64_t **blocks, size_t from, size_t to) {
 #ifdef __x86_64__
     for (size_t i = from; i < to; ++i)
-        if (i == from || page_of(blocks[i]) != page_of(blocks[i - 1])) mark_held(blocks[i]);
+        if (i == from || page_of(blocks[i]) != page_of(blocks[i - 1])) mark_block(blocks[i]);
 #else
     (void)blocks; (void)from; (void)to;
 #endif
@@ -961,7 +1023,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
     }
     if (returned == slots && (remote || CLASSES == 1)) {
 #ifdef __x86_64__
-        assert(!still_held(low));
+        assert(!block_held(low));
 #endif
     } else if (returned == slots) {
         size_t other = n == 512 ? 1024 : 512;
@@ -980,7 +1042,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
         if (i < starts[0] || i >= starts[0] + returned) free_stamped(blocks[i], n, i);
     hirsel_core_context_free(ctx);
 #ifdef __x86_64__
-    for (size_t i = 0; i < 3; ++i) assert(!still_held(blocks[starts[i]]));
+    for (size_t i = 0; i < 3; ++i) assert(!block_held(blocks[starts[i]]));
 #endif
     return slots;
 }
@@ -1061,7 +1123,7 @@ static void verify_close_during_returns(const size_t *slots) {
         spared[0] = blocks[0];
         spared[1] = blocks[count + more - 1];
 #ifdef __x86_64__
-        assert(still_held(spared[0]) && still_held(spared[1]));
+        assert(block_held(spared[0]) && block_held(spared[1]));
         void *taken = NULL;
         uintptr_t checked = 0;
         for (size_t i = 0; i < count + more + SPARED; ++i) {
@@ -1077,7 +1139,7 @@ static void verify_close_during_returns(const size_t *slots) {
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
                 assert(taken != MAP_FAILED ? taken == (void *)page_of(p) : errno == EEXIST);
             }
-            assert(!still_held(p));
+            assert(!block_held(p));
         }
         if (taken && taken != MAP_FAILED) assert(!munmap(taken, 4096));
 #else
@@ -1182,10 +1244,10 @@ static void verify_context_aba_reuse(const size_t *slots) {
         uint64_t *zero_blk = stamped(old_ctx, HEADER, zero_stamp);
 #endif
 #ifdef __x86_64__
-        mark_held(full_blk);
-        mark_held(fast_blk);
+        mark_block(full_blk);
+        mark_block(fast_blk);
 #ifndef NO_EMITTERS
-        mark_held(zero_blk);
+        mark_block(zero_blk);
 #endif
 #endif
         hirsel_core_context_free(old_ctx);
@@ -1233,10 +1295,10 @@ static void verify_context_aba_reuse(const size_t *slots) {
         // When `observed` is true, `save_report` maps a retained JSON report buffer
         // after `close_slabs` and may reuse a freshly-unmapped slab address.
         if (!observed) {
-            assert(!still_held(full_blk));
-            assert(!still_held(fast_blk));
+            assert(!block_held(full_blk));
+            assert(!block_held(fast_blk));
 #ifndef NO_EMITTERS
-            assert(!still_held(zero_blk));
+            assert(!block_held(zero_blk));
 #endif
         }
 #endif
@@ -1318,8 +1380,8 @@ static void verify_active_slab_cl0_churn(const size_t *slots) {
         // When `observed` is true, `save_report` maps a retained JSON report buffer
         // after `close_slabs` and may reuse a freshly-unmapped slab address.
         if (!observed) {
-            assert(!still_held(remote_blocks[0]));
-            assert(!still_held(remote_blocks[remote_count - 1]));
+            assert(!block_held(remote_blocks[0]));
+            assert(!block_held(remote_blocks[remote_count - 1]));
         }
 #endif
     }
@@ -1458,13 +1520,13 @@ int main(int argc, char **argv) {
     hirsel_core_task_bind(ctx);
     void *last = allocate(ctx);
 #ifdef __x86_64__
-    mark_held(last);
+    mark_block(last);
 #endif
     hirsel_core_context_free(ctx);
     assert(*(unsigned char *)last == 0x55);
     hirsel_core_free(last, SIZE);
 #ifdef __x86_64__
-    assert(!still_held(last));
+    assert(!block_held(last));
 #endif
     puts("counts, exhaustion, remote refunds and slab retirement passed");
 }

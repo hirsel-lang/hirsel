@@ -23,7 +23,12 @@ out=$PWD/$d
 (cd compiler && "$H" build hirsel-runtime-build -o rt-build && mv rt-build "$out/")
 make -sf runtime/tests/Makefile HIRSEL="$H" RT_BUILD="$out/rt-build"
 target/runtime-tools/host target/runtime-tools/driver build runtime "$out/rt-build" "$out" linux-x86_64
+target/runtime-tools/host target/runtime-tools/driver build runtime "$out/rt-build" "$out/ordinary" --slot observed-recording-runtime linux-x86_64
 ```
+
+The first archive holds every runtime unit, including the embedding, which takes blocks from
+the host's `calloc` and `free`. The one in `$d/ordinary` leaves the embedding out and maps
+its blocks. Only `archives` needs it.
 
 Build both parts of the test runner with the self-hosted toolchain.
 
@@ -61,7 +66,7 @@ Choose a mode from the table. Use the installed development CLI for
 | --- | --- |
 | [symbols](inventory.hirsel) | Check the [kernel ABI](../hirsel-rt-kernel/symbols.tsv) against live declarations and Linux x86-64 exports. Read the [import registry](../../compiler/hirsel-packed-place/rows.hirsel) and check compiler task adapters against the [Direct slots](../hirsel-direct-shells/shell-abi.txt). Write `$d/symbols.tsv` and reject duplicates and missing required symbols. |
 | [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
-| [archives](inventory.hirsel) | Pass `x86_64` or `aarch64`, with that Linux archive in `$d`. Link static hooks, check slots, observers and worker timing, check symbols as `symbols` does and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). On another host, `aarch64` runs under `qemu-aarch64-static` or the emulator passed after it. QEMU does not enforce `RLIMIT_AS`, so the refused first mapping is then reported as `NOT CHECKED`. On a native host it must run. |
+| [archives](inventory.hirsel) | Pass `x86_64` or `aarch64`, with that Linux archive in `$d` and `$d/ordinary`. Run the allocation laws on the second, and for `x86_64` on both. Link static hooks, check slots, observers and worker timing, check symbols as `symbols` does and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). On another host, `aarch64` runs under `qemu-aarch64-static` or the emulator passed after it. QEMU does not enforce `RLIMIT_AS`, so the refused first mapping is then reported as `NOT CHECKED`. On a native host it must run. |
 | [programs](programs.hirsel) | Link bare and native object probes, then build and run each program in development and release builds. Check exit status, diagnostics and output. [contained](../hirsel-rt-kernel/tests/programs/contained.hirsel) takes guest memory faults while Hirsel code overflows its stack, then runs under an address-space limit below one instance's reservation. [chain](../hirsel-rt-kernel/tests/programs/chain.hirsel) releases a long chain of resources without `Tasks`, and each failed finalizer must leave its cause. [ended](../hirsel-rt-kernel/tests/programs/ended.hirsel) lets a chain's failures end the program, after the whole chain is released. [points](../hirsel-rt-kernel/tests/programs/points.hirsel) writes memory points without `Tasks`, whose free blocks must match the blocks it freed. [native_points](../hirsel-direct-shells/tests/native_points.c) calls the same routine from a second thread, which must write nothing. |
 | [direct-crypto](direct.hirsel) | Check P-256, Ed25519 and ML-DSA-65 signing, key agreement and HMAC against published vectors. Pass `x86_64`. |
 | [direct-sanitizers](direct.hirsel) | Pass `x86_64` with the Linux Direct objects and archives in `$d`. Run C probes under AddressSanitizer with UBSan, then concurrency probes under ThreadSanitizer. Append `address` or `thread` to run just that group. |
