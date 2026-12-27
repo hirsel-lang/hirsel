@@ -148,6 +148,12 @@ pub fn serve_dev(
     if !is_app {
         return dev_launch_core.dev_supervisor_unavailable(parsed)
     }
+    if let Some(pid) = running(d, target_arg) {
+        return dev_launch_core.dev_invalid(
+            parsed
+                .json, "hirsel dev is already running for \(target_arg) (pid \(pid)); stop it with hirsel dev stop \(target_arg)",
+        )
+    }
     let ask = app_cli.ApprovalAsk(
         commands: clone(commands),
         request: clone(request),
@@ -273,36 +279,90 @@ fn live_edit(workspace: Dir, path: String) -> Option[watch_cli.DevEdit] waits {
     Some(take edit)
 }
 
-fn live_session(workspace: Dir) -> Result[String, String] waits {
-    let apps = ".hirsel-dev/apps"
-    let mut entries: List[std.dir.Entry] = list.new()
-    let mut found: Option[String] = None
-    if let Ok(()) = std.dir.list(workspace, mut entries, Some(clone(apps))) {
-        for entry in entries {
-            let path = "\(apps)/\(entry.name)"
-            if option.is_none(live_edit(workspace, path)) {
-                continue
-            }
-            if option.is_some(found) {
-                return Error("more than one dev session is live in this workspace")
-            }
-            found = Some(take path)
-        }
-    }
-    Ok((take found) ?=> "no live dev session")
+type LiveSession {
+    /// The workspace, as the command reaches it, and opened to read.
+    workspace: String,
+    dir: Dir,
+    /// The App state directory beneath the workspace.
+    path: String,
+    edit: watch_cli.DevEdit,
 }
 
-/// The live session of the workspace at `target`: that directory, opened to read, and the session's
-/// App state directory beneath it.
-fn session_at(target: String) -> Result[(Dir, String), String] waits {
-    let at = if target == "" {
+/// The workspace that holds the sessions of `target`, and the App that `hirsel dev` would serve
+/// for it. A directory within a workspace belongs to the nearest one that has sessions.
+fn session_place(d: Dir, target: String) -> Result[(String, Option[String]), String] waits {
+    if dev_launch_core.dev_is_hirsel_file(target) {
+        let (take workspace, take source) = app_cli.dev_source(d, target)?
+        return Ok((take workspace, Some(take source)))
+    }
+    let mut at = clone(target)
+    while result.is_err(prepared_run.readonly_dir(app_cli.app_join_rel(at, APPS))) {
+        if at == "." || string.starts_with(at, "/") || string.contains(at, "..") {
+            return Ok((clone(target), None))
+        }
+        at = app_cli.app_parent_dir(at)
+    }
+    let source = match app_cli.dev_source(d, target) {
+        Ok((_, take source)) => Some(take source),
+        Error(_) => None,
+    }
+    Ok((take at, take source))
+}
+
+/// The process of the live session that serves the App that `target` names.
+fn running(d: Dir, target: String) -> Option[u64] waits {
+    let (_, source) = result.ok(app_cli.dev_source(d, target))?
+    let live = result.ok(session_at(d, source))?
+    Some(live.edit.session.0)
+}
+
+/// The live session that `target` names, as `hirsel dev` names its App: by its composition file or
+/// its directory. A directory also names the only live session of its workspace.
+fn session_at(d: Dir, given: String) -> Result[LiveSession, String] waits {
+    let target = if given == "" {
         "."
     } else {
-        clone(target)
+        clone(given)
     }
-    let (workspace, _, _) = prepared_run.readonly_dir(at) ?=> |_| "no live dev session"
-    let path = live_session(workspace)?
-    Ok((workspace, take path))
+    let (workspace, source) = session_place(d, target)?
+    let (dir, _, _) = prepared_run.readonly_dir(workspace)
+        ?=> |e| match e {
+            NotFound => "\(target): No such file or directory",
+            Other(20) => "\(target): Not a directory",
+            Denied | Exists | Closed | Other(..) | NoSpace => "\(target): cannot open directory",
+        }
+    let file = match view source {
+        Some(path) => match string.strip_prefix(path, "\(workspace)/") {
+            Some(within) => clone(within),
+            None => clone(path),
+        },
+        None => "",
+    }
+    let mut entries: List[std.dir.Entry] = []
+    let _ = std.dir.list(dir, mut entries, Some(APPS))
+    let mut others: List[LiveSession] = []
+    for entry in entries {
+        let path = "\(APPS)/\(entry.name)"
+        let Some(take edit) = live_edit(dir, path) else {
+            continue
+        }
+        let serves = list.contains(edit.files, file)
+        let live = LiveSession(workspace: clone(workspace), dir, path: take path, edit: take edit)
+        if serves {
+            return Ok(take live)
+        }
+        list.push(mut others, take live)
+    }
+    if list.is_empty(others) {
+        return Error("no live dev session")
+    }
+    if dev_launch_core.dev_is_hirsel_file(target) {
+        return Error("no live dev session for \(target)")
+    }
+    if list.len(others) > 1 {
+        return Error("more than one dev session is live in this workspace; name one's App file")
+    }
+    Ok(option.unwrap(list.pop(mut others)))
 }
 
 fn files_digest(workspace: Dir, files: List[String]) -> String waits {
@@ -311,8 +371,8 @@ fn files_digest(workspace: Dir, files: List[String]) -> String waits {
 }
 
 /// Waits until the session has settled the contents the watched files have now.
-fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
-    let (workspace, path) = session_at(target)?
+fn settled_edit(d: Dir, target: String) -> Result[watch_cli.DevEdit, String] waits {
+    let LiveSession(dir: workspace, path, ..) = session_at(d, target)?
     let mut chosen: Option[(List[String], String)] = None
     loop {
         let Some(take now) = live_edit(workspace, path) else {
@@ -337,9 +397,14 @@ fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
     }
 }
 
-fn launch_dev_wait(command: table.Command, target: String, json: bool) -> render.Output waits {
+fn launch_dev_wait(
+    d: Dir,
+    command: table.Command,
+    target: String,
+    json: bool,
+) -> render.Output waits {
     let mode = render.mode(command)
-    let edit = match settled_edit(target) {
+    let edit = match settled_edit(d, target) {
         Ok(take edit) => take edit,
         Error(why) => {
             let mut r = render.reason(Class(Blocked()), "unavailable", why)
@@ -366,17 +431,14 @@ fn launch_dev_wait(command: table.Command, target: String, json: bool) -> render
 
 /// Asks the live session in `target` to stop, and returns once its process is gone.
 fn stop_session(d: Dir, target: String) -> Result[(), String] waits {
-    let (workspace, path) = session_at(target)?
-    let Some(edit) = live_edit(workspace, path) else {
-        return Ok(())
-    }
-    let (pid, started) = edit.session
-    let state = app_cli.app_join_rel(target, path)
+    let live = session_at(d, target)?
+    let (pid, started) = live.edit.session
+    let state = app_cli.app_join_rel(live.workspace, live.path)
     let Some((base, below)) = prepared_run.writable_place(d, state)? else {
         return Error("cannot write in \(state); run hirsel dev stop in the session's directory")
     }
     let root = std.dir.narrow(base, below) ?=> |_| "cannot open \(state)"
-    std.file.replace(root, DEV_STOP, string.as_bytes(stop_request(edit.session)))
+    std.file.replace(root, DEV_STOP, string.as_bytes(stop_request(live.edit.session)))
         ?=> |_| "cannot write \(state)/\(DEV_STOP)"
     while process("\(pid)") == Some((pid, started)) {
         prepared_run.pause_ms(POLL_MS)
@@ -448,7 +510,7 @@ pub fn launch_dev_control(
         target_dir
     }
     if cmd == "dev wait" {
-        return launch_dev_wait(command, target_dir, json)
+        return launch_dev_wait(d, command, target_dir, json)
     }
     if cmd == "dev stop" {
         return launch_dev_stop(d, command, target_dir, json)
@@ -461,7 +523,7 @@ pub fn launch_dev_control(
                 json,
             )
         }
-        let missing = match live_queries(launcher, command, target_dir, arg, latest, json) {
+        let missing = match live_queries(d, launcher, command, target_dir, arg, latest, json) {
             Ok(Some(take output)) => return take output,
             Ok(None) => if cmd != "dev trace" {
                 None
@@ -512,6 +574,8 @@ const DEV_RECORD: String = "dev-release"
 const DEV_EDIT: String = "dev-edit"
 
 const DEV_STOP: String = "dev-stop"
+
+const APPS: String = ".hirsel-dev/apps"
 
 const RESTART_NEEDED: String = "restart_needed: restart hirsel dev to run the new program"
 
@@ -630,9 +694,6 @@ fn record_edit(
     state: watch_cli.DevState,
     message: String,
 ) -> Result[(), Exit] waits {
-    if session.root == "" {
-        return Ok(())
-    }
     let mut paths: List[String] = []
     for path in files {
         list.push(
@@ -1174,7 +1235,7 @@ fn host_answers(session: Session, host_child: List[Proc], ms: i64) -> bool waits
     let (take child, _out, _err) = take started
     let mut asked: List[Proc] = [take child]
     let mut waited: i64 = 0
-    while waited < ms && !prepared_run.ended_within(host_child, 0) {
+    while waited < ms && !prepared_run.ended_within(host_child, 0) && !stop_asked(session) {
         if prepared_run.ended_within(asked, POLL_MS) {
             return match exec.wait(mut asked[0], Never) {
                 Ok(Exited(code)) => code == 0,
@@ -1195,6 +1256,10 @@ fn wait_ready(session: Session, mut child: List[Proc]) -> Step waits {
         }
         if host_answers(session, child, HOST_END_MS) {
             return Continue()
+        }
+        if stop_asked(session) {
+            stop(mut child)
+            return Ended(Ok(None))
         }
     }
     stop(mut child)
@@ -1785,25 +1850,6 @@ fn serve_app(
             app = take now
         },
     }
-    if list.is_empty(app.places) {
-        let session = Session(
-            clock,
-            launcher: clone(launcher),
-            json: parsed.json,
-            out,
-            err,
-            root: "",
-            state: "",
-            address: "",
-            addresses: map.new(),
-            arguments: clone(parsed.arguments),
-            commands: clone(ask.commands),
-            foreground: true,
-            packages: dev_launch_core.dev_package_source(parsed),
-        )
-        let mut none: List[Proc] = []
-        return Ok(ending(parsed.json, follow(d, t, session, ask, parsed, take app, mut none)?))
-    }
     let (root, take rights) = match secret_runner.app_session(d, app.secrets) {
         Ok(take made) => take made,
         Error(why) => return Ok(blocked(why)),
@@ -1812,7 +1858,11 @@ fn serve_app(
     let (recorded, _) = dev_history(d, root)
     let mut ports: List[u64] = []
     let mut addresses: Map[String, String] = map.new()
+    let serves = !list.is_empty(app.places)
     for i in 0 .. list.len(app.places) + 1 {
+        if !serves {
+            break
+        }
         let asked = if i == 0 && parsed.port != 0 {
             parsed.port
         } else if i < list.len(app.places) {
@@ -1832,20 +1882,12 @@ fn serve_app(
             map.insert(mut addresses, clone(app.places[i].key), "127.0.0.1:\(port)")
         }
     }
-    let host_port = ports[list.len(app.places)]
     let state = match absolute(root) {
         Ok(state) => state,
         Error(why) => {
             secret_crypto.zero_bytes(mut sealed)
             return Ok(blocked(why))
         },
-    }
-    let started = start_dev_host(launcher, state, clone(parsed.host_settings), host_port, sealed)
-    secret_crypto.zero_bytes(mut sealed)
-    let mut child: List[Proc] = list.with_capacity(1)
-    match take started {
-        Ok(take host) => list.push(mut child, take host),
-        Error(why) => return Ok(blocked(why)),
     }
     let session = Session(
         clock,
@@ -1855,21 +1897,51 @@ fn serve_app(
         err,
         root: take root,
         state: take state,
-        address: "127.0.0.1:\(ports[0])",
+        address: if serves {
+            "127.0.0.1:\(ports[0])"
+        } else {
+            ""
+        },
         addresses: take addresses,
         arguments: clone(parsed.arguments),
         commands: clone(ask.commands),
         foreground: app.entry != None,
         packages: dev_launch_core.dev_package_source(parsed),
     )
+    let places = clone(app.places)
+    // From here on `hirsel dev stop` and a second `hirsel dev` find this session.
+    record_edit(d, session, app, watched(app, starter_places(d, app)), None, DevBuilding, "")?
+    let mut child: List[Proc] = list.with_capacity(1)
+    let mut ready = Continue()
+    if serves {
+        let host_port = ports[list.len(places)]
+        let settings = clone(parsed.host_settings)
+        let started = start_dev_host(launcher, session.state, settings, host_port, sealed)
+        secret_crypto.zero_bytes(mut sealed)
+        match take started {
+            Ok(take host) => {
+                list.push(mut child, take host)
+                ready = wait_ready(session, mut child)
+            },
+            Error(why) => {
+                remove_addresses(d, session, places)
+                return Ok(blocked(why))
+            },
+        }
+    } else {
+        secret_crypto.zero_bytes(mut sealed)
+    }
     let mut seed: Bytes = list.with_capacity(16)
     host.random(random, mut seed)
-    let places = clone(app.places)
-    let ended = match wait_ready(session, mut child) {
-        Ended(take code) => take code,
+    let ended = match take ready {
+        Ended(take code) => {
+            remove_addresses(d, session, places)
+            take code
+        },
         Continue => match write_addresses(d, session, places, std.hex.encode(seed)) {
             Error(why) => {
                 stop(mut child)
+                remove_addresses(d, session, places)
                 Error(why)
             },
             Ok(_) => {

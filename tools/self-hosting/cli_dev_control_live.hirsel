@@ -2,6 +2,10 @@ type DevMember {
     root: String,
     place: String,
     session: u64,
+    pid: u64,
+    public: String,
+    // The object of `addresses.json`.
+    addresses: String,
 }
 
 fn dev_address(root: String, member: String, text: String) -> Result[DevMember, String] {
@@ -13,71 +17,56 @@ fn dev_address(root: String, member: String, text: String) -> Result[DevMember, 
         if list.len(id) != 16 || hex_id(place) != member {
             return Error("invalid dev member")
         }
-        Ok(DevMember(root: clone(root), place: take place, session: list.word_le(id, 0)))
+        let pid = std.json.field(doc, "pid") ?=> "missing dev process"
+        Ok(DevMember(
+            root: clone(root),
+            place: take place,
+            session: list.word_le(id, 0),
+            pid: std.json.as_u64(pid) ?=> "invalid dev process",
+            public: std.json.text_field(doc, "public") ?=> |_| "missing dev address",
+            addresses: clone(string.trim(text)),
+        ))
     }
 }
 
-fn live_member(target: String) -> Result[Option[DevMember], String] waits {
-    let path = app_cli.app_join_rel(target, ".hirsel-dev/apps")
-    let (apps, _, _) = match prepared_run.readonly_dir(path) {
-        Ok(take opened) => take opened,
-        Error(NotFound) => return Ok(None),
-        Error(
-            Denied | Exists | Closed | Other(..) | NoSpace,
-        ) => return Error("cannot open dev sessions"),
+/// The Places whose addresses the live session has published.
+fn live_members(live: LiveSession) -> Result[List[DevMember], String] waits {
+    let base = app_cli.app_join_rel(live.workspace, live.path)
+    let root = if string.starts_with(base, "/") {
+        take base
+    } else {
+        absolute(base)?
     }
-    let mut catalogs: List[std.dir.Entry] = []
-    std.dir.list(apps, mut catalogs, None) ?=> |_| "cannot list dev sessions"
-    let mut found: Option[DevMember] = None
-    for catalog in catalogs {
-        let Directory = catalog.kind else {
-            continue
-        }
-        let root = app_cli.app_join_rel(path, catalog.name)
-        let (dir, _, _) = prepared_run.readonly_dir(root) ?=> |_| "cannot open dev catalog"
-        let meta = generation_platform.directory(dir) ?=> |_| "cannot inspect dev catalog"
-        if !meta.effective_owner || meta.mode % 4096 != 448 {
-            return Error("expected an owner-only dev catalog")
-        }
-        let mut members: List[std.dir.Entry] = []
-        match std.dir.list(dir, mut members, Some("members")) {
-            Ok(()) => (),
-            Error(Io(NotFound)) => continue,
+    let mut entries: List[std.dir.Entry] = []
+    let mut found: List[DevMember] = []
+    if let Error(_) = std.dir.list(live.dir, mut entries, Some("\(live.path)/members")) {
+        return Ok(take found)
+    }
+    for entry in entries {
+        let mut text = ""
+        let path = "\(live.path)/members/\(entry.name)/addresses.json"
+        match std.file.read_string_bounded(live.dir, mut text, path, 4096) {
+            Ok(()) => {
+                let member = dev_address(root, entry.name, text)?
+                if member.pid == live.edit.session.0 {
+                    list.push(mut found, take member)
+                }
+            },
+            Error(ReadError(Io(NotFound))) => {},
             Error(
-                std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
-                    | std.file.NotUtf8,
-            ) => return Error("cannot list dev members"),
-        }
-        for member in members {
-            let Directory = member.kind else {
-                continue
-            }
-            let mut text = ""
-            match std.file.read_string_bounded(
-                dir,
-                mut text, "members/\(member.name)/addresses.json",
-                4096,
-            ) {
-                Ok(()) => (),
-                Error(ReadError(Io(NotFound))) => continue,
-                Error(
-                    std.file.ReadError(
-                        std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
-                            | std.file.NotUtf8,
-                    )
-                        | std.file.TooLarge(..),
-                ) => return Error("cannot read dev address"),
-            }
-            if option.is_some(found) {
-                return Error("more than one dev Place is active in this workspace")
-            }
-            found = Some(dev_address(root, member.name, text)?)
+                std.file.ReadError(
+                    std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                        | std.file.NotUtf8,
+                )
+                    | std.file.TooLarge(..),
+            ) => return Error("cannot read \(path)"),
         }
     }
     Ok(take found)
 }
 
 fn live_queries(
+    d: Dir,
     launcher: prepared_run.Launcher,
     command: table.Command,
     target: String,
@@ -85,13 +74,15 @@ fn live_queries(
     latest: bool,
     json: bool,
 ) -> Result[Option[render.Output], String] waits {
-    let Some(take member) = live_member(target)? else {
+    let Ok(take live) = session_at(d, target) else {
         return Ok(None)
     }
-    let root = if string.starts_with(member.root, "/") {
-        clone(member.root)
-    } else {
-        absolute(member.root)?
+    let mut members = live_members(live)?
+    if list.len(members) > 1 {
+        return Error("more than one dev Place is active in this workspace")
+    }
+    let Some(take member) = list.pop(mut members) else {
+        return Ok(None)
     }
     let mode = if latest {
         "latest"
@@ -119,7 +110,7 @@ fn live_queries(
         status,
         take out,
         take err,
-    ) = prepared_run.run_fleet_helper(launcher, "fleet_ask", root, argv)?
+    ) = prepared_run.run_fleet_helper(launcher, "fleet_ask", member.root, argv)?
     if status != 0 {
         return Error(string.lossy_utf8(err))
     }
@@ -134,4 +125,191 @@ fn live_queries(
     }
     let result = "{\"v\":2,\"command\":\"\(command.name)\",\"contract\":\"wait\",\"exit\":0,\"exit_class\":\"ok\",\"target\":{\"kind\":\"dev\",\"directory\":\(std.json.quote(target))},\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":\(text),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
     Ok(Some(render.Output(status: 0, out: take result, err: "")))
+}
+
+// How long the host of a live session may take to answer one question.
+const ANSWER_MS: i64 = 5000
+
+// The status of `fleet_ask observe` for a group that the host does not hold.
+const UNKNOWN_GROUP: u8 = 66
+
+fn host_answer(
+    launcher: prepared_run.Launcher,
+    root: String,
+    words: List[String],
+) -> Option[(u8, Bytes, Bytes)] waits {
+    let (_, dev, ino) = result.ok(prepared_run.readonly_dir(root))?
+    let (
+        take child,
+        take out,
+        take err,
+    ) = result.ok(prepared_run.spawn_bound(launcher, "fleet_ask", root, words, [dev, ino], b"", 5))?
+    let mut asked: List[Proc] = [take child]
+    if !prepared_run.ended_within(asked, ANSWER_MS) {
+        let _ = exec.signal(mut asked[0], SigKill)
+        let _ = exec.wait(mut asked[0], Never)
+        return None
+    }
+    let ended = option.unwrap(list.pop(mut asked))
+    Some(prepared_run.helper_answer((take ended, take out, take err), 16777216))
+}
+
+/// What the session's host says of one Place: `Unknown` without an answer.
+type MemberHealth {
+    health: String,
+    workload: Option[String],
+}
+
+fn member_health(
+    launcher: prepared_run.Launcher,
+    member: DevMember,
+    catalog: Option[Bytes],
+) -> MemberHealth waits {
+    let silent = MemberHealth(health: "Unknown", workload: None)
+    let Some(id) = view catalog else {
+        return take silent
+    }
+    let words: List[
+        String,
+    ] = [
+        "fleet_ask",
+        "observe",
+        "json", "\(list.word_le::[u64](id, 0))", "\(list.word_le::[u64](id, 8))",
+        "status",
+        clone(member.place),
+    ]
+    let Some((status, out, _)) = host_answer(launcher, member.root, words) else {
+        return take silent
+    }
+    // The host does not hold a Place before its first release takes effect.
+    if status == UNKNOWN_GROUP {
+        return MemberHealth(health: "NotInstalled", workload: None)
+    }
+    if status != 0 {
+        return take silent
+    }
+    let Some(text) = string.view_utf8(out) else {
+        return take silent
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(text)) else {
+            return take silent
+        }
+        match std.json.text_field(doc, "health") {
+            Ok(
+                take health,
+            ) => MemberHealth(health: take health, workload: Some(clone(string.trim(text)))),
+            Error(_) => take silent,
+        }
+    }
+}
+
+fn dev_state_text(edit: watch_cli.DevEdit) -> String {
+    let state = watch_cli.dev_state_name(edit.state)
+    let mut text = "dev session: \(state), pid \(edit.session.0)\n"
+    if edit.message != "" {
+        string.push(mut text, "last edit: \(edit.message)\n")
+        string.push(mut text, "full diagnostics: the stderr of hirsel dev\n")
+    }
+    take text
+}
+
+/// `hirsel status [DIR] --context dev`: what the live session last recorded, and what its host
+/// answers for each Place now.
+pub fn launch_dev_status(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    plan: service_commands.Plan,
+    target: String,
+) -> render.Output waits {
+    let unavailable = scoped fn(why: String) -> render.Output {
+        let mut r = render.reason(Class(Blocked()), "unavailable", why)
+        r.field = Some("directory")
+        render.reason_output(plan.json, plan.name, plan.contract, r)
+    }
+    let live = match session_at(d, target) {
+        Ok(take live) => take live,
+        Error(why) => return unavailable(why),
+    }
+    let members = match live_members(live) {
+        Ok(take members) => take members,
+        Error(why) => return unavailable(why),
+    }
+    let catalog = if list.is_empty(members) {
+        None
+    } else {
+        match host_answer(
+            launcher,
+            members[0].root,
+            ["fleet_ask", "ready", "operator", "catalog"],
+        ) {
+            Some((0, take id, _)) if list.len(id) == 16 => Some(take id),
+            None | Some(..) => None,
+        }
+    }
+    let mut text = dev_state_text(live.edit)
+    let mut rows: List[String] = []
+    let mut unready: Option[String] = None
+    let mut unknown: Option[String] = None
+    for member in members {
+        let MemberHealth(health, workload: take answered) = member_health(launcher, member, catalog)
+        string.push(mut text, "\(member.place): \(health) at \(member.public)\n")
+        let workload = option.unwrap_or(take answered, "null")
+        list.push(
+            mut rows, "{\"subject\":{\"kind\":\"dev\",\"place\":\(std.json.quote(member.place))},\"health\":\"\(health)\",\"addresses\":\(member.addresses),\"workload\":\(workload)}",
+        )
+        if health == "Unknown" {
+            unknown = Some(clone(member.place))
+        } else if health != "Serving" {
+            unready = Some("\(member.place) is not serving: \(health)")
+        }
+    }
+    let state = watch_cli.dev_state_name(live.edit.state)
+    if list.is_empty(members) && state != "active" {
+        unready = Some("the dev session is \(state)")
+    }
+    let mut listed = ""
+    string.join(mut listed, rows, ",")
+    let shown = "{\"session\":{\"pid\":\(live.edit.session.0),\"state\":\"\(state)\",\"message\":\(std.json.quote(live.edit.message))},\"members\":[\(listed)]}"
+    let dir = "{\"kind\":\"dev\",\"directory\":\(std.json.quote(target))}"
+    let refused = if plan.contract != "wait" {
+        None
+    } else if let Some(why) = unready {
+        Some((render.Class(Negative()), clone(why)))
+    } else if let Some(place) = unknown {
+        Some((render.Class(Blocked()), "the dev host does not say whether \(place) is serving"))
+    } else {
+        None
+    }
+    let Some((exit, why)) = take refused else {
+        return render.Output(
+            status: 0,
+            out: if plan.json {
+                "{\"v\":2,\"command\":\"status\",\"contract\":\"\(plan.contract)\",\"target\":\(dir),\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(shown),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+            } else {
+                take text
+            },
+            err: "",
+        )
+    }
+    if !plan.json {
+        return render.Output(
+            status: render.exit_status(exit),
+            out: take text,
+            err: "hirsel: unready: \(why)\n",
+        )
+    }
+    let mut refusal = render.refusal_envelope(
+        plan.name,
+        plan.contract,
+        exit,
+        "unready",
+        render.concern_for(exit, "unready"),
+        why,
+        None,
+    )
+    refusal.target = Some(dir)
+    refusal.result = shown
+    refusal.retry = RetryRead()
+    render.refused(refusal)
 }

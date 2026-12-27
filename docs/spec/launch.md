@@ -1671,7 +1671,11 @@ grant that permits port 0. Dev reports each address in three places:
   the listeners are bound. Dev removes it when the session ends. A file whose `session` does
   not match the live session's is left over from a session that did not end cleanly.
 - **Status.** The live session's `hirsel status SERVER --context dev` reply carries the same
-  `addresses` object.
+  `addresses` object. Its `result` is
+  `{"session":{"pid":PID,"state":STATE,"message":CAUSE},"members":[{"subject":{"kind":"dev","place":NAME},"health":HEALTH,"addresses":ADDRESSES,"workload":ROW|null}]}`.
+  `STATE` is `building`, `active`, `failed` or `restart`, and `CAUSE` is the first cause of a
+  failed edit. `HEALTH` and `ROW` are the session host's own answer for that Place: `Unknown`
+  when the host does not answer, `NotInstalled` before the first release takes effect.
 
 **Forks in an App.** The root's member key is its tenant. Approving `fork: true`
 grants permission to copy history. The operator supplies the budget separately.
