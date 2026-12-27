@@ -1,3 +1,17 @@
+// The callable type a descriptor value names. A `Code` owns nothing that a drop gives back,
+// so both are the same word.
+fn described(c: check.Checked, t: u32) -> Option[u32] {
+    if let types.StaticFnOf(ft) | types.CodeOf(ft) = c.tys[int.widen(t)] {
+        return Some(ft)
+    }
+    None
+}
+
+// Whether a value of type `t` has something to give back when it ends.
+fn owns(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    option.is_none(described(c, t)) && types.owns(m, c.tys, c.field_ty, t, 0)
+}
+
 // A StaticFn is a descriptor pointer, distinct from the code pointer read
 // from it by code.callable. Both name the same environment-taking signature.
 fn descriptor_layout(c: check.Checked, mut ids: Indices, t: u32, ft: u32) -> Result[Fixed, Issue] {
@@ -123,6 +137,282 @@ fn callable(mut w: Writer, ids: Indices, t: u32, descriptor: u32) -> Result[u32,
     }
     emit_inst(mut w, source.closed_ops.Load(dst, at, mode))
     Ok(dst)
+}
+
+// `code.dispatch`: the arguments are evaluated before the slot is read, and an empty slot ends the
+// ones a callee would have taken without charging a call.
+fn dispatch_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let live = check.arg(m, args, 0).value
+    let slot_ty = c.types[int.widen(live.index)]
+    let Some(ft) = check.slot_callable(m, c, slot_ty) else {
+        return Error(Layout(slot_ty))
+    }
+    let Some(signature) = row_for(ids.signatures, ft) else {
+        return Error(Layout(ft))
+    }
+    let types.ResultOf(ok: ok_ty, err: err_ty) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let sig = view ids.callables[int.widen(signature - ids.direct)].1
+    let mark = list.len(w.owned_text)
+    let from = held_operand(m, c, ids, mut w, live)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let rest = source.syntax.Range(start: args.start + 1, len: args.len - 1)
+    let Some(take inputs) = call_inputs(m, c, ids, mut w, 1, signature, rest, sig, [])? else {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let (dst, row) = result_slot(c, ids, mut w, t, output)?
+    let choice = types.payload(m, c.tys, c.field_ty, slot_ty, 0)[2]
+    let Some(code_ty) = types.option_of(c.tys, choice) else {
+        return Error(Layout(choice))
+    }
+    let active = field_place(c, ids, mut w, from, 0, 2, choice)?
+    let entered = block(mut w)
+    let empty = block(mut w)
+    let done = block(mut w)
+    case_test(mut w, active, declared_row(c, ids, choice)?, 1, entered, empty)?
+    start(mut w, empty, 0)
+    let held = ir.dup(w.owned_text)
+    let ended = list.len(w.ended)
+    drop_inputs(m, c, ids, mut w, rest, sig, inputs)?
+    set_case(mut w, dst, 1)
+    let why = field_place(c, ids, mut w, dst, 1, 0, err_ty)?
+    set_case(mut w, why, 0)
+    jump(mut w, done)
+    w.owned_text = take held
+    ir.truncate(mut w.ended, ended)
+    start(mut w, entered, 0)
+    let at = field_place(c, ids, mut w, active, 1, 0, code_ty)?
+    let descriptor = read(mut w, at, code_ty)?
+    let callee = callable(mut w, ids, ft, descriptor)?
+    let value = enter_call(
+        m,
+        c,
+        ids,
+        mut w,
+        1,
+        callee,
+        signature,
+        rest,
+        sig,
+        take inputs,
+        true,
+        check.NONE,
+    )?
+    if ok_ty == types.NEVER {
+        emit_term(mut w, source.closed_ops.Unreachable)
+    } else {
+        set_case(mut w, dst, 0)
+        if !empty_type(ok_ty) {
+            let ok_place = field_place(c, ids, mut w, dst, 0, 0, ok_ty)?
+            if let Some(layout) = declared(c, ids, ok_ty) {
+                let made = declared_place(mut w, 1, value, layout.row)
+                transfer(mut w, ok_place, made)
+            } else {
+                write(mut w, ok_place, value)
+            }
+        }
+        jump(mut w, done)
+    }
+    start(mut w, done, 0)
+    let result = address_of(mut w, dst, row)
+    let owner = if owns(m, c, t) {
+        Some(row)
+    } else {
+        None
+    }
+    settle_leaving(mut w, mark, result, owner)
+    Ok(result)
+}
+
+// End the arguments that a callee would have taken, the last one first.
+fn drop_inputs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    inputs: CallInputs,
+) -> Result[(), Issue] {
+    for back in 1u64 .. list.len(inputs.values) + 1 {
+        let k = list.len(inputs.values) - back
+        let t = sig.params[k]
+        if sig.modes[k] != source.syntax.TAKE || !owns(m, c, t) {
+            continue
+        }
+        let x = m.args[check.low(args) + k].value
+        if c.kind[int.widen(x.index)] == check.LOCAL {
+            clear_move_flag(mut w, c.target[int.widen(x.index)])
+        }
+        if inputs.moved[k] != check.NONE {
+            let mut left: List[u32] = ir.empty_list()
+            for owner in w.owned_text {
+                if owner != inputs.moved[k] {
+                    ir.push(mut left, owner)
+                }
+            }
+            w.owned_text = take left
+        }
+        if inputs.values[k] != check.NONE {
+            if let Some(layout) = declared(c, ids, t) {
+                drop_resource(mut w, inputs.values[k], layout.row)
+            }
+        }
+    }
+    Ok(())
+}
+
+// The member of `code` that the handle operation at `site` names.
+fn code_member(m: source.syntax.Module, site: u64) -> Option[String] {
+    let (q, n) = check.handle_call_target(m, ir.narrow(site))?
+    if !check.spelled(m, q, "code") {
+        return None
+    }
+    Some(check.token_text(m, n))
+}
+
+fn held_kind(sent: bool) -> u8 noalloc {
+    if sent {
+        source.recipe_operations.HELD_SEND
+    } else {
+        source.recipe_operations.HELD
+    }
+}
+
+// `code.hold`: the value moves into a node with one word before it, which names its type.
+fn hold_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let x = check.arg(m, args, 0).value
+    let item = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let mark = list.len(w.owned_text)
+    let value = node_input(m, c, ids, mut w, x)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let (_, padded) = payload_price(m, c, item)?
+    let Some(cost) = int.checked_add(padded, 8u64) else {
+        return Error(Layout(item))
+    }
+    let row = node_payload_row(c, ids, item)
+    let input = if option.is_some(declared(c, ids, item)) {
+        value
+    } else {
+        let slot = declared_slot_ref(mut w, row, 8)
+        if !empty_type(item) {
+            let at = task_address(mut w, 2, slot, 0, item)?
+            write(mut w, at, value)
+        }
+        slot
+    }
+    let price = literal(mut w, types.U64, cost)?
+    let token = Synthetic(HeldToken(t == types.HELD_SEND))
+    let node = pointer_ref(mut w, token)
+    let available = register(mut w, types.U64)?
+    emit_task_call(
+        mut w,
+        99,
+        Some(token),
+        Some(row),
+        None,
+        [place_arg(input), value_arg(price)],
+        [node, available],
+        None,
+    )
+    require_node_ref(mut w, token, node, price, available)?
+    finish_node_input(c, mut w, x, mark)
+    Ok(store_holder_ref(mut w, layout, output, token, node))
+}
+
+// `code.take_as`: the runtime compares the held type and takes the node only when it matches, so a
+// refused handle goes back to the caller as it came.
+fn take_held_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let x = check.arg(m, args, 0).value
+    let handle_ty = c.types[int.widen(x.index)]
+    let types.ResultOf(ok: item, err: err) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let refusal = types.items(c.tys, err)
+    let Some(handle) = declared(c, ids, handle_ty) else {
+        return Error(Layout(handle_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let value = node_input(m, c, ids, mut w, x)?
+    if w.terminated {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let held = declared_slot(mut w, handle.row, handle.size)
+    duplicate(mut w, held, value)
+    let size = if let Some(inner) = declared(c, ids, item) {
+        inner.size
+    } else {
+        8u64
+    }
+    let row = node_payload_row(c, ids, item)
+    let out = declared_slot_ref(mut w, row, size)
+    let matched = register(mut w, types.BOOL)?
+    emit_task_call(
+        mut w,
+        100,
+        Some(LayoutRow(handle.row)),
+        Some(row),
+        None,
+        [place_arg(held), place_arg(out)],
+        [matched],
+        None,
+    )
+    finish_node_input(c, mut w, x, mark)
+    let (dst, result_row) = result_slot(c, ids, mut w, t, output)?
+    let taken = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    split(mut w, matched, taken, refused)
+    start(mut w, taken, 0)
+    set_case(mut w, dst, 0)
+    channel_item(c, ids, mut w, dst, 0, out, item)?
+    jump(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let pair = field_place(c, ids, mut w, dst, 1, 0, err)?
+    let why = field_place(c, ids, mut w, pair, 0, 0, refusal[0])?
+    set_case(mut w, why, 0)
+    let back = field_place(c, ids, mut w, pair, 0, 1, handle_ty)?
+    transfer(mut w, back, held)
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, result_row))
 }
 
 fn static_value(ids: Indices, mut w: Writer, x: source.syntax.ExprId) -> Result[u32, Issue] {

@@ -90,7 +90,7 @@ fn gives_owner(m: source.syntax.Module, c: check.Checked, target: u32) -> bool {
     let at: u64 = int.widen(target)
     let ty = c.signatures[at].result
     match m.functions[at].result {
-        Some(result) => !check.mentions_view(m, result) && types.owns(m, c.tys, c.field_ty, ty, 0),
+        Some(result) => !check.mentions_view(m, result) && owns(m, c, ty),
         None => false,
     }
 }
@@ -541,7 +541,7 @@ fn nested_signatures(
         }
         return Ok(())
     }
-    if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+    if let Some(ft) = described(c, t) {
         return nested_signatures(m, c, mut ids, mut seen, ft, depth + 1)
     }
     if let Some((item, _)) = normal_node(c, t) {
@@ -857,6 +857,9 @@ fn core_parameter(
     }
     if kind == check.REPLACE && nth == 1 || kind == check.ORDER {
         return c.types[site]
+    }
+    if code_member(m, site) == Some("hold") {
+        return c.types[int.widen(first.index)]
     }
     if kind == check.BOX_NEW || makes_shared(m, site) {
         // A holder made around another one takes it whole.
@@ -2048,7 +2051,7 @@ fn operand_shape(c: check.Checked, ids: Indices, mut out: Bytes, t: u32) -> bool
         return true
     }
     let (kind, ft) = match c.tys[int.widen(t)] {
-        types.StaticFnOf(ft) => (6u8, ft),
+        types.StaticFnOf(ft) | types.CodeOf(ft) => (6u8, ft),
         _ if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) => (5u8, t),
         types.Fixed
             | types.Formal(..)
@@ -2058,7 +2061,6 @@ fn operand_shape(c: check.Checked, ids: Indices, mut out: Bytes, t: u32) -> bool
             | types.SecretOf(..)
             | types.ServedOf(..)
             | types.CallOf(..)
-            | types.CodeOf(..)
             | types.ViewParamOf(..)
             | types.SenderOf(..)
             | types.ReceiverOf(..)
@@ -2302,6 +2304,15 @@ fn plain_local_field_arg(
     }
 }
 
+// The evaluated arguments of one call. `moved` holds, by argument, the owner that a callee takes.
+type CallInputs {
+    mark: u64,
+    values: List[u32],
+    places: List[u32],
+    kept: List[u32],
+    moved: List[u32],
+}
+
 fn apply_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2316,6 +2327,24 @@ fn apply_call(
     owned: bool,
     output: u32,
 ) -> Result[u32, Issue] {
+    let Some(take inputs) = call_inputs(m, c, ids, mut w, kind, signature, args, sig, lends)? else {
+        return Ok(check.NONE)
+    }
+    enter_call(m, c, ids, mut w, kind, callee, signature, args, sig, take inputs, owned, output)
+}
+
+// Evaluate the arguments of a call, or nothing when one of them never gives a value.
+fn call_inputs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    kind: u8,
+    signature: u32,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    lends: List[u64],
+) -> Result[Option[CallInputs], Issue] {
     let mark = list.len(w.owned_text)
     let mut values: List[u32] = ir.empty_list()
     let mut arg_places: List[u32] = ir.empty_list()
@@ -2363,7 +2392,7 @@ fn apply_call(
         }
         if w.terminated {
             release_text(mut w, mark)
-            return Ok(check.NONE)
+            return Ok(None)
         }
         // A Core IR `take` (`loan == 2`) parameter owns and may consume its argument
         // place. Non-owning declared values (such as `plain` records or view-bearing
@@ -2375,7 +2404,7 @@ fn apply_call(
             && direct == check.NONE
             && v != check.NONE
             && !empty_type(t)
-            && !types.owns(m, c.tys, c.field_ty, t, 0)
+            && !owns(m, c, t)
             && !document_writer(c, t)
             && !owned_callable(c, t)
             && option.is_none(stream_role(c, t))
@@ -2421,17 +2450,18 @@ fn apply_call(
             hold_read(m, c, ids, mut w, x, v)?
         }
         // The callee owns this argument once it is entered, and the caller until then.
+        let mut taken = check.NONE
         if w.normal
             && sig.modes[k - check.low(args)] == source.syntax.TAKE
             && t == c.types[int.widen(x.index)]
             && form != check.LOCAL
             && v != check.NONE
-            && types.owns(m, c.tys, c.field_ty, t, 0)
+            && owns(m, c, t)
             && fresh_owner_expr(m, c, ids, w, x, true)
             && !list.contains(list.slice(w.owned_text, before, list.len(w.owned_text)), v) {
             if let Some(layout) = declared(c, ids, t) {
                 hold(mut w, v, layout.row)
-                ir.push(mut moved, w.owned_text[list.len(w.owned_text) - 1])
+                taken = w.owned_text[list.len(w.owned_text) - 1]
             }
         }
         if v == check.NONE
@@ -2441,6 +2471,7 @@ fn apply_call(
         } else {
             ir.push(mut values, v)
         }
+        ir.push(mut moved, taken)
         ir.push(mut arg_places, direct)
         if list.contains(lends, k - check.low(args)) {
             for at in before .. list.len(w.owned_text) {
@@ -2448,11 +2479,43 @@ fn apply_call(
             }
         }
     }
+    Ok(Some(CallInputs(
+        mark: mark,
+        values: take values,
+        places: take arg_places,
+        kept: take kept,
+        moved: take moved,
+    )))
+}
+
+fn enter_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    kind: u8,
+    callee: u32,
+    signature: u32,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    take inputs: CallInputs,
+    owned: bool,
+    output: u32,
+) -> Result[u32, Issue] {
+    let CallInputs(
+        mark: mark,
+        values: take mut values,
+        places: take mut arg_places,
+        kept: take kept,
+        moved: take moved,
+    ) = take inputs
     if kind == 0 && output == check.NONE {
         snapshot_arguments(m, c, ids, mut w, sig, args, mut values, mut arg_places)
     }
     for owner in moved {
-        bind_row(mut w.settled, owner, MOVING)
+        if owner != check.NONE {
+            bind_row(mut w.settled, owner, MOVING)
+        }
     }
     let result = prepared_call_at(
         m,
@@ -2472,9 +2535,7 @@ fn apply_call(
         // The callee ended what it was given to keep.
         for k in 0u64 .. list.len(values) {
             let t = sig.params[k]
-            if sig.modes[k] == source.syntax.TAKE
-                && values[k] != check.NONE
-                && types.owns(m, c.tys, c.field_ty, t, 0) {
+            if sig.modes[k] == source.syntax.TAKE && values[k] != check.NONE && owns(m, c, t) {
                 if let Some(layout) = declared(c, ids, t) {
                     moved_slot(mut w, values[k], layout.size, false)
                 }
@@ -2490,7 +2551,7 @@ fn apply_call(
         }
         return Ok(result)
     }
-    let row = if owned && types.owns(m, c.tys, c.field_ty, sig.result, 0) {
+    let row = if owned && owns(m, c, sig.result) {
         match declared(c, ids, sig.result) {
             Some(layout) => Some(layout.row),
             None => None,

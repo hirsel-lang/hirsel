@@ -339,8 +339,6 @@ fn runtime_symbol(t: u8, reserve: bool) -> Result[(String, bool), String] {
             96 => ("code_dispatch_end", false),
             97 => ("code_identity", false),
             98 => ("code_revision", false),
-            99 => ("held_new", true),
-            100 => ("held_take", false),
             101 => ("resource_origin", false),
             102 => ("static_string", false),
             103 => ("static_frozen", false),
@@ -583,7 +581,39 @@ fn runtime_call(
             [words[0], words[1], words[2], entry, words[12]]
         }
     }
-    if t == 4 || t == 99 {
+    if t == 99 || t == 100 {
+        // The recipe names the payload's row and never sees the words that identify it.
+        let ty = refs[0].id
+        let index: u64 = int.widen(ty)
+        let Some(p) = view placements[index] else {
+            return Error("missing held layout")
+        }
+        let words = identity_words(table_identity(raw, m, ty)?, mut b, mut out.raw)
+        let (size, align) = if repr(raw, shapes[index]) == 1 {
+            (8u64, 8u64)
+        } else {
+            (p.size, p.align)
+        }
+        let clean = if t == 100 || plain(raw, shapes, ty) {
+            constant(mut b, mut out.raw, 0)
+        } else {
+            drain_ref(mut b, mut out.raw, mut out.requests, DrainClean(ty))
+        }
+        let mut results: List[hcompiler.ir.ValueId] = []
+        for i in c.results.start .. c.results.end {
+            list.push(mut results, value(refs[i]))
+        }
+        return Ok(Some(Held(HeldRequest(
+            make: t == 99,
+            size: size,
+            align: align,
+            words: words,
+            clean: clean,
+            args: take args,
+            results: take results,
+        ))))
+    }
+    if t == 4 {
         let ty = refs[0].id
         let index: u64 = int.widen(ty)
         let Some(p) = view placements[index] else {
@@ -609,27 +639,14 @@ fn runtime_call(
             },
         )
         let logical = constant(mut b, mut out.raw, logical_shape(raw, shapes, placements, index)?)
-        let clean = if t == 99 && plain(raw, shapes, ty) {
-            constant(mut b, mut out.raw, 0)
-        } else {
-            drain_ref(mut b, mut out.raw, mut out.requests, DrainClean(ty))
-        }
+        let clean = drain_ref(mut b, mut out.raw, mut out.requests, DrainClean(ty))
         let layout: List[hcompiler.ir.ValueId] = [size, align, logical, clean]
-        if t == 4 {
-            // SysV passes the 32-byte ValueLayout on the stack. The site
-            // follows capacity in RCX, leaving R8 and R9 unused.
-            let site = constant(mut b, mut out.raw, out.site)
-            let zero = constant(mut b, mut out.raw, 0)
-            list.append(mut args, [site, zero, zero])
-            list.append(mut args, layout)
-        } else {
-            let slot = temporary(mut b, list.len(lb.slots), 32)?
-            let descriptor = slot_ptr(mut b, mut out.raw, slot)
-            for j in 0u64 .. 4 {
-                store_word(mut b, descriptor, count(8 * j), layout[j])
-            }
-            list.push(mut args, descriptor)
-        }
+        // SysV passes the 32-byte ValueLayout on the stack. The site
+        // follows capacity in RCX, leaving R8 and R9 unused.
+        let site = constant(mut b, mut out.raw, out.site)
+        let zero = constant(mut b, mut out.raw, 0)
+        list.append(mut args, [site, zero, zero])
+        list.append(mut args, layout)
     }
     if t == 10 {
         list.push(mut args, drain_ref(mut b, mut out.raw, mut out.requests, DrainClean(refs[0].id)))
@@ -1116,6 +1133,93 @@ fn runtime_call(
         return Ok(Some(Guarded(pieces: [Failed(status)], fail: named_fail(refs))))
     }
     Ok(None)
+}
+
+type HeldRequest {
+    make: bool,
+    size: u64,
+    align: u64,
+    words: List[hcompiler.ir.ValueId],
+    clean: hcompiler.ir.ValueId,
+    args: List[hcompiler.ir.ValueId],
+    results: List[hcompiler.ir.ValueId],
+}
+
+// A held value is a node with the four identity words of its type, its size, its cleanup recipe
+// and the address of its aligned payload, as `hirsel_core_held_new` lays it out. Making one
+// answers its node, or zero and the bytes left. Taking one moves the payload out and frees the
+// node only when the identity words match.
+fn held_request(
+    request: HeldRequest,
+    take entry: Cursor,
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Cursor {
+    let mut c = take entry
+    let args = view request.args
+    let zero = constant(mut b, mut out.raw, 0)
+    let done = new_block(mut out.raw)
+    if request.make {
+        let header = constant(mut b, mut out.raw, 8)
+        let whole = constant(mut b, mut out.raw, request.size + 56 + request.align)
+        let node = request.results[0]
+        import_call(
+            mut b,
+            row_of("hirsel_core_alloc"),
+            true,
+            true,
+            [zero, whole, header, args[1], zero, zero],
+            [node, fresh(mut out.raw), request.results[1]],
+        )
+        let refused = compare_words(mut b, mut out.raw, hcompiler.ir.Eq, node, zero)
+        kem_branch(mut b, mut out.raw, mut c, refused, done)
+        for k in 0u64 .. 4 {
+            store_word(mut b, node, count(8 * k), request.words[k])
+        }
+        let size = constant(mut b, mut out.raw, request.size)
+        let past = cleanup_pointer(mut b, mut out.raw, node, 55 + request.align)
+        let mask = constant(mut b, mut out.raw, ~(request.align - 1))
+        let data = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, past, mask)
+        store_word(mut b, node, 32, size)
+        store_word(mut b, node, 40, request.clean)
+        store_word(mut b, node, 48, data)
+        copy_block(mut b, mut out, data, args[0], request.size, true)
+    } else {
+        let node = load_word(mut b, mut out.raw, args[0], 0)
+        let mut differs = zero
+        for k in 0u64 .. 4 {
+            let word = load_word(mut b, mut out.raw, node, count(8 * k))
+            let delta = wrapping(mut b, mut out.raw, hcompiler.ir.BitXor, word, request.words[k])
+            differs = wrapping(mut b, mut out.raw, hcompiler.ir.BitOr, differs, delta)
+        }
+        list.push(
+            mut b.insts,
+            hcompiler.ir.Compare(
+                op: hcompiler.ir.Eq,
+                ty: hcompiler.ir.U64,
+                result: request.results[0],
+                left: differs,
+                right: zero,
+            ),
+        )
+        kem_branch(mut b, mut out.raw, mut c, differs, done)
+        let data = load_word(mut b, mut out.raw, node, 48)
+        copy_block(mut b, mut out, args[1], data, request.size, true)
+        let charge = held_charge(mut b, mut out.raw, node)
+        import_call(mut b, row_of("hirsel_core_free_box"), true, false, [node, charge], [])
+    }
+    jump(mut b, mut out.raw, c, done)
+    begin(b, done)
+}
+
+// The allocator keeps a block's charge two words before it.
+fn held_charge(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    node: hcompiler.ir.ValueId,
+) -> hcompiler.ir.ValueId {
+    let at = cleanup_pointer(mut b, mut out, node, ~15u64)
+    load_word(mut b, mut out, at, 0)
 }
 
 // Task sets and timed joins go through one host row and a block of words: the set or
