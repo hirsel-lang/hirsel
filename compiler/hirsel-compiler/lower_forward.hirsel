@@ -1410,6 +1410,322 @@ fn claim_plan(
     }
 }
 
+type Snapshot: plain {
+    call: u64,
+    high: u64,
+    words: u64,
+    source: ir.AddressId
+}
+
+fn snapshot_at(
+    b: ir.Body,
+    info: BodyInfo,
+    groups: List[(u32, u32)],
+    defs: List[u64],
+    k: u64,
+) -> Option[Snapshot] {
+    let (to, from, n) = moved_words(b, defs, k)?
+    if n < WIDE
+        || k < 5
+        || info.inst_block[k - 5] != info.inst_block[k]
+        || ir.fail_of(b, b.insts[k]) != None {
+        return None
+    }
+    let dst = located(b, defs, to)?
+    let src = located(b, defs, from)?
+    let high: u64 = int.widen(addr_slot(b, dst)?)
+    let ir.Const(result: size, ..) = b.insts[k - 1] else {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let args = b.calls[int.widen(c.id)].args
+    if first_word_of(b, src) == None
+        || n > high + 1
+        || !list.contains(groups, (ir.narrow(high + 1 - n), ir.narrow(n)))
+        || b.insts[k - 5] != ir.Place(address: dst, fail: None)
+        || b.insts[k - 4] != ir.Place(address: src, fail: None)
+        || defs[ir.value_name(to)] != k - 3
+        || defs[ir.value_name(from)] != k - 2
+        || b.args[ir.end(args) - 1] != ir.ByValue(size) {
+        return None
+    }
+    for a in [dst, src] {
+        if info.addr_defs[int.widen(a.id)] != 1 || info.addr_uses[int.widen(a.id)] != 1 {
+            return None
+        }
+    }
+    for v in [to, from, size] {
+        if info.val_uses[ir.value_name(v)] != 1 {
+            return None
+        }
+    }
+    Some(Snapshot(call: k, high: high, words: n, source: src))
+}
+
+// Walk every path back to the snapshot, including back edges. Only an unexposed
+// scalar local can be written while a read still depends on the original storage.
+fn snapshot_stable(
+    b: ir.Body,
+    f: PrFlow,
+    private: List[bool],
+    gone: List[bool],
+    site: u64,
+    take reads: List[(u64, u64)],
+) -> bool {
+    let mut pending = take reads
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    while let Some((t, end)) = ir.pop(mut pending) {
+        let start: u64 = int.widen(b.blocks[t].insts.start)
+        let mut at = end
+        while at > start && at != site + 1 {
+            at -= 1
+            if gone[at] {
+                continue
+            }
+            match b.insts[at] {
+                ir.Store(address: a, ..) => {
+                    let Some(slot) = addr_slot(b, a) else {
+                        return false
+                    }
+                    if !private[int.widen(slot)] {
+                        return false
+                    }
+                }
+                ir.Call(call: c) => if !quiet_call(b, b.calls[int.widen(c.id)]) {
+                    return false
+                },
+                ir.Drop(..) | ir.Tick(..) => return false,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..) => {}
+            }
+        }
+        if at > start {
+            continue
+        }
+        if t == 0 || f.exc[t] {
+            return false
+        }
+        for p in f.preds[t] {
+            if !seen[p] {
+                seen[p] = true
+                ir.push(mut pending, (p, ir.end(b.blocks[p].insts)))
+            }
+        }
+    }
+    true
+}
+
+type SnapshotReads {
+    fixed: List[u64],
+    fields: List[(u64, u32)],
+    indirect: List[(u64, u64)]
+}
+
+// Every address into this allocation must lead only to reads. Count the uses
+// discharged by field addressing and index arithmetic. An escape, drop, edge
+// argument or unrecognised use leaves an outstanding use and keeps the copy.
+fn snapshot_reads(
+    b: ir.Body,
+    info: BodyInfo,
+    f: PrFlow,
+    idom: List[u64],
+    s: Snapshot,
+) -> Option[SnapshotReads] {
+    let mut reads = SnapshotReads(fixed: [], fields: [], indirect: [])
+    let mut aliases: List[bool] = []
+    ir.fill(mut aliases, int.widen(b.values), false)
+    let mut left = 0u64
+    let origin = info.inst_block[s.call]
+    for t in f.order {
+        let mut last_read = NO_INDEX
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                result: v,
+                left: p,
+                fail: None,
+                ..,
+            ) = b.insts[k] && aliases[ir.value_name(p)] {
+                left -= 1
+                aliases[ir.value_name(v)] = true
+                left += info.val_uses[ir.value_name(v)]
+                continue
+            }
+            let ir.Place(address: a, fail: fail_to) = b.insts[k] else {
+                continue
+            }
+            let i: u64 = int.widen(a.id)
+            let row = b.addresses[i]
+            let direct = if let ir.SlotBase(slot) = row.base {
+                let x: u64 = int.widen(slot.id)
+                if x > s.high || s.high - x >= s.words || k == s.call - 5 {
+                    continue
+                }
+                if row.steps.len != 0 {
+                    return None
+                }
+                ir.push(mut reads.fields, (i, ir.narrow(s.high - x)))
+                true
+            } else if let ir.ValueBase(p) = row.base && aliases[ir.value_name(p)] {
+                if addr_out_field(b, a, p.id) == None {
+                    return None
+                }
+                left -= 1
+                false
+            } else {
+                continue
+            }
+            if fail_to != None
+                || info.addr_uses[i] != 1
+                || info.addr_defs[i] != 1
+                || k + 1 >= ir.end(r)
+                || (
+                    if t == origin {
+                        k <= s.call
+                    } else {
+                        !pr_dominates(idom, 2 * origin + 1, 2 * t)
+                    }
+                ) {
+                return None
+            }
+            if let ir.Read(address: used, ..) = b.insts[k + 1] && used == a {
+                if direct {
+                    if list.len(reads.fixed) == 3 {
+                        return None
+                    }
+                    ir.push(mut reads.fixed, k)
+                } else {
+                    last_read = k
+                }
+            } else if let ir.Locate(result: v, address: used) = b.insts[k + 1] && used == a {
+                aliases[ir.value_name(v)] = true
+                left += info.val_uses[ir.value_name(v)]
+            } else {
+                return None
+            }
+        }
+        if last_read != NO_INDEX {
+            ir.push(mut reads.indirect, (t, last_read))
+        }
+    }
+    if left != 0 {
+        return None
+    }
+    Some(take reads)
+}
+
+fn forward_snapshots(mut b: ir.Body, info: BodyInfo, mut groups: List[(u32, u32)]) -> bool {
+    if !info.has_located_slot
+        || info.max_located_slot + 1 < WIDE
+        || list.is_empty(groups)
+        || !list.is_empty(b.slot_words)
+        || b.packed.len != 0
+        || !string.contains(b.spelling, "move_bytes") {
+        return false
+    }
+    let defs = move_defs(b)
+    let mut copies: List[Snapshot] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Call(..) = b.insts[k] else {
+            continue
+        }
+        if let Some(s) = snapshot_at(b, info, groups, defs, k) {
+            ir.push(mut copies, s)
+        }
+    }
+    if list.is_empty(copies) || !single_words(b) {
+        return false
+    }
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            return false
+        }
+    }
+    let Some(f) = pr_flow(pr_exits(b)) else {
+        return false
+    }
+    let nb = list.len(b.blocks)
+    if list.len(f.order) != nb {
+        return false
+    }
+    let idom = split_idoms(f, nb)
+    let exposed = exposed_slots(b)
+    let mut private: List[bool] = []
+    ir.fill(mut private, list.len(exposed), false)
+    for (lo, n) in groups {
+        let i: u64 = int.widen(lo)
+        if n == 1 && i < list.len(exposed) {
+            private[i] = !exposed[i]
+        }
+    }
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut plans: List[(Snapshot, SnapshotReads)] = []
+    // A later snapshot that becomes scalar reads is no longer a write
+    // between an earlier snapshot and its indexed reads.
+    while let Some(s) = ir.pop(mut copies) {
+        let Some(take reads) = snapshot_reads(b, info, f, idom, s) else {
+            continue
+        }
+        let mut reads = take reads
+        let indirect = replace(mut reads.indirect, [])
+        if !snapshot_stable(b, f, private, gone, s.call, take indirect) {
+            continue
+        }
+        gone[s.call] = true
+        ir.push(mut plans, (s, take reads))
+    }
+    if list.is_empty(plans) {
+        return false
+    }
+    let mut ranges: List[(u64, u64)] = []
+    for (s, reads) in plans {
+        ir.push(mut ranges, (s.high + 1 - s.words, s.high))
+        let base = b.addresses[int.widen(s.source.id)].base
+        for (i, offset) in reads.fields {
+            let start: u32 = ir.narrow(list.len(b.steps))
+            ir.push(mut b.steps, ir.Field(offset))
+            b.addresses[i] = ir.AddressRow(base: base, steps: ir.Range(start: start, len: 1))
+        }
+        // The two places, two locates, size and call have room for three
+        // scalar reads. Move each place with its read, preserving both names.
+        let mut at = s.call - 5
+        for k in reads.fixed {
+            b.insts[at] = b.insts[k]
+            b.insts[at + 1] = b.insts[k + 1]
+            gone[k] = true
+            gone[k + 1] = true
+            at += 2
+        }
+        gone[s.call] = false
+        for k in at .. s.call + 1 {
+            gone[k] = true
+        }
+    }
+    pr_remove(mut b, [], gone)
+    let mut params: List[List[u64]] = []
+    let mut args: List[List[u64]] = []
+    for _ in b.blocks {
+        ir.push(mut params, [])
+    }
+    for _ in b.edges {
+        ir.push(mut args, [])
+    }
+    let _ = compact_body(mut b, ranges, params, args)
+    shift_slot_groups(mut groups, ranges)
+    true
+}
+
 fn forward_pass(
     mut b: ir.Body,
     out: u32,
@@ -1491,6 +1807,10 @@ fn forward_pass(
         }
     }
     if list.len(plans) == 0 {
+        if forward_snapshots(mut b, info, mut slot_groups) {
+            ir.validate(b, ir.After)?
+            return Ok(true)
+        }
         forward_field_moves(mut b, info, slot_groups)
         return Ok(false)
     }
