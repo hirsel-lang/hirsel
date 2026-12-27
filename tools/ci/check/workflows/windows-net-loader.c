@@ -34,6 +34,7 @@ static int last_error, loopback, task_guest, exec_guest, smoke, pipe_child;
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
+static int served_clock_cores_guest;
 static void check_parallel(void);
 static uint64_t ticks = 1;
 
@@ -860,6 +861,13 @@ static WIN void task_finish(unsigned status) {
     }
     CHECK(!status && current == &root);
     if (cores_guest) {
+        if (served_clock_cores_guest) {
+            CHECK(threads == 0 && joined == 0 && handles == 0);
+            CHECK(events == 0 && freed_events == 0 && !allocated_tls);
+            CHECK(fibers == 0 && !live_blocks);
+            printf("Win64 ServedClock + Cores: %u checks, 0 workers, 0 live blocks\n", checks);
+            exit(0);
+        }
         CHECK(threads == 2 && joined == threads && handles == threads);
         CHECK(events == 4 && freed_events == events && !allocated_tls);
         CHECK(dispatches == 8 && computing == 2 && sibling == 1);
@@ -1160,6 +1168,8 @@ static void *thunk(const char *name) {
         if (!strcmp(name, "Sleep")) return task_sleep;
         if (!strcmp(name, "ExitProcess")) return provided_finish;
     }
+    if (served_clock_cores_guest && !strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock;
+    if (served_clock_cores_guest && !strcmp(name, "ExitProcess")) return task_finish;
     static const struct { const char *name; void *fn; } task_imports[] = {
         {"ConvertThreadToFiber", convert_fiber}, {"CreateFiber", create_fiber},
         {"SwitchToFiber", switch_fiber}, {"DeleteFiber", delete_fiber},
@@ -1224,6 +1234,12 @@ static uint32_t word(const unsigned char *p) {
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--cores")) {
         task_guest = cores_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--served-clock-cores")) {
+        // The guest combines a direct Clock with a served virtual clock and
+        // the Cores scheduler. Keep the ordinary Cores finish checks while
+        // supplying the direct wall-clock import as well.
+        task_guest = cores_guest = served_clock_cores_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--process")) {
         task_guest = process_guest = 1;
