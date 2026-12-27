@@ -601,10 +601,11 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
         machine.PackHighHigh => "high_high",
         machine.PackCanonicalF32 => "canonical_f32",
         machine.PackCanonicalF64 => "canonical_f64",
-        machine.PackAnd
-            | machine.PackOr
-            | machine.PackXor
-            | machine.PackAndNot
+        machine.PackAnd => "and",
+        machine.PackOr => "or",
+        machine.PackAndNot => "andnot",
+        machine.PackEqI64 => "eq_i64",
+        machine.PackXor
             | machine.PackAddI8
             | machine.PackAddI16
             | machine.PackAddI32
@@ -632,7 +633,6 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
             | machine.PackEqI8
             | machine.PackEqI16
             | machine.PackEqI32
-            | machine.PackEqI64
             | machine.PackGtI8
             | machine.PackGtI16
             | machine.PackGtI32
@@ -1660,7 +1660,7 @@ fn pk_nan_use(
     }
     if let ir.Binary(
         op: op,
-        ty: ir.U64,
+        ty: ir.U64 | ir.I64,
         fail: None,
         ..,
     ) = w.insts[k] && (op == ir.BitAnd || op == ir.BitXor) {
@@ -1689,6 +1689,16 @@ fn pk_seed_width(bits: u64) -> u8 {
     width
 }
 
+type PkSources {
+    // The deepest loop and the width at which each value owes a normalization, or no width if
+    // one could change bits that are not a float's.
+    at: List[(u64, u8)],
+    // The same for a parameter that still holds the vector it was loaded with while its count
+    // is zero.
+    begun: List[(u64, u8)],
+    count: List[u64]
+}
+
 // An exit can also be taken on the first test. Every incoming word must either
 // owe the same normalization or already be unchanged by it.
 fn pk_loop_sources(
@@ -1696,12 +1706,21 @@ fn pk_loop_sources(
     depth: List[u64],
     def: List[u64],
     consts: List[Option[u64]],
-) -> List[(u64, u8)] {
+) -> PkSources {
+    let mut s = PkSources(at: [], begun: [], count: [])
     if !list.contains(depth, 1) {
-        return []
+        return s
     }
-    let mut source: List[(u64, u8)] = []
-    ir.fill(mut source, ir.names(w), (0, 0))
+    ir.fill(mut s.at, ir.names(w), (0, 0))
+    for e in w.edges {
+        let t: u64 = int.widen(e.target.id)
+        for j in 0u64 .. int.widen(e.args.len) {
+            // The caller passes the first block's.
+            if t != 0 {
+                s.at[ir.value_name(ir.param(w, t, j))] = (0, PK_NAN_BOTH)
+            }
+        }
+    }
     for t in 0u64 .. list.len(w.blocks) {
         let r = w.blocks[t].insts
         for k in int.widen(r.start) .. ir.end(r) {
@@ -1714,38 +1733,211 @@ fn pk_loop_sources(
             let row = w.calls[int.widen(c.id)]
             let x = ir.value_name(w.pool[int.widen(row.results.start)])
             if let Some(wide) = machine.pack_math(op) {
-                source[x] = (depth[t], pk_nan_width(wide))
+                s.at[x] = (depth[t], pk_nan_width(wide))
+            } else if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
+                s.at[x] = (depth[t], pk_nan_width(op == machine.PackCanonicalF64))
             } else if op == machine.PackZero {
-                source[x] = (0, PK_NAN_BOTH)
+                s.at[x] = (0, PK_NAN_BOTH)
             } else if op == machine.PackJoin {
                 if let (Some(a), Some(b)) = (consts[pk_arg(w, row, 0)], consts[pk_arg(w, row, 1)]) {
-                    source[x] = (0, pk_seed_width(a) & pk_seed_width(b))
+                    s.at[x] = (0, pk_seed_width(a) & pk_seed_width(b))
                 }
             } else if let Some(bits) = pk_repeated_bits(w, def, consts, x) {
-                source[x] = (0, pk_seed_width(bits))
+                s.at[x] = (0, pk_seed_width(bits))
             }
         }
-        for i in int.widen(w.blocks[t].params.start) .. ir.end(w.blocks[t].params) {
-            source[ir.value_name(w.pool[i])] = (0, PK_NAN_BOTH)
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in w.edges {
+            let t: u64 = int.widen(e.target.id)
+            for j in 0u64 .. int.widen(e.args.len) {
+                let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
+                let d = ir.value_name(ir.param(w, t, j))
+                let next = pk_owed(s.at[d], s.at[x])
+                if next != s.at[d] {
+                    s.at[d] = next
+                    changed = true
+                }
+            }
         }
     }
+    pk_begun(w, consts, mut s)
+    s
+}
+
+fn pk_owed(a: (u64, u8), b: (u64, u8)) -> (u64, u8) {
+    let width = a.1 & b.1
+    if width == 0 {
+        (0, 0)
+    } else {
+        (order.max(a.0, b.0), width)
+    }
+}
+
+// The word each value is a small step above. A 64-bit count of such steps never returns to zero.
+fn pk_steps(w: ir.Body, consts: List[Option[u64]]) -> List[u64] {
+    let mut from: List[u64] = []
+    ir.fill(mut from, ir.names(w), PR_NONE)
+    for inst in w.insts {
+        if let ir.Binary(op: ir.Add, ty: ir.U64 | ir.I64, result: r, left: a, right: b, ..) = inst {
+            let (x, y) = (ir.value_name(a), ir.value_name(b))
+            if let Some(n) = consts[y] {
+                if n != 0 && n <= 64 {
+                    from[ir.value_name(r)] = x
+                }
+            } else if let Some(n) = consts[x] {
+                if n != 0 && n <= 64 {
+                    from[ir.value_name(r)] = y
+                }
+            }
+        }
+    }
+    take from
+}
+
+// The parameter of each block that is zero until a loop turns and never again, by position.
+fn pk_counts(w: ir.Body, consts: List[Option[u64]], from: List[u64]) -> List[u64] {
+    let n = ir.names(w)
+    let mut good: List[bool] = []
+    ir.fill(mut good, n, false)
+    let mut turns: List[bool] = []
+    ir.fill(mut turns, n, false)
     for e in w.edges {
         let t: u64 = int.widen(e.target.id)
         for j in 0u64 .. int.widen(e.args.len) {
-            let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
-            let d = ir.value_name(ir.param(w, t, j))
-            if d == x {
-                continue
-            }
-            if def[x] == PR_NONE {
-                source[d] = (0, 0)
-                continue
-            }
-            let (level, width) = source[d]
-            source[d] = (order.max(level, source[x].0), width & source[x].1)
+            let d = ir.param(w, t, j)
+            good[ir.value_name(d)] = t != 0 && !machine.is_wide(w, d)
         }
     }
-    take source
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in w.edges {
+            let t: u64 = int.widen(e.target.id)
+            for j in 0u64 .. int.widen(e.args.len) {
+                let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
+                let d = ir.value_name(ir.param(w, t, j))
+                if good[d] && !good[x] && from[x] != d && consts[x] != Some(0) {
+                    good[d] = false
+                    changed = true
+                }
+            }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for e in w.edges {
+            let t: u64 = int.widen(e.target.id)
+            for j in 0u64 .. int.widen(e.args.len) {
+                let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
+                let d = ir.value_name(ir.param(w, t, j))
+                if !good[d] {
+                    continue
+                }
+                let both = good[x] && (turns[x] || turns[d])
+                if (from[x] == d || both) && !turns[d] {
+                    turns[d] = true
+                    changed = true
+                }
+                if both && !turns[x] {
+                    turns[x] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut at: List[u64] = []
+    ir.fill(mut at, list.len(w.blocks), PR_NONE)
+    for t in 0u64 .. list.len(w.blocks) {
+        for j in 0u64 .. int.widen(w.blocks[t].params.len) {
+            if at[t] == PR_NONE && turns[ir.value_name(ir.param(w, t, j))] {
+                at[t] = j
+            }
+        }
+    }
+    take at
+}
+
+// A loaded vector may be another type's words, as in a payload the loop never matched, so a
+// normalization is due only once the loop has turned. The count that travels beside it tells.
+fn pk_begun(w: ir.Body, consts: List[Option[u64]], mut s: PkSources) {
+    let n = ir.names(w)
+    let mut loaded: List[bool] = []
+    ir.fill(mut loaded, n, false)
+    let mut any = false
+    for inst in w.insts {
+        if let ir.Read(result: r, ..) = inst {
+            loaded[ir.value_name(r)] = true
+            any = any || machine.is_wide(w, r)
+        }
+    }
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Call(
+            call: c,
+        ) = w.insts[k] && machine.inline_pack(w, k) == Some(machine.PackJoin) {
+            let row = w.calls[int.widen(c.id)]
+            if loaded[pk_arg(w, row, 0)] && loaded[pk_arg(w, row, 1)] {
+                loaded[ir.value_name(w.pool[int.widen(row.results.start)])] = true
+                any = true
+            }
+        }
+    }
+    ir.fill(mut s.begun, n, (0, 0))
+    ir.fill(mut s.count, n, PR_NONE)
+    if !any {
+        return
+    }
+    let from = pk_steps(w, consts)
+    let counts = pk_counts(w, consts, from)
+    for e in w.edges {
+        let t: u64 = int.widen(e.target.id)
+        if counts[t] == PR_NONE {
+            continue
+        }
+        for j in 0u64 .. int.widen(e.args.len) {
+            let d = ir.param(w, t, j)
+            let name = ir.value_name(d)
+            if machine.is_wide(w, d) && s.at[name].1 == 0 {
+                s.begun[name] = (0, PK_NAN_BOTH)
+                s.count[name] = ir.value_name(ir.param(w, t, counts[t]))
+            }
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in w.edges {
+            let t: u64 = int.widen(e.target.id)
+            if counts[t] == PR_NONE {
+                continue
+            }
+            let c = ir.value_name(w.pool[int.widen(e.args.start) + counts[t]])
+            for j in 0u64 .. int.widen(e.args.len) {
+                let d = ir.value_name(ir.param(w, t, j))
+                if s.begun[d].1 == 0 {
+                    continue
+                }
+                let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
+                let owed = if from[c] == s.count[d] {
+                    s.at[x]
+                } else if s.count[x] == c {
+                    s.begun[x]
+                } else if consts[c] == Some(0) && loaded[x] {
+                    (0, PK_NAN_BOTH)
+                } else {
+                    (0, 0)
+                }
+                let next = pk_owed(s.begun[d], owed)
+                if next != s.begun[d] {
+                    s.begun[d] = next
+                    changed = true
+                }
+            }
+        }
+    }
 }
 
 type PkExit: plain {
@@ -1753,7 +1945,8 @@ type PkExit: plain {
     inst: u64,
     value: u64,
     width: u8,
-    via: u64
+    via: u64,
+    count: u64
 }
 
 fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[u8] {
@@ -1792,13 +1985,17 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
             }
             let (lanes, carries) = pk_nan_use(w, k, def, consts, uses)
             for x in uses {
-                if let ir.Store(..)
-                    | ir.Call(
-                        ..,
-                    ) = w.insts[
-                    k
-                ] && !list.is_empty(source) && source[x].0 > depth[t] && source[x].1 != 0 {
-                    let width = source[x].1
+                let mut owed = (0u64, 0u8)
+                let mut count = PR_NONE
+                if !list.is_empty(source.at) {
+                    owed = source.at[x]
+                    if owed.1 == 0 {
+                        owed = source.begun[x]
+                        count = source.count[x]
+                    }
+                }
+                let (level, width) = owed
+                if let ir.Store(..) | ir.Call(..) = w.insts[k] && width != 0 && level > depth[t] {
                     if lanes & width == 0 || carries {
                         let via = if lanes & width != 0 {
                             defs[0]
@@ -1807,7 +2004,14 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
                         }
                         ir.push(
                             mut exits,
-                            PkExit(block: t, inst: k, value: x, width: width, via: via),
+                            PkExit(
+                                block: t,
+                                inst: k,
+                                value: x,
+                                width: width,
+                                via: via,
+                                count: count,
+                            ),
                         )
                     }
                     continue
@@ -1861,14 +2065,32 @@ fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[
     take show
 }
 
-fn pk_normalize(mut w: ir.Body, raw: ir.ValueId, result: ir.ValueId, wide: bool) -> ir.Inst {
-    let op = if wide {
+fn pk_normalizer(wide: bool) -> machine.PackOp {
+    if wide {
         machine.PackCanonicalF64
     } else {
         machine.PackCanonicalF32
     }
-    let callee = pk_name(mut w, op)
+}
+
+fn pk_normalize(mut w: ir.Body, raw: ir.ValueId, result: ir.ValueId, wide: bool) -> ir.Inst {
+    let callee = pk_name(mut w, pk_normalizer(wide))
     pk_call(mut w, callee, [raw], result)
+}
+
+fn pk_exit_op(
+    mut w: ir.Body,
+    mut calls: List[(u64, ir.Inst, ir.Origin)],
+    e: PkExit,
+    op: machine.PackOp,
+    args: List[ir.ValueId],
+) -> ir.ValueId {
+    let v = fresh_value(mut w)
+    w.packed.len += 1
+    let callee = pk_name(mut w, op)
+    let inst = pk_call(mut w, callee, args, v)
+    ir.push(mut calls, (e.block, inst, w.origins[e.inst]))
+    v
 }
 
 fn pk_exit_calls(
@@ -1879,6 +2101,7 @@ fn pk_exit_calls(
 ) -> List[(u64, ir.Inst, ir.Origin)] {
     let mut calls: List[(u64, ir.Inst, ir.Origin)] = []
     let mut made: Map[(u64, u64), ir.ValueId] = map.new()
+    let mut unturned: Map[(u64, u64), ir.ValueId] = map.new()
     for e in exits {
         if show[e.value] & e.width != 0
             || e.via != PR_NONE && show[e.via] & e.width == 0
@@ -1890,10 +2113,24 @@ fn pk_exit_calls(
         let result = if let Some(v) = ir.map_get(made, key) {
             v
         } else {
-            let v = fresh_value(mut w)
-            w.packed.len += 1
-            let inst = pk_normalize(mut w, raw, v, e.width == PK_NAN64)
-            ir.push(mut calls, (e.block, inst, w.origins[e.inst]))
+            let op = pk_normalizer(e.width == PK_NAN64)
+            let mut v = pk_exit_op(mut w, mut calls, e, op, [raw])
+            if e.count != PR_NONE {
+                let turn = (e.block, e.count)
+                let mask = if let Some(m) = ir.map_get(unturned, turn) {
+                    m
+                } else {
+                    let count = value_of(e.count)
+                    let c = pk_exit_op(mut w, mut calls, e, machine.PackSplatI64, [count])
+                    let zero = pk_exit_op(mut w, mut calls, e, machine.PackZero, [])
+                    let m = pk_exit_op(mut w, mut calls, e, machine.PackEqI64, [c, zero])
+                    ir.map_insert(mut unturned, turn, m)
+                    m
+                }
+                let kept = pk_exit_op(mut w, mut calls, e, machine.PackAnd, [mask, raw])
+                let rest = pk_exit_op(mut w, mut calls, e, machine.PackAndNot, [mask, v])
+                v = pk_exit_op(mut w, mut calls, e, machine.PackOr, [kept, rest])
+            }
             ir.map_insert(mut made, key, v)
             v
         }

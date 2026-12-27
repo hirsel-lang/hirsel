@@ -1836,4 +1836,190 @@ fn a_select_with_a_zero_arm_is_one_mask_and_keeps_every_other_bit() {
     }
 }
 
+fn float_seed_bits(wide: bool) -> (u64, u64, u64) {
+    if wide {
+        (0xfff8000000001234, 0x7ff0000000000001, 0x7ff8000000000000)
+    } else {
+        (0xffc123457f800001, 0xff8000017fcabcde, 0x7fc000007fc00000)
+    }
+}
+
+// SEM-2 gives every float NaN one pattern, and an integer vector keeps its bits. The three
+// loops differ in the source's types only, so the empty loop tells them apart.
+@test
+fn loops_over_a_loaded_vector_normalize_it_once_after_the_last_turn() {
+    for (
+        ty,
+        n,
+        add,
+        canon,
+    ) in [
+        ("f32", 4u64, machine.PackAddF32, machine.PackCanonicalF32),
+        ("f64", 2u64, machine.PackAddF64, machine.PackCanonicalF64),
+    ] {
+        let float = "Simd[\(ty), \(n)]"
+        let bits = "Simd[u\(128 / n), \(n)]"
+        let (lo, hi, nan) = float_seed_bits(n == 2)
+        let converted = "fn f(seed: \(bits), step: \(float), n: u64) -> \(float) noalloc {\n    let mut v: \(float) = simd.from_bits(seed)\n    for _ in 0u64 .. n { v = simd.add(v, step) }\n    v\n}\n"
+        let direct = "fn f(seed: \(float), step: \(float), n: u64) -> \(float) noalloc {\n    let mut v = seed\n    for _ in 0u64 .. n { v = simd.add(v, step) }\n    v\n}\n"
+        let integer = "fn f(seed: \(bits), step: \(float), n: u64) -> \(bits) noalloc {\n    let mut v = seed\n    for _ in 0u64 .. n { v = simd.to_bits(simd.add(simd.from_bits(v), step)) }\n    v\n}\n"
+        for (
+            source,
+            low,
+            high,
+            idle_low,
+            idle_high,
+        ) in [
+            (converted, lo, hi, nan, nan),
+            (direct, nan, 0x8000000000000000u64, nan, 0x8000000000000000u64),
+            (integer, lo, hi, lo, hi),
+        ] {
+            let b = compiled_packed_body(source)
+            assert(float_loop_op(b, add) && !float_loop_op(b, canon), graph.print(b))
+            assert(count_pack_op(b, canon) == 1, graph.print(b))
+            let link = lane_image(b)
+            for trips in [0u64, 1u64, 2u64, 19u64] {
+                let x = returned(execute_with(
+                    link.image,
+                    [low, high, lo, hi],
+                    link.starts[0],
+                    [HEAP, HEAP + 16, trips],
+                    2000,
+                ))
+                let want = if trips == 0 {
+                    (idle_low, idle_high)
+                } else {
+                    (nan, nan)
+                }
+                assert(x[1] == 0 && (x[0], x[2]) == want, "\(trips)\n\(graph.print(b))")
+            }
+        }
+    }
+}
+
+@test
+fn a_payload_the_loop_never_matched_keeps_its_integer_bits() {
+    for (
+        ty,
+        n,
+        canon,
+    ) in [("f32", 4u64, machine.PackCanonicalF32), ("f64", 2u64, machine.PackCanonicalF64)] {
+        let float = "Simd[\(ty), \(n)]"
+        let bits = "Simd[u\(128 / n), \(n)]"
+        let (lo, hi, nan) = float_seed_bits(n == 2)
+        let b = compiled_packed_body(
+            "fn f(seed: \(bits), step: \(float), n: u64, matched: bool) -> \(bits) noalloc {\n    let mut e: Result[\(float), \(bits)] = if matched { Ok(step) } else { Error(seed) }\n    let mut turns = 0u64\n    while let Ok(y) = e {\n        if turns == n { break }\n        turns += 1\n        e = Ok(simd.add(y, step))\n    }\n    match e {\n        Ok(y) => simd.to_bits(y),\n        Error(x) => x,\n    }\n}\n",
+        )
+        let link = lane_image(b)
+        for trips in [0u64, 1u64, 5u64] {
+            for matched in [0u64, 1u64] {
+                let x = returned(execute_with(
+                    link.image,
+                    [lo, hi, nan, nan],
+                    link.starts[0],
+                    [HEAP, HEAP + 16, trips, matched],
+                    2000,
+                ))
+                let want = if matched == 0 {
+                    (lo, hi)
+                } else {
+                    (nan, nan)
+                }
+                assert(x[1] == 0 && (x[0], x[2]) == want, "\(trips)\n\(graph.print(b))")
+            }
+        }
+        assert(count_pack_op(b, canon) > 0, graph.print(b))
+    }
+}
+
+@test
+fn sums_loaded_from_a_list_leave_both_copies_of_their_loop_raw() {
+    for (
+        ty,
+        n,
+        add,
+        canon,
+    ) in [
+        ("f32", 8u64, machine.PackAddF32, machine.PackCanonicalF32),
+        ("f64", 4u64, machine.PackAddF64, machine.PackCanonicalF64),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        let b = compiled_packed_body(
+            "fn f(mut a: List[\(ty)], n: u64) {\n    let mut x: \(v) = list.lanes(a, 1)\n    let mut y: \(v) = list.lanes(a, 2)\n    for i in 0u64 .. n {\n        let p = (i & 7) * \(n)\n        let b: \(v) = list.lanes(a, p)\n        x = simd.add(x, simd.mul(simd.splat(a[p + \(n)]), b))\n        y = simd.add(y, simd.mul(simd.splat(a[p + \(n + 1)]), b))\n    }\n    list.set_lanes(mut a, 0, x)\n    list.set_lanes(mut a, \(n), y)\n}\n",
+        )
+        assert(float_loop_op(b, add) && !float_loop_op(b, canon), graph.print(b))
+        assert(count_pack_op(b, canon) == 4, graph.print(b))
+    }
+}
+
+@test
+fn every_store_a_loop_makes_holds_canonical_lanes() {
+    for (ty, wide) in [("f32", false), ("f64", true)] {
+        let (lo, hi, nan) = float_seed_bits(wide)
+        let source =
+            #|graph v1
+            #|values 16
+            #|addr a0 = v0 field 0
+            #|addr a1 = v0 field 1
+            #|addr a2 = v12 field 0
+            #|addr a3 = v12 field 1
+            #|b0(v0, v1):
+            #|  address a0
+            #|  v2 = read a0
+            #|  address a1
+            #|  v3 = read a1
+            #|  v4 = const 0
+            #|  jump b1(v4, v2, v3)
+            #|b1(v5, v6, v7):
+            #|  v8 = lt u64 v5, v1
+            #|  branch v8, b2, b3
+            #|b2:
+            #|  v9, v10 = call rt.v128_add_TY (v6, v7, v6, v7)
+            #|  v13 = const 1
+            #|  v14 = add v5, v13
+            #|  v15 = const 16
+            #|  v11 = mul v14, v15
+            #|  v12 = add v0, v11
+            #|  address a2
+            #|  store a2, v9
+            #|  address a3
+            #|  store a3, v10
+            #|  jump b1(v14, v9, v10)
+            #|b3:
+            #|  return v5
+            #|
+        let b = with_whole_vectors(load(swap(source, "TY", ty)))
+        assert(canonical_packs(b) == 1, graph.print(b))
+        let link = lane_image(b)
+        let at = STACK_TOP - 1024
+        for trips in [0u64, 1u64, 3u64] {
+            let mut c = cpu(link.image, [], [], link.starts[0], [at, trips], 1000, 256)
+            store_at(mut c, at, 8, lo)
+            store_at(mut c, at + 8, 8, hi)
+            assert(returned(execute_cpu(mut c))[1] == 0)
+            assert(load_at(c, at, 8) == lo && load_at(c, at + 8, 8) == hi, graph.print(b))
+            for i in 1u64 .. trips + 1 {
+                let cell = at + 16 * i
+                assert(load_at(c, cell, 8) == nan && load_at(c, cell + 8, 8) == nan, graph.print(b))
+            }
+        }
+    }
+}
+
+@test
+fn halves_compared_and_finite_lanes_stored_in_a_loop_stay_raw() {
+    for (ty, n) in [("f32", 4u64), ("f64", 2u64)] {
+        let v = "Simd[\(ty), \(n)]"
+        let halves = compiled_packed_body(
+            "fn f(seed: \(v), step: \(v), n: u64) -> u64 noalloc {\n    let mut v = seed\n    let mut same = 0u64\n    for _ in 0u64 .. n {\n        v = simd.add(v, step)\n        if float.eq(simd.extract(v, 0), simd.extract(v, \(n / 2))) { same += 1 }\n    }\n    if float.eq(simd.extract(v, 0), simd.extract(v, \(n / 2))) { same += 1 }\n    same\n}\n",
+        )
+        assert(count_pack_op(halves, machine.PackHigh) > 0, graph.print(halves))
+        assert(canonical_packs(halves) == 0, graph.print(halves))
+        let finite = compiled_packed_body(
+            "fn f(mut kept: List[\(ty)], seed: Simd[i32, 4], step: Simd[i32, 4], n: u64) {\n    let scale: Simd[\(ty), 4] = simd.splat(0.000030517578125)\n    let mut w = seed\n    for i in 0u64 .. n {\n        let x: Simd[\(ty), 4] = simd.from_int(w)\n        list.set_lanes(mut kept, (i % 8) * 4, simd.mul(x, scale))\n        w = simd.wrapping_add(w, step)\n    }\n}\n",
+        )
+        assert(canonical_packs(finite) == 0, graph.print(finite))
+    }
+}
+
 const PK_ALL: u64 = 18446744073709551615
