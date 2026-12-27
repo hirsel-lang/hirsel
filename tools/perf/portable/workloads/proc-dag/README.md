@@ -26,6 +26,10 @@ Each run checks all 512 triples with `cmp` and the [pinned SHA-256](transcript.s
 The 1,536 bytes include 32 nonzero exits and eight signals encoded as 137.
 The digest is `7be5fa5e36cbf8324fe8cd1ce8c9e7bf6a309e978496249eb2da5e4ad4333a80`.
 
+[`workload.json`](workload.json) runs each program directly, as `WIDTH json ROUNDS`,
+so a profile samples the Hirsel parent. It repeats the graph `ROUNDS` times and
+prints the byte count and the FNV-1a 64 digest of the transcripts.
+
 ## Measured run
 
 Three interleaved rounds per width on an AMD EPYC 7401P, Linux x86-64,

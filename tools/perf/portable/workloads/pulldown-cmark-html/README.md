@@ -13,5 +13,7 @@ listed in `fixtures.sha256`, which was generated from the checked-in bytes.
 
 The `parse` row times the event walk and reports a digest of the preloaded event
 inputs. The `html` row times GFM HTML rendering and reports a digest of the
-rendered byte stream. Both rows report `docs`, `parse_ns`, `html_ns`, `events`,
-`content`, and `digest` so the schema checks compare the engines before ratios.
+rendered byte stream. Both rows report `docs`, `units`, `parse_ns`, `html_ns`,
+`events`, `content`, and `digest` so the schema checks compare the engines before
+ratios. The last argument repeats the timed work, and `units` counts documents
+times rounds. The digest covers one round.

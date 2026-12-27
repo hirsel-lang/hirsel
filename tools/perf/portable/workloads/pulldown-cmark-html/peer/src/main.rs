@@ -9,6 +9,7 @@ fn options() -> Options {
 fn digest(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "parse".into());
+    let rounds: usize = std::env::args().nth(2).map_or(1, |n| n.parse().unwrap());
     let names = fs::read_to_string("docs.lst").unwrap();
     let docs: Vec<String> = names.lines().map(|n| fs::read_to_string(format!("docs/{n}")).unwrap()).collect();
     let mut packed = Vec::new();
@@ -18,16 +19,19 @@ fn main() {
     let mut content = 0u64;
     let mut html_all = String::new();
     if mode == "parse" {
-        for doc in &docs {
+        for doc in (0..rounds).flat_map(|_| &docs) {
             for event in Parser::new_ext(doc, options()) {
                 events += 1;
                 content += match event { Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => s.len() as u64, _ => 0 };
             }
         }
     } else {
-        for doc in &docs { html::push_html(&mut html_all, Parser::new_ext(doc, options())); }
+        for _ in 0..rounds {
+            html_all.clear();
+            for doc in &docs { html::push_html(&mut html_all, Parser::new_ext(doc, options())); }
+        }
     }
     let ns = started.elapsed().as_nanos() as u64;
     let hash = if mode == "parse" { digest(&packed) } else { digest(html_all.as_bytes()) };
-    println!("{{\"docs\":{},\"parse_ns\":{},\"html_ns\":{},\"events\":{},\"content\":{},\"digest\":\"{}\"}}", docs.len(), if mode == "parse" { ns } else { 0 }, if mode == "html" { ns } else { 0 }, events, content, hash);
+    println!("{{\"docs\":{},\"units\":{},\"parse_ns\":{},\"html_ns\":{},\"events\":{},\"content\":{},\"digest\":\"{}\"}}", docs.len(), rounds * docs.len(), if mode == "parse" { ns } else { 0 }, if mode == "html" { ns } else { 0 }, events, content, hash);
 }

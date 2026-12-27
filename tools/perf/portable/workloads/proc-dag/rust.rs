@@ -42,15 +42,29 @@ fn chain(mut prior: u8) -> [u8; 192] {
 
 fn main() {
     let mut log = Vec::with_capacity(1536);
-    match std::env::args().nth(1).as_deref() {
-        Some("1") => (0..8).for_each(|i| log.extend(chain(i))),
-        Some("8") => {
-            let jobs: Vec<_> = (0..8).map(|i| thread::spawn(move || chain(i))).collect();
-            for job in jobs {
-                log.extend(job.join().unwrap());
+    let rounds = std::env::args().nth(3).map_or(1, |n| n.parse().unwrap());
+    for _ in 0..rounds {
+        match std::env::args().nth(1).as_deref() {
+            Some("1") => (0..8).for_each(|i| log.extend(chain(i))),
+            Some("8") => {
+                let jobs: Vec<_> = (0..8).map(|i| thread::spawn(move || chain(i))).collect();
+                for job in jobs {
+                    log.extend(job.join().unwrap());
+                }
             }
+            _ => panic!("expected 1 or 8"),
         }
-        _ => panic!("expected 1 or 8"),
+    }
+    if std::env::args().nth(2).as_deref() == Some("json") {
+        let h = log.iter().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ *b as u64).wrapping_mul(0x100000001b3)
+        });
+        println!(
+            "{{\"bytes\":{},\"units\":{},\"digest\":\"{h}\"}}",
+            log.len(),
+            log.len() / 3
+        );
+        return;
     }
     io::stdout().write_all(&log).unwrap();
 }

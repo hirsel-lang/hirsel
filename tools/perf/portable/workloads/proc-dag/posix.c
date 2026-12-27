@@ -5,8 +5,10 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -63,17 +65,29 @@ static void *chain(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    bool json = argc > 2;
+    assert(argc == 2 || (argc == 4 && !strcmp(argv[2], "json")));
+    unsigned rounds = json ? atoi(argv[3]) : 1;
+    uint64_t h = 0xcbf29ce484222325u;
     alarm(60);
-    if (!strcmp(argv[1], "1")) {
-        for (uintptr_t i = 0; i < 8; ++i) chain((void *)i);
-    } else {
-        assert(!strcmp(argv[1], "8"));
-        pthread_t threads[8];
-        for (uintptr_t i = 0; i < 8; ++i)
-            assert(pthread_create(&threads[i], NULL, chain, (void *)i) == 0);
-        for (unsigned i = 0; i < 8; ++i)
-            assert(pthread_join(threads[i], NULL) == 0);
+    for (unsigned round = 0; round < rounds; ++round) {
+        if (!strcmp(argv[1], "1")) {
+            for (uintptr_t i = 0; i < 8; ++i) chain((void *)i);
+        } else {
+            assert(!strcmp(argv[1], "8"));
+            pthread_t threads[8];
+            for (uintptr_t i = 0; i < 8; ++i)
+                assert(pthread_create(&threads[i], NULL, chain, (void *)i) == 0);
+            for (unsigned i = 0; i < 8; ++i)
+                assert(pthread_join(threads[i], NULL) == 0);
+        }
+        const uint8_t *b = &transcript[0][0][0];
+        for (size_t i = 0; i < sizeof transcript; ++i) h = (h ^ b[i]) * 0x100000001b3u;
+    }
+    if (json) {
+        printf("{\"bytes\":%zu,\"units\":%zu,\"digest\":\"%lu\"}\n", rounds * sizeof transcript,
+               rounds * sizeof transcript / 3, (unsigned long)h);
+        return 0;
     }
     return fwrite(transcript, sizeof transcript, 1, stdout) != 1;
 }

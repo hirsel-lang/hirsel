@@ -4,6 +4,8 @@ Run `make check CPU=25` with Linux taskset, Bash, GNU Make, Git, GCC/G++, zlib h
 
 The tables give medians of [three paired runs](samples.txt) on logical CPU 25 of a shared Intel Core i9-13900, Linux x86-64, GCC 15.2 and Hirsel compiler `2a3f174d6bf33b96a2ee733429ddafd13c84a020f83772cd1b199ce1eb3287e1`. Each pair runs Hirsel then its peer. Elapsed times use monotonic clocks. Host contention varied substantially, especially in the first round. Small differences are inconclusive.
 
+[`workload.json`](workload.json) runs `hirsel json` and `chess json` for the trees, and `hirsel FILE json` and `mini FILE` for one formula. Each prints one JSON line, so a profile samples the program itself.
+
 ## Chess
 
 Both implementations use bitboards, sliding rays, castling rights attached to rook squares, en passant targets and all four promotion choices. Both bulk-count safe leaves with popcount and use no transposition cache. A king move, a possible pin, a check evasion or an en passant capture requires a final attack test. Timers exclude board setup. Both outputs must match [the canonical counts](perft.txt) independently. Additional laws cover the rook endgame and promotion positions from the [perft results collection](https://www.chessprogramming.org/Perft_Results).

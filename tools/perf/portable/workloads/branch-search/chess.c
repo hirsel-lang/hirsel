@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 typedef uint64_t U;
 typedef struct {
@@ -191,7 +192,9 @@ static U now(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1000000000ULL + t.tv_nsec;
 }
-int main(void) {
+int main(int argc, char **argv) {
+  bool json = argc == 2 && !strcmp(argv[1], "json");
+  U nodes = 0, cases = 0, ns = 0;
   const char *boards[] = {
       "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
       "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R"};
@@ -199,7 +202,11 @@ int main(void) {
     Side us = position(boards[i], true), them = position(boards[i], false);
     for (int d = 5 - i; d <= 6 - i; d++) {
       U start = now(), n = perft(us, them, true, 0, d), elapsed = now() - start;
-      printf("%s%d %lu %lu\n", i ? "kiwi" : "start", d, n, elapsed);
+      nodes += n, cases++, ns += elapsed;
+      if (!json)
+        printf("%s%d %lu %lu\n", i ? "kiwi" : "start", d, n, elapsed);
     }
   }
+  if (json)
+    printf("{\"nodes\":%lu,\"cases\":%lu,\"ns\":%lu}\n", nodes, cases, ns);
 }
