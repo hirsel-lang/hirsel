@@ -9,9 +9,6 @@ pub fn mine_plan(
     now: u64,
 ) -> Result[mine.driver.MineSweepPlan, String] waits {
     let mut portfolio = mine.manifest.load_portfolio(root)?
-    for i in 0u64 .. list.len(portfolio.workloads) {
-        portfolio.workloads[i].needs_idle_box = false
-    }
     let mut req = mine.driver.default_sweep_request(
         option.unwrap_or(clone(kit), args.SHARED_KIT),
         base,
@@ -19,6 +16,276 @@ pub fn mine_plan(
     req.workloads = clone(ids)
     req.hosts_override = clone(hosts)
     mine.driver.plan_sweep(portfolio, req, reserved, now)
+}
+
+pub const MIN_INTERLEAVED_ROUNDS: u64 = 5u64
+
+pub const DEFAULT_MAX_MAD: f64 = 0.02
+
+pub type Arm: codec + key = BaseA | CandidateB
+
+pub type InterleavedCommand: codec + key {
+    argv: List[String],
+    pcore_cpu: u64,
+    disable_aslr: bool,
+}
+
+pub type PairSample: codec {
+    round: u64,
+    a_cycles: u64,
+    b_cycles: u64,
+    a_instructions: u64,
+    b_instructions: u64,
+    a_digest: String,
+    b_digest: String,
+}
+
+pub type CycleQualification: codec + key =
+    Qualified
+    | NoisyMadExceeded
+    | TooFewRounds
+    | ZeroBaseline
+    | DigestMismatch
+
+pub type InterleavedSummary: codec {
+    workload_id: String,
+    pcore_cpu: u64,
+    load1_milli: u64,
+    rounds: u64,
+    median_cycle_ratio: f64,
+    relative_mad: f64,
+    max_mad: f64,
+    median_insn_ratio: f64,
+    insns_admitted: bool,
+    cycles_qualification: CycleQualification,
+    digests_matched: bool,
+    reason: String,
+}
+
+fn sort_f64(mut xs: List[f64]) {
+    list.sort(
+        mut xs,
+        fn(a: f64, b: f64) -> Order {
+            if a < b {
+                Less
+            } else if b < a {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+}
+
+pub fn median_f64(values: List[f64]) -> Option[f64] {
+    let n = list.len(values)
+    if n == 0u64 {
+        return None
+    }
+    let mut xs = clone(values)
+    sort_f64(mut xs)
+    if n % 2u64 == 1u64 {
+        Some(xs[n / 2u64])
+    } else {
+        Some((xs[n / 2u64 - 1u64] + xs[n / 2u64]) / 2.0)
+    }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0 - x
+    } else {
+        x
+    }
+}
+
+pub fn paired_ratio_mad(ratios: List[f64]) -> Option[(f64, f64)] {
+    let Some(med) = median_f64(ratios) else {
+        return None
+    }
+    if med <= 0.0 {
+        return None
+    }
+    let mut devs: List[f64] = list.new()
+    for r in ratios {
+        list.push(mut devs, abs_f64(r - med))
+    }
+    let Some(mad) = median_f64(devs) else {
+        return None
+    }
+    Some((med, mad / med))
+}
+
+pub fn pin_command(pcore_cpu: u64, inner_argv: List[String]) -> InterleavedCommand {
+    let mut argv: List[String] = ["taskset", "-c", "\(pcore_cpu)", "setarch", "-R"]
+    for a in inner_argv {
+        list.push(mut argv, clone(a))
+    }
+    InterleavedCommand(argv: argv, pcore_cpu: pcore_cpu, disable_aslr: true)
+}
+
+pub fn schedule_arms(rounds: u64) -> List[(u64, Arm)] {
+    let mut plan: List[(u64, Arm)] = list.new()
+    for r in 0u64 .. rounds {
+        list.push(mut plan, (r, BaseA))
+        list.push(mut plan, (r, CandidateB))
+    }
+    plan
+}
+
+pub fn evaluate_interleaved_ab(
+    workload_id: String,
+    pcore_cpu: u64,
+    load1_milli: u64,
+    samples: List[PairSample],
+    max_mad: f64,
+) -> InterleavedSummary {
+    let n = list.len(samples)
+    if n == 0u64 {
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: 0u64,
+            median_cycle_ratio: 0.0,
+            relative_mad: 0.0,
+            max_mad: max_mad,
+            median_insn_ratio: 0.0,
+            insns_admitted: false,
+            cycles_qualification: TooFewRounds,
+            digests_matched: false,
+            reason: "no interleaved rounds collected (need >= \(MIN_INTERLEAVED_ROUNDS))",
+        )
+    }
+    let mut cycle_ratios: List[f64] = list.new()
+    let mut insn_ratios: List[f64] = list.new()
+    let mut bracket_rows: List[(u64, u64, u64)] = list.new()
+    for s in samples {
+        let a_dig = string.from(string.trim(s.a_digest))
+        let b_dig = string.from(string.trim(s.b_digest))
+        if string.byte_len(a_dig) == 0 || string.byte_len(b_dig) == 0 || a_dig != b_dig {
+            return InterleavedSummary(
+                workload_id: clone(workload_id),
+                pcore_cpu: pcore_cpu,
+                load1_milli: load1_milli,
+                rounds: n,
+                median_cycle_ratio: 0.0,
+                relative_mad: 0.0,
+                max_mad: max_mad,
+                median_insn_ratio: 0.0,
+                insns_admitted: false,
+                cycles_qualification: DigestMismatch,
+                digests_matched: false,
+                reason: "round \(s.round) digest mismatch or missing (a='\(a_dig)', b='\(b_dig)')",
+            )
+        }
+        if s.a_cycles == 0u64 || s.a_instructions == 0u64 {
+            return InterleavedSummary(
+                workload_id: clone(workload_id),
+                pcore_cpu: pcore_cpu,
+                load1_milli: load1_milli,
+                rounds: n,
+                median_cycle_ratio: 0.0,
+                relative_mad: 0.0,
+                max_mad: max_mad,
+                median_insn_ratio: 0.0,
+                insns_admitted: false,
+                cycles_qualification: ZeroBaseline,
+                digests_matched: true,
+                reason: "round \(s.round) reported zero baseline cycles or instructions",
+            )
+        }
+        let bc: f64 = float.from_int(s.b_cycles)
+        let ac: f64 = float.from_int(s.a_cycles)
+        let bi: f64 = float.from_int(s.b_instructions)
+        let ai: f64 = float.from_int(s.a_instructions)
+        let cr = bc / ac
+        let ir = bi / ai
+        list.push(mut bracket_rows, (s.a_cycles, s.b_cycles, s.a_cycles))
+        list.push(mut cycle_ratios, cr)
+        list.push(mut insn_ratios, ir)
+    }
+    let bracket_reading = runners.bracket.paired(bracket_rows, false, 1u64)
+    let Some(med_insn) = median_f64(insn_ratios) else {
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: n,
+            median_cycle_ratio: 0.0,
+            relative_mad: 0.0,
+            max_mad: max_mad,
+            median_insn_ratio: 0.0,
+            insns_admitted: false,
+            cycles_qualification: ZeroBaseline,
+            digests_matched: true,
+            reason: "failed to compute instruction median ratio",
+        )
+    }
+    let Some((med_cyc, rel_mad)) = paired_ratio_mad(cycle_ratios) else {
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: n,
+            median_cycle_ratio: 0.0,
+            relative_mad: 0.0,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: ZeroBaseline,
+            digests_matched: true,
+            reason: "zero median cycle ratio; instructions:u still admitted",
+        )
+    }
+    if n < MIN_INTERLEAVED_ROUNDS {
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: n,
+            median_cycle_ratio: med_cyc,
+            relative_mad: rel_mad,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: TooFewRounds,
+            digests_matched: true,
+            reason: "collected \(n) rounds (< \(MIN_INTERLEAVED_ROUNDS)); instructions:u admitted, cycles need more rounds",
+        )
+    }
+    if rel_mad <= max_mad
+        && bracket_reading.verdict != runners.bracket.Inconclusive(runners.bracket.Unresolved) {
+        InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: n,
+            median_cycle_ratio: med_cyc,
+            relative_mad: rel_mad,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: Qualified,
+            digests_matched: true,
+            reason: "qualified on pinned P-core \(pcore_cpu) across \(n) interleaved pairs (MAD <= threshold, load1 metadata only)",
+        )
+    } else {
+        InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: load1_milli,
+            rounds: n,
+            median_cycle_ratio: med_cyc,
+            relative_mad: rel_mad,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: NoisyMadExceeded,
+            digests_matched: true,
+            reason: "paired-ratio MAD exceeded threshold; cycles rejected as noisy while instructions:u remains admitted",
+        )
+    }
 }
 
 pub type MineReceipt: codec {
@@ -30,8 +297,8 @@ pub type MineReceipt: codec {
     diagnostics: List[String],
     candidate: Option[model.mine.WorkloadReceipt],
     reference: Option[model.mine.WorkloadReceipt],
-    rounds: List[mine.interleave.PairSample],
-    timing: Option[mine.interleave.InterleavedSummary],
+    rounds: List[PairSample],
+    timing: Option[InterleavedSummary],
     census: Option[model.mine.StructuralSummary],
     profile_samples: u64,
     findings: List[model.mine.JoinedFinding]
@@ -141,7 +408,7 @@ pub fn mine_markdown(rows: List[MineReceipt]) -> (String, String, u64) {
             std.float.push_fixed64(mut ratio, t.relative_mad * 100.0, 2)
             string.push(
                 mut ratio,
-                if t.cycles_qualification == mine.interleave.Qualified {
+                if t.cycles_qualification == Qualified {
                     "% accepted"
                 } else {
                     "% withheld"
@@ -505,7 +772,7 @@ fn job_prefix(j: MineJob, f: Fixture) -> String {
 }
 
 fn measure_cmd(j: MineJob, f: Fixture) -> String {
-    let pin = join_mine(mine.interleave.pin_command(j.cpu, []).argv, " ")
+    let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     let mut events: List[String] = []
     for e in required_events() {
         list.push(
@@ -554,8 +821,8 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
     if j.id == "http" {
         string.push(mut s, "port=$((31000+$$%8000))\n")
     }
-    for (_, arm) in mine.interleave.schedule_arms(j.rounds) {
-        let b = arm == mine.interleave.CandidateB
+    for (_, arm) in schedule_arms(j.rounds) {
+        let b = arm == CandidateB
         let image = if b {
             "plain/app"
         } else {
@@ -816,7 +1083,7 @@ fn timed_receipt(
         let y = trial(j.id, blocks[2 + 2 * i])?
         list.push(
             mut r.rounds,
-            mine.interleave.PairSample(
+            PairSample(
                 round: i,
                 a_cycles: x.cycles,
                 b_cycles: y.cycles,
@@ -829,13 +1096,7 @@ fn timed_receipt(
         list.push(mut a, take x)
         list.push(mut b, take y)
     }
-    let t = mine.interleave.evaluate_interleaved_ab(
-        j.id,
-        j.cpu,
-        j.load,
-        r.rounds,
-        mine.interleave.DEFAULT_MAX_MAD,
-    )
+    let t = evaluate_interleaved_ab(j.id, j.cpu, j.load, r.rounds, DEFAULT_MAX_MAD)
     let external = !j.compare && f.peer != ""
     let label = if j.compare {
         "base kit"
@@ -873,7 +1134,7 @@ fn timed_receipt(
                 .diagnostics, "\(w.peer_label) unavailable for this case. A and B use the shared kit for repeatability.",
         )
     }
-    if t.cycles_qualification != mine.interleave.Qualified {
+    if t.cycles_qualification != Qualified {
         list.push(mut r.diagnostics, clone(t.reason))
     }
     r.reference = Some(take reference)
@@ -883,7 +1144,7 @@ fn timed_receipt(
 }
 
 fn profile_cmd(j: MineJob, f: Fixture) -> String {
-    let pin = join_mine(mine.interleave.pin_command(j.cpu, []).argv, " ")
+    let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     let mut s = job_prefix(j, f)
     string.push(
         mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release --prof-markers --emit-evidence --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
@@ -1263,7 +1524,7 @@ fn sweep(
                 kit: clone(plan.fanout.kit_path),
                 base: clone(plan.fanout.base_kit),
                 compare: compare,
-                rounds: mine.interleave.MIN_INTERLEAVED_ROUNDS,
+                rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: w.cross_isa_mirror,
             ),
         )
