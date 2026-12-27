@@ -1313,6 +1313,120 @@ fn isolate_reachability_keeps_siblings_cheap_and_nested_calls_sound() -> Result[
     Ok(())
 }
 
+// The flags of the program `text`, and the names of its functions. The program's own flag must
+// hold through every body, in whatever order they are lowered.
+fn rn_isolate_flags(text: String) -> (List[bool], List[String]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take mut m) = check.read(take raw, 1048576) else {
+        fail("unread")
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("refused: \(r.message)\n\(text)"),
+    }
+    let mut p = lower.program(m, c)
+    let tracks = p.has_isolate
+    let mut names: List[String] = []
+    for i in 0u64 .. list.len(c.signatures) {
+        assert(result.is_ok(lower.core(m, c, int.narrow(i), mut p)))
+        assert(p.has_isolate == tracks)
+        if i < list.len(m.functions) {
+            list.push(mut names, check.def_path(m, i))
+        }
+    }
+    (clone(p.needs_isolate), take names)
+}
+
+// The text that a caught failure keeps is recorded where it is raised, by the function itself for
+// `fail` and by a shared helper for a comparison. `hot` is lowered before both and `cold` after
+// every function that an isolate runs.
+@test
+fn an_isolate_tracks_the_bodies_it_can_run_however_it_names_them() {
+    let decls =
+        #|fn hot(n: u64) -> u64 { if n == 0 { fail("zero") }; n }
+        #|fn leaf(d: u64) -> u64 { if d == 0 { fail("boom") }; 9u64 / d }
+        #|fn same(d: u64) -> u64 { assert(d == 1u64); d }
+        #|fn direct() -> u64 { middle(0) }
+        #|fn other() -> u64 { 1u64 }
+        #|fn pick(n: u64) -> fn() -> u64 { if n == 0 { other } else { direct } }
+        #|fn guard(take f: fn() -> u64) -> Result[Result[u64, Causes], Capacity] { isolate(take f) }
+        #|fn poly[T: shareable](x: T, d: u64) -> u64 { middle(d) }
+        #|fn told(r: Result[Result[u64, Causes], Capacity]) -> u64 {
+        #|    match r {
+        #|        Ok(Ok(v)) => 100u64 + v,
+        #|        Ok(Error(cs)) => {
+        #|            for c in cs {
+        #|                if let Fail(m) = c.kind { return string.byte_len(m) }
+        #|                return 50u64
+        #|            }
+        #|            51u64
+        #|        },
+        #|        Error(_) => 52u64,
+        #|    }
+        #|}
+        #|
+    for (middle, size) in [("leaf(d)", 4u64), ("same(d)", 6u64)] {
+        for body in [
+            "told(isolate(direct))",
+            "let f = direct; told(isolate(f))",
+            "let f = fn() -> u64 { middle(0) }; told(isolate(f))",
+            "told(isolate(fn() -> u64 { middle(0) }))",
+            "let f = fn() -> u64 { middle(0) }; told(isolate(fn() -> u64 { f() }))",
+            "told(isolate(pick(1)))",
+            "told(guard(direct))",
+            "let mut fs: List[fn() -> u64] = [other, direct]; told(isolate(option.unwrap(list.pop(mut fs))))",
+            "told(isolate(fn() -> u64 { poly(true, 0) }))",
+        ] {
+            let text = "\(decls)fn middle(d: u64) -> u64 { \(middle) }\nfn main() -> u64 { let n = { \(body) }; n + hot(7) + cold(1) }\nfn cold(n: u64) -> u64 { if n == 0 { fail(\"none\") }; n }\n"
+            let (flags, names) = rn_isolate_flags(text)
+            for i in 0u64 .. list.len(names) {
+                let name = names[i]
+                if string.ends_with(name, "/hot") || string.ends_with(name, "/cold") {
+                    assert(!flags[i], name)
+                } else if string.ends_with(name, "/middle") {
+                    assert(flags[i], body)
+                }
+            }
+            let (_, bodies) = rn_lowered(text)
+            assert(!rn_has_const(bodies[0], native.CAUSE_CHAIN))
+            if !rn_gave(text, size + 8, "") {
+                fail("\(middle): \(body)")
+            }
+        }
+    }
+    // A finalizer runs at a drop, which names no function.
+    let (flags, _) = rn_isolate_flags("\(rn_note())\(decls)fn middle(d: u64) -> u64 { d }\n")
+    assert(!list.is_empty(flags) && !list.contains(flags, false))
+}
+
+// The helpers that make and drop a `Desk` have signatures and no written body.
+@test
+fn a_program_with_made_up_bodies_plans_its_isolates() {
+    let decls =
+        #|type Near: plain { a: u64, b: u32 }
+        #|type Pair: plain { first: Near, second: Near }
+        #|type Desk { slots: Inline[u64, 16], cells: Inline[Near, 4], pair: Pair, name: String, seen: u64 }
+        #|fn desk(n: u64) -> Box[Desk] {
+        #|    let mut d = Desk(slots: [n; 16], cells: [Near(a: 0, b: 0); 4], pair: Pair(first: Near(a: n, b: 6), second: Near(a: 7, b: 8)), name: "desk", seen: 0)
+        #|    box.new(take d)
+        #|}
+        #|fn kept(b: Box[Desk], n: u64) -> u64 { let cell = b.cells[n]; cell.a + b.seen + b.pair.first.a }
+        #|
+    for (
+        main,
+        value,
+    ) in [
+        ("fn main() -> u64 { kept(desk(5), 1) }\n", 5u64),
+        (
+            "fn main() -> u64 { match isolate(fn() -> u64 { kept(desk(5), 9) }) { Ok(Error(_)) => kept(desk(5), 1), Ok(Ok(..)) | Error(..) => 0 } }\n",
+            5u64,
+        ),
+    ] {
+        assert(rn_gave("\(decls)\(main)", value, ""), main)
+    }
+}
+
 @test
 fn failures_preserve_borrowed_string_arguments_through_cleanup() {
     let source =

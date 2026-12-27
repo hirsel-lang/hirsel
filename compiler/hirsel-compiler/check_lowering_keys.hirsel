@@ -322,6 +322,8 @@ pub opaque type LoweringIndex {
     // Whether each body can be embedded: 0 until it is judged, then 1 if not and 2 if so.
     embeds: Memo[u8],
     single: List[bool],
+    // Whether each body can run inside an isolate, as `isolate_plan` found.
+    isolates: List[bool],
     // For each body the one of the saved rows it reads as, or `NONE`, and for each function of
     // those rows its number now. Nothing in the second while no number changed.
     kept: List[u32],
@@ -878,6 +880,7 @@ pub fn lowering_index(
             in_called: memo(0, false, true),
             embeds: memo(0, 0u8, true),
             single: ir.empty_list(),
+            isolates: ir.empty_list(),
             kept: ir.empty_list(),
             renamed: ir.empty_list(),
             numbered: false,
@@ -943,6 +946,9 @@ pub fn lowering_index(
             }
         }
     }
+    // Whoever plans the bodies asks for those left unread.
+    let mut unread: List[bool] = ir.empty_list()
+    let (_, take isolates) = isolate_plan(m, c, mut unread)
     let mut idx = LoweringIndex(
         program_units: program_units(m),
         callback_keys: map.new(),
@@ -953,6 +959,7 @@ pub fn lowering_index(
         in_called: take in_called,
         embeds: memo(n, 0u8, sparse),
         single: ir.empty_list(),
+        isolates: take isolates,
         kept: ir.empty_list(),
         renamed: ir.empty_list(),
         numbered: scoped_root(c) || task_root(c),
@@ -985,6 +992,180 @@ pub fn lowering_index(
         literal_sites: no_literal_sites(),
     )
     take idx
+}
+
+/// Whether a program tracks the causes an isolate catches, and which bodies can run while one is
+/// open. A body that holds an isolate counts too. No body does where the first is false. Asks for
+/// each unread body that an isolate reaches in `wanted`.
+pub fn isolate_plan(
+    m: source.syntax.Module,
+    c: Checked,
+    mut wanted: List[bool],
+) -> (bool, List[bool]) {
+    let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    let stored = option.is_some(c.chosen.store_check)
+    let mut finalizes = false
+    for r in 0u64 .. list.len(c.finalizer_self) {
+        finalizes = finalizes || c.finalizer_self[r] != NONE && source_named(c, n + r)
+    }
+    // What was checked beside a test program must not change its code.
+    let causes = if c.test_entry {
+        c.bindings.test_causes
+    } else {
+        finalizes || list.contains(c.kind, ISOLATE)
+    }
+    let mut walk = IsolateWalk(
+        marked: ir.empty_list(),
+        work: ir.empty_list(),
+        values: ir.empty_list(),
+        called: false,
+    )
+    if !causes && !stored {
+        return (false, replace(mut walk.marked, ir.empty_list()))
+    }
+    // A finalizer runs at a drop, which names no function.
+    let all = stored || finalizes
+    ir.fill(mut walk.marked, n, all)
+    if all {
+        return (true, replace(mut walk.marked, ir.empty_list()))
+    }
+    for (id, _) in c.called {
+        if value_made(c, int.widen(id)) {
+            ir.push(mut walk.values, int.widen(id))
+        }
+    }
+    for i in nf .. n {
+        if value_made(c, i) {
+            ir.push(mut walk.values, i)
+        }
+    }
+    for i in 0u64 .. n {
+        let reached = !c.test_entry
+            || if i < nf {
+                function_reached(c, i)
+            } else {
+                source_named(c, i)
+            }
+        // A plan reads each body that holds an isolate.
+        if !reached || i < nf && left_unread(m, c, i) {
+            continue
+        }
+        if let Some(body) = lowered_body(m, c, i) {
+            for e in written_nodes(m, body).exprs {
+                if c.kind[int.widen(e)] == ISOLATE {
+                    walk.marked[i] = true
+                    isolate_callee(m, c, e, mut walk)
+                }
+            }
+        }
+    }
+    let decoder = data_decoder_fns(m)
+    while let Some(i) = ir.pop(mut walk.work) {
+        if any_unread(c) {
+            let owner = if i < nf {
+                Some(i)
+            } else {
+                literal_owner(m, c, i)
+            }
+            if let Some(f) = owner && left_unread(m, c, f) {
+                mark_wanted_body(mut wanted, nf, f)
+                if let Some(calls) = unread_calls(c.unread, m.functions[f].body) {
+                    for target in calls {
+                        isolate_reaches(mut walk, int.widen(target))
+                    }
+                }
+                continue
+            }
+        }
+        if let Some(body) = lowered_body(m, c, i) {
+            for e in written_nodes(m, body).exprs {
+                isolate_names(m, c, e, decoder, mut walk)
+            }
+        }
+    }
+    (true, replace(mut walk.marked, ir.empty_list()))
+}
+
+type IsolateWalk {
+    marked: List[bool],
+    work: List[u64],
+    // The functions and closures that a value can hold.
+    values: List[u64],
+    // Whether `values` were reached.
+    called: bool,
+}
+
+fn isolate_reaches(mut walk: IsolateWalk, i: u64) {
+    if i < list.len(walk.marked) && !walk.marked[i] {
+        walk.marked[i] = true
+        ir.push(mut walk.work, i)
+    }
+}
+
+fn isolate_calls_value(mut walk: IsolateWalk) {
+    if walk.called {
+        return
+    }
+    walk.called = true
+    let values = replace(mut walk.values, ir.empty_list())
+    for i in values {
+        isolate_reaches(mut walk, i)
+    }
+}
+
+// What the isolate `e` runs: its last argument, by name where that is a literal or a function.
+fn isolate_callee(m: source.syntax.Module, c: Checked, e: u32, mut walk: IsolateWalk) {
+    if let source.syntax.Call(
+        args: args,
+        ..,
+    ) = source.syntax.expr(m, source.syntax.ExprId(index: e)) && args.len > 0 {
+        let callee = m.args[high(args) - 1].value
+        let at: u64 = int.widen(callee.index)
+        if c.kind[at] == CLOSURE {
+            isolate_reaches(mut walk, list.len(m.functions) + int.widen(c.target[at]))
+            return
+        }
+        if c.kind[at] == FUNCTION_VALUE {
+            isolate_reaches(mut walk, int.widen(c.target[at]))
+            return
+        }
+    }
+    isolate_calls_value(mut walk)
+}
+
+fn isolate_names(
+    m: source.syntax.Module,
+    c: Checked,
+    e: u32,
+    decoder: List[u64],
+    mut walk: IsolateWalk,
+) {
+    let at: u64 = int.widen(e)
+    let kind = c.kind[at]
+    let target: u64 = int.widen(c.target[at])
+    if kind == ISOLATE {
+        isolate_callee(m, c, e, mut walk)
+        return
+    }
+    if kind == CLOSURE {
+        isolate_reaches(mut walk, list.len(m.functions) + target)
+    } else if kind == FUNCTION || kind == FUNCTION_VALUE {
+        isolate_reaches(mut walk, target)
+        if !list.is_empty(decoder) && data_operation(m, target, "decode") {
+            for glue in decoder {
+                isolate_reaches(mut walk, glue)
+            }
+        }
+    }
+    if let Some(plan) = map.get(c.formats, e) {
+        for helper in format_helpers(plan) {
+            isolate_reaches(mut walk, int.widen(helper))
+        }
+    }
+    if !walk.called && !list.is_empty(dispatched_types(m, c, e)) {
+        isolate_calls_value(mut walk)
+    }
 }
 
 /// Each type that a program holds erased, after the held type it is held as, by name. A held value
@@ -1044,6 +1225,7 @@ pub fn worker_lowering_index(
         in_called: shared_memo(idx.in_called, shared),
         embeds: memo(n, 0u8, sparse),
         single: share_list(idx.single, shared),
+        isolates: share_list(idx.isolates, shared),
         kept: ir.empty_list(),
         renamed: ir.empty_list(),
         numbered: idx.numbered,
@@ -1834,6 +2016,7 @@ fn put_own_plan(
     view_ptrs: List[bool],
     inline_loans: List[List[(u64, u64)]],
     recursive: List[bool],
+    isolates: List[bool],
 ) {
     let own_hc = if i < list.len(header_counts) {
         header_counts[i]
@@ -1843,6 +2026,7 @@ fn put_own_plan(
     put_u64(mut buf, own_hc)
     put_bool(mut buf, i < list.len(view_ptrs) && view_ptrs[i])
     put_bool(mut buf, i < list.len(recursive) && recursive[i])
+    put_bool(mut buf, i < list.len(isolates) && isolates[i])
     if i < list.len(inline_loans) {
         put_u64(mut buf, list.len(inline_loans[i]))
         for loan in inline_loans[i] {
@@ -1891,7 +2075,7 @@ fn lowering_body_key_nodes(
         mut buf,
         int.widen(f.unit) < list.len(verifier_units) && verifier_units[int.widen(f.unit)],
     )
-    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive)
+    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive, idx.isolates)
     put_digest(mut buf, nodes.structure)
     put_u64(mut buf, end - base)
     for local in base .. end {
@@ -2153,7 +2337,7 @@ fn lowering_literal_body_key(
     put_digest(mut buf, own)
     put_bool(mut buf, embeddable(m, c, mut idx, i))
     put_bool(mut buf, i < list.len(idx.single) && idx.single[i])
-    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive)
+    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive, idx.isolates)
     for e in nodes.exprs {
         let j: u64 = int.widen(e)
         let k = c.kind[j]
@@ -2379,7 +2563,7 @@ pub fn lowering_literal_key(
     if idx.numbered {
         put_u64(mut buf, task_number(m, c, i))
     }
-    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive)
+    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive, idx.isolates)
     digest_bytes(buf)
 }
 
@@ -2425,6 +2609,7 @@ fn put_own_header_flags(
     put_bool(mut buf, package <= STD_PACKAGE)
     put_bool(mut buf, f.unit > idx.program_units)
     put_bool(mut buf, unit < list.len(verifier_units) && verifier_units[unit])
+    put_bool(mut buf, i < list.len(idx.isolates) && idx.isolates[i])
     if idx.numbered {
         put_u64(mut buf, task_number(m, c, i))
     }
@@ -2726,6 +2911,7 @@ pub fn own_literal_proof_key(
     put_u8(mut buf, 0x94)
     put_digest(mut buf, idx.fn_ids[i])
     put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
+    put_bool(mut buf, i < list.len(idx.isolates) && idx.isolates[i])
     if idx.numbered {
         put_u64(mut buf, task_number(m, c, i))
     }
@@ -2760,6 +2946,7 @@ pub fn own_literal_key(
     put_u8(mut buf, 0x93)
     put_digest(mut buf, idx.fn_ids[i])
     put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
+    put_bool(mut buf, i < list.len(idx.isolates) && idx.isolates[i])
     if idx.numbered {
         put_u64(mut buf, task_number(m, c, i))
     }

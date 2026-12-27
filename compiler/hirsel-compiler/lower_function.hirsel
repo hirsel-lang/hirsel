@@ -96,9 +96,7 @@ pub type Program {
     task_clock: bool,
     task_random: bool,
     has_isolate: bool,
-    // Whether each function or lifted closure needs isolate failure/cause tracking. The
-    // program-wide bit remains in the lowering base for cache separation, while bodies use
-    // this reachability result to avoid carrying isolate state into unrelated code.
+    // Whether each body can run inside an isolate, as `check.isolate_plan` found.
     needs_isolate: List[bool],
     tasks: bool,
     verifier_units: List[bool],
@@ -347,129 +345,13 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
     )
 }
 
-fn body_needs_isolate(p: Program, index: u64) -> bool {
-    if index < list.len(p.needs_isolate) {
-        p.needs_isolate[index]
+// Whether what `l` lowers can run inside an isolate. A shared helper has no body of its own, so it
+// serves them all.
+fn needs_isolate(l: Lower) -> bool {
+    if l.law_caller < list.len(l.program.needs_isolate) {
+        l.program.needs_isolate[l.law_caller]
     } else {
-        p.has_isolate
-    }
-}
-
-fn isolate_body(m: source.syntax.Module, c: check.Checked, index: u64) -> source.syntax.ExprId {
-    if index < list.len(m.functions) {
-        m.functions[index].body
-    } else {
-        c.lifted[index - list.len(m.functions)].body
-    }
-}
-
-fn isolate_closure_target(
-    m: source.syntax.Module,
-    c: check.Checked,
-    e: source.syntax.ExprId,
-) -> Option[u64] {
-    let source.syntax.Call(args: args, ..) = source.syntax.expr(m, e) else {
-        return None
-    }
-    if args.len == 0 {
-        return None
-    }
-    let mut x = m.args[int.widen(args.start)].value
-    let mut found = false
-    for k in 0u64 .. int.widen(args.len) {
-        let candidate = m.args[int.widen(args.start) + k].value
-        if int.widen(candidate.index) < list.len(c.kind)
-            && c.kind[int.widen(candidate.index)] == check.CLOSURE {
-            x = candidate
-            found = true
-            break
-        }
-    }
-    if !found {
-        return None
-    }
-    Some(list.len(m.functions) + int.widen(c.target[int.widen(x.index)]))
-}
-
-fn body_exprs(m: source.syntax.Module, c: check.Checked, index: u64) -> List[u32] {
-    clone(check.written_nodes(m, isolate_body(m, c, index)).exprs)
-}
-
-fn add_isolate_target(mut marked: List[bool], mut work: List[u64], target: u64) {
-    if target < list.len(marked) && !marked[target] {
-        marked[target] = true
-        ir.push(mut work, target)
-    }
-}
-
-// Compute the conservative function-level isolate closure. The owner of an isolate expression
-// needs the entry-side support, while only its closure body seeds the transitive call walk. This
-// keeps helpers before or after an isolate out of the failure/cause path. A dynamic call marks
-// every function value and closure target recorded by the checker.
-fn plan_isolate_reachability(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut p: Program,
-    all_bodies: bool,
-) {
-    let n = list.len(c.signatures)
-    ir.fill(mut p.needs_isolate, n, false)
-    if all_bodies {
-        ir.fill(mut p.needs_isolate, n, true)
-        return
-    }
-    let mut indirect: List[u64] = ir.empty_list()
-    for i in 0u64 .. n {
-        for e in body_exprs(m, c, i) {
-            let at: u64 = int.widen(e)
-            if c.kind[at] == check.FUNCTION_VALUE {
-                let target: u64 = int.widen(c.target[at])
-                if !list.contains(indirect, target) {
-                    ir.push(mut indirect, target)
-                }
-            } else if c.kind[at] == check.CLOSURE {
-                let target = list.len(m.functions) + int.widen(c.target[at])
-                if !list.contains(indirect, target) {
-                    ir.push(mut indirect, target)
-                }
-            }
-        }
-    }
-    let mut work: List[u64] = ir.empty_list()
-    for owner in 0u64 .. n {
-        for e in body_exprs(m, c, owner) {
-            let at: u64 = int.widen(e)
-            if c.kind[at] != check.ISOLATE {
-                continue
-            }
-            p.needs_isolate[owner] = true
-            if let Some(target) = isolate_closure_target(m, c, source.syntax.ExprId(index: e)) {
-                add_isolate_target(mut p.needs_isolate, mut work, target)
-            }
-        }
-    }
-    while let Some(body) = ir.pop(mut work) {
-        for e in body_exprs(m, c, body) {
-            let at: u64 = int.widen(e)
-            let kind = c.kind[at]
-            if kind == check.ISOLATE {
-                if let Some(target) = isolate_closure_target(m, c, source.syntax.ExprId(index: e)) {
-                    add_isolate_target(mut p.needs_isolate, mut work, target)
-                }
-            } else if kind == check.FUNCTION || kind == check.FUNCTION_VALUE {
-                add_isolate_target(mut p.needs_isolate, mut work, int.widen(c.target[at]))
-            } else if kind == check.CLOSURE {
-                add_isolate_target(
-                    mut p.needs_isolate,
-                    mut work,
-                    list.len(m.functions) + int.widen(c.target[at]),
-                )
-            } else if kind == check.CALL_VALUE {
-                for target in indirect {
-                    add_isolate_target(mut p.needs_isolate, mut work, target)
-                }
-            }
-        }
+        l.program.has_isolate
     }
 }
 
@@ -549,7 +431,6 @@ fn lower_one(
     ensure_body_locals(m, c, mut p, index)
     let result = signature_of(c, mut p, index).result
     let mut l = fresh(c, result, replace(mut p, blank()))
-    l.program.has_isolate = body_needs_isolate(l.program, index)
     l.law_caller = index
     let specialized = !list.is_empty(bindings)
     if specialized {
@@ -1912,19 +1793,9 @@ pkg fn plan_launch(m: source.syntax.Module, c: check.Checked, mut p: Program) {
     } else {
         p.clock_root = provided_clock_root(c)
     }
-    // What was checked beside a test program must not change its code.
-    let causes = if c.test_entry {
-        c.bindings.test_causes
-    } else {
-        uses_isolate(c) || any_finalizer(c)
-    }
-    p.has_isolate = causes || option.is_some(c.chosen.store_check)
-    let all_bodies = if c.test_entry {
-        c.bindings.test_causes
-    } else {
-        any_finalizer(c) || option.is_some(c.chosen.store_check)
-    }
-    plan_isolate_reachability(m, c, mut p, all_bodies)
+    let (causes, take isolates) = check.isolate_plan(m, c, mut p.needed_bodies)
+    p.has_isolate = causes
+    p.needs_isolate = take isolates
     // Only a checked constructor in a closed, single-task program can
     // originate a local endpoint. An imported client is not a queue address.
     if !p.tasks && c.entry != None {
@@ -2139,13 +2010,7 @@ fn plan_results(
     if limit > 0 {
         current.base = image
     }
-    // The body key predates per-body isolate reachability. Do not replay saved rows while the
-    // program has isolate support, since a reachability edit can change the body-local flag while
-    // leaving the program-wide lowering base unchanged.
-    let same = limit > 0
-        && !p.has_isolate
-        && previous.base == image
-        && mostly_saved(previous, lidx, queue)
+    let same = limit > 0 && previous.base == image && mostly_saved(previous, lidx, queue)
     if !same && !p.tasks && c.entry != None && native.worker_count(n) > 1 {
         for u in m.units {
             if u.len > 0 {
