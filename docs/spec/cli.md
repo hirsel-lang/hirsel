@@ -3022,7 +3022,7 @@ The command is refused before anything is sent when:
 - `PATH` is absolute, or has a `.`, `..`, `.git` or `@store` component;
 - `PATH` or anything beneath it is a symbolic link, a special file, an empty directory
   or the root of another Git checkout;
-- the request would exceed 32 MiB with each pinned package counted whole, 8192 files or 256 directories. It is never truncated.
+- the request would exceed 128 MiB with each pinned package counted whole, 8192 files or 256 directories. It is never truncated.
 
 The following describes the builder service protocol for clients with
 a configured Depot. Configure one trusted builder key and supply its bearer
