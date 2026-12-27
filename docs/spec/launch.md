@@ -5266,10 +5266,10 @@ That is the same limit as direct-child tracking on Linux, stated here for operat
 cgroup inventory a successor recovers, `cgroup.kill` and the `cgroup_lifecycle` law do not
 apply. Directory watches use `EVFILT_VNODE` on directory descriptors where Linux uses inotify.
 
-A Runner Place built for macOS builds, runs, tests and keeps its Store without a launcher. Launch
-inputs that only Linux serves are refused with exit 103 and a line that names them, never ignored:
-launcher sockets, a host's serving start, seat rights, and a Store command whose path is matched
-through the current directory. The compiler refuses `place.n_place`, observation and worker selection for macOS.
+A Runner Place built for macOS builds, runs, tests and keeps its Store without a launcher. One
+launch input needs Linux and is refused with exit 103 and a line that names it: a Store command
+whose path is matched through the current directory. The compiler refuses `place.n_place`,
+observation and worker selection for macOS.
 
 ### The Telemetry Unit
 

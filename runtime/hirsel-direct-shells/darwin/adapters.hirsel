@@ -145,15 +145,6 @@ fn enable_direct(fd: u64) -> u64 noalloc {
 @private_kernel
 fn apple() -> bool noalloc { true }
 
-// "not started: launcher sockets need Linux\n"
-const launcher_sockets_linux: Inline[u64, 6] = [0x7261747320746f6e, 0x75616c203a646574, 0x6f7320726568636e, 0x656e207374656b63, 0x78756e694c206465, 0xa]
-
-// "not started: a host's serving start needs Linux\n"
-const hosted_start_linux: Inline[u64, 6] = [0x7261747320746f6e, 0x682061203a646574, 0x657320732774736f, 0x747320676e697672, 0x6465656e20747261, 0xa78756e694c2073]
-
-// "not started: seat rights need Linux\n"
-const seat_rights_linux: Inline[u64, 5] = [0x7261747320746f6e, 0x616573203a646574, 0x7374686769722074, 0x694c206465656e20, 0xa78756e]
-
 // "not started: Store commands on the current directory need Linux; "
 // The general launch message follows on the same line.
 const store_cwd_linux: Inline[u64, 9] = [0x7261747320746f6e, 0x6f7453203a646574, 0x616d6d6f63206572, 0x74206e6f2073646e, 0x6572727563206568, 0x636572696420746e, 0x65656e2079726f74, 0x3b78756e694c2064, 0x20]
@@ -161,16 +152,11 @@ const store_cwd_linux: Inline[u64, 9] = [0x7261747320746f6e, 0x6f7453203a646574,
 // One once this launch has named an input.
 const linux_input_named: u64 = 0
 
-// Names the first launch input that only Linux serves. The caller refuses the launch.
+// Names the launch input that only Linux serves. The caller refuses the launch.
 @private_kernel
-fn needs_linux(what: u64) -> bool noalloc {
-    let text = if what == 0 { rt.global(launcher_sockets_linux) }
-        else if what == 1 { rt.global(hosted_start_linux) }
-        else if what == 2 { rt.global(seat_rights_linux) }
-        else { rt.global(store_cwd_linux) }
-    let n = if what == 0 { 41 } else if what == 1 { 48 } else if what == 2 { 36 } else { 65 }
+fn needs_linux() -> bool noalloc {
     if rt.atomic_cas64(rt.global(linux_input_named), 0, 1, Acquire) == 0 {
-        let reported = launch_write(2, text, n)
+        let reported = launch_write(2, rt.global(store_cwd_linux), 65)
     }
     true
 }
@@ -222,22 +208,63 @@ fn resolver_fcntl(fd: u64, cmd: u64, arg: u64) -> u64 noalloc {
 
 extern fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buf: u64, size: i32) -> i32 noalloc
 
-// getsockopt has no SO_ACCEPTCONN here. PROC_PIDFDSOCKETINFO returns 24 bytes of file
-// information, then a socket_info whose stat is followed by the type, protocol, family
-// and options.
+// getsockopt has no SO_ACCEPTCONN or SO_PROTOCOL here. PROC_PIDFDSOCKETINFO returns 24 bytes
+// of file information, then a socket_info whose stat is followed by the type, protocol,
+// family and options.
+@private_kernel
+fn socket_facts(fd: u64, info: u64) -> bool noalloc {
+    c.proc_pidfdinfo(c.getpid(), rt.i32(fd), 3i32, info, 792i32) == 792i32
+}
+
+// `key` is the Linux name of the option: SO_TYPE, SO_PROTOCOL or SO_ACCEPTCONN.
+@private_kernel
+fn launcher_option(fd: u64, key: u64, expected: u64) -> bool noalloc {
+    let info = rt.stack_alloc(792, 8)
+    socket_facts(fd, info)
+        && expected == if key == 3 { rt.load32(info + 176) }
+            else if key == 38 { rt.load32(info + 180) }
+            else { (rt.load16(info + 188) >> 1) & 1 }
+}
+
+// Whether getsockname or getpeername answered with the address of a socket without a name.
+@private_kernel
+fn launcher_unnamed(addr: u64, size: u64) -> bool noalloc {
+    rt.load32(size) == 16 && rt.load8(addr + 1) == 1 && rt.load8(addr + 2) == 0
+}
+
+@private_kernel
+fn launcher_socket(fd: u64, kind: u64) -> bool noalloc {
+    let addr = rt.stack_alloc(136, 8)
+    let size = addr + 128
+    rt.store32(size, 128)
+    let mut ok = resolver_fcntl(fd, 2, 1) == 0 && c.hirsel_core_host_getsockname(fd, addr, size) == 0
+    if ok && (kind == 1 || kind == 3) {
+        ok = (rt.load8(addr + 1) == 2 || rt.load8(addr + 1) == 30) && rt.load16(addr + 2) != 0
+        if kind == 1 {
+            ok = ok && launcher_option(fd, 3, 1) && launcher_option(fd, 38, 6) && launcher_option(fd, 30, 1)
+        } else {
+            ok = ok && launcher_option(fd, 3, 2) && launcher_option(fd, 38, 17)
+                && rt.sys_errno(c.hirsel_core_host_getpeername(fd, addr, size)) == 57
+        }
+    } else if ok && kind == 2 {
+        ok = rt.load8(addr + 1) == 1 && c.hirsel_core_host_peer(fd, addr) == 0
+    } else if ok {
+        // An unnamed datagram pair that this process's parent holds. LOCAL_PEERPID names the
+        // process that last used the other end.
+        ok = launcher_unnamed(addr, size) && launcher_option(fd, 3, 2)
+            && c.hirsel_core_host_getpeername(fd, addr, size) == 0
+            && launcher_unnamed(addr, size)
+        rt.store32(size, 4)
+        ok = ok && c.hirsel_core_host_getsockopt(fd, 0, 2, addr, size) == 0
+            && rt.load32(size) == 4 && rt.load32(addr) == rt.u64(c.getppid())
+    }
+    let flags = resolver_fcntl(fd, 3, 0)
+    ok && rt.sys_errno(flags) == 0 && resolver_fcntl(fd, 4, flags | 4) == 0
+}
+
 @private_kernel
 fn inherited_socket(fd: u64) -> bool noalloc {
-    let info = rt.stack_alloc(792, 8)
-    let n = c.proc_pidfdinfo(c.getpid(), rt.i32(fd), 3i32, info, 792i32)
-    let flags = resolver_fcntl(fd, 3, 0)
-    n == 792i32
-        && rt.load32(info + 176) == 1
-        && rt.load32(info + 180) == 6
-        && (rt.load32(info + 184) == 2 || rt.load32(info + 184) == 30)
-        && (rt.load16(info + 188) & 2) != 0
-        && rt.sys_errno(flags) == 0
-        && resolver_fcntl(fd, 2, 1) == 0
-        && resolver_fcntl(fd, 4, flags | 4) == 0
+    launcher_socket(fd, 1)
 }
 
 // Darwin has no WSL mounts and offers no crash-safe zero extension guarantee.
