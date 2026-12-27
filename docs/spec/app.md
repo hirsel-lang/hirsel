@@ -427,7 +427,7 @@ Removing a member retires its group and keeps its Store. Its name stays with the
 
 `hirsel op decide @FILE` checks the archive again, or asks the host for the retained revision. It submits exactly the planned revision against `previous`. It refuses another host or changed archive. If the host has moved on, the command exits 75 without submitting. `--approve` takes the planned revision. To change a limit, make a new plan.
 
-The host saves the revision and the member requests together. After a restart or a lost reply, submit the same file again. The host rejoins the saved requests and keeps completed work. Creation, admission and registration can each hold a member for [its own decision](cli.md#deciding-a-held-deployment). The command then exits 75 and names it. Decide it and submit the same file again.
+The host saves the revision and the member requests together. After a restart or a lost reply, submit the same file again. The host rejoins the saved requests and keeps completed work. Creation, admission and registration can each hold a member for [its own decision](cli.md#deciding-a-held-deployment). The command then exits 75 and names it. Decide it and submit the same file again. On a Fleet founder, a member held at `registration` first needs [a reviewed seat](cli.md#deciding-a-held-deployment).
 
 `hirsel op decide` [approves](cli.md#deciding-a-held-deployment) the first or a later release of a group, including a reviewed change of its Place classes.
 
@@ -630,6 +630,8 @@ callable identity. Another key for the same entry can have different
 application limits. Sharing a key across entries or members grants no
 additional access. MCP accepts at most one selection per entry.
 A changed installation, birth, activation or offer requires a fresh selection.
+So does each new start of the Place, after a restart or a wake. While the Place is not
+running, `--list` reports each permission with a null `selection`.
 
 For a hosted Place, `AppHostedCaller.install_id` names the installation
 that owns the **caller** (A). Supply its physical Place name and current

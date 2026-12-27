@@ -856,10 +856,10 @@ code. Changing a class keeps its Places and their Stores too. A Place whose publ
 the new class [no longer allows](launch.md#place-classes) cannot start until it moves to an
 allowed template.
 
-For a Fleet root held at `registration`, run
+For a Fleet root, or an App member on a Fleet founder, held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
 `request_id`. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
-without `--revision`. This admission returns when the root needs its seat. Send it with
+without `--revision`. This admission returns when the group needs its seat. Send it with
 `hirsel fleet place --request-id ID`, then use `hirsel op get OP --wait` to follow the
 installation. The catalog refuses approval until the review covers the registration.
 
