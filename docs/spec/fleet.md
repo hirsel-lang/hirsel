@@ -1738,7 +1738,7 @@ and nothing in either names a process, a host or an application.
   Place number, grant and fence. The catalog key signs
   `"hirsel fleet Places request v1\0"` and the encoded ask. The controller drops one whose
   node, incarnation, Fleet key or signature does not match the link, and denies one whose
-  caller is not seated on that host. `PlacesAnswerFrame(ask, result, signature)` is signed
+  caller is not seated on that host, at the incarnation that took the seat or a later one. `PlacesAnswerFrame(ask, result, signature)` is signed
   with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
 - **How a Catalog asks.** A host's Catalog asks for a program as the root of its namespace,
   with grant 1. It learns the generation, grant and fence from `HeldPlaces`, which any
