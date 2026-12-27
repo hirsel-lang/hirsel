@@ -1939,6 +1939,18 @@ fn replay_chunks(mut t: ExprTable, w: WireRows, d: Shift, old: u32, start: u32, 
         let first = list.len(t.spans[c])
         list.append(mut t.chunks[c], data)
         list.append(mut t.spans[c], spans)
+        let mut pos: u64 = int.widen(now)
+        for i in 0u64 .. n {
+            let at = i * EXPR_INDEX_BYTES
+            list.push(mut t.rows, local_expr(t.chunks[c], mut pos))
+            list.push(
+                mut t.row_spans,
+                lex.Span(
+                    start: list.word_le(t.spans[c], first + at + 4),
+                    len: list.word_le(t.spans[c], first + at + 8),
+                ),
+            )
+        }
         if before != now || old != start {
             for i in 0u64 .. n {
                 let at = i * EXPR_INDEX_BYTES
@@ -2416,11 +2428,20 @@ const EXPR_INDEX_BYTES: u64 = 12
 pub type ExprTable {
     chunks: List[Bytes],
     spans: List[Bytes],
+    // Native rows keep hot syntax reads independent of the variable-width wire payload.
+    rows: List[Expr],
+    row_spans: List[lex.Span],
     len: u64
 }
 
 pub fn expr_table() -> ExprTable {
-    ExprTable(chunks: list.new(), spans: list.new(), len: 0)
+    ExprTable(
+        chunks: list.new(),
+        spans: list.new(),
+        rows: list.new(),
+        row_spans: list.new(),
+        len: 0,
+    )
 }
 
 pub fn add_expr(mut t: ExprTable, e: Expr, span: lex.Span) -> ExprId {
@@ -2434,6 +2455,8 @@ pub fn add_expr(mut t: ExprTable, e: Expr, span: lex.Span) -> ExprId {
     w_u32(mut t.spans[last], span.start)
     w_u32(mut t.spans[last], span.len)
     encode_expr(mut t.chunks[last], e)
+    list.push(mut t.rows, e)
+    list.push(mut t.row_spans, span)
     t.len += 1
     ExprId(index: int.narrow(t.len - 1))
 }
@@ -2452,6 +2475,8 @@ pub fn cut_exprs(mut t: ExprTable, n: u64) {
     let chunks = (n + EXPR_CHUNK - 1) / EXPR_CHUNK
     list.truncate(mut t.chunks, chunks)
     list.truncate(mut t.spans, chunks)
+    list.truncate(mut t.rows, n)
+    list.truncate(mut t.row_spans, n)
     if within > 0 {
         list.truncate(mut t.chunks[chunks - 1], end)
         list.truncate(mut t.spans[chunks - 1], expr_index(n))
@@ -2481,45 +2506,15 @@ fn set_expr_span(mut t: ExprTable, i: u64, span: lex.Span) {
     let at = expr_index(i)
     list.set_word_le(mut t.spans[chunk], at + 4, span.start)
     list.set_word_le(mut t.spans[chunk], at + 8, span.len)
+    t.row_spans[i] = span
 }
 
 fn expr_span_row(t: ExprTable, i: u64) -> lex.Span {
-    let chunk = i >> EXPR_CHUNK_BITS
-    let at = expr_index(i)
-    lex.Span(start: list.word_le(t.spans[chunk], at + 4), len: list.word_le(t.spans[chunk], at + 8))
+    t.row_spans[i]
 }
 
 fn expr_row(t: ExprTable, i: u64) -> Expr {
-    let pos = expr_offset(t, i)
-    let buf = view t.chunks[i >> EXPR_CHUNK_BITS]
-    let tag = buf[pos]
-    if tag == NAME_TAG {
-        return Name(token: list.word_le(buf, pos + 1))
-    }
-    if tag == LITERAL_TAG {
-        return Literal(token: list.word_le(buf, pos + 1))
-    }
-    if tag == FIELD_TAG {
-        let base = ExprId(index: list.word_le(buf, pos + 1))
-        return Field(base: base, name: list.word_le(buf, pos + 5))
-    }
-    if tag == CALL_TAG {
-        let callee = ExprId(index: list.word_le(buf, pos + 1))
-        let args = Range(start: list.word_le(buf, pos + 5), len: list.word_le(buf, pos + 9))
-        return Call(callee: callee, args: args, token: list.word_le(buf, pos + 13))
-    }
-    if tag == BINARY_TAG {
-        let left = ExprId(index: list.word_le(buf, pos + 2))
-        let right = ExprId(index: list.word_le(buf, pos + 6))
-        return Binary(
-            op: buf[pos + 1],
-            left: left,
-            right: right,
-            token: list.word_le(buf, pos + 10),
-        )
-    }
-    let mut at = pos
-    local_expr(buf, mut at)
+    t.rows[i]
 }
 
 // The scalar specializer changes If with an else arm to Block with a tail.
@@ -2534,6 +2529,7 @@ pub fn replace_expr_same_size(mut m: Module, id: ExprId, e: Expr) {
     for k in 0u64 .. size {
         m.exprs.chunks[i >> EXPR_CHUNK_BITS][pos + k] = payload[k]
     }
+    m.exprs.rows[i] = e
 }
 
 fn expr_tag(t: ExprTable, i: u64) -> u8 {
@@ -2741,6 +2737,7 @@ fn read_expr_rows(
             if pos + 9 > list.len(buf) {
                 return false
             }
+            let row_at = list.len(data)
             list.put_word_le(mut spans, int.narrow::[u64, u32](list.len(data)))
             let span: u64 = list.word_le(buf, pos)
             list.put_word_le(mut spans, span + int.widen::[u32, u64](base_byte))
@@ -2795,6 +2792,15 @@ fn read_expr_rows(
                 }
                 encode_expr(mut data, e)
             }
+            let mut row_pos = row_at
+            list.push(mut t.rows, local_expr(data, mut row_pos))
+            list.push(
+                mut t.row_spans,
+                lex.Span(
+                    start: list.word_le(spans, list.len(spans) - EXPR_INDEX_BYTES + 4),
+                    len: list.word_le(spans, list.len(spans) - EXPR_INDEX_BYTES + 8),
+                ),
+            )
             t.len += 1
         }
         list.push(mut t.chunks, take data)
