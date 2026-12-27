@@ -991,7 +991,9 @@ can request local founder placement, which also verifies its Catalog attestation
   Place P's Store is the prefix `<prefix>place/<P>/`. The controller reads its head
   through a bounded pool of retargeted clients started on first need (FLT-2).
   `DIR/fleet.sock` is the operator socket, open to the
-  owner's UID. Each start commits the next controller incarnation before it opens a link,
+  owner's UID. A start removes a `fleet.sock` or `placement.sock` on which nobody
+  answers. While a controller answers on one, a second start exits 75 before it opens
+  the control Store. Each start commits the next controller incarnation before it opens a link,
   so a receipt from an earlier process is stale. A first start enrolls controller node 1 under the
   identity's pin and `--listen`. A later start with another key refuses. The process
   admits invited nodes, drives the links, runs the moves a drain needs, and answers one
