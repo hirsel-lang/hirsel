@@ -972,7 +972,7 @@ fn header_argument(
     if n == 0 {
         return
     }
-    let dest = scratch_words(mut l, 3 * n)
+    let dest = scratch_words(mut l, 3 * (n & (VIEW_PAIR - 1)))
     ir.push(mut indirect, false)
     ir.push(mut values, [dest])
 }
@@ -1424,7 +1424,11 @@ fn call_dispatch_target(
         model_call(m, c, mut l, target, base, passed, vs, places, muts)?
     }
     verifier_call(m, mut l, target)
-    Ok(call(mut l, ir.Direct(ir.narrow(target)), take passed, held, true))
+    let id: u32 = ir.narrow(target)
+    if held > 0 && returns_pair(header_count(mut l.program, target)) {
+        return Ok(paired_call(mut l, id, held, None, take passed))
+    }
+    Ok(call(mut l, ir.Direct(id), take passed, held, true))
 }
 
 fn dispatch_value(
@@ -2232,7 +2236,287 @@ fn call_result(
     base: u32,
     take passed: List[ir.Arg],
 ) -> List[ir.ValueId] {
+    typed_result(mut l, signature, target, n, base, None, take passed)
+}
+
+// The convention of a function whose result holds one view. It returns the address and length of
+// the view's data in its two registers, so no header of its frame can reach a caller. Its caller
+// still names a room, which it writes only for a view whose capacity is not its length.
+const VIEW_PAIR: u64 = 4294967296
+
+// The second word's high bits: the tag of a result of two words, that the first word is the
+// payload of a variant without the view, and that it is the address of the header in the room.
+const PAIR_TAG: u64 = 9223372036854775808
+
+const PAIR_BARE: u64 = 4611686018427387904
+
+const PAIR_ROOM: u64 = 2305843009213693952
+
+fn returns_pair(headers: u64) -> bool {
+    headers == 1 || headers >= VIEW_PAIR
+}
+
+// The tag of the variant that holds the view in a result of two words, for a call whose result
+// type is `t`.
+fn pair_tag(c: check.Checked, t: u32, headers: List[ViewHeader]) -> Option[u64] {
+    if int.widen(t) < types.FIRST_COMPOSITE || list.len(headers) != 1 || headers[0].word != 1 {
+        return None
+    }
+    if types.result_parts(c.tys, t) == None {
+        return Some(1)
+    }
+    if list.len(headers[0].tags) == 1 {
+        Some(headers[0].tags[0].1)
+    } else {
+        None
+    }
+}
+
+// The rooms function `i` asks for, or that it returns its view as a pair. Code outside a module
+// without an entry calls its functions by name, and gives each view a room.
+fn header_convention(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    units: u64,
+    headers: List[ViewHeader],
+    mut p: Program,
+) -> u64 {
+    if list.len(headers) != 1 {
+        return units
+    }
+    let result = c.signatures[i].result
+    let n = words(m, c, result)
+    let paired = (c.entry != None || !list.is_empty(c.test_dispatch))
+        && i < list.len(m.functions)
+        && headers[0].word < n
+        && headers[0].stride != 0
+        && (
+            n == 1
+                || n == 2
+                    && holds_option_or_result(c, result)
+                    && pair_tag(c, result, headers) != None
+        )
+        && !named_as_value(c, mut p, i)
+    if !paired {
+        return if units == 1 {
+            2
+        } else {
+            units
+        }
+    }
+    if units == 1 {
+        1
+    } else {
+        VIEW_PAIR + units
+    }
+}
+
+fn holds_option_or_result(c: check.Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    if let types.OptionViewOf(..) | types.OptionOf(_) | types.ResultOf(..) = c.tys[int.widen(t)] {
+        true
+    } else {
+        false
+    }
+}
+
+// The result of a call that returns a pair, as the `n` words the language gives it. `active` is
+// the tag of the variant that holds the view, where the caller knows the type.
+fn paired_call(
+    mut l: Lower,
+    target: u32,
+    n: u64,
+    active: Option[u64],
+    take passed: List[ir.Arg],
+) -> List[ir.ValueId] {
+    let (which, header, bare) = paired_arms(mut l, target, n, active, take passed)
+    let Some((at, payload)) = bare else {
+        return [header]
+    }
+    let done = block(mut l, 2)
+    let tag = pair_result_tag(mut l, which, active, true)
+    jump2(mut l, done, tag, header)
+    l.cur = Some(at)
+    let other = pair_result_tag(mut l, which, active, false)
+    jump2(mut l, done, other, payload)
+    l.cur = Some(done)
+    params_of(l, done)
+}
+
+// Call a function that returns a pair and stop where the variant with the view is known to be the
+// result, with the header its words were given. Also gives the result's tag, and the block and
+// payload of the variant without the view.
+fn paired_arms(
+    mut l: Lower,
+    target: u32,
+    n: u64,
+    active: Option[u64],
+    take passed: List[ir.Arg],
+) -> (ir.ValueId, ir.ValueId, Option[(u32, ir.ValueId)]) {
+    let got = call(mut l, ir.Direct(target), take passed, 2, true)
+    let ready = block(mut l, 3)
+    let other = block(mut l, 0)
+    let held = match active {
+        Some(1) if n == 2 => {
+            let mark = constant(mut l, PAIR_TAG)
+            wrap(mut l, ir.BitXor, got[1], mark)
+        }
+        Some(..) => got[1],
+        None if n == 1 => got[1],
+        None => {
+            let mask = constant(mut l, PAIR_TAG - 1)
+            wrap(mut l, ir.BitAnd, got[1], mask)
+        }
+    }
+    let shift = constant(mut l, 63)
+    let which = wrap(mut l, ir.Shr, got[1], shift)
+    let limit = constant(mut l, PAIR_ROOM)
+    let plain = compare(mut l, ir.Lt, types.U64, held, limit)
+    let yes = edge(mut l, ready, [got[0], held, held])
+    let no = edge(mut l, other, ir.empty_list())
+    close(mut l, ir.Branch(condition: plain, yes: yes, no: no))
+    l.cur = Some(other)
+    let mut bare: Option[(u32, ir.ValueId)] = None
+    if n == 2 {
+        let room = block(mut l, 0)
+        let absent = block(mut l, 0)
+        let mark = constant(mut l, PAIR_ROOM)
+        let in_room = compare(mut l, ir.Eq, types.U64, held, mark)
+        branch(mut l, in_room, room, absent)
+        l.cur = Some(room)
+        bare = Some((absent, got[0]))
+    }
+    let mut kept: List[ir.ValueId] = ir.empty_list()
+    for j in 0u32 .. 3 {
+        let v = read_word(mut l, got[0], j)
+        ir.push(mut kept, v)
+    }
+    jump(mut l, ready, kept)
+    l.cur = Some(ready)
+    let view_words = params_of(l, ready)
+    let header = scratch_words(mut l, 3)
+    store_words(mut l, header, 0, view_words)
+    (which, header, bare)
+}
+
+fn pair_result_tag(
+    mut l: Lower,
+    which: ir.ValueId,
+    active: Option[u64],
+    holds: bool,
+) -> ir.ValueId {
+    match active {
+        Some(tag) => constant(
+            mut l,
+            if holds {
+                tag
+            } else {
+                1 - tag
+            },
+        ),
+        None => which,
+    }
+}
+
+// Return the words `values`, whose view `fresh` gives the words of when this body has just made
+// its header.
+fn return_pair(
+    mut l: Lower,
+    header: ViewHeader,
+    values: List[ir.ValueId],
+    fresh: Option[List[ir.ValueId]],
+) {
+    let n = list.len(values)
+    let at = values[header.word]
+    let mut tag = 0u64
+    if n == 2 {
+        let expected = if list.is_empty(header.tags) {
+            1u64
+        } else {
+            header.tags[0].1
+        }
+        tag = expected * PAIR_TAG
+        let known = const_value(l, values[0])
+        if option.is_none(fresh) && known != Some(expected) {
+            let bare = PAIR_BARE + (1 - expected) * PAIR_TAG
+            if known != None {
+                return return_words(mut l, at, bare)
+            }
+            let want = constant(mut l, expected)
+            let holds = compare(mut l, ir.Eq, types.U64, values[0], want)
+            let present = block(mut l, 0)
+            let absent = block(mut l, 0)
+            branch(mut l, holds, present, absent)
+            l.cur = Some(absent)
+            return_words(mut l, at, bare)
+            l.cur = Some(present)
+        }
+    }
+    let mut kept: List[ir.ValueId] = ir.empty_list()
+    if let Some(ws) = fresh {
+        kept = ir.dup(ws)
+    } else {
+        for j in 0u32 .. 3 {
+            let v = read_word(mut l, at, j)
+            ir.push(mut kept, v)
+        }
+        let size = loan_size(l.inline_loans, header.stride)
+        if size != 0 {
+            let offset = constant(mut l, 24)
+            let room = ir.ValueId(id: l.view_out)
+            let own = wrap(mut l, ir.Add, room, offset)
+            kept[0] = lent_elements(mut l, own, kept[0], kept[1], header.stride, size)
+        }
+    }
+    let plain = block(mut l, 0)
+    if kept[1] == kept[2] {
+        jump(mut l, plain, ir.empty_list())
+    } else {
+        let room = block(mut l, 0)
+        let exact = compare(mut l, ir.Eq, types.U64, kept[1], kept[2])
+        branch(mut l, exact, plain, room)
+        l.cur = Some(room)
+        let dest = ir.ValueId(id: l.view_out)
+        store_words(mut l, dest, 0, kept)
+        return_words(mut l, dest, PAIR_ROOM + tag)
+    }
+    l.cur = Some(plain)
+    let second = if tag == 0 {
+        kept[1]
+    } else {
+        let mark = constant(mut l, tag)
+        wrap(mut l, ir.BitOr, kept[1], mark)
+    }
+    return_two(mut l, kept[0], second)
+}
+
+fn return_words(mut l: Lower, first: ir.ValueId, second: u64) {
+    let word = constant(mut l, second)
+    return_two(mut l, first, word)
+}
+
+fn return_two(mut l: Lower, first: ir.ValueId, second: ir.ValueId) {
+    let start: u32 = ir.narrow(list.len(l.pool))
+    ir.extend(mut l.pool, [first, second])
+    close(mut l, ir.Return(ir.Range(start: start, len: 2)))
+}
+
+fn typed_result(
+    mut l: Lower,
+    signature: u32,
+    target: u32,
+    n: u64,
+    base: u32,
+    active: Option[u64],
+    take passed: List[ir.Arg],
+) -> List[ir.ValueId] {
     let i: u64 = int.widen(signature)
+    if base == check.NONE && n > 0 && returns_pair(header_count(mut l.program, i)) {
+        return paired_call(mut l, target, n, active, take passed)
+    }
     let mut out: List[ir.ValueId] = ir.empty_list()
     if base != check.NONE {
         ir.push(mut l.slot_results, (ir.narrow(list.len(l.calls)), n))

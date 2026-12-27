@@ -347,3 +347,1412 @@ pkg fn validate_forward(
     }
     Ok(())
 }
+
+// Where a body names its own frame. `slot` is the slot each value is the address of, when one
+// `Locate` defines the value.
+type FrameNames {
+    slot: List[u64],
+    // For each address, the place after the slots of the word of the caller's memory it names.
+    cell: List[u64],
+    // The slots, words of the caller and values that can hold a frame address, numbered from
+    // one. Zero is none of them.
+    row: List[u32],
+    rows: u64,
+    // The value each value tests against zero, and whether it is true where that one is zero.
+    zero: List[Option[(ir.ValueId, bool)]],
+    // The constants that say the other word of a returned pair is not a view.
+    bare: List[bool],
+}
+
+// One of the headers a body makes, by its highest slot, for each slot of the body.
+type HeaderUse {
+    of: List[u64],
+    // The lowest slot of the group each of those slots is in.
+    lowest: List[u64],
+    count: u64,
+}
+
+/// What a call does with the room for the headers of its result, which is its last argument.
+pkg type HeaderRoom =
+    NoRoom
+    // The result is two words, which need not be an address in the room.
+    | PairRoom
+    // The result holds addresses in the room.
+    | AddressRoom
+    // The second word of the result is an address in the room where the first is this tag.
+    | TaggedRoom(u64)
+    // The headers are those of views the call leaves in its `mut` arguments.
+    | ParamRoom
+
+const HEADER_BATCH: u64 = 63
+
+const OWN_FRAME: u64 = 9223372036854775808
+
+/// Refuse a body that lets the address of its own frame reach a caller, or that uses the address
+/// of a view's header after the header has been written again. `groups` are the slots allocated
+/// together, `rooms` says what each call does with a header room, and `paired` that the body
+/// returns its view as two words. A word that holds an address under one tag and a number under
+/// another is an address only on the paths where the tag says so.
+pkg fn validate_headers(
+    b: ir.Body,
+    groups: List[(u32, u32)],
+    rooms: List[HeaderRoom],
+    paired: bool,
+) -> Result[(), ir.Invalid] {
+    let Some(take names) = frame_names(b, rooms, paired) else {
+        return Ok(())
+    }
+    let uses = header_uses(b, names, groups, rooms)
+    let any = TagNames(
+        row: ir.empty_list(),
+        rows: 1,
+        constant: ir.empty_list(),
+        test: ir.empty_list(),
+        live: ir.empty_list(),
+        words: 1,
+        paired: paired,
+    )
+    let mut tags: Option[TagNames] = None
+    let mut first = 0u64
+    loop {
+        if let Error(_) = header_batch(b, names, uses, rooms, any, first) {
+            if let None = tags {
+                tags = Some(tag_names(b, names, paired))
+            }
+            if let Some(known) = view tags {
+                header_batch(b, names, uses, rooms, known, first)?
+            }
+        }
+        first += HEADER_BATCH
+        if first >= uses.count {
+            return Ok(())
+        }
+    }
+}
+
+fn header_slot(b: ir.Body, names: FrameNames, a: ir.AddressId) -> Option[u64] {
+    let row = b.addresses[int.widen(a.id)]
+    let (top, steps) = match row.base {
+        ir.SlotBase(s) => (int.widen::[u32, u64](s.id), row.steps),
+        ir.ValueBase(v) => (names.slot[ir.value_name(v)], row.steps),
+        ir.BaseAddress(..)
+            | ir.FunctionBase(..)
+            | ir.DataBase(..)
+            | ir.StackBase
+            | ir.ContextBase => return None,
+    }
+    if top >= PR_CONSTANT {
+        return None
+    }
+    if steps.len == 0 {
+        return Some(top)
+    }
+    if steps.len > 1 {
+        return None
+    }
+    let ir.Field(n) = b.steps[int.widen(steps.start)] else {
+        return None
+    }
+    let far: u64 = int.widen(n)
+    if far > top {
+        None
+    } else {
+        Some(top - far)
+    }
+}
+
+// The place an address names: a slot, or a word of the caller's memory after them.
+fn header_place(b: ir.Body, names: FrameNames, a: ir.AddressId) -> Option[u64] {
+    let cell = names.cell[int.widen(a.id)]
+    if cell != PR_NONE {
+        return Some(cell)
+    }
+    header_slot(b, names, a)
+}
+
+// Give each word of the caller's memory that an entry parameter reaches a place from `first`, and
+// return the place after the last.
+fn caller_cells(b: ir.Body, first: u64, mut cell: List[u64]) -> u64 {
+    let caller = caller_values(b)
+    let mut cells: List[(u64, u32)] = ir.empty_list()
+    for i in 0u64 .. list.len(b.addresses) {
+        ir.push(mut cell, PR_NONE)
+        let row = b.addresses[i]
+        let ir.ValueBase(v) = row.base else {
+            continue
+        }
+        if !caller[ir.value_name(v)] || row.steps.len > 1 {
+            continue
+        }
+        let mut field = 0u32
+        if row.steps.len == 1 {
+            let ir.Field(n) = b.steps[int.widen(row.steps.start)] else {
+                continue
+            }
+            field = n
+        }
+        let key = (ir.value_name(v), field)
+        let mut at = 0u64
+        while at < list.len(cells) && cells[at] != key {
+            at += 1
+        }
+        if at == list.len(cells) {
+            ir.push(mut cells, key)
+        }
+        cell[i] = first + at
+    }
+    first + list.len(cells)
+}
+
+// The value an address starts at.
+fn header_base(b: ir.Body, a: ir.AddressId) -> Option[u64] {
+    if let ir.ValueBase(v) = b.addresses[int.widen(a.id)].base {
+        Some(ir.value_name(v))
+    } else {
+        None
+    }
+}
+
+// The highest slot of the room call `id` writes headers to, when it is this body's own.
+fn room_slot(b: ir.Body, names: FrameNames, rooms: List[HeaderRoom], id: u64) -> Option[u64] {
+    match rooms[id] {
+        NoRoom => return None,
+        PairRoom | AddressRoom | TaggedRoom(_) | ParamRoom => {}
+    }
+    let args = b.calls[id].args
+    if args.len == 0 {
+        return None
+    }
+    match b.args[ir.end(args) - 1] {
+        ir.ByAddress(a) => header_slot(b, names, a),
+        ir.ByValue(v) => {
+            let top = names.slot[ir.value_name(v)]
+            if top >= PR_CONSTANT {
+                None
+            } else {
+                Some(top)
+            }
+        }
+    }
+}
+
+fn frame_names(b: ir.Body, rooms: List[HeaderRoom], paired: bool) -> Option[FrameNames] {
+    let n: u64 = int.widen(b.values)
+    let slots = slot_bound(b)
+    let mut names = FrameNames(
+        slot: ir.empty_list(),
+        cell: ir.empty_list(),
+        row: ir.empty_list(),
+        rows: 1,
+        zero: zero_tests(b),
+        bare: bare_marks(b, paired),
+    )
+    ir.fill(mut names.slot, n, PR_NONE)
+    let mut any = false
+    for inst in view b.insts {
+        if let ir.Locate(result: r, address: a) = inst {
+            let v = ir.value_name(r)
+            let row = b.addresses[int.widen(a.id)]
+            if let ir.SlotBase(s) = row.base {
+                any = true
+                names.slot[v] = if row.steps.len == 0 && names.slot[v] == PR_NONE {
+                    int.widen(s.id)
+                } else {
+                    PR_CONSTANT
+                }
+            }
+        }
+    }
+    if !any {
+        return None
+    }
+    let base = caller_cells(b, slots, mut names.cell)
+    ir.fill(mut names.row, base + n, 0)
+    let mut changed = true
+    for id in 0u64 .. list.len(b.calls) {
+        if let None = room_slot(b, names, rooms, id) {
+            continue
+        }
+        let results = b.calls[id].results
+        for i in int.widen(results.start) .. ir.end(results) {
+            name_row(mut names, base + ir.value_name(b.pool[i]), mut changed)
+        }
+    }
+    while changed {
+        changed = false
+        for inst in view b.insts {
+            let to = match inst {
+                ir.Locate(result: r, address: a) => {
+                    let held = match b.addresses[int.widen(a.id)].base {
+                        ir.SlotBase(_) => true,
+                        ir.ValueBase(v) => names.row[base + ir.value_name(v)] != 0,
+                        ir.BaseAddress(..)
+                            | ir.FunctionBase(..)
+                            | ir.DataBase(..)
+                            | ir.StackBase
+                            | ir.ContextBase => false,
+                    }
+                    if held {
+                        base + ir.value_name(r)
+                    } else {
+                        continue
+                    }
+                }
+                ir.Binary(op: ir.Add | ir.Sub, result: r, left: x, right: y, ..) => {
+                    if names.row[base + ir.value_name(x)] == 0
+                        && names.row[base + ir.value_name(y)] == 0 {
+                        continue
+                    }
+                    base + ir.value_name(r)
+                }
+                ir.Read(result: r, address: a) => {
+                    let Some(from) = header_place(b, names, a) else {
+                        continue
+                    }
+                    if names.row[from] == 0 {
+                        continue
+                    }
+                    base + ir.value_name(r)
+                }
+                ir.Store(address: a, value: v) => {
+                    let Some(at) = header_place(b, names, a) else {
+                        continue
+                    }
+                    if names.row[base + ir.value_name(v)] == 0 {
+                        continue
+                    }
+                    at
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Drop(..)
+                    | ir.Call(..)
+                    | ir.Tick(..) => continue,
+            }
+            name_row(mut names, to, mut changed)
+        }
+        for e in view b.edges {
+            let params = b.blocks[int.widen(e.target.id)].params
+            for i in 0u64 .. int.widen(e.args.len) {
+                if names.row[base + ir.value_name(b.pool[int.widen(e.args.start) + i])] != 0 {
+                    let to = base + ir.value_name(b.pool[int.widen(params.start) + i])
+                    name_row(mut names, to, mut changed)
+                }
+            }
+        }
+    }
+    Some(take names)
+}
+
+fn bare_marks(b: ir.Body, paired: bool) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, int.widen(b.values), false)
+    for inst in view b.insts {
+        if let ir.Const(result: r, bits: bits) = inst {
+            out[ir.value_name(r)] = paired && bits & PAIR_BARE != 0 && bits & PAIR_ROOM == 0
+        }
+    }
+    out
+}
+
+fn zero_tests(b: ir.Body) -> List[Option[(ir.ValueId, bool)]] {
+    let mut zero: List[bool] = ir.empty_list()
+    ir.fill(mut zero, int.widen(b.values), false)
+    for inst in view b.insts {
+        if let ir.Const(result: r, bits: 0) = inst {
+            zero[ir.value_name(r)] = true
+        }
+    }
+    let mut out: List[Option[(ir.ValueId, bool)]] = ir.empty_list()
+    ir.fill(mut out, int.widen(b.values), None)
+    for inst in view b.insts {
+        if let ir.Compare(op: ir.Eq | ir.Ne, result: r, left: x, right: y, ..) = inst {
+            let equal = if let ir.Compare(op: ir.Eq, ..) = inst {
+                true
+            } else {
+                false
+            }
+            if zero[ir.value_name(y)] {
+                out[ir.value_name(r)] = Some((x, equal))
+            } else if zero[ir.value_name(x)] {
+                out[ir.value_name(r)] = Some((y, equal))
+            }
+        }
+    }
+    // A header is tested along with the tag of its variant. Where they do not both hold the word
+    // is zero or the payload of another variant.
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.BitAnd, result: r, left: x, right: y, ..) = inst {
+            let left = if let Some((v, false)) = out[ir.value_name(x)] {
+                Some(v)
+            } else {
+                None
+            }
+            let right = if let Some((v, false)) = out[ir.value_name(y)] {
+                Some(v)
+            } else {
+                None
+            }
+            let header = if let None = right {
+                left
+            } else if let None = left {
+                right
+            } else {
+                None
+            }
+            if let Some(v) = header {
+                out[ir.value_name(r)] = Some((v, false))
+            }
+        }
+    }
+    out
+}
+
+// `s` on the side of a branch where `condition` is `holds`: a value that is not a header there is
+// no address.
+fn header_side(
+    b: ir.Body,
+    names: FrameNames,
+    condition: ir.ValueId,
+    holds: bool,
+    s: HeaderState,
+) -> HeaderState {
+    let mut out = same_state(s)
+    if let Some((v, equal)) = names.zero[ir.value_name(condition)] {
+        let row = value_row(b, names, v)
+        if equal == holds && row != 0 {
+            out.now[row] = 0
+            out.old[row] = 0
+        }
+    }
+    out
+}
+
+fn name_row(mut names: FrameNames, at: u64, mut changed: bool) {
+    if names.row[at] == 0 {
+        names.row[at] = ir.narrow(names.rows)
+        names.rows += 1
+        changed = true
+    }
+}
+
+// The groups that hold headers: threes of slots written only through their own address, or by a
+// call they are the room of.
+fn header_uses(
+    b: ir.Body,
+    names: FrameNames,
+    groups: List[(u32, u32)],
+    rooms: List[HeaderRoom],
+) -> HeaderUse {
+    let slots = slot_bound(b)
+    let mut uses = HeaderUse(of: ir.empty_list(), lowest: ir.empty_list(), count: 0)
+    ir.fill(mut uses.of, slots, PR_NONE)
+    ir.fill(mut uses.lowest, slots, PR_NONE)
+    let mut plain: List[bool] = ir.empty_list()
+    ir.fill(mut plain, slots, false)
+    let mut made: List[bool] = ir.empty_list()
+    ir.fill(mut made, slots, false)
+    for inst in view b.insts {
+        if let ir.Store(address: a, ..) = inst {
+            if let Some(at) = header_slot(b, names, a) {
+                if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                    plain[at] = true
+                } else {
+                    made[at] = true
+                }
+            }
+        } else if let ir.Call(call: id) = inst {
+            if let Some(top) = room_slot(b, names, rooms, int.widen(id.id)) {
+                made[top] = true
+            }
+        }
+    }
+    for (first, size) in groups {
+        let lo: u64 = int.widen(first)
+        let end = lo + int.widen(size)
+        if size % 3 != 0 || end > slots {
+            continue
+        }
+        let mut good = false
+        for s in lo .. end {
+            good = good || made[s]
+        }
+        for s in lo .. end {
+            good = good && !plain[s]
+        }
+        if !good {
+            continue
+        }
+        for s in lo .. end {
+            uses.of[s] = uses.count + (end - 1 - s) / 3
+            uses.lowest[s] = lo
+        }
+        uses.count += (end - lo) / 3
+    }
+    uses
+}
+
+// What each row holds at one point: this frame's address in the top bit of `now`, the headers
+// whose address it is in the rest, and in `old` those written again since it took the address.
+type HeaderState: send {
+    now: List[u64],
+    old: List[u64],
+    // What is known of the number in each row of `TagNames`.
+    known: List[TagFact],
+    // One more than the value each of those rows is a copy of, or zero.
+    same: List[u64],
+    waiting: bool,
+}
+
+type TagFact: plain + key = Unknown | Is(u64) | IsNot(u64)
+
+type TagTest: plain =
+    NoTest
+    // A value compared with a constant: whether it is equal, differs or is lower.
+    | EqualTo(ir.ValueId, u64)
+    | UnequalTo(ir.ValueId, u64)
+    | LowerThan(ir.ValueId, u64)
+    | BothOf(ir.ValueId, ir.ValueId)
+
+// The numbers a body branches on, which `HeaderState` follows when `row` is not empty.
+type TagNames {
+    // As `FrameNames.row`, for those numbers.
+    row: List[u32],
+    rows: u64,
+    constant: List[Option[u64]],
+    test: List[TagTest],
+    // The rows read before they are written from the start of each block, `words` words each.
+    live: List[u64],
+    words: u64,
+    paired: bool,
+}
+
+// The states each block is entered with, no two of them with the same facts.
+type HeaderFlow {
+    entering: List[List[HeaderState]],
+    pending: List[(u64, u64)],
+    full: bool,
+}
+
+// Enough for the tags live at once in a body written by hand.
+const STATE_LIMIT: u64 = 64
+
+fn same_state(s: HeaderState) -> HeaderState {
+    HeaderState(
+        now: ir.dup(s.now),
+        old: ir.dup(s.old),
+        known: ir.dup(s.known),
+        same: ir.dup(s.same),
+        waiting: false,
+    )
+}
+
+fn header_batch(
+    b: ir.Body,
+    names: FrameNames,
+    uses: HeaderUse,
+    rooms: List[HeaderRoom],
+    tags: TagNames,
+    first: u64,
+) -> Result[(), ir.Invalid] {
+    let mut flow = HeaderFlow(entering: ir.empty_list(), pending: ir.empty_list(), full: false)
+    for _ in 0u64 .. list.len(b.blocks) {
+        ir.push(mut flow.entering, ir.empty_list())
+    }
+    let mut start = HeaderState(
+        now: ir.empty_list(),
+        old: ir.empty_list(),
+        known: ir.empty_list(),
+        same: ir.empty_list(),
+        waiting: false,
+    )
+    ir.fill(mut start.now, names.rows, 0)
+    ir.fill(mut start.old, names.rows, 0)
+    ir.fill(mut start.known, tags.rows, Unknown)
+    ir.fill(mut start.same, tags.rows, 0)
+    enter_headers(tags, 0, start, mut flow)
+    let caller = caller_values(b)
+    while let Some((t, i)) = ir.pop(mut flow.pending) {
+        flow.entering[t][i].waiting = false
+        let blk = view b.blocks[t]
+        let mut parts: List[
+            (u64, HeaderState),
+        ] = [(int.widen::[u32, u64](blk.insts.start), same_state(flow.entering[t][i]))]
+        while let Some((from, take held)) = ir.pop(mut parts) {
+            let mut s = take held
+            for k in from .. ir.end(blk.insts) {
+                let mut leaves: Option[ir.BlockId] = None
+                if let ir.Binary(fail: f, ..)
+                    | ir.Place(fail: f, ..)
+                    | ir.Drop(fail: f, ..)
+                    | ir.Tick(fail: f, ..) = b.insts[k] {
+                    leaves = f
+                } else if let ir.Call(call: id) = b.insts[k] {
+                    leaves = b.calls[int.widen(id.id)].fail
+                }
+                header_inst(b, names, uses, rooms, caller, first, k, mut s)?
+                tag_inst(b, names, tags, k, mut s)
+                if let Some(to) = leaves {
+                    enter_headers(tags, int.widen(to.id), s, mut flow)
+                }
+                if let ir.Call(call: id) = b.insts[k] {
+                    if let Some(take other) = without_header(b, names, rooms, tags, id, mut s) {
+                        ir.push(mut parts, (k + 1, take other))
+                    }
+                }
+            }
+            header_exit(b, names, uses, tags, t, s, mut flow)?
+        }
+        // Too many tags are live at once to follow each path, so no path is refused.
+        if flow.full {
+            return Ok(())
+        }
+    }
+    Ok(())
+}
+
+fn header_exit(
+    b: ir.Body,
+    names: FrameNames,
+    uses: HeaderUse,
+    tags: TagNames,
+    t: u64,
+    s: HeaderState,
+    mut flow: HeaderFlow,
+) -> Result[(), ir.Invalid] {
+    match b.blocks[t].term {
+        ir.Jump(e) => header_edge(b, names, tags, e, s, mut flow),
+        ir.Branch(condition: condition, yes: x, no: y) => {
+            let mut yes = header_side(b, names, condition, true, s)
+            if learn_condition(b, names, tags, condition, true, mut yes) {
+                header_edge(b, names, tags, x, yes, mut flow)
+            }
+            let mut no = header_side(b, names, condition, false, s)
+            if learn_condition(b, names, tags, condition, false, mut no) {
+                header_edge(b, names, tags, y, no, mut flow)
+            }
+        }
+        ir.Switch(value: v, arms: arms, otherwise: other) => {
+            let mut rest = same_state(s)
+            let mut left = true
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                let mut taken = same_state(s)
+                if learn_number(b, names, tags, v, true, b.arms[i].key, mut taken) {
+                    header_edge(b, names, tags, b.arms[i].edge, taken, mut flow)
+                }
+                left = learn_number(b, names, tags, v, false, b.arms[i].key, mut rest) && left
+            }
+            if left {
+                header_edge(b, names, tags, other, rest, mut flow)
+            }
+        }
+        ir.Return(r) => {
+            for i in list.len(uses.of) .. list.len(names.row) - int.widen(b.values) {
+                if s.now[int.widen(names.row[i])] & OWN_FRAME != 0 {
+                    return Error(ir.invalid(
+                        ir.Before,
+                        "block",
+                        t,
+                        "leaves the caller an address in its own frame",
+                    ))
+                }
+            }
+            let mut bare = false
+            if r.len == 2 {
+                let mark = b.pool[int.widen::[u32, u64](r.start) + 1]
+                bare = names.bare[ir.value_name(mark)]
+                if let Is(bits) = s.known[tag_row(b, names, tags, mark)] && tags.paired {
+                    bare = bits & PAIR_BARE != 0 && bits & PAIR_ROOM == 0
+                }
+            }
+            for i in int.widen(r.start) .. ir.end(r) {
+                if !bare && s.now[value_row(b, names, b.pool[i])] & OWN_FRAME != 0 {
+                    return Error(ir.invalid(
+                        ir.Before,
+                        "block",
+                        t,
+                        "returns an address in its own frame",
+                    ))
+                }
+            }
+        }
+        ir.Raise(cleanup: to, ..) => if let Some(x) = to {
+            enter_headers(tags, int.widen(x.id), s, mut flow)
+        },
+        ir.Propagate | ir.Unreachable => {}
+    }
+    Ok(())
+}
+
+fn value_place(b: ir.Body, names: FrameNames, v: ir.ValueId) -> u64 {
+    list.len(names.row) - int.widen(b.values) + ir.value_name(v)
+}
+
+fn place_tag(tags: TagNames, at: u64) -> u64 {
+    if list.is_empty(tags.row) {
+        0
+    } else {
+        int.widen(tags.row[at])
+    }
+}
+
+fn tag_row(b: ir.Body, names: FrameNames, tags: TagNames, v: ir.ValueId) -> u64 {
+    place_tag(tags, value_place(b, names, v))
+}
+
+fn name_tag(mut tags: TagNames, at: u64, mut changed: bool) {
+    if tags.row[at] == 0 {
+        tags.row[at] = ir.narrow(tags.rows)
+        tags.rows += 1
+        changed = true
+    }
+}
+
+fn name_tested(
+    b: ir.Body,
+    names: FrameNames,
+    mut tags: TagNames,
+    v: ir.ValueId,
+    mut changed: bool,
+) {
+    name_tag(mut tags, value_place(b, names, v), mut changed)
+    match tags.test[ir.value_name(v)] {
+        EqualTo(x, _) | UnequalTo(x, _) | LowerThan(x, _) => {
+            name_tag(mut tags, value_place(b, names, x), mut changed)
+        }
+        BothOf(x, y) => {
+            name_tag(mut tags, value_place(b, names, x), mut changed)
+            name_tag(mut tags, value_place(b, names, y), mut changed)
+        }
+        NoTest => {}
+    }
+}
+
+fn tag_names(b: ir.Body, names: FrameNames, paired: bool) -> TagNames {
+    let mut tags = TagNames(
+        row: ir.empty_list(),
+        rows: 1,
+        constant: ir.empty_list(),
+        test: ir.empty_list(),
+        live: ir.empty_list(),
+        words: 1,
+        paired: paired,
+    )
+    ir.fill(mut tags.row, list.len(names.row), 0)
+    ir.fill(mut tags.constant, int.widen(b.values), None)
+    ir.fill(mut tags.test, int.widen(b.values), NoTest)
+    for inst in view b.insts {
+        if let ir.Const(result: r, bits: bits) = inst {
+            tags.constant[ir.value_name(r)] = Some(bits)
+        }
+    }
+    for inst in view b.insts {
+        if let ir.Compare(op: op, ty: ty, result: r, left: x, right: y, ..) = inst {
+            let test = if let Some(k) = tags.constant[ir.value_name(y)] {
+                match op {
+                    ir.Eq => EqualTo(x, k),
+                    ir.Ne => UnequalTo(x, k),
+                    ir.Lt if ty == ir.U64 => LowerThan(x, k),
+                    ir.Lt | ir.Le | ir.Gt | ir.Ge => NoTest,
+                }
+            } else if let Some(k) = tags.constant[ir.value_name(x)] {
+                match op {
+                    ir.Eq => EqualTo(y, k),
+                    ir.Ne => UnequalTo(y, k),
+                    ir.Lt | ir.Le | ir.Gt | ir.Ge => NoTest,
+                }
+            } else {
+                NoTest
+            }
+            tags.test[ir.value_name(r)] = test
+        } else if let ir.Binary(op: ir.BitAnd, result: r, left: x, right: y, ..) = inst {
+            if tested(tags, x) && tested(tags, y) {
+                tags.test[ir.value_name(r)] = BothOf(x, y)
+            }
+        }
+    }
+    let mut changed = false
+    for blk in view b.blocks {
+        if let ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) = blk.term {
+            name_tested(b, names, mut tags, v, mut changed)
+        } else if let ir.Return(r) = blk.term && paired && r.len == 2 {
+            let mark = b.pool[int.widen::[u32, u64](r.start) + 1]
+            name_tag(mut tags, value_place(b, names, mark), mut changed)
+        }
+    }
+    while changed {
+        changed = false
+        for inst in view b.insts {
+            if let ir.Read(result: r, address: a) = inst {
+                if let Some(at) = header_place(b, names, a) && tag_row(b, names, tags, r) != 0 {
+                    name_tag(mut tags, at, mut changed)
+                }
+            } else if let ir.Store(address: a, value: v) = inst {
+                if let Some(at) = header_place(b, names, a) && place_tag(tags, at) != 0 {
+                    name_tag(mut tags, value_place(b, names, v), mut changed)
+                }
+            } else if let ir.Compare(result: r, ..)
+                | ir.Binary(op: ir.BitAnd, result: r, ..) = inst {
+                if tag_row(b, names, tags, r) != 0 {
+                    name_tested(b, names, mut tags, r, mut changed)
+                }
+            }
+        }
+        for e in view b.edges {
+            let params = b.blocks[int.widen(e.target.id)].params
+            for i in 0u64 .. int.widen(e.args.len) {
+                if tag_row(b, names, tags, b.pool[int.widen(params.start) + i]) != 0 {
+                    let from = b.pool[int.widen(e.args.start) + i]
+                    name_tag(mut tags, value_place(b, names, from), mut changed)
+                }
+            }
+        }
+    }
+    live_tags(b, names, mut tags)
+    take tags
+}
+
+fn tested(tags: TagNames, v: ir.ValueId) -> bool {
+    match tags.test[ir.value_name(v)] {
+        EqualTo(..) | UnequalTo(..) | LowerThan(..) | BothOf(..) => true,
+        NoTest => false,
+    }
+}
+
+fn live_tags(b: ir.Body, names: FrameNames, mut tags: TagNames) {
+    tags.words = tags.rows / 64 + 1
+    let n = list.len(b.blocks)
+    ir.fill(mut tags.live, n * tags.words, 0)
+    let mut changed = true
+    while changed {
+        changed = false
+        for back in 0u64 .. n {
+            let t = n - 1 - back
+            let mut now: List[u64] = ir.empty_list()
+            ir.fill(mut now, tags.words, 0)
+            match b.blocks[t].term {
+                ir.Jump(e) => live_edge(b, names, tags, e, mut now),
+                ir.Branch(condition: v, yes: x, no: y) => {
+                    live_edge(b, names, tags, x, mut now)
+                    live_edge(b, names, tags, y, mut now)
+                    live_test(b, names, tags, v, mut now)
+                }
+                ir.Switch(value: v, arms: arms, otherwise: other) => {
+                    for i in int.widen(arms.start) .. ir.end(arms) {
+                        live_edge(b, names, tags, b.arms[i].edge, mut now)
+                    }
+                    live_edge(b, names, tags, other, mut now)
+                    live_test(b, names, tags, v, mut now)
+                }
+                ir.Return(r) => if tags.paired && r.len == 2 {
+                    let mark = b.pool[int.widen::[u32, u64](r.start) + 1]
+                    mark_row(mut now, tag_row(b, names, tags, mark), true)
+                },
+                ir.Raise(cleanup: to, ..) => live_block(tags, to, mut now),
+                ir.Propagate | ir.Unreachable => {}
+            }
+            let insts = b.blocks[t].insts
+            for j in 0u64 .. int.widen(insts.len) {
+                live_inst(b, names, tags, ir.end(insts) - 1 - j, mut now)
+            }
+            for w in 0u64 .. tags.words {
+                let at = t * tags.words + w
+                if now[w] != tags.live[at] {
+                    tags.live[at] = now[w]
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+fn mark_row(mut rows: List[u64], row: u64, live: bool) {
+    if row == 0 {
+        return
+    }
+    let bit = 1u64 << (row % 64)
+    rows[row / 64] = if live {
+        rows[row / 64] | bit
+    } else {
+        rows[row / 64] & (bit ^ 18446744073709551615)
+    }
+}
+
+fn live_block(tags: TagNames, to: Option[ir.BlockId], mut now: List[u64]) {
+    if let Some(x) = to {
+        for w in 0u64 .. tags.words {
+            now[w] = now[w] | tags.live[int.widen::[u32, u64](x.id) * tags.words + w]
+        }
+    }
+}
+
+fn live_edge(b: ir.Body, names: FrameNames, tags: TagNames, id: ir.EdgeId, mut now: List[u64]) {
+    let e = b.edges[int.widen(id.id)]
+    let params = b.blocks[int.widen(e.target.id)].params
+    let mut held: List[u64] = ir.empty_list()
+    ir.fill(mut held, tags.words, 0)
+    live_block(tags, Some(e.target), mut held)
+    for i in int.widen(params.start) .. ir.end(params) {
+        mark_row(mut held, tag_row(b, names, tags, b.pool[i]), false)
+    }
+    for w in 0u64 .. tags.words {
+        now[w] = now[w] | held[w]
+    }
+    for i in 0u64 .. int.widen(e.args.len) {
+        if tag_row(b, names, tags, b.pool[int.widen(params.start) + i]) != 0 {
+            let from = b.pool[int.widen(e.args.start) + i]
+            mark_row(mut now, tag_row(b, names, tags, from), true)
+        }
+    }
+}
+
+fn live_test(b: ir.Body, names: FrameNames, tags: TagNames, v: ir.ValueId, mut now: List[u64]) {
+    mark_row(mut now, tag_row(b, names, tags, v), true)
+    match tags.test[ir.value_name(v)] {
+        EqualTo(x, _) | UnequalTo(x, _) | LowerThan(x, _) => {
+            mark_row(mut now, tag_row(b, names, tags, x), true)
+        }
+        BothOf(x, y) => {
+            live_test(b, names, tags, x, mut now)
+            live_test(b, names, tags, y, mut now)
+        }
+        NoTest => {}
+    }
+}
+
+fn live_inst(b: ir.Body, names: FrameNames, tags: TagNames, k: u64, mut now: List[u64]) {
+    match b.insts[k] {
+        ir.Read(result: r, address: a) => {
+            let to = tag_row(b, names, tags, r)
+            mark_row(mut now, to, false)
+            if let Some(at) = header_place(b, names, a) && to != 0 {
+                mark_row(mut now, place_tag(tags, at), true)
+            }
+        }
+        ir.Store(address: a, value: v) => {
+            if let Some(at) = header_place(b, names, a) && place_tag(tags, at) != 0 {
+                mark_row(mut now, place_tag(tags, at), false)
+                mark_row(mut now, tag_row(b, names, tags, v), true)
+            }
+        }
+        ir.Call(call: id) => {
+            let row = view b.calls[int.widen(id.id)]
+            for i in int.widen(row.results.start) .. ir.end(row.results) {
+                mark_row(mut now, tag_row(b, names, tags, b.pool[i]), false)
+            }
+            live_block(tags, row.fail, mut now)
+        }
+        ir.Binary(result: r, fail: f, ..) => {
+            mark_row(mut now, tag_row(b, names, tags, r), false)
+            live_block(tags, f, mut now)
+        }
+        ir.Place(fail: f, ..) | ir.Drop(fail: f, ..) | ir.Tick(fail: f, ..) => {
+            live_block(tags, f, mut now)
+        }
+        ir.Const(result: r, ..)
+            | ir.Literal(result: r, ..)
+            | ir.Compare(result: r, ..)
+            | ir.Locate(result: r, ..) => {
+            mark_row(mut now, tag_row(b, names, tags, r), false)
+        }
+    }
+}
+
+// Value `v` is given a number of which `fact` is known, so nothing is a copy of its last one.
+fn define_tag(
+    b: ir.Body,
+    names: FrameNames,
+    tags: TagNames,
+    v: ir.ValueId,
+    fact: TagFact,
+    mut s: HeaderState,
+) {
+    let row = tag_row(b, names, tags, v)
+    if row == 0 {
+        return
+    }
+    let name = ir.value_name(v) + 1
+    for i in 0u64 .. list.len(s.same) {
+        if s.same[i] == name {
+            s.same[i] = 0
+        }
+    }
+    s.known[row] = fact
+    s.same[row] = name
+}
+
+fn tag_inst(b: ir.Body, names: FrameNames, tags: TagNames, k: u64, mut s: HeaderState) {
+    if list.is_empty(tags.row) {
+        return
+    }
+    match b.insts[k] {
+        ir.Const(result: r, bits: bits) => define_tag(b, names, tags, r, Is(bits), mut s),
+        ir.Read(result: r, address: a) => {
+            define_tag(b, names, tags, r, Unknown, mut s)
+            let to = tag_row(b, names, tags, r)
+            if let Some(at) = header_place(b, names, a) && to != 0 {
+                let from = place_tag(tags, at)
+                s.known[to] = s.known[from]
+                if s.same[from] == 0 {
+                    s.same[from] = s.same[to]
+                } else {
+                    s.same[to] = s.same[from]
+                }
+            }
+        }
+        ir.Store(address: a, value: v) => {
+            if let Some(at) = header_place(b, names, a) && place_tag(tags, at) != 0 {
+                let from = tag_row(b, names, tags, v)
+                s.known[place_tag(tags, at)] = s.known[from]
+                s.same[place_tag(tags, at)] = s.same[from]
+            }
+        }
+        ir.Call(call: id) => {
+            let results = b.calls[int.widen(id.id)].results
+            for i in int.widen(results.start) .. ir.end(results) {
+                define_tag(b, names, tags, b.pool[i], Unknown, mut s)
+            }
+        }
+        ir.Binary(result: r, ..)
+            | ir.Literal(result: r, ..)
+            | ir.Compare(result: r, ..)
+            | ir.Locate(result: r, ..) => define_tag(b, names, tags, r, Unknown, mut s),
+        ir.Place(..) | ir.Drop(..) | ir.Tick(..) => {}
+    }
+}
+
+// The state after call `id` where its result is not a header, when a tag says whether it is.
+// `s` is left the state where it is one.
+fn without_header(
+    b: ir.Body,
+    names: FrameNames,
+    rooms: List[HeaderRoom],
+    tags: TagNames,
+    id: ir.CallId,
+    mut s: HeaderState,
+) -> Option[HeaderState] {
+    let results = b.calls[int.widen(id.id)].results
+    if results.len != 2 {
+        return None
+    }
+    let first = b.pool[int.widen(results.start)]
+    let second = b.pool[int.widen::[u32, u64](results.start) + 1]
+    let (tag, header, key) = match rooms[int.widen(id.id)] {
+        PairRoom => (second, first, PAIR_ROOM),
+        TaggedRoom(k) => (first, second, k),
+        NoRoom | AddressRoom | ParamRoom => return None,
+    }
+    let row = tag_row(b, names, tags, tag)
+    if row == 0 {
+        return None
+    }
+    let mut other = same_state(s)
+    s.known[row] = Is(key)
+    other.known[row] = IsNot(key)
+    let at = value_row(b, names, header)
+    other.now[at] = 0
+    other.old[at] = 0
+    Some(take other)
+}
+
+// Learn that `v` is `k`, or that it is not, and say whether it can be.
+fn learn_number(
+    b: ir.Body,
+    names: FrameNames,
+    tags: TagNames,
+    v: ir.ValueId,
+    equal: bool,
+    k: u64,
+    mut s: HeaderState,
+) -> bool {
+    let row = tag_row(b, names, tags, v)
+    if row == 0 {
+        return true
+    }
+    let fact = match s.known[row] {
+        Is(x) => return (x == k) == equal,
+        IsNot(x) if equal => if x == k {
+            return false
+        } else {
+            Is(k)
+        },
+        IsNot(_) => return true,
+        Unknown => if equal {
+            Is(k)
+        } else {
+            IsNot(k)
+        },
+    }
+    let origin = s.same[row]
+    s.known[row] = fact
+    for i in 1u64 .. list.len(s.same) {
+        if origin != 0 && s.same[i] == origin {
+            s.known[i] = fact
+        }
+    }
+    true
+}
+
+fn learn_condition(
+    b: ir.Body,
+    names: FrameNames,
+    tags: TagNames,
+    condition: ir.ValueId,
+    holds: bool,
+    mut s: HeaderState,
+) -> bool {
+    if list.is_empty(tags.row) {
+        return true
+    }
+    match tags.test[ir.value_name(condition)] {
+        EqualTo(x, k) => learn_number(b, names, tags, x, holds, k, mut s),
+        UnequalTo(x, k) => learn_number(b, names, tags, x, !holds, k, mut s),
+        LowerThan(x, k) => match s.known[tag_row(b, names, tags, x)] {
+            Is(bits) => (bits < k) == holds,
+            Unknown | IsNot(_) => true,
+        },
+        BothOf(x, y) => {
+            !holds
+                || learn_condition(b, names, tags, x, true, mut s)
+                    && learn_condition(b, names, tags, y, true, mut s)
+        }
+        NoTest => match s.known[tag_row(b, names, tags, condition)] {
+            Is(bits) => (bits != 0) == holds,
+            Unknown | IsNot(_) => learn_number(b, names, tags, condition, !holds, 0, mut s),
+        },
+    }
+}
+
+fn value_row(b: ir.Body, names: FrameNames, v: ir.ValueId) -> u64 {
+    int.widen(names.row[list.len(names.row) - int.widen(b.values) + ir.value_name(v)])
+}
+
+// The values that are an address the caller gave.
+fn caller_values(b: ir.Body) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, int.widen(b.values), false)
+    let params = b.blocks[0].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        out[ir.value_name(b.pool[i])] = true
+    }
+    out
+}
+
+fn stale_use(
+    b: ir.Body,
+    names: FrameNames,
+    s: HeaderState,
+    v: ir.ValueId,
+    k: u64,
+) -> Result[(), ir.Invalid] {
+    if s.old[value_row(b, names, v)] != 0 {
+        return Error(ir.invalid(
+            ir.Before,
+            "instruction",
+            k,
+            "uses a view header written again since",
+        ))
+    }
+    Ok(())
+}
+
+fn stale_address(
+    b: ir.Body,
+    names: FrameNames,
+    s: HeaderState,
+    a: ir.AddressId,
+    k: u64,
+) -> Result[(), ir.Invalid] {
+    if let ir.ValueBase(v) = b.addresses[int.widen(a.id)].base {
+        stale_use(b, names, s, v, k)?
+    }
+    Ok(())
+}
+
+// The header at slot `at` is written: every address of it taken before is now of another view.
+fn rewrite_header(uses: HeaderUse, first: u64, at: u64, mut s: HeaderState) {
+    let h = uses.of[at]
+    if h == PR_NONE || h < first || h >= first + HEADER_BATCH {
+        return
+    }
+    let bit = 1u64 << (h - first)
+    for i in 0u64 .. list.len(s.now) {
+        if s.now[i] & bit != 0 {
+            s.now[i] = s.now[i] ^ bit
+            s.old[i] = s.old[i] | bit
+        }
+    }
+}
+
+fn header_bit(uses: HeaderUse, first: u64, at: u64) -> u64 {
+    if at >= list.len(uses.of) {
+        return 0
+    }
+    let h = uses.of[at]
+    let top = h != PR_NONE && (at + 1 == list.len(uses.of) || uses.of[at + 1] != h)
+    if !top || h < first || h >= first + HEADER_BATCH {
+        0
+    } else {
+        1 << (h - first)
+    }
+}
+
+fn header_inst(
+    b: ir.Body,
+    names: FrameNames,
+    uses: HeaderUse,
+    rooms: List[HeaderRoom],
+    caller: List[bool],
+    first: u64,
+    k: u64,
+    mut s: HeaderState,
+) -> Result[(), ir.Invalid] {
+    let (to, now, old) = match b.insts[k] {
+        ir.Locate(result: r, address: a) => {
+            stale_address(b, names, s, a, k)?
+            let to = value_row(b, names, r)
+            match b.addresses[int.widen(a.id)].base {
+                ir.SlotBase(_) => {
+                    let bits = if let Some(at) = header_slot(b, names, a) {
+                        header_bit(uses, first, at)
+                    } else {
+                        0
+                    }
+                    (to, OWN_FRAME | bits, 0u64)
+                }
+                ir.ValueBase(v) => (to, s.now[value_row(b, names, v)] & OWN_FRAME, 0u64),
+                ir.BaseAddress(..)
+                    | ir.FunctionBase(..)
+                    | ir.DataBase(..)
+                    | ir.StackBase
+                    | ir.ContextBase => (to, 0u64, 0u64),
+            }
+        }
+        ir.Binary(op: op, result: r, left: x, right: y, ..) => {
+            let left = s.now[value_row(b, names, x)] & OWN_FRAME
+            let right = s.now[value_row(b, names, y)] & OWN_FRAME
+            let held = match op {
+                ir.Add => left | right,
+                ir.Sub => left & (right ^ OWN_FRAME),
+                ir.Mul
+                    | ir.Div
+                    | ir.Rem
+                    | ir.Shl
+                    | ir.Shr
+                    | ir.BitAnd
+                    | ir.BitOr
+                    | ir.BitXor
+                    | ir.Min
+                    | ir.Max => 0,
+            }
+            (value_row(b, names, r), held, 0u64)
+        }
+        ir.Read(result: r, address: a) => {
+            let to = value_row(b, names, r)
+            stale_address(b, names, s, a, k)?
+            if let Some(from) = header_place(b, names, a) {
+                let row: u64 = int.widen(names.row[from])
+                (to, s.now[row], s.old[row])
+            } else {
+                (to, 0u64, 0u64)
+            }
+        }
+        ir.Store(address: a, value: v) => {
+            let from = value_row(b, names, v)
+            if let Some(at) = header_place(b, names, a) {
+                if header_bit(uses, first, at) != 0 {
+                    let writer = match header_base(b, a) {
+                        Some(x) => {
+                            let values = list.len(names.row) - int.widen(b.values)
+                            int.widen(names.row[values + x])
+                        }
+                        None => 0u64,
+                    }
+                    let kept = s.now[writer]
+                    rewrite_header(uses, first, at, mut s)
+                    if writer != 0 {
+                        s.now[writer] = kept
+                        s.old[writer] = 0
+                    }
+                } else {
+                    stale_address(b, names, s, a, k)?
+                }
+                (int.widen(names.row[at]), s.now[from], s.old[from])
+            } else {
+                stale_address(b, names, s, a, k)?
+                if let Some(x) = header_base(b, a) {
+                    if caller[x] && s.now[from] & OWN_FRAME != 0 {
+                        return Error(ir.invalid(
+                            ir.Before,
+                            "instruction",
+                            k,
+                            "gives the caller an address in its own frame",
+                        ))
+                    }
+                }
+                return Ok(())
+            }
+        }
+        ir.Drop(address: a, ..) => return stale_address(b, names, s, a, k),
+        ir.Call(call: id) => return header_call(b, names, uses, rooms, first, k, id, mut s),
+        ir.Const(result: r, ..) | ir.Literal(result: r, ..) | ir.Compare(result: r, ..) => {
+            (value_row(b, names, r), 0u64, 0u64)
+        }
+        ir.Place(..) | ir.Tick(..) => return Ok(()),
+    }
+    if to != 0 {
+        s.now[to] = now
+        s.old[to] = old
+    }
+    Ok(())
+}
+
+fn header_call(
+    b: ir.Body,
+    names: FrameNames,
+    uses: HeaderUse,
+    rooms: List[HeaderRoom],
+    first: u64,
+    k: u64,
+    id: ir.CallId,
+    mut s: HeaderState,
+) -> Result[(), ir.Invalid] {
+    let row = b.calls[int.widen(id.id)]
+    let start: u64 = int.widen(row.args.start)
+    for i in start .. ir.end(row.args) {
+        match b.args[i] {
+            ir.ByAddress(a) => stale_address(b, names, s, a, k)?,
+            ir.ByValue(v) => stale_use(b, names, s, v, k)?,
+        }
+    }
+    let mut made = 0u64
+    if let Some(top) = room_slot(b, names, rooms, int.widen(id.id)) {
+        let mut at = top
+        while uses.of[at] != PR_NONE {
+            made = made | header_bit(uses, first, at)
+            rewrite_header(uses, first, at, mut s)
+            if at < uses.lowest[at] + 3 {
+                break
+            }
+            at -= 3
+        }
+        for i in start .. ir.end(row.args) - 1 {
+            if let ir.ByValue(v) = b.args[i] {
+                if s.old[value_row(b, names, v)] & made != 0 {
+                    return Error(ir.invalid(
+                        ir.Before,
+                        "instruction",
+                        k,
+                        "passes a view header the call writes",
+                    ))
+                }
+            }
+        }
+        if let ir.ByValue(v) = b.args[ir.end(row.args) - 1] {
+            let to = value_row(b, names, v)
+            s.old[to] = s.old[to] & (made ^ 18446744073709551615)
+            s.now[to] = s.now[to] | made
+        }
+    }
+    let held = match rooms[int.widen(id.id)] {
+        NoRoom | ParamRoom => 0u64,
+        PairRoom | TaggedRoom(_) => made,
+        AddressRoom => if made != 0 && row.results.len == 1 {
+            OWN_FRAME | made
+        } else {
+            made
+        },
+    }
+    for i in int.widen(row.results.start) .. ir.end(row.results) {
+        let to = value_row(b, names, b.pool[i])
+        if to != 0 {
+            s.now[to] = held
+            s.old[to] = 0
+        }
+    }
+    Ok(())
+}
+
+fn header_edge(
+    b: ir.Body,
+    names: FrameNames,
+    tags: TagNames,
+    id: ir.EdgeId,
+    s: HeaderState,
+    mut flow: HeaderFlow,
+) {
+    let e = b.edges[int.widen(id.id)]
+    let params = b.blocks[int.widen(e.target.id)].params
+    let mut out = same_state(s)
+    for i in 0u64 .. int.widen(e.args.len) {
+        let param = b.pool[int.widen(params.start) + i]
+        let arg = b.pool[int.widen(e.args.start) + i]
+        let to = value_row(b, names, param)
+        if to != 0 {
+            let from = value_row(b, names, arg)
+            out.now[to] = s.now[from]
+            out.old[to] = s.old[from]
+        }
+        define_tag(b, names, tags, param, s.known[tag_row(b, names, tags, arg)], mut out)
+    }
+    enter_headers(tags, int.widen(e.target.id), out, mut flow)
+}
+
+fn enter_headers(tags: TagNames, t: u64, s: HeaderState, mut flow: HeaderFlow) {
+    let mut held = same_state(s)
+    if !list.is_empty(tags.row) {
+        for i in 1u64 .. tags.rows {
+            if tags.live[t * tags.words + i / 64] & (1 << (i % 64)) == 0 {
+                held.known[i] = Unknown
+                held.same[i] = 0
+            }
+        }
+    }
+    let mut at = 0u64
+    while at < list.len(flow.entering[t]) && !same_facts(flow.entering[t][at], held) {
+        at += 1
+    }
+    if at == list.len(flow.entering[t]) {
+        if at == STATE_LIMIT {
+            flow.full = true
+            return
+        }
+        held.waiting = true
+        ir.push(mut flow.entering[t], take held)
+        ir.push(mut flow.pending, (t, at))
+        return
+    }
+    let mut changed = false
+    for i in 0u64 .. list.len(held.now) {
+        let now = flow.entering[t][at].now[i] | held.now[i]
+        let old = flow.entering[t][at].old[i] | held.old[i]
+        if now != flow.entering[t][at].now[i] || old != flow.entering[t][at].old[i] {
+            flow.entering[t][at].now[i] = now
+            flow.entering[t][at].old[i] = old
+            changed = true
+        }
+    }
+    for i in 0u64 .. list.len(held.same) {
+        let same = flow.entering[t][at].same[i]
+        if same != 0 && same != held.same[i] {
+            flow.entering[t][at].same[i] = 0
+            changed = true
+        }
+    }
+    if changed && !flow.entering[t][at].waiting {
+        flow.entering[t][at].waiting = true
+        ir.push(mut flow.pending, (t, at))
+    }
+}
+
+fn same_facts(x: HeaderState, y: HeaderState) -> bool {
+    for i in 0u64 .. list.len(x.known) {
+        if x.known[i] != y.known[i] {
+            return false
+        }
+    }
+    true
+}

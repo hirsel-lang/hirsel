@@ -843,6 +843,7 @@ fn typed_call(
     target: u32,
     variant: Option[u8],
     snapshot: bool,
+    fork: Option[(u32, u32, u32)],
     mut loaded: Map[u32, ir.ValueId],
     args: List[source.closed_ops.CallArg],
     results: List[u32],
@@ -1010,7 +1011,53 @@ fn typed_call(
                     view_ptr_words(m, c, mut l, ptr, sig.result)
                 }
             } else {
-                call_result(mut l, target, callee, n, check.NONE, take passed)
+                let borrowed = view_result(m, c, f, mut l.program)
+                let held = result_headers(m, c, sig.result, borrowed)
+                let active = pair_tag(c, sig.result, held)
+                if let (Some((zero, one_, id)), Some(tag)) = (fork, active) {
+                    if destination
+                        && n == 2
+                        && list.is_empty(copies)
+                        && returns_pair(header_count(mut l.program, f)) {
+                        let (
+                            which,
+                            header,
+                            bare,
+                        ) = paired_arms(mut l, callee, n, active, take passed)
+                        let Some((at, payload)) = bare else {
+                            return Error("a result of two words has no other variant")
+                        }
+                        if redirect {
+                            l.propagate = prior
+                            l.fail = handler
+                        }
+                        vs[int.widen(id)] = which
+                        let p = places[int.widen(args[0].id)]
+                        let held_words = typed_arm_words(mut l, split, tag, header)
+                        store_aggregate(mut l, p.base, int.widen(p.at), held_words)
+                        jump0(
+                            mut l,
+                            if tag == 0 {
+                                zero
+                            } else {
+                                one_
+                            },
+                        )
+                        l.cur = Some(at)
+                        let bare_words = typed_arm_words(mut l, split, 1 - tag, payload)
+                        store_aggregate(mut l, p.base, int.widen(p.at), bare_words)
+                        jump0(
+                            mut l,
+                            if tag == 0 {
+                                one_
+                            } else {
+                                zero
+                            },
+                        )
+                        return Ok(())
+                    }
+                }
+                typed_result(mut l, target, callee, n, check.NONE, active, take passed)
             }
         }
     }
@@ -1036,6 +1083,14 @@ fn typed_call(
         vs[int.widen(results[0])] = one(out)
     }
     Ok(())
+}
+
+fn typed_arm_words(mut l: Lower, split: bool, tag: u64, payload: ir.ValueId) -> List[ir.ValueId] {
+    if split {
+        [payload]
+    } else {
+        [constant(mut l, tag), payload]
+    }
 }
 
 fn typed_tag(m: source.syntax.Module, c: check.Checked, mut l: Lower, p: TypedPlace, tag: u32) {
@@ -1072,6 +1127,7 @@ fn typed_memory(
     inst: source.closed_ops.Inst,
     site: u32,
     snapshot: bool,
+    fork: Option[(u32, u32, u32)],
     mut loaded: Map[u32, ir.ValueId],
     mut vs: List[ir.ValueId],
     slots: List[u32],
@@ -1573,6 +1629,7 @@ fn typed_memory(
                 target,
                 variant,
                 snapshot,
+                fork,
                 mut loaded,
                 args,
                 results,
@@ -2480,6 +2537,14 @@ fn typed_fresh_header(l: Lower, ptr: ir.ValueId) -> Option[List[ir.ValueId]] {
 // Return `r`. A view whose header this block just made is written to the caller's room from its
 // words, since a copy would load them back before the processor can forward the stores.
 fn typed_return(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
+    if let Some(header) = pair_header(m, c, mut l) {
+        let fresh = if list.is_empty(l.inline_loans) && header.word < list.len(r) {
+            typed_fresh_header(l, r[header.word])
+        } else {
+            None
+        }
+        return ret_fresh(m, c, mut l, r, fresh)
+    }
     if l.view_out != check.NONE && list.is_empty(l.inline_loans) && list.len(r) == 1 {
         let headers = result_headers(m, c, l.result, l.returns == ANCHORED)
         if list.len(headers) == 1
@@ -2627,6 +2692,145 @@ fn typed_result_edges(
                 (1, 0) => Some((a.edge.target, d.edge.target)),
                 _ => None,
             }
+        },
+        source.closed_ops.Jump(..)
+            | source.closed_ops.Branch(..)
+            | source.closed_ops.Switch(..)
+            | source.closed_ops.Return(..)
+            | source.closed_ops.Unreachable
+            | source.closed_ops.Raise(..)
+            | source.closed_ops.Propagate => None,
+    }
+}
+
+// Where control goes for tags 0 and 1, and the tag's value, when all that is left of the block
+// after the call at `j` names the call's result and tests its tag. Also the instructions in
+// between that name the result, which hold as well before the call.
+fn typed_tag_arms(
+    f: source.closed_ops.TypedBody,
+    k: u64,
+    j: u64,
+    mut naming: List[u64],
+) -> Option[(u32, u32, u32)] {
+    let b = view f.blocks[k]
+    let Call(_, _, args, results, _) = b.insts[j] else {
+        return None
+    }
+    let mut tag = check.NONE
+    if list.len(results) == 1 {
+        tag = results[0]
+    }
+    let mut pointer = check.NONE
+    let mut bit: Option[(u32, u64)] = None
+    for i in j + 1 .. list.len(b.insts) {
+        let inst = view b.insts[i]
+        if let SlotLive(_) | SlotDead(_) | Ended(_) | Moved(..) = inst {
+            continue
+        }
+        if let Locate(id, None) = inst {
+            let a = view f.addresses[int.widen(id)]
+            if a.base_kind == 0 {
+                continue
+            }
+            if a.base_kind != 1 || a.base_id != pointer || !list.is_empty(a.steps) {
+                return None
+            }
+            ir.push(mut naming, i)
+            continue
+        }
+        if let Address(v, id) = inst {
+            if pointer != check.NONE || !typed_names_result(f, args, id, pointer) {
+                return None
+            }
+            pointer = v
+            ir.push(mut naming, i)
+            continue
+        }
+        if let TagRead(v, from) = inst {
+            if tag != check.NONE || !typed_names_result(f, args, from, pointer) {
+                return None
+            }
+            tag = v
+            continue
+        }
+        if tag == check.NONE {
+            return None
+        }
+        if let Const(v, bits) = inst && bit == None && bits < 2 {
+            bit = Some((v, bits))
+            continue
+        }
+        let Compare(v, 0, x, y) = inst else {
+            return None
+        }
+        let Some((id, bits)) = bit else {
+            return None
+        }
+        if i + 1 != list.len(b.insts) || x != tag || y != id {
+            return None
+        }
+        return typed_tag_branch(b.term, v, tag, bits == 0)
+    }
+    if tag == check.NONE {
+        return None
+    }
+    typed_tag_branch(b.term, tag, tag, false)
+}
+
+// Whether address `id` is the slot that takes a call's result, given its arguments and the value
+// `pointer` that holds the slot's address.
+fn typed_names_result(
+    f: source.closed_ops.TypedBody,
+    args: List[source.closed_ops.CallArg],
+    id: u32,
+    pointer: u32,
+) -> bool {
+    if list.is_empty(args) || !args[0].is_place {
+        return false
+    }
+    let a = view f.addresses[int.widen(id)]
+    let d = view f.addresses[int.widen(args[0].id)]
+    if d.base_kind != 0 || !list.is_empty(d.steps) || !list.is_empty(a.steps) {
+        return false
+    }
+    a.base_kind == 0 && a.base_id == d.base_id
+        || a.base_kind == 1 && pointer != check.NONE && a.base_id == pointer
+}
+
+// The targets of `term` for tags 0 and 1 when it tests `test`, which is the tag itself, or with
+// `flipped` whether the tag is 0.
+fn typed_tag_branch(
+    term: source.closed_ops.Term,
+    test: u32,
+    tag: u32,
+    flipped: bool,
+) -> Option[(u32, u32, u32)] {
+    match term {
+        Branch(x, yes, no) if x == test && list.is_empty(yes.args) && list.is_empty(no.args) => {
+            if flipped {
+                Some((yes.target, no.target, tag))
+            } else {
+                Some((no.target, yes.target, tag))
+            }
+        },
+        Switch(
+            x,
+            arms,
+            other,
+        ) if x == test && test == tag && !flipped && list.is_empty(other.args) => {
+            let mut zero = other.target
+            let mut one_ = other.target
+            for arm in arms {
+                if arm.value > 1 || !list.is_empty(arm.edge.args) {
+                    return None
+                }
+                if arm.value == 0 {
+                    zero = arm.edge.target
+                } else {
+                    one_ = arm.edge.target
+                }
+            }
+            Some((zero, one_, tag))
         },
         source.closed_ops.Jump(..)
             | source.closed_ops.Branch(..)
@@ -3303,6 +3507,37 @@ fn project_typed(
                         let Some(checked) = c else {
                             return Error("missing native types")
                         }
+                        let mut fork: Option[(u32, u32, u32)] = None
+                        if let Call(DirectCall(row), _, _, _, _) = inst && !fragment {
+                            let mut naming: List[u64] = ir.empty_list()
+                            let target = native.functions[int.widen(row)]
+                            if returns_pair(header_count(mut l.program, int.widen(target))) {
+                                if let Some(
+                                    (zero, one_, which),
+                                ) = typed_tag_arms(f, k, j, mut naming) {
+                                    ir.push(mut pending, zero)
+                                    ir.push(mut pending, one_)
+                                    fork = Some((
+                                        blocks[int.widen(zero)],
+                                        blocks[int.widen(one_)],
+                                        which,
+                                    ))
+                                    for i in naming {
+                                        if let Address(dst, id) = b.insts[i] {
+                                            vs[
+                                                int.widen(dst)
+                                            ] = typed_pointer(mut l, places[int.widen(id)])
+                                            ir.map_insert(mut origins, dst, id)
+                                        } else if let Locate(id, _) = b.insts[i] {
+                                            let from = f.addresses[int.widen(id)].base_id
+                                            if let Some(named_by) = ir.map_get(origins, from) {
+                                                places[int.widen(id)] = places[int.widen(named_by)]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         typed_memory(
                             module,
                             checked,
@@ -3315,6 +3550,7 @@ fn project_typed(
                                 f.inst_sites[k][j]
                             },
                             snapshot,
+                            fork,
                             mut loaded,
                             mut vs,
                             slots,
