@@ -1891,6 +1891,48 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     return 0;
 }
 
+// Readers load a Shared node's payload while other cores count its shares, so no line that a
+// count is on may hold payload, of its own node or of a neighbour.
+static uint8_t counts_leave_payload_lines(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
+    (void)config, (void)out;
+    enum { LINE = 64, EACH = 9 };
+    static const uint64_t sizes[] = {8, 16, 24, 64, 72, 80, 88, 192, 200, 480, 488, 3000, 4096, 5000};
+    enum { KINDS = sizeof sizes / sizeof *sizes };
+    static unsigned char value[5000];
+    static uint64_t *nodes[KINDS][EACH];
+    for (size_t i = 0; i < sizeof value; ++i) value[i] = (unsigned char)(i * 7 + 1);
+    uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    uint64_t charged = 0;
+    for (int n = 0; n < EACH; ++n) {
+        for (size_t k = 0; k < KINDS; ++k) {
+            const uint64_t cross[5] = {sizes[k]};
+            nodes[k][n] = hirsel_core_shared_new(ctx, value, cross, sizes[k] + 40).node;
+            assert(nodes[k][n]);
+            charged += sizes[k] + 40;
+        }
+    }
+    assert(hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available == room - charged);
+    for (size_t k = 0; k < KINDS * EACH; ++k) {
+        uint64_t *node = nodes[k / EACH][k % EACH];
+        assert(*node == 1 && hirsel_core_shared_share(node) == node && *node == 2);
+        uintptr_t line = (uintptr_t)node / LINE;
+        for (size_t j = 0; j < KINDS * EACH; ++j) {
+            uintptr_t payload = (uintptr_t)(nodes[j / EACH][j % EACH] + 1);
+            assert(line < payload / LINE || line > (payload + sizes[j / EACH] - 1) / LINE);
+        }
+    }
+    for (size_t k = 0; k < KINDS * EACH; ++k) {
+        uint64_t *node = nodes[k / EACH][k % EACH];
+        assert(!memcmp(node + 1, value, sizes[k / EACH]));
+        hirsel_core_shared_release(ctx, node);
+        assert(*node == 1);
+        hirsel_core_shared_release(ctx, node);
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert(hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available == room);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -1918,6 +1960,7 @@ int main(int argc, char **argv) {
     HirselCoreOsConfig input = {.root_limit = 1UL << 20};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, blocks_in_a_run));
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, counts_leave_payload_lines));
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
     void *last = allocate(ctx);
