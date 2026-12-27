@@ -24,7 +24,11 @@ fn install_decision(h: Host, plan: operator.DeploymentPlan) -> Option[Bytes] {
     Some(operator.installation_decision(catalog, plan, h.toolchain, bounds.target))
 }
 
-fn install_settled(h: Host, revision: DeploymentRevision) -> Result[bool, DeploymentError] waits {
+fn install_members_installed(
+    h: Host,
+    revision: DeploymentRevision,
+    require_job_result: bool,
+) -> Result[bool, DeploymentError] waits {
     if let Some(state) = view revision.installation {
         if let Some(binding) = view state.plan.attachment {
             return attachment_done(h, state, binding)
@@ -33,10 +37,11 @@ fn install_settled(h: Host, revision: DeploymentRevision) -> Result[bool, Deploy
     for id in revision.requests {
         let member = deployment_member(h, id)?
         if member.job {
-            let Some(proof) = view member.job_result else {
-                return Ok(false)
-            }
-            if !proof.succeeded {
+            if let Some(proof) = view member.job_result {
+                if !proof.succeeded {
+                    return Ok(false)
+                }
+            } else if require_job_result {
                 return Ok(false)
             }
         } else {
@@ -62,6 +67,180 @@ fn install_settled(h: Host, revision: DeploymentRevision) -> Result[bool, Deploy
         }
     }
     Ok(true)
+}
+
+fn install_settled(h: Host, revision: DeploymentRevision) -> Result[bool, DeploymentError] waits {
+    Ok(install_members_installed(h, revision, true)? && list.is_empty(install_owed(h, revision)?))
+}
+
+/// Names stay reserved across failed and superseded updates, even after their groups are gone.
+fn install_owed(
+    h: Host,
+    revision: DeploymentRevision,
+) -> Result[List[String], DeploymentError] waits {
+    let mut owed: List[String] = []
+    let Some(state) = view revision.installation else {
+        return Ok(take owed)
+    }
+    if option.is_none(revision.previous) || option.is_some(state.plan.attachment) {
+        return Ok(take owed)
+    }
+    let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+    let snap = store.snapshot(h.db)
+    let prefix = "\(revision.name)-"
+    let mut rows = st(store.scan(rd, snap, h.t.install_members, Included(clone(prefix)), Unbounded))
+        ?=> |e| DeploymentStore(take e)
+    while let Some((name, owner)) = st(store.next(rd, mut rows)) ?=> |e| DeploymentStore(take e) {
+        if !string.starts_with(name, prefix) {
+            break
+        }
+        let member = string.slice(name, string.byte_len(prefix), string.byte_len(name))
+        if owner != state.plan.install_id || list.contains(state.plan.members, member) {
+            continue
+        }
+        if let Some(g) = st(store.get(rd, snap, h.t.groups, name)) ?=> |e| DeploymentStore(take e) {
+            if !group_is_place(g) && option.is_none(g.capture_gen) {
+                list.push(mut owed, clone(name))
+            }
+        }
+    }
+    Ok(take owed)
+}
+
+fn install_remove_member(
+    mut h: Host,
+    head: Bytes,
+    app: String,
+    name: String,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    if option.is_some(held_elsewhere(h, name)) || map.contains(h.captures, name) {
+        return Ok(())
+    }
+    let Some(g) = deployment_get(h, h.t.groups, name)? else {
+        return Ok(())
+    }
+    if option.is_some(g.retiring) {
+        return Ok(())
+    }
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), store.copy_env(app), store.copy_env(head), store.copy_env(name)),
+        fn(mut tx, e) -> Result[(GroupRow, bool), Refused] {
+            if st(store.fetch(tx, e.0.deployment_heads, e.1))? != Some(clone(e.2)) {
+                return Error(Denied("the desired deployment revision changed"))
+            }
+            retire_rows(mut tx, e.0, e.3, Keep)
+        },
+    )
+    let (row, gone) = decided(mut h, take made) ?=> |e| DeploymentStore(take e)
+    for take action in removed_requests(mut h, name, row, gone) {
+        list.push(mut out, take action)
+    }
+    sync_edge_routes(mut h, false, mut out)
+    Ok(())
+}
+
+fn install_finish(
+    mut h: Host,
+    head: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let finished = install_retire_omissions(mut h, head, mut out)
+    if let Error(DeploymentStore(why)) = view finished {
+        if retryable_store_error(why) {
+            if !list.contains(h.store_retries.installations, head) {
+                list.push(mut h.store_retries.installations, clone(head))
+            }
+            arm_store_retries(mut h)
+            return Ok(())
+        }
+    }
+    take finished
+}
+
+fn install_retire_omissions(
+    mut h: Host,
+    head: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let (revision, current) = deployment_open(h, head)?
+    if !current {
+        return Ok(())
+    }
+    let owed = install_owed(h, revision)?
+    if list.is_empty(owed)
+        || !install_members_installed(h, revision, false)?
+        || !install_children_done(h, head, true)?
+        || option.is_some(install_failure(h, revision)?) {
+        return Ok(())
+    }
+    for id in revision.requests {
+        let member = deployment_member(h, id)?
+        if member.job {
+            continue
+        }
+        let Some(selected) = deployment_selected(h, member.name)? else {
+            return Ok(())
+        }
+        if let Some(app) = held_elsewhere(h, member.name) {
+            if app.activation != selected.activation
+                || (app.health != ServingHealth && app.health != ColdHealth) {
+                return Ok(())
+            }
+        } else if option.is_some(selected.generation) {
+            let MemberReady = deployment_live(h, member.name, selected, false) else {
+                return Ok(())
+            }
+        }
+    }
+    for name in owed {
+        install_remove_member(mut h, head, revision.name, name, mut out)?
+    }
+    Ok(())
+}
+
+fn install_opened(
+    mut h: Host,
+    name: String,
+    group: GroupRow,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let root = match group_config(group) {
+        Some(id) => clone(id.root),
+        None => clone(name),
+    }
+    let Some(owner) = deployment_get(h, h.t.install_members, root)? else {
+        return Ok(())
+    }
+    let head = deployment_get(h, h.t.deployment_heads, "app-\(owner:x)")? ?=> |_| DeploymentUnknown
+    install_finish(mut h, head, mut out)
+}
+
+fn install_resume(
+    mut h: Host,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let mut heads: List[Bytes] = []
+    {
+        let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+        let mut rows = st(store.scan(
+            rd,
+            store.snapshot(h.db),
+            h.t.installations,
+            Unbounded,
+            Unbounded,
+        ))
+            ?=> |e| DeploymentStore(take e)
+        while let Some((_, head)) = st(store.next(rd, mut rows)) ?=> |e| DeploymentStore(take e) {
+            list.push(mut heads, clone(head))
+        }
+    }
+    for head in heads {
+        install_finish(mut h, head, mut out)?
+    }
+    Ok(())
 }
 
 /// The first member of this revision that is down after a failure, with the reason.
@@ -418,11 +597,115 @@ fn install_guard(
     Ok(Some(take state))
 }
 
+fn same_listener(listen: String, other: String) -> bool {
+    let Ok(a) = std.net.parse_addr(listen) else {
+        return false
+    }
+    let Ok(b) = std.net.parse_addr(other) else {
+        return false
+    }
+    listeners_overlap(a, b)
+}
+
+fn install_early(
+    h: Host,
+    revision: DeploymentRevision,
+    roots: List[DeploymentMemberRow],
+) -> Result[List[String], DeploymentError] waits {
+    let mut early: List[String] = []
+    let owed = install_owed(h, revision)?
+    if list.is_empty(owed) {
+        return Ok(take early)
+    }
+    let Some(state) = view revision.installation else {
+        return Error(DeploymentUnknown)
+    }
+    let tenant = view state.plan.tenant
+    let mut added = 0u64
+    let mut growth = 0u64
+    let mut sites: List[GroupSites] = []
+    for i in 0 .. list.len(roots) {
+        if roots[i].already_at {
+            continue
+        }
+        let (_, subject, spec, create) = deployment_intent(state.roots[i])?
+        list.push(mut sites, group_sites(spec))
+        if create && option.is_none(deployment_get(h, h.t.groups, subject.name)?) {
+            added += 1
+        }
+        if h.policy.capacity_bytes != 0 {
+            let asked = option.unwrap_or(spec.memory, 0u64)
+            let held = match vol_read(h, subject.name).run {
+                Some(run) => run.planned_bytes,
+                None => 0u64,
+            }
+            growth = int.saturating_add(growth, int.saturating_sub(asked, held))
+        }
+    }
+    let mut slots = 0u64
+    if added != 0 {
+        if let Some(q) = deployment_get(h, h.t.quotas, tenant)? {
+            let usage = usage_or_zero(deployment_get(h, h.t.usage, tenant)?)
+            slots = int.saturating_sub(usage.groups + added, q.groups)
+        }
+    }
+    let mut needed_bytes = 0u64
+    if growth != 0 {
+        let (_, wanted) = node_planned_bytes(h)
+        needed_bytes = int.saturating_sub(
+            int.saturating_add(wanted, growth),
+            h.policy.capacity_bytes,
+        )
+    }
+    let mut candidates: List[(String, u64)] = []
+    for name in owed {
+        let group = deployment_get(h, h.t.groups, name)? ?=> |_| DeploymentUnknown
+        if option.is_some(group.retiring) {
+            continue
+        }
+        let mut clash = option.is_some(held_elsewhere(h, name))
+        let installed = GroupSites(
+            group: clone(name),
+            listen: clone(group.listen),
+            stream_listen: clone(group.stream_listen),
+            fronts: clone(group.fronts),
+        )
+        for next in sites {
+            if same_listener(group.listen, next.listen)
+                || same_listener(group.listen, next.stream_listen)
+                || same_listener(group.stream_listen, next.listen)
+                || same_listener(group.stream_listen, next.stream_listen)
+                || option.is_some(
+                    site_clash(site_rows(installed, 0), site_rows(next, 0))
+                        ?=> |e| DeploymentStore(take e),
+                ) {
+                clash = true
+                break
+            }
+        }
+        let size = place_planned_bytes(group)
+        if clash {
+            list.push(mut early, clone(name))
+            needed_bytes = int.saturating_sub(needed_bytes, size)
+        } else {
+            list.push(mut candidates, (clone(name), size))
+        }
+    }
+    for (name, size) in candidates {
+        if list.len(early) < slots || (needed_bytes != 0 && size != 0) {
+            list.push(mut early, clone(name))
+            needed_bytes = int.saturating_sub(needed_bytes, size)
+        }
+    }
+    Ok(take early)
+}
+
 fn install_record(
     mut tx: store.Tx,
     t: Tables,
     revision: DeploymentRevision,
     digest: Bytes,
+    early: List[String],
 ) -> Result[List[(String, GroupRow, bool)], Refused] {
     let mut removed: List[(String, GroupRow, bool)] = []
     if let Some(saved) = view revision.installation {
@@ -433,24 +716,9 @@ fn install_record(
             || option.is_some(st(store.fetch(tx, t.install_operations, plan.operation))?) {
             return Error(Denied("installation guard changed"))
         }
-        if let Some(base) = view revision.previous {
-            let prior = st(store.fetch(tx, t.deployment_revisions, base))?
-                ?=> |_| Missing("installation predecessor")
-            let Some(old) = view prior.installation else {
-                return Error(Missing("installation"))
-            }
-            for member in old.plan.members {
-                if !list.contains(plan.members, member) {
-                    let name = "\(revision.name)-\(member)"
-                    if let Some(group) = st(store.fetch(tx, t.groups, name))? {
-                        if option.is_some(group.capture_gen) || group_is_place(group) {
-                            return Error(Busy(0u64))
-                        }
-                        let (row, gone) = retire_rows(mut tx, t, name, Keep)?
-                        list.push(mut removed, (take name, take row, gone))
-                    }
-                }
-            }
+        for name in early {
+            let (row, gone) = retire_rows(mut tx, t, name, Keep)?
+            list.push(mut removed, (clone(name), take row, gone))
         }
         if let Some(binding) = view plan.attachment {
             record_attachment(mut tx, t, saved, binding, revision.previous, digest)?
@@ -799,7 +1067,7 @@ fn refuse_repeat(
     }
     // A signed release can be planned again until every member serves. A pin has no release
     // number to order two plans by, so its first plan stands until it fails.
-    if option.is_some(install.release) && !install_settled(h, prior)? {
+    if option.is_some(install.release) && !install_members_installed(h, prior, true)? {
         return Ok(())
     }
     Error(DeploymentConflict(

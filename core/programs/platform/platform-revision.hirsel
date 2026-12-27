@@ -511,6 +511,18 @@ type DeploymentListeners {
     bound: List[(String, Addr)]
 }
 
+fn listeners_overlap(prior_addr: Addr, addr: Addr) -> bool {
+    addr.port != 0u16
+        && prior_addr.port == addr.port
+        && (
+            prior_addr.ip == addr.ip
+                || prior_addr.ip == std.net.UNSPECIFIED_V6
+                || addr.ip == std.net.UNSPECIFIED_V6
+                || prior_addr.ip == V4(0u8, 0u8, 0u8, 0u8)
+                || addr.ip == V4(0u8, 0u8, 0u8, 0u8)
+        )
+}
+
 fn deployment_listener(
     mut listeners: DeploymentListeners,
     name: String,
@@ -521,14 +533,7 @@ fn deployment_listener(
     }
     if addr.port != 0u16 {
         for (other, prior_addr) in listeners.bound {
-            if prior_addr.port == addr.port
-                && (
-                    prior_addr.ip == addr.ip
-                        || prior_addr.ip == std.net.UNSPECIFIED_V6
-                        || addr.ip == std.net.UNSPECIFIED_V6
-                        || prior_addr.ip == V4(0u8, 0u8, 0u8, 0u8)
-                        || addr.ip == V4(0u8, 0u8, 0u8, 0u8)
-                ) {
+            if listeners_overlap(prior_addr, addr) {
                 return Error(DeploymentConflict("listener \(listen) for \(name) overlaps \(other)"))
             }
         }
@@ -556,6 +561,7 @@ fn deployment_listeners(
 fn deployment_validate_new(
     h: Host,
     roots: List[operator.DeploymentMember],
+    early: List[String],
 ) -> Result[(), DeploymentError] waits {
     let mut listeners = DeploymentListeners(bound: list.new())
     let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
@@ -563,7 +569,7 @@ fn deployment_validate_new(
     let mut cursor = st(store.scan(rd, snap, h.t.groups, Unbounded, Unbounded))
         ?=> |e| DeploymentStore(take e)
     while let Some((name, g)) = st(store.next(rd, mut cursor)) ?=> |e| DeploymentStore(take e) {
-        if !group_is_place(g) {
+        if !group_is_place(g) && !list.contains(early, name) {
             check_front_listeners(g.listen, g.stream_listen, g.fronts)
                 ?=> |e| DeploymentStore(FrontConfig(take e))
             deployment_listeners(mut listeners, name, g.listen, g.stream_listen)?
@@ -593,7 +599,7 @@ fn deployment_validate_new(
                 Some(u) => u.groups,
                 None => 0u64,
             }
-            if added > int.saturating_sub(q.groups, used) {
+            if added > int.saturating_sub(q.groups, int.saturating_sub(used, list.len(early))) {
                 return Error(DeploymentStore(Full(Groups(string.from(spec.tenant), q.groups))))
             }
         }
@@ -972,6 +978,22 @@ fn deployment_save(
     attached: bool,
     mut out: List[launcher.Request],
 ) -> Result[operator.Answer, DeploymentError] waits {
+    let answer = deployment_record(mut h, principal, plan, attached, mut out)?
+    if option.is_some(plan.installation) && !attached {
+        if let DeploymentSavedAnswer(head) = view answer {
+            install_finish(mut h, head, mut out)?
+        }
+    }
+    Ok(take answer)
+}
+
+fn deployment_record(
+    mut h: Host,
+    principal: OperatorIdentity,
+    plan: operator.DeploymentPlan,
+    attached: bool,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, DeploymentError] waits {
     let count = list.len(plan.roots)
     let attachment = match view plan.installation {
         Some(install) => option.is_some(install.attachment),
@@ -1142,7 +1164,6 @@ fn deployment_save(
         }
     }
     deployment_validate_graph(roots)?
-    deployment_validate_new(h, plan.roots)?
     let revision = DeploymentRevision(
         park: None,
         author: clone(principal),
@@ -1153,6 +1174,8 @@ fn deployment_save(
         origins: deployment_origins(plan),
         installation: take installation,
     )
+    let early = install_early(h, revision, roots)?
+    deployment_validate_new(h, plan.roots, early)?
     let made = {
         let t = view h.t
         store.run(
@@ -1165,6 +1188,7 @@ fn deployment_save(
                 store.copy_env(roots),
                 store.copy_env(sites),
                 store.copy_env(replaced_requests),
+                store.copy_env(early),
             ),
             fn(
                 mut tx,
@@ -1179,8 +1203,8 @@ fn deployment_save(
                         list.push(mut closed, take grp)
                     }
                 }
+                let removed = install_record(mut tx, e.0, e.2, e.1, e.6)?
                 check_group_sites(tx, e.0, e.4)?
-                let removed = install_record(mut tx, e.0, e.2, e.1)?
                 for i in 0 .. list.len(e.3) {
                     st(store.put(mut tx, e.0.deployment_members, e.2.requests[i], clone(e.3[i])))?
                     st(store.put(mut tx, e.0.deployment_groups, e.3[i].name, clone(e.2.name)))?

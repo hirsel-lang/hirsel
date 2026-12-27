@@ -436,7 +436,15 @@ This is an update like any other: it has its own revision, its own approval and 
 
 The same release with the same settings is refused as already installed. After a failed update it is a new attempt. Settings are kept in the plan and shown in it, so do not put a secret in one.
 
-Removing a member retires its group and keeps its Store. Its name stays with the installation. An update can add, remove and change the sites of an installed member. The old sites serve until the member's new release is installed. A failed update keeps them, and a rollback restores those of its release. A name that another App uses refuses the whole update before anything changes. To move a site between two members, remove it in one update and add it in a later one. Rollback uses an earlier installed revision in the host's retention window. It restores the release and its reviewed offers, keeps completed job results and never rewinds Store data. Store compatibility checks still apply. Neither an update nor a rollback restores session consent.
+When an update or rollback leaves out a member on this host, the host keeps it available for calls, waking it if it goes cold. Once every member of the new release is installed and running, the host retires the omitted member's group and keeps its Store. A release job counts for this step once its request is installed. A refusal or failure before this step leaves the member in place. If another plan replaces the update, only the newest plan decides which members go.
+
+There is one exception on this host. If a new or changed member needs a web name, listener, tenant group slot or space under the host's configured memory limit that a departing member holds, the host starts retiring that member when it saves the plan. A later refusal or failure does not undo that retirement.
+
+`hirsel deploy` can return while a member is still draining. The host finishes removals on its own, including after a restart. The installation reports `settled: false` until the groups are gone. Their names stay with the installation.
+
+An update can add, remove and change the sites of an installed member. The old sites serve until the member's new release is installed. A failed update keeps them, and a rollback restores those of its release. A name that another App uses refuses the whole update before anything changes. To move a site between two members that both stay in the App, remove it in one update and add it in a later one.
+
+Rollback uses an earlier installed revision in the host's retention window. It restores the release and its reviewed offers, keeps completed job results and never rewinds Store data. Store compatibility checks still apply. Neither an update nor a rollback restores session consent.
 
 `hirsel op decide @FILE` first refuses a file in which [any part was changed](cli.md#a-saved-plan-is-used-as-written), including a permission offer or its review text. Grants are changed in the App, not in the plan file. It then checks the archive again, or asks the host for the retained revision. It submits exactly the planned revision against `previous`. It refuses another host or changed archive. If the host has moved on, the command exits 75 without submitting. `--approve` takes the planned revision. To change a limit, make a new plan.
 

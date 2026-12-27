@@ -45,6 +45,24 @@ fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer]
             return Ok(member_offers(state.plan, member))
         }
     }
+    let leaving = leaving_member(h, deployment, name)
+        ?=> |e| match take e {
+            DeploymentStore(take why) => take why,
+            DeploymentUnknown
+                | DeploymentInvalid(_)
+                | DeploymentConflict(_)
+                | DeploymentWait(_)
+                | DeploymentRegistration(..) => Missing("installed member"),
+        }
+    if let Some(serving) = leaving {
+        let old = st(store.get(rd, snap, h.t.deployment_revisions, serving.revision))?
+            ?=> |_| Missing("installation revision")
+        let Some(approval) = view old.installation else {
+            return Error(Missing("installation"))
+        }
+        let key = string.slice(name, string.byte_len(deployment.name) + 1, string.byte_len(name))
+        return Ok(member_offers(approval.plan, key))
+    }
     Error(Denied("member missing from installation"))
 }
 
@@ -185,6 +203,45 @@ fn revision_member(
     Ok(None)
 }
 
+fn leaving_group(
+    h: Host,
+    state: InstallState,
+    name: String,
+) -> Result[bool, DeploymentError] waits {
+    if deployment_get(h, h.t.install_members, name)? != Some(clone(state.plan.install_id)) {
+        return Ok(false)
+    }
+    let Some(g) = deployment_get(h, h.t.groups, name)? else {
+        return Ok(false)
+    }
+    Ok(option.is_none(g.retiring) && !group_is_place(g))
+}
+
+fn leaving_member(
+    h: Host,
+    revision: DeploymentRevision,
+    name: String,
+) -> Result[Option[ServingMember], DeploymentError] waits {
+    let Some(state) = view revision.installation else {
+        return Ok(None)
+    }
+    if !leaving_group(h, state, name)? {
+        return Ok(None)
+    }
+    let mut previous = clone(revision.previous)
+    while let Some(head) = replace(mut previous, None) {
+        let old = deployment_get(h, h.t.deployment_revisions, head)? ?=> |_| DeploymentUnknown
+        if let Some((id, row)) = revision_member(h, old, name)? {
+            let serving = serving_member(h, head, id, row)?
+            if !serving.row.job && deployment_member_serves(h, serving.request, serving.row)? {
+                return Ok(Some(take serving))
+            }
+        }
+        previous = clone(old.previous)
+    }
+    Ok(None)
+}
+
 /// The members that must serve before `root` can, with `root` last. `None` when the
 /// installation does not hold all of them.
 fn needed_members(
@@ -198,12 +255,17 @@ fn needed_members(
         let row = deployment_member(h, id)?
         map.insert(mut current, clone(row.name), (clone(id), take row))
     }
-    let Some((id, row)) = map.get(current, root) else {
-        return Ok(None)
+    let serving = if let Some((id, row)) = map.get(current, root) {
+        serving_member(h, head, id, row)?
+    } else {
+        let Some(found) = leaving_member(h, revision, root)? else {
+            return Ok(None)
+        }
+        take found
     }
     let mut seen: Map[String, ()] = map.new()
     map.insert(mut seen, clone(root), ())
-    let mut found: List[ServingMember] = [serving_member(h, head, id, row)?]
+    let mut found: List[ServingMember] = [take serving]
     let mut next = 0u64
     while next < list.len(found) {
         let by = clone(found[next].revision)
@@ -451,7 +513,8 @@ fn app_member(
     let Some(saved) = view revision.installation else {
         return Error(DeploymentStore(Missing("installation")))
     }
-    let named = list.contains(saved.plan.members, wait.member)
+    let own = "\(revision.name)-\(wait.member)"
+    let named = list.contains(saved.plan.members, wait.member) || leaving_group(h, saved, own)?
     let mut child: Option[operator.DeploymentChild] = None
     if !named {
         child = published_member(h, head, wait.member)?
@@ -463,7 +526,6 @@ fn app_member(
             return Ok(AppUnknownMember(take known))
         }
     }
-    let own = "\(revision.name)-\(wait.member)"
     let mut cold: List[String] = list.new()
     let mut moving = false
     let mut root: Option[String] = Some(clone(own))
@@ -658,7 +720,7 @@ fn app_target(
     let mut name = "\(revision.name)-\(member)"
     let mut approved = clone(plan)
     let mut published: Option[(operator.DeploymentSelection, Bytes)] = None
-    if list.contains(plan.members, member) {
+    if list.contains(plan.members, member) || leaving_group(h, saved, name)? {
         let Some(needed) = needed_members(h, head, revision, name)? else {
             return Ok(None)
         }
