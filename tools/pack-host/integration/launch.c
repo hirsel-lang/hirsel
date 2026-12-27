@@ -67,14 +67,24 @@ int main(void) {
     int image = sealed_cat();
     assert(!member(image, -1, own, sizeof own));
     char *line = strstr(own, "0::/");
-    assert(line);
+    if (!line) {
+        fprintf(stderr, "retire requires a delegated cgroup v2\n");
+        return 2;
+    }
     line[strcspn(line, "\n")] = 0;
     snprintf(path, sizeof path, "/sys/fs/cgroup%s/pack-launch-%d", line + 3, getpid());
     snprintf(want, sizeof want, "%s%spack-launch-%d\n", line, line[4] ? "/" : "", getpid());
     for (int filtered = 0; filtered < 2; filtered++) {
         if (filtered) refuse_clone3(ENOSYS);
         assert(!member(image, -1, shown, sizeof shown) && strstr(shown, line));
-        assert(!mkdir(path, 0700));
+        if (mkdir(path, 0700) != 0) {
+            if (!filtered && (errno == EACCES || errno == EPERM || errno == EROFS)) {
+                fprintf(stderr, "retire requires a delegated cgroup v2: cannot create %s (%s)\n",
+                        path, strerror(errno));
+                return 2;
+            }
+            assert(!"mkdir failed");
+        }
         int group = open(path, O_RDONLY|O_DIRECTORY|O_CLOEXEC);
         assert(group >= 0 && !member(image, group, shown, sizeof shown) && strstr(shown, want));
         assert(!rmdir(path));

@@ -43,10 +43,15 @@ git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hdata' \
 "${pack[@]}" kernel
 "${pack[@]}" loaded
 "${pack[@]}" live
-"${pack[@]}" retire
+systemd-run --user --wait --pipe --quiet --collect -p Delegate=yes \
+  --working-directory="$PWD" \
+  bash -euc 'd="/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"; mkdir -p "$d/run"; while read -r p; do echo "$p" > "$d/run/cgroup.procs"; done < "$d/cgroup.procs"; exec "$@"' \
+  -- "${pack[@]}" retire
 "${pack[@]}" serving
 "${pack[@]}" places
 ```
+
+`retire` creates a child cgroup under the process's own cgroup v2 directory, so it requires a delegated cgroup and refuses with a clear error when run in a read-only session scope. The `systemd-run --user` command above starts a delegated scope and moves every PID in `cgroup.procs` into a `run/` child before invoking `retire`.
 
 [The ABI test](native/driver/checks.hirsel), [loader test](native/driver/checks.hirsel), laws and linked fixtures all use the objects staged in `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
 
