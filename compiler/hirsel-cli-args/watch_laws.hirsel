@@ -551,13 +551,28 @@ fn run_probe(p: Probe, argv: List[String], command: HostCommand, cold: bool) -> 
     Reply(pid: take pid, status, out: take out, err: take notes, image: take image)
 }
 
+// `notes` without what a process says of its own saves: each publication has its own number, and
+// a resident keeps the checks after its first in memory.
+fn replies(notes: String) -> String {
+    let note = "hirsel: not saved for the next build: "
+    let mut out = ""
+    let mut rest = clone(notes)
+    while let Some((before, tail)) = string.split_once(rest, note) {
+        let (_, after) = option.unwrap(string.split_once(tail, "\n"))
+        string.push(mut out, before)
+        rest = clone(after)
+    }
+    string.push(mut out, rest)
+    take out
+}
+
 fn paired(p: Probe, argv: List[String], reset_lock: bool) -> Reply waits {
     let hot = invoke(p, argv, false)
     if reset_lock {
         result.unwrap(std.file.remove(p.root, "hirsel.lock"))
     }
     let cold = invoke(p, argv, true)
-    if hot.status != cold.status || hot.out != cold.out || hot.err != cold.err {
+    if hot.status != cold.status || hot.out != cold.out || replies(hot.err) != replies(cold.err) {
         fail(
             "\(argv[0]) resident (\(hot.status)): \(hot.out)\(hot.err)\ncold (\(cold.status)): \(cold.out)\(cold.err)",
         )
@@ -614,7 +629,6 @@ fn daemon_lifecycle(p: Probe, out: Stdout) waits {
         assert(edited.pid == pid && edited.image != first.image)
         let check = paired(p, ["check"], false)
         assert(check.pid == pid && string.contains(check.err, "warning:"))
-        assert(string.contains(check.err, "not saved"))
     }
     capacity(p, 33554432)
     let mut held = 0u64
@@ -665,6 +679,13 @@ fn report_field(reply: Reply, path: String) -> String {
             fail("no text at \(path)")
         }
         return string.from(text)
+    }
+}
+
+fn report_count(reply: Reply, path: String) -> u64 {
+    region r {
+        let doc = result.unwrap(std.json.parse(r, reply.out))
+        return option.unwrap(std.json.as_u64(option.unwrap(std.json.pointer(doc, path))))
     }
 }
 
@@ -722,6 +743,10 @@ fn reported_pair(p: Probe, argv: List[String]) -> Reply waits {
 }
 
 fn discovery_count(reply: Reply) -> u64 {
+    stage_count(reply, "source_scan_hash")
+}
+
+fn stage_count(reply: Reply, wanted: String) -> u64 {
     region r {
         let doc = result.unwrap(std.json.parse(r, reply.out))
         let stages = option.unwrap(std.json.pointer(doc, "/result/stages"))
@@ -730,13 +755,53 @@ fn discovery_count(reply: Reply) -> u64 {
             let row = option.unwrap(std.json.array_get(stages, i))
             let name = option
                 .unwrap(std.json.as_text(option.unwrap(std.json.pointer(row, "/name"))))
-            if name == "source_scan_hash" {
+            if name == wanted {
                 scanned += option
                     .unwrap(std.json.as_u64(option.unwrap(std.json.pointer(row, "/count"))))
             }
         }
         return scanned
     }
+}
+
+fn saves_nothing(reply: Reply) {
+    for stage in [
+        "borrow_save",
+        "body_page_save",
+        "history_encode",
+        "history_lock",
+        "history_write",
+        "object_write",
+    ] {
+        if string.contains(reply.out, "\"name\":\"\(stage)\"") {
+            fail("a build without cache writes ran \(stage): \(reply.out)")
+        }
+    }
+}
+
+fn stored(p: Probe, argv: List[String], cold: bool, store: String) -> HostCommand {
+    let mut command = launch(p, argv, cold)
+    for i in 0u64 .. list.len(command.set) {
+        if command.set[i].0 == "HIRSEL_CACHE_DIR" {
+            command.set[i].1 = string.into_bytes("\(p.base)/\(p.home)/.\(store)")
+        }
+    }
+    take command
+}
+
+// A command of its own process, whose cache holds no build.
+fn bare(p: Probe, argv: List[String]) -> HostCommand {
+    stored(p, argv, true, "bare")
+}
+
+fn online(p: Probe, argv: List[String]) -> HostCommand {
+    let mut command = launch(p, argv, false)
+    for i in 0u64 .. list.len(command.set) {
+        if command.set[i].0 == "HIRSEL_OFFLINE" {
+            command.set[i].1 = b"0"
+        }
+    }
+    take command
 }
 
 fn replay_edits(p: Probe) waits {
@@ -757,12 +822,7 @@ fn replay_edits(p: Probe) waits {
         if string.is_empty(pid) {
             assert(invoke(p, ["lock", "."], true).status == 0)
         }
-        let mut command = launch(p, build, false)
-        for i in 0u64 .. list.len(command.set) {
-            if command.set[i].0 == "HIRSEL_OFFLINE" {
-                command.set[i].1 = b"0"
-            }
-        }
+        let command = online(p, build)
         let edited = run_probe(p, build, command, false)
         assert(edited.status == 0 && !string.is_empty(edited.pid))
         assert(string.contains(edited.out, "\"artifact_hit\":false"))
@@ -786,16 +846,99 @@ fn replay_edits(p: Probe) waits {
     let mut images: Map[String, Bytes] = map.new()
     for value in ["482", "483", "484", "483", "482"] {
         source(p, value)
-        let result = invoke(p, read, false)
-        assert(result.status == 0 && !string.is_empty(result.pid))
-        assert(!string.contains(result.out, "\"name\":\"history_write\""))
+        let result = run_probe(p, read, online(p, read), false)
+        assert(result.status == 0 && result.pid == pid)
+        // The process goes on from the build it holds, though none of them is saved.
+        for stage in ["code_read", "checkpoint_read", "history_write", "object_write"] {
+            assert(!string.contains(result.out, "\"name\":\"\(stage)\""))
+        }
         let cold = invoke(p, read, true)
         assert(cold.status == 0 && cold.image == result.image)
+        saves_nothing(cold)
         if let Some(old) = map.get(images, value) {
             assert(old == result.image)
         } else {
             map.insert(mut images, clone(value), clone(result.image))
         }
+    }
+    let format: List[String] = ["cache", "gc", "--capacity", "21474836480"]
+    assert(run_probe(p, ["cache"], bare(p, format), true).status == 0)
+    let first = run_probe(p, read, bare(p, read), true)
+    let Some(held) = map.get(images, "482") else {
+        fail("no build of 482")
+    }
+    assert(first.status == 0 && held == first.image)
+    assert(stage_count(first, "keys_hashes") == 0 && stage_count(first, "proof_capture") == 0)
+    saves_nothing(first)
+    source(p, "99117")
+    let saved = invoke(p, read, true)
+    assert(saved.status == 0 && string.contains(saved.out, "\"artifact_hit\":true"))
+}
+
+// Both profiles share what was checked and neither answers for the other's code.
+fn switched_profiles(p: Probe) waits {
+    let mut pid = ""
+    for (
+        value,
+        release,
+        settled,
+    ) in [
+        ("612", false, false),
+        ("612", true, false),
+        ("612", false, true),
+        ("613", true, false),
+        ("613", false, false),
+        ("613", true, true),
+    ] {
+        source(p, value)
+        let mut build: List[String] = ["build", "--json", "--report-phases", "-o", "app"]
+        if release {
+            list.push(mut build, "--release")
+        }
+        let mut clean = clone(build)
+        list.push(mut clean, "--no-cache-write")
+        let reference = run_probe(p, clean, bare(p, clean), true)
+        let warm = invoke(p, build, false)
+        assert(warm.status == 0 && reference.status == 0 && warm.image == reference.image)
+        if !string.contains(warm.out, "\"artifact_hit\":\(settled)") {
+            fail("warm \(value), release \(release), not \(settled): \(warm.err)\(warm.out)")
+        }
+        if string.is_empty(pid) {
+            pid = clone(warm.pid)
+        } else {
+            assert(warm.pid == pid)
+            if value == "612" || !release {
+                assert(string.contains(warm.out, "\"rechecked\":0"))
+            }
+        }
+        let restarted = invoke(p, build, true)
+        assert(restarted.status == 0 && restarted.image == reference.image)
+        if !string.contains(restarted.out, "\"artifact_hit\":\(settled)") {
+            fail(
+                "restarted \(value), release \(release), not \(settled): \(restarted.err)\(restarted.out)",
+            )
+        }
+    }
+}
+
+// The process that takes over goes on from what a resident only held in memory.
+fn resident_exits(p: Probe) waits {
+    let build: List[String] = ["build", "--release", "--json", "--report-phases", "-o", "app"]
+    let mut read = clone(build)
+    list.push(mut read, "--no-cache-write")
+    for (value, next) in [("731", "732"), ("733", "734")] {
+        source(p, value)
+        let held = run_probe(p, build, stored(p, build, false, "exits"), false)
+        assert(held.status == 0 && !string.is_empty(held.pid))
+        host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 1800))
+        assert(result.is_err(host.stat(p.proc, held.pid)))
+        source(p, next)
+        let edited = run_probe(p, read, stored(p, read, true, "exits"), true)
+        let clean = run_probe(p, read, bare(p, read), true)
+        assert(edited.status == 0 && edited.image == clean.image)
+        assert(report_count(edited, "/result/rechecked") == 1)
+        let compiled = report_count(edited, "/result/native/compiled")
+        assert(compiled < report_count(clean, "/result/native/compiled"))
     }
 }
 
@@ -1011,6 +1154,8 @@ pub fn main(
     watch_descriptors(p, out)
     flagged_edits(p, out)
     replay_edits(p)
+    switched_profiles(p)
+    resident_exits(p)
     result.unwrap(std.dir.remove_all(d, home))
     Ok(())
 }

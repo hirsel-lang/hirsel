@@ -136,17 +136,17 @@ fn read_target(
     input: check.MemberInput,
     shell: Bytes,
 ) -> Result[source.syntax.Module, PrepareError] waits {
-    let store = result.unwrap_or(default_discovery_store(launcher, false), None)
+    let store = opened(user_store(launcher, ReadSaved))
     let mut untimed = compile_stats.sections(false)
     let mut next = saved_reads(store, mut untimed)
     read_target_into(launcher, input, shell, mut next)
 }
 
 fn saved_reads(
-    store: Option[(self_host.BuildCache, bool)],
+    store: Option[self_host.BuildCache],
     mut timed: compile_stats.Sections,
 ) -> check.SourceReads waits {
-    let Some((cache, _)) = view store else {
+    let Some(cache) = view store else {
         return check.source_reads(false)
     }
     check.source_reads_cached(false, load_parse_cache(cache, writer_identity(), mut timed))
@@ -272,7 +272,7 @@ fn discovery_store(
     launcher: Launcher,
     path: String,
     write: bool,
-) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
+) -> Result[Option[self_host.BuildCache], String] waits {
     let mut base = launcher.workspace
     let mut rel = clone(path)
     let mut create = write
@@ -300,7 +300,22 @@ fn discovery_store(
     if !watch_cli.relative_path(rel) {
         return Error("invalid --store path \(path)")
     }
-    open_discovery_store(launcher, base, rel, create)
+    if !create {
+        match host.stat(base, clone(rel)) {
+            Error(NotFound) => return Ok(None),
+            Ok(Stat(kind: Directory, ..)) => (),
+            Ok(Stat(kind: File | Directory | Symlink | Other, size: _, modified_ns: _, inode: _))
+                | Error(
+                    NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
+                ) => return Error("cannot open --store \(rel)"),
+        }
+        if let Error(NotFound) = host.stat(base, "\(rel).key") {
+            return Ok(None)
+        }
+    }
+    let mut store = self_host.cache_open(base, launcher, rel, None, create)?
+    store.lent = !create
+    Ok(Some(take store))
 }
 
 // The user's package store, `packages` beneath the cache root: the store that
@@ -329,48 +344,75 @@ fn writable_root(user: Option[(Dir, (u64, u64))], dev: u64, ino: u64) -> Option[
     }
 }
 
-fn open_discovery_store(
-    launcher: Launcher,
-    base: Dir,
-    rel: String,
-    create: bool,
-) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
-    if !create {
-        match host.stat(base, clone(rel)) {
-            Error(NotFound) => return Ok(None),
-            Ok(Stat(kind: Directory, ..)) => (),
-            Ok(Stat(kind: File | Directory | Symlink | Other, size: _, modified_ns: _, inode: _))
-                | Error(
-                    NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
-                ) => return Error("cannot open --store \(rel)"),
-        }
-        if let Error(NotFound) = host.stat(base, "\(rel).key") {
-            return Ok(None)
-        }
+/// What a request wants of a store that it does not name.
+pub type StoreUse: plain + key = ReadSaved | SaveResults
+
+/// What opening a store that no request named came to. Such a store only saves work, so a request
+/// goes on without one that is `StoreUnavailable`. `StoreForeign` is a cache in a format of
+/// another Hirsel, which the user has to move out of the way before anything can be saved.
+pub type OptionalStore =
+    StoreOpened(self_host.BuildCache)
+    | StoreAbsent
+    | StoreUnavailable(String)
+    | StoreForeign(String)
+
+const USER_STORE: String = "native-build-cache"
+
+pub fn opened(take store: OptionalStore) -> Option[self_host.BuildCache] {
+    match take store {
+        StoreOpened(take cache) => Some(take cache),
+        StoreAbsent | StoreUnavailable(_) | StoreForeign(_) => None,
     }
-    let cache = self_host.cache_open(base, launcher, rel, None, create)?
-    Ok(Some((take cache, create)))
 }
 
-fn default_discovery_store(
-    launcher: Launcher,
-    write: bool,
-) -> Result[Option[(self_host.BuildCache, bool)], String] waits {
+/// The build cache every request of this user shares.
+pub fn user_store(launcher: Launcher, wanted: StoreUse) -> OptionalStore waits {
     let Ok(root) = caches(launcher) else {
-        return Ok(None)
+        return StoreUnavailable("cannot open the user cache root")
     }
-    match open_discovery_store(launcher, root, "native-build-cache", write) {
-        Ok(Some((take found, created))) => {
-            let mut store = take found
-            store.shared = true
-            Ok(Some((take store, created)))
+    let mut found = match wanted {
+        ReadSaved => read_store(root, USER_STORE),
+        SaveResults => match self_host.cache_open(root, launcher, USER_STORE, None, true) {
+            Ok(take cache) => StoreOpened(take cache),
+            Error(take why) => match self_host.foreign_format(root, USER_STORE) {
+                Some(take foreign) => StoreForeign(take foreign),
+                None => StoreUnavailable(take why),
+            },
         },
-        Ok(None) => Ok(None),
-        Error(why) => if string.contains(why, "(expected format ") {
-            Error(take why)
-        } else {
-            Ok(None)
+    }
+    if let StoreOpened(mut cache) = found {
+        cache.shared = true
+    }
+    take found
+}
+
+/// The store of a build that names none: the user's, or without it the workspace's own.
+pub fn build_store(d: Dir, launcher: Launcher, wanted: StoreUse) -> OptionalStore waits {
+    let user = user_store(launcher, wanted)
+    match view user {
+        StoreOpened(_) | StoreForeign(_) => return user,
+        StoreAbsent | StoreUnavailable(_) => {},
+    }
+    let own = match wanted {
+        ReadSaved => read_store(d, ".hirsel/store"),
+        SaveResults => match self_host.cache_open(d, launcher, ".hirsel/store", None, true) {
+            Ok(take cache) => StoreOpened(take cache),
+            Error(take why) => StoreUnavailable(take why),
         },
+    }
+    if let StoreOpened(_) = view own {
+        return own
+    }
+    user
+}
+
+fn read_store(d: Dir, rel: String) -> OptionalStore waits {
+    if let Some(take cache) = self_host.cache_lent(d, rel) {
+        return StoreOpened(take cache)
+    }
+    match self_host.foreign_format(d, rel) {
+        Some(take why) => StoreUnavailable(take why),
+        None => StoreAbsent,
     }
 }
 
@@ -557,7 +599,7 @@ pub fn remote_artifact(
     capture: Bytes,
     standard: Bytes,
 ) -> Result[(Option[RemoteArtifact], Option[(Bytes, String)]), String] waits {
-    let Ok(Some(take cache)) = request_store(launcher, None) else {
+    let StoreOpened(take cache) = user_store(launcher, SaveResults) else {
         return Ok((None, None))
     }
     let client = remote_pin(0) ?=> |_| "no trusted remote client installed"
@@ -699,37 +741,19 @@ pub fn test_ranges(
     loaded
 }
 
-pub fn read_build_store(launcher: Launcher) -> Option[self_host.BuildCache] waits {
-    let root = result.ok(caches(launcher))?
-    let mut store = self_host.cache_lent(root, "native-build-cache")?
-    store.shared = true
-    Some(take store)
-}
-
+/// The store a request names. The request has asked for what goes there, so one that cannot be
+/// written fails it.
 pub fn request_store(
     launcher: Launcher,
-    path: Option[String],
-) -> Result[Option[self_host.BuildCache], String] waits {
-    match path {
-        None => match default_discovery_store(launcher, true)? {
-            Some((take cache, _)) => Ok(Some(take cache)),
-            None => Ok(None),
-        },
-        Some(given) => explicit_request_store(launcher, given),
-    }
-}
-
-fn explicit_request_store(
-    launcher: Launcher,
     given: String,
-) -> Result[Option[self_host.BuildCache], String] waits {
-    let Some((take cache, writable)) = discovery_store(launcher, clone(given), true)? else {
+) -> Result[self_host.BuildCache, String] waits {
+    let Some(take cache) = discovery_store(launcher, clone(given), true)? else {
         return Error("cannot open --store \(given)")
     }
-    if !writable {
+    if cache.lent {
         return Error("--store must be inside the workspace or the user cache root")
     }
-    Ok(Some(take cache))
+    Ok(take cache)
 }
 
 /// The options that decide a member's plan. Planning reads no others, and all of them
@@ -791,12 +815,23 @@ pub fn discover_tests(
     mut observed: Observed,
 ) -> Result[(MemberPlan, Option[Parsed]), driver.TestFault] waits {
     let write = driver.writes_test_cache(opts.cache)
-    let opened = if let Some(path) = view opts.inputs.store {
-        discovery_store(launcher, path, write)
+    let named = option.is_some(view opts.inputs.store)
+    let store = if let Some(path) = view opts.inputs.store {
+        discovery_store(launcher, path, write) ?=> |why| driver.TestProblem(1u8, clone(why))
     } else {
-        default_discovery_store(launcher, write)
+        match user_store(
+            launcher,
+            if write {
+                SaveResults
+            } else {
+                ReadSaved
+            },
+        ) {
+            StoreOpened(take cache) => Some(take cache),
+            StoreAbsent | StoreUnavailable(_) => None,
+            StoreForeign(take why) => return Error(driver.TestProblem(1u8, take why)),
+        }
     }
-    let store = opened ?=> |why| driver.TestProblem(1u8, clone(why))
     let options = plan_options(opts)
     let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v8")
     let inputs: std.codec.Codec[
@@ -837,9 +872,15 @@ pub fn discover_tests(
         ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
     let key = standalone.sha256_bytes(identity)
     let codec: std.codec.Codec[MemberPlan] = std.codec.of()
-    if let Some((cache, _)) = view store {
-        let hit = self_host.cache_lookup(cache, scope, key)
-            ?=> |why| driver.TestProblem(1u8, clone(why))
+    if let Some(cache) = view store {
+        let hit = match self_host.cache_lookup(cache, scope, key) {
+            Ok(take hit) => take hit,
+            Error(take why) => if named {
+                return Error(driver.TestProblem(1u8, take why))
+            } else {
+                None
+            },
+        }
         if let Some((take body, _)) = take hit {
             let row = std.codec.decode(codec, body)
                 ?=> |_| driver.TestProblem(1u8, "invalid test discovery record")
@@ -850,12 +891,13 @@ pub fn discover_tests(
         take row,
         take parsed,
     ) = plan_member(launcher, capture, revision, member, fixtures, options, store, mut observed)?
-    if let Some((cache, true)) = view store {
+    if let Some(cache) = view store && !cache.lent {
         let mut data: Bytes = []
         std.codec.encode(codec, mut data, row)
             ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
-        let _ = self_host.cache_store(cache, scope, key, data)
-            ?=> |why| driver.TestProblem(1u8, clone(why))
+        if let Error(take why) = self_host.cache_store(cache, scope, key, data) && named {
+            return Error(driver.TestProblem(1u8, take why))
+        }
     }
     Ok((take row, Some(take parsed)))
 }
@@ -867,7 +909,7 @@ fn plan_member(
     member: String,
     fixtures: List[String],
     opts: PlanOptions,
-    store: Option[(self_host.BuildCache, bool)],
+    store: Option[self_host.BuildCache],
     mut observed: Observed,
 ) -> Result[(MemberPlan, Parsed), driver.TestFault] waits {
     let (
@@ -890,7 +932,7 @@ fn plan_member(
     let mut timed = compile_stats.sections(observing(observed))
     let mut next = saved_reads(store, mut timed)
     let parsed = read_target_into(launcher, input, shell, mut next)
-    if let Some((cache, true)) = view store {
+    if let Some(cache) = view store && !cache.lent {
         let (take parses, dirty) = check.take_parse_cache(mut next)
         if dirty {
             save_parse_cache(cache, writer_identity(), parses, mut timed)
