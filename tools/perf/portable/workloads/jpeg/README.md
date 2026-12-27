@@ -35,7 +35,7 @@ of the same source must reproduce the sequential pixels.
 ## Engines
 
 - `hirsel` builds the pure Hirsel `image_core.image.decode_jpeg` from
-  [codecs](https://github.com/hirsel-lang/codecs/tree/cd654581568ac33eaf9b9fd7ab5e91b69d15069b/image_core)
+  [codecs](https://github.com/hirsel-lang/codecs/tree/cc632ff12498c2cbac5aab2310b302eecbc854e9/image_core)
   in release mode. The driver binds its content root in `hirsel/hirsel.hdata`.
 - `turbo` and `turbo-nosimd` link the static libjpeg API from
   [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo/tree/a09e1684e478f24a7d37b2413e4e4367b0157541).
