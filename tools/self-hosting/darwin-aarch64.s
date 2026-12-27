@@ -1596,7 +1596,7 @@
     mov w19, w0
     mov x20, x2
     and x21, x0, #0x100000000
-    movz w22, #0x1100               // O_RESOLVE_BENEATH | O_NOFOLLOW
+    movz w22, #0x1000               // O_RESOLVE_BENEATH
     movk w22, #0x0100, lsl #16      // O_CLOEXEC
     mov x23, #0
     cbz x20, .Ldo_path
@@ -1635,6 +1635,7 @@
     movk w22, #0x0100, lsl #16      // O_CLOEXEC
     b .Ldo_path
 .Ldo_dir:
+    movz w22, #0x1100               // O_RESOLVE_BENEATH | O_NOFOLLOW
     movk w22, #0x4110, lsl #16      // O_SEARCH | O_CLOEXEC | O_DIRECTORY
     b .Ldo_path
 .Ldo_regular:
