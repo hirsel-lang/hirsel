@@ -89,6 +89,10 @@ const DECODE_MISSING: u64 = 17
 
 const WORDS: u64 = 18
 
+// First differing saved BodyKey input. Keep this order in every report and
+// worker payload so equal runs have byte-identical telemetry.
+const BODY_KEY_INPUTS: u64 = 8
+
 // What a check did with a body: replayed its proof, or checked it for the reason `why - CHECKED`.
 const REPLAYED: u8 = 1
 
@@ -172,6 +176,8 @@ pub type CheckStats: key {
     words: List[u64],
     // What the open check did with each body, or 0.
     why: Bytes,
+    // Counts by the first differing saved BodyKey input.
+    key_misses: List[u64],
     known: List[Known],
     checks: List[CheckRow],
     rounds: List[(u64, u64, u64)],
@@ -221,6 +227,7 @@ pub type PhaseWork: key {
 pub type Invalidation: key {
     total: CheckRow,
     reasons: List[(String, u64)],
+    body_key_misses: List[(String, u64)],
     paths: List[Path],
     checks: List[CheckRow],
     rounds: List[(u64, u64, u64)],
@@ -391,6 +398,7 @@ pub fn no_check_stats() -> CheckStats {
         counts: ir.empty_list(),
         words: ir.empty_list(),
         why: ir.empty_list(),
+        key_misses: ir.empty_list(),
         known: ir.empty_list(),
         checks: ir.empty_list(),
         rounds: ir.empty_list(),
@@ -414,6 +422,9 @@ pub fn check_stats(on: bool) -> CheckStats {
         }
         for _ in 0u64 .. WORDS {
             ir.push(mut s.words, 0u64)
+        }
+        for _ in 0u64 .. BODY_KEY_INPUTS {
+            ir.push(mut s.key_misses, 0u64)
         }
     }
     take s
@@ -525,6 +536,15 @@ pub fn invalidated(mut s: CheckStats, i: u64, reason: u64) {
     note(mut s, i, CHECKED + int.truncate(reason))
 }
 
+/// Records one miss against a saved BodyKey. The input code is already a
+/// closed, deterministic bucket from check_reuse_keys.
+pub fn body_key_miss(mut s: CheckStats, input: u64) {
+    if !s.enabled || input >= BODY_KEY_INPUTS || list.len(s.key_misses) != BODY_KEY_INPUTS {
+        return
+    }
+    s.key_misses[input] += 1
+}
+
 /// What the open check did with body `i`, or 0 when it never came to it.
 pub fn done_with(s: CheckStats, i: u64) -> u8 {
     if i < list.len(s.why) {
@@ -588,6 +608,10 @@ pub fn put_worker(mut buf: Bytes, s: CheckStats, ns: u64) {
     }
     list.put_word_le(mut buf, list.len(s.why))
     ir.extend(mut buf, s.why)
+    list.put_word_le(mut buf, list.len(s.key_misses))
+    for count in s.key_misses {
+        list.put_word_le(mut buf, count)
+    }
     list.put_word_le(mut buf, list.len(s.paths))
     for p in s.paths {
         list.put_word_le(mut buf, p.body)
@@ -612,6 +636,13 @@ pub fn add_worker(mut s: CheckStats, buf: Bytes, at: u64) -> u64 {
         note(mut s, i, buf[pos + i])
     }
     pos += bodies
+    let key_misses = rd_word(buf, mut pos)
+    for i in 0u64 .. key_misses {
+        let count = rd_word(buf, mut pos)
+        if i < list.len(s.key_misses) {
+            s.key_misses[i] += count
+        }
+    }
     let n = rd_word(buf, mut pos)
     for _ in 0u64 .. n {
         let body = rd_word(buf, mut pos)
@@ -748,6 +779,11 @@ pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
     }
     for i in 0u64 .. WORDS {
         s.words[i] += other.words[i]
+    }
+    for i in 0u64 .. BODY_KEY_INPUTS {
+        if i < list.len(other.key_misses) {
+            s.key_misses[i] += other.key_misses[i]
+        }
     }
     s.packed = plus(s.packed, other.packed)
     if let Some((work, queue)) = other.bodies {
@@ -1263,6 +1299,33 @@ fn lost_reuse(v: Invalidation) -> u64 {
     lost
 }
 
+fn body_key_miss_rows(s: CheckStats) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(s.key_misses) {
+        if s.key_misses[i] > 0 {
+            let name = if i == 0 {
+                "new_body"
+            } else if i == 1 {
+                "name"
+            } else if i == 2 {
+                "environment"
+            } else if i == 3 {
+                "signature"
+            } else if i == 4 {
+                "body"
+            } else if i == 5 {
+                "lookup"
+            } else if i == 6 {
+                "dependency"
+            } else {
+                "proof_replay"
+            }
+            ir.push(mut out, (name, s.key_misses[i]))
+        }
+    }
+    take out
+}
+
 pub fn invalidation_of(s: CheckStats) -> Invalidation {
     let mut counts: List[u64] = ir.empty_list()
     ir.fill(mut counts, REASONS, 0u64)
@@ -1281,6 +1344,7 @@ pub fn invalidation_of(s: CheckStats) -> Invalidation {
     Invalidation(
         total: check_row("", reused, rechecked, s.words, None),
         reasons: take reasons,
+        body_key_misses: body_key_miss_rows(s),
         paths: ir.dup(s.paths),
         checks: ir.dup(s.checks),
         rounds: ir.dup(s.rounds),
@@ -1430,6 +1494,13 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
             )
             string.push(mut out, "\(quoted(v.reasons[i].0)):\(v.reasons[i].1)")
         }
+        string.push(mut out, "},\"body_key_misses\":{")
+        for i in 0u64 .. list.len(v.body_key_misses) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "\(quoted(v.body_key_misses[i].0)):\(v.body_key_misses[i].1)")
+        }
         string.push(mut out, "},\"bodies\":[")
         for i in 0u64 .. list.len(v.paths) {
             let p = view v.paths[i]
@@ -1539,6 +1610,9 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, "invalidation \(counts_text(v.total)) lost_reuse=\(lost_reuse(v))")
         for (reason, count) in v.reasons {
             string.push(mut out, " \(reason)=\(count)")
+        }
+        for (input, count) in v.body_key_misses {
+            string.push(mut out, " body_key_\(input)=\(count)")
         }
         string.push(mut out, "\n")
         for p in v.paths {
