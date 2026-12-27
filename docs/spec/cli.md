@@ -2174,11 +2174,15 @@ its kind there:
 
 Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
 others are within `save`. A test run saves its proofs during the check, so it also has them within
-`proof_write`. `bytes` is the size before compression and encryption:
+`proof_write`. A command that leaves the save to a background process has the `generation_` rows,
+and no `object_write` or `history_write`. `bytes` is the size before compression and encryption:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
 | `parse_write` | Saving newly parsed files and their index. | Files written, with the index |
+| `generation_wire` | Measuring what the compile made for the background process that saves it. | 1 |
+| `generation_transfer` | Writing that to the file the process reads. | Pieces written |
+| `generation_handoff` | Starting or reaching the process and telling it. | 1 |
 | `history_encode` | Encoding and hashing what the compile made. | Objects |
 | `history_lock` | Waiting for another command that is saving to the same cache. | 0 |
 | `object_write` | Writing the objects that the cache does not have. | Objects written |
@@ -2798,12 +2802,13 @@ them. Nothing else under the cache is Hirsel's.
 `hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
 that no index names and that are over an hour older than the last save. It holds the store's
 lock for a few thousand files at a time, and leaves a history alone when one of its indexes
-cannot be read. It then evicts sealed build packs from `native-build-cache` until the whole
-directory fits its capacity, then files from `guest-archives` until that directory fits
+cannot be read. If the saved history takes more than half of the capacity, `gc` next drops the
+oldest saved compiles, and what only they use, until the rest fit in that half. It then evicts
+sealed build packs from `native-build-cache` until the whole directory fits its capacity, then files from `guest-archives` until that directory fits
 10 GiB. Each goes longest unused first. A read of a pack counts as use, and a read of an archive
 does not. It prints, for each
-directory, the bytes and files freed and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
-archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
+directory, the bytes and files freed and the bytes kept, and says when the kept bytes still exceed the limit: only saved
+compiles, packs and archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
 files, nor the shared parts of a proof, which only `cache clean` removes. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
 Commands keep the shared store to it by themselves. Its saved history takes at most half.

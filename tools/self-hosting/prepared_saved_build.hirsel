@@ -802,6 +802,79 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) waits {
     (size + old_size, count + old_count)
 }
 
+/// Drops the oldest saved compiles until the rest fit the saved history's part of `limit`. A history
+/// that this process cannot read stays. Returns the bytes freed and the compiles dropped.
+pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64), String] waits {
+    let part = limit / STORE_SHARE
+    if history_bytes(store)? <= part {
+        return Ok((0, 0))
+    }
+    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+    let trimmed = keep_newest(store, part)
+    self_host.release_lock(take lock)
+    take trimmed
+}
+
+fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] waits {
+    let path = "\(history_rel(store))/\(INDEX_NAME)"
+    match host.stat(store.workspace, clone(path)) {
+        Ok(Stat(kind: File, size, ..)) => Ok(size),
+        Error(NotFound) => Ok(0),
+        Ok(Stat(kind: Directory | Symlink | Other, ..))
+            | Error(
+                Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => Error("cannot read the cache entry \(path)"),
+    }
+}
+
+fn keep_newest(store: self_host.BuildCache, part: u64) -> Result[(u64, u64), String] waits {
+    let before = history_bytes(store)?
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
+    let mut arena = hbin_lock(dir)?
+    let mut timed = compile_stats.sections(false)
+    let (shard, take saved) = hbin_revisions(store, arena.index, false, mut timed)
+    let count = list.len(saved)
+    if count == 0 {
+        return Ok((0, 0))
+    }
+    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
+    let single: std.codec.Codec[Revision] = std.codec.of()
+    let mut index_len = std.codec.encoded_len(codec, (0, shard, []))
+        ?=> |_| "cannot measure native index"
+    let mut rows: List[Revision] = []
+    let mut live: HbinLive = map.new()
+    let mut used = 0u64
+    for take row in saved {
+        let mut added: List[Inline[u8, 32]] = []
+        let cost = charge_added(mut live, row, mut added, true)
+        index_len += std.codec.encoded_len(single, row) ?=> |_| "cannot measure native revision"
+        // `hbin_table` has at most three slots for an object, and at least four.
+        let table = (map.len(live) * 3 + 4) * HBIN_STRIDE
+        let index = option.unwrap_or(
+            pack.record_pack_bytes((index_len + 7) / 8 * 8, 1, 8388608),
+            int.U64_MAX,
+        )
+        let fixed = int.saturating_add(HBIN_START + table, index)
+        if int.saturating_add(int.saturating_add(used, cost), fixed) > part {
+            for hash in added {
+                let _ = map.remove(mut live, hash)
+            }
+            break
+        }
+        used += cost
+        list.push(mut rows, take row)
+    }
+    let kept = list.len(rows)
+    let mut encoded: Bytes = []
+    if kept != 0 {
+        let index = (used, shard, take rows)
+        std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
+    }
+    hbin_commit(dir, store.master, mut arena, live, map.new(), None, [], encoded, part, mut timed)?
+    drop(take arena)
+    Ok((int.saturating_sub(before, history_bytes(store)?), count - kept))
+}
+
 fn collect_history(
     store: self_host.BuildCache,
     at: String,
