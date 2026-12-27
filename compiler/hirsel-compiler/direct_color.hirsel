@@ -364,8 +364,138 @@ fn separate_xmm_pairs(clash: Clash, hints: Partners, bank: u64, mut locs: List[m
     }
 }
 
-// Give each name of `order` in turn the first register its neighbours leave, or a word.
+// Each edge charges a use and a parameter definition. A loop passing
+// a word to the latch and back pays neither when both names share a slot.
+fn shared_spill(
+    clash: Clash,
+    f: frame.Frame,
+    hints: Partners,
+    limits: Limits,
+    order: List[u64],
+    fixed: List[machine.Loc],
+    locs: List[machine.Loc],
+    hot: u64,
+) -> Option[(u64, u64, u64)] {
+    let mut best = worth_of(limits, hot)
+    let mut pair: Option[(u64, u64, u64)] = None
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        if hints.first[x + 1] - hints.first[x] < 2
+            || f.homes[x] != frame.NO_HOME
+            || can_rebuild(limits, x)
+            || clash.rows[hot * clash.words + x / 64] & bit(x) == 0 {
+            continue
+        }
+        let machine.Reg(r) = locs[x] else {
+            continue
+        }
+        if in_bank(limits.bank, r) {
+            continue
+        }
+        let mut y = NEVER
+        let mut most = limits.entered
+        for i in hints.first[x] .. hints.first[x + 1] {
+            if hints.often[i] > most {
+                most = hints.often[i]
+                y = hints.names[i]
+            }
+        }
+        if y == NEVER
+            || fixed[y] != machine.Slot(NO_SPILL)
+            || f.homes[y] != frame.NO_HOME
+            || can_rebuild(limits, y)
+            || locs[y] != locs[x]
+            || clash.rows[x * clash.words + y / 64] & bit(y) != 0 {
+            continue
+        }
+        let mut shared = 0u64
+        for i in hints.first[x] .. hints.first[x + 1] {
+            if hints.names[i] == y {
+                shared += hints.often[i]
+            }
+        }
+        if shared <= most {
+            continue
+        }
+        let cost = int.saturating_sub(worth_of(limits, x), shared)
+            + int.saturating_sub(worth_of(limits, y), shared)
+        if cost < best {
+            best = cost
+            pair = Some((x, y, cost))
+        }
+    }
+    pair
+}
+
 fn color(
+    clash: Clash,
+    f: frame.Frame,
+    regs: List[u8],
+    spill_base: u64,
+    hints: Partners,
+    limits: Limits,
+    order: List[u64],
+    fixed: List[machine.Loc],
+    beat: u64,
+) -> Colors {
+    let first = greedy(clash, f, regs, spill_base, hints, limits, order, fixed, beat)
+    if first.lost >= beat
+        || first.lost <= limits.entered
+        || list.is_empty(hints.first)
+        || limits.convention != X86Native && limits.convention != ArmNative {
+        return take first
+    }
+    let mut hot = NEVER
+    let mut gain = limits.entered
+    for (x, why) in first.unhoused {
+        if why != Cleared && worth_of(limits, x) > gain {
+            hot = x
+            gain = worth_of(limits, x)
+        }
+    }
+    if hot == NEVER {
+        return take first
+    }
+    let Some(
+        (a, b, cost),
+    ) = shared_spill(clash, f, hints, limits, order, fixed, first.locs, hot) else {
+        return take first
+    }
+    // Let normal coloring choose every register again: the freed register
+    // may itself be forbidden to a word that crosses a call or shift.
+    let mut retry: List[u64] = list.with_capacity(list.len(order))
+    list.push(mut retry, hot)
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        if x != hot && x != a && x != b {
+            list.push(mut retry, x)
+        }
+    }
+    let mut next = greedy(
+        clash,
+        f,
+        regs,
+        spill_base + 8,
+        hints,
+        limits,
+        retry,
+        fixed,
+        first.lost - cost,
+    )
+    if next.lost >= first.lost - cost {
+        return take first
+    }
+    for x in [a, b] {
+        next.locs[x] = machine.Slot(spill_base)
+        list.push(mut next.unhoused, (x, unhoused_by(f, limits, clash.spill[x], x)))
+    }
+    next.spills += 1
+    next.lost += cost
+    take next
+}
+
+// Give each name of `order` in turn the first register its neighbours leave, or a word.
+fn greedy(
     clash: Clash,
     f: frame.Frame,
     regs: List[u8],
