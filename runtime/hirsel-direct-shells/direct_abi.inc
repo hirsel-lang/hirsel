@@ -212,6 +212,7 @@ type LiveConfig {
     file_chunks: Inline[u64, 18],
     file_count: u64,
     free_file: u64,
+    handover: u64,
     live_launch: bool
 }
 

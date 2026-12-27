@@ -18,6 +18,7 @@ extern fn hirsel_core_launch_setting(settings: u64, p: u64, n: u64) -> u64 noall
 extern fn hirsel_core_launch_arguments(config: u64, argv: u64, argc: u64) -> bool noalloc
 extern fn hirsel_core_host_nofile_raise() noalloc
 extern fn hirsel_core_host_nofile_started() -> u64 noalloc
+extern fn hirsel_core_host_nofile() -> u64 noalloc
 extern fn calloc(n: u64, width: u64) -> u64 noalloc
 extern fn free(p: u64) noalloc
 extern fn open(path: u64, flags: i32) -> i32 noalloc

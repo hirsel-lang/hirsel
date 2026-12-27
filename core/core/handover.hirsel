@@ -51,19 +51,24 @@ pub opaque resource type Batch: send {
     total: u64
 }
 
-fn exchange(h: Handover, action: u8, id: u64, mut reply: Bytes, until: Until) -> u64 waits
+fn exchange(h: Handover, action: u64, id: u64, mut reply: Bytes, until: Until) -> u64 waits
 
 fn open_claim(h: Handover, n: Net, stamp: Until, until: Until, mut reply: Bytes) -> u64 waits
 
-fn metadata(h: Handover, action: u8, index: u64, mut reply: Bytes) -> u64
+fn metadata(h: Handover, action: u64, index: u64, mut reply: Bytes) -> u64
 
-fn inspect_stream(s: Socket, kind: u8, id: u64, state: Bytes, mut reply: Bytes) -> u64
+fn inspect_stream(s: Socket, id: u64, state: Bytes, mut reply: Bytes) -> u64
 
-fn inspect_listener(l: Listener, kind: u8, id: u64, state: Bytes, mut reply: Bytes) -> u64
+fn inspect_listener(l: Listener, id: u64, state: Bytes, mut reply: Bytes) -> u64
 
-fn adopt_stream(h: Handover, n: Net, kind: u8, index: u64, mut state: Bytes) -> Socket
+fn adopt_stream(h: Handover, n: Net, index: u64, mut state: Bytes) -> Result[Socket, NetError]
 
-fn adopt_listener(h: Handover, n: Net, kind: u8, index: u64, mut state: Bytes) -> Listener
+fn adopt_listener(
+    h: Handover,
+    n: Net,
+    index: u64,
+    mut state: Bytes,
+) -> Result[Listener, NetError]
 
 fn problem(code: u64) -> HandoverError {
     match code {
@@ -161,7 +166,7 @@ pub fn stage_socket(
         return Error((LimitExceeded, take s, take state))
     }
     let mut b: Bytes = list.with_capacity(47)
-    let code = inspect_stream(s, 0, 0, state, mut b)
+    let code = inspect_stream(s, 0, state, mut b)
     if code != 0 {
         return Error((problem(code), take s, take state))
     }
@@ -183,7 +188,7 @@ pub fn stage_listener(
         return Error((LimitExceeded, take l, take state))
     }
     let mut b: Bytes = list.with_capacity(47)
-    let code = inspect_listener(l, 1, 0, state, mut b)
+    let code = inspect_listener(l, 0, state, mut b)
     if code != 0 {
         return Error((problem(code), take l, take state))
     }
@@ -243,8 +248,8 @@ pub fn commit(
                 local: _,
                 peer: _,
                 state,
-            ) => inspect_stream(s, 0, id, state, mut b),
-            Listening(listener: l, local: _, state) => inspect_listener(l, 1, id, state, mut b),
+            ) => inspect_stream(s, id, state, mut b),
+            Listening(listener: l, local: _, state) => inspect_listener(l, id, state, mut b),
         }
         if code != 0 {
             let _ = decline(h, id, "endpoint changed")
@@ -264,6 +269,25 @@ pub fn commit(
     list.clear(mut owned.items)
     let _ = exchange(h, 2, id, mut b, Never)
     Ok(Committed)
+}
+
+// What a claimant's rejection tells the launcher.
+fn refusal(e: HandoverError) -> String {
+    match e {
+        Exhausted => "no room for the batch",
+        LimitExceeded => "the batch is over a limit",
+        UnsupportedSocket => "a socket cannot be taken over",
+        OptionUnsupported => "a socket option cannot be taken over",
+        VersionMismatch => "the batch has another layout",
+        RecordingUnsupported
+            | Unsupported
+            | AlreadyClaimed
+            | StaleRequest
+            | Denied
+            | BrokerLost
+            | TimedOut
+            | Aborted => "the batch could not be received",
+    }
 }
 
 fn receive(
@@ -287,13 +311,17 @@ fn receive(
             return Error(Exhausted)
         }
         if b[0] == 2 {
-            let l = adopt_listener(h, n, 1, i, mut state)
+            let Ok(take l) = adopt_listener(h, n, i, mut state) else {
+                return Error(BrokerLost)
+            }
             list.push(
                 mut items,
                 Listening(listener: take l, local: address(b, 1), state: take state),
             )
         } else {
-            let s = adopt_stream(h, n, 0, i, mut state)
+            let Ok(take s) = adopt_stream(h, n, i, mut state) else {
+                return Error(BrokerLost)
+            }
             list.push(mut items, stream(take s, b, take state))
         }
     }
@@ -322,9 +350,14 @@ pub fn claim(
     }
     let id: u64 = list.word_le(b, 0)
     let count: u64 = list.word_le(b, 8)
-    let Ok(take items) = receive(h, n, count, mut b) else {
-        let _ = exchange(h, 5, id, mut b, Never)
-        return Error(Exhausted)
+    let items = match receive(h, n, count, mut b) {
+        Ok(take items) => take items,
+        Error(take e) => {
+            list.clear(mut b)
+            list.append(mut b, string.as_bytes(refusal(e)))
+            let _ = exchange(h, 5, id, mut b, Never)
+            return Error(take e)
+        }
     }
     let decision = exchange(h, 4, id, mut b, until)
     if decision != 0 {
