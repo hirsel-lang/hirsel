@@ -191,7 +191,7 @@ fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5; the init
 type Job = Done | Running
 fn local() -> Job { let j = Done; j }                     // Job's: the module comes first
 fn reply() -> DirReply { let r: DirReply = Done; r }      // selected by the expected type
-fn ended(r: DirReply) -> bool { match r { Done => true, _ => false } }
+fn ended(r: DirReply) -> bool { if let Done = r { true } else { false } }
 ```
 ```hirsel
 fn f() -> u64 { let _ = Done; 0 }                         // refused: LANG-7, several prelude types declare Done
@@ -1001,7 +1001,7 @@ type Shape = Circle(f64) | Rect(w: f64, h: f64)
 fn area(s: Shape) -> f64 { match s { Circle(r) => 3.14 * r * r } }   // refused: LANG-17, Rect missing
 ```
 ```hirsel
-fn zero(x: f64) -> u64 { match float.total_order(x, 0.0) { Equal => 1, _ => 2 } }
+fn zero(x: f64) -> u64 { match float.total_order(x, 0.0) { Equal => 1, Less | Greater => 2 } }
 ```
 ```hirsel
 fn zero(x: f64) -> u64 { match x { 0.0 => 1, _ => 2 } }   // refused: LANG-17, f64 is not key

@@ -1308,8 +1308,11 @@ fn poll_set(
         }
         processed += 1
       },
-      Error(TimedOut) => break,
-      Error(e) => return Error(e),
+      Error(e) => if let TimedOut = e {
+        break
+      } else {
+        return Error(e)
+      },
     }
   }
   for _ in 0u64 .. budget {
@@ -1320,8 +1323,11 @@ fn poll_set(
         }
         processed += 1
       },
-      Error(TimedOut) => break,
-      Error(e) => return Error(e),
+      Error(e) => if let TimedOut = e {
+        break
+      } else {
+        return Error(e)
+      },
     }
   }
   Ok(processed)
