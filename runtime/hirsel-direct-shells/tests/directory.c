@@ -1488,7 +1488,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     char raw_item[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, '/', 'x', 0};
     assert(!mkdir(raw_v, 0700) && !mkdir(raw_in, 0700));
     int raw_fd = open("v\351/x", O_CREAT | O_EXCL | O_WRONLY, 0600);
-    assert(raw_fd >= 0 && !write(raw_fd, "raw-bytes", 9) && !close(raw_fd));
+    assert(raw_fd >= 0 && write(raw_fd, "raw-bytes", 9) == 9 && !close(raw_fd));
     Buffer raw_from = {raw_v, 2, 0}, raw_dest = {raw_to, 5, 0};
     ok(hirsel_core_host_dir_entry(ctx, 214, dir, &raw_from, &raw_dest, 0));
     assert(!entry_mode(raw_v) && (entry_mode(raw_to) & S_IFMT) == S_IFDIR);
@@ -1500,7 +1500,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     char raw_nul[] = {'v', (char)0xe9, 0, 'x'};
     char raw_abs[] = {'/', 'v', (char)0xe9, 0};
     Buffer nul = {raw_nul, 4, 0}, absolute = {raw_abs, 3, 0};
-    assert(hirsel_core_host_dir_entry(ctx, 214, dir, &raw_to, &raw_dest, 0).error == 3);
+    assert(hirsel_core_host_dir_entry(ctx, 214, dir, &raw_dest, &raw_dest, 0).error == 3);
     denied(hirsel_core_host_dir_entry(ctx, 214, dir, &dot, &raw_dest, 0));
     denied(hirsel_core_host_dir_entry(ctx, 214, dir, &dotdot, &raw_dest, 0));
     denied(hirsel_core_host_dir_entry(ctx, 214, dir, &empty, &raw_dest, 0));
@@ -1608,9 +1608,9 @@ static void launch_writable_views(void) {
         assert(!unlink(rel));
     }
     assert(!rmdir("many") && !unlink("door") && !unlink("link") && !unlink("kept"));
-    assert(!unlink("target") && !unlink("moved-link") && !unlink("dest-link") &&
+    assert(!unlink("rename-target") && !unlink("moved-link") && !unlink("dest-link") &&
            !unlink("dest-file") && !unlink("dest-two") && !unlink("same-link") &&
-           !unlink("source-link") && !rmdir("folder"));
+           !unlink("source-link") && !rmdir("link-folder"));
     char raw_in[] = {'i', (char)0xe9, 0};
     char raw_to[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, 0};
     char raw_item[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, '/', 'x', 0};
