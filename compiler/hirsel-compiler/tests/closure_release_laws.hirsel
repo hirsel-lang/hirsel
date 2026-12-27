@@ -1,0 +1,264 @@
+// The type of an owning closure doesn't tell what it captured, and the runtime reports a failed
+// release of a captured receiver to whoever ends the closure. FAIL-8 then still releases every
+// other owner.
+
+const CR_ENDS: u64 = 0
+
+const CR_DEPTH: u64 = 8
+
+const CR_ITEMS: u64 = 16
+
+fn cr_release_channel(mut vm: RnVm, p: u64) {
+    let ends = rn_load(vm, p + CR_ENDS)
+    if ends == 1 {
+        rn_free(mut vm, p)
+    } else {
+        rn_store(mut vm, p + CR_ENDS, ends - 1)
+    }
+}
+
+// What a program with tasks calls for maps and channels of words. The release of a queued
+// zero fails.
+fn cr_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[Option[List[u64]]] {
+    if ir.spelled(b, r, "task_map_try_alloc") {
+        assert(args[2] == 0)
+        return Some(Some([rn_alloc(mut vm, args[0])]))
+    }
+    if ir.spelled(b, r, "task_channel_new") {
+        assert(rn_load(vm, args[1]) == 8 && rn_load(vm, args[1] + 24) == 0)
+        let p = rn_alloc(mut vm, CR_ITEMS + args[0] * 8)
+        rn_store(mut vm, p + CR_ENDS, 2)
+        rn_store(mut vm, args[3], p)
+        rn_store(mut vm, args[3] + 8, p)
+        return Some(Some([]))
+    }
+    if ir.spelled(b, r, "task_channel_try_send") {
+        let depth = rn_load(vm, args[0] + CR_DEPTH)
+        let item = rn_load(vm, args[1])
+        rn_store(mut vm, args[0] + CR_ITEMS + depth * 8, item)
+        rn_store(mut vm, args[0] + CR_DEPTH, depth + 1)
+        return Some(Some([0]))
+    }
+    if ir.spelled(b, r, "task_sender_drop") {
+        cr_release_channel(mut vm, args[0])
+        return Some(Some([]))
+    }
+    if !ir.spelled(b, r, "task_receiver_drop") {
+        return None
+    }
+    let mut failed = false
+    for i in 0u64 .. rn_load(vm, args[0] + CR_DEPTH) {
+        failed = failed || rn_load(vm, args[0] + CR_ITEMS + i * 8) == 0
+    }
+    cr_release_channel(mut vm, args[0])
+    if failed {
+        vm.status = 1
+        return Some(None)
+    }
+    Some(Some([]))
+}
+
+// A program whose `probe` owns a note and then a `ty`. The closure in `value` captured a
+// receiver whose release fails.
+fn cr_program(ty: String, value: String) -> String {
+    let made =
+        #|type Row { note: Note, f: own fn() }
+        #|type Choice = Quiet | Loud(own fn())
+        #|type Link { tag: String, f: own fn() }
+        #|type Chain { note: Note, f: own fn(), next: Option[Box[Chain]] }
+        #|fn look(q: Receiver[u64]) {}
+        #|fn see(l: Link) {}
+        #|fn hold(take q: Receiver[u64]) -> own fn() { fn() { look(q) } }
+        #|fn link(take l: Link) -> own fn() { fn() { see(l) } }
+        #|fn failing() -> own fn() {
+        #|    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1)
+        #|    let _ = channel.try_send(to, 0)
+        #|    hold(take from)
+        #|}
+        #|
+    "\(rn_note())\(made)fn value(out: Stdout) -> \(ty) { \(value) }\nfn probe(take last: Note, take held: \(ty)) {}\n"
+}
+
+fn cr_holders() -> List[(String, String)] {
+    [
+        ("own fn()", "failing()"),
+        ("Row", "Row(note: note(out, \"a\"), f: failing())"),
+        ("Choice", "Loud(failing())"),
+        ("(String, own fn())", "(clone(\"kept\"), failing())"),
+        ("Option[own fn()]", "Some(failing())"),
+        ("Result[own fn(), String]", "Ok(failing())"),
+        ("Result[String, own fn()]", "Error(failing())"),
+        ("List[own fn()]", "[failing(), failing()]"),
+        (
+            "Map[u64, own fn()]",
+            "{ let mut m: Map[u64, own fn()] = map.new()\n let _ = map.insert(mut m, 1, failing())\n take m }",
+        ),
+        ("Box[own fn()]", "box.new(failing())"),
+        ("Link", "Link(tag: clone(\"a\"), f: failing())"),
+        (
+            "List[Row]",
+            "[Row(note: note(out, \"a\"), f: failing()), Row(note: note(out, \"b\"), f: failing())]",
+        ),
+        (
+            "Chain",
+            "Chain(note: note(out, \"a\"), f: failing(), next: Some(box.new(Chain(note: note(out, \"b\"), f: failing(), next: None))))",
+        ),
+        (
+            "own fn()",
+            "link(Link(tag: clone(\"a\"), f: link(Link(tag: clone(\"b\"), f: failing()))))",
+        ),
+    ]
+}
+
+// The release behind the closure fails or not. Either way the same owners end, in the same order.
+@test
+fn a_failing_release_behind_a_closure_ends_the_owners_that_a_clean_one_ends() {
+    let main = "fn main(out: Stdout) -> u64 waits { probe(note(out, \"z\"), value(out))\n 9 }\n"
+    let mut wrong = ""
+    for (ty, value) in cr_holders() {
+        let source = "\(cr_program(ty, value))\(main)"
+        let clean = rn_run(swap(source, "try_send(to, 0)", "try_send(to, 1)"))
+        assert(clean.result == Some([9u64]) && clean.leaked == 0)
+        assert(string.ends_with(clean.out, "z"))
+        let failed = rn_run(source)
+        if failed.result != None || failed.out != clean.out || failed.leaked != 0 {
+            string.push(
+                mut wrong, "\n\(value): \(failed.out) for \(clean.out), \(failed.leaked) left",
+            )
+        }
+    }
+    if wrong != "" {
+        fail(wrong)
+    }
+}
+
+type CrDrop {
+    block: u64,
+    at: u64,
+    place: u32
+}
+
+// The drops that run from instruction `from` of block `first` on. Failure edges lead on only
+// where the code already cleans up.
+fn cr_drops(
+    b: admission.publication.LocalBody,
+    first: u64,
+    from: u64,
+    cleaning: bool,
+) -> List[CrDrop] {
+    let mut drops: List[CrDrop] = list.new()
+    let mut pending: List[(u64, u64)] = [(first, from)]
+    let mut seen: Map[u64, bool] = map.new()
+    while let Some((at, start)) = list.pop(mut pending) {
+        let block = view b.blocks[at]
+        for i in start .. block.insts.end {
+            let inst = view b.instructions[i]
+            if inst.opcode == 31 {
+                list.push(mut drops, CrDrop(block: at, at: i, place: inst.operands.refs[0].id))
+                if let Some(to) = cr_failure(inst) && cleaning {
+                    list.push(mut pending, (to, b.blocks[to].insts.start))
+                }
+            }
+        }
+        for r in view block.term.row.refs {
+            if r.kind == EdgeRef {
+                let to: u64 = int.widen(b.edges[int.widen(r.id)].refs[0].id)
+                if !map.contains(seen, to) {
+                    map.insert(mut seen, to, true)
+                    list.push(mut pending, (to, b.blocks[to].insts.start))
+                }
+            }
+        }
+    }
+    drops
+}
+
+fn cr_failure(inst: admission.publication.Instruction) -> Option[u64] {
+    let refs = view inst.operands.refs
+    let last = refs[list.len(refs) - 1]
+    if last.kind == BlockRef {
+        Some(int.widen(last.id))
+    } else {
+        None
+    }
+}
+
+// Whatever a drop leaves for later drops to end must also end when it fails.
+@test
+fn a_recipe_drop_of_a_closure_leads_its_failure_to_the_other_owners() {
+    let main =
+        "pub fn main(out: Stdout, t: Tasks) -> Result[(), Exit] waits { probe(note(out, \"z\"), value(out))\n Ok(()) }\n"
+    let limits = admission.publication.Limits(
+        recipe_bytes: 524288,
+        closure_objects: 64,
+        object_bytes: 524288,
+        decoded_bytes: 8388608,
+        members: 256,
+        edges: 512,
+        nesting: 64,
+    )
+    for (ty, value) in cr_holders() {
+        let mut m = inc_read_units([("app", "\(cr_program(ty, value))\(main)")])
+        let c = match check.check(mut m) {
+            Ok(take checked) => take checked,
+            Error(r) => fail("\(ty): \(r.message)"),
+        }
+        let groups = match closed.normalized_program(m, c, option.unwrap(c.entry)) {
+            Ok(take rows) => take rows,
+            Error(why) => fail("\(ty): \(why)"),
+        }
+        let mut probed = false
+        for group in groups {
+            for member in group {
+                let mut debit = admission.publication.debit(limits, [0; 32])
+                let decoded = match admission.publication.verify_body(member.body, mut debit) {
+                    Ok(take checked) => take checked,
+                    Error(e) => fail("\(ty): \(admission.publication.publication_error(e))"),
+                }
+                if int.widen(member.function) >= list.len(m.functions)
+                    || check.token_text(m, m.functions[int.widen(member.function)].name)
+                        != "probe" {
+                    continue
+                }
+                probed = true
+                let Some(body) = view decoded.module.functions[0].body else {
+                    fail("no body")
+                }
+                let mut led = 0u64
+                for ended in cr_drops(body, 0, 0, false) {
+                    let failure = cr_failure(body.instructions[ended.at])
+                    for owed in cr_drops(body, ended.block, ended.at + 1, false) {
+                        led += 1
+                        let Some(to) = failure else {
+                            fail("the drop of a \(ty) has no failure edge")
+                        }
+                        let cleanup = cr_drops(body, to, body.blocks[to].insts.start, true)
+                        if !list.any(
+                            cleanup,
+                            scoped fn(d: CrDrop) -> bool {
+                                d.place == owed.place
+                            },
+                        ) {
+                            fail("a failed drop of a \(ty) skips an owner")
+                        }
+                    }
+                }
+                assert(led > 0)
+            }
+        }
+        assert(probed)
+    }
+}
+
+// A user finalizer can fail, so no owning closure may hide one (LANG-14).
+@test
+fn an_owning_closure_does_not_capture_a_resource() -> Result[(), String] {
+    for ty in ["Note", "Row", "Option[Note]", "List[Row]"] {
+        let captures = "fn peek(n: \(ty)) {}\nfn keep(take n: \(ty)) -> own fn() { fn() { peek(n) } }\nfn main(out: Stdout) {}\n"
+        let Error(why) = checked("\(cr_program("own fn()", "failing()"))\(captures)") else {
+            fail("an owning literal captured a \(ty)")
+        }
+        assert(why == "an owning literal cannot capture this value")
+    }
+    Ok(())
+}
