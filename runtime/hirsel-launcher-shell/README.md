@@ -526,12 +526,13 @@ Use the existing pinned mode 3 `run_host_helper` path for
 joined-worker rights. The argv words after the program name are
 
 ```text
-STATE PORTS PLATFORM_MAIN WAITERS SETTINGS
+STATE PORTS PLATFORM_MAIN WAITERS TLS SETTINGS
 STATE dev-launcher PLATFORM_MAIN SETTINGS PORT
 ```
 
 The first form is `hirsel host run`. It binds or adopts the public ports and
-requires a delegated cgroup v2 subtree. STATE is absolute, or relative to
+requires a delegated cgroup v2 subtree. WAITERS and TLS (`host` or `proxy`)
+go to ingress as its arguments. STATE is absolute, or relative to
 the caller and already the cwd here. host-run creates `STATE/catalog`,
 starts ingress, then the catalog and its workload launcher. Losing any of
 them ends the host.

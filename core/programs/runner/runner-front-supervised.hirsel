@@ -402,14 +402,14 @@ fn retired_birth(routes: List[EdgeRoute], name: String) -> bool {
 
 fn edge_arrival_current(e: Edge, lease: EdgeLease, clock: Clock) -> bool waits {
     // TLS may have finished against the table preceding a withdrawal.
-    if let Some(name) = view lease.binding.sni {
+    if let Some(name) = edge_security_name(lease.binding.security) {
         if retired_birth(edge_routes_snapshot(e).items, name) {
             return false
         }
     }
     match view lease.wake {
         ServedWake(_, site) => edge_review_current(site, clock),
-        HttpsWake(_) => match view lease.binding.sni {
+        HttpsWake(_) => match edge_security_name(lease.binding.security) {
             Some(name) => {
                 let policies = latest.read(e.reviews)
                 !map.contains(policies, name)
@@ -418,6 +418,25 @@ fn edge_arrival_current(e: Edge, lease: EdgeLease, clock: Clock) -> bool waits {
         },
         PlainWake(_) => true,
     }
+}
+
+// A proxy may send requests for several hosts over one connection. The one that opens a
+// child decides which withdrawal cuts it.
+fn name_proxied_connection(mut group: EdgeTransportLoop, id: u64, name: String) {
+    let Some(take held) = map.remove(mut group.clients.connections, id) else {
+        return
+    }
+    let mut client = take held
+    if let Some(mut route) = client.relay {
+        if let EdgeClient(mut relay) = route {
+            if let Some(take held) = replace(mut relay.lease, None) {
+                let mut lease = take held
+                lease.binding.security = ProxyTls(Some(clone(name)))
+                relay.lease = Some(take lease)
+            }
+        }
+    }
+    map.insert(mut group.clients.connections, id, take client)
 }
 
 const INGRESS_SITE_MAX: u64 = 10u64 + 80u64 + 253u64
@@ -434,8 +453,8 @@ fn ingress_cut_sites(mut group: EdgeTransportLoop, withdrawn: scoped fn(String) 
         let Some(lease) = view relay.lease else {
             continue
         }
-        if let Some(sni) = view lease.binding.sni {
-            if withdrawn(sni) {
+        if let Some(name) = edge_security_name(lease.binding.security) {
+            if withdrawn(name) {
                 list.push(mut stale, id)
             }
         }
@@ -505,6 +524,9 @@ fn ingress_site(
         return b"\x00"
     }
     let SiteBrowser(pin, end) = check else {
+        if e.tls == Proxy {
+            return b"\x01"
+        }
         for name in std.https.serving_names(e.certs) {
             if std.http1.equal_ascii(string.as_bytes(name), raw)
                 || std.https.wildcard_covers(name, authority.name) {
@@ -971,6 +993,7 @@ pub fn serve_ingress(
     n: Net,
     r: Random,
     waiters: u64,
+    tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let rights = secret_rights()
     let mut has_kek = false
@@ -988,6 +1011,7 @@ pub fn serve_ingress(
         None,
         None,
         waiters,
+        tls,
     )
 }
 
@@ -999,6 +1023,7 @@ pub fn serve_ingress_with(
     take certs: std.https.Server,
     report: Option[Stderr],
     waiters: u64,
+    tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let outcome = supervise_ingress(
         tasks,
@@ -1011,6 +1036,7 @@ pub fn serve_ingress_with(
         None,
         report,
         waiters,
+        tls,
     )
     if let Some(out) = report {
         if let Error(Full(_)) = outcome {
@@ -1055,6 +1081,7 @@ pub fn serve_ingress_sized(
         Some(selected),
         None,
         WAKE_WAITERS,
+        Host,
     )
 }
 
@@ -1069,6 +1096,7 @@ fn supervise_ingress(
     planned: Option[EffectiveIngressSizes],
     report: Option[Stderr],
     waiters: u64,
+    tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let Some(take session) = ingress_session() else {
         return Error(Missing("ingress session"))
@@ -1124,6 +1152,7 @@ fn supervise_ingress(
         limits,
         planned,
         report,
+        tls,
     )
 }
 
@@ -1299,7 +1328,8 @@ fn apply_ingress_command(
             let status = match view state.edge {
                 Some(
                     e,
-                ) if state.tls_configured => ingress_site(e, mut state.h2, check, name, clock),
+                ) if state.tls_configured
+                    || e.tls == Proxy => ingress_site(e, mut state.h2, check, name, clock),
                 None | Some(..) => b"\x00",
             }
             return send_site_status(mut output, named, status)
@@ -1490,6 +1520,7 @@ fn supervise_ingress_loop(
     limits: EdgeLimits,
     planned: Option[EffectiveIngressSizes],
     report: Option[Stderr],
+    tls: EdgeTls,
 ) -> Result[(), StartError] waits {
     let (take source, take sink) = net.split(take session)
     let mut output = take sink
@@ -1550,6 +1581,9 @@ fn supervise_ingress_loop(
         let mut serving = front_edge(take certs)
         serving.supervised = true
         let https = take https_listener
+        if option.is_none(https) {
+            serving.tls = tls
+        }
         if enable_feed && option.is_some(https) {
             rows_ready = false
             let (

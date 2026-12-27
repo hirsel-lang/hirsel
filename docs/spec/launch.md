@@ -2410,7 +2410,8 @@ Run `sudo hirsel up` from an installed release on a Linux systemd host. To join 
 creates the persistent service account `hirsel` and installs `hirsel.service` with
 `Delegate=yes`. Its socket units default to TCP 80, TCP 443 and UDP 443, and can be
 configured with `--ports HTTP[,HTTPS[,QUIC]]`, `--state DIR` and `--units DIR` (for
-example, `--ports 8080` behind a TLS-terminating ingress). Without `--join`, passing
+example, `--ports 8080` behind a TLS-terminating ingress, with
+[`host.edge.tls`](../launch-settings.md#host-edge-tls)`=proxy` if clients open created Places through it). Without `--join`, passing
 `--fleet-listen IP:PORT` installs a managed founder controller unit (`hirsel-fleet-control.service`) running
 `hirsel fleet control --state DIR --listen IP:PORT --founder` alongside
 `hirsel host run --external-controller`. Passing `--invitation FILE` writes a single-use
@@ -3825,13 +3826,25 @@ calls `places.wire(p, n, reach, AnyHostLink, room)`. The default policy remains
 `PublicOnly`. A private link still performs the ordinary Wire handshake and
 the child's Caller binding.
 
-An issued Reach identifies a birth. Plain HTTP/1.1 cannot open a class child by
-its birth label, even through the loopback listener or the shared
-`/place/<birth>/` path. Front returns an empty `403` before lookup or wake.
+An issued Reach identifies a birth. By default plain HTTP/1.1 cannot open a class
+child by its birth label, even through the loopback listener. Front returns an empty
+`403` before lookup or wake. The shared `/place/<birth>/` path is always refused so.
+
+An operator whose host has only an HTTP port behind a TLS proxy says so with
+[`host.edge.tls`](../launch-settings.md#host-edge-tls)`=proxy`. The plain listener then
+treats a direct Wire opening for `<birth>.<suffix>` like one that arrived over TLS. The
+public Origin of the birth is still `https://<birth>.<suffix>`, so the proxy must pass
+`Host` and `Origin` unchanged. Every other check on the path stays: `Host`,
+`Origin`, credential, release and method policy, the Hub's admission, and the `404` of a
+retired birth. Front never infers the proxy from a request header, because a client can
+send that header itself. Credentials cross the network unencrypted if the port can be
+reached without the proxy. Browser assets and the handoff stay refused on the plain
+listener, because a site review pins the issuer of the certificate this host serves.
+
 The root's program can query `places.endpoint` for the birth. A `Private` result
 leaves the child accessible through its approved private calls or links.
 
-On a published isolated origin, the protected Front checks TLS, the birth,
+On a published isolated origin, the protected Front checks TLS or the declared proxy, the birth,
 the active release and the service's method and credential policy. Only an
 admitted request can reach the child. Registration starts at the commit that
 creates the child and ends at the commit that marks it retiring. The following

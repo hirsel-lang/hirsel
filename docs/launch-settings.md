@@ -486,6 +486,16 @@ The UDP address of the local Fleet controller. Defaults to `127.0.0.1:7443`.
 
 Accepts an `IP:PORT` at launcher startup and has no default. With an operator socket, the launcher binds operator and pairing QUIC profiles on UDP at this address.
 
+<a id="host-edge-tls"></a>
+
+## `host.edge.tls`
+
+Says who ends TLS for connections to the plain HTTP port. `host`, the default, means this host does, so the plain port never opens a created Place by its birth label and answers an empty `403`. `proxy` is the operator's statement that a TLS proxy stands in front of the port. The port then takes a direct Wire opening for `<birth>.<suffix>` as if it had arrived over TLS. The host infers nothing from a request header such as `X-Forwarded-Proto`. `proxy` needs `--ports HTTP` alone and refuses the start with an HTTPS port. In `host_v1.Host` it is `edge: Some(host_v1.EdgeSettings(kek: [], tls: Some(Proxy)))`.
+
+`proxy` covers direct Wire only. Browser assets of a created Place stay refused on the plain port, because they need the certificate this host serves itself.
+
+With `proxy`, credentials cross the network unencrypted if anything but the proxy can reach the port. Bind or firewall it so that only the proxy can.
+
 <a id="host-fleet-listen"></a>
 
 ## `host.fleet.listen`

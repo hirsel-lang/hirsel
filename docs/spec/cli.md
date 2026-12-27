@@ -45,7 +45,12 @@ installs and starts the system service. The defaults are `--state /var/lib/hirse
 missing state directory for the `hirsel` account, and refuses one that
 another account owns. Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
-behind a TLS-terminating load balancer or ingress.
+behind a TLS-terminating load balancer or ingress. That port refuses every
+opening of a created Place by its birth label until the operator sets
+[`host.edge.tls`](../launch-settings.md#host-edge-tls) to `proxy`. The setting
+states that a TLS proxy ends TLS in front of the port, and lets it take direct Wire
+openings. If the port can be reached without the proxy, credentials cross the
+network unencrypted.
 
 With no `--fleet-listen`, no `--join`, no joined state, no `HIRSEL_FLEET_BUCKET_*` variables in the
 process or systemd environment, and no existing external `STATE/store` without `STATE/bucket`,
@@ -93,7 +98,8 @@ named systemd sockets when activation metadata is present. Otherwise it binds
 the public ports directly on IPv4 and IPv6. It requires a delegated cgroup v2
 subtree in either mode.
 `--settings FILE` reads a `host_v1.Host` document, and `--set NAME=NUMBER` wins over
-the file. `host.bucket.cred` takes text, and only `sealed:fleet_bucket`. A setting the
+the file. `host.bucket.cred` takes text, and only `sealed:fleet_bucket`.
+`host.edge.tls` takes `host` or `proxy`. A setting the
 host does not read refuses the launch.
 
 To stop an installed host and all its public sockets, run
