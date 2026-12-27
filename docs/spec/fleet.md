@@ -933,9 +933,16 @@ can request local founder placement, which also verifies its Catalog attestation
     no permit and sending no claim. Moving a closed hard-affinity unit together (`MoveUnit` /
     `request_co_move`, or a unit-preserving drain start) commits permits for every member in
     one atomic controller Store transaction only when the destination has capacity for the
-    entire unit; otherwise it refuses before cut (`TargetFull`) and drain leaves the unit
-    intact rather than splitting it. Moving a separated Place onto its anchor's current host
+    entire unit. When the host has too few free slots the refusal names how many are missing
+    (`SlotsShort(n)`), any other shortfall is `TargetFull`, and a drain leaves the unit
+    whole on its host. Moving a separated Place onto its anchor's current host
     preserves co-location and succeeds.
+  - *Created Places.* An App and its live created Places are one hard unit without any declared
+    edge. The controller finds them by the App's Places namespace. `fleet place` with
+    `move_existing: true` moves the App with all its created Places, and a move of only some of
+    them is refused as `AffinitySplit`. A drain shows the App's reason for each of them. A created
+    Place that its host asks for while the App moves gets no number until the App rests on the host
+    that asks; the host repeats the want.
   - *Soft preference.* `PreferSameHost` prefers the anchor's host while below
     `fleet.place.score_max_ppm` when capacity allows, degrades gracefully to the next best
     eligible host when capacity, health or drain forces separation, and never blocks failover
@@ -945,7 +952,9 @@ can request local founder placement, which also verifies its Catalog attestation
     unit onto separate hosts and fails closed if co-located recovery is unavailable.
   Laws `fleet_affinity_rejects_impossible_same_pack_host`,
   `fleet_move_vetoes_splitting_hard_affinity_pair_before_cut`,
-  `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`, and
+  `fleet_co_move_and_drain_keep_hard_affinity_pair_colocated`,
+  `fleet_moves_an_app_and_its_created_places_together_or_not_at_all`,
+  `created_places_join_the_unit_of_their_own_app`, and
   `fleet_prefer_same_host_prefers_anchor_and_degrades_gracefully`.
 - **Whole-core admission.** Each live Place row persists `CoreAllowances { dedicated: u32 }`
   (default zero). Positive demand requires `Room::Process`. Fleet refuses

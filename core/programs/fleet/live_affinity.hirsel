@@ -25,6 +25,7 @@ fn affinity_room_compatible(
 // Keep bidirectional hard-affinity indexes in sync with every live `PlaceRow` (hot and cold)
 // so a move of either endpoint sees cold dependents without scanning `fleet.places`.
 fn charge_affinity(mut c: Control, row: PlaceRow, up: bool) {
+    charge_birth(mut c, row, up)
     let Some(edge) = view row.affinity else {
         return
     }
@@ -56,6 +57,89 @@ fn charge_affinity(mut c: Control, row: PlaceRow, up: bool) {
             }
         }
     }
+}
+
+fn birth_namespace(row: PlaceRow) -> Option[u64] {
+    match view row.scope {
+        Some(scope) => Some(place_scope_identity(scope)?.namespace_generation),
+        None => None,
+    }
+}
+
+/// Keeps the live created Places of each namespace, so an App finds its own by lookup.
+fn charge_birth(mut c: Control, row: PlaceRow, up: bool) {
+    let Some(generation) = birth_namespace(row) else {
+        return
+    }
+    let mut births = match map.remove(mut c.births, generation) {
+        Some(take held) => take held,
+        None => map.new(),
+    }
+    if up {
+        map.insert(mut births, row.kernel.place_id, ())
+    } else {
+        let _ = map.remove(mut births, row.kernel.place_id)
+    }
+    if map.len(births) > 0u64 {
+        map.insert(mut c.births, generation, take births)
+    }
+}
+
+/// The App that a created Place belongs to, while that App is live. The two always share a host.
+fn birth_app(c: Control, db: store.Db, row: PlaceRow) -> Result[Option[PlaceRow], MoveError] waits {
+    let Some(generation) = birth_namespace(row) else {
+        return Ok(None)
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let Some(
+        first,
+    ) = store.get(reader, store.snapshot(db), c.tables.identities.grants, (generation, 1u64))
+        ?=> |_| Storage else {
+        return Ok(None)
+    }
+    live_place_row(c, db, first.holder)
+}
+
+/// The live created Places of the App at `place`.
+fn app_births(c: Control, db: store.Db, place: u64) -> Result[List[u64], MoveError] waits {
+    let mut found: List[u64] = list.new()
+    if map.len(c.births) == 0u64 {
+        return Ok(take found)
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let mut held = store.find(
+        reader,
+        store.snapshot(db),
+        c.tables.identities.approvals_by_holder,
+        Included(place),
+        Included(place),
+    )
+        ?=> |_| Storage
+    while let Some((_, (_, generation))) = store.next(reader, mut held) ?=> |_| Storage {
+        if let Some(births) = map.get(c.births, generation) {
+            for (birth, _) in births {
+                list.push(mut found, birth)
+            }
+        }
+    }
+    Ok(take found)
+}
+
+/// Whether the created Place `scope` names may start on `node`: its App is there and stays.
+fn app_rests_on(
+    c: Control,
+    db: store.Db,
+    row: PlaceRow,
+    node: u64,
+) -> Result[bool, MoveError] waits {
+    Ok(
+        match birth_app(c, db, row)? {
+            Some(
+                app,
+            ) => app.kernel.incumbent_node == node && list.len(app.kernel.open_permits) == 0u64,
+            None => true,
+        },
+    )
 }
 
 fn live_place_row(
@@ -157,8 +241,23 @@ fn check_move_affinity(
     place: u64,
     row: PlaceRow,
     target: u64,
-    co_moving: List[u64],
+    co_moving: Map[u64, ()],
 ) -> Result[(), MoveError] waits {
+    if let Some(app) = birth_app(c, db, row)? {
+        if !map.contains(co_moving, app.kernel.place_id) && !partner_at_target(app, target) {
+            return Error(AffinitySplit)
+        }
+    }
+    for birth in app_births(c, db, place)? {
+        if map.contains(co_moving, birth) {
+            continue
+        }
+        if let Some(birth_row) = live_place_row(c, db, birth)? {
+            if !partner_at_target(birth_row, target) {
+                return Error(AffinitySplit)
+            }
+        }
+    }
     if let Some(edge) = view row.affinity {
         if is_hard_affinity(edge.kind) {
             if edge.anchor == 0u64 || edge.anchor == place {
@@ -170,15 +269,14 @@ fn check_move_affinity(
             if !affinity_room_compatible(edge.kind, clone(row.room), clone(anchor_row.room)) {
                 return Error(AffinityIncompatible)
             }
-            if !std.list.contains(co_moving, edge.anchor)
-                && !partner_at_target(anchor_row, target) {
+            if !map.contains(co_moving, edge.anchor) && !partner_at_target(anchor_row, target) {
                 return Error(AffinitySplit)
             }
         }
     }
     if let Some(deps) = map.get(c.hard_in, place) {
         for dep in deps {
-            if std.list.contains(co_moving, dep) {
+            if map.contains(co_moving, dep) {
                 continue
             }
             let Some(dep_row) = live_place_row(c, db, dep)? else {
@@ -201,14 +299,22 @@ fn check_move_affinity(
     Ok(())
 }
 
-fn resolve_single_move_affinity(
+/// Where the partners of `place` that do not move with it let it go.
+fn resolve_move_affinity(
     c: Control,
     db: store.Db,
     place: u64,
     row: PlaceRow,
+    co_moving: List[u64],
 ) -> Result[(Option[u64], Option[u64]), MoveError] waits {
     let mut required: Option[u64] = None
     let mut preferred: Option[u64] = None
+    if let Some(app) = birth_app(c, db, row)? {
+        if list.len(app.kernel.open_permits) == 0u64 {
+            return Error(AffinitySplit)
+        }
+        required = Some(app.kernel.open_permits[0].target_node)
+    }
     if let Some(edge) = view row.affinity {
         if is_hard_affinity(edge.kind) {
             if edge.anchor == 0u64 || edge.anchor == place {
@@ -236,6 +342,9 @@ fn resolve_single_move_affinity(
     }
     if let Some(deps) = map.get(c.hard_in, place) {
         for dep in deps {
+            if std.list.contains(co_moving, dep) {
+                continue
+            }
             let Some(dep_row) = live_place_row(c, db, dep)? else {
                 continue
             }
@@ -303,28 +412,45 @@ fn want_affinity_refused(
     Ok(false)
 }
 
+fn join_unit(
+    c: Control,
+    db: store.Db,
+    mut unit: List[u64],
+    mut seen: Map[u64, ()],
+    place: u64,
+) -> Result[(), MoveError] waits {
+    if !map.contains(seen, place) && option.is_some(live_place_row(c, db, place)?) {
+        map.insert(mut seen, place, ())
+        list.push(mut unit, place)
+    }
+    Ok(())
+}
+
+/// Every live Place that has to move together with `seed`: partners by hard affinity, and an App
+/// with the Places it created.
 pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64], MoveError] waits {
     let mut unit: List[u64] = list.new()
-    if option.is_none(live_place_row(c, db, seed)?) {
-        return Ok(take unit)
-    }
-    list.push(mut unit, seed)
+    let mut seen: Map[u64, ()] = map.new()
+    join_unit(c, db, mut unit, mut seen, seed)?
     let mut head = 0u64
     while head < list.len(unit) {
         let cur = unit[head]
         head += 1u64
         if let Some(edge) = map.get(c.hard_out, cur) {
-            if !std.list.contains(unit, edge.anchor)
-                && option.is_some(live_place_row(c, db, edge.anchor)?) {
-                list.push(mut unit, edge.anchor)
-            }
+            join_unit(c, db, mut unit, mut seen, edge.anchor)?
         }
         if let Some(deps) = map.get(c.hard_in, cur) {
             for dep in deps {
-                if !std.list.contains(unit, dep) && option.is_some(live_place_row(c, db, dep)?) {
-                    list.push(mut unit, dep)
-                }
+                join_unit(c, db, mut unit, mut seen, dep)?
             }
+        }
+        if let Some(row) = live_place_row(c, db, cur)? {
+            if let Some(app) = birth_app(c, db, row)? {
+                join_unit(c, db, mut unit, mut seen, app.kernel.place_id)?
+            }
+        }
+        for birth in app_births(c, db, cur)? {
+            join_unit(c, db, mut unit, mut seen, birth)?
         }
     }
     std.list.sort_ordered(mut unit)
@@ -397,52 +523,78 @@ fn commit_places(
     mut db: store.Db,
     rows: List[(u64, PlaceRow)],
 ) -> Result[(), MoveError] waits {
+    let ticket = write_places(
+        mut c,
+        mut db,
+        rows,
+        (),
+        fn(mut _tx, _e) -> Result[(), store.Error] {
+            Ok(())
+        },
+    )?
+    let _ = store.durable(mut db, ticket) ?=> |_| Storage
+    for entry in rows {
+        hold_moved(mut c, entry.0, clone(entry.1))
+    }
+    Ok(())
+}
+
+/// Serves a moved row that is durable.
+fn hold_moved(mut c: Control, place: u64, take row: PlaceRow) {
+    put_hot_row(mut c, place, take row)
+    set_sent_at(mut c, place, 0)
+}
+
+/// Writes the rows and `also` in one transaction. The caller makes it durable.
+fn write_places[E: inert](
+    mut c: Control,
+    mut db: store.Db,
+    rows: List[(u64, PlaceRow)],
+    env: E,
+    also: fn(mut store.Tx, E) -> Result[(), store.Error],
+) -> Result[store.Ticket, MoveError] waits {
     let tables = (store.copy_env(c.tables.places), store.copy_env(c.tables.removals))
     let ran = store.run(
         mut db,
         None,
-        (take tables, store.copy_env(rows)),
-        fn(mut tx, e) -> Result[List[(Option[PlaceRow], bool)], store.Error] {
-            let mut prevs: List[(Option[PlaceRow], bool)] = list.new()
-            for entry in e.1 {
-                let ended = option.is_some(store.fetch(tx, e.0.1, entry.0)?)
-                let old: Option[PlaceRow] = if ended {
-                    None
-                } else {
-                    store.fetch(tx, e.0.0, entry.0)?
+        ((also, store.copy_env(env)), take tables, store.copy_env(rows)),
+        fn(mut tx, e) -> Result[Option[List[Option[PlaceRow]]], store.Error] {
+            for entry in e.2 {
+                if option.is_some(store.fetch(tx, e.1.1, entry.0)?) {
+                    return Ok(None)
                 }
-                if !ended {
-                    let mut next = clone(entry.1)
-                    next.pool = held_pin(tx, e.0.0, entry.0, next.pool)?
-                    store.put(mut tx, e.0.0, entry.0, next)?
-                }
-                list.push(mut prevs, (take old, ended))
             }
-            Ok(take prevs)
+            let mut prevs: List[Option[PlaceRow]] = list.new()
+            for entry in e.2 {
+                list.push(mut prevs, store.fetch(tx, e.1.0, entry.0)?)
+                let mut next = clone(entry.1)
+                next.pool = held_pin(tx, e.1.0, entry.0, next.pool)?
+                store.put(mut tx, e.1.0, entry.0, next)?
+            }
+            (e.0.0)(mut tx, e.0.1)?
+            Ok(Some(take prevs))
         },
     )
         ?=> |_| Storage
-    let Committed(store.Done(value: take prevs, ticket, ..)) = take ran else {
+    let Committed(store.Done(value: take written, ticket, ..)) = take ran else {
         return Error(Storage)
     }
-    let _ = store.durable(mut db, ticket) ?=> |_| Storage
-    let mut i = 0u64
-    for entry in rows {
-        let (old, ended) = clone(prevs[i])
+    // A Place of the unit is being removed, so nothing was written.
+    let Some(prevs) = written else {
+        return Error(Busy)
+    }
+    for i in 0 .. list.len(rows) {
+        let (place, row) = view rows[i]
         if let Some(mut trace) = c.charge_trace {
-            trace_row(mut trace, entry.0, old, Put(clone(entry.1)), ended, AffinityWrite)
+            trace_row(mut trace, place, prevs[i], Put(clone(row)), false, AffinityWrite)
         }
-        if let Some(was) = old {
+        if let Some(was) = view prevs[i] {
             charge(mut c, was, false)
         }
-        if !ended {
-            charge(mut c, clone(entry.1), true)
-            put_hot_row(mut c, entry.0, clone(entry.1))
-            set_sent_at(mut c, entry.0, 0)
-        }
-        i += 1u64
+        charge(mut c, row, true)
     }
-    Ok(())
+    c.routes.version += 1
+    Ok(ticket)
 }
 
 pub fn request_co_move(
@@ -453,12 +605,28 @@ pub fn request_co_move(
     places: List[u64],
     target: u64,
 ) -> Result[List[(u64, fleet_kernel.move_kernel.Id16)], MoveError] waits {
+    let (take rows, take attempts) = prepare_co_move(mut c, mut d, mut db, hub, places, target)?
+    commit_places(mut c, mut db, rows)?
+    Ok(take attempts)
+}
+
+/// The rows that give every one of `places` a permit for `target`, for one commit.
+fn prepare_co_move(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    places: List[u64],
+    target: u64,
+) -> Result[(List[(u64, PlaceRow)], List[(u64, fleet_kernel.move_kernel.Id16)]), MoveError] waits {
     let mut unique: List[u64] = list.new()
+    let mut co_moving: Map[u64, ()] = map.new()
     for p in places {
         if p == 0u64 {
             return Error(UnknownPlace)
         }
-        if !std.list.contains(unique, p) {
+        if !map.contains(co_moving, p) {
+            map.insert(mut co_moving, p, ())
             list.push(mut unique, p)
         }
     }
@@ -495,7 +663,7 @@ pub fn request_co_move(
         if map.contains(c.upgrades, p) {
             return Error(UpgradeOpen)
         }
-        check_move_affinity(c, db, p, row, target, unique)?
+        check_move_affinity(c, db, p, row, target, co_moving)?
         let Some(
             next_demand,
         ) = combine_net_allowances(unit_demand, effective_net_allowances(row.net_allowances)) else {
@@ -515,7 +683,7 @@ pub fn request_co_move(
     }
     check_net_eligibility(c, target, seen.net, unit_demand)?
     if option.is_none(move_room(c, seen, unit_demand, cores, list.len(unique))) {
-        return Error(TargetFull)
+        return Error(no_room(c, target, seen.metadata_bytes, list.len(unique)))
     }
     for i in 0 .. list.len(prepared) {
         stage_move_head(mut c, mut prepared[i].1)?
@@ -535,7 +703,7 @@ pub fn request_co_move(
     }
     check_net_eligibility(c, target, seen2.net, unit_demand)?
     if option.is_none(move_room(c, seen2, unit_demand, cores, list.len(unique))) {
-        return Error(TargetFull)
+        return Error(no_room(c, target, seen2.metadata_bytes, list.len(unique)))
     }
     for p in unique {
         if !prepare_admits(c, db, p, target, seen2.incarnation)? {
@@ -553,8 +721,7 @@ pub fn request_co_move(
         )?
         list.push(mut attempts, (prepared[i].0, attempt))
     }
-    commit_places(mut c, mut db, prepared)?
-    Ok(take attempts)
+    Ok((take prepared, take attempts))
 }
 
 fn unit_demand_for(
@@ -605,23 +772,34 @@ fn unit_refusals(
 
 const NO_HOST_WORDS: String = "no other host can take it now"
 
-/// Keeps why a draining Place has not started to move, for the drain's status.
+/// Keeps why the Places of a draining unit have not started to move, for the drain's status.
+fn note_drain_wait(mut c: Control, unit: List[u64], why: String) {
+    for place in unit {
+        map.insert(mut c.drain_waits, place, clone(why))
+    }
+}
+
 fn note_drain_start(
     mut c: Control,
-    place: u64,
+    unit: List[u64],
     target: u64,
     failed: Option[MoveError],
 ) -> Result[(), MoveError] {
     match failed {
         None => {
-            let _ = map.remove(mut c.drain_waits, place)
+            for place in unit {
+                let _ = map.remove(mut c.drain_waits, place)
+            }
         },
         Some(why) => {
             if let Storage = why {
                 return Error(Storage)
             }
-            let kind = move_error_kind(why)
-            map.insert(mut c.drain_waits, place, "node \(target): \(kind)")
+            if let SlotsShort(missing) = why {
+                note_drain_wait(mut c, unit, slots_words(target, missing, list.len(unit)))
+                return Ok(())
+            }
+            note_drain_wait(mut c, unit, "node \(target): \(move_error_kind(why))")
         },
     }
     Ok(())
@@ -666,22 +844,64 @@ fn record_held_release(
     release_record(mut c, mut db, place, record, None)
 }
 
-/// Whether `target` has the release of every Place that moves with `place`. Asks for those it
+fn slots_words(node: u64, missing: u64, places: u64) -> String {
+    let noun = if missing == 1u64 {
+        "slot"
+    } else {
+        "slots"
+    }
+    "node \(node) needs \(missing) more Place \(noun) for the \(places) Places that move together"
+}
+
+/// Why no host takes the unit. Names the one that comes closest when only slots are missing.
+fn no_host_words(
+    c: Control,
+    hub: host_links.HostLinks,
+    leaving: u64,
+    places: u64,
+    refusals: List[MoveRefusal],
+) -> String {
+    let mut closest: Option[(u64, u64)] = None
+    for m in host_links.member_rows(hub) {
+        if m.node == leaving
+            || places < 2u64
+            || refused_by(refusals, m.node, placement_incarnation(c, m))
+            || !eligible(c, hub, m.node) {
+            continue
+        }
+        let Some(seen) = fresh_witness(c, hub, m.node) else {
+            continue
+        }
+        let missing = slots_missing(c, m.node, seen.metadata_bytes, places)
+        if missing == 0u64 {
+            continue
+        }
+        match closest {
+            Some((_, least)) if least <= missing => (),
+            None | Some(..) => {
+                closest = Some((m.node, missing))
+            },
+        }
+    }
+    match closest {
+        Some((node, missing)) => slots_words(node, missing, places),
+        None => string.from(NO_HOST_WORDS),
+    }
+}
+
+/// Whether `target` has the release of every Place in `moving`. Asks for those it
 /// does not have.
 fn drain_prepared(
     mut c: Control,
     mut db: store.Db,
     hub: host_links.HostLinks,
-    place: u64,
     moving: List[u64],
     target: u64,
 ) -> Result[bool, MoveError] waits {
     for p in moving {
         if let Some(open) = map.get(c.upgrades, p) {
-            map.insert(
-                mut c.drain_waits,
-                place, "node \(open.order.node) is installing a new release of the App",
-            )
+            let node = open.order.node
+            note_drain_wait(mut c, moving, "node \(node) is installing a new release of the App")
             return Ok(false)
         }
     }
@@ -691,7 +911,7 @@ fn drain_prepared(
             continue
         }
         if let Error(why) = prepare_start(mut c, mut db, hub, p, target) {
-            note_drain_start(mut c, place, target, Some(why))?
+            note_drain_start(mut c, moving, target, Some(why))?
             return Ok(false)
         }
     }
@@ -703,7 +923,7 @@ fn drain_prepared(
     }
     for p in moving {
         if !prepare_admits(c, db, p, target, incarnation)? {
-            map.insert(mut c.drain_waits, place, "preparing on node \(target)")
+            note_drain_wait(mut c, moving, "preparing on node \(target)")
             return Ok(false)
         }
     }
@@ -733,11 +953,16 @@ fn drain_start_step(
         if m.status != Draining {
             continue
         }
+        // The App stands for the Places it created.
+        if option.is_some(birth_app(c, db, row)?) {
+            continue
+        }
         let unit = hard_unit_places(c, db, place)?
         if list.len(unit) > 1u64 {
             let Some((unit_demand, cores)) = unit_demand_for(c, db, clone(unit))? else {
                 continue
             }
+            let refusals = unit_refusals(c, db, unit)?
             let Some(
                 target,
             ) = destination_for_unit(
@@ -748,20 +973,21 @@ fn drain_start_step(
                 list.len(unit),
                 unit_demand,
                 cores,
-                unit_refusals(c, db, unit)?,
+                refusals,
             ) else {
-                map.insert(mut c.drain_waits, place, NO_HOST_WORDS)
+                let why = no_host_words(c, hub, m.node, list.len(unit), refusals)
+                note_drain_wait(mut c, unit, why)
                 continue
             }
             drain_starts += 1
             c.drain_from = place
-            if !drain_prepared(mut c, mut db, hub, place, unit, target)? {
+            if !drain_prepared(mut c, mut db, hub, unit, target)? {
                 continue
             }
             let started = request_co_move(mut c, mut d, mut db, hub, unit, target)
             note_drain_start(
                 mut c,
-                place,
+                unit,
                 target,
                 match started {
                     Ok(_) => None,
@@ -783,18 +1009,18 @@ fn drain_start_step(
                 platform.operator.dedicated(row.core_allowances),
                 refusals_of(row),
             ) else {
-                map.insert(mut c.drain_waits, place, NO_HOST_WORDS)
+                note_drain_wait(mut c, unit, NO_HOST_WORDS)
                 continue
             }
             drain_starts += 1
             c.drain_from = place
-            if !drain_prepared(mut c, mut db, hub, place, [place], target)? {
+            if !drain_prepared(mut c, mut db, hub, unit, target)? {
                 continue
             }
             let started = request_move(mut c, mut d, mut db, hub, place, target)
             note_drain_start(
                 mut c,
-                place,
+                unit,
                 target,
                 match started {
                     Ok(_) => None,
