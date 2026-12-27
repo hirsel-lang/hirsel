@@ -12,6 +12,11 @@ Allocation and growth use the underlying list rules. Copying is explicit through
 `string.view_utf8(b)` checks a byte span in O(len) time. It returns a borrowed
 string over the same bytes on success and `None` for invalid UTF-8.
 
+`string.try_append_utf8(mut s, b)` appends `b` and returns `true` when `b` alone is valid UTF-8.
+Otherwise it returns `false` with `s` unchanged and allocates nothing. It never reads the text
+already in `s`, so building a text from many chunks takes linear time. Each chunk must end at a
+scalar boundary.
+
 `string.find` returns the first matching byte offset at or after the given start.
 It allocates nothing and takes O(remaining bytes + pattern bytes) in the worst case.
 `string.contains` uses the same search from byte zero. An empty pattern always matches.

@@ -314,7 +314,10 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   length, capacity and charge; a static `s` is copied into newly admitted storage of capacity
   equal to its length; a refused copy has not taken `s`. `string.from_utf8` returns its
   argument when it is not UTF-8. `string.view_utf8(b)` checks the same UTF-8 rules and returns
-  a text view anchored to `b`, or `None` for invalid input; it is `noalloc`. `string.make_ascii_upper(mut s)` and
+  a text view anchored to `b`, or `None` for invalid input; it is `noalloc`.
+  `string.try_append_utf8(mut s, b)` checks only `b`: it appends valid bytes as `string.push` does
+  and returns `true`, or returns `false` with `s` unchanged and nothing admitted. A scalar split
+  across two calls is not valid in either. `string.make_ascii_upper(mut s)` and
   `string.make_ascii_lower(mut s)` change `a`–`z` to `A`–`Z`, or the reverse, in place, and
   leave every other byte as it is, so `s` keeps its length and stays UTF-8 with no second
   check. For an owned `s` they admit nothing and cannot fail. A static `s` is first copied

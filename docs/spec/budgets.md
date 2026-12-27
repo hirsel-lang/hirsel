@@ -499,7 +499,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
 
   | operation | units | quantum | weight |
   |---|---|---|---|
-  | runtime array repeat `[value; count]`; `list.append`, `append_within`, `copy_from_slice`, `copy_within`, `fill`, `fill_within`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`; the text an interpolation makes and text copied into a document; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled, made or compared (both operands for a comparison) | 4096 | 0 |
+  | runtime array repeat `[value; count]`; `list.append`, `append_within`, `copy_from_slice`, `copy_within`, `fill`, `fill_within`, `fill_slice`, `compare_bytes`; `inline.copy_from_slice`, `copy_within`; `string.push`, `string.try_append_utf8`; the text an interpolation makes and text copied into a document; `==` and ordering on `List[u8]`, `String` and `Bytes` | bytes moved, filled, made or compared (both operands for a comparison) | 4096 | 0 |
   | a clone, at the call | the value's own bytes | 4096 | 0 |
   | a clone, for each sequence, `Bytes` or column set it copies | its element (row) bytes | 4096 | 0 |
   | a clone, for each such sequence whose elements own storage | its length | 4 | 0 |
@@ -511,7 +511,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | `std.data.decode`, source | input bytes if within `input_bytes`, otherwise zero | 1 | 0 |
   | `std.data.decode`, the value it returns | the rows of a clone for each sequence and box in it | 4096 or 4, as for the clone | 0 |
   | `int.parse` | input bytes | 16 | 0 |
-  | `string.from_utf8`, `view_utf8`, `is_utf8`, `validate_utf8` and the repairs (`append_utf8_lossy_bytes`, `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`), the ASCII prefix | input bytes | 256 | 0 |
+  | `string.from_utf8`, `view_utf8`, `try_append_utf8`, `is_utf8`, `validate_utf8` and the repairs (`append_utf8_lossy_bytes`, `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`), the ASCII prefix | input bytes | 256 | 0 |
   | the same functions, past the prefix | input bytes | 8 | 0 |
   | the UTF-8 repairs, the text they append | bytes appended in all | 4096 | 0 |
   | base64 encoding | input bytes | 8 | 0 |
