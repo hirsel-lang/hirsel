@@ -48,6 +48,7 @@ packed-tree:
 	cd $(OUT)
 	pin=$$(sha256sum packed | cut -d' ' -f1)
 	cp packed state/dedicated
+	mkdir -m 700 state/groups
 	mkdir -p state/groups/{A,B/data,C,I}
 	touch state/groups/{A/a,B/data/b,C/a,B/a,I/a}
 	(
