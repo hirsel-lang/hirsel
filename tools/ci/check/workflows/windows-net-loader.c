@@ -33,7 +33,7 @@ static unsigned queries, releases, created, closed, sends, waits, cleanups;
 static int last_error, loopback, task_guest, exec_guest, smoke, pipe_child;
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
-static int cores_guest, process_guest, console_guest, dirs_guest;
+static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
 static void check_parallel(void);
 static uint64_t ticks = 1;
 
@@ -641,7 +641,7 @@ struct fiber {
     void *arg;
 };
 static _Thread_local struct fiber root, *current;
-static unsigned fibers, deleted, switches, sleeps;
+static unsigned fibers, deleted, switches, sleeps, entropy_draws;
 
 static WIN void *convert_fiber(void *arg) {
     CHECK(!current && !arg);
@@ -798,7 +798,38 @@ static void *send_console(void *arg) {
     CHECK(!fn(0));
     return NULL;
 }
+static WIN void wall_clock(uint64_t *v) { *v = 116444736000000000 + ticks / 100; }
+static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsigned flags) {
+    static uint64_t state = 88172645463325252;
+    CHECK(!algorithm && flags == 2);
+    ++entropy_draws;
+    while (n--) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *to++ = state;
+    }
+    return 0;
+}
+static WIN void provided_finish(unsigned status) {
+    static const struct { const char *name; unsigned fibers, draws; int sleeps; } expected[] = {
+        {"Clock", 15, 0, 0}, {"Random", 8, 2, 0}, {"direct providers", 0, 2, 1},
+    };
+    int i = provided_guest - 1;
+    if (status) fprintf(stderr, "%s guest exit %u (%u fibers, %u sleeps)\n", expected[i].name, status, fibers, sleeps);
+    CHECK(!status && !live_blocks && deleted == fibers && fibers == expected[i].fibers);
+    CHECK(current == (fibers ? &root : NULL));
+    CHECK(entropy_draws == expected[i].draws && !!sleeps == expected[i].sleeps);
+    printf("Win64 %s: %u checks, %u switches, %u sleeps, %u entropy draws, %u/%u fibers deleted, %u live blocks\n",
+           expected[i].name, checks, switches, sleeps, entropy_draws, deleted, fibers, live_blocks);
+    exit(0);
+}
 static WIN void task_sleep(uint32_t ms) {
+    if (provided_guest) {
+        CHECK(ms && ms <= 3 && ++sleeps < 8);
+        ticks += (uint64_t)ms * 1000000;
+        return;
+    }
     if (console_guest && ms == 10) { usleep(10000); return; }
     if (cores_guest || console_guest || process_guest) {
         CHECK(ms == 1);
@@ -908,9 +939,16 @@ static WIN void direct_finish(unsigned status) {
     exit(0);
 }
 
-// The Dir law works on a real tree. Every opening call resolves the parent of
-// its path here and must stay below the grant, whatever the guest checked.
+// The Dir laws work on real trees. Every opening call resolves the parent of
+// its path here and must stay below a grant, whatever the guest checked.
 #define DIRS "target/windows-dirs"
+#define SCOPED "target/windows-scoped/home/.config/hirsel-smoke"
+#define SCOPED_STATE "target/windows-scoped/state/hirsel-smoke"
+static const struct { const char *guest, *host, *grant; } dir_mounts[] = {
+    {"target\\windows-dirs", DIRS, DIRS},
+    {"C:\\Users\\smoke", "target/windows-scoped/home", "target/windows-scoped/home"},
+    {"D:\\state", "target/windows-scoped/state", SCOPED_STATE},
+};
 #define FILE_BASE 0x1000
 static unsigned files, files_closed, finds, finds_closed, link_looks;
 static int dos_error(void) {
@@ -919,21 +957,34 @@ static int dos_error(void) {
     return 0;
 }
 static char *native_path(const char *path, char *out, int opening) {
-    size_t n = strlen(path);
-    CHECK(n < PATH_MAX && !strchr(path, '/') && !strstr(path, ".."));
-    for (size_t i = 0; i <= n; ++i) out[i] = path[i] == '\\' ? '/' : path[i];
-    CHECK(!strncmp(out, DIRS, sizeof DIRS - 1) && (!out[sizeof DIRS - 1] || out[sizeof DIRS - 1] == '/'));
-    if (opening && strcmp(out, DIRS)) {
+    size_t n = strlen(path), at = scoped_guest ? path[0] == 'D' ? 2 : 1 : 0, cut = strlen(dir_mounts[at].guest);
+    CHECK(n < 1024 && !strchr(path, '/') && !strstr(path, ".."));
+    CHECK(!strncmp(path, dir_mounts[at].guest, cut) && (!path[cut] || path[cut] == '\\'));
+    strcpy(out, dir_mounts[at].host);
+    size_t base = strlen(out);
+    for (size_t i = cut; i <= n; ++i) out[base + i - cut] = path[i] == '\\' ? '/' : path[i];
+    if (opening && out[base]) {
         char parent[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
         strcpy(parent, out);
         *strrchr(parent, '/') = 0;
-        CHECK(realpath(DIRS, root));
+        CHECK(realpath(dir_mounts[at].grant, root));
         if (realpath(parent, real)) {
             size_t length = strlen(root);
             CHECK(!strncmp(real, root, length) && (!real[length] || real[length] == '/'));
         }
     }
     return out;
+}
+// The configuration base is relative, so it must be ignored for the profile.
+static WIN unsigned scoped_variable(const char *name, char *out, unsigned size) {
+    const char *value = !strcmp(name, "XDG_CONFIG_HOME") ? "target\\windows-scoped" :
+                        !strcmp(name, "USERPROFILE") ? "C:\\Users\\smoke" :
+                        !strcmp(name, "XDG_STATE_HOME") ? "D:/state/" : NULL;
+    if (!value) { CHECK(!strcmp(name, "HOME")); last_error = 203; return 0; }
+    size_t n = strlen(value);
+    if (n >= size) return n + 1;
+    strcpy(out, value);
+    return n;
 }
 static unsigned dos_attributes(const char *path, const struct stat *st) {
     struct stat target;
@@ -1055,19 +1106,25 @@ static WIN int dir_mark(const char *path, unsigned attributes) {
     struct stat st;
     return !lstat(native_path(path, name, 1), &st) || dos_error();
 }
-static WIN void dir_finish(unsigned status) {
-    if (status) fprintf(stderr, "Dir guest exit %u (error %d)\n", status, last_error);
-    CHECK(!status && files > 100 && finds >= 2 && link_looks);
-    CHECK(files_closed == files && finds_closed == finds && !live_blocks);
+static unsigned entries_left(const char *path) {
     struct dirent *e;
     unsigned left = 0;
-    DIR *d = opendir(DIRS);
+    DIR *d = opendir(path);
     CHECK(d);
     while ((e = readdir(d))) left += strcmp(e->d_name, ".") && strcmp(e->d_name, "..");
     closedir(d);
-    CHECK(left == 1 && !access("target/windows-secret", F_OK));
-    printf("Win64 Dir views: %u checks, %u/%u files closed, %u/%u listings closed, %u live blocks\n",
-           checks, files_closed, files, finds_closed, finds, live_blocks);
+    return left;
+}
+static WIN void dir_finish(unsigned status) {
+    if (status) fprintf(stderr, "Dir guest exit %u (error %d)\n", status, last_error);
+    CHECK(!status && link_looks && files_closed == files && finds_closed == finds && !live_blocks);
+    if (scoped_guest) {
+        CHECK(files > 20 && !entries_left(SCOPED) && entries_left(SCOPED_STATE) == 1);
+        CHECK(entries_left("target/windows-scoped") == 3 && entries_left("target/windows-scoped/home") == 1);
+    } else CHECK(files > 100 && finds >= 2 && entries_left(DIRS) == 1);
+    CHECK(!access(scoped_guest ? "target/windows-scoped/windows-secret" : "target/windows-secret", F_OK));
+    printf("Win64 %s: %u checks, %u/%u files closed, %u/%u listings closed, %u live blocks\n",
+           scoped_guest ? "scoped Dirs" : "Dir views", checks, files_closed, files, finds_closed, finds, live_blocks);
     exit(0);
 }
 
@@ -1087,6 +1144,7 @@ static void *thunk(const char *name) {
         {"DeleteFileA", dir_unlink}, {"MoveFileExA", dir_move}, {"SetFileAttributesA", dir_mark},
         {"GetLastError", error}, {"ExitProcess", dir_finish},
     };
+    if (scoped_guest && !strcmp(name, "GetEnvironmentVariableA")) return scoped_variable;
     if (dirs_guest)
         for (size_t i = 0; i < sizeof dir_imports / sizeof *dir_imports; ++i)
             if (!strcmp(name, dir_imports[i].name)) return dir_imports[i].fn;
@@ -1096,6 +1154,12 @@ static void *thunk(const char *name) {
     if (!strcmp(name, "SetConsoleCtrlHandler")) return set_console;
     if (!strcmp(name, "AcquireSRWLockExclusive")) return acquire;
     if (!strcmp(name, "ReleaseSRWLockExclusive")) return release_lock;
+    if (provided_guest) {
+        if (!strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock;
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "Sleep")) return task_sleep;
+        if (!strcmp(name, "ExitProcess")) return provided_finish;
+    }
     static const struct { const char *name; void *fn; } task_imports[] = {
         {"ConvertThreadToFiber", convert_fiber}, {"CreateFiber", create_fiber},
         {"SwitchToFiber", switch_fiber}, {"DeleteFiber", delete_fiber},
@@ -1168,8 +1232,15 @@ int main(int argc, char **argv) {
         console_guest = !strcmp(argv[1], "--ctrl-c") ? 1 : !strcmp(argv[1], "--break") ? 2 : 3;
         task_guest = 1;
         argv++;
+    } else if (argc == 3 && (!strcmp(argv[1], "--clock") || !strcmp(argv[1], "--random") || !strcmp(argv[1], "--provided"))) {
+        provided_guest = !strcmp(argv[1], "--clock") ? 1 : !strcmp(argv[1], "--random") ? 2 : 3;
+        task_guest = provided_guest < 3;
+        argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--dirs")) {
         dirs_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--scoped")) {
+        dirs_guest = scoped_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--net")) {
         loopback = 1;

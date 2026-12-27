@@ -14,7 +14,13 @@ const FN_SERVED_RESTRICT: u64 = 200
 
 const FN_SERVED_DROP: u64 = 201
 
-const FN_DIRS_END: u64 = 202
+const FN_DOS_DEVICE: u64 = 202
+
+const FN_DIR_ENSURE: u64 = 203
+
+const FN_DIR_SCOPED: u64 = 204
+
+const FN_DIRS_END: u64 = 205
 
 const VIEW_RIGHTS: u64 = 0x3fe00000000
 
@@ -54,6 +60,9 @@ fn win_dir_functions(mut functions: List[Win64DirectFunction]) -> Result[(), Str
     ir.push(mut functions, win_served_dir()?)
     ir.push(mut functions, win_served_restrict()?)
     ir.push(mut functions, win_served_drop()?)
+    ir.push(mut functions, win_dos_device()?)
+    ir.push(mut functions, win_dir_ensure()?)
+    ir.push(mut functions, win_dir_scoped()?)
     if list.len(functions) != FN_DIRS_END {
         return Error("unexpected Win32 runtime size after directory functions")
     }
@@ -71,6 +80,143 @@ fn win_view_grant(mode: native.DirAccess, rights: u32) -> u64 {
     } else {
         access | VIEW_INSPECT | (int.widen(rights) * 0x200000000)
     }
+}
+
+type WinDirGrant: key = GrantedPath(u64, String) | GrantedScope(u64, List[(String, String)])
+
+// A view right that Win64 cannot serve is refused here, not at its first use.
+fn win_dir_grant(
+    spec: native.DirSpec,
+    path: String,
+    dir_views: bool,
+) -> Result[WinDirGrant, String] {
+    let launcher =
+        "directory grant needs the launcher, which target x86_64-pc-windows-msvc does not have"
+    let cwd = if dir_views {
+        VIEW_CWD
+    } else {
+        0u64
+    }
+    match spec {
+        native.Literal(
+            native.ReadOnly,
+        ) => Ok(GrantedPath(win_view_grant(native.ReadOnly, 0), ir.dup(path))),
+        native.Literal(
+            native.ReadWrite,
+        ) => Ok(GrantedPath(win_view_grant(native.ReadWrite, 0) | cwd, ir.dup(path))),
+        native.ViewDirectory(mode, rights) => {
+            let names = native.directory_rights(rights)
+            for name in view names {
+                if name != "read_link_data"
+                    && name != "classify_executable"
+                    && name != "discover_cwd" {
+                    return Error(
+                        "directory view right \(name) is not supported on target x86_64-pc-windows-msvc",
+                    )
+                }
+            }
+            Ok(GrantedPath(win_view_grant(mode, rights), ir.dup(path)))
+        },
+        native.ScopedDirectory => {
+            let Some(Ok(_)) = native.parse_scoped_dir(path) else {
+                return Error("invalid scoped directory grant for target x86_64-pc-windows-msvc")
+            }
+            for (
+                form,
+                variable,
+                below,
+            ) in [
+                ("xdg-config:", "XDG_CONFIG_HOME", "\\.config\\"),
+                ("xdg-cache:", "XDG_CACHE_HOME", "\\.cache\\"),
+                ("xdg-data:", "XDG_DATA_HOME", "\\.local\\share\\"),
+                ("xdg-state:", "XDG_STATE_HOME", "\\.local\\state\\"),
+            ] {
+                if let Some(app) = string.strip_prefix(path, form) {
+                    if win_unusable_name(app) {
+                        return Error(
+                            "directory grant \(path) does not name a directory on target x86_64-pc-windows-msvc",
+                        )
+                    }
+                    let home = ir.cat2(below, app)
+                    return Ok(GrantedScope(
+                        win_view_grant(native.ReadWrite, 0) | cwd,
+                        [
+                            (string.from(variable), ir.cat2("\\", app)),
+                            (string.from("HOME"), ir.dup(home)),
+                            (string.from("USERPROFILE"), take home),
+                        ],
+                    ))
+                }
+            }
+            Error("invalid scoped directory grant for target x86_64-pc-windows-msvc")
+        },
+        native.InstalledDirectory
+            | native.InstalledView(..) => Error(ir.cat2("an installed ", launcher)),
+        native.LaunchDirectory(_) => Error(ir.cat2("a launch ", launcher)),
+    }
+}
+
+// Names Win32 resolves to a device whatever directory they are given in. The
+// last forms are the superscript digits in Windows-1252 and in UTF-8.
+fn win_device_names() -> List[Bytes] {
+    let mut names: List[Bytes] = [b"CON", b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"]
+    let digits: List[
+        Bytes,
+    ] = [
+        b"1",
+        b"2",
+        b"3",
+        b"4",
+        b"5",
+        b"6",
+        b"7",
+        b"8",
+        b"9",
+        b"\xb9",
+        b"\xb2",
+        b"\xb3",
+        b"\xc2\xb9",
+        b"\xc2\xb2",
+        b"\xc2\xb3",
+    ]
+    for port in [b"COM", b"LPT"] {
+        for digit in digits {
+            let mut name: Bytes = ir.empty_list()
+            ir.put_bytes(mut name, port)
+            ir.put_bytes(mut name, digit)
+            ir.push(mut names, take name)
+        }
+    }
+    names
+}
+
+// An application name is ASCII, so only its case and its extension differ.
+fn win_unusable_name(app: String) -> bool {
+    let raw = string.as_bytes(app)
+    let mut stem: Bytes = ir.empty_list()
+    for b in raw {
+        if b == 46 {
+            break
+        }
+        ir.push(
+            mut stem,
+            if b >= 97 && b <= 122 {
+                b - 32
+            } else {
+                b
+            },
+        )
+    }
+    if raw[list.len(raw) - 1] == 46 {
+        return true
+    }
+    let names = win_device_names()
+    for name in view names {
+        if name == stem {
+            return true
+        }
+    }
+    false
 }
 
 // (Win32 handle, six words [kind, size, blocks, inode, device, modified]).
@@ -733,7 +879,237 @@ fn win_served_drop() -> Result[Win64DirectFunction, String] {
     net_imm(mut a, machine.RAX, 0)
     net_jump(mut a, done)
     net_place(mut a, handle)
+    // A clock without its hand stands still until its provider ends.
+    clock_if_virtual(mut a, machine.RCX, done)
     net_call(mut a, FN_FILE_CLOSE)
     net_place(mut a, done)
     net_finish(take a, "served_drop")
+}
+
+// (component, its end) -> whether Win32 would open a device for it. The name
+// before the first dot decides, without its trailing spaces and in any case.
+fn win_dos_device() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], 0, 0)?
+    let ended = net_label(mut a)
+    let plain = net_label(mut a)
+    let device = net_label(mut a)
+    let done = net_label(mut a)
+    net_imm(mut a, machine.R8, 0)
+    net_imm(mut a, machine.R9, 0)
+    let next = net_here(mut a)
+    let upper = net_label(mut a)
+    let letter = net_label(mut a)
+    net_branch_rr(mut a, machine.RCX, machine.RDX, CC_E, ended)
+    net_byte(mut a, machine.RAX, machine.RCX, 0)
+    emit_add_imm32(mut a.code, machine.RCX, 1)
+    net_branch_imm(mut a, machine.RAX, 46, CC_E, ended)
+    net_branch_imm(mut a, machine.RAX, 32, CC_NE, letter)
+    net_imm(mut a, machine.R9, 1)
+    net_jump(mut a, next)
+    net_place(mut a, letter)
+    net_branch_zero(mut a, machine.R9, CC_NE, plain)
+    net_branch_imm(mut a, machine.RAX, 97, CC_B, upper)
+    net_branch_imm(mut a, machine.RAX, 122, CC_A, upper)
+    emit_add_imm32(mut a.code, machine.RAX, -32)
+    net_place(mut a, upper)
+    // The longest name has seven bytes, so an eighth can never match.
+    net_mov(mut a, machine.R10, machine.R8)
+    emit_shr_imm8(mut a.code, machine.R10, 48)
+    net_branch_zero(mut a, machine.R10, CC_NE, plain)
+    emit_shl_imm8(mut a.code, machine.R8, 8)
+    net_op(mut a, OP_OR, machine.R8, machine.RAX)
+    net_jump(mut a, next)
+    net_place(mut a, ended)
+    let names = win_device_names()
+    for name in view names {
+        let mut word = 0u64
+        for b in name {
+            word = word * 256 + int.widen(b)
+        }
+        net_imm(mut a, machine.R10, word)
+        net_branch_rr(mut a, machine.R8, machine.R10, CC_E, device)
+    }
+    net_place(mut a, plain)
+    net_imm(mut a, machine.RAX, 0)
+    net_jump(mut a, done)
+    net_place(mut a, device)
+    net_imm(mut a, machine.RAX, 1)
+    net_place(mut a, done)
+    net_finish(take a, "dos_device")
+}
+
+// (path header) -> 0 or an error. Creates what is missing of a writable grant,
+// one component at a time below its nearest existing ancestor. A component
+// that appears meanwhile must be a real directory. The grant refuses the paths
+// this leaves alone.
+fn win_dir_ensure() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RSI, machine.R12, machine.R13], 1088, 4)?
+    let ready = net_label(mut a)
+    let failed = net_label(mut a)
+    let exists = net_label(mut a)
+    let refused = net_label(mut a)
+    net_load(mut a, machine.R10, machine.RCX, 0)
+    net_load(mut a, machine.R11, machine.RCX, 8)
+    net_branch_zero(mut a, machine.R11, CC_E, ready)
+    net_branch_imm(mut a, machine.R11, 900, CC_A, ready)
+    net_local(mut a, machine.RSI, 1088)
+    net_mov(mut a, machine.R12, machine.RSI)
+    let copied = net_here(mut a)
+    let kept = net_label(mut a)
+    net_byte(mut a, machine.RAX, machine.R10, 0)
+    net_branch_zero(mut a, machine.RAX, CC_E, ready)
+    net_branch_imm(mut a, machine.RAX, 47, CC_NE, kept)
+    net_imm(mut a, machine.RAX, 92)
+    net_place(mut a, kept)
+    emit_store_mem(mut a.code, machine.R12, 0, machine.RAX, 1)
+    emit_add_imm32(mut a.code, machine.R10, 1)
+    emit_add_imm32(mut a.code, machine.R12, 1)
+    emit_add_imm32(mut a.code, machine.R11, -1)
+    net_branch_zero(mut a, machine.R11, CC_NE, copied)
+    net_mov(mut a, machine.R13, machine.R12)
+
+    // Cut components off the end until what is left exists.
+    let shorter = net_here(mut a)
+    win32_put_byte(mut a, machine.R12, 0, 0)
+    net_mov(mut a, machine.RCX, machine.RSI)
+    net_imm(mut a, machine.RDX, 0)
+    net_local(mut a, machine.R8, 48)
+    net_import(mut a, DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A)
+    let absent = net_label(mut a)
+    win32_bool_failed(mut a, absent)
+    net_jump(mut a, exists)
+    net_place(mut a, absent)
+    net_call(mut a, FN_WIN32_ERRNO)
+    net_branch_imm(mut a, machine.RAX, -2, CC_NE, failed)
+    let back = net_here(mut a)
+    emit_add_imm32(mut a.code, machine.R12, -1)
+    net_branch_rr(mut a, machine.R12, machine.RSI, CC_E, exists)
+    net_byte(mut a, machine.RAX, machine.R12, 0)
+    net_branch_imm(mut a, machine.RAX, 92, CC_NE, back)
+    net_jump(mut a, shorter)
+
+    // Every cut left a NUL, which now ends the next component to make.
+    net_place(mut a, exists)
+    let make = net_here(mut a)
+    let relative = net_label(mut a)
+    net_branch_rr(mut a, machine.R12, machine.R13, CC_E, ready)
+    net_branch_rr(mut a, machine.R12, machine.RSI, CC_E, relative)
+    win32_put_byte(mut a, machine.R12, 0, 92)
+    net_place(mut a, relative)
+    let scan = net_here(mut a)
+    emit_add_imm32(mut a.code, machine.R12, 1)
+    net_byte(mut a, machine.RAX, machine.R12, 0)
+    net_branch_zero(mut a, machine.RAX, CC_NE, scan)
+    net_mov(mut a, machine.RCX, machine.RSI)
+    net_imm(mut a, machine.RDX, 0)
+    net_import(mut a, DIRECT_IAT_CREATE_DIRECTORY_A)
+    let taken = net_label(mut a)
+    let made = net_label(mut a)
+    win32_bool_failed(mut a, taken)
+    net_jump(mut a, made)
+    net_place(mut a, taken)
+    net_call(mut a, FN_WIN32_ERRNO)
+    net_branch_imm(mut a, machine.RAX, -17, CC_NE, failed)
+    net_place(mut a, made)
+    net_mov(mut a, machine.RCX, machine.RSI)
+    net_imm(mut a, machine.RDX, 0)
+    net_local(mut a, machine.R8, 48)
+    net_import(mut a, DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A)
+    let gone = net_label(mut a)
+    win32_bool_failed(mut a, gone)
+    net_local(mut a, machine.R8, 48)
+    emit_load_mem(mut a.code, machine.RAX, machine.R8, 0, 4, false)
+    net_imm(mut a, machine.RCX, 0x410)
+    net_op(mut a, OP_AND, machine.RAX, machine.RCX)
+    net_branch_imm(mut a, machine.RAX, 0x10, CC_E, make)
+    net_jump(mut a, refused)
+    net_place(mut a, gone)
+    net_call(mut a, FN_WIN32_ERRNO)
+    net_jump(mut a, failed)
+    net_place(mut a, refused)
+    net_imm(mut a, machine.RAX, 0xffffffffffffffec) // -ENOTDIR
+    net_jump(mut a, failed)
+    net_place(mut a, ready)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, failed)
+    net_finish(take a, "dir_ensure")
+}
+
+// (variable, the path below its value) -> the Dir, an error, or 0 when the
+// variable gives no absolute base. A drive or share path is absolute. Device
+// and verbatim paths are not a user's directory.
+fn win_dir_scoped() -> Result[Win64DirectFunction, String] {
+    let limit = 700u64
+    let mut a = net_begin([machine.RBX, machine.RSI, machine.R12], 1064, 4)?
+    let none = net_label(mut a)
+    let share = net_label(mut a)
+    let based = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RDX)
+    net_local(mut a, machine.RDX, 1064)
+    net_imm(mut a, machine.R8, limit)
+    net_import(mut a, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    net_branch_zero(mut a, machine.RBX, CC_E, none)
+    let long = net_label(mut a)
+    net_branch_imm(mut a, machine.RBX, int.truncate::[u64, i32](limit), CC_AE, long)
+    net_local(mut a, machine.RSI, 1064)
+    net_byte(mut a, machine.RAX, machine.RSI, 1)
+    net_branch_imm(mut a, machine.RAX, 58, CC_NE, share)
+    net_byte(mut a, machine.RAX, machine.RSI, 2)
+    net_branch_imm(mut a, machine.RAX, 92, CC_E, based)
+    net_branch_imm(mut a, machine.RAX, 47, CC_E, based)
+    net_jump(mut a, none)
+    net_place(mut a, share)
+    for at in [0i64, 1i64] {
+        let slash = net_label(mut a)
+        net_byte(mut a, machine.RAX, machine.RSI, at)
+        net_branch_imm(mut a, machine.RAX, 92, CC_E, slash)
+        net_branch_imm(mut a, machine.RAX, 47, CC_NE, none)
+        net_place(mut a, slash)
+    }
+    net_byte(mut a, machine.RAX, machine.RSI, 2)
+    for bad in [0i32, 46i32, 47i32, 63i32, 92i32] {
+        net_branch_imm(mut a, machine.RAX, bad, CC_E, none)
+    }
+    net_place(mut a, based)
+    net_mov(mut a, machine.R10, machine.RSI)
+    net_op(mut a, OP_ADD, machine.R10, machine.RBX)
+    // The path below starts with its own separator.
+    let trim = net_here(mut a)
+    let cut = net_label(mut a)
+    let trimmed = net_label(mut a)
+    net_byte(mut a, machine.RAX, machine.R10, -1)
+    net_branch_imm(mut a, machine.RAX, 92, CC_E, cut)
+    net_branch_imm(mut a, machine.RAX, 47, CC_NE, trimmed)
+    net_place(mut a, cut)
+    emit_add_imm32(mut a.code, machine.R10, -1)
+    net_jump(mut a, trim)
+    net_place(mut a, trimmed)
+    let copying = net_here(mut a)
+    let copied = net_label(mut a)
+    net_byte(mut a, machine.RAX, machine.R12, 0)
+    net_branch_zero(mut a, machine.RAX, CC_E, copied)
+    emit_store_mem(mut a.code, machine.R10, 0, machine.RAX, 1)
+    emit_add_imm32(mut a.code, machine.R10, 1)
+    emit_add_imm32(mut a.code, machine.R12, 1)
+    net_jump(mut a, copying)
+    net_place(mut a, copied)
+    net_op(mut a, OP_SUB, machine.R10, machine.RSI)
+    net_local(mut a, machine.RBX, 32)
+    net_store(mut a, machine.RBX, 0, machine.RSI)
+    net_store(mut a, machine.RBX, 8, machine.R10)
+    net_store_imm(mut a, machine.RBX, 16, 0)
+    net_mov(mut a, machine.RCX, machine.RBX)
+    net_call(mut a, FN_DIR_ENSURE)
+    net_branch_zero(mut a, machine.RAX, CC_S, done)
+    net_mov(mut a, machine.RCX, machine.RBX)
+    net_imm(mut a, machine.RDX, 0)
+    net_call(mut a, FN_DIR_GRANT)
+    net_jump(mut a, done)
+    win32_error(mut a, long, 36, done)
+    net_place(mut a, none)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "dir_scoped")
 }

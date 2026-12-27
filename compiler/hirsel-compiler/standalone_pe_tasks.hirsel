@@ -306,7 +306,7 @@ fn win_task_functions(mut functions: List[Win64DirectFunction]) -> Result[(), St
 // Fiber records begin with the IR context (STEP_WORD lives at +16). Suspended
 // fibers keep their wait arguments on their own stacks or in these records.
 // Only the running fiber is absent from the FIFO, except during dispatch.
-const TASK_REC_BYTES: u64 = 168
+const TASK_REC_BYTES: u64 = 176
 
 const T_FIBER: i64 = 0
 
@@ -350,6 +350,9 @@ const T_CORES: i64 = 152
 
 const T_CELLS: i64 = 160
 
+// The clock T_DEADLINE is on.
+const T_CLOCK: i64 = 168
+
 const T_READY: i32 = 0
 
 const T_DONE: i32 = 1
@@ -364,9 +367,16 @@ const T_SLEEP: i32 = 5
 
 const T_STOP: i32 = 6
 
-const T_READ: i32 = 7
+// Waits for a provided clock's wall time to reach T_TARGET.
+const T_WALL: i32 = 7
 
-const T_WRITE: i32 = 8
+// Waits for the run to go idle. T_TARGET is 0, or 1 to wait for a deadline too.
+const T_IDLE: i32 = 8
+
+// Socket waits stay highest.
+const T_READ: i32 = 9
+
+const T_WRITE: i32 = 10
 
 const CH_CAP: i64 = 0
 
@@ -613,7 +623,11 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.RAX, T_READ, CC_AE, socket)
     let stop = net_label(mut a)
     let external = net_label(mut a)
+    let wall = net_label(mut a)
+    let idler = net_label(mut a)
     net_branch_imm(mut a, machine.RAX, T_STOP, CC_E, stop)
+    net_branch_imm(mut a, machine.RAX, T_WALL, CC_E, wall)
+    net_branch_imm(mut a, machine.RAX, T_IDLE, CC_E, idler)
     net_branch_imm(mut a, machine.RAX, T_SLEEP, CC_E, timer)
     net_branch_imm(mut a, machine.RAX, T_JOIN, CC_E, joined)
     net_load(mut a, machine.R11, machine.R10, CH_CLOSED)
@@ -634,6 +648,11 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_imm(mut a, machine.RDX, 0)
     net_call(mut a, FN_PROCESS_STATE)
     net_branch_zero(mut a, machine.RAX, CC_NE, ready)
+    // Without pool threads only a task here can fire a provided Process.
+    net_load(mut a, machine.RAX, machine.R13, T_TARGET)
+    net_branch_imm(mut a, machine.RAX, 1, CC_E, external)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_TLS)
+    net_branch_zero(mut a, machine.RAX, CC_E, next)
     net_place(mut a, external)
     // Recheck external publishers within a millisecond even in a mixed select.
     net_call(mut a, FN_MONO_NS)
@@ -641,6 +660,17 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     emit_add_imm32(mut a.code, machine.RBX, 1000000)
     let deadline = net_label(mut a)
     net_jump(mut a, deadline)
+    net_place(mut a, wall)
+    net_mov(mut a, machine.RBX, machine.R10)
+    net_imm(mut a, machine.RCX, 10)
+    net_load(mut a, machine.RDX, machine.R13, T_CLOCK)
+    net_call(mut a, FN_CLOCK_READ)
+    net_branch_rr(mut a, machine.RAX, machine.RBX, CC_AE, ready)
+    net_jump(mut a, next)
+    net_place(mut a, idler)
+    net_load(mut a, machine.R11, machine.R13, T_CLOCK)
+    cell_find(mut a, machine.R11, ready)
+    net_jump(mut a, next)
     net_place(mut a, socket)
     net_imm(mut a, machine.RSI, 1)
     net_jump(mut a, timer)
@@ -651,8 +681,12 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_place(mut a, timer)
     net_load(mut a, machine.RBX, machine.R13, T_DEADLINE)
     net_branch_zero(mut a, machine.RBX, CC_E, next)
-    net_call(mut a, FN_MONO_NS)
+    net_load(mut a, machine.RCX, machine.R13, T_CLOCK)
+    net_call(mut a, FN_CLOCK_NOW)
     net_branch_rr(mut a, machine.RAX, machine.RBX, CC_AE, ready)
+    // A provided clock moves only when a task here moves it.
+    net_load(mut a, machine.R10, machine.R13, T_CLOCK)
+    clock_if_virtual(mut a, machine.R10, next)
     net_place(mut a, deadline)
     let earliest = net_label(mut a)
     net_branch_zero(mut a, machine.R15, CC_E, earliest)
@@ -673,6 +707,29 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_place(mut a, no_sockets)
     let timed = net_label(mut a)
     net_branch_zero(mut a, machine.R15, CC_NE, timed)
+    // Nothing outside the run can wake a task, so tell a task waiting for that.
+    let deadlock = net_label(mut a)
+    let idling = net_label(mut a)
+    let quiet = net_label(mut a)
+    net_call(mut a, FN_TASK_LOCAL)
+    net_load(mut a, machine.R13, machine.R10, 8)
+    let seek = net_here(mut a)
+    net_branch_zero(mut a, machine.R13, CC_E, deadlock)
+    net_load(mut a, machine.RAX, machine.R13, T_STATE)
+    net_branch_imm(mut a, machine.RAX, T_IDLE, CC_NE, idling)
+    net_load(mut a, machine.RAX, machine.R13, T_TARGET)
+    net_branch_zero(mut a, machine.RAX, CC_E, quiet)
+    net_load(mut a, machine.RCX, machine.R13, T_CLOCK)
+    net_call(mut a, FN_CLOCK_PENDING)
+    net_branch_zero(mut a, machine.RAX, CC_NE, quiet)
+    net_place(mut a, idling)
+    net_load(mut a, machine.R13, machine.R13, T_NEXT)
+    net_jump(mut a, seek)
+    net_place(mut a, quiet)
+    net_store_imm(mut a, machine.R13, T_TARGET, 2)
+    net_store_imm(mut a, machine.R13, T_STATE, 0)
+    net_jump(mut a, scan)
+    net_place(mut a, deadlock)
     // No runnable fiber and no possible wakeup.
     net_imm(mut a, machine.RCX, 101)
     net_import(mut a, DIRECT_IAT_EXIT_PROCESS)
@@ -712,8 +769,9 @@ fn win_task_schedule() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "task_schedule")
 }
 
-fn task_park(mut a: NetCode, state: i32, target: u8, deadline: u8) {
+fn task_park(mut a: NetCode, state: i32, target: u8, deadline: u8, clock: u8) {
     task_current(mut a, machine.R10)
+    net_store(mut a, machine.R10, T_CLOCK, clock)
     net_store(mut a, machine.R10, T_TARGET, target)
     net_store(mut a, machine.R10, T_DEADLINE, deadline)
     net_store_imm(
@@ -741,22 +799,9 @@ fn task_if_active(mut a: NetCode, active: u64) {
 }
 
 fn win_task_wait_until() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.R12], 0, 4)?
-    let aborted = net_label(mut a)
-    let done = net_label(mut a)
-    net_mov(mut a, machine.R12, machine.RCX)
-    let check = net_here(mut a)
-    task_if_cancelled(mut a, aborted)
-    net_call(mut a, FN_MONO_NS)
-    net_branch_rr(mut a, machine.RAX, machine.R12, CC_AE, done)
-    task_park(mut a, T_SLEEP, machine.R12, machine.R12)
-    net_jump(mut a, check)
-    net_place(mut a, aborted)
-    net_imm(mut a, machine.RAX, 7)
+    let mut a = net_begin([], 0, 4)?
     net_imm(mut a, machine.RDX, 0)
-    task_exit(mut a)
-    net_place(mut a, done)
-    net_imm(mut a, machine.RAX, 0)
+    net_call(mut a, FN_CLOCK_WAIT)
     net_finish(take a, "task_wait_until")
 }
 
@@ -924,7 +969,7 @@ fn win_task_join(poll: bool, drop_result: bool) -> Result[Win64DirectFunction, S
         net_jump(mut a, done)
     } else {
         net_imm(mut a, machine.R9, 0)
-        task_park(mut a, T_JOIN, machine.R12, machine.R9)
+        task_park(mut a, T_JOIN, machine.R12, machine.R9, machine.R9)
         net_jump(mut a, check)
     }
     net_place(mut a, consume)
@@ -1018,7 +1063,7 @@ fn win_task_channel_new() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.R14, machine.R9)
     net_branch_zero(mut a, machine.R12, CC_NE, valid)
     net_mov(mut a, machine.RCX, machine.R8)
-    task_builtin(mut a, 1)
+    task_builtin(mut a, CAUSE_BOUNDS)
     net_place(mut a, valid)
     net_mov(mut a, machine.RAX, machine.R12)
     net_load(mut a, machine.R10, machine.R13, 16)
@@ -1102,12 +1147,17 @@ fn task_ring(mut a: NetCode, cursor: i64, reverse: bool) {
 }
 
 fn win_transfer(send: bool, poll: bool, timed: bool) -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15], 0, 4)?
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        0,
+        4,
+    )?
     let closed = net_label(mut a)
     let blocked = net_label(mut a)
     let timeout = net_label(mut a)
     let done = net_label(mut a)
     net_imm(mut a, machine.R14, 0)
+    net_imm(mut a, machine.RSI, 0)
     net_mov(mut a, machine.RBX, machine.R8)
     if timed {
         net_load(mut a, machine.RBX, machine.RCX, 40)
@@ -1117,6 +1167,7 @@ fn win_transfer(send: bool, poll: bool, timed: bool) -> Result[Win64DirectFuncti
         let never = net_label(mut a)
         net_branch_zero(mut a, machine.R15, CC_E, never)
         net_load(mut a, machine.R14, machine.RCX, 32)
+        net_load(mut a, machine.RSI, machine.RCX, 24)
         net_place(mut a, never)
     } else {
         net_mov(mut a, machine.R12, machine.RCX)
@@ -1169,7 +1220,8 @@ fn win_transfer(send: bool, poll: bool, timed: bool) -> Result[Win64DirectFuncti
         if timed {
             let park = net_label(mut a)
             net_branch_zero(mut a, machine.R15, CC_E, park)
-            net_call(mut a, FN_MONO_NS)
+            net_mov(mut a, machine.RCX, machine.RSI)
+            net_call(mut a, FN_CLOCK_NOW)
             net_branch_rr(mut a, machine.RAX, machine.R14, CC_AE, timeout)
             net_place(mut a, park)
         }
@@ -1182,6 +1234,7 @@ fn win_transfer(send: bool, poll: bool, timed: bool) -> Result[Win64DirectFuncti
             },
             machine.R12,
             machine.R14,
+            machine.RSI,
         )
         net_jump(mut a, retry)
     }
@@ -1250,6 +1303,8 @@ fn win_channel_release(receiver: bool, close_only: bool) -> Result[Win64DirectFu
     }
     net_finish(take a, "task_channel_release")
 }
+
+const CAUSE_BOUNDS: u64 = 1
 
 // Cause nodes use the direct layout [data, length, capacity/kind, site, next].
 // The high bit of capacity distinguishes builtins from owned string data.

@@ -1,0 +1,761 @@
+// Provided clocks and random sources on Win64. Their cells share the provided
+// Process registry: a task owns the cells it made, a handle is looked up by
+// generation on every use, and a cell goes when its limit or its task ends.
+//
+// A cell is [next, older owned by this task, handle, fired | monotonic |
+// position, boot | tape length, wall, kind, reserved, tape bytes].
+const FN_CELL_NEW: u64 = 205
+
+const FN_PROVIDE_CLOCK: u64 = 206
+
+const FN_PROVIDE_RANDOM: u64 = 207
+
+const FN_PROVIDE_TAPE: u64 = 208
+
+const FN_CLOCK_READ: u64 = 209
+
+const FN_CLOCK_NOW: u64 = 210
+
+const FN_CLOCK_SETTLE: u64 = 211
+
+const FN_CLOCK_ADVANCE: u64 = 212
+
+const FN_CLOCK_ADVANCE_BOOT: u64 = 213
+
+const FN_CLOCK_SET_WALL: u64 = 214
+
+const FN_CLOCK_PENDING: u64 = 215
+
+const FN_CLOCK_IDLE: u64 = 216
+
+const FN_CLOCK_IDLE_ARMED: u64 = 217
+
+const FN_CLOCK_WAIT: u64 = 218
+
+const FN_CLOCK_SLEEP_WALL: u64 = 219
+
+const FN_HOST_IO: u64 = 220
+
+const FN_PROVIDERS_END: u64 = 221
+
+const CELL_HANDLE: i64 = 16
+
+const CELL_NOW: i64 = 24
+
+const CELL_BOOT: i64 = 32
+
+const CELL_WALL: i64 = 40
+
+const CELL_KIND: i64 = 48
+
+const CELL_BYTES: u64 = 64
+
+const CELL_CHARGE: i32 = 448
+
+const CELL_TAG: u64 = 0x1000000000000
+
+const HOST_IO_RANDOM: u64 = 18
+
+type WinCell: key = CellClock | CellRandom | CellTape
+
+type WinClockMove: key = MoveAdvance | MoveAdvanceBoot | MoveWall
+
+fn win_provider_runtime(name: String) -> Option[u64] {
+    if name == "task_provide_clock" {
+        Some(FN_PROVIDE_CLOCK)
+    } else if name == "task_provide_random" {
+        Some(FN_PROVIDE_RANDOM)
+    } else if name == "task_provide_random_tape" {
+        Some(FN_PROVIDE_TAPE)
+    } else if name == "task_clock_advance_to" {
+        Some(FN_CLOCK_ADVANCE)
+    } else if name == "task_clock_advance_to_with_boot" {
+        Some(FN_CLOCK_ADVANCE_BOOT)
+    } else if name == "task_clock_set_wall" {
+        Some(FN_CLOCK_SET_WALL)
+    } else if name == "task_clock_idle" {
+        Some(FN_CLOCK_IDLE)
+    } else if name == "task_clock_idle_armed" {
+        Some(FN_CLOCK_IDLE_ARMED)
+    } else if name == "task_host_sleep_until_wall" {
+        Some(FN_CLOCK_SLEEP_WALL)
+    } else if name == "task_host_io" {
+        Some(FN_HOST_IO)
+    } else {
+        None
+    }
+}
+
+fn win_provider_functions(mut functions: List[Win64DirectFunction]) -> Result[(), String] {
+    if list.len(functions) != FN_CELL_NEW {
+        return Error("unexpected Win32 runtime size before provider functions")
+    }
+    ir.push(mut functions, win_cell_new()?)
+    ir.push(mut functions, win_provide(CellClock)?)
+    ir.push(mut functions, win_provide(CellRandom)?)
+    ir.push(mut functions, win_provide(CellTape)?)
+    ir.push(mut functions, win_clock_read()?)
+    ir.push(mut functions, win_clock_now()?)
+    ir.push(mut functions, win_clock_settle()?)
+    ir.push(mut functions, win_clock_move(MoveAdvance)?)
+    ir.push(mut functions, win_clock_move(MoveAdvanceBoot)?)
+    ir.push(mut functions, win_clock_move(MoveWall)?)
+    ir.push(mut functions, win_clock_pending()?)
+    ir.push(mut functions, win_clock_idle(false)?)
+    ir.push(mut functions, win_clock_idle(true)?)
+    ir.push(mut functions, win_clock_wait()?)
+    ir.push(mut functions, win_clock_sleep_wall()?)
+    ir.push(mut functions, win_host_random()?)
+    if list.len(functions) != FN_PROVIDERS_END {
+        return Error("unexpected Win32 runtime size after provider functions")
+    }
+    Ok(())
+}
+
+// The storage a base names, through any pointers taken to its first word.
+fn win_storage(b: ir.Body, take base: ir.AddressBase) -> ir.AddressBase {
+    let mut at = take base
+    loop {
+        let mut next: Option[ir.AddressId] = None
+        match at {
+            ir.BaseAddress(a) => {
+                next = Some(a)
+            },
+            ir.ValueBase(v) => {
+                for inst in b.insts {
+                    if let ir.Locate(result: made, address: a) = inst && made == v {
+                        next = Some(a)
+                    }
+                }
+            },
+            ir.SlotBase(_)
+                | ir.FunctionBase(_)
+                | ir.DataBase(_)
+                | ir.StackBase
+                | ir.ContextBase => (),
+        }
+        let Some(a) = next else {
+            return at
+        }
+        if !win_first_word(b, a) {
+            return at
+        }
+        at = b.addresses[int.widen(a.id)].base
+    }
+}
+
+fn win_first_word(b: ir.Body, a: ir.AddressId) -> bool {
+    let steps = b.addresses[int.widen(a.id)].steps
+    for si in int.widen(steps.start) .. ir.end(steps) {
+        if b.steps[si] != ir.Field(0) {
+            return false
+        }
+    }
+    true
+}
+
+// `task_host_io` is one entry for many requests. Only a random draw has a
+// Win64 body, so the request each call stores must be that one.
+fn win_host_io_request(b: ir.Body, bi: u64, at: u64, input: ir.Arg) -> Option[u64] {
+    let storage = win_storage(
+        b,
+        match input {
+            ir.ByValue(v) => ir.ValueBase(v),
+            ir.ByAddress(a) => ir.BaseAddress(a),
+        },
+    )
+    let mut k = at
+    while k > int.widen(b.blocks[bi].insts.start) {
+        k -= 1
+        if let ir.Store(address: a, value: v) = b.insts[k] {
+            if win_first_word(b, a)
+                && win_storage(b, b.addresses[int.widen(a.id)].base) == storage {
+                for inst in b.insts {
+                    if let ir.Const(result: made, bits: bits) = inst && made == v {
+                        return Some(bits)
+                    }
+                }
+                return None
+            }
+        }
+    }
+    None
+}
+
+// R10 is the cell named by `handle`. Uses RAX.
+fn cell_find(mut a: NetCode, handle: u8, missing: u64) {
+    let found = net_label(mut a)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R10, DATA_PROCESSES)
+    let walk = net_here(mut a)
+    net_branch_zero(mut a, machine.R10, CC_E, missing)
+    net_load(mut a, machine.RAX, machine.R10, CELL_HANDLE)
+    net_branch_rr(mut a, machine.RAX, handle, CC_E, found)
+    net_load(mut a, machine.R10, machine.R10, 0)
+    net_jump(mut a, walk)
+    net_place(mut a, found)
+}
+
+// Live designations are small numbers. Uses RAX.
+fn clock_if_virtual(mut a: NetCode, clock: u8, label: u64) {
+    net_mov(mut a, machine.RAX, clock)
+    emit_shr_imm8(mut a.code, machine.RAX, 48)
+    net_branch_imm(mut a, machine.RAX, 1, CC_E, label)
+}
+
+// The deadline words at `until` are [0 never | 1 at, clock, deadline].
+fn deadline_if_virtual(mut a: NetCode, words: u8, until: i64, label: u64) {
+    let never = net_label(mut a)
+    net_load(mut a, machine.RAX, words, until)
+    net_branch_zero(mut a, machine.RAX, CC_E, never)
+    net_load(mut a, machine.R10, words, until + 8)
+    clock_if_virtual(mut a, machine.R10, label)
+    net_place(mut a, never)
+}
+
+// RAX = the time on the clock in the deadline words at `until`.
+fn deadline_now(mut a: NetCode, words: u8, until: i64) {
+    net_load(mut a, machine.RCX, words, until + 8)
+    net_call(mut a, FN_CLOCK_NOW)
+}
+
+// (extra bytes) -> a zeroed cell owned by this task and charged to its limit,
+// or 0 when the limit or the heap has no room.
+fn win_cell_new() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
+    let refused = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RCX)
+    emit_add_imm32(mut a.code, machine.R13, CELL_CHARGE)
+    net_branch(mut a, CC_B, refused)
+    task_room(mut a, machine.R11)
+    net_branch_rr(mut a, machine.R11, machine.R13, CC_B, refused)
+    net_mov(mut a, machine.RCX, machine.R12)
+    emit_add_imm32(mut a.code, machine.RCX, int.truncate::[u64, i32](CELL_BYTES))
+    net_call(mut a, FN_HEAP_ALLOC)
+    net_branch_zero(mut a, machine.RAX, CC_E, refused)
+    net_mov(mut a, machine.RCX, machine.RAX)
+    net_mov(mut a, machine.RDX, machine.R13)
+    net_call(mut a, FN_TASK_FUND)
+    net_mov(mut a, machine.R12, machine.RAX)
+    task_current(mut a, machine.R10)
+    net_load(mut a, machine.RAX, machine.R10, T_CELLS)
+    net_store(mut a, machine.R12, 8, machine.RAX)
+    net_store(mut a, machine.R10, T_CELLS, machine.R12)
+    win_process_lock(mut a, true)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_PROCESS_ID)
+    emit_add_imm32(mut a.code, machine.RAX, 2)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_PROCESS_ID, machine.RAX)
+    net_store(mut a, machine.R12, CELL_HANDLE, machine.RAX)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_PROCESSES)
+    net_store(mut a, machine.R12, 0, machine.RAX)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_PROCESSES, machine.R12)
+    win_process_lock(mut a, false)
+    net_mov(mut a, machine.RAX, machine.R12)
+    net_jump(mut a, done)
+    net_place(mut a, refused)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "cell_new")
+}
+
+// task_provide_clock([mono, wall, site]), task_provide_random([seed, site])
+// and task_provide_random_tape([226, 0, bytes, 0, site]).
+fn win_provide(kind: WinCell) -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.R12, machine.R13, machine.R14, machine.R15], 0, 4)?
+    let refused = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RDX)
+    net_zero_words(mut a, machine.R13, 4)
+    net_imm(mut a, machine.R15, 0)
+    if kind == CellTape {
+        net_load(mut a, machine.R12, machine.R12, 16)
+        net_load(mut a, machine.R15, machine.R12, 8)
+    }
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_call(mut a, FN_CELL_NEW)
+    net_branch_zero(mut a, machine.RAX, CC_E, refused)
+    net_mov(mut a, machine.R14, machine.RAX)
+    match kind {
+        CellClock => {
+            net_load(mut a, machine.RAX, machine.R12, 0)
+            net_store(mut a, machine.R14, CELL_NOW, machine.RAX)
+            net_store(mut a, machine.R14, CELL_BOOT, machine.RAX)
+            net_load(mut a, machine.RAX, machine.R12, 8)
+            net_store(mut a, machine.R14, CELL_WALL, machine.RAX)
+        },
+        CellRandom => {
+            net_load(mut a, machine.RAX, machine.R12, 0)
+            net_store(mut a, machine.R14, CELL_NOW, machine.RAX)
+        },
+        CellTape => {
+            net_store_imm(mut a, machine.R14, CELL_KIND, 1)
+            net_store(mut a, machine.R14, CELL_BOOT, machine.R15)
+            net_mov(mut a, machine.RCX, machine.R14)
+            emit_add_imm32(mut a.code, machine.RCX, int.truncate::[u64, i32](CELL_BYTES))
+            net_load(mut a, machine.RDX, machine.R12, 0)
+            net_mov(mut a, machine.R8, machine.R15)
+            net_call(mut a, FN_MOVE_BYTES)
+        },
+    }
+    net_load(mut a, machine.RAX, machine.R14, CELL_HANDLE)
+    net_imm(mut a, machine.R10, CELL_TAG)
+    net_op(mut a, OP_OR, machine.RAX, machine.R10)
+    net_store(mut a, machine.R14, CELL_HANDLE, machine.RAX)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    if kind == CellClock {
+        net_store(mut a, machine.R13, 16, machine.RAX)
+    }
+    net_jump(mut a, done)
+    net_place(mut a, refused)
+    task_room(mut a, machine.R11)
+    net_store(mut a, machine.R13, 16, machine.R11)
+    if kind == CellTape {
+        net_store_imm(mut a, machine.R13, 8, 1)
+        net_mov(mut a, machine.RAX, machine.R15)
+        net_imm(mut a, machine.R10, 0xffffffffffffffff)
+        emit_add_imm32(mut a.code, machine.RAX, CELL_CHARGE)
+        emit_cmovcc(mut a.code, CC_B, machine.RAX, machine.R10)
+        net_store(mut a, machine.R13, 0, machine.RAX)
+    }
+    net_place(mut a, done)
+    net_finish(
+        take a,
+        match kind {
+            CellClock => "provide_clock",
+            CellRandom => "provide_random",
+            CellTape => "provide_random_tape",
+        },
+    )
+}
+
+// (operation, provided clock) -> its reading, and its cell in R10. A withdrawn
+// clock has no cell and reads as all ones, so every deadline on it has passed.
+// Only one thread reaches a provided clock, so its fields need no lock.
+fn win_clock_read() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], 0, 0)?
+    let missing = net_label(mut a)
+    let done = net_label(mut a)
+    cell_find(mut a, machine.RDX, missing)
+    let readings: List[(i32, i64)] = [(10, CELL_WALL), (184, CELL_BOOT)]
+    for (op, at) in readings {
+        let next = net_label(mut a)
+        net_branch_imm(mut a, machine.RCX, op, CC_NE, next)
+        net_load(mut a, machine.RAX, machine.R10, at)
+        net_jump(mut a, done)
+        net_place(mut a, next)
+    }
+    net_load(mut a, machine.RAX, machine.R10, CELL_NOW)
+    net_jump(mut a, done)
+    net_place(mut a, missing)
+    net_imm(mut a, machine.RAX, 0xffffffffffffffff)
+    net_place(mut a, done)
+    net_finish(take a, "clock_read")
+}
+
+fn win_clock_now() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], 0, 4)?
+    let live = net_label(mut a)
+    let provided = net_label(mut a)
+    let done = net_label(mut a)
+    clock_if_virtual(mut a, machine.RCX, provided)
+    net_jump(mut a, live)
+    net_place(mut a, provided)
+    net_mov(mut a, machine.RDX, machine.RCX)
+    net_imm(mut a, machine.RCX, 11)
+    net_call(mut a, FN_CLOCK_READ)
+    net_jump(mut a, done)
+    net_place(mut a, live)
+    net_call(mut a, FN_MONO_NS)
+    net_place(mut a, done)
+    net_finish(take a, "clock_now")
+}
+
+// (clock, reading, 1 for wall). Move every waiter the reading reaches to the
+// tail of the run queue, by deadline and then by when it parked.
+fn win_clock_settle() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.RDI, machine.R12, machine.R13, machine.R14, machine.R15],
+        0,
+        4,
+    )?
+    let chosen = net_label(mut a)
+    let next = net_label(mut a)
+    let wall = net_label(mut a)
+    let keyed = net_label(mut a)
+    let better = net_label(mut a)
+    let first = net_label(mut a)
+    let unlinked = net_label(mut a)
+    let tail = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RDX)
+    net_mov(mut a, machine.R14, machine.R8)
+    let again = net_here(mut a)
+    net_call(mut a, FN_TASK_LOCAL)
+    net_load(mut a, machine.RBX, machine.R10, 8)
+    net_imm(mut a, machine.RSI, 0)
+    net_imm(mut a, machine.RDI, 0)
+    net_imm(mut a, machine.R15, 0)
+    let scan = net_here(mut a)
+    net_branch_zero(mut a, machine.RBX, CC_E, chosen)
+    net_load(mut a, machine.RAX, machine.RBX, T_STATE)
+    net_branch_zero(mut a, machine.RAX, CC_E, next)
+    net_load(mut a, machine.R11, machine.RBX, T_CLOCK)
+    net_branch_rr(mut a, machine.R11, machine.R12, CC_NE, next)
+    net_branch_zero(mut a, machine.R14, CC_NE, wall)
+    net_load(mut a, machine.R8, machine.RBX, T_DEADLINE)
+    net_branch_zero(mut a, machine.R8, CC_E, next)
+    net_jump(mut a, keyed)
+    net_place(mut a, wall)
+    net_branch_imm(mut a, machine.RAX, T_WALL, CC_NE, next)
+    net_load(mut a, machine.R8, machine.RBX, T_TARGET)
+    net_place(mut a, keyed)
+    net_branch_rr(mut a, machine.R8, machine.R13, CC_A, next)
+    net_branch_zero(mut a, machine.R15, CC_E, better)
+    net_branch_rr(mut a, machine.R8, machine.R9, CC_AE, next)
+    net_place(mut a, better)
+    net_mov(mut a, machine.R15, machine.RBX)
+    net_mov(mut a, machine.RDI, machine.RSI)
+    net_mov(mut a, machine.R9, machine.R8)
+    net_place(mut a, next)
+    net_mov(mut a, machine.RSI, machine.RBX)
+    net_load(mut a, machine.RBX, machine.RBX, T_NEXT)
+    net_jump(mut a, scan)
+    net_place(mut a, chosen)
+    net_branch_zero(mut a, machine.R15, CC_E, done)
+    net_load(mut a, machine.R11, machine.R15, T_NEXT)
+    net_branch_zero(mut a, machine.RDI, CC_E, first)
+    net_store(mut a, machine.RDI, T_NEXT, machine.R11)
+    net_jump(mut a, unlinked)
+    net_place(mut a, first)
+    net_store(mut a, machine.R10, 8, machine.R11)
+    net_place(mut a, unlinked)
+    net_branch_zero(mut a, machine.R11, CC_NE, tail)
+    net_store(mut a, machine.R10, 16, machine.RDI)
+    net_place(mut a, tail)
+    net_store_imm(mut a, machine.R15, T_STATE, 0)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_call(mut a, FN_TASK_ENQUEUE)
+    net_jump(mut a, again)
+    net_place(mut a, done)
+    net_finish(take a, "clock_settle")
+}
+
+// task_clock_advance_to([hand, mono, site]), the same with [hand, mono, boot,
+// site], and task_clock_set_wall([hand, wall, site]). Monotonic and boot time
+// never go back. Both readings change before a waiter can run.
+fn win_clock_move(kind: WinClockMove) -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.R12], 0, 4)?
+    let missing = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_load(mut a, machine.R11, machine.R12, 0)
+    cell_find(mut a, machine.R11, missing)
+    net_load(mut a, machine.RDX, machine.R12, 8)
+    match kind {
+        MoveWall => {
+            net_store(mut a, machine.R10, CELL_WALL, machine.RDX)
+            net_imm(mut a, machine.R8, 1)
+        },
+        MoveAdvance | MoveAdvanceBoot => {
+            net_load(mut a, machine.R8, machine.R10, CELL_NOW)
+            clock_at_least(mut a, machine.RDX, machine.R8)
+            net_store(mut a, machine.R10, CELL_NOW, machine.RDX)
+            net_load(mut a, machine.RAX, machine.R10, CELL_BOOT)
+            if kind == MoveAdvance {
+                net_mov(mut a, machine.RCX, machine.RDX)
+                net_op(mut a, OP_SUB, machine.RCX, machine.R8)
+                net_imm(mut a, machine.R9, 0xffffffffffffffff)
+                net_op(mut a, OP_ADD, machine.RAX, machine.RCX)
+                emit_cmovcc(mut a.code, CC_B, machine.RAX, machine.R9)
+            } else {
+                net_load(mut a, machine.RCX, machine.R12, 16)
+                clock_at_least(mut a, machine.RAX, machine.RCX)
+                clock_at_least(mut a, machine.RAX, machine.RDX)
+            }
+            net_store(mut a, machine.R10, CELL_BOOT, machine.RAX)
+            net_imm(mut a, machine.R8, 0)
+        },
+    }
+    net_mov(mut a, machine.RCX, machine.R11)
+    net_call(mut a, FN_CLOCK_SETTLE)
+    net_jump(mut a, done)
+    net_place(mut a, missing)
+    net_load(
+        mut a,
+        machine.RCX,
+        machine.R12,
+        match kind {
+            MoveAdvance | MoveWall => 16,
+            MoveAdvanceBoot => 24,
+        },
+    )
+    task_builtin(mut a, CAUSE_BOUNDS)
+    net_place(mut a, done)
+    net_finish(
+        take a,
+        match kind {
+            MoveAdvance => "clock_advance_to",
+            MoveAdvanceBoot => "clock_advance_to_with_boot",
+            MoveWall => "clock_set_wall",
+        },
+    )
+}
+
+// `dst = max(dst, floor)`, unsigned.
+fn clock_at_least(mut a: NetCode, dst: u8, floor: u8) {
+    emit_cmp_rr(mut a.code, dst, floor)
+    emit_cmovcc(mut a.code, CC_B, dst, floor)
+}
+
+// (clock) -> the earliest deadline a parked task has on it, or 0.
+fn win_clock_pending() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], 0, 4)?
+    let next = net_label(mut a)
+    let earlier = net_label(mut a)
+    let done = net_label(mut a)
+    net_call(mut a, FN_TASK_LOCAL)
+    net_load(mut a, machine.R11, machine.R10, 8)
+    net_imm(mut a, machine.RAX, 0)
+    let scan = net_here(mut a)
+    net_branch_zero(mut a, machine.R11, CC_E, done)
+    net_load(mut a, machine.R8, machine.R11, T_STATE)
+    net_branch_zero(mut a, machine.R8, CC_E, next)
+    net_load(mut a, machine.R9, machine.R11, T_CLOCK)
+    net_branch_rr(mut a, machine.R9, machine.RCX, CC_NE, next)
+    net_load(mut a, machine.R8, machine.R11, T_DEADLINE)
+    net_branch_zero(mut a, machine.R8, CC_E, next)
+    net_branch_zero(mut a, machine.RAX, CC_E, earlier)
+    net_branch_rr(mut a, machine.R8, machine.RAX, CC_AE, next)
+    net_place(mut a, earlier)
+    net_mov(mut a, machine.RAX, machine.R8)
+    net_place(mut a, next)
+    net_load(mut a, machine.R11, machine.R11, T_NEXT)
+    net_jump(mut a, scan)
+    net_place(mut a, done)
+    net_finish(take a, "clock_pending")
+}
+
+// ([hand, site], out) -> [deadline, 0, 1] or zeros. The scheduler marks the
+// task's target 2 once nothing else can run without this clock moving.
+fn win_clock_idle(armed: bool) -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14], 0, 4)?
+    let park = net_label(mut a)
+    let missing = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RDX)
+    net_load(mut a, machine.R14, machine.R12, 0)
+    net_zero_words(mut a, machine.R13, 4)
+    net_imm(mut a, machine.RBX, 0)
+    let check = net_here(mut a)
+    net_load(mut a, machine.RCX, machine.R12, 8)
+    net_call(mut a, FN_TASK_CHECK_CANCEL)
+    task_propagate(mut a)
+    cell_find(mut a, machine.R14, missing)
+    net_branch_imm(mut a, machine.RBX, 2, CC_NE, park)
+    net_mov(mut a, machine.RCX, machine.R14)
+    net_call(mut a, FN_CLOCK_PENDING)
+    net_branch_zero(mut a, machine.RAX, CC_E, done)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_store_imm(mut a, machine.R13, 16, 1)
+    net_jump(mut a, done)
+    net_place(mut a, park)
+    net_imm(
+        mut a,
+        machine.R8,
+        if armed {
+            1
+        } else {
+            0
+        },
+    )
+    net_imm(mut a, machine.R9, 0)
+    task_park(mut a, T_IDLE, machine.R8, machine.R9, machine.R14)
+    task_current(mut a, machine.R10)
+    net_load(mut a, machine.RBX, machine.R10, T_TARGET)
+    net_jump(mut a, check)
+    net_place(mut a, missing)
+    net_load(mut a, machine.RCX, machine.R12, 8)
+    task_builtin(mut a, CAUSE_BOUNDS)
+    net_place(mut a, done)
+    net_finish(
+        take a,
+        if armed {
+            "clock_idle_armed"
+        } else {
+            "clock_idle"
+        },
+    )
+}
+
+// (deadline, clock) -> 0 once reached, 7 when cancelled, or 1 when the clock
+// was withdrawn.
+fn win_clock_wait() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
+    let provided = net_label(mut a)
+    let compare = net_label(mut a)
+    let aborted = net_label(mut a)
+    let missing = net_label(mut a)
+    let reached = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_mov(mut a, machine.R13, machine.RDX)
+    let check = net_here(mut a)
+    task_if_cancelled(mut a, aborted)
+    clock_if_virtual(mut a, machine.R13, provided)
+    net_call(mut a, FN_MONO_NS)
+    net_jump(mut a, compare)
+    net_place(mut a, provided)
+    cell_find(mut a, machine.R13, missing)
+    net_load(mut a, machine.RAX, machine.R10, CELL_NOW)
+    net_place(mut a, compare)
+    net_branch_rr(mut a, machine.RAX, machine.R12, CC_AE, reached)
+    task_park(mut a, T_SLEEP, machine.R12, machine.R12, machine.R13)
+    net_jump(mut a, check)
+    net_place(mut a, aborted)
+    net_imm(mut a, machine.RAX, NET_ABORTED)
+    net_jump(mut a, done)
+    net_place(mut a, missing)
+    net_imm(mut a, machine.RAX, 1)
+    net_jump(mut a, done)
+    net_place(mut a, reached)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish(take a, "clock_wait")
+}
+
+// task_host_sleep_until_wall([clock, wall ms, site], out[4]). The OS wall
+// clock can step while this sleeps, so read it again after every wait.
+fn win_clock_sleep_wall() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RBX, machine.R12, machine.R13, machine.R14], 0, 4)?
+    let provided = net_label(mut a)
+    let bounded = net_label(mut a)
+    let missing = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_load(mut a, machine.R13, machine.R12, 8)
+    net_load(mut a, machine.R14, machine.R12, 0)
+    net_zero_words(mut a, machine.RDX, 4)
+    let check = net_here(mut a)
+    net_load(mut a, machine.RCX, machine.R12, 16)
+    net_call(mut a, FN_TASK_CHECK_CANCEL)
+    task_propagate(mut a)
+    clock_if_virtual(mut a, machine.R14, provided)
+    net_call(mut a, FN_WALL_MS)
+    net_branch_rr(mut a, machine.RAX, machine.R13, CC_AE, done)
+    net_mov(mut a, machine.RCX, machine.R13)
+    net_op(mut a, OP_SUB, machine.RCX, machine.RAX)
+    net_imm(mut a, machine.RAX, 1000000)
+    emit_mul_u64_rax(mut a.code, machine.RCX)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    net_branch_zero(mut a, machine.RDX, CC_E, bounded)
+    net_imm(mut a, machine.RBX, 0xffffffffffffffff)
+    net_place(mut a, bounded)
+    net_call(mut a, FN_MONO_NS)
+    net_mov(mut a, machine.RCX, machine.RAX)
+    net_imm(mut a, machine.R10, 0xffffffffffffffff)
+    net_op(mut a, OP_ADD, machine.RCX, machine.RBX)
+    emit_cmovcc(mut a.code, CC_B, machine.RCX, machine.R10)
+    net_call(mut a, FN_TASK_WAIT_UNTIL)
+    net_jump(mut a, check)
+    net_place(mut a, provided)
+    cell_find(mut a, machine.R14, missing)
+    net_load(mut a, machine.RAX, machine.R10, CELL_WALL)
+    net_branch_rr(mut a, machine.RAX, machine.R13, CC_AE, done)
+    net_imm(mut a, machine.R9, 0)
+    task_park(mut a, T_WALL, machine.R13, machine.R9, machine.R14)
+    net_jump(mut a, check)
+    net_place(mut a, missing)
+    net_load(mut a, machine.RCX, machine.R12, 16)
+    task_builtin(mut a, CAUSE_BOUNDS)
+    net_place(mut a, done)
+    net_finish(take a, "clock_sleep_until_wall")
+}
+
+// task_host_io([18, random, bytes, 0, site], out[4]) fills the buffer to its
+// capacity. A provided source may be drawn from pool threads too, so the
+// registry lock covers the lookup, the draw and the new position.
+fn win_host_random() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin(
+        [machine.RBX, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        0,
+        4,
+    )?
+    let provided = net_label(mut a)
+    let tape = net_label(mut a)
+    let last = net_label(mut a)
+    let filled = net_label(mut a)
+    let missing = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_zero_words(mut a, machine.RDX, 4)
+    net_load(mut a, machine.R14, machine.R12, 8)
+    net_load(mut a, machine.RSI, machine.R12, 16)
+    clock_if_virtual(mut a, machine.R14, provided)
+    net_mov(mut a, machine.RCX, machine.RSI)
+    net_call(mut a, FN_HOST_RANDOM)
+    task_exit(mut a)
+    net_place(mut a, provided)
+    win_process_lock(mut a, true)
+    cell_find(mut a, machine.R14, missing)
+    net_mov(mut a, machine.R13, machine.R10)
+    net_load(mut a, machine.R14, machine.RSI, 0)
+    net_load(mut a, machine.R15, machine.RSI, 16)
+    net_load(mut a, machine.RBX, machine.R13, CELL_NOW)
+    net_load(mut a, machine.RAX, machine.R13, CELL_KIND)
+    net_branch_zero(mut a, machine.RAX, CC_NE, tape)
+    // SplitMix64, one step for each eight bytes and one for a short tail.
+    let step = net_here(mut a)
+    net_branch_zero(mut a, machine.R15, CC_E, filled)
+    net_imm(mut a, machine.RAX, 0x9e3779b97f4a7c15)
+    net_op(mut a, OP_ADD, machine.RBX, machine.RAX)
+    net_mov(mut a, machine.RAX, machine.RBX)
+    for (shift, factor) in [(30u8, 0xbf58476d1ce4e5b9u64), (27u8, 0x94d049bb133111ebu64)] {
+        net_mov(mut a, machine.RCX, machine.RAX)
+        emit_shr_imm8(mut a.code, machine.RCX, shift)
+        net_op(mut a, OP_XOR, machine.RAX, machine.RCX)
+        net_imm(mut a, machine.RCX, factor)
+        emit_imul_rr(mut a.code, machine.RAX, machine.RCX)
+    }
+    net_mov(mut a, machine.RCX, machine.RAX)
+    emit_shr_imm8(mut a.code, machine.RCX, 31)
+    net_op(mut a, OP_XOR, machine.RAX, machine.RCX)
+    net_branch_imm(mut a, machine.R15, 8, CC_B, last)
+    net_store(mut a, machine.R14, 0, machine.RAX)
+    emit_add_imm32(mut a.code, machine.R14, 8)
+    emit_sub_imm32(mut a.code, machine.R15, 8)
+    net_jump(mut a, step)
+    net_place(mut a, last)
+    emit_store_mem(mut a.code, machine.R14, 0, machine.RAX, 1)
+    emit_shr_imm8(mut a.code, machine.RAX, 8)
+    emit_add_imm32(mut a.code, machine.R14, 1)
+    emit_sub_imm32(mut a.code, machine.R15, 1)
+    net_branch(mut a, CC_NE, last)
+    net_jump(mut a, filled)
+    net_place(mut a, tape)
+    net_load(mut a, machine.RAX, machine.R13, CELL_BOOT)
+    net_op(mut a, OP_SUB, machine.RAX, machine.RBX)
+    net_branch_rr(mut a, machine.R15, machine.RAX, CC_A, missing)
+    net_mov(mut a, machine.RCX, machine.R14)
+    net_mov(mut a, machine.RDX, machine.R13)
+    net_op(mut a, OP_ADD, machine.RDX, machine.RBX)
+    emit_add_imm32(mut a.code, machine.RDX, int.truncate::[u64, i32](CELL_BYTES))
+    net_mov(mut a, machine.R8, machine.R15)
+    net_op(mut a, OP_ADD, machine.RBX, machine.R15)
+    net_call(mut a, FN_MOVE_BYTES)
+    net_place(mut a, filled)
+    net_store(mut a, machine.R13, CELL_NOW, machine.RBX)
+    net_load(mut a, machine.RAX, machine.RSI, 16)
+    net_store(mut a, machine.RSI, 8, machine.RAX)
+    win_process_lock(mut a, false)
+    net_jump(mut a, done)
+    net_place(mut a, missing)
+    win_process_lock(mut a, false)
+    net_load(mut a, machine.RCX, machine.R12, 32)
+    task_builtin(mut a, CAUSE_BOUNDS)
+    net_place(mut a, done)
+    net_finish(take a, "task_host_random")
+}

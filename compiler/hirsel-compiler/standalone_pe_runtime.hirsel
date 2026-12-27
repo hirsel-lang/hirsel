@@ -502,7 +502,7 @@ const FN_EXEC_STORE_FILE: u64 = 128
 
 const FN_EXEC_WIDE: u64 = 129
 
-const FN_EXEC_INIT: u64 = FN_DIRS_END
+const FN_EXEC_INIT: u64 = FN_PROVIDERS_END
 
 const FN_EXEC_PLAN: u64 = FN_EXEC_INIT + 1
 
@@ -644,6 +644,7 @@ type Win64EntryArgKind: key =
     | EntryCores(u64)
     | EntryProcess
     | EntryDir(u64, u64, u64)
+    | EntryScopedDir(u64, List[(u64, u64)])
     | EntryEnv(u64, u64)
     | EntryNet(u64, u64)
     | EntryExec(u64, u64, List[(u64, u64)])
@@ -2671,6 +2672,10 @@ fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
     net_byte(mut a, machine.RAX, machine.RSI, -1)
     net_branch_imm(mut a, machine.RAX, 46, CC_E, denied)
     net_branch_imm(mut a, machine.RAX, 32, CC_E, denied)
+    net_mov(mut a, machine.RCX, machine.RBX)
+    net_mov(mut a, machine.RDX, machine.RSI)
+    net_call(mut a, FN_DOS_DEVICE)
+    net_branch_zero(mut a, machine.RAX, CC_NE, denied)
     win32_put_byte(mut a, machine.RSI, 0, 0)
     net_branch_zero(mut a, machine.R14, CC_E, probe)
     win32_put_byte(mut a, machine.RSI, 0, 92)
@@ -5092,8 +5097,9 @@ fn emit_win32_stdin_wait() -> Result[Win64DirectFunction, String] {
     emit_test_rr(mut code, machine.RAX, machine.RAX)
     let never_wait = emit_jcc_rel32(mut code, 0x04u8)
 
-    // Compare mono_ns() against deadline_ns
-    emit_direct_call_fn(mut code, mut relocs, FN_MONO_NS)
+    // Compare the clock against deadline_ns
+    emit_load_mem64(mut code, machine.RCX, machine.R12, 8)
+    emit_direct_call_fn(mut code, mut relocs, FN_CLOCK_NOW)
     emit_load_mem64(mut code, machine.RCX, machine.R12, 16)
     emit_cmp_rr(mut code, machine.RAX, machine.RCX)
     let timed_out = emit_jcc_rel32(mut code, 0x03u8) // jae
@@ -6420,7 +6426,7 @@ fn net_deadline_check(mut a: NetCode, words: u8, until: i64, timed_out: u64) {
     let never = net_label(mut a)
     net_load(mut a, machine.RAX, words, until)
     net_branch_zero(mut a, machine.RAX, CC_E, never)
-    net_call(mut a, FN_MONO_NS)
+    deadline_now(mut a, words, until)
     net_load(mut a, machine.R10, words, until + 16)
     net_branch_rr(mut a, machine.RAX, machine.R10, CC_AE, timed_out)
     net_place(mut a, never)
@@ -6522,7 +6528,7 @@ fn emit_win32_lookup() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.RSI, machine.RAX)
     net_branch_zero(mut a, machine.RSI, CC_E, failed)
     let wait = net_here(mut a)
-    net_call(mut a, FN_MONO_NS)
+    deadline_now(mut a, machine.R12, 24)
     net_load(mut a, machine.R10, machine.R12, 40)
     net_branch_rr(mut a, machine.RAX, machine.R10, CC_AE, timeout)
     net_op(mut a, OP_SUB, machine.R10, machine.RAX)
@@ -7206,6 +7212,7 @@ fn emit_win32_net_wait() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.R12, machine.RDX)
     net_mov(mut a, machine.R13, machine.R8)
     task_if_active(mut a, park)
+    deadline_if_virtual(mut a, machine.R13, 0, park)
 
     net_place(mut a, again)
     net_imm(mut a, machine.RDI, 0)
@@ -7254,16 +7261,18 @@ fn emit_win32_net_wait() -> Result[Win64DirectFunction, String] {
     net_imm(mut a, machine.RDI, 0)
     net_branch_zero(mut a, machine.RAX, CC_E, suspend)
     net_load(mut a, machine.RDI, machine.R13, 16)
-    net_call(mut a, FN_MONO_NS)
+    deadline_now(mut a, machine.R13, 0)
     net_branch_rr(mut a, machine.RAX, machine.RDI, CC_AE, timed_out)
     net_place(mut a, suspend)
     let writing = net_label(mut a)
     let resume = net_label(mut a)
     net_branch_imm(mut a, machine.R12, 1, CC_NE, writing)
-    task_park(mut a, T_READ, machine.RBX, machine.RDI)
+    net_load(mut a, machine.R9, machine.R13, 8)
+    task_park(mut a, T_READ, machine.RBX, machine.RDI, machine.R9)
     net_jump(mut a, resume)
     net_place(mut a, writing)
-    task_park(mut a, T_WRITE, machine.RBX, machine.RDI)
+    net_load(mut a, machine.R9, machine.R13, 8)
+    task_park(mut a, T_WRITE, machine.RBX, machine.RDI, machine.R9)
     net_place(mut a, resume)
     task_if_cancelled(mut a, aborted)
     net_deadline_check(mut a, machine.R13, 0, timed_out)
@@ -8642,9 +8651,8 @@ fn emit_win32_task_args_len() -> Result[Win64DirectFunction, String] {
     Ok(Win64DirectFunction(name: "task_args_len", frame: plan, code: take code, relocs: relocs))
 }
 
-// task_host_clock([op, clock, operand, mode, site], out[4]). Every clock here is
-// the OS clock: `provide.clock` needs an operation this target refuses. An
-// unserved clock (thread CPU time) raises instead of reading as zero.
+// task_host_clock([op, clock, operand, mode, site], out[4]). Thread CPU time
+// follows a provided clock, and raises on the OS clock instead of reading zero.
 fn emit_win32_task_host_clock() -> Result[Win64DirectFunction, String] {
     let plan = win64_plan_frame([machine.R12], [], 0, 4, true)?
     let mut code: Bytes = ir.empty_list()
@@ -8652,11 +8660,26 @@ fn emit_win32_task_host_clock() -> Result[Win64DirectFunction, String] {
     emit_win64_prologue(mut code, plan)
     emit_mov_rr(mut code, machine.R12, machine.RDX)
     emit_load_mem64(mut code, machine.R10, machine.RCX, 0)
+    emit_load_mem64(mut code, machine.RDX, machine.RCX, 8)
     emit_mov_imm64(mut code, machine.RAX, 0)
     for word in 0i64 .. 4 {
         emit_store_mem64(mut code, machine.R12, word * 8, machine.RAX)
     }
     let mut dones: List[u64] = ir.empty_list()
+    for op in [10i32, 11i32, 184i32, 190i32] {
+        emit_cmp_imm32(mut code, machine.R10, op)
+        let next = emit_jcc_rel32(mut code, CC_NE)
+        emit_mov_rr(mut code, machine.RAX, machine.RDX)
+        emit_shr_imm8(mut code, machine.RAX, 48)
+        emit_cmp_imm32(mut code, machine.RAX, 1)
+        let live = emit_jcc_rel32(mut code, CC_NE)
+        emit_mov_rr(mut code, machine.RCX, machine.R10)
+        emit_direct_call_fn(mut code, mut relocs, FN_CLOCK_READ)
+        emit_store_mem64(mut code, machine.R12, 0, machine.RAX)
+        ir.push(mut dones, emit_jmp_rel32(mut code))
+        patch_local_rel32(mut code, next, list.len(code))
+        patch_local_rel32(mut code, live, list.len(code))
+    }
     let clocks: List[
         (i32, Option[u64]),
     ] = [(10, Some(FN_WALL_MS)), (11, Some(FN_MONO_NS)), (184, Some(FN_MONO_NS)), (12, None)]
@@ -9224,16 +9247,21 @@ fn emit_win32_task_wait(name: String, offset: i64) -> Result[Win64DirectFunction
     let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
     net_mov(mut a, machine.R12, machine.RDX)
     net_load(mut a, machine.R13, machine.RCX, offset * 2)
+    net_load(mut a, machine.RDX, machine.RCX, offset - 8)
     net_load(mut a, machine.RCX, machine.RCX, offset)
     net_zero_words(mut a, machine.R12, 4)
-    net_call(mut a, FN_TASK_WAIT_UNTIL)
+    net_call(mut a, FN_CLOCK_WAIT)
     if offset == 16 {
         net_store(mut a, machine.R12, 8, machine.RAX)
     } else {
         let ok = net_label(mut a)
+        let withdrawn = net_label(mut a)
         net_branch_zero(mut a, machine.RAX, CC_E, ok)
         net_mov(mut a, machine.RCX, machine.R13)
+        net_branch_imm(mut a, machine.RAX, 1, CC_E, withdrawn)
         task_builtin(mut a, 5)
+        net_place(mut a, withdrawn)
+        task_builtin(mut a, CAUSE_BOUNDS)
         net_place(mut a, ok)
     }
     net_finish(take a, name)
@@ -9894,13 +9922,14 @@ fn win_exec_last_error(mut a: NetCode) {
 // the request's earlier absolute deadline and cancellation shield.
 fn win_exec_pause(mut a: NetCode, until: i64, timeout: u64, aborted: u64) {
     let sleep = net_label(mut a)
+    net_deadline_check(mut a, machine.R12, until, timeout)
     net_call(mut a, FN_MONO_NS)
     net_mov(mut a, machine.RCX, machine.RAX)
     emit_add_imm32(mut a.code, machine.RCX, 1000000)
     net_load(mut a, machine.R10, machine.R12, until)
     net_branch_zero(mut a, machine.R10, CC_E, sleep)
+    deadline_if_virtual(mut a, machine.R12, until, sleep)
     net_load(mut a, machine.R10, machine.R12, until + 16)
-    net_branch_rr(mut a, machine.RAX, machine.R10, CC_AE, timeout)
     net_at_most(mut a, machine.RCX, machine.R10)
     net_place(mut a, sleep)
     net_call(mut a, FN_TASK_WAIT_UNTIL)
@@ -9926,6 +9955,7 @@ fn emit_win32_exec_wait() -> Result[Win64DirectFunction, String] {
     let aborted = net_label(mut a)
     let pending = net_label(mut a)
     task_if_active(mut a, poll)
+    deadline_if_virtual(mut a, machine.R12, 8, poll)
     net_load(mut a, machine.RAX, machine.R12, 8)
     net_imm(mut a, machine.RDX, 0xffffffff)
     net_branch_zero(mut a, machine.RAX, CC_E, wait)
@@ -9969,6 +9999,7 @@ fn emit_win32_exec_wait() -> Result[Win64DirectFunction, String] {
     net_place(mut a, pending)
     let pause = net_label(mut a)
     task_if_active(mut a, pause)
+    deadline_if_virtual(mut a, machine.R12, 8, pause)
     net_jump(mut a, timeout)
     net_place(mut a, pause)
     win_exec_pause(mut a, 8, timeout, aborted)
@@ -10319,22 +10350,8 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_direct_lea_data(mut code, mut relocs, machine.RAX, DATA_TASK_CTX)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
-            EntryDir(rdata_off, len, rights) => {
-                emit_direct_lea_rdata(mut code, mut relocs, machine.RAX, rdata_off)
-                emit_store_rbp(mut code, grant_hdr_disp, machine.RAX)
-                emit_mov_imm64(mut code, machine.RAX, len)
-                emit_store_rbp(mut code, grant_hdr_disp + 8, machine.RAX)
-                emit_mov_imm64(mut code, machine.RAX, 0)
-                emit_store_rbp(mut code, grant_hdr_disp + 16, machine.RAX)
-                emit_lea_rbp(mut code, machine.RCX, grant_hdr_disp)
-                emit_mov_imm64(mut code, machine.RDX, rights)
-                emit_direct_call_fn(mut code, mut relocs, FN_DIR_GRANT)
-                emit_test_rr(mut code, machine.RAX, machine.RAX)
-                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, 0x08u8)) // js (< 0)
-                emit_mov_imm64(mut code, machine.RCX, rights)
-                emit_alu_rr(mut code, OP_OR, machine.RAX, machine.RCX)
-                emit_store_rbp(mut code, slot_disp, machine.RAX)
-            },
+            // Missing writable directories are created after every other grant.
+            EntryDir(..) | EntryScopedDir(..) => {},
             EntryEnv(rdata_off, len) => {
                 emit_mov_imm64(mut code, machine.RCX, 24)
                 emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
@@ -10408,6 +10425,65 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_mov_rr(mut code, machine.RCX, machine.R12)
                 emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
             },
+        }
+    }
+
+    for i in 0u64 .. arg_count {
+        let slot_disp: i64 = -(
+            int.truncate::[u64, i64](plan.locals_top_offset + (arg_count - i) * 8)
+        )
+        match entry.arg_kinds[i] {
+            EntryDir(rdata_off, len, rights) => {
+                emit_direct_lea_rdata(mut code, mut relocs, machine.RAX, rdata_off)
+                emit_store_rbp(mut code, grant_hdr_disp, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, len)
+                emit_store_rbp(mut code, grant_hdr_disp + 8, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, 0)
+                emit_store_rbp(mut code, grant_hdr_disp + 16, machine.RAX)
+                if rights & WIN32_READ_ONLY_DIR == 0 {
+                    emit_lea_rbp(mut code, machine.RCX, grant_hdr_disp)
+                    emit_direct_call_fn(mut code, mut relocs, FN_DIR_ENSURE)
+                    emit_test_rr(mut code, machine.RAX, machine.RAX)
+                    ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_S))
+                }
+                emit_lea_rbp(mut code, machine.RCX, grant_hdr_disp)
+                emit_mov_imm64(mut code, machine.RDX, rights)
+                emit_direct_call_fn(mut code, mut relocs, FN_DIR_GRANT)
+                emit_test_rr(mut code, machine.RAX, machine.RAX)
+                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_S))
+                emit_mov_imm64(mut code, machine.RCX, rights)
+                emit_alu_rr(mut code, OP_OR, machine.RAX, machine.RCX)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryScopedDir(rights, bases) => {
+                let mut found: List[u64] = ir.empty_list()
+                for (variable, below) in bases {
+                    emit_direct_lea_rdata(mut code, mut relocs, machine.RCX, variable)
+                    emit_direct_lea_rdata(mut code, mut relocs, machine.RDX, below)
+                    emit_direct_call_fn(mut code, mut relocs, FN_DIR_SCOPED)
+                    emit_test_rr(mut code, machine.RAX, machine.RAX)
+                    ir.push(mut found, emit_jcc_rel32(mut code, CC_NE))
+                }
+                ir.push(mut grant_fail_sites, emit_jmp_rel32(mut code))
+                for site in found {
+                    patch_local_rel32(mut code, site, list.len(code))
+                }
+                emit_test_rr(mut code, machine.RAX, machine.RAX)
+                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_S))
+                emit_mov_imm64(mut code, machine.RCX, rights)
+                emit_alu_rr(mut code, OP_OR, machine.RAX, machine.RCX)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryArgs
+                | EntryClock
+                | EntryRandom
+                | EntryTasks
+                | EntryCores(..)
+                | EntryProcess
+                | EntryEnv(..)
+                | EntryNet(..)
+                | EntryExec(..)
+                | EntryHiddenOut => {},
         }
     }
 
@@ -10701,6 +10777,8 @@ fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
     } else if let Some(idx) = win_task_runtime(name) {
         Some(idx)
     } else if let Some(idx) = win_dir_runtime(name) {
+        Some(idx)
+    } else if let Some(idx) = win_provider_runtime(name) {
         Some(idx)
     } else if name == "file_zero_at" {
         Some(FN_FILE_ZERO_AT)
@@ -11427,6 +11505,19 @@ fn compile_win64_direct_body(
                                         "runtime operation `\(rname)` is not yet supported on target x86_64-pc-windows-msvc",
                                     )
                                 }
+                                if rt_idx == FN_HOST_IO {
+                                    let request = win_host_io_request(
+                                        b,
+                                        bi,
+                                        k,
+                                        b.args[int.widen(call.args.start)],
+                                    )
+                                    if request != Some(HOST_IO_RANDOM) {
+                                        return Error(
+                                            "host request \(option.unwrap_or(request, 0)) is not yet supported on target x86_64-pc-windows-msvc",
+                                        )
+                                    }
+                                }
                                 emit_direct_call_fn(mut code, mut relocs, rt_idx)
                             },
                             ir.Indirect(fn_val) => {
@@ -11752,13 +11843,16 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
     let cores = check.entry_takes(c, types.CORES)
     let process = check.entry_takes(c, types.PROCESS)
         || check.served_has(c.served, check.ServedProcess)
+    let clock = check.served_has(c.served, check.ServedClock)
     let supported = (
         cores
             || process
+            || clock
             || c.bindings.dir_views
+            || check.served_has(c.served, check.ServedRandom)
             || check.served_has(c.served, check.ServedSleep) && check.entry_takes(c, types.CLOCK)
     )
-        && !check.served_has(c.served, check.ServedClock)
+        && !(clock && cores)
         && !check.served_has(c.served, check.ServedKeyOps)
         && (!c.bindings.unit_pool || cores)
         && list.is_empty(c.bindings.foreign_modes)
@@ -11768,7 +11862,6 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
         && !c.probed_test
         && !check.records_stdout(c)
         && !option.is_some(c.exec_helper)
-        && !check.served_has(c.served, check.ServedRandom)
     if check.configured_launch(c)
         || check.provider_scope(c) && !supported
         || !list.is_empty(c.test_dispatch) {
@@ -12041,49 +12134,27 @@ fn plan_win64_entry(
                 || native.entry_param_type(grants[grant_idx]) != Some(check.launch_grant(c, ty)) {
                 return Error("entry capability Dir requires a matching grant")
             }
-            let (rights, path) = match view grants[grant_idx] {
-                native.Directory(native.Literal(mode), path) => {
-                    let view_cwd = if c.bindings.dir_views && mode == native.ReadWrite {
-                        VIEW_CWD
-                    } else {
-                        0u64
+            let native.Directory(spec, path) = view grants[grant_idx] else {
+                return Error("entry capability Dir requires a matching grant")
+            }
+            match win_dir_grant(spec, path, c.bindings.dir_views)? {
+                GrantedPath(rights, path) => {
+                    if string.is_empty(path) || ir.contains_text(path, "\0") {
+                        return Error("invalid Dir grant path for target x86_64-pc-windows-msvc")
                     }
-                    (win_view_grant(mode, 0) | view_cwd, path)
+                    let (off, len) = append_win64_rdata_text(mut rdata, path)
+                    ir.push(mut explicit_args, EntryDir(off, len, rights))
                 },
-                native.Directory(
-                    native.ViewDirectory(mode, held),
-                    path,
-                ) if (held & check.INSPECT_RIGHTS) == held => (win_view_grant(mode, held), path),
-                native.Capability(..)
-                    | native.Directory(
-                        native.InstalledDirectory
-                            | native.ViewDirectory(..)
-                            | native.InstalledView(..)
-                            | native.ScopedDirectory
-                            | native.LaunchDirectory(..),
-                        _,
-                    )
-                    | native.Exec(..)
-                    | native.InlineExec(..)
-                    | native.HostCommands
-                    | native.Network(..)
-                    | native.Environment(..)
-                    | native.UnixSocket(..)
-                    | native.CoreCount(..)
-                    | native.SecretGrant(..)
-                    | native.Credential(..)
-                    | native.Disclosure(..)
-                    | native.Unbound(
-                        ..,
-                    ) => return Error(
-                    "directory grant variant is not yet supported on target x86_64-pc-windows-msvc",
-                ),
+                GrantedScope(rights, bases) => {
+                    let mut tries: List[(u64, u64)] = ir.empty_list()
+                    for (variable, below) in view bases {
+                        let (name, _) = append_win64_rdata_text(mut rdata, variable)
+                        let (rest, _) = append_win64_rdata_text(mut rdata, below)
+                        ir.push(mut tries, (name, rest))
+                    }
+                    ir.push(mut explicit_args, EntryScopedDir(rights, take tries))
+                },
             }
-            if string.is_empty(path) || ir.contains_text(path, "\0") {
-                return Error("invalid Dir grant path for target x86_64-pc-windows-msvc")
-            }
-            let (off, len) = append_win64_rdata_text(mut rdata, path)
-            ir.push(mut explicit_args, EntryDir(off, len, rights))
             grant_idx += 1
             continue
         }
@@ -12725,6 +12796,7 @@ pub fn compile_win64_standalone(
     ]
     win_task_functions(mut functions)?
     win_dir_functions(mut functions)?
+    win_provider_functions(mut functions)?
     for take f in take library {
         ir.push(mut functions, take f)
     }
@@ -12886,7 +12958,7 @@ fn win_process_withdraw() -> Result[Win64DirectFunction, String] {
 }
 
 fn win_process_provide() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.R12, machine.R13, machine.R14], 0, 4)?
+    let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
     let create = net_label(mut a)
     let refused = net_label(mut a)
     let invalid = net_label(mut a)
@@ -12903,31 +12975,13 @@ fn win_process_provide() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.RAX, 2, CC_E, invalid)
     net_jump(mut a, done)
     net_place(mut a, create)
-    task_room(mut a, machine.R11)
-    net_branch_imm(mut a, machine.R11, 448, CC_B, refused)
-    net_imm(mut a, machine.RCX, 32)
-    net_call(mut a, FN_HEAP_ALLOC)
+    net_imm(mut a, machine.RCX, 0)
+    net_call(mut a, FN_CELL_NEW)
     net_branch_zero(mut a, machine.RAX, CC_E, refused)
-    net_mov(mut a, machine.RCX, machine.RAX)
-    net_imm(mut a, machine.RDX, 448)
-    net_call(mut a, FN_TASK_FUND)
-    net_mov(mut a, machine.R14, machine.RAX)
-    task_current(mut a, machine.R10)
-    net_load(mut a, machine.RAX, machine.R10, T_CELLS)
-    net_store(mut a, machine.R14, 8, machine.RAX)
-    net_store(mut a, machine.R10, T_CELLS, machine.R14)
-    win_process_lock(mut a, true)
-    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_PROCESSES)
-    net_store(mut a, machine.R14, 0, machine.RAX)
-    emit_direct_store_data(mut a.code, mut a.relocs, DATA_PROCESSES, machine.R14)
-    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_PROCESS_ID)
-    emit_add_imm32(mut a.code, machine.RAX, 2)
-    emit_direct_store_data(mut a.code, mut a.relocs, DATA_PROCESS_ID, machine.RAX)
-    net_store(mut a, machine.R14, 16, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RAX, CELL_HANDLE)
     net_store(mut a, machine.R13, 0, machine.RAX)
     emit_add_imm32(mut a.code, machine.RAX, 1)
     net_store(mut a, machine.R13, 16, machine.RAX)
-    win_process_lock(mut a, false)
     net_jump(mut a, done)
     net_place(mut a, refused)
     task_room(mut a, machine.R11)
@@ -12937,7 +12991,7 @@ fn win_process_provide() -> Result[Win64DirectFunction, String] {
     net_jump(mut a, done)
     net_place(mut a, invalid)
     net_load(mut a, machine.RCX, machine.R12, 32)
-    task_builtin(mut a, 0)
+    task_builtin(mut a, CAUSE_BOUNDS)
     net_place(mut a, done)
     net_finish(take a, "task_provide_process")
 }
@@ -12958,10 +13012,10 @@ fn win_process_wait() -> Result[Win64DirectFunction, String] {
     net_branch_imm(mut a, machine.RAX, 1, CC_E, done)
     net_branch_zero(mut a, machine.RAX, CC_E, park)
     net_mov(mut a, machine.RCX, machine.R13)
-    task_builtin(mut a, 0)
+    task_builtin(mut a, CAUSE_BOUNDS)
     net_place(mut a, park)
     net_imm(mut a, machine.R9, 0)
-    task_park(mut a, T_STOP, machine.R12, machine.R9)
+    task_park(mut a, T_STOP, machine.R12, machine.R9, machine.R9)
     net_jump(mut a, again)
     net_place(mut a, done)
     net_finish(take a, "process_stopped")
