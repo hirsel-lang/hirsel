@@ -87,6 +87,10 @@ pub type AppBuildConfig {
     reviewed: Option[Reviewed],
 }
 
+/// The processors an executable runs on: every one of its target, or the x86-64 ones with the
+/// instructions of the `x86-64-v3` level.
+pub type TargetCpu: key = Baseline | X64V3
+
 // The profile changes only which leaves open a frame. A target shell supplies
 // the runtime ABI. Only checked program reach can pick the final host shell.
 pub type NativePlan {
@@ -97,6 +101,9 @@ pub type NativePlan {
     emit_evidence: bool,
     assembly: Option[AssemblyAsk],
     prof_markers: bool,
+    cpu: TargetCpu,
+    // The optimization passes left out, in the order `optional_passes` has them.
+    disabled_passes: List[String],
     workers: Option[u64],
     // The most instances the program's entry may reach.
     instance_limit: Option[u64],
@@ -447,6 +454,8 @@ pub fn plain_release_lookup(plan: NativePlan) -> bool {
         && !native_selected_runtime(plan)
         && !native_recording(plan)
         && plan.workers == None
+        && plan.cpu == Baseline
+        && list.is_empty(plan.disabled_passes)
         && option.is_none(plan.app)
 }
 
@@ -456,6 +465,8 @@ pub fn plain_resumable_build(plan: NativePlan) -> bool {
     !native_is_recipe(plan)
         && !plan.emit_evidence
         && !plan.prof_markers
+        && plan.cpu == Baseline
+        && list.is_empty(plan.disabled_passes)
         && plan.assembly == None
         && plan.workers == None
         && plan.instance_limit == None
@@ -488,6 +499,116 @@ fn target_kind(triple: String) -> Result[NativeTarget, NativeRefusal] {
             _ => return Error(BadTarget("unsupported native target \(triple)")),
         },
     )
+}
+
+/// The passes `--disable-pass` takes. The compiler's `lower.optional_passes` is the same list.
+pub fn optional_passes() -> List[String] {
+    [
+        "promote",
+        "rewrite",
+        "reuse",
+        "loops",
+        "vectors",
+        "unroll",
+        "loop_tests",
+        "reuse_after_unroll",
+    ]
+}
+
+/// The passes that `given`, each a name or a comma-separated list of them, leaves out.
+fn passes_without(given: List[String]) -> Result[List[String], String] {
+    let known = optional_passes()
+    let mut asked: List[String] = []
+    for value in given {
+        let mut at = 0u64
+        while let Some((name, next)) = string.next_split(value, at, ",") {
+            at = next
+            if !list.contains(known, name) {
+                let mut takes = ""
+                string.join(mut takes, known, ", ")
+                return Error("--disable-pass takes \(takes), not \(std.json.quote(name))")
+            }
+            list.push(mut asked, clone(name))
+        }
+    }
+    let mut out: List[String] = []
+    for name in known {
+        if list.contains(asked, name) {
+            list.push(mut out, clone(name))
+        }
+    }
+    Ok(take out)
+}
+
+/// `request` with `names` given to `--disable-pass` as well.
+pub fn without_passes(
+    commands: List[table.Command],
+    request: parse.Request,
+    names: String,
+) -> parse.Request {
+    let mut asked = clone(request)
+    let options = table.options(commands[request.command])
+    for i in 0u64 .. list.len(options) {
+        if options[i].names[0] == "--disable-pass" {
+            list.push(mut asked.options, parse.Given(option: i, value: Some(clone(names))))
+        }
+    }
+    take asked
+}
+
+// The processor and the passes a build asks for. Only a source build of an executable on this
+// machine compiles with them. The compiler reads back a function's code by running every pass,
+// so a report that needs that takes no `--disable-pass`.
+fn code_choices(
+    commands: List[table.Command],
+    request: parse.Request,
+    target: NativeTarget,
+) -> Result[(TargetCpu, List[String]), NativeRefusal] {
+    let cmd = view commands[request.command]
+    let mut cpu = Baseline
+    let mut given: List[String] = []
+    for opt in request.options {
+        let flag = table.option_name(cmd, opt.option)
+        let value = option.unwrap_or(clone(opt.value), "")
+        if flag == "--target-cpu" {
+            cpu = match value {
+                "baseline" => Baseline,
+                "x86-64-v3" => X64V3,
+                _ => return Error(InvalidNative(
+                    "--target-cpu takes baseline or x86-64-v3, not \(std.json.quote(value))",
+                )),
+            }
+        } else if flag == "--disable-pass" {
+            list.push(mut given, take value)
+        }
+    }
+    let passes = passes_without(given) ?=> |why| InvalidNative(clone(why))
+    if cpu == X64V3 && target != LinuxX64 {
+        return Error(InvalidNative(
+            "--target-cpu x86-64-v3 requires target x86_64-unknown-linux-gnu",
+        ))
+    }
+    for (
+        named,
+        asked,
+    ) in [("--target-cpu", cpu != Baseline), ("--disable-pass", !list.is_empty(passes))] {
+        if !asked {
+            continue
+        }
+        for flag in ["--recipe", "--remote", "--code-store", "--selection"] {
+            if parse.has_option(commands, request, flag) {
+                return Error(InvalidNative("\(named) cannot be combined with \(flag)"))
+            }
+        }
+    }
+    if !list.is_empty(passes) {
+        for flag in ["--emit-evidence", "--report-frames", "--prof-markers"] {
+            if parse.has_option(commands, request, flag) {
+                return Error(InvalidNative("--disable-pass cannot be combined with \(flag)"))
+            }
+        }
+    }
+    Ok((cpu, take passes))
 }
 
 pub fn native_plan(
@@ -787,6 +908,12 @@ pub fn native_plan(
         }
     }
     let target = target_kind(clone(triple))?
+    let (cpu, take disabled_passes) = code_choices(commands, request, target)?
+    if emit_recipe && (cpu != Baseline || !list.is_empty(disabled_passes)) {
+        return Error(InvalidNative(
+            "--emit recipe cannot be combined with --target-cpu or --disable-pass",
+        ))
+    }
     if target == WindowsX64 {
         if runtime != None {
             return Error(InvalidNative(
@@ -858,6 +985,8 @@ pub fn native_plan(
         emit_evidence,
         assembly: take selections,
         prof_markers,
+        cpu,
+        disabled_passes: take disabled_passes,
         workers,
         instance_limit,
         target,
@@ -1050,6 +1179,13 @@ fn profile_identity(plan: NativePlan, profile: String) -> String {
     }
     if plan.prof_markers {
         put_str(mut framed, "prof-markers")
+    }
+    match plan.cpu {
+        Baseline => {},
+        X64V3 => put_str(mut framed, "cpu x86-64-v3"),
+    }
+    for name in plan.disabled_passes {
+        put_str(mut framed, "without \(name)")
     }
     if native_app_describe(plan) {
         put_str(mut framed, "describe")

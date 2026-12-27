@@ -101,7 +101,7 @@ pub fn rewrite_diagnostic(take fault: ir.Invalid) -> String {
 pub fn simplify(b: ir.Body) -> Result[Simplified, ir.Invalid] {
     let mut work = no_passes()
     let mut known = nothing_known()
-    simplify_counted(b, mut work, no_clock, mut known, false)
+    simplify_counted(b, 0, mut work, no_clock, mut known, false)
 }
 
 /// Settle an already checked recipe body, including redundant range checks
@@ -144,6 +144,7 @@ fn no_clock() -> u64 {
 
 fn simplify_counted(
     b: ir.Body,
+    off: u64,
     mut work: Passes,
     clock: fn() -> u64,
     mut known: Known,
@@ -152,35 +153,40 @@ fn simplify_counted(
     let mut at = clock()
     pass_inlined(mut work, b)
     rw_validate(b, ir.Before, mut work, mut at, clock)?
-    let lists = if native_lists {
-        small_lists(b, mut known)
-    } else {
+    let promoted = if skips(off, PASS_PROMOTE) {
         None
-    }
-    let promoted = if let Some(take w) = take lists {
-        match promote(w, mut known) {
-            Some(take p) => Some(take p),
-            None => Some(take w),
-        }
     } else {
-        promote(b, mut known)
+        let lists = if native_lists {
+            small_lists(b, mut known)
+        } else {
+            None
+        }
+        let promoted = if let Some(take w) = take lists {
+            match promote(w, mut known) {
+                Some(take p) => Some(take p),
+                None => Some(take w),
+            }
+        } else {
+            promote(b, mut known)
+        }
+        pass_ran(mut work, PASS_PROMOTE, b, promoted)
+        pass_time(mut work, PASS_PROMOTE, mut at, clock)
+        take promoted
     }
-    pass_ran(mut work, PASS_PROMOTE, b, promoted)
-    pass_time(mut work, PASS_PROMOTE, mut at, clock)
     let mut done = if let Some(take base) = take promoted {
         rw_validate(base, ir.After, mut work, mut at, clock)?
-        let mut done = rw_simplify(base)?
-        rw_count(mut work, base, done)
+        let mut done = rw_unless(off, base, mut work)?
         if done.body == None {
             done.body = Some(take base)
         }
         take done
     } else {
-        let done = rw_simplify(b)?
-        rw_count(mut work, b, done)
-        take done
+        rw_unless(off, b, mut work)?
     }
     pass_time(mut work, PASS_REWRITE, mut at, clock)
+    if skips(off, PASS_REUSE) {
+        return Ok(take done)
+    }
     let reused = match view done.body {
         Some(w) => {
             let reused = reuse_led(w, mut known)
@@ -198,6 +204,16 @@ fn simplify_counted(
         rw_validate(w, ir.After, mut work, mut at, clock)?
         done.body = Some(take w)
     }
+    Ok(take done)
+}
+
+fn rw_unless(off: u64, b: ir.Body, mut work: Passes) -> Result[Simplified, ir.Invalid] {
+    if skips(off, PASS_REWRITE) {
+        let report = Report(judged: ir.empty_list(), samples: ir.empty_list())
+        return Ok(Simplified(body: None, report: take report))
+    }
+    let done = rw_simplify(b)?
+    rw_count(mut work, b, done)
     Ok(take done)
 }
 
@@ -236,8 +252,19 @@ pub fn compiled_body(
     mut work: Passes,
     clock: fn() -> u64,
 ) -> Result[Option[ir.Body], ir.Invalid] {
+    compiled_without(b, 0, mut work, clock)
+}
+
+/// `compiled_body` without the passes in the set `off`, which `pass_set` makes. The body before
+/// any of them is as good to select from, once its vectors are whole.
+pub fn compiled_without(
+    b: ir.Body,
+    off: u64,
+    mut work: Passes,
+    clock: fn() -> u64,
+) -> Result[Option[ir.Body], ir.Invalid] {
     let mut known = nothing_known()
-    passed_body(b, mut work, clock, mut known)
+    passed_body(b, off, mut work, clock, mut known)
 }
 
 /// `compiled_body`, with what its passes noted about the checks they left.
@@ -245,7 +272,7 @@ pub fn noted_body(b: ir.Body) -> Result[(Option[ir.Body], Notes), ir.Invalid] {
     let mut known = nothing_known()
     known.notes = Some(asker())
     let mut work = no_passes()
-    let body = passed_body(b, mut work, no_clock, mut known)?
+    let body = passed_body(b, 0, mut work, no_clock, mut known)?
     let notes = match replace(mut known.notes, None) {
         Some(Asker(notes: take notes, ..)) => take notes,
         None => no_notes(),
@@ -255,16 +282,34 @@ pub fn noted_body(b: ir.Body) -> Result[(Option[ir.Body], Notes), ir.Invalid] {
 
 fn passed_body(
     b: ir.Body,
+    off: u64,
     mut work: Passes,
     clock: fn() -> u64,
     mut known: Known,
 ) -> Result[Option[ir.Body], ir.Invalid] {
-    let Simplified(body: take body, ..) = simplify_counted(b, mut work, clock, mut known, true)?
-    let wide = rw_replaced(b, take body, wide_divisions, PASS_LOOPS, mut work, clock, mut known)
+    let Simplified(
+        body: take body,
+        ..,
+    ) = simplify_counted(b, off, mut work, clock, mut known, true)?
+    let wide = rw_replaced(
+        b,
+        off,
+        take body,
+        wide_divisions,
+        PASS_LOOPS,
+        mut work,
+        clock,
+        mut known,
+    )
     let mut at = clock()
-    let (take picked, acyclic) = match view wide {
-        Some(w) => rw_choices(w, mut known, mut work),
-        None => rw_choices(b, mut known, mut work),
+    let (take picked, acyclic) = if skips(off, PASS_LOOPS) {
+        let kept: Option[ir.Body] = None
+        (take kept, false)
+    } else {
+        match view wide {
+            Some(w) => rw_choices(w, mut known, mut work),
+            None => rw_choices(b, mut known, mut work),
+        }
     }
     let chosen = if option.is_some(view picked) {
         take picked
@@ -278,32 +323,41 @@ fn passed_body(
     } else {
         PASS_LOOPS
     }
-    let unrolled = match view chosen {
-        Some(w) => {
-            let u = if acyclic {
-                None
-            } else {
-                unroll_loops(w, mut known)
+    let unrolled = if skips(off, PASS_UNROLL) {
+        None
+    } else {
+        match view chosen {
+            Some(w) => {
+                let u = if acyclic {
+                    None
+                } else {
+                    unroll_loops(w, mut known)
+                }
+                pass_ran(mut work, unroll, w, u)
+                take u
             }
-            pass_ran(mut work, unroll, w, u)
-            take u
-        }
-        None => {
-            let u = if acyclic {
-                None
-            } else {
-                unroll_loops(b, mut known)
+            None => {
+                let u = if acyclic {
+                    None
+                } else {
+                    unroll_loops(b, mut known)
+                }
+                pass_ran(mut work, unroll, b, u)
+                take u
             }
-            pass_ran(mut work, unroll, b, u)
-            take u
         }
     }
     pass_time(mut work, unroll, mut at, clock)
     let settled_unroll = if let Some(take u) = take unrolled {
         rw_validate(u, ir.After, mut work, mut at, clock)?
-        let Simplified(body: take s1, ..) = simplify_counted(u, mut work, clock, mut known, false)?
+        let Simplified(
+            body: take s1,
+            ..,
+        ) = simplify_counted(u, off, mut work, clock, mut known, false)?
         let post = match take s1 {
+            Some(take w1) if skips(off, PASS_PROMOTE) => take w1,
             Some(take w1) => match promote(w1, mut known) {
+                Some(take w2) if skips(off, PASS_REUSE_AFTER_UNROLL) => take w2,
                 Some(take w2) => {
                     let mut start = if detail {
                         clock()
@@ -333,22 +387,35 @@ fn passed_body(
     } else {
         PASS_LOOPS
     }
-    let split = if acyclic {
+    let split = if skips(off, PASS_TESTS) {
+        take settled_unroll
+    } else if acyclic {
         match view settled_unroll {
             Some(w) => pass_ran(mut work, tests, w, None),
             None => pass_ran(mut work, tests, b, None),
         }
         take settled_unroll
     } else {
-        rw_replaced(b, take settled_unroll, tested_loops, tests, mut work, clock, mut known)
+        rw_replaced(b, 0, take settled_unroll, tested_loops, tests, mut work, clock, mut known)
     }
     if let Some(w) = view split {
         let mut at = clock()
         rw_validate(w, ir.After, mut work, mut at, clock)?
     }
-    let joined = rw_replaced(b, take split, whole_vectors, PASS_VECTORS, mut work, clock, mut known)
+    // Selection takes a vector only whole, so no set leaves this out.
+    let joined = rw_replaced(
+        b,
+        0,
+        take split,
+        whole_vectors,
+        PASS_VECTORS,
+        mut work,
+        clock,
+        mut known,
+    )
     let divided = rw_replaced(
         b,
+        off,
         take joined,
         expand_const_div,
         PASS_VECTORS,
@@ -358,6 +425,7 @@ fn passed_body(
     )
     let forked = rw_replaced(
         b,
+        off,
         take divided,
         short_circuits,
         PASS_LOOPS,
@@ -367,6 +435,7 @@ fn passed_body(
     )
     let threaded = rw_replaced(
         b,
+        off,
         take forked,
         rw_repeat_tests,
         PASS_LOOPS,
@@ -376,6 +445,7 @@ fn passed_body(
     )
     let pruned = rw_replaced(
         b,
+        off,
         take threaded,
         without_unreached,
         PASS_VECTORS,
@@ -402,9 +472,10 @@ fn rw_choices(b: ir.Body, mut known: Known, mut work: Passes) -> (Option[ir.Body
     (take pick, acyclic)
 }
 
-// `done`, or `b` when no earlier pass changed it, after `pass`.
+// `done`, or `b` when no earlier pass changed it, after `pass`. `done` itself when `off` has `row`.
 fn rw_replaced(
     b: ir.Body,
+    off: u64,
     take done: Option[ir.Body],
     pass: fn(ir.Body, mut Known) -> Option[ir.Body],
     row: u64,
@@ -412,6 +483,9 @@ fn rw_replaced(
     clock: fn() -> u64,
     mut known: Known,
 ) -> Option[ir.Body] {
+    if skips(off, row) {
+        return done
+    }
     let mut at = clock()
     let changed = match view done {
         Some(w) => {

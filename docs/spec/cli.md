@@ -1603,7 +1603,8 @@ and keeps no verdict, so it proves everything again each time, and a later build
 `--selection` needs a `--release` build of a package for x86-64 Linux, or a
 [recipe](#selected-assembly-for-a-recipe). It goes with none of `--emit`, `--remote`,
 `--workspace`, `--member`, `--product`, `--image`, `--inputs`, `--show-settings`, `--manifest`,
-`--store`, `--emit-evidence` and `--prof-markers`, and with `--code-store` only for a recipe.
+`--store`, `--emit-evidence`, `--prof-markers`, `--disable-pass` and `--target-cpu x86-64-v3`, and
+with `--code-store` only for a recipe.
 
 With `--json`, `native.assembly` has a row for each replaced function:
 
@@ -1685,7 +1686,8 @@ Its outcome kind is `Published` with effect `committed`, and its `result` is
 `{ recipe }`, the recipe's hash.
 Both refuse the options that measure, order or instrument the compile of an executable:
 `--report-phases`, `--report-frames`, `--self-profile`, `--generate-trace`, `--metrics`,
-`--randomize`, `--prof-markers` and `--logical-charge-report`. `--recipe` also refuses every
+`--randomize`, `--prof-markers`, `--target-cpu`, `--disable-pass` and `--logical-charge-report`.
+`--recipe` also refuses every
 `--set` except `build.recording` and `host.remote.*`.
 `--recipe` takes [`--selection`](#selected-assembly-for-a-recipe).
 
@@ -1877,6 +1879,21 @@ On Linux x86-64, `--set build.recording=true` selects the recording shell for
 [supported programs](../recording.md#recording-builds). `hirsel run PACKAGE --record PATH`
 also enables capture, as `hirsel test … --record PATH` does for one selected test. Replay the
 retained image with `hirsel tape replay PATH`.
+
+`hirsel build --target-cpu x86-64-v3` compiles for x86-64 processors of the `x86-64-v3` level,
+which have AVX2, BMI2 and FMA. It needs the target `x86_64-unknown-linux-gnu`.
+`--target-cpu baseline`, the default, runs on every processor of the target.
+
+`hirsel build --disable-pass NAME` compiles without an optimization pass, to measure what the
+pass does. Repeat it, or separate names with commas. `HIRSEL_DISABLE_PASSES` holds such a list
+too, and a build leaves out the passes that either one names. The passes are `promote`,
+`rewrite`, `reuse`, `loops`, `vectors`, `unroll`, `loop_tests` and `reuse_after_unroll`. The
+executable does the same as any other build of its sources.
+
+Both options change the build identity, so no build reuses the code of one that chose otherwise.
+Neither `x86-64-v3` nor a left-out pass goes with `--recipe`, `--emit recipe`, `--remote`,
+`--code-store` or `--selection`. `--disable-pass` also refuses `--emit-evidence`,
+`--report-frames` and `--prof-markers`. An unknown processor or pass is refused.
 
 Use `--code-store DIR` to reuse authenticated native members. The checker
 still discovers the definitions for the current request. `DIR` may be absolute or
@@ -3196,6 +3213,9 @@ that generate the same code write the same keys in the same cache directory. It 
 the executable. Such a build asks no remote cache. The cache records which compiler used each
 text, and a build by another one refuses with status 1 rather than read records it did not
 write; `hirsel cache clean` forgets them.
+
+`hirsel build` also reads `HIRSEL_DISABLE_PASSES`, the names of
+[passes to leave out](#native-build-options). An empty value names none.
 
 If the compiler reaches its own limit during `test --workspace`, it exits 71
 and prints the workspace member and phase in progress to standard error, if
