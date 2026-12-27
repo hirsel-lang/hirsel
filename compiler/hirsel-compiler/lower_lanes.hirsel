@@ -484,23 +484,19 @@ fn vector_operator(
         lane = arithmetic(mut l, op, shape.lane, lane, count)
     }
     if signed && shape.alignment == 8 {
-        if let Some(k) = const_value(l, count) && k < 64 {
-            if k == 63 {
-                return Some(vector1(mut l, "sign_i64", xs))
-            }
-            // Bias into unsigned order. The bias is divisible by every legal shift divisor.
-            let bias = vector_each(mut l, shape, vector_sign(shape))
-            let offset = vector_each(mut l, shape, vector_sign(shape) >> k)
-            let biased = vector2(mut l, "xor", xs, bias)
-            let moved = vector_shift(mut l, "shr_i64", biased, count)
-            return Some(vector2(mut l, "sub_i64", moved, offset))
+        if const_value(l, count) == Some(63) {
+            return Some(vector1(mut l, "sign_i64", xs))
         }
-        let width = constant(mut l, 64)
-        let rest = wrap(mut l, ir.Sub, width, count)
-        let sign = vector1(mut l, "sign_i64", xs)
-        let high = vector_shift(mut l, "shl_i64", sign, rest)
-        let low = vector_shift(mut l, "shr_i64", xs, count)
-        return Some(vector2(mut l, "or", low, high))
+        // Bias into unsigned order. The bias is divisible by every legal shift divisor.
+        let bias = vector_each(mut l, shape, vector_sign(shape))
+        let offset = if let Some(k) = const_value(l, count) && k < 64 {
+            vector_each(mut l, shape, vector_sign(shape) >> k)
+        } else {
+            vector_shift(mut l, "shr_i64", bias, count)
+        }
+        let biased = vector2(mut l, "xor", xs, bias)
+        let moved = vector_shift(mut l, "shr_i64", biased, count)
+        return Some(vector2(mut l, "sub_i64", moved, offset))
     }
     let name = if left {
         "shl"
@@ -535,15 +531,17 @@ fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -
     if shape.alignment == 4 {
         return dwords
     }
-    let shorts = compact_lanes(
-        mut l,
-        if shape.lane == types.U16 {
-            "packus_i32"
-        } else {
-            "packss_i32"
-        },
-        dwords,
-    )
+    if shape.lane == types.U16 {
+        // The input is already in 0..65535. Bias it into the signed pack's range.
+        let offset = constant(mut l, 0x0000800000008000)
+        let mut offsets: List[ir.ValueId] = ir.empty_list()
+        ir.fill(mut offsets, list.len(dwords), offset)
+        let signed = vector2(mut l, "sub_i32", dwords, offsets)
+        let shorts = compact_lanes(mut l, "packss_i32", signed)
+        let sign = vector_each(mut l, shape, 0x8000)
+        return vector2(mut l, "xor", shorts, sign)
+    }
+    let shorts = compact_lanes(mut l, "packss_i32", dwords)
     if shape.alignment == 2 {
         return shorts
     }
@@ -558,54 +556,8 @@ fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -
     )
 }
 
-fn spread_dwords(
-    mut l: Lower,
-    shape: types.VectorLayout,
-    packet: List[ir.ValueId],
-) -> List[ir.ValueId] {
-    let width = shape.alignment
-    let signed = types.is_signed(shape.lane)
-    let mut out: List[ir.ValueId] = ir.empty_list()
-    for i in 0u64 .. shape.count / 4 {
-        let mut picks: Inline[u64, 2] = [int.U64_MAX; 2]
-        for j in 0u64 .. 4 {
-            let first = ((4 * i + j) * width) % 16
-            let at = 4 * (j % 2)
-                + if signed {
-                    4 - width
-                } else {
-                    0
-                }
-            for k in 0u64 .. width {
-                picks[j / 2] ^= (255 - first - k) << (8 * (at + k))
-            }
-        }
-        let index: List[ir.ValueId] = [constant(mut l, picks[0]), constant(mut l, picks[1])]
-        let pair = slice(packet, 2 * (i * width / 4), 2)
-        ir.extend(mut out, vector2(mut l, "pick_i8", pair, index))
-    }
-    if signed {
-        let by = constant(mut l, 32 - width * 8)
-        return vector_shift(mut l, "sar_i32", out, by)
-    }
-    out
-}
-
-// Each lane in a word of its own, as a list keeps it.
-fn spread_lanes(
-    mut l: Lower,
-    shape: types.VectorLayout,
-    packet: List[ir.ValueId],
-) -> List[ir.ValueId] {
-    if shape.alignment == 8 {
-        return ir.dup(packet)
-    }
-    let dwords = if shape.alignment == 4 {
-        ir.dup(packet)
-    } else {
-        spread_dwords(mut l, shape, packet)
-    }
-    let upper = if types.is_signed(shape.lane) {
+fn spread_dwords(mut l: Lower, signed: bool, dwords: List[ir.ValueId]) -> List[ir.ValueId] {
+    let upper = if signed {
         let count = constant(mut l, 31)
         vector_shift(mut l, "sar_i32", dwords, count)
     } else {
@@ -620,6 +572,46 @@ fn spread_lanes(
         ] = [dwords[2 * i], dwords[2 * i + 1], upper[2 * i], upper[2 * i + 1]]
         ir.extend(mut out, vector_call(mut l, "low_i32", clone(words), 2))
         ir.extend(mut out, vector_call(mut l, "high_i32", take words, 2))
+    }
+    out
+}
+
+// Extend one sublane from each dword in parallel. Restore the original order
+// by indexing the resulting words, without shuffling the packet at runtime.
+fn spread_lanes(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    packet: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    if shape.alignment == 8 {
+        return ir.dup(packet)
+    }
+    let signed = types.is_signed(shape.lane)
+    if shape.alignment == 4 {
+        return spread_dwords(mut l, signed, packet)
+    }
+    let bits = 8 * shape.alignment
+    let per = 32 / bits
+    let right = constant(mut l, 32 - bits)
+    let shift = if signed {
+        "sar_i32"
+    } else {
+        "shr_i32"
+    }
+    let mut groups: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. per {
+        let top = if i + 1 == per {
+            ir.dup(packet)
+        } else {
+            let left = constant(mut l, 32 - (i + 1) * bits)
+            vector_shift(mut l, "shl_i32", packet, left)
+        }
+        let dwords = vector_shift(mut l, shift, top, right)
+        ir.extend(mut groups, spread_dwords(mut l, signed, dwords))
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. shape.count {
+        ir.push(mut out, groups[(i % per) * (shape.count / per) + i / per])
     }
     out
 }
