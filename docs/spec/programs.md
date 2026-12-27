@@ -947,7 +947,7 @@ which the toolchain supplies (LANG-20). These rules hold:
 - **Retention is decided by form.** A `match` whose scrutinee, or an `if` whose condition,
   is a constant expression keeps only its taken arm in retained code (PROG-10). A constant
   expression here is a manifest constant expression (LANG-20): literals, operators,
-  constructions, manifest constants, toolchain constants and `bytes[T]`, so it has no call
+  constructions, manifest constants, toolchain constants, `bytes[T]` and `plain[T]`, so it has no call
   and no local. Retention and types read manifest constant expressions only.
   So `match target.os { ... }` keeps one
   arm, and `let o = target.os` followed by `match o { ... }` keeps every arm, on every engine. A

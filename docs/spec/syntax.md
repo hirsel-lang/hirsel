@@ -43,7 +43,7 @@ may also use a keyword as its former name after `was` or as a member of a part p
 It remains an ordinary name elsewhere. In other positions a keyword cannot
 be used as a name. These words are contextual and ordinary elsewhere: `drop` after a resource declaration; `plain`, `shareable`, `send`, `cross`, `key`, `ordered`, `integer`, `float`, `byte_array`, `packed`,
 `streamable`, `codec` and `inert` in a bound list; `via` after a bound list, and `to` and `from` in
-its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
+its parentheses; `removed` before a field or variant name; `was` after a type's bounds, or after its name and type parameters when it has none, after its `via` and `grant bytes` when no `was` stands earlier, and after a field's type or a variant on the same line; `own` before `fn` in a type; `waits` after a function or callable header; `noalloc` after a function, callable or closure header, after `waits`, and after a finalizer's parameter; `bound` before `bytes` or `steps` at the start of a primary expression or before a bound alias name at item scope; `steps` after `bound`, as a parameter mark and as an argument mark; `clone` at the start of an item; `plain` before `[` at the start of a primary expression, unless a parameter, `let`, mapper or pattern earlier in the same item names a local `plain`, which `plain[i]` then indexes; `pkg` in the visibility position of a named declaration; `cold` before `fn` at the start of a function item; `limit` and `forever` after `loop` or a `while` condition, before the body; `grant` after a type's bounds. Library types and functions, including `Region`,
 `View`, `Rc`, `Arc` and `Capacity`, are ordinary names. `_` is the discard pattern, and after `const` it names an assertion
 ([LANG-20](language.md#lang-20-constants)). In a function or closure parameter list,
 it discards the parameter without introducing a name. Each discarded parameter keeps its
@@ -362,7 +362,7 @@ mapper      = prefix | "|", pattern-atom, "|", prefix ;
 argument    = [ member-name, ":" ], expression | ( "bytes" | "steps" ), expression ;
 primary     = literal | format-string | raw-lines | type-path | move-update
             | "(", ")" | "(", expression, ")"
-            | "bytes", "[", type, "]"
+            | ( "bytes" | "plain" ), "[", type, "]"
             | "(", expression, ":", type, ")"
             | "(", expression, ",", list(expression), ")"
             | "[", list(expression), "]" | "[", expression, ";", integer, "]"
@@ -433,7 +433,7 @@ Precedence, strongest first:
 | assignment | statement only, no chaining |
 
 The grammar is context-free. Parsing needs no names or types: types appear only after
-`:` and `->`, an **ascription** `(e : T)` included, inside `[ ]` after a type path or after the keyword `bytes` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge); as an argument, `bytes [` always begins that form, so a marked argument that starts with an array literal, such as `[a, b][i]`, is parenthesized) and on the right of a type definition; only a direct path immediately followed by `::[types](args)` takes explicit call types.
+`:` and `->`, an **ascription** `(e : T)` included, inside `[ ]` after a type path or after the keyword `bytes` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge); as an argument, `bytes [` always begins that form, so a marked argument that starts with an array literal, such as `[a, b][i]`, is parenthesized) or the contextual word `plain` (LANG-2) and on the right of a type definition; only a direct path immediately followed by `::[types](args)` takes explicit call types.
 `::` is one token; it and the required `(` obey the call continuation newline rule.
 Postfix `[ ]` without `::` always indexes, including in `f[T](x)`. A call, index, field
 or `?` that follows a mapper value is part of that mapper. Write `(e ?=> m).f` to

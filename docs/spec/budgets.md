@@ -369,6 +369,24 @@ fn item[T](n: u64) -> u64 { n * bytes[T] }
 const BAD: u64 = bytes[List]                                 // refused: LANG-12, List takes a type argument
 ```
 
+**`plain[T]`** is the same form for `T`'s kind: an expression of type `bool`, `true` when `T` is
+plain and `false` when it is own ([OWN-2](ownership.md#own-2-type-summaries)). It is `true` for
+exactly the types that satisfy a `plain` bound, so a capability such as `Dir` is plain and a
+`View` of an owner is not. Like `bytes[T]` it is a constant that costs no step and charges
+nothing, takes the same types and refuses the same ones, and has its value at each
+instantiation of a generic body. As the condition of an `if` it is a manifest constant
+expression ([PROG-6](programs.md#prog-6-one-meaning)), so no instance tests it at run time. Both
+arms are still checked for every `T` the declaration admits: the query grants no bound, so an
+arm may not copy a `T` because `plain[T]` is `true` there. `plain` is a contextual word, not a
+keyword ([LANG-2](syntax.md#lang-2-keywords)).
+
+```hirsel
+type Pair { a: u64, b: u32 }
+const COPIED: bool = plain[Pair]                             // true
+const OWNED: bool = plain[Option[String]]                    // false
+fn walk[T](xs: List[T]) -> u64 { if plain[T] { 0 } else { list.len(xs) } }
+```
+
 **The core module `charge`** holds MEM-24's recipes as functions of sizes and counts. They
 are the only place in any package where a recipe's own constants (the 256-byte task record,
 the 32-byte cause cell, the 64-byte channel base, Map's 16-byte entry overhead, the

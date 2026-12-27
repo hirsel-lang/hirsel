@@ -1146,7 +1146,7 @@ compile-time parameter and no compile-time block ([reserved](reserved.md#not-in-
 
 **Two kinds of constant, one keyword.** A **manifest constant expression** uses only
 literals, operators, tuples, records, plain values, `Inline` array constructions, manifest constants, the
-toolchain constants below and `bytes[T]` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge));
+toolchain constants below, `bytes[T]` and `plain[T]` ([MEM-33](budgets.md#mem-33-reading-a-logical-charge));
 it calls no function, except `simd.splat` as **Vectors in constants**, below, allows. A constant
 whose initialiser is one is a **manifest constant**. A **computed constant** is one whose initialiser calls any other function or names a computed
 constant, and every constant whose own type is `FrozenBytes`. Which kind a constant is follows from its type, its initialiser and the
