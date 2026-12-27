@@ -43,7 +43,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -87,14 +87,32 @@ static struct { const void *bytes; size_t size; unsigned seen; } held[] = {
 // holds them.
 static struct private { unsigned char bytes[48]; size_t size; int raw; } private[4096];
 static size_t privates;
+// By their first two bytes, which secrets there are, so that a block is read once.
+static unsigned char starts[65536];
+// The same of each word of a secret in either byte order, for a look at the stack.
+static unsigned char words[65536];
 // Whether a drawn key and a raw secret of each size was in a block at some time.
 static int in_block[2][2];
 static unsigned points_made;
 static void make_private(const unsigned char *bytes, size_t size, int raw) {
+    for (size_t n = 0; n < privates; ++n)
+        if (private[n].size == size && private[n].raw == raw && !memcmp(private[n].bytes, bytes, size)) return;
     CHECK(privates < sizeof private / sizeof *private && size <= sizeof private->bytes);
     struct private *it = private + privates++;
     memcpy(it->bytes, bytes, it->size = size);
     it->raw = raw;
+    starts[bytes[0] | bytes[1] << 8] = 1;
+    for (size_t part = size == 30; part < size / 8; ++part) {
+        uint64_t word;
+        memcpy(&word, bytes + 8 * part - (size == 30), 8);
+        words[word & 65535] = words[__builtin_bswap64(word) & 65535] = 1;
+    }
+}
+static int private_in(const unsigned char *p, size_t size) {
+    for (size_t at = 0; at + 1 < size; ++at)
+        for (size_t n = 0; starts[p[at] | p[at + 1] << 8] && n < privates; ++n)
+            if (size - at >= private[n].size && !memcmp(p + at, private[n].bytes, private[n].size)) return 1;
+    return 0;
 }
 // The PQ guest's draws are the bytes 0, 1, 2 and so on. A FIPS 203 and RFC 7748
 // written in Python from their texts makes from them the key material of the
@@ -125,12 +143,81 @@ static const char *const pq_secrets[] = {
     "\xea\x95\x39\x8d\x61\x1b\xa2\x44\x87\x6b\xc1\xaa\x2f\xab\xe4\xa4\xab\x6f\xe4\x1e\x3c\x80\x22\x3d\x00\xf2\x47\xd6\x95\x98\xf9\xce",
     "\xf7\x7b\x7f\x6b\x15\xc7\x3f\xe2\xcc\x54\x6b\x67\xfb\x77\x4c\xa1\x9b\x42\xcd\x46\x3e\xa9\xfb\xb9\x84\xca\x47\x7a\x77\xb6\xc7\x10",
 };
-static void pq_start(void) {
+// The first seed is also what published TLS vectors give as a public value, so the
+// TLS guest starts at the second.
+static void pq_start(size_t first) {
     for (size_t n = 0; n < MATERIAL; ++n)
         for (size_t at = 0; at < material[n].size; at += 32)
             make_private((const unsigned char *)material[n].bytes + at, 32, 0);
-    for (size_t n = 0; n < sizeof pq_secrets / sizeof *pq_secrets; ++n)
+    for (size_t n = first; n < sizeof pq_secrets / sizeof *pq_secrets; ++n)
         make_private((const unsigned char *)pq_secrets[n], 32, 0);
+}
+// The TLS guest runs the published traces. A Python HKDF, HMAC and X25519 make
+// from them these secrets, each of which must come up as a key, as an input or as
+// an output of the system's cryptography, and none of which may be left behind.
+static struct { const char *bytes; size_t size; const char *name; unsigned seen; } traced[] = {
+    {"\x8b\xd4\x05\x4f\xb5\x5b\x9d\x63\xfd\xfb\xac\xf9\xf0\x4b\x9f\x0d\x35\xe6\xd6\x3f\x53\x75\x63\xef\xd4\x62\x72\x90\x0f\x89\x49\x2d", 32, "agreement", 0},
+    {"\x1d\xc8\x26\xe9\x36\x06\xaa\x6f\xdc\x0a\xad\xc1\x2f\x74\x1b\x01\x04\x6a\xa6\xb9\x9f\x69\x1e\xd2\x21\xa9\xf0\xca\x04\x3f\xbe\xac", 32, "handshake secret", 0},
+    {"\xb3\xed\xdb\x12\x6e\x06\x7f\x35\xa7\x80\xb3\xab\xf4\x5e\x2d\x8f\x3b\x1a\x95\x07\x38\xf5\x2e\x96\x00\x74\x6a\x0e\x27\xa5\x5a\x21", 32, "c hs traffic", 0},
+    {"\xb8\x0a\xd0\x10\x15\xfb\x2f\x0b\xd6\x5f\xf7\xd4\xda\x5d\x6b\xf8\x3f\x84\x82\x1d\x1f\x87\xfd\xc7\xd3\xc7\x5b\x5a\x7b\x42\xd9\xc4", 32, "c finished", 0},
+    {"\xdb\xfa\xa6\x93\xd1\x76\x2c\x5b\x66\x6a\xf5\xd9\x50\x25\x8d\x01", 16, "c hs key", 0},
+    {"\xb6\x7b\x7d\x69\x0c\xc1\x6c\x4e\x75\xe5\x42\x13\xcb\x2d\x37\xb4\xe9\xc9\x12\xbc\xde\xd9\x10\x5d\x42\xbe\xfd\x59\xd3\x91\xad\x38", 32, "s hs traffic", 0},
+    {"\x00\x8d\x3b\x66\xf8\x16\xea\x55\x9f\x96\xb5\x37\xe8\x85\xc3\x1f\xc0\x68\xbf\x49\x2c\x65\x2f\x01\xf2\x88\xa1\xd8\xcd\xc1\x9f\xc8", 32, "s finished", 0},
+    {"\x3f\xce\x51\x60\x09\xc2\x17\x27\xd0\xf2\xe4\xe8\x6e\xe4\x03\xbc", 16, "s hs key", 0},
+    {"\x18\xdf\x06\x84\x3d\x13\xa0\x8b\xf2\xa4\x49\x84\x4c\x5f\x8a\x47\x80\x01\xbc\x4d\x4c\x62\x79\x84\xd5\xa4\x1d\xa8\xd0\x40\x29\x19", 32, "master secret", 0},
+    {"\x9e\x40\x64\x6c\xe7\x9a\x7f\x9d\xc0\x5a\xf8\x88\x9b\xce\x65\x52\x87\x5a\xfa\x0b\x06\xdf\x00\x87\xf7\x92\xeb\xb7\xc1\x75\x04\xa5", 32, "c ap traffic", 0},
+    {"\x17\x42\x2d\xda\x59\x6e\xd5\xd9\xac\xd8\x90\xe3\xc6\x3f\x50\x51", 16, "c ap key", 0},
+    {"\xa1\x1a\xf9\xf0\x55\x31\xf8\x56\xad\x47\x11\x6b\x45\xa9\x50\x32\x82\x04\xb4\xf4\x4b\xfb\x6b\x3a\x4b\x4f\x1f\x3f\xcb\x63\x16\x43", 32, "s ap traffic", 0},
+    {"\x9f\x02\x28\x3b\x6c\x9c\x07\xef\xc2\x6b\xb9\xf2\xac\x92\xe3\x56", 16, "s ap key", 0},
+    {"\x7d\xf2\x35\xf2\x03\x1d\x2a\x05\x12\x87\xd0\x2b\x02\x41\xb0\xbf\xda\xf8\x6c\xc8\x56\x23\x1f\x2d\x5a\xba\x46\xc4\x34\xec\x19\x6c", 32, "resumption master", 0},
+    {"\xfc\xdf\xcc\x72\x72\x5a\xae\xe4\x8b\xf6\x4e\x4f\xd8\xb7\x49\xcd\xbd\xba\xb3\x9d\x90\xda\x0b\x26\xe2\x24\x5c\xa6\xea\x16\x72\x07", 32, "c ap traffic 1", 0},
+    {"\x38\x79\xd8\x2f\x5f\x14\x05\x6e\x62\x3f\x2c\xe5\xbf\xc6\x6f\xce", 16, "its key", 0},
+    {"\x87\x97\x25\x46\xec\xaf\xeb\x08\x78\x96\xe3\x80\x84\x2a\x1e\xb7\x64\xb9\xb8\x79\x65\x95\xe0\xb5\xda\x16\x9f\x4f\xea\x4e\xa6\x72", 32, "PSK 00 01", 0},
+    {"\x4e\xcd\x0e\xb6\xec\x3b\x4d\x87\xf5\xd6\x02\x8f\x92\x2c\xa4\xc5\x85\x1a\x27\x7f\xd4\x13\x11\xc9\xe6\x2d\x2c\x94\x92\xe1\xc4\xf3", 32, "PSK", 0},
+    {"\x9b\x21\x88\xe9\xb2\xfc\x6d\x64\xd7\x1d\xc3\x29\x90\x0e\x20\xbb\x41\x91\x50\x00\xf6\x78\xaa\x83\x9c\xbb\x79\x7c\xb7\xd8\x33\x2c", 32, "early secret", 0},
+    {"\x69\xfe\x13\x1a\x3b\xba\xd5\xd6\x3c\x64\xee\xbc\xc3\x0e\x39\x5b\x9d\x81\x07\x72\x6a\x13\xd0\x74\xe3\x89\xdb\xc8\xa4\xe4\x72\x56", 32, "binder key", 0},
+    {"\x55\x88\x67\x3e\x72\xcb\x59\xc8\x7d\x22\x0c\xaf\xfe\x94\xf2\xde\xa9\xa3\xb1\x60\x9f\x7d\x50\xe9\x0a\x48\x22\x7d\xb9\xed\x7e\xaa", 32, "its finished", 0},
+    {"\xf4\x41\x94\x75\x6f\xf9\xec\x9d\x25\x18\x06\x35\xd6\x6e\xa6\x82\x4c\x6a\xb3\xbf\x17\x99\x77\xbe\x37\xf7\x23\x57\x0e\x7c\xcb\x2e", 32, "second agreement", 0},
+    {"\x00\x5c\xb1\x12\xfd\x8e\xb4\xcc\xc6\x23\xbb\x88\xa0\x7c\x64\xb3\xed\xe1\x60\x53\x63\xfc\x7d\x0d\xf8\xc7\xce\x4f\xf0\xfb\x4a\xe6", 32, "second handshake secret", 0},
+    {"\x2f\xaa\xc0\x8f\x85\x1d\x35\xfe\xa3\x60\x4f\xcb\x4d\xe8\x2d\xc6\x2c\x9b\x16\x4a\x70\x97\x4d\x04\x62\xe2\x7f\x1a\xb2\x78\x70\x0f", 32, "second c hs traffic", 0},
+    {"\x5a\xce\x39\x4c\x26\x98\x0d\x58\x12\x43\xf6\x27\xd1\x15\x0a\xe2\x7e\x37\xfa\x52\x36\x4e\x0a\x7f\x20\xac\x68\x6d\x09\xcd\x0e\x8e", 32, "second c finished", 0},
+    {"\xfe\x92\x7a\xe2\x71\x31\x2e\x8b\xf0\x27\x5b\x58\x1c\x54\xee\xf0\x20\x45\x0d\xc4\xec\xff\xaa\x05\xa1\xa3\x5d\x27\x51\x8e\x78\x03", 32, "second s hs traffic", 0},
+    {"\x4b\xb7\x4c\xae\x7a\x5d\xc8\x91\x46\x04\xc0\xbf\xbe\x2f\x0c\x06\x23\x96\x88\x39\x22\xbe\xc8\xa1\x5e\x2a\x9b\x53\x2a\x5d\x39\x2c", 32, "second s finished", 0},
+    {"\xe2\xd3\x2d\x4e\xd6\x6d\xd3\x78\x97\xa0\xe8\x0c\x84\x10\x75\x03\xce\x58\xbf\x8a\xad\x4c\xb5\x5a\x50\x02\xd7\x7e\xcb\x89\x0e\xce", 32, "second master secret", 0},
+    {"\x2a\xbb\xf2\xb8\xe3\x81\xd2\x3d\xbe\xbe\x1d\xd2\xa7\xd1\x6a\x8b\xf4\x84\xcb\x49\x50\xd2\x3f\xb7\xfb\x7f\xa8\x54\x70\x62\xd9\xa1", 32, "second c ap traffic", 0},
+    {"\xcc\x21\xf1\xbf\x8f\xeb\x7d\xd5\xfa\x50\x5b\xd9\xc4\xb4\x68\xa9\x98\x4d\x55\x4a\x99\x3d\xc4\x9e\x6d\x28\x55\x98\xfb\x67\x26\x91", 32, "second s ap traffic", 0},
+    {"\x5e\x95\xbd\xf1\xf8\x90\x05\xea\x2e\x9a\xa0\xba\x85\xe7\x28\xe3\xc1\x9c\x5f\xe0\xc6\x99\xe3\xf5\xbe\xe5\x9f\xae\xbd\x0b\x54\x06", 32, "second resumption master", 0},
+    {"\xd3\xa2\x4f\xd0\x46\xd8\xb5\xb0\x94\xd4\xf7\xd9\x56\xf8\xa9\x51\x27\x2b\x66\x0e\xee\x3a\xcc\x46\xa5\x2a\x86\x21\x9a\xa2\xa3\x69", 32, "second PSK", 0},
+    {"\x3f\xbb\xe6\xa6\x0d\xeb\x66\xc3\x0a\x32\x79\x5a\xba\x0e\xff\x7e\xaa\x10\x10\x55\x86\xe7\xbe\x5c\x09\x67\x8d\x63\xb6\xca\xab\x62", 32, "early traffic", 0},
+    {"\x47\x79\xe9\x1f\x01\xaa\x27\x7a\xc9\x4c\xd4\x89\xd9\xd4\xc3\x18\x57\xe8\x6c\x2d\x82\x79\x86\x5d\x86\xed\xa9\x32\x38\x66\x00\xb9", 32, "its packet key", 0},
+    {"\x63\x96\xcd\x15\xe8\xf6\xec\x5d\x62\x96\x01\x5d\xa0\xbc\x1f\xae\x6d\x59\x07\x0a\xc9\x10\x7d\x3a\x64\xd2\x26\x70\x1d\x2f\x3f\x45", 32, "its mask key", 0},
+    {"\x1a\xcc\x1d\xf6\x0a\x49\xf7\x15\x0c\x59\x31\x83\xaa\x6d\xbd\x37\xd1\x8d\xcc\x4e\x68\xeb\x25\x9f\x3a\x77\xdc\x6e\x00\xb6\xb6\xa2\x3a\xca\x01\xbc\xf4\xc8\x20\x02\xa3\x86\x54\xa8\x0b\xce\x47\x2b", 48, "early traffic, SHA-384", 0},
+    {"\xaa\xf5\x73\x9e\x15\xb0\xfe\x8e\x5f\x58\x12\xaf\x14\x2a\x69\x03\x6f\xf6\xbc\x89\xad\x56\x0e\x90\xbc\xff\xf9\x88\xc5\xec\xbe\x97", 32, "its packet key", 0},
+    {"\x9c\xc0\x8a\x86\x29\x57\x8e\x90\xb2\x58\x30\x9c\x17\x34\x6c\xa4\xb9\x5c\x92\x63\x9c\x4d\xfb\x9e\x51\xe5\xe8\x51\x89\xf3\x23\x11", 32, "its mask key", 0},
+    {"\x9a\xc3\x12\xa7\xf8\x77\x46\x8e\xbe\x69\x42\x27\x48\xad\x00\xa1\x54\x43\xf1\x82\x03\xa0\x7d\x60\x60\xf6\x88\xf3\x0f\x21\x63\x2b", 32, "ChaCha20 packets", 0},
+    {"\xc6\xd9\x8f\xf3\x44\x1c\x3f\xe1\xb2\x18\x20\x94\xf6\x9c\xaa\x2e\xd4\xb7\x16\xb6\x54\x88\x96\x0a\x7a\x98\x49\x79\xfb\x23\xe1\xc8", 32, "its packet key", 0},
+    {"\x25\xa2\x82\xb9\xe8\x2f\x06\xf2\x1f\x48\x89\x17\xa4\xfc\x8f\x1b\x73\x57\x36\x85\x60\x85\x97\xd0\xef\xcb\x07\x6b\x0a\xb7\xa7\xa4", 32, "its mask key", 0},
+    {"\x0c\xf4\xd8\x40\x18\x0c\xa1\x35\x2e\x53\x42\x09\x70\x72\x94\x95", 16, "s ap packet key", 0},
+    {"\xb8\xe6\x11\x2f\x7e\x52\xcd\xa8\xd8\x64\x6e\x4e\x70\xc1\x99\x32", 16, "s ap mask key", 0},
+    {"\xab\xbf\x1c\xc9\x29\xc0\x18\x38\x95\xf7\xd3\xb0\x9f\x01\xde\x7c\x68\xfa\x6e\xef\xcc\x9c\x1e\xd0\x49\x76\x77\x4b\x8d\x39\xa2\xca", 32, "s ap packets, next phase", 0},
+    {"\xc5\x0b\x59\x78\x20\xac\x33\xea\x73\xb3\x35\x49\x42\x73\x0e\xbb", 16, "its packet key", 0},
+    {"\xc6\x1e\x7a\x93\x74\x4f\x39\xee\x10\x73\x4a\xfe\x3f\xf7\xa0\x87", 16, "SRTP session key", 0},
+    {"\xce\xbe\x32\x1f\x6f\xf7\x71\x6b\x6f\xd4\xab\x49\xaf\x25\x6a\x15\x6d\x38\xba\xa4", 20, "SRTP session MAC key", 0},
+    {"\xd3\x4f\x54\x7f\x4c\xa4\xf9\xa7\x44\x70\x06\xfe\x7f\xcb\xf7\x68", 16, "SFrame key", 0},
+    {"\xa5\x08\x36\x15\xf6\x02\xfa\xcd\x85\x54\xeb\xe9\x9d\x99\xc0\x34", 16, "SFrame key, KID 4", 0},
+};
+#define TRACED (sizeof traced / sizeof *traced)
+// The salt of a SHA-384 handshake secret without a PSK, whose input is what the
+// two sides agreed on.
+static const char handshake_salt[] =
+    "\x15\x91\xda\xc5\xcb\xbf\x03\x30\xa4\xa8\x4d\xe9\xc7\x53\x33\x0e\x92\xd0\x1f\x0a\x88\x21\x4b\x44\x64\x97\x2f\xd6\x68\x04\x9e\x93\xe5\x2f\x2b\x16\xfa\xd9\x22\xfd\xc0\x58\x44\x78\x42\x8f\x28\x2b";
+static void tls_crypto_start(void) {
+    pq_start(1);
+    for (size_t n = 0; n < TRACED; ++n) make_private((const unsigned char *)traced[n].bytes, traced[n].size, 0);
+}
+static void came_up(const unsigned char *at, size_t size) {
+    for (size_t n = 0; tls_crypto_guest && at && n < TRACED; ++n)
+        traced[n].seen += size >= traced[n].size && !memcmp(at, traced[n].bytes, traced[n].size);
 }
 // The start of the plaintext that AES-GCM wrote before it refused a tag. The
 // guest must clear it before it next asks for a block or a key.
@@ -163,7 +250,7 @@ static int holds(void *p, size_t i) {
     return held[i].size && memmem(p, malloc_usable_size(p), held[i].bytes, held[i].size) != NULL;
 }
 static void track(void *from, void *to) {
-    if (!key_ops_guest && !pq_guest) return;
+    if (!key_ops_guest && !pq_guest && !tls_crypto_guest) return;
     size_t i = 0;
     while (i < sizeof blocks / sizeof *blocks && blocks[i] != from) ++i;
     CHECK(i < sizeof blocks / sizeof *blocks);
@@ -174,7 +261,7 @@ static void track(void *from, void *to) {
             copies += blocks[i] && memmem(blocks[i], malloc_usable_size(blocks[i]), material[n].bytes, material[n].size);
         if (copies > material[n].seen) material[n].seen = copies;
     }
-    if (pq_guest) return;
+    if (!key_ops_guest) return;
     for (size_t n = 0; n < HELD; ++n) {
         if (n && held[n].seen > 1) continue;
         unsigned copies = 0;
@@ -191,19 +278,21 @@ static void track(void *from, void *to) {
 // The guest computes with keys on its stack. No word of a key that is not of the
 // first or last 8 bytes, which it may clamp, may be below its frames, in either
 // byte order, when it next hashes, asks for a block or gives one back. This looks
-// for the last keys only. The PQ and ML-DSA guests may leave no word of them.
+// for the last keys only, or for the TLS guest for all of them. That guest and the
+// PQ and ML-DSA guests may leave no word of them.
 static __attribute__((noinline)) void unstacked(void) {
     const uint64_t *top = __builtin_frame_address(0);
     unsigned left = 0;
-    int all = pq_guest || ml_dsa_guest;
-    for (size_t n = privates > 32 ? privates - 32 : 0; n < privates; ++n) {
-        if (private[n].raw) continue;
-        for (size_t part = !all; part < (all ? 4 : 2); ++part) {
-            uint64_t word;
-            memcpy(&word, private[n].bytes + 8 * part - (private[n].size == 30), 8);
-            uint64_t turned = __builtin_bswap64(word);
-            for (size_t at = 1; at < 512; ++at) left += top[-(ptrdiff_t)at] == word || top[-(ptrdiff_t)at] == turned;
-        }
+    int all = pq_guest || ml_dsa_guest || tls_crypto_guest;
+    for (size_t at = 1; at < 512; ++at) {
+        uint64_t found = top[-(ptrdiff_t)at], turned = __builtin_bswap64(found);
+        if (!words[found & 65535]) continue;
+        for (size_t n = privates > 32 && !tls_crypto_guest ? privates - 32 : 0; n < privates; ++n)
+            for (size_t part = !all || private[n].size == 30; !private[n].raw && part < (all ? private[n].size / 8 : 2); ++part) {
+                uint64_t word;
+                memcpy(&word, private[n].bytes + 8 * part - (private[n].size == 30), 8);
+                left += word == found || word == turned;
+            }
     }
     CHECK(!left);
 }
@@ -234,8 +323,7 @@ static WIN int release(void *h, int flags, void *p) {
     unstacked();
     if (p && !test_guest) {
         for (size_t n = 0; key_ops_guest && n < HELD; ++n) CHECK(!holds(p, n));
-        for (size_t n = 0; n < privates; ++n)
-            CHECK(!memmem(p, malloc_usable_size(p), private[n].bytes, private[n].size));
+        CHECK(!private_in(p, malloc_usable_size(p)));
         if (ml_dsa_guest) lattice_gone(p);
         --live_blocks;
         track(p, NULL);
@@ -244,7 +332,7 @@ static WIN int release(void *h, int flags, void *p) {
     return 1;
 }
 static WIN void *resize(void *h, int flags, void *p, size_t n) {
-    if (!key_ops_guest && !pq_guest && !ml_dsa_guest) return realloc(p, n);
+    if (!key_ops_guest && !pq_guest && !ml_dsa_guest && !tls_crypto_guest) return realloc(p, n);
     // The system moves a block without clearing the old one.
     void *moved = allocate(h, flags, n);
     CHECK(moved);
@@ -1181,7 +1269,8 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     static uint64_t state = 88172645463325252;
     CHECK(!algorithm && flags == 2);
     ++entropy_draws;
-    if (pq_guest) {
+    // The TLS guest's first two exchanges are the PQ guest's.
+    if (pq_guest || (tls_crypto_guest && entropy_draws <= 4)) {
         CHECK(n == 32 || n == 64 || n == 96);
         for (unsigned i = 0; i < n; ++i) to[i] = i;
         return 0;
@@ -1195,7 +1284,10 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     if (key_ops_guest && !held[3].size) {
         CHECK(n == sizeof ticket_key);
         memcpy(ticket_key, to, held[3].size = n);
-    } else if (points_made && n >= 32) make_private(to, n, 0);
+    } else if (points_made && n >= 32) {
+        size_t part = n > 48 ? 32 : n;
+        for (size_t at = 0; at < n; at += part) make_private(to + at, part, 0);
+    }
     if (ml_dsa_guest) {
         CHECK(n == 32);
         lattice_draw(to);
@@ -1345,6 +1437,11 @@ static __attribute__((noinline)) int hashed(void *algorithm, const unsigned char
         return 0;
     }
     CHECK(secret);
+    for (size_t n = 0; tls_crypto_guest && n < MATERIAL; ++n)
+        material[n].seen += secret_size == 48 && !memcmp(secret, handshake_salt, 48)
+            && size == material[n].size && !memcmp(in, material[n].bytes, size);
+    came_up(secret, secret_size);
+    came_up(in, size);
     unsigned block = room > 32 ? 128 : 64;
     unsigned char key[128] = {0}, inner[64], outer[192];
     if (secret_size > block) digest(room, secret, secret_size, key);
@@ -1360,6 +1457,7 @@ static __attribute__((noinline)) int hashed(void *algorithm, const unsigned char
     free(text);
     memcpy(outer + block, inner, room);
     digest(room, outer, (size_t)block + room, out);
+    came_up(out, room);
     lay(secret, secret_size);
     lay(out, room);
     return 0;
@@ -1374,7 +1472,7 @@ static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secre
 }
 // AES-GCM from FIPS 197 and SP 800-38D behind the bcrypt.h calls, for 96-bit
 // nonces and whole tags. As CNG may, a refused opening leaves its text behind.
-struct gcm { unsigned rounds; unsigned char round[15][16]; };
+struct gcm { unsigned rounds, blocks; unsigned char round[15][16]; };
 static unsigned keys_made, keys_gone;
 static unsigned char gf_double(unsigned char x) { return x << 1 ^ (x >> 7) * 0x1b; }
 static unsigned char aes_box(unsigned char x) {
@@ -1419,12 +1517,14 @@ static void ghash(const unsigned char *h, unsigned char *y, const unsigned char 
 }
 static WIN int gcm_key(void *algorithm, struct gcm **out, void *object, unsigned object_size,
                        const unsigned char *secret, unsigned size, unsigned flags) {
-    CHECK(algorithm == (void *)0x1e1 && out && !object && !object_size && !flags);
+    CHECK((algorithm == (void *)0x1e1 || algorithm == (void *)0x1b1) && out && !object && !object_size && !flags);
     CHECK(secret && (size == 16 || size == 32));
     unproved_gone();
     struct gcm *k = calloc(1, sizeof *k);
     CHECK(k);
     k->rounds = size / 4 + 6;
+    k->blocks = algorithm == (void *)0x1b1;
+    came_up(secret, size);
     unsigned char *w = k->round[0], turn = 1;
     memcpy(w, secret, size);
     for (unsigned i = size; i < (k->rounds + 1) * 16; ++i) {
@@ -1639,7 +1739,7 @@ _Static_assert(sizeof(struct gcm_info) == 88 && offsetof(struct gcm_info, tag) =
     && offsetof(struct gcm_info, chain_size) == 64 && offsetof(struct gcm_info, chained) == 72, "bcrypt.h");
 static int gcm(int opening, const struct gcm *k, const unsigned char *in, unsigned size, struct gcm_info *info,
                unsigned char *iv, unsigned iv_size, unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
-    CHECK(k && k->rounds && in && out && made && room >= size && !iv && !iv_size && !flags);
+    CHECK(k && k->rounds && !k->blocks && in && out && made && room >= size && !iv && !iv_size && !flags);
     CHECK(info && info->size == sizeof *info && info->version == 1 && info->nonce && info->nonce_size == 12);
     CHECK((info->more || !info->more_size) && info->tag && info->tag_size == 16);
     CHECK(!info->chain && !info->chain_size && !info->chained_more && !info->chained && !info->flags);
@@ -1675,8 +1775,25 @@ static int gcm(int opening, const struct gcm *k, const unsigned char *in, unsign
     memcpy(info->tag, y, 16);
     return 0;
 }
+// The TLS guest seals "late" once both sides have retired the handshake's space, so
+// no block may still have a traffic secret of it.
+static unsigned retirements;
+static void handshake_gone(void) {
+    ++retirements;
+    for (size_t n = 0; n < TRACED; ++n)
+        for (size_t i = 0; !strcmp(traced[n].name + 1, " hs traffic") && i < sizeof blocks / sizeof *blocks; ++i)
+            CHECK(!blocks[i] || !memmem(blocks[i], malloc_usable_size(blocks[i]), traced[n].bytes, traced[n].size));
+}
 static WIN int gcm_seal(struct gcm *k, unsigned char *in, unsigned size, struct gcm_info *info, unsigned char *iv,
                         unsigned iv_size, unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
+    if (k && k->blocks) {
+        CHECK(in && out && made && size && size % 16 == 0 && room >= size && !info && !iv && !iv_size && !flags);
+        for (unsigned at = 0; at < size; at += 16) aes(k, in + at, out + at);
+        came_up(out, size);
+        *made = size;
+        return 0;
+    }
+    if (tls_crypto_guest && size == 4 && !memcmp(in, "late", 4)) handshake_gone();
     return gcm(0, k, in, size, info, iv, iv_size, out, room, made, flags);
 }
 static WIN int gcm_open(struct gcm *k, unsigned char *in, unsigned size, struct gcm_info *info, unsigned char *iv,
@@ -2109,6 +2226,27 @@ static WIN void verifiers_finish(unsigned status) {
            "%u live blocks\n", checks, entropy_draws, ec_signed, deleted, fibers, live_blocks);
     exit(0);
 }
+// The guest's output is for a comparison with what the same program writes on Linux.
+static WIN int tls_crypto_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
+    CHECK(h == 1 && !over && fwrite(src, 1, len, stdout) == len);
+    *n = len;
+    return 1;
+}
+static WIN void tls_crypto_finish(unsigned status) {
+    if (status) fprintf(stderr, "TLS guest exit %u\n", status);
+    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
+    CHECK(keys_made && keys_gone == keys_made && secrets_made && secrets_gone == secrets_made);
+    CHECK(material[0].seen >= 2 && material[3].seen >= 2 && retirements);
+    for (size_t n = 0; n < TRACED; ++n) {
+        if (!traced[n].seen) fprintf(stderr, "not derived: %s\n", traced[n].name);
+        CHECK(traced[n].seen);
+    }
+    fprintf(stderr, "Win64 TLS crypto: %u checks, %u entropy draws, %u/%u keys and %u/%u agreements destroyed, "
+            "%u published secrets, none of %u secrets left behind, %u/%u fibers deleted, %u live blocks\n",
+            checks, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made, (unsigned)TRACED,
+            (unsigned)privates, deleted, fibers, live_blocks);
+    exit(0);
+}
 static WIN uint64_t unused_import(void) { return 0; }
 static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } pool_imports[] = {
@@ -2159,6 +2297,12 @@ static void *thunk(const char *name) {
     if (verifiers_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
         if (!strcmp(name, "ExitProcess")) return verifiers_finish;
+    }
+    if (tls_crypto_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "GetStdHandle")) return std_handle;
+        if (!strcmp(name, "WriteFile")) return tls_crypto_write;
+        if (!strcmp(name, "ExitProcess")) return tls_crypto_finish;
     }
     if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
@@ -2246,7 +2390,7 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--pq-exchange")) {
         task_guest = pq_guest = 1;
-        pq_start();
+        pq_start(0);
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--ml-dsa")) {
         task_guest = ml_dsa_guest = 1;
@@ -2257,6 +2401,10 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--verifiers")) {
         task_guest = verifiers_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--tls-crypto")) {
+        task_guest = tls_crypto_guest = 1;
+        tls_crypto_start();
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--served-net-ops")) {
         served_net_guest = 1;
