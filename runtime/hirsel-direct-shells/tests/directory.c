@@ -1481,6 +1481,32 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     assert(ok(hirsel_core_host_op(ctx, 1, check, &buf, 0, 0)) == 12 && !memcmp(bytes, "target-bytes", 12));
     ok(hirsel_core_host_op(ctx, 3, check, NULL, 0, 0));
 
+    // Raw byte directory paths keep non-UTF-8 names and use the text path validator.
+    char raw_v[] = {'v', (char)0xe9, 0};
+    char raw_in[] = {'i', (char)0xe9, 0};
+    char raw_to[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, 0};
+    char raw_item[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, '/', 'x', 0};
+    assert(!mkdir(raw_v, 0700) && !mkdir(raw_in, 0700));
+    int raw_fd = open("v\351/x", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(raw_fd >= 0 && !write(raw_fd, "raw-bytes", 9) && !close(raw_fd));
+    Buffer raw_from = {raw_v, 2, 0}, raw_dest = {raw_to, 5, 0};
+    ok(hirsel_core_host_dir_entry(ctx, 214, dir, &raw_from, &raw_dest, 0));
+    assert(!entry_mode(raw_v) && (entry_mode(raw_to) & S_IFMT) == S_IFDIR);
+    int raw_check = open(raw_item, O_RDONLY);
+    char raw_bytes[10] = {0};
+    assert(raw_check >= 0 && read(raw_check, raw_bytes, 9) == 9 && !close(raw_check));
+    assert(!memcmp(raw_bytes, "raw-bytes", 9));
+    Buffer dot = {".", 1, 0}, dotdot = {"..", 2, 0}, empty = {"", 0, 0};
+    char raw_nul[] = {'v', (char)0xe9, 0, 'x'};
+    char raw_abs[] = {'/', 'v', (char)0xe9, 0};
+    Buffer nul = {raw_nul, 4, 0}, absolute = {raw_abs, 3, 0};
+    assert(hirsel_core_host_dir_entry(ctx, 214, dir, &raw_to, &raw_dest, 0).error == 3);
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &dot, &raw_dest, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &dotdot, &raw_dest, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &empty, &raw_dest, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &nul, &raw_dest, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &absolute, &raw_dest, 0));
+
     ok(hirsel_core_host_op(ctx, 6, plain, &sub, 0, 0));
     ok(hirsel_core_host_op(ctx, 6, dir, &deep, 0, 0));
     assert(entry_mode("sub/deep") == (S_IFDIR | 0775));
@@ -1585,6 +1611,10 @@ static void launch_writable_views(void) {
     assert(!unlink("target") && !unlink("moved-link") && !unlink("dest-link") &&
            !unlink("dest-file") && !unlink("dest-two") && !unlink("same-link") &&
            !unlink("source-link") && !rmdir("folder"));
+    char raw_in[] = {'i', (char)0xe9, 0};
+    char raw_to[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, 0};
+    char raw_item[] = {'i', (char)0xe9, '/', 'v', (char)0xe9, '/', 'x', 0};
+    assert(!unlink(raw_item) && !rmdir(raw_to) && !rmdir(raw_in));
     assert(!rmdir("sub/moved") && !rmdir("sub") && !chdir("..") && !rmdir("root"));
     assert(!unlink("outside/safe") && !rmdir("outside") && !chdir("..") && !rmdir(tmp));
 }

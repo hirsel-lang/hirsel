@@ -25,7 +25,9 @@ not be UTF-8.
 `dir.stat_component(d, c)` reports the entry itself, including a final symbolic link.
 `dir.narrow_component(d, c)` opens an existing directory, never a final link, and retains
 read-only rights. Use the child `Dir` to address another component. `dir.rename_component`
-renames a directory within `d` under the same rules as `host.rename_dir`. A name may come
+renames a directory within `d` under the same rules as `host.rename_dir`. `dir.rename_dir_bytes`
+provides the same operation for raw byte paths across parents. Both forms reject empty, `.`
+`..`, NUL and leading-slash components, never follow links, and never overwrite. A name may come
 from any source: each operation resolves it under the supplied live `Dir` when issued.
 
 ## Directory views

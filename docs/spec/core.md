@@ -855,6 +855,12 @@ Outcome: success.
   the old and new parent directories when `from` and `to` have different parents) returned
   `Ok(())`. In the simulated host (`std.sim.fs`), a directory rename is recorded as one atomic
   pending name change until its parent directory syncs.
+  `host.rename_dir_bytes(d, from, to)` has the same operation and result as `host.rename_dir`,
+  with `from` and `to` supplied as raw `Bytes` paths. Each is one or more components below
+  `d`, with no empty component, `.`, `..`, NUL or leading `/`; components may contain any
+  other byte, including bytes that are not UTF-8. It never follows a symbolic link, never
+  overwrites, and returns `Exists`, `Denied` or `NotFound` under the same conditions as
+  `rename_dir`. The text and raw-byte forms use the same path validation and confinement.
   `host.exchange_dir(d, from, to)` atomically swaps the names of two existing sibling
   directories beneath `d`. Both subtrees stay intact. Neither name disappears during
   the exchange. The operation requires the same write access and confinement as
