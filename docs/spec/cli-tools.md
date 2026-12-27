@@ -177,35 +177,32 @@ When records were overwritten before the cursor caught up, `tail` reports a gap 
 continues from the host's resynced cursor. A serving group whose host does not have
 telemetry enabled is refused with `invalid_input`.
 
-`hirsel rollback ACTIVATION --group NAME[@INCARNATION] [--wait] [--json]` resolves a
-retained release in this incarnation and submits it through the deploy path against
-the current predecessor and store. A retained release that cannot read what the
-current release stored is refused as any deploy is: `migration refused: ` and the
-refusal's line, with its code, collection, field path, stored schema number, row count
-and remedy ([STORE-SPEC §1.2](../../core/programs/store/STORE-SPEC.md) "The evolution
-plan"). Its headline, `SE101 accounts Account.bonus`, is the one the deploying release's
-rehearsal printed in its `rollback:` line.
-
 `hirsel rollback --revision REV [--plan] [--plan-out FILE] [--wait[=DURATION]] [--context NAME|/FILE] [--request-id D] [--json]`
-rolls back an entire saved deployment revision identified by its 64-character hexadecimal
-digest `REV`, without requiring `app.hirsel` on disk. If `REV` is the App release's current
-head revision, each non-job member reverts to the predecessor release it held before `REV`
-(or proposes retiring a genesis member with its store kept); if `REV` is an earlier
-revision, each non-job member targets the candidate release `REV` installed. `REV` must be the
-current head or one of the 7 revisions before it: the host keeps the code of those revisions and
-refuses an older one with an error that names this window, before it writes anything
-([launch.md](launch.md#release-recipe-and-host-assembly)). `--plan` gives the same refusal. The
-host also refuses an earlier revision that never installed a release for a member whose group
-still exists. Members are ordered in reverse dependency order, saved as a successor deployment
-revision linked to the current head, and executed through the standard deploy and
-migration-refusal gates. Members already at the target activation and release jobs are reported
-as unchanged; if every member is already at its target, the command exits 0 with `AlreadyAt`.
+returns an App to the earlier deployment revision `REV`, without `app.hirsel` on disk. `REV` is the
+64-character hexadecimal digest of one of the 7 revisions before the current head. The host keeps the
+code of those revisions, and refuses the current head, an older revision and an unknown one before it
+writes anything ([launch.md](launch.md#release-recipe-and-host-assembly)). `--plan` gives the same
+refusals.
 
-For an installed App, save and review the rollback with
-`hirsel rollback --revision REV --plan --plan-out rollback.json`.
-Submit that exact operation with `hirsel op decide @rollback.json`.
-The installation requires this separate decision. **Not available in this version:** submitting a saved
-rollback. `op decide` [decides](cli.md#deciding-a-held-deployment) one that the host already holds.
+A rollback saves a new revision after the current head and runs it through the ordinary deploy. Each
+member that `REV` deployed gets the release, memory, grants, arguments and listeners it had in `REV`,
+in the order `REV` declared. Release jobs don't run again. A member already at that release keeps
+running and isn't restarted. A retained release that can't read what the current release stored is
+refused as any deploy is: `migration refused: ` and the refusal's line, with its code, collection,
+field path, stored schema number, row count and remedy
+([STORE-SPEC §1.2](../../core/programs/store/STORE-SPEC.md) "The evolution plan"). Its headline,
+`SE101 accounts Account.bonus`, is the one the deploying release's rehearsal printed in its
+`rollback:` line.
+
+For an App deployed from source, a member that a later revision added isn't part of `REV`. As with any
+source deploy that leaves a member out, it keeps running and keeps its Store. The review names it in
+`result.rollback.changes.members.left_running`. A member that a later revision left out still runs, and
+gets its release of `REV` back. A rollback that needs a group which has since been retired is refused.
+[Installed Apps](app.md#installing-an-app-archive) retire and restore members instead.
+
+Save and review the rollback with `hirsel rollback --revision REV --plan-out rollback.json`. Submit
+exactly that plan with `hirsel op decide @rollback.json`. Without `--plan` or `--plan-out`, a source
+App's rollback is submitted at once.
 
 ## Debug commands
 
