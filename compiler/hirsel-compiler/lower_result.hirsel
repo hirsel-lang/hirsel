@@ -19,33 +19,350 @@ type ResultHome: plain {
     word: u64
 }
 
-// Typed lowering names every address a body takes. An unread one hides the reload after a call
-// from forwarding, and one into the caller's words counts as an escape of them.
-fn drop_unread_locates(mut b: ir.Body) {
+// The first slot and the words of the result that instruction `k` leaves in slots, if it calls a
+// function with a result forwarding may move.
+fn slot_result(b: ir.Body, widths: List[u64], k: u64) -> Option[(u32, u64)] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let n = widths[int.widen(c.id)]
+    if n < 3 || row.args.len == 0 {
+        return None
+    }
+    let ir.ByAddress(a) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    Some((addr_slot(b, a)?, n))
+}
+
+// The address that instruction `k` places for a locate right after it that nothing reads.
+fn unread_locate(b: ir.Body, uses: List[u64], k: u64, end: u64) -> Option[ir.AddressId] {
+    if k + 1 >= end {
+        return None
+    }
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    let ir.Locate(result: v, address: at) = b.insts[k + 1] else {
+        return None
+    }
+    if at != a || uses[ir.value_name(v)] != 0 || uses[ir.address_name(b, a)] != 1 {
+        return None
+    }
+    Some(a)
+}
+
+// Every address the body takes. Those that agree on `taken_key` are linked in body order, `next` one past
+// the instruction of the following one.
+type TakenAddresses {
+    first: Map[(ir.AddressBase, u32, Option[ir.Step]), u64],
+    next: List[u64]
+}
+
+fn taken_key(b: ir.Body, a: ir.AddressId) -> (ir.AddressBase, u32, Option[ir.Step]) {
+    let row = b.addresses[int.widen(a.id)]
+    let step = if row.steps.len == 0 {
+        None
+    } else {
+        Some(b.steps[int.widen(row.steps.start)])
+    }
+    (row.base, row.steps.len, step)
+}
+
+fn taken_addresses(b: ir.Body) -> TakenAddresses {
+    let mut taken = TakenAddresses(first: map.new(), next: ir.empty_list())
+    ir.fill(mut taken.next, list.len(b.insts), 0)
+    let mut k = list.len(b.insts)
+    while k > 0 {
+        k -= 1
+        if let ir.Locate(address: a, ..) = b.insts[k] {
+            let key = taken_key(b, a)
+            taken.next[k] = if let Some(i) = map.get(taken.first, key) {
+                i
+            } else {
+                0
+            }
+            map.insert(mut taken.first, key, k + 1)
+        }
+    }
+    taken
+}
+
+// Whether a later pass could take address `a` from the unread pair at `k` instead of taking it
+// again: another block reads the same address, and block `at` does not take it again after `k`.
+// An address based on another one may be equal under a different number, so it counts as shared.
+fn may_share_address(
+    b: ir.Body,
+    uses: List[u64],
+    taken: TakenAddresses,
+    a: ir.AddressId,
+    k: u64,
+    at: ir.Range,
+) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if let ir.BaseAddress(_) = row.base {
+        return true
+    }
+    let mut shared = false
+    let mut next = if let Some(i) = map.get(taken.first, taken_key(b, a)) {
+        i
+    } else {
+        0
+    }
+    while next != 0 {
+        let i = next - 1
+        next = taken.next[i]
+        let ir.Locate(result: v, address: other) = b.insts[i] else {
+            continue
+        }
+        let steps = b.addresses[int.widen(other.id)].steps
+        let mut same = true
+        for j in 0u64 .. int.widen(steps.len) {
+            same = same
+                && b.steps[int.widen(steps.start) + j] == b.steps[int.widen(row.steps.start) + j]
+        }
+        if !same {
+            continue
+        }
+        if i < int.widen(at.start) || i >= ir.end(at) {
+            shared = shared || uses[ir.value_name(v)] != 0
+        } else if i > k + 1 {
+            return false
+        }
+    }
+    shared
+}
+
+// Typed lowering names every address a body takes, and later passes share the ones it takes
+// before a loop, so those stay. The unread ones that go here are those no other block could
+// share, and those that stand between a wide call and the reload of its result, name the slots
+// that reload empties, or count as an escape of the caller's words.
+fn drop_unread_locates(mut b: ir.Body, out: u32, results: List[(u32, u64)]) {
     let uses = pr_uses(b)
+    let mut unread = false
+    for blk in b.blocks {
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            unread = unread || unread_locate(b, uses, k, ir.end(blk.insts)) != None
+        }
+    }
+    if !unread {
+        return
+    }
+    let mut widths: List[u64] = ir.empty_list()
+    ir.fill(mut widths, list.len(b.calls), 0)
+    for (id, n) in results {
+        if int.widen(id) < list.len(widths) {
+            widths[int.widen(id)] = n
+        }
+    }
+    let mut temporary: List[bool] = ir.empty_list()
+    ir.fill(mut temporary, slot_bound(b), false)
+    for k in 0u64 .. list.len(b.insts) {
+        if let Some((s, n)) = slot_result(b, widths, k) {
+            let high: u64 = int.widen(s)
+            for i in int.saturating_sub(high + 1, n) .. high + 1 {
+                temporary[i] = true
+            }
+        }
+    }
+    let taken = taken_addresses(b)
     let mut gone: List[bool] = ir.empty_list()
-    for k in 1u64 .. list.len(b.insts) {
-        let ir.Locate(result: v, address: a) = b.insts[k] else {
-            continue
+    for blk in b.blocks {
+        let mut result: Option[u32] = None
+        let mut k: u64 = int.widen(blk.insts.start)
+        let end = ir.end(blk.insts)
+        while k < end {
+            if let Some(a) = unread_locate(b, uses, k, end) {
+                if result != None
+                    || addr_uses_out(b, a, out)
+                    || in_slots(b, a, temporary)
+                    || !may_share_address(b, uses, taken, a, k, blk.insts) {
+                    if list.is_empty(gone) {
+                        ir.fill(mut gone, list.len(b.insts), false)
+                    }
+                    gone[k] = true
+                    gone[k + 1] = true
+                }
+                k += 2
+                continue
+            }
+            if let Some((s, _)) = slot_result(b, widths, k) {
+                result = Some(s)
+            } else if let Some(s) = result && !passes_temporary(b, k, out, s) {
+                result = None
+            }
+            k += 1
         }
-        if uses[ir.value_name(v)] != 0 || uses[ir.address_name(b, a)] != 1 {
-            continue
-        }
-        let ir.Place(address: at, fail: None) = b.insts[k - 1] else {
-            continue
-        }
-        if at != a {
-            continue
-        }
-        if list.is_empty(gone) {
-            ir.fill(mut gone, list.len(b.insts), false)
-        }
-        gone[k - 1] = true
-        gone[k] = true
     }
     if !list.is_empty(gone) {
         pr_remove(mut b, ir.empty_list(), gone)
     }
+}
+
+// One side of a word copy: consecutive words from a frame slot down, or from a field of a
+// parameter up.
+type CopySide: key = CopySlot(u64) | CopyField(value: u32, field: u64)
+
+fn copy_side(b: ir.Body, a: ir.AddressId) -> Option[CopySide] {
+    let row = b.addresses[int.widen(a.id)]
+    match row.base {
+        ir.SlotBase(s) => if row.steps.len == 0 {
+            Some(CopySlot(int.widen(s.id)))
+        } else {
+            None
+        },
+        ir.ValueBase(v) => {
+            if row.steps.len != 1 {
+                return None
+            }
+            let ir.Field(f) = b.steps[int.widen(row.steps.start)] else {
+                return None
+            }
+            for i in 0u32 .. b.blocks[0].params.len {
+                if ir.param(b, 0, int.widen(i)) == v {
+                    return Some(CopyField(value: v.id, field: int.widen(f)))
+                }
+            }
+            None
+        }
+        ir.BaseAddress(..)
+            | ir.FunctionBase(..)
+            | ir.DataBase(..)
+            | ir.StackBase
+            | ir.ContextBase => None,
+    }
+}
+
+fn copy_follows(first: CopySide, next: CopySide, j: u64) -> bool {
+    match (first, next) {
+        (CopySlot(s), CopySlot(t)) => t + j == s,
+        (CopyField(value: v, field: f), CopyField(value: w, field: g)) => v == w && f + j == g,
+        (CopySlot(..), CopyField(..)) | (CopyField(..), CopySlot(..)) => false,
+    }
+}
+
+// Whether `n` words from `from` and `n` words to `to` share no storage. The caller's words are
+// never a parameter's, and neither is in this frame.
+fn copy_apart(from: CopySide, to: CopySide, n: u64, out: u32) -> bool {
+    match (from, to) {
+        (CopySlot(s), CopySlot(t)) => s + n <= t || t + n <= s,
+        (CopySlot(..), CopyField(..)) | (CopyField(..), CopySlot(..)) => true,
+        (CopyField(value: v, ..), CopyField(value: w, ..)) => w == out && v != out,
+    }
+}
+
+fn copy_read(b: ir.Body, k: u64, end: u64) -> Option[(ir.ValueId, CopySide)] {
+    if k + 1 >= end {
+        return None
+    }
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    let ir.Read(result: v, address: at) = b.insts[k + 1] else {
+        return None
+    }
+    if at != a {
+        return None
+    }
+    Some((v, copy_side(b, a)?))
+}
+
+fn copy_write(b: ir.Body, k: u64) -> Option[(ir.ValueId, CopySide)] {
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    let ir.Store(address: at, value: v) = b.insts[k + 1] else {
+        return None
+    }
+    if at != a {
+        return None
+    }
+    Some((v, copy_side(b, a)?))
+}
+
+// How many words from instruction `k` one copy reads, all before it writes the first.
+fn whole_copy(b: ir.Body, k: u64, end: u64, out: u32) -> Option[u64] {
+    let (_, from) = copy_read(b, k, end)?
+    let mut n = 1u64
+    while let Some((_, side)) = copy_read(b, k + 2 * n, end) {
+        if !copy_follows(from, side, n) {
+            break
+        }
+        n += 1
+    }
+    if n < LARGE_ARGUMENT || k + 4 * n > end {
+        return None
+    }
+    let (_, to) = copy_write(b, k + 2 * n)?
+    for j in 0u64 .. n {
+        let (v, _) = copy_read(b, k + 2 * j, end)?
+        let (x, side) = copy_write(b, k + 2 * (n + j))?
+        if x != v || !copy_follows(to, side, j) {
+            return None
+        }
+    }
+    if copy_apart(from, to, n, out) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+// Lowering reads every word of a copy before it writes one, which needs a register for each pair
+// of words and spills the rest. Where the two sides share no storage, write each pair as soon as
+// it is read.
+fn write_as_read(mut b: ir.Body, out: u32) {
+    if !list.is_empty(b.slot_words) || b.packed.len != 0 || list.is_empty(b.blocks) {
+        return
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let end = ir.end(b.blocks[t].insts)
+        let mut k: u64 = int.widen(b.blocks[t].insts.start)
+        while k + 4 * LARGE_ARGUMENT <= end {
+            let Some(n) = whole_copy(b, k, end, out) else {
+                k += 1
+                continue
+            }
+            let mut insts: List[ir.Inst] = list.with_capacity(4 * n)
+            let mut origins: List[ir.Origin] = list.with_capacity(4 * n)
+            let mut j = 0u64
+            while j < n {
+                let words = least(2, n - j)
+                for start in [k + 2 * j, k + 2 * (n + j)] {
+                    for i in start .. start + 2 * words {
+                        ir.push(mut insts, b.insts[i])
+                        ir.push(mut origins, b.origins[i])
+                    }
+                }
+                j += words
+            }
+            for i in 0u64 .. 4 * n {
+                b.insts[k + i] = insts[i]
+                b.origins[k + i] = origins[i]
+            }
+            k += 4 * n
+        }
+    }
+}
+
+// Whether `a` starts at one of the slots `marked`, however many addresses lie between.
+fn in_slots(b: ir.Body, a: ir.AddressId, marked: List[bool]) -> bool {
+    let mut at = a
+    for _ in 0u64 .. list.len(b.addresses) {
+        match b.addresses[int.widen(at.id)].base {
+            ir.BaseAddress(parent) => {
+                at = parent
+            }
+            ir.SlotBase(s) => return marked[int.widen(s.id)],
+            ir.ValueBase(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.StackBase
+                | ir.ContextBase => return false,
+        }
+    }
+    false
 }
 
 fn located(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[ir.AddressId] {
@@ -633,7 +950,7 @@ fn local_result_addresses(b: ir.Body, info: BodyInfo, h: ResultHome) -> bool {
                 pointers[ir.value_name(v)] = true
                 left += info.val_uses[ir.value_name(v)]
             }
-            ir.Place(address: a, ..) => {
+            ir.Place(address: a, ..) if !info.unread[int.widen(a.id)] => {
                 let base = b.addresses[int.widen(a.id)].base
                 if let ir.BaseAddress(..) | ir.StackBase = base {
                     return false
@@ -649,7 +966,12 @@ fn local_result_addresses(b: ir.Body, info: BodyInfo, h: ResultHome) -> bool {
                 }
             }
             ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return false,
-            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Locate(..) => {}
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Locate(..) => {}
         }
     }
     left == 0
