@@ -142,7 +142,7 @@ static const unsigned char fields[] = {
 };
 
 #define GENERATION "3c" "00000000000000000000000000000000000000000000000000000000000000"
-static unsigned char image[32], want[sizeof fields + 64];
+static unsigned char image[32], want[sizeof fields + 104];
 static size_t want_len;
 
 static void read_image(const char *self) {
@@ -155,7 +155,8 @@ static void read_image(const char *self) {
     assert(!pclose(sum));
 }
 
-// The running image, then the asset generation the start names.
+// The running image and the asset generation the start names. The retention names that
+// generation too, after a count of no policies and an absent recipe.
 static void want_release(bool assets) {
     unsigned char digests[68] = {assets ? 2 : 1, [36] = 0x3c};
     size_t n = assets ? 68 : 36;
@@ -164,6 +165,12 @@ static void want_release(bool assets) {
     memcpy(want + 48, digests, n);
     memcpy(want + 48 + n, fields + 52, sizeof fields - 52);
     want_len = sizeof fields - 4 + n;
+    if (assets) {
+        const unsigned char retention[44] = {40, [12] = 0x3c};
+        memcpy(want + want_len - 8, retention, sizeof retention);
+        memcpy(want + want_len + 36, fields + sizeof fields - 4, 4);
+        want_len += 40;
+    }
 }
 
 static uint8_t serve(Word ctx, Word cfg, Word ignored) {
