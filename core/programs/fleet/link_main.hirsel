@@ -6,7 +6,8 @@ const NODE_REPORT_NS: u64 = 1000000000u64
 
 const REPORT_NS: u64 = 100000000u64
 
-const PLACE_BATCH_LIMIT: u64 = 1024u64
+/// How many Place wants the link keeps in flight.
+const WANTS_IN_FLIGHT: u64 = 32
 
 const PLACE_RESEND_NS: u64 = 50000000u64
 
@@ -34,19 +35,6 @@ fn max_want_seq(wants: List[InFlight]) -> u64 noalloc {
         }
     }
     after
-}
-
-fn parse_batch(text: String) -> Option[u64] {
-    if string.byte_len(text) == 0u64 {
-        return None
-    }
-    let Ok(count) = int.parse_uint(text, 10u32) else {
-        return None
-    }
-    if count == 0u64 || count > PLACE_BATCH_LIMIT {
-        return None
-    }
-    Some(count)
 }
 
 fn resend_wants(
@@ -1515,7 +1503,6 @@ fn adopt_link_socket(
 
 pub fn main(
     keys: Dir,
-    credential: Cred,
     c: Clock,
     r: Random,
     tasks: Tasks,
@@ -1523,26 +1510,16 @@ pub fn main(
     argv: Args,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    if args.len(argv) != 5u64 {
-        return Error(refuse(err, "expected LISTEN NODE CATALOG ENROLLMENT PLACE-BATCH", 64u8))
+    if args.len(argv) != 4 {
+        return Error(refuse(err, "expected LISTEN NODE INCARNATION ROSTER", 64u8))
     }
-    let (
-        Some(listen_text),
-        Some(node),
-        Some(catalog_text),
-        Some(enrollment_text),
-        Some(batch_text),
-    ) = (
-        args.get(argv, 0u64),
-        word(argv, 1u64),
-        args.get(argv, 2u64),
-        args.get(argv, 3u64),
-        args.get(argv, 4u64),
+    let (Some(listen_text), Some(node), Some(incarnation), Some(roster_text)) = (
+        args.get(argv, 0),
+        word(argv, 1),
+        word(argv, 2),
+        args.get(argv, 3),
     ) else {
-        return Error(refuse(err, "expected LISTEN NODE CATALOG ENROLLMENT PLACE-BATCH", 64u8))
-    }
-    let Some(window) = parse_batch(batch_text) else {
-        return Error(refuse(err, "fleet.place.batch accepts 1 through 1024", 64u8))
+        return Error(refuse(err, "expected LISTEN NODE INCARNATION ROSTER", 64u8))
     }
     let Ok(listen) = std.net.parse_addr(listen_text) else {
         return Error(refuse(err, "LISTEN expects IP:PORT", 64u8))
@@ -1550,24 +1527,14 @@ pub fn main(
     let Some(take identity) = cli_support.read_identity(keys) else {
         return Error(refuse(err, "STATE/fleet needs key.der (PKCS#8 P-256) and cert.der", 66u8))
     }
-    let Some(
-        (take seed, take catalog),
-    ) = signed_worker(node, catalog_text, enrollment_text, identity) else {
-        return Error(refuse(err, "invalid signed worker enrollment", 65))
+    let Ok(roster) = std.hex.decode_string(roster_text) else {
+        return Error(refuse(err, "ROSTER expects hex", 64u8))
     }
-    let Some((controller, take initial)) = live.controller_roster(seed.controller) else {
+    let Some((controller, take initial)) = live.controller_roster(roster) else {
         return Error(refuse(err, "invalid enrolled controller", 65))
     }
     let mut socket = adopt_link_socket(runner.fleet_link_socket(), listen)
         ?=> |why| refuse(err, why, 71u8)
-    let (
-        incarnation,
-        take journal_task,
-        take catalog_task,
-    ) = joined_catalog(n, c, r, tasks, err, credential, listen_text, node, seed, catalog)
-        ?=> |_| refuse(err, "joined catalog handshake failed", 75)
-    let mut journal = take journal_task
-    let mut session = take catalog_task
     let Ok(
         take links,
     ) = host_links.open_links(
@@ -1589,11 +1556,10 @@ pub fn main(
     let mut moved: Option[(u64, u64)] = None
     let mut move_refusal_logged: Option[(u64, u64)] = None
     let mut sample: NodeSample = Unknown
-    let mut checked = 0u64
     let mut polled = 0u64
     let mut joined_controller = false
     let mut reported = 0u64
-    let mut desk = open_desk(window)
+    let mut desk = open_desk(WANTS_IN_FLIGHT)
     let (wake_tx, wake_rx): (Sender[()], Receiver[()]) = channel.new(1u64)
     let mut port = host_links.open_port(tasks, c, take socket, channel.sender(wake_tx))
     let (woken, wakes): (Sender[bool], Receiver[bool]) = channel.new(1u64)
@@ -1641,33 +1607,6 @@ pub fn main(
             return Error(refuse(err, "the host IPC worker stopped", 70u8))
         }
         let mut report_now = false
-        let poll_now = host.mono_ns(c)
-        if checked == 0u64 || poll_now < checked || poll_now - checked >= NODE_POLL_NS {
-            checked = poll_now
-            journal = match task.try_join(take journal) {
-                Error(take active) => take active,
-                Ok(Error(Failed(causes))) => {
-                    for cause in causes {
-                        let site = core.site_word(cause.site)
-                        if let Capacity(cap) = cause.kind {
-                            return Error(refuse(
-                                err, "joined Journal capacity at \(site) requested=\(cap.requested) available=\(cap.available)",
-                                75,
-                            ))
-                        }
-                        return Error(refuse(err, "joined Journal failed at \(site)", 75))
-                    }
-                    return Error(refuse(err, "joined Journal failed", 75))
-                },
-                Ok(
-                    Ok(..) | Error(Failed(..) | Cancelled(..)),
-                ) => return Error(refuse(err, "joined Journal stopped", 75)),
-            }
-            session = match task.try_join(take session) {
-                Error(take active) => take active,
-                Ok(_) => return Error(refuse(err, "joined catalog session stopped", 75)),
-            }
-        }
         while let Ok(take done) = channel.try_receive(host_res_rx) {
             match take done {
                 PollNodeDone(sampled_mono, sampled_boot, opt_status) => {
@@ -2163,13 +2102,7 @@ pub fn main(
             return Error(refuse(err, "the Fleet links failed", 70u8))
         }
         let at = host.mono_ns(c)
-        let mut next_due = order.min(
-            link_due,
-            order.min(
-                int.saturating_add(checked, NODE_POLL_NS),
-                int.saturating_add(reported, NODE_REPORT_NS),
-            ),
-        )
+        let mut next_due = order.min(link_due, int.saturating_add(reported, NODE_REPORT_NS))
         if desk.node && !node_poll_busy {
             let node_due = if polled == 0u64 {
                 at
