@@ -1,0 +1,504 @@
+/// A release that the App's holder installs. Its request on this Catalog ends with the holder's
+/// result.
+pub type RemoteRelease: codec + send {
+    place: u64,
+    node: u64,
+    assembly: Bytes,
+    report: operator.Report
+}
+
+/// How often the Catalog asks the controller how a remote release goes.
+const REMOTE_ASK_NS: u64 = 1000000000u64
+
+type RemoteWait {
+    group: String,
+    place: u64,
+    next_ns: u64,
+    asked: bool
+}
+
+/// How the holder ended a release. One that it stopped leaves the request open.
+type RemoteEnd: codec + send = RemoteServes(u64) | RemoteFails(String) | RemoteStops(String)
+
+/// A built release of an App that this host does not serve, until its holder is known and its
+/// record is in the bucket.
+type RemoteStart {
+    first: FirstInstall,
+    summary: launcher.Summary,
+    recording: Option[(AdmissionHead, u64, u64)]
+}
+
+fn asks_controller(h: Host, name: String, g: GroupRow) -> bool {
+    option.is_some(fleet_bucket(h))
+        && option.is_some(h.placement)
+        && !group_is_place(g)
+        && name != CERTS_GROUP
+}
+
+/// Whether this host has no seat for the App, or lost the one it had.
+fn may_run_elsewhere(h: Host, name: String, g: GroupRow) -> bool waits {
+    if !asks_controller(h, name, g) {
+        return false
+    }
+    if deposed_at_rest(h, name) {
+        return true
+    }
+    if option.is_some(g.store_id) {
+        return false
+    }
+    match group_place(h, name) {
+        Ok(None) => true,
+        Ok(Some(_)) | Error(_) => false,
+    }
+}
+
+/// An App that serves here needs no question. One that does not may have moved before this process
+/// began, which only the controller knows.
+fn asks_for_holder(h: Host, name: String, row: RequestRow) -> bool waits {
+    let Ok(Some(g)) = group_row(h, name) else {
+        return false
+    }
+    if !asks_controller(h, name, g) || !admission_due(h, g, row) {
+        return false
+    }
+    match vol_read(h, name).run {
+        Some(Run(phase: Ready(_), ..)) => false,
+        Some(Run(phase: Requested | Started, ..)) | None => true,
+    }
+}
+
+fn ask_controller(h: Host, request: Bytes, ask: operator.PlaceUpgrade) -> bool {
+    match view h.placement {
+        Some(queue) => match channel.try_send(queue, HolderCall(clone(request), clone(ask))) {
+            Ok(()) => true,
+            Error(_) => false,
+        },
+        None => false,
+    }
+}
+
+/// Asks the controller which host serves the App before this one prepares the release.
+fn find_holder(
+    mut h: Host,
+    name: String,
+    take request: Bytes,
+    a: launcher.Attempt,
+    incarnation: u64,
+    take approved: launcher.Grants,
+    take start: RemoteStart,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let ask = operator.PlaceUpgrade(group: string.from(name), place: None, record: None)
+    if !ask_controller(h, request, ask) {
+        list.push(mut out, Release(a))
+        fail_request(mut h, request, BusyClass, "the Fleet controller queue is unavailable")
+        return
+    }
+    let mut v = vol_read(h, name)
+    v
+        .admit = Some(Admitting(
+        request: take request,
+        attempt: a,
+        incarnation,
+        deadline_ms: int.saturating_add(now.wall_ms, h.policy.admission_ms),
+        approved: take approved,
+        genesis: false,
+        stage: HandingOver(take start),
+    ))
+    vol_put(mut h, name, take v)
+}
+
+fn holder_replied(
+    mut h: Host,
+    request: Bytes,
+    told: Option[operator.UpgradeState],
+    now: Now,
+) -> List[launcher.Request] waits {
+    let mut out: List[launcher.Request] = list.new()
+    holder_told(mut h, request, told, now, mut out)
+    notify(mut h)
+    drain_later(mut h, mut out)
+    turned(mut h, take out)
+}
+
+/// Takes the controller's answer for one request. `None` says that it did not answer.
+fn holder_told(
+    mut h: Host,
+    request: Bytes,
+    told: Option[operator.UpgradeState],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Ok(Some(row)) = request_row(h, request) else {
+        return
+    }
+    let name = string.from(row.group.name)
+    if map.contains(h.remote_waits, request) {
+        remote_told(mut h, name, request, told)
+        return
+    }
+    let mut v = vol_read(h, name)
+    let Some(Admitting(request: working, stage: HandingOver(waiting), ..)) = view v.admit else {
+        return
+    }
+    if working != request || option.is_some(waiting.recording) {
+        return
+    }
+    let Some(take adm) = replace(mut v.admit, None) else {
+        return
+    }
+    let HandingOver(take start) = clone(adm.stage) else {
+        return
+    }
+    vol_put(mut h, name, take v)
+    let refused: (operator.Class, String) = match told {
+        None => (BusyClass, "the Fleet controller did not say which host serves the App"),
+        Some(UpgradeRefused(why)) => (ConflictClass, clone(why)),
+        Some(UpgradeHere | UpgradeUnplaced) => {
+            prepare_assembled(
+                mut h,
+                name,
+                request,
+                adm.attempt,
+                start.first,
+                start.summary,
+                mut out,
+            )
+            return
+        },
+        Some(UpgradeElsewhere(place, node)) => {
+            match record_remote(mut h, name, adm, start, row, place, node, now, mut out) {
+                Ok(()) => return,
+                Error(e) => (class_of(e), refused_text(e)),
+            }
+        },
+        Some(UpgradeRunning(..) | UpgradeServing(..) | UpgradeInterrupted(_)) => {
+            (ProtocolClass, "the Fleet controller answered another question")
+        },
+    }
+    list.push(mut out, Release(adm.attempt))
+    fail_request(mut h, request, refused.0, refused.1)
+}
+
+/// Uploads the record that the holder builds the release from.
+fn record_remote(
+    mut h: Host,
+    name: String,
+    adm: Admitting,
+    start: RemoteStart,
+    row: RequestRow,
+    place: u64,
+    node: u64,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let g = group_row(h, name)? ?=> |_| Unknown
+    let assets = option.unwrap_or(clone(row.assets), list.new())
+    let (
+        head,
+        raw,
+    ) = draft_admission(
+        h,
+        name,
+        g,
+        adm.request,
+        row,
+        start.first.key,
+        None,
+        runner.deployment_digest(start.first.digest, assets),
+    )?
+    publish_draft(h, adm.attempt, raw, mut out)?
+    let deadline_ms = admission_deadline(h, now)
+        ?=> |_| Invalid("host.operator.admission_ms exceeds the clock")
+    let mut next = clone(adm)
+    next.deadline_ms = int.saturating_add(deadline_ms, RECORD_ANSWER_MS)
+    next
+        .stage = HandingOver(RemoteStart(
+        first: clone(start.first),
+        summary: clone(start.summary),
+        recording: Some((take head, place, node)),
+    ))
+    let mut v = vol_read(h, name)
+    v.admit = Some(take next)
+    vol_put(mut h, name, take v)
+    Ok(())
+}
+
+fn remote_recorded(
+    mut h: Host,
+    name: String,
+    digest: Bytes,
+    why: Option[String],
+    mut out: List[launcher.Request],
+) waits {
+    let mut v = vol_read(h, name)
+    let Some(
+        Admitting(request, stage: HandingOver(RemoteStart(first, recording, ..)), attempt, ..),
+    ) = view v.admit else {
+        return
+    }
+    let Some((head, place, node)) = view recording else {
+        return
+    }
+    if head.digest != digest {
+        return
+    }
+    let working = clone(request)
+    let a = attempt
+    let at = place
+    let saved = RemoteRelease(
+        place,
+        node,
+        assembly: clone(first.key),
+        report: operator.Report(
+            fetch_ns: Some(first.fetch_ns),
+            assemble_ns: Some(first.assemble_ns),
+            work: Some(clone(first.work)),
+            pause: MeasurementLost,
+            preview: operator.no_preview(),
+        ),
+    )
+    let kept = clone(head)
+    v.admit = None
+    vol_put(mut h, name, take v)
+    list.push(mut out, Release(a))
+    let refused: Option[(operator.Class, String)] = match why {
+        Some(why) => Some((StoreClass, record_failure(why))),
+        None => match keep_remote(mut h, working, kept, saved) {
+            Ok(()) => None,
+            Error(e) => Some((class_of(e), refused_text(e))),
+        },
+    }
+    if let Some((class, text)) = refused {
+        fail_request(mut h, working, class, text)
+        return
+    }
+    wait_remote(mut h, working, name, at)
+    ask_remote(mut h)
+}
+
+/// The controller hears about the record only after this commits, so a restarted Catalog asks for
+/// the same one.
+fn keep_remote(
+    mut h: Host,
+    request: Bytes,
+    head: AdmissionHead,
+    saved: RemoteRelease,
+) -> Result[(), Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(request),
+                store.copy_env(head),
+                store.copy_env(saved),
+            ),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let mut row = st(store.fetch(tx, env.0.requests, env.1))? ?=> |_| Unknown
+                let Open = row.status else {
+                    return Error(Unknown)
+                }
+                row.admission = Some(clone(env.2))
+                st(store.put(mut tx, env.0.requests, env.1, row))?
+                st(store.put(mut tx, env.0.remote_releases, env.1, env.3))
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+fn wait_remote(mut h: Host, request: Bytes, name: String, place: u64) {
+    let wait = RemoteWait(group: string.from(name), place, next_ns: 0u64, asked: false)
+    map.insert(mut h.remote_waits, clone(request), take wait)
+}
+
+fn ask_remote(mut h: Host) waits {
+    let now_ns = h.observed_mono_ns
+    let mut due: List[(Bytes, RemoteWait)] = list.new()
+    for (request, wait) in h.remote_waits {
+        if wait.next_ns <= now_ns {
+            list.push(mut due, (clone(request), clone(wait)))
+        }
+    }
+    for (request, wait) in due {
+        let record = match request_row(h, request) {
+            Ok(Some(RequestRow(admission: Some(head), ..))) => inline_hash(head.digest),
+            Ok(None | Some(..)) | Error(_) => None,
+        }
+        let mut next = clone(wait)
+        next.next_ns = int.saturating_add(now_ns, REMOTE_ASK_NS)
+        if !next.asked && option.is_some(record) {
+            let ask = operator.PlaceUpgrade(
+                group: string.from(next.group),
+                place: Some(next.place),
+                record,
+            )
+            next.asked = ask_controller(h, request, ask)
+        }
+        map.insert(mut h.remote_waits, clone(request), take next)
+    }
+}
+
+fn remote_timer(h: Host, mono: Option[u64]) -> Option[u64] {
+    let mut soonest = mono
+    for (_, wait) in h.remote_waits {
+        if !wait.asked {
+            soonest = min_mono(soonest, Some(wait.next_ns))
+        }
+    }
+    soonest
+}
+
+/// Finds the remote releases again that an earlier process of this Catalog waited for.
+fn resume_remote(mut h: Host) waits {
+    let reader = result.unwrap(store.reader(h.db))
+    let Ok(
+        take scanned,
+    ) = store.scan(reader, store.snapshot(h.db), h.t.remote_releases, Unbounded, Unbounded) else {
+        return
+    }
+    let mut found: List[(Bytes, u64)] = list.new()
+    let mut rows = take scanned
+    while let Ok(Some((request, row))) = store.next(reader, mut rows) {
+        list.push(mut found, (clone(request), row.place))
+    }
+    for (request, place) in found {
+        if map.contains(h.remote_waits, request) {
+            continue
+        }
+        if let Ok(Some(row)) = request_row(h, request) {
+            wait_remote(mut h, request, row.group.name, place)
+        }
+    }
+}
+
+fn remote_told(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    told: Option[operator.UpgradeState],
+) waits {
+    let Some(take held) = map.remove(mut h.remote_waits, request) else {
+        return
+    }
+    let mut wait = take held
+    wait.asked = false
+    let ended: Option[RemoteEnd] = match told {
+        None | Some(UpgradeRunning(..)) => None,
+        Some(UpgradeServing(activation, ..)) => Some(RemoteServes(activation)),
+        Some(UpgradeRefused(why)) => Some(RemoteFails(clone(why))),
+        Some(UpgradeInterrupted(why)) => Some(RemoteStops(clone(why))),
+        Some(UpgradeUnplaced | UpgradeHere | UpgradeElsewhere(..)) => {
+            Some(RemoteFails("the App moved before its host took the release; deploy it again"))
+        },
+    }
+    if let Some(end) = ended {
+        if let Ok(()) = settle_remote(mut h, name, request, end) {
+            if let RemoteStops(why) = end {
+                admission_stopped(mut h, name, request, true)
+                ask_again(mut h, request, "\(why): send the same Begin again")
+            }
+            return
+        }
+    }
+    map.insert(mut h.remote_waits, clone(request), take wait)
+}
+
+/// Ends the request with the holder's result. The row goes in the same transaction, so a repeated
+/// answer changes nothing.
+fn settle_remote(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    end: RemoteEnd,
+) -> Result[(), Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(name), store.copy_env(request), store.copy_env(end)),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let t = view env.0
+                let Some(saved) = st(store.fetch(tx, t.remote_releases, env.2))? else {
+                    return Ok(())
+                }
+                let _ = st(store.delete(mut tx, t.remote_releases, env.2))?
+                let Some(row) = st(store.fetch(tx, t.requests, env.2))? else {
+                    return Ok(())
+                }
+                let Open = row.status else {
+                    return Ok(())
+                }
+                let activation = match view env.3 {
+                    RemoteServes(at) => at,
+                    RemoteStops(_) => return Ok(()),
+                    RemoteFails(why) => {
+                        let failed: operator.Phase = FailedPhase(
+                            InvalidClass,
+                            clone(why),
+                            operator.no_report(),
+                        )
+                        return finish_request(mut tx, t, env.1, env.2, failed)
+                    },
+                }
+                let found = st(store.fetch(tx, t.groups, env.1))? ?=> |_| Unknown
+                if found.incarnation != row.group.incarnation {
+                    return Error(Unknown)
+                }
+                let mut g = found
+                select_remote(mut tx, t, mut g, env.2, row, saved, activation)?
+                st(store.put(mut tx, t.groups, env.1, g))?
+                finish_request(
+                    mut tx,
+                    t,
+                    env.1,
+                    env.2,
+                    InstalledPhase(activation, clone(saved.assembly), clone(saved.report)),
+                )
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+/// Changes the App's row as a cutover on this host would.
+fn select_remote(
+    mut tx: store.Tx,
+    t: Tables,
+    mut g: GroupRow,
+    request: Bytes,
+    row: RequestRow,
+    saved: RemoteRelease,
+    activation: u64,
+) -> Result[(), Refused] {
+    let release = DeployRow(
+        request: Some(clone(request)),
+        class_rollout: None,
+        repair: None,
+        assembly: clone(saved.assembly),
+        recipe: None,
+        image: list.new(),
+        old_assembly: clone(g.assembly),
+        assets: clone(row.assets),
+        old_assets: clone(g.assets),
+        old_admission: clone(g.admission),
+        old_claim: None,
+        mode: Warm,
+        called: list.new(),
+        new_retained: retains(g, saved.assembly),
+        old: 0u64,
+        outcome: ColdInstalled(row.attempt, activation),
+        cutover_pause_ms: 0u64,
+        retry_of: None,
+        fetch_ns: None,
+        assemble_ns: None,
+        work: None,
+        preview: operator.no_preview(),
+    )
+    select_release(mut tx, t, mut g, release, activation, true, true)
+}

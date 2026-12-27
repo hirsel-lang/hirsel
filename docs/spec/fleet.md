@@ -569,8 +569,8 @@ move.
   Its incarnation is new, so the controller signs a new order. The host reads the record and
   checks itself again, and builds nothing when it holds that record's release. When only the
   launcher session ends, the host starts the attempt again by itself, at most three times.
-- **Refused orders.** A wrong signature, another node and an incarnation that is not the
-  host's own are answered with `ErrorAnswer(DeniedClass, words)`. The host changes nothing.
+- **Refused orders.** A wrong signature, another node and, except for an upgrade, an incarnation
+  that is not the host's own are answered with `ErrorAnswer(DeniedClass, words)`. The host changes nothing.
 - **Words.** Each text in a `PrepareWhy` is at most 512 bytes. It names what is missing and
   holds no secret value.
 - **The release row.** The controller keeps one row per Place in its Store: the current and
@@ -623,6 +623,44 @@ Laws `fleet_permit_waits_for_the_prepared_release`,
 `fleet_drain_waits_for_the_controllers_own_host_to_prepare`,
 `fleet_drain_prepares_the_release_that_the_holder_registered` and
 `fleet_drain_moves_a_hard_unit_only_when_every_member_is_prepared`.
+
+### Updating an App on another host
+
+An operator deploys and rolls back an App on the controller's own host, wherever the App runs.
+That host builds and approves the release, and the App's holder installs it with the ordinary
+deploy. A release of an App that this host serves asks nobody.
+
+- **Who holds the App.** When the release is built, the Catalog sends the controller
+  `UpgradePlaceAsk` with the App's group and no record. `UpgradeHere` and `UpgradeUnplaced`
+  continue the deploy on this host. For `UpgradeElsewhere(place, node)` the Catalog writes the
+  release's admission record to the bucket, saves the request as waiting for that Place, and
+  asks again with the record's digest. That second question orders the upgrade.
+- **The order.** The controller commits the upgrade in the Place's release row and sends the
+  holder a `PrepareOrder` with `upgrade` set. The holder reads the record and builds the release
+  as for any Prepare, then cuts over from the release that it serves, under its own claim. There
+  is no Permit. The Store, its data and the approvals stay. The report ends with
+  `PrepareServing(activation)` or `PrepareRefused(why)`, and `PrepareReady` is never sent.
+- **Asking.** The Catalog asks the controller, and the controller asks the holder, once a second
+  until the upgrade ends. The controller keeps the last upgrade and its outcome, so a question
+  that names the same record never starts it twice. A host that already serves the record answers
+  `PrepareServing` and builds nothing.
+- **The end.** On `UpgradeServing` the Catalog records the release as installed at the holder's
+  activation, in the transaction that ends the request. On `UpgradeRefused` the request fails
+  with the holder's reason, and the holder still serves the release before it. A later answer
+  changes nothing.
+- **Restarts.** A restarted Catalog or controller asks again about the same record. The same
+  command sent again joins the running upgrade. When the holder restarts, the controller repeats
+  the order of the holder's earlier process. Such an order starts nothing: the holder answers
+  `PrepareServing` when it had cut over, and otherwise `PrepareRefused(Interrupted)`. The
+  Catalog then keeps the request open with its approvals, and the same command starts a fresh
+  attempt with a new record. Without it the request fails after `host.operator.admission_ms`.
+- **Moves.** A move, a co-move and a Prepare of the App are refused as `UpgradeOpen` while an
+  upgrade is open. An upgrade is refused while another host prepares to take the App.
+- **Decisions.** A release that needs an operator's decision on the holder is refused there.
+
+Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
+`a_holder_installs_an_ordered_release_over_its_app` and
+`a_deploy_of_an_app_on_another_host_ends_once_with_its_answer`.
 
 ### The three stale-open races
 
@@ -1916,7 +1954,8 @@ the Fleet's Place number, a `u64` above 0.
   no Store.
 - **Prepare orders.** `prepare_message(o)` is the ASCII context `"hirsel fleet prepare v1"`,
   one zero byte, then `place`, `node` and `incarnation` as u64 little-endian, the 32-byte
-  digest of the release's admission record, and `attempt` as u64 little-endian.
+  digest of the release's admission record, `attempt` as u64 little-endian, and one byte that
+  is 1 for an upgrade of the App on its holder and 0 otherwise.
   `drop_prepared_message(o)` is the same fields under `"hirsel fleet drop prepared v1"`.
 - **The host records it.** `AssignAsk` and `MoveAsk` carry `place` and `scope` beside the group. The
   catalog transaction that accepts the order writes both on the group's

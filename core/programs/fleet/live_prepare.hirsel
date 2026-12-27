@@ -16,6 +16,7 @@ pub type ReleaseRow: codec + key + send {
     preparing: Option[platform.operator.PrepareOrder],
     pending: Option[platform.operator.Placement] = None,
     refusal: Option[String] = None,
+    upgrade: Option[HolderUpgrade] = None,
 }
 
 /// A copy that a host may still hold and that no move will use.
@@ -56,6 +57,7 @@ fn prepares_open(mut c: Control, db: store.Db) -> Result[(), MoveError] waits {
         if let Some(order) = view row.preparing {
             map.insert(mut c.prepares, place, live_prepare(order))
         }
+        track_upgrade(mut c, place, row)
     }
     let mut drops = store.scan(reader, snap, c.tables.prepared_drops, Unbounded, Unbounded)
         ?=> |_| Storage
@@ -119,6 +121,7 @@ fn commit_release(
         return Error(UnknownPlace)
     }
     let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    track_upgrade(mut c, place, row)
     if let Some(node) = kept {
         let _ = map.remove(mut c.drops, (place, node))
     }
@@ -159,6 +162,7 @@ pub fn release_record(
             preparing: None,
             pending: None,
             refusal: None,
+            upgrade: None,
         ),
         Some(
             old,
@@ -170,6 +174,7 @@ pub fn release_record(
             preparing: clone(old.preparing),
             pending: clone(old.pending),
             refusal: clone(old.refusal),
+            upgrade: clone(old.upgrade),
         ),
         Some(old) => match view old.preparing {
             None => ReleaseRow(
@@ -179,6 +184,7 @@ pub fn release_record(
                 preparing: None,
                 pending: clone(old.pending),
                 refusal: clone(old.refusal),
+                upgrade: clone(old.upgrade),
             ),
             Some(
                 order,
@@ -192,9 +198,11 @@ pub fn release_record(
                     incarnation: order.incarnation,
                     record,
                     attempt: old.attempt + 1,
+                    upgrade: false,
                 )),
                 pending: clone(old.pending),
                 refusal: None,
+                upgrade: clone(old.upgrade),
             ),
         },
     }
@@ -223,6 +231,7 @@ pub fn prepare_first(
         preparing: clone(old.preparing),
         pending: Some(clone(command)),
         refusal: None,
+        upgrade: clone(old.upgrade),
     )
     commit_release(mut c, mut db, place, next, None)?
     prepare_start(mut c, mut db, hub, place, target)
@@ -244,6 +253,7 @@ fn remember_prepare_refusal(
         preparing: clone(old.preparing),
         pending: clone(old.pending),
         refusal: Some(clone(why)),
+        upgrade: clone(old.upgrade),
     )
     commit_release(mut c, mut db, place, next, None)
 }
@@ -301,6 +311,7 @@ fn finish_first_pending(
         preparing: None,
         pending: None,
         refusal: None,
+        upgrade: clone(release.upgrade),
     )
     let env = (
         store.copy_env(d.tables),
@@ -390,6 +401,9 @@ pub fn prepare_start(
             return Ok(open.order.attempt)
         }
     }
+    if map.contains(c.upgrades, place) {
+        return Error(UpgradeOpen)
+    }
     let Some(row) = release_row(c, db, place)? else {
         return Error(InvalidRequest)
     }
@@ -424,9 +438,11 @@ pub fn prepare_start(
             incarnation,
             record: row.current.record,
             attempt,
+            upgrade: false,
         )),
         pending: clone(row.pending),
         refusal: None,
+        upgrade: clone(row.upgrade),
     )
     commit_release(mut c, mut db, place, next, dropped)?
     Ok(attempt)
@@ -476,6 +492,7 @@ fn prepare_end(
         preparing: None,
         pending: clone(row.pending),
         refusal: clone(row.refusal),
+        upgrade: clone(row.upgrade),
     )
     commit_release(mut c, mut db, place, next, dropped)
 }
@@ -529,6 +546,10 @@ pub fn prepare_report(
         return Some(clone(report))
     }
     if let Some(ErrorAnswer(class, words)) = view answer {
+        // The holder may have started the release before it answered so. Its next report tells.
+        if order.upgrade {
+            return None
+        }
         if let DeniedClass = class {
             return None
         }
@@ -552,6 +573,9 @@ pub fn prepare_answered(
     incarnation: u64,
     report: platform.operator.PrepareReport,
 ) -> Result[(), MoveError] waits {
+    if report.order.upgrade {
+        return upgrade_answered(mut c, mut db, from, report)
+    }
     let place = report.order.place
     let Some(open) = map.get(c.prepares, place) else {
         return Ok(())
@@ -572,6 +596,8 @@ pub fn prepare_answered(
             }
         },
         PrepareReady => (),
+        // Only an upgrade order is answered so.
+        PrepareServing(_) => return Ok(()),
         PrepareRefused(why) => {
             return prepare_refused(
                 mut c,
@@ -655,6 +681,14 @@ pub fn prepare_pump(
     std.list.sort_ordered(mut places)
     for place in places {
         prepare_step(mut c, mut d, mut db, mut hub, clock, now, place)?
+    }
+    let mut upgrades: List[u64] = list.new()
+    for (place, _) in c.upgrades {
+        list.push(mut upgrades, place)
+    }
+    std.list.sort_ordered(mut upgrades)
+    for place in upgrades {
+        upgrade_step(mut c, d, mut db, mut hub, now, place)?
     }
     let mut drops: List[(u64, u64)] = list.new()
     for (at, _) in c.drops {
@@ -783,6 +817,7 @@ fn drop_step(
         incarnation,
         record: drop.record,
         attempt: drop.attempt,
+        upgrade: false,
     )
     let Some(take sig) = sign_bytes(d.signer, platform.operator.drop_prepared_message(order)) else {
         return Error(Storage)
@@ -811,6 +846,7 @@ fn end_release(mut tx: store.Tx, tables: ControlTables, place: u64) -> Result[()
 }
 
 fn release_ended(mut c: Control, place: u64) {
+    let _ = map.remove(mut c.upgrades, place)
     if let Some(open) = map.remove(mut c.prepares, place) {
         map.insert(
             mut c.drops,
@@ -823,6 +859,9 @@ fn release_ended(mut c: Control, place: u64) {
 fn prepares_due_ns(c: Control, now: u64) -> u64 {
     let mut due = 18446744073709551615u64
     for (_, open) in c.prepares {
+        due = std.order.min(due, prepare_wake_ns(open.sent_ns, now))
+    }
+    for (_, open) in c.upgrades {
         due = std.order.min(due, prepare_wake_ns(open.sent_ns, now))
     }
     for (_, held) in c.drops {
@@ -853,6 +892,7 @@ pub fn preparing_words(p: PlacePreparing) -> String {
         None => "asked",
         Some(PrepareRunning(step, _)) => platform.operator.prepare_step_words(step),
         Some(PrepareReady) => "prepared",
+        Some(PrepareServing(_)) => "serving",
         Some(PrepareRefused(why)) => platform.operator.prepare_why_words(why),
     }
 }

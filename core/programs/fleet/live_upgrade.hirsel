@@ -1,0 +1,275 @@
+/// How the last upgrade of a Place on its own host ended.
+pub type UpgradeOutcome: codec + key + send =
+    UpgradeServed(u64)
+    | UpgradeFailed(String)
+    // It ended before its cutover, so the holder still serves the release before it.
+    | UpgradeStopped(String)
+
+/// The last release that the Place's holder was asked to install. It stays after its end, so that
+/// the Catalog that asked learns the outcome however often it asks.
+pub type HolderUpgrade: codec + key + send {
+    order: platform.operator.PrepareOrder,
+    outcome: Option[UpgradeOutcome]
+}
+
+fn open_upgrade(row: ReleaseRow) -> Option[platform.operator.PrepareOrder] {
+    match view row.upgrade {
+        Some(HolderUpgrade(order, outcome: None)) => Some(clone(order)),
+        None | Some(HolderUpgrade(order: _, outcome: Some(_))) => None,
+    }
+}
+
+/// Follows what the committed row says about the Place's upgrade.
+fn track_upgrade(mut c: Control, place: u64, row: ReleaseRow) {
+    let Some(order) = open_upgrade(row) else {
+        let _ = map.remove(mut c.upgrades, place)
+        return
+    }
+    if let Some(live) = map.get(c.upgrades, place) {
+        if live.order == order {
+            return
+        }
+    }
+    map.insert(mut c.upgrades, place, live_prepare(order))
+}
+
+/// The Place that an App has now. The first ask reads every Place; later ones name it.
+fn app_place(
+    c: Control,
+    db: store.Db,
+    group: String,
+    place: Option[u64],
+) -> Result[Option[u64], MoveError] waits {
+    if let Some(named) = place {
+        return Ok(
+            match live_place_row(c, db, named)? {
+                Some(row) if names_app(row, group) => Some(named),
+                None | Some(..) => None,
+            },
+        )
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut rows = store.scan(reader, snap, c.tables.places, Unbounded, Unbounded) ?=> |_| Storage
+    let mut found: List[u64] = list.new()
+    while let Some((at, row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if names_app(row, group) {
+            list.push(mut found, at)
+        }
+    }
+    for at in found {
+        if option.is_some(live_place_row(c, db, at)?) {
+            return Ok(Some(at))
+        }
+    }
+    Ok(None)
+}
+
+fn names_app(row: PlaceRow, group: String) -> bool {
+    let Some(scope) = view row.scope else {
+        return false
+    }
+    match platform.operator.decode_horizon_scope(scope) {
+        Some(HorizonGroupScope(name, _)) => name == group,
+        None => false,
+    }
+}
+
+/// Answers who serves an App and, for a new record, has that host install it. A second ask for
+/// the same record only reads how the first one goes.
+pub fn upgrade_asked(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    ask: platform.operator.PlaceUpgrade,
+) -> Result[platform.operator.UpgradeState, MoveError] waits {
+    let Some(place) = app_place(c, db, ask.group, ask.place)? else {
+        return Ok(UpgradeUnplaced)
+    }
+    let Some(row) = live_place_row(c, db, place)? else {
+        return Ok(UpgradeUnplaced)
+    }
+    let known = release_row(c, db, place)?
+    if let (
+        Some(record),
+        Some(ReleaseRow(upgrade: Some(last), ..)),
+    ) = (view ask.record, view known) {
+        if last.order.record == record {
+            return Ok(upgrade_state(c, place, last))
+        }
+    }
+    let node = row.kernel.incumbent_node
+    if let Some(open) = map.get(c.prepares, place) {
+        return Ok(UpgradeRefused("node \(open.order.node) is preparing to take the App"))
+    }
+    if let Some(ReleaseRow(pending: Some(_), ..)) = view known {
+        return Ok(UpgradeUnplaced)
+    }
+    if node == c.me {
+        return Ok(UpgradeHere)
+    }
+    if list.len(row.kernel.open_permits) != 0 {
+        return Ok(UpgradeRefused("the App is moving to another host"))
+    }
+    if map.contains(c.upgrades, place) {
+        return Ok(UpgradeRefused("another upgrade of the App is open on node \(node)"))
+    }
+    if !reachable(hub, node) {
+        return Ok(UpgradeRefused("node \(node), which serves the App, is not reachable"))
+    }
+    let Some(record) = ask.record else {
+        return Ok(UpgradeElsewhere(place, node))
+    }
+    let Some(member) = host_links.member(hub, node) else {
+        return Ok(UpgradeRefused("node \(node), which serves the App, is not reachable"))
+    }
+    let Some(incarnation) = host_incarnation(c, member) else {
+        return Ok(UpgradeRefused("node \(node), which serves the App, is not reachable"))
+    }
+    if load_place(mut c, d, db, place)? {
+        record_held_release(mut c, mut db, place)?
+    }
+    let Some(old) = release_row(c, db, place)? else {
+        return Ok(UpgradeRefused(
+            "the App's release on node \(node) has no admission record; deploy it there once more",
+        ))
+    }
+    let mut next = clone(old)
+    next.attempt = old.attempt + 1
+    let started = HolderUpgrade(
+        order: platform.operator.PrepareOrder(
+            place,
+            node,
+            incarnation,
+            record,
+            attempt: next.attempt,
+            upgrade: true,
+        ),
+        outcome: None,
+    )
+    next.upgrade = Some(clone(started))
+    commit_release(mut c, mut db, place, next, None)?
+    Ok(upgrade_state(c, place, started))
+}
+
+fn upgrade_state(c: Control, place: u64, last: HolderUpgrade) -> platform.operator.UpgradeState {
+    let node = last.order.node
+    match view last.outcome {
+        Some(UpgradeServed(activation)) => UpgradeServing(node, activation),
+        Some(UpgradeFailed(why)) => UpgradeRefused(clone(why)),
+        Some(UpgradeStopped(why)) => UpgradeInterrupted(clone(why)),
+        None => {
+            let words = match map.get(c.upgrades, place) {
+                Some(live) => match view live.state {
+                    None => "asked",
+                    Some(PrepareRunning(step, _)) => platform.operator.prepare_step_words(step),
+                    Some(PrepareReady) | Some(PrepareServing(_)) => "installed",
+                    Some(PrepareRefused(why)) => platform.operator.prepare_why_words(why),
+                },
+                None => "asked",
+            }
+            UpgradeRunning(node, take words)
+        },
+    }
+}
+
+/// Settles the Place's open upgrade. The new record becomes the current release only when the
+/// holder serves it.
+fn end_upgrade(
+    mut c: Control,
+    mut db: store.Db,
+    order: platform.operator.PrepareOrder,
+    outcome: UpgradeOutcome,
+) -> Result[(), MoveError] waits {
+    let Some(old) = release_row(c, db, order.place)? else {
+        let _ = map.remove(mut c.upgrades, order.place)
+        return Ok(())
+    }
+    if open_upgrade(old) != Some(clone(order)) {
+        return Ok(())
+    }
+    let mut next = clone(old)
+    if let UpgradeServed(activation) = outcome {
+        if old.current.record != order.record {
+            next.previous = Some(clone(old.current))
+        }
+        next.current = Release(record: order.record, activation: Some(activation))
+    }
+    next.upgrade = Some(HolderUpgrade(order: clone(order), outcome: Some(clone(outcome))))
+    commit_release(mut c, mut db, order.place, next, None)
+}
+
+fn upgrade_answered(
+    mut c: Control,
+    mut db: store.Db,
+    from: u64,
+    report: platform.operator.PrepareReport,
+) -> Result[(), MoveError] waits {
+    let order = view report.order
+    let Some(open) = map.get(c.upgrades, order.place) else {
+        return Ok(())
+    }
+    if open.order != order || order.node != from {
+        return Ok(())
+    }
+    match view report.state {
+        PrepareRunning(..) => {
+            let mut next = clone(open)
+            next.state = Some(clone(report.state))
+            map.insert(mut c.upgrades, order.place, take next)
+            Ok(())
+        },
+        PrepareReady => Ok(()),
+        PrepareServing(activation) => {
+            end_upgrade(mut c, mut db, order, UpgradeServed(activation))
+        },
+        PrepareRefused(why) => {
+            let ended: UpgradeOutcome = if let Interrupted(words) = why {
+                UpgradeStopped(clone(words))
+            } else {
+                UpgradeFailed(platform.operator.prepare_why_words(why))
+            }
+            end_upgrade(mut c, mut db, order, ended)
+        },
+    }
+}
+
+/// Sends an open upgrade to its holder again. The holder knows the record, so it does not install
+/// it twice. A holder that restarted gets the order of its earlier process, which starts nothing:
+/// it says whether that process switched the App.
+fn upgrade_step(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    now: u64,
+    place: u64,
+) -> Result[(), MoveError] waits {
+    let Some(found) = map.get(c.upgrades, place) else {
+        return Ok(())
+    }
+    if !prepare_due(found.sent_ns, now) {
+        return Ok(())
+    }
+    let mut open = clone(found)
+    let order = clone(open.order)
+    open.sent_ns = std.order.max(now, 1u64)
+    map.insert(mut c.upgrades, place, take open)
+    let Some(row) = live_place_row(c, db, place)? else {
+        let _ = map.remove(mut c.upgrades, place)
+        return Ok(())
+    }
+    if row.kernel.incumbent_node != order.node {
+        let why = "the App left node \(order.node) before that host reported the upgrade"
+        return end_upgrade(mut c, mut db, order, UpgradeFailed(take why))
+    }
+    if !host_links.connected(hub, order.node) {
+        return Ok(())
+    }
+    let Some(take sig) = sign_bytes(d.signer, platform.operator.prepare_message(order)) else {
+        return Error(Storage)
+    }
+    send(mut hub, order.node, 0, Prepare(take order, take sig))
+    Ok(())
+}

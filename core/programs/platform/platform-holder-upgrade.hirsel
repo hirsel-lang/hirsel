@@ -1,0 +1,245 @@
+/// Installs the recorded release in the App that this host serves, through the ordinary deploy.
+fn install_upgrade(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    record: AdmissionRecord,
+    request: Bytes,
+    deadline: u64,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let name = string.from(record.app.name)
+    let digest = record_bytes(order.record)
+    let g = match upgrade_group(h, order.place, name) {
+        Ok(take g) => take g,
+        Error(e) => return Error(host_refused(refused_text(e))),
+    }
+    if names_release(g, digest) {
+        return if first_start_failed(h, name) {
+            Error(HostRefused("the App's first start failed"))
+        } else {
+            Ok(ReleaseServing(g.activation))
+        }
+    }
+    let pair = RecordedPair(
+        assembly: clone(record.assembly),
+        deployment: clone(record.deployment),
+        identity: clone(record.identity),
+    )
+    match upgrade_joins(mut h, name, order.record) {
+        Ok(None) => (),
+        Ok(Some(running)) => {
+            let stage = PreparingRelease(request: take running, pair: take pair)
+            set_prepare_stage(mut h, order.place, clone(stage))
+            return Ok(take stage)
+        },
+        Error(e) => return Error(host_refused(refused_text(e))),
+    }
+    if order.incarnation != h.node.incarnation {
+        return Error(Interrupted("the host restarted before the cutover and switched nothing"))
+    }
+    let fixed = fixed_changes(name, g, record.app)
+    if !list.is_empty(fixed) {
+        return Error(host_refused(fixed_refusal(fixed)))
+    }
+    match site_refusal(h, name, g, record.app) {
+        Ok(None) => (),
+        Ok(Some(why)) => return Error(host_refused(why)),
+        Error(e) => return Error(host_refused(refused_text(e))),
+    }
+    let attempt = match begin_upgrade(mut h, order.record, record, g, request, deadline) {
+        Ok(a) => a,
+        Error(e) => return Error(host_refused(refused_text(e))),
+    }
+    let stage = PreparingRelease(request: clone(request), pair: take pair)
+    set_prepare_stage(mut h, order.place, clone(stage))
+    open_input(
+        mut h,
+        name,
+        g,
+        request,
+        attempt,
+        PublicationInput(clone(record.recipe)),
+        None,
+        false,
+        record.foreign,
+        record.exec,
+        record.app.packages,
+        record.approved,
+        deadline,
+        now,
+        mut out,
+    )
+    Ok(take stage)
+}
+
+/// The App's group while its seat for this Place is here.
+fn upgrade_group(h: Host, place: u64, name: String) -> Result[GroupRow, Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let g = st(store.get(reader, snap, h.t.groups, name))? ?=> |_| Denied("the App is not here")
+    let seat = st(store.get(reader, snap, h.t.assignments, name))?
+        ?=> |_| Denied("the App has no Place here")
+    if seat.place != place || seat.group_incarnation != g.incarnation {
+        return Error(Denied("the App has another Place here"))
+    }
+    if option.is_some(g.retiring) || option.is_some(g.capture_gen) {
+        return Error(Denied("the App is being removed or saved"))
+    }
+    if option.is_some(vol_read(h, name).deposed) {
+        return Error(Denied("another host serves the App now"))
+    }
+    Ok(take g)
+}
+
+/// The request that already installs this record. A release that only waits for a decision ends
+/// for the later one, as it does for an ordinary deploy.
+fn upgrade_joins(
+    mut h: Host,
+    name: String,
+    record: Inline[u8, 32],
+) -> Result[Option[Bytes], Refused] waits {
+    let Some(
+        d,
+    ) = st(store.get(st(store.reader(h.db))?, store.snapshot(h.db), h.t.active, name))? else {
+        return Ok(None)
+    }
+    let Some(row) = request_row(h, d)? else {
+        return Ok(None)
+    }
+    match row.status {
+        Done(_) => return Ok(None),
+        Held(_) => {
+            fail_request(
+                mut h,
+                d,
+                DeniedClass,
+                "a later deploy superseded it while it awaited a decision",
+            )
+            return Ok(None)
+        },
+        Open => (),
+    }
+    if let FleetRelease(running) = row.principal {
+        if running == record {
+            return Ok(Some(clone(d)))
+        }
+    }
+    Error(Denied("another release of the App is being installed"))
+}
+
+fn begin_upgrade(
+    mut h: Host,
+    digest: Inline[u8, 32],
+    record: AdmissionRecord,
+    g: GroupRow,
+    request: Bytes,
+    deadline_ms: u64,
+) -> Result[launcher.Attempt, Refused] waits {
+    let name = view record.app.name
+    let ask: operator.Ask = BeginAsk(
+        clone(request),
+        subject_of(h, name)?,
+        PublicationBegin(clone(record.recipe)),
+        clone(record.foreign),
+        clone(record.exec),
+        clone(record.app),
+        false,
+    )
+    let sites: List[GroupSites] = if same_sites(g, record.app) {
+        list.new()
+    } else {
+        [group_sites(record.app)]
+    }
+    let row = RequestRow(
+        principal: FleetRelease(digest),
+        begin: operator.ask_bytes(ask),
+        group: group_of(name, g.incarnation),
+        input: PublicationInput(clone(record.recipe)),
+        attempt: launcher.Attempt(hi: 0u64, lo: 0u64),
+        deadline_ms,
+        status: Open,
+        approved: clone(record.approved),
+        class_approval: None,
+        admission_plan: None,
+        prepared_plan: None,
+        entries: None,
+        approved_entries: clone(record.entries),
+        fates: clone(record.fates),
+        shown: list.new(),
+        gate: clone(record.gate),
+        dedicated: false,
+        assets: None,
+        admission: Some(AdmissionHead(serial: record.serial, digest: record_bytes(digest))),
+    )
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(name),
+                store.copy_env(request),
+                store.copy_env(row),
+                store.copy_env(sites),
+            ),
+            fn(mut tx, env) -> Result[launcher.Attempt, Refused] {
+                let t = view env.0
+                check_group_sites(tx, t, env.4)?
+                if let Some(_) = st(store.fetch(tx, t.active, env.1))? {
+                    return Error(Busy(0u64))
+                }
+                let attempt = fresh_attempt(mut tx, t)?
+                let mut saved = clone(env.3)
+                saved.attempt = attempt
+                st(store.put(mut tx, t.requests, env.2, saved))?
+                st(store.put(mut tx, t.active, env.1, env.2))?
+                Ok(attempt)
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+/// Whether `d` installs a release that the controller ordered.
+fn deploys_ordered(tx: store.Tx, t: Tables, d: DeployRow) -> Result[bool, Refused] {
+    let Some(id) = view d.request else {
+        return Ok(false)
+    }
+    match st(store.fetch(tx, t.requests, id))? {
+        Some(RequestRow(principal: FleetRelease(_), ..)) => Ok(true),
+        None | Some(..) => Ok(false),
+    }
+}
+
+/// Whether the host built what the record names. Ends the request when it did not.
+fn release_matches(
+    mut h: Host,
+    request: Bytes,
+    first: FirstInstall,
+    a: launcher.Attempt,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let Some(place) = preparing_place(h, request) else {
+        list.push(mut out, Release(a))
+        fail_request(mut h, request, ConflictClass, "no Prepare waits for this release")
+        return false
+    }
+    let why: operator.PrepareWhy = match other_release(h, place, request, first) {
+        Ok(None) => {
+            if let Some(take p) = map.remove(mut h.preparations, place) {
+                let mut next = take p
+                next.step = Checking
+                next.count += 1u64
+                map.insert(mut h.preparations, place, take next)
+            }
+            return true
+        },
+        Ok(Some(why)) => OtherRelease(prepare_words(why)),
+        Error(e) => host_refused(refused_text(e)),
+    }
+    list.push(mut out, Release(a))
+    refuse_release(mut h, request, why)
+    false
+}

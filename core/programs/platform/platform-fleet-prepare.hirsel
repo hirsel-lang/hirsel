@@ -15,6 +15,8 @@ type PrepareStage =
     ReadingRecord(launcher.Attempt, Bytes)
     | PreparingRelease(request: Bytes, pair: RecordedPair)
     | ReleasePrepared(String)
+    // An upgrade: the App already runs the release at this activation.
+    | ReleaseServing(u64)
     | PrepareStopped(operator.PrepareWhy)
     | PrepareDropped
     // Nobody asked for the Place in time. The same attempt may start again.
@@ -79,7 +81,8 @@ fn check_prepare_order(
     if enrolled(h) != Some(order.node) {
         return Error(Denied("the prepare order names another node"))
     }
-    if order.incarnation != h.node.incarnation {
+    // An upgrade ordered from an earlier process of this host only asks how it ended.
+    if order.incarnation != h.node.incarnation && !order.upgrade {
         return Error(WrongIncarnation(h.node.incarnation))
     }
     if order.place == 0u64 {
@@ -96,6 +99,7 @@ fn prepare_asked(
 ) -> Result[operator.Answer, Refused] waits {
     check_prepare_order(h, order, operator.prepare_message(order), sig)?
     note_prepare_heard(mut h, order.place)
+    refuse_held_upgrade(mut h, order)
     let Some(prior) = preparation_of(h, order.place) else {
         read_record(mut h, fresh_preparation(order), mut out)
         return Ok(prepare_answer(h, order.place))
@@ -118,6 +122,23 @@ fn prepare_asked(
     stop_preparing(mut h, prior, mut out)
     read_record(mut h, fresh_preparation(order), mut out)
     Ok(prepare_answer(h, order.place))
+}
+
+/// Nobody can decide yet about a release on the App's holder, so one that needs it ends.
+fn refuse_held_upgrade(mut h: Host, order: operator.PrepareOrder) waits {
+    if !order.upgrade {
+        return
+    }
+    let Some(p) = preparation_of(h, order.place) else {
+        return
+    }
+    if let PreparingRelease(request, ..) = view p.stage {
+        if let Ok(Some(RequestRow(status: Held(_), ..))) = request_row(h, request) {
+            let why =
+                "the release needs a decision, which only a deploy on the App's host can ask for"
+            refuse_release(mut h, request, HostRefused(why))
+        }
+    }
 }
 
 fn prepare_status(mut h: Host, place: u64) -> operator.Answer waits {
@@ -182,6 +203,7 @@ fn prepare_answer(h: Host, place: u64) -> operator.Answer waits {
         } else {
             PrepareRefused(HostRefused("the host no longer holds the prepared release"))
         },
+        ReleaseServing(activation) => PrepareServing(activation),
         PrepareStopped(why) => PrepareRefused(clone(why)),
         PrepareDropped | PrepareExpired => return PrepareAnswer(None),
     }
@@ -192,15 +214,31 @@ fn release_state(h: Host, p: Preparation, request: Bytes) -> operator.PrepareSta
     let row = match request_row(h, request) {
         Ok(Some(take row)) => take row,
         Ok(None) => return PrepareRefused(HostRefused("the host lost the Prepare's request")),
+        // The deploy goes on whatever this read said.
+        Error(_) if p.order.upgrade => return PrepareRunning(p.step, p.count),
         Error(e) => return PrepareRefused(host_refused(refused_text(e))),
     }
-    if let Done(FailedPhase(_, why, _)) = view row.status {
+    if let Done(FailedPhase(class, why, _)) = view row.status {
+        if p.order.upgrade {
+            if let BusyClass = class {
+                return PrepareRefused(Interrupted(prepare_words(why)))
+            }
+        }
         return PrepareRefused(
             match p.step {
                 Building => BuildFailed(prepare_words(why)),
                 FetchingCode | CopyingSiteFiles | Checking => host_refused(why),
             },
         )
+    }
+    if let Done(InstalledPhase(activation, _, report)) = view row.status {
+        if p.order.upgrade {
+            return if let StartFailed(why) = view report.pause {
+                PrepareRefused(host_refused(why))
+            } else {
+                PrepareServing(activation)
+            }
+        }
     }
     let step = match admission_of(h, row.group.name, request) {
         Some(adm) => prepare_step(adm.stage),
@@ -217,7 +255,11 @@ fn prepare_runs(h: Host, p: Preparation) -> bool waits {
             Ok(Some(RequestRow(status: Open, ..))) => true,
             Ok(Some(RequestRow(status: Held(..) | Done(..), ..))) | Ok(None) | Error(_) => false,
         },
-        ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => false,
+        ReleasePrepared(_)
+            | ReleaseServing(_)
+            | PrepareStopped(_)
+            | PrepareDropped
+            | PrepareExpired => false,
     }
 }
 
@@ -240,7 +282,7 @@ fn prepare_step(stage: AdmitStage) -> operator.PrepareStep {
         ReceivingSource(..) | ReceivingRecipe(..) | Uploading(..) | Confirming(..) => FetchingCode,
         StagingAssets(..) => CopyingSiteFiles,
         Assembling(..) => Building,
-        Describing(..) | RecordingFirst(..) => Checking,
+        Describing(..) | RecordingFirst(..) | HandingOver(..) => Checking,
     }
 }
 
@@ -292,6 +334,10 @@ fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) 
         PreparingRelease(request, ..) => {
             if let Ok(Some(row)) = request_row(h, request) {
                 let name = view row.group.name
+                // A cutover that runs ends by itself.
+                if option.is_some(deploy_of(h, name, request)) {
+                    return
+                }
                 if option.is_some(admission_of(h, name, request)) {
                     let mut v = vol_read(h, name)
                     let held = replace(mut v.admit, None)
@@ -314,7 +360,11 @@ fn stop_preparing(mut h: Host, p: Preparation, mut out: List[launcher.Request]) 
             }
             fail_request(mut h, request, ConflictClass, "a later order for the Place ended it")
         },
-        ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => (),
+        ReleasePrepared(_)
+            | ReleaseServing(_)
+            | PrepareStopped(_)
+            | PrepareDropped
+            | PrepareExpired => (),
     }
 }
 
@@ -490,6 +540,9 @@ fn start_release(
         a.lo,
     )))
     list.truncate(mut request, 16u64)
+    if order.upgrade {
+        return install_upgrade(mut h, order, record, request, deadline, now, mut out)
+    }
     let name = view record.app.name
     let busy = runs_here(h, name)
     let begun = begin_release(mut h, order, record, request, busy, deadline)
@@ -951,7 +1004,11 @@ fn resume_preparing(mut h: Host, interrupted: List[Bytes]) waits {
         let lost = match view p.stage {
             ReadingRecord(..) => true,
             PreparingRelease(request, ..) => list.contains(interrupted, request),
-            ReleasePrepared(_) | PrepareStopped(_) | PrepareDropped | PrepareExpired => false,
+            ReleasePrepared(_)
+                | ReleaseServing(_)
+                | PrepareStopped(_)
+                | PrepareDropped
+                | PrepareExpired => false,
         }
         if lost {
             list.push(mut again, place)

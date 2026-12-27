@@ -1471,6 +1471,7 @@ fn check_template_release(r: Rig, name: String, activation: u64, root: Bytes, fi
             | operator.PlacesNeedAnswer(..)
             | operator.StreamClearAnswer(..)
             | operator.PrepareAnswer(..)
+            | operator.UpgradePlaceAnswer(..)
             | operator.AppGuestHandoffAnswer(..)
             | operator.AppGuestReaderAnswer(..)
             | operator.AppGuestFrameAnswer(..)
@@ -2220,6 +2221,7 @@ fn edge_order(r: Rig, raw: Bytes, attempt: u64) -> operator.PrepareOrder {
         incarnation: r.h.node.incarnation,
         record: option.unwrap(inline_hash(digest_of(raw))),
         attempt,
+        upgrade: false,
     )
 }
 
@@ -2287,7 +2289,7 @@ fn running_step(
     expect(found.order.attempt == attempt, "the answer names another attempt")
     match found.state {
         PrepareRunning(step, count) => Some((step, count)),
-        PrepareReady | PrepareRefused(_) => None,
+        PrepareReady | PrepareServing(_) | PrepareRefused(_) => None,
     }
 }
 
@@ -2295,7 +2297,7 @@ fn refused_for(report: Option[operator.PrepareReport]) -> Option[operator.Prepar
     let found = report?
     match found.state {
         PrepareRefused(why) => Some(clone(why)),
-        PrepareRunning(..) | PrepareReady => None,
+        PrepareRunning(..) | PrepareReady | PrepareServing(_) => None,
     }
 }
 
@@ -2820,5 +2822,400 @@ fn a_prepare_replaces_an_earlier_stay_only_when_stopped(
     }
     expect(launches(r, "edge") == 2u64, "the next move did not start the App")
     unplug(mut r)
+    Ok(())
+}
+
+/// The App's next release: other code, another memory limit and a site file.
+fn next_release(record: AdmissionRecord, before: Bytes) -> AdmissionRecord {
+    let mut next = clone(record)
+    next.serial = record.serial + 1u64
+    next.previous = Some(digest_of(before))
+    next.app.memory = Some(268435456u64)
+    next.app.assets = Some(one_asset())
+    next.assembly = image_three()
+    next.deployment = runner.deployment_digest(image_three(), digest_of(b"generation"))
+    next.identity = None
+    next
+}
+
+/// A host that got the App by a move and serves it.
+fn holding_host(c: Clock, rnd: Random, raw: Bytes) -> Rig waits {
+    let mut r = other_host(c, rnd)
+    prepare_edge(mut r, rnd, raw, 1u64)
+    let NodeAnswer(_) = move_edge(mut r, rnd, 9u64) else {
+        fail("the move of a prepared App was refused")
+    }
+    edge_opens(mut r)
+    r
+}
+
+fn edge_opens(mut r: Rig) waits {
+    let opened = seat_opened_as(
+        image_two(),
+        release_two(),
+        1u64,
+        1u64,
+        law_holder(17u8),
+        Some(law_attempt(34u8)),
+    )
+    let serving = last(r, "edge")
+    old_says(mut r, serving, take opened)
+}
+
+fn upgrade_order(r: Rig, raw: Bytes, attempt: u64) -> operator.PrepareOrder {
+    let mut order = edge_order(r, raw, attempt)
+    order.upgrade = true
+    order
+}
+
+fn release_three() -> Bytes {
+    result.unwrap(runner.described_release(describe_of(image_three())))
+}
+
+/// Builds an ordered upgrade up to its first question to OLD.
+fn upgrade_built(mut r: Rig, raw: Bytes) -> launcher.Attempt waits {
+    give_record(mut r, raw)
+    let staging = staging_attempt(r)
+    feed(mut r, [AssetsStaged(staging, digest_of(b"generation"))])
+    let a = edge_attempt(r)
+    feed(mut r, [Admitted(a, image_two(), summary_of(1u64, 1u64, launcher.no_grants()), "")])
+    feed(mut r, [Assembled(a, image_three(), image_three(), 5u64, 6u64, launcher.no_work())])
+    a
+}
+
+/// Brings an ordered upgrade to its cut.
+fn upgrade_to_cut(mut r: Rig, old: launcher.Child, raw: Bytes) waits {
+    let a = upgrade_built(mut r, raw)
+    old_says(mut r, old, PlaceHeld(true))
+    helper_answers(
+        mut r,
+        helper_child(old, DescribeMode(a)),
+        result.unwrap(runner.encode_describe(describe_of(image_two()))),
+    )
+    old_says(mut r, old, PlaceSnapshot(list.new()))
+    helper_answers(
+        mut r,
+        helper_child(old, PreviewMode(a, list.new())),
+        preview_answer(image_three(), release_three()),
+    )
+    old_says(mut r, old, PlaceExported(1u64, "export-1"))
+    helper_answers(
+        mut r,
+        helper_child(old, PrepareMode(a, "export-1", list.new())),
+        plan_bytes(operator.no_triggers()),
+    )
+    let imported = runner.ImportedMigration(
+        digest: digest_of(list.new()),
+        changes: list.new(),
+        plan_digest: image_three(),
+    )
+    old_says(mut r, old, PlaceImported(image_three(), take imported))
+    decide_no_horizon(mut r)
+}
+
+fn serving_since(report: Option[operator.PrepareReport], attempt: u64) -> Option[u64] {
+    let found = report?
+    match found.state {
+        PrepareServing(activation) if found.order.attempt == attempt => Some(activation),
+        PrepareServing(_) | PrepareRunning(..) | PrepareReady | PrepareRefused(_) => None,
+    }
+}
+
+@test
+fn a_holder_installs_an_ordered_release_over_its_app(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let (take home, record) = home_release(c, rnd)
+    let first = signed_record(home, record)
+    let raw = signed_record(home, next_release(record, first))
+    for fault in 0u64 .. 4u64 {
+        let mut r = holding_host(c, rnd, first)
+        let old = last(r, "edge")
+        let store_before = option.unwrap(must(group_row(r.h, "edge"), "the App")).store_id
+        let order = upgrade_order(r, raw, 2u64)
+        expect(
+            option.is_some(running_step(ask_prepare(mut r, rnd, order), 2u64)),
+            "the holder did not begin the upgrade",
+        )
+        let mut attempt = 2u64
+        if fault == 1u64 || fault == 3u64 {
+            if fault == 3u64 {
+                let _ = upgrade_built(mut r, raw)
+            }
+            r = restarted_host(take r)
+            let _ = ask_prepare(mut r, rnd, order)
+            give_record(mut r, raw)
+            if fault == 3u64 {
+                old_says(mut r, old, PlaceAborted)
+            }
+            let Some(Interrupted(_)) = refused_for(edge_report(mut r)) else {
+                fail("a restart before the cutover was not reported")
+            }
+            let kept = option.unwrap(must(group_row(r.h, "edge"), "the App"))
+            expect(
+                admits(r) == 0u64
+                    && kept.assembly == image_two()
+                    && edge_head(r) == Some(digest_of(first)),
+                "a restarted host began the release by itself",
+            )
+            attempt = 3u64
+            let after = upgrade_order(r, raw, attempt)
+            let _ = ask_prepare(mut r, rnd, after)
+        }
+        upgrade_to_cut(mut r, old, raw)
+        expect(launcher.forwards(r.f) == 1u64, "the upgrade did not reach its cut")
+        expect(
+            option.is_some(running_step(edge_report(mut r), attempt)),
+            "an upgrade ended before the App changed",
+        )
+        if fault == 2u64 {
+            answer(mut r, old, CutRefused("NEW did not open"))
+            let Some(HostRefused(why)) = refused_for(edge_report(mut r)) else {
+                fail("a failed start was not reported")
+            }
+            let g = option.unwrap(must(group_row(r.h, "edge"), "the App"))
+            expect(
+                std.string.contains(why, "NEW did not open")
+                    && g.assembly == image_two()
+                    && g.memory == None
+                    && edge_head(r) == Some(digest_of(first)),
+                "a failed start changed the App or hid its reason",
+            )
+            unplug(mut r)
+            continue
+        }
+        answer(mut r, old, CutInstalled(2u64, true))
+        // The changed limit needs another process, which starts when OLD has ended.
+        finish(mut r, old, Code(0i32), Some(None))
+        let g = option.unwrap(must(group_row(r.h, "edge"), "the App"))
+        expect(
+            g.assembly == image_three()
+                && g.activation == 2u64
+                && g.memory == Some(268435456u64)
+                && g.assets == Some(digest_of(b"generation"))
+                && edge_head(r) == Some(digest_of(raw)),
+            "the upgrade did not install what its record names",
+        )
+        expect(
+            plan_bytes(g.store_id) == plan_bytes(store_before)
+                && edge_rows(r) == (true, false, true),
+            "the upgrade changed the App's Store or its seat",
+        )
+        expect(
+            serving_since(edge_report(mut r), attempt) == Some(2u64),
+            "the result was not reported",
+        )
+        // Its answer was lost, and the host restarts before the controller asks again.
+        let same = upgrade_order(r, raw, attempt)
+        r = restarted_host(take r)
+        let _ = ask_prepare(mut r, rnd, same)
+        give_record(mut r, raw)
+        expect(
+            serving_since(edge_report(mut r), attempt) == Some(2u64) && admits(r) == 0u64,
+            "a finished release was installed again or its result forgotten",
+        )
+        unplug(mut r)
+    }
+    Ok(())
+}
+
+fn watch_controller(mut r: Rig) -> Receiver[PlacementCall] {
+    let (queue, calls): (Sender[PlacementCall], Receiver[PlacementCall]) = channel.new(16)
+    attach_placement(mut r.h, take queue)
+    calls
+}
+
+/// The one question that this host has for the controller, if any.
+fn controller_ask(calls: Receiver[PlacementCall], request: Bytes) -> Option[operator.PlaceUpgrade] {
+    let mut found: Option[operator.PlaceUpgrade] = None
+    while let Ok(take call) = channel.try_receive(calls) {
+        let HolderCall(d, take ask) = take call else {
+            fail("the deploy asked for a Placement")
+        }
+        expect(d == request && option.is_none(found), "the controller was asked twice at once")
+        found = Some(take ask)
+    }
+    found
+}
+
+fn controller_says(mut r: Rig, request: Bytes, state: Option[operator.UpgradeState]) waits {
+    let more = apply(mut r, HolderReply(clone(request), clone(state)))
+    pump(mut r, take more)
+}
+
+/// Deploys to "g", which no process here serves, and builds the release. The command may be sent
+/// again.
+fn built_release(mut r: Rig) -> (Bytes, operator.Ask) waits {
+    r.conns += 1u64
+    let conn = r.conns
+    let d = request_id(conn)
+    let mut spec = fixture_policy(r, "g")
+    spec.assets = Some(one_asset())
+    spec.memory = Some(268435456u64)
+    let target = must(subject_of(r.h, "g"), "observe g")
+    let begin: operator.Ask = BeginAsk(
+        clone(d),
+        take target,
+        AttestedBegin(image_two()),
+        list.new(),
+        list.new(),
+        take spec,
+        false,
+    )
+    send(mut r, conn, clone(begin))
+    let staging = staging_attempt(r)
+    feed(mut r, [AssetsStaged(staging, digest_of(b"generation"))])
+    let Some((a, _, _)) = last_admit_deadline(r) else {
+        fail("the release was not admitted")
+    }
+    feed(mut r, [Admitted(a, image_two(), summary_of(1u64, 1u64, launcher.no_grants()), "")])
+    let Some(AwaitDecision(take shown)) = status_of(mut r, d) else {
+        fail("a changed memory limit was not shown to the operator")
+    }
+    let _ = decide_with(mut r, d, take shown, Approve(runner.fate.none()))
+    let approved = r.a
+    feed(mut r, [Admitted(approved, image_two(), summary_of(1u64, 1u64, launcher.no_grants()), "")])
+    assembled_new(mut r)
+    (d, begin)
+}
+
+fn sent_again(mut r: Rig, begin: operator.Ask) -> u64 waits {
+    r.conns += 1u64
+    let conn = r.conns
+    send(mut r, conn, clone(begin))
+    conn
+}
+
+/// Has the controller name the App's host and stores the record for it.
+fn record_for_holder(
+    mut r: Rig,
+    calls: Receiver[PlacementCall],
+    d: Bytes,
+) -> (Bytes, AdmissionRecord) waits {
+    let Some(first) = controller_ask(calls, d) else {
+        fail("the controller was not asked who serves the App")
+    }
+    expect(first.group == "g" && first.record == None, "the first question names a release")
+    controller_says(mut r, d, Some(UpgradeElsewhere(place: 99u64, node: 8u64)))
+    let (upload, digest, record) = asked_record(r)
+    expect(
+        option.is_none(controller_ask(calls, d)),
+        "the holder was sent to a record that the bucket may not hold",
+    )
+    record_answer(mut r, upload, digest, None)
+    let wanted = operator.PlaceUpgrade(group: "g", place: Some(99u64), record: inline_hash(digest))
+    expect(controller_ask(calls, d) == Some(take wanted), "the holder did not get the release")
+    (digest, record)
+}
+
+@test
+fn a_deploy_of_an_app_on_another_host_ends_once_with_its_answer(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let installed = bytes_of(32u64, 0x21u8)
+    for fault in 0u64 .. 4u64 {
+        let mut r = record_rig(c, rnd)
+        add(mut r, "g", "t")
+        must(enroll(mut r.h, 7u64, join_seed()), "enroll the Catalog host")
+        let before = AdmissionHead(serial: 4u64, digest: clone(installed))
+        seed_installed(mut r, bytes_of(32u64, 5u8), Some(take before))
+        let mut calls = watch_controller(mut r)
+        let (d, begin) = built_release(mut r)
+        let (sent, record) = record_for_holder(mut r, calls, d)
+        let mut digest = clone(sent)
+        expect(
+            record_names_release(record, "g", d)
+                && record.app.memory == Some(268435456u64)
+                && record.serial == 5u64
+                && record.previous == Some(clone(installed)),
+            "the record does not name the approved release",
+        )
+        let wanted = operator.PlaceUpgrade(
+            group: "g",
+            place: Some(99u64),
+            record: inline_hash(digest),
+        )
+        // The controller's answer is lost, then this host restarts.
+        controller_says(mut r, d, None)
+        if fault == 1u64 {
+            r = restarted_host(take r)
+            calls = watch_controller(mut r)
+            let admitted = admits(r)
+            let _ = sent_again(mut r, begin)
+            expect(admits(r) == admitted, "a repeated command built the release a second time")
+        }
+        let later = r.now.mono_ns + SECOND_NS
+        at_mono(mut r, later)
+        expect(
+            controller_ask(calls, d) == Some(clone(wanted)),
+            "the release was forgotten after a lost answer",
+        )
+        controller_says(mut r, d, Some(UpgradeRunning(node: 8u64, words: "building")))
+        let Some(PreparingPhase(_)) = status_of(mut r, d) else {
+            fail("the deploy ended before its host answered")
+        }
+        expect(
+            rooted_at(r, image(), 1u64)
+                && installed_head(r, "g") == Some((4u64, clone(installed)))
+                && launches(r, "g") == 0u64,
+            "the App changed before its host installed the release",
+        )
+        if fault == 2u64 {
+            controller_says(mut r, d, Some(UpgradeRefused("NEW did not open")))
+            let Some(FailedPhase(_, why, _)) = request_phase(r, d) else {
+                fail("a refused release did not fail the deploy")
+            }
+            expect(
+                why == "NEW did not open"
+                    && rooted_at(r, image(), 1u64)
+                    && installed_head(r, "g") == Some((4u64, clone(installed))),
+                "a refused release changed the App or hid the reason",
+            )
+            unplug(mut r)
+            continue
+        }
+        if fault == 3u64 {
+            let admitted = admits(r)
+            controller_says(mut r, d, Some(UpgradeInterrupted("the host restarted")))
+            let after = r.now.mono_ns + SECOND_NS
+            at_mono(mut r, after)
+            expect(
+                option.is_none(request_phase(r, d))
+                    && admits(r) == admitted
+                    && option.is_none(controller_ask(calls, d)),
+                "a restart of the App's host ended the deploy or began it again",
+            )
+            let _ = sent_again(mut r, begin)
+            expect(admits(r) == admitted + 1u64, "the same command did not start a fresh attempt")
+            let Some((next, _, _)) = last_admit_deadline(r) else {
+                fail("the release was not admitted again")
+            }
+            feed(
+                mut r,
+                [Admitted(next, image_two(), summary_of(1u64, 1u64, launcher.no_grants()), "")],
+            )
+            r.a = next
+            assembled_new(mut r)
+            let (fresh, _) = record_for_holder(mut r, calls, d)
+            digest = take fresh
+        }
+        controller_says(mut r, d, Some(UpgradeServing(node: 8u64, activation: 7u64)))
+        controller_says(mut r, d, Some(UpgradeRefused("too late")))
+        let g = option.unwrap(must(group_row(r.h, "g"), "the App"))
+        expect(
+            rooted_at(r, image_two(), 7u64)
+                && g.memory == Some(268435456u64)
+                && g.assets == Some(digest_of(b"generation"))
+                && installed_head(r, "g") == Some((5u64, clone(digest)))
+                && launches(r, "g") == 0u64,
+            "the Catalog does not name what the App's host installed",
+        )
+        let Some(InstalledPhase(7u64, _, _)) = request_phase(r, d) else {
+            fail("the deploy did not end with its host's answer")
+        }
+        unplug(mut r)
+    }
     Ok(())
 }
