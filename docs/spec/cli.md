@@ -1065,6 +1065,8 @@ covering the bound endpoint. HTTP continues to use `deploy.listen`.
 Use `--set deploy.memory_bytes.MEMBER=BYTES` to set the release allowance for an App member or a
 standalone package's full name. Dev uses the same setting and checked declaration. `deploy.target` selects an explicit
 target triple. `deploy.arguments` takes a JSON array of additional host-local arguments.
+Deploy adds `--origin {origin}` to them. At each start the host's launcher replaces an argument that
+is exactly `{origin}` with `http://` and the address the Place's HTTP listener is bound to.
 
 The host reports either an existing predecessor or an absent group at its last observed incarnation.
 A new group requires a decision on its proposed name, listener, store and policy.
