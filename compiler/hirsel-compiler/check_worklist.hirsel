@@ -1218,6 +1218,162 @@ fn kept_values(
     take found
 }
 
+// The code addresses that the last test run found and no changed body can have moved. `whole` says
+// that no constant runs a changed body.
+fn kept_addresses(
+    r: Recording,
+    selected: Option[MemberEntry],
+    whole: bool,
+    earlier: Option[SavedFacts],
+) -> Option[closed.AddressBook] {
+    if !whole {
+        return None
+    }
+    let saved = view earlier?
+    let entry = view selected?
+    let part = view r.previous.facts.addresses?
+    let n = list.len(saved.facts.bits)
+    let moved = facts_reaching(saved.facts, changed_bodies(r, n))
+    for i in 0u64 .. n {
+        // What only drops a resource does not name what its finalizer runs.
+        if moved[i] && saved.head.dropped[i] {
+            return None
+        }
+    }
+    for unit in entry.foreign {
+        for (_, _, callback) in unit.callbacks {
+            if moved[int.widen(callback)] {
+                return None
+            }
+        }
+    }
+    unpack_addresses(part.data, moved)
+}
+
+// The functions that come to one of `to` by the names that they and those behind them give.
+fn facts_reaching(a: AuthorityFacts, take to: List[bool]) -> List[bool] {
+    let n = list.len(to)
+    let mut starts: List[u64] = ir.empty_list()
+    ir.fill(mut starts, n + 2, 0u64)
+    for (_, callee, _) in a.edges {
+        starts[int.widen(callee) + 2] += 1
+    }
+    for (_, callee) in a.reach {
+        starts[int.widen(callee) + 2] += 1
+    }
+    for i in 2u64 .. n + 2 {
+        starts[i] += starts[i - 1]
+    }
+    let mut callers: List[u32] = ir.empty_list()
+    ir.fill(mut callers, list.len(a.edges) + list.len(a.reach), 0u32)
+    for (caller, callee, _) in a.edges {
+        put_caller(mut starts, mut callers, caller, callee)
+    }
+    for (caller, callee) in a.reach {
+        put_caller(mut starts, mut callers, caller, callee)
+    }
+    let mut seen = take to
+    let mut work: List[u64] = ir.empty_list()
+    for i in 0u64 .. n {
+        if seen[i] {
+            ir.push(mut work, i)
+        }
+    }
+    while let Some(i) = ir.pop(mut work) {
+        for k in starts[i] .. starts[i + 1] {
+            reach_next(mut seen, mut work, callers[k])
+        }
+    }
+    take seen
+}
+
+fn put_caller(mut starts: List[u64], mut callers: List[u32], caller: u32, callee: u32) {
+    let next = int.widen::[u32, u64](callee) + 1
+    callers[starts[next]] = caller
+    starts[next] += 1
+}
+
+// Each function with an address, and which of its parameters are partial loans, in number order.
+fn pack_addresses(book: closed.AddressBook) -> Bytes {
+    let mut functions: List[u32] = ir.empty_list()
+    for (i, _) in book.functions {
+        ir.push(mut functions, i)
+    }
+    list.sort_ordered(mut functions)
+    let mut params: List[(u32, u32)] = ir.empty_list()
+    for (param, _) in book.loans {
+        ir.push(mut params, param)
+    }
+    list.sort_ordered(mut params)
+    let mut buf: Bytes = ir.empty_list()
+    let mut last = 0u32
+    let mut at = 0u64
+    for i in functions {
+        put_var(mut buf, int.widen(i - last))
+        last = i
+        let address = option.unwrap(ir.map_get(book.functions, i))
+        for k in 0u64 .. 32 {
+            ir.push(mut buf, address[k])
+        }
+        while at < list.len(params) && params[at].0 < i {
+            at += 1
+        }
+        let first = at
+        while at < list.len(params) && params[at].0 == i {
+            at += 1
+        }
+        put_var(mut buf, at - first)
+        for k in first .. at {
+            put_var(mut buf, int.widen(params[k].1))
+            let access = option.unwrap(map.get(book.loans, params[k]))
+            put_paths(mut buf, access.reads)
+            put_paths(mut buf, access.writes)
+        }
+    }
+    take buf
+}
+
+// The packed addresses but for those of the functions in `moved`.
+fn unpack_addresses(buf: Bytes, moved: List[bool]) -> Option[closed.AddressBook] {
+    let mut book = closed.empty_book()
+    let mut ok = true
+    let mut pos = 0u64
+    let mut next = 0u64
+    while ok && pos < list.len(buf) {
+        next = int.saturating_add(next, rd_var(buf, mut pos, mut ok))
+        let mut address: Inline[u8, 32] = [0; 32]
+        if !ok || next >= list.len(moved) || list.len(buf) - pos < 32 {
+            return None
+        }
+        for k in 0u64 .. 32 {
+            address[k] = buf[pos + k]
+        }
+        pos += 32
+        let id: u32 = ir.narrow(next)
+        if !moved[next] {
+            ir.map_insert(mut book.functions, id, address)
+        }
+        for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+            let param = rd_var(buf, mut pos, mut ok)
+            let access = source.borrow_contract.ParamAccess(
+                reads: read_paths(buf, mut pos, mut ok),
+                writes: read_paths(buf, mut pos, mut ok),
+            )
+            if !ok || param > 0xffffffff {
+                return None
+            }
+            if !moved[next] {
+                map.insert(mut book.loans, (id, ir.narrow(param)), take access)
+            }
+        }
+    }
+    if ok {
+        Some(take book)
+    } else {
+        None
+    }
+}
+
 fn seal_budgets(entry: MemberEntry) -> Digest {
     let mut buf: Bytes = ir.empty_list()
     put_budgets(mut buf, entry)
