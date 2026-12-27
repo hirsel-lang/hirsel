@@ -1,170 +1,146 @@
-fn sv_lower(text: String) -> (source.syntax.Module, check.Checked, List[ir.Body]) {
-    let mut raw: Bytes = list.new()
-    list.append(mut raw, string.as_bytes(text))
-    let Ok(take parsed) = check.read(take raw, 1048576) else {
-        fail("sv unread")
-    }
-    let mut m = take parsed
-    let c = match check.check(mut m) {
-        Ok(take c) => take c,
-        Error(r) => fail("sv refused: \(r.message)"),
-    }
-    let bodies = match native.bodies(m, c, member.X86_64Linux) {
-        Ok(take bs) => take bs,
-        Error(why) => fail("sv lowering: \(why)"),
-    }
-    (take m, take c, take bodies)
-}
+// How a frame slot is used in `sw_body`: one word, then three words that nothing names, that
+// only their own addresses name, that are reached through the slot's address, or whose address
+// the body also returns.
+const SW_UNNAMED: u64 = 1
 
-fn sv_fn_index(m: source.syntax.Module, name: String) -> u64 {
-    for i in 0u64 .. list.len(m.functions) {
-        if check.spelled(m, m.functions[i].name, name) {
-            return i
+const SW_NAMED: u64 = 2
+
+const SW_LOCATED: u64 = 3
+
+const SW_ESCAPING: u64 = 4
+
+// Stores a different number in every named word of slots of these kinds, then folds them all in
+// the next block. Gives the graph and how many words it names.
+fn sw_body(kinds: List[u64]) -> (String, u64) {
+    let mut slots = ""
+    let mut addrs = ""
+    let mut head = ""
+    let mut stores = "  v1 = const 31\n  v2 = const 0\n"
+    let mut reads = ""
+    let mut escaped = ""
+    let mut value = 3u64
+    let mut addr = 0u64
+    let mut acc = 2u64
+    let mut named = 0u64
+    for s in 0u64 .. list.len(kinds) {
+        let kind = kinds[s]
+        let words: u64 = if kind == 0 {
+            1
+        } else {
+            3
+        }
+        string.push(mut slots, "slot s\(s) words \(words)\n")
+        if kind == SW_UNNAMED {
+            continue
+        }
+        let mut base = "s\(s)"
+        if kind == SW_LOCATED || kind == SW_ESCAPING {
+            string.push(mut addrs, "addr a\(addr) = s\(s)\n")
+            string.push(mut head, "  address a\(addr)\n  v\(value) = locate a\(addr)\n")
+            base = "v\(value)"
+            if kind == SW_ESCAPING {
+                string.push(mut escaped, ", v\(value)")
+            }
+            addr += 1
+            value += 1
+        }
+        for i in 0u64 .. words {
+            let place = if kind == 0 {
+                clone(base)
+            } else {
+                "\(base) field \(i)"
+            }
+            string.push(mut addrs, "addr a\(addr) = \(place)\naddr a\(addr + 1) = \(place)\n")
+            string.push(mut stores, "  v\(value) = const \(named + 1)\n")
+            string.push(mut stores, "  v\(value + 1) = add v0, v\(value)\n")
+            string.push(mut stores, "  address a\(addr)\n  store a\(addr), v\(value + 1)\n")
+            string.push(mut reads, "  address a\(addr + 1)\n  v\(value + 2) = read a\(addr + 1)\n")
+            string.push(mut reads, "  v\(value + 3) = mul v\(acc), v1\n")
+            string.push(mut reads, "  v\(value + 4) = add v\(value + 3), v\(value + 2)\n")
+            acc = value + 4
+            value += 5
+            addr += 2
+            named += 1
         }
     }
-    fail("sv missing \(name)")
+    let text = "graph v1\nvalues \(value)\n\(slots)\(addrs)b0(v0):\n\(head)\(stores)  jump b1\nb1:\n\(reads)  return v\(acc)\(escaped)\n"
+    (text, named)
 }
 
-fn sv_simplify(b: ir.Body) -> ir.Body {
-    let original = clone(b)
-    match lower.simplify(b) {
-        Ok(lower.Simplified(body: Some(take done), ..)) => take done,
-        Ok(lower.Simplified(body: None, ..)) => take original,
-        Error(take e) => fail(ir.diagnostic(take e)),
+// `rn_exec` gives every slot one word. A slot's address is that of its last frame word, and
+// its fields lie above it.
+fn sw_run(b: ir.Body, x: u64) -> u64 {
+    let mut flat = clone(b)
+    let mut home: List[u64] = []
+    let mut words = 0u64
+    for n in b.slot_words {
+        words += int.widen(n)
+        list.push(mut home, words - 1)
     }
-}
-
-fn sv_stores(b: ir.Body) -> u64 {
-    let mut n = 0u64
-    for inst in b.insts {
-        if let ir.Store(..) = inst {
-            n += 1
+    for i in 0u64 .. list.len(flat.addresses) {
+        if let ir.SlotBase(s) = flat.addresses[i].base {
+            let at: u64 = int.widen(s.id)
+            let to = if at < list.len(home) {
+                home[at]
+            } else {
+                words + at - list.len(home)
+            }
+            flat.addresses[i].base = ir.SlotBase(ir.SlotId(id: int.narrow(to)))
         }
     }
-    n
-}
-
-fn sv_wide_slots(b: ir.Body) -> u64 {
-    let mut n = 0u64
-    for words in b.slot_words {
-        if words > 1 {
-            n += 1
-        }
+    let mut vm = rn_vm()
+    let Some(out) = rn_exec(mut vm, [], flat, [x]) else {
+        fail(graph.print(b))
     }
-    n
-}
-
-fn sv_drops(b: ir.Body) -> u64 {
-    let mut n = 0u64
-    for inst in b.insts {
-        if let ir.Drop(..) = inst {
-            n += 1
-        }
-    }
-    n
-}
-
-fn sv_calls(b: ir.Body, name: String) -> u64 {
-    let mut n = 0u64
-    for row in b.calls {
-        if let ir.Runtime(r) = row.callee && ir.spelled(b, r, name) {
-            n += 1
-        }
-    }
-    n
+    out[0]
 }
 
 @test
-fn private_slice_headers_promote_each_whole_word_and_keep_output() {
-    let source =
-        #|fn main() -> u64 {
-        #|    let xs: Bytes = [3, 5, 7, 11, 13, 17]
-        #|    let row = list.slice(xs, 1, 5)
-        #|    let mut total = 0u64
-        #|    for x in row { total += int.widen(x) }
-        #|    total
-        #|}
-        #|
-    let (m, _, raw) = sv_lower(source)
-    let main = sv_fn_index(m, "main")
-    let done = sv_simplify(raw[main])
-    assert(true)
-    assert(sv_wide_slots(done) == 0, graph.print(done))
-    assert(sv_stores(done) < sv_stores(raw[main]), graph.print(done))
-    assert(rn_run(source).result == Some([36u64]))
-}
-
-@test
-fn partial_address_escape_keeps_the_aggregate_header() {
-    let source =
-        #|fn keep(mut row: List[u8]) { list.push(mut row, 19) }
-        #|fn main() -> u64 {
-        #|    let mut xs: List[u8] = [3, 5, 7, 11]
-        #|    let mut row = clone(list.slice(xs, 1, 3))
-        #|    keep(mut row)
-        #|    int.widen(row[0]) + int.widen(row[1])
-        #|}
-        #|
-    let (m, _, raw) = sv_lower(source)
-    let main = sv_fn_index(m, "main")
-    let done = sv_simplify(raw[main])
-    assert(sv_calls(done, "list_reserve") > 0, graph.print(done))
-    assert(rn_run(source).result == Some([12u64]))
-}
-
-@test
-fn conditional_mutation_keeps_the_header_words_distinct() {
-    let source =
-        #|fn choose(flag: bool) -> u64 {
-        #|    let mut row: List[u8] = [3, 5, 7, 11]
-        #|    if flag { row[1] = 23 }
-        #|    int.widen(row[0]) + int.widen(row[1])
-        #|}
-        #|fn main() -> u64 { choose(false) }
-        #|
-    let (m, _, raw) = sv_lower(source)
-    let main = sv_fn_index(m, "main")
-    let done = sv_simplify(raw[main])
-    assert(sv_stores(done) >= sv_stores(raw[main]), graph.print(done))
-    assert(rn_run(source).result == Some([8u64]))
-}
-
-@test
-fn drop_and_alias_paths_are_not_split() {
-    let source =
-        #|scoped type Holder { row: View[List[u8]] }
-        #|fn main() -> u64 {
-        #|    let mut xs: List[u8] = [3, 5, 7, 11]
-        #|    let total = {
-        #|        let h = Holder(row: list.slice(xs, 1, 3))
-        #|        int.widen::[u8, u64](h.row[0])
-        #|            + int.widen::[u8, u64](h.row[1])
-        #|    }
-        #|    total
-        #|}
-        #|
-    let (m, _, raw) = sv_lower(source)
-    let main = sv_fn_index(m, "main")
-    let done = sv_simplify(raw[main])
-    assert(sv_drops(done) == sv_drops(raw[main]), graph.print(done))
-    assert(rn_run(source).result == Some([12u64]))
-}
-
-@test
-fn scalar_trace_filter_does_not_report_register_calls_as_wide_results() {
-    let source =
-        #|fn main() -> u64 {
-        #|    let a = int.wrapping_add(4u64, 5u64)
-        #|    let b = int.wrapping_mul(a, 3u64)
-        #|    b
-        #|}
-        #|
-    let (m, _, raw) = sv_lower(source)
-    let main = sv_fn_index(m, "main")
-    for inst in raw[main].insts {
-        if let ir.Call(call: c) = inst {
-            assert(raw[main].calls[int.widen(c.id)].results.len == 0, graph.print(raw[main]))
+fn rewriting_a_body_keeps_the_words_of_every_slot_apart() {
+    for code in 0u64 .. 125 {
+        let kinds: List[u64] = [code % 5, code / 5 % 5, code / 25]
+        let (text, named) = sw_body(kinds)
+        let raw = rv_finish(load(text))
+        let mut want = 0u64
+        for i in 0u64 .. named {
+            want = want * 31 + 1000 + i + 1
         }
+        assert(sw_run(raw, 1000) == want, text)
+        let simple = match lower.simplify(raw) {
+            Ok(lower.Simplified(body: Some(take done), ..)) => take done,
+            Ok(lower.Simplified(body: None, ..)) => clone(raw),
+            Error(take e) => fail(ir.diagnostic(take e)),
+        }
+        assert(sw_run(simple, 1000) == want, "\(text)\(graph.print(simple))")
+        let Ok(take settled) = lower.settled(clone(raw)) else {
+            fail(text)
+        }
+        assert(sw_run(settled, 1000) == want, "\(text)\(graph.print(settled))")
     }
-    assert(rn_run(source).result == Some([27u64]))
+}
+
+@test
+fn a_call_without_a_wide_result_slot_is_not_a_missed_forwarding() {
+    for callee in ["f0", "v0"] {
+        let before = rv_finish(load(swap(fc_copy(), "call f0", "call \(callee)")))
+        let mut b = clone(before)
+        let mut remarks: List[lower.ForwardRemark] = []
+        let mut notes: List[lower.DecisionNote] = []
+        let mut groups: List[(u32, u32)] = []
+        assert(
+            lower.forward_choices_groups(
+                mut b,
+                0,
+                [],
+                11,
+                fc_trace(),
+                mut remarks,
+                mut notes,
+                mut groups,
+            )
+                == Ok(()),
+        )
+        assert(b == before)
+        assert(list.is_empty(remarks))
+    }
 }
