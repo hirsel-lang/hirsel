@@ -1,0 +1,242 @@
+fn span_layout(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+    item: u32,
+    role: u8,
+    depth: u64,
+) -> Result[Fixed, Issue] {
+    if let Some(shared) = regional_layout(m, c, mut ids, t) {
+        return Ok(shared)
+    }
+    let element = measure(m, c, mut ids, item, depth + 1)?
+    if element.row == check.NONE {
+        scalar_pointer(m, c, mut ids, item)?
+    }
+    let row = add_row(mut ids, Plain)
+    let _ = add_row(mut ids, Plain)
+    let storage = add_row(mut ids, Plain)
+    ir.map_insert(mut ids.storage_types, storage, t)
+    let layout = document_fixed(
+        row,
+        if role == types.SPAN_BUILDER {
+            32
+        } else {
+            24
+        },
+        8,
+    )
+    bind_layout(mut ids.fixed, t, layout)
+    Ok(layout)
+}
+
+fn span_shapes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut shapes: Map[RowRef, DataShape],
+    row: u32,
+    t: u32,
+    item: u32,
+    role: u8,
+) {
+    let Some(name) = check.normal_type(m, c, t) else {
+        return
+    }
+    let Some(edge) = checked_edge(c, ids, item) else {
+        return
+    }
+    let elements = DataEdge(lists: 1, item: edge.item)
+    let buffer = LayoutRow(row + 1)
+    ir.map_insert(
+        mut shapes,
+        buffer,
+        document_shape(ir.cat3("Buffer[", name, "]"), [("items", RegionEdge(elements))], true),
+    )
+    let fields: List[(String, DataField)] = if role == types.SPAN_BUILDER {
+        [
+            ("buffer", single(InlineField(buffer))),
+            ("region", ViewEdge(DataEdge(lists: 0, item: RegionField))),
+        ]
+    } else {
+        [("items", ViewEdge(elements))]
+    }
+    ir.map_insert(mut shapes, LayoutRow(row), document_shape(name, fields, true))
+}
+
+fn span_storage(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut w: Writer,
+    owner: u32,
+    row: u32,
+    item: u32,
+    dst: u32,
+    len: u32,
+    cap: u32,
+) -> Result[(), Issue] {
+    let Some(unit) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return Error(Layout(item))
+    }
+    let stride = sequence_stride(mut w, document_fixed(row + 2, unit, 8))?
+    let eight = literal(mut w, types.U64, 8)?
+    let (extent, large) = arithmetic(mut w, 2, cap, stride, true)?
+    let limit = literal(mut w, types.U64, int.U64_MAX - 15)?
+    let full = binary(mut w, source.syntax.GT, types.U64, extent, limit)?
+    let physical = combine(mut w, 8, types.BOOL, large, full)?
+    let logical = literal(mut w, types.U64, unit)?
+    let (amount, mul) = arithmetic(mut w, 2, cap, logical, true)?
+    let (counted, add) = arithmetic(mut w, 0, amount, eight, true)?
+    let invalid = combine(mut w, 8, types.BOOL, mul, add)?
+    let over = combine(mut w, 8, types.BOOL, physical, invalid)?
+    let one = literal(mut w, types.U64, 1)?
+    let (price, overflow) = price_bytes(mut w, counted, one, true, over)?
+    let _ = reserve_region(mut w, owner, true, price, overflow, row + 2, 8, dst, len, cap)?
+    Ok(())
+}
+
+fn span_copy(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    item: u32,
+    dst: u32,
+    src: u32,
+    n: u32,
+) -> Result[(), Issue] {
+    if zero_sized(c, ids, item) {
+        return Ok(())
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let present = binary(mut w, source.syntax.NE, types.U64, n, zero)?
+    let nonempty = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, nonempty, done)
+    start(mut w, nonempty, 0)
+    let source_len = header_word(mut w, src, 1)?
+    let target_len = header_word(mut w, dst, 1)?
+    let valid_source = binary(mut w, source.syntax.LT, types.U64, zero, source_len)?
+    invariant(mut w, valid_source)
+    let valid_target = binary(mut w, source.syntax.LT, types.U64, zero, target_len)?
+    invariant(mut w, valid_target)
+    let from = sequence_place(c, ids, mut w, src, zero, item)?
+    let to = sequence_place(c, ids, mut w, dst, zero, item)?
+    copy_sequence(mut w, to, from, n, false)
+    jump_to(mut w, done)
+    Ok(())
+}
+
+fn span_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let first = check.arg(m, args, 0).value
+    let kind = c.kind[int.widen(x.index)]
+    let t = if kind == check.SPAN_NEW {
+        c.types[int.widen(x.index)]
+    } else {
+        c.types[int.widen(first.index)]
+    }
+    let types.Stream(item: item, ..) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let row = layout.row
+    if kind == check.SPAN_NEW {
+        let owner = expression(m, c, ids, mut w, first)?
+        let zero = literal(mut w, types.U64, 0)?
+        let dst = if output == check.NONE {
+            declared_slot(mut w, row, layout.size)
+        } else {
+            output
+        }
+        let data = document_place(mut w, dst, 0, row + 1)?
+        if args.len == 2 {
+            let count = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            span_storage(m, c, mut w, owner, row, item, data, zero, count)?
+        } else {
+            let _ = empty_sequence(mut w, data, row + 1)
+        }
+        let held = pointer_field_ref(mut w, 2, dst, 1, Synthetic(RegionToken))
+        write(mut w, held, owner)
+        return Ok(address_of(mut w, dst, row))
+    }
+    if kind == check.SPAN_FINISH {
+        let builder = operand(m, c, ids, mut w, first)?
+        let data = document_place(mut w, builder, 0, row + 1)?
+        let result = c.types[int.widen(x.index)]
+        let Some(span) = declared(c, ids, result) else {
+            return Error(Layout(result))
+        }
+        let dst = if output == check.NONE {
+            declared_slot(mut w, span.row, span.size)
+        } else {
+            output
+        }
+        emit_inst(mut w, source.closed_ops.Copy(dst, data, source.closed_ops.CopyWhole, 1, false))
+        return Ok(address_of(mut w, dst, span.row))
+    }
+    let ptr = edited(m, c, ids, mut w, first)?
+    let value = operand(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let builder = declared_place(mut w, 1, ptr, row)
+    let data = document_place(mut w, builder, 0, row + 1)?
+    let len = header_word(mut w, data, 1)?
+    let cap = header_word(mut w, data, 2)?
+    let full = binary(mut w, source.syntax.EQ, types.U64, len, cap)?
+    let grow = block(mut w)
+    let ready = block(mut w)
+    split(mut w, full, grow, ready)
+    start(mut w, grow, 0)
+    let field = pointer_field_ref(mut w, 2, builder, 1, Synthetic(RegionToken))
+    let owner = pointer_ref(mut w, Synthetic(RegionToken))
+    emit_inst(mut w, source.closed_ops.Load(owner, field, 0))
+    let double = binary(mut w, source.syntax.ADD, types.U64, cap, cap)?
+    let four = literal(mut w, types.U64, 4)?
+    let target = combine(mut w, 11, types.U64, double, four)?
+    let fresh = declared_slot(mut w, row + 1, 24)
+    let fits = binary(mut w, source.syntax.LE, types.U64, len, target)?
+    invariant(mut w, fits)
+    span_storage(m, c, mut w, owner, row, item, fresh, len, target)?
+    span_copy(c, ids, mut w, item, fresh, data, len)?
+    transfer(mut w, data, fresh)
+    jump_to(mut w, ready)
+    let at = document_place(mut w, builder, 0, row + 1)?
+    let old = header_word(mut w, at, 1)?
+    let room = if item == types.U8 {
+        let raw = header_word(mut w, at, 2)?
+        let result = register(mut w, types.U64)?
+        emit_primitive(mut w, 7, signature_id(w, ids, ids.release + 1), [raw], [result], None)
+        result
+    } else {
+        header_word(mut w, at, 2)?
+    }
+    let one = literal(mut w, types.U64, 1)?
+    let next = range_end(mut w, old, one, room, false)?
+    let length = place(mut w, 2, at, Some(1), types.U64)?
+    write(mut w, length, next)
+    let used = header_word(mut w, at, 1)?
+    prove_push_room(mut w, old, used)?
+    if !zero_sized(c, ids, item) {
+        let place = sequence_place(c, ids, mut w, at, old, item)?
+        if option.is_some(declared(c, ids, item)) {
+            duplicate(mut w, place, value)
+        } else {
+            write(mut w, place, value)
+        }
+    }
+    Ok(check.NONE)
+}
