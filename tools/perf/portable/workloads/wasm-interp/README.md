@@ -45,7 +45,12 @@ of MVP with one nonempty memory, literal initializers, active segments,
 scalar signatures and a single `run(i32) -> i32` entry. It refuses imports,
 custom sections, start functions, memory growth and unsupported instructions
 even in unreachable code. The bytecode uses frame-relative slots, resolved
-branch destinations and a separate call stack. Both engines check memory
+branch destinations and a separate call stack. A pass over each function
+assigns frame slots to constants and forwards local reads within straight-line
+code. It stops at writes and control-flow joins. As in wasm3's
+`d_m3FoldSetLocal` and `d_m3FuseBranch`, a producer can write a local directly
+and an integer comparison can branch without storing its boolean.
+Both engines check memory
 bounds, indirect calls and arithmetic traps. Hirsel also checks host list
 indices and caps call depth at 1024. Both have 64 KiB of value stack with
 different frame layouts. Neither meters the guest.
