@@ -35,21 +35,36 @@ static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
 static int served_clock_cores_guest;
+static int test_guest, test_failure_guest;
+static int key_ops_guest;
+static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
 
 static WIN uint64_t heap(void) { return 1; }
-static WIN char *command_line(void) { return "windows-probe.exe"; }
+static WIN char *command_line(void) {
+    return test_guest || key_ops_guest
+        ? (test_failure_guest
+            ? "windows-test-suite-fail.exe suite local/main@0/main/second"
+            : key_ops_guest
+                ? "windows-served-key-ops.exe suite local/main@0/main/main"
+                : "windows-test-suite.exe suite local/main@0/main/main")
+        : "windows-probe.exe";
+}
 static WIN int frequency(uint64_t *v) { *v = 1000000000; return 1; }
 static WIN int counter(uint64_t *v) { *v = ticks; return 1; }
 static WIN void *allocate(void *h, int flags, size_t n) {
     if (cores_guest) check_parallel();
     void *p = calloc(1, n);
-    if (p) ++live_blocks;
+    if (p && !test_guest && !key_ops_guest) ++live_blocks;
     return p;
 }
 static WIN void *resize(void *h, int flags, void *p, size_t n) { return realloc(p, n); }
-static WIN int release(void *h, int flags, void *p) { if (p) --live_blocks; free(p); return 1; }
+static WIN int release(void *h, int flags, void *p) {
+    if (p && !test_guest && !key_ops_guest) --live_blocks;
+    free(p);
+    return 1;
+}
 static WIN int startup(int v, void *data) { CHECK(v == 0x202); return 0; }
 static WIN int cleanup(void) { ++cleanups; return 0; }
 static WIN int error(void) { return last_error; }
@@ -914,8 +929,9 @@ static WIN void task_finish(unsigned status) {
 }
 
 static WIN uint64_t std_handle(unsigned id) {
-    CHECK(id == (unsigned)-11 || (pipe_child && id == (unsigned)-10));
-    return id == (unsigned)-11 ? 1 : 2;
+    CHECK(id == (unsigned)-11 || ((test_guest || key_ops_guest) && id == (unsigned)-12)
+          || (pipe_child && id == (unsigned)-10));
+    return (pipe_child && id == (unsigned)-10) ? 2 : 1;
 }
 static WIN int std_read(uint64_t h, char *dst, unsigned len, unsigned *n, void *over) {
     CHECK(pipe_child && h == 2 && !over && reads < 2 && writes == reads && len == 2 - reads);
@@ -924,6 +940,16 @@ static WIN int std_read(uint64_t h, char *dst, unsigned len, unsigned *n, void *
     return 1;
 }
 static WIN int std_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
+    if (test_guest || key_ops_guest) {
+        CHECK(h == 1 && !over && len > 0);
+        CHECK(test_report_bytes + len < 65536);
+        if (test_report_bytes == 0) CHECK(memmem(src, len, "second", 6) != NULL);
+        fwrite(src, 1, len, stderr);
+        test_report_bytes += len;
+        ++test_report_writes;
+        *n = len;
+        return 1;
+    }
     static const char expected[] = "win32-net-ok:udp=14,tcp=19/13,eof=0,denied=ok\r\n";
     CHECK(h == 1 && !over && !writes++);
     if (pipe_child) {
@@ -933,6 +959,25 @@ static WIN int std_write(uint64_t h, char *src, unsigned len, unsigned *n, void 
     }
     *n = len;
     return 1;
+}
+static WIN void test_finish(unsigned status) {
+    if (key_ops_guest) {
+        CHECK(status == 0 && test_report_bytes == 0);
+        CHECK(!live_blocks && deleted == fibers);
+        printf("Win64 ServedKeyOps: pass, %u report bytes, %u writes\n",
+               test_report_bytes, test_report_writes);
+    } else if (test_failure_guest) {
+        CHECK(status == 64 && test_report_bytes > 0 && test_report_writes > 0);
+        CHECK(!live_blocks && fibers == 0);
+        printf("Win64 @test suite: exit 64, %u report bytes, %u writes\n",
+               test_report_bytes, test_report_writes);
+    } else {
+        CHECK(status == 0 && test_report_bytes == 0);
+        CHECK(!live_blocks && fibers == 0);
+        printf("Win64 @test suite: pass, %u report bytes, %u writes\n",
+               test_report_bytes, test_report_writes);
+    }
+    exit(0);
 }
 static WIN void direct_finish(unsigned status) {
     if (pipe_child) {
@@ -1170,6 +1215,11 @@ static void *thunk(const char *name) {
     }
     if (served_clock_cores_guest && !strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock;
     if (served_clock_cores_guest && !strcmp(name, "ExitProcess")) return task_finish;
+    if (test_guest || key_ops_guest) {
+        if (!strcmp(name, "GetStdHandle")) return std_handle;
+        if (!strcmp(name, "WriteFile")) return std_write;
+        if (!strcmp(name, "ExitProcess")) return test_finish;
+    }
     static const struct { const char *name; void *fn; } task_imports[] = {
         {"ConvertThreadToFiber", convert_fiber}, {"CreateFiber", create_fiber},
         {"SwitchToFiber", switch_fiber}, {"DeleteFiber", delete_fiber},
@@ -1240,6 +1290,14 @@ int main(int argc, char **argv) {
         // the Cores scheduler. Keep the ordinary Cores finish checks while
         // supplying the direct wall-clock import as well.
         task_guest = cores_guest = served_clock_cores_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--served-key-ops")) {
+        key_ops_guest = 1;
+        task_guest = 1;
+        argv++;
+    } else if (argc == 3 && (!strcmp(argv[1], "--test-pass") || !strcmp(argv[1], "--test-fail"))) {
+        test_guest = 1;
+        test_failure_guest = !strcmp(argv[1], "--test-fail");
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--process")) {
         task_guest = process_guest = 1;
