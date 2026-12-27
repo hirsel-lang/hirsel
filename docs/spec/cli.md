@@ -3422,7 +3422,9 @@ new layout for good.
 ## Dev loop
 
 `hirsel dev` rebuilds a local Place as its sources change and keeps its store across
-sessions. A failed compile leaves the last activated edit serving.
+sessions. A failed compile leaves the last activated edit serving. It does not apply
+`app.memory` limits, which only an installed host does, and says so on standard error
+unless `--json` is given.
 
 | Form | Does |
 |---|---|
