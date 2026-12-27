@@ -226,10 +226,129 @@ fn select_shift(
     }
 }
 
+// A loop exit can test its guard again. The direct exit knows the answer, as does
+// an exit through the right operand when only the other arm enters that operand.
+fn choice_answer(b: ir.Body, f: PrFlow, t: u64, e: u64, v: ir.ValueId) -> Option[bool] {
+    let p = f.src[e]
+    if let Some(answer) = pr_tested_arg(b, p, e, v) {
+        return Some(answer)
+    }
+    let h = f.idom[t]
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[h].term else {
+        return None
+    }
+    if c != v {
+        return None
+    }
+    for arm in [y, n] {
+        let s: u64 = int.widen(b.edges[int.widen(arm.id)].target.id)
+        if s != 0 && f.tested[s] && pr_dominates(f.idom, s, p) {
+            return Some(arm == y)
+        }
+    }
+    None
+}
+
+fn choice_exit(mut w: ir.Body, edge: ir.Edge) -> ir.Edge {
+    ir.Edge(target: edge.target, args: pr_append(mut w, edge.args, None))
+}
+
+fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    let mut uses: List[u64] = ir.empty_list()
+    let mut constants: Map[u32, u64] = map.new()
+    let mut redirects: List[(u64, ir.EdgeId)] = ir.empty_list()
+    let mut splits: List[(u64, ir.ValueId, ir.EdgeId, ir.EdgeId)] = ir.empty_list()
+    for e in 0u64 .. list.len(f.src) {
+        let p = f.src[e]
+        let edge = b.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        if p == PR_NONE || t == 0 || f.exc[t] || b.blocks[t].insts.len != 0 {
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let answer = if b.blocks[t].params.len == 0 {
+            choice_answer(b, f, t, e, v)
+        } else {
+            if b.blocks[t].params.len != 1 || edge.args.len != 1 || ir.param(b, t, 0) != v {
+                continue
+            }
+            if list.is_empty(uses) {
+                uses = pr_uses(b)
+                for inst in view b.insts {
+                    if let ir.Const(result: r, bits: bits) = inst {
+                        ir.map_insert(mut constants, r.id, bits)
+                    }
+                }
+            }
+            if uses[ir.value_name(v)] != 1 {
+                continue
+            }
+            let arg = b.pool[int.widen(edge.args.start)]
+            if let Some(bits) = ir.map_get(constants, arg.id) {
+                Some(bits != 0)
+            } else if let ir.Jump(..) = b.blocks[p].term {
+                ir.push(mut splits, (e, arg, y, n))
+                continue
+            } else {
+                pr_tested_arg(b, p, e, arg)
+            }
+        }
+        if let Some(holds) = answer {
+            ir.push(
+                mut redirects,
+                (
+                    e,
+                    if holds {
+                        y
+                    } else {
+                        n
+                    },
+                ),
+            )
+        }
+    }
+    if list.is_empty(redirects) && list.is_empty(splits) || !single_words(b) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for (e, out) in redirects {
+        let to = choice_exit(mut w, b.edges[int.widen(out.id)])
+        w.edges[e] = to
+    }
+    for (e, arg, y, n) in splits {
+        let yes = choice_exit(mut w, b.edges[int.widen(y.id)])
+        let no = choice_exit(mut w, b.edges[int.widen(n.id)])
+        w.edges[e] = yes
+        let other = ir.EdgeId(id: ir.narrow(list.len(w.edges)))
+        ir.push(mut w.edges, no)
+        w.blocks[f.src[e]]
+            .term = ir.Branch(condition: arg, yes: ir.EdgeId(id: ir.narrow(e)), no: other)
+    }
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
 pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || !know_flow(b, mut known) {
         return None
     }
+    let threaded = match view known.flow {
+        Some(f) => thread_choices(b, f),
+        None => None,
+    }
+    if let Some(take w) = take threaded {
+        if know_flow(w, mut known) {
+            if let Some(take picked) = value_choices(w, mut known) {
+                return Some(take picked)
+            }
+        }
+        return Some(take w)
+    }
+    value_choices(b, mut known)
+}
+
+fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let Some(f) = view known.flow else {
         return None
     }
