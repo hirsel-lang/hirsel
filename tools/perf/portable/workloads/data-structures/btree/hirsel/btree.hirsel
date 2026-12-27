@@ -1,0 +1,1044 @@
+// Classic in-memory B-tree (Bayer & McCreight; CLRS ch. 18), minimum degree t = 16.
+// - Separate cache-aligned pools with u32 indices and freelists:
+//   * leaf_keys:     List[KeyBlock]        (256 B = 4 cache lines; keys[31] + n)
+//   * leaf_vals:     List[ValBlock]        (256 B = 4 cache lines; vals[31] + pad)
+//   * internals:     List[Internal]        (384 B = 6 cache lines; keys[31] + n + children[32])
+//   * internal_vals: List[Inline[i64, 31]] (248 B; touched only on internal hit/mutation)
+//   Splitting hot search keys from cold values halves the leaf search working set and
+//   keeps all internal routing nodes tightly packed inside L2 cache (~76 KiB at n = 100k).
+// - Branchless lower-bound search: 5-step parallel lea+cmp+cmov for non-root nodes
+//   (15 <= n <= 31) and unrolled branchless count for small roots (n < 15), with
+//   statically provable in-bounds indexing.
+// - Iterative bottom-up insert/remove with compact stack path (Inline[u32, 10] + Inline[u8, 10]),
+//   in-place splits (16/15 split for sequential efficiency), predecessor leaf-tail swap,
+//   and balanced sibling redistribution.
+// - Zero-copy range walk with full-subtree split-loop bulk copy and hoisted bounds.
+
+const MIN_KEYS: u64 = 15
+const MAX_KEYS: u64 = 31
+
+type KeyBlock {
+    keys: Inline[i64, 31],
+    n: u64
+}
+
+type ValBlock {
+    vals: Inline[i64, 31],
+    pad: u64
+}
+
+type Internal {
+    kb: KeyBlock,
+    children: Inline[u32, 32]
+}
+
+pub type BTree {
+    leaf_keys: List[KeyBlock],
+    leaf_vals: List[ValBlock],
+    internals: List[Internal],
+    internal_vals: List[Inline[i64, 31]],
+    free_leaves: List[u32],
+    free_internals: List[u32],
+    root: u32,
+    h: u64,
+    cnt: u64
+}
+
+fn empty_key_block() -> KeyBlock {
+    KeyBlock(keys: [0; 31], n: 0)
+}
+
+fn empty_val_block() -> ValBlock {
+    ValBlock(vals: [0; 31], pad: 0)
+}
+
+fn empty_internal() -> Internal {
+    Internal(kb: KeyBlock(keys: [0; 31], n: 0), children: [0; 32])
+}
+
+fn alloc_leaf_slot(mut t: BTree) -> u32 {
+    match list.pop(mut t.free_leaves) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.truncate(list.len(t.leaf_keys))
+            list.push(mut t.leaf_keys, empty_key_block())
+            list.push(mut t.leaf_vals, empty_val_block())
+            idx
+        },
+    }
+}
+
+fn alloc_internal_slot(mut t: BTree) -> u32 {
+    match list.pop(mut t.free_internals) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.truncate(list.len(t.internals))
+            list.push(mut t.internals, empty_internal())
+            list.push(mut t.internal_vals, [0; 31])
+            idx
+        },
+    }
+}
+
+fn free_leaf(mut t: BTree, idx: u32) {
+    list.push(mut t.free_leaves, idx)
+}
+
+fn free_internal(mut t: BTree, idx: u32) {
+    list.push(mut t.free_internals, idx)
+}
+
+// Lower-bound search: first index i in 0..=count with keys[i] >= target (or count).
+fn search_keys(keys: Inline[i64, 31], count: u64, target: i64) -> u64 {
+    let n = count & 31
+    if n >= 15 {
+        let mut base: u64 = 0
+        if n > 15 {
+            let first = int.wrapping_sub(n, 16)
+            if keys[first] < target {
+                base = int.wrapping_add(first, 1)
+            }
+        }
+        if keys[int.wrapping_add(base, 7)] < target {
+            base = int.wrapping_add(base, 8)
+        }
+        if keys[int.wrapping_add(base, 3)] < target {
+            base = int.wrapping_add(base, 4)
+        }
+        if keys[int.wrapping_add(base, 1)] < target {
+            base = int.wrapping_add(base, 2)
+        }
+        if keys[base] < target {
+            base = int.wrapping_add(base, 1)
+        }
+        return base
+    }
+    let mut pos: u64 = 0
+    for i in 0u64 .. n {
+        if keys[i] < target {
+            pos = int.wrapping_add(pos, 1)
+        }
+    }
+    pos & 31
+}
+
+pub fn new() -> BTree {
+    BTree(
+        leaf_keys: list.new(),
+        leaf_vals: list.new(),
+        internals: list.new(),
+        internal_vals: list.new(),
+        free_leaves: list.new(),
+        free_internals: list.new(),
+        root: 0,
+        h: 0,
+        cnt: 0
+    )
+}
+
+pub fn len(t: BTree) -> u64 {
+    t.cnt
+}
+
+pub fn height(t: BTree) -> u64 {
+    t.h
+}
+
+pub fn get(t: BTree, key: i64) -> Option[i64] {
+    if t.h == 0 {
+        return None
+    }
+    let mut cur = t.root
+    let mut lvl = t.h
+    while lvl > 1 {
+        let idx: u64 = int.widen(cur)
+        let n = t.internals[idx].kb.n & 31
+        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        if pos < n && t.internals[idx].kb.keys[pos] == key {
+            return Some(t.internal_vals[idx][pos])
+        }
+        cur = t.internals[idx].children[pos & 31]
+        lvl = int.wrapping_sub(lvl, 1)
+    }
+    let lidx: u64 = int.widen(cur)
+    let ln = t.leaf_keys[lidx].n & 31
+    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    if lpos < ln && t.leaf_keys[lidx].keys[lpos] == key {
+        Some(t.leaf_vals[lidx].vals[lpos])
+    } else {
+        None
+    }
+}
+
+fn leaf_insert_nonfull(mut kb: KeyBlock, mut vb: ValBlock, pos: u64, key: i64, value: i64) {
+    let n = kb.n & 31
+    let mut i = n
+    while i > pos {
+        let prev = int.wrapping_sub(i, 1)
+        kb.keys[i] = kb.keys[prev]
+        i = prev
+    }
+    let mut j = n
+    while j > pos {
+        let prev = int.wrapping_sub(j, 1)
+        vb.vals[j] = vb.vals[prev]
+        j = prev
+    }
+    kb.keys[pos] = key
+    vb.vals[pos] = value
+    kb.n = int.wrapping_add(n, 1)
+}
+
+// Split full leaf at lidx in place into lidx (16 keys) and right_id (15 keys).
+fn split_leaf_in_place(mut t: BTree, lidx: u64, pos: u64, key: i64, value: i64) -> (i64, i64, u32) {
+    let right_id = alloc_leaf_slot(mut t)
+    let ridx: u64 = int.widen(right_id)
+    t.leaf_keys[ridx].n = 15
+    if pos < 16 {
+        let med_k = t.leaf_keys[lidx].keys[15]
+        let med_v = t.leaf_vals[lidx].vals[15]
+        for i in 0u64 .. 15u64 {
+            let k = t.leaf_keys[lidx].keys[int.wrapping_add(16, i)]
+            t.leaf_keys[ridx].keys[i] = k
+        }
+        for i in 0u64 .. 15u64 {
+            let v = t.leaf_vals[lidx].vals[int.wrapping_add(16, i)]
+            t.leaf_vals[ridx].vals[i] = v
+        }
+        let mut i: u64 = 15
+        while i > pos {
+            let prev = int.wrapping_sub(i, 1)
+            let k = t.leaf_keys[lidx].keys[prev]
+            t.leaf_keys[lidx].keys[i] = k
+            i = prev
+        }
+        let mut j: u64 = 15
+        while j > pos {
+            let prev = int.wrapping_sub(j, 1)
+            let v = t.leaf_vals[lidx].vals[prev]
+            t.leaf_vals[lidx].vals[j] = v
+            j = prev
+        }
+        t.leaf_keys[lidx].keys[pos] = key
+        t.leaf_vals[lidx].vals[pos] = value
+        t.leaf_keys[lidx].n = 16
+        (med_k, med_v, right_id)
+    } else if pos == 16 {
+        for i in 0u64 .. 15u64 {
+            let k = t.leaf_keys[lidx].keys[int.wrapping_add(16, i)]
+            t.leaf_keys[ridx].keys[i] = k
+        }
+        for i in 0u64 .. 15u64 {
+            let v = t.leaf_vals[lidx].vals[int.wrapping_add(16, i)]
+            t.leaf_vals[ridx].vals[i] = v
+        }
+        t.leaf_keys[lidx].n = 16
+        (key, value, right_id)
+    } else {
+        let med_k = t.leaf_keys[lidx].keys[16]
+        let med_v = t.leaf_vals[lidx].vals[16]
+        let rpos = int.wrapping_sub(pos, 17)
+        for i in 0u64 .. rpos {
+            let k = t.leaf_keys[lidx].keys[int.wrapping_add(17, i)]
+            t.leaf_keys[ridx].keys[i] = k
+        }
+        for i in 0u64 .. rpos {
+            let v = t.leaf_vals[lidx].vals[int.wrapping_add(17, i)]
+            t.leaf_vals[ridx].vals[i] = v
+        }
+        t.leaf_keys[ridx].keys[rpos] = key
+        t.leaf_vals[ridx].vals[rpos] = value
+        for i in rpos .. 14u64 {
+            let k = t.leaf_keys[lidx].keys[int.wrapping_add(17, i)]
+            t.leaf_keys[ridx].keys[int.wrapping_add(i, 1)] = k
+        }
+        for i in rpos .. 14u64 {
+            let v = t.leaf_vals[lidx].vals[int.wrapping_add(17, i)]
+            t.leaf_vals[ridx].vals[int.wrapping_add(i, 1)] = v
+        }
+        t.leaf_keys[lidx].n = 16
+        (med_k, med_v, right_id)
+    }
+}
+
+fn internal_insert_nonfull(mut node: Internal, mut ivals: Inline[i64, 31], pos: u64, key: i64, value: i64, right_child: u32) {
+    let n = node.kb.n & 31
+    let mut i = n
+    while i > pos {
+        let prev = int.wrapping_sub(i, 1)
+        node.kb.keys[i] = node.kb.keys[prev]
+        i = prev
+    }
+    let mut j = n
+    while j > pos {
+        let prev = int.wrapping_sub(j, 1)
+        ivals[j] = ivals[prev]
+        j = prev
+    }
+    let mut c = n
+    while c > pos {
+        node.children[int.wrapping_add(c, 1)] = node.children[c]
+        c = int.wrapping_sub(c, 1)
+    }
+    node.kb.keys[pos] = key
+    ivals[pos] = value
+    node.children[int.wrapping_add(pos, 1)] = right_child
+    node.kb.n = int.wrapping_add(n, 1)
+}
+
+// Split full internal node at lidx in place into lidx (16/17) and right_id (15/16).
+fn split_internal_in_place(mut t: BTree, lidx: u64, pos: u64, key: i64, value: i64, right_child: u32) -> (i64, i64, u32) {
+    let right_id = alloc_internal_slot(mut t)
+    let ridx: u64 = int.widen(right_id)
+    t.internals[ridx].kb.n = 15
+    if pos < 16 {
+        let med_k = t.internals[lidx].kb.keys[15]
+        let med_v = t.internal_vals[lidx][15]
+        for i in 0u64 .. 15u64 {
+            let k = t.internals[lidx].kb.keys[int.wrapping_add(16, i)]
+            t.internals[ridx].kb.keys[i] = k
+        }
+        for i in 0u64 .. 15u64 {
+            let v = t.internal_vals[lidx][int.wrapping_add(16, i)]
+            t.internal_vals[ridx][i] = v
+        }
+        for i in 0u64 .. 16u64 {
+            let ch = t.internals[lidx].children[int.wrapping_add(16, i)]
+            t.internals[ridx].children[i] = ch
+        }
+        let mut i: u64 = 15
+        while i > pos {
+            let prev = int.wrapping_sub(i, 1)
+            let k = t.internals[lidx].kb.keys[prev]
+            let v = t.internal_vals[lidx][prev]
+            let ch = t.internals[lidx].children[i]
+            t.internals[lidx].kb.keys[i] = k
+            t.internal_vals[lidx][i] = v
+            t.internals[lidx].children[int.wrapping_add(i, 1)] = ch
+            i = prev
+        }
+        t.internals[lidx].kb.keys[pos] = key
+        t.internal_vals[lidx][pos] = value
+        t.internals[lidx].children[int.wrapping_add(pos, 1)] = right_child
+        t.internals[lidx].kb.n = 16
+        (med_k, med_v, right_id)
+    } else if pos == 16 {
+        for i in 0u64 .. 15u64 {
+            let k = t.internals[lidx].kb.keys[int.wrapping_add(16, i)]
+            t.internals[ridx].kb.keys[i] = k
+        }
+        for i in 0u64 .. 15u64 {
+            let v = t.internal_vals[lidx][int.wrapping_add(16, i)]
+            t.internal_vals[ridx][i] = v
+        }
+        t.internals[ridx].children[0] = right_child
+        for i in 0u64 .. 15u64 {
+            let ch = t.internals[lidx].children[int.wrapping_add(17, i)]
+            t.internals[ridx].children[int.wrapping_add(1, i)] = ch
+        }
+        t.internals[lidx].kb.n = 16
+        (key, value, right_id)
+    } else {
+        let med_k = t.internals[lidx].kb.keys[16]
+        let med_v = t.internal_vals[lidx][16]
+        let rpos = int.wrapping_sub(pos, 17)
+        for i in 0u64 .. rpos {
+            let k = t.internals[lidx].kb.keys[int.wrapping_add(17, i)]
+            t.internals[ridx].kb.keys[i] = k
+        }
+        for i in 0u64 .. rpos {
+            let v = t.internal_vals[lidx][int.wrapping_add(17, i)]
+            t.internal_vals[ridx][i] = v
+        }
+        t.internals[ridx].kb.keys[rpos] = key
+        t.internal_vals[ridx][rpos] = value
+        for i in rpos .. 14u64 {
+            let k = t.internals[lidx].kb.keys[int.wrapping_add(17, i)]
+            t.internals[ridx].kb.keys[int.wrapping_add(i, 1)] = k
+        }
+        for i in rpos .. 14u64 {
+            let v = t.internal_vals[lidx][int.wrapping_add(17, i)]
+            t.internal_vals[ridx][int.wrapping_add(i, 1)] = v
+        }
+        let c_before = int.wrapping_add(rpos, 1)
+        for i in 0u64 .. c_before {
+            let ch = t.internals[lidx].children[int.wrapping_add(17, i)]
+            t.internals[ridx].children[i] = ch
+        }
+        t.internals[ridx].children[c_before] = right_child
+        for i in rpos .. 14u64 {
+            let ch = t.internals[lidx].children[int.wrapping_add(18, i)]
+            t.internals[ridx].children[int.wrapping_add(i, 2)] = ch
+        }
+        t.internals[lidx].kb.n = 16
+        (med_k, med_v, right_id)
+    }
+}
+
+pub fn insert(mut t: BTree, key: i64, value: i64) -> bool {
+    if t.h == 0 {
+        let root_id = alloc_leaf_slot(mut t)
+        let ridx: u64 = int.widen(root_id)
+        t.leaf_keys[ridx].keys[0] = key
+        t.leaf_vals[ridx].vals[0] = value
+        t.leaf_keys[ridx].n = 1
+        t.root = root_id
+        t.h = 1
+        t.cnt = 1
+        return true
+    }
+
+    let mut path_nodes: Inline[u32, 10] = [0; 10]
+    let mut path_pos: Inline[u8, 10] = [0; 10]
+    let mut depth: u64 = 0
+    let mut cur = t.root
+    let mut lvl = t.h
+
+    while lvl > 1 {
+        let idx: u64 = int.widen(cur)
+        let n = t.internals[idx].kb.n & 31
+        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        if pos < n && t.internals[idx].kb.keys[pos] == key {
+            t.internal_vals[idx][pos] = value
+            return false
+        }
+        path_nodes[depth] = cur
+        path_pos[depth] = int.truncate(pos)
+        depth = int.wrapping_add(depth, 1)
+        cur = t.internals[idx].children[pos & 31]
+        lvl = int.wrapping_sub(lvl, 1)
+    }
+
+    let lidx: u64 = int.widen(cur)
+    let ln = t.leaf_keys[lidx].n & 31
+    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    if lpos < ln && t.leaf_keys[lidx].keys[lpos] == key {
+        t.leaf_vals[lidx].vals[lpos] = value
+        return false
+    }
+
+    t.cnt = int.wrapping_add(t.cnt, 1)
+    if ln < MAX_KEYS {
+        leaf_insert_nonfull(mut t.leaf_keys[lidx], mut t.leaf_vals[lidx], lpos, key, value)
+        return true
+    }
+
+    let (mk0, mv0, rid0) = split_leaf_in_place(mut t, lidx, lpos, key, value)
+    let mut med_k = mk0
+    let mut med_v = mv0
+    let mut right_id = rid0
+
+    let mut d = depth
+    while d > 0 {
+        d = int.wrapping_sub(d, 1)
+        let pidx: u64 = int.widen(path_nodes[d])
+        let ppos: u64 = int.widen(path_pos[d])
+        if t.internals[pidx].kb.n < MAX_KEYS {
+            internal_insert_nonfull(mut t.internals[pidx], mut t.internal_vals[pidx], ppos, med_k, med_v, right_id)
+            return true
+        }
+        let (nmk, nmv, nrid) = split_internal_in_place(mut t, pidx, ppos, med_k, med_v, right_id)
+        med_k = nmk
+        med_v = nmv
+        right_id = nrid
+    }
+
+    let new_root_id = alloc_internal_slot(mut t)
+    let nridx: u64 = int.widen(new_root_id)
+    t.internals[nridx].kb.keys[0] = med_k
+    t.internal_vals[nridx][0] = med_v
+    t.internals[nridx].children[0] = t.root
+    t.internals[nridx].children[1] = right_id
+    t.internals[nridx].kb.n = 1
+    t.root = new_root_id
+    t.h = int.wrapping_add(t.h, 1)
+    true
+}
+
+fn leaf_remove_at(mut kb: KeyBlock, mut vb: ValBlock, pos: u64) {
+    let n = kb.n & 31
+    let last = int.wrapping_sub(n, 1)
+    for i in pos .. last {
+        kb.keys[i] = kb.keys[int.wrapping_add(i, 1)]
+    }
+    for i in pos .. last {
+        vb.vals[i] = vb.vals[int.wrapping_add(i, 1)]
+    }
+    kb.n = last
+}
+
+fn internal_remove_at(mut node: Internal, mut ivals: Inline[i64, 31], kpos: u64, cpos: u64) {
+    let n = node.kb.n & 31
+    let last = int.wrapping_sub(n, 1)
+    for i in kpos .. last {
+        node.kb.keys[i] = node.kb.keys[int.wrapping_add(i, 1)]
+    }
+    for i in kpos .. last {
+        ivals[i] = ivals[int.wrapping_add(i, 1)]
+    }
+    for i in cpos .. n {
+        node.children[i] = node.children[int.wrapping_add(i, 1)]
+    }
+    node.kb.n = last
+}
+
+// Rebalance a leaf with 14 keys at parent[cpos]. Returns true if parent lost a key.
+fn fix_leaf_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
+    let pidx: u64 = int.widen(parent_id)
+    let pn = t.internals[pidx].kb.n & 31
+    let child_id = t.internals[pidx].children[cpos]
+    let cidx: u64 = int.widen(child_id)
+
+    if cpos > 0 {
+        let sep = int.wrapping_sub(cpos, 1)
+        let left_id = t.internals[pidx].children[sep]
+        let lidx: u64 = int.widen(left_id)
+        let llen = t.leaf_keys[lidx].n & 31
+        if llen > MIN_KEYS {
+            let take_n = int.wrapping_sub(llen, 14) >> 1
+            let mut i: u64 = 14
+            while i > 0 {
+                i = int.wrapping_sub(i, 1)
+                let k = t.leaf_keys[cidx].keys[i]
+                t.leaf_keys[cidx].keys[int.wrapping_add(i, take_n)] = k
+            }
+            let mut iv: u64 = 14
+            while iv > 0 {
+                iv = int.wrapping_sub(iv, 1)
+                let v = t.leaf_vals[cidx].vals[iv]
+                t.leaf_vals[cidx].vals[int.wrapping_add(iv, take_n)] = v
+            }
+            let sep_dst = int.wrapping_sub(take_n, 1)
+            t.leaf_keys[cidx].keys[sep_dst] = t.internals[pidx].kb.keys[sep]
+            t.leaf_vals[cidx].vals[sep_dst] = t.internal_vals[pidx][sep]
+            let new_llen = int.wrapping_sub(llen, take_n)
+            let src_base = int.wrapping_add(new_llen, 1)
+            for j in 0u64 .. sep_dst {
+                let k = t.leaf_keys[lidx].keys[int.wrapping_add(src_base, j)]
+                t.leaf_keys[cidx].keys[j] = k
+            }
+            for j in 0u64 .. sep_dst {
+                let v = t.leaf_vals[lidx].vals[int.wrapping_add(src_base, j)]
+                t.leaf_vals[cidx].vals[j] = v
+            }
+            t.internals[pidx].kb.keys[sep] = t.leaf_keys[lidx].keys[new_llen]
+            t.internal_vals[pidx][sep] = t.leaf_vals[lidx].vals[new_llen]
+            t.leaf_keys[lidx].n = new_llen
+            t.leaf_keys[cidx].n = int.wrapping_add(14, take_n)
+            return false
+        }
+    }
+
+    if cpos < pn {
+        let right_id = t.internals[pidx].children[int.wrapping_add(cpos, 1)]
+        let ridx: u64 = int.widen(right_id)
+        let rlen = t.leaf_keys[ridx].n & 31
+        if rlen > MIN_KEYS {
+            let take_n = int.wrapping_sub(rlen, 14) >> 1
+            let copy_k = int.wrapping_sub(take_n, 1)
+            t.leaf_keys[cidx].keys[14] = t.internals[pidx].kb.keys[cpos]
+            t.leaf_vals[cidx].vals[14] = t.internal_vals[pidx][cpos]
+            for j in 0u64 .. copy_k {
+                let k = t.leaf_keys[ridx].keys[j]
+                t.leaf_keys[cidx].keys[int.wrapping_add(15, j)] = k
+            }
+            for j in 0u64 .. copy_k {
+                let v = t.leaf_vals[ridx].vals[j]
+                t.leaf_vals[cidx].vals[int.wrapping_add(15, j)] = v
+            }
+            t.internals[pidx].kb.keys[cpos] = t.leaf_keys[ridx].keys[copy_k]
+            t.internal_vals[pidx][cpos] = t.leaf_vals[ridx].vals[copy_k]
+            let new_rlen = int.wrapping_sub(rlen, take_n)
+            for j in 0u64 .. new_rlen {
+                let k = t.leaf_keys[ridx].keys[int.wrapping_add(j, take_n)]
+                t.leaf_keys[ridx].keys[j] = k
+            }
+            for j in 0u64 .. new_rlen {
+                let v = t.leaf_vals[ridx].vals[int.wrapping_add(j, take_n)]
+                t.leaf_vals[ridx].vals[j] = v
+            }
+            t.leaf_keys[cidx].n = int.wrapping_add(14, take_n)
+            t.leaf_keys[ridx].n = new_rlen
+            return false
+        }
+    }
+
+    if cpos > 0 {
+        let sep = int.wrapping_sub(cpos, 1)
+        let left_id = t.internals[pidx].children[sep]
+        let lidx: u64 = int.widen(left_id)
+        t.leaf_keys[lidx].keys[15] = t.internals[pidx].kb.keys[sep]
+        t.leaf_vals[lidx].vals[15] = t.internal_vals[pidx][sep]
+        for j in 0u64 .. 14u64 {
+            let k = t.leaf_keys[cidx].keys[j]
+            t.leaf_keys[lidx].keys[int.wrapping_add(16, j)] = k
+        }
+        for j in 0u64 .. 14u64 {
+            let v = t.leaf_vals[cidx].vals[j]
+            t.leaf_vals[lidx].vals[int.wrapping_add(16, j)] = v
+        }
+        t.leaf_keys[lidx].n = 30
+        free_leaf(mut t, child_id)
+        internal_remove_at(mut t.internals[pidx], mut t.internal_vals[pidx], sep, cpos)
+    } else {
+        let right_id = t.internals[pidx].children[1]
+        let ridx: u64 = int.widen(right_id)
+        t.leaf_keys[cidx].keys[14] = t.internals[pidx].kb.keys[0]
+        t.leaf_vals[cidx].vals[14] = t.internal_vals[pidx][0]
+        for j in 0u64 .. 15u64 {
+            let k = t.leaf_keys[ridx].keys[j]
+            t.leaf_keys[cidx].keys[int.wrapping_add(15, j)] = k
+        }
+        for j in 0u64 .. 15u64 {
+            let v = t.leaf_vals[ridx].vals[j]
+            t.leaf_vals[cidx].vals[int.wrapping_add(15, j)] = v
+        }
+        t.leaf_keys[cidx].n = 30
+        free_leaf(mut t, right_id)
+        internal_remove_at(mut t.internals[pidx], mut t.internal_vals[pidx], 0, 1)
+    }
+    true
+}
+
+// Rebalance an internal node with 14 keys at parent[cpos]. Returns true if parent lost a key.
+fn fix_internal_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
+    let pidx: u64 = int.widen(parent_id)
+    let pn = t.internals[pidx].kb.n & 31
+    let child_id = t.internals[pidx].children[cpos]
+    let cidx: u64 = int.widen(child_id)
+
+    if cpos > 0 {
+        let sep = int.wrapping_sub(cpos, 1)
+        let left_id = t.internals[pidx].children[sep]
+        let lidx: u64 = int.widen(left_id)
+        let llen = t.internals[lidx].kb.n & 31
+        if llen > MIN_KEYS {
+            let take_n = int.wrapping_sub(llen, 14) >> 1
+            let mut i: u64 = 14
+            while i > 0 {
+                i = int.wrapping_sub(i, 1)
+                let dst = int.wrapping_add(i, take_n)
+                t.internals[cidx].kb.keys[dst] = t.internals[cidx].kb.keys[i]
+                t.internal_vals[cidx][dst] = t.internal_vals[cidx][i]
+            }
+            let mut ci: u64 = 15
+            while ci > 0 {
+                ci = int.wrapping_sub(ci, 1)
+                t.internals[cidx].children[int.wrapping_add(ci, take_n)] = t.internals[cidx].children[ci]
+            }
+            let sep_dst = int.wrapping_sub(take_n, 1)
+            let pk = t.internals[pidx].kb.keys[sep]
+            let pv = t.internal_vals[pidx][sep]
+            t.internals[cidx].kb.keys[sep_dst] = pk
+            t.internal_vals[cidx][sep_dst] = pv
+            let new_llen = int.wrapping_sub(llen, take_n)
+            let src_base = int.wrapping_add(new_llen, 1)
+            for j in 0u64 .. sep_dst {
+                let src = int.wrapping_add(src_base, j)
+                let k = t.internals[lidx].kb.keys[src]
+                let v = t.internal_vals[lidx][src]
+                t.internals[cidx].kb.keys[j] = k
+                t.internal_vals[cidx][j] = v
+            }
+            for j in 0u64 .. take_n {
+                let ch = t.internals[lidx].children[int.wrapping_add(src_base, j)]
+                t.internals[cidx].children[j] = ch
+            }
+            let lk = t.internals[lidx].kb.keys[new_llen]
+            let lv = t.internal_vals[lidx][new_llen]
+            t.internals[pidx].kb.keys[sep] = lk
+            t.internal_vals[pidx][sep] = lv
+            t.internals[lidx].kb.n = new_llen
+            t.internals[cidx].kb.n = int.wrapping_add(14, take_n)
+            return false
+        }
+    }
+
+    if cpos < pn {
+        let right_id = t.internals[pidx].children[int.wrapping_add(cpos, 1)]
+        let ridx: u64 = int.widen(right_id)
+        let rlen = t.internals[ridx].kb.n & 31
+        if rlen > MIN_KEYS {
+            let take_n = int.wrapping_sub(rlen, 14) >> 1
+            let copy_k = int.wrapping_sub(take_n, 1)
+            let pk = t.internals[pidx].kb.keys[cpos]
+            let pv = t.internal_vals[pidx][cpos]
+            t.internals[cidx].kb.keys[14] = pk
+            t.internal_vals[cidx][14] = pv
+            for j in 0u64 .. copy_k {
+                let k = t.internals[ridx].kb.keys[j]
+                let v = t.internal_vals[ridx][j]
+                let dst = int.wrapping_add(15, j)
+                t.internals[cidx].kb.keys[dst] = k
+                t.internal_vals[cidx][dst] = v
+            }
+            for j in 0u64 .. take_n {
+                let ch = t.internals[ridx].children[j]
+                t.internals[cidx].children[int.wrapping_add(15, j)] = ch
+            }
+            let rk = t.internals[ridx].kb.keys[copy_k]
+            let rv = t.internal_vals[ridx][copy_k]
+            t.internals[pidx].kb.keys[cpos] = rk
+            t.internal_vals[pidx][cpos] = rv
+            let new_rlen = int.wrapping_sub(rlen, take_n)
+            for j in 0u64 .. new_rlen {
+                let src = int.wrapping_add(j, take_n)
+                t.internals[ridx].kb.keys[j] = t.internals[ridx].kb.keys[src]
+                t.internal_vals[ridx][j] = t.internal_vals[ridx][src]
+            }
+            let new_rc = int.wrapping_add(new_rlen, 1)
+            for j in 0u64 .. new_rc {
+                t.internals[ridx].children[j] = t.internals[ridx].children[int.wrapping_add(j, take_n)]
+            }
+            t.internals[cidx].kb.n = int.wrapping_add(14, take_n)
+            t.internals[ridx].kb.n = new_rlen
+            return false
+        }
+    }
+
+    if cpos > 0 {
+        let sep = int.wrapping_sub(cpos, 1)
+        let left_id = t.internals[pidx].children[sep]
+        let lidx: u64 = int.widen(left_id)
+        let pk = t.internals[pidx].kb.keys[sep]
+        let pv = t.internal_vals[pidx][sep]
+        t.internals[lidx].kb.keys[15] = pk
+        t.internal_vals[lidx][15] = pv
+        for j in 0u64 .. 14u64 {
+            let k = t.internals[cidx].kb.keys[j]
+            let v = t.internal_vals[cidx][j]
+            let dst = int.wrapping_add(16, j)
+            t.internals[lidx].kb.keys[dst] = k
+            t.internal_vals[lidx][dst] = v
+        }
+        for j in 0u64 .. 15u64 {
+            let ch = t.internals[cidx].children[j]
+            t.internals[lidx].children[int.wrapping_add(16, j)] = ch
+        }
+        t.internals[lidx].kb.n = 30
+        free_internal(mut t, child_id)
+        internal_remove_at(mut t.internals[pidx], mut t.internal_vals[pidx], sep, cpos)
+    } else {
+        let right_id = t.internals[pidx].children[1]
+        let ridx: u64 = int.widen(right_id)
+        let pk = t.internals[pidx].kb.keys[0]
+        let pv = t.internal_vals[pidx][0]
+        t.internals[cidx].kb.keys[14] = pk
+        t.internal_vals[cidx][14] = pv
+        for j in 0u64 .. 15u64 {
+            let k = t.internals[ridx].kb.keys[j]
+            let v = t.internal_vals[ridx][j]
+            let dst = int.wrapping_add(15, j)
+            t.internals[cidx].kb.keys[dst] = k
+            t.internal_vals[cidx][dst] = v
+        }
+        for j in 0u64 .. 16u64 {
+            let ch = t.internals[ridx].children[j]
+            t.internals[cidx].children[int.wrapping_add(15, j)] = ch
+        }
+        t.internals[cidx].kb.n = 30
+        free_internal(mut t, right_id)
+        internal_remove_at(mut t.internals[pidx], mut t.internal_vals[pidx], 0, 1)
+    }
+    true
+}
+
+fn rebalance_after_leaf_underflow(mut t: BTree, path_nodes: Inline[u32, 10], path_pos: Inline[u8, 10]) {
+    let mut d = int.wrapping_sub(t.h, 2)
+    if !fix_leaf_underflow(mut t, path_nodes[d], int.widen(path_pos[d])) {
+        return
+    }
+    loop {
+        let cur_id = path_nodes[d]
+        let idx: u64 = int.widen(cur_id)
+        if d == 0 {
+            if t.internals[idx].kb.n == 0 {
+                t.root = t.internals[idx].children[0]
+                free_internal(mut t, cur_id)
+                t.h = int.wrapping_sub(t.h, 1)
+            }
+            return
+        }
+        if t.internals[idx].kb.n >= MIN_KEYS {
+            return
+        }
+        d = int.wrapping_sub(d, 1)
+        if !fix_internal_underflow(mut t, path_nodes[d], int.widen(path_pos[d])) {
+            return
+        }
+    }
+}
+
+pub fn remove(mut t: BTree, key: i64) -> bool {
+    if t.h == 0 {
+        return false
+    }
+    let mut path_nodes: Inline[u32, 10] = [0; 10]
+    let mut path_pos: Inline[u8, 10] = [0; 10]
+    let mut depth: u64 = 0
+    let mut cur = t.root
+    let mut lvl = t.h
+
+    while lvl > 1 {
+        let idx: u64 = int.widen(cur)
+        let n = t.internals[idx].kb.n & 31
+        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        if pos < n && t.internals[idx].kb.keys[pos] == key {
+            path_nodes[depth] = cur
+            path_pos[depth] = int.truncate(pos)
+            let mut p = t.internals[idx].children[pos]
+            let mut pd = int.wrapping_add(depth, 1)
+            let leaf_depth = int.wrapping_sub(t.h, 1)
+            while pd < leaf_depth {
+                let pidx: u64 = int.widen(p)
+                let pn = t.internals[pidx].kb.n & 31
+                path_nodes[pd] = p
+                path_pos[pd] = int.truncate(pn)
+                p = t.internals[pidx].children[pn]
+                pd = int.wrapping_add(pd, 1)
+            }
+            let plidx: u64 = int.widen(p)
+            let last = int.wrapping_sub(t.leaf_keys[plidx].n & 31, 1)
+            t.internals[idx].kb.keys[pos] = t.leaf_keys[plidx].keys[last]
+            t.internal_vals[idx][pos] = t.leaf_vals[plidx].vals[last]
+            t.leaf_keys[plidx].n = last
+            t.cnt = int.wrapping_sub(t.cnt, 1)
+            if last < MIN_KEYS {
+                rebalance_after_leaf_underflow(mut t, path_nodes, path_pos)
+            }
+            return true
+        }
+        path_nodes[depth] = cur
+        path_pos[depth] = int.truncate(pos)
+        depth = int.wrapping_add(depth, 1)
+        cur = t.internals[idx].children[pos & 31]
+        lvl = int.wrapping_sub(lvl, 1)
+    }
+
+    let lidx: u64 = int.widen(cur)
+    let ln = t.leaf_keys[lidx].n & 31
+    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    if lpos >= ln || t.leaf_keys[lidx].keys[lpos] != key {
+        return false
+    }
+
+    leaf_remove_at(mut t.leaf_keys[lidx], mut t.leaf_vals[lidx], lpos)
+    t.cnt = int.wrapping_sub(t.cnt, 1)
+
+    if t.h == 1 {
+        if t.leaf_keys[lidx].n == 0 {
+            free_leaf(mut t, cur)
+            t.h = 0
+            t.root = 0
+        }
+        return true
+    }
+
+    if t.leaf_keys[lidx].n < MIN_KEYS {
+        rebalance_after_leaf_underflow(mut t, path_nodes, path_pos)
+    }
+    true
+}
+
+// Emit all entries in leaf lidx known to lie completely within [lo, hi].
+fn emit_leaf_full(lkeys: List[KeyBlock], lvals: List[ValBlock], lidx: u64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64) -> u64 {
+    let klen = list.len(out_keys)
+    let vlen = list.len(out_vals)
+    let lim = if klen < vlen { klen } else { vlen }
+    if written >= lim {
+        return written
+    }
+    let n = lkeys[lidx].n & 31
+    let avail = lim - written
+    let take_n = if n < avail { n } else { avail }
+    for i in 0u64 .. take_n {
+        out_keys[written + i] = lkeys[lidx].keys[i]
+    }
+    for i in 0u64 .. take_n {
+        out_vals[written + i] = lvals[lidx].vals[i]
+    }
+    written + take_n
+}
+
+// Emit entries in leaf lidx known to have all keys >= lo, stopping at > hi or limit.
+fn emit_leaf_hi(lkeys: List[KeyBlock], lvals: List[ValBlock], lidx: u64, hi: i64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64) -> (u64, bool) {
+    let klen = list.len(out_keys)
+    let vlen = list.len(out_vals)
+    let lim = if klen < vlen { klen } else { vlen }
+    if written >= lim {
+        return (written, true)
+    }
+    let n = lkeys[lidx].n & 31
+    let avail = lim - written
+    let max_i = if n < avail { n } else { avail }
+    for i in 0u64 .. max_i {
+        let k = lkeys[lidx].keys[i]
+        if k > hi {
+            return (written + i, true)
+        }
+        let dst = written + i
+        out_keys[dst] = k
+        out_vals[dst] = lvals[lidx].vals[i]
+    }
+    let w = written + max_i
+    (w, w == lim)
+}
+
+// Emit entries in leaf lidx starting from lower_bound(lo), stopping at > hi or limit.
+fn emit_leaf_lohi(lkeys: List[KeyBlock], lvals: List[ValBlock], lidx: u64, lo: i64, hi: i64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64) -> (u64, bool) {
+    let klen = list.len(out_keys)
+    let vlen = list.len(out_vals)
+    let lim = if klen < vlen { klen } else { vlen }
+    if written >= lim {
+        return (written, true)
+    }
+    let n = lkeys[lidx].n & 31
+    let start = search_keys(lkeys[lidx].keys, n, lo)
+    let avail = lim - written
+    let rem = n - start
+    let max_i = if rem < avail { rem } else { avail }
+    for i in 0u64 .. max_i {
+        let src = start + i
+        let k = lkeys[lidx].keys[src]
+        if k > hi {
+            return (written + i, true)
+        }
+        let dst = written + i
+        out_keys[dst] = k
+        out_vals[dst] = lvals[lidx].vals[src]
+    }
+    let w = written + max_i
+    (w, w == lim)
+}
+
+// Emit an entire subtree whose keys are all guaranteed within [lo, hi].
+fn range_subtree_full(t: BTree, node_id: u32, lvl: u64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64, limit: u64) -> u64 {
+    if lvl == 1 {
+        return emit_leaf_full(t.leaf_keys, t.leaf_vals, int.widen(node_id), mut out_keys, mut out_vals, written)
+    }
+    let idx: u64 = int.widen(node_id)
+    let n = t.internals[idx].kb.n & 31
+    let mut w = written
+    let child_lvl = int.wrapping_sub(lvl, 1)
+    if child_lvl == 1 {
+        for i in 0u64 .. n {
+            w = emit_leaf_full(t.leaf_keys, t.leaf_vals, int.widen(t.internals[idx].children[i]), mut out_keys, mut out_vals, w)
+            if w == limit {
+                return w
+            }
+            out_keys[w] = t.internals[idx].kb.keys[i]
+            out_vals[w] = t.internal_vals[idx][i]
+            w = int.wrapping_add(w, 1)
+            if w == limit {
+                return w
+            }
+        }
+        return emit_leaf_full(t.leaf_keys, t.leaf_vals, int.widen(t.internals[idx].children[n]), mut out_keys, mut out_vals, w)
+    }
+    for i in 0u64 .. n {
+        w = range_subtree_full(t, t.internals[idx].children[i], child_lvl, mut out_keys, mut out_vals, w, limit)
+        if w == limit {
+            return w
+        }
+        out_keys[w] = t.internals[idx].kb.keys[i]
+        out_vals[w] = t.internal_vals[idx][i]
+        w = int.wrapping_add(w, 1)
+        if w == limit {
+            return w
+        }
+    }
+    range_subtree_full(t, t.internals[idx].children[n], child_lvl, mut out_keys, mut out_vals, w, limit)
+}
+
+// Emit a subtree whose keys are all >= lo, stopping once key > hi or limit is reached.
+fn range_subtree_hi(t: BTree, node_id: u32, lvl: u64, hi: i64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64, limit: u64) -> (u64, bool) {
+    if lvl == 1 {
+        return emit_leaf_hi(t.leaf_keys, t.leaf_vals, int.widen(node_id), hi, mut out_keys, mut out_vals, written)
+    }
+    let idx: u64 = int.widen(node_id)
+    let n = t.internals[idx].kb.n & 31
+    let mut w = written
+    let child_lvl = int.wrapping_sub(lvl, 1)
+    for i in 0u64 .. n {
+        let k = t.internals[idx].kb.keys[i]
+        let child = t.internals[idx].children[i]
+        if k <= hi {
+            w = range_subtree_full(t, child, child_lvl, mut out_keys, mut out_vals, w, limit)
+            if w == limit {
+                return (w, true)
+            }
+            out_keys[w] = k
+            out_vals[w] = t.internal_vals[idx][i]
+            w = int.wrapping_add(w, 1)
+            if w == limit {
+                return (w, true)
+            }
+        } else {
+            let (w2, _) = range_subtree_hi(t, child, child_lvl, hi, mut out_keys, mut out_vals, w, limit)
+            return (w2, true)
+        }
+    }
+    range_subtree_hi(t, t.internals[idx].children[n], child_lvl, hi, mut out_keys, mut out_vals, w, limit)
+}
+
+// Emit a subtree along the left boundary [lo, hi].
+fn range_subtree_lohi(t: BTree, node_id: u32, lvl: u64, lo: i64, hi: i64, mut out_keys: List[i64], mut out_vals: List[i64], written: u64, limit: u64) -> (u64, bool) {
+    if lvl == 1 {
+        return emit_leaf_lohi(t.leaf_keys, t.leaf_vals, int.widen(node_id), lo, hi, mut out_keys, mut out_vals, written)
+    }
+    let idx: u64 = int.widen(node_id)
+    let n = t.internals[idx].kb.n & 31
+    let start = search_keys(t.internals[idx].kb.keys, n, lo)
+    let mut w = written
+    let child_lvl = int.wrapping_sub(lvl, 1)
+
+    if start == n || t.internals[idx].kb.keys[start] > lo {
+        let (w1, stop1) = range_subtree_lohi(t, t.internals[idx].children[start], child_lvl, lo, hi, mut out_keys, mut out_vals, w, limit)
+        if stop1 {
+            return (w1, true)
+        }
+        w = w1
+    }
+
+    for i in start .. n {
+        let k = t.internals[idx].kb.keys[i]
+        if k > hi {
+            return (w, true)
+        }
+        if w == limit {
+            return (w, true)
+        }
+        out_keys[w] = k
+        out_vals[w] = t.internal_vals[idx][i]
+        w = int.wrapping_add(w, 1)
+        if w == limit {
+            return (w, true)
+        }
+        let nxt = int.wrapping_add(i, 1)
+        let rchild = t.internals[idx].children[nxt]
+        if nxt < n && t.internals[idx].kb.keys[nxt] <= hi {
+            w = range_subtree_full(t, rchild, child_lvl, mut out_keys, mut out_vals, w, limit)
+            if w == limit {
+                return (w, true)
+            }
+        } else {
+            let (w2, stop2) = range_subtree_hi(t, rchild, child_lvl, hi, mut out_keys, mut out_vals, w, limit)
+            if stop2 {
+                return (w2, true)
+            }
+            w = w2
+        }
+    }
+    (w, false)
+}
+
+pub fn range(t: BTree, lo: i64, hi: i64, mut out_keys: List[i64], mut out_vals: List[i64]) -> u64 {
+    let klen = list.len(out_keys)
+    let vlen = list.len(out_vals)
+    let limit = if klen < vlen { klen } else { vlen }
+    if limit == 0 || lo > hi || t.h == 0 {
+        return 0
+    }
+    let (w, _) = range_subtree_lohi(t, t.root, t.h, lo, hi, mut out_keys, mut out_vals, 0, limit)
+    w
+}

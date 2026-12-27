@@ -1,0 +1,2825 @@
+// High-performance path-compressed radix tree with zero-indirection ART tagged pools,
+// tail-only edge labels (byte 0 lives in the parent's child table), and branchless SWAR search.
+// Tagged u32 node IDs: top 3 bits select pool (Leaf=0, Node8=1, Node16=2, Node48=3, Node256=4).
+// TAG_LEAF == 0 so leaf IDs index directly into t.leaves without bit masking.
+
+const NONE_NODE: u32 = 0xFFFF_FFFFu32
+const TAG_SHIFT: u32 = 29u32
+const IDX_MASK: u32 = 0x1FFF_FFFFu32
+
+const TAG_LEAF: u32 = 0u32
+const TAG_N8: u32 = 1u32
+const TAG_N16: u32 = 2u32
+const TAG_N48: u32 = 3u32
+const TAG_N256: u32 = 4u32
+
+const TAG_N8_BIT: u32 = 0x2000_0000u32
+const TAG_N16_BIT: u32 = 0x4000_0000u32
+const TAG_N48_BIT: u32 = 0x6000_0000u32
+const TAG_N256_BIT: u32 = 0x8000_0000u32
+
+const FLAG_HAS_VAL: u8 = 1u8
+const LABEL_KIND_SHIFT: u8 = 1u8
+const LABEL_KIND_MASK: u8 = 0x06u8
+const LABEL_INLINE: u8 = 0u8
+const LABEL_POOL48: u8 = 1u8
+const LABEL_POOL256: u8 = 2u8
+
+// Tail capacities (full edge label length = 1 + tail length).
+const INLINE_INT_TAIL_CAP: u64 = 8u64
+const INLINE_LEAF_TAIL_CAP: u64 = 6u64
+const POOL48_CAP: u64 = 48u64
+
+const N48_EMPTY: u8 = 0xFFu8
+const SWAR_LO: u64 = 0x0101010101010101u64
+const SWAR_HI: u64 = 0x8080808080808080u64
+
+// 16 bytes (4 per cache line): always holds a key, 0 children, up to 7-byte label inline.
+type LeafNode {
+    value: i64,
+    label_len: u8,
+    label_kind: u8,
+    tail: Inline[u8, 6]
+}
+
+// 64 bytes (1 exact cache line): 0..8 sorted children + up to 9-byte label inline.
+type Node8 {
+    value: i64,
+    sub_count: u32,
+    child_count: u8,
+    label_len: u8,
+    flags: u8,
+    pad: u8,
+    keys: Inline[u8, 8],
+    tail: Inline[u8, 8],
+    children: Inline[u32, 8]
+}
+
+// 104 bytes: 8..16 sorted children + up to 9-byte label inline, zero indirection.
+type Node16 {
+    value: i64,
+    sub_count: u32,
+    child_count: u8,
+    label_len: u8,
+    flags: u8,
+    pad: u8,
+    tail: Inline[u8, 8],
+    keys: Inline[u8, 16],
+    children: Inline[u32, 16]
+}
+
+// 512 bytes: 13..48 children, O(1) lookup/insert/remove + 256-bit bitmap for ordered walks.
+type Node48 {
+    value: i64,
+    sub_count: u32,
+    child_count: u8,
+    label_len: u8,
+    flags: u8,
+    pad: u8,
+    tail: Inline[u8, 8],
+    free_mask: u64,
+    bitmap: Inline[u64, 4],
+    children: Inline[u32, 48],
+    index: Inline[u8, 256]
+}
+
+// 1080 bytes: 37..256 children, O(1) direct table + 256-bit bitmap for ordered walks.
+type Node256 {
+    value: i64,
+    sub_count: u32,
+    child_count: u16,
+    label_len: u8,
+    flags: u8,
+    tail: Inline[u8, 8],
+    bitmap: Inline[u64, 4],
+    children: Inline[u32, 256]
+}
+
+pub type RadixTree {
+    root: u32,
+    leaves: List[LeafNode],
+    n8: List[Node8],
+    n16: List[Node16],
+    n48: List[Node48],
+    n256: List[Node256],
+    labels48: List[Inline[u8, 48]],
+    labels256: List[Inline[u8, 256]],
+    free_leaves: List[u32],
+    free_n8: List[u32],
+    free_n16: List[u32],
+    free_n48: List[u32],
+    free_n256: List[u32],
+    free_labels48: List[u32],
+    free_labels256: List[u32],
+    path_nodes: Inline[u32, 256],
+    path_pos: Inline[u8, 256]
+}
+
+fn label_kind(flags: u8) -> u8 {
+    (flags & LABEL_KIND_MASK) >> LABEL_KIND_SHIFT
+}
+
+fn set_label_kind(flags: u8, kind: u8) -> u8 {
+    (flags & ~LABEL_KIND_MASK) | (kind << LABEL_KIND_SHIFT)
+}
+
+fn empty_leaf(val: i64) -> LeafNode {
+    LeafNode(value: val, label_len: 0u8, label_kind: LABEL_INLINE, tail: [0u8; 6])
+}
+
+fn empty_n8() -> Node8 {
+    Node8(
+        value: 0i64,
+        sub_count: 0u32,
+        child_count: 0u8,
+        label_len: 0u8,
+        flags: 0u8,
+        pad: 0u8,
+        keys: [0u8; 8],
+        tail: [0u8; 8],
+        children: [0u32; 8]
+    )
+}
+
+fn empty_n16() -> Node16 {
+    Node16(
+        value: 0i64,
+        sub_count: 0u32,
+        child_count: 0u8,
+        label_len: 0u8,
+        flags: 0u8,
+        pad: 0u8,
+        tail: [0u8; 8],
+        keys: [0u8; 16],
+        children: [0u32; 16]
+    )
+}
+
+fn empty_n48() -> Node48 {
+    Node48(
+        value: 0i64,
+        sub_count: 0u32,
+        child_count: 0u8,
+        label_len: 0u8,
+        flags: 0u8,
+        pad: 0u8,
+        tail: [0u8; 8],
+        free_mask: 0u64,
+        bitmap: [0u64; 4],
+        children: [0u32; 48],
+        index: [N48_EMPTY; 256]
+    )
+}
+
+fn empty_n256() -> Node256 {
+    Node256(
+        value: 0i64,
+        sub_count: 0u32,
+        child_count: 0u16,
+        label_len: 0u8,
+        flags: 0u8,
+        tail: [0u8; 8],
+        bitmap: [0u64; 4],
+        children: [NONE_NODE; 256]
+    )
+}
+
+pub fn new() -> RadixTree {
+    let mut n8: List[Node8] = list.with_capacity(1)
+    list.push(mut n8, empty_n8())
+    let leaves: List[LeafNode] = list.new()
+    let n16: List[Node16] = list.new()
+    let n48: List[Node48] = list.new()
+    let n256: List[Node256] = list.new()
+    let labels48: List[Inline[u8, 48]] = list.new()
+    let labels256: List[Inline[u8, 256]] = list.new()
+    let free_leaves: List[u32] = list.new()
+    let free_n8: List[u32] = list.new()
+    let free_n16: List[u32] = list.new()
+    let free_n48: List[u32] = list.new()
+    let free_n256: List[u32] = list.new()
+    let free_labels48: List[u32] = list.new()
+    let free_labels256: List[u32] = list.new()
+    RadixTree(
+        root: TAG_N8_BIT,
+        leaves: take leaves,
+        n8: take n8,
+        n16: take n16,
+        n48: take n48,
+        n256: take n256,
+        labels48: take labels48,
+        labels256: take labels256,
+        free_leaves: take free_leaves,
+        free_n8: take free_n8,
+        free_n16: take free_n16,
+        free_n48: take free_n48,
+        free_n256: take free_n256,
+        free_labels48: take free_labels48,
+        free_labels256: take free_labels256,
+        path_nodes: [0u32; 256],
+        path_pos: [0u8; 256]
+    )
+}
+
+// ---------- Pool allocators (skip zeroing dead payload arrays on reuse) ----------
+
+fn alloc_leaf_slot(mut t: RadixTree, val: i64) -> u32 {
+    match list.pop(mut t.free_leaves) {
+        Some(idx) => {
+            t.leaves[int.widen(idx)].value = val
+            idx
+        },
+        None => {
+            let idx: u32 = int.narrow(list.len(t.leaves))
+            list.push(mut t.leaves, empty_leaf(val))
+            idx
+        },
+    }
+}
+
+fn alloc_n8_slot(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_n8) {
+        Some(idx) => {
+            let u: u64 = int.widen(idx)
+            t.n8[u].value = 0i64
+            t.n8[u].sub_count = 0u32
+            t.n8[u].child_count = 0u8
+            t.n8[u].label_len = 0u8
+            t.n8[u].flags = 0u8
+            idx
+        },
+        None => {
+            let idx: u32 = int.narrow(list.len(t.n8))
+            list.push(mut t.n8, empty_n8())
+            idx
+        },
+    }
+}
+
+fn alloc_n16_slot(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_n16) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.narrow(list.len(t.n16))
+            list.push(mut t.n16, empty_n16())
+            idx
+        },
+    }
+}
+
+fn alloc_n48_slot(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_n48) {
+        Some(idx) => {
+            t.n48[int.widen(idx)] = empty_n48()
+            idx
+        },
+        None => {
+            let idx: u32 = int.narrow(list.len(t.n48))
+            list.push(mut t.n48, empty_n48())
+            idx
+        },
+    }
+}
+
+fn alloc_n256_slot(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_n256) {
+        Some(idx) => {
+            t.n256[int.widen(idx)] = empty_n256()
+            idx
+        },
+        None => {
+            let idx: u32 = int.narrow(list.len(t.n256))
+            list.push(mut t.n256, empty_n256())
+            idx
+        },
+    }
+}
+
+fn alloc_label48(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_labels48) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.narrow(list.len(t.labels48))
+            list.push(mut t.labels48, [0u8; 48])
+            idx
+        },
+    }
+}
+
+fn alloc_label256(mut t: RadixTree) -> u32 {
+    match list.pop(mut t.free_labels256) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.narrow(list.len(t.labels256))
+            list.push(mut t.labels256, [0u8; 256])
+            idx
+        },
+    }
+}
+
+fn free_label_slot(mut t: RadixTree, lk: u8, slot: u32) {
+    if lk == LABEL_POOL48 {
+        list.push(mut t.free_labels48, slot)
+    } else if lk == LABEL_POOL256 {
+        list.push(mut t.free_labels256, slot)
+    }
+}
+
+fn free_leaf_node(mut t: RadixTree, lidx: u32) {
+    let u: u64 = int.widen(lidx)
+    let lk = t.leaves[u].label_kind
+    if lk != LABEL_INLINE {
+        let slot: u32 = inline.word_le(t.leaves[u].tail, 0)
+        free_label_slot(mut t, lk, slot)
+    }
+    list.push(mut t.free_leaves, lidx)
+}
+
+fn free_n8_node(mut t: RadixTree, idx: u32) {
+    let u: u64 = int.widen(idx)
+    let lk = label_kind(t.n8[u].flags)
+    if lk != LABEL_INLINE {
+        let slot: u32 = inline.word_le(t.n8[u].tail, 0)
+        free_label_slot(mut t, lk, slot)
+    }
+    list.push(mut t.free_n8, idx)
+}
+
+// ---------- Fast tail copy helpers ----------
+
+fn copy_key_to_6(mut dst: Inline[u8, 6], key: Bytes, start: u64, n: u64) {
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        dst[0] = key[start]
+        return
+    }
+    if n >= 4 {
+        let w: u32 = list.word_le(key, start)
+        inline.set_word_le(mut dst, 0, w)
+        if n == 5 {
+            dst[4] = key[int.wrapping_add(start, 4u64)]
+        } else if n == 6 {
+            let w2: u16 = list.word_le(key, int.wrapping_add(start, 4u64))
+            inline.set_word_le(mut dst, 4, w2)
+        }
+        return
+    }
+    let w: u16 = list.word_le(key, start)
+    inline.set_word_le(mut dst, 0, w)
+    if n == 3 {
+        dst[2] = key[int.wrapping_add(start, 2u64)]
+    }
+}
+
+fn copy_key_to_8(mut dst: Inline[u8, 8], key: Bytes, start: u64, n: u64) {
+    if n == 0 {
+        return
+    }
+    if n == 8 {
+        let w: u64 = list.word_le(key, start)
+        inline.set_word_le(mut dst, 0, w)
+        return
+    }
+    if n >= 4 {
+        let w0: u32 = list.word_le(key, start)
+        inline.set_word_le(mut dst, 0, w0)
+        let off = int.wrapping_sub(n, 4u64)
+        let w1: u32 = list.word_le(key, int.wrapping_add(start, off))
+        inline.set_word_le(mut dst, off, w1)
+        return
+    }
+    if n == 1 {
+        dst[0] = key[start]
+        return
+    }
+    let w: u16 = list.word_le(key, start)
+    inline.set_word_le(mut dst, 0, w)
+    if n == 3 {
+        dst[2] = key[int.wrapping_add(start, 2u64)]
+    }
+}
+
+fn copy_key_to_48(mut dst: Inline[u8, 48], key: Bytes, start: u64, n: u64) {
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= n {
+        let w: u64 = list.word_le(key, int.wrapping_add(start, i))
+        inline.set_word_le(mut dst, i, w)
+        i = int.wrapping_add(i, 8u64)
+    }
+    while i < n {
+        dst[i] = key[int.wrapping_add(start, i)]
+        i = int.wrapping_add(i, 1u64)
+    }
+}
+
+fn copy_key_to_256(mut dst: Inline[u8, 256], key: Bytes, start: u64, n: u64) {
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= n {
+        let w: u64 = list.word_le(key, int.wrapping_add(start, i))
+        inline.set_word_le(mut dst, i, w)
+        i = int.wrapping_add(i, 8u64)
+    }
+    while i < n {
+        dst[i] = key[int.wrapping_add(start, i)]
+        i = int.wrapping_add(i, 1u64)
+    }
+}
+
+fn set_n8_label_from_key(mut t: RadixTree, idx: u32, key: Bytes, pos: u64, full_len: u64) {
+    let u: u64 = int.widen(idx)
+    t.n8[u].label_len = int.narrow(full_len)
+    let tlen = int.wrapping_sub(full_len, 1u64)
+    let tstart = int.wrapping_add(pos, 1u64)
+    if tlen <= INLINE_INT_TAIL_CAP {
+        copy_key_to_8(mut t.n8[u].tail, key, tstart, tlen)
+        t.n8[u].flags = set_label_kind(t.n8[u].flags, LABEL_INLINE)
+    } else if tlen <= POOL48_CAP {
+        let slot = alloc_label48(mut t)
+        copy_key_to_48(mut t.labels48[int.widen(slot)], key, tstart, tlen)
+        inline.set_word_le(mut t.n8[u].tail, 0, slot)
+        t.n8[u].flags = set_label_kind(t.n8[u].flags, LABEL_POOL48)
+    } else {
+        let slot = alloc_label256(mut t)
+        copy_key_to_256(mut t.labels256[int.widen(slot)], key, tstart, tlen)
+        inline.set_word_le(mut t.n8[u].tail, 0, slot)
+        t.n8[u].flags = set_label_kind(t.n8[u].flags, LABEL_POOL256)
+    }
+}
+
+fn make_leaf_from_key(mut t: RadixTree, val: i64, key: Bytes, pos: u64, full_len: u64) -> u32 {
+    let lidx = alloc_leaf_slot(mut t, val)
+    let u: u64 = int.widen(lidx)
+    t.leaves[u].label_len = int.narrow(full_len)
+    let tlen = int.wrapping_sub(full_len, 1u64)
+    let tstart = int.wrapping_add(pos, 1u64)
+    if tlen <= INLINE_LEAF_TAIL_CAP {
+        copy_key_to_6(mut t.leaves[u].tail, key, tstart, tlen)
+        t.leaves[u].label_kind = LABEL_INLINE
+    } else if tlen <= POOL48_CAP {
+        let slot = alloc_label48(mut t)
+        copy_key_to_48(mut t.labels48[int.widen(slot)], key, tstart, tlen)
+        inline.set_word_le(mut t.leaves[u].tail, 0, slot)
+        t.leaves[u].label_kind = LABEL_POOL48
+    } else {
+        let slot = alloc_label256(mut t)
+        copy_key_to_256(mut t.labels256[int.widen(slot)], key, tstart, tlen)
+        inline.set_word_le(mut t.leaves[u].tail, 0, slot)
+        t.leaves[u].label_kind = LABEL_POOL256
+    }
+    lidx
+}
+
+// ---------- Fast tail equality (full_n >= 2) ----------
+
+fn eq_tail6(arr: Inline[u8, 6], key: Bytes, p1: u64, tlen: u64) -> bool {
+    if tlen == 1 {
+        return arr[0] == key[p1]
+    }
+    if tlen == 2 {
+        let a: u16 = inline.word_le(arr, 0)
+        let b: u16 = list.word_le(key, p1)
+        return a == b
+    }
+    if tlen == 3 {
+        let a: u16 = inline.word_le(arr, 0)
+        let b: u16 = list.word_le(key, p1)
+        return a == b && arr[2] == key[int.wrapping_add(p1, 2u64)]
+    }
+    let a0: u32 = inline.word_le(arr, 0)
+    let b0: u32 = list.word_le(key, p1)
+    if a0 != b0 {
+        return false
+    }
+    if tlen == 4 {
+        return true
+    }
+    if tlen == 5 {
+        return arr[4] == key[int.wrapping_add(p1, 4u64)]
+    }
+    let a1: u16 = inline.word_le(arr, 4)
+    let b1: u16 = list.word_le(key, int.wrapping_add(p1, 4u64))
+    a1 == b1
+}
+
+fn eq_tail8(arr: Inline[u8, 8], key: Bytes, p1: u64, tlen: u64) -> bool {
+    if tlen == 1 {
+        return arr[0] == key[p1]
+    }
+    if tlen == 2 {
+        let a: u16 = inline.word_le(arr, 0)
+        let b: u16 = list.word_le(key, p1)
+        return a == b
+    }
+    if tlen == 3 {
+        let a: u16 = inline.word_le(arr, 0)
+        let b: u16 = list.word_le(key, p1)
+        return a == b && arr[2] == key[int.wrapping_add(p1, 2u64)]
+    }
+    if tlen < 8 {
+        let a0: u32 = inline.word_le(arr, 0)
+        let b0: u32 = list.word_le(key, p1)
+        if a0 != b0 {
+            return false
+        }
+        if tlen == 4 {
+            return true
+        }
+        let off = int.wrapping_sub(tlen, 4u64)
+        let a1: u32 = inline.word_le(arr, off)
+        let b1: u32 = list.word_le(key, int.wrapping_add(p1, off))
+        return a1 == b1
+    }
+    let a: u64 = inline.word_le(arr, 0)
+    let b: u64 = list.word_le(key, p1)
+    a == b
+}
+
+fn eq_pool48(t: RadixTree, slot: u64, key: Bytes, p1: u64, tlen: u64) -> bool {
+    let arr = view t.labels48[slot]
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= tlen {
+        let a: u64 = inline.word_le(arr, i)
+        let b: u64 = list.word_le(key, int.wrapping_add(p1, i))
+        if a != b {
+            return false
+        }
+        i = int.wrapping_add(i, 8u64)
+    }
+    if i < tlen {
+        if tlen >= 8 {
+            let off = int.wrapping_sub(tlen, 8u64)
+            let a: u64 = inline.word_le(arr, off)
+            let b: u64 = list.word_le(key, int.wrapping_add(p1, off))
+            return a == b
+        }
+        while i < tlen {
+            if arr[i] != key[int.wrapping_add(p1, i)] {
+                return false
+            }
+            i = int.wrapping_add(i, 1u64)
+        }
+    }
+    true
+}
+
+fn eq_pool256(t: RadixTree, slot: u64, key: Bytes, p1: u64, tlen: u64) -> bool {
+    let arr = view t.labels256[slot]
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= tlen {
+        let a: u64 = inline.word_le(arr, i)
+        let b: u64 = list.word_le(key, int.wrapping_add(p1, i))
+        if a != b {
+            return false
+        }
+        i = int.wrapping_add(i, 8u64)
+    }
+    if i < tlen {
+        if tlen >= 8 {
+            let off = int.wrapping_sub(tlen, 8u64)
+            let a: u64 = inline.word_le(arr, off)
+            let b: u64 = list.word_le(key, int.wrapping_add(p1, off))
+            return a == b
+        }
+        while i < tlen {
+            if arr[i] != key[int.wrapping_add(p1, i)] {
+                return false
+            }
+            i = int.wrapping_add(i, 1u64)
+        }
+    }
+    true
+}
+
+fn eq_int_label(t: RadixTree, flags: u8, tail: Inline[u8, 8], key: Bytes, pos: u64, full_n: u64) -> bool {
+    let tlen = int.wrapping_sub(full_n, 1u64)
+    let p1 = int.wrapping_add(pos, 1u64)
+    let lk = label_kind(flags)
+    if lk == LABEL_INLINE {
+        return eq_tail8(tail, key, p1, tlen)
+    }
+    let slot: u32 = inline.word_le(tail, 0)
+    if lk == LABEL_POOL48 {
+        return eq_pool48(t, int.widen(slot), key, p1, tlen)
+    }
+    eq_pool256(t, int.widen(slot), key, p1, tlen)
+}
+
+fn eq_leaf_label(t: RadixTree, lidx: u64, key: Bytes, pos: u64, full_n: u64) -> bool {
+    let leaf = view t.leaves[lidx]
+    let tlen = int.wrapping_sub(full_n, 1u64)
+    let p1 = int.wrapping_add(pos, 1u64)
+    let lk = leaf.label_kind
+    if lk == LABEL_INLINE {
+        return eq_tail6(leaf.tail, key, p1, tlen)
+    }
+    let slot: u32 = inline.word_le(leaf.tail, 0)
+    if lk == LABEL_POOL48 {
+        return eq_pool48(t, int.widen(slot), key, p1, tlen)
+    }
+    eq_pool256(t, int.widen(slot), key, p1, tlen)
+}
+
+// ---------- Fast tail LCP (full_lim >= 1, returns full LCP in 1..=full_lim) ----------
+
+fn lcp_tail6(arr: Inline[u8, 6], key: Bytes, p1: u64, tlim: u64) -> u64 {
+    let mut i: u64 = 0
+    if tlim >= 4 {
+        let a: u32 = inline.word_le(arr, 0)
+        let b: u32 = list.word_le(key, p1)
+        let diff = a ^ b
+        if diff != 0 {
+            return int.wrapping_add(1u64, int.widen(int.trailing_zeros(diff) >> 3))
+        }
+        i = 4
+    }
+    while i < tlim {
+        if arr[i] != key[int.wrapping_add(p1, i)] {
+            return int.wrapping_add(1u64, i)
+        }
+        i = int.wrapping_add(i, 1u64)
+    }
+    int.wrapping_add(1u64, tlim)
+}
+
+fn lcp_tail8(arr: Inline[u8, 8], key: Bytes, p1: u64, tlim: u64) -> u64 {
+    if tlim == 8 {
+        let a: u64 = inline.word_le(arr, 0)
+        let b: u64 = list.word_le(key, p1)
+        let diff = a ^ b
+        if diff != 0 {
+            return int.wrapping_add(1u64, int.widen(int.trailing_zeros(diff) >> 3))
+        }
+        return 9u64
+    }
+    let mut i: u64 = 0
+    if tlim >= 4 {
+        let a: u32 = inline.word_le(arr, 0)
+        let b: u32 = list.word_le(key, p1)
+        let diff = a ^ b
+        if diff != 0 {
+            return int.wrapping_add(1u64, int.widen(int.trailing_zeros(diff) >> 3))
+        }
+        i = 4
+    }
+    while i < tlim {
+        if arr[i] != key[int.wrapping_add(p1, i)] {
+            return int.wrapping_add(1u64, i)
+        }
+        i = int.wrapping_add(i, 1u64)
+    }
+    int.wrapping_add(1u64, tlim)
+}
+
+fn lcp_pool48(t: RadixTree, slot: u64, key: Bytes, p1: u64, tlim: u64) -> u64 {
+    let arr = view t.labels48[slot]
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= tlim {
+        let a: u64 = inline.word_le(arr, i)
+        let b: u64 = list.word_le(key, int.wrapping_add(p1, i))
+        let diff = a ^ b
+        if diff != 0 {
+            return int.wrapping_add(1u64, int.wrapping_add(i, int.widen(int.trailing_zeros(diff) >> 3)))
+        }
+        i = int.wrapping_add(i, 8u64)
+    }
+    while i < tlim {
+        if arr[i] != key[int.wrapping_add(p1, i)] {
+            return int.wrapping_add(1u64, i)
+        }
+        i = int.wrapping_add(i, 1u64)
+    }
+    int.wrapping_add(1u64, tlim)
+}
+
+fn lcp_pool256(t: RadixTree, slot: u64, key: Bytes, p1: u64, tlim: u64) -> u64 {
+    let arr = view t.labels256[slot]
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 8u64) <= tlim {
+        let a: u64 = inline.word_le(arr, i)
+        let b: u64 = list.word_le(key, int.wrapping_add(p1, i))
+        let diff = a ^ b
+        if diff != 0 {
+            return int.wrapping_add(1u64, int.wrapping_add(i, int.widen(int.trailing_zeros(diff) >> 3)))
+        }
+        i = int.wrapping_add(i, 8u64)
+    }
+    while i < tlim {
+        if arr[i] != key[int.wrapping_add(p1, i)] {
+            return int.wrapping_add(1u64, i)
+        }
+        i = int.wrapping_add(i, 1u64)
+    }
+    int.wrapping_add(1u64, tlim)
+}
+
+fn lcp_int_label(t: RadixTree, flags: u8, tail: Inline[u8, 8], key: Bytes, pos: u64, full_lim: u64) -> u64 {
+    if full_lim == 1 {
+        return 1u64
+    }
+    let tlim = int.wrapping_sub(full_lim, 1u64)
+    let p1 = int.wrapping_add(pos, 1u64)
+    let lk = label_kind(flags)
+    if lk == LABEL_INLINE {
+        return lcp_tail8(tail, key, p1, tlim)
+    }
+    let slot: u32 = inline.word_le(tail, 0)
+    if lk == LABEL_POOL48 {
+        return lcp_pool48(t, int.widen(slot), key, p1, tlim)
+    }
+    lcp_pool256(t, int.widen(slot), key, p1, tlim)
+}
+
+fn lcp_leaf(t: RadixTree, lidx: u64, key: Bytes, pos: u64, full_lim: u64) -> u64 {
+    if full_lim == 1 {
+        return 1u64
+    }
+    let leaf = view t.leaves[lidx]
+    let tlim = int.wrapping_sub(full_lim, 1u64)
+    let p1 = int.wrapping_add(pos, 1u64)
+    let lk = leaf.label_kind
+    if lk == LABEL_INLINE {
+        return lcp_tail6(leaf.tail, key, p1, tlim)
+    }
+    let slot: u32 = inline.word_le(leaf.tail, 0)
+    if lk == LABEL_POOL48 {
+        return lcp_pool48(t, int.widen(slot), key, p1, tlim)
+    }
+    lcp_pool256(t, int.widen(slot), key, p1, tlim)
+}
+
+// ---------- Branchless SWAR child search (unversioned, 0 stubs, 100% inlineable) ----------
+
+fn swar_find_n8(word: u64, cnt: u64, b: u8) -> u64 {
+    if cnt == 0 {
+        return 256u64
+    }
+    let rep: u64 = int.wrapping_mul(int.widen(b), SWAR_LO)
+    let x = word ^ rep
+    let eq = int.wrapping_sub(x, SWAR_LO) & ~x & SWAR_HI
+    let mask = ~0u64 >> (int.wrapping_sub(8u64, cnt) << 3)
+    let hits = eq & mask
+    if hits == 0 {
+        return 256u64
+    }
+    int.widen(int.trailing_zeros(hits) >> 3)
+}
+
+// Node16 always has 8 <= cnt <= 16 (shrinks to Node8 at 7).
+fn swar_find_n16(w0: u64, w1: u64, cnt: u64, b: u8) -> u64 {
+    let rep: u64 = int.wrapping_mul(int.widen(b), SWAR_LO)
+    let x0 = w0 ^ rep
+    let eq0 = int.wrapping_sub(x0, SWAR_LO) & ~x0 & SWAR_HI
+    let x1 = w1 ^ rep
+    let eq1 = int.wrapping_sub(x1, SWAR_LO) & ~x1 & SWAR_HI
+    let mask1 = if cnt == 8 { 0u64 } else { ~0u64 >> (int.wrapping_sub(16u64, cnt) << 3) }
+    let h1 = eq1 & mask1
+    if (eq0 | h1) == 0 {
+        return 256u64
+    }
+    if eq0 != 0 {
+        int.widen(int.trailing_zeros(eq0) >> 3)
+    } else {
+        int.wrapping_add(8u64, int.widen(int.trailing_zeros(h1) >> 3))
+    }
+}
+
+// ---------- Tail mutations (shorten / promote / demote / merge) ----------
+
+fn shorten_tail8_holder(mut t: RadixTree, src_tail: Inline[u8, 8], old_full_len: u64, flags: u8, cut: u64) -> (u8, Inline[u8, 8], u8) {
+    let mut tail = src_tail
+    let old_tlen = old_full_len - 1
+    let new_tlen = old_tlen - cut
+    let lk = label_kind(flags)
+    if lk == LABEL_INLINE {
+        let first_b = tail[cut - 1]
+        if new_tlen > 0 {
+            inline.copy_within(mut tail, cut, 0, new_tlen)
+        }
+        return (first_b, tail, flags)
+    }
+    let slot: u32 = inline.word_le(tail, 0)
+    let su: u64 = int.widen(slot)
+    if lk == LABEL_POOL48 {
+        let first_b = t.labels48[su][cut - 1]
+        if new_tlen <= INLINE_INT_TAIL_CAP {
+            for i in 0u64 .. new_tlen {
+                tail[i] = t.labels48[su][cut + i]
+            }
+            list.push(mut t.free_labels48, slot)
+            return (first_b, tail, set_label_kind(flags, LABEL_INLINE))
+        }
+        inline.copy_within(mut t.labels48[su], cut, 0, new_tlen)
+        return (first_b, tail, flags)
+    }
+    let first_b = t.labels256[su][cut - 1]
+    if new_tlen <= INLINE_INT_TAIL_CAP {
+        for i in 0u64 .. new_tlen {
+            tail[i] = t.labels256[su][cut + i]
+        }
+        list.push(mut t.free_labels256, slot)
+        return (first_b, tail, set_label_kind(flags, LABEL_INLINE))
+    }
+    if new_tlen <= POOL48_CAP {
+        let nslot = alloc_label48(mut t)
+        let nsu: u64 = int.widen(nslot)
+        for i in 0u64 .. new_tlen {
+            t.labels48[nsu][i] = t.labels256[su][cut + i]
+        }
+        inline.set_word_le(mut tail, 0, nslot)
+        list.push(mut t.free_labels256, slot)
+        return (first_b, tail, set_label_kind(flags, LABEL_POOL48))
+    }
+    inline.copy_within(mut t.labels256[su], cut, 0, new_tlen)
+    (first_b, tail, flags)
+}
+
+fn shorten_internal_label(mut t: RadixTree, node_id: u32, cut: u64) -> u8 {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    if tag == TAG_N8 {
+        let old_len: u64 = int.widen(t.n8[u].label_len)
+        let fl = t.n8[u].flags
+        let tl = t.n8[u].tail
+        let (fb, new_tl, new_fl) = shorten_tail8_holder(mut t, tl, old_len, fl, cut)
+        t.n8[u].tail = new_tl
+        t.n8[u].flags = new_fl
+        t.n8[u].label_len = int.narrow(old_len - cut)
+        return fb
+    }
+    if tag == TAG_N16 {
+        let old_len: u64 = int.widen(t.n16[u].label_len)
+        let fl = t.n16[u].flags
+        let tl = t.n16[u].tail
+        let (fb, new_tl, new_fl) = shorten_tail8_holder(mut t, tl, old_len, fl, cut)
+        t.n16[u].tail = new_tl
+        t.n16[u].flags = new_fl
+        t.n16[u].label_len = int.narrow(old_len - cut)
+        return fb
+    }
+    if tag == TAG_N48 {
+        let old_len: u64 = int.widen(t.n48[u].label_len)
+        let fl = t.n48[u].flags
+        let tl = t.n48[u].tail
+        let (fb, new_tl, new_fl) = shorten_tail8_holder(mut t, tl, old_len, fl, cut)
+        t.n48[u].tail = new_tl
+        t.n48[u].flags = new_fl
+        t.n48[u].label_len = int.narrow(old_len - cut)
+        return fb
+    }
+    let old_len: u64 = int.widen(t.n256[u].label_len)
+    let fl = t.n256[u].flags
+    let tl = t.n256[u].tail
+    let (fb, new_tl, new_fl) = shorten_tail8_holder(mut t, tl, old_len, fl, cut)
+    t.n256[u].tail = new_tl
+    t.n256[u].flags = new_fl
+    t.n256[u].label_len = int.narrow(old_len - cut)
+    fb
+}
+
+fn shorten_leaf_label(mut t: RadixTree, lidx: u32, cut: u64) -> u8 {
+    let u: u64 = int.widen(lidx)
+    let old_len: u64 = int.widen(t.leaves[u].label_len)
+    let old_tlen = old_len - 1
+    let new_len = old_len - cut
+    let new_tlen = old_tlen - cut
+    let lk = t.leaves[u].label_kind
+    t.leaves[u].label_len = int.narrow(new_len)
+    if lk == LABEL_INLINE {
+        let first_b = t.leaves[u].tail[cut - 1]
+        if new_tlen > 0 {
+            inline.copy_within(mut t.leaves[u].tail, cut, 0, new_tlen)
+        }
+        return first_b
+    }
+    let slot: u32 = inline.word_le(t.leaves[u].tail, 0)
+    let su: u64 = int.widen(slot)
+    if lk == LABEL_POOL48 {
+        let first_b = t.labels48[su][cut - 1]
+        if new_tlen <= INLINE_LEAF_TAIL_CAP {
+            for i in 0u64 .. new_tlen {
+                t.leaves[u].tail[i] = t.labels48[su][cut + i]
+            }
+            t.leaves[u].label_kind = LABEL_INLINE
+            list.push(mut t.free_labels48, slot)
+        } else {
+            inline.copy_within(mut t.labels48[su], cut, 0, new_tlen)
+        }
+        return first_b
+    }
+    let first_b = t.labels256[su][cut - 1]
+    if new_tlen <= INLINE_LEAF_TAIL_CAP {
+        for i in 0u64 .. new_tlen {
+            t.leaves[u].tail[i] = t.labels256[su][cut + i]
+        }
+        t.leaves[u].label_kind = LABEL_INLINE
+        list.push(mut t.free_labels256, slot)
+    } else if new_tlen <= POOL48_CAP {
+        let nslot = alloc_label48(mut t)
+        let nsu: u64 = int.widen(nslot)
+        for i in 0u64 .. new_tlen {
+            t.labels48[nsu][i] = t.labels256[su][cut + i]
+        }
+        inline.set_word_le(mut t.leaves[u].tail, 0, nslot)
+        t.leaves[u].label_kind = LABEL_POOL48
+        list.push(mut t.free_labels256, slot)
+    } else {
+        inline.copy_within(mut t.labels256[su], cut, 0, new_tlen)
+    }
+    first_b
+}
+
+fn promote_leaf_to_n8(mut t: RadixTree, lidx: u32) -> u32 {
+    let mid = alloc_n8_slot(mut t)
+    let lu: u64 = int.widen(lidx)
+    let mu: u64 = int.widen(mid)
+    let val = t.leaves[lu].value
+    let llen: u64 = int.widen(t.leaves[lu].label_len)
+    let tlen = llen - 1
+    let lk = t.leaves[lu].label_kind
+    t.n8[mu].value = val
+    t.n8[mu].label_len = int.narrow(llen)
+    t.n8[mu].sub_count = 2u32
+    if lk == LABEL_INLINE {
+        let w0: u32 = inline.word_le(t.leaves[lu].tail, 0)
+        let w1: u16 = inline.word_le(t.leaves[lu].tail, 4)
+        inline.set_word_le(mut t.n8[mu].tail, 0, w0)
+        inline.set_word_le(mut t.n8[mu].tail, 4, w1)
+        t.n8[mu].flags = FLAG_HAS_VAL
+    } else if lk == LABEL_POOL48 {
+        let slot: u32 = inline.word_le(t.leaves[lu].tail, 0)
+        if tlen <= INLINE_INT_TAIL_CAP {
+            let su: u64 = int.widen(slot)
+            let w: u64 = inline.word_le(t.labels48[su], 0)
+            inline.set_word_le(mut t.n8[mu].tail, 0, w)
+            t.n8[mu].flags = FLAG_HAS_VAL
+            list.push(mut t.free_labels48, slot)
+        } else {
+            inline.set_word_le(mut t.n8[mu].tail, 0, slot)
+            t.n8[mu].flags = set_label_kind(FLAG_HAS_VAL, LABEL_POOL48)
+        }
+    } else {
+        let slot: u32 = inline.word_le(t.leaves[lu].tail, 0)
+        inline.set_word_le(mut t.n8[mu].tail, 0, slot)
+        t.n8[mu].flags = set_label_kind(FLAG_HAS_VAL, LABEL_POOL256)
+    }
+    list.push(mut t.free_leaves, lidx)
+    mid
+}
+
+fn demote_n8_to_leaf(mut t: RadixTree, idx: u32) -> u32 {
+    let iu: u64 = int.widen(idx)
+    let val = t.n8[iu].value
+    let llen: u64 = int.widen(t.n8[iu].label_len)
+    let tlen = llen - 1
+    let lk = label_kind(t.n8[iu].flags)
+    let lidx = alloc_leaf_slot(mut t, val)
+    let lu: u64 = int.widen(lidx)
+    t.leaves[lu].label_len = int.narrow(llen)
+    if lk == LABEL_INLINE {
+        if tlen <= INLINE_LEAF_TAIL_CAP {
+            let w0: u32 = inline.word_le(t.n8[iu].tail, 0)
+            let w1: u16 = inline.word_le(t.n8[iu].tail, 4)
+            inline.set_word_le(mut t.leaves[lu].tail, 0, w0)
+            inline.set_word_le(mut t.leaves[lu].tail, 4, w1)
+            t.leaves[lu].label_kind = LABEL_INLINE
+        } else {
+            let slot = alloc_label48(mut t)
+            let su: u64 = int.widen(slot)
+            let w: u64 = inline.word_le(t.n8[iu].tail, 0)
+            inline.set_word_le(mut t.labels48[su], 0, w)
+            inline.set_word_le(mut t.leaves[lu].tail, 0, slot)
+            t.leaves[lu].label_kind = LABEL_POOL48
+        }
+    } else {
+        let slot: u32 = inline.word_le(t.n8[iu].tail, 0)
+        inline.set_word_le(mut t.leaves[lu].tail, 0, slot)
+        t.leaves[lu].label_kind = lk
+    }
+    list.push(mut t.free_n8, idx)
+    lidx
+}
+
+fn read_int8_tail_to_buf(t: RadixTree, flags: u8, tail: Inline[u8, 8], tlen: u64, mut dst: Inline[u8, 256], at: u64) {
+    if tlen == 0 {
+        return
+    }
+    let lk = label_kind(flags)
+    if lk == LABEL_INLINE {
+        for i in 0u64 .. tlen {
+            dst[at + i] = tail[i]
+        }
+    } else if lk == LABEL_POOL48 {
+        let slot: u32 = inline.word_le(tail, 0)
+        let arr = view t.labels48[int.widen(slot)]
+        for i in 0u64 .. tlen {
+            dst[at + i] = arr[i]
+        }
+    } else {
+        let slot: u32 = inline.word_le(tail, 0)
+        let arr = view t.labels256[int.widen(slot)]
+        for i in 0u64 .. tlen {
+            dst[at + i] = arr[i]
+        }
+    }
+}
+
+fn read_leaf_tail_to_buf(t: RadixTree, lidx: u32, mut dst: Inline[u8, 256], at: u64) {
+    let leaf = view t.leaves[int.widen(lidx)]
+    let llen: u64 = int.widen(leaf.label_len)
+    let tlen = llen - 1
+    if tlen == 0 {
+        return
+    }
+    let lk = leaf.label_kind
+    if lk == LABEL_INLINE {
+        for i in 0u64 .. tlen {
+            dst[at + i] = leaf.tail[i]
+        }
+    } else if lk == LABEL_POOL48 {
+        let slot: u32 = inline.word_le(leaf.tail, 0)
+        let arr = view t.labels48[int.widen(slot)]
+        for i in 0u64 .. tlen {
+            dst[at + i] = arr[i]
+        }
+    } else {
+        let slot: u32 = inline.word_le(leaf.tail, 0)
+        let arr = view t.labels256[int.widen(slot)]
+        for i in 0u64 .. tlen {
+            dst[at + i] = arr[i]
+        }
+    }
+}
+
+fn write_buf_to_tail8(mut t: RadixTree, buf: Inline[u8, 256], total_tlen: u64, old_flags: u8, old_tail: Inline[u8, 8]) -> (Inline[u8, 8], u8) {
+    let old_lk = label_kind(old_flags)
+    if old_lk != LABEL_INLINE {
+        let old_slot: u32 = inline.word_le(old_tail, 0)
+        free_label_slot(mut t, old_lk, old_slot)
+    }
+    let mut new_tail: Inline[u8, 8] = [0u8; 8]
+    if total_tlen <= INLINE_INT_TAIL_CAP {
+        for i in 0u64 .. total_tlen {
+            new_tail[i] = buf[i]
+        }
+        return (new_tail, set_label_kind(old_flags, LABEL_INLINE))
+    }
+    if total_tlen <= POOL48_CAP {
+        let slot = alloc_label48(mut t)
+        let su: u64 = int.widen(slot)
+        for i in 0u64 .. total_tlen {
+            t.labels48[su][i] = buf[i]
+        }
+        inline.set_word_le(mut new_tail, 0, slot)
+        return (new_tail, set_label_kind(old_flags, LABEL_POOL48))
+    }
+    let slot = alloc_label256(mut t)
+    let su: u64 = int.widen(slot)
+    for i in 0u64 .. total_tlen {
+        t.labels256[su][i] = buf[i]
+    }
+    inline.set_word_le(mut new_tail, 0, slot)
+    (new_tail, set_label_kind(old_flags, LABEL_POOL256))
+}
+
+fn prepend_n8_label_to_child(mut t: RadixTree, parent_n8_idx: u32, child_first_byte: u8, child_id: u32) {
+    let pu: u64 = int.widen(parent_n8_idx)
+    let plen: u64 = int.widen(t.n8[pu].label_len)
+    let ptlen = plen - 1
+    let pfl = t.n8[pu].flags
+    let plk = label_kind(pfl)
+    let ptl = t.n8[pu].tail
+
+    if child_id < TAG_N8_BIT {
+        let lu: u64 = int.widen(child_id)
+        let clen: u64 = int.widen(t.leaves[lu].label_len)
+        let ctlen = clen - 1
+        let clk = t.leaves[lu].label_kind
+        let total_len = plen + clen
+        let total_tlen = total_len - 1
+        if plk == LABEL_INLINE && clk == LABEL_INLINE && total_tlen <= INLINE_LEAF_TAIL_CAP {
+            if ctlen > 0 {
+                inline.copy_within(mut t.leaves[lu].tail, 0, plen, ctlen)
+            }
+            for i in 0u64 .. ptlen {
+                t.leaves[lu].tail[i] = ptl[i]
+            }
+            t.leaves[lu].tail[ptlen] = child_first_byte
+            t.leaves[lu].label_len = int.narrow(total_len)
+            return
+        }
+        let mut buf: Inline[u8, 256] = [0u8; 256]
+        read_int8_tail_to_buf(t, pfl, ptl, ptlen, mut buf, 0)
+        buf[ptlen] = child_first_byte
+        read_leaf_tail_to_buf(t, child_id, mut buf, plen)
+        if clk != LABEL_INLINE {
+            let old_slot: u32 = inline.word_le(t.leaves[lu].tail, 0)
+            free_label_slot(mut t, clk, old_slot)
+        }
+        t.leaves[lu].label_len = int.narrow(total_len)
+        if total_tlen <= INLINE_LEAF_TAIL_CAP {
+            for i in 0u64 .. total_tlen {
+                t.leaves[lu].tail[i] = buf[i]
+            }
+            t.leaves[lu].label_kind = LABEL_INLINE
+        } else if total_tlen <= POOL48_CAP {
+            let slot = alloc_label48(mut t)
+            let su: u64 = int.widen(slot)
+            for i in 0u64 .. total_tlen {
+                t.labels48[su][i] = buf[i]
+            }
+            inline.set_word_le(mut t.leaves[lu].tail, 0, slot)
+            t.leaves[lu].label_kind = LABEL_POOL48
+        } else {
+            let slot = alloc_label256(mut t)
+            let su: u64 = int.widen(slot)
+            for i in 0u64 .. total_tlen {
+                t.labels256[su][i] = buf[i]
+            }
+            inline.set_word_le(mut t.leaves[lu].tail, 0, slot)
+            t.leaves[lu].label_kind = LABEL_POOL256
+        }
+        return
+    }
+
+    let ctag = child_id >> TAG_SHIFT
+    let cu: u64 = int.widen(child_id & IDX_MASK)
+    if ctag == TAG_N8 {
+        let clen: u64 = int.widen(t.n8[cu].label_len)
+        let ctlen = clen - 1
+        let cfl = t.n8[cu].flags
+        let total_len = plen + clen
+        let total_tlen = total_len - 1
+        if plk == LABEL_INLINE && label_kind(cfl) == LABEL_INLINE && total_tlen <= INLINE_INT_TAIL_CAP {
+            if ctlen > 0 {
+                inline.copy_within(mut t.n8[cu].tail, 0, plen, ctlen)
+            }
+            for i in 0u64 .. ptlen {
+                t.n8[cu].tail[i] = ptl[i]
+            }
+            t.n8[cu].tail[ptlen] = child_first_byte
+            t.n8[cu].label_len = int.narrow(total_len)
+            return
+        }
+        let ctl = t.n8[cu].tail
+        let mut buf: Inline[u8, 256] = [0u8; 256]
+        read_int8_tail_to_buf(t, pfl, ptl, ptlen, mut buf, 0)
+        buf[ptlen] = child_first_byte
+        read_int8_tail_to_buf(t, cfl, ctl, ctlen, mut buf, plen)
+        let (ntl, nfl) = write_buf_to_tail8(mut t, buf, total_tlen, cfl, ctl)
+        t.n8[cu].tail = ntl
+        t.n8[cu].flags = nfl
+        t.n8[cu].label_len = int.narrow(total_len)
+        return
+    }
+    if ctag == TAG_N16 {
+        let clen: u64 = int.widen(t.n16[cu].label_len)
+        let ctlen = clen - 1
+        let cfl = t.n16[cu].flags
+        let total_len = plen + clen
+        let total_tlen = total_len - 1
+        if plk == LABEL_INLINE && label_kind(cfl) == LABEL_INLINE && total_tlen <= INLINE_INT_TAIL_CAP {
+            if ctlen > 0 {
+                inline.copy_within(mut t.n16[cu].tail, 0, plen, ctlen)
+            }
+            for i in 0u64 .. ptlen {
+                t.n16[cu].tail[i] = ptl[i]
+            }
+            t.n16[cu].tail[ptlen] = child_first_byte
+            t.n16[cu].label_len = int.narrow(total_len)
+            return
+        }
+        let ctl = t.n16[cu].tail
+        let mut buf: Inline[u8, 256] = [0u8; 256]
+        read_int8_tail_to_buf(t, pfl, ptl, ptlen, mut buf, 0)
+        buf[ptlen] = child_first_byte
+        read_int8_tail_to_buf(t, cfl, ctl, ctlen, mut buf, plen)
+        let (ntl, nfl) = write_buf_to_tail8(mut t, buf, total_tlen, cfl, ctl)
+        t.n16[cu].tail = ntl
+        t.n16[cu].flags = nfl
+        t.n16[cu].label_len = int.narrow(total_len)
+        return
+    }
+    if ctag == TAG_N48 {
+        let clen: u64 = int.widen(t.n48[cu].label_len)
+        let ctlen = clen - 1
+        let cfl = t.n48[cu].flags
+        let total_len = plen + clen
+        let total_tlen = total_len - 1
+        let ctl = t.n48[cu].tail
+        let mut buf: Inline[u8, 256] = [0u8; 256]
+        read_int8_tail_to_buf(t, pfl, ptl, ptlen, mut buf, 0)
+        buf[ptlen] = child_first_byte
+        read_int8_tail_to_buf(t, cfl, ctl, ctlen, mut buf, plen)
+        let (ntl, nfl) = write_buf_to_tail8(mut t, buf, total_tlen, cfl, ctl)
+        t.n48[cu].tail = ntl
+        t.n48[cu].flags = nfl
+        t.n48[cu].label_len = int.narrow(total_len)
+        return
+    }
+    let clen: u64 = int.widen(t.n256[cu].label_len)
+    let ctlen = clen - 1
+    let cfl = t.n256[cu].flags
+    let total_len = plen + clen
+    let total_tlen = total_len - 1
+    let ctl = t.n256[cu].tail
+    let mut buf: Inline[u8, 256] = [0u8; 256]
+    read_int8_tail_to_buf(t, pfl, ptl, ptlen, mut buf, 0)
+    buf[ptlen] = child_first_byte
+    read_int8_tail_to_buf(t, cfl, ctl, ctlen, mut buf, plen)
+    let (ntl, nfl) = write_buf_to_tail8(mut t, buf, total_tlen, cfl, ctl)
+    t.n256[cu].tail = ntl
+    t.n256[cu].flags = nfl
+    t.n256[cu].label_len = int.narrow(total_len)
+}
+
+// ---------- Child replace / add / remove using cached slot position ----------
+
+fn replace_child_at(mut t: RadixTree, node_id: u32, pos_or_byte: u64, new_child: u32) {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    if tag == TAG_N8 {
+        t.n8[u].children[pos_or_byte] = new_child
+    } else if tag == TAG_N16 {
+        t.n16[u].children[pos_or_byte] = new_child
+    } else if tag == TAG_N48 {
+        t.n48[u].children[pos_or_byte] = new_child
+    } else {
+        t.n256[u].children[pos_or_byte] = new_child
+    }
+}
+
+fn update_parent_ptr(mut t: RadixTree, parent_depth: u64, new_id: u32) {
+    if parent_depth == 0 {
+        t.root = new_id
+    } else {
+        let pnode = t.path_nodes[parent_depth - 1]
+        let ppos: u64 = int.widen(t.path_pos[parent_depth - 1])
+        replace_child_at(mut t, pnode, ppos, new_id)
+    }
+}
+
+fn add_child_tagged(mut t: RadixTree, node_id: u32, b: u8, child: u32) -> u32 {
+    let tag = node_id >> TAG_SHIFT
+    let raw_idx = node_id & IDX_MASK
+    let u: u64 = int.widen(raw_idx)
+
+    if tag == TAG_N8 {
+        let cnt: u64 = int.widen(t.n8[u].child_count)
+        let ks = t.n8[u].keys
+        if cnt < 8 {
+            let mut pos: u64 = 0
+            while pos < cnt && ks[pos] < b {
+                pos = int.wrapping_add(pos, 1u64)
+            }
+            if pos < cnt {
+                inline.copy_within(mut t.n8[u].keys, pos, pos + 1, cnt - pos)
+                inline.copy_within(mut t.n8[u].children, pos, pos + 1, cnt - pos)
+            }
+            t.n8[u].keys[pos] = b
+            t.n8[u].children[pos] = child
+            t.n8[u].child_count = int.narrow(cnt + 1)
+            return node_id
+        }
+        // Grow Node8(8) -> Node16(9)
+        let n16_idx = alloc_n16_slot(mut t)
+        let su: u64 = int.widen(n16_idx)
+        t.n16[su].value = t.n8[u].value
+        t.n16[su].sub_count = t.n8[u].sub_count
+        t.n16[su].child_count = 9u8
+        t.n16[su].label_len = t.n8[u].label_len
+        t.n16[su].flags = t.n8[u].flags
+        t.n16[su].tail = t.n8[u].tail
+        let mut pos: u64 = 0
+        while pos < 8 && ks[pos] < b {
+            t.n16[su].keys[pos] = ks[pos]
+            t.n16[su].children[pos] = t.n8[u].children[pos]
+            pos = int.wrapping_add(pos, 1u64)
+        }
+        t.n16[su].keys[pos] = b
+        t.n16[su].children[pos] = child
+        let mut j = pos
+        while j < 8 {
+            t.n16[su].keys[j + 1] = ks[j]
+            t.n16[su].children[j + 1] = t.n8[u].children[j]
+            j = int.wrapping_add(j, 1u64)
+        }
+        list.push(mut t.free_n8, raw_idx)
+        return TAG_N16_BIT | n16_idx
+    }
+
+    if tag == TAG_N16 {
+        let cnt: u64 = int.widen(t.n16[u].child_count)
+        let ks = t.n16[u].keys
+        if cnt < 16 {
+            let mut pos: u64 = 0
+            while pos < cnt && ks[pos] < b {
+                pos = int.wrapping_add(pos, 1u64)
+            }
+            if pos < cnt {
+                inline.copy_within(mut t.n16[u].keys, pos, pos + 1, cnt - pos)
+                inline.copy_within(mut t.n16[u].children, pos, pos + 1, cnt - pos)
+            }
+            t.n16[u].keys[pos] = b
+            t.n16[u].children[pos] = child
+            t.n16[u].child_count = int.narrow(cnt + 1)
+            return node_id
+        }
+        // Grow Node16(16) -> Node48(17)
+        let n48_idx = alloc_n48_slot(mut t)
+        let su: u64 = int.widen(n48_idx)
+        t.n48[su].value = t.n16[u].value
+        t.n48[su].sub_count = t.n16[u].sub_count
+        t.n48[su].child_count = 17u8
+        t.n48[su].label_len = t.n16[u].label_len
+        t.n48[su].flags = t.n16[u].flags
+        t.n48[su].tail = t.n16[u].tail
+        for i in 0u64 .. 16u64 {
+            let kb: u64 = int.widen(ks[i])
+            t.n48[su].index[kb] = int.narrow(i)
+            t.n48[su].children[i] = t.n16[u].children[i]
+            let wi = kb >> 6
+            t.n48[su].bitmap[wi] = t.n48[su].bitmap[wi] | (1u64 << (kb & 63))
+        }
+        let bu: u64 = int.widen(b)
+        t.n48[su].index[bu] = 16u8
+        t.n48[su].children[16] = child
+        let bw = bu >> 6
+        t.n48[su].bitmap[bw] = t.n48[su].bitmap[bw] | (1u64 << (bu & 63))
+        t.n48[su].free_mask = (1u64 << 17) - 1u64
+        list.push(mut t.free_n16, raw_idx)
+        return TAG_N48_BIT | n48_idx
+    }
+
+    let bu: u64 = int.widen(b)
+    let bw = bu >> 6
+    let bbit = 1u64 << (bu & 63)
+
+    if tag == TAG_N48 {
+        let cnt: u64 = int.widen(t.n48[u].child_count)
+        if cnt < 48 {
+            let fslot: u64 = int.widen(int.trailing_zeros(~t.n48[u].free_mask))
+            t.n48[u].free_mask = t.n48[u].free_mask | (1u64 << fslot)
+            t.n48[u].index[bu] = int.narrow(fslot)
+            t.n48[u].children[fslot] = child
+            t.n48[u].bitmap[bw] = t.n48[u].bitmap[bw] | bbit
+            t.n48[u].child_count = int.narrow(cnt + 1)
+            return node_id
+        }
+        // Grow Node48(48) -> Node256(49)
+        let n256_idx = alloc_n256_slot(mut t)
+        let su: u64 = int.widen(n256_idx)
+        t.n256[su].value = t.n48[u].value
+        t.n256[su].sub_count = t.n48[u].sub_count
+        t.n256[su].child_count = 49u16
+        t.n256[su].label_len = t.n48[u].label_len
+        t.n256[su].flags = t.n48[u].flags
+        t.n256[su].tail = t.n48[u].tail
+        for wi in 0u64 .. 4u64 {
+            let mut bm = t.n48[u].bitmap[wi]
+            t.n256[su].bitmap[wi] = bm
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let kb = base + tz
+                let cidx: u64 = int.widen(t.n48[u].index[kb])
+                t.n256[su].children[kb] = t.n48[u].children[cidx]
+            }
+        }
+        t.n256[su].children[bu] = child
+        t.n256[su].bitmap[bw] = t.n256[su].bitmap[bw] | bbit
+        list.push(mut t.free_n48, raw_idx)
+        return TAG_N256_BIT | n256_idx
+    }
+
+    t.n256[u].children[bu] = child
+    t.n256[u].bitmap[bw] = t.n256[u].bitmap[bw] | bbit
+    t.n256[u].child_count = int.wrapping_add(t.n256[u].child_count, 1u16)
+    node_id
+}
+
+fn remove_child_at(mut t: RadixTree, node_id: u32, b: u8, cpos: u64) -> u32 {
+    let tag = node_id >> TAG_SHIFT
+    let raw_idx = node_id & IDX_MASK
+    let u: u64 = int.widen(raw_idx)
+
+    if tag == TAG_N8 {
+        let cnt: u64 = int.widen(t.n8[u].child_count)
+        let new_cnt = cnt - 1
+        if cpos < new_cnt {
+            inline.copy_within(mut t.n8[u].keys, cpos + 1, cpos, new_cnt - cpos)
+            inline.copy_within(mut t.n8[u].children, cpos + 1, cpos, new_cnt - cpos)
+        }
+        t.n8[u].child_count = int.narrow(new_cnt)
+        return node_id
+    }
+
+    if tag == TAG_N16 {
+        let cnt: u64 = int.widen(t.n16[u].child_count)
+        let new_cnt = cnt - 1
+        if cpos < new_cnt {
+            inline.copy_within(mut t.n16[u].keys, cpos + 1, cpos, new_cnt - cpos)
+            inline.copy_within(mut t.n16[u].children, cpos + 1, cpos, new_cnt - cpos)
+        }
+        t.n16[u].child_count = int.narrow(new_cnt)
+        // Shrink Node16 -> Node8 at 7 so Node16 always has 8 <= cnt <= 16.
+        if new_cnt == 7 {
+            let n8_idx = alloc_n8_slot(mut t)
+            let su: u64 = int.widen(n8_idx)
+            t.n8[su].value = t.n16[u].value
+            t.n8[su].sub_count = t.n16[u].sub_count
+            t.n8[su].child_count = 7u8
+            t.n8[su].label_len = t.n16[u].label_len
+            t.n8[su].flags = t.n16[u].flags
+            t.n8[su].tail = t.n16[u].tail
+            let kw: u64 = inline.word_le(t.n16[u].keys, 0)
+            inline.set_word_le(mut t.n8[su].keys, 0, kw)
+            for i in 0u64 .. 7u64 {
+                t.n8[su].children[i] = t.n16[u].children[i]
+            }
+            list.push(mut t.free_n16, raw_idx)
+            return TAG_N8_BIT | n8_idx
+        }
+        return node_id
+    }
+
+    let bu: u64 = int.widen(b)
+    let bw = bu >> 6
+    let bmask = ~(1u64 << (bu & 63))
+
+    if tag == TAG_N48 {
+        let cnt: u64 = int.widen(t.n48[u].child_count)
+        let new_cnt = cnt - 1
+        t.n48[u].index[bu] = N48_EMPTY
+        t.n48[u].free_mask = t.n48[u].free_mask & ~(1u64 << cpos)
+        t.n48[u].bitmap[bw] = t.n48[u].bitmap[bw] & bmask
+        t.n48[u].child_count = int.narrow(new_cnt)
+        if new_cnt == 12 {
+            let n16_idx = alloc_n16_slot(mut t)
+            let su: u64 = int.widen(n16_idx)
+            t.n16[su].value = t.n48[u].value
+            t.n16[su].sub_count = t.n48[u].sub_count
+            t.n16[su].child_count = 12u8
+            t.n16[su].label_len = t.n48[u].label_len
+            t.n16[su].flags = t.n48[u].flags
+            t.n16[su].tail = t.n48[u].tail
+            let mut out_i: u64 = 0
+            for wi in 0u64 .. 4u64 {
+                let mut bm = t.n48[u].bitmap[wi]
+                let base = wi << 6
+                while bm != 0 {
+                    let tz: u64 = int.widen(int.trailing_zeros(bm))
+                    bm = bm & int.wrapping_sub(bm, 1u64)
+                    let kb = base + tz
+                    let cidx: u64 = int.widen(t.n48[u].index[kb])
+                    t.n16[su].keys[out_i] = int.narrow(kb)
+                    t.n16[su].children[out_i] = t.n48[u].children[cidx]
+                    out_i += 1
+                }
+            }
+            list.push(mut t.free_n48, raw_idx)
+            return TAG_N16_BIT | n16_idx
+        }
+        return node_id
+    }
+
+    let cnt: u64 = int.widen(t.n256[u].child_count)
+    let new_cnt = cnt - 1
+    t.n256[u].children[bu] = NONE_NODE
+    t.n256[u].bitmap[bw] = t.n256[u].bitmap[bw] & bmask
+    t.n256[u].child_count = int.narrow(new_cnt)
+    if new_cnt == 36 {
+        let n48_idx = alloc_n48_slot(mut t)
+        let su: u64 = int.widen(n48_idx)
+        t.n48[su].value = t.n256[u].value
+        t.n48[su].sub_count = t.n256[u].sub_count
+        t.n48[su].child_count = 36u8
+        t.n48[su].label_len = t.n256[u].label_len
+        t.n48[su].flags = t.n256[u].flags
+        t.n48[su].tail = t.n256[u].tail
+        let mut out_i: u64 = 0
+        for wi in 0u64 .. 4u64 {
+            let mut bm = t.n256[u].bitmap[wi]
+            t.n48[su].bitmap[wi] = bm
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let kb = base + tz
+                t.n48[su].index[kb] = int.narrow(out_i)
+                t.n48[su].children[out_i] = t.n256[u].children[kb]
+                out_i += 1
+            }
+        }
+        t.n48[su].free_mask = (1u64 << 36) - 1u64
+        list.push(mut t.free_n256, raw_idx)
+        return TAG_N48_BIT | n48_idx
+    }
+    node_id
+}
+
+fn inc_path_counts(mut t: RadixTree, depth: u64) {
+    for d in 0u64 .. depth {
+        let id = t.path_nodes[d]
+        let tag = id >> TAG_SHIFT
+        let u: u64 = int.widen(id & IDX_MASK)
+        if tag == TAG_N8 {
+            t.n8[u].sub_count = int.wrapping_add(t.n8[u].sub_count, 1u32)
+        } else if tag == TAG_N16 {
+            t.n16[u].sub_count = int.wrapping_add(t.n16[u].sub_count, 1u32)
+        } else if tag == TAG_N48 {
+            t.n48[u].sub_count = int.wrapping_add(t.n48[u].sub_count, 1u32)
+        } else {
+            t.n256[u].sub_count = int.wrapping_add(t.n256[u].sub_count, 1u32)
+        }
+    }
+}
+
+fn dec_path_counts(mut t: RadixTree, depth: u64) {
+    for d in 0u64 .. depth {
+        let id = t.path_nodes[d]
+        let tag = id >> TAG_SHIFT
+        let u: u64 = int.widen(id & IDX_MASK)
+        if tag == TAG_N8 {
+            t.n8[u].sub_count = int.wrapping_sub(t.n8[u].sub_count, 1u32)
+        } else if tag == TAG_N16 {
+            t.n16[u].sub_count = int.wrapping_sub(t.n16[u].sub_count, 1u32)
+        } else if tag == TAG_N48 {
+            t.n48[u].sub_count = int.wrapping_sub(t.n48[u].sub_count, 1u32)
+        } else {
+            t.n256[u].sub_count = int.wrapping_sub(t.n256[u].sub_count, 1u32)
+        }
+    }
+}
+
+fn init_n8_two_children(mut t: RadixTree, mid: u32, b0: u8, c0: u32, b1: u8, c1: u32) {
+    let mu: u64 = int.widen(mid)
+    t.n8[mu].child_count = 2u8
+    if b0 < b1 {
+        t.n8[mu].keys[0] = b0
+        t.n8[mu].children[0] = c0
+        t.n8[mu].keys[1] = b1
+        t.n8[mu].children[1] = c1
+    } else {
+        t.n8[mu].keys[0] = b1
+        t.n8[mu].children[0] = c1
+        t.n8[mu].keys[1] = b0
+        t.n8[mu].children[1] = c0
+    }
+}
+
+fn node_sub_count(t: RadixTree, id: u32) -> u32 {
+    let tag = id >> TAG_SHIFT
+    let u: u64 = int.widen(id & IDX_MASK)
+    if tag == TAG_N8 {
+        t.n8[u].sub_count
+    } else if tag == TAG_N16 {
+        t.n16[u].sub_count
+    } else if tag == TAG_N48 {
+        t.n48[u].sub_count
+    } else {
+        t.n256[u].sub_count
+    }
+}
+
+fn set_node_val(mut t: RadixTree, id: u32, value: i64) -> bool {
+    let tag = id >> TAG_SHIFT
+    let u: u64 = int.widen(id & IDX_MASK)
+    if tag == TAG_N8 {
+        if (t.n8[u].flags & FLAG_HAS_VAL) != 0 {
+            t.n8[u].value = value
+            return false
+        }
+        t.n8[u].flags = t.n8[u].flags | FLAG_HAS_VAL
+        t.n8[u].value = value
+        return true
+    }
+    if tag == TAG_N16 {
+        if (t.n16[u].flags & FLAG_HAS_VAL) != 0 {
+            t.n16[u].value = value
+            return false
+        }
+        t.n16[u].flags = t.n16[u].flags | FLAG_HAS_VAL
+        t.n16[u].value = value
+        return true
+    }
+    if tag == TAG_N48 {
+        if (t.n48[u].flags & FLAG_HAS_VAL) != 0 {
+            t.n48[u].value = value
+            return false
+        }
+        t.n48[u].flags = t.n48[u].flags | FLAG_HAS_VAL
+        t.n48[u].value = value
+        return true
+    }
+    if (t.n256[u].flags & FLAG_HAS_VAL) != 0 {
+        t.n256[u].value = value
+        return false
+    }
+    t.n256[u].flags = t.n256[u].flags | FLAG_HAS_VAL
+    t.n256[u].value = value
+    true
+}
+
+fn clear_node_val(mut t: RadixTree, id: u32) -> bool {
+    let tag = id >> TAG_SHIFT
+    let u: u64 = int.widen(id & IDX_MASK)
+    if tag == TAG_N8 {
+        if (t.n8[u].flags & FLAG_HAS_VAL) == 0 {
+            return false
+        }
+        t.n8[u].flags = t.n8[u].flags & ~FLAG_HAS_VAL
+        return true
+    }
+    if tag == TAG_N16 {
+        if (t.n16[u].flags & FLAG_HAS_VAL) == 0 {
+            return false
+        }
+        t.n16[u].flags = t.n16[u].flags & ~FLAG_HAS_VAL
+        return true
+    }
+    if tag == TAG_N48 {
+        if (t.n48[u].flags & FLAG_HAS_VAL) == 0 {
+            return false
+        }
+        t.n48[u].flags = t.n48[u].flags & ~FLAG_HAS_VAL
+        return true
+    }
+    if (t.n256[u].flags & FLAG_HAS_VAL) == 0 {
+        return false
+    }
+    t.n256[u].flags = t.n256[u].flags & ~FLAG_HAS_VAL
+    true
+}
+
+fn find_child_with_pos(t: RadixTree, node_id: u32, b: u8) -> (u32, u64) {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    if tag == TAG_N8 {
+        let n = view t.n8[u]
+        let cnt: u64 = int.widen(n.child_count)
+        let w: u64 = inline.word_le(n.keys, 0)
+        let p = swar_find_n8(w, cnt, b)
+        if p == 256 {
+            return (NONE_NODE, 256u64)
+        }
+        return (n.children[p], p)
+    }
+    if tag == TAG_N16 {
+        let n = view t.n16[u]
+        let cnt: u64 = int.widen(n.child_count)
+        let w0: u64 = inline.word_le(n.keys, 0)
+        let w1: u64 = inline.word_le(n.keys, 8)
+        let p = swar_find_n16(w0, w1, cnt, b)
+        if p == 256 {
+            return (NONE_NODE, 256u64)
+        }
+        return (n.children[p], p)
+    }
+    let bu: u64 = int.widen(b)
+    if tag == TAG_N48 {
+        let n = view t.n48[u]
+        let slot = n.index[bu]
+        if slot == N48_EMPTY {
+            return (NONE_NODE, 256u64)
+        }
+        let su: u64 = int.widen(slot)
+        return (n.children[su], su)
+    }
+    (t.n256[u].children[bu], bu)
+}
+
+// ---------- Public operations ----------
+
+pub fn insert(mut t: RadixTree, key: Bytes, value: i64) -> bool {
+    let klen = list.len(key)
+    let mut cur = t.root
+    if klen == 0 {
+        if !set_node_val(mut t, cur, value) {
+            return false
+        }
+        t.path_nodes[0] = cur
+        inc_path_counts(mut t, 1)
+        return true
+    }
+
+    let mut pos: u64 = 0
+    let mut depth: u64 = 0
+
+    loop {
+        t.path_nodes[depth] = cur
+        if pos == klen {
+            if !set_node_val(mut t, cur, value) {
+                return false
+            }
+            inc_path_counts(mut t, depth + 1)
+            return true
+        }
+
+        let b = key[pos]
+        let (child, cpos) = find_child_with_pos(t, cur, b)
+        if child == NONE_NODE {
+            let leaf_id = make_leaf_from_key(mut t, value, key, pos, int.wrapping_sub(klen, pos))
+            let new_cur = add_child_tagged(mut t, cur, b, leaf_id)
+            if new_cur != cur {
+                update_parent_ptr(mut t, depth, new_cur)
+                t.path_nodes[depth] = new_cur
+            }
+            inc_path_counts(mut t, depth + 1)
+            return true
+        }
+
+        let rem = int.wrapping_sub(klen, pos)
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let llen: u64 = int.widen(t.leaves[lu].label_len)
+            let lim = if rem < llen { rem } else { llen }
+            let lcp = lcp_leaf(t, lu, key, pos, lim)
+            if lcp == llen {
+                if rem == llen {
+                    t.leaves[lu].value = value
+                    return false
+                }
+                let mid = promote_leaf_to_n8(mut t, child)
+                let new_leaf = make_leaf_from_key(mut t, value, key, pos + lcp, rem - lcp)
+                let nb = key[pos + lcp]
+                let mu: u64 = int.widen(mid)
+                t.n8[mu].child_count = 1u8
+                t.n8[mu].keys[0] = nb
+                t.n8[mu].children[0] = new_leaf
+                replace_child_at(mut t, cur, cpos, TAG_N8_BIT | mid)
+                inc_path_counts(mut t, depth + 1)
+                return true
+            }
+            if rem == lcp {
+                let mid = alloc_n8_slot(mut t)
+                let mu: u64 = int.widen(mid)
+                t.n8[mu].value = value
+                t.n8[mu].flags = FLAG_HAS_VAL
+                t.n8[mu].sub_count = 2u32
+                set_n8_label_from_key(mut t, mid, key, pos, lcp)
+                let old_nb = shorten_leaf_label(mut t, child, lcp)
+                t.n8[mu].child_count = 1u8
+                t.n8[mu].keys[0] = old_nb
+                t.n8[mu].children[0] = child
+                replace_child_at(mut t, cur, cpos, TAG_N8_BIT | mid)
+                inc_path_counts(mut t, depth + 1)
+                return true
+            }
+            let mid = alloc_n8_slot(mut t)
+            t.n8[int.widen(mid)].sub_count = 2u32
+            set_n8_label_from_key(mut t, mid, key, pos, lcp)
+            let old_nb = shorten_leaf_label(mut t, child, lcp)
+            let new_leaf = make_leaf_from_key(mut t, value, key, pos + lcp, rem - lcp)
+            let new_nb = key[pos + lcp]
+            init_n8_two_children(mut t, mid, old_nb, child, new_nb, new_leaf)
+            replace_child_at(mut t, cur, cpos, TAG_N8_BIT | mid)
+            inc_path_counts(mut t, depth + 1)
+            return true
+        }
+
+        let ctag = child >> TAG_SHIFT
+        let cu: u64 = int.widen(child & IDX_MASK)
+        let (clen, lcp, csub) = if ctag == TAG_N8 {
+            let n = view t.n8[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let lim = if rem < cl { rem } else { cl }
+            let l = lcp_int_label(t, n.flags, n.tail, key, pos, lim)
+            (cl, l, n.sub_count)
+        } else if ctag == TAG_N16 {
+            let n = view t.n16[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let lim = if rem < cl { rem } else { cl }
+            let l = lcp_int_label(t, n.flags, n.tail, key, pos, lim)
+            (cl, l, n.sub_count)
+        } else if ctag == TAG_N48 {
+            let n = view t.n48[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let lim = if rem < cl { rem } else { cl }
+            let l = lcp_int_label(t, n.flags, n.tail, key, pos, lim)
+            (cl, l, n.sub_count)
+        } else {
+            let n = view t.n256[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let lim = if rem < cl { rem } else { cl }
+            let l = lcp_int_label(t, n.flags, n.tail, key, pos, lim)
+            (cl, l, n.sub_count)
+        }
+
+        if lcp == clen {
+            t.path_pos[depth] = int.narrow(cpos)
+            depth = int.wrapping_add(depth, 1u64)
+            pos = int.wrapping_add(pos, clen)
+            cur = child
+            continue
+        }
+        if rem == lcp {
+            let mid = alloc_n8_slot(mut t)
+            let mu: u64 = int.widen(mid)
+            t.n8[mu].value = value
+            t.n8[mu].flags = FLAG_HAS_VAL
+            t.n8[mu].sub_count = csub + 1
+            set_n8_label_from_key(mut t, mid, key, pos, lcp)
+            let old_nb = shorten_internal_label(mut t, child, lcp)
+            t.n8[mu].child_count = 1u8
+            t.n8[mu].keys[0] = old_nb
+            t.n8[mu].children[0] = child
+            replace_child_at(mut t, cur, cpos, TAG_N8_BIT | mid)
+            inc_path_counts(mut t, depth + 1)
+            return true
+        }
+        let mid = alloc_n8_slot(mut t)
+        t.n8[int.widen(mid)].sub_count = csub + 1
+        set_n8_label_from_key(mut t, mid, key, pos, lcp)
+        let old_nb = shorten_internal_label(mut t, child, lcp)
+        let new_leaf = make_leaf_from_key(mut t, value, key, pos + lcp, rem - lcp)
+        let new_nb = key[pos + lcp]
+        init_n8_two_children(mut t, mid, old_nb, child, new_nb, new_leaf)
+        replace_child_at(mut t, cur, cpos, TAG_N8_BIT | mid)
+        inc_path_counts(mut t, depth + 1)
+        return true
+    }
+}
+
+pub fn get(t: RadixTree, key: Bytes) -> Option[i64] {
+    let klen = list.len(key)
+    let mut cur = t.root
+    let mut pos: u64 = 0
+    loop {
+        let tag = cur >> TAG_SHIFT
+        let u: u64 = int.widen(cur & IDX_MASK)
+        let child = if tag == TAG_N8 {
+            let n = view t.n8[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                return None
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                return None
+            }
+            pos = int.wrapping_add(pos, clen)
+            if pos == klen {
+                return if (n.flags & FLAG_HAS_VAL) != 0 { Some(n.value) } else { None }
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w: u64 = inline.word_le(n.keys, 0)
+            let p = swar_find_n8(w, cnt, key[pos])
+            if p == 256 {
+                return None
+            }
+            n.children[p]
+        } else if tag == TAG_N16 {
+            let n = view t.n16[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                return None
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                return None
+            }
+            pos = int.wrapping_add(pos, clen)
+            if pos == klen {
+                return if (n.flags & FLAG_HAS_VAL) != 0 { Some(n.value) } else { None }
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w0: u64 = inline.word_le(n.keys, 0)
+            let w1: u64 = inline.word_le(n.keys, 8)
+            let p = swar_find_n16(w0, w1, cnt, key[pos])
+            if p == 256 {
+                return None
+            }
+            n.children[p]
+        } else if tag == TAG_N48 {
+            let n = view t.n48[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                return None
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                return None
+            }
+            pos = int.wrapping_add(pos, clen)
+            if pos == klen {
+                return if (n.flags & FLAG_HAS_VAL) != 0 { Some(n.value) } else { None }
+            }
+            let slot = n.index[int.widen(key[pos])]
+            if slot == N48_EMPTY {
+                return None
+            }
+            n.children[int.widen(slot)]
+        } else {
+            let n = view t.n256[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                return None
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                return None
+            }
+            pos = int.wrapping_add(pos, clen)
+            if pos == klen {
+                return if (n.flags & FLAG_HAS_VAL) != 0 { Some(n.value) } else { None }
+            }
+            let c = n.children[int.widen(key[pos])]
+            if c == NONE_NODE {
+                return None
+            }
+            c
+        }
+
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let leaf = view t.leaves[lu]
+            let llen: u64 = int.widen(leaf.label_len)
+            if int.wrapping_sub(klen, pos) != llen {
+                return None
+            }
+            if llen == 1 || eq_leaf_label(t, lu, key, pos, llen) {
+                return Some(leaf.value)
+            }
+            return None
+        }
+        cur = child
+    }
+}
+
+pub fn remove(mut t: RadixTree, key: Bytes) -> bool {
+    let klen = list.len(key)
+    let mut cur = t.root
+    if klen == 0 {
+        if !clear_node_val(mut t, cur) {
+            return false
+        }
+        t.path_nodes[0] = cur
+        dec_path_counts(mut t, 1)
+        return true
+    }
+
+    let mut pos: u64 = 0
+    let mut depth: u64 = 0
+
+    loop {
+        t.path_nodes[depth] = cur
+        if pos == klen {
+            if !clear_node_val(mut t, cur) {
+                return false
+            }
+            dec_path_counts(mut t, depth + 1)
+            if (cur >> TAG_SHIFT) == TAG_N8 {
+                let raw_idx = cur & IDX_MASK
+                let cu: u64 = int.widen(raw_idx)
+                if t.n8[cu].child_count == 1 {
+                    let only_child = t.n8[cu].children[0]
+                    let only_b = t.n8[cu].keys[0]
+                    prepend_n8_label_to_child(mut t, raw_idx, only_b, only_child)
+                    update_parent_ptr(mut t, depth, only_child)
+                    free_n8_node(mut t, raw_idx)
+                }
+            }
+            return true
+        }
+
+        let b = key[pos]
+        let (child, cpos) = find_child_with_pos(t, cur, b)
+        if child == NONE_NODE {
+            return false
+        }
+        let rem = int.wrapping_sub(klen, pos)
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let llen: u64 = int.widen(t.leaves[lu].label_len)
+            if rem != llen {
+                return false
+            }
+            if llen > 1 && !eq_leaf_label(t, lu, key, pos, llen) {
+                return false
+            }
+            free_leaf_node(mut t, child)
+            let new_cur = remove_child_at(mut t, cur, b, cpos)
+            if new_cur != cur {
+                update_parent_ptr(mut t, depth, new_cur)
+                t.path_nodes[depth] = new_cur
+                cur = new_cur
+            }
+            dec_path_counts(mut t, depth + 1)
+            if depth > 0 && (cur >> TAG_SHIFT) == TAG_N8 {
+                let raw_idx = cur & IDX_MASK
+                let cu: u64 = int.widen(raw_idx)
+                let cc = t.n8[cu].child_count
+                if cc == 0 {
+                    let new_leaf = demote_n8_to_leaf(mut t, raw_idx)
+                    update_parent_ptr(mut t, depth, new_leaf)
+                } else if cc == 1 && (t.n8[cu].flags & FLAG_HAS_VAL) == 0 {
+                    let only_child = t.n8[cu].children[0]
+                    let only_b = t.n8[cu].keys[0]
+                    prepend_n8_label_to_child(mut t, raw_idx, only_b, only_child)
+                    update_parent_ptr(mut t, depth, only_child)
+                    free_n8_node(mut t, raw_idx)
+                }
+            }
+            return true
+        }
+
+        let ctag = child >> TAG_SHIFT
+        let cu: u64 = int.widen(child & IDX_MASK)
+        let (clen, ok) = if ctag == TAG_N8 {
+            let n = view t.n8[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let m = rem >= cl && (cl == 1 || eq_int_label(t, n.flags, n.tail, key, pos, cl))
+            (cl, m)
+        } else if ctag == TAG_N16 {
+            let n = view t.n16[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let m = rem >= cl && (cl == 1 || eq_int_label(t, n.flags, n.tail, key, pos, cl))
+            (cl, m)
+        } else if ctag == TAG_N48 {
+            let n = view t.n48[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let m = rem >= cl && (cl == 1 || eq_int_label(t, n.flags, n.tail, key, pos, cl))
+            (cl, m)
+        } else {
+            let n = view t.n256[cu]
+            let cl: u64 = int.widen(n.label_len)
+            let m = rem >= cl && (cl == 1 || eq_int_label(t, n.flags, n.tail, key, pos, cl))
+            (cl, m)
+        }
+        if !ok {
+            return false
+        }
+        t.path_pos[depth] = int.narrow(cpos)
+        depth = int.wrapping_add(depth, 1u64)
+        pos = int.wrapping_add(pos, clen)
+        cur = child
+    }
+}
+
+pub fn longest_prefix(t: RadixTree, key: Bytes) -> Option[(u64, i64)] {
+    let klen = list.len(key)
+    let mut best_found = false
+    let mut best_len: u64 = 0
+    let mut best_val: i64 = 0
+    let mut cur = t.root
+    let mut pos: u64 = 0
+    loop {
+        let tag = cur >> TAG_SHIFT
+        let u: u64 = int.widen(cur & IDX_MASK)
+        let child = if tag == TAG_N8 {
+            let n = view t.n8[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                break
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                break
+            }
+            pos = int.wrapping_add(pos, clen)
+            if (n.flags & FLAG_HAS_VAL) != 0 {
+                best_found = true
+                best_len = pos
+                best_val = n.value
+            }
+            if pos == klen {
+                break
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w: u64 = inline.word_le(n.keys, 0)
+            let p = swar_find_n8(w, cnt, key[pos])
+            if p == 256 {
+                break
+            }
+            n.children[p]
+        } else if tag == TAG_N16 {
+            let n = view t.n16[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                break
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                break
+            }
+            pos = int.wrapping_add(pos, clen)
+            if (n.flags & FLAG_HAS_VAL) != 0 {
+                best_found = true
+                best_len = pos
+                best_val = n.value
+            }
+            if pos == klen {
+                break
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w0: u64 = inline.word_le(n.keys, 0)
+            let w1: u64 = inline.word_le(n.keys, 8)
+            let p = swar_find_n16(w0, w1, cnt, key[pos])
+            if p == 256 {
+                break
+            }
+            n.children[p]
+        } else if tag == TAG_N48 {
+            let n = view t.n48[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                break
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                break
+            }
+            pos = int.wrapping_add(pos, clen)
+            if (n.flags & FLAG_HAS_VAL) != 0 {
+                best_found = true
+                best_len = pos
+                best_val = n.value
+            }
+            if pos == klen {
+                break
+            }
+            let slot = n.index[int.widen(key[pos])]
+            if slot == N48_EMPTY {
+                break
+            }
+            n.children[int.widen(slot)]
+        } else {
+            let n = view t.n256[u]
+            let clen: u64 = int.widen(n.label_len)
+            if int.wrapping_sub(klen, pos) < clen {
+                break
+            }
+            if clen > 1 && !eq_int_label(t, n.flags, n.tail, key, pos, clen) {
+                break
+            }
+            pos = int.wrapping_add(pos, clen)
+            if (n.flags & FLAG_HAS_VAL) != 0 {
+                best_found = true
+                best_len = pos
+                best_val = n.value
+            }
+            if pos == klen {
+                break
+            }
+            let c = n.children[int.widen(key[pos])]
+            if c == NONE_NODE {
+                break
+            }
+            c
+        }
+
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let leaf = view t.leaves[lu]
+            let llen: u64 = int.widen(leaf.label_len)
+            if int.wrapping_sub(klen, pos) >= llen && (llen == 1 || eq_leaf_label(t, lu, key, pos, llen)) {
+                return Some((int.wrapping_add(pos, llen), leaf.value))
+            }
+            break
+        }
+        cur = child
+    }
+    if best_found {
+        Some((best_len, best_val))
+    } else {
+        None
+    }
+}
+
+pub fn prefix_count(t: RadixTree, prefix: Bytes) -> u64 {
+    let plen = list.len(prefix)
+    let mut cur = t.root
+    let mut pos: u64 = 0
+    loop {
+        let tag = cur >> TAG_SHIFT
+        let u: u64 = int.widen(cur & IDX_MASK)
+        let child = if tag == TAG_N8 {
+            let n = view t.n8[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        return int.widen(n.sub_count)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                return int.widen(n.sub_count)
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w: u64 = inline.word_le(n.keys, 0)
+            let p = swar_find_n8(w, cnt, prefix[pos])
+            if p == 256 {
+                return 0
+            }
+            n.children[p]
+        } else if tag == TAG_N16 {
+            let n = view t.n16[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        return int.widen(n.sub_count)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                return int.widen(n.sub_count)
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w0: u64 = inline.word_le(n.keys, 0)
+            let w1: u64 = inline.word_le(n.keys, 8)
+            let p = swar_find_n16(w0, w1, cnt, prefix[pos])
+            if p == 256 {
+                return 0
+            }
+            n.children[p]
+        } else if tag == TAG_N48 {
+            let n = view t.n48[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        return int.widen(n.sub_count)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                return int.widen(n.sub_count)
+            }
+            let slot = n.index[int.widen(prefix[pos])]
+            if slot == N48_EMPTY {
+                return 0
+            }
+            n.children[int.widen(slot)]
+        } else {
+            let n = view t.n256[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        return int.widen(n.sub_count)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                return int.widen(n.sub_count)
+            }
+            let c = n.children[int.widen(prefix[pos])]
+            if c == NONE_NODE {
+                return 0
+            }
+            c
+        }
+
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let llen: u64 = int.widen(t.leaves[lu].label_len)
+            let rem = int.wrapping_sub(plen, pos)
+            if rem > llen {
+                return 0
+            }
+            if rem == 1 || eq_leaf_label(t, lu, prefix, pos, rem) {
+                return 1
+            }
+            return 0
+        }
+        cur = child
+    }
+}
+
+fn collect_all(t: RadixTree, node_id: u32, mut out: List[i64], written: u64) -> u64 {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    let mut w = written
+    if tag == TAG_N8 {
+        let n = view t.n8[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+        }
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_all(t, c, mut out, w)
+            }
+        }
+        return w
+    }
+    if tag == TAG_N16 {
+        let n = view t.n16[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+        }
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_all(t, c, mut out, w)
+            }
+        }
+        return w
+    }
+    if tag == TAG_N48 {
+        let n = view t.n48[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+        }
+        for wi in 0u64 .. 4u64 {
+            let mut bm = n.bitmap[wi]
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let cidx: u64 = int.widen(n.index[int.wrapping_add(base, tz)])
+                let c = n.children[cidx]
+                if c < TAG_N8_BIT {
+                    out[w] = t.leaves[int.widen(c)].value
+                    w = int.wrapping_add(w, 1u64)
+                } else {
+                    w = collect_all(t, c, mut out, w)
+                }
+            }
+        }
+        return w
+    }
+    let n = view t.n256[u]
+    if (n.flags & FLAG_HAS_VAL) != 0 {
+        out[w] = n.value
+        w = int.wrapping_add(w, 1u64)
+    }
+    for wi in 0u64 .. 4u64 {
+        let mut bm = n.bitmap[wi]
+        let base = wi << 6
+        while bm != 0 {
+            let tz: u64 = int.widen(int.trailing_zeros(bm))
+            bm = bm & int.wrapping_sub(bm, 1u64)
+            let c = n.children[int.wrapping_add(base, tz)]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_all(t, c, mut out, w)
+            }
+        }
+    }
+    w
+}
+
+fn collect_limited(t: RadixTree, node_id: u32, mut out: List[i64], written: u64, limit: u64) -> u64 {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    let mut w = written
+    if tag == TAG_N8 {
+        let n = view t.n8[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+            if w == limit {
+                return w
+            }
+        }
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_limited(t, c, mut out, w, limit)
+            }
+            if w == limit {
+                return w
+            }
+        }
+        return w
+    }
+    if tag == TAG_N16 {
+        let n = view t.n16[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+            if w == limit {
+                return w
+            }
+        }
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_limited(t, c, mut out, w, limit)
+            }
+            if w == limit {
+                return w
+            }
+        }
+        return w
+    }
+    if tag == TAG_N48 {
+        let n = view t.n48[u]
+        if (n.flags & FLAG_HAS_VAL) != 0 {
+            out[w] = n.value
+            w = int.wrapping_add(w, 1u64)
+            if w == limit {
+                return w
+            }
+        }
+        for wi in 0u64 .. 4u64 {
+            let mut bm = n.bitmap[wi]
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let cidx: u64 = int.widen(n.index[int.wrapping_add(base, tz)])
+                let c = n.children[cidx]
+                if c < TAG_N8_BIT {
+                    out[w] = t.leaves[int.widen(c)].value
+                    w = int.wrapping_add(w, 1u64)
+                } else {
+                    w = collect_limited(t, c, mut out, w, limit)
+                }
+                if w == limit {
+                    return w
+                }
+            }
+        }
+        return w
+    }
+    let n = view t.n256[u]
+    if (n.flags & FLAG_HAS_VAL) != 0 {
+        out[w] = n.value
+        w = int.wrapping_add(w, 1u64)
+        if w == limit {
+            return w
+        }
+    }
+    for wi in 0u64 .. 4u64 {
+        let mut bm = n.bitmap[wi]
+        let base = wi << 6
+        while bm != 0 {
+            let tz: u64 = int.widen(int.trailing_zeros(bm))
+            bm = bm & int.wrapping_sub(bm, 1u64)
+            let c = n.children[int.wrapping_add(base, tz)]
+            if c < TAG_N8_BIT {
+                out[w] = t.leaves[int.widen(c)].value
+                w = int.wrapping_add(w, 1u64)
+            } else {
+                w = collect_limited(t, c, mut out, w, limit)
+            }
+            if w == limit {
+                return w
+            }
+        }
+    }
+    w
+}
+
+pub fn prefix_values(t: RadixTree, prefix: Bytes, mut out_values: List[i64]) -> u64 {
+    let limit = list.len(out_values)
+    if limit == 0 {
+        return 0
+    }
+    let plen = list.len(prefix)
+    let mut cur = t.root
+    let mut pos: u64 = 0
+    loop {
+        let tag = cur >> TAG_SHIFT
+        let u: u64 = int.widen(cur & IDX_MASK)
+        let child = if tag == TAG_N8 {
+            let n = view t.n8[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        let sub: u64 = int.widen(n.sub_count)
+                        if sub <= limit {
+                            return collect_all(t, cur, mut out_values, 0)
+                        }
+                        return collect_limited(t, cur, mut out_values, 0, limit)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                let sub: u64 = int.widen(n.sub_count)
+                if sub == 0 {
+                    return 0
+                }
+                if sub <= limit {
+                    return collect_all(t, cur, mut out_values, 0)
+                }
+                return collect_limited(t, cur, mut out_values, 0, limit)
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w: u64 = inline.word_le(n.keys, 0)
+            let p = swar_find_n8(w, cnt, prefix[pos])
+            if p == 256 {
+                return 0
+            }
+            n.children[p]
+        } else if tag == TAG_N16 {
+            let n = view t.n16[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        let sub: u64 = int.widen(n.sub_count)
+                        if sub <= limit {
+                            return collect_all(t, cur, mut out_values, 0)
+                        }
+                        return collect_limited(t, cur, mut out_values, 0, limit)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                let sub: u64 = int.widen(n.sub_count)
+                if sub == 0 {
+                    return 0
+                }
+                if sub <= limit {
+                    return collect_all(t, cur, mut out_values, 0)
+                }
+                return collect_limited(t, cur, mut out_values, 0, limit)
+            }
+            let cnt: u64 = int.widen(n.child_count)
+            let w0: u64 = inline.word_le(n.keys, 0)
+            let w1: u64 = inline.word_le(n.keys, 8)
+            let p = swar_find_n16(w0, w1, cnt, prefix[pos])
+            if p == 256 {
+                return 0
+            }
+            n.children[p]
+        } else if tag == TAG_N48 {
+            let n = view t.n48[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        let sub: u64 = int.widen(n.sub_count)
+                        if sub <= limit {
+                            return collect_all(t, cur, mut out_values, 0)
+                        }
+                        return collect_limited(t, cur, mut out_values, 0, limit)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                let sub: u64 = int.widen(n.sub_count)
+                if sub == 0 {
+                    return 0
+                }
+                if sub <= limit {
+                    return collect_all(t, cur, mut out_values, 0)
+                }
+                return collect_limited(t, cur, mut out_values, 0, limit)
+            }
+            let slot = n.index[int.widen(prefix[pos])]
+            if slot == N48_EMPTY {
+                return 0
+            }
+            n.children[int.widen(slot)]
+        } else {
+            let n = view t.n256[u]
+            let clen: u64 = int.widen(n.label_len)
+            if clen > 0 {
+                let rem = int.wrapping_sub(plen, pos)
+                if rem <= clen {
+                    if rem == 1 || eq_int_label(t, n.flags, n.tail, prefix, pos, rem) {
+                        let sub: u64 = int.widen(n.sub_count)
+                        if sub <= limit {
+                            return collect_all(t, cur, mut out_values, 0)
+                        }
+                        return collect_limited(t, cur, mut out_values, 0, limit)
+                    }
+                    return 0
+                }
+                if clen > 1 && !eq_int_label(t, n.flags, n.tail, prefix, pos, clen) {
+                    return 0
+                }
+                pos = int.wrapping_add(pos, clen)
+            }
+            if pos == plen {
+                let sub: u64 = int.widen(n.sub_count)
+                if sub == 0 {
+                    return 0
+                }
+                if sub <= limit {
+                    return collect_all(t, cur, mut out_values, 0)
+                }
+                return collect_limited(t, cur, mut out_values, 0, limit)
+            }
+            let c = n.children[int.widen(prefix[pos])]
+            if c == NONE_NODE {
+                return 0
+            }
+            c
+        }
+
+        if child < TAG_N8_BIT {
+            let lu: u64 = int.widen(child)
+            let leaf = view t.leaves[lu]
+            let llen: u64 = int.widen(leaf.label_len)
+            let rem = int.wrapping_sub(plen, pos)
+            if rem > llen {
+                return 0
+            }
+            if rem == 1 || eq_leaf_label(t, lu, prefix, pos, rem) {
+                out_values[0] = leaf.value
+                return 1
+            }
+            return 0
+        }
+        cur = child
+    }
+}
+
+pub fn len(t: RadixTree) -> u64 {
+    int.widen(node_sub_count(t, t.root))
+}
+
+fn count_nodes_rec(t: RadixTree, node_id: u32) -> u64 {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    let mut total: u64 = 1
+    if tag == TAG_N8 {
+        let n = view t.n8[u]
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                total += 1
+            } else {
+                total += count_nodes_rec(t, c)
+            }
+        }
+        return total
+    }
+    if tag == TAG_N16 {
+        let n = view t.n16[u]
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            if c < TAG_N8_BIT {
+                total += 1
+            } else {
+                total += count_nodes_rec(t, c)
+            }
+        }
+        return total
+    }
+    if tag == TAG_N48 {
+        let n = view t.n48[u]
+        for wi in 0u64 .. 4u64 {
+            let mut bm = n.bitmap[wi]
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let cidx: u64 = int.widen(n.index[base + tz])
+                let c = n.children[cidx]
+                if c < TAG_N8_BIT {
+                    total += 1
+                } else {
+                    total += count_nodes_rec(t, c)
+                }
+            }
+        }
+        return total
+    }
+    let n = view t.n256[u]
+    for wi in 0u64 .. 4u64 {
+        let mut bm = n.bitmap[wi]
+        let base = wi << 6
+        while bm != 0 {
+            let tz: u64 = int.widen(int.trailing_zeros(bm))
+            bm = bm & int.wrapping_sub(bm, 1u64)
+            let c = n.children[base + tz]
+            if c < TAG_N8_BIT {
+                total += 1
+            } else {
+                total += count_nodes_rec(t, c)
+            }
+        }
+    }
+    total
+}
+
+pub fn node_count(t: RadixTree) -> u64 {
+    count_nodes_rec(t, t.root)
+}
+
+fn height_rec(t: RadixTree, node_id: u32) -> u64 {
+    let tag = node_id >> TAG_SHIFT
+    let u: u64 = int.widen(node_id & IDX_MASK)
+    let mut best: u64 = 0
+    if tag == TAG_N8 {
+        let n = view t.n8[u]
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            let ch: u64 = if c < TAG_N8_BIT { 1 } else { 1 + height_rec(t, c) }
+            if ch > best {
+                best = ch
+            }
+        }
+        return best
+    }
+    if tag == TAG_N16 {
+        let n = view t.n16[u]
+        let cnt: u64 = int.widen(n.child_count)
+        for i in 0u64 .. cnt {
+            let c = n.children[i]
+            let ch: u64 = if c < TAG_N8_BIT { 1 } else { 1 + height_rec(t, c) }
+            if ch > best {
+                best = ch
+            }
+        }
+        return best
+    }
+    if tag == TAG_N48 {
+        let n = view t.n48[u]
+        for wi in 0u64 .. 4u64 {
+            let mut bm = n.bitmap[wi]
+            let base = wi << 6
+            while bm != 0 {
+                let tz: u64 = int.widen(int.trailing_zeros(bm))
+                bm = bm & int.wrapping_sub(bm, 1u64)
+                let cidx: u64 = int.widen(n.index[base + tz])
+                let c = n.children[cidx]
+                let ch: u64 = if c < TAG_N8_BIT { 1 } else { 1 + height_rec(t, c) }
+                if ch > best {
+                    best = ch
+                }
+            }
+        }
+        return best
+    }
+    let n = view t.n256[u]
+    for wi in 0u64 .. 4u64 {
+        let mut bm = n.bitmap[wi]
+        let base = wi << 6
+        while bm != 0 {
+            let tz: u64 = int.widen(int.trailing_zeros(bm))
+            bm = bm & int.wrapping_sub(bm, 1u64)
+            let c = n.children[base + tz]
+            let ch: u64 = if c < TAG_N8_BIT { 1 } else { 1 + height_rec(t, c) }
+            if ch > best {
+                best = ch
+            }
+        }
+    }
+    best
+}
+
+pub fn height(t: RadixTree) -> u64 {
+    height_rec(t, t.root)
+}

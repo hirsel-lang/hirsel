@@ -1,0 +1,8 @@
+use std::time::Instant;
+fn prime(n:u64)->bool{if n<2{return false} if n<4{return true} if n%2==0||n%3==0{return false} let mut i=5;while i*i<=n{if n%i==0||n%(i+2)==0{return false}i+=6}true}
+fn primes(n:u64)->u64{(2..n).filter(|&i|prime(i)).count() as u64}
+fn fib(n:u64)->u64{if n<2{n}else{fib(n-1)+fib(n-2)}}
+fn dispatch(calls:u64)->u64{let mut x=0x88675123u64;let mut acc=0u64;let mut total=0u64;for i in 0..calls{x=x.wrapping_add(0x9E3779B97F4A7C15);x=(x^(x>>12)).wrapping_mul(0xBF58476D1CE4E5B9);acc=acc.wrapping_add(x^i);total=total.wrapping_add(acc&255)}total.wrapping_add(acc)}
+fn bitmix(n:u64)->u64{let mut x=0x9E3779B97F4A7C15u64;let mut acc=0u64;for i in 0..n{x=x.wrapping_add(0xA0761D6478BD642F);let y=(x^(x>>30)).wrapping_mul(0xBF58476D1CE4E5B9);let z=(y^(y>>27)).wrapping_mul(0x94D049BB133111EB);let m=z^(z>>31);acc=acc.wrapping_add(m^(i.wrapping_mul(0x9E3779B97F4A7C15)));}acc}
+fn mandel(s:u64)->u64{let mut c=0;let sf=s as f64;for py in 0..s{let cy=py as f64/sf*3.0-1.5;for px in 0..s{let cx=px as f64/sf*3.0-2.0;let(mut zx,mut zy)=(0.0,0.0);let mut it=0;while it<256&&zx*zx+zy*zy<=4.0{let nx=zx*zx-zy*zy+cx;zy=2.0*zx*zy+cy;zx=nx;it+=1}c+=it}}c}
+fn main(){let a:Vec<String>=std::env::args().collect();if a.len()<3{std::process::exit(2)}let mode=&a[1];let n:u64=a[2].parse().unwrap();let t=Instant::now();let (c,ops)=match mode.as_str(){"primes"=>(primes(n),n),"fib"=>(fib(n),n),"dispatch"=>(dispatch(n),n),"bitmix"=>(bitmix(n),n),"mandelbrot"=>(mandel(n),n*n),_=>std::process::exit(2)};println!("{{\"mode\":\"{}\",\"checksum\":{},\"ops\":{},\"ns\":{}}}",mode,c,ops,t.elapsed().as_nanos());}

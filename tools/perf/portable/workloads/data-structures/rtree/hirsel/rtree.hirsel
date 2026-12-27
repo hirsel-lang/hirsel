@@ -1,0 +1,1990 @@
+// Classic Guttman (1984) R-tree with quadratic split (M = 16, m = 6).
+// 320-byte SoA nodes (two 128-byte SIMD bbox halves + two 32-byte SIMD val halves),
+// 1-store x0 sentinel on unused slots for branchless AVX2 masks, and separate u8 counts.
+
+const MAX_ENTRIES: u64 = 16
+const MIN_ENTRIES: u64 = 6
+const INVALID_NODE: u32 = 0xFFFFFFFFu32
+const LEVEL_BITS: u32 = 5
+const LEVEL_MASK: u32 = 31
+const MAX_DIST: u64 = 0xFFFFFFFFFFFFFFFFu64
+const MIN_I64: i64 = -9223372036854775807i64
+const MAX_I32: i32 = 2147483647i32
+const MIN_I32: i32 = -2147483647i32
+const SENTINEL_X0: i32 = 10000000i32
+
+type Half {
+    x0: Inline[i32, 8],
+    y0: Inline[i32, 8],
+    x1: Inline[i32, 8],
+    y1: Inline[i32, 8]
+}
+
+type Node {
+    lo: Half,
+    hi: Half,
+    val_lo: Inline[i32, 8],
+    val_hi: Inline[i32, 8]
+}
+
+type Rect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32
+}
+
+type SplitResult {
+    b1: Rect,
+    b2: Rect,
+    new_node: u32
+}
+
+type ReinsertItem {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    val: i32,
+    level: u32
+}
+
+type QueueItem {
+    dist: u64,
+    node_level: u32
+}
+
+type NearItem {
+    dist: u64,
+    id: i32
+}
+
+type NearOne {
+    best_dist: u64,
+    best_id: i32,
+    rad: i32,
+    has_best: bool
+}
+
+type NearTop8 {
+    h_dist: Inline[u64, 8],
+    h_id: Inline[i32, 8],
+    h_len: u64,
+    k: u64,
+    cutoff_dist: u64,
+    cutoff_id: i32,
+    rad: i32,
+    full: bool
+}
+
+pub type RTree {
+    nodes: List[Node],
+    counts: List[u8],
+    free_list: List[u32],
+    root: u32,
+    tree_height: u64,
+    entry_count: u64,
+    live_nodes: u64,
+    reinsert_buf: List[ReinsertItem],
+    pq: List[QueueItem],
+    top_k: List[NearItem]
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+fn rect_area(x0: i32, y0: i32, x1: i32, y1: i32) -> i64 {
+    let dx: i64 = int.widen(int.wrapping_sub(x1, x0))
+    let dy: i64 = int.widen(int.wrapping_sub(y1, y0))
+    int.wrapping_mul(dx, dy)
+}
+
+fn point_rect_dist(px: i32, py: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
+    let dxa = int.wrapping_sub(x0, px)
+    let dxb = int.wrapping_sub(px, x1)
+    let dx_i = max_i32(0, max_i32(dxa, dxb))
+    let dya = int.wrapping_sub(y0, py)
+    let dyb = int.wrapping_sub(py, y1)
+    let dy_i = max_i32(0, max_i32(dya, dyb))
+    let dx64: i64 = int.widen(dx_i)
+    let dy64: i64 = int.widen(dy_i)
+    let dx: u64 = int.truncate(dx64)
+    let dy: u64 = int.truncate(dy64)
+    int.wrapping_add(int.wrapping_mul(dx, dx), int.wrapping_mul(dy, dy))
+}
+
+// Tight upper bound r >= floor(sqrt(d)) for d < 2^41 (0 for d == 0).
+// Two Newton iterations from 2^shift (first division-free, second one integer div)
+// produce a bound within ~2% of exact sqrt(d) while remaining strictly >= floor(sqrt(d)).
+fn dist_radius_bound(d: u64) -> i32 {
+    if d == 0 {
+        return 0
+    }
+    let bits: u64 = int.widen(int.wrapping_sub(64u32, int.leading_zeros(d)))
+    let shift = int.wrapping_add(bits, 1u64) >> 1u64
+    let r0 = 1u64 << shift
+    let r1 = int.wrapping_add(int.wrapping_add(r0, d >> shift), 2u64) >> 1u64
+    let r2 = int.wrapping_add(r1, d / r1) >> 1u64
+    int.truncate(r2)
+}
+
+fn empty_node() -> Node {
+    let sx: Inline[i32, 8] = [SENTINEL_X0; 8]
+    let z8: Inline[i32, 8] = [0i32; 8]
+    let h = Half(x0: sx, y0: z8, x1: z8, y1: z8)
+    Node(lo: h, hi: h, val_lo: z8, val_hi: z8)
+}
+
+fn clear_x0(mut nodes: List[Node], idx: u64, slot: u64) {
+    if slot < 8 {
+        nodes[idx].lo.x0[slot] = SENTINEL_X0
+    } else {
+        nodes[idx].hi.x0[int.wrapping_sub(slot, 8)] = SENTINEL_X0
+    }
+}
+
+fn alloc_node(mut t: RTree) -> u32 {
+    t.live_nodes = int.wrapping_add(t.live_nodes, 1)
+    match list.pop(mut t.free_list) {
+        Some(idx) => idx,
+        None => {
+            let idx: u32 = int.truncate(list.len(t.nodes))
+            list.push(mut t.nodes, empty_node())
+            list.push(mut t.counts, 0u8)
+            idx
+        }
+    }
+}
+
+// Nodes are only freed when cnt < 6 (CondenseTree) or cnt <= 1 (root collapse/empty),
+// so hi.x0 is already all SENTINEL_X0; resetting lo.x0 restores the full sentinel invariant.
+fn free_node(mut t: RTree, idx: u32) {
+    let i: u64 = int.widen(idx)
+    t.nodes[i].lo.x0 = [SENTINEL_X0; 8]
+    t.counts[i] = 0u8
+    list.push(mut t.free_list, idx)
+    t.live_nodes = int.wrapping_sub(t.live_nodes, 1)
+}
+
+fn set_entry(mut nodes: List[Node], idx: u64, slot: u64, x0: i32, y0: i32, x1: i32, y1: i32, v: i32) {
+    if slot < 8 {
+        nodes[idx].lo.x0[slot] = x0
+        nodes[idx].lo.y0[slot] = y0
+        nodes[idx].lo.x1[slot] = x1
+        nodes[idx].lo.y1[slot] = y1
+        nodes[idx].val_lo[slot] = v
+    } else {
+        let s = int.wrapping_sub(slot, 8)
+        nodes[idx].hi.x0[s] = x0
+        nodes[idx].hi.y0[s] = y0
+        nodes[idx].hi.x1[s] = x1
+        nodes[idx].hi.y1[s] = y1
+        nodes[idx].val_hi[s] = v
+    }
+}
+
+fn get_val(nodes: List[Node], idx: u64, slot: u64) -> i32 {
+    if slot < 8 {
+        nodes[idx].val_lo[slot]
+    } else {
+        nodes[idx].val_hi[int.wrapping_sub(slot, 8)]
+    }
+}
+
+fn set_bbox(mut nodes: List[Node], idx: u64, slot: u64, b: Rect) {
+    if slot < 8 {
+        nodes[idx].lo.x0[slot] = b.x0
+        nodes[idx].lo.y0[slot] = b.y0
+        nodes[idx].lo.x1[slot] = b.x1
+        nodes[idx].lo.y1[slot] = b.y1
+    } else {
+        let s = int.wrapping_sub(slot, 8)
+        nodes[idx].hi.x0[s] = b.x0
+        nodes[idx].hi.y0[s] = b.y0
+        nodes[idx].hi.x1[s] = b.x1
+        nodes[idx].hi.y1[s] = b.y1
+    }
+}
+
+fn copy_slot(mut nodes: List[Node], idx: u64, dst: u64, src: u64) {
+    if src < 8 {
+        let x0 = nodes[idx].lo.x0[src]
+        let y0 = nodes[idx].lo.y0[src]
+        let x1 = nodes[idx].lo.x1[src]
+        let y1 = nodes[idx].lo.y1[src]
+        let v = nodes[idx].val_lo[src]
+        set_entry(mut nodes, idx, dst, x0, y0, x1, y1, v)
+    } else {
+        let s = int.wrapping_sub(src, 8)
+        let x0 = nodes[idx].hi.x0[s]
+        let y0 = nodes[idx].hi.y0[s]
+        let x1 = nodes[idx].hi.x1[s]
+        let y1 = nodes[idx].hi.y1[s]
+        let v = nodes[idx].val_hi[s]
+        set_entry(mut nodes, idx, dst, x0, y0, x1, y1, v)
+    }
+}
+
+fn strictly_inside_slot(nodes: List[Node], idx: u64, slot: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    if slot < 8 {
+        x0 > nodes[idx].lo.x0[slot]
+            && y0 > nodes[idx].lo.y0[slot]
+            && x1 < nodes[idx].lo.x1[slot]
+            && y1 < nodes[idx].lo.y1[slot]
+    } else {
+        let s = int.wrapping_sub(slot, 8)
+        x0 > nodes[idx].hi.x0[s]
+            && y0 > nodes[idx].hi.y0[s]
+            && x1 < nodes[idx].hi.x1[s]
+            && y1 < nodes[idx].hi.y1[s]
+    }
+}
+
+fn compute_node_bbox(nodes: List[Node], idx: u64, cnt: u64) -> Rect {
+    let mut bx0 = nodes[idx].lo.x0[0]
+    let mut by0 = nodes[idx].lo.y0[0]
+    let mut bx1 = nodes[idx].lo.x1[0]
+    let mut by1 = nodes[idx].lo.y1[0]
+    let lo_end = if cnt < 8 { cnt } else { 8 }
+    let mut i: u64 = 1
+    while i < lo_end {
+        let cx0 = nodes[idx].lo.x0[i]
+        let cy0 = nodes[idx].lo.y0[i]
+        let cx1 = nodes[idx].lo.x1[i]
+        let cy1 = nodes[idx].lo.y1[i]
+        if cx0 < bx0 { bx0 = cx0 }
+        if cy0 < by0 { by0 = cy0 }
+        if cx1 > bx1 { bx1 = cx1 }
+        if cy1 > by1 { by1 = cy1 }
+        i = int.wrapping_add(i, 1)
+    }
+    if cnt > 8 {
+        let hi_end = int.wrapping_sub(cnt, 8)
+        let mut j: u64 = 0
+        while j < hi_end {
+            let cx0 = nodes[idx].hi.x0[j]
+            let cy0 = nodes[idx].hi.y0[j]
+            let cx1 = nodes[idx].hi.x1[j]
+            let cy1 = nodes[idx].hi.y1[j]
+            if cx0 < bx0 { bx0 = cx0 }
+            if cy0 < by0 { by0 = cy0 }
+            if cx1 > bx1 { bx1 = cx1 }
+            if cy1 > by1 { by1 = cy1 }
+            j = int.wrapping_add(j, 1)
+        }
+    }
+    Rect(x0: bx0, y0: by0, x1: bx1, y1: by1)
+}
+
+fn expand_bbox(mut nodes: List[Node], idx: u64, slot: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    if slot < 8 {
+        let ox0 = nodes[idx].lo.x0[slot]
+        let oy0 = nodes[idx].lo.y0[slot]
+        let ox1 = nodes[idx].lo.x1[slot]
+        let oy1 = nodes[idx].lo.y1[slot]
+        let nx0 = min_i32(ox0, x0)
+        let ny0 = min_i32(oy0, y0)
+        let nx1 = max_i32(ox1, x1)
+        let ny1 = max_i32(oy1, y1)
+        if nx0 == ox0 && ny0 == oy0 && nx1 == ox1 && ny1 == oy1 {
+            return false
+        }
+        nodes[idx].lo.x0[slot] = nx0
+        nodes[idx].lo.y0[slot] = ny0
+        nodes[idx].lo.x1[slot] = nx1
+        nodes[idx].lo.y1[slot] = ny1
+        true
+    } else {
+        let s = int.wrapping_sub(slot, 8)
+        let ox0 = nodes[idx].hi.x0[s]
+        let oy0 = nodes[idx].hi.y0[s]
+        let ox1 = nodes[idx].hi.x1[s]
+        let oy1 = nodes[idx].hi.y1[s]
+        let nx0 = min_i32(ox0, x0)
+        let ny0 = min_i32(oy0, y0)
+        let nx1 = max_i32(ox1, x1)
+        let ny1 = max_i32(oy1, y1)
+        if nx0 == ox0 && ny0 == oy0 && nx1 == ox1 && ny1 == oy1 {
+            return false
+        }
+        nodes[idx].hi.x0[s] = nx0
+        nodes[idx].hi.y0[s] = ny0
+        nodes[idx].hi.x1[s] = nx1
+        nodes[idx].hi.y1[s] = ny1
+        true
+    }
+}
+
+fn replace_bbox_changed(mut nodes: List[Node], idx: u64, slot: u64, b: Rect) -> bool {
+    if slot < 8 {
+        let ox0 = nodes[idx].lo.x0[slot]
+        let oy0 = nodes[idx].lo.y0[slot]
+        let ox1 = nodes[idx].lo.x1[slot]
+        let oy1 = nodes[idx].lo.y1[slot]
+        if ox0 == b.x0 && oy0 == b.y0 && ox1 == b.x1 && oy1 == b.y1 {
+            return false
+        }
+        nodes[idx].lo.x0[slot] = b.x0
+        nodes[idx].lo.y0[slot] = b.y0
+        nodes[idx].lo.x1[slot] = b.x1
+        nodes[idx].lo.y1[slot] = b.y1
+        true
+    } else {
+        let s = int.wrapping_sub(slot, 8)
+        let ox0 = nodes[idx].hi.x0[s]
+        let oy0 = nodes[idx].hi.y0[s]
+        let ox1 = nodes[idx].hi.x1[s]
+        let oy1 = nodes[idx].hi.y1[s]
+        if ox0 == b.x0 && oy0 == b.y0 && ox1 == b.x1 && oy1 == b.y1 {
+            return false
+        }
+        nodes[idx].hi.x0[s] = b.x0
+        nodes[idx].hi.y0[s] = b.y0
+        nodes[idx].hi.x1[s] = b.x1
+        nodes[idx].hi.y1[s] = b.y1
+        true
+    }
+}
+
+// Branchless 16-lane containment mask (unused slots have x0 = SENTINEL_X0 > qx0).
+fn contains_mask_branchless(nodes: List[Node], idx: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let bad_lo = simd.lt(qx0, simd.from(nodes[idx].lo.x0))
+               | simd.lt(simd.from(nodes[idx].lo.x1), qx1)
+               | simd.lt(qy0, simd.from(nodes[idx].lo.y0))
+               | simd.lt(simd.from(nodes[idx].lo.y1), qy1)
+    let bad_hi = simd.lt(qx0, simd.from(nodes[idx].hi.x0))
+               | simd.lt(simd.from(nodes[idx].hi.x1), qx1)
+               | simd.lt(qy0, simd.from(nodes[idx].hi.y0))
+               | simd.lt(simd.from(nodes[idx].hi.y1), qy1)
+    ((~simd.bitmask(bad_lo)) & 0xFFu64) | (((~simd.bitmask(bad_hi)) & 0xFFu64) << 8u64)
+}
+
+fn contains_mask_counted(nodes: List[Node], idx: u64, cnt: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let bad_lo = simd.lt(qx0, simd.from(nodes[idx].lo.x0))
+               | simd.lt(simd.from(nodes[idx].lo.x1), qx1)
+               | simd.lt(qy0, simd.from(nodes[idx].lo.y0))
+               | simd.lt(simd.from(nodes[idx].lo.y1), qy1)
+    let mut mask = (~simd.bitmask(bad_lo)) & 0xFFu64
+    if cnt > 8 {
+        let bad_hi = simd.lt(qx0, simd.from(nodes[idx].hi.x0))
+                   | simd.lt(simd.from(nodes[idx].hi.x1), qx1)
+                   | simd.lt(qy0, simd.from(nodes[idx].hi.y0))
+                   | simd.lt(simd.from(nodes[idx].hi.y1), qy1)
+        mask |= ((~simd.bitmask(bad_hi)) & 0xFFu64) << 8u64
+    }
+    mask
+}
+
+fn has_degenerate_child(nodes: List[Node], idx: u64, cnt: u64) -> bool {
+    let d_lo = simd.eq(simd.from(nodes[idx].lo.x0), simd.from(nodes[idx].lo.x1))
+             | simd.eq(simd.from(nodes[idx].lo.y0), simd.from(nodes[idx].lo.y1))
+    let mut mask = simd.bitmask(d_lo)
+    if cnt > 8 {
+        let d_hi = simd.eq(simd.from(nodes[idx].hi.x0), simd.from(nodes[idx].hi.x1))
+                 | simd.eq(simd.from(nodes[idx].hi.y0), simd.from(nodes[idx].hi.y1))
+        mask |= simd.bitmask(d_hi) << 8u64
+    }
+    (mask & int.wrapping_sub(1u64 << cnt, 1u64)) != 0
+}
+
+fn choose_subtree(
+    nodes: List[Node],
+    idx: u64,
+    cnt: u64,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    non_degen: bool,
+    qx0: Simd[i32, 8],
+    qy0: Simd[i32, 8],
+    qx1: Simd[i32, 8],
+    qy1: Simd[i32, 8]
+) -> u64 {
+    let cm = contains_mask_branchless(nodes, idx, qx0, qy0, qx1, qy1)
+    if cm != 0 && (non_degen || !has_degenerate_child(nodes, idx, cnt)) {
+        if (cm & int.wrapping_sub(cm, 1u64)) == 0 {
+            return int.widen(int.trailing_zeros(cm))
+        }
+        let mut best_slot: u64 = 0
+        let mut best_area: i64 = 9223372036854775807i64
+        let mut m = cm
+        while m != 0 {
+            let slot: u64 = int.widen(int.trailing_zeros(m))
+            m &= int.wrapping_sub(m, 1u64)
+            let a = if slot < 8 {
+                rect_area(nodes[idx].lo.x0[slot], nodes[idx].lo.y0[slot], nodes[idx].lo.x1[slot], nodes[idx].lo.y1[slot])
+            } else {
+                let s = int.wrapping_sub(slot, 8)
+                rect_area(nodes[idx].hi.x0[s], nodes[idx].hi.y0[s], nodes[idx].hi.x1[s], nodes[idx].hi.y1[s])
+            }
+            if a < best_area {
+                best_area = a
+                best_slot = slot
+            }
+        }
+        return best_slot
+    }
+
+    let mut best_slot: u64 = 0
+    let mut best_enl: i64 = 9223372036854775807i64
+    let mut best_area: i64 = 9223372036854775807i64
+
+    let lo_end = if cnt < 8 { cnt } else { 8 }
+    let mut i: u64 = 0
+    while i < lo_end {
+        let cx0 = nodes[idx].lo.x0[i]
+        let cy0 = nodes[idx].lo.y0[i]
+        let cx1 = nodes[idx].lo.x1[i]
+        let cy1 = nodes[idx].lo.y1[i]
+        let old_a = rect_area(cx0, cy0, cx1, cy1)
+        let new_a = rect_area(min_i32(cx0, x0), min_i32(cy0, y0), max_i32(cx1, x1), max_i32(cy1, y1))
+        let enl = int.wrapping_sub(new_a, old_a)
+        if enl < best_enl || (enl == best_enl && old_a < best_area) {
+            best_enl = enl
+            best_area = old_a
+            best_slot = i
+        }
+        i = int.wrapping_add(i, 1)
+    }
+    if cnt > 8 {
+        let hi_end = int.wrapping_sub(cnt, 8)
+        let mut j: u64 = 0
+        while j < hi_end {
+            let cx0 = nodes[idx].hi.x0[j]
+            let cy0 = nodes[idx].hi.y0[j]
+            let cx1 = nodes[idx].hi.x1[j]
+            let cy1 = nodes[idx].hi.y1[j]
+            let old_a = rect_area(cx0, cy0, cx1, cy1)
+            let new_a = rect_area(min_i32(cx0, x0), min_i32(cy0, y0), max_i32(cx1, x1), max_i32(cy1, y1))
+            let enl = int.wrapping_sub(new_a, old_a)
+            if enl < best_enl || (enl == best_enl && old_a < best_area) {
+                best_enl = enl
+                best_area = old_a
+                best_slot = int.wrapping_add(j, 8)
+            }
+            j = int.wrapping_add(j, 1)
+        }
+    }
+    best_slot
+}
+
+fn split_node(mut t: RTree, node_idx: u32, nx0: i32, ny0: i32, nx1: i32, ny1: i32, nval: i32) -> SplitResult {
+    let idx: u64 = int.widen(node_idx)
+    let mut ex0: Inline[i32, 17] = [0i32; 17]
+    let mut ey0: Inline[i32, 17] = [0i32; 17]
+    let mut ex1: Inline[i32, 17] = [0i32; 17]
+    let mut ey1: Inline[i32, 17] = [0i32; 17]
+    let mut eval: Inline[i32, 17] = [0i32; 17]
+    let mut earea: Inline[i64, 17] = [0i64; 17]
+
+    let mut k: u64 = 0
+    while k < 8 {
+        let ax0 = t.nodes[idx].lo.x0[k]
+        let ay0 = t.nodes[idx].lo.y0[k]
+        let ax1 = t.nodes[idx].lo.x1[k]
+        let ay1 = t.nodes[idx].lo.y1[k]
+        ex0[k] = ax0
+        ey0[k] = ay0
+        ex1[k] = ax1
+        ey1[k] = ay1
+        eval[k] = t.nodes[idx].val_lo[k]
+        earea[k] = rect_area(ax0, ay0, ax1, ay1)
+
+        let k8 = int.wrapping_add(k, 8)
+        let bx0 = t.nodes[idx].hi.x0[k]
+        let by0 = t.nodes[idx].hi.y0[k]
+        let bx1 = t.nodes[idx].hi.x1[k]
+        let by1 = t.nodes[idx].hi.y1[k]
+        ex0[k8] = bx0
+        ey0[k8] = by0
+        ex1[k8] = bx1
+        ey1[k8] = by1
+        eval[k8] = t.nodes[idx].val_hi[k]
+        earea[k8] = rect_area(bx0, by0, bx1, by1)
+        k = int.wrapping_add(k, 1)
+    }
+    ex0[16] = nx0
+    ey0[16] = ny0
+    ex1[16] = nx1
+    ey1[16] = ny1
+    eval[16] = nval
+    earea[16] = rect_area(nx0, ny0, nx1, ny1)
+
+    // PickSeeds: maximize area(union(i, j)) - area(i) - area(j).
+    let mut seed1: u64 = 0
+    let mut seed2: u64 = 1
+    let mut best_d: i64 = MIN_I64
+    let mut i: u64 = 0
+    while i < 16 {
+        let ix0 = ex0[i]
+        let iy0 = ey0[i]
+        let ix1 = ex1[i]
+        let iy1 = ey1[i]
+        let ia = earea[i]
+        let mut j = int.wrapping_add(i, 1)
+        while j < 17 {
+            let ua = rect_area(min_i32(ix0, ex0[j]), min_i32(iy0, ey0[j]), max_i32(ix1, ex1[j]), max_i32(iy1, ey1[j]))
+            let d = int.wrapping_sub(int.wrapping_sub(ua, ia), earea[j])
+            if d > best_d {
+                best_d = d
+                seed1 = i
+                seed2 = j
+            }
+            j = int.wrapping_add(j, 1)
+        }
+        i = int.wrapping_add(i, 1)
+    }
+
+    let new_idx_u32 = alloc_node(mut t)
+    let new_idx: u64 = int.widen(new_idx_u32)
+
+    let mut g1x0 = ex0[seed1]
+    let mut g1y0 = ey0[seed1]
+    let mut g1x1 = ex1[seed1]
+    let mut g1y1 = ey1[seed1]
+    let mut g1_area = earea[seed1]
+    set_entry(mut t.nodes, idx, 0, g1x0, g1y0, g1x1, g1y1, eval[seed1])
+    let mut c1: u64 = 1
+
+    let mut g2x0 = ex0[seed2]
+    let mut g2y0 = ey0[seed2]
+    let mut g2x1 = ex1[seed2]
+    let mut g2y1 = ey1[seed2]
+    let mut g2_area = earea[seed2]
+    set_entry(mut t.nodes, new_idx, 0, g2x0, g2y0, g2x1, g2y1, eval[seed2])
+    let mut c2: u64 = 1
+
+    let mut rem: Inline[u64, 15] = [0u64; 15]
+    let mut d1_cache: Inline[i64, 15] = [0i64; 15]
+    let mut d2_cache: Inline[i64, 15] = [0i64; 15]
+    let mut rem_len: u64 = 0
+    let mut m: u64 = 0
+    while m < 17 {
+        if m != seed1 && m != seed2 {
+            let rx0 = ex0[m]
+            let ry0 = ey0[m]
+            let rx1 = ex1[m]
+            let ry1 = ey1[m]
+            rem[rem_len] = m
+            d1_cache[rem_len] = int.wrapping_sub(rect_area(min_i32(g1x0, rx0), min_i32(g1y0, ry0), max_i32(g1x1, rx1), max_i32(g1y1, ry1)), g1_area)
+            d2_cache[rem_len] = int.wrapping_sub(rect_area(min_i32(g2x0, rx0), min_i32(g2y0, ry0), max_i32(g2x1, rx1), max_i32(g2y1, ry1)), g2_area)
+            rem_len = int.wrapping_add(rem_len, 1)
+        }
+        m = int.wrapping_add(m, 1)
+    }
+
+    while rem_len > 0 {
+        if int.wrapping_add(c1, rem_len) == MIN_ENTRIES {
+            let mut r: u64 = 0
+            while r < rem_len {
+                let e = rem[r]
+                let rx0 = ex0[e]
+                let ry0 = ey0[e]
+                let rx1 = ex1[e]
+                let ry1 = ey1[e]
+                if rx0 < g1x0 { g1x0 = rx0 }
+                if ry0 < g1y0 { g1y0 = ry0 }
+                if rx1 > g1x1 { g1x1 = rx1 }
+                if ry1 > g1y1 { g1y1 = ry1 }
+                set_entry(mut t.nodes, idx, c1, rx0, ry0, rx1, ry1, eval[e])
+                c1 = int.wrapping_add(c1, 1)
+                r = int.wrapping_add(r, 1)
+            }
+            break
+        }
+        if int.wrapping_add(c2, rem_len) == MIN_ENTRIES {
+            let mut r: u64 = 0
+            while r < rem_len {
+                let e = rem[r]
+                let rx0 = ex0[e]
+                let ry0 = ey0[e]
+                let rx1 = ex1[e]
+                let ry1 = ey1[e]
+                if rx0 < g2x0 { g2x0 = rx0 }
+                if ry0 < g2y0 { g2y0 = ry0 }
+                if rx1 > g2x1 { g2x1 = rx1 }
+                if ry1 > g2y1 { g2y1 = ry1 }
+                set_entry(mut t.nodes, new_idx, c2, rx0, ry0, rx1, ry1, eval[e])
+                c2 = int.wrapping_add(c2, 1)
+                r = int.wrapping_add(r, 1)
+            }
+            break
+        }
+
+        let mut best_pos: u64 = 0
+        let mut best_diff: i64 = -1i64
+        let mut best_d1: i64 = 0
+        let mut best_d2: i64 = 0
+        let mut r: u64 = 0
+        while r < rem_len {
+            let d1 = d1_cache[r]
+            let d2 = d2_cache[r]
+            let diff = if d1 >= d2 { int.wrapping_sub(d1, d2) } else { int.wrapping_sub(d2, d1) }
+            if diff > best_diff {
+                best_diff = diff
+                best_pos = r
+                best_d1 = d1
+                best_d2 = d2
+            }
+            r = int.wrapping_add(r, 1)
+        }
+
+        let pick = rem[best_pos]
+        rem_len = int.wrapping_sub(rem_len, 1)
+        rem[best_pos] = rem[rem_len]
+        d1_cache[best_pos] = d1_cache[rem_len]
+        d2_cache[best_pos] = d2_cache[rem_len]
+
+        let go_first = if best_d1 != best_d2 {
+            best_d1 < best_d2
+        } else if g1_area != g2_area {
+            g1_area < g2_area
+        } else {
+            c1 <= c2
+        }
+
+        let px0 = ex0[pick]
+        let py0 = ey0[pick]
+        let px1 = ex1[pick]
+        let py1 = ey1[pick]
+        if go_first {
+            set_entry(mut t.nodes, idx, c1, px0, py0, px1, py1, eval[pick])
+            c1 = int.wrapping_add(c1, 1)
+            let nx0_1 = min_i32(g1x0, px0)
+            let ny0_1 = min_i32(g1y0, py0)
+            let nx1_1 = max_i32(g1x1, px1)
+            let ny1_1 = max_i32(g1y1, py1)
+            if nx0_1 != g1x0 || ny0_1 != g1y0 || nx1_1 != g1x1 || ny1_1 != g1y1 {
+                g1x0 = nx0_1
+                g1y0 = ny0_1
+                g1x1 = nx1_1
+                g1y1 = ny1_1
+                g1_area = rect_area(g1x0, g1y0, g1x1, g1y1)
+                let mut u: u64 = 0
+                while u < rem_len {
+                    let e = rem[u]
+                    d1_cache[u] = int.wrapping_sub(rect_area(min_i32(g1x0, ex0[e]), min_i32(g1y0, ey0[e]), max_i32(g1x1, ex1[e]), max_i32(g1y1, ey1[e])), g1_area)
+                    u = int.wrapping_add(u, 1)
+                }
+            }
+        } else {
+            set_entry(mut t.nodes, new_idx, c2, px0, py0, px1, py1, eval[pick])
+            c2 = int.wrapping_add(c2, 1)
+            let nx0_2 = min_i32(g2x0, px0)
+            let ny0_2 = min_i32(g2y0, py0)
+            let nx1_2 = max_i32(g2x1, px1)
+            let ny1_2 = max_i32(g2y1, py1)
+            if nx0_2 != g2x0 || ny0_2 != g2y0 || nx1_2 != g2x1 || ny1_2 != g2y1 {
+                g2x0 = nx0_2
+                g2y0 = ny0_2
+                g2x1 = nx1_2
+                g2y1 = ny1_2
+                g2_area = rect_area(g2x0, g2y0, g2x1, g2y1)
+                let mut u: u64 = 0
+                while u < rem_len {
+                    let e = rem[u]
+                    d2_cache[u] = int.wrapping_sub(rect_area(min_i32(g2x0, ex0[e]), min_i32(g2y0, ey0[e]), max_i32(g2x1, ex1[e]), max_i32(g2y1, ey1[e])), g2_area)
+                    u = int.wrapping_add(u, 1)
+                }
+            }
+        }
+    }
+
+    // Restore 1-store x0 sentinel on unused slots of node_idx (new_idx is already clean).
+    if c1 <= 8 {
+        let mut clr = c1
+        while clr < 8 {
+            t.nodes[idx].lo.x0[clr] = SENTINEL_X0
+            clr = int.wrapping_add(clr, 1)
+        }
+        t.nodes[idx].hi.x0 = [SENTINEL_X0; 8]
+    } else {
+        let mut clr = int.wrapping_sub(c1, 8)
+        while clr < 8 {
+            t.nodes[idx].hi.x0[clr] = SENTINEL_X0
+            clr = int.wrapping_add(clr, 1)
+        }
+    }
+
+    t.counts[idx] = int.truncate(c1)
+    t.counts[new_idx] = int.truncate(c2)
+    SplitResult(
+        b1: Rect(x0: g1x0, y0: g1y0, x1: g1x1, y1: g1y1),
+        b2: Rect(x0: g2x0, y0: g2y0, x1: g2x1, y1: g2y1),
+        new_node: new_idx_u32
+    )
+}
+
+fn insert_at_level(mut t: RTree, x0: i32, y0: i32, x1: i32, y1: i32, val: i32, target_level: u64) {
+    let mut path_node: Inline[u32, 16] = [0u32; 16]
+    let mut path_slot: Inline[u8, 16] = [0u8; 16]
+    let mut depth: u64 = 0
+
+    let qx0: Simd[i32, 8] = simd.splat(x0)
+    let qy0: Simd[i32, 8] = simd.splat(y0)
+    let qx1: Simd[i32, 8] = simd.splat(x1)
+    let qy1: Simd[i32, 8] = simd.splat(y1)
+    let non_degen = x0 < x1 && y0 < y1
+
+    let mut curr = t.root
+    let mut cur_level = int.wrapping_sub(t.tree_height, 1)
+    while cur_level > target_level {
+        let cidx: u64 = int.widen(curr)
+        let cnt: u64 = int.widen(t.counts[cidx])
+        let slot = choose_subtree(t.nodes, cidx, cnt, x0, y0, x1, y1, non_degen, qx0, qy0, qx1, qy1)
+        path_node[depth] = curr
+        path_slot[depth] = int.truncate(slot)
+        depth = int.wrapping_add(depth, 1)
+        curr = int.truncate(get_val(t.nodes, cidx, slot))
+        cur_level = int.wrapping_sub(cur_level, 1)
+    }
+
+    let leaf_idx: u64 = int.widen(curr)
+    let leaf_cnt: u64 = int.widen(t.counts[leaf_idx])
+    if leaf_cnt < MAX_ENTRIES {
+        set_entry(mut t.nodes, leaf_idx, leaf_cnt, x0, y0, x1, y1, val)
+        t.counts[leaf_idx] = int.truncate(int.wrapping_add(leaf_cnt, 1))
+        let mut d = depth
+        while d > 0 {
+            d = int.wrapping_sub(d, 1)
+            let p_idx: u64 = int.widen(path_node[d])
+            let p_slot: u64 = int.widen(path_slot[d])
+            if !expand_bbox(mut t.nodes, p_idx, p_slot, x0, y0, x1, y1) {
+                break
+            }
+        }
+        return
+    }
+
+    let mut sp = split_node(mut t, curr, x0, y0, x1, y1, val)
+    let mut d = depth
+    while d > 0 {
+        d = int.wrapping_sub(d, 1)
+        let p_u32 = path_node[d]
+        let p_idx: u64 = int.widen(p_u32)
+        let p_slot: u64 = int.widen(path_slot[d])
+        set_bbox(mut t.nodes, p_idx, p_slot, sp.b1)
+        let p_cnt: u64 = int.widen(t.counts[p_idx])
+        if p_cnt < MAX_ENTRIES {
+            set_entry(mut t.nodes, p_idx, p_cnt, sp.b2.x0, sp.b2.y0, sp.b2.x1, sp.b2.y1, int.truncate(sp.new_node))
+            t.counts[p_idx] = int.truncate(int.wrapping_add(p_cnt, 1))
+            while d > 0 {
+                d = int.wrapping_sub(d, 1)
+                let a_idx: u64 = int.widen(path_node[d])
+                let a_slot: u64 = int.widen(path_slot[d])
+                if !expand_bbox(mut t.nodes, a_idx, a_slot, x0, y0, x1, y1) {
+                    break
+                }
+            }
+            return
+        }
+        sp = split_node(mut t, p_u32, sp.b2.x0, sp.b2.y0, sp.b2.x1, sp.b2.y1, int.truncate(sp.new_node))
+    }
+
+    let new_root = alloc_node(mut t)
+    let nr_idx: u64 = int.widen(new_root)
+    set_entry(mut t.nodes, nr_idx, 0, sp.b1.x0, sp.b1.y0, sp.b1.x1, sp.b1.y1, int.truncate(t.root))
+    set_entry(mut t.nodes, nr_idx, 1, sp.b2.x0, sp.b2.y0, sp.b2.x1, sp.b2.y1, int.truncate(sp.new_node))
+    t.counts[nr_idx] = 2u8
+    t.root = new_root
+    t.tree_height = int.wrapping_add(t.tree_height, 1)
+}
+
+pub fn new() -> RTree {
+    let nodes: List[Node] = list.with_capacity(64)
+    let counts: List[u8] = list.with_capacity(64)
+    let free_list: List[u32] = list.new()
+    let reinsert_buf: List[ReinsertItem] = list.new()
+    let pq: List[QueueItem] = list.new()
+    let top_k: List[NearItem] = list.new()
+    RTree(
+        nodes: take nodes,
+        counts: take counts,
+        free_list: take free_list,
+        root: INVALID_NODE,
+        tree_height: 0,
+        entry_count: 0,
+        live_nodes: 0,
+        reinsert_buf: take reinsert_buf,
+        pq: take pq,
+        top_k: take top_k
+    )
+}
+
+pub fn insert(mut t: RTree, x0: i32, y0: i32, x1: i32, y1: i32, id: i32) {
+    if t.root == INVALID_NODE {
+        let root_id = alloc_node(mut t)
+        let ridx: u64 = int.widen(root_id)
+        set_entry(mut t.nodes, ridx, 0, x0, y0, x1, y1, id)
+        t.counts[ridx] = 1u8
+        t.root = root_id
+        t.tree_height = 1
+        t.entry_count = 1
+        return
+    }
+    insert_at_level(mut t, x0, y0, x1, y1, id, 0)
+    t.entry_count = int.wrapping_add(t.entry_count, 1)
+}
+
+pub fn remove(mut t: RTree, x0: i32, y0: i32, x1: i32, y1: i32, id: i32) -> bool {
+    if t.root == INVALID_NODE {
+        return false
+    }
+    let qx0: Simd[i32, 8] = simd.splat(x0)
+    let qy0: Simd[i32, 8] = simd.splat(y0)
+    let qx1: Simd[i32, 8] = simd.splat(x1)
+    let qy1: Simd[i32, 8] = simd.splat(y1)
+    let qid: Simd[i32, 8] = simd.splat(id)
+
+    let mut path_node: Inline[u32, 16] = [0u32; 16]
+    let mut path_slot: Inline[u8, 16] = [0u8; 16]
+    let mut path_mask: Inline[u16, 16] = [0u16; 16]
+    let mut depth: u64 = 0
+    let mut curr = t.root
+    let mut cur_level = int.wrapping_sub(t.tree_height, 1)
+    let mut found_slot: u64 = 0
+
+    loop {
+        let cidx: u64 = int.widen(curr)
+        let cnt: u64 = int.widen(t.counts[cidx])
+        if cur_level == 0 {
+            let m_lo = simd.bitmask(simd.eq(simd.from(t.nodes[cidx].val_lo), qid))
+            let m_hi = simd.bitmask(simd.eq(simd.from(t.nodes[cidx].val_hi), qid))
+            let id_mask = (m_lo | (m_hi << 8u64)) & int.wrapping_sub(1u64 << cnt, 1u64)
+            if id_mask != 0 {
+                let slot: u64 = int.widen(int.trailing_zeros(id_mask))
+                let rx0 = if slot < 8 { t.nodes[cidx].lo.x0[slot] } else { t.nodes[cidx].hi.x0[int.wrapping_sub(slot, 8)] }
+                let ry0 = if slot < 8 { t.nodes[cidx].lo.y0[slot] } else { t.nodes[cidx].hi.y0[int.wrapping_sub(slot, 8)] }
+                let rx1 = if slot < 8 { t.nodes[cidx].lo.x1[slot] } else { t.nodes[cidx].hi.x1[int.wrapping_sub(slot, 8)] }
+                let ry1 = if slot < 8 { t.nodes[cidx].lo.y1[slot] } else { t.nodes[cidx].hi.y1[int.wrapping_sub(slot, 8)] }
+                if rx0 == x0 && ry0 == y0 && rx1 == x1 && ry1 == y1 {
+                    found_slot = slot
+                    break
+                } else {
+                    return false
+                }
+            }
+        } else {
+            let mask = contains_mask_counted(t.nodes, cidx, cnt, qx0, qy0, qx1, qy1)
+            if mask != 0 {
+                let slot: u64 = int.widen(int.trailing_zeros(mask))
+                path_node[depth] = curr
+                path_slot[depth] = int.truncate(slot)
+                path_mask[depth] = int.truncate(mask & int.wrapping_sub(mask, 1u64))
+                depth = int.wrapping_add(depth, 1)
+                curr = int.truncate(get_val(t.nodes, cidx, slot))
+                cur_level = int.wrapping_sub(cur_level, 1)
+                continue
+            }
+        }
+
+        let mut resumed = false
+        while depth > 0 {
+            depth = int.wrapping_sub(depth, 1)
+            cur_level = int.wrapping_add(cur_level, 1)
+            let rem_mask: u64 = int.widen(path_mask[depth])
+            if rem_mask != 0 {
+                let slot: u64 = int.widen(int.trailing_zeros(rem_mask))
+                path_slot[depth] = int.truncate(slot)
+                path_mask[depth] = int.truncate(rem_mask & int.wrapping_sub(rem_mask, 1u64))
+                let pidx: u64 = int.widen(path_node[depth])
+                curr = int.truncate(get_val(t.nodes, pidx, slot))
+                depth = int.wrapping_add(depth, 1)
+                cur_level = int.wrapping_sub(cur_level, 1)
+                resumed = true
+                break
+            }
+        }
+        if !resumed {
+            return false
+        }
+    }
+
+    let lidx: u64 = int.widen(curr)
+    let new_lcnt: u64 = int.wrapping_sub(int.widen(t.counts[lidx]), 1u64)
+    if found_slot < new_lcnt {
+        copy_slot(mut t.nodes, lidx, found_slot, new_lcnt)
+    }
+    clear_x0(mut t.nodes, lidx, new_lcnt)
+    t.counts[lidx] = int.truncate(new_lcnt)
+    t.entry_count = int.wrapping_sub(t.entry_count, 1)
+
+    if depth == 0 {
+        if new_lcnt == 0 {
+            free_node(mut t, curr)
+            t.root = INVALID_NODE
+            t.tree_height = 0
+        }
+        return true
+    }
+
+    if new_lcnt >= MIN_ENTRIES {
+        let p_top = int.wrapping_sub(depth, 1)
+        let pidx: u64 = int.widen(path_node[p_top])
+        let pslot: u64 = int.widen(path_slot[p_top])
+        if strictly_inside_slot(t.nodes, pidx, pslot, x0, y0, x1, y1) {
+            return true
+        }
+    }
+
+    list.clear(mut t.reinsert_buf)
+    let mut cur_u32 = curr
+    let mut lvl: u32 = 0
+    let mut d = depth
+    while d > 0 {
+        d = int.wrapping_sub(d, 1)
+        let cidx: u64 = int.widen(cur_u32)
+        let cnt: u64 = int.widen(t.counts[cidx])
+        let p_u32 = path_node[d]
+        let p_idx: u64 = int.widen(p_u32)
+        let p_slot: u64 = int.widen(path_slot[d])
+
+        if cnt < MIN_ENTRIES {
+            let new_pcnt: u64 = int.wrapping_sub(int.widen(t.counts[p_idx]), 1u64)
+            if p_slot < new_pcnt {
+                copy_slot(mut t.nodes, p_idx, p_slot, new_pcnt)
+            }
+            clear_x0(mut t.nodes, p_idx, new_pcnt)
+            t.counts[p_idx] = int.truncate(new_pcnt)
+
+            let mut k: u64 = 0
+            while k < cnt {
+                list.push(
+                    mut t.reinsert_buf,
+                    ReinsertItem(
+                        x0: t.nodes[cidx].lo.x0[k],
+                        y0: t.nodes[cidx].lo.y0[k],
+                        x1: t.nodes[cidx].lo.x1[k],
+                        y1: t.nodes[cidx].lo.y1[k],
+                        val: t.nodes[cidx].val_lo[k],
+                        level: lvl
+                    )
+                )
+                k = int.wrapping_add(k, 1)
+            }
+            free_node(mut t, cur_u32)
+        } else {
+            let bbox = compute_node_bbox(t.nodes, cidx, cnt)
+            if !replace_bbox_changed(mut t.nodes, p_idx, p_slot, bbox) {
+                break
+            }
+        }
+        cur_u32 = p_u32
+        lvl = int.wrapping_add(lvl, 1u32)
+    }
+
+    let reinsert_count = list.len(t.reinsert_buf)
+    let mut r: u64 = 0
+    while r < reinsert_count {
+        let item = t.reinsert_buf[r]
+        insert_at_level(mut t, item.x0, item.y0, item.x1, item.y1, item.val, int.widen(item.level))
+        r = int.wrapping_add(r, 1)
+    }
+
+    while t.tree_height > 1 && t.counts[int.widen(t.root)] == 1u8 {
+        let old_root = t.root
+        let only_child: u32 = int.truncate(t.nodes[int.widen(old_root)].val_lo[0])
+        free_node(mut t, old_root)
+        t.root = only_child
+        t.tree_height = int.wrapping_sub(t.tree_height, 1)
+    }
+
+    true
+}
+
+fn intersect_mask_lo(nodes: List[Node], idx: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let disj = simd.lt(qx1, simd.from(nodes[idx].lo.x0))
+             | simd.lt(simd.from(nodes[idx].lo.x1), qx0)
+             | simd.lt(qy1, simd.from(nodes[idx].lo.y0))
+             | simd.lt(simd.from(nodes[idx].lo.y1), qy0)
+    (~simd.bitmask(disj)) & 0xFFu64
+}
+
+fn intersect_mask_hi(nodes: List[Node], idx: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let disj = simd.lt(qx1, simd.from(nodes[idx].hi.x0))
+             | simd.lt(simd.from(nodes[idx].hi.x1), qx0)
+             | simd.lt(qy1, simd.from(nodes[idx].hi.y0))
+             | simd.lt(simd.from(nodes[idx].hi.y1), qy0)
+    (~simd.bitmask(disj)) & 0xFFu64
+}
+
+fn inside_query_mask_lo(nodes: List[Node], idx: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let out = simd.lt(simd.from(nodes[idx].lo.x0), qx0)
+            | simd.lt(qx1, simd.from(nodes[idx].lo.x1))
+            | simd.lt(simd.from(nodes[idx].lo.y0), qy0)
+            | simd.lt(qy1, simd.from(nodes[idx].lo.y1))
+    (~simd.bitmask(out)) & 0xFFu64
+}
+
+fn inside_query_mask_hi(nodes: List[Node], idx: u64, qx0: Simd[i32, 8], qy0: Simd[i32, 8], qx1: Simd[i32, 8], qy1: Simd[i32, 8]) -> u64 {
+    let out = simd.lt(simd.from(nodes[idx].hi.x0), qx0)
+            | simd.lt(qx1, simd.from(nodes[idx].hi.x1))
+            | simd.lt(simd.from(nodes[idx].hi.y0), qy0)
+            | simd.lt(qy1, simd.from(nodes[idx].hi.y1))
+    (~simd.bitmask(out)) & 0xFFu64
+}
+
+fn emit_leaf_hits(nodes: List[Node], idx: u64, h_lo: u64, h_hi: u64, mut out_ids: List[i32], cap: u64, init_total: u64) -> u64 {
+    let mut total = init_total
+    let pop: u64 = int.widen(int.wrapping_add(int.count_ones(h_lo), int.count_ones(h_hi)))
+    if total >= cap {
+        return int.wrapping_add(total, pop)
+    }
+    if int.wrapping_add(total, pop) <= cap {
+        let mut ml = h_lo
+        while ml != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(ml))
+            out_ids[total] = nodes[idx].val_lo[bit]
+            total = int.wrapping_add(total, 1)
+            ml &= int.wrapping_sub(ml, 1u64)
+        }
+        let mut mh = h_hi
+        while mh != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(mh))
+            out_ids[total] = nodes[idx].val_hi[bit]
+            total = int.wrapping_add(total, 1)
+            mh &= int.wrapping_sub(mh, 1u64)
+        }
+        return total
+    }
+    let mut ml = h_lo
+    while ml != 0 && total < cap {
+        let bit: u64 = int.widen(int.trailing_zeros(ml))
+        out_ids[total] = nodes[idx].val_lo[bit]
+        total = int.wrapping_add(total, 1)
+        ml &= int.wrapping_sub(ml, 1u64)
+    }
+    let mut mh = h_hi
+    while mh != 0 && total < cap {
+        let bit: u64 = int.widen(int.trailing_zeros(mh))
+        out_ids[total] = nodes[idx].val_hi[bit]
+        total = int.wrapping_add(total, 1)
+        mh &= int.wrapping_sub(mh, 1u64)
+    }
+    int.wrapping_add(init_total, pop)
+}
+
+fn collect_leaf(nodes: List[Node], counts: List[u8], idx: u64, mut out_ids: List[i32], cap: u64, init_total: u64) -> u64 {
+    let cnt: u64 = int.widen(counts[idx])
+    let mut total = init_total
+    if total >= cap {
+        return int.wrapping_add(total, cnt)
+    }
+    let lo_end = if cnt < 8 { cnt } else { 8 }
+    if int.wrapping_add(total, cnt) <= cap {
+        let mut i: u64 = 0
+        while i < lo_end {
+            out_ids[total] = nodes[idx].val_lo[i]
+            total = int.wrapping_add(total, 1)
+            i = int.wrapping_add(i, 1)
+        }
+        if cnt > 8 {
+            let hi_end = int.wrapping_sub(cnt, 8)
+            let mut j: u64 = 0
+            while j < hi_end {
+                out_ids[total] = nodes[idx].val_hi[j]
+                total = int.wrapping_add(total, 1)
+                j = int.wrapping_add(j, 1)
+            }
+        }
+        return total
+    }
+    let mut i: u64 = 0
+    while i < lo_end && total < cap {
+        out_ids[total] = nodes[idx].val_lo[i]
+        total = int.wrapping_add(total, 1)
+        i = int.wrapping_add(i, 1)
+    }
+    if cnt > 8 && total < cap {
+        let hi_end = int.wrapping_sub(cnt, 8)
+        let mut j: u64 = 0
+        while j < hi_end && total < cap {
+            out_ids[total] = nodes[idx].val_hi[j]
+            total = int.wrapping_add(total, 1)
+            j = int.wrapping_add(j, 1)
+        }
+    }
+    int.wrapping_add(init_total, cnt)
+}
+
+fn collect_subtree(nodes: List[Node], counts: List[u8], idx: u64, lvl: u32, mut out_ids: List[i32], cap: u64, init_total: u64) -> u64 {
+    if lvl == 0 {
+        return collect_leaf(nodes, counts, idx, mut out_ids, cap, init_total)
+    }
+    let mut total = init_total
+    let cnt: u64 = int.widen(counts[idx])
+    let lo_end = if cnt < 8 { cnt } else { 8 }
+    if lvl == 1 {
+        let mut i: u64 = 0
+        while i < lo_end {
+            let child: u32 = int.truncate(nodes[idx].val_lo[i])
+            total = collect_leaf(nodes, counts, int.widen(child), mut out_ids, cap, total)
+            i = int.wrapping_add(i, 1)
+        }
+        if cnt > 8 {
+            let hi_end = int.wrapping_sub(cnt, 8)
+            let mut j: u64 = 0
+            while j < hi_end {
+                let child: u32 = int.truncate(nodes[idx].val_hi[j])
+                total = collect_leaf(nodes, counts, int.widen(child), mut out_ids, cap, total)
+                j = int.wrapping_add(j, 1)
+            }
+        }
+        return total
+    }
+    let next_lvl = int.wrapping_sub(lvl, 1u32)
+    let mut i: u64 = 0
+    while i < lo_end {
+        let child: u32 = int.truncate(nodes[idx].val_lo[i])
+        total = collect_subtree(nodes, counts, int.widen(child), next_lvl, mut out_ids, cap, total)
+        i = int.wrapping_add(i, 1)
+    }
+    if cnt > 8 {
+        let hi_end = int.wrapping_sub(cnt, 8)
+        let mut j: u64 = 0
+        while j < hi_end {
+            let child: u32 = int.truncate(nodes[idx].val_hi[j])
+            total = collect_subtree(nodes, counts, int.widen(child), next_lvl, mut out_ids, cap, total)
+            j = int.wrapping_add(j, 1)
+        }
+    }
+    total
+}
+
+fn search_small_iter(
+    nodes: List[Node],
+    root: u32,
+    root_lvl: u32,
+    qx0: Simd[i32, 8],
+    qy0: Simd[i32, 8],
+    qx1: Simd[i32, 8],
+    qy1: Simd[i32, 8],
+    mut out_ids: List[i32],
+    cap: u64
+) -> u64 {
+    let mut total: u64 = 0
+    if root_lvl == 0 {
+        let ridx: u64 = int.widen(root)
+        let h_lo = intersect_mask_lo(nodes, ridx, qx0, qy0, qx1, qy1)
+        let h_hi = intersect_mask_hi(nodes, ridx, qx0, qy0, qx1, qy1)
+        if (h_lo | h_hi) != 0 {
+            total = emit_leaf_hits(nodes, ridx, h_lo, h_hi, mut out_ids, cap, 0)
+        }
+        return total
+    }
+
+    // 96-byte per-depth bitmask stack with tail-call descent and inline lvl==1 leaf scan.
+    let mut st_node: Inline[u32, 16] = [0u32; 16]
+    let mut st_mask: Inline[u16, 16] = [0u16; 16]
+    let mut sp: u64 = 0
+    let mut idx: u64 = int.widen(root)
+    let mut lvl = root_lvl
+
+    loop {
+        let h_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        let h_hi = intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1)
+        if lvl == 1 {
+            let mut ml = h_lo
+            while ml != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(ml))
+                ml &= int.wrapping_sub(ml, 1u64)
+                let child_u32: u32 = int.truncate(nodes[idx].val_lo[bit])
+                let lidx: u64 = int.widen(child_u32)
+                let lh_lo = intersect_mask_lo(nodes, lidx, qx0, qy0, qx1, qy1)
+                let lh_hi = intersect_mask_hi(nodes, lidx, qx0, qy0, qx1, qy1)
+                if (lh_lo | lh_hi) != 0 {
+                    total = emit_leaf_hits(nodes, lidx, lh_lo, lh_hi, mut out_ids, cap, total)
+                }
+            }
+            let mut mh = h_hi
+            while mh != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(mh))
+                mh &= int.wrapping_sub(mh, 1u64)
+                let child_u32: u32 = int.truncate(nodes[idx].val_hi[bit])
+                let lidx: u64 = int.widen(child_u32)
+                let lh_lo = intersect_mask_lo(nodes, lidx, qx0, qy0, qx1, qy1)
+                let lh_hi = intersect_mask_hi(nodes, lidx, qx0, qy0, qx1, qy1)
+                if (lh_lo | lh_hi) != 0 {
+                    total = emit_leaf_hits(nodes, lidx, lh_lo, lh_hi, mut out_ids, cap, total)
+                }
+            }
+        } else {
+            let hits = h_lo | (h_hi << 8u64)
+            if hits != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(hits))
+                let rest = hits & int.wrapping_sub(hits, 1u64)
+                if rest != 0 {
+                    let idx32: u32 = int.truncate(idx)
+                    st_node[sp] = (idx32 << LEVEL_BITS) | lvl
+                    st_mask[sp] = int.truncate(rest)
+                    sp = int.wrapping_add(sp, 1)
+                }
+                let child: u32 = int.truncate(get_val(nodes, idx, bit))
+                idx = int.widen(child)
+                lvl = int.wrapping_sub(lvl, 1u32)
+                continue
+            }
+        }
+
+        if sp == 0 {
+            break
+        }
+        let top = int.wrapping_sub(sp, 1)
+        let rem: u64 = int.widen(st_mask[top])
+        let bit: u64 = int.widen(int.trailing_zeros(rem))
+        let rest = rem & int.wrapping_sub(rem, 1u64)
+        let packed = st_node[top]
+        if rest == 0 {
+            sp = top
+        } else {
+            st_mask[top] = int.truncate(rest)
+        }
+        let pidx: u64 = int.widen(packed >> LEVEL_BITS)
+        lvl = int.wrapping_sub(packed & LEVEL_MASK, 1u32)
+        let child: u32 = int.truncate(get_val(nodes, pidx, bit))
+        idx = int.widen(child)
+    }
+    total
+}
+
+fn search_large_iter(
+    nodes: List[Node],
+    counts: List[u8],
+    root: u32,
+    root_lvl: u32,
+    qx0: Simd[i32, 8],
+    qy0: Simd[i32, 8],
+    qx1: Simd[i32, 8],
+    qy1: Simd[i32, 8],
+    mut out_ids: List[i32],
+    cap: u64
+) -> u64 {
+    let mut total: u64 = 0
+    if root_lvl == 0 {
+        let ridx: u64 = int.widen(root)
+        let h_lo = intersect_mask_lo(nodes, ridx, qx0, qy0, qx1, qy1)
+        let h_hi = intersect_mask_hi(nodes, ridx, qx0, qy0, qx1, qy1)
+        if (h_lo | h_hi) != 0 {
+            total = emit_leaf_hits(nodes, ridx, h_lo, h_hi, mut out_ids, cap, 0)
+        }
+        return total
+    }
+
+    let mut stack: Inline[u32, 160] = [0u32; 160]
+    let mut sp: u64 = 1
+    stack[0] = (root << LEVEL_BITS) | root_lvl
+
+    while sp > 0 {
+        sp = int.wrapping_sub(sp, 1)
+        let packed = stack[sp]
+        let idx: u64 = int.widen(packed >> LEVEL_BITS)
+        let lvl = packed & LEVEL_MASK
+        let cnt: u64 = int.widen(counts[idx])
+        let h_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        let h_hi = if cnt > 8 { intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1) } else { 0u64 }
+        if (h_lo | h_hi) == 0 {
+            continue
+        }
+        if lvl == 1 {
+            if h_lo != 0 {
+                let full_lo = inside_query_mask_lo(nodes, idx, qx0, qy0, qx1, qy1) & h_lo
+                let mut part_lo = h_lo & (~full_lo)
+                while part_lo != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(part_lo))
+                    part_lo &= int.wrapping_sub(part_lo, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_lo[bit])
+                    let lidx: u64 = int.widen(child)
+                    let lh_lo = intersect_mask_lo(nodes, lidx, qx0, qy0, qx1, qy1)
+                    let lh_hi = intersect_mask_hi(nodes, lidx, qx0, qy0, qx1, qy1)
+                    if (lh_lo | lh_hi) != 0 {
+                        total = emit_leaf_hits(nodes, lidx, lh_lo, lh_hi, mut out_ids, cap, total)
+                    }
+                }
+                let mut fm = full_lo
+                while fm != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(fm))
+                    fm &= int.wrapping_sub(fm, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_lo[bit])
+                    total = collect_leaf(nodes, counts, int.widen(child), mut out_ids, cap, total)
+                }
+            }
+            if h_hi != 0 {
+                let full_hi = inside_query_mask_hi(nodes, idx, qx0, qy0, qx1, qy1) & h_hi
+                let mut part_hi = h_hi & (~full_hi)
+                while part_hi != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(part_hi))
+                    part_hi &= int.wrapping_sub(part_hi, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_hi[bit])
+                    let lidx: u64 = int.widen(child)
+                    let lh_lo = intersect_mask_lo(nodes, lidx, qx0, qy0, qx1, qy1)
+                    let lh_hi = intersect_mask_hi(nodes, lidx, qx0, qy0, qx1, qy1)
+                    if (lh_lo | lh_hi) != 0 {
+                        total = emit_leaf_hits(nodes, lidx, lh_lo, lh_hi, mut out_ids, cap, total)
+                    }
+                }
+                let mut fm = full_hi
+                while fm != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(fm))
+                    fm &= int.wrapping_sub(fm, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_hi[bit])
+                    total = collect_leaf(nodes, counts, int.widen(child), mut out_ids, cap, total)
+                }
+            }
+        } else {
+            let next_lvl = int.wrapping_sub(lvl, 1u32)
+            if h_lo != 0 {
+                let full_lo = inside_query_mask_lo(nodes, idx, qx0, qy0, qx1, qy1) & h_lo
+                let mut part_lo = h_lo & (~full_lo)
+                while part_lo != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(part_lo))
+                    part_lo &= int.wrapping_sub(part_lo, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_lo[bit])
+                    stack[sp] = (child << LEVEL_BITS) | next_lvl
+                    sp = int.wrapping_add(sp, 1)
+                }
+                let mut fm = full_lo
+                while fm != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(fm))
+                    fm &= int.wrapping_sub(fm, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_lo[bit])
+                    total = collect_subtree(nodes, counts, int.widen(child), next_lvl, mut out_ids, cap, total)
+                }
+            }
+            if h_hi != 0 {
+                let full_hi = inside_query_mask_hi(nodes, idx, qx0, qy0, qx1, qy1) & h_hi
+                let mut part_hi = h_hi & (~full_hi)
+                while part_hi != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(part_hi))
+                    part_hi &= int.wrapping_sub(part_hi, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_hi[bit])
+                    stack[sp] = (child << LEVEL_BITS) | next_lvl
+                    sp = int.wrapping_add(sp, 1)
+                }
+                let mut fm = full_hi
+                while fm != 0 {
+                    let bit: u64 = int.widen(int.trailing_zeros(fm))
+                    fm &= int.wrapping_sub(fm, 1u64)
+                    let child: u32 = int.truncate(nodes[idx].val_hi[bit])
+                    total = collect_subtree(nodes, counts, int.widen(child), next_lvl, mut out_ids, cap, total)
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn search(t: RTree, x0: i32, y0: i32, x1: i32, y1: i32, mut out_ids: List[i32]) -> u64 {
+    if t.root == INVALID_NODE {
+        return 0
+    }
+    let cap = list.len(out_ids)
+    let qx0: Simd[i32, 8] = simd.splat(x0)
+    let qy0: Simd[i32, 8] = simd.splat(y0)
+    let qx1: Simd[i32, 8] = simd.splat(x1)
+    let qy1: Simd[i32, 8] = simd.splat(y1)
+    let root_lvl: u32 = int.truncate(int.wrapping_sub(t.tree_height, 1))
+    if int.wrapping_sub(x1, x0) > 16384 && int.wrapping_sub(y1, y0) > 16384 {
+        search_large_iter(t.nodes, t.counts, t.root, root_lvl, qx0, qy0, qx1, qy1, mut out_ids, cap)
+    } else {
+        search_small_iter(t.nodes, t.root, root_lvl, qx0, qy0, qx1, qy1, mut out_ids, cap)
+    }
+}
+
+fn scan_leaf_1(nodes: List[Node], counts: List[u8], idx: u64, px: i32, py: i32, mut st: NearOne) {
+    let mut cand_lo: u64 = 0
+    let mut cand_hi: u64 = 0
+    if st.has_best {
+        let qx0: Simd[i32, 8] = simd.splat(int.wrapping_sub(px, st.rad))
+        let qy0: Simd[i32, 8] = simd.splat(int.wrapping_sub(py, st.rad))
+        let qx1: Simd[i32, 8] = simd.splat(int.wrapping_add(px, st.rad))
+        let qy1: Simd[i32, 8] = simd.splat(int.wrapping_add(py, st.rad))
+        cand_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        cand_hi = intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1)
+    } else {
+        let cnt: u64 = int.widen(counts[idx])
+        let all = int.wrapping_sub(1u64 << cnt, 1u64)
+        cand_lo = all & 0xFFu64
+        cand_hi = all >> 8u64
+    }
+    let mut shrank = false
+    while cand_lo != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+        cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].lo.x0[i], nodes[idx].lo.y0[i], nodes[idx].lo.x1[i], nodes[idx].lo.y1[i])
+        let eid = nodes[idx].val_lo[i]
+        if !st.has_best || d < st.best_dist || (d == st.best_dist && eid < st.best_id) {
+            if !st.has_best || d < st.best_dist { shrank = true }
+            st.has_best = true
+            st.best_dist = d
+            st.best_id = eid
+        }
+    }
+    while cand_hi != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+        cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].hi.x0[i], nodes[idx].hi.y0[i], nodes[idx].hi.x1[i], nodes[idx].hi.y1[i])
+        let eid = nodes[idx].val_hi[i]
+        if !st.has_best || d < st.best_dist || (d == st.best_dist && eid < st.best_id) {
+            if !st.has_best || d < st.best_dist { shrank = true }
+            st.has_best = true
+            st.best_dist = d
+            st.best_id = eid
+        }
+    }
+    if shrank {
+        st.rad = dist_radius_bound(st.best_dist)
+    }
+}
+
+fn nearest_dfs_1(nodes: List[Node], counts: List[u8], idx: u64, lvl: u32, px: i32, py: i32, mut st: NearOne) {
+    if lvl == 0 {
+        scan_leaf_1(nodes, counts, idx, px, py, mut st)
+        return
+    }
+    let mut cand_lo: u64 = 0
+    let mut cand_hi: u64 = 0
+    if st.has_best {
+        let qx0: Simd[i32, 8] = simd.splat(int.wrapping_sub(px, st.rad))
+        let qy0: Simd[i32, 8] = simd.splat(int.wrapping_sub(py, st.rad))
+        let qx1: Simd[i32, 8] = simd.splat(int.wrapping_add(px, st.rad))
+        let qy1: Simd[i32, 8] = simd.splat(int.wrapping_add(py, st.rad))
+        cand_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        cand_hi = intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1)
+    } else {
+        let cnt: u64 = int.widen(counts[idx])
+        let all = int.wrapping_sub(1u64 << cnt, 1u64)
+        cand_lo = all & 0xFFu64
+        cand_hi = all >> 8u64
+    }
+    let combined = cand_lo | (cand_hi << 8u64)
+    if combined == 0 {
+        return
+    }
+    let next_lvl = int.wrapping_sub(lvl, 1u32)
+    // Single surviving child fast path: skip sorting array allocation.
+    if (combined & int.wrapping_sub(combined, 1u64)) == 0 {
+        let slot: u64 = int.widen(int.trailing_zeros(combined))
+        let d = if slot < 8 {
+            point_rect_dist(px, py, nodes[idx].lo.x0[slot], nodes[idx].lo.y0[slot], nodes[idx].lo.x1[slot], nodes[idx].lo.y1[slot])
+        } else {
+            let s = int.wrapping_sub(slot, 8)
+            point_rect_dist(px, py, nodes[idx].hi.x0[s], nodes[idx].hi.y0[s], nodes[idx].hi.x1[s], nodes[idx].hi.y1[s])
+        }
+        if !st.has_best || d <= st.best_dist {
+            let child: u32 = int.truncate(get_val(nodes, idx, slot))
+            if next_lvl == 0 {
+                scan_leaf_1(nodes, counts, int.widen(child), px, py, mut st)
+            } else {
+                nearest_dfs_1(nodes, counts, int.widen(child), next_lvl, px, py, mut st)
+            }
+        }
+        return
+    }
+
+    let mut cdist: Inline[u64, 16] = [0u64; 16]
+    let mut cnode: Inline[u32, 16] = [0u32; 16]
+    let mut m: u64 = 0
+    while cand_lo != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+        cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].lo.x0[i], nodes[idx].lo.y0[i], nodes[idx].lo.x1[i], nodes[idx].lo.y1[i])
+        if !st.has_best || d <= st.best_dist {
+            let child: u32 = int.truncate(nodes[idx].val_lo[i])
+            let mut pos = m
+            while pos > 0 && cdist[int.wrapping_sub(pos, 1)] > d {
+                let prev = int.wrapping_sub(pos, 1)
+                cdist[pos] = cdist[prev]
+                cnode[pos] = cnode[prev]
+                pos = prev
+            }
+            cdist[pos] = d
+            cnode[pos] = child
+            m = int.wrapping_add(m, 1)
+        }
+    }
+    while cand_hi != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+        cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].hi.x0[i], nodes[idx].hi.y0[i], nodes[idx].hi.x1[i], nodes[idx].hi.y1[i])
+        if !st.has_best || d <= st.best_dist {
+            let child: u32 = int.truncate(nodes[idx].val_hi[i])
+            let mut pos = m
+            while pos > 0 && cdist[int.wrapping_sub(pos, 1)] > d {
+                let prev = int.wrapping_sub(pos, 1)
+                cdist[pos] = cdist[prev]
+                cnode[pos] = cnode[prev]
+                pos = prev
+            }
+            cdist[pos] = d
+            cnode[pos] = child
+            m = int.wrapping_add(m, 1)
+        }
+    }
+
+    let mut j: u64 = 0
+    if next_lvl == 0 {
+        while j < m {
+            if st.has_best && cdist[j] > st.best_dist { break }
+            scan_leaf_1(nodes, counts, int.widen(cnode[j]), px, py, mut st)
+            j = int.wrapping_add(j, 1)
+        }
+    } else {
+        while j < m {
+            if st.has_best && cdist[j] > st.best_dist { break }
+            nearest_dfs_1(nodes, counts, int.widen(cnode[j]), next_lvl, px, py, mut st)
+            j = int.wrapping_add(j, 1)
+        }
+    }
+}
+
+fn inline_greater(da: u64, ia: i32, db: u64, ib: i32) -> bool {
+    da > db || (da == db && ia > ib)
+}
+
+fn top8_insert(mut st: NearTop8, d: u64, eid: i32) -> bool {
+    if !st.full {
+        let mut p = st.h_len
+        st.h_len = int.wrapping_add(st.h_len, 1)
+        while p > 0 {
+            let par = int.wrapping_sub(p, 1) >> 1u64
+            if !inline_greater(d, eid, st.h_dist[par], st.h_id[par]) { break }
+            st.h_dist[p] = st.h_dist[par]
+            st.h_id[p] = st.h_id[par]
+            p = par
+        }
+        st.h_dist[p] = d
+        st.h_id[p] = eid
+        if st.h_len == st.k {
+            st.full = true
+            st.cutoff_dist = st.h_dist[0]
+            st.cutoff_id = st.h_id[0]
+            return true
+        }
+        return false
+    }
+    if d < st.cutoff_dist || (d == st.cutoff_dist && eid < st.cutoff_id) {
+        let prev_dist = st.cutoff_dist
+        let k = st.k
+        let mut p: u64 = 0
+        loop {
+            let left = int.wrapping_add(p << 1u64, 1)
+            if left >= k { break }
+            let right = int.wrapping_add(left, 1)
+            let mut best = left
+            if right < k && inline_greater(st.h_dist[right], st.h_id[right], st.h_dist[left], st.h_id[left]) {
+                best = right
+            }
+            if !inline_greater(st.h_dist[best], st.h_id[best], d, eid) { break }
+            st.h_dist[p] = st.h_dist[best]
+            st.h_id[p] = st.h_id[best]
+            p = best
+        }
+        st.h_dist[p] = d
+        st.h_id[p] = eid
+        st.cutoff_dist = st.h_dist[0]
+        st.cutoff_id = st.h_id[0]
+        return st.cutoff_dist < prev_dist
+    }
+    false
+}
+
+fn scan_leaf_8(nodes: List[Node], counts: List[u8], idx: u64, px: i32, py: i32, mut st: NearTop8) {
+    let mut cand_lo: u64 = 0
+    let mut cand_hi: u64 = 0
+    if st.full {
+        let qx0: Simd[i32, 8] = simd.splat(int.wrapping_sub(px, st.rad))
+        let qy0: Simd[i32, 8] = simd.splat(int.wrapping_sub(py, st.rad))
+        let qx1: Simd[i32, 8] = simd.splat(int.wrapping_add(px, st.rad))
+        let qy1: Simd[i32, 8] = simd.splat(int.wrapping_add(py, st.rad))
+        cand_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        cand_hi = intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1)
+    } else {
+        let cnt: u64 = int.widen(counts[idx])
+        let all = int.wrapping_sub(1u64 << cnt, 1u64)
+        cand_lo = all & 0xFFu64
+        cand_hi = all >> 8u64
+    }
+    let mut shrank = false
+    while cand_lo != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+        cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].lo.x0[i], nodes[idx].lo.y0[i], nodes[idx].lo.x1[i], nodes[idx].lo.y1[i])
+        if !st.full || d <= st.cutoff_dist {
+            if top8_insert(mut st, d, nodes[idx].val_lo[i]) { shrank = true }
+        }
+    }
+    while cand_hi != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+        cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].hi.x0[i], nodes[idx].hi.y0[i], nodes[idx].hi.x1[i], nodes[idx].hi.y1[i])
+        if !st.full || d <= st.cutoff_dist {
+            if top8_insert(mut st, d, nodes[idx].val_hi[i]) { shrank = true }
+        }
+    }
+    if shrank {
+        st.rad = dist_radius_bound(st.cutoff_dist)
+    }
+}
+
+fn nearest_dfs_8(nodes: List[Node], counts: List[u8], idx: u64, lvl: u32, px: i32, py: i32, mut st: NearTop8) {
+    if lvl == 0 {
+        scan_leaf_8(nodes, counts, idx, px, py, mut st)
+        return
+    }
+    let mut cand_lo: u64 = 0
+    let mut cand_hi: u64 = 0
+    if st.full {
+        let qx0: Simd[i32, 8] = simd.splat(int.wrapping_sub(px, st.rad))
+        let qy0: Simd[i32, 8] = simd.splat(int.wrapping_sub(py, st.rad))
+        let qx1: Simd[i32, 8] = simd.splat(int.wrapping_add(px, st.rad))
+        let qy1: Simd[i32, 8] = simd.splat(int.wrapping_add(py, st.rad))
+        cand_lo = intersect_mask_lo(nodes, idx, qx0, qy0, qx1, qy1)
+        cand_hi = intersect_mask_hi(nodes, idx, qx0, qy0, qx1, qy1)
+    } else {
+        let cnt: u64 = int.widen(counts[idx])
+        let all = int.wrapping_sub(1u64 << cnt, 1u64)
+        cand_lo = all & 0xFFu64
+        cand_hi = all >> 8u64
+    }
+    let combined = cand_lo | (cand_hi << 8u64)
+    if combined == 0 {
+        return
+    }
+    let next_lvl = int.wrapping_sub(lvl, 1u32)
+    if (combined & int.wrapping_sub(combined, 1u64)) == 0 {
+        let slot: u64 = int.widen(int.trailing_zeros(combined))
+        let d = if slot < 8 {
+            point_rect_dist(px, py, nodes[idx].lo.x0[slot], nodes[idx].lo.y0[slot], nodes[idx].lo.x1[slot], nodes[idx].lo.y1[slot])
+        } else {
+            let s = int.wrapping_sub(slot, 8)
+            point_rect_dist(px, py, nodes[idx].hi.x0[s], nodes[idx].hi.y0[s], nodes[idx].hi.x1[s], nodes[idx].hi.y1[s])
+        }
+        if !st.full || d <= st.cutoff_dist {
+            let child: u32 = int.truncate(get_val(nodes, idx, slot))
+            if next_lvl == 0 {
+                scan_leaf_8(nodes, counts, int.widen(child), px, py, mut st)
+            } else {
+                nearest_dfs_8(nodes, counts, int.widen(child), next_lvl, px, py, mut st)
+            }
+        }
+        return
+    }
+
+    let mut cdist: Inline[u64, 16] = [0u64; 16]
+    let mut cnode: Inline[u32, 16] = [0u32; 16]
+    let mut m: u64 = 0
+    while cand_lo != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+        cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].lo.x0[i], nodes[idx].lo.y0[i], nodes[idx].lo.x1[i], nodes[idx].lo.y1[i])
+        if !st.full || d <= st.cutoff_dist {
+            let child: u32 = int.truncate(nodes[idx].val_lo[i])
+            let mut pos = m
+            while pos > 0 && cdist[int.wrapping_sub(pos, 1)] > d {
+                let prev = int.wrapping_sub(pos, 1)
+                cdist[pos] = cdist[prev]
+                cnode[pos] = cnode[prev]
+                pos = prev
+            }
+            cdist[pos] = d
+            cnode[pos] = child
+            m = int.wrapping_add(m, 1)
+        }
+    }
+    while cand_hi != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+        cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+        let d = point_rect_dist(px, py, nodes[idx].hi.x0[i], nodes[idx].hi.y0[i], nodes[idx].hi.x1[i], nodes[idx].hi.y1[i])
+        if !st.full || d <= st.cutoff_dist {
+            let child: u32 = int.truncate(nodes[idx].val_hi[i])
+            let mut pos = m
+            while pos > 0 && cdist[int.wrapping_sub(pos, 1)] > d {
+                let prev = int.wrapping_sub(pos, 1)
+                cdist[pos] = cdist[prev]
+                cnode[pos] = cnode[prev]
+                pos = prev
+            }
+            cdist[pos] = d
+            cnode[pos] = child
+            m = int.wrapping_add(m, 1)
+        }
+    }
+
+    let mut j: u64 = 0
+    if next_lvl == 0 {
+        while j < m {
+            if st.full && cdist[j] > st.cutoff_dist { break }
+            scan_leaf_8(nodes, counts, int.widen(cnode[j]), px, py, mut st)
+            j = int.wrapping_add(j, 1)
+        }
+    } else {
+        while j < m {
+            if st.full && cdist[j] > st.cutoff_dist { break }
+            nearest_dfs_8(nodes, counts, int.widen(cnode[j]), next_lvl, px, py, mut st)
+            j = int.wrapping_add(j, 1)
+        }
+    }
+}
+
+// 4-ary min-heap fallback for k > 8.
+fn pq_push(mut pq: List[QueueItem], dist: u64, node_level: u32) {
+    let mut i = list.len(pq)
+    let item = QueueItem(dist: dist, node_level: node_level)
+    list.push(mut pq, item)
+    while i > 0 {
+        let parent = int.wrapping_sub(i, 1) >> 2u64
+        if pq[parent].dist <= dist { break }
+        pq[i] = pq[parent]
+        i = parent
+    }
+    pq[i] = item
+}
+
+fn pq_pop(mut pq: List[QueueItem]) -> QueueItem {
+    let top = pq[0]
+    let last_idx = int.wrapping_sub(list.len(pq), 1)
+    let last = pq[last_idx]
+    list.truncate(mut pq, last_idx)
+    if last_idx > 0 {
+        let mut i: u64 = 0
+        loop {
+            let c0 = int.wrapping_add(i << 2u64, 1)
+            if c0 >= last_idx { break }
+            let mut best_c = c0
+            let mut best_d = pq[c0].dist
+            let c_end = if int.wrapping_add(c0, 4) < last_idx { int.wrapping_add(c0, 4) } else { last_idx }
+            let mut c = int.wrapping_add(c0, 1)
+            while c < c_end {
+                let cd = pq[c].dist
+                if cd < best_d {
+                    best_d = cd
+                    best_c = c
+                }
+                c = int.wrapping_add(c, 1)
+            }
+            if last.dist <= best_d { break }
+            pq[i] = pq[best_c]
+            i = best_c
+        }
+        pq[i] = last
+    }
+    top
+}
+
+fn near_greater(a: NearItem, b: NearItem) -> bool {
+    a.dist > b.dist || (a.dist == b.dist && a.id > b.id)
+}
+
+fn topk_push(mut h: List[NearItem], item: NearItem) {
+    let mut i = list.len(h)
+    list.push(mut h, item)
+    while i > 0 {
+        let parent = int.wrapping_sub(i, 1) >> 1u64
+        if !near_greater(item, h[parent]) { break }
+        h[i] = h[parent]
+        i = parent
+    }
+    h[i] = item
+}
+
+fn topk_sift_down(mut h: List[NearItem], item: NearItem, n: u64) {
+    let mut i: u64 = 0
+    loop {
+        let left = int.wrapping_add(i << 1u64, 1)
+        if left >= n { break }
+        let right = int.wrapping_add(left, 1)
+        let mut best = left
+        if right < n && near_greater(h[right], h[left]) { best = right }
+        if !near_greater(h[best], item) { break }
+        h[i] = h[best]
+        i = best
+    }
+    h[i] = item
+}
+
+pub fn nearest(mut t: RTree, x: i32, y: i32, k: u64, mut out_ids: List[i32]) -> u64 {
+    if k == 0 || t.root == INVALID_NODE {
+        return 0
+    }
+    let root_lvl: u32 = int.truncate(int.wrapping_sub(t.tree_height, 1))
+    if k == 1 {
+        let mut st = NearOne(best_dist: MAX_DIST, best_id: MAX_I32, rad: MAX_I32, has_best: false)
+        nearest_dfs_1(t.nodes, t.counts, int.widen(t.root), root_lvl, x, y, mut st)
+        out_ids[0] = st.best_id
+        return 1
+    }
+    if k <= 8 {
+        let mut st = NearTop8(
+            h_dist: [0u64; 8],
+            h_id: [0i32; 8],
+            h_len: 0,
+            k: k,
+            cutoff_dist: MAX_DIST,
+            cutoff_id: MAX_I32,
+            rad: MAX_I32,
+            full: false
+        )
+        nearest_dfs_8(t.nodes, t.counts, int.widen(t.root), root_lvl, x, y, mut st)
+        let mut rem = st.h_len
+        while rem > 0 {
+            rem = int.wrapping_sub(rem, 1)
+            out_ids[rem] = st.h_id[0]
+            if rem > 0 {
+                let ld = st.h_dist[rem]
+                let li = st.h_id[rem]
+                let mut p: u64 = 0
+                loop {
+                    let left = int.wrapping_add(p << 1u64, 1)
+                    if left >= rem { break }
+                    let right = int.wrapping_add(left, 1)
+                    let mut best = left
+                    if right < rem && inline_greater(st.h_dist[right], st.h_id[right], st.h_dist[left], st.h_id[left]) {
+                        best = right
+                    }
+                    if !inline_greater(st.h_dist[best], st.h_id[best], ld, li) { break }
+                    st.h_dist[p] = st.h_dist[best]
+                    st.h_id[p] = st.h_id[best]
+                    p = best
+                }
+                st.h_dist[p] = ld
+                st.h_id[p] = li
+            }
+        }
+        return st.h_len
+    }
+
+    list.clear(mut t.pq)
+    list.clear(mut t.top_k)
+
+    let mut full = false
+    let mut cutoff_dist: u64 = MAX_DIST
+    let mut cutoff_id: i32 = MAX_I32
+    let mut qx0: Simd[i32, 8] = simd.splat(MIN_I32)
+    let mut qy0: Simd[i32, 8] = simd.splat(MIN_I32)
+    let mut qx1: Simd[i32, 8] = simd.splat(MAX_I32)
+    let mut qy1: Simd[i32, 8] = simd.splat(MAX_I32)
+
+    pq_push(mut t.pq, 0, (t.root << LEVEL_BITS) | root_lvl)
+
+    while list.len(t.pq) > 0 {
+        let cur = pq_pop(mut t.pq)
+        if full && cur.dist > cutoff_dist { break }
+        let idx: u64 = int.widen(cur.node_level >> LEVEL_BITS)
+        let lvl = cur.node_level & LEVEL_MASK
+
+        let mut cand_lo: u64 = 0
+        let mut cand_hi: u64 = 0
+        if full {
+            cand_lo = intersect_mask_lo(t.nodes, idx, qx0, qy0, qx1, qy1)
+            cand_hi = intersect_mask_hi(t.nodes, idx, qx0, qy0, qx1, qy1)
+        } else {
+            let cnt: u64 = int.widen(t.counts[idx])
+            let all = int.wrapping_sub(1u64 << cnt, 1u64)
+            cand_lo = all & 0xFFu64
+            cand_hi = all >> 8u64
+        }
+
+        if lvl == 0 {
+            let mut shrank = false
+            while cand_lo != 0 {
+                let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+                cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+                let d = point_rect_dist(x, y, t.nodes[idx].lo.x0[i], t.nodes[idx].lo.y0[i], t.nodes[idx].lo.x1[i], t.nodes[idx].lo.y1[i])
+                let eid = t.nodes[idx].val_lo[i]
+                if !full {
+                    topk_push(mut t.top_k, NearItem(dist: d, id: eid))
+                    if list.len(t.top_k) == k {
+                        full = true
+                        cutoff_dist = t.top_k[0].dist
+                        cutoff_id = t.top_k[0].id
+                        shrank = true
+                    }
+                } else if d < cutoff_dist || (d == cutoff_dist && eid < cutoff_id) {
+                    let prev_dist = cutoff_dist
+                    topk_sift_down(mut t.top_k, NearItem(dist: d, id: eid), k)
+                    cutoff_dist = t.top_k[0].dist
+                    cutoff_id = t.top_k[0].id
+                    if cutoff_dist < prev_dist { shrank = true }
+                }
+            }
+            while cand_hi != 0 {
+                let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+                cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+                let d = point_rect_dist(x, y, t.nodes[idx].hi.x0[i], t.nodes[idx].hi.y0[i], t.nodes[idx].hi.x1[i], t.nodes[idx].hi.y1[i])
+                let eid = t.nodes[idx].val_hi[i]
+                if !full {
+                    topk_push(mut t.top_k, NearItem(dist: d, id: eid))
+                    if list.len(t.top_k) == k {
+                        full = true
+                        cutoff_dist = t.top_k[0].dist
+                        cutoff_id = t.top_k[0].id
+                        shrank = true
+                    }
+                } else if d < cutoff_dist || (d == cutoff_dist && eid < cutoff_id) {
+                    let prev_dist = cutoff_dist
+                    topk_sift_down(mut t.top_k, NearItem(dist: d, id: eid), k)
+                    cutoff_dist = t.top_k[0].dist
+                    cutoff_id = t.top_k[0].id
+                    if cutoff_dist < prev_dist { shrank = true }
+                }
+            }
+            if shrank {
+                let rad = dist_radius_bound(cutoff_dist)
+                qx0 = simd.splat(int.wrapping_sub(x, rad))
+                qy0 = simd.splat(int.wrapping_sub(y, rad))
+                qx1 = simd.splat(int.wrapping_add(x, rad))
+                qy1 = simd.splat(int.wrapping_add(y, rad))
+            }
+        } else {
+            let next_lvl = int.wrapping_sub(lvl, 1u32)
+            while cand_lo != 0 {
+                let i: u64 = int.widen(int.trailing_zeros(cand_lo))
+                cand_lo &= int.wrapping_sub(cand_lo, 1u64)
+                let d = point_rect_dist(x, y, t.nodes[idx].lo.x0[i], t.nodes[idx].lo.y0[i], t.nodes[idx].lo.x1[i], t.nodes[idx].lo.y1[i])
+                if !full || d <= cutoff_dist {
+                    let child: u32 = int.truncate(t.nodes[idx].val_lo[i])
+                    pq_push(mut t.pq, d, (child << LEVEL_BITS) | next_lvl)
+                }
+            }
+            while cand_hi != 0 {
+                let i: u64 = int.widen(int.trailing_zeros(cand_hi))
+                cand_hi &= int.wrapping_sub(cand_hi, 1u64)
+                let d = point_rect_dist(x, y, t.nodes[idx].hi.x0[i], t.nodes[idx].hi.y0[i], t.nodes[idx].hi.x1[i], t.nodes[idx].hi.y1[i])
+                if !full || d <= cutoff_dist {
+                    let child: u32 = int.truncate(t.nodes[idx].val_hi[i])
+                    pq_push(mut t.pq, d, (child << LEVEL_BITS) | next_lvl)
+                }
+            }
+        }
+    }
+
+    let count = list.len(t.top_k)
+    let mut rem = count
+    while rem > 0 {
+        rem = int.wrapping_sub(rem, 1)
+        out_ids[rem] = t.top_k[0].id
+        if rem > 0 {
+            let last = t.top_k[rem]
+            topk_sift_down(mut t.top_k, last, rem)
+        }
+    }
+    count
+}
+
+pub fn len(t: RTree) -> u64 {
+    t.entry_count
+}
+
+pub fn height(t: RTree) -> u64 {
+    t.tree_height
+}
+
+pub fn node_count(t: RTree) -> u64 {
+    t.live_nodes
+}

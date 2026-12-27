@@ -1,0 +1,940 @@
+// R-tree benchmark driver. Workload generation and verification follow the Rust driver.
+const FOLD_INIT: u64 = 0xCBF29CE484222325u64
+
+fn mix64(input: u64) -> u64 {
+    let a = int.wrapping_add(input, 0x9E3779B97F4A7C15u64)
+    let b = int.wrapping_mul(a ^ (a >> 30), 0xBF58476D1CE4E5B9u64)
+    let c = int.wrapping_mul(b ^ (b >> 27), 0x94D049BB133111EBu64)
+    c ^ (c >> 31)
+}
+
+fn rnd(salt: u64, j: u64) -> u64 {
+    mix64(int.wrapping_add(mix64(salt), j))
+}
+
+fn fold(h: u64, x: u64) -> u64 {
+    int.wrapping_mul(h ^ x, 0x100000001B3u64)
+}
+
+fn b2u(b: bool) -> u64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+fn bench_fail(case_name: String, n: u64, msg: String) -> Never {
+    let mut text = string.new()
+    string.push(mut text, "FAIL ")
+    string.push(mut text, case_name)
+    string.push(mut text, " n=")
+    string.push(mut text, "\(n)")
+    string.push(mut text, ": ")
+    string.push(mut text, msg)
+    fail(take text)
+}
+
+type BenchResult {
+    ops: u64,
+    ns: u64,
+    checksum: u64,
+    verify: u64
+}
+
+const W: i64 = 1048576
+
+const MAX_ID: i32 = 2147483647
+
+const CLUSTERS: u64 = 4096
+
+const HOLE_PITCH: i64 = 131072
+
+const HOLE_SIDE: i64 = 16384
+
+const HOLE_OFF: i64 = (HOLE_PITCH - HOLE_SIDE) / 2
+
+type Rect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32
+}
+
+type Entry {
+    rect: Rect,
+    id: i32
+}
+
+type Checksum {
+    lo: u32,
+    hi: u32
+}
+
+fn id_of(i: u64) -> i32 {
+    int.truncate((int.wrapping_mul(i, 0x9E3779B1u64) & 0x3FFFFFFFu64) << 1)
+}
+
+fn idmix(a: u32) -> u32 {
+    int.wrapping_mul(a, 0x9E3779B1u32)
+}
+
+fn take_set(mut sum: Checksum, j: u64, ids: List[i32], count: u64) {
+    let mut s: u32 = 0
+    let mut x: u32 = 0
+    for i in 0u64 .. count {
+        let bits: u32 = int.truncate(ids[i])
+        s = int.wrapping_add(s, idmix(bits))
+        x ^= bits
+    }
+    sum.lo = int.wrapping_add(sum.lo, s ^ int.truncate(j))
+    sum.hi = int.wrapping_add(sum.hi, int.wrapping_add(x, int.truncate(count)))
+}
+
+fn take_list(mut sum: Checksum, j: u64, ids: List[i32], count: u64) {
+    for i in 0u64 .. count {
+        let bits: u32 = int.truncate(ids[i])
+        sum.lo = int.wrapping_add(sum.lo, idmix(bits ^ int.truncate(i)))
+        sum.hi = int.wrapping_add(sum.hi, bits ^ int.truncate(j))
+    }
+    sum.hi = int.wrapping_add(sum.hi, int.truncate(count))
+}
+
+fn halves(sum: Checksum) -> u64 {
+    let hi: u64 = int.widen(sum.hi)
+    let lo: u64 = int.widen(sum.lo)
+    (hi << 32) | lo
+}
+
+fn record_remove(mut sum: Checksum, j: u64, ok: bool) {
+    sum.lo = int.wrapping_add(
+        sum.lo,
+        if ok {
+            int.truncate(j)
+        } else {
+            1
+        },
+    )
+    sum.hi = int.wrapping_add(
+        sum.hi,
+        if ok {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+// Exact floor(sqrt(v)) for v < 2^62.
+fn isqrt(v: u64) -> u64 {
+    let mut lo: u64 = 0
+    let mut hi: u64 = 1u64 << 31
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if mid * mid <= v {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+fn side_for(per: u64, n: u64) -> i64 {
+    clamp(int.truncate(isqrt(int.wrapping_mul(per, 1u64 << 40) / n)), 1, W)
+}
+
+fn coord_rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+    Rect(x0: int.narrow(x0), y0: int.narrow(y0), x1: int.narrow(x1), y1: int.narrow(y1))
+}
+
+fn point_rect(x: i64, y: i64) -> Rect {
+    coord_rect(x, y, x, y)
+}
+
+// Only the last hole starting at or before hi can overlap [lo, hi].
+fn hole_axis(lo: i64, hi: i64) -> bool {
+    if hi < HOLE_OFF {
+        return false
+    }
+    let start = (hi - HOLE_OFF) / HOLE_PITCH * HOLE_PITCH + HOLE_OFF
+    lo <= start + HOLE_SIDE - 1
+}
+
+fn make_rect(cx: i64, cy: i64, w: i64, h: i64) -> Rect {
+    let mut x0 = clamp(cx - w / 2, 0, W - 1)
+    let mut x1 = order.min(x0 + w, W - 1)
+    let y0 = clamp(cy - h / 2, 0, W - 1)
+    let y1 = order.min(y0 + h, W - 1)
+    if hole_axis(x0, x1) && hole_axis(y0, y1) {
+        x0 += HOLE_SIDE + w
+        x1 = order.min(x0 + w, W - 1)
+    }
+    coord_rect(x0, y0, x1, y1)
+}
+
+// 70% near a cluster centre, 30% uniform.
+fn sample_point(r: u64) -> (i64, i64) {
+    let b = mix64(r)
+    let width: u64 = int.truncate(W)
+    if r % 10 < 7 {
+        let c = rnd(1, (r >> 8) % CLUSTERS)
+        let spread = 2048u64 << ((c >> 40) % 5)
+        let d = mix64(b)
+        let base_x: i64 = int.truncate(c % width)
+        let base_y: i64 = int.truncate((c >> 20) % width)
+        let dx1: i64 = int.truncate(b % spread)
+        let dx2: i64 = int.truncate((b >> 32) % spread)
+        let dy1: i64 = int.truncate(d % spread)
+        let dy2: i64 = int.truncate((d >> 32) % spread)
+        (clamp(base_x + dx1 - dx2, 0, W - 1), clamp(base_y + dy1 - dy2, 0, W - 1))
+    } else {
+        (int.truncate(b % width), int.truncate((b >> 32) % width))
+    }
+}
+
+fn gen_entries(count: u64) -> List[Entry] {
+    let mut entries: List[Entry] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let r = rnd(2, i)
+        let a = mix64(r)
+        let rect = if i > 0 && (r >> 40) % 100 == 0 {
+            entries[(r >> 48) % i].rect
+        } else {
+            let kind = r % 1000
+            let width_limit: u64 = if kind < 200 {
+                1
+            } else if kind < 900 {
+                128
+            } else if kind < 998 {
+                1024
+            } else {
+                16384
+            }
+            let (cx, cy) = sample_point(mix64(a))
+            make_rect(cx, cy, int.truncate(a % width_limit), int.truncate((a >> 16) % width_limit))
+        }
+        list.push(mut entries, Entry(rect: rect, id: id_of(i)))
+    }
+    take entries
+}
+
+fn insert_entry(mut t: rtree.RTree, e: Entry) {
+    rtree.insert(mut t, e.rect.x0, e.rect.y0, e.rect.x1, e.rect.y1, e.id)
+}
+
+fn remove_entry(mut t: rtree.RTree, e: Entry) -> bool {
+    rtree.remove(mut t, e.rect.x0, e.rect.y0, e.rect.x1, e.rect.y1, e.id)
+}
+
+fn insert_all(mut t: rtree.RTree, entries: List[Entry], count: u64) {
+    for i in 0u64 .. count {
+        insert_entry(mut t, entries[i])
+    }
+}
+
+fn make_window(r: u64, s: i64) -> Rect {
+    let (px, py) = sample_point(r)
+    let a = mix64(r ^ 0x5555555555555555u64)
+    let width_limit: u64 = int.truncate(s + 1)
+    let dw: i64 = int.truncate(a % width_limit)
+    let dh: i64 = int.truncate((a >> 32) % width_limit)
+    let w = s / 2 + dw
+    let h = s / 2 + dh
+    let x0 = clamp(px - w / 2, 0, W - 1)
+    let y0 = clamp(py - h / 2, 0, W - 1)
+    coord_rect(x0, y0, order.min(x0 + w, W - 1), order.min(y0 + h, W - 1))
+}
+
+fn make_miss(r: u64) -> Rect {
+    let a = mix64(r)
+    let hx: i64 = int.truncate(r % 8)
+    let hy: i64 = int.truncate((r >> 3) % 8)
+    let half: u64 = int.truncate(HOLE_SIDE / 2)
+    let dw: i64 = int.truncate(a % half)
+    let dh: i64 = int.truncate((a >> 16) % half)
+    let w = 1 + dw
+    let h = 1 + dh
+    let dx: i64 = int.truncate((a >> 32) % (int.truncate(HOLE_SIDE - w) : u64))
+    let dy: i64 = int.truncate((a >> 48) % (int.truncate(HOLE_SIDE - h) : u64))
+    let x0 = hx * HOLE_PITCH + HOLE_OFF + dx
+    let y0 = hy * HOLE_PITCH + HOLE_OFF + dy
+    coord_rect(x0, y0, x0 + w - 1, y0 + h - 1)
+}
+
+fn stab_point(r: u64, entries: List[Entry], n: u64) -> Rect {
+    let e = entries[r % n].rect
+    let a = mix64(r)
+    let width: u32 = int.truncate(e.x1 - e.x0 + 1)
+    let height: u32 = int.truncate(e.y1 - e.y0 + 1)
+    let dx: i32 = int.truncate(a % int.widen(width))
+    let dy: i32 = int.truncate((a >> 32) % int.widen(height))
+    let px = e.x0 + dx
+    let py = e.y0 + dy
+    Rect(x0: px, y0: py, x1: px, y1: py)
+}
+
+fn morton(x: u64, y: u64) -> u64 {
+    let mut z: u64 = 0
+    for b in 0u64 .. 20u64 {
+        z |= ((x >> b) & 1) << (2 * b)
+        z |= ((y >> b) & 1) << (2 * b + 1)
+    }
+    z
+}
+
+fn zero_ids(count: u64) -> List[i32] {
+    let mut ids: List[i32] = list.with_capacity(count)
+    list.fill(mut ids, count, 0i32)
+    take ids
+}
+
+fn search(t: rtree.RTree, q: Rect, mut out: List[i32]) -> u64 {
+    rtree.search(t, q.x0, q.y0, q.x1, q.y1, mut out)
+}
+
+// Check the bounds for nodes with 16 entries at most, 6 at least except at
+// the root, and at least two children at an internal root.
+fn check_shape(case_name: String, n: u64, t: rtree.RTree) {
+    let len = rtree.len(t)
+    let ht = rtree.height(t)
+    let nc = rtree.node_count(t)
+    if len == 0 {
+        if ht != 0 {
+            bench_fail(case_name, n, "height() of an empty tree must be 0")
+        }
+        if nc != 0 {
+            bench_fail(case_name, n, "node_count() of an empty tree must be 0")
+        }
+        return
+    }
+    let mut hmin: u64 = 1
+    let mut cap: u64 = 16
+    while cap < len {
+        cap = int.wrapping_mul(cap, 16u64)
+        hmin += 1
+    }
+    let mut hmax: u64 = 1
+    let mut need: u64 = 12
+    while need <= len {
+        need = int.wrapping_mul(need, 6u64)
+        hmax += 1
+    }
+    if ht < hmin || ht > hmax {
+        bench_fail(case_name, n, "height() is outside the bounds for len()")
+    }
+    let mut nodes_lo: u64 = 0
+    let mut below = len
+    loop {
+        below = (below + 15) / 16
+        nodes_lo += below
+        if below <= 1 {
+            break
+        }
+    }
+    let mut nodes_hi: u64 = 1
+    below = len / 6
+    while below > 0 {
+        nodes_hi += below
+        below /= 6
+    }
+    if nc < nodes_lo || nc > nodes_hi {
+        bench_fail(case_name, n, "node_count() is outside the bounds for len()")
+    }
+}
+
+fn fold_set(h: u64, ids: List[i32], count: u64) -> u64 {
+    let mut s: u64 = 0
+    let mut x: u64 = 0
+    for i in 0u64 .. count {
+        let bits: u32 = int.truncate(ids[i])
+        let e = mix64(int.widen(bits))
+        s = int.wrapping_add(s, e)
+        x ^= e
+    }
+    fold(fold(fold(h, count), s), x)
+}
+
+fn fold_near(h: u64, ids: List[i32], count: u64) -> u64 {
+    let mut hash = fold(h, count)
+    for i in 0u64 .. count {
+        let bits: u32 = int.truncate(ids[i])
+        hash = fold(hash, int.widen(bits))
+    }
+    hash
+}
+
+fn search_fold(
+    case_name: String,
+    n: u64,
+    t: rtree.RTree,
+    mut h: u64,
+    mut buf: List[i32],
+    q: Rect,
+) -> u64 {
+    let got = search(t, q, mut buf)
+    if got > rtree.len(t) {
+        bench_fail(case_name, n, "search() reports more matches than len()")
+    }
+    h = fold_set(h, buf, got)
+    got
+}
+
+fn edge_entries() -> Inline[Entry, 6] {
+    [
+        Entry(rect: point_rect(0, 0), id: 1),
+        Entry(rect: point_rect(W - 1, W - 1), id: MAX_ID),
+        Entry(rect: coord_rect(0, 0, W - 1, W - 1), id: 3),
+        Entry(rect: coord_rect(5, 100, 5, 900000), id: 5),
+        Entry(rect: coord_rect(777777, 333333, 777800, 333400), id: 7),
+        Entry(rect: coord_rect(777777, 333333, 777800, 333400), id: 9),
+    ]
+}
+
+fn id_present(ids: List[i32], id: i32) -> bool {
+    let mut lo: u64 = 0
+    let mut hi = list.len(ids)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ids[mid] < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < list.len(ids) && ids[lo] == id
+}
+
+fn verify_full(case_name: String, n: u64, mut t: rtree.RTree) -> u64 {
+    let len = rtree.len(t)
+    let mut h = fold(FOLD_INIT, len)
+    check_shape(case_name, n, t)
+    let mut buf = zero_ids(len + 16)
+    let whole = coord_rect(0, 0, W - 1, W - 1)
+    let got = search_fold(case_name, n, t, mut h, mut buf, whole)
+    if got != len {
+        bench_fail(case_name, n, "a search of the whole domain disagrees with len()")
+    }
+    let mut all: List[i32] = list.with_capacity(len)
+    list.append(mut all, list.slice(buf, 0, len))
+    list.sort(mut all, order.compare)
+    for i in 1u64 .. len {
+        if all[i] == all[i - 1] {
+            bench_fail(case_name, n, "a search reports the same id twice")
+        }
+    }
+
+    // A List of length zero has no writable elements, even with spare capacity.
+    let mut empty: List[i32] = list.with_capacity(1)
+    if search(t, whole, mut empty) != len || list.len(empty) != 0 {
+        bench_fail(case_name, n, "search() with cap 0 must write nothing and return the total")
+    }
+    if len >= 3 {
+        let mut small = zero_ids(3)
+        if search(t, whole, mut small) != len {
+            bench_fail(case_name, n, "search() with a small cap must still return the total")
+        }
+        for i in 0u64 .. 3u64 {
+            if !id_present(all, small[i])
+                || (i > 0 && small[i] == small[0])
+                || (i > 1 && small[i] == small[1]) {
+                bench_fail(
+                    case_name,
+                    n,
+                    "search() with a small cap must write distinct ids of the answer",
+                )
+            }
+        }
+    }
+    for ty in 0i64 .. 8i64 {
+        for tx in 0i64 .. 8i64 {
+            let side = W / 8
+            let _ = search_fold(
+                case_name,
+                n,
+                t,
+                mut h,
+                mut buf,
+                coord_rect(tx * side, ty * side, tx * side + side - 1, ty * side + side - 1),
+            )
+        }
+    }
+    let sides: Inline[i64, 3] = [side_for(2, n), side_for(100, n), side_for(1000, n)]
+    for j in 0u64 .. 48u64 {
+        let _ = search_fold(case_name, n, t, mut h, mut buf, make_window(rnd(20, j), sides[j % 3]))
+    }
+    for j in 0u64 .. 32u64 {
+        let (px, py) = sample_point(rnd(21, j))
+        let _ = search_fold(case_name, n, t, mut h, mut buf, point_rect(px, py))
+    }
+    for j in 0u64 .. 8u64 {
+        let _ = search_fold(case_name, n, t, mut h, mut buf, make_miss(rnd(22, j)))
+    }
+
+    let mut near = zero_ids(32)
+    for j in 0u64 .. 24u64 {
+        let (px, py) = sample_point(rnd(23, j))
+        let k: u64 = if j % 3 == 0 {
+            1
+        } else if j % 3 == 1 {
+            8
+        } else {
+            17
+        }
+        let count = rtree.nearest(mut t, int.narrow(px), int.narrow(py), k, mut near)
+        if count != order.min(k, len) {
+            bench_fail(case_name, n, "nearest() must return min(k, len()) ids")
+        }
+        h = fold_near(h, near, count)
+    }
+    if rtree.nearest(mut t, 0, 0, 0, mut near) != 0 {
+        bench_fail(case_name, n, "nearest() with k = 0 must return 0")
+    }
+
+    let edges = edge_entries()
+    for e in edges {
+        insert_entry(mut t, e)
+    }
+    h = fold(h, rtree.len(t))
+    check_shape(case_name, n, t)
+    let mut big = zero_ids(len + 32)
+    let _ = search_fold(case_name, n, t, mut h, mut big, point_rect(0, 0))
+    let _ = search_fold(case_name, n, t, mut h, mut big, point_rect(W - 1, W - 1))
+    let _ = search_fold(case_name, n, t, mut h, mut big, edges[4].rect)
+    let _ = search_fold(case_name, n, t, mut h, mut big, point_rect(5, 900000))
+    let _ = search_fold(case_name, n, t, mut h, mut big, coord_rect(0, 950000, 4, 1000000))
+    let _ = search_fold(case_name, n, t, mut h, mut big, coord_rect(6, 0, 6, 99))
+    let corner: i32 = int.narrow(W - 1)
+    let corner_count = rtree.nearest(mut t, corner, corner, 3, mut near)
+    h = fold_near(h, near, corner_count)
+    let tie_count = rtree.nearest(mut t, 777790, 333350, 2, mut near)
+    h = fold_near(h, near, tie_count)
+
+    // Wrong id, wrong rectangle, matching entry, and the already removed entry.
+    h = fold(h, b2u(rtree.remove(mut t, 0, 0, 0, 0, 3)))
+    h = fold(h, b2u(rtree.remove(mut t, 0, 0, 0, 1, 1)))
+    h = fold(h, b2u(remove_entry(mut t, edges[0])))
+    h = fold(h, b2u(remove_entry(mut t, edges[0])))
+    h = fold(h, b2u(remove_entry(mut t, edges[4])))
+    let _ = search_fold(case_name, n, t, mut h, mut big, edges[4].rect)
+    for i in 1u64 .. 6u64 {
+        if i != 4 {
+            h = fold(h, b2u(remove_entry(mut t, edges[i])))
+        }
+    }
+    h = fold(h, rtree.len(t))
+    check_shape(case_name, n, t)
+    if rtree.len(t) != len {
+        bench_fail(case_name, n, "len() is wrong after inserting and removing entries")
+    }
+    let final_count = search_fold(case_name, n, t, mut h, mut buf, whole)
+    if final_count != len {
+        bench_fail(case_name, n, "a search of the whole domain disagrees with len()")
+    }
+    if len == 0 {
+        h = fold(h, b2u(remove_entry(mut t, edges[0])))
+        h = fold(h, rtree.nearest(mut t, 5, 5, 4, mut near))
+    }
+    h
+}
+
+fn sort_entries(entries: List[Entry], n: u64) -> List[Entry] {
+    let mut keys: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let r = entries[i].rect
+        let cx: u32 = int.truncate((r.x0 + r.x1) / 2)
+        let cy: u32 = int.truncate((r.y0 + r.y1) / 2)
+        list.push(mut keys, (morton(int.widen(cx), int.widen(cy)) << 24) | i)
+    }
+    list.sort(mut keys, order.compare)
+    let mut sorted: List[Entry] = list.with_capacity(n)
+    for k in keys {
+        list.push(mut sorted, entries[k & 0xFFFFFFu64])
+    }
+    take sorted
+}
+
+fn case_insert(name: String, c: Clock, n: u64, sorted: bool) -> BenchResult {
+    let rounds: u64 = if sorted {
+        order.min(order.max(n / 250000, 1), 4)
+    } else {
+        order.min(order.max(n / 330000, 1), 3)
+    }
+    let mut entries = gen_entries(n)
+    if sorted {
+        entries = sort_entries(entries, n)
+    }
+    let mut acc: u64 = 0
+    let mut ns: u64 = 0
+    let mut h = FOLD_INIT
+    for round in 0u64 .. rounds {
+        let mut t = rtree.new()
+        let t0 = host.mono_ns(c)
+        for e in entries {
+            insert_entry(mut t, e)
+        }
+        ns = int.wrapping_add(ns, host.mono_ns(c) - t0)
+        acc = int.wrapping_add(acc, rtree.len(t))
+        if round + 1 == rounds {
+            h = fold(h, verify_full(name, n, mut t))
+        }
+    }
+    BenchResult(ops: rounds * n, ns: ns, checksum: acc, verify: h)
+}
+
+const Q_SMALL: u8 = 0
+
+const Q_LARGE: u8 = 1
+
+const Q_MISS: u8 = 2
+
+const Q_POINT: u8 = 3
+
+fn case_search(name: String, c: Clock, n: u64, kind: u8) -> BenchResult {
+    let count = if kind == Q_LARGE {
+        order.max(n / 16, 1)
+    } else if kind == Q_MISS {
+        2 * n
+    } else {
+        n
+    }
+    let entries = gen_entries(n)
+    let mut t = rtree.new()
+    insert_all(mut t, entries, n)
+    let mut queries: List[Rect] = list.with_capacity(count)
+    let side = if kind == Q_LARGE {
+        side_for(1000, n)
+    } else {
+        side_for(2, n)
+    }
+    for j in 0u64 .. count {
+        let salt: u64 = int.widen(kind)
+        let r = rnd(10 + salt, j)
+        let q = if kind == Q_MISS {
+            make_miss(r)
+        } else if kind == Q_POINT {
+            stab_point(r, entries, n)
+        } else {
+            make_window(r, side)
+        }
+        list.push(mut queries, q)
+    }
+    let cap = n + 16
+    let mut out = zero_ids(cap)
+    let mut sum = Checksum(lo: 0, hi: 0)
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. count {
+        let got = search(t, queries[j], mut out)
+        if got > cap {
+            bench_fail(name, n, "search() reports more matches than the tree holds")
+        }
+        take_set(mut sum, j, out, got)
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: count, ns: ns, checksum: halves(sum), verify: verify_full(name, n, mut t))
+}
+
+fn case_nearest(name: String, c: Clock, n: u64) -> BenchResult {
+    let count = order.max(n / 4, 1)
+    let entries = gen_entries(n)
+    let mut t = rtree.new()
+    insert_all(mut t, entries, n)
+    let mut points: List[(i32, i32)] = list.with_capacity(count)
+    for j in 0u64 .. count {
+        let (x, y) = sample_point(rnd(14, j))
+        list.push(mut points, (int.narrow(x), int.narrow(y)))
+    }
+    let mut out = zero_ids(8)
+    let mut sum = Checksum(lo: 0, hi: 0)
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. count {
+        let (x, y) = points[j]
+        let got = rtree.nearest(mut t, x, y, 8, mut out)
+        take_list(mut sum, j, out, got)
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: count, ns: ns, checksum: halves(sum), verify: verify_full(name, n, mut t))
+}
+
+fn case_remove(name: String, c: Clock, n: u64) -> BenchResult {
+    let entries = gen_entries(n)
+    let mut shuffled: List[Entry] = list.with_capacity(n)
+    list.append(mut shuffled, entries)
+    let mut j = n - 1
+    while j > 0 {
+        list.swap(mut shuffled, j, rnd(15, j) % (j + 1))
+        j -= 1
+    }
+    let mut t = rtree.new()
+    insert_all(mut t, entries, n)
+    let mut sum = Checksum(lo: 0, hi: 0)
+    let t0 = host.mono_ns(c)
+    for i in 0u64 .. n {
+        let ok = remove_entry(mut t, shuffled[i])
+        record_remove(mut sum, i, ok)
+    }
+    let ns = host.mono_ns(c) - t0
+    let first = fold(FOLD_INIT, verify_full(name, n, mut t))
+    insert_all(mut t, entries, order.min(n, 100u64))
+    BenchResult(
+        ops: n,
+        ns: ns,
+        checksum: halves(sum),
+        verify: fold(first, verify_full(name, n, mut t)),
+    )
+}
+
+fn case_move(name: String, c: Clock, n: u64) -> BenchResult {
+    let mut current = gen_entries(n)
+    let mut t = rtree.new()
+    insert_all(mut t, current, n)
+    let mut from: List[Entry] = list.with_capacity(n)
+    let mut to: List[Entry] = list.with_capacity(n)
+    for j in 0u64 .. n {
+        let r = rnd(16, j)
+        let at = r % n
+        let old = current[at]
+        let w: i64 = int.widen(old.rect.x1 - old.rect.x0)
+        let h: i64 = int.widen(old.rect.y1 - old.rect.y0)
+        let cx: i64 = int.widen((old.rect.x0 + old.rect.x1) / 2)
+        let cy: i64 = int.widen((old.rect.y0 + old.rect.y1) / 2)
+        let dx: i64 = int.truncate((r >> 32) % 2049)
+        let dy: i64 = int.truncate((r >> 44) % 2049)
+        let next = Entry(rect: make_rect(cx + dx - 1024, cy + dy - 1024, w, h), id: old.id)
+        list.push(mut from, old)
+        list.push(mut to, next)
+        current[at] = next
+    }
+    let mut sum = Checksum(lo: 0, hi: 0)
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. n {
+        let ok = remove_entry(mut t, from[j])
+        insert_entry(mut t, to[j])
+        record_remove(mut sum, j, ok)
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: 2 * n, ns: ns, checksum: halves(sum), verify: verify_full(name, n, mut t))
+}
+
+type MixedOp = Search(Rect) | Nearest(x: i32, y: i32, k: u64) | Insert(Entry) | Remove(Entry)
+
+fn case_mixed(name: String, c: Clock, n: u64) -> BenchResult {
+    let m = order.max(n / 16, 1u64)
+    let count = 2 * n
+    let entries = gen_entries(m + count)
+    let mut ops: List[MixedOp] = list.with_capacity(count)
+    let mut live: List[u64] = list.with_capacity(m + count)
+    for i in 0u64 .. m {
+        list.push(mut live, i)
+    }
+    let mut added = m
+    let side = side_for(2, m)
+    for j in 0u64 .. count {
+        let r = rnd(17, j)
+        let p = r % 100
+        let op: MixedOp = if p < 40 {
+            Search(make_window(r >> 8, side))
+        } else if p < 60 {
+            Search(stab_point(r >> 8, entries, m))
+        } else if p < 80 {
+            let (px, py) = sample_point(r >> 8)
+            Nearest(
+                x: int.narrow(px),
+                y: int.narrow(py),
+                k: if p < 75 {
+                    1
+                } else {
+                    8
+                },
+            )
+        } else if p < 90 || list.len(live) == 0 {
+            let e = entries[added]
+            list.push(mut live, added)
+            added += 1
+            Insert(e)
+        } else {
+            let at = (r >> 8) % list.len(live)
+            Remove(entries[list.swap_remove(mut live, at)])
+        }
+        list.push(mut ops, op)
+    }
+    let mut t = rtree.new()
+    insert_all(mut t, entries, m)
+    let cap = m + count + 16
+    let mut out = zero_ids(cap)
+    let mut sum = Checksum(lo: 0, hi: 0)
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. count {
+        match ops[j] {
+            Search(q) => {
+                let got = search(t, q, mut out)
+                if got > cap {
+                    bench_fail(name, n, "search() reports more matches than the tree holds")
+                }
+                take_set(mut sum, j, out, got)
+            },
+            Nearest(x: x, y: y, k: k) => {
+                let got = rtree.nearest(mut t, x, y, k, mut out)
+                take_list(mut sum, j, out, got)
+            },
+            Insert(e) => insert_entry(mut t, e),
+            Remove(e) => {
+                let ok = remove_entry(mut t, e)
+                sum.lo = int.wrapping_add(
+                    sum.lo,
+                    if ok {
+                        int.truncate(j)
+                    } else {
+                        1
+                    },
+                )
+            },
+        }
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: count, ns: ns, checksum: halves(sum), verify: verify_full(name, n, mut t))
+}
+
+fn run_case(name: String, c: Clock, n: u64) -> BenchResult {
+    if name == "insert_random" {
+        case_insert(name, c, n, false)
+    } else if name == "insert_sorted" {
+        case_insert(name, c, n, true)
+    } else if name == "search_small" {
+        case_search(name, c, n, Q_SMALL)
+    } else if name == "search_large" {
+        case_search(name, c, n, Q_LARGE)
+    } else if name == "search_miss" {
+        case_search(name, c, n, Q_MISS)
+    } else if name == "point" {
+        case_search(name, c, n, Q_POINT)
+    } else if name == "nearest" {
+        case_nearest(name, c, n)
+    } else if name == "remove" {
+        case_remove(name, c, n)
+    } else if name == "move" {
+        case_move(name, c, n)
+    } else if name == "mixed" {
+        case_mixed(name, c, n)
+    } else {
+        fail("unknown case")
+    }
+}
+
+fn parse_u64(s: String) -> u64 {
+    let raw = string.as_bytes(s)
+    let mut i: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(s, i) {
+        if !char.is_whitespace(ch) {
+            break
+        }
+        i = next
+    }
+    if i < list.len(raw) && raw[i] == b'+' {
+        i += 1
+    }
+    let mut value: u64 = 0
+    while i < list.len(raw) && raw[i] >= b'0' && raw[i] <= b'9' {
+        value = int.saturating_add(int.saturating_mul(value, 10u64), int.widen(raw[i] - b'0'))
+        i += 1
+    }
+    value
+}
+
+fn write_result(
+    out: Stdout,
+    name: String,
+    n: u64,
+    rep: u64,
+    warmup: bool,
+    r: BenchResult,
+) -> Result[(), WriteError] waits {
+    let mut line = string.new()
+    string.push(mut line, "{\"case\":\"")
+    string.push(mut line, name)
+    string.push(mut line, "\",\"n\":")
+    string.push(mut line, "\(n)")
+    string.push(mut line, ",\"rep\":")
+    string.push(mut line, "\(rep)")
+    string.push(mut line, ",\"warmup\":")
+    if warmup {
+        string.push(mut line, "true")
+    } else {
+        string.push(mut line, "false")
+    }
+    string.push(mut line, ",\"ops\":")
+    string.push(mut line, "\(r.ops)")
+    string.push(mut line, ",\"ns\":")
+    string.push(mut line, "\(r.ns)")
+    string.push(mut line, ",\"checksum\":\"")
+    string.push(mut line, "\(r.checksum)")
+    string.push(mut line, "\",\"verify\":\"")
+    string.push(mut line, "\(r.verify)")
+    string.push(mut line, "\"}\n")
+    stdout.write(out, line)
+}
+
+fn emit_case(
+    which: String,
+    name: String,
+    c: Clock,
+    out: Stdout,
+    n: u64,
+    reps: u64,
+    warmup: u64,
+) -> Result[(), Exit] waits {
+    if which == "all" || which == name {
+        for rep in 0u64 .. int.wrapping_add(warmup, reps) {
+            let r = run_case(name, c, n)
+            write_result(out, name, n, rep, rep < warmup, r) ?=> |_| Exit(status: 1)
+        }
+    }
+    Ok(())
+}
+
+pub fn main(out: Stdout, err: Stderr, c: Clock, a: Args) -> Result[(), Exit] waits {
+    if args.len(a) != 4 {
+        let _ = stderr.write(err, "usage: driver <case|all> <n> <reps> <warmup>\n")
+        return Error(Exit(status: 2))
+    }
+    let Some(which) = args.get(a, 0) else {
+        fail("missing case")
+    }
+    let Some(size_arg) = args.get(a, 1) else {
+        fail("missing n")
+    }
+    let Some(reps_arg) = args.get(a, 2) else {
+        fail("missing reps")
+    }
+    let Some(warmup_arg) = args.get(a, 3) else {
+        fail("missing warmup")
+    }
+    let n = parse_u64(size_arg)
+    let reps = parse_u64(reps_arg)
+    let warmup = parse_u64(warmup_arg)
+    if n < 1 {
+        let _ = stderr.write(err, "n must be at least 1\n")
+        return Error(Exit(status: 2))
+    }
+    emit_case(which, "insert_random", c, out, n, reps, warmup)?
+    emit_case(which, "insert_sorted", c, out, n, reps, warmup)?
+    emit_case(which, "search_small", c, out, n, reps, warmup)?
+    emit_case(which, "search_large", c, out, n, reps, warmup)?
+    emit_case(which, "search_miss", c, out, n, reps, warmup)?
+    emit_case(which, "point", c, out, n, reps, warmup)?
+    emit_case(which, "nearest", c, out, n, reps, warmup)?
+    emit_case(which, "remove", c, out, n, reps, warmup)?
+    emit_case(which, "move", c, out, n, reps, warmup)?
+    emit_case(which, "mixed", c, out, n, reps, warmup)?
+    Ok(())
+}

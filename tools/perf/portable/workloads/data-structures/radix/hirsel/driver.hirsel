@@ -1,0 +1,1084 @@
+// Radix tree benchmark driver. Workload generation and verification follow the Rust driver.
+const FOLD_INIT: u64 = 0xCBF29CE484222325u64
+
+fn mix64(input: u64) -> u64 {
+    let a = int.wrapping_add(input, 0x9E3779B97F4A7C15u64)
+    let b = int.wrapping_mul(a ^ (a >> 30), 0xBF58476D1CE4E5B9u64)
+    let c = int.wrapping_mul(b ^ (b >> 27), 0x94D049BB133111EBu64)
+    c ^ (c >> 31)
+}
+
+fn rnd(salt: u64, j: u64) -> u64 {
+    mix64(int.wrapping_add(mix64(salt), j))
+}
+
+fn fold(h: u64, x: u64) -> u64 {
+    int.wrapping_mul(h ^ x, 0x100000001B3u64)
+}
+
+fn b2u(b: bool) -> u64 {
+    if b {
+        1
+    } else {
+        0
+    }
+}
+
+fn bench_fail(case_name: String, n: u64, msg: String) -> Never {
+    let mut text = string.new()
+    string.push(mut text, "FAIL ")
+    string.push(mut text, case_name)
+    string.push(mut text, " n=")
+    string.push(mut text, "\(n)")
+    string.push(mut text, ": ")
+    string.push(mut text, msg)
+    fail(take text)
+}
+
+type BenchResult {
+    ops: u64,
+    ns: u64,
+    checksum: u64,
+    verify: u64
+}
+
+const I64_MIN: i64 = -9223372036854775808i64
+
+const I64_MAX: i64 = 9223372036854775807i64
+
+fn val_at(i: u64) -> i64 {
+    int.truncate(mix64(i ^ 0x5DEECE66Du64))
+}
+
+fn value_bits(v: i64) -> u64 {
+    int.truncate(v)
+}
+
+fn present[T: plain](v: Option[T]) -> bool {
+    match v {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn option_bits(v: Option[i64]) -> u64 {
+    match v {
+        Some(value) => value_bits(value),
+        None => 0,
+    }
+}
+
+fn fold_match(h: u64, mt: Option[(u64, i64)]) -> u64 {
+    match mt {
+        Some((length, value)) => fold(fold(fold(h, 1), length), value_bits(value)),
+        None => fold(fold(fold(h, 0), 0), 0),
+    }
+}
+
+fn add_hit(acc: u64, v: Option[i64]) -> u64 {
+    match v {
+        Some(value) => int.wrapping_add(acc, int.wrapping_add(value_bits(value), 1u64)),
+        None => acc,
+    }
+}
+
+fn add_match(acc: u64, mt: Option[(u64, i64)]) -> u64 {
+    match mt {
+        Some(
+            (length, value),
+        ) => int.wrapping_add(acc, int.wrapping_add(value_bits(value), length << 40)),
+        None => acc,
+    }
+}
+
+fn add_values(acc: u64, out: List[i64], count: u64) -> u64 {
+    let mut sum = int.wrapping_add(acc, count)
+    for i in 0u64 .. count {
+        sum = int.wrapping_add(sum, value_bits(out[i]) ^ i)
+    }
+    sum
+}
+
+fn fold_values(h: u64, out: List[i64], count: u64) -> u64 {
+    let mut hash = h
+    for i in 0u64 .. count {
+        hash = fold(hash, value_bits(out[i]))
+    }
+    hash
+}
+
+fn values_buffer(n: u64) -> List[i64] {
+    let mut out: List[i64] = list.with_capacity(n)
+    list.fill(mut out, n, 0i64)
+    take out
+}
+
+// The segment table is built once per process and shared read-only across workloads.
+type Segments {
+    table: List[List[List[Bytes]]]
+}
+
+fn make_segments() -> Segments {
+    let mut table: List[List[List[Bytes]]] = list.with_capacity(2)
+    for bin in 0u64 .. 2u64 {
+        let mut by_level: List[List[Bytes]] = list.with_capacity(4)
+        for level in 0u64 .. 4u64 {
+            let count: u64 = if level == 0 {
+                16
+            } else {
+                32
+            }
+            let mut by_d: List[Bytes] = list.with_capacity(count)
+            for d in 0u64 .. count {
+                let r = rnd(100 + level, d)
+                let length = 2 + r % 7
+                let mut segment: Bytes = list.with_capacity(length)
+                for k in 0u64 .. length {
+                    let x = if k == 0 {
+                        d >> 3
+                    } else if k == 1 {
+                        d & 7
+                    } else {
+                        (r >> (5 * k + 3)) % 26
+                    }
+                    let b: u8 = if bin == 1 {
+                        int.narrow(
+                            if x % 2 == 0 {
+                                x / 2
+                            } else {
+                                255 - x / 2
+                            },
+                        )
+                    } else {
+                        int.narrow(97 + x)
+                    }
+                    list.push(mut segment, b)
+                }
+                list.push(mut by_d, take segment)
+            }
+            list.push(mut by_level, take by_d)
+        }
+        list.push(mut table, take by_level)
+    }
+    Segments(table: take table)
+}
+
+fn binary_group(d0: u64) -> u64 {
+    if d0 == 3 || d0 == 14 {
+        1
+    } else {
+        0
+    }
+}
+
+fn append_decimal(mut out: Bytes, value: u64) {
+    let mut digits: Bytes = list.with_capacity(20)
+    let mut v = value
+    loop {
+        let digit: u8 = int.narrow(v % 10)
+        list.push(mut digits, b'0' + digit)
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    while let Some(digit) = list.pop(mut digits) {
+        list.push(mut out, digit)
+    }
+}
+
+fn append_key(segments: Segments, mut out: Bytes, i: u64) {
+    let d0 = i % 16
+    let mut r = i / 16
+    let levels = d0 % 4
+    let bin = binary_group(d0)
+    list.append(mut out, segments.table[bin][0][d0])
+    for level in 1u64 .. levels + 1 {
+        list.push(mut out, b'/')
+        list.append(mut out, segments.table[bin][level][r % 32])
+        r /= 32
+    }
+    if r > 0 {
+        list.push(mut out, b'/')
+        append_decimal(mut out, r)
+    }
+}
+
+// Keys share one contiguous Bytes buffer. A key view borrows that buffer.
+type KeyList {
+    buf: Bytes,
+    offsets: List[u64]
+}
+
+fn new_keys() -> KeyList {
+    let mut offsets: List[u64] = list.new()
+    list.push(mut offsets, 0u64)
+    KeyList(buf: list.new(), offsets: take offsets)
+}
+
+fn close_key(mut keys: KeyList) {
+    list.push(mut keys.offsets, list.len(keys.buf))
+}
+
+fn key_count(keys: KeyList) -> u64 {
+    list.len(keys.offsets) - 1
+}
+
+fn last_start(keys: KeyList) -> u64 {
+    keys.offsets[key_count(keys)]
+}
+
+fn key(keys: KeyList, j: u64) -> View[Bytes] in keys {
+    list.slice(keys.buf, keys.offsets[j], keys.offsets[j + 1])
+}
+
+fn workload_keys(segments: Segments, count: u64) -> KeyList {
+    let mut keys = new_keys()
+    for i in 0u64 .. count {
+        append_key(segments, mut keys.buf, i)
+        close_key(mut keys)
+    }
+    take keys
+}
+
+fn fill(mut t: radix.RadixTree, keys: KeyList, count: u64) {
+    for i in 0u64 .. count {
+        let _ = radix.insert(mut t, key(keys, i), val_at(i))
+    }
+}
+
+fn permutation(n: u64, salt: u64) -> List[u64] {
+    let mut p: List[u64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut p, i)
+    }
+    let mut i = n
+    while i > 1 {
+        list.swap(mut p, i - 1, rnd(salt, i) % i)
+        i -= 1
+    }
+    take p
+}
+
+fn repeat_byte(b: u8, count: u64) -> Bytes {
+    let mut bs: Bytes = list.with_capacity(count)
+    list.fill(mut bs, count, b)
+    take bs
+}
+
+fn copy_bytes(bs: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(bs))
+    list.append(mut out, bs)
+    take out
+}
+
+fn check_shape(case_name: String, n: u64, len: u64, nodes: u64, height: u64) {
+    let lo = order.max(len, 1)
+    let hi = order.max(2 * len, 1)
+    if nodes < lo || nodes > hi {
+        bench_fail(case_name, n, "node_count() is impossible for a compressed trie of len() keys")
+    }
+    if height > len || height > 255 {
+        bench_fail(
+            case_name,
+            n,
+            "height() is impossible for a compressed trie of len() keys of at most 255 bytes",
+        )
+    }
+}
+
+fn expect(case_name: String, n: u64, ok: bool, what: String) {
+    if !ok {
+        bench_fail(case_name, n, what)
+    }
+}
+
+fn expect_shape(
+    case_name: String,
+    n: u64,
+    t: radix.RadixTree,
+    len: u64,
+    nodes: u64,
+    height: u64,
+    after: String,
+) {
+    if radix.len(t) != len || radix.node_count(t) != nodes || radix.height(t) != height {
+        let mut msg = string.new()
+        string.push(mut msg, "unexpected small-tree length, node count or height after ")
+        string.push(mut msg, after)
+        bench_fail(case_name, n, msg)
+    }
+}
+
+fn has_match(mt: Option[(u64, i64)], length: u64, value: i64) -> bool {
+    match mt {
+        Some((l, v)) => l == length && v == value,
+        None => false,
+    }
+}
+
+fn has_value(v: Option[i64], expected: i64) -> bool {
+    match v {
+        Some(value) => value == expected,
+        None => false,
+    }
+}
+
+// Check the exact shape as edges split and merge in the example tree.
+fn check_small_tree(case_name: String, n: u64) -> u64 {
+    let mut t = radix.new()
+    let empty: Bytes = b""
+    let mut out = values_buffer(16)
+    expect_shape(case_name, n, t, 0, 1, 0, "new()")
+    expect(case_name, n, !present(radix.get(t, empty)), "get on an empty tree found a value")
+    expect(case_name, n, radix.prefix_count(t, empty) == 0, "prefix_count on an empty tree")
+    expect(
+        case_name,
+        n,
+        radix.prefix_values(t, empty, mut out) == 0,
+        "prefix_values on an empty tree",
+    )
+    expect(
+        case_name,
+        n,
+        !present(radix.longest_prefix(t, b"rom")),
+        "longest_prefix on an empty tree found a key",
+    )
+    expect(case_name, n, !radix.remove(mut t, b"rom"), "remove on an empty tree")
+
+    let words: Inline[
+        Bytes,
+        7,
+    ] = [b"romane", b"romanus", b"romulus", b"rubens", b"ruber", b"rubicon", b"rubicundus"]
+    for j in 0u64 .. 7u64 {
+        let v: i64 = int.truncate(j + 1)
+        expect(
+            case_name,
+            n,
+            radix.insert(mut t, words[j], v),
+            "insert of a new example key returned false",
+        )
+    }
+    expect_shape(case_name, n, t, 7, 14, 4, "inserting the seven example words")
+    let _ = radix.insert(mut t, b"rom", 10)
+    expect_shape(case_name, n, t, 8, 14, 4, "inserting rom")
+    let _ = radix.insert(mut t, b"ro", 11)
+    expect_shape(case_name, n, t, 9, 15, 5, "inserting ro")
+    expect(case_name, n, !radix.insert(mut t, b"ro", 12), "insert of present ro returned true")
+
+    expect(
+        case_name,
+        n,
+        has_match(radix.longest_prefix(t, b"romanesque"), 6, 1),
+        "longest prefix of romanesque must be romane",
+    )
+    expect(
+        case_name,
+        n,
+        has_match(radix.longest_prefix(t, b"romb"), 3, 10),
+        "longest prefix of romb must be rom",
+    )
+    expect(
+        case_name,
+        n,
+        !present(radix.longest_prefix(t, b"r")),
+        "longest prefix of r must be absent",
+    )
+    expect(case_name, n, radix.prefix_count(t, b"rom") == 4, "prefix_count of rom")
+    expect(case_name, n, radix.prefix_count(t, b"ru") == 4, "prefix_count of ru")
+    expect(case_name, n, radix.prefix_count(t, b"rubi") == 2, "prefix_count of rubi")
+    expect(case_name, n, radix.prefix_count(t, b"romanes") == 0, "prefix_count of romanes")
+    expect(case_name, n, radix.prefix_count(t, empty) == 9, "prefix_count of the empty prefix")
+    expect(
+        case_name,
+        n,
+        radix.prefix_values(t, b"r", mut out) == 9,
+        "prefix_values of r with limit 16 must return 9 values",
+    )
+    let expected: Inline[i64, 9] = [12, 10, 1, 2, 3, 4, 5, 6, 7]
+    for i in 0u64 .. 9u64 {
+        expect(
+            case_name,
+            n,
+            out[i] == expected[i],
+            "prefix_values of r returned values out of key order",
+        )
+    }
+    list.truncate(mut out, 3)
+    let count = radix.prefix_values(t, b"rub", mut out)
+    expect(
+        case_name,
+        n,
+        count == 3 && out[0] == 4 && out[1] == 5 && out[2] == 6,
+        "prefix_values of rub with limit 3",
+    )
+    list.clear(mut out)
+    expect(
+        case_name,
+        n,
+        radix.prefix_values(t, b"rub", mut out) == 0 && list.len(out) == 0,
+        "prefix_values with limit 0 returned values",
+    )
+
+    expect(case_name, n, radix.remove(mut t, b"romulus"), "remove of romulus returned false")
+    expect_shape(case_name, n, t, 8, 14, 5, "removing romulus")
+    let _ = radix.remove(mut t, b"rom")
+    expect_shape(case_name, n, t, 7, 13, 4, "removing rom")
+    let _ = radix.remove(mut t, b"ro")
+    expect_shape(case_name, n, t, 6, 12, 4, "removing ro")
+    let _ = radix.remove(mut t, b"ruber")
+    expect_shape(case_name, n, t, 5, 10, 4, "removing ruber")
+    let _ = radix.remove(mut t, b"romane")
+    expect_shape(case_name, n, t, 4, 8, 4, "removing romane")
+    let _ = radix.remove(mut t, b"romanus")
+    expect_shape(case_name, n, t, 3, 6, 3, "removing romanus")
+    expect(case_name, n, !radix.remove(mut t, b"romanus"), "remove of absent romanus returned true")
+    expect(case_name, n, !radix.remove(mut t, b"rub"), "remove of branching node rub returned true")
+    let _ = radix.remove(mut t, b"rubens")
+    expect_shape(case_name, n, t, 2, 4, 2, "removing rubens")
+    let _ = radix.remove(mut t, b"rubicon")
+    expect_shape(case_name, n, t, 1, 2, 1, "removing rubicon")
+    expect(
+        case_name,
+        n,
+        has_match(radix.longest_prefix(t, b"rubicundusx"), 10, 7),
+        "longest prefix of rubicundusx must be rubicundus",
+    )
+    let _ = radix.remove(mut t, b"rubicundus")
+    expect_shape(case_name, n, t, 0, 1, 0, "removing every key")
+
+    expect(
+        case_name,
+        n,
+        radix.insert(mut t, empty, I64_MIN),
+        "insert of the new empty key returned false",
+    )
+    expect_shape(case_name, n, t, 1, 1, 0, "inserting the empty key into an empty tree")
+    let _ = radix.insert(mut t, b"a", I64_MAX)
+    expect_shape(case_name, n, t, 2, 2, 1, "inserting the empty key and a")
+    expect(
+        case_name,
+        n,
+        has_match(radix.longest_prefix(t, b"b"), 0, I64_MIN),
+        "longest prefix of b must be the empty key",
+    )
+    let _ = radix.remove(mut t, empty)
+    expect_shape(case_name, n, t, 1, 2, 1, "removing the empty key from the empty key and a")
+    expect(case_name, n, has_value(radix.get(t, b"a"), I64_MAX), "get of a lost its value")
+    fold(FOLD_INIT, radix.len(t))
+}
+
+fn special_keys(segments: Segments) -> Inline[Bytes, 8] {
+    let mut alt: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32u64 {
+        list.push(
+            mut alt,
+            if i % 2 == 0 {
+                0x00
+            } else {
+                0xFF
+            },
+        )
+    }
+    let mut ext: Bytes = list.new()
+    append_key(segments, mut ext, 0)
+    let one = copy_bytes(list.slice(ext, 0, 1))
+    list.push(mut ext, 0x00u8)
+    [
+        repeat_byte(0x00, 1),
+        repeat_byte(0xFF, 1),
+        repeat_byte(0x00, 64),
+        repeat_byte(0x00, 255),
+        repeat_byte(0xFF, 255),
+        take alt,
+        take ext,
+        take one,
+    ]
+}
+
+fn verify_full(case_name: String, n: u64, segments: Segments, mut t: radix.RadixTree) -> u64 {
+    let len = radix.len(t)
+    let nodes0 = radix.node_count(t)
+    let height0 = radix.height(t)
+    check_shape(case_name, n, len, nodes0, height0)
+    let mut h = fold(fold(fold(FOLD_INIT, len), nodes0), height0)
+
+    let empty: Bytes = b""
+    let mut all = values_buffer(len + 1)
+    let all_count = radix.prefix_values(t, empty, mut all)
+    if all_count != len {
+        bench_fail(case_name, n, "prefix_values of the empty prefix disagrees with len()")
+    }
+    h = fold_values(h, all, all_count)
+    if radix.prefix_count(t, empty) != len {
+        bench_fail(case_name, n, "prefix_count of the empty prefix disagrees with len()")
+    }
+
+    let mut out = values_buffer(4097)
+    let mut short = values_buffer(16)
+    for j in 0u64 .. 64u64 {
+        let mut k: Bytes = list.new()
+        append_key(segments, mut k, rnd(101, j) % (2 * n))
+        let v = radix.get(t, k)
+        h = fold(fold(h, b2u(present(v))), option_bits(v))
+
+        let mut q = copy_bytes(k)
+        list.push(mut q, b'/')
+        append_decimal(mut q, rnd(102, j) % 1000)
+        h = fold_match(h, radix.longest_prefix(t, q))
+
+        let prefix = list.slice(k, 0, rnd(103, j) % (list.len(k) + 1))
+        let count = radix.prefix_count(t, prefix)
+        h = fold(h, count)
+        let got = radix.prefix_values(t, prefix, mut short)
+        if got != order.min(count, 16) {
+            bench_fail(case_name, n, "prefix_values with limit 16 disagrees with prefix_count()")
+        }
+        h = fold_values(h, short, got)
+        if count < 4096 {
+            let full = radix.prefix_values(t, prefix, mut out)
+            if full != count {
+                bench_fail(case_name, n, "prefix_values disagrees with prefix_count()")
+            }
+            h = fold_values(h, out, full)
+        }
+    }
+
+    h = fold(h, b2u(present(radix.get(t, empty))))
+    h = fold(h, b2u(radix.insert(mut t, empty, I64_MIN)))
+    h = fold(h, b2u(radix.insert(mut t, empty, I64_MAX)))
+    h = fold(h, option_bits(radix.get(t, empty)))
+    let mut probe: Bytes = list.new()
+    append_key(segments, mut probe, n)
+    list.push(mut probe, b'~')
+    h = fold_match(h, radix.longest_prefix(t, probe))
+    h = fold_match(h, radix.longest_prefix(t, empty))
+    h = fold(h, radix.prefix_count(t, empty))
+    h = fold(h, radix.len(t))
+    h = fold(h, b2u(radix.remove(mut t, empty)))
+    h = fold(h, b2u(radix.remove(mut t, empty)))
+    h = fold(h, b2u(present(radix.get(t, empty))))
+
+    let sk = special_keys(segments)
+    let vals: Inline[i64, 8] = [I64_MIN, I64_MAX, -1, 0, 1, I64_MIN + 1, 42, -42]
+    for j in 0u64 .. 8u64 {
+        h = fold(h, b2u(radix.insert(mut t, sk[j], vals[j])))
+    }
+    let len1 = radix.len(t)
+    let nodes1 = radix.node_count(t)
+    let height1 = radix.height(t)
+    check_shape(case_name, n, len1, nodes1, height1)
+    h = fold(fold(fold(h, len1), nodes1), height1)
+    for j in 0u64 .. 8u64 {
+        let v = radix.get(t, sk[j])
+        h = fold(fold(h, b2u(present(v))), option_bits(v))
+    }
+    h = fold_match(h, radix.longest_prefix(t, repeat_byte(0x00, 255)))
+    h = fold_match(h, radix.longest_prefix(t, repeat_byte(0x00, 200)))
+    h = fold_match(h, radix.longest_prefix(t, repeat_byte(0xFF, 254)))
+    let zf: Bytes = b"\x00\x01"
+    h = fold_match(h, radix.longest_prefix(t, zf))
+    let z = repeat_byte(0x00, 1)
+    let f = repeat_byte(0xFF, 1)
+    h = fold(h, radix.prefix_count(t, z))
+    h = fold(h, radix.prefix_count(t, f))
+    h = fold(h, radix.prefix_count(t, repeat_byte(0x00, 64)))
+    h = fold(h, radix.prefix_count(t, repeat_byte(0x00, 65)))
+    let mut eight = values_buffer(8)
+    let z_count = radix.prefix_values(t, z, mut eight)
+    h = fold_values(fold(h, z_count), eight, z_count)
+    let f_count = radix.prefix_values(t, f, mut eight)
+    h = fold_values(fold(h, f_count), eight, f_count)
+    for j in 0u64 .. 8u64 {
+        h = fold(h, b2u(radix.insert(mut t, sk[j], int.truncate(j))))
+    }
+    for j in 0u64 .. 8u64 {
+        h = fold(h, b2u(radix.remove(mut t, sk[j])))
+    }
+    for j in 0u64 .. 8u64 {
+        h = fold(h, b2u(radix.remove(mut t, sk[j])))
+    }
+    if radix.len(t) != len || radix.node_count(t) != nodes0 || radix.height(t) != height0 {
+        bench_fail(
+            case_name,
+            n,
+            "inserting and removing special keys must restore the original shape",
+        )
+    }
+
+    let mut buf: Bytes = list.new()
+    append_key(segments, mut buf, 1)
+    list.push(mut buf, b'!')
+    let same = copy_bytes(buf)
+    h = fold(h, b2u(radix.insert(mut t, buf, 77)))
+    let length = list.len(buf)
+    list.fill_slice(mut buf, 0, length, b'x')
+    if !has_value(radix.get(t, same), 77) {
+        bench_fail(case_name, n, "the tree does not keep its own copy of a key")
+    }
+    h = fold(h, b2u(radix.remove(mut t, same)))
+    fold(h, check_small_tree(case_name, n))
+}
+
+fn case_insert(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let indices = permutation(n, 1)
+    let mut vals: List[i64] = list.with_capacity(n)
+    for i in indices {
+        list.push(mut vals, val_at(i))
+    }
+    let mut t = radix.new()
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. n {
+        acc = int.wrapping_add(acc, b2u(radix.insert(mut t, key(keys, indices[j]), vals[j])))
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+fn case_get_hit(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut queries: List[u64] = list.with_capacity(n)
+    for j in 0u64 .. n {
+        list.push(mut queries, rnd(3, j) % n)
+    }
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for i in queries {
+        acc = add_hit(acc, radix.get(t, key(keys, i)))
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+fn case_get_miss(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut q = new_keys()
+    for j in 0u64 .. n {
+        let r = rnd(4, j)
+        let i = r % n
+        let kind = (r >> 32) % 3
+        if kind == 0 {
+            append_key(segments, mut q.buf, i)
+            list.append(mut q.buf, b"/0")
+        } else if kind == 1 {
+            append_key(segments, mut q.buf, i)
+            let last = list.len(q.buf) - 1
+            q.buf[last] = b'.'
+        } else {
+            append_key(segments, mut q.buf, n + i)
+        }
+        close_key(mut q)
+    }
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. n {
+        acc = add_hit(acc, radix.get(t, key(q, j)))
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+fn case_longest_prefix(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut q = new_keys()
+    for j in 0u64 .. n {
+        let r = rnd(5, j)
+        append_key(segments, mut q.buf, r % (2 * n))
+        let ext = (r >> 40) % 4
+        if ext == 1 {
+            append_decimal(mut q.buf, 100 + (r >> 48) % 900)
+        } else if ext == 2 {
+            list.push(mut q.buf, b'/')
+            append_decimal(mut q.buf, 10 + (r >> 48) % 90)
+        } else if ext == 3 {
+            list.append(mut q.buf, b"\x00\xFF")
+        }
+        close_key(mut q)
+    }
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for j in 0u64 .. n {
+        acc = add_match(acc, radix.longest_prefix(t, key(q, j)))
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+fn prefix_queries(segments: Segments, n: u64, autocomplete: bool) -> KeyList {
+    let mut q = new_keys()
+    for j in 0u64 .. n {
+        let r = rnd(
+            if autocomplete {
+                7
+            } else {
+                6
+            },
+            j,
+        )
+        append_key(segments, mut q.buf, r % n)
+        let start = last_start(q)
+        let length = list.len(q.buf) - start
+        let cut = if autocomplete {
+            1 + (r >> 32) % length
+        } else {
+            (r >> 32) % (length + 1)
+        }
+        list.truncate(mut q.buf, start + cut)
+        close_key(mut q)
+    }
+    take q
+}
+
+fn case_prefix_count(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let passes: u64 = 4
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let q = prefix_queries(segments, n, false)
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for _ in 0u64 .. passes {
+        for j in 0u64 .. n {
+            acc = int.wrapping_add(acc, radix.prefix_count(t, key(q, j)))
+        }
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(
+        ops: passes * n,
+        ns: ns,
+        checksum: acc,
+        verify: verify_full(name, n, segments, mut t),
+    )
+}
+
+fn collect_prefixes(
+    name: String,
+    c: Clock,
+    n: u64,
+    segments: Segments,
+    mut t: radix.RadixTree,
+    q: KeyList,
+    passes: u64,
+    limit: u64,
+) -> BenchResult {
+    let count = key_count(q)
+    let mut out = values_buffer(limit)
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for _ in 0u64 .. passes {
+        for j in 0u64 .. count {
+            let got = radix.prefix_values(t, key(q, j), mut out)
+            acc = add_values(acc, out, got)
+        }
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(
+        ops: passes * count,
+        ns: ns,
+        checksum: acc,
+        verify: verify_full(name, n, segments, mut t),
+    )
+}
+
+fn case_autocomplete(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let q = prefix_queries(segments, n, true)
+    collect_prefixes(name, c, n, segments, mut t, q, 2, 8)
+}
+
+fn case_scan(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut q = new_keys()
+    close_key(mut q)
+    for d0 in 0u64 .. 16u64 {
+        list.append(mut q.buf, segments.table[binary_group(d0)][0][d0])
+        close_key(mut q)
+    }
+    for d0 in 0u64 .. 16u64 {
+        if d0 % 4 == 0 {
+            continue
+        }
+        let bin = binary_group(d0)
+        for d1 in 0u64 .. 32u64 {
+            list.append(mut q.buf, segments.table[bin][0][d0])
+            list.push(mut q.buf, b'/')
+            list.append(mut q.buf, segments.table[bin][1][d1])
+            close_key(mut q)
+        }
+    }
+    collect_prefixes(name, c, n, segments, mut t, q, 8, n)
+}
+
+fn case_remove(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let keys = workload_keys(segments, n)
+    let indices = permutation(n, 8)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for i in indices {
+        acc = int.wrapping_add(acc, b2u(radix.remove(mut t, key(keys, i))))
+    }
+    let ns = host.mono_ns(c) - t0
+    let mut h = verify_full(name, n, segments, mut t)
+    for i in 0u64 .. order.min(n, 100u64) {
+        h = fold(h, b2u(radix.insert(mut t, key(keys, i), val_at(i))))
+    }
+    h = fold(h, verify_full(name, n, segments, mut t))
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: h)
+}
+
+type MixedOp =
+    Get(u64)
+    | Longest(u64)
+    | Count(u64)
+    | Values(u64)
+    | Insert(at: u64, value: i64)
+    | Remove(u64)
+
+fn case_mixed(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let domain = 2 * n
+    let keys = workload_keys(segments, domain)
+    let mut t = radix.new()
+    fill(mut t, keys, n)
+    let mut ops: List[MixedOp] = list.with_capacity(n)
+    let mut q = new_keys()
+    for j in 0u64 .. n {
+        let r = rnd(9, j)
+        let p = r % 100
+        let k = (r >> 8) % domain
+        let op: MixedOp = if p < 60 {
+            Get(k)
+        } else if p < 80 {
+            append_key(segments, mut q.buf, k)
+            if p < 70 {
+                list.push(mut q.buf, b'/')
+                append_decimal(mut q.buf, 10 + (r >> 48) % 90)
+            } else {
+                let _ = list.pop(mut q.buf)
+            }
+            let at = key_count(q)
+            close_key(mut q)
+            if p < 70 {
+                Longest(at)
+            } else if p < 75 {
+                Count(at)
+            } else {
+                Values(at)
+            }
+        } else if p < 90 {
+            Insert(at: k, value: int.truncate(mix64(r)))
+        } else {
+            Remove(k)
+        }
+        list.push(mut ops, op)
+    }
+    let mut out = values_buffer(4)
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for op in ops {
+        match op {
+            Get(i) => {
+                acc = add_hit(acc, radix.get(t, key(keys, i)))
+            },
+            Longest(i) => {
+                acc = add_match(acc, radix.longest_prefix(t, key(q, i)))
+            },
+            Count(i) => {
+                acc = int.wrapping_add(acc, radix.prefix_count(t, key(q, i)))
+            },
+            Values(i) => {
+                let got = radix.prefix_values(t, key(q, i), mut out)
+                acc = add_values(acc, out, got)
+            },
+            Insert(at: i, value: v) => {
+                acc = int.wrapping_add(acc, b2u(radix.insert(mut t, key(keys, i), v)))
+            },
+            Remove(i) => {
+                acc = int.wrapping_add(acc, b2u(radix.remove(mut t, key(keys, i))))
+            },
+        }
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: n, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+type Update = Put(at: u64, value: i64) | Delete(u64)
+
+fn case_churn(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    let domain = 2 * order.min(n, 16384u64)
+    let count = 3 * n
+    let keys = workload_keys(segments, domain)
+    let mut t = radix.new()
+    fill(mut t, keys, domain / 2)
+    let mut ops: List[Update] = list.with_capacity(count)
+    for j in 0u64 .. count {
+        let r = rnd(10, j)
+        let i = (r >> 1) % domain
+        let op: Update = if r & 1 != 0 {
+            Put(at: i, value: int.truncate(mix64(r)))
+        } else {
+            Delete(i)
+        }
+        list.push(mut ops, op)
+    }
+    let mut acc: u64 = 0
+    let t0 = host.mono_ns(c)
+    for op in ops {
+        let changed = match op {
+            Put(at: i, value: v) => radix.insert(mut t, key(keys, i), v),
+            Delete(i) => radix.remove(mut t, key(keys, i)),
+        }
+        acc = int.wrapping_add(acc, b2u(changed))
+    }
+    let ns = host.mono_ns(c) - t0
+    BenchResult(ops: count, ns: ns, checksum: acc, verify: verify_full(name, n, segments, mut t))
+}
+
+fn run_case(name: String, c: Clock, n: u64, segments: Segments) -> BenchResult {
+    if name == "insert" {
+        case_insert(name, c, n, segments)
+    } else if name == "get_hit" {
+        case_get_hit(name, c, n, segments)
+    } else if name == "get_miss" {
+        case_get_miss(name, c, n, segments)
+    } else if name == "longest_prefix" {
+        case_longest_prefix(name, c, n, segments)
+    } else if name == "prefix_count" {
+        case_prefix_count(name, c, n, segments)
+    } else if name == "autocomplete" {
+        case_autocomplete(name, c, n, segments)
+    } else if name == "scan" {
+        case_scan(name, c, n, segments)
+    } else if name == "remove" {
+        case_remove(name, c, n, segments)
+    } else if name == "mixed" {
+        case_mixed(name, c, n, segments)
+    } else if name == "churn" {
+        case_churn(name, c, n, segments)
+    } else {
+        fail("unknown case")
+    }
+}
+
+fn parse_u64(s: String) -> u64 {
+    let raw = string.as_bytes(s)
+    let mut i: u64 = 0
+    while let Some((ch, next)) = string.next_scalar(s, i) {
+        if !char.is_whitespace(ch) {
+            break
+        }
+        i = next
+    }
+    if i < list.len(raw) && raw[i] == b'+' {
+        i += 1
+    }
+    let mut value: u64 = 0
+    while i < list.len(raw) && raw[i] >= b'0' && raw[i] <= b'9' {
+        value = int.saturating_add(int.saturating_mul(value, 10u64), int.widen(raw[i] - b'0'))
+        i += 1
+    }
+    value
+}
+
+fn write_result(
+    out: Stdout,
+    name: String,
+    n: u64,
+    rep: u64,
+    warmup: bool,
+    r: BenchResult,
+) -> Result[(), WriteError] waits {
+    let mut line = string.new()
+    string.push(mut line, "{\"case\":\"")
+    string.push(mut line, name)
+    string.push(mut line, "\",\"n\":")
+    string.push(mut line, "\(n)")
+    string.push(mut line, ",\"rep\":")
+    string.push(mut line, "\(rep)")
+    string.push(mut line, ",\"warmup\":")
+    if warmup {
+        string.push(mut line, "true")
+    } else {
+        string.push(mut line, "false")
+    }
+    string.push(mut line, ",\"ops\":")
+    string.push(mut line, "\(r.ops)")
+    string.push(mut line, ",\"ns\":")
+    string.push(mut line, "\(r.ns)")
+    string.push(mut line, ",\"checksum\":\"")
+    string.push(mut line, "\(r.checksum)")
+    string.push(mut line, "\",\"verify\":\"")
+    string.push(mut line, "\(r.verify)")
+    string.push(mut line, "\"}\n")
+    stdout.write(out, line)
+}
+
+fn emit_case(
+    which: String,
+    name: String,
+    c: Clock,
+    out: Stdout,
+    n: u64,
+    reps: u64,
+    warmup: u64,
+    segments: Segments,
+) -> Result[(), Exit] waits {
+    if which == "all" || which == name {
+        for rep in 0u64 .. int.wrapping_add(warmup, reps) {
+            let r = run_case(name, c, n, segments)
+            write_result(out, name, n, rep, rep < warmup, r) ?=> |_| Exit(status: 1)
+        }
+    }
+    Ok(())
+}
+
+pub fn main(out: Stdout, err: Stderr, c: Clock, a: Args) -> Result[(), Exit] waits {
+    if args.len(a) != 4 {
+        let _ = stderr.write(err, "usage: driver <case|all> <n> <reps> <warmup>\n")
+        return Error(Exit(status: 2))
+    }
+    let Some(which) = args.get(a, 0) else {
+        fail("missing case")
+    }
+    let Some(size_arg) = args.get(a, 1) else {
+        fail("missing n")
+    }
+    let Some(reps_arg) = args.get(a, 2) else {
+        fail("missing reps")
+    }
+    let Some(warmup_arg) = args.get(a, 3) else {
+        fail("missing warmup")
+    }
+    let n = parse_u64(size_arg)
+    let reps = parse_u64(reps_arg)
+    let warmup = parse_u64(warmup_arg)
+    if n < 1 {
+        let _ = stderr.write(err, "n must be at least 1\n")
+        return Error(Exit(status: 2))
+    }
+    let segments = make_segments()
+    emit_case(which, "insert", c, out, n, reps, warmup, segments)?
+    emit_case(which, "get_hit", c, out, n, reps, warmup, segments)?
+    emit_case(which, "get_miss", c, out, n, reps, warmup, segments)?
+    emit_case(which, "longest_prefix", c, out, n, reps, warmup, segments)?
+    emit_case(which, "prefix_count", c, out, n, reps, warmup, segments)?
+    emit_case(which, "autocomplete", c, out, n, reps, warmup, segments)?
+    emit_case(which, "scan", c, out, n, reps, warmup, segments)?
+    emit_case(which, "remove", c, out, n, reps, warmup, segments)?
+    emit_case(which, "mixed", c, out, n, reps, warmup, segments)?
+    emit_case(which, "churn", c, out, n, reps, warmup, segments)?
+    Ok(())
+}
