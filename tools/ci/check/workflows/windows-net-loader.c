@@ -191,13 +191,14 @@ static void track(void *from, void *to) {
 // The guest computes with keys on its stack. No word of a key that is not of the
 // first or last 8 bytes, which it may clamp, may be below its frames, in either
 // byte order, when it next hashes, asks for a block or gives one back. This looks
-// for the last keys only. The PQ guest may leave no word of its secrets.
+// for the last keys only. The PQ and ML-DSA guests may leave no word of them.
 static __attribute__((noinline)) void unstacked(void) {
     const uint64_t *top = __builtin_frame_address(0);
     unsigned left = 0;
+    int all = pq_guest || ml_dsa_guest;
     for (size_t n = privates > 32 ? privates - 32 : 0; n < privates; ++n) {
         if (private[n].raw) continue;
-        for (size_t part = pq_guest ? 0 : 1; part < (pq_guest ? 4 : 2); ++part) {
+        for (size_t part = !all; part < (all ? 4 : 2); ++part) {
             uint64_t word;
             memcpy(&word, private[n].bytes + 8 * part - (private[n].size == 30), 8);
             uint64_t turned = __builtin_bswap64(word);
@@ -218,6 +219,15 @@ static WIN void *allocate(void *h, int flags, size_t n) {
     }
     return p;
 }
+// The ML-DSA guest's space for a key or a signature. Nearly all of it depends on
+// the key, so the guest must give it back as zeros, after its own 16-byte header.
+#define LATTICE 45536
+static unsigned lattices;
+static void lattice_gone(const unsigned char *p) {
+    if (malloc_usable_size((void *)p) < LATTICE + 16) return;
+    ++lattices;
+    for (size_t n = 16; n < LATTICE + 16; ++n) CHECK(!p[n]);
+}
 static WIN int release(void *h, int flags, void *p) {
     unproved_gone();
     lifted();
@@ -226,6 +236,7 @@ static WIN int release(void *h, int flags, void *p) {
         for (size_t n = 0; key_ops_guest && n < HELD; ++n) CHECK(!holds(p, n));
         for (size_t n = 0; n < privates; ++n)
             CHECK(!memmem(p, malloc_usable_size(p), private[n].bytes, private[n].size));
+        if (ml_dsa_guest) lattice_gone(p);
         --live_blocks;
         track(p, NULL);
     }
@@ -233,7 +244,7 @@ static WIN int release(void *h, int flags, void *p) {
     return 1;
 }
 static WIN void *resize(void *h, int flags, void *p, size_t n) {
-    if (!key_ops_guest && !pq_guest) return realloc(p, n);
+    if (!key_ops_guest && !pq_guest && !ml_dsa_guest) return realloc(p, n);
     // The system moves a block without clearing the old one.
     void *moved = allocate(h, flags, n);
     CHECK(moved);
@@ -991,6 +1002,181 @@ static void *send_console(void *arg) {
     return NULL;
 }
 static WIN void wall_clock(uint64_t *v) { *v = 116444736000000000 + ticks / 100; }
+// What the loader's own hashes leave on the stack is not the guest's.
+static __attribute__((noinline)) void unhashed(void) {
+    volatile uint64_t words[576];
+    for (size_t n = 0; n < sizeof words / sizeof *words; ++n) words[n] = 0;
+}
+// Verification for ML-DSA-65 from FIPS 204. The transform is the evaluation at the
+// odd powers of 1753, as section 7.5 defines it, so it shares no loop with the
+// guest's.
+#define DSA_Q 8380417
+struct shake { uint64_t a[25]; unsigned rate, at; };
+static void keccak_f(uint64_t *a) {
+    unsigned lfsr = 1;
+    for (int round = 0; round < 24; ++round) {
+        uint64_t c[5], t;
+        for (int x = 0; x < 5; ++x) c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        for (int x = 0; x < 5; ++x)
+            for (int y = 0; y < 25; y += 5) a[x + y] ^= c[(x + 4) % 5] ^ (c[(x + 1) % 5] << 1 | c[(x + 1) % 5] >> 63);
+        t = a[1];
+        for (int x = 1, y = 0, n = 1; n <= 24; ++n) {
+            int next = (2 * x + 3 * y) % 5, turn = n * (n + 1) / 2 % 64;
+            uint64_t held_lane;
+            x = y;
+            y = next;
+            held_lane = a[x + 5 * y];
+            a[x + 5 * y] = turn ? t << turn | t >> (64 - turn) : t;
+            t = held_lane;
+        }
+        for (int y = 0; y < 25; y += 5) {
+            memcpy(c, a + y, sizeof c);
+            for (int x = 0; x < 5; ++x) a[x + y] = c[x] ^ (~c[(x + 1) % 5] & c[(x + 2) % 5]);
+        }
+        for (int bit = 0; bit < 7; ++bit) {
+            if (lfsr & 1) a[0] ^= (uint64_t)1 << ((1 << bit) - 1);
+            lfsr = lfsr << 1 ^ (lfsr >> 7) * 0x171;
+        }
+    }
+}
+static void shake_byte(struct shake *s, unsigned char byte) {
+    s->a[s->at / 8] ^= (uint64_t)byte << s->at % 8 * 8;
+    if (++s->at == s->rate) keccak_f(s->a), s->at = 0;
+}
+static void shake_in(struct shake *s, const unsigned char *in, size_t size) {
+    while (size--) shake_byte(s, *in++);
+}
+static void shake_end(struct shake *s) {
+    s->a[s->at / 8] ^= (uint64_t)0x1f << s->at % 8 * 8;
+    s->a[s->rate / 8 - 1] ^= (uint64_t)1 << 63;
+    s->at = s->rate;
+}
+static unsigned char shake_out(struct shake *s) {
+    if (s->at == s->rate) keccak_f(s->a), s->at = 0;
+    unsigned char byte = s->a[s->at / 8] >> s->at % 8 * 8;
+    ++s->at;
+    return byte;
+}
+static void shake256(const unsigned char *a, size_t an, const unsigned char *b, size_t bn, unsigned char *out, size_t n) {
+    struct shake s = {.rate = 136};
+    shake_in(&s, a, an);
+    shake_in(&s, b, bn);
+    shake_end(&s);
+    while (n--) *out++ = shake_out(&s);
+    explicit_bzero(&s, sizeof s);
+}
+static uint32_t dsa_powers[512];
+static void dsa_evaluate(const uint32_t *in, uint32_t *out) {
+    for (unsigned i = 0; i < 256; ++i) {
+        uint64_t sum = 0;
+        for (unsigned j = 0; j < 256; ++j) sum += (uint64_t)in[j] * dsa_powers[(2 * i + 1) * j % 512];
+        out[i] = sum % DSA_Q;
+    }
+}
+static void dsa_interpolate(const uint32_t *in, uint32_t *out) {
+    for (unsigned j = 0; j < 256; ++j) {
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < 256; ++i) sum += (uint64_t)in[i] * dsa_powers[(512 - (2 * i + 1) * j % 512) % 512];
+        out[j] = sum % DSA_Q * 8347681 % DSA_Q;
+    }
+}
+static uint32_t bits_at(const unsigned char *from, unsigned index, unsigned width) {
+    uint32_t v = 0;
+    for (unsigned n = 0, at = index * width; n < width; ++n, ++at) v |= (uint32_t)(from[at / 8] >> at % 8 & 1) << n;
+    return v;
+}
+static int dsa_verifies(const unsigned char *public, const unsigned char *sig, const unsigned char *msg, size_t size) {
+    static uint32_t z[5][256], c[256], t[256], sum[256], row[256], w[256];
+    unsigned char hint[6][256] = {{0}}, tr[66] = {0}, mu[64], high[768] = {0}, again[48];
+    if (!dsa_powers[0])
+        for (uint64_t n = 0, power = 1; n < 512; ++n, power = power * 1753 % DSA_Q) dsa_powers[n] = power;
+    const unsigned char *hints = sig + 3248;
+    unsigned used = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned end = hints[55 + i], first = used;
+        if (end < used || end > 55) return 0;
+        for (; used < end; ++used) {
+            if (used > first && hints[used] <= hints[used - 1]) return 0;
+            hint[i][hints[used]] = 1;
+        }
+    }
+    for (; used < 55; ++used) if (hints[used]) return 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        uint32_t plain[256];
+        for (unsigned j = 0; j < 256; ++j) {
+            int v = (1 << 19) - (int)bits_at(sig + 48 + 640 * i, j, 20);
+            if (abs(v) >= (1 << 19) - 196) return 0;
+            plain[j] = v < 0 ? v + DSA_Q : v;
+        }
+        dsa_evaluate(plain, z[i]);
+    }
+    struct shake s = {.rate = 136};
+    shake_in(&s, sig, 48);
+    shake_end(&s);
+    uint64_t signs = 0;
+    uint32_t ball[256] = {0};
+    for (int i = 0; i < 8; ++i) signs |= (uint64_t)shake_out(&s) << 8 * i;
+    for (unsigned i = 207; i < 256; ++i, signs >>= 1) {
+        unsigned j = shake_out(&s);
+        while (j > i) j = shake_out(&s);
+        ball[i] = ball[j];
+        ball[j] = signs & 1 ? DSA_Q - 1 : 1;
+    }
+    dsa_evaluate(ball, c);
+    shake256(public, 1952, NULL, 0, tr, 64);
+    shake256(tr, 66, msg, size, mu, 64);
+    for (unsigned i = 0; i < 6; ++i) {
+        memset(sum, 0, sizeof sum);
+        for (unsigned j = 0; j < 5; ++j) {
+            unsigned char at[2] = {j, i};
+            struct shake entry = {.rate = 168};
+            shake_in(&entry, public, 32);
+            shake_in(&entry, at, 2);
+            shake_end(&entry);
+            // The matrix is in the order of the standard's transform, which puts the
+            // power 2 * brv(n) + 1 at n.
+            for (unsigned n = 0; n < 256;) {
+                uint32_t v = shake_out(&entry);
+                v |= (uint32_t)shake_out(&entry) << 8;
+                v |= (uint32_t)(shake_out(&entry) & 127) << 16;
+                if (v >= DSA_Q) continue;
+                unsigned place = 0;
+                for (int b = 0; b < 8; ++b) place |= (n >> b & 1) << (7 - b);
+                sum[place] = (sum[place] + (uint64_t)v * z[j][place]) % DSA_Q;
+                ++n;
+            }
+        }
+        for (unsigned j = 0; j < 256; ++j) row[j] = bits_at(public + 32 + 320 * i, j, 10) << 13;
+        dsa_evaluate(row, t);
+        for (unsigned j = 0; j < 256; ++j) sum[j] = (sum[j] + (uint64_t)(DSA_Q - c[j]) * t[j]) % DSA_Q;
+        dsa_interpolate(sum, w);
+        for (unsigned j = 0; j < 256; ++j) {
+            int low = w[j] % 523776, top;
+            if (low > 261888) low -= 523776;
+            top = (int)w[j] - low == DSA_Q - 1 ? (--low, 0) : ((int)w[j] - low) / 523776;
+            if (hint[i][j]) top = (top + (low > 0 ? 1 : 15)) % 16;
+            high[128 * i + j / 2] |= top << j % 2 * 4;
+        }
+    }
+    shake256(mu, 64, high, sizeof high, again, 48);
+    return !memcmp(sig, again, 48);
+}
+// The guest gives an HMAC the signature, the public key and the message.
+static unsigned verified, forged;
+static void lattice_seen(const unsigned char *secret, unsigned secret_size, const unsigned char *in, unsigned size) {
+    int valid = secret_size == 5 && !memcmp(secret, "valid", 5);
+    if (!valid && (secret_size != 6 || memcmp(secret, "forged", 6))) return;
+    CHECK(size >= 5261 && dsa_verifies(in + 3309, in, in + 5261, size - 5261) == valid);
+    ++*(valid ? &verified : &forged);
+}
+// A draw is a key's seed or a signature's. The seed of the key's small numbers
+// and the one that its masks come from are what FIPS 204 makes of the first.
+static void lattice_draw(const unsigned char *seed) {
+    static unsigned char made[128];
+    make_private(seed, 32, 0);
+    shake256(seed, 32, (const unsigned char *)"\6\5", 2, made, sizeof made);
+    for (int at = 32; at < 128; at += 32) make_private(made + at, 32, 0);
+}
 static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsigned flags) {
     static uint64_t state = 88172645463325252;
     CHECK(!algorithm && flags == 2);
@@ -1010,6 +1196,11 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
         CHECK(n == sizeof ticket_key);
         memcpy(ticket_key, to, held[3].size = n);
     } else if (points_made && n >= 32) make_private(to, n, 0);
+    if (ml_dsa_guest) {
+        CHECK(n == 32);
+        lattice_draw(to);
+        unhashed();
+    }
     return 0;
 }
 // BCryptHash for its hash and HMAC pseudo-handles, from FIPS 180-4 and RFC 2104. The constants of SHA-256 are the high halves of these.
@@ -1173,15 +1364,11 @@ static __attribute__((noinline)) int hashed(void *algorithm, const unsigned char
     lay(out, room);
     return 0;
 }
-// What the hash above leaves on the stack is not the guest's.
-static __attribute__((noinline)) void unhashed(void) {
-    volatile uint64_t words[576];
-    for (size_t n = 0; n < sizeof words / sizeof *words; ++n) words[n] = 0;
-}
 static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secret_size,
                     const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
     unstacked();
     int status = hashed(algorithm, secret, secret_size, in, size, out, room);
+    if (ml_dsa_guest) lattice_seen(secret, secret_size, in, size);
     unhashed();
     return status;
 }
@@ -1879,17 +2066,6 @@ static WIN void dir_finish(unsigned status) {
     exit(0);
 }
 
-static WIN uint64_t trap_handle(unsigned id) {
-    CHECK(id == (unsigned)-12);
-    return 1;
-}
-static WIN int trap_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
-    static const char expected[] = "ML-DSA-65 is not yet supported on target x86_64-pc-windows-msvc\n";
-    CHECK(h == 1 && !over && !writes++);
-    CHECK(len == sizeof expected - 1 && !memcmp(src, expected, len));
-    *n = len;
-    return 1;
-}
 static WIN void pq_finish(unsigned status) {
     if (status) fprintf(stderr, "PQ guest exit %u\n", status);
     CHECK(!status && !live_blocks && entropy_draws);
@@ -1900,9 +2076,13 @@ static WIN void pq_finish(unsigned status) {
            checks, entropy_draws, (unsigned)MATERIAL, (unsigned)privates, live_blocks);
     exit(0);
 }
-static WIN void trap_finish(unsigned status) {
-    CHECK(status == 101 && writes == 1);
-    printf("Win64 ML-DSA-65: refused by name, exit 101\n");
+static WIN void ml_dsa_finish(unsigned status) {
+    if (status) fprintf(stderr, "ML-DSA guest exit %u\n", status);
+    CHECK(!status && !live_blocks && entropy_draws && verified && forged);
+    CHECK(lattices > verified);
+    printf("Win64 ML-DSA-65: %u checks, %u entropy draws, %u signatures verified and %u forgeries refused, "
+           "%u signing spaces and %u secrets cleared, %u live blocks\n",
+           checks, entropy_draws, verified, forged, lattices, (unsigned)privates, live_blocks);
     exit(0);
 }
 static WIN uint64_t unused_import(void) { return 0; }
@@ -1949,9 +2129,7 @@ static void *thunk(const char *name) {
     }
     if (ml_dsa_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
-        if (!strcmp(name, "GetStdHandle")) return trap_handle;
-        if (!strcmp(name, "WriteFile")) return trap_write;
-        if (!strcmp(name, "ExitProcess")) return trap_finish;
+        if (!strcmp(name, "ExitProcess")) return ml_dsa_finish;
     }
     if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
