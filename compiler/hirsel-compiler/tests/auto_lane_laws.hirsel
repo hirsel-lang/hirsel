@@ -1577,7 +1577,11 @@ fn byte_pair_count_requires_both_hits_and_no_early_exit() {
         ("if x == 10 || x == 13 { return n }", "early_exit"),
         ("if x == 10 || x == 13 { n += 1 }\nif x == 34 { return n }", "early_exit"),
         ("if x == 10 || x == 13 { n += 2 }", "unproven_failure_check"),
-        ("if x == 10 || x == 13 { n += 1 } else { n = 0 }", "unproven_failure_check"),
+        ("if x == 10 || x == 13 { n += 1 } else { n = 0 }", "branch_replaces_total"),
+        ("if x == 10 { n += 1 } else if x == 13 { n = 5 }", "single_byte_test"),
+        ("if x == 10 || x == 13 {} else { n += 1 }", "byte_pair_counts_misses"),
+        ("if x == 10 || xs[3] == 13 { n += 1 }", "conditional_memory_access"),
+        ("if x == 10 || x == 13 { n += 1 }\nn = n ^ 1", "total_changes_after_branch"),
         (
             "n = n / int.widen::[u8, u64](x)\nif x == 10 || x == 13 { n += 1 }",
             "unsupported_body_operation",
@@ -1669,5 +1673,302 @@ fn branchy_folds_match_scalar_and_emit_packed_lanes() {
                 assert(lane_result(fast, heap, [HEAP, limit]) == want)
             }
         }
+    }
+}
+
+const EACH: String = "for x in xs {"
+
+const FIRST_64: String = "for i in 0u64 .. 64 {\nlet x = xs[i]"
+
+fn packed_words(n: u64) -> List[u64] {
+    let words: List[u64] = [0, 7, 1, LOW32, 9, 0x80000000, 7, 0x7fffffff, 2, 8, 0x80000001]
+    let mut heap: List[u64] = [HEAP + 16, n]
+    for i in 0u64 .. n {
+        let x = words[i % list.len(words)]
+        if i % 2 == 0 {
+            list.push(mut heap, x)
+        } else {
+            heap[2 + i / 2] |= x << 32
+        }
+    }
+    heap
+}
+
+@test
+fn branchy_counts_match_scalar_values_traps_and_places() {
+    let mut overflows = 0u64
+    for (
+        head,
+        step,
+        checked,
+        why,
+    ) in [
+        (FIRST_64, "if x < limit { n += 1 }", true, "comparison_count"),
+        (FIRST_64, "if x >= limit { continue }\nn += 1", true, "comparison_count"),
+        (FIRST_64, "if x < limit {} else { n += 1 }", true, "comparison_count"),
+        (FIRST_64, "if limit == x { n += 1 }", true, "comparison_count"),
+        (EACH, "if x < limit { n = int.wrapping_add(n, 1u32) }", false, "comparison_count"),
+        (EACH, "if x < limit { n += 1 }", true, "unproven_failure_check"),
+        (FIRST_64, "if x < limit { n += 2 }", true, "unproven_failure_check"),
+        (FIRST_64, "if x < limit { n += 1 }\nif x > 3 { n += 1 }", true, "unproven_failure_check"),
+        (FIRST_64, "if x == 7 { return 999 }\nif x < limit { n += 1 }", false, "early_exit"),
+        (FIRST_64, "if x < limit { n += 1 }\nif x == 7 { return n }", false, "early_exit"),
+        (FIRST_64, "if x == 7 { break }\nif x < limit { n += 1 }", false, "early_exit"),
+        (
+            FIRST_64,
+            "if x == 9 { continue }\nif x < limit { n += 1 }",
+            false,
+            "branch_arms_do_not_join",
+        ),
+        (
+            FIRST_64,
+            "if x < limit { n += 1 }\nn = int.wrapping_add(n, 1u32)",
+            false,
+            "total_changes_after_branch",
+        ),
+        (FIRST_64, "if x < limit { n += 1 } else { n = 0 }", false, "branch_replaces_total"),
+        (FIRST_64, "if x < limit { n = 5 } else { n += 1 }", false, "branch_replaces_total"),
+        (
+            EACH,
+            "if x < limit { n = int.wrapping_add(n, 1u32) } else { n = 0 }",
+            false,
+            "branch_replaces_total",
+        ),
+        (
+            EACH,
+            "if x < limit { n = int.wrapping_add(n, 2u32) }",
+            false,
+            "unsupported_branch_update",
+        ),
+        (EACH, "if x < limit { n = n ^ 1 }", false, "unsupported_branch_update"),
+        (
+            EACH,
+            "if x < n { n = int.wrapping_add(n, 1u32) }",
+            false,
+            "compared_value_changes_in_loop",
+        ),
+    ] {
+        for ty in ["u32", "i32"] {
+            // The total is a u32, so only that element type can be compared with it.
+            if ty == "i32" && why == "compared_value_changes_in_loop" {
+                continue
+            }
+            // The middle seed lets 64 turns reach the greatest u32, the last one lets them pass it.
+            for seed in [0u64, LOW32 - 64, LOW32 - 30] {
+                let raw = placed_loops(
+                    "fn count(xs: List[\(ty)], limit: \(ty)) -> u32 {\nlet mut n = \(seed)u32\n\(head)\n\(step)\n}\nn\n}\n",
+                )
+                let packed = why == "comparison_count" && !(checked && seed > LOW32 - 64)
+                let reason = if why == "comparison_count" && !packed {
+                    "unproven_failure_check"
+                } else {
+                    why
+                }
+                let slow = lane_image(raw[0])
+                let fast = lane_image(lane_decision(raw[0], reason, packed))
+                for n in [0u64, 1u64, 8u64, 15u64, 40u64, 64u64, 73u64] {
+                    let heap = packed_words(n)
+                    for limit in [0u64, 8u64, 0x7fffffffu64, LOW32] {
+                        let bound: u64 = int.truncate(threshold_value(limit, ty == "i32"))
+                        let want = pair_result(slow, heap, [HEAP, bound])
+                        let got = pair_result(fast, heap, [HEAP, bound])
+                        assert(
+                            got
+                                == want, "\(ty) \(seed) \(step) over \(n) below \(limit) got \(got.0),\(got.1), expected \(want.0),\(want.1)",
+                        )
+                        if want.1 == OVER {
+                            overflows += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(overflows != 0)
+}
+
+@test
+fn lane_refusals_name_what_stopped_them() {
+    let up = "for i in 0u64 .. list.len(xs) {"
+    let some = "for i in 0u64 .. 64 {"
+    let narrow = "let mut n = 0u32"
+    let wide = "let mut n = 0u64"
+    for (
+        sig,
+        body,
+        why,
+    ) in [
+        (
+            "xs: Bytes) -> u64", "\(wide)\nfor x in xs { if x == 10 { n += 1 } }\nn",
+            "unsupported_compare_width",
+        ),
+        (
+            "xs: List[u64], k: u64) -> u64", "\(wide)\nfor x in xs { if x < k { n = int.wrapping_add(n, 1u64) } }\nn",
+            "unsupported_compare_width",
+        ),
+        (
+            "xs: Bytes) -> u64", "\(wide)\nfor x in xs { if x < 10 || x == 13 { n += 1 } }\nn",
+            "unsupported_branch_test",
+        ),
+        (
+            "xs: Bytes) -> u64", "\(wide)\nfor x in xs { if x == 10 || x > 40 { n += 1 } }\nn",
+            "single_byte_test",
+        ),
+        (
+            "n: u64) -> u64",
+            "let mut t = 0u64\nfor i in 0u64 .. n { t = t ^ i }\nt",
+            "no_lane_memory",
+        ),
+        (
+            "xs: List[u64]) -> u64", "\(wide)\nlet mut m = 0u64\nfor x in xs {\nn = n ^ x\nm = m | x\n}\nn ^ m",
+            "unsupported_carried_values",
+        ),
+        (
+            "mut xs: List[u64]) -> u64", "\(wide)\n\(up)\nn = n ^ i\nxs[i] = 9\n}\nn",
+            "store_with_carried_value",
+        ),
+        (
+            "mut xs: List[u32], k: u32, j: u64) -> u32", "\(narrow)\n\(some)\nxs[i] = 0\nif xs[j] < k { n += 1 }\n}\nn",
+            "store_with_carried_value",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = int.wrapping_mul(n, x) }\nn",
+            "unsupported_reduction",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = x }\nn",
+            "unsupported_lane_operation",
+        ),
+        (
+            "xs: List[u32]) -> u64", "\(wide)\nfor x in xs { n = int.wrapping_add(n, int.widen(x)) }\nn",
+            "reduction_width_mismatch",
+        ),
+        ("mut xs: List[f64], k: f64)", "\(up) xs[i] = xs[i] * k }", "single_stream_f64_map"),
+        ("mut xs: List[f32], k: f32)", "\(up) xs[i] = xs[i] * k + k }", "map_operand_not_loaded"),
+        ("mut xs: List[f32])", "\(up) xs[i] = float.sqrt(xs[i]) }", "unsupported_float_operation"),
+        (
+            "mut xs: List[f32], k: f32)", "\(up)\nlet x = xs[i]\nxs[i] = if float.lt(x, k) { 1.0 } else { x }\n}",
+            "unsupported_select_map",
+        ),
+        (
+            "mut xs: List[u32])", "\(up) xs[i] = int.wrapping_add(xs[i], int.truncate(i)) }",
+            "map_input_changes_in_loop",
+        ),
+        (
+            "mut xs: List[u32], k: u32)", "\(up) xs[i] = int.wrapping_sub(k, xs[i]) }",
+            "map_operand_not_loaded",
+        ),
+        (
+            "mut xs: List[u64], k: u64)", "\(up) xs[i] = int.wrapping_mul(xs[i], k) }",
+            "unsupported_lane_operation",
+        ),
+        (
+            "mut xs: List[u32], k: u32)", "\(up) xs[i] = xs[i] << (k & 31) }",
+            "unsupported_shift_count",
+        ),
+        ("mut xs: List[u32], k: u32)", "\(up) xs[i] = xs[i] / 3 }", "unsupported_body_operation"),
+        ("mut xs: List[u32], k: u32)", "\(up) xs[i] = xs[i] + k }", "unproven_failure_check"),
+        (
+            "mut xs: List[u32], k: u32)", "\(up) if xs[i] < k { xs[i] = 0 } }",
+            "conditional_memory_access",
+        ),
+        (
+            "xs: List[u32], k: u32) -> u32", "\(narrow)\n\(up) if k < 9 { n = n ^ xs[i] } }\nn",
+            "conditional_memory_access",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\n\(some) n = n ^ xs[i * 2] }\nn",
+            "non_contiguous_access",
+        ),
+        (
+            "xs: List[(u32, u32)]) -> u32", "\(narrow)\n\(up) n = n ^ xs[i].1 }\nn",
+            "unsupported_element_address",
+        ),
+        (
+            "xs: List[i8]) -> i8",
+            "let mut n = 0i8\nfor x in xs { n = n ^ x }\nn",
+            "unsupported_element_type",
+        ),
+        (
+            "xs: List[u32], ys: List[u32]) -> u32", "\(narrow)\n\(some) n = n ^ (xs[i] & ys[i]) }\nn",
+            "too_many_memory_streams",
+        ),
+        (
+            "xs: List[u32], ys: List[u64]) -> u64", "\(wide)\n\(some) n = n ^ (int.widen(xs[i]) & ys[i]) }\nn",
+            "mixed_element_widths",
+        ),
+        (
+            "mut xs: List[u32], ys: List[u32], zs: List[u32])", "\(some) xs[i] = ys[i] ^ zs[i] }",
+            "store_target_not_read",
+        ),
+        (
+            "mut xs: List[u32], mut ys: List[u32])", "\(some)\nxs[i] = 1\nys[i] = 2\n}",
+            "stored_values_differ",
+        ),
+        (
+            "mut xs: List[u32], ys: List[u32]) -> u32", "\(narrow)\n\(some)\nxs[i] = 1\nn = n ^ ys[i]\n}\nn",
+            "read_after_store",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nlet mut i = 0u64\nwhile i < 64 {\nn = n ^ xs[i]\ni += 2\n}\nn",
+            "unsupported_induction_step",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nlet mut i = 0u32\nwhile i < 64 {\nn = n ^ xs[int.widen(i)]\ni += 1\n}\nn",
+            "unsupported_induction_width",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nlet mut i = 0u64\nwhile i <= 63 {\nn = n ^ xs[i]\ni += 1\n}\nn",
+            "unsupported_induction_range",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nlet mut i = 0u64\nwhile i < 64 {\nlet x = xs[i]\ni += 1\nif x == 7 { continue }\nn = n ^ x\n}\nn",
+            "multiple_back_edges",
+        ),
+        (
+            "xs: List[u32], k: u32, start: u32) -> u32",
+            "let mut n = start\nfor x in xs { if x < k { n = int.wrapping_add(n, 1u32) } }\nn",
+            "initial_total_too_wide",
+        ),
+        (
+            "xs: List[u32]) -> u32", "\(narrow)\nfor x in xs { n = n ^ int.count_ones(x) }\nn",
+            "unsupported_body_call",
+        ),
+        (
+            "mut xs: List[u32], k: u64, j: u64)", "\(some)\nxs[i] = 0\nif i ^ j < k { let _ = int.wrapping_add(i, j) }\n}",
+            "unsupported_body_branch",
+        ),
+    ] {
+        let raw = placed_loops("fn f(\(sig) {\n\(body)\n}\n")
+        let _ = lane_decision(raw[0], why, false)
+    }
+}
+
+@test
+fn task_loops_without_ticks_name_what_keeps_them_scalar() {
+    for (
+        sig,
+        body,
+        plain,
+        why,
+    ) in [
+        (
+            "mut out: List[u32], xs: List[u32]) -> u32",
+            "list.push(mut out, 1)\nlet mut n = 0u32\nfor x in xs { n = n ^ x }\nn",
+            "wrapping_reduction",
+            "task_body_effects",
+        ),
+        (
+            "n: u64) -> u64",
+            "let mut t = 0u64\nfor i in 0u64 .. n { t = t ^ i }\nt",
+            "no_lane_memory",
+            "no_lane_memory",
+        ),
+    ] {
+        let raw = placed_loops("fn f(\(sig) {\n\(body)\n}\n")
+        let _ = lane_decision(raw[0], plain, plain != why)
+        let mut task = clone(raw[0])
+        task.task_base = lower.task_base(2)
+        assert(lane_decision(task, why, false).task_base == task.task_base)
     }
 }
