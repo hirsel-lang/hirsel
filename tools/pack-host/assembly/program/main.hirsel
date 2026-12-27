@@ -144,9 +144,11 @@ fn receive(
     mut uploads: Transfers,
     input: Stdin,
     output: Stdout,
+    take raw: Bytes,
     count: u64,
 ) -> Result[Bytes, Exit] waits {
-    let mut raw: Bytes = list.with_capacity(count)
+    let mut raw = take raw
+    list.reserve(mut raw, count - list.len(raw))
     while list.len(raw) < count {
         let mut part: Bytes = list.with_capacity(order.min(65536u64, count - list.len(raw)))
         let until = expire(ctx, mut a, mut uploads, output)?
@@ -162,17 +164,19 @@ fn receive(
 fn next_request(
     ctx: Context,
     mut a: Admissions,
+    mut seen: Seen,
     mut uploads: Transfers,
     input: Stdin,
     output: Stdout,
 ) -> Result[platform.launcher.Request, Exit] waits {
-    let head = receive(ctx, mut a, mut uploads, input, output, 4)?
+    let start = save_until_input(ctx, mut seen, input)
+    let head = receive(ctx, mut a, mut uploads, input, output, take start, 4)?
     let mut at = 0u64
     let size: u64 = int.widen(std.codec.take_u32(head, mut at) ?=> |_| Exit(status: 65))
     if size > platform.launcher.SESSION_MAX {
         return Error(Exit(status: 65))
     }
-    let body = receive(ctx, mut a, mut uploads, input, output, size)?
+    let body = receive(ctx, mut a, mut uploads, input, output, [], size)?
     let codec: std.codec.Codec[platform.launcher.Request] = std.codec.of()
     let request = platform.launcher.decode_session(codec, body) ?=> |_| Exit(status: 65)
     if !allowed(request) {
@@ -251,9 +255,7 @@ fn perform(
         return Ok([take event])
     }
     if let Start(launch) = view request {
-        let event = evaluate(ctx, mut seen, launch)
-        keep_seen(ctx, mut seen)
-        return Ok([take event])
+        return Ok([evaluate(ctx, mut seen, launch)])
     }
     let order: platform.launcher.Request = match request {
         Admit(
@@ -348,10 +350,7 @@ fn perform(
                 mut events,
                 take work,
             ) {
-                Ok(take response) => {
-                    keep_seen(ctx, mut seen)
-                    take response
-                },
+                Ok(take response) => take response,
                 Error(take why) => worker_failed(mut a, id, take why),
             }
             if let Some(take e) = take event {
@@ -424,9 +423,6 @@ fn disconnect(root: Dir, mut uploads: Transfers) -> Result[(), Exit] waits {
 
 // The checked bodies this worker keeps between releases. Two recipes of a large App take 18 MB.
 const CHECKED_BYTES: u64 = 67108864
-const ADMITTED_BODIES: String = ".hirsel-admitted-bodies"
-const ADMITTED_BODIES_TMP: String = ".hirsel-admitted-bodies-tmp-0"
-const ADMITTED_BODY_MAX: u64 = CHECKED_BYTES + 1048576
 
 // What this worker verified, so that the steps of one deploy do not verify a recipe again.
 type Seen {
@@ -435,84 +431,39 @@ type Seen {
     held: Option[packed.admit_serving.Release],
     // What each assembly lets its program do, which the next release is compared with.
     served: Map[Hash, Previous],
+    saved: SavedBodies,
 }
 
-fn admission_identity(ctx: Context) -> Hash {
-    let mut raw: Bytes = b"hirsel.assembly.admitted-bodies.v2"
-    list.append(mut raw, inline.as_list(ctx.toolchain))
-    list.append(mut raw, inline.as_list(ctx.packed_compiler))
-    list.append(mut raw, inline.as_list(ctx.worker))
-    list.put_word_le(mut raw, CHECKED_BYTES)
-    list.put_word_le(mut raw, platform.launcher.MAX_FRAME)
+const SAVED_BODIES: String = "admitted-bodies"
+
+// A record's length, then its link.
+const SAVED_HEAD: u64 = 40
+
+// About how much is saved between two looks at the input: a request waits for no more.
+const SAVE_BYTES: u64 = 262144
+
+// Where the next record of `SAVED_BODIES` goes. The file starts with `saved_identity` and only
+// grows, until the store starts again. A record's link hashes the link before it and the record,
+// so the bodies up to the first record that is torn or altered are exactly those that were saved.
+// Nothing syncs it: losing its end only means checking those bodies again.
+type SavedBodies {
+    link: Hash,
+    end: u64,
+}
+
+fn saved_identity(ctx: Context) -> Hash {
+    let mut raw: Bytes = b"hirsel.assembly.admitted-bodies.v3"
+    for part in [ctx.toolchain, ctx.packed_compiler, ctx.worker] {
+        list.append(mut raw, inline.as_list(part))
+    }
     std.sha256.hash(raw)
 }
 
-fn recover_seen_files(root: Dir) waits {
-    let mut entries: List[std.dir.Entry] = []
-    let Ok(()) = std.dir.list(root, mut entries, None) else {
-        return
-    }
-    for entry in entries {
-        if string.starts_with(entry.name, ADMITTED_BODIES_TMP) {
-            let _ = host.remove(root, entry.name)
-        }
-    }
-}
-
-fn recalled_seen(ctx: Context) -> admission.publication.CheckedBodies waits {
-    let mut raw: Bytes = []
-    let Ok(()) = std.file.read_bounded(ctx.root, mut raw, ADMITTED_BODIES, ADMITTED_BODY_MAX) else {
-        return admission.publication.checked_bodies_within(CHECKED_BYTES)
-    }
-    if list.len(raw) < 72 || list.slice(raw, 0, 32) != inline.as_list(admission_identity(ctx)) {
-        return admission.publication.checked_bodies_within(CHECKED_BYTES)
-    }
-    let size = list.word_le(raw, 32)
-    if size > ADMITTED_BODY_MAX || size + 72 != list.len(raw) {
-        return admission.publication.checked_bodies_within(CHECKED_BYTES)
-    }
-    let body = list.slice(raw, 40, 40 + size)
-    if list.slice(raw, 40 + size, 72 + size) != inline.as_list(std.sha256.hash(body)) {
-        return admission.publication.checked_bodies_within(CHECKED_BYTES)
-    }
-    admission.publication.recalled_bodies_with_limits(body, CHECKED_BYTES, publication_limits())
-}
-
-fn keep_seen(ctx: Context, mut seen: Seen) waits {
-    if !seen.bodies.grew {
-        return
-    }
-    let Some(body) = admission.publication.body_record_all(seen.bodies) else {
-        return
-    }
-    let identity = admission_identity(ctx)
-    let mut raw: Bytes = list.with_capacity(72 + list.len(body))
-    list.append(mut raw, inline.as_list(identity))
-    list.put_word_le(mut raw, list.len(body))
-    list.append(mut raw, body)
-    list.append(mut raw, inline.as_list(std.sha256.hash(body)))
-    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 32)
-    string.push(mut tmp, ADMITTED_BODIES_TMP)
-    let Ok(mut file) = std.file.create_temp(ctx.root, mut tmp) else {
-        return
-    }
-    if result.is_err(host.write(mut file, raw)) || result.is_err(host.sync(mut file)) {
-        let _ = host.close(take file)
-        let _ = host.remove(ctx.root, tmp)
-        return
-    }
-    if result.is_err(host.close(take file)) {
-        let _ = host.remove(ctx.root, tmp)
-        return
-    }
-    if result.is_err(host.rename(ctx.root, tmp, ADMITTED_BODIES)) {
-        let _ = host.remove(ctx.root, tmp)
-        return
-    }
-    if result.is_err(host.sync_dir(ctx.root)) {
-        return
-    }
-    admission.publication.mark_bodies_saved(mut seen.bodies)
+fn saved_link(before: Hash, record: Bytes) -> Hash {
+    let mut state = std.sha256.start()
+    std.sha256.add(mut state, inline.as_list(before), 0, 32)
+    std.sha256.add(mut state, record, 0, list.len(record))
+    std.sha256.finish(state)
 }
 
 fn nothing_seen() -> Seen {
@@ -520,15 +471,82 @@ fn nothing_seen() -> Seen {
         bodies: admission.publication.checked_bodies_within(CHECKED_BYTES),
         held: None,
         served: map.new(),
+        saved: SavedBodies(link: [0; 32], end: 0),
     )
 }
 
-fn nothing_seen_with(ctx: Context) -> Seen waits {
-    Seen(
-        bodies: recalled_seen(ctx),
-        held: None,
-        served: map.new(),
-    )
+/// What an earlier worker with the same admission code left.
+fn recalled_seen(ctx: Context) -> Seen waits {
+    let mut seen = nothing_seen()
+    // Even a row alone in its record takes less than twice what the store counts for it.
+    let Ok(raw) = get(ctx.root, SAVED_BODIES, 2 * CHECKED_BYTES) else {
+        return take seen
+    }
+    let mut link = saved_identity(ctx)
+    if list.len(raw) < 32 || list.slice(raw, 0, 32) != inline.as_list(link) {
+        return take seen
+    }
+    let mut at = 32u64
+    while list.len(raw) - at >= SAVED_HEAD {
+        let size = list.word_le(raw, at)
+        let start = at + SAVED_HEAD
+        if size > list.len(raw) - start {
+            break
+        }
+        let record = list.slice(raw, start, start + size)
+        let next = saved_link(link, record)
+        if list.slice(raw, at + 8, start) != inline.as_list(next)
+            || !admission.publication.recall_bodies(mut seen.bodies, record) {
+            break
+        }
+        link = next
+        at = start + size
+    }
+    seen.saved = SavedBodies(link, end: at)
+    take seen
+}
+
+/// Saves some of the bodies checked since the last save.
+fn save_bodies(ctx: Context, mut seen: Seen) waits {
+    let Some(new) = admission.publication.new_bodies(mut seen.bodies, SAVE_BYTES) else {
+        return
+    }
+    let first = new.restarted || seen.saved.end == 0
+    let mut raw: Bytes = list.with_capacity(32 + SAVED_HEAD + list.len(new.record))
+    if first {
+        seen.saved = SavedBodies(link: saved_identity(ctx), end: 0)
+        list.append(mut raw, inline.as_list(seen.saved.link))
+    }
+    let link = saved_link(seen.saved.link, new.record)
+    list.put_word_le(mut raw, list.len(new.record))
+    list.append(mut raw, inline.as_list(link))
+    list.append(mut raw, new.record)
+    let mode: OpenMode = if first {
+        Write
+    } else {
+        ReadWrite
+    }
+    let Ok(mut file) = std.file.open(ctx.root, SAVED_BODIES, mode) else {
+        ctx.log("cannot open \(SAVED_BODIES)")
+        return
+    }
+    if result.is_err(std.file.write_at(mut file, seen.saved.end, raw)) {
+        ctx.log("cannot write \(SAVED_BODIES)")
+        return
+    }
+    seen.saved = SavedBodies(link, end: seen.saved.end + list.len(raw))
+}
+
+/// Saves bodies until a request arrives or all are saved, and returns the bytes it read of one.
+fn save_until_input(ctx: Context, mut seen: Seen, input: Stdin) -> Bytes waits {
+    let mut raw: Bytes = list.with_capacity(4)
+    while admission.publication.has_new_bodies(seen.bodies) {
+        let Ok(None) = stdin.try_read(input, mut raw) else {
+            break
+        }
+        save_bodies(ctx, mut seen)
+    }
+    take raw
 }
 
 fn serve(ctx: Context, input: Stdin, output: Stdout) -> Result[(), Exit] waits {
@@ -537,10 +555,9 @@ fn serve(ctx: Context, input: Stdin, output: Stdout) -> Result[(), Exit] waits {
     let mut packages = packages()
     let mut ready: Map[u64, Ready] = map.new()
     let mut s = session()
-    recover_seen_files(ctx.root)
-    let mut seen = nothing_seen_with(ctx)
+    let mut seen = recalled_seen(ctx)
     let mut uploads = Transfers(rows: map.new())
-    while let Ok(take request) = next_request(ctx, mut a, mut uploads, input, output) {
+    while let Ok(take request) = next_request(ctx, mut a, mut seen, mut uploads, input, output) {
         for event in perform(
             ctx,
             mut s,

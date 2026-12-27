@@ -28,6 +28,10 @@ pub type CheckedBodies {
     // Counts the releases, and tells whether this one checked a body itself.
     release: u64,
     grew: bool,
+    // Rows that `new_bodies` has yet to give out, and whether rows it gave out
+    // have since been let go.
+    fresh: List[SharedKey],
+    dropped: bool,
 }
 
 pub fn checked_bodies() -> CheckedBodies {
@@ -46,6 +50,8 @@ pub fn checked_bodies_within(cap: u64) -> CheckedBodies {
         full: false,
         release: 1,
         grew: false,
+        fresh: [],
+        dropped: false,
     )
 }
 
@@ -87,75 +93,97 @@ pub fn next_release(mut seen: CheckedBodies) {
 /// The bodies that this release met, whether or not it had to check them, as
 /// far as the store has had room for them. None if there are none.
 pub fn body_record(seen: CheckedBodies) -> Option[Bytes] {
-    body_record_rows(seen, true)
-}
-
-pub fn body_record_all(seen: CheckedBodies) -> Option[Bytes] {
-    body_record_rows(seen, false)
-}
-
-fn body_record_rows(seen: CheckedBodies, current: bool) -> Option[Bytes] {
     let mut rows: List[KnownRow] = list.with_capacity(map.len(seen.rows))
     for (k, s) in seen.rows {
-        if !current || s.met == seen.release {
-            list.push(
-                mut rows,
-                KnownRow(
-                    body: k.body,
-                    annex: k.annex,
-                    runner: k.runner,
-                    places: k.places,
-                    room: s.room,
-                    row: clone(s.row),
-                ),
-            )
+        if s.met == seen.release {
+            list.push(mut rows, known_row(k, s))
         }
     }
     if list.is_empty(rows) {
         return None
     }
+    known_bytes(seen, take rows, seen.held)
+}
+
+fn known_row(k: SharedKey, s: SharedBody) -> KnownRow {
+    KnownRow(
+        body: k.body,
+        annex: k.annex,
+        runner: k.runner,
+        places: k.places,
+        room: s.room,
+        row: clone(s.row),
+    )
+}
+
+fn known_bytes(seen: CheckedBodies, take rows: List[KnownRow], size: u64) -> Option[Bytes] {
     let codec: std.codec.Codec[KnownBodies] = std.codec.of()
     let record = KnownBodies(limits: limit_row(view seen.limits?), rows: take rows)
-    let mut out: Bytes = list.with_capacity(seen.held)
+    let mut out: Bytes = list.with_capacity(size)
     result.ok(std.codec.encode(codec, mut out, record))?
     Some(take out)
+}
+
+/// Bodies checked since the last call, for `recall_bodies`.
+pub type NewBodies {
+    // The store has let go of every body it gave out before.
+    restarted: bool,
+    record: Bytes,
+}
+
+/// The next of the bodies this store has checked but not yet given out, about
+/// `most` bytes of them and at least one. None once it has given out all.
+pub fn new_bodies(mut seen: CheckedBodies, most: u64) -> Option[NewBodies] {
+    let mut rows: List[KnownRow] = []
+    let mut size = 0u64
+    while size < most {
+        let Some(k) = list.pop(mut seen.fresh) else {
+            break
+        }
+        let s = map.get(seen.rows, k)?
+        size += list.len(s.row) + ROW_BYTES
+        list.push(mut rows, known_row(k, s))
+    }
+    if list.is_empty(rows) {
+        return None
+    }
+    let record = known_bytes(seen, take rows, size)?
+    Some(NewBodies(restarted: replace(mut seen.dropped, false), record: take record))
+}
+
+pub fn has_new_bodies(seen: CheckedBodies) -> bool {
+    !list.is_empty(seen.fresh)
 }
 
 /// The bodies of a `body_record`. Its bytes are believed, so they must come from
 /// a program with the same admission code. Bytes that are no record hold none.
 pub fn recalled_bodies(raw: Bytes) -> CheckedBodies {
-    recalled_bodies_within(raw, int.U64_MAX)
+    let mut seen = checked_bodies()
+    let _ = recall_bodies(mut seen, raw)
+    take seen
 }
 
-pub fn recalled_bodies_within(raw: Bytes, cap: u64) -> CheckedBodies {
-    recalled_bodies_for(raw, cap, None)
-}
-
-fn recalled_bodies_for(
-    raw: Bytes,
-    cap: u64,
-    expected: Option[Limits],
-) -> CheckedBodies {
+/// Adds the bodies of a record, believed as `recalled_bodies` believes them. False,
+/// with nothing added, if the bytes are no record, were found under other limits
+/// than the store's, or have no room.
+pub fn recall_bodies(mut seen: CheckedBodies, raw: Bytes) -> bool {
     let codec: std.codec.Codec[KnownBodies] = std.codec.of()
     let Ok(KnownBodies(limits: l, rows: take known)) = std.codec.decode(codec, raw) else {
-        return checked_bodies()
+        return false
     }
-    let mut held = 0u64
-    let mut rows: Map[SharedKey, SharedBody] = map.new()
-    map.reserve(mut rows, list.len(known))
-    for take r in take known {
-        let KnownRow(body, annex, runner, places, room, row: take row) = take r
-        held += list.len(row) + ROW_BYTES
-        map.insert(
-            mut rows,
-            SharedKey(body, annex, runner, places),
-            SharedBody(row: take row, room, met: 0),
-        )
+    if let Some(o) = view seen.limits && limit_row(o) != l {
+        return false
     }
-    if held > l[3] / 8 {
-        return checked_bodies()
+    let mut held = seen.held
+    for r in known {
+        held += list.len(r.row) + ROW_BYTES
     }
-    let limits = Limits(
+    if held > std.order.min(seen.cap, l[3] / 8) {
+        return false
+    }
+    seen.held = held
+    seen
+        .limits = Some(Limits(
         recipe_bytes: l[0],
         closure_objects: l[1],
         object_bytes: l[2],
@@ -163,29 +191,17 @@ fn recalled_bodies_for(
         members: l[4],
         edges: l[5],
         nesting: l[6],
-    )
-    if let Some(want) = view expected {
-        if limit_row(want) != l {
-            return checked_bodies()
-        }
+    ))
+    map.reserve(mut seen.rows, list.len(known))
+    for take r in take known {
+        let KnownRow(body, annex, runner, places, room, row: take row) = take r
+        map.insert(
+            mut seen.rows,
+            SharedKey(body, annex, runner, places),
+            SharedBody(row: take row, room, met: 0),
+        )
     }
-    CheckedBodies(
-        limits: Some(take limits),
-        rows: take rows,
-        held,
-        cap,
-        full: false,
-        release: 1,
-        grew: false,
-    )
-}
-
-pub fn recalled_bodies_with_limits(raw: Bytes, cap: u64, expected: Limits) -> CheckedBodies {
-    recalled_bodies_for(raw, cap, Some(expected))
-}
-
-pub fn mark_bodies_saved(mut seen: CheckedBodies) {
-    seen.grew = false
+    true
 }
 
 // Everything the result of a shareable body depends on.
@@ -253,9 +269,11 @@ fn fit_limits(mut seen: CheckedBodies, l: Limits) {
         }
     }
     let (release, grew) = (seen.release, seen.grew)
+    let dropped = seen.dropped || !map.is_empty(seen.rows)
     seen = checked_bodies_within(seen.cap)
     seen.release = release
     seen.grew = grew
+    seen.dropped = dropped
     seen.limits = Some(clone(l))
 }
 
@@ -706,6 +724,7 @@ fn next_clean(
             } else {
                 seen.held += n + ROW_BYTES
                 seen.grew = true
+                list.push(mut seen.fresh, shared_key(c.recipe, i))
                 let room = d.limits.decoded_bytes - a.starts[w]
                 map.insert(
                     mut seen.rows,
