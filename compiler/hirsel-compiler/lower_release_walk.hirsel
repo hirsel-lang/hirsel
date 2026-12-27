@@ -702,7 +702,7 @@ fn visit_hidden(
     c: check.Checked,
     mut l: Lower,
     group: List[u32],
-    mut hidden: List[Hidden],
+    hidden: List[Hidden],
     visit: u32,
     back: u32,
     missed: Option[u32],
@@ -778,35 +778,65 @@ fn owner_live(c: check.Checked, mut l: Lower, t: u32, v: ir.ValueId) -> ir.Value
     compare(mut l, ir.Ne, types.U64, v, zero)
 }
 
-// Go to `other` unless every sum around slot `s` of the node at `base` has its tag.
-fn slot_active(mut l: Lower, base: ir.ValueId, s: OwnedSlot, other: u32) {
-    for (at, tag) in s.tests {
-        let word = read_word(mut l, base, ir.narrow(at))
-        let key = constant(mut l, int.widen(tag))
-        let same = compare(mut l, ir.Eq, types.U64, word, key)
-        let yes = block(mut l, 0)
-        branch(mut l, same, yes, other)
-        l.cur = Some(yes)
-    }
-}
-
-type WalkSlotBucket {
+// The slots that are live while the sum around them has the given tag, without its test, and the
+// block where they are walked.
+type TaggedSlots {
     tag: u32,
     slots: List[OwnedSlot],
     target: u32
 }
 
-fn walk_dispatchable_slots(slots: List[OwnedSlot]) -> Option[u64] {
-    if list.is_empty(slots) || list.is_empty(slots[0].tests) {
-        return None
+// The end of the slots from `from` on whose outermost sum is the same one. A slot in no sum is
+// alone.
+fn slot_run(slots: List[OwnedSlot], from: u64) -> u64 {
+    let mut end = from + 1
+    if list.is_empty(slots[from].tests) {
+        return end
     }
-    let at = slots[0].tests[0].0
-    for s in slots {
-        if list.is_empty(s.tests) || s.tests[0].0 != at {
-            return None
+    let at = slots[from].tests[0].0
+    while end < list.len(slots) && !list.is_empty(slots[end].tests) && slots[end].tests[0].0 == at {
+        end += 1
+    }
+    end
+}
+
+// Read once the tag of the sum around the slots `from .. end` of the node at `base`, and go to the
+// block of the slots it makes live, or to `done`. The slots under one tag keep their order.
+fn switch_slots(
+    mut l: Lower,
+    base: ir.ValueId,
+    slots: List[OwnedSlot],
+    from: u64,
+    end: u64,
+    done: u32,
+) -> List[TaggedSlots] {
+    let mut tagged: List[TaggedSlots] = list.new()
+    for i in from .. end {
+        let tag = slots[i].tests[0].1
+        let mut place = 0u64
+        while place < list.len(tagged) && tagged[place].tag != tag {
+            place += 1
         }
+        if place == list.len(tagged) {
+            list.push(mut tagged, TaggedSlots(tag: tag, slots: list.new(), target: block(mut l, 0)))
+        }
+        let inner = ir.dup(list.slice(slots[i].tests, 1, list.len(slots[i].tests)))
+        list.push(
+            mut tagged[place].slots,
+            OwnedSlot(tests: inner, at: slots[i].at, ty: slots[i].ty),
+        )
     }
-    Some(at)
+    let tag = read_word(mut l, base, ir.narrow(slots[from].tests[0].0))
+    let mut arms: List[ir.Arm] = list.new()
+    for t in tagged {
+        let e = edge(mut l, t.target, [])
+        list.push(mut arms, ir.Arm(key: int.widen(t.tag), edge: e))
+    }
+    let otherwise = edge(mut l, done, [])
+    let range = ir.Range(start: ir.narrow(list.len(l.arms)), len: ir.narrow(list.len(arms)))
+    ir.extend(mut l.arms, arms)
+    close(mut l, ir.Switch(value: tag, arms: range, otherwise: otherwise))
+    tagged
 }
 
 fn walk_release_slot(
@@ -816,7 +846,6 @@ fn walk_release_slot(
     group: List[u32],
     mut hidden: List[Hidden],
     visit: u32,
-    back: u32,
     missed: Option[u32],
     node: ir.ValueId,
     which: ir.ValueId,
@@ -824,11 +853,9 @@ fn walk_release_slot(
     key: ir.ValueId,
     base: ir.ValueId,
     s: OwnedSlot,
-    hollow: Option[u32],
     zero: ir.ValueId,
 ) {
     let next = block(mut l, 0)
-    slot_active(mut l, base, s, next)
     let child = read_word(mut l, base, ir.narrow(s.at))
     let is_live = owner_live(c, mut l, s.ty, child)
     let down = block(mut l, 0)
@@ -845,6 +872,7 @@ fn walk_release_slot(
             l.cur = Some(next)
             return
         }
+        // A function that captured nothing has no environment.
         let env = read_word(mut l, base, ir.narrow(s.at + 1))
         let any = compare(mut l, ir.Ne, types.U64, env, zero)
         let captured = block(mut l, 0)
@@ -894,7 +922,6 @@ fn walk_release_slots(
     group: List[u32],
     mut hidden: List[Hidden],
     visit: u32,
-    back: u32,
     missed: Option[u32],
     node: ir.ValueId,
     which: ir.ValueId,
@@ -902,11 +929,12 @@ fn walk_release_slots(
     key: ir.ValueId,
     base: ir.ValueId,
     slots: List[OwnedSlot],
-    hollow: Option[u32],
     zero: ir.ValueId,
 ) {
-    let Some(at) = walk_dispatchable_slots(slots) else {
-        for s in slots {
+    let mut from = 0u64
+    while from < list.len(slots) {
+        let end = slot_run(slots, from)
+        if list.is_empty(slots[from].tests) {
             walk_release_slot(
                 m,
                 c,
@@ -914,85 +942,45 @@ fn walk_release_slots(
                 group,
                 mut hidden,
                 visit,
-                back,
                 missed,
                 node,
                 which,
                 up,
                 key,
                 base,
-                s,
-                hollow,
+                slots[from],
                 zero,
             )
+            from = end
+            continue
         }
-        return
-    }
-    let tag = read_word(mut l, base, ir.narrow(at))
-    let done = block(mut l, 0)
-    let all = ir.dup(slots)
-    let mut tags: List[u32] = list.new()
-    for s in all {
-        let first = s.tests[0].1
-        let mut seen = false
-        for tag in tags {
-            seen = seen || tag == first
+        let done = block(mut l, 0)
+        for t in switch_slots(mut l, base, slots, from, end, done) {
+            l.cur = Some(t.target)
+            walk_release_slots(
+                m,
+                c,
+                mut l,
+                group,
+                mut hidden,
+                visit,
+                missed,
+                node,
+                which,
+                up,
+                key,
+                base,
+                t.slots,
+                zero,
+            )
+            jump0(mut l, done)
         }
-        if !seen {
-            list.push(mut tags, first)
-        }
+        l.cur = Some(done)
+        from = end
     }
-    let mut buckets: List[WalkSlotBucket] = list.new()
-    for tag in tags {
-        let mut selected: List[OwnedSlot] = list.new()
-        for s in all {
-            if s.tests[0].1 != tag {
-                continue
-            }
-            let tests = ir.dup(s.tests)
-            let end = list.len(tests)
-            let tail = ir.dup(list.slice(tests, 1, end))
-            list.push(mut selected, OwnedSlot(tests: tail, at: s.at, ty: s.ty))
-        }
-        list.push(mut buckets, WalkSlotBucket(tag: tag, slots: selected, target: check.NONE))
-    }
-    let start: u32 = ir.narrow(list.len(l.arms))
-    let mut arms: List[ir.Arm] = list.new()
-    for i in 0u64 .. list.len(buckets) {
-        let target = block(mut l, 0)
-        buckets[i].target = target
-        let e = edge(mut l, target, [])
-        list.push(mut arms, ir.Arm(key: int.widen(buckets[i].tag), edge: e))
-    }
-    let otherwise = edge(mut l, done, [])
-    let range = ir.Range(start: start, len: ir.narrow(list.len(arms)))
-    ir.extend(mut l.arms, arms)
-    close(mut l, ir.Switch(value: tag, arms: range, otherwise: otherwise))
-    for bucket in buckets {
-        l.cur = Some(bucket.target)
-        walk_release_slots(
-            m,
-            c,
-            mut l,
-            group,
-            mut hidden,
-            visit,
-            back,
-            missed,
-            node,
-            which,
-            up,
-            key,
-            base,
-            bucket.slots,
-            hollow,
-            zero,
-        )
-        jump0(mut l, done)
-    }
-    l.cur = Some(done)
 }
 
+// Go on with the `parent` once the child under its first live slot is gone.
 fn walk_link_slots(
     mut l: Lower,
     base: ir.ValueId,
@@ -1002,67 +990,28 @@ fn walk_link_slots(
     visit: u32,
     slots: List[OwnedSlot],
 ) {
-    let Some(at) = walk_dispatchable_slots(slots) else {
-        for s in slots {
-            let next = block(mut l, 0)
-            slot_active(mut l, base, s, next)
-            let above = read_word(mut l, base, ir.narrow(s.at))
+    let mut from = 0u64
+    while from < list.len(slots) {
+        let end = slot_run(slots, from)
+        let next = block(mut l, 0)
+        if list.is_empty(slots[from].tests) {
+            let above = read_word(mut l, base, ir.narrow(slots[from].at))
             let held = compare(mut l, ir.Ne, types.U64, above, none)
             let found = block(mut l, 0)
             branch(mut l, held, found, next)
             l.cur = Some(found)
-            store_word(mut l, base, ir.narrow(s.at), none)
+            store_word(mut l, base, ir.narrow(slots[from].at), none)
             jump(mut l, visit, [parent, holder, above])
-            l.cur = Some(next)
-        }
-        return
-    }
-    let tag = read_word(mut l, base, ir.narrow(at))
-    let done = block(mut l, 0)
-    let all = ir.dup(slots)
-    let mut tags: List[u32] = list.new()
-    for s in all {
-        let first = s.tests[0].1
-        let mut seen = false
-        for tag in tags {
-            seen = seen || tag == first
-        }
-        if !seen {
-            list.push(mut tags, first)
-        }
-    }
-    let mut buckets: List[WalkSlotBucket] = list.new()
-    for tag in tags {
-        let mut selected: List[OwnedSlot] = list.new()
-        for s in all {
-            if s.tests[0].1 != tag {
-                continue
+        } else {
+            for t in switch_slots(mut l, base, slots, from, end, next) {
+                l.cur = Some(t.target)
+                walk_link_slots(mut l, base, parent, holder, none, visit, t.slots)
+                jump0(mut l, next)
             }
-            let tests = ir.dup(s.tests)
-            let end = list.len(tests)
-            let tail = ir.dup(list.slice(tests, 1, end))
-            list.push(mut selected, OwnedSlot(tests: tail, at: s.at, ty: s.ty))
         }
-        list.push(mut buckets, WalkSlotBucket(tag: tag, slots: selected, target: check.NONE))
+        l.cur = Some(next)
+        from = end
     }
-    let start: u32 = ir.narrow(list.len(l.arms))
-    let mut arms: List[ir.Arm] = list.new()
-    for i in 0u64 .. list.len(buckets) {
-        let target = block(mut l, 0)
-        buckets[i].target = target
-        let e = edge(mut l, target, [])
-        list.push(mut arms, ir.Arm(key: int.widen(buckets[i].tag), edge: e))
-    }
-    let otherwise = edge(mut l, done, [])
-    let range = ir.Range(start: start, len: ir.narrow(list.len(arms)))
-    ir.extend(mut l.arms, arms)
-    close(mut l, ir.Switch(value: tag, arms: range, otherwise: otherwise))
-    for bucket in buckets {
-        l.cur = Some(bucket.target)
-        walk_link_slots(mut l, base, parent, holder, none, visit, bucket.slots)
-        jump0(mut l, done)
-    }
-    l.cur = Some(done)
 }
 
 fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
@@ -1272,7 +1221,6 @@ fn release_walk_body(
             group,
             mut hidden,
             visit,
-            back,
             missed,
             node,
             which,
@@ -1280,7 +1228,6 @@ fn release_walk_body(
             key,
             base,
             part.slots,
-            hollow,
             zero,
         )
         match shape {
@@ -1323,7 +1270,7 @@ fn release_walk_body(
     } else {
         close(mut l, ir.Unreachable)
     }
-    visit_hidden(m, c, mut l, group, mut hidden, visit, back, missed)
+    visit_hidden(m, c, mut l, group, hidden, visit, back, missed)
 
     l.cur = Some(back)
     let link = params_of(l, back)[0]
