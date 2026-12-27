@@ -4544,9 +4544,17 @@ issuer's `runner.on_front_policy` handler to this operation. A refusal, a
 malformed answer or an answer from another Place is no commit. The next end
 or status request for the operation sends the command again once the previous
 one has expired or the host has restarted. Removing the Place
-ends its writers and its publication without waiting for the end. Withdrawal, a process exit, an empty
-inventory after restart, local expiry and an application reply provide no such
-evidence. Missing receipts stay pending across restart. Missing or corrupt
+ends its writers and its publication without waiting for the end. Withdrawal, a process exit,
+local expiry and an application reply provide no such evidence. Missing receipts
+stay pending across restart.
+
+The launcher keeps its list of publications in memory. Each Catalog session
+registers every publication that is open or still owes an end again, with the
+last owner number issued before it, and repeats the unfinished ends. The
+launcher answers with the owners up to that number that still have a connection.
+Every other one has stopped, because a new launcher empties its predecessor's
+cgroups before it answers. An owner number up to that one is never accepted
+again. A finished publication is not registered. Missing or corrupt
 durable state refuses the query.
 
 **Memory and arguments.** A group's memory limit and its arguments belong to its release. A

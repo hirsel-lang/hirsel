@@ -12,6 +12,8 @@ type OwnerChange: send =
     | ReplaceOwner(places.Owner, places.Owner, places.Permission)
     | ReleaseOwner(places.Owner)
     | Reconcile(u64, ServiceReceipt)
+    // Drops every owner up to the floor that the launcher no longer lists.
+    | KeepOwners(u64, List[u64])
 
 fn update_owners(
     mut service: BirthService,
@@ -77,8 +79,29 @@ fn update_owners(
             }
             return Error(Unknown)
         },
+        KeepOwners(floor, live) => {
+            let mut lost = drop_lost_owners(mut service.owners, floor, live)
+            for i in 0u64 .. list.len(service.ends) {
+                lost = drop_lost_owners(mut service.ends[i].pending, floor, live) || lost
+            }
+            if !lost {
+                return Error(Unknown)
+            }
+        },
     }
     Ok(())
+}
+
+fn drop_lost_owners(mut owners: List[places.Owner], floor: u64, live: List[u64]) -> bool {
+    let mut kept: List[places.Owner] = list.new()
+    for held in owners {
+        if held.owner > floor || list.contains(live, held.owner) {
+            list.push(mut kept, held)
+        }
+    }
+    let lost = list.len(kept) != list.len(owners)
+    owners = take kept
+    lost
 }
 
 fn front_owner_change(
@@ -131,20 +154,66 @@ fn receive_front_receipt(
     operation: u64,
     take receipt: ServiceReceipt,
 ) waits {
-    let Ok(Some(row)) = group_row(h, group.name) else {
-        return
+    if let Some(scope) = group_scope(h, group, publication) {
+        let _ = front_receipt(mut h, scope, operation, take receipt)
     }
-    let Some(config) = group_config(row) else {
-        return
+}
+
+/// The launcher's list of the connections an earlier session left behind.
+fn receive_front_owners(
+    mut h: Host,
+    group: launcher.Group,
+    publication: u64,
+    floor: u64,
+    take live: List[u64],
+) waits {
+    if let Some(scope) = group_scope(h, group, publication) {
+        let _ = front_owner_change(mut h, scope, KeepOwners(floor, take live))
+    }
+}
+
+fn group_scope(h: Host, group: launcher.Group, publication: u64) -> Option[ServiceScope] waits {
+    let Ok(Some(row)) = group_row(h, group.name) else {
+        return None
     }
     if row.incarnation != group.incarnation {
-        return
+        return None
     }
-    let scope = ServiceScope(
+    let config = group_config(row)?
+    Some(ServiceScope(
         class: clone(config),
         birth: clone(group.name),
         incarnation: group.incarnation,
         publication,
-    )
-    let _ = front_receipt(mut h, scope, operation, take receipt)
+    ))
+}
+
+/// A launcher keeps publications only in memory. Each session names every one that
+/// is open or still owes an end, so a new launcher serves it and lost connections settle.
+fn resume_fronts(h: Host, mut out: List[launcher.Request]) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut rows = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
+    while let Some((_, row)) = st(store.next(reader, mut rows))? {
+        for service in row.services {
+            if service_settled(service) {
+                continue
+            }
+            list.push(
+                mut out,
+                RegisterFront(
+                    group_of(service.birth, service.incarnation),
+                    service.publication,
+                    runner.WAKE_WAITERS,
+                    row.front_serial,
+                ),
+            )
+            for stop in service.ends {
+                if let Some(take order) = front_end_order(service, stop.operation) {
+                    list.push(mut out, take order)
+                }
+            }
+        }
+    }
+    Ok(())
 }
