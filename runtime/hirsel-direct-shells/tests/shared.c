@@ -321,6 +321,52 @@ static void busy_and_quiet(Word ctx, Word set) {
     }
 }
 
+static uint8_t sends(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    assert(write((int)*input, "x", 1) == 1);
+    *result = 0;
+    return 0;
+}
+
+// A read stops at an urgent mark, so a short read can leave bytes behind it that no
+// further event reports.
+static void urgent_mark(Word ctx, Word set) {
+    Outcome halves;
+    int fd;
+    int other = peer(ctx, &halves, &fd);
+    char data[8];
+    Buffer buf = {data, 0, sizeof data};
+    Word input = (Word)other, done;
+    alarm(10);
+    for (int shared = 0; shared < 2; ++shared) {
+        if (shared) {
+            hirsel_core_socket_drop(ctx, halves.written);
+            GOOD(1, halves.value, 53);
+            assert(EMPTY(20).error == 6);
+        } else {
+            Spawn s = hirsel_core_spawn(ctx, 10, 4096, &input, sends, (Layout){word,word}, 0);
+            assert(!s.status && s.task);
+            assert(ok(hirsel_core_live_recv_bounded(ctx, halves.value, &buf, 8, 0, 0, 0, 0)) == 1);
+            assert(!hirsel_core_join(ctx, s.task, &done, 0).kind);
+        }
+        assert(write(other, "ab", 2) == 2 && send(other, "!", 1, MSG_OOB) == 1);
+        assert(write(other, "cd", 2) == 2);
+        int unsent = 1;
+        while (unsent) assert(!ioctl(other, TIOCOUTQ, &unsent) && !sched_yield());
+        turn(ctx);
+        buf.len = 0;
+        for (Word before = 0; buf.len < 4; before = buf.len) {
+            if (shared) pair(IO(6, (Word)&buf), 53, 2);
+            else assert(ok(hirsel_core_live_recv_bounded(ctx, halves.value, &buf, 8, 0, 0, 0, 0)));
+            assert(buf.len == before + 2);
+        }
+        assert(!memcmp(data, "abcd", 4));
+    }
+    alarm(0);
+    GOOD(4, 53);
+    close(other);
+}
+
 static void blocked_writer(Word ctx, Word set, Channel ch) {
     Outcome halves;
     int fd;
@@ -1681,6 +1727,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     unread_socket(ctx);
     preexisting_ready(ctx, set);
     busy_and_quiet(ctx, set);
+    urgent_mark(ctx, set);
     parking(ctx);
     blocked_writer(ctx, set, ch);
     channel_kinds_and_layout(ctx, set);
