@@ -3909,8 +3909,9 @@ creates the child and ends at the commit that marks it retiring. The following
 wake rules apply to authorized routes that permit wake:
 
 1. **A request for a registered cold child is a wake cause.** The Front asks the host to
-   wake the child and serves the request once the child serves, under the wake rules of
-   RUNNER-SPEC §14.3. A cold child is never answered 404, and never 503 for being cold.
+   wake the child and serves the request once the child serves and its listener has taken
+   the child's Front, under the wake rules of RUNNER-SPEC §14.3. A cold child is never
+   answered 404, and never 503 for being cold.
    It answers 503 only when the wake itself is refused or fails. When the launcher refuses
    the start because a limit leaves it no room, every opening that waits for that start is
    answered at once, and the platform host logs which limit it was.
