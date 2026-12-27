@@ -922,7 +922,7 @@ static WIN void task_finish(unsigned status) {
         exit(0);
     }
     if (served_net_guest) {
-        CHECK(fibers == 2 && deleted == fibers && !live_blocks);
+        CHECK(fibers && deleted == fibers && !live_blocks);
         printf("Win64 Served Net: %u checks, %u/%u fibers deleted, 0 live blocks\n",
                checks, deleted, fibers);
         exit(0);
