@@ -4,7 +4,7 @@ use std::time::Instant;
 use std::{ffi::c_void, fs, path::Path};
 
 extern "C" {
-    fn prepare(pattern: *const u8, len: usize, jit: i32) -> *mut c_void;
+    fn prepare(pattern: *const u8, len: usize, jit: i32, start: i32) -> *mut c_void;
     fn search(
         re: *mut c_void,
         s: *const u8,
@@ -116,6 +116,32 @@ fn main() {
             }
             ns = stop(t);
         }
+        "captures" => {
+            let re = meta::Regex::new(&pattern).unwrap();
+            let mut cache = re.create_cache();
+            let mut cap = re.create_captures();
+            let t = start();
+            for _ in 0..passes {
+                let mut at = 0;
+                loop {
+                    re.search_captures_with(
+                        &mut cache,
+                        &Input::new(&text).span(at..text.len()),
+                        &mut cap,
+                    );
+                    let Some(m) = cap.get_match() else { break };
+                    for i in 0..cap.group_len() {
+                        slots.extend(
+                            cap.get_group(i)
+                                .map_or([usize::MAX; 2], |s| [s.start, s.end]),
+                        );
+                    }
+                    at = m.end();
+                    matches += 1;
+                }
+            }
+            ns = stop(t);
+        }
         "meta" | "compile" => {
             let compile = mode == "compile";
             let build = compile.then(start);
@@ -141,8 +167,13 @@ fn main() {
             }
             ns = elapsed.or_else(|| t.map(stop)).unwrap();
         }
-        "pcre" | "jit" => unsafe {
-            let re = prepare(pattern.as_ptr(), pattern.len(), (mode == "jit") as i32);
+        "pcre" | "jit" | "pcre-start" | "jit-start" => unsafe {
+            let re = prepare(
+                pattern.as_ptr(),
+                pattern.len(),
+                mode.starts_with("jit") as i32,
+                mode.ends_with("-start") as i32,
+            );
             let t = start();
             for _ in 0..passes {
                 let mut at = 0;

@@ -6,11 +6,11 @@ typedef struct {
     pcre2_match_data *data;
 } Pattern;
 
-Pattern *prepare(const uint8_t *pat, size_t len, int jit) {
+Pattern *prepare(const uint8_t *pat, size_t len, int jit, int start) {
     int error;
     size_t off;
     Pattern *p = malloc(sizeof(*p));
-    p->code = pcre2_compile(pat, len, PCRE2_UTF | PCRE2_NO_START_OPTIMIZE,
+    p->code = pcre2_compile(pat, len, PCRE2_UTF | (start ? 0 : PCRE2_NO_START_OPTIMIZE),
                             &error, &off, NULL);
     if (!p->code || (jit && pcre2_jit_compile(p->code, PCRE2_JIT_COMPLETE)))
         abort();

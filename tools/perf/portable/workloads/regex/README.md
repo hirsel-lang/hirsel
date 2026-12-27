@@ -30,11 +30,18 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | meta-many | Two hundred color and item pairs, including rejected suffixes |
 | meta-folded | Case-insensitive literal with three casings |
 | meta-absent | A rare literal absent from four MiB of text |
+| log-common | The word `the` in log lines, where it is frequent |
+| log-suffix | File names in log lines, found by their `.json` ending |
+| log-inner | Addresses in log lines, found by their fixed domain |
+| log-line | A level at the start and a word later in the same line |
+| log-levels | Three level names before one word |
+| log-word | A plain word between word boundaries |
+| log-field | A quoted key and value with optional space between them |
 | pcre-reference | Captured words followed by a back-reference, with both hits and misses |
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/a7a41d3add59b98d25c571cccb6c5e2e398d5eaa).
+Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/a13b5fdf91761d9d1f6f660e8a319c01c52f0b59).
 The store root in `hirsel/hirsel.hdata` pins the library packed from this
 commit, including its Unicode dependency. To check selection, a separate
 diagnostic build counted entries to `dfa_search` in both directions, cache
@@ -48,16 +55,18 @@ lead literal, final literal, literal-only path or follow sieve.
   Every hit used both directions without fallback. Rust's hybrid regex uses
   128 KiB per direction, no prefilter and the same two searches. The churn
   input cleared both implementations' forward caches repeatedly.
-- Pike uses `captures` with the default cache. Every successful search reached
-  the general Pike VM. Hirsel also pays for locating the match, and for trying
-  one-pass extraction until that fails several times in a row. Rust runs
-  PikeVM directly with no prefilter.
+- Pike uses `captures` with the default cache. Hirsel locates the match and then
+  retraces it for the groups; none of these inputs enters its Pike VM. The
+  `pikevm` column runs Rust's PikeVM directly with no prefilter. The `meta`
+  column records the same groups with Rust's own choice of engine and
+  prefilters, which is the closer comparison.
 - Public search uses `find` with the default cache and Rust's meta engine
   with its ordinary strategy selection and prefilters enabled. The compile
-  row uses these same APIs.
+  row uses these same APIs. The log rows also run PCRE2, with its start
+  optimization enabled, as interpreter and JIT.
 - The separate backtracking API uses PCRE syntax with the default step and
   scratch limits. PCRE2 uses UTF mode on validated text, with start
-  optimization disabled. Both versions use pcre2_match. Only the context
+  optimization disabled in these two rows. Both versions use pcre2_match. Only the context
   column invokes pcre2_jit_compile. The interpreter is the comparison target.
   Limits, allocation strategies and step accounting differ. Any limit error
   fails the run. Hirsel and safe Rust check indices, C and optimized Rust

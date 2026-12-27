@@ -22,7 +22,51 @@ static void fill(FILE *f, int n, const char *pool) {
     for (int i = 0; i < n; ++i) fputc(pool[lrand48() % len], f);
 }
 
+// The same service log under several ordinary searches. Half the lines end in a path,
+// an address or a pair of quoted fields.
+static void logs(void) {
+    const char *patterns[][2] = {
+        {"log-common", "the"},
+        {"log-suffix", "[a-z0-9_]+\\.json"},
+        {"log-inner", "[a-z.]+@example\\.com"},
+        {"log-line", "ERROR: [^\\n]*timeout"},
+        {"log-levels", "(?:ERROR|WARN|FATAL): [a-z]+"},
+        {"log-word", "\\bconnection\\b"},
+        {"log-field", "\"status\":\\s*\"[a-z]+\""},
+    };
+    const char *words[] = {"the", "request", "for", "user", "from", "client", "to", "server",
+                           "was", "accepted", "after", "a", "short", "wait", "and", "then",
+                           "closed", "by", "peer", "with", "no", "error", "in", "queue",
+                           "of", "worker", "job", "connection", "timeout", "retry", "cache",
+                           "miss", "on", "shard", "write", "read", "file", "path", "index",
+                           "table"};
+    const char *levels[] = {"INFO", "INFO", "INFO", "DEBUG", "INFO", "WARN", "DEBUG", "ERROR"};
+    for (int k = 0; k < 7; ++k) {
+        FILE *f = begin(patterns[k][0], patterns[k][1]);
+        srand48(0x24ad683);
+        for (int i = 0; i < 16384; ++i) {
+            long day = 1 + lrand48() % 28, second = lrand48() % 86400;
+            fprintf(f, "2024-03-%02ld %02ld:%02ld:%02ld %s: ", day, second / 3600,
+                    second / 60 % 60, second % 60, levels[lrand48() % 8]);
+            for (long n = 4 + lrand48() % 8; n > 0; --n) fprintf(f, "%s ", words[lrand48() % 40]);
+            long tail = lrand48() % 16, number = lrand48() % 100000;
+            const char *a = words[lrand48() % 40], *b = words[lrand48() % 40];
+            if (tail < 2)
+                fprintf(f, "%s.%s@example.%s", a, b, tail ? "com" : "org");
+            else if (tail < 4)
+                fprintf(f, "/%s/%s_%ld.json", a, b, number % 1000);
+            else if (tail < 6)
+                fprintf(f, "/%s/%s.html", a, b);
+            else if (tail < 9)
+                fprintf(f, "\"status\": \"%s\" \"id\": \"%ld\"", a, number);
+            fputc('\n', f);
+        }
+        if (fclose(f)) abort();
+    }
+}
+
 int main(void) {
+    logs();
     srand48(0x24ad683);
     const char *letters = "abcdefghijklmnopqrstuvwxyz";
     const char *mixed = "abcdefghijklmnopqrstuvwxyz0123456789";
