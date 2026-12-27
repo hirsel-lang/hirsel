@@ -24,25 +24,35 @@ fn save_state(s: View[SilkState], mut buf: Bytes) {
     }
 }
 
-fn interpolation(raw: Bytes) -> Inline[i16, 96] {
-    let mut taps = [0i16; 96]
-    for i in 0u64 .. 12 {
-        for j in 0u64 .. 4 {
-            taps[i * 8 + j] = short(raw, 13336 + 8 * i + 2 * j)
-            taps[i * 8 + 7 - j] = short(raw, 13336 + 8 * (11 - i) + 2 * j)
-        }
-    }
-    taps
+type Words = Simd[i16, 8]
+
+type Wide = Simd[i32, 4]
+
+// Each filter's eight taps as four pairs, every pair repeated across a vector.
+type Taps {
+    first: Inline[Words, 4],
+    second: Inline[Words, 4],
+    third: Inline[Words, 4]
 }
 
-fn saturate(x: i32) -> i16 {
-    if x > 32767 {
-        32767i16
-    } else if x < -32768 {
-        -32768i16
-    } else {
-        int.truncate(x)
+fn tap_pairs(raw: Bytes, row: u64) -> Inline[Words, 4] {
+    let mut taps = [0i16; 8]
+    for j in 0u64 .. 4 {
+        taps[j] = short(raw, 13336 + 8 * row + 2 * j)
+        taps[7 - j] = short(raw, 13336 + 8 * (11 - row) + 2 * j)
     }
+    let mut pairs: Inline[Words, 4] = [simd.splat(0i16); 4]
+    for j in 0u64 .. 4 {
+        let a = taps[2 * j]
+        let b = taps[2 * j + 1]
+        pairs[j] = simd.from([a, b, a, b, a, b, a, b])
+    }
+    pairs
+}
+
+// Three outputs per input step through the twelve filter phases by eight.
+fn interpolation(raw: Bytes) -> Taps {
+    Taps(first: tap_pairs(raw, 0), second: tap_pairs(raw, 8), third: tap_pairs(raw, 4))
 }
 
 fn section(x: i32, mut z: i32, gain: i64) -> i32 {
@@ -53,66 +63,65 @@ fn section(x: i32, mut z: i32, gain: i64) -> i32 {
     y
 }
 
-fn upsample(mut s: Inline[i32, 6], x: i16, mut buf: Inline[i16, 328], at: u64) {
+fn upsample(mut s: Inline[i32, 6], x: i16, mut wide: Inline[i32, 640], at: u64) {
     let input: i32 = int.widen(x)
     let q = input << 10
     let e = section(q, mut s[0], 1746)
     let e2 = section(e, mut s[1], 14986)
-    let e3 = section(e2, mut s[2], 39083)
+    wide[at] = section(e2, mut s[2], 39083)
     let o = section(q, mut s[3], 6854)
     let o2 = section(o, mut s[4], 25769)
-    let o3 = section(o2, mut s[5], 55542)
-    buf[at] = saturate((e3 + 512) >> 10)
-    buf[at + 1] = saturate((o3 + 512) >> 10)
+    wide[at + 1] = section(o2, mut s[5], 55542)
 }
 
+fn halve(x: Wide) -> Wide {
+    simd.wrapping_add(x, simd.splat(1i32)) >> 1
+}
+
+// Lane i filters the eight samples from at + 2 * i.
+fn filter(buf: View[Inline[i16, 648]], at: u64, taps: View[Inline[Words, 4]]) -> Wide {
+    let a: Wide = simd.madd_i16(inline.lanes(buf, at), taps[0])
+    let b: Wide = simd.madd_i16(inline.lanes(buf, at + 2), taps[1])
+    let c: Wide = simd.madd_i16(inline.lanes(buf, at + 4), taps[2])
+    let d: Wide = simd.madd_i16(inline.lanes(buf, at + 6), taps[3])
+    halve(simd.wrapping_add(simd.wrapping_add(a, b), simd.wrapping_add(c, d)) >> 14)
+}
+
+// Double the rate with two all-pass chains, then take three filtered samples from every two.
 fn resample(
     mut s: SilkState,
-    taps: View[Inline[i16, 96]],
+    taps: View[Taps],
     x: View[Inline[i16, 320]],
     mut y: Inline[i16, 960],
 ) {
-    let mut buf = [0i16; 328]
-    let mut delayed = [0i16; 16]
-    for j in 0u64 .. 7 {
-        delayed[j] = s.delay[j]
-        s.delay[j] = x[313 + j]
+    let mut wide = [0i32; 640]
+    for i in 0u64 .. 7 {
+        upsample(mut s.iir, s.delay[i], mut wide, 2 * i)
+        s.delay[i] = x[313 + i]
     }
-    for j in 7u64 .. 16 {
-        delayed[j] = x[j - 7]
+    for i in 0u64 .. 313 {
+        upsample(mut s.iir, x[i], mut wide, 14 + 2 * i)
     }
-    for j in 0u64 .. 8 {
-        buf[j] = s.fir[j]
+    let mut buf = [0i16; 648]
+    inline.set_lanes(mut buf, 0, (inline.lanes(s.fir, 0) : Words))
+    for k in 0u64 .. 80 {
+        let low: Wide = inline.lanes(wide, 8 * k)
+        let high: Wide = inline.lanes(wide, 8 * k + 4)
+        let both: Words = simd.pack_saturating(halve(low >> 9), halve(high >> 9))
+        inline.set_lanes(mut buf, 8 + 8 * k, both)
     }
-    let mut start = 0u64
-    for n in [16u64, 160u64, 144u64] {
-        for i in 0u64 .. n {
-            let sample = if start == 0 {
-                delayed[i]
-            } else {
-                x[start + i - 7]
-            }
-            upsample(mut s.iir, sample, mut buf, 8 + 2 * i)
-        }
-        let mut phase = 0u64
-        for i in 0u64 .. (3 * n) {
-            let table = ((phase & 65535) * 12) >> 16
-            let pos = phase >> 16
-            let samples: Simd[i16, 8] = inline.lanes(buf, pos)
-            let weights: Simd[i16, 8] = inline.lanes(taps, 8 * table)
-            let pairs = simd.madd_i16(samples, weights)
-            let mut lanes = [0i32; 4]
-            inline.set_lanes(mut lanes, 0, pairs)
-            let sum = lanes[0] + lanes[1] + lanes[2] + lanes[3]
-            y[start * 3 + i] = saturate(((sum >> 14) + 1) >> 1)
-            phase += 43691
-        }
-        for j in 0u64 .. 8 {
-            buf[j] = buf[2 * n + j]
-        }
-        start += n
+    for k in 0u64 .. 80 {
+        let a = filter(buf, 8 * k, taps.first)
+        let b = filter(buf, 8 * k, taps.second)
+        let c = filter(buf, 8 * k + 1, taps.third)
+        let ab: Words = simd.pack_saturating(a, b)
+        let cc: Words = simd.pack_saturating(c, c)
+        inline.set_lanes(mut y, 12 * k, (simd.shuffle(ab, cc, [0, 4, 8, 1, 5, 9, 2, 6]) : Words))
+        inline.set_lanes(
+            mut y,
+            12 * k + 4,
+            (simd.shuffle(ab, cc, [5, 9, 2, 6, 10, 3, 7, 11]) : Words),
+        )
     }
-    for j in 0u64 .. 8 {
-        s.fir[j] = buf[j]
-    }
+    inline.set_lanes(mut s.fir, 0, (inline.lanes(buf, 640) : Words))
 }

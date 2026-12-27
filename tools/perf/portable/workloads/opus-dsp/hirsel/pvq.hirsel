@@ -1,10 +1,10 @@
 // CELT range, CWRS and collapse-mask decoding from Opus 1.5.2. See third_party/opus/COPYING.
+// `front` and `back` count bytes taken from each end, including zeros past the last one.
 type Decoder {
     front: u64,
     back: u64,
     window: u32,
     bits: u32,
-    total: u32,
     range: u32,
     value: u32,
     scale: u32,
@@ -14,15 +14,14 @@ type Decoder {
 
 fn normalize(mut d: Decoder, data: Bytes) {
     while d.range <= 0x800000 {
-        d.total += 8
         d.range = d.range << 8
         let prev = d.rem
-        if d.front < list.len(data) {
-            d.rem = int.widen(data[d.front])
-            d.front += 1
+        d.rem = if d.front < list.len(data) {
+            int.widen(data[d.front])
         } else {
-            d.rem = 0
+            0
         }
+        d.front += 1
         let symbol = (prev << 7) | (d.rem >> 1)
         d.value = ((d.value << 8) | (255 & (symbol ^ 255))) & 0x7fffffff
     }
@@ -32,48 +31,37 @@ fn tail_bits(mut d: Decoder, data: Bytes, n: u32) -> u32 {
     if d.bits < n {
         while d.bits <= 24 {
             if d.back < list.len(data) {
-                d.back += 1
-                let byte: u32 = int.widen(data[list.len(data) - d.back])
+                let byte: u32 = int.widen(data[list.len(data) - 1 - d.back])
                 d.window = d.window | (byte << d.bits)
             }
+            d.back += 1
             d.bits += 8
         }
     }
     let low = d.window & ((1u32 << n) - 1)
     d.window = d.window >> n
     d.bits -= n
-    d.total += n
     low
 }
 
 fn uniform(mut d: Decoder, data: Bytes, count: u32) -> u32 {
     let last = count - 1
-    let bits = 32u32 - int.leading_zeros(last)
-    let extra = if bits > 8 {
-        bits - 8
-    } else {
-        0u32
-    }
-    let symbols = (last >> extra) + 1
-    d.scale = d.range / symbols
-    let q = d.value / d.scale
-    let high = if q >= symbols {
-        0u32
-    } else {
-        symbols - 1 - q
-    }
-    let offset = d.scale * (symbols - 1 - high)
+    let extra = order.max(32u32 - int.leading_zeros(last), 8) - 8
+    let top = last >> extra
+    d.scale = d.range / (top + 1)
+    let below = order.min(d.value / d.scale, top)
+    let offset = d.scale * below
     d.value -= offset
-    d.range = if high == 0 {
+    d.range = if below == top {
         d.range - offset
     } else {
         d.scale
     }
     normalize(mut d, data)
     if extra == 0 {
-        return high
+        return top - below
     }
-    let rank = (high << extra) | tail_bits(mut d, data, extra)
+    let rank = ((top - below) << extra) | tail_bits(mut d, data, extra)
     if rank > last {
         d.error = 1
         return last
@@ -81,17 +69,35 @@ fn uniform(mut d: Decoder, data: Bytes, count: u32) -> u32 {
     rank
 }
 
-// U(n,k) = U(n-1,k) + U(n,k-1) + U(n-1,k-1). Only cells with a
+// Of the codewords for n places and k pulses, U(n,k) put a positive pulse first, the next `empty`
+// put none there, and the last U(n,k) put a negative one.
+type Cell {
+    positive: u32,
+    empty: u32
+}
+
+// The highest of the n low bits in `used` stands for the first place.
+type Pulses {
+    energy: i32,
+    used: u32
+}
+
+// U(n,k) = U(n-1,k) + U(n,k-1) + U(n-1,k-1), with row n at 33 * n. Only cells with a
 // representable codebook size are selected by the encoder.
-fn pulse_counts() -> Inline[u32, 1122] {
-    let mut table = [0u32; 1122]
-    table[0] = 1
-    for n in 1u64 .. 33 {
+fn pulse_counts() -> Inline[Cell, 1089] {
+    let mut table = [Cell(positive: 0, empty: 0); 1089]
+    let mut row = [0u32; 34]
+    row[0] = 1
+    for n in 0u64 .. 33 {
+        for k in 0u64 .. 33 {
+            table[33 * n + k] = Cell(positive: row[k], empty: int.wrapping_sub(row[k + 1], row[k]))
+        }
+        let mut corner = row[0]
+        row[0] = 0
         for k in 1u64 .. 34 {
-            let at = n * 34 + k
-            table[
-                at
-            ] = int.wrapping_add(table[at - 34], int.wrapping_add(table[at - 1], table[at - 35]))
+            let above = row[k]
+            row[k] = int.wrapping_add(above, int.wrapping_add(row[k - 1], corner))
+            corner = above
         }
     }
     table
@@ -107,45 +113,49 @@ fn signed_pulses(count: u64, negative: bool) -> i32 {
 }
 
 fn unrank(
-    table: View[Inline[u32, 1122]],
+    table: View[Inline[Cell, 1089]],
     rank: u32,
     length: u64,
     pulses: u64,
     mut y: Inline[i32, 8715],
     base: u64,
-) -> i32 {
-    let mut n = length
-    let mut k = pulses
-    let mut index = rank
-    let mut pos = base
-    let mut energy = 0i32
-    while n > 2 {
-        let row = n * 34
-        let sign = table[row + k + 1]
-        let zero = table[row + k]
-        if index >= zero && index < sign {
-            y[pos] = 0
-            index -= zero
-            pos += 1
-            n -= 1
-            continue
-        }
-        let negative = index >= sign
-        if negative {
-            index -= sign
-        }
-        let old = k
-        k -= 1
-        while table[row + k] > index {
-            k -= 1
-        }
-        index -= table[row + k]
-        let value = signed_pulses(old - k, negative)
-        y[pos] = value
-        energy += value * value
-        pos += 1
-        n -= 1
+) -> Pulses {
+    for i in 0u64 .. ((length + 7) / 8) {
+        inline.set_lanes(mut y, base + 8 * i, (simd.splat(0i32) : Simd[i32, 8]))
     }
+    let end = base + length
+    let mut n = length
+    let mut at = 33 * length + pulses
+    let mut index = rank
+    let mut energy = 0i32
+    let mut used = 0u32
+    while n > 2 {
+        let cell = table[at]
+        // Wraps past every `empty` when the pulse is positive.
+        let past = int.wrapping_sub(index, cell.positive)
+        used = used << 1
+        if past < cell.empty {
+            index = past
+        } else {
+            let negative = index >= cell.positive
+            if negative {
+                index = past - cell.empty
+            }
+            let mut low = at - 1
+            while table[low].positive > index {
+                low -= 1
+            }
+            index -= table[low].positive
+            let value = signed_pulses(at - low, negative)
+            y[end - n] = value
+            energy += value * value
+            used = used | 1
+            at = low
+        }
+        n -= 1
+        at -= 33
+    }
+    let k = at - 66
     let boundary: u32 = int.narrow(2 * k + 1)
     let negative = index >= boundary
     if negative {
@@ -157,33 +167,39 @@ fn unrank(
     }
     let a = signed_pulses(k - last, negative)
     let b = signed_pulses(last, index != 0)
-    y[pos] = a
-    y[pos + 1] = b
-    energy + a * a + b * b
+    y[end - 2] = a
+    y[end - 1] = b
+    used = used << 2
+    if a != 0 {
+        used = used | 2
+    }
+    if b != 0 {
+        used = used | 1
+    }
+    Pulses(energy: energy + a * a + b * b, used: used)
 }
 
-fn collapse(y: View[Inline[i32, 8715]], base: u64, n: u64) -> i32 {
-    let blocks = if n % 4 == 0 {
-        4u64
-    } else {
-        2u64
+// Bit i is set when block i of the band has a pulse.
+fn collapse(used: u32, n: u64) -> i32 {
+    let mut blocks = 2u64
+    let mut width: u32 = int.narrow(n / 2)
+    if n % 4 == 0 {
+        blocks = 4
+        width = width / 2
     }
-    let width = n / blocks
-    let mut mask = 0i32
-    for i in 0u64 .. blocks {
-        let mut v = 0i32
-        for j in 0u64 .. width {
-            v = v | y[base + i * width + j]
-        }
-        if v != 0 {
-            mask = mask | (1i32 << int.narrow(i))
-        }
+    let block = (1u32 << width) - 1
+    let mut rest = used
+    let mut mask = 0u32
+    for _ in 0u64 .. blocks {
+        // Adding `block` carries into the next bit unless every place of the block is empty.
+        mask = (mask << 1) | (((rest & block) + block) >> width)
+        rest = rest >> width
     }
-    mask
+    int.narrow(mask)
 }
 
 fn decode(
-    table: View[Inline[u32, 1122]],
+    table: View[Inline[Cell, 1089]],
     bands: View[Inline[u8, 512]],
     data: Bytes,
     mut out: Output,
@@ -194,7 +210,6 @@ fn decode(
         back: 0,
         window: 0,
         bits: 0,
-        total: 9,
         range: 128,
         value: 127 - (first >> 1),
         scale: 0,
@@ -206,13 +221,12 @@ fn decode(
     for j in 0u64 .. 256 {
         let n: u64 = int.widen(bands[2 * j])
         let k: u64 = int.widen(bands[2 * j + 1])
-        let at = n * 34 + k
-        let rank = uniform(mut d, data, table[at] + table[at + 1])
-        let energy = unrank(table, rank, n, k, mut out.pulses, pos)
-        let mask = collapse(out.pulses, pos, n)
+        let sizes = table[33 * n + k]
+        let rank = uniform(mut d, data, 2 * sizes.positive + sizes.empty)
+        let found = unrank(table, rank, n, k, mut out.pulses, pos)
         pos += n
-        out.pulses[pos] = energy
-        out.pulses[pos + 1] = mask
+        out.pulses[pos] = found.energy
+        out.pulses[pos + 1] = collapse(found.used, n)
         pos += 2
     }
     let state: Inline[
@@ -220,11 +234,11 @@ fn decode(
         11,
     ] = [
         int.narrow(list.len(data)),
-        int.narrow(d.back),
+        int.narrow(order.min(d.back, list.len(data))),
         d.window,
         d.bits,
-        d.total,
-        int.narrow(d.front),
+        int.narrow(8 * (d.front + d.back) + 1) - d.bits,
+        int.narrow(order.min(d.front, list.len(data))),
         d.range,
         d.value,
         d.scale,
