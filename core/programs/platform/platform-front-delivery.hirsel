@@ -13,16 +13,16 @@ fn deliver_front(
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] {
     let Some(proof) = front_proof(flight.open) else {
-        return Error(Unknown)
+        return Error(Denied("the connection has no decision"))
     }
     let ask = view proof.challenge
-    let origin = h.calls.origin ?=> |_| Unknown
+    let origin = h.calls.origin ?=> |_| Denied("the host has no clock origin for calls yet")
     if proof.expires_ms <= now.wall_ms {
-        return Error(Unknown)
+        return Error(Denied("the Hub's decision expired"))
     }
     let remaining = std.order.min(10000u64, proof.expires_ms - now.wall_ms)
     let end = int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, remaining))
-        ?=> |_| Unknown
+        ?=> |_| Denied("the decision's deadline does not fit the clock")
     let payload = plan_bytes(runner.FrontDelivery(
         generation: ask.generation,
         release: clone(ask.peer.release),
@@ -30,7 +30,7 @@ fn deliver_front(
         request: take request,
     ))
     if list.len(payload) > 65536u64 {
-        return Error(Unknown)
+        return Error(Denied("the request to the Place is larger than 65536 bytes"))
     }
     let ticket = next_call_ticket(mut h) ?=> |_| Busy(0u64)
     list.push(
@@ -164,7 +164,97 @@ fn relay_input(
         }
         return relay_frame(mut flight, Pong(nonce), mut out)
     }
+    if let Unsubscribe(_) = view frame {
+        if !runner.wire_input_allowed(proof.rights, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
+        // The Place reads a relayed view once, so there is nothing to stop. The
+        // ingress reads the next frame only after some output, and a client
+        // ignores a WebSocket Pong it did not ask for.
+        return relay_output(mut flight, b"\x8a\x00", mut out)
+    }
+    if let QueueResume(claim) = view frame {
+        if !runner.wire_input_allowed(proof.rights, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
+        if claim.epoch == 0u64 {
+            return Error(Unknown)
+        }
+        let status = relay_claim(mut flight, claim)
+        return relay_frame(mut flight, QueueReady(claim.stream, claim.epoch, status), mut out)
+    }
     Error(Unknown)
+}
+
+// A queue on a relayed connection only orders the calls it sends once. The
+// Place saves nothing for it, so a claim to continue an earlier one finds no
+// history.
+fn relay_claim(mut flight: FrontRelay, claim: runner.ResumeQueue) -> runner.QueuePlacementStatus {
+    if !claim.genesis
+        || option.is_some(claim.settled)
+        || option.is_some(claim.allocated)
+        || list.len(claim.pending) != 0u64 {
+        return HistoryMissing
+    }
+    let handle = list.len(flight.queues)
+    if handle >= 64u64 {
+        return QueueFull
+    }
+    list.push(mut flight.queues, claim.epoch)
+    Owned(handle, None, None)
+}
+
+// The call the Place runs for items[i]. A once call is named by its number
+// among all calls of the connection, which its reply must carry.
+fn relay_item(
+    flight: FrontRelay,
+    items: List[runner.CallStart],
+    i: u64,
+) -> Result[runner.LocalItem, Refused] {
+    match view items[i] {
+        LocalStart(_, item) => Ok(clone(item)),
+        OnceStart(_, item) => {
+            if item.handle >= list.len(flight.queues) || flight.queues[item.handle] != item.epoch {
+                return Error(Unknown)
+            }
+            // relay_batch has already counted the whole batch.
+            let sent = flight.credit.calls - int.widen(flight.credit.share_calls)
+            Ok(runner.LocalItem(
+                id: sent - list.len(items) + i,
+                slot: item.slot,
+                deadline_ms: item.deadline_ms,
+                arg: clone(item.arg),
+                trace: clone(item.trace),
+            ))
+        },
+        // The Welcome offers no saved positions.
+        NumberedStart(..) | StreamStart(..) => Error(Unknown),
+    }
+}
+
+fn relay_done(
+    start: runner.CallStart,
+    id: u64,
+    version: u64,
+    take outcome: runner.Outcome,
+) -> runner.Frame {
+    let mut local: List[runner.LocalDone] = list.new()
+    let mut queues: List[runner.QueueReply] = list.new()
+    if let OnceStart(_, item) = view start {
+        list.push(
+            mut queues,
+            runner.QueueReply(
+                send_id: id,
+                handle: item.handle,
+                epoch: item.epoch,
+                position: item.position,
+                result: OnceDecided(take outcome),
+            ),
+        )
+    } else {
+        list.push(mut local, runner.LocalDone(id, outcome: take outcome))
+    }
+    Batch(version, Holder, 0u64, list.new(), list.new(), take local, take queues, None, None)
 }
 
 // A holder response is a wait boundary. Retain the original batch items and
@@ -202,12 +292,10 @@ fn relay_batch(
     }
     for i in start .. list.len(items) {
         let next_step: Result[runner.FrontRequest, u64] = {
-            let LocalStart(_, item) = view items[i] else {
-                return Error(Unknown)
-            }
+            let item = relay_item(flight, items, i)?
             if front_call_item_allowed(flight.open, items[i]) {
                 let exported = front_managed_export(flight.open, item.slot) ?=> |_| Unknown
-                Ok(InvokeSlot(take exported, clone(item)))
+                Ok(InvokeSlot(take exported, take item))
             } else {
                 Error(item.id)
             }
@@ -224,20 +312,7 @@ fn relay_batch(
                 )
             },
             Error(item_id) => {
-                let denied: List[
-                    runner.LocalDone,
-                ] = [runner.LocalDone(id: item_id, outcome: Refused(NotAllowed))]
-                let refusal: runner.Frame = Batch(
-                    0u64,
-                    Holder,
-                    0u64,
-                    list.new(),
-                    list.new(),
-                    take denied,
-                    list.new(),
-                    None,
-                    None,
-                )
+                let refusal = relay_done(items[i], item_id, 0u64, Refused(NotAllowed))
                 front_binary(mut output, plan_bytes(refusal))?
             },
         }
@@ -261,26 +336,29 @@ fn relay_answer(
     match (take held, take answer) {
         (AwaitSlots, Slots(take welcome, take placed)) => {
             if list.len(placed) != front_slot_count(flight.open) {
-                return Error(Unknown)
+                return Error(Denied(
+                    "the Place placed another number of entries than the Hello wants",
+                ))
             }
             let Welcome(_, 1u64, credit, 65536u32, _, _, _, _, _, _, _, _, _) = view welcome else {
-                return Error(Unknown)
+                return Error(Denied("the Place did not answer with a Welcome"))
             }
             if credit.calls > 32u64
                 || credit.calls != int.widen(credit.share_calls)
                 || credit.byte_count > 65536u64
                 || credit.byte_count != credit.share_bytes {
-                return Error(Unknown)
+                return Error(Denied("the Place's call credit is out of range"))
             }
             flight.credit = credit
             let encoded = {
                 let Some(proof) = front_proof(flight.open) else {
-                    return Error(Unknown)
+                    return Error(Denied("the connection has no decision"))
                 }
                 if proof.rights == Subscribe {
                     flight.credit = front_credit(0u64, 0u64)
                 }
-                runner.wire_welcome(take welcome, proof) ?=> |_| Unknown
+                runner.wire_welcome(take welcome, proof)
+                    ?=> |_| Denied("the Place's Welcome does not fit the Hub's decision")
             }
             let mut output: Bytes = list.new()
             front_binary(mut output, encoded)?
@@ -308,10 +386,18 @@ fn relay_answer(
             if i >= list.len(items) || !front_call_item_allowed(flight.open, items[i]) {
                 return Error(Denied("operation outside Wire permission"))
             }
-            let LocalStart(_, original) = view items[i] else {
-                return Error(Unknown)
-            }
-            let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
+            let original = relay_item(flight, items, i)?
+            let Batch(
+                version,
+                Holder,
+                _,
+                groups,
+                done,
+                local,
+                queues,
+                None,
+                None,
+            ) = view frame else {
                 return Error(Unknown)
             }
             if list.len(local) != 1u64
@@ -320,7 +406,8 @@ fn relay_answer(
                 return Error(Unknown)
             }
             let mut output = take prior
-            front_binary(mut output, plan_bytes(frame))?
+            let answered = relay_done(items[i], original.id, version, clone(local[0u64].outcome))
+            front_binary(mut output, plan_bytes(answered))?
             relay_batch(mut h, mut flight, take items, i + 1u64, 0u64, take output, now, mut out)
         },
         _ => Error(Unknown),
@@ -378,13 +465,7 @@ fn front_policy_order(
     map.insert(
         mut h.calls.policies,
         ticket,
-        PolicyCall(
-            issuer: clone(source),
-            group: clone(group),
-            publication,
-            operation,
-            end: local,
-        ),
+        PolicyCall(issuer: clone(source), group: clone(group), publication, operation, end: local),
     )
     Some(Command(clone(source), HostFrontPolicy(ticket, end, take cut)))
 }
@@ -407,13 +488,7 @@ fn front_policy_answered(
         return true
     }
     if list.len(reply) == 9u64 && reply[0u64] == 0u8 {
-        receive_front_receipt(
-            mut h,
-            call.group,
-            call.publication,
-            call.operation,
-            PolicyCommitted,
-        )
+        receive_front_receipt(mut h, call.group, call.publication, call.operation, PolicyCommitted)
     }
     true
 }

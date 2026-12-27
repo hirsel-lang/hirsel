@@ -17,6 +17,8 @@ type FrontRelay {
     credential: Option[Bytes],
     stage: FrontStage,
     credit: runner.CallCredit,
+    // The epoch of each queue this connection claimed. Its handle is its index.
+    queues: List[u64],
     renew_at: u64,
     resume: Option[(u64, runner.Frame)],
 }
@@ -151,6 +153,7 @@ fn relay_open(
             credential: take credential,
             stage: ReservingFront,
             credit: front_credit(0u64, 0u64),
+            queues: list.new(),
             renew_at: 0u64,
             resume: None,
         ),
@@ -376,15 +379,16 @@ fn relay_advance(
         },
         (UpgradingFront, ReceivedHello(raw)) => {
             if list.len(raw) > 65536u64 {
-                return Error(Unknown)
+                return Error(Denied("the Hello is larger than 65536 bytes"))
             }
             let codec: std.codec.Codec[runner.Frame] = std.codec.of()
-            let hello = std.codec.decode(codec, raw) ?=> |_| Unknown
+            let hello = std.codec.decode(codec, raw)
+                ?=> |_| Denied("the first frame did not decode")
             let (_, _, ask) = wire_challenge(flight.open)
             let _ = front_hello(h, mut flight.open, ask.peer, hello, now.wall_ms)?
             let selected = relay_selection(h, flight.open)?
             let Hello(take wants, window, _, _) = take hello else {
-                return Error(Unknown)
+                return Error(Denied("the first frame is not a Hello"))
             }
             flight.stage = AttachingFront(PlaceSlots(take wants, window))
             list.push(mut out, AdmitFront(id, take selected))
@@ -394,16 +398,15 @@ fn relay_advance(
             deliver_front(mut h, mut flight, take request, AwaitSlots, now, mut out)?
         },
         (WaitingFront(expected, take held), ConsultedFront(source, ticket, reply)) => {
-            if ticket != expected
-                || !launcher.same_child(source, front_holder(flight.open))
-                || list.len(reply) <= 1u64
-                || list.len(reply) > 65537u64
-                || reply[0u64] != 0u8 {
-                return Error(Unknown)
+            if ticket != expected || !launcher.same_child(source, front_holder(flight.open)) {
+                return Error(Denied("the answer came from another run of the Place"))
+            }
+            if list.len(reply) <= 1u64 || list.len(reply) > 65537u64 || reply[0u64] != 0u8 {
+                return Error(Denied(place_answer_failure(reply)))
             }
             let codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
             let answer = std.codec.decode(codec, list.slice(reply, 1u64, list.len(reply)))
-                ?=> |_| Unknown
+                ?=> |_| Denied("the Place's answer did not decode")
             relay_answer(mut h, mut flight, take held, take answer, now, mut out)?
         },
         (ServingFront, InputFront(raw)) => {
@@ -518,7 +521,7 @@ fn relay_step(
         return
     }
     let mut flight = take held
-    let waited = front_before_101(flight)
+    let waited = front_opening_step(flight)
     let mut expired = false
     if let ExpiredFront = view step {
         expired = true
@@ -527,9 +530,9 @@ fn relay_step(
     if let Error(take why) = relay_advance(mut h, id, mut flight, take step, now, mut out) {
         if let Some(until) = waited {
             let reason = if expired {
-                "the opening passed its deadline before \(until)"
+                "\(until): the opening passed its deadline"
             } else {
-                front_refusal_reason(why)
+                "\(until): \(front_refusal_reason(why))"
             }
             note_flight_refusal(mut h, flight, reason, now.mono_ns)
         }
@@ -639,8 +642,8 @@ fn relay_event(
         FrontDropped(id, why) => {
             if let Some(take held) = map.remove(mut h.front_relays, id) {
                 let mut flight = take held
-                if option.is_some(front_before_101(flight)) {
-                    note_flight_refusal(mut h, flight, why, now.mono_ns)
+                if let Some(until) = front_opening_step(flight) {
+                    note_flight_refusal(mut h, flight, "\(until): \(why)", now.mono_ns)
                     cancel_front_wait(mut h, flight, mut out)
                     flight.stage = ClosingFront
                 }
@@ -649,10 +652,10 @@ fn relay_event(
         },
         FrontReleased(id) => {
             if let Some(take flight) = map.remove(mut h.front_relays, id) {
-                if let Some(until) = front_before_101(flight) {
+                if let Some(until) = front_opening_step(flight) {
                     note_flight_refusal(
                         mut h,
-                        flight, "the client or the listener closed the connection before \(until)",
+                        flight, "\(until): the client or the listener closed the connection",
                         now.mono_ns,
                     )
                 }

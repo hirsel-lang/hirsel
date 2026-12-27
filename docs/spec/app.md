@@ -507,6 +507,11 @@ generation, birth)` on the owning manager to check the current binding.
 could not be verified. Only `Bound(origin, publication, activation,
 surface)` identifies a usable site. Check the activation and surface before
 use and resolve again after a restart or cutover.
+A connection that a `ByHub` entry admits keeps no saved decisions, so it can
+call only entries registered with `runner.transact_unrecovered`. Grant and
+answer `Calls(false)`: `Calls(true)` promises a recovery that the relay does not
+have. A client's call to a recovered entry stays pending. A subscription on
+this connection reads its view once and gets no later rows.
 A WireOnly surface cannot serve browser assets.
 
 For a bound BrowserAssets surface, the installation owner uses a
