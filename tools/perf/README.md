@@ -8,14 +8,29 @@ HIRSEL=/path/to/hirsel-self-host/hirsel
 WORKSPACE=/path/to/workspace
 PERF_SITE=/path/to/hirsel-perf-site
 INSTALL=/path/to/hirsel-perf-native
+STAGE=/path/to/staged-hirsel-perf-native
 $HIRSEL lock tools/perf --offline --package-store core/vendor
 $HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
   --dir "$WORKSPACE" --dir "$PERF_SITE" \
   --dir /path/to/briefs --grant Args --grant Stdout --grant Stderr \
   --grant Clock --grant Tasks \
   --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make' \
-  -o "$INSTALL/bin/hirsel-perf"
+  -o "$STAGE/bin/hirsel-perf"
 ```
+
+The build pins the digest of `exec.policy`, and the binary refuses any other
+policy, even one edited while a sweep runs. Install the two together. `$STAGE`
+is a copy of the installation directory with the new policy in it. Run one
+native and one portable workload from there first, so a command the policy does
+not admit fails before the service sees it.
+
+```sh
+(cd "$STAGE" && bin/hirsel-perf "$POLICY" mine \
+  --workloads public_crypto,audio_pcm --out /path/to/scratch/mine)
+```
+
+When that exits 0 and `systemctl --user is-active hirsel-perf-mine.service`
+prints `inactive`, move `exec.policy` and `bin/hirsel-perf` into `$INSTALL`.
 
 Start the miner from its installation directory with the approved policy.
 

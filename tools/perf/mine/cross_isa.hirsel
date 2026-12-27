@@ -2,99 +2,91 @@ pub const TARGET_ARM64: String = "aarch64-unknown-linux-gnu"
 
 pub const TARGET_WASM32: String = "wasm32-unknown-unknown"
 
-pub type CrossIsaTaskKind: codec + key = Arm64StaticCensus | Wasm32DigestMirror
-
-pub type CrossIsaCommand: codec + key {
-    workload_id: String,
-    kind: CrossIsaTaskKind,
-    target: String,
-    build_argv: List[String],
-    verify_argv: List[String],
-    requires_execution: bool,
-    artifact_path: String,
+/// A compute export of a mirrored workload, with one encoded argument frame (SEM-10) that
+/// checks its answer. `package` is relative to the workload's source root.
+pub type WasmEntry: codec + key {
+    package: String,
+    export: String,
+    input: String,
 }
 
-pub type WasmDigestVerdict: codec + key =
-    DigestMatched
-    | DigestDiverged(expected_x86: String, actual_wasm: String)
-    | MissingDigest(String)
+pub type WasmParity: codec + key = Agreed | Diverged(String) | Unchecked(String)
 
-pub fn plan_workload_cross_isa(
-    kit_path: String,
-    out_dir: String,
-    w: manifest.Workload,
-) -> List[CrossIsaCommand] {
-    if !w.cross_isa_mirror {
-        return list.new()
-    }
-    let arm_out = "\(out_dir)/\(w.id).aarch64.elf"
-    let wasm_out = "\(out_dir)/\(w.id).wasm"
-    let arm_cmd = CrossIsaCommand(
-        workload_id: clone(w.id),
-        kind: Arm64StaticCensus,
-        target: TARGET_ARM64,
-        build_argv: [
-            clone(kit_path),
-            "build",
-            clone(w.package_or_repo),
-            "--target",
-            TARGET_ARM64,
-            "--runtime",
-            "toolchain/targets/aarch64-unknown-linux-gnu/shell",
-            "--release",
-            "-o",
-            clone(arm_out),
-        ],
-        verify_argv: list.new(),
-        requires_execution: false,
-        artifact_path: arm_out,
-    )
-    let wasm_cmd = CrossIsaCommand(
-        workload_id: clone(w.id),
-        kind: Wasm32DigestMirror,
-        target: TARGET_WASM32,
-        build_argv: [
-            clone(kit_path),
-            "build",
-            clone(w.package_or_repo),
-            "--target",
-            TARGET_WASM32,
-            "-o",
-            clone(wasm_out),
-        ],
-        verify_argv: [clone(kit_path), "run", "--wasm", clone(wasm_out), "--digest"],
-        requires_execution: true,
-        artifact_path: wasm_out,
-    )
-    [arm_cmd, wasm_cmd]
+pub type WasmModule: codec + key {
+    sha256: String,
+    raw_bytes: u64,
+    zstd_bytes: u64,
+    functions: u64,
+    parity: WasmParity,
 }
 
-pub fn plan_cross_isa(
-    kit_path: String,
-    out_dir: String,
-    workloads: List[manifest.Workload],
-) -> List[CrossIsaCommand] {
-    let mut out: List[CrossIsaCommand] = list.new()
-    for w in workloads {
-        for cmd in plan_workload_cross_isa(kit_path, out_dir, w) {
-            list.push(mut out, clone(cmd))
-        }
+/// None for a workload whose program is only a capability-taking main, which has no Wasm32
+/// form.
+pub fn wasm_entry(id: String) -> Option[WasmEntry] {
+    let (package, export, input) = match id {
+        // Capture at tick 10, with every flag set and one shard.
+        "physics" => ("bench", "local/physics_bench@0/rollback/replay", "0a000000010101000000"),
+        // RFC 8032 section 7.1, test 1.
+        "public_crypto" => (
+            ".",
+            "hirsel.ai/public_crypto@0/ed25519_zip215/verify",
+            "20000000d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0000000040000000e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+        ),
+        _ => return None,
     }
-    out
+    Some(WasmEntry(package: package, export: export, input: input))
 }
 
-pub fn verify_wasm_digest(x86_digest: String, wasm_digest: String) -> WasmDigestVerdict {
-    let x = string.from(string.trim(x86_digest))
-    let w = string.from(string.trim(wasm_digest))
-    if string.byte_len(x) == 0 {
-        return MissingDigest("x86-64 reference digest is empty")
+pub const PARITY_MARK: String = "\nWASM_PARITY "
+
+/// Reads `hirsel build --emit wasm --json`, then PARITY_MARK, the exit status of
+/// `hirsel compute parity` and its output. Exit 0 is agreement and 1 is divergence, but a
+/// parity program that does not build also exits 1, so only a line that names both answers
+/// is a divergence.
+pub fn wasm_module(output: String) -> Result[WasmModule, String] {
+    let Some((built, checked)) = string.split_once(output, PARITY_MARK) else {
+        return Error("no parity result follows the module")
     }
-    if string.byte_len(w) == 0 {
-        return MissingDigest("wasm32 digest is empty")
+    let Some((status, said)) = string.split_once(checked, "\n") else {
+        return Error("the parity result has no exit status")
     }
-    if x == w {
-        DigestMatched
+    let parity = if status == "0" && string.contains(said, " calls agree on native and Wasm32") {
+        Agreed
+    } else if status == "1"
+        && string.contains(said, " (native ")
+        && string.contains(said, ", Wasm32 ") {
+        Diverged(string.from(string.trim(said)))
+    } else if string.trim(said) == "" {
+        Unchecked("exit \(status)")
     } else {
-        DigestDiverged(expected_x86: x, actual_wasm: w)
+        Unchecked(string.from(string.trim(said)))
+    }
+    region r {
+        let doc = std.json.parse(r, string.trim(built)) ?=> |_| "the module report is not JSON"
+        let module = std.json.pointer(doc, "/result") ?=> |_| "the module report has no result"
+        let sha256 = std.json.text_field(module, "sha256") ?=> |_| "the module report has no sha256"
+        let raw_bytes = std.json.u64_field(module, "raw_bytes")
+            ?=> |_| "the module report has no raw_bytes"
+        let compressed = std.json.pointer(doc, "/result/compressed")
+            ?=> |_| "the module report has no zstd size"
+        let zstd_bytes = std.json.u64_field(compressed, "bytes")
+            ?=> |_| "the module report has no zstd size"
+        let symbols = std.json.array_field(module, "retained_symbols")
+            ?=> |_| "the module report names no symbols"
+        let mut functions = 0u64
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(symbols), 0u64) {
+            if let Some(symbol) = std.json.array_get(symbols, i) {
+                if std.json.text_field(symbol, "section") == Ok(string.from("code")) {
+                    functions += 1u64
+                }
+            }
+        }
+        Ok(WasmModule(
+            sha256: sha256,
+            raw_bytes: raw_bytes,
+            zstd_bytes: zstd_bytes,
+            functions: functions,
+            parity: parity,
+        ))
     }
 }

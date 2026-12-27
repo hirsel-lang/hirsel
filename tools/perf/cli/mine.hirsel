@@ -456,7 +456,7 @@ pub fn mine_markdown(rows: List[MineReceipt]) -> (String, String, u64) {
                 )
             }
             if let Some(wasm) = b.wasm32_digest {
-                string.push(mut details, "Wasm32 digest · \(wasm)\n\n")
+                string.push(mut details, "Wasm32 module · sha256 \u{60}\(wasm)\u{60}\n\n")
             }
         } else {
             string.push(mut table, "| \(r.id) | \(r.host) | \(r.status) | — | — | — | — | — |\n")
@@ -889,6 +889,17 @@ pub fn portable_member(w: mine.manifest.Workload) -> Option[String] {
     }
 }
 
+// The output directory is not a source checkout. Archives come from the clean self-host
+// source mirror.
+const SOURCE_MIRROR: String = "/home/sam/.cache/hirsel/self-host-src"
+
+fn data_root(path: String) -> String {
+    match string.find(path, 1u64, "/") {
+        Some(slash) => "\(string.slice(path, 0, slash))/",
+        None => "",
+    }
+}
+
 fn portable_archive(
     env: Env,
     path: String,
@@ -901,13 +912,7 @@ fn portable_archive(
     let stage = "\(rel)/portable-stage-\(env.now)"
     let source = "\(rel)/portable-source.tar.gz"
     let archive = "\(rel)/portable.tar.gz"
-    let root_prefix = match string.find(path, 1u64, "/") {
-        Some(slash) => "\(string.slice(path, 0, slash))/",
-        None => "",
-    }
-    // The output directory is not a source checkout. Always archive the clean
-    // self-host source mirror at its remote origin/main tip.
-    let checkout_root = "/home/sam/.cache/hirsel/self-host-src"
+    let root_prefix = data_root(path)
     let abs_stage = "\(root_prefix)\(stage)"
     let abs_source = "\(root_prefix)\(source)"
     let abs_archive = "\(root_prefix)\(archive)"
@@ -924,7 +929,7 @@ fn portable_archive(
         GIT,
         [
             "-C",
-            clone(checkout_root),
+            clone(SOURCE_MIRROR),
             "archive",
             "--format=tar.gz",
             "-o",
@@ -1310,7 +1315,8 @@ type MineJob: send {
     rounds: u64,
     mirror: bool,
     portable: bool,
-    portable_archive: String
+    portable_archive: String,
+    out: String
 }
 
 fn job_prefix(j: MineJob, f: Fixture) -> String {
@@ -1743,20 +1749,136 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     take s
 }
 
-fn cross_cmd(j: MineJob, f: Fixture, wasm: bool) -> String {
-    let mut s = job_prefix(j, f)
-    string.push(mut s, "cd \"$src\"\n")
-    if wasm {
-        let pkg = split_mine(f.build, " ")
-        string.push(
-            mut s, "\"$h\" build \(pkg[0]) --emit wasm --target \(mine.cross_isa.TARGET_WASM32) -o \"$d/app.wasm\" >&2\ncd \"$d\"\nwasmtime app.wasm \(f.timed)\n",
-        )
-    } else {
-        string.push(
-            mut s, "\"$h\" build \(f.build) --release --target \(mine.cross_isa.TARGET_ARM64) --runtime \"$HOME/.cache/hirsel/self-host/toolchain/targets/aarch64-unknown-linux-gnu/shell\" -o \"$d/arm\" >&2\n",
-        )
+// The shared kit has no ARM64 target. The miner builds one Linux ARM64 shell per box and kit
+// revision, from the kit's own sources, because a shell from another revision is refused.
+pub fn arm64_target_script(target: String) -> String {
+    let body =
+        #|kit=$(dirname "$h")
+        #|rev=$(head -1 "$kit/revision")
+        #|shells="$HOME/.cache/hirsel-scratch/arm64-shells-$rev"
+        #|if test -s "$kit/toolchain/targets/$target/tasks-shell"; then
+        #|  runtime=""
+        #|else
+        #|  runtime="$shells/tasks-shell"
+        #|fi
+    "target=\(target)\n\(body)\n"
+}
+
+fn arm64_probe_cmd(j: MineJob, f: Fixture) -> String {
+    let probe =
+        #|if test -z "$runtime" || test -s "$runtime.descriptor"; then
+        #|  echo ready
+        #|elif { command -v qemu-aarch64-static || command -v qemu-aarch64; } >/dev/null &&
+        #|  command -v make >/dev/null && command -v xxd >/dev/null &&
+        #|  test -e /usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1; then
+        #|  echo "build $rev"
+        #|else
+        #|  echo "this box has no ARM64 emulator, libraries, make or xxd to build the shell with"
+        #|fi
+    "\(job_prefix(j, f))\(arm64_target_script(mine.cross_isa.TARGET_ARM64))\(probe)"
+}
+
+// Reads the kit's sources on stdin.
+fn arm64_shell_cmd(j: MineJob, f: Fixture) -> String {
+    let build =
+        #|w=$(mktemp -d "$HOME/.cache/hirsel-scratch/arm64-build.XXXXXX")
+        #|trap 's=$?; test $s = 0 || tail -c 2000 "$w/log"; rm -rf -- "$w"' EXIT
+        #|exec 2>"$w/log"
+        #|tar -xzf - -C "$w"
+        #|cd "$w"
+        #|mkdir bin out
+        #|ln -s "$(command -v qemu-aarch64-static || command -v qemu-aarch64)" bin/qemu-aarch64-static
+        #|export PATH="$w/bin:$PATH" HIRSEL="$h"
+        #|"$h" build compiler/hirsel-compiler --frozen --package-store core/vendor -o hc >&2 &
+        #|compiler=$!
+        #|make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$h" >&2
+        #|target/rt/host target/rt/driver direct runtime target/rt/rt-build target/arm "$h" aarch64 >&2
+        #|wait "$compiler"
+        #|cp target/arm/sim.shell out/tasks-shell
+        #|./hc shell-descriptor <out/tasks-shell | xxd -p -c 64 >out/tasks-shell.descriptor
+        #|test -s out/tasks-shell.descriptor
+        #|find "$HOME/.cache/hirsel-scratch" -maxdepth 1 -name 'arm64-shells-*' ! -name "arm64-shells-$rev" -exec rm -rf {} +
+        #|test -d "$shells" || mv -T out "$shells"
+        #|echo ARM64_SHELL_READY
+    "\(job_prefix(j, f))\(arm64_target_script(mine.cross_isa.TARGET_ARM64))\(build)"
+}
+
+fn arm64_shell(env: Env, j: MineJob, f: Fixture) -> Result[(), String] waits {
+    let probe = on_box(env, j.box, arm64_probe_cmd(j, f), 30) ?=> |e| fail_text(e)
+    let state = string.trim(probe)
+    if state == "ready" {
+        return Ok(())
     }
-    take s
+    let Some(rev) = string.strip_prefix(state, "build ") else {
+        return Error(string.from(state))
+    }
+    if !is_hex_revision(string.from(rev)) {
+        return Error("the kit names no source revision")
+    }
+    let rel = data_path(env.data, "\(j.out)/arm64-source-\(j.id).tar.gz") ?=> |e| fail_text(e)
+    let archived = exec(
+        env,
+        GIT,
+        [
+            "-C",
+            clone(SOURCE_MIRROR),
+            "archive",
+            "--format=tar.gz",
+            "-o", "\(data_root(j.out))\(rel)",
+            string.from(rev),
+            "runtime",
+            "compiler",
+            "core",
+            "tools",
+        ],
+        "",
+        120u64,
+    )
+    let built = match archived {
+        Ok(_) => arm64_shell_build(env, j, f, rel),
+        Error(e) => Error(fail_text(e)),
+    }
+    if let Error(e) = std.dir.remove_all(env.data, rel) {
+        built?
+        return Error("cannot remove \(rel): \(host.durable.io_text(e))")
+    }
+    built
+}
+
+fn arm64_shell_build(env: Env, j: MineJob, f: Fixture, source: String) -> Result[(), String] waits {
+    let mut body = std.file.open(env.data, source, Read)
+        ?=> |e| "cannot open the kit's sources: \(host.durable.io_text(e))"
+    let reply = transport.stream(
+        env.e,
+        env.c,
+        portable_spec(j.box, arm64_shell_cmd(j, f), PORTABLE_OUTPUT_MAX),
+        mut body,
+        PORTABLE_OUTPUT_MAX,
+        core.host.mono_ns(env.c) + 900u64 * 1000000000u64,
+    )?
+    let text = string.lossy_utf8(reply.stdout)
+    if !string.contains(text, "ARM64_SHELL_READY") {
+        return Error("cannot build the ARM64 shell: \(string.trim(text))")
+    }
+    Ok(())
+}
+
+fn arm64_cmd(j: MineJob, f: Fixture) -> String {
+    let build =
+        #|cd "$src"
+        #|if test -n "$runtime"; then set -- --runtime "$runtime"; else set --; fi
+    "\(job_prefix(j, f))\(arm64_target_script(mine.cross_isa.TARGET_ARM64))\(build)\n\"$h\" build \(f.build) --release --target \"$target\" \"$@\" -o \"$d/arm\" >&2\n"
+}
+
+fn wasm32_cmd(j: MineJob, f: Fixture, entry: mine.cross_isa.WasmEntry) -> String {
+    let body =
+        #|cd "$src"
+        #|"$h" build "$package" --emit wasm --target "$target" --entry "$export" -o "$d/app.wasm" --json
+        #|status=0
+        #|timeout 240 "$h" compute parity "$package" --export "$export" --input "$input" >"$d/parity" 2>&1 || status=$?
+        #|printf '\nWASM_PARITY %s\n' "$status"
+        #|head -c 2000 "$d/parity"
+    "\(job_prefix(j, f))target=\(mine.cross_isa.TARGET_WASM32)\npackage=\(kit_word(entry.package))\nexport=\(kit_word(entry.export))\ninput=\(entry.input)\n\(body)"
 }
 
 type RemoteRun: send {
@@ -2354,17 +2476,26 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
         }
     }
     if j.mirror {
-        match on_box(env, j.box, cross_cmd(j, f, false), 60) {
-            Ok(_) => {
-                r.arm = true
+        match arm64_shell(env, j, f) {
+            Ok(()) => match on_box(env, j.box, arm64_cmd(j, f), 300) {
+                Ok(_) => {
+                    r.arm = true
+                },
+                Error(e) => list.push(mut r.issues, "ARM64: \(fail_text(e))"),
             },
-            Error(e) => list.push(mut r.issues, "ARM64: \(fail_text(e))"),
+            Error(why) => list.push(mut r.issues, "ARM64: \(why)"),
         }
-        match on_box(env, j.box, cross_cmd(j, f, true), 60) {
-            Ok(take output) => {
-                r.wasm = Some(take output)
+        match mine.cross_isa.wasm_entry(j.id) {
+            Some(entry) => match on_box(env, j.box, wasm32_cmd(j, f, entry), 420) {
+                Ok(take output) => {
+                    r.wasm = Some(take output)
+                },
+                Error(e) => list.push(mut r.issues, "Wasm32: \(fail_text(e))"),
             },
-            Error(e) => list.push(mut r.issues, "Wasm32: \(fail_text(e))"),
+            None => list.push(
+                mut r.issues,
+                "Wasm32 skipped: the program has no compute entry, only a main that takes capabilities.",
+            ),
         }
     }
     take r
@@ -2397,17 +2528,27 @@ fn analyze_mine(
     }
     let mut b = clone(original)
     if let Some(output) = remote.wasm {
-        match mine_digest(j.id, output) {
-            Ok(digest) => {
-                let x = option.unwrap_or(receipt_digest(b), "")
-                b.wasm32_digest = Some(clone(digest))
-                if mine.cross_isa.verify_wasm_digest(x, digest) != mine.cross_isa.DigestMatched {
-                    b.digest_status = DigestMismatch
-                    r.status = "Wasm32 digest mismatch"
-                    list.push(mut r.diagnostics, "Wasm32 answer differs from x86-64")
+        match mine.cross_isa.wasm_module(output) {
+            Ok(module) => {
+                b.wasm32_digest = Some(clone(module.sha256))
+                let size = "Wasm32 module: \(module.raw_bytes) bytes, \(module.zstd_bytes) after zstd, \(module.functions) functions"
+                match module.parity {
+                    Agreed => list.push(mut r.diagnostics, "\(size). Its answer matches x86-64."),
+                    Diverged(why) => {
+                        b.digest_status = DigestMismatch
+                        r.status = "Wasm32 answer mismatch"
+                        list.push(
+                            mut r.diagnostics, "\(size). Its answer differs from x86-64: \(why)",
+                        )
+                    },
+                    Unchecked(
+                        why,
+                    ) => list.push(
+                        mut r.diagnostics, "\(size). Its answer was not checked: \(why)",
+                    ),
                 }
             },
-            Error(e) => list.push(mut r.diagnostics, "Wasm32 digest: \(e)"),
+            Error(e) => list.push(mut r.diagnostics, "Wasm32: \(e)"),
         }
     }
     if remote.arm {
@@ -2662,6 +2803,7 @@ fn sweep(
                 mirror: w.cross_isa_mirror,
                 portable: portable_workload(w),
                 portable_archive: clone(portable_archive_path),
+                out: clone(path),
             ),
         )
     }
