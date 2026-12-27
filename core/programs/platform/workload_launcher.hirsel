@@ -45,7 +45,6 @@ pub type Action: send =
     | DropJournal(u64)
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
-    | DrainStream(u64)
     // Read a finished Prepare's report: the group directory, its export and the bound.
     | ReadReport(u64, String, String, u64)
     // Measure how much a Prepare has written: the group directory and its export.
@@ -1717,9 +1716,6 @@ fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut 
         let mut run = take held
         run.exit = Some((status, oom))
         run.limit = None
-        if !run.closed {
-            list.push(mut out, DrainStream(op))
-        }
         put_run(mut l, op, take run)
         settle(mut l, op, mut out)
     }
@@ -3310,7 +3306,7 @@ type Feed: send =
     | FrameRead(u64, ChildLane, Bytes, bool)
     // A frame of this size waits for room.
     | RoomAsked(u64, ChildLane, u64)
-    | Staged(launcher.Event)
+    | Staged(launcher.Event, Option[Sender[()]])
     | AssetsLost(String)
     | SessionLost(String)
 
@@ -3573,6 +3569,9 @@ const CHILD_ROOMS: u64 = 2
 /// What a stream's task needs besides its rooms.
 const CHILD_TASK_BYTES: u64 = 65536
 
+/// What the task that waits for a reader needs beside it.
+const MINDER_BYTES: u64 = 16384
+
 const CHILD_READER_BYTES: u64 = CHILD_ROOMS * CHILD_ROOM_BYTES + CHILD_TASK_BYTES
 
 /// The loop's ends of a reader's room. `own` gives a room back, and `lent` carries the
@@ -3723,10 +3722,10 @@ fn read_catalog(
             continue
         }
         if let Release(a) = request {
-            let _ = channel.send(assets, Ask(Release(a)))
+            let _ = channel.send(assets, Ask(Release(a), None))
         }
         if is_asset_request(request) {
-            let _ = channel.send(assets, Ask(take request))
+            let _ = channel.send(assets, Ask(take request, None))
             continue
         }
         if let CollectBegin = request {
@@ -3877,7 +3876,7 @@ fn append_answer_tail(mut raw: Bytes, chunk: Bytes, bound: u64) -> Bytes {
     clone(raw)
 }
 
-fn read_child(take seed: ChildReader) -> () waits {
+fn read_child(take seed: ChildReader) -> bool waits {
     let ChildReader(
         op,
         input: take opened,
@@ -3887,7 +3886,7 @@ fn read_child(take seed: ChildReader) -> () waits {
         assets: take assets,
     ) = take seed
     let Ok(take half) = channel.receive(opened) else {
-        return
+        return false
     }
     let mut input = take half
     let mut clean = true
@@ -3912,8 +3911,14 @@ fn read_child(take seed: ChildReader) -> () waits {
                 let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
             }
         },
-        Fetching(a, into) => {
-            clean = read_fetched(mut input, a, into, op, to, assets)
+        Fetching(a, into) => match read_fetched(mut input, a, into, op, to, assets) {
+            Ok(whole) => {
+                clean = whole
+            },
+            Error(take why) => {
+                fetch_broken(to, op, take why)
+                clean = false
+            },
         },
         Lifecycle | Exporting | Exchange => {
             let mut made: u64 = 0
@@ -3929,6 +3934,31 @@ fn read_child(take seed: ChildReader) -> () waits {
                     break
                 }
             }
+        },
+    }
+    clean
+}
+
+// Tells the loop that a child's stream ended, however its reader did. A reader that outgrows its
+// memory ends without a word, and nothing else would end what waits for the stream.
+fn mind_reader(tasks: Tasks, room: u64, take seed: ChildReader) -> () waits {
+    let op = seed.op
+    let fetching = if let Fetching(..) = view seed.stream {
+        true
+    } else {
+        false
+    }
+    let to = channel.sender(seed.to)
+    let clean = match task.join(task.spawn(tasks, bytes room, take seed, read_child)) {
+        Ok(clean) => clean,
+        Error(Failed(causes) | Cancelled(causes)) => {
+            if fetching {
+                fetch_broken(
+                    to,
+                    op, "the launcher stopped reading the release: \(std.task.causes_text(causes))",
+                )
+            }
+            false
         },
     }
     let _ = channel.send(to, Observed(StreamClosed(op, clean)))
@@ -4097,11 +4127,6 @@ fn write_places(
     }
 }
 
-fn close_late(c: Clock, op: u64, take to: Sender[Feed]) -> () waits {
-    std.clock.sleep_ns(c, 1000000000)
-    let _ = channel.send(to, Observed(StreamClosed(op, true)))
-}
-
 fn send_event(output: Stdout, event: launcher.Event) -> bool waits {
     let codec: std.codec.Codec[launcher.Event] = std.codec.of()
     let mut frame: Bytes = list.new()
@@ -4256,7 +4281,9 @@ fn fund_child(
         take reading,
     ) = task.try_spawn(
         tasks,
-        bytes reader_bytes,
+        bytes int.saturating_add(reader_bytes, MINDER_BYTES),
+        tasks,
+        reader_bytes,
         ChildReader(
             op,
             input: take input,
@@ -4265,7 +4292,7 @@ fn fund_child(
             to: channel.sender(to),
             assets: channel.sender(assets),
         ),
-        read_child,
+        mind_reader,
     ) else {
         return None
     }
@@ -4555,7 +4582,10 @@ pub fn serve(
                         relay_report(mut l, mut pending, take report, mut consumed)
                     }
                 },
-                Staged(take event) => [Tell(take event)],
+                Staged(take event, take done) => {
+                    consumed = take done
+                    [Tell(take event)]
+                },
                 Collecting(take roots, grace_s, take reply) => {
                     sweeping = Some(take reply)
                     asked(mut l, Collect(take roots, grace_s))
@@ -4615,6 +4645,9 @@ pub fn serve(
                     }
                     if !send_event(output, event) {
                         lost = Some("the Catalog stopped reading its events")
+                    } else if let Some(told) = view acknowledged {
+                        // wake-only: the reader waits on this one slot.
+                        let _ = channel.try_send(told, ())
                     }
                 },
                 SweepAssets(take held) => if let Some(reply) = replace(mut sweeping, None) {
@@ -4846,9 +4879,6 @@ pub fn serve(
                         None => files_size(groups, group),
                     }
                     handle_report(mut l, ExportMeasured(op, written), mut next)
-                },
-                DrainStream(op) => {
-                    let _ = task.spawn(tasks, bytes 65536, c, op, channel.sender(to), close_late)
                 },
             }
             order_all(mut waiting, take next, None)

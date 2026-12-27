@@ -27,6 +27,11 @@ const FIRST_ASSEMBLY: u8 = 7
 
 const NODE: u64 = 7
 
+const SMALL_RECIPE: u64 = 200
+
+// More than any buffer on a recipe's way from the bucket to its Catalog.
+const LARGE_RECIPE: u64 = 5600000
+
 // The first test key of RFC 8032, and its public half.
 const FLEET_KEY: String =
     "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
@@ -531,7 +536,7 @@ fn refused(
 
 fn fresh(mut d: Desk, name: String) -> Result[release.Release, String] waits {
     add_group(mut d, name)?
-    Ok(release.write(d.code, name))
+    Ok(release.write(d.code, name, SMALL_RECIPE))
 }
 
 fn part(all: List[String], from: u64, to: u64) -> List[String] {
@@ -543,9 +548,11 @@ fn part(all: List[String], from: u64, to: u64) -> List[String] {
 }
 
 fn in_order(mut d: Desk) -> Result[(), String] waits {
-    let r = fresh(mut d, "order")?
+    add_group(mut d, "order")?
+    let r = release.write(d.code, "order", LARGE_RECIPE)
     deploy(mut d, "order", r.head.recipe, ROOMY_MS)?
     published(mut d, "order", r, keys(r))?
+    result.unwrap(std.file.write(d.state, "root", r.head.recipe))
     fetched(mut d, r)
 }
 
@@ -572,10 +579,11 @@ fn fetch(
     Ok(())
 }
 
-// Reads a published release back as a host that holds none of it would ask for it.
-fn fetched(mut d: Desk, r: release.Release) -> Result[(), String] waits {
-    let id = platform.launcher.Attempt(hi: 77, lo: 1)
-    let root = view r.head.recipe
+fn fetch_recipe(
+    mut d: Desk,
+    id: platform.launcher.Attempt,
+    root: Bytes,
+) -> Result[(), String] waits {
     fetch(mut d, id, [RecipeKey(clone(root))], true)?
     let mut recipe: Bytes = []
     loop {
@@ -590,11 +598,47 @@ fn fetched(mut d: Desk, r: release.Release) -> Result[(), String] waits {
             Unfetched(why) => return Error(platform.launcher.fault_text(why)),
         }
     }
-    let mut stored: Bytes = []
-    result.unwrap(std.file.read(d.code, mut stored, "recipes/\(root:x)"))
-    if recipe != stored {
+    let hash = option.unwrap(store.code_object_hash("recipe", recipe))
+    let got: Bytes = clone(bytebuf.view_inline(hash, 0, 32))
+    if list.len(recipe) != LARGE_RECIPE || got != root {
         return Error("another recipe came back")
     }
+    Ok(())
+}
+
+// The first thing that this new host does is to fetch a release which another host published.
+fn first_fetch(mut d: Desk, err: Stderr) -> Result[(), String] waits {
+    d
+        .seat = Some(platform.launcher.Seat(
+        endpoint: bucket_endpoint(d.state),
+        aws_region: "us-east-1",
+        bucket: "places",
+        prefix: "f/code/",
+    ))
+    let mut root: Bytes = []
+    result.unwrap(std.file.read(d.state, mut root, "root"))
+    let id = platform.launcher.Attempt(hi: 78, lo: 1)
+    fetch_recipe(mut d, id, root)?
+
+    // The suite's shell kills the helper once the bucket holds this read.
+    let key = "objects/recipe/\(root:x)"
+    rule(d, "hold \(key)")
+    let _ = stderr.write(err, "kill code_publish\n")
+    match fetch_recipe(mut d, id, root) {
+        Ok(()) => Error("a killed code_publish fetched the recipe"),
+        Error(why) => if why == "code_publish ended by signal 9" {
+            Ok(())
+        } else {
+            Error("a killed code_publish was called: \(why)")
+        },
+    }
+}
+
+// Reads a published release back as a host that holds none of it would ask for it.
+fn fetched(mut d: Desk, r: release.Release) -> Result[(), String] waits {
+    let id = platform.launcher.Attempt(hi: 77, lo: 1)
+    let root = view r.head.recipe
+    fetch_recipe(mut d, id, root)?
 
     let group = platform.launcher.Group(name: "order", incarnation: 1)
     let approvals = platform.launcher.Approvals(
@@ -804,7 +848,7 @@ fn reopened(mut d: Desk) -> Result[(), String] waits {
     // The failed deploys keep the ids of the first host.
     d.asks = 100
     for (name, _, _, kept, _) in failing() {
-        let r = release.write(d.code, name)
+        let r = release.write(d.code, name, SMALL_RECIPE)
         retried(mut d, name, r, kept)?
     }
     Ok(())
@@ -814,7 +858,7 @@ fn resumed(mut d: Desk) -> Result[(), String] waits {
     if recorded(d, "lost") {
         return Error("the lost deploy left a pending record")
     }
-    let r = release.write(d.code, "lost")
+    let r = release.write(d.code, "lost", SMALL_RECIPE)
     deploy(mut d, "lost", r.head.recipe, ROOMY_MS)?
     published(mut d, "lost", r, part(keys(r), 1, 6))
 }
@@ -843,11 +887,15 @@ fn opened(
     Ok(platform.open(take db, random, settings) ?=> |_| "cannot open the host")
 }
 
+fn bucket_endpoint(state: Dir) -> String waits {
+    let mut port = ""
+    result.unwrap(std.file.read_string(state, mut port, "bucket/port"))
+    "http://127.0.0.1:\(port)"
+}
+
 fn enroll(mut h: platform.Host, state: Dir) -> Result[(), String] waits {
     let mut public: Bytes = []
     assert(std.hex.decode(mut public, string.as_bytes(FLEET_PUBLIC)))
-    let mut port = ""
-    result.unwrap(std.file.read_string(state, mut port, "bucket/port"))
     platform.enroll(
         mut h,
         NODE,
@@ -855,7 +903,7 @@ fn enroll(mut h: platform.Host, state: Dir) -> Result[(), String] waits {
             controller: b"\x01",
             fleet_key: take public,
             bucket: platform.operator.BucketCoordinates(
-                endpoint: "http://127.0.0.1:\(port)",
+                endpoint: bucket_endpoint(state),
                 aws_region: "us-east-1",
                 name: "places",
                 prefix: "f/",
@@ -882,7 +930,7 @@ fn catalog(
     }
     platform.set_operator_bounds(
         mut opened_host,
-        platform.operator.Bounds(recipe_bytes: 1048576, target: "x86_64-unknown-linux-gnu"),
+        platform.operator.Bounds(recipe_bytes: 8388608, target: "x86_64-unknown-linux-gnu"),
     )
     let (take input, take output) = net.split(take socket)
     let mut d = Desk(
@@ -892,7 +940,7 @@ fn catalog(
         input: take input,
         output: take output,
         state,
-        code: std.dir.create_dir_all(state, "objects") ?=> |_| "cannot make the code store",
+        code: std.dir.narrow(state, "objects") ?=> |_| "host-run made no code store",
         clock,
         random,
         seen: 0,
@@ -909,15 +957,16 @@ fn catalog(
         return Error("the launcher did not answer Hello")
     }
     feed(mut d, take inventory, ROOMY_MS)
-    let done = scenario(mut d, mode)
+    let done = scenario(mut d, mode, err)
     // The launcher ends with this socket, so it stays open while the test reads the result.
     told(err, mode, done)
     idle_with(d)
 }
 
-fn scenario(mut d: Desk, mode: String) -> Result[(), String] waits {
+fn scenario(mut d: Desk, mode: String, err: Stderr) -> Result[(), String] waits {
     match mode {
         "uploads" => uploads(mut d),
+        "first" => first_fetch(mut d, err),
         "local" => {
             let r = fresh(mut d, "local")?
             deploy(mut d, "local", r.head.recipe, ROOMY_MS)?

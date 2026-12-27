@@ -476,7 +476,6 @@ fn seen(actions: List[Action]) -> String {
                     | runner.HostFrontOpen(..)
                     | runner.HostAppDelivery(..),
             ) => "write-\(op)",
-            DrainStream(op) => "drain-\(op)",
             OrderIngress(order) => "ingress-\(order:x)",
             AttachFront(op, listener, record) => {
                 "attach-\(op)-\(option.unwrap_or(listener, 0))-\(record:x)"
@@ -874,7 +873,7 @@ fn stops_settle_once_and_retire_last() -> Result[(), String] {
     expect(asked(mut l, Retire(group())), "signal-\(op)-false")?
     expect(asked(mut l, Start(serving(2, 0, None))), "retiring")?
     // The exit can overtake the frames the child wrote before it.
-    expect(reported(mut l, ProcessExited(op, Code(0), None)), "drain-\(op)")?
+    expect(reported(mut l, ProcessExited(op, Code(0), None)), "")?
     expect(reported(mut l, ChildReplied(op, WakeReport(Some(70)))), "")?
     expect(reported(mut l, StreamClosed(op, true)), "ended-0-due-70-true retired")?
     expect(reported(mut l, StreamClosed(op, true)), "")
@@ -941,7 +940,7 @@ fn a_stop_before_the_process_never_launches_it() -> Result[(), String] {
     let _ = reported(mut l, ImageResolved(late, digest(7u8), 5, false, 0))
     expect(asked(mut l, Stop(child(2))), "")?
     expect(reported(mut l, ProcessStarted(late)), "signal-\(late)-false")?
-    expect(reported(mut l, ProcessExited(late, Code(0), None)), "drain-\(late)")?
+    expect(reported(mut l, ProcessExited(late, Code(0), None)), "")?
     expect(reported(mut l, StreamClosed(late, true)), "unconfirmed-true")
 }
 
@@ -2549,7 +2548,7 @@ fn helped(actions: List[Action]) -> Result[u64, String] {
 }
 
 fn helper_left(mut l: State, op: u64, status: launcher.Status) -> Result[List[Action], String] {
-    expect(reported(mut l, ProcessExited(op, status, None)), "drain-\(op)")?
+    expect(reported(mut l, ProcessExited(op, status, None)), "")?
     Ok(reported(mut l, StreamClosed(op, true)))
 }
 
@@ -2756,7 +2755,7 @@ fn an_ended_upload_keeps_its_code_until_the_helper_is_gone() -> Result[(), Strin
     let a = launcher.Attempt(hi: 0, lo: 1)
     let worker = first_publication(mut l, a)?
     let op = uploading(mut l, worker, a)?
-    expect(helper_left(mut l, op, Unconfirmed)?, "nobody saw code_publish leave")?
+    expect(reported(mut l, ProcessExited(op, Unconfirmed, None)), "nobody saw code_publish leave")?
     let _ = asked(mut l, Release(a))
     assert(swept(mut l)? == "5.")
     Ok(())
@@ -2859,6 +2858,17 @@ fn a_failed_fetch_tells_the_one_that_asked() -> Result[(), String] {
     )?
     let whole = fetching(mut l, a, [RecipeKey(digest(4))])?
     expect(helper_left(mut l, whole, Code(0))?, "")?
+    let short = fetching(mut l, a, [RecipeKey(digest(4))])?
+    expect(reported(mut l, StreamClosed(short, false)), "")?
+    expect(
+        reported(mut l, ProcessExited(short, Code(0), None)),
+        "unfetched-1-code_publish ended before it sent every object",
+    )?
+    let unseen = fetching(mut l, a, [RecipeKey(digest(4))])?
+    expect(
+        reported(mut l, ProcessExited(unseen, Unconfirmed, None)),
+        "unfetched-1-nobody saw code_publish leave",
+    )?
 
     // The worker's list comes in parts. One helper reads them all, for this attempt only.
     let worker = first_publication(mut l, a)?
@@ -3830,6 +3840,174 @@ fn a_child_stream_carries_frames_past_its_own_room(n: Net, tasks: Tasks, c: Cloc
     let _ = task.cancel_join(take writer)
 }
 
+fn filled(size: u64, byte: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    list.fill(mut out, size, byte)
+    take out
+}
+
+fn pieces_out(take output: WriteHalf, count: u64, until: Until) -> () waits {
+    let mut half = take output
+    let codec: std.codec.Codec[launcher.Fetched] = std.codec.of()
+    for i in 0u64 .. count + 2 {
+        let said: launcher.Fetched = if i < count {
+            Piece(filled(65536, int.narrow(i + 1)))
+        } else if i == count {
+            Read
+        } else {
+            Ended
+        }
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.codec.encode(codec, mut raw, said))
+        let mut head: Bytes = list.new()
+        std.codec.put_u32(mut head, int.narrow(list.len(raw)))
+        if result.is_err(net.send_all(mut half, head, raw, until)) {
+            return
+        }
+    }
+}
+
+type FetchBench {
+    side: Option[ChildSide],
+    writer: Option[Task[()]],
+    staged: Receiver[AssetOrder],
+    from: Receiver[Feed],
+}
+
+// A fetch's reader, on a stream that carries `count` pieces.
+fn reads_fetch(n: Net, tasks: Tasks, c: Clock, into: FetchInto, count: u64) -> FetchBench waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 30000))
+    let (take accepting, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut listener = take accepting
+    let (_, take output) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let (take peer, _) = result.unwrap(host.accept(mut listener, until))
+    let (take read_half, take write_half) = net.split(take peer)
+    let (stage, take staged): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(64)
+    let (to, take from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
+    let mut process = streamed(None)
+    process.stream = Fetching(launcher.Attempt(hi: 0, lo: 1), into)
+    let (take side, take halves) = option.unwrap(fund_child(tasks, 7, process, to, stage))
+    result.unwrap(channel.try_send(halves[0].0, take read_half))
+    result.unwrap(channel.try_send(halves[0].1, take write_half))
+    FetchBench(
+        side: Some(take side),
+        writer: Some(task.spawn(tasks, bytes 1048576, take output, count, until, pieces_out)),
+        staged: take staged,
+        from: take from,
+    )
+}
+
+fn end_bench(take bench: FetchBench) waits {
+    let FetchBench(side: take side, writer: take writer, ..) = take bench
+    close_child(option.unwrap(take side))
+    let _ = task.cancel_join(option.unwrap(take writer))
+}
+
+// The next piece, with the slot that says it was taken.
+fn next_piece(
+    bench: FetchBench,
+    c: Clock,
+    into: FetchInto,
+) -> Option[(Bytes, Option[Sender[()]])] waits {
+    let soon = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    loop {
+        if let IntoAssets = into {
+            let Ok(
+                Ask(StageAssetsData(_, take chunk), take done),
+            ) = channel.receive_until(bench.staged, soon) else {
+                return None
+            }
+            return Some((take chunk, take done))
+        }
+        let Ok(take fed) = channel.receive_until(bench.from, soon) else {
+            return None
+        }
+        if let Staged(RecipeFetched(_, Piece(chunk)), _)
+            | Requested(AdmitData(_, chunk), _) = view fed {
+            let piece = clone(chunk)
+            if let Staged(_, take done) | Requested(_, take done) = take fed {
+                return Some((take piece, take done))
+            }
+        }
+    }
+}
+
+// How the reader said it ended: its refusal, and whether its stream was whole.
+fn reader_end(bench: FetchBench, c: Clock) -> (String, bool) waits {
+    let soon = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let mut why = ""
+    loop {
+        let Ok(take fed) = channel.receive_until(bench.from, soon) else {
+            fail("the reader ended without a word")
+        }
+        if let Observed(FetchReported(_, Refused(fault))) = view fed {
+            why = launcher.fault_text(fault)
+        }
+        if let Observed(StreamClosed(7, clean)) = view fed {
+            return (take why, clean)
+        }
+    }
+}
+
+// 5.6 MB, as a recipe can be, for a reader that may hold a few pieces.
+@test
+fn a_fetch_waits_for_whoever_takes_its_pieces(n: Net, tasks: Tasks, c: Clock) waits {
+    for into in [IntoCatalog, IntoAssets, IntoWorker] {
+        let bench = reads_fetch(n, tasks, c, into, 86)
+        // Whoever takes the pieces is slower than the bucket.
+        std.clock.sleep_ns(c, 50000000)
+        for i in 0u64 .. 86 {
+            let Some((take chunk, take done)) = next_piece(bench, c, into) else {
+                fail("piece \(i) never came")
+            }
+            assert(chunk == filled(65536, int.narrow(i + 1)))
+            if let Some(waiting) = take done {
+                let _ = channel.try_send(waiting, ())
+            }
+        }
+        end_bench(take bench)
+    }
+}
+
+@test
+fn a_dropped_piece_ends_its_fetch(n: Net, tasks: Tasks, c: Clock) waits {
+    for into in [IntoCatalog, IntoAssets, IntoWorker] {
+        let bench = reads_fetch(n, tasks, c, into, 3)
+        let _ = option.unwrap(next_piece(bench, c, into))
+        let (why, clean) = reader_end(bench, c)
+        assert(why == "an object of the release was dropped before it was kept" && !clean)
+        end_bench(take bench)
+    }
+}
+
+@test
+fn a_reader_without_memory_names_its_end(n: Net, tasks: Tasks, c: Clock) waits {
+    let (to, take from): (Sender[Feed], Receiver[Feed]) = channel.new(4)
+    let (stage, take staged): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(1)
+    let (give, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let (_, take rooms) = new_rooms()
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let (take accepting, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut listener = take accepting
+    let _client = result.unwrap(host.connect(n, addr, until))
+    let (take peer, _) = result.unwrap(host.accept(mut listener, until))
+    let (take read_half, _) = net.split(take peer)
+    result.unwrap(channel.try_send(give, take read_half))
+    let seed = ChildReader(
+        op: 7,
+        input: take input,
+        stream: Fetching(launcher.Attempt(hi: 0, lo: 1), IntoCatalog),
+        rooms: take rooms,
+        to: channel.sender(to),
+        assets: channel.sender(stage),
+    )
+    let minder = task.spawn(tasks, bytes 65536, tasks, 32768u64, take seed, mind_reader)
+    let bench = FetchBench(side: None, writer: None, staged: take staged, from: take from)
+    let (why, clean) = reader_end(bench, c)
+    assert(string.contains(why, "the launcher stopped reading the release: Capacity") && !clean)
+    let _ = task.join(take minder)
+}
+
 // Starts one Place per entry, true for one with a Places stream, as a restarted host does: every
 // image resolves before host-run reads the first start.
 fn restarted(mut l: State, mut o: Orders, places: List[bool]) {
@@ -3899,7 +4077,6 @@ fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
                     | OfferJournal(_)
                     | DropJournal(_)
                     | Write(..)
-                    | DrainStream(_)
                     | ReadReport(..)
                     | MeasureWritten(..)
                     | OrderIngress(_)

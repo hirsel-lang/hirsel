@@ -8,6 +8,8 @@ type CodeFetch {
     due: u64,
     stall_ms: u64,
     fault: Option[launcher.ObjectFault],
+    // The reader handed on everything, up to the last frame.
+    whole: bool,
     helper: Helper,
     end: RecordEnd
 }
@@ -72,6 +74,7 @@ fn fetch_code(
         due: fetch_due(l, stall_ms),
         stall_ms,
         fault: None,
+        whole: false,
         helper: take helper,
         end: Answered,
     )
@@ -122,6 +125,9 @@ fn fetch_report(mut l: State, op: u64, report: Report, mut out: List[Action]) ->
             fetch.fault = Some(NoCredential)
         }
     }
+    if let StreamClosed(_, clean) = report {
+        fetch.whole = clean
+    }
     let Some(status) = helper_said(mut fetch.helper, report, mut out) else {
         map.insert(mut l.fetches, op, take fetch)
         return true
@@ -129,12 +135,16 @@ fn fetch_report(mut l: State, op: u64, report: Report, mut out: List[Action]) ->
     let why: launcher.ObjectFault = match fetch.end {
         Dropped => return true,
         Late => Failed(string.from(FETCH_LATE)),
-        Answered => if let Code(0) = status {
-            return true
-        } else if let Some(fault) = view fetch.fault {
+        Answered => if let Some(fault) = view fetch.fault {
             clone(fault)
         } else {
             match status {
+                Code(0) => {
+                    if fetch.whole {
+                        return true
+                    }
+                    Failed("code_publish ended before it sent every object")
+                },
                 Code(n) if n == HELPER_REFUSED_RIGHT => NoCredential,
                 Code(_) | Signal(_) | Unconfirmed => Failed(helper_refusal(fetch.helper, status)),
             }
@@ -194,6 +204,12 @@ fn forget_fetches(mut l: State, mut out: List[Action]) {
     }
 }
 
+fn fetch_broken(to: Sender[Feed], op: u64, take why: String) waits {
+    let news: FetchNews = Refused(Failed(take why))
+    let _ = channel.send(to, Observed(FetchReported(op, take news)))
+}
+
+// Whether the stream ended after its last frame. An error says why this reader gave up.
 fn read_fetched(
     mut input: ReadHalf,
     a: launcher.Attempt,
@@ -201,30 +217,35 @@ fn read_fetched(
     op: u64,
     to: Sender[Feed],
     assets: Sender[AssetOrder],
-) -> bool waits {
+) -> Result[bool, String] waits {
     let codec: std.codec.Codec[launcher.Fetched] = std.codec.of()
     let mut objects = 0u64
     let mut handed_bytes = 0u64
     let mut told = 0u64
+    let mut last = false
     let mut frame: Bytes = list.with_capacity(FETCH_FRAME_BYTES)
     loop {
         list.clear(mut frame)
         match net.read_exact(mut input, mut frame, 4, Never) {
             Ok(true) => (),
-            Ok(false) => return true,
-            Error(_) => return false,
+            Ok(false) => return Ok(last),
+            Error(_) => return Ok(false),
         }
         let width: u32 = list.word_le(frame, 0)
         let size: u64 = int.widen(width)
         list.clear(mut frame)
         if size > FETCH_FRAME_BYTES {
-            return false
+            return Error("code_publish sent a frame of \(size) bytes")
         }
         let Ok(true) = net.read_exact(mut input, mut frame, size, Never) else {
-            return false
+            return Ok(false)
         }
         let Ok(take said) = std.codec.decode(codec, frame) else {
-            return false
+            return Error("code_publish sent a frame that nobody can read")
+        }
+        last = match view said {
+            Ended | Unfetched(_) => true,
+            Piece(_) | Read => false,
         }
         let (width, whole) = match view said {
             Piece(chunk) => (list.len(chunk), false),
@@ -239,22 +260,28 @@ fn read_fetched(
             Piece(take chunk) => match into {
                 IntoWorker => admit_piece(to, AdmitData(a, take chunk)),
                 IntoAssets => {
-                    result.is_ok(channel.send(assets, Ask(StageAssetsData(a, take chunk))))
+                    let (done, take taken): (Sender[()], Receiver[()]) = channel.new(1)
+                    let order: AssetOrder = Ask(StageAssetsData(a, take chunk), Some(take done))
+                    result.is_ok(channel.send(assets, take order)) && was_taken(taken)
                 },
                 IntoCatalog => {
-                    result.is_ok(channel.send(to, Staged(RecipeFetched(a, Piece(take chunk)))))
+                    let (done, take taken): (Sender[()], Receiver[()]) = channel.new(1)
+                    let piece: launcher.Event = RecipeFetched(a, Piece(take chunk))
+                    result.is_ok(channel.send(to, Staged(take piece, Some(take done))))
+                        && was_taken(taken)
                 },
             },
             Ended => match into {
                 IntoWorker => {
                     admit_piece(to, AdmitData(a, b"\x00")) && admit_piece(to, AdmitEnd(a))
                 },
-                IntoAssets => result.is_ok(channel.send(assets, Ask(StageAssetsEnd(a)))),
-                IntoCatalog => result.is_ok(channel.send(to, Staged(RecipeFetched(a, Ended)))),
+                IntoAssets => result.is_ok(channel.send(assets, Ask(StageAssetsEnd(a), None))),
+                IntoCatalog => result
+                    .is_ok(channel.send(to, Staged(RecipeFetched(a, Ended), None))),
             },
         }
         if !handed {
-            return false
+            return Error("an object of the release was dropped before it was kept")
         }
         handed_bytes += width
         if whole {
@@ -264,18 +291,22 @@ fn read_fetched(
             told = handed_bytes
             let news: FetchNews = Progressed(objects, handed_bytes)
             if result.is_err(channel.send(to, Observed(FetchReported(op, take news)))) {
-                return false
+                return Error("the launcher takes no more reports")
             }
         }
     }
 }
 
-// The next piece waits until the assembly worker took this one.
 fn admit_piece(to: Sender[Feed], take request: launcher.Request) -> bool waits {
     let (done, take taken): (Sender[()], Receiver[()]) = channel.new(1)
     if result.is_err(channel.send(to, Requested(take request, Some(take done)))) {
         return false
     }
-    let _ = channel.receive(taken)
-    true
+    was_taken(taken)
+}
+
+// The reader's memory holds one piece, so it reads the next only after this one was taken. One
+// that was dropped on the way closes the channel instead.
+fn was_taken(taken: Receiver[()]) -> bool waits {
+    result.is_ok(channel.receive(taken))
 }

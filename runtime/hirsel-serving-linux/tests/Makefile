@@ -469,6 +469,17 @@ publish-run:
 	    printf "$$(printf '\\x%02x' $${#1})\0\0\0"
 	    printf %s "$$1"
 	}
+	publisher() { ps -o pid=,comm= --ppid "$$parent" | awk '$$2=="code_publish"{print $$1}'; }
+	# Ends the running code_publish while the bucket holds its read.
+	kill_publisher() {
+	    local tries=0
+	    until grep -q '^held objects/recipe/' bucket/log; do
+	        tries=$$((tries + 1))
+	        if [[ $$tries -ge 300 ]]; then return 1; fi
+	        read -r -t 0.1 <> <(:) || true
+	    done
+	    kill -KILL "$$(publisher)"
+	}
 	# Runs one host until its test answers. `parent` is that host.
 	host() {
 	    local mode=$$1 key=$$2 line verdict=
@@ -482,6 +493,7 @@ publish-run:
 	    while read -r -t 120 -u "$$said" line; do
 	        printf '%s\n' "$$line" >> messages
 	        case "$$line" in
+	        *"kill code_publish") kill_publisher || break ;;
 	        *"passed $$mode") verdict=passed; break ;;
 	        *"failed $$mode"*) break ;;
 	        esac
@@ -509,7 +521,7 @@ publish-run:
 	    test "$$ready" = ready
 	    host "$$1" "$$3"
 	    if [[ $$1 == lost ]]; then
-	        helper=$$(ps -o pid=,comm= --ppid "$$parent" | awk '$$2=="code_publish"{print $$1}')
+	        helper=$$(publisher)
 	        if [[ -z $$helper ]]; then
 	            ps -o pid,ppid,comm,args --ppid "$$parent" >&2
 	            echo 'publish: no upload was running' >&2
@@ -520,6 +532,14 @@ publish-run:
 	        if grep '^PUT objects/recipe' bucket/log >&2; then exit 1; fi
 	        : > bucket/rules
 	        host resumed "$$3"
+	    elif [[ $$1 == uploads ]]; then
+	        # A new host reads what this one published. The bucket keeps running where it moves.
+	        end_host
+	        mkdir -m700 second
+	        mv bucket root second/
+	        cd second
+	        : > bucket/log
+	        host first "$$3"
 	    elif [[ $$1 == failures ]]; then
 	        end_host
 	        host reopened "$$3"
