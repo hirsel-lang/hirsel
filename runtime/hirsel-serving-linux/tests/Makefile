@@ -110,11 +110,37 @@ serving-layout-guard:
 	    echo "Raw close_range, memfd, seal or prctl call. Use runtime/hirsel-linux-custody." >&2
 	    exit 1
 	fi
+	@if grep -nE '\b(slot\.)?(plan|head)\s*\+\s*[0-9]' tools/pack-host/worker/*.hirsel; then
+	    echo "Raw plan head offset. Use the shared PlanHead definition in pool_rows.hirsel." >&2
+	    exit 1
+	else
+	    test $$? = 1
+	fi
+
+.PHONY: packed-startup-run
+packed-startup-run:
+	@test -n "$(OUT)"
+	cc -std=c11 -O1 -Wall -Wextra -Werror $(HERE)/packed_startup.c -o $(OUT)/packed-startup
+	(
+	    cd $(OUT)/state
+	    read -r _ _ key _ < keys
+	    record=$$(od -An -v -tx1 "objects/assemblies/$$key" | tr -d ' \n')
+	    recipe=$${record:0:64}; image=$${record:128:64}; bounds=$${record:256:32}
+	    ../pack-check "$$recipe" "$$bounds" "$$image" > startup.plan
+	    ../packed-startup ../pack-worker startup.plan "$$image"
+	)
+
+.PHONY: packed-startup
+packed-startup: serving-layout-guard
+	@trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
+	$(MAKE) -sf $(HERE)/Makefile packed-startup-run OUT=$(OUT) HIRSEL=$(HIRSEL)
 
 .PHONY: packed
 packed: serving-layout-guard
 	@trap 'rm -rf -- "$(OUT)"' EXIT
 	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
+	$(MAKE) -sf $(HERE)/Makefile packed-startup-run OUT=$(OUT) HIRSEL=$(HIRSEL)
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
@@ -123,7 +149,8 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(OUT)/keys.hirsel > $(OUT)/keys.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_map_keys $(OUT)/keys.o > $(OUT)/map-keys
 	chmod 500 $(OUT)/map-keys
-	cc -O1 -Wall -Wextra -Werror -DROWS=$$(sed -n 's/^pub const COUNT: u64 = //p' compiler/hirsel-packed-place/rows.hirsel) tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
+	awk -f tools/pack-host/worker/rows.awk -v c_header=1 tools/pack-host/check/program/pool_rows.hirsel compiler/hirsel-packed-place/rows.hirsel > $(OUT)/plan_head.h
+	cc -O1 -Wall -Wextra -Werror -I$(OUT) tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
 	(
 	    cd $(OUT)
 	    ./laws
