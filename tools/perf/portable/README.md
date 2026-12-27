@@ -158,6 +158,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
+| [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
