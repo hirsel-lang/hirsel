@@ -170,6 +170,31 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             assert(access("scope/from",F_OK) && !rename("scope/to","scope/from"));
         } else if (!second && op == 82) {
             r = hirsel_core_host_dir_entry(ctx,op,file,NULL,NULL,0);
+        } else if (!second && op == 81) {
+            r = hirsel_core_host_dir_entry(ctx,op,ro,&from,NULL,0);
+            shut = r.value;
+        } else if (!second && op == 83) {
+            assert(!symlink("from","scope/to"));
+            r = hirsel_core_host_dir_entry(ctx,op,ro,&to,&into,0);
+            assert(r.value == 4 && !memcmp(bytes,"from",4) && !unlink("scope/to"));
+        } else if (!second && op == 84) {
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&to,NULL,0).error, 2, 0));
+            r = hirsel_core_host_dir_entry(ctx,op,rw,&to,NULL,0);
+            shut = r.value;
+            assert(!access("scope/to",X_OK) && !unlink("scope/to"));
+        } else if (!second && op == 85) {
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&to,&from,0).error, 2, 0));
+            r = hirsel_core_host_dir_entry(ctx,op,rw,&to,&from,0);
+            assert(readlink("scope/to",(char *)bytes,sizeof bytes) == 4 && !memcmp(bytes,"from",4) && !unlink("scope/to"));
+        } else if (!second && op == 86) {
+            HirselCoreBuffer here = BUFFER(".");
+            r = hirsel_core_host_dir_entry(ctx,op,ro,&here,NULL,0);
+        } else if (!second && op == 246) {
+            // exchanges() below checks this one.
+            r.status = 0;
+        } else if (!second && ((op >= 87 && op <= 91) || op >= 247)) {
+            // Only the Direct shells serve these. An embedded program is refused.
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&from,&into,0).error, 2, 0));
         } else {
             fprintf(stderr,"no case for lowered %s operation %u\n",second ? "host_at" : "host_dir_entry",op);
             abort();
