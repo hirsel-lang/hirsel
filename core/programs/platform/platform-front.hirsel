@@ -782,6 +782,72 @@ fn front_release_matches(row: PlacesRow, group: GroupRow, release: Bytes) -> boo
     launched == release
 }
 
+fn audience_refusal(peer: runner.WirePeer, surface: places.Surface) -> String {
+    match view surface {
+        WireOnly(_, _, _, origins) if !list.contains(origins, peer.origin) => {
+            "the surface does not list the request's Origin"
+        },
+        places.WireOnly(
+            ..,
+        ) => "the request is not for the authority, path and release of the surface",
+        BrowserAssets(..) => "the request is not for the published assets",
+    }
+}
+
+fn service_refusal(
+    row: PlacesRow,
+    service: BirthService,
+    group: GroupRow,
+    issuer: GroupRow,
+    class: PlacesId,
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+) -> Option[String] {
+    if !row.open {
+        return Some("the Place's class is not open")
+    }
+    if option.is_some(row.pending) {
+        return Some("the Place's class waits for a decision on a new release")
+    }
+    if option.is_some(group.retiring) {
+        return Some("the Place is retiring")
+    }
+    if option.is_some(issuer.retiring) {
+        return Some("the Hub is retiring")
+    }
+    if issuer.incarnation != service.issuer.incarnation || service.issuer.name != scope.class.root {
+        return Some("another Hub published the Place")
+    }
+    if issuer.tenant != group.tenant {
+        return Some("the Hub and the Place belong to different tenants")
+    }
+    if service.activation != group.activation {
+        return Some("the Place was activated again after it was exposed")
+    }
+    if service.closed {
+        return Some("the publication has ended")
+    }
+    if service.publication != scope.publication {
+        return Some("the Place was exposed again after this opening began")
+    }
+    if peer.birth != scope.birth
+        || service.incarnation != scope.incarnation
+        || service.incarnation != group.incarnation
+        || !same_places(scope.class, class) {
+        return Some("the publication belongs to another Place")
+    }
+    if !service_allowed(row, scope.birth, service.surface, service.admission) {
+        return Some("the class no longer approves the published surface")
+    }
+    if !front_release_matches(row, group, peer.release) {
+        return Some("the Place's release changed")
+    }
+    if option.is_some(group.readers) {
+        return Some("the Place is a reader")
+    }
+    None
+}
+
 fn approved_service(
     h: Host,
     scope: ServiceScope,
@@ -789,41 +855,30 @@ fn approved_service(
 ) -> Result[(BirthService, GroupRow, bool), Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
-    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))? ?=> |_| Unknown
-    let at = service_index(row, peer.birth) ?=> |_| Unknown
+    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
+        ?=> |_| Denied("the Place's class is gone")
+    let at = service_index(row, peer.birth) ?=> |_| Denied("the Place is not exposed")
     let service = view row.services[at]
-    let group = st(store.get(reader, snap, h.t.groups, peer.birth))? ?=> |_| Unknown
+    let group = st(store.get(reader, snap, h.t.groups, peer.birth))?
+        ?=> |_| Denied("no Place has the requested birth")
     let Some(class) = group_config(group) else {
-        return Error(Unknown)
+        return Error(Denied("the requested birth is not a created Place"))
     }
     let wake = match view row.line.ceiling.front {
         Some(WireOnly(wake, ..)) if runner.wire_audience(peer, service.surface) => wake,
         Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
-        None
-            | Some(
-                operator.WireOnly(..) | operator.BrowserAssets(..),
-            ) => return Error(Denied("inactive service or wrong audience")),
+        None => return Error(Denied("the Place's class approves no surface")),
+        Some(
+            operator.WireOnly(..) | operator.BrowserAssets(..),
+        ) => return Error(Denied(audience_refusal(peer, service.surface))),
     }
-    let issuer = st(store.get(reader, snap, h.t.groups, scope.class.root))? ?=> |_| Unknown
-    if !row.open
-        || option.is_some(row.pending)
-        || option.is_some(group.retiring)
-        || option.is_some(issuer.retiring)
-        || issuer.incarnation != service.issuer.incarnation
-        || service.issuer.name != scope.class.root
-        || issuer.tenant != group.tenant
-        || service.activation != group.activation
-        || service.closed
-        || service.incarnation != scope.incarnation
-        || service.publication != scope.publication
-        || peer.birth != scope.birth
-        || service.incarnation != group.incarnation
-        || !same_places(scope.class, class)
-        || !service_allowed(row, scope.birth, service.surface, service.admission)
-        || !front_release_matches(row, group, peer.release)
-        || option.is_some(group.readers)
-        || option.is_some(cut_of(h, peer.birth)) {
-        return Error(Denied("inactive service or wrong audience"))
+    let issuer = st(store.get(reader, snap, h.t.groups, scope.class.root))?
+        ?=> |_| Denied("the Hub is gone")
+    if let Some(why) = service_refusal(row, service, group, issuer, class, scope, peer) {
+        return Error(Denied(why))
+    }
+    if option.is_some(cut_of(h, peer.birth)) {
+        return Error(Denied("a deploy is replacing the Place's release"))
     }
     Ok((clone(service), take group, wake))
 }
@@ -838,7 +893,7 @@ pub fn front_open_wire(
     let (
         take reply,
         take credential,
-    ) = runner.wire_upgrade(head, peer) ?=> |_| Denied("invalid Wire upgrade")
+    ) = runner.wire_upgrade(head, peer) ?=> |why| Denied(runner.wire_upgrade_text(why))
     let mut open = front_reserve(mut h, peer, now_ms, deadline_ms)?
     open.phase = FrontReserved(Some(take reply))
     Ok((take open, take credential))
@@ -850,12 +905,12 @@ fn front_reserve(
     now_ms: u64,
     deadline_ms: u64,
 ) -> Result[FrontOpen, Refused] waits {
-    let group = group_row(h, peer.birth)? ?=> |_| Unknown
+    let group = group_row(h, peer.birth)? ?=> |_| Denied("no Place has the requested birth")
     let Some(class) = group_config(group) else {
-        return Error(Unknown)
+        return Error(Denied("the requested birth is not a created Place"))
     }
-    let row = places_config_row(h, class)? ?=> |_| Unknown
-    let at = service_index(row, peer.birth) ?=> |_| Unknown
+    let row = places_config_row(h, class)? ?=> |_| Denied("the Place's class is gone")
+    let at = service_index(row, peer.birth) ?=> |_| Denied("the Place is not exposed")
     let scope = ServiceScope(
         class: clone(class),
         birth: clone(peer.birth),
@@ -866,10 +921,10 @@ fn front_reserve(
     let generation = match serving_ready(h, peer.birth) {
         Some(gen) => gen,
         None if wake => 0u64,
-        None => return Error(Denied("public wake denied")),
+        None => return Error(Denied("the Place is asleep and its surface does not wake it")),
     }
     let hub_gen = match service.admission {
-        ByHub(_) => serving_ready(h, class.root) ?=> |_| Busy(0u64),
+        ByHub(_) => serving_ready(h, class.root) ?=> |_| Denied("the Hub is not serving"),
         ChildManaged => 0u64,
     }
     if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
@@ -943,25 +998,32 @@ fn front_current_with(
     take group: GroupRow,
     wake: bool,
 ) -> Result[(GroupRow, bool), Refused] {
-    if !list.contains(service.owners, open.owner) || now_ms >= open.challenge.deadline_ms {
-        return Error(Denied("opening expired or ended"))
+    if !list.contains(service.owners, open.owner) {
+        return Error(Denied("the connection's owner record was ended"))
+    }
+    if now_ms >= open.challenge.deadline_ms {
+        return Error(Denied("the opening passed its deadline"))
     }
     if let Some(decision) = front_proof(open) {
-        if now_ms >= decision.expires_ms
-            || service_grant(service, decision.instance) != Some(decision.rights) {
-            return Error(Denied("grant expired or ended"))
+        if now_ms >= decision.expires_ms {
+            return Error(Denied("the Hub's decision expired"))
+        }
+        if let Some(why) = grant_refusal(service, decision.instance, decision.rights) {
+            return Error(Denied(why))
         }
     }
     if open.challenge.generation != 0u64 {
         let live = vol_read(h, open.scope.birth)
         let Some(Run(gen, phase: Ready(_), selected, ..)) = view live.run else {
-            return Error(Unknown)
+            return Error(Denied("the Place is not running"))
         }
-        if gen != open.challenge.generation
-            || selected.assembly != group.assembly
+        if gen != open.challenge.generation {
+            return Error(Denied("the Place was replaced by another run"))
+        }
+        if selected.assembly != group.assembly
             || selected.activation != group.activation
             || selected.generation != launch_generation(group.assets) {
-            return Error(Denied("serving release changed"))
+            return Error(Denied("the Place runs another release than the published one"))
         }
     }
     Ok((take group, wake))
@@ -1016,28 +1078,38 @@ pub fn front_decide(
     now: Now,
 ) -> Result[List[launcher.Request], Refused] waits {
     let ByHub(expected) = view open.admission else {
-        return Error(Denied("expected Hub admission"))
+        return Error(Denied("the surface has no Hub admission entry"))
     }
     let Serving(gen) = source.role else {
-        return Error(Denied("expected serving issuer"))
+        return Error(Denied("the Hub is not a serving run"))
     }
     let (prior, response): (Option[runner.WireDecision], Option[Bytes]) = match view open.phase {
         FrontReserved(response) => (None, clone(response)),
         FrontDecided(proof, response) => (Some(clone(proof)), clone(response)),
-        FrontUpgraded(_) | FrontAttached(..) => return Error(Denied("unmatched Hub decision")),
+        FrontUpgraded(_) | FrontAttached(..) => {
+            return Error(Denied("the connection already has its decision"))
+        },
     }
-    if !launcher.same_child(source, open.issuer)
-        || expected != slot
-        || serving_ready(h, source.group.name) != Some(gen)
-        || open.owner.generation != 0u64
-        || !runner.wire_decision_matches(open.challenge, decision, prior, now.wall_ms) {
-        return Error(Denied("unmatched Hub decision"))
+    if !launcher.same_child(source, open.issuer) || expected != slot {
+        return Error(Denied("the decision came from another Hub run or entry"))
+    }
+    if serving_ready(h, source.group.name) != Some(gen) {
+        return Error(Denied("the Hub was replaced by another run"))
+    }
+    if open.owner.generation != 0u64 {
+        return Error(Denied("the connection already has its decision"))
+    }
+    if let Some(why) = runner.wire_decision_refusal(open.challenge, decision, prior, now.wall_ms) {
+        return Error(Denied(why))
     }
     let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
     let selected = front_selection(h, open, decision)?
     let cold = open.challenge.generation == 0u64
-    if cold && (!wake || option.is_some(prior)) {
-        return Error(Denied("wake decision already consumed"))
+    if cold && !wake {
+        return Error(Denied("the Place is asleep and its surface does not wake it"))
+    }
+    if cold && option.is_some(prior) {
+        return Error(Denied("the wake decision was already used"))
     }
     let next = places.Owner(
         instance: decision.instance,
@@ -1050,7 +1122,7 @@ pub fn front_decide(
     let mut out: List[launcher.Request] = list.new()
     if cold {
         let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
-            return Error(Busy(0u64))
+            return Error(Denied("the Place could not be started"))
         }
     }
     Ok(take out)
@@ -1060,7 +1132,10 @@ pub fn front_after_wake(h: Host, mut open: FrontOpen, now_ms: u64) -> Result[(),
     if open.challenge.generation != 0u64 || open.owner.instance == 0u64 {
         return Error(Denied("missing wake decision"))
     }
-    open.challenge.generation = serving_ready(h, open.scope.birth) ?=> |_| Busy(0u64)
+    open
+        .challenge
+        .generation = serving_ready(h, open.scope.birth)
+        ?=> |_| Denied("the Place is not serving after its start")
     let _ = front_current(h, open, now_ms)?
     Ok(())
 }
@@ -1073,26 +1148,26 @@ pub fn front_upgrade_response(
 ) -> Result[Bytes, Refused] waits {
     let _ = front_current(h, open, now_ms)?
     if let FrontReserved(..) = view open.phase {
-        return Error(Denied("no final decision"))
+        return Error(Denied("the Hub has not decided"))
     }
     let FrontDecided(..) = view open.phase else {
-        return Error(Denied("invalid upgrade"))
+        return Error(Denied("the connection was already upgraded"))
     }
     let FrontDecided(
         take proof,
         take response,
     ) = replace(mut open.phase, FrontReserved(None)) else {
-        return Error(Denied("invalid upgrade"))
+        return Error(Denied("the connection was already upgraded"))
     }
     if open.owner.generation == 0u64
         || proof.challenge != open.challenge
         || connection != open.challenge.peer.connection {
         open.phase = FrontDecided(take proof, take response)
-        return Error(Denied("invalid upgrade"))
+        return Error(Denied("the decision is for another connection or run"))
     }
     let Some(take reply) = take response else {
         open.phase = FrontDecided(take proof, None)
-        return Error(Unknown)
+        return Error(Denied("the opening has no upgrade reply"))
     }
     open.phase = FrontUpgraded(take proof)
     Ok(take reply)
@@ -1203,9 +1278,11 @@ pub fn front_child_decide(
     }
     if open.admission != ChildManaged
         || gen == 0u64
-        || !launcher.same_child(source, child_of(open.scope.birth, group.incarnation, gen))
-        || !runner.wire_decision_matches(open.challenge, decision, None, now_ms) {
+        || !launcher.same_child(source, child_of(open.scope.birth, group.incarnation, gen)) {
         return Error(Denied("unmatched child decision"))
+    }
+    if let Some(why) = runner.wire_decision_refusal(open.challenge, decision, None, now_ms) {
+        return Error(Denied(why))
     }
     let next = places.Owner(instance: decision.instance, generation: gen, owner: open.owner.owner)
     let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
@@ -1240,9 +1317,13 @@ pub fn front_renew(
         || expected != slot
         || serving_ready(h, source.group.name) != Some(gen)
         || deadline <= open.challenge.deadline_ms
-        || deadline - now_ms > h.policy.admission_ms
-        || !runner.wire_decision_matches(challenge, decision, Some(clone(prior)), now_ms) {
+        || deadline - now_ms > h.policy.admission_ms {
         return Error(Denied("unmatched renewal"))
+    }
+    if let Some(
+        why,
+    ) = runner.wire_decision_refusal(challenge, decision, Some(clone(prior)), now_ms) {
+        return Error(Denied(why))
     }
     let selected = front_selection(h, open, decision)?
     let kept = clone(managed)
