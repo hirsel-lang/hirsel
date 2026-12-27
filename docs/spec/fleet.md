@@ -1102,7 +1102,8 @@ can request local founder placement, which also verifies its Catalog attestation
   admitted reports `awaiting_store` until an operator Placement assigns its Place. The separate Fleet link listener denies this request. The host
   forwards it to `placement.sock` below its private state directory.
   Only the controller's own host has that socket. A joined host cannot forward a seat:
-  there `hirsel fleet place` ends with "Fleet controller unavailable".
+  there `hirsel fleet review`, `fleet place` and `fleet drain` name the main host's address
+  and exit 1. On the main host, a controller that is down exits 75.
   A new assignment is forwarded only as a reviewed seat. First the operator sends a pinned
   `ReviewPlacementAsk(Review)`. Its children, seats and origins are each strictly ordered
   and capped at 1,024, and the encoding is at most 1 MiB. The controlling catalog checks
