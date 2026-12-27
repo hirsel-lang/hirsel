@@ -4030,6 +4030,10 @@ launcher drops those grants for every caller, accepts no confirmation with an ol
 reports the withdrawal drained once no call under those grants is still running. Other grants
 keep their confirmations.
 
+An App that moves to another host leaves its call grants behind, and callers ask again. The
+order that seats its root raises the namespace's grant numbers and fence to at least the seat's
+generation times 2^32, so neither repeats one that an earlier host gave out.
+
 `places.wire(p, n, reach, policy, room)` returns `Result[places.WireOpen, places.CallError]` and
 waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. The host first checks, before it
 writes a byte, that `n` permits the public route of `reach.base`. The Catalog then

@@ -2063,6 +2063,15 @@ and nothing in either names a process, a host or an application.
   until it gets `PlaceEnded(birth, erasure)`, and refuses a new birth for that key until
   then. If the root is gone and the birth never had a number of its own, only
   `place-retire` ends the record.
+- **A birth on its App's next host.** A move brings a birth to a host whose Catalog has no
+  rows for it. That Catalog refuses the order as busy and sends `AskPlaceStart(birth)` as the
+  root of the namespace, which must be seated there first. `PlaceStartHeld` carries what the
+  ensure recorded: key, room, seed, creator and template. It names no creator that has ended.
+  The App's Places configuration on that host decides everything else, and a room other than
+  the recorded one refuses the order. The next copy of the order creates the rows and starts
+  the birth with its Permit in one transaction. A birth that is retired, has no Place number,
+  or is a fork whose data has not arrived has no start, and the answer is `PlacesUnknown`.
+  While a birth is on its way, an ensure, list or inspect that meets it answers busy.
 - **Listing.** `ListPlaces(prefix, after, limit)` returns live Places whose key starts with
   `prefix`, in key order from one snapshot, at most 256, with the namespace revision and
   the key to continue after. A key

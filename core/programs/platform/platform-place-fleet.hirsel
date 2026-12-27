@@ -21,6 +21,7 @@ type FleetWork: send =
     | MakeFork(AskedFork)
     | ReadPage(Bytes, u64, List[PlaceLine])
     | FindPlace(Bytes)
+    | TakeStart(Inline[u8, 41])
 
 type FleetAsk: send {
     id: PlacesId,
@@ -52,7 +53,14 @@ type FleetPlaces {
     next: u64,
     asks: Map[u64, FleetAsk],
     sent: Map[AskSeq, SentAsk],
-    endings: List[OwedEnding]
+    endings: List[OwedEnding],
+    starts: Map[String, HeldStart]
+}
+
+/// What a birth that moves here starts from, until the next copy of its order takes it.
+type HeldStart: send {
+    create: operator.PlaceCreate,
+    deadline: u64
 }
 
 type NextAsk: send {
@@ -66,7 +74,13 @@ type NextAsk: send {
 type FleetOutcome: send = FleetReply(Bytes) | FleetPage(Bytes, List[PlaceLine])
 
 fn no_fleet_places() -> FleetPlaces {
-    FleetPlaces(next: 1u64, asks: map.new(), sent: map.new(), endings: list.new())
+    FleetPlaces(
+        next: 1u64,
+        asks: map.new(),
+        sent: map.new(),
+        endings: list.new(),
+        starts: map.new(),
+    )
 }
 
 fn ask_cursor(seq: AskSeq) -> u64 noalloc {
@@ -149,6 +163,156 @@ fn ask_fleet(
         deadline,
     )
     Ok(None)
+}
+
+/// Asks what a birth starts from, for each root here that may hold its namespace. A root that
+/// moved here learns its Fleet namespace with the same request.
+fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused] waits {
+    for (_, held) in h.fleet_places.asks {
+        if let TakeStart(birth) = held.work {
+            if birth == at.birth {
+                return Ok(())
+            }
+        }
+    }
+    let mut roots: List[(String, u64)] = list.new()
+    {
+        let reader = st(store.reader(h.db))?
+        let snap = store.snapshot(h.db)
+        let mut rows = st(store.scan(reader, snap, h.t.places.namespaces, Unbounded, Unbounded))?
+        while let Some((generation, space)) = st(store.next(reader, mut rows))? {
+            let other = match view space.fleet {
+                Some(held) => held.generation != at.namespace_generation,
+                None => false,
+            }
+            if other {
+                continue
+            }
+            let seat = st(store.get(reader, snap, h.t.assignments, space.root.name))?
+            if let Some(held) = seat {
+                if held.group_incarnation == space.root.incarnation {
+                    list.push(mut roots, (string.from(space.root.name), generation))
+                }
+            }
+        }
+    }
+    for (root, generation) in roots {
+        if map.len(h.fleet_places.asks) >= FLEET_ASKS {
+            break
+        }
+        let operation = fresh_operation(h)
+        let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+        queue_fleet_ask(
+            mut h,
+            PlacesId(root: clone(root), generation, param: ""),
+            operation,
+            AskPlaceStart(at.birth),
+            TakeStart(at.birth),
+            None,
+            deadline,
+        )
+    }
+    Ok(())
+}
+
+/// The start a move needs that brings a birth this Catalog has no rows for. `Busy` until the
+/// controller has sent it: the move comes again.
+fn moved_start(mut h: Host, a: Assignment) -> Result[Option[operator.PlaceCreate], Refused] waits {
+    let Some(at) = operator.place_scope_identity(a.scope) else {
+        return Ok(None)
+    }
+    if operator.birth_text(at.birth) != a.group || option.is_some(group_row(h, a.group)?) {
+        return Ok(None)
+    }
+    if let Some(held) = map.get(h.fleet_places.starts, a.group) {
+        return Ok(Some(clone(held.create)))
+    }
+    ask_for_start(mut h, at)?
+    Error(Busy(0u64))
+}
+
+/// Creates a birth that a move brings here, in the transaction that seats it. Its data stays
+/// where it is, and the App's Places configuration decides all that the start does not name.
+fn moved_birth_rows(
+    mut tx: store.Tx,
+    t: Tables,
+    signed: Bytes,
+    create: operator.PlaceCreate,
+) -> Result[(), Refused] {
+    let at = operator.place_scope_identity(signed) ?=> |_| Unknown
+    let head = list.get(create.key, 0u64) ?=> |_| Invalid("the birth's key")
+    let split = 1u64 + int.widen(head)
+    if list.len(create.key) <= split {
+        return Error(Invalid("the birth's key"))
+    }
+    let param = string.from_utf8(clone(list.slice(create.key, 1u64, split)))
+        ?=> |_| Invalid("the birth's key")
+    let mut generation = 0u64
+    {
+        let mut spaces = store.range(tx, t.places.namespaces, Unbounded, Unbounded)
+            ?=> |e| Store(take e)
+        while let Some((local, space)) = st(store.next_in(tx, mut spaces))? {
+            if let Some(held) = view space.fleet {
+                if held.generation == at.namespace_generation {
+                    generation = local
+                }
+            }
+        }
+    }
+    let space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Busy(0u64)
+    let root = st(store.fetch(tx, t.groups, space.root.name))? ?=> |_| Busy(0u64)
+    if root.incarnation != space.root.incarnation || root.generation != generation {
+        return Error(Busy(0u64))
+    }
+    let id = PlacesId(root: string.from(space.root.name), generation, param: string.from(param))
+    let mut c = st(store.fetch(tx, t.place_configs, id))?
+        ?=> |_| Denied("the App on this host has no Places class `\(param)`")
+    if let Some(creator) = create.settings.creator {
+        let made_by = place_identity(generation, creator)
+        if option.is_none(st(store.fetch(tx, t.places.records, made_by))?) {
+            return Error(Busy(0u64))
+        }
+    }
+    let room = line_birth_room(id, root.tenant, root.incarnation, c, create.settings.creator)
+    if asked_room(pooled(room)) != create.room {
+        return Error(Denied("the Places configuration changed the birth's room"))
+    }
+    let chosen = match view create.settings.template {
+        Some(
+            selector,
+        ) => Some(
+            held_template(c, selector)
+                ?=> |_| Denied("this host has not prepared the birth's published template"),
+        ),
+        None if is_published(c.line.code) => {
+            return Error(Denied("the birth names no published template"))
+        },
+        None => None,
+    }
+    let made = NewBirth(
+        birth: at.birth,
+        holder: create.settings.creator,
+        key: clone(list.slice(create.key, split, list.len(create.key))),
+        seed: clone(create.seed),
+        operation: retire_operation(at.birth),
+        chosen,
+        room: take room,
+    )
+    match birth_rows(mut tx, t, id, mut c, root, made) {
+        Ok(_) => Ok(()),
+        Error(PlaceFull(kind, bound)) => {
+            Error(Denied("this host's limit \(kind:d) of \(bound:d) has no room for the birth"))
+        },
+        Error(PlaceStore(take why)) => Error(take why),
+        Error(platform.PlaceBusy) => Error(Busy(0u64)),
+        Error(
+            platform.PlaceConflict
+                | platform.PlaceGone
+                | platform.PlaceDenied
+                | platform.PlaceUnpublished
+                | platform.PlaceUnassigned,
+        ) => Error(Denied("the App's Places configuration does not admit the birth")),
+    }
 }
 
 fn fresh_operation(h: Host) -> Inline[u8, 16] {
@@ -581,6 +745,7 @@ fn places_answered(
             | operator.PlacesWithdrawn(..)
             | operator.PlacesHeld(..)
             | operator.PlacesPending
+            | operator.PlaceStartHeld(..)
             | operator.PlacesRefused(
                 operator.PlacesDenied
                     | operator.PlacesStale(..)
@@ -715,7 +880,7 @@ fn fleet_stop(why: operator.PlacesRefusal) -> PlaceStop {
 }
 
 /// Whether a birth the controller holds may be created here. One it seated and
-/// this Catalog does not know runs on another host.
+/// this Catalog does not know follows its App here and has not arrived yet.
 fn assigned_here(
     h: Host,
     generation: u64,
@@ -725,7 +890,7 @@ fn assigned_here(
     match birth_state(h, generation, birth)? {
         Some(PlaceLive) => Ok(()),
         Some(PlaceRetiring(_) | PlaceRetired) => Error(PlaceBusy),
-        None if option.is_some(seated) => Error(PlaceStore(Unknown)),
+        None if option.is_some(seated) => Error(PlaceBusy),
         None => Ok(()),
     }
 }
@@ -764,6 +929,19 @@ fn fleet_decided(
     mut out: List[launcher.Request],
 ) -> Result[FleetOutcome, PlaceStop] waits {
     let id = view held.id
+    if let TakeStart(birth) = view held.work {
+        if let PlaceStartHeld(create) = view answer {
+            map.insert(
+                mut h.fleet_places.starts,
+                operator.birth_text(birth),
+                HeldStart(
+                    create: clone(create),
+                    deadline: std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS),
+                ),
+            )
+        }
+        return Ok(FleetReply(list.new()))
+    }
     if let PlacesRefused(why) = answer {
         // No namespace is approved for this root.
         if !approved {
@@ -806,7 +984,7 @@ fn fleet_decided(
                             birth: entry.birth,
                         ),
                     ),
-                    None if option.is_some(entry.place) => return Error(PlaceStore(Unknown)),
+                    None if option.is_some(entry.place) => return Error(PlaceBusy),
                     // Retired here already, or assigned to a create that has not finished.
                     None
                         | Some(
@@ -826,13 +1004,13 @@ fn fleet_decided(
                 return Error(PlaceGone)
             }
             match birth_state(h, id.generation, entry.birth)? {
-                None if option.is_some(entry.place) => Error(PlaceStore(Unknown)),
+                None if option.is_some(entry.place) => Error(PlaceBusy),
                 None => Error(PlaceGone),
                 Some(_) => Ok(FleetReply(inspect_asked(h, id, key, Some(entry.birth))?)),
             }
         },
         (
-            _,
+            MakePlace(_) | MakeFork(_) | ReadPage(..) | FindPlace(_) | TakeStart(_),
             operator.PlaceEnsured(..)
                 | operator.PlaceGone(..)
                 | operator.PlaceEnded(..)
@@ -843,6 +1021,7 @@ fn fleet_decided(
                 | operator.PlacesHeld(..)
                 | operator.PlacesPending
                 | operator.PlacesRefused(..)
+                | operator.PlaceStartHeld(..)
         ) => Error(PlaceStore(Invalid("the controller answered another request"))),
     }
 }
@@ -869,6 +1048,15 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
             )
         }
     }
+    let mut old: List[String] = list.new()
+    for (name, held) in h.fleet_places.starts {
+        if held.deadline <= now {
+            list.push(mut old, clone(name))
+        }
+    }
+    for name in old {
+        let _ = map.remove(mut h.fleet_places.starts, name)
+    }
     let mut kept: List[OwedEnding] = list.new()
     for held in h.fleet_places.endings {
         if held.deadline <= now {
@@ -892,6 +1080,11 @@ fn fleet_ask_timer(h: Host, prior: Option[u64]) -> Option[u64] {
         }
     }
     for held in h.fleet_places.endings {
+        if option.is_none(next) || Some(held.deadline) < next {
+            next = Some(held.deadline)
+        }
+    }
+    for (_, held) in h.fleet_places.starts {
         if option.is_none(next) || Some(held.deadline) < next {
             next = Some(held.deadline)
         }
