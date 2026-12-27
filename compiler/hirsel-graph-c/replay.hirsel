@@ -1,0 +1,241 @@
+pub type Measurement: codec {
+    rung: String,
+    compiler: String,
+    flags: List[String],
+    build_ns: u64,
+    instructions: u64,
+    code_bytes: u64,
+    runtime_ns: u64,
+    path_count: u64,
+    output_digest: String,
+    parity: bool,
+}
+
+pub type Report: codec {
+    capture: graph_c.Metadata,
+    rungs: List[Measurement],
+}
+
+type Ran {
+    stdout: String,
+    stderr: String
+}
+
+fn read_all(mut pipe: ReadHalf, until: Until) -> Result[String, String] waits {
+    let mut data: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = host.recv_bounded(mut pipe, mut chunk, 65536, until)
+            ?=> |_| "failed reading child pipe"
+        if n == 0 {
+            break
+        }
+        list.append(mut data, chunk)
+    }
+    Ok(string.from_utf8(take data) ?=> |_| "child output is not UTF-8")
+}
+
+fn command(
+    run: HostExec,
+    clock: Clock,
+    path: String,
+    program: String,
+    argv: List[String],
+) -> Result[Ran, String] waits {
+    let mut words: List[Bytes] = []
+    for arg in argv {
+        list.push(mut words, clone(string.as_bytes(arg)))
+    }
+    let launch = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [("LC_ALL", clone(string.as_bytes("C")))],
+        remove: [],
+        cwd: clone(path),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let started = if std.string.contains(program, "/") {
+        exec.host_path(run, program, launch)
+    } else {
+        exec.host_search(run, program, launch)
+    }
+    let Spawned(
+        take child,
+        _,
+        Some(take output),
+        Some(take errors),
+    ) = started ?=> |_| "cannot start \(program)" else {
+        return Error("missing output pipes")
+    }
+    let until = At(clock, host.mono_ns(clock) + 60000000000u64)
+    let mut proc = take child
+    let mut out_pipe = take output
+    let mut err_pipe = take errors
+    let stdout = read_all(mut out_pipe, until)?
+    let stderr = read_all(mut err_pipe, until)?
+    let Ok(Exited(0)) = exec.wait(mut proc, until) else {
+        return Error("\(program) failed: \(stderr)")
+    }
+    Ok(Ran(stdout: take stdout, stderr: take stderr))
+}
+
+fn load(root: Dir, path: String) -> Result[graph_c.Capture, String] waits {
+    let mut meta_bytes: Bytes = []
+    std.file.read(root, mut meta_bytes, "\(path)/meta.json") ?=> |_| "cannot read meta.json"
+    let json = string.from_utf8(take meta_bytes) ?=> |_| "metadata must be UTF-8"
+    let fmt: std.json.Format[graph_c.Metadata] = std.json.typed() ?=> |_| "invalid metadata format"
+    let meta = std.json.from_string(fmt, json, 1048576) ?=> |_| "invalid metadata"
+    let mut graph: Bytes = []
+    let mut inputs: Bytes = []
+    let mut expected: Bytes = []
+    std.file.read(root, mut graph, "\(path)/kernel.graph") ?=> |_| "cannot read kernel.graph"
+    std.file.read(root, mut inputs, "\(path)/inputs.bin") ?=> |_| "cannot read inputs.bin"
+    std.file.read(root, mut expected, "\(path)/expected.bin") ?=> |_| "cannot read expected.bin"
+    graph_c.capture(meta, graph, take inputs, take expected)
+}
+
+fn driver(c: graph_c.Capture, rung: graph_c.Rung, path: String) -> Result[String, String] {
+    let b = graph_c.capture_body(c)
+    let buffers = graph_c.capture_buffers(c)
+    let n = graph_c.return_arity(b)
+    let ty = graph_c.result_type(n)?
+    let count = graph_c.capture_meta(c).capture_count
+    let mut out = string.from("#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n")
+    string.push(mut out, graph_c.emit_rung(b, 0, rung, buffers)?)
+    string.push(
+        mut out,
+        "static unsigned long long now(void) { struct timespec t; timespec_get(&t, TIME_UTC); return (unsigned long long)t.tv_sec*1000000000ull+t.tv_nsec; }\n",
+    )
+    string.push(
+        mut out,
+        "int main(void) { FILE *in=fopen(\"inputs.bin\",\"rb\"), *out=fopen(\"actual.bin\",\"wb\"); if(!in||!out) return 2; unsigned long long paths=0, elapsed=0;\n",
+    )
+    string.push(
+        mut out, "for(unsigned long long i=0;i<\(count);++i) { unsigned long long frame, steps, payload=8; if(fread(&frame,8,1,in)!=1||fread(&steps,8,1,in)!=1) return 3; hg_context ctx={.steps=steps};",
+    )
+    let mut args = string.new()
+    for i in 0u64 .. list.len(buffers) {
+        if buffers[i] {
+            string.push(
+                mut out, "unsigned long long n\(i); if(fread(&n\(i),8,1,in)!=1) return 3; payload += 8 + n\(i); unsigned char *p\(i)=malloc(n\(i)?n\(i):1); if(!p\(i)||fread(p\(i),1,n\(i),in)!=n\(i)) return 3;",
+            )
+            let ptr = if rung == V3RegTicks {
+                "(uintptr_t)p"
+            } else {
+                "p"
+            }
+            string.push(mut args, ", \(ptr)\(i)")
+        } else {
+            string.push(
+                mut out, "unsigned long long x\(i); if(fread(&x\(i),8,1,in)!=1) return 3; payload += 8;",
+            )
+            string.push(mut args, ", x\(i)")
+        }
+    }
+    string.push(mut out, "if(frame != payload) return 3; ")
+    string.push(
+        mut out, "unsigned long long t=now(); \(ty) r=hg_f0(&ctx\(args)); elapsed+=now()-t; ++paths; if(fwrite(&r.status,8,1,out)!=1) return 4;",
+    )
+    if n > 0 {
+        string.push(mut out, "if(fwrite(r.v,8,\(n),out)!=\(n)) return 4;")
+    }
+    for i in 0u64 .. list.len(buffers) {
+        if buffers[i] {
+            string.push(mut out, "if(fwrite(p\(i),1,n\(i),out)!=n\(i)) return 4; free(p\(i));")
+        }
+    }
+    string.push(
+        mut out,
+        "} fclose(in); fclose(out); printf(\"%llu %llu\\n\",paths,elapsed); return 0; }\n",
+    )
+    Ok(take out)
+}
+
+fn metrics(disassembly: String) -> (u64, u64) {
+    let mut instructions = 0u64
+    let mut size = 0u64
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(disassembly, at) {
+        at = next
+        if let Some((_, rest)) = string.split_once(line, ":\t") {
+            if let Some((octets, _)) = string.split_once(rest, "\t") {
+                let raw = string.trim(octets)
+                if raw != "" {
+                    instructions += 1;
+                    size += (string.byte_len(raw) + 1) / 3
+                }
+            }
+        }
+    }
+    (instructions, size)
+}
+
+fn measure(
+    root: Dir,
+    temp: String,
+    tasks: Tasks,
+    clock: Clock,
+    run: HostExec,
+    c: graph_c.Capture,
+    rung: graph_c.Rung,
+) -> Result[Measurement, String] waits {
+    let source = driver(c, rung, temp)?
+    std.file.write(root, "\(temp)/kernel.c", string.as_bytes(source))
+        ?=> |_| "cannot write kernel.c"
+    let flags = graph_c.flags()
+    let mut command_flags = clone(flags)
+    for arg in ["kernel.c", "-lm", "-o", "kernel"] {
+        list.push(mut command_flags, clone(arg))
+    }
+    let start = host.mono_ns(clock)
+    let _ = command(run, clock, temp, "clang", command_flags)?
+    let build_ns = host.mono_ns(clock) - start
+    let obj = command(run, clock, temp, "objdump", ["-d", "-w", "--disassemble=hg_f0", "kernel"])?
+    let (instructions, code_bytes) = metrics(obj.stdout)
+    let timed = command(run, clock, temp, "./kernel", [])?
+    let Some((count_text, time_text)) = string.split_once(string.trim(timed.stdout), " ") else {
+        return Error("missing replay metrics")
+    }
+    let path_count = int.parse::[u64](count_text) ?=> |_| "invalid path count"
+    let runtime_ns = int.parse::[u64](time_text) ?=> |_| "invalid runtime"
+    let mut actual: Bytes = []
+    std.file.read(root, mut actual, "\(temp)/actual.bin") ?=> |_| "cannot read actual.bin"
+    Ok(Measurement(
+        rung: graph_c.name(rung),
+        compiler: "clang",
+        flags: take flags,
+        build_ns,
+        instructions,
+        code_bytes,
+        runtime_ns,
+        path_count,
+        output_digest: std.sha256.hex(actual),
+        parity: graph_c.parity(c, actual, path_count),
+    ))
+}
+
+pub fn replay_run(
+    root: Dir,
+    path: String,
+    tasks: Tasks,
+    clock: Clock,
+    run: HostExec,
+) -> Result[Report, String] waits {
+    let c = load(root, path)?
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut name, "graph-c-replay-")
+    let temp_dir = std.dir.create_temp(root, mut name) ?=> |_| "cannot create replay directory"
+    std.file.write(root, "\(name)/inputs.bin", graph_c.capture_inputs(c))
+        ?=> |_| "cannot write inputs.bin"
+    let mut rows: List[Measurement] = []
+    for rung in graph_c.generated() {
+        let row = measure(root, name, tasks, clock, run, c, rung)
+            ?=> |why| "\(graph_c.name(rung)): \(why)"
+        list.push(mut rows, take row)
+    }
+    let _ = std.dir.remove_all(root, name)
+    Ok(Report(capture: graph_c.capture_meta(c), rungs: take rows))
+}

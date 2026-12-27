@@ -90,7 +90,7 @@ fn binary(
     string.push(mut out, "    v\(r) = (hg_word)(\(t))(\(value));\n")
 }
 
-fn place(mut out: String, b: c.ir.Body, a: c.ir.AddressId) -> Result[(), String] {
+fn place(mut out: String, b: c.ir.Body, a: c.ir.AddressId, rung: Rung) -> Result[(), String] {
     let row = b.addresses[int.widen(a.id)]
     let dst = "a\(a.id)"
     let base = match row.base {
@@ -102,13 +102,22 @@ fn place(mut out: String, b: c.ir.Body, a: c.ir.AddressId) -> Result[(), String]
         ContextBase => "ctx->context",
         StackBase => "ctx->stack",
     }
-    string.push(mut out, "    \(dst) = \(base);\n")
+    let cast = if rung == V3RegTicks {
+        ""
+    } else {
+        "(hg_u8 *)(uintptr_t)"
+    }
+    string.push(mut out, "    \(dst) = \(cast)\(base);\n")
     for j in int.widen(row.steps.start) .. c.ir.end(row.steps) {
         let step = match b.steps[j] {
             Field(n) => "+= UINT64_C(\(n)) * 8",
             Byte(v) => "+= v\(v.id)",
             Lane(offset: n, ..) => "+= UINT64_C(\(n))",
-            Deref => "= hg_load(\(dst), 8)",
+            Deref => if rung == V3RegTicks {
+                "= hg_load(\(dst), 8)"
+            } else {
+                "= (hg_u8 *)(uintptr_t)*(const hg_u64 *)\(dst)"
+            },
             Index(_)
                 | Element(
                     _,
@@ -119,7 +128,13 @@ fn place(mut out: String, b: c.ir.Body, a: c.ir.AddressId) -> Result[(), String]
     Ok(())
 }
 
-fn instruction(mut out: String, b: c.ir.Body, k: u64) -> Result[(), String] {
+fn instruction(
+    mut out: String,
+    b: c.ir.Body,
+    k: u64,
+    rung: Rung,
+    budget: bool,
+) -> Result[(), String] {
     match b.insts[k] {
         Const(result: r, bits: bits) => string.push(mut out, "    v\(r.id) = UINT64_C(\(bits));\n"),
         Literal(
@@ -138,41 +153,71 @@ fn instruction(mut out: String, b: c.ir.Body, k: u64) -> Result[(), String] {
             if f != None {
                 return Error("address failure requires a bounds predicate in the native graph")
             }
-            place(mut out, b, a)?
+            place(mut out, b, a, rung)?
         }
-        Locate(result: r, address: a) => string.push(mut out, "    v\(r.id) = a\(a.id);\n"),
+        Locate(
+            result: r,
+            address: a,
+        ) => string.push(mut out, "    v\(r.id) = (uintptr_t)a\(a.id);\n"),
         Read(result: r, address: a) => {
             if c.machine.is_wide(b, r) {
-                string.push(
-                    mut out, "    memcpy(&v\(r.id), (const void *)(uintptr_t)a\(a.id), 16);\n",
-                )
+                let read = match rung {
+                    V3RegTicks => "memcpy(&v\(r.id), (const void *)(uintptr_t)a\(a.id), 16)",
+                    Alias => "v\(r.id) = *(const hg_u128 *)a\(a.id)",
+                    Simd => "v\(r.id) = _mm_loadu_si128((const __m128i_u *)a\(a.id))",
+                }
+                string.push(mut out, "    \(read);\n")
             } else {
                 let (n, signed) = c.direct.access(b, a)
-                let t = integer(int.widen(n) * 8, signed)
-                string.push(mut out, "    v\(r.id) = (hg_word)(\(t))hg_load(a\(a.id), \(n));\n")
+                let bits: u64 = int.widen(n) * 8
+                let t = integer(bits, signed)
+                let read = if rung == V3RegTicks {
+                    "hg_load(a\(a.id), \(n))"
+                } else {
+                    "*(const hg_u\(bits) *)a\(a.id)"
+                }
+                string.push(mut out, "    v\(r.id) = (hg_word)(\(t))\(read);\n")
             }
         }
         Store(address: a, value: v) => {
             if c.machine.is_wide(b, v) {
-                string.push(mut out, "    memcpy((void *)(uintptr_t)a\(a.id), &v\(v.id), 16);\n")
+                let store = match rung {
+                    V3RegTicks => "memcpy((void *)(uintptr_t)a\(a.id), &v\(v.id), 16)",
+                    Alias => "*(hg_u128 *)a\(a.id) = v\(v.id)",
+                    Simd => "_mm_storeu_si128((__m128i_u *)a\(a.id), v\(v.id))",
+                }
+                string.push(mut out, "    \(store);\n")
             } else {
                 let (n, _) = c.direct.access(b, a)
-                string.push(mut out, "    hg_store(a\(a.id), v\(v.id), \(n));\n")
+                let bits: u64 = int.widen(n) * 8
+                if rung == V3RegTicks {
+                    string.push(mut out, "    hg_store(a\(a.id), v\(v.id), \(n));\n")
+                } else {
+                    string.push(
+                        mut out, "    *(hg_u\(bits) *)a\(a.id) = (uint\(bits)_t)v\(v.id);\n",
+                    )
+                }
             }
         }
         Drop(address: a, fail: f) => {
+            publish(mut out, budget)
             string.push(mut out, "    { extern hg_word hg_drop(hg_context *, hg_word);\n")
-            string.push(mut out, "      hg_word err = hg_drop(ctx, a\(a.id));\n")
+            string.push(mut out, "      hg_word err = hg_drop(ctx, (uintptr_t)a\(a.id));\n")
+            resume_budget(mut out, budget)
             string.push(mut out, "      if (err) { if (!status) status = err; \(failure(f)) } }\n")
         }
         Tick(stack: stack, fail: f) => match stack {
-            None => guard(mut out, "ctx->steps-- == 0", c.direct.STEPS, f),
+            None => guard(mut out, "__builtin_expect(ticks-- == 0, 0)", c.direct.STEPS, f),
             Some(slot) => {
                 string.push(mut out, "    extern hg_word hg_stack_check(hg_context *, hg_word);\n")
-                guard(mut out, "hg_stack_check(ctx, \(slot))", c.direct.RECORDED, f)
+                publish(mut out, budget)
+                string.push(mut out, "    { hg_word err = hg_stack_check(ctx, \(slot));\n")
+                resume_budget(mut out, budget)
+                guard(mut out, "err", c.direct.RECORDED, f)
+                string.push(mut out, "    }\n")
             }
         },
-        Call(call: id) => call(mut out, b, k, b.calls[int.widen(id.id)])?,
+        Call(call: id) => call(mut out, b, k, b.calls[int.widen(id.id)], rung, budget)?,
     }
     Ok(())
 }

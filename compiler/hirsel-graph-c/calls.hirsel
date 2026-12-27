@@ -61,13 +61,14 @@ fn runtime(
     name: String,
     args: List[String],
     dst: List[String],
+    rung: Rung,
 ) -> Result[bool, String] {
     if c.direct.takes_failure(b, k) {
         string.push(mut out, "    \(dst[0]) = status; status = 0;\n")
         return Ok(true)
     }
     if let Some(op) = c.machine.pack_call(b, k) {
-        vector(mut out, b, k, row, op, args, dst)?
+        vector(mut out, b, k, row, op, args, dst, rung)?
         return Ok(true)
     }
     if c.machine.inline_prefetch(b, k) {
@@ -263,14 +264,21 @@ fn import_call(
     Ok(())
 }
 
-fn call(mut out: String, b: c.ir.Body, k: u64, row: c.ir.CallRow) -> Result[(), String] {
+fn call(
+    mut out: String,
+    b: c.ir.Body,
+    k: u64,
+    row: c.ir.CallRow,
+    rung: Rung,
+    budget: bool,
+) -> Result[(), String] {
     let mut args: List[String] = []
     for i in int.widen(row.args.start) .. c.ir.end(row.args) {
         list.push(
             mut args,
             match b.args[i] {
                 ByValue(v) => "v\(v.id)",
-                ByAddress(a) => "a\(a.id)",
+                ByAddress(a) => "(uintptr_t)a\(a.id)",
             },
         )
     }
@@ -289,12 +297,12 @@ fn call(mut out: String, b: c.ir.Body, k: u64, row: c.ir.CallRow) -> Result[(), 
         }
         Indirect(_) => "",
         Closure(a) => {
-            list.push(mut args, "a\(a.id)")
+            list.push(mut args, "(uintptr_t)a\(a.id)")
             "hg_closure_\(row.args.len)_\(row.results.len)"
         }
         Runtime(r) => {
             let name = string.slice(b.spelling, int.widen(r.start), c.ir.end(r))
-            if runtime(mut out, b, k, row, name, args, dst)? {
+            if runtime(mut out, b, k, row, name, args, dst, rung)? {
                 return Ok(())
             }
             "hg_rt_\(name)"
@@ -312,7 +320,9 @@ fn call(mut out: String, b: c.ir.Body, k: u64, row: c.ir.CallRow) -> Result[(), 
         string.push(mut out, "      extern \(t) \(target)(\(sig));\n")
         target
     }
+    publish(mut out, budget)
     string.push(mut out, "      \(t) result = \(callee)(ctx\(joined_args(args, false)));\n")
+    resume_budget(mut out, budget)
     let keep = if k < list.len(b.origins) && c.ir.cleaning(b.origins[k]) {
         "if (!status) "
     } else {
@@ -326,4 +336,137 @@ fn call(mut out: String, b: c.ir.Body, k: u64, row: c.ir.CallRow) -> Result[(), 
     }
     string.push(mut out, "    }\n")
     Ok(())
+}
+
+pub const CAPTURE_SCHEMA: String = "hirsel.perf.hot_fn_capture/1"
+
+pub type Metadata: codec {
+    schema: String,
+    symbol: String,
+    build_id: String,
+    executable_sha256: String,
+    graph_sha256: String,
+    entry_signature: String,
+    capture_count: u64,
+    arg_digest: String,
+    expected_output_digest: String,
+}
+
+pub opaque type Capture {
+    meta: Metadata,
+    body: c.ir.Body,
+    buffers: List[bool],
+    inputs: Bytes,
+    expected: Bytes,
+}
+
+fn parse_graph(text: String) -> Result[c.ir.Body, String] {
+    Ok(c.graph.parse(text) ?=> |_| "kernel.graph is not a canonical graph")
+}
+
+fn packed_body(text: String) -> Result[c.ir.Body, String] {
+    let Some((line, graph)) = string.split_once(text, "\n") else {
+        return Error("missing packed header")
+    }
+    let Some((_, span)) = string.split_once(line, " ") else {
+        return Error("missing packed range")
+    }
+    let Some((lo, n)) = string.split_once(span, " ") else {
+        return Error("missing packed length")
+    }
+    let start = int.parse::[u32](lo) ?=> |_| "invalid packed start"
+    let len = int.parse::[u32](n) ?=> |_| "invalid packed length"
+    let mut b = parse_graph(graph)?
+    b.packed = c.ir.Range(start: start, len: len)
+    if line != "packed \(start) \(len)" || c.ir.end(b.packed) > int.widen(b.values) {
+        return Error("invalid packed range")
+    }
+    Ok(take b)
+}
+
+fn signature(b: c.ir.Body, text: String) -> Result[List[bool], String] {
+    let Some(rest) = string.strip_prefix(text, "(") else {
+        return Error("invalid entry_signature")
+    }
+    let Some((params, results)) = string.split_once(rest, ")->") else {
+        return Error("invalid entry_signature")
+    }
+    let mut buffers: List[bool] = []
+    let mut at = 0u64
+    if params != "" {
+        while let Some((p, next)) = string.next_split(params, at, ",") {
+            if p != "word" && p != "buffer" {
+                return Error("expected word or buffer")
+            }
+            list.push(mut buffers, p == "buffer")
+            at = next
+        }
+    }
+    if list.is_empty(b.blocks)
+        || list.len(buffers) != int.widen(b.blocks[0].params.len)
+        || results != "\(graph_c.return_arity(b))" {
+        return Error("entry_signature differs from kernel.graph")
+    }
+    Ok(take buffers)
+}
+
+pub fn capture(
+    meta: Metadata,
+    graph: Bytes,
+    take inputs: Bytes,
+    take expected: Bytes,
+) -> Result[Capture, String] {
+    if meta.schema != CAPTURE_SCHEMA {
+        return Error("invalid schema")
+    }
+    if meta.capture_count == 0
+        || string.trim(meta.symbol) == ""
+        || string.trim(meta.build_id) == "" {
+        return Error("missing build identity or empty capture")
+    }
+    if meta.graph_sha256 != std.sha256.hex(graph) {
+        return Error("graph_sha256 mismatch")
+    }
+    if meta.arg_digest != std.sha256.hex(inputs) {
+        return Error("arg_digest mismatch")
+    }
+    if meta.expected_output_digest != std.sha256.hex(expected) {
+        return Error("expected_output_digest mismatch")
+    }
+    let Some(text) = string.view_utf8(graph) else {
+        return Error("kernel.graph must be UTF-8")
+    }
+    let b = packed_body(string.from(text))?
+    let buffers = signature(b, meta.entry_signature)?
+    Ok(Capture(
+        meta: clone(meta),
+        body: take b,
+        buffers: take buffers,
+        inputs: take inputs,
+        expected: take expected,
+    ))
+}
+
+pub fn parity(c: Capture, actual: Bytes, paths: u64) -> bool {
+    paths > 0 && paths == c.meta.capture_count && actual == c.expected
+}
+
+pub fn capture_meta(c: Capture) -> Metadata {
+    clone(c.meta)
+}
+
+pub fn capture_body(c: Capture) -> c.ir.Body {
+    clone(c.body)
+}
+
+pub fn capture_buffers(c: Capture) -> List[bool] {
+    clone(c.buffers)
+}
+
+pub fn capture_inputs(c: Capture) -> Bytes {
+    clone(c.inputs)
+}
+
+pub fn capture_expected(c: Capture) -> Bytes {
+    clone(c.expected)
 }

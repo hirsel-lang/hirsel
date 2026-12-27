@@ -149,3 +149,38 @@ release binary built by `$HIRSEL build --release` and `--target-cpu x86-64-v3`
 disassembles the `x86_v3` machine code emitted by the workspace's
 `hirsel-compiler` via `hirsel-graph-c`. Use `--compiler head` to inspect
 workspace `hirsel-compiler` baseline codegen before a kit roll.
+
+## Causal ladder and capture replay
+
+Generated C has three explicit rung names. `native` and `peer` are comparison labels.
+
+| rung | invocation marker | compiler flags |
+| --- | --- | --- |
+| `gen_c_v3_reg_ticks` | `// rung:gen_c_v3_reg_ticks` | `-std=c11 -O3 -m64 -march=x86-64-v3 -ffp-contract=off -fno-math-errno` |
+| `gen_c_alias` | `// rung:gen_c_alias` | the same flags, with typed packed loads and stores |
+| `gen_c_simd` | `// rung:gen_c_simd` | the same flags, with `<immintrin.h>` intrinsics where the operation has an exact intrinsic |
+
+For example, `graph-c --rung gen_c_simd < kernel.graph` emits the SIMD rung. The library
+API is `graph_c.translate_rung(text, graph_c.Simd)`, `graph_c.emit_rung(body, id, rung, buffers)`,
+and `graph_c.capture(meta, graph, inputs, expected)`. `capture` refuses before execution when
+`schema` is not `hirsel.perf.hot_fn_capture/1`, or when any of `graph_sha256`, `arg_digest`, or
+`expected_output_digest` differs from the bytes supplied. `kernel.graph` starts with
+`packed <start> <len>` followed by canonical raw graph text. `entry_signature` is
+`(word,buffer)-><return-word-count>`. `inputs.bin` is a sequence of little-endian length-prefixed
+invocations. Each invocation starts with a little-endian payload length that excludes the length word, then a steps word and one little-endian word per entry
+parameter, with a byte length and bytes for each `buffer`. `expected.bin` contains one status word,
+return words, and the complete post-call bytes for each invocation.
+
+Replay a capture directory from the process working directory with
+`graph-c --replay <out-dir> > replay.json`. The command exits nonzero after emitting the report if
+any rung has a failed parity verdict or a non-positive or incomplete path count.
+
+A machine-readable replay row uses this shape for each rung
+
+```json
+{"rung":"gen_c_simd","compiler":"clang","flags":["-std=c11","-O3","-m64","-march=x86-64-v3","-ffp-contract=off","-fno-math-errno"],"build_ns":"0","instructions":"0","code_bytes":"0","runtime_ns":"0","path_count":"1","output_digest":"<sha256>","parity":true}
+```
+
+The `graph_c.parity` law suite and `matrix/runner` exercise full output buffers. A replay consumer
+must retain every invocation row and require `path_count == capture_count`, a positive path count,
+and byte-for-byte equality with `expected.bin`.
