@@ -44,7 +44,7 @@ launch-laws:
 	read -r _ _ key _ < keys; \
 	record=$$(od -An -v -tx1 "objects/assemblies/$$key" | tr -d ' \n'); \
 	recipe=$${record:0:64}; image=$${record:128:64}; bounds=$${record:256:32}; \
-	read -r missing mismatch wrong program body program_bounds < cases; \
+	read -r missing mismatch wrong unprepared program body program_bounds < cases; \
 	refuse() { \
 	    local why=$$1; shift; \
 	    if ../pack-check "$$@" >plan 2>refusal; then return 1; else test $$? = 1; fi; \
@@ -61,6 +61,7 @@ launch-laws:
 	refuse 'the pool worker does not serve hirsel_core_admit_module' "$$recipe" "$$bounds" "$$missing"; \
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$mismatch"; \
 	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$wrong"; \
+	refuse 'assembly Prepare does not match recipe' "$$recipe" "$$bounds" "$$unprepared"; \
 	refuse 'not a serving Place' "$$program" "$$program_bounds" "$$image"; \
 	corrupt "objects/bodies/$$body" 'object hash'; \
 	corrupt "objects/recipes/$$recipe" 'Hash('
