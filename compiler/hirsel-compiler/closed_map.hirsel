@@ -510,7 +510,9 @@ fn allocate_map(
     Ok((data, available))
 }
 
-fn map_grow(
+// Make room for `extra` more entries. Slots of removed entries count as used, so a
+// map that holds enough of them moves its live entries together instead of growing.
+fn map_make_room(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -521,10 +523,119 @@ fn map_grow(
     ml: MapLayout,
     slots: u32,
     cap: u32,
+    extra: u32,
+    fallible_dst: u32,
 ) -> Result[(), Issue] {
     let zero = literal(mut w, types.U64, 0)?
-    let no = literal(mut w, types.BOOL, 0)?
-    map_grow_to(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap, zero, no, check.NONE)
+    let stored = binary(mut w, source.syntax.NE, types.U64, cap, zero)?
+    let stored_b = block(mut w)
+    let empty_b = block(mut w)
+    let mut j = scalar_join(Some(block(mut w)), register(mut w, types.U64)?)
+    split(mut w, stored, stored_b, empty_b)
+    start(mut w, stored_b, 0)
+    let live_at = map_live_place(mut w, base)
+    let counted = read(mut w, live_at, types.U64)?
+    leg(mut w, mut j, counted)?
+    start(mut w, empty_b, 0)
+    leg(mut w, mut j, zero)?
+    let live = resume(mut w, j)
+    let (removed, _) = arithmetic(mut w, 1, slots, live, false)?
+    let (left, _) = arithmetic(mut w, 1, cap, removed, false)?
+    let half = binary(mut w, source.syntax.GE, types.U64, removed, left)?
+    let (free, _) = arithmetic(mut w, 1, cap, live, false)?
+    let enough = binary(mut w, source.syntax.LE, types.U64, extra, free)?
+    let reclaim = combine(mut w, 7, types.BOOL, half, enough)?
+    let compact = block(mut w)
+    let grow = block(mut w)
+    let done = block(mut w)
+    split(mut w, reclaim, compact, grow)
+    start(mut w, compact, 0)
+    map_compact(c, ids, mut w, base, ml, slots, cap)?
+    if fallible_dst != check.NONE {
+        set_case(mut w, fallible_dst, 0)
+    }
+    jump(mut w, done)
+    start(mut w, grow, 0)
+    let (needed, over) = arithmetic(mut w, 0, live, extra, true)?
+    map_grow_to(
+        m,
+        c,
+        ids,
+        mut w,
+        map_expr,
+        map_ty,
+        base,
+        ml,
+        slots,
+        cap,
+        needed,
+        over,
+        fallible_dst,
+    )?
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+fn map_compact(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    ml: MapLayout,
+    slots: u32,
+    cap: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let filled = slot(mut w, types.U64)?
+    write(mut w, filled, zero)
+    let head = block(mut w)
+    let body = block(mut w)
+    let keep = block(mut w)
+    let shift = block(mut w)
+    let kept = block(mut w)
+    let onward = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let idx = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, more, body, done)
+    start(mut w, body, 0)
+    let from = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, from, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let live = binary(mut w, source.syntax.NE, types.U64, meta, zero)?
+    split(mut w, live, keep, onward)
+    start(mut w, keep, 0)
+    let at = read(mut w, filled, types.U64)?
+    let gap = binary(mut w, source.syntax.LT, types.U64, at, idx)?
+    split(mut w, gap, shift, kept)
+    start(mut w, shift, 0)
+    let held = binary(mut w, source.syntax.LT, types.U64, at, slots)?
+    invariant(mut w, held)
+    let to = map_entry_place(mut w, base, at, ml.entry_row)
+    transfer(mut w, to, from)
+    write(mut w, meta_at, zero)
+    jump(mut w, kept)
+    start(mut w, kept, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let (next_at, _) = arithmetic(mut w, 0, at, one, false)?
+    write(mut w, filled, next_at)
+    jump(mut w, onward)
+    start(mut w, onward, 0)
+    let one_i = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, idx, one_i, false)?
+    write(mut w, cursor, next)
+    jump(mut w, head)
+    start(mut w, done, 0)
+    let count = read(mut w, filled, types.U64)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, count, cap)?
+    invariant(mut w, fits)
+    let length = place(mut w, 2, base, Some(1), types.U64)?
+    write(mut w, length, count)
+    Ok(())
 }
 
 fn map_grow_to(
@@ -660,6 +771,76 @@ fn map_grow_to(
     Ok(())
 }
 
+// The key and value given for an entry. A made key has an owner while the
+// value is made, and a moved local keeps its own until then.
+fn entry_inputs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    k: u64,
+    ml: MapLayout,
+) -> Result[(u32, u32), Issue] {
+    let key_expr = m.args[k + 1].value
+    let val_expr = m.args[k + 2].value
+    let before = list.len(w.owned_text)
+    let key = expression(m, c, ids, mut w, key_expr)?
+    let mut owner = check.NONE
+    if w.normal
+        && !w.terminated
+        && c.kind[int.widen(key_expr.index)] != check.LOCAL
+        && owns(m, c, ml.key_ty)
+        && fresh_owner_expr(m, c, ids, w, key_expr, true)
+        && !list.contains(list.slice(w.owned_text, before, list.len(w.owned_text)), key) {
+        if let Some(layout) = declared(c, ids, ml.key_ty) {
+            hold(mut w, key, layout.row)
+            owner = w.owned_text[list.len(w.owned_text) - 1]
+        }
+    }
+    let val = if empty_type(ml.val_ty) {
+        let _ = expression(m, c, ids, mut w, val_expr)?
+        check.NONE
+    } else {
+        callable_as(m, c, ids, mut w, val_expr, ml.val_ty, check.NONE)?
+    }
+    if let Some(at) = list.position(
+        w.owned_text,
+        scoped fn(v: u32) -> bool {
+            v == owner
+        },
+    ) {
+        let _ = list.remove(mut w.owned_text, at)
+    }
+    for (at, x) in [(k + 1, key_expr), (k + 2, val_expr)] {
+        if m.args[at].mode == source.syntax.TAKE && c.kind[int.widen(x.index)] == check.LOCAL {
+            clear_move_flag(mut w, c.target[int.widen(x.index)])
+        }
+    }
+    Ok((key, val))
+}
+
+// Own an entry's key and value until they move into the map or are dropped.
+fn hold_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ml: MapLayout,
+    key: u32,
+    val: u32,
+) {
+    if owns(m, c, ml.key_ty) {
+        if let Some(layout) = declared(c, ids, ml.key_ty) {
+            hold(mut w, key, layout.row)
+        }
+    }
+    if owns(m, c, ml.val_ty) {
+        if let Some(layout) = declared(c, ids, ml.val_ty) {
+            hold(mut w, val, layout.row)
+        }
+    }
+}
+
 fn map_insert(
     m: source.syntax.Module,
     c: check.Checked,
@@ -670,32 +851,17 @@ fn map_insert(
 ) -> Result[u32, Issue] {
     let k = check.low(args)
     let map_expr = m.args[k].value
-    let key_expr = m.args[k + 1].value
-    let val_expr = m.args[k + 2].value
     let map_ty = edited_type(c, map_expr)
     let Some(ml) = ir.map_get(ids.map_entries, map_ty) else {
         return Error(Layout(map_ty))
     }
     let base = edited_place(m, c, ids, mut w, map_expr, map_ty)?
-    let key_val = expression(m, c, ids, mut w, key_expr)?
-    if m.args[k + 1].mode == source.syntax.TAKE
-        && c.kind[int.widen(key_expr.index)] == check.LOCAL {
-        clear_move_flag(mut w, c.target[int.widen(key_expr.index)])
+    let (key_val, val_val) = entry_inputs(m, c, ids, mut w, k, ml)?
+    if w.terminated {
+        return Ok(check.NONE)
     }
-    let val_val = if empty_type(ml.val_ty) {
-        let _ = expression(m, c, ids, mut w, val_expr)?
-        if w.terminated {
-            return Ok(check.NONE)
-        }
-        check.NONE
-    } else {
-        let v = callable_as(m, c, ids, mut w, val_expr, ml.val_ty, check.NONE)?
-        if m.args[k + 2].mode == source.syntax.TAKE
-            && c.kind[int.widen(val_expr.index)] == check.LOCAL {
-            clear_move_flag(mut w, c.target[int.widen(val_expr.index)])
-        }
-        v
-    }
+    let pending = list.len(w.owned_text)
+    hold_entry(m, c, ids, mut w, ml, key_val, val_val)
     own_step(mut w)
     let key_place = key_place_of(c, ids, mut w, ml.key_ty, key_val)?
     let slots = header_word(mut w, base, 1)?
@@ -723,25 +889,6 @@ fn map_insert(
     let entry_key = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
     let matched = keys_equal(m, c, ids, mut w, ml.key_ty, entry_key, key_place)?
     split(mut w, matched, replace_b, step_next)
-    start(mut w, replace_b, 0)
-    if owns(m, c, ml.key_ty) {
-        let fail = scoped_failure(mut w, ml.key_row)
-        emit_inst(mut w, source.closed_ops.Drop(key_place, ml.key_row, fail))
-    }
-    if !empty_type(ml.val_ty) {
-        let entry_val = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
-        if let Some(vl) = declared(c, ids, ml.val_ty) {
-            let src_val = declared_place(mut w, 1, val_val, vl.row)
-            if owns(m, c, ml.val_ty) {
-                replace_place(mut w, entry_val, src_val, vl, true)
-            } else {
-                transfer(mut w, entry_val, src_val)
-            }
-        } else {
-            write(mut w, entry_val, val_val)
-        }
-    }
-    jump(mut w, done)
     start(mut w, step_next, 0)
     own_step(mut w)
     let one = literal(mut w, types.U64, 1)?
@@ -755,9 +902,11 @@ fn map_insert(
     let do_push = block(mut w)
     split(mut w, full, do_grow, do_push)
     start(mut w, do_grow, 0)
-    map_grow(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap)?
+    let one_more = literal(mut w, types.U64, 1)?
+    map_make_room(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap, one_more, check.NONE)?
     jump(mut w, do_push)
     start(mut w, do_push, 0)
+    ir.truncate(mut w.owned_text, pending)
     let push_len = header_word(mut w, base, 1)?
     let push_cap = header_word(mut w, base, 2)?
     prove_push_room(mut w, push_len, push_cap)?
@@ -787,6 +936,25 @@ fn map_insert(
     let old_live = read(mut w, live_at, types.U64)?
     let (new_live, _) = arithmetic(mut w, 0, old_live, one_m, false)?
     write(mut w, live_at, new_live)
+    jump(mut w, done)
+    start(mut w, replace_b, 0)
+    if owns(m, c, ml.key_ty) {
+        let fail = scoped_failure(mut w, ml.key_row)
+        emit_inst(mut w, source.closed_ops.Drop(key_place, ml.key_row, fail))
+    }
+    if !empty_type(ml.val_ty) {
+        let entry_val = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+        if let Some(vl) = declared(c, ids, ml.val_ty) {
+            let src_val = declared_place(mut w, 1, val_val, vl.row)
+            if owns(m, c, ml.val_ty) {
+                replace_place(mut w, entry_val, src_val, vl, true)
+            } else {
+                transfer(mut w, entry_val, src_val)
+            }
+        } else {
+            write(mut w, entry_val, val_val)
+        }
+    }
     jump(mut w, done)
     start(mut w, done, 0)
     Ok(check.NONE)
@@ -935,7 +1103,7 @@ fn map_reserve(
     }
     jump(mut w, done)
     start(mut w, do_grow, 0)
-    map_grow_to(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap, needed, over, dst)?
+    map_make_room(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap, extra, dst)?
     jump(mut w, done)
     start(mut w, done, 0)
     if !fallible {
@@ -1076,8 +1244,6 @@ fn map_update_or_insert(
 ) -> Result[u32, Issue] {
     let k = check.low(args)
     let map_expr = m.args[k].value
-    let key_expr = m.args[k + 1].value
-    let val_expr = m.args[k + 2].value
     let func_expr = m.args[k + 3].value
     let map_ty = edited_type(c, map_expr)
     let Some(ml) = ir.map_get(ids.map_entries, map_ty) else {
@@ -1085,25 +1251,12 @@ fn map_update_or_insert(
     }
     let mark = list.len(w.owned_text)
     let base = edited_place(m, c, ids, mut w, map_expr, map_ty)?
-    let key_val = expression(m, c, ids, mut w, key_expr)?
-    if m.args[k + 1].mode == source.syntax.TAKE
-        && c.kind[int.widen(key_expr.index)] == check.LOCAL {
-        clear_move_flag(mut w, c.target[int.widen(key_expr.index)])
+    let (key_val, val_val) = entry_inputs(m, c, ids, mut w, k, ml)?
+    if w.terminated {
+        return Ok(check.NONE)
     }
-    let val_val = if empty_type(ml.val_ty) {
-        let _ = expression(m, c, ids, mut w, val_expr)?
-        if w.terminated {
-            return Ok(check.NONE)
-        }
-        check.NONE
-    } else {
-        let v = callable_as(m, c, ids, mut w, val_expr, ml.val_ty, check.NONE)?
-        if m.args[k + 2].mode == source.syntax.TAKE
-            && c.kind[int.widen(val_expr.index)] == check.LOCAL {
-            clear_move_flag(mut w, c.target[int.widen(val_expr.index)])
-        }
-        v
-    }
+    let pending = list.len(w.owned_text)
+    hold_entry(m, c, ids, mut w, ml, key_val, val_val)
     let cb_ty = c.types[int.widen(func_expr.index)]
     let (kind, callee, signature) = callback_target(m, c, ids, mut w, cb_ty, func_expr)?
     own_step(mut w)
@@ -1134,20 +1287,6 @@ fn map_update_or_insert(
     let entry_key = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
     let matched = keys_equal(m, c, ids, mut w, ml.key_ty, entry_key, key_place)?
     split(mut w, matched, hit, step_next)
-    start(mut w, hit, 0)
-    if owns(m, c, ml.key_ty) {
-        let fail = scoped_failure(mut w, ml.key_row)
-        emit_inst(mut w, source.closed_ops.Drop(key_place, ml.key_row, fail))
-    }
-    if !empty_type(ml.val_ty) && owns(m, c, ml.val_ty) {
-        if let Some(vl) = declared(c, ids, ml.val_ty) {
-            let unused_val = declared_place(mut w, 1, val_val, vl.row)
-            let fail = scoped_failure(mut w, vl.row)
-            emit_inst(mut w, source.closed_ops.Drop(unused_val, vl.row, fail))
-        }
-    }
-    write(mut w, target_slot, idx)
-    jump(mut w, invoke)
     start(mut w, step_next, 0)
     own_step(mut w)
     let one = literal(mut w, types.U64, 1)?
@@ -1161,9 +1300,11 @@ fn map_update_or_insert(
     let do_push = block(mut w)
     split(mut w, full, do_grow, do_push)
     start(mut w, do_grow, 0)
-    map_grow(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap)?
+    let one_more = literal(mut w, types.U64, 1)?
+    map_make_room(m, c, ids, mut w, map_expr, map_ty, base, ml, slots, cap, one_more, check.NONE)?
     jump(mut w, do_push)
     start(mut w, do_push, 0)
+    ir.truncate(mut w.owned_text, pending)
     let new_idx = header_word(mut w, base, 1)?
     let push_cap = header_word(mut w, base, 2)?
     prove_push_room(mut w, new_idx, push_cap)?
@@ -1194,6 +1335,20 @@ fn map_update_or_insert(
     let (new_live, _) = arithmetic(mut w, 0, old_live, one_m, false)?
     write(mut w, live_at, new_live)
     write(mut w, target_slot, new_idx)
+    jump(mut w, invoke)
+    start(mut w, hit, 0)
+    if owns(m, c, ml.key_ty) {
+        let fail = scoped_failure(mut w, ml.key_row)
+        emit_inst(mut w, source.closed_ops.Drop(key_place, ml.key_row, fail))
+    }
+    if !empty_type(ml.val_ty) && owns(m, c, ml.val_ty) {
+        if let Some(vl) = declared(c, ids, ml.val_ty) {
+            let unused_val = declared_place(mut w, 1, val_val, vl.row)
+            let fail = scoped_failure(mut w, vl.row)
+            emit_inst(mut w, source.closed_ops.Drop(unused_val, vl.row, fail))
+        }
+    }
+    write(mut w, target_slot, idx)
     jump(mut w, invoke)
     start(mut w, invoke, 0)
     let chosen_idx = read(mut w, target_slot, types.U64)?
@@ -1536,13 +1691,19 @@ fn clone_map_value(
     }
     own_step(mut w)
     let slots = header_word(mut w, base, 1)?
-    let cap = header_word(mut w, base, 2)?
+    let old_cap = header_word(mut w, base, 2)?
     let zero = literal(mut w, types.U64, 0)?
-    let is_empty = binary(mut w, source.syntax.EQ, types.U64, cap, zero)?
+    let is_empty = binary(mut w, source.syntax.EQ, types.U64, old_cap, zero)?
     let empty_b = block(mut w)
+    let stored_b = block(mut w)
     let alloc_b = block(mut w)
     let done = block(mut w)
-    split(mut w, is_empty, empty_b, alloc_b)
+    split(mut w, is_empty, empty_b, stored_b)
+    start(mut w, stored_b, 0)
+    let live_at = map_live_place(mut w, base)
+    let cap = read(mut w, live_at, types.U64)?
+    let all_removed = binary(mut w, source.syntax.EQ, types.U64, cap, zero)?
+    split(mut w, all_removed, empty_b, alloc_b)
     start(mut w, empty_b, 0)
     emit_inst(mut w, source.closed_ops.CarrierInit(to, source.closed_ops.CarrierEmpty))
     jump(mut w, done)
