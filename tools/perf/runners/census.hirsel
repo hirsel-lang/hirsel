@@ -1998,19 +1998,28 @@ pub fn summary(img: ByteImage) -> model.mine.StructuralSummary {
 
 type Summary = model.mine.StructuralSummary
 
+pub type Coverage: key {
+    decoded_bytes: u64,
+    total_bytes: u64,
+    unknown_opcodes: u64
+}
+
 pub type ByteLoop: key {
+    coverage: Coverage,
     low: u64,
     end: u64,
     structural: Summary
 }
 
 pub type ByteFunction: key {
+    coverage: Coverage,
     function: Func,
     structural: Summary,
     loops: List[ByteLoop]
 }
 
 pub type ByteImage: key {
+    coverage: Coverage,
     arch: ByteArch,
     functions: List[ByteFunction],
     outside_bytes: u64
@@ -2023,6 +2032,7 @@ type Slot: key {
 }
 
 type Decoder {
+    coverage: Coverage,
     totals: Summary,
     stores: List[Slot],
     compared: bool,
@@ -2096,6 +2106,78 @@ fn copy_bytes(mut d: Decoder, n: u64) {
     d.totals.copied_bytes = option.unwrap_or(int.checked_add(d.totals.copied_bytes, n), int.U64_MAX)
 }
 
+fn x86_bounds(raw: Bytes, at: u64) -> bool {
+    let mut store = at
+    if word(raw, at, 3) == Some(0x058d48u64)
+        && word(raw, at + 7, 8) == Some(0x03c8834808e0c148u64) {
+        store += 15
+    } else if word(raw, at, 3) == Some(0x03b848u64) {
+        store += 10
+    } else if word(raw, at, 2) == Some(0x03b8u64) {
+        store += 5
+    }
+    let Some(op) = word(raw, store, 3) else {
+        return false
+    }
+    let mut next = store + 4
+    if op == 0x858948 || op == 0x85c748 {
+        next += 3
+    } else if op != 0x458948 && op != 0x45c748 {
+        return false
+    }
+    if store == at {
+        if (op & 0xffff) != 0xc748 || word(raw, next, 4) != Some(3u64) {
+            return false
+        }
+        next += 4
+    } else if (op & 0xffff) != 0x8948 {
+        return false
+    }
+    word(raw, next, 1) == Some(0xebu64) || word(raw, next, 1) == Some(0xe9u64)
+}
+
+fn arm_bounds(raw: Bytes, at: u64) -> bool {
+    let Some(page) = word(raw, at, 4) else {
+        return false
+    }
+    let mut tag = at
+    if (page & 0x9f00001f) == 0x90000011 {
+        let Some(add) = word(raw, at + 4, 4) else {
+            return false
+        }
+        if (add & 0xffc003ff) != 0x91000231 {
+            return false
+        }
+        tag += 8
+        let Some(branch) = word(raw, tag, 4) else {
+            return false
+        }
+        if (branch & 0xfc000000) == 0x14000000 {
+            let Some(shared) = relative(tag, (branch & 0x3ffffff) << 2, 28) else {
+                return false
+            }
+            tag = shared
+        }
+    }
+    if word(raw, tag, 4) != Some(0xd2800070u64) {
+        return false
+    }
+    let mut store = tag + 4
+    if tag != at {
+        if word(raw, store, 4) != Some(0x8b112210u64) {
+            return false
+        }
+        store += 4
+    }
+    let Some(write) = word(raw, store, 4) else {
+        return false
+    }
+    let Some(jump) = word(raw, store + 4, 4) else {
+        return false
+    }
+    (write & 0xffc003ff) == 0xf90003f0 && (jump & 0xfc000000) == 0x14000000
+}
+
 fn direct(
     mut d: Decoder,
     funcs: List[Func],
@@ -2114,7 +2196,10 @@ fn direct(
     if let Some(addr) = target {
         let symbol = symbol_at(funcs, addr)
         if call {
-            if string.contains(symbol, "native_heap")
+            if symbol == "list_new"
+                || symbol == "list_reserve"
+                || symbol == "map_alloc"
+                || string.contains(symbol, "native_heap")
                 || string.contains(symbol, "malloc")
                 || string.contains(symbol, "calloc")
                 || string.contains(symbol, "realloc") {
@@ -2136,18 +2221,27 @@ fn direct(
             if addr >= base && addr - base <= start {
                 list.push(mut d.edges, (addr - base, end))
             }
-            if d.compared && conditional {
-                let mut trap = string.contains(symbol, "trap")
-                    || string.contains(symbol, "bounds")
-                    || string.contains(symbol, ".cold")
+            if conditional {
+                let mut trap = d.compared
+                    && (
+                        string.contains(symbol, "trap")
+                            || string.contains(symbol, "bounds")
+                            || string.contains(symbol, ".cold")
+                    )
                 if addr >= base {
                     let at = addr - base
                     if arch == X86_64 {
                         trap = trap
-                            || word(raw, at, 2u64) == Some(0x0b0fu64)
-                            || word(raw, at, 1u64) == Some(0xccu64)
+                            || x86_bounds(raw, at)
+                            || d.compared
+                                && (
+                                    word(raw, at, 2u64) == Some(0x0b0fu64)
+                                        || word(raw, at, 1u64) == Some(0xccu64)
+                                )
                     } else if let Some(w) = word(raw, at, 4u64) {
-                        trap = trap || (w & 0xffe0001fu64) == 0xd4200000u64
+                        trap = trap
+                            || arm_bounds(raw, at)
+                            || d.compared && (w & 0xffe0001fu64) == 0xd4200000u64
                     }
                 }
                 if trap {
@@ -2384,6 +2478,33 @@ fn decode_x86(mut d: Decoder, raw: Bytes, base: u64, funcs: List[Func], start: u
         }
     }
     let op = word(raw, i, 1u64)?
+    if map > 3
+        || map == 0
+            && (
+                lead == 0x62
+                    || lead == 0xc4
+                    || op < 0x40 && (op & 7) >= 6
+                    || op == 0x60
+                    || op == 0x61
+                    || op == 0x82
+                    || op == 0x9a
+                    || op == 0xce
+                    || op == 0xd4
+                    || op == 0xd5
+                    || op == 0xd6
+                    || op == 0xea
+            )
+        || map == 1
+            && (
+                op == 0x04
+                    || op == 0x0a
+                    || op == 0x0c
+                    || op == 0x36
+                    || op == 0x39
+                    || op >= 0x3b && op <= 0x3f
+            ) {
+        return None
+    }
     i += 1u64
     let mut reg = 0u64
     let mut rm = 0u64
@@ -2587,7 +2708,7 @@ fn decode_arm(mut d: Decoder, raw: Bytes, base: u64, funcs: List[Func], i: u64, 
             i + 4u64,
             relative(base + i, offset << 2u64, bits + 2u64),
             jump && (w >> 31u64) == 1u64,
-            cond,
+            cond || cb || tb,
             ARM64,
         )
         return
@@ -2619,10 +2740,12 @@ fn decode_arm(mut d: Decoder, raw: Bytes, base: u64, funcs: List[Func], i: u64, 
     let pair = (w & 0x3a000000u64) == 0x28000000u64
     let unsigned = (w & 0x3b000000u64) == 0x39000000u64
     let unscaled = (w & 0x3b200000u64) == 0x38000000u64
-    let load = (w & 0x00400000u64) != 0u64
-    if (rn == 31u64 || rn == 29u64) && (pair || unsigned || unscaled) {
-        let size = w >> 30u64
-        let vec = (w & 0x04000000u64) != 0u64
+    let size = w >> 30u64
+    let vec = (w & 0x04000000u64) != 0u64
+    let opc = (w >> 22) & 3
+    let load = (opc & 1) != 0 || !pair && !vec && opc == 2
+    let prefetch = !pair && !vec && size == 3 && opc == 2
+    if (rn == 31u64 || rn == 29u64) && (pair || unsigned || unscaled) && !prefetch {
         let width = if pair {
             if vec {
                 8u64 << size
@@ -2688,6 +2811,7 @@ fn decode_region(
     end: u64,
 ) -> Decoder {
     let mut d = Decoder(
+        coverage: Coverage(decoded_bytes: 0, total_bytes: end - start, unknown_opcodes: 0),
         totals: model.mine.no_structural_summary(),
         stores: [],
         compared: false,
@@ -2710,11 +2834,11 @@ fn decode_region(
             i = next
         }
     }
+    d.coverage.decoded_bytes = i - start
+    if i < end {
+        d.coverage.unknown_opcodes = 1
+    }
     d
-}
-
-pub fn structural_bytes(raw: Bytes, arch: ByteArch) -> Summary {
-    decode_region(raw, arch, 0u64, [], 0u64, list.len(raw)).totals
 }
 
 pub fn scan_function(
@@ -2732,9 +2856,32 @@ pub fn scan_function(
     let mut loops: List[ByteLoop] = list.new()
     for (low, end) in d.edges {
         let body = decode_region(raw, arch, f.low, sorted_symbols, low, end)
-        list.push(mut loops, ByteLoop(low: f.low + low, end: f.low + end, structural: body.totals))
+        list.push(
+            mut loops,
+            ByteLoop(
+                coverage: body.coverage,
+                low: f.low + low,
+                end: f.low + end,
+                structural: body.totals,
+            ),
+        )
     }
-    Ok(ByteFunction(function: clone(f), structural: d.totals, loops: take loops))
+    Ok(ByteFunction(
+        coverage: d.coverage,
+        function: clone(f),
+        structural: d.totals,
+        loops: take loops,
+    ))
+}
+
+fn byte_image(arch: ByteArch, take functions: List[ByteFunction], outside: u64) -> ByteImage {
+    let mut coverage = Coverage(decoded_bytes: 0, total_bytes: 0, unknown_opcodes: 0)
+    for f in functions {
+        coverage.decoded_bytes += f.coverage.decoded_bytes
+        coverage.total_bytes += f.coverage.total_bytes
+        coverage.unknown_opcodes += f.coverage.unknown_opcodes
+    }
+    ByteImage(arch: arch, functions: take functions, outside_bytes: outside, coverage: coverage)
 }
 
 pub fn scan_bytes(
@@ -2762,7 +2909,31 @@ pub fn scan_bytes(
         covered += f.end - f.low
         last = f.end
     }
-    Ok(ByteImage(arch: arch, functions: take out, outside_bytes: list.len(raw) - covered))
+    Ok(byte_image(arch, take out, list.len(raw) - covered))
+}
+
+pub fn dwarf_functions(raw: Bytes) -> Result[List[Func], String] {
+    let mut sections: Map[String, (u64, u64)] = map.new()
+    for name in [".debug_info", ".debug_abbrev", ".debug_str"] {
+        if let Some(span) = host.elf.find(raw, name)? {
+            let end = host.parts.range_end(raw, name, span.offset, span.size)?
+            map.insert(mut sections, clone(name), (span.offset, end))
+        }
+    }
+    let names = host.dwarf.functions(
+        raw,
+        fn(name: String) -> Option[(u64, u64)] {
+            option.copied(map.get(sections, name))
+        },
+    )?
+    let mut out: List[Func] = []
+    for f in names {
+        let Some(end) = int.checked_add(f.address, f.size) else {
+            return Error("DWARF function address overflow")
+        }
+        list.push(mut out, Func(name: clone(f.name), low: f.address, end: end))
+    }
+    Ok(take out)
 }
 
 pub fn elf_functions(raw: Bytes) -> Result[List[Func], String] {
@@ -2799,8 +2970,15 @@ pub fn census_elf(raw: Bytes, funcs: List[Func]) -> Result[ByteImage, String] {
     let segs = segments(raw)?
     let mut syms = elf_functions(raw)?
     let mut ranges = if list.is_empty(funcs) {
+        let dwarf = dwarf_functions(raw)?
+        for f in dwarf {
+            list.push(mut syms, clone(f))
+        }
         clone(syms)
     } else {
+        for f in funcs {
+            list.push(mut syms, clone(f))
+        }
         clone(funcs)
     }
     if list.is_empty(ranges) {
@@ -2820,9 +2998,6 @@ pub fn census_elf(raw: Bytes, funcs: List[Func]) -> Result[ByteImage, String] {
         }
     }
     std.list.sort_stable(mut ranges, by_low)
-    for f in funcs {
-        list.push(mut syms, clone(f))
-    }
     std.list.sort_stable(mut syms, by_low)
     let mut out: List[ByteFunction] = []
     let mut covered = 0u64
@@ -2856,9 +3031,5 @@ pub fn census_elf(raw: Bytes, funcs: List[Func]) -> Result[ByteImage, String] {
     if list.is_empty(out) {
         return Error("no mapped code in ELF image")
     }
-    Ok(ByteImage(
-        arch: arch,
-        functions: take out,
-        outside_bytes: list.len(raw) - order.min(covered, list.len(raw)),
-    ))
+    Ok(byte_image(arch, take out, list.len(raw) - order.min(covered, list.len(raw))))
 }

@@ -1,37 +1,31 @@
-pub const HPROF_FORMAT: u64 = 7u64
-
-pub type ImageMode: key = RequireIdentical | DualBuild
-
-pub type Mining {
-    event: String,
-    total_period: u64,
-    lost_samples: Option[u64],
-    omitted_code: u64,
-    image: census.ByteImage,
-    findings: List[model.mine.JoinedFinding]
+pub type HotSite {
+    function: String,
+    row: Option[costs.CostRow],
+    sample_count: u64,
+    period: u64,
+    cycle_share: Option[f64],
+    insn_share: Option[f64],
+    unmapped: bool
 }
 
-pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] {
-    if census.elf_arch(plain)? != census.elf_arch(marked)? {
-        return Ok(false)
-    }
-    let mut found = false
-    for name in [".text", ".text.hirsel"] {
-        let a = host.elf.section(plain, name)?
-        let b = host.elf.section(marked, name)?
-        if a != b {
-            return Ok(false)
-        }
-        if let Some(code) = a {
-            if !list.is_empty(code) {
-                found = true
-            }
-        }
-    }
-    if !found {
-        return Error("missing executable text")
-    }
-    Ok(true)
+pub type Profile {
+    image_digest: String,
+    build_id: Option[String],
+    sidecar_digest: Option[String],
+    event: String,
+    total: costs.Sampled,
+    lost_samples: Option[u64],
+    warnings: List[String],
+    counters: model.mine.PmuCounters,
+    rows: u64,
+    unmapped_sites: u64,
+    sites: List[HotSite]
+}
+
+pub type Mining {
+    profile: Profile,
+    image: census.ByteImage,
+    markers_equal: bool
 }
 
 fn verify_text(raw: Bytes) -> Result[(), String] {
@@ -39,12 +33,12 @@ fn verify_text(raw: Bytes) -> Result[(), String] {
     let mut found = false
     for name in [".text", ".text.hirsel"] {
         if let Some(span) = host.elf.find(raw, name)? {
-            if span.size == 0u64 {
+            if span.size == 0 || span.sh_type == 8 {
                 continue
             }
             let end = host.parts.range_end(raw, name, span.offset, span.size)?
             if census.vaddr_of(segs, span.offset) == None
-                || census.vaddr_of(segs, end - 1u64) == None {
+                || census.vaddr_of(segs, end - 1) == None {
                 return Error("unmapped text section")
             }
             found = true
@@ -56,456 +50,45 @@ fn verify_text(raw: Bytes) -> Result[(), String] {
     Ok(())
 }
 
-pub fn check_images(plain: Bytes, marked: Bytes, mode: ImageMode) -> Result[(), String] {
-    remarks.check_uninstrumented_image(plain)?
-    if !remarks.has_remarks_section(marked)? {
-        return Error("missing .debug_hirsel_remarks in X-ray image")
-    }
-    if census.elf_arch(plain)? != census.elf_arch(marked)? {
-        return Error("different image architectures")
-    }
+pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] {
     verify_text(plain)?
     verify_text(marked)?
-    if !marker_images_equal(plain, marked)? && mode != DualBuild {
-        return Error(
-            "--prof-markers changed machine code. Supply separate uninstrumented timing and remarked X-ray images.",
-        )
+    if census.elf_arch(plain)? != census.elf_arch(marked)? {
+        return Ok(false)
     }
-    Ok(())
-}
-
-pub fn compare_peer(
-    run: model.mine.WorkloadReceipt,
-    peer: model.mine.WorkloadReceipt,
-    plain: Bytes,
-    marked: Bytes,
-    mode: ImageMode,
-) -> Result[model.mine.PeerComparison, String] {
-    check_images(plain, marked, mode)?
-    Ok(model.mine.compare_peer(run, peer))
-}
-
-pub fn require_marker_safe(plain: Bytes, marked: Bytes) -> Result[(), String] {
-    check_images(plain, marked, RequireIdentical)
-}
-
-type Cursor = std.cursor.Cursor
-
-fn small(mut c: Cursor) -> Result[u32, String] {
-    Ok(std.cursor.take_le::[u32](mut c) ?=> |_| "truncated profile u32")
-}
-
-fn wide(mut c: Cursor) -> Result[u64, String] {
-    Ok(std.cursor.take_le::[u64](mut c) ?=> |_| "truncated profile u64")
-}
-
-fn flag(mut c: Cursor) -> Result[bool, String] {
-    Ok(std.cursor.take_bool(mut c) ?=> |_| "invalid profile flag")
-}
-
-fn text(mut c: Cursor) -> Result[String, String] {
-    Ok(clone(std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid profile string"))
-}
-
-fn done(c: Cursor) -> Result[(), String] {
-    Ok(std.cursor.end(c) ?=> |_| "trailing profile data")
-}
-
-pub fn hprof_version(raw: Bytes) -> Result[u64, String] {
-    let mut c = std.cursor.new(raw)
-    std.cursor.expect_magic(mut c, b"HPROF\0\0\x01") ?=> |_| "invalid HPROF magic"
-    let n: u64 = int.widen(small(mut c)?)
-    if n != HPROF_FORMAT {
-        return Error("unsupported HPROF version")
-    }
-    Ok(n)
-}
-
-pub type HprofSection: key {
-    tag: u16,
-    start: u64,
-    end: u64
-}
-
-pub fn hprof_sections(raw: Bytes) -> Result[List[HprofSection], String] {
-    hprof_version(raw)?
-    let end = list.len(raw) - 4u64
-    let expected: u32 = list.word_le(raw, end)
-    if std.crc32.update(0u32, raw, 0u64, end) != expected {
-        return Error("HPROF checksum mismatch")
-    }
-    let mut c = std.cursor.over(raw, 12u64, end) ?=> |_| "truncated HPROF header"
-    if small(mut c)? != 0u32 || small(mut c)? != 14u32 {
-        return Error("expected a full v7 CPU capture")
-    }
-    let mut sections: List[HprofSection] = []
-    let mut seen: List[u16] = []
-    for _ in 0u64 .. 14u64 {
-        let tag = std.cursor.take_le::[u16](mut c) ?=> |_| "missing section tag"
-        let flags = std.cursor.take_le::[u16](mut c) ?=> |_| "missing section flags"
-        if tag < 1u16 || tag > 14u16 || flags != 0u16 || list.contains(seen, tag) {
-            return Error("invalid or duplicate profile section")
-        }
-        list.push(mut seen, tag)
-        let data = std.cursor.take_frame(mut c, U64Le, int.U64_MAX)
-            ?=> |_| "truncated profile section"
-        if list.len(data) < 4u64 {
-            return Error("missing section body")
-        }
-        let limit = end - std.cursor.remaining(c)
-        list.push(mut sections, HprofSection(tag: tag, start: limit - list.len(data), end: limit))
-    }
-    done(c)?
-    std.list.sort_stable(
-        mut sections,
-        scoped fn(a: HprofSection, b: HprofSection) -> Order {
-            order.compare(a.tag, b.tag)
-        },
-    )
-    Ok(take sections)
-}
-
-fn section(raw: Bytes, sections: List[HprofSection], tag: u64) -> View[Bytes] in raw {
-    let span = sections[tag - 1u64]
-    list.slice(raw, span.start, span.end)
-}
-
-type Function: key {
-    definition: String,
-    instance: String,
-    name: String
-}
-
-type Functions = Map[u64, Function]
-
-type Meta = Map[String, String]
-
-type Sampled = costs.Sampled
-
-type Site: key {
-    id: u64,
-    file: String,
-    line: u32
-}
-
-type Weights {
-    functions: Map[u64, Sampled],
-    lines: Map[Site, Sampled],
-    period: u64
-}
-
-type Code {
-    image: census.ByteImage,
-    ids: List[u64],
-    omitted: u64
-}
-
-fn read_meta(raw: Bytes) -> Result[Meta, String] {
-    let mut c = std.cursor.new(raw)
-    let mut m: Meta = map.new()
-    let n = small(mut c)?
-    for _ in 0u32 .. n {
-        let k = text(mut c)?
-        let v = text(mut c)?
-        let _ = flag(mut c)?
-        if map.contains(m, k) {
-            return Error("duplicate profile metadata")
-        }
-        map.put(mut m, take k, take v)
-    }
-    done(c)?
-    Ok(take m)
-}
-
-fn number(m: Meta, key: String) -> Result[Option[u64], String] {
-    let Some(s) = map.get(m, key) else {
-        return Ok(None)
-    }
-    Ok(Some(int.parse_uint(s, 10) ?=> |_| "invalid profile counter \(key)"))
-}
-
-fn counter(m: Meta, names: List[String], fallback: Option[u64]) -> Result[Option[u64], String] {
-    for name in names {
-        for suffix in ["", ":u"] {
-            if let Some(value) = number(m, "cpu_period_counted.\(name)\(suffix)")? {
-                return Ok(Some(value))
-            }
+    for name in [".text", ".text.hirsel"] {
+        if host.elf.section(plain, name)? != host.elf.section(marked, name)? {
+            return Ok(false)
         }
     }
-    Ok(fallback)
+    Ok(true)
 }
 
-fn profile_pmu(m: Meta, p: model.mine.PmuCounters) -> Result[model.mine.PmuMetrics, String] {
-    Ok(model
-        .mine
-        .pmu(model.mine.PmuCounters(
-        cycles: counter(m, ["cycles", "cpu-cycles"], p.cycles)?,
-        instructions: counter(m, ["instructions"], p.instructions)?,
-        branch_misses: counter(m, ["branch-misses", "branch_misses"], p.branch_misses)?,
-        l1d_misses: counter(m, ["L1-dcache-load-misses", "l1d_misses"], p.l1d_misses)?,
-        llc_misses: counter(m, ["LLC-load-misses", "llc_misses"], p.llc_misses)?,
-        dtlb_misses: counter(m, ["dTLB-load-misses", "dtlb_misses"], p.dtlb_misses)?,
-        fe_stalls: counter(m, ["stalled-cycles-frontend", "fe_stalls"], p.fe_stalls)?,
-        be_stalls: counter(m, ["stalled-cycles-backend", "be_stalls"], p.be_stalls)?,
-    )))
-}
-
-fn read_functions(raw: Bytes) -> Result[Functions, String] {
-    let mut c = std.cursor.new(raw)
-    let mut out: Functions = map.new()
-    let n = small(mut c)?
-    for _ in 0u32 .. n {
-        let id = wide(mut c)?
-        if map.contains(out, id) {
-            return Error("duplicate function id")
-        }
-        let path = if flag(mut c)? {
-            text(mut c)?
-        } else {
-            ""
-        }
-        let instance = text(mut c)?
-        let name = text(mut c)?
-        let _ = text(mut c)?
-        map.put(mut out, id, Function(definition: path, instance: instance, name: name))
+/// A detached file identifies the executable that produced its remarks. A separate
+/// marker build must also have the same executable text as the timing build.
+pub fn check_images(plain: Bytes, debug: Bytes, marked: Option[Bytes]) -> Result[bool, String] {
+    remarks.check_uninstrumented_image(plain)?
+    if !remarks.has_remarks_section(debug)? {
+        return Error("missing .debug_hirsel_remarks")
     }
-    done(c)?
-    Ok(take out)
-}
-
-fn primary_period(raw: Bytes, event: String) -> Result[u64, String] {
-    let mut c = std.cursor.new(raw)
-    let n = small(mut c)?
-    let mut total = 0u64
-    for _ in 0u32 .. n {
-        let _ = std.cursor.take_bytes(mut c, 24u64) ?=> |_| "truncated CPU sample"
-        if flag(mut c)? {
-            let _ = small(mut c)?
-        }
-        if flag(mut c)? {
-            let _ = wide(mut c)?
-        }
-        let _ = std.cursor.take_bytes(mut c, 16u64) ?=> |_| "truncated sample PC"
-        let name = std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid sample event"
-        let period = wide(mut c)?
-        if name == event {
-            let Some(sum) = int.checked_add(total, period) else {
-                return Error("CPU period overflow")
-            }
-            total = sum
-        }
-        for _ in 0u64 .. 2u64 {
-            let _ = std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid CPU sample"
-        }
-        let _ = std.cursor.take_bytes(mut c, 2u64) ?=> |_| "truncated CPU class"
+    if census.elf_arch(plain)? != census.elf_arch(debug)? {
+        return Error("different image architectures")
     }
-    done(c)?
-    Ok(total)
-}
-
-fn read_weights(
-    raw: Bytes,
-    event: String,
-    total: u64,
-    functions: Functions,
-) -> Result[Weights, String] {
-    let mut c = std.cursor.new(raw)
-    let mut f: Map[u64, Sampled] = map.new()
-    let mut lines: Map[Site, Sampled] = map.new()
-    let mut sum = 0u64
-    let mut attributed: Map[u64, u64] = map.new()
-    let n = small(mut c)?
-    for _ in 0u32 .. n {
-        let id = wide(mut c)?
-        let source = text(mut c)?
-        let period = wide(mut c)?
-        let _ = wide(mut c)?
-        let samples = wide(mut c)?
-        if source != event {
-            continue
-        }
-        if !map.contains(functions, id) || map.contains(f, id) {
-            return Error("invalid function summary")
-        }
-        let Some(next) = int.checked_add(sum, period) else {
-            return Error("sample period overflow")
-        }
-        sum = next
-        map.put(mut f, id, costs.Sampled(samples: samples, period: period))
-    }
-    let count = small(mut c)?
-    for _ in 0u32 .. count {
-        let file = text(mut c)?
-        let line = small(mut c)?
-        let id = wide(mut c)?
-        let source = text(mut c)?
-        let period = wide(mut c)?
-        let samples = wide(mut c)?
-        if source != event {
-            continue
-        }
-        let site = Site(id: id, file: file, line: line)
-        let Some(parent) = map.get(f, id) else {
-            return Error("missing parent function summary")
-        }
-        if period > parent.period || samples > parent.samples || map.contains(lines, site) {
-            return Error("invalid source weight")
-        }
-        let previous = map.get_or(attributed, id, 0u64)
-        if previous > parent.period - period {
-            return Error("source periods exceed exclusive function weight")
-        }
-        map.put(mut attributed, id, previous + period)
-        map.put(mut lines, take site, costs.Sampled(samples: samples, period: period))
-    }
-    done(c)?
-    let period = total
-    if period == 0u64 || sum > period || sum == 0u64 {
-        return Error("no usable primary-event weights")
-    }
-    Ok(Weights(functions: take f, lines: take lines, period: period))
-}
-
-fn read_code(raw: Bytes, functions: Functions, timing: Bytes) -> Result[Code, String] {
-    let mut c = std.cursor.new(raw)
-    let arch: census.ByteArch = match text(mut c)? {
-        "x86_64" => X86_64,
-        "aarch64" => ARM64,
-        _ => return Error("unsupported embedded architecture"),
-    }
-    let omitted = wide(mut c)?
-    let bases = small(mut c)?
-    for _ in 0u32 .. bases {
-        let _ = wide(mut c)?;
-        let _ = wide(mut c)?
-    }
-    let names = small(mut c)?
-    for _ in 0u32 .. names {
-        let _ = text(mut c)?
-    }
-    let n = small(mut c)?
-    let mut syms: List[census.Func] = if list.is_empty(timing) {
-        []
+    let equal = if let Some(exe) = view marked {
+        let _ = census.matched_debug(exe, debug)?
+        marker_images_equal(plain, exe)?
+    } else if host.elf.section(debug, ".text.hirsel")? != None
+        || host.elf.section(debug, ".text")? != None {
+        marker_images_equal(plain, debug)?
     } else {
-        census.elf_functions(timing)?
+        verify_text(plain)?
+        let id = census.matched_debug(plain, debug)?
+        !string.is_empty(id)
     }
-    let segments: List[census.Segment] = if list.is_empty(timing) {
-        []
-    } else {
-        census.segments(timing)?
+    if !equal {
+        return Error("MarkerPerturbed: generated machine code changed")
     }
-    let mut ids: List[u64] = []
-    let mut rows: List[(census.Func, Bytes)] = []
-    for _ in 0u32 .. n {
-        let id = wide(mut c)?
-        let Some(f) = map.get(functions, id) else {
-            return Error("unknown function in embedded code")
-        }
-        let address = wide(mut c)?
-        let code = clone(
-            std.cursor.take_frame(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated embedded code",
-        )
-        let Some(end) = int.checked_add(address, list.len(code)) else {
-            return Error("embedded code range overflow")
-        }
-        if !list.is_empty(timing) {
-            let mut verified = false
-            for seg in segments {
-                if address < seg.vaddr || end - seg.vaddr > seg.size {
-                    continue
-                }
-                let Some(at) = int.checked_add(seg.offset, address - seg.vaddr) else {
-                    return Error("embedded address overflow")
-                }
-                let limit = host.parts.range_end(timing, "embedded code", at, list.len(code))?
-                if list.slice(timing, at, limit) == code {
-                    verified = true;
-                    break
-                }
-            }
-            if !verified {
-                return Error("embedded machine code differs from timing image")
-            }
-        }
-        let func = census.Func(name: clone(f.name), low: address, end: end)
-        list.push(mut syms, clone(func))
-        list.push(mut rows, (func, code))
-        list.push(mut ids, id)
-        let line_n = small(mut c)?
-        let mut last = 0u32
-        for j in 0u32 .. line_n {
-            let at = small(mut c)?
-            if j > 0u32 && at <= last || int.widen(at) > end - address {
-                return Error("invalid code line offset")
-            }
-            last = at
-            if small(mut c)? > names || small(mut c)? > names {
-                return Error("unknown code name")
-            }
-            if flag(mut c)? {
-                let _ = small(mut c)?
-            }
-            if flag(mut c)? {
-                let _ = small(mut c)?
-            }
-        }
-    }
-    done(c)?
-    std.list.sort_stable(
-        mut syms,
-        scoped fn(a: census.Func, b: census.Func) -> Order {
-            order.compare(a.low, b.low)
-        },
-    )
-    let mut out: List[census.ByteFunction] = []
-    for (f, data) in rows {
-        list.push(mut out, census.scan_function(data, arch, f, syms)?)
-    }
-    Ok(Code(
-        image: census.ByteImage(arch: arch, functions: take out, outside_bytes: 0u64),
-        ids: ids,
-        omitted: omitted,
-    ))
-}
-
-pub fn census_hprof(raw: Bytes) -> Result[census.ByteImage, String] {
-    let sections = hprof_sections(raw)?
-    let funcs = read_functions(section(raw, sections, 4))?
-    let code = read_code(section(raw, sections, 14), funcs, [])?
-    Ok(clone(code.image))
-}
-
-type Remark = model.remarks.DirectRemark
-
-type Notes = Map[model.mine.RemarkKey, bool]
-
-type Candidates = Map[String, List[u64]]
-
-fn index_remarks(rows: List[Remark]) -> Candidates {
-    let mut found: Candidates = map.new()
-    for i in 0u64 .. list.len(rows) {
-        let r = view rows[i]
-        if !actionable(r) {
-            continue
-        }
-        let mut names: List[String] = []
-        for name in [clone(r.def_path), clone(r.instance), option.unwrap_or(clone(r.symbol), "")] {
-            if name == "" || list.contains(names, name) {
-                continue
-            }
-            list.push(mut names, clone(name))
-            if option.is_none(map.update(
-                mut found,
-                name,
-                scoped fn(mut hits: List[u64]) {
-                    list.push(mut hits, i)
-                },
-            )) {
-                map.put(mut found, clone(name), [i])
-            }
-        }
-    }
-    found
+    Ok(equal)
 }
 
 fn field(doc: std.json.Json, path: String) -> Option[String] {
@@ -513,447 +96,273 @@ fn field(doc: std.json.Json, path: String) -> Option[String] {
     Some(clone(std.json.as_text(v)?))
 }
 
-fn read_notes(raw: Bytes, functions: Functions) -> Result[Notes, String] {
-    let mut c = std.cursor.new(raw)
-    let mut notes: Notes = map.new()
-    let n = small(mut c)?
-    for _ in 0u32 .. n {
-        let id = wide(mut c)?
-        let file = text(mut c)?
-        let line = small(mut c)?
-        let _ = small(mut c)?
-        let kind = text(mut c)?
-        let outcome = text(mut c)?
-        let level = text(mut c)?
-        let _ = wide(mut c)?
-        let details = text(mut c)?
-        let Some(f) = map.get(functions, id) else {
-            return Error("unknown function in profile remarks")
-        }
-        if level != "source_remark" {
-            continue
-        }
-        region heap {
-            let doc = std.json.parse(heap, details) ?=> |_| "invalid remark details"
-            if field(doc, "/scope") != Some("static") {
-                return Error("non-static source remark")
-            }
-            let reason = option.unwrap_or(field(doc, "/reason"), clone(outcome))
-            let symbol = option.unwrap_or(field(doc, "/symbol"), clone(f.instance))
-            let key = model.mine.RemarkKey(
-                pass: kind,
-                reason: reason,
-                file: file,
-                line: line,
-                function: symbol,
-            )
-            map.put(mut notes, take key, true)
-        }
-    }
-    done(c)?
-    Ok(take notes)
-}
-
-fn pathology(r: Remark, s: model.mine.StructuralSummary) -> (String, u64) {
-    let mut label = ""
-    std.string.push_lower(mut label, "\(r.kind) \(option.unwrap_or(clone(r.reason),""))")
-    if string.contains(label, "vector")
-        || string.contains(label, "simd")
-        || string.contains(label, "scalar") {
-        return ("scalar", s.scalar_fp + s.scalar_int)
-    }
-    if string.contains(label, "spill") || string.contains(label, "stack") {
-        return ("spill", s.stack_loads + s.stack_stores)
-    }
-    if string.contains(label, "bound") || string.contains(label, "range_check") {
-        return ("bounds", s.bounds_checks)
-    }
-    if string.contains(label, "copy") || string.contains(label, "move_bytes") {
-        return ("copy", s.bulk_copies)
-    }
-    if string.contains(label, "alloc") || string.contains(label, "heap") {
-        return ("allocator", s.allocator_calls)
-    }
-    if string.contains(label, "retain")
-        || string.contains(label, "release")
-        || string.contains(label, "rc_") {
-        return ("retain_release", s.retain_calls + s.release_calls)
-    }
-    if string.contains(label, "devirt") || string.contains(label, "indirect") {
-        return ("indirect", s.indirect_branches)
-    }
-    if string.contains(label, "inline") {
-        return ("inline", s.calls)
-    }
-    ("other", 0u64)
-}
-
-fn actionable(r: Remark) -> bool {
-    r.outcome == "missed" || r.outcome == "avoidable" || r.outcome == "oversized"
-}
-
-fn finding(
-    receipt: model.mine.WorkloadReceipt,
-    r: Remark,
-    s: model.mine.StructuralSummary,
-    samples: u64,
-    weight: Sampled,
-    total: u64,
-) -> model.mine.JoinedFinding {
-    let (label, count) = pathology(r, s)
-    let numerator: f64 = float.from_int(order.min(count, s.instructions))
-    let denominator: f64 = float.from_int(order.max(s.instructions, 1u64))
-    let mut evidence = model.mine.remark_evidence(r, weight.samples, numerator / denominator, label)
-    evidence.basis = StructuralBound
-    model.mine.make_joined(
-        receipt,
-        clone(evidence.key.function),
-        Some(evidence),
-        s,
-        samples,
-        weight.period,
-        total,
-        true,
-    )
-}
-
-fn matches_function(f: Function, r: Remark) -> bool {
-    if f.definition != "" && f.definition != r.def_path {
-        return false
-    }
-    if f.instance != "" && r.instance != "" && r.instance != f.instance {
-        return false
-    }
-    f.definition == r.def_path && r.def_path != ""
-        || f.name == r.def_path
-        || f.name == r.instance
-        || Some(clone(f.name)) == r.symbol
-}
-
-fn check_digest(
-    digest: Option[String],
-    plain: Bytes,
-    marked: Bytes,
-    mode: ImageMode,
-) -> Result[(), String] {
-    if let Some(id) = digest {
-        if id != ""
-            && id != std.digest.sha256_hex(plain)
-            && (mode == DualBuild || id != std.digest.sha256_hex(marked)) {
-            return Error("profile does not match timing image")
-        }
-    }
-    Ok(())
-}
-
-pub fn join_hprof(
-    receipt: model.mine.WorkloadReceipt,
-    raw: Bytes,
-    plain: Bytes,
-    marked: Bytes,
-    mode: ImageMode,
-) -> Result[Mining, String] {
-    check_images(plain, marked, mode)?
-    let sections = hprof_sections(raw)?
-    let meta = read_meta(section(raw, sections, 1))?
-    if let Some(id) = map.get(meta, "image_digest") {
-        check_digest(Some(clone(id)), plain, marked, mode)?
-    }
-    let Some(event) = map.get(meta, "primary_event") else {
-        return Error("missing primary event")
-    }
-    let functions = read_functions(section(raw, sections, 4))?
-    let weights = read_weights(
-        section(raw, sections, 9),
-        event,
-        match number(meta, "cpu_period_sampled.\(event)")? {
-            Some(n) => n,
-            None => primary_period(section(raw, sections, 7), event)?,
-        },
-        functions,
-    )?
-    let notes = read_notes(section(raw, sections, 10), functions)?
-    let code = read_code(section(raw, sections, 14), functions, plain)?
-    if code.image.arch != census.elf_arch(plain)? {
-        return Error("embedded code architecture mismatch")
-    }
-    let mut run = clone(receipt)
-    run.pmu = profile_pmu(meta, receipt.pmu.counters)?
-    let rows = remarks.read_remarks(marked)?
-    let candidates = index_remarks(rows)
-    let mut out: List[model.mine.JoinedFinding] = []
-    for i in 0u64 .. list.len(code.ids) {
-        let id = code.ids[i]
-        let Some(f) = map.get(functions, id) else {
-            continue
-        }
-        let Some(hot) = map.get(weights.functions, id) else {
-            continue
-        }
-        let structural = view code.image.functions[i].structural
-        let mut matched: List[(Remark, Sampled)] = []
-        let mut multiplicity: Map[Site, u64] = map.new()
-        let mut seen: Notes = map.new()
-        let lookup = if f.definition == "" {
-            clone(f.name)
-        } else {
-            clone(f.definition)
-        }
-        if let Some(indices) = map.get(candidates, lookup) {
-            for j in indices {
-                let r = view rows[j]
-                if !matches_function(f, r) {
-                    continue
-                }
-                let site = Site(id: id, file: clone(r.file), line: r.line)
-                let Some(weight) = map.get(weights.lines, site) else {
-                    continue
-                }
-                let key = model.mine.remark_key(r)
-                if map.contains(seen, key) || map.len(notes) > 0u64 && !map.contains(notes, key) {
-                    continue
-                }
-                map.put(mut seen, take key, true)
-                let n = map.get_or(multiplicity, site, 0u64)
-                map.put(mut multiplicity, take site, n + 1u64)
-                list.push(mut matched, (clone(r), clone(weight)))
+fn counter(q: std.json.Json, names: List[String]) -> Result[Option[u64], String] {
+    for name in names {
+        for suffix in ["", ":u"] {
+            if let Some(value) = costs.opt_count(q, "/cpu_period_counted.\(name)\(suffix)")? {
+                return Ok(Some(value))
             }
         }
-        for (r, weight) in matched {
-            let n = map.get_or(multiplicity, Site(id: id, file: clone(r.file), line: r.line), 1u64)
-            let part = costs.Sampled(samples: weight.samples, period: weight.period / n)
-            list.push(mut out, finding(run, r, structural, hot.samples, part, weights.period))
-        }
-        if list.is_empty(matched) {
-            list.push(
-                mut out,
-                model.mine.make_joined(
-                    run,
-                    f.name,
-                    None,
-                    structural,
-                    hot.samples,
-                    hot.period,
-                    weights.period,
-                    true,
-                ),
-            )
-        }
     }
-    Ok(Mining(
-        event: clone(event),
-        total_period: weights.period,
-        lost_samples: number(meta, "samples_lost")?,
-        omitted_code: code.omitted,
-        image: clone(code.image),
-        findings: take out,
+    Ok(None)
+}
+
+fn counters(q: std.json.Json) -> Result[model.mine.PmuCounters, String] {
+    Ok(model.mine.PmuCounters(
+        cycles: counter(q, ["cycles", "cpu-cycles"])?,
+        instructions: counter(q, ["instructions"])?,
+        branch_misses: counter(q, ["branch-misses", "branch_misses"])?,
+        l1d_misses: counter(q, ["L1-dcache-load-misses", "l1d_misses"])?,
+        llc_misses: counter(q, ["LLC-load-misses", "llc_misses"])?,
+        dtlb_misses: counter(q, ["dTLB-load-misses", "dtlb_misses"])?,
+        fe_stalls: counter(q, ["stalled-cycles-frontend", "fe_stalls"])?,
+        be_stalls: counter(q, ["stalled-cycles-backend", "be_stalls"])?,
     ))
 }
 
-fn count(doc: std.json.Json, path: String) -> Result[u64, String] {
-    let Some(v) = std.json.pointer(doc, path) else {
-        return Error("missing count \(path)")
+fn hot_site(
+    cap: costs.Capture,
+    function: String,
+    take row: Option[costs.CostRow],
+    hit: costs.Sampled,
+) -> HotSite {
+    let period: f64 = float.from_int(hit.period)
+    let total: f64 = float.from_int(cap.total.period)
+    let share = Some(period / total)
+    let event = match string.strip_suffix(cap.event, ":u") {
+        Some(s) => clone(s),
+        None => clone(cap.event),
     }
-    if let Some(n) = std.json.as_u64(v) {
-        return Ok(n)
-    }
-    if let Some(s) = std.json.as_text(v) {
-        return Ok(int.parse_uint(s, 10) ?=> |_| "bad count \(path)")
-    }
-    Error("invalid count \(path)")
-}
-
-type Quality: key {
-    digest: Option[String],
-    lost: Option[u64]
-}
-
-fn quality(doc: std.json.Json, event: String) -> Result[Quality, String] {
-    if field(doc, "/exit_class") != Some("ok") {
-        return Error("failed prof query")
-    }
-    if let Some(primary) = field(doc, "/result/quality/primary_event") {
-        if primary != event {
-            return Error("conflicting primary events")
-        }
-    }
-    let mut lost: Option[u64] = None
-    if let Some(value) = std.json.pointer(doc, "/result/quality/samples_lost") {
-        if let Null = value {
-            lost = None
+    let unmapped = option.is_none(row)
+    HotSite(
+        function: clone(function),
+        row: take row,
+        period: hit.period,
+        sample_count: hit.samples,
+        cycle_share: if event == "cycles" || event == "cpu-cycles" {
+            share
         } else {
-            lost = Some(count(doc, "/result/quality/samples_lost")?)
-        }
+            None
+        },
+        insn_share: if event == "instructions" {
+            share
+        } else {
+            None
+        },
+        unmapped: unmapped,
+    )
+}
+
+type Weights = Map[String, costs.Sampled]
+
+fn subtract(a: costs.Sampled, b: costs.Sampled) -> Result[costs.Sampled, String] {
+    if b.samples > a.samples || b.period > a.period {
+        return Error("exclusive samples exceed profile weight")
     }
-    Ok(Quality(digest: field(doc, "/result/quality/image_digest"), lost: lost))
+    Ok(costs.Sampled(samples: a.samples - b.samples, period: a.period - b.period))
 }
 
-fn read_reports(
+/// Top's sample_count includes callers. Only a leaf-only row has a known self count.
+/// A cost that includes callee samples cannot be subtracted from a caller's self time.
+fn residuals(
+    mut sites: List[HotSite],
+    cap: costs.Capture,
+    residual: costs.Sampled,
+    claimed: Weights,
+    q: std.json.Json,
     top: Bytes,
-    cost: Bytes,
-    losses: Bytes,
-    cap: costs.Capture,
-) -> Result[(Map[String, Sampled], Quality), String] {
-    let mut hot: Map[String, Sampled] = map.new()
-    let mut q = Quality(digest: None, lost: None)
-    read_report(mut hot, mut q, "top", top, cap)?
-    read_report(mut hot, mut q, "costs", cost, cap)?
-    read_report(mut hot, mut q, "losses", losses, cap)?
-    Ok((take hot, take q))
-}
-
-fn read_report(
-    mut hot: Map[String, Sampled],
-    mut q: Quality,
-    name: String,
-    raw: Bytes,
-    cap: costs.Capture,
-) -> Result[(), String] {
-    let Some(source) = string.view_utf8(raw) else {
-        return Error("profile JSON is not UTF-8")
+) -> Result[costs.Sampled, String] {
+    let Some(source) = string.view_utf8(top) else {
+        return Error("prof top is not UTF-8")
     }
     region heap {
-        let doc = std.json.parse(heap, source) ?=> |_| "invalid profile JSON"
-        let info = quality(doc, cap.event)?
-        if q.digest != None && info.digest != None && q.digest != info.digest
-            || q.lost != None && info.lost != None && q.lost != info.lost {
-            return Error("queries describe different profiles")
+        let doc = std.json.parse(heap, source) ?=> |_| "invalid prof top JSON"
+        let Some(quality) = std.json.pointer(doc, "/result/quality") else {
+            return Error("missing prof top quality")
         }
-        if info.digest != None {
-            q.digest = clone(info.digest)
-        }
-        if info.lost != None {
-            q.lost = info.lost
-        }
+        let mut a = string.new()
+        let mut b = string.new()
+        std.json.push_json(mut a, quality)
+        std.json.push_json(mut b, q)
         let Some(data) = std.json.pointer(doc, "/result/result") else {
-            return Error("missing prof answer")
+            return Error("missing prof top result")
         }
-        if name == "top" {
-            if field(data, "/event") != Some(clone(cap.event))
-                || count(data, "/coverage/total/period")? != cap.total.period
-                || count(data, "/coverage/total/samples")? != cap.total.samples {
-                return Error("top and costs totals differ")
+        if a != b
+            || field(doc, "/exit_class") != Some("ok")
+            || field(data, "/event") != Some(clone(cap.event))
+            || costs.count(data, "/coverage/total/period")? != cap.total.period
+            || costs.count(data, "/coverage/total/samples")? != cap.total.samples {
+            return Error("prof top and costs describe different captures")
+        }
+        let Some(False) = std.json.field(data, "truncated") else {
+            return Error("incomplete prof top")
+        }
+        let Some(Arr(rows)) = std.json.field(data, "rows") else {
+            return Error("missing prof top rows")
+        }
+        let mut left = residual
+        let mut seen: Map[String, bool] = map.new()
+        let mut budget = cap.total.period
+        for row in rows {
+            let Some(name) = field(row, "/function") else {
+                return Error("missing prof top function")
             }
-            let Some(cut) = std.json.field(data, "truncated") else {
-                return Error("missing top coverage")
+            let period = costs.count(row, "/self_total")?
+            let inclusive = costs.count(row, "/inclusive_total")?
+            let samples = costs.count(row, "/sample_count")?
+            if map.contains(seen, name)
+                || samples > cap.total.samples
+                || period > budget
+                || period > inclusive
+                || inclusive > cap.total.period {
+                return Error("invalid prof top row")
             }
-            if std.json.as_bool(cut) != Some(false) {
-                return Error("truncated prof top")
+            map.insert(mut seen, clone(name), true)
+            budget -= period
+            if period == 0 || period != inclusive {
+                continue
             }
-            let Some(Arr(rows)) = std.json.field(data, "rows") else {
-                return Error("missing top rows")
+            let mut weight = costs.Sampled(samples: samples, period: period)
+            if let Some(used) = map.get(claimed, name) {
+                weight = subtract(weight, used)?
             }
-            for row in rows {
-                let Some(key) = field(row, "/function") else {
-                    return Error("missing function")
-                }
-                let samples = count(row, "/sample_count")?
-                let period = count(row, "/self_total")?
-                if map.contains(hot, key)
-                    || samples > cap.total.samples
-                    || period > cap.total.period {
-                    return Error("invalid top row")
-                }
-                map.put(mut hot, take key, costs.Sampled(samples: samples, period: period))
+            if weight.samples > 0 {
+                left = subtract(left, weight)?
+                list.push(mut sites, hot_site(cap, name, None, weight))
             }
-        } else if name == "losses" {
-            for table in ["ledger", "gaps", "footers"] {
-                let Some(Arr(_)) = std.json.pointer(data, "/\(table)/rows") else {
-                    return Error("missing losses table")
-                }
-            }
+        }
+        Ok(left)
+    }
+}
+
+fn unique(doc: std.json.Json) -> Result[(), String] {
+    if let Obj(members) = doc {
+        if std.json.has_duplicates(std.json.index(members)) {
+            return Error("duplicate profiler field")
         }
     }
     Ok(())
 }
 
-pub fn join_json(
-    receipt: model.mine.WorkloadReceipt,
-    top: Bytes,
-    cost: Bytes,
-    losses: Bytes,
-    plain: Bytes,
-    marked: Bytes,
-    mode: ImageMode,
-    ranges: List[census.Func],
-) -> Result[Mining, String] {
-    check_images(plain, marked, mode)?
-    let cap = costs.parse_capture(cost)?
-    let (hot, q) = read_reports(top, cost, losses, cap)?
-    check_digest(q.digest, plain, marked, mode)?
-    let img = census.census_elf(plain, ranges)?
-    let rows = remarks.read_remarks(marked)?
-    let candidates = index_remarks(rows)
-    let mut out: List[model.mine.JoinedFinding] = []
-    let mut locations: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(img.functions) {
-        map.put(mut locations, clone(img.functions[i].function.name), i)
+pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
+    let Some(source) = string.view_utf8(raw) else {
+        return Error("prof costs is not UTF-8")
     }
-    for row in cap.rows {
-        let Some(indices) = map.get(candidates, row.definition) else {
-            continue
+    region heap {
+        let doc = std.json.parse(heap, source) ?=> |_| "invalid prof costs JSON"
+        let cap = costs.parse_document(doc)?
+        if cap.total.period == 0 || cap.total.samples == 0 {
+            return Error("no primary samples")
         }
-        for index in indices {
-            let r = view rows[index]
-            let key = model.mine.remark_key(r)
-            if row.kind != key.pass
-                || row.file != key.file
-                || row.line != int.widen(key.line)
-                || row.outcome != r.outcome
-                || option.unwrap_or(clone(row.reason), clone(row.outcome)) != key.reason
-                || row.definition != r.def_path && row.definition != key.function {
+        let Some(q) = std.json.pointer(doc, "/result/quality") else {
+            return Error("missing prof costs quality")
+        }
+        unique(doc)?
+        unique(q)?
+        let Some(digest) = field(q, "/image_digest") else {
+            return Error("missing image digest")
+        }
+        if field(q, "/primary_event") != Some(clone(cap.event))
+            || costs.count(q, "/cpu_enabled")? != 1 {
+            return Error("invalid primary event")
+        }
+        let Some(Arr(rows)) = std.json.pointer(doc, "/result/result/rows") else {
+            return Error("missing cost rows")
+        }
+        if costs.count(doc, "/result/result/returned_rows")? != seq.len(rows) {
+            return Error("inconsistent prof costs row count")
+        }
+        let mut sites: List[HotSite] = []
+        let mut left = cap.total
+        let mut claimed: Weights = map.new()
+        let mut leaf_only = true
+        let mut unplaced = 0u64
+        for i in 0u64 .. list.len(cap.rows) {
+            let row = view cap.rows[i]
+            let Some(data) = indexed.get(rows, i) else {
+                return Error("missing cost row")
+            }
+            unique(data)?
+            let n = costs.count(data, "/total_sites")?
+            if row.unplaced > n {
+                return Error("more unmapped sites than emitted sites")
+            }
+            unplaced += row.unplaced
+            let hit = option.unwrap_or(row.exclusive, costs.Sampled(samples: 0, period: 0))
+            if let Some(exclusive) = std.json.pointer(data, "/dynamic/exclusive") {
+                unique(exclusive)?
+            }
+            if hit.samples == 0 && hit.period == 0 && row.unplaced == 0 {
                 continue
             }
-            let Some(weight) = row.exclusive else {
-                continue
+            if hit.samples == 0 && hit.period != 0 || hit.samples > 0 && row.unplaced == n {
+                return Error("exclusive weight without a sampled site")
             }
-            let mut depth: Option[u64] = None
-            for name in [clone(row.definition), clone(key.function), clone(r.instance)] {
-                if let Some(h) = map.get(hot, name) {
-                    depth = Some(h.samples);
-                    break
-                }
+            left = subtract(left, hit)?
+            let Some(Arr(places)) = std.json.field(data, "sites") else {
+                return Error("missing emitted sites")
             }
-            let Some(samples) = depth else {
-                continue
+            let mut same = seq.len(places) == n
+            for place in places {
+                same = same && field(place, "/definition") == Some(clone(row.definition))
             }
-            let mut placed = false
-            for name in [clone(key.function), clone(r.def_path), clone(r.instance)] {
-                if let Some(i) = map.get(locations, name) {
-                    list.push(
-                        mut out,
-                        finding(
-                            receipt,
-                            r,
-                            img.functions[i].structural,
-                            samples,
-                            weight,
-                            cap.total.period,
-                        ),
-                    )
-                    placed = true
-                    break
-                }
+            let name = if same {
+                clone(row.definition)
+            } else {
+                "[multiple definitions]"
             }
-            if placed {
-                break
+            if hit.samples != 0 {
+                leaf_only = leaf_only
+                    && same
+                    && costs.count(data, "/dynamic/own/samples")?
+                        == costs.count(data, "/dynamic/with_callees/samples")?
+            }
+            let w = map.get_or(claimed, name, costs.Sampled(samples: 0, period: 0))
+            map.put(
+                mut claimed,
+                clone(name),
+                costs.Sampled(samples: w.samples + hit.samples, period: w.period + hit.period),
+            )
+            list.push(mut sites, hot_site(cap, name, Some(clone(row)), hit))
+        }
+        if let Some(report) = view top {
+            if leaf_only {
+                left = residuals(mut sites, cap, left, claimed, q, report)?
             }
         }
+        if left.samples != 0 || left.period != 0 {
+            list.push(mut sites, hot_site(cap, "[unmapped]", None, left))
+        }
+        Ok(Profile(
+            image_digest: take digest,
+            build_id: field(q, "/build_id"),
+            sidecar_digest: field(q, "/sidecar_sha256"),
+            event: clone(cap.event),
+            total: cap.total,
+            lost_samples: costs.opt_count(q, "/samples_lost")?,
+            warnings: clone(cap.warnings),
+            counters: counters(q)?,
+            rows: list.len(cap.rows),
+            unmapped_sites: unplaced,
+            sites: take sites,
+        ))
     }
-    Ok(Mining(
-        event: clone(cap.event),
-        total_period: cap.total.period,
-        lost_samples: q.lost,
-        omitted_code: 0u64,
-        image: img,
-        findings: take out,
-    ))
 }
 
-pub fn render_veins(veins: List[model.mine.Vein]) -> (String, String, String) {
-    (
-        model.mine.render_veins_json(veins),
-        model.mine.render_veins_markdown(veins),
-        model.mine.render_latest(veins),
-    )
+pub fn join_costs(
+    plain: Bytes,
+    debug: Bytes,
+    marked: Option[Bytes],
+    raw: Bytes,
+    top: Option[Bytes],
+) -> Result[Mining, String] {
+    let equal = check_images(plain, debug, marked)?
+    let profile = prof_costs(raw, top)?
+    if profile.image_digest != std.digest.sha256_hex(plain)
+        || profile.build_id != census.build_id(plain)?
+        || profile.sidecar_digest != Some(std.digest.sha256_hex(debug)) {
+        return Error("prof costs does not match the timing image and sidecar")
+    }
+    let image = census.census_elf(plain, census.dwarf_functions(debug)?)?
+    Ok(Mining(profile: take profile, image: take image, markers_equal: equal))
 }
