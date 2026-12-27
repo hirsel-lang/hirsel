@@ -1962,6 +1962,7 @@ type RemoteRun: send {
     arm: bool,
     wasm: Option[String],
     portable_raw: String,
+    reserved: bool,
     issues: List[String]
 }
 
@@ -2659,6 +2660,7 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
         arm: false,
         wasm: None,
         portable_raw: "",
+        reserved: false,
         issues: [],
     )
     let Ok(text) = need_text(env.briefs, "tools/pick-box.reserved", 1048576) else {
@@ -2667,6 +2669,7 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
     }
     let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
     if list.contains(mine.fanout.active_reserved_hosts(active), j.box) {
+        r.reserved = true
         list.push(mut r.issues, "host reserved after planning")
         return take r
     }
@@ -2958,6 +2961,49 @@ fn work_case(plan: mine.driver.MineSweepPlan, id: String) -> Result[mine.manifes
     Error(Invalid("unplanned workload \(id)"))
 }
 
+fn accepts(m: Machine, w: mine.manifest.Workload) -> bool {
+    // The Tokio peer builds with Rust 1.99, which not every box has.
+    has_workload_inputs(m, w)
+        && (w.id != "fanin_contention" || list.contains(m.inputs, "rust-1.99"))
+}
+
+/// The box with the fewest portable jobs. The first of equals wins.
+fn shortest_queue(boxes: List[String], queued: List[String]) -> Option[String] {
+    let mut best: Option[String] = None
+    let mut fewest = int.U64_MAX
+    for box in boxes {
+        let mut n = 0u64
+        for q in queued {
+            if q == box {
+                n += 1
+            }
+        }
+        if n < fewest {
+            fewest = n
+            best = Some(clone(box))
+        }
+    }
+    take best
+}
+
+fn moved(j: MineJob, box: String, m: Machine) -> Result[MineJob, String] {
+    let core = mine.pcore.select_pcore(m.topo, m.busy)?
+    let mut to = clone(j)
+    to.box = clone(box)
+    to.cpu = core.cpu_id
+    to.cpu_model = clone(m.model)
+    to.load = m.load
+    to.hybrid = m.topo.kind == mine.pcore.HybridIntel
+    Ok(take to)
+}
+
+fn start(env: Env, mut pending: TaskSet[RemoteRun], j: MineJob) {
+    let _ = task.add(
+        mut pending,
+        task.spawn(env.tasks, bytes 33554432, clone(env), clone(j), remote_run),
+    )
+}
+
 fn sweep(
     env: Env,
     planned: mine.driver.MineSweepPlan,
@@ -3003,13 +3049,7 @@ fn sweep(
             let Some(m) = map.get(machines, box) else {
                 continue
             }
-            if let Some(_) = fixture(a.workload_id) {
-                if !has_workload_inputs(m, w) {
-                    continue
-                }
-            }
-            // The Tokio peer builds with Rust 1.99, which not every box has.
-            if w.id == "fanin_contention" && !list.contains(m.inputs, "rust-1.99") {
+            if !accepts(m, w) {
                 continue
             }
             let mut weight = if box == a.host {
@@ -3086,46 +3126,78 @@ fn sweep(
         RemoteRun,
     ] = task.set(list.len(jobs)) ?=> |_| Unavailable("cannot schedule mining jobs")
     // Portable jobs on one box take turns. A waiting job starts only after its box's reservation
-    // is read again.
+    // is read again, and moves to another box when that one is reserved by then.
     let mut waiting: List[MineJob] = []
-    let mut taken: List[String] = []
+    let mut running: List[String] = []
+    let mut barred: List[String] = []
     for j in jobs {
-        if j.portable && list.contains(taken, j.box) {
+        if j.portable && list.contains(running, j.box) {
             list.push(mut waiting, clone(j))
             continue
         }
         if j.portable {
-            list.push(mut taken, clone(j.box))
+            list.push(mut running, clone(j.box))
         }
-        let _ = task.add(
-            mut pending,
-            task.spawn(env.tasks, bytes 33554432, clone(env), clone(j), remote_run),
-        )
+        start(env, mut pending, j)
     }
     let mut rows: List[MineReceipt] = []
     let mut ids: List[String] = []
-    for _ in jobs {
+    while list.len(rows) < list.len(jobs) {
         match task.next(mut pending, Never) {
             Done(_, Ok(take run)) => {
+                let mut again: Option[MineJob] = None
                 if run.job.portable {
+                    let box = clone(run.job.box)
+                    if let Some(i) = list.position(
+                        running,
+                        fn(x: String) -> bool {
+                            x == box
+                        },
+                    ) {
+                        let _ = list.remove(mut running, i)
+                    }
+                    if run.reserved {
+                        list.push(mut barred, clone(box))
+                        let w = work_case(plan, run.job.id)?
+                        let mut open: List[String] = []
+                        for other in planned.fanout.available_hosts {
+                            if let Some(m) = map.get(machines, other) {
+                                if !list.contains(barred, other) && accepts(m, w) {
+                                    list.push(mut open, clone(other))
+                                }
+                            }
+                        }
+                        let mut queued = clone(running)
+                        for x in waiting {
+                            list.push(mut queued, clone(x.box))
+                        }
+                        if let Some(target) = shortest_queue(open, queued) {
+                            if let Some(m) = map.get(machines, target) {
+                                if let Ok(take j) = moved(run.job, target, m) {
+                                    again = Some(take j)
+                                }
+                            }
+                        }
+                    }
                     let next = list.position(
                         waiting,
                         fn(x: MineJob) -> bool {
-                            x.box == run.job.box
+                            x.box == box
                         },
                     )
                     if let Some(i) = next {
-                        let _ = task.add(
-                            mut pending,
-                            task.spawn(
-                                env.tasks,
-                                bytes 33554432,
-                                clone(env),
-                                list.remove(mut waiting, i),
-                                remote_run,
-                            ),
-                        )
+                        list.push(mut running, clone(box))
+                        start(env, mut pending, list.remove(mut waiting, i))
                     }
+                }
+                if let Some(j) = again {
+                    if list.contains(running, j.box) {
+                        list.push(mut waiting, clone(j))
+                    } else {
+                        list.push(mut running, clone(j.box))
+                        start(env, mut pending, j)
+                    }
+                    continue
                 }
                 let w = work_case(plan, run.job.id)?
                 let row = finish_mine(env, d, run, w)
