@@ -286,7 +286,8 @@ static std::optional<unsigned> bucket_shift(const Graph &g) {
         degrees += degree ? 32 - __builtin_clz(degree) : 0;
     }
     weights = std::min(weights, (least + 3) * count) + 2 * count;
-    return weights > degrees ? (weights - degrees) / count : 0;
+    // A cost has 64 bits, and heavy arcs to vertices without arcs would leave out more.
+    return weights > degrees ? std::min<size_t>((weights - degrees) / count, 63) : 0;
 }
 
 // Without a shift each bucket is one cost, and its vertices settle in order of ID. That is only
