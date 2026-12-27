@@ -113,7 +113,7 @@ fn cancel_completions(ctx: u64, p: u64) noalloc {
 fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join noalloc {
     let word = rt.stack_alloc(32, 8)
     rt.store64(word + 24, ctx)
-    let ticket = rt.stack_alloc(24, 8)
+    let ticket = rt.stack_alloc(bytes[ClockTicket], 8)
     let timed = wait && rt.load64(args + 16) != 0
     let clock = if timed {
         rt.load64(args + 24)
@@ -126,8 +126,10 @@ fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join n
         0xffffffffffffffff
     }
     let virtual = pin_timer(ctx, clock)
-    if virtual != 0 {
-        arm(virtual, ticket, deadline, 0)
+    let mark = if virtual != 0 {
+        arm(ctx, virtual, ticket, deadline, false)
+    } else {
+        0
     }
     let cx = rt.borrow(DirectContext, ctx)
     let mutex = task_lock(cx.root)
@@ -155,8 +157,6 @@ fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join n
             t = detach_completion(p, slot)
         } else if set.count == 0 {
             result.kind = 4u8
-        } else if virtual != 0 && clock_withdrawn(virtual) {
-            result.status = 2u8
         } else if expired {
             result.kind = 5u8
         } else if wait {
@@ -166,7 +166,7 @@ fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join n
         }
         unlock(mutex)
         if waiting {
-            park_predicate(ctx, word, virtual, deadline)
+            park_predicate(ctx, word, mark, deadline)
         }
     }
     if virtual != 0 {
@@ -177,8 +177,6 @@ fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join n
         result = consume(ctx, t, rt.load64(args + 40), false)
     } else if result.status == 1u8 {
         result.status = hirsel_core_poll_cancel(ctx, site)
-    } else if result.status == 2u8 {
-        result.status = bounds(ctx, site)
     }
     result
 }
@@ -196,7 +194,7 @@ fn clock_wait(
     if p == 0 && (handle != 3 || !granted(ctx, handle)) {
         Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
     } else {
-        let ticket = rt.stack_alloc(24, 8)
+        let ticket = rt.stack_alloc(bytes[ClockTicket], 8)
         let word = rt.stack_alloc(24, 8)
         rt.zero(word, 24)
         let op = if wall {
@@ -215,10 +213,10 @@ fn clock_wait(
         } else {
             at
         }
-        if p != 0 && !wall {
-            arm(p, ticket, at, 0)
-        } else if p != 0 {
-            watch_enter(rt.borrow(DirectContext, ctx).root)
+        let mark = if p != 0 {
+            arm(ctx, p, ticket, at, wall)
+        } else {
+            0
         }
         let mut r = outcome(0, 0, 0u8)
         if p == 0 {
@@ -233,20 +231,20 @@ fn clock_wait(
                     r.status = hirsel_core_poll_cancel(ctx, site)
                 }
                 waiting = false
-            } else if p != 0 && clock_withdrawn(p) {
-                r.status = bounds(ctx, site)
-                waiting = false
+            } else if p != 0 {
+                let ended = clock_ended(ticket)
+                if ended == 0 {
+                    park_predicate(ctx, word, mark, at)
+                } else {
+                    if ended == 2 {
+                        r.status = bounds(ctx, site)
+                    }
+                    waiting = false
+                }
             } else {
-                let before = rt.atomic_load64(activity(ctx), Acquire)
                 let now = sleep_sample(ctx, p, handle, op, at)
                 if now >= until {
                     waiting = false
-                } else if p != 0 && !wall {
-                    // Advancing or withdrawing the clock wakes its sleepers.
-                    park_predicate(ctx, word, p, at)
-                } else if p != 0 {
-                    // Only the supplied hand can advance this clock.
-                    internal_wait(ctx, before)
                 } else if test_sim(ctx) != 0 {
                     park_word(
                         ctx,
@@ -274,10 +272,8 @@ fn clock_wait(
         if p == 0 {
             tape_sleep_done(ctx, r.error, r.status)
         }
-        if p != 0 && !wall {
+        if p != 0 {
             retire(p, ticket)
-        } else if p != 0 {
-            watch_exit(rt.borrow(DirectContext, ctx).root)
         }
         hirsel_core_provider_unpin(p)
         r
@@ -403,7 +399,7 @@ fn run_one(q: u64) -> bool noalloc {
         0
     } else {
         if sim == 0 {
-            take_turn(q, head, clock)
+            next_turn(q, take_turn(q, head, clock))
         } else {
             test_choose(sim, q)
         }
