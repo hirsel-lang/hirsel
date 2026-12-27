@@ -64,11 +64,21 @@ type Turned {
     stores: List[HeldWord]
 }
 
-// `from + scale * count + offset`, with `from` a value the loop leaves alone or PR_NONE.
+// `from + scale * count + offset`, with `from` a value the loop leaves alone or PR_NONE. Where
+// `cursor` names a parameter of the head, `scale` counts turns instead, on top of what that
+// parameter starts with.
 type Line: plain {
     from: u64,
+    cursor: u64,
     scale: u64,
     offset: u64
+}
+
+// Parameter `at` of a loop's head, `word`, that every way back raises by `step`.
+type Rising: plain {
+    at: u64,
+    word: u64,
+    step: u64
 }
 
 // That `line`, where the count is greatest, is at most `limit`.
@@ -3929,6 +3939,7 @@ type Front {
     // The parameters of the block being written, and those the loop starts with.
     opening: ir.Range,
     params: List[ir.ValueId],
+    rising: List[Rising],
     // The greatest count, and in a task the limit the copy's head tests for it.
     last: u64,
     bound: u64,
@@ -3997,6 +4008,7 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
         tested: ir.empty_list(),
         opening: ir.Range(start: 0, len: 0),
         params: ir.empty_list(),
+        rising: ir.empty_list(),
         last: PR_NONE,
         bound: PR_NONE,
         floor: 0,
@@ -4013,6 +4025,31 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
     )
     ir.fill(mut g.moved, int.widen(b.values), PR_NONE)
     g
+}
+
+fn rising_words(b: ir.Body, s: Sums, q: Turning, c: Counted) -> List[Rising] {
+    let mut out: List[Rising] = ir.empty_list()
+    let FixedStep(_) = c.step else {
+        return take out
+    }
+    let params = b.blocks[q.head].params
+    for i in 0u64 .. int.widen(params.len) {
+        let word = ir.value_name(b.pool[int.widen(params.start) + i])
+        let mut step = 0u64
+        for e in q.back {
+            let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + i])
+            let by = s.offset[next]
+            if s.root[next] != word || by == 0 || by > LOOP_REACH || step != 0 && by != step {
+                step = 0
+                break
+            }
+            step = by
+        }
+        if step != 0 && word != c.count {
+            ir.push(mut out, Rising(at: i, word: word, step: step))
+        }
+    }
+    take out
 }
 
 fn saved_tests(b: ir.Body, q: Turning, settled: List[Option[bool]]) -> u64 {
@@ -4043,6 +4080,7 @@ fn try_split(
     ir.fill(mut settled, list.len(b.insts), None)
     let head = b.blocks[q.head]
     let mut g = fresh_front(b, q)
+    g.rising = rising_words(b, s, q, c)
     if list.len(q.into) == 1 {
         let known = reached(b, f, s, f.src[q.into[0]], mut g.held)
         g.known = take known
@@ -4162,10 +4200,14 @@ fn try_split(
     if c.wraps {
         match c.step {
             FixedStep(step) => {
-                owe(mut g, Line(from: PR_NONE, scale: 1, offset: step + c.lead), PR_NONE)
+                owe(
+                    mut g,
+                    Line(from: PR_NONE, cursor: PR_NONE, scale: 1, offset: step + c.lead),
+                    PR_NONE,
+                )
             }
             InvariantStep(step_val) => {
-                owe(mut g, Line(from: step_val, scale: 1, offset: c.lead), PR_NONE)
+                owe(mut g, Line(from: step_val, cursor: PR_NONE, scale: 1, offset: c.lead), PR_NONE)
             }
         }
     }
@@ -4972,7 +5014,7 @@ fn line_of(
         bounds,
     ) = view s
         .bounds && option.is_none(line) && v < list.len(bounds.top) && bounds.top[v] <= LOOP_REACH {
-        return Some(Line(from: PR_NONE, scale: 0, offset: bounds.top[v]))
+        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: bounds.top[v]))
     }
     line
 }
@@ -4987,7 +5029,7 @@ fn counted_line(
     depth: u64,
 ) -> Option[Line] {
     if let InvariantStep(step_val) = c.step && v == step_val {
-        return Some(Line(from: step_val, scale: 0, offset: 0))
+        return Some(Line(from: step_val, cursor: PR_NONE, scale: 0, offset: 0))
     }
     let root = s.root[v]
     let offset = s.offset[v]
@@ -4995,13 +5037,18 @@ fn counted_line(
         return None
     }
     if root == PR_NONE {
-        return Some(Line(from: PR_NONE, scale: 0, offset: offset))
+        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: offset))
     }
     if root == c.count {
-        return Some(Line(from: PR_NONE, scale: 1, offset: offset))
+        return Some(Line(from: PR_NONE, cursor: PR_NONE, scale: 1, offset: offset))
     }
     if steady(b, s, u, g, root, LOOP_DEPTH) {
-        return Some(Line(from: front_name(u, g, root), scale: 0, offset: offset))
+        return Some(Line(from: front_name(u, g, root), cursor: PR_NONE, scale: 0, offset: offset))
+    }
+    for x in g.rising {
+        if x.word == root {
+            return Some(Line(from: PR_NONE, cursor: x.at, scale: x.step, offset: offset))
+        }
     }
     if depth == 0 || u.def[root] == PR_NONE {
         return None
@@ -5015,19 +5062,32 @@ fn counted_line(
     let p = line_of(b, s, u, c, g, ir.value_name(l), depth - 1)?
     let r = line_of(b, s, u, c, g, ir.value_name(x), depth - 1)?
     let mut line = p
+    let counts = p.cursor == PR_NONE && r.cursor == PR_NONE
     match op {
-        ir.Add if p.from == PR_NONE || r.from == PR_NONE => {
+        // A line has one scale, over turns or over the count.
+        ir.Add if (p.from == PR_NONE || r.from == PR_NONE)
+            && (counts || p.scale == 0 || r.scale == 0) => {
             if p.from == PR_NONE {
                 line.from = r.from
+            }
+            if p.cursor == PR_NONE {
+                line.cursor = r.cursor
             }
             line.scale = p.scale + r.scale
             line.offset = p.offset + r.offset
         }
-        ir.Mul if p.from == PR_NONE && r.from == PR_NONE && (p.scale == 0 || r.scale == 0) => {
+        ir.Mul if counts
+            && p.from == PR_NONE
+            && r.from == PR_NONE
+            && (p.scale == 0 || r.scale == 0) => {
             line.scale = p.scale * r.offset + r.scale * p.offset
             line.offset = p.offset * r.offset
         }
-        ir.Shl if p.from == PR_NONE && r.from == PR_NONE && r.scale == 0 && r.offset < 16 => {
+        ir.Shl if counts
+            && p.from == PR_NONE
+            && r.from == PR_NONE
+            && r.scale == 0
+            && r.offset < 16 => {
             line.scale = p.scale << r.offset
             line.offset = p.offset << r.offset
         }
@@ -5071,7 +5131,12 @@ fn bound_of(
             && s.root[sub] == PR_NONE
             && s.offset[sub] > 0
             && s.offset[sub] <= LOOP_REACH {
-            return Some((Line(from: PR_NONE, scale: 0, offset: 0), PR_NONE, true, s.offset[sub]))
+            return Some((
+                Line(from: PR_NONE, cursor: PR_NONE, scale: 0, offset: 0),
+                PR_NONE,
+                true,
+                s.offset[sub],
+            ))
         }
         return None
     }
@@ -5222,7 +5287,7 @@ fn bound_by(
 }
 
 fn same_line(x: Line, y: Line) -> bool {
-    x.from == y.from && x.scale == y.scale
+    x.from == y.from && x.cursor == y.cursor && x.scale == y.scale
 }
 
 // Whether a bound in `all` implies that `line` is at most `limit`, PR_NONE being any word.
@@ -5289,19 +5354,38 @@ fn test_due(b: ir.Body, s: Sums, u: Turned, c: Counted, mut g: Front, mut w: ir.
                 }
                 room = front_word(mut w, mut g, ir.Sub, room, from)
             }
+            let mut last = g.last
+            if line.cursor != PR_NONE {
+                let start = ir.value_name(g.params[line.cursor])
+                front_require(mut w, mut g, start, room)
+                room = front_word(mut w, mut g, ir.Sub, room, start)
+                last = last_turn(c, mut g, mut w)
+            }
             if line.scale == 1 {
-                let last = g.last
                 front_require(mut w, mut g, last, room)
             } else if line.scale > 1 {
                 let scale = front_constant(mut w, mut g, line.scale)
                 let most = front_constant(mut w, mut g, int.wrapping_sub(0, 1) / line.scale)
-                let last = g.last
                 front_require(mut w, mut g, last, most)
                 let reach = front_word(mut w, mut g, ir.Mul, last, scale)
                 front_require(mut w, mut g, reach, room)
             }
             ir.push(mut g.tested, x)
         }
+    }
+}
+
+// How many turns come before the one that takes the greatest count.
+fn last_turn(c: Counted, mut g: Front, mut w: ir.Body) -> u64 {
+    let last = g.last
+    let count = ir.value_name(g.params[c.at])
+    let span = front_word(mut w, mut g, ir.Sub, last, count)
+    match c.step {
+        FixedStep(step) if step > 1 => {
+            let by = front_constant(mut w, mut g, step)
+            front_word(mut w, mut g, ir.Div, span, by)
+        }
+        FixedStep(_) | InvariantStep(_) => span,
     }
 }
 
