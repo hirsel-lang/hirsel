@@ -252,37 +252,75 @@ fn model_call(
 }
 
 fn law_verdict(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
-    if l.model_engine == 1 || l.model_engine == 3 {
-        model_verdict(mut l, r)
-    } else if l.model_engine == PROP_ALL || l.model_engine == PROP_SAMPLED {
-        prop_verdict(m, c, mut l, r)
+    let model = l.model_engine == 1 || l.model_engine == 3
+    if !model && l.model_engine != PROP_ALL && l.model_engine != PROP_SAMPLED {
+        return
+    }
+    // A body with a hidden result has already stored it there and returns no values.
+    let n = if !list.is_empty(r) {
+        list.len(r)
+    } else if l.out != check.NONE {
+        words(m, c, l.result)
+    } else {
+        0u64
+    }
+    if model {
+        model_verdict(mut l, r, n)
+    } else {
+        prop_verdict(m, c, mut l, r, n)
+    }
+}
+
+// Word `k` of an engine's result, from its values or from the caller's destination.
+fn verdict_word(mut l: Lower, r: List[ir.ValueId], k: u64) -> ir.ValueId {
+    if list.is_empty(r) {
+        let from = ir.ValueId(id: l.out)
+        read_word(mut l, from, ir.narrow(k))
+    } else {
+        r[k]
     }
 }
 
 // An Outcome or AllOutcome as [tag, a, b]: the payload's first two words, or
-// for Falsified the Found's cases and its FailureClass tag. A layout this
-// cannot read writes nothing, and the runner reports the site unobserved.
-fn prop_verdict(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
-    let falsified = if l.model_engine == PROP_ALL {
-        3u32
+// for Falsified the Found's cases and its FailureClass tag. A variant with one
+// payload word leaves b zero. A layout this cannot read writes nothing, and the
+// runner reports the site unobserved.
+fn prop_verdict(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    r: List[ir.ValueId],
+    n: u64,
+) {
+    let (falsified, single) = if l.model_engine == PROP_ALL {
+        (3u32, 2u64)
     } else {
-        2u32
+        (2u32, 0u64)
     }
     let payload = types.payload(m, c.tys, c.field_ty, l.result, falsified)
-    if list.len(payload) != 1 {
+    if list.len(payload) != 1 || list.len(types.payload(m, c.tys, c.field_ty, payload[0], 0)) <= 7 {
         return
     }
     let cases = 1 + offset_of(m, c, payload[0], 2)
     let class = 1 + offset_of(m, c, payload[0], 7)
-    if list.len(r) <= class || list.len(r) < 3 {
+    if n <= class || n < 3 {
         return
     }
+    let tag = verdict_word(mut l, r, 0)
+    let first = verdict_word(mut l, r, 1)
+    let second = verdict_word(mut l, r, 2)
+    let found_cases = verdict_word(mut l, r, cases)
+    let found_class = verdict_word(mut l, r, class)
     let marker = constant(mut l, VERDICT_RECORD)
-    let tag = constant(mut l, int.widen(falsified))
-    let found = compare(mut l, ir.Eq, types.U64, r[0], tag)
-    let a = select(mut l, found, r[cases], r[1])
-    let b = select(mut l, found, r[class], r[2])
-    observe_words(mut l, [marker, r[0], a, b])
+    let zero = constant(mut l, 0)
+    let falsified_tag = constant(mut l, int.widen(falsified))
+    let single_tag = constant(mut l, single)
+    let found = compare(mut l, ir.Eq, types.U64, tag, falsified_tag)
+    let short = compare(mut l, ir.Eq, types.U64, tag, single_tag)
+    let a = select(mut l, found, found_cases, first)
+    let rest = select(mut l, short, zero, second)
+    let b = select(mut l, found, found_class, rest)
+    observe_words(mut l, [marker, tag, a, b])
 }
 
 fn model_witnesses(mut l: Lower, witnesses: ir.ValueId) {
@@ -314,17 +352,31 @@ fn model_witnesses(mut l: Lower, witnesses: ir.ValueId) {
 }
 
 // Read only the active variant. Stats is (states, edges, depth, witnessed,
-// examples), and Failure begins with Kind, tape and depth.
-fn model_verdict(mut l: Lower, r: List[ir.ValueId]) {
+// examples), and Failure begins with Kind, tape and depth. A layout too short
+// for its engine writes nothing, and the runner reports the site unobserved.
+fn model_verdict(mut l: Lower, r: List[ir.ValueId], n: u64) {
+    let conforms = l.model_engine == 3
+    let last = if conforms {
+        3u64
+    } else {
+        6u64
+    }
+    if n <= last {
+        return
+    }
     let marker = constant(mut l, VERDICT_RECORD)
     let zero = constant(mut l, 0)
     let one_c = constant(mut l, 1)
-    let first = compare(mut l, ir.Eq, types.U64, r[0], zero)
-    let second = compare(mut l, ir.Eq, types.U64, r[0], one_c)
-    if l.model_engine == 3 {
-        let reason = select(mut l, second, r[3], r[2])
+    let tag = verdict_word(mut l, r, 0)
+    let first = compare(mut l, ir.Eq, types.U64, tag, zero)
+    let second = compare(mut l, ir.Eq, types.U64, tag, one_c)
+    if conforms {
+        let entry = verdict_word(mut l, r, 1)
+        let limit = verdict_word(mut l, r, 2)
+        let diverged = verdict_word(mut l, r, 3)
+        let reason = select(mut l, second, diverged, limit)
         let detail = select(mut l, first, zero, reason)
-        observe_words(mut l, [marker, r[0], r[1], detail])
+        observe_words(mut l, [marker, tag, entry, detail])
         return
     }
     let stats = block(mut l, 0)
@@ -333,12 +385,19 @@ fn model_verdict(mut l: Lower, r: List[ir.ValueId]) {
     let has_stats = wrap(mut l, ir.BitOr, first, second)
     branch(mut l, has_stats, stats, failure)
     l.cur = Some(failure)
-    observe_words(mut l, [marker, r[0], r[4], r[1]])
+    let depth = verdict_word(mut l, r, 4)
+    let kind = verdict_word(mut l, r, 1)
+    observe_words(mut l, [marker, tag, depth, kind])
     jump0(mut l, done)
     l.cur = Some(stats)
-    let limit = select(mut l, first, zero, r[6])
-    observe_words(mut l, [marker, r[0], r[1], r[2], r[3], limit])
-    model_witnesses(mut l, r[4])
+    let states = verdict_word(mut l, r, 1)
+    let edges = verdict_word(mut l, r, 2)
+    let reached = verdict_word(mut l, r, 3)
+    let witnessed = verdict_word(mut l, r, 4)
+    let which = verdict_word(mut l, r, 6)
+    let limit = select(mut l, first, zero, which)
+    observe_words(mut l, [marker, tag, states, edges, reached, limit])
+    model_witnesses(mut l, witnessed)
     jump0(mut l, done)
     l.cur = Some(done)
 }
