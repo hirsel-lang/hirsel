@@ -2389,6 +2389,175 @@ fn typed_return_call(
     called
 }
 
+// The slot word `id` names, following a pointer to a slot this block or the entry located.
+fn typed_slot_at(l: Lower, ptrs: Map[u32, u32], id: ir.AddressId) -> Option[u32] {
+    let a = l.addresses[int.widen(id.id)]
+    if a.steps.len > 1 {
+        return None
+    }
+    let mut field = 0u32
+    if a.steps.len == 1 {
+        let ir.Field(j) = l.steps[int.widen(a.steps.start)] else {
+            return None
+        }
+        field = j
+    }
+    let slot = if let ir.SlotBase(at) = a.base {
+        at.id
+    } else if let ir.ValueBase(v) = a.base {
+        ir.map_get(ptrs, v.id)?
+    } else {
+        return None
+    }
+    if field > slot {
+        return None
+    }
+    Some(slot - field)
+}
+
+// The words of the header at `ptr` when this block has just stored all of them in a slot of
+// their own.
+fn typed_fresh_header(l: Lower, ptr: ir.ValueId) -> Option[List[ir.ValueId]] {
+    let cur: u64 = int.widen(l.cur?)
+    let mut ptrs: Map[u32, u32] = map.new()
+    let mut held: Map[u32, u32] = map.new()
+    for k in [0u64, cur] {
+        held = map.new()
+        for inst in l.drafts[k].insts {
+            match inst {
+                ir.Locate(result: v, address: id) => {
+                    if let Some(slot) = typed_slot_at(l, ptrs, id) {
+                        ir.map_insert(mut ptrs, v.id, slot)
+                    }
+                },
+                ir.Read(result: v, address: id) => {
+                    if let Some(slot) = typed_slot_at(l, ptrs, id) {
+                        if let Some(word) = ir.map_get(held, slot) {
+                            if let Some(to) = ir.map_get(ptrs, word) {
+                                ir.map_insert(mut ptrs, v.id, to)
+                            }
+                        }
+                    }
+                },
+                ir.Store(address: id, value: v) => {
+                    if let Some(slot) = typed_slot_at(l, ptrs, id) {
+                        ir.map_insert(mut held, slot, v.id)
+                    } else {
+                        held = map.new()
+                    }
+                },
+                ir.Drop(..) | ir.Call(..) => {
+                    held = map.new()
+                },
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Tick(..) => {},
+            }
+        }
+    }
+    let top = ir.map_get(ptrs, ptr.id)?
+    if top < 2 || !list.contains(l.slot_groups, (top - 2, 3)) {
+        return None
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for j in 0u32 .. 3 {
+        ir.push(mut out, ir.ValueId(id: ir.map_get(held, top - j)?))
+    }
+    Some(take out)
+}
+
+// Return `r`. A view whose header this block just made is written to the caller's room from its
+// words, since a copy would load them back before the processor can forward the stores.
+fn typed_return(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
+    if l.view_out != check.NONE && list.is_empty(l.inline_loans) && list.len(r) == 1 {
+        let headers = headers_for(m, c, l.result, l.returns == ANCHORED)
+        if list.len(headers) == 1 && list.is_empty(headers[0].tags) {
+            if let Some(ws) = typed_fresh_header(l, r[0]) {
+                let room = l.view_out
+                let dest = ir.ValueId(id: room)
+                store_words(mut l, dest, 0, ws)
+                l.view_out = check.NONE
+                ret(m, c, mut l, [dest])
+                l.view_out = room
+                return
+            }
+        }
+    }
+    ret(m, c, mut l, r)
+}
+
+// Give each arm that ends in a return of whole copies its own copy of it, so the arm that made a
+// view's header can return the words it wrote.
+fn typed_return_arms(mut f: source.closed_ops.TypedBody) {
+    for k in 0u64 .. list.len(f.blocks) {
+        let Jump(e) = f.blocks[k].term else {
+            continue
+        }
+        let to: u64 = int.widen(e.target)
+        if to == k || list.is_empty(f.blocks[k].insts) || !typed_copy_return(f, to) {
+            continue
+        }
+        let args = clone(e.args)
+        let params = clone(f.blocks[to].params)
+        for j in 0u64 .. list.len(f.blocks[to].insts) {
+            let Copy(dst, src, CopyWhole, overlap, raw) = f.blocks[to].insts[j] else {
+                continue
+            }
+            let dst = typed_arm_address(mut f, params, args, dst)
+            let src = typed_arm_address(mut f, params, args, src)
+            ir.push(mut f.blocks[k].insts, Copy(dst, src, CopyWhole, overlap, raw))
+            let site = f.inst_sites[to][j]
+            ir.push(mut f.inst_sites[k], site)
+        }
+        f.blocks[k].term = Return(ir.empty_list())
+        f.term_sites[k] = f.term_sites[to]
+    }
+}
+
+fn typed_arm_address(
+    mut f: source.closed_ops.TypedBody,
+    params: List[u32],
+    args: List[u32],
+    at: u32,
+) -> u32 {
+    let mut a = clone(f.addresses[int.widen(at)])
+    for i in 0u64 .. list.len(params) {
+        if a.base_kind == 1 && params[i] == a.base_id {
+            a.base_id = args[i]
+            let id: u32 = ir.narrow(list.len(f.addresses))
+            ir.push(mut f.addresses, take a)
+            return id
+        }
+    }
+    at
+}
+
+// Whether block `k` only copies whole slots or pointees and returns, which defines nothing.
+fn typed_copy_return(f: source.closed_ops.TypedBody, k: u64) -> bool {
+    let b = view f.blocks[k]
+    let Return(xs) = b.term else {
+        return false
+    }
+    if !list.is_empty(xs) || list.len(b.insts) > 2 {
+        return false
+    }
+    for inst in b.insts {
+        let Copy(dst, src, CopyWhole, _, _) = inst else {
+            return false
+        }
+        for at in [dst, src] {
+            let a = view f.addresses[int.widen(at)]
+            if a.base_kind > 1 || !list.is_empty(a.steps) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 fn typed_output_copy(f: source.closed_ops.TypedBody, k: u64, dst: u32) -> bool {
     let Return(xs) = f.blocks[k].term else {
         return false
@@ -3217,7 +3386,7 @@ fn project_typed(
                         result = typed_words(mut l, p, result_words)
                     }
                     if list.is_empty(l.exits) {
-                        ret(module, checked, mut l, result)
+                        typed_return(module, checked, mut l, result)
                     } else {
                         leave_embedded(module, checked, mut l, result)
                     }
@@ -3671,7 +3840,7 @@ fn typed_function(
     }
     let view_ptr = l.view_ptr && list.is_empty(l.exits)
     let (
-        take native,
+        mut native,
         take from,
     ) = match typed_input(m, c, mut l.program, index, view_ptr, mut trace) {
         Ok(take pair) => take pair,
@@ -3758,6 +3927,13 @@ fn typed_function(
         && !list.is_empty(l.inline_loans)
         && !typed_lends_frame(m, c, mut l.program, native, index, kept) {
         l.inline_loans = ir.empty_list()
+    }
+    if l.view_out != check.NONE
+        && list.is_empty(l.exits)
+        && list.is_empty(l.inline_loans)
+        && !list.is_empty(native.body.inst_sites)
+        && option.is_none(trace) {
+        typed_return_arms(mut native.body)
     }
     let mut transferred: List[(u64, u64)] = ir.empty_list()
     let mut outside = list.len(l.scope)
