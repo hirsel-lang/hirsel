@@ -1,0 +1,301 @@
+const CHILD: u64 = 25165824
+
+const OPS: u64 = 1048576
+
+const BATCH: u64 = 64
+
+fn advance(x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+}
+
+fn block(n: u64, x: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    list.fill(mut b, n, int.truncate(x >> 32))
+    b[n - 1] = int.truncate(x >> 48)
+    b
+}
+
+fn readback(b: Bytes) -> u64 {
+    let n = list.len(b)
+    if n == 0 {
+        return 0
+    }
+    n * 65536 + int.widen(b[0]) * 256 + int.widen(b[n - 1])
+}
+
+fn churn(id: u64, larson: bool) -> u64 {
+    let count = if larson {
+        5000u64
+    } else {
+        10000u64
+    }
+    let mut slots: List[Bytes] = list.with_capacity(count)
+    let mut x = 4141 + id
+    for _ in 0u64 .. count {
+        x = advance(x)
+        if larson || x >> 63 == 0 {
+            list.push(mut slots, block(8 + (x >> 16) % 992, x))
+        } else {
+            list.push(mut slots, list.new())
+        }
+    }
+    let mut sum = 0u64
+    for _ in 0u64 .. OPS {
+        x = advance(x)
+        let r = x >> 24
+        let i = if larson {
+            r % count
+        } else if x % 5 == 0 {
+            2000 + r % 8000
+        } else {
+            r % 2000
+        }
+        let occupied = !list.is_empty(slots[i])
+        if occupied {
+            sum += readback(slots[i])
+            drop(list.set(mut slots, i, list.new()))
+        }
+        if larson || !occupied {
+            let n = if larson {
+                8 + (x >> 8) % 992
+            } else {
+                let base = 8u64 << int.truncate((x >> 8) % 9)
+                base + ((x >> 12) & (base - 1))
+            }
+            drop(list.set(mut slots, i, block(n, x)))
+        }
+    }
+    for b in slots {
+        sum += readback(b)
+    }
+    sum
+}
+
+fn scratch(id: u64, take initial: Shared[Bytes]) -> u64 {
+    let mut sum = readback(initial)
+    drop(take initial)
+    for i in 0u64 .. 16384u64 {
+        let mut b = block(16, advance(id + i))
+        let mut k = 0u64
+        for _ in 0u64 .. 4096u64 {
+            let v = int.wrapping_add(b[k], 1u8)
+            b[k] = v
+            k = int.widen(v & 15u8)
+        }
+        sum += readback(b) + k
+    }
+    sum
+}
+
+type Batch: shareable + cross {
+    rows: Inline[Inline[Bytes, 8], 8]
+}
+
+fn row(x: u64) -> Inline[Bytes, 8] {
+    [
+        block(64, advance(x)),
+        block(64, advance(x + 1)),
+        block(64, advance(x + 2)),
+        block(64, advance(x + 3)),
+        block(64, advance(x + 4)),
+        block(64, advance(x + 5)),
+        block(64, advance(x + 6)),
+        block(64, advance(x + 7)),
+    ]
+}
+
+fn batch(x: u64) -> Batch {
+    Batch(
+        rows: [
+            row(x),
+            row(x + 8),
+            row(x + 16),
+            row(x + 24),
+            row(x + 32),
+            row(x + 40),
+            row(x + 48),
+            row(x + 56),
+        ],
+    )
+}
+
+fn consume(blocks: Batch) -> u64 {
+    let mut sum = 0u64
+    for i in 0u64 .. 8u64 {
+        for j in 0u64 .. 8u64 {
+            sum += readback(blocks.rows[i][j])
+        }
+    }
+    sum
+}
+
+fn producer(id: u64, take tx: Client[Shared[Batch]]) -> u64 waits {
+    for i in 0u64 .. (2 * OPS / BATCH) {
+        result.unwrap(conn.send(tx, shared.new(batch(id * OPS + i * BATCH))))
+    }
+    0
+}
+
+fn consumer(take ready: Client[Client[Shared[Batch]]]) -> u64 waits {
+    let mut sum = 0u64
+    let (tx, rx) = result.unwrap(conn.new::[Shared[Batch]](4, bytes 0))
+    result.unwrap(conn.send(ready, take tx))
+    for _ in 0u64 .. (2 * OPS / BATCH) {
+        sum += consume(result.unwrap(conn.receive(rx)))
+    }
+    sum
+}
+
+fn serial() -> u64 {
+    let mut sum = 0u64
+    for i in 0u64 .. (OPS / BATCH) {
+        sum += consume(batch(i * BATCH))
+    }
+    sum
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn round(name: String, n: u64, t: Tasks, c: Cores) -> u64 waits {
+    let mut pending = result.unwrap(task.set::[u64](n))
+    for id in 0u64 .. n {
+        if name == "xmalloc" && n > 1 {
+            if id % 2 == 0 {
+                let (ready, back) = result.unwrap(conn.new::[Client[Shared[Batch]]](1, bytes 0))
+                let _ = task.add(
+                    mut pending,
+                    task.spawn_unit_on(t, c, bytes CHILD, take ready, consumer),
+                )
+                let tx = result.unwrap(conn.receive(back))
+                let _ = task.add(
+                    mut pending,
+                    task.spawn_unit_on(t, c, bytes CHILD, id, take tx, producer),
+                )
+            }
+        } else {
+            let worker = match name {
+                "alloc-test"
+                    | "larson" => task.spawn_unit_on(
+                    t,
+                    c,
+                    bytes CHILD,
+                    id,
+                    name == "larson",
+                    churn,
+                ),
+                "cache-scratch" => task.spawn_unit_on(
+                    t,
+                    c,
+                    bytes CHILD,
+                    id,
+                    shared.new(block(16, id)),
+                    scratch,
+                ),
+                "xmalloc" => task.spawn_unit_on(t, c, bytes CHILD, serial),
+                _ => fail("unknown workload"),
+            }
+            let _ = task.add(mut pending, take worker)
+        }
+    }
+    let mut sum = 0u64
+    for _ in 0u64 .. n {
+        let Done(_, Ok(value)) = task.next(mut pending, Never) else {
+            fail("worker failed")
+        }
+        sum += value
+    }
+    sum
+}
+
+fn ops(name: String, n: u64) -> u64 {
+    if name == "cache-scratch" {
+        n * 16384 * 4096
+    } else {
+        n * OPS
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("WORKLOAD THREADS ROUNDS check|time [DIR]")
+    }
+    let n: u64 = int.parse(text) ?=> |_| "number"
+    Ok(n)
+}
+
+fn run(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(name) = args.get(argv, 0) else {
+        return Error("WORKLOAD THREADS ROUNDS check|time [DIR]")
+    }
+    let n = number(argv, 1)?
+    let rounds = number(argv, 2)?
+    if n != 1 && n != 4 && n != 8 && n != 16 {
+        return Error("THREADS is 1, 4, 8 or 16")
+    }
+    let mut dir: Option[String] = None
+    if let Some(at) = args.get(argv, 4) {
+        if result.is_ok(std.dir.stat(d, "\(at)/perf.ctl")) {
+            dir = Some(clone(at))
+        }
+    }
+    if let Some(at) = dir {
+        toggle(d, at, "enable\n")?
+    }
+    let start = host.mono_ns(clock)
+    let mut sum = 0u64
+    for _ in 0u64 .. rounds {
+        sum += round(name, n, t, c)
+    }
+    let ns = host.mono_ns(clock) - start
+    if let Some(at) = dir {
+        toggle(d, at, "disable\n")?
+    }
+    let shown = if args.get(argv, 3) == Some("check") {
+        0u64
+    } else {
+        ns
+    }
+    let counts = "\"ops\":\(rounds * ops(name, n))"
+    stdout.write(out, "{\(counts),\"digest\":\"\(sum)\",\"kernel_ns\":\(shown)}\n") ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Cores,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, t, c, clock, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

@@ -1,0 +1,281 @@
+fn pattern_byte(tag: u64, idx: u64) -> u8 {
+    int.truncate(
+        int.wrapping_add(int.wrapping_mul(tag, 131u64), int.wrapping_mul(idx, 17u64)) ^ 0x5au64,
+    )
+}
+
+fn stamped_block(size: u64, tag: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(mut b, pattern_byte(tag, i))
+    }
+    take b
+}
+
+fn verify_block(b: Bytes, expected_len: u64, tag: u64) {
+    assert(list.len(b) == expected_len)
+    for i in 0u64 .. expected_len {
+        assert(b[i] == pattern_byte(tag, i))
+    }
+}
+
+@test
+fn size_class_and_alignment_integrity() {
+    let sizes: List[
+        u64,
+    ] = [
+        1,
+        2,
+        3,
+        4,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        24,
+        31,
+        32,
+        33,
+        48,
+        63,
+        64,
+        65,
+        96,
+        127,
+        128,
+        129,
+        255,
+        256,
+        257,
+        511,
+        512,
+        513,
+        1023,
+        1024,
+        1025,
+        2048,
+        4095,
+        4096,
+        4097,
+        8192,
+        16384,
+        32768,
+        65536,
+    ]
+    let n = list.len(sizes)
+
+    let mut live: List[Bytes] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut live, stamped_block(sizes[i], i + 1))
+    }
+    for i in 0u64 .. n {
+        verify_block(live[i], sizes[i], i + 1)
+    }
+
+    for i in 0u64 .. n {
+        if i % 2 == 1 {
+            let new_size = sizes[n - 1 - i]
+            drop(list.set(mut live, i, stamped_block(new_size, 1000 + i)))
+        }
+    }
+    for i in 0u64 .. n {
+        if i % 2 == 0 {
+            verify_block(live[i], sizes[i], i + 1)
+        } else {
+            verify_block(live[i], sizes[n - 1 - i], 1000 + i)
+        }
+    }
+
+    let mut u16s: List[u16] = []
+    let mut u32s: List[u32] = []
+    let mut u64s: List[u64] = []
+    for i in 0u64 .. 513u64 {
+        list.push(mut u16s, int.truncate(i * 19 + 3))
+        list.push(mut u32s, int.truncate(i * 100003 + 7))
+        list.push(mut u64s, advance(i + 99))
+    }
+    for i in 0u64 .. 513u64 {
+        assert(u16s[i] == int.truncate(i * 19 + 3))
+        assert(u32s[i] == int.truncate(i * 100003 + 7))
+        assert(u64s[i] == advance(i + 99))
+    }
+}
+
+fn overlap_churn_worker(worker_id: u64) -> u64 {
+    let slots_n = 256u64
+    let mut slots: List[Bytes] = list.with_capacity(slots_n)
+    let mut tags: List[u64] = list.with_capacity(slots_n)
+    let mut lens: List[u64] = list.with_capacity(slots_n)
+    let mut x = advance(7777u64 + worker_id * 1009u64)
+
+    for i in 0u64 .. slots_n {
+        x = advance(x)
+        let sz = 1u64 + (x >> 16) % 2048u64
+        let tag = worker_id * 1000000u64 + i
+        list.push(mut slots, stamped_block(sz, tag))
+        list.push(mut tags, tag)
+        list.push(mut lens, sz)
+    }
+
+    let mut verified = 0u64
+    for step in 0u64 .. 4096u64 {
+        x = advance(x)
+        let idx = (x >> 24) % slots_n
+        verify_block(slots[idx], lens[idx], tags[idx])
+        verified += lens[idx]
+
+        let new_sz = if step % 17 == 0 {
+            4096u64 + (x >> 12) % 8192u64
+        } else {
+            1u64 + (x >> 12) % 1024u64
+        }
+        let new_tag = worker_id * 1000000u64 + slots_n + step
+        drop(list.set(mut slots, idx, stamped_block(new_sz, new_tag)))
+        tags[idx] = new_tag
+        lens[idx] = new_sz
+
+        if step % 1024 == 1023 {
+            for k in 0u64 .. slots_n {
+                verify_block(slots[k], lens[k], tags[k])
+            }
+        }
+    }
+
+    for k in 0u64 .. slots_n {
+        verify_block(slots[k], lens[k], tags[k])
+        verified += lens[k]
+    }
+    verified
+}
+
+@test
+fn zero_overlap_concurrent_live_allocations_under_churn(t: Tasks, c: Cores) waits {
+    let workers = 4u64
+    let mut pending = result.unwrap(task.set::[u64](workers))
+    for id in 0u64 .. workers {
+        let _ = task.add(
+            mut pending,
+            task.spawn_unit_on(t, c, bytes CHILD, id, overlap_churn_worker),
+        )
+    }
+    let mut total_bytes = 0u64
+    for _ in 0u64 .. workers {
+        let Done(_, Ok(v)) = task.next(mut pending, Never) else {
+            fail("overlap churn worker failed")
+        }
+        assert(v > 0)
+        total_bytes += v
+    }
+    assert(total_bytes > 4000000)
+}
+
+type TaggedPayload: shareable + cross {
+    tag: u64,
+    expected_len: u64,
+    data: Bytes
+}
+
+fn xmalloc_verify_producer(
+    pair_id: u64,
+    count: u64,
+    take tx_batch: Client[Shared[Batch]],
+    take tx_var: Client[Shared[TaggedPayload]],
+) -> u64 waits {
+    let sizes: List[u64] = [1, 7, 16, 63, 64, 129, 512, 2049, 8192, 32768]
+    for i in 0u64 .. count {
+        let seed = pair_id * 100000u64 + i * BATCH
+        result.unwrap(conn.send(tx_batch, shared.new(batch(seed))))
+        let sz = sizes[i % list.len(sizes)]
+        let tag = pair_id * 1000000u64 + i + 1
+        result
+            .unwrap(conn.send(
+            tx_var,
+            shared.new(TaggedPayload(tag: tag, expected_len: sz, data: stamped_block(sz, tag))),
+        ))
+    }
+    count
+}
+
+fn xmalloc_verify_consumer(
+    pair_id: u64,
+    count: u64,
+    take ready: Client[(Client[Shared[Batch]], Client[Shared[TaggedPayload]])],
+) -> u64 waits {
+    let (tx_b, rx_b) = result.unwrap(conn.new::[Shared[Batch]](4, bytes 0))
+    let (tx_v, rx_v) = result.unwrap(conn.new::[Shared[TaggedPayload]](4, bytes 0))
+    result.unwrap(conn.send(ready, (take tx_b, take tx_v)))
+
+    let mut total_checked = 0u64
+    for i in 0u64 .. count {
+        let seed = pair_id * 100000u64 + i * BATCH
+        let b = result.unwrap(conn.receive(rx_b))
+        for k in 0u64 .. BATCH {
+            let x = advance(seed + k)
+            let data = b.rows[k / 8][k % 8]
+            assert(list.len(data) == 64)
+            let fill: u8 = int.truncate(x >> 32)
+            for j in 0u64 .. 63u64 {
+                assert(data[j] == fill)
+            }
+            assert(data[63] == int.truncate(x >> 48))
+            total_checked += 64
+        }
+        drop(take b)
+
+        let p = result.unwrap(conn.receive(rx_v))
+        verify_block(p.data, p.expected_len, p.tag)
+        total_checked += p.expected_len
+        drop(take p)
+    }
+    total_checked
+}
+
+@test
+fn cross_thread_xmalloc_handoff_exact_byte_integrity(t: Tasks, c: Cores) waits {
+    let pairs = 2u64
+    let count = 128u64
+    let mut pending = result.unwrap(task.set::[u64](pairs * 2))
+    for pair_id in 0u64 .. pairs {
+        let (
+            ready,
+            back,
+        ) = result
+            .unwrap(conn.new::[(Client[Shared[Batch]], Client[Shared[TaggedPayload]])](1, bytes 0))
+        let _ = task.add(
+            mut pending,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes CHILD,
+                pair_id,
+                count,
+                take ready,
+                xmalloc_verify_consumer,
+            ),
+        )
+        let (tx_b, tx_v) = result.unwrap(conn.receive(back))
+        let _ = task.add(
+            mut pending,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes CHILD,
+                pair_id,
+                count,
+                take tx_b,
+                take tx_v,
+                xmalloc_verify_producer,
+            ),
+        )
+    }
+    let mut checked = 0u64
+    for _ in 0u64 .. (pairs * 2) {
+        let Done(_, Ok(v)) = task.next(mut pending, Never) else {
+            fail("xmalloc handoff worker failed")
+        }
+        checked += v
+    }
+    assert(checked > 1000000)
+}

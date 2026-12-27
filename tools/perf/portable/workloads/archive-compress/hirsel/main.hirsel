@@ -1,0 +1,371 @@
+const USAGE: String = "ROW ROUNDS INPUT time [DIR] | pack WHAT OUT | unpack WHAT IN OUT"
+
+const RING: u64 = 8
+
+const LIMIT: u64 = 16777216
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+type Tree {
+    members: List[archive.tar.Member],
+    starts: List[u64],
+    data: Bytes,
+}
+
+type Entry {
+    path: String,
+    start: u64,
+    size: u64,
+}
+
+fn add(mut tree: Tree, path: String, kind: archive.limits.Kind, body: Bytes) {
+    let time = archive.tar.Time(seconds: 0, nanos: 0)
+    let mut m = archive.tar.file(clone(string.as_bytes(path)), list.len(body), time)
+    if kind == Folder {
+        m.kind = Folder
+        m.mode = 493
+    }
+    list.push(mut tree.members, take m)
+    list.push(mut tree.starts, list.len(tree.data))
+    list.append(mut tree.data, body)
+}
+
+fn empty() -> Tree {
+    Tree(members: list.new(), starts: list.new(), data: list.new())
+}
+
+fn fixture() -> Tree {
+    let mut tree = empty()
+    let mut state = 17u64
+    let mut body: Bytes = list.with_capacity(1024)
+    for group in 0u64 .. 100 {
+        add(mut tree, "d\(group)/", Folder, b"")
+        for j in 0u64 .. 100 {
+            let i = group * 100 + j
+            let text = "The brown hare crossed the meadow near station \(i % 41) at dusk.\n"
+            let json = "{\"id\":\(i),\"user\":\"person-\(i % 711)\",\"active\":true,\"tags\":[\"night\",\"run\"]}\n"
+            let code = "fn update_\(i)(n: u64) -> u64 { (n + \(i)) % 1009 }\n"
+            let log = "2024-01-02T03:04:05Z INFO GET /api/group/\(group) status=200 bytes=\(i)\n"
+            list.clear(mut body)
+            list.append(mut body, string.as_bytes("\(text)\(json)\(code)\(log)\(log)\(log)"))
+            for _ in 0u64 .. 128 {
+                state = (state * 1664525 + 1013904223) & 0xffffffff
+                list.push(mut body, int.narrow(state >> 24))
+            }
+            add(mut tree, "d\(group)/f\(j)", Regular, body)
+        }
+    }
+    tree
+}
+
+fn limits() -> archive.limits.Limits {
+    let mut caps = archive.limits.defaults()
+    caps.entries = 10100
+    caps
+}
+
+fn create(tree: Tree, mut tar: Bytes) -> Result[(), String] waits {
+    list.clear(mut tar)
+    let _ = archive.tar.write(
+        tree.members,
+        limits(),
+        scoped fn(i: u64, at: u64, n: u64) -> Result[Bytes, archive.limits.Error] {
+            let start = tree.starts[i] + at
+            Ok(clone(list.slice(tree.data, start, start + n)))
+        },
+        scoped fn(chunk: Bytes) -> Result[(), archive.limits.Error] {
+            list.append(mut tar, chunk)
+            Ok(())
+        },
+    )
+        ?=> |_| "tar writer"
+    let end = int.div_ceil(list.len(tar), 10240) * 10240
+    list.fill(mut tar, end - list.len(tar), 0)
+    Ok(())
+}
+
+fn extract(tar: Bytes, mut entries: List[Entry], mut out: Bytes) -> Result[(), String] waits {
+    list.clear(mut entries)
+    list.clear(mut out)
+    archive.tar.read(
+        list.len(tar),
+        limits(),
+        0,
+        scoped fn(at: u64, n: u64) -> Result[Bytes, archive.limits.Error] {
+            Ok(clone(list.slice(tar, at, at + n)))
+        },
+        scoped fn(event: archive.tar.Event) -> Result[(), archive.limits.Error] {
+            match event {
+                TarEntry(m) => {
+                    match m.kind {
+                        Folder | Regular => (),
+                        SymbolicLink => return Error(Unsupported),
+                    }
+                    let path = string.from_utf8(clone(m.name)) ?=> |_| Invalid
+                    list.push(
+                        mut entries,
+                        Entry(path: take path, start: list.len(out), size: m.size),
+                    )
+                },
+                TarData(chunk) => list.append(mut out, chunk),
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| "tar reader"
+    for i in 0u64 .. list.len(entries) {
+        let end = if i + 1 < list.len(entries) {
+            entries[i + 1].start
+        } else {
+            list.len(out)
+        }
+        if entries[i].start + entries[i].size != end {
+            return Error("truncated tar entry")
+        }
+    }
+    Ok(())
+}
+
+fn digest(seed: u64, data: Bytes) -> u64 {
+    let n = list.len(data)
+    let mut h = seed ^ n
+    let mut at = 0u64
+    while at < n {
+        let mut w = 0u64
+        if at + 8 <= n {
+            w = list.word_le(data, at)
+        } else {
+            for i in at .. n {
+                w |= int.widen(data[i]) << int.truncate(8 * (i - at))
+            }
+        }
+        h ^= w
+        h = int.wrapping_mul((h << 29) | (h >> 35), 0x9e3779b97f4a7c15)
+        at += 8
+    }
+    h
+}
+
+fn encode(row: String, data: Bytes, mut out: Bytes) {
+    list.clear(mut out)
+    if row == "zstd-encode" {
+        std.zstd.encode(mut out, data, option.unwrap(std.zstd.checked_level(3)))
+    } else {
+        std.flate.encode(mut out, Gzip, data, option.unwrap(std.flate.checked_level(6)))
+    }
+}
+
+fn decode(zstd: bool, frame: Bytes, mut out: Bytes) -> Result[(), String] {
+    list.clear(mut out)
+    if zstd {
+        std.zstd.decode(mut out, frame, LIMIT, LIMIT) ?=> |_| "zstd frame"
+    } else {
+        std.flate.decode(mut out, Gzip, frame, LIMIT) ?=> |_| "gzip stream"
+    }
+    Ok(())
+}
+
+type Seen {
+    bytes: u64,
+    packed: u64,
+    digest: u64,
+}
+
+type Window {
+    dir: Option[String],
+    start: u64,
+}
+
+fn begin(d: Dir, c: Clock, dir: String) -> Result[Window, String] waits {
+    let mut at: Option[String] = None
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        toggle(d, dir, "enable\n")?
+        at = Some(clone(dir))
+    }
+    Ok(Window(dir: take at, start: host.mono_ns(c)))
+}
+
+fn finish(d: Dir, c: Clock, w: Window) -> Result[u64, String] waits {
+    let ns = host.mono_ns(c) - w.start
+    if let Some(dir) = w.dir {
+        toggle(d, dir, "disable\n")?
+    }
+    Ok(ns)
+}
+
+fn number(text: String) -> Result[u64, String] {
+    let n: u64 = int.parse(text) ?=> |_| "number"
+    Ok(n)
+}
+
+fn measure(
+    row: String,
+    rounds: u64,
+    input: String,
+    dir: String,
+    d: Dir,
+    c: Clock,
+) -> Result[(Seen, u64), String] waits {
+    let tree = fixture()
+    let mut out: Bytes = list.with_capacity(LIMIT)
+    match row {
+        "tar-create" => {
+            let mut tars: List[Bytes] = list.with_capacity(RING)
+            for _ in 0u64 .. RING {
+                let mut tar: Bytes = list.with_capacity(LIMIT)
+                create(tree, mut tar)?
+                list.push(mut tars, take tar)
+            }
+            let w = begin(d, c, dir)?
+            for i in 0u64 .. rounds {
+                create(tree, mut tars[i % RING])?
+            }
+            let ns = finish(d, c, w)?
+            let last = view tars[(rounds - 1) % RING]
+            Ok((Seen(bytes: list.len(last), packed: 0, digest: digest(0, last)), ns))
+        },
+        "tar-extract" => {
+            let mut tar: Bytes = list.with_capacity(LIMIT)
+            create(tree, mut tar)?
+            let mut tars: List[Bytes] = list.with_capacity(RING)
+            for _ in 0u64 .. RING {
+                list.push(mut tars, clone(tar))
+            }
+            let mut entries: List[Entry] = list.new()
+            extract(tar, mut entries, mut out)?
+            let w = begin(d, c, dir)?
+            for i in 0u64 .. rounds {
+                extract(tars[i % RING], mut entries, mut out)?
+            }
+            let ns = finish(d, c, w)?
+            let mut h = digest(0, out)
+            for e in entries {
+                h = digest(h ^ e.size, string.as_bytes(e.path))
+            }
+            Ok((Seen(bytes: list.len(tar), packed: 0, digest: h), ns))
+        },
+        "zstd-encode" | "gzip-encode" => {
+            encode(row, tree.data, mut out)
+            let w = begin(d, c, dir)?
+            for _ in 0u64 .. rounds {
+                encode(row, tree.data, mut out)
+            }
+            let ns = finish(d, c, w)?
+            let mut back: Bytes = list.with_capacity(LIMIT)
+            decode(row == "zstd-encode", out, mut back)?
+            let seen = Seen(
+                bytes: list.len(tree.data),
+                packed: list.len(out),
+                digest: digest(0, back),
+            )
+            Ok((take seen, ns))
+        },
+        "zstd-decode" | "gzip-decode" => {
+            let mut frame: Bytes = []
+            std.file.read(d, mut frame, input) ?=> |_| "cannot read INPUT"
+            decode(row == "zstd-decode", frame, mut out)?
+            let w = begin(d, c, dir)?
+            for _ in 0u64 .. rounds {
+                decode(row == "zstd-decode", frame, mut out)?
+            }
+            let ns = finish(d, c, w)?
+            Ok((Seen(bytes: list.len(out), packed: 0, digest: digest(0, out)), ns))
+        },
+        _ => Error(USAGE),
+    }
+}
+
+fn pack(what: String) -> Result[Bytes, String] waits {
+    let mut tree = fixture()
+    let mut out: Bytes = []
+    match what {
+        "corpus" => {
+            out = replace(mut tree.data, [])
+        },
+        "tar" => create(tree, mut out)?,
+        "zstd" => encode("zstd-encode", tree.data, mut out),
+        "gzip" => encode("gzip-encode", tree.data, mut out),
+        _ => return Error(USAGE),
+    }
+    Ok(take out)
+}
+
+fn unpack(what: String, data: Bytes) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.with_capacity(LIMIT)
+    match what {
+        "zstd" => decode(true, data, mut out)?,
+        "gzip" => decode(false, data, mut out)?,
+        "tar" => {
+            let mut entries: List[Entry] = list.new()
+            let mut body: Bytes = []
+            extract(data, mut entries, mut body)?
+            for e in entries {
+                list.append(mut out, string.as_bytes("\(e.path) \(e.size)\n"))
+                list.append(mut out, list.slice(body, e.start, e.start + e.size))
+            }
+        },
+        _ => return Error(USAGE),
+    }
+    Ok(take out)
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let arg = scoped fn(i: u64) -> Result[String, String] {
+        let Some(text) = args.get(argv, i) else {
+            return Error(USAGE)
+        }
+        Ok(clone(text))
+    }
+    let row = arg(0)?
+    let what = arg(1)?
+    let path = arg(2)?
+    if row == "pack" {
+        std.file.write(d, path, pack(what)?) ?=> |_| "cannot write OUT"
+        return Ok(())
+    }
+    if row == "unpack" {
+        let mut data: Bytes = []
+        std.file.read(d, mut data, path) ?=> |_| "cannot read IN"
+        std.file.write(d, arg(3)?, unpack(what, data)?) ?=> |_| "cannot write OUT"
+        return Ok(())
+    }
+    let rounds = number(what)?
+    if rounds == 0 || arg(3)? != "time" {
+        return Error(USAGE)
+    }
+    let dir = if let Some(at) = args.get(argv, 4) {
+        clone(at)
+    } else {
+        ""
+    }
+    let (seen, ns) = measure(row, rounds, path, dir, d, c)?
+    let sizes = "\"bytes\":\(rounds * seen.bytes),\"compressed_bytes\":\(rounds * seen.packed)"
+    stdout.write(out, "{\(sizes),\"digest\":\"\(seen.digest)\",\"kernel_ns\":\(ns)}\n")
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
