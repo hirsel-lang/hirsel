@@ -1,0 +1,1320 @@
+pub type ProtocolAction: key + send =
+    SendRecovered(u8)
+    | SendUnrecovered(u8)
+    | SendQueued(u8, u8)
+    | SendQueuedOnce(u8, u8)
+    | SubscribeQuery(u32)
+    | UnsubscribeQuery(u32)
+    | PumpServer
+    | ServerPublish(u32, u8)
+    | ServerReset
+    | ServerRevokeQueue
+    | ServerQueueFull
+    | ServerRefillCredit
+    | TransportDeliver
+    | TransportReorder
+    | TransportDropClient
+    | TransportDropServer
+    | TransportDuplicateClient
+    | TransportDuplicateServer
+    | TransportDisconnect(u32)
+    | ClientReconnect
+    | ClientPull(bool)
+    | ClientAckFailure(u8)
+    | AdvanceClock(u64)
+
+pub type ProtocolFaultConfig: key + send {
+    frame_limit: u32,
+    initial_credit_calls: u64,
+    initial_credit_bytes: u64,
+    positions: u32,
+    refill_calls: u64,
+    refill_bytes: u64,
+    ring_capacity: u64,
+    max_reconnects: u64,
+    queue_full_once: bool,
+}
+
+pub type ProtocolSummary: key + send {
+    actions_run: u64,
+    submitted: u64,
+    settled: u64,
+    executed_on_server: u64,
+    reconnects: u64,
+    resets: u64,
+    revokes: u64,
+    reorders: u64,
+    drops: u64,
+    duplicates: u64,
+    backpressure_hits: u64,
+    subscriptions_published: u64,
+    fates_published: u64,
+    retained_failures: u64,
+}
+
+type WirePacket {
+    attempt: u64,
+    frame: client.wire.Frame,
+}
+
+type ServerQueue {
+    stream: client.wire.StreamId,
+    handle: u64,
+    epoch: u64,
+    settled: Option[u64],
+    executed: List[(u64, client.wire.Outcome)],
+    active: bool,
+}
+
+type ServerSub {
+    instance: u32,
+    slot: u32,
+    established: bool,
+    last_val: Option[u8],
+}
+
+type ServerState {
+    attempt: u64,
+    connected: bool,
+    welcomed: bool,
+    version: u64,
+    next_handle: u64,
+    next_send_id: u64,
+    credit_calls: u64,
+    credit_bytes: u64,
+    queue_full_pending: bool,
+    stream_executed: List[(client.wire.StreamId, u64, client.wire.Outcome)],
+    queues: List[ServerQueue],
+    subs: List[ServerSub],
+}
+
+type IntentKind: key = KindRecovered | KindUnrecovered | KindQueuedRecovered | KindQueuedOnce
+
+type OracleIntent {
+    id: Bytes,
+    kind: IntentKind,
+    queue: Bytes,
+    settled: bool,
+    retained: bool,
+    acked: bool,
+    fate_count: u64,
+}
+
+type OracleSub {
+    handle: u32,
+    active: bool,
+    latest_published: Option[(u64, u8)],
+}
+
+type OracleState {
+    intents: List[OracleIntent],
+    subs: List[OracleSub],
+    server_exec_keys: List[Bytes],
+    held_pages: List[u64],
+    last_version: Option[u64],
+    total_fates: u64,
+    reconnects: u64,
+    resets: u64,
+    revokes: u64,
+    reorders: u64,
+    drops: u64,
+    duplicates: u64,
+    backpressure_hits: u64,
+    subscriptions_published: u64,
+    retained_failures: u64,
+}
+
+pub opaque type ProtocolHarness {
+    cfg: ProtocolFaultConfig,
+    driver: client.driver.Session[Recorder],
+    server: ServerState,
+    oracle: OracleState,
+    c2s: List[WirePacket],
+    s2c: List[WirePacket],
+    now_us: u64,
+    wall_ms: u64,
+    active_attempt: Option[u64],
+    history: List[ProtocolAction],
+    stopped: bool,
+}
+
+pub fn default_fault_config() -> ProtocolFaultConfig {
+    ProtocolFaultConfig(
+        frame_limit: 262144,
+        initial_credit_calls: 2,
+        initial_credit_bytes: 4096,
+        positions: 8,
+        refill_calls: 4,
+        refill_bytes: 16384,
+        ring_capacity: 512,
+        max_reconnects: 16,
+        queue_full_once: false,
+    )
+}
+
+fn proto_any(_b: Bytes) -> bool {
+    true
+}
+
+fn proto_want(index: u8) -> client.wire.Want {
+    let recovery: Option[client.wire.Recovery] = match index {
+        0 => Some(Recovered),
+        1 => Some(Unrecovered),
+        _ => None,
+    }
+    client.wire.Want(identity: [index], args_fp: 11, result_fp: 22, recovery)
+}
+
+fn proto_place() -> client.kernel.PlaceConfiguration {
+    let mut entries: List[client.kernel.EntryValidation] = list.new()
+    list.push(
+        mut entries,
+        client.kernel.EntryValidation(
+            want: proto_want(0),
+            arguments: proto_any,
+            result: proto_any,
+            slots: list.new(),
+            role: Compute,
+        ),
+    )
+    list.push(
+        mut entries,
+        client.kernel.EntryValidation(
+            want: proto_want(1),
+            arguments: proto_any,
+            result: proto_any,
+            slots: list.new(),
+            role: Compute,
+        ),
+    )
+    list.push(
+        mut entries,
+        client.kernel.EntryValidation(
+            want: proto_want(2),
+            arguments: proto_any,
+            result: proto_any,
+            slots: list.new(),
+            role: Query,
+        ),
+    )
+    client.kernel.PlaceConfiguration(
+        digest: b"\x25\x63",
+        target: "proto-model",
+        allowance: 1048576,
+        entries: take entries,
+    )
+}
+
+fn encode_frame(frame: client.wire.Frame) -> Bytes {
+    let mut out: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        (std.codec.of() : std.codec.Codec[client.wire.Frame]),
+        mut out,
+        frame,
+    ))
+    take out
+}
+
+fn decode_frame(raw: Bytes) -> Result[client.wire.Frame, std.codec.DecodeError] {
+    std.codec.decode((std.codec.of() : std.codec.Codec[client.wire.Frame]), raw)
+}
+
+fn ok_payload(tag: u8) -> Bytes {
+    [0, 0, 0, 0, tag]
+}
+
+fn err_payload(tag: u8) -> Bytes {
+    [1, 0, 0, 0, tag]
+}
+
+fn intent_id(tag: u8) -> Bytes {
+    [tag]
+}
+
+fn queue_key(q: u8) -> Bytes {
+    [q + 1]
+}
+
+pub fn harness_new(cfg: ProtocolFaultConfig) -> ProtocolHarness {
+    let tap = option.unwrap(new("proto-model", Payload, cfg.ring_capacity, None, "hirsel.17"))
+    let mut d = session(proto_place(), 17, take tap)
+    client.driver.reconnecting(mut d)
+    let open = client.wire.Open(
+        required: [SessionMemory, Live],
+        hard: client.wire.Budget(bytes: 1000000, work: 10000),
+        reserve: client.wire.Budget(bytes: 4096, work: 64),
+    )
+    assert(client.driver.submit(mut d, Open(take open), 0) == None)
+    let mut h = ProtocolHarness(
+        cfg,
+        driver: take d,
+        server: ServerState(
+            attempt: 0,
+            connected: false,
+            welcomed: false,
+            version: 1,
+            next_handle: 1,
+            next_send_id: 0,
+            credit_calls: cfg.initial_credit_calls,
+            credit_bytes: cfg.initial_credit_bytes,
+            queue_full_pending: cfg.queue_full_once,
+            stream_executed: list.new(),
+            queues: list.new(),
+            subs: list.new(),
+        ),
+        oracle: OracleState(
+            intents: list.new(),
+            subs: list.new(),
+            server_exec_keys: list.new(),
+            held_pages: list.new(),
+            last_version: None,
+            total_fates: 0,
+            reconnects: 0,
+            resets: 0,
+            revokes: 0,
+            reorders: 0,
+            drops: 0,
+            duplicates: 0,
+            backpressure_hits: 0,
+            subscriptions_published: 0,
+            retained_failures: 0,
+        ),
+        c2s: list.new(),
+        s2c: list.new(),
+        now_us: 1000,
+        wall_ms: 1369353600000,
+        active_attempt: None,
+        history: list.new(),
+        stopped: false,
+    )
+    drain_driver(mut h)
+    take h
+}
+
+fn find_oracle_intent(oracle: OracleState, id: Bytes) -> Option[u64] {
+    for i in 0 .. list.len(oracle.intents) {
+        if oracle.intents[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_oracle_sub(oracle: OracleState, handle: u32) -> Option[u64] {
+    for i in 0 .. list.len(oracle.subs) {
+        if oracle.subs[i].handle == handle {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_server_queue_by_stream(server: ServerState, stream: client.wire.StreamId) -> Option[u64] {
+    for i in 0 .. list.len(server.queues) {
+        if server.queues[i].stream == stream {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn find_server_queue_by_handle(server: ServerState, handle: u64) -> Option[u64] {
+    for i in 0 .. list.len(server.queues) {
+        if server.queues[i].handle == handle && server.queues[i].active {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn server_emit(mut h: ProtocolHarness, take frame: client.wire.Frame) {
+    if !h.server.connected {
+        return
+    }
+    list.push(mut h.s2c, WirePacket(attempt: h.server.attempt, frame: take frame))
+}
+
+fn drain_driver(mut h: ProtocolHarness) {
+    loop {
+        let Some(act) = client.driver.action(mut h.driver, h.now_us, h.wall_ms) else {
+            return
+        }
+        match act {
+            Dial(attempt, _) => {
+                h.active_attempt = Some(attempt)
+                h.server.attempt = attempt
+                h.server.connected = true
+                h.server.welcomed = false
+                h.server.next_send_id = 0
+                h.server.credit_calls = h.cfg.initial_credit_calls
+                h.server.credit_bytes = h.cfg.initial_credit_bytes
+                h.server.subs = list.new()
+                for i in 0 .. list.len(h.server.queues) {
+                    h.server.queues[i].active = false
+                }
+                client.driver.connected(mut h.driver, attempt, h.now_us)
+            },
+            Write(op_id, data) => {
+                client.driver.completed(mut h.driver, op_id, h.now_us)
+                if let Some(attempt) = h.active_attempt {
+                    let frame = result.unwrap(decode_frame(data))
+                    list.push(mut h.c2s, WirePacket(attempt, frame: take frame))
+                }
+            },
+            Disconnect(op) => {
+                if let Some(op_id) = op {
+                    client.driver.completed(mut h.driver, op_id, h.now_us)
+                }
+                h.active_attempt = None
+                h.server.connected = false
+                h.server.welcomed = false
+            },
+        }
+    }
+}
+
+fn server_record_stream_exec(
+    mut h: ProtocolHarness,
+    stream: client.wire.StreamId,
+    p: u64,
+    arg: Bytes,
+) -> client.wire.Outcome {
+    for entry in h.server.stream_executed {
+        if entry.0 == stream && entry.1 == p {
+            return clone(entry.2)
+        }
+    }
+    let tag: u8 = if list.len(arg) > 0 {
+        arg[0]
+    } else {
+        0
+    }
+    let outcome: client.wire.Outcome = Returned(ok_payload(tag))
+    list.push(mut h.server.stream_executed, (stream, p, clone(outcome)))
+    let mut key: Bytes = b"S:"
+    std.codec.put_u64(mut key, stream.t)
+    std.codec.put_u64(mut key, stream.n)
+    std.codec.put_u64(mut key, p)
+    list.push(mut h.oracle.server_exec_keys, take key)
+    take outcome
+}
+
+fn server_record_queue_exec(
+    mut h: ProtocolHarness,
+    q_idx: u64,
+    position: u64,
+    arg: Bytes,
+) -> client.wire.Outcome {
+    for entry in h.server.queues[q_idx].executed {
+        if entry.0 == position {
+            return clone(entry.1)
+        }
+    }
+    let tag: u8 = if list.len(arg) > 0 {
+        arg[0]
+    } else {
+        0
+    }
+    let outcome: client.wire.Outcome = if tag % 5 == 4 {
+        Returned(err_payload(tag))
+    } else {
+        Returned(ok_payload(tag))
+    }
+    list.push(mut h.server.queues[q_idx].executed, (position, clone(outcome)))
+    let stream = h.server.queues[q_idx].stream
+    let mut key: Bytes = b"Q:"
+    std.codec.put_u64(mut key, stream.t)
+    std.codec.put_u64(mut key, stream.n)
+    std.codec.put_u64(mut key, position)
+    list.push(mut h.oracle.server_exec_keys, take key)
+    take outcome
+}
+
+fn server_handle_frame(mut h: ProtocolHarness, packet: WirePacket) {
+    if !h.server.connected || packet.attempt != h.server.attempt {
+        return
+    }
+    match packet.frame {
+        Hello(_, _, _, _) => {
+            let credit = client.wire.CallCredit(
+                calls: h.server.credit_calls,
+                byte_count: h.server.credit_bytes,
+                share_calls: int.narrow(h.server.credit_calls),
+                share_bytes: h.server.credit_bytes,
+            )
+            let limits = client.wire.QueueLimits(
+                item_bytes: 65536,
+                positions: h.cfg.positions,
+                retained_bytes: 262144,
+            )
+            let welcome: client.wire.Frame = Welcome(
+                client.wire.Caller(issuer: 2, subject: b"\x01"),
+                h.server.attempt,
+                credit,
+                h.cfg.frame_limit,
+                65536,
+                b"\x25\x63",
+                "proto-model",
+                1048576,
+                h.wall_ms,
+                100000,
+                client.wire.StoreId(hi: 1, lo: 2),
+                0,
+                limits,
+            )
+            server_emit(mut h, take welcome)
+            server_emit(mut h, Placed(Ready(0)))
+            server_emit(mut h, Placed(Ready(1)))
+            server_emit(mut h, Placed(Ready(2)))
+            h.server.welcomed = true
+        },
+        Subscribe(instance, slot, _, _, _, _) => {
+            let mut exists = false
+            for sub in h.server.subs {
+                if sub.instance == instance {
+                    exists = true
+                    break
+                }
+            }
+            if !exists {
+                list.push(
+                    mut h.server.subs,
+                    ServerSub(instance, slot, established: false, last_val: None),
+                )
+            }
+        },
+        Unsubscribe(instance) => {
+            for i in 0 .. list.len(h.server.subs) {
+                if h.server.subs[i].instance == instance {
+                    let _ = std.list.remove(mut h.server.subs, i)
+                    break
+                }
+            }
+        },
+        QueueResume(req) => {
+            if h.server.queue_full_pending {
+                h.server.queue_full_pending = false
+                server_emit(mut h, QueueReady(req.stream, req.epoch, QueueFull))
+                return
+            }
+            let handle = h.server.next_handle
+            h.server.next_handle += 1
+            if let Some(idx) = find_server_queue_by_stream(h.server, req.stream) {
+                h.server.queues[idx].handle = handle
+                h.server.queues[idx].epoch = req.epoch
+                h.server.queues[idx].active = true
+                server_emit(
+                    mut h,
+                    QueueReady(req.stream, req.epoch, Owned(handle, req.settled, req.allocated)),
+                )
+            } else {
+                list.push(
+                    mut h.server.queues,
+                    ServerQueue(
+                        stream: req.stream,
+                        handle,
+                        epoch: req.epoch,
+                        settled: req.settled,
+                        executed: list.new(),
+                        active: true,
+                    ),
+                )
+                server_emit(
+                    mut h,
+                    QueueReady(req.stream, req.epoch, Owned(handle, req.settled, req.allocated)),
+                )
+            }
+        },
+        Call(starts, cursors) => {
+            for cursor in cursors {
+                if let Some(idx) = find_server_queue_by_handle(h.server, cursor.handle) {
+                    if h.server.queues[idx].epoch == cursor.epoch {
+                        h.server.queues[idx].settled = Some(cursor.through)
+                    }
+                }
+            }
+            let mut stored_done: List[client.wire.Done] = list.new()
+            let mut local_done: List[client.wire.LocalDone] = list.new()
+            let mut queue_done: List[client.wire.QueueReply] = list.new()
+            for start in starts {
+                let send_id = h.server.next_send_id
+                h.server.next_send_id += 1
+                match start {
+                    StreamStart(_, item) => {
+                        let outcome = server_record_stream_exec(
+                            mut h,
+                            item.stream,
+                            item.p,
+                            item.arg,
+                        )
+                        list.push(
+                            mut stored_done,
+                            client.wire.Done(stream: item.stream, p: item.p, outcome: take outcome),
+                        )
+                    },
+                    LocalStart(_, item) => {
+                        let tag: u8 = if list.len(item.arg) > 0 {
+                            item.arg[0]
+                        } else {
+                            0
+                        }
+                        list.push(
+                            mut local_done,
+                            client.wire.LocalDone(id: item.id, outcome: Returned(ok_payload(tag))),
+                        )
+                    },
+                    NumberedStart(_, item) => {
+                        if let Some(idx) = find_server_queue_by_handle(h.server, item.handle) {
+                            if h.server.queues[idx].active
+                                && h.server.queues[idx].epoch == item.epoch {
+                                let outcome = server_record_queue_exec(
+                                    mut h,
+                                    idx,
+                                    item.position,
+                                    item.arg,
+                                )
+                                list.push(
+                                    mut queue_done,
+                                    client.wire.QueueReply(
+                                        send_id,
+                                        handle: item.handle,
+                                        epoch: item.epoch,
+                                        position: item.position,
+                                        result: Decided(take outcome),
+                                    ),
+                                )
+                            } else {
+                                server_emit(mut h, Revoked(send_id))
+                            }
+                        } else {
+                            server_emit(mut h, Revoked(send_id))
+                        }
+                    },
+                    OnceStart(_, item) => {
+                        if let Some(idx) = find_server_queue_by_handle(h.server, item.handle) {
+                            if h.server.queues[idx].active
+                                && h.server.queues[idx].epoch == item.epoch {
+                                let tag: u8 = if list.len(item.arg) > 0 {
+                                    item.arg[0]
+                                } else {
+                                    0
+                                }
+                                list.push(
+                                    mut queue_done,
+                                    client.wire.QueueReply(
+                                        send_id,
+                                        handle: item.handle,
+                                        epoch: item.epoch,
+                                        position: item.position,
+                                        result: OnceDecided(Returned(ok_payload(tag))),
+                                    ),
+                                )
+                            } else {
+                                server_emit(mut h, Revoked(send_id))
+                            }
+                        } else {
+                            server_emit(mut h, Revoked(send_id))
+                        }
+                    },
+                }
+            }
+            if !list.is_empty(stored_done)
+                || !list.is_empty(local_done)
+                || !list.is_empty(queue_done) {
+                h.server.version += 1
+                let batch_frame: client.wire.Frame = Batch(
+                    h.server.version,
+                    Holder,
+                    0,
+                    list.new(),
+                    take stored_done,
+                    take local_done,
+                    take queue_done,
+                    None,
+                    None,
+                )
+                server_emit(mut h, take batch_frame)
+            }
+        },
+        Window(_, want, spent_calls, spent_bytes, cursors) => {
+            for cursor in cursors {
+                if let Some(idx) = find_server_queue_by_handle(h.server, cursor.handle) {
+                    if h.server.queues[idx].epoch == cursor.epoch {
+                        h.server.queues[idx].settled = Some(cursor.through)
+                    }
+                }
+            }
+            if want.head_bytes > 0 {
+                h.oracle.backpressure_hits += 1
+            }
+            if spent_calls > h.server.next_send_id {
+                h.server.next_send_id = spent_calls
+            }
+            let _ = spent_bytes
+        },
+        Welcome(..)
+            | Placed(..)
+            | Batch(..)
+            | Ended(..)
+            | Reset(..)
+            | Set(..)
+            | Send(..)
+            | Live(..)
+            | Credit(..)
+            | WindowRefused(..)
+            | SubjectTooLong(..)
+            | SendCredit(..)
+            | Ping(..)
+            | Pong(..)
+            | Latest(..)
+            | LatestPosition(..)
+            | RefusedOpen(..)
+            | QueueReady(..)
+            | CallPiece(..)
+            | Revoked(..)
+            | Piece(..) => {},
+    }
+}
+
+fn oracle_record_fates(
+    mut h: ProtocolHarness,
+    fates: List[client.wire.Fate],
+) -> Result[(), String] {
+    for fate in fates {
+        let Some(idx) = find_oracle_intent(h.oracle, fate.intent) else {
+            return Error("oracle: fate for unknown intent")
+        }
+        h.oracle.intents[idx].fate_count += 1
+        h.oracle.total_fates += 1
+        if h.oracle.intents[idx].fate_count > 1 {
+            return Error("oracle: duplicate fate delivered for intent")
+        }
+        h.oracle.intents[idx].settled = true
+        let is_queued = match h.oracle.intents[idx].kind {
+            KindQueuedRecovered | KindQueuedOnce => true,
+            KindRecovered | KindUnrecovered => false,
+        }
+        let succeeded = match view fate.outcome {
+            Runner(
+                Returned(raw),
+                _,
+            ) => list.len(raw) >= 4 && list.slice(raw, 0, 4) == b"\x00\x00\x00\x00",
+            Runner(..) | LocalRefusal(..) | LocallyUnknown => false,
+        }
+        if is_queued && !succeeded {
+            h.oracle.intents[idx].retained = true
+            h.oracle.retained_failures += 1
+        }
+    }
+    Ok(())
+}
+
+fn oracle_record_page(mut h: ProtocolHarness, unit: client.wire.Publication) -> Result[(), String] {
+    match unit {
+        Batch(batch) => {
+            if let Some(v) = batch.version {
+                if let Some(prev) = h.oracle.last_version {
+                    if v < prev {
+                        return Error("oracle: version regressed on Batch")
+                    }
+                }
+                h.oracle.last_version = Some(v)
+            }
+            for group in batch.groups {
+                let (handle, val_bytes) = match group {
+                    Complete(id, val, _, _) => (id, Some(clone(val))),
+                    Delta(id, val, _, _, _) => (id, clone(val)),
+                }
+                let Some(idx) = find_oracle_sub(h.oracle, handle) else {
+                    return Error("oracle: publication for unknown subscription handle")
+                }
+                if !h.oracle.subs[idx].active {
+                    return Error("oracle: publication for unsubscribed handle")
+                }
+                if let Some(raw) = val_bytes {
+                    if list.len(raw) > 0 {
+                        h.oracle.subs[idx]
+                            .latest_published = Some((option.unwrap_or(batch.version, 0), raw[0]))
+                    }
+                }
+                h.oracle.subscriptions_published += 1
+            }
+            oracle_record_fates(mut h, batch.fates)?;
+        },
+        Gap(gap) => {
+            oracle_record_fates(mut h, gap.fates)?;
+        },
+        Ended(end) => {
+            oracle_record_fates(mut h, end.fates)?;
+        },
+        Room(..) | client.wire.Latest(..) => {},
+    }
+    Ok(())
+}
+
+fn check_invariants(h: ProtocolHarness) -> Result[(), String] {
+    let n_exec = list.len(h.oracle.server_exec_keys)
+    for i in 0 .. n_exec {
+        for j in 0 .. i {
+            if h.oracle.server_exec_keys[i] == h.oracle.server_exec_keys[j] {
+                return Error("invariant(no-duplicate): server executed recovered key twice")
+            }
+        }
+    }
+    let pending_list = client.kernel.pending(client.driver.state(h.driver))
+    let mut expected_pending = 0u64
+    for intent in h.oracle.intents {
+        if intent.fate_count > 1 {
+            return Error("invariant(no-duplicate): intent received multiple fates")
+        }
+        let mut live_matches = 0u64
+        for p in pending_list {
+            if p.intent == intent.id {
+                live_matches += 1
+            }
+        }
+        if live_matches > 1 {
+            return Error("invariant(no-duplicate): duplicate pending intent in kernel")
+        }
+        let expect_retained = intent.retained && !intent.acked
+        let expect_in_pending = !intent.settled || expect_retained
+        if expect_in_pending {
+            expected_pending += 1
+            if live_matches != 1 {
+                return Error(
+                    "invariant(no-loss): unsettled or unacked intent missing from kernel pending",
+                )
+            }
+        } else if live_matches != 0 {
+            return Error("invariant(accounting): settled/acked intent leaked in kernel pending")
+        }
+    }
+    if list.len(pending_list) != expected_pending {
+        return Error("invariant(accounting): kernel pending count mismatches oracle")
+    }
+    let data = recording(client.driver.observer(h.driver))
+    if list.len(data.lost) == 0 {
+        let Complete(proj) = replay(data) else {
+            return Error("invariant(replay): tap recording failed to replay")
+        }
+        if let Some(v) = h.oracle.last_version {
+            if proj.version != Some(v) {
+                return Error("invariant(accounting): tap replay version drifted from oracle")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[(), String] {
+    list.push(mut h.history, action)
+    if h.stopped {
+        return check_invariants(h)
+    }
+    match action {
+        SendRecovered(tag) => {
+            let id = intent_id(tag)
+            if find_oracle_intent(h.oracle, id) == None {
+                if client.driver.submit(
+                    mut h.driver,
+                    Call(clone(id), proto_want(0), [tag], Some(5000), b""),
+                    h.now_us,
+                )
+                    == None {
+                    list.push(
+                        mut h.oracle.intents,
+                        OracleIntent(
+                            id: take id,
+                            kind: KindRecovered,
+                            queue: b"",
+                            settled: false,
+                            retained: false,
+                            acked: false,
+                            fate_count: 0,
+                        ),
+                    )
+                }
+            }
+        },
+        SendUnrecovered(tag) => {
+            let id = intent_id(tag)
+            if find_oracle_intent(h.oracle, id) == None {
+                if client.driver.submit(
+                    mut h.driver,
+                    Call(clone(id), proto_want(1), [tag], Some(5000), b""),
+                    h.now_us,
+                )
+                    == None {
+                    list.push(
+                        mut h.oracle.intents,
+                        OracleIntent(
+                            id: take id,
+                            kind: KindUnrecovered,
+                            queue: b"",
+                            settled: false,
+                            retained: false,
+                            acked: false,
+                            fate_count: 0,
+                        ),
+                    )
+                }
+            }
+        },
+        SendQueued(q, tag) => {
+            let id = intent_id(tag)
+            let qk = queue_key(q)
+            if find_oracle_intent(h.oracle, id) == None {
+                if client.driver.submit(
+                    mut h.driver,
+                    Call(clone(id), proto_want(0), [tag], Some(5000), clone(qk)),
+                    h.now_us,
+                )
+                    == None {
+                    list.push(
+                        mut h.oracle.intents,
+                        OracleIntent(
+                            id: take id,
+                            kind: KindQueuedRecovered,
+                            queue: take qk,
+                            settled: false,
+                            retained: false,
+                            acked: false,
+                            fate_count: 0,
+                        ),
+                    )
+                }
+            }
+        },
+        SendQueuedOnce(q, tag) => {
+            let id = intent_id(tag)
+            let qk = queue_key(q)
+            if find_oracle_intent(h.oracle, id) == None {
+                if client.driver.submit(
+                    mut h.driver,
+                    Call(clone(id), proto_want(1), [tag], Some(5000), clone(qk)),
+                    h.now_us,
+                )
+                    == None {
+                    list.push(
+                        mut h.oracle.intents,
+                        OracleIntent(
+                            id: take id,
+                            kind: KindQueuedOnce,
+                            queue: take qk,
+                            settled: false,
+                            retained: false,
+                            acked: false,
+                            fate_count: 0,
+                        ),
+                    )
+                }
+            }
+        },
+        SubscribeQuery(handle) => {
+            let already_active = match find_oracle_sub(h.oracle, handle) {
+                Some(idx) => h.oracle.subs[idx].active,
+                None => false,
+            }
+            if !already_active {
+                if client.driver.submit(
+                    mut h.driver,
+                    Subscribe(handle, proto_want(2), b""),
+                    h.now_us,
+                )
+                    == None {
+                    if let Some(idx) = find_oracle_sub(h.oracle, handle) {
+                        h.oracle.subs[idx].active = true
+                    } else {
+                        list.push(
+                            mut h.oracle.subs,
+                            OracleSub(handle, active: true, latest_published: None),
+                        )
+                    }
+                }
+            }
+        },
+        UnsubscribeQuery(handle) => {
+            if let Some(idx) = find_oracle_sub(h.oracle, handle) {
+                if h.oracle.subs[idx].active {
+                    let _ = client.driver.submit(mut h.driver, Unsubscribe(handle), h.now_us)
+                    h.oracle.subs[idx].active = false
+                }
+            }
+        },
+        PumpServer => {
+            if !list.is_empty(h.c2s) {
+                let pkt = std.list.remove(mut h.c2s, 0)
+                server_handle_frame(mut h, pkt)
+            }
+        },
+        ServerPublish(handle, val) => {
+            if h.server.welcomed && !list.is_empty(h.server.subs) {
+                let idx = (int.widen(handle) : u64) % list.len(h.server.subs)
+                let inst = h.server.subs[idx].instance
+                h.server.version += 1
+                let group: client.wire.Group = if !h.server.subs[idx].established {
+                    h.server.subs[idx].established = true
+                    Complete(inst, [val], list.new(), list.new())
+                } else {
+                    Delta(inst, Some([val]), list.new(), list.new(), list.new())
+                }
+                h.server.subs[idx].last_val = Some(val)
+                let batch_frame: client.wire.Frame = Batch(
+                    h.server.version,
+                    Holder,
+                    0,
+                    [take group],
+                    list.new(),
+                    list.new(),
+                    list.new(),
+                    None,
+                    None,
+                )
+                server_emit(mut h, take batch_frame)
+            }
+        },
+        ServerReset => {
+            if h.server.welcomed {
+                h.server.version += 1
+                h.server.subs = list.new()
+                h.oracle.resets += 1
+                let reset_frame: client.wire.Frame = Reset(
+                    h.server.version,
+                    Holder,
+                    0,
+                    list.new(),
+                    list.new(),
+                    list.new(),
+                )
+                server_emit(mut h, take reset_frame)
+            }
+        },
+        ServerRevokeQueue => {
+            if h.server.welcomed && !list.is_empty(h.server.queues) {
+                for i in 0 .. list.len(h.server.queues) {
+                    if h.server.queues[i].active {
+                        h.server.queues[i].active = false
+                        h.oracle.revokes += 1
+                        break
+                    }
+                }
+            }
+        },
+        ServerQueueFull => {
+            h.server.queue_full_pending = true
+        },
+        ServerRefillCredit => {
+            if h.server.welcomed {
+                h.server.credit_calls += h.cfg.refill_calls
+                h.server.credit_bytes += h.cfg.refill_bytes
+                let credit = client.wire.CallCredit(
+                    calls: h.server.credit_calls,
+                    byte_count: h.server.credit_bytes,
+                    share_calls: int.narrow(h.cfg.refill_calls),
+                    share_bytes: h.cfg.refill_bytes,
+                )
+                let credit_frame: client.wire.Frame = Credit(h.server.attempt, credit)
+                server_emit(mut h, take credit_frame)
+            }
+        },
+        TransportDeliver => {
+            if !list.is_empty(h.s2c) {
+                let pkt = std.list.remove(mut h.s2c, 0)
+                let raw = encode_frame(pkt.frame)
+                client.driver.receive(mut h.driver, pkt.attempt, raw, h.now_us)
+            }
+        },
+        TransportReorder => {
+            if list.len(h.s2c) >= 2 {
+                let a = h.s2c[0].attempt
+                let b = h.s2c[1].attempt
+                if a != b {
+                    list.swap(mut h.s2c, 0, 1)
+                    h.oracle.reorders += 1
+                } else if list.len(h.c2s) >= 2 && h.c2s[0].attempt != h.c2s[1].attempt {
+                    list.swap(mut h.c2s, 0, 1)
+                    h.oracle.reorders += 1
+                }
+            } else if list.len(h.c2s) >= 2 && h.c2s[0].attempt != h.c2s[1].attempt {
+                list.swap(mut h.c2s, 0, 1)
+                h.oracle.reorders += 1
+            }
+        },
+        TransportDropClient => {
+            if !list.is_empty(h.c2s) {
+                let is_active = Some(h.c2s[0].attempt) == h.active_attempt
+                if !is_active || h.oracle.reconnects < h.cfg.max_reconnects {
+                    let pkt = std.list.remove(mut h.c2s, 0)
+                    h.oracle.drops += 1
+                    if is_active {
+                        h.active_attempt = None
+                        h.server.connected = false
+                        h.server.welcomed = false
+                        h.oracle.reconnects += 1
+                        client.driver.lost(mut h.driver, pkt.attempt, 1006, true, h.now_us)
+                    }
+                }
+            }
+        },
+        TransportDropServer => {
+            if !list.is_empty(h.s2c) {
+                let is_active = Some(h.s2c[0].attempt) == h.active_attempt
+                if !is_active || h.oracle.reconnects < h.cfg.max_reconnects {
+                    let pkt = std.list.remove(mut h.s2c, 0)
+                    h.oracle.drops += 1
+                    if is_active {
+                        h.active_attempt = None
+                        h.server.connected = false
+                        h.server.welcomed = false
+                        h.oracle.reconnects += 1
+                        client.driver.lost(mut h.driver, pkt.attempt, 1006, true, h.now_us)
+                    }
+                }
+            }
+        },
+        TransportDuplicateClient => {
+            if !list.is_empty(h.c2s) {
+                let duplicable = match view h.c2s[0].frame {
+                    Subscribe(..) | Unsubscribe(..) | Window(..) => true,
+                    Hello(..)
+                        | Call(..)
+                        | Welcome(..)
+                        | Placed(..)
+                        | Batch(..)
+                        | Ended(..)
+                        | Reset(..)
+                        | Set(..)
+                        | Send(..)
+                        | Live(..)
+                        | Credit(..)
+                        | WindowRefused(..)
+                        | SubjectTooLong(..)
+                        | SendCredit(..)
+                        | Ping(..)
+                        | Pong(..)
+                        | Latest(..)
+                        | LatestPosition(..)
+                        | RefusedOpen(..)
+                        | QueueResume(..)
+                        | QueueReady(..)
+                        | CallPiece(..)
+                        | Revoked(..)
+                        | Piece(..) => Some(h.c2s[0].attempt) != h.active_attempt,
+                }
+                if duplicable {
+                    let dup = clone(h.c2s[0])
+                    list.insert(mut h.c2s, 1, take dup)
+                    h.oracle.duplicates += 1
+                }
+            }
+        },
+        TransportDuplicateServer => {
+            if !list.is_empty(h.s2c) {
+                if Some(h.s2c[0].attempt) != h.active_attempt {
+                    let dup = clone(h.s2c[0])
+                    list.insert(mut h.s2c, 1, take dup)
+                    h.oracle.duplicates += 1
+                } else if let Credit(..) = view h.s2c[0].frame {
+                    let dup = clone(h.s2c[0])
+                    list.insert(mut h.s2c, 1, take dup)
+                    h.oracle.duplicates += 1
+                }
+            }
+        },
+        TransportDisconnect(code) => {
+            if let Some(attempt) = h.active_attempt {
+                if h.oracle.reconnects < h.cfg.max_reconnects {
+                    h.active_attempt = None
+                    h.server.connected = false
+                    h.server.welcomed = false
+                    h.oracle.reconnects += 1
+                    client.driver.lost(mut h.driver, attempt, code, true, h.now_us)
+                }
+            }
+        },
+        ClientReconnect => {
+            if client.kernel.phase(client.driver.state(h.driver)) == Offline {
+                let _ = client.driver.submit(mut h.driver, Reconnect, h.now_us)
+            }
+        },
+        ClientPull(release_now) => {
+            let pulled = client.driver.pull(
+                mut h.driver,
+                client.wire.Budget(bytes: 1000000, work: 10000),
+                h.now_us,
+            )
+            if let Page(page) = pulled {
+                oracle_record_page(mut h, page.unit)?;
+                if release_now {
+                    let _ = client.driver.submit(mut h.driver, Release(page.id), h.now_us)
+                } else {
+                    list.push(mut h.oracle.held_pages, page.id)
+                }
+            } else if release_now && !list.is_empty(h.oracle.held_pages) {
+                let pid = std.list.remove(mut h.oracle.held_pages, 0)
+                let _ = client.driver.submit(mut h.driver, Release(pid), h.now_us)
+            }
+        },
+        ClientAckFailure(tag) => {
+            let id = intent_id(tag)
+            if let Some(idx) = find_oracle_intent(h.oracle, id) {
+                if h.oracle.intents[idx].retained && !h.oracle.intents[idx].acked {
+                    if client.driver.submit(mut h.driver, Acknowledge(clone(id)), h.now_us)
+                        == None {
+                        h.oracle.intents[idx].acked = true
+                    }
+                }
+            }
+        },
+        AdvanceClock(delta_ms) => {
+            let clamped = std.order.min(delta_ms, 60000u64)
+            h.wall_ms += clamped
+            h.now_us += clamped * 1000
+            client.driver.wake(mut h.driver, h.now_us)
+        },
+    }
+    drain_driver(mut h)
+    if client.kernel.phase(client.driver.state(h.driver)) == Terminated {
+        h.stopped = true
+        return Error("protocol harness terminated unexpectedly")
+    }
+    check_invariants(h)
+}
+
+pub fn harness_quiesce(mut h: ProtocolHarness, max_rounds: u64) -> Result[(), String] {
+    if h.stopped {
+        return check_invariants(h)
+    }
+    let mut stalled_rounds = 0u64
+    for _ in 0 .. max_rounds {
+        let mut progressed = false
+        let before_fates = h.oracle.total_fates
+        let before_subs = h.oracle.subscriptions_published
+        if client.kernel.phase(client.driver.state(h.driver)) == Offline {
+            harness_step(mut h, ClientReconnect)?;
+            progressed = true
+        }
+        while !list.is_empty(h.oracle.held_pages) {
+            harness_step(mut h, ClientPull(true))?;
+            progressed = true
+        }
+        if !list.is_empty(h.c2s) {
+            harness_step(mut h, PumpServer)?;
+            progressed = true
+        }
+        if !list.is_empty(h.s2c) {
+            harness_step(mut h, TransportDeliver)?;
+            progressed = true
+        }
+        harness_step(mut h, ClientPull(true))?;
+        let mut acked_any = false
+        for i in 0 .. list.len(h.oracle.intents) {
+            if h.oracle.intents[i].retained && !h.oracle.intents[i].acked {
+                let tag = h.oracle.intents[i].id[0]
+                harness_step(mut h, ClientAckFailure(tag))?;
+                progressed = true
+                acked_any = true
+            }
+        }
+        if h.oracle.total_fates != before_fates
+            || h.oracle.subscriptions_published != before_subs
+            || acked_any {
+            progressed = true
+            stalled_rounds = 0
+        }
+        let mut has_unsettled = false
+        for intent in h.oracle.intents {
+            if !intent.settled {
+                has_unsettled = true
+                break
+            }
+        }
+        if !progressed && has_unsettled {
+            stalled_rounds += 1
+            if stalled_rounds == 1 && h.server.welcomed {
+                harness_step(mut h, AdvanceClock(50))?;
+                harness_step(mut h, ServerRefillCredit)?;
+                progressed = true
+            } else if stalled_rounds >= 2 || !h.server.welcomed {
+                if let Some(attempt) = h.active_attempt {
+                    h.active_attempt = None
+                    h.server.connected = false
+                    h.server.welcomed = false
+                    h.oracle.reconnects += 1
+                    client.driver.lost(mut h.driver, attempt, 1006, true, h.now_us)
+                    drain_driver(mut h)
+                    harness_step(mut h, ClientReconnect)?;
+                    progressed = true
+                    stalled_rounds = 0
+                }
+            }
+        }
+        if !progressed {
+            break
+        }
+    }
+    if !h.stopped {
+        for intent in h.oracle.intents {
+            if !intent.settled || intent.fate_count != 1 {
+                return Error("quiesce(no-loss): submitted intent failed to settle exactly once")
+            }
+            if intent.retained && !intent.acked {
+                return Error("quiesce(accounting): retained failure remained unacknowledged")
+            }
+        }
+        if !list.is_empty(client.kernel.pending(client.driver.state(h.driver))) {
+            return Error("quiesce(accounting): kernel still holds pending intents after quiesce")
+        }
+        let data = recording(client.driver.observer(h.driver))
+        if list.len(data.lost) == 0 {
+            let Complete(proj) = replay(data) else {
+                return Error("quiesce(replay): tap recording failed to replay")
+            }
+            if !list.is_empty(proj.pending) {
+                return Error("quiesce(replay): tap replay pending leaked after quiesce")
+            }
+        }
+    }
+    check_invariants(h)
+}
+
+pub fn harness_run_history(
+    cfg: ProtocolFaultConfig,
+    actions: List[ProtocolAction],
+    quiesce_rounds: u64,
+) -> Result[ProtocolSummary, String] {
+    let mut h = harness_new(cfg)
+    for act in actions {
+        harness_step(mut h, act)?;
+    }
+    if quiesce_rounds > 0 {
+        harness_quiesce(mut h, quiesce_rounds)?;
+    }
+    Ok(harness_summary(h))
+}
+
+pub fn harness_summary(h: ProtocolHarness) -> ProtocolSummary {
+    let mut settled = 0u64
+    for intent in h.oracle.intents {
+        if intent.settled {
+            settled += 1
+        }
+    }
+    ProtocolSummary(
+        actions_run: list.len(h.history),
+        submitted: list.len(h.oracle.intents),
+        settled,
+        executed_on_server: list.len(h.oracle.server_exec_keys),
+        reconnects: h.oracle.reconnects,
+        resets: h.oracle.resets,
+        revokes: h.oracle.revokes,
+        reorders: h.oracle.reorders,
+        drops: h.oracle.drops,
+        duplicates: h.oracle.duplicates,
+        backpressure_hits: h.oracle.backpressure_hits,
+        subscriptions_published: h.oracle.subscriptions_published,
+        fates_published: h.oracle.total_fates,
+        retained_failures: h.oracle.retained_failures,
+    )
+}
