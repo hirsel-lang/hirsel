@@ -9,6 +9,7 @@ GPT-2 FP32 steps with `hirsel.ai/math`'s `gpt2` module against `train_gpt2.c` fr
 |---|---|
 | `forward` | Forward pass with cross-entropy loss, 3 steps after 1 untimed step |
 | `train` | Forward, `zero_grad`, backward and AdamW update, 2 steps after 1 untimed step |
+| `forward-4`, `train-4` | The same steps with Hirsel on 4 workers |
 
 Each process loads the checkpoint and tokens, runs the untimed step, then times each step
 with the monotonic clock. Loading, the untimed step, checks and output are outside the timer.
@@ -16,7 +17,7 @@ with the monotonic clock. Loading, the untimed step, checks and output are outsi
 
 | Engine | Build |
 |---|---|
-| `hirsel` | `--release`, one worker |
+| `hirsel` | `--release`; `gpt2.prepare` gets 1 worker, or 4 in the `-4` rows |
 | `llmc-strict` | `gcc -O3 -fno-fast-math -ffp-contract=off -march=x86-64 -fno-tree-vectorize -static` |
 | `llmc-omp-1`, `llmc-omp-4` | `gcc -O3 -fno-fast-math -ffp-contract=off -march=x86-64-v3 -DOMP -fopenmp -static`, with 1 and 4 OpenMP threads |
 
@@ -49,7 +50,7 @@ Setup builds both peers and generates the fixtures, then checks their digests. F
 and `tail`, `check` mode writes 10 training steps as little-endian f32: all logits including
 padding, the token losses, the mean loss, all gradients before the update, then parameters,
 first moments and second moments after it. The strict peer, the OpenMP peer with 1 and with
-4 threads, and Hirsel must write identical bytes.
+4 threads, and Hirsel with 1 and with 4 workers must write identical bytes.
 
 Each timed run prints the mean loss bits and a fold (`sum = sum*31 + bits`, u32) of the
 final parameters after `train` or of the logits after `forward`. Every engine must print
