@@ -671,7 +671,10 @@ fn measure(
             8u64
         }
         for j in 0u64 .. list.len(row.types) {
-            let part = measure(m, c, mut ids, row.types[j], depth + 1)?
+            let mut part = measure(m, c, mut ids, row.types[j], depth + 1)?
+            if ids.normal && views_by_address(m, c, t, k, ir.narrow(j), row.types[j]) {
+                part = Fixed(row: part.row, logical: 8, size: 8, align: 8, spare: empty_niche())
+            }
             let Some(sum) = int.checked_add(length, part.logical) else {
                 return Error(Layout(t))
             }
@@ -994,6 +997,7 @@ fn field_place(
     let mut home: Option[bool] = None
     // A variant field must carry its discriminant, including case zero.
     let mut variant = true
+    let mut away = false
     if w.compact {
         let Some(row) = row_for(w.core.address_rows, base) else {
             return Error(Layout(t))
@@ -1023,6 +1027,7 @@ fn field_place(
                 return Error(Layout(t))
             }
             variant = shape.variant
+            away = holds_address(shape, arm, index)
         }
     }
     ir.push(
@@ -1033,6 +1038,10 @@ fn field_place(
             source.closed_ops.FieldStep(index)
         },
     )
+    if away {
+        ir.push(mut steps, source.closed_ops.DerefStep)
+        home = None
+    }
     let inner = if is_lane(t) {
         None
     } else {
@@ -1061,6 +1070,60 @@ fn field_place(
         }
     }
     Ok(dst)
+}
+
+// Whether `shape` holds the address of what its field `index` views.
+fn holds_address(shape: DataShape, arm: u32, index: u32) -> bool {
+    if !shape.is_scoped || int.widen(arm) >= list.len(shape.cases) {
+        return false
+    }
+    let fields = view shape.cases[int.widen(arm)].fields
+    if int.widen(index) >= list.len(fields) {
+        return false
+    }
+    if let ViewEdge(DataEdge(item: PointerField(row), ..)) = fields[int.widen(index)].1 {
+        row != Synthetic(RegionToken)
+    } else {
+        false
+    }
+}
+
+fn held_by_address(ids: Indices, row: u32, arm: u32, index: u32) -> bool {
+    if let Some(shape) = map.get(ids.data, LayoutRow(row)) {
+        holds_address(shape, arm, index)
+    } else {
+        false
+    }
+}
+
+// Write the address `v` into the field `index` of `to`, which views a `t`.
+fn store_address(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    to: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+    v: u32,
+) -> Result[(), Issue] {
+    let Some(raw) = row_for(w.core.address_rows, to) else {
+        return Error(Layout(t))
+    }
+    let Some(row) = resolve_row(w, raw) else {
+        return Error(Layout(t))
+    }
+    let (Some(shape), Some(layout)) = (map.get(ids.data, row), declared(c, ids, t)) else {
+        return Error(Layout(t))
+    }
+    let step = if shape.variant {
+        source.closed_ops.VariantFieldStep(arm, index)
+    } else {
+        source.closed_ops.FieldStep(index)
+    }
+    let at = locate(mut w, 2, to, [step], pointer_slot(layout.row))
+    write(mut w, at, v)
+    Ok(())
 }
 
 fn get_field(
@@ -1347,6 +1410,46 @@ fn settled_whole(
     }
 }
 
+// Whether a value of type `t` holds elements of an array in its own bytes.
+fn holds_elements(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if option.is_some(types.inline_parts(c.tys, t)) {
+        return true
+    }
+    if let types.RecordOf(r) = c.tys[int.widen(t)] && m.records[int.widen(r)].is_resource {
+        return false
+    }
+    let cases = case_count(m, c, t)
+    for arm in 0u32
+        .. if cases == 0 {
+            1
+        } else {
+            cases
+        } {
+        for part in layout_fields(m, c, t, arm) {
+            if holds_elements(m, c, part) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Whether a recipe holds part `index`, a view of an `item`, as the address of the item. A slice
+// of an array in the item would otherwise read a copy that ends with the scoped value.
+fn views_by_address(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    arm: u32,
+    index: u32,
+    item: u32,
+) -> bool {
+    view_part(m, c, t, arm, index)
+        && holds_elements(m, c, item)
+        && !holds_scoped(m, c, item)
+        && !holds_document(m, c, item, 0)
+}
+
 // Whether a scoped value of type `t` declares part `index` as a view, so another value owns it.
 fn view_part(m: source.syntax.Module, c: check.Checked, t: u32, arm: u32, index: u32) -> bool {
     match c.tys[int.widen(t)] {
@@ -1594,6 +1697,31 @@ fn keeps_flag(c: check.Checked, w: Writer, x: source.syntax.ExprId) -> bool {
         && option.is_none(row_for(w.taken, x.index))
 }
 
+// The place of `arg`, which part `index` of a `t` views as a `ty`.
+fn viewed_operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    arg: source.syntax.ExprId,
+    t: u32,
+    arm: u32,
+    index: u32,
+    ty: u32,
+) -> Result[u32, Issue] {
+    if gives_payload(c, w, arg, ty) {
+        held_content(m, c, ids, mut w, arg, ty)
+    } else if changes_row(c, ids, arg, ty) {
+        Error(lent_field(m, c, t, arm, index, arg, ty))
+    } else if becomes_pair(c, arg, ty) || lends_scoped(c, ids, arg, ty) {
+        callable_as(m, c, ids, mut w, arg, ty, check.NONE)
+    } else if c.kind[int.widen(arg.index)] == check.LOCAL {
+        local_value(m, c, ids, mut w, arg, check.NONE)
+    } else {
+        expression(m, c, ids, mut w, arg)
+    }
+}
+
 // Build the value and leave its finished fields owned one by one, for a caller
 // whose next step can still fail.
 fn construct_fields(
@@ -1648,7 +1776,13 @@ fn construct_fields(
         } else {
             declared(c, ids, ty)
         }
-        if let Some(child) = inline {
+        if held_by_address(ids, layout.row, arm, index) {
+            let v = viewed_operand(m, c, ids, mut w, arg, t, arm, index, ty)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            store_address(c, ids, mut w, to, arm, index, ty, v)?
+        } else if let Some(child) = inline {
             let at = field_place(c, ids, mut w, to, arm, index, ty)?
             // What holds views and owns nothing is built in its place, or copied whole into it.
             let plain = holds_scoped(m, c, ty) && !owns(m, c, ty)
@@ -1670,18 +1804,7 @@ fn construct_fields(
                         lend(m, c, ids, mut w, at, from, ty)
                     }
                 } else {
-                    let arg_ty = c.types[int.widen(arg.index)]
-                    let v = if gives_payload(c, w, arg, ty) {
-                        held_content(m, c, ids, mut w, arg, ty)?
-                    } else if changes_row(c, ids, arg, ty) {
-                        return Error(lent_field(m, c, t, arm, index, arg, ty))
-                    } else if becomes_pair(c, arg, ty) || lends_scoped(c, ids, arg, ty) {
-                        callable_as(m, c, ids, mut w, arg, ty, check.NONE)?
-                    } else if c.kind[int.widen(arg.index)] == check.LOCAL {
-                        local_value(m, c, ids, mut w, arg, check.NONE)?
-                    } else {
-                        expression(m, c, ids, mut w, arg)?
-                    }
+                    let v = viewed_operand(m, c, ids, mut w, arg, t, arm, index, ty)?
                     if w.terminated {
                         return Ok(check.NONE)
                     }

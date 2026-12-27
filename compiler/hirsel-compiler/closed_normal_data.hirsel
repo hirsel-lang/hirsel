@@ -13,7 +13,7 @@ type DataItem: plain =
     | InlineField(RowRef)
     | HandleField(u8, Option[RowRef])
     | NodeField(u8, RowRef)
-    | RegionField
+    | PointerField(RowRef)
 
 // Lists nest directly in a field. Other composites, including maps,
 // are referenced by row, so a sequence depth and one leaf suffice.
@@ -635,7 +635,12 @@ fn checked_data(
             let borrowed = is_scoped
                 && (paired || !holds_document(m, c, item, 0))
                 && (start == check.NONE || check.direct_view(m, m.fields[int.widen(start) + k].ty))
-            let data = if borrowed {
+            let data = if borrowed && views_by_address(m, c, t, arm, ir.narrow(k), item) {
+                ViewEdge(DataEdge(
+                    lists: 0,
+                    item: PointerField(LayoutRow(inline_layout(c, ids, item)?.row)),
+                ))
+            } else if borrowed {
                 ViewEdge(edge)
             } else {
                 Edge(edge)
@@ -669,7 +674,7 @@ fn checked_data(
 
 // Where each form writes a number of its own into a layout: a child's row, a code signature, or
 // what a finalizer's number decides.
-type RowGap: plain = ChildGap(RowRef) | CodeGap(u32) | RegionGap | HookGap
+type RowGap: plain = ChildGap(RowRef) | CodeGap(u32) | PointeeGap(RowRef) | HookGap
 
 // A row's layout as every form of one program shares it. All bytes outside the gaps are the same
 // in each form.
@@ -774,9 +779,9 @@ fn data_edge(mut out: LayoutWire, edge: DataEdge, wide: bool) {
             shape_word(mut out.data, 1, wide)
             leave_gap(mut out, ChildGap(row))
         },
-        RegionField => {
+        PointerField(row) => {
             shape_word(mut out.data, 27, wide)
-            leave_gap(mut out, RegionGap)
+            leave_gap(mut out, PointeeGap(row))
         },
     }
 }
@@ -857,13 +862,25 @@ fn hook_gap(mut out: LayoutWire, grant: Option[u64]) {
     ir.put_bytes2(mut out.data, 0u8, 0)
 }
 
+// The row of the value that the pointee `row` is, if it is one a scoped value views.
+fn viewed_row(ids: Indices, row: RowRef) -> Option[RowRef] {
+    if let LayoutRow(
+        raw,
+    ) = row && raw != ENV
+        && option.is_none(resource_node(ids, raw))
+        && option.is_some(map.get(ids.data, row)) {
+        return Some(row)
+    }
+    None
+}
+
 fn write_layout(
     mut out: Bytes,
     layout: LayoutWire,
     rows: RowNumbering,
     signatures: Map[Atom, u32],
     wide: bool,
-    token: Option[u32],
+    pointees: Map[RowRef, u32],
     hook: Option[Bytes],
 ) -> Result[(), String] {
     let mut from = 0u64
@@ -883,9 +900,9 @@ fn write_layout(
                 }
                 shape_word(mut out, index, wide)
             },
-            RegionGap => {
-                let Some(index) = token else {
-                    return Error("missing region pointee")
+            PointeeGap(row) => {
+                let Some(index) = ir.map_get(pointees, row) else {
+                    return Error(normal_row_problem("write_layout.pointee", row))
                 }
                 shape_word(mut out, index, wide)
             },
@@ -906,7 +923,7 @@ fn fill_layout(
     mut rows: RowNumbering,
     signatures: Map[Atom, u32],
     wide: bool,
-    token: Option[u32],
+    pointees: Map[RowRef, u32],
     hook: Option[Bytes],
 ) -> Result[Bytes, String] {
     let wire = if wide {
@@ -915,7 +932,7 @@ fn fill_layout(
         view layout.compact
     }
     let mut out: Bytes = list.with_capacity(list.len(wire.data) + 8 * list.len(wire.gaps))
-    write_layout(mut out, wire, rows, signatures, wide, token, hook)?
+    write_layout(mut out, wire, rows, signatures, wide, pointees, hook)?
     Ok(take out)
 }
 
@@ -1030,7 +1047,6 @@ fn data_digest(c: check.Checked, ids: Indices, root: RowRef) -> Result[Inline[u8
     let mut sigs = data_signatures(true)
     let mut pending: List[RowRef] = [root]
     let mut hooks: Map[RowRef, Bytes] = map.new()
-    let mut token: Option[u32] = None
     let mut size = 8u64
     while let Some(row) = ir.pop(mut pending) {
         let Some(layout) = map.get(ids.layouts, row) else {
@@ -1045,8 +1061,11 @@ fn data_digest(c: check.Checked, ids: Indices, root: RowRef) -> Result[Inline[u8
                     let _ = number_row_ref(mut rows, child)
                 },
                 CodeGap(number) => digest_signature(c, ids, number, mut rows, mut sigs)?,
-                RegionGap => {
-                    token = Some(pointee_number(mut sigs.pointees, Synthetic(RegionToken)))
+                PointeeGap(held) => {
+                    let _ = pointee_number(mut sigs.pointees, held)
+                    if let Some(child) = viewed_row(ids, held) {
+                        let _ = number_row_ref(mut rows, child)
+                    }
                 },
                 HookGap => {},
             }
@@ -1060,6 +1079,10 @@ fn data_digest(c: check.Checked, ids: Indices, root: RowRef) -> Result[Inline[u8
             ir.push(mut pending, rows.order[i])
         }
     }
+    let mut pointees: Map[RowRef, u32] = map.new()
+    for i in 0u64 .. list.len(sigs.pointees) {
+        ir.map_insert(mut pointees, sigs.pointees[i], ir.narrow(i))
+    }
     let mut out: Bytes = list.with_capacity(size + 16)
     ir.put_word_le(mut out, list.len(rows.order))
     for row in rows.order {
@@ -1071,7 +1094,7 @@ fn data_digest(c: check.Checked, ids: Indices, root: RowRef) -> Result[Inline[u8
         } else {
             None
         }
-        write_layout(mut out, layout.wide, rows, sigs.ids, true, token, hook)?
+        write_layout(mut out, layout.wide, rows, sigs.ids, true, pointees, hook)?
     }
     ir.put_word_le(mut out, list.len(sigs.order))
     for signature in sigs.order {
@@ -1099,8 +1122,8 @@ fn lay_gaps(
                 let sig = code_signature(ids, number)
                 let _ = normal_intern(c, ids, sig, mut p, Callback(number), ENV)?
             },
-            RegionGap => {
-                let _ = pointee_ref(c, ids, mut p, Synthetic(RegionToken))?
+            PointeeGap(held) => {
+                let _ = pointee_ref(c, ids, mut p, held)?
             },
             HookGap => {},
         }
@@ -1119,8 +1142,7 @@ fn data_layout(
     if layout.hooked {
         hook_members(c, ids, mut p, row)?
         let hook = layout_hook(ids, mut p, row)
-        let token = ir.map_get(p.pointees.ids, Synthetic(RegionToken))
-        let data = fill_layout(layout, mut p.shapes, p.signatures, false, token, hook)?
+        let data = fill_layout(layout, mut p.shapes, p.signatures, false, p.pointees.ids, hook)?
         ir.map_insert(mut p.shape_rows, row, take data)
     }
     Ok(())
@@ -1985,8 +2007,7 @@ fn outliving_regions(m: source.syntax.Module, def: source.syntax.Function, r: u3
     while next < list.len(out) {
         for i in check.low(def.outlives) .. check.high(def.outlives) {
             let (a, inner) = m.outlives[i]
-            if check.same_name(m, inner, out[next])
-                && !names_one(m, out, a) {
+            if check.same_name(m, inner, out[next]) && !names_one(m, out, a) {
                 ir.push(mut out, a)
             }
         }
@@ -2311,7 +2332,7 @@ fn storage_wire(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result
         lay_gaps(c, ids, mut p, layout, from, list.len(layout.gaps))?
     }
     let mut data: Bytes = ir.empty_list()
-    write_layout(mut data, layout, p.shapes, p.signatures, false, None, None)?
+    write_layout(mut data, layout, p.shapes, p.signatures, false, p.pointees.ids, None)?
     p.at = outer
     ir.map_insert(mut p.storage_wires, row, ir.dup(data))
     Ok(take data)
