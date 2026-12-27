@@ -1694,6 +1694,43 @@ static void free_list(Context *ctx, uint64_t *list) {
     assert(!CALL(ctx, task_free_list, (uint64_t)list).status);
 }
 
+static unsigned char growth_pattern(uint64_t i) {
+    return (unsigned char)(i * 37 + 11 + (i >> 3));
+}
+
+static void verify_task_list_growth_copies(void) {
+    enum { ROOT = 1 << 20 };
+    static const uint64_t old_sizes[] = {
+        0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4097};
+    Context *ctx = block_context(ROOT);
+    hirsel_core_task_bind(ctx);
+    for (size_t i = 0; i < sizeof old_sizes / sizeof *old_sizes; ++i) {
+        const uint64_t old_size = old_sizes[i];
+        const uint64_t old_charge = (old_size + 7) & ~7UL;
+        uint64_t *list = (uint64_t *)CALL(ctx, task_list_new, 0).value;
+        assert(list && !list[0] && !list[1] && !list[2] && !list[3]);
+        if (old_size) {
+            Answer made = CALL(ctx, task_list_reserve, (uint64_t)list, 1, old_size, 1, old_size, 8);
+            assert(!made.status && list[1] == old_size && list[2] == old_size);
+            assert(list[3] == old_charge);
+            for (uint64_t j = 0; j < old_size; ++j)
+                ((unsigned char *)list[0])[j] = growth_pattern(j);
+        }
+        assert_room(ctx, ROOT - old_charge);
+        const uint64_t new_capacity = old_size ? old_size * 2 : 1;
+        const uint64_t new_charge = (new_capacity + 7) & ~7UL;
+        Answer grown = CALL(ctx, task_list_reserve, (uint64_t)list, 1, 1, 1, 0, 8);
+        assert(!grown.status && list[1] == old_size + 1 && list[2] == new_capacity);
+        assert(list[3] == new_charge);
+        for (uint64_t j = 0; j < old_size; ++j)
+            assert(((unsigned char *)list[0])[j] == growth_pattern(j));
+        assert_room(ctx, ROOT - new_charge);
+        free_list(ctx, list);
+        assert_room(ctx, ROOT);
+    }
+    hirsel_core_context_free(ctx);
+}
+
 // A block with no charge names no payer: its limit may be gone before the block is.
 static void assert_unpaid(const uint64_t *block) { assert(!block[-2] && !block[-1]); }
 
@@ -1949,6 +1986,7 @@ int main(int argc, char **argv) {
 #ifdef __x86_64__
     link_list_routines();
     verify_one_block_lists();
+    verify_task_list_growth_copies();
 #endif
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;

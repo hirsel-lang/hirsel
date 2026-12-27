@@ -75,6 +75,62 @@
 .equ TRACE_SURVIVAL, 48
 .equ TRACE_BUCKETS, TRACE_SURVIVAL+64*8
 
+# Copy exactly \count bytes from disjoint \source to \destination. The tail overlaps
+# the preceding move, and short copies read one byte at a time.
+.macro copy_exact source, destination, count
+    cmp \count, 32
+    jb .Lcopy_small\@
+    cmp \count, 64
+    jbe .Lcopy_tail\@
+.Lcopy_more\@:
+    movups xmm0, [\source]
+    movups xmm1, [\source + 16]
+    movups [\destination], xmm0
+    movups [\destination + 16], xmm1
+    add \source, 32
+    add \destination, 32
+    sub \count, 32
+    cmp \count, 64
+    ja .Lcopy_more\@
+.Lcopy_tail\@:
+    movups xmm0, [\source]
+    movups xmm1, [\source + 16]
+    movups [\destination], xmm0
+    movups [\destination + 16], xmm1
+    cmp \count, 32
+    je .Lcopy_done\@
+    lea r10, [\source + \count - 32]
+    lea r11, [\destination + \count - 32]
+    movups xmm0, [r10]
+    movups xmm1, [r10 + 16]
+    movups [r11], xmm0
+    movups [r11 + 16], xmm1
+    jmp .Lcopy_done\@
+.Lcopy_small\@:
+    cmp \count, 16
+    jb .Lcopy_bytes\@
+    movups xmm0, [\source]
+    movups [\destination], xmm0
+    cmp \count, 16
+    je .Lcopy_done\@
+    lea r10, [\source + \count - 16]
+    lea r11, [\destination + \count - 16]
+    movups xmm0, [r10]
+    movups [r11], xmm0
+    jmp .Lcopy_done\@
+.Lcopy_bytes\@:
+    test \count, \count
+    je .Lcopy_done\@
+.Lcopy_byte\@:
+    movzx eax, BYTE PTR [\source]
+    mov BYTE PTR [\destination], al
+    add \source, 1
+    add \destination, 1
+    sub \count, 1
+    jne .Lcopy_byte\@
+.Lcopy_done\@:
+.endm
+
 .macro trace_pages size
     xor edi, edi
     mov esi, \size
@@ -1497,38 +1553,7 @@
     test rsi, rsi
     je .Lfirst
     mov rcx, r12
-    # Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
-    sub rcx, 32
-    jb .Lcopy_words
-.Lcopy_wide:
-    movups xmm0, [rsi]
-    movups xmm1, [rsi + 16]
-    movups [rdi], xmm0
-    movups [rdi + 16], xmm1
-    add rsi, 32
-    add rdi, 32
-    sub rcx, 32
-    jae .Lcopy_wide
-.Lcopy_words:
-    add rcx, 32
-    jmp .Lcopy_check
-.Lcopy_word:
-    mov rax, [rsi]
-    mov [rdi], rax
-    add rsi, 8
-    add rdi, 8
-.Lcopy_check:
-    sub rcx, 8
-    jae .Lcopy_word
-    add rcx, 8
-    je .Lrelease
-.Lcopy_tail:
-    movzx eax, byte ptr [rsi]
-    mov [rdi], al
-    add rsi, 1
-    add rdi, 1
-    sub rcx, 1
-    jne .Lcopy_tail
+    copy_exact rsi, rdi, rcx
 .Lrelease:
     mov rdi, [r15]
     lea rax, [r15 + LIST_STORAGE]

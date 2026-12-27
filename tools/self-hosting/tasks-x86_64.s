@@ -9,6 +9,62 @@
     call [rip+0]
 .endm
 
+# Copy exactly \count bytes from disjoint \source to \destination. Full tails overlap the
+# preceding move, and the short tail reads one byte at a time so spare capacity is never read.
+.macro COPY_EXACT source, destination, count
+    cmp \count, 32
+    jb .Lcopy_small\@
+    cmp \count, 64
+    jbe .Lcopy_tail\@
+.Lcopy_more\@:
+    movups xmm0, [\source]
+    movups xmm1, [\source+16]
+    movups [\destination], xmm0
+    movups [\destination+16], xmm1
+    add \source, 32
+    add \destination, 32
+    sub \count, 32
+    cmp \count, 64
+    ja .Lcopy_more\@
+.Lcopy_tail\@:
+    movups xmm0, [\source]
+    movups xmm1, [\source+16]
+    movups [\destination], xmm0
+    movups [\destination+16], xmm1
+    cmp \count, 32
+    je .Lcopy_done\@
+    lea r10, [\source+\count-32]
+    lea r11, [\destination+\count-32]
+    movups xmm0, [r10]
+    movups xmm1, [r10+16]
+    movups [r11], xmm0
+    movups [r11+16], xmm1
+    jmp .Lcopy_done\@
+.Lcopy_small\@:
+    cmp \count, 16
+    jb .Lcopy_bytes\@
+    movups xmm0, [\source]
+    movups [\destination], xmm0
+    cmp \count, 16
+    je .Lcopy_done\@
+    lea r10, [\source+\count-16]
+    lea r11, [\destination+\count-16]
+    movups xmm0, [r10]
+    movups [r11], xmm0
+    jmp .Lcopy_done\@
+.Lcopy_bytes\@:
+    test \count, \count
+    je .Lcopy_done\@
+.Lcopy_byte\@:
+    movzx r10d, BYTE PTR [\source]
+    mov BYTE PTR [\destination], r10b
+    add \source, 1
+    add \destination, 1
+    sub \count, 1
+    jne .Lcopy_byte\@
+.Lcopy_done\@:
+.endm
+
 # The compiler reserves r14 across every call. It holds the Context of this fiber.
 # Save every SysV callee-save register that the compiler may write. Five saves
 # keep the stack aligned for the compiler and for the runtime calls below.
@@ -874,28 +930,37 @@
 
 .section .text.task_list_reserve
     # Native (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, alignment=r9) -> element_ptr in rax.
+    mov r11, [rdi+8]
+    mov r10, [rdi+16]
+    mov rax, r11
+    add rax, rdx
+    jb .Ltlr_frame_ovf
+    cmp rax, r10
+    ja .Ltlr_frame_grow
+    mov [rdi+8], rax
+    mov rax, r11
+    mul rsi
+    mov rcx, [rdi]
+    add rax, rcx
+    xor edx, edx
+    ret
+.Ltlr_frame_grow:
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
     mov [rsp+64], rdx
     mov [rsp+72], rcx
     mov [rsp+80], r9
-    mov r9, [rdi+8]
-    mov r10, [rdi+16]
-    mov rax, r9
-    add rax, rdx
-    jb .Ltlr_ovf
     mov [rsp+88], rax
-    cmp rax, r10
-    ja .Ltlr_grow
-    mov [rdi+8], rax
-    mov rax, r9
-    mul rsi
-    mov rcx, [rdi]
-    add rax, rcx
-    add rsp, 120
-    xor edx, edx
-    ret
+    jmp .Ltlr_grow
+.Ltlr_frame_ovf:
+    sub rsp, 120
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], rdx
+    mov [rsp+72], rcx
+    mov [rsp+80], r9
+    jmp .Ltlr_ovf
 .Ltlr_grow:
     # new_cap = max(max(old_cap * 2, need), minimum)
     mov r11, r10
@@ -973,24 +1038,7 @@
     mul r10
     mov rcx, rax
     mov r9, rdi
-.Ltlr_cp8:
-    cmp rcx, 8
-    jb .Ltlr_cp1
-    mov r10, [rsi]
-    mov [r9], r10
-    add rsi, 8
-    add r9, 8
-    sub rcx, 8
-    jmp .Ltlr_cp8
-.Ltlr_cp1:
-    test rcx, rcx
-    je .Ltlr_free_old
-    movzx r10d, BYTE PTR [rsi]
-    mov BYTE PTR [r9], r10b
-    add rsi, 1
-    add r9, 1
-    sub rcx, 1
-    jmp .Ltlr_cp1
+    COPY_EXACT rsi, r9, rcx
 .Ltlr_free_old:
     mov r8, [rsp+48]
     mov rsi, [r8]
@@ -1193,32 +1241,7 @@
     lea rsi, [r8+LIST_STORAGE]
     mov r9, rax
     mov rcx, [rsp+64]
-.Ltld_cp16:
-    cmp rcx, 16
-    jb .Ltld_cp8
-    movups xmm0, [rsi]
-    movups [r9], xmm0
-    add rsi, 16
-    add r9, 16
-    sub rcx, 16
-    jmp .Ltld_cp16
-.Ltld_cp8:
-    cmp rcx, 8
-    jb .Ltld_cp1
-    mov r10, [rsi]
-    mov [r9], r10
-    add rsi, 8
-    add r9, 8
-    sub rcx, 8
-.Ltld_cp1:
-    test rcx, rcx
-    je .Ltld_charge
-    movzx r10d, BYTE PTR [rsi]
-    mov BYTE PTR [r9], r10b
-    add rsi, 1
-    add r9, 1
-    sub rcx, 1
-    jmp .Ltld_cp1
+    COPY_EXACT rsi, r9, rcx
 .Ltld_charge:
     mov rdx, [rsp+56]
     mov rdi, [r8-8]
@@ -1362,6 +1385,17 @@
 .section .text.task_list_try_reserve
     # Native (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, out_cap=r9) -> 0 ok, 1 refused.
     # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
+    mov r11, [rdi+8]
+    mov r10, [rdi+16]
+    mov rax, r11
+    add rax, rdx
+    jb .Ltltr_frame_ovf
+    cmp rax, r10
+    ja .Ltltr_frame_grow
+    xor eax, eax
+    xor edx, edx
+    ret
+.Ltltr_frame_grow:
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
@@ -1369,17 +1403,16 @@
     mov [rsp+72], rcx
     mov [rsp+80], r8
     mov [rsp+88], r9
-    mov r9, [rdi+8]
-    mov r10, [rdi+16]
-    mov rax, r9
-    add rax, rdx
-    jb .Ltltr_ovf
-    cmp rax, r10
-    ja .Ltltr_grow
-    add rsp, 120
-    xor eax, eax
-    xor edx, edx
-    ret
+    jmp .Ltltr_grow
+.Ltltr_frame_ovf:
+    sub rsp, 120
+    mov [rsp+48], rdi
+    mov [rsp+56], rsi
+    mov [rsp+64], rdx
+    mov [rsp+72], rcx
+    mov [rsp+80], r8
+    mov [rsp+88], r9
+    jmp .Ltltr_ovf
 .Ltltr_grow:
     mov r11, r10
     add r11, r10
@@ -1438,24 +1471,7 @@
     mul r10
     mov rcx, rax
     mov r9, rdi
-.Ltltr_cp8:
-    cmp rcx, 8
-    jb .Ltltr_cp1
-    mov r10, [rsi]
-    mov [r9], r10
-    add rsi, 8
-    add r9, 8
-    sub rcx, 8
-    jmp .Ltltr_cp8
-.Ltltr_cp1:
-    test rcx, rcx
-    je .Ltltr_free_old
-    movzx r10d, BYTE PTR [rsi]
-    mov BYTE PTR [r9], r10b
-    add rsi, 1
-    add r9, 1
-    sub rcx, 1
-    jmp .Ltltr_cp1
+    COPY_EXACT rsi, r9, rcx
 .Ltltr_free_old:
     mov r8, [rsp+48]
     mov rsi, [r8]
