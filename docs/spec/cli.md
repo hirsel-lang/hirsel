@@ -2304,7 +2304,7 @@ its kind there:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
-| `history_open(…)` | Opening the file of saved compiles, and reading where its objects are. The name in brackets is the part of the command that opened it, as `request` or `test check`. | Files opened |
+| `history_open(…)` | Opening the file of saved compiles, and reading where its objects are. The name in brackets is the part of the command that opened it, as `request` or `test check`. | Files opened, or 0 when the command or its resident checker still had the file open |
 | `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
@@ -2325,14 +2325,19 @@ and no `object_write` or `history_write`. `bytes` is the size before compression
 | `generation_handoff` | Starting or reaching the process and telling it. | 1 |
 | `history_encode` | Encoding and hashing what the compile made. | Objects |
 | `history_lock` | Waiting for another command that is writing the same saved history. | 0 |
-| `history_open(save)` | Opening that history to add to it. | Files opened |
+| `history_open(save)` | Opening that history to add to it. | Files opened, or 0 when the command still had the file open |
 | `object_write` | Writing the objects that the cache does not have. | Objects written |
 | `history_write` | Updating the index, and removing objects that no saved compile uses. | Compiles in the index |
 | `store_growth` | By how much the save made the file of saved compiles longer. | 1 |
 
 The background process has no report of its own. The next build of the same program reports the save
 that it finished: `history_open(publisher)` counts how often it opened the file and the bytes it read,
-and `store_growth(publisher)` the bytes by which the file grew.
+and `store_growth(publisher)` the bytes by which the file grew. It keeps the file open from one save
+to the next, so the count is 0 for a save that follows another.
+
+A resident workspace checker gets the next build ready between two requests. The next build it
+compiles reports that with a `settlement` row in `result.cache`, whose `reason` has the time it took
+and the files of saved compiles it opened.
 
 `result.invalidation` counts the bodies the command `reused`, on the strength of their saved
 proofs, and `rechecked`. A body counts once in the two together, however many rounds and checks

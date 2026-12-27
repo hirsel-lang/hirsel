@@ -336,6 +336,43 @@ fn charge_parses(mut live: Map[String, bool], rows: List[check.ParseRow]) -> u64
     size
 }
 
+// The pages that the index of saved parses names, as this command last read it.
+type SeenParses {
+    // The inode, size and time of that index, or None when there was none.
+    stamp: Option[(u64, u64, i64)],
+    live: Map[String, bool],
+    size: u64,
+}
+
+// Reads the index of saved parses into `seen`, unless `seen` is of the index that is there now.
+// Answers false when there is one that this process cannot read.
+fn see_parses(
+    store: self_host.BuildCache,
+    mut seen: Option[SeenParses],
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    let found = host.stat(store.workspace, "\(history_rel(store))/\(PARSE_INDEX)")
+    let stamp = match found {
+        Ok(stat) => Some((stat.inode, stat.size, stat.modified_ns)),
+        Error(NotFound) => None,
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => {
+            seen = None
+            return false
+        },
+    }
+    if let Some(last) = view seen && last.stamp == stamp {
+        return true
+    }
+    seen = None
+    let Some(take rows) = read_parse_index(store, mut timed) else {
+        return false
+    }
+    let mut live: Map[String, bool] = map.new()
+    let size = charge_parses(mut live, rows)
+    seen = Some(SeenParses(stamp, live: take live, size))
+    true
+}
+
 fn read_parse_file(
     store: self_host.BuildCache,
     scope: Bytes,
@@ -674,16 +711,22 @@ fn shard_name(shard: u64) -> String {
     "\(string.slice(digits, shard / 16, shard / 16 + 1))\(string.slice(digits, shard % 16, shard % 16 + 1))"
 }
 
-// Any later save can do this as well, so it gives way to whoever holds the store's lock.
-fn clean_history(store: self_host.BuildCache, dir: Dir, shard: u64) waits {
+// Any later save can do this as well, so it gives way to whoever holds the store's lock. The index
+// of parses changes only under that lock, so `seen` cannot fall behind while this command has it.
+fn clean_history(
+    store: self_host.BuildCache,
+    dir: Dir,
+    shard: u64,
+    mut seen: Option[SeenParses],
+) waits {
     let Some(lock) = self_host.lock_if_free(store.workspace, clone(store.lock_rel)) else {
         return
     }
     let mut timed = compile_stats.sections(false)
-    if let Some(parses) = read_parse_index(store, mut timed) {
-        let mut live: Map[String, bool] = map.new()
-        let _ = charge_parses(mut live, parses)
-        clean_shard(dir, shard, live)
+    if see_parses(store, mut seen, mut timed) {
+        if let Some(parses) = view seen {
+            clean_shard(dir, shard, parses.live)
+        }
     }
     clean_temporaries(dir)
     clean_other_versions(store, dir)
@@ -877,8 +920,11 @@ pub fn trim_history(store: self_host.BuildCache, limit: u64) -> Result[(u64, u64
         return Ok((0, 0))
     }
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
-    let dropped = keep_newest(store, dir, part)?
-    hbin_compact(dir, part)?
+    let mut arena = hbin_lock(dir)?
+    let dropped = keep_newest(store, dir, mut arena, part)
+    let _ = host.unlock(mut arena.file)
+    let dropped = dropped?
+    hbin_compact(dir, mut arena, part)?
     Ok((int.saturating_sub(before, history_bytes(store)?), dropped))
 }
 
@@ -894,8 +940,13 @@ fn history_bytes(store: self_host.BuildCache) -> Result[u64, String] waits {
     }
 }
 
-fn keep_newest(store: self_host.BuildCache, dir: Dir, part: u64) -> Result[u64, String] waits {
-    let mut arena = hbin_lock(dir)?
+// The caller holds the lock of `arena`.
+fn keep_newest(
+    store: self_host.BuildCache,
+    dir: Dir,
+    mut arena: Hbin,
+    part: u64,
+) -> Result[u64, String] waits {
     let mut timed = compile_stats.sections(false)
     let (shard, take saved) = hbin_revisions(store, arena.index, false, mut timed)
     let count = list.len(saved)
@@ -1346,53 +1397,204 @@ fn no_history_work() -> HistoryWork {
     HistoryWork(opens: 0, read: 0, grown: 0)
 }
 
-// The history while this command holds its lock, for one save or more.
+// The history while this command holds its lock.
 type HeldHistory {
     dir: Dir,
     arena: Hbin,
-    // Whether `arena` differs from the file since a save that did not commit.
+    // Whether `arena` differs from the file since a batch that did not commit.
     stale: bool,
+    parses: Option[SeenParses],
     // The shards to clean once the lock is free.
     shards: List[u64],
     work: HistoryWork,
 }
 
+// The history between two batches of one command: open, but without its lock.
+type IdleHistory {
+    arena: Hbin,
+    parses: Option[SeenParses],
+}
+
 // Holds the history's own lock and never the store's, which every lookup and build of a tool
-// shares.
+// shares. The file is opened only if `idle` does not have it open.
 fn hold_history(
     store: self_host.BuildCache,
+    take idle: Option[IdleHistory],
     mut timed: compile_stats.Sections,
 ) -> Result[HeldHistory, String] waits {
     let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
-    if history_bytes(store)? > history_capacity(store) {
-        // A compaction that keeps failing may not let the file grow.
-        hbin_compact(dir, history_capacity(store))?
+    let mut parses: Option[SeenParses] = None
+    let mut kept: Option[HostFile] = None
+    if let Some(IdleHistory(arena: Hbin(file: take file, ..), parses: take seen)) = take idle {
+        kept = Some(take file)
+        parses = take seen
     }
     compile_stats.enter(mut timed)
-    let locked = hbin_hold(dir)?
+    let (take file, size, opened) = hbin_hold(dir, take kept)?
     compile_stats.leave(mut timed, "history_lock")
     compile_stats.enter(mut timed)
-    let arena = hbin_held(take locked)
-    let read = hbin_index_bytes(arena.index)
-    compile_stats.handled(mut timed, 1, read)
+    let mut arena = hbin_held(take file, size)
+    let mut work = HistoryWork(opens: opened, read: hbin_index_bytes(arena.index), grown: 0)
+    if size > history_capacity(store) {
+        // A compaction that keeps failing may not let the file grow.
+        let _ = host.unlock(mut arena.file)
+        hbin_compact(dir, mut arena, history_capacity(store))?
+        let Hbin(file: take file, ..) = take arena
+        let (take file, size, opened) = hbin_hold(dir, Some(take file))?
+        arena = hbin_held(take file, size)
+        work.opens += opened
+        work.read += hbin_index_bytes(arena.index)
+    }
+    compile_stats.handled(mut timed, work.opens, work.read)
     compile_stats.leave(mut timed, "history_open(save)")
     Ok(HeldHistory(
         dir: take dir,
         arena: take arena,
         stale: false,
+        parses: take parses,
         shards: [],
-        work: HistoryWork(opens: 1, read, grown: 0),
+        work: take work,
     ))
 }
 
-fn save_held(
+// Frees the lock and removes old files.
+fn release_history(
     store: self_host.BuildCache,
-    mut held: HeldHistory,
-    take ready: PreparedRevision,
+    take held: HeldHistory,
+    mut timed: compile_stats.Sections,
+) -> IdleHistory waits {
+    let HeldHistory(
+        dir: take dir,
+        arena: take mut arena,
+        parses: take mut parses,
+        shards: take shards,
+        ..,
+    ) = take held
+    let _ = host.unlock(mut arena.file)
+    compile_stats.enter(mut timed)
+    for shard in shards {
+        clean_history(store, dir, shard, mut parses)
+    }
+    compile_stats.leave(mut timed, "history_write")
+    IdleHistory(arena: take arena, parses: take parses)
+}
+
+// Rewrites the history once enough of it is no longer named, and does nothing before. A failure
+// leaves it as it was, and the next save tries again.
+fn tidy_history(
+    store: self_host.BuildCache,
+    mut idle: IdleHistory,
+    mut timed: compile_stats.Sections,
+) waits {
+    if !hbin_crowded(idle.arena.index, history_capacity(store)) {
+        return
+    }
+    compile_stats.enter(mut timed)
+    if let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) {
+        let _ = hbin_compact(dir, mut idle.arena, history_capacity(store))
+    }
+    compile_stats.leave(mut timed, "history_write")
+}
+
+// How a batch ended for one of its revisions.
+type RowEnd: key =
+    RowAdded
+    // A late one, whose row a newer build has saved.
+    | RowKept
+    // It is too large. Holds the note that says so.
+    | RowUnsaved(String)
+    | RowFailed(String)
+
+// Saves `batch` from a hold of its own, on the file that `kept` has open if it can write there, and
+// leaves the file in `kept`. Answers how it ended for the last revision, the build, whose executable
+// is `image`. The check before it may fail alone.
+fn save_batch(
+    store: self_host.BuildCache,
+    mut kept: Option[Hbin],
+    take batch: List[PreparedRevision],
     image: Bytes,
     mut notes: String,
     mut timed: compile_stats.Sections,
+) -> RowEnd waits {
+    let mut idle: Option[IdleHistory] = None
+    if let Some(take arena) = replace(mut kept, None) {
+        if arena.writes {
+            idle = Some(IdleHistory(arena: take arena, parses: None))
+        }
+    }
+    let mut held = match hold_history(store, take idle, mut timed) {
+        Ok(take held) => take held,
+        Error(take why) => return RowFailed(take why),
+    }
+    let mut ends = commit_generation_batch(store, mut held, take batch, image, mut timed)
+    let mut left = release_history(store, take held, mut timed)
+    tidy_history(store, mut left, mut timed)
+    let IdleHistory(arena: take arena, ..) = take left
+    kept = Some(take arena)
+    let last = option.unwrap(list.pop(mut ends))
+    for end in ends {
+        if let RowUnsaved(note) = view end {
+            string.push(mut notes, note)
+        }
+    }
+    take last
+}
+
+// A revision that is too large is only a note.
+fn row_saved(take end: RowEnd, mut notes: String) -> Result[(), String] {
+    match take end {
+        RowAdded | RowKept => Ok(()),
+        RowUnsaved(note) => {
+            string.push(mut notes, note)
+            Ok(())
+        },
+        RowFailed(take why) => Error(take why),
+    }
+}
+
+// Adds the revisions of `batch` to the history as one generation, each in front of the one before
+// it. A reader finds all of them or none. One that does not fit, or lacks a page, stays out and
+// keeps no other out. `image` is the executable of the last, or empty when its pages are with it.
+fn commit_generation_batch(
+    store: self_host.BuildCache,
+    mut held: HeldHistory,
+    take batch: List[PreparedRevision],
+    image: Bytes,
+    mut timed: compile_stats.Sections,
+) -> List[RowEnd] waits {
+    let count = list.len(batch)
+    let mut ends: List[RowEnd] = []
+    let before = held.arena.index.end
+    if let Error(why) = write_batch(store, mut held, take batch, image, mut ends, mut timed) {
+        for i in 0u64 .. list.len(ends) {
+            if ends[i] == RowAdded {
+                ends[i] = RowFailed(clone(why))
+            }
+        }
+        while list.len(ends) < count {
+            list.push(mut ends, RowFailed(clone(why)))
+        }
+        return take ends
+    }
+    if !held.stale {
+        let grown = held.arena.index.end - before
+        held.work.grown += grown
+        compile_stats.enter(mut timed)
+        compile_stats.handled(mut timed, 1, grown)
+        compile_stats.leave(mut timed, "store_growth")
+    }
+    take ends
+}
+
+fn write_batch(
+    store: self_host.BuildCache,
+    mut held: HeldHistory,
+    take batch: List[PreparedRevision],
+    image: Bytes,
+    mut ends: List[RowEnd],
+    mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
+    compile_stats.enter(mut timed)
     if held.stale {
         let here = host.stat_file(mut held.arena.file) ?=> |_| "cannot stat open history"
         held
@@ -1401,124 +1603,113 @@ fn save_held(
         held.work.read += hbin_index_bytes(held.arena.index)
     }
     held.stale = true
-    let before = held.arena.index.end
-    let saved = write_revision(
-        store,
-        held.dir,
-        mut held.arena,
-        take ready,
-        image,
-        mut notes,
-        mut timed,
-    )?
-    if let Some(shard) = saved {
-        held.stale = false
-        list.push(mut held.shards, shard)
-        let grown = held.arena.index.end - before
-        held.work.grown += grown
-        compile_stats.enter(mut timed)
-        compile_stats.handled(mut timed, 1, grown)
-        compile_stats.leave(mut timed, "store_growth")
-    }
-    Ok(())
-}
-
-// Frees the lock. Answers whether the caller should call `tidy_history` once nothing waits for its
-// saves.
-fn release_history(
-    store: self_host.BuildCache,
-    take held: HeldHistory,
-    mut timed: compile_stats.Sections,
-) -> bool waits {
-    let HeldHistory(dir: take dir, arena: take arena, shards: take shards, ..) = take held
-    let crowded = hbin_crowded(arena.index, history_capacity(store))
-    drop(take arena)
-    compile_stats.enter(mut timed)
-    for shard in shards {
-        clean_history(store, dir, shard)
-    }
-    compile_stats.leave(mut timed, "history_write")
-    crowded
-}
-
-fn commit_revision(
-    store: self_host.BuildCache,
-    take ready: PreparedRevision,
-    image: Bytes,
-    mut notes: String,
-    mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
-    let mut held = hold_history(store, mut timed)?
-    let saved = save_held(store, mut held, take ready, image, mut notes, mut timed)
-    let _ = release_history(store, take held, mut timed)
-    saved
-}
-
-fn commit_and_tidy(
-    store: self_host.BuildCache,
-    take ready: PreparedRevision,
-    image: Bytes,
-    mut notes: String,
-    mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
-    let mut held = hold_history(store, mut timed)?
-    let saved = save_held(store, mut held, take ready, image, mut notes, mut timed)
-    if release_history(store, take held, mut timed) {
-        compile_stats.enter(mut timed)
-        tidy_history(store)
-        compile_stats.leave(mut timed, "history_write")
-    }
-    saved
-}
-
-// A failure leaves the history as it was, and the next save tries again.
-fn tidy_history(store: self_host.BuildCache) waits {
-    if let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) {
-        let _ = hbin_compact(dir, history_capacity(store))
-    }
-}
-
-// Returns the shard to clean next, or None when the revision doesn't fit.
-fn write_revision(
-    store: self_host.BuildCache,
-    dir: Dir,
-    mut arena: Hbin,
-    take ready: PreparedRevision,
-    image: Bytes,
-    mut notes: String,
-    mut timed: compile_stats.Sections,
-) -> Result[Option[u64], String] waits {
-    let mut ready = take ready
-    compile_stats.enter(mut timed)
-    for blob in ready.repairs {
-        hbin_forget(mut arena.index, blob)
-    }
-    let saved_parses = read_parse_index(store, mut timed)
-    let (shard, take candidates) = hbin_revisions(store, arena.index, false, mut timed)
+    let _ = see_parses(store, mut held.parses, mut timed)
+    let (shard, take mut rows) = hbin_revisions(store, held.arena.index, false, mut timed)
     compile_stats.leave(mut timed, "history_read")
-    compile_stats.enter(mut timed)
-    let mut rows: List[Revision] = []
-    let mut live: HbinLive = map.new()
-    let mut files: Map[String, bool] = map.new()
-    let mut used = if let Some(parses) = view saved_parses {
-        charge_parses(mut files, parses)
+    let capacity = history_capacity(store)
+    let parses = if let Some(seen) = view held.parses {
+        seen.size
     } else {
         0u64
     }
+    let count = list.len(batch)
+    let chunked: Bytes = []
+    let mut objects: Objects = map.new()
+    let mut added = false
+    for take ready in batch {
+        let whole = if list.len(ends) + 1 == count {
+            view image
+        } else {
+            view chunked
+        }
+        let end = stage_revision(
+            mut held.arena,
+            mut rows,
+            mut objects,
+            take ready,
+            whole,
+            parses,
+            capacity,
+            mut timed,
+        )
+        added = added || end == RowAdded
+        list.push(mut ends, take end)
+    }
+    if !added {
+        return Ok(())
+    }
+    compile_stats.enter(mut timed)
+    let (live, kept, encoded) = fit_revisions(take rows, parses, capacity, (shard + 1) % SHARDS)?
+    compile_stats.handled(mut timed, kept.0, list.len(encoded))
+    compile_stats.leave(mut timed, "history_write")
+    let whole = if ends[count - 1] == RowAdded {
+        view image
+    } else {
+        view chunked
+    }
+    compile_stats.enter(mut timed)
+    hbin_commit(
+        held.dir,
+        store.master,
+        mut held.arena,
+        live,
+        objects,
+        kept.1,
+        whole,
+        encoded,
+        mut timed,
+    )?
+    compile_stats.leave(mut timed, "object_write")
+    held.stale = false
+    list.push(mut held.shards, shard % SHARDS)
+    Ok(())
+}
+
+// The size of a history whose index takes `n` bytes and whose files take `used`, if it is at most
+// `room`.
+fn history_size(n: u64, used: u64, room: u64) -> Option[u64] {
+    let size = int.saturating_add(used, pack.record_pack_bytes((n + 7) / 8 * 8, 1, 8388608)?)
+    if size > room {
+        return None
+    }
+    Some(size)
+}
+
+fn empty_index_len() -> Result[u64, String] {
     let codec: std.codec.Codec[List[Revision]] = std.codec.of()
-    let single: std.codec.Codec[Revision] = std.codec.of()
-    let mut index_len = std.codec.encoded_len(codec, rows) ?=> |_| "cannot measure native index"
-    let mut candidates = take candidates
-    let index_codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    index_len += 16
-    let capacity = history_capacity(store)
-    let mut total = 0u64
+    let none: List[Revision] = []
+    let n = std.codec.encoded_len(codec, none) ?=> |_| "cannot measure native index"
+    Ok(n + 16)
+}
+
+// Puts `ready` in front of `rows`, and its pages in `objects`. A page that a revision found damaged
+// and has with it is in `objects` even if the revision itself stays out, so no other loses it.
+fn stage_revision(
+    mut arena: Hbin,
+    mut rows: List[Revision],
+    mut objects: Objects,
+    take ready: PreparedRevision,
+    image: Bytes,
+    parses: u64,
+    capacity: u64,
+    mut timed: compile_stats.Sections,
+) -> RowEnd waits {
+    let mut ready = take ready
+    for blob in ready.repairs {
+        hbin_forget(mut arena.index, blob)
+    }
+    if map.is_empty(objects) {
+        objects = replace(mut ready.objects, map.new())
+    } else {
+        for take (hash, take data) in replace(mut ready.objects, map.new()) {
+            map.insert(mut objects, hash, take data)
+        }
+    }
     let mut others: List[TestProgram] = []
-    for other in view candidates {
+    for other in view rows {
         if same_revision(ready.row, other) {
             if ready.late {
-                compile_stats.leave(mut timed, "history_write")
-                return Ok(None)
+                return RowKept
             }
             if let TestPrograms(found) = view other.pages {
                 others = clone(found)
@@ -1526,71 +1717,83 @@ fn write_revision(
             break
         }
     }
-    compile_stats.leave(mut timed, "history_write")
     compile_stats.enter(mut timed)
-    page_parts(mut arena, mut ready, candidates, mut timed)?
+    let paged = page_parts(mut arena, mut ready, mut objects, rows, mut timed)
     compile_stats.leave(mut timed, "history_encode")
-    compile_stats.enter(mut timed)
-    let PreparedRevision(row: mut row, objects: take objects, ..) = take ready
+    if let Error(take why) = paged {
+        return RowFailed(take why)
+    }
+    let PreparedRevision(row: take mut row, ..) = take ready
     let lost = evicted(arena.index, objects, row, image)
     if !map.is_empty(lost) && !spare_revision(mut row, lost) {
-        return Error("a retained page was evicted")
+        return RowFailed("a retained page was evicted")
     }
     join_programs(arena.index, objects, mut row, take others)
-    list.insert(mut candidates, 0, take row)
-    old_checks(mut candidates, capacity)
-    let mut added: List[Inline[u8, 32]] = []
-    for take entry in candidates {
-        if !list.is_empty(rows) && same_revision(rows[0], entry) {
-            continue
+    // What does not fit alone cannot supersede the last root.
+    let single: std.codec.Codec[Revision] = std.codec.of()
+    let (Ok(base), Ok(n)) = (empty_index_len(), std.codec.encoded_len(single, row)) else {
+        return RowFailed("cannot measure native revision")
+    }
+    let mut live: HbinLive = map.new()
+    let used = int.saturating_add(parses, charge_revision(mut live, row))
+    if history_size(base + n, used, capacity) == None {
+        return RowUnsaved(build_report.unsaved("this build", used, capacity))
+    }
+    let mut kept: List[Revision] = [take row]
+    for take other in replace(mut rows, []) {
+        if !same_revision(kept[0], other) {
+            list.push(mut kept, take other)
         }
+    }
+    rows = take kept
+    old_checks(mut rows, capacity)
+    RowAdded
+}
+
+// Encodes the index of the first of `rows`, and of those after it that fit in the part for older
+// compiles. Answers with it the pages that they name, how many they are, and the image of the first.
+fn fit_revisions(
+    take rows: List[Revision],
+    parses: u64,
+    capacity: u64,
+    shard: u64,
+) -> Result[(HbinLive, (u64, List[Blob]), Bytes), String] {
+    let single: std.codec.Codec[Revision] = std.codec.of()
+    let mut index_len = empty_index_len()?
+    let mut kept: List[Revision] = []
+    let mut live: HbinLive = map.new()
+    let mut used = parses
+    let mut total = 0u64
+    let mut added: List[Inline[u8, 32]] = []
+    for take entry in rows {
         let n = std.codec.encoded_len(single, entry) ?=> |_| "cannot measure native revision"
-        let space = pack.record_pack_bytes((index_len + n + 7) / 8 * 8, 1, 8388608)
+        let first = list.is_empty(kept)
         list.clear(mut added)
-        let cost = charge_added(mut live, entry, mut added, !list.is_empty(rows))
-        let held = int.saturating_add(used, cost)
-        let room = if list.is_empty(rows) {
+        let cost = charge_added(mut live, entry, mut added, !first)
+        let room = if first {
             capacity
         } else {
             kept_bytes(capacity)
         }
-        if let Some(size) = space && int.saturating_add(held, size) <= room {
-            index_len += n
-            used += cost
-            total = used + size
-            list.push(mut rows, take entry)
-        } else if list.is_empty(rows) {
-            string.push(mut notes, build_report.unsaved("this build", held, capacity))
-            // An unpublishable candidate cannot supersede the last root.
-            compile_stats.leave(mut timed, "history_write")
-            return Ok(None)
-        } else {
+        let Some(size) = history_size(index_len + n, int.saturating_add(used, cost), room) else {
+            if first {
+                return Error("the newest compile does not fit")
+            }
             for hash in added {
                 let _ = map.remove(mut live, hash)
             }
             break
         }
+        index_len += n
+        used += cost
+        total = size
+        list.push(mut kept, take entry)
     }
-    let kept = list.len(rows)
+    let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
     let mut encoded: Bytes = list.with_capacity(index_len)
-    let index = (total, (shard + 1) % SHARDS, take rows)
-    std.codec.encode(index_codec, mut encoded, index) ?=> |_| "cannot encode native index"
-    compile_stats.handled(mut timed, kept, list.len(encoded))
-    compile_stats.leave(mut timed, "history_write")
-    compile_stats.enter(mut timed)
-    hbin_commit(
-        dir,
-        store.master,
-        mut arena,
-        live,
-        objects,
-        image_chunks(index.2[0]),
-        image,
-        encoded,
-        mut timed,
-    )?
-    compile_stats.leave(mut timed, "object_write")
-    Ok(Some(shard % SHARDS))
+    let index = (total, shard, take kept)
+    std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
+    Ok((take live, (list.len(index.2), image_chunks(index.2[0])), take encoded))
 }
 
 fn empty_pages() -> PageDirectory {
@@ -2117,7 +2320,8 @@ pub fn previous_publication(
             spent = take work
         }
     }
-    if spent.opens != 0 {
+    // A publisher that kept the history open from an earlier save opened nothing for this one.
+    if spent.read != 0 {
         compile_stats.enter(mut timed)
         compile_stats.handled(mut timed, spent.opens, spent.read)
         compile_stats.leave(mut timed, "history_open(publisher)")
@@ -2217,17 +2421,19 @@ fn prior_parts(rows: List[Revision], row: Revision) -> (List[Blob], List[Blob]) 
     (take component, take slots)
 }
 
-// Divides the component and the image rows of `ready` into pages, and reuses those in `arena`.
+// Divides the component and the image rows of `ready` into pages, and reuses those in `arena`. The
+// new ones go into `objects`.
 fn page_parts(
     mut arena: Hbin,
     mut ready: PreparedRevision,
+    mut objects: Objects,
     rows: List[Revision],
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     let (component, slots) = prior_parts(rows, ready.row)
     if !list.is_empty(ready.component) {
         let data = replace(mut ready.component, [])
-        ready.row.component = add_pages(mut arena, mut ready.objects, data, component, mut timed)
+        ready.row.component = add_pages(mut arena, mut objects, data, component, mut timed)
     }
     if !list.is_empty(ready.slots) {
         let RegionPages(mut index) = replace(mut ready.row.pages, NoPages) else {
@@ -2237,7 +2443,7 @@ fn page_parts(
         timed
             .carried_pages += hbin_save_rows(
             mut arena,
-            mut ready.objects,
+            mut objects,
             mut index.tables[IMAGE_SLOTS],
             made,
             slots,
@@ -2266,7 +2472,10 @@ fn leave_saved(
         chunks = clone(linked.1)
     }
     if let Some(mut arena) = reader {
-        page_parts(mut arena, mut ready, rows, mut timed)?
+        let mut objects = replace(mut ready.objects, map.new())
+        let paged = page_parts(mut arena, mut ready, mut objects, rows, mut timed)
+        ready.objects = take objects
+        paged?
         let mut saved: List[Inline[u8, 32]] = []
         for (hash, data) in ready.objects {
             let blob = (hash, list.len(data))
@@ -2380,7 +2589,7 @@ pub fn has_place(slot: Option[Reservation]) -> bool {
 
 /// A save of the checks and the code of a build whose executable `send_revision` saved, made in
 /// steps so that a request waits for one of them at most. Nothing is on disk before the last
-/// step of a shared store, so dropping it discards it. The row has no output, so it stands beside
+/// step, so dropping it discards it. The row has no output, so it stands beside
 /// the one that has.
 pub opaque type Settlement {
     store: self_host.BuildCache,
@@ -2388,7 +2597,6 @@ pub opaque type Settlement {
     root: String,
     guard: Inline[u32, 8],
     slot: Option[Reservation],
-    reader: Option[Hbin],
     // Where the checks of `build` go, if they are to be saved.
     checks: Option[Bytes],
     build: Option[Inline[u32, 8]],
@@ -2397,6 +2605,8 @@ pub opaque type Settlement {
     page: u64,
     stage: SettleStage,
     timed: compile_stats.Sections,
+    // The time that its steps took. Requests run between them.
+    spent: u64,
 }
 
 type SettleStage =
@@ -2409,8 +2619,10 @@ type SettleStage =
     | SettleRest(PreparedRevision)
     | SettleSend(PreparedRevision)
 
+/// `reader` is the history if this process has it open, and has it open afterwards.
 pub fn begin_settlement(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     identity: Bytes,
     root: String,
     guard: Inline[u32, 8],
@@ -2422,14 +2634,18 @@ pub fn begin_settlement(
     } else {
         None
     }
-    let mut timed = compile_stats.sections(false)
+    let mut at = native.clock_ns()
+    let mut spent = 0u64
+    let mut timed = compile_stats.sections(true)
+    let mut current = reopen_history(store, mut reader, "settle", mut timed)
+    reader = replace(mut current, None)
+    native.lap(mut at, mut spent)
     Settlement(
         store: clone(store),
         identity: clone(identity),
         root: clone(root),
         guard: guard,
         slot: take slot,
-        reader: open_history(store, "settle", mut timed),
         checks: take checks,
         build: build,
         staged: None,
@@ -2437,16 +2653,52 @@ pub fn begin_settlement(
         page: 0,
         stage: SettleCopy,
         timed: take timed,
+        spent: spent,
     )
 }
 
+/// What `save` cost, for the report of a later build.
+pub fn settlement_cost(save: Settlement) -> String {
+    let mut opens = 0u64
+    for section in view save.timed.done {
+        if string.starts_with(section.name, "history_open(") {
+            opens += section.count
+        }
+    }
+    let files = if opens == 1 {
+        "file"
+    } else {
+        "files"
+    }
+    "settled in \(save.spent / 1000000) ms, \(opens) \(files) opened"
+}
+
 /// Does the next part of `save`, whose code is in the pages `held` and in `lowering`, and whose
-/// checks are in `last` if that is still of the same build. Answers None until the last.
+/// checks are in `last` if that is still of the same build. Answers None until the last. A process
+/// that is `leaving` builds nothing more, so its lowering moves into the save. Any other keeps it
+/// for the next build and saves a copy.
 pub fn settle_step(
     mut save: Settlement,
+    mut reader: Option[Hbin],
     held: List[Bytes],
     last: check.Checkpoint,
-    lowering: native.Lowering,
+    mut lowering: native.Lowering,
+    leaving: bool,
+    mut notes: String,
+) -> Option[Result[SaveReceipt, String]] waits {
+    let mut at = native.clock_ns()
+    let sent = settle_stage(mut save, mut reader, held, last, mut lowering, leaving, mut notes)
+    native.lap(mut at, mut save.spent)
+    take sent
+}
+
+fn settle_stage(
+    mut save: Settlement,
+    mut reader: Option[Hbin],
+    held: List[Bytes],
+    last: check.Checkpoint,
+    mut lowering: native.Lowering,
+    leaving: bool,
     mut notes: String,
 ) -> Option[Result[SaveReceipt, String]] waits {
     if save.store.shared && !has_place(save.slot) {
@@ -2469,7 +2721,7 @@ pub fn settle_step(
                 save
                     .staged = encode_checks(
                     save.store,
-                    mut save.reader,
+                    mut reader,
                     key,
                     take made,
                     no_held_check(),
@@ -2482,16 +2734,12 @@ pub fn settle_step(
             None
         }
         SettleShared => {
-            if save.store.shared {
-                if let Some(mut proofs) = save.staged {
-                    if let Error(
-                        take why,
-                    ) = leave_saved(save.store, mut save.reader, mut proofs, [], mut save.timed) {
-                        return Some(Error(take why))
-                    }
+            if let Some(mut proofs) = save.staged && save.store.shared {
+                if let Error(
+                    take why,
+                ) = leave_saved(save.store, mut reader, mut proofs, [], mut save.timed) {
+                    return Some(Error(take why))
                 }
-            } else if let Some(take proofs) = replace(mut save.staged, None) {
-                let _ = commit_revision(save.store, take proofs, [], mut notes, mut save.timed)
             }
             None
         }
@@ -2504,7 +2752,7 @@ pub fn settle_step(
                     let blob = (std.sha256.hash(part), list.len(part))
                     if let Some(
                         snapshot,
-                    ) = view save.reader && hbin_address(snapshot.index, blob) != None {
+                    ) = view reader && hbin_address(snapshot.index, blob) != None {
                         list.push(mut save.members.old, (blob, 0))
                     } else if blob.1 + 1024 <= HISTORY_OBJECT_BYTES {
                         list.push(mut save.members.pages, take part)
@@ -2518,7 +2766,13 @@ pub fn settle_step(
             None
         }
         SettleCode => {
-            save.stage = SettleRow(clone(lowering))
+            save.stage = SettleRow(
+                if leaving {
+                    replace(mut lowering, native.no_lowering())
+                } else {
+                    clone(lowering)
+                },
+            )
             None
         }
         SettleRow(take code) => {
@@ -2550,7 +2804,7 @@ pub fn settle_step(
             let mut ready = take made
             if let Error(
                 take why,
-            ) = leave_saved(save.store, mut save.reader, mut ready, [], mut save.timed) {
+            ) = leave_saved(save.store, mut reader, mut ready, [], mut save.timed) {
                 return Some(Error(take why))
             }
             save.stage = SettleSend(take ready)
@@ -2568,9 +2822,9 @@ pub fn settle_step(
                     mut save.timed,
                 ))
             }
-            if let Error(
-                take why,
-            ) = commit_and_tidy(save.store, take ready, [], mut notes, mut save.timed) {
+            let batch = in_order(replace(mut save.staged, None), take ready)
+            let end = save_batch(save.store, mut reader, take batch, [], mut notes, mut save.timed)
+            if let Error(take why) = row_saved(take end, mut notes) {
                 return Some(Error(take why))
             }
             Some(Ok(("", SaveCommitted)))
@@ -2793,28 +3047,26 @@ fn drain_generations(
 ) waits {
     // When the build that last changed each target's rows started.
     let mut newest: Map[Bytes, u64] = map.new()
+    let mut idle: Option[IdleHistory] = None
     while let Some(
         Generation(slot: take mut slot, check: take check, build: take build, flight: take flight),
     ) = next() {
         let stamp = slot.record.0
         let late = is_overtaken(store, slot.record)
-        let mut crowded = false
         let mut timed = compile_stats.sections(false)
-        let committed = match hold_history(store, mut timed) {
+        let committed = match hold_history(store, replace(mut idle, None), mut timed) {
             Ok(take mut held) => {
-                let checked = if let Some(take ready) = take check {
-                    commit_generation(store, mut held, take ready, stamp, late, mut newest)
-                } else {
-                    Ok(())
-                }
-                let built = commit_generation(store, mut held, take build, stamp, late, mut newest)
+                let saved = commit_generation(
+                    store,
+                    mut held,
+                    in_order(take check, take build),
+                    stamp,
+                    late,
+                    mut newest,
+                )
                 slot.record.4 = clone(held.work)
-                crowded = release_history(store, take held, mut timed)
-                if result.is_err(checked) {
-                    take checked
-                } else {
-                    take built
-                }
+                idle = Some(release_history(store, take held, mut timed))
+                saved
             }
             Error(take why) => Error(take why),
         }
@@ -2826,8 +3078,8 @@ fn drain_generations(
         if let Some(take lock) = take flight {
             self_host.release_lock(take lock)
         }
-        if crowded {
-            tidy_history(store)
+        if let Some(mut open) = idle {
+            tidy_history(store, mut open, mut timed)
         }
         finish(committed)
     }
@@ -2855,6 +3107,7 @@ pub fn publish_generations(d: Dir, store: self_host.BuildCache, idle: u64) waits
 
 pub fn save_revision(
     store: self_host.BuildCache,
+    mut kept: Option[Hbin],
     identity: Bytes,
     root: String,
     take artifact: Option[ArtifactInfo],
@@ -2864,46 +3117,116 @@ pub fn save_revision(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    save_using(
+    let _ = save_using(
         store,
+        mut kept,
         identity,
         root,
         take artifact,
         image,
         take saved,
         take component,
-        no_held_check(),
+        None,
         None,
         mut notes,
         mut timed,
-    )
+    )?
+    Ok(())
+}
+
+/// `save_revision` for a build and its `checks` in one save, on the history that `reader` may have
+/// open. Fails when the build, or its executable, is too large to save.
+pub fn save_generation(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    identity: Bytes,
+    root: String,
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    take checks: Option[PreparedRevision],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    let said = save_using(
+        store,
+        mut reader,
+        identity,
+        root,
+        take artifact,
+        image,
+        take saved,
+        take component,
+        None,
+        take checks,
+        mut notes,
+        mut timed,
+    )?
+    if string.is_empty(said) {
+        Ok(())
+    } else {
+        Error(take said)
+    }
+}
+
+// A build after its checks, as a batch adds them.
+fn in_order(
+    take checks: Option[PreparedRevision],
+    take build: PreparedRevision,
+) -> List[PreparedRevision] {
+    let mut batch: List[PreparedRevision] = []
+    if let Some(take ready) = take checks {
+        list.push(mut batch, take ready)
+    }
+    list.push(mut batch, take build)
+    take batch
 }
 
 // Commits what a publisher received. A build that started before the one that last changed the
-// same rows may only add to them.
+// same rows may only add to them. Answers the first failure.
 fn commit_generation(
     store: self_host.BuildCache,
     mut held: HeldHistory,
-    take wire: PreparedRevision,
+    take batch: List[PreparedRevision],
     stamp: u64,
     late: bool,
     mut newest: Map[Bytes, u64],
 ) -> Result[(), String] waits {
-    let mut ready = take wire
-    let identity = clone(ready.row.identity)
-    let last = option.unwrap_or(option.copied(map.get(newest, identity)), 0)
-    ready.late = late || stamp < last
-    let behind = ready.late
-    let mut notes = ""
+    let mut batch = take batch
+    // Whose rows this generation is the newest of.
+    let mut leads: List[Option[Bytes]] = []
+    for i in 0u64 .. list.len(batch) {
+        let identity = clone(batch[i].row.identity)
+        let last = option.unwrap_or(option.copied(map.get(newest, identity)), 0)
+        batch[i].late = late || stamp < last
+        list.push(
+            mut leads,
+            if batch[i].late {
+                None
+            } else {
+                Some(take identity)
+            },
+        )
+    }
     let mut timed = compile_stats.sections(false)
-    save_held(store, mut held, take ready, [], mut notes, mut timed)?
-    if notes != "" {
-        return Error(take notes)
+    let ends = commit_generation_batch(store, mut held, take batch, [], mut timed)
+    let mut saved: Result[(), String] = Ok(())
+    for i in 0u64 .. list.len(ends) {
+        match view ends[i] {
+            RowAdded | RowKept => {
+                if let Some(identity) = view leads[i] {
+                    map.insert(mut newest, clone(identity), stamp)
+                }
+            },
+            RowUnsaved(why) | RowFailed(why) => {
+                if result.is_ok(saved) {
+                    saved = Error(clone(why))
+                }
+            },
+        }
     }
-    if !behind {
-        map.insert(mut newest, take identity, stamp)
-    }
-    Ok(())
+    saved
 }
 
 pub fn save_checked(
@@ -2915,19 +3238,22 @@ pub fn save_checked(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    save_using(
+    let mut none: Option[Hbin] = None
+    let _ = save_using(
         store,
+        mut none,
         identity,
         root,
         None,
         [],
         (no_pages(), take facts),
         None,
-        no_held_check(),
         take accepted,
+        None,
         mut notes,
         mut timed,
-    )
+    )?
+    Ok(())
 }
 
 pub fn image_fits(image: Bytes, mut notes: String) -> bool {
@@ -2941,32 +3267,57 @@ pub fn image_fits(image: Bytes, mut notes: String) -> bool {
     false
 }
 
+// Saves a revision and the `checks` of its build. Answers what `notes` got about the revision.
 fn save_using(
     store: self_host.BuildCache,
+    mut kept: Option[Hbin],
     identity: Bytes,
     root: String,
     take artifact: Option[ArtifactInfo],
     image: Bytes,
     take saved: (MemberPages, RevisionFacts),
     take component: Option[standalone.ComponentState],
-    take held: HeldCheck,
     take accepted: Option[CheckArtifact],
+    take checks: Option[PreparedRevision],
     mut notes: String,
     mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
-    let ready = prepare_revision(
+) -> Result[String, String] waits {
+    let before = string.byte_len(notes)
+    let made = prepare_revision(
         identity,
         root,
         take artifact,
         image,
         take saved,
         take component,
-        take held,
+        no_held_check(),
         take accepted,
         mut notes,
         mut timed,
-    )?
-    commit_and_tidy(store, take ready, image, mut notes, mut timed)
+    )
+    let ready = match take made {
+        Ok(take ready) => take ready,
+        Error(take why) => {
+            if let Some(take proofs) = take checks {
+                let _ = save_batch(store, mut kept, [take proofs], [], mut notes, mut timed)
+            }
+            return Error(take why)
+        },
+    }
+    let mut said = clone(string.slice(notes, before, string.byte_len(notes)))
+    let end = save_batch(
+        store,
+        mut kept,
+        in_order(take checks, take ready),
+        image,
+        mut notes,
+        mut timed,
+    )
+    if let RowUnsaved(note) = view end {
+        string.push(mut said, note)
+    }
+    row_saved(take end, mut notes)?
+    Ok(take said)
 }
 
 pub opaque type PreparedRevision: codec {
@@ -3102,7 +3453,9 @@ fn prepare_revision(
 // The proofs a test run's checks start from, and where the member's checks keep them.
 type SavedCheck {
     store: Option[(self_host.BuildCache, Bytes)],
-    found: Option[(Option[Hbin], List[Revision])],
+    // The history once the check has read it, for the save and the build after it.
+    history: Option[Hbin],
+    found: Option[List[Revision]],
     loaded: bool,
     proofs: check.Checkpoint,
     // The check that was saved here for the programs of a run, and its facts.
@@ -3121,6 +3474,7 @@ const SHARED_PROOFS: String = "proofs"
 fn saved_check(launcher: Launcher, owner: String, wanted: bool) -> SavedCheck waits {
     let mut saved = SavedCheck(
         store: None,
+        history: None,
         found: None,
         loaded: false,
         proofs: check.no_checkpoint(),
@@ -3151,10 +3505,11 @@ fn find_checks(mut saved: SavedCheck, mut stats: compile_stats.CheckStats) -> bo
                 driver_call.OTHER_CHECKS,
                 mut stats.sections,
             )
-            saved.found = Some((take reader, take rows))
+            saved.history = take reader
+            saved.found = Some(take rows)
         }
     }
-    if let Some((_, rows)) = view saved.found {
+    if let Some(rows) = view saved.found {
         !list.is_empty(rows)
     } else {
         false
@@ -3173,12 +3528,12 @@ fn load_check(
     }
     saved.loaded = true
     let _ = find_checks(mut saved, mut stats)
-    if let Some((take mut reader, take rows)) = replace(mut saved.found, None) {
+    if let Some(take rows) = replace(mut saved.found, None) {
         if let Some((store, _)) = view saved.store {
             let (
                 _,
                 take facts,
-            ) = prior_check_revision(store, mut reader, rows, "", next, false, mut stats)
+            ) = prior_check_revision(store, mut saved.history, rows, "", next, false, mut stats)
             if let CheckpointRevision(take proofs, _, _) = take facts {
                 saved.proofs = take proofs
             }
@@ -3226,9 +3581,16 @@ fn keep_check(
         return
     }
     let row = clone(ready.row)
-    if result.is_ok(commit_and_tidy(store, take ready, [], mut notes, mut timed)) && shares {
+    let end = save_batch(store, mut saved.history, [take ready], [], mut notes, mut timed)
+    if result.is_ok(row_saved(take end, mut notes)) && shares {
         saved.kept = Some((take row, take found))
     }
+}
+
+// The history that the check left open.
+fn left_history(take saved: SavedCheck) -> Option[Hbin] {
+    let SavedCheck(history: take history, ..) = take saved
+    take history
 }
 
 fn take_kept(mut saved: SavedCheck) -> Option[KeptCheck] {
@@ -3269,7 +3631,9 @@ fn keep_addresses(take kept: KeptCheck, take found: check.SealedFact, mut notes:
         late: false,
     )
     let mut timed = compile_stats.sections(false)
-    let _ = commit_revision(store, take ready, [], mut notes, mut timed)
+    let mut none: Option[Hbin] = None
+    let end = save_batch(store, mut none, [take ready], [], mut notes, mut timed)
+    let _ = row_saved(take end, mut notes)
 }
 
 // What the check of a test program reads besides the program. Counted visits change its bodies.
@@ -3692,7 +4056,7 @@ pub fn keep_build_check(
     let mut held = take held
     let mut reader: Option[Hbin] = None
     swap_reader(mut held, mut reader)
-    keep_checks(
+    let facts = keep_checks(
         store,
         mut reader,
         checks,
@@ -3700,14 +4064,22 @@ pub fn keep_build_check(
         take held,
         take lowering,
         rechecked,
-        background,
         mut staged,
         mut notes,
         mut timed,
     )
+    if !background {
+        if let Some(take ready) = replace(mut staged, None) {
+            let end = save_batch(store, mut reader, [take ready], [], mut notes, mut timed)
+            let _ = row_saved(take end, mut notes)
+            compile_stats.enter(mut timed)
+        }
+    }
+    take facts
 }
 
-/// `keep_build_check` with the open history, which the caller goes on reading.
+/// `keep_build_check` with the open history, which the caller goes on reading. Leaves the check in
+/// `staged` for the caller to save with the build.
 pub fn keep_checks(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
@@ -3716,7 +4088,6 @@ pub fn keep_checks(
     take held: HeldCheck,
     take lowering: native.Lowering,
     rechecked: u64,
-    background: bool,
     mut staged: Option[PreparedRevision],
     mut notes: String,
     mut timed: compile_stats.Sections,
@@ -3735,11 +4106,7 @@ pub fn keep_checks(
             mut notes,
             mut timed,
         ) {
-            if background {
-                staged = Some(take ready)
-            } else {
-                let _ = commit_revision(store, take ready, [], mut notes, mut timed)
-            }
+            staged = Some(take ready)
             compile_stats.enter(mut timed)
         }
     }
@@ -3786,6 +4153,7 @@ fn program_store(
     request: Request,
     owner: String,
     shell: Bytes,
+    take history: Option[Hbin],
 ) -> Option[ProgramStore] waits {
     let store = result
         .ok(self_host.cache_open_default(launcher.workspace, launcher, None, None, true))?
@@ -3802,6 +4170,7 @@ fn program_store(
     list.append(mut key, string.as_bytes(owner))
     Some(ProgramStore(
         store: take store,
+        history: take history,
         identity: standalone.sha256_bytes(key),
         tag: program_tag(request),
         seen: 0,
@@ -4060,6 +4429,8 @@ fn proofs_scope(
 // Where one test program's code is saved, and what its build was given from there.
 type ProgramStore {
     store: self_host.BuildCache,
+    // The history while the check or the build before the save has it open.
+    history: Option[Hbin],
     identity: Bytes,
     tag: Inline[u8, 32],
     seen: u64,
@@ -4093,7 +4464,7 @@ fn resumed_code(
     mut progress: Progress,
 ) -> (native.Session, Bytes) waits {
     let mut timed = compile_stats.sections(observing(progress.observed))
-    let mut reader = open_history(saving.store, "program", mut timed)
+    let mut reader = reopen_history(saving.store, mut saving.history, "program", mut timed)
     let rows = history_revisions(saving.store, reader, saving.identity, 0, mut timed)
     let mut wanted: List[CodePage] = []
     let mut bases: List[native.ProgramProofs] = []
@@ -4153,6 +4524,7 @@ fn resumed_code(
             }
         }
     }
+    saving.history = take reader
     observe_sections(mut progress.observed, timed)
     code.backing = native.DiskStored
     native.resume_program(mut code, checked, keys.guard, first, take bases)
@@ -4372,7 +4744,7 @@ fn unchanged_image(
 }
 
 fn keep_code(
-    saving: ProgramStore,
+    mut saving: ProgramStore,
     mut code: native.Session,
     image: Bytes,
     mut progress: Progress,
@@ -4405,6 +4777,7 @@ fn keep_code(
     // Saving only makes the next build faster, so a run reports a refusal and goes on.
     let saved = save_revision(
         saving.store,
+        mut saving.history,
         saving.identity,
         "",
         None,
