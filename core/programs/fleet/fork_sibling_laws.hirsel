@@ -185,10 +185,10 @@ fn sibling_journey(
     sibling_write(objects, tasks, clock, random, sc, b, Some(clone(b.pred)), 202, suffix)
     let written = sibling_pool(objects, tasks, random, pool)
 
-    sibling_retire(mut cl, clock, random, objects, tasks, sc, a)
+    sibling_retire(mut cl, clock, random, objects, tasks, sc, a, key, expired)
     assert(sibling_refs(cl, at.generation) == 1)
     sibling_restart(mut cl, objects, tasks, random)
-    let first_seen = expired + 1
+    let first_seen = expired + cl.control.pack_gc.grace_ms + 1
     let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, first_seen))
     let _ = result
         .unwrap(live.pack_gc_round(
@@ -212,9 +212,10 @@ fn sibling_journey(
     }
 
     sibling_write(objects, tasks, clock, random, sc, b, None, 202, suffix)
-    sibling_retire(mut cl, clock, random, objects, tasks, sc, b)
+    let next = first_seen + cl.control.pack_gc.grace_ms
+    sibling_retire(mut cl, clock, random, objects, tasks, sc, b, key, next)
     assert(sibling_refs(cl, at.generation) == 0)
-    let last_seen = first_seen + cl.control.pack_gc.grace_ms + 1
+    let last_seen = next + cl.control.pack_gc.grace_ms + 1
     let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, last_seen))
     let _ = result
         .unwrap(live.pack_gc_round(
@@ -531,13 +532,19 @@ fn sibling_retire(
     tasks: Tasks,
     sc: SiblingCut,
     s: Sibling,
+    catalog: Secret[Bytes],
+    check_at: u64,
 ) waits {
     let place = s.q.place
     let prefix = platform.fleet_place_bucket(sc.bucket, place).prefix
     let mut dst = janitor_client(objects, tasks, random, prefix)
     let saved_head = option.unwrap(law_fetch(mut dst, "head"))
     result.unwrap(s3.erase(mut dst, "head", s3.deadline_after_ms(dst, 15000)))
-    let RemovalRecorded(_, ReadyToErase, _) = operator_ask(mut cl, RemovePlace(place)) else {
+    let RemovalRecorded(
+        generation,
+        ReadyToErase,
+        _,
+    ) = operator_ask(mut cl, RemovePlace(place)) else {
         fail("a published child was not scheduled for retirement")
     }
     law_store(mut dst, "head", take saved_head)
@@ -604,7 +611,7 @@ fn sibling_retire(
         ) = operator_ask(mut cl, RemovePlace(place)) {
             break until_ms
         }
-        check_time(clock, started, "the child removal was never pinned on its tombstone")
+        check_time(clock, started, "child \(place) removal was never pinned on its tombstone")
     }
     for _ in 0u64 .. 4 {
         let TerminalInstalled(
@@ -631,6 +638,43 @@ fn sibling_retire(
         fail("a repeated cleanup moved the child out of retention")
     }
     assert(held == until_ms)
+    let grace = cl.control.pack_gc.grace_ms
+    let retained = sibling_pool(objects, tasks, random, sc.pool)
+    for now in [check_at, check_at + grace] {
+        let pass = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, sc.fleet, now))
+        assert(list.len(pass.frozen) == 0 && pass.failed == 0)
+    }
+    assert(sibling_pool(objects, tasks, random, sc.pool) == retained)
+    cl.fleet_ms = Some(until_ms)
+    let PendingStream(
+        Some(entry),
+    ) = operator_ask(mut cl, RemovalStream(place, generation, None)) else {
+        fail("the published child lost its stream before clearance")
+    }
+    let clearing = platform.operator.StreamClearing(
+        fleet: clone(sc.fleet),
+        entry: clone(entry),
+        removal: generation,
+        prefix: clone(prefix),
+        store: s.plan.child,
+        pair: clone(pair),
+        origin: store.Origin(epoch: pair.epoch, attempt: detach.auth.attempt, proof: Permit),
+    )
+    let message = platform.operator.stream_clear_receipt_message(clearing, 3, 40)
+    send_law_clearance(mut cl, clock, random, catalog, clearing, message)
+    let start = host.mono_ns(clock)
+    let job = loop {
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        if let Some((take job, _)) = finish_designation_for(cl, place) {
+            break take job
+        }
+        check_time(clock, start, "the child never received its finish designation")
+    }
+    let req = law_retiring_removal(dst, detach, Some(clone(pair)))
+    law_finish_erase(mut dst, req, clone(job.claim))
+    let _ = settle_retained(mut cl, clock, random, job, catalog)
+    cl.fleet_ms = None
 }
 
 fn sibling_ordered(cl: MoveCluster, s: Sibling) waits {
