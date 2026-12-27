@@ -99,7 +99,7 @@ with its peer and `[fresh]`, `[stale]` or `[missing]`, and lists those to measur
 under "Peer benches to run again". `mine/veins.json` has the same in `peer_benches` and
 `flags`, beside `weights` and `veins`.
 
-The live receipts are read from `--bench-dir`, or from the `live` directory beside the
+The live receipts are read from `--bench-dir`<!-- doc-ref: external -->, or from the `live` directory beside the
 receipt directory when there is one.
 
 Useful forms are as follows.

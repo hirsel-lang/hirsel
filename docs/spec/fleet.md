@@ -660,7 +660,7 @@ deploy. A release of an App that this host serves asks nobody.
   deploy with the holder's reason, as it does on this host.
 - **Moves.** A move, a co-move and a Prepare of the App are refused as `UpgradeOpen` while an
   upgrade is open. An upgrade is refused while another host prepares to take the App.
-- **Decisions.** A release that needs an operator's decision on the holder is refused there.
+- **Approvals.** A release that needs an operator's decision on the holder is refused there.
 
 Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
 `a_holder_installs_an_ordered_release_over_its_app`,
@@ -705,7 +705,8 @@ window:
   never repeats.
 - **Saved state stays readable.** A release opens the controller Store, the platform Catalog,
   the host session Store and the local bucket index as any earlier release saved them.
-  `core/programs/fleet/saved_*_rows.hirsel` records, for each of these Stores, every collection
+  `core/programs/fleet/saved_controller_rows.hirsel`, `core/programs/fleet/saved_catalog_rows.hirsel`
+  and `core/programs/fleet/saved_host_rows.hirsel` record, for each of these Stores, every collection
   and stored type that main has saved. The laws in `saved_state_laws.hirsel` open each recorded
   state with the current declarations. A collection that is no longer declared needs
   `store.former`, `store.former_table` or `store.former_empty`; one with a new name needs
