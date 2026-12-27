@@ -346,6 +346,143 @@ fn a_lost_contention_run_does_not_read_as_a_cold_axis(root: Dir) -> Result[(), S
     Ok(())
 }
 
+fn status(
+    m: model.coverage.CoverageMatrix,
+    axis: model.vocab.Axis,
+) -> model.coverage.CoverageStatus {
+    for c in m.axes {
+        if c.axis == axis {
+            return c.status
+        }
+    }
+    model.coverage.Cold
+}
+
+fn swept_matrix(
+    row: commands.MineReceipt,
+    portfolio: mine.manifest.Portfolio,
+) -> model.coverage.CoverageMatrix {
+    let mut inputs: List[model.coverage.Workload] = []
+    if let Some(receipt) = row.candidate {
+        inputs = [
+            model.coverage.Workload(receipt: clone(receipt), observations: clone(row.observations)),
+        ]
+    }
+    model.coverage.derive_matrix(
+        NEW_KIT,
+        "now",
+        inputs,
+        [],
+        commands.planned_axes([clone(row)], Ok(clone(portfolio))),
+    )
+}
+
+fn answered(id: String, answer: String) -> Result[commands.MineReceipt, String] {
+    let mut receipt = measured(NEW_KIT)
+    receipt.workload_id = clone(id)
+    receipt.output_digest = Some(commands.mine_digest(id, answer)?)
+    let mut row = swept(id, [])
+    row.status = "measured"
+    row.candidate = Some(take receipt)
+    Ok(row)
+}
+
+@test
+fn only_an_arm64_run_with_the_x86_answer_covers_executed_arm64(
+    root: Dir,
+) -> Result[(), String] waits {
+    let portfolio = mine.manifest.load_portfolio(root)?
+    let runner = "qemu-aarch64 version 10.2.1"
+    let good = "{\"rows\":2,\"bytes\":5}"
+    for (
+        output,
+        covered,
+        matched,
+    ) in [
+        ("\(runner)\n@arm64 0\n\(good)\n", true, true),
+        ("\(runner)\n@arm64 0\n{\"rows\":2,\"bytes\":6}\n", false, false),
+        ("\(runner)\n@arm64 0\nno answer\n", false, true),
+        ("\(runner)\n@arm64 1\n\(good)\n", false, true),
+        ("", false, true),
+    ] {
+        let mut row = answered("json", good)?
+        let Some(take receipt) = clone(row.candidate) else {
+            return Error("no receipt")
+        }
+        let mut b = take receipt
+        // The cross-built image was censused, as in every sweep before the run.
+        let mut built = model.mine.no_structural_summary()
+        built.instructions = 100
+        built.neon = 10
+        b.arm64_static = Some(built)
+        row.candidate = Some(clone(b))
+        assert(status(swept_matrix(row, portfolio), ExecutedArm64) == model.coverage.Cold)
+        commands.arm64_answer(output, mut b, mut row)
+        assert((b.digest_status == model.mine.DigestMatched) == matched)
+        row.candidate = Some(take b)
+        let after = status(swept_matrix(row, portfolio), ExecutedArm64)
+        assert(
+            after
+                == if covered {
+                    model.coverage.Covered
+                } else {
+                    model.coverage.Cold
+                },
+        )
+        assert(!list.is_empty(row.diagnostics))
+    }
+    Ok(())
+}
+
+fn builds(reused: u64, rounds: u64) -> String {
+    let mut s = "@compiler rustc rustc 1.93.1\n"
+    for _ in 0u64 .. rounds {
+        string.push(
+            mut s, "@build hirsel 40000000\n@report {\"result\":{\"counters\":{\"compiled\":14,\"reused\":\(reused)}}}\n@build rustc 210000000\n",
+        )
+    }
+    string.push(mut s, "@answer hirsel {\"checksum\":168}\n@answer rustc {\"checksum\":168}\n")
+    s
+}
+
+@test
+fn only_clean_builds_beside_another_compiler_cover_the_compile_peer_axis(
+    root: Dir,
+) -> Result[(), String] waits {
+    let portfolio = mine.manifest.load_portfolio(root)?
+    // The no-op build against the base kit alone, with no profile.
+    let base = answered("compiler", "[2,3,-2,-3,1]")?
+    let alone = swept_matrix(base, portfolio)
+    assert(status(alone, ExternalCompileTimePeer) == model.coverage.Unmeasured)
+    let rounds = mine.compile_peer.ROUNDS
+    for (
+        output,
+        covered,
+    ) in [
+        (builds(0, rounds), true),
+        (builds(3, rounds), false),
+        (builds(0, rounds - 1), false),
+        ("", false),
+    ] {
+        let mut row = clone(base)
+        commands.compile_peers(output, mut row)
+        let m = swept_matrix(row, portfolio)
+        for c in m.axes {
+            if c.axis != ExternalCompileTimePeer {
+                continue
+            }
+            if covered {
+                assert(c.status == model.coverage.Covered && list.is_empty(c.missed))
+                assert(string.contains(c.workloads[0].evidence, "rustc 1.93.1 40000000/210000000"))
+            } else {
+                assert(c.status == model.coverage.Unmeasured)
+                assert(string.starts_with(c.missed[0].why, "compile peer: "))
+            }
+        }
+    }
+    Ok(())
+}
+
 @test
 fn every_portfolio_workload_has_a_bench_and_a_base_kit_run_is_never_one(
     root: Dir,

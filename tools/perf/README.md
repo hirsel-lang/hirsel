@@ -49,6 +49,12 @@ stages portable workloads, dispatches measurements to the unreserved boxes in
 and got no samples; `unmeasured` on the axis lists each such workload and why. An axis
 is `cold` when no workload lit it and none was lost.
 
+`executed_arm64` is covered when the ARM64 build of a mirrored workload ran under
+`qemu-aarch64` on its box and gave the x86-64 answer. The run is no timing.
+`external_compile_time_peer` is covered by clean builds of the portable `speedtest`
+program by Hirsel, `rustc` and `cc`. Each builds it five times, one job at a time on one
+core, and Hirsel starts each build from an empty cache of its own.
+
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top
 functions. `mine/whole_stack.md` keeps a row or a reason for every vein baseline. When a

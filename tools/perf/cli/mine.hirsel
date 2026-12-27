@@ -595,6 +595,7 @@ fn lost_profile(row: MineReceipt) -> String {
         if option.is_none(row.candidate) && i == 0u64
             || string.starts_with(msg, "evidence: ")
             || string.starts_with(msg, "profile: ")
+            || string.starts_with(msg, "compile peer: ")
             || string.starts_with(msg, "portable profile") {
             why = clone(msg)
             break
@@ -1295,6 +1296,21 @@ fn portable_archive(
     made
 }
 
+// The exec policy names these paths, in this order.
+fn portable_sources() -> List[String] {
+    ["tools/perf/portable", "tools/perf/model", "tools/perf/host", "core/vendor"]
+}
+
+fn source_archive(out: String, rev: String, paths: List[String]) -> List[String] {
+    let mut argv: List[
+        String,
+    ] = ["-C", clone(SOURCE_MIRROR), "archive", "--format=tar.gz", "-o", clone(out), clone(rev)]
+    for p in paths {
+        list.push(mut argv, clone(p))
+    }
+    argv
+}
+
 fn stage_archive(
     env: Env,
     rel: String,
@@ -1314,19 +1330,7 @@ fn stage_archive(
     let _ = exec(
         env,
         GIT,
-        [
-            "-C",
-            clone(SOURCE_MIRROR),
-            "archive",
-            "--format=tar.gz",
-            "-o",
-            clone(abs_source),
-            "origin/main",
-            "tools/perf/portable",
-            "tools/perf/model",
-            "tools/perf/host",
-            "core/vendor",
-        ],
+        source_archive(abs_source, "origin/main", portable_sources()),
         "",
         1200u64,
     )?
@@ -2284,52 +2288,66 @@ fn arm64_shell(env: Env, j: MineJob, f: Fixture) -> Result[(), String] waits {
     if !is_hex_revision(string.from(rev)) {
         return Error("the kit names no source revision")
     }
-    let rel = data_path(env.data, "\(j.out)/arm64-source-\(j.id).tar.gz") ?=> |e| fail_text(e)
-    let archived = exec(
+    let text = with_source(
         env,
-        GIT,
-        [
-            "-C",
-            clone(SOURCE_MIRROR),
-            "archive",
-            "--format=tar.gz",
-            "-o", "\(data_root(j.out))\(rel)",
-            string.from(rev),
-            "runtime",
-            "compiler",
-            "core",
-            "tools",
-        ],
-        "",
-        120u64,
-    )
-    let built = match archived {
-        Ok(_) => arm64_shell_build(env, j, f, rel),
-        Error(e) => Error(fail_text(e)),
-    }
-    if let Error(e) = std.file.remove(env.data, rel) {
-        built?
-        return Error("cannot remove \(rel): \(host.durable.io_text(e))")
-    }
-    built
-}
-
-fn arm64_shell_build(env: Env, j: MineJob, f: Fixture, source: String) -> Result[(), String] waits {
-    let mut body = std.file.open(env.data, source, Read)
-        ?=> |e| "cannot open the kit's sources: \(host.durable.io_text(e))"
-    let reply = transport.stream(
-        env.e,
-        env.c,
-        portable_spec(j.box, arm64_shell_cmd(j, f), PORTABLE_OUTPUT_MAX),
-        mut body,
-        PORTABLE_OUTPUT_MAX,
-        core.host.mono_ns(env.c) + 900u64 * 1000000000u64,
+        j,
+        "arm64",
+        string.from(rev),
+        ["runtime", "compiler", "core", "tools"],
+        arm64_shell_cmd(j, f),
+        900,
     )?
-    let text = string.lossy_utf8(reply.stdout)
     if !string.contains(text, "ARM64_SHELL_READY") {
         return Error("cannot build the ARM64 shell: \(string.trim(text))")
     }
     Ok(())
+}
+
+/// What `cmd` printed on the job's box, with `paths` of the mirror at `rev` as a tar on its stdin.
+fn with_source(
+    env: Env,
+    j: MineJob,
+    name: String,
+    rev: String,
+    paths: List[String],
+    cmd: String,
+    seconds: u64,
+) -> Result[String, String] waits {
+    let rel = data_path(env.data, "\(j.out)/\(name)-source-\(j.id).tar.gz") ?=> |e| fail_text(e)
+    let argv = source_archive("\(data_root(j.out))\(rel)", rev, paths)
+    let ran = match exec(env, GIT, argv, "", 120u64) {
+        Ok(_) => stream_source(env, j, rel, cmd, seconds),
+        Error(e) => Error(fail_text(e)),
+    }
+    if let Error(e) = std.file.remove(env.data, rel) {
+        let _ = ran?
+        return Error("cannot remove \(rel): \(host.durable.io_text(e))")
+    }
+    ran
+}
+
+fn stream_source(
+    env: Env,
+    j: MineJob,
+    source: String,
+    cmd: String,
+    seconds: u64,
+) -> Result[String, String] waits {
+    let mut body = std.file.open(env.data, source, Read)
+        ?=> |e| "cannot open the sources: \(host.durable.io_text(e))"
+    let reply = transport.stream(
+        env.e,
+        env.c,
+        portable_spec(j.box, cmd, PORTABLE_OUTPUT_MAX),
+        mut body,
+        PORTABLE_OUTPUT_MAX,
+        core.host.mono_ns(env.c) + seconds * 1000000000u64,
+    )?
+    let text = string.lossy_utf8(reply.stdout)
+    match reply.termination {
+        Exited(0) if !reply.truncated => Ok(text),
+        Exited(..) | Signalled(..) => Error("the box's script failed: \(string.trim(text))"),
+    }
 }
 
 fn arm64_cmd(j: MineJob, f: Fixture) -> String {
@@ -2337,6 +2355,14 @@ fn arm64_cmd(j: MineJob, f: Fixture) -> String {
         #|cd "$src"
         #|if test -n "$runtime"; then set -- --runtime "$runtime"; else set --; fi
     "\(job_prefix(j, f))\(arm64_target_script(mine.cross_isa.TARGET_ARM64))\(build)\n\"$h\" build \(f.build) --release --target \"$target\" \"$@\" -o \"$d/arm\" >&2\n"
+}
+
+fn arm64_run_cmd(j: MineJob, f: Fixture) -> String {
+    "\(job_prefix(j, f))\(mine.cross_isa.arm64_run_script(f.timed))"
+}
+
+fn compile_peer_cmd(j: MineJob, f: Fixture) -> String {
+    "\(job_prefix(j, f))cpu=\(j.cpu)\n\(mine.compile_peer.SCRIPT)"
 }
 
 fn wasm32_cmd(j: MineJob, f: Fixture, entry: mine.cross_isa.WasmEntry) -> String {
@@ -2355,6 +2381,10 @@ type RemoteRun: send {
     raw: String,
     profile: bool,
     arm: bool,
+    // What the ARM64 image printed when it ran.
+    arm_run: Option[String],
+    // The clean builds beside other compilers.
+    peers: Option[String],
     wasm: Option[String],
     portable_raw: String,
     // Its box cannot run it now, and another may.
@@ -3104,6 +3134,8 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
         raw: "",
         profile: false,
         arm: false,
+        arm_run: None,
+        peers: None,
         wasm: None,
         portable_raw: "",
         elsewhere: false,
@@ -3159,6 +3191,20 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
             mut r.issues,
             "No X-ray twin for the shared compiler binary. Counters cover compilation, the digest covers the built hjq query.",
         )
+        match with_source(
+            env,
+            j,
+            "peer",
+            "origin/main",
+            portable_sources(),
+            compile_peer_cmd(j, f),
+            120,
+        ) {
+            Ok(take output) => {
+                r.peers = Some(take output)
+            },
+            Error(why) => list.push(mut r.issues, "compile peer: \(why)"),
+        }
     } else {
         match on_box(env, j.box, profile_cmd(j, f), 180) {
             Ok(_) => {
@@ -3172,6 +3218,12 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
             Ok(()) => match on_box(env, j.box, arm64_cmd(j, f), 300) {
                 Ok(_) => {
                     r.arm = true
+                    match on_box(env, j.box, arm64_run_cmd(j, f), 30) {
+                        Ok(take output) => {
+                            r.arm_run = Some(take output)
+                        },
+                        Error(e) => list.push(mut r.issues, "ARM64 run: \(fail_text(e))"),
+                    }
                 },
                 Error(e) => list.push(mut r.issues, "ARM64: \(fail_text(e))"),
             },
@@ -3238,6 +3290,59 @@ pub fn sidecars(id: String, response: String) -> (List[(String, String)], List[S
     (files, failed)
 }
 
+/// Checks the answer of an ARM64 run against the x86-64 receipt `b`. An answer that differs
+/// refuses the receipt, and a run without an answer leaves only its reason.
+pub fn arm64_answer(output: String, mut b: model.mine.WorkloadReceipt, mut r: MineReceipt) {
+    let run = match mine.cross_isa.arm64_run(output) {
+        Ok(run) => run,
+        Error(why) => {
+            list.push(mut r.diagnostics, "ARM64: \(why)")
+            return
+        },
+    }
+    let digest = match mine_digest(r.id, run.answer) {
+        Ok(digest) => digest,
+        Error(why) => {
+            list.push(mut r.diagnostics, "ARM64 answer: \(why)")
+            return
+        },
+    }
+    if b.output_digest != Some(clone(digest)) && b.state_digest != Some(clone(digest)) {
+        b.digest_status = DigestMismatch
+        r.status = "ARM64 answer mismatch"
+        list.push(mut r.diagnostics, "ARM64: its answer on \(run.runner) differs from x86-64.")
+        return
+    }
+    list.push(mut r.diagnostics, "ARM64: ran on \(run.runner). Its answer matches x86-64.")
+    list.push(
+        mut r.observations,
+        model.coverage.Arm64Run(runner: clone(run.runner), answer_digest: digest),
+    )
+}
+
+/// Records the clean builds of one program by Hirsel and by each other compiler of the box.
+pub fn compile_peers(output: String, mut r: MineReceipt) {
+    match mine.compile_peer.read(output) {
+        Ok(found) => {
+            for p in found {
+                list.push(
+                    mut r.observations,
+                    model.coverage.CompilePeer(
+                        compiler: clone(p.compiler),
+                        hirsel_ns: p.hirsel_ns,
+                        external_ns: p.external_ns,
+                    ),
+                )
+                list.push(
+                    mut r
+                        .diagnostics, "Clean speedtest build: Hirsel \(p.hirsel_ns / 1000u64) us, \(p.compiler) \(p.external_ns / 1000u64) us.",
+                )
+            }
+        },
+        Error(why) => list.push(mut r.diagnostics, "compile peer: \(why)"),
+    }
+}
+
 fn analyze_mine(
     env: Env,
     d: Dir,
@@ -3283,6 +3388,12 @@ fn analyze_mine(
             },
             Error(e) => list.push(mut r.diagnostics, "ARM64: \(e)"),
         }
+    }
+    if let Some(output) = remote.arm_run {
+        arm64_answer(output, mut b, mut r)
+    }
+    if let Some(output) = remote.peers {
+        compile_peers(output, mut r)
     }
     r.candidate = Some(clone(b))
     if j.id == "compiler" {
