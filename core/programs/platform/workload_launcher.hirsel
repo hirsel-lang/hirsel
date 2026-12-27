@@ -5,6 +5,8 @@ pub type ChildStream: send =
     Lifecycle
     // The lifecycle stream of a dedicated Prepare, which runs inside its export.
     | Exporting
+    // The frames of a lifecycle stream on the child's standard input and output.
+    | Exchange
     | AnswerOnly(u64)
 
 pub type Process: send {
@@ -305,6 +307,13 @@ fn unsupported(launch: launcher.Launch) -> Option[String] {
     if opens_store(launch.mode) && option.is_some(launch.place) && option.is_none(launch.seat) {
         return Some("a seated Store requires bucket coordinates")
     }
+    if let StoreControlMode(..) = launch.mode {
+        if option.is_some(launch.place) || option.is_some(launch.seat) {
+            return Some(
+                "this host runs Store control only for a Store in a directory, not in a bucket",
+            )
+        }
+    }
     if option.is_some(launch.net_allowances) || option.is_some(launch.core_allowances) {
         return Some("this host does not apply network or core allowances")
     }
@@ -320,8 +329,7 @@ fn unsupported(launch: launcher.Launch) -> Option[String] {
         } else {
             None
         },
-        DescribeMode(_) | PreviewMode(..) | PrepareMode(..) => None,
-        StoreControlMode(..) => Some("this host does not run Store control"),
+        DescribeMode(_) | PreviewMode(..) | PrepareMode(..) | StoreControlMode(..) => None,
         ReaderMode(..) => Some("this host has no bucket credentials for a Reader"),
     }
 }
@@ -352,14 +360,56 @@ fn invalid_words(launch: launcher.Launch) -> Option[String] {
 }
 
 fn selection_of(launch: launcher.Launch) -> Option[launcher.Selection] {
-    if let ServingMode(_, serve) = launch.mode {
-        Some(launcher.Selection(
-            activation: serve.activation,
-            assembly: clone(launch.assembly),
-            generation: launch.generation,
-        ))
+    let activation = match launch.mode {
+        ServingMode(_, serve) => serve.activation,
+        StoreControlMode(_, control) => control.activation,
+        launcher.InstallMode(..)
+            | launcher.DescribeMode(..)
+            | launcher.PreviewMode(..)
+            | launcher.PrepareMode(..)
+            | launcher.ReaderMode(..) => return None,
+    }
+    Some(launcher.Selection(
+        activation,
+        assembly: clone(launch.assembly),
+        generation: launch.generation,
+    ))
+}
+
+// The image that a launch runs. Store control runs the installed helper, never the release
+// that wrote the Store: that release may need rights it no longer has.
+fn image_of(launch: launcher.Launch) -> Bytes {
+    if let StoreControlMode(..) = launch.mode {
+        launcher.control_assembly()
     } else {
-        None
+        clone(launch.assembly)
+    }
+}
+
+// What the Store must report when the child opens it.
+fn opening_of(launch: launcher.Launch, n_place: u64) -> Option[supervision.Opening] {
+    match launch.mode {
+        ServingMode(_, serve) => {
+            let version = if serve.activation == 0 {
+                None
+            } else {
+                Some(serve.activation)
+            }
+            Some(supervision.Opening(version, store_id: serve.store_id, n_place))
+        },
+        StoreControlMode(
+            _,
+            control,
+        ) => Some(supervision.Opening(
+            version: Some(control.activation),
+            store_id: Some(control.store_id),
+            n_place: control.n_place,
+        )),
+        launcher.InstallMode(..)
+            | launcher.DescribeMode(..)
+            | launcher.PreviewMode(..)
+            | launcher.PrepareMode(..)
+            | launcher.ReaderMode(..) => None,
     }
 }
 
@@ -435,7 +485,7 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                 stopped = false
             }
             if !stopped {
-                list.push(mut out, Resolve(op, clone(launch.assembly)))
+                list.push(mut out, Resolve(op, image_of(launch)))
             }
             map.insert(mut l.ops, clone(child), op)
             map.insert(
@@ -647,7 +697,15 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
             list.push(mut words, "\(fates:x)")
             stream = Exporting
         },
-        launcher.DescribeMode(..) | launcher.StoreControlMode(..) | launcher.ReaderMode(..) => {
+        StoreControlMode(_, control) => {
+            let codec: std.codec.Codec[runner.StoreControl] = std.codec.of()
+            let mut raw: Bytes = list.new()
+            // A record that does not encode leaves a short word, which the helper refuses.
+            let _ = std.codec.encode(codec, mut raw, control)
+            list.push(mut words, std.hex.encode(raw))
+            stream = Exchange
+        },
+        launcher.DescribeMode(..) | launcher.ReaderMode(..) => {
             list.push(mut words, take places)
             list.push(mut words, "--hirsel-describe")
             stream = AnswerOnly(n_place)
@@ -655,7 +713,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
     }
     Process(
         group: option.unwrap(launcher.group_leaf(launch.group.name)),
-        assembly: clone(launch.assembly),
+        assembly: image_of(launch),
         memory: launch.memory,
         assets: match launch.mode {
             ServingMode(..)
@@ -896,13 +954,7 @@ fn resolved(
         evaluate_next(mut l, mut out)
         return
     }
-    if let ServingMode(_, serve) = run.launch.mode {
-        let version = if serve.activation == 0 {
-            None
-        } else {
-            Some(serve.activation)
-        }
-        let expected = supervision.Opening(version, store_id: serve.store_id, n_place)
+    if let Some(expected) = opening_of(run.launch, n_place) {
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
     let mut process = process_of(run.launch, n_place)
@@ -1311,7 +1363,7 @@ fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
         return None
     }
     match (run.step, run.launch.mode) {
-        (Running, ServingMode(..)) if !run.closed => Some(op),
+        (Running, ServingMode(..) | StoreControlMode(..)) if !run.closed => Some(op),
         (Running, PrepareMode(..)) if !run.closed && speaks(run) => Some(op),
         (
             Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Running | Draining,
@@ -3498,7 +3550,7 @@ fn read_child(take seed: ChildReader) -> () waits {
                 let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
             }
         },
-        Lifecycle | Exporting => {
+        Lifecycle | Exporting | Exchange => {
             let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
             while let Some(take body) = launcher.read_frame(mut input, Never) {
                 let Ok(take reply) = std.codec.decode(codec, body) else {
@@ -3711,7 +3763,7 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     let mut mode: u64 = match process.stream {
         Lifecycle => 1,
         Exporting => 129,
-        AnswerOnly(_) => 2,
+        Exchange | AnswerOnly(_) => 2,
     }
     if mode & 1 != 0 {
         push_text(mut body, "HIRSEL_CONTROL_FD=4")
@@ -3787,7 +3839,7 @@ fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed])
         return NoRoom
     }
     let open = match process.stream {
-        Lifecycle | Exporting => Some(take commands),
+        Lifecycle | Exporting | Exchange => Some(take commands),
         AnswerOnly(_) => None,
     }
     let mut side = ChildSide(

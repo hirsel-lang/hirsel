@@ -583,8 +583,8 @@ setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
-digests of platform_main, the compiler, assembly-worker, packed-place and
-code_publish in that order. The Catalog publishes only as that compiler.
+digests of platform_main, the compiler, assembly-worker, packed-place,
+code_publish and store_control in that order. The Catalog publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of

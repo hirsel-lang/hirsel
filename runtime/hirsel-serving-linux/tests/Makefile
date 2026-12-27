@@ -134,7 +134,7 @@ packed: serving-layout-guard
 	        exec {memory}<&-
 	    }
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -211,7 +211,7 @@ packed-rounds:
 	    state=$$PWD/$$rounds/$$case
 	    cp -R state "$$state"
 	    printf '%s%s' "$${case:0:1}" $(ROUNDS) > "$$state/rounds"
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -255,11 +255,12 @@ assembly-run:
 	worker=$$(sha256sum "$$helpers/assembly-worker" | cut -d' ' -f1)
 	packed=$$(sha256sum "$$helpers/packed-place" | cut -d' ' -f1)
 	publisher=$$(sha256sum "$$helpers/code_publish" | cut -d' ' -f1)
+	control=$$(sha256sum "$$helpers/store_control" | cut -d' ' -f1)
 	test ! -e state/objects
 	mkdir -m700 scratch
 	touch store secret
 	./platform "$$kit" scratch store secret
-	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 21783 2>&1; }
+	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher$$control" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 21783 2>&1; }
 	parent=$$TEST_PID
 	channel=$${TEST[0]}
 	passed=0
@@ -318,6 +319,7 @@ catalog-run:
 	worker=$$(sha256sum "$$helpers/assembly-worker" | cut -d' ' -f1)
 	packed=$$(sha256sum "$$helpers/packed-place" | cut -d' ' -f1)
 	publisher=$$(sha256sum "$$helpers/code_publish" | cut -d' ' -f1)
+	control=$$(sha256sum "$$helpers/store_control" | cut -d' ' -f1)
 	test ! -e objects
 	mkdir -p positional/{assets,catalog,groups}
 	status=0
@@ -326,7 +328,7 @@ catalog-run:
 	    1073741824 "$$compiler" "$$(id -u)" - 8388608 1024 8388608 8388608 64 64 "$$PWD" linux-x86_64 1000 4 0 dedicated) || status=$$?
 	test "$$status" = 64
 	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog positional/groups"
-	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 21784 >host.log 2>&1 &
+	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher$$control" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 21784 >host.log 2>&1 &
 	parent=$$!
 	stop_test_host() {
 	    if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
@@ -420,7 +422,7 @@ publish-run:
 	@bin=$(OUT)/kit/toolchain/libexec/hirsel
 	mkdir -p "$$bin" $(OUT)/kit/core-packages
 	cp "$(HIRSEL)" $(OUT)/kit/hirsel
-	cp "$(HELPERS)"/{host-run,code_publish,packed-place} "$$bin/"
+	cp "$(HELPERS)"/{host-run,code_publish,packed-place,store_control} "$$bin/"
 	install -m500 $(OUT)/worker "$$bin/assembly-worker"
 	compiler=$$("$(HIRSEL)" --version | awk '$$1=="compiler"{print $$2}')
 	cd $(OUT)
@@ -428,7 +430,7 @@ publish-run:
 	top=$$PWD
 	bin=$$top/kit/toolchain/libexec/hirsel
 	pin() { sha256sum "$$1" | cut -d' ' -f1; }
-	pins=$$(pin platform)$$compiler$$(pin "$$bin/assembly-worker")$$(pin "$$bin/packed-place")$$(pin "$$bin/code_publish")
+	pins=$$(pin platform)$$compiler$$(pin "$$bin/assembly-worker")$$(pin "$$bin/packed-place")$$(pin "$$bin/code_publish")$$(pin "$$bin/store_control")
 	good='{"AccessKeyId":"AKIDPUBLISHTEST","SecretAccessKey":"synthetic-publish-key","Token":"","Expiration":"never"}'
 	bad=unreadable-publish-key
 	sealed() {
@@ -811,7 +813,7 @@ owner-pair:
 	helpers=$$(dirname "$$cli")/toolchain/libexec/hirsel
 	compiler=$$("$$cli" --version | awk '$$1=="compiler"{print $$2}')
 	pin() { sha256sum "$$helpers/$$1" | cut -d' ' -f1; }
-	pins="$$(pin platform_main)$$compiler$$(pin assembly-worker)$$(pin packed-place)$$(pin code_publish)"
+	pins="$$(pin platform_main)$$compiler$$(pin assembly-worker)$$(pin packed-place)$$(pin code_publish)$$(pin store_control)"
 	address=127.0.0.1:$(PAIR_PORT)
 	root=$$(mktemp -d "$$HOME/.hirsel-pair-XXXXXXXX")
 	stop_pair_host() {
