@@ -759,9 +759,13 @@ before any capture is moved, and the captures stay in their slots for the failur
 cannot move, assign or lend them `mut`. An owning closure may capture only a value whose
 type summary ([OWN-2](ownership.md#own-2-type-summaries)) holds no capability, view,
 scoped value, region reference, raw handle or resource other than `Latest`, `Sender` and
-`Receiver`, at any depth. The check includes the handles' payload types: a `Latest`
-must not expose a grant through `latest.read`, and cleaning a `Receiver` must not run a
-queued item's user finalizer ([CONC-9](tasks.md#conc-9-queue-drop)). The handles move into
+`Receiver`, at any depth. The check includes the payload types of `Latest` and `Receiver`,
+also at any depth: a `Latest` must not expose a grant through `latest.read`, and cleaning a
+`Receiver` must not run a queued item's user finalizer
+([CONC-9](tasks.md#conc-9-queue-drop)). The payload type of a `Sender` is unrestricted,
+whether the `Sender` is the capture or lies inside it: a `Sender` is write-only
+(contravariant), so it exposes no item, and cleaning it drops no queued item, which only
+cleaning the `Receiver` does. The handles move into
 the environment like other non-copyable captures; a borrowed handle cannot be captured.
 The callable type does not name its environment, so both `own fn` and `own[send] fn` may
 hold communication resources in their type summaries. Other resources and capabilities
