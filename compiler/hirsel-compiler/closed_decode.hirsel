@@ -1,0 +1,684 @@
+// `std.data.decode[T]` as a recipe body. The checked decoder `image` answers the
+// blocks of a native `Result[T, Report]` in the order the plan names them: a
+// parent before its children, and fields in declared order. This body reads
+// those blocks once, in that order, and builds the recipe's own value.
+
+type Image {
+    nodes: List[source.plan.Node],
+    // The held list of pieces and the number of the next one to read.
+    pieces: u32,
+    list_row: u32,
+    piece_ty: u32,
+    bytes_ty: u32,
+    next: u32,
+    // The types being read, so a type that holds itself is refused.
+    open: List[u32],
+}
+
+// Bytes of one piece: `at` past the word in `base`, when there is one.
+type Spot: plain {
+    piece: u32,
+    base: u32,
+    at: u64,
+}
+
+fn decode_member(m: source.syntax.Module, function: u64) -> bool {
+    check.data_operation(m, function, "decode") && option.is_some(check.data_decoder(m))
+}
+
+// Whether `function` decodes a type that has hooks, its own or those of a type it holds.
+fn decodes_hooks(m: source.syntax.Module, c: check.Checked, function: u64) -> bool {
+    if !check.data_operation(m, function, "decode") {
+        return false
+    }
+    let sig = view c.signatures[function]
+    if let types.ResultOf(ok: ok, ..) = c.tys[int.widen(sig.result)] {
+        if let types.RecordOf(root) = c.tys[int.widen(ok)] {
+            if let Ok(lowered) = data_schema.lower(m, c, "", root) {
+                return !list.is_empty(lowered.rules)
+            }
+        }
+    }
+    false
+}
+
+/// Whether the program at `entry` can reach a decode of a type that has hooks, which a recipe
+/// answers with the evaluator.
+pub fn runs_hooks(m: source.syntax.Module, c: check.Checked, entry: u32) -> bool {
+    let mut held = false
+    for i in 0u64 .. list.len(m.functions) {
+        if decodes_hooks(m, c, i) {
+            held = true
+            break
+        }
+    }
+    if !held {
+        return false
+    }
+    // Which values the program only drops is not known before its layouts are measured.
+    let mut drops: List[u32] = ir.empty_list()
+    for r in 0u64 .. list.len(m.records) {
+        if option.is_some(m.records[r].finalizer) {
+            ir.push(mut drops, ir.narrow(r))
+        }
+    }
+    let Ok(graph) = walk_normal(m, c, program_facts(m, c), entry, true, true, drops) else {
+        return true
+    }
+    for member in graph.members {
+        if decodes_hooks(m, c, int.widen(member)) {
+            return true
+        }
+    }
+    false
+}
+
+// The decoder that answers for the decode `function`.
+pkg fn decode_glue(m: source.syntax.Module, c: check.Checked, function: u64) -> Option[u64] {
+    if decodes_hooks(m, c, function) {
+        check.data_decoder_fn(m, "ruled_image")
+    } else {
+        check.data_decoder(m)
+    }
+}
+
+fn decode_writer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    function: u64,
+    n: u32,
+) -> Result[Writer, Issue] {
+    let Some(glue) = decode_glue(m, c, function) else {
+        return Error(Entry(ir.narrow(function)))
+    }
+    let sig = view c.signatures[int.widen(int.narrow::[u64, u32](function))]
+    let mut w = relay_writer(ids, sig, true)
+    w.function = n
+    let (dest, _) = enter(c, ids, mut w, sig, check.NONE)?
+    w.borrowed = w.registers
+    w.text_row = ids.text
+    w.document_row = ids.document
+    // Native code calls the decoder in place of this function, so only the
+    // decoder takes a step.
+    w.metered = false
+    let Some(layout) = declared(c, ids, sig.result) else {
+        return Error(Layout(sig.result))
+    }
+    let opened = data_schema.decode_nodes(m, c, sig.result)
+    let Some((take nodes, root)) = take opened else {
+        return Error(Layout(sig.result))
+    }
+    let pieces = decoded_pieces(m, c, ids, mut w, sig, glue)?
+    let list_ty = c.signatures[glue].result
+    let types.ListOf(piece_ty) = c.tys[int.widen(list_ty)] else {
+        return Error(Layout(list_ty))
+    }
+    let Some(list_layout) = declared(c, ids, list_ty) else {
+        return Error(Layout(list_ty))
+    }
+    let mark = list.len(w.owned_text)
+    hold(mut w, pieces, list_layout.row)
+    let next = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, next, zero)
+    let mut image = Image(
+        nodes: take nodes,
+        pieces: pieces,
+        list_row: list_layout.row,
+        piece_ty: ir.dup(piece_ty),
+        bytes_ty: layout_fields(m, c, piece_ty, 0)[0],
+        next: next,
+        open: ir.empty_list(),
+    )
+    let top = next_piece(c, ids, mut w, image)?
+    let to = declared_place(mut w, 1, dest, layout.row)
+    let start = Spot(piece: top, base: check.NONE, at: 0)
+    read_into(m, c, ids, mut w, mut image, sig.result, root, start, to)?
+    release_text(mut w, mark)
+    returned(ids, mut w, check.NONE, None)?
+    finish_cleanup(mut w)
+    Ok(take w)
+}
+
+// Call the decoder with the witness's envelope and the same document and limits.
+fn decoded_pieces(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    sig: check.Signature,
+    glue: u64,
+) -> Result[u32, Issue] {
+    let callee = view c.signatures[glue]
+    let witness_ty = sig.params[0]
+    let from_ty = sig.params[2]
+    let limits_ty = callee.params[2]
+    let Some(witness) = declared(c, ids, witness_ty) else {
+        return Error(Layout(witness_ty))
+    }
+    let Some(from) = declared(c, ids, from_ty) else {
+        return Error(Layout(from_ty))
+    }
+    let Some(limits) = declared(c, ids, limits_ty) else {
+        return Error(Layout(limits_ty))
+    }
+    let witness_ptr = w.locals[0]
+    let input = w.locals[1]
+    let limits_ptr = w.locals[2]
+    let witness_at = declared_place(mut w, 1, witness_ptr, witness.row)
+    let envelope = get_field(c, ids, mut w, witness_at, 0, 0, types.STRING)?
+    let from_at = declared_place(mut w, 1, limits_ptr, from.row)
+    let to = declared_slot(mut w, limits.row, limits.size)
+    let fields = layout_fields(m, c, limits_ty, 0)
+    for k in 0u64 .. list.len(fields) {
+        let index: u32 = ir.narrow(k)
+        let v = get_field(c, ids, mut w, from_at, 0, index, fields[k])?
+        let at = field_place(c, ids, mut w, to, 0, index, fields[k])?
+        write(mut w, at, v)
+    }
+    let passed = address_of(mut w, to, limits.row)
+    // The hash words of the native layout, which this body never reads.
+    let seed = literal(mut w, types.U64, 0)?
+    let row = function_row(ids, ir.narrow(glue))
+    emit_call(
+        m,
+        c,
+        ids,
+        mut w,
+        0,
+        row,
+        row,
+        callee,
+        [envelope, input, passed, seed, seed],
+        check.NONE,
+        check.NONE,
+    )
+}
+
+fn next_piece(c: check.Checked, ids: Indices, mut w: Writer, image: Image) -> Result[u32, Issue] {
+    let k = read(mut w, image.next, types.U64)?
+    let base = declared_place(mut w, 1, image.pieces, image.list_row)
+    let count = header_word(mut w, base, 1)?
+    let held = binary(mut w, source.syntax.LT, types.U64, k, count)?
+    invariant(mut w, held)
+    let one = literal(mut w, types.U64, 1)?
+    let after = binary(mut w, source.syntax.ADD, types.U64, k, one)?
+    write(mut w, image.next, after)
+    let piece = sequence_place(c, ids, mut w, base, k, image.piece_ty)?
+    get_field(c, ids, mut w, piece, 0, 0, image.bytes_ty)
+}
+
+fn spot_word(mut w: Writer, from: Spot, width: u64, ty: u32) -> Result[u32, Issue] {
+    let base = declared_place(mut w, 1, from.piece, 0)
+    let len = header_word(mut w, base, 1)?
+    let mut at = literal(mut w, types.U64, from.at)?
+    if from.base != check.NONE {
+        at = binary(mut w, source.syntax.ADD, types.U64, from.base, at)?
+    }
+    let size = literal(mut w, types.U64, width)?
+    let _ = held_end(mut w, at, size, len)?
+    let place = word_at(mut w, base, at, ty)?
+    read(mut w, place, ty)
+}
+
+fn spot_past(from: Spot, by: u64) -> Spot {
+    Spot(piece: from.piece, base: from.base, at: from.at + by)
+}
+
+fn spot_scalar(mut w: Writer, from: Spot, t: u32) -> Result[u32, Issue] {
+    if t == types.BOOL {
+        let byte = spot_word(mut w, from, 1, types.U8)?
+        let zero = literal(mut w, types.U8, 0)?
+        return binary(mut w, source.syntax.NE, types.U8, byte, zero)
+    }
+    if t == types.CHAR {
+        let word = spot_word(mut w, from, 4, types.U32)?
+        let (scalar, valid) = try_narrow(mut w, word, types.CHAR)?
+        invariant(mut w, valid)
+        return Ok(scalar)
+    }
+    if t == types.F32 {
+        let word = spot_word(mut w, from, 4, types.U32)?
+        return convert_format_word(mut w, word, types.F32, 5)
+    }
+    if t == types.F64 {
+        let word = spot_word(mut w, from, 8, types.U64)?
+        return convert_format_word(mut w, word, types.F64, 5)
+    }
+    if !types.is_integer(t) {
+        return Error(Layout(t))
+    }
+    spot_word(mut w, from, types.width(t) / 8, t)
+}
+
+// Read the value of type `t` that `from` holds into the uninitialized place
+// `to`. Until it returns, what it has built belongs to unwind.
+fn read_into(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut image: Image,
+    t: u32,
+    node: u32,
+    from: Spot,
+    to: u32,
+) -> Result[(), Issue] {
+    if empty_type(t) {
+        return Ok(())
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        let v = spot_scalar(mut w, from, t)?
+        write(mut w, to, v)
+        return Ok(())
+    }
+    if octets(c, t) || t == types.STRING {
+        return read_bytes(ids, mut w, c, image, t == types.STRING, to)
+    }
+    for held in image.open {
+        if held == t {
+            return Error(Layout(t))
+        }
+    }
+    ir.push(mut image.open, t)
+    if let types.ListOf(item) = c.tys[int.widen(t)] {
+        read_list(m, c, ids, mut w, mut image, t, layout, item, node, to)?
+    } else if let types.MapOf(..) = c.tys[int.widen(t)] {
+        read_map(m, c, ids, mut w, mut image, t, node, to)?
+    } else {
+        read_cases(m, c, ids, mut w, mut image, t, node, from, to)?
+    }
+    let _ = list.pop(mut image.open)
+    Ok(())
+}
+
+// Text and bytes: a header piece, then their content when there is any.
+fn read_bytes(
+    ids: Indices,
+    mut w: Writer,
+    c: check.Checked,
+    image: Image,
+    text: bool,
+    to: u32,
+) -> Result[(), Issue] {
+    let (_, some, done) = open_sequence(c, ids, mut w, image, to)?
+    start(mut w, some, 0)
+    let content = next_piece(c, ids, mut w, image)?
+    if text {
+        let base = declared_place(mut w, 1, content, 0)
+        let len = header_word(mut w, base, 1)?
+        let zero = literal(mut w, types.U64, 0)?
+        let lent = declared_slot(mut w, ids.text, 24)
+        ir.map_insert(mut w.homes, lent, false)
+        emit_inst(
+            mut w,
+            source.closed_ops.CarrierInit(lent, source.closed_ops.CarrierSlice(base, zero, len)),
+        )
+        let words = address_of(mut w, lent, ids.text)
+        let _ = hook_text(mut w, ids, words, to)?
+    } else {
+        let _ = clone_octets(ids, mut w, 0, content, to)?
+    }
+    jump_to(mut w, done)
+    Ok(())
+}
+
+// Read a sequence's header piece. An empty one is written here and continues at
+// the last block; the other block is for its content.
+fn open_sequence(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    image: Image,
+    to: u32,
+) -> Result[(u32, u32, u32), Issue] {
+    let header = next_piece(c, ids, mut w, image)?
+    let n = spot_word(mut w, Spot(piece: header, base: check.NONE, at: 8), 8, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    let is_empty = binary(mut w, source.syntax.EQ, types.U64, n, zero)?
+    let none = block(mut w)
+    let some = block(mut w)
+    let done = block(mut w)
+    split(mut w, is_empty, none, some)
+    start(mut w, none, 0)
+    emit_inst(mut w, source.closed_ops.CarrierInit(to, source.closed_ops.CarrierEmpty))
+    jump(mut w, done)
+    Ok((n, some, done))
+}
+
+fn read_list(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut image: Image,
+    t: u32,
+    layout: Fixed,
+    item: u32,
+    node: u32,
+    to: u32,
+) -> Result[(), Issue] {
+    let source.plan.Boxed(inner) = image.nodes[int.widen(node)].body else {
+        return Error(Layout(t))
+    }
+    let source.plan.Sequence(item: row, ..) = image.nodes[int.widen(inner)].body else {
+        return Error(Layout(t))
+    }
+    let row = ir.dup(row)
+    let size = image.nodes[int.widen(row)].size
+    let storage = if let Some(s) = ir.map_get(ids.owned_items, t) {
+        ir.dup(s)
+    } else if let Some(s) = ir.map_get(ids.sequence_items, t) {
+        ir.dup(s)
+    } else {
+        return Error(Layout(t))
+    }
+    let (n, some, done) = open_sequence(c, ids, mut w, image, to)?
+    start(mut w, some, 0)
+    let content = next_piece(c, ids, mut w, image)?
+    let _ = with_sequence_capacity(mut w, ids, n, to, layout.row, storage, 8)?
+    let made = address_of(mut w, to, layout.row)
+    let mark = list.len(w.owned_text)
+    bind_row(mut w.owned_rows, made, layout.row)
+    ir.push(mut w.owned_text, made)
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let body = block(mut w)
+    let last = block(mut w)
+    jump_to(mut w, head)
+    let k = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, k, n)?
+    split(mut w, more, body, last)
+    start(mut w, body, 0)
+    let stride = literal(mut w, types.U64, size)?
+    let base = binary(mut w, source.syntax.MUL, types.U64, k, stride)?
+    let list_at = declared_place(mut w, 1, made, layout.row)
+    let at = sequence_place(c, ids, mut w, list_at, k, item)?
+    let from = Spot(piece: content, base: base, at: 0)
+    read_into(m, c, ids, mut w, mut image, item, row, from, at)?
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, k, one, false)?
+    let length = place(mut w, 2, list_at, Some(1), types.U64)?
+    write(mut w, length, next)
+    write(mut w, cursor, next)
+    jump(mut w, head)
+    start(mut w, last, 0)
+    ir.truncate(mut w.owned_text, mark)
+    jump_to(mut w, done)
+    Ok(())
+}
+
+// The word of a table's block that holds its number of rows.
+const TABLE_ROWS: u64 = 8
+
+fn read_map(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut image: Image,
+    t: u32,
+    node: u32,
+    to: u32,
+) -> Result[(), Issue] {
+    let Some(ml) = ir.map_get(ids.map_entries, t) else {
+        return Error(Layout(t))
+    }
+    let ml = ir.dup(ml)
+    let source.plan.Table(key: key_node, value: val_node) = image.nodes[int.widen(node)].body else {
+        return Error(Layout(t))
+    }
+    let key_node = ir.dup(key_node)
+    let val_node = ir.dup(val_node)
+    let key_size = image.nodes[int.widen(key_node)].size
+    let size = key_size + image.nodes[int.widen(val_node)].size + 8
+    let table = next_piece(c, ids, mut w, image)?
+    let from = Spot(piece: table, base: check.NONE, at: TABLE_ROWS)
+    let n = spot_word(mut w, from, 8, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    let is_empty = binary(mut w, source.syntax.EQ, types.U64, n, zero)?
+    let none = block(mut w)
+    let some = block(mut w)
+    let done = block(mut w)
+    split(mut w, is_empty, none, some)
+    start(mut w, none, 0)
+    emit_inst(mut w, source.closed_ops.CarrierInit(to, source.closed_ops.CarrierEmpty))
+    jump(mut w, done)
+    start(mut w, some, 0)
+    fresh_map(mut w, ids, ml, n, zero, to)?
+    let mark = list.len(w.owned_text)
+    let made = address_of(mut w, to, ml.row)
+    hold(mut w, made, ml.row)
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let body = block(mut w)
+    let last = block(mut w)
+    jump_to(mut w, head)
+    let k = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, k, n)?
+    split(mut w, more, body, last)
+    start(mut w, body, 0)
+    let stride = literal(mut w, types.U64, size)?
+    let base = binary(mut w, source.syntax.MUL, types.U64, k, stride)?
+    let row = Spot(piece: table, base: base, at: source.plan.MAP_HEADER)
+    let entry_mark = list.len(w.owned_text)
+    let entry = declared_slot(mut w, ml.entry_row, ml.entry_size)
+    let key_at = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+    read_into(m, c, ids, mut w, mut image, ml.key_ty, key_node, row, key_at)?
+    let key = address_of(mut w, key_at, ml.key_row)
+    let hash = map_hash(m, c, ids, mut w, t, ml, key)?
+    let meta = live_meta(mut w, hash)?
+    let meta_at = field_place(c, ids, mut w, entry, 0, 0, types.U64)?
+    write(mut w, meta_at, meta)
+    bind_row(mut w.owned_rows, key, ml.key_row)
+    ir.push(mut w.owned_text, key)
+    if !empty_type(ml.val_ty) {
+        let val_at = field_place(c, ids, mut w, entry, 0, 2, ml.val_ty)?
+        let held = spot_past(row, key_size)
+        read_into(m, c, ids, mut w, mut image, ml.val_ty, val_node, held, val_at)?
+    }
+    ir.truncate(mut w.owned_text, entry_mark)
+    append_entry(ids, mut w, to, entry, meta, n)?
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, k, one, false)?
+    write(mut w, cursor, next)
+    jump(mut w, head)
+    start(mut w, last, 0)
+    ir.truncate(mut w.owned_text, mark)
+    jump_to(mut w, done)
+    Ok(())
+}
+
+fn read_cases(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut image: Image,
+    t: u32,
+    node: u32,
+    from: Spot,
+    to: u32,
+) -> Result[(), Issue] {
+    let arms = case_count(m, c, t)
+    if arms == 0 {
+        let rows = case_fields(image, node, 0)?
+        return read_fields(m, c, ids, mut w, mut image, t, 0, rows, from, to)
+    }
+    let source.plan.Sum(
+        tag: Some(source.plan.Tag(offset: offset, width: width, niche: None)),
+        ..,
+    ) = image.nodes[int.widen(node)].body else {
+        return Error(Layout(t))
+    }
+    let word = if width == 1 {
+        types.U8
+    } else if width == 2 {
+        types.U16
+    } else if width == 4 {
+        types.U32
+    } else {
+        types.U64
+    }
+    let tag = spot_word(mut w, spot_past(from, offset), width, word)?
+    let done = block(mut w)
+    for arm in 0u32 .. arms {
+        let rows = case_fields(image, node, arm)?
+        let yes = block(mut w)
+        let next = block(mut w)
+        let number = literal(mut w, word, int.widen(arm))?
+        let chosen = binary(mut w, source.syntax.EQ, word, tag, number)?
+        split(mut w, chosen, yes, next)
+        start(mut w, yes, 0)
+        set_case(mut w, to, arm)
+        read_fields(m, c, ids, mut w, mut image, t, arm, rows, from, to)?
+        jump(mut w, done)
+        start(mut w, next, 0)
+    }
+    emit_term(mut w, source.closed_ops.Unreachable)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+// The node and offset of each field of one case.
+fn case_fields(image: Image, node: u32, arm: u32) -> Result[List[(u32, u64)], Issue] {
+    let mut out: List[(u32, u64)] = ir.empty_list()
+    match image.nodes[int.widen(node)].body {
+        source.plan.Record(fields) => {
+            for f in fields {
+                ir.push(mut out, (f.node, f.offset))
+            }
+        },
+        source.plan.Sum(cases: cases, ..) => {
+            for f in cases[int.widen(arm)].fields {
+                ir.push(mut out, (f.node, f.offset))
+            }
+        },
+        source.plan.Unit
+            | source.plan.Number(..)
+            | source.plan.Text
+            | source.plan.Sequence(..)
+            | source.plan.Map(..)
+            | source.plan.Boxed(..)
+            | source.plan.Table(..) => {},
+    }
+    Ok(take out)
+}
+
+fn read_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut image: Image,
+    t: u32,
+    arm: u32,
+    rows: List[(u32, u64)],
+    from: Spot,
+    to: u32,
+) -> Result[(), Issue] {
+    let fields = layout_fields(m, c, t, arm)
+    if list.len(fields) != list.len(rows) {
+        return Error(Layout(t))
+    }
+    let mark = list.len(w.owned_text)
+    for k in 0u64 .. list.len(fields) {
+        let ft = fields[k]
+        if empty_type(ft) {
+            continue
+        }
+        let (node, offset) = rows[k]
+        let at = field_place(c, ids, mut w, to, arm, ir.narrow(k), ft)?
+        read_into(m, c, ids, mut w, mut image, ft, node, spot_past(from, offset), at)?
+        if types.plain(m, c.tys, c.field_ty, ft) {
+            continue
+        }
+        let Some(child) = declared(c, ids, ft) else {
+            return Error(Layout(ft))
+        }
+        let owned = address_of(mut w, at, child.row)
+        bind_row(mut w.owned_rows, owned, child.row)
+        ir.push(mut w.owned_text, owned)
+    }
+    ir.truncate(mut w.owned_text, mark)
+    Ok(())
+}
+
+// The sealed envelope of the decode plan that `std.data.witness[T]` at `x` names.
+fn witness_envelope(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Result[Bytes, Issue] {
+    let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) else {
+        return Error(Expression(x.index))
+    }
+    let alias = check.arg(m, args, 0).value
+    let source.syntax.Literal(token: token) = source.syntax.expr(m, alias) else {
+        return Error(Expression(alias.index))
+    }
+    let t = c.types[int.widen(x.index)]
+    let types.RecordOf(witness) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let Some(params) = map.get(c.record_args, witness) else {
+        return Error(Layout(t))
+    }
+    if list.len(params) != 1 {
+        return Error(Layout(t))
+    }
+    let types.RecordOf(root) = c.tys[int.widen(params[0])] else {
+        return Error(Layout(params[0]))
+    }
+    let mut raw: Bytes = ir.empty_list()
+    if !source.lex.decode(m.source, source.syntax.token(m, token), mut raw, 4294967295) {
+        return Error(Expression(alias.index))
+    }
+    let Ok(module) = ir.from_utf8(take raw) else {
+        return Error(Expression(alias.index))
+    }
+    match data_schema.read_witness(m, c, module, ir.dup(root)) {
+        Ok(plan) => {
+            Ok(
+                if list.is_empty(plan.hooks) {
+                    data_schema.static_envelope(plan)
+                } else {
+                    data_schema.envelope(plan)
+                },
+            )
+        },
+        Error(data_schema.Emit(take why)) => Error(take why),
+        Error(data_schema.Layout(at)) => Error(Layout(at)),
+        Error(data_schema.Schema(_)) => Error(Expression(x.index)),
+    }
+}
+
+fn witness_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    t: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(number) = ir.map_get(ids.literals, (x.index, 0u64)) else {
+        return Error(Expression(x.index))
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let text = static_words(ids, mut w, number)?
+    let from = declared_place(mut w, 1, text, ids.text)
+    let to = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let field = field_place(c, ids, mut w, to, 0, 0, types.STRING)?
+    transfer(mut w, field, from)
+    Ok(address_of(mut w, to, layout.row))
+}

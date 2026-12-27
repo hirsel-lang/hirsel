@@ -181,7 +181,7 @@ pub fn prepare(
 ) -> Result[Prepared, String] {
     let (mut base, mut origin) = check.recipe_input(capture, member, standard)?
     check.settle_recipe(mut base, mut origin, capture, member, options.withheld)?
-    prepare_member(take base, take origin, options, Recipe)
+    prepare_member(take base, take origin, standard, options, Recipe)
 }
 
 /// A recipe that is read but not checked. `next` is what its check asks of saved proofs.
@@ -201,7 +201,7 @@ pub fn begin(
 ) -> Result[Begun, String] {
     let (mut base, mut origin) = check.recipe_input(capture, member, standard)?
     check.settle_recipe(mut base, mut origin, capture, member, options.withheld)?
-    let parsed = parse_member(take base, take origin, options, Recipe)?
+    let parsed = parse_member(take base, take origin, standard, options, Recipe)?
     let identity = check.recipe_identity(capture, member, setting_texts(options))
     let next = check.build_input(parsed.m, Some(ir.dup(parsed.entry)), Some(identity), prior)
     Ok(Begun(parsed: take parsed, next: take next))
@@ -214,7 +214,14 @@ pub fn finish(
     mut saved: check.SavedRecipe,
 ) -> Result[Prepared, String] {
     let Begun(parsed: mut parsed, next: take next) = take begun
-    let c = check.check_recipe_saved(mut parsed.m, parsed.entry, take next, mut saved)?
+    let build = ir.dup(next.build)
+    let mut c = check.check_recipe_saved(mut parsed.m, parsed.entry, take next, mut saved)?
+    if needs_evaluator(parsed, c) {
+        add_evaluator(mut parsed, options)?
+        saved.prior = replace(mut saved.made, check.no_checkpoint())
+        let again = check.build_input(parsed.m, Some(ir.dup(parsed.entry)), build, saved.prior)
+        c = check.check_recipe_saved(mut parsed.m, parsed.entry, take again, mut saved)?
+    }
     settle_member(take parsed, take c, options, Recipe)
 }
 
@@ -269,7 +276,7 @@ pub fn prepare_native(
 ) -> Result[Prepared, String] {
     let (mut base, mut origin) = check.recipe_input(capture, member, standard)?
     check.settle_recipe(mut base, mut origin, capture, member, options.withheld)?
-    let mut plan = prepare_member(take base, take origin, options, NativeBuild)?
+    let mut plan = prepare_member(take base, take origin, b"", options, NativeBuild)?
     plan.c.grant_origins = Some(
         if list.is_empty(options.grants) {
             standalone.FROM_ROOT
@@ -303,11 +310,16 @@ type Preparation: key = Recipe | Embedded | NativeBuild
 fn prepare_member(
     take base: check.MemberInput,
     take origin: check.RecipeOrigin,
+    standard: Bytes,
     options: Options,
     mode: Preparation,
 ) -> Result[Prepared, String] {
-    let mut parsed = parse_member(take base, take origin, options, mode)?
-    let c = check.check_recipe(mut parsed.m, parsed.entry)?
+    let mut parsed = parse_member(take base, take origin, standard, options, mode)?
+    let mut c = check.check_recipe(mut parsed.m, parsed.entry)?
+    if needs_evaluator(parsed, c) {
+        add_evaluator(mut parsed, options)?
+        c = check.check_recipe(mut parsed.m, parsed.entry)?
+    }
     settle_member(take parsed, take c, options, mode)
 }
 
@@ -322,11 +334,42 @@ type Parsed {
     secrets: u64,
     root: u64,
     place: u64,
+    // Holds the evaluator, for a recipe that has the decoder. Empty for any other.
+    standard: Bytes,
+}
+
+// Only the checked program says which types it decodes, so one that needs the evaluator is read
+// and checked again with it.
+fn needs_evaluator(parsed: Parsed, c: check.Checked) -> bool {
+    !list.is_empty(parsed.standard) && closed.runs_hooks(parsed.m, c, parsed.entry.row)
+}
+
+fn add_evaluator(mut parsed: Parsed, options: Options) -> Result[(), String] {
+    let standard = replace(mut parsed.standard, b"")
+    check.attach_evaluator(standard, mut parsed.input)?
+    parsed.m = read_module(parsed.input, options.target)?
+    parsed.entry.row = check.recipe_entry(mut parsed.input, parsed.m, options.entry)?.row
+    Ok(())
+}
+
+fn read_module(input: check.MemberInput, target: String) -> Result[source.syntax.Module, String] {
+    let mut scratch = check.recipe_reads()
+    let Ok(
+        take parsed,
+    ) = check.read_member(input, 134217728, check.source_reads(false), mut scratch) else {
+        return Error("cannot parse recipe sources")
+    }
+    let mut m = take parsed
+    let Ok(()) = closed.compact_target(mut m, target) else {
+        return Error("invalid recipe target")
+    }
+    Ok(take m)
 }
 
 fn parse_member(
     take base: check.MemberInput,
     take origin: check.RecipeOrigin,
+    standard: Bytes,
     options: Options,
     mode: Preparation,
 ) -> Result[Parsed, String] {
@@ -343,16 +386,7 @@ fn parse_member(
         && (!list.is_empty(options.grants) || mode != Recipe && option.is_some(options.entry)) {
         return Error("program already declares grants")
     }
-    let mut scratch = check.recipe_reads()
-    let Ok(
-        take parsed,
-    ) = check.read_member(input, 134217728, check.source_reads(false), mut scratch) else {
-        return Error("cannot parse recipe sources")
-    }
-    let mut m = take parsed
-    let Ok(()) = closed.compact_target(mut m, options.target) else {
-        return Error("invalid recipe target")
-    }
+    let m = read_module(input, options.target)?
     let mut entry = check.recipe_entry(mut input, m, options.entry)?
     let mut policy = ir.dup(origin.settings.exec)
     let mut foreign = ir.dup(origin.settings.foreign)
@@ -429,6 +463,11 @@ fn parse_member(
     if embedded && !origin.settings.declared {
         entry.dir_count = check.NONE
     }
+    let kept = if check.decoder_bound(input.packages) {
+        ir.dup(standard)
+    } else {
+        b""
+    }
     Ok(Parsed(
         m: take m,
         entry: take entry,
@@ -439,6 +478,7 @@ fn parse_member(
         secrets: secrets,
         root: root,
         place: place,
+        standard: take kept,
     ))
 }
 
@@ -459,6 +499,7 @@ fn settle_member(
         secrets: secrets,
         root: root,
         place: place,
+        standard: _,
     ) = take parsed
     if mode != NativeBuild
         && list.contains(c.signatures[int.widen(entry.row)].params, types.RAW_ARGS) {
@@ -1175,7 +1216,7 @@ pub fn apple_publication(
     options: Options,
 ) -> Result[(String, Publication), String] {
     let (take input, take origin) = check.recipe_input(capture, member, standard)?
-    apple_prepared(take input, take origin, options)
+    apple_prepared(take input, take origin, standard, options)
 }
 
 // A CorpusManifest names its packages and entry itself and declares no
@@ -1184,12 +1225,13 @@ pub fn apple_corpus_publication(
     take input: check.MemberInput,
     options: Options,
 ) -> Result[(String, Publication), String] {
-    apple_prepared(take input, check.empty_recipe_origin(), options)
+    apple_prepared(take input, check.empty_recipe_origin(), b"", options)
 }
 
 fn apple_prepared(
     take input: check.MemberInput,
     take origin: check.RecipeOrigin,
+    standard: Bytes,
     options: Options,
 ) -> Result[(String, Publication), String] {
     if !list.is_empty(options.grants)
@@ -1200,7 +1242,7 @@ fn apple_prepared(
         ) {
         return Error("expected an unbound Apple archive request")
     }
-    let plan = prepare_member(take input, take origin, options, Embedded)?
+    let plan = prepare_member(take input, take origin, standard, options, Embedded)?
     let launch = embed_launch(plan)?
     let unit = plan.m.functions[int.widen(plan.entry)].unit
     let package = plan.m.units[int.widen(unit)].package

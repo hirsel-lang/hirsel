@@ -91,13 +91,16 @@ schema source map lists the byte range of the declaration, its rule, its hook
 and each field. It has its own version and digest and is no part of the
 artifact identity, so a comment or a moved declaration changes only the map.
 The witness of a hooked type binds each hook its descriptor declares, in
-descriptor order, by those artifact identities and rule sites. Static
-`std.data.witness` compilation compiles reachable hooks natively through the
-same backend, while dynamic or untrusted rule images and host readers
-independently admit and run the closed core rule image on the canonical
-evaluator. Both paths preserve identical observable semantics: rule identity,
-the precise Price Schedule 1 step, byte and activation accounting, bounded
-host stack, typed faults, cleanup, source spans and issue order. A built-in
+descriptor order, by those artifact identities and rule sites. In a native
+program, static `std.data.witness` compilation compiles reachable hooks
+natively through the same backend. A recipe carries the closed core rule image
+in the witness instead, and one whose entry reaches a decode of a hooked type
+also carries the canonical evaluator that runs it. Dynamic or untrusted rule
+images and host readers independently admit and run the closed core rule image
+on the canonical evaluator. Every path preserves identical observable
+semantics: rule identity, the precise Price Schedule 1 step, byte and
+activation accounting, bounded host stack, typed faults, cleanup, source spans
+and issue order. A built-in
 hooked root ships its witness and rule image with the toolchain, beside the
 SHA-256 of the joined schema source it was built from; the build refuses a
 missing, stale or orphaned pair and runs no generator. A host reader refuses a
