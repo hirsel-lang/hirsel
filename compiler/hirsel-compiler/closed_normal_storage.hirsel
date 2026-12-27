@@ -1410,7 +1410,70 @@ fn posted_moved(
     forget_parts(mut w, mark)
 }
 
-fn stdin_call(
+const STDIN_READ_ROW: u16 = 32
+
+const STDOUT_TERMINAL_ROW: u16 = 416
+
+const STDERR_TERMINAL_ROW: u16 = 417
+
+const STDIN_TERMINAL_ROW: u16 = 418
+
+const STDIN_TRY_READ_ROW: u16 = 419
+
+const STDIN_SECRET_ROW: u16 = 420
+
+// One word answers both questions. Bit 32 says the stream is a terminal, and the low half holds
+// its columns below its rows. A terminal without a size answers zeros.
+fn terminal_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    host: u16,
+) -> Result[u32, Issue] {
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    let word = host_request(mut w, host, row)?.value
+    let types.OptionOf(size) = c.tys[int.widen(ty)] else {
+        let terminal = literal(mut w, types.U64, 1u64 << 32)?
+        return binary(mut w, source.syntax.GE, types.U64, word, terminal)
+    }
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let zero = literal(mut w, types.U64, 0)?
+    let half = literal(mut w, types.U64, 65535)?
+    let by = literal(mut w, types.U64, 16)?
+    let cols = binary(mut w, source.syntax.BIT_AND, types.U64, word, half)?
+    let above = binary(mut w, source.syntax.SHR, types.U64, word, by)?
+    let rows = binary(mut w, source.syntax.BIT_AND, types.U64, above, half)?
+    let none = block(mut w)
+    let done = block(mut w)
+    for count in [cols, rows] {
+        let given = block(mut w)
+        let present = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+        split(mut w, present, given, none)
+        start(mut w, given, 0)
+    }
+    set_case(mut w, dst, 1)
+    let at = field_place(c, ids, mut w, dst, 1, 0, size)?
+    for (k, count) in [(0u32, cols), (1u32, rows)] {
+        let (short, _) = try_narrow(mut w, count, types.U16)?
+        let field = field_place(c, ids, mut w, at, 0, k, types.U16)?
+        write(mut w, field, short)
+    }
+    jump(mut w, done)
+    start(mut w, none, 0)
+    set_case(mut w, dst, 0)
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout_row))
+}
+
+// The status names the arms of `SecretReadError` out of order from TimedOut on. A refused policy
+// answers its reason, one past the arm of `SecretError`, as the code.
+fn stdin_secret_call(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -1419,16 +1482,86 @@ fn stdin_call(
     ty: u32,
     output: u32,
 ) -> Result[u32, Issue] {
-    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    let out = host_request(mut w, STDIN_SECRET_ROW, row)?
+    release_text(mut w, mark)
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, out.status, zero)?
+    split(mut w, success, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    let key = widen_unsigned(mut w, out.status, types.U8, types.U32)?
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    let named: List[u32] = [1, 2, 3, 4, 5, 6, 7, 9]
+    for status in named {
+        ir.push(mut arms, (status, block(mut w)))
+    }
+    let other = block(mut w)
+    switch_to(mut w, key, arms, other)
+    for (status, target) in arms {
+        start(mut w, target, 0)
+        let arm = match status {
+            6 => 6u32,
+            7 => 5,
+            9 => 7,
+            _ => status - 1,
+        }
+        set_case(mut w, error, arm)
+        if status == 9 {
+            let part = layout_fields(m, c, err, arm)[0]
+            let why = field_place(c, ids, mut w, error, arm, 0, part)?
+            let (reason, _) = try_narrow(mut w, out.code, types.U8)?
+            let refused = HostOutcome(
+                value: out.value,
+                status: reason,
+                code: out.code,
+                extra: out.extra,
+                raw: out.raw,
+                rest: out.rest,
+            )
+            refusal_error(m, c, ids, mut w, why, part, refused)?
+        }
+        jump(mut w, done)
+    }
+    start(mut w, other, 0)
+    set_case(mut w, error, 8)
+    let code = field_place(c, ids, mut w, error, 8, 0, types.U32)?
+    write(mut w, code, out.code)
+    jump(mut w, done)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    answer_word(c, ids, mut w, dst, 0, ok, out.value)?
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout_row))
+}
+
+// A read `once` never waits. It answers whether it read, and its count beside that.
+fn stdin_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    once: bool,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: counted, err: err) = c.tys[int.widen(ty)] else {
         return Error(Layout(ty))
     }
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
-    }
-    let until = check.arg(m, args, 2).value
-    let until_ty = c.types[int.widen(until.index)]
-    let Some(deadline) = declared(c, ids, until_ty) else {
-        return Error(Layout(until_ty))
     }
     let k = check.low(args)
     let buf = m.args[k + 1].value
@@ -1437,19 +1570,23 @@ fn stdin_call(
     }
     let input = expression(m, c, ids, mut w, m.args[k].value)?
     let data = expression(m, c, ids, mut w, buf)?
-    let when = expression(m, c, ids, mut w, until)?
-    metered_step(mut w)
-    let deadline_words = until_words(c, ids, mut w, when, deadline.row)?
-    let out = host_request(
-        mut w,
-        32,
-        [
-            (HOST_WORD, input),
-            (HOST_BUFFER, data),
-            (HOST_WORD, deadline_words[0]),
-            (HOST_WORD, deadline_words[1]),
-        ],
-    )?
+    let mut row: List[(u64, u32)] = [(HOST_WORD, input), (HOST_BUFFER, data)]
+    let out = if once {
+        metered_step(mut w)
+        host_request(mut w, STDIN_TRY_READ_ROW, row)?
+    } else {
+        let until = check.arg(m, args, 2).value
+        let until_ty = c.types[int.widen(until.index)]
+        let Some(deadline) = declared(c, ids, until_ty) else {
+            return Error(Layout(until_ty))
+        }
+        let when = expression(m, c, ids, mut w, until)?
+        metered_step(mut w)
+        for word in until_words(c, ids, mut w, when, deadline.row)? {
+            ir.push(mut row, (HOST_WORD, word))
+        }
+        host_request(mut w, STDIN_READ_ROW, row)?
+    }
     let (count, status) = (out.value, out.status)
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
@@ -1464,8 +1601,24 @@ fn stdin_call(
     split(mut w, success, ok, bad)
     start(mut w, ok, 0)
     set_case(mut w, dst, 0)
-    let value = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
-    write(mut w, value, count)
+    if once {
+        let at = field_place(c, ids, mut w, dst, 0, 0, counted)?
+        let some = block(mut w)
+        let none = block(mut w)
+        let nothing = literal(mut w, types.U64, 0)?
+        let present = binary(mut w, source.syntax.NE, types.U64, count, nothing)?
+        split(mut w, present, some, none)
+        start(mut w, none, 0)
+        set_case(mut w, at, 0)
+        jump(mut w, done)
+        start(mut w, some, 0)
+        set_case(mut w, at, 1)
+        let value = field_place(c, ids, mut w, at, 1, 0, types.U64)?
+        write(mut w, value, out.extra)
+    } else {
+        let value = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+        write(mut w, value, count)
+    }
     jump(mut w, done)
     start(mut w, bad, 0)
     set_case(mut w, dst, 1)
