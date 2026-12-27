@@ -794,6 +794,11 @@ every start and lists the group failing with that cause, and a claimed Store ans
 `PlaceDeposed`, which the new incarnation's start, presenting no claim, cannot adopt (RUNNER-SPEC
 §14.6 "Own-claim recovery"). To start the name empty, retire it with
 `--delete-store`, or remove the leaf, before adding it again.
+A member that returns to its own App installation continues instead. When its earlier group is
+gone, the host keeps that group's Store ID, its last claim and its seat for the member. The next
+group that the same installation registers under that name, for the same tenant, takes all three,
+and its first start presents `Continue` over that claim, so it is refused if another holder has
+claimed the Store since. Nothing is kept when the Store was deleted or the Place moved away.
 
 **Place directories.** Every launch of a group that holds a Fleet seat carries
 `place: Some((P, I))`, where `P` is the Place number and `I` its seat incarnation (the Order

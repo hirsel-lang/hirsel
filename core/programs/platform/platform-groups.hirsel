@@ -619,6 +619,97 @@ fn decided_route_neutral[R](
     }
 }
 
+/// The Store that a removed App member keeps, as its last group held it. Only the member's next
+/// group in the same installation takes it, and that group's first start continues `claim`, so the
+/// Store refuses it when another holder has claimed since.
+type MemberStore: codec + send {
+    install: Bytes,
+    tenant: String,
+    store_id: (u64, u64),
+    claim: store.Claim,
+    attempt: store.AttemptId,
+    seat: Option[(u64, u64)]
+}
+
+fn keep_member_store(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+) -> Result[(), Refused] {
+    let _ = st(store.delete(mut tx, t.member_stores, name))?
+    let Some(install) = st(store.fetch(tx, t.install_members, name))? else {
+        return Ok(())
+    }
+    if group_is_place(g)
+        || list.len(g.moved) != 0u64
+        || option.is_some(st(store.fetch(tx, t.standalone_buckets, g.incarnation))?) {
+        return Ok(())
+    }
+    let (Some(store_id), Some(held)) = (g.store_id, g.store_claim) else {
+        return Ok(())
+    }
+    let seat = match st(store.fetch(tx, t.assignments, name))? {
+        Some(a) if a.group_incarnation == g.incarnation => Some((a.place, a.generation)),
+        Some(_) => return Ok(()),
+        None => None,
+    }
+    st(store.put(
+        mut tx,
+        t.member_stores,
+        name,
+        MemberStore(
+            install: take install,
+            tenant: string.from(g.tenant),
+            store_id: take store_id,
+            claim: held.claim,
+            attempt: held.attempt,
+            seat,
+        ),
+    ))
+}
+
+fn take_member_store(
+    mut tx: store.Tx,
+    t: Tables,
+    request: Bytes,
+    name: String,
+    mut g: GroupRow,
+) -> Result[(), Refused] {
+    let Some(kept) = st(store.fetch(tx, t.member_stores, name))? else {
+        return Ok(())
+    }
+    let _ = st(store.delete(mut tx, t.member_stores, name))?
+    if g.tenant != kept.tenant
+        || st(store.fetch(tx, t.install_members, name))? != Some(clone(kept.install)) {
+        return Ok(())
+    }
+    let Some(member) = st(store.fetch(tx, t.deployment_members, request))? else {
+        return Ok(())
+    }
+    if member.name != name || member.app_key != "app-\(kept.install:x)" {
+        return Ok(())
+    }
+    match (kept.seat, st(store.fetch(tx, t.assignments, name))?) {
+        (None, None) => (),
+        (Some((place, generation)), Some(mut a)) => {
+            let floor = st(store.fetch(tx, t.genesis_floors, place))?
+            if a.place != place
+                || a.generation != generation
+                || option.is_some(floor) && floor > Some(generation) {
+                return Ok(())
+            }
+            a.group_incarnation = g.incarnation
+            a.register_due = Some(next_due_seq(mut tx, t)?)
+            st(store.put(mut tx, t.assignments, name, a))?
+        },
+        (None, Some(_)) | (Some(_), None) => return Ok(()),
+    }
+    g.store_id = Some(kept.store_id)
+    g.store_claim = Some(RecordedClaim(gen: 0u64, claim: kept.claim, attempt: kept.attempt))
+    Ok(())
+}
+
 fn drop_rows(
     mut tx: store.Tx,
     t: Tables,
@@ -638,6 +729,12 @@ fn drop_rows(
     }
     if group_is_place(g) && option.is_none(st(store.fetch(tx, t.assignments, name))?) {
         let _ = st(store.delete(mut tx, t.name_generations, name))?
+    }
+    match disposition {
+        Keep => keep_member_store(mut tx, t, name, g)?,
+        Delete => {
+            let _ = st(store.delete(mut tx, t.member_stores, name))?
+        },
     }
     let _ = st(store.delete(mut tx, t.groups, name))?
     let _ = st(store.delete(mut tx, t.restored_groups, g.incarnation))?
