@@ -3166,7 +3166,7 @@ nothing:
    extend it. A `check` or
    `test` child still running
    at the deadline is killed with its process group, and the verdict is `Red` with the one
-   row `the tests had not all ended by the admission deadline`.
+   row `the tests had not all ended by the admission deadline (limit: host.operator.admission_ms)`.
 5. **The binding.** `Admitted`'s summary gains `gate: Option[Green(tree, H, toolchain)]`.
    Here `tree` is the SHA-256 of the tree's `launcher.Manifest` bytes, the bytes the
    operator's Begin carried ("Source by content"), and `toolchain`
