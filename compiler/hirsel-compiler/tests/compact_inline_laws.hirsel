@@ -2246,3 +2246,131 @@ fn a_repeated_vector_array_lays_out_wherever_a_type_can_hold_it() {
     let ran = rn_start(c, bodies)
     assert(ran.result == Some([42]) && ran.leaked == 0)
 }
+
+fn ci_view_program(body: String) -> String {
+    let helpers =
+        #|scoped type Cursor { at: View[String], n: u64 }
+        #|fn some(s: String, i: u64) -> Option[(View[String], u64)] in s { Some((string.slice(s, i, i + 1), i)) }
+        #|fn one(s: String, i: u64) -> Option[View[String]] in s { Some(string.slice(s, i, i + 1)) }
+        #|fn two(s: String, i: u64) -> (View[String], u64) in s { (string.slice(s, i, i + 1), i) }
+        #|fn deep(s: String, i: u64) -> Option[((View[String], u64), u64)] in s { Some(((string.slice(s, i, i + 1), i), i)) }
+        #|fn raw(s: String, i: u64) -> Option[(u64, View[Bytes])] in s { Some((i, list.slice(string.as_bytes(s), i, i + 1))) }
+        #|fn step(s: String, i: u64, mut p: Option[(View[String], u64)] in s) { p = some(s, i) }
+        #|fn compute() -> u64 { if hold("abcdef") { 0 } else { 1 } }
+    "\(helpers)\nfn hold(s: String) -> bool {\n    let mut ok = true\n\(body)\n    ok\n}\n"
+}
+
+// A view in an option is the address of a header, and an assignment in a loop writes its
+// headers to the same words each round. A name bound before the write keeps the old text.
+@test
+fn names_bound_from_an_option_keep_their_views_when_it_is_written() {
+    let next = "p = some(s, k + 1)"
+    let same = "if h != string.slice(s, k, k + 1) || i != k { ok = false }"
+    let forms = [
+        ("let else", "let Some((h, i)) = p else { return false }\n\(next)\n\(same)"),
+        ("if let", "if let Some((h, i)) = p { \(next)\n\(same) } else { ok = false }"),
+        ("match", "match p { Some((h, i)) => { \(next)\n\(same) }, None => { ok = false }, }"),
+        (
+            "guard", "match p { Some((h, i)) if i == k => { \(next)\n\(same) }, Some(_) | None => { ok = false }, }",
+        ),
+        (
+            "payload", "let Some(q) = p else { return false }\n\(next)\nif q.0 != string.slice(s, k, k + 1) || q.1 != k { ok = false }",
+        ),
+        (
+            "let, write, match", "let q = p\n\(next)\nlet Some((h, i)) = q else { return false }\n\(same)",
+        ),
+        (
+            "let, match, write", "let q = p\nlet Some((h, i)) = q else { return false }\n\(next)\n\(same)",
+        ),
+        (
+            "let mut", "let mut q = p\n\(next)\nlet Some((h, i)) = q else { return false }\n\(same)\nq = None",
+        ),
+        (
+            "mut argument", "let Some((h, i)) = p else { return false }\nstep(s, k + 1, mut p)\n\(same)",
+        ),
+    ]
+    for (name, form) in forms {
+        let body = "let mut p = some(s, 0)\nfor k in 0u64 .. 4 {\n\(form)\n}"
+        let out = do_verify_program(name, ci_view_program(body), false, true, false, false, false)
+        assert(out == DoOk(0))
+    }
+    let shapes = [
+        (
+            "one",
+            "let Some(h) = p else { return false }\np = one(s, k + 1)\nif h != string.slice(s, k, k + 1) { ok = false }",
+        ),
+        (
+            "deep", "let Some(((h, i), j)) = p else { return false }\np = deep(s, k + 1)\n\(same)\nif j != k { ok = false }",
+        ),
+        (
+            "raw",
+            "let Some((i, h)) = p else { return false }\np = raw(s, k + 1)\nif list.len(h) != 1 || h[0] != string.as_bytes(s)[k] || i != k { ok = false }",
+        ),
+    ]
+    for (made, form) in shapes {
+        let body = "let mut p = \(made)(s, 0)\nfor k in 0u64 .. 4 {\n\(form)\n}"
+        let out = do_verify_program(made, ci_view_program(body), false, true, false, false, false)
+        assert(out == DoOk(0))
+    }
+    // The packed lowering refuses this loop, so only the native one runs it.
+    let body = "let mut p = some(s, 0)\nlet mut k = 0u64\nwhile let Some((h, i)) = p {\np = if k == 3 { None } else { some(s, k + 1) }\n\(same)\nk += 1\n}\nif k != 4 { ok = false }"
+    let _ = do_verify_native(
+        "while let",
+        ci_view_program(body),
+        DoOk(0),
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+}
+
+// A view carried into the next round is read after that round has made views of its own.
+@test
+fn views_carried_between_rounds_keep_their_text() {
+    let first = "let mut last = string.slice(s, 0, 1)"
+    let same = "if last != string.slice(s, k - 1, k) { ok = false }"
+    let make = "let h = string.slice(s, k, k + 1)"
+    let programs = [
+        ("for", "\(first)\nfor k in 1u64 .. 5 {\n\(make)\n\(same)\nlast = h\n}"),
+        (
+            "while", "\(first)\nlet mut k = 1u64\nwhile k < 5 {\n\(make)\n\(same)\nlast = h\nk += 1\n}",
+        ),
+        (
+            "loop", "\(first)\nlet mut k = 1u64\nloop {\n\(make)\n\(same)\nlast = h\nk += 1\nif k == 5 { break }\n}",
+        ),
+        (
+            "nested", "\(first)\nfor a in 0u64 .. 2 {\nfor b in 0u64 .. 2 {\nlet k = a * 2 + b + 1\n\(make)\n\(same)\nlast = h\n}\n}",
+        ),
+        (
+            "two back", "let mut a = string.slice(s, 0, 1)\nlet mut last = string.slice(s, 1, 2)\nfor k in 2u64 .. 6 {\n\(make)\n\(same)\nif a != string.slice(s, k - 2, k - 1) { ok = false }\na = last\nlast = h\n}",
+        ),
+        (
+            "shrinking",
+            "let mut last = string.slice(s, 0, 6)\nfor k in 1u64 .. 6 {\nlet h = string.slice(last, 1, 7 - k)\nif last != string.slice(s, k - 1, 6) { ok = false }\nlast = h\n}",
+        ),
+        (
+            "option part", "\(first)\nfor k in 1u64 .. 5 {\nlet Some((h, i)) = some(s, k) else { return false }\n\(same)\nlast = h\n}",
+        ),
+        (
+            "list",
+            "let xs: List[u64] = [0u64, 1u64, 2u64, 3u64, 4u64]\nlet mut last = list.slice(xs, 0, 1)\nfor k in 1u64 .. 5 {\nlet h = list.slice(xs, k, k + 1)\nif last[0] != k - 1 { ok = false }\nlast = h\n}",
+        ),
+        (
+            "tuple",
+            "let mut last = two(s, 0)\nfor k in 1u64 .. 5 {\nlet h = two(s, k)\nif last.0 != string.slice(s, k - 1, k) || last.1 != k - 1 { ok = false }\nlast = h\n}",
+        ),
+        (
+            "option",
+            "let mut last = some(s, 0)\nfor k in 1u64 .. 5 {\nlet h = some(s, k)\nlet Some((t, i)) = last else { return false }\nif t != string.slice(s, k - 1, k) || i != k - 1 { ok = false }\nlast = h\n}",
+        ),
+        (
+            "field", "let mut last = Cursor(at: view s, n: 0)\nfor k in 1u64 .. 5 {\n\(make)\nif k != 1 && last.at != string.slice(s, k - 1, k) { ok = false }\nlast.at = h\nlast.n = k\n}",
+        ),
+    ]
+    for (name, body) in programs {
+        let out = do_verify_program(name, ci_view_program(body), false, true, false, false, false)
+        assert(out == DoOk(0))
+    }
+}
