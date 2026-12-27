@@ -780,6 +780,9 @@ A source deployment has no plan file to approve. Given the file that its `--plan
 commands exit 2 and say so. Run `hirsel deploy`, and approve a step that the host holds with
 `hirsel op decide OPERATION`, using the operation ID that `hirsel deploy` prints.
 
+An App archive planned with `--offline` cannot be approved either, because the host has not checked
+the plan. The three commands exit 2 and ask for a plan made without `--offline`.
+
 ### Inspecting a plan or a request
 
 `hirsel op inspect @PLAN.json [--json]` shows a saved plan. It works offline, needs no
