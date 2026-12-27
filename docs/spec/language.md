@@ -924,7 +924,10 @@ a variant there. Each position is checked separately, by field and enclosing
 constructor. For example, `(Red, _)` and `(Green, _)` suffice for two colors
 paired with an ignored option. Once an arm tests `Some` in the second position,
 an unguarded arm must also name `None` there. A position that no arm tests needs
-no enumeration. Ordinary exhaustiveness still checks the combinations of values.
+no enumeration. An unguarded arm that leaves a field out, as `Some(..)` does, ignores
+that field and everything inside it, so the variants other arms test there need no
+completion. A `_` written in the field does not. Ordinary exhaustiveness still checks
+the combinations of values.
 Scalar defaults and the patterns of `if let`, `while let` and `let ... else`
 are unaffected.
 
