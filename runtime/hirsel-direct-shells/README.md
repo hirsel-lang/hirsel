@@ -2263,7 +2263,7 @@ reads any other field.
 | 72, 80 | `_initialize` export's name and length |
 | 88 | import slot of the bound allocator, or all bits set |
 | 96, 104, 112, 120 | allocator's base, start, end and alignment |
-| 128, 136 | allocator's place and grow functions |
+| 128, 136 | input placement and memory growth flags (0 or 1) |
 
 A convention names the instance a call enters and whether the caller's frame
 carries callbacks.

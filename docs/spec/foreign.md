@@ -1694,12 +1694,16 @@ Request tags 0 and 1 map to stop tags 9 and 10. Only requesting wrappers
 may return status 2 and only with those two tags. Reject every other
 encoding. No unwind crosses either boundary.
 
-The module's mode byte selects the instance a call enters, and `instance` is
-null unless the mode is 2. Mode 0 enters the calling task's instance (FFI-13). Mode 1 enters a fresh instance of the image
-for that call alone, dropped at return, and refuses a handle result with
-`Fail("contained handle requires an owned instance")`. Mode 2 enters the owned
-instance named by the 16-byte key at `instance`, its `u64` id at byte 0 and
-generation at byte 8. `hirsel_core_contained_instantiate_v4(ctx, module, out, site)`
+The module's convention word selects the instance a call enters. Conventions
+1 and 2 enter the calling task's instance (FFI-13). Conventions 3 and 4 enter
+a fresh instance for that call alone, drop it at return and refuse a handle
+result with `Fail("contained handle requires an owned instance")`. These four
+conventions require a null `instance`. Conventions 5 and 6 enter the owned
+instance named by a 16-byte key, its `u64` id at byte 0 and generation at byte 8.
+Pass the key's address in `instance` or, with null `instance`, in the generated
+frame after the arguments, state word and one word per import. Even conventions
+carry the callback state and wrapper addresses in that frame.
+`hirsel_core_contained_instantiate_v4(ctx, module, out, site)`
 returns 0 and writes both words of the key on success, 1 and leaves
 `out` untouched on failure, or 2 and writes only the packed stop word at
 byte 0 on a guest stop. Only status 0 creates a live instance.
@@ -1710,14 +1714,16 @@ and a capacity cause recorded. The entry returns status 1 in that case.
 drops it, refunds its memory and consumes its live handles with no release.
 A key of a dropped or discarded instance, of another generation or of another
 module fails with `Fail("foreign instance discarded")`. Any other pairing of
-mode and key, an unknown mode, and a drop of another module's instance fail
+convention and key and a drop of another module's instance fail
 with `Fail("contained instance mode mismatch")`. These refusals enter nothing.
 
-The 64-byte call descriptor points to a 152-byte module descriptor. After
-artifact address and length, loan-area name address and length and operations
-address come the immutable import table address at byte 40 and count at 48,
-then the mode byte at 56 and seven zero bytes. Memory and initializer
-name address-length pairs follow at bytes 64 and 80. Seven words at byte 96
+The 64-byte call descriptor points to a 144-byte module descriptor of
+eighteen `u64` words. Its first three words hold the version (5), size (144)
+and convention (1–6). Reject any other header with
+`Fail("invalid contained descriptor")`. Address-length pairs at bytes 24
+and 40 name the compiled image and the loan-area export. The immutable
+import table address and row count follow at bytes 56 and 64, then the
+initializer name address and length at 72 and 80. Seven words at byte 88
 carry the allocator slot, resolved heap base, start, exclusive end, alignment,
 input placement and growth flags. An absent allocator uses an all-ones slot and
 six zero words. Input placement requires an allocator slot below the import
@@ -1727,7 +1733,8 @@ signature. The wrapper receives the six host scalar arguments separately.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
 and length, lane-byte address and parameter count, result tag at 48, request
 authority at 49 (0 for a bare reply or 1 for a requesting target), six
-zero bytes and relocated wrapper address at 56. Lengths and counts are `u64`.
+zero bytes and the wrapper address at 56 (zero when supplied by the
+frame). Lengths and counts are `u64`.
 The slot is the import ordinal. Import tags 1 through 6 denote `i32`, `u32`,
 `i64`, `u64`, `f32`, `f64` in order. Only a result may use 0 for unit.
 
@@ -1735,14 +1742,11 @@ The call descriptor uses a separate result byte at offset 56. Values 0–5
 mean unit, 32-bit integer, 64-bit integer, `f32`, `f64` and new handle.
 Values 6 and 7 unpack an `i64` as `OffsetLow` and `LengthLow` respectively,
 with the `u32` byte limit at offset 60. Value 8 constructs an owned instance
-through the generated frame (bit 0 at offset 58).
+through the generated frame. Byte 57 is the release flag and bytes 58–59 are zero.
 
-**Caching.** The part key is `H("hirsel.contained-object.v3", m ‖ t ‖ k ‖ i ‖ r ‖ b)`.
-`m` is the module's 32-byte pin, `t` the target triple text, `k` the compiler
-identity, `i` the toolchain image identity, `r` the selected contained runtime
-archive identity and `b` the binding digest of FFI-16. Together they commit the exact
-engine patch, features, guards and prices. Even a cache hit requires validation of the linked table. A build uses its build user's
-part cache or compiles the verified module locally. Code stores and remote
+**Caching.** Reuse of compiled code requires the same module pin, target,
+compiler, toolchain image, contained runtime and binding digest (FFI-16).
+Even a cache hit requires validation of the linked table. Code stores and remote
 execution receive the pinned Wasm module bytes. A recipe build verifies those
 bytes before compiling them. The runtime loads compiled code from its image
 and does not load code bytes supplied directly by a package, store or peer.
