@@ -1,0 +1,239 @@
+# Generated from tools/ci/check/workflows/release-windows.hdata by hirsel run tools/ci/check -- workflows; do not edit.
+name: Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release version (defaults to floor dispatch version)
+        type: string
+        default: ""
+      smoke:
+        description: Windows verification depth
+        type: choice
+        default: minimal
+        options:
+          - minimal
+          - full
+      run_tests:
+        description: Run native Windows PE32+ execution smoke before sealing the archive
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: ""
+      smoke:
+        type: string
+        default: full
+      run_tests:
+        type: boolean
+        default: true
+      compiler_x86_64_artifact:
+        type: string
+        default: ""
+      compiler_x86_64_sha256:
+        type: string
+        default: ""
+    outputs:
+      version:
+        value: ${{ jobs.plan.outputs.version }}
+      artifact:
+        value: ${{ jobs.package-windows.outputs.artifact }}
+
+permissions:
+  contents: read
+
+env:
+  HIRSEL_SEED_LINUX_X86_64: ${{ vars.HIRSEL_SEED_LINUX_X86_64 }}
+
+jobs:
+  compiler-x86_64:
+    if: ${{ inputs.compiler_x86_64_artifact == '' }}
+    uses: ./.github/workflows/_linux-compiler.yml
+    with:
+      runner: ubuntu-24.04
+      arch: x86_64
+      with_config_exporter: true
+      label: release-windows-x86_64
+  plan:
+    needs:
+      - compiler-x86_64
+    if: ${{ !cancelled() && (needs.compiler-x86_64.result == 'success' || needs.compiler-x86_64.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      compiler_artifact: ${{ inputs.compiler_x86_64_artifact || needs.compiler-x86_64.outputs.artifact }}
+      compiler_sha256: ${{ inputs.compiler_x86_64_sha256 || needs.compiler-x86_64.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Use the shared Linux compiler
+        uses: ./.github/actions/linux-compiler
+        with:
+          artifact: ${{ inputs.compiler_x86_64_artifact || needs.compiler-x86_64.outputs.artifact }}
+          sha256: ${{ inputs.compiler_x86_64_sha256 || needs.compiler-x86_64.outputs.sha256 }}
+      - name: Resolve Windows release version
+        id: version
+        timeout-minutes: 10
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version=$INPUT_VERSION
+          elif [[ "$GITHUB_REF_NAME" =~ ^release/([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version=v${BASH_REMATCH[1]}-dispatch.$GITHUB_RUN_ID
+          else
+            version=v$("$HIRSEL_BIN" run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- --floor)-dispatch.$GITHUB_RUN_ID
+          fi
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  emit-windows:
+    name: Cross-emit x86_64-pc-windows-msvc payload
+    needs:
+      - plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Use the shared Linux compiler
+        uses: ./.github/actions/linux-compiler
+        with:
+          artifact: ${{ needs.plan.outputs.compiler_artifact }}
+          sha256: ${{ needs.plan.outputs.compiler_sha256 }}
+      - name: Restore Hirsel build cache
+        id: xdg_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/hirsel
+          key: hirsel-windows-emit-v1-${{ hashFiles('hirsel.lock', 'compiler/hirsel-compiler/hirsel.hdata') }}-${{ github.sha }}
+          restore-keys: |-
+            hirsel-windows-emit-v1-${{ hashFiles('hirsel.lock', 'compiler/hirsel-compiler/hirsel.hdata') }}-
+            hirsel-windows-emit-v1-
+      - name: Cross-emit and inspect x86_64-pc-windows-msvc PE32+ images
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+          stage="$RUNNER_TEMP/windows-stage"
+          mkdir -p "$stage/bin" target/win-release-probe
+          "$HIRSEL_BIN" run compiler/hirsel-compiler -- windows-smoke > "$stage/bin/hirsel-windows-smoke.exe"
+          test -s "$stage/bin/hirsel-windows-smoke.exe"
+          file "$stage/bin/hirsel-windows-smoke.exe" | grep -E 'PE32\+ executable.*x86-64'
+          cat > target/win-release-probe/hirsel.hdata <<'EOF'
+          pkg_v1.Package(
+              name: "hirsel.ai/windows_release_probe",
+              version: "1.0.0",
+              min_hirsel: "0.6.0",
+              charge: ChargeV1,
+              sources: [("main.hirsel", "main")],
+              dependencies: [],
+              program: Some(Program(module: Some("main"))),
+          )
+          EOF
+          cat > target/win-release-probe/main.hirsel <<'EOF'
+          pub fn main(out: Stdout) -> Result[(), Exit] waits {
+              if let Error(_) = stdout.write(out, "hirsel-windows-slot-ok\r\n") {
+                  return Error(Exit(status: 1))
+              }
+              Ok(())
+          }
+          EOF
+          "$HIRSEL_BIN" build target/win-release-probe --target "$TARGET" --grant Stdout -o "$stage/bin/hirsel-windows-probe.exe"
+          test -s "$stage/bin/hirsel-windows-probe.exe"
+          file "$stage/bin/hirsel-windows-probe.exe" | grep -E 'PE32\+ executable.*x86-64'
+          objdump -d "$stage/bin/hirsel-windows-smoke.exe" "$stage/bin/hirsel-windows-probe.exe" > "$RUNNER_TEMP/win-disasm.txt"
+          if grep -F '(bad)' "$RUNNER_TEMP/win-disasm.txt"; then exit 1; fi
+          cp LICENSE NOTICES.md "$stage/"
+          python3 - "$stage/hirsel-build.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          Path(sys.argv[1]).write_text(json.dumps({
+              'version': os.environ['RELEASE_TAG'],
+              'commit': os.environ['GITHUB_SHA'],
+              'target': os.environ['TARGET'],
+              'packaging': 'modular-slot',
+          }, indent=2) + '\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-stage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-stage
+          if-no-files-found: error
+          retention-days: 1
+  package-windows:
+    name: Qualify and package x86_64-pc-windows-msvc
+    needs:
+      - plan
+      - emit-windows
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+    outputs:
+      artifact: windows-attachment-attempt-${{ github.run_attempt }}
+    steps:
+      - name: Restore Windows Hirsel cache
+        id: xdg_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/hirsel-cache
+          key: hirsel-windows-xdg-v1-${{ github.sha }}
+          restore-keys: hirsel-windows-xdg-v1-
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-stage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-stage
+      - name: Run native Windows PE32+ smoke
+        if: ${{ inputs.run_tests != false }}
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:XDG_CACHE_HOME = Join-Path $env:RUNNER_TEMP 'hirsel-cache\xdg'
+          $env:HIRSEL_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'hirsel-cache\xdg\hirsel'
+          New-Item -ItemType Directory -Force -Path $env:HIRSEL_CACHE_DIR | Out-Null
+          $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
+          $out = & (Join-Path $stage 'bin\hirsel-windows-probe.exe')
+          if ($LASTEXITCODE -ne 0) { throw "windows probe exited $LASTEXITCODE" }
+          if ($out.Trim() -ne 'hirsel-windows-slot-ok') { throw "unexpected windows probe output: $out" }
+          Write-Host "Native Windows smoke passed: $out"
+      - name: Package x86_64-pc-windows-msvc zip and seal SHA256SUMS-windows
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
+          $release = Join-Path $env:RUNNER_TEMP 'release'
+          New-Item -ItemType Directory -Force -Path $release | Out-Null
+          $archiveName = "hirsel-$($env:RELEASE_TAG)-$($env:TARGET).zip"
+          $archivePath = Join-Path $release $archiveName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archivePath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          $line = "$hash  $archiveName`n"
+          [System.IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS-windows'), $line, [System.Text.UTF8Encoding]::new($false))
+          Get-Content (Join-Path $release 'SHA256SUMS-windows')
+      - name: Attest the qualified Windows archive and its checksum inventory
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-attachment-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error

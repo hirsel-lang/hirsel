@@ -372,8 +372,8 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    (`hirsel run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- --terms`). A toolchain below it refuses its own
    vendored packages.
 2. A stable tag starts the hosted Release workflow, which runs the full Linux
-   qualification and uses `_dist-pipeline.yml` to build and smoke both Linux
-   bundles. A prerelease uses `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`
+   qualification, uses `release-linux.yml` to build and smoke both Linux
+   bundles, and uses `release-publish.yml` to attest and publish the sealed assets. A prerelease uses `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`
    on the signing host. Before any tag exists it runs the release gates at SHA, builds both
    compilers on Kiln, refuses any image that needs a newer glibc than 2.28, and smokes both
    bundles. Only then does it push the annotated tag, before uploading, signing and promoting the qualified

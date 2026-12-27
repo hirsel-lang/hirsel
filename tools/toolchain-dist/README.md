@@ -108,8 +108,8 @@ On the signing host, `cut pre`/`cut canary` reuse `--key` automatically. The Lin
 forwards the key to `build` and runs `pack-release --require-signed-docs --verifier
 hirsel-release` so release packing refuses any omitted, tampered, or unverified
 sidecar, and `smoke` exercises `hirsel docs search` when the sidecar is present.
-GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
-`release-macos.yml`) hold no signing key by design and therefore require no new CI
+GitHub Actions candidate workflows (`release.yml`, `release-linux.yml`,
+`release-macos.yml`, `release-windows.yml`, `release-publish.yml`) hold no signing key by design and therefore require no new CI
 secret. A candidate thus has no documentation sidecar. Its front door expects
 `hirsel docs` to refuse and name `hirsel explain index`; a release must show its docs.
 
@@ -187,7 +187,7 @@ python3 -B tools/toolchain-dist/fixtures/verification.py --case approval,resume
 
 The stable release workflow starts with a fast `plan` job for the version,
 host matrix, notices, installer and compute size gates. It runs the full Linux
-suite and calls `_dist-pipeline.yml` for the Linux build, assembly and smoke.
+suite and calls `release-linux.yml` for the Linux build, assembly and smoke, and `release-publish.yml` for sealing and publication.
 Nightly calls the same workflow. Stable Linux builds run
 in the pinned manylinux image on clean GitHub runners. Release validation
 verifies the published archive checksum before the stable reproducibility

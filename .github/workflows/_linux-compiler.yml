@@ -7,22 +7,37 @@ on:
       ref:
         type: string
         default: ""
+      runner:
+        type: string
+        default: ubuntu-latest
+      arch:
+        type: string
+        default: x86_64
+      with_config_exporter:
+        type: boolean
+        default: false
+      label:
+        type: string
+        default: ""
     outputs:
       artifact:
         value: ${{ jobs.build.outputs.artifact }}
       sha256:
         value: ${{ jobs.build.outputs.sha256 }}
+      has_config_exporter:
+        value: ${{ jobs.build.outputs.has_config_exporter }}
 
 permissions:
   contents: read
 
 env:
   HIRSEL_SEED_LINUX_X86_64: ${{ vars.HIRSEL_SEED_LINUX_X86_64 }}
+  HIRSEL_SEED_LINUX_AARCH64: ${{ vars.HIRSEL_SEED_LINUX_AARCH64 }}
 
 jobs:
   build:
     name: Stage this checkout's native Linux compiler
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 50
     defaults:
       run:
@@ -30,31 +45,108 @@ jobs:
     outputs:
       artifact: ${{ steps.compiler.outputs.name }}
       sha256: ${{ steps.compiler.outputs.sha256 }}
+      has_config_exporter: ${{ steps.compiler.outputs.has_config_exporter }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
+      - name: Compute compiler cache key
+        id: key
+        timeout-minutes: 5
+        env:
+          ARCH: ${{ inputs.arch || 'x86_64' }}
+        run: |
+          set -euo pipefail
+          seed_var="$HIRSEL_SEED_LINUX_X86_64"
+          if [[ "$ARCH" == aarch64 ]]; then seed_var="$HIRSEL_SEED_LINUX_AARCH64"; fi
+          key=$({
+            printf 'arch=%s\nseed=%s\n' "$ARCH" "$seed_var"
+            git ls-tree HEAD -- compiler runtime core tools/self-hosting tools/compiler_cycle tools/compiler-cycle tools/config-export tools/hdata-schemas hirsel.hdata hirsel.lock
+          } | sha256sum | cut -d' ' -f1)
+          echo "compiler_key=$key" >> "$GITHUB_OUTPUT"
+      - name: Restore Hirsel build cache
+        id: xdg_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/hirsel
+          key: hirsel-xdg-v1-${{ inputs.arch || 'x86_64' }}-${{ steps.key.outputs.compiler_key }}
+          restore-keys: hirsel-xdg-v1-${{ inputs.arch || 'x86_64' }}-
+      - name: Restore staged native compiler
+        id: compiler_cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |-
+            target/hirsel-native
+            target/hirsel-config-export
+          key: hirsel-compiler-v1-${{ inputs.arch || 'x86_64' }}-${{ inputs.with_config_exporter }}-${{ steps.key.outputs.compiler_key }}
       - name: Install host dependencies
         timeout-minutes: 5
         run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y zstd
+          fi
       - name: Stage the native Hirsel compiler
         timeout-minutes: 35
+        env:
+          CACHE_HIT: ${{ steps.compiler_cache.outputs.cache-hit }}
+          WITH_CONFIG_EXPORTER: ${{ inputs.with_config_exporter }}
         run: |
-          compiler=$(tools/compiler-cycle native)
-          test -x "$compiler"
+          set -euo pipefail
+          export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+          mkdir -p "$HIRSEL_CACHE_DIR"
+          if [[ "$CACHE_HIT" == true && -x target/hirsel-native/hirsel ]]; then
+            echo "Reusing cached native compiler from actions/cache"
+            compiler=$PWD/target/hirsel-native/hirsel
+          else
+            compiler=$(tools/compiler-cycle native)
+            test -x "$compiler"
+          fi
+          chmod u+w target/hirsel-native
+          rm -f target/hirsel-native/revision
           git rev-parse HEAD > target/hirsel-native/revision
+          chmod 0400 target/hirsel-native/revision
+          chmod -R go-rwx target/hirsel-native
+          if [[ "$WITH_CONFIG_EXPORTER" == true ]]; then
+            if [[ "$CACHE_HIT" == true && -x target/hirsel-config-export/hirsel-config-export ]]; then
+              echo "Reusing cached config-exporter from actions/cache"
+            else
+              exporter=$(HIRSEL_BIN="$compiler" tools/compiler-cycle config-exporter)
+              test -x "$exporter"
+            fi
+          fi
       - name: Pack the staged compiler with its private file modes
         id: compiler
         timeout-minutes: 5
+        env:
+          ARCH: ${{ inputs.arch || 'x86_64' }}
+          LABEL: ${{ inputs.label }}
+          WITH_CONFIG_EXPORTER: ${{ inputs.with_config_exporter }}
         run: |
-          tar -C target -cf "$RUNNER_TEMP/linux-compiler.tar" hirsel-native
+          set -euo pipefail
+          [[ -z "$LABEL" || "$LABEL" =~ ^[a-z0-9_-]+$ ]]
+          pack_dirs=(hirsel-native)
+          has_exporter=false
+          if [[ "$WITH_CONFIG_EXPORTER" == true && -x target/hirsel-config-export/hirsel-config-export ]]; then
+            pack_dirs+=(hirsel-config-export)
+            has_exporter=true
+          fi
+          tar -C target -cf "$RUNNER_TEMP/linux-compiler.tar" "${pack_dirs[@]}"
           digest=$(sha256sum "$RUNNER_TEMP/linux-compiler.tar")
-          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
-          echo "name=linux-compiler-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          if [[ -n "$LABEL" ]]; then
+            artifact_name="linux-compiler-$LABEL-$GITHUB_RUN_ATTEMPT"
+          elif [[ "$ARCH" != x86_64 ]]; then
+            artifact_name="linux-compiler-$ARCH-$GITHUB_RUN_ATTEMPT"
+          else
+            artifact_name="linux-compiler-$GITHUB_RUN_ATTEMPT"
+          fi
+          {
+            echo "sha256=${digest%% *}"
+            echo "name=$artifact_name"
+            echo "has_config_exporter=$has_exporter"
+          } >> "$GITHUB_OUTPUT"
       - name: Share the compiler with this run
         timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

@@ -19,21 +19,84 @@ workflow_v1.Workflow(
                         type: StringInput,
                     ),
                 ),
+                (
+                    "run_tests",
+                    Input(
+                        description: Some(
+                            "Run Mac CI before packaging (reused automatically when already green on the exact commit)",
+                        ),
+                        type: BooleanInput,
+                        default: Some(Bool(true)),
+                    ),
+                ),
+                (
+                    "smoke",
+                    Input(
+                        description: Some(
+                            "Qualification depth (full runs deep store-apfs; minimal skips deep APFS on non-tag dispatches)",
+                        ),
+                        type: ChoiceInput,
+                        default: Some(Text("full")),
+                        options: Some(["minimal", "full"]),
+                    ),
+                ),
+            ]),
+        )),
+        workflow_call: Some(Call(
+            inputs: Some([
+                ("candidate_tag", Input(type: StringInput, default: Some(Text("")))),
+                ("candidate_commit", Input(type: StringInput, default: Some(Text("")))),
+                ("run_tests", Input(type: BooleanInput, default: Some(Bool(true)))),
+                ("smoke", Input(type: StringInput, default: Some(Text("full")))),
+                (
+                    "compiler_x86_64_artifact",
+                    Input(type: StringInput, default: Some(Text(""))),
+                ),
+                (
+                    "compiler_x86_64_sha256",
+                    Input(type: StringInput, default: Some(Text(""))),
+                ),
+            ]),
+            outputs: Some([
+                ("version", Output(value: "${{ jobs.plan.outputs.version }}")),
+                ("source_commit", Output(value: "${{ jobs.plan.outputs.source_commit }}")),
+                ("artifact", Output(value: "${{ jobs.build-darwin.outputs.artifact }}")),
             ]),
         )),
     ),
-    permissions: [(Contents, Read)],
+    permissions: [(Contents, Read), (Actions, Read)],
     concurrency: Unbounded,
     env: Some([("HIRSEL_SEED_DARWIN_ARM64", "${{ vars.HIRSEL_SEED_DARWIN_ARM64 }}")]),
     jobs: [
         (
+            "compiler-x86_64",
+            Job(
+                if: Some("${{ inputs.compiler_x86_64_artifact == '' }}"),
+                work: Reuse(
+                    uses: "./.github/workflows/_linux-compiler.yml",
+                    with: [
+                        ("runner", "ubuntu-24.04"),
+                        ("arch", "x86_64"),
+                        ("with_config_exporter", "true"),
+                        ("label", "release-macos-x86_64"),
+                    ],
+                ),
+            ),
+        ),
+        (
             "plan",
             Job(
+                needs: Some(["compiler-x86_64"]),
+                if: Some(
+                    "${{ !cancelled() && (needs.compiler-x86_64.result == 'success' || needs.compiler-x86_64.result == 'skipped') }}",
+                ),
                 work: Steps(
                     runs_on: Ubuntu2404,
+                    timeout_minutes: Some("15"),
                     outputs: Some([
                         ("version", "${{ steps.tag.outputs.version }}"),
                         ("source_commit", "${{ steps.tag.outputs.source_commit }}"),
+                        ("mac_ci_green", "${{ steps.tag.outputs.mac_ci_green }}"),
                     ]),
                     steps: [
                         Step(
@@ -43,19 +106,33 @@ workflow_v1.Workflow(
                             ),
                         ),
                         Step(
-                            name: Some("Resolve release version and exact source"),
+                            name: Some("Use the shared Linux compiler"),
+                            action: Uses(
+                                uses: "./.github/actions/linux-compiler",
+                                with: [
+                                    (
+                                        "artifact",
+                                        "${{ inputs.compiler_x86_64_artifact || needs.compiler-x86_64.outputs.artifact }}",
+                                    ),
+                                    (
+                                        "sha256",
+                                        "${{ inputs.compiler_x86_64_sha256 || needs.compiler-x86_64.outputs.sha256 }}",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Resolve release version, exact source and green Mac CI"),
                             id: Some("tag"),
+                            timeout_minutes: Some("10"),
                             env: Some([
-                                (
-                                    "HIRSEL_SEED_LINUX_X86_64",
-                                    "${{ vars.HIRSEL_SEED_LINUX_X86_64 }}",
-                                ),
                                 ("GH_TOKEN", "${{ github.token }}"),
                                 ("CANDIDATE_TAG", "${{ inputs.candidate_tag }}"),
                                 ("CANDIDATE_COMMIT", "${{ inputs.candidate_commit }}"),
                             ]),
                             action: Run(
                                 run: [
+                                    "set -euo pipefail",
                                     "if [[ -n \"$CANDIDATE_TAG\" || -n \"$CANDIDATE_COMMIT\" ]]; then",
                                     "  [[ \"$CANDIDATE_COMMIT\" =~ ^[0-9a-f]{40}$ ]]",
                                     "  test \"$CANDIDATE_COMMIT\" = \"$GITHUB_SHA\"",
@@ -63,15 +140,23 @@ workflow_v1.Workflow(
                                     "  source_commit=$CANDIDATE_COMMIT",
                                     "  actual=$(gh api \"repos/$GITHUB_REPOSITORY/commits/$source_commit\" --jq .sha)",
                                     "  test \"$actual\" = \"$source_commit\"",
-                                    "else",
-                                    "  test \"$GITHUB_REF_TYPE\" = tag",
+                                    "elif [[ \"$GITHUB_REF_TYPE\" == tag ]]; then",
                                     "  version=$GITHUB_REF_NAME",
                                     "  source_commit=$GITHUB_SHA",
                                     "  gh release view \"$version\" --repo \"$GITHUB_REPOSITORY\" --json isDraft --jq '.isDraft' | grep -Fx false",
+                                    "else",
+                                    "  version=v$(\"$HIRSEL_BIN\" run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- --floor)-dispatch.$GITHUB_RUN_ID",
+                                    "  source_commit=$GITHUB_SHA",
                                     "fi",
-                                    "hirsel=$(tools/compiler-cycle native)",
-                                    "\"$hirsel\" run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- check-tag \"$version\"",
-                                    "printf 'version=%s\\nsource_commit=%s\\n' \"$version\" \"$source_commit\" >> \"$GITHUB_OUTPUT\"",
+                                    "\"$HIRSEL_BIN\" run tools/toolchain-dist/images --frozen --grant Stdout --grant Stderr --grant ReadOnlyDir=. -- check-tag \"$version\"",
+                                    "mac_ci_green=false",
+                                    "if run_id=$(gh api \"repos/$GITHUB_REPOSITORY/actions/workflows/mac-ci.yml/runs?head_sha=$source_commit&status=completed&per_page=10\" --jq '[.workflow_runs[] | select(.head_sha == \"'\"$source_commit\"'\" and .conclusion == \"success\")][0].id // empty' 2>/dev/null) && [[ -n \"$run_id\" ]]; then",
+                                    "  if gh api \"repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100\" --jq '[.jobs[] | select(.name == \"Strict Mac CI result\" and .head_sha == \"'\"$source_commit\"'\" and .conclusion == \"success\")] | length' 2>/dev/null | grep -Eq '^[1-9]'; then",
+                                    "    mac_ci_green=true",
+                                    "    echo \"Reusing verified green mac-ci.yml run $run_id on $source_commit\"",
+                                    "  fi",
+                                    "fi",
+                                    "printf 'version=%s\\nsource_commit=%s\\nmac_ci_green=%s\\n' \"$version\" \"$source_commit\" \"$mac_ci_green\" >> \"$GITHUB_OUTPUT\"",
                                 ],
                             ),
                         ),
@@ -83,6 +168,9 @@ workflow_v1.Workflow(
             "test",
             Job(
                 needs: Some(["plan"]),
+                if: Some(
+                    "${{ inputs.run_tests != false && needs.plan.outputs.mac_ci_green != 'true' }}",
+                ),
                 work: Reuse(
                     uses: "./.github/workflows/mac-ci.yml",
                     with: [
@@ -96,6 +184,7 @@ workflow_v1.Workflow(
             "store-apfs",
             Job(
                 needs: Some(["plan"]),
+                if: Some("${{ (inputs.smoke || 'full') != 'minimal' || github.ref_type == 'tag' }}"),
                 work: Reuse(
                     uses: "./.github/workflows/store-apfs.yml",
                     with: [
@@ -109,10 +198,16 @@ workflow_v1.Workflow(
             "build-darwin",
             Job(
                 needs: Some(["plan", "test", "store-apfs"]),
-                if: Some("${{ needs.store-apfs.outputs.qualified == 'true' }}"),
+                if: Some(
+                    "${{ !cancelled() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && (needs.plan.outputs.mac_ci_green == 'true' || inputs.run_tests == false))) && (needs.store-apfs.outputs.qualified == 'true' || (needs.store-apfs.result == 'skipped' && (inputs.smoke || 'full') == 'minimal' && github.ref_type != 'tag')) }}",
+                ),
                 permissions: Some([(Contents, Read), (IdToken, Write), (Attestations, Write)]),
                 work: Steps(
                     runs_on: Macos26,
+                    timeout_minutes: Some("120"),
+                    outputs: Some([
+                        ("artifact", "macos-attachment-attempt-${{ github.run_attempt }}"),
+                    ]),
                     env: Some([
                         ("RELEASE_TAG", "${{ needs.plan.outputs.version }}"),
                         ("TARGET", "aarch64-apple-darwin"),
@@ -135,17 +230,88 @@ workflow_v1.Workflow(
                             ),
                         ),
                         Step(
-                            name: Some("Build and package the macOS distribution"),
+                            name: Some("Compute Darwin cache key"),
+                            id: Some("key"),
+                            timeout_minutes: Some("5"),
                             action: Run(
                                 run: [
+                                    "set -euo pipefail",
+                                    "key=$({",
+                                    "  printf 'arch=darwin-arm64\\nseed=%s\\n' \"$HIRSEL_SEED_DARWIN_ARM64\"",
+                                    "  git ls-tree HEAD -- compiler runtime core tools/self-hosting tools/compiler_cycle tools/compiler-cycle tools/config-export tools/hdata-schemas hirsel.hdata hirsel.lock",
+                                    "} | shasum -a 256 | cut -d' ' -f1)",
+                                    "echo \"compiler_key=$key\" >> \"$GITHUB_OUTPUT\"",
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Restore Darwin Hirsel cache"),
+                            id: Some("xdg_cache"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "~/.cache/hirsel\n${{ runner.temp }}/darwin-xdg"),
+                                    (
+                                        "key",
+                                        "hirsel-darwin-xdg-v1-${{ steps.key.outputs.compiler_key }}-${{ github.sha }}",
+                                    ),
+                                    (
+                                        "restore-keys",
+                                        "hirsel-darwin-xdg-v1-${{ steps.key.outputs.compiler_key }}-\nhirsel-darwin-xdg-v1-",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Restore staged Darwin compiler and config exporter"),
+                            id: Some("compiler_cache"),
+                            action: Uses(
+                                uses: "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+                                with: [
+                                    ("path", "target/hirsel-native\ntarget/hirsel-config-export"),
+                                    (
+                                        "key",
+                                        "hirsel-darwin-compiler-v1-${{ steps.key.outputs.compiler_key }}",
+                                    ),
+                                ],
+                            ),
+                        ),
+                        Step(
+                            name: Some("Stage cached Darwin compiler and build macOS distribution"),
+                            timeout_minutes: Some("75"),
+                            env: Some([
+                                ("CACHE_HIT", "${{ steps.compiler_cache.outputs.cache-hit }}"),
+                            ]),
+                            action: Run(
+                                run: [
+                                    "set -euo pipefail",
                                     "echo \"macOS runner CPUs: $(sysctl -n hw.ncpu)\"",
-                                    "tools/compiler-cycle native",
-                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
+                                    "mkdir -p \"$RUNNER_TEMP/darwin-xdg/hirsel\"",
+                                    "export XDG_CACHE_HOME=\"$RUNNER_TEMP/darwin-xdg\"",
+                                    "export HIRSEL_CACHE_DIR=\"$RUNNER_TEMP/darwin-xdg/hirsel\"",
+                                    "if [[ \"$CACHE_HIT\" == true && -x target/hirsel-native/hirsel ]]; then",
+                                    "  echo \"Reusing cached Darwin compiler from actions/cache\"",
+                                    "  chmod -R go-rwx target/hirsel-native",
+                                    "  HIRSEL_BIN=$PWD/target/hirsel-native/hirsel",
+                                    "else",
+                                    "  HIRSEL_BIN=$(tools/compiler-cycle native)",
+                                    "fi",
+                                    "export HIRSEL_BIN",
+                                    "if [[ \"$CACHE_HIT\" == true && -x target/hirsel-config-export/hirsel-config-export ]]; then",
+                                    "  echo \"Reusing cached Darwin config-exporter from actions/cache\"",
+                                    "  HIRSEL_CONFIG_EXPORTER=$PWD/target/hirsel-config-export/hirsel-config-export",
+                                    "else",
+                                    "  HIRSEL_CONFIG_EXPORTER=$(tools/compiler-cycle config-exporter)",
+                                    "fi",
                                     "export HIRSEL_CONFIG_EXPORTER",
+                                    "{",
+                                    "  echo \"HIRSEL_BIN=$HIRSEL_BIN\"",
+                                    "  echo \"HIRSEL_CONFIG_EXPORTER=$HIRSEL_CONFIG_EXPORTER\"",
+                                    "  echo \"XDG_CACHE_HOME=$XDG_CACHE_HOME\"",
+                                    "  echo \"HIRSEL_CACHE_DIR=$HIRSEL_CACHE_DIR\"",
+                                    "} >> \"$GITHUB_ENV\"",
                                     "python3 -c 'from tools.lib import hdata; hdata.refresh(hdata.default_projection_path())'",
-                                    "mkdir -p \"$RUNNER_TEMP/darwin-xdg\"",
-                                    "XDG_CACHE_HOME=\"$RUNNER_TEMP/darwin-xdg\" \\",
-                                    "  tools/toolchain-dist/build --host \"$TARGET\" \\",
+                                    "tools/toolchain-dist/build --host \"$TARGET\" \\",
                                     "  --output \"$RUNNER_TEMP/prefix\" --work \"$RUNNER_TEMP/build-work\"",
                                     "mkdir -p \"$RUNNER_TEMP/release\"",
                                     "tools/toolchain-dist/pack-release --prefix \"$RUNNER_TEMP/prefix\" \\",
@@ -163,15 +329,16 @@ workflow_v1.Workflow(
                         ),
                         Step(
                             name: Some("Qualify the attached archive and seal the macOS checksums"),
+                            timeout_minutes: Some("30"),
                             action: Run(
                                 run: [
+                                    "set -euo pipefail",
                                     "source=\"$GITHUB_WORKSPACE/tools/toolchain-dist\"",
                                     "release=\"$RUNNER_TEMP/release\"",
                                     "qualifier=\"$RUNNER_TEMP/qualify/fault-worker\"",
                                     "candidate=\"$RUNNER_TEMP/candidate\"",
-                                    "tools/compiler-cycle native",
-                                    "HIRSEL_CONFIG_EXPORTER=\"$(tools/compiler-cycle config-exporter)\"",
-                                    "export HIRSEL_CONFIG_EXPORTER",
+                                    "test -x \"$HIRSEL_BIN\"",
+                                    "test -x \"$HIRSEL_CONFIG_EXPORTER\"",
                                     "python3 \"$source/hdata.py\" installer \"$RELEASE_TAG\" \"$release\" --macos > \"$release/install-macos.sh\"",
                                     "(cd \"$release\" && shasum -a 256 -- hirsel-* install-macos.sh > SHA256SUMS)",
                                     "signer=\"$RUNNER_TEMP/qualify/hirsel-candidate\"",

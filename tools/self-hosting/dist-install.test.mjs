@@ -463,7 +463,7 @@ int main(int argc, char **argv) {
     assert(!existsSync(call[4]))
     assert.deepEqual([...call.slice(0, 4), ...call.slice(5)], ['attestation', 'verify', at('job/.install/archives/' + b.sha256), '--bundle',
         '--hostname', 'github.com', '--repo', 'hirsel-lang/hirsel',
-        '--signer-workflow', 'hirsel-lang/hirsel/.github/workflows/release.yml', '--source-ref', 'refs/tags/v1.0.2',
+        '--signer-workflow', 'hirsel-lang/hirsel/.github/workflows/release-publish.yml', '--source-ref', 'refs/tags/v1.0.2',
         '--source-digest', '2'.repeat(40), 'token=absent', '{"verdict":"accepted"}', ''])
     assert.equal(digest(readFileSync(at('exported'))), b.sha256)
     refused(2, 'export-archive', [...install(b), '--export-archive', 'exported'])

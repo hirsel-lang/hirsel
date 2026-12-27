@@ -408,6 +408,7 @@ def main():
             group = cmd.add_mutually_exclusive_group()
             group.add_argument('--linux', dest='platform', action='store_const', const='Linux-')
             group.add_argument('--macos', dest='platform', action='store_const', const='Darwin-')
+            cmd.add_argument('--host', action='append', default=[])
         else:
             cmd.add_argument('target', nargs='?')
     for op in ('export-runtimes', 'compare-runtimes'):
@@ -447,7 +448,15 @@ def main():
     elif op == 'target':
         print(host_target(hosts))
     elif op in ('installer', 'assets'):
-        selected = {k: v for k, v in hosts.items() if v['platform'].startswith(args.platform or '')}
+        if args.platform and args.host:
+            parser.error('--host cannot be combined with --linux or --macos')
+        if args.host:
+            unknown = [h for h in args.host if h not in hosts]
+            if unknown:
+                raise ValueError(f'unknown host(s): {", ".join(unknown)}')
+            selected = {k: v for k, v in hosts.items() if k in args.host}
+        else:
+            selected = {k: v for k, v in hosts.items() if v['platform'].startswith(args.platform or '')}
         if op == 'installer':
             print(installer(selected, args.tag, args.release), end='')
         else:
