@@ -534,8 +534,9 @@ terminal embeds `hirsel-exec-helper`, the last argument of the stage. Without it
 must match it. Without an installed descriptor, a Linux cross
 shell needs the compiler's hex digest in `FILE.descriptor`. Darwin
 checks the complete slot object against its built-in inventory and still
-uses the installed link inputs. A host build or a recipe takes only the
-shells its own toolchain pins.
+uses the installed link inputs. A build for this machine takes only the
+shells its own toolchain pins. A recipe takes the shells that a source build for its
+target takes.
 
 ## Creation modes
 

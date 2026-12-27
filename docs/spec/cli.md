@@ -1963,8 +1963,9 @@ every target whose shell the toolchain has and needs no handler.
 | `aarch64-apple-darwin` | `direct-darwin` |
 
 `--runtime` selects a compatible shell for an executable build, recipe
-assembly or `test --entry`. It cannot add recording support. Recipe assembly accepts
-only a shell that the installed toolchain pins, and refuses any other before it writes.
+assembly or `test --entry`. It cannot add recording support. Recipe assembly takes the
+shells a source build for the recipe's target takes: one that the installed toolchain pins,
+or for another target one that matches its descriptor. It refuses any other before it writes.
 `--set build.recording=false` is valid for local source builds and runs.
 On Linux x86-64, `--set build.recording=true` selects the recording shell for
 [supported programs](../recording.md#recording-builds). `hirsel run PACKAGE --record PATH`
