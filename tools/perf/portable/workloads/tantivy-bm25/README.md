@@ -6,7 +6,7 @@ three fields, title, headings and body, with boosts 4, 2 and 1, and answer the
 same queries with the best 20 pages.
 
 `package/search.hpkg` is `hirsel.ai/search` packed from commit
-`d55b84aceb13381124e98953f568b776c27e3085`.
+`806d6b6ce76e277127802159f0f8f5c73f300d30`.
 
 ## Equal results
 
