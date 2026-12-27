@@ -2526,28 +2526,41 @@ fn export_to_import(mut r: Rig, old: launcher.Child) -> List[launcher.Request] w
     )
 }
 
-fn bounded_rollout_pending(c: Clock, rnd: Random) -> (Rig, launcher.Child) waits {
+fn seated_line(memory: Option[u64], code: Bytes) -> operator.ClassSpec {
+    let mut line = operator.class_spec(repos_class())
+    line.memory = memory
+    line.code = Pinned(clone(code))
+    line
+}
+
+fn seated_rollout(c: Clock, rnd: Random, memory: Option[u64]) -> Rig waits {
     let mut r = bucket_rig(c, rnd)
     stream_host(mut r)
     add(mut r, "hub", "ci")
     must(enroll(mut r.h, 7u64, join_seed()), "enroll Bucket host")
-    let mut line = operator.class_spec(repos_class())
-    line.memory = Some(268435456u64)
-    line.code = Pinned(image())
     let mut initial = harness_class_image(image())
     initial.selection.root_limit = 134217728u64
-    approve_class_image(mut r, line, take initial)
+    approve_class_image(mut r, seated_line(memory, image()), take initial)
     let _ = seat_child(mut r, rnd, PLACE_R1)
-    let old = last(r, PLACE_R1)
-    old_says(mut r, old, seat_opened_reply(1u64, 3u64, law_holder(0x31u8), None))
-    line.code = Pinned(image_two())
+    r
+}
+
+fn seated_target(mut r: Rig, memory: Option[u64]) waits {
     let mut target = harness_class_image(image_two())
     target.selection.root_limit = 134217728u64
     target.selection.revision = launcher.Attempt(hi: 1u64, lo: 2u64)
-    approve_class_image(mut r, line, take target)
+    approve_class_image(mut r, seated_line(memory, image_two()), take target)
     let mut requests: List[launcher.Request] = list.new()
     roll_class_child(mut r.h, PLACE_R1, None, mut requests)
     pump(mut r, take requests)
+}
+
+fn bounded_rollout_pending(c: Clock, rnd: Random) -> (Rig, launcher.Child) waits {
+    let memory = Some(268435456u64)
+    let mut r = seated_rollout(c, rnd, memory)
+    let old = last(r, PLACE_R1)
+    old_says(mut r, old, seat_opened_reply(1u64, 3u64, law_holder(0x31u8), None))
+    seated_target(mut r, memory)
     child_prepare(mut r, old, image_two())
     let cut = option.unwrap(cut_of(r.h, PLACE_R1))
     expect(
@@ -2617,6 +2630,320 @@ fn bounded_seated_rollout_waits_for_retirement(c: Clock, rnd: Random) -> Result[
     )
     unplug(mut again)
     Ok(())
+}
+
+type SeatedStore {
+    bucket: s3.bucket.Bucket,
+    tasks: Tasks,
+    random: Random
+}
+
+fn seated_store_client(world: SeatedStore, lanes: u64) -> s3.Client waits {
+    let raw = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+    let key = result.unwrap(secret.seal(take raw, "kdf"))
+    result
+        .unwrap(s3.start_simulated(
+        world.bucket.endpoint,
+        world.tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: "f/",
+            style: Virtual,
+        ),
+        std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+        world.bucket.time,
+        world.random,
+        s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576u64),
+        std.clock.deadline_after_ms(host.mono_ns(world.bucket.time), 30000u64),
+    ))
+}
+
+fn seated_store_service(world: SeatedStore, lo: u64) -> store.JournalService waits {
+    let plan = store.StreamPlan(
+        sid: store.host_stream.Id(hi: 9u64, lo),
+        prefix: "streams/",
+        batching: store.Batching(
+            max_wait_ms: Some(0u64),
+            max_batch_bytes: Some(store.FRAME_LIMIT + 4096u64),
+        ),
+        stream: store.StreamSettings(
+            max_slots: Some(4u32),
+            max_pins: Some(8u32),
+            hold_ms: Some(60000u64),
+            idle_poll_ms: Some(1000u64),
+            index_every: Some(512u64),
+            pin_ttl_s: Some(86400u64),
+            slot_bytes: Some(65536u64),
+            max_parked: Some(4u32),
+        ),
+        pool: store.StreamPool(lanes: Some(2u64), reserve: Some(1u64)),
+    )
+    let budget = result.unwrap(store.stream_service_bytes(plan, 5000u64))
+    result
+        .unwrap(store.journal_service(
+        world.tasks,
+        store.object_authority(seated_store_client(world, 2u64), "bucket", 5000u64),
+        store.object_authority(seated_store_client(world, 2u64), "bucket", 5000u64),
+        plan,
+        budget,
+        world.bucket.time,
+        world.random,
+        store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, std.net.split),
+    ))
+}
+
+fn seated_store_open(
+    world: SeatedStore,
+    mut service: store.JournalService,
+    prefix: String,
+    bound: Option[(store.StoreId, store.host_stream.StreamPredecessor)],
+) -> Result[store.Db, store.Error] waits {
+    let mut slot = store.journal_slot(mut service, prefix)?
+    if let Some((id, predecessor)) = bound {
+        store.restrict_journal_slot(mut slot, id, predecessor)?
+    }
+    let authority = store.streamed(
+        world.tasks,
+        world.bucket.time,
+        world.random,
+        take slot,
+        s3.relayed,
+    )?
+    let mut settings = store.default_settings()
+    settings.create = Some(option.is_none(bound))
+    settings.group_bytes = Some(65536u64)
+    settings.group_commits = Some(1u32)
+    settings.claim_ms = Some(3500u64)
+    settings.head_poll_ms = Some(500u64)
+    let mut opening = store.writer_opening(Bucket(Relayed(false)), 1074790400u64, settings)
+    opening
+        .claim_auth = Some(store.ClaimAuth(
+        attempt: store.fresh_attempt(world.random),
+        mode: Adopt(None),
+    ))
+    Ok(
+        store.open_authority(world.tasks, take authority, world.bucket.time, world.random, opening)
+            ?=> |refused| clone(refused.error),
+    )
+}
+
+fn seated_store_rows(mut declaration: store.Declare) -> Result[store.Table[u64, u64], store.Error] {
+    let values: std.codec.Codec[u64] = std.codec.of()
+    let table = store.declare_table_with(mut declaration, "values", std.codec.key_u64(), values)?
+    store.finish(mut declaration, take table)
+}
+
+fn seated_store_write(mut db: store.Db, value: u64) waits {
+    let rows = result.unwrap(store.bind_declaration(mut db, Migrate, seated_store_rows))
+    let made = store.run(
+        mut db,
+        None,
+        (store.copy_env(rows), value),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, e.1, e.1)
+        },
+    )
+    let Committed(saved) = result.unwrap(take made) else {
+        fail("the seated Store did not commit")
+    }
+    result.unwrap(store.durable(mut db, saved.ticket))
+}
+
+fn seated_store_has(mut db: store.Db, value: u64) -> bool waits {
+    let rows = result.unwrap(store.bind_declaration(mut db, Migrate, seated_store_rows))
+    let reader = result.unwrap(store.reader(db))
+    result.unwrap(store.get(reader, store.snapshot(db), rows, value)) == Some(value)
+}
+
+fn seated_store_mark(world: SeatedStore, name: String) waits {
+    let mut client = seated_store_client(world, 1u64)
+    let due = s3.deadline_after_ms(client, 5000u64)
+    let _ = s3.fetch(mut client, name, list.new(), due)
+}
+
+fn seated_store_puts(report: s3.sim.Report, from: String, to: String) -> u64 {
+    let mut inside = false
+    let mut puts = 0u64
+    for q in report.requests {
+        if string.ends_with(q.key, from) {
+            inside = true
+        } else if string.ends_with(q.key, to) {
+            return puts
+        } else if inside && q.method != "GET" && q.method != "HEAD" {
+            puts += 1u64
+        }
+    }
+    fail("the bucket log lost a marker")
+}
+
+// The launcher offers a serving launch's journal at once. The helper may take
+// the offer on any later poll.
+fn seated_store_turn(
+    mut r: Rig,
+    world: SeatedStore,
+    mut service: store.JournalService,
+    child: launcher.Child,
+) -> Option[(store.StoreId, store.host_stream.StreamPredecessor)] waits {
+    let Attach(_, take offered, place, take prefix) = law_journal(mut r.h, Next) else {
+        return None
+    }
+    expect(launcher.same_child(offered, child), "the helper took another launch's offer")
+    let seen = result
+        .unwrap(store.journal_observe_head(
+        world.tasks,
+        mut service,
+        world.bucket.time,
+        world.random,
+        prefix,
+        None,
+    ))
+    let observed = match take seen {
+        Some(
+            take head,
+        ) => Some(journal_wire.Observation(
+            id: head.store,
+            pair: clone(head.claim),
+            origin: clone(head.origin),
+            live_sid: head.live_sid,
+        )),
+        None => None,
+    }
+    let BoundSlot(
+        Some(journal_wire.BoundSlotInfo(id, predecessor: take predecessor, ..)),
+    ) = law_journal(mut r.h, Bind(take offered, place, take observed)) else {
+        fail("the catalog refused its own candidate's binding")
+    }
+    Some((id, take predecessor))
+}
+
+@test
+fn seated_successor_observes_the_head_its_predecessor_left(
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let limits: List[Option[u64]] = [None, Some(268435456u64)]
+    for memory in limits {
+        for lost in [false, true] {
+            seated_successor_case(c, rnd, tasks, memory, lost)
+        }
+    }
+    Ok(())
+}
+
+fn seated_successor_case(
+    c: Clock,
+    rnd: Random,
+    tasks: Tasks,
+    memory: Option[u64],
+    lost: bool,
+) waits {
+    let world = SeatedStore(
+        bucket: s3.bucket.start(tasks, c, s3.bucket.spec(518u64)),
+        tasks,
+        random: rnd,
+    )
+    let mut service = seated_store_service(world, 254u64)
+    let mut foreign = seated_store_service(world, 300u64)
+    let mut r = seated_rollout(c, rnd, memory)
+    let place = option.unwrap(must(group_place(r.h, PLACE_R1), "seat"))
+    let prefix = expected_seat_prefix(place)
+    let old = last(r, PLACE_R1)
+    let mut owner = result.unwrap(seated_store_open(world, mut service, prefix, None))
+    seated_store_write(mut owner, 7u64)
+    let head = option
+        .unwrap(result
+        .unwrap(store.journal_observe_head(
+        tasks,
+        mut service,
+        world.bucket.time,
+        rnd,
+        prefix,
+        None,
+    )))
+    old_says(
+        mut r,
+        old,
+        seat_opened_store(
+            image(),
+            release_at(1u64),
+            1u64,
+            head.claim.epoch,
+            head.claim.holder,
+            None,
+            head.store,
+        ),
+    )
+    let _ = apply(mut r, Got(JournalConnected(5u64)))
+    let Done = law_journal(mut r.h, Plan("streams", 9u64, 254u64, None)) else {
+        fail("the catalog did not take its helper's plan")
+    }
+    let signature = fleet_signed_by_key(
+        rnd,
+        law_stream_message("hirsel fleet stream grant v3", place, 1, "streams/", 254, list.new()),
+    )
+    let mut granted = law_stream_grant(rnd, 254u64)
+    granted.entry.place = place
+    granted.signature = take signature
+    law_grant(mut r.h, 943u64, take granted, r.now)
+    seated_target(mut r, memory)
+    child_prepare(mut r, old, image_two())
+    let cut = option.unwrap(cut_of(r.h, PLACE_R1))
+    let mut bound: Option[(store.StoreId, store.host_stream.StreamPredecessor)] = None
+    if list.len(gens(r, PLACE_R1)) == 2u64 {
+        let early = last(r, PLACE_R1)
+        let _ = apply(mut r, Got(JournalOffered(6u64, clone(early))))
+        bound = seated_store_turn(mut r, world, mut service, early)
+    }
+    answer(mut r, old, CutInstalled(cut.activation, true))
+    result.unwrap(store.close(take owner))
+    finish(mut r, old, Code(0i32), Some(None))
+    let next = last(r, PLACE_R1)
+    expect(next.role == Serving(cut.candidate), "the update did not start its candidate")
+    if option.is_none(bound) {
+        let _ = apply(mut r, Got(JournalOffered(7u64, clone(next))))
+        bound = seated_store_turn(mut r, world, mut service, next)
+    }
+    expect(option.is_some(bound), "the candidate's journal was never bound")
+    if lost {
+        let mut taker = result.unwrap(seated_store_open(world, mut foreign, prefix, None))
+        seated_store_mark(world, "before-refusal")
+        let refused = if let Error(why) = seated_store_open(world, mut service, prefix, bound) {
+            store.refusal_text(why) == store.refusal_text(Conflict("stream_predecessor"))
+        } else {
+            false
+        }
+        seated_store_mark(world, "after-refusal")
+        expect(refused, "a start without its ownership was not refused")
+        seated_store_write(mut taker, 8u64)
+        expect(seated_store_has(mut taker, 7u64), "the new owner lost a stored row")
+        result.unwrap(store.close(take taker))
+    } else {
+        match seated_store_open(world, mut service, prefix, bound) {
+            Ok(take opened) => {
+                let mut serving = take opened
+                expect(seated_store_has(mut serving, 7u64), "the update lost a stored row")
+                seated_store_write(mut serving, 8u64)
+                result.unwrap(store.close(take serving))
+            },
+            Error(
+                why,
+            ) => fail("the updated member did not open its Store: \(store.refusal_text(why))"),
+        }
+    }
+    unplug(mut r)
+    result.unwrap(store.close_journal_service(take service))
+    result.unwrap(store.close_journal_service(take foreign))
+    let SeatedStore(bucket: take bucket, ..) = take world
+    let report = s3.bucket.finish(take bucket)
+    if lost {
+        expect(
+            seated_store_puts(report, "before-refusal", "after-refusal") == 0u64,
+            "a refused start wrote to the bucket",
+        )
+    }
 }
 
 @test
