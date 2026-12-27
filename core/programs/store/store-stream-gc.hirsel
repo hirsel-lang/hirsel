@@ -100,12 +100,13 @@ pkg type StreamOwed: send {
 // head summaries, known old-incarnation fences, delete progress and owed work.
 // `deleted` is `None` until this incarnation's retirement sweep has listed
 // below `low`.
-type StreamGcState {
+pkg type StreamGcState {
     entries: List[format.XIndexEntry],
     pins: List[format.StreamPin],
     heads: Map[store.StoreId, HeadSummary],
     fences: List[(u64, u64)],
     deleted: Option[DeleteCursor],
+    last_low: Option[(u64, u64)],
     batches_since_checkpoint: u64,
     owed: StreamOwed
 }
@@ -117,6 +118,7 @@ pkg fn stream_gc_new() -> StreamGcState {
         heads: map.new(),
         fences: list.new(),
         deleted: None,
+        last_low: None,
         batches_since_checkpoint: 0,
         owed: StreamOwed(retire: None, checkpoint: None, register: None, settles: list.new()),
     )
@@ -341,6 +343,55 @@ fn stream_gc_record_batch(
 
 // A pin only advances or disappears here. New batch INDEX rows acquire pins in
 // stream_gc_record_batch or rebuild. Covered frame locations cannot acquire one.
+fn stream_gc_refresh_pin(
+    mut gc: StreamGcState,
+    prefixes: Map[store.StoreId, String],
+    pin_index: u64,
+    low_inc: u64,
+    low_seq: u64,
+    now: u64,
+) -> Result[(), store.Error] {
+    let store = gc.pins[pin_index].store
+    let mut earliest: Option[(u64, u64)] = None
+    for e in gc.entries {
+        if e.store != store {
+            continue
+        }
+        for (bi, bs) in e.batches {
+            if format.stream_pair_below(bi, bs, low_inc, low_seq)
+                || format.stream_pair_below(
+                    bi,
+                    bs,
+                    gc.pins[pin_index].pin_inc,
+                    gc.pins[pin_index].pin_seq,
+                )
+                || stream_gc_batch_released(gc.heads, store, bi, bs) {
+                continue
+            }
+            if let Some((inc, seq)) = earliest {
+                if !format.stream_pair_below(bi, bs, inc, seq) {
+                    continue
+                }
+            }
+            earliest = Some((bi, bs))
+        }
+    }
+    let Some((bi, bs)) = earliest else {
+        // A released pin pays its settle (§12.11.8 "Owed work").
+        stream_gc_owe_settle(mut gc, store, None)
+        let _ = list.remove(mut gc.pins, pin_index)
+        return Ok(())
+    }
+    gc.pins[pin_index].pin_inc = bi
+    gc.pins[pin_index].pin_seq = bs
+    if string.byte_len(gc.pins[pin_index].prefix) == 0 {
+        if let Some(prefix) = map.get(prefixes, store) {
+            gc.pins[pin_index].prefix = string.from(prefix)
+        }
+    }
+    Ok(())
+}
+
 fn stream_gc_refresh_pins(
     mut gc: StreamGcState,
     prefixes: Map[store.StoreId, String],
@@ -348,36 +399,53 @@ fn stream_gc_refresh_pins(
     low_seq: u64,
     now: u64,
 ) -> Result[(), store.Error] {
+    // Reserve both indexes before changing a pin, so an allocation refusal
+    // leaves the GC state untouched.
+    let mut pin_indexes: Map[store.StoreId, u64] = map.new()
+    let mut earliest: Map[store.StoreId, (u64, u64)] = map.new()
+    types.capacity(map.try_reserve(mut pin_indexes, list.len(gc.pins)))?
+    types.capacity(map.try_reserve(mut earliest, list.len(gc.pins)))?
+    for i in 0 .. list.len(gc.pins) {
+        let store = gc.pins[i].store
+        map.insert(mut pin_indexes, store, i)
+    }
+    // One pass over entries computes every pinned Store's earliest retained
+    // batch. The second pass applies those results in pin-list order.
+    for e in gc.entries {
+        let Some(pin_index) = map.get(pin_indexes, e.store) else {
+            continue
+        }
+        for (bi, bs) in e.batches {
+            if format.stream_pair_below(bi, bs, low_inc, low_seq)
+                || format.stream_pair_below(
+                    bi,
+                    bs,
+                    gc.pins[pin_index].pin_inc,
+                    gc.pins[pin_index].pin_seq,
+                )
+                || stream_gc_batch_released(gc.heads, e.store, bi, bs) {
+                continue
+            }
+            if let Some(current) = map.get(earliest, e.store) {
+                if format.stream_pair_below(bi, bs, current.0, current.1) {
+                    map.insert(mut earliest, e.store, (bi, bs))
+                }
+            } else {
+                map.insert(mut earliest, e.store, (bi, bs))
+            }
+        }
+    }
     let mut i = 0u64
     while i < list.len(gc.pins) limit list.len(gc.pins) {
         let store = gc.pins[i].store
-        let mut earliest: Option[(u64, u64)] = None
-        for e in gc.entries {
-            if e.store != store {
-                continue
-            }
-            for (bi, bs) in e.batches {
-                if format.stream_pair_below(bi, bs, low_inc, low_seq)
-                    || format.stream_pair_below(bi, bs, gc.pins[i].pin_inc, gc.pins[i].pin_seq)
-                    || stream_gc_batch_released(gc.heads, store, bi, bs) {
-                    continue
-                }
-                if let Some((inc, seq)) = earliest {
-                    if !format.stream_pair_below(bi, bs, inc, seq) {
-                        continue
-                    }
-                }
-                earliest = Some((bi, bs))
-            }
-        }
-        let Some((bi, bs)) = earliest else {
+        let Some(next) = map.get(earliest, store) else {
             // A released pin pays its settle (§12.11.8 "Owed work").
             stream_gc_owe_settle(mut gc, store, None)
             let _ = list.remove(mut gc.pins, i)
             continue
         }
-        gc.pins[i].pin_inc = bi
-        gc.pins[i].pin_seq = bs
+        gc.pins[i].pin_inc = next.0
+        gc.pins[i].pin_seq = next.1
         if string.byte_len(gc.pins[i].prefix) == 0 {
             if let Some(prefix) = map.get(prefixes, store) {
                 gc.pins[i].prefix = string.from(prefix)
@@ -385,10 +453,20 @@ fn stream_gc_refresh_pins(
         }
         i += 1
     }
+    gc.last_low = Some((low_inc, low_seq))
     Ok(())
 }
 
-fn stream_gc_record_head(
+fn stream_gc_pin_index(pins: List[format.StreamPin], store: store.StoreId) -> Option[u64] {
+    for i in 0 .. list.len(pins) {
+        if pins[i].store == store {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pkg fn stream_gc_record_head(
     mut gc: StreamGcState,
     prefixes: Map[store.StoreId, String],
     low_inc: u64,
@@ -399,14 +477,38 @@ fn stream_gc_record_head(
     ranges: HeadRanges,
     now: u64,
 ) -> Result[(), store.Error] {
+    let low_moved = match gc.last_low {
+        Some((seen_inc, seen_seq)) => seen_inc != low_inc || seen_seq != low_seq,
+        None => false,
+    }
     if let Some(prev) = map.get(gc.heads, store) {
         if format.stream_pair_below(obs_inc, obs_seq, prev.obs_inc, prev.obs_seq) {
+            if low_moved {
+                // `low` rises only in stream_publish_index, after that path has
+                // refreshed every pin. This guard covers a caller that observes
+                // a newer register without that refresh, preserving the release
+                // rule even for a stale head report.
+                stream_gc_refresh_pins(mut gc, prefixes, low_inc, low_seq, now)?
+            }
             return Ok(())
         }
     }
     types.capacity(map.try_reserve(mut gc.heads, 1))?
+    if low_moved {
+        // `low` rises only in stream_publish_index, after that path has
+        // refreshed every pin. This guard covers a caller that observes a
+        // newer register without that refresh, preserving the release rule.
+        stream_gc_refresh_pins(mut gc, prefixes, low_inc, low_seq, now)?
+    }
     map.insert(mut gc.heads, store, HeadSummary(obs_inc, obs_seq, ranges))
-    stream_gc_refresh_pins(mut gc, prefixes, low_inc, low_seq, now)
+    gc.last_low = Some((low_inc, low_seq))
+    // With an unchanged low, poll, janitor and clearance reports need this
+    // store's release rule only. The minimum-pin computation keeps the next
+    // low exact.
+    let Some(pin_index) = stream_gc_pin_index(gc.pins, store) else {
+        return Ok(())
+    }
+    stream_gc_refresh_pin(mut gc, prefixes, pin_index, low_inc, low_seq, now)
 }
 
 // The pin rebuild's progress over `[low, (old_inc, term))` (§12.11.8 rebuild
