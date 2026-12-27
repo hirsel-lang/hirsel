@@ -18,7 +18,8 @@ are at most 16 bytes and copy without allocating also repeats them in one flat
 list, which its search reads instead of the holders. The copy itself decides:
 it runs under `isolate` with no bytes beyond the list's own, so a node with a
 key that owns storage keeps no list and never copies a key payload. Branch search uses
-an upper bound and leaf search uses a lower bound, with a right-edge probe.
+an upper bound and leaf search uses a lower bound, with a right-edge probe. Both search
+a flat list for its last key at or below the wanted one, without a jump on key order.
 Splits and merges transfer or share row holders. Resources fail the ordinary `shareable` bound.
 Versions are sendable; last-holder release frees unreachable nodes and payloads
 through the existing constant-stack Arc worklist.
