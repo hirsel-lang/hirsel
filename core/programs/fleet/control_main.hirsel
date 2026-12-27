@@ -281,11 +281,9 @@ fn run_dns(take line: certs.Line, take inbox: Receiver[certs.DnsExchange]) waits
 }
 
 type DnsSteering {
-    name: String,
-    provider: certs.AddressDnsProvider,
+    zone: steering.Zone,
     inbox: Receiver[certs.DnsExchange],
     edges: List[steering.Edge],
-    propagation_ms: u64,
 }
 
 fn edge_addresses(rows: List[runner.FleetDnsEdge]) -> Option[List[steering.Edge]] {
@@ -328,10 +326,7 @@ fn decode_fleet_dns(encoded: String) -> Option[runner.FleetDnsGrant] {
 fn dns_steering(encoded: String, clock: Clock) -> Option[DnsSteering] waits {
     let config = decode_fleet_dns(encoded)?
     let runner.FleetDnsGrant(zone: take zone, provider: take grant, edges: take rows) = take config
-    let runner.DnsGrantSpec(label, name: take name, provider: take provider) = take grant
-    let Ok(_) = std.dns.name(name) else {
-        return None
-    }
+    let runner.DnsGrantSpec(label, provider: take provider, ..) = take grant
     let edges = edge_addresses(rows)?
     let propagation_ms = match view provider {
         Cloudflare(..) => 0u64,
@@ -340,7 +335,11 @@ fn dns_steering(encoded: String, clock: Clock) -> Option[DnsSteering] waits {
     let api: certs.DnsApi = match take provider {
         Cloudflare(take zone_id) => {
             let held = runner.dns_right(runner.secret_rights(), label)?
-            Cloudflare(dns_cloudflare.Provider(zone_id: take zone_id, token: take held, ttl: 60u32))
+            Cloudflare(dns_cloudflare.Provider(
+                zone_id: take zone_id,
+                token: take held,
+                ttl: steering.RECORD_TTL_S,
+            ))
         },
         Route53(take hosted_zone) => {
             let cred = runner.dns_cred(label)?
@@ -353,7 +352,7 @@ fn dns_steering(encoded: String, clock: Clock) -> Option[DnsSteering] waits {
             Route53(dns_route53.Provider(
                 hosted_zone: take hosted_zone,
                 credentials: take credentials,
-                ttl: 60u32,
+                ttl: steering.RECORD_TTL_S,
                 poll_ms: 200u64,
             ))
         },
@@ -362,12 +361,11 @@ fn dns_steering(encoded: String, clock: Clock) -> Option[DnsSteering] waits {
     let Ok(take scoped_provider) = certs.address_provider(take api, zone, take send, clock) else {
         return None
     }
+    let lifetime_ms = int.widen::[u32, u64](steering.RECORD_TTL_S) * 1000
     Some(DnsSteering(
-        name: take name,
-        provider: take scoped_provider,
+        zone: steering.zone(take scoped_provider, take zone, propagation_ms, lifetime_ms),
         inbox: take inbox,
         edges: take edges,
-        propagation_ms,
     ))
 }
 
@@ -379,7 +377,7 @@ fn controller_schema(
         store.Cell[fleet_kernel.roster.Roster],
         live.ControlTables,
         live.DeliveryTables,
-        store.Table[u64, steering.Withdrawal],
+        store.Table[String, steering.Record],
         store.Cell[u64],
         store.Cell[u64],
     ),
@@ -398,7 +396,7 @@ fn controller_schema(
         let roster = host_links.declare(mut decl)?
         let control = live.control_declare(mut decl)?
         let delivery = live.delivery_declare(mut decl, store.snapshot(db))?
-        let intents = steering.declare(mut decl)?
+        let app_names = steering.declare(mut decl)?
         let epoch = store.declare_cell(
             mut decl,
             "fleet.controller_incarnation",
@@ -406,7 +404,7 @@ fn controller_schema(
         )?
         let beat = store.declare_cell(mut decl, "fleet.controller_beat", std.codec.of_u64())?
         match store.seal(mut db, take decl) {
-            Ok(_) => return Ok((roster, take control, take delivery, intents, epoch, beat)),
+            Ok(_) => return Ok((roster, take control, take delivery, app_names, epoch, beat)),
             Error(take e) => if !retried {
                 if let Remote(Retriable(Deadline)) = e {
                     retried = true
@@ -641,7 +639,7 @@ pub fn main(
         cell,
         take table,
         take sent,
-        intents,
+        app_names,
         epoch,
         beat,
     ) = match controller_schema(mut db, Migrate) {
@@ -780,27 +778,16 @@ pub fn main(
     control.background = background
     control.cold_heads_per_s = cold_heads_per_s
     control.horizon_time_reserve_ms = horizon_time_reserve_ms
+    let mut dns_zone: Option[steering.Zone] = None
+    let mut dns_edges: List[steering.Edge] = list.new()
     let _dns = if let Some(take dns_start) = take dns {
         let DnsSteering(
-            name: take name,
-            provider: take provider,
+            zone: take configured,
             inbox: take inbox,
             edges: take edges,
-            propagation_ms,
         ) = take dns_start
-        let Ok(
-            take configured,
-        ) = steering.attach(
-            db,
-            take intents,
-            take name,
-            take provider,
-            take edges,
-            propagation_ms,
-        ) else {
-            return Error(refuse(err, "control", "cannot read Fleet DNS withdrawal intents", 74u8))
-        }
-        control.dns = Some(take configured)
+        dns_zone = Some(take configured)
+        dns_edges = take edges
         Some(task.spawn(
             tasks,
             bytes 8388608u64,
@@ -811,6 +798,10 @@ pub fn main(
     } else {
         None
     }
+    let Ok(take names) = steering.attach(db, take app_names, take dns_zone, take dns_edges) else {
+        return Error(refuse(err, "control", "cannot read the DNS records of Apps", 74u8))
+    }
+    control.dns = Some(take names)
     let Ok(
         take opened_deliveries,
     ) = live.delivery_open(db, control.tables.removals, take sent, take signer) else {
@@ -1024,9 +1015,7 @@ pub fn main(
                 Refused(_) => (),
             }
         }
-        if let Some(mut configured) = control.dns {
-            steering.pump(mut configured, hub, c)
-        }
+        live.app_names_pump(mut control, mut db, hub, c)
         if let Error(Storage) = live.control_pump(mut control, mut deliveries, mut db, mut hub, c) {
             return Error(refuse(err, "control", "the control table failed", 74u8))
         }
@@ -1502,7 +1491,6 @@ fn ask_place_history(
                 | live.StaleController(..)
                 | live.UnknownNode(..)
                 | live.NotDrainable(..)
-                | live.DrainDnsBlocked(..)
                 | live.NotController
                 | live.Deployed(..)
                 | live.DeployRefused(..)
@@ -1557,16 +1545,138 @@ fn disposition_word(d: live.Disposition) -> String {
     }
 }
 
-fn dns_word(s: steering.Status) -> String {
-    match s {
-        Unconfigured => "unconfigured",
-        Pending => "pending",
-        Published => "published",
-        Withdrawing => "withdrawing",
-        Withdrawn => "withdrawn",
-        PublishFailed(_) => "publish-failed",
-        WithdrawFailed(_) => "withdraw-failed",
-        IntentFailed => "intent-failed",
+fn dns_error_text(error: certs.DnsError) -> String {
+    match error {
+        Declined(status, code) => "the provider answered \(status) \(code)",
+        Garbled => "the provider's answer is not readable",
+        Crowded => "the name has more records than one answer lists",
+        Unsigned => "the request could not be signed",
+        Unanswered => "the provider did not answer",
+        Unreached => "the provider could not be reached",
+        Overdue => "the provider did not answer in time",
+        Ungranted => "the controller has no credential for the zone",
+        OutsideZone => "the name is not in the zone",
+        UnsupportedSet => "the name has a record that the controller does not write",
+        InvalidHttps => "the HTTPS record is not valid",
+        UnknownChange => "the provider does not know its change",
+    }
+}
+
+fn dns_word(d: steering.Dns) -> String {
+    match d {
+        ByHand => "by-hand",
+        OutsideZone => "outside-zone",
+        AliasOf(_) => "alias",
+        Points => "published",
+        Moving => "moving",
+        Waits(_) => "waiting",
+        NoAddress => "no-address",
+        TakenBy(_) => "taken",
+        Troubled(_) => "failed",
+    }
+}
+
+/// What the operator has to know or do about one name.
+fn dns_text(a: steering.AppName) -> String {
+    match a.dns {
+        ByHand => "point its DNS at host \(a.node)",
+        OutsideZone => "the App has no name in the DNS zone; point its DNS at host \(a.node)",
+        AliasOf(own) => "make its DNS a CNAME of \(own)",
+        Points => "its DNS points at host \(a.node)",
+        Moving => "its DNS moves to host \(a.node)",
+        Waits(name) => "its DNS stays until \(name) works on host \(a.node)",
+        NoAddress => "identity/dns.hdata has no addresses for node \(a.node)",
+        TakenBy(place) => "place \(place) has this name",
+        Troubled(NotSaved) => "its DNS record could not be stored; the controller tries again",
+        Troubled(
+            Provider(error),
+        ) => "its DNS did not change: \(dns_error_text(error)); the controller tries again",
+    }
+}
+
+fn certificate_word(c: platform.operator.WebCertificate) -> String {
+    match c {
+        Proxied => "proxied",
+        Installed(_) => "installed",
+        RefusedRow(_) => "refused",
+        Ordering => "ordering",
+        NeedsAddress => "needs-address",
+        NoIssuer => "no-issuer",
+    }
+}
+
+fn certificate_text(a: steering.AppName) -> String {
+    match a.web.certificate {
+        Proxied => "the host's proxy ends TLS",
+        Installed(_) => "certificate installed",
+        RefusedRow(why) => "certificate refused: \(why)",
+        Ordering => "certificate is being ordered with DNS-01",
+        NeedsAddress => "certificate waits until the name's DNS points at host \(a.node)",
+        NoIssuer => "no certificate, and host \(a.node) orders none",
+    }
+}
+
+fn write_names_json(
+    w: std.json.Writer,
+    mut out: String,
+    mut items: std.json.Items,
+    total: u64,
+    names: List[steering.AppName],
+) {
+    std.json.field_u64(w, mut out, mut items, "web_name_count", total)
+    std.json.write_member(w, mut out, mut items, "web_names")
+    std.json.array(
+        w,
+        mut out,
+        items.depth,
+        scoped fn(w2, mut arr_out, mut rows) {
+            for a in names {
+                std.json.element(w2, mut arr_out, mut rows)
+                std.json.object(
+                    w2,
+                    mut arr_out,
+                    rows.depth,
+                    scoped fn(w3, mut obj, mut fields) {
+                        std.json.field_string(w3, mut obj, mut fields, "name", a.web.name)
+                        std.json.field_u64(w3, mut obj, mut fields, "place", a.web.place)
+                        std.json.field_u64(w3, mut obj, mut fields, "node", a.node)
+                        std.json.field_bool(w3, mut obj, mut fields, "serves", a.web.serves)
+                        std.json.field_string(
+                            w3,
+                            mut obj,
+                            mut fields,
+                            "certificate",
+                            certificate_word(a.web.certificate),
+                        )
+                        std.json.field_string(
+                            w3,
+                            mut obj,
+                            mut fields,
+                            "certificate_detail",
+                            certificate_text(a),
+                        )
+                        std.json.field_string(w3, mut obj, mut fields, "dns", dns_word(a.dns))
+                        std.json.field_string(w3, mut obj, mut fields, "dns_detail", dns_text(a))
+                    },
+                )
+            }
+        },
+    )
+}
+
+fn push_names_text(mut out: String, total: u64, names: List[steering.AppName]) {
+    for a in names {
+        let state = if a.web.serves {
+            "serves"
+        } else {
+            "does not serve yet"
+        }
+        string.push(
+            mut out, "name \(a.web.name)  place \(a.web.place)  host \(a.node) \(state); \(certificate_text(a)); \(dns_text(a))\n",
+        )
+    }
+    if total > list.len(names) {
+        string.push(mut out, "\(total - list.len(names)) more names\n")
     }
 }
 
@@ -1595,7 +1705,18 @@ fn write_node_json(w: std.json.Writer, mut out: String, depth: u64, s: live.Drai
             }
             std.json.field_opt_string(w2, mut obj_out, mut items, "failure_domain", domain)
             std.json.field_string(w2, mut obj_out, mut items, "state", state_word(s))
-            std.json.field_string(w2, mut obj_out, mut items, "dns", dns_word(s.dns))
+            std.json.write_member(w2, mut obj_out, mut items, "dns_names")
+            std.json.array(
+                w2,
+                mut obj_out,
+                items.depth,
+                scoped fn(w3, mut arr_out, mut name_items) {
+                    for name in s.names {
+                        std.json.element(w3, mut arr_out, mut name_items)
+                        std.json.write_string_value(w3, mut arr_out, name)
+                    }
+                },
+            )
             std.json.field_bool(w2, mut obj_out, mut items, "accepted", s.accepted)
             std.json.field_bool(w2, mut obj_out, mut items, "completed", s.completed)
             std.json.field_bool(w2, mut obj_out, mut items, "blocked", s.blocked)
@@ -1768,8 +1889,6 @@ fn push_node_text(mut out: String, s: live.DrainStatus) {
     string.push(mut out, "\(s.incarnation)")
     string.push(mut out, "  ")
     string.push(mut out, state_word(s))
-    string.push(mut out, "  dns ")
-    string.push(mut out, dns_word(s.dns))
     string.push(mut out, "  places ")
     string.push(mut out, "\(s.held)")
     string.push(mut out, "  incoming ")
@@ -1786,6 +1905,11 @@ fn push_node_text(mut out: String, s: live.DrainStatus) {
             string.push(mut out, "\(count)")
         }
         string.push(mut out, "\n")
+    }
+    if s.accepted {
+        for name in s.names {
+            string.push(mut out, "  name \(name) can still answer with an address of this host\n")
+        }
     }
     for place in s.places {
         if let Some(why) = view place.waiting {
@@ -1896,6 +2020,8 @@ fn status_text(
     unprotected: Option[String],
     all: List[live.DrainStatus],
     breaker: disruption.Status,
+    name_count: u64,
+    names: List[steering.AppName],
     json: bool,
 ) -> String {
     let mut out = string.from("")
@@ -1939,6 +2065,7 @@ fn status_text(
                                 }
                             },
                         )
+                        write_names_json(w2, mut obj_out, mut items, name_count, names)
                     },
                 )
             },
@@ -1962,6 +2089,7 @@ fn status_text(
     for s in all {
         push_node_text(mut out, s)
     }
+    push_names_text(mut out, name_count, names)
     take out
 }
 
@@ -2040,13 +2168,6 @@ fn refusal(a: live.OperatorAnswer) -> String {
         UnknownNode(node) => {
             string.push(mut out, "the roster has no node ")
             string.push(mut out, "\(node)")
-        },
-        DrainDnsBlocked(status) => {
-            string.push(mut out, "DNS withdrawal has not completed for node ")
-            string.push(mut out, "\(status.node)")
-            string.push(mut out, " (")
-            string.push(mut out, dns_word(status.dns))
-            string.push(mut out, "); retry the drain")
         },
         NotDrainable(node) => {
             string.push(mut out, "node ")
@@ -2544,8 +2665,11 @@ pub fn ask(
         let Some(answer) = exchange(n, c, FleetStatus) else {
             return Error(refuse(err, verb, "no controller answers on STATE/fleet.sock", 75u8))
         }
-        return if let FleetRecord(bucket, unprotected, all, breaker) = answer {
-            let _ = stdout.write(out, status_text(bucket, unprotected, all, breaker, json))
+        return if let FleetRecord(bucket, unprotected, all, breaker, count, names) = answer {
+            let _ = stdout.write(
+                out,
+                status_text(bucket, unprotected, all, breaker, count, names, json),
+            )
             Ok(())
         } else {
             Error(refuse(err, verb, refusal(answer), 1u8))

@@ -1,0 +1,371 @@
+// One App moves between two hosts, each with one address. The provider may lose a reply, the
+// controller may stop between any two acts, and servers and caches keep an address for a while
+// after the provider removed it.
+type Served: key {
+    present: bool,
+    // The removal has reached every server.
+    synced: bool,
+    // Turns since the removal, up to the provider's bound.
+    age: u64,
+    // Turns for which a cache can still hold the address.
+    cached: u64
+}
+
+type World: key {
+    name: steering.Name,
+    durable: steering.Record,
+    zone: List[Served],
+    host: u64,
+    ready: bool,
+    removed: bool,
+    moves: u64,
+    crashes: u64,
+    losses: u64
+}
+
+type Act: key =
+    Begin
+    | Move
+    | Ready
+    | Remove
+    | Crash
+    | Sync(u64)
+    | Pass
+    | Do
+    | SaveLost
+    | ReplyLost(bool)
+
+const HOSTS: u64 = 2
+
+// The clock stands still, and each turn brings every deadline one nearer.
+const NOW: u64 = 100
+
+const PACE: steering.Pace = steering.Pace(propagation_ns: 1, lifetime_ns: 1)
+
+fn address(k: u64) -> Ip {
+    if k == 0 {
+        V4(192, 0, 2, 1)
+    } else {
+        V4(192, 0, 2, 2)
+    }
+}
+
+fn index_of(ip: Ip) -> u64 {
+    if ip == address(0) {
+        0
+    } else {
+        1
+    }
+}
+
+fn goal(w: World) -> steering.Goal {
+    if w.removed {
+        Point(list.new())
+    } else if w.ready {
+        Point([steering.Address(node: w.host, ip: address(w.host), step: Live)])
+    } else {
+        Stay
+    }
+}
+
+fn next_act(w: World) -> steering.Act {
+    steering.next(w.name, goal(w), NOW)
+}
+
+fn is_answered(z: Served) -> bool {
+    z.present || !z.synced || z.cached != 0
+}
+
+fn is_pending(z: Served) -> bool {
+    !z.present && !z.synced
+}
+
+fn world_acts(w: World, mut out: List[Act]) {
+    if !w.removed {
+        if w.moves != 0 {
+            list.push(mut out, Move)
+        }
+        if !w.ready {
+            list.push(mut out, Ready)
+        }
+        list.push(mut out, Remove)
+    }
+    if w.crashes != 0 {
+        list.push(mut out, Crash)
+    }
+    let mut waits = false
+    for k in 0 .. HOSTS {
+        if is_pending(w.zone[k]) {
+            list.push(mut out, Sync(k))
+            waits = waits || w.zone[k].age == PACE.propagation_ns
+        }
+    }
+    let mut fades = false
+    for (_, how) in w.name.removed {
+        if let Fades(due) = how {
+            fades = fades || due > NOW
+        }
+    }
+    if !waits && (fades || w.zone[0].cached != 0 || w.zone[1].cached != 0) {
+        list.push(mut out, Pass)
+    }
+    match next_act(w) {
+        Rest => (),
+        Save(_) => {
+            list.push(mut out, Do)
+            if w.crashes != 0 {
+                list.push(mut out, SaveLost)
+            }
+        },
+        Publish(_) | Withdraw(_) | Await(..) => {
+            list.push(mut out, Do)
+            if w.losses != 0 {
+                list.push(mut out, ReplyLost(true))
+                list.push(mut out, ReplyLost(false))
+            }
+        },
+    }
+}
+
+fn restarted(mut w: World) {
+    w.name = steering.Name(record: clone(w.durable), confirmed: list.new(), removed: list.new())
+}
+
+fn change_of(k: u64) -> certs.DnsChange {
+    certs.Route53Change("C\(k)")
+}
+
+/// The provider's side of a call, and its answer.
+fn provide(mut w: World, act: steering.Act) -> steering.Answer {
+    match act {
+        Publish(ip) => {
+            w.zone[index_of(ip)] = Served(present: true, synced: true, age: 0, cached: 0)
+            Changed(None)
+        },
+        Withdraw(ip) => {
+            let k = index_of(ip)
+            if !w.zone[k].present {
+                return Changed(None)
+            }
+            w.zone[k] = Served(present: false, synced: false, age: 0, cached: 0)
+            Changed(Some(change_of(k)))
+        },
+        Await(ip, _) => {
+            let k = index_of(ip)
+            let status: certs.ChangeStatus = if w.zone[k].synced {
+                InSync
+            } else {
+                Pending
+            }
+            Waited(status)
+        },
+        Rest | Save(_) => Failed,
+    }
+}
+
+fn world_step(w: World, a: Act) -> World {
+    let mut n = clone(w)
+    match a {
+        Begin => (),
+        Move => {
+            n.host = 1 - n.host
+            n.ready = false
+            n.moves -= 1
+        },
+        Ready => {
+            n.ready = true
+        },
+        Remove => {
+            n.removed = true
+        },
+        Crash => {
+            restarted(mut n)
+            n.crashes -= 1
+        },
+        Sync(k) => {
+            n.zone[k].synced = true
+            n.zone[k].cached = PACE.lifetime_ns
+        },
+        Pass => {
+            for k in 0 .. HOSTS {
+                if is_pending(n.zone[k]) {
+                    n.zone[k].age += 1
+                }
+                n.zone[k].cached = int.saturating_sub(n.zone[k].cached, 1)
+            }
+            for i in 0 .. list.len(n.name.removed) {
+                if let Fades(due) = n.name.removed[i].1 {
+                    if due > NOW {
+                        n.name.removed[i].1 = Fades(due - 1)
+                    }
+                }
+            }
+        },
+        Do => {
+            let act = next_act(w)
+            if let Save(record) = act {
+                n.durable = clone(record)
+                steering.settle(mut n.name, act, Saved, NOW, PACE)
+            } else {
+                let answer = provide(mut n, act)
+                steering.settle(mut n.name, act, answer, NOW, PACE)
+            }
+        },
+        SaveLost => {
+            if let Save(record) = next_act(w) {
+                n.durable = clone(record)
+            }
+            restarted(mut n)
+            n.crashes -= 1
+        },
+        ReplyLost(applied) => {
+            let act = next_act(w)
+            if applied {
+                let _ = provide(mut n, act)
+            }
+            steering.settle(mut n.name, act, Failed, NOW, PACE)
+            n.losses -= 1
+        },
+    }
+    take n
+}
+
+fn any_present(w: World) -> bool {
+    w.zone[0].present || w.zone[1].present
+}
+
+fn never_empty(prev: World, a: Act, next: World) -> bool {
+    next.removed || !any_present(prev) || any_present(next)
+}
+
+/// A drain reads the record: a host that it does not name must get no more browsers.
+fn record_names_each_answer(prev: World, a: Act, next: World) -> bool {
+    for k in 0 .. HOSTS {
+        let mut named = false
+        for x in next.durable.addresses {
+            named = named || x.ip == address(k)
+        }
+        if is_answered(next.zone[k]) && !named {
+            return false
+        }
+    }
+    true
+}
+
+fn publishes_the_ready_host(prev: World, a: Act, next: World) -> bool {
+    for k in 0 .. HOSTS {
+        if next.zone[k].present
+            && !prev.zone[k].present
+            && (k != prev.host || !prev.ready || prev.removed) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_at_rest(w: World) -> bool {
+    (w.ready || w.removed)
+        && next_act(w) == Rest
+        && !is_pending(w.zone[0])
+        && !is_pending(w.zone[1])
+}
+
+fn rests_at_the_host(prev: World, a: Act, next: World) -> bool {
+    if !is_at_rest(next) {
+        return true
+    }
+    for (_, how) in next.name.removed {
+        if let Fades(_) = how {
+            return true
+        }
+    }
+    for k in 0 .. HOSTS {
+        if next.zone[k].present != (k == next.host && !next.removed) {
+            return false
+        }
+    }
+    true
+}
+
+fn moved_after_crash(w: World) -> bool {
+    is_at_rest(w) && !w.removed && w.moves == 0 && w.crashes == 0
+}
+
+fn moved_after_lost_reply(w: World) -> bool {
+    is_at_rest(w) && !w.removed && w.moves == 0 && w.losses == 0
+}
+
+fn removed_name_is_gone(w: World) -> bool {
+    w.removed && list.len(w.durable.addresses) == 0
+}
+
+fn awaited_the_change(prev: World, a: Act, next: World) -> bool {
+    if let Await(ip, _) = next_act(prev) {
+        a == Do && prev.zone[index_of(ip)].synced
+    } else {
+        false
+    }
+}
+
+fn show_act(a: Act, mut out: String) {
+    let text = match a {
+        Begin => "begin",
+        Move => "the App moves",
+        Ready => "the host serves the name with a certificate",
+        Remove => "the App is removed",
+        Crash => "the controller restarts",
+        Sync(_) => "the removal reaches every server",
+        Pass => "time passes",
+        Do => "the act succeeds",
+        SaveLost => "the record commits and the controller restarts",
+        ReplyLost(true) => "the provider acts and its reply is lost",
+        ReplyLost(false) => "the request is lost",
+    }
+    string.push(mut out, text)
+}
+
+@test
+fn an_app_name_follows_its_host() -> Result[(), ()] {
+    let nothing = Served(present: false, synced: true, age: 0, cached: 0)
+    let model: std.model.Model[
+        World,
+        Act,
+    ] = std.model.Model(
+        init: [
+            World(
+                name: steering.fresh(5),
+                durable: steering.Record(place: 5, addresses: list.new()),
+                zone: [clone(nothing), clone(nothing)],
+                host: 0,
+                ready: false,
+                removed: false,
+                moves: 2,
+                crashes: 2,
+                losses: 2,
+            ),
+        ],
+        start: Begin,
+        actions: world_acts,
+        step: world_step,
+        done: is_at_rest,
+        always: [
+            std.model.Always(label: "never_empty", holds: never_empty),
+            std.model.Always(label: "record_names_each_answer", holds: record_names_each_answer),
+            std.model.Always(label: "publishes_the_ready_host", holds: publishes_the_ready_host),
+            std.model.Always(label: "rests_at_the_host", holds: rests_at_the_host),
+        ],
+        sometimes: [
+            std.model.Sometimes(label: "moved_after_crash", holds: moved_after_crash),
+            std.model.Sometimes(label: "moved_after_lost_reply", holds: moved_after_lost_reply),
+            std.model.Sometimes(label: "removed_name_is_gone", holds: removed_name_is_gone),
+        ],
+        sometimes_step: [
+            std.model.SometimesStep(label: "awaited_the_change", holds: awaited_the_change),
+        ],
+        show: show_act,
+    )
+    std.model.check(
+        model,
+        std.model.Bounds(depth: 200, states: 4000000, step_steps: 200000, step_bytes: 1048576),
+    )
+}

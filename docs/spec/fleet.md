@@ -915,8 +915,9 @@ can request local founder placement, which also verifies its Catalog attestation
 - **Drain status.** The controller answers one record per node, read from its committed
   Place rows and the roster:
   - `accepted`: the roster marks the node `Draining`, so admission to it is closed.
-  - `completed`: accepted, and the node holds no Place and no open permit targets it.
-    Nothing else completes a drain.
+  - `completed`: accepted, the node holds no Place, no open permit targets it, and no App
+    name that the controller publishes can still lead a browser to it. Nothing else completes
+    a drain.
   - The counts behind `completed`: Places held and open incoming permits.
   - One disposition per Place the node is party to: on the node, moving out or moving in
     (with the permit's attempt, target `(node, incarnation)`, generation, and the target
@@ -933,11 +934,10 @@ can request local founder placement, which also verifies its Catalog attestation
 - **Ending a drain.** The operator can end a drain. The controller commits the member back
   to `Serving`, so it is a destination again, and drops the drain's refusals and waits. A
   permit already issued stays open and settles as any other; a Place without one stays on
-  the node. For an edge host the DNS withdrawal ends with the drain, including a withdrawal
-  whose drain was never accepted. Ending the drain of a node that is not draining succeeds
-  and changes nothing. A waiter on the ended drain stops with exit 1. Laws
-  `fleet_ended_drain_keeps_places_and_finishes_permitted_moves` and
-  `fleet_drain_withdraws_dns_first`.
+  the node. App names follow their Places, so names of Places that stay are not changed.
+  Ending the drain of a node that is not draining succeeds and changes nothing. A waiter on
+  the ended drain stops with exit 1. Law
+  `fleet_ended_drain_keeps_places_and_finishes_permitted_moves`.
 - **Operator requests.** The controller answers these requests (`live_control.operator`):
   the record of every roster member; a drain of one node; the end of that drain; the record for a drain
   receipt; and revocation of an invited seat. A drain commits the roster's drain intent
@@ -1155,28 +1155,56 @@ can request local founder placement, which also verifies its Catalog attestation
   It exits 1 when the drain was ended first. A node the roster does not hold exits 1.
   `hirsel fleet drain NODE --end --state DIR [--json]` ends the drain and exits 0, also on a
   node that is not draining.
-- With `DIR/identity/dns.hdata` present, the controller publishes the configured public
-  addresses of healthy, serving edge hosts. The file is a `host_v1.FleetDnsSteering`
-  with `record_name`, `address_zone`, `provider` and `edges`. The provider uses the
-  same `Cloudflare(zone_id, token)` or `Route53(hosted_zone, access_key_id, secret_key)`
-  coordinates and credential binding as `host.certs.dns`. Relative `File` bindings
-  resolve under `DIR/identity`. The launcher hands the credential over as a secret right:
-  a Cloudflare token in set 2, a Route 53 key pair, key id included, in set 6.
-  Each edge has a roster `node` and a list of public `addresses`. An IPv4 address
-  produces an A record and an IPv6 address produces an AAAA record. Each address
-  belongs to one node. Drain the old owner before changing an address assignment.
-  The controller uses 60 seconds for the TTL of a new set or record. Route 53 keeps
-  an existing set's TTL.
-- **Drain ordering.** For a configured edge host, the controller records a withdrawal
-  intent and removes every address of that host before it commits the roster's
-  drain state. When Route 53 returns a change ID, the controller waits for `INSYNC`.
-  Time inside a provider call does not count as controller observer lag. Any other gap does.
-  A retry rereads the provider's record set. Other addresses at the same name stay
-  published. Provider errors leave the drain unaccepted and the
-  node's Places in service. Fleet status reports the DNS failure, and repeating
-  the drain retries the withdrawal. A controller restart preserves the withdrawal
-  intent, so reconciliation cannot publish the address again ahead of the retry.
-  DNS resolver caches can keep serving an old address until its TTL expires.
+- **App names.** With `DIR/identity/dns.hdata` present, the controller points one DNS name per
+  App at the host that holds the App. The file is a `host_v1.FleetDnsSteering` with
+  `address_zone`, `provider` and `edges`. The provider is `Cloudflare(zone_id, token)` or
+  `Route53(hosted_zone, access_key_id, secret_key)`, as in `host.certs.dns`, and its credential
+  is a sealed value, `sealed:NAME`. The launcher checks the file and hands the credential over as
+  a secret right: a Cloudflare token in set 2, a Route 53 key pair, key id included, in set 6.
+  Each edge has a roster `node` and a list of public `addresses`. An IPv4 address produces an A
+  record and an IPv6 address produces an AAAA record. Each address belongs to one node.
+  - *Which name.* An App's own name is the one that `fleet.web_names` records for its Place,
+    else the alphabetically first name inside `address_zone` that the App declares and no other
+    Place has. The controller writes no other name. Any other name of the App, inside the zone or
+    outside it, is a CNAME that the operator makes once and that follows the App's own name. A
+    wildcard for created Places (`*.<suffix>`) is such a name.
+  - *When it moves.* The controller publishes the holder's addresses only after the holder
+    reports that it serves the name with a usable certificate (`Proxied` or `Installed`) for the
+    App's own name and for each wildcard the App declares. Until then the name stays on the old
+    host, and the status says what it waits for. A name without any live address is published as
+    soon as the App serves, because HTTP-01 and TLS-ALPN-01 need that.
+  - *Order.* The record of a name in the control Store, `fleet.web_names`, holds every address
+    that may be in the DNS. An address enters the record before the provider call that publishes
+    it. The old addresses are removed after the provider confirmed every new one, so the name
+    never loses its last address in a move. An address leaves the record when Route 53 reports
+    `INSYNC` for its removal (or 60 seconds passed, when a restart or a lost reply hides the
+    change), and then the record's lifetime of 60 seconds passed. A failed call may have applied, so
+    the controller repeats it.
+  - *The old host.* While a browser still has the old address, the old host answers a request for
+    the App with `503`, `Retry-After: 1` and the body `{"refused":"place_stopped"}`. Hosts do not
+    forward requests to each other.
+  - *When a name ends.* The names of a removed Place are withdrawn, and then another App can take
+    them. A name that the App no longer declares is withdrawn after 10 minutes.
+  - *What stays.* The controller changes only addresses that it recorded. An address that
+    something else wrote at the name stays, and so does a shared record that listed the hosts of the
+    Fleet. Such a record keeps its last addresses, also those of hosts that are gone, until
+    someone deletes it. A file with the field `record_name` is refused: remove the field.
+  - *Lifetime.* A new set or record gets a TTL of 60 seconds. Route 53 keeps the TTL of a set
+    that exists, so give a set you made yourself a TTL of at most 60 seconds, or delete it first.
+  - Without `dns.hdata` the controller publishes nothing. The operator points each name at the
+    App's host. `hirsel fleet status` lists every web name with its host, its certificate and its
+    DNS state, first those that need an operator, up to 64, and the total (`web_name_count`,
+    `web_names`). The states are `published`, `moving`, `waiting`, `alias` (make it a CNAME of the
+    name in `dns_detail`), `outside-zone`, `by-hand`, `no-address` (`edges` has no address
+    for the host), `taken` and `failed`.
+  - Laws `an_app_name_follows_its_host` and
+    `an_app_name_waits_for_its_wildcard_and_stays_with_its_place`.
+- **DNS in a drain.** A drain is accepted at once and does not wait for the DNS. It completes only
+  when no App name has an address of the host any more, which includes the lifetime of the
+  removed record. `names` of the drain record lists the names that remain. Without
+  `dns.hdata`, and for names that the controller does not write, the operator changes the DNS and
+  waits for its TTL before stopping the host. Law
+  `a_drain_ends_when_no_browser_can_find_the_old_host`.
 - **Routing.** Durable intent travels over scoped `CoverSet` subscriptions; volatile placement
   snapshots and deltas carry `(issuer_epoch, seq)` plus per-key monotone range generations
   (`merge = max(parent_a, parent_b) + 1`), bounded redirect hops and full snapshot repair on

@@ -1,188 +1,538 @@
-pub type Status: codec + send =
-    Unconfigured
-    | Pending
-    | Published
-    | Withdrawing
-    | Withdrawn
-    | PublishFailed(certs.DnsError)
-    | WithdrawFailed(certs.DnsError)
-    | IntentFailed
-
+/// The public names of Apps. An App has one name in the DNS zone, and the addresses of that name
+/// are those of the host that serves the App. A name's record lists every address a resolver may
+/// still answer. It is durable before the provider hears of a new address, and it loses an old
+/// one only after the provider removed it and caches forgot it.
 pub type Edge: send {
     node: u64,
     addresses: List[Ip]
 }
 
-pub type AddressStep: codec + key + send = Unsent | Started | Awaiting(certs.DnsChange) | Gone
+pub type Step: codec + key + send = Live | Leaving
 
-pub type AddressDrain: codec + key + send {
+pub type Address: codec + key + send {
+    node: u64,
     ip: Ip,
-    step: AddressStep
+    step: Step
 }
 
-pub type Withdrawal: codec + key + send = Underway(List[AddressDrain]) | Synced
-
-/// What the controller knows of one edge's withdrawal. A drain's stored record replaces what the
-/// pump saw, and a publish ends both.
-pub type Known: key = Seen(List[AddressDrain]) | Recorded(Withdrawal)
-
-pub type Sighting = Publishing | Sent(Ip, certs.DnsChange) | Lost(Ip)
-
-// Route 53 propagation bound when an address is already gone with no change ID to await.
-pub const ROUTE53_PROPAGATION_MS: u64 = 60000u64
-
-pub type State {
-    name: String,
-    provider: certs.AddressDnsProvider,
-    edges: List[Edge],
-    intents: store.Table[u64, Withdrawal],
-    known: Map[u64, Known],
-    settling: Map[Ip, u64],
-    propagation_ms: u64,
-    status: Map[u64, Status],
-    next: u64,
-    cursor: u64,
-    waited: u64
+pub type Record: codec + key + send {
+    place: u64,
+    addresses: List[Address]
 }
 
-pub fn declare(mut d: store.Declare) -> Result[store.Table[u64, Withdrawal], store.Error] {
-    let co: std.codec.Codec[Withdrawal] = std.codec.of()
-    let decl = store.declare_table_with(
-        mut d,
-        "fleet.dns_withdrawal",
-        std.codec.key_u64(),
-        take co,
-    )?
-    store.finish(mut d, take decl)
+/// How far the provider is with an address it no longer publishes: a change to wait for, or the
+/// time at which no resolver holds the address.
+pub type Removal: key + send = Sent(certs.DnsChange) | Fades(u64)
+
+/// A record, and what this controller process saw of the provider.
+pub type Name: key + send {
+    record: Record,
+    confirmed: List[Ip],
+    removed: List[(Ip, Removal)]
 }
 
-pub fn attach(
-    db: store.Db,
-    take intents: store.Table[u64, Withdrawal],
-    take name: String,
-    take provider: certs.AddressDnsProvider,
-    take edges: List[Edge],
-    propagation_ms: u64,
-) -> Result[State, store.Error] waits {
-    let reader = store.reader(db)?
-    let snap = store.snapshot(db)
-    let mut scan = store.scan(reader, snap, intents, Unbounded, Unbounded)?
-    let mut known: Map[u64, Known] = map.new()
-    while let Some((node, take record)) = store.next(reader, mut scan)? {
-        map.insert(mut known, node, Recorded(take record))
-    }
-    Ok(State(
-        name: take name,
-        provider: take provider,
-        edges: take edges,
-        intents: take intents,
-        known: take known,
-        settling: map.new(),
-        propagation_ms,
-        status: map.new(),
-        next: 0u64,
-        cursor: 0u64,
-        waited: 0u64,
-    ))
+/// `Stay` keeps the live addresses. `Point` wants exactly these.
+pub type Goal: key + send = Stay | Point(List[Address])
+
+pub type Act: key = Rest | Save(Record) | Publish(Ip) | Withdraw(Ip) | Await(Ip, certs.DnsChange)
+
+pub type Answer: key =
+    Saved
+    | Changed(Option[certs.DnsChange])
+    | Waited(certs.ChangeStatus)
+    | Failed
+
+/// `propagation_ns` bounds how long the provider's servers can still answer an address that is
+/// gone, when no change ID says so. `lifetime_ns` is the lifetime of an answer in a cache.
+pub type Pace: key + send {
+    propagation_ns: u64,
+    lifetime_ns: u64
 }
 
-fn edge_index(s: State, node: u64) -> Option[u64] {
-    for i in 0 .. list.len(s.edges) {
-        if s.edges[i].node == node {
-            return Some(i)
+pub const ROUTE53_PROPAGATION_MS: u64 = 60000
+
+/// The TTL of the records that the controller writes.
+pub const RECORD_TTL_S: u32 = 60
+
+pub fn fresh(place: u64) -> Name {
+    Name(record: Record(place, addresses: list.new()), confirmed: list.new(), removed: list.new())
+}
+
+fn step_of(r: Record, ip: Ip) -> Option[Step] {
+    for a in r.addresses {
+        if a.ip == ip {
+            return Some(clone(a.step))
         }
     }
     None
 }
 
-pub fn status(s: State, node: u64) -> Status {
-    if edge_index(s, node) == None {
-        return Unconfigured
+fn is_target(targets: List[Address], ip: Ip) -> bool {
+    for t in targets {
+        if t.ip == ip {
+            return true
+        }
     }
-    match map.get(s.status, node) {
-        Some(found) => clone(found),
-        None => match map.get(s.known, node) {
-            Some(Recorded(Synced)) => Withdrawn,
-            Some(Recorded(Underway(..))) => Withdrawing,
-            None | Some(Seen(..) | Recorded(..)) => Pending,
+    false
+}
+
+fn point(mut r: Record, target: Address) {
+    for i in 0 .. list.len(r.addresses) {
+        if r.addresses[i].ip == target.ip {
+            r.addresses[i] = clone(target)
+            return
+        }
+    }
+    list.push(mut r.addresses, clone(target))
+}
+
+fn removal(n: Name, ip: Ip) -> Option[Removal] {
+    for (at, how) in n.removed {
+        if at == ip {
+            return Some(clone(how))
+        }
+    }
+    None
+}
+
+/// The next act that brings a name to its goal. An old address leaves only after the provider
+/// confirmed every new one, so a name that was published always has an address.
+pub fn next(n: Name, goal: Goal, now: u64) -> Act {
+    if let Point(targets) = goal {
+        let mut want = clone(n.record)
+        for t in targets {
+            point(mut want, t)
+        }
+        if want != n.record {
+            return Save(take want)
+        }
+        for t in targets {
+            if !std.list.contains(n.confirmed, t.ip) {
+                return Publish(t.ip)
+            }
+        }
+        for i in 0 .. list.len(want.addresses) {
+            if !is_target(targets, want.addresses[i].ip) {
+                want.addresses[i].step = Leaving
+            }
+        }
+        if want != n.record {
+            return Save(take want)
+        }
+    }
+    for i in 0 .. list.len(n.record.addresses) {
+        let a = view n.record.addresses[i]
+        if a.step == Live {
+            continue
+        }
+        match removal(n, a.ip) {
+            None => return Withdraw(a.ip),
+            Some(Sent(take change)) => return Await(a.ip, take change),
+            Some(Fades(due)) => if now >= due {
+                let mut less = clone(n.record)
+                let _ = std.list.remove(mut less.addresses, i)
+                return Save(take less)
+            },
+        }
+    }
+    Rest
+}
+
+fn set_removal(mut n: Name, ip: Ip, how: Option[Removal]) {
+    std.list.retain(
+        mut n.removed,
+        scoped fn(r) {
+            r.0 != ip
+        },
+    )
+    if let Some(found) = how {
+        list.push(mut n.removed, (ip, clone(found)))
+    }
+}
+
+/// Takes the outcome of an act. A failed call may have reached the provider: the record already
+/// names a new address, and an old one is withdrawn again until the provider says it is gone.
+pub fn settle(mut n: Name, act: Act, answer: Answer, now: u64, pace: Pace) {
+    match act {
+        Rest => (),
+        Save(record) => if answer == Saved {
+            n.record = clone(record)
+            std.list.retain(
+                mut n.confirmed,
+                scoped fn(ip) {
+                    step_of(record, ip) == Some(Live)
+                },
+            )
+            std.list.retain(
+                mut n.removed,
+                scoped fn(r) {
+                    step_of(record, r.0) == Some(Leaving)
+                },
+            )
+        },
+        Publish(ip) => if let Changed(_) = answer {
+            list.push(mut n.confirmed, ip)
+        },
+        Withdraw(ip) => match answer {
+            Changed(Some(change)) => set_removal(mut n, ip, Some(Sent(clone(change)))),
+            Changed(None) => {
+                let bound = int.saturating_add(pace.propagation_ns, pace.lifetime_ns)
+                set_removal(mut n, ip, Some(Fades(int.saturating_add(now, bound))))
+            },
+            Saved | Waited(_) | Failed => (),
+        },
+        Await(ip, _) => match answer {
+            Waited(InSync) => {
+                let due = int.saturating_add(now, pace.lifetime_ns)
+                set_removal(mut n, ip, Some(Fades(due)))
+            },
+            Waited(Pending) => (),
+            Saved | Changed(_) | Failed => set_removal(mut n, ip, None),
         },
     }
 }
 
-fn is_recorded(s: State, node: u64) -> bool {
-    if let Some(Recorded(_)) = map.get(s.known, node) {
-        true
-    } else {
-        false
-    }
+pub type Trouble: codec + send = Provider(certs.DnsError) | NotSaved
+
+/// What the DNS does for one web name, and what an operator must do.
+pub type Dns: codec + send =
+// No provider: the operator points the name at the App's host.
+    ByHand
+    // The App has no name in the zone, so no record of the zone can follow it.
+    | OutsideZone
+    // The operator makes the name a CNAME of this one, the App's own.
+    | AliasOf(String)
+    | Points
+    // It points at the App's host, and an old address is still leaving.
+    | Moving
+    // It stays where it is until the App's host serves this name with a usable certificate.
+    | Waits(String)
+    // `dns.hdata` gives the App's host no address.
+    | NoAddress
+    // Another Place has the name.
+    | TakenBy(u64)
+    | Troubled(Trouble)
+
+pub type AppName: codec + send {
+    web: platform.operator.WebName,
+    // The host that serves the App.
+    node: u64,
+    dns: Dns
 }
 
-pub fn learn(take known: Option[Known], sighting: Sighting) -> Option[Known] {
-    let (ip, step): (Ip, AddressStep) = match sighting {
-        Publishing => return None,
-        Sent(ip, change) => (ip, Awaiting(clone(change))),
-        Lost(ip) => (ip, Started),
-    }
-    let mut steps: List[AddressDrain] = match take known {
-        Some(Seen(take steps)) => take steps,
-        Some(Recorded(take record)) => return Some(Recorded(take record)),
-        None => list.new(),
-    }
-    for i in 0 .. list.len(steps) {
-        if steps[i].ip == ip {
-            if let Awaiting(_) = step {
-                steps[i].step = take step
+/// What the controller knows of a Place when it looks at the Place's names.
+pub type App {
+    place: u64,
+    removed: bool,
+    holder: Option[u64],
+    told: List[platform.operator.WebName],
+    // The holder told every name it has.
+    whole: bool
+}
+
+pub opaque type Zone: send {
+    provider: certs.AddressDnsProvider,
+    name: String,
+    pace: Pace
+}
+
+pub type State {
+    zone: Option[Zone],
+    edges: List[Edge],
+    table: store.Table[String, Record],
+    names: Map[String, Name],
+    // A name that must wait before the next act, and why.
+    paused: Map[String, (Option[Trouble], u64)],
+    // Since when an App has not had a name that its record still holds.
+    absent: Map[String, u64],
+    standing: Map[u64, List[AppName]],
+    queue: List[u64],
+    held_by: Map[u64, List[String]],
+    next: u64,
+    waited: u64
+}
+
+const RETRY_MS: u64 = 5000
+
+const POLL_MS: u64 = 1000
+
+// A host can take minutes to list the names of a Place that just arrived.
+const ABSENT_MS: u64 = 600000
+
+pub fn zone(
+    take provider: certs.AddressDnsProvider,
+    take name: String,
+    propagation_ms: u64,
+    lifetime_ms: u64,
+) -> Zone {
+    Zone(
+        provider: take provider,
+        name: take name,
+        pace: Pace(
+            propagation_ns: int.saturating_mul(propagation_ms, 1000000),
+            lifetime_ns: int.saturating_mul(lifetime_ms, 1000000),
+        ),
+    )
+}
+
+pub fn declare(mut d: store.Declare) -> Result[store.Table[String, Record], store.Error] {
+    let co: std.codec.Codec[Record] = std.codec.of()
+    let decl = store.declare_table_with(mut d, "fleet.web_names", std.codec.key_string(), take co)?
+    store.finish(mut d, take decl)
+}
+
+/// Without a zone the operator keeps the names, so stored records say nothing about them. The
+/// same holds for a record outside the zone.
+pub fn attach(
+    db: store.Db,
+    take table: store.Table[String, Record],
+    take zone: Option[Zone],
+    take edges: List[Edge],
+) -> Result[State, store.Error] waits {
+    let mut names: Map[String, Name] = map.new()
+    if let Some(z) = view zone {
+        let reader = store.reader(db)?
+        let snap = store.snapshot(db)
+        let mut scan = store.scan(reader, snap, table, Unbounded, Unbounded)?
+        while let Some((take name, take record)) = store.next(reader, mut scan)? {
+            if within_zone(z.name, name) {
+                let found = Name(record: take record, confirmed: list.new(), removed: list.new())
+                map.insert(mut names, take name, take found)
             }
-            return Some(Seen(take steps))
         }
     }
-    list.push(mut steps, AddressDrain(ip, step: take step))
-    Some(Seen(take steps))
+    Ok(State(
+        zone: take zone,
+        edges: take edges,
+        table: take table,
+        names: take names,
+        paused: map.new(),
+        absent: map.new(),
+        standing: map.new(),
+        queue: list.new(),
+        held_by: map.new(),
+        next: 0,
+        waited: 0,
+    ))
 }
 
-fn see(mut edges: Map[u64, Known], node: u64, sighting: Sighting) {
-    if let Some(take next) = learn(map.remove(mut edges, node), sighting) {
-        map.insert(mut edges, node, take next)
+fn within_zone(zone: String, name: String) -> bool {
+    let (Ok(z), Ok(n)) = (std.dns.name(zone), std.dns.name(name)) else {
+        return false
+    }
+    let mut at = 0u64
+    while at < list.len(n.wire) {
+        if list.slice(n.wire, at, list.len(n.wire)) == z.wire {
+            return true
+        }
+        at += 1 + int.widen(n.wire[at])
+    }
+    false
+}
+
+fn addresses(s: State, node: u64) -> List[Address] {
+    let mut out: List[Address] = list.new()
+    for e in s.edges {
+        if e.node == node {
+            for ip in e.addresses {
+                list.push(mut out, Address(node, ip, step: Live))
+            }
+        }
+    }
+    take out
+}
+
+fn has_live(r: Record) -> bool {
+    for a in r.addresses {
+        if a.step == Live {
+            return true
+        }
+    }
+    false
+}
+
+/// Every live address is a target, and every target is live.
+fn points_at(r: Record, targets: List[Address]) -> bool {
+    for a in r.addresses {
+        if a.step == Live && !is_target(targets, a.ip) {
+            return false
+        }
+    }
+    for t in targets {
+        if step_of(r, t.ip) != Some(Live) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_usable(row: platform.operator.WebName) -> bool {
+    row.serves
+        && match row.certificate {
+            Proxied | Installed(_) => true,
+            RefusedRow(_) | Ordering | NeedsAddress | NoIssuer => false,
+        }
+}
+
+fn is_wildcard(name: String) -> bool {
+    std.string.starts_with(name, "*.")
+}
+
+/// The App's own name: the one it has, or else the first in the alphabet inside the zone. The
+/// provider writes no wildcard.
+fn own_name(s: State, z: Zone, app: App) -> Option[String] {
+    let mut held: List[String] = list.new()
+    let mut free: List[String] = list.new()
+    for row in app.told {
+        if is_wildcard(row.name) || !within_zone(z.name, row.name) {
+            continue
+        }
+        match map.get(s.names, row.name) {
+            Some(n) => if n.record.place == app.place && has_live(n.record) {
+                list.push(mut held, clone(row.name))
+            } else if n.record.place == app.place {
+                list.push(mut free, clone(row.name))
+            },
+            None => list.push(mut free, clone(row.name)),
+        }
+    }
+    std.list.sort_ordered(mut held)
+    std.list.sort_ordered(mut free)
+    if list.len(held) != 0 {
+        return Some(clone(held[0]))
+    }
+    if list.len(free) != 0 {
+        return Some(clone(free[0]))
+    }
+    None
+}
+
+/// What stops the App's name from moving to its holder: its own row, or a wildcard's, because the
+/// names of created Places follow the App's name.
+fn blocker(app: App, own: String) -> Option[String] {
+    for row in app.told {
+        if (row.name == own || is_wildcard(row.name)) && !is_usable(row) {
+            return Some(clone(row.name))
+        }
+    }
+    None
+}
+
+fn serves(app: App, own: String) -> bool {
+    for row in app.told {
+        if row.name == own {
+            return row.serves
+        }
+    }
+    false
+}
+
+fn own_goal(s: State, app: App, own: String) -> (Goal, Dns) {
+    let Some(node) = app.holder else {
+        return (Stay, Waits(clone(own)))
+    }
+    let targets = addresses(s, node)
+    if list.len(targets) == 0 {
+        return (Stay, NoAddress)
+    }
+    let (published, there, alone) = match map.get(s.names, own) {
+        Some(
+            n,
+        ) => (
+            has_live(n.record),
+            points_at(n.record, targets),
+            list.len(n.record.addresses) == list.len(targets),
+        ),
+        None => (false, false, false),
+    }
+    let blocked = if published {
+        blocker(app, own)
+    } else if serves(app, own) {
+        // Nothing to lose, and an HTTP-01 certificate needs the name first.
+        None
+    } else {
+        Some(clone(own))
+    }
+    if let Some(take name) = take blocked {
+        return if !there {
+            (Stay, Waits(take name))
+        } else if alone {
+            (Stay, Points)
+        } else {
+            (Stay, Moving)
+        }
+    }
+    let confirmed = match map.get(s.names, own) {
+        Some(n) => list.len(n.confirmed) >= list.len(targets),
+        None => false,
+    }
+    let dns: Dns = if there && alone && confirmed {
+        Points
+    } else {
+        Moving
+    }
+    (Point(take targets), take dns)
+}
+
+fn trouble(s: State, name: String) -> Option[Trouble] {
+    match map.get(s.paused, name) {
+        Some((why, _)) => clone(why),
+        None => None,
     }
 }
 
-/// Stores the record, or clears it. The committed row and `known` always agree.
-fn remember(
-    mut s: State,
-    mut db: store.Db,
-    node: u64,
-    take record: Option[Withdrawal],
-) -> bool waits {
-    let table: store.Table[u64, Withdrawal] = clone(s.intents)
+fn stand(mut s: State, app: App, own: Option[String], dns: Dns) {
+    let mut out: List[AppName] = list.new()
+    if let Some(node) = app.holder {
+        for row in app.told {
+            let said: Dns = if !option.is_some(s.zone) {
+                ByHand
+            } else if own == Some(clone(row.name)) {
+                match trouble(s, row.name) {
+                    Some(take why) => Troubled(take why),
+                    None => clone(dns),
+                }
+            } else {
+                let other = match map.get(s.names, row.name) {
+                    Some(n) if n.record.place != app.place => Some(n.record.place),
+                    Some(_) | None => None,
+                }
+                match (other, view own) {
+                    (Some(place), _) => TakenBy(place),
+                    (None, Some(name)) => AliasOf(clone(name)),
+                    (None, None) => OutsideZone,
+                }
+            }
+            list.push(mut out, AppName(web: clone(row), node, dns: take said))
+        }
+    }
+    map.insert(mut s.standing, app.place, take out)
+}
+
+/// Stores the record, or deletes the row of a name that has no address left.
+fn save(s: State, mut db: store.Db, name: String, record: Record) -> bool waits {
+    let table: store.Table[String, Record] = clone(s.table)
     let Ok(
         take ran,
     ) = store.run(
         mut db,
         None,
-        store.copy_env((take table, node, clone(record))),
+        store.copy_env((take table, clone(name), clone(record))),
         fn(
             mut tx: store.Tx,
-            e: (store.Table[u64, Withdrawal], u64, Option[Withdrawal]),
+            e: (store.Table[String, Record], String, Record),
         ) -> Result[(), store.Error] {
-            match view e.2 {
-                Some(row) => store.put(mut tx, e.0, e.1, clone(row)),
-                None => {
-                    let _ = store.delete(mut tx, e.0, e.1)?
-                    Ok(())
-                },
+            if list.len(e.2.addresses) != 0 {
+                return store.put(mut tx, e.0, e.1, clone(e.2))
             }
+            let _ = store.delete(mut tx, e.0, e.1)?
+            Ok(())
         },
     ) else {
         return false
     }
     let Committed(take done) = take ran else {
         return false
-    }
-    match take record {
-        Some(take row) => map.insert(mut s.known, node, Recorded(take row)),
-        None => {
-            let _ = map.remove(mut s.known, node)
-        },
     }
     result.is_ok(store.durable(mut db, done.ticket))
 }
@@ -194,442 +544,261 @@ pub fn take_waited(mut s: State) -> u64 {
     waited
 }
 
-fn count_wait(mut waited: u64, clock: Clock, began: u64) {
-    waited = int.saturating_add(waited, int.saturating_sub(std.clock.boot_ns(clock), began))
+fn pause(mut s: State, name: String, why: Option[Trouble], ms: u64, now: u64) {
+    map.insert(mut s.paused, clone(name), (clone(why), std.clock.deadline_after_ms(now, ms)))
 }
 
-fn steer(mut s: State, i: u64, publish: bool) -> bool waits {
-    let node = s.edges[i].node
-    let clock = certs.address_clock(s.provider)
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 3500u64))
-    if publish {
-        // A failed publish may still have applied, so earlier withdrawals prove nothing from here.
-        see(mut s.known, node, Publishing)
-        for ip in s.edges[i].addresses {
-            let _ = map.remove(mut s.settling, ip)
-        }
-    }
-    for ip in s.edges[i].addresses {
-        let began = std.clock.boot_ns(clock)
-        let reply = certs.set_address(s.provider, s.name, ip, publish, until)
-        count_wait(mut s.waited, clock, began)
-        match take reply {
-            Ok(Some(take change)) if !publish => see(mut s.known, node, Sent(ip, take change)),
-            Ok(None | Some(..)) => (),
-            Error(take error) => {
-                if !publish && reply_lost(error) {
-                    see(mut s.known, node, Lost(ip))
-                }
-                let state: Status = if publish {
-                    PublishFailed(take error)
-                } else {
-                    WithdrawFailed(take error)
-                }
-                map.insert(mut s.status, node, take state)
-                return false
-            },
-        }
-    }
-    map.insert(
-        mut s.status,
-        node,
-        if publish {
-            Published
-        } else {
-            Withdrawn
-        },
-    )
-    true
-}
-
-fn reply_lost(error: certs.DnsError) -> bool {
-    match error {
-        Unanswered => true,
-        Overdue => true,
-        Garbled => true,
-        certs.Declined(..)
-            | certs.Crowded
-            | certs.Unsigned
-            | certs.Unreached
-            | certs.Ungranted
-            | certs.OutsideZone
-            | certs.UnsupportedSet
-            | certs.InvalidHttps
-            | certs.UnknownChange => false,
+fn call(
+    provider: certs.AddressDnsProvider,
+    name: String,
+    act: Act,
+    until: Until,
+) -> Result[Answer, certs.DnsError] waits {
+    match act {
+        Publish(ip) => Ok(Changed(certs.set_address(provider, name, ip, true, until)?)),
+        Withdraw(ip) => Ok(Changed(certs.set_address(provider, name, ip, false, until)?)),
+        Await(_, change) => Ok(Waited(certs.await_change(provider, change, until)?)),
+        Rest | Save(_) => fail("a DNS act without a provider call"),
     }
 }
 
-fn settled(mut s: State, ip: Ip, now: u64) -> bool {
-    let known: Option[u64] = match map.get(s.settling, ip) {
-        Some(due) => Some(clone(due)),
-        None => None,
-    }
-    let due = match known {
-        Some(due) => due,
-        None => {
-            let due = std.clock.deadline_after_ms(now, s.propagation_ms)
-            map.insert(mut s.settling, ip, due)
-            due
-        },
-    }
-    if now < due {
+/// Brings one name nearer to its goal, with one provider call at most. False when it rests.
+fn advance(mut s: State, mut db: store.Db, place: u64, name: String, goal: Goal) -> bool waits {
+    let Some(z) = view s.zone else {
         return false
     }
-    let _ = map.remove(mut s.settling, ip)
+    let clock = certs.address_clock(z.provider)
+    let pace = clone(z.pace)
+    let mut n = match map.get(s.names, name) {
+        Some(found) => clone(found),
+        None => fresh(place),
+    }
+    let mut acted = false
+    loop {
+        let now = host.mono_ns(clock)
+        let act = next(n, goal, now)
+        if act == Rest {
+            return acted
+        }
+        acted = true
+        if let Save(record) = view act {
+            if !save(s, mut db, name, record) {
+                pause(mut s, name, Some(NotSaved), RETRY_MS, now)
+                return true
+            }
+            settle(mut n, act, Saved, now, pace)
+            let _ = map.remove(mut s.paused, name)
+            if list.len(n.record.addresses) == 0 {
+                let _ = map.remove(mut s.names, name)
+                let _ = map.remove(mut s.absent, name)
+                return true
+            }
+            map.insert(mut s.names, clone(name), clone(n))
+            continue
+        }
+        let until = At(clock, std.clock.deadline_after_ms(now, 3500))
+        let began = std.clock.boot_ns(clock)
+        let reply = call(z.provider, name, act, until)
+        s.waited = int.saturating_add(s.waited, int.saturating_sub(std.clock.boot_ns(clock), began))
+        let ended = host.mono_ns(clock)
+        let _ = map.remove(mut s.paused, name)
+        match take reply {
+            Ok(take answer) => {
+                settle(mut n, act, answer, ended, pace)
+                if answer == Waited(Pending) {
+                    pause(mut s, name, None, POLL_MS, ended)
+                }
+            },
+            Error(take error) => {
+                settle(mut n, act, Failed, ended, pace)
+                pause(mut s, name, Some(Provider(take error)), RETRY_MS, ended)
+            },
+        }
+        map.insert(mut s.names, clone(name), take n)
+        return true
+    }
+}
+
+fn is_paused(s: State, name: String, now: u64) -> bool {
+    match map.get(s.paused, name) {
+        Some((_, until)) => now < until,
+        None => false,
+    }
+}
+
+/// Each Place whose name the DNS may have to follow, once per round.
+fn enqueue(mut s: State, told: List[u64]) {
+    let mut places: Map[u64, ()] = map.new()
+    s.held_by = map.new()
+    for place in told {
+        map.insert(mut places, place, ())
+    }
+    for (name, n) in s.names {
+        map.insert(mut places, n.record.place, ())
+        let mut names = match map.remove(mut s.held_by, n.record.place) {
+            Some(take found) => take found,
+            None => list.new(),
+        }
+        list.push(mut names, clone(name))
+        map.insert(mut s.held_by, n.record.place, take names)
+    }
+    let mut gone: List[u64] = list.new()
+    for (place, _) in s.standing {
+        if !map.contains(places, place) {
+            list.push(mut gone, place)
+        }
+    }
+    for place in gone {
+        let _ = map.remove(mut s.standing, place)
+    }
+    s.queue = list.new()
+    for (place, _) in places {
+        list.push(mut s.queue, place)
+    }
+}
+
+/// How often a turn comes. Without a zone the controller only watches the names.
+pub fn turn_ms(s: State) -> u64 {
+    if option.is_some(s.zone) {
+        200
+    } else {
+        1000
+    }
+}
+
+/// Starts a turn when one is due, at most one provider call in each.
+pub fn begin(mut s: State, clock: Clock, told: scoped fn() -> List[u64]) -> bool {
+    let now = host.mono_ns(clock)
+    if now < s.next {
+        return false
+    }
+    s.next = std.clock.deadline_after_ms(now, turn_ms(s))
+    if list.len(s.queue) == 0 {
+        enqueue(mut s, told())
+    }
     true
 }
 
-/// One drain's reducer state. Each provider call holds its own address between the addresses
-/// already decided and the ones still to go.
-pub type Drain: key =
-    Idle
-    | PersistingIntent(List[AddressDrain])
-    | Sending(done: List[AddressDrain], current: AddressDrain, rest: List[AddressDrain])
-    | Waiting(
-        done: List[AddressDrain],
-        ip: Ip,
-        change: certs.DnsChange,
-        rest: List[AddressDrain],
-        erred: bool,
-    )
-    | Saving(record: Withdrawal, erred: bool)
+pub fn next_place(mut s: State) -> Option[u64] {
+    list.pop(mut s.queue)
+}
 
-pub type Reply = Accepted(certs.DnsChange) | Absent(bool) | Refused(certs.DnsError)
+pub type Turn = Quiet | Acted | Check
 
-pub type DrainInput =
-    Start(Option[Known], List[Ip])
-    | Persisted(bool)
-    | Answered(Reply)
-    | Awaited(Result[certs.ChangeStatus, certs.DnsError])
+/// Looks at one Place and does the next act for its names. An act that only confirms a name that
+/// rests, once after each controller start, is left for `check`.
+pub fn turn(mut s: State, mut db: store.Db, clock: Clock, app: App, check: bool) -> Turn waits {
+    let mut own: Option[String] = None
+    if let Some(z) = view s.zone {
+        own = own_name(s, z, app)
+    }
+    let now = host.mono_ns(clock)
+    let mut goals: List[(String, Goal)] = list.new()
+    let mut dns: Dns = OutsideZone
+    if let Some(name) = view own {
+        let (take goal, take said) = own_goal(s, app, name)
+        list.push(mut goals, (clone(name), take goal))
+        dns = take said
+        let _ = map.remove(mut s.absent, name)
+    }
+    let held: List[String] = match map.get(s.held_by, app.place) {
+        Some(found) => clone(found),
+        None => list.new(),
+    }
+    for name in held {
+        if own == Some(clone(name)) {
+            continue
+        }
+        let since = match map.get(s.absent, name) {
+            Some(at) if app.whole => at,
+            Some(_) | None => now,
+        }
+        map.insert(mut s.absent, clone(name), since)
+        let left = app.removed || now >= std.clock.deadline_after_ms(since, ABSENT_MS)
+        let goal: Goal = if left {
+            Point(list.new())
+        } else {
+            Stay
+        }
+        list.push(mut goals, (clone(name), take goal))
+    }
+    stand(mut s, app, own, dns)
+    let mut out: Turn = Quiet
+    for (name, goal) in goals {
+        if is_paused(s, name, now) {
+            continue
+        }
+        if !check && own == Some(clone(name)) && only_confirms(s, name, goal, now) {
+            out = Check
+            continue
+        }
+        if advance(mut s, mut db, app.place, name, goal) {
+            list.push(mut s.queue, app.place)
+            return Acted
+        }
+    }
+    take out
+}
 
-pub type DrainEffect =
-    Persist(Withdrawal)
-    | Withdraw(Ip)
-    | Disarm(Ip)
-    | AwaitChange(certs.DnsChange)
-    | Report(Status)
-    | Finish(bool)
+fn only_confirms(s: State, name: String, goal: Goal, now: u64) -> bool {
+    let (Some(n), Point(targets)) = (map.get(s.names, name), view goal) else {
+        return false
+    }
+    if list.len(n.record.addresses) != list.len(targets) {
+        return false
+    }
+    if let Publish(_) = next(n, goal, now) {
+        true
+    } else {
+        false
+    }
+}
 
-fn resumed(known: List[AddressDrain], addresses: List[Ip]) -> List[AddressDrain] {
-    let mut out: List[AddressDrain] = list.with_capacity(list.len(addresses))
-    for ip in addresses {
-        let mut step: AddressStep = Unsent
-        for d in known {
-            if d.ip == ip {
-                step = clone(d.step)
+/// The names with an address of this host that a resolver may still answer.
+pub fn names_at(s: State, node: u64) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (name, n) in s.names {
+        for a in n.record.addresses {
+            if a.node == node {
+                list.push(mut out, clone(name))
                 break
             }
         }
-        list.push(mut out, AddressDrain(ip, step: take step))
     }
-    out
+    std.list.sort_ordered(mut out)
+    take out
 }
 
-/// The record that covers a crash during the sends: an unsent address may have been sent.
-fn intent(steps: List[AddressDrain]) -> Withdrawal {
-    let mut out: List[AddressDrain] = list.with_capacity(list.len(steps))
-    for a in steps {
-        let step: AddressStep = if let Unsent = a.step {
-            Started
-        } else {
-            clone(a.step)
-        }
-        list.push(mut out, AddressDrain(ip: a.ip, step: take step))
+fn is_at_rest(name: AppName) -> bool {
+    match name.dns {
+        Points | AliasOf(_) | ByHand => is_usable(name.web),
+        OutsideZone | Moving | Waits(_) | NoAddress | TakenBy(_) | Troubled(_) => false,
     }
-    Underway(take out)
 }
 
-fn has_unsent(steps: List[AddressDrain]) -> bool {
-    for a in steps {
-        if let Unsent = a.step {
-            return true
-        }
-    }
-    false
-}
-
-fn joined(take done: List[AddressDrain], take rest: List[AddressDrain]) -> List[AddressDrain] {
-    let mut all = take done
-    for take a in rest {
-        list.push(mut all, take a)
-    }
-    all
-}
-
-fn send(
-    take done: List[AddressDrain],
-    take steps: List[AddressDrain],
-    mut out: List[DrainEffect],
-) -> Drain {
-    let mut before = take done
-    let mut current: Option[AddressDrain] = None
-    let mut rest: List[AddressDrain] = list.new()
-    for take a in steps {
-        if current != None {
-            list.push(mut rest, take a)
-            continue
-        }
-        match a.step {
-            Unsent => {
-                current = Some(take a)
-            },
-            Started => {
-                current = Some(take a)
-            },
-            Awaiting(..) | Gone => list.push(mut before, take a),
-        }
-    }
-    let Some(take now) = take current else {
-        return wait(list.new(), take before, false, mut out)
-    }
-    list.push(mut out, Withdraw(now.ip))
-    Sending(done: take before, current: take now, rest: take rest)
-}
-
-fn wait(
-    take done: List[AddressDrain],
-    take steps: List[AddressDrain],
-    erred: bool,
-    mut out: List[DrainEffect],
-) -> Drain {
-    let mut before = take done
-    let mut current: Option[(Ip, certs.DnsChange)] = None
-    let mut rest: List[AddressDrain] = list.new()
-    for take a in steps {
-        if current != None {
-            list.push(mut rest, take a)
-            continue
-        }
-        if let Awaiting(change) = a.step {
-            current = Some((a.ip, clone(change)))
-        } else {
-            list.push(mut before, take a)
-        }
-    }
-    let Some((ip, take change)) = take current else {
-        return save(take before, erred, mut out)
-    }
-    list.push(mut out, AwaitChange(clone(change)))
-    Waiting(done: take before, ip, change: take change, rest: take rest, erred)
-}
-
-fn save(take steps: List[AddressDrain], erred: bool, mut out: List[DrainEffect]) -> Drain {
-    let mut gone = true
-    for a in steps {
-        gone = gone && a.step == Gone
-    }
-    let record: Withdrawal = if gone {
-        Synced
-    } else {
-        Underway(take steps)
-    }
-    list.push(mut out, Persist(clone(record)))
-    Saving(record: take record, erred)
-}
-
-fn finish(mut out: List[DrainEffect], take state: Status, ok: bool) -> Drain {
-    list.push(mut out, Report(take state))
-    list.push(mut out, Finish(ok))
-    Idle
-}
-
-pub fn turn(take drain: Drain, input: DrainInput) -> (Drain, List[DrainEffect]) {
-    let mut out: List[DrainEffect] = list.new()
-    let next: Drain = match input {
-        Start(known, addresses) => match known {
-            Some(Recorded(Synced)) => finish(mut out, Withdrawn, true),
-            Some(Recorded(Underway(recorded))) => {
-                let steps = resumed(recorded, addresses)
-                if has_unsent(steps) {
-                    list.push(mut out, Persist(intent(steps)))
-                    PersistingIntent(take steps)
-                } else {
-                    send(list.new(), take steps, mut out)
-                }
-            },
-            None | Some(Seen(..) | Recorded(..)) => {
-                let steps = if let Some(Seen(seen)) = known {
-                    resumed(seen, addresses)
-                } else {
-                    resumed(list.new(), addresses)
-                }
-                list.push(mut out, Persist(intent(steps)))
-                PersistingIntent(take steps)
-            },
-        },
-        Persisted(ok) => match take drain {
-            PersistingIntent(take steps) => if ok {
-                send(list.new(), take steps, mut out)
+/// How many names Apps have, and the first `most` of them, those that need a look first.
+pub fn standing(s: State, most: u64) -> (u64, List[AppName]) {
+    let mut total = 0u64
+    let mut busy: List[AppName] = list.new()
+    let mut calm: List[AppName] = list.new()
+    for (_, names) in s.standing {
+        total += list.len(names)
+        for name in names {
+            if is_at_rest(name) {
+                list.push(mut calm, clone(name))
             } else {
-                finish(mut out, IntentFailed, false)
-            },
-            Saving(record, erred) => if !ok {
-                finish(mut out, IntentFailed, false)
-            } else if erred {
-                list.push(mut out, Finish(false))
-                Idle
-            } else if record == Synced {
-                finish(mut out, Withdrawn, true)
-            } else {
-                finish(mut out, Withdrawing, false)
-            },
-            Idle
-                | Sending(..)
-                | Waiting(..) => fail("drain: a Store answer with no write outstanding"),
-        },
-        Answered(reply) => {
-            let Sending(done: take done, current: take current, rest: take rest) = take drain else {
-                fail("drain: a provider answer with no withdrawal outstanding")
-            }
-            let mut before = take done
-            let ip = current.ip
-            match reply {
-                Accepted(change) => {
-                    list.push(mut out, Disarm(ip))
-                    list.push(mut before, AddressDrain(ip, step: Awaiting(clone(change))))
-                    send(take before, take rest, mut out)
-                },
-                Absent(elapsed) => {
-                    let step: AddressStep = if elapsed {
-                        Gone
-                    } else {
-                        Started
-                    }
-                    list.push(mut before, AddressDrain(ip, step: take step))
-                    send(take before, take rest, mut out)
-                },
-                Refused(error) => {
-                    let step: AddressStep = if current.step == Started || reply_lost(error) {
-                        Started
-                    } else {
-                        Unsent
-                    }
-                    list.push(mut before, AddressDrain(ip, step: take step))
-                    list.push(mut out, Report(WithdrawFailed(clone(error))))
-                    save(joined(take before, take rest), true, mut out)
-                },
-            }
-        },
-        Awaited(result) => {
-            let Waiting(
-                done: take done,
-                ip,
-                change: take change,
-                rest: take rest,
-                erred: failed,
-            ) = take drain else {
-                fail("drain: a change status with no wait outstanding")
-            }
-            let mut before = take done
-            let mut erred = failed
-            let step: AddressStep = match result {
-                Ok(InSync) => Gone,
-                Ok(Pending) => Awaiting(take change),
-                Error(error) => {
-                    if !erred {
-                        list.push(mut out, Report(WithdrawFailed(clone(error))))
-                        erred = true
-                    }
-                    Awaiting(take change)
-                },
-            }
-            list.push(mut before, AddressDrain(ip, step: take step))
-            wait(take before, take rest, erred, mut out)
-        },
-    }
-    (take next, take out)
-}
-
-/// Returns false while withdrawal is incomplete; keep the node Serving until true.
-pub fn before_drain(mut s: State, mut db: store.Db, node: u64) -> bool waits {
-    let Some(i) = edge_index(s, node) else {
-        return true
-    }
-    let known: Option[Known] = match map.get(s.known, node) {
-        Some(found) => Some(clone(found)),
-        None => None,
-    }
-    let clock = certs.address_clock(s.provider)
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 3500u64))
-    let mut drain: Drain = Idle
-    let mut input: DrainInput = Start(take known, clone(s.edges[i].addresses))
-    loop {
-        let (take next, take effects) = turn(take drain, input)
-        drain = take next
-        let mut answer: Option[DrainInput] = None
-        for effect in effects {
-            match effect {
-                Persist(record) => {
-                    answer = Some(Persisted(remember(mut s, mut db, node, Some(clone(record)))))
-                },
-                Withdraw(ip) => {
-                    let began = std.clock.boot_ns(clock)
-                    let result = certs.set_address(s.provider, s.name, ip, false, until)
-                    count_wait(mut s.waited, clock, began)
-                    let reply = match take result {
-                        Ok(Some(take change)) => Accepted(take change),
-                        Ok(None) => Absent(settled(mut s, ip, host.mono_ns(clock))),
-                        Error(take error) => Refused(take error),
-                    }
-                    answer = Some(Answered(take reply))
-                },
-                Disarm(ip) => {
-                    let _ = map.remove(mut s.settling, ip)
-                },
-                AwaitChange(change) => {
-                    let began = std.clock.boot_ns(clock)
-                    let result = certs.await_change(s.provider, clone(change), until)
-                    count_wait(mut s.waited, clock, began)
-                    answer = Some(Awaited(take result))
-                },
-                Report(state) => map.insert(mut s.status, node, clone(state)),
-                Finish(ok) => return ok,
+                list.push(mut busy, clone(name))
             }
         }
-        let Some(take fed) = take answer else {
-            fail("drain: a turn asked nothing of the shell")
-        }
-        input = take fed
     }
-}
-
-/// Ends the withdrawal of a node, so the pump publishes its addresses again while it serves.
-pub fn after_drain(mut s: State, mut db: store.Db, node: u64) -> bool waits {
-    !is_recorded(s, node) || remember(mut s, mut db, node, None)
-}
-
-pub fn pump(mut s: State, hub: host_links.HostLinks, clock: Clock) waits {
-    let count = list.len(s.edges)
-    let now = host.mono_ns(clock)
-    if count == 0u64 || now < s.next {
-        return
+    let order_of = scoped fn(a: AppName, b: AppName) -> Order {
+        order.cmp((a.web.place, clone(a.web.name)), (b.web.place, clone(b.web.name)))
     }
-    for _ in 0 .. count {
-        let i = s.cursor
-        s.cursor = (i + 1u64) % count
-        let node = s.edges[i].node
-        let Some(member) = host_links.member(hub, node) else {
-            continue
-        }
-        let current = status(s, node)
-        let health = host_links.health(hub, node)
-        if member.status == Serving && health == Healthy && !is_recorded(s, node) {
-            if let Published = current {
-                continue
-            }
-            let _ = steer(mut s, i, true)
-        } else if member.status == Draining || member.status == Revoked || health == Suspect {
-            if is_recorded(s, node) {
-                continue
-            }
-            if let Withdrawn = current {
-                continue
-            }
-            let _ = steer(mut s, i, false)
-        } else {
-            continue
-        }
-        s.next = std.clock.deadline_after_ms(host.mono_ns(clock), 200u64)
-        return
+    std.list.sort(mut busy, order_of)
+    std.list.sort(mut calm, order_of)
+    for take name in calm {
+        list.push(mut busy, take name)
     }
+    list.truncate(mut busy, most)
+    (total, take busy)
 }
