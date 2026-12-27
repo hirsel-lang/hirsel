@@ -63,6 +63,7 @@ extern uint8_t hirsel_core_cancel_visible(Word);
 extern uint8_t hirsel_core_task_drop(Word, Word);
 extern const char *hirsel_core_memory_report(Word *);
 extern Word hirsel_core_shared_local(Word, Word, Word, Word);
+extern void hirsel_core_shared_pending(Word);
 
 static Word N;
 static Word bytes[] = {0, 0, 1, 1};
@@ -835,11 +836,59 @@ static void closed_after_last_item(Word ctx) {
     } while (closing.sent);
     assert(at > 8 && !sigaction(SIGTRAP, &old, NULL));
 }
+
+static struct { Word ctx, at, steps, locks, second; Channel c; bool held, freed; } freeing;
+
+// Runs after each instruction of a send that waits for room. A note to its unit ends every
+// wait early. At the chosen step two slots come free, as another core could free them.
+static void free_between(int signal) {
+    (void)signal;
+    if (freeing.freed) return;
+    bool held = __atomic_load_n((Word *)(freeing.c.sender + 64), __ATOMIC_ACQUIRE);
+    if (held && !freeing.held && ++freeing.locks == 2) freeing.second = freeing.steps;
+    freeing.held = held;
+    if (held) return;
+    hirsel_core_shared_pending(freeing.ctx);
+    if (freeing.steps++ < freeing.at && freeing.locks < 3) return;
+    freeing.freed = true;
+    for (Word i = 1, got; i < 3; ++i) {
+        receive(freeing.ctx, freeing.c, &got);
+        assert(got == i);
+    }
+}
+
+// The item of a waiting send arrives once, wherever the room comes free between a wait that
+// ended early and the next. The send takes the ring lock to queue, after a wait, and to queue
+// again. The first round finds the second lock, and the others start a little ahead of it.
+static void freed_between_waits(Word ctx) {
+    struct sigaction step = {.sa_handler = free_between}, old;
+    assert(!sigaction(SIGTRAP, &step, &old));
+    Word at = UINT64_MAX, rounds = 0;
+    do {
+        memset(&freeing, 0, sizeof freeing);
+        freeing.ctx = ctx, freeing.at = at;
+        freeing.c = hirsel_core_conn_new(ctx, 2, 0, plain_row, 8, 0);
+        assert(freeing.c.sender);
+        for (Word i = 1; i < 3; ++i) post(ctx, freeing.c, &i);
+        __asm__ volatile("pushfq; orl $256, (%%rsp); popfq" ::: "cc", "memory");
+        Transfer t = hirsel_core_conn_send(ctx, freeing.c.sender, (Word[]){3}, 0, true);
+        __asm__ volatile("pushfq; andl $-257, (%%rsp); popfq" ::: "cc", "memory");
+        assert(freeing.freed && !t.kind && !t.status);
+        Word got = 0;
+        receive(ctx, freeing.c, &got);
+        assert(got == 3);
+        assert(hirsel_core_conn_receive(ctx, freeing.c.receiver, &got, 0, false).first == 3);
+        close_pair(ctx, freeing.c);
+        at = rounds++ ? at + 1 : freeing.second - 64;
+    } while (rounds == 1 || freeing.locks < 3);
+    assert(rounds > 65 && !sigaction(SIGTRAP, &old, NULL));
+}
 #endif
 
 static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
 #if defined __x86_64__ && !defined __SANITIZE_THREAD__
     closed_after_last_item(ctx);
+    freed_between_waits(ctx);
 #endif
     (void)config;
     (void)out;
