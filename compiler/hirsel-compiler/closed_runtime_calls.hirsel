@@ -1,10 +1,10 @@
 // Members the runtime itself serves: telemetry, launch arguments, the
-// environment, shared secrets and checksums. A telemetry record is copied out field by field,
-// because its bytes are packed in declaration order and a layout's are not.
+// environment, shared secrets, checksums and signature verification. Copy telemetry
+// records field by field because their bytes are packed in declaration order.
 const RECORD_BYTES: u64 = 240
 
 // Each formal is a word `w`, the grant `a` of Args or `e` of Env, a u32 `s`, or a lent
-// `r` or writable `m` pointer. An operation over words alone has its row in
+// `r` or writable `m` pointer. A `b` result is boolean. Word-only operations live in
 // `source.recipe_operations`.
 fn runtime_form(op: u8) -> Option[(String, String)] {
     match op {
@@ -13,6 +13,7 @@ fn runtime_form(op: u8) -> Option[(String, String)] {
         67 | 151 => Some(("srw", "s")),
         131 => Some(("srw", "")),
         133 => Some(("wsrw", "")),
+        138 => Some(("rrr", "b")),
         210 => Some(("er", "rw")),
         _ => None,
     }
@@ -63,10 +64,10 @@ fn runtime_member_signature(
                 mut data,
                 0u8,
                 0,
-                if k == b'w' {
-                    9
-                } else {
-                    8
+                match k {
+                    b'w' => 9,
+                    b'b' => 0,
+                    _ => 8,
                 },
             )
         }
@@ -83,6 +84,7 @@ type RuntimeMember: plain + key =
     | Variable
     | SharedSecret
     | Checksum(u8)
+    | Mldsa65Verify
     | RootLimit
     | StepsLeft
     | MeasuredSteps
@@ -113,6 +115,7 @@ fn runtime_member(
     let (q, n) = check.intrinsic_member(m, f)?
     match (check.token_text(m, q), check.token_text(m, n)) {
         ("secret", "share") => Some(SharedSecret),
+        ("mldsa65", "verify") => Some(Mldsa65Verify),
         ("crc32c", "update") => Some(Checksum(67)),
         ("crc32", "update_bytes") => Some(Checksum(151)),
         ("runtime", "root_limit") => Some(RootLimit),
@@ -138,7 +141,7 @@ fn runtime_checksum(
                     | closed.ArgumentAt
                     | closed.Variable
                     | closed.SharedSecret
-                    | closed.Checksum(..)
+                    | closed.Mldsa65Verify
                     | closed.RootLimit
                     | closed.StepsLeft
                     | closed.MeasuredSteps,
@@ -160,6 +163,38 @@ fn runtime_member_call(
         return measured_steps(m, c, ids, mut w, args, ty, output)
     }
     let mark = list.len(w.owned_text)
+    if member == Mldsa65Verify {
+        // The provider borrows the three headers until the call returns.
+        let mut headers: List[u32] = ir.empty_list()
+        let mut rows: List[u32] = ir.empty_list()
+        for k in check.low(args) .. check.high(args) {
+            let x = m.args[k].value
+            let row = declared_row(c, ids, operand_type(c, ids, x))?
+            let ptr = lent_operand(m, c, ids, mut w, x, row)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            ir.push(mut rows, row)
+            ir.push(mut headers, ptr)
+        }
+        // ML7 charges one call, weight 1024 and ceil(message bytes / 32), even for a
+        // malformed key or signature. Admission checks this exact length and charge.
+        let at = place(mut w, 1, headers[1], Some(1), types.U64)?
+        let n = read(mut w, at, types.U64)?
+        row_steps(mut w, ids, n, 5, 1025)?
+        let valid = register(mut w, types.BOOL)?
+        let callee = pointer_callee(138, LayoutRow(rows[0]), LayoutRow(rows[1]), LayoutRow(rows[2]))
+        let fail = failure(mut w)
+        emit_call_form(
+            mut w,
+            take callee,
+            [value_arg(headers[0]), value_arg(headers[1]), value_arg(headers[2])],
+            [valid],
+            fail,
+        )
+        release_text(mut w, mark)
+        return Ok(valid)
+    }
     let mut v: List[u32] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
         ir.push(mut v, operand(m, c, ids, mut w, m.args[k].value)?)
@@ -209,7 +244,7 @@ fn runtime_member_call(
         },
         RootLimit => word_query(mut w, 202)?,
         StepsLeft => word_query(mut w, 154)?,
-        MeasuredSteps => return Error(Layout(ty)),
+        MeasuredSteps | Mldsa65Verify => return Error(Layout(ty)),
     }
     release_text(mut w, mark)
     Ok(out)
