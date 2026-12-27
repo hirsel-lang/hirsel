@@ -88,5 +88,5 @@ instances. No guest instructions execute in that window.
 is vendored unmodified under `third_party/wasm3` with its MIT license.
 The driver calls `m3_CompileModule` before execution, including the indirect
 callees. Clang uses wasm3's musttail dispatch. GCC is a separate engine.
-Both use the project's Linux x86-64 native release flags
-`-O3 -Wfatal-errors -fomit-frame-pointer -fno-stack-check -fno-stack-protector -fno-asynchronous-unwind-tables -march=native`.
+Both use the project's Linux x86-64 release flags
+`-O3 -Wfatal-errors -fomit-frame-pointer -fno-stack-check -fno-stack-protector -fno-asynchronous-unwind-tables -march=x86-64-v3`. Hirsel also targets `x86-64-v3`.

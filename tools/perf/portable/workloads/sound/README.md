@@ -33,7 +33,8 @@ the C code relies on fixed buffer dimensions.
 
 The [miniaudio 0.11.22 header](https://github.com/mackron/miniaudio/tree/350784a9467a79d0fa65802132668e5afbcf3777)
 is unmodified under the [public domain option](third_party/miniaudio/LICENSE).
-The native build uses GCC -O3 -march=native with SSE2 and AVX2 enabled.
+The native build uses GCC -O3 -march=x86-64-v3 with SSE2 and AVX2 enabled. Hirsel targets
+`x86-64-v3` for the comparison, while the scalar control remains unchanged.
 The scalar control uses -O3 -fno-tree-vectorize. Both disable contraction.
 HRTF and reverb are our own C references, independent of miniaudio.
 

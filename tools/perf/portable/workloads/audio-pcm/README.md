@@ -46,7 +46,7 @@ from [SciPy 1.14.1](https://github.com/scipy/scipy/tree/92d2a8592782ee19a1161d0b
 under its [BSD license](third_party/scipy/LICENSE). `peer.c` designs the filter and converts samples,
 using SIMD for the encoder.
 
-Both builds use GCC `-O3 -fopenmp-simd -ffp-contract=off`. `native` adds `-march=native`. `sse2` stays
-on baseline x86-64, the instruction set the Hirsel compiler targets, so the difference between the
-two is what wider vectors are worth. All three engines refuse nonfinite samples. Hirsel also checks
+Both builds use GCC `-O3 -fopenmp-simd -ffp-contract=off`. `native` uses `-march=x86-64-v3`. `sse2` stays
+on baseline x86-64. Hirsel now targets x86-64-v3 for the main row, while the sse2 control remains
+baseline so the difference between the controls is what wider vectors are worth. All three engines refuse nonfinite samples. Hirsel also checks
 array bounds and integer overflow.

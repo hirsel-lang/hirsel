@@ -58,6 +58,7 @@ also covers the port. The driver includes modes.c for the static mode and
 vq.c for its private mask helper. Both builds use GCC -O3 with variable-length
 stack arrays and release assertions. The scalar oracle omits x86 intrinsics
 and adds `-ffp-contract=off -fno-tree-vectorize`. The x86 engine uses
-`-march=native`, selecting the upstream SSE and AVX2 paths at compile time.
+`-march=x86-64-v3`, selecting the upstream SSE and AVX2 paths at compile time. Hirsel targets
+`x86-64-v3` for the comparison, while the scalar oracle remains unchanged.
 Hirsel checks array indices and ordinary integer arithmetic. C uses the
 upstream pointer and integer operations without those checks.

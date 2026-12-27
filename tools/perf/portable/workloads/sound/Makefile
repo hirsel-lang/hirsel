@@ -13,7 +13,7 @@ all: native scalar
 	done; done
 
 native: $(src)
-	gcc $(flags) -march=native "$<" -lcrypto -lm -o $@
+	gcc $(flags) -march=x86-64-v3 "$<" -lcrypto -lm -o $@
 
 scalar: $(src)
 	gcc $(flags) -fno-tree-vectorize -DSCALAR "$<" -lcrypto -lm -o $@

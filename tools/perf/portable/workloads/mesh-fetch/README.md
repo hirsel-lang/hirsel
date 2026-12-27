@@ -7,8 +7,9 @@ peer. The driver uses
 at the root in its manifest. The peer is
 [meshoptimizer](https://github.com/zeux/meshoptimizer/tree/67a14bf4845963b35b67f857234ab3baf62260d9)
 under its [license](third_party/meshoptimizer/LICENSE.md), built with G++
-`-O3 -DNDEBUG -march=x86-64-v3`. Hirsel builds for baseline x86-64 and picks AVX2
-only inside its runtime's byte copy.
+`-O3 -DNDEBUG -march=x86-64-v3`. Hirsel targets `x86-64-v3` for the measured row. It also
+picks AVX2 at run time inside its byte copy, so the earlier baseline build remains documented as a
+separate baseline result rather than being hidden.
 
 `dedup` rows merge equal 32-byte vertices, rewrite the indices and copy the kept
 vertices. The peer calls `generateVertexRemap`, `remapVertexBuffer` and

@@ -10,7 +10,7 @@ all: native sse2
 	./native generate 48000 2 0 > 48-2.pcm
 
 native: $(src)
-	gcc $(flags) -march=native "$<" -lm -o $@
+	gcc $(flags) -march=x86-64-v3 "$<" -lm -o $@
 
 sse2: $(src)
 	gcc $(flags) "$<" -lm -o $@

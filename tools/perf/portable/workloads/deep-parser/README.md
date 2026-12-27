@@ -21,7 +21,7 @@ than the `regex` workload, and one lock cannot hold both.
 The peer is [tree-sitter](https://github.com/tree-sitter/tree-sitter/tree/da6fe9beb4f7f67beb75914ca8e0d48ae48d6406)
 v0.25.10. `third_party/tree-sitter` holds its runtime library, unmodified and without the Wasm
 headers, under the [MIT licence](third_party/tree-sitter/LICENSE). It is built with GCC
-`-O3 -DNDEBUG -march=x86-64-v3 -std=c11`. `grammar/parser.c` is its generated parser (ABI 15), and
+`-O3 -DNDEBUG -march=x86-64-v3 -std=c11`. Hirsel also targets `x86-64-v3`. `grammar/parser.c` is its generated parser (ABI 15), and
 the package's `exprcfg` module holds the same tables.
 
 ## Oracle
