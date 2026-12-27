@@ -100,11 +100,10 @@
     cmp \count, 32
     je .Lcopy_done\@
     lea r10, [\source + \count - 32]
-    lea r11, [\destination + \count - 32]
     movups xmm0, [r10]
     movups xmm1, [r10 + 16]
-    movups [r11], xmm0
-    movups [r11 + 16], xmm1
+    movups [\destination + \count - 32], xmm0
+    movups [\destination + \count - 16], xmm1
     jmp .Lcopy_done\@
 .Lcopy_small\@:
     cmp \count, 16
@@ -114,11 +113,18 @@
     cmp \count, 16
     je .Lcopy_done\@
     lea r10, [\source + \count - 16]
-    lea r11, [\destination + \count - 16]
     movups xmm0, [r10]
-    movups [r11], xmm0
+    movups [\destination + \count - 16], xmm0
     jmp .Lcopy_done\@
 .Lcopy_bytes\@:
+    cmp \count, 8
+    jb .Lcopy_short\@
+    mov r10, [\source]
+    mov [\destination], r10
+    mov r10, [\source + \count - 8]
+    mov [\destination + \count - 8], r10
+    jmp .Lcopy_done\@
+.Lcopy_short\@:
     test \count, \count
     je .Lcopy_done\@
 .Lcopy_byte\@:
