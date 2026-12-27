@@ -3582,7 +3582,9 @@ remains a dedicated process.
 - **Preview and registration.** `RegisterAsk` and `BeginAsk` reject self or empty anchors,
   unregistered or retiring hard anchors on the host, and any `RequireSamePackHost` edge where
   either endpoint resolves to `Process` (including recorded groups) or where the subject and
-  anchor have distinct resolved `runner.ResolvedRoom` (`PoolId`) values (`InvalidClass`).
+  anchor have distinct resolved `runner.ResolvedRoom` (`PoolId`) values (`InvalidClass`). A
+  group with its own memory limit has its own pool, so this edge needs both groups in one
+  tenant and neither stating a limit. The refusal says so. A deploy is checked with the limit it asks for.
 - **Start, placement forwarding and move acceptance.** Before launching a serving child,
   forwarding `PlacementAsk`, issuing a `PlaceWant`, or accepting a Fleet assignment/move order,
   the Catalog re-checks hard-edge compatibility against the resolved `runner.ResolvedRoom` and
@@ -4575,8 +4577,12 @@ must also fit the host's `capacity_bytes` beside what other groups plan, checked
 admission and again before the cutover order. Such a deploy always restarts the Place: OLD
 stops before NEW starts, NEW opens the same Store, and no live handover is used. NEW's
 Preview and Prepare helpers run under NEW's memory. A packed Place's worker process holds
-the limit. One left idle by OLD is ended when NEW asks for another limit. A worker that other
-Places still use, in a pool an operator shares, keeps the limit it started with. A deploy that does not install keeps
+the limit. A packed group whose release states a memory limit has a pool of its own, so its
+worker runs no other group and holds exactly that limit. OLD leaves the worker idle, and
+it is ended when NEW asks for another limit. The groups of a tenant that state no limit share
+the tenant's pool. Created Places run in the pool their class line selects. Its worker keeps the limit
+it was started with while any Place runs in it, so a class whose Places each need their own limit
+selects `Process`. A deploy that does not install keeps
 OLD's memory and arguments, and a rollback proposes those of the release it names. The
 name, tenant, trust, listeners, recording, Fronts, affinity and network allowances of an
 installed group stay fixed. A deploy that changes one is `Error(Conflict)`, naming each
