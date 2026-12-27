@@ -811,7 +811,7 @@ object keys and a final newline. The writer omits the optional hooks field when 
 | Field | Contents |
 | --- | --- |
 | `version` | Integer `2`. |
-| `launch` | `digest`, `target`, `n_place`, and `revision` from Describe. |
+| `launch` | `digest`, `target`, `n_place`, and `revision` from Describe. A serving Place whose release ships assets adds the byte array `deployment`. |
 | `tables` | Declared collections in Describe order. Each has `name`, `id`, `owner`, and `kind` (`table`, `index`, `cell`, `log`, `blobs`, or `seqtable`). |
 | `entries` | Exported entries in registration order. |
 | `hooks` (optional) | Registered session hooks in role order, connect then disconnect when both exist. Each has `role` (`connect` or `disconnect`), byte-array `identity` and `revision`, and decimal-string u64 `byte_limit` and `step_limit`. |
@@ -1408,13 +1408,15 @@ SERVER, the CLI fetches the v2 manifest published alongside the WebSocket
 ingress at the HTTP path with `/manifest.json` appended. A serving Place's
 Front answers `GET` and `HEAD /hirsel/manifest.json` with the manifest of its
 activated release: what `hirsel sdk json` writes for that source, with the
-serving image's `launch` fields. Before the Store is activated it answers 503. `hirsel dev` serves the same path from
+serving image's `launch` fields. When the release ships assets, `launch.deployment` also
+names the deployment digest that Welcome carries. Before the Store is activated it answers 503. `hirsel dev` serves the same path from
 the active generation's Describe. The Frame codec
 is the same one the SDK uses, from the checked-in Runner frame schema. Before sending a Call, the CLI
 checks two things:
 
 - If Welcome names a launch digest, the digest, target and `n_place` must equal
-  the Describe's. Otherwise the CLI refuses and sends nothing more.
+  the Describe's. For a release that ships assets, the digest must equal the served
+  manifest's `launch.deployment` instead. Otherwise the CLI refuses and sends nothing more.
 - The Hello want carries the Describe's identity and fingerprints, and the
   server answers Placed per want. Gone means the server does not serve that
   identity with those fingerprints, and the CLI refuses without sending the
