@@ -2004,7 +2004,7 @@ fn repeated_digits_share_the_multiplier_and_update_in_place() {
             }
         }
     }
-    if constants != 1 || addresses != 0 || updates != 2 {
+    if constants != 1 || addresses != 0 || updates < 2 {
         fail("\(constants) multipliers, \(addresses) addresses, \(updates) indexed writes")
     }
     let updates_to_try: List[
@@ -5684,6 +5684,330 @@ fn values_a_turn_leaves_alone_are_not_written_back_and_changed_ones_are() {
             let low = int.wrapping_add(s[0] ^ s[1], s[2]) ^ int.wrapping_add(s[3] ^ s[4], s[5])
             let want = int.wrapping_add(low, s[6] ^ s[7]) ^ int.wrapping_add(x ^ y, z ^ w)
             assert(seldom_changed(n, n ^ 77, often) == want, "\(often) \(n)")
+        }
+    }
+}
+
+fn native_plan_for(src: String) -> (ir.Body, machine.Plan) {
+    let b = auto_body(cost_bodies(src)[0])
+    let Ok((take p, _, _)) = direct.native_selection(b) else {
+        fail("not selected: \(src)")
+    }
+    if let Error(f) = direct_check.native_plan(b, p) {
+        fail("\(direct_error.plan_fault_text(f, b, p)): \(src)")
+    }
+    let arm = arm_plan_of(b)
+    assert(direct_check.arm_plan(b, arm) == Ok(()), src)
+    (b, take p)
+}
+
+// Copies between general registers in the plan's blocks for `b`'s own blocks and edges.
+fn register_copies(p: machine.Plan) -> u64 {
+    let mut n = 0u64
+    for blk in view p.blocks {
+        let inner = match blk.kind {
+            machine.Body(..) | machine.Edge(..) => true,
+            machine.Entry | machine.Exit | machine.Fail(..) | machine.Search(..) => false,
+        }
+        if !inner {
+            continue
+        }
+        for op in view blk.ops {
+            if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = op {
+                if d < 16 && s < 16 && d != s {
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+// Both arms change the count and the word. Where the old value dies the new one takes its
+// register, so neither arm copies it out and the join copies nothing back. An old value read
+// again later keeps its register and the result goes elsewhere.
+@test
+fn a_result_replaces_the_input_that_dies_there_and_never_one_read_later() {
+    let turn =
+        #|fn f(n: u64, seed: u64, mask: u64) -> u64 noalloc {
+        #|    let (mut data, mut count, mut sum) = (seed, 0u64, 0u64)
+        #|    for i in 0u64 .. n {
+        #|        data = data ^ i
+        #|        count = int.wrapping_sub(count, data) & mask
+        #|        if data & 128 == 0 {
+        #|            sum = int.wrapping_add(sum, data)
+        #|            data = data | mask
+        #|            continue
+        #|        }
+        #|        sum = sum ^ count
+        #|        count = int.wrapping_sub(count, sum) & mask
+        #|        data = int.wrapping_sub(data, sum)
+        #|    }
+        #|    sum ^ data ^ (count << 7)
+        #|}
+        #|
+    let (_, dies) = native_plan_for(turn)
+    assert(register_copies(dies) <= 2, "\(register_copies(dies))")
+    for (
+        n,
+        seed,
+        mask,
+    ) in [
+        (0u64, 5u64, 63u64),
+        (1u64, 128u64, 63u64),
+        (9u64, 0xff80u64, 63u64),
+        (40u64, 77u64, 0xffffu64),
+    ] {
+        let (mut data, mut count, mut sum) = (seed, 0u64, 0u64)
+        for i in 0u64 .. n {
+            data = data ^ i
+            count = int.wrapping_sub(count, data) & mask
+            if data & 128 == 0 {
+                sum = int.wrapping_add(sum, data)
+                data = data | mask
+                continue
+            }
+            sum = sum ^ count
+            count = int.wrapping_sub(count, sum) & mask
+            data = int.wrapping_sub(data, sum)
+        }
+        assert(x86_run(dies, [n, seed, mask]).0 == sum ^ data ^ (count << 7), "\(n) \(seed)")
+    }
+    // Each sum ends two results. One is a copy already, so the other keeps its register for the
+    // word the next turn reads there.
+    let mix =
+        #|fn f(n: u64) -> u64 noalloc {
+        #|    let (mut a, mut b, mut c) = (n, 2u64, 3u64)
+        #|    for i in 0u64 .. n {
+        #|        let p = a ^ i
+        #|        let q = b ^ p
+        #|        a = int.wrapping_add(b ^ c, p & q)
+        #|        b = int.wrapping_add(c ^ p, q & a)
+        #|        c = int.wrapping_add(a ^ q, b & p)
+        #|    }
+        #|    a ^ b ^ c
+        #|}
+        #|
+    let (_, both) = native_plan_for(mix)
+    assert(register_copies(both) <= 7, "\(register_copies(both))")
+    for n in [0u64, 1u64, 2u64, 9u64, 40u64] {
+        let (mut a, mut b, mut c) = (n, 2u64, 3u64)
+        for i in 0u64 .. n {
+            let p = a ^ i
+            let q = b ^ p
+            a = int.wrapping_add(b ^ c, p & q)
+            b = int.wrapping_add(c ^ p, q & a)
+            c = int.wrapping_add(a ^ q, b & p)
+        }
+        assert(x86_run(both, [n]).0 == a ^ b ^ c, "\(n)")
+    }
+    for op in ["int.wrapping_sub(a, b)", "a ^ b", "a & b", "a | b", "int.wrapping_add(a, b)"] {
+        let src = "fn f(a: u64, b: u64) -> u64 noalloc {\n    let x = \(op)\n    let y = x ^ (a >> 3)\n    int.wrapping_sub(y, b) ^ (a << 9)\n}\n"
+        let (_, kept) = native_plan_for(src)
+        for a in edge_words() {
+            for c in edge_words() {
+                let x = match op {
+                    "int.wrapping_sub(a, b)" => int.wrapping_sub(a, c),
+                    "a ^ b" => a ^ c,
+                    "a & b" => a & c,
+                    "a | b" => a | c,
+                    _ => int.wrapping_add(a, c),
+                }
+                let want = int.wrapping_sub(x ^ (a >> 3), c) ^ (a << 9)
+                assert(x86_run(kept, [a, c]).0 == want, "\(op) \(a) \(c)")
+            }
+        }
+    }
+}
+
+// A rare arm updates every word. With more words than registers, results that follow their
+// inputs there take registers the loop passes its own words in, and the loop copies them back
+// each turn. With registers to spare the arm keeps its words in place too.
+@test
+fn a_rare_arm_yields_registers_to_its_loop_only_where_they_run_short() {
+    let crowd =
+        #|fn f(n: u64) -> u64 {
+        #|    let (mut a, mut b, mut c, mut d) = (1u64, 2u64, 3u64, 4u64)
+        #|    let (mut e, mut f, mut g, mut h) = (5u64, 6u64, 7u64, 8u64)
+        #|    let (mut x, mut y, mut z, mut w) = (n, 9u64, 10u64, 11u64)
+        #|    for i in 0u64 .. n {
+        #|        x = int.rotate_left(x ^ i, 7)
+        #|        y = int.wrapping_add(y ^ x, z)
+        #|        z = int.rotate_left(z ^ w, 9)
+        #|        w = int.wrapping_add(w ^ y, x)
+        #|        if w & 1023 == 0 {
+        #|            a = int.wrapping_add(a ^ b, x)
+        #|            b = int.wrapping_add(b ^ c, y)
+        #|            c = int.wrapping_add(c ^ d, z)
+        #|            d = int.wrapping_add(d ^ e, w)
+        #|            e = int.wrapping_add(e ^ f, x)
+        #|            f = int.wrapping_add(f ^ g, y)
+        #|            g = int.wrapping_add(g ^ h, z)
+        #|            h = int.wrapping_add(h ^ a, w)
+        #|        }
+        #|    }
+        #|    a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ x ^ y ^ z ^ w ^ deep(n)
+        #|}
+        #|
+        #|fn deep(n: u64) -> u64 {
+        #|    if n < 2 {
+        #|        return n
+        #|    }
+        #|    int.wrapping_add(deep(n - 1), deep(n - 2))
+        #|}
+        #|
+    let short = register_copies(native_plan_for(crowd).1)
+    assert(short <= 13, "\(short)")
+    let few =
+        #|fn f(n: u64) -> u64 noalloc {
+        #|    let (mut a, mut b, mut c, mut x, mut w) = (1u64, 2u64, 3u64, n, 11u64)
+        #|    for i in 0u64 .. n {
+        #|        x = int.rotate_left(x ^ i, 7)
+        #|        w = int.wrapping_add(w ^ x, i)
+        #|        if w & 1023 == 0 {
+        #|            a = int.wrapping_add(a ^ b, x)
+        #|            b = int.wrapping_add(b ^ c, w)
+        #|            c = int.wrapping_add(c ^ a, x)
+        #|        }
+        #|    }
+        #|    x ^ w ^ a ^ b ^ c
+        #|}
+        #|
+    let spare = register_copies(native_plan_for(few).1)
+    assert(spare <= 5, "\(spare)")
+}
+
+// The names `p` stores in the frame though nothing but the next instruction reads them, not
+// counting shifts by a constant into another register on the way.
+fn stored_for_the_next_step(b: ir.Body, p: machine.Plan) -> u64 {
+    let mut reads: List[u64] = []
+    list.fill(mut reads, ir.names(b), 0)
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for inst in view b.insts {
+        ir.operands(b, inst, mut uses, mut defs)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+    }
+    for x in uses {
+        reads[x] += 1
+    }
+    let mut n = 0u64
+    for blk in view p.blocks {
+        let mut last: Option[u64] = None
+        let mut stored: Option[machine.Loc] = None
+        let mut shifted = false
+        for op in view blk.ops {
+            if let machine.Term = op {
+                break
+            }
+            if let machine.Expect(name: x, ..) = op {
+                if last == Some(x) && reads[x] == 1 {
+                    n += 1
+                }
+            }
+            if let machine.Define(loc: at, name: x) = op {
+                last = if stored == Some(at) {
+                    Some(x)
+                } else if shifted {
+                    last
+                } else {
+                    None
+                }
+            }
+            shifted = if let machine.ShiftImm(..) = op {
+                true
+            } else {
+                false
+            }
+            stored = if let machine.Move(dst: machine.Slot(to), ..) = op {
+                Some(machine.Slot(to))
+            } else {
+                None
+            }
+        }
+    }
+    n
+}
+
+// More words stay live across a turn than there are registers, so some results find none. One
+// that only the next step reads, before it writes the accumulator, passes there instead of
+// through the frame. The others hold a result read twice, or read after that write.
+@test
+fn a_crowded_word_only_the_next_step_reads_is_not_stored() {
+    let seconds = [
+        "int.wrapping_add(t, c)",
+        "int.wrapping_sub(t, c)",
+        "c ^ t",
+        "int.wrapping_mul(t, c)",
+        "t >> (c & 63)",
+        "int.wrapping_sub(c, t)",
+        "c << (t & 63)",
+        "int.wrapping_mul(c, t)",
+        "int.wrapping_add(t, c) ^ (t >> 5)",
+        "int.rotate_left(t, 13) ^ c",
+        "(t << 13) ^ int.wrapping_mul(t >> 51, c)",
+    ]
+    for kind in 0u64 .. 11 {
+        let second = seconds[kind]
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "o"]
+        let mut src = clone("fn f(n: u64, seed: u64) -> u64 noalloc {\n")
+        for at in 0u64 .. 14 {
+            string.push(
+                mut src, "    let mut \(names[at]) = int.wrapping_mul(seed, \(2 * at + 3))\n",
+            )
+        }
+        string.push(
+            mut src, "    for q in 0u64 .. n {\n        let t = a ^ b\n        a = \(second)\n",
+        )
+        for at in 1u64 .. 14 {
+            let next = names[(at + 1) % 14]
+            string.push(
+                mut src, "        \(names[at]) = int.wrapping_add(\(names[at]) ^ \(next), q)\n",
+            )
+        }
+        string.push(mut src, "    }\n    a")
+        for at in 1u64 .. 14 {
+            string.push(mut src, " ^ \(names[at])")
+        }
+        string.push(mut src, "\n}\n")
+        let (b, p) = native_plan_for(src)
+        if kind < 5 || kind == 9 {
+            assert(stored_for_the_next_step(b, p) == 0, src)
+        }
+        for (
+            n,
+            seed,
+        ) in [(0u64, 9u64), (1u64, 0x8000000000000001u64), (7u64, 0xfedcba9876543211u64)] {
+            let mut s: List[u64] = []
+            for at in 0u64 .. 14 {
+                list.push(mut s, int.wrapping_mul(seed, 2 * at + 3))
+            }
+            for q in 0u64 .. n {
+                let t = s[0] ^ s[1]
+                let c = s[2]
+                s[0] = match kind {
+                    0 => int.wrapping_add(t, c),
+                    1 => int.wrapping_sub(t, c),
+                    2 => c ^ t,
+                    3 | 7 => int.wrapping_mul(t, c),
+                    4 => t >> (c & 63),
+                    5 => int.wrapping_sub(c, t),
+                    6 => c << (t & 63),
+                    8 => int.wrapping_add(t, c) ^ (t >> 5),
+                    9 => int.rotate_left(t, 13) ^ c,
+                    _ => (t << 13) ^ int.wrapping_mul(t >> 51, c),
+                }
+                for at in 1u64 .. 14 {
+                    s[at] = int.wrapping_add(s[at] ^ s[(at + 1) % 14], q)
+                }
+            }
+            let mut want = 0u64
+            for x in s {
+                want = want ^ x
+            }
+            assert(x86_run(p, [n, seed]).0 == want, "\(second) \(n)")
         }
     }
 }

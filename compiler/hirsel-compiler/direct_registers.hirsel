@@ -7,15 +7,113 @@ type Partners {
     often: List[u64],
 }
 
+// How the sums that places are based on, and the products that scale an index for one, use
+// their inputs. An access folds a sum it reads alone from any registers. One read again folds
+// only while the index keeps a register of its own.
+type AddressPart: key = Loose | Read | ReadAgain
+
+fn address_parts(b: ir.Body, m: Limits) -> List[AddressPart] {
+    let names: u64 = int.widen(b.values)
+    let mut parts: List[AddressPart] = ir.empty_list()
+    ir.fill(mut parts, names, Loose)
+    for row in view b.addresses {
+        if let ir.ValueBase(v) = row.base {
+            let x = ir.value_name(v)
+            parts[x] = if m.cost[x] > 2 {
+                ReadAgain
+            } else {
+                Read
+            }
+        }
+    }
+    let mut products: List[bool] = ir.empty_list()
+    ir.fill(mut products, names, false)
+    let mut scaled: List[(u64, AddressPart)] = ir.empty_list()
+    for inst in view b.insts {
+        let ir.Binary(op: op, result: r, left: l, right: x, ..) = inst else {
+            continue
+        }
+        let to = ir.value_name(r)
+        products[to] = op == ir.Mul || op == ir.Shl
+        if op == ir.Add && parts[to] != Loose {
+            ir.push(mut scaled, (ir.value_name(l), parts[to]))
+            ir.push(mut scaled, (ir.value_name(x), parts[to]))
+        }
+    }
+    for (x, part) in scaled {
+        if products[x] && parts[x] != ReadAgain {
+            parts[x] = part
+        }
+    }
+    take parts
+}
+
+// The input that dies at instruction `k` and the result that x86 can leave in its register.
+// Division and a word product leave theirs in the accumulator. Of two such inputs the one that
+// needed a copy of its own gives it up at no cost: `heir` marks the names that needed none.
+fn overwritten(
+    b: ir.Body,
+    live: liveness.Live,
+    remade: List[bool],
+    mut heir: List[bool],
+    k: u64,
+) -> Option[(u64, u64)] {
+    let ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) = b.insts[k] else {
+        return None
+    }
+    let left = ir.value_name(l)
+    let right = ir.value_name(x)
+    let to = ir.value_name(r)
+    let swaps = match op {
+        ir.Add | ir.BitAnd | ir.BitOr | ir.BitXor => true,
+        ir.Mul => if ty == ir.U64 {
+            return None
+        } else {
+            true
+        },
+        ir.Sub | ir.Shl | ir.Shr => false,
+        ir.Div | ir.Rem | ir.Min | ir.Max => return None,
+    }
+    let after = liveness.row_of(live, k)?
+    let first = !liveness.has(live.rows, after, left) && !remade[left]
+    let second = swaps && !liveness.has(live.rows, after, right) && !remade[right]
+    if !first && !second {
+        return None
+    }
+    heir[to] = true
+    Some((
+        if first && (!second || !heir[left] || heir[right]) {
+            left
+        } else {
+            right
+        },
+        to,
+    ))
+}
+
+// Whether more words live after a block's first instruction than native registers hold.
+fn crowded(b: ir.Body, live: liveness.Live, t: u64) -> bool {
+    let Some(row) = liveness.row_of(live, int.widen(b.blocks[t].insts.start)) else {
+        return false
+    }
+    let mut held = 0u64
+    for w in row .. row + live.words {
+        held += int.widen(int.count_ones(live.rows[w]))
+    }
+    held > LOCAL_SPAN / 2
+}
+
 // A preference never merges live ranges. Each allocator must still find
 // the incoming register free, including along failure edges.
 fn move_preferences(
     b: ir.Body,
     live: liveness.Live,
     enabled: bool,
-    bank: Bank,
+    limits: Limits,
     take weights: List[u64],
 ) -> Partners {
+    let bank = view limits.bank
+    let overwrites = !is_arm(limits.convention) && !list.is_empty(weights)
     let mut p = Partners(first: ir.empty_list(), names: ir.empty_list(), often: ir.empty_list())
     let names = live.names
     let xmm = bank.first == machine.XMM1 + 1 && !list.is_empty(bank.held)
@@ -23,7 +121,7 @@ fn move_preferences(
     for edge in b.edges {
         passed = passed || edge.args.len != 0
     }
-    if !enabled || !passed && !xmm {
+    if !enabled || !passed && !xmm && !overwrites {
         return take p
     }
     let weight = if list.is_empty(weights) {
@@ -34,6 +132,15 @@ fn move_preferences(
     let mut moves: List[(u64, u64, u64)] = ir.empty_list()
     ir.fill(mut p.first, names + 1, 0)
     let mut edges: List[u64] = ir.empty_list()
+    let mut heir: List[bool] = ir.empty_list()
+    if overwrites {
+        ir.fill(mut heir, names, false)
+    }
+    let parts = if overwrites {
+        address_parts(b, limits)
+    } else {
+        ir.empty_list()
+    }
     for t in 0u64 .. list.len(b.blocks) {
         if xmm {
             let range = b.blocks[t].insts
@@ -58,6 +165,32 @@ fn move_preferences(
         }
         ir.clear(mut edges)
         terminator_edges(b, t, mut edges)
+        // Where words outnumber registers, a cold arm leaves them to the hotter code it rejoins.
+        let mut yielding = false
+        for e in edges {
+            yielding = yielding || weight[int.widen(b.edges[e].target.id)] > 2 * weight[t]
+        }
+        if overwrites && weight[t] > 1 && !(yielding && crowded(b, live, t)) {
+            let range = b.blocks[t].insts
+            for k in int.widen(range.start) .. ir.end(range) {
+                let Some((from, to)) = overwritten(b, live, limits.remade, mut heir, k) else {
+                    continue
+                }
+                // At a tie a value keeps the register an edge passes it in.
+                let often = match parts[to] {
+                    Loose => weight[t] - 1,
+                    Read => continue,
+                    ReadAgain => if parts[from] == Loose {
+                        0u64
+                    } else {
+                        continue
+                    },
+                }
+                ir.push(mut moves, (from, to, often))
+                p.first[from] += 1
+                p.first[to] += 1
+            }
+        }
         for e in edges {
             let edge = b.edges[e]
             let s: u64 = int.widen(edge.target.id)
@@ -108,16 +241,18 @@ fn preferred(
     let mut held: Option[u8] = None
     let mut best = 0u64
     let mut avoid = 0u64
+    let banked = !list.is_empty(limits.bank.held) && limits.bank.held[x]
     if !list.is_empty(hints.first) {
+        for i in hints.first[x] .. hints.first[x + 1] {
+            if hints.often[i] == 0 {
+                if let machine.Reg(r) = locs[hints.names[i]] {
+                    avoid = avoid | bit_of(r)
+                }
+            }
+        }
         for i in hints.first[x] .. hints.first[x + 1] {
             let y = hints.names[i]
             let often = hints.often[i]
-            if often == 0 {
-                if let machine.Reg(r) = locs[y] {
-                    avoid = avoid | bit_of(r)
-                }
-                continue
-            }
             if often > most {
                 near = y
                 most = often
@@ -128,6 +263,7 @@ fn preferred(
             if let machine.Reg(r) = locs[y] {
                 let k: u64 = int.widen(r)
                 if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0
+                    && (banked || avoid & bit_of(r) == 0)
                     && !shuns(limits, x, r, price) {
                     held = Some(r)
                     best = often
@@ -138,11 +274,26 @@ fn preferred(
     if held != None {
         return held
     }
-    if avoid != 0 {
+    if avoid != 0 && banked {
         for r in limits.bank.first .. limits.bank.end {
             if (taken[0] | avoid) & bit_of(r) == 0 {
                 return Some(r)
             }
+        }
+    } else if avoid != 0 && (list.is_empty(limits.across) || !limits.across[x]) {
+        // Only where the first free register is one to avoid is another named here.
+        let mut first = true
+        for r in [machine.RSI, machine.RDI, machine.R8, machine.R9, machine.RCX, machine.R11] {
+            if taken[0] & bit_of(r) != 0 || !available(limits, x, r) || shuns(limits, x, r, price) {
+                continue
+            }
+            if avoid & bit_of(r) == 0 {
+                if first {
+                    break
+                }
+                return Some(r)
+            }
+            first = false
         }
     }
     let counts = shift_counts(limits, x, near)
@@ -1402,6 +1553,85 @@ fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
     }
 }
 
+// Whether the instruction takes `made` before it writes the accumulator.
+fn takes_first(inst: ir.Inst, made: ir.ValueId) -> bool {
+    match inst {
+        ir.Binary(op: op, ty: ty, left: l, right: r, ..) => match op {
+            ir.Add | ir.BitAnd | ir.BitOr | ir.BitXor => l == made || r == made,
+            ir.Mul => l == made || r == made && ty != ir.U64,
+            ir.Sub | ir.Div | ir.Rem | ir.Shl | ir.Shr => l == made,
+            ir.Min | ir.Max => false,
+        },
+        ir.Compare(left: l, ..) => l == made,
+        ir.Read(..)
+            | ir.Const(..)
+            | ir.Literal(..)
+            | ir.Locate(..)
+            | ir.Place(..)
+            | ir.Store(..)
+            | ir.Call(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => false,
+    }
+}
+
+// A constant, or a shift by one, whose result has another register never writes the accumulator.
+fn spares_rax(b: ir.Body, consts: Consts, h: Homes, k: u64) -> bool {
+    let result = match b.insts[k] {
+        ir.Const(result: v, ..) => v,
+        ir.Binary(result: v, ..) if const_shift(b, consts, k) != None => v,
+        ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Read(..)
+            | ir.Literal(..)
+            | ir.Locate(..)
+            | ir.Place(..)
+            | ir.Store(..)
+            | ir.Call(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => return false,
+    }
+    match h.locs[ir.value_name(result)] {
+        machine.Reg(r) => r < 16 && r != machine.RAX,
+        machine.Slot(_) => false,
+    }
+}
+
+// A word left in the frame and read once, before anything else needs the accumulator, waits
+// there. This follows the last choice of registers, so no result passed over moves to the frame.
+fn passed_homes(b: ir.Body, m: Limits, f: frame.Frame, consts: Consts, mut h: Homes) {
+    for block in view b.blocks {
+        let end = ir.end(block.insts)
+        for j in int.widen::[u32, u64](block.insts.start) .. end {
+            let made = match b.insts[j] {
+                ir.Read(result: v, ..) | ir.Binary(result: v, ..) | ir.Compare(result: v, ..) => v,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Locate(..)
+                    | ir.Place(..)
+                    | ir.Store(..)
+                    | ir.Call(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => continue,
+            }
+            let x = ir.value_name(made)
+            if m.cost[x] != 2 || f.homes[x] != frame.NO_HOME || machine.is_wide(b, made) {
+                continue
+            }
+            let machine.Slot(_) = h.locs[x] else {
+                continue
+            }
+            let mut k = j + 1
+            while k < end && !takes_first(b.insts[k], made) && spares_rax(b, consts, h, k) {
+                k += 1
+            }
+            if k < end && takes_first(b.insts[k], made) {
+                h.locs[x] = machine.Reg(machine.RAX)
+            }
+        }
+    }
+}
+
 // Charge a save once per physical register, across disjoint intervals.
 // A call-crossing interval also avoids moving a value out of the volatile
 // pool at the call. At a tie the
@@ -2416,7 +2646,7 @@ fn allocate_with_scratch(
     let starts = slot_starts(b)
     let spans = allocation_spans(b, live, limits, convention, mut f)
     let status = f.size
-    let hints = move_preferences(b, live, coalesce, limits.bank, take weight)
+    let hints = move_preferences(b, live, coalesce, limits, take weight)
     let mut homes = if names > COLOR_LIMIT {
         if option.is_some(view notes) {
             lower.note_decision_list(
@@ -2459,6 +2689,9 @@ fn allocate_with_scratch(
     }
     if saves || convention == ArmNative {
         price_saves(limits, mut homes)
+    }
+    if saves {
+        passed_homes(b, limits, f, consts, mut homes)
     }
     if !arm {
         let mut changed = false
