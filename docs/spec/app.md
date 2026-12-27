@@ -100,8 +100,8 @@ pub fn compose() -> app.App {
 Each authority is separate. `app.create` permits ensuring and listing. `app.manage` adds only the named rights, which must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
 
 - Holders of one configuration share one namespace and must state the same limit.
-- A created Place requires a positive `app.memory` ceiling for each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
-- `app.memory` applies on an installed host, which refuses the workload when it cannot set the limit. `hirsel dev` runs every Place without it and says so at its start.
+- A created Place requires a positive `app.memory` ceiling. In a packed class, that is one cgroup ceiling for all of the class's Places on an installed host. In a dedicated class, it is the ceiling of each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
+- `app.memory` applies on an installed host, which refuses the workload when it cannot set the applicable limit. `hirsel dev` runs every Place without it and says so at its start.
 - `app.rooms` lists the rooms a birth may select. Without it a birth may select either.
 - A wildcard site gives each birth its own browser origin in either room. The name is canonical lowercase with at least two suffix labels and space for the birth label. A configuration takes one wildcard.
 - `app.surface` lets the listed HTTPS origins reach one surface. It needs the wildcard site. `app.Assets` serves one immutable directory at a prefix ending in `/`, and `app.Wire` serves direct Wire. The creating Place admits each connection with its Place entry of the same name.

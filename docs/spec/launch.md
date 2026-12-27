@@ -4667,12 +4667,14 @@ sites take effect in the transaction that installs the release: until then OLD's
 More memory must also fit the host's `capacity_bytes` beside what other groups plan, checked at
 admission and again before the cutover order. A deploy that changes memory or arguments always restarts the Place: OLD
 stops before NEW starts, NEW opens the same Store, and no live handover is used. NEW's
-Preview and Prepare helpers run under NEW's memory. A packed Place's worker process holds
-the limit. A packed group whose release states a memory limit has a pool of its own, so its
-worker runs no other group and holds exactly that limit. OLD leaves the worker idle, and
-it is ended when NEW asks for another limit. A process that reaches its limit is ended by the
-kernel, and every Place in it ends with it. The cause in `Status` and one line on the host's log
-then name the limit and `app.memory`. The groups of a tenant that state no limit share
+Preview and Prepare helpers run under NEW's memory. A packed group whose release states a
+memory limit has one pool on the host, so its worker runs no other group and holds exactly
+that limit for all of the class's Places. A dedicated group holds its limit per instance.
+OLD leaves the worker idle, and it is ended when NEW asks for another limit. Before a packed
+start, the host reads the pool's limit and measured use and refuses the Place with
+`Refused(Memory(limit, use, asked))` when the measured use has no room for its request. A
+race can still let the kernel end a pool, in which case every Place in it ends and the cause
+names the limit and `app.memory`. The groups of a tenant that state no limit share
 the tenant's pool. Created Places run in the pool their class line selects. Its worker keeps the limit
 it was started with while any Place runs in it, so a class whose Places each need their own limit
 selects `Process`. A deploy that does not install keeps
@@ -4719,9 +4721,9 @@ lifecycle stream for row catch-up. OLD keeps custody of the live Store.
 The packed endpoint keys starts, commands, stops and end reports by the same child
 identity as a process launch. A start carries the group's release memory allowance
 (`Launch.memory`: a class child's line `memory_bytes`, or none when the group states
-none), and the pack host holds that child's root limit to it; a start without the field
-is malformed. A repeated start of a live child returns its existing
-phase. `Stop` requests the Place's ordinary drain. `Kill` requests a run stop on its
+none), and the pack host holds that one limit for the whole packed class pool. A
+dedicated class holds its limit per instance. A start without the field is malformed.
+A repeated start of a live child returns its existing phase. `Stop` requests the Place's ordinary drain. `Kill` requests a run stop on its
 execution. The launcher reports `Ended` after the tasks of that execution have ended
 and released their Store and router. Ingress keeps the group's listener across a stop
 or replacement. A forced end supplies no clean report. Other Places in the pool retain
