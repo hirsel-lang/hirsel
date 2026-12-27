@@ -1,5 +1,11 @@
 const FAILED: u8 = 1u8
 
+const LARGE_BLOBS: u64 = 8
+
+const LARGE_BYTES: u64 = 1137951
+
+const BLOB_MAX: u64 = 100000
+
 fn rng_next(mut state: u64) -> u64 noalloc {
     state = int.wrapping_add(
         int.wrapping_mul(state, 6364136223846793005u64),
@@ -114,6 +120,16 @@ fn push_u32_le(mut out: Bytes, v: u64) {
     list.put_word_le(mut out, w)
 }
 
+fn write_large_blob(out: Stdout, mut state: u64, mark: u64) -> Result[(), Exit] waits {
+    let data = make_text(mut state, LARGE_BYTES, 1u64)
+    let mut chunk: Bytes = list.with_capacity(list.len(data) + 64u64)
+    list.append(mut chunk, string.as_bytes("blob\nmark :\(mark)\ndata \(list.len(data))\n"))
+    list.append(mut chunk, data)
+    list.push(mut chunk, 10u8)
+    stdout.write_bytes(out, chunk) ?=> |_| Exit(status: FAILED)
+    Ok(())
+}
+
 pub fn gen_git_fast_import(out: Stdout) -> Result[(), Exit] waits {
     let mut state = 1951u64
     let blob_count = 300u64
@@ -129,15 +145,17 @@ pub fn gen_git_fast_import(out: Stdout) -> Result[(), Exit] waits {
     }
 
     let big_mark = blob_count + 1u64
-    let big_data = make_text(mut state, 1137951u64, 1u64)
-    let mut big_hdr: Bytes = list.with_capacity(list.len(big_data) + 64u64)
-    list.append(
-        mut big_hdr,
-        string.as_bytes("blob\nmark :\(big_mark)\ndata \(list.len(big_data))\n"),
-    )
-    list.append(mut big_hdr, big_data)
-    list.push(mut big_hdr, 10u8)
-    stdout.write_bytes(out, big_hdr) ?=> |_| Exit(status: FAILED)
+    write_large_blob(out, mut state, big_mark)?
+    // Tags keep the other large blobs reachable without changing any commit or tree.
+    let mut large_state = 7001u64
+    for i in 1u64 .. LARGE_BLOBS {
+        let mark = big_mark + i
+        write_large_blob(out, mut large_state, mark)?
+        stdout.write(
+            out, "tag large-\(i)\nfrom :\(mark)\ntagger Bench Author <bench@example.invalid> 1700000000 +0000\ndata 0\n\n",
+        )
+            ?=> |_| Exit(status: FAILED)
+    }
 
     let base_ts = 1700000000u64
     let tree_files = 120u64
@@ -295,7 +313,7 @@ pub fn extract_pack(d: Dir, pack_path: String, vpack_path: String) -> Result[(),
     let mut commits: List[PackEntry] = list.new()
     let mut trees: List[PackEntry] = list.new()
     let mut blobs: List[PackEntry] = list.new()
-    let mut big: Option[PackEntry] = None
+    let mut large: List[PackEntry] = list.new()
 
     let vbytes = string.as_bytes(vtext)
     let vn = list.len(vbytes)
@@ -329,15 +347,10 @@ pub fn extract_pack(d: Dir, pack_path: String, vpack_path: String) -> Result[(),
                         } else if e.kind == "tree" {
                             list.push(mut trees, take e)
                         } else if e.kind == "blob" {
-                            if orig >= 1000u64 && orig <= 100000u64 {
-                                list.push(mut blobs, clone(e))
-                            }
-                            let is_bigger = match big {
-                                Some(cur) => orig > cur.orig_size,
-                                None => true,
-                            }
-                            if is_bigger {
-                                big = Some(take e)
+                            if orig > BLOB_MAX {
+                                list.push(mut large, take e)
+                            } else if orig >= 1000u64 {
+                                list.push(mut blobs, take e)
                             }
                         }
                     }
@@ -348,49 +361,50 @@ pub fn extract_pack(d: Dir, pack_path: String, vpack_path: String) -> Result[(),
         pos += 1u64
     }
 
-    let Some(big_entry) = big else {
+    if list.len(large) != LARGE_BLOBS {
         return Error(Exit(status: FAILED))
     }
 
     write_dataset(d, "git-commit", pack, commits, 1500000u64)?
     write_dataset(d, "git-tree", pack, trees, 1600000u64)?
     write_dataset(d, "git-blob", pack, blobs, 3200000u64)?
-    write_dataset(d, "git-big", pack, [big_entry], 100000000u64)?
+    write_dataset(d, "git-8x1m", pack, large, 100000000u64)?
     Ok(())
 }
 
-fn write_std_one(
+fn write_std_many(
     d: Dir,
     name: String,
     fmt: std.flate.Format,
-    plain: Bytes,
+    mut state: u64,
+    members: u64,
+    size: u64,
+    kind: u64,
 ) -> Result[(), Exit] waits {
     let level = option.unwrap(std.flate.checked_level(6u8))
-    let mut comp: Bytes = list.new()
-    std.flate.encode(mut comp, fmt, plain, level)
-
-    let mut dec_out: Bytes = list.with_capacity(list.len(comp) + 8u64)
-    push_u32_le(mut dec_out, list.len(comp))
-    push_u32_le(mut dec_out, list.len(plain))
-    list.append(mut dec_out, comp)
-
-    let mut enc_out: Bytes = list.with_capacity(list.len(plain) + 4u64)
-    push_u32_le(mut enc_out, list.len(plain))
-    list.append(mut enc_out, plain)
-
+    let mut dec_out: Bytes = list.new()
+    let mut enc_out: Bytes = list.new()
+    for _ in 0u64 .. members {
+        let plain = make_text(mut state, size, kind)
+        let mut comp: Bytes = list.new()
+        std.flate.encode(mut comp, fmt, plain, level)
+        push_u32_le(mut dec_out, list.len(comp))
+        push_u32_le(mut dec_out, size)
+        list.append(mut dec_out, comp)
+        push_u32_le(mut enc_out, size)
+        list.append(mut enc_out, plain)
+    }
     std.file.write(d, "dec/\(name).bin", dec_out) ?=> |_| Exit(status: FAILED)
     std.file.write(d, "enc/\(name).bin", enc_out) ?=> |_| Exit(status: FAILED)
     Ok(())
 }
 
+/// Members differ within a dataset: a repeated member lets the branch predictor learn it by heart.
 pub fn gen_std_corpus(d: Dir) -> Result[(), Exit] waits {
     let mut state = 2026u64
-    let p64k = make_text(mut state, 65536u64, 0u64)
-    let p256k = make_text(mut state, 262144u64, 1u64)
-    let p1m = make_text(mut state, 1048576u64, 2u64)
-    write_std_one(d, "gzip-64k", Gzip, p64k)?
-    write_std_one(d, "zlib-256k", Zlib, p256k)?
-    write_std_one(d, "deflate-1m", Raw, p1m)?
+    write_std_many(d, "gzip-128x64k", Gzip, mut state, 128u64, 65536u64, 0u64)?
+    write_std_many(d, "zlib-32x256k", Zlib, mut state, 32u64, 262144u64, 1u64)?
+    write_std_many(d, "deflate-8x1m", Raw, mut state, 8u64, 1048576u64, 2u64)?
     Ok(())
 }
 

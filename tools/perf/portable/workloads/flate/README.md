@@ -13,11 +13,14 @@ Generated deterministically during `setup` (zero network, no large checked-in fi
   - `git-commit` (~1,500 commits)
   - `git-tree` (~400 trees)
   - `git-blob` (~300 source/JSON/prose blobs)
-  - `git-big` (1 large ~1.1 MiB source blob)
+  - `git-8x1m` (8 different ~1.1 MiB source blobs)
 - **Standard payload sizes across all three formats:**
-  - `gzip-64k` (64 KiB JSON lines, Gzip / CRC32)
-  - `zlib-256k` (256 KiB source text, Zlib / Adler32)
-  - `deflate-1m` (1 MiB mixed text, Raw DEFLATE)
+  - `gzip-128x64k` (128 different 64 KiB JSON-lines members, Gzip / CRC32)
+  - `zlib-32x256k` (32 different 256 KiB source-text members, Zlib / Adler32)
+  - `deflate-8x1m` (8 different 1 MiB mixed-text streams, Raw DEFLATE)
+
+The members of a dataset differ, and a row decodes each large one twice at most. Repeating one small
+stream lets the branch predictor learn it by heart, which measures code layout rather than the decoder.
 
 ## Matched Compression Levels
 
