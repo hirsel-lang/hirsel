@@ -1,0 +1,154 @@
+// Where the objects come from that an admission lacks: the client that sent the request, or the
+// bucket when the Fleet asked for a release that another host has published.
+type ObjectSource = SubmittingClient(u64) | ReleaseBucket(launcher.Seat)
+
+fn from_release(h: Host, request: Bytes) -> bool waits {
+    if let Ok(Some(RequestRow(principal: FleetRelease(_), ..))) = request_row(h, request) {
+        true
+    } else {
+        false
+    }
+}
+
+fn object_source(h: Host, request: Bytes) -> Option[ObjectSource] waits {
+    if from_release(h, request) {
+        let prefix = code_prefix(h, list.new(), None)?
+        return Some(ReleaseBucket(clone(prefix.seat)))
+    }
+    Some(SubmittingClient(owner_of(h, request)?))
+}
+
+fn ask_objects(
+    mut h: Host,
+    from: ObjectSource,
+    request: Bytes,
+    a: launcher.Attempt,
+    take keys: List[launcher.Wanted],
+    done: bool,
+) waits {
+    match from {
+        SubmittingClient(conn) => {
+            say(mut h, conn, NeedAnswer(clone(request), a, take keys, done), false)
+        },
+        ReleaseBucket(seat) => {
+            let stall_ms = h.policy.admission_ms
+            list.push(mut h.later, FetchCode(a, clone(seat), take keys, done, stall_ms))
+        },
+    }
+}
+
+// The launcher ends an upload at the deadline that `Admit` carries. A fetch has no such end: the
+// Catalog extends its own deadline while objects arrive, and releases the attempt when none do.
+fn upload_deadline(h: Host, request: Bytes, deadline_ms: u64) -> u64 waits {
+    if from_release(h, request) {
+        18446744073709551615
+    } else {
+        deadline_ms
+    }
+}
+
+fn objects_fetched(mut h: Host, a: launcher.Attempt, now: Now) {
+    let Some(name) = admitting_group(h, a) else {
+        return
+    }
+    if let Some(
+        Admitting(stage: ReceivingRecipe(..) | StagingAssets(..) | Uploading(..), ..),
+    ) = view vol_read(h, name).admit {
+        extend_admission(mut h, name, now)
+    }
+}
+
+fn fault_class(why: launcher.ObjectFault) -> operator.Class {
+    match why {
+        Damaged(_) => InvalidClass,
+        Missing(_) | NoCredential | Failed(_) => StoreClass,
+    }
+}
+
+fn release_unfetched(mut h: Host, request: Bytes, why: launcher.ObjectFault) waits {
+    let text = "the release was not fetched: \(launcher.fault_text(why))"
+    fail_request(mut h, request, fault_class(why), text)
+}
+
+fn site_file_fault(h: Host, request: Bytes, why: launcher.ObjectFault) -> String waits {
+    if let Damaged(AssetBlobKey(digest)) = why {
+        if let Ok(Some(row)) = request_row(h, request) {
+            if let Some(manifest) = request_assets(row.begin) {
+                for f in manifest.files {
+                    if f.digest == digest {
+                        return "`\(f.path)` does not match its declared SHA-256 digest"
+                    }
+                }
+            }
+        }
+    }
+    launcher.fault_text(why)
+}
+
+fn site_files_ended(mut h: Host, name: String) {
+    let mut v = vol_read(h, name)
+    if let Some(take held) = replace(mut v.admit, None) {
+        let mut adm = take held
+        if let StagingAssets(_) = view adm.stage {
+            adm.stage = StagingAssets(true)
+        }
+        v.admit = Some(take adm)
+    }
+    vol_put(mut h, name, take v)
+}
+
+fn recipe_fetched(
+    mut h: Host,
+    a: launcher.Attempt,
+    said: launcher.Fetched,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let mut waiting: Option[(String, Bytes)] = None
+    for (name, v) in h.vol {
+        if let Some(Admitting(request, attempt, stage: ReceivingRecipe(..), ..)) = view v.admit {
+            if same_attempt(attempt, a) {
+                waiting = Some((string.from(name), clone(request)))
+            }
+        }
+    }
+    let Some((name, d)) = waiting else {
+        return
+    }
+    match said {
+        Piece(chunk) => received_recipe(mut h, name, d, chunk),
+        Read => (),
+        Ended => if let Some(wrong) = damaged_recipe(h, name) {
+            recipe_lost(mut h, name, a, d, Damaged(take wrong))
+        } else {
+            end_received_recipe(mut h, name, d, now, mut out)
+        },
+        Unfetched(why) => recipe_lost(mut h, name, a, d, why),
+    }
+}
+
+fn damaged_recipe(h: Host, name: String) -> Option[launcher.Wanted] {
+    let Some(Admitting(stage: ReceivingRecipe(fetch, ..), ..)) = view vol_read(h, name).admit else {
+        return None
+    }
+    if let Some(hash) = store.code_object_hash("recipe", fetch.recipe) {
+        if bytebuf.view_inline(hash, 0, 32) == fetch.hash {
+            return None
+        }
+    }
+    Some(RecipeKey(clone(fetch.hash)))
+}
+
+fn recipe_lost(
+    mut h: Host,
+    name: String,
+    a: launcher.Attempt,
+    request: Bytes,
+    why: launcher.ObjectFault,
+) waits {
+    let mut v = vol_read(h, name)
+    v.admit = None
+    vol_put(mut h, name, take v)
+    list.push(mut h.later, Release(a))
+    release_unfetched(mut h, request, why)
+}

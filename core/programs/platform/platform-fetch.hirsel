@@ -1,4 +1,21 @@
-pub type FetchFailed: send = Unfetchable(launcher.Wanted) | Bucket(launcher.Wanted, s3.Error)
+pub type FetchFailed: send =
+    Unfetchable(launcher.Wanted)
+    | Oversized(launcher.Wanted)
+    | Bucket(launcher.Wanted, s3.Error)
+
+pub fn fetch_fault(why: FetchFailed) -> launcher.ObjectFault {
+    match why {
+        Unfetchable(w) => Failed("a \(launcher.wanted_kind(w)) object is not kept in the bucket"),
+        Oversized(w) => Failed("the \(launcher.wanted_kind(w)) object exceeds the launcher frame"),
+        Bucket(w, error) => if let NotFound = error {
+            Missing(clone(w))
+        } else {
+            Failed(
+                "the bucket did not give the \(launcher.wanted_kind(w)) object: \(s3.error_text(error))",
+            )
+        },
+    }
+}
 
 pub fn code_object_key(w: launcher.Wanted) -> Option[String] {
     let Some((_, kind, hash)) = launcher.code_object(w) else {
@@ -13,42 +30,93 @@ pub fn code_object_key(w: launcher.Wanted) -> Option[String] {
     Some(k)
 }
 
-pub fn fetch_need(
-    mut c: s3.Client,
-    a: launcher.Attempt,
+fn bucket_object_key(w: launcher.Wanted) -> Option[String] {
+    match w {
+        RecipeKey(hash) => code_recipe_key(hash),
+        AssetBlobKey(hash) => site_file_key(hash),
+        GroupKey(_) | BodyKey(_) | AnnexKey(_) | ArchiveKey(_) | ValueKey(_) => code_object_key(w),
+        BlobKey(_) => None,
+        RecordKey(hash) => admission_record_key(hash),
+    }
+}
+
+pub const FETCH_PIECE_BYTES: u64 = 1048576
+
+/// Objects that are read from the bucket one after another, with one piece in memory.
+pub type ObjectReads: send {
     keys: List[launcher.Wanted],
-    final_part: bool,
-    max_object: u64,
+    next: u64,
+    at: u64,
+    opened: s3.Revision
+}
+
+pub fn object_reads(take keys: List[launcher.Wanted]) -> ObjectReads {
+    ObjectReads(keys: take keys, next: 0, at: 0, opened: Latest)
+}
+
+pub fn fetch_lanes() -> s3.LaneConfig {
+    s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64 + FETCH_PIECE_BYTES)
+}
+
+/// The next bytes and whether they end an object, or `None` after the last object. An object of the code store starts with the
+/// header that a client's upload gives it. Nothing here checks a hash: the receiver does.
+pub fn next_piece(
+    mut c: s3.Client,
+    mut r: ObjectReads,
     deadline_ns: u64,
-) -> Result[List[launcher.Request], FetchFailed] waits {
-    let mut frames: Bytes = list.new()
-    for w in keys {
-        let Some((tag, _, hash)) = launcher.code_object(w) else {
-            return Error(Unfetchable(clone(w)))
+) -> Result[Option[(Bytes, bool)], FetchFailed] waits {
+    if r.next == list.len(r.keys) {
+        return Ok(None)
+    }
+    let w = clone(r.keys[r.next])
+    let Some(key) = bucket_object_key(w) else {
+        return Error(Unfetchable(take w))
+    }
+    let end = r.at + FETCH_PIECE_BYTES
+    let range = s3.GetRange(
+        key,
+        lo: r.at,
+        hi: match r.opened {
+            Latest => end,
+            IfMatch(_, size) => order.min(end, size),
+        },
+        revision: r.opened,
+        buffer: list.with_capacity(FETCH_PIECE_BYTES),
+        deadline: deadline_ns,
+    )
+    let (got, take body) = s3.fetch_range(mut c, take range)
+    if let Error(Fatal(Status(416, _))) = got {
+        // No byte of an empty object is in any range.
+        if r.at == 0 && launcher.code_object(w) == None {
+            r.next += 1
+            return Ok(Some((list.new(), true)))
         }
-        let Some(key) = code_object_key(w) else {
-            return Error(Unfetchable(clone(w)))
+    }
+    let meta = got ?=> |e| Bucket(clone(w), clone(e))
+    if let RecordKey(_) = w {
+        if meta.size > launcher.MAX_FRAME {
+            return Error(Oversized(take w))
         }
-        let (got, body) = s3.fetch(mut c, key, list.with_capacity(max_object), deadline_ns)
-        if let Error(e) = got {
-            return Error(Bucket(clone(w), clone(e)))
+    }
+    let mut piece: Bytes = list.new()
+    if r.at == 0 {
+        if let Some((tag, _, hash)) = launcher.code_object(w) {
+            list.push(mut piece, tag)
+            list.append(mut piece, hash)
+            list.put_word_le(mut piece, meta.size)
         }
-        list.push(mut frames, tag)
-        list.append(mut frames, hash)
-        list.put_word_le(mut frames, list.len(body))
-        list.append(mut frames, body)
     }
-    let mut out: List[launcher.Request] = list.new()
-    if final_part {
-        list.push(mut frames, 0u8)
+    r.at += list.len(body)
+    list.append(mut piece, body)
+    let whole = r.at >= meta.size
+    if !whole {
+        r.opened = s3.revision(meta) ?=> |e| Bucket(clone(w), clone(e))
+    } else {
+        r.next += 1
+        r.at = 0
+        r.opened = Latest
     }
-    if list.len(frames) > 0u64 {
-        list.push(mut out, AdmitData(a, take frames))
-    }
-    if final_part {
-        list.push(mut out, AdmitEnd(a))
-    }
-    Ok(take out)
+    Ok(Some((take piece, whole)))
 }
 
 pub type PublishFailed: send =
@@ -69,6 +137,7 @@ fn store_directory(w: launcher.Wanted) -> Option[String] {
         RecipeKey(_) => Some("recipes"),
         BlobKey(_) => None,
         AssetBlobKey(_) => None,
+        RecordKey(_) => None,
     }
 }
 
@@ -94,19 +163,6 @@ pub fn site_file_key(hash: Bytes) -> Option[String] {
 /// The key of a signed admission record, named by the SHA-256 of its bytes.
 pub fn admission_record_key(hash: Bytes) -> Option[String] {
     named_object_key("admission", hash)
-}
-
-fn object_hash(w: launcher.Wanted) -> Bytes {
-    match w {
-        GroupKey(h) => clone(h),
-        BodyKey(h) => clone(h),
-        AnnexKey(h) => clone(h),
-        ArchiveKey(h) => clone(h),
-        ValueKey(h) => clone(h),
-        BlobKey(h) => clone(h),
-        RecipeKey(h) => clone(h),
-        AssetBlobKey(h) => clone(h),
-    }
 }
 
 fn present(
@@ -148,7 +204,7 @@ fn put_object(
     }
     let mut path = string.from(dir)
     string.push(mut path, "/")
-    std.hex.encode_to(mut path, object_hash(w))
+    std.hex.encode_to(mut path, launcher.object_hash(w))
     let mut body: Bytes = list.with_capacity(len)
     if let Error(_) = std.file.read(code, mut body, path) {
         return Error(Unreadable(clone(w)))
@@ -162,7 +218,7 @@ fn put_object(
     let Some(hash) = store.code_object_hash(kind, body) else {
         return Error(Unpublishable(clone(w)))
     }
-    let named = object_hash(w)
+    let named = launcher.object_hash(w)
     if list.len(named) != 32u64 {
         return Error(Unpublishable(clone(w)))
     }

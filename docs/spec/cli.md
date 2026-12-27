@@ -735,7 +735,9 @@ reads the host's committed Status row. CATALOG is the 32 hex digits of the
 catalog Directory StoreId (high word first). REQUEST is the 16-byte caller ID
 in hex. Both survive a host restart. The row names the group and incarnation
 of the original request, including after a name is reused. Its `principal`
-identifies the first submitter as `{"uid":1001}` or `{"key":"<64 hex digits>"}`.
+identifies the first submitter as `{"uid":1001}` or `{"key":"<64 hex digits>"}`, or, for a
+release that the Fleet asked for, as `{"release":"<64 hex digits>"}` with the SHA-256 of its
+admission record.
 An authorized operator reading or replaying the same request on another transport
 sees that same attribution. A held operation also gives its plan and intent digests.
 An ID the host does not know, or one that belongs to another host than the context

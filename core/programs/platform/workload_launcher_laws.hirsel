@@ -87,13 +87,14 @@ fn seen(actions: List[Action]) -> String {
                 AdmissionFailed(_, Invalid(why)) => clone(why),
                 AdmissionFailed(_, Unassembled(why)) => clone(why),
                 AdmissionFailed(_, CodeMissing(_, why)) => clone(why),
+                AdmissionFailed(_, ObjectFailed(why)) => launcher.fault_text(why),
                 Need(..) => "need",
                 Launched(_, Started) => "launched",
                 Launched(_, Exited(_)) => "gone",
                 Launched(_, Pending) => "pending",
                 Refused(_, Held) => "held",
                 Refused(_, Image(_)) => "image",
-                Refused(_, Spawn(_)) => "spawn",
+                Refused(_, Spawn(_) | Unsealed) => "spawn",
                 Refused(_, Unbuilt(_)) => "unbuilt",
                 Refused(_, Retiring) => "retiring",
                 Refused(_, FrontCapacity(wanted, free)) => "crowded-\(wanted)-\(free)",
@@ -130,6 +131,13 @@ fn seen(actions: List[Action]) -> String {
                 PlacesAsked(_, n, _, _) => "asked-\(n)",
                 AdmissionPublished(id, key, None) => "recorded-\(id.lo)-\(key[0])",
                 AdmissionPublished(id, key, Some(why)) => "unrecorded-\(id.lo)-\(key[0])-\(why)",
+                RecipeFetched(id, Piece(raw)) => "recipe-\(id.lo)-\(list.len(raw))",
+                RecipeFetched(id, Ended) => "recipe-\(id.lo)-ended",
+                RecipeFetched(id, Read) => "recipe-\(id.lo)-read",
+                RecipeFetched(id, Unfetched(why)) => {
+                    "unfetched-\(id.lo)-\(launcher.fault_text(why))"
+                },
+                ObjectsFetched(id, objects, size) => "fetched-\(id.lo)-\(objects)-\(size)",
                 Fenced => "fenced",
                 Collected(n) => "collected-\(n)",
                 CollectFailed(_) => "collect-failed",
@@ -215,6 +223,7 @@ fn seen(actions: List[Action]) -> String {
                             | launcher.Mismatch
                             | launcher.Image(..)
                             | launcher.Spawn(..)
+                            | launcher.Unsealed
                             | launcher.Unbuilt(..)
                             | launcher.FrontCapacity(..)
                             | launcher.PackCapacity(..)
@@ -297,7 +306,8 @@ fn seen(actions: List[Action]) -> String {
                             | launcher.ImageFull(..)
                             | launcher.AdmissionBusy
                             | launcher.MissingRecipe(..)
-                            | launcher.CodeMissing(..),
+                            | launcher.CodeMissing(..)
+                            | launcher.ObjectFailed(..),
                     )
                     | launcher.CutoverResult(..)
                     | launcher.RecoveredAssembly(..)
@@ -425,6 +435,7 @@ fn seen(actions: List[Action]) -> String {
                     | launcher.ReadFrontAsset(..)
                     | launcher.BrowserReply(..)
                     | launcher.PublishAdmission(..)
+                    | launcher.FetchCode(..)
                     | launcher.PlacesWithdrawn(..),
             ) => "send-\(op)",
             SweepAssets(held) => "sweep-\(fills(held))",
@@ -432,7 +443,7 @@ fn seen(actions: List[Action]) -> String {
             CloseAssembly(op) => "close-\(op)",
             Resolve(op, _) => "resolve-\(op)",
             Run(op, _) => "run-\(op)",
-            RunHelper(op, _) => "help-\(op)",
+            RunHelper(op, _, _) => "help-\(op)",
             StartJournal(op, inc, ..) => "journal-\(op)-\(inc)",
             StartLink(op, _, _, inc, _) => "link-\(op)-\(inc)",
             OfferJournal(op) => "offer-\(op)",
@@ -1350,6 +1361,8 @@ fn staged(events: List[launcher.Event]) -> String {
                 | launcher.EdgeRowsRefused(..)
                 | launcher.EdgeCertified(..)
                 | launcher.AdmissionPublished(..)
+                | launcher.RecipeFetched(..)
+                | launcher.ObjectsFetched(..)
                 | launcher.CollectFailed(..)
                 | launcher.PlaceDropped(..)
                 | launcher.ForkRan(..)
@@ -2525,7 +2538,7 @@ fn a_failed_helper_keeps_the_bounded_error_tail() -> Result[(), String] {
 }
 
 fn helped(actions: List[Action]) -> Result[u64, String] {
-    let RunHelper(op, _) = actions[0] else {
+    let RunHelper(op, _, _) = actions[0] else {
         return Error("no helper started: [\(seen(actions))]")
     }
     expect(actions, "help-\(op)")?
@@ -2555,7 +2568,7 @@ fn uploading(mut l: State, worker: u64, a: launcher.Attempt) -> Result[u64, Stri
     expect(reported(mut l, AssemblyEvent(worker, code_part(a, 2, Some(take head)))), "event")?
     let actions = reported(mut l, AssemblyEvent(worker, assembled(a, 5)))
     let op = helped(actions)?
-    let RunHelper(_, order) = actions[0] else {
+    let RunHelper(_, order, _) = actions[0] else {
         return Error("no upload")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
@@ -2750,7 +2763,7 @@ fn record_upload(mut l: State, a: launcher.Attempt, record: Bytes) -> Result[u64
     let seat = option.unwrap(bucket()).seat
     let actions = asked(mut l, PublishAdmission(a, clone(seat), clone(record), 100))
     let op = helped(actions)?
-    let RunHelper(_, order) = actions[0] else {
+    let RunHelper(_, order, _) = actions[0] else {
         return Error("no upload")
     }
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
@@ -2778,13 +2791,7 @@ fn a_record_upload_answers_once_and_names_its_record() -> Result[(), String] {
 
     let late = record_upload(mut l, a, b"abc")?
     expect(passed(mut l, 99999999), "")?
-    let mut killed: List[u64] = list.new()
-    for action in passed(mut l, 100000000) {
-        if let SignalProcess(op, true) = action {
-            list.push(mut killed, op)
-        }
-    }
-    assert(killed == [late])
+    assert(killed(passed(mut l, 100000000)) == [late])
     expect(passed(mut l, 200000000), "")?
     let said = helper_left(mut l, late, Signal(9))?
     expect(said, "unrecorded-1-186-the deadline passed while code_publish ran")?
@@ -2792,6 +2799,105 @@ fn a_record_upload_answers_once_and_names_its_record() -> Result[(), String] {
     // A new Catalog did not ask for the upload of the last one.
     let left = record_upload(mut l, a, b"abc")?
     let _ = asked(mut l, Hello)
+    expect(helper_left(mut l, left, Signal(9))?, "")
+}
+
+fn fetching(
+    mut l: State,
+    a: launcher.Attempt,
+    take keys: List[launcher.Wanted],
+) -> Result[u64, String] {
+    let seat = option.unwrap(bucket()).seat
+    let actions = asked(mut l, FetchCode(a, clone(seat), clone(keys), true, 100))
+    let op = helped(actions)?
+    let RunHelper(_, order, _) = actions[0] else {
+        return Error("no fetch")
+    }
+    let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
+    let Ok(Fetch(job)) = std.codec.decode(codec, order) else {
+        return Error("the helper was not ordered to fetch")
+    }
+    assert(job.seat.prefix == seat.prefix && job.stall_ms == 100)
+    expect(reported(mut l, ProcessStarted(op)), "")?
+    Ok(op)
+}
+
+fn killed(actions: List[Action]) -> List[u64] {
+    let mut ops: List[u64] = list.new()
+    for action in actions {
+        if let SignalProcess(op, true) = action {
+            list.push(mut ops, op)
+        }
+    }
+    ops
+}
+
+@test
+fn a_failed_fetch_tells_the_one_that_asked() -> Result[(), String] {
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let recipe = fetching(mut l, a, [RecipeKey(digest(4))])?
+    let gone: launcher.ObjectFault = Missing(RecipeKey(digest(4)))
+    expect(reported(mut l, FetchReported(recipe, Refused(clone(gone)))), "")?
+    expect(
+        helper_left(
+            mut l,
+            recipe,
+            Code(1),
+        )?, "unfetched-1-the bucket has no recipe \(std.hex.encode(digest(4)))",
+    )?
+    let keyless = fetching(mut l, a, [RecordKey(digest(4))])?
+    expect(
+        helper_left(
+            mut l,
+            keyless,
+            Code(HELPER_REFUSED_RIGHT),
+        )?, "unfetched-1-\(launcher.fault_text(NoCredential))",
+    )?
+    let whole = fetching(mut l, a, [RecipeKey(digest(4))])?
+    expect(helper_left(mut l, whole, Code(0))?, "")?
+
+    // The worker's list comes in parts. One helper reads them all, for this attempt only.
+    let worker = first_publication(mut l, a)?
+    let seat = option.unwrap(bucket()).seat
+    expect(asked(mut l, FetchCode(a, clone(seat), [BodyKey(digest(1))], false, 100)), "")?
+    let actions = asked(mut l, FetchCode(a, clone(seat), [GroupKey(digest(2))], true, 100))
+    let RunHelper(code, order, _) = actions[0] else {
+        return Error("no fetch")
+    }
+    let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
+    let Ok(Fetch(job)) = std.codec.decode(codec, order) else {
+        return Error("the helper was not ordered to fetch")
+    }
+    let (BodyKey(body), GroupKey(group)) = (view job.keys[0], view job.keys[1]) else {
+        return Error("the helper got other objects")
+    }
+    assert(list.len(job.keys) == 2 && body == digest(1) && group == digest(2))
+    expect(reported(mut l, ProcessStarted(code)), "")?
+
+    // Each object that arrives starts the time limit again. Without one the attempt ends, and the
+    // worker forgets it.
+    expect(passed(mut l, 99999999), "")?
+    expect(reported(mut l, FetchReported(code, Progressed(1, 7))), "fetched-1-1-7")?
+    assert(list.is_empty(killed(passed(mut l, 199999998))))
+    assert(killed(passed(mut l, 199999999)) == [code])
+    expect(reported(mut l, FetchReported(code, Progressed(2, 9))), "")?
+    let late = helper_left(mut l, code, Signal(9))?
+    expect(late, "\(FETCH_LATE) send-\(worker)")
+}
+
+@test
+fn a_fetch_ends_with_its_attempt() -> Result[(), String] {
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let _ = first_publication(mut l, a)?
+    let released = fetching(mut l, a, [BodyKey(digest(1))])?
+    assert(killed(asked(mut l, Release(a))) == [released])
+    expect(helper_left(mut l, released, Signal(9))?, "")?
+
+    // A new Catalog did not ask for it.
+    let left = fetching(mut l, a, [RecipeKey(digest(4))])?
+    assert(killed(asked(mut l, Hello)) == [left])
     expect(helper_left(mut l, left, Signal(9))?, "")
 }
 
@@ -3635,11 +3741,15 @@ fn streamed(places: Option[u64]) -> Process {
 @test
 fn a_waiting_child_stream_holds_under_one_mebibyte(tasks: Tasks) waits {
     let (to, _): (Sender[Feed], Receiver[Feed]) = channel.new(1)
+    let (stage, _): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(1)
+    let (stage, _): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(1)
     let count = runtime.root_limit() / 1048576 * 3 / 4
     let mut sides: List[ChildSide] = list.new()
     let mut streams: List[List[Halves]] = list.new()
     for op in 0u64 .. count {
-        let Some((take side, take halves)) = fund_child(tasks, op, streamed(Some(1)), to) else {
+        let Some(
+            (take side, take halves),
+        ) = fund_child(tasks, op, streamed(Some(1)), to, stage) else {
             fail("no memory for the streams of child \(op) of \(count)")
         }
         list.push(mut sides, take side)
@@ -3673,8 +3783,9 @@ fn a_child_stream_carries_frames_past_its_own_room(n: Net, tasks: Tasks, c: Cloc
     let (_, take output) = net.split(result.unwrap(host.connect(n, addr, until)))
     let (take peer, _) = result.unwrap(host.accept(mut listener, until))
     let (take read_half, take write_half) = net.split(take peer)
+    let (stage, _): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(1)
     let (to, from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
-    let (take side, take halves) = option.unwrap(fund_child(tasks, 7, streamed(None), to))
+    let (take side, take halves) = option.unwrap(fund_child(tasks, 7, streamed(None), to, stage))
     result.unwrap(channel.try_send(halves[0].0, take read_half))
     result.unwrap(channel.try_send(halves[0].1, take write_half))
     // A call and its header fit a room. The frame limit of the stream is 16 MiB.

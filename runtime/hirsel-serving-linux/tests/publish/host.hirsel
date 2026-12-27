@@ -18,6 +18,7 @@ type Desk {
     asks: u8,
     admission: Option[platform.launcher.Attempt],
     stall_ms: u64,
+    seat: Option[platform.launcher.Seat],
     // How the last deploy stands with its operator.
     phase: String
 }
@@ -191,6 +192,9 @@ fn route(mut d: Desk, take requests: List[Launcher], budget_ms: u64) waits {
             send(mut d, Hello)
         } else if let Assemble(id, prefix, _) = view req {
             let stall_ms = d.stall_ms
+            if let Some(at) = view prefix {
+                d.seat = Some(clone(at.seat))
+            }
             send(mut d, Assemble(id, clone(prefix), stall_ms))
         } else if let Release(id) = view req {
             send(mut d, Release(id))
@@ -361,6 +365,7 @@ fn reason(event: platform.launcher.Event) -> String {
     if let AdmissionFailed(_, failure) = view event {
         match failure {
             Unassembled(why) | Invalid(why) | Denied(why) | CodeMissing(_, why) => clone(why),
+            ObjectFailed(why) => platform.launcher.fault_text(why),
             Uncompiled(_)
                 | Limited(..)
                 | Red(_)
@@ -370,6 +375,8 @@ fn reason(event: platform.launcher.Event) -> String {
                 | AdmissionBusy
                 | MissingRecipe(_) => "another failure",
         }
+    } else if let RecipeFetched(_, Unfetched(why)) = view event {
+        platform.launcher.fault_text(why)
     } else {
         "another answer"
     }
@@ -538,7 +545,100 @@ fn part(all: List[String], from: u64, to: u64) -> List[String] {
 fn in_order(mut d: Desk) -> Result[(), String] waits {
     let r = fresh(mut d, "order")?
     deploy(mut d, "order", r.head.recipe, ROOMY_MS)?
-    published(mut d, "order", r, keys(r))
+    published(mut d, "order", r, keys(r))?
+    fetched(mut d, r)
+}
+
+// The next answer that is not news of a fetch's progress.
+fn fetch_answer(mut d: Desk) -> Result[platform.launcher.Event, String] waits {
+    loop {
+        let event = answer(mut d)?
+        let ObjectsFetched(..) = view event else {
+            return Ok(take event)
+        }
+    }
+}
+
+fn fetch(
+    mut d: Desk,
+    id: platform.launcher.Attempt,
+    keys: List[platform.launcher.Wanted],
+    last: bool,
+) -> Result[(), String] waits {
+    let Some(seat) = clone(d.seat) else {
+        return Error("no release named the bucket")
+    }
+    send(mut d, FetchCode(id, take seat, clone(keys), last, ROOMY_MS))
+    Ok(())
+}
+
+// Reads a published release back as a host that holds none of it would ask for it.
+fn fetched(mut d: Desk, r: release.Release) -> Result[(), String] waits {
+    let id = platform.launcher.Attempt(hi: 77, lo: 1)
+    let root = view r.head.recipe
+    fetch(mut d, id, [RecipeKey(clone(root))], true)?
+    let mut recipe: Bytes = []
+    loop {
+        let event = fetch_answer(mut d)?
+        let RecipeFetched(_, said) = view event else {
+            return Error("the recipe did not come back")
+        }
+        match said {
+            Piece(chunk) => list.append(mut recipe, chunk),
+            Read => (),
+            Ended => break,
+            Unfetched(why) => return Error(platform.launcher.fault_text(why)),
+        }
+    }
+    let mut stored: Bytes = []
+    result.unwrap(std.file.read(d.code, mut stored, "recipes/\(root:x)"))
+    if recipe != stored {
+        return Error("another recipe came back")
+    }
+
+    let group = platform.launcher.Group(name: "order", incarnation: 1)
+    let approvals = platform.launcher.Approvals(
+        recording: false,
+        foreign: [],
+        exec: [],
+        old: None,
+        packages: [],
+        publish: None,
+        room: None,
+    )
+    let due = host.wall_ms(d.clock) + ROOMY_MS
+    for lacks in [false, true] {
+        send(mut d, Admit(clone(group), id, Publication(clone(root)), clone(approvals), due))
+        let Admitted(..) = fetch_answer(mut d)? else {
+            return Error("the worker did not admit the release")
+        }
+        let last = list.len(r.parts) - 1
+        for i in 0 .. list.len(r.parts) {
+            let mut keys: List[platform.launcher.Wanted] = []
+            for member in r.parts[i] {
+                list.push(mut keys, clone(member.want))
+            }
+            if lacks && i == last {
+                list.push(mut keys, BodyKey(filled(32, 5)))
+            }
+            fetch(mut d, id, keys, i == last)?
+        }
+        let event = fetch_answer(mut d)?
+        if lacks {
+            let AdmissionFailed(_, ObjectFailed(Missing(BodyKey(hash)))) = view event else {
+                return Error("an absent object was not named")
+            }
+            if hash != filled(32, 5) {
+                return Error("another object was called absent")
+            }
+        } else {
+            let Admitted(..) = view event else {
+                return Error("the worker received something else: \(reason(event))")
+            }
+        }
+        send(mut d, Release(id))
+    }
+    Ok(())
 }
 
 // Fails one upload, which stores the first `kept` objects.
@@ -661,6 +761,12 @@ fn without_key(mut d: Desk, why: String) -> Result[(), String] waits {
     }
     if !list.is_empty(log(mut d)) {
         return Error("the store was asked something")
+    }
+    let id = platform.launcher.Attempt(hi: 77, lo: 1)
+    fetch(mut d, id, [RecipeKey(clone(r.head.recipe))], true)?
+    let event = fetch_answer(mut d)?
+    let RecipeFetched(_, Unfetched(NoCredential)) = view event else {
+        return Error("a fetch without a key ended otherwise: \(reason(event))")
     }
     Ok(())
 }
@@ -793,6 +899,7 @@ fn catalog(
         asks: 0,
         admission: None,
         stall_ms: ROOMY_MS,
+        seat: None,
         phase: "",
     )
     skip_log(mut d)

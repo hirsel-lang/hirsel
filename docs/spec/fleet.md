@@ -1347,7 +1347,15 @@ post-send stall.
   only after the recipe object is present. A publish that fails refuses the deploy
   `CodeMissing`, and no release is recorded. Hosts fetch missing objects by digest from the
   bucket and pass them through the launcher's `Admit`, `Need`, `AdmitData`, `AdmitEnd`
-  exchange (RUNNER-SPEC §14.12.4). The launcher hashes each object it receives.
+  exchange (RUNNER-SPEC §14.12.4). The assembly worker hashes each object it receives.
+- **A release the Fleet asks for.** No operator is connected to send such a release's objects,
+  so the host reads each one it lacks from the bucket, in this order: site files, the recipe,
+  the code objects. The Catalog names the objects and the launcher runs `code_publish` to read
+  them. Whoever stores an object checks it against its hash: the asset stage a site file, the
+  Catalog the recipe, the assembly worker a code object. `host.operator.admission_ms` limits
+  the time without progress, not the whole fetch. An absent object, a host without the bucket
+  key and a failed read fail the request with class `Store`, an object with other bytes than its
+  name with class `Invalid`; the text names the object.
 - **Site files and admission records.** In the same helper run, after the recipe, the helper
   writes each file of the release's asset generation to `PREFIX/code/objects/asset/<sha256>`.
   It takes the file list from the generation's manifest, which must hash to the generation the

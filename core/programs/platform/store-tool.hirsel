@@ -566,13 +566,14 @@ pub fn code_publish(
         PublishRecord(
             job,
         ) => (job.deadline_ms, Some((clone(job.seat), platform.record_publish_lanes(job.record)))),
+        Fetch(job) => (job.stall_ms, Some((clone(job.seat), platform.fetch_lanes()))),
     }
     let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), allowed)
     let Some(right) = runner.bucket_cred(runner.BUCKET_WRITER) else {
-        return unpublished(out, "missing credential right writer\n")
+        return unanswered(out, order, NoCredential, "missing credential right writer\n")
     }
     let Ok(take keys) = std.cred.credentials(right, At(clock, deadline)) else {
-        return unpublished(out, "unreadable credential right writer\n")
+        return unanswered(out, order, NoCredential, "unreadable credential right writer\n")
     }
     let Some((take seat, take lanes)) = take wanted else {
         return Ok(())
@@ -598,7 +599,8 @@ pub fn code_publish(
     ) {
         Ok(take started) => take started,
         Error(e) => {
-            return unpublished(out, "the bucket client did not start: \(s3.error_text(e))\n")
+            let why = "the bucket client did not start: \(s3.error_text(e))"
+            return unanswered(out, order, Failed(clone(why)), "\(why)\n")
         },
     }
     let done = match order {
@@ -614,10 +616,69 @@ pub fn code_publish(
             )
         },
         PublishRecord(job) => platform.publish_admission(mut client, job.record, deadline),
+        Fetch(job) => return fetch_objects(mut client, job.keys, out, clock, job.stall_ms),
     }
     match done {
         Ok(()) => Ok(()),
         Error(e) => unpublished(out, publish_refusal(e)),
+    }
+}
+
+// A fetch's answers are frames, so its refusal must be one too.
+fn unanswered(
+    out: Stdout,
+    order: launcher.CodeOrder,
+    fault: launcher.ObjectFault,
+    said: String,
+) -> Result[(), Exit] waits {
+    if let Fetch(_) = order {
+        send_fetched(out, Unfetched(clone(fault)))?
+        return Error(Exit(status: 74))
+    }
+    unpublished(out, said)
+}
+
+fn send_fetched(out: Stdout, said: launcher.Fetched) -> Result[(), Exit] waits {
+    let codec: std.codec.Codec[launcher.Fetched] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(codec, mut raw, said) ?=> |_| Exit(status: 74)
+    let mut frame: Bytes = list.with_capacity(4 + list.len(raw))
+    std.codec.put_u32(mut frame, int.narrow(list.len(raw)))
+    list.append(mut frame, raw)
+    stdout.write_bytes(out, frame) ?=> |_| Exit(status: 74)
+    Ok(())
+}
+
+const FETCHED_BYTES: u64 = 65536
+
+fn fetch_objects(
+    mut c: s3.Client,
+    keys: List[launcher.Wanted],
+    out: Stdout,
+    clock: Clock,
+    stall_ms: u64,
+) -> Result[(), Exit] waits {
+    let mut reads = platform.object_reads(clone(keys))
+    loop {
+        let due = std.clock.deadline_after_ms(host.mono_ns(clock), stall_ms)
+        match platform.next_piece(mut c, mut reads, due) {
+            Ok(Some((piece, whole))) => {
+                let mut at = 0u64
+                while at < list.len(piece) {
+                    let end = order.min(at + FETCHED_BYTES, list.len(piece))
+                    send_fetched(out, Piece(clone(list.slice(piece, at, end))))?
+                    at = end
+                }
+                if whole {
+                    send_fetched(out, Read)?
+                }
+            },
+            Ok(None) => return send_fetched(out, Ended),
+            Error(e) => {
+                send_fetched(out, Unfetched(platform.fetch_fault(e)))?
+                return Error(Exit(status: 74))
+            },
+        }
     }
 }
 
@@ -631,32 +692,18 @@ pkg fn publish_refusal(e: platform.PublishFailed) -> String {
         Unpublishable(_) => string.from("a member has no code object name\n"),
         Unreadable(_) => string.from("a member is not in the host's code store at its length\n"),
         Mismatched(wanted) => {
-            "the \(wanted_kind(wanted)) object's bytes in the host's code store do not hash to its name\n"
+            "the \(launcher.wanted_kind(wanted)) object's bytes in the host's code store do not hash to its name\n"
         },
         // The whole cause, e.g. `Retriable(Net(Reset))`: the operator and the
         // owner of a failed publish read which request failed and why.
         Bucket(wanted, error) => {
-            "the bucket refused the \(wanted_kind(wanted)) object: \(s3.error_text(error))\n"
+            "the bucket refused the \(launcher.wanted_kind(wanted)) object: \(s3.error_text(error))\n"
         },
         NoSiteFiles => string.from("the release's site files are not in the host's asset store\n"),
         RecordRefused(error) => {
             "the bucket refused the admission record: \(s3.error_text(error))\n"
         },
     }
-}
-
-fn wanted_kind(wanted: launcher.Wanted) -> String {
-    let kind = match wanted {
-        GroupKey(_) => "group",
-        BodyKey(_) => "body",
-        AnnexKey(_) => "annex",
-        ArchiveKey(_) => "archive",
-        ValueKey(_) => "value",
-        BlobKey(_) => "source blob",
-        RecipeKey(_) => "recipe",
-        AssetBlobKey(_) => "site file",
-    }
-    string.from(kind)
 }
 
 fn publication_refusal(err: Stderr, problem: store.PublicationError) -> Result[(), Exit] waits {

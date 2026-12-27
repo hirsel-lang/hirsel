@@ -130,8 +130,67 @@ pub type RecordJob: codec + send {
     deadline_ms: u64
 }
 
+pub type FetchJob: codec + send {
+    seat: Seat,
+    keys: List[Wanted],
+    stall_ms: u64
+}
+
 // `OpenKey` only shows that the publisher starts and can read its key.
-pub type CodeOrder: codec + send = OpenKey | Publish(CodeJob) | PublishRecord(RecordJob)
+pub type CodeOrder: codec + send =
+    OpenKey
+    | Publish(CodeJob)
+    | PublishRecord(RecordJob)
+    | Fetch(FetchJob)
+
+// What the helper says of a fetch: each object's bytes in pieces and then `Read`, and at last one
+// of the others.
+pub type Fetched: codec + send = Piece(Bytes) | Read | Ended | Unfetched(ObjectFault)
+
+pub type ObjectFault: codec + send =
+    Missing(Wanted)
+    | Damaged(Wanted)
+    | NoCredential
+    | Failed(String)
+
+pub fn fault_text(why: ObjectFault) -> String {
+    match why {
+        Missing(w) => "the bucket has no \(wanted_kind(w)) \(std.hex.encode(object_hash(w)))",
+        Damaged(
+            w,
+        ) => "the \(wanted_kind(w)) \(std.hex.encode(object_hash(w))) does not match its hash",
+        NoCredential => "this host cannot open the key that host.bucket.cred names",
+        Failed(text) => clone(text),
+    }
+}
+
+pub fn wanted_kind(wanted: Wanted) -> String {
+    match wanted {
+        GroupKey(_) => "group",
+        BodyKey(_) => "body",
+        AnnexKey(_) => "annex",
+        ArchiveKey(_) => "archive",
+        ValueKey(_) => "value",
+        BlobKey(_) => "source blob",
+        RecipeKey(_) => "recipe",
+        AssetBlobKey(_) => "site file",
+        RecordKey(_) => "admission record",
+    }
+}
+
+pub fn object_hash(w: Wanted) -> Bytes {
+    match w {
+        GroupKey(h) => clone(h),
+        BodyKey(h) => clone(h),
+        AnnexKey(h) => clone(h),
+        ArchiveKey(h) => clone(h),
+        ValueKey(h) => clone(h),
+        BlobKey(h) => clone(h),
+        RecipeKey(h) => clone(h),
+        AssetBlobKey(h) => clone(h),
+        RecordKey(h) => clone(h),
+    }
+}
 
 // The name of the installed certificate helper. The code store holds no record of it.
 pub fn certs_assembly() -> Bytes {
@@ -237,6 +296,24 @@ pub fn code_object(w: Wanted) -> Option[(u8, String, Bytes)] {
         BlobKey(_) => None,
         RecipeKey(_) => None,
         AssetBlobKey(_) => None,
+        RecordKey(_) => None,
+    }
+}
+
+/// The answer for a fetch that this host cannot start.
+pub fn fetch_refusal(a: Attempt, keys: List[Wanted], why: ObjectFault) -> Event {
+    match list.first(keys) {
+        Some(AssetBlobKey(_)) => AssetsFailed(a, clone(why)),
+        Some(RecipeKey(_) | RecordKey(_)) => RecipeFetched(a, Unfetched(clone(why))),
+        None
+            | Some(
+                launcher.GroupKey(..)
+                    | launcher.BodyKey(..)
+                    | launcher.AnnexKey(..)
+                    | launcher.ArchiveKey(..)
+                    | launcher.ValueKey(..)
+                    | launcher.BlobKey(..),
+            ) => AdmissionFailed(a, ObjectFailed(clone(why))),
     }
 }
 
@@ -508,6 +585,7 @@ pub type Wanted: codec + send =
     | BlobKey(Bytes)
     | RecipeKey(Bytes)
     | AssetBlobKey(Bytes)
+    | RecordKey(Bytes)
 
 pub type Grants: codec + send {
     added: List[String],
@@ -578,6 +656,7 @@ pub type Failure: codec + send =
     | AdmissionBusy
     | MissingRecipe(Bytes)
     | CodeMissing(Bytes, String)
+    | ObjectFailed(ObjectFault)
 
 pub type CutoverKey: codec + key + send {
     old: Child,
@@ -681,6 +760,9 @@ pub type Request: codec + send =
     | PlacesWithdrawn(u64, u64, u64, List[u64])
     // A signed admission record and how many milliseconds its publication may take.
     | PublishAdmission(Attempt, Seat, Bytes, u64)
+    // Objects that this host reads from the bucket, as a client would send them. The flag marks
+    // the last part of the list, and the last field is how many milliseconds may pass without progress.
+    | FetchCode(Attempt, Seat, List[Wanted], bool, u64)
 
 pub type Finding: codec + send = Unregistered | Unwakeable | Waking
 
@@ -725,6 +807,8 @@ pub type Refusal: codec + send =
     | Mismatch
     | Image(String)
     | Spawn(String)
+    // A sealed value that the Place's grants name was not given to this host.
+    | Unsealed
     | Unbuilt(String)
     | FrontCapacity(u64, u64)
     | PackCapacity(u64)
@@ -766,7 +850,7 @@ pub type Event: codec + send =
     | SeatStoreDeleted(u64, u64, Bytes)
     | AssetsNeed(Attempt, List[Bytes], bool)
     | AssetsStaged(Attempt, Bytes)
-    | AssetsFailed(Attempt, String)
+    | AssetsFailed(Attempt, ObjectFault)
     | CapturePart(Attempt, u64, Bytes, bool)
     | CaptureFailed(Attempt, String)
     | WorkloadsSampled(u64, List[WorkloadSample])
@@ -815,6 +899,9 @@ pub type Event: codec + send =
     | AdmissionPublished(Attempt, Bytes, Option[String])
     // A name the ingress serves and the wall time its certificate ends, as control frame 14 says.
     | EdgeCertified(String, u64)
+    | RecipeFetched(Attempt, Fetched)
+    // How many objects and bytes of the attempt's newest `FetchCode` this host has read.
+    | ObjectsFetched(Attempt, u64, u64)
 
 pub type FrontEvent: codec + send =
     FrontWriterStopped(Group, u64, u64, u64, u64, u64)
@@ -1516,6 +1603,7 @@ pub fn handle(mut f: Fake, take r: Request) -> List[Event] {
         Admit(_, _, _, _, _) => (),
         AdmitData(_, _) => (),
         AdmitEnd(_) => (),
+        FetchCode(_, _, _, _, _) => (),
         Assemble(_, _, _) | AssembleDescribe(_, _, _) => (),
         PublishAdmission(a, _, record, _) => if !f.records_held {
             push_event(

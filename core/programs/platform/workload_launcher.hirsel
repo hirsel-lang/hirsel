@@ -8,6 +8,8 @@ pub type ChildStream: send =
     // The frames of a lifecycle stream on the child's standard input and output.
     | Exchange
     | AnswerOnly(u64)
+    // The frames of a fetch, which go to the receiver of a client's upload for this attempt.
+    | Fetching(launcher.Attempt, FetchInto)
 
 pub type Process: send {
     group: String,
@@ -35,7 +37,7 @@ pub type Action: send =
     | Resolve(u64, Bytes)
     | Run(u64, Process)
     // Start code_publish with its order on stdin.
-    | RunHelper(u64, Bytes)
+    | RunHelper(u64, Bytes, ChildStream)
     | StartJournal(u64, u64, String, String, String, String)
     // The link's op, address, node, incarnation and controller roster.
     | StartLink(u64, String, u64, u64, Bytes)
@@ -76,6 +78,7 @@ pub type Report: send =
     | ProcessExited(u64, launcher.Status, Option[u64])
     | ChildReplied(u64, runner.HostReply)
     | ChildAnswered(u64, Bytes)
+    | FetchReported(u64, FetchNews)
     // The report file of a Prepare that exited, or None when it cannot be read.
     | ReportRead(u64, Option[Bytes])
     // A number that changes whenever the export does, or None when it cannot be read.
@@ -177,6 +180,9 @@ pub opaque type State {
     publishing: Map[launcher.Attempt, Publication],
     // By the op of the helper that uploads it.
     records: Map[u64, RecordUpload],
+    fetches: Map[u64, CodeFetch],
+    // The parts of a fetch's list, until the last one arrives.
+    listing: Map[launcher.Attempt, List[launcher.Wanted]],
     // The record of each assembled attempt until its release. The worker reserves it too,
     // but the worker can die first.
     assembled: Map[launcher.Attempt, Bytes],
@@ -231,6 +237,8 @@ pub fn initial() -> State {
         attempts: map.new(),
         publishing: map.new(),
         records: map.new(),
+        fetches: map.new(),
+        listing: map.new(),
         assembled: map.new(),
         sweep: None,
         evaluations: list.new(),
@@ -1257,7 +1265,7 @@ fn failure_text(code: u64, errno: u64, width: u64) -> launcher.Refusal {
         4 => Spawn("the group directory cannot be opened"),
         5 => Spawn("the child stream was not accepted"),
         8 => Spawn("the release files are not stored on this host"),
-        9 => Spawn("a sealed value this Place's grants name was not given to this host"),
+        9 => Unsealed,
         10 => Spawn(pool_refusal(errno, width)),
         11 => Image("the assembly is not a packed image"),
         7 => StreamCapacity,
@@ -1719,6 +1727,7 @@ fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
     for (id, _) in replace(mut l.attempts, map.new()) {
         tell(mut out, AdmissionFailed(id, Unassembled(clone(why))))
         let _ = stop_publication(mut l, id, Forgotten, mut out)
+        stop_fetch(mut l, id, mut out)
     }
     match l.sweep {
         Some(Fencing(_)) => {
@@ -1765,8 +1774,11 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             }
             return
         },
-        AdmissionFailed(a, _)
-            | Assembled(a, ..)
+        AdmissionFailed(a, _) => {
+            stop_fetch(mut l, a, mut out)
+            option.is_some(map.remove(mut l.attempts, a))
+        },
+        Assembled(a, ..)
             | DescribedAssembly(a, ..)
             | RecoveredAssembly(a, ..)
             | PublishAssembled(a, ..) => option.is_some(map.remove(mut l.attempts, a)),
@@ -1804,6 +1816,8 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | launcher.EdgeRowsRefused(..)
             | launcher.EdgeCertified(..)
             | launcher.AdmissionPublished(..)
+            | launcher.RecipeFetched(..)
+            | launcher.ObjectsFetched(..)
             | launcher.PlaceDropped(..)
             | launcher.ForkRan(..)
             | launcher.DevRegister(..)
@@ -1883,6 +1897,8 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | launcher.EdgeRowsRefused(..)
             | launcher.EdgeCertified(..)
             | launcher.AdmissionPublished(..)
+            | launcher.RecipeFetched(..)
+            | launcher.ObjectsFetched(..)
             | launcher.CollectFailed(..)
             | launcher.PlaceDropped(..)
             | launcher.ForkRan(..)
@@ -2018,6 +2034,7 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         },
         ProcessExited(op, status, oom) => exited(mut l, op, status, oom, mut out),
         ChildReplied(op, take reply) => replied(mut l, op, take reply, mut out),
+        FetchReported(..) => (),
         ChildAnswered(op, take answer) => if let Some(take held) = take_run(mut l, op) {
             let mut run = take held
             run.answer = Some(take answer)
@@ -2752,6 +2769,8 @@ fn code_swept(mut l: State, op: u64, event: launcher.Event, mut out: List[Action
                 | launcher.EdgeRowsRefused(..)
                 | launcher.EdgeCertified(..)
                 | launcher.AdmissionPublished(..)
+                | launcher.RecipeFetched(..)
+                | launcher.ObjectsFetched(..)
                 | launcher.CollectFailed(..)
                 | launcher.PlaceDropped(..)
                 | launcher.ForkRan(..)
@@ -2835,6 +2854,7 @@ fn close_admissions(mut l: State, g: launcher.Group, mut out: List[Action]) {
         if !stop_publication(mut l, id, Forgotten, mut out) {
             forward_admission(mut l, id, Release(id), mut out)
         }
+        stop_fetch(mut l, id, mut out)
         let _ = map.remove(mut l.attempts, id)
         tell(mut out, AdmissionFailed(id, Invalid("group closed during admission")))
     }
@@ -2979,6 +2999,9 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         PublishAdmission(id, seat, take record, allowed_ms) => {
             publish_admission(mut l, id, seat, take record, allowed_ms, mut out)
         },
+        FetchCode(id, seat, keys, last, stall_ms) => {
+            fetch_code(mut l, id, seat, keys, last, stall_ms, mut out)
+        },
         HoldAdmission(id) => {
             forward_admission(mut l, id, HoldAdmission(id), mut out)
             let _ = map.remove(mut l.attempts, id)
@@ -2986,7 +3009,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         StagePackages(
             id,
             ..,
-        ) => tell(mut out, AssetsFailed(id, "this host does not store packages")),
+        ) => tell(mut out, AssetsFailed(id, Failed("this host does not store packages"))),
         ReadCapture(id, ..) => tell(mut out, CaptureFailed(id, "no capture is held")),
         SampleWorkloads(conn, _) => tell(mut out, WorkloadsSampled(conn, list.new())),
         TailTelemetry(conn, ..) => tell(mut out, TelemetryTailed(conn, TailUnavailable)),
@@ -3313,6 +3336,7 @@ fn relay_request(
             | launcher.ReadFrontAsset(..)
             | launcher.BrowserReply(..)
             | launcher.PublishAdmission(..)
+            | launcher.FetchCode(..)
             | launcher.PlacesWithdrawn(..) => None,
     }
     if let Some(i) = binding {
@@ -3769,7 +3793,8 @@ type ChildReader: send {
     input: Receiver[ReadHalf],
     stream: ChildStream,
     rooms: ReaderRooms,
-    to: Sender[Feed]
+    to: Sender[Feed],
+    assets: Sender[AssetOrder]
 }
 
 /// Keeps the most useful part of a bounded helper answer. Helpers commonly put the
@@ -3787,7 +3812,14 @@ fn append_answer_tail(mut raw: Bytes, chunk: Bytes, bound: u64) -> Bytes {
 }
 
 fn read_child(take seed: ChildReader) -> () waits {
-    let ChildReader(op, input: take opened, stream, rooms: take rooms, to: take to) = take seed
+    let ChildReader(
+        op,
+        input: take opened,
+        stream,
+        rooms: take rooms,
+        to: take to,
+        assets: take assets,
+    ) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
@@ -3813,6 +3845,9 @@ fn read_child(take seed: ChildReader) -> () waits {
             if clean {
                 let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
             }
+        },
+        Fetching(a, into) => {
+            clean = read_fetched(mut input, a, into, op, to, assets)
         },
         Lifecycle | Exporting | Exchange => {
             let mut made: u64 = 0
@@ -4069,7 +4104,7 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     let mut mode: u64 = match process.stream {
         Lifecycle => 1,
         Exporting => 129,
-        Exchange | AnswerOnly(_) => 2,
+        Exchange | AnswerOnly(_) | Fetching(..) => 2,
     }
     if mode & 1 != 0 {
         push_text(mut body, "HIRSEL_CONTROL_FD=4")
@@ -4112,8 +4147,15 @@ type Opening = Opened(ChildSide) | NoRoom | NoCustody(String)
 // host-run accepts the child's stream while it handles the start request, so
 // the stream must be connected and named first. A stream that no start follows
 // would be taken for the next child's, so its tasks are funded before it opens.
-fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed]) -> Opening waits {
-    let Some((take side, take streams)) = fund_child(tasks, op, process, to) else {
+fn open_child(
+    tasks: Tasks,
+    n: Net,
+    op: u64,
+    process: Process,
+    to: Sender[Feed],
+    assets: Sender[AssetOrder],
+) -> Opening waits {
+    let Some((take side, take streams)) = fund_child(tasks, op, process, to, assets) else {
         return NoRoom
     }
     // host-run takes the lifecycle stream first and the Places stream second.
@@ -4131,6 +4173,7 @@ fn fund_child(
     op: u64,
     process: Process,
     to: Sender[Feed],
+    assets: Sender[AssetOrder],
 ) -> Option[(ChildSide, List[Halves])] waits {
     let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
     let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
@@ -4140,6 +4183,8 @@ fn fund_child(
         Lifecycle | Exporting | Exchange => CHILD_READER_BYTES,
         // The tail that is kept, its copy and the list that grows between them.
         AnswerOnly(bound) => int.saturating_add(int.saturating_mul(bound, 4), CHILD_TASK_BYTES),
+        // The frame, its decoded piece, the list that grows for it and the request.
+        Fetching(..) => int.saturating_add(FETCH_FRAME_BYTES * 5, CHILD_TASK_BYTES),
     }
     let Ok(
         take reading,
@@ -4152,6 +4197,7 @@ fn fund_child(
             stream: clone(process.stream),
             rooms: take reader_rooms,
             to: channel.sender(to),
+            assets: channel.sender(assets),
         ),
         read_child,
     ) else {
@@ -4174,7 +4220,7 @@ fn fund_child(
     }
     let open = match process.stream {
         Lifecycle | Exporting | Exchange => Some(take commands),
-        AnswerOnly(_) => None,
+        AnswerOnly(_) | Fetching(..) => None,
     }
     let mut side = ChildSide(
         commands: take open,
@@ -4338,7 +4384,7 @@ pub fn serve(
         bytes 33554432,
         input,
         channel.sender(to),
-        take stage,
+        channel.sender(stage),
         take asset_reads,
         read_catalog,
     )
@@ -4547,7 +4593,7 @@ pub fn serve(
                             continue
                         },
                     }
-                    match open_child(tasks, n, op, process, to) {
+                    match open_child(tasks, n, op, process, to, stage) {
                         Opened(take side) => {
                             map.insert(mut sides, op, take side)
                             order_child(mut custody, frame, mut lost)
@@ -4567,14 +4613,14 @@ pub fn serve(
                         },
                     }
                 },
-                RunHelper(op, take order) => {
+                RunHelper(op, take order, stream) => {
                     let process = Process(
                         group: "",
                         assembly: list.new(),
                         memory: None,
                         assets: None,
                         pool: None,
-                        stream: AnswerOnly(HELPER_ANSWER_BYTES),
+                        stream: clone(stream),
                         places: None,
                         seat: None,
                         args: list.new(),
@@ -4582,7 +4628,7 @@ pub fn serve(
                         stream_listener: None,
                         handover: None,
                     )
-                    match open_child(tasks, n, op, process, to) {
+                    match open_child(tasks, n, op, process, to, stage) {
                         Opened(take side) => {
                             map.insert(mut sides, op, take side)
                             let frame = custody_frame(11, op, CODE_PUBLISH_HELPER, 0, [])

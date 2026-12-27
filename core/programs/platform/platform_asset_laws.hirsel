@@ -142,6 +142,7 @@ fn deploy_assets_stage_before_release_admission(c: Clock, rnd: Random) -> Result
                 | launcher.ReadFrontAsset(..)
                 | launcher.BrowserReply(..)
                 | launcher.PublishAdmission(..)
+                | launcher.FetchCode(..)
                 | launcher.PlacesWithdrawn(..) => (),
         }
     }
@@ -1805,7 +1806,7 @@ fn class_uploads_are_private_to_the_issuing_birth(c: Clock, rnd: Random) -> Resu
             )
             ticket
         }
-        feed(mut r, [AssetsFailed(probe, "cancel probe")])
+        feed(mut r, [AssetsFailed(probe, Failed("cancel probe"))])
     }
     let digest = digest_of(b"package")
     let mut package: Bytes = [4u8]
@@ -1835,7 +1836,7 @@ fn class_uploads_are_private_to_the_issuing_birth(c: Clock, rnd: Random) -> Resu
             )
             ticket
         }
-        feed(mut r, [AssetsFailed(probe, "cancel probe")])
+        feed(mut r, [AssetsFailed(probe, Failed("cancel probe"))])
     }
     expect(catalog_version(r) == before, "staging changed the published release")
     unplug(mut r)
@@ -2011,6 +2012,180 @@ fn a_first_install_waits_for_its_admission_record(c: Clock, rnd: Random) -> Resu
         } else {
             expect(is_failed(phase, StoreClass), "a first release without a record did not fail")
         }
+        unplug(mut r)
+    }
+    Ok(())
+}
+
+/// A release of `root` that the Fleet asks for. Nobody is connected to send its objects.
+fn fleet_release(mut r: Rig, root: Bytes) -> (Bytes, launcher.Attempt) waits {
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll Bucket host")
+    add(mut r, "web", "t")
+    let target = must(subject_of(r.h, "web"), "observe web")
+    let mut spec = fixture_policy(r, "web")
+    spec.assets = Some(one_asset())
+    let d = request_id(931u64)
+    send(
+        mut r,
+        431u64,
+        BeginAsk(
+            clone(d),
+            take target,
+            AttestedBegin(clone(root)),
+            list.new(),
+            list.new(),
+            take spec,
+            false,
+        ),
+    )
+    let mut row = option.unwrap(must(request_row(r.h, d), "request row"))
+    row.principal = FleetRelease([9u8; 32])
+    let saved = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(t), store.copy_env(d), store.copy_env(row)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0.requests, e.1, e.2))
+            },
+        )
+    }
+    let _ = must(decided(mut r.h, take saved), "record the Fleet as the requester")
+    let _ = map.remove(mut r.h.owners, d)
+    let a = staging_attempt(r)
+    (take d, a)
+}
+
+/// Whether the `n`th object asked of the bucket, and the newest, is `want` for this attempt.
+fn fetched_last(r: Rig, a: launcher.Attempt, n: u64, want: Bytes, last: bool) -> bool {
+    let mut count = 0u64
+    let mut right = false
+    for asked in r.asked {
+        if let launcher.FetchCode(for_attempt, seat, keys, done, _) = asked {
+            for i in 0 .. list.len(keys) {
+                count += 1
+                right = same_attempt(for_attempt, a)
+                    && seat.prefix == "f/code/"
+                    && launcher.object_hash(keys[i]) == want
+                    && (done && i + 1 == list.len(keys)) == last
+            }
+        }
+    }
+    right && count == n
+}
+
+@test
+fn a_release_without_a_client_fetches_what_it_lacks(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let recipe = b"a recipe another host published"
+    let root = clone(bytebuf.view_inline(
+        option.unwrap(store.code_object_hash("recipe", recipe)),
+        0,
+        32,
+    ))
+    let site = digest_of(b"x")
+    for fault in 0u64 .. 6 {
+        let mut r = bucket_rig(c, rnd)
+        let (d, staging) = fleet_release(mut r, root)
+        feed(mut r, [AssetsNeed(staging, [clone(site)], true)])
+        expect(
+            fetched_last(r, staging, 1, site, true),
+            "the site file was not fetched from the bucket",
+        )
+        if fault == 1 {
+            feed(mut r, [AssetsFailed(staging, Missing(AssetBlobKey(clone(site))))])
+            expect(
+                is_failed(request_phase(r, d), StoreClass),
+                "a release whose site file is not in the bucket went on",
+            )
+            unplug(mut r)
+            continue
+        }
+
+        // Objects that keep arriving hold the admission open past one limit.
+        let limit = r.h.policy.admission_ms
+        at_wall(mut r, T0 + limit - 1)
+        feed(mut r, [ObjectsFetched(staging, 0, 1048576)])
+        at_wall(mut r, T0 + 2 * limit - 2)
+        expect(!is_failed(request_phase(r, d), InvalidClass), "arriving objects hit the limit")
+        if fault == 2 {
+            at_wall(mut r, T0 + 2 * limit - 1)
+            expect(
+                is_failed(request_phase(r, d), InvalidClass) && released(r, staging),
+                "a fetch that brought nothing for one limit kept its admission",
+            )
+            unplug(mut r)
+            continue
+        }
+        feed(mut r, [AssetsStaged(staging, digest_of(b"generation"))])
+        let (a, _, ends) = option.unwrap(last_admit_deadline(r))
+        expect(
+            ends == 18446744073709551615,
+            "the launcher was told to end the fetch at a fixed time",
+        )
+
+        feed(mut r, [AdmissionFailed(a, MissingRecipe(clone(root)))])
+        expect(fetched_last(r, a, 2, root, true), "the recipe was not fetched from the bucket")
+        if fault == 3 {
+            feed(mut r, [RecipeFetched(a, Piece(b"another recipe")), RecipeFetched(a, Ended)])
+            expect(
+                is_failed(request_phase(r, d), InvalidClass) && released(r, a),
+                "a recipe with other bytes than its name was admitted",
+            )
+            unplug(mut r)
+            continue
+        }
+        if fault == 4 {
+            feed(mut r, [RecipeFetched(a, Unfetched(NoCredential))])
+            expect(
+                is_failed(request_phase(r, d), StoreClass) && released(r, a),
+                "a release went on without a bucket credential",
+            )
+            unplug(mut r)
+            continue
+        }
+        feed(
+            mut r,
+            [
+                RecipeFetched(a, Piece(b"a recipe")),
+                RecipeFetched(a, Piece(b" another host published")),
+                RecipeFetched(a, Read),
+                RecipeFetched(a, Ended),
+            ],
+        )
+        let whole = if let Some((_, Attested(named, sent))) = last_admit(r) {
+            named == root && sent == recipe
+        } else {
+            false
+        }
+        expect(whole, "the fetched recipe was not admitted as it was published")
+
+        let group = digest_of(b"group")
+        let body = digest_of(b"body")
+        feed(mut r, [Need(a, [GroupKey(clone(group))], false)])
+        expect(fetched_last(r, a, 3, group, false), "code was not fetched while more is listed")
+        feed(mut r, [Need(a, [BodyKey(clone(body))], true)])
+        expect(
+            fetched_last(r, a, 4, body, true),
+            "the last code object was not fetched as the last",
+        )
+        if fault == 5 {
+            feed(mut r, [AdmissionFailed(a, ObjectFailed(Missing(BodyKey(clone(body)))))])
+            expect(
+                is_failed(request_phase(r, d), StoreClass),
+                "a release whose code is not in the bucket went on",
+            )
+            unplug(mut r)
+            continue
+        }
+        feed(mut r, [Admitted(a, clone(root), summary_of(1u64, 0u64, launcher.no_grants()), "")])
+        let mut assembles = false
+        for asked in r.asked {
+            if let launcher.Assemble(..) = asked {
+                assembles = true
+            }
+        }
+        expect(assembles, "a release with every object did not assemble")
         unplug(mut r)
     }
     Ok(())
