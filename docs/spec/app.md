@@ -103,7 +103,7 @@ Each authority is separate. `app.create` permits ensuring and listing. `app.mana
 - A created Place requires a positive `app.memory` ceiling for each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
 - `app.rooms` lists the rooms a birth may select. Without it a birth may select either.
 - A wildcard site gives each birth its own browser origin in either room. The name is canonical lowercase with at least two suffix labels and space for the birth label. A configuration takes one wildcard.
-- `app.surface` lets the listed HTTPS origins reach one surface. It needs the wildcard site. `app.Assets` serves one immutable directory at a prefix ending in `/`, and `app.Wire` serves direct Wire.
+- `app.surface` lets the listed HTTPS origins reach one surface. It needs the wildcard site. `app.Assets` serves one immutable directory at a prefix ending in `/`, and `app.Wire` serves direct Wire. The creating Place admits each connection with its Place entry of the same name.
 - `app.asset_bytes` permits staged data files and does not require a site. The release inventory binds each destination to the length and digest of the bytes read during checking.
 - `app.network` reserves kernel bytes, busy polling and hardware timestamps. Positive `busy_poll_us` or enabled hardware timestamps require `app.rooms(place, [app.Process])`. The configuration's reviewed grants still determine network destinations.
 
@@ -139,7 +139,8 @@ app.new("sites", [
 | `app.manage` giving a created Place `Grant`, `End`, `Status`, `Control` or `Refer` | `host cannot give a created Place the Places right NAME` |
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
 | A creation chain with more than two `app.create` steps | `host cannot nest creation capabilities below a created Place` |
-| `app.surface` | `host cannot admit browsers to a created Place` |
+| `app.surface` serving `app.Assets` | `host cannot serve browser assets from a created Place` |
+| Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
 A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
@@ -479,10 +480,15 @@ The declaration digest includes the per-member map ordered by encoded member key
 
 ### Browser access to created Places
 
-Created Places are private. `hirsel deploy` refuses `app.surface`, so a release
-opens no browser surface.
+Created Places are private. `app.surface` publishes nothing by itself. The
+approved plan names the surface, its path, its origins and the entry that
+admits connections. A changed surface or origin needs a new approval.
 
-The manager explicitly exposes a service with `places.expose`. Use
+The manager explicitly exposes a service with `places.expose`. The host
+refuses a surface, path or origin outside the declaration, and an admission
+other than `ByHub` with the surface's name. That name is a `runner.place_entry`
+of the manager. It receives each connection's `runner.FrontConsult` and
+answers with a `runner.WireDecision`. Use
 `places.endpoint(p, generation, birth)` on the owning manager to check the current
 binding. `Private` means there is no open service. `Unavailable` means
 the binding could not be verified. Only
