@@ -621,6 +621,8 @@ For direct HTTP/1 listeners and handed HTTP/1 edge arrivals (plain and TLS), the
 
 When Serve relays messages to the Head, its root ingress reserves working space for decoding and the bind and granted-call allowances for all sessions. The ingress also reserves `charge.task_set(slots)` for helper completions. Divide the working space including those allowances by `charge.task(bytes[()], 4096)`, round down and add one slot for generation retirement. Ingress collects completed helpers before handling each message. Every remaining helper holds at least the minimum task charge. The message queue bounds buffered messages only.
 
+The relay from the Head to Serve holds up to 32 messages in flight. Received contents stay charged to the relay (MEM-20), and its grant is the connection's byte room plus the fixed charge of its 32 message slots (MEM-24). A message that does not fit stays in the connection until Serve returns a slot, which it does after it has dropped or moved the message's contents. When the connection to the Head is full, Serve hands one message to a waiting send and stages no more. The Head's drain accepts that send, which wakes Serve.
+
 ### 3.1 Call credit
 
 A connection may send calls up to its grant in both calls and bytes. The place backs each grant before issuing it. A call within the grant has wire and memory room. Store admission follows STORE-SPEC §1.8.

@@ -29,7 +29,7 @@ type ServeCrossState {
     routes_to_readers: bool,
     store_id: store.StoreId,
     watch_bridge: Option[Sender[std.stream_watch.Probe]],
-    head_consumed: Sender[()],
+    head_slots: Sender[Box[HeadSlot]],
     to_head: core.Client[ServeToHead],
     to_pub: core.Client[CrossPubIn],
     to_root: core.Client[ServeLifeEvent],
@@ -45,7 +45,7 @@ fn new_serve_cross_state(
     routes_to_readers: bool,
     store_id: (u64, u64),
     take watch_bridge: Option[Sender[std.stream_watch.Probe]],
-    take head_consumed: Sender[()],
+    take head_slots: Sender[Box[HeadSlot]],
     take to_head: core.Client[ServeToHead],
     take to_pub: core.Client[CrossPubIn],
     take to_root: core.Client[ServeLifeEvent],
@@ -112,7 +112,7 @@ fn new_serve_cross_state(
         routes_to_readers,
         store_id: store.StoreId(hi: store_id.0, lo: store_id.1),
         watch_bridge: take watch_bridge,
-        head_consumed: take head_consumed,
+        head_slots: take head_slots,
         to_head: take to_head,
         to_pub: take to_pub,
         to_root: take to_root,
@@ -215,16 +215,42 @@ fn sync_serve_posted_front(mut cross: ServeCrossState, fence: FrontFence) waits 
 fn run_head_to_serve_relay(
     take from_head: Inbox[HeadToServe],
     take serve_to: Sender[ServeInput],
-    take consumed: Receiver[()],
+    take returned: Receiver[Box[HeadSlot]],
 ) waits {
-    while let Ok(take msg) = conn.receive(from_head) {
-        if let Error(_) = channel.send(serve_to, CrossHeadMsg(box.new(take msg))) {
-            return
+    // Local sends keep the relay's charge, so its grant is the byte credit: a
+    // refused receive leaves the message in the connection until a slot returns.
+    let mut free: List[Box[HeadSlot]] = list.with_capacity(HEAD_RELAY_SLOTS)
+    for _ in 0u64 .. HEAD_RELAY_SLOTS {
+        list.push(mut free, box.new(HeadSlot(msg: None)))
+    }
+    loop {
+        while let Ok(take slot) = channel.try_receive(returned) {
+            list.push(mut free, take slot)
         }
-        // Local sends keep the relay's charge. Drain this message's storage
-        // before receiving another message against the same grant.
-        if let Error(_) = channel.receive(consumed) {
-            return
+        if list.is_empty(free) {
+            let Ok(take slot) = channel.receive(returned) else {
+                return
+            }
+            list.push(mut free, take slot)
+        }
+        match conn.receive(from_head) {
+            Ok(take msg) => {
+                let mut slot = option.unwrap(list.pop(mut free))
+                slot.msg = Some(take msg)
+                if let Error(_) = channel.send(serve_to, CrossHeadMsg(take slot)) {
+                    return
+                }
+            },
+            Error(Capacity(_)) => {
+                if list.len(free) == HEAD_RELAY_SLOTS {
+                    break
+                }
+                let Ok(take slot) = channel.receive(returned) else {
+                    return
+                }
+                list.push(mut free, take slot)
+            },
+            Error(Closed) => break,
         }
     }
     let _ = channel.send(serve_to, CrossHeadClosed)
@@ -1063,7 +1089,7 @@ cold fn start_serve_infra(
     let (
         serve_to,
         inbox_serve,
-    ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_slots)
+    ): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(serve_slots + HEAD_RELAY_SLOTS)
     let (
         take watch_bridge_tx,
         take watch_task,
@@ -1106,7 +1132,10 @@ cold fn start_serve_infra(
         },
         None => (None, None),
     }
-    let (consumed_to, consumed_from): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        slots_to,
+        slots_from,
+    ): (Sender[Box[HeadSlot]], Receiver[Box[HeadSlot]]) = channel.new(HEAD_RELAY_SLOTS)
     let mut cross_state = new_serve_cross_state(
         take released_reader,
         take lifecycle_reader,
@@ -1120,7 +1149,7 @@ cold fn start_serve_infra(
             Some(tx) => Some(channel.sender(tx)),
             None => None,
         },
-        take consumed_to,
+        take slots_to,
         conn.client(to_head),
         conn.client(to_pub),
         conn.client(to_root),
@@ -1140,7 +1169,7 @@ cold fn start_serve_infra(
         bytes head_to_serve_relay_bytes(h2s_bytes),
         take h2s_inbox,
         channel.sender(serve_to),
-        take consumed_from,
+        take slots_from,
         run_head_to_serve_relay,
     )
     let ctrl_relay = task.spawn(

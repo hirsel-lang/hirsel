@@ -15,6 +15,66 @@ fn release_law_approval(id: u64, count: u64) -> ReplyApproval {
     ReplyApproval(id, generation: 8, epoch: 7, count, exceptions: list.new())
 }
 
+fn relay_turn() {}
+
+@test
+fn head_relay_pipelines_to_its_byte_grant(tasks: Tasks) waits {
+    let raw = 4096u64
+    let grant = 4u64 * option.unwrap(charge.seq(1u64, raw))
+    let (
+        to,
+        take inbox,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(16u64, bytes grant))
+    let (send, events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(16u64)
+    let (
+        slots,
+        returned,
+    ): (Sender[Box[HeadSlot]], Receiver[Box[HeadSlot]]) = channel.new(HEAD_RELAY_SLOTS)
+    let relay = task.spawn(
+        tasks,
+        bytes head_to_serve_relay_bytes(grant),
+        take inbox,
+        take send,
+        take returned,
+        run_head_to_serve_relay,
+    )
+    let mut held: Deque[Box[HeadSlot]] = deque.new()
+    for id in 0u64 .. 4u64 {
+        result.unwrap(conn.send(to, CrossQueueChecked(id, 1u64, list.filled(raw, 7u8))))
+    }
+    for _ in 0u64 .. 4u64 {
+        let Ok(CrossHeadMsg(take slot)) = channel.receive(events) else {
+            fail("relay stopped inside its byte grant")
+        }
+        deque.push_back(mut held, take slot)
+    }
+    for id in 4u64 .. 8u64 {
+        result.unwrap(conn.send(to, CrossQueueChecked(id, 1u64, list.filled(raw, 7u8))))
+    }
+    for id in 0u64 .. 8u64 {
+        result.unwrap(task.join(task.spawn(tasks, bytes 0u64, relay_turn)))
+        assert(!result.is_ok(channel.try_receive(events)))
+        let mut slot = option.unwrap(deque.pop_front(mut held))
+        let Some(CrossQueueChecked(row, 1u64, take body)) = replace(mut slot.msg, None) else {
+            fail("relay lost a message")
+        }
+        assert(row == id && list.len(body) == raw)
+        drop(take body)
+        result.unwrap(channel.send(slots, take slot))
+        if id < 4u64 {
+            let Ok(CrossHeadMsg(take next)) = channel.receive(events) else {
+                fail("returned credit did not admit the next message")
+            }
+            deque.push_back(mut held, take next)
+        }
+    }
+    drop(take to)
+    let Ok(CrossHeadClosed) = channel.receive(events) else {
+        fail("unexpected relay tail")
+    }
+    result.unwrap(task.join(take relay))
+}
+
 @test
 fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] waits {
     let n = 65536u64
@@ -27,7 +87,10 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         return Error("release did not occupy the full connection room")
     }
     let (send, events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(2u64)
-    let (ack, consumed): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        slots,
+        consumed,
+    ): (Sender[Box[HeadSlot]], Receiver[Box[HeadSlot]]) = channel.new(HEAD_RELAY_SLOTS)
     let relay = task.spawn(
         tasks,
         bytes head_to_serve_relay_bytes(n),
@@ -39,10 +102,10 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
     let mut mail: Deque[WireEvent] = deque.new()
     let mut returned: List[CrossOwnerDeliveryPayload] = list.new()
     for id in 1u64 .. 5u64 {
-        let Ok(CrossHeadMsg(take boxed)) = channel.receive(events) else {
+        let Ok(CrossHeadMsg(take mut slot)) = channel.receive(events) else {
             return Error("relay closed before a full-size reply")
         }
-        let PrepareReplies(seq, take body) = box.unbox(take boxed) else {
+        let Some(PrepareReplies(seq, take body)) = replace(mut slot.msg, None) else {
             return Error("lost preparation metadata")
         }
         assert(seq == id)
@@ -60,7 +123,6 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
         } else {
             push_cross_replies_to_mail(mut mail, take replies)
         }
-        drop(take body)
         if id < 4u64 {
             let next = if id == 3u64 {
                 ReleasedOrdered(release_law_row(4, n, 4))
@@ -92,9 +154,11 @@ fn w3_1_single_release_keeps_relay_room(tasks: Tasks) -> Result[(), String] wait
                 )
             }
             result.unwrap(conn.send(to, PrepareReplies(id + 1, take next)))
+            result.unwrap(task.join(task.spawn(tasks, bytes 0u64, relay_turn)))
             assert(!result.is_ok(channel.try_receive(events)))
         }
-        result.unwrap(channel.send(ack, ()))
+        drop(take body)
+        result.unwrap(channel.send(slots, take slot))
     }
     drop(take to)
     let Ok(CrossHeadClosed) = channel.receive(events) else {
@@ -1444,7 +1508,7 @@ fn cross_queue_release_fences_and_credit(tasks: Tasks, clock: Clock, random: Ran
 }
 
 @test
-fn cross_retry_keeps_history_and_departure_order(clock: Clock) waits {
+fn cross_retry_keeps_history_and_departure_order(tasks: Tasks) waits {
     let (
         to,
         inbox,
@@ -1453,7 +1517,8 @@ fn cross_retry_keeps_history_and_departure_order(clock: Clock) waits {
         pub_to,
         _pub,
     ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(1u64, bytes 4096u64))
-    let mut outbox = new_serve_cross_outbox(conn.client(to), take pub_to, 4096)
+    let (wake, wakes): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(1u64)
+    let mut outbox = new_serve_cross_outbox(tasks, wake, conn.client(to), take pub_to, 4096)
     outbox
         .history = Some(box
         .new(HistoryFront(
@@ -1478,16 +1543,21 @@ fn cross_retry_keeps_history_and_departure_order(clock: Clock) waits {
             stage_cross_posts(1u64, mut outbox, 7, None, [take item], 10)
         } else {
             stage_cross_posts((), mut outbox, 7, None, [take item], 10)
-            assert(!flush_cross_turn_batch_clock((), mut outbox, clock))
+            assert(!flush_cross_turn_batch((), mut outbox))
         }
-        queue_cross_departure_clock(mut outbox, Left(7), clock)
+        queue_cross_departure(mut outbox, Left(7))
         assert(
             outbox.staged_items == 0 && outbox.staged_bytes == 0 && list.is_empty(outbox.turn.data),
         )
+        assert(!flush_head_backlog(mut outbox) && !result.is_ok(channel.try_receive(wakes)))
         let Ok(CrossOwnerLeft(6)) = conn.try_receive(inbox) else {
             fail("lost earlier work")
         }
-        assert(!try_flush_held_to_head(mut outbox, 3))
+        let Ok(RowDue(woke, _)) = channel.receive(wakes) else {
+            fail("the drain did not wake the held turn")
+        }
+        assert(woke == CROSS_RETRY_ID)
+        assert(!flush_head_backlog(mut outbox))
         if history {
             let Ok(CrossHistoryTurn(8, take turn)) = conn.try_receive(inbox) else {
                 fail("lost history")
@@ -1509,11 +1579,15 @@ fn cross_retry_keeps_history_and_departure_order(clock: Clock) waits {
             let caller = turn_caller(direct, 0)
             assert(caller.issuer == 201 && caller.subject == b"name")
         }
-        assert(try_flush_held_to_head(mut outbox, 4))
+        let Ok(RowDue(woke, _)) = channel.receive(wakes) else {
+            fail("the drain did not wake the held departure")
+        }
+        assert(woke == CROSS_RETRY_ID)
+        assert(flush_head_backlog(mut outbox))
         let Ok(CrossOwnerLeft(7)) = conn.try_receive(inbox) else {
             fail("lost departure")
         }
-        assert(!result.is_ok(conn.try_receive(inbox)) && option.is_none(outbox.held_retry_at))
+        assert(!result.is_ok(conn.try_receive(inbox)) && !outbox.head_waiting)
     }
 }
 

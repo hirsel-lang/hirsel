@@ -16,8 +16,10 @@ type ServeCrossOutbox {
     history: Option[Box[HistoryFront]],
     to_head: core.Client[ServeToHead],
     to_pub: core.Client[CrossPubIn],
-    held_to_head: Option[ServeToHead],
-    held_retry_at: Option[u64],
+    held_to: Sender[ServeToHead],
+    accepted: Receiver[bool],
+    head_waiting: bool,
+    waiter: Task[()],
     lease_retry_at: Option[u64],
     head_lost: bool,
     pub_lost: bool,
@@ -32,16 +34,31 @@ type ServeCrossOutbox {
 }
 
 fn new_serve_cross_outbox(
+    tasks: Tasks,
+    wake: Sender[ServeInput],
     take to_head: core.Client[ServeToHead],
     take to_pub: core.Client[CrossPubIn],
     staged_limit: u64,
 ) -> ServeCrossOutbox {
+    let (held_to, held): (Sender[ServeToHead], Receiver[ServeToHead]) = channel.new(1u64)
+    let (accepted_to, accepted): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let waiter = task.spawn(
+        tasks,
+        bytes 0u64,
+        conn.client(to_head),
+        take held,
+        take accepted_to,
+        channel.sender(wake),
+        run_head_waiter,
+    )
     ServeCrossOutbox(
         history: None,
         to_head: take to_head,
         to_pub: take to_pub,
-        held_to_head: None,
-        held_retry_at: None,
+        held_to: take held_to,
+        accepted: take accepted,
+        head_waiting: false,
+        waiter: take waiter,
         lease_retry_at: None,
         head_lost: false,
         pub_lost: false,
@@ -161,62 +178,70 @@ fn append_turn_check(mut turn: CrossTurn, take row: CrossRowCheck) {
     )
 }
 
-type HeadRetryTime = RetryAt(u64) | RetryClock(Clock)
+// A waiting send is accepted as the Head drains, so its acceptance is the wakeup.
+fn run_head_waiter(
+    take to_head: core.Client[ServeToHead],
+    take held: Receiver[ServeToHead],
+    take accepted: Sender[bool],
+    take wake: Sender[ServeInput],
+) waits {
+    while let Ok(take msg) = channel.receive(held) {
+        let sent = result.is_ok(conn.send(to_head, take msg))
+        if let Error(_) = channel.send(accepted, sent) {
+            return
+        }
+        if let Error(_) = channel.send(wake, RowDue(CROSS_RETRY_ID, 0u64)) {
+            return
+        }
+    }
+}
 
-fn try_send_to_head(
-    mut outbox: ServeCrossOutbox,
-    take msg: ServeToHead,
-    time: HeadRetryTime,
-) -> bool {
+fn try_send_to_head(mut outbox: ServeCrossOutbox, take msg: ServeToHead) -> bool {
     match conn.try_send(outbox.to_head, take msg) {
         Ok(()) => true,
         Error(Full(take back)) => {
-            let now = match time {
-                RetryAt(at) => at,
-                RetryClock(clock) => host.mono_ns(clock),
+            if let Ok(()) = channel.try_send(outbox.held_to, take back) {
+                outbox.head_waiting = true
+            } else {
+                outbox.head_lost = true
             }
-            outbox.held_to_head = Some(take back)
-            outbox.held_retry_at = Some(std.clock.deadline_after_ms(now, 2u64))
             false
         },
         Error(Closed(_)) => {
             outbox.head_lost = true
-            outbox.held_retry_at = None
             false
         },
     }
 }
 
-fn flush_head_backlog(mut outbox: ServeCrossOutbox, time: HeadRetryTime) -> bool {
+fn flush_head_backlog(mut outbox: ServeCrossOutbox) -> bool {
+    if outbox.head_waiting {
+        match channel.try_receive(outbox.accepted) {
+            Ok(sent) => {
+                outbox.head_waiting = false
+                outbox.head_lost = !sent
+            },
+            Error(Empty) => return false,
+            Error(Closed) => {
+                outbox.head_waiting = false
+                outbox.head_lost = true
+            },
+        }
+    }
     if outbox.head_lost {
         return false
     }
-    if let Some(take held) = replace(mut outbox.held_to_head, None) {
-        if !try_send_to_head(mut outbox, take held, time) {
-            return false
-        }
-        outbox.held_retry_at = None
-    }
     while let Some(take departure) = deque.pop_front(mut outbox.pending_departures) {
-        if !try_send_to_head(mut outbox, departure_message(take departure), time) {
+        if !try_send_to_head(mut outbox, departure_message(take departure)) {
             return false
         }
     }
     true
 }
 
-fn try_flush_held_to_head(mut outbox: ServeCrossOutbox, now: u64) -> bool {
-    flush_head_backlog(mut outbox, RetryAt(now))
-}
-
-fn flush_cross_turn_batch_clock[M](_mode: M, mut outbox: ServeCrossOutbox, clock: Clock) -> bool {
-    if outbox.head_lost {
+fn flush_cross_turn_batch[M](_mode: M, mut outbox: ServeCrossOutbox) -> bool {
+    if !flush_head_backlog(mut outbox) {
         return false
-    }
-    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
-        if !flush_head_backlog(mut outbox, RetryClock(clock)) {
-            return false
-        }
     }
     if list.is_empty(outbox.turn.calls)
         && list.is_empty(outbox.turn.cursors)
@@ -235,19 +260,13 @@ fn flush_cross_turn_batch_clock[M](_mode: M, mut outbox: ServeCrossOutbox, clock
         }
         CrossHistoryTurn(open, take turn)
     }
-    try_send_to_head(mut outbox, take msg, RetryClock(clock))
+    try_send_to_head(mut outbox, take msg)
 }
 
 fn sync_cross_retry_due(mut outbox: ServeCrossOutbox, mut due: ServeDeadlines) {
-    let retry_at = match (outbox.held_retry_at, outbox.pub_retry_at) {
-        (Some(a), Some(b)) => Some(order.min(a, b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
     let next = match outbox.lease_retry_at {
-        Some(at) => Some(order.min(at, option.unwrap_or(retry_at, at))),
-        None => retry_at,
+        Some(at) => Some(order.min(at, option.unwrap_or(outbox.pub_retry_at, at))),
+        None => outbox.pub_retry_at,
     }
     match next {
         Some(at) => {
@@ -285,13 +304,12 @@ fn collect_row_cross_outbox[C: send, M](
     mut outbox: ServeCrossOutbox,
     mut row: WireRow[C],
     id: u64,
-    clock: Clock,
 ) -> bool {
     if !row_has_cross_outbox_work(row.work) {
         return false
     }
-    if option.is_some(outbox.held_to_head) {
-        let _ = flush_head_backlog(mut outbox, RetryClock(clock))
+    if outbox.head_waiting {
+        let _ = flush_head_backlog(mut outbox)
     }
     if outbox.head_lost {
         if !transport_closing(row.transport) {
@@ -300,13 +318,13 @@ fn collect_row_cross_outbox[C: send, M](
         }
         return false
     }
-    if option.is_some(outbox.held_to_head) {
-        row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
+    if outbox.head_waiting {
+        row.turn.due.post_held = true
         return false
     }
     let mut cleared_gate = false
     if let Some(take claim) = replace(mut row.work.state.requests.cross_queue_claim, None) {
-        if !flush_cross_turn_batch_clock(mode, mut outbox, clock) {
+        if !flush_cross_turn_batch(mode, mut outbox) {
             row.work.state.requests.cross_queue_claim = Some(take claim)
             if outbox.head_lost {
                 if !transport_closing(row.transport) {
@@ -314,14 +332,14 @@ fn collect_row_cross_outbox[C: send, M](
                     return true
                 }
             } else {
-                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
+                row.turn.due.post_held = true
             }
             return false
         }
         let codec: std.codec.Codec[CrossQueueClaimPayload] = std.codec.of()
         let mut raw: Bytes = list.new()
         result.unwrap(std.codec.encode(codec, mut raw, box.unbox(take claim)))
-        let sent = try_send_to_head(mut outbox, CrossClaimQueue(id, take raw), RetryClock(clock))
+        let sent = try_send_to_head(mut outbox, CrossClaimQueue(id, take raw))
         cleared_gate = true
         if !sent {
             if outbox.head_lost {
@@ -332,7 +350,7 @@ fn collect_row_cross_outbox[C: send, M](
                 return false
             }
             if row_has_cross_outbox_work(row.work) {
-                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
+                row.turn.due.post_held = true
             }
             return false
         }
@@ -345,6 +363,7 @@ fn collect_row_cross_outbox[C: send, M](
     }
     if cursor_count == 0u64 && post_count == 0u64 && check_count == 0u64 {
         row.turn.due.post_retry = None
+        row.turn.due.post_held = false
         return cleared_gate
             && row.transport.write == WriteOpen
             && !transport_closing(row.transport)
@@ -372,14 +391,14 @@ fn collect_row_cross_outbox[C: send, M](
             outbox.staged_items + add_items > CROSS_OUTBOX_MAX_ITEMS
                 || outbox.staged_bytes + add_bytes > outbox.staged_limit
         ) {
-        if !flush_cross_turn_batch_clock(mode, mut outbox, clock) {
+        if !flush_cross_turn_batch(mode, mut outbox) {
             if outbox.head_lost {
                 if !transport_closing(row.transport) {
                     wire_owner_refuse(mut row, 1013u16)
                     return true
                 }
             } else {
-                row.turn.due.post_retry = Some(head_retry_at(host.mono_ns(clock)))
+                row.turn.due.post_held = true
             }
             return false
         }
@@ -438,6 +457,7 @@ fn collect_row_cross_outbox[C: send, M](
     outbox.staged_items += add_items
     outbox.staged_bytes += add_bytes
     row.turn.due.post_retry = None
+    row.turn.due.post_held = false
     cleared_gate
         && row.transport.write == WriteOpen
         && !transport_closing(row.transport)
@@ -465,25 +485,21 @@ fn stage_cross_posts[M](
     append_cross_run(mut outbox.turn, id, session, posts, data)
 }
 
-fn queue_cross_departure_clock(
-    mut outbox: ServeCrossOutbox,
-    take departure: CrossDeparture,
-    clock: Clock,
-) {
+fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDeparture) {
     // A departure may flush a turn before the normal end-of-turn path. Keep
     // flight-recording mode when history numbering is active.
     if option.is_some(outbox.history) {
-        let _ = flush_cross_turn_batch_clock(1u64, mut outbox, clock)
+        let _ = flush_cross_turn_batch(1u64, mut outbox)
     } else {
-        let _ = flush_cross_turn_batch_clock((), mut outbox, clock)
+        let _ = flush_cross_turn_batch((), mut outbox)
     }
     if outbox.head_lost {
         return
     }
-    if option.is_some(outbox.held_to_head) || deque.len(outbox.pending_departures) != 0u64 {
+    if outbox.head_waiting || deque.len(outbox.pending_departures) != 0u64 {
         deque.push_back(mut outbox.pending_departures, take departure)
     } else {
-        let _ = try_send_to_head(mut outbox, departure_message(take departure), RetryClock(clock))
+        let _ = try_send_to_head(mut outbox, departure_message(take departure))
     }
 }
 
