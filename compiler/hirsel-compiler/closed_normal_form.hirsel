@@ -1377,18 +1377,7 @@ fn normal_member(
             ir.put_byte(mut out, 0u8)
         }
     }
-    let source_unit = if let Some((_, t)) = walk_member(ids, n) {
-        match check.nominal_name(m, c, t) {
-            Some((_, name)) => declaring_unit(m, name),
-            None => option.unwrap(map_unit(m)),
-        }
-    } else if let Some(source) = place_source(ids, n) {
-        declaring_unit(m, m.functions[int.widen(source)].name)
-    } else if let Some(j) = finalizer_slot(ids, graph, n) {
-        declaring_unit(m, m.records[int.widen(graph.finalizers[j].0)].name)
-    } else {
-        declaring_unit(m, m.functions[int.widen(normal_source(graph, n))].name)
-    }
+    let source_unit = member_unit(m, c, graph, ids, n)
     Ok(Normalized(
         function: function,
         source_unit: source_unit,
@@ -1411,7 +1400,29 @@ fn normal_member(
         } else {
             None
         },
+        kept: None,
     ))
+}
+
+fn member_unit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+    n: u32,
+) -> u32 {
+    if let Some((_, t)) = walk_member(ids, n) {
+        match check.nominal_name(m, c, t) {
+            Some((_, name)) => declaring_unit(m, name),
+            None => option.unwrap(map_unit(m)),
+        }
+    } else if let Some(source) = place_source(ids, n) {
+        declaring_unit(m, m.functions[int.widen(source)].name)
+    } else if let Some(j) = finalizer_slot(ids, graph, n) {
+        declaring_unit(m, m.records[int.widen(graph.finalizers[j].0)].name)
+    } else {
+        declaring_unit(m, m.functions[int.widen(normal_source(graph, n))].name)
+    }
 }
 
 // The operation a body stands for when the native compiler replaces its calls.
@@ -1477,15 +1488,15 @@ fn member_groups(
     let mut rows: List[Option[Normalized]] = ir.empty_list()
     let mut callers: List[List[u32]] = ir.empty_list()
     let mut instances: List[NormalInstance] = ir.empty_list()
-    let mut seen: Map[Bytes, bool] = map.new()
+    let mut numbers: Map[Bytes, u32] = map.new()
     let mut digests: Map[RowRef, Inline[u8, 32]] = map.new()
     for name in names {
         let n: u32 = ir.narrow(list.len(instances))
         let instance = normal_instance(m, c, ids, graph, n, name, mut digests)?
-        if option.is_some(ir.map_get(seen, instance.wire)) {
+        if option.is_some(ir.map_get(numbers, instance.wire)) {
             return Error("duplicate CoreIR instance")
         }
-        ir.map_insert(mut seen, ir.dup(instance.wire), true)
+        ir.map_insert(mut numbers, ir.dup(instance.wire), n)
         let function = normal_function(m, graph, n)
         let written = if n < ids.direct {
             map.get(facts.book.functions, function)
@@ -1501,6 +1512,13 @@ fn member_groups(
         ir.push(mut rows, None)
         ir.push(mut callers, ir.empty_list())
     }
+    let mut kept: List[Option[Normalized]] = ir.empty_list()
+    for i in 0u64 .. list.len(names) {
+        ir.push(
+            mut kept,
+            kept_form(m, c, graph, ids, names, instances, numbers, facts.saved, ir.narrow(i)),
+        )
+    }
     let mut made = reached_forms(
         m,
         c,
@@ -1511,6 +1529,7 @@ fn member_groups(
         facts.lines,
         mut digests,
         linked.known,
+        kept,
     )
     let mut cache = member_cache()
     let mut postorder: List[u32] = ir.empty_list()
@@ -1528,20 +1547,24 @@ fn member_groups(
             Some(mut forms) => list.set(mut forms, i, None),
             None => None,
         }
-        let row = match take ready {
-            Some(take form) => (take form)?,
-            None => normal_member(
-                m,
-                c,
-                graph,
-                ids,
-                names,
-                instances,
-                facts.lines,
-                mut digests,
-                mut cache,
-                id,
-            )?,
+        let row = if let Some(take form) = list.set(mut kept, i, None) {
+            take form
+        } else {
+            match take ready {
+                Some(take form) => (take form)?,
+                None => normal_member(
+                    m,
+                    c,
+                    graph,
+                    ids,
+                    names,
+                    instances,
+                    facts.lines,
+                    mut digests,
+                    mut cache,
+                    id,
+                )?,
+            }
         }
         ir.push(mut pending, (id, true))
         let mut j = list.len(row.slots)
@@ -1626,6 +1649,8 @@ pkg type Linked {
     own: bool,
     // What each member written here read, if the caller asks for it with an empty map.
     reads: Option[Map[u32, CodeReads]],
+    // The steps of each function the entry reaches, if it asks for reads.
+    steps: Map[u32, u8],
 }
 
 pkg fn nothing_linked() -> Linked {
@@ -1636,6 +1661,7 @@ pkg fn nothing_linked() -> Linked {
         loans: map.new(),
         own: false,
         reads: None,
+        steps: map.new(),
     )
 }
 
@@ -1659,6 +1685,7 @@ pkg type ProgramFacts {
     // By unit, where the lines of its text start, if an annex names them.
     lines: List[List[u64]],
     book: AddressBook,
+    saved: SavedBodies,
 }
 
 pkg fn program_facts(m: source.syntax.Module, c: check.Checked) -> ProgramFacts {
@@ -1674,6 +1701,7 @@ pkg fn program_facts(m: source.syntax.Module, c: check.Checked) -> ProgramFacts 
         crossing: check.crossing_bounds(m, c),
         lines: ir.empty_list(),
         book: empty_book(),
+        saved: SavedBodies(functions: map.new(), made: map.new()),
     )
     for unit in m.units {
         ir.push(mut facts.paths, ir.dup(unit.name))
@@ -1929,6 +1957,9 @@ fn normal_groups(
     let groups = member_groups(m, c, graph, ids, names, facts, mut linked)?
     if option.is_some(linked.reads) {
         linked.reads = Some(code_reads(m, c, facts, graph, ids, groups))
+        for k in 0u64 .. list.len(graph.members) {
+            map.insert(mut linked.steps, graph.members[k], step_bits(ids, k))
+        }
     }
     Ok(take groups)
 }

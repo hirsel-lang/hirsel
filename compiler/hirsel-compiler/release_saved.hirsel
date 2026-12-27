@@ -17,6 +17,8 @@ type SavedGroup: codec {
     digest: Hash,
     raw: Bytes,
     single: bool,
+    // Whether no member, and no group it calls, is code that every build writes again.
+    whole: bool,
     callees: List[u32],
     foreign: List[u32],
     members: List[SavedMember],
@@ -24,6 +26,11 @@ type SavedGroup: codec {
 
 type SavedMember: codec {
     origin: SavedOrigin,
+    // The key of what its callers read of the declaration of a function.
+    face: Inline[u32, 8],
+    steps: u8,
+    // The instance of a member that is no function, as `closed.AddressBook` names it.
+    made: Bytes,
     body: (Hash, u64),
     annex: (Hash, u64),
     // Rows of the lists of `SavedCode`.
@@ -35,12 +42,14 @@ type SavedMember: codec {
     loans: List[(u32, source.borrow_contract.ParamAccess)],
 }
 
-// A name and the key of the code under it. A closure needs no key: only its function calls it.
+// A name and the key of the code under it. A closure stands with the function that writes it.
 type SavedOrigin: codec =
     FunctionAt(Inline[u32, 8], Inline[u32, 8])
-    | ClosureOf
+    | ClosureOf(Inline[u32, 8])
     | FinalizerAt(Inline[u32, 8], Inline[u32, 8])
     | Generated
+    // Code that every build writes again, with the name of a function.
+    | Rewritten(Option[Inline[u32, 8]])
 
 /// A recipe whose objects lack the bodies and annexes that `code` had already.
 pub type SavedPublication {
@@ -56,8 +65,8 @@ type Carried {
 
 // What a program finds of its last recipe.
 type Recalled {
-    // Each function in a group that still stands, with that group.
-    groups: Map[u32, u32],
+    // The address of each member of a group that still stands, with that group.
+    groups: Map[Hash, u32],
     // The function that each row of `SavedCode.foreign` names now.
     foreign: List[u32],
 }
@@ -166,67 +175,290 @@ fn recall_code(
             map.insert(mut finalizers, name, key)
         }
     }
+    // Each function whose own code and reads are as they were.
+    let mut functions: Map[Inline[u32, 8], u32] = map.new()
+    for group in code.groups {
+        for member in group.members {
+            if let FunctionAt(name, key) = view member.origin {
+                if !reads_stand(member, types_stand, constants_stand) {
+                    continue
+                }
+                if let Some(i) = check.resolve_fn_id(mut idx, name) {
+                    if closed.function_code_key(m, c, facts, mut idx, i) == Some(key) {
+                        map.insert(mut functions, name, i)
+                    }
+                }
+            }
+        }
+    }
     let mut stands: List[bool] = ir.empty_list()
-    let mut groups: Map[u32, u32] = map.new()
+    let mut groups: Map[Hash, u32] = map.new()
     for g in 0u64 .. list.len(code.groups) {
         let group = view code.groups[g]
-        let mut ok = true
+        let mut ok = group.whole
         for callee in group.callees {
             ok = ok && stands[int.widen(callee)]
         }
         for i in group.foreign {
             ok = ok && foreign[int.widen(i)] != check.NONE
         }
-        let mut functions: List[(u32, u64)] = ir.empty_list()
-        for k in 0u64 .. list.len(group.members) {
-            if !ok {
-                break
-            }
-            let member = view group.members[k]
-            for t in member.types {
-                ok = ok && types_stand[int.widen(t)]
-            }
-            for i in member.constants {
-                ok = ok && constants_stand[int.widen(i)]
-            }
-            match view member.origin {
-                FunctionAt(name, key) => {
-                    if !ok {
-                        break
-                    }
-                    ok = false
-                    if let Some(i) = check.resolve_fn_id(mut idx, name) {
-                        ok = closed.function_code_key(m, c, facts, mut idx, i) == Some(key)
-                        ir.push(mut functions, (i, k))
-                    }
-                },
-                FinalizerAt(name, key) => {
-                    ok = ok && option.copied(map.get(finalizers, name)) == Some(key)
-                },
-                ClosureOf | Generated => {},
-            }
+        for member in group.members {
+            ok = ok
+                && match view member.origin {
+                    FunctionAt(name, _) => map.contains(functions, name),
+                    ClosureOf(owner) => map.contains(functions, owner),
+                    FinalizerAt(name, key) => {
+                        reads_stand(member, types_stand, constants_stand)
+                            && option.copied(map.get(finalizers, name)) == Some(key)
+                    },
+                    Generated => reads_stand(member, types_stand, constants_stand),
+                    Rewritten(_) => false,
+                }
         }
         ir.push(mut stands, ok)
         if !ok {
             continue
         }
-        for (i, k) in functions {
-            map.insert(mut groups, i, ir.narrow(g))
-            map.insert(mut facts.book.functions, i, member_address(group.digest, k))
-            for (param, access) in group.members[k].loans {
-                map.insert(mut facts.book.loans, (i, param), clone(access))
+        for k in 0u64 .. list.len(group.members) {
+            let member = view group.members[k]
+            let at = member_address(group.digest, k)
+            map.insert(mut groups, at, ir.narrow(g))
+            if let FunctionAt(name, _) = view member.origin {
+                let i = option.unwrap(option.copied(map.get(functions, name)))
+                map.insert(mut facts.book.functions, i, at)
+                for (param, access) in member.loans {
+                    map.insert(mut facts.book.loans, (i, param), clone(access))
+                }
+            } else {
+                map.insert(mut facts.book.made, clone(member.made), at)
+            }
+        }
+    }
+    let mut addresses: Map[Hash, (u32, u32)] = map.new()
+    let mut listed: List[bool] = ir.empty_list()
+    ir.fill(mut listed, list.len(code.groups), false)
+    for g in 0u64 .. list.len(code.groups) {
+        if stands[g] {
+            continue
+        }
+        let group = view code.groups[g]
+        for callee in group.callees {
+            let at: u64 = int.widen(callee)
+            if listed[at] {
+                continue
+            }
+            listed[at] = true
+            for k in 0u64 .. list.len(code.groups[at].members) {
+                let address = member_address(code.groups[at].digest, k)
+                map.insert(mut addresses, address, (callee, ir.narrow(k)))
+            }
+        }
+        let Some(take slots) = group_slots(group.raw) else {
+            continue
+        }
+        for k in 0u64 .. list.len(group.members) {
+            let member = view group.members[k]
+            let own = match view member.origin {
+                FunctionAt(name, _) => map.contains(functions, name),
+                ClosureOf(owner) => map.contains(functions, owner),
+                FinalizerAt(name, key) => {
+                    reads_stand(member, types_stand, constants_stand)
+                        && option.copied(map.get(finalizers, name)) == Some(key)
+                },
+                Generated => reads_stand(member, types_stand, constants_stand),
+                Rewritten(_) => false,
+            }
+            if !own {
+                continue
+            }
+            if let Some(
+                take body,
+            ) = saved_body(
+                plan,
+                code,
+                mut idx,
+                functions,
+                foreign,
+                addresses,
+                slots[k],
+                ir.narrow(g),
+                ir.narrow(k),
+            ) {
+                if let FunctionAt(name, _) = view member.origin {
+                    let i = option.unwrap(option.copied(map.get(functions, name)))
+                    map.insert(mut facts.saved.functions, i, take body)
+                } else {
+                    map.insert(mut facts.saved.made, clone(member.made), take body)
+                }
             }
         }
     }
     Recalled(groups: take groups, foreign: take foreign)
 }
 
+type GroupSlot = MemberSlot(u64) | AddressSlot(Hash) | CoreSlot(u32)
+
+fn take_uleb(raw: Bytes, mut at: u64) -> Option[u64] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while at < list.len(raw) && shift < 63 {
+        let byte: u64 = int.widen(raw[at])
+        at += 1
+        value = value | (byte & 127) << shift
+        if byte < 128 {
+            return Some(value)
+        }
+        shift += 7
+    }
+    None
+}
+
+// The slots of each member of a group record, as `group` writes them.
+fn group_slots(raw: Bytes) -> Option[List[List[GroupSlot]]] {
+    let mut at = list.len(b"HIRGROUP\x00\x02\x00")
+    let mut out: List[List[GroupSlot]] = ir.empty_list()
+    for _ in 0u64 .. take_uleb(raw, mut at)? {
+        at += 32
+        let mut row: List[GroupSlot] = ir.empty_list()
+        for _ in 0u64 .. take_uleb(raw, mut at)? {
+            if at >= list.len(raw) {
+                return None
+            }
+            let kind = raw[at]
+            at += 1
+            if kind == 0 {
+                ir.push(mut row, MemberSlot(take_uleb(raw, mut at)?))
+            } else if kind == 1 && at + 32 <= list.len(raw) {
+                let mut hash: Hash = [0; 32]
+                for i in 0u64 .. 32 {
+                    hash[i] = raw[at + i]
+                }
+                at += 32
+                ir.push(mut row, AddressSlot(hash))
+            } else if kind == 2 && at + 4 <= list.len(raw) {
+                ir.push(mut row, CoreSlot(ir.word_le(raw, at)))
+                at += 4
+            } else {
+                return None
+            }
+        }
+        ir.push(mut out, take row)
+    }
+    Some(take out)
+}
+
+// The body of member `k` of group `g`, if each function it calls has the declaration it had.
+fn saved_body(
+    plan: Prepared,
+    code: SavedCode,
+    mut idx: check.LoweringIndex,
+    functions: Map[Inline[u32, 8], u32],
+    foreign: List[u32],
+    addresses: Map[Hash, (u32, u32)],
+    slots: List[GroupSlot],
+    g: u32,
+    k: u32,
+) -> Option[closed.SavedBody] {
+    let member = view code.groups[int.widen(g)].members[int.widen(k)]
+    // An adapter names where the body of its function begins.
+    let generated = if let Generated = view member.origin {
+        true
+    } else {
+        false
+    }
+    let mut callees: List[closed.SavedCallee] = ir.empty_list()
+    let mut core: List[u32] = ir.empty_list()
+    for slot in slots {
+        let at = match view slot {
+            CoreSlot(number) => {
+                ir.push(mut core, number)
+                continue
+            },
+            MemberSlot(j) => Some((g, ir.narrow::[u64, u32](j))),
+            AddressSlot(address) => option.copied(map.get(addresses, address)),
+        }
+        let Some((group, row)) = at else {
+            let AddressSlot(address) = view slot else {
+                return None
+            }
+            let mut found = check.NONE
+            for i in code.groups[int.widen(g)].foreign {
+                if code.foreign[int.widen(i)].1 == address {
+                    found = foreign[int.widen(i)]
+                }
+            }
+            if found == check.NONE {
+                return None
+            }
+            ir.push(mut callees, closed.FunctionCallee(function: found, facts: None))
+            continue
+        }
+        let callee = view code.groups[int.widen(group)].members[int.widen(row)]
+        let name = match view callee.origin {
+            FunctionAt(name, _) => Some(name),
+            Rewritten(name) => name,
+            ClosureOf(_) | FinalizerAt(_, _) | Generated => None,
+        }
+        let Some(name) = name else {
+            if list.is_empty(callee.made) {
+                return None
+            }
+            ir.push(mut callees, closed.MadeCallee(clone(callee.made)))
+            continue
+        }
+        let i = if let Some(i) = map.get(functions, name) {
+            i
+        } else {
+            let i = check.resolve_fn_id(mut idx, name)?
+            if generated || closed.function_face_key(plan.m, plan.c, mut idx, i) != callee.face {
+                return None
+            }
+            i
+        }
+        ir.push(
+            mut callees,
+            closed.FunctionCallee(
+                function: i,
+                facts: Some(closed.CallFacts(steps: callee.steps, loans: clone(callee.loans))),
+            ),
+        )
+    }
+    Some(closed.SavedBody(
+        code: closed.KeptCode(body: member.body, annex: member.annex, group: g, member: k),
+        file: match member.file {
+            Some(i) => Some(clone(code.files[int.widen(i)])),
+            None => None,
+        },
+        facts: if let FunctionAt(_, _) = view member.origin {
+            Some(closed.CallFacts(steps: member.steps, loans: clone(member.loans)))
+        } else {
+            None
+        },
+        slots: take callees,
+        core: take core,
+    ))
+}
+
+fn reads_stand(member: SavedMember, types: List[bool], constants: List[bool]) -> bool {
+    for t in member.types {
+        if !types[int.widen(t)] {
+            return false
+        }
+    }
+    for i in member.constants {
+        if !constants[int.widen(i)] {
+            return false
+        }
+    }
+    true
+}
+
 // The groups of `code` that code written now calls, with all that those call, in their order.
 fn carried_groups(code: SavedCode, from: Recalled, known: Map[u32, Hash]) -> Carried {
     let mut reached: List[bool] = ir.empty_list()
     ir.fill(mut reached, list.len(code.groups), false)
-    for (function, _) in known {
-        if let Some(g) = map.get(from.groups, function) {
+    for (_, at) in known {
+        if let Some(g) = map.get(from.groups, at) {
             reached[int.widen(g)] = true
         }
     }
@@ -338,6 +570,37 @@ fn saved_rows(program: Inline[u32, 8]) -> SavedRows {
     )
 }
 
+fn carried_member(mut to: SavedRows, code: SavedCode, member: SavedMember) -> SavedMember {
+    let mut reads: List[u32] = ir.empty_list()
+    for t in member.types {
+        ir.push(mut reads, saved_type(mut to, code.types[int.widen(t)]))
+    }
+    let mut constants: List[u32] = ir.empty_list()
+    for i in member.constants {
+        let (name, key) = code.constants[int.widen(i)]
+        ir.push(mut constants, saved_constant(mut to, name, key))
+    }
+    SavedMember(
+        origin: clone(member.origin),
+        face: member.face,
+        steps: member.steps,
+        made: clone(member.made),
+        body: member.body,
+        annex: member.annex,
+        file: match member.file {
+            Some(i) => Some(saved_file(mut to, code.files[int.widen(i)])),
+            None => None,
+        },
+        tool: match member.tool {
+            Some(i) => Some(saved_tool(mut to, code.tools[int.widen(i)])),
+            None => None,
+        },
+        types: take reads,
+        constants: take constants,
+        loans: clone(member.loans),
+    )
+}
+
 // Adds the carried groups. The result has the row that each group of `code` takes.
 fn carry_groups(mut to: SavedRows, code: SavedCode, carried: Carried) -> Map[u32, u32] {
     let mut rows: Map[u32, u32] = map.new()
@@ -354,34 +617,7 @@ fn carry_groups(mut to: SavedRows, code: SavedCode, carried: Carried) -> Map[u32
         }
         let mut members: List[SavedMember] = ir.empty_list()
         for member in group.members {
-            let mut reads: List[u32] = ir.empty_list()
-            for t in member.types {
-                ir.push(mut reads, saved_type(mut to, code.types[int.widen(t)]))
-            }
-            let mut constants: List[u32] = ir.empty_list()
-            for i in member.constants {
-                let (name, key) = code.constants[int.widen(i)]
-                ir.push(mut constants, saved_constant(mut to, name, key))
-            }
-            ir.push(
-                mut members,
-                SavedMember(
-                    origin: clone(member.origin),
-                    body: member.body,
-                    annex: member.annex,
-                    file: match member.file {
-                        Some(i) => Some(saved_file(mut to, code.files[int.widen(i)])),
-                        None => None,
-                    },
-                    tool: match member.tool {
-                        Some(i) => Some(saved_tool(mut to, code.tools[int.widen(i)])),
-                        None => None,
-                    },
-                    types: take reads,
-                    constants: take constants,
-                    loans: clone(member.loans),
-                ),
-            )
+            ir.push(mut members, carried_member(mut to, code, member))
         }
         map.insert(mut rows, g, ir.narrow(list.len(to.code.groups)))
         ir.push(
@@ -390,6 +626,7 @@ fn carry_groups(mut to: SavedRows, code: SavedCode, carried: Carried) -> Map[u32
                 digest: group.digest,
                 raw: clone(group.raw),
                 single: group.single,
+                whole: true,
                 callees: take callees,
                 foreign: take foreign,
                 members: take members,
@@ -405,6 +642,7 @@ type MemberFacts {
     file: Option[String],
     tool: Option[(String, String)],
     slots: List[u32],
+    kept: Option[(u32, u32)],
 }
 
 fn member_facts(
@@ -425,6 +663,10 @@ fn member_facts(
                     },
                     tool: package_tool(plan, plan.m.units[int.widen(item.source_unit)].package)?,
                     slots: clone(item.slots),
+                    kept: match item.kept {
+                        Some(old) => Some((old.group, old.member)),
+                        None => None,
+                    },
                 ),
             )
         }
@@ -442,10 +684,10 @@ fn saved_origin(
 ) -> Option[SavedOrigin] {
     match origin {
         closed.FunctionCode(i) => {
-            if i != function {
-                return Some(ClosureOf)
-            }
             let name = check.fn_canonical_id(idx, int.widen(i))?
+            if i != function {
+                return Some(ClosureOf(name))
+            }
             let key = closed.function_code_key(plan.m, plan.c, facts, mut idx, i)?
             Some(FunctionAt(name, key))
         },
@@ -458,67 +700,121 @@ fn saved_origin(
     }
 }
 
-// Adds a group written now, or gives nothing if one of its members or callees cannot be saved.
+// Where the code of a member comes from and what it read, or nothing if every build writes it again.
+fn saved_reads(
+    plan: Prepared,
+    facts: closed.ProgramFacts,
+    mut idx: check.LoweringIndex,
+    linked: closed.Linked,
+    function: u32,
+    mut to: SavedRows,
+) -> Option[(SavedOrigin, List[u32], List[u32])] {
+    let Some(reads) = view linked.reads else {
+        return None
+    }
+    let read = map.get(reads, function)?
+    let origin = saved_origin(plan, facts, mut idx, function, read.origin)?
+    let mut keys: List[(Inline[u32, 8], Inline[u32, 8])] = ir.empty_list()
+    for i in read.constants {
+        let name = check.const_canonical_id(plan.m, mut idx, int.widen(i))?
+        let key = closed.constant_code_key(plan.m, plan.c, facts, mut idx, i)?
+        ir.push(mut keys, (name, key))
+    }
+    let mut constants: List[u32] = ir.empty_list()
+    for (name, key) in keys {
+        ir.push(mut constants, saved_constant(mut to, name, key))
+    }
+    let mut held: List[u32] = ir.empty_list()
+    for t in read.types {
+        let digest = check.lowering_type_digest(plan.m, plan.c, mut idx, t)
+        ir.push(mut held, saved_type(mut to, digest))
+    }
+    Some((origin, take held, take constants))
+}
+
+// Adds the group of `members`, whose record is `raw`, and gives its row.
 fn save_group(
     plan: Prepared,
     facts: closed.ProgramFacts,
     mut idx: check.LoweringIndex,
     linked: closed.Linked,
     loans: Map[u32, List[(u32, source.borrow_contract.ParamAccess)]],
+    prior: Option[View[SavedCode]],
     members: List[MemberFacts],
     refs: List[(Ref, Ref)],
-    rows: Map[u32, Option[u32]],
-    known: Map[u32, u32],
+    rows: Map[u32, u32],
     foreign: Map[u32, Hash],
+    digest: Hash,
+    take raw: Bytes,
+    single: bool,
     mut to: SavedRows,
-) -> Option[(List[u32], List[u32], List[SavedMember])] {
+) -> Result[u32, String] {
+    let mut whole = true
     let mut callees: List[u32] = ir.empty_list()
     let mut outside: List[u32] = ir.empty_list()
     let mut out: List[SavedMember] = ir.empty_list()
-    let Some(reads) = view linked.reads else {
-        return None
-    }
     for k in 0u64 .. list.len(members) {
         let member = view members[k]
         for slot in member.slots {
-            let row = if let Some(written) = option.copied(map.get(rows, slot)) {
-                let row = written?
-                if row == check.NONE {
-                    continue
-                }
-                row
-            } else if let Some(row) = map.get(known, slot) {
-                row
-            } else {
-                let name = check.fn_canonical_id(idx, int.widen(slot))?
-                let row = saved_foreign(mut to, name, map.get(foreign, slot)?)
-                if !list.contains(outside, row) {
-                    ir.push(mut outside, row)
+            if let Some(row) = map.get(rows, slot) {
+                if row != check.NONE && !list.contains(callees, row) {
+                    whole = whole && to.code.groups[int.widen(row)].whole
+                    ir.push(mut callees, row)
                 }
                 continue
             }
-            if !list.contains(callees, row) {
-                ir.push(mut callees, row)
+            let Some(address) = map.get(foreign, slot) else {
+                return Error("missing normalized callee")
+            }
+            if let Some(name) = check.fn_canonical_id(idx, int.widen(slot)) {
+                let row = saved_foreign(mut to, name, address)
+                if !list.contains(outside, row) {
+                    ir.push(mut outside, row)
+                }
+            } else {
+                whole = false
             }
         }
-        let read = map.get(reads, member.function)?
-        let origin = saved_origin(plan, facts, mut idx, member.function, read.origin)?
-        let mut held: List[u32] = ir.empty_list()
-        for t in read.types {
-            let digest = check.lowering_type_digest(plan.m, plan.c, mut idx, t)
-            ir.push(mut held, saved_type(mut to, digest))
+        if let Some((g, j)) = member.kept {
+            let Some(code) = prior else {
+                return Error("a kept body without its build")
+            }
+            let old = view code.groups[int.widen(g)].members[int.widen(j)]
+            ir.push(mut out, carried_member(mut to, code, old))
+            continue
         }
-        let mut constants: List[u32] = ir.empty_list()
-        for i in read.constants {
-            let name = check.const_canonical_id(plan.m, mut idx, int.widen(i))?
-            let key = closed.constant_code_key(plan.m, plan.c, facts, mut idx, i)?
-            ir.push(mut constants, saved_constant(mut to, name, key))
+        let function = int.widen(member.function) < list.len(plan.m.functions)
+        let (
+            origin,
+            take types,
+            take constants,
+        ) = match saved_reads(plan, facts, mut idx, linked, member.function, mut to) {
+            Some(take found) => take found,
+            None => {
+                whole = false
+                let name = if function {
+                    check.fn_canonical_id(idx, int.widen(member.function))
+                } else {
+                    None
+                }
+                (Rewritten(name), [], [])
+            },
         }
         let (body, annex) = refs[k]
         ir.push(
             mut out,
             SavedMember(
                 origin: origin,
+                face: if function {
+                    closed.function_face_key(plan.m, plan.c, mut idx, member.function)
+                } else {
+                    [0u32; 8]
+                },
+                steps: option.unwrap_or(option.copied(map.get(linked.steps, member.function)), 0u8),
+                made: match map.get(linked.made, member.function) {
+                    Some(instance) => clone(instance),
+                    None => [],
+                },
                 body: (body.digest, body.size),
                 annex: (annex.digest, annex.size),
                 file: match view member.file {
@@ -529,7 +825,7 @@ fn save_group(
                     Some(tool) => Some(saved_tool(mut to, tool)),
                     None => None,
                 },
-                types: take held,
+                types: take types,
                 constants: take constants,
                 loans: match map.get(loans, member.function) {
                     Some(rows) => clone(rows),
@@ -538,7 +834,20 @@ fn save_group(
             ),
         )
     }
-    Some((take callees, take outside, take out))
+    let at: u32 = ir.narrow(list.len(to.code.groups))
+    ir.push(
+        mut to.code.groups,
+        SavedGroup(
+            digest: digest,
+            raw: take raw,
+            single: single,
+            whole: whole,
+            callees: take callees,
+            foreign: take outside,
+            members: take out,
+        ),
+    )
+    Ok(at)
 }
 
 fn emit_code(
@@ -557,14 +866,19 @@ fn emit_code(
     declare_factory(plan, mut groups)?
     name_sources(plan, mut groups)
     let mut to = saved_rows(program)
-    let mut known: Map[u32, u32] = map.new()
+    // The row of each member by function, and none for those of the group that is being written.
+    let mut rows: Map[u32, u32] = map.new()
     let mut called: List[u32] = ir.empty_list()
     if let Some(code) = prior {
         let carried = carried_groups(code, from, linked.known)
-        let rows = carry_groups(mut to, code, carried)
-        for (function, _) in linked.known {
-            if let Some(g) = map.get(from.groups, function) {
-                map.insert(mut known, function, option.unwrap(option.copied(map.get(rows, g))))
+        let carried_rows = carry_groups(mut to, code, carried)
+        for (function, at) in linked.known {
+            if let Some(g) = map.get(from.groups, at) {
+                map.insert(
+                    mut rows,
+                    function,
+                    option.unwrap(option.copied(map.get(carried_rows, g))),
+                )
             }
         }
         for i in carried.foreign {
@@ -593,25 +907,18 @@ fn emit_code(
         map.new(),
     )?
     let mut inv = empty_inventory()
-    let mut places: Map[Hash, u32] = map.new()
-    for g in 0u64 .. standing {
-        map.insert(mut places, to.code.groups[g].digest, ir.narrow(g))
-    }
     let mut loans: Map[u32, List[(u32, source.borrow_contract.ParamAccess)]] = map.new()
     for ((function, param), access) in linked.loans {
         let mut row = option.unwrap_or(map.remove(mut loans, function), [])
         ir.push(mut row, (param, clone(access)))
         map.insert(mut loans, function, take row)
     }
-    // The row of each group written here, by member, and none for a group that is not saved.
-    let mut rows: Map[u32, Option[u32]] = map.new()
-    let mut again: Map[u32, ()] = map.new()
     let mut next = 0u64
     for take units in replace(mut release.groups, []) {
         let row = view members[next]
         next += 1
         for item in row {
-            map.insert(mut rows, item.function, Some(check.NONE))
+            map.insert(mut rows, item.function, check.NONE)
         }
         let first = list.len(inv.pairs)
         let singles = list.len(inv.singles)
@@ -624,72 +931,32 @@ fn emit_code(
             (at.digest, clone(at.data))
         }
         let refs = list.slice(inv.pairs, first, list.len(inv.pairs))
-        // A closure or a generated member of new code can be one that carried code calls too.
-        let same = option.copied(map.get(places, digest))
-        let mut saved: Option[u32] = same
-        if let Some(at) = same {
-            if int.widen(at) < standing {
-                if !same_members(to.code.groups[int.widen(at)].members, refs) {
-                    return Error("a saved group does not match its code")
-                }
-                map.insert(mut again, at, ())
-            }
-        } else if let Some(
-            (take callees, take outside, take saved_members),
-        ) = save_group(
+        let saved = save_group(
             plan,
             facts,
             mut idx,
             linked,
             loans,
+            prior,
             row,
             refs,
             rows,
-            known,
             foreign,
+            digest,
+            take raw,
+            single,
             mut to,
-        ) {
-            let at: u32 = ir.narrow(list.len(to.code.groups))
-            ir.push(
-                mut to.code.groups,
-                SavedGroup(
-                    digest: digest,
-                    raw: take raw,
-                    single: single,
-                    callees: take callees,
-                    foreign: take outside,
-                    members: take saved_members,
-                ),
-            )
-            map.insert(mut places, digest, at)
-            saved = Some(at)
-        }
+        )?
         for item in row {
             map.insert(mut rows, item.function, saved)
         }
     }
     for g in 0u64 .. standing {
-        if !map.contains(again, ir.narrow(g)) {
-            carry_objects(mut inv, to.code.groups[g])
-        }
+        carry_objects(mut inv, to.code.groups[g])
     }
     let recipe = publish(take release, take inv, take spec, leaves)?
     let SavedRows(code: take code, ..) = take to
     Ok(SavedPublication(recipe: take recipe, code: take code))
-}
-
-fn same_members(saved: List[SavedMember], refs: List[(Ref, Ref)]) -> bool {
-    if list.len(saved) != list.len(refs) {
-        return false
-    }
-    for k in 0u64 .. list.len(refs) {
-        let (body, annex) = refs[k]
-        if saved[k].body != (body.digest, body.size)
-            || saved[k].annex != (annex.digest, annex.size) {
-            return false
-        }
-    }
-    true
 }
 
 fn carry_objects(mut inv: Inventory, group: SavedGroup) {

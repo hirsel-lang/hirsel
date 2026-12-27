@@ -3,7 +3,7 @@
 
 /// Where a member's code is written: in a function, for a closure in one too, or in the finalizer
 /// of a record. The compiler writes generated code from types alone. Entry code depends on its
-/// entry, on the program's own revision or on the host.
+/// entry, on the program's own revision or on the host, or is a closure outside any function.
 pkg type CodeOrigin: plain = FunctionCode(u32) | FinalizerCode(u32) | GeneratedCode | EntryCode
 
 /// Members that a body calls are in its slots, and those they read in their own rows.
@@ -11,6 +11,33 @@ pkg type CodeReads {
     origin: CodeOrigin,
     types: List[u32],
     constants: List[u32],
+}
+
+/// What a body takes from a function beside its signature: the steps and the partial loans of its
+/// parameters.
+pkg type CallFacts {
+    steps: u8,
+    loans: List[(u32, source.borrow_contract.ParamAccess)],
+}
+
+/// A function by number, with the facts it had if it is no foreign one, or generated code or a
+/// closure by its instance.
+pkg type SavedCallee = FunctionCallee(function: u32, facts: Option[CallFacts]) | MadeCallee(Bytes)
+
+/// A lowered body of the last build whose own code still stands. Its bytes name no address, so it
+/// stands here too if what it calls still looks the same to it.
+pkg type SavedBody {
+    code: KeptCode,
+    file: Option[String],
+    // None for code that is no function.
+    facts: Option[CallFacts],
+    slots: List[SavedCallee],
+    core: List[u32],
+}
+
+pkg type SavedBodies {
+    functions: Map[u32, SavedBody],
+    made: Map[Bytes, SavedBody],
 }
 
 // The last member that read each type, function and constant.
@@ -40,6 +67,9 @@ pkg fn code_reads(
     ir.fill(mut marks.functions, list.len(m.functions), check.NONE)
     for group in groups {
         for item in group {
+            if option.is_some(item.kept) {
+                continue
+            }
             let n = normal_number(ids, item.function)
             marks.member = n
             let mut reads = member_reads(m, c, facts, graph, ids, n, mut marks)
@@ -83,8 +113,14 @@ fn member_reads(
             reads.origin = GeneratedCode
         }
     } else if i < adapters + list.len(graph.lifted) {
+        // A closure in a finalizer or a constant counts as one of the first function that reaches it.
         let owner = graph.literal_origins[i - adapters].0
-        if owner != graph.members[0] {
+        let body = m.functions[int.widen(owner)].body
+        let at = c.lifted[int.widen(graph.lifted[i - adapters])].body.index
+        if owner != graph.members[0]
+            && body.index != source.syntax.NO_BODY
+            && at <= body.index
+            && int.widen(at) >= pack_export.item_start(m, c, Some(view facts.ends), body) {
             reads.origin = FunctionCode(owner)
         }
     } else if let Some(j) = finalizer_slot(ids, graph, n) {
@@ -185,6 +221,130 @@ fn described_to_host(m: source.syntax.Module, target: u32) -> bool {
     }
 }
 
+fn step_bits(ids: Indices, k: u64) -> u8 {
+    let steps = ids.steps[k]
+    let mut bits = 0u8
+    for flag in [steps.entry, steps.caller, steps.turns, steps.probe] {
+        bits = bits << 1
+            | if flag {
+                1u8
+            } else {
+                0u8
+            }
+    }
+    bits
+}
+
+fn same_facts(
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+    n: u32,
+    was: CallFacts,
+) -> bool {
+    if step_bits(ids, int.widen(n)) != was.steps {
+        return false
+    }
+    let mut loans = 0u64
+    for k in 0u64 .. list.len(c.signatures[int.widen(graph.members[int.widen(n)])].params) {
+        if map.contains(ids.partial_params, (n, ir.narrow(k))) {
+            loans += 1
+        }
+    }
+    if loans != list.len(was.loans) {
+        return false
+    }
+    for (k, access) in was.loans {
+        let Some(now) = map.get(ids.partial_params, (n, k)) else {
+            return false
+        }
+        if now != access {
+            return false
+        }
+    }
+    true
+}
+
+// Member `n` with its body of the last build, if lowering would write that again.
+fn kept_form(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+    names: List[String],
+    instances: List[NormalInstance],
+    numbers: Map[Bytes, u32],
+    saved: SavedBodies,
+    n: u32,
+) -> Option[Normalized] {
+    let function = normal_function(m, graph, n)
+    let found = if n < ids.direct {
+        map.get(saved.functions, function)
+    } else {
+        map.get(saved.made, instances[int.widen(n)].wire)
+    }
+    let Some(old) = found else {
+        return None
+    }
+    if n == 0 || option.is_some(place_link(ids, n)) || option.is_some(place_source(ids, n)) {
+        return None
+    }
+    if let Some(facts) = view old.facts && !same_facts(c, graph, ids, n, facts) {
+        return None
+    }
+    let mut slots: List[u32] = ir.empty_list()
+    for callee in old.slots {
+        let child = match view callee {
+            FunctionCallee(function: i, facts: facts) => {
+                let child = ir.map_get(ids.functions, i)?
+                if let Some(facts) = facts && !same_facts(c, graph, ids, child, facts) {
+                    return None
+                }
+                child
+            },
+            MadeCallee(instance) => ir.map_get(numbers, instance)?,
+        }
+        if option.is_some(place_source(ids, child)) {
+            return None
+        }
+        ir.push(mut slots, normal_function(m, graph, child))
+    }
+    Some(Normalized(
+        function: function,
+        source_unit: member_unit(m, c, graph, ids, n),
+        definition: ir.dup(names[int.widen(n)]),
+        body: ir.empty_list(),
+        annex: Annex(
+            function_count: 0,
+            inst_count: 0,
+            block_count: 0,
+            call_count: 0,
+            edge_count: 0,
+            source: match view old.file {
+                Some(
+                    file,
+                ) => Some(AnnexSource(
+                    file: ir.dup(file),
+                    core_count: 0,
+                    inst_sites: ir.empty_list(),
+                    term_sites: ir.empty_list(),
+                )),
+                None => None,
+            },
+            shown: ir.empty_list(),
+            uses: ir.empty_list(),
+            entry: None,
+            factory: None,
+        ),
+        slots: take slots,
+        core: ir.dup(old.core),
+        signature: [0u8; 32],
+        named: ir.empty_list(),
+        link: None,
+        kept: Some(old.code),
+    ))
+}
+
 pkg fn put_code_digest(mut out: Bytes, digest: Inline[u32, 8]) {
     for i in 0u64 .. 8 {
         ir.put_word_le(mut out, digest[i])
@@ -208,7 +368,7 @@ fn put_written(mut out: Bytes, m: source.syntax.Module, facts: ProgramFacts, sta
     ir.put_bytes(mut out, ir.slice_list(m.source, start, end))
 }
 
-/// The key of function `i`'s own code. None if the check kept no proof of it.
+/// The key of function `i`'s own code, from its proof if the check kept one.
 pkg fn function_code_key(
     m: source.syntax.Module,
     c: check.Checked,
@@ -217,10 +377,13 @@ pkg fn function_code_key(
     i: u32,
 ) -> Option[Inline[u32, 8]] {
     let at: u64 = int.widen(i)
-    let proof = check.own_proof_key(m, c, idx, [], at)?
+    let own = match check.own_proof_key(m, c, idx, [], at) {
+        Some(proof) => proof,
+        None => check.own_ast_key(m, c, mut idx, [], at)?,
+    }
     let f = view m.functions[at]
     let mut data: Bytes = [1u8]
-    put_code_digest(mut data, proof)
+    put_code_digest(mut data, own)
     put_code_digest(mut data, check.fn_sig_key(m, c, mut idx, at))
     ir.put_byte(
         mut data,
@@ -239,6 +402,25 @@ pkg fn function_code_key(
         source.lex.end(source.syntax.expr_span(m, f.body)),
     )
     Some(check.digest_bytes(data))
+}
+
+/// The key of all that code calling function `i` reads of its declaration.
+pkg fn function_face_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut idx: check.LoweringIndex,
+    i: u32,
+) -> Inline[u32, 8] {
+    let at: u64 = int.widen(i)
+    let f = view m.functions[at]
+    let mut data: Bytes = [5u8]
+    put_code_digest(mut data, check.fn_sig_key(m, c, mut idx, at))
+    if f.body.index != source.syntax.NO_BODY {
+        let start: u64 = int.widen(source.lex.span_of(source.syntax.token(m, f.name)).start)
+        let end: u64 = int.widen(source.syntax.expr_span(m, f.body).start)
+        ir.put_bytes(mut data, ir.slice_list(m.source, start, end))
+    }
+    check.digest_bytes(data)
 }
 
 /// The name and the key of the finalizer of `record`. The check proves functions only, so the key
