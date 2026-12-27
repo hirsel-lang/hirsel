@@ -27,7 +27,9 @@ pub const PORTABLE_OUTPUT_MAX: u64 = 8388608u64
 // Profiler JSON and ELF evidence are substantially larger than a portable row
 // receipt. Keep the two transport budgets separate so a large costs.json does
 // not get reported as a missing file.
-pub const EVIDENCE_OUTPUT_MAX: u64 = 268435456u64
+pub const EVIDENCE_OUTPUT_MAX: u64 = 536870912u64
+
+pub const CLASSIC_SAMPLE_FLOOR: u64 = 1000u64
 
 pub const DEFAULT_MAX_MAD: f64 = 0.02
 
@@ -733,11 +735,8 @@ fn publish_mine(
             "coverage",
         )
     }
-    if path == args.MINE_DIR {
-        let Some(parent_path) = string.strip_suffix(path, "/mine") else {
-            return Error(Invalid("mine output path must end in /mine"))
-        }
-        let parent = mine_dir(env.data, string.from(parent_path), true)?
+    if let Some(parent_path) = mirror_parent_dir(path) {
+        let parent = mine_dir(env.data, parent_path, true)?
         let old_parent_md = match need_text(parent, "VEINS.md", 67108864u64) {
             Ok(text) => text,
             Error(_) => "",
@@ -794,6 +793,24 @@ pub fn preserve_snapshot(previous: String, next: String, kind: String) -> String
         return clone(next)
     }
     clone(previous)
+}
+
+/// The snapshot root to mirror `VEINS.md` and `coverage.json` into when publishing to
+/// `.../hirsel-perf-snapshots/mine` (or the default placeholder `args.MINE_DIR`).
+/// Scratch output directories return `None` so unit tests and ad-hoc runs stay isolated.
+pub fn mirror_parent_dir(path: String) -> Option[String] {
+    let trimmed = string.trim(path)
+    let clean = match string.strip_suffix(trimmed, "/") {
+        Some(rest) => string.from(rest),
+        None => string.from(trimmed),
+    }
+    if clean != args.MINE_DIR && !string.ends_with(clean, "/hirsel-perf-snapshots/mine") {
+        return None
+    }
+    match string.strip_suffix(clean, "/mine") {
+        Some(parent) => Some(string.from(parent)),
+        None => None,
+    }
 }
 
 fn optional_board_text(d: Dir, names: List[String]) -> String waits {
@@ -2465,6 +2482,108 @@ fn timed_receipt(
     Ok(take r)
 }
 
+/// Adaptive `--limit` extraction for `hirsel prof costs` and `hirsel prof top` so large binaries
+/// such as `store_keynote2` (>100k remark rows) never fail with `"truncated": true`.
+pub fn prof_extract_script(capture: String, costs_out: String, top_out: String) -> String {
+    let mut s = string.new()
+    string.push(
+        mut s, "for lim in 100000 500000 1000000 2000000 4000000; do\n  \"$h\" prof costs \(capture) --limit \"$lim\" --json > \(costs_out)\n  if ! tail -c 512 \(costs_out) | grep -Eq '\"truncated\"[[:space:]]*:[[:space:]]*true'; then break; fi\ndone\n",
+    )
+    string.push(
+        mut s, "for lim in 100000 500000 1000000; do\n  \"$h\" prof top \(capture) --by self --limit \"$lim\" --json > \(top_out)\n  if ! tail -c 512 \(top_out) | grep -Eq '\"truncated\"[[:space:]]*:[[:space:]]*true'; then break; fi\ndone\n",
+    )
+    take s
+}
+
+/// Drops rows that `mine_census.prof_costs` ignores (`dynamic != null` with zero exclusive samples,
+/// zero exclusive period, and zero unmapped sites) and trims unused per-site `inlined_at`/`emitted`
+/// arrays while preserving every kept row's `sites[*].definition`, `total_sites`, `returned_rows`,
+/// and `truncated` flag. Keeps large captures like `store_keynote2` well under the transport cap.
+pub fn compact_costs_script(costs_path: String) -> String {
+    let py =
+        #|import json, os, sys
+        #|p = sys.argv[1]
+        #|d = json.load(open(p, "rb"))
+        #|res = d.get("result", {}).get("result", {})
+        #|rows = res.get("rows")
+        #|if isinstance(rows, list):
+        #|  kept = []
+        #|  for r in rows:
+        #|    dyn = r.get("dynamic")
+        #|    if dyn is not None:
+        #|      ex = dyn.get("exclusive") or {}
+        #|      if ex.get("samples", 0) == 0 and ex.get("period", 0) == 0 and dyn.get("unmapped_sites", 0) == 0:
+        #|        continue
+        #|    sites = r.get("sites")
+        #|    if isinstance(sites, list):
+        #|      r["sites"] = [{"definition": s.get("definition", "")} for s in sites]
+        #|    kept.append(r)
+        #|  res["rows"] = kept
+        #|  res["returned_rows"] = len(kept)
+        #|tmp = p + ".compact"
+        #|with open(tmp, "w") as out:
+        #|  json.dump(d, out, separators=(",", ":"))
+        #|os.replace(tmp, p)
+    "if command -v python3 >/dev/null 2>&1; then\npython3 - \(costs_path) <<'__HIRSEL_COMPACT_COSTS__'\n\(py)\n__HIRSEL_COMPACT_COSTS__\nfi\n"
+}
+
+/// Scales a classic workload's profile argument (or `parquet` `mode.txt` / `http` request count)
+/// by `factor` when the initial capture fell below `CLASSIC_SAMPLE_FLOOR`.
+pub fn classic_scaled_profile(id: String, profile: String, factor: u64) -> Option[String] {
+    if factor <= 1u64 {
+        return None
+    }
+    if id == "http" {
+        return Some("\(320000u64 * factor)")
+    }
+    if id == "parquet" {
+        return Some(
+            "read zstd 1 0 \(25u64 * factor) taxi.parquet 131072\ncols tpep_pickup_datetime trip_distance fare_amount total_amount\n",
+        )
+    }
+    let parts = split_mine(profile, " ")
+    let idx: Option[u64] = match id {
+        "json" if list.len(parts) == 3u64 => Some(2u64),
+        "codecs" if list.len(parts) == 4u64 => Some(3u64),
+        "awfy_langarena" if list.len(parts) == 4u64 => Some(2u64),
+        "physics" if list.len(parts) == 4u64 => Some(1u64),
+        "public_crypto" if list.len(parts) == 2u64 => Some(1u64),
+        _ => None,
+    }
+    let Some(i) = idx else {
+        return None
+    }
+    let Ok(base) = int.parse_uint(parts[i], 10) else {
+        return None
+    }
+    let mut scaled = clone(parts)
+    scaled[i] = "\(base * factor)"
+    Some(join_mine(scaled, " "))
+}
+
+pub fn classic_profile_retry_timeout_s(budget_s: u64) -> u64 {
+    order.max(30u64, order.min(90u64, budget_s / 3u64))
+}
+
+fn costs_samples_shell_helper() -> String {
+    let helper =
+        #|costs_samples() {
+        #|  if command -v python3 >/dev/null 2>&1; then
+        #|    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"rb")); r=d.get("result",{}).get("result",{}); print(0 if r.get("truncated") else int(r.get("dynamic",{}).get("total_samples",0)))' "$1" 2>/dev/null || echo 0
+        #|  else
+        #|    echo 0
+        #|  fi
+        #|}
+        #|top_ranked() {
+        #|  if command -v python3 >/dev/null 2>&1; then
+        #|    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"rb")); r=d.get("result",{}).get("result",{}); sys.exit(0 if (not r.get("truncated") and len(r.get("rows",[])) > 0) else 1)' "$1" 2>/dev/null
+        #|  else
+        #|    test -s "$1"
+        #|  fi
+        #|}
+    "\(helper)\n"
+}
+
 fn profile_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     // The store benchmark has `core.prof` guards, so markers give it other code than the timed image.
@@ -2473,6 +2592,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     } else {
         "--prof-markers"
     }
+    let retry_timeout = classic_profile_retry_timeout_s(j.budget.limit_s)
     let mut s = job_prefix(j, f)
     string.push(
         mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release \(twin) --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
@@ -2487,6 +2607,8 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
         #|fi
         #|read -r max < /proc/sys/kernel/perf_event_max_sample_rate
         #|hz=$((max > 4000 ? 3000 : max * 3 / 4))
+        #|hz_hi=$((max > 4000 ? 4000 : max * 9 / 10))
+        #|if test "$hz_hi" -lt "$hz"; then hz_hi=$hz; fi
         ,
     )
     string.push(mut s, "\n")
@@ -2494,6 +2616,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
         mut s,
         "debug_src=$(find marked/.build-id -type f -name '*.debug' -print -quit)\ntest -n \"$debug_src\"\ncp \"$debug_src\" debug\n",
     )
+    string.push(mut s, costs_samples_shell_helper())
     if j.id == "parquet" {
         string.push(
             mut s,
@@ -2502,17 +2625,35 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     }
     if j.id == "http" {
         string.push(
-            mut s, "port=$((41000+$$%8000))\n\(LISTENING)\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\nlistening\nsrv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\ntest \"$(readlink \"/proc/$srv/exe\")\" = \"$(realpath plain/app)\"\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-320000]\" >/dev/null\nkill \"$srv\"\nwait \"$profiler\" || test -s run.hprof\n\"$h\" prof costs run.hprof --limit 100000 --json > costs.json\n\"$h\" prof top run.hprof --by self --limit 100000 --json > top.json\n",
+            mut s, "port=$((41000+$$%8000))\n\(LISTENING)\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\nlistening\nsrv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\ntest \"$(readlink \"/proc/$srv/exe\")\" = \"$(realpath plain/app)\"\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-320000]\" >/dev/null\nkill \"$srv\"\nwait \"$profiler\" || test -s run.hprof\n",
+        )
+        string.push(mut s, prof_extract_script("run.hprof", "costs.json", "top.json"))
+        let scaled_reqs = option.unwrap_or(classic_scaled_profile("http", "", 2u64), "640000")
+        string.push(
+            mut s, "s1=$(costs_samples costs.json)\nif test \"$s1\" -lt \(CLASSIC_SAMPLE_FLOOR); then\n  rm -f run2.hprof costs2.json top2.json\n  port=$((41000+($$+17)%8000))\n  timeout -k 5 \(retry_timeout) \(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run2.hprof --set host.prof.cpu_hz=$hz_hi -- $port 512 60000 >&2 & profiler=$!\n  if listening; then\n    srv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\n    curl -fsS --max-time 25 \"http://localhost:$port/plaintext?[1-\(scaled_reqs)]\" >/dev/null || true\n    kill \"$srv\" 2>/dev/null || true\n    wait \"$profiler\" || true\n    if test -s run2.hprof; then\n      \(prof_extract_script("run2.hprof", "costs2.json", "top2.json"))\n      s2=$(costs_samples costs2.json)\n      if test \"$s2\" -gt \"$s1\" && top_ranked top2.json; then mv -f costs2.json costs.json && mv -f top2.json top.json; fi\n    fi\n  else\n    kill \"$profiler\" 2>/dev/null || true\n    wait \"$profiler\" || true\n  fi\nfi\n",
         )
     } else {
         string.push(
             mut s, "\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- \(f.profile) >&2\n",
         )
+        string.push(mut s, prof_extract_script("run.hprof", "costs.json", "top.json"))
+        let retry_setup = match classic_scaled_profile(j.id, f.profile, 2u64) {
+            Some(mode_txt) if j.id == "parquet" =>
+                "printf '\(mode_txt)' >mode.txt\n  retry_args=''",
+            Some(scaled_args) => "retry_args=\(kit_word(scaled_args))",
+            None => "retry_args=\(kit_word(f.profile))",
+        }
+        let has_scaled = option.is_some(classic_scaled_profile(j.id, f.profile, 2u64))
+        let cond = if has_scaled {
+            "test \"$s1\" -lt \(CLASSIC_SAMPLE_FLOOR)"
+        } else {
+            "test \"$s1\" -lt \(CLASSIC_SAMPLE_FLOOR) && test \"$hz_hi\" -gt \"$hz\""
+        }
         string.push(
-            mut s,
-            "\"$h\" prof costs run.hprof --limit 100000 --json > costs.json\n\"$h\" prof top run.hprof --by self --limit 100000 --json > top.json\n",
+            mut s, "s1=$(costs_samples costs.json)\nif \(cond); then\n  rm -f run2.hprof costs2.json top2.json\n  \(retry_setup)\n  if timeout -k 5 \(retry_timeout) \(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run2.hprof --set host.prof.cpu_hz=$hz_hi -- $retry_args >&2 && test -s run2.hprof; then\n    \(prof_extract_script("run2.hprof", "costs2.json", "top2.json"))\n    s2=$(costs_samples costs2.json)\n    if test \"$s2\" -gt \"$s1\" && top_ranked top2.json; then mv -f costs2.json costs.json && mv -f top2.json top.json; fi\n  fi\nfi\n",
         )
     }
+    string.push(mut s, compact_costs_script("costs.json"))
     take s
 }
 

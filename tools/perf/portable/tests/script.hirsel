@@ -162,3 +162,72 @@ fn a_withheld_profile_never_outranks_one_that_names_functions() {
     assert(main.deeper(main.profile_depth(ranked), main.profile_depth(withheld)))
     assert(!main.deeper(main.profile_depth(withheld), main.profile_depth(ranked)))
 }
+
+@test
+fn adaptive_sample_floor_scales_rate_and_duration_within_kernel_and_budget_limits() {
+    // Bazelboxes run with perf_event_max_sample_rate=1000: base is 250 Hz, scaled cap is 500 Hz.
+    assert(main.profile_rate("1000") == 250u64)
+    assert(main.scaled_profile_rate("1000", 250u64) == 500u64)
+    // Higher-rate hosts scale cleanly without exceeding 4000 Hz or kernel max / 2.
+    assert(main.profile_rate("8000") == 2000u64)
+    assert(main.scaled_profile_rate("8000", 2000u64) == 4000u64)
+    assert(main.scaled_profile_rate("20000", 3000u64) == 4000u64)
+    // Row budget stays bounded by PROFILE_ADAPTIVE_BUDGET_S even for long timeouts.
+    assert(main.row_profile_budget_s(30u64) == 8u64)
+    assert(main.row_profile_budget_s(480u64) == main.PROFILE_ADAPTIVE_BUDGET_S)
+    // Short-lived workloads keep initial duration; duration-capped runs double cleanly up to max.
+    assert(main.next_profile_duration(3u64, 300000000.0, 20u64) == 3u64)
+    assert(main.next_profile_duration(3u64, 2900000000.0, 20u64) == 6u64)
+    assert(main.next_profile_duration(6u64, 5900000000.0, 20u64) == 12u64)
+    assert(main.next_profile_duration(12u64, 11900000000.0, 20u64) == main.PROFILE_DURATION_MAX_S)
+    assert(main.next_profile_duration(6u64, 5900000000.0, 8u64) == 8u64)
+}
+
+@test
+fn adaptive_sample_floor_merges_repeated_captures_and_rejects_withheld_runs() -> Result[
+    (),
+    String,
+] {
+    let first =
+        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_total\":130},\"result\":{\"coverage\":{\"total\":{\"samples\":64,\"period\":1000}},\"rows\":[{\"function\":\"math3d/local_to_model\",\"sample_count\":55,\"self_total\":860,\"inclusive_total\":900},{\"function\":\"runtime/copy\",\"sample_count\":9,\"self_total\":140,\"inclusive_total\":140}],\"truncated\":false}}}"
+    let second =
+        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_total\":2600},\"result\":{\"coverage\":{\"total\":{\"samples\":2450,\"period\":20000}},\"rows\":[{\"function\":\"math3d/local_to_model\",\"sample_count\":2100,\"self_total\":17200,\"inclusive_total\":18000},{\"function\":\"math3d/other\",\"sample_count\":350,\"self_total\":2800,\"inclusive_total\":2800}],\"truncated\":false}}}"
+    let withheld =
+        "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_total\":18},\"result\":{\"coverage\":{\"total\":{\"samples\":9,\"period\":500}},\"rows\":[],\"truncated\":false}}}"
+    // Initial short capture is below floor and triggers adaptive scaling.
+    assert(main.profile_needs_more(first))
+    assert(main.profile_needs_more(withheld))
+    // Withheld captures must never dilute a ranked capture.
+    assert(result.is_err(main.merge_top_rankings(first, withheld)))
+    assert(result.is_err(main.merge_top_rankings(withheld, first)))
+    // Merging combines samples and periods cleanly and lifts the capture past the floor.
+    let merged = main.merge_top_rankings(first, second)?
+    assert(!main.profile_needs_more(merged))
+    let depth = main.profile_depth(merged)
+    assert(depth.ranked && depth.samples == 2730u64)
+    assert(main.profile_event_samples(merged) == 2514u64)
+    region r {
+        let Ok(doc) = std.json.parse(r, merged) else {
+            return Error("merged top JSON failed to parse")
+        }
+        assert(
+            std.json.text_field(
+                option.unwrap(std.json.pointer(doc, "/result/result/rows/0")),
+                "function",
+            ) == Ok("math3d/local_to_model"),
+        )
+        assert(
+            std.json.u64_field(
+                option.unwrap(std.json.pointer(doc, "/result/result/rows/0")),
+                "self_total",
+            ) == Ok(18060u64),
+        )
+        assert(
+            std.json.u64_field(
+                option.unwrap(std.json.pointer(doc, "/result/result/coverage/total")),
+                "period",
+            ) == Ok(21000u64),
+        )
+    }
+    Ok(())
+}

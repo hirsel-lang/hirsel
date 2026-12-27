@@ -899,12 +899,317 @@ fn profile_target(argv: List[String]) -> Option[(String, List[String])] {
     Some((binary, rest))
 }
 
+pub const PROFILE_SAMPLE_FLOOR: u64 = 1000u64
+
+pub const PROFILE_CYCLES_TARGET: u64 = 2500u64
+
+pub const PROFILE_DURATION_INITIAL_S: u64 = 3u64
+
+pub const PROFILE_DURATION_MAX_S: u64 = 12u64
+
+pub const PROFILE_ADAPTIVE_BUDGET_S: u64 = 25u64
+
+pub const PROFILE_ADAPTIVE_MAX_CAPTURES: u64 = 32u64
+
+pub const PROFILE_WORKLOAD_BUDGET_S: u64 = 60u64
+
+fn json_u64_field(doc: std.json.Json, key: String) -> Option[u64] {
+    let v = std.json.field(doc, key)?
+    if let Some(n) = std.json.as_u64(v) {
+        return Some(n)
+    }
+    if let Some(s) = std.json.as_text(v) {
+        return result.ok(int.parse_uint(s, 10))
+    }
+    None
+}
+
+type TopRow {
+    function: String,
+    sample_count: u64,
+    self_total: u64,
+    inclusive_total: u64,
+}
+
+type TopRanking {
+    samples_total: u64,
+    coverage_samples: u64,
+    coverage_period: u64,
+    rows: List[TopRow],
+}
+
+fn parse_top_ranking(json: String) -> Result[TopRanking, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return Error("prof top JSON is invalid")
+        }
+        let Some(quality) = std.json.pointer(doc, "/result/quality") else {
+            return Error("prof top has no quality")
+        }
+        let Some(result_obj) = std.json.pointer(doc, "/result/result") else {
+            return Error("prof top has no result")
+        }
+        let Some(total) = std.json.pointer(result_obj, "/coverage/total") else {
+            return Error("prof top has no coverage total")
+        }
+        let Some(rows_arr) = std.json.field(result_obj, "rows") else {
+            return Error("prof top has no rows")
+        }
+        let samples_total = option.unwrap_or(json_u64_field(quality, "samples_total"), 0u64)
+        let coverage_samples = option.unwrap_or(json_u64_field(total, "samples"), 0u64)
+        let coverage_period = option.unwrap_or(json_u64_field(total, "period"), 0u64)
+        let n = option.unwrap_or(std.json.array_len(rows_arr), 0u64)
+        if n == 0u64 || coverage_samples == 0u64 || coverage_period == 0u64 {
+            return Error("prof top ranking was withheld or empty")
+        }
+        let mut rows: List[TopRow] = list.new()
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(rows_arr, i) else {
+                continue
+            }
+            let Ok(function) = std.json.text_field(row, "function") else {
+                return Error("prof top row has no function")
+            }
+            let self_total = option.unwrap_or(json_u64_field(row, "self_total"), 0u64)
+            let inclusive_total = option.unwrap_or(
+                json_u64_field(row, "inclusive_total"),
+                self_total,
+            )
+            let sample_count = option.unwrap_or(json_u64_field(row, "sample_count"), 0u64)
+            list.push(
+                mut rows,
+                TopRow(
+                    function: clone(function),
+                    sample_count: sample_count,
+                    self_total: self_total,
+                    inclusive_total: inclusive_total,
+                ),
+            )
+        }
+        Ok(TopRanking(
+            samples_total: samples_total,
+            coverage_samples: coverage_samples,
+            coverage_period: coverage_period,
+            rows: take rows,
+        ))
+    }
+}
+
+fn render_top_ranking(t: TopRanking) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "exit_class", "ok")
+    std.json.builder_key(mut b, "result")
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "quality")
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "samples_total", t.samples_total)
+    std.json.end_object(mut b)
+    std.json.builder_key(mut b, "result")
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "coverage")
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "total")
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "samples", t.coverage_samples)
+    std.json.builder_field_u64(mut b, "period", t.coverage_period)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    std.json.builder_key(mut b, "rows")
+    std.json.begin_array(mut b)
+    for row in t.rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "function", row.function)
+        std.json.builder_field_u64(mut b, "sample_count", row.sample_count)
+        std.json.builder_field_u64(mut b, "self_total", row.self_total)
+        std.json.builder_field_u64(mut b, "inclusive_total", row.inclusive_total)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_bool(mut b, "truncated", false)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+/// Combines two ranked `hirsel prof top --json` outputs from repeated captures of the same
+/// workload row. Summing hardware event periods (`self_total`, `coverage.total.period`) and sample
+/// counts across captures preserves exact cycle/instruction shares while lifting short workloads
+/// above the undersampled floor.
+pub fn merge_top_rankings(first: String, second: String) -> Result[String, String] {
+    let a = parse_top_ranking(first)?
+    let b = parse_top_ranking(second)?
+    let samples_total = int.saturating_add(a.samples_total, b.samples_total)
+    let coverage_samples = int.saturating_add(a.coverage_samples, b.coverage_samples)
+    let coverage_period = int.saturating_add(a.coverage_period, b.coverage_period)
+    let mut by_fn: Map[String, (u64, u64, u64)] = map.new()
+    for list_rows in [clone(a.rows), clone(b.rows)] {
+        for row in list_rows {
+            let (s, self_p, inc_p) = map.get_or(by_fn, row.function, (0u64, 0u64, 0u64))
+            map.put(
+                mut by_fn,
+                clone(row.function),
+                (
+                    std.order.min(int.saturating_add(s, row.sample_count), coverage_samples),
+                    std.order.min(int.saturating_add(self_p, row.self_total), coverage_period),
+                    std.order.min(int.saturating_add(inc_p, row.inclusive_total), coverage_period),
+                ),
+            )
+        }
+    }
+    let mut merged: List[TopRow] = list.new()
+    for (name, (s, self_p, inc_p)) in by_fn {
+        list.push(
+            mut merged,
+            TopRow(
+                function: clone(name),
+                sample_count: s,
+                self_total: self_p,
+                inclusive_total: inc_p,
+            ),
+        )
+    }
+    list.sort(
+        mut merged,
+        fn(x: TopRow, y: TopRow) -> Order {
+            let by_self = std.order.compare(y.self_total, x.self_total)
+            if by_self != Equal {
+                return by_self
+            }
+            let by_inc = std.order.compare(y.inclusive_total, x.inclusive_total)
+            if by_inc != Equal {
+                return by_inc
+            }
+            std.order.compare(x.function, y.function)
+        },
+    )
+    Ok(render_top_ranking(TopRanking(
+        samples_total: samples_total,
+        coverage_samples: coverage_samples,
+        coverage_period: coverage_period,
+        rows: take merged,
+    )))
+}
+
+/// The sampling rate: a quarter of what the kernel allows, at most 3000 Hz. Where the kernel
+/// allows one sample per clock tick, each sample stops the event until the next tick. Nearer to
+/// the limit that loses more cycles than the profiler accepts for a ranking.
+pub fn profile_rate(allowed: String) -> u64 {
+    let max = result.unwrap_or(int.parse_uint(allowed, 10), 1000u64)
+    std.order.max(1u64, std.order.min(3000u64, max / 4u64))
+}
+
+/// Adaptive scaled sampling rate when a first capture is undersampled: up to half the kernel's
+/// `perf_event_max_sample_rate` (at most 4000 Hz), staying below the throttle cliff while doubling
+/// sample collection rate on short workloads.
+pub fn scaled_profile_rate(allowed: String, current_hz: u64) -> u64 {
+    let max = result.unwrap_or(int.parse_uint(allowed, 10), 1000u64)
+    let cap = std.order.max(1u64, std.order.min(4000u64, max / 2u64))
+    std.order.max(current_hz, cap)
+}
+
+/// Bounds how many seconds adaptive re-profiling may spend on one row.
+pub fn row_profile_budget_s(timeout_s: u64) -> u64 {
+    std.order.min(PROFILE_ADAPTIVE_BUDGET_S, std.order.max(8u64, timeout_s / 4u64))
+}
+
+/// When a capture ran close to its `--duration` cap, double the duration up to `PROFILE_DURATION_MAX_S`
+/// within the remaining budget so long-running workloads collect enough samples in fewer runs.
+pub fn next_profile_duration(current_s: u64, elapsed_ns: f64, remaining_s: u64) -> u64 {
+    if remaining_s == 0u64 {
+        return current_s
+    }
+    let current_f: f64 = float.from_int(current_s)
+    let threshold_ns = current_f * 850000000.0
+    if elapsed_ns >= threshold_ns {
+        let doubled = std.order.min(PROFILE_DURATION_MAX_S, current_s * 2u64)
+        let bounded = std.order.min(doubled, std.order.max(current_s, remaining_s))
+        return std.order.max(current_s, bounded)
+    }
+    current_s
+}
+
+/// Number of samples recorded for the primary event in a `prof top --json` response.
+pub fn profile_event_samples(json: String) -> u64 {
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return 0u64
+        }
+        let Some(total) = std.json.pointer(doc, "/result/result/coverage/total") else {
+            return 0u64
+        }
+        option.unwrap_or(json_u64_field(total, "samples"), 0u64)
+    }
+}
+
+/// Whether a cycles profile is below the adaptive sample floor and should be scaled/repeated.
+pub fn profile_needs_more(json: String) -> bool {
+    let depth = profile_depth(json)
+    if !depth.ranked {
+        return true
+    }
+    let event_samples = profile_event_samples(json)
+    if event_samples > 0u64 {
+        return event_samples < PROFILE_CYCLES_TARGET || depth.samples < PROFILE_SAMPLE_FLOOR
+    }
+    depth.samples < PROFILE_SAMPLE_FLOOR
+}
+
+fn profile_once(
+    env: Env,
+    work: String,
+    profile_bin: String,
+    pinned_cpu: Option[String],
+    binary: String,
+    profile: String,
+    duration_s: u64,
+    hz: u64,
+    passed: List[String],
+) -> Result[(String, Option[String], f64), String] waits {
+    let _ = std.file.remove(env.root, below(profile))
+    let rate = "host.prof.cpu_hz=\(hz)"
+    let mut command: List[String] = match pinned_cpu {
+        Some(cpu) => ["taskset", "-c", clone(cpu), clone(profile_bin)],
+        None => [clone(profile_bin)],
+    }
+    for arg in [
+        "prof",
+        "exec",
+        clone(binary),
+        "--duration",
+        "\(duration_s)",
+        "--out",
+        clone(profile),
+        "--pmu",
+        "cycles,instructions",
+        "--set",
+        clone(rate),
+        "--",
+    ] {
+        list.push(mut command, clone(arg))
+    }
+    for arg in passed {
+        list.push(mut command, clone(arg))
+    }
+    let launch_timeout = std.order.max(30u64, duration_s + 20u64)
+    let (
+        _,
+        wall_ns,
+    ) = launch(env, work, "\(work)/.runner", unwatched(), None, command, 0u64, launch_timeout)
+        ?=> |why| "hirsel prof exec: \(why)"
+    let cycles = ranking(env, work, profile_bin, profile, "cycles")?
+    let instructions = result.ok(ranking(env, work, profile_bin, profile, "instructions"))
+    Ok((take cycles, take instructions, wall_ns))
+}
+
 fn profile_row(
     env: Env,
     o: Options,
     row: workload.Row,
     work: String,
     vars: List[(String, String)],
+    workload_budget_s: u64,
 ) -> Result[(String, Option[String], Option[String]), String] waits {
     let Some(profile_bin) = o.profile_bin else {
         return Error("profile bin was not supplied")
@@ -923,27 +1228,6 @@ fn profile_row(
             return Error("Hirsel engine has no profileable executable")
         }
         let profile = "\(work)/\(row.id).hprof"
-        let rate = "host.prof.cpu_hz=\(profile_rate(kernel_line(env, SAMPLE_RATE_MAX, "")))"
-        let mut command: List[String] = match pinned_cpu {
-            Some(cpu) => ["taskset", "-c", clone(cpu), clone(profile_bin)],
-            None => [clone(profile_bin)],
-        }
-        for arg in [
-            "prof",
-            "exec",
-            clone(binary),
-            "--duration",
-            "3",
-            "--out",
-            clone(profile),
-            "--pmu",
-            "cycles,instructions",
-            "--set",
-            clone(rate),
-            "--",
-        ] {
-            list.push(mut command, clone(arg))
-        }
         let mut passed: List[String] = list.new()
         let mut skip = 0u64
         for arg in args {
@@ -958,15 +1242,103 @@ fn profile_row(
             if arg == "--perf" {
                 continue
             }
-            list.push(mut command, clone(arg))
             list.push(mut passed, clone(arg))
         }
-        let _ = launch(env, work, "\(work)/.runner", unwatched(), None, command, 0u64, 30u64)
-            ?=> |why| "hirsel prof exec: \(why)"
-        let cycles = ranking(env, work, profile_bin, profile, "cycles")?
-        let instructions = result.ok(ranking(env, work, profile_bin, profile, "instructions"))
+        let allowed = kernel_line(env, SAMPLE_RATE_MAX, "")
+        let base_hz = profile_rate(allowed)
+        let scaled_hz = scaled_profile_rate(allowed, base_hz)
+        let budget_s = std.order.min(row_profile_budget_s(row.timeout_s), workload_budget_s)
+        let started_s = now_s(env)
+        let mut duration_s = PROFILE_DURATION_INITIAL_S
+        let (
+            mut best_cycles,
+            mut best_instructions,
+            mut last_wall_ns,
+        ) = profile_once(
+            env,
+            work,
+            profile_bin,
+            pinned_cpu,
+            binary,
+            profile,
+            duration_s,
+            base_hz,
+            passed,
+        )?
+        let mut best_depth = profile_depth(best_cycles)
+        let mut scaled_throttled = false
+        let mut unranked_at_base = if best_depth.ranked {
+            0u64
+        } else {
+            1u64
+        }
+        let mut captures = 1u64
+        while captures < PROFILE_ADAPTIVE_MAX_CAPTURES && profile_needs_more(best_cycles) {
+            let elapsed_s = now_s(env) - started_s
+            if elapsed_s >= budget_s {
+                break
+            }
+            let remaining_s = budget_s - elapsed_s
+            duration_s = next_profile_duration(duration_s, last_wall_ns, remaining_s)
+            let run_hz = if scaled_throttled {
+                base_hz
+            } else {
+                scaled_hz
+            }
+            captures += 1u64
+            let Ok((next_cycles, next_instructions, wall_ns)) = profile_once(
+                env,
+                work,
+                profile_bin,
+                pinned_cpu,
+                binary,
+                profile,
+                duration_s,
+                run_hz,
+                passed,
+            ) else {
+                break
+            }
+            last_wall_ns = wall_ns
+            let next_depth = profile_depth(next_cycles)
+            if !next_depth.ranked {
+                if !scaled_throttled && run_hz > base_hz {
+                    scaled_throttled = true
+                    continue
+                }
+                if !best_depth.ranked && next_depth.samples > best_depth.samples {
+                    best_cycles = take next_cycles
+                    best_instructions = take next_instructions
+                    best_depth = next_depth
+                }
+                unranked_at_base += 1u64
+                if !best_depth.ranked && unranked_at_base >= 2u64 {
+                    break
+                }
+                continue
+            }
+            if !best_depth.ranked {
+                best_cycles = take next_cycles
+                best_instructions = take next_instructions
+                best_depth = next_depth
+                continue
+            }
+            if let Ok(merged) = merge_top_rankings(best_cycles, next_cycles) {
+                best_cycles = take merged
+                best_depth = profile_depth(best_cycles)
+                best_instructions = match (best_instructions, next_instructions) {
+                    (Some(a), Some(b)) => match merge_top_rankings(a, b) {
+                        Ok(m) => Some(m),
+                        Error(_) => Some(a),
+                    },
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
+        }
         let probe = probed(env, work, option.unwrap_or(pinned_cpu, ""), binary, passed)
-        return Ok((take cycles, take instructions, take probe))
+        return Ok((take best_cycles, take best_instructions, take probe))
     }
     Error("workload has no Hirsel engine")
 }
@@ -1018,14 +1390,6 @@ fn ranking(
     Ok(string.from(string.trim(json)))
 }
 
-/// The sampling rate: a quarter of what the kernel allows, at most 3000 Hz. Where the kernel
-/// allows one sample per clock tick, each sample stops the event until the next tick. Nearer to
-/// the limit that loses more cycles than the profiler accepts for a ranking.
-fn profile_rate(allowed: String) -> u64 {
-    let max = result.unwrap_or(int.parse_uint(allowed, 10), 1000u64)
-    std.order.max(1u64, std.order.min(3000u64, max / 4u64))
-}
-
 /// How much a profile tells. The profiler withholds the ranking of a run too short to trust.
 pub type ProfileDepth: shareable + send {
     ranked: bool,
@@ -1067,6 +1431,7 @@ fn profile_run(
 ) -> Result[Option[judge.Report], String] waits {
     for f in found {
         let mut best = ProfileDepth(ranked: false, samples: 0u64)
+        let workload_started = now_s(env)
         for row in selected(o, f) {
             let work = "\(runs)/\(f.w.id)"
             let mut vars = variables(o, f, work)
@@ -1084,7 +1449,20 @@ fn profile_run(
                 }
             }
             list.push(mut vars, ("sample_dir", clone(work)))
-            match profile_row(env, clone(o), row, work, vars) {
+            let spent = now_s(env) - workload_started
+            let remaining = if spent >= PROFILE_WORKLOAD_BUDGET_S {
+                0u64
+            } else {
+                PROFILE_WORKLOAD_BUDGET_S - spent
+            }
+            let row_budget = if remaining == 0u64 {
+                0u64
+            } else if best.ranked && best.samples >= PROFILE_CYCLES_TARGET {
+                std.order.min(remaining, 8u64)
+            } else {
+                remaining
+            }
+            match profile_row(env, clone(o), row, work, vars, row_budget) {
                 Ok((cycles, instructions, probe)) => {
                     let depth = profile_depth(cycles)
                     if !depth.ranked {
