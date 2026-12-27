@@ -485,6 +485,7 @@ fn seen(actions: List[Action]) -> String {
             CloseListener(id) => "close-\(id)",
             AnswerPlaces(op, body) => "answer-\(op)-\(body:x)",
             ClosePlaces(op) => "unplace-\(op)",
+            MeasurePool(op, _) => "room-\(op)",
             MeasureWritten(op, group, Some(export)) => "measure-\(op)-\(group)-\(export)",
             MeasureWritten(op, group, None) => "measure-\(op)-\(group)",
             ReadReport(op, group, export, bound) => "read-\(op)-\(group)-\(export)-\(bound)",
@@ -4079,6 +4080,7 @@ fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
                     | Write(..)
                     | ReadReport(..)
                     | MeasureWritten(..)
+                    | MeasurePool(..)
                     | OrderIngress(_)
                     | AttachFront(..)
                     | BindListener(..)
@@ -4172,4 +4174,273 @@ fn a_start_waits_for_exactly_its_streams() {
     assert(list.len(runs_now(mut l, mut o)) == 1)
     start_answered(mut o, ProcessFailed(first[1], 7, 0))
     assert(list.len(runs_now(mut l, mut o)) == 1)
+}
+
+const POOL_WIDTH: u64 = 10
+
+// A Place of one shared pool, up to the moment its image is resolved.
+fn pool_start(
+    mut l: State,
+    place: u64,
+    limit: u64,
+    fill: u8,
+) -> Result[(u64, List[Action]), String] {
+    let mut launch = serving_in(OwnerPool("shop"), 1, 0, None)
+    launch.group.name = "place-\(place)"
+    launch.memory = Some(limit)
+    launch.assembly = digest(fill)
+    let _ = asked(mut l, Bind(clone(launch.group), "", ""))
+    let op = begun(mut l, take launch)?
+    Ok((op, reported(mut l, ImageResolved(op, digest(7u8), POOL_WIDTH, true, 0))))
+}
+
+fn runs_of(actions: List[Action]) -> List[u64] {
+    let mut ops: List[u64] = list.new()
+    for action in actions {
+        if let Run(op, _) = action {
+            list.push(mut ops, op)
+        }
+    }
+    take ops
+}
+
+fn asked_room(actions: List[Action]) -> Option[u64] {
+    for action in actions {
+        if let MeasurePool(serial, _) = action {
+            return Some(serial)
+        }
+    }
+    None
+}
+
+// A pool of `n` Places that serve, each one started when the pool held nothing.
+fn pool_of(mut l: State, n: u64, limit: u64, fill: u8) -> Result[List[u64], String] {
+    let mut ops: List[u64] = list.new()
+    for i in 0 .. n {
+        let (op, take actions) = pool_start(mut l, i, limit, fill)?
+        let mut next = take actions
+        if let Some(serial) = asked_room(next) {
+            next = reported(mut l, PoolMeasured(serial, limit, 0))
+        }
+        if runs_of(next) != [op] {
+            return Error("Place \(i) did not start: \(seen(next))")
+        }
+        let _ = reported(mut l, ProcessStarted(op))
+        let _ = reported(mut l, ChildReplied(op, PlaceOpened(ready())))
+        list.push(mut ops, op)
+    }
+    Ok(take ops)
+}
+
+@test
+fn a_start_waits_by_name_until_its_pool_has_room() -> Result[(), String] {
+    // One Place serves and one is starting, so 70 + 10 + 10 is the last use that fits in 90.
+    let cases: List[
+        (u64, u64, bool),
+    ] = [(90, 70, true), (90, 71, false), (0, 70, true), (0, 71, false)]
+    for (limit, used, fits) in cases {
+        let mut l = hosted()
+        let _ = pool_of(mut l, 1, 90, 3u8)?
+        let (second, take asks) = pool_start(mut l, 1, 90, 3u8)?
+        let first_ask = option.unwrap(asked_room(asks))
+        same("\(runs_of(reported(mut l, PoolMeasured(first_ask, 90, 0))) == [second])", "true")?
+        let _ = reported(mut l, ProcessStarted(second))
+        let (third, take more) = pool_start(mut l, 2, 90, 3u8)?
+        let serial = option.unwrap(asked_room(more))
+        let answer = reported(mut l, PoolMeasured(serial, limit, used))
+        if fits {
+            same("\(runs_of(answer) == [third])", "true")?
+            continue
+        }
+        expect(
+            answer,
+            "complain (place-2 waits for another Place to stop: Memory(limit: 90, use: 81, asked: 10))",
+        )?
+        // The Place that was starting is ready, then stops. Neither needs a clock.
+        let after = reported(mut l, ChildReplied(second, PlaceOpened(ready())))
+        let again = option.unwrap(asked_room(after))
+        expect(reported(mut l, PoolMeasured(again, 90, 81)), "")?
+        let left = reported(mut l, ProcessExited(second, Code(0), None))
+        let last = option.unwrap(asked_room(left))
+        same("\(runs_of(reported(mut l, PoolMeasured(last, 90, 80))) == [third])", "true")?
+    }
+    Ok(())
+}
+
+// Answers host-run's side until nothing is open. A Place serves as soon as it runs, and an empty
+// use leaves only the cap to hold a start back.
+fn serve_all(mut l: State, take actions: List[Action], mut ops: List[u64]) {
+    let mut open = take actions
+    loop {
+        for op in runs_of(open) {
+            let _ = reported(mut l, ProcessStarted(op))
+            list.push(mut ops, op)
+        }
+        let mut next: List[Action] = list.new()
+        for op in runs_of(open) {
+            for take action in reported(mut l, ChildReplied(op, PlaceOpened(ready()))) {
+                list.push(mut next, take action)
+            }
+        }
+        if let Some(serial) = asked_room(open) {
+            for take action in reported(mut l, PoolMeasured(serial, 90, 0)) {
+                list.push(mut next, take action)
+            }
+        }
+        if list.is_empty(next) {
+            break
+        }
+        open = take next
+    }
+}
+
+@test
+fn a_pool_that_its_limit_ended_comes_back_smaller() -> Result[(), String] {
+    // The Places that serve when the limit ends the pool, and how many it takes back each time.
+    let cases: List[
+        (u64, List[u64]),
+    ] = [(1, [1, 1]), (2, [1, 1]), (8, [7, 6]), (15, [14, 13]), (16, [14, 13]), (24, [21, 19])]
+    for (served, kept) in cases {
+        let mut l = hosted()
+        let mut place = 100u64
+        let mut ops = pool_of(mut l, served, 90, 3u8)?
+        for most in kept {
+            let mut back: List[u64] = list.new()
+            for op in ops {
+                let exit = reported(mut l, ProcessExited(op, Signal(9), Some(1)))
+                serve_all(mut l, take exit, mut back)
+                let _ = reported(mut l, StreamClosed(op, true))
+            }
+            for _ in 0 .. served {
+                place += 1
+                let (_, take actions) = pool_start(mut l, place, 90, 3u8)?
+                serve_all(mut l, take actions, mut back)
+            }
+            same("\(served): \(list.len(back))", "\(served): \(most)")?
+            ops = take back
+        }
+    }
+    Ok(())
+}
+
+@test
+fn another_release_or_limit_lifts_the_cap_once() -> Result[(), String] {
+    let cases: List[(u64, u8, bool)] = [(90, 3u8, false), (91, 3u8, true), (90, 4u8, true)]
+    for (limit, fill, lifts) in cases {
+        let mut l = hosted()
+        for op in pool_of(mut l, 2, 90, 3u8)? {
+            let _ = reported(mut l, ProcessExited(op, Signal(9), Some(1)))
+            let _ = reported(mut l, StreamClosed(op, true))
+        }
+        let (_, take first) = pool_start(mut l, 10, 90, 3u8)?
+        same("\(list.len(runs_of(first)))", "1")?
+        let (_, take second) = pool_start(mut l, 11, limit, fill)?
+        same("\(option.is_some(asked_room(second)))", "\(lifts)")?
+    }
+    Ok(())
+}
+
+type ModelPlace {
+    op: u64,
+    // What the Place really holds from the moment it is ready, never more than its allowance.
+    holds: u64,
+    ready: bool
+}
+
+// Drives one pool with starts, ready Places, stops and late answers. The pool's real use stays
+// under its limit at every moment, and once every answer is in, exactly the starts wait that a
+// first-come list with the same allowances leaves waiting.
+fn a_pool_never_overfills(draws: List[u64]) -> Result[(), String] {
+    let limit = 35u64
+    let mut l = hosted()
+    let mut live: List[ModelPlace] = list.new()
+    let mut waiting: List[u64] = list.new()
+    let mut asks: Option[(u64, u64)] = None
+    let mut place = 0u64
+    for step in 0 .. list.len(draws) + 1 {
+        let last = step == list.len(draws)
+        let draw = if last {
+            3
+        } else {
+            draws[step]
+        }
+        let mut next: List[Action] = list.new()
+        let kind = draw % 4
+        let pick = draw / 4
+        if kind == 0 {
+            let (op, take actions) = pool_start(mut l, place, limit, 3u8)?
+            place += 1
+            list.push(mut waiting, op)
+            next = take actions
+        } else if kind == 1 && list.len(live) != 0 {
+            let at = pick % list.len(live)
+            if !live[at].ready {
+                live[at].ready = true
+                next = reported(mut l, ChildReplied(live[at].op, PlaceOpened(ready())))
+            }
+        } else if kind == 2 && list.len(waiting) + list.len(live) != 0 {
+            let at = pick % (list.len(waiting) + list.len(live))
+            if at < list.len(live) {
+                let gone = list.remove(mut live, at)
+                next = reported(mut l, ProcessExited(gone.op, Code(0), None))
+                let _ = reported(mut l, StreamClosed(gone.op, true))
+            } else {
+                let op = list.remove(mut waiting, at - list.len(live))
+                let child = option.unwrap(child_of(l, op))
+                next = asked(mut l, Stop(take child))
+            }
+        }
+        // host-run measures when it reads the order. Its answer comes some steps later.
+        loop {
+            for op in runs_of(next) {
+                if list.len(waiting) == 0 || waiting[0] != op {
+                    return Error("start \(op) ran before an earlier one")
+                }
+                let _ = list.remove(mut waiting, 0)
+                let _ = reported(mut l, ProcessStarted(op))
+                list.push(mut live, ModelPlace(op, holds: 8 + op % 3, ready: false))
+            }
+            let mut holds = 0u64
+            for row in live {
+                if row.ready {
+                    holds += row.holds
+                }
+            }
+            if holds > limit {
+                return Error("the pool holds \(holds) of \(limit)")
+            }
+            if let Some(serial) = asked_room(next) {
+                asks = Some((serial, holds))
+            }
+            if !last && kind != 3 {
+                break
+            }
+            let Some((serial, used)) = replace(mut asks, None) else {
+                break
+            }
+            next = reported(mut l, PoolMeasured(serial, limit, used))
+        }
+    }
+    if list.len(waiting) != 0 {
+        let mut held = POOL_WIDTH
+        for row in live {
+            held += if row.ready {
+                row.holds
+            } else {
+                POOL_WIDTH
+            }
+        }
+        if list.len(live) == 0 || held <= limit {
+            return Error("\(list.len(waiting)) starts wait while the pool has room at \(held)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn starts_share_a_pool_without_passing_its_limit() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 200
+    cfg.case_bytes = 16777216
+    std.prop.check(cfg, std.prop.list_of(std.prop.u64_in(0, 399), 1, 80), a_pool_never_overfills)
 }

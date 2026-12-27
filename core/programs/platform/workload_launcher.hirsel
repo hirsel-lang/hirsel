@@ -50,6 +50,8 @@ pub type Action: send =
     // Measure how much a Prepare has written: the group directory and its export.
     // The files directly in a directory of the group, or in the group's own.
     | MeasureWritten(u64, String, Option[String])
+    // Ask host-run for a pool's memory limit and its use.
+    | MeasurePool(u64, runner.PoolId)
     // One control record for the ingress, which host-run frames and forwards.
     | OrderIngress(Bytes)
     // Hand the ingress a child's Front with the group's listener, or none.
@@ -82,6 +84,8 @@ pub type Report: send =
     | ReportRead(u64, Option[Bytes])
     // A number that changes whenever the export does, or None when it cannot be read.
     | ExportMeasured(u64, Option[u64])
+    // The pool's limit, 0 when it does not run, and the memory it cannot give back.
+    | PoolMeasured(u64, u64, u64)
     // False when the child broke the lifecycle protocol.
     | StreamClosed(u64, bool)
     | CommandWritten(u64)
@@ -109,6 +113,8 @@ type Step =
     Resolving(bool)
     // The assembly worker evaluates a packed Serve entry, so no process starts.
     | Evaluating
+    // Its pool has no room for it yet.
+    | Queued(Process)
     | OfferingJournal(Process, Option[u64], bool)
     | Starting(List[Report])
     | Running
@@ -204,6 +210,9 @@ pub opaque type State {
     fronts: Map[launcher.Group, Transfer],
     waiting: Map[launcher.Child, launcher.Launch],
     runs: Map[u64, Run],
+    pools: Map[runner.PoolId, PoolRoom],
+    pool_starts: Map[u64, PoolStart],
+    pool_asks: Map[u64, runner.PoolId],
     ops: Map[launcher.Child, u64],
     ordered_stops: std.set.Set[launcher.Child],
     awaiting_selection: Map[launcher.Child, runner.HostCommand],
@@ -253,6 +262,9 @@ pub fn initial() -> State {
         fronts: map.new(),
         waiting: map.new(),
         runs: map.new(),
+        pools: map.new(),
+        pool_starts: map.new(),
+        pool_asks: map.new(),
         ops: map.new(),
         ordered_stops: std.set.new(),
         awaiting_selection: map.new(),
@@ -595,6 +607,7 @@ fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Actio
         tell(mut out, Refused(clone(run.child), take why))
         watch(mut l, run.child.group, mut out)
         check_retired(mut l, run.child.group, mut out)
+        pool_left(mut l, op, mut out)
     }
 }
 
@@ -628,6 +641,7 @@ fn ended(
     move_front(mut l, child.group, mut out)
     watch(mut l, child.group, mut out)
     check_retired(mut l, child.group, mut out)
+    pool_left(mut l, op, mut out)
 }
 
 fn cutover_events(mut l: State, action: supervision.CutInput, mut out: List[Action]) {
@@ -1019,6 +1033,24 @@ fn resolved(
     if let Some(claimant) = process.handover {
         open_side(mut l, op, run.child, claimant)
     }
+    if let Some((id, limit)) = limited_pool(run.launch, process) {
+        let release = (clone(run.launch.assembly), limit)
+        run.step = Queued(take process)
+        put_run(mut l, op, take run)
+        pool_joined(mut l, op, id, n_place, take release, mut out)
+        return
+    }
+    launch_process(mut l, op, take run, take process, mut out)
+}
+
+fn launch_process(
+    mut l: State,
+    op: u64,
+    take held: Run,
+    take process: Process,
+    mut out: List[Action],
+) {
+    let mut run = take held
     if option.is_some(process.seat) {
         run.step = OfferingJournal(take process, None, false)
         list.push(mut out, OfferJournal(op))
@@ -1447,7 +1479,13 @@ fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
         (Running, ServingMode(..) | StoreControlMode(..)) if !run.closed => Some(op),
         (Running, PrepareMode(..)) if !run.closed && speaks(run) => Some(op),
         (
-            Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Running | Draining,
+            Resolving(..)
+                | Evaluating
+                | Queued(_)
+                | OfferingJournal(..)
+                | Starting(..)
+                | Running
+                | Draining,
             launcher.InstallMode(..)
                 | launcher.ServingMode(..)
                 | launcher.DescribeMode(..)
@@ -1501,6 +1539,13 @@ fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Actio
         Evaluating => {
             // The worker finishes the evaluation, and its answer finds no launch.
             run.step = Evaluating
+            let _ = turn(mut l, Signalled(op, signal))
+            put_run(mut l, op, take run)
+            abandon(mut l, op, mut out)
+            return
+        },
+        Queued(take process) => {
+            run.step = Queued(take process)
             let _ = turn(mut l, Signalled(op, signal))
             put_run(mut l, op, take run)
             abandon(mut l, op, mut out)
@@ -1662,6 +1707,7 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
     }
     put_run(mut l, op, take run)
     if let PlaceOpened(..) = view reply {
+        pool_ready(mut l, op, mut out)
         if let PlaceOpened(take ready) = take reply {
             for effect in turn(mut l, Open(op, Ready(clone(child), clone(ready)))) {
                 if let OpenChecked(_, checked) = effect {
@@ -1717,6 +1763,12 @@ fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut 
         run.exit = Some((status, oom))
         run.limit = None
         put_run(mut l, op, take run)
+        if let Some(kills) = oom {
+            if kills != 0 {
+                pool_fell(mut l, op)
+            }
+        }
+        pool_left(mut l, op, mut out)
         settle(mut l, op, mut out)
     }
 }
@@ -2024,7 +2076,11 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         ImageResolved(op, take recipe, n_place, packed, versions) => {
             resolved(mut l, op, recipe, n_place, packed, versions, mut out)
         },
-        ProcessStarted(op) => started(mut l, op, mut out),
+        ProcessStarted(op) => {
+            pool_started(mut l, op)
+            started(mut l, op, mut out)
+        },
+        PoolMeasured(op, limit, used) => pool_measured(mut l, op, limit, used, mut out),
         ProcessFailed(op, code, errno) => {
             let width = match map.get(l.runs, op) {
                 Some(run) => run.width,
@@ -3811,6 +3867,7 @@ pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> O
         10 => Some(HandoverFrame(op, a, b, take body)),
         11 => Some(HandoverSent(op)),
         12 => Some(HandoverClosed(op)),
+        13 => Some(PoolMeasured(op, a, b)),
         _ => None,
     }
 }
@@ -4148,6 +4205,13 @@ fn push_text(mut body: Bytes, text: String) {
     list.push(mut body, 0u8)
 }
 
+fn pool_key(id: runner.PoolId) -> Result[String, String] {
+    let mut key: Bytes = list.new()
+    let codec: std.codec.Codec[runner.PoolId] = std.codec.of()
+    std.codec.encode(codec, mut key, id) ?=> |_| "cannot encode the pool identity"
+    Ok(std.hex.encode(key))
+}
+
 fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     let mut body: Bytes = list.new()
     if let Some(id) = process.stream_listener {
@@ -4173,10 +4237,7 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     // identity, including the partition variant and the owning Store birth.
     let kind: u32 = match process.pool {
         Some(id) => {
-            let mut key: Bytes = list.new()
-            let codec: std.codec.Codec[runner.PoolId] = std.codec.of()
-            std.codec.encode(codec, mut key, id) ?=> |_| "cannot encode the pool identity"
-            push_text(mut body, std.hex.encode(key))
+            push_text(mut body, pool_key(id)?)
             9
         },
         None => 2,
@@ -4759,6 +4820,15 @@ pub fn serve(
                     push_text(mut body, "\(roster:x)")
                     let frame = custody_frame(18, op, inc, 0, body)
                     order_child(mut custody, frame, mut lost)
+                },
+                MeasurePool(op, id) => match pool_key(id) {
+                    Ok(key) => {
+                        let mut body: Bytes = list.new()
+                        push_text(mut body, key)
+                        let frame = custody_frame(19, op, 0, 0, body)
+                        order_child(mut custody, frame, mut lost)
+                    },
+                    Error(_) => handle_report(mut l, PoolMeasured(op, 0, 0), mut next),
                 },
                 OfferJournal(op) => {
                     let frame = custody_frame(13, op, 0, 0, [])

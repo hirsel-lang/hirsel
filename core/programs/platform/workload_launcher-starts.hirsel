@@ -58,6 +58,7 @@ fn start_streams(action: Action) -> Option[(u64, u64)] {
             | DropJournal(_)
             | SignalProcess(..)
             | Write(..)
+            | MeasurePool(..)
             | ReadReport(..)
             | MeasureWritten(..)
             | OrderIngress(_)
@@ -128,4 +129,339 @@ fn send_why(e: net.SendError) -> String {
         Network(cause) => net_why(cause),
         ShortWrite => "only \(e.written) bytes were taken",
     }
+}
+
+// The Places of a limited pool share one memory limit, and the kernel ends them all when they pass
+// it. So a start waits here until its pool has room for the Place's allowance.
+type PoolStart {
+    pool: runner.PoolId,
+    width: u64,
+    // The assembly and the memory limit it was launched with.
+    release: (Bytes, u64),
+    step: PoolStep
+}
+
+type PoolStep =
+// Whether the host's log already names this wait.
+    PoolWaiting(bool)
+    | PoolOrdered
+    | PoolStarted
+    | PoolReady
+    // Its pool ended at the limit, and its own exit is still to come.
+    | PoolFallen
+
+type PoolRoom {
+    waiting: Deque[u64],
+    // Places ordered and not yet ended, and the allowances of those that are not ready.
+    live: u64,
+    starting: u64,
+    measuring: Option[u64],
+    // Allowances of Places that became ready after host-run was asked for the pool's use.
+    settled: u64,
+    // Whether a Place became ready or ended since then.
+    changed: bool,
+    // The most Places admitted after the limit ended the pool.
+    cap: Option[u64],
+    // The releases that were in the pool when its limit ended it.
+    ended: List[(Bytes, u64)]
+}
+
+fn pool_empty() -> PoolRoom {
+    PoolRoom(
+        waiting: deque.new(),
+        live: 0,
+        starting: 0,
+        measuring: None,
+        settled: 0,
+        changed: false,
+        cap: None,
+        ended: list.new(),
+    )
+}
+
+fn take_pool(mut l: State, id: runner.PoolId) -> PoolRoom {
+    match map.remove(mut l.pools, id) {
+        Some(take room) => take room,
+        None => pool_empty(),
+    }
+}
+
+fn put_pool(mut l: State, id: runner.PoolId, take room: PoolRoom) {
+    if room.live != 0 || !deque.is_empty(room.waiting) || !list.is_empty(room.ended) {
+        map.insert(mut l.pools, clone(id), take room)
+    }
+}
+
+fn first_waiting(room: PoolRoom) -> Option[u64] noalloc {
+    match deque.front(room.waiting) {
+        Some(op) => Some(op),
+        None => None,
+    }
+}
+
+// The pool a serving launch must find room in. A start that replaces a running Place never waits,
+// because that Place stops only after it.
+fn limited_pool(launch: launcher.Launch, process: Process) -> Option[(runner.PoolId, u64)] {
+    let limit = launch.memory?
+    let id = view process.pool?
+    match launch.mode {
+        ServingMode(_, serve) => if option.is_some(serve.candidate) {
+            None
+        } else {
+            Some((clone(id), limit))
+        },
+        launcher.InstallMode(..)
+            | launcher.DescribeMode(..)
+            | launcher.PreviewMode(..)
+            | launcher.PrepareMode(..)
+            | launcher.StoreControlMode(..)
+            | launcher.ReaderMode(..) => None,
+    }
+}
+
+fn pool_joined(
+    mut l: State,
+    op: u64,
+    id: runner.PoolId,
+    width: u64,
+    take release: (Bytes, u64),
+    mut out: List[Action],
+) {
+    let mut room = take_pool(mut l, id)
+    if option.is_some(room.cap) && !list.contains(room.ended, release) {
+        room.cap = None
+    }
+    deque.push_back(mut room.waiting, op)
+    map.insert(
+        mut l.pool_starts,
+        op,
+        PoolStart(pool: clone(id), width, release: take release, step: PoolWaiting(false)),
+    )
+    put_pool(mut l, id, take room)
+    pool_turn(mut l, id, mut out)
+}
+
+// Start what needs no measurement, then ask for one if a start still waits.
+fn pool_turn(mut l: State, id: runner.PoolId, mut out: List[Action]) {
+    let mut room = take_pool(mut l, id)
+    if room.live == 0 {
+        if let Some(op) = deque.pop_front(mut room.waiting) {
+            pool_admitted(mut l, op, mut room, mut out)
+        }
+    }
+    if let Some(op) = first_waiting(room) {
+        if pool_capped(mut l, op, room, mut out) {
+            ()
+        } else if option.is_none(room.measuring) {
+            let serial = l.next_op
+            l.next_op += 1
+            room.measuring = Some(serial)
+            room.settled = 0
+            room.changed = false
+            map.insert(mut l.pool_asks, serial, clone(id))
+            list.push(mut out, MeasurePool(serial, clone(id)))
+        }
+    }
+    put_pool(mut l, id, take room)
+}
+
+fn pool_measured(mut l: State, serial: u64, limit: u64, used: u64, mut out: List[Action]) {
+    let Some(take id) = map.remove(mut l.pool_asks, serial) else {
+        return
+    }
+    let mut room = take_pool(mut l, id)
+    if room.measuring != Some(serial) {
+        put_pool(mut l, id, take room)
+        return
+    }
+    room.measuring = None
+    let mut again = false
+    while let Some(op) = first_waiting(room) {
+        if pool_capped(mut l, op, room, mut out) {
+            break
+        }
+        let (width, launched) = match map.get(l.pool_starts, op) {
+            Some(start) => (start.width, start.release.1),
+            None => fail("a waiting start has no pool"),
+        }
+        // host-run names no limit for a pool that does not run yet.
+        let most = if limit == 0 {
+            launched
+        } else {
+            limit
+        }
+        let held = int.saturating_add(used, int.saturating_add(room.starting, room.settled))
+        if room.live != 0 && int.saturating_add(held, width) > most {
+            pool_waits(mut l, op, "Memory(limit: \(most), use: \(held), asked: \(width))", mut out)
+            again = room.changed
+            break
+        }
+        let _ = deque.pop_front(mut room.waiting)
+        pool_admitted(mut l, op, mut room, mut out)
+    }
+    put_pool(mut l, id, take room)
+    if again {
+        pool_turn(mut l, id, mut out)
+    }
+}
+
+fn pool_capped(mut l: State, op: u64, room: PoolRoom, mut out: List[Action]) -> bool {
+    let Some(cap) = room.cap else {
+        return false
+    }
+    if room.live < cap {
+        return false
+    }
+    pool_waits(
+        mut l,
+        op, "its memory limit ended this pool, which now holds at most \(cap) Places",
+        mut out,
+    )
+    true
+}
+
+fn pool_waits(mut l: State, op: u64, why: String, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.pool_starts, op) else {
+        return
+    }
+    let mut start = take held
+    if let PoolWaiting(false) = start.step {
+        start.step = PoolWaiting(true)
+        if let Some(run) = map.get(l.runs, op) {
+            list.push(
+                mut out,
+                Complain("\(run.child.group.name) waits for another Place to stop: \(why)"),
+            )
+        }
+    }
+    map.insert(mut l.pool_starts, op, take start)
+}
+
+fn pool_admitted(mut l: State, op: u64, mut room: PoolRoom, mut out: List[Action]) {
+    if let Some(take held) = map.remove(mut l.pool_starts, op) {
+        let mut start = take held
+        start.step = PoolOrdered
+        room.live += 1
+        room.starting += start.width
+        map.insert(mut l.pool_starts, op, take start)
+    }
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    match replace(mut run.step, Resolving(false)) {
+        Queued(take process) => launch_process(mut l, op, take run, take process, mut out),
+        Resolving(_)
+            | Evaluating
+            | OfferingJournal(..)
+            | Starting(_)
+            | Running
+            | Draining => fail("an admitted start was not waiting"),
+    }
+}
+
+fn pool_started(mut l: State, op: u64) {
+    if let Some(take held) = map.remove(mut l.pool_starts, op) {
+        let mut start = take held
+        if let PoolOrdered = start.step {
+            start.step = PoolStarted
+        }
+        map.insert(mut l.pool_starts, op, take start)
+    }
+}
+
+fn pool_ready(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.pool_starts, op) else {
+        return
+    }
+    let mut start = take held
+    let id = clone(start.pool)
+    let first = if let PoolStarted = start.step {
+        true
+    } else {
+        false
+    }
+    if first {
+        start.step = PoolReady
+        let mut room = take_pool(mut l, id)
+        room.starting -= start.width
+        room.settled += start.width
+        room.changed = true
+        put_pool(mut l, id, take room)
+    }
+    map.insert(mut l.pool_starts, op, take start)
+    if first {
+        pool_turn(mut l, id, mut out)
+    }
+}
+
+// The kernel ended this Place's pool at its limit. Each Place of the pool reports that, and the
+// first report counts them all.
+fn pool_fell(mut l: State, op: u64) {
+    let id = match map.get(l.pool_starts, op) {
+        Some(PoolStart(pool, step: PoolStarted | PoolReady, ..)) => clone(pool),
+        Some(PoolStart(step: PoolWaiting(_) | PoolOrdered | PoolFallen, ..)) | None => return,
+    }
+    let mut within: List[u64] = list.new()
+    for (other, start) in l.pool_starts {
+        if let PoolStarted | PoolReady = start.step {
+            if start.pool == id {
+                list.push(mut within, other)
+            }
+        }
+    }
+    let fallen = list.len(within)
+    let mut room = take_pool(mut l, id)
+    for other in within {
+        let Some(take held) = map.remove(mut l.pool_starts, other) else {
+            continue
+        }
+        let mut start = take held
+        if let PoolStarted = start.step {
+            room.starting -= start.width
+        }
+        start.step = PoolFallen
+        if !list.contains(room.ended, start.release) {
+            list.push(mut room.ended, clone(start.release))
+        }
+        map.insert(mut l.pool_starts, other, take start)
+    }
+    // One Place alone still starts again, under the Catalog's delay for a Place that fails.
+    let next = order.max(1, fallen - order.max(1, fallen / 8))
+    room.cap = Some(
+        match room.cap {
+            Some(cap) => order.min(cap, next),
+            None => next,
+        },
+    )
+    put_pool(mut l, id, take room)
+}
+
+fn pool_left(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take start) = map.remove(mut l.pool_starts, op) else {
+        return
+    }
+    let id = clone(start.pool)
+    let mut room = take_pool(mut l, id)
+    match start.step {
+        PoolWaiting(_) => {
+            let mut rest: Deque[u64] = deque.new()
+            while let Some(other) = deque.pop_front(mut room.waiting) {
+                if other != op {
+                    deque.push_back(mut rest, other)
+                }
+            }
+            room.waiting = take rest
+        },
+        PoolOrdered | PoolStarted => {
+            room.starting -= start.width
+            room.live -= 1
+        },
+        PoolReady | PoolFallen => {
+            room.live -= 1
+        },
+    }
+    room.changed = true
+    put_pool(mut l, id, take room)
+    pool_turn(mut l, id, mut out)
 }
