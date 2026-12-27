@@ -59,6 +59,7 @@ extern Word hirsel_core_channel_depth(Word);
 extern Word hirsel_core_conn_client(Word);
 extern void hirsel_core_cancel(Word, Word);
 extern uint8_t hirsel_core_check_cancel(Word, Word);
+extern uint8_t hirsel_core_cancel_visible(Word);
 extern uint8_t hirsel_core_task_drop(Word, Word);
 extern const char *hirsel_core_memory_report(Word *);
 extern Word hirsel_core_shared_local(Word, Word, Word, Word);
@@ -390,7 +391,7 @@ static uint8_t backpressure_sender(Word ctx, Word *out, Word *input) {
     return 0;
 }
 
-static Word cancel_started;
+static Word cancel_started, cancel_first;
 
 static uint8_t backpressure_cancel_sender(Word ctx, Word *out, Word *input) {
     Word client = input[0];
@@ -419,6 +420,7 @@ static Word plain_row[] = {8, 0, 0};
 static uint8_t plain_sender(Word ctx, Word *out, Word *input) {
     Word sent = 0;
     __atomic_fetch_add(&cancel_started, 1, __ATOMIC_RELEASE);
+    while (cancel_first && !hirsel_core_cancel_visible(ctx)) sched_yield();
     for (; sent < input[2]; ++sent) {
         Word value = input[1] << 32 | sent;
         Transfer t = hirsel_core_conn_send(ctx, input[0], &value, 0, true);
@@ -512,6 +514,7 @@ static uint8_t plain_backpressure(Word ctx, Word config, Word out) {
 static uint8_t plain_receiver(Word ctx, Word *out, Word *input) {
     Word value = 0;
     __atomic_fetch_add(&cancel_started, 1, __ATOMIC_RELEASE);
+    while (cancel_first && !hirsel_core_cancel_visible(ctx)) sched_yield();
     Pair r = hirsel_core_conn_receive(ctx, input[0], &value, 0, true);
     if (r.first == 256) hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
     assert(r.first == 0 || r.first == 1 || r.first == 256);
@@ -521,7 +524,8 @@ static uint8_t plain_receiver(Word ctx, Word *out, Word *input) {
 
 // An item sent while another unit waits for it goes to that receive or stays in
 // the queue, never both or neither, wherever a cancellation falls. A waiting
-// receive cancelled before the send does not take the item.
+// receive cancelled before the send does not take the item. A send or receive that
+// starts out cancelled moves nothing, even with an item and a free slot at hand.
 static uint8_t waiting_receives(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
@@ -560,6 +564,27 @@ static uint8_t waiting_receives(Word ctx, Word config, Word out) {
     }
     // A receive slower than the settling time may still pass its check first.
     assert(late < ROUNDS / 8);
+
+    Channel c = hirsel_core_conn_new(ctx, 2, 4096, plain_row, 8, 0);
+    assert(c.sender && !c.status);
+    post(ctx, c, &(Word){1});
+    cancel_first = 1;
+    UnitSpawn both[2] = {
+        hirsel_core_spawn_unit(ctx, 10, 4096, &c.receiver, &u, 0),
+        plain_send(ctx, c, 7, 1),
+    };
+    Word moved[2], left;
+    for (Word i = 0; i < 2; ++i) {
+        assert(both[i].task && !both[i].status);
+        hirsel_core_cancel(ctx, both[i].task);
+        join_value(ctx, both[i], &moved[i]);
+        assert(!moved[i]);
+    }
+    cancel_first = 0;
+    receive(ctx, c, &left);
+    assert(left == 1);
+    assert(hirsel_core_conn_receive(ctx, c.receiver, &left, 0, false).first == 3);
+    close_pair(ctx, c);
     hirsel_core_refunds_drain(ctx);
     assert(available(ctx) == initial);
     return 0;
