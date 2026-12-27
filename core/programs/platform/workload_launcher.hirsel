@@ -38,6 +38,8 @@ pub type Action: send =
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
     | DrainStream(u64)
+    // Read a finished Prepare's report: the group directory, its export and the bound.
+    | ReadReport(u64, String, String, u64)
     // One control record for the ingress, which host-run frames and forwards.
     | OrderIngress(Bytes)
     // Hand the ingress a child's Front with the group's listener, or none.
@@ -61,6 +63,8 @@ pub type Report: send =
     | ProcessExited(u64, launcher.Status, Option[u64])
     | ChildReplied(u64, runner.HostReply)
     | ChildAnswered(u64, Bytes)
+    // The report file of a Prepare that exited, or None when it cannot be read.
+    | ReportRead(u64, Option[Bytes])
     // False when the child broke the lifecycle protocol.
     | StreamClosed(u64, bool)
     | CommandWritten(u64)
@@ -100,8 +104,13 @@ type Run {
     exit: Option[(launcher.Status, Option[u64])],
     closed: bool,
     // The Front sockets of an accepted Store whose Front host-run still holds.
-    sockets: Option[u64]
+    sockets: Option[u64],
+    prepare: PrepareStep
 }
+
+// The report of a root Prepare is a file of its export, so its exit alone does not end it.
+// `Preparing` holds the Place allowance and the time limit.
+type PrepareStep = NotPreparing | Preparing(u64, u64) | Reporting
 
 type Listener {
     id: u64,
@@ -412,6 +421,7 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                     exit: None,
                     closed: true,
                     sockets: None,
+                    prepare: NotPreparing,
                 ),
             )
             if stopped {
@@ -627,6 +637,82 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
     )
 }
 
+fn prepares(mode: launcher.Mode) -> bool noalloc {
+    if let PrepareMode(..) = mode {
+        true
+    } else {
+        false
+    }
+}
+
+// A packed Prepare speaks the lifecycle stream to its pool worker, and leaves its report in
+// the export. The pool is the launch's own, so its worker holds one Prepare under this
+// memory limit.
+fn prepare_in_pool(mut process: Process, launch: launcher.Launch, n_place: u64) {
+    if let PrepareMode(attempt, export, fates) = launch.mode {
+        let id = std.hex.encode(launcher.attempt_bytes(attempt))
+        process.pool = Some(Static("prepare \(id) \(launch.group.name)"))
+        process.stream = Lifecycle
+        let words: List[
+            String,
+        ] = [
+            "--hirsel-prepare",
+            clone(export),
+            take id, "\(fates:x)", "--hirsel-n-place=\(n_place)",
+        ]
+        process.args = take words
+    }
+}
+
+// A Prepare that shows no progress for this long is stopped.
+const PREPARE_NS: u64 = platform.DEFAULT_ADMISSION_MS * 1000000
+
+fn prepare_limit(l: State) -> u64 noalloc {
+    int.saturating_add(l.now, PREPARE_NS)
+}
+
+// Each order of a row migration starts the time limit again.
+fn prepare_progressed(mut l: State, op: u64) {
+    let limit = prepare_limit(l)
+    if let Some(take held) = take_run(mut l, op) {
+        let mut run = take held
+        if let Preparing(n_place, _) = run.prepare {
+            run.prepare = Preparing(n_place, limit)
+        }
+        put_run(mut l, op, take run)
+    }
+}
+
+fn prepare_due(run: Run) -> Option[u64] noalloc {
+    match run.prepare {
+        Preparing(_, due) => Some(due),
+        NotPreparing | Reporting => None,
+    }
+}
+
+// The platform hears of a stopped Prepare by its end, which carries no report.
+fn prepares_passed(mut l: State, mut out: List[Action]) {
+    let mut late: List[launcher.Child] = list.new()
+    for (_, run) in l.runs {
+        if let Some(due) = prepare_due(run) {
+            if due <= l.now {
+                list.push(mut late, clone(run.child))
+            }
+        }
+    }
+    for child in late {
+        list.push(mut out, Complain("Prepare of \(child.group.name) passed its time limit"))
+        if let Some(op) = op_of(l, child) {
+            if let Some(take held) = take_run(mut l, op) {
+                let mut run = take held
+                run.prepare = NotPreparing
+                put_run(mut l, op, take run)
+            }
+        }
+        signal_child(mut l, child, true, mut out)
+    }
+}
+
 fn install_activation(kind: launcher.InstallKind) -> u64 {
     match kind {
         Standalone(activation) => activation,
@@ -666,18 +752,6 @@ fn resolved(
         evaluate_next(mut l, mut out)
         return
     }
-    if let PrepareMode(..) = run.launch.mode {
-        if packed {
-            put_run(mut l, op, take run)
-            refuse(
-                mut l,
-                op,
-                Unbuilt("this host does not prepare a packed Place's export"),
-                mut out,
-            )
-            return
-        }
-    }
     if let ServingMode(_, serve) = run.launch.mode {
         let version = if serve.activation == 0 {
             None
@@ -688,6 +762,10 @@ fn resolved(
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
     let mut process = process_of(run.launch, n_place)
+    if packed && prepares(run.launch.mode) {
+        prepare_in_pool(mut process, run.launch, n_place)
+        run.prepare = Preparing(n_place, prepare_limit(l))
+    }
     name_origin(l, run.child.group, mut process.args)
     process.stream_listener = stream_of(l, run.child)
     if option.is_some(process.stream_listener) && option.is_some(process.pool) {
@@ -991,14 +1069,27 @@ fn exited_zero(status: launcher.Status) -> bool noalloc {
 
 // Settles once the process has exited and its stream has delivered every frame.
 fn settle(mut l: State, op: u64, mut out: List[Action]) {
-    let Some(take run) = take_run(mut l, op) else {
+    let Some(take held) = take_run(mut l, op) else {
         return
     }
+    let mut run = take held
     let Some((observed, oom)) = run.exit else {
         put_run(mut l, op, take run)
         return
     }
     if !run.closed {
+        put_run(mut l, op, take run)
+        return
+    }
+    if let (
+        Running,
+        Preparing(n_place, _),
+        PrepareMode(_, export, _),
+        true,
+    ) = (view run.step, run.prepare, view run.launch.mode, exited_zero(observed)) {
+        let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
+        list.push(mut out, ReadReport(op, take leaf, clone(export), n_place))
+        run.prepare = Reporting
         put_run(mut l, op, take run)
         return
     }
@@ -1040,6 +1131,7 @@ fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
     }
     match (run.step, run.launch.mode) {
         (Running, ServingMode(..)) if !run.closed => Some(op),
+        (Running, PrepareMode(..)) if !run.closed && option.is_some(prepare_due(run)) => Some(op),
         (
             Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Running | Draining,
             launcher.InstallMode(..)
@@ -1206,7 +1298,10 @@ fn command(
             | runner.HostAppDelivery(..)
             | runner.HostPlaceCall(..)
             | runner.HostPlaceCancel(..) => match target {
-            Some(op) => list.push(mut out, Write(op, clone(command))),
+            Some(op) => {
+                prepare_progressed(mut l, op)
+                list.push(mut out, Write(op, clone(command)))
+            },
             None => if let HostExecutionPin(_) | HostExecutionReceipt(_) = command {
 
             } else {
@@ -1596,6 +1691,14 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             let mut run = take held
             run.answer = Some(take answer)
             put_run(mut l, op, take run)
+        },
+        ReportRead(op, take report) => {
+            if let Some(take held) = take_run(mut l, op) {
+                let mut run = take held
+                run.answer = take report
+                put_run(mut l, op, take run)
+            }
+            settle(mut l, op, mut out)
         },
         StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
         CommandWritten(op) => if let Some(take child) = child_of(l, op) {
@@ -3936,6 +4039,15 @@ pub fn serve(
                             close_places(take stream)
                         }
                         map.insert(mut sides, op, take side)
+                    },
+                    ReadReport(op, group, export, bound) => {
+                        let mut raw: Bytes = list.new()
+                        let path = "\(group)/\(export)/TRIGGERS"
+                        let report = match std.file.read_bounded(groups, mut raw, path, bound) {
+                            Ok(()) => Some(take raw),
+                            Error(_) => None,
+                        }
+                        handle_report(mut l, ReportRead(op, take report), mut next)
                     },
                     DrainStream(op) => {
                         let _ = task.spawn(
