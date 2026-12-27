@@ -297,22 +297,25 @@ fn stamp(c: Clock) -> u64 { host.mono_ns(c) }
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-A function that calls a `waits` function declares `waits`; any other may, as a
-conservative bound. Program entry and finalizers have their own rules. A waiting
-operation may observe cancellation. Tasks share nothing:
-`task.spawn(tasks, bytes n, take tx, take message, deliver)` runs `deliver` in a new task with two
-`send` inputs. Supply one input per worker parameter, or none if it has none.
-`task.cancel_join` cancels and joins a task. Channels carry values between tasks. To isolate work into a separate **unit** (no shared
-mutable memory, charging transferred `List`/`String` bytes to the helper's limit), use
-`task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` (`T: shareable + cross`) to share immutable
-values between units:
+A function that calls a `waits` function declares `waits`. A waiting operation may
+observe cancellation. Tasks share nothing. `task.spawn` runs a worker with `send`
+inputs, and `task.cancel_join` cancels and joins it. Use `task.spawn_unit` with
+`cross` payloads for isolated work, and `Shared[T]` (`T: shareable + cross`) for
+immutable values between units:
 
 | Crossing type | Behavior across units |
 | --- | --- |
 | `Bytes`, `String`, `List[T: plain + cross]` | Copied and charged to the receiving unit |
-| `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
+| `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Zero-copy holder charged to its home unit |
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
 | `ReadHalf` / `WriteHalf`, TLS, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+
+### HTTP and live web updates
+
+Use `std.sse` for one-way browser refreshes and `std.websocket` for bidirectional
+sessions. State-changing routes should require `std.http.origin_matches` or a policy
+from `std.http_origin`; `SameSite=Lax` cookies do not replace an Origin check. See the
+[live-update and origin recipes](COOKBOOK.md#live-updates-from-store).
 
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }

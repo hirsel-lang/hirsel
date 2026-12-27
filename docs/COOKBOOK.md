@@ -329,6 +329,67 @@ hirsel test --all --grant Clock --grant Tasks --grant Stderr --grant Net
 hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.0.1/32 8080-8080'
 ```
 
+### Live updates from Store
+
+Use an SSE stream for one-way browser refreshes. Keep a `store.Snapshot` cursor per
+connection and compare it with a fresh `store.snapshot(db)` before each event. This
+sees commits made by another browser session or by another process that writes the
+same Store. Do not rely on an in-process broadcast as the source of truth.
+
+```hirsel
+type StoreCursor { before: store.Snapshot }
+type LiveError = Store(store.Error) | Sse(std.sse.SseError)
+
+fn next_store_event(
+    mut cursor: StoreCursor,
+    db: store.Db,
+    reader: store.Reader,
+) -> Result[Option[Bytes], LiveError] waits {
+  let after = store.snapshot(db)
+  let changed = store.changes(reader, cursor.before, after) ?=> Store
+  cursor.before = take after
+  if list.len(changed.rows) == 0 {
+    return Ok(None)
+  }
+  let mut event = std.sse.buffer(256)
+  std.sse.event(mut event, Some("store"), None, b"changed") ?=> Sse
+  Ok(Some(std.sse.into_bytes(take event)))
+}
+```
+
+Call `next_store_event` from the periodic producer behind a `std.stream.spec` with
+`Content-Type: text/event-stream`; return each `Bytes` to `std.stream.produce` and
+send an event ID when the page needs resumable cursors. The stream layer adds the
+SSE cache and buffering defaults. For bidirectional updates, use
+`std.websocket.server_head` for the upgrade and `std.websocket.next` plus
+`std.websocket.encode_server` for frames, while keeping the same Store snapshot
+cursor and polling loop. A WebSocket connection must also poll Store, so writes from
+outside this process are delivered.
+
+### Refuse cross-origin state changes
+
+Check `Origin` inside every `POST`, `PUT`, `PATCH` and `DELETE` handler before
+reading or committing state. Cookies with `SameSite=Lax` do not replace this check.
+
+```hirsel
+fn update_account(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+  if !std.http.origin_matches(req, "https://app.example") {
+    return std.http.empty_reply(403, true)
+  }
+  // Read the body, validate it, and commit the Store transaction here.
+  std.http.empty_reply(204, true)
+}
+```
+
+For more than one allowed site, build one policy at startup with
+`std.http_origin.origin_policy` and pass it in handler state. Then refuse unless
+`std.http_origin.origin_allowed(policy, std.http.field(req, b"Origin"))` is true.
+
 ## 4. Store: typed table, secondary index, and transactions
 
 Bind `store@1` in `hirsel.hdata` by adding `("store", Toolchain(package: "store", major: 1, authority: []))` to `dependencies`. Declare tables and secondary indexes in a `store.declare` block, seal the schema, write rows atomically through `store.run`, and query snapshots with `store.get` and `store.find`. For durable on-disk storage, pass a `Dir` capability to `store.open(tasks, dir, clock, random, opts)`.
