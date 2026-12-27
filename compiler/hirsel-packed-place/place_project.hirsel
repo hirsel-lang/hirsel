@@ -72,22 +72,6 @@ type Reached {
     descriptor: Bytes,
 }
 
-// Translation discovers the graph in order, while machine emission is independent for each
-// reached member. Keep the emission inputs until the graph is complete so the compiler can use
-// several workers without changing the deterministic member order.
-type Pending {
-    name: String,
-    identity: Hash,
-    def: Def,
-    a: Admitted,
-    g: hcompiler.ir.Body,
-    drops: List[(String, Hash)],
-    recipes: List[Hash],
-    descriptor: Bytes,
-    callback: bool,
-    prepared: Option[PackedBody],
-}
-
 // The definition path and member identity of function `f` of `m`.
 fn instance(m: admission.publication.Module, f: u64) -> Result[(String, Hash), String] {
     let id = view m.tables.instances[int.widen(m.functions[f].instance)].identity
@@ -264,7 +248,6 @@ fn reach(
     let mut seen: Map[Hash, bool] = map.new()
     let mut work = clone(roots)
     let mut out: List[Reached] = list.new()
-    let mut pending: List[Pending] = list.new()
     // A caller can be inlined before the worklist visits its body.
     if !map.is_empty(index.guests.calls) {
         for i in 0u64 .. list.len(index.slots) {
@@ -297,25 +280,13 @@ fn reach(
             }
         }
         if let Some(msg) = map.get(refused, id) {
-            let saved = clone(a)
             let Some(b) = view a.module.functions[d.function].body else {
                 return Error("missing factory body")
             }
             let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
             list.push(
-                mut pending,
-                Pending(
-                    name: clone(name),
-                    identity: id,
-                    def: d,
-                    a: take saved,
-                    g: take g,
-                    drops: [],
-                    recipes: [],
-                    descriptor: clone(msg),
-                    callback: false,
-                    prepared: None,
-                ),
+                mut out,
+                encoded(mut pages, target, leaves.programs, a, name, id, d, g, [], [], msg, false, None)?,
             )
             continue
         }
@@ -367,19 +338,22 @@ fn reach(
                 []
             }
             list.push(
-                mut pending,
-                Pending(
-                    name: generated_name(family, key),
-                    identity: key,
-                    def: clone(d),
-                    a: clone(a),
-                    g: take graph,
-                    drops: [],
-                    recipes: clone(recipes),
-                    descriptor: take descriptor,
-                    callback: cb.kind != core_direct.Field,
-                    prepared: None,
-                ),
+                mut out,
+                encoded(
+                    mut pages,
+                    target,
+                    leaves.programs,
+                    a,
+                    generated_name(family, key),
+                    key,
+                    d,
+                    graph,
+                    [],
+                    recipes,
+                    descriptor,
+                    cb.kind != core_direct.Field,
+                    None,
+                )?,
             )
         }
         let mut drops: List[(String, Hash)] = []
@@ -396,26 +370,28 @@ fn reach(
             }
             map.insert(mut seen, key, true)
             list.push(
-                mut pending,
-                Pending(
-                    name: clone(symbol),
-                    identity: key,
-                    def: clone(d),
-                    a: clone(a),
-                    g: passed(symbol, clone(graph))?,
-                    drops: [],
-                    recipes: clone(recipes),
-                    descriptor: [],
-                    callback: false,
-                    prepared: None,
-                ),
+                mut out,
+                encoded(
+                    mut pages,
+                    target,
+                    leaves.programs,
+                    a,
+                    symbol,
+                    key,
+                    d,
+                    passed(symbol, clone(graph))?,
+                    [],
+                    recipes,
+                    [],
+                    false,
+                    None,
+                )?,
             )
         }
         for target in forwarded {
             list.push(mut drops, clone(target))
         }
         let mut next = callees(a, g, drops)?
-        let saved = clone(a)
         let Some(lb) = view a.module.functions[d.function].body else {
             return Error("missing definition")
         }
@@ -459,95 +435,22 @@ fn reach(
             }
             map.insert(mut calls, id, take row)
         }
-        list.push(
-            mut pending,
-            Pending(
-                name: take name,
-                identity: id,
-                def: take d,
-                a: take saved,
-                g: take g,
-                drops: take drops,
-                recipes: take recipes,
-                descriptor: [],
-                callback: false,
-                prepared: take prepared,
-            ),
-        )
-    }
-    let count = list.len(pending)
-    let workers = hcompiler.native.par_width(count, None)
-    let parts = hcompiler.native.par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut rows: List[PackedWork] = []
-            let mut i = w
-            while i < count {
-                let p = view pending[i]
-                let made = match p.prepared {
-                    Some(code) => Good(clone(code)),
-                    None => match packed_body(target, p.name, p.g, 0, p.callback) {
-                        Ok(take code) => Good(take code),
-                        Error(take why) => Bad(take why),
-                    },
-                }
-                list.push(mut rows, take made)
-                i += workers
-            }
-            let c: std.codec.Codec[List[PackedWork]] = std.codec.of()
-            let mut raw: Bytes = []
-            let Ok(()) = std.codec.encode(c, mut raw, rows) else {
-                return []
-            }
-            take raw
-        },
-    )
-    let mut compiled: List[Option[PackedBody]] = []
-    for _ in 0u64 .. count {
-        list.push(mut compiled, None)
-    }
-    if let Some(chunks) = parts {
-        for w in 0u64 .. list.len(chunks) {
-            let c: std.codec.Codec[List[PackedWork]] = std.codec.of()
-            let rows = std.codec.decode(c, chunks[w]) ?=> |_| "invalid parallel body result"
-            let mut i = w
-            for row in rows {
-                match clone(row) {
-                    Good(take code) => {
-                        compiled[i] = Some(take code)
-                    },
-                    Bad(take why) => return Error(take why),
-                }
-                i += list.len(chunks)
-            }
-        }
-    } else {
-        for i in 0u64 .. count {
-            let p = view pending[i]
-            compiled[i] = Some(match p.prepared {
-                Some(code) => clone(code),
-                None => packed_body(target, p.name, p.g, 0, p.callback)?,
-            })
-        }
-    }
-    for i in 0u64 .. count {
-        let p = view pending[i]
         let row = encoded(
             mut pages,
             target,
             leaves.programs,
-            p.a,
-            p.name,
-            p.identity,
-            p.def,
-            p.g,
-            p.drops,
-            p.recipes,
-            p.descriptor,
-            p.callback,
-            Some(option.unwrap(clone(compiled[i]))),
+            a,
+            name,
+            id,
+            d,
+            g,
+            drops,
+            recipes,
+            [],
+            false,
+            take prepared,
         )?
-        offer_reached(mut picks, pages, p.a, p.def, p.g, row)?
+        offer_reached(mut picks, pages, a, d, g, row)?
         list.push(mut out, take row)
     }
     let opens = if let Some(calls) = view store {
