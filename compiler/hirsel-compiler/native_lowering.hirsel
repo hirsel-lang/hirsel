@@ -2728,6 +2728,9 @@ type DeltaBody {
 
 type DeltaWork {
     plan: LoweringPlanSummary,
+    edited: List[u64],
+    // The edited bodies that others hold, with their new digests.
+    embeds: List[(u64, u8, Digest)],
     dirty: Map[u32, DeltaBody],
     clean: List[member.Member],
     breaks: List[u64],
@@ -2775,6 +2778,29 @@ fn same_outside(facts: SavedFacts, old: FnDiscovery, core: lower.Core) -> bool {
     true
 }
 
+// The most bodies that a replay lowers, one after the other. A full walk spreads them over the cores.
+const MOST_REPLAYED: u64 = 64
+
+// `edited` and every body that one of them was lowered into.
+fn with_embedders(facts: SavedFacts, edited: List[u64]) -> List[u64] {
+    let mut all = ir.dup(edited)
+    for (owner, body) in facts.inline_reads {
+        let to: u64 = int.widen(owner)
+        if list.contains(edited, int.widen(body))
+            && list.len(all) <= MOST_REPLAYED
+            && !list.contains(all, to) {
+            ir.push(mut all, to)
+        }
+    }
+    take all
+}
+
+fn around_edits(inputs: Inputs, edited: List[u64]) -> List[u64] {
+    let mut all = with_embedders(inputs.facts, edited)
+    check.add_embedding_callers(lower.planned_calls(inputs.probes), mut all, MOST_REPLAYED)
+    take all
+}
+
 fn prepare_delta_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2785,13 +2811,6 @@ fn prepare_delta_body(
     mut p: lower.Program,
     mut idx: check.LoweringIndex,
 ) -> Option[DeltaBody] {
-    if saved_digest(inputs.facts, i, 2) != None {
-        return None
-    }
-    let leaf = saved_byte(inputs.facts, i, 3)
-    if leaf != 0 && leaf != lower.leaf_facts_only(m, c, mut p, i) {
-        return None
-    }
     let mut proof = delta_proof(inputs, i)?
     let id: u32 = ir.narrow(i)
     if proof.base != base || !slot_matches(proof.pinned_slot, id) {
@@ -3004,6 +3023,10 @@ fn delta_columns(
             ir.push(mut changed, i)
         }
     }
+    let around = around_edits(s.inputs, changed)
+    if list.len(around) > MOST_REPLAYED {
+        return None
+    }
     let (
         mut p,
         mut idx,
@@ -3012,12 +3035,19 @@ fn delta_columns(
         c,
         s.inputs.probes,
         changed,
+        around,
         mut plan.columns,
         addressing(batch.target),
         s.check_all,
     )?
     if c.test_entry && !same_roots(m, c, p, batch.target, plan) {
         return None
+    }
+    for i in around {
+        let leaf = saved_byte(facts, i, 3)
+        if leaf != 0 && leaf != lower.leaf_facts_only(m, c, mut p, i) {
+            return None
+        }
     }
     let flags = lower.program_flags(
         p,
@@ -3062,6 +3092,39 @@ fn delta_columns(
     follow_literals(c, mut idx, mut plan)
     let mut edited_ids: Bytes = []
     ir.fill(mut edited_ids, list.len(c.signatures), 0u8)
+    let mut embeds: List[(u64, u8, Digest)] = []
+    for i in changed {
+        if saved_digest(facts, i, 2) != None {
+            let (mode, key) = compute_own_key(m, c, p, mut idx, i)?
+            ir.push(mut embeds, (i, mode, key))
+        }
+    }
+    let mut replayed = ir.dup(changed)
+    if !list.is_empty(embeds) {
+        // The proofs that an image of tests carries for others are checked against the same digests.
+        if s.inputs.carry && !list.is_empty(facts.backing) {
+            return None
+        }
+        let mut coded: List[bool] = []
+        ir.fill(mut coded, list.len(c.signatures), false)
+        for row in plan.order {
+            let i: u64 = int.widen(row.id)
+            if i < list.len(coded) {
+                coded[i] = true
+            }
+        }
+        replayed = []
+        for i in with_embedders(facts, changed) {
+            if i < list.len(coded) && coded[i] {
+                if !list.contains(changed, i) && map.contains(p.callbacks, ir.narrow(i)) {
+                    return None
+                }
+                ir.push(mut replayed, i)
+            } else if !list.contains(changed, i) || saved_digest(facts, i, 2) == None {
+                return None
+            }
+        }
+    }
     if !list.is_empty(plan.observed) {
         let mut marks = check.type_marks(c)
         let mut cache = empty_fact_cache()
@@ -3123,7 +3186,7 @@ fn delta_columns(
             }
         }
     }
-    for i in changed {
+    for i in replayed {
         if i >= list.len(edited_ids) {
             return None
         }
@@ -3141,7 +3204,7 @@ fn delta_columns(
     }
     lap(mut at, mut spans.probe)
     let mut dirty: Map[u32, DeltaBody] = map.new()
-    for i in changed {
+    for i in replayed {
         let body = prepare_delta_body(m, c, s.inputs, batch, plan.base, i, mut p, mut idx)?
         ir.map_insert(mut dirty, ir.narrow(i), take body)
     }
@@ -3274,7 +3337,7 @@ fn delta_columns(
         }
         list.push(mut clean, take item)
     }
-    if list.len(breaks) != list.len(changed) {
+    if list.len(breaks) != list.len(replayed) {
         return None
     }
     ir.push(mut breaks, list.len(plan.order))
@@ -3282,6 +3345,8 @@ fn delta_columns(
     lap(mut at, mut spans.discover)
     let work = DeltaWork(
         plan: take plan,
+        edited: take changed,
+        embeds: take embeds,
         dirty: take dirty,
         clean: take clean,
         breaks: take breaks,
@@ -3350,9 +3415,21 @@ fn same_roots(
     next >= list.len(m.functions) || !m.functions[next].test
 }
 
+fn embeds_any(proof: FnDiscovery, edited: List[(u64, u8, Digest)]) -> bool {
+    for (i, _, _) in edited {
+        for read in proof.outside {
+            if read.kind == lower.EMBEDDED && int.widen::[u32, u64](read.slot) == i {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // The proofs that this image has no use for stay with the last one, so that they are carried over
 // within the same bound as those of a full walk.
-fn carry_unreached(mut last: Inputs, mut batch: Batch) {
+// One that holds an edited body of `embeds` is out of date.
+fn carry_unreached(mut last: Inputs, mut batch: Batch, embeds: List[(u64, u8, Digest)]) {
     list.reserve(mut last.fn_proofs, list.len(batch.next.fn_proofs))
     for i in 0u64 .. list.len(batch.next.fn_proofs) {
         ir.push(mut last.fn_proofs, None)
@@ -3360,6 +3437,9 @@ fn carry_unreached(mut last: Inputs, mut batch: Batch) {
             continue
         }
         if let Some(take saved) = replace(mut batch.next.fn_proofs[i], None) {
+            if embeds_any(saved, embeds) {
+                continue
+            }
             ir.push(mut batch.carried_kept, (i, i, saved.fingerprint))
             last.fn_proofs[i] = Some(take saved)
         }
@@ -3471,6 +3551,8 @@ fn compile_delta(
 ) -> Result[(), String] {
     let DeltaWork(
         plan: mut plan,
+        edited: take edited,
+        embeds: take embeds,
         dirty: mut dirty,
         clean: mut clean,
         breaks: take breaks,
@@ -3611,11 +3693,17 @@ fn compile_delta(
     batch.next.probes = replace(mut s.inputs.probes, lower.probes())
     batch.next.proofs = replace(mut s.inputs.proofs, map.new())
     batch.next.fn_proofs = replace(mut s.inputs.fn_proofs, [])
+    for i in edited {
+        advance_text(mut batch.next, m, c, i)
+    }
     for take (i, take proof) in take changes {
-        advance_delta(mut batch.next, m, c, i, take proof)
+        advance_delta(mut batch.next, i, take proof)
+    }
+    for (i, mode, key) in embeds {
+        advance_embed(mut batch.next, i, mode, key)
     }
     if s.inputs.carry {
-        carry_unreached(mut s.inputs, mut batch)
+        carry_unreached(mut s.inputs, mut batch, embeds)
     }
     for k in 0u64 .. list.len(m.units) {
         batch.next.facts.unit_lens[k] = m.units[k].len
