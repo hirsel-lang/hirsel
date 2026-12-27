@@ -11,7 +11,7 @@ type Niche: key {
 
 /// A niche-encoded tag: cases `first..=last` are stored as `start` onward in
 /// spare encodings of case `dataful`, which owns every other encoding.
-pub type NicheTag: key {
+pub type NicheTag: key + send + shareable {
     dataful: u64,
     first: u64,
     last: u64,
@@ -21,7 +21,7 @@ pub type NicheTag: key {
 /// A variant's case tag of `width` bytes at `offset`. A `None` niche is a
 /// direct tag holding the case itself; `Some(n)` encodes cases `n.first..=n.last`
 /// in spare encodings of `n.dataful`.
-pub type Tag: key {
+pub type Tag: key + send + shareable {
     offset: u64,
     width: u64,
     niche: Option[NicheTag],
@@ -29,7 +29,7 @@ pub type Tag: key {
 
 /// A fixed row's native size and alignment, each case's field offsets in
 /// declared order, and the tag of a variant.
-pub type Placement: key {
+pub type Placement: key + send + shareable {
     size: u64,
     align: u64,
     cases: List[List[u64]],
@@ -323,8 +323,74 @@ fn fixed_row(
 /// The native placement of each type in the module's table, as Rust's fixed
 /// recipe lays it out: each case's field offsets in declared order and the tag
 /// of a variant. None for a type with no fixed layout.
-pub fn type_placements(raw: Bytes, m: Module, mut d: Debit) -> Result[List[Option[Placement]], AdmissionError] {
-    let (_, _, placements) = fixed_recipes_with_placements(raw, m, mut d)?
+pub fn type_placements(raw: Bytes, m: Module, mut d: Debit) -> Result[List[Option[Arc[Placement]]], AdmissionError] {
+    let mut none = pool_layouts(0)
+    let placements = placed_recipes(raw, m, [], mut none, mut d)?
     charge(mut d, list.len(m.tables.types)*17)?
     Ok(take placements)
+}
+
+pub fn own_placement(p: Placement) -> Placement { clone(p) }
+
+/// The native placement of each type of a pack, for bodies that give a type a
+/// drop hook where these do.
+pub type PoolPlacements {
+    known: PoolLayouts,
+    placements: List[Option[Arc[Placement]]],
+}
+
+/// The placements of the types of `p`, each with a drop hook if a body of the
+/// pack gives it one. None if they have no layout together.
+pub fn pool_placements(take p: Pack, mut d: Debit) -> (Pack, Option[PoolPlacements]) {
+    let Pack(raw: take raw, tables: take tables, bodies: take bodies) = p
+    let n = list.len(tables.types)
+    let mut hooked: List[u64] = list.new()
+    for b in bodies {
+        for hook in b.hooks {
+            if option.is_some(hook.functions.drop) {
+                list.push(mut hooked, int.widen(b.shapes[int.widen(hook.local)]))
+            }
+        }
+    }
+    let mut ids: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n { list.push(mut ids, int.narrow(i)) }
+    let mut m = Module(tables: take tables, statics: [], functions: [])
+    for i in hooked { m.tables.types[i].hooks.drop = Some(0) }
+    let mut known = pool_layouts(n)
+    let placed = placed_recipes(raw, m, ids, mut known, mut d)
+    // A row of the pool carries no hooks.
+    for i in hooked { m.tables.types[i].hooks.drop = None }
+    let Module(tables: take back, ..) = m
+    let whole = Pack(raw: take raw, tables: take back, bodies: take bodies)
+    let Ok(take placements) = placed else { return (take whole, None) }
+    (take whole, Some(PoolPlacements(known: take known, placements: take placements)))
+}
+
+/// `type_placements` of the module `m` that `reread_unpacked` returned for
+/// body `entry` of the pack `p`, with the same charges.
+pub fn unpacked_placements(
+    raw: Bytes,
+    m: Module,
+    p: Pack,
+    entry: u64,
+    pool: PoolPlacements,
+    mut d: Debit,
+) -> Result[List[Option[Arc[Placement]]], AdmissionError] {
+    let shapes = view p.bodies[entry].shapes
+    let n = list.len(shapes)
+    let mut storage = n*75
+    let mut out: List[Option[Arc[Placement]]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let at: u64 = int.widen(shapes[i])
+        let hook = option.is_some(m.tables.types[i].hooks.drop)
+        let prior = pool.known.rows[at]
+        // What a type holds inline is in the body too, so a hook that differs
+        // is met here before its effect on another type matters.
+        let same = match prior { Some(k) => k.hook == hook, None => false }
+        if !same { return type_placements(raw, m, mut d) }
+        if let Some(k) = prior { storage = int.saturating_add(storage, int.saturating_add(k.storage, 328)) }
+        list.push(mut out, match pool.placements[at] { Some(one) => Some(arc.share(one)), None => None })
+    }
+    charge(mut d, storage)?
+    Ok(take out)
 }
