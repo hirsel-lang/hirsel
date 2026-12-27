@@ -386,8 +386,10 @@ fn encode_url_short(mut out: String, b: Bytes, padded: bool) {
     push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, dst))
 }
 
-// Added (mod 256) to a digit by its high nibble; '/' (0x2f) takes entry 1.
-const ROLL: Inline[u8, 16] = [0, 16, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0]
+// Offset by high nibble. Digit 63 ('/' or '_') takes entry zero.
+const ROLL: Inline[u8, 16] = [16, 0, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0]
+
+const URL_ROLL: Inline[u8, 16] = [224, 0, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0]
 
 // Each u32 lane holds 24 output bits in its low three bytes, high byte first.
 const PACK: Inline[
@@ -430,30 +432,41 @@ const PACK: Inline[
 
 // Intersect the class of the high nibble with the forbidden low-nibble
 // classes. Bits 0..3 represent +/, 0..9, A..O/a..o and P..Z/p..z.
-// Bit 4 covers all other high nibbles.
+// Bit 4 rejects all lows. URL uses bit 5 for '-' and bit 6 for P..Z plus '_'.
 const HIGH_CLASS: Inline[u8, 16] = [16, 16, 1, 2, 4, 8, 4, 8, 16, 16, 16, 16, 16, 16, 16, 16]
+
+const URL_HIGH_CLASS: Inline[u8, 16] = [16, 16, 32, 2, 4, 64, 4, 8, 16, 16, 16, 16, 16, 16, 16, 16]
 
 const LOW_FORBIDDEN: Inline[
     u8,
     16,
-] = [21, 17, 17, 17, 17, 17, 17, 17, 17, 17, 19, 26, 27, 27, 27, 26]
+] = [53, 49, 49, 49, 49, 49, 49, 49, 49, 49, 51, 122, 123, 91, 123, 58]
 
 fn decode_blocks(b: Bytes, end: u64, mut out: Bytes, url: bool) -> bool {
+    let classes: Simd[u8, 16] = if url {
+        simd.from(URL_HIGH_CLASS)
+    } else {
+        simd.from(HIGH_CLASS)
+    }
+    let offsets: Simd[u8, 16] = if url {
+        simd.from(URL_ROLL)
+    } else {
+        simd.from(ROLL)
+    }
+    let last: Simd[u8, 32] = if url {
+        simd.splat(b'_')
+    } else {
+        simd.splat(b'/')
+    }
     let mut src: u64 = 0
-    let mut bad: Simd[u8, 32] = simd.splat(0)
     while src < end {
-        let mut v: Simd[u8, 32] = list.lanes(b, src)
-        if url {
-            bad |= simd.eq(v, simd.splat(b'+')) | simd.eq(v, simd.splat(b'/'))
-            let dash = simd.eq(v, simd.splat(b'-'))
-            let under = simd.eq(v, simd.splat(b'_'))
-            v ^= dash & simd.splat(b'-' ^ b'+') | under & simd.splat(b'_' ^ b'/')
-        }
+        let v: Simd[u8, 32] = list.lanes(b, src)
         let high = v >> 4
         let lo = simd.swizzle(simd.from(LOW_FORBIDDEN), v & simd.splat(15))
-        bad |= simd.swizzle(simd.from(HIGH_CLASS), high) & lo
-        let slash = simd.eq(v, simd.splat(b'/'))
-        let roll = simd.swizzle(simd.from(ROLL), simd.wrapping_add(high, slash))
+        if simd.any(simd.swizzle(classes, high) & lo) {
+            return false
+        }
+        let roll = simd.swizzle(offsets, simd.saturating_sub(high, simd.eq(v, last)))
         let d = simd.wrapping_add(v, roll)
         // Four digits of six bits make two of twelve, then one of twenty-four.
         let pairs = simd.madd_saturating_u8_i8(d, simd.cast((simd.splat(0x0140) : Simd[u16, 16])))
@@ -463,7 +476,7 @@ fn decode_blocks(b: Bytes, end: u64, mut out: Bytes, url: bool) -> bool {
         list.put_lanes(mut out, simd.swizzle(words, simd.from(PACK)), 24)
         src += 32
     }
-    !simd.any(bad)
+    true
 }
 
 /// Appends the bytes of canonical padded RFC 4648 text. Returns false, with out at its entry
@@ -493,7 +506,7 @@ fn decode_alphabet(
         return false
     }
     let end = full / 32 * 32
-    if !decode_blocks(b, end, mut out, url) {
+    if end != 0 && !decode_blocks(b, end, mut out, url) {
         list.truncate(mut out, start)
         return false
     }
