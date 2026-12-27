@@ -4637,9 +4637,9 @@ and so does one of a child that stopped without a clean end. OLD never starts fo
 so NEW needs only to fit the class line's memory by itself. A rollout that fails
 leaves the Store and the selected template at OLD, and the child's `template_failure`
 in the operator's workload report gives the reason. The host does not retry it on a
-timer. It tries again after an approved change to the class's release. A host restart or
-the end of OLD during the rollout is no failure of NEW, and the host starts that rollout
-again.
+timer. It tries again after an approved change to the class's release, memory or
+network allowances. A host restart or the end of OLD during the rollout is no failure
+of NEW, and the host starts that rollout again.
 
 A Store-control cutover on any backing, seated or not, follows the same order.
 The Store-control owner is a separate process that holds the Store, so its
