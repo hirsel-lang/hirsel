@@ -159,7 +159,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | History `Empty` | `hbin_commit` with nothing to name, which publishes a new file |
 | History `Stage`, `Relock`, `Rename` | `hbin_stage` and `hbin_swap` |
 | History drop of a bad page | `hbin_reject` |
-| Publish slots, guards and receipts | `reserve_publication`, `stage_publication`, `claim_publication`, `finish_publication`; a receipt expires after `QUEUE_NS` |
+| Publish slots, guards and receipts | `reserve_publication`, `stream_generation`, `claim_publication`, `finish_publication`; a receipt expires after `QUEUE_NS` |
 | Publish flight | the shared lock on `tmp/direct-*.lock` that a build hands to its publisher, `follow_flight` |
 | Shared `over` | the request loop in `prepared_cli.hirsel`. Only recorded runs go on after a failure, and they share no check |
 
