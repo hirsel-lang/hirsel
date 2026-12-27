@@ -1979,3 +1979,276 @@ fn task_loops_without_ticks_name_what_keeps_them_scalar() {
         assert(lane_decision(task, why, false).task_base == task.task_base)
     }
 }
+
+type NanRun {
+    regs: List[u64],
+    xmm: List[(u64, u64)],
+    fixes: u64,
+}
+
+fn each_lane(wide: bool, x: u64, y: u64, f: scoped fn(u64, u64) -> u64) -> u64 {
+    if wide {
+        f(x, y)
+    } else {
+        f(x & LOW32, y & LOW32) & LOW32 | (f(x >> 32, y >> 32) << 32)
+    }
+}
+
+// Run one member that keeps its frame unread, from the instruction set's definitions. `fixes`
+// counts the instructions that set canonical bits.
+fn nan_run(code: Bytes, regs: List[u64], xmm: List[(u64, u64)]) -> NanRun {
+    let insns = decoded(code)
+    let mut c = NanRun(regs: clone(regs), xmm: clone(xmm), fixes: 0)
+    let mut zero = false
+    let mut pc = 0u64
+    for _ in 0u64 .. 256 {
+        let mut found: Option[direct_check.Insn] = None
+        for i in insns {
+            if i.at == pc {
+                found = Some(i)
+            }
+        }
+        let Some(ins) = found else {
+            fail("no instruction at \(pc)")
+        }
+        let end = pc + ins.len
+        let mut k = pc
+        pc = end
+        let mut prefix = 0u8
+        if code[k] == 0x66 {
+            prefix = 1
+            k += 1
+        }
+        let mut rex = 0u8
+        let mut other: Option[u64] = None
+        if code[k] == 0xC4 || code[k] == 0xC5 {
+            let mut fields = code[k + 1]
+            rex = (~fields >> 5) & 4
+            if code[k] == 0xC4 {
+                assert(fields & 31 == 1)
+                rex = rex | ((~fields >> 5) & 1)
+                k += 1
+                fields = code[k + 1]
+            }
+            assert(fields & 6 == 0)
+            prefix = fields & 1
+            other = Some(int.widen((~fields >> 3) & 15))
+            k += 2
+        } else {
+            if code[k] >= 0x40 && code[k] <= 0x4F {
+                rex = code[k]
+                k += 1
+            }
+            if code[k] != 0x0F {
+                let op = code[k]
+                if op == 0xC3 {
+                    return c
+                }
+                if op == 0xE9 || op == 0xEB {
+                    pc = int.wrapping_add(end, bits_of(option.unwrap(ins.rel)))
+                    continue
+                }
+                if op == 0x55 || op == 0xC9 {
+                    continue
+                }
+                let m = code[k + 1]
+                let reg: u64 = int.widen(((m >> 3) & 7) | ((rex & 4) << 1))
+                let rm: u64 = int.widen((m & 7) | ((rex & 1) << 3))
+                if op == 0xC7 && m >> 6 != 3 || (op == 0x81 || op == 0x83) && rm == 4 {
+                    continue
+                }
+                assert(m >> 6 == 3)
+                if op == 0x01 || op == 0x89 {
+                    assert(rex & 8 != 0)
+                    let was = if op == 0x01 {
+                        c.regs[rm]
+                    } else {
+                        0
+                    }
+                    c.regs[rm] = int.wrapping_add(was, c.regs[reg])
+                } else if op == 0x31 || op == 0x85 {
+                    let v = if op == 0x31 {
+                        c.regs[rm] ^ c.regs[reg]
+                    } else {
+                        c.regs[rm] & c.regs[reg]
+                    }
+                        & LOW32
+                    zero = v == 0
+                    if op == 0x31 {
+                        c.regs[rm] = v
+                    }
+                } else {
+                    fail("unmodelled \(op)")
+                }
+                continue
+            }
+            k += 1
+        }
+        let op = code[k]
+        if op == 0x85 {
+            if !zero {
+                pc = int.wrapping_add(end, bits_of(option.unwrap(ins.rel)))
+            }
+            continue
+        }
+        let m = code[k + 1]
+        assert(m >> 6 == 3)
+        let reg: u64 = int.widen(((m >> 3) & 7) | ((rex & 4) << 1))
+        let rm: u64 = int.widen((m & 7) | ((rex & 1) << 3))
+        let y = c.xmm[rm]
+        if op == 0x72 || op == 0x73 {
+            let wide = op == 0x73
+            let by = code[k + 2]
+            let way = reg & 7
+            assert(prefix == 1 && (way == 2 || way == 6))
+            let shift = fn(v: u64, _: u64) -> u64 {
+                if way == 2 {
+                    v >> int.widen(by)
+                } else {
+                    v << int.widen(by)
+                }
+            }
+            c.xmm[
+                option.unwrap_or(other, rm)
+            ] = (each_lane(wide, y.0, 0, shift), each_lane(wide, y.1, 0, shift))
+            continue
+        }
+        if op == 0x50 {
+            c.regs[reg] = if prefix == 1 {
+                y.0 >> 63 | (y.1 >> 63 << 1)
+            } else {
+                (y.0 >> 31) & 1 | (y.0 >> 63 << 1) | (((y.1 >> 31) & 1) << 2) | (y.1 >> 63 << 3)
+            }
+            continue
+        }
+        let x = c.xmm[option.unwrap_or(other, reg)]
+        c.xmm[reg] = match op {
+            0x28 => y,
+            0xC2 => {
+                assert(code[k + 2] == 3)
+                let wide = prefix == 1
+                let unordered = fn(a: u64, b: u64) -> u64 {
+                    if fp_nan(wide, a) || fp_nan(wide, b) {
+                        ALL
+                    } else {
+                        0
+                    }
+                }
+                (each_lane(wide, x.0, y.0, unordered), each_lane(wide, x.1, y.1, unordered))
+            }
+            0xDF => (~x.0 & y.0, ~x.1 & y.1),
+            0xEB => {
+                c.fixes += 1
+                (x.0 | y.0, x.1 | y.1)
+            }
+            0xEF => (x.0 ^ y.0, x.1 ^ y.1),
+            _ => fail("unmodelled 0F \(op)"),
+        }
+    }
+    fail("the code does not return")
+}
+
+// Every argument register is read before the operation, and each subset of them again after
+// it, in the same block or past a jump. A register nobody reads again takes the NaN test, so
+// lanes without a NaN run no fix-up. With all six read again there is none to take.
+@test
+fn x86_canonical_lanes_branch_exactly_when_a_register_is_dead() {
+    let six = [machine.RDI, machine.RSI, machine.RDX, machine.RCX, machine.R8, machine.R9]
+    let b = with_whole_vectors(clone(
+        cost_bodies("fn f(mut x: Simd[f32, 4]) noalloc { x = simd.add(x, x) }\n")[0],
+    ))
+    assert(b.packed.len != 0 && list.len(b.blocks) == 1)
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    let mut regs: List[u64] = []
+    let mut xmm: List[(u64, u64)] = []
+    for r in 0u64 .. 16 {
+        list.push(mut regs, 0x0101_0000_0000_0001 << (r % 8) ^ r)
+        list.push(mut xmm, (r, ~r))
+    }
+    regs[int.widen(machine.RAX)] = 0
+    for (
+        op,
+        dirty,
+        fixed,
+        clean,
+    ) in [
+        (
+            machine.PackCanonicalF32,
+            (0x3f800000_ffc12345u64, 0xff800000_7f800001u64),
+            (0x3f800000_7fc00000u64, 0xff800000_7fc00000u64),
+            (0x00000001_80000000u64, 0x7f7fffff_7f800000u64),
+        ),
+        (
+            machine.PackCanonicalF64,
+            (0xbff0000000000000u64, 0xfff8000000001234u64),
+            (0xbff0000000000000u64, 0x7ff8000000000000u64),
+            (0xfff0000000000000u64, 0x8000000000000001u64),
+        ),
+    ] {
+        for held in 0u64 .. 64 {
+            for past in [false, true] {
+                let (d, s): (u64, u64) = if past {
+                    (2, 2)
+                } else {
+                    (9, 3)
+                }
+                let mut p = frame_plan(0, 0)
+                let mut ops: List[machine.Op] = [machine.Term]
+                let mut reads: List[machine.Op] = []
+                let mut sum = 0u64
+                for i in 0u64 .. 6 {
+                    let r = six[i]
+                    let read = machine.Arith(op: machine.Add, dst: machine.RAX, src: r)
+                    let v = regs[int.widen(r)]
+                    list.push(mut ops, read)
+                    sum = int.wrapping_add(sum, v)
+                    if (held >> i) & 1 == 1 {
+                        list.push(mut reads, read)
+                        sum = int.wrapping_add(sum, v)
+                    }
+                }
+                let reg: u8 = int.truncate(s + 16)
+                list.push(
+                    mut ops,
+                    machine.Pack(
+                        op: op,
+                        count: None,
+                        dst: int.truncate(d + 16),
+                        left: reg,
+                        right: reg,
+                    ),
+                )
+                list.push(mut reads, machine.Imm(dst: machine.RDX, bits: 0))
+                list.push(mut reads, machine.Ret)
+                if past {
+                    list.push(mut ops, machine.Jump(to: 2))
+                    list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: take reads))
+                } else {
+                    list.append(mut ops, reads)
+                }
+                p.blocks[1].ops = take ops
+                for v3 in [false, true] {
+                    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, v3))
+                    let code = code_of(m)
+                    for (
+                        input,
+                        want,
+                    ) in [
+                        (dirty, fixed),
+                        ((dirty.1, dirty.0), (fixed.1, fixed.0)),
+                        (clean, clean),
+                    ] {
+                        xmm[s] = input
+                        let c = nan_run(code, regs, xmm)
+                        let at = "f64 \(op == machine.PackCanonicalF64) live \(held) past \(past) v3 \(v3)"
+                        assert(c.xmm[d] == want, at)
+                        assert(c.regs[int.widen(machine.RAX)] == sum, at)
+                        assert((c.fixes == 0) == (input == clean && held != 63), at)
+                    }
+                }
+            }
+        }
+    }
+}
