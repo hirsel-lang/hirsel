@@ -10,6 +10,11 @@ pub type Tables {
     // other.
     links: List[Reference],
     fields: List[Span],
+    // What a shape row keeps wherever it stands. The rows of a pack's pool have
+    // theirs in `known`, and the bodies of the pack share it. A body's row that
+    // was read in full has its own.
+    known: Arc[List[TypeFixed]],
+    own: List[TypeFixed],
     // What the shape, signature and pointee rows keep, one after the other. A
     // shape row that has a form keeps none here.
     encodings: List[Encoding],
@@ -198,20 +203,20 @@ pub type WideForm: shareable + send {
 pub type TypeFixed: shareable + send {
     name: String,
     cases: List[Span],
-    // What a layout that keeps the row is charged, and the sum.
+    // What a layout that keeps the row is charged.
     layout_costs: List[u64],
-    layout_cost: u64,
     // Only a row of a pack's pool has one.
     form: Option[WideForm],
 }
 
 // A shape row of a decoded table. Its links and fields stand in the table's
-// lists, and a row read from a pack shares its fixed part with the pool, so a
-// body's row allocates nothing.
+// lists, and `fixed` numbers its fixed part, first in `known` and then in `own`.
 pub type TypeRow {
     wire: TypeWire,
     encoding: Span,
-    fixed: Arc[TypeFixed],
+    fixed: u64,
+    // The sum of the fixed part's layout costs.
+    layout_cost: u64,
     is_variant: bool,
     field_ranges: Span,
     held_at: u64,
@@ -227,10 +232,27 @@ pub type ShapeTable {
     rows: List[TypeRow],
     links: List[Reference],
     fields: List[Span],
+    known: Option[Arc[List[TypeFixed]]],
+    own: List[TypeFixed],
 }
 
 fn shape_table(n: u64) -> ShapeTable {
-    ShapeTable(rows: list.with_capacity(n), links: list.new(), fields: list.new())
+    ShapeTable(
+        rows: list.with_capacity(n),
+        links: list.new(),
+        fields: list.new(),
+        known: None,
+        own: list.new(),
+    )
+}
+
+fn fixed_of(t: Tables, row: TypeRow) -> View[TypeFixed] in t noalloc {
+    let shared = list.len(t.known)
+    if row.fixed < shared {
+        view t.known[row.fixed]
+    } else {
+        view t.own[row.fixed - shared]
+    }
 }
 
 fn fields_of(t: Tables, row: TypeRow) -> View[List[Span]] in t noalloc {
@@ -346,12 +368,15 @@ fn keep_shape(
         list.push(mut t.links, clone(r))
     }
     list.append(mut t.fields, field_ranges)
-    let fixed = TypeFixed(
-        name: take name,
-        cases: take cases,
-        layout_costs: take costs,
-        layout_cost: cost_sum,
-        form: take form,
+    let shared = if let Some(known) = view t.known {
+        list.len(known)
+    } else {
+        0u64
+    }
+    let fixed = shared + list.len(t.own)
+    list.push(
+        mut t.own,
+        TypeFixed(name: take name, cases: take cases, layout_costs: take costs, form: take form),
     )
     list.push(
         mut t.rows,
@@ -362,7 +387,8 @@ fn keep_shape(
             } else {
                 take encoding
             },
-            fixed: arc.new(take fixed),
+            fixed: fixed,
+            layout_cost: cost_sum,
             is_variant: is_variant,
             field_ranges: Span(start: field, end: list.len(t.fields)),
             held_at: held_at,
@@ -388,9 +414,9 @@ fn whole_rows(mut t: Tables) {
             ShapeRow(
                 wire: RowWire(start: r.wire.start, end: r.wire.end, refs: take refs),
                 encoding: clone(r.encoding),
-                name: clone(r.fixed.name),
+                name: clone(fixed_of(t, r).name),
                 is_variant: r.is_variant,
-                cases: clone(r.fixed.cases),
+                cases: clone(fixed_of(t, r).cases),
                 field_ranges: take fields,
                 held_at: r.held_at,
                 hook_at: r.hook_at,
@@ -505,7 +531,17 @@ fn tables(
     take instances: List[InstanceRow],
 ) -> Tables {
     let RowRead(encoding: take encoding, ..) = take r
-    let ShapeTable(rows: take rows, links: take links, fields: take fields) = take shapes
+    let ShapeTable(
+        rows: take rows,
+        links: take links,
+        fields: take fields,
+        known: take known,
+        own: take own,
+    ) = take shapes
+    let (known, own) = match known {
+        Some(take pool) => (take pool, take own),
+        None => (arc.new(take own), []),
+    }
     Tables(
         types: take rows,
         shapes: [],
@@ -514,6 +550,8 @@ fn tables(
         instances: take instances,
         links: take links,
         fields: take fields,
+        known: take known,
+        own: take own,
         encodings: option.unwrap_or(take encoding, []),
     )
 }
@@ -945,7 +983,8 @@ fn pooled_shape_row(
         TypeRow(
             wire: TypeWire(start: first, end: at, refs: Span(start: link, end: list.len(t.links))),
             encoding: Span(start: 0, end: 0),
-            fixed: arc.share(p.fixed),
+            fixed: p.fixed,
+            layout_cost: p.layout_cost,
             is_variant: p.is_variant,
             field_ranges: Span(start: field, end: list.len(t.fields)),
             held_at: held_at,
@@ -992,6 +1031,7 @@ fn pooled_shape_rows(
 ) -> Result[ShapeTable, AdmissionError] {
     let n = vector(raw, mut at, d, 2)?
     let mut out = shape_table(n)
+    out.known = Some(arc.share(pool.known))
     pooled_room(mut out, pool, ids)
     for i in 0u64 .. n {
         let p = view pool.types[int.widen(ids[i])]
