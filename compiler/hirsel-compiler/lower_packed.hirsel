@@ -49,7 +49,18 @@ type Pk {
     before: List[List[ir.Inst]],
     out: List[Option[ir.Inst]],
     // Per edge, the positions of the target's parameters that travel as one, low first.
-    joined: List[List[(u64, u64, u64)]]
+    joined: List[List[(u64, u64, u64)]],
+    // Forward block-local slot tracking for `pk_stored`: slot id -> (epoch, stored value),
+    // bumped at each block start and barrier so stale stores are never reused.
+    slot_stored: Map[u32, (u64, u64)],
+    slot_epoch: u64,
+    writes_seen: u64,
+    // For each instruction, the value validly stored to its `SlotBase` read and the write
+    // count immediately before it.
+    read_stored: List[u64],
+    write_epoch: List[u64],
+    // Prefix count of non-vector calls across `b.insts` for O(1) `pk_no_call` checks.
+    call_prefix: List[u64],
 }
 
 pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
@@ -275,6 +286,20 @@ fn pk_facts(b: ir.Body, mut known: Known) -> Option[Pk] {
     for _ in 0u64 .. n {
         ir.push(mut joined, ir.empty_list())
     }
+    let inst_count = list.len(b.insts)
+    let mut read_stored: List[u64] = ir.empty_list()
+    ir.fill(mut read_stored, inst_count, PR_NONE)
+    let mut write_epoch: List[u64] = ir.empty_list()
+    ir.fill(mut write_epoch, inst_count, 0)
+    let mut call_prefix: List[u64] = list.with_capacity(inst_count + 1)
+    let mut non_pack_calls = 0u64
+    ir.push(mut call_prefix, 0)
+    for k in 0u64 .. inst_count {
+        if let ir.Call(..) = b.insts[k] && machine.pack_call(b, k) == None {
+            non_pack_calls += 1
+        }
+        ir.push(mut call_prefix, non_pack_calls)
+    }
     Some(Pk(
         idom: take idom,
         depth: take depth,
@@ -295,6 +320,12 @@ fn pk_facts(b: ir.Body, mut known: Known) -> Option[Pk] {
         before: take before,
         out: take out,
         joined: take joined,
+        slot_stored: map.new(),
+        slot_epoch: 0,
+        writes_seen: 0,
+        read_stored: take read_stored,
+        write_epoch: take write_epoch,
+        call_prefix: take call_prefix,
         flow: take flow,
     ))
 }
@@ -916,13 +947,11 @@ fn pk_load(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u6
     } else {
         (k1, k0)
     }
-    for k in first .. last {
-        if pk_writes(b, p, b.insts[k]) {
-            return None
-        }
+    if p.write_epoch[last] != p.write_epoch[first] {
+        return None
     }
     let t = p.block[lo]
-    if let Some(have) = pk_stored(b, mut w, mut p, x, y, t, first) {
+    if let Some(have) = pk_stored(b, mut w, mut p, x, y, t, k0, k1) {
         pk_holds_pair(mut p, have, lo, hi)
         return Some(have)
     }
@@ -933,7 +962,7 @@ fn pk_load(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u6
     Some(made)
 }
 
-// The wide value whose words the block last stored in two frame homes before instruction `k`.
+// The wide value whose words the block last stored in two frame homes before their reads.
 fn pk_stored(
     b: ir.Body,
     mut w: ir.Body,
@@ -941,42 +970,22 @@ fn pk_stored(
     x: ir.AddressId,
     y: ir.AddressId,
     t: u64,
-    k: u64,
+    k0: u64,
+    k1: u64,
 ) -> Option[u64] {
     let (a, c) = (b.addresses[int.widen(x.id)], b.addresses[int.widen(y.id)])
-    let (ir.SlotBase(low), ir.SlotBase(high)) = (a.base, c.base) else {
+    let (ir.SlotBase(_), ir.SlotBase(_)) = (a.base, c.base) else {
         return None
     }
-    let mut lo = PR_NONE
-    let mut hi = PR_NONE
-    let mut i = k
-    while i > int.widen(b.blocks[t].insts.start) {
-        i -= 1
-        if let ir.Store(address: at, value: v) = b.insts[i] {
-            let row = b.addresses[int.widen(at.id)]
-            // Any other base may reach a home whose address was taken.
-            let ir.SlotBase(home) = row.base else {
-                return None
-            }
-            if row.steps.len != 0 {
-                return None
-            }
-            if home == low && lo == PR_NONE {
-                lo = ir.value_name(v)
-            } else if home == high && hi == PR_NONE {
-                hi = ir.value_name(v)
-            }
-            if lo != PR_NONE && hi != PR_NONE {
-                if let (Some(l), Some(h)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
-                    return Some(pk_bits(b, mut w, mut p, l, h, t))
-                }
-                return ir.map_get(p.pairs, (lo, hi))
-            }
-        } else if pk_writes(b, p, b.insts[i]) {
-            return None
-        }
+    let lo = p.read_stored[k0]
+    let hi = p.read_stored[k1]
+    if lo == PR_NONE || hi == PR_NONE {
+        return None
     }
-    None
+    if let (Some(l), Some(h)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
+        return Some(pk_bits(b, mut w, mut p, l, h, t))
+    }
+    ir.map_get(p.pairs, (lo, hi))
 }
 
 // Unlike `pk_holds`, the words have places of their own.
@@ -1132,23 +1141,18 @@ fn pk_copy_load(
     pk_load(b, mut w, mut p, lo, hi)
 }
 
-fn pk_no_call(b: ir.Body, from: u64, to: u64) -> bool {
-    for k in from .. to {
-        if let ir.Call(..) = b.insts[k] && machine.pack_call(b, k) == None {
-            return false
-        }
-    }
-    true
+fn pk_no_call(p: Pk, from: u64, to: u64) -> bool {
+    p.call_prefix[from] == p.call_prefix[to]
 }
 
 fn pk_short_live(b: ir.Body, p: Pk, t_def: u64, last: u64, t: u64, k0: u64) -> bool {
     if t_def == t {
-        return last < k0 && pk_no_call(b, last + 1, k0)
+        return last < k0 && pk_no_call(p, last + 1, k0)
     }
     if p.depth[t_def] != p.depth[t] {
         return false
     }
-    if !pk_no_call(b, int.widen(b.blocks[t].insts.start), k0) {
+    if !pk_no_call(p, int.widen(b.blocks[t].insts.start), k0) {
         return false
     }
     let mut cur = t
@@ -1158,21 +1162,66 @@ fn pk_short_live(b: ir.Body, p: Pk, t_def: u64, last: u64, t: u64, k0: u64) -> b
         }
         cur = p.flow.preds[cur][0]
         if cur == t_def {
-            return pk_no_call(b, last + 1, ir.end(b.blocks[t_def].insts))
+            return pk_no_call(p, last + 1, ir.end(b.blocks[t_def].insts))
         }
         let r = b.blocks[cur].insts
-        if !pk_no_call(b, int.widen(r.start), ir.end(r)) {
+        if !pk_no_call(p, int.widen(r.start), ir.end(r)) {
             return false
         }
     }
     false
 }
 
+fn pk_track_inst(b: ir.Body, mut p: Pk, k: u64, inst: ir.Inst) {
+    p.write_epoch[k] = p.writes_seen
+    match inst {
+        ir.Read(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            if let ir.SlotBase(home) = row.base && row.steps.len == 0 {
+                if let Some(
+                    (epoch, val),
+                ) = ir.map_get(p.slot_stored, home.id) && epoch == p.slot_epoch {
+                    p.read_stored[k] = val
+                }
+            }
+        }
+        ir.Store(address: at, value: v) => {
+            p.writes_seen += 1
+            let row = b.addresses[int.widen(at.id)]
+            // Any other base or stepped address may reach a home whose address was taken.
+            if let ir.SlotBase(home) = row.base && row.steps.len == 0 {
+                ir.map_insert(mut p.slot_stored, home.id, (p.slot_epoch, ir.value_name(v)))
+            } else {
+                p.slot_epoch += 1
+            }
+        }
+        ir.Drop(..) | ir.Tick(..) => {
+            p.writes_seen += 1
+            p.slot_epoch += 1
+        }
+        ir.Call(call: c) => {
+            if !p.quiet[int.widen(c.id)] {
+                p.writes_seen += 1
+                p.slot_epoch += 1
+            }
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Locate(..) => {}
+    }
+}
+
 fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
+    p.slot_epoch += 1
+    p.writes_seen += 1
     let r = b.blocks[t].insts
     let mut stored: Option[(u64, ir.AddressId, u64)] = None
     for k in int.widen(r.start) .. ir.end(r) {
         let inst = b.insts[k]
+        pk_track_inst(b, mut p, k, inst)
         if let Some(op) = machine.pack_call(b, k) {
             pk_operation(b, mut w, mut p, t, k, op)
             continue

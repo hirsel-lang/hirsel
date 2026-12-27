@@ -1720,3 +1720,202 @@ fn direct_aarch64_packed_fma_chains_round_once_and_canonicalize_at_exit() {
         }
     }
 }
+
+fn pk_wide_reads(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in view b.insts {
+        if let ir.Read(result: r, ..) = inst && machine.is_wide(b, r) {
+            n += 1
+        }
+    }
+    n
+}
+
+@test
+fn packed_stored_slot_forwarding_and_barrier_invalidation() {
+    // Constant pair forwarding: overwriting s1 keeps the latest store, and an unrelated
+    // direct SlotBase store (s4) does not invalidate s1/s0.
+    let const_forward =
+        #|graph v1
+        #|values 9
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|addr a2 = s4
+        #|b0(v0, v1):
+        #|  v2 = const 11
+        #|  v3 = const 22
+        #|  v4 = const 33
+        #|  address a0
+        #|  address a1
+        #|  address a2
+        #|  store a0, v2
+        #|  store a1, v3
+        #|  store a0, v4
+        #|  store a2, v0
+        #|  v5 = read a0
+        #|  v6 = read a1
+        #|  v7, v8 = call rt.v128_add_i64 (v0, v1, v5, v6)
+        #|  return v7, v8
+        #|
+    let b_const = with_whole_vectors(load(const_forward))
+    assert(pk_wide_reads(b_const) == 0)
+    assert(packs(b_const, machine.PackAddI64) == 1)
+    let (lo, hi) = fp_run(packed_link(const_forward), [100u64, 200u64])
+    assert(lo == 133 && hi == 222)
+
+    // Wide-value pair forwarding with reverse read order (s0 read before s1).
+    let pair_forward =
+        #|graph v1
+        #|values 10
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  address a1
+        #|  v4, v5 = call rt.v128_add_i64 (v0, v1, v2, v3)
+        #|  store a0, v4
+        #|  store a1, v5
+        #|  v6 = read a1
+        #|  v7 = read a0
+        #|  v8, v9 = call rt.v128_xor (v7, v6, v2, v3)
+        #|  return v8, v9
+        #|
+    let b_pair = with_whole_vectors(load(pair_forward))
+    assert(pk_wide_reads(b_pair) == 0)
+    assert(packs(b_pair, machine.PackJoin) == 2)
+    assert(packs(b_pair, machine.PackAddI64) == 1)
+    assert(packs(b_pair, machine.PackXor) == 1)
+    let (plo, phi) = fp_run(packed_link(pair_forward), [10u64, 20u64, 3u64, 7u64])
+    assert(plo == (13u64 ^ 3u64) && phi == (27u64 ^ 7u64))
+
+    // Every write barrier (`Tick`, `Drop`, non-quiet `Call`, non-`SlotBase` `Store`, stepped
+    // `SlotBase` `Store`) invalidates prior slot stores, whether placed after both stores or
+    // between them so only one half is refreshed.
+    let barriers: List[
+        String,
+    ] = [
+        "  step fail b1\n",
+        "  address a2\n  drop a2 fail b1\n",
+        "  call f0 ()\n",
+        "  address a3\n  store a3, v0\n",
+        "  address a4\n  store a4, v0\n",
+    ]
+    for bar in barriers {
+        let after_both = "graph v1\nvalues 10\naddr a0 = s1\naddr a1 = s0\naddr a2 = s3\naddr a3 = v0 field 0\naddr a4 = s4 field 0\nb0(v0, v1, v2, v3):\n  address a0\n  address a1\n  v4, v5 = call rt.v128_add_i64 (v0, v1, v2, v3)\n  store a0, v4\n  store a1, v5\n\(bar)  v6 = read a0\n  v7 = read a1\n  v8, v9 = call rt.v128_xor (v6, v7, v2, v3)\n  return v8, v9\nb1:\n  propagate\n"
+        let b_after = with_whole_vectors(load(after_both))
+        assert(pk_wide_reads(b_after) == 1)
+
+        let between = "graph v1\nvalues 10\naddr a0 = s1\naddr a1 = s0\naddr a2 = s3\naddr a3 = v0 field 0\naddr a4 = s4 field 0\nb0(v0, v1, v2, v3):\n  address a0\n  address a1\n  v4, v5 = call rt.v128_add_i64 (v0, v1, v2, v3)\n  store a0, v4\n\(bar)  store a1, v5\n  v6 = read a0\n  v7 = read a1\n  v8, v9 = call rt.v128_xor (v6, v7, v2, v3)\n  return v8, v9\nb1:\n  propagate\n"
+        let b_between = with_whole_vectors(load(between))
+        assert(pk_wide_reads(b_between) == 1)
+    }
+
+    // A write barrier between the two reads prevents `pk_load` from pairing them at all.
+    let split_reads =
+        #|graph v1
+        #|values 10
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  address a1
+        #|  v4, v5 = call rt.v128_add_i64 (v0, v1, v2, v3)
+        #|  store a0, v4
+        #|  store a1, v5
+        #|  v6 = read a0
+        #|  step fail b1
+        #|  v7 = read a1
+        #|  v8, v9 = call rt.v128_xor (v6, v7, v2, v3)
+        #|  return v8, v9
+        #|b1:
+        #|  propagate
+        #|
+    let b_split = with_whole_vectors(load(split_reads))
+    assert(pk_wide_reads(b_split) == 0)
+    // Two parameter joins `(v0, v1)` and `(v2, v3)` plus one for the split reads `(v6, v7)`.
+    assert(packs(b_split, machine.PackJoin) == 3)
+
+    // Cross-block dominated use: `b1` runs its own barrier and stores before consuming `b0`'s
+    // reads, yet `b0`'s snapshotted slot values still fold without a wide read.
+    let cross_block =
+        #|graph v1
+        #|values 12
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  address a1
+        #|  v4, v5 = call rt.v128_add_i64 (v0, v1, v2, v3)
+        #|  store a0, v4
+        #|  store a1, v5
+        #|  v6 = read a0
+        #|  v7 = read a1
+        #|  jump b1
+        #|b1:
+        #|  step fail b2
+        #|  v10 = const 99
+        #|  v11 = const 88
+        #|  store a0, v10
+        #|  store a1, v11
+        #|  v8, v9 = call rt.v128_xor (v6, v7, v2, v3)
+        #|  return v8, v9
+        #|b2:
+        #|  propagate
+        #|
+    let b_cross = with_whole_vectors(load(cross_block))
+    assert(pk_wide_reads(b_cross) == 0)
+    assert(packs(b_cross, machine.PackXor) == 1)
+}
+
+@test
+fn packed_stored_linear_scaling_on_large_straight_line_block() {
+    // 600 paired SlotBase reads in one straight-line block (> 4000 instructions): the first
+    // 300 follow fresh direct slot stores and fold without wide reads; the last 300 sit
+    // after a barrier with only one slot refreshed so each must emit a wide read.
+    let pre_count = 300u64
+    let post_count = 300u64
+    let total = pre_count + post_count
+    let values = 2 + total * 6
+    let mut parts: List[String] = list.new()
+    list.push(
+        mut parts, "graph v1\nvalues \(values)\naddr a0 = s1\naddr a1 = s0\nb0(v0, v1):\n  address a0\n  address a1\n",
+    )
+    let mut acc_lo = 0u64
+    let mut acc_hi = 1u64
+    let mut next = 2u64
+    for i in 0u64 .. pre_count {
+        let c_lo = next
+        let c_hi = next + 1
+        let r_lo = next + 2
+        let r_hi = next + 3
+        let out_lo = next + 4
+        let out_hi = next + 5
+        next += 6
+        list.push(
+            mut parts, "  v\(c_lo) = const \(i + 1)\n  v\(c_hi) = const \(i + 1001)\n  store a0, v\(c_lo)\n  store a1, v\(c_hi)\n  v\(r_lo) = read a0\n  v\(r_hi) = read a1\n  v\(out_lo), v\(out_hi) = call rt.v128_add_i64 (v\(acc_lo), v\(acc_hi), v\(r_lo), v\(r_hi))\n",
+        )
+        acc_lo = out_lo
+        acc_hi = out_hi
+    }
+    list.push(mut parts, "  step fail b1\n")
+    for i in 0u64 .. post_count {
+        let c_hi = next
+        let dummy = next + 1
+        let r_lo = next + 2
+        let r_hi = next + 3
+        let out_lo = next + 4
+        let out_hi = next + 5
+        next += 6
+        list.push(
+            mut parts, "  v\(c_hi) = const \(i + 2001)\n  v\(dummy) = add v\(c_hi), v0\n  store a1, v\(dummy)\n  v\(r_lo) = read a0\n  v\(r_hi) = read a1\n  v\(out_lo), v\(out_hi) = call rt.v128_add_i64 (v\(acc_lo), v\(acc_hi), v\(r_lo), v\(r_hi))\n",
+        )
+        acc_lo = out_lo
+        acc_hi = out_hi
+    }
+    list.push(mut parts, "  return v\(acc_lo), v\(acc_hi)\nb1:\n  propagate\n")
+    let mut text = ""
+    string.join(mut text, parts, "")
+    let b = with_whole_vectors(load(text))
+    assert(packs(b, machine.PackAddI64) == total)
+    assert(pk_wide_reads(b) == post_count)
+}
