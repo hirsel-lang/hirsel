@@ -4522,7 +4522,9 @@ in the grant diff and holds for a decision, which covers exactly those values. M
 must also fit the host's `capacity_bytes` beside what other groups plan, checked at
 admission and again before the cutover order. Such a deploy always restarts the Place: OLD
 stops before NEW starts, NEW opens the same Store, and no live handover is used. NEW's
-Preview and Prepare helpers run under NEW's memory. A deploy that does not install keeps
+Preview and Prepare helpers run under NEW's memory. A packed Place's worker process holds
+the limit. One left idle by OLD is ended when NEW asks for another limit. A worker that other
+Places still use, in a pool an operator shares, keeps the limit it started with. A deploy that does not install keeps
 OLD's memory and arguments, and a rollback proposes those of the release it names. The
 name, tenant, trust, listeners, recording, Fronts, affinity and network allowances of an
 installed group stay fixed. A deploy that changes one is `Error(Conflict)`, naming each
