@@ -2,6 +2,7 @@ extern fn hirsel_core_host_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, sit
 extern fn hirsel_core_host_listen(ctx: u64, net: u64, family: u8, hi: u64, lo: u64, port: u16, backlog: u16, site: u64) -> AddressReply noalloc
 extern fn hirsel_core_telemetry_emit(name: u32, data: u64, len: u64) noalloc
 extern fn hirsel_core_net_split(ctx: u64, socket: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_net_local_addr(ctx: u64, key: u64, site: u64) -> AddressReply noalloc
 extern fn hirsel_core_host_send_pair(ctx: u64, writer: u64, head: u64, tail: u64, until: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_recv_bounded(ctx: u64, reader: u64, buffer: u64, max: u64, until: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_serving_entry(ctx: u64, role: u64) -> u64 noalloc
