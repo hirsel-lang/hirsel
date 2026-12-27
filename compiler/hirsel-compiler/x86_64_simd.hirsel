@@ -1364,6 +1364,7 @@ fn emit_lane_pick(mut a: Asm, t: LanePick) -> Result[(), EncodeFault] {
 // across a store, even if its first use comes in a later group.
 type HalfValue =
     IncomingHalf(u8)
+    | SlotHalf(u64)
     | ReadHalf(machine.Sum, u64)
     | ReadWord(machine.Sum)
     | ExtractWord(u64, bool)
@@ -1372,6 +1373,7 @@ type HalfValue =
 
 type YmmOp =
     JoinHalves(u8, u8)
+    | JoinSlots(u64, u64)
     | KeepWord(u8, machine.Sum)
     | LoadPair(machine.Sum)
     | SplatPair(machine.PackOp, u8)
@@ -1587,7 +1589,9 @@ fn ymm_operation(op: machine.PackOp, count: Option[u64]) -> bool {
             | machine.PackSqrtF32
             | machine.PackSqrtF64
             | machine.PackFromI32F32
-            | machine.PackToI32F32 => true,
+            | machine.PackToI32F32
+            | machine.PackLookI8
+            | machine.PackPickI8 => true,
         machine.PackAnd
             | machine.PackOr
             | machine.PackXor
@@ -1665,9 +1669,7 @@ fn ymm_operation(op: machine.PackOp, count: Option[u64]) -> bool {
             | machine.PackLowLow
             | machine.PackHighHigh
             | machine.PackLowHigh
-            | machine.PackHighLow
-            | machine.PackLookI8
-            | machine.PackPickI8 => pair_code(op) != None,
+            | machine.PackHighLow => pair_code(op) != None,
     }
 }
 
@@ -1743,6 +1745,7 @@ fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
             y.pinned = y.pinned | reg_bit(l) | reg_bit(h)
             ymm_step(mut y, JoinHalves(l, h), NO_YMM, NO_YMM)
         }
+        (SlotHalf(l), SlotHalf(h)) => ymm_step(mut y, JoinSlots(l, h), NO_YMM, NO_YMM),
         (SplatHalf(op, x), SplatHalf(other, z)) if op == other && x == z => {
             if x >= 16 {
                 y.pinned = y.pinned | reg_bit(x - 16)
@@ -1785,12 +1788,14 @@ fn pair_halves(mut y: YmmPlan, lo: u64, hi: u64, depth: u64) -> Option[u64] {
         }
         (
             x86_64.IncomingHalf(..)
+                | x86_64.SlotHalf(..)
                 | x86_64.ReadHalf(..)
                 | x86_64.ReadWord(..)
                 | x86_64.ExtractWord(..)
                 | x86_64.SplatHalf(..)
                 | x86_64.ComputeHalf(..),
             x86_64.IncomingHalf(..)
+                | x86_64.SlotHalf(..)
                 | x86_64.ReadHalf(..)
                 | x86_64.ReadWord(..)
                 | x86_64.ExtractWord(..)
@@ -1810,6 +1815,7 @@ fn pair_address(op: YmmOp) -> Option[machine.Sum] {
     match op {
         LoadPair(x) | StorePair(x) => Some(x),
         x86_64.JoinHalves(..)
+            | x86_64.JoinSlots(..)
             | x86_64.KeepWord(..)
             | x86_64.SplatPair(..)
             | x86_64.ComputePair(..)
@@ -1864,6 +1870,7 @@ fn memory_rhs(y: YmmPlan, i: u64) -> bool {
             _,
         ) => true,
         x86_64.JoinHalves(..)
+            | x86_64.JoinSlots(..)
             | x86_64.KeepWord(..)
             | x86_64.LoadPair(..)
             | x86_64.SplatPair(..)
@@ -1978,9 +1985,10 @@ fn memory_rhs(y: YmmPlan, i: u64) -> bool {
     }
 }
 
-fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
+// The registers these steps change besides their own results.
+fn ymm_scratch(steps: List[YmmStep]) -> u64 {
     let mut scratch = 0u64
-    for step in view y.steps {
+    for step in view steps {
         match step.op {
             DotBytes => {
                 scratch = scratch | 7
@@ -1998,7 +2006,11 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
             ComputePair(machine.PackCanonicalF32 | machine.PackCanonicalF64, _) => {
                 scratch = scratch | 3
             }
+            ComputePair(machine.PackLookI8, _) => {
+                scratch = scratch | 2
+            }
             x86_64.JoinHalves(..)
+                | x86_64.JoinSlots(..)
                 | x86_64.KeepWord(..)
                 | x86_64.LoadPair(..)
                 | x86_64.SplatPair(..)
@@ -2112,6 +2124,11 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
                 | x86_64.DotBytes => {}
         }
     }
+    scratch
+}
+
+fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
+    let scratch = ymm_scratch(y.steps)
     let busy = (live >> 16) | y.pinned
     if scratch & busy != 0 {
         return false
@@ -2205,6 +2222,7 @@ fn color_ymm(mut y: YmmPlan, live: u64) -> bool {
 
 fn ymm_memory(
     mut a: Asm,
+    mm: u8,
     opcode: u8,
     reg: u8,
     prefix: u8,
@@ -2229,10 +2247,31 @@ fn ymm_memory(
     }
     start(mut a)
     byte(mut a, 0xC4)?
-    byte(mut a, 0xE1u8 ^ ((reg & 8) << 4) ^ ((index & 8) << 3) ^ ((base & 8) << 2))?
+    byte(mut a, (0xE0u8 | mm) ^ ((reg & 8) << 4) ^ ((index & 8) << 3) ^ ((base & 8) << 2))?
     byte(mut a, prefix)?
     byte(mut a, opcode)?
     sum_tail(mut a, reg, x, base, mode)
+}
+
+fn pack_slot(s: u64) -> Option[machine.Sum] {
+    Some(machine.Sum(
+        base: machine.RBP,
+        index: machine.NO_REG,
+        shift: 0,
+        offset: int.truncate(slot_disp(s)?),
+    ))
+}
+
+fn ymm_slots(mut a: Asm, at: At, d: u8, lo: u64, hi: u64) -> Result[(), EncodeFault] {
+    let (Some(x), Some(z)) = (pack_slot(lo), pack_slot(hi)) else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    if adjacent_halves(x, z) {
+        return ymm_memory(mut a, 1, 0x6F, d, 0x7E, x)
+    }
+    ymm_memory(mut a, 1, 0x6F, d, 0x7A, x)?
+    ymm_memory(mut a, 3, 0x38, d, 5 | ((~d & 15) << 3), z)?
+    byte(mut a, 1)
 }
 
 fn ymm_dot(mut a: Asm, d: u8, l: u8, r: u8) -> Result[(), EncodeFault] {
@@ -2276,9 +2315,10 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
         match step.op {
             KeepWord(r, x) => load_at_op(mut a, r, x, 8, false)?,
             JoinHalves(x, z) => vex_rr(mut a, 5, 3, false, 0x38, d, x, z, Some(1))?,
+            JoinSlots(lo, hi) => ymm_slots(mut a, at, d, lo, hi)?,
             SplatPair(op, x) => pack_insns_v3(mut a, at, op, None, d + 16, x, x, 4)?,
-            LoadPair(x) => ymm_memory(mut a, 0x6F, d, 0x7E, x)?,
-            StorePair(x) => ymm_memory(mut a, 0x7F, l, 0x7E, x)?,
+            LoadPair(x) => ymm_memory(mut a, 1, 0x6F, d, 0x7E, x)?,
+            StorePair(x) => ymm_memory(mut a, 1, 0x7F, l, 0x7E, x)?,
             ComputePair(op, _) if r == machine.NO_REG => {
                 let (
                     LoadPair(x),
@@ -2286,7 +2326,7 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan) -> Result[(), EncodeFault] {
                 ) = (y.steps[step.right].op, pair_code(op)) else {
                     return Error(Shape(block: at.block, op: at.op))
                 }
-                ymm_memory(mut a, opcode, d, 5 | ((~l & 15) << 3), x)?
+                ymm_memory(mut a, 1, opcode, d, 5 | ((~l & 15) << 3), x)?
             }
             ComputePair(op, n) => pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)?,
             RotateBytes(n) => {
@@ -2350,6 +2390,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                 (RotateBytes(u), RotateBytes(v)) if u == v => {}
                 (
                     x86_64.JoinHalves(..)
+                        | x86_64.JoinSlots(..)
                         | x86_64.KeepWord(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
@@ -2358,6 +2399,7 @@ fn repeated_pairs(y: YmmPlan) -> bool {
                         | x86_64.RotateBytes(..)
                         | x86_64.DotBytes,
                     x86_64.JoinHalves(..)
+                        | x86_64.JoinSlots(..)
                         | x86_64.KeepWord(..)
                         | x86_64.LoadPair(..)
                         | x86_64.SplatPair(..)
@@ -2434,6 +2476,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                     vector_pair(mut a, true, 0xEB, d, 0, None)?
                 }
                 x86_64.JoinHalves(..)
+                    | x86_64.JoinSlots(..)
                     | x86_64.KeepWord(..)
                     | x86_64.SplatPair(..)
                     | x86_64.DotBytes => return Error(Shape(block: at.block, op: at.op)),
@@ -2450,6 +2493,20 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
     Ok(true)
 }
 
+// Ask the processor and leave the answer in its cached word.
+fn avx2_probe(mut a: Asm) -> Result[(), EncodeFault] {
+    let changes = reg_bit(machine.RAX)
+        | reg_bit(machine.RCX)
+        | reg_bit(machine.R8)
+        | reg_bit(machine.R9)
+        | reg_bit(machine.R10)
+    stack_words(mut a, changes, true)?
+    let mut code: Bytes = []
+    native.x86_avx2_probe(mut code)
+    callback_bytes(mut a, code)?
+    stack_words(mut a, changes, false)
+}
+
 fn ymm_code(
     p: machine.Plan,
     at: At,
@@ -2458,10 +2515,17 @@ fn ymm_code(
     v3: bool,
     end: u64,
     live: u64,
-) -> Result[YmmRun, EncodeFault] {
+) -> Result[Option[YmmRun], EncodeFault] {
+    let mut halves = assembler(p.frame, Cached, v3)
+    for o in view raw {
+        op(mut halves, p, at, o)?
+    }
     let mut a = assembler(p.frame, Cached, v3)
     if v3 {
         ymm_body(mut a, at, y)?
+        if list.len(a.insns) >= list.len(halves.insns) {
+            return Ok(None)
+        }
     } else {
         probe_cmp(mut a, native.AVX2_PROBE, 3)?
         insn(mut a, b"\x0f\x85")?
@@ -2469,6 +2533,10 @@ fn ymm_code(
         le32(mut a, 0)?
         ymm_body(mut a, at, y)?
         insn(mut a, b"\xe9")?
+        // The probe test, its branch and this jump run every time the region does.
+        if list.len(a.insns) >= list.len(halves.insns) {
+            return Ok(None)
+        }
         let done = list.len(a.bytes)
         le32(mut a, 0)?
         patch_stub(mut a, at, slow, 0)?
@@ -2476,16 +2544,7 @@ fn ymm_code(
         insn(mut a, b"\x0f\x84")?
         let fallback = list.len(a.bytes)
         le32(mut a, 0)?
-        let changes = reg_bit(machine.RAX)
-            | reg_bit(machine.RCX)
-            | reg_bit(machine.R8)
-            | reg_bit(machine.R9)
-            | reg_bit(machine.R10)
-        stack_words(mut a, changes, true)?
-        let mut code: Bytes = []
-        native.x86_avx2_probe(mut code)
-        callback_bytes(mut a, code)?
-        stack_words(mut a, changes, false)?
+        avx2_probe(mut a)?
         jump_back(mut a, 0)?
         patch_stub(mut a, at, fallback, 0)?
         if !repeated_sse2(mut a, at, y, live)? {
@@ -2493,16 +2552,29 @@ fn ymm_code(
                 op(mut a, p, at, o)?
             }
         }
+        // The caller takes the region's bytes alone, so its stubs are closed here.
+        let stubs = replace(mut a.lookups, [])
+        if !list.is_empty(stubs) {
+            insn(mut a, b"\xe9")?
+            let over = list.len(a.bytes)
+            le32(mut a, 0)?
+            for s in stubs {
+                patch_stub(mut a, at, s.field, 0)?
+                close_lookup(mut a, s)?
+                jump_back(mut a, s.back)?
+            }
+            patch_stub(mut a, at, over, 0)?
+        }
         patch_stub(mut a, at, done, 0)?
     }
-    Ok(YmmRun(
+    Ok(Some(YmmRun(
         first: at.op,
         end: end,
         bytes: replace(mut a.bytes, []),
         insns: replace(mut a.insns, []),
         data: replace(mut a.data, []),
         records: replace(mut a.records, []),
-    ))
+    )))
 }
 
 fn finish_group(
@@ -2623,12 +2695,14 @@ fn word_join(mut y: YmmPlan, l: u64, r: u64, mut loads: Map[machine.Sum, u64]) -
         }
         (
             x86_64.IncomingHalf(..)
+                | x86_64.SlotHalf(..)
                 | x86_64.ReadHalf(..)
                 | x86_64.ReadWord(..)
                 | x86_64.ExtractWord(..)
                 | x86_64.SplatHalf(..)
                 | x86_64.ComputeHalf(..),
             x86_64.IncomingHalf(..)
+                | x86_64.SlotHalf(..)
                 | x86_64.ReadHalf(..)
                 | x86_64.ReadWord(..)
                 | x86_64.ExtractWord(..)
@@ -2636,6 +2710,27 @@ fn word_join(mut y: YmmPlan, l: u64, r: u64, mut loads: Map[machine.Sum, u64]) -
                 | x86_64.ComputeHalf(..)
         ) => None,
     }
+}
+
+// A slot filled before a region can be read at any point of the region when
+// nothing inside it writes any of the slot's bytes.
+fn slot_unwritten(raw: List[machine.Op], s: u64) -> bool {
+    let Some(z) = pack_slot(s) else {
+        return false
+    }
+    let start: i64 = int.widen(z.offset)
+    for o in view raw {
+        if let machine.MovePack(dst: machine.Slot(t), ..) = o && pack_slots_overlap(s, t) {
+            return false
+        }
+        if let machine.StoreAt(at: x, width: w, ..) = o && x.base == machine.RBP {
+            let at: i64 = int.widen(x.offset)
+            if x.index != machine.NO_REG || at < start + 16 && start < at + int.widen(w) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) -> Option[YmmPlan] {
@@ -2656,6 +2751,7 @@ fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) ->
     let mut written = 0u64
     let mut stores: List[(machine.Sum, u64)] = []
     let mut spills: Map[u64, u64] = map.new()
+    let mut incoming: Map[u64, u64] = map.new()
     let mut slots: Map[i32, u64] = map.new()
     let mut loads: Map[machine.Sum, u64] = map.new()
     for o in view raw {
@@ -2902,7 +2998,19 @@ fn ymm_schedule(raw: List[machine.Op], live: u64, shuffle: bool, words: bool) ->
                 ir.map_insert(mut spills, off, regs[int.widen(s)])
             }
             machine.MovePack(dst: machine.Reg(d), src: machine.Slot(off)) => {
-                regs[int.widen(d)] = ir.map_get(spills, off)?
+                regs[int.widen(d)] = if let Some(v) = ir.map_get(spills, off) {
+                    v
+                } else if let Some(v) = ir.map_get(incoming, off) {
+                    v
+                } else {
+                    if words || !slot_unwritten(raw, off) {
+                        return None
+                    }
+                    let v = list.len(y.halves)
+                    ir.push(mut y.halves, SlotHalf(off))
+                    ir.map_insert(mut incoming, off, v)
+                    v
+                }
                 written = written | reg_bit(d)
             }
             machine.Pack(op: op, count: n, dst: d, left: l, right: r) => {
@@ -3471,8 +3579,9 @@ fn scan_ymm(
         let live = live_at(p, ins, mut tail, i, j)
         if let Some(take y) = ymm_schedule(raw, live, frame && shuffle && stores > 2, words) {
             let at = At(block: i, op: first)
-            let run = ymm_code(p, at, y, raw, v3, j, live)?
-            ir.push(mut runs, take run)
+            if let Some(take run) = ymm_code(p, at, y, raw, v3, j, live)? {
+                ir.push(mut runs, take run)
+            }
         }
     }
     Ok(())
