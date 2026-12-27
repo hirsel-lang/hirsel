@@ -1,0 +1,487 @@
+// Feed both paths the same source capture, target and shell. Streams are
+// implicit for compile_for_launch and come from the manifest for assemble_recipe.
+fn ordinary_image(
+    capture: Bytes,
+    standard: Bytes,
+    shell: Bytes,
+    grants: List[hcompiler.native.Grant],
+) -> Result[Bytes, String] {
+    let plan = hcompiler.release.prepare_native(capture, ".", standard, recipe_options())?
+    let target = hcompiler.member.X86_64Linux
+    let read = hcompiler.standalone.read_shell(target, shell)
+        ?=> |e| hcompiler.standalone.fault_text(e)
+    let pin = hcompiler.standalone.Pin(
+        target,
+        shell_digest: Some(clone(read.descriptor_digest)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 67108864,
+    )
+    let mut session = hcompiler.native.one_shot()
+    let (
+        take image,
+        _,
+    ) = hcompiler.standalone.compile_for_launch(
+        mut session,
+        plan.m,
+        plan.c,
+        grants,
+        shell,
+        pin,
+        None,
+    )
+        ?=> |e| hcompiler.standalone.fault_text(e)
+    Ok(take image)
+}
+
+fn execution_recipe(
+    capture: Bytes,
+    standard: Bytes,
+) -> Result[hcompiler.release.Publication, String] {
+    let plan = hcompiler.release.prepare(capture, ".", standard, recipe_options())?
+    let groups = hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry)?
+    let publication = hcompiler.release.emit_recipe_from_normalized(plan, take groups, b"")?
+    Ok(
+        pack_publication(take publication, body_limits())
+            ?=> |e| admission.publication.publication_error(e),
+    )
+}
+
+fn packed_image(capture: Bytes, standard: Bytes, runtime: Bytes) -> Result[Bytes, String] waits {
+    let p = execution_recipe(capture, standard)?
+    let read = scoped fn(kind: u8, hash: Inline[u8, 32], size: u64) -> Result[Bytes, String] waits {
+        for obj in p.objects {
+            if obj.digest == hash && obj.kind == kind && list.len(obj.data) == size {
+                return Ok(clone(obj.data))
+            }
+        }
+        Error("missing recipe object")
+    }
+    let policy = scoped fn(_: String) -> Result[Bytes, String] waits {
+        Error("unexpected policy")
+    }
+    let shell = scoped fn(_: String, exec: bool) -> Result[Option[RecipeShell], String] waits {
+        assert(!exec)
+        Ok(Some(RecipeShell(image: clone(runtime), helper: None)))
+    }
+    let mut picks: Option[hcompiler.native.RecipeCode] = None
+    for obj in p.objects {
+        if obj.kind == 3 && obj.digest == p.root {
+            let image = assemble_recipe(
+                p.root,
+                clone(obj.data),
+                read,
+                body_limits(),
+                policy,
+                shell,
+                mut picks,
+            )?
+            assert(image.linked && option.is_some(image.shell_digest))
+            return Ok(clone(image.image))
+        }
+    }
+    Error("missing recipe")
+}
+
+pkg fn execution_pair(
+    capture: Bytes,
+    standard: Bytes,
+    shell: Bytes,
+    grants: List[hcompiler.native.Grant],
+) -> Result[(Bytes, Bytes), String] waits {
+    let ordinary = ordinary_image(capture, standard, shell, grants) ?=> |why| "ordinary: \(why)"
+    let packed = packed_image(capture, standard, shell) ?=> |why| "packed: \(why)"
+    Ok((take ordinary, take packed))
+}
+
+// One complete program per row, with the original w in the parity corpus.
+// Keep observable results small enough to compute without running either compiler.
+type Example {
+    name: String,
+    declarations: String,
+    body: String
+}
+
+fn definition(rows: List[(String, String)], name: String) -> String {
+    for (key, code) in rows {
+        if key == name {
+            return clone(code)
+        }
+    }
+    fail("missing parity probe \(name)")
+}
+
+fn execution_examples() -> List[Example] {
+    let mut cases: List[Example] = []
+    let shapes = type_shapes()
+    for (
+        name,
+        body,
+    ) in [
+        ("pass", "w(take x)"),
+        ("drop", "let kept = clone(x); w(take x); take kept"),
+        ("arc", "if w(clone(x)) == 1 { take x } else { \"\" }"),
+        ("compare", "if w(\"\", x) && !w(x, x) { take x } else { \"\" }"),
+        ("clone", "w(x)"),
+        ("equal", "if w(x, x) && !w(x, \"\") { take x } else { \"\" }"),
+        ("option", "option.unwrap(w(take x))"),
+        ("unwrap", "if n % 2 == 0 { w(Some(take x), \"\") } else { w(None, take x) }"),
+        ("try", "match w(Error(take x)) { Error(take s) => take s, Ok(_) => \"\" }"),
+        ("record", "w(take x)"),
+        ("sum", "option.unwrap(w(Two(2, take x)))"),
+        ("tuple", "w(take x)"),
+        ("list", "option.unwrap(w(take x))"),
+        ("box", "w(take x)"),
+        ("map key", "if w(clone(x), x) { take x } else { \"\" }"),
+        ("map value", "option.unwrap(w(take x))"),
+        ("capture", "let f = w(clone(x)); if f() == 1 { take x } else { \"\" }"),
+        ("result", "result.unwrap(w(take x))"),
+        ("changed", "w(\"old\", take x)"),
+    ] {
+        list.push(
+            mut cases,
+            Example(
+                name: clone(name),
+                declarations: replaced(definition(shapes, name), "String"),
+                body: clone(body),
+            ),
+        )
+    }
+    let rec = recursive_types()
+    for (
+        name,
+        body,
+    ) in [
+        ("Rose", "let r = w(Rose(n: \"\", kids: [Rose(n: take x, kids: [])])); clone(r.kids[0].n)"),
+        (
+            "Bag[String]",
+            "let b = w(Bag(item: \"\", rest: [Bag(item: take x, rest: [])])); clone(b.rest[0].item)",
+        ),
+        (
+            "Chain",
+            "let c = w(Chain(n: \"\", next: Some(box.new(Chain(n: take x, next: None))))); let tail = box.unbox(option.unwrap(clone(c.next))); clone(tail.n)",
+        ),
+    ] {
+        let decl = definition(rec, name)
+        let copier = replaced(definition(shapes, "clone"), name)
+        list.push(
+            mut cases,
+            Example(name: clone(name), declarations: "\(decl)\(copier)", body: clone(body)),
+        )
+    }
+    for (
+        name,
+        body,
+    ) in [
+        (
+            "list.insert",
+            "let mut rows: List[String] = [\"old\"]; w(mut rows, take x, 0); clone(rows[0])",
+        ),
+        ("form.queue_of_text", "w([take x, \"!\", \"β\"])"),
+        ("form.queue", "\"\\(w([n % 100, 2, 1]))\""),
+        ("form.closed_range", "\"\\(w(n % 17))\""),
+        ("form.loop_limit", "\"\\(w(n % 9))\""),
+        ("form.update", "let p = w(P(a: n, b: take x)); if p.a == 3 { clone(p.b) } else { \"\" }"),
+        (
+            "form.write_hex",
+            "let mut out: Bytes = []; w(mut out, int.truncate::[u64, u32](n)); result.unwrap(string.from_utf8(take out))",
+        ),
+        ("form.region", "\"\\(w(n))\""),
+        ("form.scalar_count", "\"\\(w(x))\""),
+        ("form.find_byte", "\"\\(option.unwrap(w([7, 9, 8])))\""),
+        ("form.try_mapped", "match w(Error(n)) { Error(take s) => take s, Ok(_) => \"\" }"),
+        ("form.bound_steps", "if w(n % 256) { take x } else { \"\" }"),
+        ("form.bound_bytes", "if w(n) { take x } else { \"\" }"),
+    ] {
+        list.push(
+            mut cases,
+            Example(
+                name: clone(name),
+                declarations: definition(form_probes(), name),
+                body: clone(body),
+            ),
+        )
+    }
+    for (
+        name,
+        body,
+    ) in [
+        ("stopped.call2", "\"\\(w(take x))\""),
+        ("stopped.call", "\"\\(w())\""),
+        ("stopped.rec", "let r = w(take x); clone(r.a)"),
+        ("stopped.elems", "let a = w(take x); clone(a[0])"),
+        ("stopped.push", "let mut rows: List[String] = [take x]; w(mut rows); clone(rows[0])"),
+        ("stopped.and", "if w(n % 2 == 0) { \"\" } else { take x }"),
+    ] {
+        list.push(
+            mut cases,
+            Example(
+                name: clone(name),
+                declarations: definition(stopped_probes(), name),
+                body: clone(body),
+            ),
+        )
+    }
+    list.push(
+        mut cases,
+        Example(
+            name: "arithmetic",
+            declarations: "",
+            body: "\"\\(int.wrapping_add(n, 1))_\\(int.saturating_mul(n, 2))\"",
+        ),
+    )
+    list.push(mut cases, Example(name: "overflow", declarations: "", body: "\"\\(n + 1)\""))
+    list.push(mut cases, Example(name: "division", declarations: "", body: "\"\\(32u64 / n)\""))
+    list.push(
+        mut cases,
+        Example(
+            name: "bounds",
+            declarations: "",
+            body: "let a: List[String] = [take x]; clone(a[n])",
+        ),
+    )
+    list.push(
+        mut cases,
+        Example(
+            name: "shifts",
+            declarations: "",
+            body: "let k = int.truncate::[u64, u32](n); \"\\(int.wrapping_shl(1u64, k))_\\(int.rotate_right(1u32, k))\"",
+        ),
+    )
+    list.push(
+        mut cases,
+        Example(
+            name: "division edge",
+            declarations: "",
+            body: "let lane = int.truncate::[u64, i64](n); match int.checked_div(lane, -1) { Some(q) => \"\\(q)\", None => \"edge\" }",
+        ),
+    )
+    list.push(mut cases, Example(name: "drops", declarations: DROPS, body: "finish(n, take x)"))
+    take cases
+}
+
+const DROPS: String =
+    #|resource type Guard { outer: bool } drop(g) {
+    #|    if g.outer { fail("outer") }
+    #|    fail("inner")
+    #|}
+    #|fn finish(n: u64, take x: String) -> String {
+    #|    let outer = result.unwrap(Guard(outer: true))
+    #|    let held = [take x]
+    #|    let inner = result.unwrap(Guard(outer: false))
+    #|    if n % 3 == 0 { return clone(held[0]) }
+    #|    if n % 3 == 1 { fail("primary") }
+    #|    clone(held[0])
+    #|}
+    #|
+
+const DRIVER: String =
+    #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    #|    for n in inputs() {
+    #|        let (raised, left) = runtime.measured_steps(1000000, scoped fn() -> String { run(n) })
+    #|        let mut line = "\(n)"
+    #|        let mut sites = ""
+    #|        match raised {
+    #|            Ok(Ok(Ok(v))) => string.push(mut line, " =\(v)"),
+    #|            Ok(Error(cs)) => for c in cs {
+    #|                match c.kind {
+    #|                    Overflow => string.push(mut line, " overflow"),
+    #|                    Bounds => string.push(mut line, " bounds"),
+    #|                    Division => string.push(mut line, " division"),
+    #|                    Unwrap => string.push(mut line, " unwrap"),
+    #|                    Fail(s) => string.push(mut line, " fail-\(s)"),
+    #|                    _ => fail("unexpected cause"),
+    #|                }
+    #|                string.push(mut sites, " \(site_word(c.site))")
+    #|            },
+    #|            _ => fail("unexpected limit"),
+    #|        }
+    #|        result.unwrap(stdout.write_line(out, "\(line)|\(1000000 - left)\(sites)"))
+    #|    }
+    #|    Ok(())
+    #|}
+
+// Generate a move on either side of the join, and loop with the joined
+// owner. The odd branch appends a marker before the join, so returning the
+// unmodified owner fails even if the loop executes zero times.
+type Circuit {
+    left: String,
+    right: String,
+    rounds: u64,
+    inputs: List[u64]
+}
+
+fn draw_circuit(mut s: std.prop.Source) -> Circuit {
+    let moves: List[
+        String,
+    ] = [
+        "take text",
+        "box.unbox(box.new(take text))",
+        "clone(text)",
+        "option.unwrap(Some(take text))",
+        "{ let mut xs: List[String] = [take text]; option.unwrap(list.pop(mut xs)) }",
+    ]
+    let left = std.prop.below(mut s, list.len(moves))
+    let right = (left + 1 + std.prop.below(mut s, list.len(moves) - 1)) % list.len(moves)
+    let mut inputs: List[
+        u64,
+    ] = [0, 1, 2, 31, 32, 63, 64, 65, 0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff]
+    for _ in 0u64 .. 5 {
+        list.push(mut inputs, std.prop.word(mut s))
+    }
+    Circuit(
+        left: clone(moves[left]),
+        right: clone(moves[right]),
+        rounds: 2 + std.prop.below(mut s, 9),
+        inputs: take inputs,
+    )
+}
+
+fn show_circuit(c: Circuit, mut out: String) {
+    string.push(mut out, "\(c.left) / \(c.right) modulo \(c.rounds)")
+}
+
+fn reference(name: String, n: u64, rounds: u64) -> String {
+    let mut x = if n % 2 == 0 {
+        "λ\(n)"
+    } else {
+        "λ\(n)!"
+    }
+    for _ in 0u64 .. n % rounds {
+        string.push(mut x, ".")
+    }
+    let top = 0xffffffffffffffffu64
+    match name {
+        "form.queue_of_text" => "=\(x)!β",
+        "form.queue" => "=\(n % 100 * 9 + 7)",
+        "form.closed_range" => "=\((n % 17) * (n % 17 + 1) / 2)",
+        "form.loop_limit" => "=\(n % 9)",
+        "form.write_hex" => "=a\(n & 0xffffffff:08x)b",
+        "form.region" | "form.find_byte" => "=1",
+        "form.scalar_count" => "=\(string.byte_len(x) - 1)",
+        "form.try_mapped" => "=\(n)",
+        "stopped.call2" => "=3",
+        "stopped.call" | "stopped.rec" | "stopped.elems" | "stopped.push" => "fail-a",
+        "stopped.and" if n % 2 == 0 => "fail-a",
+        "shifts" => {
+            let mut up = 1u64
+            for _ in 0u64 .. n % 64 {
+                up *= 2
+            }
+            let mut down = 1u64
+            for _ in 0u64 .. (32 - n % 32) % 32 {
+                down *= 2
+            }
+            "=\(up)_\(down)"
+        },
+        "division edge" => {
+            if n == 1u64 << 63 {
+                "=edge"
+            } else if n == 0 {
+                "=0"
+            } else if n < 1u64 << 63 {
+                "=-\(n)"
+            } else {
+                "=\(top - n + 1)"
+            }
+        },
+        "arithmetic" => {
+            let inc = if n == top {
+                0u64
+            } else {
+                n + 1
+            }
+            let twice = if n > top / 2 {
+                top
+            } else {
+                n + n
+            }
+            "=\(inc)_\(twice)"
+        },
+        "overflow" => if n == top {
+            "overflow"
+        } else {
+            "=\(n + 1)"
+        },
+        "division" => if n == 0 {
+            "division"
+        } else {
+            "=\(32u64 / n)"
+        },
+        "bounds" if n != 0 => "bounds",
+        "drops" => if n % 3 == 1 {
+            "fail-primary fail-inner fail-outer"
+        } else {
+            "fail-inner fail-outer"
+        },
+        _ => "=\(x)",
+    }
+}
+
+fn execution_source(e: Example, seed: u64, index: u64) -> (String, String) {
+    let mut cfg = std.prop.config()
+    cfg.seed = seed
+    cfg.edge_cases = 0
+    let (
+        c,
+        _,
+    ) = option.unwrap(std.prop.seeded(cfg, std.prop.make(draw_circuit, show_circuit), index))
+    let mut code = "\(e.declarations)\nfn inputs() -> List[u64] { ["
+    let mut want = ""
+    for n in c.inputs {
+        string.push(mut code, "\(n),")
+        string.push(mut want, "\(n) \(reference(e.name, n, c.rounds))\n")
+    }
+    string.push(mut code, "] }\nfn subject(n: u64, take x: String) -> String { \(e.body) }\n")
+    string.push(
+        mut code, "fn run(n: u64) -> String {\n    let text = \"λ\\(n)\"\n    let mut x = if n % 2 == 0 { \(c.left) } else { let mut s = \(c.right); string.push(mut s, \"!\"); take s }\n    for _ in 0u64 .. n % \(c.rounds) { string.push(mut x, \".\") }\n    subject(n, take x)\n}\n",
+    )
+    string.push(mut code, DRIVER)
+    (take code, take want)
+}
+
+// Check admission and translate each reached body even on machines that cannot launch
+// x86-64 ELF images. The native-tests launcher exercises both linked builds.
+@test
+fn execution_corpus_admits_packed_programs() -> Result[(), String] {
+    let cases = execution_examples()
+    for i in 0u64 .. list.len(cases) {
+        let (source, _) = execution_source(cases[i], 1, i)
+        let capture = recipe_capture("grants: Some([Stdout])", source)
+        let plan = hcompiler.release.prepare(capture, ".", b"", recipe_options())
+            ?=> |why| "\(cases[i].name): \(why)\n\(source)"
+        let entry = reached_plan(plan) ?=> |why| "\(cases[i].name): \(why)\n\(source)"
+        assert(entry.definition == "main/main")
+    }
+    Ok(())
+}
+
+pub fn packed_execution_images(work: Dir, _: Tasks) -> Result[(), Exit] waits {
+    let mut shell: Bytes = []
+    result.unwrap(std.file.read(work, mut shell, "shell"))
+    let mut raw: Bytes = []
+    result.unwrap(std.file.read(work, mut raw, "seed"))
+    let seed = result.unwrap(int.parse::[u64](result.unwrap(string.from_utf8(take raw))))
+    let cases = execution_examples()
+    let mut names = ""
+    let mut refusals = ""
+    for i in 0u64 .. list.len(cases) {
+        let e = view cases[i]
+        let (source, want) = execution_source(e, seed, i)
+        result.unwrap(std.file.write(work, "\(i).hirsel", string.as_bytes(source)))
+        let capture = recipe_capture("grants: Some([Stdout])", source)
+        match execution_pair(capture, b"", shell, []) {
+            Ok((ordinary, packed)) => {
+                result.unwrap(std.file.write(work, "\(i).ordinary", ordinary))
+                result.unwrap(std.file.write(work, "\(i).packed", packed))
+                result.unwrap(std.file.write(work, "\(i).want", string.as_bytes(want)))
+                string.push(mut names, "\(i) \(e.name)\n")
+            },
+            Error(why) => string.push(mut refusals, "\(i) \(e.name): \(why)\n"),
+        }
+    }
+    result.unwrap(std.file.write(work, "refused", string.as_bytes(refusals)))
+    result.unwrap(std.file.write(work, "programs", string.as_bytes(names)))
+    Ok(())
+}

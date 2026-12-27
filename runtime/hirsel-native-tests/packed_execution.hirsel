@@ -1,0 +1,156 @@
+// SEM-8 fixes steps, charges and site words within an image. Between builds
+// compare the ordered causes and values, with independently derived answers.
+// The runtime shell records even the storage released during unwinding.
+fn observe_execution(h: Host, exe: String) -> Result[(String, List[(u64, u64)]), String] waits {
+    let report = "\(exe).mem"
+    // The shell appends to existing reports, including between seeds.
+    put(h, "\(h.work)/\(report)", b"")
+    let got = step(h, h.work, ["env", "HIRSEL_MEMORY_REPORT=\(report)", "./\(exe)"])
+    if got.status != 0 || got.err != "" {
+        return Error("\(exe) exited \(got.status)\n\(got.out)\(got.err)")
+    }
+    // Same PointRecord fields as check_points in direct_observation.
+    let raw = load(h, "\(h.work)/\(report)")
+    let mut charges: List[(u64, u64)] = []
+    let mut main = false
+    let mut exited = false
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let size = point_word(raw, at + 8)
+        if size < 568 || size > list.len(raw) - at {
+            return Error("\(exe) malformed memory point")
+        }
+        let point = view list.slice(raw, at, at + size)
+        let name = point_name(point, 88, point_word(point, 80))
+        let charged = point_word(point, 48)
+        let peak = point_word(point, 56)
+        list.push(mut charges, (charged, peak))
+        if name == "main" || name == "exit" {
+            let live = point_word(point, 472)
+            let retained = point_word(point, 64)
+            let allocations = point_word(point, 496)
+            let allocated = point_word(point, 504)
+            let frees = point_word(point, 512)
+            let freed = point_word(point, 520)
+            if live != 0
+                || retained != 0
+                || allocations == 0
+                || allocations != frees
+                || allocated != freed
+                || name == "exit" && charged != 0 {
+                return Error(
+                    "\(exe) at \(name): \(live) live, \(retained) retained, \(charged) charged, \(allocations)/\(frees) blocks, \(allocated)/\(freed) bytes",
+                )
+            }
+            main = main || name == "main" && peak > 0
+            exited = exited || name == "exit"
+        }
+        at += size
+    }
+    if !main || !exited {
+        return Error("\(exe) missing memory points")
+    }
+    Ok((clone(got.out), take charges))
+}
+
+fn check_execution(h: Host, exe: String, want: List[String]) -> Result[(), String] waits {
+    let first = observe_execution(h, exe)?
+    let second = observe_execution(h, exe)?
+    if first.1 != second.1 {
+        return Error("\(exe) unstable memory charges")
+    }
+    if first.0 != second.0 {
+        return Error("\(exe) unstable output, steps or sites: \(first.0) vs \(second.0)")
+    }
+    let actual = lines(first.0)
+    if list.len(actual) != list.len(want) || list.is_empty(actual) {
+        return Error("\(exe) expected \(list.len(want)) results, got \(first.0)")
+    }
+    for i in 0u64 .. list.len(actual) {
+        let Some((outcome, metrics)) = string.split_once(actual[i], "|") else {
+            return Error("\(exe) missing costs: \(actual[i])")
+        }
+        if outcome != want[i] {
+            return Error("\(exe) expected \(want[i]), got \(actual[i])")
+        }
+        let fields = string.split(metrics, " ")
+        let steps = result.unwrap(int.parse::[u64](option.unwrap(string.piece(fields, 0))))
+        if steps == 0 || steps >= 1000000 {
+            return Error("\(exe) bad steps: \(actual[i])")
+        }
+        for j in 1u64 .. string.piece_count(fields) {
+            if option.unwrap(string.piece(fields, j)) == "0" {
+                return Error("\(exe) missing cause site: \(actual[i])")
+            }
+        }
+    }
+    Ok(())
+}
+
+// The package test entry compiles the checkout's two translators. Both return
+// complete ELF process images, so launch them here like the other assembled
+// programs. Run just this law with the packed-differential mode and optional seeds.
+fn packed_differential(h: Host, extra: bool) waits {
+    put(h, "\(h.work)/shell", load(h, "\(h.tools)/sim.shell"))
+    run(
+        h,
+        [
+            clone(h.cli),
+            "test",
+            "compiler/hirsel-packed-place",
+            "--entry",
+            "local/hirsel_packed_place@0/assemble_dedicated/packed_execution_images",
+            "--frozen",
+            "--no-debug-bundle",
+            "--package-store",
+            "core/vendor",
+            "--dir",
+            clone(h.work),
+            "--grant",
+            "Tasks",
+            "--set",
+            "build.root_limit=536870912",
+            "-o", "\(h.work)/images",
+        ],
+    )
+    if extra && args.len(h.args_in) > 3 {
+        for i in 3u64 .. args.len(h.args_in) {
+            execution_seed(h, option.unwrap(args.get(h.args_in, i)))
+        }
+    } else {
+        execution_seed(h, "1")
+    }
+}
+
+fn execution_seed(h: Host, seed: String) waits {
+    put(h, "\(h.work)/seed", string.as_bytes(seed))
+    run(h, ["\(h.work)/images"])
+    let refusals = lines(text(h, "\(h.work)/refused"))
+    let programs = lines(text(h, "\(h.work)/programs"))
+    let mut errors = 0u64
+    let mut count = 0u64
+    for row in refusals {
+        let (index, _) = option.unwrap(string.split_once(row, " "))
+        note(h, "seed \(seed) refused \(row)\n\(text(h, "\(h.work)/\(index).hirsel"))")
+    }
+    for row in programs {
+        let (index, _) = option.unwrap(string.split_once(row, " "))
+        let want = lines(text(h, "\(h.work)/\(index).want"))
+        run(h, ["chmod", "+x", "\(h.work)/\(index).ordinary", "\(h.work)/\(index).packed"])
+        for build in ["ordinary", "packed"] {
+            if let Error(why) = check_execution(h, "\(index).\(build)", want) {
+                note(
+                    h, "seed \(seed) program \(row): \(why)\n\(text(h, "\(h.work)/\(index).hirsel"))",
+                )
+                errors += 1
+            }
+        }
+        count += list.len(want)
+    }
+    note(
+        h, "packed differential seed \(seed): \(list.len(programs)) pairs, \(count) inputs, \(list.len(refusals)) refused, \(errors) failed",
+    )
+    if !list.is_empty(refusals) || errors != 0 || count == 0 {
+        fail("packed differential")
+    }
+}
