@@ -7,35 +7,13 @@ extern fn hirsel_core_pack_rows() -> u64 noalloc
 extern fn hirsel_core_pack_row_count() -> u64 noalloc
 extern fn hirsel_core_pack_memory_open() -> bool noalloc
 extern fn hirsel_core_pack_memory_image(n: u64, mapped: bool) noalloc
-extern fn hirsel_core_pack_data_offset(text: u64, mac: bool, arm64: bool) -> u64 noalloc
+extern fn hirsel_core_pack_data_offset(text: u64, mac: bool) -> u64 noalloc
 extern fn hirsel_core_pack_memory_row(name: u64, len: u64, used: u64) noalloc
 extern fn hirsel_core_pack_memory_begin() -> bool noalloc
 extern fn hirsel_core_pack_memory_place(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_pack_memory_write(name: u64, len: u64, count: u64, charged: u64, whole: bool) noalloc
 extern fn pthread_create(id: u64, attr: u64, main: fn(u64) -> u64, arg: u64) -> i32 noalloc
 extern fn pthread_join(id: u64, result: u64) -> i32 noalloc
-
-type PackPlanHead {
-    root_limit: u64,
-    n_place: u64,
-    grants: u64,
-    text: u64,
-    data: u64,
-    imports: u64,
-    fixups: u64,
-    binding: u64,
-    start: u64,
-    table_size: u64,
-    table_align: u64,
-    fact: u64,
-    release: u64,
-    prepare: u64,
-    revision: Inline[u8, 32],
-    bindings: u64,
-    text_file_offset: u64,
-    text_padded: u64,
-    image: Inline[u8, 32]
-}
 
 // The worker's Places and its totals for a memory point: Places released, bytes of
 // mapped pack images, and bytes of slots with the plans and words sent for them.
@@ -85,7 +63,6 @@ type PackedSlot {
     extent: u64,
     text_size: u64,
     text_file: u64,
-    image_file: u64,
     control_pin: u64,
     front_pin: u64,
     ready: u64,
@@ -96,24 +73,6 @@ type PackedSlot {
     fields: u64,
     fields_size: u64,
     session: u64
-}
-
-@private_kernel
-fn pack_page_size() -> u64 noalloc {
-    if rt.linux_arm64() == 1 {
-        65536
-    } else {
-        4096
-    }
-}
-
-@private_kernel
-fn pack_page_aligned(n: u64) -> bool noalloc {
-    if rt.linux_arm64() == 1 {
-        (n & 65535) == 0
-    } else {
-        (n & 4095) == 0
-    }
 }
 
 @private_kernel
@@ -156,9 +115,6 @@ fn pack_free(host: u64, p: u64) noalloc {
     if slot.text_file != 0 && rt.sys_errno(slot.text_file) == 0 {
         let closed = c.hirsel_core_host_close(slot.text_file)
     }
-    if slot.image_file != 0 && rt.sys_errno(slot.image_file) == 0 {
-        let closed = c.hirsel_core_host_close(slot.image_file)
-    }
     if slot.control_pin != 0 {
         let closed = c.hirsel_core_host_close(slot.control_pin)
     }
@@ -189,6 +145,19 @@ fn pack_word(site: u64, size: u64) -> bool noalloc {
     site >= pack_slots() && site <= size - 8
 }
 
+@private_kernel
+fn pack_same(a: u64, b: u64, n: u64) -> bool noalloc {
+    let words = n - (n & 7)
+    let mut i = 0
+    while i < words && rt.load64(a + i) == rt.load64(b + i) {
+        i = i + 8
+    }
+    while i >= words && i < n && rt.load8(a + i) == rt.load8(b + i) {
+        i = i + 1
+    }
+    i == n
+}
+
 // Reads and drops the rest of a plan that does not fit, so that the launcher can finish
 // sending and take the refusal.
 @private_kernel
@@ -212,56 +181,58 @@ fn pack_skip(channel: u64, size: u64) -> u64 noalloc {
     }
 }
 
+// Maps the text from the slot's file, or from the file of a running Place that has the
+// same text.
+@private_kernel
+fn pack_text(host: u64, p: u64) -> bool noalloc {
+    let slot = rt.borrow_mut(PackedSlot, p)
+    let size = slot.text_size
+    let mut ok = pack_text_map(slot.text, size, slot.text_file)
+    let mut q = rt.borrow(PackHost, host).head
+    while ok && q != 0 {
+        let peer = rt.borrow(PackedSlot, q)
+        q = peer.next
+        if peer.text_file != 0
+            && peer.text_size == size
+            && pack_same(peer.text, slot.text, size) {
+            let file = pack_pin(peer.text_file)
+            let closed = c.hirsel_core_host_close(slot.text_file)
+            slot.text_file = file
+            ok = rt.sys_errno(file) == 0 && pack_text_map(slot.text, size, file)
+            q = 0
+        }
+    }
+    ok
+}
+
 // Reads the image that follows the plan's lists into a mapping of its own. The checker
 // relocates against a zero base. Only absolute pointers need the worker's mapping address.
 // Text is never writable while executable.
 @private_kernel
-fn pack_map(host: u64, p: u64, nt: u64, np: u64, nd: u64) -> u64 noalloc {
+fn pack_map(host: u64, p: u64, nt: u64, nd: u64) -> u64 noalloc {
     let slot = rt.borrow_mut(PackedSlot, p)
     let plan = slot.plan
-    let offset = if pack_mac() {
-        c.hirsel_core_pack_data_offset(nt, true, rt.linux_arm64() == 1)
-    } else {
-        np
-    }
+    let offset = c.hirsel_core_pack_data_offset(nt, pack_mac())
     let size = offset + nd
     let base = pack_pages(size)
     let mut code = pack_refused(8, 0)
     if rt.sys_errno(base) != 0 {
-        code = pack_skip(slot.channel, nd + (if pack_mac() { nt } else { 0 }))
+        code = pack_skip(slot.channel, nt + nd)
     } else {
         slot.text = base
         slot.data = base + offset
         slot.extent = size
-        slot.text_size = if pack_mac() { nt } else { np }
+        slot.text_size = nt
         let totals = rt.borrow_mut(PackHost, host)
         totals.images = totals.images + size
         c_void.hirsel_core_pack_memory_image(size, true)
-        let text_ok = if pack_mac() {
-            pack_text_load(slot.channel, base, nt, p + rt.offset_of(PackedSlot, text_file))
-        } else {
-            true
-        }
-        if text_ok && pack_read(slot.channel, slot.data, nd) {
-            let file_offset = rt.load64(plan + rt.offset_of(PackPlanHead, text_file_offset))
-            let file_size = pack_file_size(slot.image_file)
-            let mut ok = if pack_mac() {
-                true
-            } else {
-                slot.image_file != 0
-                    && rt.sys_errno(slot.image_file) == 0
-                    && slot.text_file == 0
-                    && pack_page_aligned(file_offset)
-                    && pack_page_aligned(np)
-                    && nt <= np
-                    && np - nt < pack_page_size()
-                    && file_offset <= file_size
-                    && np <= file_size - file_offset
-                    && pack_text_map(slot.text, np, slot.image_file, file_offset)
-            }
+        if pack_text_read(slot.channel, base, nt, p + rt.offset_of(PackedSlot, text_file))
+            && pack_read(slot.channel, slot.data, nd) {
+            let mut ok = slot.text_file == 0
+                || (rt.sys_errno(slot.text_file) == 0 && pack_text(host, p))
             let ni = rt.load64(plan + 40)
             let nf = rt.load64(plan + 48)
-            let imports = plan + 200 + rt.load64(plan + rt.offset_of(PackPlanHead, grants)) + rt.load64(plan + rt.offset_of(PackPlanHead, bindings))
+            let imports = plan + 152 + rt.load64(plan + 16) + rt.load64(plan + 144)
             let fixes = imports + ni * 4
             let rows = c.hirsel_core_pack_rows()
             let mut i = 0
@@ -287,7 +258,7 @@ fn pack_map(host: u64, p: u64, nt: u64, np: u64, nd: u64) -> u64 noalloc {
             ok = ok && pack_seal(base, offset, slot.data, nd)
             code = if ok {
                 0
-            } else if !pack_mac() && rt.sys_errno(slot.image_file) != 0 {
+            } else if rt.sys_errno(slot.text_file) != 0 {
                 pack_refused(9, 0)
             } else {
                 11
@@ -303,52 +274,45 @@ fn pack_map(host: u64, p: u64, nt: u64, np: u64, nd: u64) -> u64 noalloc {
 fn pack_load(host: u64, p: u64) -> u64 noalloc {
     let slot = rt.borrow_mut(PackedSlot, p)
     let n = slot.n
-    let head = rt.stack_alloc(200, 8)
+    let head = rt.stack_alloc(152, 8)
     let mut code = pack_refused(8, 0)
-    if n >= 200 && pack_read(slot.channel, head, 200) {
-        let ng = rt.load64(head + rt.offset_of(PackPlanHead, grants))
-        let nb = rt.load64(head + rt.offset_of(PackPlanHead, bindings))
-        let nt = rt.load64(head + rt.offset_of(PackPlanHead, text))
-        let nd = rt.load64(head + rt.offset_of(PackPlanHead, data))
-        let ni = rt.load64(head + rt.offset_of(PackPlanHead, imports))
-        let nf = rt.load64(head + rt.offset_of(PackPlanHead, fixups))
+    if pack_read(slot.channel, head, 152) {
+        let ng = rt.load64(head + 16)
+        let nb = rt.load64(head + 144)
+        let nt = rt.load64(head + 24)
+        let nd = rt.load64(head + 32)
+        let ni = rt.load64(head + 40)
+        let nf = rt.load64(head + 48)
         // Each count fits the plan, so none of the sums can wrap.
         let fits = ng <= n
             && nb <= n
             && ni <= n
             && nf <= n
+            && nt <= n
             && nd <= n
             && nt != 0
             && nd >= pack_slots()
-            && 200 + ng + nb + ni * 4 + nf * 4 + nd + (if pack_mac() { nt } else { 0 }) == n
-            && rt.load64(head + rt.offset_of(PackPlanHead, binding)) < nt
-            && rt.load64(head + rt.offset_of(PackPlanHead, start)) < nt
-            && rt.load64(head + rt.offset_of(PackPlanHead, prepare)) < nt
-            && pack_word(rt.load64(head + rt.offset_of(PackPlanHead, fact)), nd)
-            && pack_word(rt.load64(head + rt.offset_of(PackPlanHead, release)), nd)
-            && pack_page_aligned(rt.load64(head + rt.offset_of(PackPlanHead, text_file_offset)))
-            && rt.load64(head + rt.offset_of(PackPlanHead, text_padded)) >= nt
+            && 152 + ng + nb + ni * 4 + nf * 4 + nt + nd == n
+            && rt.load64(head + 56) < nt
+            && rt.load64(head + 64) < nt
+            && rt.load64(head + 104) < nt
+            && pack_word(rt.load64(head + 88), nd)
+            && pack_word(rt.load64(head + 96), nd)
         if fits {
             // The run reads the plan's head and lists. Only they stay outside the image.
-            let kept = n - nd - (if pack_mac() { nt } else { 0 })
+            let kept = n - nt - nd
             slot.plan = c.calloc(1, kept)
             if slot.plan != 0 {
                 slot.n = kept
                 let totals = rt.borrow_mut(PackHost, host)
                 totals.records = totals.records + kept
-                rt.copy(slot.plan, head, 200)
-                if pack_read(slot.channel, slot.plan + 200, kept - 200) {
-                    code = pack_map(
-                        host,
-                        p,
-                        nt,
-                        rt.load64(head + 160),
-                        nd,
-                    )
+                rt.copy(slot.plan, head, 152)
+                if pack_read(slot.channel, slot.plan + 152, kept - 152) {
+                    code = pack_map(host, p, nt, nd)
                 }
             }
         } else {
-            code = pack_skip(slot.channel, n - 200)
+            code = pack_skip(slot.channel, n - 152)
         }
     }
     code

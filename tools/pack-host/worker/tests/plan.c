@@ -1,7 +1,7 @@
 /* The worker maps each plan or refuses it with 11 before any write outside the image.
    The launch words are empty, so a mapped plan is refused later with 10, whose next byte
-   is the check: 10 for launch words that are not valid. The checked image is handed over
-   as the fifth descriptor, and its text is absent from the plan stream.
+   is the check: 10 for launch words that are not valid.
+   A socket cannot hold the text, so a refusal must take the whole plan first.
    ROWS is the number of rows in the compiler's function table. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -13,32 +13,24 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { SLOTS = ROWS*8, TEXT = 1<<18, DATA = SLOTS+64, TEXT_OFFSET = 4096, HEAD = 200 };
+enum { SLOTS = ROWS*8, TEXT = 1<<18, DATA = SLOTS+64, HEAD = 152 };
 enum { MAPPED = 10 | 10 << 8, REFUSED = 11 };
-enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, PREPARE, BINDINGS = 18, TEXT_FILE_OFFSET, TEXT_PADDED, IMAGE = 21 };
+enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, PREPARE, BINDINGS = 18 };
 static int pool;
 
 static uint64_t send_plan(const uint64_t *head, const uint32_t *fixes, size_t nf) {
-    const size_t n = HEAD+4*nf+DATA;
+    const size_t n = HEAD+4*nf+TEXT+DATA;
     uint8_t *raw = calloc(1,n+32+1);
     assert(raw);
     memcpy(raw,head,HEAD);
     memcpy(raw+HEAD,fixes,4*nf);
-    char image_name[] = "plan-image-XXXXXX";
-    int image = mkstemp(image_name);
-    assert(image >= 0);
-    assert(!ftruncate(image,TEXT_OFFSET+TEXT));
-    close(image);
-    image = open(image_name,O_RDONLY|O_CLOEXEC);
-    assert(image >= 0 && !unlink(image_name));
     int channel[2], other[2], scratch = open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     assert(scratch >= 0 && !socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,channel));
     assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,other));
-    const int fds[] = {channel[1],other[0],scratch,other[1],image};
+    const int fds[] = {channel[1],other[0],scratch,other[1]};
     uint64_t order[] = {1,0,n,1,0,0,0};
     union { struct cmsghdr align; char raw[CMSG_SPACE(sizeof fds)]; } control = {0};
     struct iovec part = {order,sizeof order};
@@ -49,7 +41,7 @@ static uint64_t send_plan(const uint64_t *head, const uint32_t *fixes, size_t nf
     c->cmsg_len = CMSG_LEN(sizeof fds);
     memcpy(CMSG_DATA(c),fds,sizeof fds);
     assert(sendmsg(pool,&message,MSG_NOSIGNAL) == sizeof order);
-    close(channel[1]), close(other[0]), close(other[1]), close(scratch), close(image);
+    close(channel[1]), close(other[0]), close(other[1]), close(scratch);
     assert(send(channel[0],raw,n+32+1,MSG_NOSIGNAL) == (ssize_t)(n+32+1));
     uint64_t code = 0;
     if (recv(channel[0],&code,8,MSG_WAITALL) != 8) code = UINT64_MAX;
@@ -83,10 +75,7 @@ int main(int argc, char **argv) {
     const struct timeval limit = {10,0};
     assert(!setsockopt(pool,SOL_SOCKET,SO_SNDTIMEO,&limit,sizeof limit));
 
-    uint64_t head[HEAD/8] = {
-        [NT]=TEXT,[ND]=DATA,[FACT]=SLOTS,[RELEASE]=DATA-8,
-        [TEXT_FILE_OFFSET]=TEXT_OFFSET,[TEXT_PADDED]=TEXT,
-    };
+    uint64_t head[HEAD/8] = {[NT]=TEXT,[ND]=DATA,[FACT]=SLOTS,[RELEASE]=DATA-8};
     const uint32_t fixes[] = {SLOTS,DATA-8};
     expect(head,fixes,0,MAPPED,"no fixups",0);
     head[NF] = 2;
