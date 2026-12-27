@@ -1,0 +1,876 @@
+// BLAKE3 in the default, keyed and key-derivation modes, over borrowed input.
+// A chunk's or parent's output stays pending until more input proves that it is
+// not the root. Whole subtrees go through an eight-lane kernel.
+pub opaque type Hasher {
+    key: Inline[u32, 8],
+    flags: u32,
+    cv: Inline[u32, 8],
+    pending: Inline[u64, 8],
+    used: u64,
+    block: u64,
+    chunk: u64,
+    depth: u64,
+    stack: Inline[Inline[u32, 8], 54]
+}
+
+// What a chunk or a parent compresses last: as the root it gives any number of
+// output bytes, otherwise one chaining value.
+type Node {
+    cv: Inline[u32, 8],
+    words: Inline[u64, 8],
+    counter: u64,
+    len: u32,
+    flags: u32
+}
+
+const IV: Inline[
+    u32,
+    8,
+] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+const CHUNK_START: u32 = 1
+
+const CHUNK_END: u32 = 2
+
+const PARENT: u32 = 4
+
+const ROOT: u32 = 8
+
+const KEYED: u32 = 16
+
+const DERIVE_CONTEXT: u32 = 32
+
+const DERIVE_MATERIAL: u32 = 64
+
+const EMPTY: Inline[Inline[u32, 8], 54] = [[0; 8]; 54]
+
+const CHUNK: u64 = 1024
+
+// The most chunks one subtree takes, which bounds the kernel's frame.
+const SPAN: u64 = 1024
+
+fn begin(key: Inline[u32, 8], flags: u32) -> Hasher noalloc {
+    Hasher(
+        key,
+        flags,
+        cv: key,
+        pending: [0; 8],
+        used: 0,
+        block: 0,
+        chunk: 0,
+        depth: 0,
+        stack: EMPTY,
+    )
+}
+
+/// Start an unkeyed hash. Alloc: none. Cost: O(1).
+pub fn init() -> Hasher noalloc {
+    begin(IV, 0)
+}
+
+/// Start a keyed hash. Alloc: none. Cost: O(1).
+pub fn init_keyed(key: Inline[u8, 32]) -> Hasher noalloc {
+    let mut words: Inline[u32, 8] = [0; 8]
+    for i in 0 .. 8u64 {
+        words[i] = inline.word_le(key, i * 4)
+    }
+    begin(words, KEYED)
+}
+
+/// Start deriving a key from the material that follows, for a hardcoded and
+/// globally unique `context`. Alloc: none. Cost: O(len context).
+pub fn init_derive_key(context: Bytes) -> Hasher noalloc {
+    let mut h = begin(IV, DERIVE_CONTEXT)
+    update(mut h, context)
+    begin(chain(root(h), ROOT), DERIVE_MATERIAL)
+}
+
+/// The BLAKE3 hash of `input`. Alloc: none. Cost: O(len input).
+/// Ex: `blake3.hash(b"abc")`.
+pub fn hash(input: Bytes) -> Inline[u8, 32] noalloc {
+    let mut h = init()
+    update(mut h, input)
+    finalize(h)
+}
+
+/// Append `input`. Alloc: none; retains no input view. Cost: O(len input).
+pub fn update(mut h: Hasher, input: Bytes) noalloc {
+    let n = list.len(input)
+    if h.used > 0 && n <= 64 - h.used {
+        fill(mut h.pending, h.used, input, 0, n)
+        h.used += n
+        return
+    }
+    let mut at = 0u64
+    let open = h.block * 64 + h.used
+    if open > 0 {
+        at = order.min(n, CHUNK - open)
+        absorb(mut h, input, 0, at)
+        if at == n {
+            return
+        }
+        let cv = chain(tip(h), 0)
+        push(mut h, cv, h.chunk)
+        h.chunk += 1
+        h.cv = h.key
+        h.pending = [0; 8]
+        h.used = 0
+        h.block = 0
+    }
+    while n - at > CHUNK limit n / CHUNK {
+        let high: u64 = int.widen(int.leading_zeros((n - at) / CHUNK))
+        let mut size = order.min(SPAN, 1 << (63 - high))
+        if h.chunk != 0 {
+            let low: u64 = int.widen(int.trailing_zeros(h.chunk))
+            size = order.min(size, 1 << low)
+        }
+        if size == 1 {
+            let mut cv = h.key
+            blocks(mut cv, input, at, 0, 16, h.chunk, h.flags)
+            push(mut h, cv, h.chunk)
+        } else {
+            let mut left = h.key
+            let mut right = h.key
+            subtree(mut left, mut right, input, at, h.chunk, size, h.flags)
+            push(mut h, left, h.chunk)
+            push(mut h, right, h.chunk + size / 2)
+        }
+        h.chunk += size
+        at += size * CHUNK
+    }
+    if at < n {
+        absorb(mut h, input, at, n)
+        settle(mut h, h.chunk)
+    }
+}
+
+/// The 32-byte hash of what was appended; `h` may take more input after.
+/// Alloc: none. Cost: O(1).
+pub fn finalize(h: Hasher) -> Inline[u8, 32] noalloc {
+    let node = root(h)
+    let rows = compress(node.cv, words4(node.words), node.counter, node.len, node.flags | ROOT)
+    let mut out: Inline[u8, 32] = [0; 32]
+    for i in 0 .. 2u64 {
+        let row: Simd[u8, 16] = simd.cast(rows[i])
+        inline.set_lanes(mut out, i * 16, row)
+    }
+    out
+}
+
+/// Overwrite all of `out` with the extended output from byte `seek` on; `h` may
+/// take more input after. Alloc: none. Cost: O(len out).
+pub fn finalize_seek(h: Hasher, seek: u64, mut out: Bytes) noalloc {
+    let node = root(h)
+    let n = list.len(out)
+    let mut skip = seek % 64
+    let mut counter = seek / 64
+    let mut at = 0u64
+    while at < n limit n {
+        let rows = compress(node.cv, words4(node.words), counter, node.len, node.flags | ROOT)
+        if skip == 0 && n - at >= 64 {
+            for i in 0 .. 4u64 {
+                let row: Simd[u8, 16] = simd.cast(rows[i])
+                list.set_lanes(mut out, at + i * 16, row)
+            }
+            at += 64
+            counter = int.wrapping_add(counter, 1)
+            continue
+        }
+        let mut octets: Inline[u8, 64] = [0; 64]
+        for i in 0 .. 4u64 {
+            let row: Simd[u8, 16] = simd.cast(rows[i])
+            inline.set_lanes(mut octets, i * 16, row)
+        }
+        let count = order.min(64 - skip, n - at)
+        for i in 0 .. count {
+            out[at + i] = octets[skip + i]
+        }
+        at += count
+        counter = int.wrapping_add(counter, 1)
+        skip = 0
+    }
+}
+
+// Appends input[lo,hi) to the open chunk, which has room for it. The chunk's
+// last block stays pending even when full.
+fn absorb(mut h: Hasher, input: Bytes, lo: u64, hi: u64) noalloc {
+    let mut at = lo
+    if h.used > 0 {
+        let part = order.min(hi - lo, 64 - h.used)
+        fill(mut h.pending, h.used, input, lo, part)
+        h.used += part
+        at += part
+        if at == hi {
+            return
+        }
+        let start = if h.block == 0 {
+            CHUNK_START
+        } else {
+            0
+        }
+        h
+            .cv = chain(
+            Node(cv: h.cv, words: h.pending, counter: h.chunk, len: 64, flags: h.flags | start),
+            0,
+        )
+        h.block += 1
+        h.pending = [0; 8]
+    }
+    let whole = (hi - at - 1) / 64
+    blocks(mut h.cv, input, at, h.block, whole, h.chunk, h.flags)
+    h.block += whole
+    at += whole * 64
+    h.used = hi - at
+    fill(mut h.pending, 0, input, at, h.used)
+}
+
+// `pending` holds the open block's bytes as little-endian words, zero from
+// `used` on.
+fn fill(mut pending: Inline[u64, 8], used: u64, b: Bytes, from: u64, count: u64) noalloc {
+    let mut at = 0u64
+    while used == 0 && count - at >= 16 limit 4 {
+        let row: Simd[u8, 16] = list.lanes(b, from + at)
+        let pair: Simd[u64, 2] = simd.cast(row)
+        inline.set_lanes(mut pending, at / 8, pair)
+        at += 16
+    }
+    while count - at >= 8 limit 8 {
+        put(mut pending, used + at, list.word_le(b, from + at))
+        at += 8
+    }
+    if at < count {
+        put(mut pending, used + at, short(b, from + at, count - at))
+    }
+}
+
+fn put(mut pending: Inline[u64, 8], at: u64, x: u64) noalloc {
+    let shift = at % 8 * 8
+    pending[at / 8] |= x << shift
+    if shift != 0 && at < 56 {
+        pending[at / 8 + 1] |= x >> (64 - shift)
+    }
+}
+
+// The one to seven bytes at `at` as a little-endian word, read as overlapping parts.
+fn short(b: Bytes, at: u64, count: u64) -> u64 noalloc {
+    if count >= 4 {
+        let low: u32 = list.word_le(b, at)
+        let high: u32 = list.word_le(b, at + count - 4)
+        let low: u64 = int.widen(low)
+        let high: u64 = int.widen(high)
+        return low | high << ((count - 4) * 8)
+    }
+    let first: u64 = int.widen(b[at])
+    let middle: u64 = int.widen(b[at + count / 2])
+    let last: u64 = int.widen(b[at + count - 1])
+    first | middle << (count / 2 * 8) | last << ((count - 1) * 8)
+}
+
+// Joins complete subtrees until the stack holds one value per set bit of
+// `chunks`, the number of chunks it covers.
+fn settle(mut h: Hasher, chunks: u64) noalloc {
+    let keep: u64 = int.widen(int.count_ones(chunks))
+    while h.depth > keep limit 54 {
+        h.depth -= 1
+        let cv = chain(join(h, h.stack[h.depth - 1], h.stack[h.depth]), 0)
+        h.stack[h.depth - 1] = cv
+    }
+}
+
+// Appends the value of a subtree that follows `before` whole chunks. Joining it
+// waits for more input, as it may be the root's child.
+fn push(mut h: Hasher, cv: Inline[u32, 8], before: u64) noalloc {
+    settle(mut h, before)
+    h.stack[h.depth] = cv
+    h.depth += 1
+}
+
+fn join(h: Hasher, left: Inline[u32, 8], right: Inline[u32, 8]) -> Node noalloc {
+    let mut words: Inline[u64, 8] = [0; 8]
+    for i in 0 .. 4u64 {
+        words[i] = word(left, i * 2)
+        words[i + 4] = word(right, i * 2)
+    }
+    Node(cv: h.key, words, counter: 0, len: 64, flags: h.flags | PARENT)
+}
+
+fn word(cv: Inline[u32, 8], at: u64) -> u64 noalloc {
+    let low: u64 = int.widen(cv[at])
+    let high: u64 = int.widen(cv[at + 1])
+    low | high << 32
+}
+
+// The open chunk's last block.
+fn tip(h: Hasher) -> Node noalloc {
+    let start = if h.block == 0 {
+        CHUNK_START
+    } else {
+        0
+    }
+    Node(
+        cv: h.cv,
+        words: h.pending,
+        counter: h.chunk,
+        len: int.truncate(h.used),
+        flags: h.flags | start | CHUNK_END,
+    )
+}
+
+fn root(h: Hasher) -> Node noalloc {
+    let mut depth = h.depth
+    let mut node = tip(h)
+    if h.used == 0 && depth > 0 {
+        depth -= 2
+        node = join(h, h.stack[depth], h.stack[depth + 1])
+    }
+    for i in 0 .. depth {
+        node = join(h, h.stack[depth - 1 - i], chain(node, 0))
+    }
+    node
+}
+
+fn words4(words: Inline[u64, 8]) -> Inline[Simd[u32, 4], 4] noalloc {
+    let mut m: Inline[Simd[u32, 4], 4] = [simd.splat(0); 4]
+    for i in 0 .. 4u64 {
+        let pair: Simd[u64, 2] = inline.lanes(words, i * 2)
+        m[i] = simd.cast(pair)
+    }
+    m
+}
+
+fn chain(node: Node, flags: u32) -> Inline[u32, 8] noalloc {
+    let mut cv: Inline[u32, 8] = [0; 8]
+    let rows = compress(node.cv, words4(node.words), node.counter, node.len, node.flags | flags)
+    inline.set_lanes(mut cv, 0, rows[0])
+    inline.set_lanes(mut cv, 4, rows[1])
+    cv
+}
+
+// Compresses `count` whole blocks of one chunk, whose block `first` is at `at`.
+fn blocks(
+    mut cv: Inline[u32, 8],
+    input: Bytes,
+    at: u64,
+    first: u64,
+    count: u64,
+    chunk: u64,
+    flags: u32,
+) noalloc {
+    for i in first .. first + count {
+        let mut m: Inline[Simd[u32, 4], 4] = [simd.splat(0); 4]
+        for j in 0 .. 4u64 {
+            let row: Simd[u8, 16] = list.lanes(input, at + (i - first) * 64 + j * 16)
+            m[j] = simd.cast(row)
+        }
+        let start = if i == 0 {
+            CHUNK_START
+        } else {
+            0
+        }
+        let end = if i == 15 {
+            CHUNK_END
+        } else {
+            0
+        }
+        let rows = compress(cv, m, chunk, 64, flags | start | end)
+        inline.set_lanes(mut cv, 0, rows[0])
+        inline.set_lanes(mut cv, 4, rows[1])
+    }
+}
+
+fn row16(x: Simd[u32, 4]) -> Simd[u32, 4] noalloc {
+    let b: Simd[u8, 16] = simd.cast(x)
+    simd.cast(simd.shuffle(b, b, [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13]))
+}
+
+fn row8(x: Simd[u32, 4]) -> Simd[u32, 4] noalloc {
+    let b: Simd[u8, 16] = simd.cast(x)
+    simd.cast(simd.shuffle(b, b, [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12]))
+}
+
+// One block over the four rows of the state. `x` to `w` are the message words in
+// the order the round mixes them.
+fn compress(
+    cv: Inline[u32, 8],
+    m: Inline[Simd[u32, 4], 4],
+    counter: u64,
+    len: u32,
+    flags: u32,
+) -> Inline[Simd[u32, 4], 4] noalloc {
+    let first: Simd[u32, 4] = inline.lanes(cv, 0)
+    let second: Simd[u32, 4] = inline.lanes(cv, 4)
+    let mut a = first
+    let mut b = second
+    let mut c: Simd[u32, 4] = simd.from([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a])
+    let mut d: Simd[
+        u32,
+        4,
+    ] = simd.from([int.truncate(counter), int.truncate(counter >> 32), len, flags])
+    let m0 = simd.shuffle(m[0], m[0], [0, 2, 1, 3])
+    let m1 = simd.shuffle(m[1], m[1], [0, 2, 1, 3])
+    let m2 = simd.shuffle(m[2], m[2], [0, 2, 1, 3])
+    let m3 = simd.shuffle(m[3], m[3], [2, 0, 3, 1])
+    let mut x = simd.shuffle(m0, m1, [0, 1, 4, 5])
+    let mut y = simd.shuffle(m0, m1, [2, 3, 6, 7])
+    let evens = simd.shuffle(m2, m3, [0, 1, 4, 5])
+    let odds = simd.shuffle(m2, m3, [2, 3, 6, 7])
+    let mut z = simd.shuffle(evens, evens, [2, 0, 1, 3])
+    let mut w = simd.shuffle(odds, odds, [2, 0, 1, 3])
+    for _ in 0 .. 7u64 {
+        a = simd.wrapping_add(simd.wrapping_add(a, x), b)
+        d = row16(d ^ a)
+        c = simd.wrapping_add(c, d)
+        b = b ^ c
+        b = (b >> 12) | (b << 20)
+        a = simd.wrapping_add(simd.wrapping_add(a, y), b)
+        d = row8(d ^ a)
+        c = simd.wrapping_add(c, d)
+        b = b ^ c
+        b = (b >> 7) | (b << 25)
+        a = simd.shuffle(a, a, [3, 0, 1, 2])
+        d = simd.shuffle(d, d, [2, 3, 0, 1])
+        c = simd.shuffle(c, c, [1, 2, 3, 0])
+        a = simd.wrapping_add(simd.wrapping_add(a, z), b)
+        d = row16(d ^ a)
+        c = simd.wrapping_add(c, d)
+        b = b ^ c
+        b = (b >> 12) | (b << 20)
+        a = simd.wrapping_add(simd.wrapping_add(a, w), b)
+        d = row8(d ^ a)
+        c = simd.wrapping_add(c, d)
+        b = b ^ c
+        b = (b >> 7) | (b << 25)
+        a = simd.shuffle(a, a, [1, 2, 3, 0])
+        d = simd.shuffle(d, d, [2, 3, 0, 1])
+        c = simd.shuffle(c, c, [3, 0, 1, 2])
+        let xy = simd.shuffle(x, y, [0, 4, 1, 5])
+        let xy2 = simd.shuffle(x, y, [2, 6, 3, 7])
+        let zw2 = simd.shuffle(z, w, [2, 6, 3, 7])
+        let wy = simd.shuffle(w, y, [0, 4, 1, 5])
+        let wy2 = simd.shuffle(w, y, [2, 6, 3, 7])
+        let wyz = simd.shuffle(wy2, z, [0, 1, 4, 5])
+        y = simd.shuffle(
+            simd.shuffle(x, x, [3, 0, 1, 2]),
+            simd.shuffle(zw2, zw2, [0, 3, 1, 2]),
+            [0, 4, 1, 5],
+        )
+        x = simd.shuffle(xy, simd.shuffle(xy2, xy2, [0, 1, 3, 0]), [2, 3, 6, 7])
+        z = simd.shuffle(wy, simd.shuffle(zw2, wy, [2, 6, 3, 7]), [0, 1, 4, 5])
+        w = simd.shuffle(wyz, wyz, [3, 0, 1, 2])
+    }
+    [a ^ c, b ^ d, c ^ first, d ^ second]
+}
+
+fn wide16(x: Simd[u32, 8]) -> Simd[u32, 8] noalloc {
+    let b: Simd[u8, 32] = simd.cast(x)
+    simd
+        .cast(simd.shuffle(
+        b,
+        b,
+        [
+            2,
+            3,
+            0,
+            1,
+            6,
+            7,
+            4,
+            5,
+            10,
+            11,
+            8,
+            9,
+            14,
+            15,
+            12,
+            13,
+            18,
+            19,
+            16,
+            17,
+            22,
+            23,
+            20,
+            21,
+            26,
+            27,
+            24,
+            25,
+            30,
+            31,
+            28,
+            29,
+        ],
+    ))
+}
+
+fn wide8(x: Simd[u32, 8]) -> Simd[u32, 8] noalloc {
+    let b: Simd[u8, 32] = simd.cast(x)
+    simd
+        .cast(simd.shuffle(
+        b,
+        b,
+        [
+            1,
+            2,
+            3,
+            0,
+            5,
+            6,
+            7,
+            4,
+            9,
+            10,
+            11,
+            8,
+            13,
+            14,
+            15,
+            12,
+            17,
+            18,
+            19,
+            16,
+            21,
+            22,
+            23,
+            20,
+            25,
+            26,
+            27,
+            24,
+            29,
+            30,
+            31,
+            28,
+        ],
+    ))
+}
+
+// One block in each of eight lanes, whose word i is lane by lane in m[i].
+// `s` must stay a parameter: rows a and c then live in memory, and the loop has
+// registers for the rest.
+fn compress8(
+    mut h: Inline[Simd[u32, 8], 8],
+    mut m: Inline[Simd[u32, 8], 16],
+    mut s: Inline[Simd[u32, 8], 16],
+) noalloc {
+    let mut v4 = s[4]
+    let mut v5 = s[5]
+    let mut v6 = s[6]
+    let mut v7 = s[7]
+    let mut v12 = s[12]
+    let mut v13 = s[13]
+    let mut v14 = s[14]
+    let mut v15 = s[15]
+    for _ in 0 .. 7u64 {
+        let a = simd.wrapping_add(simd.wrapping_add(s[0], m[0]), v4)
+        let d = wide16(v12 ^ a)
+        let c = simd.wrapping_add(s[8], d)
+        let t = v4 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[1]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[0] = a
+        v4 = (t >> 7) | (t << 25)
+        s[8] = c
+        v12 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[1], m[2]), v5)
+        let d = wide16(v13 ^ a)
+        let c = simd.wrapping_add(s[9], d)
+        let t = v5 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[3]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[1] = a
+        v5 = (t >> 7) | (t << 25)
+        s[9] = c
+        v13 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[2], m[4]), v6)
+        let d = wide16(v14 ^ a)
+        let c = simd.wrapping_add(s[10], d)
+        let t = v6 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[5]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[2] = a
+        v6 = (t >> 7) | (t << 25)
+        s[10] = c
+        v14 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[3], m[6]), v7)
+        let d = wide16(v15 ^ a)
+        let c = simd.wrapping_add(s[11], d)
+        let t = v7 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[7]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[3] = a
+        v7 = (t >> 7) | (t << 25)
+        s[11] = c
+        v15 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[0], m[8]), v5)
+        let d = wide16(v15 ^ a)
+        let c = simd.wrapping_add(s[10], d)
+        let t = v5 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[9]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[0] = a
+        v5 = (t >> 7) | (t << 25)
+        s[10] = c
+        v15 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[1], m[10]), v6)
+        let d = wide16(v12 ^ a)
+        let c = simd.wrapping_add(s[11], d)
+        let t = v6 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[11]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[1] = a
+        v6 = (t >> 7) | (t << 25)
+        s[11] = c
+        v12 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[2], m[12]), v7)
+        let d = wide16(v13 ^ a)
+        let c = simd.wrapping_add(s[8], d)
+        let t = v7 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[13]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[2] = a
+        v7 = (t >> 7) | (t << 25)
+        s[8] = c
+        v13 = d
+        let a = simd.wrapping_add(simd.wrapping_add(s[3], m[14]), v4)
+        let d = wide16(v14 ^ a)
+        let c = simd.wrapping_add(s[9], d)
+        let t = v4 ^ c
+        let b = (t >> 12) | (t << 20)
+        let a = simd.wrapping_add(simd.wrapping_add(a, m[15]), b)
+        let d = wide8(d ^ a)
+        let c = simd.wrapping_add(c, d)
+        let t = b ^ c
+        s[3] = a
+        v4 = (t >> 7) | (t << 25)
+        s[9] = c
+        v14 = d
+        let h0 = m[0]
+        m[0] = m[2]
+        m[2] = m[3]
+        m[3] = m[10]
+        m[10] = m[12]
+        m[12] = m[9]
+        m[9] = m[11]
+        m[11] = m[5]
+        m[5] = h0
+        let h1 = m[1]
+        m[1] = m[6]
+        m[6] = m[4]
+        m[4] = m[7]
+        m[7] = m[13]
+        m[13] = m[14]
+        m[14] = m[15]
+        m[15] = m[8]
+        m[8] = h1
+    }
+    h[0] = s[0] ^ s[8]
+    h[1] = s[1] ^ s[9]
+    h[2] = s[2] ^ s[10]
+    h[3] = s[3] ^ s[11]
+    h[4] = v4 ^ v12
+    h[5] = v5 ^ v13
+    h[6] = v6 ^ v14
+    h[7] = v7 ^ v15
+}
+
+fn enter8(
+    h: Inline[Simd[u32, 8], 8],
+    mut s: Inline[Simd[u32, 8], 16],
+    low: Simd[u32, 8],
+    high: Simd[u32, 8],
+    flags: u32,
+) noalloc {
+    for i in 0 .. 8u64 {
+        s[i] = h[i]
+    }
+    s[8] = simd.splat(0x6a09e667)
+    s[9] = simd.splat(0xbb67ae85)
+    s[10] = simd.splat(0x3c6ef372)
+    s[11] = simd.splat(0xa54ff53a)
+    s[12] = low
+    s[13] = high
+    s[14] = simd.splat(64)
+    s[15] = simd.splat(flags)
+}
+
+// Reads the block at `at` of eight chunks. Lanes four to seven start at `spread`.
+fn load8(b: Bytes, at: u64, spread: u64, mut m: Inline[Simd[u32, 8], 16]) noalloc {
+    for side in 0 .. 2u64 {
+        let half = side * 32
+        let r0: Simd[u8, 32] = list.lanes(b, at + half + 0)
+        let r1: Simd[u8, 32] = list.lanes(b, at + half + 1024)
+        let r2: Simd[u8, 32] = list.lanes(b, at + half + 2048)
+        let r3: Simd[u8, 32] = list.lanes(b, at + half + 3072)
+        let r4: Simd[u8, 32] = list.lanes(b, at + half + spread + 0)
+        let r5: Simd[u8, 32] = list.lanes(b, at + half + spread + 1024)
+        let r6: Simd[u8, 32] = list.lanes(b, at + half + spread + 2048)
+        let r7: Simd[u8, 32] = list.lanes(b, at + half + spread + 3072)
+        let a0: Simd[u32, 8] = simd.cast(r0)
+        let a1: Simd[u32, 8] = simd.cast(r1)
+        let a2: Simd[u32, 8] = simd.cast(r2)
+        let a3: Simd[u32, 8] = simd.cast(r3)
+        let a4: Simd[u32, 8] = simd.cast(r4)
+        let a5: Simd[u32, 8] = simd.cast(r5)
+        let a6: Simd[u32, 8] = simd.cast(r6)
+        let a7: Simd[u32, 8] = simd.cast(r7)
+        let b0 = simd.shuffle(a0, a1, [0, 8, 1, 9, 4, 12, 5, 13])
+        let b1 = simd.shuffle(a0, a1, [2, 10, 3, 11, 6, 14, 7, 15])
+        let b2 = simd.shuffle(a2, a3, [0, 8, 1, 9, 4, 12, 5, 13])
+        let b3 = simd.shuffle(a2, a3, [2, 10, 3, 11, 6, 14, 7, 15])
+        let b4 = simd.shuffle(a4, a5, [0, 8, 1, 9, 4, 12, 5, 13])
+        let b5 = simd.shuffle(a4, a5, [2, 10, 3, 11, 6, 14, 7, 15])
+        let b6 = simd.shuffle(a6, a7, [0, 8, 1, 9, 4, 12, 5, 13])
+        let b7 = simd.shuffle(a6, a7, [2, 10, 3, 11, 6, 14, 7, 15])
+        let c0 = simd.shuffle(b0, b2, [0, 1, 8, 9, 4, 5, 12, 13])
+        let c2 = simd.shuffle(b0, b2, [2, 3, 10, 11, 6, 7, 14, 15])
+        let c1 = simd.shuffle(b1, b3, [0, 1, 8, 9, 4, 5, 12, 13])
+        let c3 = simd.shuffle(b1, b3, [2, 3, 10, 11, 6, 7, 14, 15])
+        let c4 = simd.shuffle(b4, b6, [0, 1, 8, 9, 4, 5, 12, 13])
+        let c6 = simd.shuffle(b4, b6, [2, 3, 10, 11, 6, 7, 14, 15])
+        let c5 = simd.shuffle(b5, b7, [0, 1, 8, 9, 4, 5, 12, 13])
+        let c7 = simd.shuffle(b5, b7, [2, 3, 10, 11, 6, 7, 14, 15])
+        m[half / 4 + 0] = simd.shuffle(c0, c4, [0, 1, 2, 3, 8, 9, 10, 11])
+        m[half / 4 + 4] = simd.shuffle(c0, c4, [4, 5, 6, 7, 12, 13, 14, 15])
+        m[half / 4 + 1] = simd.shuffle(c2, c6, [0, 1, 2, 3, 8, 9, 10, 11])
+        m[half / 4 + 5] = simd.shuffle(c2, c6, [4, 5, 6, 7, 12, 13, 14, 15])
+        m[half / 4 + 2] = simd.shuffle(c1, c5, [0, 1, 2, 3, 8, 9, 10, 11])
+        m[half / 4 + 6] = simd.shuffle(c1, c5, [4, 5, 6, 7, 12, 13, 14, 15])
+        m[half / 4 + 3] = simd.shuffle(c3, c7, [0, 1, 2, 3, 8, 9, 10, 11])
+        m[half / 4 + 7] = simd.shuffle(c3, c7, [4, 5, 6, 7, 12, 13, 14, 15])
+    }
+}
+
+// The chaining values of the chunks from number `chunk` on: eight, or with a
+// `spread` of zero the same four twice.
+fn chunks8(
+    mut h: Inline[Simd[u32, 8], 8],
+    key: Inline[u32, 8],
+    input: Bytes,
+    at: u64,
+    spread: u64,
+    chunk: u64,
+    flags: u32,
+) noalloc {
+    let b = list.slice(input, at, at + 4 * CHUNK + spread)
+    let mut lows: Inline[u32, 8] = [0; 8]
+    let mut highs: Inline[u32, 8] = [0; 8]
+    for i in 0 .. 8u64 {
+        h[i] = simd.splat(key[i])
+        let number = chunk
+            + (
+                if spread == 0 {
+                    i % 4
+                } else {
+                    i
+                }
+            )
+        lows[i] = int.truncate(number)
+        highs[i] = int.truncate(number >> 32)
+    }
+    let low: Simd[u32, 8] = simd.from(lows)
+    let high: Simd[u32, 8] = simd.from(highs)
+    let mut m: Inline[Simd[u32, 8], 16] = [low; 16]
+    let mut s: Inline[Simd[u32, 8], 16] = [low; 16]
+    for i in 0 .. 16u64 {
+        load8(b, i * 64, spread, mut m)
+        let edge = if i == 0 {
+            CHUNK_START
+        } else if i == 15 {
+            CHUNK_END
+        } else {
+            0
+        }
+        enter8(h, mut s, low, high, flags | edge)
+        compress8(mut h, mut m, mut s)
+    }
+}
+
+// Parents of neighbouring lanes: those of `left` in lanes zero to three, then
+// those of `h`, which gets the result.
+fn parents8(
+    left: Inline[Simd[u32, 8], 8],
+    mut h: Inline[Simd[u32, 8], 8],
+    key: Inline[u32, 8],
+    flags: u32,
+) noalloc {
+    let zero: Simd[u32, 8] = simd.splat(0)
+    let mut m: Inline[Simd[u32, 8], 16] = [zero; 16]
+    let mut s: Inline[Simd[u32, 8], 16] = [zero; 16]
+    for i in 0 .. 8u64 {
+        m[i] = simd.shuffle(left[i], h[i], [0, 2, 4, 6, 8, 10, 12, 14])
+        m[i + 8] = simd.shuffle(left[i], h[i], [1, 3, 5, 7, 9, 11, 13, 15])
+        h[i] = simd.splat(key[i])
+    }
+    enter8(h, mut s, zero, zero, flags | PARENT)
+    compress8(mut h, mut m, mut s)
+}
+
+// The values of both halves of a subtree of `size` chunks, a power of two from 2
+// to SPAN. `left` and `right` hold the key on entry.
+fn subtree(
+    mut left: Inline[u32, 8],
+    mut right: Inline[u32, 8],
+    input: Bytes,
+    at: u64,
+    chunk: u64,
+    size: u64,
+    flags: u32,
+) noalloc {
+    if size == 2 {
+        blocks(mut left, input, at, 0, 16, chunk, flags)
+        blocks(mut right, input, at + CHUNK, 0, 16, chunk + 1, flags)
+        return
+    }
+    let key = left
+    let mut h: Inline[Simd[u32, 8], 8] = [simd.splat(0); 8]
+    if size == 4 {
+        chunks8(mut h, key, input, at, 0, chunk, flags)
+    } else {
+        let mut held: Inline[Inline[Simd[u32, 8], 8], 7] = [h; 7]
+        for i in 0 .. size / 8 {
+            chunks8(mut h, key, input, at + i * 8 * CHUNK, 4 * CHUNK, chunk + i * 8, flags)
+            let mut level = 0u64
+            while (i >> level) & 1 == 1 limit 7 {
+                parents8(held[level], mut h, key, flags)
+                level += 1
+            }
+            if level < 7 {
+                held[level] = h
+            }
+        }
+        let lanes = h
+        parents8(lanes, mut h, key, flags)
+    }
+    let lanes = h
+    parents8(lanes, mut h, key, flags)
+    for i in 0 .. 8u64 {
+        let mut lane: Inline[u32, 8] = [0; 8]
+        inline.set_lanes(mut lane, 0, h[i])
+        left[i] = lane[0]
+        right[i] = lane[1]
+    }
+}
