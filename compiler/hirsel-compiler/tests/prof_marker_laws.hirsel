@@ -87,9 +87,12 @@ fn pm_run(source: String, markers: bool) -> RnRan {
 
 // The linked code and data of `source`'s ordinary build.
 fn pm_image(source: String) -> (Bytes, Bytes) {
-    let (m, c) = pm_checked(source, false)
+    pm_link(native.session(), source, false)
+}
+
+fn pm_link(take session: native.Session, source: String, markers: bool) -> (Bytes, Bytes) {
+    let (m, c) = pm_checked(source, markers)
     let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
-    let mut session = native.session()
     let data = match native.standalone_link(mut session, m, c, grants) {
         Ok(take data) => data,
         Error(why) => fail(why),
@@ -99,6 +102,40 @@ fn pm_image(source: String) -> (Bytes, Bytes) {
     }
     (take data, clone(link.image))
 }
+
+// Forwards results, lowers bodies ahead of the walk, grows lists, loops and guards.
+const PM_REPORTED: String =
+    #|type Wide { a: u64, b: u64, c: u64 }
+    #|fn produce(x: u64, y: u64, z: u64) -> Wide { return Wide(a: x, b: y, c: z) }
+    #|fn wrap(x: u64, y: u64, z: u64) -> u64 {
+    #|    let old = produce(x, y, z)
+    #|    let mut w = old
+    #|    w.a = w.a + 10
+    #|    return w.a + w.b + w.c
+    #|}
+    #|fn seek(xs: List[u64], start: u64, end: u64) -> Option[u64] {
+    #|    let mut i = start
+    #|    while i < end {
+    #|        if xs[i] == 9 { return Some(i) }
+    #|        i += 1
+    #|    }
+    #|    None
+    #|}
+    #|fn squares(n: u64) -> List[u64] {
+    #|    let mut out: List[u64] = []
+    #|    for i in 0u64 .. n { list.push(mut out, i * i) }
+    #|    out
+    #|}
+    #|pub fn main(t: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    #|    let xs = squares(8)
+    #|    let twin = clone(xs)
+    #|    let mut n = wrap(1, 2, 3) + list.len(twin)
+    #|    if prof.enabled() { prof.mark(1, 2, 3, 4, 5, 6, n) }
+    #|    if let Some(at) = seek(xs, 0, list.len(xs)) { n += at + xs[at] }
+    #|    let _ = stdout.write(out, "\(n)")
+    #|    Ok(())
+    #|}
+    #|
 
 @test
 fn marker_guards_run_only_in_the_diagnostic_build_and_off_the_step_account() -> Result[(), ()] {
@@ -140,6 +177,87 @@ fn an_ordinary_build_matches_the_program_without_its_guards() -> Result[(), ()] 
     stripped = swap(stripped, "n }\n    let _", "n  \n    let _")
     assert(stripped != PM_GUARDED && pm_image(PM_GUARDED) == pm_image(stripped))
     Ok(())
+}
+
+@test
+fn reports_never_change_the_code_an_ordinary_or_diagnostic_build_links() {
+    let guard = "if prof.enabled() { prof.mark(1, 2, 3, 4, 5, 6, n) }"
+    let unguarded = pm_blank(PM_REPORTED, guard)
+    let mut plain: List[(Bytes, Bytes)] = []
+    for source in [PM_REPORTED, unguarded] {
+        for markers in [false, true] {
+            let want = pm_link(native.one_shot(), source, markers)
+            for (evidence, frames) in [(true, false), (false, true), (true, true)] {
+                let mut s = native.one_shot()
+                native.configure_reports(mut s, evidence, frames)
+                assert(pm_link(take s, source, markers) == want, "\(markers) \(evidence) \(frames)")
+            }
+            list.push(mut plain, take want)
+        }
+    }
+    // Markers change only the guards that run.
+    assert(plain[0].1 != plain[1].1)
+    assert(plain[0] == plain[2] && plain[2] == plain[3])
+}
+
+// `outer` is lowered before the walk, and `step` once more for the loop that calls it. Both hold
+// a call refused inside embedded bodies, at depths that `main` does not reach.
+const PM_NESTED: String =
+    #|fn deep(n: u64) -> u64 {
+    #|    if n == 0 { return 0 }
+    #|    1 + deep(n - 1)
+    #|}
+    #|fn inner(n: u64) -> u64 { deep(n) + 1 }
+    #|fn middle(n: u64) -> u64 { inner(n) + 2 }
+    #|fn one(n: u64) -> u64 { n + 1 }
+    #|fn outer(x: u64, y: u64, z: u64) -> u64 {
+    #|    if x == 9 { return outer(y, z, x) }
+    #|    middle(x) + y + z
+    #|}
+    #|fn step(mut p: u64, n: u64) -> u64 {
+    #|    if n == 0 { return middle(p) }
+    #|    step(mut p, n - 1)
+    #|}
+    #|fn all(mut p: u64, n: u64) -> u64 {
+    #|    let mut total = 0u64
+    #|    for _ in 0u64 .. n { total += step(mut p, 2) }
+    #|    total
+    #|}
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let mut p = 3u64
+    #|    assert(one(outer(3, 1, 2)) == 10)
+    #|    assert(all(mut p, 2) > 0)
+    #|    Ok(())
+    #|}
+    #|
+
+@test
+fn a_refused_call_is_reported_where_it_lies_in_the_function_that_holds_it() {
+    let found = ca_rows(
+        ca_moves(PM_NESTED, []),
+        "direct_inlining",
+        ["main", "one", "outer", "step", "all"],
+        ["/8/inlined_at/0/line", "/8/inlined_at/1/line"],
+    )
+    let mut distinct = ""
+    let mut rest = found
+    while let Some((line, after)) = string.split_once(rest, "\n") {
+        if !string.starts_with(after, "\(line)\n") {
+            string.push(mut distinct, "\(line)\n")
+        }
+        rest = string.from(after)
+    }
+    ca_same(
+        distinct,
+        [
+            "main: outer(3, 1, 2): missed recursive_callee absent absent",
+            "main: step(mut p, 2): missed recursive_callee 24 absent",
+            "outer: deep(n): missed recursive_callee 10 6",
+            "outer: outer(y, z, x): missed direct_self_recursion absent absent",
+            "step: deep(n): missed recursive_callee 13 6",
+            "step: step(mut p, n - 1): missed direct_self_recursion absent absent",
+        ],
+    )
 }
 
 @test
