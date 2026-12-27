@@ -33,13 +33,13 @@ packed-tree:
 	printf 'exec_v1.Policy(profiles: [("tool", Profile(image: "%s", argv0: "true", args: [[]], env: [], dirs: [("work", "/tmp")]))])\n' "$$(readlink -f "$$(type -P true)")" > $(OUT)/state/host.hdata
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
-	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
+	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-code-admission,hirsel-contained-code,hirsel-contained-guest,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
 	cp tools/pack-host/check/program/pool_rows.hirsel compiler/hirsel-packed-place/tests/provider_programs.hirsel $(OUT)/project/fixture/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(OUT)/project/mod/
-	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-packed-place"/' $(OUT)/project/hirsel.hdata
+	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-contained-code", "hirsel-contained-guest", "hirsel-packed-place"/' $(OUT)/project/hirsel.hdata
 	$(HIRSEL) lock $(OUT)/project --offline
-	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
+	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --dir "$(abspath core/std)" --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	cat $(HERE)/serve.inc $(HERE)/serve.hirsel > $(OUT)/serve.hirsel
 	$(R) --runtime-build --target=linux-x86_64 --emit=obj $(OUT)/serve.hirsel > $(OUT)/state/serve.o
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $(HERE)/packed.hirsel > $(OUT)/packed.o
@@ -132,6 +132,10 @@ packed: serving-layout-guard
 	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' 'finished samples'; do
 	        test "$$(grep -Fxc "packed[000000000000004b] stdout: $$message" messages)" = 2
 	    done
+	    for id in 4c 4e; do
+	        sed -n "s/^packed\[00000000000000$$id\] stdout: //p" messages | diff state/http.want -
+	    done
+	    test "$$(grep -F 'packed[000000000000004d] stdout: ' messages)" = 'packed[000000000000004d] stdout: abandoned 200 7'
 	    for id in 41 42; do
 	        letter=a
 	        if [[ $$id == 42 ]]; then letter=b; fi
