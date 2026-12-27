@@ -331,7 +331,7 @@ static struct Object take_full(Word stride, Word width, Word items, Word first) 
     assert(got.status == 0);
     struct Object o = {(Word *)got.value, 0, rounded(items * width, 8), first, stride, width, items};
     assert(o.at[1] == items && o.at[2] == items);
-    assert(inside(&o) == (items && items * stride <= 2016));
+    assert(inside(&o) == (items && items * stride <= 480));
     stamp((Word *)o.at[0], items * (stride / 8), first);
     return o;
 }
@@ -899,9 +899,9 @@ static void one_block_lists(void) {
     reset_state(state);
     static const struct {
         Word stride, count, alignment, inside;
-    } edges[] = {{1, 1, 1, 1},      {1, 2016, 1, 1},   {1, 2017, 1, 0},  {8, 252, 8, 1},
-                 {8, 253, 8, 0},    {16, 126, 16, 1},  {32, 63, 32, 0},  {8, 0, 8, 0},
-                 {2016, 1, 16, 1},  {2024, 1, 8, 0}};
+    } edges[] = {{1, 1, 1, 1},      {1, 480, 1, 1},   {1, 481, 1, 0},  {8, 60, 8, 1},
+                 {8, 61, 8, 0},    {16, 30, 16, 1},  {32, 15, 32, 0},  {8, 0, 8, 0},
+                 {480, 1, 16, 1},  {488, 1, 8, 0}};
     for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
         const Word size = edges[i].stride * edges[i].count;
         for (int full = 0; full < 2; full++) {
@@ -933,19 +933,19 @@ static void one_block_lists(void) {
 
     /* An inner limit admits what the lists grow to, and an outer one has the rest. */
     state[EPOCH_W] = 0x100;
-    struct Object held[] = {take(100, 1000, 1), take_full(8, 5, 4, 100), take_full(8, 8, 252, 200),
+    struct Object held[] = {take(100, 1000, 1), take_full(8, 5, 4, 100), take_full(8, 8, 60, 200),
                             take_full(24, 13, 9, 900), take_full(8, 8, 8, 1200)};
     enum { LISTS = sizeof held / sizeof *held };
-    const Word first = 1000 + 24 + 2016 + 120 + 64;
+    const Word first = 1000 + 24 + 480 + 120 + 64;
     assert(state[LIMIT_W] == first);
     audit(0, held, LISTS);
     Word outer[] = {state[LIMIT_W], 0, 0x200};
     state[BOUND_W] = (Word)outer;
     state[EPOCH_W] = 0x200;
-    state[LIMIT_W] = UINT64_MAX - 40 - 4032;
+    state[LIMIT_W] = UINT64_MAX - 40 - 960;
     push(held + 1, 1);
     push(held + 2, 1);
-    assert(outer[0] == first - 24 - 2016 && state[LIMIT_W] == UINT64_MAX);
+    assert(outer[0] == first - 24 - 480 && state[LIMIT_W] == UINT64_MAX);
     check(held + 1);
     check(held + 2);
 
@@ -970,7 +970,7 @@ static void one_block_lists(void) {
     drop(held + 1);
     drop(held + 2);
     drop(held + 4);
-    assert(outer[0] == 1000 && state[LIMIT_W] == UINT64_MAX - 40 - 4032);
+    assert(outer[0] == 1000 && state[LIMIT_W] == UINT64_MAX - 40 - 960);
     state[BOUND_W] = 0;
     state[EPOCH_W] = 0x100;
     state[LIMIT_W] = outer[0];

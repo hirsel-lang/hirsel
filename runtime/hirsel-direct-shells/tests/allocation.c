@@ -1681,7 +1681,7 @@ static uint64_t *full_list(Context *ctx, uint64_t stride, uint64_t count, uint64
     Answer made = CALL(ctx, task_list_one_block, stride, count, logical, 8);
     uint64_t *list = (uint64_t *)made.value;
     assert(!made.status && list[1] == count && list[2] == count);
-    assert(one_block(list) == (count && stride * count <= 2016));
+    assert(one_block(list) == (count && stride * count <= 480));
     for (uint64_t i = 0; i < stride * count; ++i) ((unsigned char *)list[0])[i] = (unsigned char)(i * 7);
     return list;
 }
@@ -1749,9 +1749,8 @@ static void verify_one_block_lists(void) {
     Context *ctx = block_context(ROOT);
     hirsel_core_task_bind(ctx);
     static const struct { uint64_t stride, count, alignment; bool one; } edges[] = {
-        {1, 1, 1, true},     {1, 2016, 1, true},   {1, 2017, 1, false}, {8, 252, 8, true},
-        {8, 253, 8, false},  {1, 480, 1, true},    {1, 481, 1, true},   {32, 63, 32, true},
-        {64, 31, 64, false}, {8, 0, 8, false}};
+        {1, 1, 1, true},    {1, 480, 1, true},   {1, 481, 1, false}, {8, 60, 8, true},
+        {8, 61, 8, false},  {32, 15, 32, true},  {64, 7, 64, false}, {8, 0, 8, false}};
     for (size_t i = 0; i < sizeof edges / sizeof *edges; ++i) {
         const uint64_t size = edges[i].stride * edges[i].count, charge = (size + 7) & ~7UL;
         assert(hirsel_core_limit_enter(ctx, charge).pointer);
@@ -1797,37 +1796,37 @@ static void verify_one_block_lists(void) {
     // Growth admits from the open limit and refunds the limit around it, once.
     for (int fallible = 0; fallible < 2; ++fallible) {
         assert(hirsel_core_limit_enter(ctx, ROOM).pointer);
-        uint64_t *few = full_list(ctx, 8, 4, 5), *many = full_list(ctx, 8, 252, 8);
-        assert_room(ctx, ROOM - 24 - 2016);
-        assert(hirsel_core_limit_enter(ctx, 40 + 4031).pointer);
+        uint64_t *few = full_list(ctx, 8, 4, 5), *many = full_list(ctx, 8, 60, 8);
+        assert_room(ctx, ROOM - 24 - 480);
+        assert(hirsel_core_limit_enter(ctx, 40 + 959).pointer);
         uint64_t refusal[2] = {0};
         raised.count = 0;
         if (fallible) {
             assert(!CALL(ctx, task_list_try_reserve, (uint64_t)few, 8, 1, 5, 4, (uint64_t)refusal).value);
             Answer no = CALL(ctx, task_list_try_reserve, (uint64_t)many, 8, 1, 8, 4, (uint64_t)refusal);
-            assert(no.value == 1 && refusal[0] == 4032 && refusal[1] == 4031 && !raised.count);
+            assert(no.value == 1 && refusal[0] == 960 && refusal[1] == 959 && !raised.count);
         } else {
             Answer at = CALL(ctx, task_list_reserve, (uint64_t)few, 8, 1, 5, 4, 8);
             assert(!at.status && at.value == few[0] + 32 && few[1] == 5);
             Answer no = CALL(ctx, task_list_reserve, (uint64_t)many, 8, 1, 8, 4, 8);
-            assert(no.status == 255 && raised.requested == 4032 && raised.available == 4031);
+            assert(no.status == 255 && raised.requested == 960 && raised.available == 959);
         }
         assert(few[2] == 8 && few[3] == 40 && !one_block(few));
         assert_unpaid(few);
-        assert(one_block(many) && many[1] == 252 && many[2] == 252 && many[3] == 2016);
+        assert(one_block(many) && many[1] == 60 && many[2] == 60 && many[3] == 480);
         assert_items((void *)few[0], 32);
-        assert_items((void *)many[0], 2016);
-        assert_room(ctx, 4031);
+        assert_items((void *)many[0], 480);
+        assert_room(ctx, 959);
         hirsel_core_limit_exit(ctx);
-        assert_room(ctx, ROOM - 40 - 2016);
+        assert_room(ctx, ROOM - 40 - 480);
         if (fallible)
             assert(!CALL(ctx, task_list_try_reserve, (uint64_t)many, 8, 1, 8, 4, (uint64_t)refusal).value);
         else
             assert(!CALL(ctx, task_list_reserve, (uint64_t)many, 8, 1, 8, 4, 8).status);
-        assert_items((void *)many[0], 2016);
-        assert_room(ctx, ROOM - 40 - 4032);
+        assert_items((void *)many[0], 480);
+        assert_room(ctx, ROOM - 40 - 960);
         free_list(ctx, few);
-        assert_room(ctx, ROOM - 4032);
+        assert_room(ctx, ROOM - 960);
         free_list(ctx, many);
         assert_room(ctx, ROOM);
         hirsel_core_limit_exit(ctx);
@@ -1835,28 +1834,28 @@ static void verify_one_block_lists(void) {
     }
 
     // A limit is left while lists it paid for live on: released, grown and moved apart.
-    assert(hirsel_core_limit_enter(ctx, 80 + 88 + 800).pointer);
+    assert(hirsel_core_limit_enter(ctx, 80 + 88 + 400).pointer);
     uint64_t *kept = full_list(ctx, 8, 10, 8), *grown = full_list(ctx, 8, 11, 8);
-    uint64_t *moved = full_list(ctx, 8, 100, 8);
+    uint64_t *moved = full_list(ctx, 8, 50, 8);
     assert_room(ctx, 0);
-    moved[1] = 70;
+    moved[1] = 40;
     // Moving the items apart keeps the room the list was charged for, so it never needs more.
     raised.count = 0;
     assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && !raised.count);
     assert_unpaid(moved);
-    assert(!one_block(moved) && moved[1] == 70 && moved[2] == 100 && moved[3] == 800);
-    assert_items((void *)moved[0], 560);
+    assert(!one_block(moved) && moved[1] == 40 && moved[2] == 50 && moved[3] == 400);
+    assert_items((void *)moved[0], 320);
     assert_room(ctx, 0);
     const uint64_t data = moved[0];
     assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && moved[0] == data);
     hirsel_core_limit_exit(ctx);
-    assert_room(ctx, ROOT - 80 - 88 - 800);
+    assert_room(ctx, ROOT - 80 - 88 - 400);
     free_list(ctx, kept);
-    assert_room(ctx, ROOT - 88 - 800);
+    assert_room(ctx, ROOT - 88 - 400);
     assert(!CALL(ctx, task_list_reserve, (uint64_t)grown, 8, 1, 8, 4, 8).status);
-    assert_room(ctx, ROOT - 176 - 800);
+    assert_room(ctx, ROOT - 176 - 400);
     moved[0] = 0;
-    hirsel_core_free_value(ctx, (void *)data, 800);
+    hirsel_core_free_value(ctx, (void *)data, 400);
     assert_room(ctx, ROOT - 176);
     free_list(ctx, moved);
     free_list(ctx, grown);
@@ -1864,8 +1863,9 @@ static void verify_one_block_lists(void) {
 
     // A crossing adopts a block only if it is the one list_reserve makes for that capacity.
     uint64_t *plain = (uint64_t *)CALL(ctx, task_list_new, 0).value;
-    assert(!CALL(ctx, task_list_reserve, (uint64_t)plain, 8, 70, 8, 0, 8).status);
-    moved = full_list(ctx, 8, 70, 8);
+    assert(!CALL(ctx, task_list_reserve, (uint64_t)plain, 8, 50, 8, 0, 8).status);
+    moved = full_list(ctx, 8, 50, 8);
+    assert(one_block(moved));
     assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status);
     const uint64_t *want = (uint64_t *)plain[0], *got = (uint64_t *)moved[0];
     assert(got[-3] == want[-3] && got[-2] == want[-2] && got[-1] == want[-1] && got[-1]);

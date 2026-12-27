@@ -22,7 +22,7 @@
 .equ HEADER_CLASS, 2
 # A list made in one block has its storage this far from its header.
 .equ LIST_STORAGE, 32
-.equ LIST_STORAGE_LIMIT, 2016
+.equ LIST_STORAGE_LIMIT, 480
 .equ HEADER_FREE, FREE-STATE+8*HEADER_CLASS
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the

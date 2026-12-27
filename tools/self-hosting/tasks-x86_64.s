@@ -4,7 +4,7 @@
 .equ STATE, 0x3ff000
 # A list made in one block has its storage this far from its header.
 .equ LIST_STORAGE, 32
-.equ LIST_STORAGE_LIMIT, 2016
+.equ LIST_STORAGE_LIMIT, 480
 .macro IMPORT
     call [rip+0]
 .endm
