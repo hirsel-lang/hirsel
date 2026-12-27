@@ -20,9 +20,159 @@ fn inline_from_bytes(mut l: Lower, raw: ir.ValueId, n: u64) -> List[ir.ValueId] 
     params_of(l, join)
 }
 
+// Recover the word shared by two adjacent 32-bit lane extractions. Only follow
+// non-trapping truncations and logical shifts within this packet's unpack.
+fn conversion_word(
+    l: Lower,
+    insts: List[ir.Inst],
+    input: ir.ValueId,
+    high: bool,
+) -> Option[(u32, ir.ValueId)] {
+    let mut x = input
+    let mut lane = types.U32
+    let mut masked = false
+    let shift = if high {
+        32u64
+    } else {
+        0u64
+    }
+    let mut i = list.len(insts)
+    while i != 0 {
+        i -= 1
+        let ir.Binary(op: op, ty: ty, result: r, left: a, right: b, fail: None) = insts[i] else {
+            continue
+        }
+        if r != x {
+            continue
+        }
+        if masked {
+            if op == ir.Shr && ty == ir.U64 && const_value(l, b) == Some(shift) {
+                return Some((lane, a))
+            }
+            break
+        }
+        if op == ir.Shl && ty == ir.I32 && const_value(l, b) == Some(0) {
+            lane = types.I32
+        } else if op == ir.BitAnd && ty == ir.I64 && const_value(l, b) == Some(0xFFFFFFFF) {
+            masked = true
+        } else {
+            return None
+        }
+        x = a
+    }
+    if masked && !high {
+        return Some((lane, x))
+    }
+    None
+}
+
+// Only replace a complete suffix of independent, single-result conversions.
+fn conversion_inputs(
+    l: Lower,
+    shape: types.VectorLayout,
+    xs: List[ir.ValueId],
+) -> Option[(u32, List[ir.ValueId])] {
+    let Some(cur) = l.cur else {
+        return None
+    }
+    let insts = view l.drafts[int.widen(cur)].insts
+    let n = list.len(insts)
+    if n < shape.count || list.len(xs) != shape.count || !string.is_empty(l.receiver) {
+        return None
+    }
+    let start = n - shape.count
+    let name = if shape.lane == types.F64 {
+        "f64_from_i64"
+    } else {
+        "f32_from_i64"
+    }
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. shape.count {
+        let ir.Call(call: id) = insts[start + i] else {
+            return None
+        }
+        let left = shape.count - i
+        if int.widen::[u32, u64](id.id) + left != list.len(l.calls) {
+            return None
+        }
+        let row = l.calls[int.widen(id.id)]
+        let ir.Runtime(r) = row.callee else {
+            return None
+        }
+        if row.fail != None
+            || row.results.len != 1
+            || row.args.len != 1
+            || int.widen::[u32, u64](row.args.start) + left != list.len(l.args)
+            || int.widen::[u32, u64](row.results.start) + left != list.len(l.pool)
+            || ir.value_name(xs[i]) + left != int.widen(l.values)
+            || l.pool[int.widen(row.results.start)] != xs[i]
+            || ir.slice_text(l.spelling, int.widen(r.start), ir.end(r)) != name {
+            return None
+        }
+        let ir.ByValue(x) = l.args[int.widen(row.args.start)] else {
+            return None
+        }
+        if x.id >= xs[0].id {
+            return None
+        }
+        ir.push(mut args, x)
+    }
+    let unpack = list.slice(insts, int.saturating_sub(start, 6 * shape.count), start)
+    let mut words: List[ir.ValueId] = ir.empty_list()
+    let mut lane = types.NO_TYPE
+    for i in 0u64 .. shape.count / 2 {
+        let low = conversion_word(l, unpack, args[2 * i], false)
+        if let Some(
+            (ty, word),
+        ) = low && (i == 0 || lane == ty)
+            && conversion_word(l, unpack, args[2 * i + 1], true) == low {
+            lane = ty
+            ir.push(mut words, word)
+        } else if shape.lane == types.F64 {
+            return Some((types.I64, take args))
+        } else {
+            return None
+        }
+    }
+    Some((lane, take words))
+}
+
+fn replace_conversions(mut l: Lower, count: u64) {
+    let cur: u64 = int.widen(option.unwrap(l.cur))
+    let start = list.len(l.drafts[cur].insts) - count
+    ir.truncate(mut l.drafts[cur].insts, start)
+    ir.truncate(mut l.drafts[cur].origins, start)
+    let calls = list.len(l.calls) - count
+    let args = list.len(l.args) - count
+    let results = list.len(l.pool) - count
+    ir.truncate(mut l.calls, calls)
+    ir.truncate(mut l.args, args)
+    ir.truncate(mut l.pool, results)
+    l.values -= ir.narrow(count)
+    ir.truncate(mut l.consts, int.widen(l.values))
+}
+
 // A packet crosses calls and occupies storage as two or four little-endian
 // words. The compiler keeps scalar lanes in extended words except in byte lists.
 fn pack_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if types.is_float(shape.lane) && l.program.addressing != NamedRoom {
+        if let Some((lane, take mut words)) = conversion_inputs(l, shape, xs) {
+            replace_conversions(mut l, shape.count)
+            if lane == types.I64 {
+                return vector_from_i64(mut l, shape, words)
+            }
+            if list.len(words) == 1 {
+                ir.push(mut words, constant(mut l, 0))
+            }
+            if lane == types.U32 {
+                return vector_from_u32(mut l, shape, words)
+            }
+            if shape.count == 2 {
+                return vector1(mut l, "from_i32_f64", words)
+            }
+            return vector_from_i32(mut l, shape.lane, words)
+        }
+    }
     if shape.alignment == 8 {
         return ir.dup(xs)
     }
@@ -103,7 +253,9 @@ fn vector_binary(
     if let Some(take whole) = vector_operator(mut l, shape, op, xs, ys) {
         return take whole
     }
-    l.unwind = true
+    if option.unwrap_or(const_value(l, ys[0]), 64) >= shape.alignment * 8 {
+        l.unwind = true
+    }
     let mut out: List[ir.ValueId] = ir.empty_list()
     for x in unpack_lanes(mut l, shape, xs) {
         ir.push(mut out, arithmetic(mut l, op, shape.lane, x, ys[0]))
@@ -144,10 +296,59 @@ fn lane_address(mut l: Lower, base: ir.ValueId, stride: u64, i: u64) -> ir.Addre
     }
 }
 
+fn packet_at_byte(mut l: Lower, base: ir.ValueId, offset: ir.ValueId) -> ir.ValueId {
+    let a = address(mut l, ir.ValueBase(base), [ir.Byte(offset)])
+    let ptr = value(mut l)
+    emit(mut l, ir.Locate(result: ptr, address: a))
+    ptr
+}
+
+// Keep a constant byte offset on the packet base. Naming each word as a separate
+// frame slot here would prevent whole_vectors from combining the adjacent stores.
+fn packet_offset(l: Lower, dest: ir.ValueId) -> Option[(ir.ValueId, ir.ValueId)] {
+    let Some(cur) = l.cur else {
+        return None
+    }
+    let insts = view l.drafts[int.widen(cur)].insts
+    let n = list.len(insts)
+    if n < 2 {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        result: ptr,
+        left: base,
+        right: off,
+        fail: None,
+    ) = insts[n - 1] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Mul,
+        ty: ir.I64,
+        result: delta,
+        left: idx,
+        right: size,
+        fail: None,
+    ) = insts[n - 2] else {
+        return None
+    }
+    if ptr == dest && off == delta && const_value(l, idx) != None && const_value(l, size) != None {
+        return Some((base, off))
+    }
+    None
+}
+
 fn store_packet(mut l: Lower, dest: ir.ValueId, packet: List[ir.ValueId]) {
+    let ptr = if let Some((base, off)) = packet_offset(l, dest) {
+        packet_at_byte(mut l, base, off)
+    } else {
+        dest
+    }
     // Give each pair a vector producer even when simd.from assembled scalar words.
     let pairs = vector2(mut l, "or", packet, packet)
-    store_words(mut l, dest, 0, pairs)
+    store_words(mut l, ptr, 0, pairs)
 }
 
 fn append_lanes(
@@ -243,7 +444,6 @@ fn lane_access(
     op: String,
 ) -> Result[Values, String] {
     let first = check.low(args)
-    l.unwind = true
     let target = m.args[first].value
     let read = op == "lanes"
     let put = op == "put_lanes"
@@ -313,6 +513,9 @@ fn lane_access(
         } else {
             None
         }
+        if known != Some(0) {
+            l.unwind = true
+        }
         append_lanes(mut l, shape, ptr, second, one(third), known, stride)
         return Ok(Some(ir.empty_list()))
     }
@@ -323,7 +526,13 @@ fn lane_access(
         } else {
             n - count + 1
         }
-        inline_element(mut l, ptr, index, stride, starts)
+        if let Some(i) = const_value(l, index) && i < starts {
+            let off = constant(mut l, i * stride)
+            packet_at_byte(mut l, ptr, off)
+        } else {
+            l.unwind = true
+            inline_element(mut l, ptr, index, stride, starts)
+        }
     } else {
         let width = constant(mut l, count)
         range_within(mut l, ptr, index, width)
@@ -338,11 +547,11 @@ fn lane_access(
             wrap(mut l, ir.Add, base, field)
         }
     }
-    if stride == shape.alignment && stride < 8 {
+    if stride == shape.alignment {
         if read {
             return Ok(Some(load_octets(mut l, start, shape.size)))
         }
-        store_words(mut l, start, 0, third)
+        store_packet(mut l, start, third)
         return Ok(Some(ir.empty_list()))
     }
     if read {
@@ -361,8 +570,56 @@ fn lane_access(
     Ok(Some(ir.empty_list()))
 }
 
-// Match a 16-byte output slice `from[at .. at + 16]` against baseline SSE2/NEON
-// 32-bit/64-bit pack operations (or identity) instead of scalar splits or `pick_i8`.
+fn shuffle_halves(mut l: Lower, words: List[ir.ValueId], a: u64, b: u64) -> List[ir.ValueId] {
+    if l.program.addressing == NamedRoom {
+        return [words[a], words[b]]
+    }
+    let op = if a % 2 == 0 && b % 2 == 0 {
+        "low_low"
+    } else if a % 2 == 1 && b % 2 == 1 {
+        "high_high"
+    } else if a % 2 == 0 {
+        "low_high"
+    } else {
+        "high_low"
+    }
+    vector2(mut l, op, slice(words, a - a % 2, 2), slice(words, b - b % 2, 2))
+}
+
+// Two word sources (including either half of an i16 zip) fit one byte lookup.
+fn shuffle_two_words(
+    mut l: Lower,
+    words: List[ir.ValueId],
+    from: List[u64],
+    at: u64,
+) -> Option[List[ir.ValueId]] {
+    let a = from[at] / 8
+    let mut b = a
+    let mut picks: Inline[u64, 2] = [0; 2]
+    for i in 0u64 .. 16 {
+        let byte = from[at + i]
+        let word = byte / 8
+        if word >= list.len(words) {
+            return None
+        }
+        let mut pick = byte % 8
+        if word != a {
+            if b != a && b != word {
+                return None
+            }
+            b = word
+            pick += 8
+        }
+        picks[i / 8] |= pick << (8 * (i % 8))
+    }
+    if a / 2 == b / 2 {
+        return None
+    }
+    let pair = shuffle_halves(mut l, words, a, b)
+    let index: List[ir.ValueId] = [constant(mut l, picks[0]), constant(mut l, picks[1])]
+    Some(vector2(mut l, "pick_i8", pair, index))
+}
+
 fn shuffle_pack(
     mut l: Lower,
     words: List[ir.ValueId],
@@ -401,24 +658,30 @@ fn shuffle_pack(
         && c[2] == c[3]
         && s[2] % 2 == 0
         && s[3] == s[2] + 1 {
-        let h0 = s[0] / 2
-        let h1 = s[2] / 2
-        if l.program.addressing == NamedRoom {
-            return Some([words[2 * c[0] + h0], words[2 * c[2] + h1]])
-        }
-        let op = if h0 == 0 && h1 == 0 {
-            "low_low"
-        } else if h0 == 1 && h1 == 1 {
-            "high_high"
-        } else if h0 == 0 {
-            "low_high"
-        } else {
-            "high_low"
-        }
-        return Some(vector2(mut l, op, slice(words, 2 * c[0], 2), slice(words, 2 * c[2], 2)))
+        return Some(shuffle_halves(mut l, words, 2 * c[0] + s[0] / 2, 2 * c[2] + s[2] / 2))
     }
     if l.program.addressing == NamedRoom {
         return None
+    }
+    if c[0] == c[1]
+        && c[1] == c[2]
+        && c[2] == c[3]
+        && s[0] == s[1]
+        && s[1] == s[2]
+        && s[2] == s[3] {
+        let x = slice(words, 2 * c[0], 2)
+        let pair = if s[0] < 2 {
+            "low_i32"
+        } else {
+            "high_i32"
+        }
+        let lane = if s[0] % 2 == 0 {
+            "low_low"
+        } else {
+            "high_high"
+        }
+        let dup = vector2(mut l, pair, x, x)
+        return Some(vector2(mut l, lane, dup, dup))
     }
     if c[0] == c[2] && c[1] == c[3] {
         if s[0] == 0 && s[1] == 0 && s[2] == 1 && s[3] == 1 {
@@ -484,6 +747,10 @@ fn shuffle_words(
         let at = 16 * half
         if let Some(take fast) = shuffle_pack(mut l, words, from, at, chunks) {
             ir.extend(mut out, fast)
+            continue
+        }
+        if let Some(take pair) = shuffle_two_words(mut l, words, from, at) {
+            ir.extend(mut out, pair)
             continue
         }
         let mut found: List[ir.ValueId] = ir.empty_list()

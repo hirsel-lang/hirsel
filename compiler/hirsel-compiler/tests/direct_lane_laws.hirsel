@@ -388,6 +388,10 @@ fn rn_inst(
             names[ir.value_name(r)] = bits
         }
         ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            if op == ir.Shr && f != None && names[ir.value_name(y)] >= direct.width_of(ty) {
+                vm.status = OVER
+                return rn_fails(f)
+            }
             let Some(w) = rn_binary(op, ty, names[ir.value_name(x)], names[ir.value_name(y)]) else {
                 vm.status = match op {
                     ir.Div | ir.Rem => 8,
@@ -5154,4 +5158,301 @@ fn simd_shuffle_4x4_f32_transpose_uses_baseline_pack_ops_without_ssse3_probe() {
     let got = returned(take ran)
     assert(got[1] == 0 && got[0] == 0xFFFF)
     assert(rn_gave(swap(eval_src, "fn check_transpose()", "fn main()"), 0xFFFF, ""))
+}
+
+fn packet_result_oracle(src: String, args: List[u64], expected: u64) {
+    let b = lowered_first_body(src)
+    let mut vm = rn_vm()
+    assert(rn_exec(mut vm, [], b, args) == Some([expected]), src)
+    let link = source_link(src)
+    let got = returned(execute_with(link.image, [], link.starts[1], args, 1600))
+    assert(got[1] == 0 && got[0] == expected, src)
+    let m = result.unwrap(native.compile_release_member(0, b))
+    assert(direct_check.references([take m], 0) == Ok(()), src)
+}
+
+@test
+fn signed_qword_shift_preserves_sign_zero_and_invalid_counts() {
+    let x = 0x803000011337ffffu64
+    let y = 0x7fffffffeeee1100u64
+    for (n, inputs, last) in [(2u64, "x, y", 1u64), (4u64, "x, y, y, x", 2u64)] {
+        let header = "fn f(x: u64, y: u64, k: i64) -> u64 noalloc {\n    let raw: Simd[u64, \(n)] = simd.from([\(inputs)])\n    let a: Simd[i64, \(n)] = simd.cast(raw)\n"
+        let tail = "    int.wrapping_add(simd.extract(b, 0), int.wrapping_mul(simd.extract(b, \(last)), 31))\n}\n"
+        let src = "\(header)    let b: Simd[u64, \(n)] = simd.cast(a >> k)\n\(tail)"
+        let b = lowered_first_body(src)
+        let m = x86_native_member(src, false)
+        assert(has_opcode(m, 0x0FD3) && has_opcode(m, 0x0FF3))
+        assert(calls_runtime(b, "v128_sign_i64"))
+        let link = source_link(src)
+        for k in 0u64 .. 64 {
+            let expected = int.wrapping_add(
+                shifted_down(x, 64, k),
+                int.wrapping_mul(shifted_down(y, 64, k), 31),
+            )
+            let mut vm = rn_vm()
+            assert(rn_exec(mut vm, [], b, [x, y, k]) == Some([expected]))
+            let got = returned(execute_with(link.image, [], link.starts[1], [x, y, k], 400))
+            assert(got[0] == expected && got[1] == 0)
+        }
+        for k in [64u64, 65u64, 256u64, int.U64_MAX] {
+            let mut vm = rn_vm()
+            assert(rn_exec(mut vm, [], b, [x, y, k]) == None && vm.status == OVER)
+            let got = returned(execute_with(link.image, [], link.starts[1], [x, y, k], 400))
+            assert(got[1] == OVER)
+        }
+        for k in [0u64, 1u64, 13u64, 31u64, 32u64, 62u64, 63u64] {
+            let fixed = "\(header)    let b: Simd[u64, \(n)] = simd.cast(a >> \(k))\n\(tail)"
+            let mx = x86_native_member(fixed, false)
+            assert(list.is_empty(mx.exec.fails))
+            if k > 0 && k < 63 {
+                assert(has_opcode(mx, 0x0F73) && has_opcode(mx, 0x0FFB))
+            }
+            packet_result_oracle(
+                fixed,
+                [x, y, 0],
+                int.wrapping_add(
+                    shifted_down(x, 64, k),
+                    int.wrapping_mul(shifted_down(y, 64, k), 31),
+                ),
+            )
+        }
+    }
+}
+
+@test
+fn two_word_shuffles_preserve_signed_lanes_and_use_one_lookup() {
+    for lane in ["i16", "u16"] {
+        for (
+            start,
+            other,
+            op,
+        ) in [
+            (0u64, 8u64, machine.PackLowLow),
+            (4u64, 12u64, machine.PackHighHigh),
+            (4u64, 8u64, machine.PackHighLow),
+            (8u64, 4u64, machine.PackLowHigh),
+        ] {
+            let mut mask = ""
+            let mut want = 0u64
+            for i in 0u64 .. 4 {
+                for j in [start + i, other + i] {
+                    mask = "\(mask)\(j),"
+                    want = int.wrapping_add(int.wrapping_mul(want, 257), 0x8001 + j)
+                }
+            }
+            let src = "fn f(x: u64, y: u64, z: u64, w: u64) -> u64 noalloc {\n    let a: Simd[\(lane), 8] = simd.cast((simd.from([x, y]) : Simd[u64, 2]))\n    let b: Simd[\(lane), 8] = simd.cast((simd.from([z, w]) : Simd[u64, 2]))\n    let v: Simd[u16, 8] = simd.cast(simd.shuffle(a, b, [\(mask)]))\n    let mut out: Inline[u16, 8] = [0; 8]\n    inline.set_lanes(mut out, 0, v)\n    let mut h = 0u64\n    for i in 0u64 .. 8 {\n        h = int.wrapping_add(int.wrapping_mul(h, 257), int.widen(out[i]))\n    }\n    h\n}\n"
+            let b = compiled_packed_body(src)
+            assert(count_pack_op(b, machine.PackPickI8) == 1, graph.print(b))
+            assert(count_pack_op(b, op) == 1, graph.print(b))
+            packet_result_oracle(
+                src,
+                [0x8004800380028001, 0x8008800780068005, 0x800c800b800a8009, 0x8010800f800e800d],
+                want,
+            )
+        }
+    }
+}
+
+@test
+fn shuffle_dword_broadcasts_and_permutations_keep_all_bits() {
+    let rows: List[
+        List[u64],
+    ] = [
+        [0, 0, 0, 0],
+        [1, 1, 1, 1],
+        [2, 2, 2, 2],
+        [3, 3, 3, 3],
+        [3, 2, 1, 0],
+        [1, 2, 0, 3],
+        [0, 2, 1, 3],
+    ]
+    let values: List[u64] = [0x80001234, 0xffeeddcc, 0x65543210, 0x77113355]
+    for s in rows {
+        let src = "fn f(x: u64, y: u64) -> u64 noalloc {\n    let a: Simd[u32, 4] = simd.cast((simd.from([x, y]) : Simd[u64, 2]))\n    let r: Simd[u64, 2] = simd.cast(simd.shuffle(a, a, [\(s[0]), \(s[1]), \(s[2]), \(s[3])]))\n    int.wrapping_add(simd.extract(r, 0), int.wrapping_mul(simd.extract(r, 1), 31))\n}\n"
+        let m = x86_native_member(src, false)
+        if s[0] == s[1] {
+            assert(!has_opcode(m, 0x0F38))
+            assert(!calls_runtime(lowered_first_body(src), "v128_pick_i8"))
+        }
+        let lo = values[s[0]] | (values[s[1]] << 32)
+        let hi = values[s[2]] | (values[s[3]] << 32)
+        packet_result_oracle(
+            src,
+            [values[0] | (values[1] << 32), values[2] | (values[3] << 32)],
+            int.wrapping_add(lo, int.wrapping_mul(hi, 31)),
+        )
+    }
+}
+
+@test
+fn local_packet_stores_keep_pairs_and_neighbouring_bytes() {
+    for width in [16u64, 32u64] {
+        let words = if width == 16 {
+            "a, b"
+        } else {
+            "a, b, b, a"
+        }
+        for start in [0u64, 8u64, 16u64] {
+            let src = "fn f(a: u64, b: u64, i: u64) -> u64 noalloc {\n    let mut dst: Inline[u8, \(width + 16)] = [91; \(width + 16)]\n    let x: Simd[u64, \(width / 8)] = simd.from([\(words)])\n    let v: Simd[u8, \(width)] = simd.cast(simd.wrapping_add(x, x))\n    inline.set_lanes(mut dst, \(start), v)\n    int.widen(dst[i])\n}\n"
+            let compiled = compiled_packed_body(src)
+            let mut stores = 0u64
+            for inst in compiled.insts {
+                if let ir.Store(value: x, ..) = inst && machine.is_wide(compiled, x) {
+                    stores += 1
+                }
+            }
+            assert(stores >= width / 16, graph.print(compiled))
+            let m = x86_native_member(src, false)
+            assert(has_opcode(m, 0x0F7F) || has_opcode(m, 0x0F11))
+            let raw = lowered_first_body(src)
+            let link = source_link(src)
+            let a = 0x013a432468798afbu64
+            let b = 0x73c4d5e6f708192au64
+            let values = [a, b, b, a]
+            for i in 0u64 .. width + 16 {
+                let want = if i < start || i >= start + width {
+                    91u64
+                } else {
+                    ((values[(i - start) / 8] << 1) >> (8 * ((i - start) % 8))) & 255
+                }
+                let mut vm = rn_vm()
+                assert(rn_exec(mut vm, [], raw, [a, b, i]) == Some([want]))
+                let got = returned(execute_with(link.image, [], link.starts[1], [a, b, i], 512))
+                assert(got[1] == 0 && got[0] == want)
+            }
+        }
+    }
+    let halves =
+        #|fn f(x: Simd[u64, 2], y: Simd[u64, 2], mut dst: Inline[u8, 64], i: u64) noalloc {
+        #|    let a = simd.wrapping_add(x, y)
+        #|    let b = simd.wrapping_add(a, y)
+        #|    inline.set_lanes(mut dst, i, (simd.cast(simd.shuffle(a, b, [0, 2])) : Simd[u8, 16]))
+        #|    inline.set_lanes(mut dst, i + 16, (simd.cast(simd.shuffle(a, b, [1, 3])) : Simd[u8, 16]))
+        #|}
+        #|
+    let body = compiled_packed_body(halves)
+    let m = result.unwrap(native.compile_release_member(0, lowered_first_body(halves)))
+    assert(has_opcode(m, 0x0F6C) && has_opcode(m, 0x0F6D), graph.print(body))
+    assert(!has_opcode(m, 0x0F70), graph.print(body))
+}
+
+@test
+fn narrow_column_transfers_keep_lane_order_and_neighbours() {
+    for (
+        lane,
+        bits,
+        first,
+        last,
+    ) in [
+        ("i8", 8u64, "-128", "127"),
+        ("u8", 8u64, "128", "255"),
+        ("i16", 16u64, "-32768", "32767"),
+        ("u16", 16u64, "32768", "65535"),
+    ] {
+        for width in [128u64, 256u64] {
+            let n = width / bits
+            let src = "type Row { a: \(lane), b: \(lane) }\nfn main() -> u64 {\n    let mut rows: Columns[Row] = columns.new()\n    columns.fill(mut rows, \(n + 2), Row(a: 72, b: 93))\n    let mut src: List[\(lane)] = [0; \(n)]\n    for i in 0u64 .. \(n) { src[i] = int.truncate(i * 19 + 11) }\n    src[0] = \(first)\n    src[\(n - 1)] = \(last)\n    let v: Simd[\(lane), \(n)] = list.lanes(src, 0)\n    columns.set_lanes(mut rows.b, 1, v)\n    let w: Simd[\(lane), \(n)] = columns.lanes(rows.b, 1)\n    let mut dst: List[\(lane)] = [0; \(n)]\n    list.set_lanes(mut dst, 0, w)\n    if rows.b[0] != 93 || rows.b[\(n + 1)] != 93 { return 1 }\n    for i in 0u64 .. \(n) {\n        if rows.a[i + 1] != 72 || rows.b[i + 1] != src[i] || dst[i] != src[i] { return 2 }\n    }\n    42\n}\n"
+            assert(rn_gave(src, 42, ""), src)
+            let b = lowered_first_body(src)
+            assert(calls_runtime(b, "v128_even_i32") && calls_runtime(b, "v128_low_i32"))
+            let got = if lane == "u16" {
+                "v128_packus_i32"
+            } else {
+                "v128_packss_i32"
+            }
+            assert(calls_runtime(b, got))
+            let p = with_whole_vectors(take b)
+            assert(direct_check.arm_plan(p, arm_plan_of(p)) == Ok(()))
+            let Ok((plan, _, _)) = direct.native_selection(p) else {
+                fail(src)
+            }
+            assert(direct_check.native_plan(p, plan) == Ok(()))
+        }
+    }
+}
+
+@test
+fn packed_from_int_rounds_once_at_float_precision_boundaries() {
+    for lane in ["i32", "u32"] {
+        let pair = "fn f(a: \(lane), b: \(lane)) -> u64 noalloc {\n    let raw: Inline[\(lane), 2] = [a, b]\n    let v: Simd[f64, 2] = simd.from_int(raw)\n    let r = simd.to_bits(v)\n    int.wrapping_add(simd.extract(r, 0), int.wrapping_mul(simd.extract(r, 1), 31))\n}\n"
+        let body = compiled_packed_body(pair)
+        assert(count_pack_op(body, machine.PackFromI32F64) == 1, graph.print(body))
+        let bits: List[u64] = if lane == "i32" {
+            [0xFFFFFFFF80000000, int.U64_MAX]
+        } else {
+            [0x80000000, 0xFFFFFFFF]
+        }
+        let lo: f64 = float.from_int(int.truncate::[u64, i64](bits[0]))
+        let hi: f64 = float.from_int(int.truncate::[u64, i64](bits[1]))
+        packet_result_oracle(
+            pair,
+            bits,
+            int.wrapping_add(float.to_bits64(lo), int.wrapping_mul(float.to_bits64(hi), 31)),
+        )
+        for form in ["Inline", "Simd"] {
+            let src = if form == "Inline" {
+                "[a, b, c, d]"
+            } else {
+                "simd.from([a, b, c, d])"
+            }
+            let text = "fn f(a: \(lane), b: \(lane), c: \(lane), d: \(lane)) -> u64 noalloc {\n    let raw: \(form)[\(lane), 4] = \(src)\n    let f: Simd[f32, 4] = simd.from_int(raw)\n    let r: Simd[u64, 2] = simd.cast(simd.to_bits(f))\n    int.wrapping_add(simd.extract(r, 0), int.wrapping_mul(simd.extract(r, 1), 31))\n}\n"
+            let b = compiled_packed_body(text)
+            assert(count_pack_op(b, machine.PackFromI32F32) > 0, graph.print(b))
+            assert(!calls_runtime(b, "f32_from_i64"), graph.print(b))
+            let rows: List[
+                List[u64],
+            ] = [
+                [0, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF],
+                [0x1000001, 0x1000003, 0x80000081, 0xFFFFFE7F],
+            ]
+            for row in rows {
+                let mut args: List[u64] = []
+                let mut values: List[u64] = []
+                for item in row {
+                    let x = if lane == "i32" {
+                        sign_of(item, 32)
+                    } else {
+                        item
+                    }
+                    list.push(mut args, x)
+                    let f: f32 = float.from_int(int.truncate::[u64, i64](x))
+                    list.push(mut values, int.widen(float.to_bits32(f)))
+                }
+                let result = quad_of(32, values)
+                packet_result_oracle(
+                    text,
+                    args,
+                    int.wrapping_add(result.lo, int.wrapping_mul(result.hi, 31)),
+                )
+            }
+        }
+    }
+    let src =
+        #|fn f(a: i64, b: i64) -> u64 noalloc {
+        #|    let v: Simd[i64, 2] = simd.from([a, b])
+        #|    let f: Simd[f64, 2] = simd.from_int(v)
+        #|    let r = simd.to_bits(f)
+        #|    int.wrapping_add(simd.extract(r, 0), int.wrapping_mul(simd.extract(r, 1), 31))
+        #|}
+        #|
+    let body = compiled_packed_body(src)
+    assert(count_pack_op(body, machine.PackAddF64) == 1, graph.print(body))
+    assert(!calls_runtime(body, "f64_from_i64"))
+    for (
+        x,
+        y,
+    ) in [
+        (0u64, int.U64_MAX),
+        (0x8000000000000000u64, 0x7FFFFFFFFFFFFFFFu64),
+        (0x20000000000001u64, 0xFFE0000000000001u64),
+        (0x20000000000003u64, 0xFFDFFFFFFFFFFFFDu64),
+    ] {
+        let a: f64 = float.from_int(int.truncate::[u64, i64](x))
+        let b: f64 = float.from_int(int.truncate::[u64, i64](y))
+        packet_result_oracle(
+            src,
+            [x, y],
+            int.wrapping_add(float.to_bits64(a), int.wrapping_mul(float.to_bits64(b), 31)),
+        )
+    }
 }

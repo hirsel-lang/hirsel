@@ -394,6 +394,54 @@ fn vector_from_i32(mut l: Lower, out_lane: u32, xs: List[ir.ValueId]) -> List[ir
     out
 }
 
+fn vector_from_u32(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    xs: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    if shape.lane == types.F64 {
+        let sign = constant(mut l, 0x8000000080000000)
+        let biased = vector2(mut l, "xor", xs, [sign, sign])
+        let floats = if shape.count == 2 {
+            vector1(mut l, "from_i32_f64", biased)
+        } else {
+            vector_from_i32(mut l, types.F64, biased)
+        }
+        let offset = vector_each(mut l, shape, 0x41E0000000000000)
+        return vector2(mut l, "add_f64", floats, offset)
+    }
+    // Both halves and the scaling by 2^16 are exact. Only the final addition rounds.
+    let mask = vector_each(mut l, shape, 65535)
+    let by = constant(mut l, 16)
+    let hi = vector_shift(mut l, "shr_i32", xs, by)
+    let lo = vector2(mut l, "and", xs, mask)
+    let upper = vector_from_i32(mut l, types.F32, hi)
+    let lower = vector_from_i32(mut l, types.F32, lo)
+    let scale = vector_each(mut l, shape, 0x47800000)
+    let scaled = vector2(mut l, "mul_f32", upper, scale)
+    vector2(mut l, "add_f32", scaled, lower)
+}
+
+fn vector_from_i64(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    xs: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    // Form 2^52 + lo and 2^84 + (hi + 2^31) * 2^32 as exact doubles.
+    // Subtract all three biases from the high part before rounding the sum.
+    let mask = vector_each(mut l, shape, 0xFFFFFFFF)
+    let base = vector_each(mut l, shape, 0x4330000000000000)
+    let top = vector_each(mut l, shape, 0x4530000080000000)
+    let bias = vector_each(mut l, shape, 0x4530000080100000)
+    let by = constant(mut l, 32)
+    let lo = vector2(mut l, "and", xs, mask)
+    let hi = vector_shift(mut l, "shr_i64", xs, by)
+    let lower = vector2(mut l, "or", lo, base)
+    let upper = vector2(mut l, "xor", hi, top)
+    let scaled = vector2(mut l, "sub_f64", upper, bias)
+    vector2(mut l, "add_f64", scaled, lower)
+}
+
 // `<<`, `>>`, `&`, `|` or `^` on whole vectors; None for the shift no operation does.
 fn vector_operator(
     mut l: Lower,
@@ -413,7 +461,7 @@ fn vector_operator(
     }
     let left = op == source.syntax.SHL
     let signed = !left && types.is_signed(shape.lane)
-    if signed && (shape.alignment == 1 || shape.alignment == 8) {
+    if signed && shape.alignment == 1 {
         return None
     }
     let count = ys[0]
@@ -435,6 +483,25 @@ fn vector_operator(
         l.unwind = !known || l.unwind
         lane = arithmetic(mut l, op, shape.lane, lane, count)
     }
+    if signed && shape.alignment == 8 {
+        if let Some(k) = const_value(l, count) && k < 64 {
+            if k == 63 {
+                return Some(vector1(mut l, "sign_i64", xs))
+            }
+            // Bias into unsigned order. The bias is divisible by every legal shift divisor.
+            let bias = vector_each(mut l, shape, vector_sign(shape))
+            let offset = vector_each(mut l, shape, vector_sign(shape) >> k)
+            let biased = vector2(mut l, "xor", xs, bias)
+            let moved = vector_shift(mut l, "shr_i64", biased, count)
+            return Some(vector2(mut l, "sub_i64", moved, offset))
+        }
+        let width = constant(mut l, 64)
+        let rest = wrap(mut l, ir.Sub, width, count)
+        let sign = vector1(mut l, "sign_i64", xs)
+        let high = vector_shift(mut l, "shl_i64", sign, rest)
+        let low = vector_shift(mut l, "shr_i64", xs, count)
+        return Some(vector2(mut l, "or", low, high))
+    }
     let name = if left {
         "shl"
     } else if signed {
@@ -451,15 +518,75 @@ fn vector_operator(
     Some(vector2(mut l, "and", moved, within))
 }
 
-// The packed lanes of a list that keeps each in a word of its own.
-fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> List[ir.ValueId] {
-    if shape.alignment != 4 {
-        return pack_lanes(mut l, shape, xs)
+fn compact_lanes(mut l: Lower, name: String, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(xs) / 4 {
+        ir.extend(mut out, vector_call(mut l, name, slice(xs, 4 * i, 4), 2))
     }
+    out
+}
+
+// Each field load already extended its lane, so narrowing it cannot saturate.
+fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if shape.alignment == 8 {
+        return ir.dup(xs)
+    }
+    let dwords = compact_lanes(mut l, "even_i32", xs)
+    if shape.alignment == 4 {
+        return dwords
+    }
+    let shorts = compact_lanes(
+        mut l,
+        if shape.lane == types.U16 {
+            "packus_i32"
+        } else {
+            "packss_i32"
+        },
+        dwords,
+    )
+    if shape.alignment == 2 {
+        return shorts
+    }
+    compact_lanes(
+        mut l,
+        if shape.lane == types.U8 {
+            "packus_i16"
+        } else {
+            "packss_i16"
+        },
+        shorts,
+    )
+}
+
+fn spread_dwords(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    packet: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let width = shape.alignment
+    let signed = types.is_signed(shape.lane)
     let mut out: List[ir.ValueId] = ir.empty_list()
     for i in 0u64 .. shape.count / 4 {
-        let words: List[ir.ValueId] = [xs[4 * i], xs[4 * i + 1], xs[4 * i + 2], xs[4 * i + 3]]
-        ir.extend(mut out, vector_call(mut l, "even_i32", take words, 2))
+        let mut picks: Inline[u64, 2] = [int.U64_MAX; 2]
+        for j in 0u64 .. 4 {
+            let first = ((4 * i + j) * width) % 16
+            let at = 4 * (j % 2)
+                + if signed {
+                    4 - width
+                } else {
+                    0
+                }
+            for k in 0u64 .. width {
+                picks[j / 2] ^= (255 - first - k) << (8 * (at + k))
+            }
+        }
+        let index: List[ir.ValueId] = [constant(mut l, picks[0]), constant(mut l, picks[1])]
+        let pair = slice(packet, 2 * (i * width / 4), 2)
+        ir.extend(mut out, vector2(mut l, "pick_i8", pair, index))
+    }
+    if signed {
+        let by = constant(mut l, 32 - width * 8)
+        return vector_shift(mut l, "sar_i32", out, by)
     }
     out
 }
@@ -470,20 +597,27 @@ fn spread_lanes(
     shape: types.VectorLayout,
     packet: List[ir.ValueId],
 ) -> List[ir.ValueId] {
-    if shape.alignment != 4 {
-        return unpack_lanes(mut l, shape, packet)
+    if shape.alignment == 8 {
+        return ir.dup(packet)
+    }
+    let dwords = if shape.alignment == 4 {
+        ir.dup(packet)
+    } else {
+        spread_dwords(mut l, shape, packet)
     }
     let upper = if types.is_signed(shape.lane) {
         let count = constant(mut l, 31)
-        vector_shift(mut l, "sar_i32", packet, count)
+        vector_shift(mut l, "sar_i32", dwords, count)
     } else {
-        vector_each(mut l, shape, 0)
+        let mut zero: List[ir.ValueId] = ir.empty_list()
+        zeros(mut l, list.len(dwords), mut zero)
+        zero
     }
     let mut out: List[ir.ValueId] = ir.empty_list()
-    for i in 0u64 .. list.len(packet) / 2 {
+    for i in 0u64 .. list.len(dwords) / 2 {
         let words: List[
             ir.ValueId,
-        ] = [packet[2 * i], packet[2 * i + 1], upper[2 * i], upper[2 * i + 1]]
+        ] = [dwords[2 * i], dwords[2 * i + 1], upper[2 * i], upper[2 * i + 1]]
         ir.extend(mut out, vector_call(mut l, "low_i32", clone(words), 2))
         ir.extend(mut out, vector_call(mut l, "high_i32", take words, 2))
     }
