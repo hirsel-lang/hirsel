@@ -1,6 +1,6 @@
 # Opus audio kernels
 
-Run `bash hirsel-perf/run --rows opus-dsp` in a Linux x86-64 bundle with GCC,
+Run `bash hirsel-perf/run --rows opus-dsp` in a Linux x86-64 bundle with GCC, GNU Make,
 AVX2 and FMA. Each row runs on one thread. The three engines process eight
 frames per repetition.
 
