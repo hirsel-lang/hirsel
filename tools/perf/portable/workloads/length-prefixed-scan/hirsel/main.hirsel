@@ -1,0 +1,350 @@
+const CORPUS_LEN: u64 = 4096u64
+
+const SEED: u64 = 0x517cc1b727220a95u64
+
+type ScanOutcome = Valid(records: u64, payload: u64, mix: u64) | Truncated(at: u64, records: u64)
+
+type ScanSummary {
+    buffers: u64,
+    valid: u64,
+    truncated: u64,
+    records: u64,
+    digest: u64,
+}
+
+fn next_word(x: u64) -> u64 noalloc {
+    int.wrapping_add(int.wrapping_mul(x, 6364136223846793005u64), 1442695040888963407u64)
+}
+
+fn scan_buffer(buf: Bytes) -> ScanOutcome noalloc {
+    let end = list.len(buf)
+    let mut pos = 0u64
+    let mut records = 0u64
+    let mut payload = 0u64
+    let mut mix = 0x9e3779b97f4a7c15u64
+    while pos < end {
+        let b0 = buf[pos]
+        pos += 1u64
+        let len: u64 = if b0 < 128u8 {
+            int.widen(b0)
+        } else {
+            if pos >= end {
+                return Truncated(at: pos - 1u64, records: records)
+            }
+            let b1 = buf[pos]
+            pos += 1u64
+            (int.widen(b0 & 127u8) << 8u64) | int.widen(b1)
+        }
+        if len > end - pos {
+            return Truncated(at: pos, records: records)
+        }
+        let edge: u64 = if len > 0u64 {
+            int.widen(buf[pos]) | (int.widen(buf[pos + len - 1u64]) << 8u64)
+        } else {
+            0u64
+        }
+        mix = int.wrapping_add(int.rotate_left(mix, 5u32), (len << 16u64) ^ edge ^ pos)
+        pos += len
+        payload += len
+        records += 1u64
+    }
+    Valid(records: records, payload: payload, mix: mix)
+}
+
+fn make_valid_buffer(size: u64, state0: u64, allow_two_byte: bool) -> (Bytes, u64) {
+    let mut state = state0
+    let mut buf: Bytes = list.with_capacity(size)
+    let mut pos = 0u64
+    let mut rec = 0u64
+    while pos < size {
+        state = next_word(state)
+        let rem = size - pos
+        let use_two = allow_two_byte && rem >= 3u64 && ((rec & 7u64) == 3u64)
+        let hdr_len = if use_two {
+            2u64
+        } else {
+            1u64
+        }
+        let avail = rem - hdr_len
+        let cap = if size <= 16u64 {
+            5u64
+        } else {
+            10u64
+        }
+        let n = if avail <= 3u64 {
+            avail
+        } else {
+            let bound = if avail < cap {
+                avail
+            } else {
+                cap
+            }
+            (state >> 32) % (bound + 1u64)
+        }
+        if use_two {
+            list.push(mut buf, 0x80u8)
+            list.push(mut buf, int.truncate(n))
+        } else {
+            list.push(mut buf, int.truncate(n))
+        }
+        for j in 0u64 .. n {
+            let v: u8 = int.truncate(((state >> 8) ^ (pos * 31u64 + j * 17u64 + 3u64)) & 255u64)
+            list.push(mut buf, v)
+        }
+        pos += hdr_len + n
+        rec += 1u64
+    }
+    (take buf, state)
+}
+
+fn make_truncated_16(kind: u64, state0: u64) -> (Bytes, u64) {
+    let mut state = state0
+    let mut buf: Bytes = list.with_capacity(16u64)
+    state = next_word(state)
+    let variant = kind & 3u64
+    if variant == 0u64 {
+        // Immediate header overflow at record 0.
+        let bad_len: u8 = int.truncate(16u64 + ((state >> 16) & 31u64))
+        list.push(mut buf, bad_len)
+        for j in 1u64 .. 16u64 {
+            list.push(mut buf, int.truncate(((state >> 8) + j * 13u64) & 255u64))
+        }
+        return (take buf, state)
+    }
+    if variant == 1u64 {
+        // One valid short record (1..4 bytes), then overflowing second record.
+        let n0 = 1u64 + ((state >> 24) & 3u64)
+        list.push(mut buf, int.truncate(n0))
+        for j in 0u64 .. n0 {
+            list.push(mut buf, int.truncate(((state >> 4) + j * 7u64) & 255u64))
+        }
+        let rem = 16u64 - (1u64 + n0)
+        let bad_len = rem + ((state >> 32) & 15u64)
+        list.push(mut buf, int.truncate(bad_len))
+        while list.len(buf) < 16u64 {
+            let idx = list.len(buf)
+            list.push(mut buf, int.truncate(((state >> 12) ^ (idx * 29u64)) & 255u64))
+        }
+        return (take buf, state)
+    }
+    if variant == 2u64 {
+        // Two valid short records, then overflowing third record.
+        let n0 = 1u64 + ((state >> 20) & 3u64)
+        let n1 = 1u64 + ((state >> 28) & 3u64)
+        list.push(mut buf, int.truncate(n0))
+        for j in 0u64 .. n0 {
+            list.push(mut buf, int.truncate(((state >> 6) + j * 11u64) & 255u64))
+        }
+        list.push(mut buf, int.truncate(n1))
+        for j in 0u64 .. n1 {
+            list.push(mut buf, int.truncate(((state >> 14) + j * 19u64) & 255u64))
+        }
+        let rem = 16u64 - (2u64 + n0 + n1)
+        let bad_len = rem + ((state >> 36) & 15u64)
+        list.push(mut buf, int.truncate(bad_len))
+        while list.len(buf) < 16u64 {
+            let idx = list.len(buf)
+            list.push(mut buf, int.truncate(((state >> 18) ^ (idx * 37u64)) & 255u64))
+        }
+        return (take buf, state)
+    }
+    // Variant 3: valid records filling bytes 0..15, then dangling 2-byte length marker at byte 15.
+    let (prefix, next_state) = make_valid_buffer(15u64, state, false)
+    state = next_state
+    buf = prefix
+    let bad_hi: u8 = int.truncate(0x80u64 | ((state >> 40) & 0x3fu64))
+    list.push(mut buf, bad_hi)
+    (take buf, state)
+}
+
+fn build_corpus(mode: String, count: u64) -> Result[List[Bytes], String] {
+    let mut out: List[Bytes] = list.with_capacity(count)
+    let mut state = SEED
+    if mode == "valid-16" {
+        for _ in 0u64 .. count {
+            let (b, next_s) = make_valid_buffer(16u64, state, false)
+            state = next_s
+            list.push(mut out, take b)
+        }
+        return Ok(take out)
+    }
+    if mode == "valid-64" {
+        state = state ^ 0xa0761d6478bd642fu64
+        for _ in 0u64 .. count {
+            let (b, next_s) = make_valid_buffer(64u64, state, true)
+            state = next_s
+            list.push(mut out, take b)
+        }
+        return Ok(take out)
+    }
+    if mode == "truncated-16" {
+        state = state ^ 0xe7037ed1a0b428dbu64
+        for i in 0u64 .. count {
+            let (b, next_s) = make_truncated_16(i, state)
+            state = next_s
+            list.push(mut out, take b)
+        }
+        return Ok(take out)
+    }
+    if mode == "mixed" {
+        state = state ^ 0x8ebc6af09c88c6e3u64
+        for i in 0u64 .. count {
+            let slot = i % 3u64
+            let (b, next_s) = if slot == 0u64 {
+                make_valid_buffer(16u64, state, false)
+            } else if slot == 1u64 {
+                make_valid_buffer(64u64, state, true)
+            } else {
+                make_truncated_16(i / 3u64, state)
+            }
+            state = next_s
+            list.push(mut out, take b)
+        }
+        return Ok(take out)
+    }
+    Error("unknown mode: \(mode)")
+}
+
+fn run_scan(corpus: List[Bytes], passes: u64) -> ScanSummary noalloc {
+    let n = list.len(corpus)
+    let mut valid = 0u64
+    let mut truncated = 0u64
+    let mut records = 0u64
+    let mut digest = 0u64
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. n {
+            match scan_buffer(corpus[i]) {
+                Valid(records: r, payload: p, mix: m) => {
+                    valid += 1u64
+                    records += r
+                    digest = int.wrapping_add(int.rotate_left(digest, 7u32), m ^ p ^ (r << 32u64))
+                },
+                Truncated(at: pos, records: r) => {
+                    truncated += 1u64
+                    records += r
+                    digest = int.wrapping_add(
+                        int.rotate_left(digest, 11u32),
+                        0x55aa000000000000u64 ^ (pos << 16u64) ^ r,
+                    )
+                },
+            }
+        }
+    }
+    ScanSummary(
+        buffers: n * passes,
+        valid: valid,
+        truncated: truncated,
+        records: records,
+        digest: digest,
+    )
+}
+
+fn hex_u64(v: u64) -> String {
+    let mut out: Bytes = list.with_capacity(16)
+    for shift in [
+        60u64,
+        56u64,
+        52u64,
+        48u64,
+        44u64,
+        40u64,
+        36u64,
+        32u64,
+        28u64,
+        24u64,
+        20u64,
+        16u64,
+        12u64,
+        8u64,
+        4u64,
+        0u64,
+    ] {
+        let nib: u8 = int.truncate((v >> shift) & 15u64)
+        list.push(
+            mut out,
+            if nib < 10u8 {
+                b'0' + nib
+            } else {
+                b'a' + (nib - 10u8)
+            },
+        )
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word_at(argv, at)) ?=> |_| "argument \(at) is not a number"
+    Ok(n)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode == "check" {
+        let mut lines = string.new()
+        for m in ["valid-16", "valid-64", "truncated-16", "mixed"] {
+            let corpus = build_corpus(clone(m), 256u64)?
+            let s = run_scan(corpus, 4u64)
+            string.push(
+                mut lines, "\(m) \(s.buffers) \(s.valid) \(s.truncated) \(s.records) \(hex_u64(s.digest))\n",
+            )
+        }
+        stdout.write(out, lines) ?=> |_| "stdout"
+        return Ok(())
+    }
+    let passes = number(argv, 1)?
+    if passes == 0u64 {
+        return Error("expected positive passes")
+    }
+    let corpus = build_corpus(clone(mode), CORPUS_LEN)?
+    let dir = counted(d, argv, 2)
+    count(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let summary = run_scan(corpus, passes)
+    let ns = host.mono_ns(clock) - start
+    count(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"mode\":\"\(mode)\",\"buffers\":\(summary.buffers),\"valid\":\(summary.valid),\"truncated\":\(summary.truncated),\"records\":\(summary.records),\"digest\":\"\(hex_u64(summary.digest))\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
