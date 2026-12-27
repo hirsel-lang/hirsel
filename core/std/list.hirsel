@@ -35,7 +35,7 @@ fn exact_zero_byte_marks(x: u64) -> u64 noalloc {
 
 fn spread_byte(byte: u8) -> u64 noalloc {
     let one: u64 = int.widen(byte)
-    one * 0x0101010101010101
+    int.wrapping_mul(one, 0x0101010101010101)
 }
 
 fn first_mark(start: u64, head: u64, at: u64, tail: u64) -> Option[u64] noalloc {
@@ -92,7 +92,7 @@ fn rfind_byte_lanes(hay: Bytes, byte: u8) -> u64 noalloc {
 
 // The first 32 bytes have missed. The final vector may overlap bytes already ruled out.
 // Return offsets in the validated slice, using its length for a miss.
-fn find_byte1_lanes(xs: Bytes, start: u64, end: u64, byte: u8) -> u64 noalloc {
+fn find_byte1_lanes(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noalloc {
     let hay = list.slice(xs, start, end)
     let n = list.len(hay)
     let v0: Simd[u8, 32] = simd.splat(byte)
@@ -111,26 +111,44 @@ fn find_byte1_lanes(xs: Bytes, start: u64, end: u64, byte: u8) -> u64 noalloc {
             if simd.bitmask((m0 | m1) | (m2 | m3)) != 0 {
                 let low = simd.bitmask(m0) | (simd.bitmask(m1) << 32)
                 if low != 0 {
-                    return int.wrapping_add(i, int.widen(int.trailing_zeros(low)))
+                    return Some(int.wrapping_add(
+                        start,
+                        int.wrapping_add(i, int.widen(int.trailing_zeros(low))),
+                    ))
                 }
                 let high = simd.bitmask(m2) | (simd.bitmask(m3) << 32)
                 let offset: u64 = int.widen(int.trailing_zeros(high))
-                return int.wrapping_add(int.wrapping_add(i, 64), offset)
+                return Some(int.wrapping_add(
+                    start,
+                    int.wrapping_add(int.wrapping_add(i, 64), offset),
+                ))
             }
             i = int.wrapping_add(i, 128)
         }
     }
-    let last = n - 32
-    while i < n {
-        let at = order.min(i, last)
-        let x: Simd[u8, 32] = list.lanes(hay, at)
-        let mask = simd.bitmask(simd.eq(x, v0))
+    // At most 127 bytes are left. The last 64 may overlap bytes already ruled out.
+    if n - i > 64 {
+        let a: Simd[u8, 32] = list.lanes(hay, i)
+        let b: Simd[u8, 32] = list.lanes(hay, int.wrapping_add(i, 32))
+        let mask = simd.bitmask(simd.eq(a, v0)) | (simd.bitmask(simd.eq(b, v0)) << 32)
         if mask != 0 {
-            return int.wrapping_add(at, int.widen(int.trailing_zeros(mask)))
+            return Some(int.wrapping_add(
+                start,
+                int.wrapping_add(i, int.widen(int.trailing_zeros(mask))),
+            ))
         }
-        i = int.wrapping_add(i, 32)
     }
-    n
+    let at = n - 64
+    let a: Simd[u8, 32] = list.lanes(hay, at)
+    let b: Simd[u8, 32] = list.lanes(hay, int.wrapping_add(at, 32))
+    let mask = simd.bitmask(simd.eq(a, v0)) | (simd.bitmask(simd.eq(b, v0)) << 32)
+    if mask != 0 {
+        return Some(int.wrapping_add(
+            start,
+            int.wrapping_add(at, int.widen(int.trailing_zeros(mask))),
+        ))
+    }
+    None
 }
 
 fn find_byte2_lanes(xs: Bytes, start: u64, end: u64, a: u8, b: u8) -> u64 noalloc {
@@ -357,12 +375,7 @@ pub fn find_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noall
             if low != 0 {
                 return Some(int.wrapping_add(start, int.widen(int.trailing_zeros(low))))
             }
-            let found = find_byte1_lanes(xs, start, end, byte)
-            return if found < n {
-                Some(int.wrapping_add(start, found))
-            } else {
-                None
-            }
+            return find_byte1_lanes(xs, start, end, byte)
         }
         let at = n - 32
         let tail: Simd[u8, 32] = list.lanes(hay, at)
@@ -931,80 +944,107 @@ pub fn find_prepared(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] n
     if m == 0 {
         return Some(start)
     }
-    let last = n - m
-    if last - start < 31 {
-        return find_pair_short(xs, search, start, last)
+    let count = n - start - m + 1
+    if count >= 64 {
+        return find_pair_long(xs, start, search)
     }
-    let mut from = start
-    let mut misses = 0u64
-    while from <= last {
-        let (base, mask) = pair_block(xs, search, from, last)
-        if mask == 0 {
-            return None
-        }
-        let mut bits = mask
-        while bits != 0 {
-            let lane: u64 = int.widen(int.trailing_zeros(bits))
-            let at = int.wrapping_add(base, lane)
-            let matched = if m > 3 {
-                matches_candidate(xs, at, search.needle, m)
-            } else {
-                m == 2 || xs[int.wrapping_add(at, 1)] == search.needle[1]
-            }
-            if matched {
-                return Some(at)
-            }
-            misses += 1
-            // Each failed verification can cost m bytes. Allow two up
-            // front, then one per m bytes advanced. Two-Way takes over
-            // before repeated near-matches can make the scan quadratic.
-            if misses > 2 + (at - start) / m {
-                if at == last {
-                    return None
-                }
-                return find_two_way(xs, at + 1, search.needle, m, last, false)
-            }
-            bits = bits & (bits - 1)
-        }
-        from = int.wrapping_add(base, 64)
-    }
-    None
-}
-
-// The first match among at most 31 starts, start and last included.
-fn find_pair_short(xs: Bytes, search: ByteSearch, start: u64, last: u64) -> Option[u64] noalloc {
-    let m = list.len(search.needle)
-    let r1 = search.first
-    let r2 = search.second
-    let b1 = search.needle[r1]
-    let b2 = search.needle[r2]
-    if last - start < 15 {
-        for at in start .. last + 1 {
-            if xs[at + r1] == b1
-                && xs[at + r2] == b2
+    let b1 = search.needle[search.first]
+    let b2 = search.needle[search.second]
+    if count < 8 {
+        for at in start .. start + count {
+            if xs[at + search.first] == b1
+                && xs[at + search.second] == b2
                 && matches_candidate(xs, at, search.needle, m) {
                 return Some(at)
             }
         }
         return None
     }
-    let v1: Simd[u8, 16] = simd.splat(b1)
-    let v2: Simd[u8, 16] = simd.splat(b2)
-    let tail = last - 15
-    let a: Simd[u8, 16] = list.lanes(xs, start + r1)
-    let b: Simd[u8, 16] = list.lanes(xs, start + r2)
-    let c: Simd[u8, 16] = list.lanes(xs, tail + r1)
-    let d: Simd[u8, 16] = list.lanes(xs, tail + r2)
-    let low = simd.bitmask(simd.eq(a, v1) & simd.eq(b, v2))
-    let high = simd.bitmask(simd.eq(c, v1) & simd.eq(d, v2))
-    let mut bits = low | (high << (tail - start))
+    // Byte k of either window belongs to the candidate at start + k.
+    let i = int.wrapping_add(start, search.first)
+    let j = int.wrapping_add(start, search.second)
+    let one = list.slice(xs, i, int.wrapping_add(i, count))
+    let two = list.slice(xs, j, int.wrapping_add(j, count))
+    // Loads at both ends overlap to cover any count without reading past it.
+    let mut bits = 0u64
+    if count > 32 {
+        let v1: Simd[u8, 32] = simd.splat(b1)
+        let v2: Simd[u8, 32] = simd.splat(b2)
+        let tail = count - 32
+        let a: Simd[u8, 32] = list.lanes(one, 0)
+        let b: Simd[u8, 32] = list.lanes(two, 0)
+        let c: Simd[u8, 32] = list.lanes(one, tail)
+        let d: Simd[u8, 32] = list.lanes(two, tail)
+        let low = simd.bitmask(simd.eq(a, v1) & simd.eq(b, v2))
+        let high = simd.bitmask(simd.eq(c, v1) & simd.eq(d, v2))
+        bits = low | (high << tail)
+    } else if count >= 16 {
+        let v1: Simd[u8, 16] = simd.splat(b1)
+        let v2: Simd[u8, 16] = simd.splat(b2)
+        let tail = count - 16
+        let a: Simd[u8, 16] = list.lanes(one, 0)
+        let b: Simd[u8, 16] = list.lanes(two, 0)
+        let c: Simd[u8, 16] = list.lanes(one, tail)
+        let d: Simd[u8, 16] = list.lanes(two, tail)
+        let low = simd.bitmask(simd.eq(a, v1) & simd.eq(b, v2))
+        let high = simd.bitmask(simd.eq(c, v1) & simd.eq(d, v2))
+        bits = low | (high << tail)
+    } else {
+        let v1 = spread_byte(b1)
+        let v2 = spread_byte(b2)
+        let tail = count - 8
+        let a: u64 = list.word_le(one, 0)
+        let b: u64 = list.word_le(two, 0)
+        let c: u64 = list.word_le(one, tail)
+        let d: u64 = list.word_le(two, tail)
+        let low = zero_byte_mask((a ^ v1) | (b ^ v2))
+        let high = zero_byte_mask((c ^ v1) | (d ^ v2))
+        bits = low | (high << tail)
+    }
     while bits != 0 {
-        let lane: u64 = int.widen(int.trailing_zeros(bits))
-        let at = int.wrapping_add(start, lane)
+        let at = int.wrapping_add(start, int.widen(int.trailing_zeros(bits)))
         if matches_candidate(xs, at, search.needle, m) {
             return Some(at)
         }
         bits = bits & (bits - 1)
+    }
+    None
+}
+
+// Bit k is set when byte k of x is zero: the product gathers the eight marks.
+fn zero_byte_mask(x: u64) -> u64 noalloc {
+    int.wrapping_mul(exact_zero_byte_marks(x) >> 7, 0x0102040810204080) >> 56
+}
+
+// The same search over at least 64 candidates and a needle of two bytes or more.
+fn find_pair_long(xs: Bytes, start: u64, search: ByteSearch) -> Option[u64] noalloc {
+    let m = list.len(search.needle)
+    let last = list.len(xs) - m
+    let mut from = start
+    let mut misses = 0u64
+    while from <= last {
+        let (base, mask) = pair_block(xs, search, start, from, last)
+        let mut bits = mask
+        while bits != 0 {
+            let at = int.wrapping_add(base, int.widen(int.trailing_zeros(bits)))
+            if matches_candidate(xs, at, search.needle, m) {
+                return Some(at)
+            }
+            // A failure on a longer needle can cost m bytes. Allow two up
+            // front, then one per m bytes advanced. Two-Way takes over
+            // before repeated near-matches can make the scan quadratic.
+            if m > 32 {
+                misses += 1
+                if misses > 2 + (at - start) / m {
+                    if at == last {
+                        return None
+                    }
+                    return find_two_way(xs, at + 1, search.needle, m, last, false)
+                }
+            }
+            bits = bits & (bits - 1)
+        }
+        from = int.wrapping_add(base, 64)
     }
     None
 }
@@ -1324,51 +1364,36 @@ fn find_rare_pair(needle: Bytes, m: u64) -> (u64, u64) noalloc {
     (r1, r2)
 }
 
-// Both probe bytes already match. For three bytes only the middle remains.
-// For 4..31 bytes compare the largest fitting word or vector at each end.
-// They cover the entire needle, even when the two loads overlap.
+// Both probe bytes already match, so a needle of three bytes leaves its middle.
+// From 4 to 32 bytes the largest fitting word or vector is compared at each
+// end. The two loads cover the entire needle, even when they overlap.
 fn matches_candidate(hay: Bytes, at: u64, needle: Bytes, m: u64) -> bool noalloc {
-    if m == 2 {
-        return true
-    }
-    if m == 3 {
+    if m < 4 {
         return hay[int.wrapping_add(at, 1)] == needle[1]
     }
-    if m < 8 {
+    if m <= 8 {
+        let end = m - 4
         let a: u32 = list.word_le(hay, at)
         let b: u32 = list.word_le(needle, 0)
-        if a != b || m == 4 {
-            return a == b
-        }
-        let end = m - 4
         let c: u32 = list.word_le(hay, int.wrapping_add(at, end))
         let d: u32 = list.word_le(needle, end)
-        return c == d
+        return (a ^ b) | (c ^ d) == 0
     }
-    if m < 16 {
+    if m <= 16 {
+        let end = m - 8
         let a: u64 = list.word_le(hay, at)
         let b: u64 = list.word_le(needle, 0)
-        if a != b || m == 8 {
-            return a == b
-        }
-        let end = m - 8
         let c: u64 = list.word_le(hay, int.wrapping_add(at, end))
         let d: u64 = list.word_le(needle, end)
-        return c == d
+        return (a ^ b) | (c ^ d) == 0
     }
-    if m < 32 {
+    if m <= 32 {
+        let end = m - 16
         let a: Simd[u8, 16] = list.lanes(hay, at)
         let b: Simd[u8, 16] = list.lanes(needle, 0)
-        if simd.any(a ^ b) {
-            return false
-        }
-        if m == 16 {
-            return true
-        }
-        let end = m - 16
         let c: Simd[u8, 16] = list.lanes(hay, int.wrapping_add(at, end))
         let d: Simd[u8, 16] = list.lanes(needle, end)
-        return !simd.any(c ^ d)
+        return !simd.any((a ^ b) | (c ^ d))
     }
     let mut i = 0u64
     let end = m - 32
@@ -1385,52 +1410,52 @@ fn matches_candidate(hay: Bytes, at: u64, needle: Bytes, m: u64) -> bool noalloc
     !simd.any(a ^ b)
 }
 
-// Return the first nonempty block of candidate starts, as (base, mask).
-// Bit k means both bytes agree at start base + k. last is inclusive.
-// The two probes lie inside the needle, so a group of 64 valid starts
-// permits 64 bytes to be read from either probe position.
-fn pair_block(hay: Bytes, search: ByteSearch, from: u64, last: u64) -> (u64, u64) noalloc {
-    let r1 = search.first
-    let r2 = search.second
-    let v1: Simd[u8, 32] = simd.splat(search.needle[r1])
-    let v2: Simd[u8, 32] = simd.splat(search.needle[r2])
-    let mut at = from
-    if last >= 63 {
-        let end = last - 63
-        while at <= end {
-            let i = int.wrapping_add(at, r1)
-            let j = int.wrapping_add(at, r2)
-            let a: Simd[u8, 32] = list.lanes(hay, i)
-            let b: Simd[u8, 32] = list.lanes(hay, j)
-            let low = simd.eq(a, v1) & simd.eq(b, v2)
-            let c: Simd[u8, 32] = list.lanes(hay, int.wrapping_add(i, 32))
-            let d: Simd[u8, 32] = list.lanes(hay, int.wrapping_add(j, 32))
-            let high = simd.eq(c, v1) & simd.eq(d, v2)
-            // Sparse searches need only one mask reduction on a miss.
-            // Keep the halves separate until a hit needs its position.
-            if simd.bitmask(low | high) != 0 {
-                return (at, simd.bitmask(low) | (simd.bitmask(high) << 32))
-            }
-            at = int.wrapping_add(at, 64)
+// The first nonempty block of 64 starts at or after from, as (base, mask):
+// bit k means that both probes agree at the start base + k. The search covers
+// start..=last, at least 64 starts, and from is one of them. Mask 0 is a miss.
+fn pair_block(
+    hay: Bytes,
+    search: ByteSearch,
+    start: u64,
+    from: u64,
+    last: u64,
+) -> (u64, u64) noalloc {
+    let v1: Simd[u8, 32] = simd.splat(search.needle[search.first])
+    let v2: Simd[u8, 32] = simd.splat(search.needle[search.second])
+    let n = last - start + 1
+    let i = start + search.first
+    let j = start + search.second
+    let one = list.slice(hay, i, i + n)
+    let two = list.slice(hay, j, j + n)
+    let end = n - 64
+    let mut at = from - start
+    while at <= end {
+        let a: Simd[u8, 32] = list.lanes(one, at)
+        let b: Simd[u8, 32] = list.lanes(two, at)
+        let low = simd.eq(a, v1) & simd.eq(b, v2)
+        let c: Simd[u8, 32] = list.lanes(one, int.wrapping_add(at, 32))
+        let d: Simd[u8, 32] = list.lanes(two, int.wrapping_add(at, 32))
+        let high = simd.eq(c, v1) & simd.eq(d, v2)
+        // Sparse searches need only one mask reduction on a miss.
+        // Keep the halves separate until a hit needs its position.
+        if simd.bitmask(low | high) != 0 {
+            let mask = simd.bitmask(low) | (simd.bitmask(high) << 32)
+            return (int.wrapping_add(start, at), mask)
         }
+        at = int.wrapping_add(at, 64)
     }
-    if at > last {
-        return (at, 0)
+    let base = int.wrapping_add(start, at)
+    if at >= n {
+        return (base, 0)
     }
-    // The final load ends at the last possible start for each probe.
-    // With fewer than 32 starts left, discard the already tested prefix.
-    // Otherwise OR the overlapping masks at their actual separation.
-    let tail = last - 31
-    let c: Simd[u8, 32] = list.lanes(hay, tail + r1)
-    let d: Simd[u8, 32] = list.lanes(hay, tail + r2)
-    let high = simd.bitmask(simd.eq(c, v1) & simd.eq(d, v2))
-    if at >= tail {
-        return (at, high >> (at - tail))
-    }
-    let a: Simd[u8, 32] = list.lanes(hay, at + r1)
-    let b: Simd[u8, 32] = list.lanes(hay, at + r2)
+    // Load the last 64 starts and shift out those already tested.
+    let a: Simd[u8, 32] = list.lanes(one, end)
+    let b: Simd[u8, 32] = list.lanes(two, end)
+    let c: Simd[u8, 32] = list.lanes(one, int.wrapping_add(end, 32))
+    let d: Simd[u8, 32] = list.lanes(two, int.wrapping_add(end, 32))
     let low = simd.bitmask(simd.eq(a, v1) & simd.eq(b, v2))
-    (at, low | (high << (tail - at)))
+    let high = simd.bitmask(simd.eq(c, v1) & simd.eq(d, v2))
+    (base, (low | (high << 32)) >> (at - end))
 }
 
 // Both directions use the same Two-Way search. In reverse, logical byte zero
