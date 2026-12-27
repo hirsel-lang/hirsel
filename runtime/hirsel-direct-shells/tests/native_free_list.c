@@ -337,11 +337,10 @@ static struct Object take_full(Word stride, Word width, Word items, Word first) 
 }
 
 static void detach(struct Object *o) {
-    const Word capacity = inside(o) ? o->items : o->at[2];
+    const Word capacity = o->at[2];
     struct Out got = list_detach(o->at, o->stride, o->width);
     assert(got.status == 0 && !inside(o));
     assert(o->at[1] == o->items && o->at[2] == capacity && !o->at[0] == !capacity);
-    o->charge = rounded(capacity * o->width, 8);
 }
 
 static void check(const struct Object *o) {
@@ -950,23 +949,23 @@ static void one_block_lists(void) {
     check(held + 1);
     check(held + 2);
 
-    /* With no room left the items still move, and their charge stays where it was. */
+    /* With no room left the items still move, and the whole charge stays where it was. */
     held[3].items = held[3].at[1] = 7;
     detach(held + 3);
     held[4].items = held[4].at[1] = 0;
     detach(held + 4);
-    assert(held[3].charge == 96 && !held[4].charge && !held[4].at[0]);
-    assert(outer[0] == 1000 + 96 && state[LIMIT_W] == UINT64_MAX);
+    assert(held[3].at[2] == 9 && held[4].at[2] == 8);
+    assert(outer[0] == 1000 + 120 + 64 && state[LIMIT_W] == UINT64_MAX);
     check(held + 3);
     Word *moved = (Word *)held[3].at[0];
     detach(held + 3);
     assert(held[3].at[0] == (Word)moved);
     held[3].at[0] = 0;
     free_list(held[3].at);
-    assert(outer[0] == 1000 + 96);
+    assert(outer[0] == 1000 + 120 + 64);
     intact(moved, 21, 900);
     heap_free(moved);
-    assert(outer[0] == 1000 && state[LIMIT_W] == UINT64_MAX);
+    assert(outer[0] == 1000 + 64 && state[LIMIT_W] == UINT64_MAX);
     held[3].at = 0;
     drop(held + 1);
     drop(held + 2);

@@ -1679,9 +1679,9 @@
     host_memory
 
 .section .text.list_detach,"ax"
-    # list_detach(list=rdi, stride=rsi, logical=rdx) moves storage out of the header's block into
-    # one of exactly the list's items, with their part of the charge. It admits nothing, so no
-    # limit refuses it. The bytes left behind are uncharged: the caller releases the header next.
+    # list_detach(list=rdi, stride=rsi) moves storage out of the header's block into one of the
+    # same capacity, with its charge, so the list is as if its storage had never shared a block.
+    # It admits nothing, so no limit refuses it. The bytes left behind are uncharged.
     lea rax, [rdi + LIST_STORAGE]
     cmp [rdi], rax
     je .Linside
@@ -1701,29 +1701,23 @@
     push rbx
     mov r15, rdi
     mov rdi, r9
-    mov rcx, [r15 + 8]
-    imul rsi, rcx
-    imul rdx, rcx
-    add rdx, 7
-    and rdx, -8
-    mov r13, rdx
-    mov r12, rsi
+    mov r12, [r15 + 8]
+    imul r12, rsi
+    imul rsi, [r15 + 16]
     xor ebx, ebx
-    xor eax, eax
     mov r11, rdi
-    test rsi, rsi
-    je .Lmoved
     allocate rbx, .Ldet_denied, 32, zero=0, resolved=1
-    mov r11, rdi
     movzx ecx, byte ptr [rax - 16]
     mov rdx, [r15 - 16]
     and rdx, -256
     or rdx, rcx
     mov [rax - 16], rdx
-    mov [rax - 8], r13
+    mov rcx, [r15 - 8]
+    mov [rax - 8], rcx
     # Both payloads are whole multiples of 16 bytes.
     add r12, 15
     and r12, -16
+    je .Lmoved
 .Lmove_items:
     movups xmm0, [r15 + r12 + LIST_STORAGE - 16]
     movups [rax + r12 - 16], xmm0
@@ -1731,14 +1725,8 @@
     jne .Lmove_items
 .Lmoved:
     mov [r15], rax
-    mov rax, [r15 + 8]
-    mov [r15 + 16], rax
-    lea rdi, [r15 - 16]
-    sub [rdi + 8], r13
-    mov rsi, [rdi]
-    refund
     xor eax, eax
-    mov [rdi + 8], rax
+    mov [r15 - 8], rax
     finish .Ldet_denied, rbx, r12, r13, r15
 .Ldet_trap:
     ud2

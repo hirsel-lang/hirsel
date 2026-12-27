@@ -1646,7 +1646,7 @@ static void link_list_routines(void) {
     const struct { unsigned char *at, *end; int count, rows[6]; } routines[] = {
         {task_list_new, task_list_new_end, 3, {SMALL, ALLOC, RAISE}},
         {task_list_one_block, task_list_one_block_end, 4, {SMALL, DIRTY, FREE_VALUE, RAISE}},
-        {task_list_detach, task_list_detach_end, 4, {SMALL, DIRTY, REFUND, RAISE}},
+        {task_list_detach, task_list_detach_end, 3, {SMALL, DIRTY, RAISE}},
         {task_list_reserve, task_list_reserve_end, 6,
          {SMALL, DIRTY, FREE_SMALL, FREE_MISS, REFUND, RAISE}},
         {task_list_try_reserve, task_list_try_reserve_end, 3, {DIRTY, FREE_VALUE, REFUND}},
@@ -1840,23 +1840,23 @@ static void verify_one_block_lists(void) {
     uint64_t *moved = full_list(ctx, 8, 100, 8);
     assert_room(ctx, 0);
     moved[1] = 70;
-    // No room is needed to move the items apart.
+    // Moving the items apart keeps the room the list was charged for, so it never needs more.
     raised.count = 0;
     assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && !raised.count);
     assert_unpaid(moved);
-    assert(!one_block(moved) && moved[1] == 70 && moved[2] == 70 && moved[3] == 560);
+    assert(!one_block(moved) && moved[1] == 70 && moved[2] == 100 && moved[3] == 800);
     assert_items((void *)moved[0], 560);
-    assert_room(ctx, 240);
+    assert_room(ctx, 0);
     const uint64_t data = moved[0];
     assert(!CALL(ctx, task_list_detach, (uint64_t)moved, 8, 8, 8).status && moved[0] == data);
     hirsel_core_limit_exit(ctx);
-    assert_room(ctx, ROOT - 80 - 88 - 560);
+    assert_room(ctx, ROOT - 80 - 88 - 800);
     free_list(ctx, kept);
-    assert_room(ctx, ROOT - 88 - 560);
+    assert_room(ctx, ROOT - 88 - 800);
     assert(!CALL(ctx, task_list_reserve, (uint64_t)grown, 8, 1, 8, 4, 8).status);
-    assert_room(ctx, ROOT - 176 - 560);
+    assert_room(ctx, ROOT - 176 - 800);
     moved[0] = 0;
-    hirsel_core_free_value(ctx, (void *)data, 560);
+    hirsel_core_free_value(ctx, (void *)data, 800);
     assert_room(ctx, ROOT - 176);
     free_list(ctx, moved);
     free_list(ctx, grown);
@@ -1875,10 +1875,11 @@ static void verify_one_block_lists(void) {
     uint64_t *empty = full_list(ctx, 8, 4, 8);
     empty[1] = 0;
     assert(!CALL(ctx, task_list_detach, (uint64_t)empty, 8, 8, 8).status);
-    assert(!empty[0] && !empty[2] && !empty[3]);
+    assert(!one_block(empty) && empty[2] == 4 && empty[3] == 32);
     assert_unpaid(empty);
-    assert_room(ctx, ROOT);
+    assert_room(ctx, ROOT - 32);
     free_list(ctx, empty);
+    assert_room(ctx, ROOT);
 
     // Without memory for the move the list stays as it was, and the caller hears of it.
     uint64_t *stuck = full_list(ctx, 8, 9, 8);

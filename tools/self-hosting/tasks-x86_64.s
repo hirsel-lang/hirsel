@@ -10,7 +10,7 @@
 .endm
 
 # Copy exactly \count bytes from disjoint \source to \destination. Full tails overlap the
-# preceding move, and the short tail reads one byte at a time so spare capacity is never read.
+# preceding move, and fewer than 8 bytes go one at a time so spare capacity is never read.
 .macro COPY_EXACT source, destination, count
     cmp \count, 32
     jb .Lcopy_small\@
@@ -53,6 +53,14 @@
     movups [r11], xmm0
     jmp .Lcopy_done\@
 .Lcopy_bytes\@:
+    cmp \count, 8
+    jb .Lcopy_short\@
+    mov r10, [\source]
+    mov r11, [\source+\count-8]
+    mov [\destination], r10
+    mov [\destination+\count-8], r11
+    jmp .Lcopy_done\@
+.Lcopy_short\@:
     test \count, \count
     je .Lcopy_done\@
 .Lcopy_byte\@:
@@ -1197,9 +1205,9 @@
 
 .section .text.task_list_detach
     # Native (l=rdi, stride=rsi, logical=rdx, alignment=rcx). Moves storage out of the header's
-    # block into one of exactly the list's items, with their part of the charge and its payer. It
-    # admits nothing, so no limit refuses it. A refused block raises and leaves the list as it was.
-    # The bytes left behind are uncharged: the caller releases the header next.
+    # block into one of the same capacity, with its charge and payer, so the list is as if its
+    # storage had never shared a block. It admits nothing, so no limit refuses it. A refused block
+    # raises and leaves the list as it was. The bytes left behind are uncharged.
     lea rax, [rdi+LIST_STORAGE]
     cmp [rdi], rax
     je .Ltld_inside
@@ -1210,15 +1218,10 @@
     mov [rsp+48], rdi
     mov [rsp+72], rcx
     mov rax, [rdi+8]
-    imul rdx, rax
-    add rdx, 7
-    and rdx, -8
-    mov [rsp+56], rdx
-    imul rsi, rax
+    imul rax, rsi
+    mov [rsp+56], rax
+    imul rsi, [rdi+16]
     mov [rsp+64], rsi
-    xor eax, eax
-    test rsi, rsi
-    je .Ltld_empty
     mov rdi, r14
     xor edx, edx
     IMPORT
@@ -1240,29 +1243,17 @@
     mov r8, [rsp+48]
     lea rsi, [r8+LIST_STORAGE]
     mov r9, rax
-    mov rcx, [rsp+64]
+    mov rcx, [rsp+56]
     COPY_EXACT rsi, r9, rcx
-.Ltld_charge:
-    mov rdx, [rsp+56]
+    mov rdx, [r8+24]
     mov rdi, [r8-8]
     mov [rax-16], rdx
     mov [rax-8], rdi
-.Ltld_empty:
-    mov r8, [rsp+48]
-    mov rdx, [rsp+56]
-    mov rdi, [r8-8]
-    mov rsi, [r8+24]
-    sub rsi, rdx
     mov [r8], rax
-    mov rcx, [r8+8]
-    mov [r8+16], rcx
-    mov [r8+24], rdx
-    xor eax, eax
-    mov [r8-16], rax
-    mov [r8-8], rax
-    IMPORT
-    add rsp, 88
     xor edx, edx
+    mov [r8-16], rdx
+    mov [r8-8], rdx
+    add rsp, 88
     ret
 .Ltld_oom:
     mov rdi, r14
