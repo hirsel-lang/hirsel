@@ -1519,6 +1519,16 @@ type RemoveResult[
     V: shareable + send,
 ] = Missing | Empty | Updated(Arc[Node[K, V]], bool)
 
+type OwnedRemoveResult[
+    K: ordered + shareable + send,
+    V: shareable + send,
+] =
+    OwnedMissing
+    | OwnedEmpty
+    | OwnedInPlace(bool)
+    | OwnedUpdated(Arc[Node[K, V]], bool)
+    | OwnedShared(Arc[Node[K, V]])
+
 /// Remove by path copying and sibling merge/redistribution. Missing keys share
 /// the original root and issue no ids. O(log32 n) nodes; Capacity leaves m valid.
 pub fn remove[K: ordered + shareable + send, V: shareable + send](
@@ -1541,6 +1551,354 @@ pub fn remove[K: ordered + shareable + send, V: shareable + send](
             }
         }
     }
+}
+
+/// Consuming delete. Unique nodes on the descent are edited in place through
+/// `arc.with_unique`; shared nodes use the ordinary persistent delete. Keep a
+/// snapshot for rollback because Capacity may consume the draft. The result
+/// preserves the flat-key cache and the same id order as `insert_owned`.
+pub fn remove_owned[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    take m: OMap[K, V],
+    k: K,
+) -> OMap[K, V] {
+    let OMap(head: old) = take m
+    let mut holder = match take old {
+        None => return new(),
+        Some(take h) => take h,
+    }
+    let result = remove_owned_arc(mut ids, mut holder, k)
+    match take result {
+        OwnedMissing => OMap(head: Some(take holder)),
+        OwnedShared(take h) => OMap(head: Some(take h)),
+        OwnedEmpty => new(),
+        OwnedInPlace(_) => {
+            if holder.depth > 0 && list.len(holder.kids) == 1 {
+                OMap(head: Some(arc.share(holder.kids[0])))
+            } else {
+                OMap(head: Some(take holder))
+            }
+        },
+        OwnedUpdated(take n, _) => {
+            if n.depth > 0 && list.len(n.kids) == 1 {
+                OMap(head: Some(arc.share(n.kids[0])))
+            } else {
+                OMap(head: Some(take n))
+            }
+        },
+    }
+}
+
+fn remove_owned_arc[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    mut holder: Arc[Node[K, V]],
+    k: K,
+) -> OwnedRemoveResult[K, V] {
+    let edited = arc.with_unique(
+        mut holder,
+        scoped fn(mut node: Node[K, V]) -> OwnedRemoveResult[K, V] {
+            if node.depth == 0 {
+                remove_owned_leaf(mut ids, mut node, k)
+            } else {
+                remove_owned_branch(mut ids, mut node, k)
+            }
+        },
+    )
+    match take edited {
+        Some(take result) => match take result {
+            OwnedUpdated(_, _)
+                | OwnedShared(_) => fail("owned delete returned a replacement while unique"),
+            other => other,
+        },
+        None => {
+            let keep = arc.share(holder)
+            match remove_node(mut ids, holder, k) {
+                Missing => OwnedShared(take keep),
+                Empty => OwnedEmpty,
+                Updated(take n, min_changed) => OwnedUpdated(take n, min_changed),
+            }
+        },
+    }
+}
+
+fn remove_owned_leaf[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    mut node: Node[K, V],
+    k: K,
+) -> OwnedRemoveResult[K, V] {
+    let old_len = list.len(node.rows)
+    let (at, hit) = row_find(node, k)
+    if !hit {
+        return OwnedMissing
+    }
+    if old_len == 1 {
+        return OwnedEmpty
+    }
+    remove_at(mut node.rows, at)
+    if !list.is_empty(node.keys) {
+        remove_at(mut node.keys, at)
+    }
+    node.size = old_len - 1
+    node.storage = leaf_storage(node.rows, node.keys)
+    ids += 1
+    node.stamp = ids
+    OwnedInPlace(at == 0)
+}
+
+fn remove_at[T](mut xs: List[T], at: u64) {
+    let n = list.len(xs)
+    if at + 1 < n {
+        for i in at .. n - 1 {
+            list.swap(mut xs, i, i + 1)
+        }
+    }
+    list.truncate(mut xs, n - 1)
+}
+
+fn insert_at[T](mut xs: List[T], at: u64, take value: T) {
+    push_at(mut xs, at, take value)
+}
+
+fn refresh_owned_keys[K: ordered + shareable + send, V: shareable + send](
+    mut node: Node[K, V],
+) -> Node[K, V] {
+    if list.is_empty(node.keys) {
+        return take node
+    }
+    for child in node.kids {
+        if list.is_empty(child.keys) {
+            node.keys = list.new()
+            return take node
+        }
+    }
+    list.truncate(mut node.keys, 0)
+    for child in node.kids {
+        let low: K = clone(child.keys[0])
+        list.push(mut node.keys, take low)
+    }
+    take node
+}
+
+fn refresh_owned_branch_storage[K: ordered + shareable + send, V: shareable + send](
+    mut node: Node[K, V],
+) -> Node[K, V] {
+    let lows = option.unwrap(node.lows)
+    let mut size = 0u64
+    let mut fixed = 136 + 8 * list.capacity(node.kids) + 32 + 16 * list.capacity(lows)
+    let mut decoded = 0u64
+    for child in node.kids {
+        size += child.size
+        fixed = int.saturating_add(fixed, child.storage.fixed)
+        decoded += child.storage.decoded
+    }
+    for low in lows {
+        decoded += separator_decoded(low)
+    }
+    node.size = size
+    node
+        .storage = Storage(
+        fixed: int.saturating_add(fixed, bytes[K] * list.capacity(node.keys)),
+        decoded,
+    )
+    take node
+}
+
+fn set_owned_separator[K: ordered + shareable + send, V: shareable + send](
+    mut node: Node[K, V],
+    at: u64,
+    child: Arc[Node[K, V]],
+) -> Node[K, V] {
+    let sep = minimum(child)
+    let fallback = share_separator(sep)
+    let mut lows = option.unwrap(replace(mut node.lows, None))
+    let changed = arc.with_unique(
+        mut lows,
+        scoped fn(mut xs: List[Separator[K, V]]) {
+            let _ = list.set(mut xs, at, take sep)
+        },
+    )
+    match take changed {
+        Some(_) => {
+            node.lows = Some(take lows)
+        },
+        None => {
+            let mut xs: List[Separator[K, V]] = list.with_capacity(list.len(lows))
+            for i in 0 .. list.len(lows) {
+                if i == at {
+                    list.push(mut xs, take fallback)
+                } else {
+                    list.push(mut xs, share_separator(lows[i]))
+                }
+            }
+            node.lows = Some(arc.new(take xs))
+        },
+    }
+    take node
+}
+
+fn splice_owned_children[K: ordered + shareable + send, V: shareable + send](
+    mut node: Node[K, V],
+    start: u64,
+    span: u64,
+    take first: Arc[Node[K, V]],
+    take second: Option[Arc[Node[K, V]]],
+) -> Node[K, V] {
+    let old_len = list.len(node.kids)
+    let extra = if let Some(_) = second {
+        1u64
+    } else {
+        0u64
+    }
+    list.set(mut node.kids, start, take first)
+    if span == 2 {
+        if let Some(take r) = take second {
+            list.set(mut node.kids, start + 1, take r)
+        } else {
+            remove_at(mut node.kids, start + 1)
+        }
+    } else if extra == 1 {
+        let r = option.unwrap(take second)
+        insert_at(mut node.kids, start + 1, take r)
+    }
+    let first_sep = minimum(node.kids[start])
+    let second_sep = if extra == 1 {
+        Some(minimum(node.kids[start + 1]))
+    } else {
+        None
+    }
+    let fallback_first = share_separator(first_sep)
+    let closure_first = share_separator(first_sep)
+    let mut fallback_second = match second_sep {
+        Some(s) => Some(share_separator(s)),
+        None => None,
+    }
+    let mut closure_second = match second_sep {
+        Some(s) => Some(share_separator(s)),
+        None => None,
+    }
+    let mut lows = option.unwrap(replace(mut node.lows, None))
+    let changed = arc.with_unique(
+        mut lows,
+        scoped fn(mut xs: List[Separator[K, V]]) {
+            if span == 2 && extra == 0 {
+                remove_at(mut xs, start + 1)
+            }
+            let _ = list.set(mut xs, start, take closure_first)
+            if let Some(take s) = replace(mut closure_second, None) {
+                if span == 1 {
+                    insert_at(mut xs, start + 1, take s)
+                } else {
+                    let _ = list.set(mut xs, start + 1, take s)
+                }
+            }
+        },
+    )
+    match take changed {
+        Some(_) => {
+            node.lows = Some(take lows)
+        },
+        None => {
+            let mut xs: List[Separator[K, V]] = list.with_capacity(old_len)
+            for i in 0 .. old_len {
+                if i == start {
+                    list.push(mut xs, take fallback_first)
+                } else if span == 2 && extra == 0 && i == start + 1 {
+                    ()
+                } else if let Some(s) = second_sep {
+                    if span == 1 && i == start + 1 {
+                        list.push(mut xs, take option.unwrap(replace(mut fallback_second, None)))
+                    } else {
+                        list.push(mut xs, share_separator(lows[i]))
+                    }
+                } else {
+                    list.push(mut xs, share_separator(lows[i]))
+                }
+            }
+            node.lows = Some(arc.new(take xs))
+        },
+    }
+    take node
+}
+
+fn remove_owned_branch[K: ordered + shareable + send, V: shareable + send](
+    mut ids: u64,
+    mut node: Node[K, V],
+    k: K,
+) -> OwnedRemoveResult[K, V] {
+    let at = child_index(node, k)
+    let old_len = list.len(node.kids)
+    let child = remove_owned_arc(mut ids, mut node.kids[at], k)
+    let (child_min, changed) = match take child {
+        OwnedMissing => return OwnedMissing,
+        OwnedShared(take same) => {
+            node.kids[at] = take same
+            return OwnedMissing
+        },
+        OwnedEmpty => {
+            if old_len == 1 {
+                return OwnedEmpty
+            }
+            remove_at(mut node.kids, at)
+            let mut lows = option.unwrap(replace(mut node.lows, None))
+            let changed_lows = arc.with_unique(
+                mut lows,
+                scoped fn(mut xs: List[Separator[K, V]]) {
+                    remove_at(mut xs, at)
+                },
+            )
+            match take changed_lows {
+                Some(_) => {
+                    node.lows = Some(take lows)
+                },
+                None => {
+                    node.lows = Some(arc.new(take lows))
+                },
+            }
+            (at == 0, true)
+        },
+        OwnedInPlace(min_changed) => (min_changed, true),
+        OwnedUpdated(take c, min_changed) => {
+            let _ = list.set(mut node.kids, at, take c)
+            (min_changed, true)
+        },
+    }
+    let new_at = if at < list.len(node.kids) {
+        at
+    } else {
+        list.len(node.kids) - 1
+    }
+    if list.len(node.kids) > 1 && node_count(node.kids[new_at]) < 16 {
+        let a = int.saturating_sub(new_at, 1)
+        let Pieces(first: left_node, second: right_node) = if new_at > 0 {
+            merge_pair(mut ids, node.kids[a], node.kids[a + 1])
+        } else {
+            merge_pair(mut ids, node.kids[0], node.kids[1])
+        }
+        let span = if let Some(_) = right_node {
+            2u64
+        } else {
+            2u64
+        }
+        node = splice_owned_children(mut node, a, span, take left_node, take right_node)
+        node = refresh_owned_keys(mut node)
+        node = refresh_owned_branch_storage(mut node)
+        ids += 1
+        node.stamp = ids
+        return OwnedInPlace(at == 0 && child_min)
+    }
+    if changed && !list.is_empty(node.kids) {
+        let current = node.kids[new_at]
+        if child_min {
+            node = set_owned_separator(mut node, new_at, current)
+        }
+        node = refresh_owned_keys(mut node)
+        node = refresh_owned_branch_storage(mut node)
+        ids += 1
+        node.stamp = ids
+    } else if changed {
+        return OwnedEmpty
+    }
+    OwnedInPlace(at == 0 && child_min)
 }
 
 fn remove_node[K: ordered + shareable + send, V: shareable + send](
