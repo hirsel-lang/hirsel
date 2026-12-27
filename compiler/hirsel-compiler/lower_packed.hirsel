@@ -39,6 +39,8 @@ type Pk {
     half: List[u64],
     // The wide value that holds two words.
     pairs: Map[(u64, u64), u64],
+    // How many operands of vector operations two words make.
+    asked: Map[(u64, u64), u64],
     made: Map[PkKey, u64],
     // The same for each wide value as `block` and `at`, and the value it stands for.
     wide_block: List[u64],
@@ -51,6 +53,10 @@ type Pk {
 }
 
 pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    // A body compiled before has its vectors whole.
+    if b.packed.len != 0 {
+        return None
+    }
     let mut any = false
     let mut any_canon = false
     for row in b.calls {
@@ -89,6 +95,9 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let _ = pk_elide_canonical(mut w)
     }
     pk_unused(mut w)
+    if pk_unread_homes(mut w) {
+        pk_unused(mut w)
+    }
     pk_early(mut w)
     Some(w)
 }
@@ -131,6 +140,10 @@ fn pk_may_pair(b: ir.Body, x: ir.AddressId, y: ir.AddressId) -> bool {
     if let (ir.SlotBase(l), ir.SlotBase(h)) = (a, c) {
         return int.widen::[u32, u64](l.id) + 1 == int.widen(h.id)
             || int.widen::[u32, u64](h.id) + 1 == int.widen(l.id)
+    }
+    // Two values can point a constant apart.
+    if let (ir.ValueBase(_), ir.ValueBase(_)) = (a, c) {
+        return true
     }
     a == c
 }
@@ -274,6 +287,7 @@ fn pk_facts(b: ir.Body, mut known: Known) -> Option[Pk] {
         uses: take use_count,
         half: take half,
         pairs: map.new(),
+        asked: map.new(),
         made: map.new(),
         wide_block: ir.empty_list(),
         wide_at: ir.empty_list(),
@@ -435,7 +449,9 @@ fn pk_params(b: ir.Body, mut p: Pk) {
             let row = b.calls[int.widen(c.id)]
             let (wides, _) = machine.pack_arguments(op)
             for i in 0u64 .. wides {
-                ir.push(mut wanted, (pk_arg(b, row, 2 * i), pk_arg(b, row, 2 * i + 1)))
+                let pair = (pk_arg(b, row, 2 * i), pk_arg(b, row, 2 * i + 1))
+                ir.map_insert(mut p.asked, pair, option.unwrap_or(ir.map_get(p.asked, pair), 0) + 1)
+                ir.push(mut wanted, pair)
             }
             if machine.pack_wide(op) {
                 let first: u64 = int.widen(row.results.start)
@@ -892,11 +908,61 @@ fn pk_load(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u6
         }
     }
     let t = p.block[lo]
+    if let Some(have) = pk_stored(b, mut w, mut p, x, y, t, first) {
+        pk_holds_pair(mut p, have, lo, hi)
+        return Some(have)
+    }
     let made = pk_wide(mut p, t, last)
     pk_holds_pair(mut p, made, lo, hi)
     let at = pk_address(b, mut w, mut p, x, t, (t, last + 1))
     pk_insert(mut p, (t, last + 1), ir.Read(result: pk_value(made, true), address: at))
     Some(made)
+}
+
+// The wide value whose words the block last stored in two frame homes before instruction `k`.
+fn pk_stored(
+    b: ir.Body,
+    mut w: ir.Body,
+    mut p: Pk,
+    x: ir.AddressId,
+    y: ir.AddressId,
+    t: u64,
+    k: u64,
+) -> Option[u64] {
+    let (a, c) = (b.addresses[int.widen(x.id)], b.addresses[int.widen(y.id)])
+    let (ir.SlotBase(low), ir.SlotBase(high)) = (a.base, c.base) else {
+        return None
+    }
+    let mut lo = PR_NONE
+    let mut hi = PR_NONE
+    let mut i = k
+    while i > int.widen(b.blocks[t].insts.start) {
+        i -= 1
+        if let ir.Store(address: at, value: v) = b.insts[i] {
+            let row = b.addresses[int.widen(at.id)]
+            // Any other base may reach a home whose address was taken.
+            let ir.SlotBase(home) = row.base else {
+                return None
+            }
+            if row.steps.len != 0 {
+                return None
+            }
+            if home == low && lo == PR_NONE {
+                lo = ir.value_name(v)
+            } else if home == high && hi == PR_NONE {
+                hi = ir.value_name(v)
+            }
+            if lo != PR_NONE && hi != PR_NONE {
+                if let (Some(l), Some(h)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
+                    return Some(pk_bits(b, mut w, mut p, l, h, t))
+                }
+                return ir.map_get(p.pairs, (lo, hi))
+            }
+        } else if pk_writes(b, p, b.insts[i]) {
+            return None
+        }
+    }
+    None
 }
 
 // Unlike `pk_holds`, the words have places of their own.
@@ -1024,11 +1090,13 @@ fn pk_copy_load(
     if let (Some(x), Some(y)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
         return Some(pk_bits(b, mut w, mut p, x, y, t))
     }
+    // Besides this store, only vector operations on the same pair may read either word.
+    let reads = option.unwrap_or(ir.map_get(p.asked, (lo, hi)), 0) + 1
     if lo == hi
         || lo >= list.len(p.uses)
         || hi >= list.len(p.uses)
-        || p.uses[lo] != 1
-        || p.uses[hi] != 1
+        || p.uses[lo] != reads
+        || p.uses[hi] != reads
         || p.half[lo] != PR_NONE
         || p.half[hi] != PR_NONE {
         return None
@@ -2577,6 +2645,48 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     w.insts = take insts
     w.origins = take origins
     true
+}
+
+// Removes stores to frame homes that nothing reads. A vector's second word is in the home below.
+fn pk_unread_homes(mut w: ir.Body) -> bool {
+    let mut slot_of: List[u64] = []
+    let good = pr_candidates(w, mut slot_of)
+    if list.is_empty(good) {
+        return false
+    }
+    let mut read: List[bool] = []
+    ir.fill(mut read, list.len(good), false)
+    for inst in view w.insts {
+        if let ir.Read(result: v, address: a) = inst {
+            let s = slot_of[int.widen(a.id)]
+            if s != PR_NONE {
+                read[s] = true
+                if machine.is_wide(w, v) && s != 0 {
+                    read[s - 1] = true
+                }
+            }
+        }
+    }
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut any = false
+    for i in 0u64 .. list.len(w.insts) {
+        if let ir.Store(address: a, value: v) = w.insts[i] {
+            let s = slot_of[int.widen(a.id)]
+            if s == PR_NONE || !good[s] || read[s] {
+                continue
+            }
+            if machine.is_wide(w, v) && (s == 0 || !good[s - 1] || read[s - 1]) {
+                continue
+            }
+            gone[i] = true
+            any = true
+        }
+    }
+    if any {
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    any
 }
 
 // Removes what computes values nothing reads.
