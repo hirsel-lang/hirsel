@@ -687,6 +687,15 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   `host.udp_recv` and `host.udp_send` as the reference count does, so code that computes without end exhausts every bound and work an untrusted input
   chooses is bounded by it. A step taken while no bound is current debits no account
   but still advances the turn countdown.
+- **Hooks of a document.** A decode that runs a type's hooks
+  ([hdata](hdata.md)) takes one step on entry to each hook. The hook's own work takes no
+  task step and does not advance the turn countdown, on any engine, however the engine runs
+  it: `validation_steps` bounds that work instead. A recipe that runs hooks through an
+  evaluator does so in a scope apart
+  ([PACK-12](packing.md#pack-12-fused-scope-rows)), whose limit follows from
+  `validation_steps` and lies beyond it, so the decode reports `Limit(validation_steps)` and
+  never `OutOfTime`. This gives a recipe written by hand no more than source code has: any
+  caller may choose a large `validation_steps` and have a hook loop until it runs out.
 - **Contained checkpoints.** For [CONC-7](tasks.md#conc-7-cancellation-points),
   retain guest fuel yields even in import-free loops and without a step bound.
   During a callback keep a task-local countdown of at most 1,024 charged host

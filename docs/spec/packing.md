@@ -1221,6 +1221,14 @@ frame runs and covered by its stack check, so opening a step bound allocates not
 depth, and it carries no logical charge ([MEM-24](budgets.md#mem-24-logical-charges)). A
 run stop settles every record still linked before the task's stack is released.
 
+A recipe's `StepEnterApart` opens a scope whose steps count toward no outer bound and no turn
+([budgets.md](budgets.md)). A packed engine passes `hirsel_core_step_enter_at` a `site` of all
+ones and a slot of 56 bytes, whose last word holds the turn's countdown until the scope's
+`hirsel_core_step_leave` puts it back. The operation directly follows a step of its body, so
+whatever repeats or calls the scope is metered outside it. The body takes no function, and
+nothing it reaches waits, spawns a task, or opens another scope of steps. Admission refuses a
+recipe that breaks any of these.
+
 ## PACK-13: Executions and run stops
 
 An **execution** is one run of a program's entry: a process's own run, or one generation

@@ -172,10 +172,185 @@ fn forbidden_call(raw: Bytes, m: Module) -> bool {
     false
 }
 
+// What may run in a step scope apart, where the turn stands still. It neither waits nor
+// starts a task, and takes no bound of its own.
+fn quiet_runtime(t: u8) -> bool {
+    match t {
+        31 | 62 | 148 => true,
+        _ => callback_runtime(t),
+    }
+}
+
+// Whether what `sig` passes can hold a function, or an address whose type does not say.
+fn passes_code(
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let held = d.decoded
+    let mut seen: Map[(RefKind, u32), bool] = map.new()
+    let mut work: List[(RefKind, u32)] = list.new()
+    charge(mut d, list.len(sig.wire.refs) * 8)?
+    queue_refs(mut work, sig.wire.refs)
+    while let Some((kind, id)) = list.pop(mut work) {
+        let key = (clone(kind), id)
+        if option.is_some(map.get(seen, key)) {
+            continue
+        }
+        charge(mut d, 48)?
+        map.insert(mut seen, take key, true)
+        let k: u64 = int.widen(id)
+        match kind {
+            SignatureRef => return Ok(true),
+            PointeeRef => {
+                let row = view m.tables.pointees[k].wire
+                if raw[row.start] == 10 {
+                    return Ok(true)
+                }
+                charge(mut d, list.len(row.refs) * 8)?
+                queue_refs(mut work, row.refs)
+            },
+            LayoutRef => {
+                let links = links_of(m.tables, m.tables.types[k])
+                charge(mut d, list.len(links) * 8)?
+                queue_refs(mut work, links)
+            },
+            ResultPtrRef
+                | StaticRef
+                | InstanceRef
+                | FunctionRef
+                | BlockRef
+                | ValueRef
+                | SlotRef
+                | AddressRef
+                | CallRef
+                | EdgeRef => (),
+        }
+    }
+    d.decoded = held
+    Ok(false)
+}
+
+// Whether `refs` names a function whose body `m` holds.
+fn names_body(m: Module, refs: List[Reference]) -> bool {
+    for r in refs {
+        if r.kind == FunctionRef && option.is_some(m.functions[int.widen(r.id)].body) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a body of `m` can call itself or another one without a slot that says so.
+fn calls_within(m: Module) -> bool {
+    for data in m.statics {
+        if names_body(m, data.wire.refs) {
+            return true
+        }
+    }
+    for f in m.functions {
+        let Some(body) = view f.body else {
+            continue
+        }
+        for inst in body.instructions {
+            if names_body(m, inst.operands.refs) {
+                return true
+            }
+        }
+        for call in body.calls {
+            if names_body(m, call.row.refs) {
+                return true
+            }
+        }
+        for address in body.addresses {
+            if names_body(m, address.refs) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// A scope apart gets no function from its caller. Every function it can call through a value
+// is then one that the bodies it reaches name. None of those opens another, since the steps
+// of an inner scope would not count toward the outer one's bound.
+fn opens_apart(raw: Bytes, m: Module, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut opens = false
+    for f in m.functions {
+        let Some(body) = view f.body else {
+            continue
+        }
+        for call in body.calls {
+            if runtime_tag(raw, call) == 148 {
+                if passes_code(raw, m, m.tables.signatures[int.widen(f.signature)], mut d)? {
+                    return Error(InvalidCoreIr("a step scope apart takes a function"))
+                }
+                opens = true
+                break
+            }
+        }
+    }
+    if opens && calls_within(m) {
+        return Error(InvalidCoreIr("a step scope apart calls a body beside it"))
+    }
+    Ok(opens)
+}
+
+// A release that can fail can run a hook or wait for a task.
+fn loud_body(raw: Bytes, m: Module, mut d: Debit) -> Result[bool, AdmissionError] {
+    for f in m.functions {
+        let Some(body) = view f.body else {
+            continue
+        }
+        for call in body.calls {
+            let at = call.row.start
+            let quiet = match raw[at] {
+                0 | 1 | 4 => true,
+                2 => quiet_runtime(raw[at + 1]),
+                _ => false,
+            }
+            if !quiet {
+                return Ok(true)
+            }
+        }
+        let held = d.decoded
+        let mut cache: Map[u32, bool] = map.new()
+        for inst in body.instructions {
+            if (inst.opcode == 31 || inst.opcode == 58)
+                && can_fail(raw, m, body, inst, mut cache, mut d)? {
+                return Ok(true)
+            }
+        }
+        d.decoded = held
+    }
+    Ok(false)
+}
+
 fn callback_reach(
     g: GroupIndex,
     bodies: List[BodySummary],
     root: (u64, u64),
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    reach(g, bodies, root, false, "an import target reaches a forbidden operation", mut d)
+}
+
+fn apart_reach(
+    g: GroupIndex,
+    bodies: List[BodySummary],
+    root: (u64, u64),
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    reach(g, bodies, root, true, "a step scope apart reaches a forbidden operation", mut d)
+}
+
+fn reach(
+    g: GroupIndex,
+    bodies: List[BodySummary],
+    root: (u64, u64),
+    apart: bool,
+    why: String,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let held = d.decoded
@@ -191,8 +366,8 @@ fn callback_reach(
         map.insert(mut seen, loc, true)
         let (i, j) = loc
         let body = view bodies[body_at(g, loc)?]
-        if body.forbidden {
-            return Error(Binding("an import target reaches a forbidden operation"))
+        if apart && body.loud || !apart && body.forbidden {
+            return Error(Binding(string.from(why)))
         }
         let slots = view g.groups[i].items[j].slots
         for k in 0u64 .. list.len(slots) {
@@ -207,18 +382,26 @@ fn callback_reach(
                 },
                 External(address) => {
                     let Some(to) = map.get(g.members, address) else {
-                        return Error(Binding("an import target reaches a forbidden operation"))
+                        return Error(Binding(string.from(why)))
                     }
                     to
                 },
-                Value(_) => continue,
-                Builtin(version) => {
-                    if k >= list.len(body.abi.slots)
-                        || !builtin_matches(body.abi.slots[k], version) {
-                        return Error(Binding("an import target reaches a forbidden operation"))
+                Value(_) => {
+                    if apart {
+                        return Error(Binding(string.from(why)))
                     }
                     continue
                 },
+                Builtin(version) => {
+                    if k >= list.len(body.abi.slots)
+                        || !builtin_matches(body.abi.slots[k], version) {
+                        return Error(Binding(string.from(why)))
+                    }
+                    continue
+                },
+            }
+            if apart && bodies[body_at(g, next)?].apart {
+                return Error(Binding("a step scope apart reaches another"))
             }
             row(mut d, list.len(stack), 16)?
             list.push(mut stack, next)
