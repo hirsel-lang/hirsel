@@ -582,7 +582,7 @@ fn modified(dir: Dir, path: String) -> Option[i64] waits {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v17"
+pub const HISTORY: String = "history.v18"
 
 // Two indexes, rewritten only under the cache lock, and 256 shards of files.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
@@ -935,7 +935,7 @@ fn keep_newest(store: self_host.BuildCache, dir: Dir, part: u64) -> Result[u64, 
         let index = (used, shard, take rows)
         std.codec.encode(codec, mut encoded, index) ?=> |_| "cannot encode native index"
     }
-    hbin_commit(dir, store.master, mut arena, live, map.new(), None, [], encoded, mut timed)?
+    hbin_commit(dir, store.master, mut arena, live, map.new(), [], [], encoded, mut timed)?
     Ok(count - kept)
 }
 
@@ -1120,9 +1120,9 @@ fn charge_added(
         TestPrograms(programs) => {
             for program in programs {
                 charge_blobs(mut live, mut size, program.base, mut added, track)
-                if let Some((table, image)) = program.image {
+                if let Some((table, image, _)) = program.image {
                     charge_blob(mut live, mut size, table, mut added, track)
-                    charge_blob(mut live, mut size, image, mut added, track)
+                    charge_blobs(mut live, mut size, image.1, mut added, track)
                 }
                 for page in program.pages {
                     charge_blob(mut live, mut size, page.0, mut added, track)
@@ -1248,6 +1248,19 @@ fn is_kept(index: HbinIndex, objects: Objects, blob: Blob) -> bool {
     hbin_address(index, blob) != None
 }
 
+// The chunks of the image that a save of `row` brings. A save writes one program, its last.
+fn image_chunks(row: Revision) -> List[Blob] {
+    if let Some((_, _, _, _, _, image)) = view row.output {
+        return clone(image.1)
+    }
+    if let TestPrograms(programs) = view row.pages && !list.is_empty(programs) {
+        if let Some((_, image, _)) = view programs[list.len(programs) - 1].image {
+            return clone(image.1)
+        }
+    }
+    []
+}
+
 // The pages that `row` names and that another build has dropped since this one read the history.
 fn evicted(
     index: HbinIndex,
@@ -1263,8 +1276,8 @@ fn evicted(
             map.insert(mut lost, hash, true)
         }
     }
-    if let Some((_, _, _, _, _, linked)) = view row.output && !list.is_empty(image) {
-        for chunk in linked.1 {
+    if !list.is_empty(image) {
+        for chunk in image_chunks(row) {
             let _ = map.remove(mut lost, chunk.0)
         }
     }
@@ -1571,7 +1584,7 @@ fn write_revision(
         mut arena,
         live,
         objects,
-        index.2[0].output,
+        image_chunks(index.2[0]),
         image,
         encoded,
         mut timed,
@@ -3029,13 +3042,11 @@ fn prepare_revision(
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, base) ?=> |_| "cannot encode native lowering"
             let saved = store_chunks(mut objects, take data)
-            let image = match take linked {
-                Some(
-                    (take table, take binary),
-                ) if list.len(table) + 1024 <= HISTORY_OBJECT_BYTES
-                    && list.len(binary) + 1024 <= HISTORY_OBJECT_BYTES => {
-                    let layout = add_object(mut objects, take table)
-                    Some((layout, add_object(mut objects, take binary)))
+            let linked = match take linked {
+                Some((take table, shaped)) if list.len(table) + 1024 <= HISTORY_OBJECT_BYTES => {
+                    let linked = add_image(Some((std.sha256.hash(image), list.len(image))), image)
+                    compile_stats.handled(mut timed, list.len(linked.1), list.len(image))
+                    Some((add_object(mut objects, take table), take linked, shaped))
                 },
                 None | Some(..) => None,
             }
@@ -3044,7 +3055,7 @@ fn prepare_revision(
                 save: 0,
                 seen: seen,
                 base: take saved,
-                image: image,
+                image: take linked,
                 pages: [],
             )
             program.pages = replace(mut code, [])
@@ -3795,6 +3806,8 @@ fn program_store(
         tag: program_tag(request),
         seen: 0,
         loaded: [],
+        shaped: [0; 32],
+        held: None,
     ))
 }
 
@@ -4051,6 +4064,10 @@ type ProgramStore {
     tag: Inline[u8, 32],
     seen: u64,
     loaded: List[CodePage],
+    // The digest of what shapes the image of this build, and that of the saved image with its bytes'
+    // own, unless it is about to go with age.
+    shaped: Inline[u8, 32],
+    held: Option[(Inline[u8, 32], Blob)],
 }
 
 // The program that runs the tests of `request`. Only some of them may have to run, which changes
@@ -4081,7 +4098,7 @@ fn resumed_code(
     let mut wanted: List[CodePage] = []
     let mut bases: List[native.ProgramProofs] = []
     let mut first = true
-    let mut prior: Option[(Blob, Blob)] = None
+    let mut prior: Option[(Blob, ImageRef, Inline[u8, 32])] = None
     if !list.is_empty(rows) {
         if let TestPrograms(programs) = view rows[0].pages {
             let (take pages, last) = program_pages(programs, saving.tag)
@@ -4089,7 +4106,14 @@ fn resumed_code(
             saving.seen = last
             for program in programs {
                 if program.tag == saving.tag {
-                    prior = program.image
+                    prior = clone(program.image)
+                    // A build that reuses its image saves nothing, so the row would drop it as unused.
+                    if let Some(
+                        (_, (Some(full), _, _, _), shaped),
+                    ) = view program
+                        .image && native.keeps_base(0, 2 * (last_save(programs) - program.save)) {
+                        saving.held = Some((shaped, full))
+                    }
                 }
             }
             let (
@@ -4116,12 +4140,12 @@ fn resumed_code(
         take members,
     )
     let mut previous: Bytes = []
-    if let Some((table, image)) = prior {
+    if let Some((table, image, _)) = view prior {
         let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
         let encoded = history_object(saving.store, mut reader, table)
         if let Some(take raw) = take encoded {
             if let Ok(take saved) = std.codec.decode(codec, raw) {
-                let previous_image = history_object(saving.store, mut reader, image)
+                let previous_image = read_image_with(saving.store, mut reader, image)
                 if let Some(take binary) = take previous_image {
                     native.resume_image(mut code, take saved)
                     previous = take binary
@@ -4133,6 +4157,218 @@ fn resumed_code(
     code.backing = native.DiskStored
     native.resume_program(mut code, checked, keys.guard, first, take bases)
     (take code, take previous)
+}
+
+// Everything that shapes the image of a test program but the text of its sources: the inputs of the
+// build, the other files of the package, and what the start of the program and its data take from the
+// check. A literal counts by its place and bytes, so one that no test reaches does not.
+fn image_shape(
+    request: Request,
+    inputs: List[Bytes],
+    checked: check.Checked,
+    grants: List[native.Grant],
+    shell: Bytes,
+) -> Option[Inline[u8, 32]] {
+    let mut parts = clone(inputs)
+    list.pop(mut parts)?
+    let mut key = clone(b"hirsel.program.image.v1")
+    list.append(mut key, image_key(request, Some(take parts), None))
+    list.append(mut key, other_files(request.capture.data)?)
+    list.append(mut key, standalone.sha256_bytes(shell))
+    for g in grants {
+        if let native.Capability(kind) = view g {
+            list.append(mut key, b"c")
+            list.push(
+                mut key,
+                match kind {
+                    native.TaskPool => 1u8,
+                    native.ClockAccess => 2u8,
+                    native.RandomAccess => 3u8,
+                    native.TelemetryAccess => 4u8,
+                    native.InputStream
+                        | native.OutputStream
+                        | native.ErrorStream
+                        | native.Arguments
+                        | native.RawArguments
+                        | native.ProcessAccess
+                        | native.TerminalAccess
+                        | native.CompilerAccess => return None,
+                },
+            )
+        } else if let native.Directory(native.Literal(access), path) = view g {
+            list.append(
+                mut key,
+                match access {
+                    native.ReadOnly => b"r",
+                    native.ReadWrite => b"w",
+                },
+            )
+            put_shape_text(mut key, string.as_bytes(path))
+        } else if let native.Network(policy) = view g {
+            list.append(mut key, b"n")
+            put_shape_text(mut key, string.as_bytes(policy))
+        } else {
+            return None
+        }
+    }
+    // An isolate marks the bodies that run in it, also from a body that no test reaches. Where the
+    // program reaches one, all its bodies are marked.
+    if !checked.bindings.test_causes && list.contains(checked.kind, check.ISOLATE) {
+        return None
+    }
+    let mut maps = false
+    for ty in checked.tys {
+        if let types.MapOf(..) = ty {
+            maps = true
+        }
+    }
+    for flag in [
+        maps,
+        check.task_root(checked),
+        check.scoped_root(checked),
+        check.configured_launch(checked),
+        check.provider_scope(checked),
+        checked.runner_launch,
+        checked.fault_runtime,
+        checked.prof_markers,
+        checked.memory_profile,
+        checked.seeded_test,
+        checked.probed_test,
+        checked.observe_laws,
+        checked.bindings.dir_views,
+        checked.bindings.test_causes,
+        checked.bindings.test_connects,
+        checked.bindings.unit_pool,
+    ] {
+        list.push(
+            mut key,
+            if flag {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    list.put_word_le(mut key, checked.served.bits)
+    list.put_word_le(mut key, check.live_outputs(checked).bits)
+    for limit in [checked.root_limit, checked.worker_count, checked.n_place] {
+        list.put_word_le(mut key, option.unwrap_or(limit, int.U64_MAX))
+    }
+    list.put_word_le(mut key, option.unwrap_or(checked.entry, check.NONE))
+    list.put_word_le(mut key, list.len(checked.test_dispatch))
+    for (row, name) in checked.test_dispatch {
+        list.put_word_le(mut key, row)
+        list.put_word_le(mut key, check.static_address(checked, name))
+    }
+    for half in checked.approval {
+        list.put_word_le(mut key, half)
+    }
+    put_shape_text(mut key, string.as_bytes(checked.receivers))
+    list.put_word_le(mut key, list.len(checked.const_words))
+    for words in checked.const_words {
+        list.put_word_le(mut key, list.len(words))
+        for word in words {
+            list.put_word_le(mut key, word)
+        }
+    }
+    let records = check.row_records(checked)
+    list.put_word_le(mut key, list.len(records))
+    for row in 0u64 .. list.len(records) {
+        let Some(at) = records[row] else {
+            continue
+        }
+        list.put_word_le(mut key, row)
+        if let Some((take table, places)) = check.static_table(checked.statics, at) {
+            let mut words = take table
+            for k in places {
+                words[k] = check.static_address(checked, words[k])
+            }
+            list.append(mut key, b"t")
+            list.put_word_le(mut key, list.len(words))
+            for word in words {
+                list.put_word_le(mut key, word)
+            }
+        } else {
+            let end = check.next_static(checked.statics, at)
+            list.append(mut key, b"r")
+            put_shape_text(mut key, list.slice(checked.statics, at, end))
+        }
+    }
+    Some(std.sha256.hash(key))
+}
+
+fn put_shape_text(mut key: Bytes, text: Bytes) {
+    list.put_word_le(mut key, list.len(text))
+    list.append(mut key, text)
+}
+
+// The names of all captured files, and the bytes of those that are not sources.
+fn other_files(capture: Bytes) -> Option[Bytes] {
+    let mut out: Bytes = []
+    let mut at = 0u64
+    let n = list.len(capture)
+    while at < n {
+        for named in [true, false] {
+            if n - at < 4 {
+                return None
+            }
+            let len: u64 = int.widen(list.word_le::[u32](capture, at))
+            at += 4
+            if len > n - at {
+                return None
+            }
+            let part = list.slice(capture, at, at + len)
+            at += len
+            if named {
+                put_shape_text(mut out, part)
+                if !ends_with_source(part) {
+                    continue
+                }
+                if n - at < 4 {
+                    return None
+                }
+                let skipped: u64 = int.widen(list.word_le::[u32](capture, at))
+                at += 4
+                if skipped > n - at {
+                    return None
+                }
+                at += skipped
+                break
+            }
+            put_shape_text(mut out, part)
+        }
+    }
+    Some(take out)
+}
+
+fn ends_with_source(name: Bytes) -> bool {
+    let n = list.len(name)
+    n >= 7 && list.slice(name, n - 7, n) == b".hirsel"
+}
+
+// The digest of `image`, which the last build of this program left, where this build would link the
+// same bytes. The code then goes on to an ordinary build from what was found.
+fn unchanged_image(
+    saving: ProgramStore,
+    mut code: native.Session,
+    m: source.syntax.Module,
+    checked: check.Checked,
+    target: member.Target,
+    image: Bytes,
+) -> Option[Bytes] {
+    let (shaped, full) = saving.held?
+    if target == member.Aarch64Darwin
+        || saving.shaped == [0; 32]
+        || shaped != saving.shaped
+        || list.len(image) != full.1
+        || !native.image_unchanged(mut code, m, checked, target) {
+        return None
+    }
+    let digest = std.sha256.hash(image)
+    if digest != full.0 {
+        return None
+    }
+    Some(cache_auth.inline32_to_bytes(digest))
 }
 
 fn keep_code(
@@ -4155,12 +4391,12 @@ fn keep_code(
         return
     }
     let members = member_pages(code, saving.loaded)
-    let mut linked: Option[(Bytes, Bytes)] = None
+    let mut linked: Option[(Bytes, Inline[u8, 32])] = None
     if let Some(take table) = native.take_saved_image(mut code) {
         let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
         let mut raw: Bytes = []
         if result.is_ok(std.codec.encode(codec, mut raw, table)) {
-            linked = Some((take raw, clone(image)))
+            linked = Some((take raw, saving.shaped))
         }
     }
     let facts = TestRevision(saving.tag, saving.seen, take base, take linked)
@@ -4172,7 +4408,7 @@ fn keep_code(
         saving.identity,
         "",
         None,
-        [],
+        image,
         (take members, take facts),
         None,
         mut notes,

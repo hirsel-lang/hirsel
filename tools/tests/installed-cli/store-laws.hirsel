@@ -80,6 +80,18 @@ fn cache_hit(doc: std.json.Json, name: String) -> bool {
     fail("no \(name) lookup")
 }
 
+// For each program of the run that had a saved image, 1 where it kept it and 0 where it did not.
+fn images_kept(doc: std.json.Json) -> String {
+    let mut kept = ""
+    for i in 0u64 .. cli.count_at(doc, "/result/cache") {
+        let at = "/result/cache/\(i)"
+        if cli.text_at(doc, "\(at)/cache") == Some("unchanged_image") {
+            kept = "\(kept)\(option.unwrap(cli.u64_at(doc, "\(at)/hits")))"
+        }
+    }
+    take kept
+}
+
 fn same_suite(reference: std.json.Json, report: std.json.Json, partial: bool, n: u64) {
     let names: List[String] = ["first", "middle", "third"]
     assert(cli.count_at(reference, "/result/tests") == list.len(names))
@@ -151,6 +163,113 @@ fn partial_passes_dispatch_by_name_and_keep_the_whole_suite_image(root: Dir, x: 
     }
 }
 
+/// A test program starts again from its saved image only where a build from nothing makes the same
+/// bytes: after an edit of a body that it does not reach, but not where that body calls one of its
+/// own, nor after any change to its code, constants, grants, profile or tests, nor to a file that
+/// holds any of its code, whichever file of its module that is.
+@test
+fn an_unchanged_test_program_keeps_its_image(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "kept-image")
+    let sources =
+        #|[("main.hirsel", "main"), ("near.hirsel", "near"), ("beside.hirsel", "near"), ("aside.hirsel", "aside")]
+    cli.put(
+        s,
+        "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: \(sources), dependencies: [], tests: Some(Tests(sources: [], grants: [], runs: [(\"local/app@1/main/second\", TestRun(root_limit: Some(67108864)))])))\n",
+    )
+    cli.put(
+        s,
+        "app/main.hirsel",
+        #|@test
+        #|fn first() { assert(near.one(3) + near.LIMIT > 0) }
+        #|@test
+        #|fn second() { assert(aside.twice(2) > 0) }
+        #|
+        ,
+    )
+    let near = fn(add: u64, limit: u64) -> String {
+        "pub const LIMIT: u64 = \(limit)\npub fn one(n: u64) -> u64 { scale(n) + \(add) }\n"
+    }
+    let beside = fn(add: u64) -> String {
+        "pub fn spare(n: u64) -> u64 { n + \(add) }\npub fn scale(n: u64) -> u64 {\n    let mut sum = 0u64\n    for k in 0u64 .. n { sum += k * n }\n    sum\n}\n"
+    }
+    let aside = fn(body: String) -> String {
+        "pub fn twice(n: u64) -> u64 { \(body) }\n"
+    }
+    let literal = fn(body: String) -> String {
+        "pub fn twice(n: u64) -> u64 {\n    let add = fn(k: u64) -> u64 { \(body) }\n    add(2)\n}\n"
+    }
+    let isolated = fn(inside: String, outside: String) -> String {
+        "pub fn twice(n: u64) -> u64 {\n    match isolate(fn() -> u64 { near.\(inside)(n) }) {\n        Ok(Ok(v)) => v + near.\(outside)(n),\n        Ok(Error(_)) | Error(_) => 1,\n    }\n}\n"
+    }
+    let steps: List[
+        (String, String, String, u64, String, String),
+    ] = [
+        ("the first build", literal("k + n"), near(1, 7), 1, "first", "0"),
+        ("an unreached body", literal("k * n"), near(1, 7), 1, "first", "1"),
+        ("a second one", literal("k * n + 1"), near(1, 7), 1, "first", "1"),
+        ("a further call of a reached body", aside("near.scale(n)"), near(1, 7), 1, "first", "0"),
+        ("another unreached body", aside("near.scale(n) + 1"), near(1, 7), 1, "first", "1"),
+        ("an unreached isolate", isolated("scale", "one"), near(1, 7), 1, "first", "0"),
+        ("what that isolate runs", isolated("one", "scale"), near(1, 7), 1, "first", "0"),
+        ("a reached body", aside("near.scale(n) + 1"), near(2, 7), 1, "first", "0"),
+        ("a constant", aside("near.scale(n) + 1"), near(2, 8), 1, "first", "0"),
+        ("a grant", aside("near.scale(n)"), near(2, 8), 1, "first --grant Clock", "0"),
+        ("a profile", aside("n + n"), near(2, 8), 1, "first --release", "0"),
+        ("other tests", aside("n"), near(2, 8), 1, "second", "0"),
+        (
+            "both tests, each its own program",
+            aside("n"),
+            near(2, 8),
+            2,
+            "first --filter second",
+            "00",
+        ),
+        (
+            "a body beside one that the first reaches",
+            aside("n"),
+            near(2, 8),
+            3,
+            "first --filter second",
+            "01",
+        ),
+        ("that body again", aside("n"), near(2, 8), 4, "first --filter second", "01"),
+    ]
+    cli.put(s, "app/near.hirsel", near(1, 7))
+    cli.put(s, "app/beside.hirsel", beside(1))
+    cli.put(s, "app/aside.hirsel", aside("n + n"))
+    let _ = cli.pass(s, "lock app")
+    for (what, unreached, reached, spare, select, kept) in steps {
+        cli.put(s, "app/aside.hirsel", unreached)
+        cli.put(s, "app/near.hirsel", reached)
+        cli.put(s, "app/beside.hirsel", beside(spare))
+        let line = "test app --all --json --report-phases --no-cache --filter \(select)"
+        let warm = cache_laws.accepted(s, root, line)
+        region r {
+            let doc = result.unwrap(std.json.parse(r, warm))
+            cli.same("\(what): the programs that kept an image", images_kept(doc), kept)
+        }
+        // Stores with one key hold the same image in the same file.
+        let _ = in_shell(
+            s,
+            "rm -rf cold-cache && mkdir cold-cache && cp user-cache/native-build-cache.key cold-cache/",
+        )
+        let cold = cache_laws.with_jobs(s, root, "cold", 1, line)
+        assert(cold.status == 0)
+        let compared = in_shell(
+            s,
+            #|cd cold-cache && find native-build-cache/packs/g1 -name '*.hpack' -size +9k |
+            #|while read -r f; do cmp "$f" "../user-cache/$f" >&2 && echo same || echo differs; done
+            ,
+        )
+        let same = if string.contains(select, "--filter") {
+            "same\nsame\n"
+        } else {
+            "same\n"
+        }
+        cli.same("\(what): the images of a cold build", compared, same)
+    }
+}
+
 /// A save removes old files that no index names and empties the history of an older format,
 /// once nothing has saved there for a day. It keeps newer files, which a save may yet name.
 @test
@@ -168,8 +287,8 @@ fn a_save_removes_files_that_no_index_names(root: Dir, x: Exec) waits {
         #|cd user-cache/native-build-cache/packs && mkdir history
         #|old=$(printf %064d 1) new=$(printf %064d 2) h=0123456789abcdef
         #|for a in $(printf %s $h | fold -w1); do for b in $(printf %s $h | fold -w1); do
-        #|  mkdir -p history.v17/$a$b
-        #|  echo x > history.v17/$a$b/page-$old; echo x > history.v17/$a$b/page-$new
+        #|  mkdir -p history.v18/$a$b
+        #|  echo x > history.v18/$a$b/page-$old; echo x > history.v18/$a$b/page-$new
         #|  echo x > history/direct-$old$a$b.hpack
         #|done; done
         #|echo x > history/state.hbin
@@ -179,8 +298,8 @@ fn a_save_removes_files_that_no_index_names(root: Dir, x: Exec) waits {
     let left = scoped fn(what: String) -> String waits {
         in_shell(s, "cd user-cache/native-build-cache/packs; find \(what) | wc -l | tr -d ' \\n'")
     }
-    let old = "history.v17 -name 'page-0*1'"
-    let new = "history.v17 -name 'page-0*2'"
+    let old = "history.v18 -name 'page-0*1'"
+    let new = "history.v18 -name 'page-0*2'"
     cli.put(s, "app/main.hirsel", program(2))
     let _ = cache_laws.accepted(s, root, "check app")
     cli.same("old files after one save", left(old), "255")
