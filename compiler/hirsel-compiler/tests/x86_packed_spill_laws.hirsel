@@ -92,8 +92,9 @@ fn x86_ymm_groups_materialize_live_halves_and_stop_at_clobbers() {
     let clobber = machine.StoreAt(src: machine.RDI, at: ymm_slot(-256), width: 8)
     for r in [18u8, 19u8] {
         let mut ops: List[machine.Op] = []
-        double_pair(mut ops, -256)
-        double_pair(mut ops, -256)
+        for _ in 0u64 .. 3 {
+            double_pair(mut ops, -256)
+        }
         list.push(mut ops, clobber)
         list.push(mut ops, machine.StoreAt(src: r, at: ymm_slot(-128), width: 16))
         double_pair(mut ops, -256)
@@ -101,7 +102,20 @@ fn x86_ymm_groups_materialize_live_halves_and_stop_at_clobbers() {
         let m = guarded_pairs(take ops)
         assert(
             ymm_opcodes(m)
-                == [0x16Fu64, 0x1FE, 0x1FE, 0x17F, 0x339, 0x77, 0x16F, 0x1FE, 0x1FE, 0x17F, 0x77],
+                == [
+                    0x16Fu64,
+                    0x1FE,
+                    0x1FE,
+                    0x1FE,
+                    0x17F,
+                    0x339,
+                    0x77,
+                    0x16F,
+                    0x1FE,
+                    0x1FE,
+                    0x17F,
+                    0x77,
+                ],
         )
         let code = code_of(m)
         for ins in decoded(code) {
@@ -508,11 +522,213 @@ fn x86_ymm_byte_lookups_shuffle_both_halves_at_once() {
     assert(shuffles == 2)
 }
 
+fn encoded_kernel(src: String) -> (member.Member, member.Member) {
+    let b = compiled_packed_body(src)
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    assert(x86_needs(m) == 0)
+    (m, result.unwrap(x86_64.encode_closed(b, live, take p, 0)))
+}
+
+// Eight 256-bit constants, more than the registers hold, so a loop reads some of them from the frame.
+fn spilled_kernel() -> String {
+    #|fn f(mut c: Inline[u32, 72], n: u64) noalloc {
+    #|    let z: Simd[u32, 8] = inline.lanes(c, 64)
+    #|    let k0: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 0))
+    #|    let k1: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 8))
+    #|    let k2: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 16))
+    #|    let k3: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 24))
+    #|    let k4: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 32))
+    #|    let k5: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 40))
+    #|    let k6: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 48))
+    #|    let k7: Simd[u32, 8] = simd.wrapping_add(z, inline.lanes(c, 56))
+    #|    for _ in 0u64 .. n {
+    #|        let mut v = simd.wrapping_add((inline.lanes(c, 64) : Simd[u32, 8]), k0) ^ k1
+    #|        v = simd.wrapping_add(v, k2) ^ k3
+    #|        v = simd.wrapping_add(v, k4) ^ k5
+    #|        inline.set_lanes(mut c, 64, simd.wrapping_add(v, k6) ^ k7)
+    #|    }
+    #|}
+    #|
+}
+
+// The innermost loops of `m` that hold a 256-bit instruction. None may clear the upper halves, test the
+// processor, or run a legacy SSE instruction on registers whose upper halves are in use.
+fn wide_rounds(m: member.Member) -> u64 {
+    let code = code_of(m)
+    let insns = decoded(code)
+    let mut found = 0u64
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        let end = back.at + back.len
+        if rel >= 0 || back.opcode == 0xE8 {
+            continue
+        }
+        let top = end - int.truncate::[i64, u64](-rel)
+        let mut wide = false
+        let mut clears = false
+        let mut legacy = false
+        let mut outer = false
+        for i in insns {
+            if i.at < top || i.at >= back.at {
+                continue
+            }
+            if let Some(n) = i.rel && n < 0 && i.opcode != 0xE8 {
+                outer = true
+            }
+            let k = i.at
+            wide = wide
+                || code[k] == 0xC5 && code[k + 1] & 4 != 0
+                || code[k] == 0xC4 && code[k + 2] & 4 != 0
+            clears = clears || code[k] == 0xC5 && code[k + 2] == 0x77 || i.opcode == 0x0F01
+            legacy = legacy
+                || i.opcode == 0x0F10
+                || i.opcode == 0x0F11
+                || i.opcode == 0x0F28
+                || i.opcode == 0x0F58
+                || i.opcode == 0x0F59
+                || i.opcode == 0x0FFE
+                || i.opcode == 0x0FEF
+        }
+        if outer {
+            continue
+        }
+        assert(!clears)
+        if wide {
+            assert(!legacy)
+            found += 1
+        }
+    }
+    found
+}
+
+@test
+fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
+    let sums =
+        #|fn f(mut x: Simd[f32, 8], mut y: Simd[f32, 8], b: Simd[f32, 8], n: u64) noalloc {
+        #|    for _ in 0u64 .. n {
+        #|        x = simd.add(simd.mul(x, b), b)
+        #|        y = simd.add(simd.mul(y, b), x)
+        #|    }
+        #|}
+        #|
+    let halves =
+        #|fn f(mut x: Simd[f64, 4], b: Simd[f64, 4], n: u64) noalloc {
+        #|    for _ in 0u64 .. n {
+        #|        x = simd.sub(simd.mul(x, b), b)
+        #|        x = simd.add(simd.mul(x, x), b)
+        #|    }
+        #|}
+        #|
+    let lookups =
+        #|fn f(mut v: Simd[u8, 32], t: Simd[u8, 16], n: u64) noalloc {
+        #|    for _ in 0u64 .. n {
+        #|        v = simd.wrapping_add(simd.swizzle(t, v), v)
+        #|        v = simd.wrapping_add(simd.swizzle(t, v), v)
+        #|    }
+        #|}
+        #|
+    // One bounds test before the loop picks the copy without tests, so a branch enters that copy.
+    let checked =
+        #|fn f(mut a: List[f32], n: u64) {
+        #|    let b: Simd[f32, 8] = list.lanes(a, 8)
+        #|    let mut x: Simd[f32, 8] = list.lanes(a, 0)
+        #|    let mut y: Simd[f32, 8] = list.lanes(a, 16)
+        #|    for i in 0u64 .. n {
+        #|        let s = a[i & 63]
+        #|        x = simd.add(simd.mul(x, b), simd.splat(s))
+        #|        y = simd.add(simd.mul(y, simd.splat(s)), b)
+        #|    }
+        #|    list.set_lanes(mut a, 0, x)
+        #|    list.set_lanes(mut a, 8, y)
+        #|}
+        #|
+    let table =
+        #|fn f(mut c: List[u32], n: u64) {
+        #|    let k0: Simd[u32, 8] = list.lanes(c, 0)
+        #|    let k1: Simd[u32, 8] = list.lanes(c, 8)
+        #|    let k2: Simd[u32, 8] = list.lanes(c, 16)
+        #|    let k3: Simd[u32, 8] = list.lanes(c, 24)
+        #|    let k4: Simd[u32, 8] = list.lanes(c, 32)
+        #|    let k5: Simd[u32, 8] = list.lanes(c, 40)
+        #|    let k6: Simd[u32, 8] = list.lanes(c, 48)
+        #|    let k7: Simd[u32, 8] = list.lanes(c, 56)
+        #|    for i in 0u64 .. n {
+        #|        let at = 64 + (i & 31) * 8
+        #|        let mut v = simd.wrapping_add((list.lanes(c, at) : Simd[u32, 8]), k0) ^ k1
+        #|        v = simd.wrapping_add(v, k2) ^ k3
+        #|        v = simd.wrapping_add(v, k4) ^ k5
+        #|        list.set_lanes(mut c, at, simd.wrapping_add(v, k6) ^ k7)
+        #|    }
+        #|}
+        #|
+    for (
+        name,
+        src,
+    ) in [
+        ("f32", sums),
+        ("f64", halves),
+        ("spilled", spilled_kernel()),
+        ("lookup", lookups),
+        ("checked", checked),
+        ("table", table),
+    ] {
+        let (m, closed) = encoded_kernel(src)
+        let rounds = wide_rounds(m)
+        assert(rounds == 1, "\(name): \(rounds)")
+        assert(list.is_empty(ymm_opcodes(closed)), name)
+    }
+}
+
+// The encoder pairs the halves a plan names, so a plan that reads the wrong half, half of two
+// values, or a word outside its frame must not reach it.
+@test
+fn x86_wide_plans_with_a_misplaced_half_are_refused() {
+    let b = compiled_packed_body(spilled_kernel())
+    let Ok((take p, _, _)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let mut slots = 0u64
+    let mut halves = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let o = p.blocks[i].ops[j]
+            if let machine.MovePack(dst: d, src: machine.Slot(at)) = o {
+                slots += 1
+                for wrong in [at - 8, at + 8, at + 16, p.frame + 16, 0u64] {
+                    let mut bad = clone(p)
+                    bad.blocks[i].ops[j] = machine.MovePack(dst: d, src: machine.Slot(wrong))
+                    assert(
+                        direct_check.native_plan(b, bad) != Ok(()), "slot \(at) read at \(wrong)",
+                    )
+                }
+            }
+            if let machine.Pack(
+                op: op,
+                count: k,
+                dst: d,
+                left: l,
+                right: r,
+            ) = o && r > machine.XMM1 {
+                halves += 1
+                let mut bad = clone(p)
+                bad.blocks[i].ops[j] = machine.Pack(op: op, count: k, dst: d, left: l, right: r ^ 1)
+                assert(direct_check.native_plan(b, bad) != Ok(()), "half \(r)")
+            }
+        }
+    }
+    assert(slots >= 2 && halves >= 2, "\(slots) slots, \(halves) halves")
+}
+
 @test
 fn x86_lone_wide_copies_stay_in_halves() {
-    let mut one: List[machine.Op] = []
-    double_pair(mut one, -256)
-    assert(list.is_empty(ymm_opcodes(guarded_pairs(take one))))
     let moved =
         #|fn f(mut c: Inline[u8, 96], n: u64) noalloc {
         #|    for i in 0u64 .. n {
@@ -529,12 +745,10 @@ fn x86_lone_wide_copies_stay_in_halves() {
         #|}
         #|
     for src in [moved, store] {
-        let b = with_whole_vectors(clone(cost_bodies(src)[0]))
-        let Ok((take p, _, take live)) = direct.native_selection(b) else {
-            fail("vector selection")
-        }
-        assert(direct_check.native_plan(b, p) == Ok(()))
-        assert(list
-            .is_empty(ymm_opcodes(result.unwrap(x86_64.encode_target(b, live, take p, 0, false)))))
+        let (m, _) = encoded_kernel(src)
+        let _ = wide_rounds(m)
     }
+    let mut one: List[machine.Op] = []
+    double_pair(mut one, -256)
+    assert(list.is_empty(ymm_opcodes(guarded_pairs(take one))))
 }

@@ -1,0 +1,1670 @@
+// A second body for a loop whose vectors are all pairs of XMM halves. It keeps each pair in one
+// YMM register from the loop's entry to its exits, so the processor test, the joins and
+// `vzeroupper` run once per entry. The loop in place serves processors without AVX2.
+
+const WIDE_OPS: u64 = 512
+
+const WIDE_BLOCKS: u64 = 16
+
+const WIDE_GUARD: u64 = 14
+
+type WideEvent =
+    WideRun(machine.Op)
+    // Go on to a block outside the loop when the condition holds.
+    | WideLeave(machine.Cond, u64)
+
+type WideHalf: key =
+// What a register or an unread frame slot holds when the loop's head is entered.
+    HeadReg(u8)
+    | HeadSlot(u64)
+    // Sixteen bytes or one word at an address, with the state of memory and of the address
+    // registers when it was read.
+    | MemHalf(machine.Sum, (u64, u64, u64))
+    | MemWord(machine.Sum, u8, (u64, u64, u64))
+    | SplatWord(machine.PackOp, u8, u64)
+    | SplatLow(machine.PackOp, u64)
+    | OpHalf(machine.PackOp, Option[u64], u64, u64)
+
+type WideOp =
+    WideHead(WideHalf, WideHalf)
+    | WideLoad(machine.Sum)
+    | WideTwice(machine.Sum)
+    | WideBroadcast(machine.PackOp, machine.Sum)
+    | WideSplat(machine.PackOp, u8)
+    | WideSpread(machine.PackOp)
+    | WidePack(machine.PackOp, Option[u64])
+
+type WideStep {
+    op: WideOp,
+    left: u64,
+    right: u64,
+    lo: u64,
+    hi: u64,
+    // The event that computes it. A head pair is ready before the first.
+    at: u64,
+    reg: u8,
+}
+
+type WideSink =
+    WideStore(machine.Sum, u64, u64)
+    // One half kept in its frame slot for a reader the loop does not contain.
+    | WideKeep(u64, u64)
+
+type WideExit {
+    at: u64,
+    regs: List[(u8, u64)],
+    moves: List[(u8, u64, u8)],
+}
+
+type WideLoop {
+    // The block that enters the loop, the block it enters, and the loop's own blocks.
+    before: u64,
+    entry: u64,
+    // Whether `before` enters by a conditional branch, so its other way must stay as it is.
+    taken: bool,
+    blocks: List[u64],
+    leaves: List[u64],
+    events: List[(At, WideEvent)],
+    // The conditional exit the emitted loop ends with.
+    bottom: Option[u64],
+    halves: List[WideHalf],
+    born: List[u64],
+    outs: List[(WideHalf, u64)],
+    pairs: Map[(u64, u64), u64],
+    steps: List[WideStep],
+    sinks: List[(u64, WideSink)],
+    // Each sink's pair, or a slot's pair and which half of it.
+    drains: List[(u64, u8)],
+    exits: List[WideExit],
+    // Each changing head pair with the pair that replaces it.
+    turns: List[(u64, u64)],
+    pinned: u64,
+    // Registers that hold the canonical NaN of f32 and of f64, and the byte lookup's bias.
+    fixed: Inline[u8, 3],
+    // The displacement of the entry guard's branch.
+    field: Option[u64],
+}
+
+fn wide_scalar(o: machine.Op) -> bool {
+    match o {
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => d < 16 && s < 16,
+        machine.Move(dst: machine.Reg(r), src: machine.Slot(_))
+            | machine.Move(dst: machine.Slot(_), src: machine.Reg(r)) => r < 16,
+        machine.LoadAt(dst: r, ..) | machine.StoreAt(src: r, ..) => r < 16,
+        machine.Imm(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Address(..)
+            | machine.Extend(..)
+            | machine.ArithSlot(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Test(..) => true,
+        machine.Enter(..)
+            | machine.Move(..)
+            | machine.Literal(..)
+            | machine.Status(..)
+            | machine.KeepStatus
+            | machine.Site(..)
+            | machine.TaskSite(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.BitCount(..)
+            | machine.Prefetch(..)
+            | machine.Wide(..)
+            | machine.Float(..)
+            | machine.CanonFloat(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.Pack(..)
+            | machine.MovePack(..)
+            | machine.LoadPack(..)
+            | machine.StorePack(..)
+            | machine.CmpLiteral(..)
+            | machine.Load(..)
+            | machine.Store(..)
+            | machine.LoadNarrow(..)
+            | machine.StoreNarrow(..)
+            | machine.Charge
+            | machine.StepOut(..)
+            | machine.TaskGuard(..)
+            | machine.Call(..)
+            | machine.Count(..)
+            | machine.Invoke
+            | machine.SymbolAddress(..)
+            | machine.FrameAddress(..)
+            | machine.TaskEntry(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..) => false,
+    }
+}
+
+// The access at `j` through the address computed there, and the op after it.
+fn wide_access(ops: List[machine.Op], j: u64) -> Option[(machine.Op, u64)] {
+    let x = if let machine.Field(base: b, offset: off) = ops[j] {
+        machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.try_narrow(off)?)
+    } else if let machine.Lea(dst: r, slot: off) = ops[j] && r == machine.R10 {
+        pack_slot(off)?
+    } else {
+        return Some((ops[j], j + 1))
+    }
+    let k = past_meta(ops, j + 1)
+    if k >= list.len(ops) {
+        return None
+    }
+    Some((access_at(ops[k], x)?, k + 1))
+}
+
+fn wide_vector(o: machine.Op) -> bool {
+    if let machine.LoadAt(dst: r, ..) | machine.StoreAt(src: r, ..) = o {
+        return r >= 16
+    }
+    if let machine.Pack(..) | machine.MovePack(..) = o {
+        return true
+    }
+    false
+}
+
+fn wide_idle(p: machine.Plan, b: u64) -> bool {
+    for o in view p.blocks[b].ops {
+        if !silent(o) {
+            return false
+        }
+    }
+    true
+}
+
+// The one block outside blocks `lo` to `hi` that runs into them, where, and whether by a
+// conditional branch. Nothing else may enter. Merging leaves blocks that do nothing, so the block that falls into `lo` can lie
+// before some of those.
+fn wide_entry(p: machine.Plan, lo: u64, hi: u64) -> Option[(u64, u64, bool)] {
+    let mut from = lo
+    while from > 0 && wide_idle(p, from - 1) {
+        from -= 1
+    }
+    if from == 0 {
+        return None
+    }
+    let mut found: Option[(u64, u64, bool)] = None
+    if !departs(p.blocks[from - 1].ops) {
+        found = Some((from - 1, lo, false))
+    }
+    for b in 0u64 .. list.len(p.blocks) {
+        if b >= lo && b <= hi {
+            continue
+        }
+        for o in view p.blocks[b].ops {
+            if let machine.TaskGuard(to: t, ..) = o && t >= from && t <= hi {
+                return None
+            }
+            if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o && t >= from && t <= hi {
+                if found != None || t < lo {
+                    return None
+                }
+                let mut taken = false
+                if let machine.Branch(..) = o {
+                    taken = true
+                }
+                found = Some((b, t, taken))
+            }
+        }
+    }
+    found
+}
+
+// The path from `entry` around the loop in blocks `lo` to `hi` and back.
+fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
+    let (before, entry, taken) = wide_entry(p, lo, hi)?
+    let mut w = WideLoop(
+        before: before,
+        entry: entry,
+        taken: taken,
+        blocks: [],
+        leaves: [],
+        events: [],
+        bottom: None,
+        halves: [],
+        born: [],
+        outs: [],
+        pairs: map.new(),
+        steps: [],
+        sinks: [],
+        drains: [],
+        exits: [],
+        turns: [],
+        pinned: 0,
+        fixed: [machine.NO_REG; 3],
+        field: None,
+    )
+    let mut b = entry
+    let mut vectors = 0u64
+    loop {
+        if list.contains(w.blocks, b) || list.len(w.blocks) == WIDE_BLOCKS {
+            return None
+        }
+        list.push(mut w.blocks, b)
+        let ops = view p.blocks[b].ops
+        let mut next: Option[u64] = None
+        let mut j = 0u64
+        while j < list.len(ops) {
+            if silent(ops[j]) {
+                j += 1
+                continue
+            }
+            let at = At(block: b, op: j)
+            if let machine.Branch(cond: c, to: t) = ops[j] {
+                let k = past_meta(ops, j + 1)
+                let last = k >= list.len(ops)
+                let other = if last {
+                    b + 1
+                } else if let machine.Jump(to: to) = ops[k] {
+                    to
+                } else {
+                    list.len(p.blocks)
+                }
+                let goes = t == entry || t >= lo && t <= hi && !list.contains(w.blocks, t)
+                let stays = other == entry
+                    || other >= lo && other <= hi && !list.contains(w.blocks, other)
+                if goes && other < list.len(p.blocks) && t != other {
+                    if stays || c == machine.Overflow {
+                        return None
+                    }
+                    list.push(mut w.events, (at, WideLeave(opposite(c), other)))
+                    list.push(mut w.leaves, other)
+                    next = Some(t)
+                    break
+                }
+                if goes || t >= list.len(p.blocks) {
+                    return None
+                }
+                list.push(mut w.events, (at, WideLeave(c, t)))
+                list.push(mut w.leaves, t)
+                j += 1
+                continue
+            }
+            if let machine.Jump(to: t) = ops[j] {
+                next = Some(t)
+                break
+            }
+            let (o, after) = wide_access(ops, j)?
+            if wide_vector(o) {
+                vectors += 1
+            } else if !wide_scalar(o) {
+                return None
+            }
+            list.push(mut w.events, (at, WideRun(o)))
+            if list.len(w.events) > WIDE_OPS {
+                return None
+            }
+            j = after
+        }
+        b = option.unwrap_or(next, b + 1)
+        if b == entry {
+            break
+        }
+        if b < lo || b > hi {
+            return None
+        }
+    }
+    if vectors < 4 {
+        return None
+    }
+    let end = list.len(w.events) - 1
+    if let WideLeave(..) = w.events[end].1 {
+        w.bottom = Some(end)
+    } else {
+        for e in 0u64 .. list.len(w.events) {
+            if w.events[e].0.block != entry {
+                if e > 0 {
+                    if let WideLeave(c, _) = w.events[e - 1].1 && c != machine.Overflow {
+                        w.bottom = Some(e - 1)
+                    }
+                }
+                break
+            }
+        }
+    }
+    Some(take w)
+}
+
+fn wide_half(mut w: WideLoop, h: WideHalf, at: u64) -> u64 {
+    for i in 0u64 .. list.len(w.halves) {
+        if w.halves[i] == h {
+            return i
+        }
+    }
+    list.push(mut w.halves, h)
+    list.push(mut w.born, at)
+    list.len(w.halves) - 1
+}
+
+fn wide_age(ages: Inline[u64, 16], r: u8) -> u64 {
+    if r < 16 {
+        ages[int.widen(r)]
+    } else {
+        0
+    }
+}
+
+fn touches(x: machine.Sum, r: u8) -> bool {
+    r < 16 && sum_regs(x) & reg_bit(r) != 0
+}
+
+// Whether frame bytes from `at` for `n` meet the sixteen of slot `s`.
+fn meets_slot(at: i64, n: i64, s: u64) -> bool {
+    let start = -8i64 - int.truncate::[u64, i64](s)
+    at < start + 16 && start < at + n
+}
+
+// Frame words and addresses in the loop must not share bytes with its vector slots, whose
+// values stay in registers.
+fn wide_frame(events: List[(At, WideEvent)], slots: List[u64]) -> bool {
+    for s in view slots {
+        for t in view slots {
+            if s != t && pack_slots_overlap(s, t) {
+                return false
+            }
+        }
+        for (_, event) in view events {
+            let WideRun(o) = event else {
+                continue
+            }
+            if let machine.LoadAt(at: x, ..)
+                | machine.StoreAt(at: x, ..)
+                | machine.Address(
+                    at: x,
+                    ..,
+                ) = o && (x.base == machine.RBP || x.index == machine.RBP) {
+                if x.index != machine.NO_REG || meets_slot(int.widen(x.offset), 16, s) {
+                    return false
+                }
+            }
+            if let machine.Move(dst: machine.Slot(t), ..)
+                | machine.Move(src: machine.Slot(t), ..)
+                | machine.ArithSlot(slot: t, ..)
+                | machine.CmpSlot(slot: t, ..)
+                | machine.CmpSlotImm(
+                    slot: t,
+                    ..,
+                ) = o && meets_slot(-8i64 - int.truncate::[u64, i64](t), 8, s) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Follow every half around the loop once. `private` holds the slots nothing else reads.
+fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
+    let mut regs: List[u64] = []
+    for r in 0u8 .. 16 {
+        list.push(mut regs, wide_half(mut w, HeadReg(r), 0))
+    }
+    let mut slots: Map[u64, u64] = map.new()
+    let mut written = 0u64
+    let mut ages: Inline[u64, 16] = [0; 16]
+    let mut mem = 0u64
+    let mut half: Option[(machine.Sum, u64)] = None
+    for e in 0u64 .. list.len(w.events) {
+        let event = w.events[e].1
+        let o = match event {
+            WideRun(o) => o,
+            WideLeave(..) => {
+                if half != None {
+                    return None
+                }
+                let mut held: List[(u8, u64)] = []
+                for r in 0u8 .. 16 {
+                    list.push(mut held, (r, regs[int.widen(r)]))
+                }
+                list.push(mut w.exits, WideExit(at: e, regs: take held, moves: []))
+                continue
+            }
+        }
+        if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = o {
+            let state = (mem, wide_age(ages, x.base), wide_age(ages, x.index))
+            if let machine.LoadAt(dst: d, width: n, signed: s, ..) = o {
+                if half != None {
+                    return None
+                }
+                if d >= 16 {
+                    let v = if n == 16 {
+                        MemHalf(x, state)
+                    } else if !s && (n == 4 || n == 8) {
+                        MemWord(x, n, state)
+                    } else {
+                        return None
+                    }
+                    regs[int.widen(d - 16)] = wide_half(mut w, v, e)
+                    written = written | reg_bit(d - 16)
+                    continue
+                }
+            }
+            if let machine.StoreAt(src: r, width: n, ..) = o {
+                mem += 1
+                if r >= 16 {
+                    if n != 16 {
+                        return None
+                    }
+                    let v = regs[int.widen(r - 16)]
+                    if let Some((z, u)) = half {
+                        if adjacent_halves(z, x) {
+                            list.push(mut w.sinks, (e, WideStore(z, u, v)))
+                        } else if adjacent_halves(x, z) {
+                            list.push(mut w.sinks, (e, WideStore(x, v, u)))
+                        } else {
+                            return None
+                        }
+                        half = None
+                    } else {
+                        half = Some((x, v))
+                    }
+                    continue
+                }
+                if half != None {
+                    return None
+                }
+            }
+        }
+        if let machine.MovePack(dst: d, src: s) = o {
+            let v = match s {
+                machine.Reg(r) => regs[int.widen(r - 16)],
+                machine.Slot(t) => if let Some(v) = ir.map_get(slots, t) {
+                    v
+                } else {
+                    wide_half(mut w, HeadSlot(t), 0)
+                },
+            }
+            match d {
+                machine.Reg(r) => {
+                    regs[int.widen(r - 16)] = v
+                    written = written | reg_bit(r - 16)
+                }
+                machine.Slot(t) => {
+                    ir.map_insert(mut slots, t, v)
+                    if !map.contains(private, t) {
+                        list.push(mut w.sinks, (e, WideKeep(t, v)))
+                    }
+                }
+            }
+            continue
+        }
+        if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
+            if d < 16 || machine.pack_fma(op) || !ymm_operation(op, n) {
+                return None
+            }
+            let (inputs, words) = machine.pack_inputs(op)
+            let v = if inputs == 0 && words == 1 {
+                if l >= 16 {
+                    let from = regs[int.widen(l - 16)]
+                    let at = if let MemWord(..) = w.halves[from] {
+                        w.born[from]
+                    } else {
+                        e
+                    }
+                    wide_half(mut w, SplatLow(op, from), at)
+                } else {
+                    wide_half(mut w, SplatWord(op, l, ages[int.widen(l)]), e)
+                }
+            } else {
+                if words != 0 && n == None {
+                    return None
+                }
+                let x = if inputs == 0 {
+                    NO_YMM
+                } else if l < 16 {
+                    return None
+                } else {
+                    regs[int.widen(l - 16)]
+                }
+                let y = if inputs < 2 {
+                    NO_YMM
+                } else if r < 16 {
+                    return None
+                } else {
+                    regs[int.widen(r - 16)]
+                }
+                let count = if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
+                    None
+                } else {
+                    n
+                }
+                wide_half(mut w, OpHalf(op, count, x, y), e)
+            }
+            regs[int.widen(d - 16)] = v
+            written = written | reg_bit(d - 16)
+            continue
+        }
+        // Scalar work runs unchanged. It ages what it writes, and a store may change any load.
+        if let Some((x, _)) = half {
+            for r in 0u8 .. 16 {
+                if touches(x, r) && wide_writes(o, r) {
+                    return None
+                }
+            }
+        }
+        for r in 0u8 .. 16 {
+            if wide_writes(o, r) {
+                ages[int.widen(r)] = e + 1
+            }
+        }
+        if let machine.Move(dst: machine.Slot(_), ..) = o {
+            mem += 1
+        }
+    }
+    if half != None {
+        return None
+    }
+    for r in 0u8 .. 16 {
+        if written & reg_bit(r) != 0 {
+            list.push(mut w.outs, (HeadReg(r), regs[int.widen(r)]))
+        }
+    }
+    for (t, v) in view slots {
+        list.push(mut w.outs, (HeadSlot(t), v))
+    }
+    Some(())
+}
+
+fn wide_writes(o: machine.Op, r: u8) -> bool {
+    if let machine.Move(dst: machine.Reg(d), ..)
+        | machine.Imm(dst: d, ..)
+        | machine.Arith(dst: d, ..)
+        | machine.ArithImm(dst: d, ..)
+        | machine.Shift(dst: d, ..)
+        | machine.ShiftImm(dst: d, ..)
+        | machine.Select(dst: d, ..)
+        | machine.SetBit(dst: d, ..)
+        | machine.Address(dst: d, ..)
+        | machine.LoadAt(dst: d, ..)
+        | machine.Extend(dst: d, ..)
+        | machine.ArithSlot(dst: d, ..) = o {
+        return d == r
+    }
+    false
+}
+
+fn wide_head(h: WideHalf) -> bool {
+    if let HeadReg(_) | HeadSlot(_) = h {
+        return true
+    }
+    false
+}
+
+fn wide_out(w: WideLoop, h: u64) -> u64 {
+    for (head, v) in view w.outs {
+        if head == w.halves[h] {
+            return v
+        }
+    }
+    h
+}
+
+// How many new head pairs joining `lo` and `hi` takes, assuming the pairs in `seen`.
+fn wide_match(w: WideLoop, lo: u64, hi: u64, mut seen: Map[(u64, u64), bool]) -> Option[u64] {
+    if map.contains(w.pairs, (lo, hi)) || map.contains(seen, (lo, hi)) {
+        return Some(0)
+    }
+    if map.len(seen) > 256 {
+        return None
+    }
+    ir.map_insert(mut seen, (lo, hi), true)
+    let x = w.halves[lo]
+    let z = w.halves[hi]
+    if wide_head(x) && wide_head(z) {
+        if let HeadSlot(_) = x {
+            if let HeadReg(_) = z {
+                return None
+            }
+        }
+        return Some(1 + wide_match(w, wide_out(w, lo), wide_out(w, hi), mut seen)?)
+    }
+    if let (MemHalf(a, s), MemHalf(b, t)) = (x, z) && s == t && adjacent_halves(a, b) {
+        return Some(0)
+    }
+    if lo == hi {
+        if let SplatWord(..) | MemHalf(..) = x {
+            return Some(0)
+        }
+        if let SplatLow(op, from) = x {
+            if let MemWord(_, n, _) = w.halves[from] {
+                return if op == machine.PackSplatI32 || op == machine.PackSplatI64 && n == 8 {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            return wide_match(w, from, from, mut seen)
+        }
+    }
+    if let (OpHalf(op, n, a, b), OpHalf(other, m, c, d)) = (x, z) && op == other && n == m {
+        let left = if a == NO_YMM {
+            0
+        } else {
+            wide_match(w, a, c, mut seen)?
+        }
+        let right = if b == NO_YMM {
+            0
+        } else {
+            wide_match(w, b, d, mut seen)?
+        }
+        return Some(left + right)
+    }
+    None
+}
+
+fn wide_push(mut w: WideLoop, op: WideOp, l: u64, r: u64, lo: u64, hi: u64) -> u64 {
+    let at = if w.born[lo] > w.born[hi] {
+        w.born[lo]
+    } else {
+        w.born[hi]
+    }
+    let i = list.len(w.steps)
+    list.push(
+        mut w.steps,
+        WideStep(op: op, left: l, right: r, lo: lo, hi: hi, at: at, reg: machine.NO_REG),
+    )
+    ir.map_insert(mut w.pairs, (lo, hi), i)
+    i
+}
+
+// The step that holds halves `lo` and `hi`, which `wide_match` accepted.
+fn wide_pair(mut w: WideLoop, lo: u64, hi: u64) -> Option[u64] {
+    if let Some(i) = ir.map_get(w.pairs, (lo, hi)) {
+        return Some(i)
+    }
+    let x = w.halves[lo]
+    let z = w.halves[hi]
+    if wide_head(x) && wide_head(z) {
+        return Some(wide_push(mut w, WideHead(x, z), NO_YMM, NO_YMM, lo, hi))
+    }
+    if let MemHalf(a, _) = x {
+        let step = if lo == hi {
+            WideTwice(a)
+        } else {
+            WideLoad(a)
+        }
+        return Some(wide_push(mut w, step, NO_YMM, NO_YMM, lo, hi))
+    }
+    if let SplatWord(op, r, _) = x {
+        return Some(wide_push(mut w, WideSplat(op, r), NO_YMM, NO_YMM, lo, hi))
+    }
+    if let SplatLow(op, from) = x {
+        if let MemWord(a, _, _) = w.halves[from] {
+            return Some(wide_push(mut w, WideBroadcast(op, a), NO_YMM, NO_YMM, lo, hi))
+        }
+        let l = wide_pair(mut w, from, from)?
+        return Some(wide_push(mut w, WideSpread(op), l, NO_YMM, lo, hi))
+    }
+    if let (OpHalf(op, n, a, b), OpHalf(_, _, c, d)) = (x, z) {
+        let l = if a == NO_YMM {
+            NO_YMM
+        } else {
+            wide_pair(mut w, a, c)?
+        }
+        let r = if b == NO_YMM {
+            NO_YMM
+        } else {
+            wide_pair(mut w, b, d)?
+        }
+        return Some(wide_push(mut w, WidePack(op, n), l, r, lo, hi))
+    }
+    None
+}
+
+// Join two halves and whatever replaces their head halves each time around.
+fn wide_join(mut w: WideLoop, lo: u64, hi: u64) -> Option[u64] {
+    let mut seen: Map[(u64, u64), bool] = map.new()
+    let _ = wide_match(w, lo, hi, mut seen)?
+    let i = wide_pair(mut w, lo, hi)?
+    let mut k = list.len(w.turns)
+    // Each head pair is visited once, in the order the steps were made.
+    let mut done = 0u64
+    while done < list.len(w.steps) {
+        let step = w.steps[done]
+        done += 1
+        let WideHead(..) = step.op else {
+            continue
+        }
+        let id = done - 1
+        let mut known = false
+        for j in 0u64 .. k {
+            known = known || w.turns[j].0 == id
+        }
+        if known {
+            continue
+        }
+        let next = wide_pair(mut w, wide_out(w, step.lo), wide_out(w, step.hi))?
+        list.push(mut w.turns, (id, next))
+        k += 1
+    }
+    Some(i)
+}
+
+// The pair ready by event `e` that has half `h`, and which half of it.
+fn wide_find(w: WideLoop, h: u64, e: u64) -> Option[(u64, u8)] {
+    for i in 0u64 .. list.len(w.steps) {
+        let step = w.steps[i]
+        if step.at <= e && (step.lo == h || step.hi == h) {
+            return Some((
+                i,
+                if step.lo == h {
+                    0u8
+                } else {
+                    1u8
+                },
+            ))
+        }
+    }
+    None
+}
+
+// Choose every pair: stores fix theirs, and values that only leave the loop take the partner
+// that needs the fewest new head pairs. A register the loop leaves alone stays whole unless
+// `restore` lets a pair that holds it put it back on the way out.
+fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
+    for i in 0u64 .. list.len(w.sinks) {
+        if let WideStore(_, l, h) = w.sinks[i].1 {
+            let _ = wide_join(mut w, l, h)?
+        }
+    }
+    let mut wanted: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(w.sinks) {
+        if let WideKeep(_, h) = w.sinks[i].1 {
+            list.push(mut wanted, (w.sinks[i].0, h))
+        }
+    }
+    for i in 0u64 .. list.len(w.exits) {
+        for (r, h) in view w.exits[i].regs {
+            if lives[i] & reg_bit(r) != 0 && w.halves[h] != HeadReg(r) {
+                list.push(mut wanted, (w.exits[i].at, h))
+            }
+        }
+    }
+    // A head register that changes and leaves unchanged on this path is still replaced.
+    for i in 0u64 .. list.len(w.exits) {
+        for (r, h) in view w.exits[i].regs {
+            if lives[i] & reg_bit(r) != 0 && w.halves[h] == HeadReg(r) && wide_out(w, h) != h {
+                list.push(mut wanted, (w.exits[i].at, h))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(wanted) {
+        let (e, h) = wanted[i]
+        if wide_find(w, h, e) != None {
+            continue
+        }
+        let mut best: Option[(u64, u64, u64)] = None
+        for j in 0u64 .. list.len(wanted) {
+            let other = wanted[j].1
+            if other == h || w.born[other] > e {
+                continue
+            }
+            for (lo, hi) in [(h, other), (other, h)] {
+                let mut seen: Map[(u64, u64), bool] = map.new()
+                if let Some(cost) = wide_match(w, lo, hi, mut seen) {
+                    if let Some((least, _, _)) = best && least <= cost {
+                        continue
+                    }
+                    best = Some((cost, lo, hi))
+                }
+            }
+        }
+        let (lo, hi) = if let Some((_, lo, hi)) = best {
+            (lo, hi)
+        } else {
+            (h, h)
+        }
+        let _ = wide_join(mut w, lo, hi)?
+    }
+    for i in 0u64 .. list.len(w.sinks) {
+        let (e, sink) = w.sinks[i]
+        let found = match sink {
+            WideStore(_, l, h) => (ir.map_get(w.pairs, (l, h))?, 0u8),
+            WideKeep(_, h) => wide_find(w, h, e)?,
+        }
+        list.push(mut w.drains, found)
+    }
+    for i in 0u64 .. list.len(w.exits) {
+        let mut moves: List[(u8, u64, u8)] = []
+        for (r, h) in view w.exits[i].regs {
+            if lives[i] & reg_bit(r) == 0 {
+                continue
+            }
+            let held = wide_find(w, h, w.exits[i].at)
+            if w.halves[h] == HeadReg(r) && wide_out(w, h) == h && (!restore || held == None) {
+                w.pinned = w.pinned | reg_bit(r)
+                continue
+            }
+            let (step, side) = held?
+            list.push(mut moves, (r, step, side))
+        }
+        w.exits[i].moves = take moves
+    }
+    Some(())
+}
+
+type WideItem = WideMake(u64) | WideDrain(u64) | WideGo(u64)
+
+fn wide_items(w: WideLoop) -> List[WideItem] {
+    let mut out: List[WideItem] = []
+    let mut sink = 0u64
+    let mut exit = 0u64
+    for e in 0u64 .. list.len(w.events) {
+        for i in 0u64 .. list.len(w.steps) {
+            if let WideHead(..) = w.steps[i].op {
+                continue
+            }
+            if w.steps[i].at == e {
+                list.push(mut out, WideMake(i))
+            }
+        }
+        while sink < list.len(w.sinks) && w.sinks[sink].0 == e {
+            list.push(mut out, WideDrain(sink))
+            sink += 1
+        }
+        if exit < list.len(w.exits) && w.exits[exit].at == e {
+            list.push(mut out, WideGo(exit))
+            exit += 1
+        }
+    }
+    take out
+}
+
+// Which constant an operation reads that the loop can hold in a register.
+fn wide_fixed(op: machine.PackOp) -> Option[u64] {
+    if op == machine.PackCanonicalF32 {
+        Some(0)
+    } else if op == machine.PackCanonicalF64 {
+        Some(1)
+    } else if op == machine.PackLookI8 {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn wide_scratch(w: WideLoop, canonical: bool) -> u64 {
+    let mut steps: List[YmmStep] = []
+    for step in view w.steps {
+        if let WidePack(op, n) = step.op {
+            let nan = op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64
+            if nan && canonical {
+                continue
+            }
+            list.push(
+                mut steps,
+                YmmStep(op: ComputePair(op, n), left: 0, right: 0, last: 0, reg: 0, emit: true),
+            )
+        }
+    }
+    // Moves around the loop and out of it go through xmm0 and xmm1.
+    ymm_scratch(steps) | 3
+}
+
+// Give each pair a register for as long as it is read, an invariant one for the whole loop.
+fn wide_color(mut w: WideLoop) -> bool {
+    let mut fixed = 0u64
+    for step in view w.steps {
+        if let WidePack(op, _) = step.op {
+            if let Some(k) = wide_fixed(op) {
+                fixed = fixed | 1u64 << k
+            }
+        }
+    }
+    let taken = wide_scratch(w, true) | w.pinned
+    if wide_scratch(w, true) & w.pinned != 0 {
+        return false
+    }
+    let mut free = 0xFFFFu64 & ~taken
+    for k in 0u64 .. 3 {
+        if fixed & (1u64 << k) != 0 && free != 0 {
+            let r: u8 = ir.narrow(63 - int.leading_zeros(free))
+            w.fixed[k] = r
+            free = free & ~reg_bit(r)
+        }
+    }
+    let items = wide_items(w)
+    let n = list.len(items)
+    let mut last: List[u64] = []
+    ir.fill(mut last, list.len(w.steps), 0)
+    for k in 0u64 .. n {
+        match items[k] {
+            WideMake(i) => {
+                let step = w.steps[i]
+                last[i] = k
+                if step.left != NO_YMM {
+                    last[step.left] = k
+                }
+                if step.right != NO_YMM {
+                    last[step.right] = k
+                }
+            }
+            WideDrain(i) => {
+                last[w.drains[i].0] = k
+            }
+            WideGo(i) => {
+                for (_, step, _) in view w.exits[i].moves {
+                    last[step] = k
+                }
+            }
+        }
+    }
+    let mut goal: Map[u64, u64] = map.new()
+    for (head, next) in view w.turns {
+        last[next] = n
+        if head != next && !map.contains(goal, next) {
+            ir.map_insert(mut goal, next, head)
+        }
+    }
+    for i in 0u64 .. list.len(w.steps) {
+        let WideHead(x, z) = w.steps[i].op else {
+            continue
+        }
+        if free == 0 {
+            return false
+        }
+        let mut r: u8 = ir.narrow(int.trailing_zeros(free))
+        if let HeadReg(h) = z && free & reg_bit(h) != 0 {
+            r = h
+        }
+        if let HeadReg(l) = x && free & reg_bit(l) != 0 {
+            r = l
+        }
+        w.steps[i].reg = r
+        free = free & ~reg_bit(r)
+    }
+    // Registers a later step should reuse are left for it when another is free.
+    let mut wanted = 0u64
+    for (_, head) in view goal {
+        wanted = wanted | reg_bit(w.steps[head].reg)
+    }
+    for k in 0u64 .. n {
+        for i in 0u64 .. list.len(w.steps) {
+            if w.steps[i].reg != machine.NO_REG && last[i] == k {
+                if let WideMake(made) = items[k] && made == i {
+                    continue
+                }
+                free = free | reg_bit(w.steps[i].reg)
+            }
+        }
+        if let WideMake(i) = items[k] {
+            if free == 0 {
+                return false
+            }
+            let mut r: u8 = ir.narrow(int.trailing_zeros(
+                if free & ~wanted != 0 {
+                    free & ~wanted
+                } else {
+                    free
+                },
+            ))
+            if let Some(head) = ir.map_get(goal, i) && free & reg_bit(w.steps[head].reg) != 0 {
+                r = w.steps[head].reg
+            }
+            w.steps[i].reg = r
+            free = free & ~reg_bit(r)
+        }
+    }
+    true
+}
+
+// Copy each `(to, from, part)`: a whole register, or with `part` 0 or 1 one half into an XMM
+// register. Each target is written once and may be another copy's source.
+fn wide_moves(mut a: Asm, moves: List[(u8, u8, u8)]) -> Result[bool, EncodeFault] {
+    let mut left: List[(u8, u8, u8)] = []
+    for m in moves {
+        if m.0 != m.1 || m.2 == 1 {
+            list.push(mut left, m)
+        }
+    }
+    let mut spare = 0u8
+    while !list.is_empty(left) {
+        let mut pick: Option[u64] = None
+        for i in 0u64 .. list.len(left) {
+            let mut read = false
+            for j in 0u64 .. list.len(left) {
+                read = read || j != i && left[j].1 == left[i].0
+            }
+            if !read {
+                pick = Some(i)
+                break
+            }
+        }
+        let Some(i) = pick else {
+            // Every target is still read. Free the first one.
+            if spare > 1 {
+                return Ok(false)
+            }
+            let r = left[0].0
+            vex_rr(mut a, 4, 1, false, 0x28, spare, 0, r, None)?
+            for j in 0u64 .. list.len(left) {
+                if left[j].1 == r {
+                    left[j].1 = spare
+                }
+            }
+            spare += 1
+            continue
+        }
+        let (to, from, part) = left[i]
+        let end = option.unwrap(list.pop(mut left))
+        if i < list.len(left) {
+            left[i] = end
+        }
+        if part > 1 {
+            vex_rr(mut a, 4, 1, false, 0x28, to, 0, from, None)?
+        } else {
+            vex_rr(mut a, 5, 3, false, 0x39, from, 0, to, Some(part))?
+        }
+    }
+    Ok(true)
+}
+
+// Build the head pairs from the halves the entering block left.
+fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
+    let mut joins: List[(u8, u8, WideHalf)] = []
+    for step in view w.steps {
+        if let WideHead(HeadReg(l), z) = step.op {
+            list.push(mut joins, (step.reg, l, z))
+        }
+    }
+    let mut spare = 0u8
+    while !list.is_empty(joins) {
+        let mut pick: Option[u64] = None
+        for i in 0u64 .. list.len(joins) {
+            let mut read = false
+            for j in 0u64 .. list.len(joins) {
+                let (_, l, z) = joins[j]
+                read = read || j != i && (l == joins[i].0 || z == HeadReg(joins[i].0))
+            }
+            if !read {
+                pick = Some(i)
+                break
+            }
+        }
+        let Some(i) = pick else {
+            if spare > 1 {
+                return Ok(false)
+            }
+            let r = joins[0].0
+            vex_rr(mut a, 0, 1, false, 0x28, spare, 0, r, None)?
+            for j in 0u64 .. list.len(joins) {
+                if joins[j].1 == r {
+                    joins[j].1 = spare
+                }
+                if joins[j].2 == HeadReg(r) {
+                    joins[j].2 = HeadReg(spare)
+                }
+            }
+            spare += 1
+            continue
+        }
+        let (d, l, z) = joins[i]
+        let end = option.unwrap(list.pop(mut joins))
+        if i < list.len(joins) {
+            joins[i] = end
+        }
+        if let HeadReg(h) = z {
+            vex_rr(mut a, 5, 3, false, 0x38, d, l, h, Some(1))?
+        } else if let HeadSlot(t) = z {
+            let Some(x) = pack_slot(t) else {
+                return Ok(false)
+            }
+            ymm_memory(mut a, 3, 0x38, d, 5 | ((~l & 15) << 3), x)?
+            byte(mut a, 1)?
+        }
+    }
+    for step in view w.steps {
+        if let WideHead(HeadSlot(l), HeadSlot(h)) = step.op {
+            ymm_slots(mut a, at, step.reg, l, h)?
+        }
+    }
+    for k in 0u64 .. 3 {
+        let r = w.fixed[k]
+        if r == machine.NO_REG {
+            continue
+        }
+        let (
+            bits,
+            drop,
+            up,
+        ) = [(32u64, 23u64, 22u64), (64u64, 52u64, 51u64), (16u64, 13u64, 4u64)][k]
+        vex_rr(mut a, 5, 1, false, 0x76, r, r, r, None)?
+        vex_lane_shift(mut a, 5, bits, 2, r, r, drop)?
+        vex_lane_shift(mut a, 5, bits, 6, r, r, up)?
+        if k == 2 {
+            vex_rr(mut a, 5, 1, false, 0x67, r, r, r, None)?
+        }
+    }
+    Ok(true)
+}
+
+fn wide_make(mut a: Asm, at: At, w: WideLoop, i: u64) -> Result[(), EncodeFault] {
+    let step = w.steps[i]
+    let d = step.reg
+    let l = if step.left == NO_YMM {
+        0u8
+    } else {
+        w.steps[step.left].reg
+    }
+    let r = if step.right == NO_YMM {
+        0u8
+    } else {
+        w.steps[step.right].reg
+    }
+    match step.op {
+        WideHead(..) => Ok(()),
+        WideLoad(x) => ymm_memory(mut a, 1, 0x6F, d, 0x7E, x),
+        WideTwice(x) => {
+            ymm_memory(mut a, 1, 0x6F, d, 0x7A, x)?
+            vex_rr(mut a, 5, 3, false, 0x38, d, d, d, Some(1))
+        }
+        WideBroadcast(op, x) => ymm_memory(
+            mut a,
+            2,
+            if op == machine.PackSplatI64 {
+                0x59
+            } else {
+                0x58
+            },
+            d,
+            0x7D,
+            x,
+        ),
+        WideSplat(op, g) => pack_insns_v3(mut a, at, op, None, d + 16, g, g, 4),
+        WideSpread(op) => pack_insns_v3(mut a, at, op, None, d + 16, l + 16, l + 16, 4),
+        WidePack(op, n) => {
+            let mut held = machine.NO_REG
+            if let Some(k) = wide_fixed(op) {
+                held = w.fixed[k]
+            }
+            if held == machine.NO_REG {
+                return pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)
+            }
+            if op == machine.PackLookI8 {
+                vex_rr(mut a, 5, 1, false, 0xDC, 1, held, r, None)?
+                return vex_rr(mut a, 5, 2, false, 0x00, d, l, 1, None)
+            }
+            let pp: u8 = if op == machine.PackCanonicalF64 {
+                5
+            } else {
+                4
+            }
+            vex_rr(mut a, pp, 1, false, 0xC2, 1, l, l, Some(3))?
+            vex_rr(mut a, 5, 3, false, 0x4A, d, l, held, Some(1 << 4))
+        }
+    }
+}
+
+fn wide_leave(mut a: Asm, w: WideLoop, exit: u64, to: u64) -> Result[bool, EncodeFault] {
+    let mut moves: List[(u8, u8, u8)] = []
+    for (r, step, side) in view w.exits[exit].moves {
+        list.push(mut moves, (r, w.steps[step].reg, side))
+    }
+    if !wide_moves(mut a, moves)? {
+        return Ok(false)
+    }
+    insn(mut a, b"\xc5\xf8\x77")?
+    start(mut a)
+    byte(mut a, 0xE9)?
+    label(mut a, to)?
+    Ok(true)
+}
+
+// A branch to an exit written after the loop, whose displacement the exit fills in.
+fn wide_branch(mut a: Asm, p: machine.Plan, c: machine.Cond, to: u64) -> Result[u64, EncodeFault] {
+    if let machine.Fail(inst: k) = p.blocks[to].kind {
+        ir.push(mut a.fails, member.FailSite(insn: list.len(a.bytes), site: k))
+    }
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x80 + cond_code(c))?
+    le32(mut a, 0)?
+    Ok(list.len(a.bytes) - 4)
+}
+
+fn branch_back(mut a: Asm, c: machine.Cond, target: u64) -> Result[(), EncodeFault] {
+    let back = list.len(a.bytes) + 2 - target
+    start(mut a)
+    if back <= 128 {
+        byte(mut a, 0x70 + cond_code(c))?
+        return byte(mut a, ir.narrow(256 - back))
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x80 + cond_code(c))?
+    let Some(back): Option[i64] = int.try_narrow(list.len(a.bytes) + 4 - target) else {
+        return Error(Full)
+    }
+    let Some(bits) = rel32(-back) else {
+        return Error(Full)
+    }
+    le32(mut a, bits)
+}
+
+type WideCost {
+    // Instructions once per entry and once each time around.
+    once: u64,
+    round: u64,
+}
+
+// The whole loop from its head pairs to its exits, or None when registers run out.
+fn wide_body(
+    mut a: Asm,
+    p: machine.Plan,
+    w: WideLoop,
+    row: u32,
+    prefix: Option[u64],
+) -> Result[Option[WideCost], EncodeFault] {
+    let first = list.len(a.insns)
+    let home = At(block: w.entry, op: 0)
+    if !wide_heads(mut a, home, w)? {
+        return Ok(None)
+    }
+    let n = list.len(w.events)
+    let mut turns: List[(u8, u8, u8)] = []
+    for (head, next) in view w.turns {
+        list.push(mut turns, (w.steps[head].reg, w.steps[next].reg, 2))
+    }
+    let mut moved = false
+    for (to, from, _) in view turns {
+        moved = moved || to != from
+    }
+    // An exit test after the last copy would follow it, so a loop that copies ends in a jump.
+    let bottom = if let Some(b) = w.bottom && !(moved && b + 1 == n) {
+        Some(b)
+    } else {
+        None
+    }
+    let turn = if let Some(b) = bottom {
+        (b + 1) % n
+    } else {
+        0
+    }
+    let mut enter: Option[u64] = None
+    if turn != 0 {
+        start(mut a)
+        byte(mut a, 0xE9)?
+        enter = Some(list.len(a.bytes))
+        le32(mut a, 0)?
+    }
+    if let Some(before) = prefix {
+        pad_loop(mut a, before)?
+    }
+    let top = list.len(a.bytes)
+    let opened = list.len(a.insns)
+    let items = wide_items(w)
+    let mut after: List[(u64, u64, u64)] = []
+    let mut end: Option[(u64, u64)] = None
+    for step in 0u64 .. n {
+        let e = (turn + step) % n
+        if e == 0 {
+            if let Some(field) = enter {
+                patch_stub(mut a, home, field, row)?
+            }
+        }
+        let (at, event) = w.events[e]
+        for item in view items {
+            match item {
+                WideMake(i) => if w.steps[i].at == e {
+                    wide_make(mut a, at, w, i)?
+                },
+                WideDrain(i) => if w.sinks[i].0 == e {
+                    let (step, side) = w.drains[i]
+                    let r = w.steps[step].reg
+                    match w.sinks[i].1 {
+                        WideStore(x, _, _) => ymm_memory(mut a, 1, 0x7F, r, 0x7E, x)?,
+                        WideKeep(t, _) => {
+                            let Some(x) = pack_slot(t) else {
+                                return Ok(None)
+                            }
+                            if side == 0 {
+                                ymm_memory(mut a, 1, 0x7F, r, 0x7A, x)?
+                            } else {
+                                ymm_memory(mut a, 3, 0x39, r, 0x7D, x)?
+                                byte(mut a, 1)?
+                            }
+                        }
+                    }
+                },
+                WideGo(_) => {}
+            }
+        }
+        match event {
+            WideRun(o) => if !wide_vector(o) {
+                op(mut a, p, at, o)?
+            },
+            WideLeave(c, to) => {
+                let mut exit = 0u64
+                while w.exits[exit].at != e {
+                    exit += 1
+                }
+                if bottom == Some(e) {
+                    branch_back(mut a, opposite(c), top)?
+                    end = Some((exit, to))
+                } else {
+                    let field = wide_branch(mut a, p, c, to)?
+                    list.push(mut after, (field, exit, to))
+                }
+            }
+        }
+        if e + 1 == n && moved && !wide_moves(mut a, turns)? {
+            return Ok(None)
+        }
+    }
+    if bottom == None {
+        jump_back(mut a, top)?
+    }
+    let closed = list.len(a.insns)
+    if let Some((exit, to)) = end {
+        if !wide_leave(mut a, w, exit, to)? {
+            return Ok(None)
+        }
+    }
+    let mut most = list.len(a.insns) - closed
+    for (field, exit, to) in after {
+        patch_stub(mut a, home, field, row)?
+        let from = list.len(a.insns)
+        if !wide_leave(mut a, w, exit, to)? {
+            return Ok(None)
+        }
+        if list.len(a.insns) - from > most {
+            most = list.len(a.insns) - from
+        }
+    }
+    Ok(Some(WideCost(once: opened - first + most, round: closed - opened)))
+}
+
+// Whether the loop reads slot `s` before writing it.
+fn wide_carried(w: WideLoop, s: u64) -> bool {
+    for (_, event) in view w.events {
+        if let WideRun(machine.MovePack(dst: d, src: from)) = event {
+            if from == machine.Slot(s) {
+                return true
+            }
+            if d == machine.Slot(s) {
+                return false
+            }
+        }
+    }
+    false
+}
+
+// Whether the value slot `s` has on entry never comes from an earlier run of the loop.
+fn wide_once(p: machine.Plan, w: WideLoop, s: u64) -> bool {
+    for o in view p.blocks[w.before].ops {
+        if let machine.MovePack(dst: machine.Slot(t), ..) = o && t == s {
+            return true
+        }
+        if let machine.Branch(to: t, ..) = o && w.taken && t == w.entry {
+            break
+        }
+    }
+    for b in w.before .. list.len(p.blocks) {
+        for o in view p.blocks[b].ops {
+            if let machine.Branch(to: t, ..)
+                | machine.Jump(to: t)
+                | machine.TaskGuard(to: t, ..) = o && t <= w.before {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn wide_plan(
+    p: machine.Plan,
+    take w: WideLoop,
+    facts: SlotFacts,
+    ins: List[u64],
+) -> Result[Option[WideLoop], EncodeFault] {
+    let mut slots: List[u64] = []
+    let mut reads: Map[u64, u64] = map.new()
+    for (_, event) in view w.events {
+        let WideRun(o) = event else {
+            continue
+        }
+        if let machine.MovePack(src: machine.Slot(s), ..) = o {
+            ir.map_insert(mut reads, s, option.unwrap_or(ir.map_get(reads, s), 0) + 1)
+        }
+        if let machine.MovePack(dst: machine.Slot(s), ..)
+            | machine.MovePack(src: machine.Slot(s), ..) = o && !list.contains(slots, s) {
+            list.push(mut slots, s)
+        }
+    }
+    if !wide_frame(w.events, slots) {
+        return Ok(None)
+    }
+    let mut private: Map[u64, bool] = map.new()
+    for s in slots {
+        let inside = option.unwrap_or(ir.map_get(reads, s), 0)
+        if !facts.addressed
+            && s >= 8
+            && option.unwrap_or(ir.map_get(facts.reads, s), 0) == inside
+            && option.unwrap_or(ir.map_get(facts.reads, s - 8), 0) == inside
+            && (!wide_carried(w, s) || wide_once(p, w, s)) {
+            ir.map_insert(mut private, s, true)
+        }
+    }
+    if wide_flow(mut w, private) == None {
+        return Ok(None)
+    }
+    let mut lives: List[u64] = []
+    for to in view w.leaves {
+        list.push(mut lives, ins[to] >> 16)
+    }
+    let mut whole = clone(w)
+    if wide_pairs(mut whole, lives, false) != None && wide_color(mut whole) {
+        w = take whole
+    } else if wide_pairs(mut w, lives, true) == None || !wide_color(mut w) {
+        return Ok(None)
+    }
+    let mut halves = assembler(p.frame, Cached, false)
+    for (at, event) in view w.events {
+        match event {
+            WideRun(o) => op(mut halves, p, at, o)?,
+            WideLeave(..) => insn(mut halves, b"\x90")?,
+        }
+    }
+    let mut trial = assembler(p.frame, Cached, false)
+    let Some(cost) = wide_body(mut trial, p, w, 0, None)? else {
+        return Ok(None)
+    }
+    // Five more run once: two tests, their branches and the exit's jump. Two rounds must
+    // repay them, since the loop's count is unknown here.
+    if cost.round + (cost.once + 5 + YMM_CLEAR) / 2 > list.len(halves.insns) {
+        return Ok(None)
+    }
+    Ok(Some(take w))
+}
+
+fn wide_flags(ops: List[machine.Op]) -> bool {
+    for o in view ops {
+        if silent(o) {
+            continue
+        }
+        if let machine.Select(..) | machine.SetBit(..) | machine.Branch(..) = o {
+            return false
+        }
+        break
+    }
+    flags_dead(ops, 0)
+}
+
+// Every loop in `p` that gets a wide body.
+fn wide_loops(
+    p: machine.Plan,
+    exits: NativeExits,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> Result[List[WideLoop], EncodeFault] {
+    let mut out: List[WideLoop] = []
+    let mut facts: Option[SlotFacts] = None
+    let mut packed: List[u64] = []
+    let mut total = 0u64
+    for b in view p.blocks {
+        list.push(mut packed, total)
+        for o in view b.ops {
+            if let machine.Pack(..) = o {
+                total += 1
+            }
+        }
+    }
+    list.push(mut packed, total)
+    if total < 2 {
+        return Ok(take out)
+    }
+    let mut from = 0u64
+    for hi in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[hi].ops {
+            if let machine.Branch(to: lo, ..)
+                | machine.Jump(
+                    to: lo,
+                ) = o && lo <= hi
+                && lo >= from
+                && hi - lo < 2 * WIDE_BLOCKS
+                && packed[hi + 1] - packed[lo] >= 2 {
+                let Some(take w) = wide_trace(p, lo, hi) else {
+                    continue
+                }
+                if !wide_reachable(p, exits, w) || !wide_flags(p.blocks[w.entry].ops) {
+                    continue
+                }
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                if option.is_none(view facts) {
+                    facts = Some(slot_facts(p))
+                }
+                let Some(known) = view facts else {
+                    continue
+                }
+                if let Some(take done) = wide_plan(p, take w, known, ins)? {
+                    list.push(mut out, take done)
+                    from = hi + 1
+                    break
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// Tables replace a block's branches and omit the blocks behind them.
+fn wide_reachable(p: machine.Plan, exits: NativeExits, w: WideLoop) -> bool {
+    let mut used = clone(w.blocks)
+    list.push(mut used, w.before)
+    for b in view used {
+        if !list.is_empty(exits.tables) && option.is_some(view exits.tables[b]) {
+            return false
+        }
+    }
+    ir.extend(mut used, w.leaves)
+    for b in view used {
+        if b >= list.len(p.blocks) || !list.is_empty(exits.omitted) && exits.omitted[b] {
+            return false
+        }
+    }
+    true
+}
+
+fn wide_within(loops: List[WideLoop], b: u64) -> bool {
+    for w in view loops {
+        if list.contains(w.blocks, b) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a wide loop also jumps to `b`, so nothing may be assumed from the block before it.
+fn wide_arrives(loops: List[WideLoop], b: u64) -> bool {
+    for w in view loops {
+        if w.entry == b || list.contains(w.leaves, b) {
+            return true
+        }
+    }
+    false
+}
+
+fn wide_guard(mut a: Asm, mut loops: List[WideLoop], b: u64) -> Result[(), EncodeFault] {
+    for i in 0u64 .. list.len(loops) {
+        if loops[i].before == b && !loops[i].taken && loops[i].field == None {
+            probe_cmp(mut a, native.AVX2_PROBE, 1)?
+            insn(mut a, b"\x0f\x85")?
+            loops[i].field = Some(list.len(a.bytes))
+            le32(mut a, 0)?
+        }
+    }
+    Ok(())
+}
+
+// Send the conditional branch from `b` into a wide loop to its tests instead.
+fn wide_taken(
+    mut a: Asm,
+    mut loops: List[WideLoop],
+    b: u64,
+    to: u64,
+    c: machine.Cond,
+) -> Result[bool, EncodeFault] {
+    for i in 0u64 .. list.len(loops) {
+        if loops[i].before == b && loops[i].taken && loops[i].entry == to {
+            start(mut a)
+            byte(mut a, 0x0F)?
+            byte(mut a, 0x80 + cond_code(c))?
+            loops[i].field = Some(list.len(a.bytes))
+            le32(mut a, 0)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn close_wide(
+    mut a: Asm,
+    p: machine.Plan,
+    w: WideLoop,
+    row: u32,
+    prefix: u64,
+) -> Result[(), EncodeFault] {
+    let Some(field) = w.field else {
+        return Ok(())
+    }
+    let at = At(block: w.entry, op: 0)
+    patch_stub(mut a, at, field, row)?
+    if w.taken {
+        probe_cmp(mut a, native.AVX2_PROBE, 1)?
+        start(mut a)
+        byte(mut a, 0x0F)?
+        byte(mut a, 0x84)?
+        label(mut a, w.entry)?
+    }
+    probe_cmp(mut a, native.AVX2_PROBE, 3)?
+    insn(mut a, b"\x0f\x84")?
+    let go = list.len(a.bytes)
+    le32(mut a, 0)?
+    avx2_probe(mut a)?
+    probe_cmp(mut a, native.AVX2_PROBE, 3)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x85)?
+    label(mut a, w.entry)?
+    patch_stub(mut a, at, go, row)?
+    let done = wide_body(mut a, p, w, row, Some(prefix))?
+    if option.is_none(view done) {
+        return Error(Shape(block: w.entry, op: 0))
+    }
+    Ok(())
+}
