@@ -205,3 +205,248 @@ fn compiler_types_resolve_inside_every_type_position() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// The bytes of a packed row that `name` loads and those it stores, as `offset+width` in order.
+fn col_touched(source: String, name: String) -> (String, String) {
+    let (b, _, _) = ci_check_plan_x86_and_arm(source, name)
+    let mut loads: Map[(u32, u8), ()] = map.new()
+    let mut stores: Map[(u32, u8), ()] = map.new()
+    for inst in b.insts {
+        let (at, is_load) = if let ir.Read(address: a, ..) = inst {
+            (a, true)
+        } else if let ir.Store(address: a, ..) = inst {
+            (a, false)
+        } else {
+            continue
+        }
+        let steps = b.addresses[int.widen(at.id)].steps
+        for k in int.widen(steps.start) .. ir.end(steps) {
+            if let ir.Lane(offset, width, ..) = b.steps[k] {
+                if is_load {
+                    map.insert(mut loads, (offset, width), ())
+                } else {
+                    map.insert(mut stores, (offset, width), ())
+                }
+            }
+        }
+    }
+    (col_spans(loads), col_spans(stores))
+}
+
+fn col_spans(held: Map[(u32, u8), ()]) -> String {
+    let mut spans: List[u64] = list.new()
+    for ((offset, width), _) in held {
+        list.push(mut spans, int.widen(offset) * 256 + int.widen(width))
+    }
+    list.sort_ordered(mut spans)
+    let mut out = ""
+    for span in spans {
+        string.push(mut out, "\(span / 256)+\(span % 256) ")
+    }
+    out
+}
+
+// A place in a packed row costs what the place holds, wherever its field lies and however
+// wide the fields beside it are. The helper takes addresses, so no later pass can drop a
+// load of a field that was not named.
+@test
+fn a_field_of_a_packed_row_touches_only_its_own_bytes() {
+    let shapes =
+        #|type Kind: key = Move | Join | Drop | Keep
+        #|type Part { x: f32, y: f32 }
+        #|type Tag { p: Part, k: Kind, n: u8 }
+        #|type Wide { a: Part, b: Part, c: Part, d: Part, e: Part, f: Part, g: Part, h: Part }
+        #|fn cross(a: Part, b: Part, c: Part, d: Part) -> Inline[f32, 4] noalloc {
+        #|    [a.x + b.y, b.x - c.y, c.x + d.y, d.x - a.y]
+        #|}
+        #|fn tags(a: Tag, b: Tag, c: Tag, d: Tag) -> Inline[f32, 4] noalloc {
+        #|    let k = if a.k == b.k && c.n == d.n { 1.0f32 } else { 2.0f32 }
+        #|    [a.p.x + b.p.y, b.p.x - c.p.y, c.p.x + d.p.y, k]
+        #|}
+        #|
+    // The fields of the row, the part read, its type and helper, and the lanes it and its
+    // first number lie in: `Wide` is 64 bytes, and `k` and `n` widen over the padding.
+    let cases: List[
+        (String, String, String, String, String, String),
+    ] = [
+        ("b: Part, a: Wide", "b", "", "cross", "0+4 4+4 ", "0+4 "),
+        ("a: Wide, b: Part, z: Wide", "b", "", "cross", "64+4 68+4 ", "64+4 "),
+        ("a: Wide, b: Part", "b", "", "cross", "64+4 68+4 ", "64+4 "),
+        ("a: Wide, b: (Kind, (Part, Kind))", "b", ".1.0", "cross", "68+4 72+4 ", "68+4 "),
+        ("b: Tag, a: Wide", "b", ".p", "cross", "0+4 4+4 ", "0+4 "),
+        ("a: Wide, b: Tag", "b", "", "tags", "64+4 68+4 72+2 74+2 ", ""),
+    ]
+    for (fields, field, inner, helper, whole, first) in cases {
+        let part = if helper == "cross" {
+            "Part"
+        } else {
+            "Tag"
+        }
+        for (
+            rows,
+            open,
+            close,
+        ) in [("Columns[Row]", ".\(field)[", "]"), ("List[Row]", "[", "].\(field)")] {
+            let end = "\(close)\(inner)"
+            let at = "t\(open)i\(end)"
+            let mut source = "\(shapes)type Row { \(fields) }\nfn read(t: \(rows), i: u64) -> Inline[f32, 4] noalloc { \(helper)(\(at), t\(open)i + 1\(end), t\(open)i + 2\(end), t\(open)i + 3\(end)) }\nfn swap(mut t: \(rows), i: u64, p: \(part)) { \(at) = p }\n"
+            if first != "" {
+                string.push(
+                    mut source, "fn set(mut t: \(rows), i: u64, x: f32) { \(at).x = x }\nfn get(t: \(rows), i: u64) -> f32 { \(at).x }\n",
+                )
+            }
+            string.push(mut source, "fn main() -> u64 { 0 }\n")
+            let mut wants: List[
+                (String, String, String),
+            ] = [("read", clone(whole), ""), ("swap", "", clone(whole))]
+            if first != "" {
+                list.push(mut wants, ("set", "", clone(first)))
+                list.push(mut wants, ("get", clone(first), ""))
+            }
+            for (name, loads, stores) in wants {
+                let got = col_touched(clone(source), clone(name))
+                // A write may read the bytes it replaces.
+                let own = got.0 == loads || loads == "" && got.0 == stores
+                if !own || got.1 != stores {
+                    fail(
+                        "\(name) of \(at) in \(rows) { \(fields) } loads \(got.0)and stores \(got.1)",
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Every way to read or write one field, against a model of the numbers each row was made
+// from. The frames start full of ones, and equal rows are equal as bytes.
+@test
+fn writing_one_field_of_a_packed_row_keeps_the_others() {
+    let source =
+        #|type Kind: key = Move | Join | Drop | Keep
+        #|type Part: key { x: u32, y: u16 }
+        #|type Deep: key { k: Kind, p: Part, n: u8 }
+        #|type Row: key { first: Part, a: (Part, Part, Part, Part, Part, Part, Part, Part), mid: Deep, z: (Kind, (u8, Part)), last: Part }
+        #|fn part(v: u64) -> Part { Part(x: int.truncate(v * 2654435761), y: int.truncate(v * 40503)) }
+        #|fn kind(v: u64) -> Kind { match v % 4 { 0 => Move, 1 => Join, 2 => Drop, _ => Keep } }
+        #|fn deep(v: u64) -> Deep { Deep(k: kind(v), p: part(v + 1), n: int.truncate(v * 7)) }
+        #|fn make(v: Inline[u64, 5]) -> Row {
+        #|    let w = v[1]
+        #|    Row(first: part(v[0]), a: (part(w), part(w + 1), part(w + 2), part(w + 3), part(w + 4), part(w + 5), part(w + 6), part(w + 7)), mid: deep(v[2]), z: (kind(v[3]), (int.truncate(v[3]), part(v[3]))), last: part(v[4]))
+        #|}
+        #|fn dirty(n: u64) -> u64 {
+        #|    let mut held: Inline[u64, 96] = [18446744073709551615; 96]
+        #|    held[n % 96] = n
+        #|    if n == 0 { held[95] } else { dirty(n - 1) ^ held[(n + 1) % 96] }
+        #|}
+        #|fn move_part(mut p: Part, v: u64) { p = part(v) }
+        #|fn move_deep(mut d: Deep, v: u64) {
+        #|    d.k = kind(v)
+        #|    move_part(mut d.p, v + 1)
+        #|    d.n = int.truncate(v * 7)
+        #|}
+        #|fn move_word(mut x: u32, v: u64) { x = int.truncate(v * 2654435761) }
+        #|fn same(p: Part, q: Part, r: Part, v: u64) -> bool { p == part(v) && q == part(v) && r == part(v) }
+        #|fn main() -> u64 {
+        #|    let mut model: List[Inline[u64, 5]] = list.new()
+        #|    let mut t: Columns[Row] = columns.new()
+        #|    let mut xs: List[Row] = list.new()
+        #|    for i in 0u64 .. 7 {
+        #|        let v: Inline[u64, 5] = [i, i + 10, i + 20, i + 30, i + 40]
+        #|        list.push(mut model, v)
+        #|        columns.push(mut t, make(v))
+        #|        list.push(mut xs, make(v))
+        #|    }
+        #|    let _ = dirty(4)
+        #|    for step in 0u64 .. 60 {
+        #|        let i = step * 5 % 7
+        #|        let v = step * 11 + 100
+        #|        let before = model[i]
+        #|        let (was, had) = (xs[i], t.mid[i])
+        #|        match step % 6 {
+        #|            0 => {
+        #|                t.first[i] = part(v)
+        #|                xs[i].first = part(v)
+        #|                model[i][0] = v
+        #|            },
+        #|            1 => {
+        #|                move_part(mut t.last[i], v)
+        #|                move_part(mut xs[i].last, v)
+        #|                model[i][4] = v
+        #|            },
+        #|            2 => {
+        #|                move_deep(mut t.mid[i], v)
+        #|                move_deep(mut xs[i].mid, v)
+        #|                model[i][2] = v
+        #|            },
+        #|            3 => {
+        #|                t.z[i].0 = kind(v)
+        #|                t.z[i].1.0 = int.truncate(v)
+        #|                t.z[i].1.1.y = int.truncate(v * 40503)
+        #|                move_word(mut t.z[i].1.1.x, v)
+        #|                xs[i].z = (kind(v), (int.truncate(v), part(v)))
+        #|                model[i][3] = v
+        #|            },
+        #|            4 => {
+        #|                let j = (i + 3) % 7
+        #|                t.first[i] = t.first[j]
+        #|                xs[i].first = xs[j].first
+        #|                model[i][0] = model[j][0]
+        #|            },
+        #|            _ => {
+        #|                t.mid[i].p.x = int.truncate((v + 1) * 2654435761)
+        #|                t.mid[i].p.y = int.truncate((v + 1) * 40503)
+        #|                t.mid[i].k = kind(v)
+        #|                t.mid[i].n = int.truncate(v * 7)
+        #|                xs[i].mid = t.mid[i]
+        #|                model[i][2] = v
+        #|            },
+        #|        }
+        #|        if was.first != part(before[0]) || was.mid != had || had != deep(before[2]) { return 8 }
+        #|        let m = model[i]
+        #|        if !same(t.first[i], xs[i].first, part(m[0]), m[0]) || !same(t.last[i], xs[i].last, part(m[4]), m[4]) { return 1 }
+        #|        if !same(t.mid[i].p, xs[i].mid.p, part(m[2] + 1), m[2] + 1) || t.mid[i] != deep(m[2]) { return 2 }
+        #|        if !same(t.z[i].1.1, xs[i].z.1.1, part(m[3]), m[3]) || t.z[i].0 != kind(m[3]) { return 3 }
+        #|        if t.a[i].7 != part(m[1] + 7) || t.a[i].0 != xs[i].a.0 { return 4 }
+        #|    }
+        #|    let mut fresh: List[Row] = list.new()
+        #|    let mut out: List[Row] = list.new()
+        #|    for i in 0u64 .. 7 {
+        #|        let _ = dirty(i)
+        #|        list.push(mut fresh, make(model[i]))
+        #|        let Some(row) = columns.get(t, i) else { return 5 }
+        #|        if row != make(model[i]) || xs[i] != row { return 6 }
+        #|        list.push(mut out, row)
+        #|    }
+        #|    if fresh != xs || fresh != out || columns.get(t, 7) != None { return 7 }
+        #|    42
+        #|}
+        #|
+    let ran = rn_run(source)
+    if ran.result != Some([42]) || ran.label != "" || ran.leaked != 0 {
+        let code = match ran.result {
+            Some(words) => words[0],
+            None => 0,
+        }
+        fail("gave \(code) with \(ran.label), \(ran.leaked) leaked")
+    }
+    for (
+        body,
+        traps,
+    ) in [
+        ("t.last[2].x = 5\n", true),
+        ("t.last[1].x = 5\n", false),
+        ("t.last[2] = p\n", true),
+        ("if t.last[2] == p { return 1 }\n", true),
+        ("if t.last[1] != p { return 1 }\n", false),
+    ] {
+        let ran = rn_run(
+            "type Part: key { x: u32, y: u16 }\ntype Row { a: (Part, Part), last: Part }\nfn main() -> u64 {\n    let p = Part(x: 1, y: 2)\n    let mut t: Columns[Row] = columns.new()\n    columns.fill(mut t, 2, Row(a: (p, p), last: p))\n    \(body)    42\n}\n",
+        )
+        assert(ran.leaked == 0)
+        if traps {
+            assert(ran.result == None, body)
+        } else {
+            assert(ran.result == Some([42]), body)
+        }
+    }
+}
