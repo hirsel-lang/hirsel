@@ -34,6 +34,7 @@ fn grow(
     placements: Placements,
     lb: Admission,
     refs: List[Reference],
+    functions: u64,
     mut b: hcompiler.ir.Body,
     mut out: BodyOut,
 ) -> Result[Option[Split], String] {
@@ -65,19 +66,9 @@ fn grow(
     let moved = value(refs[i + 1])
     let refund = value(refs[i + 2])
     let n = storage_size(raw, shapes, placements, ft, cap, mut b, mut out)?
-    let aligned = constant(mut b, mut out.raw, align)
-    let kind = constant(mut b, mut out.raw, native_kind(raw, shapes, ft + 1))
     if raw[ft] == 22 {
-        let reserved = constant(mut b, mut out.raw, 0)
-        let requested = fresh(mut out.raw)
-        import_call(
-            mut b,
-            out.rows.alloc,
-            true,
-            true,
-            [reserved, n, aligned, charge, flag, kind],
-            [value(refs[0]), requested, value(refs[1])],
-        )
+        let taken: List[hcompiler.ir.ValueId] = [value(refs[0]), value(refs[1])]
+        alloc_block(mut b, mut out, functions, n, align, charge, flag, taken)?
         return Ok(Some(GrowColumns(
             ft: ft,
             header: p,
@@ -86,16 +77,250 @@ fn grow(
             refund: refund,
         )))
     }
-    let by = constant(mut b, mut out.raw, stride)
+    let results: List[hcompiler.ir.ValueId] = [value(refs[0]), value(refs[1])]
+    if align > SMALL_ALIGN {
+        let aligned = constant(mut b, mut out.raw, align)
+        grow_cold(mut b, mut out.raw, p, n, aligned, charge, cap, moved, refund, flag, results)
+        return Ok(None)
+    }
+    // A body binds six words, and a charge is a multiple of eight. The new charge carries the flag
+    // and the old one the alignment, in eights.
+    let charge = wrapping(mut b, mut out.raw, hcompiler.ir.BitOr, charge, flag)
+    let eights = constant(mut b, mut out.raw, (align + 7) / 8)
+    let refund = wrapping(mut b, mut out.raw, hcompiler.ir.BitOr, refund, eights)
+    call_shared(mut b, mut out, functions, GrowSmall, [p, n, charge, cap, moved, refund], results)?
+    Ok(None)
+}
+
+fn grow_cold(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    p: hcompiler.ir.ValueId,
+    n: hcompiler.ir.ValueId,
+    align: hcompiler.ir.ValueId,
+    charge: hcompiler.ir.ValueId,
+    cap: hcompiler.ir.ValueId,
+    moved: hcompiler.ir.ValueId,
+    refund: hcompiler.ir.ValueId,
+    flag: hcompiler.ir.ValueId,
+    results: List[hcompiler.ir.ValueId],
+) {
+    let unread = constant(mut b, mut out, 0)
     import_call(
         mut b,
         row_of("hirsel_core_grow_cold"),
         true,
         false,
-        [p, n, aligned, by, charge, cap, moved, refund, flag, kind],
-        [value(refs[0]), value(refs[1])],
+        [p, n, align, unread, charge, cap, moved, refund, flag, unread],
+        results,
     )
-    Ok(None)
+}
+
+// The alignment every block of the kernel's small sizes has.
+const SMALL_ALIGN: u64 = 32
+
+const CHARGE_BITS: u64 = 0xfffffffffffffff8
+
+// The bodies that call the kernel's routines for small blocks. An image has each at most
+// once, because cleanup bodies are named by their code.
+type Shared: key = GrowSmall | AllocBlock | FreeBlock
+
+fn call_shared(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    functions: u64,
+    which: Shared,
+    args: List[hcompiler.ir.ValueId],
+    results: List[hcompiler.ir.ValueId],
+) -> Result[(), String] {
+    let key = match which {
+        GrowSmall => 0xffffffffu32,
+        FreeBlock => 0xfffffffeu32,
+        AllocBlock => 0xfffffffdu32,
+    }
+    let mut i = 0u64
+    while i < list.len(out.drops) && out.drops[i].0 != key {
+        i += 1
+    }
+    if i == list.len(out.drops) {
+        let g = match which {
+            GrowSmall => grow_small()?,
+            FreeBlock => free_block()?,
+            AllocBlock => alloc_small()?,
+        }
+        list.push(mut out.drops, (key, take g))
+    }
+    let start = list.len(b.args)
+    for a in args {
+        list.push(mut b.args, hcompiler.ir.ByValue(a))
+    }
+    let given = hcompiler.ir.Range(start: count(start), len: count(list.len(args)))
+    let back = pool_values(mut b, results)
+    emit_call(mut b, hcompiler.ir.Direct(count(functions + i)), given, back, None)
+    Ok(())
+}
+
+// Moves a list to a small block, or leaves all of it to `hirsel_core_grow_cold`. The new block
+// is charged and published before the old one is refunded, so a bound refuses the same growth
+// either way. Storage inside the header's own block stays there, which only the kernel does.
+fn grow_small() -> Result[hcompiler.ir.Body, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut given: List[hcompiler.ir.ValueId] = []
+    for id in 0u32 .. 6 {
+        list.push(mut given, hcompiler.ir.ValueId(id: id))
+    }
+    let (p, n, charge, cap) = (given[0], given[1], given[2], given[3])
+    let (moved, refund) = (given[4], given[5])
+    let mut out = raw_out(1, 6)
+    let slow = new_block(mut out)
+    let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, given))
+    let one = constant(mut b, mut out, 1)
+    let flag = wrapping(mut b, mut out, hcompiler.ir.BitAnd, charge, one)
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Ne, flag, slow)
+    c = begin(b, next)
+    let old = load_word(mut b, mut out, p, 0)
+    let inside = cleanup_pointer(mut b, mut out, p, 32)
+    let held = compare_words(mut b, mut out, hcompiler.ir.Eq, old, inside)
+    let next = branch_on(mut b, mut out, c.id, c.params, c.start, held, slow)
+    c = begin(b, next)
+    let to = fresh(mut out)
+    import_call(mut b, row_of("hirsel_core_alloc_small"), true, false, [n, charge], [to])
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, to, slow)
+    c = begin(b, next)
+    let publish = new_block(mut out)
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, moved, publish)
+    c = begin(b, next)
+    import_call(mut b, row_of("memmove"), false, false, [to, old, moved], [])
+    jump(mut b, mut out, c, publish)
+    c = begin(b, publish)
+    store_word(mut b, p, 0, to)
+    store_word(mut b, p, 16, cap)
+    let whole = constant(mut b, mut out, CHARGE_BITS)
+    let back = wrapping(mut b, mut out, hcompiler.ir.BitAnd, refund, whole)
+    release_block(mut b, mut out, mut c, old, back, true)
+    let zero = constant(mut b, mut out, 0)
+    let moved_to = pool_values(mut b, [to, zero])
+    complete(mut b, mut out, c, hcompiler.ir.Return(moved_to))
+    c = begin(b, slow)
+    let whole = constant(mut b, mut out, CHARGE_BITS)
+    let low = constant(mut b, mut out, 7)
+    let one = constant(mut b, mut out, 1)
+    let three = constant(mut b, mut out, 3)
+    let eights = wrapping(mut b, mut out, hcompiler.ir.BitAnd, refund, low)
+    let align = wrapping(mut b, mut out, hcompiler.ir.Shl, eights, three)
+    let refused = wrapping(mut b, mut out, hcompiler.ir.BitAnd, charge, one)
+    let taken = wrapping(mut b, mut out, hcompiler.ir.BitAnd, charge, whole)
+    let back = wrapping(mut b, mut out, hcompiler.ir.BitAnd, refund, whole)
+    let (ptr, room) = (fresh(mut out), fresh(mut out))
+    grow_cold(mut b, mut out, p, n, align, taken, cap, moved, back, refused, [ptr, room])
+    let answered = pool_values(mut b, [ptr, room])
+    complete(mut b, mut out, c, hcompiler.ir.Return(answered))
+    finish_blocks(mut b, out)?
+    Ok(take b)
+}
+
+fn alloc_cold(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    n: hcompiler.ir.ValueId,
+    align: hcompiler.ir.ValueId,
+    charge: hcompiler.ir.ValueId,
+    flag: hcompiler.ir.ValueId,
+    results: List[hcompiler.ir.ValueId],
+) {
+    let unread = constant(mut b, mut out, 0)
+    let requested = fresh(mut out)
+    import_call(
+        mut b,
+        row_of("hirsel_core_alloc"),
+        true,
+        true,
+        [unread, n, align, charge, flag, unread],
+        [results[0], requested, results[1]],
+    )
+}
+
+fn alloc_block(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    functions: u64,
+    n: hcompiler.ir.ValueId,
+    align: u64,
+    charge: hcompiler.ir.ValueId,
+    flag: hcompiler.ir.ValueId,
+    results: List[hcompiler.ir.ValueId],
+) -> Result[(), String] {
+    let aligned = constant(mut b, mut out.raw, align)
+    if align > SMALL_ALIGN {
+        alloc_cold(mut b, mut out.raw, n, aligned, charge, flag, results)
+        return Ok(())
+    }
+    call_shared(mut b, mut out, functions, AllocBlock, [n, charge, aligned, flag], results)
+}
+
+fn alloc_small() -> Result[hcompiler.ir.Body, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut given: List[hcompiler.ir.ValueId] = []
+    for id in 0u32 .. 4 {
+        list.push(mut given, hcompiler.ir.ValueId(id: id))
+    }
+    let (n, charge, align, flag) = (given[0], given[1], given[2], given[3])
+    let mut out = raw_out(1, 4)
+    let slow = new_block(mut out)
+    let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, given))
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Ne, flag, slow)
+    c = begin(b, next)
+    let p = fresh(mut out)
+    import_call(mut b, row_of("hirsel_core_alloc_small"), true, false, [n, charge], [p])
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, p, slow)
+    c = begin(b, next)
+    let zero = constant(mut b, mut out, 0)
+    let taken = pool_values(mut b, [p, zero])
+    complete(mut b, mut out, c, hcompiler.ir.Return(taken))
+    c = begin(b, slow)
+    let (ptr, room) = (fresh(mut out), fresh(mut out))
+    alloc_cold(mut b, mut out, n, align, charge, flag, [ptr, room])
+    let answered = pool_values(mut b, [ptr, room])
+    complete(mut b, mut out, c, hcompiler.ir.Return(answered))
+    finish_blocks(mut b, out)?
+    Ok(take b)
+}
+
+fn free_block() -> Result[hcompiler.ir.Body, String] {
+    let mut b = hcompiler.ir.empty()
+    let (p, charge) = (hcompiler.ir.ValueId(id: 0), hcompiler.ir.ValueId(id: 1))
+    let mut out = raw_out(1, 2)
+    let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, [p, charge]))
+    release_block(mut b, mut out, mut c, p, charge, true)
+    complete(mut b, mut out, c, hcompiler.ir.Return(empty_range()))
+    finish_blocks(mut b, out)?
+    Ok(take b)
+}
+
+// Gives a block back, first as a small one. `hirsel_core_free_small` reads the block's header, so
+// one that may be null is tested before.
+fn release_block(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    mut c: Cursor,
+    p: hcompiler.ir.ValueId,
+    charge: hcompiler.ir.ValueId,
+    nullable: bool,
+) {
+    let done = new_block(mut out)
+    if nullable {
+        let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, p, done)
+        c = begin(b, next)
+    }
+    let answer = fresh(mut out)
+    import_call(mut b, row_of("hirsel_core_free_small"), true, false, [p, charge], [answer])
+    let one = constant(mut b, mut out, 1)
+    let freed = wrapping(mut b, mut out, hcompiler.ir.BitAnd, answer, one)
+    let next = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Ne, freed, done)
+    c = begin(b, next)
+    import_call(mut b, row_of("hirsel_core_free_miss"), true, false, [p, charge], [])
+    jump(mut b, mut out, c, done)
+    c = begin(b, done)
 }
 
 // Only core resources made of integer arrays and unhooked word records
@@ -197,14 +422,13 @@ fn alloc(
         extent
     }
     let align: u64 = list.word_le(raw, refs[last].end)
-    let reserved = constant(mut b, mut out.raw, 0)
-    let aligned = constant(mut b, mut out.raw, align)
     let flag = if at + 1 < last {
         value(refs[at + 1])
     } else {
         constant(mut b, mut out.raw, 0)
     }
     if regional {
+        let aligned = constant(mut b, mut out.raw, align)
         import_call(
             mut b,
             row_of("hirsel_core_region_slot_alloc"),
@@ -216,6 +440,7 @@ fn alloc(
         return Ok(None)
     }
     if kind == 3 {
+        let aligned = constant(mut b, mut out.raw, align)
         let grant = constant(mut b, mut out.raw, list.word_le(raw, ft))
         let header = constant(mut b, mut out.raw, 32)
         let without_grant = wrapping(mut b, mut out.raw, hcompiler.ir.Sub, charge, grant)
@@ -274,24 +499,8 @@ fn alloc(
         }
         return Ok(None)
     }
-    let mut class = if field == 2 || counted {
-        0u64
-    } else {
-        native_kind(raw, shapes, ft + 1)
-    }
-    if field == 13 {
-        class |= native_kind(raw, shapes, field_end(raw, ft + 1))
-    }
-    let plain = constant(mut b, mut out.raw, class)
-    let requested = fresh(mut out.raw)
-    import_call(
-        mut b,
-        out.rows.alloc,
-        true,
-        true,
-        [reserved, size, aligned, charge, flag, plain],
-        [value(refs[0]), requested, value(refs[1])],
-    )
+    let taken: List[hcompiler.ir.ValueId] = [value(refs[0]), value(refs[1])]
+    alloc_block(mut b, mut out, list.len(m.functions), size, align, charge, flag, taken)?
     let init = if counted {
         Some(field == 5)
     } else {
@@ -598,6 +807,7 @@ fn move_columns(
     data: hcompiler.ir.ValueId,
     cap: hcompiler.ir.ValueId,
     refund: hcompiler.ir.ValueId,
+    functions: u64,
     mut b: hcompiler.ir.Body,
     mut out: BodyOut,
 ) -> Result[(), String] {
@@ -621,13 +831,7 @@ fn move_columns(
     }
     store_word(mut b, header, 0, data)
     store_word(mut b, header, 16, cap)
-    let free = if native_kind(raw, shapes, ft + 1) == 0 {
-        "hirsel_core_free_value"
-    } else {
-        "hirsel_core_free_box"
-    }
-    import_call(mut b, row_of(free), true, false, [old, refund], [])
-    Ok(())
+    call_shared(mut b, mut out, functions, FreeBlock, [old, refund], [])
 }
 
 fn storage_size(
