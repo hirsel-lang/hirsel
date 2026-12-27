@@ -162,6 +162,32 @@ fn keeps_array(
     Ok(w.keeps[root] == 2)
 }
 
+// Whether a place holds numbers alone, and so no pointer of any kind.
+fn only_data(raw: Bytes, m: Module, at: u64, mut spent: u64) -> Result[bool, AdmissionError] {
+    let mut todo: List[u64] = [at]
+    while let Some(here) = list.pop(mut todo) {
+        spend(mut spent, 1)?
+        let mut at = here + 1
+        match raw[here] {
+            0 => if raw[at] == 1 {
+                return Ok(false)
+            },
+            7 => list.push(mut todo, at),
+            1 => {
+                let row = view m.tables.types[int.widen(index(raw, mut at)?)]
+                if row_repr(raw, row)? != 0 {
+                    return Ok(false)
+                }
+                for field in fields_of(m.tables, row) {
+                    list.push(mut todo, field.start)
+                }
+            },
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 // A new name costs what bounds the names kept to a few megabytes.
 fn add_names(mut w: LentOut, to: u64, names: List[u32]) -> Result[(), AdmissionError] {
     for name in names {
@@ -449,7 +475,13 @@ fn step_names(
             }
         },
         22 | 44 => {
-            let names = given_names(mut w, b, p, r[1])?
+            let lent = inst.opcode == 22 && raw[inst.operands.end - 1] == 2
+            let names = if lent {
+                let places = named_places(mut w, b, p, r[1])?
+                held_names(mut w, places)?
+            } else {
+                given_names(mut w, b, p, r[1])?
+            }
             write_names(mut w, b, p, r[0], names, false)?
         },
         54 => {
@@ -461,9 +493,10 @@ fn step_names(
                 let from = view r[j]
                 let mut names = given_names(mut w, b, p, from)?
                 if from.kind == AddressRef {
+                    let places = named_places(mut w, b, p, from)?
+                    names = held_names(mut w, places)?
                     let at = b.addresses[int.widen(from.id)].place_at
                     if raw[r[0].end] == 8 || keeps_array(mut w, raw, m, at, mut d)? {
-                        let places = named_places(mut w, b, p, from)?
                         also(mut names, places)
                     }
                 }
@@ -514,6 +547,27 @@ fn step_names(
     Ok(())
 }
 
+// The parameters that the signature says entry parameter `k` may hold a loan of.
+fn said_names(sig: SignatureRow, slots: u64, dest: u64, k: u64) -> List[u32] {
+    let mut out: List[u32] = [int.narrow(slots * 2 + k)]
+    let mut i = 0u64
+    while i < list.len(out) {
+        let at: u64 = int.widen(out[i]) - slots * 2
+        for a in sig.anchors {
+            let result = a.held == 0 && dest == 1 && at == 0
+            let (from, to) = (dest + int.widen(a.param), dest + int.widen(a.target))
+            if result || a.held != 0 && at == to {
+                also(mut out, [int.narrow(slots * 2 + from)])
+            } else if a.held == 2 && at == from {
+                // What is bound to a region is lent wherever the region is.
+                also(mut out, [int.narrow(slots * 2 + to)])
+            }
+        }
+        i += 1
+    }
+    out
+}
+
 fn lent_out(
     raw: Bytes,
     m: Module,
@@ -523,26 +577,39 @@ fn lent_out(
     f: u64,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    let slots = list.len(b.slots)
-    let Some(result) = sig_dest(sig) else {
-        return Ok(())
-    }
-    if slots == 0 || !has_result_anchors(sig, UNNAMED_SOURCE) {
-        return Ok(())
-    }
     let held = d.decoded
     let types = list.len(m.tables.types)
-    charge(mut d, types * 4)?
-    let mut into = LENDS_COPIES
-    let mut seen = filled(types, 0)
-    for field in fields_of(m.tables, m.tables.types[int.widen(result)]) {
-        into = order.max(into, lends_into(raw, m, field.start, mut seen, mut d)?)
+    charge(mut d, types * 2)?
+    let mut owned = filled(types, 0)
+    let dest = if option.is_some(sig_dest(sig)) {
+        1u64
+    } else {
+        0u64
     }
-    if into == LENDS_COPIES {
+    // The places that the caller keeps and that can hold a loan.
+    let mut kept: List[u64] = list.new()
+    if let Some(result) = sig_dest(sig) {
+        for field in fields_of(m.tables, m.tables.types[int.widen(result)]) {
+            if list.is_empty(kept) && borrows(raw, m, field.start, mut owned, mut d)? {
+                list.push(mut kept, 0)
+            }
+        }
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        if let ParamPlace(at, _) = view sig.params[k] {
+            if writes_loan(sig.params[k])
+                && raw[at] == 1
+                && borrows(raw, m, at, mut owned, mut d)? {
+                list.push(mut kept, dest + k)
+            }
+        }
+    }
+    if list.is_empty(kept) {
         d.decoded = held
         return Ok(())
     }
-    charge(mut d, slots)?
+    let slots = list.len(b.slots)
+    charge(mut d, types * 2 + slots)?
     let params = list.len(b.blocks[0].params.refs)
     let values = slots * 2 + params
     let mut w = LentOut(
@@ -556,16 +623,10 @@ fn lent_out(
         grew: true,
         spent: 0,
     )
-    let mut any = into == LENDS_RAW
     for s in 0u64 .. slots {
         if keeps_array(mut w, raw, m, b.slots[s].place_at, mut d)? {
             w.arrays[s] = 1
-            any = true
         }
-    }
-    if !any {
-        d.decoded = held
-        return Ok(())
     }
     let total = values + list.len(b.values) * 2
     charge(mut d, list.len(b.addresses) + total * 32)?
@@ -574,11 +635,15 @@ fn lent_out(
     for _ in 0u64 .. total {
         list.push(mut w.names, list.new())
     }
-    let mut owned = filled(list.len(m.tables.types), 0)
     for a in 0u64 .. list.len(b.addresses) {
         let at = b.addresses[a].place_at
-        let points = raw[at] == 0 && raw[at + 1] == 1
-        if points || raw[at] == 1 && borrows(raw, m, at, mut owned, mut d)? {
+        let shown = place_is_viewed(p.addresses[a].walked.hold)
+        if raw[at] == 0 && raw[at + 1] == 1
+            || raw[at] == 1
+                && (
+                    borrows(raw, m, at, mut owned, mut d)?
+                        || shown && !only_data(raw, m, at, mut w.spent)?
+                ) {
             w.holds[a] = 1
         }
     }
@@ -611,15 +676,28 @@ fn lent_out(
             }
         }
     }
-    // The place for the result is the first parameter.
-    let shown = held_names(mut w, [int.narrow(slots * 2)])?
-    for n in reached_names(mut w, take shown)? {
-        if int.widen(n) >= slots {
-            continue
-        }
-        for bi in 0u64 .. list.len(b.blocks) {
-            if b.blocks[bi].term.opcode == 3 {
-                return Error(invalid_block(f, bi, "returns a view into local slot s\(n)"))
+    for k in kept {
+        let shown = held_names(mut w, [int.narrow(slots * 2 + k)])?
+        let named = said_names(sig, slots, dest, k)
+        for n in reached_names(mut w, take shown)? {
+            let at: u64 = int.widen(n)
+            if at >= slots && at < slots * 2 || at >= values || list.contains(named, n) {
+                continue
+            }
+            let to = if dest == 1 && k == 0 {
+                "returns"
+            } else {
+                "leaves in parameter \(k - dest)"
+            }
+            let what = if at < slots {
+                "a view into local slot s\(n)"
+            } else {
+                "a view of parameter \(at - slots * 2 - dest) that its signature does not name"
+            }
+            for bi in 0u64 .. list.len(b.blocks) {
+                if b.blocks[bi].term.opcode == 3 {
+                    return Error(invalid_block(f, bi, "\(to) \(what)"))
+                }
             }
         }
     }
