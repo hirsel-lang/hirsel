@@ -17,7 +17,8 @@ __attribute__((target("avx2"), noinline)) static void step(uint32_t *d, uint64_t
 
 int main(int argc, char **argv) {
     if (argc != 2 || !__builtin_cpu_supports("avx2")) return 2;
-    uint32_t d[64];
+    uint32_t *d = aligned_alloc(64, 256);
+    if (!d) return 1;
     for (uint32_t i = 0; i < 64; i++) d[i] = (i + 1) * 2654435761u;
     for (uint64_t i = 0, n = strtoull(argv[1], 0, 10); i < n; i++) step(d, i);
     uint64_t sum = 0;
