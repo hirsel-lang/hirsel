@@ -54,7 +54,7 @@ fn provide_cell(ctx: u64, kind: u64, size: u64, price: u64, room: u64) -> Alloca
 // Word 80 locates the root's count, because arm and retire have no context.
 @private_kernel
 fn provide_clock(ctx: u64, mono: u64, wall: u64) -> Allocation noalloc {
-    let r = provide_cell(ctx, 2, 224, 448, 0)
+    let r = provide_cell(ctx, 2, 272, 448, 0)
     if r.ptr != 0 {
         rt.store64(r.ptr + 24, mono)
         rt.store64(r.ptr + 32, mono)
@@ -132,7 +132,7 @@ pub fn hirsel_core_provider_unpin(p: u64) noalloc {
         if rt.load64(p + 8) == 2 {
             let heap = rt.load64(p + 96)
             if heap != 0 {
-                unmap(heap, rt.load64(p + 112) << 4)
+                unmap(heap, rt.load64(p + 112) << 5)
             }
         }
         drop_port(p)
@@ -360,6 +360,8 @@ fn clock_read(ctx: u64, handle: u64, op: u8) -> u64 noalloc {
 fn timer_read(ctx: u64, p: u64, handle: u64, op: u8) -> u64 noalloc {
     if p == 0 {
         clock_read(ctx, handle, op)
+    } else if clock_withdrawn(p) {
+        0xffffffffffffffff
     } else {
         rt.atomic_load64(
             p
@@ -404,57 +406,86 @@ fn clock_heap_base(handle: u64) -> u64 noalloc {
 fn clock_heap_cap(handle: u64) -> u64 noalloc {
     let cap = rt.load64(handle + 112)
     if cap == 0 {
-        6
+        4
     } else {
         cap
     }
 }
 
 @private_kernel
-fn clock_heap_put(base: u64, idx: u64, at: u64, ticket: u64) noalloc {
-    let slot = base + (idx << 4)
+fn clock_heap_put(base: u64, idx: u64, at: u64, ticket: u64, sequence: u64) noalloc {
+    let slot = base + (idx << 5)
     rt.store64(slot, at)
     rt.store64(slot + 8, ticket)
+    rt.store64(slot + 16, sequence)
     rt.store64(ticket, idx + 1)
 }
 
 @private_kernel
-fn clock_heap_sift_up(base: u64, start: u64, at: u64, ticket: u64) noalloc {
+fn clock_heap_before(at: u64, sequence: u64, other_at: u64, other_sequence: u64) -> bool noalloc {
+    at < other_at || (at == other_at && sequence < other_sequence)
+}
+
+@private_kernel
+fn clock_heap_sift_up(
+    base: u64,
+    start: u64,
+    at: u64,
+    ticket: u64,
+    sequence: u64,
+) noalloc {
     let mut i = start
     let mut up = true
     while i > 0 && up {
         let parent = (i - 1) >> 1
-        let pslot = base + (parent << 4)
+        let pslot = base + (parent << 5)
         let p_at = rt.load64(pslot)
-        if p_at > at {
-            clock_heap_put(base, i, p_at, rt.load64(pslot + 8))
+        let p_sequence = rt.load64(pslot + 16)
+        if clock_heap_before(at, sequence, p_at, p_sequence) {
+            clock_heap_put(base, i, p_at, rt.load64(pslot + 8), p_sequence)
             i = parent
         } else {
             up = false
         }
     }
-    clock_heap_put(base, i, at, ticket)
+    clock_heap_put(base, i, at, ticket, sequence)
 }
 
 @private_kernel
-fn clock_heap_sift_down(base: u64, len: u64, start: u64, at: u64, ticket: u64) noalloc {
+fn clock_heap_sift_down(
+    base: u64,
+    len: u64,
+    start: u64,
+    at: u64,
+    ticket: u64,
+    sequence: u64,
+) noalloc {
     let mut i = start
     let mut down = true
     while down {
         let left = (i << 1) + 1
         if left < len {
             let mut child = left
-            let mut child_at = rt.load64(base + (left << 4))
+            let mut child_at = rt.load64(base + (left << 5))
+            let mut child_sequence = rt.load64(base + (left << 5) + 16)
             let right = left + 1
             if right < len {
-                let right_at = rt.load64(base + (right << 4))
-                if right_at < child_at {
+                let right_at = rt.load64(base + (right << 5))
+                let right_sequence = rt.load64(base + (right << 5) + 16)
+                if clock_heap_before(right_at, right_sequence, child_at, child_sequence) {
                     child = right
                     child_at = right_at
+                    child_sequence = right_sequence
                 }
             }
-            if child_at < at {
-                clock_heap_put(base, i, child_at, rt.load64(base + (child << 4) + 8))
+            if clock_heap_before(child_at, child_sequence, at, sequence) {
+                clock_heap_put(
+                    base,
+                    i,
+                    child_at,
+                    rt.load64(base + (child << 5) + 8),
+                    child_sequence,
+                )
                 i = child
             } else {
                 down = false
@@ -463,14 +494,14 @@ fn clock_heap_sift_down(base: u64, len: u64, start: u64, at: u64, ticket: u64) n
             down = false
         }
     }
-    clock_heap_put(base, i, at, ticket)
+    clock_heap_put(base, i, at, ticket, sequence)
 }
 
 @private_kernel
 fn clock_heap_grow(handle: u64, want_bytes: u64) noalloc {
     let alloc_bytes = aligned(want_bytes, guard_size())
     let fresh = pages(alloc_bytes)
-    let fresh_cap = alloc_bytes >> 4
+    let fresh_cap = alloc_bytes >> 5
     let mut discard = fresh
     let mut discard_bytes = alloc_bytes
     lock(handle + 16)
@@ -484,12 +515,12 @@ fn clock_heap_grow(handle: u64, want_bytes: u64) noalloc {
             old
         }
         if len != 0 {
-            rt.copy(fresh, src, len << 4)
+            rt.copy(fresh, src, len << 5)
         }
         rt.store64(handle + 96, fresh)
         rt.store64(handle + 112, fresh_cap)
         discard = old
-        discard_bytes = cap << 4
+        discard_bytes = cap << 5
     }
     unlock(handle + 16)
     if discard != 0 {
@@ -508,33 +539,44 @@ fn expire_calls(handle: u64, time: u64) noalloc {
         if len != 0 {
             let base = clock_heap_base(handle)
             if rt.load64(base) <= time {
-                let mut i = 0
+                // A heap gives the minimum at its root, but a tree walk does not
+                // give the remaining entries in deadline order. Select each next
+                // key explicitly so equal deadlines retain issue order too.
+                let mut have_last = false
+                let mut last_at = 0
+                let mut last_sequence = 0
                 let mut going = true
                 while going {
-                    let ticket = rt.load64(base + (i << 4) + 8)
-                    let caller = rt.load64(ticket + 16)
-                    if caller > 1 && hirsel_core_cancel_visible(caller) == 0u8 {
-                        rt.atomic_store64(ticket + 16, 1, Release)
-                    }
-                    let left = (i << 1) + 1
-                    let right = left + 1
-                    if left < len && rt.load64(base + (left << 4)) <= time {
-                        i = left
-                    } else if right < len && rt.load64(base + (right << 4)) <= time {
-                        i = right
-                    } else {
-                        let mut climbed = false
-                        while i > 0 && !climbed {
-                            if (i & 1) == 1
-                                && i + 1 < len
-                                && rt.load64(base + ((i + 1) << 4)) <= time {
-                                i = i + 1
-                                climbed = true
-                            } else {
-                                i = (i - 1) >> 1
-                            }
+                    let mut found = false
+                    let mut best_at = 0xffffffffffffffff
+                    let mut best_sequence = 0xffffffffffffffff
+                    let mut best_ticket = 0
+                    let mut i = 0
+                    while i < len {
+                        let slot = base + (i << 5)
+                        let at = rt.load64(slot)
+                        let sequence = rt.load64(slot + 16)
+                        if at <= time
+                            && (!have_last || clock_heap_before(last_at, last_sequence, at, sequence))
+                            && (!found || clock_heap_before(at, sequence, best_at, best_sequence))
+                        {
+                            found = true
+                            best_at = at
+                            best_sequence = sequence
+                            best_ticket = rt.load64(slot + 8)
                         }
-                        going = climbed
+                        i = i + 1
+                    }
+                    if found {
+                        let caller = rt.load64(best_ticket + 16)
+                        if caller > 1 && hirsel_core_cancel_visible(caller) == 0u8 {
+                            rt.atomic_store64(best_ticket + 16, 1, Release)
+                        }
+                        have_last = true
+                        last_at = best_at
+                        last_sequence = best_sequence
+                    } else {
+                        going = false
                     }
                 }
             }
@@ -576,8 +618,13 @@ fn arm(handle: u64, ticket: u64, at: u64, caller: u64) noalloc {
                     rt.store64(handle + 120, rt.load64(handle + 120) + 1)
                 }
                 let base = clock_heap_base(handle)
+                let sequence = rt.load64(handle + 264) + 1
+                if sequence == 0 {
+                    stop(102)
+                }
+                rt.store64(handle + 264, sequence)
                 rt.store64(handle + 104, len + 1)
-                clock_heap_sift_up(base, len, at, ticket)
+                clock_heap_sift_up(base, len, at, ticket, sequence)
                 rt.store64(handle + 48, rt.load64(base + 8))
                 count_clock(handle, before)
                 retry = false
@@ -606,13 +653,21 @@ fn retire(handle: u64, ticket: u64) noalloc {
             rt.store64(handle + 104, last)
             let base = clock_heap_base(handle)
             if idx < last {
-                let lslot = base + (last << 4)
+                let lslot = base + (last << 5)
                 let last_at = rt.load64(lslot)
                 let last_ticket = rt.load64(lslot + 8)
-                if idx > 0 && last_at < rt.load64(base + (((idx - 1) >> 1) << 4)) {
-                    clock_heap_sift_up(base, idx, last_at, last_ticket)
+                let last_sequence = rt.load64(lslot + 16)
+                let parent = base + (((idx - 1) >> 1) << 5)
+                if idx > 0
+                    && clock_heap_before(
+                        last_at,
+                        last_sequence,
+                        rt.load64(parent),
+                        rt.load64(parent + 16),
+                    ) {
+                    clock_heap_sift_up(base, idx, last_at, last_ticket, last_sequence)
                 } else {
-                    clock_heap_sift_down(base, last, idx, last_at, last_ticket)
+                    clock_heap_sift_down(base, last, idx, last_at, last_ticket, last_sequence)
                 }
             }
             rt.store64(
