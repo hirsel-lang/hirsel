@@ -85,7 +85,7 @@ Declare every collection and index inside one `schema(mut d: store.Declare) -> R
 | Inline value max (`store.INLINE_VALUE_MAX`) | `1,022 B` | `1,024 B` inline threshold minus 2 B u16 schema tag; raw `Bytes` inline to `1,018 B`. Larger values spill to immutable `BLOB` frames |
 | Max value size (`store.VALUE_LIMIT`) | `16,711,680 B` | Refused with `Limit(Value)` on write; configurable lower at genesis (`store.limits`) |
 | Max frame / `COMMIT` payload | `16,777,296 B` / `16,777,280 B` | `FRAME_LIMIT` minus 16 B frame head; journaled stores enforce `Limit(Transaction)` before publish |
-| Default `journal_limit` | `checkpoint_bytes` + effective frame limit | Default `checkpoint_bytes` is `min(2 MiB, pack_bytes, share / 16)`; uncovered writes above `journal_limit` return `Refused(Journal(..))` until a checkpoint runs |
+| Default `journal_limit` | `checkpoint_bytes` + effective frame limit | Default `checkpoint_bytes` is `min(16 MiB, pack_bytes, share / 16)`; uncovered writes above `journal_limit` return `Refused(Journal(..))` until a checkpoint runs |
 | Collection / branch / pin name max | `255 B` | Refused with `Limit(Name)` |
 
 ```hirsel

@@ -9,7 +9,7 @@ Every Place owns one Store writer, one commit history, and explicit resource bou
 | Boundary | Default or hard ceiling | What happens when you hit it |
 | --- | --- | --- |
 | Write concurrency | One fenced writer per Place | Strict serializability within one Place; unrelated write streams contend on the same writer unless split into separate Places |
-| Uncovered journal (`journal_limit`) | `checkpoint_bytes` + effective frame limit (default `checkpoint_bytes` = `min(2 MiB, pack_bytes, share / 16)`) | Writes above the limit return `Refused(Journal(..))` until `store.checkpoint` publishes a new `MANIFEST` cut |
+| Uncovered journal (`journal_limit`) | `checkpoint_bytes` + effective frame limit (default `checkpoint_bytes` = `min(16 MiB, pack_bytes, share / 16)`) | Writes above the limit return `Refused(Journal(..))` until `store.checkpoint` publishes a new `MANIFEST` cut |
 | Single commit payload | 16,777,280 B (`FRAME_LIMIT` minus 16 B head) | Larger commits return `Limit(Transaction)` before publishing |
 | `Memory` collections | Bounded by `resident_limit` | Move large tables, logs, or indexes to `Tiered` residency (`store.set_residency`) so cold 4 KiB pages spill to disk or S3 under an explicit cache budget |
 | Multi-tenant blast radius | Single process / single Store | Packing multiple Places into one process shares side channels; different customers belong in separate OS processes |

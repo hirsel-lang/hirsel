@@ -358,7 +358,7 @@ The paged store uses packed pages, scoped views, and journaled forks:
   about 0.1–0.25 s for a 10 GB store with 1% changed.
 - **Journal cap.** Until a cut succeeds the journal keeps growing, up to
   `journal_limit` (default `checkpoint_bytes` + the effective frame limit, where default
-  `checkpoint_bytes` is `min(2 MiB, pack_bytes, share / 16)`; any explicit `journal_limit`
+  `checkpoint_bytes` is `min(16 MiB, pack_bytes, share / 16)`; any explicit `journal_limit`
   must be at least `checkpoint_bytes` + the effective frame limit, or open fails with
   `Full(Journal(c))` before taking the lock). The
   journal counts accepted COMMIT and FORK bytes. A write whose frame would pass
