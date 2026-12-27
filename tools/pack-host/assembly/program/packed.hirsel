@@ -11,7 +11,7 @@ fn reserved(size: u64) -> Result[Bytes, String] {
     Ok(take raw)
 }
 
-type PackedChunk: send = Output(Bytes) | Error(Bytes) | OutputDone | ErrorDone
+type PackedChunk: send = Output(Bytes) | Error(Bytes) | OutputDone | ErrorDone | Lost
 
 fn read_packed_stream(
     take stream: ReadHalf,
@@ -19,25 +19,51 @@ fn read_packed_stream(
     is_error: bool,
 ) waits {
     let mut pipe = take stream
-    let mut data: Bytes = list.with_capacity(65536)
-    while let Ok(n) = host.recv_bounded(mut pipe, mut data, 65536, Never) {
-        if n == 0 {
-            break
+    let size = if is_error { 4096u64 } else { 65536u64 }
+    loop {
+        // The receive fills only capacity that is already there, and the last buffer was sent.
+        let mut data: Bytes = list.with_capacity(size)
+        let event = match host.recv_bounded(mut pipe, mut data, size, Never) {
+            Ok(0) => if is_error { ErrorDone } else { OutputDone },
+            Ok(_) => if is_error { Error(take data) } else { Output(take data) },
+            Error(_) => Lost,
         }
-        let event = if is_error {
-            Error(clone(data))
-        } else {
-            Output(clone(data))
+        let more = match view event {
+            Output(_) | Error(_) => true,
+            OutputDone | ErrorDone | Lost => false,
         }
-        if result.is_err(channel.send(to, take event)) {
+        if result.is_err(channel.send(to, take event)) || !more {
             return
         }
-        list.clear(mut data)
     }
-    let _ = channel.send(
-        to,
-        if is_error { ErrorDone } else { OutputDone },
+}
+
+// Reads both streams of the packed compiler. A queued block counts against its reader's
+// memory, so each reader can hold a full queue. No sender stays here, so the queue closes
+// when both readers end.
+fn read_packed_streams(
+    tasks: Tasks,
+    take output: ReadHalf,
+    take errors: ReadHalf,
+) -> (Receiver[PackedChunk], Task[()], Task[()]) {
+    let (to, from): (Sender[PackedChunk], Receiver[PackedChunk]) = channel.new(4u64)
+    let output_reader = task.spawn(
+        tasks,
+        bytes 1048576,
+        take output,
+        channel.sender(to),
+        false,
+        read_packed_stream,
     )
+    let error_reader = task.spawn(
+        tasks,
+        bytes 131072,
+        take errors,
+        take to,
+        true,
+        read_packed_stream,
+    )
+    (take from, take output_reader, take error_reader)
 }
 
 fn owned_text_slice(text: String, lo: u64, hi: u64) -> String {
@@ -375,24 +401,7 @@ fn packed_call(
     }
     let mut child = take proc
     let mut input = take pipe
-    let mut output = take half
-    let (to, from): (Sender[PackedChunk], Receiver[PackedChunk]) = channel.new(16u64)
-    let output_reader = task.spawn(
-        p.tasks,
-        bytes 1048576,
-        take output,
-        channel.sender(to),
-        false,
-        read_packed_stream,
-    )
-    let error_reader = task.spawn(
-        p.tasks,
-        bytes 131072,
-        take errors,
-        channel.sender(to),
-        true,
-        read_packed_stream,
-    )
+    let (from, output_reader, error_reader) = read_packed_streams(p.tasks, take half, take errors)
     let end = At(p.clock, until)
     net.send_all(mut input, data, b"", end) ?=> |_| "packed compiler input lost"
     drop(take input)
@@ -444,7 +453,7 @@ fn packed_call(
             Ok(OutputDone) => { output_done = true },
             Ok(ErrorDone) => { error_done = true },
             Error(Empty) => return Error("packed compiler output timed out"),
-            Error(Closed) => return Error("packed compiler output lost"),
+            Ok(Lost) | Error(Closed) => return Error("packed compiler output lost"),
         }
     }
     let _ = task.join(take output_reader)
