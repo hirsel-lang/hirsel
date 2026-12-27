@@ -1,0 +1,421 @@
+type Tree = List[(String, Bytes)]
+
+fn push_tree(d: Dir, at: String, mut out: Tree) waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let place: Option[String] = if string.is_empty(at) {
+        None
+    } else {
+        Some(clone(at))
+    }
+    result.unwrap(std.dir.list(d, mut entries, place))
+    for entry in entries {
+        let path = if string.is_empty(at) {
+            clone(entry.name)
+        } else {
+            "\(at)/\(entry.name)"
+        }
+        match entry.kind {
+            Directory => {
+                // Entries under a debug directory are local state; a cut may strand a temp file.
+                if path != ".hirsel-debug" {
+                    list.push(mut out, ("\(path)/", b""))
+                    push_tree(d, path, mut out)
+                }
+            },
+            File | Symlink | Other => {
+                if !string.starts_with(entry.name, ".hirsel-tmp-") {
+                    let mut raw: Bytes = list.new()
+                    result.unwrap(std.file.read(d, mut raw, path))
+                    list.push(mut out, (take path, take raw))
+                }
+            },
+        }
+    }
+}
+
+fn tree(d: Dir) -> Tree waits {
+    let mut out: Tree = list.new()
+    push_tree(d, "", mut out)
+    take out
+}
+
+fn exists(d: Dir, path: String) -> bool waits {
+    option.is_some(result.unwrap(new_common.occupant(d, path)))
+}
+
+fn cli(d: Dir, argv: List[String]) -> render.Output waits {
+    let reply = main.answer(table.table(), clone(argv))
+    if let supplied.New(request) = reply {
+        return new_package.run(d, request)
+    }
+    let supplied.Done(output) = reply else {
+        fail("the command took another route")
+    }
+    clone(output)
+}
+
+fn accepted(d: Dir, argv: List[String]) -> String waits {
+    let output = cli(d, argv)
+    if output.status != 0 || !string.is_empty(output.err) {
+        fail("status \(output.status): \(output.err)")
+    }
+    clone(output.out)
+}
+
+fn put(d: Dir, files: Tree) waits {
+    for (path, data) in files {
+        result.unwrap(new_common.create_synced(d, path, data))
+    }
+}
+
+// `new` and `new --flat` followed by a migration agree byte for byte, a preview writes
+// nothing and a rollback gives the flat package back.
+@test
+fn migrating_a_flat_starter_gives_the_structured_one(tasks: Tasks) -> Result[(), String] waits {
+    for library in [false, true] {
+        let (clock, take hand) = provide.clock(0, 0)
+        let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+        let kind: List[String] = if library {
+            ["--lib"]
+        } else {
+            []
+        }
+        let mut flat: List[String] = ["new", ".", "--flat"]
+        let mut structured: List[String] = ["new", "other"]
+        for flag in kind {
+            list.push(mut flat, clone(flag))
+            list.push(mut structured, clone(flag))
+        }
+        let _ = accepted(d, structured)
+        let want = tree(result.unwrap(std.dir.narrow(d, "other")))
+        result.unwrap(std.dir.remove_all(d, "other"))
+        let _ = accepted(d, flat)
+        let before = tree(d)
+        assert(before != want)
+        let _ = accepted(d, ["init", "--migrate", "--dry-run"])
+        assert(tree(d) == before && !exists(d, ".hirsel-debug"))
+        let _ = accepted(d, ["init", "--migrate"])
+        assert(tree(d) == want)
+        let _ = accepted(d, ["init", "--rollback"])
+        assert(tree(d) == before && !exists(d, ".hirsel-debug"))
+        drop(take d)
+        let _ = task.join(take disk)
+        drop(take hand)
+    }
+    Ok(())
+}
+
+const FLAT: String =
+    #|// Keep this comment.
+    #|pkg_v1.Workspace(
+    #|    members: ["tool"],
+    #|    root_package: Some(Package(
+    #|        name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    #|        sources: [("main.hirsel", "main"), ("app.hirsel", "app"), ("views/page.hirsel", "ui.page"), ("src/kept.hirsel", "kept")],
+    #|        assets: Some(["views/page.css"]),
+    #|        tests: Some(Tests(sources: [("views/laws.hirsel", "laws")])),
+    #|    )),
+    #|)
+    #|
+
+const STRUCTURED: String =
+    #|// Keep this comment.
+    #|pkg_v1.Workspace(
+    #|    members: ["tool"],
+    #|    root_package: Some(Package(
+    #|        name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    #|        sources: [("src/main.hirsel", "main"), ("app.hirsel", "app"), ("src/views/page.hirsel", "ui.page"), ("src/kept.hirsel", "kept")],
+    #|        assets: Some(["views/page.css"]),
+    #|        tests: Some(Tests(sources: [("tests/views/laws.hirsel", "laws")])),
+    #|    )),
+    #|)
+    #|
+
+fn raw(text: String) -> Bytes {
+    clone(string.as_bytes(text))
+}
+
+fn flat_package() -> Tree {
+    [
+        ("app.hirsel", b"// app\n"),
+        ("hirsel.hdata", raw(FLAT)),
+        ("main.hirsel", b"// main\n"),
+        ("notes.hirsel", b"// unlisted\n"),
+        ("src/kept.hirsel", b"// kept\n"),
+        ("views/laws.hirsel", b"// laws\n"),
+        ("views/page.css", b"p {}\n"),
+        ("views/page.hirsel", b"// page\n"),
+    ]
+}
+
+// Only listed sources move. Modules, comments, assets, `app.hirsel` and unlisted files stay.
+// After the migration one moved file is edited and one is dropped from the manifest: the
+// rollback keeps the edit and leaves the dropped file alone.
+@test
+fn a_migration_moves_listed_sources_and_a_rollback_keeps_edits(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    put(d, flat_package())
+    let shown = accepted(d, ["init", "--migrate", "--dry-run"])
+    for line in [
+        "  views/page.hirsel  ->  src/views/page.hirsel\n",
+        "  tests.sources (\"views/laws.hirsel\", \"laws\")  ->  (\"tests/views/laws.hirsel\", \"laws\")\n",
+    ] {
+        if !string.contains(shown, line) {
+            fail("the plan does not show \(line)in\n\(shown)")
+        }
+    }
+    let _ = accepted(d, ["init", "--migrate"])
+    assert(
+        tree(d)
+            == [
+                ("app.hirsel", b"// app\n"),
+                ("hirsel.hdata", raw(STRUCTURED)),
+                ("notes.hirsel", b"// unlisted\n"),
+                ("src/", b""),
+                ("src/kept.hirsel", b"// kept\n"),
+                ("src/main.hirsel", b"// main\n"),
+                ("src/views/", b""),
+                ("src/views/page.hirsel", b"// page\n"),
+                ("tests/", b""),
+                ("tests/views/", b""),
+                ("tests/views/laws.hirsel", b"// laws\n"),
+                ("views/", b""),
+                ("views/page.css", b"p {}\n"),
+            ],
+    )
+    result.unwrap(std.file.write(d, "src/main.hirsel", b"// edited\n"))
+    let mut dropped = string.new()
+    std.string.push_replaced(
+        mut dropped,
+        STRUCTURED,
+        "(\"src/views/page.hirsel\", \"ui.page\"), ",
+        "",
+    )
+    result.unwrap(std.file.write(d, "hirsel.hdata", string.as_bytes(dropped)))
+    let _ = accepted(d, ["init", "--rollback"])
+    let mut want = string.new()
+    std.string.push_replaced(mut want, FLAT, "(\"views/page.hirsel\", \"ui.page\"), ", "")
+    assert(
+        tree(d)
+            == [
+                ("app.hirsel", b"// app\n"),
+                ("hirsel.hdata", raw(want)),
+                ("main.hirsel", b"// edited\n"),
+                ("notes.hirsel", b"// unlisted\n"),
+                ("src/", b""),
+                ("src/kept.hirsel", b"// kept\n"),
+                ("src/views/", b""),
+                ("src/views/page.hirsel", b"// page\n"),
+                ("views/", b""),
+                ("views/laws.hirsel", b"// laws\n"),
+                ("views/page.css", b"p {}\n"),
+            ],
+    )
+    drop(take d)
+    let _ = task.join(take disk)
+    drop(take hand)
+    Ok(())
+}
+
+// Every refusal exits 2, names what stands in the way and changes nothing.
+@test
+fn a_refused_layout_command_changes_nothing(tasks: Tasks) -> Result[(), String] waits {
+    let mut cases: List[(Tree, List[String], String)] = list.new()
+    for name in [
+        "hirsel.hdata",
+        "hirsel.lock",
+        "main.hirsel",
+        "lib.hirsel",
+        "tests.hirsel",
+        "src/main.hirsel",
+        "src/lib.hirsel",
+        "tests/tests.hirsel",
+    ] {
+        list.push(mut cases, ([(clone(name), b"mine")], ["init"], "`\(name)`"))
+        list.push(mut cases, ([(clone(name), b"mine")], ["new", ".", "--flat"], "`\(name)`"))
+    }
+    let modes: List[List[String]] = [["init", "--migrate", "--dry-run"], ["init", "--migrate"]]
+    for flags in modes {
+        let mut taken = flat_package()
+        list.push(mut taken, ("tests/views/laws.hirsel", b"mine"))
+        list.push(mut cases, (take taken, clone(flags), "`tests/views/laws.hirsel`"))
+        let mut again = flat_package()
+        list.push(mut again, (".hirsel-debug/layout-migration.json", b"{}"))
+        list.push(mut cases, (take again, clone(flags), "--rollback"))
+        list.push(
+            mut cases,
+            ([("hirsel.hdata", raw(FLAT))], clone(flags), "`main.hirsel`, which does not exist"),
+        )
+        let mut cased = string.new()
+        std.string.push_replaced(mut cased, FLAT, "src/kept", "Src/kept")
+        list.push(mut cases, ([("hirsel.hdata", raw(cased))], clone(flags), "letter case"))
+        list.push(mut cases, ([("main.hirsel", b"mine")], clone(flags), "no `hirsel.hdata`"))
+        for (
+            written,
+            shown,
+        ) in [
+            ("../page.hirsel", "`../page.hirsel`"),
+            ("views\\\\page.hirsel", "`views\\page.hirsel`"),
+        ] {
+            let mut outside = string.new()
+            std.string.push_replaced(mut outside, FLAT, "views/page.hirsel", written)
+            list.push(mut cases, ([("hirsel.hdata", raw(outside))], clone(flags), clone(shown)))
+        }
+    }
+    list.push(mut cases, (flat_package(), ["init", "--rollback"], "no migration to undo"))
+    let mut escaping = flat_package()
+    list.push(
+        mut escaping,
+        (
+            ".hirsel-debug/layout-migration.json",
+            raw(
+                "{\"schema\":\"hirsel.layout-migration.v1\",\"moves\":[{\"from\":\"../x\",\"to\":\"main.hirsel\"}],\"manifest_before\":\"\",\"manifest_after\":\"\"}",
+            ),
+        ),
+    )
+    list.push(mut cases, (take escaping, ["init", "--rollback"], "`../x`"))
+    for (files, argv, needle) in cases {
+        let (clock, take hand) = provide.clock(0, 0)
+        let (d, take disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+        put(d, files)
+        let before = tree(d)
+        let output = cli(d, argv)
+        if output.status != 2 || !string.contains(output.err, needle) || tree(d) != before {
+            fail("\(needle): status \(output.status): \(output.err)")
+        }
+        drop(take d)
+        let _ = task.join(take disk)
+        drop(take hand)
+    }
+    Ok(())
+}
+
+/// Serves `image` and refuses `width` operations from `cut` on.
+fn serve_cut(
+    take image: std.sim.fs.Fs,
+    take port: core.Served[DirOp],
+    clock: Clock,
+    cut: u64,
+    width: u64,
+) -> std.sim.fs.Fs waits {
+    let mut fs = take image
+    let mut plan = std.sim.world.plan(0)
+    for site in cut .. cut + width {
+        std.sim.world.script(mut plan, site, Eio)
+    }
+    std.sim.fs.serve(mut fs, mut plan, clock, take port)
+    take fs
+}
+
+// A migration or a rollback loses its disk at every operation in turn, for good or for one
+// operation, and then loses power. The manifest must still list whole files, and one
+// rollback must give the original package back.
+@test
+fn an_interrupted_move_keeps_a_whole_package(tasks: Tasks) -> Result[(), String] waits {
+    let original: Tree = [
+        (
+            "hirsel.hdata",
+            raw(
+                "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", sources: [(\"main.hirsel\", \"main\"), (\"views/page.hirsel\", \"page\")], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")])))\n",
+            ),
+        ),
+        ("laws.hirsel", b"// laws\n"),
+        ("main.hirsel", b"// main\n"),
+        ("views/page.hirsel", b"// page\n"),
+    ]
+    let moved: List[
+        (String, String),
+    ] = [
+        ("laws.hirsel", "tests/laws.hirsel"),
+        ("main.hirsel", "src/main.hirsel"),
+        ("views/page.hirsel", "src/views/page.hirsel"),
+    ]
+    let sites = 160u64
+    for undoing in [false, true] {
+        let mut refused = 0u64
+        for cut in 0u64 .. sites {
+            for (width, seed) in [(1u64, 0u64), (sites, 1u64), (sites, 2u64), (sites, 3u64)] {
+                let (clock, take hand) = provide.clock(0, 0)
+                let (
+                    d,
+                    take disk,
+                ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+                put(d, original)
+                let start = tree(d)
+                if undoing {
+                    let _ = accepted(d, ["init", "--migrate"])
+                }
+                drop(take d)
+                let image = result.unwrap(task.join(take disk))
+                let (faulty, port) = provide.dir(bytes 65536)
+                let server = task.spawn(
+                    tasks,
+                    bytes 4194304,
+                    take image,
+                    take port,
+                    clock,
+                    cut,
+                    width,
+                    serve_cut,
+                )
+                let flag = if undoing {
+                    "--rollback"
+                } else {
+                    "--migrate"
+                }
+                let output = cli(faulty, ["init", flag])
+                if output.status != 0 {
+                    refused += 1
+                    assert(cut + 1 < sites)
+                }
+                drop(take faulty)
+                let mut crashed = result.unwrap(task.join(take server))
+                let mut plan = std.sim.world.plan(seed)
+                std.sim.fs.crash(mut crashed, mut plan)
+                let (
+                    after,
+                    take disk,
+                ) = std.sim.fs.mount(tasks, clock, take crashed, 65536, bytes 4194304)
+                let state = "cut \(cut), width \(width), seed \(seed), undoing \(undoing)"
+                let mut manifest = string.new()
+                result.unwrap(std.file.read_string(after, mut manifest, "hirsel.hdata"))
+                for (from, to) in moved {
+                    let live = if string.contains(manifest, "\"\(to)\"") {
+                        to
+                    } else {
+                        from
+                    }
+                    let mut now: Bytes = list.new()
+                    result.unwrap(std.file.read(after, mut now, live))
+                    for (path, body) in original {
+                        if path == from && body != now {
+                            fail("\(state): `\(live)` is not whole")
+                        }
+                    }
+                }
+                if let Ok(_) = host.stat(after, package_layout.RECEIPT) {
+                    let undone = cli(after, ["init", "--rollback"])
+                    if undone.status != 0 {
+                        fail("\(state): \(undone.err)")
+                    }
+                }
+                let back = tree(after)
+                if back != start {
+                    let mut paths = string.new()
+                    for (path, _) in back {
+                        string.push(mut paths, " \(path)")
+                    }
+                    fail("\(state): the package came back as\(paths): \(output.err)")
+                }
+                drop(take after)
+                let _ = task.join(take disk)
+                drop(take hand)
+            }
+        }
+        assert(refused > 0)
+    }
+    Ok(())
+}

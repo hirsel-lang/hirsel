@@ -1686,6 +1686,7 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel inspect --binary FILE [--json]` | prints the [policy an executable embeds](cli.md#embedded-policy) without running it |
 | `hirsel inspect DIR --driver [--json]` | refused with exit 2: this toolchain does not print the driver a program selects |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |
+| `hirsel init [DIR]` | sets up a package in an existing directory, or with `--migrate` moves a flat package's listed sources into `src/` and `tests/` ([CLI](cli.md#setting-up-an-existing-directory)) |
 | `hirsel add SOURCE... [--test]` | binds dependencies in a manifest and updates the selected lock |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
 | `hirsel remove ALIAS [--test]` | drops one dependency row and the lock rows only it reached (below) |

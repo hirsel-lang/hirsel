@@ -260,7 +260,7 @@ tests: Some(Tests(
 
 ### An HTTP server and client test
 
-Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field.
+Replace `src/main.hirsel`, empty `tests/tests.hirsel`, and remove the manifest's `program` field.
 The test connects to the ephemeral port returned by `host.listen`.
 
 ```hirsel
@@ -792,7 +792,7 @@ fn wakes_at_the_deadline(tasks: Tasks) -> Result[(), ()] waits {
 }
 ```
 
-Save this as `tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
+Save this as `tests/tests.hirsel` in the package from `hirsel new`, add `Tasks` to `tests`'s
 `grants` in `hirsel.hdata`, and run `hirsel test --all --grant Tasks`. The test creates its own `Clock` with `provide.clock`.
 ## 7. High-throughput loops: `Inline[T, N]`, `Simd[T, N]`, `bytes[T]`, and `bound steps`
 
@@ -932,7 +932,7 @@ fn simd_and_step_budget() -> Result[(), ()] {
 
 `prof run` builds the package and samples it into a `.hprof` file. Put grants
 in the package manifest and pass program arguments after `--`. Try this in
-a fresh package with a `Stdout` grant and an empty `tests.hirsel`.
+a fresh package with a `Stdout` grant and an empty `tests/tests.hirsel`.
 
 ```hirsel
 fn work(n: u64) -> u64 {

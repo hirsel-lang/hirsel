@@ -138,9 +138,10 @@ hirsel build
 ./program
 ```
 
-A package is a directory of `.hirsel` files. `check`, `test`, `run` and `build`
-default to the current directory. `new` creates a runnable `main`, a test and its
-limit in `hirsel.hdata`. With `--lib` it also creates `lib.hirsel`.
+A package is a directory with a `hirsel.hdata` that lists its `.hirsel` files. `check`, `test`, `run` and `build`
+default to the current directory. `new` creates a runnable `src/main.hirsel`, a test in
+`tests/tests.hirsel` and its limit in `hirsel.hdata`. With `--lib` it also creates
+`src/lib.hirsel`. See [Package layout](packages.md#package-layout).
 `hirsel check DIR` checks every definition and declaration in it; `--json` prints one
 versioned document whose `result` holds the outcome, diagnostics, incomplete features, and
 resource refusals; `hirsel build DIR --json` prints the same document with the build's `native`

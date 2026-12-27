@@ -713,7 +713,7 @@ This walk-through needs a recording-capable runtime with directory grants. The n
 refuses `Dir`. It records a run, changes an input on disk, and replays the tape. The
 replay reproduces the recorded output byte for byte and leaves the edited file alone.
 
-`hirsel new lengths` creates the package. Replace its `main.hirsel` with a program that
+`hirsel new lengths` creates the package. Replace its `src/main.hirsel` with a program that
 prints the sum of the lengths of the files in `inputs`:
 
 ```hirsel
@@ -734,13 +734,13 @@ pub fn main(out: Stdout, inputs: Dir) -> Result[(), Exit] waits {
 ```
 
 Replace its `hirsel.hdata` so the program gets standard output and `inputs` read-only,
-and drop `tests.hirsel`:
+and drop `tests/`:
 
 ```hdata
 pkg_v1.Package(
     name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
     sources: [
-        ("main.hirsel", "main"),
+        ("src/main.hirsel", "main"),
     ],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     program: Some(Program(grants: Some([Stdout, ReadOnlyDir("inputs")]))),
@@ -750,7 +750,7 @@ pkg_v1.Package(
 Create two input files of 1 and 2 bytes, then record a run. It prints `3` and a newline.
 
 ```sh
-cd lengths && rm tests.hirsel
+cd lengths && rm -r tests
 mkdir inputs && printf a > inputs/one && printf bc > inputs/two
 hirsel run --record run.tape > live.out
 ```

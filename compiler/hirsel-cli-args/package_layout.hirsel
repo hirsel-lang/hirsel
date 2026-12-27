@@ -1,0 +1,655 @@
+/// Where a migration records the moves that `--rollback` reverses.
+pub const RECEIPT: String = ".hirsel-debug/layout-migration.json"
+
+const SCHEMA: String = "hirsel.layout-migration.v1"
+
+const MANIFEST: String = "hirsel.hdata"
+
+/// The App commands look for this file at the package root.
+const APP: String = "app.hirsel"
+
+type Listed {
+    node: source.hdata.NodeId,
+    path: String,
+    module: String,
+    test: bool
+}
+
+pub type Move {
+    from: String,
+    to: String
+}
+
+pub type Plan {
+    /// Each move, its module and whether `tests.sources` lists it.
+    moves: List[(Move, String, bool)],
+    keeps_app: bool,
+    before: Bytes,
+    after: Bytes
+}
+
+type Receipt {
+    moves: List[Move],
+    before: Bytes,
+    after: Bytes
+}
+
+fn read_manifest(raw: Bytes) -> Result[source.hdata.Document, String] {
+    match source.hdata.read(clone(raw), dep_edit_core.dep_hdata_limits()) {
+        Ok(take doc) => Ok(take doc),
+        Error(r) => Error(source.hdata.format_refusal(MANIFEST, raw, r)),
+    }
+}
+
+fn push_listed(
+    doc: source.hdata.Document,
+    at: source.hdata.NodeId,
+    test: bool,
+    mut out: List[Listed],
+) -> Result[(), String] {
+    let rows = source.hdata.node(doc, at)
+    if rows.kind != source.hdata.LIST {
+        return Error("\(MANIFEST): `sources` must be a list of (path, module) pairs")
+    }
+    for i in 0u32 .. rows.count {
+        let pair = source.hdata.child(doc, at, i)
+        let shape = source.hdata.node(doc, pair)
+        if shape.kind != source.hdata.TUPLE || shape.count != 2 {
+            return Error("\(MANIFEST): `sources` must be a list of (path, module) pairs")
+        }
+        let node = source.hdata.child(doc, pair, 0)
+        let Some(take path) = dep_edit_core.dep_cfg_text(doc, node) else {
+            return Error("\(MANIFEST): a source path must be a string")
+        }
+        let Some(
+            take module,
+        ) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, pair, 1)) else {
+            return Error("\(MANIFEST): a module name must be a string")
+        }
+        list.push(mut out, Listed(node: node, path: take path, module: take module, test: test))
+    }
+    Ok(())
+}
+
+/// The files that `sources` and `tests.sources` list, in manifest order.
+fn listed(doc: source.hdata.Document) -> Result[List[Listed], String] {
+    let package = dep_edit_core.hdata_package_container(doc) ?=> |why| "\(MANIFEST): \(why)"
+    let Some((_, sources)) = dep_edit_core.hdata_find_field(doc, package, "sources") else {
+        return Error("\(MANIFEST) has no `sources` list")
+    }
+    let mut out: List[Listed] = list.new()
+    push_listed(doc, sources, false, mut out)?
+    if let Some((_, tests)) = dep_edit_core.hdata_find_field(doc, package, "tests") {
+        if let Some(inner) = dep_edit_core.dep_cfg_some(doc, tests) {
+            if let Some((_, rows)) = dep_edit_core.hdata_find_field(doc, inner, "sources") {
+                push_listed(doc, rows, true, mut out)?
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether every host reads `path` as the same file inside the package.
+fn portable(path: String) -> bool {
+    pkg_archive_core.norm_file_rel(path) == Some(clone(path)) && !string.contains(path, "\\")
+}
+
+fn first_component(path: String) -> String {
+    match string.find(path, 0, "/") {
+        Some(at) => clone(string.slice(path, 0, at)),
+        None => "",
+    }
+}
+
+fn structured(path: String, test: bool) -> Result[String, String] {
+    let top = first_component(path)
+    if top == "src" || top == "tests" || path == APP {
+        return Ok(clone(path))
+    }
+    for name in ["src", "tests"] {
+        if std.string.eq_ignore_ascii_case(top, name) {
+            return Error(
+                "`\(top)/` differs from the standard `\(name)/` only in letter case; rename it first",
+            )
+        }
+    }
+    if test {
+        Ok("tests/\(path)")
+    } else {
+        Ok("src/\(path)")
+    }
+}
+
+/// `raw` with each listed path that `renames` maps written as its new path. A manifest in
+/// canonical form stays in it, and any other keeps every byte outside the paths.
+fn renamed(raw: Bytes, renames: Map[String, String]) -> Result[Bytes, String] {
+    let doc = read_manifest(raw)?
+    let mut out = clone(raw)
+    let mut shift: Map[u64, String] = map.new()
+    let mut starts: List[(u64, u64)] = list.new()
+    for row in listed(doc)? {
+        if let Some(to) = map.get(renames, row.path) {
+            let span = source.hdata.node(doc, row.node).span
+            let start: u64 = int.widen(span.start)
+            list.push(mut starts, (start, source.lex.end(span)))
+            map.insert(mut shift, start, dep_edit_core.dep_quote_hdata(to))
+        }
+    }
+    list.sort(
+        mut starts,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(b.0, a.0)
+        },
+    )
+    for (start, end) in starts {
+        if let Some(text) = map.get(shift, start) {
+            out = dep_edit_core.hdata_splice(out, start, end, string.as_bytes(text))
+        }
+    }
+    if dep_edit_core.hdata_format_and_verify(raw)? == raw {
+        out = dep_edit_core.hdata_format_and_verify(out)?
+    }
+    Ok(take out)
+}
+
+/// The moves that put a package's listed sources under `src/` and `tests/`. Module names,
+/// which form definition paths, are the manifest's and do not change.
+pub fn plan(raw: Bytes) -> Result[Plan, String] {
+    let rows = listed(read_manifest(raw)?)?
+    let mut moves: List[(Move, String, bool)] = list.new()
+    let mut renames: Map[String, String] = map.new()
+    let mut keeps_app = false
+    for row in rows {
+        if row.path == APP {
+            keeps_app = true
+        }
+        if !portable(row.path) {
+            return Error(
+                "\(MANIFEST): `\(row.path)` is not a path inside the package written with `/`",
+            )
+        }
+        let to = structured(row.path, row.test)?
+        if to != row.path && !map.contains(renames, row.path) {
+            map.insert(mut renames, clone(row.path), clone(to))
+            list.push(
+                mut moves,
+                (Move(from: clone(row.path), to: take to), clone(row.module), row.test),
+            )
+        }
+    }
+    let after = renamed(raw, renames)?
+    let moved = listed(read_manifest(after)?)?
+    let mut same = list.len(moved) == list.len(rows)
+    for i in 0u64 .. order.min(list.len(moved), list.len(rows)) {
+        same = same && moved[i].module == rows[i].module && moved[i].test == rows[i].test
+    }
+    if !same {
+        return Error("\(MANIFEST): the edited manifest does not assign the same modules")
+    }
+    Ok(Plan(moves: take moves, keeps_app: keeps_app, before: clone(raw), after: take after))
+}
+
+fn receipt_text(p: Plan) -> Result[String, String] {
+    let (Some(before), Some(after)) = (string.view_utf8(p.before), string.view_utf8(p.after)) else {
+        return Error("\(MANIFEST) is not UTF-8")
+    }
+    let mut out = "{\n  \"schema\": \"\(SCHEMA)\",\n  \"moves\": [\n"
+    for i in 0u64 .. list.len(p.moves) {
+        let (move, _, _) = view p.moves[i]
+        string.push(mut out, "    {\"from\": ")
+        std.json.push_quoted(mut out, move.from)
+        string.push(mut out, ", \"to\": ")
+        std.json.push_quoted(mut out, move.to)
+        string.push(
+            mut out,
+            if i + 1 < list.len(p.moves) {
+                "},\n"
+            } else {
+                "}\n"
+            },
+        )
+    }
+    string.push(mut out, "  ],\n  \"manifest_before\": ")
+    std.json.push_quoted(mut out, before)
+    string.push(mut out, ",\n  \"manifest_after\": ")
+    std.json.push_quoted(mut out, after)
+    string.push(mut out, "\n}\n")
+    Ok(take out)
+}
+
+fn field_text(node: std.json.Json, key: String) -> Result[String, String] {
+    match std.json.text_field(node, key) {
+        Ok(take text) => Ok(take text),
+        Error(_) => Error("`\(key)` is not a string"),
+    }
+}
+
+fn receipt_of(root: std.json.Json) -> Result[Receipt, String] {
+    if field_text(root, "schema")? != SCHEMA {
+        return Error("its schema is not `\(SCHEMA)`")
+    }
+    let before = clone(string.as_bytes(field_text(root, "manifest_before")?))
+    let after = clone(string.as_bytes(field_text(root, "manifest_after")?))
+    let mut moves: List[Move] = list.new()
+    let Obj(fields) = root else {
+        return Error("it is not a JSON object")
+    }
+    let Some(node) = std.json.find(fields, "moves") else {
+        return Error("it has no `moves`")
+    }
+    let Arr(items) = node else {
+        return Error("`moves` is not a list")
+    }
+    for item in items {
+        let (from, to) = (field_text(item, "from")?, field_text(item, "to")?)
+        for path in [clone(from), clone(to)] {
+            if !portable(path) {
+                return Error("`\(path)` is not a path inside the package")
+            }
+        }
+        list.push(mut moves, Move(from: clone(from), to: clone(to)))
+    }
+    Ok(Receipt(moves: take moves, before: take before, after: take after))
+}
+
+fn parse_receipt(raw: Bytes) -> Result[Receipt, String] {
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("it is not UTF-8")
+    }
+    let mut parsed: Result[Receipt, String] = Error("it is not valid JSON")
+    region r {
+        if let Ok(root) = std.json.parse(r, text) {
+            parsed = receipt_of(root)
+        }
+    }
+    take parsed
+}
+
+fn init_command(target: String, flags: String) -> String {
+    if target == "." || target == "./" {
+        return "hirsel init \(flags)"
+    }
+    "hirsel init \(new_common.shell_directory(target)) \(flags)"
+}
+
+fn push_moves(mut out: String, moves: List[(String, String)]) {
+    let mut width = 0u64
+    for (from, _) in moves {
+        width = order.max(width, string.byte_len(from))
+    }
+    for (from, to) in moves {
+        string.push(mut out, "  \(from)")
+        string.push_fill(mut out, ' ', width - string.byte_len(from))
+        string.push(mut out, "  ->  \(to)\n")
+    }
+}
+
+fn describe_moves(mut out: String, p: Plan) {
+    let mut files: List[(String, String)] = list.new()
+    let mut rows: List[(String, String)] = list.new()
+    for (move, module, test) in p.moves {
+        list.push(mut files, (clone(move.from), clone(move.to)))
+        let field = if test {
+            "tests.sources"
+        } else {
+            "sources"
+        }
+        list.push(
+            mut rows,
+            ("\(field) (\"\(move.from)\", \"\(module)\")", "(\"\(move.to)\", \"\(module)\")"),
+        )
+    }
+    string.push(mut out, "\nFiles:\n")
+    push_moves(mut out, files)
+    string.push(mut out, "\n\(MANIFEST):\n")
+    push_moves(mut out, rows)
+    string.push(
+        mut out,
+        "\nEvery module name stays the same, so definition paths and test names do too.\nNo `.hirsel` file's contents change. Diagnostics show the new paths.\n",
+    )
+    if p.keeps_app {
+        string.push(
+            mut out, "`\(APP)` stays at the package root, where the App commands look for it.\n",
+        )
+    }
+}
+
+fn open_package(d: Dir, target: String) -> Result[Dir, String] waits {
+    let Some(parts) = new_common.components(target) else {
+        return Error("`\(target)` must be a relative path inside the current directory")
+    }
+    if list.is_empty(parts) {
+        return Ok(d)
+    }
+    match std.dir.narrow(d, new_common.joined(parts)) {
+        Ok(home) => Ok(home),
+        Error(e) => Error("cannot open `\(target)`: \(pkg_archive_core.io_message(e))"),
+    }
+}
+
+fn read_listed(d: Dir, path: String) -> Result[Option[Bytes], String] waits {
+    match new_common.occupant(d, path)? {
+        None => Ok(None),
+        Some(
+            File,
+        ) => pkg_resolve.dep_read_optional(d, map.new(), path, pkg_archive_core.CONTENT_LIMIT),
+        Some(Directory | Symlink | Other) => Error("`\(path)` is not a regular file"),
+    }
+}
+
+fn read_package(d: Dir) -> Result[Bytes, String] waits {
+    pkg_resolve.dep_read_regular(d, map.new(), MANIFEST, dep_edit_core.dep_hdata_limits().bytes)
+}
+
+fn remove_receipt(d: Dir) -> Result[(), String] waits {
+    new_common.remove_synced(d, RECEIPT)
+        ?=> |e| "cannot remove `\(RECEIPT)`: \(pkg_archive_core.io_message(e))"
+    Ok(())
+}
+
+/// Removes the first `made` copies of a failed migration. The receipt stays when a copy may.
+fn abandon(
+    d: Dir,
+    target: String,
+    moves: List[(Move, String, bool)],
+    made: u64,
+    why: String,
+) -> String waits {
+    let mut clean = true
+    for i in 0u64 .. order.min(made + 1, list.len(moves)) {
+        let to = moves[i].0.to
+        // Another program may own a file here that this migration did not finish.
+        let gone = if i < made {
+            new_common.remove_synced(d, to)
+        } else if let Ok(None) = new_common.occupant(d, to) {
+            new_common.remove_empty_parents(d, to)
+        } else {
+            Error(Exists)
+        }
+        if let Error(_) = gone {
+            clean = false
+        }
+    }
+    if clean {
+        if let Ok(()) = remove_receipt(d) {
+            return "\(why)\nNo file was moved."
+        }
+    }
+    "\(why)\n`\(MANIFEST)` still lists the original files, but some copies remain.\n\nhint: run `\(init_command(target, "--rollback"))` to remove them"
+}
+
+/// The contents of each file to move, once nothing stands in the way of moving it.
+fn movable(d: Dir, target: String, p: Plan) -> Result[List[Bytes], String] waits {
+    if option.is_some(new_common.occupant(d, RECEIPT)?) {
+        return Error(
+            "`\(RECEIPT)` records an earlier migration\n\nhint: run `\(init_command(target, "--rollback"))` to undo it, or delete the receipt to keep it",
+        )
+    }
+    let mut bodies: List[Bytes] = list.new()
+    for (move, _, _) in p.moves {
+        let Some(take body) = read_listed(d, move.from)? else {
+            return Error("\(MANIFEST) lists `\(move.from)`, which does not exist")
+        }
+        if option.is_some(new_common.occupant(d, move.to)?) {
+            return Error("refusing to overwrite existing `\(move.to)`")
+        }
+        list.push(mut bodies, take body)
+    }
+    Ok(take bodies)
+}
+
+/// Applies `p`. Replacing the manifest is the one step that commits it: before that the
+/// original files are untouched, and after it only their copies are listed. Returns why
+/// each original that is left could not be removed.
+fn apply(d: Dir, target: String, p: Plan) -> Result[List[String], String] waits {
+    let bodies = movable(d, target, p)?
+    let receipt = receipt_text(p)?
+    if let Some(parent) = new_common.parent_of(RECEIPT) {
+        let _ = std.dir.create_dir_all(d, parent)
+            ?=> |e| "cannot create `\(parent)`: \(pkg_archive_core.io_message(e))"
+    }
+    let recorded: Result[
+        (),
+        String,
+    ] = match pkg_resolve.dep_atomic_write(d, RECEIPT, string.as_bytes(receipt)) {
+        Ok(()) => match new_common.sync_parents(d, RECEIPT) {
+            Ok(()) => Ok(()),
+            Error(e) => Error("cannot sync `\(RECEIPT)`: \(pkg_archive_core.io_message(e))"),
+        },
+        Error(why) => Error(clone(why)),
+    }
+    if let Error(why) = recorded {
+        return Error(abandon(d, target, p.moves, 0, why))
+    }
+    for i in 0u64 .. list.len(p.moves) {
+        if let Error(why) = new_common.create_synced(d, p.moves[i].0.to, bodies[i]) {
+            return Error(abandon(d, target, p.moves, i, why))
+        }
+    }
+    let made = list.len(p.moves)
+    match read_package(d) {
+        Ok(now) if now == p.before => {},
+        Ok(
+            _,
+        ) => return Error(abandon(
+            d,
+            target,
+            p.moves,
+            made, "\(MANIFEST) changed during the migration",
+        )),
+        Error(why) => return Error(abandon(d, target, p.moves, made, why)),
+    }
+    if let Error(f) = pkg_resolve.replace_rel(d, MANIFEST, p.after) {
+        let why = "\(MANIFEST): \(pkg_resolve.replace_reason(f.primary))"
+        return Error(
+            match f.effect {
+                Unchanged => abandon(d, target, p.moves, made, why),
+                Committed
+                    | Possible => "\(why)\nEach file is at both its old and its new path.\n\nhint: run `\(init_command(target, "--rollback"))` to go back",
+            },
+        )
+    }
+    let mut left: List[String] = list.new()
+    for i in 0u64 .. made {
+        let from = p.moves[i].0.from
+        if let Error(why) = remove_original(d, from, bodies[i]) {
+            list.push(mut left, clone(why))
+        }
+    }
+    Ok(take left)
+}
+
+/// Removes `path` if it still holds `body`, with the directories that this empties.
+fn remove_original(d: Dir, path: String, body: Bytes) -> Result[(), String] waits {
+    let Some(now) = read_listed(d, path)? else {
+        return Ok(())
+    }
+    if now != body {
+        return Error("`\(path)` changed during the migration and was kept")
+    }
+    new_common.remove_synced(d, path)
+        ?=> |e| "cannot remove `\(path)`: \(pkg_archive_core.io_message(e))"
+    Ok(())
+}
+
+fn starts_with(whole: Bytes, start: Bytes) -> bool {
+    list.len(start) <= list.len(whole) && list.slice(whole, 0, list.len(start)) == start
+}
+
+fn undo(d: Dir, target: String) -> Result[(List[(String, String)], List[String]), String] waits {
+    let Some(raw) = read_listed(d, RECEIPT)? else {
+        return Error("no migration to undo: `\(RECEIPT)` does not exist")
+    }
+    let receipt = parse_receipt(raw) ?=> |why| "`\(RECEIPT)` cannot be used: \(why)"
+    let current = read_package(d)?
+    let mut names: Map[String, bool] = map.new()
+    for row in listed(read_manifest(current)?)? {
+        map.insert(mut names, clone(row.path), true)
+    }
+    let again = init_command(target, "--rollback")
+    let mut renames: Map[String, String] = map.new()
+    // Each file to restore, its contents, and whether an unfinished copy is in its place.
+    let mut restore: List[(String, Bytes, bool)] = list.new()
+    let mut drop_copies: List[(String, Bytes)] = list.new()
+    let mut back: List[(String, String)] = list.new()
+    let mut skipped: List[String] = list.new()
+    for move in receipt.moves {
+        let (live, spare) = match (map.contains(names, move.to), map.contains(names, move.from)) {
+            (true, false) => (clone(move.to), clone(move.from)),
+            (false, true) => (clone(move.from), clone(move.to)),
+            (
+                true,
+                true
+            ) => return Error(
+                "\(MANIFEST) lists both `\(move.from)` and `\(move.to)`, so `\(move.to)` cannot move back",
+            ),
+            (false, false) => {
+                list.push(mut skipped, clone(move.to))
+                continue
+            },
+        }
+        let Some(body) = read_listed(d, live)? else {
+            return Error("\(MANIFEST) lists `\(live)`, which does not exist")
+        }
+        let other = read_listed(d, spare)?
+        if let Some(extra) = other {
+            // An interrupted copy holds a prefix of the listed file. Anything else is an edit.
+            if !starts_with(body, extra) {
+                return Error(
+                    "`\(spare)` and `\(live)` differ, and \(MANIFEST) lists `\(live)`\n\nhint: keep the text you want in `\(live)`, delete `\(spare)`, then run `\(again)`",
+                )
+            }
+        }
+        if live == move.to {
+            map.insert(mut renames, clone(move.to), clone(move.from))
+            if other != Some(clone(body)) {
+                list.push(mut restore, (clone(move.from), clone(body), option.is_some(other)))
+            }
+        }
+        list.push(mut back, (clone(move.to), clone(move.from)))
+        list.push(mut drop_copies, (clone(move.to), take body))
+    }
+    let restored = if map.len(renames) == 0 {
+        clone(current)
+    } else if current == receipt.after {
+        clone(receipt.before)
+    } else {
+        renamed(current, renames)?
+    }
+    let unfinished = "\nThe package still works. Run `\(again)` again to finish."
+    for (path, body, stale) in restore {
+        if stale {
+            host.remove(d, path)
+                ?=> |e| "cannot replace `\(path)`: \(pkg_archive_core.io_message(e))\(unfinished)"
+        }
+        new_common.create_synced(d, path, body) ?=> |why| "\(why)\(unfinished)"
+    }
+    if restored != current {
+        if read_package(d)? != current {
+            return Error("\(MANIFEST) changed during the rollback\(unfinished)")
+        }
+        pkg_resolve.dep_atomic_write(d, MANIFEST, restored) ?=> |why| "\(why)\(unfinished)"
+    }
+    for (path, body) in drop_copies {
+        let same = match read_listed(d, path)? {
+            None => {
+                new_common.remove_empty_parents(d, path)
+                    ?=> |e| "cannot sync the package: \(pkg_archive_core.io_message(e))\(unfinished)"
+                continue
+            },
+            Some(now) => starts_with(body, now),
+        }
+        if !same {
+            return Error("`\(path)` changed during the rollback\(unfinished)")
+        }
+        new_common.remove_synced(d, path)
+            ?=> |e| "cannot remove `\(path)`: \(pkg_archive_core.io_message(e))\(unfinished)"
+    }
+    remove_receipt(d)?
+    Ok((take back, take skipped))
+}
+
+/// `init --migrate`. With `preview` it reads the package and writes nothing.
+pub fn migrate(d: Dir, target: String, preview: bool) -> render.Output waits {
+    let home = match open_package(d, target) {
+        Ok(home) => home,
+        Error(why) => return supplied.refusal(why),
+    }
+    match new_common.occupant(home, MANIFEST) {
+        Ok(Some(_)) => {},
+        Ok(
+            None,
+        ) => return supplied.refusal(
+            "`\(target)` has no `\(MANIFEST)` to migrate\n\nhint: run `hirsel init` without `--migrate` to create a package there",
+        ),
+        Error(why) => return supplied.refusal(why),
+    }
+    let p = match read_package(home) {
+        Ok(raw) => match plan(raw) {
+            Ok(take p) => take p,
+            Error(why) => return supplied.refusal(why),
+        },
+        Error(why) => return supplied.refusal(why),
+    }
+    if list.is_empty(p.moves) {
+        return render.Output(
+            status: 0,
+            out: "Nothing to move: every source that \(MANIFEST) lists is already in place.\n",
+            err: "",
+        )
+    }
+    if preview {
+        if let Error(why) = movable(home, target, p) {
+            return supplied.refusal(why)
+        }
+        let mut out = "Migration plan for \(target)\n"
+        describe_moves(mut out, p)
+        string.push(
+            mut out, "\nNothing was written. Run `\(init_command(target, "--migrate"))` to apply this plan.\n",
+        )
+        return render.Output(status: 0, out: take out, err: "")
+    }
+    let left = match apply(home, target, p) {
+        Ok(take left) => take left,
+        Error(why) => return supplied.refusal(why),
+    }
+    let mut out = "Migrated \(target)\n"
+    describe_moves(mut out, p)
+    string.push(
+        mut out, "\nReceipt: \(RECEIPT)\nRun `hirsel check` and `hirsel test --all` in the package next. Update any script that names a moved file.\nTo undo: \(init_command(target, "--rollback"))\n",
+    )
+    let mut err = string.new()
+    for why in left {
+        string.push(
+            mut err, "hirsel: \(why)\n\(MANIFEST) lists only the new path, so the old file can go.\n",
+        )
+    }
+    render.Output(
+        status: if list.is_empty(left) {
+            0
+        } else {
+            1
+        },
+        out: take out,
+        err: take err,
+    )
+}
+
+/// `init --rollback`. It moves the receipt's files back with their current contents, so an
+/// edit made after the migration survives.
+pub fn rollback(d: Dir, target: String) -> render.Output waits {
+    let done = match open_package(d, target) {
+        Ok(home) => undo(home, target),
+        Error(why) => Error(clone(why)),
+    }
+    let (back, skipped) = match done {
+        Ok(take done) => take done,
+        Error(why) => return supplied.refusal(why),
+    }
+    let mut out = "Rolled back the layout of \(target)\n\n"
+    push_moves(mut out, back)
+    for path in skipped {
+        string.push(mut out, "`\(path)` stays: \(MANIFEST) no longer lists it.\n")
+    }
+    render.Output(status: 0, out: take out, err: "")
+}

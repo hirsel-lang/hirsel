@@ -1,12 +1,12 @@
 # Hirsel task map
 
-Find a guide, library or command for a task.
+Find a guide, library or command.
 
 Run `hirsel explain index` for this map. With the signed docs bundle, try `hirsel docs search "hot reload"` and open an ID or section with `hirsel docs show spec/cli#dev-loop`. Without the bundle, use `hirsel explain first-day`, `hirsel explain cookbook` and `hirsel inspect` offline.
 
 ## Getting started
 
-- App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`
+- App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`, `guide/packages#package-layout`
 - Place: `hirsel new notes --place`. In `notes/`, run the `hirsel test` command that `hirsel new` prints and `hirsel dev`, then open the sign-in link. `guide/places`
 - Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`. Readiness: `guide/status`

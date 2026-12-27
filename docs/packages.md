@@ -2,6 +2,91 @@
 
 [`https://pkg.hirsel.ai`](https://pkg.hirsel.ai) serves signed, content-addressed Hirsel libraries alongside their public interfaces and declared capability ceilings. It runs as a single-operator preview; its transparency log has no independent witnesses yet.
 
+## Package layout
+
+`hirsel new` puts program sources in `src/` and tests in `tests/`. `--flat` puts both at the package root:
+
+```text
+hirsel new app              hirsel new app --flat
+
+app/                        app/
+  hirsel.hdata                hirsel.hdata
+  hirsel.lock                 hirsel.lock
+  src/                        main.hirsel
+    main.hirsel               tests.hirsel
+  tests/                      .gitignore
+    tests.hirsel              AGENTS.md
+  .gitignore
+  AGENTS.md
+```
+
+Both layouts are fully supported, and a flat package never needs to change. `hirsel new mylib --lib` adds `src/lib.hirsel`, or `lib.hirsel` with `--flat`.
+
+`hirsel.hdata` lists every source file with its module. Hirsel never finds sources by directory, so add a row when you add a file:
+
+```hdata
+sources: [("src/main.hirsel", "main"), ("src/parser.hirsel", "parser")],
+```
+
+The module name, not the path, forms definition paths: `parser.parse` stays the same wherever the file is. Two files can share a module. A library can keep its public interface in `src/lib.hirsel`, as `--lib` does, or in `src/MODULE.hirsel` with a module name of your choice. Write paths with `/` on every system, Windows included.
+
+These directories are conventions, and no command reads them on its own:
+
+| Path | Holds |
+|---|---|
+| `src/` | files that `sources` lists |
+| `tests/` | files that `tests.sources` lists |
+| `examples/` | example packages, each with its own `hirsel.hdata`; add them to `workspace.members` to check them |
+| `docs/` | documentation |
+| `scripts/` | tools you start yourself |
+
+What to commit:
+
+| Kind | Files | Commit |
+|---|---|---|
+| Source | `hirsel.hdata`, `.hirsel` files, assets, docs | yes |
+| Generated, needed by others | `hirsel.lock`, `hirsel.test.lock` | yes |
+| Build output | `program`, or the path given to `-o` | no |
+| Local state | `.hirsel-debug/`: debug data and migration receipts | no |
+| Cache | `~/.cache/hirsel`, outside the package | no |
+
+The starter `.gitignore` covers `program` and `.hirsel-debug/`. Add your own output directory, such as `target/`, if you use one.
+
+### Workspaces
+
+Each member is a package with its own manifest, `src/` and `tests/`. The workspace root holds the one `hirsel.lock`. Members can use different layouts:
+
+```text
+shop/
+  hirsel.hdata        pkg_v1.Workspace(members: ["app", "rates"])
+  hirsel.lock
+  app/
+    hirsel.hdata
+    src/main.hirsel
+    tests/tests.hirsel
+  rates/
+    hirsel.hdata
+    lib.hirsel
+    tests.hirsel
+```
+
+### Set up or migrate an existing directory
+
+`hirsel init` creates the starter in a directory that already exists and refuses to overwrite a package. To move a flat package into `src/` and `tests/`, preview the plan, then apply it:
+
+```sh
+hirsel init --migrate --dry-run
+hirsel init --migrate
+hirsel check
+hirsel test --all
+```
+
+The migration moves only the files that the manifest lists and edits only their paths in `hirsel.hdata`. Module names stay the same, so no code changes. Update any script that names a moved file. In a workspace, migrate one member at a time with `hirsel init rates --migrate`.
+
+`hirsel init --rollback` moves everything back and keeps the edits you made since. It reads the receipt in `.hirsel-debug/layout-migration.json`; delete that file once you are happy with the new layout. The [CLI specification](spec/cli.md#setting-up-an-existing-directory) lists every refusal.
+
+A library's root digest covers its source paths, so a published library gets a new root when it moves. Release it as a new version.
+
 ## Browsing and adding packages
 
 You can inspect versions and public interfaces directly in the browser. Open [Decimal 1.0.3](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/1.0.3) or [search the catalog](https://pkg.hirsel.ai/search); Hirsel points at `https://pkg.hirsel.ai` out of the box.

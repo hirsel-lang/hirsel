@@ -3290,7 +3290,18 @@ same result as one without them. An invalid duration, either flag with `--watch`
 
 | Form | Does |
 |---|---|
-| `hirsel new DIR\|SCOPED_NAME [--lib \| --place]` | Creates an application, a library with a runnable main (`--lib`), or a Runner Place with live notes, a local issuer, a browser client, a transaction test, and a service test that serves the Place through its real request binding (`--place`). The flags are mutually exclusive. |
+| `hirsel new DIR\|SCOPED_NAME [--lib] [--flat] \| --place` | Creates an application, a library with a runnable main (`--lib`), or a Runner Place with live notes, a local issuer, a browser client, a transaction test, and a service test that serves the Place through its real request binding (`--place`). `--flat` puts an application's or library's sources beside `hirsel.hdata`. `--place` takes neither other flag. |
+| `hirsel init [DIR] [--lib] [--flat]` | Creates the same application or library in an existing directory, by default the current one. |
+| `hirsel init [DIR] --migrate [--dry-run]` | Moves a flat package's listed sources into `src/` and `tests/`. `--dry-run` prints the plan and writes nothing. |
+| `hirsel init [DIR] --rollback` | Undoes a migration from its receipt. |
+
+`hirsel new` creates `src/main.hirsel`, with `--lib` also `src/lib.hirsel`, and
+`tests/tests.hirsel`, whose modules are `main`, `lib` and `tests`. With `--flat` the
+same modules are `main.hirsel`, `lib.hirsel` and `tests.hirsel` at the package root.
+The layout is only a starting point: `sources` and `tests.sources` in `hirsel.hdata`
+list every file, and no command discovers a source from its directory. A Place keeps
+its own [layout](../PLACES.md). `new` prints the files it created and the commands to
+run next.
 
 A directory argument such as `app` or `examples/app` creates `local/app` at
 version `1.0.0`. A relative argument with a dotted first component followed
@@ -3306,6 +3317,35 @@ address as the browser Origin. The link's
 fragment carries a ten-minute local credential. The browser removes the fragment
 and presents the credential to the Place's normal binding flow.
 The `main.note_edits` event feed publishes each committed edit's note ID and text.
+
+### Setting up an existing directory
+
+`hirsel init` and `hirsel new` in an existing directory never overwrite a file. Both exit 2
+and write nothing when the directory holds `hirsel.hdata`, `hirsel.lock` or a starter source
+of either layout. An existing `.gitignore` or `AGENTS.md` is kept.
+
+`hirsel init --migrate` moves each file that `sources` lists to `src/` and each file that
+`tests.sources` lists to `tests/`, keeping the path below the package root:
+`views/page.hirsel` becomes `src/views/page.hirsel`. It changes those paths in
+`hirsel.hdata` and nothing else there. Module names stay, so definition paths, test names and
+dependents' references do too. Diagnostics name the new paths. These stay in place:
+
+- a source already under `src/` or `tests/`
+- `app.hirsel`, which the App commands read at the package root
+- assets, and every file the manifest does not list
+
+It refuses, with exit 2 and before writing anything, if a destination exists, a listed file
+is missing or is not a regular file, a listed path leaves the package or uses `\`, or an
+earlier receipt is present. `--dry-run` makes the same checks. With nothing to move it says so
+and exits 0.
+
+The files are copied first, then `hirsel.hdata` is replaced in one step, then the originals are
+removed. An interruption at any point leaves a manifest whose listed files are all whole. The
+receipt, `.hirsel-debug/layout-migration.json`, is written before the first copy and holds
+each move and the manifest before and after it. `--rollback` moves each file back with its
+current contents, so later edits survive, restores the manifest paths and removes the
+receipt. It also finishes or undoes an interrupted run. Delete the receipt to keep the
+new layout for good.
 
 ## Dev loop
 

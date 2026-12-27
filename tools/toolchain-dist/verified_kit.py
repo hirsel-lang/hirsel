@@ -142,7 +142,7 @@ def parallel_smoke(compiler, scratch, env):
         command(compiler, 'new', app, cwd=scratch, env=env)
         # Each request contributes a new object and shares the starter's objects.
         unique = f'kit_probe_{uuid.uuid4().hex}'
-        with (app / 'tests.hirsel').open('a') as tests:
+        with (app / 'tests' / 'tests.hirsel').open('a') as tests:
             tests.write(f'\n@test\nfn {unique}() -> Result[(), ()] {{ Ok(()) }}\n')
         projects.append((app, f'local/app@1/tests/{unique}'))
 

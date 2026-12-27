@@ -348,10 +348,10 @@ pkg_v1.Package(
     version: "1.0.0",
     min_hirsel: "0.6.0",
     charge: ChargeV1,
-    sources: [("main.hirsel", "main")],
+    sources: [("src/main.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     program: Some(Program(grants: Some([Stdout]))),
-    tests: Some(Tests(sources: [("tests.hirsel", "tests")], root_limit: Some(67108864), grants: [Stdout], runs: [])),
+    tests: Some(Tests(sources: [("tests/tests.hirsel", "tests")], root_limit: Some(67108864), grants: [Stdout], runs: [])),
 )
 ```
 

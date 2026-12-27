@@ -28,11 +28,11 @@ hirsel test --all
 hirsel run
 ```
 
-You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to try a change.
+You should see `Hello, Hirsel!`. Edit `src/main.hirsel` and run the same checks to try a change. The test is in `tests/tests.hirsel`. [Package layout](packages.md#package-layout) shows where each file goes and how to move an older flat package.
 
 ## Read a file
 
-Replace `main.hirsel` with the program below, remove the `program:` line from `hirsel.hdata` so capabilities are granted on the command line, and update `tests:` as shown (`tests.hirsel` is no longer listed in `tests.sources` and can be deleted). `Args` starts with the first argument after `--`, and `Dir` confines access to paths under the directory passed to `--dir`.
+Replace `src/main.hirsel` with the program below, remove the `program:` line from `hirsel.hdata` so capabilities are granted on the command line, and update `tests:` as shown (`tests/tests.hirsel` is no longer listed in `tests.sources` and can be deleted). `Args` starts with the first argument after `--`, and `Dir` confines access to paths under the directory passed to `--dir`.
 
 ```hirsel
 pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
