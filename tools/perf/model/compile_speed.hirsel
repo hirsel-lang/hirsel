@@ -1,0 +1,293 @@
+// Board C compile-speed model. Wall time and queue time are kept on the critical path.
+
+pub type EditKind: codec + key =
+    Cold
+    | WarmNoOp
+    | BodyOnly
+    | Signature
+    | Dep
+    | GenericInstance
+    | Toolchain
+
+pub fn edit_kind_name(k: EditKind) -> String {
+    match k {
+        Cold => "cold",
+        WarmNoOp => "warm no-op",
+        BodyOnly => "body-only edit",
+        Signature => "signature edit",
+        Dep => "dep edit",
+        GenericInstance => "generic-instance edit",
+        Toolchain => "toolchain change",
+    }
+}
+
+pub type BodyKeyCause: codec + key {
+    key: String,
+    cause: String,
+    first_difference: String
+}
+
+pub type CompileStage: codec + key {
+    name: String,
+    wall_ns: u64,
+    queue_ns: u64,
+    worker_work_ns: u64,
+    work_done: u64,
+    reused_bodies: u64,
+    changed_body_work: u64,
+    invalidation: BodyKeyCause
+}
+
+pub type CompileReport: codec + key {
+    schema: String,
+    project: String,
+    edit_kind: EditKind,
+    wall_ns: u64,
+    queue_ns: u64,
+    replay_floor_ns: u64,
+    stages: List[CompileStage]
+}
+
+pub type CompileError: codec + key = WrongSchema | Missing(String) | Invalid(String)
+
+fn text(x: std.json.Json, name: String) -> Result[String, CompileError] {
+    Ok(std.json.text_field(x, name) ?=> |_| Missing(clone(name)))
+}
+
+fn count(x: std.json.Json, name: String) -> Result[u64, CompileError] {
+    Ok(std.json.u64_field(x, name) ?=> |_| Missing(clone(name)))
+}
+
+fn optional_count(x: std.json.Json, name: String) -> Result[u64, CompileError] {
+    let value = std.json.opt_u64_field(x, name) ?=> |_| Invalid(clone(name))
+    Ok(option.unwrap_or(value, 0u64))
+}
+
+fn kind(name: String) -> Result[EditKind, CompileError] {
+    match name {
+        "cold" => Ok(Cold),
+        "warm_noop" | "warm no-op" => Ok(WarmNoOp),
+        "body_only" | "body-only edit" => Ok(BodyOnly),
+        "signature" | "signature edit" => Ok(Signature),
+        "dep" | "dep edit" => Ok(Dep),
+        "generic_instance" | "generic-instance edit" => Ok(GenericInstance),
+        "toolchain" | "toolchain change" => Ok(Toolchain),
+        _ => Error(Invalid("edit_kind")),
+    }
+}
+
+fn invalidation(x: std.json.Json) -> Result[BodyKeyCause, CompileError] {
+    let Some(value) = std.json.field(x, "invalidation") else {
+        return Ok(BodyKeyCause(key: "", cause: "", first_difference: ""))
+    }
+    let key = std.json.opt_text_field(value, "key") ?=> |_| Invalid("invalidation.key")
+    let cause = std.json.opt_text_field(value, "cause") ?=> |_| Invalid("invalidation.cause")
+    let first = std.json.opt_text_field(value, "first_difference")
+        ?=> |_| Invalid("invalidation.first_difference")
+    Ok(BodyKeyCause(
+        key: option.unwrap_or(key, ""),
+        cause: option.unwrap_or(cause, ""),
+        first_difference: option.unwrap_or(first, ""),
+    ))
+}
+
+fn stage(x: std.json.Json) -> Result[CompileStage, CompileError] {
+    Ok(CompileStage(
+        name: text(x, "name")?,
+        wall_ns: optional_count(x, "wall_ns")?,
+        queue_ns: optional_count(x, "queue_ns")?,
+        worker_work_ns: optional_count(x, "worker_work_ns")?,
+        work_done: optional_count(x, "work_done")?,
+        reused_bodies: optional_count(x, "reused_bodies")?,
+        changed_body_work: optional_count(x, "changed_body_work")?,
+        invalidation: invalidation(x)?,
+    ))
+}
+
+fn stages(x: std.json.Json) -> Result[List[CompileStage], CompileError] {
+    let values = std.json.array_field(x, "stages") ?=> |_| Missing("stages")
+    let mut out: List[CompileStage] = list.new()
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(values), 0u64) {
+        let Some(row) = std.json.array_get(values, i) else {
+            return Error(Invalid("stages"))
+        }
+        list.push(mut out, stage(row)?)
+    }
+    if list.is_empty(out) {
+        return Error(Invalid("stages"))
+    }
+    Ok(take out)
+}
+
+pub fn parse_report(raw: String) -> Result[CompileReport, CompileError] {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return Error(Invalid("JSON"))
+        }
+        let schema = option.unwrap_or(
+            std.json.opt_text_field(doc, "schema") ?=> |_| Invalid("schema"),
+            "compile_stats.report_json",
+        )
+        if schema != "compile_stats.report_json"
+            && schema != "report-phases"
+            && schema != "compile_speed_v1" {
+            return Error(WrongSchema)
+        }
+        let edit = kind(option.unwrap_or(
+            std.json.opt_text_field(doc, "edit_kind") ?=> |_| Invalid("edit_kind"),
+            "cold",
+        ))?
+        Ok(CompileReport(
+            schema: schema,
+            project: text(doc, "project")?,
+            edit_kind: edit,
+            wall_ns: count(doc, "wall_ns")?,
+            queue_ns: optional_count(doc, "queue_ns")?,
+            replay_floor_ns: optional_count(doc, "replay_floor_ns")?,
+            stages: stages(doc)?,
+        ))
+    }
+}
+
+pub type CompileVein: codec + key {
+    project: String,
+    edit_kind: EditKind,
+    stage: String,
+    body_key: BodyKeyCause,
+    wall_ns: u64,
+    queue_ns: u64,
+    replay_floor_ns: u64,
+    work_done: u64,
+    changed_body_work: u64,
+    reused_bodies: u64
+}
+
+pub type CompileRank: codec {
+    project: String,
+    edit_kind: EditKind,
+    stage: String,
+    body_key: BodyKeyCause,
+    critical_path_ns: u64,
+    replay_floor_ns: u64,
+    residual_ns: u64,
+    redo_amplification: Option[f64],
+    cost_per_reused_body: Option[f64]
+}
+
+fn residual(wall: u64, queue: u64, floor: u64) -> (u64, u64) {
+    let critical = int.saturating_add(wall, queue)
+    (
+        critical,
+        if critical > floor {
+            critical - floor
+        } else {
+            0u64
+        },
+    )
+}
+
+pub fn rank(reports: List[CompileReport]) -> List[CompileRank] {
+    let mut out: List[CompileRank] = list.new()
+    for report in reports {
+        for stage in report.stages {
+            let (critical, rest) = residual(stage.wall_ns, stage.queue_ns, report.replay_floor_ns)
+            let amp: Option[f64] = if stage.changed_body_work == 0u64 {
+                None
+            } else {
+                Some(float.from_int(stage.work_done) / float.from_int(stage.changed_body_work))
+            }
+            let reused: Option[f64] = if stage.reused_bodies == 0u64 {
+                None
+            } else {
+                Some(float.from_int(rest) / float.from_int(stage.reused_bodies))
+            }
+            list.push(
+                mut out,
+                CompileRank(
+                    project: clone(report.project),
+                    edit_kind: report.edit_kind,
+                    stage: clone(stage.name),
+                    body_key: clone(stage.invalidation),
+                    critical_path_ns: critical,
+                    replay_floor_ns: report.replay_floor_ns,
+                    residual_ns: rest,
+                    redo_amplification: amp,
+                    cost_per_reused_body: reused,
+                ),
+            )
+        }
+    }
+    list.sort_stable(
+        mut out,
+        scoped fn(a: CompileRank, b: CompileRank) -> Order {
+            order.compare(
+                (
+                    b.residual_ns,
+                    clone(b.project),
+                    edit_kind_name(b.edit_kind),
+                    clone(b.stage),
+                    clone(b.body_key.key),
+                ),
+                (
+                    a.residual_ns,
+                    clone(a.project),
+                    edit_kind_name(a.edit_kind),
+                    clone(a.stage),
+                    clone(a.body_key.key),
+                ),
+            )
+        },
+    )
+    out
+}
+
+fn optional_f64(mut b: std.json.Builder, name: String, value: Option[f64]) {
+    match value {
+        Some(x) => std.json.builder_field_f64(mut b, name, x),
+        None => std.json.builder_field_null(mut b, name)
+    }
+}
+
+pub fn render_json(rows: List[CompileRank]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    for row in rows {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "project", row.project)
+        std.json.builder_field_str(mut b, "edit_kind", edit_kind_name(row.edit_kind))
+        std.json.builder_field_str(mut b, "stage", row.stage)
+        std.json.builder_field_str(mut b, "body_key", row.body_key.key)
+        std.json.builder_field_str(mut b, "invalidation_cause", row.body_key.cause)
+        std.json.builder_field_str(mut b, "first_difference", row.body_key.first_difference)
+        std.json.builder_field_u64(mut b, "critical_path_ns", row.critical_path_ns)
+        std.json.builder_field_u64(mut b, "replay_floor_ns", row.replay_floor_ns)
+        std.json.builder_field_u64(mut b, "wall_minus_replay_floor_ns", row.residual_ns)
+        optional_f64(mut b, "redo_amplification", row.redo_amplification)
+        optional_f64(mut b, "cost_per_reused_body", row.cost_per_reused_body)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn render_markdown(rows: List[CompileRank]) -> String {
+    let mut out =
+        "## Board C — Compile-Speed Veins\n\n| Project | Edit | Stage | BodyKey cause | Wall + queue − replay floor (ns) | Redo amplification | Cost per reused body |\n|---|---|---|---|---:|---:|---:|\n"
+    for row in rows {
+        string.push(
+            mut out,
+            "| (row.project) | (edit_kind_name(row.edit_kind)) | (row.stage) | (row.body_key.cause) ((row.body_key.first_difference)) | (row.residual_ns) | ",
+        )
+        match row.redo_amplification {
+            Some(x) => std.float.push_fixed64(mut out, x, 3u64),
+            None => string.push(mut out, "—")
+        }
+        string.push(mut out, " | ")
+        match row.cost_per_reused_body {
+            Some(x) => std.float.push_fixed64(mut out, x, 1u64),
+            None => string.push(mut out, "—")
+        }
+        string.push(mut out, " |\n")
+    }
+    out
+}
