@@ -11,9 +11,10 @@ type Place {
     packed: u32
 }
 
-// Where a `return` in an embedded body goes, a block its first `return` creates.
+// A single scalar return can continue in its own block, without a join parameter.
 type EmbedExit: plain {
     block: u32,
+    scalar: Option[(u32, ir.ValueId)],
     result: u32,
     scope: u64,
     loops: u64,
@@ -34,11 +35,26 @@ fn in_exits(exits: List[EmbedExit], target: u64) -> bool {
 fn leave_embedded(m: source.syntax.Module, c: check.Checked, mut l: Lower, out: List[ir.ValueId]) {
     let top = list.len(l.exits) - 1
     let exit = l.exits[top]
+    drop_above(m, c, mut l, exit.scope)
+    let Some(from) = l.cur else {
+        return
+    }
     if exit.block == check.NONE {
+        if exit.scalar == None && list.len(out) == 1 {
+            let result = real(mut l, out[0])
+            l.exits[top].scalar = Some((from, result))
+            l.cur = None
+            return
+        }
         let block = join_block(mut l, words(m, c, exit.result))
         l.exits[top].block = block
+        if let Some((first, result)) = exit.scalar {
+            l.exits[top].scalar = None
+            l.cur = Some(first)
+            jump(mut l, block, [result])
+            l.cur = Some(from)
+        }
     }
-    drop_above(m, c, mut l, exit.scope)
     jump(mut l, l.exits[top].block, out)
 }
 
@@ -782,6 +798,107 @@ fn caller_loop_depth(m: source.syntax.Module, c: check.Checked, l: Lower, target
     }
 }
 
+fn record_helper_signature(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
+    if f >= list.len(m.functions) {
+        return false
+    }
+    let sig = view c.signatures[f]
+    if list.is_empty(sig.params) || list.len(sig.params) > machine.ARGS {
+        return false
+    }
+    let types.RecordOf(r) = c.tys[int.widen(sig.params[0])] else {
+        return false
+    }
+    let row = view m.records[int.widen(r)]
+    if row.is_resource || row.is_scoped || row.finalizer != None {
+        return false
+    }
+    if sig.modes[0] == source.syntax.PLAIN {
+        if !m.functions[f].noalloc
+            || !(
+                types.is_integer(sig.result)
+                    || sig.result == types.BOOL
+                    || types.is_float(sig.result)
+            )
+            || words(m, c, sig.params[0]) < SHARED_ARGUMENT {
+            return false
+        }
+    } else if sig.modes[0] != source.syntax.MUT
+        || types.tags(m, c.tys, sig.result) == 0
+        || words(m, c, sig.result) != 2
+        || !types.plain(m, c.tys, c.field_ty, sig.result) {
+        return false
+    }
+    for i in 1u64 .. list.len(sig.params) {
+        if sig.modes[i] != source.syntax.PLAIN
+            || words(m, c, sig.params[i]) > 2
+            || !types.plain(m, c.tys, c.field_ty, sig.params[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn compact_record_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u64) -> bool {
+    if l.program.tasks
+        || l.program.component_headers != None
+        || !map.is_empty(c.coverage)
+        || list.len(l.exits) >= 2
+        || list.len(l.inlined) >= INLINE_ROWS
+        || l.growth >= INLINE_GROWTH
+        || !record_helper_signature(m, c, f)
+        || check.inline_unread(m, c, f)
+        || !ordinary_helper(m, f)
+        || check.runs_check(c, f)
+        || on_cycle(mut l.program, f)
+        || !numbered(m, c, mut l, f) {
+        return false
+    }
+    let (why, blocker) = check.inline_refusal(m, c, f)
+    if c.signatures[f].modes[0] == source.syntax.PLAIN {
+        if why != "parameters_too_wide" {
+            return false
+        }
+        return fits_inline_body(m, c, f, 40, 4)
+    }
+    if why != "unsupported_expression" {
+        return false
+    }
+    let Some(id) = blocker else {
+        return false
+    }
+    let k: u64 = int.widen(id)
+    if c.kind[k] == check.LOCAL {
+        if types.tags(m, c.tys, c.types[k]) == 0 || !types.plain(m, c.tys, c.field_ty, c.types[k]) {
+            return false
+        }
+    } else {
+        let source.syntax.Loop(
+            limit: None,
+            ..,
+        ) = source.syntax.expr(m, source.syntax.ExprId(index: id)) else {
+            return false
+        }
+    }
+    fits_inline_body(m, c, f, 128, 32)
+}
+
+fn fits_inline_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: u64,
+    exprs: u64,
+    stmts: u64,
+) -> bool {
+    if f < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[f] {
+            return list.len(nodes.exprs) <= exprs && list.len(nodes.stmts) <= stmts
+        }
+    }
+    let nodes = check.written_nodes(m, m.functions[f].body)
+    list.len(nodes.exprs) <= exprs && list.len(nodes.stmts) <= stmts
+}
+
 fn profitable_inline(
     m: source.syntax.Module,
     c: check.Checked,
@@ -794,7 +911,8 @@ fn profitable_inline(
         return true
     }
     let facts = leaf_facts(m, c, mut l.program, target)
-    if facts & LEAF_EMBEDS == 0 {
+    let record = record_helper_signature(m, c, target)
+    if facts & LEAF_EMBEDS == 0 && !record {
         let cost = if vector_helper(m, c, l, target) {
             let body = embedded_body(m, mut l.program, target)
             let Some(n) = vector_leaf_cost(m, c, body) else {
@@ -826,12 +944,21 @@ fn profitable_inline(
         l.growth += cost
         return true
     }
-    let tier: u64 = int.widen(facts / LEAF_COST)
+    let state = record && c.signatures[target].modes[0] == source.syntax.MUT
+    if record && !state && facts & LEAF_EMBEDS == 0 && !indirect[0] {
+        return false
+    }
+    let tier: u64 = if facts & LEAF_EMBEDS == 0 {
+        0
+    } else {
+        int.widen(facts / LEAF_COST)
+    }
     let mut limit = 44u64
     if facts & LEAF_SINGLE != 0 {
         limit += 12
     }
-    for _ in 0u64 .. caller_loop_depth(m, c, l, target) {
+    let depth = caller_loop_depth(m, c, l, target)
+    for _ in 0u64 .. depth {
         if limit < 72 {
             limit += 16
         }
@@ -888,6 +1015,9 @@ fn profitable_inline(
         0u64
     }
     limit += copy_bonus + arg_bonus
+    if state && facts & LEAF_SINGLE != 0 && (depth > 0 || !list.is_empty(l.exits)) {
+        limit += 32
+    }
     // A single caller can keep several small aggregates in SSA instead of
     // spilling each to pass its address. Still charge the full caller budget.
     if homes >= 2 && facts & LEAF_SINGLE != 0 && list.is_empty(l.exits) {
@@ -935,13 +1065,19 @@ fn profitable_inline(
     } else if l.program.tasks {
         32u64
     } else {
-        let Some(cost) = trial_cost(m, c, mut l, target, values, indirect, cap) else {
+        // Account for passing the arguments and storing and reading the result pair.
+        let saved = if state {
+            leaf_call_cost(m, c, target, sig, values) + 2 * (abi_args + 2)
+        } else {
+            0u64
+        }
+        let Some(cost) = trial_cost(m, c, mut l, target, values, indirect, cap + saved) else {
             if l.program.forward.trace {
                 note_inline_refusal(m, c, mut l, target, "unpriced_body", None)
             }
             return false
         }
-        cost
+        cost - least(saved, cost / 2)
     }
     if cost <= cap {
         l.growth += cost
@@ -1520,7 +1656,7 @@ fn callback_body_cost(
 
 // Whether this call is lowered as the callee's body.
 fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
-    if !l.embed || c.observe_laws || l.fail != None {
+    if !l.embed || c.observe_laws {
         if l.program.forward.trace {
             push_decision(
                 mut l.program.decisions,
@@ -1573,6 +1709,7 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
         if vector_helper(m, c, l, target)
             || bound_builder(m, c, mut l, target)
+            || compact_record_helper(m, c, mut l, target)
             || !lifted
                 && (
                     pending_receiver(c, l, target) != None
@@ -1738,6 +1875,37 @@ fn embedded_with_env(
     places: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
+    let Some(handler) = l.fail else {
+        return embed_body(m, c, mut l, target, env, values, places, indirect)
+    }
+    // A forced failure target bypasses pending drops. Use it only after
+    // the callee's cleanup has drained, leaving the caller's holds intact.
+    let prior = replace(mut l.propagate, Some(handler))
+    l.fail = None
+    let depth = replace(mut l.depth, NO_MARK)
+    let scope = replace(mut l.scope, ir.empty_list())
+    let cleanup = replace(mut l.cleanup, ir.empty_list())
+    let propagations = replace(mut l.propagations, ir.empty_list())
+    let result = embed_body(m, c, mut l, target, env, values, places, indirect)
+    l.propagations = take propagations
+    l.cleanup = take cleanup
+    l.scope = take scope
+    l.depth = depth
+    l.fail = Some(handler)
+    l.propagate = prior
+    result
+}
+
+fn embed_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    env: Option[ir.ValueId],
+    values: List[List[ir.ValueId]],
+    places: List[Place],
+    indirect: List[bool],
+) -> Result[List[ir.ValueId], String] {
     let started = if c.stats.enabled && !l.program.inlining {
         l.program.inlining = true
         native.clock_ns()
@@ -1887,6 +2055,7 @@ fn embedded_with_env(
         mut l.exits,
         EmbedExit(
             block: check.NONE,
+            scalar: None,
             result: sig.result,
             scope: scope,
             loops: list.len(l.loops),
@@ -1937,7 +2106,10 @@ fn embedded_with_env(
     }
     res?
     let mut out: List[ir.ValueId] = ir.empty_list()
-    if exit.block != check.NONE {
+    if let Some((from, result)) = exit.scalar {
+        l.cur = Some(from)
+        ir.push(mut out, result)
+    } else if exit.block != check.NONE {
         jump(mut l, exit.block, out)
         l.cur = Some(exit.block)
         out = params_of(l, exit.block)

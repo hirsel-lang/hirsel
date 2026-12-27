@@ -2561,3 +2561,173 @@ fn record_simd_helpers_inline_in_release_loop() {
         assert(ran.result == Some([mask]) && ran.leaked == 0)
     }
 }
+
+@test
+fn inline_state_dispatch_and_link_walk_keep_effects_and_bounds() {
+    let source =
+        #|type State { links: List[Option[u64]], visits: u64 }
+        #|fn walk(mut s: State, start: Option[u64]) -> Option[u64] {
+        #|    let mut next = start
+        #|    while let Some(i) = next {
+        #|        s.visits += 1
+        #|        next = s.links[i]
+        #|    }
+        #|    Some(s.visits)
+        #|}
+        #|fn dispatch(mut s: State, i: u64) -> Option[u64] {
+        #|    let mut next: Option[u64] = None
+        #|    if i != 0 { next = Some(i) }
+        #|    walk(mut s, next)
+        #|}
+        #|fn run(mut s: State, n: u64) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. n { sum += option.unwrap(dispatch(mut s, i)) }
+        #|    sum + s.visits
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut s = State(links: [None, Some(0), Some(1)], visits: 0)
+        #|    run(mut s, 3)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    let run = view bodies[wf_fn_index(m, "run")]
+    assert(list.is_empty(calls_of(run, wf_fn_index(m, "dispatch"))))
+    assert(list.is_empty(calls_of(run, wf_fn_index(m, "walk"))))
+    wf_verify_direct(run)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([12u64]) && ran.leaked == 0)
+    let bad = rn_run(swap(source, "run(mut s, 3)", "run(mut s, 4)"))
+    assert(bad.result == None && bad.leaked == 0)
+
+    let wrapper =
+        #|fn route(mut s: State, i: u64) -> Option[u64] {
+        #|    let mut start: Option[u64] = None
+        #|    if i != 0 { start = Some(i) }
+        #|    dispatch(mut s, option.unwrap_or(start, 0))
+        #|}
+        #|
+    let deep = "\(wrapper)\(swap(source, "unwrap(dispatch(", "unwrap(route("))"
+    let (dm, dc, nested) = wf_lower(deep)
+    let loop_body = view nested[wf_fn_index(dm, "run")]
+    assert(list.is_empty(calls_of(loop_body, wf_fn_index(dm, "route"))))
+    assert(list.is_empty(calls_of(loop_body, wf_fn_index(dm, "dispatch"))))
+    assert(list.len(calls_of(loop_body, wf_fn_index(dm, "walk"))) == 1)
+    assert(rn_start(dc, nested).result == Some([12u64]))
+
+    let mut work = "s.visits += 1\n"
+    for _ in 0u64 .. 40 {
+        string.push(mut work, "        s.visits += 0\n")
+    }
+    let (lm, lc, large) = wf_lower(swap(source, "s.visits += 1", work))
+    let dispatch = view large[wf_fn_index(lm, "dispatch")]
+    assert(list.len(calls_of(dispatch, wf_fn_index(lm, "walk"))) == 1)
+    assert(rn_start(lc, large).result == Some([12u64]))
+}
+
+@test
+fn inline_state_calls_credit_marshalling_but_share_growth() {
+    let mut source =
+        #|type State { x: u64 }
+        #|fn advance(mut s: State, mask: u64) -> Option[u64] {
+        #|
+    for _ in 0u64 .. 24 {
+        string.push(mut source, "    s.x = int.wrapping_add(s.x ^ mask, 1)\n")
+    }
+    string.push(
+        mut source,
+        "    Some(s.x)\n}\nfn run(mut s: State, mask: u64) -> u64 {\n    let mut sum = 0u64\n",
+    )
+    for _ in 0u64 .. 16 {
+        string.push(mut source, "    sum += option.unwrap(advance(mut s, mask))\n")
+    }
+    let end =
+        #|    sum
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut s = State(x: 0)
+        #|    let sum = run(mut s, 2)
+        #|    sum + option.unwrap(advance(mut s, 2))
+        #|}
+        #|
+    string.push(mut source, end)
+    let (m, c, bodies) = wf_lower(source)
+    let run = view bodies[wf_fn_index(m, "run")]
+    let kept = calls_of(run, wf_fn_index(m, "advance"))
+    assert(!list.is_empty(kept) && list.len(kept) < 16)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([3672u64]) && ran.leaked == 0)
+}
+
+@test
+fn inline_with_live_owners_preserves_the_cleanup_chain() {
+    let program =
+        #|type State { out: Stdout, values: List[u8] }
+        #|fn at(i: u32) -> u64 noalloc { int.widen(i) }
+        #|fn value(xs: List[u8], i: u64) -> u64 noalloc { int.widen(xs[i]) }
+        #|fn read(mut s: State, i: u64) -> Option[u64] {
+        #|    let mut next: Option[u64] = None
+        #|    if i != 0 { next = Some(i) }
+        #|    let c = note(s.out, "c")
+        #|    Some(value(s.values, option.unwrap(next)))
+        #|}
+        #|fn probe(take a: Note, mut s: State, i: u32) -> u64 waits {
+        #|    let b = note(s.out, "b")
+        #|    let k = at(i)
+        #|    let n = value(s.values, 0)
+        #|    let x = option.unwrap(read(mut s, k))
+        #|    mark(s.out, "|")
+        #|    n + x
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut s = State(out: out, values: [17, 25])
+        #|    probe(note(out, "a"), mut s, 1)
+        #|}
+        #|
+    let source = "\(rn_note())\(program)"
+    let cases: List[
+        (String, Option[List[u64]], String),
+    ] = [("1", Some([42u64]), "c|ba"), ("0", None, "cba"), ("2", None, "cba")]
+    for (index, expected, order) in cases {
+        let (m, c, bodies) = wf_lower(swap(source, "mut s, 1)", "mut s, \(index))"))
+        let probe = view bodies[wf_fn_index(m, "probe")]
+        let ran = rn_start(c, bodies)
+        assert(ran.out == order && ran.result == expected && ran.leaked == 0)
+        for name in ["at", "value", "read"] {
+            if !list.is_empty(calls_of(probe, wf_fn_index(m, name))) {
+                fail("retained \(name) beside caller cleanup")
+            }
+        }
+        wf_verify_direct(probe)
+    }
+}
+
+@test
+fn inline_wide_record_reader_uses_its_borrowed_address() {
+    let source =
+        #|type Row {
+        #|    pads: (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),
+        #|    offset: u64,
+        #|    data: List[u64]
+        #|}
+        #|fn get(r: Row, i: u64) -> u64 noalloc { r.data[r.offset + i] }
+        #|fn sum(r: Row, n: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    for i in 0 .. n { total += get(r, i) }
+        #|    total
+        #|}
+        #|fn main() -> u64 {
+        #|    let r = Row(pads: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), offset: 1, data: [9, 17, 25])
+        #|    sum(r, 2)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    let sum = view bodies[wf_fn_index(m, "sum")]
+    assert(list.is_empty(calls_of(sum, wf_fn_index(m, "get"))))
+    let (slots, reads, _) = wf_stats(sum)
+    assert(slots < 16 && reads < 16)
+    wf_verify_direct(sum)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([42u64]) && ran.leaked == 0)
+    let bad = rn_run(swap(source, "sum(r, 2)", "sum(r, 3)"))
+    assert(bad.result == None && bad.leaked == 0)
+}
