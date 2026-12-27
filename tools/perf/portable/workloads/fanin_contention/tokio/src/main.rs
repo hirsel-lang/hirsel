@@ -140,46 +140,76 @@ async fn cancel(p: usize, n: usize) -> Run {
     r
 }
 
+async fn timer_producer(base: usize, announce: Sender<Sender<Instant>>) -> Run {
+    let count = 8;
+    let mut r = Run::new(4);
+    let (ready, mut started) = channel(count);
+    let mut jobs = Vec::with_capacity(count);
+    let (gate, mut start) = channel(1);
+    announce.send(gate).await.unwrap();
+    let deadline = start.recv().await.unwrap();
+    for i in 0..count {
+        let ready = ready.clone();
+        let id = base + i + 1;
+        jobs.push(tokio::spawn(async move {
+            let timer = sleep_until(deadline.into());
+            ready.send(0u64).await.unwrap();
+            timer.await;
+            (
+                id,
+                Instant::now()
+                    .checked_duration_since(deadline)
+                    .unwrap()
+                    .as_nanos() as u64,
+            )
+        }));
+    }
+    for _ in 0..count {
+        started.recv().await.unwrap();
+    }
+    for job in jobs.iter().step_by(2) {
+        job.abort();
+    }
+    for (i, job) in jobs.into_iter().enumerate().rev() {
+        if i % 2 == 0 {
+            assert!(job.await.unwrap_err().is_cancelled());
+            r.cancelled += 1;
+        } else {
+            let (id, late) = job.await.unwrap();
+            assert_eq!(id, base + i + 1);
+            r.sum += id as u64;
+            r.latency.push(late);
+            r.completed += 1;
+        }
+    }
+    r
+}
+
 async fn timers(p: usize, n: usize) -> Run {
-    let count = 8 * p;
-    let mut r = Run::new(count * n / 2);
+    let mut r = Run::new(4 * p * n);
     for wave in 0..n {
-        let (ready, mut started) = channel(count);
-        let mut jobs = Vec::with_capacity(count);
+        let (ready, mut started) = channel(p);
+        let mut jobs = Vec::with_capacity(p);
+        let mut gates = Vec::with_capacity(p);
+        for x in 0..p {
+            jobs.push(tokio::spawn(timer_producer(
+                8 * (wave * p + x),
+                ready.clone(),
+            )));
+        }
+        for _ in 0..p {
+            gates.push(started.recv().await.unwrap());
+        }
         let deadline = Instant::now() + Duration::from_millis(10);
-        for i in 0..count {
-            let ready = ready.clone();
-            let id = wave * count + i + 1;
-            jobs.push(tokio::spawn(async move {
-                let timer = sleep_until(deadline.into());
-                ready.send(0u64).await.unwrap();
-                timer.await;
-                (
-                    id,
-                    Instant::now()
-                        .checked_duration_since(deadline)
-                        .unwrap()
-                        .as_nanos() as u64,
-                )
-            }));
+        for gate in gates {
+            gate.send(deadline).await.unwrap();
         }
-        for _ in 0..count {
-            started.recv().await.unwrap();
-        }
-        for job in jobs.iter().step_by(2) {
-            job.abort();
-        }
-        for (i, job) in jobs.into_iter().enumerate().rev() {
-            if i % 2 == 0 {
-                assert!(job.await.unwrap_err().is_cancelled());
-                r.cancelled += 1;
-            } else {
-                let (id, late) = job.await.unwrap();
-                assert_eq!(id, wave * count + i + 1);
-                r.sum += id as u64;
-                r.latency.push(late);
-                r.completed += 1;
-            }
+        for job in jobs.into_iter().rev() {
+            let b = job.await.unwrap();
+            r.latency.extend(b.latency);
+            r.sum += b.sum;
+            r.cancelled += b.cancelled;
+            r.completed += b.completed + 1;
         }
     }
     r

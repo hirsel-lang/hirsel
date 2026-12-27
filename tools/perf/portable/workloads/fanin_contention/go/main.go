@@ -134,54 +134,82 @@ func cancel(p, n int) result {
 	return r
 }
 
-func timers(p, n int) result {
-	count := 8 * p
-	r := result{Latency: make([]uint64, 0, count*n/2)}
-	for wave := range n {
-		ready := make(chan uint64, count)
-		stop := make(chan struct{})
-		type wake struct{ id, late uint64 }
-		outcomes := make([]wake, count)
-		var jobs sync.WaitGroup
-		deadline := time.Now().Add(10 * time.Millisecond)
-		for i := range count {
-			jobs.Go(func() {
-				timer := time.NewTimer(time.Until(deadline))
-				ready <- 0
-				if i%2 == 0 {
-					select {
-					case <-stop:
-						timer.Stop()
-						return
-					case <-timer.C:
-						panic("missed timer cancellation")
-					}
-				}
-				<-timer.C
-				late := time.Since(deadline)
-				if late < 0 {
-					panic("early timer")
-				}
-				outcomes[i] = wake{uint64(wave*count + i + 1), uint64(late)}
-			})
-		}
-		for range count {
-			<-ready
-		}
-		close(stop)
-		jobs.Wait()
-		for i := count - 1; i >= 0; i-- {
-			w := outcomes[i]
+func timerProducer(base int, started chan<- chan time.Time) result {
+	const count = 8
+	r := result{Latency: make([]uint64, 0, 4)}
+	ready := make(chan uint64, count)
+	stop := make(chan struct{})
+	type wake struct{ id, late uint64 }
+	outcomes := make([]wake, count)
+	var jobs sync.WaitGroup
+	gate := make(chan time.Time, 1)
+	started <- gate
+	deadline := <-gate
+	for i := range count {
+		jobs.Go(func() {
+			timer := time.NewTimer(time.Until(deadline))
+			ready <- 0
 			if i%2 == 0 {
-				r.Cancelled++
-				continue
+				select {
+				case <-stop:
+					timer.Stop()
+					return
+				case <-timer.C:
+					panic("missed timer cancellation")
+				}
 			}
-			if w.id != uint64(wave*count+i+1) {
-				panic("wrong timer")
+			<-timer.C
+			late := time.Since(deadline)
+			if late < 0 {
+				panic("early timer")
 			}
-			r.Latency = append(r.Latency, w.late)
-			r.sum += w.id
-			r.Completed++
+			outcomes[i] = wake{uint64(base + i + 1), uint64(late)}
+		})
+	}
+	for range count {
+		<-ready
+	}
+	close(stop)
+	jobs.Wait()
+	for i := count - 1; i >= 0; i-- {
+		w := outcomes[i]
+		if i%2 == 0 {
+			r.Cancelled++
+			continue
+		}
+		if w.id != uint64(base+i+1) {
+			panic("wrong timer")
+		}
+		r.Latency = append(r.Latency, w.late)
+		r.sum += w.id
+		r.Completed++
+	}
+	return r
+}
+
+func timers(p, n int) result {
+	r := result{Latency: make([]uint64, 0, 4*p*n)}
+	for wave := range n {
+		started := make(chan chan time.Time, p)
+		gates := make([]chan time.Time, p)
+		batches := make([]result, p)
+		var jobs sync.WaitGroup
+		for x := range p {
+			jobs.Go(func() { batches[x] = timerProducer(8*(wave*p+x), started) })
+		}
+		for i := range p {
+			gates[i] = <-started
+		}
+		deadline := time.Now().Add(10 * time.Millisecond)
+		for _, gate := range gates {
+			gate <- deadline
+		}
+		jobs.Wait()
+		for _, b := range batches {
+			r.Latency = append(r.Latency, b.Latency...)
+			r.sum += b.sum
+			r.Cancelled += b.Cancelled
+			r.Completed += b.Completed + 1
 		}
 	}
 	return r

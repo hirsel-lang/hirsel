@@ -7,7 +7,7 @@ type Message: cross {
     sent: u64
 }
 
-type Run {
+type Run: cross {
     latency: List[u64],
     sum: u64,
     completed: u64,
@@ -92,8 +92,7 @@ fn blocked_receive(take ready: Client[u64]) waits {
     fail("receive completed on empty queue")
 }
 
-fn wait_timer(c: Clock, deadline: u64, id: u64, take ready: Client[u64]) -> (u64, u64) waits {
-    result.unwrap(conn.send(ready, 0u64))
+fn wait_timer(c: Clock, deadline: u64, id: u64) -> (u64, u64) waits {
     match host.wait_until(c, deadline) {
         Ok(()) => (id, host.mono_ns(c) - deadline),
         Error(Aborted) => {
@@ -104,7 +103,8 @@ fn wait_timer(c: Clock, deadline: u64, id: u64, take ready: Client[u64]) -> (u64
 }
 
 fn blocked_timer(c: Clock, take ready: Client[u64]) waits {
-    let _ = wait_timer(c, host.mono_ns(c) + 60000000000, 0, take ready)
+    result.unwrap(conn.send(ready, 0u64))
+    let _ = wait_timer(c, host.mono_ns(c) + 60000000000, 0)
     fail("long timer fired")
 }
 
@@ -174,42 +174,86 @@ fn cancel(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
     take r
 }
 
+// Exclude producer startup from the deadline. The coordinator releases all
+// producers with the same instant, then each manages its eight local waits.
+fn timer_child(c: Clock, deadline: u64, id: u64, take ready: Sender[u64]) -> (u64, u64) waits {
+    result.unwrap(channel.send(ready, 0u64))
+    wait_timer(c, deadline, id)
+}
+
+fn timer_producer(t: Tasks, c: Clock, base: u64, take ready: Client[Client[u64]]) -> Run waits {
+    let (release, start) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut jobs: List[Task[(u64, u64)]] = list.with_capacity(8)
+    let mut r = empty(4)
+    result.unwrap(conn.send(ready, take release))
+    let deadline = result.unwrap(conn.receive(start))
+    for i in 0u64 .. 8 {
+        list.push(
+            mut jobs,
+            task.spawn(t, bytes BUDGET, c, deadline, base + i + 1, channel.sender(tx), timer_child),
+        )
+    }
+    for _ in 0u64 .. 8 {
+        let _ = result.unwrap(channel.receive(rx))
+    }
+    for i in 0u64 .. 4 {
+        task.cancel(mut jobs[2 * i])
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        let i = list.len(jobs)
+        if i % 2 == 0 {
+            let Error(Cancelled(_)) = task.join(take job) else {
+                fail("missed timer cancellation")
+            }
+            r.cancelled += 1
+        } else {
+            let (id, late) = result.unwrap(task.join(take job))
+            if id != base + i + 1 {
+                fail("wrong timer")
+            }
+            list.push(mut r.latency, late)
+            r.sum += id
+            r.completed += 1
+        }
+    }
+    take r
+}
+
 fn timers(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
-    let count = 8 * p
-    let mut r = empty(count * n / 2)
+    let mut r = empty(4 * p * n)
     for wave in 0u64 .. n {
-        let (ready, started) = result.unwrap(conn.new::[u64](count, bytes 0))
-        let mut jobs: List[Task[(u64, u64)]] = list.with_capacity(count)
-        let deadline = host.mono_ns(c) + 10000000
-        for i in 0u64 .. count {
-            let id = wave * count + i + 1
+        let (ready, started) = result.unwrap(conn.new::[Client[u64]](p, bytes 0))
+        let mut jobs: List[Task[Run]] = list.with_capacity(p)
+        let mut gates: List[Client[u64]] = list.with_capacity(p)
+        for x in 0u64 .. p {
+            let base = 8 * (wave * p + x)
             list.push(
                 mut jobs,
-                task.spawn_unit(t, bytes BUDGET, c, deadline, id, conn.client(ready), wait_timer),
+                task.spawn_unit(
+                    t,
+                    bytes (10 * BUDGET),
+                    t,
+                    c,
+                    base,
+                    conn.client(ready),
+                    timer_producer,
+                ),
             )
         }
-        for _ in 0u64 .. count {
-            let _ = result.unwrap(conn.receive(started))
+        for _ in 0u64 .. p {
+            list.push(mut gates, result.unwrap(conn.receive(started)))
         }
-        for i in 0u64 .. count / 2 {
-            task.cancel(mut jobs[2 * i])
+        let deadline = host.mono_ns(c) + 10000000
+        for gate in gates {
+            result.unwrap(conn.send(gate, deadline))
         }
         while let Some(take job) = list.pop(mut jobs) {
-            let index = list.len(jobs)
-            if index % 2 == 0 {
-                let Error(Cancelled(_)) = task.join(take job) else {
-                    fail("missed timer cancellation")
-                }
-                r.cancelled += 1
-            } else {
-                let (id, late) = result.unwrap(task.join(take job))
-                if id != wave * count + index + 1 {
-                    fail("wrong timer")
-                }
-                list.push(mut r.latency, late)
-                r.sum += id
-                r.completed += 1
-            }
+            let batch = result.unwrap(task.join(take job))
+            list.extend(mut r.latency, batch.latency)
+            r.sum += batch.sum
+            r.cancelled += batch.cancelled
+            r.completed += batch.completed + 1
         }
     }
     take r

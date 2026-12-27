@@ -35,7 +35,9 @@ three times for measurement. The runner rotates the starting engine.
   4,096 accepted messages through drain, including cancellation and join.
   Dropped counts pending offers. Accepted sends must all arrive in order.
 * **timers** gives each of p producers eight timer tasks per wave. All target
-  the same absolute monotonic deadline 10 ms after the wave starts. Cancel
+  the same absolute monotonic deadline 10 ms after all p producers report
+  ready. Each producer spawns eight local tasks in its Hirsel unit or eight
+  Tokio tasks or goroutines in the shared pool. Cancel
   odd IDs, join all tasks and record the 1,024 surviving timers' wake lateness
   relative to the deadline. The programmed wait is included in throughput.
   Tokio rounds timers to its clock tick. Go arms relative timers from
@@ -73,10 +75,10 @@ manifest constants.
 |---|---:|---:|---:|---:|
 | fanout | k(k+1)/2 | p | 0 | 0 |
 | cancel | 10k² | 0 | 3k | k |
-| timers | 4k(4k+1) | 4k | 4k | 0 |
+| timers | 4k(4k+1) | 5k | 4k | 0 |
 | reply | k(k+1)/2 + 3k | p+3 | 0 | 0 |
 
 For cancel, the four accepted IDs in group j sum to 20j+10 for j from 0 to
-k−1. For timers, the surviving IDs are 2,4,…,8k. Smoke runs each family at
+k−1. For timers, the surviving IDs are 2,4,…,8k and k producers also join. Smoke runs each family at
 p = 1,4,16,64 with 16 messages per producer or one wave and checks all 16
 digests separately.
