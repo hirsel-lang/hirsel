@@ -1936,7 +1936,9 @@ type PortableMetric {
     cycles: u64,
     branch_misses: Option[u64],
     cache_misses: Option[u64],
-    samples: u64
+    samples: u64,
+    cycle_rounds: List[f64],
+    instruction_rounds: List[f64]
 }
 
 type PortableProfileRow {
@@ -1945,9 +1947,17 @@ type PortableProfileRow {
     period: u64
 }
 
-type PortableProfile {
-    samples: u64,
+/// One event's functions, by the period and samples spent in each function itself.
+type PortableRanking {
+    period: u64,
     rows: List[PortableProfileRow]
+}
+
+type PortableProfile {
+    row: String,
+    samples: u64,
+    cycles: PortableRanking,
+    instructions: Option[PortableRanking]
 }
 
 pub fn portable_path_prefix() -> String {
@@ -1974,6 +1984,36 @@ fn portable_metric_value[in r](row: std.json.Json in r, prefix: String) -> Optio
         }
     }
     None
+}
+
+fn portable_metric_rounds[in r](row: std.json.Json in r, prefix: String) -> List[f64] {
+    let mut out: List[f64] = []
+    let Ok(metrics) = std.json.array_field(row, "metrics") else {
+        return out
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(metrics), 0u64) {
+        let Some(metric) = std.json.array_get(metrics, i) else {
+            continue
+        }
+        let Ok(name) = std.json.text_field(metric, "name") else {
+            continue
+        }
+        if !string.starts_with(name, prefix) {
+            continue
+        }
+        let Ok(values) = std.json.array_field(metric, "samples") else {
+            continue
+        }
+        for k in 0u64 .. option.unwrap_or(std.json.array_len(values), 0u64) {
+            if let Some(value) = std.json.array_get(values, k) {
+                if let Some(x) = std.json.as_f64(value) {
+                    list.push(mut out, x)
+                }
+            }
+        }
+        return out
+    }
+    out
 }
 
 fn portable_counter[in r](row: std.json.Json in r, field: String, prefix: String) -> Option[u64] {
@@ -2074,41 +2114,169 @@ fn json_u64[in r](x: std.json.Json in r, field: String) -> Option[u64] {
     result.ok(int.parse_uint(s, 10))
 }
 
+// The profiler counts a sample for every function on its stack, but splits periods by the function
+// that ran. A function's own samples are therefore its part of the period.
+fn portable_ranking[in r](doc: std.json.Json in r) -> Result[PortableRanking, String] {
+    if std.json.text_field(doc, "exit_class") != Ok(string.from("ok")) {
+        return Error("portable profile did not complete successfully")
+    }
+    let held = std.json.pointer(doc, "/result/result") ?=> |_| "portable profile has no result"
+    let rows = std.json.array_field(held, "rows") ?=> |_| "portable profile has no rows"
+    let mut samples = 0u64
+    let mut period = 0u64
+    if let Some(total) = std.json.pointer(held, "/coverage/total") {
+        samples = option.unwrap_or(json_u64(total, "samples"), 0u64)
+        period = option.unwrap_or(json_u64(total, "period"), 0u64)
+    }
+    let mut out: List[PortableProfileRow] = list.new()
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+        let Some(row) = std.json.array_get(rows, i) else {
+            continue
+        }
+        let function = std.json.text_field(row, "function")
+            ?=> |_| "portable profile row has no function"
+        let own = json_u64(row, "self_total") ?=> |_| "portable profile row has no period"
+        if own == 0u64 {
+            continue
+        }
+        if own > period || samples == 0u64 {
+            return Error("portable profile row exceeds its total")
+        }
+        let part: f64 = float.from_int(own) / float.from_int(period) * float.from_int(samples)
+        let near = result.unwrap_or(float.to_int(float.round(part)), 0u64)
+        list.push(
+            mut out,
+            PortableProfileRow(
+                function: function,
+                samples: order.max(1u64, order.min(near, samples)),
+                period: own,
+            ),
+        )
+    }
+    Ok(PortableRanking(period: period, rows: take out))
+}
+
 fn parse_portable_profile(raw: String) -> Result[PortableProfile, String] {
     region r {
         let doc = std.json.parse(r, raw) ?=> |_| "portable profile JSON is invalid"
-        if std.json.text_field(doc, "exit_class") != Ok(string.from("ok")) {
-            return Error("portable profile did not complete successfully")
-        }
-        let quality = std.json.pointer(doc, "/result/quality")
+        let row = std.json.text_field(doc, "row") ?=> |_| "portable profile names no row"
+        let cycles = std.json.field(doc, "cycles") ?=> |_| "portable profile has no cycles"
+        let quality = std.json.pointer(cycles, "/result/quality")
             ?=> |_| "portable profile has no quality"
-        let result = std.json.pointer(doc, "/result/result")
-            ?=> |_| "portable profile has no result"
         let samples = json_u64(quality, "samples_total")
             ?=> |_| "portable profile has no sample count"
-        let rows = std.json.array_field(result, "rows") ?=> |_| "portable profile has no rows"
-        let mut out: List[PortableProfileRow] = list.new()
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
-            let Some(row) = std.json.array_get(rows, i) else {
-                continue
-            }
-            let function = std.json.text_field(row, "function")
-                ?=> |_| "portable profile row has no function"
-            let count = json_u64(row, "sample_count")
-                ?=> |_| "portable profile row has no sample count"
-            let period = option.unwrap_or(json_u64(row, "self_total"), 0u64)
-            if count > 0u64 {
-                list.push(
-                    mut out,
-                    PortableProfileRow(function: function, samples: count, period: period),
-                )
-            }
-        }
         if samples == 0u64 {
             return Error("portable profile has no PMU samples")
         }
-        Ok(PortableProfile(samples: samples, rows: take out))
+        let instructions = match std.json.field(doc, "instructions") {
+            Some(held) => result.ok(portable_ranking(held)),
+            None => None,
+        }
+        Ok(PortableProfile(
+            row: row,
+            samples: samples,
+            cycles: portable_ranking(cycles)?,
+            instructions: take instructions,
+        ))
     }
+}
+
+/// The peer ratio of one row from its rounds. The runner takes a sample of every engine in each
+/// round, so round k of one engine pairs with round k of the other.
+pub fn paired_rounds(
+    cycles: List[f64],
+    peer_cycles: List[f64],
+    instructions: List[f64],
+    peer_instructions: List[f64],
+) -> Option[model.mine.PairedEstimate] {
+    let n = list.len(cycles)
+    if n < MIN_INTERLEAVED_ROUNDS
+        || list.len(peer_cycles) != n
+        || list.len(instructions) != n
+        || list.len(peer_instructions) != n {
+        return None
+    }
+    let mut cycle_ratios: List[f64] = []
+    let mut insn_ratios: List[f64] = []
+    for k in 0u64 .. n {
+        if peer_cycles[k] <= 0.0 || peer_instructions[k] <= 0.0 {
+            return None
+        }
+        list.push(mut cycle_ratios, cycles[k] / peer_cycles[k])
+        list.push(mut insn_ratios, instructions[k] / peer_instructions[k])
+    }
+    let (ratio, spread) = paired_ratio_mad(cycle_ratios)?
+    let insn_ratio = median_f64(insn_ratios)?
+    Some(paired_estimate(n, insn_ratio, ratio, spread))
+}
+
+fn paired_estimate(
+    rounds: u64,
+    insn_ratio: f64,
+    cycle_ratio: f64,
+    spread: f64,
+) -> model.mine.PairedEstimate {
+    let low = cycle_ratio * (1.0 - spread)
+    model.mine.PairedEstimate(
+        rounds: rounds,
+        instructions_ratio: insn_ratio,
+        cycles_ratio: cycle_ratio,
+        cycles_low: if low < 0.000001 {
+            0.000001
+        } else {
+            low
+        },
+        cycles_high: cycle_ratio * (1.0 + spread),
+    )
+}
+
+fn portable_pair(rows: List[PortableMetric], row: String) -> Option[model.mine.PairedEstimate] {
+    let own = list.position(
+        rows,
+        fn(x: PortableMetric) -> bool {
+            x.row == row && x.engine == "hirsel"
+        },
+    )?
+    let peer = list.position(
+        rows,
+        fn(x: PortableMetric) -> bool {
+            x.row == row && x.engine != "hirsel"
+        },
+    )?
+    paired_rounds(
+        rows[own].cycle_rounds,
+        rows[peer].cycle_rounds,
+        rows[own].instruction_rounds,
+        rows[peer].instruction_rounds,
+    )
+}
+
+fn portable_findings(
+    candidate: model.mine.WorkloadReceipt,
+    paired: Option[model.mine.PairedEstimate],
+    ranking: PortableRanking,
+    event: model.mine.CostEvent,
+) -> List[model.mine.JoinedFinding] {
+    let mut out: List[model.mine.JoinedFinding] = []
+    for row in ranking.rows {
+        let mut f = model.mine.make_joined(
+            candidate,
+            row.function,
+            None,
+            model.mine.no_structural_summary(),
+            row.samples,
+            row.period,
+            ranking.period,
+            true,
+        )
+        f.paired = clone(paired)
+        if event == Instructions {
+            f.insn_share = f.cycle_share
+            f.cycle_share = None
+        }
+        list.push(mut out, take f)
+    }
+    out
 }
 
 pub fn portable_profile_samples(raw: String) -> Option[u64] {
@@ -2121,12 +2289,17 @@ pub fn portable_profile_samples(raw: String) -> Option[u64] {
     }
 }
 
-pub fn portable_profile_finding_count(raw: String) -> Result[u64, String] {
+/// Each function of a saved profile's cycles ranking, with its own samples.
+pub fn portable_profile_functions(raw: String) -> Result[List[(String, u64)], String] {
     let Some(json) = mine_portable_profile_json(raw) else {
         return Error("portable profile marker is missing")
     }
     let profile = parse_portable_profile(json)?
-    Ok(list.len(profile.rows))
+    let mut out: List[(String, u64)] = []
+    for row in profile.cycles.rows {
+        list.push(mut out, (clone(row.function), row.samples))
+    }
+    Ok(take out)
 }
 
 fn mine_portable_metrics(
@@ -2182,6 +2355,8 @@ fn mine_portable_metrics(
                     branch_misses: portable_counter(row, "raw_branch_misses", "branch_misses_per_"),
                     cache_misses: portable_counter(row, "raw_cache_misses", "cache_misses_per_"),
                     samples: portable_metric_samples(row),
+                    cycle_rounds: portable_metric_rounds(row, "cycles_per_"),
+                    instruction_rounds: portable_metric_rounds(row, "instructions_per_"),
                 ),
             )
         }
@@ -2400,30 +2575,18 @@ fn mine_portable_receipt(
                 let Some(candidate) = clone(r.candidate) else {
                     return Error("portable candidate receipt disappeared")
                 }
-                let mut total_period = 0u64
-                for i in 0u64 .. list.len(profile.rows) {
-                    let Some(sum) = int.checked_add(total_period, profile.rows[i].period) else {
-                        return Error("portable profile period overflow")
-                    }
-                    total_period = sum
-                }
-                if total_period == 0u64 {
-                    total_period = profile.samples
-                }
-                for row in profile.rows {
+                let paired = portable_pair(rows, profile.row)
+                if option.is_none(paired) && !list.is_empty(profile.cycles.rows) {
                     list.push(
-                        mut r.findings,
-                        model.mine.make_joined(
-                            clone(candidate),
-                            row.function,
-                            None,
-                            model.mine.no_structural_summary(),
-                            row.samples,
-                            row.period,
-                            total_period,
-                            true,
-                        ),
+                        mut r
+                            .diagnostics, "\(profile.row) has no peer ratio: it needs \(MIN_INTERLEAVED_ROUNDS) paired rounds",
                     )
+                }
+                r.findings = portable_findings(candidate, paired, profile.cycles, Cycles)
+                if let Some(ranking) = profile.instructions {
+                    for f in portable_findings(candidate, paired, ranking, Instructions) {
+                        list.push(mut r.findings, clone(f))
+                    }
                 }
                 list.push(
                     mut r.observations,
@@ -2435,7 +2598,7 @@ fn mine_portable_receipt(
                 )
                 list.push(
                     mut r.diagnostics,
-                    if list.is_empty(profile.rows) {
+                    if list.is_empty(profile.cycles.rows) {
                         "portable PMU profile ranks no functions: \(profile.samples) samples are too few"
                     } else {
                         "portable runner completed PMU profile"
@@ -2681,23 +2844,14 @@ fn analyze_mine(
     let mut comparison = model.mine.compare_peer(b, peer)
     if let Some(timing) = clone(r.timing) {
         if timing.cycles_qualification == Qualified && timing.rounds > 0u64 {
-            let spread = timing.relative_mad
-            let raw_low = timing.median_cycle_ratio * (1.0 - spread)
-            let low = if raw_low < 0.000001 {
-                0.000001
-            } else {
-                raw_low
-            }
-            let high = timing.median_cycle_ratio * (1.0 + spread)
             comparison = model.mine.compare_paired(
                 b,
                 peer,
-                model.mine.PairedEstimate(
-                    rounds: timing.rounds,
-                    instructions_ratio: timing.median_insn_ratio,
-                    cycles_ratio: timing.median_cycle_ratio,
-                    cycles_low: low,
-                    cycles_high: high,
+                paired_estimate(
+                    timing.rounds,
+                    timing.median_insn_ratio,
+                    timing.median_cycle_ratio,
+                    timing.relative_mad,
                 ),
             )
                 ?=> |e| "paired timing: \(e)"

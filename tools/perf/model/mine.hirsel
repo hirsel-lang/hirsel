@@ -631,7 +631,41 @@ pub type VeinKey: codec + key {
     reason: String
 }
 
-fn vein_key(f: JoinedFinding) -> VeinKey {
+/// How many functions of one app's cycles profile get a vein by name.
+const HOT_FUNCTIONS: u64 = 3u64
+
+/// The functions that lead some app's cycles profile and have no remark to name their cost.
+fn hot_functions(findings: List[JoinedFinding]) -> Map[String, bool] {
+    let mut by_app: List[(String, u64, String)] = []
+    for f in findings {
+        if option.is_some(f.remark)
+            || f.site_id == ""
+            || score_key(f.cycle_share) == score_key(None) {
+            continue
+        }
+        list.push(
+            mut by_app,
+            (clone(f.workload_id), int.U64_MAX - score_key(f.cycle_share), clone(f.function)),
+        )
+    }
+    list.sort_ordered(mut by_app)
+    let mut out: Map[String, bool] = map.new()
+    let mut app = ""
+    let mut taken = 0u64
+    for (id, _, function) in by_app {
+        if id != app {
+            app = clone(id)
+            taken = 0u64
+        }
+        if taken < HOT_FUNCTIONS {
+            taken += 1u64
+            map.put(mut out, clone(function), true)
+        }
+    }
+    out
+}
+
+fn vein_key(f: JoinedFinding, hot: Map[String, bool]) -> VeinKey {
     let kind: VeinKind = if f.omitted || f.samples == 0 {
         Omitted
     } else if undersampled(f) {
@@ -644,14 +678,32 @@ fn vein_key(f: JoinedFinding) -> VeinKey {
     if let Some(r) = f.remark {
         return VeinKey(kind: kind, pass: clone(r.key.pass), reason: clone(r.key.reason))
     }
-    VeinKey(kind: kind, pass: "", reason: "")
+    if f.site_id == "" {
+        return VeinKey(kind: kind, pass: "unattributed", reason: clone(f.function))
+    }
+    VeinKey(
+        kind: kind,
+        pass: "function",
+        reason: if map.contains(hot, f.function) {
+            clone(f.function)
+        } else {
+            "all others"
+        },
+    )
 }
 
 pub type Owner: codec + key = Compiler | Stdlib | Runtime | App
 
 fn owner_of(f: JoinedFinding) -> Owner {
     let Some(r) = f.remark else {
-        return App
+        // A program's own functions are named by package path. The runtime's are bare symbols.
+        return if string.starts_with(f.function, "std@") {
+            Stdlib
+        } else if f.site_id != "" && !string.contains(f.function, "/") {
+            Runtime
+        } else {
+            App
+        }
     }
     let file = string.trim(r.key.file)
     if string.contains(file, "/std/")
@@ -772,7 +824,7 @@ fn prefer(a: JoinedFinding, b: JoinedFinding) -> bool {
     order.compare(measurement.json(a), measurement.json(b)) == Less
 }
 
-fn sites(findings: List[JoinedFinding]) -> List[JoinedFinding] {
+fn sites(findings: List[JoinedFinding]) -> List[(VeinKey, JoinedFinding)] {
     let mut best: Map[Location, u64] = map.new()
     for i in 0u64 .. list.len(findings) {
         let f = view findings[i]
@@ -787,15 +839,20 @@ fn sites(findings: List[JoinedFinding]) -> List[JoinedFinding] {
         }
         map.put(mut best, take key, i)
     }
+    let mut kept: List[JoinedFinding] = []
+    for (_, i) in best {
+        list.push(mut kept, clone(findings[i]))
+    }
+    let hot = hot_functions(kept)
     let mut ordered: List[(String, String, String, Location, u64)] = []
     for (loc, i) in best {
-        let k = vein_key(findings[i])
+        let k = vein_key(findings[i], hot)
         list.push(mut ordered, (kind_name(k.kind), clone(k.pass), clone(k.reason), clone(loc), i))
     }
     list.sort_ordered(mut ordered)
-    let mut out: List[JoinedFinding] = []
+    let mut out: List[(VeinKey, JoinedFinding)] = []
     for (_, _, _, _, i) in ordered {
-        list.push(mut out, clone(findings[i]))
+        list.push(mut out, (vein_key(findings[i], hot), clone(findings[i])))
     }
     out
 }
@@ -819,16 +876,51 @@ fn rank_order(a: Vein, b: Vein) -> Order {
     )
 }
 
+/// The cycles samples of a vein, or its instructions samples when it has no others. One run can
+/// record both, and adding them would count its time twice.
+fn sample_count(v: Vein) -> u64 {
+    let mut cycles = 0u64
+    let mut instructions = 0u64
+    for f in v.findings {
+        if option.is_some(f.insn_share) {
+            instructions = int.saturating_add(instructions, f.samples)
+        } else {
+            cycles = int.saturating_add(cycles, f.samples)
+        }
+    }
+    if cycles > 0u64 {
+        cycles
+    } else {
+        instructions
+    }
+}
+
+fn part(share: Option[f64], apps: u64) -> Option[f64] {
+    let Some(x) = share else {
+        return None
+    }
+    Some(x / float.from_int(apps))
+}
+
+/// Groups findings by cause. A vein's shares are of all profiled apps together, each app weighing
+/// the same, so no share passes 1 however many apps the vein touches.
 pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
     let mut out: List[Vein] = []
-    for f in sites(findings) {
-        let key = vein_key(f)
+    let mut cycle_apps: Map[String, bool] = map.new()
+    let mut insn_apps: Map[String, bool] = map.new()
+    for (key, f) in sites(findings) {
+        if option.is_some(f.cycle_share) {
+            map.put(mut cycle_apps, clone(f.workload_id), true)
+        }
+        if option.is_some(f.insn_share) {
+            map.put(mut insn_apps, clone(f.workload_id), true)
+        }
         let n = list.len(out)
         if n == 0 || out[n - 1].key != key {
             list.push(
                 mut out,
                 Vein(
-                    key: take key,
+                    key: clone(key),
                     findings: [],
                     distinct_apps: 0,
                     sample_count: 0,
@@ -844,11 +936,16 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
         if count == 0 || out[i].findings[count - 1].workload_id != f.workload_id {
             out[i].distinct_apps += 1
         }
-        out[i].sample_count = int.saturating_add(out[i].sample_count, f.samples)
         out[i].cycle_share = add_share(out[i].cycle_share, f.cycle_share)
         out[i].insn_share = add_share(out[i].insn_share, f.insn_share)
         out[i].leverage_score = add_share(out[i].leverage_score, contribution(f))
         list.push(mut out[i].findings, clone(f))
+    }
+    for i in 0u64 .. list.len(out) {
+        out[i].sample_count = sample_count(out[i])
+        out[i].cycle_share = part(out[i].cycle_share, map.len(cycle_apps))
+        out[i].insn_share = part(out[i].insn_share, map.len(insn_apps))
+        out[i].leverage_score = part(out[i].leverage_score, map.len(cycle_apps))
     }
     list.sort_stable(mut out, rank_order)
     out
@@ -971,6 +1068,10 @@ fn report(veins: List[Vein], details: bool) -> String {
     } else {
         "# Latest mining summary\n\n"
     }
+    string.push(
+        mut out,
+        "Shares are of all profiled apps together, each app weighing the same. Paired leverage is the part of those cycles spent above the peer.\n\n",
+    )
     string.push(
         mut out,
         "| Kind | Pass | Reason | Owner | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---|---:|---:|---:|---:|---:|\n",
