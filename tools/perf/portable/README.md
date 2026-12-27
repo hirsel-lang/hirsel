@@ -150,6 +150,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |
+| `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |
 | `sat` | A CDCL SAT solver that takes the same search steps as MiniSat 2.2, on random, pigeonhole, multiplier, colouring and planning formulas |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |

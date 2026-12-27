@@ -1,0 +1,200 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    if dir != "" {
+        perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", command)?
+    }
+    Ok(())
+}
+
+fn record(mut slots: List[u64], span: Option[regex.Match]) {
+    match span {
+        Some(m) => {
+            list.push(mut slots, m.start)
+            list.push(mut slots, m.end)
+        },
+        None => {
+            list.push(mut slots, 0xffffffffffffffff)
+            list.push(mut slots, 0xffffffffffffffff)
+        },
+    }
+}
+
+fn search(
+    re: regex.Regex,
+    mut cache: regex.Cache,
+    mut groups: regex.Groups,
+    text: String,
+    captures: bool,
+    passes: u64,
+    mut slots: List[u64],
+) -> u64 {
+    let mut count = 0u64
+    for _ in 0u64 .. passes {
+        let mut at = 0u64
+        loop {
+            if captures {
+                if !regex.captures(re, mut cache, text, at, mut groups) {
+                    break
+                }
+                for i in 0u64 .. regex.group_len(re) {
+                    record(mut slots, regex.group(groups, i))
+                }
+                at = option.unwrap(regex.group(groups, 0)).end
+            } else {
+                let Some(span) = regex.find(re, mut cache, text, at) else {
+                    break
+                }
+                record(mut slots, Some(span))
+                at = span.end
+            }
+            count += 1
+        }
+    }
+    count
+}
+
+fn backtrack(
+    re: regex.backtrack.Regex,
+    mut scratch: regex.backtrack.Scratch,
+    data: Bytes,
+    passes: u64,
+    mut slots: List[u64],
+) -> Result[u64, String] {
+    let mut count = 0u64
+    for _ in 0u64 .. passes {
+        let mut at = 0u64
+        loop {
+            match regex.backtrack.find(re, mut scratch, data, at, regex.backtrack.DEFAULT_STEPS) {
+                NotFound => break,
+                StepLimit | MemoryLimit => return Error("backtracking limit reached"),
+                Found(span) => {
+                    for i in 0u64 .. regex.backtrack.group_len(re) {
+                        record(mut slots, regex.backtrack.group(scratch, i))
+                    }
+                    at = span.end
+                    count += 1
+                },
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing engine")
+    }
+    let Some(id) = args.get(argv, 1) else {
+        return Error("missing corpus")
+    }
+    let Some(n) = args.get(argv, 2) else {
+        return Error("missing passes")
+    }
+    let passes: u64 = int.parse(n) ?=> |_| string.from("bad passes")
+    if passes == 0 {
+        return Error("bad passes")
+    }
+    let mut dir = string.new()
+    if let Some(path) = args.get(argv, 3) {
+        if result.is_ok(std.dir.stat(d, "\(path)/perf.ctl")) {
+            dir = clone(path)
+        }
+    }
+    let mut pattern = string.new()
+    let mut text = string.new()
+    std.file.read_string(d, mut pattern, "\(id).re") ?=> |_| string.from("cannot read pattern")
+    std.file.read_string(d, mut text, "\(id).txt") ?=> |_| string.from("cannot read text")
+    let mut slots: List[u64] = list.with_capacity(262144)
+    let mut count = 0u64
+    let mut ns = 0u64
+    let mut units = list.len(string.as_bytes(text)) * passes
+    if mode == "pcre" {
+        let options = regex.backtrack.Options(
+            syntax: regex.backtrack.Pcre,
+            ignore_case: false,
+            newline: false,
+        )
+        let re = regex.backtrack.new(pattern, options) ?=> |_| string.from("backtrack compile")
+        let mut scratch = regex.backtrack.scratch(re, regex.backtrack.DEFAULT_BYTES)
+        toggle(d, dir, "enable\n")?
+        let start = host.mono_ns(c)
+        count = backtrack(re, mut scratch, string.as_bytes(text), passes, mut slots)?
+        ns = host.mono_ns(c) - start
+        toggle(d, dir, "disable\n")?
+    } else if mode == "compile" {
+        units = passes
+        toggle(d, dir, "enable\n")?
+        let start = host.mono_ns(c)
+        let mut re = regex.new(pattern) ?=> |_| string.from("compile")
+        for _ in 1u64 .. passes {
+            re = regex.new(pattern) ?=> |_| string.from("compile")
+        }
+        ns = host.mono_ns(c) - start
+        toggle(d, dir, "disable\n")?
+        let mut cache = regex.cache(re)
+        let mut groups = regex.groups(re)
+        count = search(re, mut cache, mut groups, text, false, 1, mut slots)
+    } else {
+        let re = regex.new(pattern) ?=> |_| string.from("compile")
+        let mut cache = if mode == "dfa" {
+            regex.cache_with_budget(re, 262144)
+        } else {
+            regex.cache(re)
+        }
+        let mut groups = regex.groups(re)
+        toggle(d, dir, "enable\n")?
+        let start = host.mono_ns(c)
+        count = search(re, mut cache, mut groups, text, mode == "pike", passes, mut slots)
+        ns = host.mono_ns(c) - start
+        toggle(d, dir, "disable\n")?
+    }
+    let mut digest = 14695981039346656037u64
+    for v in slots {
+        digest = int.wrapping_mul(digest ^ v, 1099511628211)
+    }
+    let size = list.len(slots)
+    stdout.write(
+        out, "{\"matches\":\(count),\"slots\":\(size),\"hash\":\"\(digest)\",\"units\":\(units),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
