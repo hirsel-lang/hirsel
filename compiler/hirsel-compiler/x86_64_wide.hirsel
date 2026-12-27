@@ -61,15 +61,20 @@ type WideSink =
     | WideKeep(u64, u64)
     // Every lane's sign bit, in the word register two half masks were joined in.
     | WideMask(machine.PackOp, u8, u64, u64)
+    // Whether any bit of a pair is set, in the zero flag alone. The word register is free.
+    | WideAny(u8, u64, u64)
 
-// Two half masks joined at event `at`, and the events that made them.
+// Two half masks joined at event `at`, and the events that made them. Without a shift they are the
+// two words of one half, joined to see whether any of its bits is set.
 type WideMasks: plain {
     at: u64,
     low: u64,
     high: u64,
-    shift: u64,
+    shift: Option[u64],
     dst: u8,
     op: machine.PackOp,
+    // Whether something reads the flags of the join.
+    read: bool,
 }
 
 type WideExit {
@@ -432,15 +437,33 @@ fn wide_again(w: WideLoop, paid: Option[u64]) -> bool {
     n - e <= WIDE_AGAIN
 }
 
-// The half masks joined at event `e`: both come from one operation, and nothing else sees them or
-// the flags of the join.
+// Whether everything that reads the flags of `ops[j]` asks only whether its result is zero.
+fn wide_zero(ops: List[machine.Op], j: u64) -> bool {
+    for k in j + 1 .. list.len(ops) {
+        if let machine.Select(cond: c, ..)
+            | machine.SetBit(cond: c, ..)
+            | machine.Branch(cond: c, ..) = ops[k] {
+            if c != machine.Equal && c != machine.NonZero {
+                return false
+            }
+        } else if let machine.Shift(..) = ops[k] {
+            // A count of zero leaves the flags as they were.
+            continue
+        } else if sets_flags(ops[k]) {
+            return true
+        }
+    }
+    true
+}
+
+// The half masks, or the two words of one half, joined at event `e`. Nothing else sees them.
 fn wide_mask(p: machine.Plan, w: WideLoop, ins: List[u64], e: u64) -> Option[WideMasks] {
     let (at, WideRun(machine.Arith(op: machine.Or, dst: d, src: s))) = view w.events[e] else {
         return None
     }
     let mut tail = no_live_tail()
-    if live_at(p, ins, mut tail, at.block, at.op + 1) & reg_bit(s) != 0
-        || !flags_dead(p.blocks[at.block].ops, at.op) {
+    let live = live_at(p, ins, mut tail, at.block, at.op + 1)
+    if live & reg_bit(s) != 0 {
         return None
     }
     let mut packs: List[(u64, machine.PackOp, u8)] = []
@@ -455,7 +478,8 @@ fn wide_mask(p: machine.Plan, w: WideLoop, ins: List[u64], e: u64) -> Option[Wid
             return None
         }
         if let machine.Pack(op: op, dst: r, ..) = o && r < 16 {
-            if r != d && r != s || !machine.pack_masks(op) {
+            if r != d && r != s
+                || !machine.pack_masks(op) && op != machine.PackLow && op != machine.PackHigh {
                 return None
             }
             list.push(mut packs, (i, op, r))
@@ -473,9 +497,29 @@ fn wide_mask(p: machine.Plan, w: WideLoop, ins: List[u64], e: u64) -> Option[Wid
             return None
         }
     }
-    let (at_shift, high, n) = shift?
     let (first, op, r) = packs[0]
     let (second, other, q) = packs[1]
+    if !machine.pack_masks(op) {
+        let ops = view p.blocks[at.block].ops
+        if op == other
+            || machine.pack_masks(other)
+            || r == q
+            || shift != None
+            || live & reg_bit(d) != 0
+            || !wide_zero(ops, at.op) {
+            return None
+        }
+        return Some(WideMasks(
+            at: e,
+            low: second,
+            high: first,
+            shift: None,
+            dst: d,
+            op: machine.PackOr,
+            read: false,
+        ))
+    }
+    let (at_shift, high, n) = shift?
     let (inputs, _) = machine.pack_inputs(op)
     if op != other || r == q || inputs != 1 || int.widen(n) != wide_signs(op) {
         return None
@@ -488,7 +532,8 @@ fn wide_mask(p: machine.Plan, w: WideLoop, ins: List[u64], e: u64) -> Option[Wid
     if at_shift < hi {
         return None
     }
-    Some(WideMasks(at: e, low: lo, high: hi, shift: at_shift, dst: d, op: op))
+    let read = !flags_dead(p.blocks[at.block].ops, at.op)
+    Some(WideMasks(at: e, low: lo, high: hi, shift: Some(at_shift), dst: d, op: op, read: read))
 }
 
 fn wide_half(mut w: WideLoop, h: WideHalf, at: u64) -> u64 {
@@ -785,7 +830,13 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool]) -> Option[()] {
             if m.at == e {
                 let lo = ir.map_get(signs, m.low)?
                 let hi = ir.map_get(signs, m.high)?
-                list.push(mut w.sinks, (e, WideMask(m.op, m.dst, lo, hi)))
+                if m.shift != None {
+                    list.push(mut w.sinks, (e, WideMask(m.op, m.dst, lo, hi)))
+                } else if let OpHalf(machine.PackOr, _, l, h) = w.halves[lo] && lo == hi {
+                    list.push(mut w.sinks, (e, WideAny(m.dst, l, h)))
+                } else {
+                    return None
+                }
             }
         }
         if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
@@ -905,11 +956,22 @@ fn wide_signs(op: machine.PackOp) -> u64 {
 
 fn wide_joins(w: WideLoop, e: u64) -> bool {
     for m in view w.masks {
-        if m.at == e || m.shift == e {
+        if m.at == e || m.shift == Some(e) {
             return true
         }
     }
     false
+}
+
+// The word register joined at event `e` whose flags something reads. The mask is zero-extended, so
+// a 64-bit `test` of it sets every flag as the 64-bit `or` of its halves did.
+fn wide_tested(w: WideLoop, e: u64) -> Option[u8] {
+    for m in view w.masks {
+        if m.at == e && m.read {
+            return Some(m.dst)
+        }
+    }
+    None
 }
 
 fn wide_writes(o: machine.Op, r: u8) -> bool {
@@ -1150,7 +1212,7 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
             }
         }
         list.push(mut sinks, (e, sink))
-        if let WideStore(_, l, h) | WideMask(_, _, l, h) = sink {
+        if let WideStore(_, l, h) | WideMask(_, _, l, h) | WideAny(_, l, h) = sink {
             let _ = wide_join(mut w, l, h)?
         }
     }
@@ -1218,7 +1280,9 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
     for i in 0u64 .. list.len(w.sinks) {
         let (e, sink) = w.sinks[i]
         let found = match sink {
-            WideStore(_, l, h) | WideMask(_, _, l, h) => (ir.map_get(w.pairs, (l, h))?, 0u8),
+            WideStore(_, l, h)
+                | WideMask(_, _, l, h)
+                | WideAny(_, l, h) => (ir.map_get(w.pairs, (l, h))?, 0u8),
             WideKeep(_, h) | WideSave(_, h) => wide_find(w, h, e)?,
         }
         list.push(mut w.drains, found)
@@ -2018,6 +2082,15 @@ fn ymm_mask(mut a: Asm, op: machine.PackOp, d: u8, y: u8) -> Result[(), EncodeFa
     vex_rr(mut a, pp, 1, false, 0x50, d, 0, y, None)
 }
 
+// Set the zero flag when every byte of `y` is zero.
+fn ymm_any(mut a: Asm, d: u8, y: u8) -> Result[(), EncodeFault] {
+    vex_rr(mut a, 5, 1, false, 0xEF, 1, 1, 1, None)?
+    vex_rr(mut a, 5, 1, false, 0x74, 1, 1, y, None)?
+    ymm_mask(mut a, machine.PackMaskI8, d, 1)?
+    low_op(mut a, [0x83], 7, d, false, false)?
+    byte(mut a, 0xFF)
+}
+
 // The way out at event `e`.
 fn wide_way(w: WideLoop, e: u64) -> u64 {
     let mut exit = 0u64
@@ -2111,13 +2184,16 @@ fn wide_body(
                         WideSave(x, _) => save_half(mut a, x, r, side)?,
                         WideKeep(t, _) => keep_half(mut a, at, t, r, side)?,
                         WideMask(op, d, _, _) => ymm_mask(mut a, op, d, r)?,
+                        WideAny(d, _, _) => ymm_any(mut a, d, r)?,
                     }
                 },
                 WideGo(_) => {}
             }
         }
         match event {
-            WideRun(o) => if !wide_vector(o) && !wide_joins(w, e) {
+            WideRun(o) => if let Some(r) = wide_tested(w, e) {
+                reg_op(mut a, 0x85, r, r)?
+            } else if !wide_vector(o) && !wide_joins(w, e) {
                 wide_run(mut a, p, at, o)?
             },
             WidePay(_) => {
