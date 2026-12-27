@@ -1168,6 +1168,38 @@ fn deployment_same_release(
     a.incarnation == b.incarnation && a.activation == b.activation && a.assembly == b.assembly
 }
 
+fn deployment_serving(
+    h: Host,
+    root: DeploymentMemberRow,
+) -> Result[Option[operator.DeploymentSelection], DeploymentError] waits {
+    let Some(candidate) = view root.candidate.selection else {
+        return Error(DeploymentStore(Missing("installed deployment revision candidate")))
+    }
+    let Some(selection) = deployment_selected(h, root.name)? else {
+        return Ok(None)
+    }
+    if !deployment_same_release(selection, candidate) {
+        return Ok(None)
+    }
+    Ok(Some(selection))
+}
+
+fn deployment_member_serves(
+    h: Host,
+    id: Bytes,
+    root: DeploymentMemberRow,
+) -> Result[bool, DeploymentError] waits {
+    if !root.already_at {
+        let Some(row) = deployment_request(h, id)? else {
+            return Ok(false)
+        }
+        let InstalledPhase(..) = phase_of(h, id, row) else {
+            return Ok(false)
+        }
+    }
+    Ok(option.is_some(deployment_serving(h, root)?))
+}
+
 fn deployment_satisfies(
     h: Host,
     id: Bytes,
@@ -1188,13 +1220,7 @@ fn deployment_satisfies(
             return Ok(edge.optional && operator.terminal(phase))
         }
     }
-    let Some(candidate) = view root.candidate.selection else {
-        return Error(DeploymentStore(Missing("installed deployment revision candidate")))
-    }
-    let Some(selection) = deployment_selected(h, root.name)? else {
-        return Ok(false)
-    }
-    if !deployment_same_release(selection, candidate) {
+    let Some(selection) = deployment_serving(h, root)? else {
         return Ok(false)
     }
     let state = deployment_live(h, root.name, selection, false)
@@ -1427,6 +1453,47 @@ fn deployment_allow(
         }
     }
     Ok(None)
+}
+
+/// Starts the installed members that `id` waits for and that went idle.
+fn deployment_wake_upstream(
+    mut h: Host,
+    id: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let Some(member) = deployment_get(h, h.t.deployment_members, id)? else {
+        return Ok(())
+    }
+    let digest = deployment_get(h, h.t.deployment_heads, member.app_key)? ?=> |_| DeploymentUnknown
+    let revision = deployment_current(h, digest)?
+    for edge in deployment_blocked(h, revision, member)? {
+        if let DependencyCompletedJob = edge.condition {
+            continue
+        }
+        for other in revision.requests {
+            let upstream = deployment_member(h, other)?
+            if upstream.name == edge.group && deployment_member_serves(h, other, upstream)? {
+                let _ = wake_cause(mut h, upstream.name, Arrival, now, mut out)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn deployment_admit(
+    mut h: Host,
+    id: Bytes,
+    canonical: Option[Bytes],
+    approval: bool,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[Option[operator.DeploymentApproval], DeploymentError] waits {
+    let allowed = deployment_allow(h, id, canonical, approval)
+    if let Error(DeploymentWait(_)) = view allowed {
+        deployment_wake_upstream(mut h, id, now, mut out)?
+    }
+    allowed
 }
 
 fn deployment_turn_limit(

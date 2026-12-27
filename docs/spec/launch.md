@@ -2272,7 +2272,9 @@ the parallel limit. The regular tenant and host budgets still apply. The host ch
 dependencies when admitting a child. A `started` dependency requires a launched serving
 candidate for the upstream operation's selected release. `healthy` requires that the
 candidate also opened the selected Store and reached Ready. A cold selection and a
-serving predecessor do not satisfy these predicates. The status identifies a ready Place
+serving predecessor do not satisfy these predicates. When an admission or approval
+waits for an installed upstream group that went idle, the host starts that group, as
+for an arriving request. The status identifies a ready Place
 with a public route separately. Public route status records catalog and launcher evidence.
 Clients can probe external reachability separately.
 
