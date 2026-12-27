@@ -113,8 +113,15 @@ Word hirsel_core_field_mode(void) {
 }
 #endif
 
+static const char *program, *ring_path;
+
+static void repro(const char *one, Word n) {
+    fprintf(stderr, "  repro: %s %lu %s%lu%s%s\n", program, seed, one, n, ring_path ? " " : "", ring_path ? ring_path : "");
+}
+
 static _Noreturn void fail(const char *why) {
     fprintf(stderr, "RSA fuzz failure: seed=%lu case=%lu (%s): %s\n", seed, number_of, category[kind_of], why);
+    repro("=", number_of);
     _exit(1);
 }
 
@@ -883,13 +890,13 @@ static void team(Word workers, void (*job)(Word)) {
     }
     while ((pid = wait(&code)) > 0) {
         ok = ok && code == 0;
-        if (WIFSIGNALED(code)) for (Word i = 0; i < workers; i++) if (pids[i] == pid)
+        if (WIFSIGNALED(code)) for (Word i = 0; i < workers; i++) if (pids[i] == pid) {
             fprintf(stderr, "RSA fuzz failure: signal %d at seed=%lu case=%lu\n", WTERMSIG(code), seed, shared->counts[i].current);
+            repro("=", shared->counts[i].current);
+        }
     }
     if (!ok) exit(1);
 }
-
-static const char *ring_path;
 
 static void find_primes(Word worker) {
     int at = 0;
@@ -924,7 +931,11 @@ static void report(Word workers) {
         for (int j = 0; j < CATEGORIES; j++) n += i < RULES ? all.rule[j][i] : all.loose[j][i - RULES];
         if (i != RULES) printf("%s: %s: %lu\n", i < RULES ? "stricter" : "looser", i < RULES ? strict[i] : loose[i - RULES], n);
         else printf("looser: %s: %lu\n", loose[0], n);
-        if (only == (Word)-1 && !n) fail("a rule was never reached");
+        if (only == (Word)-1 && !n) {
+            fprintf(stderr, "RSA fuzz failure: no case of seeds %lu to %lu reached a rule\n", seed, seed + rounds - 1);
+            repro("", rounds);
+            exit(1);
+        }
     }
     printf("accepted keys: %lu with p > q, %lu with p < q; %lu cases used the portable field code\n", all.order[1], all.order[0], all.portable);
     printf("PSS both ways: %lu SHA-256, %lu SHA-384, %lu SHA-512\n", all.pss[0], all.pss[1], all.pss[2]);
@@ -936,6 +947,7 @@ static void report(Word workers) {
 int main(int argc, char **argv) {
     cpu_set_t cpus;
     assert(argc >= 3 && argc <= 4 && OpenSSL_version_num() == 0x30500050L);
+    program = argv[0];
     seed = strtoull(argv[1], NULL, 0);
     if (argv[2][0] == '=') only = strtoull(argv[2] + 1, NULL, 0);
     rounds = only == (Word)-1 ? strtoull(argv[2], NULL, 0) : 1;
@@ -953,5 +965,6 @@ int main(int argc, char **argv) {
         team(only == (Word)-1 ? workers : 1, run_cases);
     }
     printf("RSA signer against %s: seeds %lu to %lu passed\n", OpenSSL_version(OPENSSL_VERSION), start, seed - 1);
+    seed = start;
     report(workers);
 }
