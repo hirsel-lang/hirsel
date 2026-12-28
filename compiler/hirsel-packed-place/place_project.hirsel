@@ -1206,6 +1206,7 @@ type Constants {
 type SecretPlacement {
     id: Hash,
     definition: String,
+    right: String,
     raw: Bytes,
     inputs: List[admission.publication.SecretPart],
     children: List[admission.publication.SecretPart],
@@ -1223,6 +1224,18 @@ type SecretDescriptorFields {
     implementation: Hash,
 }
 
+// The walk releases recipe bodies as it goes. Keep only the ones whose entry
+// code and descriptor still have to be placed after the walk, including on replay.
+fn admitted_kernels(raw: Bodies, index: Index) -> Result[List[Admitted], String] {
+    let mut kernels: List[Admitted] = []
+    for (_, def) in index.defs {
+        if def.flags == admission.publication.SECRET_BODY && def.body < list.len(raw.rows) {
+            list.push(mut kernels, load(raw, [], index, def.body)?)
+        }
+    }
+    Ok(take kernels)
+}
+
 fn secret_placements(
     bodies: List[Admitted],
     target: Target,
@@ -1237,6 +1250,7 @@ fn secret_placements(
             return Error("a recipe names a secret fn kernel without its row")
         }
         let (definition, id) = instance(a.module, kernel)?
+        let (member_name, _) = instance(a.module, 0)?
         if s.per != 0 || s.block != 0 {
             return Error("\(definition): secret fn per/block charges are not supported")
         }
@@ -1246,6 +1260,7 @@ fn secret_placements(
             SecretPlacement(
                 id: id,
                 definition: take definition,
+                right: admission.publication.secret_right(member_name),
                 raw: clone(a.raw),
                 inputs: clone(s.inputs),
                 children: clone(s.children),
@@ -1272,7 +1287,7 @@ fn secret_placements(
 }
 
 fn secret_descriptor_fields(p: SecretPlacement) -> Result[SecretDescriptorFields, String] {
-    let right_name = admission.publication.secret_right(p.definition)
+    let right_name = view p.right
     if !string.starts_with(right_name, "kernel(")
         || !string.ends_with(right_name, ")")
         || string.byte_len(right_name) <= string.byte_len("kernel()") {
@@ -2006,6 +2021,7 @@ pub fn project(
 
 type DedicatedOutput {
     image: ProcessImage,
+    protected: Option[u32],
     entry: u32,
     activation: Option[Activation],
     uses: Uses,
@@ -2085,12 +2101,14 @@ fn project_reporting(
         collect_piece(mut next, at, piece)
     }
     let mut picks: Option[hcompiler.native.RecipeCode] = None
+    let kernels = admitted_kernels(source, index)?
     let (
         take image,
         protected,
     ) = match project_streamed(
         take source,
         bodies,
+        kernels,
         index,
         roots,
         take mode,
@@ -2121,6 +2139,7 @@ pkg fn collect_piece(mut next: Bytes, at: u64, piece: Bytes) {
 fn project_streamed(
     take source: Bodies,
     bodies: List[Admitted],
+    kernels: List[Admitted],
     index: Index,
     roots: List[Root],
     take mode: ProjectionMode,
@@ -2184,6 +2203,7 @@ fn project_streamed(
     link_reached(
         take raw,
         bodies,
+        kernels,
         index,
         roots,
         take mode,
@@ -2224,6 +2244,7 @@ fn project_link(
     link_reached(
         take raw,
         bodies,
+        bodies,
         index,
         roots,
         take mode,
@@ -2239,6 +2260,7 @@ fn project_link(
 fn link_reached(
     take source: Bodies,
     bodies: List[Admitted],
+    kernels: List[Admitted],
     index: Index,
     roots: List[Root],
     take mode: ProjectionMode,
@@ -2250,10 +2272,6 @@ fn link_reached(
 ) -> Result[Projected, String] {
     let target = projection_target(mode)
     let packed = enforces_packed_imports(mode)
-    let packed_pool = match view mode {
-        PackedPool(..) => true,
-        Bare(..) | Dedicated(..) => false,
-    }
     let mut raw = take source
     let mut pages = take compiled
     let mut reached = take found
@@ -2305,12 +2323,8 @@ fn link_reached(
         }
         list.append(mut pool.data, index.guests.data)
     }
-    let secrets = if packed_pool {
-        secret_placements(bodies, target)?
-    } else {
-        list.new()
-    }
-    let protected = append_secret_pool(mut pool, secrets, int.narrow(ordinary))?
+    let secrets = secret_placements(kernels, target)?
+    let protected = append_secret_pool(mut pool, secrets, int.narrow(list.len(reached)))?
     // An entry point is found by its address, so it has code of its own.
     let mut kept: Map[u32, bool] = map.new()
     for (_, id) in rooted_ids {
@@ -2354,6 +2368,15 @@ fn link_reached(
         list.append(mut text, p.unit.code)
     }
     note_starts(mut picks, reached, starts)
+    let mut placed_fixups = linked_data_fixups(pool.code, starts, secret_starts)
+    if !list.is_empty(secret_starts) {
+        list.sort(
+            mut placed_fixups,
+            fn(a: hirsel_mod.DataFixup, b: hirsel_mod.DataFixup) -> Order {
+                order.compare(a.site, b.site)
+            },
+        )
+    }
     if let DedicatedLink(place) = view link {
         let activation = if let Some(pl) = view place {
             let b_idx = external_index(ids, pool.native, pl.binder_name, pl.binder)?
@@ -2389,7 +2412,7 @@ fn link_reached(
             list.push(mut data_fixups, item)
         }
         list.append(mut text, index.guests.text)
-        list.append(mut data_fixups, linked_data_fixups(pool.code, starts, []))
+        list.append(mut data_fixups, placed_fixups)
         let Constants(data, ..) = take pool
         return Ok(DedicatedImage(DedicatedOutput(
             image: ProcessImage(
@@ -2402,6 +2425,7 @@ fn link_reached(
                 spans: take spans,
             ),
             entry: entry_start,
+            protected: protected,
             activation: activation,
             uses: uses,
         )))
@@ -2440,15 +2464,7 @@ fn link_reached(
             DedicatedLink(..) => return Error("unexpected dedicated link"),
         }
     }
-    let mut data_fixups = linked_data_fixups(pool.code, starts, secret_starts)
-    if !list.is_empty(secret_starts) {
-        list.sort(
-            mut data_fixups,
-            fn(a: hirsel_mod.DataFixup, b: hirsel_mod.DataFixup) -> Order {
-                order.compare(a.site, b.site)
-            },
-        )
-    }
+    let data_fixups = take placed_fixups
     let Constants(data, ..) = take pool
     list.sort(
         mut entries,

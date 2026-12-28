@@ -148,6 +148,7 @@ fn push_call(
 }
 
 fn call_site(
+    index: u32,
     raw: Bytes,
     m: admission.publication.Module,
     placements: Placements,
@@ -159,7 +160,7 @@ fn call_site(
     let refs = view c.row.refs
     let tag = raw[c.row.start]
     if tag == 2 {
-        return runtime_call(raw, m, placements, lb, c, mut b, mut out)
+        return runtime_call(index, raw, m, placements, lb, c, mut b, mut out)
     }
     let mut env: Option[hcompiler.ir.ValueId] = None
     let callee = match tag {
@@ -455,10 +456,90 @@ fn cores_io(
     answer[3]
 }
 
+fn protected_call(
+    index: u32,
+    m: admission.publication.Module,
+    lb: Admission,
+    c: admission.publication.Call,
+    args: List[hcompiler.ir.ValueId],
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[Option[Split], String] {
+    let refs = view c.row.refs
+    let kernel = view m.functions[int.widen(refs[0].id)]
+    let Some(s) = view kernel.secret else {
+        return Error("missing secret fn row")
+    }
+    let inputs = list.len(s.inputs)
+    let children = list.len(s.children)
+    let operands = list.len(m.tables.signatures[int.widen(kernel.signature)].params) - inputs - 2
+    let slots = list.len(lb.slots)
+    let zero = constant(mut b, mut out.raw, 0)
+    let descriptor = fresh(mut out.raw)
+    symbol(mut b, hcompiler.ir.DataBase(index), descriptor)
+    let keys = pack_words(args, 0, inputs, 8 * inputs, slots, mut b, mut out.raw)?
+    let mut views = list.filled(8, zero)
+    for k in 0u64 .. operands {
+        views[2 * k] = load_word(mut b, mut out.raw, args[inputs + k], 0)
+        views[2 * k + 1] = load_word(mut b, mut out.raw, args[inputs + k], 8)
+    }
+    let mut next = inputs + operands
+    if children != 0 {
+        if s.children[children - 1].len == admission.publication.SECRET_ANY {
+            views[4] = args[next]
+            next += 1
+        }
+        views[5] = load_word(mut b, mut out.raw, args[next], 0)
+        views[6] = load_word(mut b, mut out.raw, args[next], 8)
+        next += 1
+    }
+    let given = pack_words(views, 0, 8, 64, slots, mut b, mut out.raw)?
+    let room = 8 * children + s.plain
+    let slot = temporary(mut b, slots, std.order.max(8, room))?
+    let stage = slot_ptr(mut b, mut out.raw, slot)
+    clear_block(mut b, mut out, stage, room)
+    let request = pack_words([descriptor, keys, given, stage], 0, 4, 32, slots, mut b, mut out.raw)?
+    let operation = constant(mut b, mut out.raw, 254)
+    let site = constant(mut b, mut out.raw, out.site)
+    let i = c.results.start + children
+    let error = fresh(mut out.raw)
+    let last = fresh(mut out.raw)
+    import_call(
+        mut b,
+        row_of("hirsel_core_host_io"),
+        true,
+        true,
+        [operation, zero, request, zero, site],
+        [value(refs[i]), error, value(refs[i + 3]), last],
+    )
+    for k in 0u64 .. children {
+        let a = memory_at(mut b, stage, count(8 * k), 8)
+        list.push(
+            mut b.insts,
+            hcompiler.ir.Read(result: value(refs[c.results.start + k]), address: a),
+        )
+    }
+    if s.plain != 0 {
+        let offset = constant(mut b, mut out.raw, 8 * children)
+        let plain = wrapping(mut b, mut out.raw, hcompiler.ir.Add, stage, offset)
+        copy_block(mut b, mut out, args[next], plain, s.plain, true)
+    }
+    let mut e = Emit(insts: [], next: out.raw.fresh, fail: None)
+    let mask = word(mut e, 255)
+    let _ = bits(mut e, hcompiler.ir.BitAnd, error, mask, Some(value(refs[i + 1])))
+    let code = shift_right(mut e, error, 32)
+    let _ = narrow(mut e, hcompiler.ir.U32, code, Some(value(refs[i + 2])))
+    let status = bits(mut e, hcompiler.ir.BitAnd, last, mask, None)
+    list.append(mut b.insts, e.insts)
+    out.raw.fresh = e.next
+    Ok(Some(Guarded(pieces: [Failed(status)], fail: named_fail(refs))))
+}
+
 // Where the kernel's context holds the strong map key, four words.
 const STRONG_KEY: u32 = 96
 
 fn runtime_call(
+    index: u32,
     raw: Bytes,
     m: admission.publication.Module,
     placements: Placements,
@@ -492,8 +573,8 @@ fn runtime_call(
         }
         list.push(mut args, arg)
     }
-    if t == 215 {
-        return Error("the call of a secret fn")
+    if t == admission.publication.SECRET_CALL {
+        return protected_call(index, m, lb, c, args, mut b, mut out)
     }
     if t == 147 && option.is_some(out.fuel) {
         machine_call(mut b, mut out, "ct_barrier", args, value(refs[c.results.start]))

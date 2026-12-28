@@ -565,11 +565,23 @@ pub fn encode_bound_annex(annex: Annex, refs: Map[String, ReferenceBinding]) -> 
         bytebuf.append_uleb(mut out, int.widen(terminator))
         bytebuf.append_uleb(mut out, int.widen(row))
     }
-    ir.fill(mut out, annex.function_count - 1, 0u8)
+    for body in annex.local_bodies {
+        ir.put_byte(mut out, 1u8)
+        blank_vector(mut out, body.instructions)
+        blank_vector(mut out, body.blocks)
+        ir.put_byte(mut out, 0u8)
+    }
+    ir.fill(mut out, annex.function_count - 1 - list.len(annex.local_bodies), 0u8)
     blank_vector(mut out, annex.block_count)
     blank_vector(mut out, int.widen(annex.call_count))
     blank_vector(mut out, int.widen(annex.edge_count))
     ir.put_byte(mut out, 0u8)
+    for body in annex.local_bodies {
+        blank_vector(mut out, body.blocks)
+        blank_vector(mut out, int.widen(body.calls))
+        blank_vector(mut out, int.widen(body.edges))
+        ir.put_byte(mut out, 0u8)
+    }
     match view annex.entry {
         Some(e) => {
             ir.put_byte(mut out, 1u8)
@@ -711,6 +723,7 @@ fn normal_annex(
     }
     let ShownTable(rows: take rows, ..) = take shown
     Annex(
+        local_bodies: ir.empty_list(),
         function_count: list.len(p.functions.order),
         inst_count: p.insts,
         block_count: list.len(p.blocks.order),
@@ -746,8 +759,7 @@ fn normal_locals(
     c: check.Checked,
     ids: Indices,
     mut p: Plan,
-    mut table: Bytes,
-) -> Result[u64, String] {
+) -> Result[(), String] {
     bytebuf.append_uleb(mut out, list.len(p.values.order))
     for i in 0u64 .. list.len(p.values.order) {
         match body.typed.values[int.widen(p.values.order[i])] {
@@ -763,9 +775,7 @@ fn normal_locals(
         }
     }
     normal_addresses(mut out, places, mut p)?
-    let mut k = 0u64
-    pointee_rows(mut table, mut k, c, ids, mut p)?
-    Ok(k)
+    Ok(())
 }
 
 // Rows from `k` on. Member signatures can number more pointees after the
@@ -1145,6 +1155,39 @@ fn member_cache() -> MemberCache {
     MemberCache(layouts: [], expanded: map.new())
 }
 
+fn emit_local(
+    c: check.Checked,
+    ids: Indices,
+    graph: pack_export.GuestGraph,
+    member: u32,
+    body: RecipeBody,
+    blocks: List[CoreBlock],
+    mut p: Plan,
+) -> Result[Bytes, String] {
+    let places = normal_places(body)?
+    plan_signatures(c, ids, graph, blocks, member, places, mut p)?
+    let mut local: Bytes = ir.empty_list()
+    bytebuf.append_uleb(mut local, list.len(blocks))
+    for b in blocks {
+        emit_fields(mut local, b.fields, mut p)?
+    }
+    ir.push(mut local, 0u8)
+    normal_locals(mut local, body, places, c, ids, mut p)?
+    index_v14(mut local, p.calls)
+    for b in blocks {
+        for row in b.calls {
+            emit_fields(mut local, row, mut p)?
+        }
+    }
+    index_v14(mut local, p.edges)
+    for b in blocks {
+        for row in b.edges {
+            emit_fields(mut local, row, mut p)?
+        }
+    }
+    Ok(take local)
+}
+
 fn normal_member(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1172,7 +1215,14 @@ fn normal_member(
     let _ = number_row(mut p.functions, n)
     let _ = number_row(mut p.instances, n)
     let mut blocks = plan_blocks(body, mut p)?
-    let core = core_used(body, p)
+    let mut core = core_used(body, p)
+    let kernel = map.get(ids.kernels, n)
+    let mut private = if let Some(row) = kernel {
+        kernel_bodies(m, c, graph, ids, n, row, mut core)
+            ?=> |e| ir.cat3(normal_issue(m, c, e), " in ", names[int.widen(n)])
+    } else {
+        map.new()
+    }
     declare_core(mut blocks[0], core, mut p)
     instance_shapes(c, ids, mut p, instances[int.widen(n)])?
     let _ = member_signature(c, ids, graph, mut p, n)?
@@ -1184,33 +1234,75 @@ fn normal_member(
     } else {
         return Error("missing expanded member signature")
     }
-    let places = normal_places(body)?
-    plan_signatures(c, ids, graph, blocks, places, mut p)?
-    let mut local: Bytes = ir.empty_list()
-    bytebuf.append_uleb(mut local, list.len(blocks))
-    for b in blocks {
-        emit_fields(mut local, b.fields, mut p)?
-    }
-    ir.push(mut local, 0u8)
+    let local = emit_local(c, ids, graph, n, body, blocks, mut p)?
+    let source_unit = member_unit(m, c, graph, ids, n)
+    let mut annex = normal_annex(
+        m,
+        c,
+        function,
+        source_unit,
+        n == 0,
+        body,
+        list.len(core),
+        p,
+        lines,
+    )
+    let mut bodies: List[Bytes] = [take local]
     let mut pointers: Bytes = ir.empty_list()
-    let mut rendered = normal_locals(mut local, body, places, c, ids, mut p, mut pointers)?
-    index_v14(mut local, p.calls)
-    for b in blocks {
-        for row in b.calls {
-            emit_fields(mut local, row, mut p)?
+    let mut rendered = 0u64
+    let mut steps = 1u64
+    if let Some(row) = kernel {
+        let mut j = 1u64
+        while j < list.len(p.functions.order) {
+            let target = p.functions.order[j]
+            let _ = number_row(mut p.instances, target)
+            let Some(take inner) = map.remove(mut private, target) else {
+                return Error("a secret fn calls outside its checked code")
+            }
+            if target == check.NONE {
+                let signature = kernel_signature(c, ids, mut p, row)?
+                intern_signature(mut p, Signature(target), take signature)
+            } else {
+                instance_shapes(c, ids, mut p, instances[int.widen(target)])?
+            }
+            p.blocks = local_numbers()
+            p.values = local_numbers()
+            p.slots = local_numbers()
+            p.addresses = local_numbers()
+            p.calls = 0
+            p.edges = 0
+            p.insts = 0
+            let code = plan_blocks(inner, mut p)?
+            // One full 64 KiB scan per step site, shared across invocations of each helper.
+            for id in p.blocks.order {
+                for inst in inner.typed.blocks[int.widen(id)].insts {
+                    if let source.closed_ops.Step(_) = inst {
+                        steps += 65536
+                        if steps > 0xffffffff {
+                            return Error("a secret fn exceeds the packed step budget")
+                        }
+                    }
+                }
+            }
+            ir.push(mut bodies, emit_local(c, ids, graph, target, inner, code, mut p)?)
+            ir.push(
+                mut annex.local_bodies,
+                LocalBodyShape(
+                    instructions: p.insts,
+                    blocks: list.len(p.blocks.order),
+                    calls: p.calls,
+                    edges: p.edges,
+                ),
+            )
+            j += 1
         }
     }
-    index_v14(mut local, p.edges)
-    for b in blocks {
-        for row in b.edges {
-            emit_fields(mut local, row, mut p)?
-        }
-    }
+    pointee_rows(mut pointers, mut rendered, c, ids, mut p)?
     let mut slots: List[u32] = ir.empty_list()
     // Shape rows can name finalizers, so the list grows after each round.
     // The last round lists those no held row drops, which bind no slot.
     let mut held = true
-    let mut f = 0u64
+    let mut f = list.len(bodies)
     loop {
         while f < list.len(p.functions.order) {
             let k = p.functions.order[f]
@@ -1281,6 +1373,11 @@ fn normal_member(
     }
     bytebuf.append_uleb(mut out, list.len(p.instances.order))
     for k in p.instances.order {
+        if k == check.NONE {
+            normal_text(mut out, ir.cat2(names[int.widen(n)], "%24secret"))
+            ir.put_bytes3(mut out, 0u8, 0, 0)
+            continue
+        }
         let instance = view instances[int.widen(k)]
         ir.put_bytes(mut out, instance.wire)
         bytebuf.append_uleb(mut out, list.len(instance.rows))
@@ -1300,22 +1397,34 @@ fn normal_member(
             return Error("missing member signature")
         }
         index_v14(mut out, sig)
-        ir.put_byte(
-            mut out,
-            if option.is_some(place_source(ids, p.functions.order[j])) {
-                4u8
-            } else {
-                0u8
-            },
-        )
-        if j == 0 {
+        let target = p.functions.order[j]
+        if target == check.NONE {
+            let Some(row) = kernel else {
+                return Error("missing secret fn row")
+            }
+            ir.put_byte(mut out, 8u8)
+            ir.put_bytes(mut out, row.wire)
+            ir.put_word_le(mut out, steps)
+            ir.put_word_le(mut out, 0u64)
+            ir.put_word_le(mut out, 0u64)
+        } else {
+            ir.put_byte(
+                mut out,
+                if option.is_some(place_source(ids, target)) {
+                    4u8
+                } else {
+                    0u8
+                },
+            )
+        }
+        if j < list.len(bodies) {
             ir.put_byte(mut out, 1u8)
-            ir.put_bytes(mut out, local)
+            ir.put_bytes(mut out, bodies[j])
         } else {
             ir.put_byte(mut out, 0u8)
         }
     }
-    let source_unit = member_unit(m, c, graph, ids, n)
+    annex.function_count = list.len(p.functions.order)
     // The list a body grew in can be twice as large.
     let (whole, packed) = if let Some(pack) = pack {
         let digest = normal_hash(b"hirsel.code-body.v13", out)
@@ -1330,7 +1439,7 @@ fn normal_member(
         source_unit: source_unit,
         definition: ir.dup(names[int.widen(n)]),
         body: take whole,
-        annex: normal_annex(m, c, function, source_unit, n == 0, body, list.len(core), p, lines),
+        annex: take annex,
         slots: take slots,
         core: core_numbers(core),
         signature: hash,
@@ -1939,6 +2048,7 @@ fn normal_groups(
     ids.crossing = ir.dup(facts.crossing)
     share_place_ref_layout(c, mut ids)
     ids.data = data_sources(m, c, ids)
+    secret_kernels(m, c, mut ids)?
     result_views(m, c, graph, mut ids)?
     partial_loans_resolve(m, c, graph, facts.book, mut ids)
     for ((member, k), access) in ids.partial_params {
@@ -2248,7 +2358,7 @@ fn seeded(seeds: List[u32], t: u32) -> bool {
 // The signature of a runtime operation over words alone. A capacity query
 // also names a layout, so it stands beside the table.
 fn runtime_signature(op: u8) -> Result[Bytes, String] {
-    if op == 107 {
+    if op == 107 || op == 147 {
         return Ok(b"\x01\x00\x00\x09\x01\x00\x00\x09\x00\x00\x00")
     }
     let Some(form) = source.recipe_operations.word_row(op) else {

@@ -1,0 +1,741 @@
+type Kernel {
+    function: u64,
+    shape: check.SecretShape,
+    inner: check.Signature,
+    parts: List[u32],
+    inputs: u64,
+    operands: List[u32],
+    children: u64,
+    fixed: u64,
+    packed: u64,
+    packed_row: u32,
+    plain: u64,
+    plain_row: u32,
+    wire: Bytes,
+}
+
+fn payload_row(mut ids: Indices, size: u64) -> u32 {
+    if size == 0 {
+        return check.NONE
+    }
+    let name = ir.cat3("core@1/core/Inline[u8, ", ir.int_text(size), "]")
+    for (row, shape) in ids.data {
+        if let LayoutRow(id) = row && shape.name == name {
+            return id
+        }
+    }
+    let id = add_row(mut ids, Plain)
+    let shape = sequence_shape(take name, single(ArrayField(6, size)), "0", CROSSES)
+    ir.map_insert(mut ids.data, LayoutRow(id), take shape)
+    id
+}
+
+fn kernel_part(mut wire: Bytes, layout: String, n: u64) -> Result[(), String] {
+    if n == 0 {
+        ir.fill(mut wire, 32, 0u8)
+        ir.put_word_le(mut wire, 0xffffffffffffffffu64)
+        return Ok(())
+    }
+    let data = string.as_bytes(layout)
+    for k in 0u64 .. 32 {
+        let (Some(a), Some(b)) = (hex_value(data[k * 2]), hex_value(data[k * 2 + 1])) else {
+            return Error("invalid secret layout")
+        }
+        ir.put_byte(mut wire, a * 16 + b)
+    }
+    ir.put_word_le(mut wire, n)
+    Ok(())
+}
+
+fn secret_kernels(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+) -> Result[(), String] {
+    for number in 0u64 .. list.len(ids.member_functions) {
+        let i: u64 = int.widen(ids.member_functions[number])
+        if !m.functions[i].secret_fn {
+            continue
+        }
+        if list.is_empty(ids.secret_reach) {
+            ids.secret_reach = check.secret_reach(m, c)
+        }
+        let shape = check.secret_shape(m, m.functions[i])
+        let Some(inner) = check.secret_signature(m, c, i) else {
+            return Error("missing checked secret fn signature")
+        }
+        let (_, take parts) = check.secret_types(c.tys, shape, c.signatures[i])
+        let mut wire: Bytes = [0u8]
+        let mut operands: List[u32] = ir.empty_list()
+        let mut packed = 0u64
+        for k in 0u64 .. list.len(inner.params) {
+            if shape.uses == Some(k) || shape.len == Some(k) {
+                continue
+            }
+            let t = inner.params[k]
+            let (layout, n) = check.payload_layout(m, c.tys, c.field_ty, t)
+            if shape.secret[k] {
+                wire[0] += 1
+                kernel_part(mut wire, layout, n)?
+            } else if n == 0 {
+                ir.push(
+                    mut operands,
+                    if t == types.STRING {
+                        ids.text
+                    } else {
+                        0u32
+                    },
+                )
+            } else {
+                packed += n
+            }
+        }
+        if packed != 0 {
+            ir.push(mut operands, 0u32)
+        }
+        let inputs: u64 = int.widen(wire[0])
+        let parents = (1u8 << wire[0]) - 1
+        let child_count = list.len(wire)
+        ir.push(mut wire, 0u8)
+        let mut fixed = 0u64
+        let mut plain = 0u64
+        for k in 0u64 .. list.len(parts) {
+            let (layout, n) = check.payload_layout(m, c.tys, c.field_ty, parts[k])
+            if shape.sealed[k] {
+                wire[child_count] += 1
+                kernel_part(mut wire, layout, n)?
+                ir.put_byte(mut wire, parents)
+                fixed += n
+            } else {
+                plain += n
+            }
+        }
+        let children: u64 = int.widen(wire[child_count])
+        ir.put_word_le(mut wire, plain)
+        ir.put_word_le(mut wire, 0u64)
+        let kernel = Kernel(
+            function: i,
+            shape: take shape,
+            inner: take inner,
+            parts: take parts,
+            inputs: inputs,
+            operands: take operands,
+            children: children,
+            fixed: fixed,
+            packed: packed,
+            packed_row: payload_row(mut ids, packed),
+            plain: plain,
+            plain_row: payload_row(mut ids, plain),
+            wire: take wire,
+        )
+        ir.map_insert(mut ids.kernels, ir.narrow(number), take kernel)
+    }
+    Ok(())
+}
+
+fn kernel_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    kernel: Kernel,
+) -> Result[Bytes, String] {
+    let count = kernel.inputs + list.len(kernel.operands)
+    let mut row: Bytes = [ir.narrow(count + 2)]
+    for k in 0u64 .. count + 2 {
+        ir.put_bytes2(mut row, 1u8, 1)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, LayoutRow(0), false)?)
+        ir.put_byte(
+            mut row,
+            if k < count {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    ir.put_bytes4(mut row, 0u8, 0, 0, 0)
+    Ok(take row)
+}
+
+fn secret_call_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    kernel: Kernel,
+) -> Result[Bytes, String] {
+    let handle = source.recipe_operations.OWNED + source.recipe_operations.SECRET
+    let mut row: Bytes = [ir.narrow(kernel.inputs + list.len(kernel.operands))]
+    for _ in 0u64 .. kernel.inputs {
+        ir.put_bytes3(mut row, 0u8, 0, handle)
+    }
+    for operand in kernel.operands {
+        ptr_runtime_param(c, ids, mut p, mut row, LayoutRow(operand), 1)?
+    }
+    if kernel.shape.len != None {
+        row[0] += 1
+        ir.put_bytes3(mut row, 0u8, 0, 9)
+    }
+    if kernel.children != 0 {
+        row[0] += 1
+        ptr_runtime_param(c, ids, mut p, mut row, LayoutRow(ids.text), 1)?
+    }
+    if kernel.plain != 0 {
+        row[0] += 1
+        ptr_runtime_param(c, ids, mut p, mut row, LayoutRow(kernel.plain_row), 0)?
+    }
+    ir.put_byte(mut row, ir.narrow(kernel.children + 4))
+    for _ in 0u64 .. kernel.children {
+        ir.put_bytes3(mut row, 0u8, 0, handle)
+    }
+    for lane in [9u8, 6u8, 8u8, 9u8] {
+        ir.put_bytes3(mut row, 0u8, 0, lane)
+    }
+    ir.put_bytes3(mut row, 0u8, 0, 0)
+    Ok(take row)
+}
+
+type Payload: plain {
+    base: u32,
+    offset: u32,
+    limit: u64,
+    encode: bool,
+}
+
+fn kernel_payload(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut data: Payload,
+    ty: u32,
+    place: u32,
+) -> Result[(), Issue] {
+    if let types.RecordOf(r) = c.tys[int.widen(ty)] {
+        let fields = m.records[int.widen(r)].fields
+        for i in check.low(fields) .. check.high(fields) {
+            let t = c.field_ty[i]
+            let at = field_place(c, ids, mut w, place, 0, ir.narrow(i - check.low(fields)), t)?
+            kernel_payload(m, c, ids, mut w, mut data, t, at)?
+        }
+        return Ok(())
+    }
+    if let Some((element, n)) = types.inline_parts(c.tys, ty) {
+        let (_, width) = check.payload_layout(m, c.tys, c.field_ty, element)
+        let zero = literal(mut w, types.U64, 0)?
+        let one = literal(mut w, types.U64, 1)?
+        let count = literal(mut w, types.U64, n)?
+        let stride = literal(mut w, types.U64, width)?
+        let size = literal(mut w, types.U64, width * n)?
+        let done = block(mut w)
+        let mut r = range_head(mut w, zero, count, done)?
+        let delta = arithmetic(mut w, 2, r.index, stride, false)?.0
+        let mut part = data
+        part.offset = arithmetic(mut w, 0, data.offset, delta, false)?.0
+        let at = element_at(c, ids, mut w, place, r.index, element)?
+        kernel_payload(m, c, ids, mut w, mut part, element, at)?
+        pay_step(mut w)
+        advance(mut w, mut r, one)?
+        start(mut w, done, 0)
+        data.offset = arithmetic(mut w, 0, data.offset, size, false)?.0
+        return Ok(())
+    }
+    let width = literal(
+        mut w,
+        types.U64,
+        if ty == types.BOOL {
+            1u64
+        } else {
+            types.width(ty) / 8
+        },
+    )?
+    let len = if data.limit == 0 {
+        header_word(mut w, data.base, 1)?
+    } else {
+        literal(mut w, types.U64, data.limit)?
+    }
+    let next = range_end(mut w, data.offset, width, len, true)?
+    let at = if data.limit == 0 {
+        word_at(mut w, data.base, data.offset, ty)?
+    } else {
+        raw_byte(mut w, data.base, data.offset, ty)?
+    }
+    let (from, to) = if data.encode { (place, at) } else { (at, place) }
+    let value = read(mut w, from, ty)?
+    write(mut w, to, value)
+    data.offset = next
+    Ok(())
+}
+
+fn parameter_place(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    v: u32,
+) -> Result[u32, Issue] {
+    if let Some(layout) = declared(c, ids, t) {
+        return Ok(declared_place(mut w, 1, v, layout.row))
+    }
+    let at = slot(mut w, t)?
+    write(mut w, at, v)
+    Ok(at)
+}
+
+fn secret_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    n: u32,
+    kernel: Kernel,
+) -> Result[Writer, Issue] {
+    let sig = view c.signatures[kernel.function]
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(sig.result)] else {
+        return Error(Layout(sig.result))
+    }
+    let Some(layout) = declared(c, ids, sig.result) else {
+        return Error(Layout(sig.result))
+    }
+    let mut w = writer(c.local_base[kernel.function], next_row(ids), ids.shared)
+    w.normal = true
+    w.function = n
+    w.body = m.functions[kernel.function].body
+    w.result = sig.result
+    w.site = source.syntax.expr_span(m, w.body).start
+    let (to, _) = enter(c, ids, mut w, sig, check.NONE)?
+    let dst = declared_place(mut w, 1, to, layout.row)
+    stack_check(mut w)
+    let mut handles: List[u32] = ir.empty_list()
+    let mut public: List[u32] = ir.empty_list()
+    let zero = literal(mut w, types.U64, 0)?
+    let mut packed = Payload(base: check.NONE, offset: zero, limit: kernel.packed, encode: true)
+    let mut array = check.NONE
+    if kernel.packed != 0 {
+        array = declared_slot(mut w, kernel.packed_row, kernel.packed)
+        packed.base = address_of(mut w, array, kernel.packed_row)
+    }
+    let shape = view kernel.shape
+    let handle = source.recipe_operations.SECRET
+    for k in 0u64 .. list.len(sig.params) {
+        let v = w.locals[k]
+        let t = sig.params[k]
+        if shape.secret[k] {
+            let at = parameter_place(c, ids, mut w, t, v)?
+            ir.push(mut handles, field_place(c, ids, mut w, at, 0, 0, handle_lane(handle))?)
+        } else if shape.len != Some(k) && shape.uses != Some(k) {
+            if octets(c, t) || t == types.STRING {
+                ir.push(mut public, v)
+            } else {
+                let at = parameter_place(c, ids, mut w, t, v)?
+                kernel_payload(m, c, ids, mut w, mut packed, t, at)?
+            }
+        }
+    }
+    if kernel.packed != 0 {
+        let carrier = declared_slot(mut w, 0, 24)
+        ir.map_insert(mut w.homes, carrier, false)
+        let end = literal(mut w, types.U64, kernel.packed)?
+        emit_inst(
+            mut w,
+            source.closed_ops.CarrierInit(
+                carrier,
+                source.closed_ops.CarrierSlice(array, zero, end),
+            ),
+        )
+        ir.push(mut public, address_of(mut w, carrier, 0))
+    }
+    if let Some(k) = shape.len {
+        ir.push(mut public, w.locals[k])
+    }
+    if let Some(k) = shape.uses {
+        ir.push(mut public, w.locals[k])
+    }
+    let mut plain = Payload(base: check.NONE, offset: zero, limit: kernel.plain, encode: false)
+    if kernel.plain != 0 {
+        let at = declared_slot(mut w, kernel.plain_row, kernel.plain)
+        plain.base = address_of(mut w, at, kernel.plain_row)
+        ir.push(mut public, plain.base)
+    }
+    let mut args: List[source.closed_ops.CallArg] = ir.empty_list()
+    for held in handles {
+        ir.push(mut args, value_arg(load_handle(mut w, handle, held, false)?))
+    }
+    for v in public {
+        ir.push(mut args, value_arg(v))
+    }
+    let mut made: List[u32] = ir.empty_list()
+    for _ in 0u64 .. kernel.children {
+        ir.push(mut made, register(mut w, handle_lane(handle))?)
+    }
+    let requested = register(mut w, types.U64)?
+    let status = register(mut w, types.U8)?
+    let code = register(mut w, types.U32)?
+    let available = register(mut w, types.U64)?
+    ir.extend(mut made, [requested, status, code, available])
+    let callee: List[Atom] = [Octet(2), Octet(215), Callee(check.NONE), Runtime(215)]
+    emit_call_form(mut w, take callee, args, made, None)
+    let good = block(mut w)
+    let bad = block(mut w)
+    let zero_tag = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, status, zero_tag)?
+    split(mut w, success, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    let capacity = block(mut w)
+    let invalid = block(mut w)
+    let four = literal(mut w, types.U8, 4)?
+    let short = binary(mut w, source.syntax.EQ, types.U8, status, four)?
+    split(mut w, short, capacity, invalid)
+    start(mut w, capacity, 0)
+    set_case(mut w, error, 1)
+    let room = field_place(c, ids, mut w, error, 1, 0, types.CAPACITY)?
+    for (k, v) in [(0u32, requested), (1u32, available)] {
+        let word = field_place(c, ids, mut w, room, 0, k, types.U64)?
+        write(mut w, word, v)
+    }
+    emit_term(mut w, source.closed_ops.Return([]))
+    start(mut w, invalid, 0)
+    set_case(mut w, error, 0)
+    emit_term(mut w, source.closed_ops.Return([]))
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    let result = field_place(c, ids, mut w, dst, 0, 0, place_word(c, ids, ok))?
+    let mut child = 0u64
+    for k in 0u64 .. list.len(kernel.parts) {
+        let t = kernel.parts[k]
+        let part = if shape.tuple {
+            let item = types.items(c.tys, ok)[k]
+            field_place(c, ids, mut w, result, 0, ir.narrow(k), place_word(c, ids, item))?
+        } else {
+            result
+        }
+        if shape.sealed[k] {
+            write(mut w, part, made[child])
+            child += 1
+        } else {
+            kernel_payload(m, c, ids, mut w, mut plain, t, part)?
+        }
+    }
+    emit_term(mut w, source.closed_ops.Return([]))
+    finish_cleanup(mut w)
+    Ok(take w)
+}
+
+// A kernel's helpers are local definitions, not links. Gather their core uses on the
+// member, the only place a use declaration may stand.
+fn kernel_bodies(
+    m: source.syntax.Module,
+    c: check.Checked,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+    n: u32,
+    kernel: Kernel,
+    mut core: List[String],
+) -> Result[Map[u32, RecipeBody], Issue] {
+    let i = kernel.function
+    let body = m.functions[i].body
+    let w = lower_body(m, c, ids, body, c.local_base[i], kernel.inner, n, None, true, true)?
+    let mut found: Map[u32, RecipeBody] = map.new()
+    ir.map_insert(mut found, check.NONE, recipe_body(take w, n)?)
+    let mut pending: List[u32] = [check.NONE]
+    while let Some(id) = ir.pop(mut pending) {
+        let mut calls: List[u32] = ir.empty_list()
+        let Some(code) = map.get(found, id) else {
+            return Error(Entry(id))
+        }
+        for site in code.sites {
+            for name in site.core {
+                if !list.contains(core, name) {
+                    ir.push(mut core, ir.dup(name))
+                }
+            }
+        }
+        for block in code.typed.blocks {
+            for inst in block.insts {
+                if let source.closed_ops.Call(source.closed_ops.DirectCall(to), ..) = inst {
+                    ir.push(mut calls, to)
+                }
+            }
+        }
+        for to in calls {
+            if map.contains(found, to) {
+                continue
+            }
+            if to >= ids.direct || !ids.secret_reach[int.widen(graph.members[int.widen(to)])] {
+                return Error(Entry(to))
+            }
+            ir.map_insert(mut found, to, normal_body(m, c, ids, graph, to)?)
+            ir.push(mut pending, to)
+        }
+    }
+    Ok(take found)
+}
+
+fn kernel_parameters(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    n: u32,
+) -> Result[(), Issue] {
+    let Some(kernel) = map.get(ids.kernels, n) else {
+        return Error(Entry(n))
+    }
+    let count = ir.narrow::[u64, u32](kernel.inputs + list.len(kernel.operands))
+    for _ in 0u32 .. count + 2 {
+        let _ = pointer(mut w, 0)
+    }
+    let first = block(mut w)
+    start(mut w, first, count + 2)
+    let stage = declared_place(mut w, 1, count + 1, 0)
+    w.stage = stage
+    let zero = literal(mut w, types.U64, 0)?
+    let mut secret = 0u32
+    let mut public: u32 = ir.narrow(kernel.inputs)
+    let mut fixed = Payload(base: check.NONE, offset: zero, limit: 0, encode: false)
+    if kernel.packed != 0 {
+        fixed.base = declared_place(mut w, 1, count - 1, 0)
+    }
+    for k in 0u64 .. list.len(kernel.inner.params) {
+        let t = kernel.inner.params[k]
+        if kernel.shape.uses == Some(k) {
+            ir.push(mut w.locals, check.NONE)
+            continue
+        }
+        if kernel.shape.len == Some(k) {
+            let at = w.stage
+            let len = header_word(mut w, at, 1)?
+            let around = literal(mut w, types.U64, kernel.fixed + kernel.plain)?
+            let size = binary(mut w, source.syntax.SUB, types.U64, len, around)?
+            ir.push(mut w.locals, size)
+            continue
+        }
+        let mut v = check.NONE
+        if kernel.shape.secret[k] {
+            v = secret
+            secret += 1
+        } else if octets(c, t) || t == types.STRING {
+            v = public
+            public += 1
+        }
+        if octets(c, t) || t == types.STRING {
+            ir.push(mut w.locals, v)
+            continue
+        }
+        let layout = declared(c, ids, t)
+        let at = if let Some(row) = layout {
+            declared_slot(mut w, row.row, row.size)
+        } else {
+            slot(mut w, t)?
+        }
+        if kernel.shape.secret[k] {
+            let base = declared_place(mut w, 1, v, 0)
+            let mut input = Payload(base: base, offset: zero, limit: 0, encode: false)
+            kernel_payload(m, c, ids, mut w, mut input, t, at)?
+        } else {
+            kernel_payload(m, c, ids, mut w, mut fixed, t, at)?
+        }
+        let value = if let Some(row) = layout {
+            address_of(mut w, at, row.row)
+        } else {
+            read(mut w, at, t)?
+        }
+        ir.push(mut w.locals, value)
+    }
+    Ok(())
+}
+
+fn kernel_result(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    value: u32,
+) -> Result[(), Issue] {
+    let Some(kernel) = map.get(ids.kernels, w.function) else {
+        return Error(Entry(w.function))
+    }
+    let t = w.result
+    let whole = if value == check.NONE {
+        w.output
+    } else {
+        parameter_place(c, ids, mut w, t, value)?
+    }
+    let stage = w.stage
+    let zero = literal(mut w, types.U64, 0)?
+    let length = header_word(mut w, stage, 1)?
+    let disclosed = literal(mut w, types.U64, kernel.plain)?
+    let offset = binary(mut w, source.syntax.SUB, types.U64, length, disclosed)?
+    let mut sealed = Payload(base: stage, offset: zero, limit: 0, encode: true)
+    let mut plain = Payload(base: stage, offset: offset, limit: 0, encode: true)
+    for k in 0u64 .. list.len(kernel.parts) {
+        let ty = kernel.parts[k]
+        if octets(c, ty) {
+            continue
+        }
+        let at = if kernel.shape.tuple {
+            field_place(c, ids, mut w, whole, 0, ir.narrow(k), ty)?
+        } else {
+            whole
+        }
+        if kernel.shape.sealed[k] {
+            kernel_payload(m, c, ids, mut w, mut sealed, ty, at)?
+        } else {
+            kernel_payload(m, c, ids, mut w, mut plain, ty, at)?
+        }
+    }
+    returned(ids, mut w, check.NONE, None)
+}
+
+fn barrier(mut w: Writer, v: u32) -> Result[u32, Issue] {
+    let result = register(mut w, types.U64)?
+    normal_runtime(mut w, 147, [value_arg(v)], [result], None)
+    Ok(result)
+}
+
+fn zero_mask(mut w: Writer, v: u32) -> Result[u32, Issue] {
+    let zero = literal(mut w, types.U64, 0)?
+    let neg = arithmetic(mut w, 1, zero, v, false)?.0
+    let either = combine(mut w, 8, types.U64, neg, v)?
+    let shift = literal(mut w, types.U64, 63)?
+    let high = binary(mut w, source.syntax.SHR, types.U64, either, shift)?
+    let one = literal(mut w, types.U64, 1)?
+    let mask = arithmetic(mut w, 1, high, one, false)?.0
+    barrier(mut w, mask)
+}
+
+fn kernel_scan(mut w: Writer, a: u32, b: u32, lookup: bool) -> Result[u32, Issue] {
+    let left = declared_place(mut w, 1, a, 0)
+    let len = header_word(mut w, left, 1)?
+    let mut right = check.NONE
+    let mut key = check.NONE
+    let wanted = if lookup {
+        key = widen_unsigned(mut w, b, types.U8, types.U64)?
+        literal(mut w, types.U64, 256)?
+    } else {
+        right = declared_place(mut w, 1, b, 0)
+        header_word(mut w, right, 1)?
+    }
+    let same = binary(mut w, source.syntax.EQ, types.U64, len, wanted)?
+    require_in_bounds(mut w, same)
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let acc = slot(mut w, types.U64)?
+    write(mut w, acc, zero)
+    let done = block(mut w)
+    let mut r = range_head(mut w, zero, len, done)?
+    let addr = word_at(mut w, left, r.index, types.U8)?
+    let x = read(mut w, addr, types.U8)?
+    let part = if lookup {
+        let diff = combine(mut w, 9, types.U64, r.index, key)?
+        let mask = zero_mask(mut w, diff)?
+        let wide = widen_unsigned(mut w, x, types.U8, types.U64)?
+        let held = barrier(mut w, wide)?
+        combine(mut w, 7, types.U64, held, mask)?
+    } else {
+        let _ = range_end(mut w, r.index, one, wanted, true)?
+        let other = word_at(mut w, right, r.index, types.U8)?
+        let y = read(mut w, other, types.U8)?
+        let diff = combine(mut w, 9, types.U8, x, y)?
+        widen_unsigned(mut w, diff, types.U8, types.U64)?
+    }
+    let prior = read(mut w, acc, types.U64)?
+    let next = combine(mut w, 8, types.U64, prior, part)?
+    let total = barrier(mut w, next)?
+    write(mut w, acc, total)
+    pay_step(mut w)
+    advance(mut w, mut r, one)?
+    start(mut w, done, 0)
+    read(mut w, acc, types.U64)
+}
+
+fn kernel_sealed(ids: Indices, mut w: Writer, v: u32) -> Result[u32, Issue] {
+    let Some(kernel) = map.get(ids.kernels, w.function) else {
+        return Error(Entry(w.function))
+    }
+    let stage = w.stage
+    let src = declared_place(mut w, 1, v, 0)
+    let length = header_word(mut w, stage, 1)?
+    let around = literal(mut w, types.U64, kernel.fixed + kernel.plain)?
+    let size = binary(mut w, source.syntax.SUB, types.U64, length, around)?
+    let count = header_word(mut w, src, 1)?
+    let fits = binary(mut w, source.syntax.EQ, types.U64, count, size)?
+    require_in_bounds(mut w, fits)
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let start_at = literal(mut w, types.U64, kernel.fixed)?
+    let done = block(mut w)
+    let mut r = range_head(mut w, zero, count, done)?
+    let pos = arithmetic(mut w, 0, start_at, r.index, false)?.0
+    let from = word_at(mut w, src, r.index, types.U8)?
+    let byte = read(mut w, from, types.U8)?
+    let _ = range_end(mut w, pos, one, length, true)?
+    let to = word_at(mut w, stage, pos, types.U8)?
+    write(mut w, to, byte)
+    pay_step(mut w)
+    advance(mut w, mut r, one)?
+    start(mut w, done, 0)
+    Ok(v)
+}
+
+fn kernel_operation(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let op = check.token_text(m, check.token_of(m, f))
+    let t = c.types[int.widen(x.index)]
+    let first = check.arg(m, args, 0).value
+    let a = expression(m, c, ids, mut w, first)?
+    if op == "require_shape" {
+        require_in_bounds(mut w, a)
+        return Ok(check.NONE)
+    }
+    if op == "sealed" {
+        return kernel_sealed(ids, mut w, a)
+    }
+    if op == "eq_fixed" || op == "zero_mask" {
+        let diff = if op == "zero_mask" {
+            a
+        } else {
+            let b = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+            kernel_scan(mut w, a, b, false)?
+        }
+        let mask = zero_mask(mut w, diff)?
+        let (dst, row) = result_slot(c, ids, mut w, t, output)?
+        let bits = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+        write(mut w, bits, mask)
+        return Ok(address_of(mut w, dst, row))
+    }
+    let wide = if op == "select_u32" {
+        let ty = c.types[int.widen(first.index)]
+        let at = parameter_place(c, ids, mut w, ty, a)?
+        let bits = field_place(c, ids, mut w, at, 0, 0, types.U64)?
+        let mask = read(mut w, bits, types.U64)?
+        let yes = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+        let no = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+        let word = barrier(mut w, mask)?
+        let held = register(mut w, types.U32)?
+        emit_inst(mut w, source.closed_ops.Convert(held, None, word, 1))
+        let diff = combine(mut w, 9, types.U32, yes, no)?
+        let keep = combine(mut w, 7, types.U32, diff, held)?
+        return combine(mut w, 9, types.U32, no, keep)
+    } else if op == "lookup_u8" {
+        let b = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+        kernel_scan(mut w, a, b, true)?
+    } else {
+        let word = widen_unsigned(mut w, a, t, types.U64)?
+        barrier(mut w, word)?
+    }
+    if t == types.U64 {
+        return Ok(wide)
+    }
+    let result = register(mut w, t)?
+    emit_inst(mut w, source.closed_ops.Convert(result, None, wide, 1))
+    Ok(result)
+}

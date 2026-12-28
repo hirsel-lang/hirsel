@@ -2170,8 +2170,9 @@ its own table: the plan of a launch gives the table's place in the data section,
 refuses the image when the table, a descriptor, its rows or its code lie outside that image. A
 call that names a descriptor of another image in the same process is refused and runs nothing.
 
-The assembler does not place this block in an image yet. It refuses a function that holds a
-`SecretCall`.
+The assembler resolves each call through its call row to the descriptor of the named secret
+body. It refuses a descriptor with a nonzero `per` or `block` because the image charges a fixed
+step budget for each invocation.
 
 ## Gates
 
