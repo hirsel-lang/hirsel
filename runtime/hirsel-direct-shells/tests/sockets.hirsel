@@ -703,6 +703,39 @@ fn silent_io(ctx: u64, out: u64, input: u64) -> u8 noalloc {
     0u8
 }
 
+// An empty send answers without writing. A null clock never expires.
+@private_kernel
+fn empty_send(ctx: u64, handle: u64, clock: u64) -> Reply noalloc {
+    let empty = [0u64, 0u64, 0u64]
+    let kind = if clock == 0 {
+        0u8
+    } else {
+        1u8
+    }
+    let r = c.hirsel_core_host_send_pair(
+        ctx,
+        handle,
+        rt.ptr(empty),
+        rt.ptr(empty),
+        kind,
+        clock,
+        1,
+        0,
+    )
+    require(r.value == 0 && r.written == 0, 239)
+    r
+}
+
+// The send that was cancelled answers Aborted, and the next one raises Cancelled.
+@private_kernel
+fn cancelled_io(ctx: u64, out: u64, input: u64) -> u8 noalloc {
+    let ran = silent_io(ctx, out, input)
+    require(ran == 0u8 && rt.load64(out) == 7, 225)
+    let r = empty_send(ctx, rt.load64(input), 0)
+    require(r.status == 1u8 && r.error == 0, 241)
+    1u8
+}
+
 @private_kernel
 fn silent_peer(ctx: u64, handle: u64) noalloc {
     let timer = c.hirsel_core_provide_clock(ctx, 0, 0, 0)
@@ -734,6 +767,15 @@ fn silent_peer(ctx: u64, handle: u64) noalloc {
         )
         rt.store64(rt.ptr(args) + 8, clock)
         i = i + 1
+    }
+    if (handle & 3) == 2 {
+        // The timer has passed 1. An empty send reads it, but not the machine's own clock.
+        let late = empty_send(ctx, handle, clock)
+        require(late.status == 0u8 && late.error == 6, 242)
+        let never = empty_send(ctx, handle, 0)
+        let machine = empty_send(ctx, handle, 3)
+        require(never.status == 0u8 && never.error == 0, 243)
+        require(machine.status == 0u8 && machine.error == 0, 244)
     }
     c_void.hirsel_core_hostfile_drop(ctx, timer.written)
 }
@@ -930,8 +972,13 @@ fn tcp_laws(ctx: u64, until: u64) noalloc {
     }
     silent_peer(ctx, a.value)
     silent_peer(ctx, b.written)
-    c_void.hirsel_core_socket_drop(ctx, a.value)
     c_void.hirsel_core_socket_drop(ctx, a.written)
+    // The read half still holds the row.
+    let closed = empty_send(ctx, a.written, 0)
+    require(closed.status == 0u8 && closed.error == 1, 245)
+    c_void.hirsel_core_socket_drop(ctx, a.value)
+    let gone = empty_send(ctx, a.written, 0)
+    require(gone.status == 0u8 && gone.error == 1, 246)
     c_void.hirsel_core_socket_drop(ctx, b.value)
     c_void.hirsel_core_socket_drop(ctx, b.written)
     c_void.hirsel_core_socket_drop(ctx, listener)
@@ -939,7 +986,8 @@ fn tcp_laws(ctx: u64, until: u64) noalloc {
 
 // RFC 9293 section 3.10.4: an aborted connection drops its queued bytes and resets the
 // peer, while an orderly close delivers every queued byte and then the end of stream.
-// `last` is how the writer's last send ended: 0 in success, 6 past its deadline, 7 cancelled.
+// `last` is how the writer's last send ended: 0 in success, 1 in success with no bytes after
+// one past its deadline, 6 past its deadline, 7 cancelled.
 @private_kernel
 fn close_law(
     ctx: u64,
@@ -989,14 +1037,21 @@ fn close_law(
             0,
             65536,
             rt.ptr(args),
-            silent_io,
+            cancelled_io,
             Layout(input: pair, result: word),
             0,
         )
         require(task.status == 0u8 && c.hirsel_core_direct_yield(ctx), 224)
         c_void.hirsel_core_cancel(ctx, task.task)
         let joined = c.hirsel_core_join(ctx, task.task, rt.ptr(args) + 8, 0)
-        require(joined.status == 0u8 && rt.load64(rt.ptr(args) + 8) == 7, 225)
+        require(joined.status == 0u8 && joined.kind != 0u8, 225)
+        if joined.causes != 0 {
+            c_void.hirsel_core_causes_drop(joined.causes)
+        }
+    }
+    if last == 1 {
+        let r = empty_send(ctx, a.written, 3)
+        require(r.status == 0u8 && r.error == 0, 247)
     }
     let mut got = 0
     let mut end = 0xffffffffffffffff
@@ -1047,7 +1102,7 @@ fn close_law(
         }
         got = got + r.value
     }
-    if last == 0 {
+    if last <= 1 {
         require(closed && end == 0 && got == queued, 228)
     } else {
         require(end == 5 && got < queued, 229)
@@ -1060,9 +1115,9 @@ fn close_law(
 fn close_laws(ctx: u64, until: u64) noalloc {
     let listener = c.hirsel_core_host_listen(ctx, 2, 0u8, 0, 0x7f000001, 0u16, 1u16, 0)
     require(listener.status == 0u8 && listener.error == 0, 219)
-    let ends = [0u64, 6u64, 7u64]
+    let ends = [0u64, 1u64, 6u64, 7u64]
     let mut i = 0
-    while i < 6 {
+    while i < 8 {
         let last = rt.load64(rt.ptr(ends) + 8 * (i >> 1))
         close_law(ctx, listener.value, listener.port, until, last, (i & 1) == 0)
         i = i + 1
