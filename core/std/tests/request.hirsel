@@ -144,6 +144,191 @@ fn payment(take m: Inbox) -> Payment {
     take p
 }
 
+type MixedJob = std.request.Request[Sender[u64], u64]
+
+type MixedInbox: send = Mixed(MixedJob) | Halt
+
+fn mixed(take p: MixedJob) -> MixedInbox {
+    Mixed(take p)
+}
+
+fn mixed_unwrap(take m: MixedInbox) -> MixedJob {
+    let Mixed(take p) = take m else {
+        fail("expected mixed request")
+    }
+    take p
+}
+
+fn mixed_unwrap_never(take _m: MixedInbox) -> MixedJob {
+    fail("unwrap called on admission")
+}
+
+fn mixed_worker(take inbox: Receiver[MixedInbox]) waits {
+    let Mixed(
+        std.request.Request(payload: take payload, reply: take reply),
+    ) = result.unwrap(channel.receive(inbox)) else {
+        fail("expected mixed request")
+    }
+    result.unwrap(channel.try_send(payload, 17))
+    result.unwrap(std.request.answer(take reply, 29))
+}
+
+fn mixed_drop_reply(take inbox: Receiver[MixedInbox]) waits {
+    let Mixed(
+        std.request.Request(payload: take _payload, reply: take _reply),
+    ) = result.unwrap(channel.receive(inbox)) else {
+        fail("expected mixed request")
+    }
+}
+
+fn mixed_try(
+    take to: Sender[MixedInbox],
+    take arg: Sender[u64],
+) -> std.request.Response[u64] waits {
+    result.unwrap(std.request.try_ask_variant_until(to, take arg, mixed, mixed_unwrap_never, Never))
+}
+
+fn mixed_no_room(take to: Sender[MixedInbox], take arg: Sender[u64]) waits {
+    let _ = bound bytes 0 {
+        std.request.try_ask_variant_until(to, take arg, mixed, mixed_unwrap_never, Never)
+    }
+}
+
+fn close_mixed(take _inbox: Receiver[MixedInbox]) {}
+
+@test
+fn variant_answer_does_not_unwrap(tasks: Tasks) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let worker = task.spawn(tasks, bytes 65536, take inbox, mixed_worker)
+    let Ok(
+        Answered(29),
+    ) = std.request.try_ask_variant_until(to, take arg, mixed, mixed_unwrap_never, Never) else {
+        fail("provider refused")
+    }
+    assert(result.unwrap(channel.try_receive(observe)) == 17)
+    result.unwrap(task.join(take worker))
+}
+
+@test
+fn variant_full_returns_original_payload(clock: Clock) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let (first, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Ok(
+        Unknown(TimedOut),
+    ) = std.request.try_ask_variant_until(to, take first, mixed, mixed_unwrap, At(clock, 0)) else {
+        fail("admitted before work started")
+    }
+    let (other, back): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Error(
+        Full(take returned),
+    ) = std.request.try_ask_variant_until(to, take other, mixed, mixed_unwrap, At(clock, 0)) else {
+        fail("full")
+    }
+    assert(channel.depth(inbox) == 1)
+    close_mixed(take inbox)
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("queued sender leaked")
+    }
+    result.unwrap(channel.try_send(take returned, 41))
+    assert(result.unwrap(channel.try_receive(back)) == 41)
+}
+
+@test
+fn variant_closed_returns_original_payload() waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    close_mixed(take inbox)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Error(
+        Closed(take returned),
+    ) = std.request.try_ask_variant_until(to, take arg, mixed, mixed_unwrap, Never) else {
+        fail("closed")
+    }
+    result.unwrap(channel.try_send(take returned, 43))
+    assert(result.unwrap(channel.try_receive(observe)) == 43)
+}
+
+@test
+fn variant_timeout_keeps_admitted_work(clock: Clock) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Ok(
+        Unknown(TimedOut),
+    ) = std.request.try_ask_variant_until(
+        to,
+        take arg,
+        mixed,
+        mixed_unwrap_never,
+        At(clock, 0),
+    ) else {
+        fail("reply deadline prevented admission")
+    }
+    let Mixed(
+        std.request.Request(payload: take payload, reply: take reply),
+    ) = result.unwrap(channel.receive(inbox)) else {
+        fail("request missing from mixed inbox")
+    }
+    result.unwrap(channel.try_send(payload, 47))
+    let Error(Closed(53)) = std.request.answer(take reply, 53) else {
+        fail("late answer")
+    }
+    assert(result.unwrap(channel.try_receive(observe)) == 47)
+}
+
+@test
+fn variant_dropped_reply_is_unknown(tasks: Tasks) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let worker = task.spawn(tasks, bytes 65536, take inbox, mixed_drop_reply)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Ok(
+        Unknown(Dropped),
+    ) = std.request.try_ask_variant_until(to, take arg, mixed, mixed_unwrap_never, Never) else {
+        fail("unknown")
+    }
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("payload retained")
+    }
+    result.unwrap(task.join(take worker))
+}
+
+@test
+fn variant_cancel_after_admission(tasks: Tasks) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let waiter = task.spawn(tasks, bytes 65536, take to, take arg, mixed_try)
+    let Mixed(
+        std.request.Request(payload: take payload, reply: take reply),
+    ) = result.unwrap(channel.receive(inbox)) else {
+        fail("request missing")
+    }
+    let Error(Cancelled(_)) = std.task.cancel_join(take waiter) else {
+        fail("cancel")
+    }
+    result.unwrap(channel.try_send(payload, 59))
+    let Error(Closed(61)) = std.request.answer(take reply, 61) else {
+        fail("late")
+    }
+    assert(result.unwrap(channel.try_receive(observe)) == 59)
+}
+
+@test
+fn variant_setup_refusal_releases_payload(tasks: Tasks) waits {
+    let (to, inbox): (Sender[MixedInbox], Receiver[MixedInbox]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let waiter = task.spawn(tasks, bytes 65536, take to, take arg, mixed_no_room)
+    let Error(Failed(causes)) = task.join(take waiter) else {
+        fail("expected capacity")
+    }
+    assert(
+        std.task.causes_text(causes)
+            == "Capacity: requested \(option.unwrap(charge.channel(8, 1))), available 0",
+    )
+    assert(channel.depth(inbox) == 0)
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("setup leaked")
+    }
+}
+
 fn decline(take inbox: Receiver[Inbox]) waits {
     let std.request.Request(
         payload: take key,

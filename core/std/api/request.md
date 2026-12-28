@@ -18,6 +18,12 @@ only. Even an expired deadline can enqueue work. A worker that must skip
 expired work needs a deadline in the payload and must check it before
 starting. A queued answer can win the receive even at expiry.
 
+`try_ask_variant_until` has the same admission and reply-wait behavior for a
+mixed inbox. Give it a constructor that wraps the complete request in one
+variant and its inverse. The inverse runs only when admission fails, so a
+rejected payload can be returned without waiting. An admitted request remains
+in the inbox after a timeout.
+
 | Result | What the caller knows |
 | --- | --- |
 | `Error(Full(q))` or `Error(Closed(q))` | Nothing was admitted. Only the immediate form can return `Full`. |
