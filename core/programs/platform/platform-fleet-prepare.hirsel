@@ -42,6 +42,7 @@ type Preparation {
 type PrepareBegun =
     AlreadyPrepared
     | CannotPrepare(operator.PrepareWhy)
+    | EarlierCopyEnds
     | BeganPrepare(GroupRow, launcher.Attempt, Option[GroupRow])
 
 fn record_bytes(record: Inline[u8, 32]) -> Bytes {
@@ -681,14 +682,28 @@ fn start_release(
     }
     let name = view record.app.name
     let builds = recorded_builds(places, record.app)?
-    // A launch pinned to the earlier activation may still be exiting. Read the order
-    // again on the controller's next delivery, without disturbing that process.
-    if option.is_some(order.activation) && has_process(h, name) {
+    let over = seat_over(h, order, name) ?=> |e| host_refused(refused_text(e))
+    // A copy whose seat is over ends by itself once its Store refuses it, and a launch pinned to
+    // the earlier activation may still be exiting. Read the order again on the controller's next
+    // delivery, without disturbing that process.
+    if (option.is_some(order.activation) || over) && has_process(h, name) {
         return Ok(PrepareExpired)
     }
     let prior = former_births(h, order, places)?
-    let begun = begin_release(mut h, order, record, places, prior, request, deadline)
+    for local in prior {
+        if !local.kept && runs_here(h, operator.birth_text(local.birth)) {
+            // After a move the controller names every birth that is still seated here.
+            if option.is_some(order.holder_seat) {
+                return Ok(PrepareExpired)
+            }
+            return Error(RunsHere)
+        }
+    }
+    let begun = begin_release(mut h, order, record, places, prior, over, request, deadline)
         ?=> |e| host_refused(refused_text(e))
+    if let EarlierCopyEnds = begun {
+        return Ok(PrepareExpired)
+    }
     if let CannotPrepare(why) = view begun {
         return Error(clone(why))
     }
@@ -869,6 +884,30 @@ fn runs_here(h: Host, name: String) -> bool waits {
     }
 }
 
+/// Whether the App's seat on this host is older than the one that serves the Place now, so its
+/// Store takes no more commits from here.
+fn seat_over(h: Host, order: operator.PrepareOrder, name: String) -> Result[bool, Refused] waits {
+    let Some(serving) = order.holder_seat else {
+        return Ok(false)
+    }
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let (
+        Some(held),
+        Some(g),
+    ) = (
+        st(store.get(reader, snap, h.t.assignments, name))?,
+        st(store.get(reader, snap, h.t.groups, name))?,
+    ) else {
+        return Ok(false)
+    }
+    Ok(
+        held.place == order.place
+            && held.group_incarnation == g.incarnation
+            && held.generation < serving,
+    )
+}
+
 fn has_process(h: Host, name: String) -> bool {
     let v = vol_read(h, name)
     option.is_some(v.run)
@@ -917,10 +956,12 @@ fn begin_release(
     record: AdmissionRecord,
     places: Option[PlacesRecord],
     prior: List[FormerBirth],
+    over: bool,
     request: Bytes,
     deadline_ms: u64,
 ) -> Result[PrepareBegun, Refused] waits {
-    let busy = runs_here(h, record.app.name)
+    let busy = !over && runs_here(h, record.app.name)
+    let undeposed = over && !deposed_at_rest(h, record.app.name)
     let classes = approved_classes(record.app.classes)
     let opening = places_opening(h)
     let fleet = option.is_some(fleet_bucket(h))
@@ -934,7 +975,7 @@ fn begin_release(
                 store.copy_env(order),
                 store.copy_env(record),
                 store.copy_env(request),
-                (busy, store.copy_env(prior)),
+                (busy, store.copy_env(prior), undeposed),
                 deadline_ms,
                 (store.copy_env(classes), opening, fleet, store.copy_env(places)),
             ),
@@ -948,6 +989,9 @@ fn begin_release(
                 if place_taken(tx, t, name, place)? {
                     return Ok(CannotPrepare(HostRefused("another App of this host has the Place")))
                 }
+                if let Some(_) = st(store.fetch(tx, t.deleting, name))? {
+                    return Ok(EarlierCopyEnds)
+                }
                 let seat = st(store.fetch(tx, t.assignments, name))?
                 if let Some(held) = view seat {
                     if held.place != place {
@@ -958,6 +1002,14 @@ fn begin_release(
                 let found = st(store.fetch(tx, t.groups, name))?
                 let mut retry = false
                 if let Some(mut g) = clone(found) {
+                    if env.4.2 {
+                        // The host restarted before this copy found out that its seat was over.
+                        if let Some(
+                            WakeRow(wake: Dirty(gen), ..),
+                        ) = st(store.fetch(tx, t.wake, name))? {
+                            let _ = mark_clean(mut tx, t, name, gen, None)?
+                        }
+                    }
                     let wake = st(store.fetch(tx, t.wake, name))?
                     retry = unclaimed_cut(g, seat, env.1, record)
                     let dirty = if let Some(WakeRow(wake: Dirty(_), ..)) = wake {
@@ -998,7 +1050,7 @@ fn begin_release(
                         None => false,
                     }
                     if option.is_some(g.retiring) || option.is_some(g.capture_gen) {
-                        return Ok(CannotPrepare(HostRefused("the App is being removed or saved")))
+                        return Ok(EarlierCopyEnds)
                     }
                     if !prepared && !stayed {
                         return Ok(CannotPrepare(HostRefused(
@@ -1020,9 +1072,6 @@ fn begin_release(
                     } else {
                         leave_seat(mut tx, t, name, held)?
                     }
-                }
-                if let Some(_) = st(store.fetch(tx, t.deleting, name))? {
-                    return Error(Retiring)
                 }
                 check_group_sites(tx, t, [group_sites(spec)])?
                 let mut u = usage_of(tx, t, spec.tenant)?

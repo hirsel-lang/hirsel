@@ -554,6 +554,13 @@ move.
 - **An App that was here before.** A stopped group of an earlier stay is replaced with the
   record's settings and release. Its old assignment ends in the same transaction, and only a
   move of a later generation seats the App again. A group that runs is refused with `RunsHere`.
+- **An earlier copy that still ends.** After a move the order also names the generation of the
+  seat that serves the Place. A host whose own seat is older holds a copy whose Store takes no
+  more commits, but the copy may run until it finds that out. The host leaves it alone and
+  answers `PrepareAnswer(None)`. It answers the same while an earlier group of that name is being
+  removed or saved, and while a birth that the order does not keep still ends. The controller
+  stores no refusal, sends the order again as usual, and the host prepares the release once the
+  copy has ended.
 - **Repeats.** The host answers a repeated order with that attempt's present state. An order
   with a higher attempt replaces the one before it. An order whose attempt is below the highest
   one this incarnation has seen for the Place, in a `PrepareAsk` or a `DropPreparedAsk`, changes
@@ -627,6 +634,8 @@ move.
   restart gives the host the whole time again. When the time is up, or the host refuses, the
   Prepare ends and the reason is one of the Place's refusals ("Destination reservation and
   phased drain"); the Place stays with its holder.
+  The first Places record that the controller keeps for an App ends its refusals, because no
+  host could prepare the App without one.
 - **Dropping.** Another target, a refusal, the time limit, a target that is no longer
   `Serving` and the removal of the Place end a Prepare without a move. The same transaction
   writes a drop row for `(Place, node)`. The controller sends `DropPrepared` for it every
