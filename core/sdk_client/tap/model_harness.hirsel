@@ -33,6 +33,7 @@ pub type ProtocolFaultConfig: key + send {
     ring_capacity: u64,
     max_reconnects: u64,
     queue_full_once: bool,
+    retention: client.kernel.FailureRetention,
 }
 
 pub type ProtocolSummary: key + send {
@@ -50,6 +51,7 @@ pub type ProtocolSummary: key + send {
     subscriptions_published: u64,
     fates_published: u64,
     retained_failures: u64,
+    released_failures: u64,
 }
 
 type WirePacket {
@@ -97,6 +99,7 @@ type OracleIntent {
     settled: bool,
     retained: bool,
     acked: bool,
+    outcome: Option[client.wire.FateOutcome],
     fate_count: u64,
 }
 
@@ -122,6 +125,7 @@ type OracleState {
     backpressure_hits: u64,
     subscriptions_published: u64,
     retained_failures: u64,
+    released_failures: u64,
 }
 
 pub opaque type ProtocolHarness {
@@ -149,6 +153,7 @@ pub fn default_fault_config() -> ProtocolFaultConfig {
         ring_capacity: 512,
         max_reconnects: 16,
         queue_full_once: false,
+        retention: ReleaseFailures,
     )
 }
 
@@ -240,6 +245,12 @@ pub fn harness_new(cfg: ProtocolFaultConfig) -> ProtocolHarness {
     let tap = option.unwrap(new("proto-model", Payload, cfg.ring_capacity, None, "hirsel.17"))
     let mut d = session(proto_place(), 17, take tap)
     client.driver.reconnecting(mut d)
+    client.driver.with_state(
+        mut d,
+        fn(mut s: client.kernel.ClientState) {
+            client.kernel.retain_failures(mut s, cfg.retention)
+        },
+    )
     let open = client.wire.Open(
         required: [SessionMemory, Live],
         hard: client.wire.Budget(bytes: 1000000, work: 10000),
@@ -279,6 +290,7 @@ pub fn harness_new(cfg: ProtocolFaultConfig) -> ProtocolHarness {
             backpressure_hits: 0,
             subscriptions_published: 0,
             retained_failures: 0,
+            released_failures: 0,
         ),
         c2s: list.new(),
         s2c: list.new(),
@@ -702,9 +714,19 @@ fn oracle_record_fates(
             ) => list.len(raw) >= 4 && list.slice(raw, 0, 4) == b"\x00\x00\x00\x00",
             Runner(..) | LocalRefusal(..) | LocallyUnknown => false,
         }
+        h.oracle.intents[idx].outcome = Some(clone(fate.outcome))
         if is_queued && !succeeded {
-            h.oracle.intents[idx].retained = true
-            h.oracle.retained_failures += 1
+            let retained = match h.cfg.retention {
+                ReleaseFailures => false,
+                TransportErrors => fate.outcome == LocallyUnknown,
+                AllFailures => true,
+            }
+            h.oracle.intents[idx].retained = retained
+            if retained {
+                h.oracle.retained_failures += 1
+            } else {
+                h.oracle.released_failures += 1
+            }
         }
     }
     Ok(())
@@ -768,16 +790,32 @@ fn check_invariants(h: ProtocolHarness) -> Result[(), String] {
         if intent.fate_count > 1 {
             return Error("invariant(no-duplicate): intent received multiple fates")
         }
+        let expect_retained = intent.retained && !intent.acked
         let mut live_matches = 0u64
         for p in pending_list {
             if p.intent == intent.id {
                 live_matches += 1
+                if p.arguments != intent.id {
+                    return Error("invariant(no-loss): pending intent changed its arguments")
+                }
+                let held = if let Retained(outcome) = p.phase {
+                    Some(clone(outcome))
+                } else {
+                    None
+                }
+                let expected_held = if expect_retained {
+                    clone(intent.outcome)
+                } else {
+                    None
+                }
+                if held != expected_held {
+                    return Error("invariant(accounting): retained outcome differs from its fate")
+                }
             }
         }
         if live_matches > 1 {
             return Error("invariant(no-duplicate): duplicate pending intent in kernel")
         }
-        let expect_retained = intent.retained && !intent.acked
         let expect_in_pending = !intent.settled || expect_retained
         if expect_in_pending {
             expected_pending += 1
@@ -831,6 +869,7 @@ pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[()
                             settled: false,
                             retained: false,
                             acked: false,
+                            outcome: None,
                             fate_count: 0,
                         ),
                     )
@@ -855,6 +894,7 @@ pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[()
                             settled: false,
                             retained: false,
                             acked: false,
+                            outcome: None,
                             fate_count: 0,
                         ),
                     )
@@ -880,6 +920,7 @@ pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[()
                             settled: false,
                             retained: false,
                             acked: false,
+                            outcome: None,
                             fate_count: 0,
                         ),
                     )
@@ -905,6 +946,7 @@ pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[()
                             settled: false,
                             retained: false,
                             acked: false,
+                            outcome: None,
                             fate_count: 0,
                         ),
                     )
@@ -1159,11 +1201,13 @@ pub fn harness_step(mut h: ProtocolHarness, action: ProtocolAction) -> Result[()
         ClientAckFailure(tag) => {
             let id = intent_id(tag)
             if let Some(idx) = find_oracle_intent(h.oracle, id) {
-                if h.oracle.intents[idx].retained && !h.oracle.intents[idx].acked {
-                    if client.driver.submit(mut h.driver, Acknowledge(clone(id)), h.now_us)
-                        == None {
-                        h.oracle.intents[idx].acked = true
-                    }
+                let held = h.oracle.intents[idx].retained && !h.oracle.intents[idx].acked
+                let refusal = client.driver.submit(mut h.driver, Acknowledge(clone(id)), h.now_us)
+                if held != (refusal == None) {
+                    return Error("invariant(accounting): acknowledgement misjudged a held failure")
+                }
+                if held {
+                    h.oracle.intents[idx].acked = true
                 }
             }
         },
@@ -1316,5 +1360,6 @@ pub fn harness_summary(h: ProtocolHarness) -> ProtocolSummary {
         subscriptions_published: h.oracle.subscriptions_published,
         fates_published: h.oracle.total_fates,
         retained_failures: h.oracle.retained_failures,
+        released_failures: h.oracle.released_failures,
     )
 }
