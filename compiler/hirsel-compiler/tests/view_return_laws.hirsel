@@ -1223,18 +1223,84 @@ fn view_return_aliased_view_fields_release_nothing_lent() {
         ),
     ] {
         let code = "type Bag { xs: List[u64], n: u64 }\n\(decls)\nscoped type Boxed { seen: \(field), n: u64 }\nfn boxed(b: Bag) -> Boxed in b { Boxed(seen: \(value), n: 1) }\nfn mk(k: u64) -> Bag { Bag(xs: [k, k, k], n: k) }\nfn one(b: Bag) -> u64 { let r = boxed(b); \(read) }\nfn main() -> u64 { let b = mk(1); let s = one(b); let z = mk(8); s + one(b) + z.xs[0] + 100 * b.xs[0] }\n"
-        let mut m = inc_read_units([("app", code)])
-        let c = match check.check(mut m) {
-            Ok(take checked) => take checked,
-            Error(r) => fail("\(field): \(r.message)"),
-        }
-        let bodies = match native.bodies(m, c, member.X86_64Linux) {
-            Ok(take bs) => take bs,
-            Error(why) => fail("\(field): \(why)"),
-        }
-        let ran = rn_start_in(rn_vm(), c, bodies)
-        if ran.result != Some([110u64]) || ran.leaked != 0 {
-            fail("\(field): leaked \(ran.leaked), \(ran.label)")
-        }
+        aliased_run(field, inc_read_units([("app", code)]), 110)
     }
+}
+
+fn aliased_run(name: String, take m: source.syntax.Module, want: u64) {
+    let mut m = take m
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => fail("\(name): \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("\(name): \(why)"),
+    }
+    let ran = rn_start_in(rn_vm(), c, bodies)
+    if ran.result != Some([want]) || ran.leaked != 0 {
+        fail("\(name): leaked \(ran.leaked), \(ran.label)")
+    }
+}
+
+// Three rounds make and drop a holder, then allocate a list over any storage it freed. Each `one`
+// reads 1 from the lender and 3 from the list the holder owns, and the last read is the lender's.
+fn aliased_rounds(decls: String, one: String) -> String {
+    "type Bag { xs: List[u64], n: u64 }\n\(decls)\n\(one)\nfn mk(k: u64) -> Bag { Bag(xs: [k, k, k], n: k) }\nfn main() -> u64 { let b = mk(1); let mut s = 0u64; for i in 0u64 .. 3 { s += one(b); let z = mk(8); s += z.xs[0] }\n s + 100 * b.xs[0] }\n"
+}
+
+// A holder with a list of its own beside the lent one frees its own list and no other, however an
+// alias names the view and however the holder is read.
+@test
+fn view_return_aliased_views_beside_owned_lists() {
+    let list = "View[List[u64]]"
+    let opt = "match r.seen { Some(x) => x[0], None => 0 }"
+    for (
+        decls,
+        field,
+        value,
+        read,
+    ) in [
+        ("type Seen = \(list)", "Seen", "view b.xs", "r.seen[0]"),
+        ("type A = \(list)\ntype B = A\ntype C = B", "C", "view b.xs", "r.seen[0]"),
+        ("type Id[T] = View[T]", "Id[List[u64]]", "view b.xs", "r.seen[0]"),
+        ("type Look[T] = Option[View[T]]", "Look[List[u64]]", "Some(view b.xs)", clone(opt)),
+        (
+            "type Seen = \(list)",
+            "Result[Seen, List[u64]]",
+            "Ok(view b.xs)",
+            "match r.seen { Ok(x) => x[0], Error(_) => 0 }",
+        ),
+        (
+            "type Seen = \(list)\nscoped type In { d: Seen, o: List[u64] }",
+            "In",
+            "In(d: view b.xs, o: [2])",
+            "r.seen.d[0]",
+        ),
+        // These own what they hold: an alias of no view, and a parameter named as an alias of one.
+        ("type Owned = List[u64]", "Owned", "clone(b.xs)", "r.seen[0]"),
+        ("type T = \(list)\ntype Id[T] = T", "Id[List[u64]]", "clone(b.xs)", "r.seen[0]"),
+    ] {
+        let holder = "\(decls)\nscoped type Boxed { seen: \(field), own: List[u64] }\nfn boxed(b: Bag) -> Boxed in b { Boxed(seen: \(value), own: [3, 4]) }"
+        let one = "fn one(b: Bag) -> u64 { let r = boxed(b); (\(read)) + r.own[0] }"
+        aliased_run(field, inc_read_units([("app", aliased_rounds(holder, one))]), 136)
+    }
+    let holder = "type Seen = \(list)\nscoped type Boxed { seen: Seen, own: List[u64] }\nfn boxed(b: Bag) -> Boxed in b { Boxed(seen: view b.xs, own: [3, 4]) }"
+    for body in [
+        "boxed(b).seen[0] + boxed(b).own[0]",
+        "match boxed(b) { Boxed(seen: s, own: o) => s[0] + o[0] }",
+        "let r = boxed(b); let Boxed(seen: s, own: o) = r; s[0] + o[0]",
+    ] {
+        let code = aliased_rounds(holder, "fn one(b: Bag) -> u64 { \(body) }")
+        aliased_run(body, inc_read_units([("app", code)]), 136)
+    }
+    let sum = "type Seen = \(list)\nscoped type Boxed = Has(Option[Seen]) | Own(List[u64])\nfn boxed(b: Bag, lent: bool) -> Boxed in b { if lent { Has(Some(view b.xs)) } else { Own([3, 4]) } }\nfn read(b: Bag, lent: bool) -> u64 { let r = boxed(b, lent); match r { Has(Some(x)) => x[0], Has(None) => 0, Own(x) => x[0] } }"
+    let code = aliased_rounds(sum, "fn one(b: Bag) -> u64 { read(b, true) + read(b, false) }")
+    aliased_run("sum", inc_read_units([("app", code)]), 136)
+    // The app cannot see `A`, and its own `A` is not the one that `Seen` reads.
+    let far =
+        "type A = List[u64]\nscoped type Boxed { seen: lib.session.Seen, own: A }\nfn boxed(b: Bag) -> Boxed in b { Boxed(seen: view b.xs, own: [3, 4]) }"
+    let one = "fn one(b: Bag) -> u64 { let r = boxed(b); r.seen[0] + r.own[0] }"
+    let lib = "type A = \(list)\npub type Seen = A\n"
+    aliased_run("lib.session.Seen", field_graph(lib, aliased_rounds(far, one)), 136)
 }
