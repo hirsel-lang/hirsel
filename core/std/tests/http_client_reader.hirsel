@@ -750,7 +750,7 @@ fn http_client_rewritten_head_budget() {
             headers: take headers,
             body: Fixed(17),
         )
-        let actual = std.http_client.preflight("local", req, true)
+        let actual = std.http_client.preflight("local", req, true, std.http_client.request_limits())
         if let (0, Ok(8192)) | (1, Error(FieldsTooLarge)) = (extra, actual) {} else {
             fail("unexpected result")
         }
@@ -762,7 +762,13 @@ fn http_client_rewritten_head_budget() {
         body: Chunked,
     )
     assert(
-        result.unwrap(std.http_client.preflight("local", req, false))
+        result
+            .unwrap(std.http_client.preflight(
+            "local",
+            req,
+            false,
+            std.http_client.request_limits(),
+        ))
             == list.len(
                 b"POST /sink HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n",
             ),
@@ -2971,4 +2977,98 @@ fn http_client_reader_phase_and_partial_head_invariants() {
     }
     assert(out == b"hi")
     assert(result.unwrap(zero_alloc))
+}
+
+@test
+fn http_client_request_limits() {
+    let defaults = std.http_client.request_limits()
+    assert(defaults.head_max == 8192 && defaults.fields_max == 64)
+    let mut req = std.http_client.Request(method: "GET", target: "/", headers: [], body: Fixed(0))
+    let mut value: Bytes = list.new()
+    list.fill(mut value, 9000, b'x')
+    list.push(mut req.headers, std.http_client.Header(name: "Large", value: Public(take value)))
+    let Error(FieldsTooLarge) = std.http_client.preflight("origin", req, false, defaults) else {
+        fail("default head limit")
+    }
+    for _i in 0 .. 62u64 {
+        list.push(mut req.headers, std.http_client.Header(name: "X", value: Public(b"y")))
+    }
+    let mut limits = std.http_client.RequestLimits(head_max: 16384, fields_max: 64)
+    let Error(FieldsTooLarge) = std.http_client.preflight("origin", req, false, limits) else {
+        fail("default field count")
+    }
+    limits.fields_max = 65
+    let size = result.unwrap(std.http_client.preflight("origin", req, false, limits))
+    let mut out: Bytes = list.with_capacity(size)
+    assert(!result.unwrap(std.http_client.encode_request(mut out, "origin", req, 65)))
+    assert(
+        list.len(out)
+            == 9000
+                + 62 * 6
+                + list.len(
+                    b"GET / HTTP/1.1\r\nHost: origin\r\nLarge: \r\nContent-Length: 0\r\n\r\n",
+                ),
+    )
+    limits.head_max = size - 1
+    let Error(FieldsTooLarge) = std.http_client.preflight("origin", req, false, limits) else {
+        fail("one short")
+    }
+    limits.fields_max = 0
+    let Error(FieldsTooLarge) = std.http_client.preflight("origin", req, false, limits) else {
+        fail("generated fields")
+    }
+}
+
+@test
+fn http_client_authority_tunnel(n: Net, c: Clock) waits {
+    let mut req = std.http_client.Request(
+        method: "CONNECT",
+        target: "/",
+        headers: [],
+        body: Fixed(0),
+    )
+    for target in ["/", "host", "host:65536", "host:80/path", "user@host:80"] {
+        req.target = string.from(target)
+        let Error(
+            InvalidRequest,
+        ) = std.http_client.preflight("proxy", req, false, std.http_client.request_limits()) else {
+            fail("malformed CONNECT")
+        }
+    }
+    req.target = "[::1]:443"
+    let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut server = take listener
+    let end = host.mono_ns(c) + 3000000000
+    let until = At(c, end)
+    let mut client = result.unwrap(std.http_client.open(n, addr, "proxy", c, end))
+    let (socket, _) = result.unwrap(host.accept(mut server, until))
+    let (input, output) = net.split(take socket)
+    let mut rx = take input
+    let mut tx = take output
+    let literal = b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n"
+    let limits = std.http_client.RequestLimits(head_max: list.len(literal), fields_max: 1)
+    result.unwrap(std.http_client.set_request_limits(mut client, limits))
+    result.unwrap(std.http_client.start(mut client, req, end))
+    let mut wire: Bytes = list.new()
+    assert(result.unwrap(std.net.read_exact(mut rx, mut wire, list.len(literal), until)))
+    assert(wire == literal)
+    result
+        .unwrap(std.net.send_all(
+        mut tx,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nhello",
+        b"",
+        until,
+    ))
+    result.unwrap(std.http_client.finish_request(mut client, 0))
+    assert(!std.http_client.keeps_alive(client))
+    assert(std.http_client.advertised_length(std.http_client.head(client)) == None)
+    let (read, write, prefix) = result.unwrap(std.http_client.take_tunnel(take client))
+    let mut reader = take read
+    let mut writer = take write
+    let mut data = take prefix
+    assert(result.unwrap(std.net.read_exact_to(mut reader, mut data, 5, until)) == Complete)
+    assert(data == b"hello")
+    result.unwrap(std.net.send_all(mut writer, b"ok", b"", until))
+    list.clear(mut wire)
+    assert(result.unwrap(std.net.read_exact(mut rx, mut wire, 2, until)) && wire == b"ok")
 }

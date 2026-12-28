@@ -459,9 +459,13 @@ fn route_to(url: String) -> String {
     take fields
 }
 
-// FE2. A port change strips credentials even though the host is identical.
+// FE2. A port change strips credentials by default even though the host is identical.
 // Origin credentials survive the first hop. Proxy credentials must never reach either peer.
 fn fetch_cross_origin_fields(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    cross_origin_fields(n, c, tasks, false) && cross_origin_fields(n, c, tasks, true)
+}
+
+fn cross_origin_fields(n: Net, c: Clock, tasks: Tasks, forward: bool) -> bool waits {
     let (site_a, a) = bind_fixture(n)
     let (site_b, b) = bind_fixture(n)
     let end = host.mono_ns(c) + 2000000000
@@ -486,10 +490,10 @@ fn fetch_cross_origin_fields(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         "/cross",
         b"",
         false,
-        false,
+        forward,
         reply(308, route_to(fixture_url(a.port, "/last")), b""),
     )
-    let last = wire_exchange("GET", "/last", b"", false, false, reply(200, "", b""))
+    let last = wire_exchange("GET", "/last", b"", false, forward, reply(200, "", b""))
     let mut first: List[Exchange] = list.new()
     list.push(mut first, take same)
     list.push(mut first, take cross)
@@ -508,8 +512,11 @@ fn fetch_cross_origin_fields(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         Peer(listener: take site_b, clock: c, deadline: end, exchanges: take second),
         serve,
     )
-    let p = result
-        .unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, std.http_client.limits(0)))
+    let mut cfg = std.http_client.limits(0)
+    if forward {
+        cfg.redirect_credentials = Forward
+    }
+    let p = result.unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
     let cl = std.http_client.handle(p)
     let mut headers: List[std.http_client.Header] = list.new()
     list.push(mut headers, std.http_client.Header(name: "aUtHoRiZaTiOn", value: Public(b"private")))
@@ -849,11 +856,23 @@ fn fetch_pool_waiters(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         }
     }
     let author = std.http_client.limits(1024)
-    let body_max: std.http_client.LimitError = BodyMax
+    let configured = result
+        .unwrap(std.http_client.read_pool_settings(
+        b"host_http_client.PoolSettings(body_max: Some(1025), head_max: Some(16384), fields_max: Some(128), retry_after: Some(Honor(5000, 2)), redirect_credentials: Some(Forward), redirect_sealed: Some(Replay))",
+        budget,
+    ))
+    let wide = result.unwrap(std.http_client.bind_limits(author, configured))
+    assert(
+        wide.body_max == 1025 && wide.request.head_max == 16384 && wide.request.fields_max == 128,
+    )
+    assert(
+        wide.retry_after == Honor(5000, 2)
+            && wide.redirect_credentials == Forward
+            && wide.redirect_sealed == Replay,
+    )
     let window: std.http_client.LimitError = Window
     let connections: std.http_client.LimitError = Connections
     let rejected = [
-        (b"host_http_client.PoolSettings(body_max: Some(1025))", body_max),
         (b"host_http_client.PoolSettings(max_window: Some(0))", window),
         (b"host_http_client.PoolSettings(max_window: Some(4123168604161))", window),
         (b"host_http_client.PoolSettings(conns_max: Some(0))", connections),
@@ -1889,4 +1908,73 @@ fn public_fetch_rebinding(tasks: Tasks) waits {
     assert(local_clean)
     assert(metadata_clean)
     assert(served)
+}
+
+fn retry_after_cases(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let honor: std.http_client.RetryAfter = Honor(1000, 1)
+    let cases: List[
+        (std.http_client.RetryAfter, String, u16, String, Option[u64]),
+    ] = [
+        (Ignore, "GET", 503, "Retry-After: 0\r\n", None),
+        (honor, "POST", 503, "Retry-After: 0\r\n", None),
+        (honor, "GET", 503, "Retry-After: 2\r\n", None),
+        (honor, "GET", 503, "Retry-After: 0\r\nRetry-After: 0\r\n", None),
+        (honor, "GET", 503, "Retry-After: bad\r\n", None),
+        (honor, "GET", 429, "Retry-After: Thu, 01 Jan 1970 00:00:00 GMT\r\n", Some(0)),
+        (Honor(5000, 1), "GET", 429, "Retry-After: 4\r\n", None),
+        (honor, "GET", 429, "rEtRy-AfTeR: 1\r\n", Some(1000000000)),
+        (honor, "GET", 503, "Retry-After: 1\r\n", Some(1000000000)),
+        (honor, "GET", 307, "Retry-After: 1\r\nLocation: /next\r\n", Some(1000000000)),
+    ]
+    for (policy, verb, code, fields, delay) in cases {
+        let (site, addr) = bind_fixture(n)
+        let begin = host.mono_ns(c)
+        let end = begin + 4000000000
+        let mut rows: List[
+            Exchange,
+        ] = [wire_exchange(verb, "/", b"", false, false, reply(code, fields, b""))]
+        if option.is_some(delay) {
+            let path = if code == 307 {
+                "/next"
+            } else {
+                "/"
+            }
+            let again = if code == 307 {
+                ""
+            } else {
+                "Retry-After: 0\r\n"
+            }
+            list.push(
+                mut rows,
+                wire_exchange(verb, path, b"", false, false, reply(503, again, b"end")),
+            )
+        }
+        let peer = task.spawn(
+            tasks,
+            bytes 65536,
+            Peer(listener: take site, clock: c, deadline: end, exchanges: take rows),
+            serve,
+        )
+        let mut cfg = std.http_client.limits(3)
+        cfg.retry_after = policy
+        let p = result.unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
+        let mut req = get_request(addr.port, "/")
+        req.method = string.from(verb)
+        let response = result.unwrap(std.http_client.fetch(std.http_client.handle(p), req, end))
+        let actual = std.http_client.status(std.http_client.fetch_head(response))
+        if let Some(ns) = delay {
+            assert(actual == 503)
+            assert(host.mono_ns(c) >= begin + ns)
+            assert(body_of(take response) == b"end")
+        } else {
+            assert(actual == code)
+        }
+        assert(result.unwrap(task.join(take peer)))
+    }
+    true
+}
+
+@test
+fn http_fetch_retry_after(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), retry_after_cases))
 }

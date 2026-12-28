@@ -878,7 +878,21 @@ pub type Segment: send = Plain(Bytes) | Sealed(Secret[Bytes], Coding)
 pub type RequestBody: send = Fixed(u64) | Chunked | ChunkedTrailers(http.TrailerPlan) | Segments(List[Segment])
 ```
 
-`Fixed(n)` writes `Content-Length: n` and requires exactly n plain bytes. `Chunked` sends
+Use `request_limits()` for the default request head of 8192 public bytes and 64 fields.
+Set `head_max` and `fields_max` independently on `Limits.request` for pooled requests,
+or pass the record to `set_request_limits` on an idle connection. Count every emitted
+field, including Host and generated framing. The standalone `encode_request` uses its
+output capacity and the supplied field limit. `preflight` takes the same request limits.
+Response parsing still uses the storage of `http1.Head` (HTTP-16).
+
+For a tunnel, send CONNECT with an authority-form `host:port` target and `Fixed(0)`.
+The target supplies Host and the client omits Content-Length. On a 2xx reply,
+`finish_request` ignores framing fields and stops at the end of the head (RFC 9110 §9.3.6).
+`take_tunnel` consumes the connection, returning its read half, write half and any bytes
+already received after the head. Consume those bytes first. The connection cannot return
+to HTTP reuse. Other statuses retain HTTP response framing.
+
+For other methods, `Fixed(n)` writes `Content-Length: n` and requires exactly n plain bytes. `Chunked` sends
 one chunk per `write` or `write_segments`, ending with `finish_request`. `ChunkedTrailers(plan)`
 sends a chunked HTTP/1.1 body whose terminal fields are declared by `plan` and written via
 `finish_request_trailers` (or ended with no trailers via `finish_request`; see
@@ -943,7 +957,13 @@ consumes the connection, so retries open a new one. A handshake failure gives `P
 and `Http(Connect(e))` for the origin. Timeouts and cancellation retain `Http(Deadline)`
 and `Http(Cancelled)`.
 
-Construction refuses a profile other than `PublicWeb1` with `ProxyProfile(profile)`.
+The outer handshake uses the pool profile by default (`PublicWeb1` for
+`pool_with_tls_proxy`). Set `proxy_profile` on the route to select it independently,
+including when presenting a certificate. The outer handshake uses depth 8. When
+presenting a certificate it requires TLS 1.3 and a certificate request. A bypass
+uses the pool profile directly.
+The nested origin session uses the profile supported by `tls.connect_over` and
+`tls.connect_over_presenting`, currently `PublicWeb1`.
 The ordinary proxy pool uses the same trust for both sessions. `pool_with_tls_proxy`
 requires an HTTPS proxy (`ProxyScheme` otherwise) and accepts independent proxy trust
 and a proxy-only client identity. The identity must cover the proxy name
@@ -973,12 +993,20 @@ Dropping a body removes `Content-Encoding`, `Content-Language`, `Content-Locatio
 redirect body up to `REDIRECT_DRAIN`. At a clean boundary, reuse for the same origin or park
 for its own origin. Otherwise close.
 
-Across origins, including an HTTPS downgrade, permanently strip every `Protected` header and
-any `Authorization`, `Proxy-Authorization` or `Cookie` field, case-insensitively. Returning
-to the original origin does not restore them. RFC 9110 §15.4 permits the client to decline
-a redirect. On an otherwise permitted cross-origin hop, if the table calls for resending a
-body with any `Sealed` segment, return `CrossOriginSecret` before forwarding. This includes
-301 and 302 for methods other than POST.
+On a change of origin, including a downgrade, `redirect_credentials = Strip` permanently
+removes all `Protected` fields and every Authorization or Cookie field, case-insensitively.
+`Forward` preserves them. Proxy-Authorization stays confined to the proxy.
+Independently, `redirect_sealed = Refuse` returns `CrossOriginSecret` before replaying a
+`Sealed` body across origins. `Replay` permits resending it. The defaults are `Strip` and
+`Refuse`. Neither option changes method rewriting, route checks or TLS-5 sink authority.
+
+**Retry-After.** The default `Ignore` leaves redirect timing and response statuses alone.
+`Honor(max_ms, retries)` waits for a single valid delay-seconds or HTTP-date on followed
+redirects and retries GET, HEAD, OPTIONS or TRACE after 429 or 503 at most `retries` times
+across the fetch. Only a valid single field triggers a status retry. A wait above
+`max_ms` or reaching the absolute deadline returns the response instead. The wait
+starts at the head and releases the lease while asleep. Guarded requests and streamed
+uploads return the response to the caller.
 
 **Coding.** When [`host.http_client.decode`](../operator-settings.md#host-http-client-decode)
 is true, the caller supplies neither Range nor Accept-Encoding,
@@ -995,9 +1023,8 @@ response as follows (RFC 9110 §8.4).
 
 A caller supplying Accept-Encoding receives the encoded body and `fetch_coding = None`.
 HEAD, 204 and 304 supply no body to decode. The decoded byte limit is
-[`host.http_client.body_max`](../operator-settings.md#host-http-client-body-max), which may
-narrow the caller's ceiling. The
-encoded byte limit is
+[`host.http_client.body_max`](../operator-settings.md#host-http-client-body-max), which replaces
+the caller's default when supplied. The encoded byte limit is
 `body_max + 5 × ceil(body_max / 65535) + encoded-body header allowance`, including inputs
 that produce no output. The block term prices a stored DEFLATE block (RFC 1951 §3.2.4).
 Crossing either byte limit gives `Http(TooLarge)`. The Zstd history is bounded by
@@ -1048,7 +1075,7 @@ charge from the calculation construction admits, so funding exactly that amount 
 pool and one byte less gives `Budget` with that amount requested. With `N = conns_max`,
 `Q = waiters_max` and `r = round8(len(roots))`, or 0 for `System`, the charge is
 `T(W) + ch(max(Q, 1), ask) + ch(N, return)`, where
-`W = N × (2 × HEAD_MAX + 32768 + 2r) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
+`W = N × (2 × HEAD_MAX + 24576 + round8(request.head_max) + 2r) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
 in MEM-24's recipes over the pool's item and entry sizes. For `pool_with_tls_proxy`,
 add the separately rounded length of its proxy roots to `r`. Each HTTPS proxy slot
 also reserves 65536 bytes for the inner TLS session. No other limit enters it.
@@ -1118,7 +1145,7 @@ connection errors give `Http(e)`.
 ```hirsel signatures std/http_client
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
-pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyProfile(tls.TlsProfile) | ProxyScheme
+pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyScheme
 ```
 
 `pool_presenting` is `pool` with a table of client identities, and `pool` is

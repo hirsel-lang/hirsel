@@ -74,6 +74,16 @@ over core, and no rule is bent to make a signature legal.
 and Goose's standard library, in that order of preference, differing only where a Hirsel rule
 requires it.
 
+## HTTP client policy
+
+Use [`http_client.limits(body_max)`](api/http_client.md#fetch) to set the response
+bound. Its `request` record controls request head bytes and fields. The same record
+works with `preflight` and `set_request_limits`. The pool keeps redirect credential
+handling, sealed body replay and Retry-After handling independent. The default strips
+cross-origin credentials, declines sealed replay and returns 429 or 503 immediately.
+`proxy_profile` selects TLS for an HTTPS proxy. A low-level CONNECT request can hand
+its stream and buffered bytes to `take_tunnel`.
+
 ## Output buffers
 
 An operation whose result is a run of bytes, text or elements appends it to a buffer the caller

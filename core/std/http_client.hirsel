@@ -66,41 +66,32 @@ pub fn idempotency_key(mut headers: List[Header], key: Bytes) -> Result[(), Erro
     Ok(())
 }
 
-/// Writes an HTTP/1.1 request head into caller-owned fixed storage.
-/// Returns whether Connection asks the peer to close. Protected fields need a TLS stream.
-pub fn encode_request(mut out: Bytes, authority: String, req: Request) -> Result[bool, Error] {
-    let mut marks: List[u64] = list.new()
-    let encoded = http_request.encode_head(
-        mut out,
-        mut marks,
-        authority,
-        req.method,
-        req.target,
-        req.headers,
-        request_upload(req),
-        request_segments(req),
-        request_trailer_plan(req),
-        false,
-        false,
-        false,
-    )?
-    if encoded.secrets != 0 {
-        list.clear(mut out)
-        return Error(Write(Denied))
-    }
-    Ok(encoded.close)
+pub type RequestLimits: key + send {
+    head_max: u64,
+    fields_max: u64
 }
 
-/// The public bytes a connection's request head may hold.
-pub const HEAD_BYTES: u64 = 8192
+pub fn request_limits() -> RequestLimits noalloc {
+    RequestLimits(head_max: 8192, fields_max: 64)
+}
 
-/// The exact length of the head that `start`, or `start_continue` when `expect`, would
-/// write for `req` with Host `authority`, generated fields included, or the refusal it
-/// would give. No connection is needed. A request line that does not fit is
-/// `TargetTooLarge`; fields that do not fit, or more than 62 (61 with `Expect`), are `FieldsTooLarge`.
-/// A protected field or segment gives `Write(Denied)`, as `encode_request` does.
-pub fn preflight(authority: String, req: Request, expect: bool) -> Result[u64, Error] {
-    let mut out: Bytes = list.with_capacity(HEAD_BYTES)
+fn request_buffer(size: u64) -> Result[Bytes, Error] {
+    let Some(cost) = charge.seq(1, size) else {
+        return Error(NoSpace)
+    }
+    let out: Result[Bytes, Capacity] = bound bytes cost {
+        list.with_capacity(size)
+    }
+    Ok(out ?=> |_| NoSpace)
+}
+
+fn public_head(
+    mut out: Bytes,
+    authority: String,
+    req: Request,
+    expect: bool,
+    fields_max: u64,
+) -> Result[bool, Error] {
     let mut marks: List[u64] = list.new()
     let encoded = http_request.encode_head(
         mut out,
@@ -115,23 +106,52 @@ pub fn preflight(authority: String, req: Request, expect: bool) -> Result[u64, E
         false,
         false,
         expect,
+        fields_max,
     )?
     if encoded.secrets != 0 {
+        list.clear(mut out)
         return Error(Write(Denied))
     }
+    Ok(encoded.close)
+}
+
+/// Writes a public HTTP/1.1 head within the capacity of out, including generated fields.
+pub fn encode_request(
+    mut out: Bytes,
+    authority: String,
+    req: Request,
+    fields_max: u64,
+) -> Result[bool, Error] {
+    public_head(mut out, authority, req, false, fields_max)
+}
+
+/// The exact public head length or the same refusal as encoding at these limits.
+pub fn preflight(
+    authority: String,
+    req: Request,
+    expect: bool,
+    limits: RequestLimits,
+) -> Result[u64, Error] {
+    let mut out = request_buffer(limits.head_max)?
+    let _ = public_head(mut out, authority, req, expect, limits.fields_max)?
     Ok(list.len(out))
 }
 
-/// The upstream request for a server request: its method, its origin-form target and
-/// its validated framing, with the caller's `headers`. CONNECT has no origin form and
-/// is `InvalidRequest`.
+/// Uses authority form for CONNECT and origin form for other requests.
 pub fn relay_request(req: http.Request, take headers: List[Header]) -> Result[Request, Error] {
-    let Some(take target) = http.origin_target(req) else {
-        return Error(InvalidRequest)
-    }
-    // The head parser admits only token bytes in a method.
     let Some(method) = string.view_utf8(http.method(req)) else {
         return Error(InvalidRequest)
+    }
+    let target = if method == "CONNECT" {
+        let Some(authority) = string.view_utf8(http.target(req)) else {
+            return Error(InvalidRequest)
+        }
+        string.from(authority)
+    } else {
+        let Some(take origin) = http.origin_target(req) else {
+            return Error(InvalidRequest)
+        }
+        take origin
     }
     let body: RequestBody = match http.request_framing(req) {
         ContentLength(n) => Fixed(n),
@@ -220,7 +240,7 @@ pub fn encode_chunk_prefix(mut out: Bytes, size: u64) -> Result[(), Error] {
         v >>= 4
     }
     let need = 20 - start
-    if need > order.min(HEAD_BYTES, list.capacity(out)) {
+    if need > list.capacity(out) {
         return Error(TooLarge)
     }
     let _ = bytebuf.append_inline(mut out, buf, start, 20)
@@ -422,6 +442,8 @@ type ParsedFinal: key {
     head_end: u64
 }
 
+type HeadMode: key = Ordinary | AwaitContinue | ConnectResponse
+
 type HeadStep: key = NoHead | GotContinue | GotFinal(ParsedFinal)
 
 fn scan_head(
@@ -429,7 +451,7 @@ fn scan_head(
     mut heads: Heads,
     head_request: bool,
     body_max: u64,
-    at_continue: bool,
+    mode: HeadMode,
 ) -> Result[HeadStep, Error] {
     loop {
         let slice = list.slice(wire.input, wire.at, list.len(wire.input))
@@ -454,10 +476,13 @@ fn scan_head(
         if status < 200 {
             wire.at += head_end
             restart_scan(mut heads)
-            if at_continue && status == 100 {
+            if mode == AwaitContinue && status == 100 {
                 return Ok(GotContinue)
             }
             continue
+        }
+        if mode == ConnectResponse && status < 300 {
+            return Ok(GotFinal(ParsedFinal(frame: Empty, length: None, keep: false, head_end)))
         }
         let (
             frame,
@@ -504,7 +529,7 @@ pub fn parse_head(mut r: Reader, head_request: bool, body_max: u64) -> Result[bo
     let Scanning = r.phase else {
         return Error(State)
     }
-    match scan_head(mut r.wire, mut r.heads, head_request, body_max, false)? {
+    match scan_head(mut r.wire, mut r.heads, head_request, body_max, Ordinary)? {
         GotFinal(info) => {
             let decoder = commit_final(mut r.wire, mut r.heads, info, body_max)
             r.phase = Reading(ReaderBody(decoder: take decoder, truncated: false))
@@ -614,7 +639,8 @@ type UploadState: send {
     writer: WriteHalf,
     body: UploadBody,
     head_request: bool,
-    close_after: bool
+    close_after: bool,
+    connect: bool
 }
 
 type CutState: send {
@@ -625,6 +651,7 @@ type CutState: send {
 type DownloadWriter: send =
     KeepAlive(WriteHalf)
     | HoldUntilEof(WriteHalf)
+    | Tunnel(WriteHalf)
     | RetireEarly
     | WriteFailed
 
@@ -694,6 +721,7 @@ pub opaque type Connection: send {
     input: ReadHalf,
     wire: WireBuffer,
     encoding: Bytes,
+    fields_max: u64,
     authority: String,
     clock: Clock,
     deadline: u64,
@@ -1013,7 +1041,7 @@ fn idle_connection(
         clock,
         deadline_ns,
         authenticated_end,
-        HEAD_BYTES,
+        request_limits().head_max,
     )
 }
 
@@ -1026,17 +1054,15 @@ fn buffered_connection(
     authenticated_end: bool,
     input_bytes: u64,
 ) -> Result[Connection, Error] {
-    if string.byte_len(authority) > HEAD_BYTES {
-        return Error(FieldsTooLarge)
-    }
     let stored = string.from(authority)
     let wire = wire_buffer(input_bytes)
     let raw: Bytes = list.with_capacity(http1.HEAD_MAX)
-    let encoding: Bytes = list.with_capacity(HEAD_BYTES)
+    let encoding: Bytes = list.with_capacity(request_limits().head_max)
     Ok(Connection(
         input: take input,
         wire: take wire,
         encoding: take encoding,
+        fields_max: request_limits().fields_max,
         authority: take stored,
         clock,
         deadline: deadline_ns,
@@ -1047,6 +1073,18 @@ fn buffered_connection(
         response_committed: false,
         authenticated_end,
     ))
+}
+
+/// Sets request limits for subsequent exchanges on an idle connection.
+pub fn set_request_limits(mut c: Connection, limits: RequestLimits) -> Result[(), Error] {
+    let Idle(_) = c.state else {
+        return Error(State)
+    }
+    if limits.head_max != list.capacity(c.encoding) {
+        c.encoding = request_buffer(limits.head_max)?
+    }
+    c.fields_max = limits.fields_max
+    Ok(())
 }
 
 /// Selects the managed `TE: trailers` and `Connection: TE` for the next request.
@@ -1110,7 +1148,13 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
     let until = order.min(int.saturating_add(host.mono_ns(c.clock), wait_ns), c.deadline)
     loop {
         check_deadline(mut c)?
-        match scan_head(mut c.wire, mut c.heads, u.head_request, 0xffffffffffffffff, true)? {
+        match scan_head(
+            mut c.wire,
+            mut c.heads,
+            u.head_request,
+            0xffffffffffffffff,
+            AwaitContinue,
+        )? {
             GotContinue => {
                 // An interim head is not the response: a failure after it is still
                 // uncertain (HTTP-18).
@@ -1247,6 +1291,7 @@ fn start_parts[G](
             accepts_trailers,
             unframed,
             expect,
+            c.fields_max,
         )?
     }
     let paid = if let Some(plan) = trailers {
@@ -1280,6 +1325,7 @@ fn start_parts[G](
         body: take upload_body,
         head_request: method == "HEAD",
         close_after: encoded.close,
+        connect: method == "CONNECT",
     )
     c.state = Upload(take uploading)
     Ok(())
@@ -1389,12 +1435,6 @@ fn write_chunk_fragment(
 /// transport failure leaves the connection as `write` does.
 pub fn write_segments(mut c: Connection, segments: List[Segment]) -> Result[(), Error] waits {
     let mut u = take_upload(mut c)?
-    if let UploadChunked(Some(_)) = u.body {
-        if http_request.sealed(segments) {
-            c.state = Upload(take u)
-            return Error(InvalidRequest)
-        }
-    }
     let sent = send_segments(mut c, mut u, segments)
     match sent {
         Ok(()) => {
@@ -1614,7 +1654,7 @@ fn answer_after(mut c: Connection, body_max: u64) -> Result[(), Error] waits {
     }
     let CutState(head_request, cause) = take cut
     let info = loop {
-        match scan_head(mut c.wire, mut c.heads, head_request, body_max, false) {
+        match scan_head(mut c.wire, mut c.heads, head_request, body_max, Ordinary) {
             Ok(GotFinal(parsed)) => break parsed,
             Ok(NoHead) | Ok(GotContinue) => {},
             Error(_) => return Error(cause),
@@ -1662,7 +1702,17 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
     }
     let info = loop {
         check_deadline(mut c)?
-        match scan_head(mut c.wire, mut c.heads, u.head_request, body_max, false)? {
+        match scan_head(
+            mut c.wire,
+            mut c.heads,
+            u.head_request,
+            body_max,
+            if u.connect {
+                ConnectResponse
+            } else {
+                Ordinary
+            },
+        )? {
             GotFinal(parsed) => {
                 check_deadline(mut c)?
                 break parsed
@@ -1671,9 +1721,11 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         }
         receive_staged(mut c, http1.HEAD_MAX)?
     }
-    let UploadState(writer: take writer, head_request, close_after, ..) = take u
+    let UploadState(writer: take writer, head_request, close_after, connect, ..) = take u
     let decoder = commit_final(mut c.wire, mut c.heads, info, body_max)
-    let download_writer: DownloadWriter = if close_after {
+    let download_writer: DownloadWriter = if connect && c.heads.last.parsed.status < 300 {
+        Tunnel(take writer)
+    } else if close_after {
         HoldUntilEof(take writer)
     } else {
         KeepAlive(take writer)
@@ -1685,6 +1737,18 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         head_request,
     ))
     Ok(())
+}
+
+/// Consumes a successful CONNECT response. Read the returned prefix before the read half.
+pub fn take_tunnel(take c: Connection) -> Result[(ReadHalf, WriteHalf, Bytes), Error] {
+    let Connection(input: take input, wire: take wire, state: take state, ..) = take c
+    let Download(DownloadState(writer: Tunnel(take writer), ..)) = take state else {
+        return Error(State)
+    }
+    let mut pending = take wire
+    compact_wire(mut pending)
+    let WireBuffer(input: take prefix, ..) = take pending
+    Ok((take input, take writer, take prefix))
 }
 
 /// Borrows the response head through the connection's next mutation.
@@ -1842,7 +1906,7 @@ pub fn keeps_alive(c: Connection) -> bool noalloc {
         Idle(_) => c.heads.last.persistent,
         Download(d) => match d.writer {
             KeepAlive(_) => c.heads.last.persistent,
-            HoldUntilEof(_) | RetireEarly | WriteFailed => false,
+            HoldUntilEof(_) | Tunnel(_) | RetireEarly | WriteFailed => false,
         },
         Upload(_) | Cut(_) | Closed => false,
     }
@@ -1926,6 +1990,9 @@ pub fn limit_response(mut c: Connection, max: u64) -> Result[http.Framing, Error
     if let Download(mut d) = c.state {
         if !http.body_fresh(d.decoder) {
             return Error(State)
+        }
+        if let Tunnel(_) = d.writer {
+            return Ok(Empty)
         }
         let h = view c.heads.last
         let frame = match http.response_framing(h.raw, view h.parsed, d.head_request, max) {
@@ -2181,11 +2248,28 @@ pkg fn relay_read(
 
 pub type Redirects: key + send = Follow(u8) | Return
 
+/// Honor(max_ms, retries) limits each server-requested wait and the total safe-method retries.
+pub type RetryAfter: key + send = Ignore | Honor(u64, u8)
+
+pub type RedirectCredentials: key + send = Strip | Forward
+
+pub type RedirectSealed: key + send = Refuse | Replay
+
 pub type PoolSettings {
     /// Defaults to Follow(10). Return delivers the first redirect response. Follow(n) permits n redirects up to 255. Any other case or an out-of-range count refuses decoding.
     redirects: Option[Redirects],
-    /// Defaults to the author's body ceiling. Accepts zero through that ceiling in bytes. Widening it refuses with BodyMax. Both encoded and decoded responses remain bounded.
+    /// Defaults to the author's response body bound. Any byte count including zero replaces it.
     body_max: Option[u64],
+    /// Defaults to 8192 public bytes per request head and secret-bearing send buffer.
+    head_max: Option[u64],
+    /// Defaults to 64 request fields including generated fields.
+    fields_max: Option[u64],
+    /// Defaults to Ignore. Honor(max_ms, retries) respects bounded Retry-After delays.
+    retry_after: Option[RetryAfter],
+    /// Defaults to Strip. Forward keeps origin credentials across origins.
+    redirect_credentials: Option[RedirectCredentials],
+    /// Defaults to Refuse. Replay permits a sealed body on a cross-origin redirect subject to TLS authorization.
+    redirect_sealed: Option[RedirectSealed],
     /// Defaults to 8,388,608 bytes. Accepts 1 through 4,123,168,604,160, the largest Zstd frame window. Other values refuse with Window.
     max_window: Option[u64],
     /// Defaults to 100. Accepts 1 through 65,535 concurrent dials, leased or idle connections together. Zero refuses with Connections. An unfunded pool refuses with Budget.
@@ -2200,7 +2284,7 @@ pub type PoolSettings {
     continue_ns: Option[u64],
 }
 
-pub type LimitError: key = BodyMax | Window | Connections | Timeout
+pub type LimitError: key = Window | Connections | Timeout
 
 pub type PoolError =
     Settings(LimitError)
@@ -2208,7 +2292,6 @@ pub type PoolError =
     | PoolSize
     | Identity(u64)
     | ProxyIdentity
-    | ProxyProfile(tls.TlsProfile)
     | ProxyScheme
 
 /// A client certificate the pool presents to the `https` hosts that `names`, a
@@ -2236,13 +2319,16 @@ fn setting[T: plain](choice: Option[T], otherwise: T) -> T noalloc {
 }
 
 pub fn bind_limits(author: Limits, cfg: PoolSettings) -> Result[Limits, LimitError] noalloc {
-    let body_max = setting(cfg.body_max, author.body_max)
-    if body_max > author.body_max {
-        return Error(BodyMax)
-    }
     let resolved = Limits(
         redirects: setting(cfg.redirects, author.redirects),
-        body_max,
+        body_max: setting(cfg.body_max, author.body_max),
+        request: RequestLimits(
+            head_max: setting(cfg.head_max, author.request.head_max),
+            fields_max: setting(cfg.fields_max, author.request.fields_max),
+        ),
+        retry_after: setting(cfg.retry_after, author.retry_after),
+        redirect_credentials: setting(cfg.redirect_credentials, author.redirect_credentials),
+        redirect_sealed: setting(cfg.redirect_sealed, author.redirect_sealed),
         max_window: setting(cfg.max_window, author.max_window),
         conns_max: setting(cfg.conns_max, author.conns_max),
         waiters_max: setting(cfg.waiters_max, author.waiters_max),
@@ -2259,6 +2345,10 @@ pub fn bind_limits(author: Limits, cfg: PoolSettings) -> Result[Limits, LimitErr
 pub type Limits: send {
     redirects: Redirects,
     body_max: u64,
+    request: RequestLimits,
+    retry_after: RetryAfter,
+    redirect_credentials: RedirectCredentials,
+    redirect_sealed: RedirectSealed,
     max_window: u64,
     conns_max: u16,
     waiters_max: u16,
@@ -2273,6 +2363,10 @@ pub fn limits(body_max: u64) -> Limits noalloc {
     Limits(
         redirects: Follow(10),
         body_max,
+        request: request_limits(),
+        retry_after: Ignore,
+        redirect_credentials: Strip,
+        redirect_sealed: Refuse,
         max_window: 8388608,
         conns_max: 100,
         waiters_max: 256,

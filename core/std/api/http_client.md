@@ -3,7 +3,12 @@
 [API overview](../API.md). [Operations and contracts](../http_client.hirsel).
 
 `Request(method, target, headers, body)` describes one origin request. The
-target is an origin-form path and optional query, or `*` for OPTIONS.
+target is an origin-form path and optional query, `*` for OPTIONS, or an explicit
+`host:port` authority for CONNECT. For CONNECT use `Fixed(0)`. The client writes the
+target as Host and omits body framing. A successful 2xx head ends HTTP processing.
+Call `take_tunnel(take connection)` after `finish_request` to obtain the read half,
+write half and buffered prefix. Consume that prefix before reading from the socket.
+Read non-2xx replies as ordinary HTTP responses.
 Each `Header(name, value)` has a token name. Use `Public(bytes)` for an
 ordinary field and `Protected(prefix, credential)` for a field ending in a
 `Secret[Bytes]`. For example, the public prefix for bearer authorization is
@@ -59,8 +64,9 @@ final head, and returns the write's error if no complete valid head comes. That
 connection is never reusable, and a close-delimited body on plain TCP ends in
 `PrematureEof` because a reset can look like its end. For `ChunkedTrailers(plan)`,
 `finish_request_trailers(mut connection, fields, body_max)` instead writes the
-validated terminal block, followed by the same final-head read. This mode
-refuses protected head fields and sealed chunks. If a terminal field is invalid
+validated terminal block, followed by the same final-head read. With a trailer plan,
+TLS can carry protected headers and sealed chunks. Connection must remain public
+so its nominated field names can be checked against the plan. If a terminal field is invalid
 after the head was sent, the connection closes without a zero chunk. The duplex
 relay does not upload declared trailers.
 
@@ -136,11 +142,16 @@ The writer sends a request with protected fields or protected body segments
 as one [`tls.send_secret`](tls.md) message, so the runtime writes the
 `Content-Length` or chunk size that counts the secrets. Every secret must cover
 the stream's name before any byte is sent; otherwise, and on plain TCP, the
-request gives `Write(Denied)` with nothing sent. `encode_request` writes public
-heads into a caller-supplied buffer and also refuses protected fields and
-segments; for an all-plain `Segments` body it writes the head and the caller
-sends the body. The 8192-byte head buffer holds the public bytes of the head
-and of a body that holds a secret. Secret bytes go directly to the TLS provider.
+request gives `Write(Denied)` with nothing sent. Secret bytes go directly to the TLS
+provider. The byte encoder `encode_request(mut out, authority, req, fields_max)` and
+`preflight` can only produce public heads. An all-plain `Segments` body follows the
+head from caller storage.
+
+`request_limits()` gives `RequestLimits(head_max: 8192, fields_max: 64)`. Change
+`cfg.request` for a pool or call `set_request_limits(mut connection, limits)` while
+idle. The buffer holds public head bytes and the public parts of a secret-bearing
+body or chunk. The byte encoder uses the capacity of `out` as its byte bound.
+Every emitted field counts, including Host, framing and negotiated extensions.
 
 `render_request` writes the method, target and supplied fields to a
 caller-supplied byte buffer. `render_error` writes the HTTP error category
@@ -162,12 +173,10 @@ failure before its head: 504 for `Deadline`, 414 for `TargetTooLarge`, 431 for
 `FieldsTooLarge`, otherwise 502.
 
 To relay a server request, `relay_request(request, headers)` builds the upstream
-`Request` from the target in origin form (`http.origin_target`) and the body framing the
-connection validated (`http.request_framing`). `preflight(authority,
-request, expect)` encodes the exact head the client would send, generated `Host`,
-`Expect`, `Content-Length` and `Transfer-Encoding` fields included, and returns its byte
-length. A request line longer than the 8192-byte head buffer gives `TargetTooLarge`; a
-head whose fields do not fit, or more than 62 supplied fields (61 with `Expect`), gives `FieldsTooLarge`.
+`Request` from the validated body framing and the origin-form target or CONNECT
+authority. `preflight(authority, request, expect, limits)` returns the exact public head
+length with generated fields. A request line beyond `head_max` gives `TargetTooLarge`.
+Exceeding the remaining space or `fields_max` gives `FieldsTooLarge`.
 Both come before any dial, so a gateway refuses an unrepresentable head with no upstream
 exchange.
 
@@ -184,9 +193,17 @@ they do not do.
 
 ```
 pub type Redirects: key + send = Follow(u8) | Return
+pub type RequestLimits: key + send { head_max: u64, fields_max: u64 }
+pub type RetryAfter: key + send = Ignore | Honor(u64, u8)
+pub type RedirectCredentials: key + send = Strip | Forward
+pub type RedirectSealed: key + send = Refuse | Replay
 pub type Limits: send {
     redirects: Redirects,
     body_max: u64,            // decoded body bytes
+    request: RequestLimits,
+    retry_after: RetryAfter,
+    redirect_credentials: RedirectCredentials,
+    redirect_sealed: RedirectSealed,
     max_window: u64,          // zstd window a response may demand
     conns_max: u16,           // connections dialing, leased or idle, over all origins
     waiters_max: u16,         // fetches that may wait for a connection
@@ -213,13 +230,14 @@ pub fn proxy_host(p: Proxy) -> View[String] in p noalloc
 pub fn proxy_port(p: Proxy) -> u16 noalloc
 pub fn proxy_is_https(p: Proxy) -> bool noalloc
 pub fn proxy_has_auth(p: Proxy) -> bool noalloc
+pub fn proxy_profile(take p: Proxy, profile: tls.TlsProfile) -> Proxy
 pub fn proxy_challenge_basic(take p: Proxy) -> Proxy
 pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc
 pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> Option[(String, u16)]
 pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
 pub fn limits(body_max: u64) -> Limits
 pub opaque type Pool
-pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyProfile(tls.TlsProfile) | ProxyScheme
+pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyScheme
 pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
 pub fn pool(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, cfg: Limits) -> Result[Pool, PoolError]
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
@@ -277,8 +295,12 @@ A server creates a `Pool` and gets its first `Client` with `handle`. A
 client for each connection's handler state. All handles use the same connections,
 waiter queue and limits. The pool owns `Net` and `Trust`.
 
-`pool_with_proxy` accepts an `https://` proxy (default port 443) with `PublicWeb1`.
-It verifies both peers with the pool trust. Use `pool_with_tls_proxy` for separate proxy
+`pool_with_proxy` uses the pool profile for the outer HTTPS handshake (default port
+443). `proxy_profile(take proxy, profile)` overrides it, including with a client
+certificate. Both proxy handshakes use depth 8. Presenting a certificate requires
+TLS 1.3 and a certificate request. Bypassed connections use the pool profile. For HTTPS inside HTTPS,
+the nested TLS operations support only `PublicWeb1`.
+Both peers use the pool trust by default. Use `pool_with_tls_proxy` for separate proxy
 trust or a client identity scoped to the proxy. This constructor requires an HTTPS proxy
 and gives `ProxyIdentity` when the identity does not cover the proxy's host.
 By default a CONNECT request includes any Basic credentials from the proxy URL.
@@ -324,12 +346,23 @@ which has no universal value:
 | Field | Default | Derivation |
 |---|---|---|
 | `redirects` | `Follow(10)` | Go (`stopped after 10 redirects`), reqwest (`Policy::limited(10)`) and Python (`max_redirections = 10`) all stop at 10. RFC 9110 §15.4 asks only that a client detect loops, and 10 is the common bound. |
+| `request` | `request_limits()` | 8192 public bytes and 64 emitted request fields. |
+| `retry_after` | `Ignore` | `Honor(max_ms, retries)` waits on redirects and permits up to `retries` safe-method retries after 429 or 503 across the fetch. |
+| `redirect_credentials` | `Strip` | Permanently remove Authorization, Cookie and protected fields on changing origin. `Forward` preserves them. Proxy-Authorization stays proxy-only. |
+| `redirect_sealed` | `Refuse` | `Replay` permits resending a sealed body to another origin when the method retains its body and TLS authorizes the destination. |
 | `max_window` | 8,388,608 (2^23) | RFC 9659 §3: for the zstd content coding, decoders MUST support windows up to 8 MB and encoders MUST NOT exceed it. 2^23 covers 8 MB under either reading, so no conforming response is refused. |
 | `conns_max` | 100 | Go's `DefaultTransport.MaxIdleConns`. Here it bounds every connection, not only idle ones, so the pool's reservation has a fixed size. |
 | `waiters_max` | 256 | Bounds the waiter table that the reservation pays for. A fetch that finds it full gets `Busy` at once instead of a wait with no bound. |
 | `idle_ns` | 90 s | Go's `IdleConnTimeout` and reqwest's `pool_idle_timeout`. |
 | `decode` | `true` | |
 | `continue_ns` | 1 s | Go's `Transport.ExpectContinueTimeout` in `DefaultTransport` and curl's `CURLOPT_EXPECT_100_TIMEOUT_MS`. RFC 9110 §10.1.1 sets no wait, and a server that ignores the expectation costs the upload this long. |
+
+`Honor` uses one valid Retry-After value, either delay-seconds or an HTTP-date.
+When the delay exceeds `max_ms` or reaches the fetch deadline, the caller receives the
+response. A missing, malformed or repeated value causes no wait or status retry.
+GET, HEAD, OPTIONS and TRACE qualify for status retries. Guarded and streaming
+operations leave status handling to the caller. Use `fetch_checked` to restrict the
+destinations allowed by a forwarding policy.
 
 **Requests.** `url` is an absolute RFC 3986 URI ([uri](uri.md)) with scheme `http` or
 `https` (`Scheme` otherwise) and no userinfo (`UserInfo`). Its host is at most 255 bytes.
@@ -447,11 +480,11 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
   response's connection is closed.
 - **Charging.** `pool` takes ownership of its trust value and admits, under the limit
   current at the call, exactly [`pool_bytes(trust, cfg)`](#pool-memory): its coordinator
-  task with a reservation of `conns_max` × (2 × `http1.HEAD_MAX` + 32768 + 2r) + 8192
+  task with a reservation of `conns_max` × (2 × `http1.HEAD_MAX` + 24576 + round8(`request.head_max`) + 2r) + 8192
   bytes, where r is the length of the trust value's roots rounded up to 8, plus its
   channels and tables. `Error(c)` makes nothing. That reservation pays for
   every connection: its two `http1.HEAD_MAX` buffers for wire data and the response
-  head, its 8192-byte request encoding buffer, its TLS state on the host's side, its lease and its origin key. A
+  head, its configured request encoding buffer, its TLS state on the host's side, its lease and its origin key. A
   handler that exits while its connection is idle in the pool leaves no charge behind.
   A fetch admits under the caller's limit its URL, rebuilt headers, one reply channel,
   the copy of the head it keeps, and for a decoded response an 8192-byte encoded-input
@@ -472,7 +505,7 @@ fn put_asking(cl: std.http_client.Client, url: String, mut source: HostFile, siz
 `pool_bytes(trust, cfg)` quotes the bytes `pool` and `pool_presenting` admit for that trust
 value and those limits. Construction admits the same figure from the same calculation, so a
 limit of exactly the quote opens the pool and one byte less gives `Budget(c)` with
-`c.requested` equal to the quote. Only `conns_max`, `waiters_max` and the length of the
+`c.requested` equal to the quote. Only `conns_max`, `waiters_max`, `request.head_max` and the length of the
 roots, rounded up to 8, change it: each slot keeps two copies of the roots, and `body_max`,
 `max_window`, `idle_ns` and the other limits never enter it. Invalid limits give the same
 `Settings` refusal as `pool`, and `PoolSize` means the charge does not fit in a `u64`.
@@ -503,14 +536,13 @@ let p = result.unwrap(result.unwrap(take opened))
   ADOPTED: the limit of 10, the drain bound, the pool default of 100 and the idle timeout,
   and the HEAD and range exceptions. REPLACED: Go turns every non-GET/HEAD method into GET on
   301 and 302. Here only POST changes, as RFC 9110 §15.4 describes. REPLACED: Go forwards
-  `Authorization` and `Cookie` to subdomains. Here any change of origin strips them.
+  `Authorization` and `Cookie` to subdomains. Here the default strips them on any change of origin.
 - reqwest (`/tmp/ref-reqwest`, reqwest 11ea959): `Policy::limited(10)`
   (`src/redirect.rs:163`), `remove_sensitive_headers` on a change of host, port or scheme
   (`redirect.rs:239-252`), `pool_idle_timeout` 90 s (`src/async_impl/client.rs:306`), and
   gzip, zstd and deflate decoding behind features (`async_impl/client.rs:64-67`).
   ADOPTED: the exact-origin rule and the three codings. ADAPTED: reqwest strips a fixed
-  list. Here every `Protected` header is stripped too, because its type says it holds a
-  credential.
+  list. Here the default also strips every `Protected` header.
 - Python `urllib.request` (`/tmp/ref-cpython`, cpython 32b51e3,
   `Lib/urllib/request.py:621-624`): `max_repeats = 4` and `max_redirections = 10`, and
   content headers dropped on a redirect (`request.py:652`). NOT TAKEN: the per-URL repeat
@@ -535,7 +567,9 @@ let p = result.unwrap(result.unwrap(take opened))
 ### Operator pool settings
 
 `read_pool_settings` decodes a `host_http_client.PoolSettings` document.
-`bind_limits` applies it to the author's `Limits`. `pool` checks the limit ranges
+`bind_limits` replaces each supplied setting on the author's `Limits`. This includes
+raising or lowering `body_max`. The flat `head_max` and `fields_max` settings populate
+`Limits.request`. `pool` checks the limit ranges
 and reserves the channels, tables and dial capacity before starting the pool. The pool
 keeps the bound limits for its lifetime. See the [operator settings](../../../docs/operator-settings.md#host-http-client-redirects).
 

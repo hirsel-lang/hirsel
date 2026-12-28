@@ -116,6 +116,7 @@ type DialJob: send {
     clock: Clock,
     trust: Trust,
     profile: tls.TlsProfile,
+    request: RequestLimits,
     presenting: Option[Presenting],
     proxy: Option[PoolProxy],
     site: Arc[Site],
@@ -132,6 +133,7 @@ type Coordinator: send {
     trust: Trust,
     profile: tls.TlsProfile,
     identities: List[Entry],
+    request: RequestLimits,
     proxy: Option[PoolProxy],
     conns_max: u64,
     waiters_max: u64,
@@ -179,15 +181,8 @@ pub opaque type Response: send {
     fault: Option[FetchError]
 }
 
-/// A dial task's own limit, beyond the trust roots it copies: its connection's
-/// wire buffer and final-head storage (each up to http1.HEAD_MAX), its 8192-byte encoding buffer,
-/// and 16384 for the authority (at most 8192), at most ADDRESSES resolved addresses
-/// and the handshake's protocol list.
-const DIAL_BYTES: u64 = 2 * http1.HEAD_MAX + 8192 + 16384
-
-/// One slot's share of the reservation: a dial, then 8192 for its task record, lease
-/// block, origin key and table entry.
-const SLOT_BYTES: u64 = DIAL_BYTES + 8192
+/// Wire, final head, authority, resolved addresses and handshake protocol list.
+const DIAL_BYTES: u64 = 2 * http1.HEAD_MAX + 16384
 
 /// The inner TLS stream's three record buffers and session state stay live with the reader.
 const TUNNEL_BYTES: u64 = 65536
@@ -236,7 +231,13 @@ fn pool_charge_with_proxy(
     let Some(total) = int.checked_add(roots_len, proxy_bytes) else {
         return Error(PoolSize)
     }
-    match reservation(int.widen(cfg.conns_max), int.widen(cfg.waiters_max), total, tunnel) {
+    match reservation(
+        int.widen(cfg.conns_max),
+        int.widen(cfg.waiters_max),
+        total,
+        tunnel,
+        cfg.request.head_max,
+    ) {
         Some(cost) => Ok(cost),
         None => Error(PoolSize),
     }
@@ -247,6 +248,7 @@ fn reservation(
     waiting: u64,
     roots_len: u64,
     tunnel: u64,
+    head_max: u64,
 ) -> Option[PoolCharge] noalloc {
     let roots = charge.round(roots_len)?
     let asks_bytes = charge.channel(bytes[Ask], order.max(waiting, 1))?
@@ -260,12 +262,13 @@ fn reservation(
         )?,
     )?
     let root_copies = int.checked_mul(roots, 2u64)?
-    let slot_bytes = int.checked_add(SLOT_BYTES + tunnel, root_copies)?
+    let dial = int.checked_add(DIAL_BYTES + tunnel, charge.round(head_max)?)?
+    let slot_bytes = int.checked_add(dial, int.checked_add(8192u64, root_copies)?)?
     let slots = int.checked_mul(conns, slot_bytes)?
     let worker = int.checked_add(slots, int.checked_add(POOL_BYTES, tables)?)?
     let task_bytes = charge.task(bytes[()], worker)?
     let total = int.checked_add(task_bytes, int.checked_add(asks_bytes, back_bytes)?)?
-    Some(PoolCharge(dial: int.checked_add(DIAL_BYTES + tunnel, roots)?, worker, total))
+    Some(PoolCharge(dial: int.checked_add(dial, roots)?, worker, total))
 }
 
 // A name as TLS-1 verifies it: ASCII lower case, without a trailing dot.
@@ -454,10 +457,11 @@ pub fn pool_with_proxy(
     let route = match take proxy {
         NoProxy => None,
         Route(take p) => {
-            if proxy_is_https(p) && profile != PublicWeb1 {
-                return Error(ProxyProfile(profile))
+            let mut route = take p
+            if option.is_none(route.profile) {
+                route.profile = Some(profile)
             }
-            Some(PoolProxy(route: arc.new(take p), trust: None, identity: None))
+            Some(PoolProxy(route: arc.new(take route), trust: None, identity: None))
         },
     }
     start_pool(n, c, tasks, take trust, profile, take identities, take route, cfg)
@@ -547,6 +551,7 @@ fn start_pool(
             trust: take trust,
             profile,
             identities: take table,
+            request: cfg.request,
             proxy: take proxy,
             conns_max: conns,
             waiters_max: waiting,
@@ -899,6 +904,7 @@ fn start_dial(mut co: Coordinator, mut dials: List[Dial], take c: Checkout) {
         clock: co.clock,
         trust: clone(co.trust),
         profile: co.profile,
+        request: co.request,
         presenting: take presenting,
         proxy: take proxy_ref,
         site: arc.share(site),
@@ -1177,7 +1183,9 @@ fn dial_task(take job: DialJob) -> Result[Connection, FetchError] waits {
     let _ = channel.try_send(job.back, Dialed(job.id))
     // wake-only: a pending wake already wakes the receiver
     let _ = channel.try_send(job.wake, Wake)
-    opened
+    let mut conn = opened?
+    set_request_limits(mut conn, job.request) ?=> Http
+    Ok(take conn)
 }
 
 // One ask and its one reply. The reply's only sender goes with the ask, so a pool that
@@ -1283,6 +1291,10 @@ fn transport(e: Error) -> bool noalloc {
     }
 }
 
+fn safe_method(method: String) -> bool noalloc {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+}
+
 // HTTP-18: a reused connection's failure before any response byte is retried when no
 // request byte left, or when the method is safe.
 fn retryable(f: FetchError, conn: Connection, method: String) -> bool noalloc {
@@ -1291,10 +1303,7 @@ fn retryable(f: FetchError, conn: Connection, method: String) -> bool noalloc {
     }
     match f {
         Http(e) => transport(e),
-        Uncertain(
-            e,
-        ) => transport(e)
-            && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"),
+        Uncertain(e) => transport(e) && safe_method(method),
         Url(..)
             | Scheme
             | UserInfo
@@ -1581,6 +1590,23 @@ fn response(
     Ok(take r)
 }
 
+fn retry_at(h: ResponseHead, clock: Clock) -> Option[u64] noalloc {
+    let mut wait: Option[u64] = None
+    for i in 0 .. field_count(h) {
+        let (name, value) = field_at(h, i)?
+        if http1.equal_ascii_lower(name, b"retry-after") {
+            if option.is_some(wait) {
+                return None
+            }
+            let Ok(ms) = http_date.retry_after_ms(value, host.wall_ms(clock)) else {
+                return None
+            }
+            wait = Some(ms)
+        }
+    }
+    wait
+}
+
 fn allow_any_redirect(_hop: RedirectHop) -> bool noalloc {
     true
 }
@@ -1604,6 +1630,7 @@ fn run(
     let mut current = take first
     let mut kept: Option[Lease] = None
     let mut followed: u8 = 0
+    let mut retries: u8 = 0
     let mut as_get = false
     let mut dropped = false
     let mut strip = false
@@ -1636,6 +1663,30 @@ fn run(
         )?
         kept = None
         let code = status(head(lease.conn))
+        let mut resume = 0u64
+        if let Honor(max_ms, attempts) = cl.limits.retry_after {
+            let retry = (code == 429 || code == 503) && retries < attempts && safe_method(method)
+            let follow = redirect_status(code) && cl.limits.redirects != Return
+            if retry || follow {
+                if let Some(ms) = retry_at(head(lease.conn), cl.clock) {
+                    resume = clock.deadline_after_ms(host.mono_ns(cl.clock), ms)
+                    if ms > max_ms || resume >= deadline_ns {
+                        return response(cl, take lease, take current, offer, deadline_ns)
+                    }
+                    if retry {
+                        if keeps_alive(lease.conn) {
+                            drain(mut lease.conn)?
+                        }
+                        park(take lease)
+                        if resume > host.mono_ns(cl.clock) {
+                            host.sleep_until(cl.clock, resume)
+                        }
+                        retries += 1
+                        continue
+                    }
+                }
+            }
+        }
         if let Follow(max) = cl.limits.redirects {
             if redirect_status(code) {
                 let next_hop = redirect(current, head(lease.conn))?
@@ -1666,19 +1717,20 @@ fn run(
                         as_get = method != "HEAD"
                     }
                     if !same {
-                        strip = true
-                        if !dropped {
-                            for segment in segments {
-                                if let Sealed(_, _) = segment {
-                                    return Error(CrossOriginSecret)
-                                }
-                            }
+                        strip = cl.limits.redirect_credentials == Strip
+                        if !dropped
+                            && cl.limits.redirect_sealed == Refuse
+                            && http_request.sealed(segments) {
+                            return Error(CrossOriginSecret)
                         }
                     }
                     if keeps_alive(lease.conn) {
                         drain(mut lease.conn)?
                     }
-                    if same && drained(lease.conn) {
+                    if resume > host.mono_ns(cl.clock) {
+                        park(take lease)
+                        host.sleep_until(cl.clock, resume)
+                    } else if same && drained(lease.conn) {
                         kept = Some(take lease)
                     } else {
                         park(take lease)

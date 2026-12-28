@@ -1128,7 +1128,37 @@ The HTTP client binds this `Redirects` when opening the pool. Defaults to Follow
 
 ## `host.http_client.body_max`
 
-The HTTP client binds this `u64` when opening the pool. Defaults to the author's body ceiling. Accepts zero through that ceiling in bytes. Widening it refuses with BodyMax. Both encoded and decoded responses remain bounded.
+The HTTP client binds this `u64` when opening the pool. Defaults to the author's response body bound. Any byte count including zero replaces it.
+
+<a id="host-http-client-head-max"></a>
+
+## `host.http_client.head_max`
+
+The HTTP client binds this `u64` when opening the pool. Defaults to 8192 public bytes per request head and secret-bearing send buffer.
+
+<a id="host-http-client-fields-max"></a>
+
+## `host.http_client.fields_max`
+
+The HTTP client binds this `u64` when opening the pool. Defaults to 64 request fields including generated fields.
+
+<a id="host-http-client-retry-after"></a>
+
+## `host.http_client.retry_after`
+
+The HTTP client binds this `RetryAfter` when opening the pool. Defaults to Ignore. Honor(max_ms, retries) respects bounded Retry-After delays.
+
+<a id="host-http-client-redirect-credentials"></a>
+
+## `host.http_client.redirect_credentials`
+
+The HTTP client binds this `RedirectCredentials` when opening the pool. Defaults to Strip. Forward keeps origin credentials across origins.
+
+<a id="host-http-client-redirect-sealed"></a>
+
+## `host.http_client.redirect_sealed`
+
+The HTTP client binds this `RedirectSealed` when opening the pool. Defaults to Refuse. Replay permits a sealed body on a cross-origin redirect subject to TLS authorization.
 
 <a id="host-http-client-max-window"></a>
 
