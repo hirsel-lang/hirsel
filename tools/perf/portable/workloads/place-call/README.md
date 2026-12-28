@@ -102,11 +102,11 @@ the same-pack control drifted 16.93% (limit 2% each). The placement
 difference is smaller than the control drift. Both arms pay the wire cost,
 so these measurements cannot bound the savings from bypassing the wire.
 
-## Where the instructions go
+## Before classification at registration
 
 The callee consumed about 98% of user instructions in both shapes. The
 largest single operation was rebuilding the two schemas used to recognize a
-Front policy entry. That check runs even for the ordinary `answer` entry.
+Front policy entry. That check ran even for the ordinary `answer` entry.
 The fixed C launcher accounted for 0.17% and 0.19% respectively. Its cost
 says nothing about the authority tables in a full launcher.
 
@@ -237,3 +237,57 @@ the syscall boundary. They cannot measure the cost inside the kernel.
 The physical hosts available through `pick-box` had one-minute loads of
 12.52, 29.61 and 37.80 at the timing check. None met discovery's quiet-host
 limit, so the matrix was not repeated. The original receipt remains pending.
+
+## Classifying the entry at registration
+
+Runner now stores the result of `front_consult_entry` on the registered
+worker. The Place owns the worker list. Each slot gains one logical byte
+for a Boolean (48 to 49 bytes). The list charges capacity times slot size,
+rounded up to eight bytes. Entry schema errors still return `Bounds` in
+`host_definition` before classification or any worker slot allocation.
+Replacing the registry replaces the worker and its classification together.
+The live authority and caller checks still run at all three boundaries.
+
+The comparison below uses the same split-worker probe and sample attribution
+as above. Both arms used the shared compiler and worker at `156903db9dc`.
+The guest's toolchain libraries came from `--libraries` with that compiler's
+core and std, plus Runner, Store and claim_rule from `93f89c82d03` on main.
+Only the treatment included the Runner change. The two plans had SHA-256
+prefixes `f35b447e974a` and `4a9b6cc2d389`. Samples alternated before and
+after on the same host. Each arm checked 24,576 and 98,304 calls with zero
+refusals. The timing receipt is unchanged.
+
+| User instructions per call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Front policy schemas | 154,263 | 0 | 133,888 | 0 |
+| Allocation, charge, drop and reference counting | 69,418 | 31,642 | 68,799 | 28,506 |
+| Task, channel and cell synchronization | 61,813 | 58,913 | 66,375 | 59,518 |
+| Copies and clears | 32,473 | 10,854 | 33,498 | 8,842 |
+| Runner turns and relay | 19,118 | 18,186 | 18,219 | 17,234 |
+| Socket I/O and waits | 5,523 | 5,260 | 15,672 | 12,921 |
+| Framing and link locks | 14,827 | 13,379 | 16,206 | 13,299 |
+| Permission, birth and control checks | 13,057 | 14,795 | 13,150 | 12,583 |
+| Store upkeep | 10,761 | 8,884 | 8,345 | 8,333 |
+| Clock reads | 7,075 | 7,503 | 6,426 | 5,622 |
+| Argument and reply codec | 2,185 | 3,034 | 2,946 | 3,059 |
+| Step charging | 1,262 | 2,027 | 1,398 | 1,290 |
+| Grant mint | 180 | 477 | 459 | 262 |
+| Workload guest | 183 | 124 | 270 | 185 |
+| Unattributed | 3,104 | 3,774 | 7,392 | 5,144 |
+| C driver | 658 | 658 | 748 | 742 |
+| **All processes** | 395,902 | 179,512 | 393,791 | 177,540 |
+
+The stage estimates combine the two workers. Their separate instruction
+counters give the following breakdown. Totals above use the inherited
+counter, including the driver. Rounding accounts for differences of up
+to two instructions per call.
+
+| Process | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Caller pack | 8,263 | 8,263 | 8,265 | 8,264 |
+| Callee pack | 386,980 | 170,591 | 384,777 | 168,534 |
+
+Before the change, 3,612 of 6,437 and 9,014 of 17,614 callee samples
+included `front_consult_entry` on the stack. After the change, none of
+2,861 and 7,706 did. The allocation and copying rows include the work of
+building the schemas. The allocator and scheduler were unchanged.
