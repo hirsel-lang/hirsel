@@ -983,14 +983,14 @@ such a function runs in a process whose initial thread is the lane. An embedded 
 staticlib` whose reach holds a function `G` of an `Initial` module is refused: `FFI-7: an
 embedded image cannot claim the initial thread: E reaches G`.
 
-**Windows.** A program for `x86_64-pc-windows-msvc` runs its root and its tasks on the
-process's initial thread, so that thread is also the lane of an `Initial` module. A foreign
-call runs there to its end, and no other task runs meanwhile. A helper unit runs on a thread
-of the pool, so its call is refused when it runs: `foreign call outside the initial thread`.
-Calls follow the
+**Windows.** A program for `x86_64-pc-windows-msvc` has one lane, which a program with foreign code
+starts before `main`. Every call declared `waits` and every release runs on it, whichever module
+declares the function, so the lane is the thread of an `Own` or `Initial` module and stands in
+for the pool. The root runs on the process's initial thread, since Windows ties a window to the
+thread that made it and not to the initial one. Any other call runs on its caller's thread. The
+lane has 9 MiB of stack, committed as it is used. Calls follow the
 [x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention),
-and the image carries unwind data for them. A program with foreign code reserves 9 MiB of
-stack for that thread, committed as it is used.
+and the image carries unwind data for them.
 
 **Run loops and pumps.** A lane runs foreign calls and nothing else. Between calls it does
 not turn the host's run loop, and it drains no autorelease pool. An archive whose library

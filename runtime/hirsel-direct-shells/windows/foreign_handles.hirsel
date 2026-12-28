@@ -1,10 +1,12 @@
-// Foreign handles of a Windows program. Every System call runs on the initial thread, one at
-// a time, so a row is never seen during a call and needs no lock or busy word.
+// Foreign handles of a Windows program. The foreign lane runs every call that waits and every
+// release, one at a time. Any other call runs on the thread of its caller, so `foreign_lock`
+// guards the rows. Never hold it over a call.
 type ForeignOwner {
     next: u64,
     ordinal: u64,
     pointer: u64,
     kind: u64,
+    busy: u64,
 }
 
 type ForeignArg {
@@ -50,6 +52,20 @@ const foreign_owners: u64 = 0
 
 const foreign_serial: u64 = 0
 
+const foreign_lock: u64 = 0
+
+@private_kernel
+fn lock_owners() noalloc {
+    while rt.atomic_cas64(rt.global(foreign_lock), 0, 1, Acquire) != 0 {
+        rt.spin_hint()
+    }
+}
+
+@private_kernel
+fn unlock_owners() noalloc {
+    rt.atomic_store64(rt.global(foreign_lock), 0, Release)
+}
+
 @private_kernel
 fn owner_link(ordinal: u64) -> u64 noalloc {
     let mut link = rt.global(foreign_owners)
@@ -64,9 +80,10 @@ fn foreign_handle(params: u64, i: u64) -> bool noalloc {
     rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).mode == 3u8
 }
 
-// Fills the native pointer of each handle argument, or returns the reason for a refusal.
+// Fills the native pointer of each handle argument, or returns the reason for a refusal. A
+// release gets 1 for a handle in use.
 @private_kernel
-fn foreign_handles(params: u64, args: u64, count: u64) -> u64 noalloc {
+fn foreign_handles(params: u64, args: u64, count: u64, releases: bool) -> u64 noalloc {
     let mut i = 0
     let mut reason = 0
     while i < count && reason == 0 {
@@ -78,6 +95,12 @@ fn foreign_handles(params: u64, args: u64, count: u64) -> u64 noalloc {
             } else if rt.borrow(ForeignOwner, row).kind
                 != rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).kind {
                 reason = 4
+            } else if rt.borrow(ForeignOwner, row).busy != 0 {
+                reason = if releases {
+                    1
+                } else {
+                    3
+                }
             } else {
                 arg.pointer = rt.borrow(ForeignOwner, row).pointer
                 let mut j = 0
@@ -93,6 +116,19 @@ fn foreign_handles(params: u64, args: u64, count: u64) -> u64 noalloc {
         i = i + 1
     }
     reason
+}
+
+@private_kernel
+fn mark_handles(params: u64, args: u64, count: u64, busy: u64) noalloc {
+    let mut i = 0
+    while i < count {
+        if foreign_handle(params, i) {
+            let row = rt.load64(owner_link(rt.load64(args + i * bytes[ForeignArg])))
+            let owner = rt.borrow_mut(ForeignOwner, row)
+            owner.busy = busy
+        }
+        i = i + 1
+    }
 }
 
 @private_kernel
@@ -114,6 +150,7 @@ fn deliver_owner(kind: u64, pointer: u64, out: u64) -> u64 noalloc {
         owner.ordinal = id
         owner.pointer = pointer
         owner.kind = kind
+        owner.busy = 0
         rt.store64(rt.global(foreign_owners), row)
         rt.store64(out, id)
         reason = 0
@@ -125,32 +162,60 @@ fn deliver_owner(kind: u64, pointer: u64, out: u64) -> u64 noalloc {
 @private_kernel
 pub fn hirsel_core_foreign_call(call: u64, args: u64, out: u64) -> u64 noalloc {
     let thunk = rt.borrow(ForeignCall, call)
-    let mut reason = foreign_handles(thunk.params, args, thunk.count)
-    if reason == 0 {
-        if thunk.releases != 0u8 {
+    let releases = thunk.releases != 0u8
+    lock_owners()
+    let mut reason = foreign_handles(thunk.params, args, thunk.count, releases)
+    // Only a call that does not wait can use the handle now, so it ends soon.
+    while reason == 1 {
+        unlock_owners()
+        rt.spin_hint()
+        lock_owners()
+        reason = foreign_handles(thunk.params, args, thunk.count, releases)
+    }
+    if reason != 0 {
+        unlock_owners()
+    } else {
+        mark_handles(thunk.params, args, thunk.count, 1)
+        if releases {
             let link = owner_link(rt.load64(args))
             let old = rt.load64(link)
             rt.store64(link, rt.load64(old))
             sys_dealloc(old)
         }
+        unlock_owners()
         rt.fp_reset()
         let bits = thunk.invoke(args, rt.ptr(system_owner))
         rt.fp_reset()
+        lock_owners()
+        if !releases {
+            mark_handles(thunk.params, args, thunk.count, 0)
+        }
         if thunk.kind != 0 && bits != 0 {
             reason = deliver_owner(thunk.kind, bits, out)
         } else {
             rt.store64(out, bits)
         }
+        unlock_owners()
     }
     reason
 }
 
 @private_kernel
 fn release_foreign(id: u64) noalloc {
-    let link = owner_link(id)
+    lock_owners()
+    let mut link = owner_link(id)
+    while rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).busy != 0 {
+        unlock_owners()
+        rt.spin_hint()
+        lock_owners()
+        link = owner_link(id)
+    }
     let row = rt.load64(link)
     if row != 0 {
         rt.store64(link, rt.load64(row))
+    }
+    unlock_owners()
+    if row != 0 {
         let kind = rt.borrow(ForeignKind, rt.borrow(ForeignOwner, row).kind)
         rt.fp_reset()
         let done = kind.invoke(row + rt.offset_of(ForeignOwner, ordinal), rt.ptr(system_owner))

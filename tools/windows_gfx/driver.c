@@ -605,6 +605,10 @@ static void test_unwind(void) {
     drop_events();
     mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
     send_line("pump");
+    // The program makes its windows on a thread of their own.
+    DWORD id = GetWindowThreadProcessId(window, NULL);
+    HANDLE owner = OpenThread(THREAD_ALL_ACCESS, FALSE, id);
+    if (!owner) fail("OpenThread %lu", GetLastError());
     GUITHREADINFO thread = {.cbSize = sizeof thread};
     for (int i = 0; !(thread.flags & GUI_INMOVESIZE); i++) {
         if (i == 500) fail("the title does not drag the window");
@@ -617,17 +621,17 @@ static void test_unwind(void) {
         }
         // Far enough for a drag, which Windows tells from a click by the distance.
         mouse(MOUSEEVENTF_MOVE, i % 2 ? 40 : -40, 0, 0);
-        GetGUIThreadInfo(child.dwThreadId, &thread);
+        GetGUIThreadInfo(id, &thread);
     }
-    if (SuspendThread(child.hThread) == (DWORD)-1) fail("SuspendThread %lu", GetLastError());
+    if (SuspendThread(owner) == (DWORD)-1) fail("SuspendThread %lu", GetLastError());
     CONTEXT context = {.ContextFlags = CONTEXT_FULL};
-    GetThreadContext(child.hThread, &context);
+    GetThreadContext(owner, &context);
     SymSetOptions(SYMOPT_UNDNAME);
     if (!SymInitialize(child.hProcess, NULL, TRUE)) fail("SymInitialize %lu", GetLastError());
     STACKFRAME64 frame = {.AddrPC = {context.Rip, 0, AddrModeFlat}, .AddrStack = {context.Rsp, 0, AddrModeFlat}, .AddrFrame = {context.Rbp, 0, AddrModeFlat}};
     int turns = 0, mine = 0, frames = 0;
     char trail[4096] = "";
-    while (frames < 200 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, child.hProcess, child.hThread, &frame, &context, NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL)) {
+    while (frames < 200 && StackWalk64(IMAGE_FILE_MACHINE_AMD64, child.hProcess, owner, &frame, &context, NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL)) {
         IMAGEHLP_MODULE64 module = {.SizeOfStruct = sizeof module};
         const char *name = SymGetModuleInfo64(child.hProcess, frame.AddrPC.Offset, &module) ? module.ModuleName : "nowhere";
         int here = strstr(name, "gfx") != NULL;
@@ -637,7 +641,8 @@ static void test_unwind(void) {
         if (!strcmp(name, "nowhere")) break;
     }
     printf("the stack has %d frames:%s\n", frames, trail);
-    ResumeThread(child.hThread);
+    ResumeThread(owner);
+    CloseHandle(owner);
     // Windows, the window procedure, Windows, and the program that pumps.
     if (turns < 4 || strstr(trail, "nowhere")) fail("the walk stopped early");
     mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);

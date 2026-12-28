@@ -1,6 +1,10 @@
 // FFI-3: the System calls of a Windows program. The linked foreign code is one function of the
 // image, and its data is a section of its own. Its functions use the System V convention, so
 // these entries keep the registers that only Windows preserves.
+//
+// One thread, the foreign lane, runs every call that waits and every release, in the order that
+// they were queued. The calling task parks meanwhile, so the other tasks of its thread go on. Any
+// other call runs on the thread of its caller.
 type Win64Foreign {
     // The function that holds the foreign code.
     code: u64,
@@ -16,6 +20,36 @@ const FOREIGN_BIND: u64 = 1
 const FOREIGN_CALL: u64 = 2
 
 const FOREIGN_CLEANUP: u64 = 3
+
+const FOREIGN_RUN: u64 = 4
+
+const FOREIGN_LANE: u64 = 5
+
+// A job is on the stack of the task that queued it. A cleanup has no call record, and has its
+// value, paths and words in the next three fields. The lane does not touch a job after it sets
+// J_STATE.
+const J_NEXT: i64 = 0
+
+const J_CALL: i64 = 8
+
+const J_STATE: i64 = 16
+
+const J_ARGS: i64 = 24
+
+const J_OUT: i64 = 32
+
+const J_REASON: i64 = 40
+
+const J_EVENT: i64 = 48
+
+const JOB_BYTES: u64 = 56
+
+// How often a thread looks for the other's answer before it sleeps. Most calls end sooner than
+// Windows wakes a thread.
+const LANE_SPINS: u64 = 512
+
+// 9 MiB, so that 8 MiB stay free below any call.
+const LANE_STACK: u64 = 0x900000
 
 const WIN_FOREIGN_FIRST: u32 = 0xfffffe00u32
 
@@ -81,10 +115,12 @@ fn win_foreign_library(
             relocs: take relocs,
         ),
     )
-    let (take bind, take imports) = win_foreign_bind(img)?
+    let (take bind, take imports) = win_foreign_bind(img, code + FOREIGN_LANE)?
     ir.push(mut library, take bind)
-    ir.push(mut library, win_foreign_call(img, table, mut statics.rdata)?)
-    ir.push(mut library, win_foreign_cleanup(img)?)
+    ir.push(mut library, win_foreign_call(img, code + FOREIGN_RUN, table, mut statics.rdata)?)
+    ir.push(mut library, win_foreign_cleanup(img, code + FOREIGN_RUN)?)
+    ir.push(mut library, win_foreign_run()?)
+    ir.push(mut library, win_foreign_lane(img)?)
     ir.push(mut fn_map, (WIN_FOREIGN_FIRST, code + FOREIGN_CALL))
     ir.push(mut fn_map, (WIN_FOREIGN_FIRST + 1, code + FOREIGN_CLEANUP))
     let mut functions: List[(Bytes, u64, u64)] = ir.empty_list()
@@ -101,11 +137,13 @@ fn win_foreign_library(
     ))
 }
 
-// Copies the address of each imported function from the import table to the word its callers read.
+// Copies the address of each imported function from the import table to the word its callers
+// read, and starts the foreign lane.
 fn win_foreign_bind(
     img: ForeignImage,
+    lane: u64,
 ) -> Result[(Win64DirectFunction, List[(Bytes, List[String])]), String] {
-    let mut a = net_begin([], 0, 0)?
+    let mut a = net_begin([], 0, 6)?
     let mut imports: List[(Bytes, List[String])] = ir.empty_list()
     let mut slot = win32_import_slots()
     let mut placed: List[String] = ir.empty_list()
@@ -134,6 +172,32 @@ fn win_foreign_bind(
         ir.push(mut imports, (take name, take names))
         slot += 1
     }
+    if option.is_some(foreign_code_at(img, "hirsel_core_foreign_call")) {
+        let failed = net_label(mut a)
+        let started = net_label(mut a)
+        for event in [DATA_LANE_WORK, DATA_LANE_DONE] {
+            for reg in [machine.RCX, machine.RDX, machine.R8, machine.R9] {
+                net_imm(mut a, reg, 0)
+            }
+            net_import(mut a, DIRECT_IAT_CREATE_EVENT)
+            net_branch_zero(mut a, machine.RAX, CC_E, failed)
+            emit_direct_store_data(mut a.code, mut a.relocs, event, machine.RAX)
+        }
+        // STACK_SIZE_PARAM_IS_A_RESERVATION
+        net_imm(mut a, machine.RAX, 0x10000)
+        net_arg(mut a, 4, machine.RAX)
+        net_imm(mut a, machine.RCX, 0)
+        net_arg(mut a, 5, machine.RCX)
+        net_imm(mut a, machine.RDX, LANE_STACK)
+        emit_direct_lea_fn(mut a.code, mut a.relocs, machine.R8, lane)
+        net_mov(mut a, machine.R9, machine.RCX)
+        net_import(mut a, DIRECT_IAT_CREATE_THREAD)
+        net_branch_zero(mut a, machine.RAX, CC_NE, started)
+        net_place(mut a, failed)
+        net_imm(mut a, machine.RCX, 101)
+        net_import(mut a, DIRECT_IAT_EXIT_PROCESS)
+        net_place(mut a, started)
+    }
     Ok((net_finish(take a, "foreign_bind")?, take imports))
 }
 
@@ -142,12 +206,12 @@ fn foreign_site(mut a: NetCode, target: Win64DirectRelocTarget) {
     put_u32_le(mut a.code, 0u32)
 }
 
-fn foreign_begin(saved: List[u8]) -> Result[NetCode, String] {
+fn foreign_begin(saved: List[u8], locals: u64) -> Result[NetCode, String] {
     let mut kept: List[u8] = [machine.RSI, machine.RDI]
     for reg in saved {
         ir.push(mut kept, reg)
     }
-    let plan = win64_plan_frame(kept, win64_callee_saved_xmms(), 0, 4, true)?
+    let plan = win64_plan_frame(kept, win64_callee_saved_xmms(), locals, 4, true)?
     let mut code: Bytes = ir.empty_list()
     emit_win64_prologue(mut code, plan)
     Ok(NetCode(
@@ -168,11 +232,229 @@ fn foreign_code_at(img: ForeignImage, name: String) -> Option[u64] {
     None
 }
 
-// Windows binds windows and the clipboard to a thread, and the pool's threads run helper units.
-fn foreign_initial(mut a: NetCode, initial: u64) {
+fn lane_lock(mut a: NetCode, acquire: bool) {
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.RCX, DATA_LANE_LOCK)
+    net_import(
+        mut a,
+        if acquire {
+            DIRECT_IAT_LOCK
+        } else {
+            DIRECT_IAT_UNLOCK
+        },
+    )
+}
+
+fn lane_signal(mut a: NetCode) {
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RCX, DATA_LANE_WORK)
+    net_import(mut a, DIRECT_IAT_SET_EVENT)
+}
+
+// Loads the event that ends this thread's wait for a foreign call. R10 is its FN_TASK_LOCAL.
+fn lane_event(mut a: NetCode, dst: u8) {
+    let worker = net_label(mut a)
+    let done = net_label(mut a)
+    emit_direct_lea_data(mut a.code, mut a.relocs, dst, DATA_FIBER_CURRENT)
+    net_branch_rr(mut a, machine.R10, dst, CC_NE, worker)
+    emit_direct_load_data(mut a.code, mut a.relocs, dst, DATA_LANE_DONE)
+    net_jump(mut a, done)
+    net_place(mut a, worker)
+    net_load(mut a, dst, machine.R10, W_RUN)
+    net_place(mut a, done)
+}
+
+// The scheduler's wait while a task here has a foreign call. R15 is the earliest deadline or 0,
+// and RSI is not 0 when a task waits for a socket. No event ends that wait, so look every
+// millisecond.
+fn foreign_wait(mut a: NetCode) {
+    let bounded = net_label(mut a)
+    let timed = net_label(mut a)
+    let sleep = net_label(mut a)
+    let done = net_label(mut a)
+    net_branch_zero(mut a, machine.RSI, CC_E, bounded)
+    net_call(mut a, FN_MONO_NS)
+    emit_add_imm32(mut a.code, machine.RAX, 1000000)
+    let sooner = net_label(mut a)
+    net_branch_zero(mut a, machine.R15, CC_E, sooner)
+    net_branch_rr(mut a, machine.R15, machine.RAX, CC_BE, bounded)
+    net_place(mut a, sooner)
+    net_mov(mut a, machine.R15, machine.RAX)
+    net_place(mut a, bounded)
+    net_imm(mut a, machine.RBX, 0xffffffff)
+    net_branch_zero(mut a, machine.R15, CC_E, sleep)
+    net_call(mut a, FN_MONO_NS)
+    net_imm(mut a, machine.RBX, 0)
+    net_branch_rr(mut a, machine.RAX, machine.R15, CC_AE, sleep)
+    net_op(mut a, OP_SUB, machine.R15, machine.RAX)
+    net_imm(mut a, machine.RAX, 1000000000)
+    net_branch_rr(mut a, machine.R15, machine.RAX, CC_AE, timed)
+    net_mov(mut a, machine.RAX, machine.R15)
+    net_place(mut a, timed)
+    emit_add_imm32(mut a.code, machine.RAX, 999999)
+    net_imm(mut a, machine.RDX, 0)
+    net_imm(mut a, machine.R8, 1000000)
+    emit_div_u64_rax(mut a.code, machine.R8)
+    net_mov(mut a, machine.RBX, machine.RAX)
+    net_place(mut a, sleep)
     net_call(mut a, FN_TASK_LOCAL)
-    emit_direct_lea_data(mut a.code, mut a.relocs, machine.RAX, DATA_FIBER_CURRENT)
-    net_branch_rr(mut a, machine.R10, machine.RAX, CC_E, initial)
+    lane_event(mut a, machine.RCX)
+    net_mov(mut a, machine.RDX, machine.RBX)
+    net_import(mut a, DIRECT_IAT_WAIT_FOR_SINGLE_OBJECT)
+    net_branch_zero(mut a, machine.RSI, CC_E, done)
+    net_imm(mut a, machine.RCX, 0)
+    net_imm(mut a, machine.RDX, 1)
+    net_call(mut a, FN_TASK_SELECT)
+    net_place(mut a, done)
+}
+
+// foreign_run(job, uncancelled) queues a job and parks the task until the lane has finished it.
+// Returns 1 when a cancelled task took its job back first.
+fn win_foreign_run() -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([machine.RBX, machine.R12, machine.R13], 0, 4)?
+    let empty = net_label(mut a)
+    let queued = net_label(mut a)
+    let quick = net_label(mut a)
+    let park = net_label(mut a)
+    let finished = net_label(mut a)
+    let done = net_label(mut a)
+    net_mov(mut a, machine.RBX, machine.RCX)
+    net_mov(mut a, machine.R12, machine.RDX)
+    net_store_imm(mut a, machine.RBX, J_NEXT, 0)
+    net_store_imm(mut a, machine.RBX, J_STATE, 0)
+    net_call(mut a, FN_TASK_LOCAL)
+    lane_event(mut a, machine.RAX)
+    net_store(mut a, machine.RBX, J_EVENT, machine.RAX)
+    lane_lock(mut a, true)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_LANE_LAST)
+    net_branch_zero(mut a, machine.RAX, CC_E, empty)
+    net_store(mut a, machine.RAX, J_NEXT, machine.RBX)
+    net_jump(mut a, queued)
+    net_place(mut a, empty)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_LANE_FIRST, machine.RBX)
+    net_place(mut a, queued)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_LANE_LAST, machine.RBX)
+    lane_lock(mut a, false)
+    lane_signal(mut a)
+    net_imm(mut a, machine.RCX, LANE_SPINS)
+    let look = net_here(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, J_STATE)
+    net_branch_zero(mut a, machine.RAX, CC_NE, quick)
+    ir.put_bytes(mut a.code, b"\xf3\x90")
+    emit_sub_imm32(mut a.code, machine.RCX, 1)
+    net_branch(mut a, CC_NE, look)
+    let shield = net_label(mut a)
+    net_branch_zero(mut a, machine.R12, CC_E, park)
+    net_place(mut a, shield)
+    net_imm(mut a, machine.R12, 1)
+    task_shield(mut a, true)
+    net_place(mut a, park)
+    let cancelled = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, J_STATE)
+    net_branch_zero(mut a, machine.RAX, CC_NE, finished)
+    task_if_cancelled(mut a, cancelled)
+    net_imm(mut a, machine.R11, 0)
+    task_park(mut a, T_FOREIGN, machine.RBX, machine.R11, machine.R11)
+    net_jump(mut a, park)
+
+    // A job that the lane has not taken is still in the queue. R13 is the link to the job at RAX.
+    net_place(mut a, cancelled)
+    let found = net_label(mut a)
+    let issued = net_label(mut a)
+    let middle = net_label(mut a)
+    lane_lock(mut a, true)
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.R13, DATA_LANE_FIRST)
+    let seek = net_here(mut a)
+    net_load(mut a, machine.RAX, machine.R13, J_NEXT)
+    net_branch_zero(mut a, machine.RAX, CC_E, issued)
+    net_branch_rr(mut a, machine.RAX, machine.RBX, CC_E, found)
+    net_mov(mut a, machine.R13, machine.RAX)
+    net_jump(mut a, seek)
+    net_place(mut a, issued)
+    lane_lock(mut a, false)
+    net_jump(mut a, shield)
+    net_place(mut a, found)
+    net_load(mut a, machine.RAX, machine.RBX, J_NEXT)
+    net_store(mut a, machine.R13, J_NEXT, machine.RAX)
+    net_branch_zero(mut a, machine.RAX, CC_NE, middle)
+    let link = net_label(mut a)
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.RCX, DATA_LANE_FIRST)
+    net_branch_rr(mut a, machine.R13, machine.RCX, CC_NE, link)
+    net_mov(mut a, machine.R13, machine.RAX)
+    net_place(mut a, link)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_LANE_LAST, machine.R13)
+    net_place(mut a, middle)
+    lane_lock(mut a, false)
+    net_imm(mut a, machine.RAX, 1)
+    net_jump(mut a, done)
+
+    net_place(mut a, finished)
+    net_branch_zero(mut a, machine.R12, CC_E, quick)
+    task_shield(mut a, false)
+    net_place(mut a, quick)
+    net_imm(mut a, machine.RAX, 0)
+    net_place(mut a, done)
+    net_finish_status(take a, "foreign_run")
+}
+
+// The thread that runs the queued jobs, oldest first.
+fn win_foreign_lane(img: ForeignImage) -> Result[Win64DirectFunction, String] {
+    let mut a = foreign_begin([machine.RBX, machine.R12], 0)?
+    let Some(call) = foreign_code_at(img, "hirsel_core_foreign_call") else {
+        ir.put_bytes(mut a.code, b"\x0f\x0b")
+        return net_finish(take a, "foreign_lane")
+    }
+    let rest = net_here(mut a)
+    let take_job = net_label(mut a)
+    let empty = net_label(mut a)
+    let taken = net_label(mut a)
+    net_imm(mut a, machine.R12, LANE_SPINS)
+    let look = net_here(mut a)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_LANE_FIRST)
+    net_branch_zero(mut a, machine.RAX, CC_NE, take_job)
+    ir.put_bytes(mut a.code, b"\xf3\x90")
+    emit_sub_imm32(mut a.code, machine.R12, 1)
+    net_branch(mut a, CC_NE, look)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RCX, DATA_LANE_WORK)
+    net_imm(mut a, machine.RDX, 0xffffffff)
+    net_import(mut a, DIRECT_IAT_WAIT_FOR_SINGLE_OBJECT)
+    net_jump(mut a, rest)
+    net_place(mut a, take_job)
+    lane_lock(mut a, true)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RBX, DATA_LANE_FIRST)
+    net_branch_zero(mut a, machine.RBX, CC_E, empty)
+    net_load(mut a, machine.RAX, machine.RBX, J_NEXT)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_LANE_FIRST, machine.RAX)
+    net_branch_zero(mut a, machine.RAX, CC_NE, empty)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_LANE_LAST, machine.RAX)
+    net_place(mut a, empty)
+    lane_lock(mut a, false)
+    net_branch_zero(mut a, machine.RBX, CC_NE, taken)
+    net_jump(mut a, rest)
+    net_place(mut a, taken)
+    net_load(mut a, machine.R12, machine.RBX, J_EVENT)
+    let release = net_label(mut a)
+    let finish = net_label(mut a)
+    net_load(mut a, machine.RDI, machine.RBX, J_CALL)
+    net_branch_zero(mut a, machine.RDI, CC_E, release)
+    net_load(mut a, machine.RSI, machine.RBX, J_ARGS)
+    net_load(mut a, machine.RDX, machine.RBX, J_OUT)
+    ir.push(mut a.code, 0xe8u8)
+    foreign_site(mut a, DirectForeignCode(call))
+    net_store(mut a, machine.RBX, J_REASON, machine.RAX)
+    net_jump(mut a, finish)
+    net_place(mut a, release)
+    if let Some(cleanup) = foreign_code_at(img, "hirsel_core_foreign_cleanup") {
+        net_load(mut a, machine.RDI, machine.RBX, J_ARGS)
+        net_load(mut a, machine.RSI, machine.RBX, J_OUT)
+        net_load(mut a, machine.RDX, machine.RBX, J_REASON)
+        ir.push(mut a.code, 0xe8u8)
+        foreign_site(mut a, DirectForeignCode(cleanup))
+    }
+    net_place(mut a, finish)
+    net_store_imm(mut a, machine.RBX, J_STATE, 1)
+    net_mov(mut a, machine.RCX, machine.R12)
+    net_import(mut a, DIRECT_IAT_SET_EVENT)
+    net_jump(mut a, rest)
+    net_finish(take a, "foreign_lane")
 }
 
 fn foreign_reason(mut a: NetCode, mut rdata: Bytes, text: String) {
@@ -184,10 +466,14 @@ fn foreign_reason(mut a: NetCode, mut rdata: Bytes, text: String) {
 // task_foreign_call(table offset, argument rows, result, site)
 fn win_foreign_call(
     img: ForeignImage,
+    run: u64,
     table: u64,
     mut rdata: Bytes,
 ) -> Result[Win64DirectFunction, String] {
-    let mut a = foreign_begin([machine.R12, machine.R13, machine.R14, machine.R15])?
+    let mut a = foreign_begin(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        JOB_BYTES,
+    )?
     let Some(entry) = foreign_code_at(img, "hirsel_core_foreign_call") else {
         // No reached function has a binding here, so each call is closed.
         ir.put_bytes(mut a.code, b"\x0f\x0b")
@@ -203,25 +489,40 @@ fn win_foreign_call(
     net_mov(mut a, machine.R13, machine.RDX)
     net_mov(mut a, machine.R14, machine.R8)
     net_mov(mut a, machine.R15, machine.R9)
-    let initial = net_label(mut a)
-    foreign_initial(mut a, initial)
-    foreign_reason(mut a, mut rdata, "foreign call outside the initial thread")
-    net_jump(mut a, raise)
-    net_place(mut a, initial)
-    // A call that waits is a cancellation point, unless it releases a handle.
+    let releases = net_label(mut a)
+    let queue = net_label(mut a)
+    let answered = net_label(mut a)
+    net_byte(mut a, machine.RBX, machine.R12, 34)
+    net_branch_zero(mut a, machine.RBX, CC_NE, releases)
     net_byte(mut a, machine.RAX, machine.R12, 33)
     net_branch_zero(mut a, machine.RAX, CC_E, enter)
-    net_byte(mut a, machine.RAX, machine.R12, 34)
-    net_branch_zero(mut a, machine.RAX, CC_NE, enter)
+    // A call that waits is a cancellation point, unless it releases a handle.
     net_mov(mut a, machine.RCX, machine.R15)
     net_call(mut a, FN_TASK_CHECK_CANCEL)
     task_propagate(mut a)
+    net_place(mut a, releases)
+    net_mov(mut a, machine.RDX, machine.RBX)
+    net_local(mut a, machine.RBX, JOB_BYTES)
+    net_store(mut a, machine.RBX, J_CALL, machine.R12)
+    net_store(mut a, machine.RBX, J_ARGS, machine.R13)
+    net_store(mut a, machine.RBX, J_OUT, machine.R14)
+    net_mov(mut a, machine.RCX, machine.RBX)
+    net_call(mut a, run)
+    net_branch_zero(mut a, machine.RAX, CC_E, queue)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_call(mut a, FN_TASK_CHECK_CANCEL)
+    task_propagate(mut a)
+    ir.put_bytes(mut a.code, b"\x0f\x0b")
+    net_place(mut a, queue)
+    net_load(mut a, machine.RAX, machine.RBX, J_REASON)
+    net_jump(mut a, answered)
     net_place(mut a, enter)
     net_mov(mut a, machine.RDI, machine.R12)
     net_mov(mut a, machine.RSI, machine.R13)
     net_mov(mut a, machine.RDX, machine.R14)
     ir.push(mut a.code, 0xe8u8)
     foreign_site(mut a, DirectForeignCode(entry))
+    net_place(mut a, answered)
     net_branch_zero(mut a, machine.RAX, CC_E, done)
     for (
         reason,
@@ -249,21 +550,17 @@ fn win_foreign_call(
 }
 
 // task_foreign_cleanup(value, paths, words)
-fn win_foreign_cleanup(img: ForeignImage) -> Result[Win64DirectFunction, String] {
-    let mut a = foreign_begin([])?
-    if let Some(entry) = foreign_code_at(img, "hirsel_core_foreign_cleanup") {
-        let initial = net_label(mut a)
-        let done = net_label(mut a)
-        // No other thread has issued a call.
-        foreign_initial(mut a, initial)
-        net_jump(mut a, done)
-        net_place(mut a, initial)
-        net_mov(mut a, machine.RDI, machine.RCX)
-        net_mov(mut a, machine.RSI, machine.RDX)
-        net_mov(mut a, machine.RDX, machine.R8)
-        ir.push(mut a.code, 0xe8u8)
-        foreign_site(mut a, DirectForeignCode(entry))
-        net_place(mut a, done)
+fn win_foreign_cleanup(img: ForeignImage, run: u64) -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], JOB_BYTES, 4)?
+    if option.is_some(foreign_code_at(img, "hirsel_core_foreign_cleanup")) {
+        net_local(mut a, machine.R10, JOB_BYTES)
+        net_store(mut a, machine.R10, J_ARGS, machine.RCX)
+        net_store(mut a, machine.R10, J_OUT, machine.RDX)
+        net_store(mut a, machine.R10, J_REASON, machine.R8)
+        net_store_imm(mut a, machine.R10, J_CALL, 0)
+        net_mov(mut a, machine.RCX, machine.R10)
+        net_imm(mut a, machine.RDX, 1)
+        net_call(mut a, run)
     }
     net_finish(take a, "task_foreign_cleanup")
 }
