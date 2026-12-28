@@ -367,14 +367,15 @@ fn win_push(s: u64, kind: u64, a: u64, b: u64, c0: u64) noalloc {
     let now = win_now(s)
     let mut slot = 0
     // Successive positions with nothing between them carry no order, so the last one stands.
-    if kind == 7 && state.write != state.read {
+    if kind == 7 && state.lost == 0 && state.write != state.read {
         let last = win_event(s, state.write - 1)
         if rt.borrow(WinEvent, last).kind == 7 {
             slot = last
         }
     }
     if slot == 0 {
-        if state.write - state.read == 1024 {
+        // Once one event is lost the rest are too, until the program has read of the loss.
+        if state.lost != 0 || state.write - state.read == 1024 {
             state.lost = state.lost + 1
         } else {
             slot = win_event(s, state.write)
@@ -395,7 +396,7 @@ fn win_push(s: u64, kind: u64, a: u64, b: u64, c0: u64) noalloc {
 // Event kinds: 1 close, 2 size, 3 key down, 4 key up, 5 text, 6 button, 7 position, 8 focus,
 // 9 minimized, 10 raw motion, 11 wheel, 12 capture. Meta words are the window token, the
 // kind, the receipt time, the argument count and the events lost. A loss is one status -1
-// with its count, after the events that came before it.
+// with its count, after every event that came before it and before every event after it.
 @private_kernel
 fn win_next(p: u64, row: u64) -> u64 noalloc {
     let s = win_state(p)
@@ -626,29 +627,73 @@ fn win_framed(hwnd: u64, width: u64, height: u64, dpi: u64, rect: u64) -> bool n
     win_true(win7(31, rect, 0xcf0000, 0, 0x40000, dpi, 0, 0))
 }
 
+// The effective DPI of a monitor.
 @private_kernel
-fn win_window(s: u64, width: u64, height: u64) -> bool noalloc {
-    let state = rt.borrow(WinState, s)
+fn win_monitor_dpi(monitor: u64) -> u64 noalloc {
+    let dpi = rt.stack_alloc(8, 8)
+    rt.store32(dpi, 96)
+    let queried = win(49, monitor, 0, dpi, dpi + 4)
+    rt.load32(dpi)
+}
+
+// The start of a window of SIZE centred in LOW..HIGH, or LOW when it does not fit.
+@private_kernel
+fn win_centred(low: u64, high: u64, size: u64) -> u64 noalloc {
+    let room = (high - low) & 0xffffffff
+    win_signed(
+        if room > size {
+            (low + (room - size) / 2) & 0xffffffff
+        } else {
+            low
+        },
+    )
+}
+
+// A frame around WIDTH by HEIGHT in the middle of DISPLAY. For display 0 the window keeps its
+// place, or takes the one it had before it covered a display.
+@private_kernel
+fn win_window(s: u64, width: u64, height: u64, display: u64) -> bool noalloc {
+    let state = rt.borrow_mut(WinState, s)
     let rect = rt.stack_alloc(16, 8)
+    let info = rt.stack_alloc(104, 8)
     let normal = s + rt.offset_of(WinState, normal)
-    let mut ok = win_framed(state.hwnd, width, height, win(32, state.hwnd, 0, 0, 0), rect)
+    let mut x = win_signed(rt.load32(normal))
+    let mut y = win_signed(rt.load32(normal + 4))
+    // SWP_NOMOVE keeps a window that has its frame already.
+    let mut flags = 0x260
+    let mut dpi = 0
+    let mut ok = true
+    if display != 0 {
+        let device = rt.stack_alloc(840, 8)
+        let mode = rt.stack_alloc(224, 8)
+        rt.zero(info, 104)
+        rt.store32(info, 104)
+        ok = win_display(display, device) && win_mode(device, 0xffffffff, mode)
+        if ok {
+            let monitor = win(47, rt.load64(mode + 76), 2, 0, 0)
+            dpi = win_monitor_dpi(monitor)
+            ok = win_true(win(48, monitor, info, 0, 0))
+        }
+    } else if state.placement == 0 {
+        flags = 0x262
+        dpi = win(32, state.hwnd, 0, 0, 0)
+    } else {
+        dpi = win_monitor_dpi(win(47, rt.load64(normal), 2, 0, 0))
+    }
+    ok = ok && win_framed(state.hwnd, width, height, dpi, rect)
     if ok {
+        let w = (rt.load32(rect + 8) - rt.load32(rect)) & 0xffffffff
+        let h = (rt.load32(rect + 12) - rt.load32(rect + 4)) & 0xffffffff
+        if display != 0 {
+            // rcWork leaves out the taskbar.
+            x = win_centred(rt.load32(info + 20), rt.load32(info + 28), w)
+            y = win_centred(rt.load32(info + 24), rt.load32(info + 32), h)
+        }
         let styled = win(26, state.hwnd, sys_err(16), 0x10cf0000, 0)
-        ok = win_true(win7(
-            28,
-            state.hwnd,
-            0,
-            win_signed(rt.load32(normal)),
-            win_signed(rt.load32(normal + 4)),
-            (rt.load32(rect + 8) - rt.load32(rect)) & 0xffffffff,
-            (rt.load32(rect + 12) - rt.load32(rect + 4)) & 0xffffffff,
-            // Coming back from full screen restores the place, otherwise SWP_NOMOVE keeps it.
-            if state.placement == 0 {
-                0x262
-            } else {
-                0x260
-            },
-        ))
+        // The size is right for the new display, so WM_DPICHANGED has nothing to adjust.
+        state.placement = 1
+        ok = win_true(win7(28, state.hwnd, 0, x, y, w, h, flags))
+        state.placement = 0
     }
     ok
 }
@@ -668,7 +713,8 @@ fn win_window_display(s: u64) -> u64 noalloc {
     found
 }
 
-// PLACEMENT is 0 windowed, 1 borderless and 2 exclusive. Display 0 is the window's own.
+// PLACEMENT is 0 windowed, 1 borderless and 2 exclusive. Display 0 is the window's own, where a
+// windowed one keeps its place.
 @private_kernel
 fn win_place(s: u64, a: u64) -> bool noalloc {
     let state = rt.borrow_mut(WinState, s)
@@ -676,14 +722,19 @@ fn win_place(s: u64, a: u64) -> bool noalloc {
     let width = rt.load64(a + 24)
     let height = rt.load64(a + 32)
     let old = state.placement
+    let device = rt.stack_alloc(840, 8)
     let mut ok = placement <= 2
     if ok && placement == 0 {
-        ok = width != 0 && height != 0 && width <= 32767 && height <= 32767
+        ok = width != 0
+            && height != 0
+            && width <= 32767
+            && height <= 32767
+            && (rt.load64(a + 16) == 0 || win_display(rt.load64(a + 16), device))
         if ok {
             if old == 2 {
                 win_restore_screen(s)
             }
-            ok = win_window(s, width, height)
+            ok = win_window(s, width, height, rt.load64(a + 16))
             state.placement = 0
             state.screen = 0
         }
@@ -693,7 +744,6 @@ fn win_place(s: u64, a: u64) -> bool noalloc {
         } else {
             rt.load64(a + 16)
         }
-        let device = rt.stack_alloc(840, 8)
         ok = win_display(display, device)
         if ok {
             if old == 0 {
@@ -762,7 +812,8 @@ fn win_alt_graph(wparam: u64, lparam: u64) -> bool noalloc {
 fn win_key(s: u64, wparam: u64, lparam: u64) noalloc {
     let down = (lparam & 0x80000000) == 0
     let code = win_scan(wparam, lparam)
-    if code != 0 && wparam != 0xe5 && !win_alt_graph(wparam, lparam) {
+    // 0xe5 is a key an input method took, 0xe7 is text that no key typed.
+    if code != 0 && wparam != 0xe5 && wparam != 0xe7 && !win_alt_graph(wparam, lparam) {
         let before = win_held(s, code, down)
         if down && !before {
             win_push(s, 3, code, 1, 0)
@@ -998,17 +1049,20 @@ fn win_message(hwnd: u64, message0: u64, wparam: u64, lparam: u64) -> u64 noallo
     } else if message == 0x14 {
         answer = 1
     } else if message == 0x2e0 {
-        let moved = win7(
-            28,
-            hwnd,
-            0,
-            win_signed(rt.load32(lparam)),
-            win_signed(rt.load32(lparam + 4)),
-            (rt.load32(lparam + 8) - rt.load32(lparam)) & 0xffffffff,
-            (rt.load32(lparam + 12) - rt.load32(lparam + 4)) & 0xffffffff,
-            // SWP_NOZORDER | SWP_NOACTIVATE
-            0x14,
-        )
+        // A window that covers a display keeps covering it, whatever its scale.
+        if rt.borrow(WinState, s).placement == 0 {
+            let moved = win7(
+                28,
+                hwnd,
+                0,
+                win_signed(rt.load32(lparam)),
+                win_signed(rt.load32(lparam + 4)),
+                (rt.load32(lparam + 8) - rt.load32(lparam)) & 0xffffffff,
+                (rt.load32(lparam + 12) - rt.load32(lparam + 4)) & 0xffffffff,
+                // SWP_NOZORDER | SWP_NOACTIVATE
+                0x14,
+            )
+        }
     } else if message == 0x112
         && (
             (wparam & 0xfff0) == 0xf100
@@ -1149,9 +1203,13 @@ fn win_open_window(p: u64, a: u64, b: u64, n: u64, out: u64) -> bool noalloc {
             rt.store16(device + 2, 2)
             rt.store32(device + 4, 0)
             rt.store64(device + 8, hwnd)
-            ok = win_true(win(41, device, 1, 16, 0)) && win_window(s, width, height)
-            let raised = win(59, hwnd, 0, 0, 0)
-            rt.store64(out, head.token)
+            ok = win_true(win(41, device, 1, 16, 0)) && win_window(s, width, height, 0)
+            if ok {
+                let raised = win(59, hwnd, 0, 0, 0)
+                rt.store64(out, head.token)
+            } else {
+                win_close_window(p)
+            }
         } else {
             gfx_forget(p, row)
         }
@@ -1175,7 +1233,12 @@ fn win_close_window(p: u64) noalloc {
         gfx_forget(p, row)
         state.token = 0
         state.hwnd = 0
+        state.width = 0
+        state.height = 0
         state.focused = 0
+        state.minimized = 0
+        state.surrogate = 0
+        state.absolute = 0
         state.read = state.write
         state.lost = 0
     }
@@ -1198,15 +1261,13 @@ fn win_displays(s: u64, b: u64, n: u64) -> u64 noalloc {
         if win_display(id, device) && win_mode(device, 0xffffffff, mode) {
             let at = b + 40 * count
             if 40 * (count + 1) <= n {
-                // MONITOR_DEFAULTTONEAREST from the POINT in one word, then MDT_EFFECTIVE_DPI.
-                rt.store32(dpi, 96)
-                let queried = win(49, win(47, rt.load64(mode + 76), 2, 0, 0), 0, dpi, dpi + 4)
                 rt.store32(at, id)
                 rt.store32(at + 4, rt.load32(mode + 76))
                 rt.store32(at + 8, rt.load32(mode + 80))
                 rt.store32(at + 12, rt.load32(mode + 172))
                 rt.store32(at + 16, rt.load32(mode + 176))
-                rt.store32(at + 20, rt.load32(dpi))
+                // MONITOR_DEFAULTTONEAREST from the POINT in one word.
+                rt.store32(at + 20, win_monitor_dpi(win(47, rt.load64(mode + 76), 2, 0, 0)))
                 rt.store32(at + 24, rt.load32(mode + 184) * 1000)
                 rt.store32(at + 28, (rt.load32(device + 324) >> 2) & 1)
                 rt.store32(
