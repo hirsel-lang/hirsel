@@ -1065,9 +1065,15 @@ fn profitable_inline(
         }
         return false
     }
-    if cell_lend(m, mut l.program, target) {
-        return lent_callback_known(c, mut l, values[2], indirect[2])
-            || refuse_inline(mut l, "cell_callback_not_known")
+    if let Some(work) = cell_work(m, mut l.program, target) {
+        let Some(n) = cell_growth(m, c, mut l, target, work) else {
+            return refuse_inline(mut l, "cell_payload_too_wide")
+        }
+        if work == LendPayload && !lent_callback_known(c, mut l, values[2], indirect[2]) {
+            return refuse_inline(mut l, "cell_callback_not_known")
+        }
+        l.growth += n
+        return true
     }
     if pending_receiver(c, l, target) != None {
         return true
@@ -2497,8 +2503,9 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
     if is_view_ptr(mut l.program, target) {
         return refuse_inline(mut l, "callee_view_ptr_helper")
     }
-    if cell_lend(m, mut l.program, target) {
-        return !l.verifier_work && !l.probe || refuse_inline(mut l, "cell_callback_steps_uncharged")
+    if let Some(work) = cell_work(m, mut l.program, target) {
+        return cell_steps_in_place(m, mut l, target, work)
+            || refuse_inline(mut l, "cell_steps_uncharged")
     }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
         let vector = vector_helper(m, c, mut l, target)
@@ -2715,13 +2722,137 @@ fn embedded_with_env(
     result
 }
 
-// Whether `f` is `cell.with`, whose body only lends the payload to its callback.
-fn cell_lend(m: source.syntax.Module, mut p: Program, f: u64) -> bool {
+// The cell operations that stand in their caller. Each reaches the payload where the cell keeps
+// it, so what is left of a call is its frame.
+type CellWork: key = GetWords | SwapWords | SetWords | LendPayload
+
+fn cell_work(m: source.syntax.Module, mut p: Program, f: u64) -> Option[CellWork] {
     if f >= list.len(m.functions) {
-        return false
+        return None
     }
     let d = declared(m, mut p, f)
-    d.declaration && check.bound_cell(m, int.widen(d.unit)) && check.spelled(m, d.name, "with")
+    if d.generics.len > 0 || !check.bound_cell(m, int.widen(d.unit)) {
+        return None
+    }
+    if check.spelled(m, d.name, "with") {
+        Some(LendPayload)
+    } else if check.spelled(m, d.name, "get") {
+        Some(GetWords)
+    } else if check.spelled(m, d.name, "replace") {
+        Some(SwapWords)
+    } else if check.spelled(m, d.name, "set") {
+        Some(SetWords)
+    } else {
+        None
+    }
+}
+
+// Whether a cell operation takes its steps in its caller as its own body would.
+fn cell_steps_in_place(m: source.syntax.Module, mut l: Lower, target: u64, work: CellWork) -> bool {
+    if l.program.component_headers != None {
+        return false
+    }
+    if !l.program.tasks {
+        return true
+    }
+    if l.verifier_work || l.probe || declared_steps(m, mut l.program, target).caller {
+        return false
+    }
+    match work {
+        GetWords | SwapWords | LendPayload => true,
+        SetWords => ordinary_entry_step(m, mut l.program, target),
+    }
+}
+
+// The words that a cell operation moves, or None where moving them here would copy too much code.
+fn cell_growth(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    work: CellWork,
+) -> Option[u64] {
+    let sig = signature_of(c, mut l.program, target)
+    let n = match work {
+        LendPayload => return Some(0),
+        GetWords => 2 * words(m, c, sig.result),
+        SwapWords => 4 * words(m, c, sig.result),
+        SetWords => 4 * words(m, c, sig.params[1]),
+    }
+    if n <= CELL_GROWTH && l.growth + n <= INLINE_GROWTH {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+const CELL_GROWTH: u64 = 64
+
+// A cell operation in its caller.
+fn cell_in_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    work: CellWork,
+    values: List[List[ir.ValueId]],
+    places: List[Place],
+    indirect: List[bool],
+) -> Result[List[ir.ValueId], String] {
+    let node = values[0][0]
+    match work {
+        LendPayload => lend_payload(m, c, mut l, target, values, places, indirect),
+        GetWords => {
+            let sig = signature_of(c, mut l.program, target)
+            Ok(read_words(mut l, node, 0, words(m, c, sig.result)))
+        },
+        SwapWords => {
+            let v = given_words(m, c, mut l, target, values, places, indirect)
+            let old = read_words(mut l, node, 0, list.len(v))
+            store_words(mut l, node, 0, v)
+            Ok(old)
+        },
+        SetWords => {
+            let sig = signature_of(c, mut l.program, target)
+            let t = sig.params[1]
+            let v = given_words(m, c, mut l, target, values, places, indirect)
+            if !takes_no_step(m, c, mut l.program, target) {
+                // The operation owns the value once it is entered, so a stop at its step frees it.
+                let mark = list.len(l.scope)
+                hold_temp(m, c, mut l, v, t)
+                task_tick(mut l)
+                while list.len(l.scope) > mark {
+                    let _ = pop_hold(m, c, mut l)
+                }
+            }
+            let old = read_words(mut l, node, 0, list.len(v))
+            store_words(mut l, node, 0, v)
+            drop_value(m, c, mut l, t, old)
+            Ok(ir.empty_list())
+        },
+    }
+}
+
+// The words of the value that a cell takes.
+fn given_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    values: List[List[ir.ValueId]],
+    places: List[Place],
+    indirect: List[bool],
+) -> List[ir.ValueId] {
+    if !indirect[1] {
+        return reals(mut l, values[1])
+    }
+    let sig = signature_of(c, mut l.program, target)
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for j in 0u64 .. words(m, c, sig.params[1]) {
+        let a = spot(mut l, places[1], j)
+        ir.push(mut out, load(mut l, a))
+    }
+    take out
 }
 
 // Whether the callback of a call being priced is known. Its pair of words is the last argument,
@@ -2923,8 +3054,8 @@ fn embed_body(
     places: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
-    if cell_lend(m, mut l.program, target) {
-        return lend_payload(m, c, mut l, target, values, places, indirect)
+    if let Some(work) = cell_work(m, mut l.program, target) {
+        return cell_in_place(m, c, mut l, target, work, values, places, indirect)
     }
     let started = if c.stats.enabled && !l.program.inlining {
         l.program.inlining = true
