@@ -6,6 +6,13 @@ const KEPT_HEAD: u64 = 64
 
 pub const KEPT_LIMIT: u64 = 134217728
 
+// The assembly worker and recipe builds share one bounded function store. The
+// contents carry their own toolchain and target identity, so a record from a
+// different build is treated as an empty store by `open_kept`.
+pub fn kept_storage_key() -> Inline[u8, 32] {
+    parts("hirsel.assembly-reuse.v3", [b"functions"])
+}
+
 const KEPT_FACTS: u8 = 0
 
 const KEPT_CODE: u8 = 1
@@ -26,6 +33,8 @@ pkg type Kept {
     // The record of each generated function the walk has met.
     generated: Map[Hash, Hash],
     keys: Map[(Hash, Absorb), Option[Hash]],
+    sites: Map[Hash, (Hash, u64, bool)],
+    context: Hash,
 }
 
 type KeptRow: codec {
@@ -43,6 +52,8 @@ type KeptCode: codec {
     generated: List[(Hash, Hash)],
     // The functions it leads the walk to, in order.
     next: List[Hash],
+    launches: bool,
+    store: Option[StoreCalls],
 }
 
 // What the code of a function was compiled from, besides its body.
@@ -54,7 +65,8 @@ type Origin {
 pkg fn open_kept(toolchain: Hash, target: String, take old: Bytes) -> Kept {
     let mut spans: Map[KeptKey, (u64, u64)] = map.new()
     let mut data = take old
-    if list.len(data) < KEPT_HEAD
+    if list.len(data) > KEPT_LIMIT
+        || list.len(data) < KEPT_HEAD
         || list.slice(data, 0, 32) != wide(toolchain)
         || list.slice(data, 32, KEPT_HEAD)
             != wide(std.sha256.hash(list.slice(data, KEPT_HEAD, list.len(data)))) {
@@ -77,6 +89,8 @@ pkg fn open_kept(toolchain: Hash, target: String, take old: Bytes) -> Kept {
         fresh: false,
         generated: map.new(),
         keys: map.new(),
+        sites: map.new(),
+        context: [0; 32],
     )
 }
 
@@ -176,6 +190,10 @@ fn known_facts(mut kept: Kept, body: Hash) -> Option[BodyFacts] {
 }
 
 fn keep_facts(mut kept: Kept, body: Hash, facts: BodyFacts) {
+    if map.contains(kept.spans, (KEPT_FACTS, body)) {
+        kept_again(mut kept, (KEPT_FACTS, body))
+        return
+    }
     let mut content: Bytes = []
     if result.is_ok(std.codec.encode(std.codec.of(), mut content, facts)) {
         keep_new(mut kept, (KEPT_FACTS, body), content)
@@ -245,6 +263,49 @@ fn shown_digest(ann: Bytes) -> Option[Hash] {
     Some(std.sha256.hash(data))
 }
 
+// Dedicated code embeds site numbers. A new source position in an unrelated file can
+// change those numbers without changing the body or even its annex.
+fn walk_context(mut kept: Kept, raw: Bodies, index: Index, store: bool) {
+    let mut state = hirsel_mod.framed(b"hirsel.projection.v1")
+    add_part(
+        mut state,
+        if store {
+            b"store"
+        } else {
+            b"plain"
+        },
+    )
+    for (address, _) in index.guests.addresses {
+        add_part(mut state, wide(address))
+    }
+    for (id, call) in index.guests.calls {
+        add_part(mut state, wide(id))
+        let mut offset: Bytes = []
+        list.put_word_le(mut offset, call.offset)
+        add_part(mut state, offset)
+    }
+    kept.context = std.sha256.finish(state)
+    if raw.sites.count == 0 {
+        return
+    }
+    for (id, d) in index.defs {
+        let sites = resolve_sites(raw, d.body, d.function)
+        let mut data: Bytes = []
+        list.put_word_le(mut data, list.len(sites.insts))
+        for at in sites.insts {
+            list.put_word_le(mut data, at)
+        }
+        for at in sites.terms {
+            list.put_word_le(mut data, at)
+        }
+        map.insert(
+            mut kept.sites,
+            id,
+            (std.sha256.hash(data), body_site(sites), has_source(raw, d.body)),
+        )
+    }
+}
+
 // The key of the code of function `id`, or None when it is always compiled.
 fn compiled_key(mut kept: Kept, index: Index, refused: Map[Hash, Bytes], id: Hash) -> Option[Hash] {
     let absorb = match map.get(index.defs, id)?.inline {
@@ -299,20 +360,44 @@ fn new_absorbed_key(
         },
     )
     add_part(mut state, wide(content))
-    let mut ordinal: Bytes = []
+    add_part(mut state, wide(kept.context))
+    if let Some((sites, _, _)) = map.get(kept.sites, id) {
+        add_part(mut state, wide(sites))
+    }
+    let mut ordinal: Bytes = [d.flags]
     list.put_word_le(mut ordinal, d.function)
     add_part(mut state, ordinal)
     for callee in origin.calls {
+        add_part(mut state, wide(callee))
         let Some(c) = map.get(index.defs, callee) else {
+            add_part(mut state, b"missing")
             continue
         }
-        if c.inline == NoInline
-            || (absorb == Plain && c.inline == Wrapper)
-            || map.contains(refused, callee) {
+        if let Some((_, first, present)) = map.get(kept.sites, callee) {
+            let mut site: Bytes = [
+                if present {
+                    1u8
+                } else {
+                    0u8
+                },
+            ]
+            list.put_word_le(mut site, first)
+            add_part(mut state, site)
+        }
+        if d.inline == LeafBody
+            || c.inline == NoInline
+            || (absorb == Plain && c.inline == Wrapper) {
+            add_part(mut state, b"not-inlined")
+            continue
+        }
+        if let Some(reason) = map.get(refused, callee) {
+            add_part(mut state, b"refused")
+            add_part(mut state, reason)
             continue
         }
         let named = map.get(index.named, map.get(index.origins, callee)?.name)?
         if list.len(named) != 1 {
+            add_part(mut state, b"ambiguous")
             continue
         }
         let depth = if absorb == Nested && c.inline == Wrapper {
@@ -321,7 +406,6 @@ fn new_absorbed_key(
             Plain
         }
         let part = absorbed_key(mut kept, index, refused, callee, depth)?
-        add_part(mut state, wide(callee))
         add_part(mut state, wide(part))
     }
     Some(std.sha256.finish(state))
@@ -399,6 +483,8 @@ fn keep_function(
     row: Reached,
     made: List[Hash],
     waiting: u64,
+    launches: bool,
+    take store: Option[StoreCalls],
 ) {
     let mut next: List[Hash] = []
     for i in waiting .. list.len(walk) {
@@ -416,7 +502,13 @@ fn keep_function(
         }
         list.push(mut generated, (id, digest))
     }
-    let code = KeptCode(row: kept_row(pages, row), generated: take generated, next: take next)
+    let code = KeptCode(
+        row: kept_row(pages, row),
+        generated: take generated,
+        next: take next,
+        launches: launches,
+        store: take store,
+    )
     let mut content: Bytes = []
     if result.is_ok(std.codec.encode(std.codec.of(), mut content, code)) {
         keep_new(mut kept, (KEPT_CODE, key), content)
@@ -428,11 +520,21 @@ type Again {
     made: List[KeptRow],
     row: KeptRow,
     work: List[(String, Hash)],
+    launches: bool,
+    store: Option[StoreCalls],
 }
 
 fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
     let found: Option[KeptCode] = kept_value(kept, (KEPT_CODE, key), std.codec.of())
-    let Some(KeptCode(row: take row, generated: take generated, next: take next)) = found else {
+    let Some(
+        KeptCode(
+            row: take row,
+            generated: take generated,
+            next: take next,
+            launches,
+            store: take store,
+        ),
+    ) = found else {
         return None
     }
     let mut made: List[KeptRow] = []
@@ -455,11 +557,29 @@ fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
         kept_again(mut kept, (KEPT_GENERATED, digest))
         map.insert(mut kept.generated, id, digest)
     }
-    Some(Again(made: take made, row: take row, work: take work))
+    Some(Again(
+        made: take made,
+        row: take row,
+        work: take work,
+        launches: launches,
+        store: take store,
+    ))
 }
 
-fn replay(mut walk: Walk, mut pages: List[Page], d: Def, take found: Again) {
-    let Again(made: take made, row: take row, work: take work) = take found
+fn replay(mut walk: Walk, mut pages: List[Page], d: Def, id: Hash, take found: Again) {
+    let Again(
+        made: take made,
+        row: take row,
+        work: take work,
+        launches,
+        store: take store,
+    ) = take found
+    walk.launches = walk.launches || launches
+    if let Some(mut calls) = walk.store {
+        if let Some(take row) = store {
+            map.insert(mut calls, id, take row)
+        }
+    }
     for take other in made {
         if map.contains(walk.seen, other.identity) {
             continue

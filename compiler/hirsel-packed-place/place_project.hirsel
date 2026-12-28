@@ -308,6 +308,7 @@ type Walk {
     out: List[Reached],
     // The uses each body still has.
     remaining: List[u64],
+    inline_reads: Map[Hash, List[u64]],
     leaves: Leaves,
     store: Option[Map[Hash, StoreCalls]],
     launches: bool,
@@ -325,13 +326,19 @@ fn reach(
     refused: Map[Hash, Bytes],
     target: Target,
     track_store: bool,
+    take kept: Option[Kept],
     mut picks: Option[hcompiler.native.RecipeCode],
-) -> Result[(List[Reached], Uses), String] {
-    let mut walk = walk_from(mut pages, raw, bodies, index, roots, target, track_store, None)?
+) -> Result[(List[Reached], Uses, Bytes), String] {
+    let mut walk = walk_from(mut pages, raw, bodies, index, roots, target, track_store, take kept)?
     while !list.is_empty(walk.work) {
         walk_on(mut walk, mut pages, mut raw, bodies, index, refused, target, mut picks)?
     }
-    Ok(walked(take walk))
+    let next = match replace(mut walk.kept, None) {
+        Some(take results) => kept_bytes(take results),
+        None => [],
+    }
+    let (take reached, uses) = walked(take walk)
+    Ok((take reached, uses, take next))
 }
 
 fn walk_from(
@@ -368,6 +375,35 @@ fn walk_from(
             }
         }
     }
+    let mut results = take kept
+    let mut inline_reads: Map[Hash, List[u64]] = map.new()
+    if let Some(mut cache) = results {
+        walk_context(mut cache, raw, index, option.is_some(store))
+        if !map.is_empty(cache.spans) {
+            for (id, def) in index.defs {
+                if def.inline == LeafBody || def.flags != 0 {
+                    continue
+                }
+                let mut reads: List[u64] = []
+                inline_bodies(
+                    index,
+                    id,
+                    if def.inline == Wrapper {
+                        Wrappers
+                    } else {
+                        Nested
+                    },
+                    mut reads,
+                )
+                for i in reads {
+                    remaining[i] += 1
+                }
+                if !list.is_empty(reads) {
+                    map.insert(mut inline_reads, id, take reads)
+                }
+            }
+        }
+    }
     let mut seen: Map[Hash, bool] = map.new()
     let mut out: List[Reached] = list.new()
     // A caller can be inlined before the worklist visits its body.
@@ -389,11 +425,59 @@ fn walk_from(
         seen: take seen,
         out: take out,
         remaining: take remaining,
+        inline_reads: take inline_reads,
         leaves: Leaves(known: map.new(), nested: map.new()),
         store: take store,
         launches: false,
-        kept: take kept,
+        kept: take results,
     ))
+}
+
+// A replayed leaf does not populate the inliner's tables. Keep it until any
+// later caller that might still need to read it has compiled or replayed.
+fn inline_bodies(index: Index, id: Hash, depth: Absorb, mut reads: List[u64]) {
+    let Some(origin) = map.get(index.origins, id) else {
+        return
+    }
+    for callee in origin.calls {
+        let Some(d) = map.get(index.defs, callee) else {
+            continue
+        }
+        if d.inline == NoInline || (d.inline == Wrapper && depth == Plain) {
+            continue
+        }
+        list.push(mut reads, d.body)
+        if d.inline == Wrapper {
+            inline_bodies(
+                index,
+                callee,
+                if depth == Nested {
+                    Wrappers
+                } else {
+                    Plain
+                },
+                mut reads,
+            )
+        }
+    }
+}
+
+fn consumed(mut remaining: List[u64], mut raw: Bodies, i: u64) {
+    if i < list.len(remaining) {
+        remaining[i] -= 1
+        if remaining[i] == 0 {
+            release_body(mut raw, i)
+        }
+    }
+}
+
+fn visited(mut walk: Walk, mut raw: Bodies, id: Hash, d: Def) {
+    consumed(mut walk.remaining, mut raw, d.body)
+    if let Some(take reads) = map.remove(mut walk.inline_reads, id) {
+        for i in reads {
+            consumed(mut walk.remaining, mut raw, i)
+        }
+    }
 }
 
 // Compiles the next functions of the walk, a few at a time so that the caller can tell
@@ -429,17 +513,13 @@ fn walk_on(
             }
         }
         if let Some(take found) = again {
-            replay(mut walk, mut pages, d, take found)
+            visited(mut walk, mut raw, id, d)
+            replay(mut walk, mut pages, d, id, take found)
             continue
         }
         let a = load(raw, bodies, index, d.body)?
-        if d.body < list.len(raw.rows) {
-            walk.remaining[d.body] -= 1
-            if walk.remaining[d.body] == 0 {
-                release_body(mut raw, d.body)
-            }
-        }
         if let Some(msg) = map.get(refused, id) {
+            visited(mut walk, mut raw, id, d)
             let Some(b) = view a.module.functions[d.function].body else {
                 return Error("missing factory body")
             }
@@ -456,6 +536,7 @@ fn walk_on(
             take prepared,
             take forwarded,
         ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut walk.leaves)?
+        visited(mut walk, mut raw, id, d)
         let mut codes: List[GeneratedCode] = []
         for cb in callbacks {
             let payload = if let core_direct.Resume(descriptor) = cb.kind {
@@ -592,7 +673,9 @@ fn walk_on(
                 list.push(mut walk.work, take callee)
             }
         }
-        walk.launches = walk.launches || reads_launch(a.raw, lb)
+        let launches = reads_launch(a.raw, lb)
+        walk.launches = walk.launches || launches
+        let mut store_row: Option[StoreCalls] = None
         if let Some(mut calls) = walk.store {
             let mut row = StoreCalls(
                 own: string.starts_with(name, STORE_CODE),
@@ -602,6 +685,7 @@ fn walk_on(
             for i in waiting .. list.len(walk.work) {
                 list.push(mut row.callees, walk.work[i].1)
             }
+            store_row = Some(clone(row))
             map.insert(mut calls, id, take row)
         }
         let row = encoded(
@@ -635,6 +719,8 @@ fn walk_on(
                     row,
                     recipes,
                     waiting,
+                    launches,
+                    take store_row,
                 )
             }
         }
@@ -1207,9 +1293,11 @@ fn project_with(
     take mode: ProjectionMode,
 ) -> Result[hirsel_mod.Image, String] {
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let PackedImage(
-        take image,
-    ) = project_link(take source, bodies, index, roots, take mode, mut picks)? else {
+    let (
+        take projected,
+        _,
+    ) = project_link(take source, bodies, index, roots, take mode, None, mut picks)?
+    let PackedImage(take image) = take projected else {
         return Error("expected packed module image")
     }
     Ok(take image)
@@ -1311,8 +1399,9 @@ fn project_link(
     index: Index,
     roots: List[Root],
     take mode: ProjectionMode,
+    take kept: Option[Kept],
     mut picks: Option[hcompiler.native.RecipeCode],
-) -> Result[Projected, String] {
+) -> Result[(Projected, Bytes), String] {
     let rooted_ids = root_ids(index, roots)?
     let starts = projection_starts(rooted_ids, mode)
     let mut raw = take source
@@ -1320,6 +1409,7 @@ fn project_link(
     let (
         take reached,
         uses,
+        take next,
     ) = reach(
         mut pages,
         mut raw,
@@ -1329,9 +1419,10 @@ fn project_link(
         projection_refused(mode),
         projection_target(mode),
         tracks_store(mode),
+        take kept,
         mut picks,
     )?
-    link_reached(
+    let linked = link_reached(
         take raw,
         bodies,
         index,
@@ -1342,7 +1433,8 @@ fn project_link(
         take pages,
         take reached,
         uses,
-    )
+    )?
+    Ok((take linked, take next))
 }
 
 // Links the functions that a walk from the roots compiled.
