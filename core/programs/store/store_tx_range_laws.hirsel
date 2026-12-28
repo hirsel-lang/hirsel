@@ -1148,9 +1148,9 @@ fn tx_delete_prefix_rollback(c: Clock) -> Result[(), Error] waits {
     close(take db)
 }
 
-type ReadSetScan = Visit | Range | Entries | Lookup
+type ReadSetScan = Visit | Each | Range | Entries | Lookup
 
-type ReadSetEnd = Halt | Refuse | Raise
+type ReadSetEnd = Halt | Refuse | Raise | OverBudget
 
 fn read_set_own_key(k: u64, _v: u64) -> Result[List[u64], Capacity] {
     let mut keys: List[u64] = list.new()
@@ -1186,6 +1186,10 @@ fn read_set_row(
         Halt => Ok(false),
         Refuse => Error(Missing("read set")),
         Raise => fail("read set"),
+        OverBudget => {
+            let excess: Bytes = list.with_capacity(1048576)
+            Ok(list.capacity(excess) == 0)
+        },
     }
 }
 
@@ -1204,6 +1208,25 @@ fn read_set_body(
     let (lo, hi, limit) = bounds
     let mut seen = 0u64
     match kind {
+        Each => {
+            let exhausted = for_each_range(
+                tx,
+                t,
+                Included(lo),
+                Excluded(hi),
+                scoped fn(row: RowView[u64, u64]) -> Result[bool, Error] {
+                    let k = row_key(row)?
+                    if k != lo + lo % 2 + 2 * seen || row_decode(row)? != k / 2 {
+                        fail("range visitor changed order or decoded the wrong row")
+                    }
+                    seen += 1
+                    read_set_row(tx, t, seen, limit, end)
+                },
+            )??
+            if exhausted != (seen < limit) {
+                fail("range visitor confused Stop with exhaustion")
+            }
+        },
         Visit => {
             let visit = scoped fn(_row: RowView[u64, u64]) -> Result[Visit, Error] {
                 seen += 1
@@ -1296,6 +1319,7 @@ fn scan_read_set_exact(c: Clock) -> Result[(), Error] waits {
     ) in [
         (Visit, false),
         (Visit, true),
+        (Each, false),
         (Range, false),
         (Range, true),
         (Entries, false),
@@ -1322,6 +1346,31 @@ fn scan_read_set_exact(c: Clock) -> Result[(), Error] waits {
                         | store.Stopped(..) => fail("the read-set scan must finish or fail"),
                 }
                 check_read_set(reads, t.id, ix.id, kind, reverse, (lo, hi, limit))
+            }
+        }
+    }
+    for reverse in [false, true] {
+        let bounds = (99u64, 701u64, 237u64)
+        let env = (copy_env(t), copy_env(ix), Range, reverse, bounds, OverBudget)
+        let Ok(Ok(Refused(Allocation(_), take copied))) = (
+            bound bytes 131072u64 {
+                look(r, s, None, env, read_set_body)
+            }
+        ) else {
+            fail("cursor allocation refusal escaped the attempt")
+        }
+        check_read_set(copied, t.id, ix.id, Range, reverse, bounds)
+        if !reverse {
+            let visit = (copy_env(t), copy_env(ix), Each, false, bounds, OverBudget)
+            let Ok(Ok(Refused(Allocation(_), take viewed))) = (
+                bound bytes 131072u64 {
+                    look(r, s, None, visit, read_set_body)
+                }
+            ) else {
+                fail("visitor allocation refusal escaped the attempt")
+            }
+            if !same_reads(copied, viewed) {
+                fail("a refused visitor lost the cursor's exact prefix")
             }
         }
     }
@@ -1359,7 +1408,7 @@ fn check_read_set(
             passed += 1
         }
         let (table_seen, index_seen) = match kind {
-            Visit | Range => (reached, false),
+            Visit | Each | Range => (reached, false),
             Entries => (false, reached),
             Lookup => (reached && row, reached),
         }
@@ -1373,4 +1422,122 @@ fn check_read_set(
             fail("a nested scan must record its own interval")
         }
     }
+}
+
+fn leaf_overlay_walk(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+    put(mut tx, t, 7, 1007)?
+    let _ = delete(mut tx, t, 9)?
+    put(mut tx, t, 2000, 2000)?
+    let mut rows = range(tx, t, Included(4), Excluded(2100))?
+    let mut expected = 4u64
+    let exhausted = for_each_range(
+        tx,
+        t,
+        Included(4),
+        Excluded(2100),
+        scoped fn(row: RowView[u64, u64]) -> Result[bool, Error] {
+            while expected < 2100 && option.is_none(tx_read_value(expected, true)) limit 2100 {
+                expected += 1
+            }
+            let pair = (row_key(row)?, row_decode(row)?)
+            if pair.0 != expected
+                || Some(pair.1) != tx_read_value(expected, true)
+                || next_in(tx, mut rows)? != Some(pair) {
+                fail("cursor and visitor must merge the same staged edits in order")
+            }
+            expected += 1
+            Ok(true)
+        },
+    )??
+    if !exhausted || expected != 2001 || option.is_some(next_in(tx, mut rows)?) {
+        fail("visitor and cursor must exhaust after the inserted row")
+    }
+    Ok(())
+}
+
+fn check_leaf_spans(reads: List[Read], span: Read) {
+    let mut scans = 0u64
+    for found in reads {
+        if same_read(span, found) {
+            scans += 1
+        }
+    }
+    if scans != 2 {
+        fail("cursor and visitor must each record the exact gap")
+    }
+}
+
+fn leaf_cold_walk(db: Db, t: Table[u64, u32]) -> Result[(), Error] waits {
+    let r = reader(db)?
+    let s = snapshot(db)
+    for stop in [true, false] {
+        let Seen(
+            Seen(value: Ok(()), reads, ..),
+        ) = look(
+            r,
+            s,
+            Some(1000000),
+            (copy_env(t), stop),
+            fn(tx, env) -> Result[(), Error] {
+                let mut rows = range(tx, env.0, Included(0), Excluded(7))?
+                let expected = [(1u64, 10u32), (2u64, 20u32), (5u64, 50u32)]
+                let mut at = 0u64
+                let exhausted = for_each_range(
+                    tx,
+                    env.0,
+                    Included(0),
+                    Excluded(7),
+                    scoped fn(row: RowView[u64, u32]) -> Result[bool, Error] {
+                        let pair = (row_key(row)?, row_decode(row)?)
+                        if pair != expected[at] || next_in(tx, mut rows)? != Some(pair) {
+                            fail("a cold or replayed row was skipped, changed or repeated")
+                        }
+                        at += 1
+                        Ok(!env.1 || at < 2)
+                    },
+                )??
+                if exhausted == env.1
+                    || (env.1 && at != 2)
+                    || (!env.1 && (at != 3 || option.is_some(next_in(tx, mut rows)?))) {
+                    fail("cold cursor and visitor differed on stop or exhaustion")
+                }
+                Ok(())
+            },
+        )? else {
+            fail("cold range did not complete")
+        }
+        let hi = if stop {
+            Included(2u64)
+        } else {
+            Excluded(7u64)
+        }
+        check_leaf_spans(reads, key_span(t, Included(0), hi)?)
+    }
+    Ok(())
+}
+
+@test
+fn tx_leaf_overlay_and_cold_ranges(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(_) = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, handle) -> Result[(), Error] {
+            for key in 0 .. TX_READ_ROWS {
+                put(mut tx, handle, key, key)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("multi-leaf seed did not commit")
+    }
+    let Committed(Done(reads, ..)) = run(mut db, None, copy_env(t), leaf_overlay_walk)? else {
+        fail("the staged multi-leaf range did not commit")
+    }
+    check_leaf_spans(reads, key_span(t, Included(4), Excluded(2100))?)
+    close(take db)?
+    l62_tiered_scan_fixture(d, c, tasks, false, leaf_cold_walk)
 }

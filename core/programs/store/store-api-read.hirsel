@@ -1294,6 +1294,38 @@ pub fn range[K, V](
     open_range(tx, t, lo, hi, false)
 }
 
+/// Visits a transaction's rows in key order, including staged and tiered rows.
+/// Returns true on exhaustion. A false result or error stops at the current row.
+pub fn for_each_range[K, V, E](
+    tx: Tx,
+    t: Table[K, V],
+    lo: Bound[K],
+    hi: Bound[K],
+    visit: scoped fn(RowView[K, V]) -> Result[bool, E],
+) -> Result[Result[bool, E], Error] {
+    check_table_read(tx, t)?
+    let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
+    let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
+    let scratch: core.Cell[Bytes] = cell.new(list.new())
+    txn.visit_range_rows(
+        tx.inner,
+        t.id,
+        take low,
+        take high,
+        false,
+        span_ops(),
+        scoped fn(prefix: Bytes, suffix: Bytes, raw: Bytes) -> Result[bool, E] {
+            visit(RowView(
+                prefix: view prefix,
+                suffix: view suffix,
+                raw: view raw,
+                scratch: LocalScratch(view scratch),
+                table: view t,
+            ))
+        },
+    )
+}
+
 pub fn range_reverse[K, V](
     tx: Tx,
     t: Table[K, V],
@@ -1410,15 +1442,7 @@ fn step_tx_walk[K, V](
     let stepped = match r.cursor {
         CollectionPageCursor(
             mut cursor,
-        ) => read_tx_row(
-            mut cursor.walk,
-            decoder,
-            reads,
-            mut r.scan,
-            mut r.low,
-            mut r.high,
-            r.reverse,
-        ),
+        ) => read_tx_row(mut cursor.walk, decoder, reads, mut r.scan, r.low, r.high, r.reverse),
         SharedPageCursor(mut walk) => match txn.tx_shared(tx.inner) {
             Some(
                 shared,
@@ -1460,17 +1484,50 @@ fn read_tx_row[K, V](
     decoder: RowDecoder[K, V],
     reads: Option[View[read.ReadLog[Read]]],
     mut scan: read.ScanSpan,
-    mut low: Bytes,
-    mut high: Bytes,
+    low: Bytes,
+    high: Bytes,
     reverse: bool,
 ) -> Option[Result[(K, V), Error]] {
-    page_layout.cursor_read(
-        mut walk,
-        scoped fn(suffix: Bytes, raw: Bytes) -> Result[(K, V), Error] {
-            note_tx_row(reads, mut scan, mut low, mut high, reverse, decoder.table, suffix)
-            decode_table_row(decoder, suffix, raw)
+    let (short_tail, key, raw) = page_layout.cursor_read_leaf(mut walk)?
+    if let Some(logged) = reads {
+        let edge = if reverse {
+            view high
+        } else {
+            view low
+        }
+        read.note_leaf_row(
+            logged,
+            span_ops(),
+            mut scan,
+            reverse,
+            edge,
+            decoder.table,
+            key,
+            short_tail,
+            patch_leaf_end,
+        )
+    }
+    Some(decode_table_row(decoder, key, raw))
+}
+
+fn patch_leaf_end(mut seen: Read, reverse: bool, width: u64, tail: u64) -> bool {
+    match seen {
+        Span(mut low, mut high) => {
+            if reverse {
+                if list.len(low) != width + 4 {
+                    return false
+                }
+                list.set_word_le(mut low, width - 4, tail)
+            } else {
+                if list.len(high) != width + 5 {
+                    return false
+                }
+                list.set_word_le(mut high, width - 4, tail)
+            }
+            true
         },
-    )
+        Point(_) => fail("store: a scan widened a point read"),
+    }
 }
 
 fn read_shared_tx_row[K, V](

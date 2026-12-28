@@ -263,34 +263,36 @@ fn run_ycsb_e(
                 scans_done += v
             }
         }
-    } else if mode == "ycsb_scan_only" {
+    } else if mode == "ycsb_scan_only" || mode == "ycsb_visit_scan" {
+        let scan: fn(
+            store.Tx,
+            (store.Table[Bytes, Bytes], Bytes, u64),
+        ) -> Result[(u64, u64), store.Error] = if mode == "ycsb_visit_scan" {
+            visit_ycsb
+        } else {
+            fn(tx, env) -> Result[(u64, u64), store.Error] {
+                let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                let mut c = 0u64
+                let mut a = 0u64
+                while c < env.2 {
+                    match store.next_in(tx, mut cursor)? {
+                        Some((rk, rv)) => {
+                            a ^= int.widen(rk[15]) + int.widen(rv[0])
+                            c += 1u64
+                        },
+                        None => break,
+                    }
+                }
+                Ok((c, a))
+            }
+        }
         for i in 0u64 .. total_ops {
             if !is_ins[i] {
                 let k = clone(keys[i])
                 let slen = scan_lens[i]
                 let snap = store.snapshot(db)
                 let looked = result
-                    .unwrap(store.look(
-                    rdr,
-                    snap,
-                    None,
-                    (clone(tbl), k, clone(slen)),
-                    fn(tx, env) -> Result[(u64, u64), store.Error] {
-                        let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
-                        let mut c = 0u64
-                        let mut a = 0u64
-                        while c < env.2 {
-                            match store.next_in(tx, mut cursor)? {
-                                Some((rk, rv)) => {
-                                    a ^= int.widen(rk[15]) + int.widen(rv[0])
-                                    c += 1u64
-                                },
-                                None => break,
-                            }
-                        }
-                        Ok((c, a))
-                    },
-                ))
+                    .unwrap(store.look(rdr, snap, None, (clone(tbl), k, clone(slen)), scan))
                 let Seen(take seen) = take looked else {
                     return Error("ycsb_e scan_only failed")
                 }
@@ -329,6 +331,79 @@ fn run_ycsb_e(
         out, "CONSUMER=ycsb_e MODE=\(mode) total_ns=\(t_all_1 - t_all_0) scan_ns=\(scan_ns) ins_ns=\(ins_ns) scans=\(scans_done) rows=\(rows_walked) inserts=\(inserts_done) digest=\(digest)\n",
     ))
     Ok(())
+}
+
+/// Build the visitor modes with hirsel test --release --entry
+/// local/perf_store_moonshot_consumers@1/main/visit_scans --grant Clock --grant Args --grant Stdout.
+pub fn visit_scans(clock: Clock, out: Stdout, argv: Args) -> Result[(), String] waits {
+    match args.get(argv, 0) {
+        Some(
+            "wide_projected_scan",
+        ) => run_wide_scan(clock, out, "wide_projected_scan", 20000, 10000),
+        Some("ycsb_visit_scan") => run_ycsb_e(clock, out, "ycsb_visit_scan", 100000, 20000),
+        None | Some(..) => Error("expected wide_projected_scan or ycsb_visit_scan"),
+    }
+}
+
+fn visit_ycsb(
+    tx: store.Tx,
+    env: (store.Table[Bytes, Bytes], Bytes, u64),
+) -> Result[(u64, u64), store.Error] {
+    let mut count = 0u64
+    let mut digest = 0u64
+    let exhausted = store.for_each_range(
+        tx,
+        env.0,
+        Included(clone(env.1)),
+        Unbounded,
+        scoped fn(row: store.RowView[Bytes, Bytes]) -> Result[bool, store.Error] {
+            let (prefix, suffix) = store.row_key_parts(row)
+            let digit = if list.len(prefix) > 15 {
+                prefix[15]
+            } else {
+                suffix[15 - list.len(prefix)]
+            }
+            let value = store.row_bytes(row)?
+            digest ^= int.widen(digit) + int.widen(value[0])
+            count += 1
+            Ok(count < env.2)
+        },
+    )??
+    if exhausted || count != env.2 {
+        fail("YCSB visitor did not reach the requested scan length")
+    }
+    Ok((count, digest))
+}
+
+fn project_wide(
+    tx: store.Tx,
+    env: (store.Table[Bytes, WideRow], Bytes, u64),
+) -> Result[(u64, u64), store.Error] {
+    let mut count = 0u64
+    let mut digest = 0u64
+    let exhausted = store.for_each_range(
+        tx,
+        env.0,
+        Included(clone(env.1)),
+        Unbounded,
+        scoped fn(row: store.RowView[Bytes, WideRow]) -> Result[bool, store.Error] {
+            if let Some(payload) = store.row_current_payload(row)? {
+                let mut at = 0u64
+                let id = std.codec.take_u64(payload, mut at) ?=> Decode
+                let tag = std.codec.take_u64(payload, mut at) ?=> Decode
+                digest ^= id ^ tag
+            } else {
+                let value = store.row_decode(row)?
+                digest ^= value.id ^ value.tag
+            }
+            count += 1
+            Ok(count < env.2)
+        },
+    )??
+    if exhausted || count != env.2 {
+        fail("wide projection did not reach the requested scan length")
+    }
+    Ok((count, digest))
 }
 
 // Wide-row Store scan consumer: compares scanning a 10-field (~1 KiB) WideRow table when
@@ -440,32 +515,34 @@ fn run_wide_scan(
             }
             scans_done += v
         }
-    } else if mode == "wide_full_scan" {
+    } else if mode == "wide_full_scan" || mode == "wide_projected_scan" {
+        let scan: fn(
+            store.Tx,
+            (store.Table[Bytes, WideRow], Bytes, u64),
+        ) -> Result[(u64, u64), store.Error] = if mode == "wide_projected_scan" {
+            project_wide
+        } else {
+            fn(tx, env) -> Result[(u64, u64), store.Error] {
+                let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
+                let mut c = 0u64
+                let mut a = 0u64
+                while c < env.2 {
+                    match store.next_in(tx, mut cursor)? {
+                        Some((_, rv)) => {
+                            a ^= rv.id ^ rv.tag
+                            c += 1u64
+                        },
+                        None => break,
+                    }
+                }
+                Ok((c, a))
+            }
+        }
         for i in 0u64 .. total_scans {
             let k = clone(keys[i])
             let slen = scan_lens[i]
             let looked = result
-                .unwrap(store.look(
-                rdr,
-                clone(snap),
-                None,
-                (clone(tbl_w), k, clone(slen)),
-                fn(tx, env) -> Result[(u64, u64), store.Error] {
-                    let mut cursor = store.range(tx, env.0, Included(clone(env.1)), Unbounded)?
-                    let mut c = 0u64
-                    let mut a = 0u64
-                    while c < env.2 {
-                        match store.next_in(tx, mut cursor)? {
-                            Some((_, rv)) => {
-                                a ^= rv.id ^ rv.tag
-                                c += 1u64
-                            },
-                            None => break,
-                        }
-                    }
-                    Ok((c, a))
-                },
-            ))
+                .unwrap(store.look(rdr, clone(snap), None, (clone(tbl_w), k, clone(slen)), scan))
             let Seen(take seen) = take looked else {
                 return Error("wide_full_scan failed")
             }

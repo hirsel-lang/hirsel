@@ -4,8 +4,17 @@ type CursorSlot: send {
     stop_slot: u64
 }
 
+type CursorLeaf: send {
+    page: Arc[Page],
+    next_slot: u64,
+    stop_slot: u64,
+    offsets: u64,
+    prefix: u64
+}
+
 pkg opaque type Cursor: send {
     path: List[CursorSlot],
+    leaf: Option[CursorLeaf],
     key_buffer: Bytes,
     has_prefix: bool,
     reverse: bool,
@@ -83,10 +92,17 @@ fn cursor_path(mut cursor: Cursor, take root: Arc[Page], boundary: Option[Bytes]
             }
             let (stop_slot, last_leaf) = cursor_leaf_stop(walking, n, cursor.stop, cursor.reverse)
             cursor.last_leaf = last_leaf
-            list.push(
-                mut cursor.path,
-                CursorSlot(page: take walking, next_slot: position, stop_slot: stop_slot),
-            )
+            let offsets = slots(walking.image)
+            let prefix = u16_at(walking.image.raw, 4)
+            cursor
+                .leaf = Some(CursorLeaf(
+                page: take walking,
+                next_slot: position,
+                stop_slot,
+                offsets,
+                prefix,
+            ))
+            cursor.has_prefix = false
             return ()
         }
         let selected = match boundary {
@@ -142,10 +158,11 @@ pkg fn cursor_open_bounded(
 ) -> Cursor {
     let depth: u64 = int.widen(level(root.image))
     let mut cursor = Cursor(
-        path: if count(root.image) == 0 {
+        leaf: None,
+        path: if depth == 0 {
             list.new()
         } else {
-            list.with_capacity(depth + 1)
+            list.with_capacity(depth)
         },
         key_buffer: list.new(),
         has_prefix: false,
@@ -182,16 +199,30 @@ fn cursor_row(page: Arc[Page], slot: u64) -> CursorRow {
 }
 
 fn cursor_step(mut cursor: Cursor) -> Option[u64] {
-    while list.len(cursor.path) != 0 forever {
-        let top = list.len(cursor.path) - 1
-        let stop = cursor.path[top].stop_slot
-        let candidate = cursor.path[top].next_slot
-        if (cursor.reverse && candidate <= stop) || (!cursor.reverse && candidate >= stop) {
-            if cursor.last_leaf {
-                list.clear(mut cursor.path)
-                return None
+    loop forever {
+        if let Some(mut leaf) = cursor.leaf {
+            if cursor.reverse {
+                if leaf.next_slot > leaf.stop_slot {
+                    leaf.next_slot -= 1
+                    return Some(leaf.next_slot)
+                }
+            } else if leaf.next_slot < leaf.stop_slot {
+                let slot = leaf.next_slot
+                leaf.next_slot += 1
+                return Some(slot)
             }
-            cursor.has_prefix = false
+        }
+        cursor.leaf = None
+        if cursor.last_leaf {
+            list.clear(mut cursor.path)
+            return None
+        }
+        if list.len(cursor.path) == 0 {
+            return None
+        }
+        let top = list.len(cursor.path) - 1
+        let candidate = cursor.path[top].next_slot
+        if candidate == cursor.path[top].stop_slot {
             let _ = list.pop(mut cursor.path)
             continue
         }
@@ -205,20 +236,19 @@ fn cursor_step(mut cursor: Cursor) -> Option[u64] {
         } else {
             selected + 1
         }
-        if level(cursor.path[top].page.image) == 0 {
-            return Some(selected)
-        }
         let descendant = arc.share(hot_child(cursor.path[top].page.kids[selected]))
         cursor_path(mut cursor, take descendant, None, true)
     }
-    None
 }
 
 pkg fn cursor_next(mut cursor: Cursor) -> Option[CursorRow] {
     let Some(slot) = cursor_step(mut cursor) else {
         return None
     }
-    Some(cursor_row(cursor.path[list.len(cursor.path) - 1].page, slot))
+    let Some(leaf) = view cursor.leaf else {
+        return None
+    }
+    Some(cursor_row(leaf.page, slot))
 }
 
 /// Advance to a leaf slot, append its key with `leading` prepended and return the slot.
@@ -227,9 +257,12 @@ pkg fn cursor_next_key(mut cursor: Cursor, mut out: Bytes, leading: Bytes) -> Op
     let Some(slot) = cursor_step(mut cursor) else {
         return None
     }
-    let image = cursor.path[list.len(cursor.path) - 1].page.image
-    let at = entry_at(image, slot)
-    let prefix = u16_at(image.raw, 4)
+    let Some(leaf) = view cursor.leaf else {
+        return None
+    }
+    let image = view leaf.page.image
+    let at = u16_at(image.raw, leaf.offsets + 2 * slot)
+    let prefix = leaf.prefix
     let suffix = u16_at(image.raw, at)
     list.reserve(mut out, list.len(leading) + prefix + suffix)
     list.append(mut out, leading)
@@ -239,19 +272,18 @@ pkg fn cursor_next_key(mut cursor: Cursor, mut out: Bytes, leading: Bytes) -> Op
 }
 
 pkg fn cursor_value(cursor: Cursor, slot: u64) -> Option[View[Bytes]] in cursor noalloc {
-    let Some(top) = list.last(cursor.path) else {
+    let Some(top) = view cursor.leaf else {
         return None
     }
     value_at(top.page, slot)
 }
 
 pkg fn cursor_leaf_spent(cursor: Cursor) -> bool noalloc {
-    let depth = list.len(cursor.path)
-    if depth == 0 || level(cursor.path[depth - 1].page.image) != 0 {
+    let Some(leaf) = view cursor.leaf else {
         return true
     }
-    let next = cursor.path[depth - 1].next_slot
-    let stop = cursor.path[depth - 1].stop_slot
+    let next = leaf.next_slot
+    let stop = leaf.stop_slot
     if cursor.reverse {
         next <= stop
     } else {
@@ -267,31 +299,32 @@ pkg fn visit_leaves[E](
 ) -> Result[bool, E] {
     let mut cursor = take ordered
     while let Some(first) = cursor_step(mut cursor) forever {
-        let depth = list.len(cursor.path) - 1
-        let stop = cursor.path[depth].stop_slot
-        let reverse = cursor.reverse
-        cursor.path[depth].next_slot = stop
-        let page = cursor.path[depth].page
-        let image = page.image
-        let prefix = list.slice(image.raw, HEADER, HEADER + u16_at(image.raw, 4))
-        let offsets = slots(image)
-        let remaining = if reverse {
-            first - stop + 1
-        } else {
-            stop - first
-        }
-        for offset in 0 .. remaining {
-            let slot = if reverse {
-                first - offset
+        if let Some(mut leaf) = cursor.leaf {
+            let stop = leaf.stop_slot
+            let reverse = cursor.reverse
+            leaf.next_slot = stop
+            let page = view leaf.page
+            let image = page.image
+            let prefix = list.slice(image.raw, HEADER, HEADER + leaf.prefix)
+            let offsets = leaf.offsets
+            let remaining = if reverse {
+                first - stop + 1
             } else {
-                first + offset
+                stop - first
             }
-            let at = u16_at(image.raw, offsets + 2 * slot)
-            let cell = at + 2 + u16_at(image.raw, at)
-            let suffix = list.slice(image.raw, at + 2, cell)
-            let value = slot_value_at(page, cell)
-            if !visit(prefix, suffix, value)? {
-                return Ok(false)
+            for offset in 0 .. remaining {
+                let slot = if reverse {
+                    first - offset
+                } else {
+                    first + offset
+                }
+                let at = u16_at(image.raw, offsets + 2 * slot)
+                let cell = at + 2 + u16_at(image.raw, at)
+                let suffix = list.slice(image.raw, at + 2, cell)
+                let value = slot_value_at(page, cell)
+                if !visit(prefix, suffix, value)? {
+                    return Ok(false)
+                }
             }
         }
     }
@@ -308,38 +341,20 @@ fn slot_value_at(page: Arc[Page], cell: u64) -> View[Bytes] in page noalloc {
 }
 
 pkg fn cursor_read[T](mut cursor: Cursor, visit: scoped fn(Bytes, Bytes) -> T) -> Option[T] {
-    let (key, raw) = cursor_read_row(mut cursor)?
+    let (_, key, raw) = cursor_read_leaf(mut cursor)?
     Some(visit(key, raw))
 }
 
-fn cursor_read_row(mut cursor: Cursor) -> Option[(View[Bytes], View[Bytes])] in cursor {
-    let depth = list.len(cursor.path)
-    let mut slot: u64 = 0
-    let mut stepped = false
-    // Between calls the path is either empty or positioned at its leaf.
-    if depth != 0 {
-        let candidate = cursor.path[depth - 1].next_slot
-        let stop = cursor.path[depth - 1].stop_slot
-        if cursor.reverse && candidate > stop {
-            slot = candidate - 1
-            cursor.path[depth - 1].next_slot = slot
-            stepped = true
-        } else if !cursor.reverse && candidate < stop {
-            slot = candidate
-            cursor.path[depth - 1].next_slot = candidate + 1
-            stepped = true
-        }
+pkg fn cursor_read_leaf(mut cursor: Cursor) -> Option[(bool, View[Bytes], View[Bytes])] in cursor {
+    let slot = cursor_step(mut cursor)?
+    let Some(leaf) = view cursor.leaf else {
+        return None
     }
-    if !stepped {
-        let Some(next) = cursor_step(mut cursor) else {
-            return None
-        }
-        slot = next
-    }
-    let page = cursor.path[list.len(cursor.path) - 1].page
+    let first = !cursor.has_prefix
+    let page = view leaf.page
     let page_raw = page.image.raw
-    let at = entry_at(page.image, slot)
-    let prefix = u16_at(page_raw, 4)
+    let at = u16_at(page_raw, leaf.offsets + 2 * slot)
+    let prefix = leaf.prefix
     let suffix = u16_at(page_raw, at)
     let cell = at + 2 + suffix
     let cell_header: u32 = list.word_le(page_raw, cell - 1)
@@ -350,34 +365,21 @@ fn cursor_read_row(mut cursor: Cursor) -> Option[(View[Bytes], View[Bytes])] in 
         slot_value_at(page, cell)
     }
     if prefix == 0 {
-        return Some((list.slice(page_raw, at + 2, cell), raw))
+        cursor.has_prefix = true
+        return Some((!first && suffix == 8, list.slice(page_raw, at + 2, cell), raw))
     }
-    if cursor.has_prefix {
-        if prefix + suffix == list.len(cursor.key_buffer) {
-            if suffix == 1 {
-                let _ = list.set(mut cursor.key_buffer, prefix, page_raw[at + 2])
-                return Some((view cursor.key_buffer, raw))
-            } else if suffix == 2 {
-                let word: u16 = list.word_le(page_raw, at + 2)
-                list.set_word_le(mut cursor.key_buffer, prefix, word)
-                return Some((view cursor.key_buffer, raw))
-            } else if suffix == 4 {
-                let word: u32 = list.word_le(page_raw, at + 2)
-                list.set_word_le(mut cursor.key_buffer, prefix, word)
-                return Some((view cursor.key_buffer, raw))
-            } else if suffix == 8 {
-                let word: u64 = list.word_le(page_raw, at + 2)
-                list.set_word_le(mut cursor.key_buffer, prefix, word)
-                return Some((view cursor.key_buffer, raw))
-            }
-        }
-        list.truncate(mut cursor.key_buffer, prefix)
-    } else {
+    let tail = list.slice(page_raw, at + 2, cell)
+    if first {
         list.clear(mut cursor.key_buffer)
         list.reserve(mut cursor.key_buffer, prefix + suffix)
         list.append(mut cursor.key_buffer, list.slice(page_raw, HEADER, HEADER + prefix))
+        list.append(mut cursor.key_buffer, tail)
         cursor.has_prefix = true
+    } else if prefix + suffix == list.len(cursor.key_buffer) {
+        list.copy_from_slice(mut cursor.key_buffer, prefix, tail)
+    } else {
+        list.truncate(mut cursor.key_buffer, prefix)
+        list.append(mut cursor.key_buffer, tail)
     }
-    list.append(mut cursor.key_buffer, list.slice(page_raw, at + 2, cell))
-    Some((view cursor.key_buffer, raw))
+    Some((!first && suffix <= 8 && prefix + suffix >= 8, view cursor.key_buffer, raw))
 }
