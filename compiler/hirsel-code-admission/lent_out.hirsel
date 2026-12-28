@@ -33,6 +33,8 @@ type LentOut {
     bits: List[u64],
     // The node of the block that a value was allocated as.
     blocks: List[u32],
+    // For each value, one more than the address it was lent at. Empty unless parameters are split.
+    lent_at: List[u32],
     arrays: Bytes,
     holds: Bytes,
     // For each type, one more than how it lends, and one more than whether it keeps an array.
@@ -58,7 +60,7 @@ type SplitCaptures {
     // The node of what the first capture borrows. Three nodes for each part follow the last.
     first: u64,
     parts: List[(u64, List[u32])],
-    // For each capture, whether it is a pointer to a place.
+    // For each capture, whether it is a pointer to a place. None for the parameters of a body.
     pointers: List[bool],
     // What the body writes to the environment itself.
     extra: u64,
@@ -237,7 +239,8 @@ fn capture_nodes(mut w: LentOut, k: u64) -> Result[List[u64], AdmissionError] {
 // The capture that address `a` is in, when it starts at the environment.
 fn capture_at(w: LentOut, p: Places, a: u32, steps: List[PathStep]) -> Option[u64] {
     let c = view w.split?
-    if option.is_none(w.entry)
+    if list.is_empty(c.pointers)
+        || option.is_none(w.entry)
         || p.addresses[int.widen(a)].walked.base != w.entry
         || list.is_empty(steps) {
         return None
@@ -307,6 +310,59 @@ fn split_places(
         out[w.env / 64] = out[w.env / 64] & ~(1u64 << w.env % 64)
     }
     Ok(set_nodes(out))
+}
+
+// The nodes to write to for address `a`, without those of the parameters it does not start in when
+// it only goes through what its start owns. What came from another parameter is that parameter's
+// no longer.
+fn not_of_others(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    a: u32,
+    take nodes: List[u64],
+) -> Result[List[u64], AdmissionError] {
+    if list.is_empty(w.lent_at) {
+        return Ok(take nodes)
+    }
+    let mut at = a
+    let mut starts: List[u64] = list.new()
+    loop {
+        let (roots, _) = rooted(mut w, b, p, at)?
+        let Some((_, true)) = followed(mut w, raw, m, b, p, at, roots)? else {
+            return Ok(take nodes)
+        }
+        if let Some(v) = p.addresses[int.widen(at)].walked.base && w.lent_at[int.widen(v)] != 0 {
+            at = w.lent_at[int.widen(v)] - 1
+            continue
+        }
+        for n in roots {
+            if let Some(k) = param_of(w, n) {
+                list.push(mut starts, k)
+            }
+        }
+        break
+    }
+    let mut out: List[u64] = list.new()
+    for n in nodes {
+        if let Some(k) = param_of(w, n) && !list.contains(starts, k) {
+            continue
+        }
+        list.push(mut out, n)
+    }
+    Ok(take out)
+}
+
+// The split parameter that node `n` is of.
+fn param_of(w: LentOut, n: u64) -> Option[u64] {
+    let c = view w.split?
+    if n >= c.first && n < c.first + c.count {
+        return Some(n - c.first)
+    }
+    let (part, _) = split_part(w, n)?
+    Some(c.parts[part].0)
 }
 
 // How a value of the field type at `start` may point into a place that is not its own.
@@ -726,10 +782,18 @@ fn reads_owned(
     mut w: LentOut,
     raw: Bytes,
     m: Module,
+    b: LocalBody,
     p: Places,
     a: u32,
 ) -> Result[bool, AdmissionError] {
     let walked = view p.addresses[int.widen(a)].walked
+    // A field that is a view walks as what it shows, but the word there is only a pointer to it.
+    let at = b.addresses[int.widen(a)].place_at
+    if raw[at] == 0 && raw[at + 1] == 1 && place_is_viewed(walked.hold) {
+        if let AtDecl(_) = walked.kind {
+            return Ok(false)
+        }
+    }
     if walked.hold != HoldOwned {
         return Ok(false)
     }
@@ -831,6 +895,25 @@ fn followed(
     Ok(Some((take places, stays)))
 }
 
+// The names without what the place whose content is `row` owned before. It owns that again, and
+// what it borrows still points at none of it.
+fn not_its_own(w: LentOut, row: u64, take names: List[u64]) -> List[u64] {
+    let Some(c) = view w.split else {
+        return take names
+    }
+    if row < c.first || row >= c.first + c.count {
+        return take names
+    }
+    let mut out = take names
+    for part in 0u64 .. list.len(c.parts) {
+        if c.parts[part].0 == row - c.first {
+            let own = part_node(c, part, PART_OWN)
+            out[own / 64] = out[own / 64] & ~(1u64 << own % 64)
+        }
+    }
+    take out
+}
+
 // Add names to a row of a value or a node.
 fn add_names(
     mut w: LentOut,
@@ -871,6 +954,7 @@ fn add_names(
             return Ok(())
         }
     }
+    let names = not_its_own(w, row, clone(names))
     let at = loan_row(mut w, row, mut d)?
     walk(mut w.spent, w.words)?
     let mut fresh: List[u64] = list.new()
@@ -996,7 +1080,7 @@ fn read_nodes(
     let places = named_places(mut w, raw, m, b, p, r)?
     let owned = r.kind != AddressRef
         || option.is_none(w.split) && !list.contains(places, w.env)
-        || reads_owned(mut w, raw, m, p, r.id)?
+        || reads_owned(mut w, raw, m, b, p, r.id)?
     if r.kind == AddressRef && option.is_some(w.split) && places == [w.env] {
         let steps = address_steps(mut w, raw, b, r.id)?
         if let Some(k) = capture_at(w, p, r.id, steps) {
@@ -1007,7 +1091,23 @@ fn read_nodes(
             return Ok(take out)
         }
     }
-    held_nodes(mut w, places, owned)
+    let held = held_nodes(mut w, places, owned)?
+    if owned || option.is_none(w.split) {
+        return Ok(held)
+    }
+    // What was moved there is not what a word that owns nothing points at.
+    Ok(only_lent_parts(w, held))
+}
+
+fn only_lent_parts(w: LentOut, names: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for n in set_nodes(names) {
+        if let Some((_, how)) = split_part(w, n) && how == PART_OWN {
+            continue
+        }
+        set_node(w, mut out, n)
+    }
+    take out
 }
 
 // What the value, or what is in the place, that `r` names may point at.
@@ -1046,20 +1146,26 @@ fn write_names(
     if list.is_empty(names) {
         return Ok(())
     }
-    let places = named_places(mut w, raw, m, b, p, to)?
+    let mut places = named_places(mut w, raw, m, b, p, to)?
+    let mut held: List[u64] = list.new()
+    if inside {
+        held = set_nodes(held_nodes(mut w, places, true)?)
+    }
+    if to.kind == AddressRef {
+        places = not_of_others(mut w, raw, m, b, p, to.id, take places)?
+        held = not_of_others(mut w, raw, m, b, p, to.id, take held)?
+    }
     let mut names = clone(names)
     // A place that owns nothing keeps a loan of what it is given.
     if option.is_some(w.split)
-        && (to.kind != AddressRef || !reads_owned(mut w, raw, m, p, to.id)?) {
+        && (to.kind != AddressRef || !reads_owned(mut w, raw, m, b, p, to.id)?) {
         names = lent_parts(w, take names)
     }
     for n in places {
         add_names(mut w, n, names, mut d)?
     }
-    if inside {
-        for n in set_nodes(held_nodes(mut w, places, true)?) {
-            add_names(mut w, n, names, mut d)?
-        }
+    for n in held {
+        add_names(mut w, n, names, mut d)?
     }
     Ok(())
 }
@@ -1131,7 +1237,7 @@ fn lent_names(
     let places = named_places(mut w, raw, m, b, p, r)?
     if option.is_some(w.split) {
         let mut from = clone(places)
-        if places == [w.env] && r.kind == AddressRef && !reads_owned(mut w, raw, m, p, r.id)? {
+        if places == [w.env] && r.kind == AddressRef && !reads_owned(mut w, raw, m, b, p, r.id)? {
             from = set_nodes(read_nodes(mut w, raw, m, b, p, r)?)
         }
         return split_lent(mut w, a.path, a.source == CARRIED_SOURCE, from)
@@ -1139,7 +1245,7 @@ fn lent_names(
     let mut out: List[u64] = list.new()
     let from = if r.kind == AddressRef
         && list.contains(places, w.env)
-        && !reads_owned(mut w, raw, m, p, r.id)? {
+        && !reads_owned(mut w, raw, m, b, p, r.id)? {
         set_nodes(held_nodes(mut w, places, false)?)
     } else {
         clone(places)
@@ -1294,7 +1400,13 @@ fn step_names(
         57 => {
             let places = named_places(mut w, raw, m, b, p, r[0])?
             let inside = held_nodes(mut w, places, true)?
-            let names = held_nodes(mut w, set_nodes(inside), true)?
+            let mut names = held_nodes(mut w, set_nodes(inside), true)?
+            // An element that owns nothing takes nothing of the list with it.
+            if r[1].kind == AddressRef
+                && option.is_some(w.split)
+                && !reads_owned(mut w, raw, m, b, p, r[1].id)? {
+                names = only_lent_parts(w, names)
+            }
             if w.holds[int.widen(r[1].id)] != 0 {
                 write_names(mut w, raw, m, b, p, r[1], names, false, mut d)?
             } else {
@@ -1430,6 +1542,63 @@ fn pointer_keeps_loan(
     Ok(false)
 }
 
+// Refuses a body that leaves in a place that its caller keeps a loan of that place, or of what it
+// owns. No signature can say so, and the caller could then change what the loan shows.
+fn lent_to_itself(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    sig: SignatureRow,
+    f: u64,
+    kept: List[(u64, bool)],
+    mut owned: Bytes,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let closure_env = has_closure_env(sig)
+    let dest = if option.is_some(sig_dest(sig)) {
+        1u64
+    } else {
+        0u64
+    }
+    let mut apart: List[u64] = list.new()
+    for (k, local_only) in kept {
+        if !local_only && !(closure_env && k == dest) {
+            list.push(mut apart, k)
+        }
+    }
+    if list.is_empty(apart) {
+        return Ok(())
+    }
+    let mut w = loan_graph(raw, m, b, p, dest, closure_env, [], apart, mut owned, mut d)?
+    for i in 0u64 .. list.len(apart) {
+        let Some(c) = view w.split else {
+            return Ok(())
+        }
+        let row = w.reach + c.first + i
+        let mut held: List[u64] = list.new()
+        also_row(mut w, mut held, row)?
+        for n in set_nodes(held) {
+            let Some((part, how)) = split_part(w, n) else {
+                continue
+            }
+            let Some(c) = view w.split else {
+                continue
+            }
+            if how == PART_OWN || c.parts[part].0 != i {
+                continue
+            }
+            let to = if dest == 1 && apart[i] == 0 {
+                "returns"
+            } else {
+                "leaves in parameter \(apart[i] - dest)"
+            }
+            return Error(InvalidCoreIr("f\(f): \(to) a view of itself"))
+        }
+    }
+    Ok(())
+}
+
 fn lent_out(
     raw: Bytes,
     m: Module,
@@ -1493,7 +1662,8 @@ fn lent_out(
         d.decoded = held
         return Ok(())
     }
-    let mut w = loan_graph(raw, m, b, p, dest, closure_env, [], mut owned, mut d)?
+    lent_to_itself(raw, m, b, p, sig, f, kept, mut owned, mut d)?
+    let mut w = loan_graph(raw, m, b, p, dest, closure_env, [], [], mut owned, mut d)?
     let slots = w.slots
     let made = slots * 2 + list.len(b.blocks[0].params.refs)
     let (env, captured) = (w.env, w.captured)
@@ -1548,6 +1718,7 @@ fn loan_graph(
     dest: u64,
     closure_env: bool,
     captures: List[bool],
+    apart: List[u64],
     mut owned: Bytes,
     mut d: Debit,
 ) -> Result[LentOut, AdmissionError] {
@@ -1561,10 +1732,19 @@ fn loan_graph(
     charge(mut d, list.len(b.values) * 8 + list.len(b.instructions) * 4)?
     let mut blocks: List[u32] = list.new()
     list.fill(mut blocks, list.len(b.values), 0)
+    let mut lent_at: List[u32] = list.new()
+    if !list.is_empty(apart) {
+        charge(mut d, list.len(b.values) * 4)?
+        list.fill(mut lent_at, list.len(b.values), 0)
+    }
     for i in 0u64 .. list.len(b.instructions) {
         let inst = view b.instructions[i]
         if names_pointers(inst, b) {
             list.push(mut busy, int.narrow(i))
+        }
+        if inst.opcode == 18 && !list.is_empty(apart) {
+            let r = view inst.operands.refs
+            lent_at[int.widen(r[0].id)] = r[1].id + 1
         }
         if inst.opcode == 19 || inst.opcode == 26 {
             for k in 0u64 .. inst.results {
@@ -1581,7 +1761,7 @@ fn loan_graph(
         entry = Some(b.blocks[0].params.refs[dest].id)
     }
     let mut split: Option[SplitCaptures] = None
-    let count = list.len(captures)
+    let count = list.len(captures) + list.len(apart)
     if count != 0 {
         let mut parts: List[(u64, List[u32])] = list.new()
         for k in 0u64 .. count {
@@ -1609,6 +1789,7 @@ fn loan_graph(
         rows: take rows,
         bits: [],
         blocks: take blocks,
+        lent_at: take lent_at,
         arrays: filled(slots, 0),
         holds: filled(list.len(b.addresses), 0),
         lends: filled(types, 0),
@@ -1642,13 +1823,24 @@ fn loan_graph(
         let v = b.blocks[0].params.refs[k].id
         if b.lanes[int.widen(v)] == 12 {
             let mut lent: List[u64] = list.new()
-            set_node(w, mut lent, slots * 2 + k)
+            let mut node = slots * 2 + k
+            if let Some(at) = list.position(
+                apart,
+                scoped fn(x) -> bool {
+                    x == k
+                },
+            ) {
+                if let Some(c) = view w.split {
+                    node = part_node(c, at, PART_AT)
+                }
+            }
+            set_node(w, mut lent, node)
             add_names(mut w, w.values + int.widen(v), lent, mut d)?
         }
     }
     if closure_env {
         let mut lent: List[u64] = list.new()
-        if count == 0 {
+        if list.is_empty(captures) {
             set_node(w, mut lent, captured)
             add_names(mut w, env, lent, mut d)?
         } else {
