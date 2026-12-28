@@ -68,7 +68,7 @@ All items in the list returned by `compose` share one opaque declaration type `a
 | `std.app` | `app.endpoint(place, name, protocol)`, `app.program_endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
 | `std.app` | `app.argument(place, name, endpoint)`, `app.program_argument(program, name, endpoint)`, `app.program_input(program, name, endpoint, required)`, `app.private_env(place, name, endpoint, required)` | Deliver an exported endpoint to a Place argument, program argument/input, or private Env binding. |
 | `std.app` | `app.sdk(place, language, output)`, `app.sdk_from(place, source, language, output)`, `app.sdk_protocol(output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories (optionally from an explicit source package) and an explicit member working directory. Overlapping SDK outputs fail. |
-| `std.app` | `app.create(holder, configuration, limit)`, `app.manage(holder, configuration, rights)`, `app.publish(holder, configuration, limit)`, `app.publication(configuration, source)` | Give a Place the capability to create Places from one configuration, to operate on them and to publish their code. `publication` takes the first published version from a captured Local Place. |
+| `std.app` | `app.create(holder, configuration, limit)`, `app.manage(holder, configuration, rights)`, `app.publish(holder, configuration, limit)`, `app.publication(configuration, source)` | Give a program of the App, named by its `ProgramRef`, the capability to create Places from one configuration, to operate on them and to publish their code. `publication` takes the first published version from a captured Local Place. |
 | `std.app` | `app.rooms(place, allowed)`, `app.network(place, allowances)`, `app.surface(place, name, serving, path, origins, wake)`, `app.asset_bytes(place, bytes)` | Configure created Places: the rooms a birth may select, extra network resources, the one surface browsers may reach (`origins`: a list of `SurfaceOrigin`, `Fixed("https://…") \| Slot(app.origin(key))`) and the staged asset ceiling. |
 | `std.app` | `app.placement(place, location)`, `app.region_placement(place, region)`, `app.memory(place, bytes)`, `app.grants(place, allow)`, `app.program_grants(program, allow)`, `app.root_limit(place, bytes)`, `app.program_root_limit(program, bytes)`, `app.retention(place, seconds)`, `app.policy(place, name, enabled)`, `app.readiness(place, other, predicate)` | Declare hosted placement (fixed or operator-bound `Region`), memory limits, narrowed grant ceilings, per-member root limits, retention, policy flags, and startup prerequisites (`Predicate`: `Started \| Healthy \| CompletedJob`). |
 | `std.app` | `app.group(decls)`, `app.located(decl, site)`, `app.project(key, decls, sel)`, `app.project_site(key, decls, sel, values)` | Group nested declarations, attach compiler diagnostic locations, or project checked declarations (with optional bound site slots). Nested groups flatten at construction with no name, scope, order, or identity effect. |
@@ -80,20 +80,21 @@ Names resolve globally across the flattened declaration list before relationship
 
 ### Created Places
 
-A Place can hold a capability to create other Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted Place can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
+Any hosted program of the App, a Place or not, can hold a capability to create Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
     let hub = app.place("hub", "hub")
+    let creator = app.program("hub", "hub")
     let site = app.place("site", "site")
     [
         app.host(hub, app.Process),
-        app.create(hub, site, 8),
-        app.manage(hub, site, [
+        app.create(creator, site, 8),
+        app.manage(creator, site, [
             app.List, app.Remove, app.Upgrade, app.Grant, app.End,
             app.Status, app.Control, app.Link, app.Refer,
         ]),
-        app.publish(hub, site, 4),
+        app.publish(creator, site, 4),
         app.rooms(site, [app.Process]),
         app.memory(site, 268435456),
         app.asset_bytes(site, 1048576),
@@ -102,7 +103,7 @@ pub fn compose() -> List[app.Decl] {
 }
 ```
 
-Each authority is separate. `app.create` permits ensuring and listing. `app.manage` adds only the named rights, which must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
+Each authority is separate. `app.create` permits ensuring alone, and a repeated ensure returns its own result. Listing, inspecting and every other operation need `app.manage`, which gives only the named rights. They must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
 
 A created Place gets its files with its published version. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.place_assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.place_assets` directly on the configuration is an error.
 
@@ -115,7 +116,7 @@ A created Place gets its files with its published version. Set the byte limit wi
 - `app.asset_bytes` permits staged data files and does not require a site. The release inventory binds each destination to the length and digest of the bytes read during checking.
 - `app.network` reserves kernel bytes, busy polling and hardware timestamps. Positive `busy_poll_us` or enabled hardware timestamps require `app.rooms(place, [app.Process])`. The configuration's reviewed grants still determine network destinations.
 
-A configuration can itself hold `app.create` over another configuration. A chain must start at a hosted Place.
+A configuration can itself hold `app.create` over another configuration. A chain must start at a hosted program.
 
 #### Configurations without a package
 
@@ -125,8 +126,8 @@ A configuration can itself hold `app.create` over another configuration. A chain
 let site = app.configuration("site")
 [
     app.host(hub, app.Process),
-    app.create(hub, site, 8),
-    app.publish(hub, site, 4),
+    app.create(app.program("hub", "hub"), site, 8),
+    app.publish(app.program("hub", "hub"), site, 4),
     app.memory(site, 268435456),
     app.grants(site, ["Clock", "Random"]),
 ]
@@ -161,10 +162,10 @@ The operator approves each parameter, vault name and set of uses with the App. A
 
 #### Places authority at run time
 
-Each configuration belongs to the App. The first hosted creator in declaration order registers the connected set of configurations. Connections include creation, management and publication. Only the parameters a caller uses need to be bound in its program. A registrar gains no rights over the other configurations in a chain.
+Each configuration belongs to the App. The hosted creator with the smallest key registers the connected set of configurations, so the order of declarations changes nothing. Connections include creation, management and publication. Only the parameters a caller uses need to be bound in its program. A registrar gains no rights over the other configurations in a chain.
 
 - The host checks the active configuration on every request. It identifies the serving member or live birth and checks its own rights, independently of the rights of its creator. A grant to a configuration applies to every live birth of that configuration.
-- `app.create` permits ensuring, listing and inspection. `List` alone permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
+- `app.create` permits ensuring. `List` permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
 - `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The registering group handles admission for a surface that requests it.
 - A program's `Places` parameters take effect when its release installs. Until then, and after a refusal, the serving release keeps the ones it was installed with.
 - `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish. Creators and upgraders can select a version that another holder published within this configuration.
@@ -338,7 +339,7 @@ HTTP policy, routes, TURN, and stream rules live in their transport libraries. A
 
 ## APP-8: Hosted release and durable identity
 
-A hosted App release uses the App key as the custom revision name. Hosted `Host` and `Job` keys retain their exact host group names. A `Host` declared by `app.host_program` carries `program: true` in the checked plan: it is a standalone Program with only its package's Program grants, its `app.program_*` arguments, inputs, grant ceilings and endpoints, and it owns no creation capabilities, publications, Place assets or private Env. Deploy refuses an App that declares no `Host` of either form. Created Places enter a release only through `app.create` and jobs only through `app.job`. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
+A hosted App release uses the App key as the custom revision name. Hosted `Host` and `Job` keys retain their exact host group names. A `Host` declared by `app.host_program` carries `program: true` in the checked plan: it is a standalone Program with only its package's Program grants, its `app.program_*` arguments, inputs, grant ceilings and endpoints. It can hold creation capabilities, and it owns no site publications, Place assets or private Env. Deploy refuses an App that declares no `Host` of either form. Created Places enter a release only through `app.create` and jobs only through `app.job`. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
 
 | Selected release input | Required evidence |
 |---|---|
