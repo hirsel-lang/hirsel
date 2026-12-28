@@ -54,7 +54,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 | `--fixtures OUT` | Build all three targets and extract their symbol tables for CI. |
 | `--tables OUT` | Extract the linked symbols in compiler declaration order. |
 | `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, check the default `hirsel test` width against `HIRSEL_JOBS`, `HIRSEL_MAX_JOBS` and `-j`, check refused and enforced `HIRSEL_JOBS` and `HIRSEL_MEMORY_LIMIT` values, and run a sealed `Cred` law only under its matching grant. |
-| `--login OUT KIT` | On Linux, sign in with a finished kit staged with `fleet_ask` to test hosts on private sockets, read operations through the saved context, wait for them across lost connections, interrupt a wait, retire groups at a terminal across lost replies and changed saved requests, and check what a refused or cut-short login leaves behind. |
+| `--login OUT KIT` | On Linux, sign in with a finished kit staged with `fleet_ask` to test hosts on private sockets, read operations through the saved context, refuse a socket that another user serves (through `sudo -n -u nobody`), wait for them across lost connections, interrupt a wait, retire groups at a terminal across lost replies and changed saved requests, and check what a refused or cut-short login leaves behind. |
 | `--worker CLI OUT` | Use a staged Linux x86-64 CLI and its pinned launcher shell to bind and run a worker. Check discovery, denial of other slot requests, that a failed job leaves its caller's failures alone, the one-job limit and the launch directory label. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. On x86-64, run it again as `--old-kernel`, under a seccomp filter that refuses what Linux 5.11 and 6.3 added. |
@@ -527,7 +527,9 @@ streams and renders one command envelope.
 Mode 15 is the same launch for `fleet_ask publish DIGEST MODE`, with one release
 of 1 byte to 64 MiB as its input. `DIGEST` is `-` or the revision the caller expects.
 
-`fleet_ask` uses its existing local socket grants. Readiness checks
+`fleet_ask` uses its existing local socket grants. In every mode the shell starts it with
+`HIRSEL_OWN_SOCKETS=1`, so its runtime refuses a connected Unix socket whose peer has another
+effective UID. A saved context may name a folder that other users can write. Readiness checks
 `fleet.sock` and, unless `--fleet-only` was requested, `operator.sock`.
 A bucket host must report node 1 enrolled and a ready journal. Polling
 lasts up to 60 seconds, because a restarted controller first waits out the

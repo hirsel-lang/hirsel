@@ -2708,8 +2708,10 @@ reconciled is answered `Error(Busy)`.
 An operator exchange has one transport-authenticated principal. On
 `STATE/operator.sock` the launcher passes its passive Unix listener to the host.
 The socket has mode 0600. The operator's commands accept a state directory of any owner or
-mode that lets the user in: the socket's owner, mode and peer decide. Before accepting
-a frame, the listener checks the peer's effective UID against the operator UID.
+mode that lets the user in: the socket's owner, mode and peer decide. On Linux and macOS a
+command sends nothing on a connection whose peer has another effective UID than its own, not even
+root's. Before accepting a frame, the listener checks the peer's effective UID against the operator
+UID.
 The principal is `Uid(u32)`.
 
 On Wire the exchange uses one client-initiated bidirectional QUIC stream, ALPN
