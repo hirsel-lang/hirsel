@@ -278,6 +278,10 @@ archive but carries a wrong pin is reported as a wrong pin, and the driver parse
 do not match the pin. The member and symbol checks read the members' own ELF headers and symbol
 tables, never the index alone, so an index that names a symbol no member defines is refused.
 
+After intentionally rebuilding an archive in a local package, run
+[`hirsel pkg pin DIR MODULE`](cli.md#updating-foreign-file-pins) to record the
+new digests for that module's targets.
+
 `hirsel pack` and `hirsel publish` make these checks before they write the package, for every
 target its own modules have an archive for. A target no native program can be built for is
 refused. For each other target they take that target's archives of every native module in the
@@ -1198,6 +1202,10 @@ shared memory, so it has no timer of its own, and Cranelift's heap Spectre mitig
 program's secrets is not a case this section serves.
 
 ### FFI-11: A contained module is admitted by its pin and its shape
+
+After intentionally replacing a local Wasm file, run
+[`hirsel pkg pin DIR MODULE`](cli.md#updating-foreign-file-pins) to update its
+single pin for all targets.
 
 A build whose checked reach holds a function of contained module `M` checks `M` before it
 compiles or links anything. The checks run in this order, and the first that fails refuses the

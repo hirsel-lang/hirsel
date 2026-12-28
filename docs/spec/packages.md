@@ -1731,6 +1731,7 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |
 | `hirsel init [DIR]` | sets up a package in an existing directory, or with `--migrate` moves a flat package's listed sources into `src/` and `tests/` ([CLI](cli.md#setting-up-an-existing-directory)) |
 | `hirsel add SOURCE... [--test]` | binds dependencies in a manifest and updates the selected lock |
+| `hirsel pkg pin DIR [MODULE] [--json]` | [updates foreign file pins](#updating-foreign-file-pins) in one local manifest |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
 | `hirsel remove ALIAS [--test]` | drops one dependency row and the lock rows only it reached (below) |
 | `hirsel audit [DIR] [--release]` | prints each bound package's binding, tested root and card (section 11) |
@@ -1749,6 +1750,21 @@ An explicit local archive path may have a toolchain package as its head.
 `test`, `inspect`, `replay`, `sdk`, `lock`, `fetch`, `pack` and `audit`, when the command is given a
 package directory. Section 8 defines lock checking and input-mode refusals.
 Executable recipes follow [Launch](launch.md#release-recipe-and-host-assembly).
+
+### Updating foreign file pins
+
+`hirsel pkg pin` requires an editable `hirsel.hdata` directly in DIR, either a
+package or a workspace with a root package. It reads no dependency or package
+store entry. MODULE is the exact key in `foreign`, including any dots. Without
+MODULE it visits every entry. For `Native` it hashes the raw file of each
+`ArchiveFile` in `archives`, including targets other than the host. For `Wasm`
+it hashes the single `file`. A `System` entry has no file to pin.
+
+The command reads all selected files before atomically replacing the manifest.
+Only the changed `sha256` string literals differ. An unknown module or any file
+read failure leaves the manifest untouched. It writes no lock. Building,
+checking, testing and locking never update these pins. See the
+[CLI report](cli.md#updating-foreign-file-pins).
 
 ### Adding a dependency
 

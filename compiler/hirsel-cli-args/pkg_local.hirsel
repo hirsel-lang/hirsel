@@ -28,6 +28,117 @@ pub fn store(d: Dir) -> Result[Option[Dir], String] waits {
     }
 }
 
+fn pin_field(
+    doc: source.hdata.Document,
+    row: source.hdata.NodeId,
+    name: String,
+) -> Result[source.hdata.NodeId, String] {
+    let Ok(Some(value)) = source.hdata.field(doc, row, name) else {
+        return Error("hirsel.hdata: expected one \(name) in the foreign row")
+    }
+    Ok(value)
+}
+
+fn pin_text(doc: source.hdata.Document, value: source.hdata.NodeId) -> Result[String, String] {
+    let Some(text) = dep_edit_core.dep_cfg_text(doc, value) else {
+        return Error("hirsel.hdata: expected a string in the foreign row")
+    }
+    Ok(take text)
+}
+
+// Read only files directly declared by this local package. A stored library is a
+// content object, never a package directory with an editable hirsel.hdata.
+fn pin_files(
+    d: Dir,
+    selected: List[String],
+    release: Option[String],
+) -> Result[(String, List[pkg_resolve.Edit]), String] waits {
+    let limits = dep_edit_core.dep_hdata_limits()
+    let raw = pkg_resolve.dep_read_regular(d, map.new(), "hirsel.hdata", limits.bytes)?
+    let doc = source.hdata.read(take raw, limits) ?=> |_| "cannot read hirsel.hdata"
+    source.hdata.check_document_release("hirsel.hdata", doc, release)?
+    let pkg = source.app_manifest.member_package(doc)?
+    let mut found = false
+    let mut changes: List[(source.lex.Span, String)] = []
+    let mut report = ""
+    for (key, code) in source.app_manifest.foreign_rows(doc, pkg) {
+        let module = pin_text(doc, key)?
+        if !list.is_empty(selected) && selected[0] != module {
+            continue
+        }
+        found = true
+        if dep_edit_core.dep_cfg_is(doc, code, source.hdata.CALL, "System") {
+            continue
+        }
+        let wasm = dep_edit_core.dep_cfg_is(doc, code, source.hdata.CALL, "Wasm")
+        let mut rows: List[source.hdata.NodeId] = []
+        if wasm {
+            list.push(mut rows, code)
+        } else if dep_edit_core.dep_cfg_is(doc, code, source.hdata.CALL, "Native") {
+            let archives = pin_field(doc, code, "archives")?
+            let items = source.hdata.node(doc, archives)
+            if items.kind != source.hdata.LIST {
+                return Error("foreign.\(module): expected archives list")
+            }
+            for i in 0u32 .. items.count {
+                list.push(mut rows, source.hdata.child(doc, archives, i))
+            }
+        } else {
+            return Error("foreign.\(module): expected Native, System or Wasm")
+        }
+        for row in rows {
+            let target = if wasm {
+                "all"
+            } else {
+                pin_text(doc, pin_field(doc, row, "target")?)?
+            }
+            let file = pin_text(doc, pin_field(doc, row, "file")?)?
+            pkg_archive_core.path_check_basic(
+                file,
+                if wasm {
+                    ".wasm"
+                } else {
+                    ".a"
+                },
+            )?
+            let digest = pin_field(doc, row, "sha256")?
+            let old = pin_text(doc, digest)?
+            if option.is_none(pkg_archive_core.parse_hex32(old)) {
+                return Error("foreign.\(module): invalid sha256 for \(file)")
+            }
+            let data = pkg_resolve.dep_read_regular(
+                d,
+                map.new(),
+                file,
+                pkg_archive_core.ARCHIVE_LIMIT,
+            )?
+            let new = std.sha256.hex(data)
+            if old != new {
+                string.push(mut report, "\(module) \(target) \(file) \(old) -> \(new)\n")
+                list.push(mut changes, (source.hdata.node(doc, digest).span, take new))
+            }
+        }
+    }
+    if !found && !list.is_empty(selected) {
+        return Error("hirsel.hdata: unknown foreign module \(selected[0])")
+    }
+    if list.is_empty(changes) {
+        return Ok(("no pins changed\n", []))
+    }
+    // Work backwards so even an escaped literal leaves earlier source spans valid.
+    let source.hdata.Document(source: take before, ..) = take doc
+    let mut after = clone(before)
+    while let Some((span, hex)) = list.pop(mut changes) {
+        after = dep_edit_core.hdata_splice(
+            after,
+            int.widen(span.start),
+            int.widen(source.lex.end(span)),
+            string.as_bytes(dep_edit_core.dep_quote_hdata(hex)),
+        )
+    }
+    Ok((take report, [("hirsel.hdata", Some(take before), take after)]))
+}
+
 fn execute(
     d: Dir,
     name: String,
@@ -161,11 +272,33 @@ pub fn run(
     } else {
         "package_check_failed"
     }
-    let (report, edits) = match execute(d, cmd.name, request, release) {
+    let mut dir = d
+    let plan = if cmd.name == "pkg pin" {
+        let Some(path) = request.positional else {
+            return render.invalid_operands(cmd, json)
+        }
+        if path != "." {
+            dir = match std.dir.narrow(d, path) {
+                Ok(opened) => opened,
+                Error(
+                    e,
+                ) => return render.edit_result(
+                    cmd,
+                    json,
+                    code,
+                    Error("\(path): \(pkg_archive_core.io_message(e))"),
+                ),
+            }
+        }
+        pin_files(dir, request.arguments, release)
+    } else {
+        execute(d, cmd.name, request, release)
+    }
+    let (report, edits) = match plan {
         Ok(take planned) => take planned,
         Error(take why) => return render.edit_result(cmd, json, code, Error(take why)),
     }
-    match pkg_resolve.commit_edits(d, edits) {
+    match pkg_resolve.commit_edits(dir, edits) {
         Ok(
             changes,
         ) => render.edit_result(cmd, json, code, Ok((take report, !list.is_empty(changes)))),

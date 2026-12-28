@@ -1580,6 +1580,23 @@ all pairs and traces agree and 1 when any diverges. See
 [freestanding compute parity](compute.md#freestanding-compute-parity) for the
 outcome comparison.
 
+## Updating foreign file pins
+
+After intentionally replacing a native archive or a Wasm module in a local
+package, run `hirsel pkg pin DIR [MODULE] [--json]`. Use `.` for the current
+package. For example, `hirsel pkg pin ./codec audio.native` updates every
+target of `audio.native` and leaves the other modules alone. Omit the module
+to update all foreign files in the package.
+
+Each changed pin gets one line in manifest order, `MODULE TARGET FILE OLD -> NEW`.
+Both digests are full SHA-256 values in lowercase hex. A Wasm file has one
+pin for all targets, printed as `all`. If every selected pin matches, the
+command prints `no pins changed` and skips the write. With `--json`, read the
+same report in `result.message`.
+
+An unknown foreign module or an unreadable file stops the whole
+[edit](packages.md#updating-foreign-file-pins) and names the problem.
+
 ## Checking packages
 
 `hirsel check [package-dir]` checks a package and its tests and prints its
