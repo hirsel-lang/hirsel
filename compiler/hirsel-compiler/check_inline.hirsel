@@ -137,6 +137,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
         } else {
             (sig.modes[k] == source.syntax.PLAIN || budget.lent && inline_handed(m, c, sig, k))
                 && inline_seen(m, c, t, budget.lent, mut words)
+                || budget.lent && sig.modes[k] == source.syntax.TAKE && inline_list(m, c, t)
         }
         if !ok {
             let lent = sig.modes[k] == source.syntax.PLAIN || sig.modes[k] == source.syntax.MUT
@@ -288,6 +289,8 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
                 return ("parameters_too_wide", None)
             }
             whole || inline_lent(m, c, sig.params[k])
+        } else if inline_list(m, c, sig.params[k]) {
+            true
         } else {
             return ("callee_takes_ownership", None)
         }
@@ -839,7 +842,66 @@ fn inline_result(m: source.syntax.Module, c: Checked, t: u32, lent: bool, mut wo
             return inline_viewed(m, c, p, mut words)
         }
     }
-    inline_held(m, c, t, lent, mut words)
+    inline_held(m, c, t, lent, mut words) || lent && inline_list(m, c, t)
+}
+
+// Whether `t` is a list of plain elements or an option of one, which a lent body may take, keep,
+// move and give away. Its release is one test and one call.
+fn inline_list(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    let list = option.unwrap_or(types.option_of(c.tys, t), t)
+    match types.element(c.tys, list) {
+        Some(el) => types.plain(m, c.tys, c.field_ty, el),
+        None => false,
+    }
+}
+
+// Whether `x` names a whole list the body holds.
+fn inline_whole_list(
+    m: source.syntax.Module,
+    c: Checked,
+    x: source.syntax.ExprId,
+    budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    if let Name(..) = source.syntax.expr(m, x) {
+        budget.lent && c.kind[at] == LOCAL && inline_list(m, c, c.types[at])
+    } else {
+        false
+    }
+}
+
+// Whether `x` hands over a list for the body to keep: a moved local, or what a call or `replace`
+// gave. A view of a list the body was lent is not one.
+fn inline_given_list(
+    m: source.syntax.Module,
+    c: Checked,
+    x: source.syntax.ExprId,
+    budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    if !budget.lent || !inline_list(m, c, c.types[at]) {
+        return false
+    }
+    if let Try(value: from, ..) = source.syntax.expr(m, x) {
+        return inline_given_list(m, c, from, budget)
+    }
+    if let Moved(mode: mode, operand: from, ..) = source.syntax.expr(m, x) {
+        return mode == source.syntax.TAKE && inline_whole_list(m, c, from, budget)
+    }
+    if let Call(..) = source.syntax.expr(m, x) {
+        if c.kind[at] == REPLACE {
+            return true
+        }
+        let id: u64 = int.widen(c.target[at])
+        if c.kind[at] != FUNCTION || id >= list.len(m.functions) {
+            return false
+        }
+        return match m.functions[id].result {
+            Some(t) => !direct_view(m, t),
+            None => true,
+        }
+    }
+    false
 }
 
 // Whether `sig` takes parameter `k` as a copy that nothing has to release.
@@ -931,6 +993,10 @@ fn inline_pattern(
         source.syntax.Bind(name: name, mutable: mutable) => {
             let mut words = INLINE_WORDS
             return c.pat_kind[at] == patterns.P_TAG
+                || name > 0
+                    && spelled(m, name - 1, "take")
+                    && budget.lent
+                    && inline_list(m, c, c.pat_ty[at])
                 || !mutable
                     && !(name > 0 && spelled(m, name - 1, "take"))
                     && inline_seen(m, c, c.pat_ty[at], budget.lent, mut words)
@@ -1047,6 +1113,8 @@ fn inline_expr(
             let mut words = INLINE_WORDS
             let allowed = if mode == source.syntax.VIEW {
                 inline_seen(m, c, ty, budget.lent, mut words)
+            } else if mode == source.syntax.TAKE {
+                inline_whole_list(m, c, x, budget)
             } else {
                 !budget.steps
                     && mode == source.syntax.COPY
@@ -1363,6 +1431,7 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             !spelled(m, n, "_")
                 && (
                     inline_held(m, c, c.local_ty[int.widen(c.binds[s])], budget.lent, mut words)
+                        || inline_given_list(m, c, x, budget)
                         || !mutable && budget.lent && inline_borrow(m, c, x)
                         || types.simd_parts(c.tys, c.types[int.widen(x.index)]) != None
                         || budget.steps
@@ -1379,6 +1448,7 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             let t = c.types[int.widen(x.index)]
             (
                 inline_held(m, c, t, budget.lent, mut words)
+                    || budget.lent && inline_list(m, c, t)
                     || budget.steps && vector_value(m, c, t, 0) == Ok(())
             )
                 && inline_path(m, c, x, true, mut budget)
@@ -1516,6 +1586,8 @@ fn inline_call(
                     || kind == UNWRAP_OR
                     || kind == PREFETCH
             )
+        || kind == REPLACE && budget.lent && inline_list(m, c, c.types[at])
+        || kind == LIST_CLEAR && inline_whole_list(m, c, arg(m, args, 0).value, budget)
         || kind == SAME_WORDS
         || kind == PUT_WORD_WITHIN
         || kind == TRUNCATE
@@ -1605,6 +1677,7 @@ fn inline_call(
                 || budget.lent
                     && a.mode == source.syntax.TAKE
                     && types.plain(m, c.tys, c.field_ty, c.types[int.widen(a.value.index)])
+                || a.mode == source.syntax.TAKE && inline_whole_list(m, c, a.value, budget)
             whole && inline_expr(m, c, a.value, mut budget)
         }
         if !ok {

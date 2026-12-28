@@ -1016,6 +1016,7 @@ fn record_codec(
     path: String,
     iterative: bool,
     frames: Option[View[List[Target]]],
+    flat: FlatNames,
 ) {
     let rec = m.records[r]
     let phantom = phantom_parameters(m, GENERIC_RECORD, r)
@@ -1112,7 +1113,7 @@ fn record_codec(
     let fixed = least_of(mut l, parts, mut calls)
     let least = least_text(fixed, calls)
     let empty = option.unwrap_or(empty_parts(mut l, parts), "false")
-    let put = put_function(mut out, mut l, key, params, name, parts, fixed)
+    let put = put_function(mut out, key, params, name, parts, flat)
     let mut leaf = rec.generics.len == 0
     for p in parts {
         match p.shape {
@@ -1212,86 +1213,406 @@ fn record_codec(
     )
 }
 
-// Appends the function that writes a record of scalar, String, Bytes and scalar array
-// `parts` with one check of out's spare room, or returns false where a part has a codec of
-// its own. The function declines, having written nothing, where the record does not fit.
+// What a direct put of one value has written so far: the parts since the last nested put, which
+// share one check of out's spare room, and the text before them.
+type Puts {
+    text: String,
+    // What the next check reads, computed before it: a branch between two stores makes the later
+    // ones check the room again.
+    lets: String,
+    fixed: u64,
+    size: String,
+    counts: String,
+    puts: String,
+    names: u64,
+    // How a put that has already written takes it back, and whether one may have to.
+    undo: String,
+    undone: bool,
+}
+
+fn no_puts() -> Puts {
+    Puts(
+        text: ir.empty_text(),
+        lets: ir.empty_text(),
+        fixed: 0,
+        size: ir.empty_text(),
+        counts: ir.empty_text(),
+        puts: ir.empty_text(),
+        names: 0,
+        undo: ir.empty_text(),
+        undone: false,
+    )
+}
+
+// Writes the gathered parts after one check of the room they take together.
+fn check_room(mut p: Puts) {
+    if p.fixed == 0 {
+        return ()
+    }
+    ir.put_text(
+        mut p.text,
+        ir.cat7(
+            p.lets,
+            "    if list.capacity(d_out) - list.len(d_out) < ",
+            ir.int_text(p.fixed),
+            ir.cat3("u64", p.size, p.counts),
+            ir.cat3(" {\n", p.undo, "        return false\n    }\n"),
+            p.puts,
+            "",
+        ),
+    )
+    p.undone = p.undone || !string.is_empty(p.undo)
+    p.lets = ir.empty_text()
+    p.fixed = 0
+    p.size = ir.empty_text()
+    p.counts = ir.empty_text()
+    p.puts = ir.empty_text()
+    after_write(mut p)
+}
+
+fn after_write(mut p: Puts) {
+    p.undo = "        list.truncate(mut d_out, d_from)\n"
+}
+
+// The bytes of the scalar type `t`, or None for any other.
+fn put_width(t: String) -> Option[u64] {
+    match t {
+        "bool" | "u8" | "i8" => Some(1),
+        "u16" | "i16" => Some(2),
+        "char" | "u32" | "i32" | "f32" => Some(4),
+        "u64" | "i64" | "f64" => Some(8),
+        _ => None,
+    }
+}
+
+// Adds part `s`, read as `v`, to a direct put. False where only the part's codec can write it.
+fn put_part(mut p: Puts, s: Shape, v: String, flat: FlatNames) -> bool {
+    match s {
+        Scalar(name: x, ..) if x == "unit" => {}
+        Scalar(name: x, width: w) => {
+            p.fixed += w
+            if x == "string" {
+                ir.put_text3(mut p.size, " + string.byte_len(", v, ")")
+                ir.put_text3(mut p.counts, " || string.byte_len(", v, ") > 0xffffffff")
+                ir.put_text3(mut p.puts, "    let _ = std.codec.put_string(mut d_out, ", v, ")\n")
+            } else if x == "bool" {
+                let bit = ir.cat2("d_n", ir.int_text(p.names))
+                p.names += 1
+                ir.put_text5(mut p.lets, "    let ", bit, ": u8 = if ", v, " { 1 } else { 0 }\n")
+                ir.put_text3(mut p.puts, "    std.codec.put_u8(mut d_out, ", bit, ")\n")
+            } else {
+                ir.put_text5(mut p.puts, "    std.codec.put_", x, "(mut d_out, ", v, ")\n")
+            }
+        }
+        Octets => {
+            p.fixed += 4
+            ir.put_text3(mut p.size, " + list.len(", v, ")")
+            ir.put_text3(mut p.counts, " || list.len(", v, ") > 0xffffffff")
+            ir.put_text3(mut p.puts, "    let _ = std.codec.put_bytes(mut d_out, ", v, ")\n")
+        }
+        Array(item: e, count: n) => {
+            let Some(w) = put_width(e) else {
+                return false
+            }
+            p.fixed += n * w
+            ir.put_text(
+                mut p.puts,
+                ir.cat7(
+                    "    for d_i in 0u64 .. ",
+                    ir.int_text(n),
+                    "u64 { std.codec.put_",
+                    e,
+                    "(mut d_out, ",
+                    v,
+                    "[d_i]) }\n",
+                ),
+            )
+        }
+        Maybe(item: e) => {
+            let Some(w) = put_width(e) else {
+                return false
+            }
+            p.fixed += 4
+            let size = ir.cat2("d_n", ir.int_text(p.names))
+            p.names += 1
+            ir.put_text(
+                mut p.lets,
+                ir.cat7(
+                    "    let ",
+                    size,
+                    " = match ",
+                    v,
+                    " { Some(_) => ",
+                    ir.int_text(w),
+                    "u64, None => 0u64 }\n",
+                ),
+            )
+            ir.put_text2(mut p.size, " + ", size)
+            ir.put_text5(
+                mut p.puts,
+                "    match ",
+                v,
+                " {\n        Some(d_v) => {\n            std.codec.put_u32(mut d_out, 1)\n            std.codec.put_",
+                e,
+                "(mut d_out, d_v)\n        }\n        None => std.codec.put_u32(mut d_out, 0),\n    }\n",
+            )
+        }
+        Seq(item: e) => {
+            let Some(w) = put_width(e) else {
+                return false
+            }
+            p.fixed += 4
+            ir.put_text5(mut p.size, " + list.len(", v, ") * ", ir.int_text(w), "u64")
+            ir.put_text3(mut p.counts, " || list.len(", v, ") > 0xffffffff")
+            ir.put_text(
+                mut p.puts,
+                ir.cat7(
+                    "    std.codec.put_u32(mut d_out, int.truncate(list.len(",
+                    v,
+                    ")))\n    for d_e in ",
+                    v,
+                    " { std.codec.put_",
+                    e,
+                    "(mut d_out, d_e) }\n",
+                ),
+            )
+        }
+        With(ty: t) => {
+            let Some(key) = map.get(flat.keys, t) else {
+                return false
+            }
+            check_room(mut p)
+            ir.put_text7(
+                mut p.text,
+                "    if !codec$put_",
+                key,
+                "::[D_p](mut d_out, ",
+                v,
+                ") {\n",
+                p.undo,
+                "        return false\n    }\n",
+            )
+            p.undone = p.undone || !string.is_empty(p.undo)
+            after_write(mut p)
+        }
+        check.Table(..) | check.Outcome(..) | check.Items(..) => return false,
+    }
+    true
+}
+
+// The module's records and sums without type parameters that have a direct put, by spelling, each
+// with the name its put ends in.
+type FlatNames {
+    keys: Map[String, String],
+}
+
+// The declarations of one module that a put may nest, and how many parts a search of one may read.
+const FLAT_PARTS: u64 = 64
+
+const FLAT_DEPTH: u64 = 6
+
+// Whether a direct put can write each part of fields range `r`. A cycle runs out of depth, which
+// refuses all of it.
+fn flat_fields(
+    m: source.syntax.Module,
+    r: source.syntax.Range,
+    labels: bool,
+    rows: Map[String, FlatRow],
+    depth: u64,
+    mut left: u64,
+    mut wide: bool,
+) -> bool {
+    let Some(parts) = parts_of(m, r, labels, map.new()) else {
+        return false
+    }
+    for p in parts {
+        let nothing = if let Scalar(width: 0, ..) = p.shape {
+            true
+        } else {
+            false
+        }
+        wide = wide || !nothing
+        if left == 0 {
+            return false
+        }
+        left -= 1
+        let fits = match p.shape {
+            Scalar(..) | Octets | Array(..) => true,
+            Maybe(item: e) | Seq(item: e) => put_width(e) != None,
+            With(ty: t) => match map.get(rows, t) {
+                Some(row) if depth > 0 => flat_row(m, row, rows, depth - 1, mut left),
+                Some(_) | None => false,
+            },
+            check.Table(..) | check.Outcome(..) | check.Items(..) => false,
+        }
+        if !fits {
+            return false
+        }
+    }
+    true
+}
+
+type FlatRow: plain {
+    sum: bool,
+    row: u64,
+}
+
+fn flat_row(
+    m: source.syntax.Module,
+    row: FlatRow,
+    rows: Map[String, FlatRow],
+    depth: u64,
+    mut left: u64,
+) -> bool {
+    if !row.sum {
+        // A record of no bytes has no put.
+        let mut wide = false
+        return flat_fields(m, m.records[row.row].fields, true, rows, depth, mut left, mut wide)
+            && wide
+    }
+    let mut live = false
+    for k in low(m.sums[row.row].variants) .. high(m.sums[row.row].variants) {
+        if m.variants[k].removed != source.syntax.NO_TOKEN {
+            continue
+        }
+        live = true
+        if !flat_fields(m, m.variants[k].fields, false, rows, depth, mut left, mut live) {
+            return false
+        }
+    }
+    live
+}
+
+// Appends the put of record `name`, whose fields are `parts`, or returns false where a part has a
+// codec of its own. The put declines, leaving `d_out` as it was, where the record does not fit.
 fn put_function(
     mut out: String,
-    mut l: Lets,
     key: String,
     params: String,
     name: String,
     parts: List[Part],
-    fixed: u64,
+    flat: FlatNames,
 ) -> bool {
-    if fixed == 0 {
+    let mut p = no_puts()
+    for part in parts {
+        if !put_part(mut p, part.shape, ir.cat2("d_x.", part.label), flat) {
+            return false
+        }
+    }
+    check_room(mut p)
+    if string.is_empty(p.text) {
         return false
     }
-    let mut size = ir.cat2(ir.int_text(fixed), "u64")
-    let mut counts = ir.empty_text()
-    // A branch between two stores makes the later ones check the room again.
-    let mut bits = ir.empty_text()
-    let mut puts = ir.empty_text()
-    for p in parts {
-        let v = ir.cat2("d_x.", p.label)
-        let (put, length) = match p.shape {
-            Scalar(
-                name: x,
-                ..,
-            ) if x == "string" => ("let _ = std.codec.put_string(mut d_out, ", "string.byte_len("),
-            Octets => ("let _ = std.codec.put_bytes(mut d_out, ", "list.len("),
-            Scalar(name: x, ..) if x == "unit" => continue,
-            Scalar(name: x, ..) if x == "bool" => {
-                let bit = ir.cat2("d_is_", p.label)
-                ir.put_text5(mut bits, "    let ", bit, ": u8 = if ", v, " { 1 } else { 0 }\n")
-                ir.put_text3(mut puts, "    std.codec.put_u8(mut d_out, ", bit, ")\n")
-                continue
-            }
-            Scalar(name: x, ..) => {
-                ir.put_text5(mut puts, "    std.codec.put_", x, "(mut d_out, ", v, ")\n")
-                continue
-            }
-            Array(item: e, count: n) => {
-                ir.put_text(
-                    mut puts,
-                    ir.cat7(
-                        "    for d_i in 0u64 .. ",
-                        ir.int_text(n),
-                        "u64 { std.codec.put_",
-                        e,
-                        "(mut d_out, ",
-                        v,
-                        "[d_i]) }\n",
-                    ),
-                )
-                continue
-            }
-            check.Seq(..)
-                | check.Maybe(..)
-                | check.Table(..)
-                | check.Outcome(..)
-                | check.Items(..)
-                | check.With(..) => return false,
+    emit_put(mut out, key, params, name, p.text, p.undone)
+    true
+}
+
+// Appends the put of sum `name`, or returns false where a case has a part with a codec of its own.
+fn put_cases(
+    mut out: String,
+    key: String,
+    params: String,
+    name: String,
+    cases: List[Case],
+    flat: FlatNames,
+) -> bool {
+    let mut body = "    match d_x {\n"
+    let mut undone = false
+    let mut live = false
+    for tag in 0u64 .. list.len(cases) {
+        if cases[tag].removed {
+            continue
         }
-        ir.put_text4(mut puts, "    ", put, v, ")\n")
-        ir.put_text4(mut size, " + ", length, v, ")")
-        ir.put_text4(mut counts, " || ", length, v, ") > 0xffffffff")
+        live = true
+        let mut p = no_puts()
+        p.fixed = 4
+        ir.put_text3(mut p.puts, "    std.codec.put_u32(mut d_out, ", ir.int_text(tag), ")\n")
+        for i in 0u64 .. list.len(cases[tag].parts) {
+            if !put_part(mut p, cases[tag].parts[i].shape, ir.cat2("d_p", ir.int_text(i)), flat) {
+                return false
+            }
+        }
+        check_room(mut p)
+        undone = undone || p.undone
+        ir.put_text5(mut body, "    ", case_pattern(cases[tag]), " => {\n", p.text, "    }\n")
+    }
+    if !live {
+        return false
+    }
+    ir.put_text(mut body, "    }\n")
+    emit_put(mut out, key, params, name, body, undone)
+    true
+}
+
+fn emit_put(
+    mut out: String,
+    key: String,
+    params: String,
+    name: String,
+    body: String,
+    undone: bool,
+) {
+    // The codecs its maker names are bound there, not here.
+    let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
+    let start = if undone {
+        "    let d_from = list.len(d_out)\n"
+    } else {
+        ir.empty_text()
     }
     emit_function(
         mut out,
         mut l,
         ir.cat6("fn codec$put_", key, params, "(mut d_out: Bytes, d_x: ", name, ") -> bool"),
-        ir.cat7(
-            "    if list.capacity(d_out) - list.len(d_out) < ",
-            size,
-            counts,
-            " {\n        return false\n    }\n",
-            bits,
-            puts,
-            "    true\n",
-        ),
+        ir.cat3(start, body, "    true\n"),
     )
-    true
+}
+
+// The pattern of a case that binds its parts as `d_p0`, `d_p1` and so on.
+fn case_pattern(case: Case) -> String {
+    if list.is_empty(case.parts) {
+        return ir.dup(case.name)
+    }
+    let mut binds = ir.empty_text()
+    for i in 0u64 .. list.len(case.parts) {
+        if i > 0 {
+            ir.put_text(mut binds, ", ")
+        }
+        if !string.is_empty(case.parts[i].label) {
+            ir.put_text2(mut binds, case.parts[i].label, ": ")
+        }
+        ir.put_text2(mut binds, "d_p", ir.int_text(i))
+    }
+    ir.cat4(case.name, "(", binds, ")")
+}
+
+// The declarations among `rows` whose puts others may call.
+fn flat_names(m: source.syntax.Module, rows: CodecRows, graph: CodecGraph) -> FlatNames {
+    let mut found: Map[String, FlatRow] = map.new()
+    for r in rows.records {
+        let rec = m.records[r]
+        if rec.generics.len == 0 && rec.via == None && declares(m, rec.bounds, "codec") {
+            map.insert(mut found, own_spelling(m, rec.name, false), FlatRow(sum: false, row: r))
+        }
+    }
+    for s in rows.sums {
+        let sum = m.sums[s]
+        if sum.generics.len == 0 && sum.via == None && declares(m, sum.bounds, "codec") {
+            map.insert(mut found, own_spelling(m, sum.name, false), FlatRow(sum: true, row: s))
+        }
+    }
+    let mut keys: Map[String, String] = map.new()
+    for (name, row) in found {
+        let mut left = FLAT_PARTS
+        if !ir.map_contains(graph.loops, name) && flat_row(m, row, found, FLAT_DEPTH, mut left) {
+            let t = if row.sum {
+                m.sums[row.row].name
+            } else {
+                m.records[row.row].name
+            }
+            map.insert(mut keys, ir.dup(name), token_text(m, t))
+        }
+    }
+    FlatNames(keys: take keys)
 }
 
 fn schema_header(key: String, params: String, name: String) -> String {
@@ -1409,6 +1730,7 @@ fn sum_codec(
     path: String,
     iterative: bool,
     frames: Option[View[List[Target]]],
+    flat: FlatNames,
 ) {
     let sum = m.sums[s]
     let phantom = phantom_parameters(m, GENERIC_SUM, s)
@@ -1450,7 +1772,6 @@ fn sum_codec(
             if cases[tag].removed {
                 continue
             }
-            let mut binds = ir.empty_text()
             let mut steps = ir.cat3(
                 "            std.codec_sink.write_u32(",
                 ir.int_text(tag),
@@ -1458,26 +1779,14 @@ fn sum_codec(
             )
             let parts = view cases[tag].parts
             for i in 0u64 .. list.len(parts) {
-                if i > 0 {
-                    ir.put_text(mut binds, ", ")
-                }
-                if !string.is_empty(parts[i].label) {
-                    ir.put_text2(mut binds, parts[i].label, ": ")
-                }
-                ir.put_text2(mut binds, "d_p", ir.int_text(i))
                 ir.put_text(
                     mut steps, "            \(codec_put(mut l, parts[i].shape, "d_p\(i)"))\n",
                 )
             }
-            let pattern = if list.is_empty(parts) {
-                ir.dup(cases[tag].name)
-            } else {
-                ir.cat4(cases[tag].name, "(", binds, ")")
-            }
             ir.put_text5(
                 mut body,
                 "        ",
-                pattern,
+                case_pattern(cases[tag]),
                 " => {\n",
                 steps,
                 "            Ok(())\n        },\n",
@@ -1667,12 +1976,12 @@ fn sum_codec(
     if string.is_empty(empty) {
         empty = "true"
     }
-    emit_function(
-        mut out,
-        mut l,
-        maker_header(key, params, name),
-        ir.cat5(lets, "    ", maker_call(key, least, "storage_make"), empty, ")\n"),
-    )
+    let call = if put_cases(mut out, key, params, name, cases, flat) {
+        ir.cat4(maker_call(key, least, "storage_flat"), "codec$put_", key, ")\n")
+    } else {
+        ir.cat3(maker_call(key, least, "storage_make"), empty, ")\n")
+    }
+    emit_function(mut out, mut l, maker_header(key, params, name), ir.cat3(lets, "    ", call))
 }
 
 // The names other codec declarations of unit `u` that a type mentions.
@@ -2286,6 +2595,12 @@ fn standard_codecs(
     let pkg = m.units[int.widen(u)].package
     let core = pkg == CORE_PACKAGE
     let std_pkg = pkg == STD_PACKAGE
+    // Core and std derive only the codecs a program reaches, so no put there calls another.
+    let flat = if core || std_pkg {
+        FlatNames(keys: map.new())
+    } else {
+        flat_names(m, rows, graph)
+    }
     for r in rows.records {
         let rec = m.records[r]
         let name = token_text(m, rec.name)
@@ -2317,7 +2632,16 @@ fn standard_codecs(
                     continue
                 }
                 let path = definition_path(m, u, name)
-                record_codec(m, mut out, r, spelled, path, iterative, map.get(graph.loops, spelled))
+                record_codec(
+                    m,
+                    mut out,
+                    r,
+                    spelled,
+                    path,
+                    iterative,
+                    map.get(graph.loops, spelled),
+                    flat,
+                )
                 for o in outputs {
                     record_output(m, mut out, o, r)
                 }
@@ -2369,7 +2693,7 @@ fn standard_codecs(
             continue
         }
         let path = definition_path(m, u, name)
-        sum_codec(m, mut out, s, spelled, path, iterative, map.get(graph.loops, spelled))
+        sum_codec(m, mut out, s, spelled, path, iterative, map.get(graph.loops, spelled), flat)
         for o in outputs {
             sum_output(m, mut out, o, s)
         }
