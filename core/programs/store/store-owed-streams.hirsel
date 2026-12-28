@@ -1,12 +1,9 @@
 pkg const OWED_RUNS_MAX: u64 = 64
 
-pkg const OWED_ROWS_MAX: u64 = 1024
+// Two windows of 1,280 calls in flight: a reply and a settlement for each.
+pkg const OWED_ROWS_MAX: u64 = 4096
 
-pkg const OWED_BYTES_MAX: u64 = 262144
-
-const RUN_SHIFT: u64 = 32
-
-const SLOT_MASK: u64 = 0xFFFFFFFF
+pkg const OWED_BYTES_MAX: u64 = 1048576
 
 pkg type StreamEdit: shareable + send {
     key: Bytes,
@@ -14,25 +11,35 @@ pkg type StreamEdit: shareable + send {
     created_entry: bool
 }
 
-/// One turn batch's final streams edits, one per key. `order` lists their slots by key.
-pkg type StreamRun: shareable + send {
-    edits: List[StreamEdit],
-    order: List[u64]
+pkg type OwedEdit: shareable + send {
+    value: Option[page_layout.BatchValue],
+    created_entry: bool
+}
+
+/// The final streams edits of one or more turns, one per key.
+pkg type OwedRun: shareable + send {
+    edits: Map[Bytes, OwedEdit]
 }
 
 /// Streams edits committed after `PageRoots.streams` was last written, oldest run
-/// first. A later run's edit of a key replaces an earlier one. `mark` is a node stamp,
-/// so it names the logical streams tree as a root stamp names a written one.
+/// first. A later run's edit of a key replaces an earlier one. Turns join the last run
+/// until a Snapshot shares it. `mark` is a node stamp, so it names the logical streams
+/// tree as a root stamp names a written one.
 pkg type OwedStreams: shareable + send {
-    runs: List[Arc[StreamRun]],
+    runs: List[Arc[OwedRun]],
     rows: u64,
     bytes: u64,
     mark: u64
 }
 
+type OwedRef {
+    key: Bytes,
+    run: u64
+}
+
 type OwedOrder {
     owed: Arc[OwedStreams],
-    refs: List[u64]
+    refs: List[OwedRef]
 }
 
 pkg fn stream_edit_bytes(value: Option[page_layout.BatchValue]) -> Option[View[Bytes]] in value {
@@ -45,13 +52,18 @@ pkg fn stream_edit_bytes(value: Option[page_layout.BatchValue]) -> Option[View[B
     }
 }
 
-pkg fn stream_run_bytes(edits: List[StreamEdit], order: List[u64]) -> u64 {
-    let mut total = list.capacity(edits) * bytes[StreamEdit] + list.capacity(order) * bytes[u64]
+fn owed_edit_bytes(key: Bytes, value: Option[page_layout.BatchValue]) -> u64 {
+    let held = match stream_edit_bytes(value) {
+        Some(raw) => list.len(raw),
+        None => 0u64,
+    }
+    2 * (bytes[Bytes] + bytes[OwedEdit] + 16) + list.len(key) + held
+}
+
+pkg fn stream_edits_bytes(edits: List[StreamEdit]) -> u64 {
+    let mut total = 0u64
     for edit in edits {
-        total += list.len(edit.key)
-        if let Some(raw) = stream_edit_bytes(edit.value) {
-            total += list.len(raw)
-        }
+        total += owed_edit_bytes(edit.key, edit.value)
     }
     total
 }
@@ -70,75 +82,162 @@ pkg fn stream_row(roots: PageRoots, key: Bytes) -> Option[View[Bytes]] in roots 
         let mut left = list.len(owed.runs)
         while left != 0 forever {
             left -= 1
-            let run = view owed.runs[left]
-            let found = list.binary_search_by(
-                run.order,
-                scoped fn(slot: u64) -> Order {
-                    list.compare_bytes(run.edits[slot].key, key)
-                },
-            )
-            if let Ok(at) = found {
-                return stream_edit_bytes(run.edits[run.order[at]].value)
+            if let Some(edit) = map.get(owed.runs[left].edits, key) {
+                return stream_edit_bytes(edit.value)
             }
         }
     }
     get_page_row(roots.streams, key)
 }
 
-fn owed_edit(owed: OwedStreams, at: u64) -> View[StreamEdit] in owed {
-    view owed.runs[at >> RUN_SHIFT].edits[at & SLOT_MASK]
+/// Make room for `count` more edits in main's last run. False when a Snapshot shares
+/// the run, or main owes nothing.
+pkg fn reserve_owed(mut owed: Option[Arc[OwedStreams]], count: u64) -> Result[bool, Capacity] {
+    if let Some(mut held) = owed {
+        let reserved = arc.with_unique(
+            mut held,
+            scoped fn(mut streams: OwedStreams) -> Option[Result[(), Capacity]] {
+                let last = list.len(streams.runs) - 1
+                arc.with_unique(
+                    mut streams.runs[last],
+                    scoped fn(mut run: OwedRun) -> Result[(), Capacity] {
+                        map.try_reserve(mut run.edits, count)
+                    },
+                )
+            },
+        )
+        if let Some(Some(take room)) = take reserved {
+            room?
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
-fn merge_owed(owed: OwedStreams, older: List[u64], newer: List[u64]) -> List[u64] {
-    let mut out: List[u64] = list.with_capacity(list.len(older) + list.len(newer))
-    let mut i = 0u64
-    let mut j = 0u64
-    while i < list.len(older) && j < list.len(newer) forever {
-        match list.compare_bytes(owed_edit(owed, older[i]).key, owed_edit(owed, newer[j]).key) {
-            Less => {
-                list.push(mut out, older[i])
-                i += 1
-            },
-            Greater => {
-                list.push(mut out, newer[j])
-                j += 1
-            },
-            Equal => {
-                list.push(mut out, newer[j])
-                i += 1
-                j += 1
-            },
+/// The owed streams with an empty last run that has room for `count` edits.
+pkg fn extend_owed(prior: Option[Arc[OwedStreams]], count: u64) -> OwedStreams {
+    let (held, rows, held_bytes) = match prior {
+        Some(owed) => (list.len(owed.runs), owed.rows, owed.bytes),
+        None => (0u64, 0u64, 0u64),
+    }
+    let mut runs: List[Arc[OwedRun]] = list.with_capacity(held + 1)
+    if let Some(owed) = prior {
+        for run in owed.runs {
+            list.push(mut runs, arc.share(run))
         }
     }
-    list.append(mut out, list.slice(older, i, list.len(older)))
-    list.append(mut out, list.slice(newer, j, list.len(newer)))
-    take out
+    let mut edits: Map[Bytes, OwedEdit] = map.new()
+    map.reserve(mut edits, count)
+    list.push(mut runs, arc.new(OwedRun(edits: take edits)))
+    OwedStreams(runs: take runs, rows, bytes: held_bytes, mark: 0)
 }
 
-fn owed_order(owed: OwedStreams) -> List[u64] {
-    let mut level: List[List[u64]] = list.with_capacity(list.len(owed.runs))
-    for index in 0 .. list.len(owed.runs) {
-        let run = view owed.runs[index]
-        let mut refs: List[u64] = list.with_capacity(list.len(run.order))
-        for slot in run.order {
-            list.push(mut refs, (index << RUN_SHIFT) | slot)
+// A run holds the net edit of each key. An entry that a run both creates and settles
+// leaves nothing to write.
+fn absorb_edit(mut run: OwedRun, take edit: StreamEdit) -> (u64, u64, u64, u64) {
+    let StreamEdit(key: take key, value: take value, created_entry) = take edit
+    let size = owed_edit_bytes(key, value)
+    if option.is_none(value) {
+        let Some(prior) = map.remove(mut run.edits, key) else {
+            map.insert(mut run.edits, take key, OwedEdit(value: None, created_entry))
+            return (1, size, 0, 0)
         }
-        list.push(mut level, take refs)
+        let freed = owed_edit_bytes(key, prior.value)
+        if prior.created_entry {
+            return (0, 0, 1, freed)
+        }
+        map.insert(mut run.edits, take key, OwedEdit(value: None, created_entry: false))
+        return (1, size, 1, freed)
     }
-    while list.len(level) > 1 forever {
-        let count = list.len(level)
-        let mut merged: List[List[u64]] = list.with_capacity((count + 1) / 2)
-        let mut at = 0u64
-        while at + 1 < count forever {
-            list.push(mut merged, merge_owed(owed, level[at], level[at + 1]))
-            at += 2
-        }
-        if at < count {
-            list.push(mut merged, option.unwrap(list.pop(mut level)))
-        }
-        level = take merged
+    let mut fresh = take value
+    let replaced = map.update(
+        mut run.edits,
+        key,
+        scoped fn(mut held: OwedEdit) -> u64 {
+            let freed = owed_edit_bytes(key, held.value)
+            held.value = replace(mut fresh, None)
+            freed
+        },
+    )
+    if let Some(freed) = replaced {
+        return (1, size, 1, freed)
     }
-    option.unwrap_or(list.pop(mut level), list.new())
+    map.insert(mut run.edits, take key, OwedEdit(value: take fresh, created_entry))
+    (1, size, 0, 0)
+}
+
+/// Move a turn's edits into the last run, which must be unshared and have room for them.
+pkg fn absorb_turn(mut owed: Arc[OwedStreams], mut edits: List[StreamEdit], mark: u64) {
+    option.unwrap(arc.with_unique(
+        mut owed,
+        scoped fn(mut held: OwedStreams) {
+            let last = list.len(held.runs) - 1
+            let mut rows = held.rows
+            let mut total = held.bytes
+            option.unwrap(arc.with_unique(
+                mut held.runs[last],
+                scoped fn(mut run: OwedRun) {
+                    while let Some(take edit) = list.pop(mut edits) forever {
+                        let (
+                            rows_in,
+                            bytes_in,
+                            rows_out,
+                            bytes_out,
+                        ) = absorb_edit(mut run, take edit)
+                        rows = rows + rows_in - rows_out
+                        total = total + bytes_in - bytes_out
+                    }
+                },
+            ))
+            held.rows = rows
+            held.bytes = total
+            held.mark = mark
+        },
+    ))
+}
+
+fn owed_at(owed: OwedStreams, at: OwedRef) -> View[OwedEdit] in owed {
+    option.unwrap(map.get(owed.runs[at.run].edits, at.key))
+}
+
+fn owed_order(owed: OwedStreams) -> List[OwedRef] {
+    let mut refs: List[OwedRef] = list.with_capacity(owed.rows)
+    for run in 0 .. list.len(owed.runs) {
+        for (key, _) in owed.runs[run].edits {
+            list.push(mut refs, OwedRef(key: clone(key), run))
+        }
+    }
+    list.sort(
+        mut refs,
+        scoped fn(a: OwedRef, b: OwedRef) -> Order {
+            match list.compare_bytes(a.key, b.key) {
+                Equal => order.compare(a.run, b.run),
+                Less => Less,
+                Greater => Greater,
+            }
+        },
+    )
+    if list.len(owed.runs) < 2 {
+        return take refs
+    }
+    let mut kept = 0u64
+    let mut at = 0u64
+    while at < list.len(refs) forever {
+        let mut last = at
+        while last + 1 < list.len(refs) && refs[last + 1].key == refs[at].key forever {
+            last += 1
+        }
+        let settled = last != at
+            && owed_at(owed, refs[at]).created_entry
+            && option.is_none(owed_at(owed, refs[last]).value)
+        if !settled {
+            list.swap(mut refs, kept, last)
+            kept += 1
+        }
+        at = last + 1
+    }
+    list.truncate(mut refs, kept)
+    take refs
 }
 
 fn visit_owed_edit(
@@ -146,20 +245,21 @@ fn visit_owed_edit(
     i: u64,
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    let edit = view owed_edit(source.owed, source.refs[i])
-    visit_stream_edit(edit, visit)
+    let at = view source.refs[i]
+    visit_stream_edit(at.key, owed_at(source.owed, at).value, visit)
 }
 
 pkg fn visit_stream_edit(
-    edit: StreamEdit,
+    key: Bytes,
+    held: Option[page_layout.BatchValue],
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view edit.value {
+    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match held {
         Some(BatchBytes(raw)) => Some((raw, None)),
         Some(BatchShared(raw)) => Some((view raw, Some(raw))),
         None => None,
     }
-    visit(page_layout.SourceEdit(key: view edit.key, value, prior: None))
+    visit(page_layout.SourceEdit(key: view key, value, prior: None))
 }
 
 /// Write the owed edits into `streams`, drawing stamps after `last`. Returns the last
@@ -201,7 +301,8 @@ pkg fn readable_streams(roots: PageRoots) -> Result[PageTree, store.Error] {
     Ok(take streams)
 }
 
-/// Bytes a later fold may need at once: a copy of every page the owed rows can touch.
+/// Bytes a later fold may need at once: a copy of every page the owed rows can touch,
+/// and the sorted keys.
 pkg fn owed_fold_bytes(streams: PageTree, rows: u64, held: u64) -> u64 {
     let level: u64 = int.widen(page_layout.level(page_layout.image_of(streams.root)))
     let levels = level + 2
@@ -211,7 +312,7 @@ pkg fn owed_fold_bytes(streams: PageTree, rows: u64, held: u64) -> u64 {
         int.saturating_mul(int.saturating_add(charge, held), 4),
         levels * 8192,
     )
-    int.saturating_add(order.min(touched, whole), rows * 16)
+    int.saturating_add(order.min(touched, whole), rows * bytes[OwedRef] + held)
 }
 
 pkg fn share_owed(owed: Option[Arc[OwedStreams]]) -> Option[Arc[OwedStreams]] {

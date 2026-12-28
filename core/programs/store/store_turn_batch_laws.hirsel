@@ -1463,10 +1463,9 @@ fn owed_runs(db: Db) -> u64 {
     }
 }
 
-// Ending a turn must not rewrite the streams tree. It only adds one owed run.
+// Ending a turn must not rewrite the streams tree. Its edits stay owed.
 fn check_window_end(mut db: Db) -> Result[(), Error] waits {
     let written = pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.streams)
-    let runs = owed_runs(db)
     let staged = if let BatchActive(active) = view db.turn_batch {
         !list.is_empty(active.streams.stream_edits)
     } else {
@@ -1474,15 +1473,7 @@ fn check_window_end(mut db: Db) -> Result[(), Error] waits {
     }
     end_turn_batch(mut db)?
     assert(pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.streams) == written)
-    assert(
-        owed_runs(db)
-            == runs
-                + if staged {
-                    1u64
-                } else {
-                    0u64
-                },
-    )
+    assert(!staged || owed_runs(db) != 0)
     Ok(())
 }
 
@@ -1492,6 +1483,7 @@ fn run_turn_windows(
     mut windows: List[ModelWindow],
     epoch: u64,
     seed: u64,
+    follows: bool,
 ) -> Result[(), Error] waits {
     let disk = manage_journal_groups(mut db)
     let binding = queue_binding([7u8; 16], [9u8; 16])
@@ -1541,14 +1533,27 @@ fn run_turn_windows(
         list.push(mut owners, take owner)
     }
     let served = main_branch(db)
-    let followed = follow(mut db, served)?
+    let followed = if follows {
+        Some(follow(mut db, served)?)
+    } else {
+        None
+    }
     let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
     let mut state = seed
     for round in 0u64 .. 13 {
-        let held = snapshot(db)
+        // Without a follower or a held Snapshot, a turn joins the last owed run.
+        let held = if follows || round % 5 == 0 {
+            Some(snapshot(db))
+        } else {
+            None
+        }
         let durable_base = clone(windows)
         let mut base = clone(windows)
-        let _ = begin_turn_batch(mut db)?
+        // A call that finds no open turn runs in one of its own.
+        let lone = round % 3 == 2
+        if !lone {
+            let _ = begin_turn_batch(mut db)?
+        }
         state = std.rand.derive(state, 0)
         let count = 1 + state % 17
         for i in 0 .. count {
@@ -1586,15 +1591,19 @@ fn run_turn_windows(
             )) else {
                 fail("model append refused")
             }
-            assert(receipt.reply == word && turn_batch_active(db))
+            assert(receipt.reply == word && turn_batch_active(db) != lone)
             if !disk {
                 assert(
                     queue_issued(mut db, queue_issue_committed(clone(owner), p, receipt.ticket))?,
                 )
             }
             windows[q].next += 1
+            if lone {
+                assert(owed_runs(db) != 0)
+                base = clone(windows)
+            }
             check_turn_windows(db, streams, base, windows)?
-            if i + 1 < count && (state >> 32) % 4 == 0 {
+            if !lone && i + 1 < count && (state >> 32) % 4 == 0 {
                 // An unissued duplicate flushes the prefix of this journal
                 // group. An issued memory reply must stay in the open turn.
                 let TurnDuplicate(
@@ -1626,7 +1635,9 @@ fn run_turn_windows(
         }
         assert(!turn_batch_active(db))
         check_turn_windows(db, streams, windows, windows)?
-        check_captured_windows(held.roots, streams, durable_base)?
+        if let Some(capture) = view held {
+            check_captured_windows(capture.roots, streams, durable_base)?
+        }
         if disk {
             let _ = submit_journal_group(mut db, true)?
             let end = current_journal(db)
@@ -1638,7 +1649,9 @@ fn run_turn_windows(
                 }
             }
         }
-        check_captured_windows(latest.read(followed).roots, streams, windows)?
+        if let Some(updates) = view followed {
+            check_captured_windows(latest.read(updates).roots, streams, windows)?
+        }
         if round % 4 == 1 {
             assert(owed_runs(db) != 0)
             let name = "model-\(epoch)-\(round)"
@@ -1675,19 +1688,19 @@ fn ordered_turn_window_model(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Resul
         list.push(mut windows, ModelWindow(first: 0, next: 0))
     }
     let mut immediate = clone(windows)
-    run_turn_windows(mut memory, streams, mut immediate, 1, 0x541a9)?
+    run_turn_windows(mut memory, streams, mut immediate, 1, 0x541a9, true)?
     close(take memory)?
     let dir = disk_test_directory(d)
     let mut opts = journal_crash_options()
     opts.pack_bytes = 1048576
     opts.group_commits = 64
     let mut db = open_funded(tasks, dir, c, r, opts)?
-    run_turn_windows(mut db, streams, mut windows, 1, 0x329bb)?
+    run_turn_windows(mut db, streams, mut windows, 1, 0x329bb, true)?
     close_without_cut(take db)?
     opts.create = false
     let mut reopened = open_funded(tasks, dir, c, r, opts)?
     check_turn_windows(reopened, streams, windows, windows)?
-    run_turn_windows(mut reopened, streams, mut windows, 2, 0x7e025)?
+    run_turn_windows(mut reopened, streams, mut windows, 2, 0x7e025, false)?
     close(take reopened)
 }
 

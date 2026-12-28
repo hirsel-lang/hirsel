@@ -377,7 +377,7 @@ fn turn_edits_fit(db: Db) -> bool {
         None => (0u64, 0u64, 0u64),
     }
     let rows = held_rows + list.len(edits)
-    let held = held_bytes + pages.stream_run_bytes(edits, active.streams.stream_order)
+    let held = held_bytes + pages.stream_edits_bytes(edits)
     if runs >= pages.OWED_RUNS_MAX || rows > pages.OWED_ROWS_MAX || held > pages.OWED_BYTES_MAX {
         return false
     }
@@ -391,71 +391,50 @@ fn turn_edits_fit(db: Db) -> bool {
 
 type TurnStreams = TurnWritten(pages.PageTree, u64) | TurnOwed(OwedTurn)
 
-// Everything a deferred turn allocates. Installing it cannot be refused.
+// Everything a deferred turn allocates. Installing it cannot be refused. Without a
+// `fresh` set, main's last run already has the room.
 type OwedTurn {
-    owed: Arc[pages.OwedStreams],
-    run: Arc[pages.StreamRun],
-    spare: TurnStreamPool
+    fresh: Option[Arc[pages.OwedStreams]],
+    mark: u64
+}
+
+// A follower's capture shares main's owed streams, so its turn starts a new run.
+fn reserve_owed_turn(mut db: Db) -> Result[bool, Error] {
+    let BatchActive(active) = view db.turn_batch else {
+        return Ok(false)
+    }
+    let count = list.len(active.streams.stream_edits)
+    if count == 0u64 || active.followers == FollowersDirty {
+        return Ok(false)
+    }
+    types.capacity(pages.reserve_main_owed(mut db.holders, count))
 }
 
 fn prepare_owed_turn(
     tb: TurnStreamIndex,
     main: pages.Roots,
     stamp: u64,
+    reserved: bool,
 ) -> Result[OwedTurn, Error] {
-    let count = list.len(tb.stream_edits)
-    let prior = view main.owed
-    let (runs, rows, held) = match prior {
-        Some(owed) => (list.len(owed.runs), owed.rows, owed.bytes),
-        None => (0u64, 0u64, 0u64),
+    let mark = catalog.stamp_after(stamp)?
+    let fresh = if reserved {
+        None
+    } else {
+        Some(arc.new(pages.extend_owed(main.owed, list.len(tb.stream_edits))))
     }
-    let mut shared: List[Arc[pages.StreamRun]] = list.with_capacity(runs + 1u64)
-    if let Some(owed) = prior {
-        for run in owed.runs {
-            list.push(mut shared, arc.share(run))
-        }
-    }
-    Ok(OwedTurn(
-        owed: arc
-            .new(pages.OwedStreams(
-            runs: take shared,
-            rows: rows + count,
-            bytes: held + pages.stream_run_bytes(tb.stream_edits, tb.stream_order),
-            mark: catalog.stamp_after(stamp)?,
-        )),
-        run: arc.new(pages.StreamRun(edits: list.new(), order: list.new())),
-        spare: TurnStreamPool(edits: list.with_capacity(count), order: list.with_capacity(count)),
-    ))
+    Ok(OwedTurn(fresh: take fresh, mark))
 }
 
 fn install_owed_turn(mut db: Db, take turn: OwedTurn) {
-    let OwedTurn(owed: take fresh, run: take empty, spare: take spare) = take turn
-    let TurnStreamPool(edits: take spare_edits, order: take spare_order) = take spare
-    let mut filled = match db.turn_batch {
-        BatchActive(
-            mut active,
-        ) => Some(pages.StreamRun(
-            edits: replace(mut active.streams.stream_edits, take spare_edits),
-            order: replace(mut active.streams.stream_order, take spare_order),
-        )),
+    let OwedTurn(fresh: take fresh, mark) = take turn
+    let mut edits = match db.turn_batch {
+        BatchActive(mut active) => replace(mut active.streams.stream_edits, list.new()),
         BatchIdle(_) => fail("store: active batch lost during flush"),
     }
-    let mut run = take empty
-    option.unwrap(arc.with_unique(
-        mut run,
-        scoped fn(mut held: pages.StreamRun) {
-            held = option.unwrap(replace(mut filled, None))
-        },
-    ))
-    let mut sealed = Some(take run)
-    let mut owed = take fresh
-    option.unwrap(arc.with_unique(
-        mut owed,
-        scoped fn(mut held: pages.OwedStreams) {
-            list.push(mut held.runs, option.unwrap(replace(mut sealed, None)))
-        },
-    ))
-    pages.owe_streams(mut db.holders, take owed)
+    pages.owe_streams(mut db.holders, take fresh, mut edits, mark)
+    if let BatchActive(mut active) = db.turn_batch {
+        active.streams.stream_edits = take edits
+    }
 }
 
 fn publish_owed(mut publication: CommitPublication, roots: pages.Roots) {
@@ -481,6 +460,7 @@ fn close_turn_batch(
     run_relief: bool,
     owe: bool,
 ) -> Result[(), Error] waits {
+    let reserved = owe && reserve_owed_turn(mut db)?
     let BatchActive(active) = view db.turn_batch else {
         return Ok(())
     }
@@ -494,12 +474,12 @@ fn close_turn_batch(
                     let main = pages.holder_heads(db.holders)[0u64].roots
                     let issued = pages.holder_next_node(db.holders)
                     if owe && !list.is_empty(active.streams.stream_edits) {
-                        let turn = prepare_owed_turn(active.streams, main, issued)?
+                        let turn = prepare_owed_turn(active.streams, main, issued, reserved)?
                         let publication = prepare_turn_follower(
                             db,
                             active.followers,
                             main.streams,
-                            turn.owed.mark,
+                            turn.mark,
                         )
                         return Ok((TurnOwed(take turn), take publication))
                     }
@@ -606,7 +586,8 @@ fn visit_turn_edit(
     i: u64,
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    pages.visit_stream_edit(tb.stream_edits[tb.stream_order[i]], visit)
+    let edit = view tb.stream_edits[tb.stream_order[i]]
+    pages.visit_stream_edit(edit.key, edit.value, visit)
 }
 
 // The reducer borrows the turn's final edits. A refused flush leaves the turn in place.
@@ -1469,6 +1450,7 @@ fn end_ordered_in_turn(
     take res
 }
 
+/// Serve one ordered call in the open turn, or in a turn of its own.
 pub fn serve_ordered_in_turn(
     mut db: Db,
     owner: QueueOwner,
@@ -1482,14 +1464,42 @@ pub fn serve_ordered_in_turn(
     if has_tend_flight(db) {
         settle_writer_cut(mut db, 0) ?=> |take problem| Before(take problem, None)
     }
-    let wall = if let BatchActive(active) = view db.turn_batch {
-        active.wall_ms
-    } else {
-        serve_before(journal_poll(mut db))?
-        serve_before(healthy(db))?
-        collect_released_streams(mut db)
-        host.wall_ms(db.clock)
+    let open = match view db.turn_batch {
+        BatchActive(active) => Some(active.wall_ms),
+        BatchIdle(_) => None,
     }
+    if let Some(wall) = open {
+        return serve_ordered_at(mut db, owner, p, digest, entry, reply_max, plan, wall, body)
+    }
+    let wall = serve_before(begin_turn_batch(mut db))?
+    if !turn_batch_active(db) {
+        serve_before(settle_streams(mut db))?
+    }
+    let served = serve_ordered_at(mut db, owner, p, digest, entry, reply_max, plan, wall, body)
+    let ended = end_turn_batch(mut db)
+    if let Ok(TurnCommitted(..)) = view served {
+        serve_after(take ended)?
+        return take served
+    }
+    if let Ok(TurnKept(..)) = view served {
+        serve_after(take ended)?
+        return take served
+    }
+    serve_before(take ended)?
+    take served
+}
+
+fn serve_ordered_at(
+    mut db: Db,
+    owner: QueueOwner,
+    p: u64,
+    digest: RequestDigest,
+    entry: Bytes,
+    reply_max: u64,
+    plan: Plan,
+    wall: u64,
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
+) -> Result[TurnOrderedResult, ServeError] waits {
     let Some(live) = current_live_queue(db, owner) else {
         return Ok(TurnLost)
     }
