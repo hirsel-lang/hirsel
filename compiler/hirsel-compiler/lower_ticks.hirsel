@@ -289,7 +289,83 @@ fn stays_inline(b: ir.Body, i: u64) -> bool {
     machine.pack_call(b, i) != None && ir.fail_of(b, b.insts[i]) == None
 }
 
-// Whether nothing but its ticks can reach the runtime from inside the loop.
+// A copy shares a way out with no arguments by the steps taken and destination
+// (settled_way and leaving_block). A held counter has no fixed count at a block.
+type StepExits {
+    count: u64,
+    shared: List[(u64, u64)],
+    edges: List[u64]
+}
+
+fn step_exits() -> StepExits {
+    StepExits(count: 0, shared: ir.empty_list(), edges: ir.empty_list())
+}
+
+fn step_exit(mut exits: StepExits, taken: u64, to: u64) -> bool {
+    if taken != PR_NONE {
+        if list.contains(exits.shared, (taken, to)) {
+            return true
+        }
+        ir.push(mut exits.shared, (taken, to))
+    }
+    exits.count += 1
+    exits.count <= STEP_EXITS
+}
+
+// Count ticks only where nothing else reaches the runtime.
+fn block_steps(b: ir.Body, q: Turning, t: u64, before: u64, mut exits: StepExits) -> Option[u64] {
+    let mut count = 0u64
+    let mut taken = before
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if step_tick(b, i) {
+            count += 1
+            if before != PR_NONE {
+                taken += 1
+            }
+            continue
+        }
+        match b.insts[i] {
+            ir.Call(..) if !stays_inline(b, i) => return None,
+            ir.Drop(..) | ir.Tick(..) => return None,
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Call(..) => {}
+        }
+        if let Some(to) = ir.fail_of(b, b.insts[i]) {
+            if !step_exit(mut exits, taken, int.widen(to.id)) {
+                return None
+            }
+        }
+    }
+    ir.clear(mut exits.edges)
+    rw_term_edges(b, t, mut exits.edges)
+    if list.is_empty(exits.edges) {
+        return None
+    }
+    for i in 0u64 .. list.len(exits.edges) {
+        let edge = b.edges[exits.edges[i]]
+        let to: u64 = int.widen(edge.target.id)
+        if !q.inside[to] {
+            // The head hands the count back to the original loop through its own block.
+            let share = if t == q.head || edge.args.len != 0 {
+                PR_NONE
+            } else {
+                taken
+            }
+            if !step_exit(mut exits, share, to) {
+                return None
+            }
+        }
+    }
+    Some(count)
+}
+
 fn holds_steps(b: ir.Body, q: Turning, owner: List[u64]) -> bool {
     // A direct packed tick already takes just a decrement and branch. Keep
     // the counter in a register only on a simple turn with one carried word.
@@ -298,49 +374,20 @@ fn holds_steps(b: ir.Body, q: Turning, owner: List[u64]) -> bool {
         return false
     }
     let mut count = 0u64
-    let mut exits = 0u64
-    let mut edges: List[u64] = ir.empty_list()
+    let mut exits = step_exits()
     for t in q.blocks {
-        if !list.is_empty(owner) && owner[t] != PR_NONE {
+        if owner[t] != PR_NONE {
             count += 1
             continue
         }
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if step_tick(b, i) {
-                count += 1
-                continue
-            }
-            match b.insts[i] {
-                ir.Call(..) if !stays_inline(b, i) => return false,
-                ir.Drop(..) | ir.Tick(..) => return false,
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(..)
-                    | ir.Compare(..)
-                    | ir.Place(..)
-                    | ir.Read(..)
-                    | ir.Locate(..)
-                    | ir.Store(..)
-                    | ir.Call(..) => {}
-            }
-            if ir.fail_of(b, b.insts[i]) != None {
-                exits += 1
-            }
-        }
-        ir.clear(mut edges)
-        rw_term_edges(b, t, mut edges)
-        if list.is_empty(edges) {
+        let Some(n) = block_steps(b, q, t, PR_NONE, mut exits) else {
             return false
         }
-        for e in edges {
-            if !q.inside[int.widen(b.edges[e].target.id)] {
-                exits += 1
-            }
-        }
+        count += n
     }
     // One direct decrement per turn is cheaper than carrying another loop
     // parameter and flushing it on exit.
-    count != 0 && (b.task_base != 0 || count > 1) && exits <= STEP_EXITS
+    count != 0 && (b.task_base != 0 || count > 1)
 }
 
 fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking) {
@@ -525,12 +572,13 @@ fn turn_steps(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> Option[TurnSteps
     let FixedStep(step) = c.step else {
         return None
     }
-    if step & (step - 1) != 0 || !holds_steps(b, q, []) {
+    if step & (step - 1) != 0 {
         return None
     }
     let mut before: List[u64] = ir.empty_list()
     ir.fill(mut before, list.len(b.blocks), PR_NONE)
     let mut after = clone(before)
+    let mut exits = step_exits()
     before[q.head] = 0
     for t in q.blocks {
         if t != q.head {
@@ -541,13 +589,8 @@ fn turn_steps(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> Option[TurnSteps
                 before[t] = after[p]
             }
         }
-        let mut taken = before[t]
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if is_tick(b, i) {
-                taken += 1
-            }
-        }
-        after[t] = taken
+        let count = block_steps(b, q, t, before[t], mut exits)?
+        after[t] = before[t] + count
     }
     let mut each = 0u64
     for e in q.back {
