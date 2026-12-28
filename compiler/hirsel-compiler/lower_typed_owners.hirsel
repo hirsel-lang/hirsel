@@ -635,7 +635,9 @@ fn native_keeps_temps(
     if v.guard == check.NONE {
         types.owns(m, c.tys, c.field_ty, t, 0) || native_borrows_temp(m, c.tys, t)
     } else {
-        native_borrows_temp(m, c.tys, t) || split_parts(w, v.id) != None
+        native_borrows_temp(m, c.tys, t)
+            || split_parts(w, v.id) != None
+            || ir.map_contains(w.lent_joins, v.id)
     }
 }
 
@@ -649,15 +651,98 @@ fn native_settle(
     mark: u64,
 ) {
     let end = list.len(w.owned_text)
-    if w.terminated
-        || v.guard != NATIVE_TEMP
-        || end < mark + 2
-        || w.owned_text[end - 1] != v.id
-        || native_keeps_temps(m, c, w, t, v) {
+    if w.terminated || end <= mark || native_keeps_temps(m, c, w, t, v) {
         return
     }
-    for k in mark .. end - 1 {
+    let stop = if v.guard == NATIVE_TEMP && w.owned_text[end - 1] == v.id {
+        end - 1
+    } else if v.guard == check.NONE {
+        end
+    } else {
+        return
+    }
+    for k in mark .. stop {
         bind_row(mut w.settled, w.owned_text[k], ENDING)
+    }
+}
+
+fn native_anchored_args(
+    m: source.syntax.Module,
+    c: check.Checked,
+    kind: u8,
+    target: u32,
+    t: u32,
+) -> Option[List[u64]] {
+    if kind == check.FUNCTION && int.widen(target) < list.len(m.functions) {
+        let params = anchor_params(m, target)
+        if !list.is_empty(params) || !native_borrows_temp(m, c.tys, t) {
+            return Some(params)
+        }
+        let def = view m.functions[int.widen(target)]
+        if let Some(result) = def.result && check.compact_carrier(m, def.unit, result) != None {
+            return None
+        }
+        return Some(params)
+    }
+    if kind == check.LIST_GET
+        || kind == check.LIST_SLICE
+        || kind == check.MAP_GET
+        || kind == check.MAP_CALL && target == check.MAP_OP_GET
+        || kind == check.COLUMNS_GET
+        || kind == check.STRING_SLICE
+        || kind == check.SPLIT_BYTE
+        || kind == check.NEXT_LINE
+        || kind == check.RSPLIT_BYTE
+        || kind == check.INLINE_AS_LIST
+        || kind == check.INLINE_VIEW
+        || kind == check.VIEW_UTF8
+        || kind == check.UNWRAP_VIEW
+        || kind == check.UNWRAP
+        || kind == check.ARGS_GET
+        || kind == check.TEXT_AS_STRING
+        || kind == check.LOCAL_TEXT
+        || kind == check.HOST_NAME_VIEW
+        || kind == check.COMPACT_ENTRY
+        || kind == check.COMPACT_TEXT
+        || kind == check.COMPACT_DATA
+        || kind == check.SAME_WORDS {
+        return Some([0u64])
+    }
+    if kind == check.RECORD || kind == check.UNWRAP_OR {
+        return None
+    }
+    if !native_borrows_temp(m, c.tys, t) {
+        return Some(ir.empty_list())
+    }
+    None
+}
+
+fn native_note_arg(
+    w: Writer,
+    anchors: Option[List[u64]],
+    prev: Option[(u64, u64)],
+    mut unanchored: List[u32],
+) {
+    let (Some(kept), Some((k, start))) = (anchors, prev) else {
+        return
+    }
+    if list.contains(kept, k) {
+        return
+    }
+    let now = list.len(w.owned_text)
+    if start < now {
+        for idx in start .. now {
+            ir.push(mut unanchored, w.owned_text[idx])
+        }
+    }
+}
+
+fn native_end_unanchored(mut w: Writer, unanchored: List[u32]) {
+    if w.terminated {
+        return
+    }
+    for owner in unanchored {
+        bind_row(mut w.settled, owner, ENDING)
     }
 }
 
@@ -756,6 +841,7 @@ fn native_guard_kept(
     mut kept: List[u32],
     mut guards: List[u32],
 ) -> Result[(), Issue] {
+    native_drop_ending(mut w, mark, list.len(w.owned_text))
     let mut items: List[u32] = ir.empty_list()
     for k in mark .. list.len(w.owned_text) {
         ir.push(mut items, w.owned_text[k])
@@ -1529,6 +1615,7 @@ fn native_block(
         let end = list.len(w.owned_text)
         if end > mark && w.owned_text[end - 1] == result.id {
             if keeps && end > tail_mark + 1 {
+                native_drop_ending(mut w, tail_mark, end - 1)
                 let kept = native_drop_under(mut w, mark, tail_mark)
                 for item in kept {
                     ir.push(mut w.owned_text, item)
@@ -1562,6 +1649,7 @@ fn native_block(
     }
     if !w.terminated && list.len(w.owned_text) > tail_mark {
         if keeps {
+            native_drop_ending(mut w, tail_mark, list.len(w.owned_text))
             let kept = native_drop_under(mut w, mark, tail_mark)
             for item in kept {
                 ir.push(mut w.owned_text, item)
@@ -1807,6 +1895,7 @@ fn native_apply(
     }
     let modes = types.callable_modes(c.tys, ft)
     let callee = native_eval(m, c, ids, mut w, f)?
+    let args_mark = list.len(w.owned_text)
     let mut writebacks: List[u32] = []
     let mut operands: List[
         source.closed_ops.CallArg,
@@ -1871,6 +1960,12 @@ fn native_apply(
     for v in moves {
         native_move(mut w, v)?
     }
+    let mut unanchored: List[u32] = ir.empty_list()
+    if args_mark < list.len(w.owned_text) {
+        for idx in args_mark .. list.len(w.owned_text) {
+            ir.push(mut unanchored, w.owned_text[idx])
+        }
+    }
     let result = native_op(
         c,
         ids,
@@ -1886,6 +1981,8 @@ fn native_apply(
     }
     if t == types.NEVER {
         emit_term(mut w, source.closed_ops.Unreachable)
+    } else {
+        native_end_unanchored(mut w, unanchored)
     }
     Ok(result)
 }
@@ -2151,11 +2248,17 @@ fn native_invoke(
     let mut operands: List[source.closed_ops.CallArg] = ir.empty_list()
     let mut moves: List[NativeValue] = ir.empty_list()
     let mut numbers: List[u32] = ir.empty_list()
+    let anchored_args = native_anchored_args(m, c, kind, target, t)
+    let mut unanchored: List[u32] = ir.empty_list()
+    let mut prev_arg: Option[(u64, u64)] = None
     let mut first = types.NO_TYPE
     let mut modes: Bytes = []
     for j in check.low(args) .. check.high(args) {
+        native_note_arg(w, anchored_args, prev_arg, mut unanchored)
         let k = j - check.low(args)
+        prev_arg = Some((k, list.len(w.owned_text)))
         if kind == check.ASSERT && k == 1 {
+            prev_arg = None
             break
         }
         let a = m.args[j]
@@ -2450,6 +2553,7 @@ fn native_invoke(
             }
         }
     }
+    native_note_arg(w, anchored_args, prev_arg, mut unanchored)
     if numeric_member(kind) {
         let result = if kind == check.TRUNCATE {
             convert_format_word(mut w, numbers[0], t, 1)?
@@ -2465,10 +2569,12 @@ fn native_invoke(
         } else {
             scalar_operands(c, ids, mut w, kind, target, t, numbers, check.NONE)?
         }
+        native_end_unanchored(mut w, unanchored)
         return Ok(native_read(result))
     }
     if kind == check.REPLACE {
         if empty_type(t) {
+            native_end_unanchored(mut w, unanchored)
             return Ok(native_read(check.NONE))
         }
         let Some(layout) = declared(c, ids, t) else {
@@ -2480,6 +2586,7 @@ fn native_invoke(
             for place in writebacks {
                 native_repack(mut w, place)
             }
+            native_end_unanchored(mut w, unanchored)
             return Ok(native_read(prior))
         }
         let at = operands[0].id
@@ -2497,11 +2604,13 @@ fn native_invoke(
         for v in moves {
             native_transfer(mut w, v, checkpoint)?
         }
+        native_end_unanchored(mut w, unanchored)
         let ptr = address_of(mut w, prior, layout.row)
         return native_result(m, c, ids, mut w, t, ptr)
     }
     if kind == check.DROP {
         if !types.owns(m, c.tys, c.field_ty, first, 0) {
+            native_end_unanchored(mut w, unanchored)
             return Ok(native_read(check.NONE))
         }
         let Some(layout) = declared(c, ids, first) else {
@@ -2512,6 +2621,7 @@ fn native_invoke(
         }
         let edge = scoped_failure(mut w, layout.row)
         emit_inst(mut w, source.closed_ops.Drop(operands[0].id, layout.row, edge))
+        native_end_unanchored(mut w, unanchored)
         return Ok(native_read(check.NONE))
     }
     if kind == check.ASSERT || kind == check.FAIL {
@@ -2541,6 +2651,7 @@ fn native_invoke(
         } else {
             raise(mut w, source.closed_ops.RaiseAssert(operands[0].id))
         }
+        native_end_unanchored(mut w, unanchored)
         return Ok(native_read(check.NONE))
     }
     if direct {
@@ -2597,6 +2708,7 @@ fn native_invoke(
         for place in writebacks {
             native_repack(mut w, place)
         }
+        native_end_unanchored(mut w, unanchored)
         if payload {
             return Ok(native_read(ret))
         }
@@ -2713,10 +2825,13 @@ fn native_invoke(
                 unwind,
             ),
         )
+        native_end_unanchored(mut w, unanchored)
         return Ok(native_read(start))
     }
     if kind == check.LIST_GET && ir.map_contains(ids.given_views, x.index) {
-        return native_op(c, ids, mut w, NATIVE_MEMBER, x.index, types.U64, take operands, false)
+        let got = native_op(c, ids, mut w, NATIVE_MEMBER, x.index, types.U64, take operands, false)?
+        native_end_unanchored(mut w, unanchored)
+        return Ok(got)
     }
     if kind == check.SAME_WORDS && octets(c, t) && operands[0].is_place {
         let source_at = check.arg(m, args, 0).value
@@ -2738,6 +2853,7 @@ fn native_invoke(
                 }
                 let ptr = address_of(mut w, operands[0].id, held.row)
                 let at = declared_place(mut w, 1, ptr, layout.row)
+                native_end_unanchored(mut w, unanchored)
                 return Ok(native_read(address_of(mut w, at, layout.row)))
             }
         }
@@ -2774,6 +2890,7 @@ fn native_invoke(
     for v in moves {
         native_move(mut w, v)?
     }
+    native_end_unanchored(mut w, unanchored)
     Ok(result)
 }
 
@@ -3257,6 +3374,7 @@ fn native_yield(
         }
     }
     if keeps && list.len(w.owned_text) > val_mark {
+        native_drop_ending(mut w, val_mark, list.len(w.owned_text))
         let mut kept: List[u32] = ir.empty_list()
         for j in val_mark .. list.len(w.owned_text) {
             ir.push(mut kept, w.owned_text[j])

@@ -533,10 +533,15 @@ fn native_fields(
                 }
             }
         } else {
-            if deferred {
-                ir.push(mut stores, source.closed_ops.Store(at, v.id))
+            let value = if actual != ty {
+                native_contents(c, ids, mut w, actual, v.id, ty)?.id
             } else {
-                write(mut w, at, v.id)
+                v.id
+            }
+            if deferred {
+                ir.push(mut stores, source.closed_ops.Store(at, value))
+            } else {
+                write(mut w, at, value)
             }
         }
     }
@@ -803,6 +808,36 @@ fn native_takes_pattern(
     fresh: bool,
 ) -> bool {
     native_takes_part(m, c, ids, p, fresh, false)
+}
+
+fn native_opens_resource(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+) -> bool {
+    let i: u64 = int.widen(p.index)
+    if c.pat_kind[i] == patterns.P_RECORD {
+        if let types.RecordOf(
+            r,
+        ) = c.tys[int.widen(c.pat_ty[i])] && m.records[int.widen(r)].is_resource {
+            return true
+        }
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        source.syntax.Wild(..)
+            | source.syntax.Bind(..)
+            | source.syntax.Scalar(..)
+            | source.syntax.ScalarRange(..)
+            | source.syntax.Alt(..) => return false,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        if native_opens_resource(m, c, m.pat_fields[k].pattern) {
+            return true
+        }
+    }
+    false
 }
 
 fn native_takes_part(
@@ -1114,6 +1149,7 @@ fn native_loan_result(
         return Error(Layout(ty))
     }
     let at = native_home(mut w, out, layout.row)
+    ir.map_insert(mut w.lent_joins, out, true)
     track_guarded(mut w, check.NONE, out, at, layout.row, guard)
     Ok(NativeValue(id: out, guard: guard))
 }
@@ -1224,6 +1260,9 @@ fn native_arms_take(
     arms: source.syntax.Range,
 ) -> bool {
     for k in check.low(arms) .. check.high(arms) {
+        if native_takes_pattern(m, c, ids, m.arms[k].pattern, false) {
+            return true
+        }
         let mut locals: List[u32] = ir.empty_list()
         patterns.bound(m, c, m.arms[k].pattern, mut locals)
         for id in locals {
@@ -1247,9 +1286,12 @@ fn native_subject(
     borrow: bool,
     taken: bool,
 ) -> Result[NativeValue, Issue] {
+    if !taken {
+        return native_value(m, c, ids, mut w, x, borrow)
+    }
     let Some((base, parent)) = native_projected_match(m, c, x) else {
         let v = native_value(m, c, ids, mut w, x, borrow)?
-        if !taken || w.terminated || v.guard != check.NONE || !native_constant_part(m, c, x) {
+        if w.terminated || v.guard != check.NONE || !native_constant_part(m, c, x) {
             return Ok(v)
         }
         // The storage of a constant is static, so a name that takes a part of it owns a
@@ -1402,7 +1444,7 @@ fn native_take_mixed(
         }
         if let Some(v) = owner && native_takes_pattern(m, c, ids, part, true) {
             native_move(mut w, v)?
-            native_take_parts(m, c, ids, mut w, part, value, body, KeepRest)?
+            native_take_parts(m, c, ids, mut w, part, value, body, KeepRest, true)?
         } else {
             native_bind_pattern(m, c, ids, mut w, part, value, 0, false)?
         }
@@ -1514,7 +1556,7 @@ fn native_borrows_temp(m: source.syntax.Module, tys: List[types.TypeRow], t: u32
         return true
     }
     match tys[int.widen(t)] {
-        types.OptionViewOf(..) => true,
+        types.OptionViewOf(..) | types.CompactRef(..) => true,
         types.CallableOf(..) => types.scoped_callable(tys, t),
         types.OptionOf(inner) => native_borrows_temp(m, tys, inner),
         types.ResultOf(ok: o, err: e) => {
@@ -1539,7 +1581,6 @@ fn native_borrows_temp(m: source.syntax.Module, tys: List[types.TypeRow], t: u32
             | types.SharedOf(..)
             | types.RegionParam
             | types.Stream(..)
-            | types.CompactRef(..)
             | types.CellOf(..)
             | types.BoxOf(..)
             | types.ArcOf(..)
@@ -1670,7 +1711,9 @@ fn native_match(
     let init_pos = list.len(w.blocks[init_block].insts)
     let init_site = w.site
     let mark = list.len(w.owned_text)
+    let projected = native_projected_match(m, c, subject) != None
     let fresh = v.guard != check.NONE && mark > before && w.owned_text[mark - 1] == v.id
+    let opening = fresh && !projected
     let floor = if fresh {
         mark - 1
     } else {
@@ -1718,8 +1761,8 @@ fn native_match(
             && v.guard != check.NONE
             && (
                 mapper
-                    || fresh && destructure && c.pat_kind[int.widen(p.index)] == patterns.P_RECORD
-                    || native_takes_pattern(m, c, ids, p, fresh)
+                    || opening && destructure && c.pat_kind[int.widen(p.index)] == patterns.P_RECORD
+                    || native_takes_pattern(m, c, ids, p, opening)
             )
         if taking && v.guard == NATIVE_TEMP && !fresh {
             return Error(Expression(x.index))
@@ -1790,7 +1833,7 @@ fn native_match(
                     bind(mut w, key, value)
                     let _ = native_held(mut w, value, at, row)?
                 } else {
-                    native_take_parts(m, c, ids, mut w, part, value, arm.body, KeepRest)?
+                    native_take_parts(m, c, ids, mut w, part, value, arm.body, KeepRest, opening)?
                 }
             }
         } else {
@@ -1883,6 +1926,7 @@ fn native_match(
                 } else {
                     KeepRest
                 },
+                opening,
             )?
         } else if !list.is_empty(mixed) {
             if arm.guard != None {
@@ -1959,7 +2003,14 @@ fn native_match(
                 owns = split_owner || owned
             }
             joined = true
+            let keep_match = check.spelled(m, tok, "match")
             let keeps = native_keeps_temps(m, c, w, t, result)
+            let keep_subject = keep_match
+                && !statement
+                && fresh
+                && !popped_v
+                && list.len(w.owned_text) > arm_floor
+                && w.owned_text[arm_floor] == v.id
             let end = list.len(w.owned_text)
             // A release that fails before the arm ends still releases its result.
             let pending = keeps
@@ -1971,7 +2022,15 @@ fn native_match(
             if result.guard != check.NONE {
                 split_owner = split_owner || split_parts(w, result.id) != None
                 if !keeps {
-                    native_finish_value(mut w, arm_floor, result)?
+                    native_finish_value(
+                        mut w,
+                        if keep_subject {
+                            arm_mark
+                        } else {
+                            arm_floor
+                        },
+                        result,
+                    )?
                 } else if !pending {
                     native_transfer(mut w, result, arm_floor)?
                 }
@@ -1989,14 +2048,19 @@ fn native_match(
                     if w.addresses[int.widen(home)].base_kind != 0 {
                         return Error(Unbound(v.id))
                     }
+                    let live = if v.guard == NATIVE_TEMP {
+                        literal(mut w, types.BOOL, 1)?
+                    } else {
+                        read(mut w, v.guard, types.BOOL)?
+                    }
                     if kept_v_guard == check.NONE {
-                        let flag = owner_guard(mut w, 1)?
+                        let flag = slot(mut w, types.BOOL)?
+                        write(mut w, flag, live)
                         kept_v_guard = flag
                         ir.push(mut kept, v.id)
                         ir.push(mut kept_guards, flag)
                     } else {
-                        let one = literal(mut w, types.BOOL, 1)?
-                        write(mut w, kept_v_guard, one)
+                        write(mut w, kept_v_guard, live)
                     }
                     if list.len(w.owned_text) > arm_mark {
                         native_guard_kept(mut w, arm_mark, mut kept, mut kept_guards)?
@@ -2004,6 +2068,7 @@ fn native_match(
                     ir.truncate(mut w.owned_text, arm_floor)
                 } else if arm_mark > arm_floor {
                     if list.len(w.owned_text) > arm_mark {
+                        native_drop_ending(mut w, arm_mark, list.len(w.owned_text))
                         let mut arm_kept = native_drop_under(mut w, arm_floor, arm_mark)
                         if pending {
                             let _ = ir.pop(mut arm_kept)
@@ -2015,6 +2080,26 @@ fn native_match(
                 } else if list.len(w.owned_text) > arm_floor {
                     native_guard_kept(mut w, arm_floor, mut kept, mut kept_guards)?
                 }
+            } else if keep_subject {
+                kept_subject = true
+                if result.guard == check.NONE {
+                    native_finish(mut w, arm_mark)
+                }
+                let live = if v.guard == NATIVE_TEMP {
+                    literal(mut w, types.BOOL, 1)?
+                } else {
+                    read(mut w, v.guard, types.BOOL)?
+                }
+                if kept_v_guard == check.NONE {
+                    let flag = slot(mut w, types.BOOL)?
+                    write(mut w, flag, live)
+                    kept_v_guard = flag
+                    ir.push(mut kept, v.id)
+                    ir.push(mut kept_guards, flag)
+                } else {
+                    write(mut w, kept_v_guard, live)
+                }
+                ir.truncate(mut w.owned_text, arm_floor)
             } else if result.guard == check.NONE {
                 native_finish(mut w, arm_floor)
             }
@@ -2040,7 +2125,7 @@ fn native_match(
     if kept_v_guard != check.NONE {
         bind_row(mut w.move_guards, v.id, kept_v_guard)
     }
-    if !statement && !kept_subject {
+    if !statement && !kept_subject && !check.spelled(m, tok, "match") {
         native_finish(mut w, before)
     }
     if !w.terminated {
@@ -2325,7 +2410,7 @@ fn native_each(
     let outer = w.iteration
     let held = list.len(w.owned_text)
     if consuming {
-        native_take_parts(m, c, ids, mut w, p, el, body, KeepRest)?
+        native_take_parts(m, c, ids, mut w, p, el, body, KeepRest, true)?
     } else {
         native_bind_pattern(m, c, ids, mut w, p, el, 0, false)?
     }
@@ -3111,6 +3196,7 @@ fn native_take_parts(
     value: u32,
     body: source.syntax.ExprId,
     release_rest: NativeRest,
+    opening: bool,
 ) -> Result[(), Issue] {
     let i: u64 = int.widen(p.index)
     let ty = c.pat_ty[i]
@@ -3159,7 +3245,7 @@ fn native_take_parts(
             let part = m.pat_fields[k].pattern
             let next = block(mut w)
             native_test(m, c, ids, mut w, part, native_read(value), next, body)?
-            native_take_parts(m, c, ids, mut w, part, value, body, DropRest)?
+            native_take_parts(m, c, ids, mut w, part, value, body, DropRest, false)?
             native_finish(mut w, mark)
             jump(mut w, done)
             start(mut w, next, 0)
@@ -3276,7 +3362,8 @@ fn native_take_parts(
                     continue
                 }
                 let part = m.pat_fields[j].pattern
-                if !pattern_has_bindings(m, c, part) {
+                if !pattern_has_bindings(m, c, part)
+                    && !(opening && native_opens_resource(m, c, part)) {
                     break
                 }
                 let v = get_field(c, ids, mut w, at, arm, ir.narrow(k), child)?
@@ -3285,7 +3372,7 @@ fn native_take_parts(
                 } else {
                     v
                 }
-                native_take_parts(m, c, ids, mut w, part, saved, body, release_rest)?
+                native_take_parts(m, c, ids, mut w, part, saved, body, release_rest, opening)?
                 bound = true
                 break
             }
@@ -3332,7 +3419,7 @@ fn native_take_parts(
                 if types.lent_slot(c.tys, child) || view_part(m, c, ty, arm, ir.narrow(k)) {
                     native_bind_pattern(m, c, ids, mut w, part, v, 0, false)?
                 } else {
-                    native_take_parts(m, c, ids, mut w, part, v, body, release_rest)?
+                    native_take_parts(m, c, ids, mut w, part, v, body, release_rest, opening)?
                 }
                 named = true
                 break

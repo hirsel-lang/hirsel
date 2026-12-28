@@ -3966,3 +3966,312 @@ fn cause_and_resource_list_reserve_calls_pass_six_arguments() {
     }
     assert(reserves >= 3, "expected cause/resource list_reserve calls, got \(reserves)")
 }
+
+@test
+fn projected_resource_match_runs_finalizer_and_whole_temporary_opens() -> Result[(), ()] {
+    let header =
+        #|resource type Item { out: Stdout, tag: String, id: u64 } drop(n) { let _ = stdout.write(n.out, n.tag) }
+        #|type Pair { a: Item, b: Item }
+        #|resource type Outer { out: Stdout, tag: String, inner: Item } drop(o) { let _ = stdout.write(o.out, o.tag) }
+        #|fn item(out: Stdout, tag: String, id: u64) -> Item {
+        #|    match Item(out: out, tag: clone(tag), id: id) {
+        #|        Ok(n) => n,
+        #|        Error(_) => core.fail("item"),
+        #|    }
+        #|}
+        #|fn paired(out: Stdout) -> Pair {
+        #|    Pair(a: item(out, "a", 1), b: item(out, "b", 2))
+        #|}
+        #|fn outer(out: Stdout) -> Outer {
+        #|    match Outer(out: out, tag: clone("o"), inner: item(out, "i", 5)) {
+        #|        Ok(o) => o,
+        #|        Error(_) => core.fail("outer"),
+        #|    }
+        #|}
+        #|
+    let cases = [
+        (
+            "projected bindingless",
+            "let hit = match paired(out).b { Item(id: 2, ..) => true, _ => false }\n    if hit { 1u64 } else { 0u64 }",
+            1u64,
+            "ba",
+        ),
+        ("projected scalar binding", "match paired(out).b { Item(id: id, ..) => id }", 2u64, "ba"),
+        (
+            "projected mixed bindingless and take",
+            "match paired(out).b { Item(id: 2, ..) => 2u64, h => { drop(take h)\n 9u64 } }",
+            2u64,
+            "ba",
+        ),
+        (
+            "projected mixed taking arm",
+            "match paired(out).b { Item(id: 9, ..) => 9u64, h => { let id = h.id\n drop(take h)\n id } }",
+            2u64,
+            "ba",
+        ),
+        (
+            "whole temporary with binding skips finalizer",
+            "match Some(item(out, \"a\", 5)) { Some(Item(id: id, ..)) => id, None => 0u64 }",
+            5u64,
+            "",
+        ),
+        (
+            "whole temporary bindingless skips finalizer",
+            "match item(out, \"a\", 5) { Item(id: 5, ..) => 5u64, _ => 0u64 }",
+            5u64,
+            "",
+        ),
+        (
+            "whole temporary nested resource bindingless skips both",
+            "match outer(out) { Outer(inner: Item(id: 5, ..), ..) => 5u64, _ => 0u64 }",
+            5u64,
+            "",
+        ),
+        (
+            "refuted whole temporary runs finalizer",
+            "match item(out, \"a\", 5) { Item(id: 9, ..) => 9u64, _ => 1u64 }",
+            1u64,
+            "a",
+        ),
+        (
+            "or pattern on whole temporary runs finalizer",
+            "match Some(item(out, \"a\", 5)) { Some(Item(id: 5, ..)) | None => 5u64, _ => 0u64 }",
+            5u64,
+            "a",
+        ),
+        (
+            "local match runs finalizer",
+            "let h = item(out, \"a\", 5)\n    match h { Item(id: id, ..) => id }",
+            5u64,
+            "a",
+        ),
+    ]
+    for (name, body, want, out) in cases {
+        let code = "\(header)fn main(out: Stdout) -> u64 waits {\n    \(body)\n}\n"
+        if !rn_gave(code, want, out) {
+            fail("projected_resource_match case failed: \(name)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn view_call_unanchored_temporaries_drop_before_body_and_anchored_after() -> Result[(), ()] {
+    let header =
+        #|resource type Item { out: Stdout, tag: String, id: u64 } drop(n) { let _ = stdout.write(n.out, n.tag) }
+        #|fn item(out: Stdout, tag: String, id: u64) -> Item {
+        #|    match Item(out: out, tag: clone(tag), id: id) {
+        #|        Ok(n) => n,
+        #|        Error(_) => core.fail("item"),
+        #|    }
+        #|}
+        #|fn mark(out: Stdout, tag: String) waits { let _ = stdout.write(out, tag) }
+        #|fn itself(a: Item) -> View[Item] in a { view a }
+        #|fn first(a: Item, b: Item, hit: bool) -> Option[View[Item]] in a {
+        #|    if hit { Some(view a) } else { None }
+        #|}
+        #|fn last(a: Item, b: Item, hit: bool) -> Option[View[Item]] in b {
+        #|    if hit { Some(view b) } else { None }
+        #|}
+        #|fn lent_beside(a: Item, b: Item, hit: bool) -> (View[Item], u64) in a {
+        #|    (view a, if hit { 1 } else { 0 })
+        #|}
+        #|fn told_lent(out: Stdout, by: Option[View[Item]]) waits {
+        #|    match by {
+        #|        Some(_) => mark(out, "3"),
+        #|        None => mark(out, "2"),
+        #|    }
+        #|}
+        #|fn sought(out: Stdout, hit: bool) -> Option[u64] waits {
+        #|    let k = first(itself(item(out, "1", 1)), item(out, "4", 4), hit)?
+        #|    mark(out, "3")
+        #|    Some(k.id)
+        #|}
+        #|fn titled_item(out: Stdout, hit: bool) -> Result[Item, Item] {
+        #|    if hit { Ok(item(out, "1", 1)) } else { Error(item(out, "1", 1)) }
+        #|}
+        #|fn told_text(out: Stdout, text: String) -> u64 waits {
+        #|    if text == "1" {
+        #|        mark(out, "3")
+        #|        1
+        #|    } else {
+        #|        mark(out, "2")
+        #|        2
+        #|    }
+        #|}
+        #|fn told_u64(out: Stdout, n: u64) -> u64 waits {
+        #|    if n == 3 {
+        #|        mark(out, "3")
+        #|    } else {
+        #|        mark(out, "2")
+        #|    }
+        #|    n
+        #|}
+        #|
+    let cases = [
+        (
+            "let else hit",
+            "let Some(k) = first(item(out, \"1\", 1), item(out, \"4\", 4), true) else {\n        mark(out, \"2\")\n        return 0u64\n    }\n    mark(out, \"3\")\n    k.id",
+            1u64,
+            "431",
+        ),
+        (
+            "let else miss",
+            "let Some(k) = first(item(out, \"1\", 1), item(out, \"4\", 4), false) else {\n        mark(out, \"2\")\n        return 2u64\n    }\n    mark(out, \"3\")\n    k.id",
+            2u64,
+            "412",
+        ),
+        (
+            "if let first nested hit",
+            "if let Some(k) = first(itself(item(out, \"1\", 1)), item(out, \"4\", 4), true) {\n        mark(out, \"3\")\n        k.id\n    } else {\n        mark(out, \"2\")\n        0u64\n    }",
+            1u64,
+            "431",
+        ),
+        (
+            "if let last hit",
+            "if let Some(k) = last(item(out, \"4\", 4), item(out, \"1\", 1), true) {\n        mark(out, \"3\")\n        k.id\n    } else {\n        mark(out, \"2\")\n        0u64\n    }",
+            1u64,
+            "431",
+        ),
+        (
+            "if let last miss",
+            "if let Some(k) = last(item(out, \"4\", 4), item(out, \"1\", 1), false) {\n        mark(out, \"3\")\n    } else {\n        mark(out, \"2\")\n    }\n    2u64",
+            2u64,
+            "142",
+        ),
+        (
+            "match keeps both temps across arms hit",
+            "match first(item(out, \"1\", 1), item(out, \"4\", 4), true) {\n        Some(k) => {\n            mark(out, \"3\")\n            k.id\n        }\n        None => {\n            mark(out, \"2\")\n            0u64\n        }\n    }",
+            1u64,
+            "341",
+        ),
+        (
+            "match keeps both temps across arms miss",
+            "match first(item(out, \"1\", 1), item(out, \"4\", 4), false) {\n        Some(k) => {\n            mark(out, \"3\")\n            k.id\n        }\n        None => {\n            mark(out, \"2\")\n            0u64\n        }\n    }",
+            0u64,
+            "241",
+        ),
+        (
+            "break view call hit",
+            "told_lent(out, loop {\n        break first(item(out, \"1\", 1), item(out, \"4\", 4), true)\n    })\n    1u64",
+            1u64,
+            "431",
+        ),
+        (
+            "break view call miss",
+            "told_lent(out, loop {\n        break first(item(out, \"1\", 1), item(out, \"4\", 4), false)\n    })\n    1u64",
+            1u64,
+            "421",
+        ),
+        (
+            "tuple lent beside",
+            "let (k, n) = lent_beside(item(out, \"1\", 1), item(out, \"4\", 4), true)\n    mark(out, \"3\")\n    k.id + n",
+            2u64,
+            "431",
+        ),
+        (
+            "while let view call",
+            "let mut go = true\n    while let Some(k) = first(item(out, \"1\", 1), item(out, \"4\", 4), go) {\n        go = false\n        mark(out, \"3\")\n        let _ = k.id\n    }\n    mark(out, \"2\")\n    1u64",
+            1u64,
+            "431412",
+        ),
+        ("try view call hit", "let _ = sought(out, true)\n    1u64", 1u64, "431"),
+        (
+            "try view call miss",
+            "if sought(out, false) == None {\n        mark(out, \"2\")\n    }\n    1u64",
+            1u64,
+            "412",
+        ),
+        (
+            "if let borrowed field survives until outer call hit",
+            "told_text(out, if true {\n        if let Ok(p) = titled_item(out, true) {\n            p.tag\n        } else {\n            \"none\"\n        }\n    } else {\n        \"closed\"\n    })",
+            1u64,
+            "31",
+        ),
+        (
+            "if let borrowed field drops immediately on miss",
+            "told_text(out, if true {\n        if let Ok(p) = titled_item(out, false) {\n            p.tag\n        } else {\n            \"none\"\n        }\n    } else {\n        \"closed\"\n    })",
+            2u64,
+            "12",
+        ),
+        (
+            "match subject survives until enclosing call finishes hit",
+            "told_u64(out, match titled_item(out, true) {\n        Ok(_) => 3,\n        Error(p) => string.byte_len(p.tag) + 1,\n    })",
+            3u64,
+            "31",
+        ),
+        (
+            "match subject survives until enclosing call finishes miss",
+            "told_u64(out, match titled_item(out, false) {\n        Ok(_) => 3,\n        Error(p) => string.byte_len(p.tag) + 1,\n    })",
+            2u64,
+            "21",
+        ),
+    ]
+    for (name, body, want, out) in cases {
+        let code = "\(header)fn main(out: Stdout) -> u64 waits {\n    \(body)\n}\n"
+        if !rn_gave(code, want, out) {
+            fail("view_call_temp_order case failed: \(name)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn variant_constructor_derefs_holder_into_scalar_view_payload() -> Result[(), ()] {
+    let source =
+        #|fn some_arc(n: Arc[u64]) -> Option[View[u64]] in n { Some(view n) }
+        #|fn some_box(n: Box[u64]) -> Option[View[u64]] in n { Some(view n) }
+        #|fn some_rc(n: Rc[u64]) -> Option[View[u64]] in n { Some(view n) }
+        #|fn some_nested(n: Arc[Arc[u64]]) -> Option[View[u64]] in n { Some(view n) }
+        #|fn twice(n: View[u64]) -> u64 { n * 2 }
+        #|fn main() -> u64 {
+        #|    let a = match some_arc(arc.new(21)) { Some(n) => twice(n), None => 0 }
+        #|    let b = match some_box(box.new(10)) { Some(n) => twice(n), None => 0 }
+        #|    let c = match some_rc(rc.new(5)) { Some(n) => twice(n), None => 0 }
+        #|    let inner = arc.new(3u64)
+        #|    let outer = arc.new(take inner)
+        #|    let d = match some_nested(outer) { Some(n) => twice(n), None => 0 }
+        #|    if a == 42 && b == 20 && c == 10 && d == 6 { 42 } else { 1 }
+        #|}
+        #|
+    assert(rn_gave(source, 42, ""))
+    Ok(())
+}
+
+@test
+fn match_on_split_result_subject_preserves_conditional_error_guard() -> Result[(), ()] {
+    let source =
+        #|resource type Item { out: Stdout, tag: String, id: u64 } drop(n) {
+        #|    let _ = stdout.write(n.out, n.tag)
+        #|}
+        #|fn item(out: Stdout, tag: String, id: u64) -> Item {
+        #|    match Item(out: out, tag: string.from(tag), id: id) {
+        #|        Ok(take h) => h,
+        #|        Error(_) => fail("refused"),
+        #|    }
+        #|}
+        #|fn peek_at(all: List[Item], out: Stdout, n: u64, tag: String, id: u64) -> Result[View[Item], Item] in all {
+        #|    if n < list.len(all) { Ok(view all[n]) } else { Error(item(out, tag, id)) }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let all: List[Item] = [item(out, "a", 1), item(out, "b", 10)]
+        #|    let mut sum = 0u64
+        #|    for n in 0u64 .. 3 {
+        #|        sum += match peek_at(all, out, n, "e", 100) {
+        #|            Ok(h) => h.id,
+        #|            Error(e) => e.id,
+        #|        }
+        #|        sum += match peek_at(all, out, n, "f", 1000) {
+        #|            Ok(h) => h.id,
+        #|            Error(take e) => {
+        #|                let own = take e
+        #|                own.id
+        #|            }
+        #|        }
+        #|    }
+        #|    sum
+        #|}
+        #|
+    assert(rn_gave(source, 1122, "efab"))
+    Ok(())
+}
