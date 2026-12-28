@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "plan_head.h"
+#include "../../../../runtime/hirsel-direct-shells/tests/protected.h"
 
 enum {
     SLOTS = PLAN_ROWS * 8,
@@ -116,6 +119,237 @@ static void expect(const uint64_t *head, const uint32_t *fixes, size_t nf, uint6
     exit(1);
 }
 
+// The text of an image with one secret fn. It runs at any address, calls the worker through its
+// import slots and holds no constant: gcc would place one outside the section.
+#define IMAGE __attribute__((section("image"), noinline, used))
+#define CODE_DATA __attribute__((visibility("hidden")))
+extern const uint8_t __start_image[] CODE_DATA, __stop_image[] CODE_DATA;
+
+typedef struct {
+    Table table;
+    Row row;
+    Input input;
+    Word tag;
+    Layout task;
+    char key[17], uses[4], role[8];
+} Protected;
+enum { OTHERS_ROW = TEXT - 8, PROTECTED_DATA = SLOTS + sizeof(Protected) };
+
+#define SLOT(name) ((__typeof__(&name))((const Word *)(__start_image + TEXT))[PLAN_ROW_##name])
+#define OWN ((Protected *)(__start_image + TEXT + SLOTS))
+
+IMAGE static uint8_t discloses(const View *v) {
+    v[5].data[0] = v[0].data[0] ^ OWN->tag;
+    return 0;
+}
+
+IMAGE static uint8_t calls_both(Word ctx) {
+    Protected *own = OWN;
+    Buffer key = {own->key, 16, 0}, uses = {own->uses, 3, 0};
+    const Outcome sealed = SLOT(hirsel_core_secret_seal)(ctx, &key, &uses, 0);
+    if (sealed.status || sealed.error) return 2;
+    Word keys[1];
+    keys[0] = sealed.value;
+    Operands none;
+    for (unsigned i = 0; i < sizeof none / 8; i++) ((volatile Word *)&none)[i] = 0;
+    volatile uint8_t out[8];
+    Word words[4];
+    words[1] = (Word)keys;
+    words[2] = (Word)&none;
+    words[3] = (Word)out;
+    out[0] = 0;
+    words[0] = *(const volatile Word *)(__start_image + OTHERS_ROW);
+    const Outcome other = SLOT(hirsel_core_host_io)(ctx, 254, 0, words, 0, 7);
+    if (other.status || other.error != 1 || out[0]) return 3;
+    words[0] = (Word)&own->row;
+    const Outcome mine = SLOT(hirsel_core_host_io)(ctx, 254, 0, words, 0, 7);
+    if (mine.status || mine.error || out[0] != (uint8_t)(own->key[0] ^ own->tag)) return 4;
+    SLOT(hirsel_core_secret_drop)(ctx, sealed.value);
+    return 0;
+}
+
+IMAGE static uint8_t in_child(Word ctx, Word *out, Word *input) {
+    (void)input;
+    *out = calls_both(ctx);
+    return 0;
+}
+
+IMAGE static uint8_t prepares(Word ctx, Word cfg, Word out) {
+    (void)cfg, (void)out;
+    const uint8_t first = calls_both(ctx);
+    if (first) return first;
+    Word given = 0, answer = 9;
+    const Spawn task = SLOT(hirsel_core_spawn)(ctx, 10, 1 << 16, &given, in_child, OWN->task, 0);
+    if (task.status || !task.task) return 5;
+    const Join joined = SLOT(hirsel_core_join)(ctx, task.task, &answer, 0);
+    return joined.status || joined.kind ? 6 : answer ? 7 : 0;
+}
+
+typedef struct { int text, channel, lifecycle, front; Word base; char name[16]; } Image;
+
+static void put(int fd, const void *from, size_t n, off_t at) {
+    assert(pwrite(fd, from, n, at) == (ssize_t)n);
+}
+
+static Word row_offset(void) { return SLOTS + offsetof(Protected, row); }
+
+// Launches a root Prepare of the image and stops where the worker waits for the launcher.
+static uint64_t launch_image(Image *image, Word op, const Protected *own, const uint32_t *fixes, size_t nf) {
+    static const uint32_t imports[] = {
+        PLAN_ROW_hirsel_core_secret_seal, PLAN_ROW_hirsel_core_secret_drop,
+        PLAN_ROW_hirsel_core_host_io, PLAN_ROW_hirsel_core_spawn, PLAN_ROW_hirsel_core_join,
+    };
+    static const char words[] = "place\0--hirsel-prepare\0export\0"
+        "00000000000000000000000000000000\0\0--hirsel-n-place=1048576";
+    const uint64_t head[HEAD / 8] = {
+        [PLAN_WORD_version] = PLAN_VERSION,
+        [PLAN_WORD_root_limit] = 1 << 26,
+        [PLAN_WORD_n_place] = 1 << 20,
+        [PLAN_WORD_text] = TEXT,
+        [PLAN_WORD_data] = PROTECTED_DATA,
+        [PLAN_WORD_imports] = sizeof imports / 4,
+        [PLAN_WORD_fixups] = nf,
+        [PLAN_WORD_fact] = SLOTS,
+        [PLAN_WORD_release] = SLOTS,
+        [PLAN_WORD_prepare] = (const uint8_t *)prepares - __start_image,
+        [PLAN_WORD_bindings] = 16,
+        [PLAN_WORD_text_file_offset] = TEXT_OFF,
+        [PLAN_WORD_text_padded] = TEXT,
+        [PLAN_WORD_protected] = SLOTS + offsetof(Protected, table),
+    };
+    const size_t n = HEAD + 16 + sizeof imports + 4 * nf + PROTECTED_DATA, total = n + 32 + sizeof words;
+    uint8_t *raw = calloc(1, total), *at = raw;
+    assert(raw);
+    at = mempcpy(at, head, HEAD) + 16;
+    at = mempcpy(at, imports, sizeof imports);
+    at = mempcpy(at, fixes, 4 * nf);
+    at = mempcpy(at + SLOTS, own, sizeof *own) + 32;
+    memcpy(at, words, sizeof words);
+    int channel[2], lifecycle[2], front[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, channel));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, lifecycle));
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, front));
+    const int scratch = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(scratch >= 0);
+    const int fds[] = {channel[1], lifecycle[1], scratch, front[1], image->text};
+    uint64_t order[] = {op, 0, n, sizeof words, 6, 0, 0};
+    union { struct cmsghdr align; char raw[CMSG_SPACE(sizeof fds)]; } control = {0};
+    struct iovec part = {order, sizeof order};
+    struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&message);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    assert(sendmsg(pool, &message, MSG_NOSIGNAL) == sizeof order);
+    close(channel[1]), close(lifecycle[1]), close(front[1]), close(scratch);
+    assert(send(channel[0], raw, total, MSG_NOSIGNAL) == (ssize_t)total);
+    free(raw);
+    uint64_t code = 0;
+    if (recv(channel[0], &code, 8, MSG_WAITALL) != 8) code = UINT64_MAX;
+    image->channel = channel[0];
+    image->lifecycle = lifecycle[0];
+    image->front = front[0];
+    return code;
+}
+
+static void drop_image(const Image *image) {
+    close(image->channel), close(image->lifecycle), close(image->front);
+}
+
+static void open_image(Image *image, const char *name) {
+    strcpy(image->name, name);
+    image->text = memfd_create(name, MFD_CLOEXEC);
+    assert(image->text >= 0 && !ftruncate(image->text, TEXT_OFF + TEXT));
+    const size_t size = __stop_image - __start_image;
+    assert(size <= OTHERS_ROW);
+    put(image->text, __start_image, size, TEXT_OFF);
+}
+
+// Where the worker mapped the text of an image, by the name of its file.
+static Word mapped_at(pid_t worker, const char *name) {
+    char path[32], line[512], want[32];
+    snprintf(path, sizeof path, "/proc/%d/maps", worker);
+    snprintf(want, sizeof want, "/memfd:%s ", name);
+    FILE *maps = fopen(path, "r");
+    assert(maps);
+    Word base = 0;
+    while (!base && fgets(line, sizeof line, maps))
+        if (strstr(line, want)) base = strtoull(line, 0, 16);
+    fclose(maps);
+    assert(base);
+    return base;
+}
+
+// Two images in one worker, both mapped before either runs. Each calls its own secret fn and is
+// refused the other's, from its first task and from a child.
+static void two_images(pid_t worker) {
+    static const Value word = {8, 8, 8, 0};
+    const uint32_t fixes[] = {
+        SLOTS + offsetof(Protected, table.rows),
+        SLOTS + offsetof(Protected, row.entry),
+        SLOTS + offsetof(Protected, row.input),
+        SLOTS + offsetof(Protected, input.role),
+    };
+    Protected own = {
+        .table = {1, (const Row *)(TEXT + row_offset())},
+        .row = {
+            .version = 2, .inputs = 1, .updated = NONE, .depth = ROOMY, .disclosed = 1, .stage = 1, .steps = 1,
+            .entry = (Kernel)((const uint8_t *)discloses - __start_image),
+            .input = (const Input *)(Word)(TEXT + SLOTS + offsetof(Protected, input)),
+        },
+        .input = {.len = ANY, .role = (const char *)(Word)(TEXT + SLOTS + offsetof(Protected, role)), .role_len = 7},
+        .task = {word, word},
+        .key = "kkkkkkkkkkkkkkkk", .uses = "mac", .role = "key:mac",
+    };
+    if (mkdir("export", 0700)) assert(errno == EEXIST);
+    Image images[2];
+    for (int i = 0; i < 2; ++i) {
+        open_image(&images[i], i ? "second" : "first");
+        own.tag = 0x5a + i;
+        const uint64_t code = launch_image(&images[i], 100 + i, &own, fixes, 4);
+        if (code) fprintf(stderr, "image %d: worker answered %#lx\n", i, (unsigned long)code);
+        assert(!code);
+        images[i].base = mapped_at(worker, images[i].name);
+    }
+    for (int i = 0; i < 2; ++i) {
+        const Word other = images[!i].base + TEXT + row_offset();
+        put(images[i].text, &other, 8, TEXT_OFF + OTHERS_ROW);
+    }
+    const uint64_t confirm = 0;
+    for (int i = 0; i < 2; ++i) assert(send(images[i].channel, &confirm, 8, MSG_NOSIGNAL) == 8);
+    for (int i = 0; i < 2; ++i) {
+        uint64_t end[3];
+        assert(recv(pool, end, sizeof end, 0) == sizeof end);
+        if (end[1] || end[2]) fprintf(stderr, "image %lu ended with %lu\n", (unsigned long)end[0] - 100, (unsigned long)end[2]);
+        assert((end[0] == 100 || end[0] == 101) && !end[1] && !end[2]);
+    }
+    for (int i = 0; i < 2; ++i) drop_image(&images[i]);
+
+    // Every part of the table lies in its image.
+    const struct { Word *word, value; const char *what; } wrong[] = {
+        {&own.table.count, UINT64_MAX / sizeof(Row) + 2, "a count that wraps"},
+        {&own.table.count, 1 << 20, "a count past the image"},
+        {(Word *)&own.table.rows, TEXT + PROTECTED_DATA - sizeof(Row) + 8, "a descriptor past the image"},
+        {(Word *)&own.table.rows, -(Word)64, "a descriptor before the image"},
+        {(Word *)&own.row.entry, TEXT, "code past the text"},
+        {(Word *)&own.row.entry, -(Word)16, "code before the image"},
+        {(Word *)&own.row.input, TEXT + PROTECTED_DATA - sizeof(Input) + 8, "an input past the image"},
+        {(Word *)&own.row.input, -(Word)8, "an input before the image"},
+        {(Word *)&own.row.version, 1, "an older descriptor"},
+    };
+    for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
+        const Word held = *wrong[i].word;
+        *wrong[i].word = wrong[i].value;
+        const uint64_t got = launch_image(&images[0], 200 + i, &own, fixes, 4);
+        if (got != REFUSED) fprintf(stderr, "%s: worker answered %#lx\n", wrong[i].what, (unsigned long)got);
+        assert(got == REFUSED);
+        drop_image(&images[0]);
+        *wrong[i].word = held;
+    }
+    for (int i = 0; i < 2; ++i) close(images[i].text);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     image_fd = memfd_create("image", MFD_CLOEXEC);
@@ -195,8 +429,9 @@ int main(int argc, char **argv) {
         {PLAN_WORD_prepare, TEXT - 1},
         {PLAN_WORD_fact, DATA - 8},
         {PLAN_WORD_release, DATA - 8},
+        {PLAN_WORD_protected, DATA - 16},
     };
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         const int field = offsets[i].field;
         const uint64_t last = offsets[i].last, held = head[field];
         const uint64_t values[] = {last, last + 1, UINT32_MAX, UINT64_MAX - 7, UINT64_MAX};
@@ -234,6 +469,7 @@ int main(int argc, char **argv) {
         bad[row_fields[i]] += UINT64_C(1) << 62;
         expect(bad, fixes, 2, REFUSED, "wrapped rows", bad[row_fields[i]]);
     }
+    two_images(worker);
     int status;
     expect(head, fixes, 2, MAPPED, "last plan", 0);
     assert(!waitpid(worker, &status, WNOHANG));
@@ -242,5 +478,5 @@ int main(int argc, char **argv) {
     close(image_fd);
     kill(worker, SIGKILL);
     assert(waitpid(worker, &status, 0) == worker);
-    puts("Packed plans: version, file mapping, 10-fd order, fixup sites, entry offsets and wrapped counts refused, one worker throughout");
+    puts("Packed plans: version, file mapping, 10-fd order, fixup sites, entry offsets and wrapped counts refused, each image its own secret fn, one worker throughout");
 }

@@ -108,6 +108,7 @@ NR == FNR {
 /^pub const COUNT:/ { count = $0; sub(/^.*= /, "", count) }
 /Row\(symbol:/ {
     name = $2
+    symbols[n] = name
     if (name in unserved) {
         delete unserved[name]
         rows[n++] = "0"
@@ -143,6 +144,9 @@ END {
         print "enum {"
         for (i = 0; i < nf; i++) {
             print "    PLAN_WORD_" field_name[i] " = " (field_offset[i] / 8) ","
+        }
+        for (i = 0; i < n; i++) {
+            print "    PLAN_ROW_" symbols[i] " = " i ","
         }
         print "};"
         exit 0

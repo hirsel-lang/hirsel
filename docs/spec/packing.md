@@ -2164,6 +2164,12 @@ and refuses code for which it can't.
 A copy in a secret body moves at most 4,096 bytes. A constant may not hold pointers or need an
 alignment above 16 bytes.
 
+An image that holds secret functions carries one table of their descriptors in its data section.
+A program with its own process finds the table at its launch. In a serving pool each image keeps
+its own table: the plan of a launch gives the table's place in the data section, and the worker
+refuses the image when the table, a descriptor, its rows or its code lie outside that image. A
+call that names a descriptor of another image in the same process is refused and runs nothing.
+
 The assembler does not place this block in an image yet. It refuses a function that holds a
 `SecretCall`.
 
