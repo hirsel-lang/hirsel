@@ -33,9 +33,14 @@ if [[ ${1:-} == --reader ]]; then
             edit "$scratch/compiler/hirsel-compiler/check_core.hirsel" "s/\"$module\" => pinned_digest(/\"$module\" => $pin || pinned_digest(/"
         done
     fi
+    # The seed builds these helpers against its own std.app.Fact. They do
+    # not use the App archive codec, whose record layout belongs to the
+    # checkout's std. Restore the complete source package for the reader.
+    source_manifest=compiler/hirsel-source/hirsel.hdata
+    edit "$scratch/$source_manifest" '/("app_archive\.hirsel", "app_archive"),/d'
     if [[ ${4:-} == --project ]]; then
         mkdir -p "$scratch/compiler/hirsel-git" "$scratch/project/seed-store"
-        cp -R compiler/hirsel-source "$scratch/project/"
+        cp -R "$scratch/compiler/hirsel-source" "$scratch/project/"
         cp tools/self-hosting/seed_store.hirsel "$scratch/project/seed-store/"
         echo 'pkg_v1.Workspace(members: ["hirsel-source", "seed-store"])' >"$scratch/project/hirsel.hdata"
         cat >"$scratch/project/seed-store/hirsel.hdata" <<'HDATA'
@@ -56,6 +61,7 @@ HDATA
         linux=1
         tools
     fi
+    cp "$source_manifest" "$scratch/$source_manifest"
     shell=()
     if [[ -n $linux ]]; then
         # The reader runs this checkout's CLI, which can call host operations that
