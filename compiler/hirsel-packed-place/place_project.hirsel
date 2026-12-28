@@ -247,65 +247,9 @@ type GeneratedCode {
 }
 
 fn generated_code(
-    a: Admitted,
-    owner: Hash,
-    count: u64,
-    family: String,
-    payload: Bytes,
-    graph: hcompiler.ir.Body,
-) -> Result[GeneratedCode, String] {
-    let mut g = clone(graph)
-    let mut callbacks: List[u32] = []
-    let mut state = hirsel_mod.framed(b"hirsel.direct.generated.v1")
-    add_part(mut state, string.as_bytes(family))
-    add_part(mut state, payload)
-    let n = list.len(a.module.functions)
-    for i in 0u64 .. list.len(g.calls) {
-        if let hcompiler.ir.Direct(f) = g.calls[i].callee {
-            if int.widen(f) >= n {
-                return Error("missing generated cleanup")
-            }
-            let (_, id) = instance(a.module, int.widen(f))?
-            add_part(mut state, wide(id))
-            g.calls[i].callee = hcompiler.ir.Direct(int.narrow(i))
-        }
-    }
-    for i in 0u64 .. list.len(g.addresses) {
-        match g.addresses[i].base {
-            hcompiler.ir.FunctionBase(f) => {
-                if int.widen(f) < n {
-                    let (_, id) = instance(a.module, int.widen(f))?
-                    add_part(mut state, wide(id))
-                } else {
-                    add_part(mut state, [])
-                    list.push(mut callbacks, f)
-                }
-                g.addresses[i].base = hcompiler.ir.FunctionBase(int.narrow(i))
-            },
-            hcompiler.ir.DataBase(k) => {
-                if int.widen::[u32, u64](0xffffffffu32 - k) < count {
-                    add_part(mut state, [])
-                    list.push(mut callbacks, k)
-                    g.addresses[i].base = hcompiler.ir.DataBase(int.narrow(i))
-                } else {
-                    // A constant is numbered within its own function.
-                    add_part(mut state, wide(owner))
-                }
-            },
-            hcompiler.ir.SlotBase(..)
-                | hcompiler.ir.ValueBase(..)
-                | hcompiler.ir.BaseAddress(..)
-                | hcompiler.ir.StackBase
-                | hcompiler.ir.ContextBase => {},
-        }
-    }
-    add_part(mut state, string.as_bytes(hcompiler.graph.print(g)))
-    Ok(GeneratedCode(text: std.sha256.finish(state), callbacks: take callbacks))
-}
-
-fn generated_code_with(
+    mut printed: Map[Hash, Hash],
     fn_count: u64,
-    instances: Map[u32, (String, Hash)],
+    lookup: scoped fn(u64) -> Result[(String, Hash), String],
     owner: Hash,
     count: u64,
     family: String,
@@ -322,7 +266,7 @@ fn generated_code_with(
             if int.widen(f) >= fn_count {
                 return Error("missing generated cleanup")
             }
-            let (_, id) = template_instance(instances, int.widen(f))?
+            let (_, id) = lookup(int.widen(f))?
             add_part(mut state, wide(id))
             g.calls[i].callee = hcompiler.ir.Direct(int.narrow(i))
         }
@@ -331,7 +275,7 @@ fn generated_code_with(
         match g.addresses[i].base {
             hcompiler.ir.FunctionBase(f) => {
                 if int.widen(f) < fn_count {
-                    let (_, id) = template_instance(instances, int.widen(f))?
+                    let (_, id) = lookup(int.widen(f))?
                     add_part(mut state, wide(id))
                 } else {
                     add_part(mut state, [])
@@ -356,8 +300,21 @@ fn generated_code_with(
                 | hcompiler.ir.ContextBase => {},
         }
     }
+    // Only the lookup uses the binary graph. The identity still uses its canonical text.
+    let mut key = wide(std.sha256.finish(state))
+    let encoded = std.codec.encode(std.codec.of(), mut key, g)
+    let digest = std.sha256.hash(key)
+    if result.is_ok(encoded) {
+        if let Some(text) = map.get(printed, digest) {
+            return Ok(GeneratedCode(text: text, callbacks: take callbacks))
+        }
+    }
     add_part(mut state, string.as_bytes(hcompiler.graph.print(g)))
-    Ok(GeneratedCode(text: std.sha256.finish(state), callbacks: take callbacks))
+    let text = std.sha256.finish(state)
+    if result.is_ok(encoded) {
+        map.insert(mut printed, digest, text)
+    }
+    Ok(GeneratedCode(text: text, callbacks: take callbacks))
 }
 
 // The identity of callback `root`: its code and that of every callback it reaches, numbered in
@@ -437,6 +394,7 @@ type KnownFn {
 
 // The walk from the roots over every function they reach.
 type Walk {
+    printed: Map[Hash, Hash],
     work: List[(String, Hash)],
     seen: Map[Hash, bool],
     out: List[Reached],
@@ -576,6 +534,7 @@ fn walk_from(
         }
     }
     Ok(Walk(
+        printed: map.new(),
         work: clone(roots),
         seen: take seen,
         out: take out,
@@ -755,9 +714,12 @@ fn walk_on(
             )?
             let mut drops: List[(String, Hash)] = []
             for (_, graph) in generated {
-                let code = generated_code_with(
+                let code = generated_code(
+                    mut walk.printed,
                     tmpl.fn_count,
-                    tmpl.fn_instances,
+                    scoped fn(i: u64) -> Result[(String, Hash), String] {
+                        template_instance(tmpl.fn_instances, i)
+                    },
                     spec.base_id,
                     0,
                     "drop",
@@ -915,6 +877,10 @@ fn walk_on(
             mut walk.specs,
         )?
         visited(mut walk, mut raw, id, d)
+        let n = list.len(a.module.functions)
+        let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
+            instance(a.module, i)
+        }
         let mut codes: List[GeneratedCode] = []
         for cb in callbacks {
             let payload = if let core_direct.Resume(descriptor) = cb.kind {
@@ -925,7 +891,9 @@ fn walk_on(
             list.push(
                 mut codes,
                 generated_code(
-                    a,
+                    mut walk.printed,
+                    n,
+                    lookup,
                     id,
                     list.len(callbacks),
                     recipe_family(cb.kind),
@@ -982,7 +950,16 @@ fn walk_on(
         }
         let mut drops: List[(String, Hash)] = []
         for (_, graph) in generated {
-            let code = generated_code(a, id, list.len(callbacks), "drop", [], graph)?
+            let code = generated_code(
+                mut walk.printed,
+                n,
+                lookup,
+                id,
+                list.len(callbacks),
+                "drop",
+                [],
+                graph,
+            )?
             let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
             add_part(mut state, wide(code.text))
             for callback in code.callbacks {
@@ -2376,7 +2353,7 @@ fn is_fn_ptr_param(raw: Bytes, m: admission.publication.Module, at: u64) -> bool
     is_fn_ptr_pointee(raw, m, pt)
 }
 
-fn shape_repr(raw: Bytes, row: admission.publication.ShapeRow) -> u8 {
+fn shape_repr(raw: Bytes, row: admission.publication.TypeRow) -> u8 {
     let mut at = row.wire.start
     let name = core_direct.leb(raw, mut at)
     raw[at + name]
@@ -2388,16 +2365,18 @@ fn is_closure_param(raw: Bytes, m: admission.publication.Module, at: u64) -> boo
     }
     let mut cursor = at + 1
     let mut id = core_direct.leb(raw, mut cursor)
-    for _ in 0u64 .. list.len(m.tables.shapes) {
-        if id >= list.len(m.tables.shapes) {
+    for _ in 0u64 .. list.len(m.tables.types) {
+        if id >= list.len(m.tables.types) {
             return false
         }
-        let row = view m.tables.shapes[id]
+        let row = view m.tables.types[id]
         let r = shape_repr(raw, row)
-        if (r != 0 && r != 4) || row.is_variant || list.len(row.field_ranges) != 1 {
+        if (r != 0 && r != 4)
+            || row.is_variant
+            || row.field_ranges.end - row.field_ranges.start != 1 {
             return false
         }
-        let mut fat = row.field_ranges[0].start
+        let mut fat = m.tables.fields[row.field_ranges.start].start
         if raw[fat] == 11 || raw[fat] == 30 {
             fat += 1
         }
