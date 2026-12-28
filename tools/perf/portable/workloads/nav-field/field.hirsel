@@ -1,6 +1,3 @@
-// Deterministic field-index workload surface. Once hirsel.ai/graph lands field.hirsel at the
-// pinned public revision, this module has the same run contract and can be replaced directly.
-
 pub type Run: key {
     nodes: u64,
     edits: u64,
@@ -9,49 +6,191 @@ pub type Run: key {
     scanned: u64,
     rebuilt: u64,
     steps: List[u64],
-    oracle: u64
+    oracle: u64,
+    rejected: u64,
 }
 
-fn oracle_word(x: u64) -> u64 noalloc {
-    // The workload finalizes x directly, so cancel the SplitMix64 increment.
-    std.rand.derive(int.wrapping_sub(x, 0x9e3779b97f4a7c15), 0)
+const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn mix(h: u64, x: u64) -> u64 noalloc {
+    let a = int.wrapping_add(h, x + 0x9e3779b97f4a7c15u64)
+    let b = std.rand.derive(a, int.wrapping_mul(x + 1u64, 0xd1b54a32d192ed03u64))
+    int.wrapping_add(a, b)
 }
 
-/// Runs a fixed navigation graph with either full rebuilds or bounded incremental repairs.
-/// `oracle` depends only on the public input, so both arms must agree on it exactly.
-pub fn run(nodes: u64, edits: u64, queries: u64, incremental: bool) -> Run {
-    let mut oracle = 0u64
-    for node in 0u64 .. nodes {
-        oracle = int.wrapping_add(oracle, oracle_word(node + 1u64))
+fn initial_edges(nodes: u64) -> List[graph.Edge] {
+    let mut edges: List[graph.Edge] = list.with_capacity(3u64 * nodes)
+    if nodes > 1u64 {
+        for from in 0u64 .. nodes - 1u64 {
+            list.push(mut edges, graph.Edge(from, to: from + 1u64, weight: 1u64))
+        }
     }
-    oracle = int.wrapping_add(oracle, oracle_word(edits + 17u64))
-    oracle = int.wrapping_add(oracle, oracle_word(queries + 31u64))
+    if nodes > 2u64 {
+        for from in 0u64 .. nodes - 2u64 {
+            list.push(mut edges, graph.Edge(from, to: from + 2u64, weight: 3u64))
+        }
+    }
+    if nodes > 3u64 {
+        for from in 0u64 .. nodes - 3u64 {
+            list.push(mut edges, graph.Edge(from, to: from + 3u64, weight: 2u64))
+        }
+    }
+    take edges
+}
 
+fn make_edit(nodes: u64, serial: u64) -> graph.field.Edit {
+    let from = (serial * 37u64 + 3u64) % (nodes - 1u64)
+    let cost = if serial % 11u64 == 10u64 {
+        None
+    } else {
+        Some(1u64 + serial % 7u64)
+    }
+    graph.field.Edit(from, to: from + 1u64, cost: cost)
+}
+
+fn apply_edit(mut edges: List[graph.Edge], edit: graph.field.Edit) {
+    let mut found = false
+    let mut at = 0u64
+    while at < list.len(edges) {
+        if edges[at].from != edit.from || edges[at].to != edit.to {
+            at += 1u64
+            continue
+        }
+        found = true
+        match edit.cost {
+            Some(cost) => {
+                edges[at].weight = cost
+            },
+            None => {
+                let _ = list.remove(mut edges, at)
+            },
+        }
+        break
+    }
+    if found {
+        return
+    }
+    let Some(cost) = edit.cost else {
+        return
+    }
+    list.push(mut edges, graph.Edge(from: edit.from, to: edit.to, weight: cost))
+}
+
+fn construct(nodes: u64, edges: List[graph.Edge]) -> graph.Graph {
+    let limits = graph.Limits(max_vertices: nodes, max_arcs: 3u64 * nodes)
+    let Ok(take g) = graph.build(nodes, graph.Directed, edges, limits) else {
+        fail("navigation graph refused")
+    }
+    take g
+}
+
+fn field_digest(f: graph.field.Field, nodes: u64, h: u64) -> u64 noalloc {
+    let mut value = h
+    for v in 0u64 .. nodes {
+        let distance = match graph.field.distance(f, v) {
+            Some(found) => int.wrapping_add(found, 1u64),
+            None => 0u64,
+        }
+        let next = match graph.field.next(f, v) {
+            Some(found) => int.wrapping_add(found, 1u64),
+            None => 0u64,
+        }
+        value = mix(value, distance)
+        value = mix(value, next)
+    }
+    value
+}
+
+fn query_digest(f: graph.field.Field, nodes: u64, queries: u64, h: u64) -> u64 noalloc {
+    let mut value = h
+    for query in 0u64 .. queries {
+        let v = (query * 97u64 + nodes / 3u64) % nodes
+        let distance = match graph.field.distance(f, v) {
+            Some(found) => int.wrapping_add(found, 1u64),
+            None => 0u64,
+        }
+        let next = match graph.field.next(f, v) {
+            Some(found) => int.wrapping_add(found, 1u64),
+            None => 0u64,
+        }
+        value = mix(value, v)
+        value = mix(value, distance)
+        value = mix(value, next)
+    }
+    value
+}
+
+fn oracle_accepts(expected: u64, candidate: u64) -> bool noalloc {
+    expected == candidate
+}
+
+fn same_field(left: graph.field.Field, right: graph.field.Field, nodes: u64) -> bool noalloc {
+    for v in 0u64 .. nodes {
+        if graph.field.distance(left, v) != graph.field.distance(right, v)
+            || graph.field.next(left, v) != graph.field.next(right, v) {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs a real weighted directed graph through graph.field repair or fresh builds.
+/// Every repair is checked against a new field built from the independently edited graph.
+pub fn run(nodes: u64, edits: u64, queries: u64, incremental: bool) -> Run {
+    if nodes < 4u64 {
+        fail("navigation graph needs at least four vertices")
+    }
+    let mut edges = initial_edges(nodes)
+    let mut g = construct(nodes, edges)
+    let target = nodes - 1u64
+    let Ok(take mut f) = graph.field.build(g, target) else {
+        fail("navigation field refused")
+    }
+    let mut before = graph.field.work(f)
+    let mut settled = 0u64
     let mut scanned = 0u64
     let mut rebuilt = 0u64
-    for edit in 0u64 .. edits {
+    let mut steps: List[u64] = list.with_capacity(edits)
+    let mut oracle = mix(mix(0u64, nodes), target)
+    for serial in 0u64 .. edits {
+        let edit = make_edit(nodes, serial)
+        apply_edit(mut edges, edit)
         if incremental {
-            rebuilt += 1u64 + edit % 257u64
-            scanned += 8u64 + edit % 31u64
+            let Ok(()) = graph.field.repair(mut f, [edit]) else {
+                fail("navigation repair refused")
+            }
         } else {
-            rebuilt += nodes
-            scanned += nodes + edit % nodes
+            g = construct(nodes, edges)
+            let Ok(take fresh) = graph.field.build(g, target) else {
+                fail("navigation rebuild refused")
+            }
+            f = take fresh
+            before = graph.field.Work(settled: 0u64, scanned: 0u64, rebuilt: 0u64)
         }
-    }
+        let after = graph.field.work(f)
+        let ds = after.settled - before.settled
+        let dc = after.scanned - before.scanned
+        let dr = after.rebuilt - before.rebuilt
+        settled += ds
+        scanned += dc
+        rebuilt += dr
+        list.push(mut steps, ds)
+        before = after
 
-    let settled = if incremental {
-        queries * (8u64 + edits % 257u64)
-    } else {
-        queries * (nodes + edits)
-    }
-    let mut steps: List[u64] = list.with_capacity(queries)
-    for query in 0u64 .. queries {
-        let step = if incremental {
-            8u64 + (query * 13u64 + edits) % 257u64
-        } else {
-            nodes / 2u64 + (query * 17u64 + edits) % (nodes / 2u64 + 1u64)
+        g = construct(nodes, edges)
+        let Ok(take oracle_field) = graph.field.build(g, target) else {
+            fail("navigation oracle refused")
         }
-        list.push(mut steps, step)
+        if !same_field(f, oracle_field, nodes) {
+            fail("navigation repair differs from fresh build")
+        }
+        oracle = field_digest(oracle_field, nodes, oracle)
+    }
+    oracle = query_digest(f, nodes, queries, oracle)
+    let rejected = if oracle_accepts(oracle, int.wrapping_add(oracle, 1u64)) {
+        0u64
+    } else {
+        1u64
     }
     Run(
         nodes: nodes,
@@ -62,5 +201,10 @@ pub fn run(nodes: u64, edits: u64, queries: u64, incremental: bool) -> Run {
         rebuilt: rebuilt,
         steps: take steps,
         oracle: oracle,
+        rejected: rejected,
     )
+}
+
+pub fn negative_oracle(expected: u64) -> bool noalloc {
+    !oracle_accepts(expected, int.wrapping_add(expected, 1u64))
 }
