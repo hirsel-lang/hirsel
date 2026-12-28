@@ -163,7 +163,7 @@ static void receive(Word ctx, Word r, char *msg) {
 
 static void send_secret(Word ctx, Word w) {
     Buffer wire = text("::||");
-    Word ids[] = {seal(ctx, text("a b"), "tls_send(alpha.test) mac kdf digest redact(64)"),
+    Word ids[] = {seal(ctx, text("a b"), "tls_send(alpha.test) mac kdf digest"),
                   seal(ctx, text("\\\n"), "tls_send(beta.test) mac")};
     Word groups[] = {0,2,2,4, 1,3,2,4, 2,0,0,0, 3,1,0,0, 4,4,0,2, 4,5,1,0};
     Buffer secrets = {ids,2,0}, marks = {groups,24,0};
@@ -174,14 +174,12 @@ static void send_secret(Word ctx, Word w) {
     r = hirsel_core_host_send_secret(ctx,w,&wire,&secrets,&marks,0,0,0,0);
     assert(!ok(r) && !r.written);
     Buffer user = text("user:"), end = text("\n"), uses[] = {
-        text("tls_send(alpha.test)"), text("tls_send(beta.test)"), text("mac"),
-        text("redact(95)"), text("redact(96)")};
+        text("tls_send(alpha.test)"), text("tls_send(beta.test)"), text("mac")};
     Word args[] = {(Word)&user, (Word)&end, 0};
-    for (int i = 4; i >= 0; i--) {
+    for (int i = 2; i >= 0; i--) {
         args[2] = (Word)(uses + i);
         r = hirsel_core_host_io(ctx, 236, ids[0], args, 4, 0);
-        if (i > 0 && i < 4) denied(r);
-        else if (i) hirsel_core_secret_drop(ctx, ok(r));
+        if (i) denied(r);
     }
     Word basic = ok(r);
     Buffer head = text("Basic ");
@@ -1498,10 +1496,6 @@ static void source_grants(void) {
     assert(!setenv("ROOT", value, 1) && !unsetenv("ABSENT"));
     entered = false;
     assert(!hirsel_core_os_run(input, (Word)pair, alike) && entered);
-    rows[1].policy = (View)VIEW("mac redact(16)");
-    refused(input, pair, "SecretSource: env:ROOT is longer than redact(16)\n");
-    rows[1].policy = (View)VIEW("mac redact(17)");
-    assert(bytes.len == 17 && !hirsel_core_os_run(input, (Word)pair, alike));
     rows[1].source = (View)VIEW("env:ABSENT");
     refused(input, pair, "SecretSource: env:ABSENT\n");
     assert(!setenv("ABSENT", "", 1));
@@ -1569,12 +1563,6 @@ static void source_grants(void) {
     }
     put("a#b.env", none, none);
     refused(input, pair, "SecretSource: dotenv:a#b.env#KEY\n");
-    put("a#b.env", scratch, good[0].file);
-    rows[1].policy = (View)VIEW("mac redact(4)");
-    refused(input, pair, "SecretSource: dotenv:a#b.env#KEY is longer than redact(4)\n");
-    put("value.key", good[0].value, none);
-    rows[1].policy = (View)VIEW("mac redact(5)");
-    assert(!hirsel_core_os_run(input, (Word)pair, alike));
     assert(!unlink("a#b.env") && !unlink("value.key") && !unsetenv("ROOT") && !unsetenv("ABSENT"));
 }
 
@@ -1796,22 +1784,15 @@ static void file_grants(void) {
     Word one[] = {11, 0};
     View name[] = {VIEW("held")};
     Word lone[40] = {1048576, [7]=(Word)one, [8]=1, [16]=(Word)&rows[1], [17]=1};
-    View taken[] = {VIEW("sign(p256)"), VIEW("sign(rs256)"), VIEW("sign(mldsa65)"), VIEW("redact(13)"),
-                    VIEW("redact(18446744073709551615) mac kdf"), VIEW("sign(p256) redact(13) tls_send(a.test)")};
-    View over[] = {VIEW("redact(12)"), VIEW("mac redact(1)"), VIEW("sign(p256) redact(0)")};
-    View malformed[] = {VIEW("redact"), VIEW("redact()"), VIEW("redact(013)"), VIEW("redact(+13)"), VIEW("redact(13"),
-                        VIEW("redact(18446744073709551616)"), VIEW("redact(13) redact(13)"), VIEW("redact(13) redact(14)"),
-                        VIEW("redact(13)  mac"), VIEW("sign(p256) sign(p256)"), VIEW("sign(p256) sign(rs256)"),
-                        VIEW("sign(ed25519) sign(mldsa65)"), VIEW("tls_serve redact(13)"), VIEW("digest"),
-                        VIEW("sign(p384)")};
+    View taken[] = {VIEW("sign(p256)"), VIEW("sign(rs256)"), VIEW("sign(mldsa65)"), VIEW("mac kdf"),
+                    VIEW("sign(p256) tls_send(a.test)")};
+    View malformed[] = {VIEW("mac()"), VIEW("sign(p256"), VIEW("mac kdf mac"), VIEW("kdf  mac"),
+                        VIEW("sign(p256) sign(p256)"), VIEW("sign(p256) sign(rs256)"), VIEW("sign(ed25519) sign(mldsa65)"),
+                        VIEW("tls_serve kdf"), VIEW("digest"), VIEW("sign(p384)")};
     for (size_t i = 0; i < sizeof taken / sizeof *taken; ++i) {
         rows[1].policy = taken[i];
         entered = false;
         assert(!hirsel_core_os_run(lone, (Word)name, enter) && entered && was_read(watch));
-    }
-    for (size_t i = 0; i < sizeof over / sizeof *over; ++i) {
-        rows[1].policy = over[i];
-        assert(hirsel_core_os_run(lone, (Word)name, unreachable) == 103 && !was_read(watch));
     }
     for (size_t i = 0; i < sizeof malformed / sizeof *malformed; ++i) {
         rows[1].policy = malformed[i];

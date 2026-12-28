@@ -144,16 +144,16 @@ static void wrapped_identity(Word ctx, Word alg, Word key, Word size, const unsi
 static void wrapped_permissions(Word ctx) {
     Buffer raw = TEXT("0123456789abcdef0123456789abcdef"), wrap = TEXT("kdf wrap");
     Buffer other = TEXT("0123456789abcdef0123456789abcdeg");
-    Buffer policy = TEXT("redact(32) aead(aes128-gcm) kdf mac tls_send(*.EXAMPLE.org.)");
-    Buffer canonical = TEXT("tls_send(*.example.org) mac kdf aead(aes128-gcm) redact(32)");
-    Buffer allowed[] = {TEXT("open(aes128-gcm) verify"), TEXT("kdf mac"), TEXT("redact(32)"),
+    Buffer policy = TEXT("aead(aes128-gcm) kdf mac tls_send(*.EXAMPLE.org.)");
+    Buffer canonical = TEXT("tls_send(*.example.org) mac kdf aead(aes128-gcm)");
+    Buffer allowed[] = {TEXT("open(aes128-gcm) verify"), TEXT("kdf mac"),
                         TEXT("tls_send(a.example.org,*.b.example.org)")};
-    Buffer denied[] = {TEXT("wrap"), TEXT("digest"), TEXT("open(aes256-gcm)"), TEXT("redact(31)"),
+    Buffer denied[] = {TEXT("wrap"), TEXT("digest"), TEXT("open(aes256-gcm)"),
                        TEXT("tls_send(example.org)"), TEXT("tls_send(a.example.org,*.org)"),
                        TEXT("mtls_client_id(a.example.org)")};
     Buffer invalid[] = {TEXT(""), TEXT("mac verify"), TEXT("kdf  mac"), TEXT("mac mac"), TEXT("kdf "),
                         TEXT("tls_ticket kdf"), TEXT("nonce(aes128-gcm) mac"), TEXT("traffic_import(send)"),
-                        TEXT("aead(aes128-gcm) open(aes256-gcm)"), TEXT("redact(032)")};
+                        TEXT("aead(aes128-gcm) open(aes256-gcm)"), TEXT("redact(64)")};
     Word kek = ok(hirsel_core_secret_seal(ctx, &raw, &wrap, 0));
     Word wrong = ok(hirsel_core_secret_seal(ctx, &other, &wrap, 0));
     Word key = ok(hirsel_core_secret_seal(ctx, &raw, &policy, 0));

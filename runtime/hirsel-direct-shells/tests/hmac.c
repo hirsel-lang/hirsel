@@ -68,13 +68,13 @@ static void narrow(Word ctx) {
         hirsel_core_secret_drop(ctx, id);
     }
 
-    Buffer bound = TEXT("tls_send(*.a.test,x.b.test) mac aead(aes256-gcm) redact(32)");
-    Buffer wanted = TEXT("tls_send(x.a.test,*.b.test) open(aes256-gcm) redact(64)");
+    Buffer bound = TEXT("tls_send(*.a.test,x.b.test) mac aead(aes256-gcm)");
+    Buffer wanted = TEXT("tls_send(x.a.test,*.b.test) open(aes256-gcm)");
     key = seal(ctx, 32, &bound);
     limited = ok(hirsel_core_secret_narrow(ctx, key, &wanted, 0));
     Buffer kept[] = {TEXT("tls_send(X.A.TEST.)"), TEXT("tls_send(x.b.test)"), TEXT("open(aes256-gcm)")};
     Buffer denied[] = {TEXT("tls_send(y.a.test)"), TEXT("tls_send(y.b.test)"),
-                       TEXT("open(aes128-gcm)"), TEXT("redact(32)"), TEXT("redact(64)"), TEXT("verify")};
+                       TEXT("open(aes128-gcm)"), TEXT("verify")};
     for (Word i = 0; i < sizeof kept / sizeof *kept; ++i)
         hirsel_core_secret_drop(ctx, ok(hirsel_core_secret_narrow(ctx, limited, kept + i, 0)));
     for (Word i = 0; i < sizeof denied / sizeof *denied; ++i)

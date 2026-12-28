@@ -342,7 +342,7 @@ static uint8_t inside(Word ctx, Word *out, Word *input) {
 static void crossed(Word ctx) {
     static const struct { const char *uses; int f, g, ff; } keys[] = {
         {F, 1, 0, 0}, {G, 0, 1, 0}, {F " " G, 1, 1, 0}, {"mac " G, 0, 1, 0}, {"mac kdf", 0, 0, 0},
-        {G " redact(64) " F, 1, 1, 0}, {"kernel(a@1/m.ff)", 0, 0, 1}, {"kernel(a@1/m.f.f)", 0, 0, 0}};
+        {G " mac " F, 1, 1, 0}, {"kernel(a@1/m.ff)", 0, 0, 1}, {"kernel(a@1/m.f.f)", 0, 0, 0}};
     Operands none = {0};
     for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
         Word key = seal(ctx, raw, 16, keys[i].uses);

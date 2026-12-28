@@ -197,7 +197,7 @@ type LiveConfig {
     entry: PlacesEntry,
     agreements: Agreements,
     send_agreements: Agreements,
-    redactors: u64,
+    handover: u64,
     handle_index: u64,
     net_denials: NetDenials,
     reserved_net: Inline[u64, 2],
@@ -205,6 +205,7 @@ type LiveConfig {
     launch: u64,
     reactor_report: Inline[u64, 7],
     tls_cache: u64,
+    // Compiled entries read this word at offset 408.
     entry_roots: u64,
     compiler_fd: u64,
     serving_start: u64,
@@ -218,7 +219,6 @@ type LiveConfig {
     file_chunks: Inline[u64, 18],
     file_count: u64,
     free_file: u64,
-    handover: u64,
     log: LogTarget,
     live_launch: bool
 }
@@ -266,7 +266,6 @@ type PolicySlots {
     open_aes128: PolicySpan,
     open_aes256: PolicySpan,
     wrap: PolicySpan,
-    redact: PolicySpan,
     mtls: PolicySpan,
     single: PolicySpan,
     stdout_plain: PolicySpan,

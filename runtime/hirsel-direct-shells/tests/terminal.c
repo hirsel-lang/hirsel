@@ -183,8 +183,6 @@ static uint8_t hangup(Word ctx, Word cfg, Word out) {
 static uint8_t prompt_cases(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
-    Word small[] = {(Word)"redact(1023)", 12, 0};
-    assert(hirsel_core_stdin_read_secret(ctx, 7, small, 0, 0, 0, 0).error == 0x100000009);
     assert(hirsel_core_limit_enter(ctx, 1055).ptr);
     Outcome full = hirsel_core_stdin_read_secret(ctx, 7, mac, 0, 0, 0, 0);
     assert(full.error == 0x200000009 && full.value == 1056 && full.written == 1055);

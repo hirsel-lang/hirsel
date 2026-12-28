@@ -1518,8 +1518,7 @@ Success writes 64 bytes. A shell without support raises Bounds.
 
 ## Credential fetch (TLS-7)
 
-The runtime accepts one named `Cred:parameter=sealed:NAME kdf` grant. The policy
-may also hold one `redact(<max>)`, before or after its other use. The
+The runtime accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
 kind-14 entry parameter must match the name in the OsConfig row at byte
 200 (count at 208). Before opening other grants the host consumes
 `HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
@@ -1529,9 +1528,7 @@ parameter order (set 4, its place among the Secret parameters), and then the
 labelled records. Missing or mismatched rights refuse launch with status 103.
 There is no served Cred.
 
-Any other source text is live and takes policy `mac` or `kdf`, each with an
-optional `redact(<max>)`. A key longer than `<max>` is zeroed and gives Invalid
-before Room, and neither buffer changes. The
+Any other source text is live and takes policy `mac` or `kdf`. The
 [provider](bare/cred_live.hirsel) alone parses it, as `imds`,
 `imds:<ipv4>:<port>` or `sts:...`. A misspelt source, a rights designation
 beside a live source or `imds_ttl_s` outside 1 through 21600 in
@@ -1660,8 +1657,7 @@ cannot have `digest` or `kdf`. SHA-256 of the raw value alone is refused,
 because it equals the key HMAC-SHA256 uses for a long value.
 
 Mode 4 encodes prefix, value and suffix together. Its child may only hold
-`tls_send` scopes the parent already covers and a `redact` class wide enough
-for the encoded parent class. Prefix and suffix total at most 1024 bytes. A
+`tls_send` scopes the parent already covers. Prefix and suffix total at most 1024 bytes. A
 value over 2048 bytes is refused. The charge is always 4128 bytes, so it
 does not show the value's length.
 
@@ -1692,8 +1688,8 @@ from them. A narrow never copies the bytes, so its charge and a refusal show
 nothing of their length.
 
 A `file:`, `env:` or `dotenv:` grant holds `tls_serve` alone, or any of `wrap`,
-`mac` or `verify`, `kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and
-`mtls_client_id`. A missing or empty value, or one longer than `<max>`, refuses
+`mac` or `verify`, `kdf`, one `sign(<alg>)`, `tls_send` and
+`mtls_client_id`. A missing or empty value refuses
 before `main` with exit 103. `SecretSource` on stderr names the source. Each refusal here
 names the parameter instead when `--hirsel-secret` gave the source.
 
@@ -1797,29 +1793,6 @@ accesses it lists with those `objdump` finds in the image:
 ```sh
 "$tools/host" "$tools/driver" frame-report "$HIRSEL" target/direct-arm64/sim.shell
 ```
-
-## Stream redaction
-
-The global ELF function `hirsel_core_secret_redact_io` marks modes 8 to 12 of
-op 236, the calls of [TLS-5 redaction](../../docs/spec/tls.md#tls-5-secrets).
-
-| Mode | `handle` | `operand` | Result in `value` |
-|---:|---|---|---|
-| 8 redactor | Secret | 0 | Redactor |
-| 9 add | Redactor | Secret | count of held secrets |
-| 10 redact | Redactor | pointer to `chunk*, out*` | bytes appended |
-| 11 finish | Redactor | `out*` | bytes appended |
-| 12 drop | Redactor | 0 | 0 |
-
-Errors are Denied (1), Invalid (2) and Capacity (4) with requested bytes in
-`value` and available bytes in `written`. Cancellation and an exhausted step
-bound set status 1. No failure changes the redactor or `out`. Exclusive use
-of the Redactor and `out`, and a `chunk` outside `out`, are the caller's duty.
-
-Modes 8 and 9 take their steps and charge from the `redact` class, before they
-read the value. The current limit pays, and mode 12 or the run's end wipes the
-matcher and the held bytes and refunds every payer. A caller that replays a
-recording must not make these calls.
 
 ## Process stops
 
