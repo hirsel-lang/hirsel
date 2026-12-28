@@ -48,7 +48,10 @@ between the last correct answer before the event and the first correct one after
 it. It is null without a prior answer or recovery. `max_gap_ns` also captures a
 later interruption during the same operation. `steps` are monotonic command
 spans and include Fleet's own placement, drain and `op get` receipts. Nested
-report times belong to those spans.
+report times belong to those spans. The row reports the longest observed
+outage across events with prior service. Its `move_ns` is the drain to the first
+verified write on the destination. Row totals count a missing or doubled ID
+once per installation, even when later readbacks find it again.
 
 The deadline for an individual answer is one second. A row fails on a missed
 admission, wrong answer, unsuccessful operation, bad readback or more than one
