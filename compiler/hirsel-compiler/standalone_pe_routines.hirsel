@@ -12,8 +12,11 @@ const FN_SHA512_BLOCKS: u64 = FN_DSA_END + 3
 
 const FN_FIELD_RUN: u64 = FN_DSA_END + 4
 
+// crc32, crc32c and crc64nvme, in the order that `native.x86_crc` numbers them.
+const FN_CRC: u64 = FN_DSA_END + 5
+
 // The roundings of each width, in the order of `win_rounding_names`.
-const FN_ROUND: u64 = FN_DSA_END + 5
+const FN_ROUND: u64 = FN_CRC + 3
 
 const FN_ROUTINES_END: u64 = FN_ROUND + 10
 
@@ -39,6 +42,9 @@ fn win_routine_runtime(name: String) -> Option[u64] {
         "sha256_blocks" => Some(FN_SHA256_BLOCKS),
         "sha512_blocks" => Some(FN_SHA512_BLOCKS),
         "field_run" => Some(FN_FIELD_RUN),
+        "crc32" => Some(FN_CRC),
+        "crc32c" => Some(FN_CRC + 1),
+        "crc64nvme" => Some(FN_CRC + 2),
         _ => {
             let names = win_rounding_names()
             for i in 0u64 .. list.len(names) {
@@ -54,11 +60,15 @@ fn win_routine_runtime(name: String) -> Option[u64] {
 fn win_routine_functions(mut functions: List[Win64DirectFunction]) -> Result[(), String] {
     ir.push(mut functions, win_float_to_int(false)?)
     ir.push(mut functions, win_float_to_int(true)?)
-    ir.push(mut functions, win_kernel("sha256_blocks", win_sha256_kernel()?)?)
-    ir.push(mut functions, win_kernel("sha512_blocks", win_native_routine("sha512_blocks")?)?)
-    ir.push(mut functions, win_kernel("field_run", native.x86_field_run(true))?)
+    ir.push(mut functions, win_kernel("sha256_blocks", win_sha256_kernel()?, Some(DATA_SHA_PROBE))?)
+    ir.push(mut functions, win_kernel("sha512_blocks", win_native_routine("sha512_blocks")?, None)?)
+    ir.push(mut functions, win_kernel("field_run", native.x86_field_run(true), None)?)
+    let checksums: List[String] = ["crc32", "crc32c", "crc64nvme"]
+    for i in 0u64 .. list.len(checksums) {
+        ir.push(mut functions, win_kernel(checksums[i], win_crc_kernel(i)?, Some(DATA_CRC_PROBE))?)
+    }
     for name in win_rounding_names() {
-        ir.push(mut functions, win_kernel(name, win_native_routine(name)?)?)
+        ir.push(mut functions, win_kernel(name, win_native_routine(name)?, None)?)
     }
     if list.len(functions) != FN_ROUTINES_END {
         return Error("unexpected Win32 runtime size after the native routines")
@@ -189,25 +199,49 @@ fn win_native_routine(name: String) -> Result[Bytes, String] {
     Error("missing native routine \(name)")
 }
 
-// The routine loads the fixed address of its CPU probe into R8. Take the address
-// from RCX, which `win_kernel` sets.
+// The routine loads the fixed address of its CPU probe into R8.
 fn win_sha256_kernel() -> Result[Bytes, String] {
     let mut code = win_native_routine("sha256_blocks")?
-    let mut probe: Bytes = ir.copy_bytes(b"\x41\xb8")
-    ir.put_word_le(mut probe, ir.narrow::[u64, u32](native.SHA_PROBE))
-    for i in 0u64 .. 6 {
-        if code[16 + i] != probe[i] {
-            return Error("unexpected CPU probe in the native SHA-256 routine")
-        }
-    }
-    let moved = b"\x49\x89\xc8\x0f\x1f\x00" // mov r8, rcx; nop
-    for i in 0u64 .. 6 {
-        code[16 + i] = moved[i]
-    }
+    win_probe_from_rcx(mut code, 16, machine.R8, native.SHA_PROBE)?
     Ok(take code)
 }
 
-fn win_kernel(name: String, kernel: Bytes) -> Result[Win64DirectFunction, String] {
+// The folding routine loads the fixed address of its CPU probe into R11, behind the
+// complement of the seed and, for crc32c, the branch for short input.
+fn win_crc_kernel(which: u64) -> Result[Bytes, String] {
+    let mut code = native.x86_crc(which, false)
+    let at: u64 = if which == 1 {
+        15
+    } else {
+        13
+    }
+    win_probe_from_rcx(mut code, at, machine.R11, native.CRC_PROBE)?
+    Ok(take code)
+}
+
+// Take the address of a CPU probe from RCX, which `win_kernel` sets, where the routine
+// has `mov reg32, imm32` with the fixed address of the Linux image.
+fn win_probe_from_rcx(mut code: Bytes, at: u64, reg: u8, address: u64) -> Result[(), String] {
+    let mut probe: Bytes = [0x41u8, 0xb8 + (reg - machine.R8)]
+    ir.put_word_le(mut probe, ir.narrow::[u64, u32](address))
+    let mut moved: Bytes = ir.empty_list()
+    emit_mov_rr(mut moved, reg, machine.RCX)
+    ir.put_bytes(mut moved, b"\x0f\x1f\x00") // nop
+    for i in 0u64 .. 6 {
+        if code[at + i] != probe[i] {
+            return Error("unexpected CPU probe in a native routine")
+        }
+        code[at + i] = moved[i]
+    }
+    Ok(())
+}
+
+// `probe` is the data word that remembers what the routine found the processor to have.
+fn win_kernel(
+    name: String,
+    kernel: Bytes,
+    probe: Option[u64],
+) -> Result[Win64DirectFunction, String] {
     let mut saved_xmms: List[u8] = ir.empty_list()
     for reg in machine.XMM0 + 6 ..= machine.XMM15 {
         ir.push(mut saved_xmms, reg)
@@ -225,8 +259,8 @@ fn win_kernel(name: String, kernel: Bytes) -> Result[Win64DirectFunction, String
     emit_mov_rr(mut code, machine.RDI, machine.RCX)
     emit_mov_rr(mut code, machine.RSI, machine.RDX)
     emit_mov_rr(mut code, machine.RDX, machine.R8)
-    if name == "sha256_blocks" {
-        emit_direct_lea_data(mut code, mut relocs, machine.RCX, DATA_SHA_PROBE)
+    if let Some(cell) = probe {
+        emit_direct_lea_data(mut code, mut relocs, machine.RCX, cell)
     } else {
         emit_mov_rr(mut code, machine.RCX, machine.R9)
         emit_load_mem64(mut code, machine.R8, machine.RBP, 48)
