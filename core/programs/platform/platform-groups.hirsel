@@ -1255,8 +1255,15 @@ fn front_end_order(service: BirthService, operation: u64) -> Option[launcher.Req
     None
 }
 
-/// One service operation. Only the root holds the authority to publish a Place's
-/// service, so a birth asking for its own or another's is refused.
+fn service_right(change: places.ServiceChange) -> operator.PlaceRight {
+    match change {
+        Expose(..) | Control => Control,
+        Grant(_) => Grant,
+        End(..) => End,
+        Status(_) | Resolve => Status,
+    }
+}
+
 fn service_asked(
     mut h: Host,
     id: PlacesId,
@@ -1267,9 +1274,6 @@ fn service_asked(
     body: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[Option[Bytes], PlaceStop] waits {
-    if option.is_some(caller.holder) {
-        return Error(PlaceDenied)
-    }
     let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
     let request = std.codec.decode(codec, body) ?=> |_| PlaceDenied
     let expected: u8 = match request.change {
@@ -1282,6 +1286,14 @@ fn service_asked(
     if opcode != expected {
         return Error(PlaceDenied)
     }
+    let right = service_right(request.change)
+    place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[(), PlaceStop] {
+            let row = place_config(tx, t, id)?
+            place_permitted(tx, t, id, row, caller.holder, right)
+        },
+    )?
     if let Resolve = request.change {
         if request.publication != 0u64 {
             return Error(PlaceDenied)
@@ -1314,8 +1326,11 @@ fn apply_service(
             let Some(owner) = group_config(group) else {
                 return Error(Unknown)
             }
+            let manager = st(store.fetch(tx, e.0.groups, e.2.name))? ?=> |_| Unknown
             if option.is_some(issuer.retiring)
-                || issuer.incarnation != e.2.incarnation
+                || manager.incarnation != e.2.incarnation
+                || option.is_some(manager.retiring)
+                || manager.generation != e.1.generation
                 || issuer.generation != e.1.generation
                 || option.is_some(group.retiring)
                 || !row.open
@@ -1330,7 +1345,8 @@ fn apply_service(
                     return Ok(NoPolicyHandler)
                 }
             }
-            let result = service_change(mut row, e.2, group, e.3)?
+            let hub = group_of(e.1.root, issuer.incarnation)
+            let result = service_change(mut row, hub, group, e.3)?
             let order: Option[launcher.Request] = match view e.3.change {
                 Expose(
                     ..,
@@ -1580,12 +1596,18 @@ fn endpoint_status(
     birth: String,
 ) -> Result[places.Endpoint, Refused] waits {
     let who = places_caller(h, caller) ?=> |_| Denied("the caller changed")
-    if option.is_some(who.holder)
-        || who.root != class.root
-        || who.at.namespace_generation != class.generation {
+    if who.root != class.root || who.at.namespace_generation != class.generation {
         return Error(Denied("the caller changed"))
     }
-    let row = places_config_row(h, class)? ?=> |_| Unknown
+    let row = place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[PlacesRow, PlaceStop] {
+            let row = place_config(tx, t, class)?
+            place_permitted(tx, t, class, row, who.holder, Status)?
+            Ok(take row)
+        },
+    )
+        ?=> |_| Denied("the caller no longer holds Status")
     let Some(at) = service_index(row, birth) else {
         return Ok(Private)
     }
@@ -1597,9 +1619,11 @@ fn endpoint_status(
     let Some(owner) = group_config(group) else {
         return Error(Unknown)
     }
+    let issuer = group_row(h, class.root)? ?=> |_| Unknown
     if !same_places(owner, class)
         || service.incarnation != group.incarnation
-        || service.issuer != caller.group {
+        || service.issuer.name != class.root
+        || service.issuer.incarnation != issuer.incarnation {
         return Error(Denied("outside the approved Places configuration"))
     }
     let loopback = match view service.surface {

@@ -148,10 +148,11 @@ A member published with `app.publish` can hold `Dir`, `ReadOnlyDir`, `InstalledD
 
 A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
 
-- It can ensure and list, and it has `Remove`, `Upgrade` and `Fork` only where `app.manage` names them. `app.publish` adds staging and publication. Any other operation is denied.
-- `List` also permits links, so the host cannot withhold `Link` from a created Place.
+- The host checks the active configuration on every request. It uses the serving caller's own rights. A hosted Place has no implicit right over a class that it registers for another Place.
+- `List` covers listing and inspection. `Link` opens a link and `Refer` confirms a reference. `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The registering group remains the admission handler.
+- `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish.
 - Each birth can hold at most the `app.create` limit, and all births together share it. `app.publish` limits its published versions in the same way.
-- The class belongs to the hosted Place at the start of the chain. The host admits that Place only if its program also takes a `Places` parameter with the second configuration's key. The host does not restrict that parameter, so the hosted Place can operate on those births too.
+- The class belongs to the hosted Place at the start of the chain. The host admits that Place only if its program also takes a `Places` parameter with the second configuration's key. Registration alone grants no operations on those births.
 
 ## APP-2: Discovery and selection
 
