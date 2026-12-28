@@ -1742,8 +1742,7 @@ writable by group or others. `hirsel ps`, `status`, `deploy` and `rollback` then
 development host. A deploy keeps what the session published, so it names the session's address in
 `deploy.listen` and sets `deploy.trusted=true`. Before creating the child, set
 [retention](fleet.md#place-history-retention).
-The tenant's quota holds the fork budget. With no fork budget, `places.resolve_cut`
-answers `Busy` without starting work.
+The member's tenant has the [fork budget](#tenant-fork-budget) of any other tenant.
 
 **Edges.** A dev edge (lowered from published HTTP sites in
 [`app.hirsel`](app.md#app-7-interfaces-and-sites)) is a further client-facing listener, bound like
@@ -2909,8 +2908,26 @@ holds calls and positive window_ms, both `u64`. The fork budget contains five
 slots, per-job capture bytes and per-job reseal bytes. These limits apply to the
 addressed Catalog. A tenant owner spanning Catalogs provisions disjoint shares.
 A fork admission reserves both per-job byte allowances and one worker slot in
-the same transaction as the private job. Contention or an unassigned budget
-answers Busy. Replacing or clearing a quota cannot invalidate outstanding charges.
+the same transaction as the private job. Replacing or clearing a quota cannot
+invalidate outstanding charges.
+
+<a id="tenant-fork-budget"></a>
+A tenant without a quota has no limit on groups, live groups, template bytes or deploy
+rate, and this default fork budget:
+
+| Limit | Default | Reason |
+|---|---|---|
+| Worker slots | 2 | The launcher runs two fork helpers at a time. |
+| Capture bytes per job | 512 MiB | The size bound of one release. |
+| Reseal bytes per job | 1 GiB | A reseal holds the capture and the new Store at once. |
+| Tenant capture and reseal bytes | 1 GiB and 2 GiB | Both slots with their whole allowance. |
+
+A quota that was set applies as written. Its `fork: None` allows no fork. Clearing the
+quota brings the default back. An admission past the budget records nothing and names the
+limit, both to `ensure_from` and to `places.resolve_cut`: `Full(Limit(Tenant(n)))` when all
+n worker slots are in use, with n = 0 when the tenant may not fork, and
+`Full(ForkPhysicalBytes)` when the remaining bytes do not cover one job. The same call can
+succeed once a running fork ends.
 
 Restore requests require the Catalog pin and either authenticated operator principal.
 The Catalog forwards the request to the launcher. Launcher Request 27 and Event 30
@@ -3804,7 +3821,8 @@ missing or corrupt retained graph or code, and `Unsupported` an unsupported form
 or backing. Approved but unavailable code is `Unpublished`; unauthorized code is
 `Denied`. Definitive pre-pin failures do not register a child; an irretrievably failed
 pinned intent keeps its refusal under the same key and cannot silently select again.
-`Full(ForkPhysicalBytes)` refuses before exceeding the physical work allowance.
+`Full(ForkPhysicalBytes)` refuses before exceeding the physical work allowance, and
+`Full(Limit(Tenant(n)))` at a [tenant's](#tenant-fork-budget) group limit or number of running forks.
 `SourceStopped` means the source stopped during each of 3 captures.
 
 `places.resolve_cut(p, parent_key, expected_source, at, mode, intent)` (management request tag 7) resolves a

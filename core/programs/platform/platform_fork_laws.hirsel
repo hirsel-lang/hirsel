@@ -137,6 +137,18 @@ fn fork_work(r: Rig, key: String) -> Option[ForkHandoff] waits {
     None
 }
 
+fn forbid_forks(mut r: Rig, tenant: String) -> operator.Answer waits {
+    let limits = operator.QuotaLimits(
+        groups: 8,
+        live: 8,
+        template_bytes: None,
+        deploy_rate: None,
+        fork: None,
+    )
+    let quota = pinned_quota(r, QuotaSetAsk(string.from(tenant), limits))
+    observe_answer(mut r, quota)
+}
+
 fn fund_forks(mut r: Rig, groups: u64, budget: operator.ForkBudget) waits {
     let limits = operator.QuotaLimits(
         groups,
@@ -315,11 +327,14 @@ fn catalog_records_one_hidden_fork_after_repeated_asks(
     op_wake(mut r, PLACE_R1)
     answer_opened(mut r, PLACE_R1, 1)
     let first = fork_of("r-2", Latest, 1u8)
-    let unfunded = catalog_version(r)
+    let QuotaAnswer(..) = forbid_forks(mut r, "ci") else {
+        fail("a quota without forks was refused")
+    }
+    let forbidden = catalog_version(r)
     expect(
-        root_forks(mut r, first) == runner.fork_refused_reply(Busy)
-            && catalog_version(r) == unfunded,
-        "an unbudgeted fork changed the Catalog",
+        root_forks(mut r, first) == runner.fork_refused_reply(Full(Limit(Tenant(0))))
+            && catalog_version(r) == forbidden,
+        "a tenant without forks forked or was not told why",
     )
     let budget = directory_budget(4096, 8192, 1)
     fund_forks(mut r, 8, budget)
@@ -357,7 +372,7 @@ fn catalog_records_one_hidden_fork_after_repeated_asks(
     let contender = fork_of("r-3", Latest, 2u8)
     let funded = catalog_version(r)
     expect(
-        root_forks(mut r, contender) == runner.fork_refused_reply(Busy)
+        root_forks(mut r, contender) == runner.fork_refused_reply(Full(Limit(Tenant(1))))
             && catalog_version(r) == funded,
         "a contending fork spent another job's physical allowance",
     )
@@ -370,19 +385,21 @@ fn catalog_records_one_hidden_fork_after_repeated_asks(
             && charged.fork_workers == 1,
         "restart released the outstanding fork's charges",
     )
-    let clearing = pinned_quota(again, QuotaClearAsk("ci"))
-    let ErrorAnswer(BusyClass, _) = observe_answer(mut again, clearing) else {
-        fail("clearing quota released an outstanding worker after restart")
+    let ErrorAnswer(BusyClass, _) = forbid_forks(mut again, "ci") else {
+        fail("forbidding forks released an outstanding worker after restart")
     }
-    for (
-        capture,
-        reseal,
-        workers,
-    ) in [(6143u64, 12288u64, 2u64), (6144u64, 12287u64, 2u64), (6144u64, 12288u64, 1u64)] {
+    let limits: List[
+        (u64, u64, u64, places.ForkRefused),
+    ] = [
+        (6143, 12288, 2, Full(ForkPhysicalBytes)),
+        (6144, 12287, 2, Full(ForkPhysicalBytes)),
+        (6144, 12288, 1, Full(Limit(Tenant(1)))),
+    ]
+    for (capture, reseal, workers, refused) in limits {
         fund_forks(mut again, 8, directory_budget(capture, reseal, workers))
         let v = catalog_version(again)
         expect(
-            root_forks(mut again, contender) == runner.fork_refused_reply(Busy)
+            root_forks(mut again, contender) == runner.fork_refused_reply(refused)
                 && catalog_version(again) == v,
             "a contending fork exceeded a tenant limit",
         )
@@ -432,6 +449,46 @@ fn catalog_records_one_hidden_fork_after_repeated_asks(
         "closing a configuration kept the charge of its hidden fork",
     )
     close_rig(take again)
+    Ok(())
+}
+
+@test
+fn a_tenant_without_a_quota_runs_two_forks_at_a_time(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = class_rig(c, rnd, 8u32)
+    let mut line = operator.class_spec(repos_class())
+    line.fork = Some(true)
+    must(class_approve(mut r.h, "hub", "repos", line), "approve fork")
+    let _ = serving_root(mut r)
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed")
+    op_wake(mut r, PLACE_R1)
+    answer_opened(mut r, PLACE_R1, 1)
+    let cleared = pinned_quota(r, QuotaClearAsk("ci"))
+    let QuotaAnswer(_, None, _) = observe_answer(mut r, cleared) else {
+        fail("the quota was not cleared")
+    }
+    for (key, operation) in [("r-2", 1u8), ("r-3", 2u8)] {
+        expect(
+            root_forks(mut r, fork_of(key, Latest, operation)) == runner.fork_refused_reply(Busy)
+                && option.is_some(fork_work(r, key)),
+            "the default budget did not start a fork",
+        )
+    }
+    let before = catalog_version(r)
+    expect(
+        root_forks(mut r, fork_of("r-4", Latest, 3u8))
+            == runner.fork_refused_reply(Full(Limit(Tenant(2))))
+            && catalog_version(r) == before,
+        "a third fork passed the default budget",
+    )
+    let clearing = pinned_quota(r, QuotaClearAsk("ci"))
+    let QuotaAnswer(_, None, used) = observe_answer(mut r, clearing) else {
+        fail("outstanding forks did not fit the budget they started under")
+    }
+    expect(used.fork_workers == 2, "clearing the quota released a running fork")
+    close_rig(take r)
     Ok(())
 }
 

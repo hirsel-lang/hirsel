@@ -1,0 +1,217 @@
+// 74 means that a change may have reached the host without a complete answer.
+const QUOTA_UNANSWERED: u8 = 74
+
+fn quota_refusal(why: platform.operator.ClientError) -> (u8, String) {
+    match why {
+        UnknownOutcome(
+            ..,
+        ) => (
+            QUOTA_UNANSWERED,
+            "the change may have reached the host, but no complete answer came back; read the quota with hirsel host quota",
+        ),
+        Refusal(BusyClass | InvalidClass, detail) => (1, "the host refused the quota: \(detail)"),
+        platform.operator.Exchange(..)
+            | platform.operator.Refusal(..)
+            | platform.operator.Conflict(..)
+            | platform.operator.NotRecorded => operation_refusal(why),
+    }
+}
+
+/// One limit as the command names it: empty keeps `now`, and `none` takes the limit away.
+fn chosen(text: String, now: Option[u64]) -> Result[Option[u64], String] {
+    match text {
+        "" => Ok(now),
+        "none" => Ok(None),
+        _ => Ok(Some(int.parse(text) ?=> |_| "expected an unsigned integer or none")),
+    }
+}
+
+fn unlimited(bound: u64) -> Option[u64] {
+    if bound == int.U64_MAX {
+        None
+    } else {
+        Some(bound)
+    }
+}
+
+/// The fork budget after a change of the jobs at a time and of the bytes one job may use.
+fn chosen_forks(
+    now: Option[platform.operator.ForkBudget],
+    forks: String,
+    capture: String,
+    reseal: String,
+) -> Result[Option[platform.operator.ForkBudget], String] {
+    if forks == "" && capture == "" && reseal == "" {
+        return Ok(clone(now))
+    }
+    let workers = match now {
+        Some(budget) => Some(budget.workers),
+        None => None,
+    }
+    let Some(workers) = chosen(forks, workers)? else {
+        if capture != "" || reseal != "" {
+            return Error("this tenant may not fork; allow forks with --forks N")
+        }
+        return Ok(None)
+    }
+    let base = option.unwrap_or(clone(now), platform.operator.default_fork_budget())
+    let capture = chosen(capture, Some(base.job_capture_bytes))? ?=> |_| "a fork needs a byte limit"
+    let reseal = chosen(reseal, Some(base.job_reseal_bytes))? ?=> |_| "a fork needs a byte limit"
+    if int.checked_mul(workers, capture) == None || int.checked_mul(workers, reseal) == None {
+        return Error("the bytes of all forks together are too many")
+    }
+    Ok(Some(platform.operator.fork_budget(workers, capture, reseal)))
+}
+
+/// The whole quota to set: `now` with the named limits replaced. A tenant without a quota has
+/// no limits but the default fork budget, so that budget is written out.
+fn chosen_quota(
+    now: Option[platform.operator.QuotaLimits],
+    words: List[String],
+) -> Result[platform.operator.QuotaLimits, String] {
+    let mut next = match now {
+        Some(limits) => clone(limits),
+        None => platform.operator.QuotaLimits(
+            groups: int.U64_MAX,
+            live: int.U64_MAX,
+            template_bytes: None,
+            deploy_rate: None,
+            fork: Some(platform.operator.default_fork_budget()),
+        ),
+    }
+    next.groups = option.unwrap_or(chosen(words[0], Some(next.groups))?, int.U64_MAX)
+    next.live = option.unwrap_or(chosen(words[1], Some(next.live))?, int.U64_MAX)
+    next.template_bytes = chosen(words[2], next.template_bytes)?
+    if words[3] == "none" {
+        next.deploy_rate = None
+    } else if words[3] != "" {
+        let bad = "expected a deploy rate CALLS/MILLISECONDS"
+        let (calls, window) = string.split_once(words[3], "/") ?=> |_| bad
+        next
+            .deploy_rate = Some(platform.operator.QuotaRate(
+            calls: int.parse(calls) ?=> |_| bad,
+            window_ms: int.parse(window) ?=> |_| bad,
+        ))
+    }
+    next.fork = chosen_forks(next.fork, words[4], words[5], words[6])?
+    Ok(take next)
+}
+
+fn quota_json(tenant: String, quota: platform.operator.TenantQuota) -> String {
+    let mut groups: Option[u64] = None
+    let mut live: Option[u64] = None
+    let mut template: Option[u64] = None
+    let mut rate = "null"
+    let mut fork = Some(platform.operator.default_fork_budget())
+    if let Some(limits) = view quota.limits {
+        groups = unlimited(limits.groups)
+        live = unlimited(limits.live)
+        template = limits.template_bytes
+        fork = clone(limits.fork)
+        if let Some(asked) = view limits.deploy_rate {
+            rate = "{\"calls\":\"\(asked.calls)\",\"window_ms\":\"\(asked.window_ms)\"}"
+        }
+    }
+    let forks = match fork {
+        Some(
+            budget,
+        ) => "{\"at_a_time\":\"\(budget.workers)\",\"capture_bytes\":\"\(budget.capture_bytes)\",\"reseal_bytes\":\"\(budget.reseal_bytes)\",\"job_capture_bytes\":\"\(budget.job_capture_bytes)\",\"job_reseal_bytes\":\"\(budget.job_reseal_bytes)\"}",
+        None => "null",
+    }
+    let used = view quota.used
+    "{\"tenant\":\(std.json.quote(tenant)),\"set\":\(option.is_some(quota.limits)),\"limits\":{\"groups\":\(quoted(decimal(groups))),\"live\":\(quoted(decimal(live))),\"template_bytes\":\(quoted(decimal(template))),\"deploy_rate\":\(rate),\"forks\":\(forks)},\"used\":{\"groups\":\"\(used.groups)\",\"live\":\"\(used.live)\",\"template_bytes\":\"\(used.template_bytes)\",\"forks\":\"\(used.fork_workers)\",\"fork_capture_bytes\":\"\(used.fork_capture_bytes)\",\"fork_reseal_bytes\":\"\(used.fork_reseal_bytes)\"}}\n"
+}
+
+fn limited(bound: Option[u64]) -> String {
+    option.unwrap_or(decimal(bound), "unlimited")
+}
+
+fn quota_text(tenant: String, quota: platform.operator.TenantQuota) -> String {
+    let used = view quota.used
+    let mut out = "tenant: \(tenant)\n"
+    let mut fork = Some(platform.operator.default_fork_budget())
+    match view quota.limits {
+        Some(limits) => {
+            string.push(
+                mut out, "groups: \(used.groups) of \(limited(unlimited(limits.groups)))\nlive: \(used.live) of \(limited(unlimited(limits.live)))\ntemplate bytes: \(used.template_bytes) of \(limited(limits.template_bytes))\n",
+            )
+            match view limits.deploy_rate {
+                Some(
+                    rate,
+                ) => string.push(mut out, "deploys: \(rate.calls) every \(rate.window_ms) ms\n"),
+                None => string.push(mut out, "deploys: unlimited\n"),
+            }
+            fork = clone(limits.fork)
+        },
+        None => string.push(
+            mut out, "no quota is set, so only the default fork budget applies\ngroups: \(used.groups)\nlive: \(used.live)\ntemplate bytes: \(used.template_bytes)\n",
+        ),
+    }
+    match fork {
+        Some(
+            budget,
+        ) => string.push(
+            mut out, "forks at a time: \(used.fork_workers) of \(budget.workers)\nbytes a fork may capture: \(budget.job_capture_bytes) (\(used.fork_capture_bytes) of \(budget.capture_bytes) in use)\nbytes a fork may reseal: \(budget.job_reseal_bytes) (\(used.fork_reseal_bytes) of \(budget.reseal_bytes) in use)\n",
+        ),
+        None => string.push(mut out, "forks: not allowed\n"),
+    }
+    take out
+}
+
+// quota FORMAT HI LO TENANT get|clear
+// quota FORMAT HI LO TENANT set GROUPS LIVE TEMPLATE_BYTES CALLS/MS FORKS CAPTURE RESEAL
+fn ask_quota(
+    take route: OperatorRoute,
+    c: Clock,
+    argv: Args,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let verb = option.unwrap_or(argument(argv, 5), "")
+    let count = args.len(argv)
+    let (
+        Some(hi),
+        Some(lo),
+        Some(tenant),
+        true,
+        true,
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        argument(argv, 4),
+        (count == 6 && (verb == "get" || verb == "clear")) || (count == 13 && verb == "set"),
+        format == "text" || format == "json",
+    ) else {
+        return Error(refuse(err, "quota", "invalid local operator arguments", 64))
+    }
+    let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
+    let answered = if verb == "clear" {
+        platform.operator.change_quota(client, tenant, None, within(c, ASK_MS))
+    } else {
+        platform.operator.tenant_quota(client, tenant, within(c, ASK_MS))
+    }
+    let mut quota = answered ?=> |why| quota_exit(err, why)
+    if verb == "set" {
+        let mut words: List[String] = []
+        for i in 6u64 .. 13 {
+            list.push(mut words, option.unwrap_or(argument(argv, i), ""))
+        }
+        let wanted = chosen_quota(quota.limits, words)
+            ?=> |why| cli_support.refuse(err, "hirsel", why, 64)
+        quota = platform.operator.change_quota(client, tenant, Some(take wanted), within(c, ASK_MS))
+            ?=> |why| quota_exit(err, why)
+    }
+    let shown = if format == "json" {
+        quota_json(tenant, quota)
+    } else {
+        quota_text(tenant, quota)
+    }
+    stdout.write(out, shown) ?=> |_| Exit(status: QUOTA_UNANSWERED)
+    Ok(())
+}
+
+fn quota_exit(err: Stderr, why: platform.operator.ClientError) -> Exit waits {
+    let (status, detail) = quota_refusal(why)
+    cli_support.refuse(err, "hirsel", detail, status)
+}

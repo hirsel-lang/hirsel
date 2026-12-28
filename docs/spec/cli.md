@@ -848,6 +848,36 @@ nothing. A group the host does not have exits 1. A host that does not answer wit
 no state. With `--json`, `target` is `{"kind":"host","authority":CATALOG}` and the
 outcome is `Observed` with effect `none`.
 
+### Tenant quota
+
+`hirsel host quota [TENANT] [--context NAME] [--json]` reads the limits of a tenant and what
+it uses. TENANT is `default` when omitted. A tenant without a quota shows the
+[default fork budget](launch.md#tenant-fork-budget), and `result.set` is false. An unlimited
+value is `null` in JSON, and so is `forks` when the tenant may not fork.
+
+With one or more of these options the command changes those limits, keeps the others and
+shows the quota that now applies:
+
+| Option | Limit |
+|---|---|
+| `--groups N\|none` | Groups, with the tenant's Places and forks. |
+| `--live N\|none` | Groups that run at once. |
+| `--template-bytes N\|none` | Bytes of published templates. |
+| `--deploy-rate CALLS/DURATION\|none` | Template publications and upgrades in one window, such as `20/1m`. |
+| `--forks N\|none` | Forks that run at once. `none` allows no fork, unlike the other limits. |
+| `--fork-capture-bytes N` | Bytes one fork may copy from its parent. |
+| `--fork-reseal-bytes N` | Bytes one fork may use to write its new Store. |
+
+The tenant's bytes are the bytes of one fork times the forks that run at once. The first
+change of a tenant without a quota writes the default fork budget with it. `--clear` removes
+the whole quota and conflicts with every limit. The command reads the quota and then
+replaces it, so of two changes at the same moment the last one stays.
+
+A read has the outcome `Observed` with effect `none`, a change `Applied` with effect
+`committed`. A limit below current use exits 1 with `failed`, and the quota stays. When no complete
+answer comes back the command exits 75 with `unavailable`; a change may then have
+reached the host, and a read shows it.
+
 ### Retiring a group
 
 `hirsel host retire --group NAME@INCARNATION [--delete-store] [--plan] [--request-id HEX] [--context NAME] [--json]`

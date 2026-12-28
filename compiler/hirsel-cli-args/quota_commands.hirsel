@@ -1,0 +1,169 @@
+/// The limits of `host quota`, in the order the helper takes them.
+const QUOTA_LIMITS: Inline[
+    String,
+    _,
+] = [
+    "--groups",
+    "--live",
+    "--template-bytes",
+    "--deploy-rate",
+    "--forks",
+    "--fork-capture-bytes",
+    "--fork-reseal-bytes",
+]
+
+fn changes_quota(opts: Map[String, String]) -> bool {
+    for flag in QUOTA_LIMITS {
+        if map.contains(opts, flag) {
+            return true
+        }
+    }
+    map.contains(opts, "--clear")
+}
+
+/// A limit as the helper takes it. Empty keeps the limit the tenant has.
+fn quota_word(opts: Map[String, String], flag: String) -> Result[String, String] {
+    let Some(text) = map.get(opts, flag) else {
+        return Ok("")
+    }
+    let per_fork = flag == "--fork-capture-bytes" || flag == "--fork-reseal-bytes"
+    if text == "none" && !per_fork {
+        return Ok("none")
+    }
+    if flag == "--deploy-rate" {
+        let bad = "--deploy-rate expects CALLS/DURATION, such as 20/1m, or none"
+        let (calls, window) = string.split_once(text, "/") ?=> |_| bad
+        let _ = number(calls, flag, false)?
+        let ms = parse.wait_duration(window) ?=> |_| bad
+        if ms == 0 {
+            return Error(bad)
+        }
+        return Ok("\(calls)/\(ms)")
+    }
+    let n = number(text, flag, per_fork || flag == "--forks")?
+    Ok("\(n)")
+}
+
+fn quota_words(req: parse.Request, opts: Map[String, String]) -> Result[List[String], String] {
+    let tenant = option.unwrap_or(clone(req.positional), "default")
+    if tenant == "" {
+        return Error("expected a tenant name")
+    }
+    if !changes_quota(opts) {
+        return Ok([take tenant, "get"])
+    }
+    let mut words: List[String] = [take tenant, "set"]
+    let mut limited = false
+    for flag in QUOTA_LIMITS {
+        limited = limited || map.contains(opts, flag)
+        list.push(mut words, quota_word(opts, flag)?)
+    }
+    if map.contains(opts, "--clear") {
+        if limited {
+            return Error("--clear removes the whole quota and conflicts with every limit")
+        }
+        return Ok([clone(words[0]), "clear"])
+    }
+    if map.get(opts, "--forks") == Some("none")
+        && (
+            map.contains(opts, "--fork-capture-bytes") || map.contains(opts, "--fork-reseal-bytes")
+        ) {
+        return Error("--forks none conflicts with the bytes of a fork")
+    }
+    Ok(take words)
+}
+
+fn quota_request(
+    commands: List[table.Command],
+    req: parse.Request,
+) -> Result[List[String], String] {
+    quota_words(req, option_values(commands[req.command], req)?)
+}
+
+/// Reads or changes the quota of one tenant on the host a saved context names.
+fn quota(
+    commands: List[table.Command],
+    plan: Plan,
+    req: parse.Request,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> render.Output waits {
+    let words = match quota_request(commands, req) {
+        Ok(take words) => take words,
+        Error(why) => return quota_refused(plan, Class(Invalid()), "invalid_input", why),
+    }
+    let context = startup_cmds.cli_opt_value(commands, req, "--context")
+    let local = match saved_host(plan, context, resolve) {
+        Ok(take local) => take local,
+        Error(refused) => return clone(refused),
+    }
+    let format = if plan.json {
+        "json"
+    } else {
+        "text"
+    }
+    let mut args: List[String] = ["quota", take format, "\(local.hi)", "\(local.lo)"]
+    for word in words {
+        list.push(mut args, clone(word))
+    }
+    match issue("fleet_ask", clone(local.state), args) {
+        Error(why) => blocked(plan, why),
+        Ok((status, out, err)) => quota_output(plan, local, status, out, err),
+    }
+}
+
+fn quota_refused(plan: Plan, exit: render.Exit, code: String, why: String) -> render.Output {
+    startup_cmds.install_failure_output(
+        plan.name,
+        plan.contract,
+        plan.json,
+        None,
+        exit,
+        code,
+        None,
+        why,
+        [],
+    )
+}
+
+fn quota_output(
+    plan: Plan,
+    local: LocalCatalog,
+    status: u8,
+    out: Bytes,
+    err: Bytes,
+) -> render.Output {
+    if status != 0 {
+        let (exit, code) = read_refusal_class(status, "failed")
+        return quota_refused(plan, exit, code, refusal_reason(status, err, "hirsel: "))
+    }
+    let text = string.lossy_utf8_range(out, 0, list.len(out))
+    if !plan.json && text != "" {
+        return render.Output(status: 0, out: clone(text), err: "")
+    }
+    let raw = std.string.trim(text)
+    let shaped = region r {
+        match std.json.parse(r, clone(raw)) {
+            Ok(doc) => unique_object(doc) && result.is_ok(std.json.text_field(doc, "tenant")),
+            Error(_) => false,
+        }
+    }
+    if !shaped {
+        return quota_refused(
+            plan,
+            Class(Blocked()),
+            "invalid_reply",
+            "the operator helper returned no readable quota",
+        )
+    }
+    let (kind, effect) = if plan.contract == "read" {
+        ("Observed", "none")
+    } else {
+        ("Applied", "committed")
+    }
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"target\":{\"kind\":\"host\",\"authority\":\"\(local.hi:016x)\(local.lo:016x)\"},\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(raw),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
