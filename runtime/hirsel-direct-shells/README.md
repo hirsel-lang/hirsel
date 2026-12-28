@@ -1291,9 +1291,14 @@ clients sign with P-256, Ed25519 or 2048 to 4096-bit RSA keys. Unsupported certi
 algorithms and unhandled critical extensions fail verification. A presenting
 client requires a CertificateRequest unless AllowMissing permits an unused credential.
 
-On Linux, `Trust.System` reads `/etc/ssl/certs/ca-certificates.crt`. A set
-`SSL_CERT_FILE` replaces that path. An empty or unreadable value supplies no
-roots, so the handshake fails with UnknownIssuer.
+On Linux, `Trust.System` uses only `SSL_CERT_FILE` when set, even if the
+value is empty or the file is missing. Otherwise it tries the files in
+[`system_paths_for(Linux)`](../../core/hosts/trust/trust.hirsel) in order,
+starting with `/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` and
+`/etc/pki/tls/certs/ca-bundle.crt`. Only a missing file advances the search.
+If no file exists or the selected bundle is unreadable or invalid, the
+handshake fails with `UnknownIssuer`.
 
 On macOS, `Trust.System` checks the leaf and then passes the peer's DER chain,
 verified name and the same wall-clock sample to SecTrust. SecTrust applies the

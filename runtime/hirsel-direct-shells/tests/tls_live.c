@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -795,8 +796,34 @@ static void check_legacy(Word ctx) {
     assert(!unlink("signature-ca.pem"));
 }
 
-// OpenSSL issues each chain. Its CA reaches the client only through the
-// system trust override.
+// Present the peer's CA only at the selected system path, independent of the host.
+static const char *const bundles[] = {
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem",
+    "/etc/ssl/cert.pem", "/opt/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/cacert.pem"
+};
+static size_t bundle_at, bundle_opens;
+static int bundle_error;
+
+int __wrap_open(const char *path, int flags, ...) {
+    if (bundle_at && flags == O_RDONLY) {
+        assert(bundle_opens < bundle_at && !strcmp(path, bundles[bundle_opens]));
+        if (++bundle_opens < bundle_at || bundle_error) {
+            errno = bundle_opens < bundle_at ? ENOENT : bundle_error;
+            return -1;
+        }
+        path = "signature-ca.pem";
+    }
+    mode_t mode = 0;
+    if (flags & O_CREAT || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    return openat(AT_FDCWD, path, flags, mode);
+}
+
 static void check_signatures(Word ctx) {
     static char *leaves[][2] = {
         {"alpha-rsa2048", "rsa_pss_rsae_sha256"}, {"rsa2049", "rsa_pss_rsae_sha384"},
@@ -857,11 +884,23 @@ static void check_signatures(Word ctx) {
     handshake_peer(ctx, path_args, 0x110, 0, 0x1302, 29, 262186);
     memcpy(args + 5, issuers[0], sizeof *issuers);
     args[8] = "untrusted";
-    char *others[] = {"server/ca.pem", "", NULL};
-    for (int i = 0; i < 3; i++) {
+    char *others[] = {"server/ca.pem", "", "missing-ca.pem", NULL};
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++) {
         assert(others[i] ? !setenv("SSL_CERT_FILE", others[i], 1) : !unsetenv("SSL_CERT_FILE"));
         openssl_peer(ctx, UNTRUSTED, 29, args);
     }
+    bundle_at = 2;
+    bundle_error = EACCES;
+    openssl_peer(ctx, UNTRUSTED, 29, args);
+    assert(bundle_opens == bundle_at);
+    bundle_error = 0;
+    args[8] = "none";
+    for (bundle_at = 1; bundle_at <= sizeof bundles / sizeof *bundles; bundle_at++) {
+        bundle_opens = 0;
+        openssl_peer(ctx, SIGNED, 29, args);
+        assert(bundle_opens == bundle_at);
+    }
+    bundle_at = 0;
     assert(!unlink("signature-ca.pem"));
 }
 
