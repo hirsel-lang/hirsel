@@ -13,6 +13,7 @@ const HBIN_VERSION: u64 = 2
 type HbinManifestState = Empty | Sealed(Bytes)
 
 type HbinIndex {
+    slot: Bytes,
     generation: u64,
     end: u64,
     count: u64,
@@ -22,7 +23,15 @@ type HbinIndex {
     forgotten: Map[Inline[u8, 32], bool],
 }
 
+type HbinStamp: plain + key {
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed_ns: u64,
+}
+
 pub opaque type Hbin {
+    stamp: Option[HbinStamp],
     file: HostFile,
     index: HbinIndex,
     // Whether `file` is open for writing too.
@@ -33,6 +42,7 @@ type HbinLive = Map[Inline[u8, 32], u64]
 
 fn hbin_empty(generation: u64) -> HbinIndex {
     HbinIndex(
+        slot: [],
         generation,
         end: HBIN_START,
         count: 0,
@@ -144,6 +154,7 @@ fn hbin_candidate(
         return None
     }
     Some(HbinIndex(
+        slot: clone(slot),
         generation,
         end,
         count,
@@ -159,13 +170,25 @@ fn hbin_index(mut file: HostFile, size: u64) -> Option[HbinIndex] waits {
         return None
     }
     let slots = hbin_read(mut file, 0, HBIN_START)?
+    hbin_from_slots(mut file, size, slots, hbin_first(slots))
+}
+
+fn hbin_first(slots: Bytes) -> u64 {
     let a: u64 = list.word_le(slots, 16)
     let b: u64 = list.word_le(slots, HBIN_SLOT + 16)
-    let first = if a >= b {
+    if a >= b {
         0u64
     } else {
         1u64
     }
+}
+
+fn hbin_from_slots(
+    mut file: HostFile,
+    size: u64,
+    slots: Bytes,
+    first: u64,
+) -> Option[HbinIndex] waits {
     for i in [first, 1 - first] {
         let slot = list.slice(slots, i * HBIN_SLOT, (i + 1) * HBIN_SLOT)
         let opened = hbin_candidate(mut file, size, slot, i)
@@ -183,6 +206,7 @@ fn hbin_open(dir: Dir, path: String) -> Option[Hbin] waits {
     let Ok(_) = host.stat(dir, clone(path)) else {
         return None
     }
+    let stamp = hbin_stamp(dir, path)
     let mut writes = true
     let mut opened = host.open(dir, clone(path), ReadWrite)
     if result.is_err(opened) {
@@ -192,15 +216,19 @@ fn hbin_open(dir: Dir, path: String) -> Option[Hbin] waits {
     let Ok(take mut file) = take opened else {
         return None
     }
-    let Ok(Stat(kind: File, size: size, ..)) = host.stat_file(mut file) else {
+    let Ok(Stat(kind: File, size: size, inode: inode, ..)) = host.stat_file(mut file) else {
+        return None
+    }
+    if let Some(named) = stamp && named.inode != inode {
         return None
     }
     let index = hbin_index(mut file, size)?
-    Some(Hbin(file: take file, index: take index, writes: writes))
+    Some(Hbin(stamp: stamp, file: take file, index: take index, writes: writes))
 }
 
 pub fn history_reader(store: self_host.BuildCache) -> Option[Hbin] waits {
-    hbin_open(store.workspace, "\(history_rel(store))/\(HBIN)")
+    let dir = result.ok(host.open_dir(store.workspace, history_rel(store)))?
+    hbin_open(dir, HBIN)
 }
 
 /// `history_reader` for the part `site` of a request. Its section counts the open and what it read.
@@ -221,43 +249,47 @@ pub fn reopen_history(
     mut timed: compile_stats.Sections,
 ) -> Option[Hbin] waits {
     compile_stats.enter(mut timed)
-    let mut opens = 0u64
     let mut reader = replace(mut kept, None)
-    let same = if let Some(mut held) = reader {
+    let reread = if let Some(mut held) = reader {
         hbin_reread(store, mut held)
     } else {
-        false
+        None
     }
-    if !same {
+    if let Some(read) = reread {
+        compile_stats.handled(mut timed, 0, read)
+    } else {
         reader = history_reader(store)
-        opens = 1
-    }
-    if let Some(found) = view reader {
-        compile_stats.handled(mut timed, opens, hbin_index_bytes(found.index))
+        if let Some(found) = view reader {
+            compile_stats.handled(mut timed, 1, hbin_index_bytes(found.index))
+        }
     }
     compile_stats.leave(mut timed, "history_open(\(site))")
     take reader
 }
 
-// Answers false once the history of `store` is another file, or has no index.
-fn hbin_reread(store: self_host.BuildCache, mut held: Hbin) -> bool waits {
-    let (
-        Ok(here),
-        Ok(named),
-    ) = (
-        host.stat_file(mut held.file),
-        host.stat(store.workspace, "\(history_rel(store))/\(HBIN)"),
-    ) else {
-        return false
+fn hbin_reread(store: self_host.BuildCache, mut held: Hbin) -> Option[u64] waits {
+    let prior = held.stamp?
+    let dir = result.ok(host.open_dir(store.workspace, history_rel(store)))?
+    let named = hbin_stamp(dir, HBIN)?
+    let here = result.ok(host.stat_file(mut held.file))?
+    if prior.device != named.device
+        || prior.inode != named.inode
+        || here.inode != named.inode
+        || here.size != named.size
+        || here.size < HBIN_START {
+        return None
     }
-    if here.inode != named.inode {
-        return false
+    let slots = hbin_read(mut held.file, 0, HBIN_START)?
+    let first = hbin_first(slots)
+    if prior == named
+        && here.size == held.index.end
+        && map.is_empty(held.index.forgotten)
+        && list.slice(slots, first * HBIN_SLOT, (first + 1) * HBIN_SLOT) == held.index.slot {
+        return Some(HBIN_START)
     }
-    let Some(take index) = hbin_index(mut held.file, here.size) else {
-        return false
-    }
-    held.index = take index
-    true
+    held.index = hbin_from_slots(mut held.file, here.size, slots, first)?
+    held.stamp = Some(named)
+    Some(hbin_index_bytes(held.index))
 }
 
 fn hbin_probe(table: Bytes, hash: Inline[u8, 32]) -> Option[u64] {
@@ -375,7 +407,7 @@ fn hbin_hold(dir: Dir, take kept: Option[HostFile]) -> Result[(HostFile, u64, u6
 fn hbin_held(take file: HostFile, size: u64) -> Hbin waits {
     let mut file = take file
     let index = option.unwrap_or(hbin_index(mut file, size), hbin_empty(0))
-    Hbin(file: take file, index: take index, writes: true)
+    Hbin(stamp: None, file: take file, index: take index, writes: true)
 }
 
 fn hbin_lock(dir: Dir) -> Result[Hbin, String] waits {
@@ -404,7 +436,7 @@ fn hbin_write(mut file: HostFile, at: u64, data: Bytes) -> Result[(), String] wa
 
 // Publication is a cache hint. A torn slot, table or manifest fails hbin_candidate.
 // Reordered writes to object bodies are caught independently by hbin_get before use.
-fn hbin_flip(mut file: HostFile, index: HbinIndex) -> Result[(), String] waits {
+fn hbin_flip(mut file: HostFile, mut index: HbinIndex) -> Result[(), String] waits {
     let off = index.end - list.len(index.table)
     if let Sealed(raw) = view index.manifest {
         hbin_write(mut file, off - list.len(raw), raw)?
@@ -412,7 +444,9 @@ fn hbin_flip(mut file: HostFile, index: HbinIndex) -> Result[(), String] waits {
     if !list.is_empty(index.table) {
         hbin_write(mut file, off, index.table)?
     }
-    hbin_write(mut file, (index.generation - 1) % 2 * HBIN_SLOT, hbin_slot(index))?
+    let slot = hbin_slot(index)
+    hbin_write(mut file, (index.generation - 1) % 2 * HBIN_SLOT, slot)?
+    index.slot = take slot
     Ok(())
 }
 
@@ -542,11 +576,16 @@ fn hbin_swap(dir: Dir, mut arena: Hbin, take staged: HbinStaged) -> Result[(), S
     )
     if let Ok(end) = copied {
         index.end = end + hbin_manifest_len(index.manifest) + list.len(index.table)
-        if result.is_ok(hbin_flip(mut staged.file, index))
+        if result.is_ok(hbin_flip(mut staged.file, mut index))
             && result.is_ok(host.sync(mut staged.file))
             && result.is_ok(host.rename(dir, HBIN_COPY, HBIN)) {
             let HbinStaged(file: take file, ..) = take staged
-            arena = Hbin(file: take file, index: take index, writes: true)
+            arena = Hbin(
+                stamp: hbin_stamp(dir, HBIN),
+                file: take file,
+                index: take index,
+                writes: true,
+            )
             return Ok(())
         }
     }
@@ -700,7 +739,8 @@ fn hbin_commit(
         hbin_slot_at(mut table, at, hash, off, n)
     }
     let end = tail + list.len(table) + hbin_manifest_len(manifest)
-    let index = HbinIndex(
+    let mut index = HbinIndex(
+        slot: [],
         generation: next_generation,
         end,
         count: map.len(live),
@@ -709,7 +749,7 @@ fn hbin_commit(
         manifest: take manifest,
         forgotten: map.new(),
     )
-    hbin_flip(mut arena.file, index)?
+    hbin_flip(mut arena.file, mut index)?
     arena.index = take index
     Ok(())
 }

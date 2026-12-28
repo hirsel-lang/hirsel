@@ -21,13 +21,15 @@ pub type UnitParseCache: codec {
 
 /// A saved bucket: the loaded page's name and its place in `pages` when nothing in it changed,
 /// else its new bytes.
-pub type ParsePage = LoadedPage(Inline[u8, 32], u64) | ChangedPage(Bytes)
+pub type ParsePage = LoadedPage(Inline[u8, 32], u64) | ChangedPage(Bytes) | EmptyBucket
 
-/// A saved file's content hash and size.
+/// A saved file's content hash and size. Zero size means this bucket has no file.
 pub type ParseFile = (Inline[u8, 32], u64)
 
 /// The files one compiler saved last. Rows are kept from the latest save to the oldest.
 pub type ParseRow = (Bytes, List[ParseFile])
+
+pkg const PARSE_CACHE_BUCKETS: u64 = 128
 
 /// Puts `row` first in place of its compiler's last one, then drops the oldest rows until the
 /// files of the rest fit in `most` bytes. Returns the files that no row left names.
@@ -36,6 +38,21 @@ pub fn replace_parse_row(
     take row: ParseRow,
     most: u64,
 ) -> List[Inline[u8, 32]] {
+    let mut row = take row
+    // Merge under the writer lock. An unread bucket belongs to the newest save,
+    // even if another command replaced it since the reader saw the index.
+    if list.len(row.1) == PARSE_CACHE_BUCKETS + 1 {
+        for (owner, files) in view rows {
+            if owner == row.0 && list.len(files) == list.len(row.1) {
+                for i in 0u64 .. PARSE_CACHE_BUCKETS {
+                    if row.1[i].1 == 0 {
+                        row.1[i] = files[i]
+                    }
+                }
+                break
+            }
+        }
+    }
     let mut old = replace(mut rows, ir.empty_list())
     let mut named: Map[Inline[u8, 32], bool] = map.new()
     let mut gone: List[Inline[u8, 32]] = ir.empty_list()
@@ -53,8 +70,10 @@ pub fn replace_parse_row(
         }
         full = full || !replaced && size > room
         if replaced || full {
-            for (name, _) in next.1 {
-                ir.push(mut gone, name)
+            for (name, n) in next.1 {
+                if n != 0 {
+                    ir.push(mut gone, name)
+                }
             }
             continue
         }
@@ -74,8 +93,6 @@ pub fn replace_parse_row(
 }
 
 // An edited file is saved with the rest of its bucket, so there are many small ones.
-pkg const PARSE_CACHE_BUCKETS: u64 = 128
-
 const PARSE_CACHE_BUCKET_MAX: u64 = 16
 
 const PARSE_CACHE_STD_MAX: u64 = 2048
@@ -148,6 +165,34 @@ pkg fn unit_parse_key(staged: bool, body: bool, piece: Digest) -> Digest {
     )
     put_digest(mut buf, piece)
     digest_bytes(buf)
+}
+
+// Use the member parser's unit boundaries, including separators and foreign headers.
+// The library's units are known only after standard module discovery.
+pkg fn read_parse_buckets(
+    mut next: SourceReads,
+    input: MemberInput,
+    read: scoped fn(mut UnitParseCache, u64) waits,
+) waits {
+    let mut staged: List[bool] = []
+    let mut seen: List[bool] = []
+    ir.fill(mut staged, list.len(input.units), false)
+    ir.fill(mut seen, PARSE_CACHE_BUCKETS, false)
+    for (i, _) in input.foreign {
+        staged[i] = true
+    }
+    let mut start = 0u64
+    for i in 0u64 .. list.len(input.units) {
+        let unit = view input.units[i]
+        let end = unit.start + unit.len
+        let hash = captured_hash(next.parse_cache, unit.name, ir.slice_list(input.text, start, end))
+        let bucket = parse_bucket(unit_parse_key(staged[i], unit.package == CORE_PACKAGE, hash))
+        if !seen[bucket] {
+            read(mut next.parse_cache, bucket)
+            seen[bucket] = true
+        }
+        start = end
+    }
 }
 
 fn std_inventory_key(modules: Map[String, List[u64]]) -> Digest {
@@ -319,6 +364,7 @@ pub fn parse_cache_pages(cache: UnitParseCache) -> List[ParsePage] {
     for b in 0u64 .. PARSE_CACHE_BUCKETS {
         let mut rows = replace(mut buckets[b], ir.empty_list())
         if list.is_empty(rows) {
+            ir.push(mut out, EmptyBucket)
             continue
         }
         if let Some(p) = unchanged_page(cache, rows) {

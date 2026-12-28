@@ -807,6 +807,7 @@ pub opaque type ResidentCompiler {
 
 // A build whose executable is saved and whose checks and code are only in this process.
 type UnsavedBuild {
+    slots: List[prepared_run.Blob],
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
@@ -840,6 +841,7 @@ type PendingPublication {
 }
 
 type DeferredRevision {
+    prior: prepared_run.PriorParts,
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
@@ -909,6 +911,7 @@ pub fn save_build(
     take slot: Option[prepared_run.Reservation],
     store: self_host.BuildCache,
     mut reader: Option[prepared_run.Hbin],
+    take prior: prepared_run.PriorParts,
     identity: Bytes,
     root: String,
     take artifact: Option[prepared_run.ArtifactInfo],
@@ -931,6 +934,7 @@ pub fn save_build(
                 let _ = prepared_run.image_fits(image, mut notes)
             }
             let revision = DeferredRevision(
+                prior: take prior,
                 store: clone(store),
                 identity: clone(identity),
                 root: clone(root),
@@ -954,6 +958,7 @@ pub fn save_build(
         prepared_run.send_revision(
             store,
             mut reader,
+            prior,
             identity,
             root,
             take artifact,
@@ -1042,9 +1047,12 @@ const TARGETED_LOADS: u64 = 3
 
 /// How long to wait for another request before `settle_resident`, if there is something to save.
 /// Work that took long to do is saved at once.
-pub fn unsettled(hot: ResidentCompiler) -> Option[u64] {
+pub fn unsettled(hot: ResidentCompiler) -> Option[u64] waits {
     let Some(due) = view hot.unsaved else {
         return None
+    }
+    if let Some(save) = view hot.settling && prepared_run.settlement_waiting(save) {
+        return Some(QUIET_MS)
     }
     Some(
         if due.large || option.is_some(view hot.settling) {
@@ -1095,7 +1103,7 @@ fn settle_part(mut hot: ResidentCompiler, leaving: bool, mut notes: String) -> b
             mut save,
             mut hot.history,
             held.members.pages,
-            hot.program.checkpoint,
+            mut hot.program.checkpoint,
             mut held.lowering,
             leaving,
             mut notes,
@@ -1115,21 +1123,24 @@ fn settle_part(mut hot: ResidentCompiler, leaving: bool, mut notes: String) -> b
 }
 
 fn begin_settling(mut hot: ResidentCompiler) -> Option[prepared_run.Settlement] waits {
-    let due = view hot.unsaved?
-    let checks = if due.rechecked {
-        clone(due.checks)
-    } else {
-        None
+    if let Some(mut due) = hot.unsaved {
+        let checks = if due.rechecked {
+            clone(due.checks)
+        } else {
+            None
+        }
+        return Some(prepared_run.begin_settlement(
+            due.store,
+            mut hot.history,
+            replace(mut due.slots, []),
+            due.identity,
+            due.root,
+            due.guard,
+            take checks,
+            due.build,
+        ))
     }
-    Some(prepared_run.begin_settlement(
-        due.store,
-        mut hot.history,
-        due.identity,
-        due.root,
-        due.guard,
-        take checks,
-        due.build,
-    ))
+    None
 }
 
 fn flush_image(
@@ -1140,6 +1151,7 @@ fn flush_image(
     mut notes: String,
 ) -> Result[prepared_run.SaveReceipt, String] waits {
     let DeferredRevision(
+        prior: take prior,
         store: take store,
         identity: take identity,
         root: take root,
@@ -1157,6 +1169,7 @@ fn flush_image(
     let sent = prepared_run.send_revision(
         store,
         mut reader,
+        prior,
         identity,
         root,
         take artifact,
@@ -2275,7 +2288,13 @@ fn compile_with(
         }
     }
     if defer_parses {
-        next_reads = stored_reads(storage, cache, mut sections)
+        if let Some(store) = view storage {
+            let (take reads, take files) = prepared_run.parse_directory(store, pin, mut sections)
+            next_reads = take reads
+            prepared_run.read_target_buckets(store, input, files, mut next_reads, mut sections)
+        } else {
+            next_reads = stored_reads(storage, cache, mut sections)
+        }
         check.captured_hashes(mut next_reads, replace(mut library.hashes, map.new()))
     }
     let joined = join_request_library(
@@ -3051,6 +3070,13 @@ fn compile_with(
         native.Unverified([])
     }
     prepared_run.swap_reader(mut held_check, mut snapshot)
+    let mut page_basis: prepared_run.PriorParts = if let Some(
+        (_, identity),
+    ) = view revision && write_cache {
+        prepared_run.prior_parts(history, identity, prepared_run.writer_identity())
+    } else {
+        ([], [])
+    }
     drop(take history)
     if let Some(
         plan,
@@ -3603,8 +3629,10 @@ fn compile_with(
                                 None => (false, false),
                             }
                             if counts.rechecked + counts.compiled > 0 || earlier.0 {
+                                // The image goes first. Only the later lowering save needs its slots.
                                 peer
                                     .unsaved = Some(UnsavedBuild(
+                                    slots: replace(mut page_basis.1, []),
                                     store: clone(store),
                                     identity: clone(identity),
                                     root: clone(root_hex),
@@ -3669,6 +3697,7 @@ fn compile_with(
                         take slot,
                         store,
                         mut snapshot,
+                        take page_basis,
                         identity,
                         root_hex,
                         take artifact,

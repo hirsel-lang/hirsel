@@ -138,6 +138,7 @@ pub fn component_hit(
                 None,
                 store,
                 mut reader,
+                prior_parts(history, identity, writer_identity()),
                 identity,
                 root,
                 Some(take artifact),
@@ -302,6 +303,16 @@ pub fn source_stamp(dir: Dir, leaf: String) -> Option[check.SourceStamp] waits {
     ))
 }
 
+fn hbin_stamp(dir: Dir, leaf: String) -> Option[HbinStamp] waits {
+    let stamp = source_stamp(dir, leaf)?
+    Some(HbinStamp(
+        device: stamp.device,
+        inode: stamp.inode,
+        size: stamp.size,
+        changed_ns: stamp.changed_ns,
+    ))
+}
+
 const PARSE_INDEX: String = "parse-index.hpack"
 
 // None when there is an index that this process cannot read.
@@ -330,7 +341,9 @@ fn charge_parses(mut live: Map[String, bool], rows: List[check.ParseRow]) -> u64
     let mut size = 0u64
     for (_, files) in rows {
         for (hash, n) in files {
-            size = int.saturating_add(size, charge_file(mut live, parse_blob_name(hash), n))
+            if n > 0 {
+                size = int.saturating_add(size, charge_file(mut live, parse_blob_name(hash), n))
+            }
         }
     }
     size
@@ -381,6 +394,9 @@ fn read_parse_file(
     mut timed: compile_stats.Sections,
 ) waits {
     let (hash, n) = file
+    if n == 0 {
+        return
+    }
     let key = cache_auth.inline32_to_bytes(hash)
     if let Some(take data) = open_record_in(store, scope, parse_blob_name(hash), key) {
         compile_stats.handled(mut timed, 1, list.len(data))
@@ -434,12 +450,16 @@ fn write_pages(
     mut timed: compile_stats.Sections,
 ) -> bool waits {
     for ((hash, n), page) in made {
+        if n == 0 {
+            continue
+        }
         let name = parse_blob_name(hash)
         if object_exists(dir, clone(name)) {
             continue
         }
         let key = cache_auth.inline32_to_bytes(hash)
         let ok = match view page {
+            EmptyBucket => false,
             LoadedPage(_, at) => write_parse_record(store, dir, name, key, cache.pages[at]),
             ChangedPage(data) => write_parse_record(store, dir, name, key, data),
         }
@@ -513,6 +533,7 @@ pub fn save_parse_cache(
     list.push(mut pages, check.ChangedPage(check.encode_std_refs(cache)))
     for take page in pages {
         let file = match view page {
+            EmptyBucket => ([0u8; 32], 0u64),
             LoadedPage(name, at) => (name, list.len(cache.pages[at])),
             ChangedPage(data) => (std.sha256.hash(data), list.len(data)),
         }
@@ -1469,6 +1490,7 @@ fn release_history(
         shards: take shards,
         ..,
     ) = take held
+    arena.stamp = hbin_stamp(dir, HBIN)
     let _ = host.unlock(mut arena.file)
     compile_stats.enter(mut timed)
     for shard in shards {
@@ -1476,6 +1498,15 @@ fn release_history(
     }
     compile_stats.leave(mut timed, "history_write")
     IdleHistory(arena: take arena, parses: take parses)
+}
+
+// The temporary can outlive a stopped writer. Only its lock means a copy is in progress.
+fn copying_history(store: self_host.BuildCache) -> bool waits {
+    let path = "\(history_rel(store))/\(HBIN_COPY)"
+    let Ok(mut file) = host.open(store.workspace, path, Read) else {
+        return false
+    }
+    !result.unwrap_or(host.try_lock_shared(mut file), true)
 }
 
 // Rewrites the history once enough of it is no longer named, and does nothing before. A failure
@@ -1717,7 +1748,8 @@ fn stage_revision(
         }
     }
     compile_stats.enter(mut timed)
-    let paged = page_parts(mut arena, mut ready, mut objects, rows, mut timed)
+    let prior = prior_parts(rows, ready.row.identity, ready.row.writer)
+    let paged = page_parts(mut arena, mut ready, mut objects, prior, mut timed)
     compile_stats.leave(mut timed, "history_encode")
     if let Error(take why) = paged {
         return RowFailed(take why)
@@ -2438,11 +2470,13 @@ fn read_stream(
 }
 
 // The newest component and image rows that builds of the same target left.
-fn prior_parts(rows: List[Revision], row: Revision) -> (List[Blob], List[Blob]) {
+pub type PriorParts = (List[Blob], List[Blob])
+
+pub fn prior_parts(rows: List[Revision], identity: Bytes, writer: Bytes) -> PriorParts {
     let mut component: List[Blob] = []
     let mut slots: List[Blob] = []
     for other in rows {
-        if other.identity != row.identity || other.writer != row.writer {
+        if other.identity != identity || other.writer != writer {
             continue
         }
         if list.is_empty(component) {
@@ -2463,10 +2497,10 @@ fn page_parts(
     mut arena: Hbin,
     mut ready: PreparedRevision,
     mut objects: Objects,
-    rows: List[Revision],
+    prior: PriorParts,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    let (component, slots) = prior_parts(rows, ready.row)
+    let (component, slots) = view prior
     if !list.is_empty(ready.component) {
         let data = replace(mut ready.component, [])
         ready.row.component = add_pages(mut arena, mut objects, data, component, mut timed)
@@ -2491,17 +2525,12 @@ fn page_parts(
 
 // Leaves in `ready` only the pages that the history in `reader` lacks, with those of `image`.
 fn leave_saved(
-    store: self_host.BuildCache,
+    prior: PriorParts,
     mut reader: Option[Hbin],
     mut ready: PreparedRevision,
     image: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    let rows = if list.is_empty(ready.component) && list.is_empty(ready.slots) {
-        []
-    } else {
-        history_revisions(store, reader, ready.row.identity, 0, mut timed)
-    }
     compile_stats.enter(mut timed)
     let mut chunks: List[Blob] = []
     if let Some((_, _, _, _, _, linked)) = view ready.row.output {
@@ -2509,7 +2538,7 @@ fn leave_saved(
     }
     if let Some(mut arena) = reader {
         let mut objects = replace(mut ready.objects, map.new())
-        let paged = page_parts(mut arena, mut ready, mut objects, rows, mut timed)
+        let paged = page_parts(mut arena, mut ready, mut objects, prior, mut timed)
         ready.objects = take objects
         paged?
         let mut saved: List[Inline[u8, 32]] = []
@@ -2629,6 +2658,7 @@ pub fn has_place(slot: Option[Reservation]) -> bool {
 /// the one that has.
 pub opaque type Settlement {
     store: self_host.BuildCache,
+    prior: PriorParts,
     identity: Bytes,
     root: String,
     guard: Inline[u32, 8],
@@ -2637,8 +2667,10 @@ pub opaque type Settlement {
     checks: Option[Bytes],
     build: Option[Inline[u32, 8]],
     staged: Option[PreparedRevision],
-    members: MemberPages,
+    fresh: List[(Blob, Bytes)],
+    saved: List[Blob],
     page: u64,
+    offset: u64,
     stage: SettleStage,
     timed: compile_stats.Sections,
     // The time that its steps took. Requests run between them.
@@ -2659,6 +2691,7 @@ type SettleStage =
 pub fn begin_settlement(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
+    take slots: List[Blob],
     identity: Bytes,
     root: String,
     guard: Inline[u32, 8],
@@ -2678,6 +2711,7 @@ pub fn begin_settlement(
     native.lap(mut at, mut spent)
     Settlement(
         store: clone(store),
+        prior: ([], take slots),
         identity: clone(identity),
         root: clone(root),
         guard: guard,
@@ -2685,8 +2719,10 @@ pub fn begin_settlement(
         checks: take checks,
         build: build,
         staged: None,
-        members: no_pages(),
+        fresh: [],
+        saved: [],
         page: 0,
+        offset: 0,
         stage: SettleCopy,
         timed: take timed,
         spent: spent,
@@ -2709,6 +2745,15 @@ pub fn settlement_cost(save: Settlement) -> String {
     "settled in \(save.spent / 1000000) ms, \(opens) \(files) opened"
 }
 
+// A publisher copying the history cannot take the next ticket yet. Let the
+// resident serve requests between attempts, within this reservation's lifetime.
+pub fn settlement_waiting(save: Settlement) -> bool waits {
+    if let (SettleSend(_), Some(Ok(Some(slot)))) = (view save.stage, view save.slot) {
+        return copying_history(save.store) && !queue_expired(now_ns(), slot.record.0)
+    }
+    false
+}
+
 /// Does the next part of `save`, whose code is in the pages `held` and in `lowering`, and whose
 /// checks are in `last` if that is still of the same build. Answers None until the last. A process
 /// that is `leaving` builds nothing more, so its lowering moves into the save. Any other keeps it
@@ -2717,13 +2762,16 @@ pub fn settle_step(
     mut save: Settlement,
     mut reader: Option[Hbin],
     held: List[Bytes],
-    last: check.Checkpoint,
+    mut last: check.Checkpoint,
     mut lowering: native.Lowering,
     leaving: bool,
     mut notes: String,
 ) -> Option[Result[SaveReceipt, String]] waits {
+    if !leaving && settlement_waiting(save) {
+        return None
+    }
     let mut at = native.clock_ns()
-    let sent = settle_stage(mut save, mut reader, held, last, mut lowering, leaving, mut notes)
+    let sent = settle_stage(mut save, mut reader, held, mut last, mut lowering, leaving, mut notes)
     native.lap(mut at, mut save.spent)
     take sent
 }
@@ -2732,7 +2780,7 @@ fn settle_stage(
     mut save: Settlement,
     mut reader: Option[Hbin],
     held: List[Bytes],
-    last: check.Checkpoint,
+    mut last: check.Checkpoint,
     mut lowering: native.Lowering,
     leaving: bool,
     mut notes: String,
@@ -2748,7 +2796,13 @@ fn settle_stage(
             if option.is_some(view save.checks)
                 && last.build == save.build
                 && !list.is_empty(last.proofs) {
-                save.stage = SettleChecks(clone(last))
+                save.stage = SettleChecks(
+                    if leaving {
+                        replace(mut last, check.no_checkpoint())
+                    } else {
+                        clone(last)
+                    },
+                )
             }
             None
         }
@@ -2773,7 +2827,7 @@ fn settle_stage(
             if let Some(mut proofs) = save.staged && save.store.shared {
                 if let Error(
                     take why,
-                ) = leave_saved(save.store, mut reader, mut proofs, [], mut save.timed) {
+                ) = leave_saved(([], []), mut reader, mut proofs, [], mut save.timed) {
                     return Some(Error(take why))
                 }
             }
@@ -2783,18 +2837,29 @@ fn settle_stage(
             let mut size = 0u64
             while save.page < list.len(held) && size < SETTLED_PAGE_BYTES {
                 let page = view held[save.page]
-                size += list.len(page)
-                for take part in native.divided_page(page, SETTLED_PAGE_BYTES) {
+                if size > 0 && list.len(page) > SETTLED_PAGE_BYTES - size {
+                    break
+                }
+                let end = native.member_page_end(page, save.offset, SETTLED_PAGE_BYTES)
+                if end > save.offset {
+                    let part = list.slice(page, save.offset, end)
                     let blob = (std.sha256.hash(part), list.len(part))
                     if let Some(
                         snapshot,
                     ) = view reader && hbin_address(snapshot.index, blob) != None {
-                        list.push(mut save.members.old, (blob, 0))
+                        list.push(mut save.saved, blob)
                     } else if blob.1 + 1024 <= HISTORY_OBJECT_BYTES {
-                        list.push(mut save.members.pages, take part)
+                        list.push(mut save.fresh, (blob, clone(part)))
                     }
+                    size += blob.1
                 }
-                save.page += 1
+                if end == save.offset || end == list.len(page) {
+                    save.page += 1
+                    save.offset = 0
+                } else {
+                    save.offset = end
+                    break
+                }
             }
             if save.page >= list.len(held) {
                 save.stage = SettleCode
@@ -2817,7 +2882,7 @@ fn settle_stage(
                 save.root,
                 None,
                 [],
-                (replace(mut save.members, no_pages()), LoweredRevision(save.guard, take code)),
+                (no_pages(), LoweredRevision(save.guard, take code)),
                 None,
                 no_held_check(),
                 None,
@@ -2825,7 +2890,12 @@ fn settle_stage(
                 mut save.timed,
             )
             match take made {
-                Ok(take ready) => {
+                Ok(take mut ready) => {
+                    for take (blob, take data) in replace(mut save.fresh, []) {
+                        list.push(mut ready.row.members, blob)
+                        map.insert(mut ready.objects, blob.0, take data)
+                    }
+                    list.append(mut ready.row.members, replace(mut save.saved, []))
                     save.stage = if save.store.shared {
                         SettleRest(take ready)
                     } else {
@@ -2840,7 +2910,7 @@ fn settle_stage(
             let mut ready = take made
             if let Error(
                 take why,
-            ) = leave_saved(save.store, mut reader, mut ready, [], mut save.timed) {
+            ) = leave_saved(save.prior, mut reader, mut ready, [], mut save.timed) {
                 return Some(Error(take why))
             }
             save.stage = SettleSend(take ready)
@@ -2873,6 +2943,7 @@ fn settle_stage(
 pub fn send_revision(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
+    prior: PriorParts,
     identity: Bytes,
     root: String,
     take artifact: Option[ArtifactInfo],
@@ -2908,9 +2979,9 @@ pub fn send_revision(
     )?
     if store.shared {
         if let Some(mut proofs) = checks {
-            leave_saved(store, mut reader, mut proofs, [], mut timed)?
+            leave_saved(([], []), mut reader, mut proofs, [], mut timed)?
         }
-        leave_saved(store, mut reader, mut ready, image, mut timed)?
+        leave_saved(prior, mut reader, mut ready, image, mut timed)?
     }
     publish(store, take held, take checks, take ready, mut flight, mut timed)
 }
@@ -4379,8 +4450,6 @@ pub fn restore_columns(
     let Some(store) = view storage else {
         return false
     }
-    // Loading columns changes page-relative offsets.
-    held.matching = []
     read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, wanted, mut timed)
 }
 
@@ -4413,6 +4482,33 @@ pub fn whole_check(
     true
 }
 
+// A restored column moves from a body page to the tail of the resident bytes. Count
+// unreferenced bytes across both stores, including tails left by earlier edits.
+fn reusable_proofs(mut held: HeldCheck, cp: check.Checkpoint) -> bool {
+    if list.is_empty(held.matching) {
+        return false
+    }
+    let base = bytes_held(held.pages.tables[PROOF_VALUES])
+    let size = list.len(cp.blob)
+    if base > size {
+        return false
+    }
+    let total = int.saturating_add(size, bytes_held(held.pages.tables[BODY_VALUES]))
+    let mut live = 0u64
+    let mut seen: Map[u64, bool] = map.new()
+    for i in 0u64 .. list.len(cp.proofs) {
+        let row = view cp.proofs[i]
+        if row.start >= base && row.start < size {
+            held.matching[i / ROW_COUNT] = false
+        }
+        if !map.contains(seen, row.start) {
+            map.insert(mut seen, row.start, true)
+            live += row.len + (row.prefix & 0xFFFFFFFF)
+        }
+    }
+    live >= total - total / 8
+}
+
 fn prepare_save(
     store: self_host.BuildCache,
     mut cp: check.Checkpoint,
@@ -4420,7 +4516,7 @@ fn prepare_save(
     lowering: native.Lowering,
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    if !list.is_empty(reuse.matching) {
+    if reusable_proofs(mut reuse, cp) {
         return true
     }
     if !whole_check(store, mut reuse, mut cp, mut timed) {
