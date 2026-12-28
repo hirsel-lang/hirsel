@@ -9,6 +9,9 @@
 // A node is a slot, what a slot owns, what a parameter lends, the result, or a block that the
 // body allocates. A row of bits says which nodes what a value or node holds may point at, and
 // another which nodes can be reached from a node that way.
+//
+// The environment of a closure has two nodes. One is its own storage and what it owns, which end
+// with the closure. The other is all that its captured pointers lend, which outlives the closure.
 
 const LENDS_COPIES: u8 = 0
 
@@ -33,6 +36,13 @@ type LentOut {
     // For each type, one more than how it lends, and one more than whether it keeps an array.
     lends: Bytes,
     keeps: Bytes,
+    // For each type, twice over, one more than whether a copy of its words shares what it owns.
+    owns: Bytes,
+    // The nodes of a closure's environment and of what it captured by pointer, or `nodes` for a
+    // body that has none, and the value that points to the environment.
+    env: u64,
+    captured: u64,
+    entry: Option[u32],
     grew: bool,
     spent: u64,
 }
@@ -240,6 +250,10 @@ fn set_node(w: LentOut, mut set: List[u64], n: u64) {
     set[n / 64] = set[n / 64] | 1u64 << n % 64
 }
 
+fn names_node(set: List[u64], n: u64) -> bool {
+    !list.is_empty(set) && (set[n / 64] >> n % 64 & 1) != 0
+}
+
 fn also(mut all: List[u64], more: List[u64]) {
     if list.is_empty(all) {
         list.append(mut all, more)
@@ -287,14 +301,216 @@ fn reached_nodes(mut w: LentOut, nodes: List[u64]) -> Result[List[u64], Admissio
     Ok(take out)
 }
 
-// What the places `nodes` hold may point at.
-fn held_nodes(mut w: LentOut, nodes: List[u64]) -> Result[List[u64], AdmissionError] {
+// What the places `nodes` hold may point at. What is read from an environment points into what
+// it owns only when `owned`.
+fn held_nodes(mut w: LentOut, nodes: List[u64], owned: bool) -> Result[List[u64], AdmissionError] {
     let mut out: List[u64] = list.new()
     for n in nodes {
         also_row(mut w, mut out, n)?
-        set_node(w, mut out, owned_node(w, n))
+        if owned || n != w.env {
+            set_node(w, mut out, owned_node(w, n))
+        }
     }
     Ok(take out)
+}
+
+// Whether a pointer word is one that its place owns. An address may state an owned word as a
+// pointer to its node, but never as a pointer to a place. A walk that begins at the environment
+// reads the types that the closure was made with, where a pointer is always borrowed.
+fn pointer_owns(raw: Bytes, m: Module, pt: u32, entry: bool) -> bool {
+    !entry && raw[m.tables.pointees[int.widen(pt)].wire.start] != 0
+}
+
+// Whether a copy of the words of the field type at `start` shares what the field owns.
+fn field_owns(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    start: u64,
+    entry: bool,
+) -> Result[bool, AdmissionError] {
+    let mut memo: Option[u64] = None
+    if raw[start] == 1 {
+        let mut at = start + 1
+        let t: u64 = int.widen(index(raw, mut at)?)
+        let k = t * 2
+            + if entry {
+                1u64
+            } else {
+                0u64
+            }
+        if w.owns[k] != 0 {
+            return Ok(w.owns[k] == 2)
+        }
+        memo = Some(k)
+    }
+    walk(mut w.spent, list.len(m.tables.types))?
+    let mut seen = filled(list.len(m.tables.types), 0)
+    let mut todo: List[u64] = [start]
+    let mut any = false
+    while let Some(here) = list.pop(mut todo) {
+        walk(mut w.spent, 1)?
+        let mut at = here + 1
+        any = match raw[here] {
+            0 | 6 | 8 | 10 | 11 | 14 | 15 | 16 | 17 | 18 | 19 => false,
+            23 | 24 | 25 | 26 | 28 | 29 | 30 | 32 => false,
+            27 | 31 => pointer_owns(raw, m, index(raw, mut at)?, entry),
+            12 => raw[at] != 4,
+            7 => {
+                list.push(mut todo, at)
+                false
+            },
+            1 => {
+                let t: u64 = int.widen(index(raw, mut at)?)
+                let row = view m.tables.types[t]
+                let repr = row_repr(raw, row)?
+                if seen[t] == 0 && repr != 1 && repr != 2 {
+                    seen[t] = 1
+                    for field in fields_of(m.tables, row) {
+                        list.push(mut todo, field.start)
+                    }
+                }
+                repr == 1
+            },
+            _ => true,
+        }
+        if any {
+            break
+        }
+    }
+    if let Some(k) = memo {
+        w.owns[k] = if any {
+            2u8
+        } else {
+            1u8
+        }
+    }
+    Ok(any)
+}
+
+fn kind_owns(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    kind: At,
+    entry: bool,
+) -> Result[bool, AdmissionError] {
+    match kind {
+        AtDecl(t) => {
+            for field in fields_of(m.tables, m.tables.types[int.widen(t)]) {
+                if field_owns(mut w, raw, m, field.start, entry)? {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+        AtPointer(t) => Ok(row_repr(raw, m.tables.types[int.widen(t)])? == 1),
+        AtPtrVal(pt) => Ok(pointer_owns(raw, m, pt, entry)),
+        AtArray(start, _) | AtField(start, _) => field_owns(mut w, raw, m, start, entry),
+        AtWord(..) | AtStatic(..) => Ok(false),
+        AtBoxed(..)
+            | AtCounted(..)
+            | AtNode(..)
+            | AtEnv(..)
+            | AtCarrier(..)
+            | AtStorage(..)
+            | AtData(..)
+            | AtRegion(..)
+            | AtEntry(..)
+            | AtWords
+            | AtDescriptor(..)
+            | AtPack(..)
+            | AtOpaque => Ok(true),
+    }
+}
+
+// Whether what is read at address `a` points into what the place owns, and not only at what the
+// place borrows.
+fn reads_owned(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    a: u32,
+) -> Result[bool, AdmissionError] {
+    let walked = view p.addresses[int.widen(a)].walked
+    if walked.hold != HoldOwned {
+        return Ok(false)
+    }
+    kind_owns(mut w, raw, m, walked.kind, option.is_some(w.entry) && walked.base == w.entry)
+}
+
+// Whether address `a`, whose root names `roots`, may end in what an environment owns. Each
+// dereference stays there through what the environment owns, and leaves through what it borrows.
+fn ends_in_env(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    a: u32,
+    roots: List[u64],
+) -> Result[bool, AdmissionError] {
+    let entry = option.is_some(w.entry) && p.addresses[int.widen(a)].walked.base == w.entry
+    let mut chain: List[u64] = [int.widen(a)]
+    let mut from: u64 = int.widen(a)
+    while b.addresses[from].refs[0].kind == AddressRef {
+        walk(mut w.spent, 1)?
+        from = int.widen(b.addresses[from].refs[0].id)
+        list.push(mut chain, from)
+    }
+    let mut places = clone(roots)
+    while let Some(i) = list.pop(mut chain) {
+        // The rule of a handle's own read types it, and no step says what it names.
+        if p.addresses[i].walked.kind == AtOpaque {
+            return Ok(true)
+        }
+        let base = view b.addresses[i].refs[0]
+        let mut hold = Owned
+        let mut kind = if base.kind == AddressRef {
+            let prior = view p.addresses[int.widen(base.id)].walked
+            hold = match prior.hold {
+                HoldOwned => Owned,
+                HoldBuffered => Buffered,
+                HoldViewed | HoldKeepsView => Viewed,
+            }
+            clone(prior.kind)
+        } else if base.kind == SlotRef {
+            place_base(raw, m, b.slots[int.widen(base.id)].place_at)?
+        } else if let Pointer(pt) = value_type(b, base.id) {
+            pointee_base(raw, m, pt, 0, i, mut hold)?
+        } else {
+            return Ok(true)
+        }
+        let mut at = base.end
+        let count = number(raw, mut at)?
+        for _ in 0u64 .. count {
+            walk(mut w.spent, 1)?
+            let step = decode_path_step(raw, mut at)?
+            let borrowed = hold != Owned
+            if hold == Buffered {
+                hold = Owned
+            }
+            kind = match step {
+                StepDeref => {
+                    let mut inner = hold
+                    let on = unwrapped(raw, m, kind, mut inner)?
+                    let owned = !borrowed && inner == Owned && kind_owns(mut w, raw, m, on, entry)?
+                    places = set_nodes(held_nodes(mut w, places, owned)?)
+                    deref_kind(raw, m, kind, 0, i, mut hold)?
+                },
+                StepIndex(_) => {
+                    let into = unwrapped(raw, m, kind, mut hold)?
+                    index_step(raw, m, into, 3, 0, i, mut hold)?
+                },
+                StepElement(_) => index_step(raw, m, kind, 4, 0, i, mut hold)?,
+                StepByteOffset(_) => place_base(raw, m, b.addresses[i].place_at)?,
+                StepSeqWord(word) => header_word(raw, m, kind, int.widen(word), 0, i, mut hold)?,
+                StepField(..) | StepCase(..) => field_step(raw, m, kind, step, 0, i, mut hold)?,
+            }
+        }
+    }
+    Ok(list.contains(places, w.env))
 }
 
 // Add names to a row of a value or a node.
@@ -394,6 +610,8 @@ fn rooted(
 // The nodes an address or a pointer value stands for.
 fn named_places(
     mut w: LentOut,
+    raw: Bytes,
+    m: Module,
     b: LocalBody,
     p: Places,
     r: Reference,
@@ -408,12 +626,34 @@ fn named_places(
     if !through {
         return Ok(roots)
     }
-    Ok(set_nodes(reached_nodes(mut w, roots)?))
+    let mut out = reached_nodes(mut w, roots)?
+    if names_node(out, w.env) && !ends_in_env(mut w, raw, m, b, p, r.id, roots)? {
+        out[w.env / 64] = out[w.env / 64] & ~(1u64 << w.env % 64)
+    }
+    Ok(set_nodes(out))
+}
+
+// What is in the place that `r` names may point at.
+fn read_nodes(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    r: Reference,
+) -> Result[List[u64], AdmissionError] {
+    let places = named_places(mut w, raw, m, b, p, r)?
+    let owned = r.kind != AddressRef
+        || !list.contains(places, w.env)
+        || reads_owned(mut w, raw, m, p, r.id)?
+    held_nodes(mut w, places, owned)
 }
 
 // What the value, or what is in the place, that `r` names may point at.
 fn given_names(
     mut w: LentOut,
+    raw: Bytes,
+    m: Module,
     b: LocalBody,
     p: Places,
     r: Reference,
@@ -424,12 +664,13 @@ fn given_names(
     if r.kind == AddressRef && w.holds[int.widen(r.id)] == 0 {
         return Ok(list.new())
     }
-    let places = named_places(mut w, b, p, r)?
-    held_nodes(mut w, places)
+    read_nodes(mut w, raw, m, b, p, r)
 }
 
 fn write_names(
     mut w: LentOut,
+    raw: Bytes,
+    m: Module,
     b: LocalBody,
     p: Places,
     to: Reference,
@@ -440,12 +681,12 @@ fn write_names(
     if list.is_empty(names) {
         return Ok(())
     }
-    let places = named_places(mut w, b, p, to)?
+    let places = named_places(mut w, raw, m, b, p, to)?
     for n in places {
         add_names(mut w, n, names, mut d)?
     }
     if inside {
-        for n in set_nodes(held_nodes(mut w, places)?) {
+        for n in set_nodes(held_nodes(mut w, places, true)?) {
             add_names(mut w, n, names, mut d)?
         }
     }
@@ -497,9 +738,16 @@ fn lent_names(
     into: u8,
     mut d: Debit,
 ) -> Result[List[u64], AdmissionError] {
-    let places = named_places(mut w, b, p, r)?
+    let places = named_places(mut w, raw, m, b, p, r)?
     let mut out: List[u64] = list.new()
-    for at in set_nodes(reached_nodes(mut w, places)?) {
+    let from = if r.kind == AddressRef
+        && list.contains(places, w.env)
+        && !reads_owned(mut w, raw, m, p, r.id)? {
+        set_nodes(held_nodes(mut w, places, false)?)
+    } else {
+        clone(places)
+    }
+    for at in set_nodes(reached_nodes(mut w, from)?) {
         if at >= w.slots || into == LENDS_RAW || into == LENDS_RUNS && w.arrays[at] != 0 {
             set_node(w, mut out, at)
         }
@@ -574,7 +822,7 @@ fn call_names(
             )?
         }
         let names = lent_names(mut w, raw, m, b, p, a, r[from], into, mut d)?
-        write_names(mut w, b, p, r[to], names, false, mut d)?
+        write_names(mut w, raw, m, b, p, r[to], names, false, mut d)?
     }
     Ok(())
 }
@@ -593,43 +841,37 @@ fn step_names(
     match inst.opcode {
         11 | 14 | 15 | 20 | 24 | 25 | 27 | 28 | 31 | 33 => {},
         13 => {
-            let names = given_names(mut w, b, p, r[1])?
-            write_names(mut w, b, p, r[0], names, false, mut d)?
+            let names = given_names(mut w, raw, m, b, p, r[1])?
+            write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
         },
         17 => call_names(mut w, raw, m, b, p, b.calls[int.widen(r[0].id)], mut d)?,
         18 => {
-            let (roots, through) = rooted(mut w, b, p, r[1].id)?
             let mut names: List[u64] = list.new()
-            if through {
-                names = reached_nodes(mut w, roots)?
-            } else {
-                for n in roots {
-                    set_node(w, mut names, n)
-                }
+            for n in named_places(mut w, raw, m, b, p, r[1])? {
+                set_node(w, mut names, n)
             }
             add_names(mut w, w.values + int.widen(r[0].id), names, mut d)?
         },
         22 | 44 => {
             let lent = inst.opcode == 22 && raw[inst.operands.end - 1] == 2
             let names = if lent {
-                let places = named_places(mut w, b, p, r[1])?
-                held_nodes(mut w, places)?
+                read_nodes(mut w, raw, m, b, p, r[1])?
             } else {
-                given_names(mut w, b, p, r[1])?
+                given_names(mut w, raw, m, b, p, r[1])?
             }
-            write_names(mut w, b, p, r[0], names, false, mut d)?
+            write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
         },
         54 => {
-            let names = given_names(mut w, b, p, r[2])?
-            write_names(mut w, b, p, r[0], names, false, mut d)?
+            let names = given_names(mut w, raw, m, b, p, r[2])?
+            write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
         },
         55 => {
             for j in 1u64 .. list.len(r) {
                 let from = view r[j]
-                let mut names = given_names(mut w, b, p, from)?
+                let mut names = given_names(mut w, raw, m, b, p, from)?
                 if from.kind == AddressRef {
-                    let places = named_places(mut w, b, p, from)?
-                    names = held_nodes(mut w, places)?
+                    let places = named_places(mut w, raw, m, b, p, from)?
+                    names = read_nodes(mut w, raw, m, b, p, from)?
                     let at = b.addresses[int.widen(from.id)].place_at
                     if raw[r[0].end] == 8 || keeps_array(mut w, raw, m, at, mut d)? {
                         for n in places {
@@ -637,26 +879,26 @@ fn step_names(
                         }
                     }
                 }
-                write_names(mut w, b, p, r[0], names, false, mut d)?
+                write_names(mut w, raw, m, b, p, r[0], names, false, mut d)?
             }
         },
         56 => {
-            let names = given_names(mut w, b, p, r[1])?
-            write_names(mut w, b, p, r[0], names, true, mut d)?
+            let names = given_names(mut w, raw, m, b, p, r[1])?
+            write_names(mut w, raw, m, b, p, r[0], names, true, mut d)?
         },
         57 => {
-            let places = named_places(mut w, b, p, r[0])?
-            let inside = held_nodes(mut w, places)?
-            let names = held_nodes(mut w, set_nodes(inside))?
+            let places = named_places(mut w, raw, m, b, p, r[0])?
+            let inside = held_nodes(mut w, places, true)?
+            let names = held_nodes(mut w, set_nodes(inside), true)?
             if w.holds[int.widen(r[1].id)] != 0 {
-                write_names(mut w, b, p, r[1], names, false, mut d)?
+                write_names(mut w, raw, m, b, p, r[1], names, false, mut d)?
             }
         },
         59 => {
-            let one = given_names(mut w, b, p, r[0])?
-            let other = given_names(mut w, b, p, r[1])?
-            write_names(mut w, b, p, r[0], other, false, mut d)?
-            write_names(mut w, b, p, r[1], one, false, mut d)?
+            let one = given_names(mut w, raw, m, b, p, r[0])?
+            let other = given_names(mut w, raw, m, b, p, r[1])?
+            write_names(mut w, raw, m, b, p, r[0], other, false, mut d)?
+            write_names(mut w, raw, m, b, p, r[1], one, false, mut d)?
         },
         t => {
             for k in 0u64 .. inst.results {
@@ -671,13 +913,13 @@ fn step_names(
                     set_node(w, mut made, block)
                     add_names(mut w, w.values + v, made, mut d)?
                     for j in inst.results .. list.len(r) {
-                        let names = given_names(mut w, b, p, r[j])?
+                        let names = given_names(mut w, raw, m, b, p, r[j])?
                         add_names(mut w, block, names, mut d)?
                     }
                     continue
                 }
                 for j in inst.results .. list.len(r) {
-                    let names = given_names(mut w, b, p, r[j])?
+                    let names = given_names(mut w, raw, m, b, p, r[j])?
                     add_names(mut w, w.values + v, names, mut d)?
                 }
             }
@@ -726,24 +968,6 @@ fn names_pointers(inst: Instruction, b: LocalBody) -> bool {
             false
         },
     }
-}
-
-fn env_writes_place(raw: Bytes, m: Module, param: ParamSpec) -> Result[bool, AdmissionError] {
-    let ParamPointer(id, PointerView) = param else {
-        return Ok(false)
-    }
-    let pt = view m.tables.pointees[int.widen(id)]
-    if raw[pt.wire.start] != 0 || raw[pt.place_at] != 1 {
-        return Ok(false)
-    }
-    let mut at = pt.place_at + 1
-    let row = view m.tables.types[int.widen(index(raw, mut at)?)]
-    for field in fields_of(m.tables, row) {
-        if raw[field.start] == 31 {
-            return Ok(true)
-        }
-    }
-    Ok(false)
 }
 
 fn pointer_keeps_loan(
@@ -797,12 +1021,13 @@ fn lent_out(
 ) -> Result[(), AdmissionError] {
     let result = sig_dest(sig)
     let mut can_keep = option.is_some(result)
-    if !can_keep {
-        for param in sig.params {
-            if writes_loan(param) || env_writes_place(raw, m, param)? {
-                can_keep = true
-                break
-            }
+    let mut closure_env = false
+    for k in 0u64 .. list.len(sig.params) {
+        if let ParamPointer(_, PointerView) = sig.params[k] {
+            can_keep = true
+            closure_env = closure_env || k == 0
+        } else if writes_loan(sig.params[k]) {
+            can_keep = true
         }
     }
     if !can_keep {
@@ -836,7 +1061,9 @@ fn lent_out(
                 }
             },
             ParamPointer(id, loan) => {
-                if pointer_keeps_loan(raw, m, id, loan, mut owned, mut d)? {
+                if closure_env && k == 0 {
+                    list.push(mut kept, (dest, false))
+                } else if pointer_keeps_loan(raw, m, id, loan, mut owned, mut d)? {
                     list.push(mut kept, (dest + k, loan == PointerView))
                 }
             },
@@ -868,7 +1095,14 @@ fn lent_out(
             }
         }
     }
-    charge(mut d, list.len(b.addresses) + nodes * 8)?
+    let (mut env, mut captured) = (nodes, nodes)
+    let mut entry: Option[u32] = None
+    if closure_env {
+        nodes += 1
+        env = slots * 2 + dest
+        entry = Some(b.blocks[0].params.refs[dest].id)
+    }
+    charge(mut d, list.len(b.addresses) + nodes * 8 + types * 2)?
     let mut rows: List[u32] = list.new()
     list.fill(mut rows, nodes * 2 + list.len(b.values), 0)
     let mut w = LentOut(
@@ -884,6 +1118,10 @@ fn lent_out(
         holds: filled(list.len(b.addresses), 0),
         lends: filled(types, 0),
         keeps: filled(types, 0),
+        owns: filled(types * 2, 0),
+        env: env,
+        captured: captured,
+        entry: entry,
         grew: true,
         spent: 0,
     )
@@ -912,6 +1150,11 @@ fn lent_out(
             add_names(mut w, w.values + int.widen(v), lent, mut d)?
         }
     }
+    if closure_env {
+        let mut lent: List[u64] = list.new()
+        set_node(w, mut lent, captured)
+        add_names(mut w, env, lent, mut d)?
+    }
     while w.grew {
         w.grew = false
         for i in busy {
@@ -936,13 +1179,25 @@ fn lent_out(
         }
     }
     for (k, local_only) in kept {
-        let named = said_nodes(sig, slots, dest, k)
+        let mut named = said_nodes(sig, slots, dest, k)
+        if list.contains(named, env) {
+            list.push(mut named, captured)
+        }
+        // An environment always reaches itself. It may not be reached from what it captured.
+        let kept_inside = closure_env
+            && slots * 2 + k == env
+            && names_node(reached_nodes(mut w, [captured])?, env)
         for at in set_nodes(reached_nodes(mut w, [slots * 2 + k])?) {
             if at >= slots && at < slots * 2
-                || at >= made
+                || at >= made && at != captured
                 || local_only && at >= slots
-                || list.contains(named, at) {
+                || list.contains(named, at) && !(kept_inside && at == env) {
                 continue
+            }
+            let lender = if at == captured {
+                0u64
+            } else {
+                at - order.min(at, slots * 2 + dest)
             }
             let to = if dest == 1 && k == 0 {
                 "returns"
@@ -952,7 +1207,7 @@ fn lent_out(
             let what = if at < slots {
                 "a view into local slot s\(at)"
             } else {
-                "a view of parameter \(at - slots * 2 - dest) that its signature does not name"
+                "a view of parameter \(lender) that its signature does not name"
             }
             for bi in 0u64 .. list.len(b.blocks) {
                 if b.blocks[bi].term.opcode == 3 {
