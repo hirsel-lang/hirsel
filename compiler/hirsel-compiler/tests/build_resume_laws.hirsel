@@ -1092,6 +1092,213 @@ fn a_kept_value_stands_only_within_its_readers_budget() {
     refuses(lower)
 }
 
+// The entry of `m` whose constants may each take `limit` of the budget that `which` numbers: steps,
+// bytes or activations.
+fn limited_entry(m: source.syntax.Module, which: u64, limit: u64) -> check.MemberEntry {
+    let mut entry = resumed_entry(m, 16777216)
+    for i in 0u64 .. list.len(entry.comptime) {
+        match which {
+            0 => {
+                entry.comptime[i].steps = limit
+            },
+            1 => {
+                entry.comptime[i].bytes = limit
+            },
+            _ => {
+                entry.comptime[i].activations = ir.narrow(limit)
+            },
+        }
+    }
+    take entry
+}
+
+// The least budget that a fresh check of `m` accepts, of the kind that `limited_entry` numbers.
+fn least_limit(m: source.syntax.Module, which: u64) -> u64 {
+    let mut low = 0u64
+    let mut limit = 65536u64
+    while low + 1 < limit {
+        let mid = low + (limit - low) / 2
+        let mut blank = check.no_checkpoint()
+        let mut ran = 0u64
+        let entry = limited_entry(m, which, mid)
+        if list.is_empty(observe_within(mut blank, clone(m), Some(entry), mut ran).errors) {
+            limit = mid
+        } else {
+            low = mid
+        }
+    }
+    limit
+}
+
+// Constants that run the same functions share their compiled bodies and nothing else: each takes
+// what one alone takes, whatever ran before it.
+@test
+fn sharing_compiled_bodies_changes_no_cost() {
+    let work =
+        #|fn work(n: u64) -> u64 {
+        #|    let mut xs: List[u64] = []
+        #|    for i in 0u64 .. n { list.push(mut xs, i) }
+        #|    if n == 0 { 0 } else { work(n - 1) + list.len(xs) }
+        #|}
+        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|
+    let alone = read_single("const ONE: u64 = work(20)\n\(work)")
+    let beside = read_single(
+        "const LESS: u64 = work(19)\nconst ONE: u64 = work(20)\nconst SAME: u64 = work(20)\n\(work)",
+    )
+    for which in 0u64 .. 3 {
+        let least = least_limit(alone, which)
+        let shared = least_limit(beside, which)
+        if least != shared {
+            fail("budget \(which): \(least) alone, \(shared) beside others")
+        }
+    }
+}
+
+// MEM-34: a value stands for as long as what its run took fits the budgets, and the least budget
+// that a fresh check accepts is what it took. One less refuses, warm as fresh.
+@test
+fn a_changed_budget_runs_again_only_what_it_no_longer_fits() {
+    let start =
+        #|const TURNS: u64 = turned(300)
+        #|const GROWN: u64 = grown(300)
+        #|const DEEP: u64 = deep(300)
+        #|const PLAIN: u64 = TURNS + GROWN + DEEP
+        #|const _: () = assert(PLAIN > 0)
+        #|fn turned(n: u64) -> u64 { let mut i = 0u64; while i < n * 4 { i += 1 }; i }
+        #|fn grown(n: u64) -> u64 {
+        #|    let mut xs: List[u64] = []
+        #|    for i in 0u64 .. n { list.push(mut xs, i) }
+        #|    list.len(xs)
+        #|}
+        #|fn deep(n: u64) -> u64 { if n == 0 { 0 } else { deep(n - 1) + 1 } }
+        #|pub fn main() -> Result[(), Exit] { assert(PLAIN > 0); Ok(()) }
+        #|
+    let m = read_single(start)
+    let usual = resumed_entry(m, 16777216)
+    let mut base = check.no_checkpoint()
+    let _ = proof_within(mut base, clone(m), Some(clone(usual)), true)
+    for (which, culprit) in [(0u64, "`TURNS`"), (1u64, "`GROWN`"), (2u64, "`DEEP`")] {
+        let limit = least_limit(m, which)
+        let mut warm = clone(base)
+        // Down to the least that fits, then up past the budgets of the first check.
+        for bound in [limit, limit + 1, 1u64 << 24] {
+            let entry = limited_entry(m, which, bound)
+            let (_, ran) = proof_within(mut warm, clone(m), Some(entry), true)
+            if ran != 0 {
+                fail("\(ran) runs for \(culprit) within \(bound), where \(limit) fits")
+            }
+        }
+        let entry = limited_entry(m, which, limit - 1)
+        let (seen, _) = proof_within(mut warm, clone(m), Some(entry), false)
+        if !string.contains(seen.errors[0].0, culprit) {
+            fail("\(seen.errors[0].0), not \(culprit)")
+        }
+    }
+}
+
+// A `bound` that the budget cuts short lets the run see how much was left, so its value stands for
+// no other budget unless a fresh check gives the same.
+@test
+fn a_value_that_saw_its_budget_does_not_outlive_it() {
+    let start =
+        #|const SEEN: u64 = tried(100)
+        #|const HELD: u64 = kept(100)
+        #|fn tried(n: u64) -> u64 { match (bound steps 5000 { turned(n) }) { Ok(v) => v, Error(_) => 1 } }
+        #|fn kept(n: u64) -> u64 {
+        #|    match (bound bytes 5000 { let mut xs: List[u64] = []; for i in 0u64 .. n { list.push(mut xs, i) }; list.len(xs) }) { Ok(v) => v, Error(_) => 1 }
+        #|}
+        #|fn turned(n: u64) -> u64 { let mut i = 0u64; while i < n { i += 1 }; i }
+        #|pub fn main() -> Result[(), Exit] { assert(SEEN + HELD > 0); Ok(()) }
+        #|
+    let m = read_single(start)
+    let bounds: List[u64] = [16777216, 5200, 5000, 4000, 900, 300, 100, 5000, 16777216]
+    for which in 0u64 .. 2 {
+        let mut warm = check.no_checkpoint()
+        for bound in bounds {
+            let entry = limited_entry(m, which, bound)
+            let mut blank = check.no_checkpoint()
+            let mut ran = 0u64
+            let seen = observe_within(mut blank, clone(m), Some(clone(entry)), mut ran)
+            let _ = proof_within(mut warm, clone(m), Some(entry), list.is_empty(seen.errors))
+        }
+    }
+}
+
+// PROG-10: an edit reads the bodies that the constants it runs again reach. Those that only other
+// constants reach stay unread.
+@test
+fn an_edit_reads_no_body_that_only_standing_constants_reach() {
+    let start =
+        #|const ONE: u64 = first(3)
+        #|const TWO: u64 = second(4)
+        #|const BEHIND: u64 = ONE + third(5)
+        #|const BOTH: u64 = fourth(6)
+        #|fn first(n: u64) -> u64 { inner(n) + shared(n) }
+        #|fn inner(n: u64) -> u64 { n * 2 }
+        #|fn second(n: u64) -> u64 { nested(n) + 1 }
+        #|fn nested(n: u64) -> u64 { n * 3 }
+        #|fn third(n: u64) -> u64 { n * 5 }
+        #|fn fourth(n: u64) -> u64 { shared(n) + 1 }
+        #|fn shared(n: u64) -> u64 { n * 7 }
+        #|pub fn main() -> Result[(), Exit] { assert(ONE + TWO + BEHIND + BOTH > 0); Ok(()) }
+        #|
+    let mut saved = check.no_checkpoint()
+    let turns: List[
+        (String, List[String], List[String]),
+    ] = [
+        (clone(start), [], []),
+        (
+            swap(start, "{ n * 2 }", "{ n * 11 }"),
+            ["first", "shared", "third"],
+            ["second", "nested", "fourth"],
+        ),
+        (
+            swap(start, "{ n * 3 }", "{ n * 13 }"),
+            ["first", "shared", "third", "second"],
+            ["fourth"],
+        ),
+    ]
+    for (text, reads, leaves) in turns {
+        let mut m = read_single(text)
+        let entry = resumed_entry(m, 16777216)
+        let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), saved)
+        // Lowering needs no body again but what the check itself reads.
+        let mut deferred: List[bool] = []
+        if !list.is_empty(reads) {
+            list.fill(mut deferred, list.len(m.functions), true)
+        }
+        let mut made = check.no_checkpoint()
+        let mut count = 0u64
+        let mut stats = compile_stats.check_stats(true)
+        let c = match check.check_build(
+            mut saved,
+            mut made,
+            take next,
+            mut m,
+            entry,
+            take deferred,
+            mut count,
+            mut stats,
+        ) {
+            Ok(take ok) => take ok,
+            Error(why) => fail(why[0].message),
+        }
+        for name in reads {
+            assert(!check.left_unread(m, c, wf_fn_index(m, name)), "\(name) is unread")
+        }
+        for name in leaves {
+            assert(check.left_unread(m, c, wf_fn_index(m, name)), "\(name) is read")
+        }
+        let mut fresh = read_single(text)
+        let Ok(cold) = check.check_entry(mut fresh, Some(entry)) else {
+            fail("cold check")
+        }
+        assert(c.const_words == cold.const_words && c.statics == cold.statics)
+        saved = take made
+    }
+}
+
 // Of several constants that fail after an edit, a warm check refuses the one a fresh check does.
 @test
 fn failing_constants_refuse_in_the_order_of_a_fresh_check() {

@@ -9,7 +9,7 @@ pub type ConstantAnswer =
     | Wordless
     // The type of the part that took the value past STATIC_OUTPUT.
     | Oversized(u32)
-    // Its live calls reached SCRATCH at the largest frame of its bodies, of this size and function.
+    // The frame of this size, of this function, did not fit in SCRATCH beside those of its live calls.
     | Crowded(frame: u64, name: String)
     | Halted(source.closed_vm.Refusal)
     // Its first cause: the kind, text and budget.
@@ -21,7 +21,9 @@ pub type ConstantEnd {
     answer: ConstantAnswer,
     // The expressions active where it stopped, innermost first, NONE for one outside the source.
     trail: List[u32],
+    // The steps it took, and the least bounds that let it end so.
     steps: u64,
+    needs: source.closed_vm.RunBounds,
 }
 
 /// The bytes of static output one constant may give: eight for each part of its value, empty ones
@@ -31,6 +33,14 @@ pub const STATIC_OUTPUT: u64 = 134217728
 /// The bytes of frames one run may hold live. Its frames are not logical charges (MEM-24), so its
 /// `bytes` do not bound them.
 pub const SCRATCH: u64 = 1073741824
+
+/// What a run that did nothing needs.
+pub const NO_NEEDS: source.closed_vm.RunBounds = source.closed_vm.RunBounds(
+    steps: 0,
+    bytes: 0,
+    activations: 0,
+    scratch: 0,
+)
 
 pub opaque type ConstantImage {
     ends: List[bool],
@@ -43,8 +53,9 @@ pub opaque type ConstantImage {
 
 const SHARED_RUNS: u64 = 8
 
-// The lowered bodies one run called. They name functions, layouts and statics by row, so they hold
-// for a run with the same rows whose reads of constants find the same values.
+// A program that ran, with its bodies checked for the VM. All but its entry name functions, layouts
+// and statics by row, so they hold for a run with the same rows whose reads of constants find the
+// same values.
 type SharedBodies {
     header: Bytes,
     members: List[u32],
@@ -53,7 +64,9 @@ type SharedBodies {
     finalizers: List[(u32, u32, u64)],
     stopped: List[u32],
     target: u64,
-    bodies: List[source.closed_ops.TypedBody],
+    // Whether its entry calls none of them.
+    alone: bool,
+    program: source.closed_vm.PreparedEntry,
 }
 
 /// Prepare the module before appending any temporary, non-generic initializer entry.
@@ -94,78 +107,105 @@ fn constant_session(
     graph_session(m, c, image.index, take graph, image.paths, entry, [0u8; 32], ConstantRun)
 }
 
-// The program of `session`, with every body but its entry's from an earlier run where one holds.
+// The place of the prepared program of `session` among those shared, which keeps every body but the
+// entry's from an earlier run where one holds.
 fn shared_program(
     m: source.syntax.Module,
     c: check.Checked,
     mut image: ConstantImage,
     mut session: TypedSession,
     target: u64,
-) -> Result[source.closed_ops.TypedProgram, Issue] {
+) -> Result[Result[u64, source.closed_vm.Refusal], Issue] {
     let mut stopped: List[u32] = ir.empty_list()
     for (k, _) in session.ids.stopped {
         ir.push(mut stopped, k)
     }
     list.sort(mut stopped, order.compare)
-    let mut bodies: List[source.closed_ops.TypedBody] = ir.empty_list()
-    ir.push(mut bodies, settled_body(m, c, mut session, 0)?)
-    let mut found = false
-    for known in image.shared {
-        if known.target == target
-            && known.header == session.header
-            && known.members == session.graph.members
-            && known.adapters == session.graph.adapters
-            && known.lifted == session.graph.lifted
-            && known.finalizers == session.graph.finalizers
-            && known.stopped == stopped {
-            for body in known.bodies {
-                ir.push(mut bodies, clone(body))
-            }
-            found = true
-            break
-        }
-    }
-    if !found {
-        let mut called: List[source.closed_ops.TypedBody] = ir.empty_list()
-        for i in 1u64 .. list.len(session.bodies) {
-            let body = settled_body(m, c, mut session, i)?
-            ir.push(mut called, clone(body))
-            ir.push(mut bodies, take body)
-        }
-        if !list.is_empty(called) {
-            let row = SharedBodies(
-                header: ir.dup(session.header),
-                members: ir.dup(session.graph.members),
-                adapters: ir.dup(session.graph.adapters),
-                lifted: ir.dup(session.graph.lifted),
-                finalizers: ir.dup(session.graph.finalizers),
-                stopped: take stopped,
-                target: target,
-                bodies: take called,
+    let entry = settled_body(m, c, mut session, 0)?
+    for i in 0u64 .. list.len(image.shared) {
+        if same_bodies(image.shared[i], session, stopped, target) {
+            return Ok(
+                match source.closed_vm.enter_constant(mut image.shared[i].program, take entry) {
+                    Ok(_) => Ok(i),
+                    Error(r) => Error(r),
+                },
             )
-            if list.len(image.shared) < SHARED_RUNS {
-                ir.push(mut image.shared, take row)
-            } else {
-                image.shared[image.next] = take row
-                image.next = (image.next + 1) % SHARED_RUNS
-            }
         }
     }
-    Ok(source.closed_ops.TypedProgram(
+    let mut bodies: List[source.closed_ops.TypedBody] = ir.empty_list()
+    ir.push(mut bodies, take entry)
+    for i in 1u64 .. list.len(session.bodies) {
+        ir.push(mut bodies, settled_body(m, c, mut session, i)?)
+    }
+    let alone = list.len(bodies) == 1
+    let program = match source
+        .closed_vm
+        .prepare_constant(source.closed_ops.TypedProgram(
         entry: 0,
-        meta: replace(mut session.header, ir.empty_list()),
+        meta: ir.dup(session.header),
         layouts: ir.empty_list(),
         drops: ir.empty_list(),
         signatures: ir.empty_list(),
         statics: ir.empty_list(),
         descriptors: ir.empty_list(),
         bodies: take bodies,
-        names: replace(mut session.names, ir.empty_list()),
-    ))
+        names: ir.empty_list(),
+    )) {
+        Ok(take p) => take p,
+        Error(r) => return Ok(Error(r)),
+    }
+    let row = SharedBodies(
+        header: replace(mut session.header, ir.empty_list()),
+        members: ir.dup(session.graph.members),
+        adapters: ir.dup(session.graph.adapters),
+        lifted: ir.dup(session.graph.lifted),
+        finalizers: ir.dup(session.graph.finalizers),
+        stopped: take stopped,
+        target: target,
+        alone: alone,
+        program: take program,
+    )
+    Ok(Ok(keep_program(mut image, take row)))
 }
 
-/// Run the initializer appended to the module of `image`, stopping at reads of `stopped`. `target`
-/// numbers the target its constants are read for.
+// Whether `known` has the bodies that `session` calls.
+fn same_bodies(
+    known: SharedBodies,
+    session: TypedSession,
+    stopped: List[u32],
+    target: u64,
+) -> bool {
+    known.target == target
+        && known.header == session.header
+        && known.members == session.graph.members
+        && known.adapters == session.graph.adapters
+        && known.lifted == session.graph.lifted
+        && known.finalizers == session.graph.finalizers
+        && known.stopped == stopped
+}
+
+// Programs of one body are quick to prepare, so they replace each other before any that calls.
+fn keep_program(mut image: ConstantImage, take row: SharedBodies) -> u64 {
+    if row.alone {
+        for i in 0u64 .. list.len(image.shared) {
+            if image.shared[i].alone {
+                image.shared[i] = take row
+                return i
+            }
+        }
+    }
+    if list.len(image.shared) < SHARED_RUNS {
+        ir.push(mut image.shared, take row)
+        return list.len(image.shared) - 1
+    }
+    let at = image.next
+    image.shared[at] = take row
+    image.next = (at + 1) % SHARED_RUNS
+    at
+}
+
+/// Run the initializer appended to the module of `image` within `bounds`, stopping at reads of
+/// `stopped`. `target` numbers the target its constants are read for.
 pub fn run_constant(
     m: source.syntax.Module,
     c: check.Checked,
@@ -173,9 +213,7 @@ pub fn run_constant(
     entry: u32,
     stopped: Map[u32, ()],
     target: u64,
-    steps: u64,
-    cap: u64,
-    activations: u64,
+    bounds: source.closed_vm.RunBounds,
 ) -> Result[ConstantEnd, Issue] {
     let mut session = constant_session(m, c, image, entry)?
     // The initializer runs on its own budget, even in a unit with fixed-cost functions.
@@ -184,31 +222,22 @@ pub fn run_constant(
         int.widen(row)
     ] = check.BodySteps(entry: true, caller: false, turns: true, probe: false)
     session.ids.stopped = ir.dup(stopped)
-    let program = shared_program(m, c, mut image, mut session, target)?
-    let mut frame = 0u64
-    let mut largest = 0u64
-    for i in 0u64 .. list.len(program.bodies) {
-        if program.bodies[i].frame_bytes > frame {
-            frame = program.bodies[i].frame_bytes
-            largest = i
-        }
+    let at = match shared_program(m, c, mut image, mut session, target)? {
+        Ok(i) => i,
+        Error(r) => {
+            return Ok(ConstantEnd(
+                answer: Halted(r),
+                trail: ir.empty_list(),
+                steps: 0,
+                needs: NO_NEEDS,
+            ))
+        },
     }
-    let name = ir.dup(program.names[largest])
-    let room = if frame == 0 {
-        activations
-    } else {
-        SCRATCH / frame
-    }
-    let mut run = source.closed_vm.evaluate_constant(
-        take program,
-        steps,
-        cap,
-        order.min(activations, room),
-    )
+    let program = view image.shared[at].program
+    let mut run = source.closed_vm.evaluate_constant(program, bounds)
     let trail = replace(mut run.trail, ir.empty_list())
-    let spent = run.spent
     let answer = match replace(mut run.outcome, Error(source.closed_vm.Workspace)) {
-        Ok((take prepared, take v)) => {
+        Ok(take v) => {
             let mut v = take v
             let mut words: List[u64] = ir.empty_list()
             let mut held: List[source.closed_vm.Cell] = ir.empty_list()
@@ -219,7 +248,7 @@ pub fn run_constant(
                 m,
                 c,
                 session.ids,
-                prepared,
+                program,
                 mut v,
                 at,
                 t,
@@ -233,8 +262,8 @@ pub fn run_constant(
         },
         Error(r) => if let Some(x) = run.refused {
             Unrun(x)
-        } else if r == source.closed_vm.Activations && room < activations {
-            Crowded(frame: frame, name: take name)
+        } else if let Some((f, frame)) = run.crowded {
+            Crowded(frame: frame, name: ir.dup(session.names[f]))
         } else if r != source.closed_vm.Failed {
             Halted(r)
         } else if let Some((kind, text, budget)) = view run.cause {
@@ -243,7 +272,7 @@ pub fn run_constant(
             Halted(r)
         },
     }
-    Ok(ConstantEnd(answer: take answer, trail: take trail, steps: spent))
+    Ok(ConstantEnd(answer: take answer, trail: take trail, steps: run.spent, needs: run.needs))
 }
 
 // The bits of scalar `t` as a checked word: a signed integer fills the word with its sign.

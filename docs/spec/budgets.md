@@ -808,11 +808,11 @@ bounds them itself, at the same size on every host:
   of size zero included, and the length of each `String` and `FrozenBytes`. Reading another
   constant's bytes charges a run nothing, and the value counts them each time it holds them. The
   whole value is counted before any buffer is copied.
-- **Scratch**, 1,073,741,824 bytes of live call frames for each run, taking every call at the largest
-  frame of the functions the run can reach.
+- **Scratch**, 1,073,741,824 bytes of live call frames for each run. Each call counts its own
+  function's frame from its entry until it returns.
 
 A constant past one is refused with the limit, its size and what reached it: the type of the part,
-or the function with that frame. These are limits of the implementation, not of the language, so
+or the function whose frame did not fit. These are limits of the implementation, not of the language, so
 another compiler may admit the constant, and no scope in the initialiser sees them.
 
 **The size of a static value.** Each `String` and `FrozenBytes` in a computed constant

@@ -19,6 +19,33 @@ pub type Mem34Metrics: send + key {
     declaration_order: u64,
 }
 
+/// The root bounds of a constant's run, and what a run shows it needs of each: it ends the same
+/// within any bounds that are no lower (MEM-34). `scratch` bounds the frames of its live calls, which
+/// are not logical charges.
+pub type RunBounds: plain + key {
+    steps: u64,
+    bytes: u64,
+    activations: u64,
+    scratch: u64,
+}
+
+pub fn run_fits(needs: RunBounds, within: RunBounds) -> bool noalloc {
+    needs.steps <= within.steps
+        && needs.bytes <= within.bytes
+        && needs.activations <= within.activations
+        && needs.scratch <= within.scratch
+}
+
+/// The bounds within which each of two runs ends as it did.
+pub fn joint_needs(a: RunBounds, b: RunBounds) -> RunBounds noalloc {
+    RunBounds(
+        steps: order.max(a.steps, b.steps),
+        bytes: order.max(a.bytes, b.bytes),
+        activations: order.max(a.activations, b.activations),
+        scratch: order.max(a.scratch, b.scratch),
+    )
+}
+
 type PolicyConfig: plain {
     allow_extended: bool,
     charge_frames: bool,
@@ -68,6 +95,11 @@ type ExecState {
     ending: bool,
     // The number of blocks at which a constant's run next looks for storage to give back.
     sweep: u64,
+    // The frames of a constant's live calls, and the function whose frame did not fit.
+    frames: meter.Workspace,
+    crowded: Option[u64],
+    // The activations a constant's run reached, and what its bounds of its own took of the root's.
+    needs: RunBounds,
 }
 
 type Frame {
@@ -152,6 +184,9 @@ fn exec_state(policy: ExecPolicy, root_cap: u64) -> ExecState {
         trail: list.new(),
         ending: false,
         sweep: 256,
+        frames: meter.workspace(int.U64_MAX),
+        crowded: None,
+        needs: RunBounds(steps: 0, bytes: 0, activations: 0, scratch: 0),
     )
 }
 
@@ -354,6 +389,13 @@ fn enter(
         }
         return Error(Activations)
     }
+    if !st.policy.charge_frames {
+        if !meter.reserve(mut st.frames, frame_bytes) {
+            st.crowded = Some(target)
+            return Error(Workspace)
+        }
+        note_activations(mut st, depth + 1)
+    }
     let mut slots: List[Cell] = list.with_capacity(list.len(db.slot_sizes))
     for sz in db.slot_sizes {
         let p = allocate(mut h, zeros(sz)?, LIVE_SLOT, 0)?
@@ -392,8 +434,14 @@ fn leave(r: Rule, mut h: Heap, mut a: Account, mut st: ExecState, f: Frame) -> R
         meter.release(mut a.bytes, frame_bytes)
         st.frame_bytes_live -= frame_bytes
         sync_cap(mut a, st)
+    } else {
+        meter.release(mut st.frames, r.decoded[f.function].code.frame_bytes)
     }
     Ok(())
+}
+
+fn note_activations(mut st: ExecState, activations: u64) {
+    st.needs.activations = order.max(st.needs.activations, activations)
 }
 
 fn arg_cells(ids: List[u32], values: List[Cell]) -> Result[List[Cell], Refusal] {
@@ -1367,6 +1415,9 @@ fn execute(
                 f.values[fits_dst] = number(0)
                 f.values[avail_dst] = number(avail)
             } else {
+                if list.is_empty(st.byte_bounds) {
+                    st.needs.bytes = order.max(st.needs.bytes, a.bytes.used + limit)
+                }
                 let heap_used = a.bytes.used - st.frame_bytes_live
                 list.push(mut st.byte_bounds, ByteBound(heap_cap: heap_used + limit))
                 sync_cap(mut a, st)
@@ -1392,7 +1443,16 @@ fn execute(
             let avail = if !list.is_empty(st.step_bounds) {
                 st.step_bounds[list.len(st.step_bounds) - 1].remaining
             } else {
-                meter.left(a.work)
+                let left = meter.left(a.work)
+                // A clamped bound that takes all that was left shows it to the run, so no other root
+                // gives the same.
+                let taken = if limit > left {
+                    int.U64_MAX
+                } else {
+                    a.work.spent + limit
+                }
+                st.needs.steps = order.max(st.needs.steps, taken)
+                left
             }
             if clamped {
                 let n = order.min(limit, avail)
@@ -1988,8 +2048,11 @@ fn turns(
         }
         match take action {
             Next => {},
-            Admit => if list.len(callers) + 1 >= st.policy.max_activations {
-                return Error(Activations)
+            Admit => {
+                if list.len(callers) + 1 >= st.policy.max_activations {
+                    return Error(Activations)
+                }
+                note_activations(mut st, list.len(callers) + 2)
             },
             Enter(target, arguments) => {
                 let depth = list.len(callers) + 1

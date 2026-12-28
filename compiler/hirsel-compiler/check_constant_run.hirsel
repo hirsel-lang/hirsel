@@ -9,6 +9,8 @@ type RunEnd {
     // The constants whose own runs ended this one.
     behind: List[u64],
     steps: u64,
+    // The least bounds that let it end so.
+    needs: source.closed_vm.RunBounds,
 }
 
 // A run for all targets that agree with `targets[at]` on the toolchain constants it reads.
@@ -44,8 +46,9 @@ type ConstantPlan {
     // Per constant, its runs in the earlier build, or none when there are none to take.
     kept: List[KeptConstant],
     kept_buffers: List[Bytes],
-    // Per constant, whether `untouched` holds.
+    // Per constant, whether what it runs and reads stands, and then what all of that needs.
     held: List[u8],
+    deep: List[source.closed_vm.RunBounds],
     // Per constant that ended in its turn, whether its value is that of the earlier build.
     same: List[bool],
     // How many runs of constants this plan made.
@@ -146,9 +149,20 @@ fn constant_plan(
         kept: ir.empty_list(),
         kept_buffers: ir.empty_list(),
         held: ir.empty_list(),
+        deep: ir.empty_list(),
         same: ir.empty_list(),
         ran: 0,
         book: no_book(),
+    )
+}
+
+// The bounds of a run within budget `b`.
+fn run_bounds(b: Comptime) -> source.closed_vm.RunBounds {
+    source.closed_vm.RunBounds(
+        steps: b.steps,
+        bytes: b.bytes,
+        activations: int.widen(b.activations),
+        scratch: closed.SCRATCH,
     )
 }
 
@@ -264,7 +278,7 @@ fn end_runs(
         let found = if map.contains(stale, k) {
             None
         } else {
-            kept_run(m, plan, i, at, b)
+            kept_run(plan, i, at, b)
         }
         let depth = list.len(work)
         for n in own {
@@ -272,7 +286,7 @@ fn end_runs(
             if !runs_first(m, c, j) || c.const_state[j] == REFUSED || run_ready(m, plan, n, at, b) {
                 continue
             }
-            if option.is_none(found) || !untouched(m, c, mut plan, n) {
+            if option.is_none(found) || !untouched(m, c, mut plan, n, b) {
                 ir.push(mut work, n)
             }
         }
@@ -299,32 +313,23 @@ fn end_runs(
 
 // The place of the earlier run of constant `k` that `targets[at]` takes, if it stands within `b`
 // unless what it read has changed.
-fn kept_run(
-    m: source.syntax.Module,
-    plan: ConstantPlan,
-    k: u64,
-    at: u64,
-    b: Comptime,
-) -> Option[u64] {
+fn kept_run(plan: ConstantPlan, k: u64, at: u64, b: Comptime) -> Option[u64] {
     if k >= list.len(plan.kept) || !plan.kept[k].clean || plan.kept[k].reads != plan.targeted[k] {
-        return None
-    }
-    // It ran within the budget of its own package, so a run within less may stop earlier.
-    let own = plan.budgets[constant_package(m, k)]
-    if b.steps < own.steps || b.bytes < own.bytes || b.activations < own.activations {
         return None
     }
     let first = representative(plan, plan.targeted[k], at)
     for r in 0u64 .. list.len(plan.kept[k].runs) {
-        if plan.kept[k].runs[r].at == first {
+        let run = view plan.kept[k].runs[r]
+        if run.at == first && source.closed_vm.run_fits(run.needs, run_bounds(b)) {
             return Some(r)
         }
     }
     None
 }
 
-// Whether neither constant `k` nor any constant that it needs, however far, has to run again.
-fn untouched(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32) -> bool {
+// Whether neither constant `k` nor any constant that it needs, however far, has to run again for a
+// reader within `b`.
+fn untouched(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32, b: Comptime) -> bool {
     let mut work: List[u32] = [k]
     while !list.is_empty(work) {
         let at = work[list.len(work) - 1]
@@ -342,6 +347,7 @@ fn untouched(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32) ->
         }
         let depth = list.len(work)
         let mut held = HELD
+        let mut deep = row_needs(plan.kept[i])
         for n in needs_of(m, c, mut plan, at) {
             let j: u64 = int.widen(n)
             if !runs_first(m, c, j) {
@@ -351,13 +357,26 @@ fn untouched(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32) ->
                 ir.push(mut work, n)
             } else if plan.held[j] == TOUCHED {
                 held = TOUCHED
+            } else {
+                deep = source.closed_vm.joint_needs(deep, plan.deep[j])
             }
         }
         if list.len(work) == depth {
             plan.held[i] = held
+            plan.deep[i] = deep
         }
     }
-    plan.held[int.widen(k)] == HELD
+    let i: u64 = int.widen(k)
+    plan.held[i] == HELD && source.closed_vm.run_fits(plan.deep[i], run_bounds(b))
+}
+
+// The bounds within which each run of constant `row` ends as it did.
+fn row_needs(row: KeptConstant) -> source.closed_vm.RunBounds {
+    let mut most = closed.NO_NEEDS
+    for run in row.runs {
+        most = source.closed_vm.joint_needs(most, run.needs)
+    }
+    most
 }
 
 // Whether each constant in `needs` gives a run within `b` for `targets[at]` what it gave the run of
@@ -378,7 +397,7 @@ fn same_reads(
         if c.const_state[j] == REFUSED {
             return false
         }
-        if untouched(m, c, mut plan, n) {
+        if untouched(m, c, mut plan, n, b) {
             continue
         }
         let same = if let Some(end) = map.get(plan.done, run_key(plan, n, at, b)) {
@@ -450,17 +469,37 @@ fn kept_end(plan: ConstantPlan, k: u64, r: u64) -> RunEnd {
         site: NONE,
         behind: ir.empty_list(),
         steps: run.steps,
+        needs: run.needs,
     )
+}
+
+// Name what each constant that stands whole reads. The bodies it reads them through may be unread.
+fn reach_kept(mut reach: ConstantReach, kept: KeptValues) {
+    for k in 0u64 .. list.len(kept.whole.each) {
+        if !kept.whole.each[k] {
+            continue
+        }
+        for n in kept.rows[k].needs {
+            ir.push(mut reach.names[k], n)
+            ir.push(mut reach.named_by[int.widen(n)], ir.narrow(k))
+        }
+    }
 }
 
 // Has `plan` take the runs in `kept` that stand, and record its own for the next build.
 fn keep_plan(mut plan: ConstantPlan, take kept: KeptValues) {
     plan.book.on = kept.record
-    let KeptValues(rows: take rows, buffers: take buffers, ..) = take kept
+    let KeptValues(whole: whole, rows: take rows, buffers: take buffers, ..) = take kept
     if list.is_empty(rows) {
         return
     }
+    for k in 0u64 .. list.len(whole.each) {
+        if whole.each[k] && !list.is_empty(rows[k].runs) {
+            ir.map_insert(mut plan.needs, ir.narrow(k), ir.dup(rows[k].needs))
+        }
+    }
     ir.fill(mut plan.held, list.len(rows), UNASKED)
+    ir.fill(mut plan.deep, list.len(rows), closed.NO_NEEDS)
     ir.fill(mut plan.same, list.len(rows), false)
     plan.kept = take rows
     plan.kept_buffers = take buffers
@@ -500,7 +539,9 @@ fn keep_runs(
     }
     let built = built_run(plan, runs)
     let reads = plan.targeted[k]
-    book_runs(m, c, mut plan.book, k, reads, built, runs)
+    let mut needs = needs_of(m, c, mut plan, ir.narrow(k))
+    list.sort(mut needs, order.compare)
+    book_runs(m, c, mut plan.book, k, reads, built, needs, runs)
 }
 
 fn book_runs(
@@ -510,6 +551,7 @@ fn book_runs(
     k: u64,
     reads: u8,
     built: u64,
+    needs: List[u32],
     runs: List[ConstantRun],
 ) {
     while book.count < k {
@@ -520,9 +562,21 @@ fn book_runs(
     put_var(mut book.rows, list.len(runs))
     put_var(mut book.rows, int.widen(reads))
     put_var(mut book.rows, built)
+    put_var(mut book.rows, list.len(needs))
+    for n in needs {
+        put_var(mut book.rows, int.widen(n))
+    }
     for r in runs {
         put_var(mut book.rows, r.at)
         put_var(mut book.rows, r.end.steps)
+        for cost in [
+            r.end.needs.steps,
+            r.end.needs.bytes,
+            r.end.needs.activations,
+            r.end.needs.scratch,
+        ] {
+            put_var(mut book.rows, cost)
+        }
         let Value(words: words, buffers: buffers) = view r.end.answer else {
             put_var(mut book.rows, 0)
             continue
@@ -675,9 +729,7 @@ fn run_entry(
         ir.narrow(row),
         stopped,
         at,
-        b.steps,
-        b.bytes,
-        int.widen(b.activations),
+        run_bounds(b),
     )
     lend_columns(mut c, mut plan.view)
     let _ = ir.pop(mut m.functions)
@@ -697,6 +749,7 @@ fn run_entry(
                     site: NONE,
                     behind: ir.empty_list(),
                     steps: 0,
+                    needs: closed.NO_NEEDS,
                 )
                 add_hop(m, mut end, StopSite, entry.value)
                 take end
@@ -755,13 +808,19 @@ fn run_end(
     at: u64,
     b: Comptime,
 ) -> RunEnd {
-    let closed.ConstantEnd(answer: take answer, trail: take trail, steps: steps) = take ran
+    let closed.ConstantEnd(
+        answer: take answer,
+        trail: take trail,
+        steps: steps,
+        needs: needs,
+    ) = take ran
     let mut end = RunEnd(
         answer: take answer,
         trail: ir.empty_list(),
         site: NONE,
         behind: ir.empty_list(),
         steps: steps,
+        needs: needs,
     )
     let mut role = StopSite
     if let Unrun(x) = view end.answer {
@@ -1157,13 +1216,7 @@ fn run_host(answer: closed.ConstantAnswer) -> Option[String] {
         ) => (
             "scratch",
             closed.SCRATCH,
-            ir.cat5(
-                " with calls live beside `",
-                f,
-                "`, whose frame takes ",
-                ir.int_text(n),
-                " bytes",
-            ),
+            ir.cat5(" entering `", f, "`, whose frame takes ", ir.int_text(n), " bytes"),
         ),
         closed.Halted(
             source.closed_vm.Workspace,

@@ -80,9 +80,9 @@ fn save_contributions(
         ))
     }
     if r.next.build != None {
-        if let Some(row) = view selected {
+        if option.is_some(selected) {
             let runs = replace(mut r.values, ir.empty_list())
-            facts.values = seal_fact(pack_values(m, c, row, runs))
+            facts.values = seal_fact(pack_values(m, c, runs))
         }
     }
     if facts != no_check_facts() || r.next.build != None && r.next.schedule != [0; 8] {
@@ -1150,10 +1150,17 @@ fn joined_facts(
     merge_rows(earlier, fresh, read, places, list.len(read))
 }
 
-// What the runs of an earlier build gave. With `whole` every one of them stands, and without it
-// those of the constants whose row is `clean` can.
+// The constants of an earlier build that stand with all that they run and read, so none of it is
+// looked at again, and whether they all do.
+type WholeRuns {
+    all: bool,
+    each: List[bool]
+}
+
+// What the runs of an earlier build gave. Those of a constant whose row is `clean` can stand though
+// it is not among the `whole` ones.
 type KeptValues {
-    whole: bool,
+    whole: WholeRuns,
     kernels: bool,
     kernel_roots_known: bool,
     kernel_roots: List[u64],
@@ -1167,28 +1174,30 @@ type KeptValues {
 }
 
 // The runs of one constant, none when it does not run. `reads` holds the toolchain constants that
-// they tell apart, and `built` is the place of the run whose words the program keeps. `clean` says
-// that no function it runs has changed and that its package gives a run what it gave before. The
-// constants that it reads are not looked at.
+// they tell apart, `built` is the place of the run whose words the program keeps, and `needs` holds
+// the constants that it reads. `clean` says that no function it runs has changed. The constants that
+// it reads are not looked at.
 type KeptConstant {
     reads: u8,
     built: u64,
     clean: bool,
+    needs: List[u32],
     runs: List[KeptRun]
 }
 
-// What a run came to and what it cost. Each of `leaves` is a word that stands for a place among
-// the buffers.
+// What a run came to, the steps its package is charged and the least bounds that let it end so. Each
+// of `leaves` is a word that stands for a place among the buffers.
 type KeptRun {
     at: u64,
     steps: u64,
+    needs: source.closed_vm.RunBounds,
     words: List[u64],
     leaves: List[types.StaticLeaf]
 }
 
 fn no_values() -> KeptValues {
     KeptValues(
-        whole: false,
+        whole: WholeRuns(all: false, each: []),
         kernels: false,
         kernel_roots_known: false,
         kernel_roots: [],
@@ -1276,7 +1285,7 @@ fn standing_values(
     let saved = view earlier?
     let entry = view selected?
     let part = view r.previous.facts.values?
-    let mut found = unpack_values(m, c, entry, part.data)?
+    let mut found = unpack_values(m, c, part.data)?
     let mut run: List[bool] = ir.empty_list()
     ir.fill(mut run, list.len(m.functions), false)
     constants_name(m, c, mut run)
@@ -1290,8 +1299,10 @@ fn standing_values(
             }
         }
     }
-    found.whole = kept && all_stand(m, c, found.rows) && admitted(m, c, entry, found.rows)
-    if !found.whole {
+    let (each, within) = stand_whole(m, c, selected, found.rows)
+    let all = kept && within && admitted(m, c, entry, found.rows)
+    found.whole = WholeRuns(all: all, each: take each)
+    if !all {
         return Some(take found)
     }
     // Kernel rules inspect callees too. A changed path must first change
@@ -1337,15 +1348,78 @@ fn runs_moved(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, moved: L
     false
 }
 
-// Whether each constant that runs has a clean row.
-fn all_stand(m: source.syntax.Module, c: Ctx, rows: List[KeptConstant]) -> bool {
+// Per constant of `rows`, whether it and all that it reads have clean rows, and fit in the budget
+// of any package that may read it. Then whether each does so within its own package's budget.
+fn stand_whole(
+    m: source.syntax.Module,
+    c: Ctx,
+    selected: Option[MemberEntry],
+    rows: List[KeptConstant],
+) -> (List[bool], bool) {
+    let mut budgets: List[source.closed_vm.RunBounds] = ir.empty_list()
+    for p in 0u64 .. list.len(m.packages) {
+        ir.push(mut budgets, run_bounds(package_budget(selected, p)))
+    }
+    let mut deep: List[source.closed_vm.RunBounds] = ir.empty_list()
+    let mut state: List[u8] = ir.empty_list()
+    ir.fill(mut deep, list.len(rows), closed.NO_NEEDS)
+    ir.fill(mut state, list.len(rows), UNASKED)
+    let mut within = true
+    let mut each: List[bool] = ir.empty_list()
     for k in 0u64 .. list.len(rows) {
-        if !rows[k].clean
-            || list.is_empty(rows[k].runs) && (runs_first(m, c, k) || assertion(m, c, k)) {
-            return false
+        deep_needs(m, c, rows, k, mut deep, mut state)
+        let mut stands = state[k] == HELD
+        within = within
+            && stands
+            && source.closed_vm.run_fits(deep[k], budgets[constant_package(m, k)])
+        for b in budgets {
+            stands = stands && source.closed_vm.run_fits(deep[k], b)
+        }
+        ir.push(mut each, stands)
+    }
+    (take each, within)
+}
+
+// Find in `deep` what constant `k` and all that it reads need, with HELD in `state` when each of
+// them has a clean row.
+fn deep_needs(
+    m: source.syntax.Module,
+    c: Ctx,
+    rows: List[KeptConstant],
+    k: u64,
+    mut deep: List[source.closed_vm.RunBounds],
+    mut state: List[u8],
+) {
+    let mut work: List[u64] = [k]
+    while !list.is_empty(work) {
+        let i = work[list.len(work) - 1]
+        if state[i] != UNASKED {
+            let _ = ir.pop(mut work)
+            continue
+        }
+        if !rows[i].clean
+            || list.is_empty(rows[i].runs) && (runs_first(m, c, i) || assertion(m, c, i)) {
+            state[i] = TOUCHED
+            continue
+        }
+        let depth = list.len(work)
+        let mut held = HELD
+        let mut most = row_needs(rows[i])
+        for n in rows[i].needs {
+            let j: u64 = int.widen(n)
+            if state[j] == UNASKED {
+                ir.push(mut work, j)
+            } else if state[j] == TOUCHED {
+                held = TOUCHED
+            } else {
+                most = source.closed_vm.joint_needs(most, deep[j])
+            }
+        }
+        if list.len(work) == depth {
+            state[i] = held
+            deep[i] = most
         }
     }
-    true
 }
 
 // Whether each package still pays for the runs in `rows` (MEM-34). A limit on the steps of a
@@ -1375,15 +1449,15 @@ fn admitted(m: source.syntax.Module, c: Ctx, entry: MemberEntry, rows: List[Kept
     true
 }
 
-// The code addresses that the last test run found and no changed body can have moved. `whole` says
-// that no constant runs a changed body.
+// The code addresses that the last test run found and no changed body can have moved, when no
+// constant runs one.
 fn kept_addresses(
     r: Recording,
     selected: Option[MemberEntry],
-    whole: bool,
+    whole: WholeRuns,
     earlier: Option[SavedFacts],
 ) -> Option[closed.AddressBook] {
-    if !whole {
+    if !whole.all {
         return None
     }
     let saved = view earlier?
@@ -1533,7 +1607,7 @@ fn unpack_addresses(buf: Bytes, moved: List[bool]) -> Option[closed.AddressBook]
 
 // Names the rows of `pack_values` and the evaluator that found them. A change to either, or to what
 // a run costs, takes another name.
-const VALUE_ROWS: String = "hirsel.constant-runs.v1"
+const VALUE_ROWS: String = "hirsel.constant-runs.v2"
 
 // What every run of a build shares: the evaluator and the targets it tells apart.
 fn seal_runs(m: source.syntax.Module, c: Ctx) -> Digest {
@@ -1552,48 +1626,23 @@ fn seal_runs(m: source.syntax.Module, c: Ctx) -> Digest {
     digest_bytes(buf)
 }
 
-// The runs of `book`'s constants behind what they hold for. The steps of a whole package are left
-// out, as each build charges them again.
-fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry, runs: Bytes) -> Bytes {
+// The runs of `book`'s constants behind what they hold for. Each states what it needs of its bounds,
+// so the budgets of the packages are left out.
+fn pack_values(m: source.syntax.Module, c: Ctx, runs: Bytes) -> Bytes {
     let mut buf: Bytes = ir.empty_list()
     put_digest(mut buf, seal_runs(m, c))
     put_digest(mut buf, construction_key(c))
-    put_var(mut buf, list.len(entry.comptime))
-    for b in entry.comptime {
-        put_var(mut buf, b.steps)
-        put_var(mut buf, b.bytes)
-        put_var(mut buf, int.widen(b.activations))
-    }
     ir.extend(mut buf, runs)
     take buf
 }
 
-fn unpack_values(
-    m: source.syntax.Module,
-    c: Ctx,
-    entry: MemberEntry,
-    buf: Bytes,
-) -> Option[KeptValues] {
+fn unpack_values(m: source.syntax.Module, c: Ctx, buf: Bytes) -> Option[KeptValues] {
     let mut pos = 0u64
     let mut ok = true
     if rd_digest(buf, mut pos, mut ok) != seal_runs(m, c) {
         return None
     }
     let bounds = rd_digest(buf, mut pos, mut ok)
-    let packages = rd_count(buf, mut pos, mut ok)
-    if packages != list.len(entry.comptime) {
-        return None
-    }
-    let mut same_limits: List[bool] = ir.empty_list()
-    for b in entry.comptime {
-        let steps = rd_var(buf, mut pos, mut ok)
-        let size = rd_var(buf, mut pos, mut ok)
-        let activations = rd_var(buf, mut pos, mut ok)
-        ir.push(
-            mut same_limits,
-            steps == b.steps && size == b.bytes && activations == int.widen(b.activations),
-        )
-    }
     let start = pos
     let mut buffers: List[Bytes] = ir.empty_list()
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
@@ -1601,11 +1650,11 @@ fn unpack_values(
     }
     let mut rows: List[KeptConstant] = ir.empty_list()
     for k in 0u64 .. list.len(m.constants) {
-        let p = constant_package(m, k)
         let mut row = KeptConstant(
             reads: 0,
             built: 0,
-            clean: p >= list.len(same_limits) || same_limits[p],
+            clean: true,
+            needs: ir.empty_list(),
             runs: ir.empty_list(),
         )
         let count = rd_count(buf, mut pos, mut ok)
@@ -1615,10 +1664,23 @@ fn unpack_values(
             if row.built >= count {
                 return None
             }
+            for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+                let n = rd_var(buf, mut pos, mut ok)
+                if n >= list.len(m.constants) {
+                    return None
+                }
+                ir.push(mut row.needs, ir.narrow(n))
+            }
         }
         for _ in 0u64 .. count {
             let at = rd_var(buf, mut pos, mut ok)
             let steps = rd_var(buf, mut pos, mut ok)
+            let needs = source.closed_vm.RunBounds(
+                steps: rd_var(buf, mut pos, mut ok),
+                bytes: rd_var(buf, mut pos, mut ok),
+                activations: rd_var(buf, mut pos, mut ok),
+                scratch: rd_var(buf, mut pos, mut ok),
+            )
             let mut words: List[u64] = ir.empty_list()
             for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
                 ir.push(mut words, rd_var(buf, mut pos, mut ok))
@@ -1634,7 +1696,7 @@ fn unpack_values(
             }
             ir.push(
                 mut row.runs,
-                KeptRun(at: at, steps: steps, words: take words, leaves: take leaves),
+                KeptRun(at: at, steps: steps, needs: needs, words: take words, leaves: take leaves),
             )
         }
         ir.push(mut rows, take row)
@@ -1643,7 +1705,7 @@ fn unpack_values(
         return None
     }
     Some(KeptValues(
-        whole: false,
+        whole: WholeRuns(all: false, each: []),
         kernels: false,
         kernel_roots_known: false,
         kernel_roots: [],
