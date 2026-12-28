@@ -1301,3 +1301,142 @@ fn optimize_typed_body(take input: source.closed_ops.TypedBody) -> source.closed
     }
     take body
 }
+
+// The slot `address` names whole, when it is one of `slots`.
+fn opt_whole_slot(
+    body: source.closed_ops.TypedBody,
+    slots: List[bool],
+    address: u32,
+) -> Option[u64] {
+    let spec = view body.addresses[int.widen(address)]
+    let slot: u64 = int.widen(spec.base_id)
+    if spec.base_kind == 0 && list.is_empty(spec.steps) && slots[slot] {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn opt_same_names(n: u64) -> OptNames {
+    let mut next: List[u32] = list.with_capacity(n)
+    for k in 0u64 .. n {
+        list.push(mut next, ir.narrow(k))
+    }
+    opt_names(take next)
+}
+
+const OPT_NOWHERE: u64 = 18446744073709551615
+
+// An empty variant built in one of `slots` and copied whole to one place. `tag` and `copy` are
+// instructions of `block`.
+type OptEmptyVariant: plain {
+    block: u64,
+    tag: u64,
+    copy: u64,
+    count: u64,
+}
+
+// `replace(mut place, None)` writes the tag in a slot of its own and copies the slot to the
+// place. Write the tag in the place, where the copy was, when nothing else names the slot. A
+// slot in `slots` holds a type whose every word a tag write settles.
+fn opt_place_empty_variants(mut body: source.closed_ops.TypedBody, take slots: List[bool]) {
+    let mut found: List[OptEmptyVariant] = list.with_capacity(list.len(slots))
+    ir.fill(
+        mut found,
+        list.len(slots),
+        OptEmptyVariant(block: 0, tag: OPT_NOWHERE, copy: OPT_NOWHERE, count: 0),
+    )
+    let mut any = false
+    for i in 0u64 .. list.len(body.blocks) {
+        for k in 0u64 .. list.len(body.blocks[i].insts) {
+            if let source.closed_ops.TagWrite(at, _) = body.blocks[i].insts[k] {
+                if let Some(slot) = opt_whole_slot(body, slots, at) {
+                    found[slot].block = i
+                    found[slot].tag = k
+                    found[slot].count += 1
+                    any = true
+                }
+            }
+        }
+    }
+    if !any {
+        return
+    }
+    let mut m = OptMap(
+        values: opt_same_names(list.len(body.values)),
+        addresses: opt_same_names(list.len(body.addresses)),
+        blocks: opt_same_names(list.len(body.blocks)),
+    )
+    // Every use but the tag write and the copy marks the address it names.
+    let mut pointers: List[(u32, u64)] = list.new()
+    for i in 0u64 .. list.len(body.addresses) {
+        opt_spec(mut m, mut body.addresses[i])
+    }
+    for i in 0u64 .. list.len(body.blocks) {
+        let term = replace(mut body.blocks[i].term, source.closed_ops.Unreachable)
+        body.blocks[i].term = opt_term(mut m, take term)
+        for k in 0u64 .. list.len(body.blocks[i].insts) {
+            if let source.closed_ops.TagWrite(at, _) = body.blocks[i].insts[k] {
+                if opt_whole_slot(body, slots, at) != None {
+                    continue
+                }
+            }
+            if let source.closed_ops.Locate(at, None) = body.blocks[i].insts[k] {
+                if opt_whole_slot(body, slots, at) != None {
+                    continue
+                }
+            }
+            if let source.closed_ops.Address(v, at) = body.blocks[i].insts[k] {
+                if let Some(slot) = opt_whole_slot(body, slots, at) {
+                    list.push(mut pointers, (v, slot))
+                    continue
+                }
+            }
+            if let source.closed_ops.Copy(to, at, CopyWhole, _, _) = body.blocks[i].insts[k] {
+                if let Some(slot) = opt_whole_slot(body, slots, at) {
+                    let _ = opt_addr(mut m, to)
+                    if found[slot].copy != OPT_NOWHERE || i != found[slot].block {
+                        found[slot].count = 2
+                    }
+                    found[slot].copy = k
+                    continue
+                }
+            }
+            let inst = replace(mut body.blocks[i].insts[k], source.closed_ops.IsolateLeave)
+            body.blocks[i].insts[k] = opt_inst(mut m, take inst)
+        }
+    }
+    for i in 0u64 .. list.len(body.addresses) {
+        let spec = view body.addresses[i]
+        if spec.base_kind == 0 && m.addresses.rank[i] != check.NONE {
+            found[int.widen(spec.base_id)].count = 2
+        }
+    }
+    for (v, slot) in pointers {
+        if m.values.rank[int.widen(v)] != check.NONE {
+            found[slot].count = 2
+        }
+    }
+    let mut gone: List[(u64, u64)] = list.new()
+    for slot in found {
+        if slot.count != 1 || slot.copy == OPT_NOWHERE || slot.copy < slot.tag {
+            continue
+        }
+        let insts = view body.blocks[slot.block].insts
+        if let (
+            source.closed_ops.TagWrite(_, arm),
+            source.closed_ops.Copy(to, ..),
+        ) = (view insts[slot.tag], view insts[slot.copy]) {
+            let tag = source.closed_ops.TagWrite(to, arm)
+            body.blocks[slot.block].insts[slot.copy] = take tag
+            list.push(mut gone, (slot.block, slot.tag))
+        }
+    }
+    list.sort(mut gone, order.compare)
+    while let Some((block, k)) = list.pop(mut gone) {
+        let _ = list.remove(mut body.blocks[block].insts, k)
+        if !list.is_empty(body.inst_sites) {
+            let _ = list.remove(mut body.inst_sites[block], k)
+        }
+    }
+}

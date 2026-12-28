@@ -283,6 +283,9 @@ pkg fn forward_choices_groups(
                 break
             }
         }
+        if read_arguments_in_place(mut b, out, mut slot_groups) {
+            ir.validate(b, ir.After)?
+        }
         for _ in 0u64 .. HOME_ROUND_LIMIT {
             if !build_in_home(mut b, widths, mut slot_groups) {
                 break
@@ -3304,6 +3307,276 @@ fn build_in_home(mut b: ir.Body, widths: List[u64], mut groups: List[(u32, u32)]
             }
         }
     }
+    remove_slots(mut b, gone, ranges, mut groups)
+    true
+}
+
+// The entry's copy at `call` of the argument behind `from` into the slot group ending at `high`.
+type ArgumentCopy {
+    call: u64,
+    from: ir.ValueId,
+    high: u64,
+    words: u64
+}
+
+// Whether instruction `k` may write memory that the caller can reach, other than the result.
+fn writes_caller(b: ir.Body, defs: List[u64], out: u32, k: u64) -> bool {
+    let target = match b.insts[k] {
+        ir.Store(address: a, ..) => a,
+        ir.Call(call: c) => {
+            if quiet_call(b, b.calls[int.widen(c.id)]) {
+                return false
+            }
+            let Some((to, _, _)) = moved_words(b, defs, k) else {
+                return true
+            }
+            let Some(a) = located(b, defs, to) else {
+                return to.id != out
+            }
+            a
+        }
+        ir.Drop(..) | ir.Tick(..) => return true,
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..) => return false,
+    }
+    if let ir.SlotBase(_) = b.addresses[int.widen(target.id)].base {
+        return false
+    }
+    addr_out_field(b, target, out) == None
+}
+
+// The names of the slots of `h`: their addresses, and the pointers that locate them. None when
+// an address picks a word at run time or a pointer has a second use.
+fn argument_names(b: ir.Body, counts: List[u64], h: ArgumentCopy) -> Option[List[bool]] {
+    let values: u64 = int.widen(b.values)
+    let mut held: List[bool] = []
+    ir.fill(mut held, values + list.len(b.addresses), false)
+    for i in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[i]
+        if let ir.SlotBase(s) = row.base {
+            let at: u64 = int.widen(s.id)
+            if at <= h.high && at + h.words > h.high {
+                if row.steps.len != 0 {
+                    return None
+                }
+                held[values + i] = true
+            }
+        }
+    }
+    for inst in b.insts {
+        if let ir.Locate(result: v, address: a) = inst {
+            if held[ir.address_name(b, a)] {
+                if counts[ir.value_name(v)] > 1 {
+                    return None
+                }
+                held[ir.value_name(v)] = true
+            }
+        }
+    }
+    Some(take held)
+}
+
+// Whether instruction `k`, which names the slots of `h`, only reads them.
+fn reads_argument(b: ir.Body, defs: List[u64], held: List[bool], h: ArgumentCopy, k: u64) -> bool {
+    if let ir.Read(..) = b.insts[k] {
+        return true
+    }
+    let Some((to, from, n)) = moved_words(b, defs, k) else {
+        return false
+    }
+    if held[ir.value_name(to)] {
+        return false
+    }
+    let Some(a) = located(b, defs, from) else {
+        return false
+    }
+    let Some(at) = addr_slot(b, a) else {
+        return false
+    }
+    // The words it copies stay inside the slots.
+    int.widen::[u32, u64](at) + h.words >= h.high + n
+}
+
+// Whether the slots of `h` are only read, and no path writes the caller's words between the
+// copy and a read. A caller passes no argument that overlaps the result.
+fn argument_stays(
+    b: ir.Body,
+    defs: List[u64],
+    counts: List[u64],
+    out: u32,
+    h: ArgumentCopy,
+) -> bool {
+    let Some(take held) = argument_names(b, counts, h) else {
+        return false
+    }
+    let mut uses: List[u64] = []
+    let mut defined: List[u64] = []
+    let mut pending: List[u64] = []
+    let mut reads: List[bool] = []
+    ir.fill(mut reads, list.len(b.blocks), false)
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        let mut written = false
+        for k in int.widen(r.start) .. ir.end(r) {
+            if k == h.call {
+                continue
+            }
+            let early = t == 0 && k < h.call
+            let forms = if let ir.Locate(..) | ir.Place(..) = b.insts[k] {
+                true
+            } else {
+                false
+            }
+            ir.clear(mut uses)
+            ir.clear(mut defined)
+            ir.operands(b, b.insts[k], mut uses, mut defined)
+            if !forms && names_any(held, uses) {
+                if early || written || !reads_argument(b, defs, held, h, k) {
+                    return false
+                }
+                reads[t] = true
+            }
+            if !early && writes_caller(b, defs, out, k) {
+                written = true
+            }
+            if written {
+                if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                    ir.push(mut pending, int.widen(f.id))
+                }
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        if names_any(held, uses) {
+            return false
+        }
+        if written {
+            ir.successors(b, t, mut pending)
+        }
+    }
+    let after = reach_from(b, take pending)
+    for t in 0u64 .. list.len(b.blocks) {
+        if after[t] && reads[t] {
+            return false
+        }
+    }
+    true
+}
+
+// The uses of each value and address.
+fn use_counts(b: ir.Body) -> List[u64] {
+    let mut uses: List[u64] = []
+    let mut defined: List[u64] = []
+    for inst in b.insts {
+        ir.operands(b, inst, mut uses, mut defined)
+        ir.clear(mut defined)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+    }
+    let mut counts: List[u64] = []
+    ir.fill(mut counts, int.widen::[u32, u64](b.values) + list.len(b.addresses), 0)
+    for x in uses {
+        counts[x] += 1
+    }
+    counts
+}
+
+// An owned argument passed by address is copied into the callee's slots on entry. Read the
+// caller's words instead when the callee changes neither them nor its copy before the last read.
+fn read_arguments_in_place(mut b: ir.Body, out: u32, mut groups: List[(u32, u32)]) -> bool {
+    if list.is_empty(groups)
+        || list.is_empty(b.blocks)
+        || b.blocks[0].params.len == 0
+        || !list.is_empty(b.slot_words)
+        || b.packed.len != 0
+        || !string.contains(b.spelling, "move_bytes") {
+        return false
+    }
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            return false
+        }
+    }
+    for e in b.edges {
+        if e.target.id == 0 {
+            return false
+        }
+    }
+    let defs = move_defs(b)
+    let mut found: List[ArgumentCopy] = []
+    let entry = b.blocks[0]
+    for k in int.widen(entry.insts.start) .. ir.end(entry.insts) {
+        let Some((to, from, n)) = moved_words(b, defs, k) else {
+            continue
+        }
+        if n < LARGE_ARGUMENT || from.id == out || ir.fail_of(b, b.insts[k]) != None {
+            continue
+        }
+        let mut param = false
+        for i in int.widen(entry.params.start) .. ir.end(entry.params) {
+            param = param || b.pool[i] == from
+        }
+        if let (true, Some(a)) = (param, located(b, defs, to)) {
+            if let Some(slot) = addr_slot(b, a) {
+                let high: u64 = int.widen(slot)
+                if high + 1 >= n && list.contains(groups, (ir.narrow(high + 1 - n), ir.narrow(n))) {
+                    ir.push(mut found, ArgumentCopy(call: k, from: from, high: high, words: n))
+                }
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return false
+    }
+    let counts = use_counts(b)
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut ranges: List[(u64, u64)] = []
+    for h in found {
+        if counts[ir.value_name(h.from)] != 1 || !argument_stays(b, defs, counts, out, h) {
+            continue
+        }
+        gone[h.call] = true
+        if let Some((to, _, _)) = moved_words(b, defs, h.call) {
+            gone[defs[ir.value_name(to)]] = true
+        }
+        ir.push(mut ranges, (h.high + 1 - h.words, h.high))
+        for i in 0u64 .. list.len(b.addresses) {
+            if let ir.SlotBase(s) = b.addresses[i].base {
+                let at: u64 = int.widen(s.id)
+                if at <= h.high && at + h.words > h.high {
+                    let start: u32 = ir.narrow(list.len(b.steps))
+                    ir.push(mut b.steps, ir.Field(ir.narrow(h.high - at)))
+                    b.addresses[
+                        i
+                    ] = ir.AddressRow(
+                        base: ir.ValueBase(h.from),
+                        steps: ir.Range(start: start, len: 1),
+                    )
+                }
+            }
+        }
+    }
+    if list.is_empty(ranges) {
+        return false
+    }
+    remove_slots(mut b, gone, ranges, mut groups)
+    true
+}
+
+// Drop the instructions in `gone` and the slots in `ranges`, which nothing names any more.
+fn remove_slots(
+    mut b: ir.Body,
+    gone: List[bool],
+    ranges: List[(u64, u64)],
+    mut groups: List[(u32, u32)],
+) {
     pr_remove(mut b, [], gone)
     let mut params: List[List[u64]] = []
     let mut args: List[List[u64]] = []
@@ -3315,7 +3588,6 @@ fn build_in_home(mut b: ir.Body, widths: List[u64], mut groups: List[(u32, u32)]
     }
     let _ = compact_body(mut b, ranges, params, args)
     shift_slot_groups(mut groups, ranges)
-    true
 }
 
 fn forward_pass(
