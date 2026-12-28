@@ -2847,6 +2847,7 @@ fn deployment_law_unresolved(p: Option[operator.Phase]) -> bool {
             | Some(
                 operator.AwaitInput(..)
                     | operator.AdmittingPhase(..)
+                    | operator.QueuedPhase(..)
                     | operator.AwaitConfirm(..)
                     | operator.AssemblingPhase(..)
                     | operator.PreparingPhase(..)
@@ -3276,4 +3277,114 @@ fn record_dispatch_result_surfaces_catalog_commit_error(
     )
     unplug(mut ok_rig)
     Ok(())
+}
+
+/// An assembly worker that builds at most `slots` releases at once.
+type SlotWorker {
+    slots: u64,
+    seen: u64,
+    building: List[(String, launcher.Attempt)],
+    admitted: List[String],
+}
+
+fn slot_worker_answers(mut r: Rig, mut w: SlotWorker) waits {
+    while w.seen < list.len(r.asked) {
+        let request: launcher.Request = clone(r.asked[w.seen])
+        w.seen += 1u64
+        if let Admit(group, a, ..) = view request {
+            if list.len(w.building) < w.slots {
+                list.push(mut w.building, (clone(group.name), a))
+                list.push(mut w.admitted, clone(group.name))
+                deployment_law_admit(mut r, a, "")
+            } else {
+                feed(mut r, [AdmissionFailed(a, AdmissionBusy)])
+            }
+        }
+    }
+}
+
+fn slot_worker_builds(mut r: Rig, mut w: SlotWorker) waits {
+    let (name, a) = list.remove(mut w.building, 0)
+    let old = deployment_law_prepare(mut r, name, a)
+    answer(mut r, old, CutInstalled(2u64, true))
+}
+
+/// The host runs the timer of the deploys that wait.
+fn slot_timer(mut r: Rig) waits {
+    if let Some(at) = r.h.slot_retry_at {
+        let armed = option.unwrap(timers(r.h).wall_ms)
+        expect(armed <= at, "the host armed no timer for the deploys that wait")
+        at_wall(mut r, order.max(at, r.now.wall_ms))
+    }
+}
+
+@test
+fn deploys_beyond_the_admission_slots_wait_and_all_finish(c: Clock, rnd: Random) waits {
+    let slots = 2u64
+    for apps in [slots, slots + 1, slots + 3] {
+        let mut r = rig(c, rnd, 8u64)
+        let mut names: List[String] = list.new()
+        for i in 0 .. apps {
+            // Names sort against the order of the deploys.
+            let name = "app\(9u64 - i)"
+            add(mut r, name, "t")
+            op_wake(mut r, name)
+            answer_opened(mut r, name, 1u64)
+            list.push(mut names, take name)
+        }
+        let mut w = SlotWorker(slots, seen: list.len(r.asked), building: [], admitted: [])
+        let mut conns: List[u64] = list.new()
+        for i in 0 .. apps {
+            let root = deployment_law_root(r, names[i], 900u64 + i, list.new())
+            list.push(mut conns, deployment_law_send(mut r, root))
+            slot_worker_answers(mut r, mut w)
+        }
+        for i in 0 .. apps {
+            let waits = if let Some(QueuedPhase(_)) = phase_on(r, conns[i]) {
+                true
+            } else {
+                false
+            }
+            expect(waits == (i >= slots), "deploy \(i) of \(apps) does not show if it waits")
+        }
+        slot_timer(mut r)
+        slot_worker_answers(mut r, mut w)
+        for _ in 0 .. apps {
+            slot_worker_builds(mut r, mut w)
+            slot_timer(mut r)
+            slot_worker_answers(mut r, mut w)
+        }
+        expect(w.admitted == names, "the deploys did not run in the order in which they came")
+        for i in 0 .. apps {
+            expect(
+                is_installed(status_of(
+                    mut r,
+                    request_id(900u64 + i),
+                )), "deploy \(i) of \(apps) did not finish",
+            )
+        }
+    }
+}
+
+@test
+fn a_deploy_that_waits_for_a_slot_continues_after_its_client_left(c: Clock, rnd: Random) waits {
+    let mut r = rig(c, rnd, 8u64)
+    add(mut r, "g", "t")
+    let mut w = SlotWorker(slots: 0u64, seen: list.len(r.asked), building: [], admitted: [])
+    let root = deployment_law_root(r, "g", 900u64, list.new())
+    let first = deployment_law_send(mut r, root)
+    slot_worker_answers(mut r, mut w)
+    // The host stays busy for longer than one admission may take.
+    for _ in 0 .. 5u64 {
+        at_wall(mut r, r.now.wall_ms + DEFAULT_ADMISSION_MS / 4)
+        slot_worker_answers(mut r, mut w)
+    }
+    hang_up(mut r, first)
+    at_wall(mut r, r.now.wall_ms + DEFAULT_ADMISSION_MS / 2 - 1)
+    w.slots = 1u64
+    let again = deployment_law_send(mut r, root)
+    slot_worker_answers(mut r, mut w)
+    expect(option.is_none(error_on(r, again)), "the same command was refused")
+    slot_worker_builds(mut r, mut w)
+    expect(is_installed(status_of(mut r, request_id(900u64))), "the same command did not continue")
 }

@@ -7,6 +7,7 @@ type RecordedBuild {
 
 type TemplateStage =
     LookingUpTemplate
+    | AwaitingTemplateSlot
     | FetchingTemplate(Bytes)
     | SendingTemplate
     | AssemblingTemplate
@@ -103,7 +104,10 @@ fn recorded_builds(
 
 fn template_step(stage: TemplateStage) -> operator.PrepareStep {
     match stage {
-        LookingUpTemplate | FetchingTemplate(_) | SendingTemplate => FetchingCode,
+        LookingUpTemplate
+            | AwaitingTemplateSlot
+            | FetchingTemplate(_)
+            | SendingTemplate => FetchingCode,
         AssemblingTemplate => Building,
     }
 }
@@ -115,29 +119,37 @@ fn build_templates(
     index: u64,
     mut out: List[launcher.Request],
 ) -> Result[PrepareStage, operator.PrepareWhy] waits {
-    let Some(item) = list.get(builds, index) else {
+    if index >= list.len(builds) {
         return Ok(ReleasePrepared(clone(name)))
     }
     let incarnation = app_incarnation(h, name) ?=> |e| host_refused(refused_text(e))
     let group = group_of(name, incarnation ?=> |_| host_refused("the prepared App is gone"))
     let a = record_attempt(mut h) ?=> |e| host_refused(refused_text(e))
-    list.push(
-        mut out,
-        Admit(
-            clone(group),
-            a,
-            Publication(clone(item.recipe)),
-            clone(item.approvals),
-            int.saturating_add(h.observed_ms, h.policy.admission_ms),
-        ),
-    )
-    Ok(BuildingTemplates(TemplateBuild(
+    let mut build = TemplateBuild(
         group: take group,
         attempt: a,
         builds: clone(builds),
         index,
         stage: LookingUpTemplate,
-    )))
+    )
+    if slot_line_before(h, a) {
+        build.stage = AwaitingTemplateSlot
+        arm_slot_retry(mut h)
+    } else {
+        list.push(mut out, template_ask(h, build))
+    }
+    Ok(BuildingTemplates(take build))
+}
+
+fn template_ask(h: Host, build: TemplateBuild) -> launcher.Request {
+    let item = view build.builds[build.index]
+    Admit(
+        clone(build.group),
+        build.attempt,
+        Publication(clone(item.recipe)),
+        clone(item.approvals),
+        int.saturating_add(h.observed_ms, h.policy.admission_ms),
+    )
 }
 
 fn template_event(
@@ -192,6 +204,11 @@ fn template_answer(
                 build.stage = FetchingTemplate(list.new())
                 return Ok(BuildingTemplates(take build))
             }
+        }
+        if let AdmissionBusy = view why {
+            build.stage = AwaitingTemplateSlot
+            arm_slot_retry(mut h)
+            return Ok(BuildingTemplates(take build))
         }
         if let ObjectFailed(fault) = view why {
             return Error(template_unfetched_why(item.class, fault))

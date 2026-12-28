@@ -1,0 +1,166 @@
+/// How long the longest waiting admission waits before it asks the assembly worker again.
+const SLOT_RETRY_MS: u64 = 1000
+
+/// Puts an admission in the line for a slot of the assembly worker. The line follows the attempt
+/// numbers, so an admission that the worker refuses again keeps its place. The line holds at most
+/// one admission for each App and none of its input.
+fn await_slot(mut h: Host, name: String, take adm: Admitting) {
+    let mut waiting = take adm
+    waiting.stage = AwaitingSlot
+    waiting.deadline_ms = 18446744073709551615u64
+    note_prepare_progress(mut h, waiting)
+    let mut v = vol_read(h, name)
+    v.admit = Some(take waiting)
+    vol_put(mut h, name, take v)
+    arm_slot_retry(mut h)
+}
+
+fn arm_slot_retry(mut h: Host) {
+    if option.is_none(h.slot_retry_at) {
+        h.slot_retry_at = Some(int.saturating_add(h.observed_ms, SLOT_RETRY_MS))
+    }
+}
+
+type SlotWaiter = WaitingApp(String) | WaitingTemplate(u64)
+
+fn slot_line(h: Host) -> List[(launcher.Attempt, SlotWaiter)] {
+    let mut line: List[(launcher.Attempt, SlotWaiter)] = list.new()
+    for (name, v) in h.vol {
+        if let Some(Admitting(attempt, stage: AwaitingSlot, ..)) = view v.admit {
+            list.push(mut line, (attempt, WaitingApp(string.from(name))))
+        }
+    }
+    for (place, p) in h.preparations {
+        if let BuildingTemplates(
+            TemplateBuild(attempt, stage: AwaitingTemplateSlot, ..),
+        ) = view p.stage {
+            list.push(mut line, (attempt, WaitingTemplate(place)))
+        }
+    }
+    line
+}
+
+/// Whether an admission that asked before attempt `a` still waits for a slot.
+fn slot_line_before(h: Host, a: launcher.Attempt) -> bool {
+    for (waiting, _) in slot_line(h) {
+        if waiting.lo < a.lo {
+            return true
+        }
+    }
+    false
+}
+
+/// Asks the assembly worker again for the admission that has waited longest.
+fn retry_slots(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    let Some(at) = h.slot_retry_at else {
+        return
+    }
+    if now.wall_ms < at {
+        return
+    }
+    h.slot_retry_at = None
+    let line = slot_line(h)
+    let mut next: Option[(launcher.Attempt, SlotWaiter)] = None
+    for (a, waiter) in line {
+        let earlier = match view next {
+            Some((first, _)) => a.lo < first.lo,
+            None => true,
+        }
+        if earlier {
+            next = Some((a, clone(waiter)))
+        }
+        if let WaitingApp(name) = waiter {
+            keep_waiting_request(mut h, name, now)
+        }
+    }
+    let Some((_, first)) = next else {
+        return
+    }
+    if list.len(line) > 1 {
+        arm_slot_retry(mut h)
+    }
+    match first {
+        WaitingApp(name) => retry_app_slot(mut h, name, now, mut out),
+        WaitingTemplate(place) => retry_template_slot(mut h, place, mut out),
+    }
+}
+
+/// Keeps at least half of the admission time for a request in the line, so that it can continue
+/// after its client leaves.
+fn keep_waiting_request(mut h: Host, name: String, now: Now) waits {
+    let Some(Admitting(request: d, ..)) = vol_read(h, name).admit else {
+        return
+    }
+    let Ok(Some(r)) = request_row(h, d) else {
+        return
+    }
+    if r.deadline_ms < int.saturating_add(now.wall_ms, h.policy.admission_ms / 2) {
+        let _ = renew_request(mut h, d)
+    }
+}
+
+fn retry_template_slot(mut h: Host, place: u64, mut out: List[launcher.Request]) {
+    let Some(
+        Preparation(stage: BuildingTemplates(take waiting), ..),
+    ) = preparation_of(h, place) else {
+        return
+    }
+    let mut build = take waiting
+    build.stage = LookingUpTemplate
+    list.push(mut out, template_ask(h, build))
+    set_prepare_stage(mut h, place, BuildingTemplates(take build))
+}
+
+fn retry_app_slot(mut h: Host, name: String, now: Now, mut out: List[launcher.Request]) waits {
+    let mut v = vol_read(h, name)
+    let Some(take adm) = replace(mut v.admit, None) else {
+        return
+    }
+    vol_put(mut h, name, take v)
+    let deadline = int.saturating_add(now.wall_ms, h.policy.admission_ms)
+    reopen_input(mut h, name, adm.request, adm.attempt, adm.approved, deadline, now, mut out)
+}
+
+/// Starts an admission again from its saved request.
+fn reopen_input(
+    mut h: Host,
+    name: String,
+    d: Bytes,
+    a: launcher.Attempt,
+    approved: launcher.Grants,
+    deadline_ms: u64,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Ok(Some(row)) = request_row(h, d) else {
+        return
+    }
+    let g = match group_row(h, name) {
+        Ok(Some(g)) if g.incarnation == row.group.incarnation => g,
+        Ok(None | Some(..)) | Error(..) => {
+            fail_request(mut h, d, UnknownGroupClass, "the group was removed")
+            return
+        },
+    }
+    let Some((input, gate, foreign, exec, packages)) = admission_ask(row.begin) else {
+        fail_request(mut h, d, StoreClass, "the recorded request does not decode")
+        return
+    }
+    open_input(
+        mut h,
+        name,
+        g,
+        d,
+        a,
+        input,
+        None,
+        gate,
+        foreign,
+        exec,
+        packages,
+        approved,
+        deadline_ms,
+        now,
+        mut out,
+    )
+}

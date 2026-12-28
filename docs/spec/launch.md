@@ -2922,7 +2922,7 @@ signed assignment.
 
 | Host → operator | Payload and rule |
 |---|---|
-| 0 State(D, principal, G, input, phase) | A committed snapshot. `input` is Register's input type: a Begin's source appears as Source(manifest), without its gate. Phase tags 0 AwaitInput(A), 1 Admitting(A), 2 AwaitConfirm(A), 3 Assembling(A), 4 Preparing(A), 5 Pending(A, v), 6 Undecided(A, v, reason), 7 Installed(v, assembly, report), 8 Failed(class, detail, report), 9 AwaitDecision(decision), with `decision` the settler's `Decision` ("Holds and decisions"). Installed and Failed are terminal and end the exchange. AwaitDecision holds no attempt. A creation proposal reports incarnation 0 until approval reserves its incarnation. The input remains bound to D. |
+| 0 State(D, principal, G, input, phase) | A committed snapshot. `input` is Register's input type: a Begin's source appears as Source(manifest), without its gate. Phase tags 0 AwaitInput(A), 1 Admitting(A), 2 AwaitConfirm(A), 3 Assembling(A), 4 Preparing(A), 5 Pending(A, v), 6 Undecided(A, v, reason), 7 Installed(v, assembly, report), 8 Failed(class, detail, report), 9 AwaitDecision(decision), with `decision` the settler's `Decision` ("Holds and decisions"), 13 Queued(A) ("Waiting for an admission slot"). Installed and Failed are terminal and end the exchange. AwaitDecision holds no attempt. A creation proposal reports incarnation 0 until approval reserves its incarnation. The input remains bound to D. |
 | 1 Need(D, A, keys, last) | One of the launcher's ordered parts of the missing set (`List[Wanted]`, bool), or, for a source, of the blobs the group's blob set lacks (`Wanted` gains 5 BlobKey(H), after the four object kinds' tags 0 to 4). |
 | 2 Display(D, A, R, text) | The exact Foreign and Exec text to confirm, bound to the verified R. No child runs before it is confirmed. |
 | 3 Pin(resolved) | 0 Found(assembly) or 1 Gone. |
@@ -2978,13 +2978,23 @@ new launcher session (`Hello`) cancels every running admission; its owner is tol
 `Error(Busy)` and resends the same Begin. A build whose input was complete gets a new
 deadline, `admission_ms` after that session starts, so neither its first run nor the time
 without a launcher counts. A host that restarts does the same for every request it finds
-open. An admission refusal (overlap memory) and `AdmissionFailed`
-are D's durable `Failed`. A request held in AwaitDecision has no attempt and no deadline: it
+open. An admission refusal (overlap memory) and `AdmissionFailed`,
+other than `AdmissionFailed(AdmissionBusy)`, are D's durable `Failed`. A request held in AwaitDecision has no attempt and no deadline: it
 outlives its connection and the host's restart, and ends at a Decide or when a later Begin of
 its group supersedes it (`Failed(Denied)`). The host of a `hirsel dev` session is the one
 exception: nobody resumes or decides what an earlier session left behind. When it starts, it
 ends every open or held request that has no recorded cutover (`Failed(Denied)`), and the new
 session submits its current sources. A request with a recorded cutover is recovered as usual.
+
+**Waiting for an admission slot.** The assembly worker answers `Admit` with
+`AdmissionFailed(AdmissionBusy)` when each of its four admission slots runs work. The host
+then keeps D `Open` in phase Queued(A), and OLD keeps serving. The queue holds at most one
+admission for each group and one class template. While a request waits, a new admission
+joins the queue behind it. Once a second the host sends `Admit` again for the lowest
+waiting attempt, so requests run in the order of their attempts. The wait is outside `admission_ms`: the interval starts when the worker
+accepts the admission. The host keeps at least half of `admission_ms` on the deadline of a
+waiting request, so the request goes on after its connection or the host is lost, as one with
+a complete input does.
 
 An approved request that loses its connection before the host has all it needs, its launcher
 session, or its host waits for a decision again. Its status stays `Open`, and Status and Plan
