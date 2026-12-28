@@ -874,7 +874,8 @@ static uint8_t unbound_calls(Word ctx, Word cfg, Word ignored) {
 
 static void call_run_env(Word kind, Entry entry, int status, bool bound) {
     Word params[] = {9,0,kind,0,kind,1,17,0};
-    Word input[40] = {1048576,[5]=(1 << kind) | (1 << 17) | 512,[7]=(Word)params,[8]=4};
+    // The linker sets no authority bit for a Places or Ref row.
+    Word input[40] = {1048576,[5]=512,[7]=(Word)params,[8]=4};
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
     char fd[48];
     if (bound) {

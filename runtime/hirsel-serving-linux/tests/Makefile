@@ -56,7 +56,8 @@ packed-tree:
 	    cd state
 	    ../make-fixture > keys
 	    chmod 500 child-place env-place view-place
-	    vars=$$(PLACE_LAW_ENV_A=first ./env-place)
+	    # The start check must accept every Places and Ref row that the linker writes.
+	    vars=$$(PLACE_LAW_ENV_A=first python3 -c 'import os, socket; a, b = socket.socketpair(); a.set_inheritable(True); os.environ["HIRSEL_PLACES"] = f"{a.fileno()}:7"; os.execv("./env-place", ["./env-place"])')
 	    child=$$(./child-place '--hirsel-exec=host.hdata tool')
 	    test "$$vars" = environment
 	    test "$$child" = 'exec replies'

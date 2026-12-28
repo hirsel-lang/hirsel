@@ -2116,10 +2116,10 @@ is part of the image, and `--hirsel-generation` is unrelated: it numbers the
 serving child. A bare `<fd>` binds none. Such a handle still opens links, but
 makes no Ref and sends no management request. A malformed value refuses
 startup with status 103. The runtime removes the variable before guest code runs.
-The runtime addresses the provider by the parameter's position and does not
-read the ordinal's high bit, which marks a parameter whose class or entry is
-named. Narrowing performs no stream I/O. All three modes reuse the
-existing host I/O slot.
+The runtime addresses the provider by the parameter's position. The host keeps
+the class or entry that a parameter names, and the runtime does not see it.
+Narrowing performs no stream I/O. All three modes reuse the existing host I/O
+slot.
 
 ### Compiler calls
 

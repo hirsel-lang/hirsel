@@ -765,20 +765,16 @@ int main(void) {
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     assert(read(channel[1], fd, 1) == 0);
     assert(!close(channel[1]));
-    // A parameter marked retired refuses the run.
-    for (unsigned i = 0; i <= 5 * (sizeof losses / sizeof *losses); ++i) {
-        bool retired = i == 5 * (sizeof losses / sizeof *losses);
-        params[1] = (Word)retired << 63;
-        input[8] = 1;
-        loss.row = retired ? 0 : i / 5;
+    input[8] = 1;
+    for (unsigned i = 0; i < 5 * (sizeof losses / sizeof *losses); ++i) {
+        loss.row = i / 5;
         loss.point = i % 5;
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
-        assert(hirsel_core_os_run(input, 0, lost) == (retired ? 103 : 0));
+        assert(!hirsel_core_os_run(input, 0, lost));
         assert(!close(channel[1]));
     }
-    params[1] = 0;
     for (unsigned i = 0; i < 28; ++i) {
         reply.op = i & 1 ? 15 : 3;
         reply.some = i >> 1 & 1;
@@ -795,7 +791,6 @@ int main(void) {
         {"", unbound, 0}, {":18446744073709551615", largest, 0}, {":18446744073709551616", largest, 103},
         {":", largest, 103}, {":0", largest, 103}, {":7x", largest, 103}, {":-7", largest, 103}, {"7:7", largest, 103}
     };
-    params[1] = 0;
     for (unsigned i = 0; i < sizeof slots / sizeof *slots; ++i) {
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
         snprintf(fd, sizeof fd, "%d%s", channel[0], slots[i].suffix);
@@ -807,7 +802,6 @@ int main(void) {
     }
     // Regression tests for C19-F2: Busy(10) vs expired root precedence,
     // PlaceRef 176B layout / wire bytes, and op 21 ManagePlan + strict reply tags.
-    params[1] = 0;
     input[8] = 1;
     Word call_input[40] = {[0] = 1048576, [5] = 1 << 17, [7] = (Word)params, [8] = 1};
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
