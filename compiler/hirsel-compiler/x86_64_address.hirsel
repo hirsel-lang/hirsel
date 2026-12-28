@@ -2333,6 +2333,232 @@ fn share_windows(
     Some(take out)
 }
 
+// The sum `x` with its register `d` counted `1 << n` times, when the encoding holds that scale.
+fn scaled_sum(x: machine.Sum, d: u8, n: u8) -> Option[machine.Sum] {
+    let mut out = x
+    if x.base == d {
+        if x.index == machine.NO_REG || x.index == d || x.shift != 0 {
+            return None
+        }
+        out.base = x.index
+        out.index = d
+    } else if x.index != d || x.base == machine.NO_REG {
+        return None
+    }
+    if out.shift + n > 3 {
+        return None
+    }
+    out.shift += n
+    Some(out)
+}
+
+// The access at op `k`, through a field's address or its own sum, its place and its last op.
+fn whole_access(ops: List[machine.Op], k: u64) -> Option[(machine.Op, machine.Sum, u64)] {
+    if let machine.LoadAt(at: x, ..) | machine.StoreAt(at: x, ..) = ops[k] {
+        return Some((ops[k], x, k))
+    }
+    let machine.Field(base: b, offset: off) = ops[k] else {
+        return None
+    }
+    let at = past(ops, k + 1)
+    if at >= list.len(ops) {
+        return None
+    }
+    let x = shifted(only(b), int.widen(off))?
+    Some((access_at(ops[at], x)?, x, at))
+}
+
+// The register and scale of a multiple whose power of two an address can hold, and the ops
+// that leave the rest of the product there. Three, five and nine times a word are one sum.
+fn scaled_word(ops: List[machine.Op], j: u64) -> Option[(u8, u8, List[(u64, machine.Op)])] {
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = ops[j] {
+        if n == 0 || n > 3 {
+            return None
+        }
+        return Some((d, n, [(j, machine.Term)]))
+    }
+    let machine.ArithImm(op: machine.Mul, dst: d, imm: k) = ops[j] else {
+        return None
+    }
+    let mut left = k
+    let mut n = 0u8
+    while n < 3 && left != 0 && left % 2 == 0 {
+        left = left / 2
+        n += 1
+    }
+    let shift = if left == 3 {
+        1u8
+    } else if left == 5 {
+        2
+    } else if left == 9 {
+        3
+    } else {
+        return None
+    }
+    if n == 0 {
+        return None
+    }
+    let mut src = d
+    let mut edits: List[(u64, machine.Op)] = []
+    if let Some(at) = preceding_op(ops, j) {
+        if let Some((to, from)) = word_move(ops, at) && to == d {
+            src = from
+            list.push(mut edits, (at, machine.Term))
+        }
+    }
+    list.push(
+        mut edits,
+        (
+            j,
+            machine.Address(
+                dst: d,
+                at: machine.Sum(base: src, index: src, shift: shift, offset: 0),
+            ),
+        ),
+    )
+    Some((d, n, take edits))
+}
+
+// A scale whose word only names places joins each access. An address built on it goes too,
+// and a load that overwrites the index lands in the register that address leaves.
+fn scale_accesses(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+    j: u64,
+) -> Option[List[(u64, machine.Op)]] {
+    let ops = view p.blocks[i].ops
+    let (d, n, first) = scaled_word(ops, j)?
+    if !scratch_reg(d) || d == machine.R10 || !flags_dead(ops, j) {
+        return None
+    }
+    let mut edits = first
+    let mut named: Option[(u8, machine.Sum)] = None
+    let mut moved = false
+    let mut k = past(ops, j + 1)
+    for _ in 0u64 .. 24 {
+        if k >= list.len(ops) {
+            return None
+        }
+        let mut own = reg_bit(d)
+        if let Some((t, _)) = named {
+            own = own | reg_bit(t)
+        }
+        let mut end = k
+        if let machine.Address(dst: t, at: x) = ops[k] && named == None {
+            let y = scaled_sum(x, d, n)?
+            if t == d || !scratch_reg(t) || t == machine.R10 || sum_regs(y) & reg_bit(t) != 0 {
+                return None
+            }
+            named = Some((t, y))
+            own = own | reg_bit(t)
+            list.push(mut edits, (k, machine.Term))
+        } else if let Some((access, x, at)) = whole_access(ops, k) {
+            let mut y = x
+            if let Some((t, whole)) = named && x.base == t && x.index == machine.NO_REG {
+                y = shifted(whole, int.widen(x.offset))?
+            } else if sum_regs(x) & own != 0 {
+                if moved {
+                    return None
+                }
+                y = scaled_sum(x, d, n)?
+                if sum_regs(y) & own != reg_bit(d) {
+                    return None
+                }
+            }
+            let mut touched = sum_regs(x) & own != 0
+            let mut made = access
+            if let machine.StoreAt(src: s, width: w, ..) = access {
+                if reg_bit(s) & own != 0 {
+                    return None
+                }
+                made = machine.StoreAt(src: s, at: y, width: w)
+            } else if let machine.LoadAt(dst: r, width: w, signed: sign, ..) = access {
+                let mut to = r
+                if let Some((t, whole)) = named {
+                    if r == d {
+                        if moved {
+                            return None
+                        }
+                        moved = true
+                        to = t
+                    } else if r == t {
+                        if live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0 {
+                            return None
+                        }
+                    } else if reg_bit(r) & sum_regs(whole) != 0 {
+                        return None
+                    }
+                }
+                made = machine.LoadAt(dst: to, at: y, width: w, signed: sign)
+                touched = touched || reg_bit(r) & own != 0
+                if r == d && !moved || r != d && reg_bit(r) & own != 0 {
+                    if at != k {
+                        list.push(mut edits, (k, machine.Term))
+                    }
+                    list.push(mut edits, (at, made))
+                    return Some(take edits)
+                }
+            } else {
+                return None
+            }
+            if touched {
+                if at != k {
+                    list.push(mut edits, (k, machine.Term))
+                }
+                list.push(mut edits, (at, made))
+            }
+            end = at
+        } else if let machine.Move(..)
+            | machine.Imm(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.ShiftImm(..)
+            | machine.Extend(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.Test(..)
+            | machine.Branch(..) = ops[k] {
+            if let machine.Branch(to: t, ..) = ops[k] && entry_live(ins, t) & own != 0 {
+                return None
+            }
+            let (reads, writes) = reg_effect(p, ops, k)
+            if writes & own != 0 {
+                return None
+            }
+            if let Some((t, whole)) = named {
+                if reads & reg_bit(t) != 0 || writes & sum_regs(whole) != 0 {
+                    return None
+                }
+            }
+            if reads & reg_bit(d) != 0 {
+                let (t, _) = named?
+                if !moved {
+                    return None
+                }
+                let mut forms: Inline[machine.Sum, 16] = [only(0); 16]
+                for r in 0u8 .. 16 {
+                    forms[int.widen(r)] = only(r)
+                }
+                forms[int.widen(d)] = only(t)
+                let (made, renamed) = read_sources(forms, ops[k])
+                if !renamed {
+                    return None
+                }
+                list.push(mut edits, (k, made))
+            }
+        } else {
+            return None
+        }
+        if live_at(p, ins, mut tail, i, end + 1) & own == 0 {
+            return Some(take edits)
+        }
+        k = past(ops, end + 1)
+    }
+    None
+}
+
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
 fn fold_updates(
@@ -2389,6 +2615,25 @@ fn fold_updates(
                 changed = true
                 continue
             }
+            if let machine.ShiftImm(op: machine.ShiftLeft, ..)
+                | machine.ArithImm(op: machine.Mul, ..) = p.blocks[i].ops[j] {
+                if option.is_none(scaled_word(p.blocks[i].ops, j)) {
+                    continue
+                }
+                if list.is_empty(ins) {
+                    solve_live(p, mut ins, mut scratch, true)
+                }
+                let Some(take edits) = scale_accesses(p, ins, mut scratch.tail, i, j) else {
+                    continue
+                }
+                for (k, o) in edits {
+                    p.blocks[i].ops[k] = o
+                }
+                scratch.links[i].dirty = true
+                scratch.tail.block = int.U64_MAX
+                changed = true
+                continue
+            }
             let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
                 continue
             }
@@ -2414,6 +2659,7 @@ fn fold_updates(
             updated = true
             p.blocks[i].ops = take ops
             scratch.links[i].dirty = true
+            scratch.tail.block = int.U64_MAX
             changed = true
         }
     }

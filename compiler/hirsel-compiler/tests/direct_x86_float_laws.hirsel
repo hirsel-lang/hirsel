@@ -148,6 +148,75 @@ fn xf_cond(c: XfCpu, overflow: bool, cc: u64) -> bool {
     t != (cc % 2 == 1)
 }
 
+// roundsd/ss: the whole number that immediate `mode` names, found in the bits. It never rounds a
+// NaN, an infinity or a number too large for a fraction.
+fn xf_whole(d: bool, mode: u64, v: u64) -> u64 {
+    let (fraction, bias, sign) = if d {
+        (52u64, 1023u64, MIN)
+    } else {
+        (23u64, 127u64, 0x80000000u64)
+    }
+    if fp_nan(d, v) {
+        return v | fp_quiet_bit(d)
+    }
+    let size = v & ~sign
+    let power = size >> fraction
+    if power >= bias + fraction {
+        return v
+    }
+    let one = bias << fraction
+    let (down, up, half) = if power < bias {
+        let order = if size == 0 {
+            0u64
+        } else if size < one - (1 << fraction) {
+            1
+        } else if size == one - (1 << fraction) {
+            2
+        } else {
+            3
+        }
+        (0u64, one, order)
+    } else {
+        let unit = 1u64 << (fraction - (power - bias))
+        let rest = size & (unit - 1)
+        let order = if rest == 0 {
+            0u64
+        } else if rest * 2 < unit {
+            1
+        } else if rest * 2 == unit {
+            2
+        } else {
+            3
+        }
+        // The next whole number carries into the exponent where it is a power of two.
+        (size - rest, size - rest + unit, order)
+    }
+    let odd = if down == 0 {
+        false
+    } else if power == bias {
+        true
+    } else {
+        down >> (fraction - (power - bias)) & 1 == 1
+    }
+    let away = half != 0
+        && if mode == 8 {
+            half == 3 || half == 2 && odd
+        } else if mode == 9 {
+            v & sign != 0
+        } else if mode == 10 {
+            v & sign == 0
+        } else {
+            assert(mode == 11)
+            false
+        }
+    v & sign
+        | if away {
+            up
+        } else {
+            down
+        }
+}
+
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut xmm: List[u64] = []
     for r in 0u64 .. 16 {
@@ -191,12 +260,23 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let mut fields = prefix
             rx = (~prefix >> 7) & 1
             if b == 0xC4 {
-                assert(prefix & 31 == 1)
+                assert(prefix & 31 == 1 || prefix & 31 == 3)
                 bx = (~prefix >> 5) & 1
                 fields = xf_byte(code, pc + 2)
                 pc += 1
             }
-            assert(fields & 6 == 2)
+            if b == 0xC4 && prefix & 31 == 3 {
+                let d = xf_byte(code, pc + 2) == 0x0B
+                assert(fields & 7 == 1 && (d || xf_byte(code, pc + 2) == 0x0A))
+                let modrm = xf_byte(code, pc + 3)
+                assert(modrm >= 0xC0)
+                let from = xf_low(d, c.xmm[bx * 8 + (modrm & 7)])
+                let v = xf_whole(d, xf_byte(code, pc + 4), from)
+                c.xmm[rx * 8 + ((modrm >> 3) & 7)] = xf_lane(d, c.xmm[(~fields >> 3) & 15], v)
+                pc += 5
+                continue
+            }
+            assert(fields & 4 == 0)
             let d = fields & 1 == 1
             let l = (~fields >> 3) & 15
             let op = xf_byte(code, pc + 2)
@@ -204,11 +284,23 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             assert(modrm >= 0xC0)
             let z = rx * 8 + ((modrm >> 3) & 7)
             let r = bx * 8 + (modrm & 7)
-            let v = xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, c.xmm[r]))
-            c.xmm[z] = xf_lane(d, c.xmm[l], v)
+            c.xmm[z] = if fields & 2 == 2 {
+                xf_lane(d, c.xmm[l], xf_arith(d, op, xf_low(d, c.xmm[l]), xf_low(d, c.xmm[r])))
+            } else if op == 0xDB && d {
+                c.xmm[l] & c.xmm[r]
+            } else if op == 0xEB && d {
+                c.xmm[l] | c.xmm[r]
+            } else {
+                fail("unmodelled VEX \(op)")
+            }
             pc += 4
         } else if b == 0xC3 {
             return c
+        } else if b == 0x55 || b == 0xC9 {
+            // The frame a function opens and leaves holds nothing these operations read.
+            pc += 1
+        } else if b == 0x81 && w && xf_byte(code, pc + 1) == 0xEC {
+            pc += 6
         } else if b == 0x0F {
             let op = xf_byte(code, pc + 1)
             if op >= 0x80 && op <= 0x8F {
@@ -231,6 +323,10 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
                 c.xmm[reg] = c.xmm[rm]
             } else if op == 0x57 && legacy == 0 {
                 c.xmm[reg] = c.xmm[reg] ^ c.xmm[rm]
+            } else if op == 0xDB && legacy == 0x66 {
+                c.xmm[reg] = c.xmm[reg] & c.xmm[rm]
+            } else if op == 0xEB && legacy == 0x66 {
+                c.xmm[reg] = c.xmm[reg] | c.xmm[rm]
             } else if op == 0x6E && legacy == 0x66 {
                 c.xmm[reg] = xf_low(w, c.regs[rm])
             } else if op == 0x7E && legacy == 0x66 {
@@ -675,6 +771,119 @@ fn x86_scalar_binary_results_preserve_inputs_across_all_aliases() {
                 }
             }
         }
+    }
+}
+
+// Every x86-64-v3 processor rounds in one instruction. The answers are the specification's, by hand.
+@test
+fn x86_v3_rounds_every_kind_of_number_in_place() {
+    // floor, ceil, trunc, round, round_even of a number, and of its negation.
+    let small: List[
+        (f64, List[f64], List[f64]),
+    ] = [
+        (0.0, [0.0, 0.0, 0.0, 0.0, 0.0], [-0.0, -0.0, -0.0, -0.0, -0.0]),
+        (0.25, [0.0, 1.0, 0.0, 0.0, 0.0], [-1.0, -0.0, -0.0, -0.0, -0.0]),
+        (0.5, [0.0, 1.0, 0.0, 1.0, 0.0], [-1.0, -0.0, -0.0, -1.0, -0.0]),
+        (0.75, [0.0, 1.0, 0.0, 1.0, 1.0], [-1.0, -0.0, -0.0, -1.0, -1.0]),
+        (1.0, [1.0, 1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, -1.0, -1.0, -1.0]),
+        (1.5, [1.0, 2.0, 1.0, 2.0, 2.0], [-2.0, -1.0, -1.0, -2.0, -2.0]),
+        (2.5, [2.0, 3.0, 2.0, 3.0, 2.0], [-3.0, -2.0, -2.0, -3.0, -2.0]),
+        (3.5, [3.0, 4.0, 3.0, 4.0, 4.0], [-4.0, -3.0, -3.0, -4.0, -4.0]),
+        (
+            4194303.5,
+            [4194303.0, 4194304.0, 4194303.0, 4194304.0, 4194304.0],
+            [-4194304.0, -4194303.0, -4194303.0, -4194304.0, -4194304.0],
+        ),
+    ]
+    let names = ["floor", "ceil", "trunc", "round", "round_even"]
+    for wide in [false, true] {
+        let (width, sign, one, nan) = if wide {
+            ("f64", MIN, 0x3FF0000000000000u64, 0x7FF8000000000000u64)
+        } else {
+            ("f32", 0x80000000u64, 0x3F800000u64, 0x7FC00000u64)
+        }
+        // Bits of a number and of what each of the five makes of it.
+        let mut cases: List[(u64, List[u64])] = []
+        for (x, up, down) in small {
+            for (from, to) in [(x, clone(up)), (-x, clone(down))] {
+                let mut bits: List[u64] = []
+                for y in to {
+                    list.push(mut bits, rounded_bits(wide, y))
+                }
+                list.push(mut cases, (rounded_bits(wide, from), take bits))
+            }
+        }
+        // The least number, and the greatest below a half and below one.
+        let half = if wide {
+            0x3FE0000000000000u64
+        } else {
+            0x3F000000
+        }
+        list.push(mut cases, (1, [0, one, 0, 0, 0]))
+        list.push(mut cases, (sign | 1, [sign | one, sign, sign, sign, sign]))
+        list.push(mut cases, (half - 1, [0, one, 0, 0, 0]))
+        list.push(mut cases, (sign | (half - 1), [sign | one, sign, sign, sign, sign]))
+        list.push(mut cases, (one - 1, [0, one, 0, one, one]))
+        // From 2^52, or 2^23 in a single, every number is whole. So is an infinity.
+        let whole: List[u64] = if wide {
+            [
+                0x4330000000000000u64,
+                0x4330000000000001u64,
+                0x4340000000000001u64,
+                0x7FEFFFFFFFFFFFFFu64,
+                0x7FF0000000000000u64,
+            ]
+        } else {
+            [0x4B000000u64, 0x4B000001u64, 0x4B800001u64, 0x7F7FFFFFu64, 0x7F800000u64]
+        }
+        for w in whole {
+            for v in [w, w | sign] {
+                list.push(mut cases, (v, [v, v, v, v, v]))
+            }
+        }
+        list.push(mut cases, (nan, [nan, nan, nan, nan, nan]))
+        // A product by one is its other operand, and a processor's own NaN is not Hirsel's.
+        for k in 0u64 .. 5 {
+            for product in [false, true] {
+                let of = if product {
+                    "x * y"
+                } else {
+                    "x"
+                }
+                let b = compiled_packed_body(
+                    "fn f(x: \(width), y: \(width)) -> \(width) noalloc { float.\(names[k])(\(of)) }\n",
+                )
+                let Ok((take p, _, take live)) = direct.native_selection(b) else {
+                    fail("no selection")
+                }
+                let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+                assert(list.is_empty(m.refs), names[k])
+                for (v, want) in view cases {
+                    let got = rounded_run(m.bytes, v, one)
+                    assert(got == want[k], "\(width) \(names[k]) \(of) \(v): \(got)")
+                }
+                if product {
+                    let got = rounded_run(m.bytes, whole[4], 0)
+                    assert(got == nan, "\(width) \(names[k]) of no number: \(got)")
+                }
+            }
+        }
+    }
+}
+
+fn rounded_run(code: Bytes, x: u64, y: u64) -> u64 {
+    let mut regs: List[u64] = list.filled(16, 0u64)
+    regs[int.widen(machine.arg_reg(0))] = x
+    regs[int.widen(machine.arg_reg(1))] = y
+    let ran = xf_run(code, regs)
+    ran.regs[int.widen(machine.RAX)]
+}
+
+fn rounded_bits(wide: bool, v: f64) -> u64 {
+    if wide {
+        float.to_bits64(v)
+    } else {
+        fp_convert(false, float.to_bits64(v))
     }
 }
 

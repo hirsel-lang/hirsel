@@ -1125,6 +1125,9 @@ fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
             let (sum, out) = int.add_carry(old, n, carry && reg & 7 == 2)
             result = Some(sum)
             carry = out
+        } else if op == 0xC1 && reg & 7 == 4 {
+            result = Some(old << int.widen(code[pc]))
+            pc += 1
         } else {
             fail("unexpected row byte \(op) at \(pc)")
         }
@@ -1443,5 +1446,188 @@ fn x86_live_addresses_cross_markers_and_are_consumed_exactly_once() {
                 assert((ins[0] & (1u64 << int.widen(machine.RDI)) != 0) == field)
             }
         }
+    }
+}
+
+fn carryless_run(mut xs: List[u64], n: u64) noalloc {
+    let mut kept: Simd[u64, 2] = list.lanes(xs, 0)
+    for i in 0u64 .. n {
+        let a: Simd[u64, 2] = list.lanes(xs, (i & 7) * 2)
+        let b: Simd[u64, 2] = list.lanes(xs, 16 + (i * 3 & 7) * 2)
+        let low = simd.clmul(kept, b, simd.Low64, simd.Low64)
+            ^ simd.clmul(a, kept, simd.High64, simd.High64)
+        let mixed = simd.clmul(a, b, simd.Low64, simd.High64)
+            ^ simd.clmul(b, a, simd.Low64, simd.High64)
+        kept = low ^ mixed ^ simd.clmul(kept, kept, simd.High64, simd.Low64)
+        list.set_lanes(mut xs, (i & 7) * 2, kept ^ a)
+    }
+}
+
+fn carryless_words(a: u64, b: u64) -> (u64, u64) {
+    let (mut low, mut high) = (0u64, 0u64)
+    for i in 0u64 .. 64 {
+        if b >> i & 1 != 0 {
+            low = low ^ a << i
+            if i != 0 {
+                high = high ^ a >> (64 - i)
+            }
+        }
+    }
+    (low, high)
+}
+
+@test
+fn carryless_products_of_every_half_match_shifts_and_exclusive_or() {
+    let mut xs: List[u64] = []
+    for i in 0u64 .. 32 {
+        list.push(mut xs, int.wrapping_mul(i + 1, 0x9E3779B97F4A7C15))
+    }
+    xs[1] = 0
+    xs[16] = int.U64_MAX
+    xs[17] = 0x8000000000000001
+    let mut want = clone(xs)
+    let mut kept = (want[0], want[1])
+    for i in 0u64 .. 100 {
+        let (a, b) = ((i & 7) * 2, 16 + (i * 3 & 7) * 2)
+        let mut sum = (0u64, 0u64)
+        for (
+            x,
+            y,
+        ) in [
+            (kept.0, want[b]),
+            (want[a + 1], kept.1),
+            (want[a], want[b + 1]),
+            (want[b], want[a + 1]),
+            (kept.1, kept.0),
+        ] {
+            let (low, high) = carryless_words(x, y)
+            sum = (sum.0 ^ low, sum.1 ^ high)
+        }
+        kept = sum
+        want[a] = want[a] ^ sum.0
+        want[a + 1] = want[a + 1] ^ sum.1
+    }
+    carryless_run(mut xs, 100)
+    assert(xs == want)
+}
+
+// How many operations the shortest loop of `code` that holds opcode `wanted` runs each turn.
+fn turn_length(code: List[u8], wanted: u64) -> u64 {
+    let insns = decoded(code)
+    let mut best = int.U64_MAX
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        if rel >= 0 || back.opcode == 0xE8 || back.opcode == 0xE9 || back.opcode == 0xEB {
+            continue
+        }
+        let top = back.at + back.len - int.truncate::[i64, u64](-rel)
+        let (mut turn, mut found) = (0u64, false)
+        for i in insns {
+            if i.at >= top && i.at <= back.at {
+                turn += 1
+                found = found || i.opcode == wanted
+            }
+        }
+        if found && turn < best {
+            best = turn
+        }
+    }
+    best
+}
+
+// A record's size belongs in the address that names its fields, and a product of halves is one
+// operation between vector registers.
+@test
+fn x86_loops_over_records_and_products_of_halves_run_no_spare_operation() {
+    let records =
+        #|type Service: plain {
+        #|    id: u64,
+        #|    endpoint: u64,
+        #|    load: u64
+        #|}
+        #|fn records(slots: List[Service], n: u64) -> u64 noalloc {
+        #|    let (mut at, mut sum) = (7u64, 0u64)
+        #|    for _ in 0u64 .. n {
+        #|        let s = slots[at]
+        #|        sum = int.wrapping_add(sum, s.load)
+        #|        at = s.endpoint
+        #|    }
+        #|    sum
+        #|}
+        #|
+    let fold =
+        #|fn fold(xs: List[u64], n: u64) -> Simd[u64, 2] noalloc {
+        #|    let mut acc: Simd[u64, 2] = simd.from([1u64, 2])
+        #|    let keys: Simd[u64, 2] = simd.from([0x6AE3EFBB9DD441F3u64, 0x081F6054A7842DF4])
+        #|    for i in 0u64 .. n {
+        #|        let x: Simd[u64, 2] = list.lanes(xs, (i & 31) * 2)
+        #|        acc = simd.clmul(acc, keys, simd.Low64, simd.Low64)
+        #|            ^ simd.clmul(acc, keys, simd.High64, simd.High64)
+        #|            ^ x
+        #|    }
+        #|    acc
+        #|}
+        #|
+    for (
+        name,
+        source,
+        wanted,
+        limit,
+    ) in [("records", records, 0x8Bu64, 8u64), ("fold", fold, 0x0F3Au64, 14u64)] {
+        let steps = turn_length(stock_code(source), wanted)
+        assert(steps <= limit, "\(name) \(steps)")
+    }
+}
+
+fn record_word(to: u8, offset: i32) -> machine.Op {
+    let at = machine.Sum(base: machine.R8, index: machine.NO_REG, shift: 0, offset: offset)
+    machine.LoadAt(dst: to, at: at, width: 8, signed: false)
+}
+
+// A record's address may outlive the index it came from.
+@test
+fn x86_scaled_records_keep_each_address_that_is_read_again() {
+    let b = rv_finish(load("graph v1\nvalues 1\nb0(v0):\n  return v0\n"))
+    let (_, _, take live) = result.unwrap(direct.native_selection(b))
+    let add = machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RCX)
+    // Record 5 holds 700 and 11 in its words 1 and 2.
+    let ways: List[
+        List[machine.Op],
+    ] = [
+        [record_word(machine.RAX, 8), record_word(machine.RCX, 16), add],
+        [record_word(machine.RCX, 16), record_word(machine.RAX, 8), add],
+        [
+            machine.Imm(dst: machine.RCX, bits: 0),
+            record_word(machine.RAX, 8),
+            record_word(machine.RCX, 16),
+            add,
+        ],
+    ]
+    for rest in ways {
+        let mut ops: List[
+            machine.Op,
+        ] = [
+            br_move(machine.RCX, machine.RSI),
+            machine.ArithImm(op: machine.Mul, dst: machine.RCX, imm: 24),
+            machine.Address(
+                dst: machine.R8,
+                at: machine.Sum(base: machine.RDI, index: machine.RCX, shift: 0, offset: 0),
+            ),
+        ]
+        for o in rest {
+            list.push(mut ops, o)
+        }
+        let code = code_of(result
+            .unwrap(x86_64.encode_target(b, live, word_sequence(take ops), 0, false)))
+        let mut regs = list.filled(16, 0u64)
+        regs[int.widen(machine.RDI)] = 4096
+        regs[int.widen(machine.RSI)] = 5
+        let mut mem: Map[u64, u64] = map.new()
+        map.insert(mut mem, 4096 + 5 * 24 + 8, 700)
+        map.insert(mut mem, 4096 + 5 * 24 + 16, 11)
+        let _ = row_exec(code, mut regs, mut mem)
+        assert(regs[0] == 711)
     }
 }

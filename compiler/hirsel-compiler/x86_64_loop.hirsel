@@ -306,32 +306,37 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
     }
 }
 
+// The last block of the loop at `head`, the one block that leads into it, and where that block
+// can take work the loop would repeat.
+fn loop_entry(p: machine.Plan, scratch: BackendScratch, head: u64) -> Option[(u64, u64, u64)] {
+    let mut last = head
+    let mut edge = scratch.links[head].first
+    while edge != int.U64_MAX {
+        let from = scratch.edges[edge].pred
+        if from > last {
+            last = from
+        }
+        edge = scratch.edges[edge].next
+    }
+    if last - head > 32 {
+        return None
+    }
+    let falls = !departs(p.blocks[head - 1].ops)
+    let pre = loop_predecessor(scratch, head, last, falls)?
+    if let machine.Search(..) = p.blocks[pre].kind {
+        return None
+    }
+    let at = preheader_insert_at(p.blocks[pre].ops, head, falls)?
+    Some((last, pre, at))
+}
+
 pkg fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScratch) {
     let heads = tight_loops(p)
     for head in 1u64 .. list.len(p.blocks) {
         if !heads[head] {
             continue
         }
-        let mut last = head
-        let mut edge = scratch.links[head].first
-        while edge != int.U64_MAX {
-            let from = scratch.edges[edge].pred
-            if from > last {
-                last = from
-            }
-            edge = scratch.edges[edge].next
-        }
-        if last - head > 32 {
-            continue
-        }
-        let falls = !departs(p.blocks[head - 1].ops)
-        let Some(pre) = loop_predecessor(scratch, head, last, falls) else {
-            continue
-        }
-        if let machine.Search(..) = p.blocks[pre].kind {
-            continue
-        }
-        if let Some(at) = preheader_insert_at(p.blocks[pre].ops, head, falls) {
+        if let Some((last, pre, at)) = loop_entry(p, scratch, head) {
             promote_homes(mut p, ins, head, last, pre, at)
         }
     }
@@ -1601,5 +1606,1133 @@ fn allocate_shifts(mut p: machine.Plan, ins: List[u64], facts: SlotFacts, i: u64
         ir.extend(mut out, changed)
         ir.extend(mut out, ir.slice_list(ops, end, list.len(ops)))
         p.blocks[i].ops = take out
+    }
+}
+
+// Routines that are one instruction on vector registers. The product needs PCLMULQDQ, which the
+// startup check demands of the CPU for any program that names its routine. Every x86-64-v3 CPU
+// rounds in place.
+const CLMUL: u32 = direct.F32_MUL_ADD + 5
+
+const F32_FLOOR: u32 = direct.F32_MUL_ADD - 31
+
+const F64_FLOOR: u32 = direct.F32_MUL_ADD - 14
+
+// A counted 32-bit product with this bit set is carryless; the low byte picks the halves.
+const CARRYLESS: u64 = 256
+
+fn carryless(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
+    if op != machine.PackMulI32 {
+        return None
+    }
+    let n = count?
+    if n < CARRYLESS {
+        return None
+    }
+    Some(ir.narrow(n - CARRYLESS))
+}
+
+// A counted square root rounds its low lane instead, in the way the count names.
+fn rounding(op: machine.PackOp, count: Option[u64]) -> Option[(bool, u8)] {
+    if op != machine.PackSqrtF32 && op != machine.PackSqrtF64 {
+        return None
+    }
+    Some((op == machine.PackSqrtF64, ir.narrow(count?)))
+}
+
+fn carryless_product(mut a: Asm, halves: u8, d: u8, l: u8, r: u8) -> Result[(), EncodeFault] {
+    if a.v3 {
+        return vex_rr(mut a, 1, 3, false, 0x44, d, l, r, Some(halves))
+    }
+    let mut from = r
+    let mut picks = halves
+    if d == r {
+        from = l
+        picks = halves >> 4 | (halves & 1) << 4
+    } else {
+        xmm_copy(mut a, d, l)?
+    }
+    start(mut a)
+    byte(mut a, 0x66)?
+    if d >= 8 || from >= 8 {
+        byte(mut a, rex(false, d, from))?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x3A)?
+    byte(mut a, 0x44)?
+    byte(mut a, modrm(3, d, from))?
+    byte(mut a, picks)
+}
+
+type InPlace = CarrylessCall | RoundCall(wide: bool, mode: u8, away: bool)
+
+fn in_place(o: machine.Op, v3: bool) -> Option[InPlace] {
+    let machine.Call(member.Runtime(id), _) = o else {
+        return None
+    }
+    if id == CLMUL {
+        return Some(CarrylessCall)
+    }
+    if !v3 || id < F32_FLOOR {
+        return None
+    }
+    let wide = id >= F64_FLOOR
+    let first = if wide {
+        F64_FLOOR
+    } else {
+        F32_FLOOR
+    }
+    let which = id - first
+    // Down, up, toward zero, ties away from zero, ties to even.
+    if which < 3 {
+        Some(RoundCall(wide: wide, mode: 9 + ir.narrow(which), away: false))
+    } else if which == 3 {
+        Some(RoundCall(wide: wide, mode: 11, away: true))
+    } else if which == 4 {
+        Some(RoundCall(wide: wide, mode: 8, away: false))
+    } else {
+        None
+    }
+}
+
+// The word a register holds: a half of vector `reg`, or a copy of general register `reg`.
+// A loose one is a float whose NaN is not canonical yet.
+type Held: plain {
+    reg: u8,
+    high: bool,
+    loose: bool,
+}
+
+const UNHELD: Held = Held(reg: machine.NO_REG, high: false, loose: false)
+
+type Vectors {
+    words: Inline[Held, 16],
+    // The general register whose word each vector's low half holds.
+    given: Inline[u8, 16],
+    slots: List[(u64, u8)],
+    free: List[u8],
+    next: u64,
+    status: u64,
+    reloads: List[u64],
+}
+
+fn fresh_vector(mut s: Vectors, avoid: u64) -> u8 {
+    loop {
+        let r = s.free[s.next % list.len(s.free)]
+        s.next += 1
+        if avoid & reg_bit(r) == 0 {
+            return r
+        }
+    }
+}
+
+// A vector's slot names its upper word; the lower one is in the slot before it.
+fn drop_slots(mut s: Vectors, slot: u64, vector: bool) {
+    let mut kept: List[(u64, u8)] = []
+    for (at, r) in s.slots {
+        let hit = if vector {
+            pack_slots_overlap(at, slot)
+        } else {
+            at == slot || at == slot + 8
+        }
+        if !hit {
+            list.push(mut kept, (at, r))
+        }
+    }
+    s.slots = take kept
+}
+
+fn vector_slot(s: Vectors, slot: u64) -> Option[u8] {
+    for (at, r) in s.slots {
+        if at == slot {
+            return Some(r)
+        }
+    }
+    None
+}
+
+// Append `o` and follow which registers still hold the words they are known by.
+fn put_op(mut out: List[machine.Op], mut s: Vectors, o: machine.Op) {
+    list.push(mut out, o)
+    let (_, writes) = op_effect(s.status, out, list.len(out) - 1)
+    if writes != 0 {
+        for r in 0u8 .. 16 {
+            let i: u64 = int.widen(r)
+            let held = s.words[i]
+            if writes & reg_bit(r) != 0
+                || held.reg != machine.NO_REG && writes & reg_bit(held.reg) != 0 {
+                s.words[i] = UNHELD
+            }
+            let from = s.given[i]
+            if writes & reg_bit(r + 16) != 0
+                || from != machine.NO_REG && writes & reg_bit(from) != 0 {
+                s.given[i] = machine.NO_REG
+            }
+        }
+        if !list.is_empty(s.slots) && writes & ~ALL_REGS != 0 {
+            let mut kept: List[(u64, u8)] = []
+            for (at, r) in s.slots {
+                if writes & reg_bit(r) == 0 {
+                    list.push(mut kept, (at, r))
+                }
+            }
+            s.slots = take kept
+        }
+    }
+    if let machine.Move(dst: machine.Slot(t), ..) = o {
+        drop_slots(mut s, t, false)
+    } else if let machine.MovePack(dst: machine.Slot(t), ..) = o {
+        drop_slots(mut s, t, true)
+    } else if let machine.Move(dst: machine.Reg(d), src: machine.Reg(g)) = o && d != g {
+        if d < 16 && g < 16 {
+            let known = s.words[int.widen(g)]
+            s.words[int.widen(d)] = if known.reg != machine.NO_REG {
+                known
+            } else {
+                Held(reg: g, high: false, loose: false)
+            }
+        } else if d < 16 {
+            s.words[int.widen(d)] = Held(reg: g, high: false, loose: false)
+        } else if g < 16 {
+            let known = s.words[int.widen(g)]
+            s.given[int.widen(d - 16)] = if known.reg < 16 {
+                known.reg
+            } else {
+                g
+            }
+        }
+    } else if let machine.Pack(op: op, count: None, dst: d, left: l, ..) = o && d < 16 {
+        if op == machine.PackLow || op == machine.PackHigh {
+            s.words[int.widen(d)] = Held(reg: l, high: op == machine.PackHigh, loose: false)
+        }
+    } else if let machine.CanonFloat(dst: d, src: x, ..) = o && d < 16 && x >= 16 {
+        s.words[int.widen(d)] = Held(reg: x, high: false, loose: true)
+    }
+}
+
+// The vector and half that hold the word of register `r`. Where none does, it is moved to one.
+fn vector_word(mut out: List[machine.Op], mut s: Vectors, r: u8, avoid: u64) -> (u8, bool) {
+    let held = s.words[int.widen(r)]
+    let mut from = r
+    if held.reg != machine.NO_REG && !held.loose {
+        if held.reg >= 16 {
+            return (held.reg, held.high)
+        }
+        from = held.reg
+    }
+    for x in 0u8 .. 16 {
+        if s.given[int.widen(x)] == from {
+            return (x + 16, false)
+        }
+    }
+    let x = fresh_vector(mut s, avoid)
+    put_op(mut out, mut s, machine.Move(dst: machine.Reg(x), src: machine.Reg(from)))
+    (x, false)
+}
+
+// The vector whose low lane holds the float of register `r`, and whether its NaN is loose.
+fn float_word(s: Vectors, r: u8) -> Option[(u8, bool)] {
+    if r >= 16 {
+        return None
+    }
+    let held = s.words[int.widen(r)]
+    if held.reg == machine.NO_REG || held.reg < 16 || held.high {
+        return None
+    }
+    Some((held.reg, held.loose))
+}
+
+fn lane_arithmetic(op: machine.FloatOp) -> bool {
+    op == machine.FAdd
+        || op == machine.FSub
+        || op == machine.FMul
+        || op == machine.FDiv
+        || op == machine.FSqrt
+}
+
+fn put_float(
+    mut out: List[machine.Op],
+    mut s: Vectors,
+    float: (machine.FloatOp, bool, u8, u8, u8),
+    keep: bool,
+) {
+    let (op, wide, d, l, r) = float
+    let mut x = l
+    let mut y = r
+    if let Some((v, _)) = float_word(s, l) {
+        x = v
+    }
+    if let Some((v, _)) = float_word(s, r) {
+        y = v
+    }
+    if !keep {
+        put_op(mut out, mut s, machine.Float(op: op, wide: wide, dst: d, left: x, right: y))
+        return
+    }
+    let f = fresh_vector(mut s, reg_bit(x) | reg_bit(y))
+    put_op(mut out, mut s, machine.Float(op: op, wide: wide, dst: f, left: x, right: y))
+    put_op(mut out, mut s, machine.CanonFloat(wide: wide, dst: d, src: f))
+}
+
+fn put_constant(mut out: List[machine.Op], mut s: Vectors, bits: u64, avoid: u64) -> u8 {
+    let x = fresh_vector(mut s, avoid)
+    put_op(mut out, mut s, machine.Imm(dst: machine.RAX, bits: bits))
+    put_op(mut out, mut s, machine.Move(dst: machine.Reg(x), src: machine.Reg(machine.RAX)))
+    x
+}
+
+fn put_product(mut out: List[machine.Op], mut s: Vectors) {
+    let (x, x_high) = vector_word(mut out, mut s, machine.arg_reg(0), 0)
+    let (y, y_high) = vector_word(mut out, mut s, machine.arg_reg(1), reg_bit(x))
+    let d = fresh_vector(mut s, reg_bit(x) | reg_bit(y))
+    let mut count = CARRYLESS
+    if x_high {
+        count += 1
+    }
+    if y_high {
+        count += 16
+    }
+    put_op(
+        mut out,
+        mut s,
+        machine.Pack(op: machine.PackMulI32, count: Some(count), dst: d, left: x, right: y),
+    )
+    for (op, r) in [(machine.PackLow, machine.RAX), (machine.PackHigh, machine.R11)] {
+        put_op(mut out, mut s, machine.Pack(op: op, count: None, dst: r, left: d, right: d))
+    }
+    put_op(mut out, mut s, machine.Imm(dst: machine.RDX, bits: 0))
+}
+
+fn put_round(mut out: List[machine.Op], mut s: Vectors, wide: bool, mode: u8, away: bool) {
+    let arg = machine.arg_reg(0)
+    let (mut x, mut loose) = (0u8, false)
+    let mut moved = false
+    if let Some((v, open)) = float_word(s, arg) {
+        x = v
+        loose = open
+    } else {
+        let (v, _) = vector_word(mut out, mut s, arg, 0)
+        x = v
+        moved = true
+    }
+    if away {
+        // Adding the largest float below a half, with the sign of the operand, carries exactly
+        // the fractions from a half up into the next whole number.
+        let (sign, half) = if wide {
+            (0x8000000000000000u64, 0x3FDFFFFFFFFFFFFFu64)
+        } else {
+            (0x80000000, 0x3EFFFFFF)
+        }
+        let t = put_constant(mut out, mut s, sign, reg_bit(x))
+        put_op(
+            mut out,
+            mut s,
+            machine.Pack(op: machine.PackAnd, count: None, dst: t, left: t, right: x),
+        )
+        let h = put_constant(mut out, mut s, half, reg_bit(x) | reg_bit(t))
+        put_op(
+            mut out,
+            mut s,
+            machine.Pack(op: machine.PackOr, count: None, dst: t, left: t, right: h),
+        )
+        put_op(
+            mut out,
+            mut s,
+            machine.Float(op: machine.FAdd, wide: wide, dst: t, left: x, right: t),
+        )
+        x = t
+    }
+    let d = fresh_vector(mut s, reg_bit(x))
+    let op = if wide {
+        machine.PackSqrtF64
+    } else {
+        machine.PackSqrtF32
+    }
+    put_op(
+        mut out,
+        mut s,
+        machine.Pack(op: op, count: Some(int.widen(mode)), dst: d, left: x, right: x),
+    )
+    // The rest of a vector's low word may hold another lane.
+    if loose || !wide && !moved {
+        put_op(mut out, mut s, machine.CanonFloat(wide: wide, dst: machine.RAX, src: d))
+    } else {
+        put_op(mut out, mut s, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(d)))
+    }
+    put_op(mut out, mut s, machine.Imm(dst: machine.RDX, bits: 0))
+}
+
+// Whether the float op `j` puts in general register `d` is read as a float before a call.
+fn floats_on(ops: List[machine.Op], j: u64, d: u8, v3: bool) -> bool {
+    let mut names = reg_bit(d)
+    for k in j + 1 .. list.len(ops) {
+        if k - j == 64 {
+            return false
+        }
+        if let machine.Float(op: op, left: l, right: r, ..) = ops[k] {
+            if lane_arithmetic(op) && names & (reg_bit(l) | reg_bit(r)) != 0 {
+                return true
+            }
+        }
+        if let machine.Call(..) = ops[k] {
+            return if let Some(RoundCall(..)) = in_place(ops[k], v3) {
+                names & reg_bit(machine.arg_reg(0)) != 0
+            } else {
+                false
+            }
+        }
+        if let machine.Move(dst: machine.Reg(t), src: machine.Reg(g)) = ops[k] && t < 16 {
+            if names & reg_bit(g) != 0 {
+                names = names | reg_bit(t)
+            } else {
+                names = names & ~reg_bit(t)
+            }
+            continue
+        }
+        names = names & ~op_effect(0, ops, k).1
+        if names == 0 {
+            return false
+        }
+    }
+    false
+}
+
+// Whether the vector stored in `slot` by op `j` is loaded again before a call.
+fn loaded_on(ops: List[machine.Op], j: u64, slot: u64, v3: bool) -> bool {
+    for k in j + 1 .. list.len(ops) {
+        if let machine.MovePack(src: machine.Slot(t), ..) = ops[k] && t == slot {
+            return true
+        }
+        if let machine.MovePack(dst: machine.Slot(t), ..) = ops[k] && pack_slots_overlap(t, slot) {
+            return false
+        }
+        if let machine.Call(..) = ops[k] && option.is_none(in_place(ops[k], v3)) {
+            return false
+        }
+    }
+    false
+}
+
+fn inline_block(ops: List[machine.Op], mut s: Vectors, v3: bool, slots: bool) -> List[machine.Op] {
+    let mut out: List[machine.Op] = list.with_capacity(list.len(ops) + 16)
+    let mut j = 0u64
+    while j < list.len(ops) {
+        let o = ops[j]
+        j += 1
+        if let Some(how) = in_place(o, v3) {
+            match how {
+                CarrylessCall => put_product(mut out, mut s),
+                RoundCall(wide: wide, mode: mode, away: away) => {
+                    put_round(mut out, mut s, wide, mode, away)
+                    // Rounding cannot fail.
+                    let tested = past(ops, j)
+                    if tested < list.len(ops) {
+                        if let machine.Test(r) = ops[tested] && r == machine.RDX {
+                            let left = past(ops, tested + 1)
+                            if left < list.len(ops) && flags_dead(ops, left) {
+                                if let machine.Branch(cond: machine.NonZero, ..) = ops[left] {
+                                    j = left + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if let machine.Float(op: op, wide: wide, dst: d, left: l, right: r) = o {
+            if lane_arithmetic(op) {
+                let keep = d < 16 && floats_on(ops, j - 1, d, v3)
+                put_float(mut out, mut s, (op, wide, d, l, r), keep)
+                continue
+            }
+        }
+        if let machine.Pack(op: machine.PackJoin, count: None, dst: d, left: l, right: r) = o {
+            if l < 16 && r < 16 {
+                let low = s.words[int.widen(l)]
+                let high = s.words[int.widen(r)]
+                if low.reg != machine.NO_REG
+                    && low.reg >= 16
+                    && low.reg == high.reg
+                    && !low.high
+                    && high.high
+                    && !low.loose {
+                    put_op(
+                        mut out,
+                        mut s,
+                        machine.MovePack(dst: machine.Reg(d), src: machine.Reg(low.reg)),
+                    )
+                    continue
+                }
+            }
+        }
+        if let machine.MovePack(dst: machine.Slot(t), src: machine.Reg(x)) = o {
+            put_op(mut out, mut s, o)
+            if slots && t >= 8 && loaded_on(ops, j - 1, t, v3) {
+                let f = fresh_vector(mut s, reg_bit(x))
+                put_op(mut out, mut s, machine.MovePack(dst: machine.Reg(f), src: machine.Reg(x)))
+                list.push(mut s.slots, (t, f))
+            }
+            continue
+        }
+        if let machine.MovePack(dst: machine.Reg(x), src: machine.Slot(t)) = o {
+            if let Some(f) = vector_slot(s, t) {
+                list.push(mut s.reloads, t)
+                put_op(mut out, mut s, machine.MovePack(dst: machine.Reg(x), src: machine.Reg(f)))
+                continue
+            }
+        }
+        put_op(mut out, mut s, o)
+    }
+    out
+}
+
+fn read_as(r: u8, x: u8, h: u8) -> u8 {
+    if r == x {
+        h
+    } else {
+        r
+    }
+}
+
+// The operation with vector `x` read from `h` instead, when that is all it takes.
+fn vector_from(o: machine.Op, x: u8, h: u8) -> Option[machine.Op] {
+    if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
+        if machine.pack_fma(op) {
+            return None
+        }
+        return Some(machine.Pack(
+            op: op,
+            count: n,
+            dst: d,
+            left: read_as(l, x, h),
+            right: read_as(r, x, h),
+        ))
+    }
+    if let machine.Float(op: op, wide: w, dst: d, left: l, right: r) = o {
+        return Some(machine.Float(
+            op: op,
+            wide: w,
+            dst: d,
+            left: read_as(l, x, h),
+            right: read_as(r, x, h),
+        ))
+    }
+    if let machine.FloatAt(op: op, wide: w, dst: d, left: l, at: at) = o {
+        return Some(machine.FloatAt(op: op, wide: w, dst: d, left: read_as(l, x, h), at: at))
+    }
+    if let machine.MovePack(dst: d, src: machine.Reg(_)) = o {
+        return Some(machine.MovePack(dst: d, src: machine.Reg(h)))
+    }
+    if let machine.CanonFloat(wide: w, dst: d, ..) = o {
+        return Some(machine.CanonFloat(wide: w, dst: d, src: h))
+    }
+    if let machine.Move(dst: d, src: machine.Reg(_)) = o {
+        return Some(machine.Move(dst: d, src: machine.Reg(h)))
+    }
+    None
+}
+
+fn vector_into(o: machine.Op, x: u8, h: u8) -> Option[machine.Op] {
+    if let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o {
+        if d == x && !machine.pack_fma(op) {
+            return Some(machine.Pack(op: op, count: n, dst: h, left: l, right: r))
+        }
+    } else if let machine.MovePack(dst: machine.Reg(d), src: s) = o {
+        if d == x {
+            return Some(machine.MovePack(dst: machine.Reg(h), src: s))
+        }
+    } else if let machine.LoadPack(dst: d) = o {
+        if d == x {
+            return Some(machine.LoadPack(dst: h))
+        }
+    }
+    None
+}
+
+// Make each vector where its copy goes and read the copied one, when nothing else reads either.
+fn join_copies(mut p: machine.Plan, ins: List[u64], mut scratch: BackendScratch, i: u64) {
+    for j in 0u64 .. list.len(p.blocks[i].ops) {
+        let ops = view p.blocks[i].ops
+        let machine.MovePack(dst: machine.Reg(x), src: machine.Reg(s)) = ops[j] else {
+            continue
+        }
+        let live = live_at(p, ins, mut scratch.tail, i, j + 1)
+        if x == s || live & reg_bit(x) == 0 {
+            p.blocks[i].ops[j] = machine.Term
+            scratch.tail.block = int.U64_MAX
+            continue
+        }
+        if live & reg_bit(s) == 0 {
+            if let Some(from) = preceding_op(ops, j) {
+                if let Some(made) = vector_into(ops[from], s, x) {
+                    p.blocks[i].ops[from] = made
+                    p.blocks[i].ops[j] = machine.Term
+                    scratch.tail.block = int.U64_MAX
+                    continue
+                }
+            }
+        }
+        let k = past(ops, j + 1)
+        if k >= list.len(ops) {
+            continue
+        }
+        let (reads, writes) = op_effect(p.status, ops, k)
+        let after = live_at(p, ins, mut scratch.tail, i, k + 1)
+        if reads & reg_bit(x) == 0 || writes & reg_bit(x) == 0 && after & reg_bit(x) != 0 {
+            continue
+        }
+        if let Some(made) = vector_from(ops[k], x, s) {
+            p.blocks[i].ops[k] = made
+            p.blocks[i].ops[j] = machine.Term
+            scratch.tail.block = int.U64_MAX
+        }
+    }
+}
+
+// The registers block `i` uses, brings in or hands on. What a call only destroys is not in use.
+fn block_registers(p: machine.Plan, ins: List[u64], i: u64) -> u64 {
+    let mut busy = entry_live(ins, i) | entry_live(ins, i + 1)
+    let ops = view p.blocks[i].ops
+    for j in 0u64 .. list.len(ops) {
+        if let machine.Branch(to: t, ..) | machine.Jump(to: t) = ops[j] {
+            busy = busy | entry_live(ins, t)
+            continue
+        }
+        let (reads, writes) = op_effect(p.status, ops, j)
+        busy = busy | reads
+        if let machine.Call(..) | machine.Invoke = ops[j] {
+            continue
+        }
+        busy = busy | writes
+    }
+    busy
+}
+
+// Empty the failure blocks nothing leads to any more.
+fn drop_failures(mut p: machine.Plan) {
+    let mut count = arrivals(p)
+    let mut changed = true
+    while changed {
+        changed = false
+        for t in 1u64 .. list.len(p.blocks) {
+            let machine.Fail(..) | machine.Edge(..) | machine.Exit = p.blocks[t].kind else {
+                continue
+            }
+            if count[t] != 0
+                || list.is_empty(p.blocks[t].ops)
+                || !departs(p.blocks[t].ops)
+                || !departs(p.blocks[t - 1].ops) && !list.is_empty(p.blocks[t - 1].ops) {
+                continue
+            }
+            // Nothing runs on into an empty block that nothing names.
+            let mut above = t
+            while above > 0 && list.is_empty(p.blocks[above - 1].ops) && count[above - 1] == 0 {
+                above -= 1
+            }
+            if above == 0 || !departs(p.blocks[above - 1].ops) {
+                continue
+            }
+            p.blocks[t].ops = []
+            count = arrivals(p)
+            changed = true
+        }
+    }
+}
+
+// Put the instruction in place of each call it stands for. Once nothing calls between them, the
+// words the call took apart and the vectors saved around it stay in registers.
+pkg fn inline_routines(
+    mut p: machine.Plan,
+    v3: bool,
+    guarded: bool,
+    pair: bool,
+    mut scratch: BackendScratch,
+) -> bool {
+    let mut found: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            if let machine.Call(..) = o && option.is_some(in_place(o, v3)) {
+                list.push(mut found, i)
+                break
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return false
+    }
+    // The words of one body block may be made in the one before it.
+    let mut count = arrivals(p)
+    let first = if guarded {
+        3u64
+    } else {
+        1
+    }
+    for i in first .. list.len(p.blocks) {
+        while let Some(t) = leaves_for(p.blocks[i].ops) {
+            if t <= i
+                || t >= list.len(p.blocks)
+                || count[t] != 1
+                || forked(p.blocks[i].ops)
+                || !departs(p.blocks[t - 1].ops)
+                || !departs(p.blocks[t].ops) {
+                break
+            }
+            let machine.Body(..) | machine.Edge(..) = p.blocks[t].kind else {
+                break
+            }
+            if !list.contains(found, i) && !list.contains(found, t) {
+                break
+            }
+            let len = list.len(p.blocks[i].ops)
+            ir.truncate(mut p.blocks[i].ops, len - 1)
+            count[t] = 0
+            absorb(mut p, i, t)
+            for k in 0u64 .. list.len(p.body) {
+                if p.body[k] == t {
+                    p.body[k] = i
+                }
+            }
+            if !list.contains(found, i) {
+                list.push(mut found, i)
+            }
+        }
+    }
+    let slots = !slot_facts(p).addressed
+    let bank = reg_bit(machine.XMM15) - reg_bit(machine.XMM1 + 1)
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    let mut reloads: List[u64] = []
+    for i in found {
+        let busy = block_registers(p, ins, i)
+        let mut free: List[u8] = []
+        for r in 16u8 .. 32 {
+            if bank & ~busy & reg_bit(r) != 0 {
+                list.push(mut free, r)
+            }
+        }
+        // One operation holds up to three at once.
+        if list.len(free) < 4 {
+            continue
+        }
+        let mut s = Vectors(
+            words: [UNHELD; 16],
+            given: [machine.NO_REG; 16],
+            slots: [],
+            free: take free,
+            next: 0,
+            status: p.status,
+            reloads: [],
+        )
+        let old = replace(mut p.blocks[i].ops, [])
+        p.blocks[i].ops = inline_block(old, mut s, v3, slots)
+        for t in s.reloads {
+            list.push(mut reloads, t)
+        }
+    }
+    drop_failures(mut p)
+    if !list.is_empty(reloads) {
+        let facts = slot_facts(p)
+        for i in 0u64 .. list.len(p.blocks) {
+            for j in 0u64 .. list.len(p.blocks[i].ops) {
+                if let machine.MovePack(dst: machine.Slot(t), ..) = p.blocks[i].ops[j] {
+                    if list.contains(reloads, t)
+                        && ir.map_get(facts.reads, t) == None
+                        && ir.map_get(facts.reads, t - 8) == None {
+                        p.blocks[i].ops[j] = machine.Term
+                    }
+                }
+            }
+        }
+    }
+    list.clear(mut ins)
+    find_live_ins(p, mut ins, mut scratch)
+    for i in found {
+        let _ = drop_block(p.status, ins, i, mut p.blocks[i].ops)
+    }
+    drop_unread_constants(mut p, mut ins, machine.R11, pair)
+    list.clear(mut ins)
+    find_live_ins(p, mut ins, mut scratch)
+    for i in found {
+        join_copies(mut p, ins, mut scratch, i)
+    }
+    scratch.tail.block = int.U64_MAX
+    true
+}
+
+// The ops of a block that read vector `x` set by op `j`, up to where it is set again. None when
+// one cannot read another register or the vector leaves the block.
+fn vector_readers(p: machine.Plan, ins: List[u64], i: u64, j: u64, x: u8) -> Option[List[u64]] {
+    let ops = view p.blocks[i].ops
+    let bit = reg_bit(x)
+    let mut found: List[u64] = []
+    for k in j + 1 .. list.len(ops) {
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.Branch(to: t, ..) | machine.Jump(to: t) = ops[k] {
+            if entry_live(ins, t) & bit != 0 {
+                return None
+            }
+            if let machine.Jump(..) = ops[k] {
+                return Some(take found)
+            }
+            continue
+        }
+        let (reads, writes) = op_effect(p.status, ops, k)
+        if reads & bit != 0 {
+            let _ = vector_from(ops[k], x, x)?
+            list.push(mut found, k)
+        }
+        if writes & bit != 0 {
+            return Some(take found)
+        }
+    }
+    if entry_live(ins, i + 1) & bit != 0 {
+        return None
+    }
+    Some(take found)
+}
+
+// A vector that takes the word of `from`, or the constant `bits` through it.
+type Lift: plain {
+    bits: Option[u64],
+    from: u8,
+    to: u8,
+}
+
+// Whether `to` holds the word of `v` whenever control reaches op `use`, when it is set at op `set`
+// or, with none, where `to` is written. A call takes every vector.
+fn holds(p: machine.Plan, v: Lift, set: Option[(u64, u64)], use: (u64, u64)) -> bool {
+    let n = list.len(p.blocks)
+    let mut into: List[bool] = []
+    list.fill(mut into, n, true)
+    into[0] = false
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0u64 .. n {
+            let ops = view p.blocks[i].ops
+            let mut held = into[i]
+            for j in 0u64 .. list.len(ops) + 1 {
+                if set == Some((i, j)) {
+                    held = true
+                }
+                if (i, j) == use && !held {
+                    return false
+                }
+                if j == list.len(ops) || silent(ops[j]) {
+                    continue
+                }
+                if let machine.Branch(to: t, ..)
+                    | machine.Jump(to: t)
+                    | machine.TaskGuard(to: t, ..) = ops[j] {
+                    if t < n && !held && into[t] {
+                        into[t] = false
+                        changed = true
+                    }
+                }
+                if loop_op_forbidden(ops[j]) {
+                    held = false
+                    continue
+                }
+                let (_, writes) = op_effect(p.status, ops, j)
+                if v.bits == None && writes & reg_bit(v.from) != 0 {
+                    held = false
+                }
+                if set == None && writes & reg_bit(v.to) != 0 {
+                    held = true
+                }
+            }
+            if i + 1 < n && !held && into[i + 1] && !departs(ops) {
+                into[i + 1] = false
+                changed = true
+            }
+        }
+    }
+    true
+}
+
+// Where a block can take work before it chooses where to go.
+fn before_choice(ops: List[machine.Op]) -> u64 {
+    let mut at = list.len(ops)
+    while at > 0 {
+        if let machine.Jump(..)
+            | machine.Branch(..)
+            | machine.Test(..)
+            | machine.TestBit(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..) = ops[at - 1] {
+            at -= 1
+        } else if silent(ops[at - 1]) {
+            at -= 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+// The place outside the loop `span` where `v` can be set for op `use`: right after its word is
+// made, or for a constant at the end of a block that leads to the loop.
+fn lift_place(p: machine.Plan, v: Lift, span: (u64, u64), use: (u64, u64)) -> Option[(u64, u64)] {
+    let (head, last) = span
+    let mut tries = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        if i >= head && i <= last {
+            continue
+        }
+        let ops = view p.blocks[i].ops
+        if v.bits != None {
+            if list.is_empty(ops) || tries == 8 {
+                continue
+            }
+            let mut leads = i + 1 == head && !departs(ops)
+            for o in ops {
+                if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o {
+                    leads = leads || t >= head && t <= last
+                }
+            }
+            if leads {
+                tries += 1
+                let at = (i, before_choice(ops))
+                if holds(p, v, Some(at), use) {
+                    return Some(at)
+                }
+            }
+            continue
+        }
+        for j in 0u64 .. list.len(ops) {
+            if tries == 8 || silent(ops[j]) || loop_op_forbidden(ops[j]) {
+                continue
+            }
+            if op_effect(p.status, ops, j).1 & reg_bit(v.from) != 0 {
+                tries += 1
+                if holds(p, v, Some((i, j + 1)), use) {
+                    return Some((i, j + 1))
+                }
+            }
+        }
+    }
+    None
+}
+
+// The vectors nothing in the plan names.
+fn unnamed_vectors(p: machine.Plan) -> u64 {
+    let mut free = reg_bit(machine.XMM15 + 1) - reg_bit(machine.XMM1 + 1)
+    for b in view p.blocks {
+        for j in 0u64 .. list.len(b.ops) {
+            if silent(b.ops[j]) {
+                continue
+            }
+            let (reads, writes) = op_effect(p.status, b.ops, j)
+            free = free & ~reads
+            if let machine.Pack(op: op, ..) = b.ops[j] && machine.pack_third(op) {
+                free = free & ~reg_bit(machine.XMM15)
+            }
+            if let machine.Call(..) | machine.Invoke = b.ops[j] {
+                continue
+            }
+            free = free & ~writes
+        }
+    }
+    free
+}
+
+// A word moved to a vector register on every turn of a loop that never changes it is moved once,
+// before the loop, to a register the loop leaves alone.
+pkg fn lift_loop_vectors(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let heads = tight_loops(p)
+    if !list.contains(heads, true) {
+        return
+    }
+    let mut free = unnamed_vectors(p)
+    let mut held: List[Lift] = []
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    for head in 1u64 .. list.len(p.blocks) {
+        if !heads[head] {
+            continue
+        }
+        let mut last = head
+        for i in head .. list.len(p.blocks) {
+            for o in view p.blocks[i].ops {
+                if let machine.Branch(to: t, ..) | machine.Jump(to: t) = o && t == head {
+                    last = i
+                }
+            }
+        }
+        if last - head > 32 {
+            continue
+        }
+        for i in head .. last + 1 {
+            for j in 0u64 .. list.len(p.blocks[i].ops) {
+                let ops = view p.blocks[i].ops
+                let machine.Move(dst: machine.Reg(x), src: machine.Reg(g)) = ops[j] else {
+                    continue
+                }
+                if x < 16 || g >= 16 {
+                    continue
+                }
+                let mut v = Lift(bits: None, from: g, to: machine.NO_REG)
+                if let Some(set) = preceding_op(ops, j) {
+                    if let machine.Imm(dst: d, bits: n) = ops[set] && d == g {
+                        v.bits = Some(n)
+                    }
+                }
+                let Some(take readers) = vector_readers(p, ins, i, j, x) else {
+                    continue
+                }
+                for h in view held {
+                    if h.bits == v.bits
+                        && (h.bits != None || h.from == g)
+                        && holds(p, h, None, (i, j)) {
+                        v.to = h.to
+                        break
+                    }
+                }
+                if v.to == machine.NO_REG {
+                    if free == 0 {
+                        continue
+                    }
+                    let Some((b, at)) = lift_place(p, v, (head, last), (i, j)) else {
+                        continue
+                    }
+                    v.to = ir.narrow(int.trailing_zeros(free))
+                    let mut made: List[machine.Op] = []
+                    if let Some(n) = v.bits {
+                        let live = live_at(p, ins, mut scratch.tail, b, at)
+                        let spare = (machine.passes(machine.ARGS) | reg_bit(machine.RAX)) & ~live
+                        if spare == 0 {
+                            continue
+                        }
+                        v.from = ir.narrow(int.trailing_zeros(spare))
+                        list.push(mut made, machine.Imm(dst: v.from, bits: n))
+                    }
+                    list.push(
+                        mut made,
+                        machine.Move(dst: machine.Reg(v.to), src: machine.Reg(v.from)),
+                    )
+                    free = free & ~reg_bit(v.to)
+                    list.push(mut held, v)
+                    let mut ops = ir.dup(ir.slice_list(p.blocks[b].ops, 0, at))
+                    ir.extend(mut ops, made)
+                    ir.extend(
+                        mut ops,
+                        ir.slice_list(p.blocks[b].ops, at, list.len(p.blocks[b].ops)),
+                    )
+                    p.blocks[b].ops = take ops
+                    scratch.tail.block = int.U64_MAX
+                }
+                for k in readers {
+                    p.blocks[i].ops[k] = option.unwrap(vector_from(p.blocks[i].ops[k], x, v.to))
+                }
+                p.blocks[i].ops[j] = machine.Term
+                scratch.tail.block = int.U64_MAX
+            }
+        }
+    }
+    if list.is_empty(held) {
+        return
+    }
+    list.clear(mut ins)
+    find_live_ins(p, mut ins, mut scratch)
+    for i in 0u64 .. list.len(p.blocks) {
+        let _ = drop_block(p.status, ins, i, mut p.blocks[i].ops)
+    }
+    scratch.tail.block = int.U64_MAX
+}
+
+// Whether nothing reads the upper half of the word op `j` of block `i` extends into `d`.
+fn half_read(p: machine.Plan, ins: List[u64], i: u64, j: u64, d: u8) -> bool {
+    let ops = view p.blocks[i].ops
+    let mut half = reg_bit(d)
+    for k in j + 1 .. list.len(ops) {
+        if k - j == 64 {
+            return false
+        }
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(t), src: machine.Reg(s)) = ops[k] && t < 16 && s < 16 {
+            if half & reg_bit(s) != 0 {
+                half = half | reg_bit(t)
+            } else {
+                half = half & ~reg_bit(t)
+            }
+        } else if let machine.Arith(dst: t, src: s, ..) = ops[k] && t < 16 && flags_dead(ops, k) {
+            if half & reg_bit(s) != 0 {
+                half = half | reg_bit(t)
+            }
+        } else if let machine.ArithImm(dst: t, ..)
+            | machine.ShiftImm(
+                op: machine.ShiftLeft,
+                dst: t,
+                ..,
+            ) = ops[k] && half & reg_bit(t) != 0 {
+            if !flags_dead(ops, k) {
+                return false
+            }
+        } else if let machine.Extend(
+            dst: t,
+            src: s,
+            width: w,
+            ..,
+        ) = ops[k] && w <= 4 && half & reg_bit(s) != 0 {
+            half = half & ~reg_bit(t)
+        } else if let machine.StoreAt(src: s, at: x, width: w) = ops[k] && w <= 4 && s < 16 {
+            if x.base < 32 && half & reg_bit(x.base) != 0
+                || x.index < 32 && half & reg_bit(x.index) != 0 {
+                return false
+            }
+        } else if let machine.StoreNarrow(src: s, width: w) = ops[k] && w <= 4 && s != machine.R10 {
+            if half & reg_bit(machine.R10) != 0 {
+                return false
+            }
+        } else if let machine.Jump(to: t) = ops[k] {
+            return half & entry_live(ins, t) == 0
+        } else if let machine.Branch(to: t, ..) = ops[k] {
+            if half & entry_live(ins, t) != 0 {
+                return false
+            }
+        } else if may_leave(ops[k]) {
+            return false
+        } else {
+            let (reads, writes) = op_effect(p.status, ops, k)
+            if reads & half != 0 {
+                return false
+            }
+            half = half & ~writes
+        }
+        if half == 0 {
+            return true
+        }
+    }
+    half & entry_live(ins, i + 1) == 0
+}
+
+// Arithmetic carries the lower half of a word from lower halves alone. A sign extension between two
+// such steps goes when only a 32-bit store or another extension reads the last.
+pkg fn drop_extensions(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let ops = view p.blocks[i].ops
+            let machine.Extend(dst: d, src: s, width: 4, ..) = ops[j] else {
+                continue
+            }
+            if d != s {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if half_read(p, ins, i, j, d) {
+                p.blocks[i].ops[j] = machine.Term
+            }
+        }
     }
 }
