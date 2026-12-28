@@ -873,6 +873,8 @@ pub fn mine_markdown(
 
 const DETAIL_LINK: String = "\n[Full findings and workload evidence](VEINS-detail.md)\n"
 
+const SNAPSHOT_MAX_BYTES: u64 = 150000u64
+
 pub fn snapshot_sections(parts: List[String], take detail: String) -> (String, String) {
     let mut main = ""
     let mut extra = take detail
@@ -885,6 +887,19 @@ pub fn snapshot_sections(parts: List[String], take detail: String) -> (String, S
         }
     }
     (take main, take extra)
+}
+
+fn compact_snapshot(text: String) -> String {
+    if string.byte_len(text) <= SNAPSHOT_MAX_BYTES {
+        return clone(text)
+    }
+    let mut out = clone(text)
+    std.string.truncate_fit(mut out, SNAPSHOT_MAX_BYTES - 96u64)
+    string.push(
+        mut out,
+        "\n\n[Older snapshot truncated to keep VEINS.md compact. Full evidence is in VEINS-detail.md.]\n",
+    )
+    take out
 }
 
 fn publish_snapshot(d: Dir, old: String, main: String, detail: String) -> Result[(), Fail] waits {
@@ -1153,11 +1168,14 @@ pub fn preserve_snapshot(previous: String, next: String, kind: String) -> String
     if kind == "veins" {
         if let Some((_, current)) = string.split_once(next, "\n## Durable Places") {
             let old = match string.split_once(previous, "\n## Durable Places") {
-                Some((prefix, _)) => string.from(prefix),
-                None => clone(previous),
+                Some((prefix, _)) => compact_snapshot(string.from(prefix)),
+                None => compact_snapshot(previous),
             }
-            return "\(old)\n## Durable Places\(current)"
+            return compact_snapshot("\(old)\n## Durable Places\(current)")
         }
+    }
+    if kind == "veins" {
+        return compact_snapshot(previous)
     }
     clone(previous)
 }
@@ -1629,6 +1647,31 @@ pub fn portable_row_id(id: String) -> String {
     take out
 }
 
+/// Keep the broad portfolio name for receipt parsing, but measure a bounded representative
+/// selection for the sparse suite. Its 28 rows each run five paired samples, so selecting every
+/// row can spend the whole portable budget before any receipt is published.
+pub fn portable_row_args(id: String) -> String {
+    let rows: List[String] = if portable_row_id(id) == "sparse" {
+        [
+            "sparse/small-uniform-spmv",
+            "sparse/small-uniform-pagerank",
+            "sparse/small-uniform-bfs",
+            "sparse/small-uniform-triangles",
+            "sparse/small-kron-spmv",
+            "sparse/large-uniform-spmv",
+            "sparse/large-kron-spmv",
+            "sparse/large-kron-triangles",
+        ]
+    } else {
+        [portable_row_id(id)]
+    }
+    let mut args = ""
+    for row in rows {
+        string.push(mut args, " --rows \(row)")
+    }
+    take args
+}
+
 pub fn portable_member(w: mine.manifest.Workload) -> Option[String] {
     let Some(rest) = string.strip_prefix(w.entry, "tools/perf/portable/workloads/") else {
         return None
@@ -1923,14 +1966,23 @@ pub fn row_budget(w: mine.manifest.Workload, sweep: List[mine.manifest.Workload]
     if !portable_workload(w) {
         return RowBudget(limit_s: classic_row_timeout_s(w.estimated_wall_s), lock_wait_s: 0)
     }
-    let limit_s = portable_row_timeout_s(w.estimated_wall_s)
+    let limit_s = if w.id == "sparse" {
+        twice_estimate(w.estimated_wall_s, 240u64)
+    } else {
+        portable_row_timeout_s(w.estimated_wall_s)
+    }
     if model.places.product(w.family) {
         return RowBudget(limit_s: limit_s, lock_wait_s: 0)
     }
     let mut lock_wait_s = limit_s
     for other in sweep {
         if portable_workload(other) && !model.places.product(other.family) {
-            lock_wait_s = order.max(lock_wait_s, portable_row_timeout_s(other.estimated_wall_s))
+            let other_limit = if other.id == "sparse" {
+                twice_estimate(other.estimated_wall_s, 240u64)
+            } else {
+                portable_row_timeout_s(other.estimated_wall_s)
+            }
+            lock_wait_s = order.max(lock_wait_s, other_limit)
         }
     }
     RowBudget(limit_s: limit_s, lock_wait_s: lock_wait_s)
@@ -1953,6 +2005,7 @@ pub fn portable_scripts(
     row_id: String,
     budget: RowBudget,
 ) -> (String, String) {
+    let row_args = portable_row_args(row_id)
     let common =
         #|set -eu
         #|export PATH="$path_prefix:$PATH"
@@ -1984,7 +2037,7 @@ pub fn portable_scripts(
         #|kit_rev=$(head -1 "$kit_dir/revision")
         #|test -n "$kit_rev"
         #|runner=("$d/portable" "--hirsel-exec=runner/portable/exec.policy shell" "$d" "$PATH" "$HOME")
-    let prepare =
+    let prepare_template =
         #|rm -rf -- "$d"
         #|mkdir -p "$d/toolchain"
         #|tar -xzf - -C "$d"
@@ -2005,7 +2058,7 @@ pub fn portable_scripts(
         #|    fi
         #|    printf '{"commit":"%s","landed_at":%s,"toolchain":"%s"}\n' "$kit_rev" "$(date +%s)" "$kit_sha" > bundle.json
         #|    rc=0
-        #|    own measure "${runner[@]}" --rows "$row_id" || rc=$?
+        #|    own measure "${runner[@]}"__PORTABLE_ROW_ARGS__ || rc=$?
         #|    test "$kit_sha" = "$(sha256sum "$h" | cut -d' ' -f1)" || exit 1
         #|    f=$(find "$d/results" -type f -name result.json | sort | tail -1)
         #|    test -n "$f" || exit 1
@@ -2014,12 +2067,12 @@ pub fn portable_scripts(
         #|    printf '\nPORTABLE_RESULT_JSON_END\n'
         #|    exit "$rc" ;;
         #|esac
-        #|own prepare "${runner[@]}" --phase prepare --emit-evidence --rows "$row_id"
+        #|own prepare "${runner[@]}" --phase prepare --emit-evidence__PORTABLE_ROW_ARGS__
         #|test "$kit_rev" = "$(head -1 "$kit_dir/revision")"
         #|printf '%s\n' "$kit_rev" > prepared-kit
         #|printf '%s\n' "$left" > budget
         #|trap - EXIT
-    let measure =
+    let measure_template =
         #|cd "$d"
         #|test "$kit_rev" = "$(head -1 prepared-kit)"
         #|printf 'KIT_SHA %s\n' "$kit_rev"
@@ -2035,20 +2088,27 @@ pub fn portable_scripts(
         #|  printf 'PORTABLE_LOCK_BUSY\n'
         #|  exit 75
         #|fi
-        #|own profile "${runner[@]}" --phase profile --profile-bin "$h" --rows "$row_id" || printf 'PORTABLE_PROFILE_FAILED\n'
+        #|own profile "${runner[@]}" --phase profile --profile-bin "$h"__PORTABLE_ROW_ARGS__ || printf 'PORTABLE_PROFILE_FAILED\n'
         #|p=$(find "$d/work/runs" -type f -name profile.json | sort | head -1 || true)
         #|if test -n "$p"; then
         #|  printf 'PORTABLE_PROFILE_JSON_BEGIN\n'
         #|  cat "$p"
         #|  printf '\nPORTABLE_PROFILE_JSON_END\n'
         #|fi
-        #|own measure "${runner[@]}" --phase measure --rows "$row_id"
+        #|measure_rc=0
+        #|own measure "${runner[@]}" --phase measure__PORTABLE_ROW_ARGS__ || measure_rc=$?
         #|flock -u 9
-        #|f=$(find "$d/results" -type f -name result.json | sort | tail -1)
-        #|test -n "$f"
-        #|printf 'PORTABLE_RESULT_JSON_BEGIN\n'
-        #|cat "$f"
-        #|printf '\nPORTABLE_RESULT_JSON_END\n'
+        #|f=$(find "$d/results" -type f -name result.json | sort | tail -1 || true)
+        #|if test -n "$f"; then
+        #|  printf 'PORTABLE_RESULT_JSON_BEGIN\n'
+        #|  cat "$f"
+        #|  printf '\nPORTABLE_RESULT_JSON_END\n'
+        #|fi
+        #|exit "$measure_rc"
+    let mut prepare = ""
+    std.string.push_replaced(mut prepare, prepare_template, "__PORTABLE_ROW_ARGS__", row_args)
+    let mut measure = ""
+    std.string.push_replaced(mut measure, measure_template, "__PORTABLE_ROW_ARGS__", row_args)
     let prefix = "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(common)\n"
     ("\(prefix)\(prepare)", "\(prefix)\(measure)")
 }
@@ -5522,6 +5582,7 @@ fn sweep(
     let mut inflight = list.len(jobs)
     let mut transient_retries: Map[String, u64] = map.new()
     let mut starvation_probes = 0u64
+    let mut load_wait_probes = 0u64
     let mut deadlines: Map[String, u64] = map.new()
     let mut queue = mine.fanout.row_queue(waiting)
     let mut cooling = ""
@@ -5560,6 +5621,7 @@ fn sweep(
         }
         while let Some(next) = mine.fanout.start_next(mut queue, loads) {
             starvation_probes = 0u64
+            load_wait_probes = 0u64
             let Some(m) = map.get(machines, next.host) else {
                 return Error(Unavailable("no topology for \(next.host)"))
             }
@@ -5614,6 +5676,34 @@ fn sweep(
             break
         }
         if inflight == 0u64 && !list.is_empty(queue.waiting) {
+            let mut quiet = false
+            for (_, load) in loads {
+                if load < mine.fanout.BUSY_LOAD {
+                    quiet = true
+                    break
+                }
+            }
+            if !quiet && map.len(loads) > 0u64 {
+                load_wait_probes += 1u64
+                if load_wait_probes <= mine.fanout.MAX_LOAD_WAIT_PROBES {
+                    std.clock.sleep_ns(env.c, mine.fanout.RETRY_WAIT_NS)
+                    continue
+                }
+                let abandoned = clone(queue.waiting)
+                queue.waiting = []
+                for waiting in abandoned {
+                    let mut row = empty_receipt(waiting.id, "", env.now)
+                    list.push(
+                        mut row.diagnostics,
+                        "no candidate box stayed below the load ceiling after bounded probes",
+                    )
+                    save_row(d, mut rows, take row)?
+                }
+                if list.len(rows) == list.len(planned.selected_workloads) {
+                    break
+                }
+                continue
+            }
             // `read_loads` deliberately omits reserved or unreachable hosts. Give those hosts a
             // bounded wave of fresh probes instead of converting every waiting row to stale.
             starvation_probes += 1u64
