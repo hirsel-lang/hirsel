@@ -96,7 +96,8 @@ static inline int finish_load(int fd) {
  * kernel work because syscall-heavy rows otherwise turn a small user wrapper into a false headline.
  * User-only instructions and cycles remain in the output as diagnostics. A program with the Exec
  * grant refuses counters on its own threads, and is not the load's parent. */
-static int events[4], user_events[2], server_cpu = -1;
+static int events[4] = {-1, -1, -1, -1}, user_events[2] = {-1, -1}, server_cpu = -1;
+static int perf_mode;
 static u64 wall_start, cpu_start;
 
 static inline u64 clock_ns(clockid_t c) {
@@ -154,38 +155,64 @@ static inline int control_group(void) {
     return fd;
 }
 
-static inline void measure_start(void) {
+/* Opens the server's counters. A cgroup is preferred because it includes every server thread,
+ * but an unprivileged user cgroup may reject PERF_FLAG_PID_CGROUP even while ordinary perf stat
+ * is allowed. The PID fallback follows the server with inheritance, including the load process
+ * that the server spawned, and therefore keeps the same process-attachment contract. */
+static inline int open_perf_set(pid_t server, int cpu, int group, int cgroup) {
     const u64 config[4] = {PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES,
                            PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_CACHE_MISSES};
+    const pid_t target = cgroup ? (pid_t)group : server;
+    const int flags = cgroup ? PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC : PERF_FLAG_FD_CLOEXEC;
+    for (int i = 0; i < 4; ++i) {
+        struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
+                                    .size = sizeof a,
+                                    .config = config[i],
+                                    .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
+                                                   PERF_FORMAT_TOTAL_TIME_RUNNING,
+                                    .inherit = cgroup ? 0 : 1,
+                                    .exclude_hv = 1};
+        events[i] = syscall(SYS_perf_event_open, &a, target, cpu, -1, flags);
+        if (events[i] < 0) goto failed;
+    }
+    for (int i = 0; i < 2; ++i) {
+        struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
+                                    .size = sizeof a,
+                                    .config = config[i],
+                                    .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
+                                                   PERF_FORMAT_TOTAL_TIME_RUNNING,
+                                    .inherit = cgroup ? 0 : 1,
+                                    .exclude_kernel = 1,
+                                    .exclude_hv = 1};
+        user_events[i] = syscall(SYS_perf_event_open, &a, target, cpu, -1, flags);
+        if (user_events[i] < 0) goto failed;
+    }
+    return 1;
+failed:
+    for (int i = 0; i < 4; ++i) {
+        if (events[i] >= 0) close(events[i]);
+        events[i] = -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (user_events[i] >= 0) close(user_events[i]);
+        user_events[i] = -1;
+    }
+    return 0;
+}
+
+static inline void measure_start(void) {
     if (server_cpu >= 0) {
         int group = control_group();
         struct stat owner;
         CHECK(!fstat(group, &owner));
-        if (owner.st_uid != getuid()) server_cpu = -1;
-        for (int i = 0; server_cpu >= 0 && i < 4; ++i) {
-            struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
-                                        .size = sizeof a,
-                                        .config = config[i],
-                                        .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
-                                                       PERF_FORMAT_TOTAL_TIME_RUNNING,
-                                        .exclude_hv = 1};
-            events[i] = syscall(SYS_perf_event_open, &a, group, server_cpu, -1,
-                                PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC);
-            CHECK(events[i] >= 0);
-        }
-        for (int i = 0; server_cpu >= 0 && i < 2; ++i) {
-            struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
-                                        .size = sizeof a,
-                                        .config = config[i],
-                                        .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
-                                                       PERF_FORMAT_TOTAL_TIME_RUNNING,
-                                        .exclude_kernel = 1,
-                                        .exclude_hv = 1};
-            user_events[i] = syscall(SYS_perf_event_open, &a, group, server_cpu, -1,
-                                     PERF_FLAG_PID_CGROUP | PERF_FLAG_FD_CLOEXEC);
-            CHECK(user_events[i] >= 0);
+        if (owner.st_uid == getuid() && open_perf_set(getppid(), server_cpu, group, 1)) {
+            perf_mode = 1;
         }
         close(group);
+    }
+    if (!perf_mode) {
+        // PID inheritance is the portable fallback for user cgroups without cgroup PMU access.
+        perf_mode = open_perf_set(getppid(), -1, -1, 0) ? 2 : 0;
     }
     wall_start = clock_ns(CLOCK_MONOTONIC);
     cpu_start = clock_ns(CLOCK_PROCESS_CPUTIME_ID);
@@ -201,10 +228,10 @@ static inline void measure_end(u64 ops, u64 bytes, u64 digest) {
     u64 wall = clock_ns(CLOCK_MONOTONIC) - wall_start;
     u64 cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_start;
     u64 total[4] = {0}, user_instructions = 0, user_cycles = 0;
-    for (int i = 0; server_cpu >= 0 && i < 4; ++i) {
+    for (int i = 0; perf_mode && i < 4; ++i) {
         total[i] = event_value(events[i]);
     }
-    if (server_cpu >= 0) {
+    if (perf_mode) {
         user_instructions = event_value(user_events[0]);
         user_cycles = event_value(user_events[1]);
     }
