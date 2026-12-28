@@ -3114,6 +3114,7 @@ type PortableMetric {
     samples: u64,
     cycle_rounds: List[f64],
     instruction_rounds: List[f64],
+    elapsed_ns: Option[u64],
     observations: List[model.coverage.Observation]
 }
 
@@ -3604,6 +3605,64 @@ fn released(ranking: PortableRanking) -> (u64, u64) {
     (order.min(samples, ranking.samples), ranking.samples)
 }
 
+fn shared_table_time[in r](row: std.json.Json in r) -> Option[u64] {
+    let times = portable_metric_rounds(row, "elapsed_ns")
+    if list.len(times) < MIN_INTERLEAVED_ROUNDS {
+        return None
+    }
+    for t in times {
+        if t <= 0.0 {
+            return None
+        }
+    }
+    portable_named(row, "elapsed_ns")
+}
+
+fn shared_table_scaling(
+    candidates: List[PortableMetric],
+    references: List[PortableMetric],
+    mut observations: List[model.coverage.Observation],
+) {
+    let mut times: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(candidates) {
+        let c = view candidates[i]
+        let p = view references[i]
+        if c.digest != candidates[0].digest || p.engine != "rust" {
+            continue
+        }
+        let (Some(ns), Some(_)) = (c.elapsed_ns, p.elapsed_ns) else {
+            continue
+        }
+        if ns > 0
+            && option
+                .is_some(paired_rounds(
+                c.cycle_rounds,
+                p.cycle_rounds,
+                c.instruction_rounds,
+                p.instruction_rounds,
+            )) {
+            map.insert(mut times, clone(c.row), ns)
+        }
+    }
+    for series in ["read", "update"] {
+        let Some(serial) = map.get(times, "shared-table/\(series)-1c") else {
+            continue
+        }
+        for cores in [2u64, 4u64, 8u64] {
+            if let Some(parallel) = map.get(times, "shared-table/\(series)-\(cores)c") {
+                list.push(
+                    mut observations,
+                    model.coverage.LockScaling(
+                        cores: cores,
+                        serial_ns: serial,
+                        parallel_ns: parallel,
+                    ),
+                )
+            }
+        }
+    }
+}
+
 fn mine_portable_metrics(
     raw: String,
     id: String,
@@ -3659,6 +3718,11 @@ fn mine_portable_metrics(
                     samples: portable_metric_samples(row),
                     cycle_rounds: portable_metric_rounds(row, "cycles_per_"),
                     instruction_rounds: portable_metric_rounds(row, "instructions_per_"),
+                    elapsed_ns: if id == "shared_table" {
+                        shared_table_time(row)
+                    } else {
+                        None
+                    },
                     observations: portable_observations(row),
                 ),
             )
@@ -3670,13 +3734,16 @@ fn mine_portable_metrics(
     }
 }
 
-fn mine_portable_receipt(
-    j: MineJob,
+pub fn portable_receipt(
     w: mine.manifest.Workload,
     raw: String,
+    box: String,
+    cpu_model: String,
+    cpu: u64,
+    load: u64,
     now: u64,
 ) -> Result[MineReceipt, String] {
-    let (kit, rows) = mine_portable_metrics(raw, j.id)?
+    let (kit, rows) = mine_portable_metrics(raw, w.id)?
     let mut candidates: List[PortableMetric] = list.new()
     let mut references: List[PortableMetric] = list.new()
     for xi in 0u64 .. list.len(rows) {
@@ -3765,12 +3832,12 @@ fn mine_portable_receipt(
         source = clone(p.digest)
     }
     let candidate_receipt = model.mine.WorkloadReceipt(
-        workload_id: clone(j.id),
+        workload_id: clone(w.id),
         axis: mine_axis(w.axis),
         kit_sha: clone(kit),
         source_sha: clone(source),
-        cpu_model: clone(j.cpu_model),
-        pinned_core: j.cpu,
+        cpu_model: clone(cpu_model),
+        pinned_core: cpu,
         digest_status: if digests_matched {
             model.mine.DigestMatched
         } else {
@@ -3789,12 +3856,12 @@ fn mine_portable_receipt(
         wasm32_digest: None,
     )
     let reference_receipt = model.mine.WorkloadReceipt(
-        workload_id: clone(j.id),
+        workload_id: clone(w.id),
         axis: mine_axis(w.axis),
         kit_sha: clone(kit),
         source_sha: clone(source),
-        cpu_model: clone(j.cpu_model),
-        pinned_core: j.cpu,
+        cpu_model: clone(cpu_model),
+        pinned_core: cpu,
         digest_status: if digests_matched {
             model.mine.DigestMatched
         } else {
@@ -3812,15 +3879,15 @@ fn mine_portable_receipt(
         arm64_static: None,
         wasm32_digest: None,
     )
-    let mut r = empty_receipt(j.id, j.box, now)
+    let mut r = empty_receipt(w.id, box, now)
     r.case_name = PORTABLE_CASE
     r.status = "measured"
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
     let timing = evaluate_interleaved_window(
-        j.id,
-        j.cpu,
-        j.load,
+        w.id,
+        cpu,
+        load,
         None,
         rounds,
         DEFAULT_MAX_MAD,
@@ -3834,6 +3901,9 @@ fn mine_portable_receipt(
     }
     r.rounds = take rounds
     r.timing = Some(take timing)
+    if w.id == "shared_table" {
+        shared_table_scaling(candidates, references, mut r.observations)
+    }
     for measured in candidates {
         for seen in measured.observations {
             list.push(mut r.observations, clone(seen))
@@ -4376,7 +4446,7 @@ fn finish_mine(
             list.push(mut r.diagnostics, "scratch cleanup: \(fail_text(e))")
         }
     } else if remote.portable_raw != "" {
-        match mine_portable_receipt(j, w, remote.portable_raw, env.now) {
+        match portable_receipt(w, remote.portable_raw, j.box, j.cpu_model, j.cpu, j.load, env.now) {
             Ok(take portable) => {
                 r = take portable
             },
