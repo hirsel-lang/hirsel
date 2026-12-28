@@ -5089,6 +5089,9 @@ read it from the same serving record. Fleet's claim protocol is specified in
      compiler reports its steps as a count that only rises, and the worker forwards each new
      count, at most one a second, as a `CodeListed` with no objects. A closure the worker cannot
      list, or a publish that fails or completes nothing for `stall_ms`, answers `CodeMissing`.
+     For a bucket fork the launcher sends the worker `ListCode(attempt, assembly)`, which
+     answers the same listing for an assembly the host holds, without priors, or `CodeMissing`
+     with the assembly when the record is unknown or unreadable.
      `Assembled(attempt, assembly, digest, fetch, assembly_ns)` answers it with the
      assembly name, the image digest and the fetch and assembly times in nanoseconds. The
      launcher then holds a reservation of the assembly for the attempt until the host
