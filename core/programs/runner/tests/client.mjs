@@ -506,7 +506,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     const disk=new Memory();disk.raw=raw;
     let enough=false;
     const sizes=[],units=[];
-    const h=await setup(disk,{onQueueCapacity:(...size)=>sizes.push(size),
+    const h=await setup(disk,{retain:'all',onQueueCapacity:(...size)=>sizes.push(size),
       onPublication:unit=>units.push(...(unit.fates??[]).filter(f=>f.intent===first.intent)),
       prepare:server=>{
         server.prefixes=new Map(source.server.prefixes);
@@ -2745,7 +2745,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
       {options:{deadlineMs:10},retained:{tag:'LocalRefusal',value:'Deadline'}},
     ]) {
       const entry=lose?{...want,recovery:unrecovered}:want,storage=new Memory();
-      const open=()=>setup(storage,{wants:[entry],settings:{'client.queue.intents_max':1},prepare:server=>{
+      const open=()=>setup(storage,{retain:'all',wants:[entry],settings:{'client.queue.intents_max':1},prepare:server=>{
         if(options)server.welcome=false;
         server.onCall=(f,s)=>server.answer(s,f.stream,f.p,answer);
         server.onLocal=(_,s)=>server.close(s,1006);
@@ -2852,7 +2852,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     for (const makeStorage of [() => new runtime.MemoryStorage(), () => new Memory()]) {
       const storage = makeStorage();
       const order = [];
-      const h = await setup(storage, {prepare: server => {
+      const h = await setup(storage, {retain: 'all', prepare: server => {
         server.onCall = (f, s) => {
           order.push(f.arg[0]);
           server.answer(s, f.stream, f.p, f.arg[0] === 99 ? refused('Overloaded') : returned(f.arg[0]));
