@@ -239,16 +239,44 @@ fn child_queue(
     selection: operator.AppSelection,
     item: u64,
 ) -> PermissionCall waits {
+    let call = child_send_call(mut r, mut child, grant, selection, item)
+    result.unwrap(channel.receive_until(child.queued, child.until))
+    take call
+}
+
+// Sends the call without waiting for the child to start it.
+fn child_send_call(
+    mut r: Rig,
+    mut child: PermissionChild,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    item: u64,
+) -> PermissionCall waits {
     let args = plan_bytes(item)
     let request = consent_issued(mut r, grant, request_id(item), selection, args)
     r.conns += 1
     let conn = r.conns
     let begin = list.len(r.asked)
     send(mut r, conn, AppDispatchAsk(clone(grant), clone(selection), clone(request), clone(args)))
-    child_hold(r, mut child, begin, OperatorReply(conn), grant, selection, request, args)
+    child_forward(r, mut child, begin, OperatorReply(conn), grant, selection, request, args)
 }
 
 fn child_hold(
+    r: Rig,
+    mut child: PermissionChild,
+    begin: u64,
+    take recipient: ChildRecipient,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    request: Bytes,
+    args: Bytes,
+) -> PermissionCall waits {
+    let call = child_forward(r, mut child, begin, take recipient, grant, selection, request, args)
+    result.unwrap(channel.receive_until(child.queued, child.until))
+    take call
+}
+
+fn child_forward(
     r: Rig,
     mut child: PermissionChild,
     begin: u64,
@@ -295,7 +323,6 @@ fn child_hold(
         } else {
             child_send(mut child, cmd)
         }
-        result.unwrap(channel.receive_until(child.queued, child.until))
         let stream = store.StreamKey(
             caller: clone(delivery.caller),
             id: result.unwrap(std.codec.decode(std.codec.of(), request)),
@@ -335,6 +362,15 @@ fn child_finish(
     revoked: bool,
 ) -> Bytes waits {
     result.unwrap(channel.send(child.release, ()))
+    child_answer(mut r, mut child, call, revoked)
+}
+
+fn child_answer(
+    mut r: Rig,
+    mut child: PermissionChild,
+    call: PermissionCall,
+    revoked: bool,
+) -> Bytes waits {
     let frame = option.unwrap(launcher.read_frame(mut child.input, child.until))
     let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
     let PlaceCallAnswer(ticket, take raw) = result.unwrap(std.codec.decode(codec, frame)) else {
@@ -347,7 +383,7 @@ fn child_finish(
             let answers = got_on(r, conn)
             assert(list.len(answers) == 1)
             if revoked {
-                assert(raw == b"\x04" && errored(r, conn, BusyClass))
+                assert(raw == b"\x05" && errored(r, conn, BusyClass))
                 return take raw
             }
             let AppResultAnswer(body) = view answers[0] else {
@@ -558,6 +594,7 @@ type HostedChange: key =
     | RemoveInstall
     | ChangeOwner
     | RetireGroup
+    | RetireThenChangeOwner
     | ChangeBirth
     | ChangeActivation
     | ChangeOffer
@@ -629,6 +666,10 @@ fn cross_withdraw(
             assert(deployment_law_saved(r, 905) != scope.revision)
         },
         ChangeOwner | RemoveInstall => cross_change_install(mut r, scope, change),
+        RetireThenChangeOwner => {
+            cross_withdraw(mut r, grant, scope, name, RetireGroup)
+            cross_withdraw(mut r, grant, scope, name, ChangeOwner)
+        },
         platform.RetireGroup
             | platform.ChangeBirth
             | platform.ChangeActivation
@@ -655,12 +696,16 @@ fn cross_withdraw(
                     | platform.EndGrant
                     | platform.ReplaceInstall
                     | platform.RemoveInstall
-                    | platform.ChangeOwner => fail("unknown hosted transition"),
+                    | platform.ChangeOwner
+                    | platform.RetireThenChangeOwner => fail("unknown hosted transition"),
             }
             pairing_write_group(mut r, name, row)
         },
     }
-    if change != ReplaceInstall && change != RemoveChoice && change != EndGrant {
+    if change != ReplaceInstall
+        && change != RemoveChoice
+        && change != EndGrant
+        && change != RetireThenChangeOwner {
         let out = tick(mut r.h, r.now)
         pump(mut r, take out)
     }
@@ -673,7 +718,7 @@ fn child_cross_install_withdrawal(c: Clock, rnd: Random) -> Result[(), ()] waits
             HostedChange,
         ] = [ReplaceInstall, RemoveInstall, ChangeOwner, RetireGroup, ChangeBirth, ChangeActivation]
         if !from_caller {
-            list.append(mut changes, [ChangeOffer, RemoveChoice, EndGrant])
+            list.append(mut changes, [ChangeOffer, RemoveChoice, EndGrant, RetireThenChangeOwner])
         }
         for change in changes {
             let mut r = rig(c, rnd, 8)
@@ -740,7 +785,10 @@ fn child_cross_install_withdrawal(c: Clock, rnd: Random) -> Result[(), ()] waits
                 let retry = consent_edit_on(mut r, grant, 2, 1, 1, [clone(one)])
                 assert(errored(r, retry, DeniedClass) || call_fate(r, retry) == NotAppliedYet)
             }
-            if change == ChangeOwner || change == RemoveInstall || change == ReplaceInstall {
+            if change == ChangeOwner
+                || change == RetireThenChangeOwner
+                || change == RemoveInstall
+                || change == ReplaceInstall {
                 let mut reopened = deployment_law_restart(take r)
                 assert(!map.contains(reopened.h.sessions, grant.grant))
                 unplug(mut reopened)
@@ -952,7 +1000,6 @@ fn child_end(
         if let Command(to, cmd) = view r.asked[i] {
             if let HostCallCancel(ticket) = cmd {
                 assert(launcher.same_child(to, child.target))
-                child_send(mut child, cmd)
                 list.push(mut cancelled, ticket)
             }
         }
@@ -963,6 +1010,9 @@ fn child_end(
             && list.contains(cancelled, second.ticket)
             && first.ticket != second.ticket,
     )
+    // The child reads these in order, so its answer to `second` shows it has read both.
+    child_send(mut child, HostCallCancel(first.ticket))
+    child_send(mut child, HostCallCancel(second.ticket))
 }
 
 fn child_receipt(
@@ -1043,13 +1093,14 @@ fn child_whole_grant_withdrawal(
     let receipt = child_complete(mut r, mut child, before, false)
     let first = child_queue(mut r, mut child, victim, selection, 2)
     let pending = child_queue(mut r, mut child, sibling, selection, 3)
-    let second = child_queue(mut r, mut child, victim, selection, 4)
+    // The child has room for two calls, so this one waits. Its withdrawal must end it there,
+    // while both running calls are still held.
+    let second = child_send_call(mut r, mut child, victim, selection, 4)
     child_end(mut r, mut child, victim, first, second)
-    // The next preparation on the same socket fences both cancellation notices.
-    let after = child_queue(mut r, mut child, sibling, selection, 5)
+    let _ = child_answer(mut r, mut child, second, true)
     let _ = child_complete(mut r, mut child, first, true)
+    let after = child_queue(mut r, mut child, sibling, selection, 5)
     let _ = child_complete(mut r, mut child, pending, false)
-    let _ = child_complete(mut r, mut child, second, true)
     let _ = child_complete(mut r, mut child, after, false)
     consent_attempt(mut r, victim, selection, false)
     let hub = last(r, published.hub)
@@ -1132,15 +1183,16 @@ fn child_whole_grant_withdrawal(
         }
     }
     expect(cancelled == 1u64, "removing a consent choice did not cancel its pending call")
+    // The child reads this call after the cancellation, so `active` is released withdrawn.
+    let replay = child_queue(mut r, mut child, sibling, selection, 1)
+    assert(replay.stream.id == before.stream.id && replay.intent == before.intent)
     let _ = child_complete(mut r, mut child, active, true)
+    assert(child_complete(mut r, mut child, replay, false) == receipt)
     let restored_again = consent_edit_on(mut r, active_grant, 5, 2, 1, [clone(selection)])
     assert(consent_revised(r, restored_again) == Some(3))
     child_hosted_denied(mut r, hub, unsent, 217, true)
     let current = option.unwrap(consent_observe(mut r, "child"))
     assert(plan_bytes(current.scope) == plan_bytes(selection.scope))
-    let replay = child_queue(mut r, mut child, sibling, selection, 1)
-    assert(replay.stream.id == before.stream.id && replay.intent == before.intent)
-    assert(child_complete(mut r, mut child, replay, false) == receipt)
     consent_attempt(mut r, victim, selection, false)
     r.now.wall_ms = session.until_ms
     child_hosted_denied(mut r, hub, issued, 218, false)
@@ -1152,7 +1204,8 @@ fn child_whole_grant_withdrawal(
     let _ = store.seal(mut db, take declaration)?
     let reader = store.reader(db)?
     let snap = store.snapshot(db)
-    assert(store.version(snap) == live.activation + 5)
+    // Items 1, 3 and 5 and the hosted call for item 6 wrote. No withdrawn call did.
+    assert(store.version(snap) == live.activation + 4)
     for i in 1 .. 8u64 {
         let got = store.get(reader, snap, rows, i)?
         if i == 1 {
@@ -1166,7 +1219,8 @@ fn child_whole_grant_withdrawal(
         } else if i == 5 {
             assert(got == Some(1u64))
         } else if i == 6 {
-            let _ = got
+            // The hosted call counted this item. The withdrawn call for it did not.
+            assert(got == Some(1u64))
         } else if i == 7 {
             assert(got == None)
         }
