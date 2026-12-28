@@ -291,3 +291,32 @@ Before the change, 3,612 of 6,437 and 9,014 of 17,614 callee samples
 included `front_consult_entry` on the stack. After the change, none of
 2,861 and 7,706 did. The allocation and copying rows include the work of
 building the schemas. The allocator and scheduler were unchanged.
+
+### Relay synchronization inventory
+
+The following are source-level counts for one accepted call that reaches a
+terminal reply. A channel operation counts once even when its value is already
+queued. The counts include the Head's response sends and the terminal writer
+acknowledgement. Socket framing is outside this inventory.
+
+| Operation | Baseline | Relay slice | Cause and disposition |
+|---|---:|---:|---|
+| Task starts | 3 | 2 | `admit_call:208` starts `serve_call_relay`. The baseline `await_call_body` started `watch_call_result`, which then started `run_call_job`. The slice starts `run_notifying_call` directly at `await_call_body:240-247`, removing the forwarding watcher. |
+| Nested task joins | 2 | 1 | Baseline `watch_call_result` joined the body and `await_call_body` cancelled and joined the watcher. `await_call_body:249-263` now joins the body directly, with cancellation using the same body handle. |
+| Relay reaping join | 1 | 1 | `reap_calls:96-108` still tries to join the outer relay so its per-call flight is retired. |
+| Potential task parks | 5 | 5 | The five blocking receives are the prepare reply (`runner-place-relay:299`), body completion (`:249`), permission reply (`runner-place-call:205`), Head hold release (`runner-place-relay:326`) and writer ack (`:383`). The removed watcher did not remove a wait because its completion notification still has one receiver. |
+| Potential wakes | 5 | 5 | Each receive has one matching producer. The body completion wake changes from `CallResult` in baseline `watch_call_result` to the `CallCompletion` drop at `runner-place-relay:7`; the other four wakes are unchanged. |
+| Channel sends | 8 | 8 | Prepare request (`:288-298`), prepare response (`runner-head-loop:1301-1316`), completion notice, permission request (`runner-place-call:195-204`), permission response (`runner-head-loop:1272-1284`), terminal write (`runner-place-relay:376-382`), writer ack and `HeadWake` (`:345`). |
+| Channel receives | 5 | 5 | The five receive sites listed under parks remain. The completion receive is still required to distinguish a body result from a deadline or cancellation before joining the body. |
+| Task hand-off submissions | 3 | 2 | Each task start submits one unit to the scheduler. The removed submission is the result-only watcher. No kernel hand-off code changed. |
+| Explicit Runner lock acquisitions | 0 | 0 | The Runner path has no explicit lock operation. Kernel channel and scheduler locks are implementation events, were not separately counted by this instruction profile and were unchanged. |
+
+The one redundant step removed was the task that only forwarded a body result
+to its relay. Its completion notification, body join, cancellation flag,
+Head hold, terminal writer acknowledgement and `HeadWake` remain. These
+remaining waits cover distinct ownership or live-state boundaries, so merging
+them would change cancellation, FIFO settlement or credit return semantics.
+The focused law was also run with `cancel_call` deliberately changed to stop
+the first active flight for every requested ID. It failed at its third terminal
+receive with `Empty`, demonstrating that the law detects a cancellation sent to
+the wrong attempt. The source was restored before the passing run below.

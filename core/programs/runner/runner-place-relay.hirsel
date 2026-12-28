@@ -1,4 +1,11 @@
-type CallNote: send = CallStop | CallResult(Result[Bytes, places.CallError])
+type CallNote: send = CallStop | CallFinished
+
+resource type CallCompletion: send {
+    notice: Sender[CallNote],
+} drop(done) {
+    // try_send-drop-ok: a queued stop already wakes the relay, even if the body failed.
+    let _ = channel.try_send(done.notice, CallFinished)
+}
 
 type CallFlight {
     id: CallId,
@@ -215,63 +222,45 @@ fn admit_call(
     }
 }
 
-fn watch_call_result(
-    tasks: Tasks,
+fn run_notifying_call(
     take job: EntryJob,
     take attempt: CallAttempt,
-    take notice: Sender[CallNote],
-) -> () waits {
-    let entered = latest.handle(attempt.control.entered)
-    let budget = job.bytes_max
-    let done: Result[
-        Bytes,
-        places.CallError,
-    ] = match task.try_spawn(tasks, bytes budget, take job, take attempt, run_call_job) {
-        Ok(take running) => match task.join(take running) {
-            Ok(take result) => take result,
-            Error(_) => {
-                let began: bool = latest.read(entered);
-                Error(
-                    if began {
-                        Failed
-                    } else {
-                        Busy
-                    },
-                )
-            },
-        },
-        Error(_) => Error(Busy),
-    }
-    let _ = channel.send(notice, CallResult(take done))
+    take completion: CallCompletion,
+) -> Result[Bytes, places.CallError] waits {
+    let result = run_call_job(take job, take attempt)
+    let _ = take completion
+    take result
 }
 
 fn await_call_body(relay: CallRelay, take job: EntryJob) -> Result[Bytes, places.CallError] waits {
     let c = view relay.control
     call_control_open(c)?
-    let Some(budget) = charge.task(bytes[Result[Bytes, places.CallError]], job.bytes_max) else {
-        return Error(Busy)
-    }
-    let Some(watcher_bytes) = int.checked_add(budget, 73728u64) else {
-        return Error(Busy)
-    }
-    let waiter = task.try_spawn(
+    let completion = CallCompletion(notice: channel.sender(relay.notice)) ?=> |_| Busy
+    let budget = job.bytes_max
+    let running = task.try_spawn(
         relay.tasks,
-        bytes watcher_bytes,
-        relay.tasks,
+        bytes budget,
         take job,
         CallAttempt(control: copy_call_control(c), arg: clone(relay.arg)),
-        channel.sender(relay.notice),
-        watch_call_result,
+        take completion,
+        run_notifying_call,
     )
         ?=> |_| Busy
-    let noted = channel.receive_until(relay.notices, At(c.clock, c.end_ns))
-    if let Ok(CallResult(_)) = view noted {} else {
-        latest.publish(c.cancelled, arc.new(true))
-    }
-    let _ = std.task.cancel_join(take waiter)
-    if let Ok(CallResult(take result)) = take noted {
+    if let Ok(CallFinished) = channel.receive_until(relay.notices, At(c.clock, c.end_ns)) {
+        let Ok(take result) = task.join(take running) else {
+            let began: bool = latest.read(c.entered)
+            return Error(
+                if began {
+                    Failed
+                } else {
+                    Busy
+                },
+            )
+        }
         take result
     } else {
+        latest.publish(c.cancelled, arc.new(true))
+        let _ = std.task.cancel_join(take running)
         let began: bool = latest.read(c.entered)
         Error(
             if began {
