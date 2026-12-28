@@ -99,9 +99,10 @@ pub fn main(reload_wake: Stdin, life: Process, net: Net, out: Stdout) -> Result[
     gate(mut origin)
     wake(reload_wake, 2)
     result.unwrap(stdout.write(out, "second\\n"))
+    let mut stops = host.stops(life)
     wake(reload_wake, 3)
     result.unwrap(stdout.write(out, "third\\n"))
-    host.stopped(life)
+    let Terminate = host.next_stop(mut stops) else { return Error(Exit(status: 4)) }
     let _ = take v4
     let _ = take v6
     Ok(())

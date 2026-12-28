@@ -1059,7 +1059,10 @@ Outcome: success.
   independent of every other value the run observes; like every provider result they pass
   the replay point at issue and at delivery ([CAP-8](capabilities.md#cap-8-the-replay-point)),
   and a simulation supplies its own.
-  `host.stopped(p: Process) waits` observes the first SIGTERM or SIGINT
+  `host.stops(p: Process) -> Stops waits noalloc` subscribes to stop signals.
+  `host.next_stop(mut s: Stops) -> StopSignal waits noalloc` consumes one
+  `Interrupt`, `Terminate`, `HangUp` or `Quit`. A standalone process may call
+  `host.end_by(take s, signal) -> Never` after cleanup
   ([CAP-5](capabilities.md#cap-5-provider-operations)).
   `stdin.read(i, mut buf, until)` appends at most the spare capacity of `buf` from the
   run's standard input and returns the count, `Ok(0)` only at end of input. With no spare

@@ -226,7 +226,7 @@ static uint8_t mixed(Word ctx, Word cfg, Word out) {
     Word telemetry = hirsel_core_entry_grant(cfg, 19, 0);
     assert(process == 9 && telemetry == 20 && !hirsel_core_entry_grant(cfg, 20, 0));
     assert(!hirsel_core_entry_grant(cfg, 19, 1) && !hirsel_core_entry_grant(cfg, 8, 1));
-    assert(hirsel_core_host_io(ctx, 28, telemetry, 0, 0, 0).error);
+    assert(hirsel_core_host_io(ctx, 29, telemetry, 0, 0, 0).error);
     hirsel_core_telemetry_add(7, 42);
 
     Word pending = spawn(ctx, waiter, process);
@@ -259,7 +259,7 @@ static uint8_t marker(Word ctx, Word cfg, Word out) {
     unchanged();
     assert(hirsel_core_entry_grant(cfg, 19, 0) == 20);
     assert(!hirsel_core_entry_grant(cfg, 8, 0));
-    assert(hirsel_core_host_io(ctx, 28, 9, 0, 0, 0).error);
+    assert(hirsel_core_host_io(ctx, 29, 9, 0, 0, 0).error);
     Word dir = hirsel_core_entry_grant(cfg, 0, 0);
     assert(!dir || dir > 20);
     return 0;

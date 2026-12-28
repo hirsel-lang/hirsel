@@ -1450,11 +1450,9 @@ A failure after the activation commit and before `Ready` leaves the new activati
 **Replay.** The stop request is a channel receive. t₀ and every deadline come from `host.mono_ns`. Both are events at the replay point (CONC-10, CAP-8). The host stop source is a provider result (below). So a replay takes the stop at the same point, reaches the same D and records the same answers.
 
 **The host stop source** uses the existing `Process` capability (§12.1).
-- `host.stopped(p: Process) waits` returns once the process has received its first SIGTERM or SIGINT.
-- It is a cancellation point at its entry and while it waits. Its completion passes the replay point at issue and at delivery (CAP-8).
-- Before entering a program that holds `Process`, the runtime installs the handler. A program without that grant keeps the default action, which ends the process as a crash cut. A replay tool supplies the recorded stop and installs no handler (docs/recording.md).
-- A second SIGTERM or SIGINT after the first ends the process at once, also as a crash cut.
-- `runner.serve_main` spawns one task that calls `host.stopped` and then sends `()` on the stop channel.
+- The watcher holds `host.stops(process)` while waiting in `host.next_stop`. Interrupt, Terminate, HangUp and Quit all request shutdown. A launcher that routes SIGHUP to Stdin keeps that reload path.
+- The wait observes cancellation at entry and while waiting. Issue and delivery pass the replay point (CAP-8).
+- The watcher drops its subscription before sending `()` on the stop channel. With no other subscriber, this discards unread signals and restores the previous dispositions. A subsequent Ctrl-C during the drain takes its default action unless inherited as ignored.
 - `main` returns `Ok(())` for `Stopped(_)` and `Unstarted`. For `Forced(n)` and for a `StartError` (including `StopLost`) it writes one stderr line and returns `Error(Exit(status: 1u8))`. The line is `place: forced at the drain deadline, n sends abandoned`, or the error.
 
 **Readiness.** The same listener serves GET /hirsel/status and GET /hirsel (HTTP-11, http.md §6). The status handler takes the latest snapshot. Its JSON fields, in wire order, are phase (ready, paused or draining), digest (lowercase hex or empty if unavailable), target, n_place and release (lowercase hex). O30 defines the status codes. The handler takes no ingress token and writes no recording.

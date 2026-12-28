@@ -135,7 +135,7 @@ pub fn trigger(mut t: StopTrigger)
   reaches its server only as `Send` calls, and only for a sealed `Secret[Bytes]`
   ([TLS-6](tls.md#tls-6-scram-sha-256)).
 - **Cells.** `host.mono_ns`, `host.boot_ns`, `host.thread_cpu_ns`, `host.wall_ms`, `host.random` and
-  `host.stopped` on a cell's capability answer at issue from the cell, never switch task
+  `host.stops` on a cell's capability answer at issue from the cell, never switch task
   and never allocate. The thread CPU reading follows the cell's monotonic time, so
   advancing boot time alone leaves it unchanged.
   `provide.clock` starts its monotonic and boot readings at `start_mono_ns` and its wall
@@ -158,9 +158,13 @@ pub fn trigger(mut t: StopTrigger)
   `provide.random_tape(take b)` supplies successive whole draws from `b`, or raises
   `Bounds` without moving the cursor if the next draw does not fit. The cell retains
   its price and `len(b)` until it is withdrawn (below), as specified in [TLS-8](tls.md#tls-8-packet-ciphers-and-key-agreement).
-  `provide.process()` gives a `Process` whose `host.stopped` completes once
-  `process.trigger` has run, including a trigger before the call; dropping a `StopTrigger`
-  without triggering never stops. Dropping a `ClockHand` freezes its clock: pending sleeps
+  `provide.process()` gives a `Process` and an owned `StopTrigger`.
+  `host.stops(p)` subscribes to that cell. `process.trigger(mut t)` queues
+  `Interrupt` even before the first subscription. Repeated triggers coalesce
+  until `host.next_stop(mut stops)` consumes the pending interrupt. This wait
+  may park and observes cancellation. A later trigger wakes another wait.
+  Subscriptions share one queue. The last drop discards unread interrupts.
+  Dropping the trigger sends nothing. Dropping a `ClockHand` freezes its clock: pending sleeps
   and deadlines on it never fire.
 - **Cell lifetime.** A Clock, Random or Process cell or a port is charged to the limit
   current at its construction and withdrawn when that limit ends: its bound scope exits,
@@ -169,7 +173,7 @@ pub fn trigger(mut t: StopTrigger)
   The charge it still holds is refunded then, not handed over, and its memory is freed
   once no operation in progress uses it. Its capability is plain, so a copy can
   outlive the limit; every operation through such a copy, a `ClockHand`'s and a
-  `StopTrigger`'s included, fails at issue with `Bounds`, as an exhausted
+  `StopTrigger`'s and a `Stops` value's included, fails at issue with `Bounds`, as an exhausted
   `provide.random_tape` does. A wait parked on the cell when it is withdrawn is readied
   and fails the same way, and an `Until` on a withdrawn clock has passed. A withdrawn port
   is sealed: every unsettled call, a parked one included, fails its caller with `Bounds`,

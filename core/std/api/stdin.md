@@ -11,9 +11,6 @@ pub type StdinError = Aborted | TimedOut | Other(u32) | NoSpace
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
 pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
-pub type KeyBytes { len: u64, bytes: Inline[u8, 32] }
-pub type KeyReadError = NotTerminal | Busy | Eof | Aborted | TimedOut | Other(u32)
-pub fn read_key(i: Stdin, until: Until) -> Result[KeyBytes, KeyReadError] waits
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
 pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
 ```
@@ -154,39 +151,6 @@ are used. There is no `stdin.size`, and the run never opens `/dev/tty`.
 | **Virtual size** | a constructor that drops the size, or a query that queues on the port | `provide.stdout(64, Some(TermSize(cols: 100, rows: 30)))` answers that size, a zero dimension answers `None` on a terminal, and `None` answers `None`; no port sees a call. Covered in `core/core/tests/provide.hirsel`. |
 
 
-## Reading one key
-
-`stdin.read_key(i, until)` returns the first `len` bytes of `bytes`, zeroing the unused
-tail. It reads a byte, one UTF-8 character, or a terminal escape sequence. The program
-interprets those bytes. The call needs only `Stdin` for `Never`. Pass `At(clock, ns)`
-to set an absolute deadline. A pipe or redirected file gives `NotTerminal` without
-consuming input, so the caller can fall back to reading a line.
-
-A lone ESC waits up to 30 ms. ESC followed by `[` (CSI) or `O` (SS3) collects through
-the first final byte in 0x40–0x7e, with the same gap between bytes. An ordinary byte
-following ESC starts the next key. The 32-byte bound fits a
-[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#key-codes)
-report with three seven-digit Unicode key codes, all modifier bits and an event type,
-such as `ESC[1114111:1114111:1114111;256:3u`. Reports with associated text can be
-longer. At the bound the call returns the prefix and leaves the rest in the input
-stream. A later `read_key` starts a new key there. A later `read` sees the same
-remaining bytes, subject to the terminal's restored line discipline.
-
-A competing prompt or active stdin reader gives `Busy`. End of input before a byte
-gives `Eof`, cancellation during the wait gives `Aborted`, and the deadline gives
-`TimedOut`. On Linux and macOS an unfinished prefix survives cancellation or timeout
-for the next key or stream read. `Other(code)` carries a host error.
-
-The host saves the terminal modes, turns off line input and echo, and keeps signal
-keys working. Windows uses processed console input and virtual terminal input, and
-encodes console characters as UTF-8. Linux and macOS use the same terminal owner
-and restore path as [secret input](#secret-input), preserving queued input on
-both mode changes for a key. The saved modes are restored on return, cancellation,
-timeout, a trap or step limit, and before `host.end_by`. A held stop restores the
-modes and aborts the read while the signal remains available to `host.next_stop`.
-Ctrl-Z restores before suspension and the pending read resumes on continue.
-`SIGKILL` cannot be caught to restore terminal modes.
-
 ## Secret input
 
 ```
@@ -205,7 +169,8 @@ prompt, so a program parses `--help`, `--no-input` or `--token-file` before it d
 prompt.
 
 - **Policy first.** `uses` is a policy in canonical spelling, as for `secret.seal`. A
-  policy that does not parse is `Policy(Invalid)`. The call then admits the charge below,
+  policy that does not parse is `Policy(Invalid)`, and so is one with `redact(<max>)`
+  whose `<max>` is below the 1024-byte line limit. The call then admits the charge below,
   and a refusal is `Policy(Capacity(c))`, a value as for `seal`. Both are decided before
   the terminal is touched, have no host effect and pass no replay point.
 - **A terminal, checked live.** The provider asks the descriptor for its modes
@@ -254,12 +219,17 @@ prompt.
   before its change, and killed from there, writes nothing over the modes the foreground
   has set since. A process killed by `SIGKILL` cannot restore its terminal; `stty sane`
   repairs it, as after any program.
-- **Signals.** While a prompt owns the terminal, the host restores the saved modes
-  on `SIGHUP`, `SIGQUIT`, `SIGINT` and `SIGTERM`. Without a stop relay the default
-  action follows. If a relay catches the signal the prompt gives `Aborted` and
-  the relay keeps the signal. Ignored signals and embedding handlers keep their
-  dispositions. On `SIGTSTP` the host restores the modes before it stops and
-  puts the prompt modes back when continued.
+- **Signals.** At the first `read_secret` of a run, the host installs a handler for
+  each of `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` that still has its default
+  action. The handler restores terminal modes before taking that action. A signal
+  already ignored, handled by an embedding host or caught by the Process relay
+  keeps its disposition. At the end of the run the host restores the actions it
+  changed, leaving any later owner in place.
+  While a `Stops` subscription is held, the relay queues signals for
+  `host.next_stop`, including signals received during cleanup. Cancel the read
+  and let cancellation restore terminal modes before dropping the subscription.
+  An interactive shell saves and restores the terminal modes of a job it stops.
+  The runtime leaves `SIGTSTP` and `SIGCONT` to the shell.
 - **Background.** Changing the modes from a background process group stops the process
   with `SIGTTOU`, as for any program, so a background run does not turn echo off under
   whatever is in the foreground. Every restore blocks `SIGTTOU` while it runs, so a run
@@ -296,7 +266,7 @@ compares the pty's modes after the run with the modes before it. Covered in
 |---|---|---|
 | **A. The line becomes a secret and is not echoed** | echo left on, bytes copied into program memory, a missing or doubled newline, a read that returns a partial line, the host's editing in place of the runtime's | Type `hunter2` and Enter on the master. The program writes `hmac_sha256(secret, "data")` and the tag equals the value computed by hand. The master's output holds none of the typed bytes and exactly one newline. The same holds on a pty that starts in non-canonical mode, whose modes come back non-canonical. With the pty's own erase and kill keys, `hunzz`, two erases, `ter2`; `hunter2é` and one erase; and `wrong`, kill, `hunter2` each give the same tag, and 1100 bytes, 100 erases and Enter give `TooLong`. |
 | **B. Restored on a terminating signal** | a handler that dies without restoring, or no handler | With no `Process` grant, send `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` to a program blocked in the read. Each run dies by that signal and the modes are as before. |
-| **C. The stop relay keeps the first signal** | a handler that takes `SIGINT` from `host.stopped`, or a relay arm that dies without restoring | With `Process`, the first `SIGINT` completes `host.stopped`, the program cancels the read and gets `Aborted`, and the modes are restored. A program that ignores `host.stopped` and gets `SIGINT` until it dies is restored too. |
+| **C. The stop subscription remains active** | A handler steals SIGINT from the subscriber or exits without restoring terminal modes. | The subscriber receives Interrupt, cancels the read and gets Aborted. The terminal modes are restored. With a Process grant and no subscription, a second SIGINT restores them before taking its default action. |
 | **D. Restored after a timeout and a run stop** | a deadline or `_exit(102)` path that skips the restore | `until` 200 ms ahead gives `TimedOut` with the modes restored. A run stop during the read exits 102 with the modes restored. |
 | **E. `SIGTTOU` during restore** | a restore that stops the process instead of restoring | The test is the pty's session leader and starts the program in its own foreground group. Once the program is blocked in the read, the test makes its own group the foreground one and sends `SIGTERM`. The modes are restored and the program dies by `SIGTERM`, not stopped. |
 | **E2. A background read changes nothing** | arming that blocks `SIGTTOU` and turns echo off under the foreground, or a handler that restores a change never made | The program starts in a background group of the pty's session and calls `read_secret`. It is stopped by `SIGTTOU` with the modes unchanged. The test changes a mode, then sends `SIGTERM` and `SIGCONT`: the program dies by `SIGTERM` and the test's change stays. |

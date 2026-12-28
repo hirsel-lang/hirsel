@@ -62,11 +62,11 @@ bind the run's own code and not its children:
 - a child may read and write files outside every granted `Dir`;
 - it may reach the network outside every `Net` rule;
 - it may read the source of a granted `Secret` ([TLS-5](tls.md#tls-5-secrets));
-- it may signal other processes of the same user, including the run. A run granted
-  `Process` sees a first SIGTERM or SIGINT through `host.stopped`
-  ([CAP-5](capabilities.md#cap-5-provider-operations)), and a second one ends
-  it at once, unless that signal was already ignored when the run started. A run without `Process` takes the host's disposition for these signals, which
-  by default ends it. A run that a signal ends, SIGKILL included, ends as environmental
+- it may signal other processes of the same user, including the run. A run holding a
+  `Stops` subscription receives SIGINT, SIGTERM, SIGHUP and SIGQUIT through
+  `host.next_stop` ([CAP-5](capabilities.md#cap-5-provider-operations)).
+  Signals inherited as ignored remain ignored. Dropping the last subscription
+  restores the prior actions. A run that a signal ends, SIGKILL included, ends as environmental
   termination ([FAIL-15](failure.md#fail-15-run-stops)). A run that ends this way leaves its
   recording ending at its last complete frame ([recording](../recording.md#recording-failures-and-truncated-recordings)).
 

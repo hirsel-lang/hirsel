@@ -41,7 +41,7 @@ extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
-extern Outcome hirsel_core_kernel_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
 extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
 extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
 extern void hirsel_core_sender_drop(Word);
@@ -205,10 +205,14 @@ static uint8_t dozing(Word ctx, Word *out, Word *id) {
     }
     case SOCKET: assert(!socket_reader(ctx, out, id)); break;
     case HELPER: assert(!sync_one(ctx, out, &none)); break;
-    case STOP:
-        r = hirsel_core_kernel_io(ctx, 28, 9, 0, 0, 0);
-        assert(!r.status && !r.error);
+    case STOP: {
+        Outcome held = hirsel_core_host_io(ctx, 29, 9, 0, 0, 0);
+        assert(!held.status && !held.error && held.value);
+        r = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 0);
+        assert(!r.status && !r.error && r.value == 1);
+        hirsel_core_hostfile_drop(ctx, held.value);
         break;
+    }
     }
     atomic_store(&woke, true);
     *out = 42;
