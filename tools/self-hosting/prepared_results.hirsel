@@ -2406,51 +2406,52 @@ pub fn save_reports(
     save_parts(store, scope, key, take head, sealed)
 }
 
-/// The debug file, the frame census and the build evidence of one image.
-pub type Sidecars {
+/// A finished build that made reports: its executable, everything reported of it, and what a
+/// restored build says of its inputs.
+pub type Reported {
+    image: Bytes,
+    // The digest of the runtime that the executable was linked from.
+    runtime: String,
+    reach: Option[(u64, u64)],
+    // The files read and their bytes.
+    read: (u64, u64),
     debug: Option[(String, Bytes)],
     frames: List[(String, u64, String)],
+    generics: standalone.GenericRequests,
     evidence: String,
 }
 
-/// What the sidecars of a build depend on besides its image. `inputs` is the key that the same
-/// build would have without any report.
-pub fn sidecar_inputs(
-    inputs: Bytes,
-    identity: Bytes,
-    capture: Bytes,
-    plan: String,
-    evidence: bool,
-    census: bool,
-    prof_markers: bool,
-    report_reach: bool,
-) -> Bytes {
-    let mut framed = clone(b"hirsel.sidecars.v1\0")
+/// The key of a build with reports. `inputs` is its `artifact_key`, which covers the plan, the
+/// grants, the limits, the foreign inputs and the reports asked for.
+pub fn reported_key(inputs: Bytes, identity: Bytes, capture: Bytes) -> Bytes {
+    let mut framed = clone(b"hirsel.reported_build.v1\0")
     list.append(mut framed, writer_identity())
     list.append(mut framed, inputs)
     list.append(mut framed, identity)
     list.append(mut framed, standalone.sha256_bytes(capture))
-    let flags = "\(evidence) \(census) \(prof_markers) \(report_reach) \(plan)"
-    list.append(mut framed, string.as_bytes(flags))
     standalone.sha256_bytes(framed)
 }
 
-fn sidecar_key(inputs: Bytes, image: Bytes) -> (Bytes, Bytes) {
-    let scope = standalone.sha256_bytes(b"hirsel.sidecars.v1")
-    let mut key = clone(scope)
-    list.append(mut key, inputs)
-    list.append(mut key, standalone.sha256_bytes(image))
-    (take scope, standalone.sha256_bytes(key))
+fn reported_scope() -> Bytes {
+    standalone.sha256_bytes(b"hirsel.reported_build.v1")
 }
 
-type SidecarHead: codec {
+type ReportedHead: codec {
+    runtime: String,
+    reach: Option[(u64, u64)],
+    read: (u64, u64),
     debug: Option[String],
-    // How many parts hold the debug file, the evidence and the frames, in that order.
-    split: (u64, u64, u64),
+    // How many parts hold the executable, the debug file, the evidence and the tables, in that
+    // order.
+    split: (u64, u64, u64, u64),
 }
 
-type FrameRows: codec {
-    rows: List[(String, u64, String)],
+type RequestCounts = ((String, String, String), (u64, u64, u64, u64), (u64, u64, u64))
+
+type ReportedTables: codec {
+    frames: List[(String, u64, String)],
+    requests: (u64, u64, u64, u64, u64, u64),
+    rows: List[prepared_run.RequestCounts],
 }
 
 fn joined(parts: List[Bytes], from: u64, count: u64) -> Bytes {
@@ -2465,40 +2466,84 @@ fn part_count(data: Bytes) -> u64 {
     (list.len(data) + PART_BYTES - 1) / PART_BYTES
 }
 
-pub fn load_sidecars(
-    store: self_host.BuildCache,
-    inputs: Bytes,
-    image: Bytes,
-) -> Option[Sidecars] waits {
-    let (scope, key) = sidecar_key(inputs, image)
-    let (raw, parts) = load_parts(store, scope, key)?
-    let codec: std.codec.Codec[SidecarHead] = std.codec.of()
-    let SidecarHead(
+/// The build that `save_reported` left under `key`, whole, or None.
+pub fn load_reported(store: self_host.BuildCache, key: Bytes) -> Option[Reported] waits {
+    let (raw, parts) = load_parts(store, reported_scope(), key)?
+    let codec: std.codec.Codec[ReportedHead] = std.codec.of()
+    let ReportedHead(
+        runtime: take runtime,
+        reach: reach,
+        read: read,
         debug: take debug,
-        split: (files, texts, tables),
+        split: (images, files, texts, tables),
     ) = result.ok(std.codec.decode(codec, raw))?
-    if int.saturating_add(int.saturating_add(files, texts), tables) != list.len(parts) {
+    let before = int.saturating_add(int.saturating_add(images, files), texts)
+    if int.saturating_add(before, tables) != list.len(parts) {
         return None
     }
-    let rows: std.codec.Codec[FrameRows] = std.codec.of()
-    let framed = joined(parts, files + texts, tables)
-    let FrameRows(rows: take frames) = result.ok(std.codec.decode(rows, framed))?
-    Some(Sidecars(
+    let held: std.codec.Codec[ReportedTables] = std.codec.of()
+    let ReportedTables(
+        frames: take frames,
+        requests: (requests, checks, pending, reused, ranges, code_bytes),
+        rows: take rows,
+    ) = result.ok(std.codec.decode(held, joined(parts, before, tables)))?
+    let mut asked: List[standalone.RequestRow] = list.with_capacity(list.len(rows))
+    for take row in rows {
+        let (
+            (take generic, take requester, take origin),
+            (requests, checks, pending, reused),
+            (ranges, code_bytes, shared_bytes),
+        ) = take row
+        list.push(
+            mut asked,
+            standalone.RequestRow(
+                generic: take generic,
+                requester: take requester,
+                origin: take origin,
+                requests: requests,
+                checks: checks,
+                pending: pending,
+                reused: reused,
+                ranges: ranges,
+                code_bytes: code_bytes,
+                shared_bytes: shared_bytes,
+            ),
+        )
+    }
+    Some(Reported(
+        image: joined(parts, 0, images),
+        runtime: take runtime,
+        reach: reach,
+        read: read,
         debug: match take debug {
-            Some(take name) => Some((take name, joined(parts, 0, files))),
+            Some(take name) => Some((take name, joined(parts, images, files))),
             None => None,
         },
         frames: take frames,
-        evidence: result.ok(string.from_utf8(joined(parts, files, texts)))?,
+        generics: standalone.GenericRequests(
+            requests: requests,
+            checks: checks,
+            pending: pending,
+            reused: reused,
+            ranges: ranges,
+            code_bytes: code_bytes,
+            rows: take asked,
+        ),
+        evidence: result.ok(string.from_utf8(joined(parts, images + files, texts)))?,
     ))
 }
 
-pub fn save_sidecars(
+/// Keep a finished build for an unchanged repeat. A part that cannot be stored keeps nothing.
+pub fn save_reported(
     store: self_host.BuildCache,
-    inputs: Bytes,
+    key: Bytes,
     image: Bytes,
+    runtime: String,
+    reach: Option[(u64, u64)],
+    read: (u64, u64),
     debug: Option[(String, Bytes)],
     frames: List[(String, u64, String)],
+    generics: standalone.GenericRequests,
     evidence: String,
 ) waits {
     let empty: Bytes = []
@@ -2511,32 +2556,62 @@ pub fn save_sidecars(
         None => view empty,
     }
     let text = string.as_bytes(evidence)
-    let rows: std.codec.Codec[FrameRows] = std.codec.of()
+    let mut rows: List[RequestCounts] = list.with_capacity(list.len(generics.rows))
+    for row in view generics.rows {
+        list.push(
+            mut rows,
+            (
+                (clone(row.generic), clone(row.requester), clone(row.origin)),
+                (row.requests, row.checks, row.pending, row.reused),
+                (row.ranges, row.code_bytes, row.shared_bytes),
+            ),
+        )
+    }
+    let tables = ReportedTables(
+        frames: clone(frames),
+        requests: (
+            generics.requests,
+            generics.checks,
+            generics.pending,
+            generics.reused,
+            generics.ranges,
+            generics.code_bytes,
+        ),
+        rows: take rows,
+    )
+    let held: std.codec.Codec[ReportedTables] = std.codec.of()
     let mut table: Bytes = []
-    if result.is_err(std.codec.encode(rows, mut table, FrameRows(rows: clone(frames)))) {
+    if result.is_err(std.codec.encode(held, mut table, tables)) {
         return
     }
-    let split = (part_count(file), part_count(text), part_count(table))
-    let codec: std.codec.Codec[SidecarHead] = std.codec.of()
+    let split = (part_count(image), part_count(file), part_count(text), part_count(table))
+    let codec: std.codec.Codec[ReportedHead] = std.codec.of()
     let mut head: Bytes = []
-    if result
-        .is_err(std.codec.encode(codec, mut head, SidecarHead(debug: take name, split: split))) {
+    let named = ReportedHead(
+        runtime: clone(runtime),
+        reach: reach,
+        read: read,
+        debug: take name,
+        split: split,
+    )
+    if result.is_err(std.codec.encode(codec, mut head, named)) {
         return
     }
     let sealed = self_host.kit_parts(
-        split.0 + split.1 + split.2,
+        split.0 + split.1 + split.2 + split.3,
         scoped fn(i: u64) -> Bytes {
             let (from, at) = if i < split.0 {
-                (file, i)
+                (image, i)
             } else if i < split.0 + split.1 {
-                (text, i - split.0)
+                (file, i - split.0)
+            } else if i < split.0 + split.1 + split.2 {
+                (text, i - split.0 - split.1)
             } else {
-                (table, i - split.0 - split.1)
+                (table, i - split.0 - split.1 - split.2)
             }
             let start = at * PART_BYTES
             packed(list.slice(from, start, order.min(list.len(from), start + PART_BYTES)))
         },
     )
-    let (scope, key) = sidecar_key(inputs, image)
-    save_parts(store, scope, key, take head, sealed)
+    save_parts(store, reported_scope(), key, take head, sealed)
 }
