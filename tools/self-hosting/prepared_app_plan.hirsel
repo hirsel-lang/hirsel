@@ -1315,6 +1315,142 @@ fn compute_capture_digest(
     app_content_hash_parts("hirsel.app.capture.v2", payload)
 }
 
+fn app_policy_path(input: AppSource, path: String) -> Result[String, String] waits {
+    let rel = if string.starts_with(path, "/") {
+        let DiskSource(d, _) = input else {
+            return Error("Exec policy \(path) escapes the workspace")
+        }
+        let Some(take beneath) = driver.path_beneath(d, path) else {
+            return Error("Exec policy \(path) escapes the workspace")
+        }
+        take beneath
+    } else {
+        let Some(take normalized) = compiler_flags_core.normalize_rel(path) else {
+            return Error("Exec policy \(path) escapes the workspace")
+        }
+        take normalized
+    }
+    let workspace = app_workspace(input)
+    if workspace == "." || string.is_empty(workspace) {
+        return Ok(take rel)
+    }
+    let prefix = "\(workspace)/"
+    if let Some(rest) = string.strip_prefix(rel, prefix) {
+        return Ok(clone(rest))
+    }
+    if rel == workspace {
+        return Ok(".")
+    }
+    Error("Exec policy \(path) escapes the workspace")
+}
+
+fn reachable_created_places(rows: List[std.app.Fact], selected: List[String]) -> Map[String, ()] {
+    let mut held: Map[String, ()] = map.new()
+    let mut out: Map[String, ()] = map.new()
+    for key in selected {
+        map.insert(mut held, clone(key), ())
+    }
+    for _ in 0u64 .. list.len(rows) {
+        let mut changed = false
+        for r in rows {
+            if r.kind == std.app.Create && map.contains(held, r.key) && !map.contains(out, r.peer) {
+                map.insert(mut held, clone(r.peer), ())
+                map.insert(mut out, clone(r.peer), ())
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    take out
+}
+
+fn capture_place_policies(
+    input: AppSource,
+    rows: List[std.app.Fact],
+    selected: List[String],
+    mut packages: Map[String, AppPackage],
+) -> Result[(), String] waits {
+    let created = reachable_created_places(rows, selected)
+    for row in rows {
+        let selected_place = match row.kind {
+            std.app.Host | std.app.Local | std.app.Job => list.contains(selected, row.key),
+            std.app.Create => map.contains(created, row.peer),
+            std.app.Entry
+                | std.app.Default
+                | std.app.Assets
+                | std.app.Bundle
+                | std.app.Publish
+                | std.app.Link
+                | std.app.Export
+                | std.app.Argument
+                | std.app.Sdk
+                | std.app.Workdir
+                | std.app.Tool
+                | std.app.Placement
+                | std.app.Memory
+                | std.app.Retention
+                | std.app.Readiness
+                | std.app.Policy
+                | std.app.PlaceAssets
+                | std.app.PrivateEnv
+                | std.app.Rooms
+                | std.app.ProtocolSdk
+                | std.app.RouteTool
+                | std.app.ProgramInput
+                | std.app.ProgramExport
+                | std.app.LocalProgram
+                | std.app.Grants
+                | std.app.RootLimit
+                | std.app.Publication
+                | std.app.Manage
+                | std.app.Publications
+                | std.app.Network
+                | std.app.Surface
+                | std.app.AssetBytes => false,
+        }
+        if !selected_place {
+            continue
+        }
+        let selector = if row.kind == std.app.Create {
+            clone(row.selector)
+        } else {
+            clone(row.package)
+        }
+        let Some(owner) = map.get(packages, selector) else {
+            continue
+        }
+        let mut next = clone(owner)
+        for grant in owner.resolved {
+            let app_grants.Exec(installed: false, policy: Some(path), ..) = view grant.detail else {
+                continue
+            }
+            let rel = app_policy_path(input, path)?
+            let raw = read_source_file(input, rel, MAX_APP_FILE_BYTES)?
+            let file = CapturedFile(
+                path: clone(rel),
+                digest: app_review_core.sha256_prefixed(raw),
+                len: list.len(raw),
+            )
+            let mut found = false
+            for existing in next.files {
+                if existing.path == file.path {
+                    if existing.digest != file.digest || existing.len != file.len {
+                        return Error("Exec policy \(path) differs from the captured package file")
+                    }
+                    found = true
+                }
+            }
+            if !found {
+                list.push(mut next.files, take file)
+            }
+        }
+        map.insert(mut packages, take selector, take next)
+    }
+    Ok(())
+}
+
 fn capture_lock(input: AppSource) -> Result[Option[Bytes], String] waits {
     let DiskSource(d, workspace) = input else {
         if let ArchiveSource(files, _, _) = input && map.contains(files, "hirsel.lock") {
@@ -1669,6 +1805,8 @@ fn build_app_plan(
             }
         }
     }
+    capture_place_policies(input, rows, selected, mut packages)
+        ?=> |why| app_diag("APP-INPUT", why, "", "", None)
     let capture_digest = compute_capture_digest(
         clone(source_path),
         explicit,
@@ -1914,7 +2052,7 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
             None,
         )),
     }
-    let (root_manifest_bytes, packages, _) = match load_workspace_packages(input) {
+    let (root_manifest_bytes, mut packages, _) = match load_workspace_packages(input) {
         Ok(take pair) => take pair,
         Error(
             why,
@@ -1930,6 +2068,8 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
         list.push(mut pkg_selectors, clone(sel))
     }
     let lock_bytes = capture_lock(input)
+        ?=> |why| app_diag("APP-STALE", why, plan.checked.key, "", None)
+    capture_place_policies(input, plan.rows, plan.checked.selected, mut packages)
         ?=> |why| app_diag("APP-STALE", why, plan.checked.key, "", None)
     let mut assets: Map[String, List[CapturedFile]] = map.new()
     let mut asset_dirs: List[String] = list.new()
