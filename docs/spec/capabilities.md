@@ -441,7 +441,7 @@ pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublicationGuard: codec + send = None | Installed(Bytes)
-pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
+pub type PublishRefused: codec + send = Uncompiled(String) | BuildUnavailable(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt | Waited(String)
 pub type HeldFate: codec + key + send = Release | Cancel
@@ -495,6 +495,10 @@ refused the call for now, and `RequestTooLarge` that the request exceeds the fra
 `places` stream carries. `Waited(text)` means that the call waited 10 seconds in vain and did
 nothing, and says for what ([order](launch.md#places-operations)). `Exposed(text)` answers an
 `expose` that differs from the birth's open exposure, and names the difference.
+
+For `publish`, `Uncompiled(report)` means the source or its compiled recipe failed a check.
+`BuildUnavailable(report)` means the host could not complete the build. Retry the same
+tree and `Intent`. Both reports carry up to 4096 bytes of UTF-8.
 
 ### CAP-6: No ambient input
 

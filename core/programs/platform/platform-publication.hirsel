@@ -417,11 +417,81 @@ fn publish_reply(row: HeldTemplate) -> Bytes {
     out
 }
 
+const PUBLISH_DIAGNOSTIC_BYTES: u64 = 4096
+
+pub fn publication_failure_line(
+    h: Host,
+    a: launcher.Attempt,
+    why: launcher.Failure,
+) -> Option[String] {
+    let i = publish_attempt(h, a)?
+    let id = std.hex.encode(h.publishes[i].receipt.id)
+    let mut detail = failure_text(why)
+    string.truncate_fit(mut detail, PUBLISH_DIAGNOSTIC_BYTES)
+    Some("hirsel platform: places.publish \(id) failed: \(quoted_text(detail))\n")
+}
+
+// Compiler locations are relative to the submitted tree inside .work-*/src.
+fn publication_line(line: String) -> Option[View[String]] in line {
+    let mut start = 0u64
+    if let Some(work) = string.find(line, 0, ".work-") {
+        start = string.find(line, work, "/src/")? + 5
+    }
+    let text = string.slice(line, start, string.byte_len(line))
+    let raw = string.as_bytes(text)
+    for i in 0 .. list.len(raw) {
+        let b = raw[i]
+        if b == b'\\' || b < 32 && b != b'\t' || b == 127 {
+            return None
+        }
+        if b == b'/' && (i == 0 || !path_part(raw[i - 1])) {
+            return None
+        }
+    }
+    let mut folded = string.from(text)
+    string.make_ascii_lower(mut folded)
+    for marker in ["authorization:", "bearer ", "token=", "password=", "secret=", "private key"] {
+        if string.contains(folded, marker) {
+            return None
+        }
+    }
+    Some(view text)
+}
+
+fn path_part(b: u8) -> bool noalloc {
+    b >= b'a' && b <= b'z'
+        || b >= b'A' && b <= b'Z'
+        || b >= b'0' && b <= b'9'
+        || b == b'_'
+        || b == b'-'
+}
+
+fn publication_diagnostic(text: String) -> String {
+    let input = string.slice(text, 0, string.floor_boundary(text, PUBLISH_DIAGNOSTIC_BYTES))
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(input, at) {
+        at = next
+        if let Some(detail) = publication_line(line) {
+            string.push(mut out, detail)
+            if string.as_bytes(input)[next - 1] == b'\n' {
+                string.push(mut out, "\n")
+            }
+        }
+    }
+    if string.trim(out) == "" {
+        return "the build failed. See the host log"
+    }
+    take out
+}
+
 fn publish_failure(why: launcher.Failure) -> PublishEnd {
     match why {
-        Denied(text) => publish_denied(text),
-        Invalid(text) => publish_invalid(text),
-        Uncompiled(text) => PublishRefused(publish_text(7u8, text)),
+        Denied(text) => publish_denied(publication_diagnostic(text)),
+        Invalid(text) => publish_invalid(publication_diagnostic(text)),
+        Uncompiled(text) => PublishRefused(publish_text(7u8, publication_diagnostic(text))),
+        Unassembled(text)
+            | GateLost(text) => PublishLater(publish_text(29u8, publication_diagnostic(text))),
         Limited(_, CpuLimit(_), _) => PublishRefused(publish_full(10u8, 0u64)),
         Limited(_, MemoryLimit(n), _) => PublishRefused(publish_full(8u8, n)),
         Limited(_, WallLimit(_), _) => PublishLater(publish_full(11u8, 0u64)),
@@ -429,14 +499,19 @@ fn publish_failure(why: launcher.Failure) -> PublishEnd {
             let mut out = place_tag(8u8)
             list.put_word_le(mut out, list.len(rows))
             for row in rows {
-                put_place_bytes(mut out, string.as_bytes(row))
+                let report = publication_diagnostic(row)
+                put_place_bytes(mut out, string.as_bytes(report))
             }
             PublishRefused(take out)
         },
-        Pack7(i, symbol, kind) => publish_denied("PACK-7 import row \(i): \(symbol) (\(kind))"),
+        Pack7(
+            i,
+            symbol,
+            kind,
+        ) => publish_denied(publication_diagnostic("PACK-7 import row \(i): \(symbol) (\(kind))")),
         ImageFull(n) => PublishRefused(publish_full(6u8, n)),
         AdmissionBusy => PublishLater(place_tag(PLACE_BUSY)),
-        Unassembled(_) | GateLost(_) | MissingRecipe(_) | CodeMissing(_, _) | ObjectFailed(_) => {
+        MissingRecipe(_) | CodeMissing(_, _) | ObjectFailed(_) => {
             publish_unavailable()
         },
     }
@@ -1343,10 +1418,20 @@ fn publish_record(
             }
             if let Some(receipt) = st(store.fetch(tx, t.publications, candidate.publication))? {
                 if option.is_some(receipt.revision) {
-                    if updated.published[i].source != candidate.source
-                        || updated.published[i].assembly != candidate.assembly
-                        || updated.published[i].n_place != candidate.n_place {
-                        return Error(Denied("the template already selects another reviewed tree"))
+                    let held = view updated.published[i]
+                    let changed = if held.source != candidate.source {
+                        "reviewed source tree"
+                    } else if held.assembly != candidate.assembly {
+                        "assembly"
+                    } else if held.n_place != candidate.n_place {
+                        "Place byte allowance (n_place)"
+                    } else {
+                        ""
+                    }
+                    if changed != "" {
+                        return Error(Denied(
+                            "the template's \(changed) changed. Use a new publication ID",
+                        ))
                     }
                     let head = clone(receipt.revision) ?=> |_| Unknown
                     let state = attached_state(tx, t, head)?

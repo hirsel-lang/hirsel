@@ -4347,7 +4347,7 @@ pub type PinUse: codec + send = NeedsApproval | SuppliedPure
 pub type PinRow: codec + send { id: String, root: Inline[u8, 32], usage: PinUse }
 pub type Published: codec + send { template: Template, describe: Bytes, pins: List[PinRow] }
 pub type PublicationGuard: codec + send = None | Installed(Bytes)
-pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
+pub type PublishRefused: codec + send = Uncompiled(String) | BuildUnavailable(String) | Conflict | Gone | InDoubt | Red(List[String]) | Denied(String) | Invalid(String) | Full(Limit) | Busy | Unavailable | Waited(String)
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt | Waited(String)
 
@@ -4378,7 +4378,7 @@ counts against the class's `asset_bytes` limit even if two paths share its conte
 
 An upload takes one of the host's `host.places.publish.slots`. A publication the host admits
 holds its files itself, so admission frees the slot, and so does a refusal. After `Busy` or
-`Unavailable` the set stays for a retry. The slots of a manager's process are freed when it
+`Unavailable` or `BuildUnavailable` the set stays for a retry. The slots of a manager's process are freed when it
 stops. A set that no publication uses expires after `host.operator.admission_ms`.
 
 A manager offers distinct package roots and lengths to `begin_packages`. Each root
@@ -4433,9 +4433,9 @@ every entry the template calls, as "The recipe" requires.
 
 Once a request is admitted, a refusal that concerns the code, the class or the permissions is
 final: the Catalog records it without changing the templates, and a repeated request gets the
-same answer. A refusal that can pass is never recorded as the answer: `Busy`, `Unavailable`, `Full` for the wall clock limit, the
+same answer. The Catalog leaves the request open for `Busy`, `Unavailable`, `BuildUnavailable`, `Full` for the wall clock limit, the
 deploy rate, the held templates or the tenant's bytes, and an entry that a running cutover would
-stop serving. The request stays open, and repeating it admits it again. Until then it excludes
+stop serving. Repeating the request admits it again. Until then it excludes
 no other publication and no successor installation.
 
 Installed publication also requires one reviewed member for the root, class,
@@ -4448,6 +4448,8 @@ reviewed operations to the admitted executable, registration allowance and
 Describe before committing. A child receipt names both request IDs and binds
 the resulting permission digest to the selected template, root and child births,
 class ceiling and installation revision. An ambiguous member supplies no authority.
+If a held template selects a different reviewed source tree, assembly or Place byte
+allowance (`n_place`), `Denied` names the difference and asks for a new publication ID.
 
 Each admission uses the following checks.
 
@@ -4466,12 +4468,18 @@ Each admission uses the following checks.
    grants, it builds the recipe with those declarations. Otherwise it uses the tree's
    grant arguments. A tree that also names grants beside such a declaration must name
    exactly the grants the built recipe declares, spelled as in a manifest's `grants`
-   strings, or it answers `Error(Invalid(text))`. A refused check answers `Error(Uncompiled(report))`. When an unapproved
+   strings, or it answers `Error(Invalid(text))`. A compiler refusal or a failed check of the
+   compiled recipe answers `Error(Uncompiled(report))`. When an unapproved
    pin fails the `SuppliedPure` check, the report names its package and root, the production
    or gate variant, and the member or definition and condition that failed.
+   If the host cannot start the worker, loses it to memory pressure or fails to complete
+   assembly, it answers `Error(BuildUnavailable(report))` (tag 29, one length-prefixed text).
+   The Hub can retry the same publication. The host logs the publication ID and cause of
+   each failed admission. The Hub gets up to 4096 UTF-8 bytes per diagnostic, with source
+   locations relative to the submitted tree and no host paths or credentials.
 3. **The law gate** uses its test grant allowance. A test granted more than the gate
    allows answers `Error(Denied(text))` and runs no test. A red gate answers
-   `Error(Red(rows))`. A lost gate answers `Error(Unavailable)`.
+   `Error(Red(rows))`. A lost gate answers `Error(BuildUnavailable(report))`.
 4. **The recipe.** The host checks each verified binding of R against the approved valued
    ceiling. A `Places` parameter requires a matching delegated binding to another approved
    class of this root. A `Ref` parameter requires its approved entry and schemas
@@ -4686,7 +4694,7 @@ The step settles the proposal in a transaction of the root's store:
 | `Conflict` | Inspect again before proposing a different transition |
 | `InDoubt` | Retry the original request with its saved guards, target and fates |
 | `Unpublished` | outstanding: the step publishes the same tree again and gets the same `Template` |
-| `Busy`, `Unavailable`, `Waited`, or a `Full` that names a rate or a quota (`Rate`, `Templates`, `TenantBytes`) | outstanding: the step runs again |
+| `Busy`, `Unavailable`, `BuildUnavailable`, `Waited`, or a `Full` that names a rate or a quota (`Rate`, `Templates`, `TenantBytes`) | outstanding: the step runs again |
 
 The agent's turn runs in the root, which holds the model's `Net` and `Secret`, so a move of
 the child never holds the turn that proposed it. A run of the child that is in flight at
