@@ -118,7 +118,7 @@ static void failures(Word ctx) {
         refused(agree(ctx, id, &bad[i], &mac), 2);
         consumed(ctx, id);
     }
-    Buffer invalid[] = {{"", 0, 0}, {"mac mac", 7, 0}, {"wrap", 4, 0}, {"tls_send(*)", 11, 0}, {NULL, 3, 0}};
+    Buffer invalid[] = {{"", 0, 0}, {"mac mac", 7, 0}, {"wrap", 4, 0}, {"tls_send(,)", 11, 0}, {NULL, 3, 0}};
     for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; i++) {
         id = share(ctx, alice);
         refused(agree(ctx, id, &b, &invalid[i]), 2);

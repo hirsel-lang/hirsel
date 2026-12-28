@@ -15,12 +15,6 @@ const live_arn: Inline[u64, 1] = [0x3a6e7261]
 // at:
 const live_at: Inline[u64, 1] = [0x3a7461]
 
-// roots:
-const live_roots: Inline[u64, 1] = [0x3a73746f6f72]
-
-// file:
-const live_file: Inline[u64, 1] = [0x3a656c6966]
-
 // 169.254.169.254
 const live_imds_host: Inline[u64, 2] = [0x2e3435322e393631, 0x3435322e393631]
 
@@ -177,8 +171,10 @@ type LiveCred {
     port: u64,
     roots: u64,
     roots_len: u64,
+    roots_mode: u64,
     token: u64,
     token_len: u64,
+    token_mode: u64,
     key_len: u64,
     key: Inline[u64, 32]
 }
@@ -319,18 +315,25 @@ fn cred_source(live: u64, p: u64, n: u64) -> bool noalloc {
             s.port = 443
             ok = ok && cred_host(live)
         }
-        let roots = cred_lead(q, end, rt.global(live_roots), 6)
-        if roots <= end {
+        if q + 5 < end && rt.load32(q) == 0x746f6f72 && rt.load8(q + 4) == 115 {
+            let width = source_separator(q + 5, end - q - 5)
+            let roots = q + 5 + width
             let stop = cred_find(roots, end, 32)
             s.roots = roots
+            s.roots_mode = width
             s.roots_len = stop - roots
-            ok = ok && stop > roots && stop - roots < 4096
+            ok = ok && width != 0 && stop > roots && stop - roots < 4096
             q = stop + 1
         }
-        let token = cred_lead(q, end, rt.global(live_file), 5)
-        s.token = token
-        s.token_len = end - token
-        ok = ok && token < end && end - token < 4096
+        ok = ok && q + 4 < end && rt.load32(q) == 0x656c6966
+        if ok {
+            let width = source_separator(q + 4, end - q - 4)
+            let token = q + 4 + width
+            s.token = token
+            s.token_mode = width
+            s.token_len = end - token
+            ok = width != 0 && token < end && end - token < 4096
+        }
     }
     ok
 }
@@ -360,62 +363,41 @@ fn cred_discard(head: u64) noalloc {
 }
 
 // Errors are IoError tags. A value of 1 is a file over max bytes.
-// Projected tokens are symlinks, and a FIFO must not block the open.
 @private_kernel
-fn cred_file(path: u64, n: u64, max: u64, head: u64) -> Outcome noalloc {
-    let name = rt.stack_alloc(4096, 8)
-    rt.copy(name, path, n)
-    rt.store8(name + n, 0)
-    let fd = c.open(
-        name,
-        if apple() {
-            0x1020004i32
-        } else {
-            0x80900i32
-        },
-    )
-    if fd < 0i32 {
-        file_error(0 - rt.errno())
+fn cred_file(path: u64, n: u64, mode: u64, max: u64, head: u64) -> Outcome noalloc {
+    let mut r = result(0, 0xc00000005, 0)
+    if mode == 4 {
+        if cred_buffer(head, n + 1) {
+            let buffer = rt.borrow_mut(CredBuffer, head)
+            if n != 0 { rt.copy(buffer.data, path, n) }
+            buffer.size = n
+            r = result(0, 0, 0)
+        }
     } else {
-        let st = rt.stack_alloc(256, 8)
-        let rc = c.hirsel_core_host_fstat(rt.u64(fd), st)
-        let mode = stat_mode(st) & 0xf000
-        let mut r = file_error(rc)
-        if rc == 0 {
-            r = result(
-                0,
-                5
-                    | (
-                        (
-                            if mode == 0x4000 {
-                                21
-                            } else {
-                                22
-                            }
-                        )
-                            << 32
-                    ),
-                0,
-            )
-            if mode == 0x8000 {
-                r = result(0, 0xc00000005, 0)
-                if cred_buffer(head, max + 1) {
-                    let buffer = rt.borrow_mut(CredBuffer, head)
-                    let read = rights_read(rt.u64(fd), buffer.data, max + 1)
-                    r = if read.eof {
-                        buffer.size = read.written
-                        result(0, 0, 0)
-                    } else if read.written > max {
-                        result(1, 0, 0)
-                    } else {
-                        result(0, 0x500000005, 0)
-                    }
+        let name = rt.stack_alloc(4096, 8)
+        let id = rt.stack_alloc(bytes[FileIdentity], 8)
+        rt.copy(name, path, n)
+        let cut = source_leaf(name, n)
+        let fd = source_open(name, cut, mode == 6, false, id, 0)
+        if rt.sys_errno(fd) != 0 {
+            r = file_error(fd)
+        } else {
+            if cred_buffer(head, max + 1) {
+                let buffer = rt.borrow_mut(CredBuffer, head)
+                let read = rights_read(fd, buffer.data, max + 1)
+                r = if read.eof {
+                    buffer.size = read.written
+                    result(0, 0, 0)
+                } else if read.written == max + 1 {
+                    result(1, 0, 0)
+                } else {
+                    result(0, 0x500000005, 0)
                 }
             }
+            let closed = c.hirsel_core_host_close(fd)
         }
-        let closed = c.hirsel_core_host_close(rt.u64(fd))
-        r
     }
+    r
 }
 
 @private_kernel
@@ -598,7 +580,7 @@ fn settings_read(section: u64, name: u64, size: u64, high: u64, out: u64) -> boo
             n = n + 1
         }
         let r = if n < 4096 {
-            cred_file(path, n, 65536, head)
+            cred_file(path, n, 6, 65536, head)
         } else {
             denied()
         }
@@ -639,25 +621,54 @@ fn live_row(row: u64) -> bool noalloc {
         )
 }
 
-// Refuse a misspelt source or an out-of-range TTL before any program code.
+@private_kernel
+fn cred_descriptor(path: u64, n: u64, data: u64, max: u64) -> u64 noalloc {
+    let identity = rt.stack_alloc(bytes[FileIdentity], 8)
+    let fd = inherited_source(source_descriptor(path, n), identity)
+    let mut size = 0 - 1
+    if rt.sys_errno(fd) == 0 {
+        let read = rights_read(fd, data, max + 1)
+        if read.eof { size = read.written }
+        let closed = c.hirsel_core_host_close(fd)
+    }
+    size
+}
+
 @private_kernel
 fn live_right(cfg: u64, row: u64) -> u64 noalloc {
-    let record = c.calloc(1, bytes[CredRecord] + bytes[LiveCred])
+    let parsed = rt.stack_alloc(bytes[LiveCred], 8)
+    rt.zero(parsed, bytes[LiveCred])
+    let binding = rt.borrow(SecretBinding, row)
     let mut id = 0xffffffffffffffff
-    if record != 0 {
-        let live = record + bytes[CredRecord]
-        let s = rt.borrow_mut(LiveCred, live)
-        let header = rt.borrow_mut(CredRecord, record)
-        header.kind = 26
-        header.size = bytes[LiveCred]
-        let binding = rt.borrow(SecretBinding, row)
-        s.policy = binding.policy
-        s.policy_len = binding.policy_len
-        s.ttl = settings_load(rt.global(settings_ttl), 10, 1, 21600, 21600).value
-        if s.ttl != 0 && cred_source(live, binding.source, binding.source_len) {
-            id = insert(cfg, record)
-        } else {
-            destroy(record)
+    if cred_source(parsed, binding.source, binding.source_len) {
+        let s = rt.borrow_mut(LiveCred, parsed)
+        let token = if s.token_mode == 4 { 65537 } else { 0 }
+        let roots = if s.roots_mode == 4 { 1048577 } else { 0 }
+        let size = bytes[LiveCred] + token + roots
+        let record = c.calloc(1, bytes[CredRecord] + size)
+        if record != 0 {
+            let live = record + bytes[CredRecord]
+            let data = live + bytes[LiveCred]
+            let header = rt.borrow_mut(CredRecord, record)
+            header.kind = 26
+            header.size = size
+            s.policy = binding.policy
+            s.policy_len = binding.policy_len
+            s.ttl = settings_load(rt.global(settings_ttl), 10, 1, 21600, 21600).value
+            if token != 0 {
+                s.token_len = cred_descriptor(s.token, s.token_len, data, token - 1)
+                s.token = data
+            }
+            if roots != 0 {
+                s.roots_len = cred_descriptor(s.roots, s.roots_len, data + token, roots - 1)
+                s.roots = data + token
+            }
+            if s.ttl != 0 && s.token_len != 0 - 1 && s.roots_len != 0 - 1 {
+                rt.copy(live, parsed, bytes[LiveCred])
+                id = insert(cfg, record)
+            } else {
+                destroy(record)
+            }
         }
     }
     id
@@ -1536,7 +1547,7 @@ fn cred_sts(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
     let rows = rt.stack_alloc(1152, 8)
     let pin = rt.stack_alloc(32, 8)
     let io = rt.stack_alloc(bytes[TlsIo], 8)
-    let token = cred_file(s.token, s.token_len, 65536, work)
+    let token = cred_file(s.token, s.token_len, s.token_mode, 65536, work)
     let mut answer = result(0, 0, 0)
     if token.error != 0 {
         answer = result(0, 3, token.error)
@@ -1545,7 +1556,7 @@ fn cred_sts(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
     } else if rt.borrow(CredBuffer, work).size == 0 {
         answer = result(0, 3, 1)
     } else if s.roots != 0 {
-        let r = cred_file(s.roots, s.roots_len, 1048576, roots)
+        let r = cred_file(s.roots, s.roots_len, s.roots_mode, 1048576, roots)
         if r.error != 0 || r.value != 0 || !tls_roots(roots, pin) {
             answer = cred_net(tls_failure(3))
         }

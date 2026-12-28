@@ -464,7 +464,7 @@ static void identity(void) {
     close(fd);
     unlink("cred live link");
     assert(!symlink("cred-live.token", "cred live link"));
-    const char *form = "sts:" ROLE " at:%s:%u roots:%s file:%s";
+    const char *form = "sts:" ROLE " at:%s:%u roots:%s file+link:%s";
     const uint8_t loopback[] = {0, 4, 127, 0, 0, 1, 0}, denied[] = {2};
     Outcome ok = {.written = UINT64_C(1835440496000000000)};
     struct { const char *reply; Outcome want; } replies[] = {
@@ -479,10 +479,23 @@ static void identity(void) {
         snprintf(text, sizeof text, "%.*s\r\nContent-Length: %zu%s",
                  (int)(body - replies[i].reply), replies[i].reply, strlen(body + 4), body);
         Tls t = sts(text);
-        snprintf(source, sizeof source, form, "localhost", t.port, "sts-ca.pem", "cred live link");
+        int token = -1, roots = -1;
+        if (i == 0) {
+            token = open("cred-live.token", O_RDONLY);
+            roots = open("sts-ca.pem", O_RDONLY);
+            assert(token >= 3 && roots >= 3);
+            snprintf(source, sizeof source, "sts:" ROLE " at:localhost:%u roots+fd:/dev/fd/%d file+fd:/dev/fd/%d",
+                     t.port, roots, token);
+        } else {
+            snprintf(source, sizeof source, form, "localhost", t.port, "sts-ca.pem", "cred live link");
+        }
         pid_t launcher = resolver(source, loopback, sizeof loopback);
         want = replies[i].want;
         assert(!run(source, "kdf", once));
+        if (i == 0) {
+            assert(fcntl(token, F_GETFD) == -1 && errno == EBADF);
+            assert(fcntl(roots, F_GETFD) == -1 && errno == EBADF);
+        }
         vacate();
         reap(launcher);
         reap(t.server);
@@ -531,6 +544,10 @@ static void identity(void) {
         reap(t.server);
         reap(t.driver);
     }
+    snprintf(source, sizeof source, "sts:" ROLE " at:127.0.0.1:%u file:cred live link", port);
+    want = (Outcome){.error = 3, .written = 5 | (Word)EINVAL << 32};
+    assert(!run(source, "kdf", once));
+    quiet();
     unlink("cred-live.fifo");
     assert(!mkfifo("cred-live.fifo", 0600));
     struct { const char *roots, *token; Outcome want; } files[] = {

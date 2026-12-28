@@ -695,10 +695,9 @@ hirsel run fetcher --grant 'Net=Resolve *;Connect 0.0.0.0/0 80-80 public;Connect
 
 An IPv6 public rule's prefix may be `::/0`, which also covers the IPv4-embedding forms
 (below), or `2000::/3`, which leaves out NAT64. A `Secret` still reaches only the names
-in its own `tls_send` patterns ([TLS-5](tls.md#tls-5-secrets)), and a bare `*` is not a
-`tls_send` pattern: `hirsel run` refuses a grant that has one, and a `seal` or `unwrap`
-policy that has one is `Invalid`. `Tls *` widens where a handshake may go, not where a
-secret may go. `Resolve *` lets a program ask the host's resolver for any name, internal
+in its own `tls_send` patterns ([TLS-5](tls.md#tls-5-secrets)). An explicitly written bare
+`*` is accepted there and covers every server name. `Tls *` widens where a handshake may
+go, not where a secret may go. `Resolve *` lets a program ask the host's resolver for any name, internal
 ones included, and read the addresses; a `public` rule still refuses to connect to them.
 
 **Composition with allow-lists.** A connect is permitted when some `Connect` rule covers

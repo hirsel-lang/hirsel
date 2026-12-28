@@ -112,7 +112,7 @@ static void cut(Word ctx, Word *args) {
 
 static Outcome length(Word ctx, Word key, char *client, char *server_first) {
     Buffer a = text(client), b = text(server_first);
-    Word args[] = {key, (Word)&a, (Word)&b};
+    Word args[] = {key, (Word)&a, (Word)&b, 4096, 1000000};
     return hirsel_core_host_io(ctx, 238, 0, args, 1, 0);
 }
 
@@ -132,6 +132,15 @@ static void check_inputs(Word ctx, Word *args, Word bad) {
     assert(length(ctx, key, "p=tls-unique,," FIRST, SERVER "1000001").error == 3);
     assert(length(ctx, key, "p=tls-server-end-point,," FIRST, SERVER "4096").error == 4);
     assert(ok(length(ctx, key, "y,,n=,r=" NONCE, SERVER "1000000,x=one")) == strlen(PROOF));
+    Buffer first = text("n,," FIRST), more = text(SERVER "1000001");
+    Word sized[] = {key, (Word)&first, (Word)&more, 4096, 1000001};
+    assert(ok(hirsel_core_host_io(ctx, 238, 0, sized, 1, 0)) == strlen(PROOF));
+    args[6] = 4097;
+    assert(start(ctx, args).error == 3);
+    args[6] = 4096;
+    args[7] = 4095;
+    assert(start(ctx, args).error == 3);
+    args[7] = 4096;
     Word bound1[6];
     assert(hirsel_core_step_enter(ctx, (Word)bound1, 4095));
     assert(start(ctx, args).status == 1);
@@ -145,6 +154,7 @@ static void check_inputs(Word ctx, Word *args, Word bad) {
     assert(hirsel_core_step_remaining(ctx) == 0);
     hirsel_core_step_leave(ctx);
     hirsel_core_limit_exit(ctx);
+    args[7] = 1000000;
 }
 
 static void exchanges(Word ctx, Word *args, Word prepared) {
@@ -174,7 +184,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Value v = {8,8,8,0};
     Spawn task = hirsel_core_spawn(ctx, 10, 65536, &port.written, server, (Layout){v,v}, 0);
     assert(task.task && !task.status);
-    Word good = seal(ctx, "pencil", "tls_send(alpha.test) mac");
+    Word good = seal(ctx, "pencil", "tls_send(*) mac");
     // Fullwidth p and l, with a soft hyphen mapped away.
     Word prepared = seal(ctx, "\xef\xbd\x90" "en\xc2\xad" "ci\xef\xbd\x8c", "tls_send(*.test)");
     Word bad = seal(ctx, "pencil", "tls_send(beta.test) mac");
@@ -186,7 +196,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         Outcome halves = hirsel_core_net_split(ctx, tls, 0);
         Word read = ok(halves), key = halves.written;
         Buffer a = text("n,," FIRST), b = text(SERVER "4096"), before = text("<["), after = text("]>");
-        Word args[] = {key, good, (Word)&a, (Word)&b, (Word)&before, (Word)&after, 1, clock, 1000};
+        Word args[] = {key, good, (Word)&a, (Word)&b, (Word)&before, (Word)&after, 4096, 1000000, 1, clock, 1000};
         if (!stream) {
             check_inputs(ctx, args, bad);
             cut(ctx, args);
@@ -194,7 +204,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(hirsel_core_limit_enter(ctx, 32).ptr);
         if (!stream) exchanges(ctx, args, prepared);
         else {
-            args[8] = 10;
+            args[10] = 10;
             Outcome late = start(ctx, args);
             assert(!late.status && late.error == 5 && late.written == 6);
         }

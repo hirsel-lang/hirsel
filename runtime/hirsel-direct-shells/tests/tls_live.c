@@ -431,11 +431,11 @@ static const char *ca_hash;
 
 static void bound_scram(Word ctx, Word w) {
     Buffer a = text("p=tls-server-end-point,,n=,r=A"), b = text("r=AB,s=c2FsdA==,i=4096");
-    Word lengths[] = {w, (Word)&a, (Word)&b};
+    Word lengths[] = {w, (Word)&a, (Word)&b, 4096, 1000000};
     assert(ok(hirsel_core_host_io(ctx, 238, 0, lengths, 1, 0)) == strlen(BOUND_FINAL));
     Word secret = seal(ctx, text("pencil"), "tls_send(alpha.test)");
     Buffer empty = {0}, final = text("v=ez190Wxnpg83knwAZV4+wk2CS3ZFsktnrK1pGZaSL7o=");
-    Word args[] = {w, secret, (Word)&a, (Word)&b, (Word)&empty, (Word)&empty, 0,0,0};
+    Word args[] = {w, secret, (Word)&a, (Word)&b, (Word)&empty, (Word)&empty, 4096, 1000000, 0,0,0};
     Word handle = ok(hirsel_core_host_io(ctx, 238, 0, args, 0, 0));
     hirsel_core_secret_drop(ctx, secret);
     Word verify[] = {(Word)&final};
@@ -624,7 +624,7 @@ static void client(Word ctx, uint16_t port, Word group) {
     if (scenario == SIGNED) {
         // A client binds with the hash of the leaf signature or not at all.
         Buffer a = text("p=tls-server-end-point,,n=,r=A"), b = text("r=AB,s=c2FsdA==,i=4096");
-        Word lengths[] = {halves.written, (Word)&a, (Word)&b};
+        Word lengths[] = {halves.written, (Word)&a, (Word)&b, 4096, 1000000};
         Outcome bound = hirsel_core_host_io(ctx, 238, 0, lengths, 1, 0);
         assert(!bound.status && !bound.error == !strcmp(ca_hash, "SHA256"));
     }
@@ -953,7 +953,7 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
             Buffer bound = text("p=tls-server-end-point,,n=user,r=" NONCE);
             Word other = seal(ctx, text("pencil"), "tls_send(alpha.test)");
             Word good = seal(ctx, text("pencil"), "tls_send(beta.test)");
-            Word proof[] = {halves.written, other, (Word)&first, (Word)&last, (Word)&none, (Word)&none, 0,0,0};
+            Word proof[] = {halves.written, other, (Word)&first, (Word)&last, (Word)&none, (Word)&none, 4096, 1000000, 0,0,0};
             assert(hirsel_core_host_io(ctx, 238, 0, proof, 0, 0).error == 1);
             proof[1] = good;
             proof[2] = (Word)&bound;
@@ -1178,7 +1178,7 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
         {saved.name, saved.source, {NULL, 3}},
         {saved.name, saved.source, VIEW("")},
         {saved.name, saved.source, VIEW("tls_send")},
-        {saved.name, saved.source, VIEW("tls_send(*)")},
+        {saved.name, saved.source, VIEW("tls_send(,)")},
         {saved.name, saved.source, VIEW("tls_serve sign(ed25519)")}
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {

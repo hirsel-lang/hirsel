@@ -733,8 +733,8 @@ pointers. TLS keys are borrowed Secret designations.
 | 234 | 5 | ML-KEM-1024 Decaps | dk* (3168), ct* (1568), key_out* (32) | 1 on success | 0 |
 | 236 | 0 | argon2.id | password*, salt*, key*, data*, memory_kib, passes, lanes, len, out* | 0 or requested | 0 or available |
 | 237 | 0 | secret.agree | peer* (32), uses* | Secret handle or requested bytes | available bytes on Capacity |
-| 238 | 0 | scram_sha256 | key, secret, client_first*, server_first*, before*, after*, kind, clock, deadline | owning Scram | 0 |
-| 238 | 1 | scram_final_len | key, client_first*, server_first* | client-final byte length | 0 |
+| 238 | 0 | scram_sha256 | key, secret, client_first*, server_first*, before*, after*, floor, ceiling, kind, clock, deadline | owning Scram | 0 |
+| 238 | 1 | scram_final_len | key, client_first*, server_first*, floor, ceiling | client-final byte length | 0 |
 | 238 | 2 | scram_verify | server_final* | 1 valid, 0 invalid | 0 |
 | 238 | 3 | scram_close | 0 | 0 | 0 |
 | 239 | 0 | resource_alloc | n, alignment, storage, grant | pointer or requested bytes | available bytes on Capacity |
@@ -1669,8 +1669,9 @@ on stderr names it. No pattern covers a
 source and marks a shell that does all this.
 
 Startup opens every Dir root and the regular file of every `file:` or `dotenv:`
-source. It takes the type and identity of a named pipe without opening it. A name for an
-open descriptor, such as `/dev/fd/3`, is refused and not opened. Then
+source. It takes the type and identity of a named pipe without opening it. The `+link`
+forms follow a final symbolic link to a regular file. Only `+fd` takes an inherited
+descriptor, such as `file+fd:/dev/fd/3`, for a bounded nonblocking read. Then
 it compares each root's device and inode with the source's directory and all
 those above it. A root that matches, or an identity it cannot read, refuses with
 exit 103 before any source is read. A pipe is opened and read last, after every

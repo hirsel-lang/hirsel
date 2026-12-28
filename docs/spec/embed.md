@@ -453,8 +453,9 @@ Two more checks apply:
 rule applies to every grant form, not only `Dir`:
 
 - A `Secret` grant ([TLS-5](tls.md#tls-5-secrets)) admits `file:<abs>` with an absolute
-  path. An `env:<VAR>` source or a relative `file:` path refuses `start` with
-  `SecretSource(grant)` before entry, without reading any environment variable.
+  path. A relative path, an `env:<VAR>` source, or a request to follow a final link
+  or consume an inherited descriptor refuses `start` with `SecretSource(grant)` before
+  entry, without reading any environment variable or consuming the descriptor.
 - Any other grant form that names an environment variable, relative path or inherited
   descriptor refuses `start` before entry the same way.
 

@@ -27,7 +27,7 @@ These are the defaults for the profile. TLS-7 gives the endpoint override syntax
 | [`host.tls.alpn_count`](../operator-settings.md#host-tls-alpn-count) | 16 |
 | [`host.tls.ticket_cache`](../operator-settings.md#host-tls-ticket-cache) | 16 MiB |
 | [`host.tls.committed_ciphertext`](../operator-settings.md#host-tls-committed-ciphertext) | 262,560 bytes |
-| SCRAM iteration floor and ceiling | 4,096 and 1,000,000 |
+| `secret.scram_defaults()` (TLS-6) | floor 4,096 and ceiling 1,000,000 |
 | Credential reply and web identity token size limit | 64 KiB |
 | IMDS address and port | `169.254.169.254:80` |
 | STS endpoint and trust | `sts.amazonaws.com:443`, system roots |
@@ -343,9 +343,9 @@ sent to. The name is the one the handshake verifies under the `Tls` rule that co
 so the rule's trust is the authority for it. Without patterns a program could authenticate as
 the key's owner to every server its `Net` reaches that trusts the same issuer.
 
-- The use always carries patterns. The bare word `mtls_client_id` is `Invalid`, and so is
-  a bare `*` pattern, as for `tls_send` (TLS-5). There is no command-line sugar: a grant
-  writes `mtls_client_id(broker.internal)`.
+- The use always carries patterns. The bare word `mtls_client_id` is `Invalid`. A bare `*`
+  means any server and must be written explicitly. There is no command-line sugar: a grant
+  writes `mtls_client_id(broker.internal)` or `mtls_client_id(*)`.
 - Wherever TLS-5 reads `tls_send` patterns, it reads these the same way: `seal`'s and
   `narrow`'s `pattern_bytes`, `narrow`'s intersection (the use remains when the
   intersection is not empty), and `unwrap`'s subset check. The canonical text keeps the
@@ -471,8 +471,7 @@ Two things are required for a handshake. The socket must exist, which means its
   name (a DNS name or an IP literal, normalised as in TLS-1) or `*.` followed by a DNS
   name. `*.example.com` covers every name with at least one more label that ends in
   `.example.com`. It does not cover `example.com` itself.
-  A bare `*` covers every name ([NET-18](net.md#net-18-public-only-connects)). It is
-  not a `tls_send` pattern (TLS-5).
+  A bare `*` covers every name ([NET-18](net.md#net-18-public-only-connects)).
 - `<lo>-<hi>` is checked against the peer port of the socket.
 - `<trust>` is `System`, or `Roots=sha256:<64 hex>`. In the second form, the handshake's
   `Roots(b)` must have exactly that SHA-256 over `b`'s bytes. A rule that pins `System`
@@ -638,8 +637,11 @@ Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in p
 the reads of [SECRET-7](secret.md#secret-7-plaintext-delivery) make a secret with them. Every
 grant, `seal`, `unwrap` and derivation refuses them.
 
-A bare `*` is not a `tls_send` or `mtls_client_id` pattern: `hirsel run` refuses a grant
-that has it, and a `seal` or `unwrap` policy that has it is `Invalid`.
+A bare `*` in `tls_send(*)` or `mtls_client_id(*)` covers every server name, including an
+IP literal. It must be written explicitly. Program review and audit label the use
+`any server`. Intersecting it with another pattern in `narrow` yields that other pattern
+in either order. Only a universal pattern of the same use covers it in `unwrap`.
+Every element of the list must be valid even when another element is `*`.
 
 `mac` includes `verify`, so the two are not written together, and `aead(<alg>)` includes
 `open(<alg>)` for the same `<alg>`, so neither are those. A holder's authority over a secret's bytes is every use it holds on
@@ -721,7 +723,7 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
 
   The option is `--hirsel-secret=<parameter>=<source>`<!-- doc-ref: external -->, once for each
   parameter, among the [private launch options](launch.md). The parameter ends at the first
-  `=`, and the source is a `file:`, `dotenv:` or `env:` one. The start changes neither the
+  `=`, and the source is a file, dotenv or environment source as defined below. The start changes neither the
   declared policy nor a grant, and startup checks the source as it checks one from
   `--grant`. The program's `Args` do not hold the option. Before any of the program's code
   runs, and without reading a secret, startup exits 103 with one line on stderr for:
@@ -751,10 +753,21 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   When a Place's host started it, the line ends after `is not bound`.
   A program built with `--grant 'Secret:…'` reads its sources at each start.
 
-  `file:<path>` takes every byte through EOF. The path names a regular file or a named
-  pipe, and its last component is not a symbolic link. `/dev/fd/<n>` is not a source on
-  Linux or macOS, for `file:` or `dotenv:`. A native startup refuses it, a socket, a
-  device or a directory without opening it.
+  `file:<path>` takes every byte through EOF. Its last component must be a regular file
+  or a named pipe. It cannot be a symbolic link or a descriptor alias.
+
+  - `file+link:<path>` allows a symbolic link to a regular file. Native startup resolves
+    the link, opens the file once and checks the open descriptor and the target's pinned
+    parent. Replacing the link affects the next start. A descriptor link is refused.
+  - `file+fd:/dev/fd/<n>` takes an inherited readable file or pipe at its current position.
+    Write the decimal descriptor number without leading zeros, from 3 to 2147483647.
+    Startup takes it once, marks it close-on-exec and closes it after reading. Standard
+    streams, runtime descriptors and duplicate designations are refused. The nonblocking
+    read must reach EOF within 65,536 bytes. A writer still holding the pipe open at
+    the end of the available bytes gives `SecretSource`.
+  - Manifest bindings spell the three forms `File(path)`, `LinkedFile(path)` and
+    `FileDescriptor("/dev/fd/9")`. Embedded startup and target shells without native
+    source support refuse the opt-ins.
 
   A native executable reads a pipe once, after every check that startup makes itself and
   after it creates its directories. The checks of an `Exec` grant and of an installation's
@@ -772,7 +785,9 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   pipe with `SecretSource`. Embedded startup refuses one too, but opens it first, so its
   writer is not left waiting.
 
-  `dotenv:<path>#<NAME>` names a regular file. It uses the same
+  `dotenv:<path>#<NAME>` names a regular file. `dotenv+link:<path>#<NAME>` and
+  `dotenv+fd:/dev/fd/<n>#<NAME>` opt into the same link and descriptor rules.
+  Each form uses the same
   OS file access checks and selects one assignment. The last `#` separates the nonempty
   path from the name. Both the selector and assignment names match `[A-Za-z_][A-Za-z0-9_]*`
   and compare byte for byte.
@@ -797,8 +812,8 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   - An `Env` grant whose patterns cover the variable of an `env:` source refuses startup
     with `EnvSecretOverlap`, naming the variable. No pattern covers a
     [reserved name](launch.md#child-environments), so `Env=*` may stand beside `env:HIRSEL_KEY`.
-  - A Dir grant (`--dir` or `ReadOnlyDir=`) whose root is the file of a `file:` or
-    `dotenv:` source, or a directory above that file, refuses startup with
+  - A Dir grant (`--dir` or `ReadOnlyDir=`) whose root is the actual file of a file or
+    dotenv source, or a directory above that file, refuses startup with
     `DirSecretOverlap`, naming the Dir and the source file. Native and embedded
     startup both run this check. The check compares the root's file identity
     (device and inode) with the identities of the file and of each directory above it,
@@ -1655,8 +1670,10 @@ the `Redactor` is dropped, which zeroes the matcher and the held bytes.
 ```hirsel core
 pub opaque resource type Scram
 pub type ScramError = Denied | Transcript | Iterations | Binding | Net(NetError)
-pub fn scram_sha256(mut w: WriteHalf, s: Secret[Bytes], client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, until: Until) -> Result[Scram, ScramError] waits
-pub fn scram_final_len(w: WriteHalf, client_first: Bytes, server_first: Bytes) -> Result[u64, ScramError]
+pub type ScramIterations { floor: u64, ceiling: u64 }
+pub fn scram_defaults() -> ScramIterations noalloc
+pub fn scram_sha256(mut w: WriteHalf, s: Secret[Bytes], client_first: Bytes, server_first: Bytes, before: Bytes, after: Bytes, iterations: ScramIterations, until: Until) -> Result[Scram, ScramError] waits
+pub fn scram_final_len(w: WriteHalf, client_first: Bytes, server_first: Bytes, iterations: ScramIterations) -> Result[u64, ScramError]
 pub fn scram_verify(take c: Scram, server_final: Bytes) -> bool
 ```
 
@@ -1697,9 +1714,10 @@ beyond the call's own:
      same byte rule.
    - `<salt>` is padded standard base64 that decodes to at least one byte.
    - `<count>` is 1 to 10 decimal digits with no leading zero.
-4. A count outside the SCRAM iteration floor and ceiling gives `Iterations`.
-   Hirsel enforces a lower bound where RFC 7677 §3 gives a recommendation, and
-   an upper bound on work requested by the peer.
+4. Both calls take inclusive iteration bounds. `secret.scram_defaults()` supplies a
+   floor of 4,096 (RFC 7677 §3) and a ceiling of 1,000,000. A floor below 4,096,
+   a ceiling below the floor or a count outside the range gives `Iterations` before
+   any password work. The ceiling always limits the CPU work a peer can request.
 5. The GS2 header is `p=` with a `cb-name` other than `tls-server-end-point`, or `w`'s
    stream has no binding value (TLS-1; an accepted stream never has one, TLS-9): `Binding`. `tls-unique` is undefined for TLS 1.3,
    and PostgreSQL offers only `tls-server-end-point`.
@@ -1754,7 +1772,7 @@ they pass the replay point at issue and at delivery
 ([CAP-8](capabilities.md#cap-8-the-replay-point)):
 
 - The issue of `scram_sha256` holds the half's ordinal, the secret's designation, the
-  canonical bytes of `client_first`, `server_first`, `before` and `after`, and `until`. Its
+  canonical bytes of `client_first`, `server_first`, `before` and `after`, both iteration bounds, and `until`. Its
   delivery holds the outcome, and the committed count on failure.
 - The issue of `scram_verify` holds the `Scram`'s ordinal and the canonical bytes of
   `server_final`. Its delivery holds the verdict.
@@ -1821,7 +1839,7 @@ of any other source without a policy, or with one a `Cred` cannot hold, is missp
 command reports the grant syntax and exits 2 before it reads the program. The compiler does not interpret any other
 source text. The provider parses it at startup, and any other source, `static` included,
 exits 103 before the program runs. The provider contacts IMDS and STS only on fetch.
-The token file is read by the provider at each fetch, since the identity provider rotates
+The provider reads a token given by path at each fetch, since the identity provider rotates
 it, and its bytes never enter program memory either.
 
 **The fetch.** `cred.fetch` waits, and is a cancellation point at its issue
@@ -1888,11 +1906,16 @@ epoch. Given a `Clock` named `clock`, the caller compares the expiry with
   `<max>` bytes, as an over-class `seal` is. The key is zeroed, never designated, and
   the call writes neither string.
 
-The provider only reads regular files for `file:` and `roots:`. A named pipe gives
+The STS provider opens `file:` and `roots:` as regular files with no final symbolic link.
+`file+link:` and `roots+link:` allow a symbolic link. The provider opens each path once per
+fetch and uses that descriptor throughout the read. The next fetch sees a rotated link.
+`file+fd:/dev/fd/<n>` and `roots+fd:/dev/fd/<n>` take a startup snapshot under TLS-5's
+descriptor rules, with a 64 KiB limit for the token and 1 MiB for roots. Each fetch uses
+that snapshot. The provider wipes it at shutdown. A named pipe used by path gives
 `Token(Other(EINVAL))` or `Net(Tls(Roots))` respectively. File refusals include no file
 contents in the error or logs.
 
-Each call makes a fresh exchange. The provider caches nothing, and when to refresh is the
+Each call makes a fresh exchange. The provider caches no response, and when to refresh is the
 program's choice (std credentials, below).
 
 **The secret key.** A successful fetch makes a new designation with one holder, with the
@@ -3429,8 +3452,8 @@ CA signs each client leaf.
   that an existing ticket cannot replace a presentation and that resumed anonymous
   clients remain anonymous.
 - **`mtls_client_id` patterns.** A bare use must not authorize every server, and `narrow`
-  and `unwrap` must not widen. By TLS-3's intersection rules, `mtls_client_id` and
-  `mtls_client_id(*)` are `Invalid`; `mtls_client_id(*.a.test)` narrowed by
+  and `unwrap` must not widen. By TLS-3's intersection rules, `mtls_client_id` is
+  `Invalid`; `mtls_client_id(*)` covers every server, `mtls_client_id(*.a.test)` narrowed by
   `mtls_client_id(x.a.test,b.test)` is `mtls_client_id(x.a.test)`; and an `unwrap` asking
   for `mtls_client_id(b.test)` of a blob bound to `mtls_client_id(a.test)` is `Denied`. No
   test checks these cases.
