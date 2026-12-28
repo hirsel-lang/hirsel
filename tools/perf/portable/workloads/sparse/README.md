@@ -29,10 +29,17 @@ nonzero k has value 1 + k mod 7 in CSR order.
 | `spmv` | Unsigned weighted matrix times x, with x[j] = 1 + j mod 251 | One arc |
 | `pagerank` | Uniform initialization and four synchronous pull iterations in binary64, damping 0.85, without dangling mass redistribution | One arc per step |
 | `bfs` | Depth initialization, queue push, bitmap pull and conversions using GAP's 15 and 18 thresholds | One input arc |
-| `dense` | Symbolic count, output allocation and numeric Gustavson product with dense marks and sums | One candidate product in the numeric pass |
+| `dense` | Symbolic count, output allocation and numeric Gustavson product with dense column marks | One candidate product in the numeric pass |
 | `hash` | The same product using per-row capacity planning, timestamped keys, linear probing and accumulation into output slots | One candidate product in the numeric pass |
 | `triangles` | Intersect sorted prefixes for u > v > w | One input arc |
 | `build` | Count, prefix sum and stable scatter from destination-ordered edge pairs obtained by transposing the symmetric graph | One arc |
+
+The dense peer gathers its sums from a separate array. Hirsel reuses the
+mark array for one-based positions in the output, adding repeated terms
+directly to their first slot. A position from an earlier row is at most the
+current row's starting offset. The numeric hash pass uses the same rule,
+storing that position in the high word of each key and the column in the
+low word. Table sizes and the order of probes are the same in both programs.
 
 The input arc denominator is independent of early exits. Product timing
 includes workspace allocation. Other rows reuse allocated buffers. Parsing,
