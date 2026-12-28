@@ -12,6 +12,14 @@ next arrival on that Net. Run the world clock driver alongside the server.
 below. A listener can accept only queued connections, and closing a write
 half lets its peer drain the pipe before EOF.
 
+The `bytes` of `provide.net` are the port's own budget, apart from the budget of
+the task that runs `serve`. It must hold the largest fragment plus 32 bytes for
+each open socket: with `fragment_bytes: 16384`, a port of 4,096 bytes is too
+small and 65,536 is ample. When one receive doesn't fit, the server's task ends
+with `Capacity`, and every later call on the Net returns `Reset`. A connection
+that resets without a scripted fault usually means this; join the server's task
+to see it.
+
 `resolve_as` and `handshake_as` configure name-specific replies. `with_allowances`
 sets simulated host TCP/UDP kernel buffer limits, `SO_BUSY_POLL` cap, hardware
 timestamp availability, and `OsProfile` (`LinuxProfile` or `DarwinProfile`) for
