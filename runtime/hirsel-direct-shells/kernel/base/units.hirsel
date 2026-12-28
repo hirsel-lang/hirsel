@@ -234,7 +234,8 @@ type Pool {
     stopping: u64,
     count: u64,
     started: u64,
-    read_padding: Inline[u64, 3],
+    starting: u64,
+    read_padding: Inline[u64, 2],
     signal: u64,
     signal_padding: Inline[u64, 7],
     idle: u64,
@@ -1226,24 +1227,21 @@ fn pool_for(ctx: u64) -> u64 noalloc {
     pool
 }
 
-// Closes the pool to new threads and joins those it has. A thread outside the
-// pool can still be starting a worker, whose handle then follows.
+// Closes the pool to new threads and joins those it has.
 @private_kernel
 fn stop_workers(pool: u64) noalloc {
     rt.atomic_store64(pool + rt.offset_of(Pool, stopping), 1, Release)
+    lock(pool + rt.offset_of(Pool, starting))
     let started = rt.atomic_exchange64(
         pool + rt.offset_of(Pool, started),
         0xffffffffffffffff,
         AcqRel,
     )
+    unlock(pool + rt.offset_of(Pool, starting))
     notify_workers(pool + rt.offset_of(Pool, signal))
     let mut i = 0
     while i < started {
-        let slot = worker_at(pool, i) + rt.offset_of(Worker, thread)
-        while rt.atomic_load64(slot, Acquire) == 0 {
-            yield_worker()
-        }
-        join_thread(rt.atomic_load64(slot, Acquire))
+        join_thread(rt.borrow(Worker, worker_at(pool, i)).thread)
         i = i + 1
     }
 }
@@ -1484,30 +1482,41 @@ fn start_pool(root: u64, count: u64) noalloc {
     claim_backend(root)
 }
 
+// Starts one more worker and says whether the host allowed it. The count rises
+// before the thread runs, so a wake meanwhile takes the new worker for a parked
+// one and relies on this start. A refusal therefore ends the wake reservation
+// and wakes the parked workers, which look for every unit, timer and handoff
+// posted until then. Busy workers look before they park.
 @private_kernel
-fn start_worker(pool: u64) noalloc {
+fn start_worker(pool: u64) -> bool noalloc {
+    let starting = pool + rt.offset_of(Pool, starting)
     let slot = pool + rt.offset_of(Pool, started)
     let count = rt.load64(pool + rt.offset_of(Pool, count))
-    let mut i = rt.atomic_load64(slot, Acquire)
-    let mut claimed = false
-    while !claimed && i < count {
-        let prior = rt.atomic_cas64(slot, i, i + 1, AcqRel)
-        claimed = prior == i
-        if !claimed {
-            i = prior
-        }
-    }
-    if claimed {
+    lock(starting)
+    let i = rt.atomic_load64(slot, Acquire)
+    let mut rc = 0
+    if i < count {
         let w = worker_at(pool, i)
         trace_worker_start(w, i)
-        let thread = rt.stack_alloc(8, 8)
-        let rc = hirsel_core_thread_start(thread, 0, worker_main, w)
+        rt.atomic_store64(slot, i + 1, Release)
+        rc = hirsel_core_thread_start(w + rt.offset_of(Worker, thread), 0, worker_main, w)
         if rc != 0 {
-            let root = rt.load64(pool)
-            stop_unstarted(rt.borrow(DirectContext, root).config, count, rc)
+            rt.atomic_store64(slot, i, Release)
         }
-        rt.atomic_store64(w + rt.offset_of(Worker, thread), rt.load64(thread), Release)
     }
+    unlock(starting)
+    if rc != 0 {
+        if i == 0 {
+            stop_unstarted(rt.borrow(DirectContext, rt.load64(pool)).config, count, rc)
+        }
+        let old = rt.atomic_fetch_and64(
+            pool + rt.offset_of(Pool, idle),
+            0xfffffffffffffffe,
+            SeqCst,
+        )
+        notify_workers(pool + rt.offset_of(Pool, signal))
+    }
+    rc == 0
 }
 
 // Wakes `want` of the pool's idle workers. The caller has changed the ticket.
@@ -1534,8 +1543,7 @@ fn wake_idle(pool: u64, want: u64, idle: u64) noalloc {
         wake_many(pool + rt.offset_of(Pool, signal), woken, want >= idle)
     }
     let mut left = want - woken
-    while left != 0 {
-        start_worker(pool)
+    while left != 0 && start_worker(pool) {
         left = left - 1
     }
 }

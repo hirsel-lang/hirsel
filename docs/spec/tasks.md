@@ -775,8 +775,10 @@ number of workers and is its only source: no environment variable, argument or h
 changes it. When the setting is omitted the count is `max(1, C − P)`. `C` is the number of
 CPUs the process may run on when it starts, and `P` is the number of pinned foreign
 interfaces that have a function in the executable's reach. An assigned count is used as given, including one
-above `C`. When the host refuses a worker's thread the run stops there with
-status 102 and reports `workers (W requested): R`. A refused thread for a dedicated shard, or
+above `C`. When the host refuses the first worker's thread the run stops
+there with status 102 and reports `workers (W requested): R`. A later refusal is no error: the
+run goes on with the workers it has, a ready unit waits for one of them, and the next unit that
+gets ready while they are all busy asks for a thread again. A refused thread for a dedicated shard, or
 for the root when a lane holds the initial thread, stops the run the same way with `W` as 1.
 When it cannot count the CPUs the run does
 not start, and it reports the same line ([PROG-3](programs.md#prog-3-entry)). Every other

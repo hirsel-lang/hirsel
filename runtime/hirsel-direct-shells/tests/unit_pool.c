@@ -92,7 +92,8 @@ extern void hirsel_core_step_leave(Word);
 extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 static unsigned width, refuse;
-static atomic_uint created, joined;
+static atomic_uint created, joined, denied;
+static void (*on_denied)(void);
 static bool together;
 static pthread_t initial_thread;
 static const Word pool_reach = 1UL << 61;
@@ -113,7 +114,9 @@ static void *recorded(void *p) {
 
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
     if (refuse && created + 1 == refuse) {
+        ++denied;
         if (together) pthread_barrier_wait(&ready);
+        if (on_denied) on_denied();
         return EAGAIN;
     }
     assert(created < width);
@@ -1433,7 +1436,7 @@ static void starved(Word *input) {
     hirsel_core_os_run(input, 0, short_entry);
 }
 
-// Every thread or mapping the host can refuse stops a run with one line.
+// A required thread or mapping that the host refuses stops a run with one line.
 static void refused(Word *input, Entry entry, const char *reason) {
     int fds[2], status;
     assert(!pipe(fds));
@@ -1515,17 +1518,120 @@ static uint8_t refused_units(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static atomic_uint inside, let_go, called, runner;
+static unsigned allowed;
+static bool lifted;
+
+static uint8_t occupy(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    runner = gettid();
+    ++inside;
+    while (!let_go) sched_yield();
+    return 0;
+}
+
+static uint8_t announce(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    ++called;
+    return 0;
+}
+
+// Every worker with a thread stays inside a unit while more units get ready.
+static uint8_t scarce(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word busy[4], tasks[8];
+    for (unsigned i = 0; i < allowed; ++i) {
+        busy[i] = launch(ctx, occupy, i, 4096);
+        while (inside != i + 1) sched_yield();
+    }
+    assert(created == allowed);
+    unsigned before = denied;
+    for (unsigned i = 0; i < 8; ++i) {
+        tasks[i] = launch(ctx, announce, i, 4096);
+        // One attempt for each wake, however long the shortage lasts.
+        assert(denied == before + i + 1 && created == allowed && !called);
+    }
+    if (lifted) {
+        refuse = 0;
+        Word last = launch(ctx, announce, 8, 4096);
+        while (called != 9) sched_yield();
+        assert(created > allowed && collect(ctx, last) == 8);
+    }
+    let_go = 1;
+    for (unsigned i = 0; i < 8; ++i) assert(collect(ctx, tasks[i]) == i);
+    for (unsigned i = 0; i < allowed; ++i) assert(collect(ctx, busy[i]) == i);
+    assert(called == 8u + lifted);
+    return 0;
+}
+
+// Posts while the refused start still holds the only wake reservation, and
+// keeps its own worker until another one has run the unit.
+static uint8_t post_behind(Word ctx, Word *result, Word *input) {
+    *result = *input;
+    ++inside;
+    while (let_go != 2) sched_yield();
+    Word task = launch(ctx, announce, 1, 4096);
+    let_go = 3;
+    while (called != 2) sched_yield();
+    return collect(ctx, task) != 1;
+}
+
+// The host is still refusing a thread when a worker runs out of units and parks.
+static void park_behind(void) {
+    on_denied = NULL;
+    let_go = 1;
+    while (called != 1) sched_yield();
+    blocks(runner, true);
+    let_go = 2;
+    while (let_go != 3) sched_yield();
+}
+
+static uint8_t overtaken(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word first = launch(ctx, occupy, 5, 4096);
+    while (inside != 1) sched_yield();
+    Word second = launch(ctx, post_behind, 6, 65536);
+    while (inside != 2) sched_yield();
+    on_denied = park_behind;
+    Word third = launch(ctx, announce, 7, 4096);
+    assert(denied && created == 2);
+    // Joining a unit would wake a worker.
+    while (called != 2) sched_yield();
+    assert(collect(ctx, first) == 5 && collect(ctx, second) == 6 && collect(ctx, third) == 7);
+    return 0;
+}
+
+static void shortages(void) {
+    Word params[] = {9, 0};
+    Word input[40] = {1048576, [5]=1 << 9, [7]=(Word)params, [8]=1, [35]=4};
+    width = 4;
+    for (allowed = 1; allowed < width; ++allowed) {
+        for (unsigned i = 0; i < 2; ++i) {
+            lifted = i;
+            created = joined = denied = inside = let_go = called = 0;
+            refuse = allowed + 1;
+            assert(!hirsel_core_os_run(input, 0, scarce) && (created > allowed) == lifted && created == joined);
+        }
+    }
+    refuse = 3;
+    alarm(30);
+    for (unsigned i = 0; i < 32; ++i) {
+        created = joined = denied = inside = let_go = called = 0;
+        assert(!hirsel_core_os_run(input, 0, overtaken) && created == 2 && created == joined);
+    }
+    alarm(0);
+    refuse = 0;
+}
+
 static void refusals(void) {
     Word params[] = {9, 0, 12, 0, 23, 0};
     uint8_t initial = 2;
     Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12) | (1 << 23), [7]=(Word)params, [8]=3, [35]=4, [38]=4 + 1};
     width = 4;
-    early = 0;
-    assert(!pthread_barrier_init(&ready, NULL, width + 1));
-    refuse = 3;
-    refused(input, first_unit, "workers (4 requested): pthread_create 11\n");
-    assert(!pthread_barrier_destroy(&ready));
     refuse = 1;
+    refused(input, one_by_one, "workers (4 requested): pthread_create 11\n");
     refused(input, refused_unit, "workers (1 requested): pthread_create 11\n");
     input[35] = 1;
     refuse = 2;
@@ -2069,6 +2175,7 @@ int main(void) {
     foreign_calls();
     dedicated_wakes();
     quiet_runs();
+    shortages();
     refusals();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
