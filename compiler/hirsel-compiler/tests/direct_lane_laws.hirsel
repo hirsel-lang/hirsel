@@ -7184,3 +7184,642 @@ fn signed_results_keep_their_extension_into_the_next_operation() {
 fn unsigned_results_keep_their_extension_into_the_next_operation() {
     chained_operations_agree(["u8", "u16", "u32", "u64"])
 }
+
+// Quotient and remainder of the magnitudes, which no signed divide of the host takes part in.
+fn divided(is_signed: bool, a: u64, b: u64) -> (u64, u64, bool, bool) {
+    let (below, under) = (is_signed && a >> 63 == 1, is_signed && b >> 63 == 1)
+    let x = if below {
+        int.wrapping_neg(a)
+    } else {
+        a
+    }
+    let y = if under {
+        int.wrapping_neg(b)
+    } else {
+        b
+    }
+    (x / y, x % y, below, under)
+}
+
+// The language's value and status for a division, truncated or Euclidean.
+fn division_answer(ty: String, op: String, a: u64, b: u64) -> (u64, u64) {
+    if b == 0 {
+        return (0, ZERO_DIV)
+    }
+    let (q, r, below, under) = divided(signed(ty), a, b)
+    // A Euclidean remainder is never negative, so the quotient goes one further from zero.
+    let up = string.ends_with(op, "euclid") && below && r != 0
+    if string.starts_with(op, "rem") {
+        let left = if up && under {
+            int.wrapping_neg(b) - r
+        } else if up {
+            b - r
+        } else if below {
+            int.wrapping_neg(r)
+        } else {
+            r
+        }
+        return (left, 0)
+    }
+    let whole = if up {
+        q + 1
+    } else {
+        q
+    }
+    if below != under {
+        return (int.wrapping_neg(whole), 0)
+    }
+    if signed(ty) && whole >> (fact_bits(ty) - 1) != 0 {
+        return (0, OVER)
+    }
+    (whole, 0)
+}
+
+type Divider {
+    insns: List[x86_model.Insn],
+    starts: Map[u64, u64],
+    aside: Map[u64, Aside]
+}
+
+type Aside: plain =
+    Divided(is_signed: bool, wide: bool, by: u64)
+    | Pushed(u64)
+    | Popped(u64)
+    | Left
+    // A word of the frame, so far from rbp.
+    | Loaded(to: u64, at: u64)
+    | Stored(at: u64, from: u64)
+    | Filled(at: u64, word: u64)
+
+// The checker's own reading of the bytes gives a divide and the frame no meaning, so those are
+// kept aside.
+fn divider(code: List[u8]) -> Divider {
+    let mut rest = clone(code)
+    let mut aside: Map[u64, Aside] = map.new()
+    for i in decoded(code) {
+        let rex = if code[i.at] >> 4 == 4 {
+            code[i.at]
+        } else {
+            0u8
+        }
+        let k = if rex == 0 {
+            i.at
+        } else {
+            i.at + 1
+        }
+        let low: u64 = int.widen((code[k] & 7) | ((rex & 1) << 3))
+        let what = if code[k] == 0xF7 && (code[k + 1] >> 3) & 7 >= 6 {
+            let m = code[k + 1]
+            assert(m >> 6 == 3)
+            Divided(
+                is_signed: (m >> 3) & 7 == 7,
+                wide: rex & 8 != 0,
+                by: int.widen((m & 7) | ((rex & 1) << 3)),
+            )
+        } else if code[k] >> 3 == 10 {
+            Pushed(low)
+        } else if code[k] >> 3 == 11 {
+            Popped(low)
+        } else if code[k] == 0xC9 {
+            Left
+        } else if (code[k] == 0x89 || code[k] == 0x8B || code[k] == 0xC7)
+            && rex & 9 == 8
+            && code[k + 1] & 7 == 5
+            && (code[k + 1] >> 6 == 1 || code[k + 1] >> 6 == 2) {
+            let reg: u64 = int.widen(((code[k + 1] >> 3) & 7) | ((rex & 4) << 1))
+            let short = code[k + 1] >> 6 == 1
+            let far: i64 = if short {
+                int.widen(ir.word_le::[i8](code, k + 2))
+            } else {
+                int.widen(ir.word_le::[i32](code, k + 2))
+            }
+            let at = bits_of(far)
+            if code[k] == 0x89 {
+                Stored(at: at, from: reg)
+            } else if code[k] == 0x8B {
+                Loaded(to: reg, at: at)
+            } else {
+                Filled(at: at, word: bits_of(int.widen(ir.word_le::[i32](code, i.at + i.len - 4))))
+            }
+        } else {
+            continue
+        }
+        ir.map_insert(mut aside, i.at, what)
+        for at in i.at .. i.at + i.len {
+            rest[at] = 0x90
+        }
+    }
+    let insns = match x86_model.decode(rest) {
+        Ok(take insns) => insns,
+        Error(u) => {
+            let mut text = "no meaning for the bytes at \(u.at) of"
+            for b in code {
+                text = "\(text) \(b)"
+            }
+            fail(text)
+        }
+    }
+    let mut starts: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(insns) {
+        ir.map_insert(mut starts, insns[i].at, i)
+    }
+    Divider(insns: take insns, starts: take starts, aside: take aside)
+}
+
+type DivideFlags: plain {
+    carry: bool,
+    zero: bool,
+    sign: bool,
+    overflow: bool
+}
+
+fn divide_flags_hold(flags: Option[DivideFlags], cond: u8) -> bool {
+    let Some(f) = flags else {
+        fail("a condition on undefined flags")
+    }
+    let holds = match cond >> 1 {
+        0 => f.overflow,
+        1 => f.carry,
+        2 => f.zero,
+        3 => f.carry || f.zero,
+        4 => f.sign,
+        6 => f.sign != f.overflow,
+        7 => f.zero || f.sign != f.overflow,
+        _ => fail("unmodelled condition \(cond)"),
+    }
+    holds != (cond & 1 == 1)
+}
+
+// What the bytes leave in rax and rdx. Every register but the arguments starts negative at each
+// width, so a register the code forgot to write is seen.
+fn divider_leaves(d: Divider, args: List[u64]) -> (u64, u64) {
+    let mut regs: List[u64] = []
+    for r in 0u64 .. 16 {
+        list.push(mut regs, 0xdead_beef_f0f0_f0f0 | r)
+    }
+    for i in 0u64 .. list.len(args) {
+        regs[int.widen(machine.arg_reg(i))] = args[i]
+    }
+    // The frame, as words from address zero up.
+    let mut frame: List[u64] = []
+    list.fill(mut frame, 32, 0xabad_1dea)
+    regs[4] = 256
+    let mut flags: Option[DivideFlags] = None
+    let mut i = 0u64
+    for _ in 0u64 .. 400 {
+        let insn = d.insns[i]
+        i += 1
+        let what = ir.map_get(d.aside, insn.at)
+        if let Some(Pushed(r)) = what {
+            let v = regs[r]
+            regs[4] -= 8
+            frame[regs[4] / 8] = v
+            continue
+        }
+        if let Some(Popped(r)) = what {
+            regs[4] += 8
+            regs[r] = frame[regs[4] / 8 - 1]
+            continue
+        }
+        if let Some(Left) = what {
+            regs[4] = regs[5] + 8
+            regs[5] = frame[regs[4] / 8 - 1]
+            continue
+        }
+        if let Some(Stored(at: at, from: r)) = what {
+            frame[int.wrapping_add(regs[5], at) / 8] = regs[r]
+            continue
+        }
+        if let Some(Filled(at: at, word: word)) = what {
+            frame[int.wrapping_add(regs[5], at) / 8] = word
+            continue
+        }
+        if let Some(Loaded(to: r, at: at)) = what {
+            regs[r] = frame[int.wrapping_add(regs[5], at) / 8]
+            continue
+        }
+        if let Some(Divided(is_signed: is_signed, wide: wide, by: by)) = what {
+            let bits = if wide {
+                64u64
+            } else {
+                32
+            }
+            let kept = low_ones(bits)
+            let a = regs[0] & kept
+            let b = regs[by] & kept
+            let sign = is_signed && a >> (bits - 1) == 1
+            assert(
+                regs[2] & kept
+                    == (
+                        if sign {
+                            kept
+                        } else {
+                            0
+                        }
+                    ),
+                "the high half does not extend the dividend",
+            )
+            assert(b != 0, "a processor fault on zero")
+            let (x, y) = if is_signed {
+                (sign_of(a, bits), sign_of(b, bits))
+            } else {
+                (a, b)
+            }
+            let (q, r, below, under) = divided(is_signed, x, y)
+            assert(!is_signed || below != under || q >> (bits - 1) == 0, "a processor fault")
+            regs[0] = kept
+                & (
+                    if below != under {
+                        int.wrapping_neg(q)
+                    } else {
+                        q
+                    }
+                )
+            regs[2] = kept
+                & (
+                    if below {
+                        int.wrapping_neg(r)
+                    } else {
+                        r
+                    }
+                )
+            flags = None
+            continue
+        }
+        match insn.op {
+            x86_model.Return => return (regs[0], regs[2]),
+            x86_model.Nothing => {}
+            x86_model.Jump(cond: cond, to: to) => {
+                let taken = match cond {
+                    Some(c) => divide_flags_hold(flags, c),
+                    None => true,
+                }
+                if taken {
+                    i = option.unwrap(ir.map_get(d.starts, to))
+                }
+            }
+            x86_model.Alu(op: op, width: width, dst: dst, src: src) => {
+                let kept = low_ones(width)
+                let at: u64 = int.widen(dst)
+                let a = regs[at] & kept
+                let b = kept & divider_operand(regs, src)
+                let into = if op == 2 || op == 3 {
+                    divide_flags_hold(flags, 2)
+                } else {
+                    false
+                }
+                let more = if into {
+                    1u64
+                } else {
+                    0
+                }
+                let down = op == 3 || op == 5 || op == 7
+                let out = kept
+                    & match op {
+                        0 | 2 => int.wrapping_add(int.wrapping_add(a, b), more),
+                        3 | 5 | 7 => int.wrapping_sub(int.wrapping_sub(a, b), more),
+                        1 => a | b,
+                        6 => a ^ b,
+                        _ => a & b,
+                    }
+                let carry = if down {
+                    a < b || into && a == b
+                } else {
+                    (op == 0 || op == 2) && (out < a || into && out == a)
+                }
+                let turned = if down {
+                    (a ^ b) & (a ^ out)
+                } else if op == 0 || op == 2 {
+                    (a ^ out) & (b ^ out)
+                } else {
+                    0
+                }
+                flags = Some(DivideFlags(
+                    carry: carry,
+                    zero: out == 0,
+                    sign: out >> (width - 1) == 1,
+                    overflow: turned >> (width - 1) == 1,
+                ))
+                if op < 7 {
+                    divider_write(mut regs, dst, width, out)
+                }
+            }
+            x86_model.Move(width: width, dst: dst, src: src) => {
+                let value = divider_operand(regs, src)
+                divider_write(mut regs, dst, width, value)
+            }
+            x86_model.Address(width: width, dst: dst, base: base, index: index, offset: offset) => {
+                let mut sum = bits_of(offset)
+                if let Some(b) = base {
+                    sum = int.wrapping_add(sum, regs[int.widen(b)])
+                }
+                if let Some((x, by)) = index {
+                    sum = int.wrapping_add(sum, regs[int.widen(x)] << by)
+                }
+                divider_write(mut regs, dst, width, sum)
+            }
+            x86_model.Unary(op: op, width: width, dst: dst) => {
+                let kept = low_ones(width)
+                let at: u64 = int.widen(dst)
+                let a = regs[at] & kept
+                let out = kept
+                    & match op {
+                        0 => int.wrapping_add(a, 1),
+                        1 => int.wrapping_sub(a, 1),
+                        2 => ~a,
+                        _ => int.wrapping_neg(a),
+                    }
+                divider_write(mut regs, dst, width, out)
+                if op == 3 {
+                    flags = Some(DivideFlags(
+                        carry: a != 0,
+                        zero: out == 0,
+                        sign: out >> (width - 1) == 1,
+                        overflow: a == 1u64 << (width - 1),
+                    ))
+                } else if op < 2 {
+                    flags = None
+                }
+            }
+            x86_model.Shift(op: op, width: width, dst: dst, count: count) => {
+                let at: u64 = int.widen(dst)
+                let a = regs[at] & low_ones(width)
+                let by: u64 = match count {
+                    Some(n) => int.widen(n),
+                    None => regs[1] & (width - 1),
+                }
+                let out = match op {
+                    4 => a << by,
+                    5 => a >> by,
+                    7 => {
+                        let whole = sign_of(a, width)
+                        if whole >> 63 == 1 {
+                            ~(~whole >> by)
+                        } else {
+                            whole >> by
+                        }
+                    }
+                    _ => fail("unmodelled shift \(op)"),
+                }
+                divider_write(mut regs, dst, width, out)
+                flags = None
+            }
+            x86_model.Extend(signed: extends, width: width, dst: dst, src: src, from: from) => {
+                let low = regs[int.widen(src)] & low_ones(from)
+                let value = if extends {
+                    sign_of(low, from)
+                } else {
+                    low
+                }
+                divider_write(mut regs, dst, width, value)
+            }
+            x86_model.Set(cond: cond, dst: dst) => {
+                let value = if divide_flags_hold(flags, cond) {
+                    1u64
+                } else {
+                    0
+                }
+                divider_write(mut regs, dst, 8, value)
+            }
+            x86_model.Select(cond: cond, width: width, dst: dst, src: src) => {
+                let from = if divide_flags_hold(flags, cond) {
+                    src
+                } else {
+                    dst
+                }
+                let value = regs[int.widen(from)]
+                divider_write(mut regs, dst, width, value)
+            }
+            x86_model.Multiply(width: width, dst: dst, left: left, right: right) => {
+                let a = sign_of(regs[int.widen(left)] & low_ones(width), width)
+                let b = sign_of(divider_operand(regs, right) & low_ones(width), width)
+                let (high, low) = signed_product(a, b)
+                let out = sign_of(low & low_ones(width), width)
+                let over = out != low
+                    || high
+                        != (
+                            if low >> 63 == 1 {
+                                int.U64_MAX
+                            } else {
+                                0
+                            }
+                        )
+                divider_write(mut regs, dst, width, out)
+                // Only the carry and the overflow have a meaning after a multiplication.
+                flags = Some(DivideFlags(carry: over, zero: false, sign: false, overflow: over))
+            }
+            x86_model.MultiplyWide(signed: is_signed, width: width, src: src) => {
+                let kept = low_ones(width)
+                let (a, b) = (regs[0] & kept, regs[int.widen(src)] & kept)
+                let (high, low) = if is_signed {
+                    signed_product(sign_of(a, width), sign_of(b, width))
+                } else {
+                    int.mul_wide(a, b)
+                }
+                regs[0] = low & kept
+                regs[2] = if width == 64 {
+                    high
+                } else {
+                    low >> 32
+                }
+                flags = None
+            }
+            x86_model.SpreadSign(width: width) => {
+                regs[2] = if (regs[0] >> (width - 1)) & 1 == 1 {
+                    low_ones(width)
+                } else {
+                    0
+                }
+            }
+            x86_model.Locate(..)
+                | x86_model.SwapBytes(..)
+                | x86_model.Exchange(..)
+                | x86_model.Bit(..)
+                | x86_model.Scan(..)
+                | x86_model.SetCarry(..) => fail("unmodelled instruction at \(insn.at)"),
+        }
+    }
+    fail("the code did not return")
+}
+
+fn divider_operand(regs: List[u64], src: x86_model.Operand) -> u64 {
+    match src {
+        x86_model.Register(r) => regs[int.widen(r)],
+        x86_model.Immediate(n) => bits_of(n),
+    }
+}
+
+// Only a write of eight bits keeps the rest of the register.
+fn divider_write(mut regs: List[u64], dst: u8, width: u64, value: u64) {
+    let at: u64 = int.widen(dst)
+    let kept = low_ones(width)
+    regs[at] = if width == 8 {
+        (regs[at] & ~kept) | (value & kept)
+    } else {
+        value & kept
+    }
+}
+
+fn signed_product(a: u64, b: u64) -> (u64, u64) {
+    let (mut high, low) = int.mul_wide(a, b)
+    if a >> 63 == 1 {
+        high = int.wrapping_sub(high, b)
+    }
+    if b >> 63 == 1 {
+        high = int.wrapping_sub(high, a)
+    }
+    (high, low)
+}
+
+// A divide leaves its remainder in rdx, and an instruction after it may read it there instead of
+// where it was copied to. That holds on every path the encoder gives the divide.
+@test
+fn a_remainder_is_in_both_registers_after_every_divide() {
+    let rows: List[
+        (u64, u64),
+    ] = [(MIN, ALL), (int.wrapping_neg(7), ALL), (7, ALL), (int.wrapping_neg(7), 3), (7, 3)]
+    for narrow in [false, true] {
+        for to in [machine.RAX, machine.RSI, machine.R8] {
+            let kept = if narrow {
+                machine.Extend(dst: to, src: machine.RDX, width: 4, signed: true)
+            } else {
+                br_move(to, machine.RDX)
+            }
+            let d = divider(code_of(result
+                .unwrap(x86_64.encode(
+                word_sequence([
+                    br_move(machine.RAX, machine.RDI),
+                    br_move(machine.R10, machine.RSI),
+                    machine.Imm(dst: machine.R11, bits: ALL),
+                    machine.Cmp(left: machine.R10, right: machine.R11),
+                    machine.Imm(dst: machine.RDX, bits: 1),
+                    machine.Select(cond: machine.Equal, dst: machine.R10, src: machine.RDX),
+                    machine.Wide(op: machine.SDiv),
+                    kept,
+                    machine.Extend(dst: machine.RCX, src: machine.RDX, width: 4, signed: true),
+                    machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RCX, count: 8),
+                    br_move(machine.RAX, to),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RCX),
+                ]),
+                0,
+                0,
+            ))))
+            for (a, b) in rows {
+                let (r, _) = division_answer("i64", "rem", a, b)
+                let want = int.wrapping_add(r, r << 8)
+                let got = divider_leaves(d, [a, b]).0
+                assert(got == want, "\(signed_of(a)) % \(signed_of(b)) in \(to): \(signed_of(got))")
+            }
+        }
+    }
+}
+
+// Each operation alone and under the tests that read a remainder's sign and zero, by a divisor
+// that is an argument and by each constant one.
+fn divisions_agree(types: List[String]) {
+    for ty in types {
+        let top = low_ones(fact_bits(ty)) >> 1
+        let words: List[u64] = if signed(ty) {
+            [
+                int.wrapping_neg(top + 1),
+                int.wrapping_neg(top),
+                int.wrapping_neg(2),
+                ALL,
+                0,
+                1,
+                2,
+                top,
+            ]
+        } else {
+            [0, 1, 2, low_ones(fact_bits(ty)) - 1, low_ones(fact_bits(ty))]
+        }
+        let mut text = ""
+        let mut cases: List[(String, String, Option[u64])] = []
+        for op in ["div", "rem", "div_euclid", "rem_euclid"] {
+            for test in ["", " >= 0", " == 0"] {
+                let mut divisors: List[Option[u64]] = [None]
+                for w in words {
+                    if w != 0 {
+                        list.push(mut divisors, Some(w))
+                    }
+                }
+                for by in divisors {
+                    let b = match by {
+                        None => "b",
+                        Some(w) if signed(ty) => "(\(signed_of(w)))",
+                        Some(w) => "\(w)",
+                    }
+                    let value = match op {
+                        "div" => "a / \(b)",
+                        "rem" => "a % \(b)",
+                        _ => "int.\(op)(a, \(b))",
+                    }
+                    let out = if test == "" {
+                        ty
+                    } else {
+                        "bool"
+                    }
+                    let more = if by == None {
+                        ", b: \(ty)"
+                    } else {
+                        ""
+                    }
+                    text = "\(text)fn f\(list.len(cases))(a: \(ty)\(more)) -> \(out) { \(value)\(test) }\n"
+                    list.push(mut cases, (clone(op), clone(test), by))
+                }
+            }
+        }
+        let bodies = cost_bodies(text)
+        for i in 0u64 .. list.len(cases) {
+            let (op, test, by) = clone(cases[i])
+            let x86 = divider(code_of(result
+                .unwrap(native.compile_target(bodies[i], 0, member.X86_64Linux))))
+            let arm = clean([
+                result.unwrap(native.compile_target(bodies[i], 0, member.Aarch64Linux)),
+            ])
+            for a in words {
+                let mut run: List[u64] = clone(words)
+                if let Some(w) = by {
+                    run = [w]
+                }
+                for b in run {
+                    let (word, status) = division_answer(ty, op, a, b)
+                    let held = test == " == 0" && word == 0
+                        || test == " >= 0" && !(signed(ty) && word >> 63 == 1)
+                    let want = if test == "" || status != 0 {
+                        word
+                    } else if held {
+                        1
+                    } else {
+                        0
+                    }
+                    let args: List[u64] = if by == None {
+                        [a, b]
+                    } else {
+                        [a]
+                    }
+                    for (
+                        isa,
+                        got,
+                    ) in [("x86-64", divider_leaves(x86, args)), ("aarch64", arm_pair(arm, args))] {
+                        if got.1 != status || status == 0 && got.0 != want {
+                            fail(
+                                "\(isa) \(ty) \(op)\(test) of \(signed_of(a)), \(signed_of(b)), constant \(by != None): \(got.0) status \(got.1), not \(want) status \(status)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn signed_divisions_agree_with_the_language_in_the_bytes_of_both_machines() {
+    divisions_agree(["i8", "i16", "i32", "i64"])
+}
+
+@test
+fn unsigned_divisions_agree_with_the_language_in_the_bytes_of_both_machines() {
+    divisions_agree(["u8", "u16", "u32", "u64"])
+}
