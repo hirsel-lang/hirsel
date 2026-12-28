@@ -1,5 +1,6 @@
 // PACK-17: a program's adopted tables, their typed calls and their release.
 #include <assert.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -13,6 +14,17 @@ extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern void hirsel_core_release_bindings(Word, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
 
 typedef struct { Word base, id, tail[3]; } Table;
 typedef struct { Word identity[4], size, align, release; } Shape;
@@ -38,6 +50,7 @@ static Outcome io(Word ctx, uint8_t op, Word handle, Word operand) {
 static bool drop(Word ctx, Table *t, Word *cursor, Word *work) {
     assert(ctx && !*cursor && work && t->tail[2] == t->base + 9);
     dropped[t->id]++;
+    memset(t, 0xee, sizeof *t);
     return true;
 }
 
@@ -78,6 +91,61 @@ static Request request(Word *out, Word row, Word a, Word b) {
 static void balanced(Word ctx, Word before) {
     Word *payer = *(Word **)ctx;
     assert(payer[0] == before && !payer[1] && !hirsel_core_causes_take(ctx));
+}
+
+static Word entered;
+
+static uint8_t caller(Word ctx, Word *out, Word *input) {
+    Word got;
+    Request r = request(&got, 0, 0, 0);
+    for (Word n = 0; n < input[1]; n++) {
+        got = 777;
+        uint8_t status = io(ctx, 116, input[0], (Word)&r).status;
+        if (status) {
+            refused(ctx, status);
+            break;
+        }
+        assert(got == 6000);
+        if (!n) __atomic_fetch_add(&entered, 1, __ATOMIC_RELEASE);
+    }
+    *out = 0;
+    return 0;
+}
+
+static Word call_from_unit(Word ctx, Word handle, Word limit) {
+    static const Unit unit = {.bridge = caller, .layout = {{16, 8, 16, 0}, {8, 8, 8, 0}},
+                              .input = {16}, .output = {8}};
+    Word input[] = {handle, limit};
+    UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 4096, input, &unit, 0);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+static void join(Word ctx, Word task) {
+    Word result;
+    Join j = hirsel_core_join(ctx, task, &result, 0);
+    assert(!j.kind && !j.status && !j.causes);
+}
+
+// Units on other threads call a table over and over while it is released. No call may see a
+// dropped table, and every table is dropped once. Units that called a table and ended leave
+// nothing for its release to touch.
+static uint8_t released_elsewhere(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    dropped[6] = 0;
+    for (unsigned round = 0; round < 500; round++) {
+        Word table = adopt(ctx, 6, 6000), tasks[3];
+        for (unsigned i = 0; i < 3; i++) join(ctx, call_from_unit(ctx, table, 1));
+        entered = 0;
+        for (unsigned i = 0; i < 3; i++) tasks[i] = call_from_unit(ctx, table, UINTPTR_MAX);
+        while (__atomic_load_n(&entered, __ATOMIC_ACQUIRE) != 3) sched_yield();
+        assert(dropped[6] == round);
+        hirsel_core_release_bindings(ctx, table);
+        for (unsigned i = 0; i < 3; i++) join(ctx, tasks[i]);
+        assert(dropped[6] == round + 1);
+    }
+    return 0;
 }
 
 int main(void) {
@@ -146,5 +214,9 @@ int main(void) {
     assert(dropped[5] == 1);
     balanced(ctx, before);
     hirsel_core_context_free(ctx);
+
+    Word params[] = {9, 0};
+    Word input[40] = {1 << 20, [5] = 1 << 9, [7] = (Word)params, [8] = 1, [35] = 4};
+    assert(!hirsel_core_os_run(input, 0, released_elsewhere));
     return 0;
 }

@@ -1723,8 +1723,10 @@ calls refuse. The Execution runs the table's cleanup once, after the last call t
 entered it has returned, failed, been cancelled or faulted. An Execution that ends
 releases the tables it still holds in the same way. It may hold many adopted
 tables at once. Their directory is allocated at the first adoption and adds nothing
-to a dormant Place. A Runner call looks its handle up under the directory's lock and
-runs the dispatcher outside it.
+to a dormant Place. A task's first call to a table looks the handle up
+under the directory's lock and runs the dispatcher outside it. The task then keeps a claim
+on that table, and its next calls there take no lock. `release_bindings` withdraws every
+claim, so a claim keeps no released table alive.
 
 The launcher keeps a stop handle for each installed Place. For a dormant Place
 that handle names the dormant successor.

@@ -12,7 +12,21 @@ type AdoptedTable {
     // one to return releases it.
     calls: u64,
     closed: u64,
+    // Contexts that keep a claim on this table. Only the root lock's holder changes them.
+    holders: Inline[u64, 16],
 }
+
+// A context keeps a claim on the last table it called, so calling it again takes no lock
+// and searches no list. The claim is the table's address. Bit 0 is set while a call runs.
+// Bit 1 is set if the table closed during that call. Only the context makes a claim, and
+// a release withdraws it under the root lock. That prevents three interleavings:
+// - The context reads its claim, a release on another thread frees the table, and the
+//   context reads freed memory. Both change the claim word itself. If the call marks it
+//   first, the release leaves the table to that call. Otherwise the call finds no claim.
+// - A release frees the table while a claimed call runs. The release adds that call to
+//   `calls`, so the last call to return frees the table.
+// - A context ends, and a release then withdraws its claim in reused memory. `claim_end`
+//   takes the context out of `holders` before its memory is given back.
 
 // The type's identity, then the table's size, alignment and release entry.
 type TableShape { identity: Inline[u64, 4], size: u64, align: u64, release: u64 }
@@ -162,6 +176,59 @@ pub fn hirsel_core_adopt_bindings(ctx: u64, from: u64, at: u64) -> Pair noalloc 
     }
 }
 
+// The caller holds the root lock for both of these.
+@private_kernel
+fn withdraw_claims(p: u64) noalloc {
+    let table = rt.borrow_mut(AdoptedTable, p)
+    let mut slot = p + rt.offset_of(AdoptedTable, holders)
+    let end = p + bytes[AdoptedTable]
+    while slot != end {
+        let holder = rt.load64(slot)
+        if holder != 0 {
+            let claim = binding_claim(holder)
+            let mut old = rt.atomic_cas64(claim, p, 0, AcqRel)
+            while old != p {
+                if old != (p | 1) { stop(102) }
+                if rt.atomic_cas64(claim, p | 1, p | 3, AcqRel) == (p | 1) {
+                    table.calls = table.calls + 1
+                    old = p
+                } else {
+                    old = rt.atomic_cas64(claim, p, 0, AcqRel)
+                }
+            }
+            rt.store64(slot, 0)
+        }
+        slot = slot + 8
+    }
+}
+
+// The first place in `holders` that holds `context`, or zero.
+@private_kernel
+fn holder_slot(p: u64, context: u64) -> u64 noalloc {
+    let mut slot = p + rt.offset_of(AdoptedTable, holders)
+    let end = p + bytes[AdoptedTable]
+    while slot != end && rt.load64(slot) != context {
+        slot = slot + 8
+    }
+    if slot == end { 0 } else { slot }
+}
+
+@private_kernel
+fn claim_end(ctx: u64) noalloc {
+    let claim = binding_claim(ctx)
+    if rt.atomic_load64(claim, Acquire) != 0 {
+        let guard = rt.borrow(Context, ctx).root + rt.offset_of(Context, providers_lock)
+        lock(guard)
+        let p = rt.atomic_load64(claim, Acquire)
+        if (p & 1) != 0 { stop(102) }
+        if p != 0 {
+            rt.store64(holder_slot(p, ctx), 0)
+            rt.atomic_store64(claim, 0, Relaxed)
+        }
+        unlock(guard)
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_release_bindings(ctx: u64, handle: u64) noalloc {
     let root = binding_root(ctx)
@@ -173,6 +240,7 @@ pub fn hirsel_core_release_bindings(ctx: u64, handle: u64) noalloc {
         if p != 0 && (rt.load64(p) | rt.load64(p + 8) | rt.load64(p + 16) | rt.load64(p + 24)) != 0 {
             let table = rt.borrow_mut(AdoptedTable, p)
             table.closed = 1
+            withdraw_claims(p)
             idle = table.calls == 0
             if idle { table_unlink(root, p) }
         }
@@ -185,6 +253,7 @@ pub fn hirsel_core_release_bindings(ctx: u64, handle: u64) noalloc {
 @private_kernel
 fn drop_adopted_bindings(root: u64) noalloc {
     while rt.load64(binding_head(root)) != 0 {
+        claim_end(root)
         let p = rt.load64(binding_head(root))
         if rt.borrow(AdoptedTable, p).calls != 0 { stop(102) }
         rt.store64(binding_head(root), rt.borrow(AdoptedTable, p).next)
@@ -200,9 +269,27 @@ fn same_table(a: u64, b: u64) -> bool noalloc {
         && rt.load64(a + 24) == rt.load64(b + 24)
 }
 
-// Finds an open table of the stated type and counts the call, as one step.
+// Enters the claimed table again if it is the one named. The answer is the table with bit 0
+// set, or zero.
 @private_kernel
-fn table_enter(root: u64, handle: u64, identity: u64) -> u64 noalloc {
+fn claim_enter(ctx: u64, root: u64, handle: u64, identity: u64) -> u64 noalloc {
+    let claim = binding_claim(ctx)
+    let p = rt.atomic_load64(claim, Relaxed)
+    if p == 0 || (p & 1) != 0 || rt.atomic_cas64(claim, p, p | 1, Acquire) != p {
+        0
+    } else if rt.borrow(AdoptedTable, p).number == handle && same_table(p, identity) {
+        p | 1
+    } else {
+        table_leave(ctx, root, p | 1)
+        0
+    }
+}
+
+// Finds an open table of the stated type and counts the call, as one step. Bit 0 of the
+// answer says that the call is counted by the context's claim. A call inside a claimed call,
+// or one that finds no free place in `holders`, is counted in `calls`.
+@private_kernel
+fn table_enter(ctx: u64, root: u64, handle: u64, identity: u64) -> u64 noalloc {
     let guard = root + rt.offset_of(Context, providers_lock)
     lock(guard)
     let mut p = table_at(root, handle)
@@ -211,7 +298,17 @@ fn table_enter(root: u64, handle: u64, identity: u64) -> u64 noalloc {
         if table.closed != 0 || !same_table(p, identity) {
             p = 0
         } else {
-            table.calls = table.calls + 1
+            let claim = binding_claim(ctx)
+            let held = rt.atomic_load64(claim, Relaxed)
+            let slot = if (held & 1) != 0 { 0 } else { holder_slot(p, 0) }
+            if slot == 0 {
+                table.calls = table.calls + 1
+            } else {
+                if held != 0 { rt.store64(holder_slot(held, ctx), 0) }
+                rt.store64(slot, ctx)
+                p = p | 1
+                rt.atomic_store64(claim, p, Relaxed)
+            }
         }
     }
     unlock(guard)
@@ -219,15 +316,21 @@ fn table_enter(root: u64, handle: u64, identity: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn table_leave(ctx: u64, root: u64, p: u64) noalloc {
-    let guard = root + rt.offset_of(Context, providers_lock)
-    lock(guard)
-    let table = rt.borrow_mut(AdoptedTable, p)
-    table.calls = table.calls - 1
-    let last = table.closed != 0 && table.calls == 0
-    if last { table_unlink(root, p) }
-    unlock(guard)
-    if last { table_free(ctx, p) }
+fn table_leave(ctx: u64, root: u64, entered: u64) noalloc {
+    let claim = binding_claim(ctx)
+    let claimed = (entered & 1) != 0
+    if !claimed || rt.atomic_cas64(claim, entered, entered - 1, Release) != entered {
+        if claimed { rt.atomic_store64(claim, 0, Relaxed) }
+        let p = entered & ~1
+        let guard = root + rt.offset_of(Context, providers_lock)
+        lock(guard)
+        let table = rt.borrow_mut(AdoptedTable, p)
+        table.calls = table.calls - 1
+        let last = table.closed != 0 && table.calls == 0
+        if last { table_unlink(root, p) }
+        unlock(guard)
+        if last { table_free(ctx, p) }
+    }
 }
 
 @private_kernel
@@ -235,18 +338,19 @@ fn binding_invoke(ctx: u64, handle: u64, at: u64) -> u8 noalloc {
     let root = binding_root(ctx)
     let code = rt.stack_alloc(8, 8)
     rt.store64(code, if at == 0 { 0 } else { binding_code(rt.borrow(RowRequest, at).dispatcher) })
-    let p = if root == 0 || rt.load64(code) == 0 {
-        0
-    } else {
-        table_enter(root, handle, at + rt.offset_of(RowRequest, identity))
+    let mut entered = 0
+    if root != 0 && rt.load64(code) != 0 {
+        let identity = at + rt.offset_of(RowRequest, identity)
+        entered = claim_enter(ctx, root, handle, identity)
+        if entered == 0 { entered = table_enter(ctx, root, handle, identity) }
     }
-    if p == 0 {
+    if entered == 0 {
         binding_missing(ctx)
     } else {
         let request = rt.borrow(RowRequest, at)
-        let data = rt.borrow(AdoptedTable, p).data
+        let data = rt.borrow(AdoptedTable, entered & ~1).data
         let status = rt.borrow(RowDispatcher, code).run(ctx, request.out, data, request.row, request.a, request.b)
-        table_leave(ctx, root, p)
+        table_leave(ctx, root, entered)
         status
     }
 }
