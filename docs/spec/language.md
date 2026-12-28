@@ -1207,10 +1207,14 @@ Every function that makes an `Arc`, an `Rc`, a `Cell` or a `Log` is listed, so a
 never holds one and no constant runs a function that takes one. A run may compute with vectors, but
 its value holds none: only a manifest constant may hold a vector (**Vectors in constants**, below).
 
-These expressions refuse a constant too: a `region` block, and a `match` on a string or byte string
-literal. So does building a resource: a constant runs no finalizer, so reaching the constructor of
-a resource type refuses it, wherever the constructor is, and the refusal names the type and the
-chain of calls.
+A `region` block refuses a constant too. So does building a resource: a constant runs no finalizer,
+so reaching the constructor of a resource type refuses it, wherever the constructor is. The refusal
+names the type and the chain of calls, or, when core builds the resource, the core function that
+code outside core called. So does a call to a function with a `mut` parameter whose type is a
+vector ([SEM-11](semantics.md#sem-11-vectors)), and the refusal names that function.
+
+`list.lanes` runs over `Bytes`, and is refused, as listed, over a list of wider elements. So is
+`list.set_lanes`, which is not listed because it runs over `Bytes`.
 
 The functions, by module:
 
@@ -1224,7 +1228,6 @@ The functions, by module:
 - `compiler`: `export_abi`;
 - `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
 - `core_ryu`: `shortest64`, `shortest32`, `decimal_quotient`, `parse_factor`, `decimal_power`;
-- `ed25519`: `verify`;
 - `hashbank`: `draft`, `seal`, `patch`;
 - `host`: `component`;
 - `inline`: `lanes`;
@@ -1232,14 +1235,10 @@ The functions, by module:
 - `log`: `new`;
 - `mldsa65`: `verify`;
 - `mlkem`: `public_from_bytes`;
-- `p256`: `verify`, `verify_der`, `verify_der_sha384`, `verify_der_sha512`;
-- `p384`: `verify`, `verify_der`, `verify_der_sha256`, `verify_der_sha512`;
 - `places`: `link_bytes`, `pending_calls`;
 - `posted`: `new`;
 - `prof`: `enabled`, `word`, `mark`, `link`, `unit_state`, `count`, `memory_point`, `memory_cache`;
 - `rc`: `new`;
-- `rsa`: `verify_pkcs1_sha256`, `verify_pkcs1_sha384`, `verify_pkcs1_sha512`, `verify_pss_sha256`,
-  `verify_pss_sha384`, `verify_pss_sha512`;
 - `runtime`: `measured_steps`;
 - `shared`: `new`;
 - `simd`: `madd_saturating_u8_i8`, `sad_u8`;
@@ -1251,19 +1250,18 @@ The functions, by module:
 - `String` or `FrozenBytes`;
 - a tuple, an `Inline` array, or a record that is neither a resource nor scoped, whose every
   part has a static type;
-- a type with cases that is plain ([OWN-1](ownership.md#own-1-representation-is-declared-once)),
-  whose every field has a static type.
+- a type with cases, `Option` and `Result` included, whose every field has a static type, as in
+  `Option[String]`.
 
 A vector ([SEM-11](semantics.md#sem-11-vectors)) is no static type of its own, but a tuple, a
-record, an `Inline` array or a plain type with cases may have vectors among its parts, under the
-rules of **Vectors in constants** below. Any
-other type is refused here, at the type, and the refusal names the part that is not static: a
-function value (an `fn` type or `StaticFn`), a `List`, a `Map`, a view, an `Option[String]` and
-any other type with cases that owns storage. `Bytes` is a `List[u8]`, and no `List` is static
-([core](core.md)), so the static byte type is `FrozenBytes`. The initialiser may build `List`,
-`Map` and `String` values while it runs. Of the storage they own, only the bytes of each
-`String` and `FrozenBytes` in the value survive. No constant,
-computed or manifest, has a type that holds a capability at any depth, such as
+record, an `Inline` array or a type with cases may have vectors among its parts, under the rules of
+**Vectors in constants** below. Any other type is refused here, at the type, and the refusal names
+the part that is not static: a function value (an `fn` type or `StaticFn`), a `List`, a `Map`, a
+view or a resource. A type with cases is refused for a field of any case, whichever case the value
+is. `Bytes` is a `List[u8]`, and no `List` is static ([core](core.md)), so the static byte type is
+`FrozenBytes`. The initialiser may build `List`, `Map` and `String` values while it runs. Of the
+storage they own, only the bytes of each `String` and `FrozenBytes` in the value survive. No
+constant, computed or manifest, has a type that holds a capability at any depth, such as
 `Option[Dir]` or `(u64, Clock)`: it is refused at the type as
 [CAP-1](capabilities.md#cap-1-authority-is-explicit), before its initialiser is checked.
 
@@ -1411,8 +1409,8 @@ const HEADERS: Inline[Header, 2] = build_headers()        // each name and prefi
 fn limit(i: u64) -> u64 noalloc { HEADERS[i].limit }      // reads one row in place
 ```
 ```hirsel
-fn none() -> Option[String] { None }
-const NOTE: Option[String] = none()                       // refused: LANG-20, `Option[String]` is not static
+fn note(n: u64) -> Option[String] { if n == 0 { None } else { Some("note \(n)") } }
+const NOTE: Option[String] = note(7)                      // reads as Some("note 7"), static
 ```
 ```hirsel
 fn raw() -> Bytes { list.new() }
