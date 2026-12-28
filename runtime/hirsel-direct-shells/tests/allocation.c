@@ -4,11 +4,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #ifdef __x86_64__
 #include "held.c"
@@ -2138,6 +2140,96 @@ static uint8_t latest_versions_outlive_their_reads(Context *ctx, const HirselCor
     return 0;
 }
 
+// Counts below come from single steps, which ThreadSanitizer's own handling would add to.
+#if defined __x86_64__ && !defined NO_EMITTERS && !defined __SANITIZE_THREAD__
+#define COUNTS_ATOMICS
+static volatile size_t atomics;
+
+// An int3 turns the trap flag over. While it is up, this runs before each instruction and
+// counts those that take a line from the other cores: a lock prefix or an exchange with memory.
+static void step(int signal, siginfo_t *info, void *context) {
+    (void)signal;
+    greg_t *regs = ((ucontext_t *)context)->uc_mcontext.gregs;
+    if (info->si_code != TRAP_TRACE) { regs[REG_EFL] ^= 0x100; return; }
+    const unsigned char *at = (const unsigned char *)regs[REG_RIP];
+    bool lock = false;
+    for (; *at == 0xf0 || *at == 0x66 || (*at & 0xfe) == 0x64 || (*at & 0xfe) == 0xf2; ++at) lock |= *at == 0xf0;
+    if (*at >> 4 == 4) ++at;
+    if (lock || ((*at & 0xfe) == 0x86 && at[1] < 0xc0)) ++atomics;
+}
+
+// Blocks of SIZE bytes in batches that span full slabs, whose returns are the dearest.
+enum { TOGETHER = 160, UNPAID = 3 * TOGETHER };
+struct Release { uint64_t *node; size_t atomics; };
+
+static void *release_node(void *arg) {
+    struct Release *r = arg;
+    Context *ctx = block_context(65536);
+    hirsel_core_task_bind(ctx);
+    hirsel_core_free(allocate(ctx), SIZE);
+    atomics = 0;
+    __asm__ volatile("int3");
+    hirsel_core_shared_release(ctx, r->node);
+    __asm__ volatile("int3");
+    r->atomics = atomics;
+    hirsel_core_context_free(ctx);
+    return NULL;
+}
+
+static void *batch_ends[2];
+
+// Blocks that go back together share their atomic instructions, whether another unit drops the
+// value that owns them or their own unit drops blocks that nobody pays for. Each payer still
+// gets exactly what its blocks cost.
+static uint8_t batches_share_their_atomics(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
+    (void)config, (void)out;
+    enum { LIMIT = 1UL << 16 };
+    struct sigaction count = {.sa_sigaction = step, .sa_flags = SA_SIGINFO}, before;
+    assert(!sigaction(SIGTRAP, &count, &before));
+    uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    static uint64_t value[TOGETHER][3], rows[TOGETHER][4];
+    for (size_t i = 0; i < TOGETHER; ++i) {
+        if (i == TOGETHER / 2) assert(hirsel_core_limit_enter(ctx, LIMIT).pointer);
+        value[i][0] = (uintptr_t)allocate(ctx);
+        value[i][1] = value[i][2] = SIZE;
+        rows[i][0] = i * sizeof *value;
+        rows[i][3] = 1;
+    }
+    batch_ends[0] = (void *)value[0][0];
+    batch_ends[1] = (void *)value[TOGETHER - 1][0];
+    mark_block(batch_ends[0]);
+    mark_block(batch_ends[1]);
+    const uint64_t cross[5] = {sizeof value, (uintptr_t)rows, TOGETHER};
+    struct Release r = {hirsel_core_shared_new(ctx, value, cross, sizeof value).node, 0};
+    assert(r.node);
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, release_node, &r));
+    assert(!pthread_join(thread, NULL));
+    if (r.atomics * 2 >= TOGETHER)
+        fprintf(stderr, "%zu atomics return %d blocks to another unit\n", r.atomics, TOGETHER);
+    assert(r.atomics && r.atomics * 2 < TOGETHER);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, LIMIT);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, room);
+
+    static void *unpaid[UNPAID];
+    for (size_t i = 0; i < UNPAID; ++i) assert((unpaid[i] = hirsel_core_alloc_admitted(ctx, NULL, SIZE, 8, 0)));
+    atomics = 0;
+    __asm__ volatile("int3");
+    for (size_t i = 0; i < TOGETHER; ++i)
+        if (!hirsel_core_free_small(ctx, unpaid[i], 0)) hirsel_core_free_miss(ctx, unpaid[i], 0);
+    __asm__ volatile("int3");
+    if (atomics * 2 >= TOGETHER)
+        fprintf(stderr, "%zu atomics return %d unpaid blocks to their unit\n", atomics, TOGETHER);
+    assert(atomics * 2 < TOGETHER);
+    for (size_t i = TOGETHER; i < UNPAID; ++i) hirsel_core_free(unpaid[i], 0);
+    assert_room(ctx, room);
+    assert(!sigaction(SIGTRAP, &before, NULL));
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -2168,6 +2260,10 @@ int main(int argc, char **argv) {
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, blocks_in_a_run));
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, counts_leave_payload_lines));
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, latest_versions_outlive_their_reads));
+#ifdef COUNTS_ATOMICS
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, batches_share_their_atomics));
+    assert(!block_held(batch_ends[0]) && !block_held(batch_ends[1]));
+#endif
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
     verify_isolations(ctx);
