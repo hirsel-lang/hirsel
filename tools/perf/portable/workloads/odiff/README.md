@@ -1,10 +1,11 @@
 # Image comparison
 
 `bash hirsel-perf/run --rows odiff` measures
-[image_diff and image_core](https://github.com/hirsel-lang/codecs/tree/849415eaf3ffc70cd7651cdc8a0d63bfab8b8c80)
+[image_diff](https://github.com/hirsel-lang/codecs/tree/63e68889c9e20aad1fb282e1b3bacef1b833d1a2/image_diff)
+and [image_core](https://github.com/hirsel-lang/codecs/tree/849415eaf3ffc70cd7651cdc8a0d63bfab8b8c80/image_core)
 against [odiff](https://github.com/dmtrKovalenko/odiff/tree/1fccc46a5d7672df967971b98b3aae47cb0bd67a).
 Use `--rows odiff/edges-aa-mask` for one row. The independent workspace
-keeps both image packages at the same revision.
+pins both packages independently of the JPEG workload.
 
 ## Setup
 
