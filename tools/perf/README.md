@@ -123,16 +123,16 @@ The longest waiting portable row goes to the emptiest eligible measurement box, 
 ties by load per CPU. The miner prefers the PMU boxes for timings and the least loaded
 eligible general box with the same kit for preparation. It streams the prepared tree
 between them, rechecking reservations and kit revisions. A single eligible host can do both.
-A reservation or failed timing lock returns the affected row to the queue. A retry shares
-the row's original deadline. When no eligible host answers, the queue waits one second
+A reservation or failed timing lock returns the affected row to the queue, up to four times,
+and each attempt has the row's whole time limit. When no eligible host answers, the queue waits one second
 between probes and retries up to four times. Product rows run on general boxes.
 
 Every other row waits up to 35 minutes for a PMU box that is reserved when no other PMU box is
 open. While a row is timed on a PMU box, the miner holds the box in `tools/pick-box.reserved` under
 an owner that starts with `hirsel-perf-mine:`, so no other work starts there. The hold covers one row
-and lasts at most 30 minutes. It starts after preparation, and the row waits up to 10 minutes for the
-work already on the box to end. A saved receipt whose cycles were withheld on another box is measured
-again when a PMU box is open.
+and lasts at most 30 minutes. It starts after preparation. The row waits up to an hour while someone
+else holds the box, then up to 10 minutes for the work already on it to end. A saved receipt whose
+cycles were withheld for load is measured again when a PMU box is open.
 
 Cycles count when programs other than the row used at most 1 CPU, on average, while it ran. The
 load average does not serve here, because the row itself raises it. Each timed row runs in a systemd
