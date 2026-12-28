@@ -997,10 +997,12 @@ fn emit_masked_shift(mut a: Asm, t: MaskedShift, v3: bool) -> Result[(), EncodeF
 
 // An answer that is the carry, added to or taken from a word: `dst` = `src` plus or minus the
 // carry, and minus `right` too when a subtraction came between. It stands for the ops before
-// `end`, but for the moves in `moves`, and leaves other words in the registers `dead`.
+// `end`, but for the moves in `moves`, and leaves other words in the registers `dead`. The
+// answer is one where there is no carry when it is `inverted`.
 type CarryIn {
     end: u64,
     sub: bool,
+    inverted: bool,
     dst: u8,
     src: u8,
     right: Option[u8],
@@ -1011,12 +1013,13 @@ type CarryIn {
 }
 
 fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
-    let machine.SetBit(cond: machine.Below, dst: t) = ops[j] else {
+    let machine.SetBit(cond: cond, dst: t) = ops[j] else {
         return None
     }
-    if t >= 16 {
+    if t >= 16 || cond != machine.Below && cond != machine.AboveEq {
         return None
     }
+    let inverted = cond == machine.AboveEq
     let mut low = reg_bit(t)
     let mut carry = if bits_clear(p, ops, j, t, ~1u64) {
         reg_bit(t)
@@ -1084,6 +1087,7 @@ fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
             return Some(CarryIn(
                 end: at + 1,
                 sub: false,
+                inverted: inverted,
                 dst: d,
                 src: x,
                 right: None,
@@ -1107,6 +1111,7 @@ fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
             return Some(CarryIn(
                 end: at + 1,
                 sub: false,
+                inverted: inverted,
                 dst: d,
                 src: s,
                 right: None,
@@ -1130,6 +1135,7 @@ fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
                 return Some(CarryIn(
                     end: at + 1,
                     sub: true,
+                    inverted: inverted,
                     dst: from,
                     src: from,
                     right: Some(right),
@@ -1141,6 +1147,7 @@ fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
             return Some(CarryIn(
                 end: at + 1,
                 sub: sub,
+                inverted: inverted,
                 dst: d,
                 src: d,
                 right: None,
@@ -1149,7 +1156,7 @@ fn carry_in(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[CarryIn] {
                 dead: dead,
             ))
         }
-        if !sub || taken != None || low & reg_bit(s) != 0 {
+        if inverted || !sub || taken != None || low & reg_bit(s) != 0 {
             return None
         }
         taken = Some((d, s))
@@ -1170,15 +1177,20 @@ fn emit_carry_in(mut a: Asm, t: CarryIn) -> Result[(), EncodeFault] {
     if let Some(r) = t.right {
         reg_op(mut a, 0x1B, t.dst, r)?
     } else {
+        // Adding the opposite of a carry is taking away minus one and the carry.
         adjust(
             mut a,
             t.dst,
-            if t.sub {
+            if t.sub != t.inverted {
                 3
             } else {
                 2
             },
-            0,
+            if t.inverted {
+                -1
+            } else {
+                0
+            },
         )?
     }
     for k in t.before .. list.len(t.moves) {
@@ -3236,6 +3248,173 @@ fn summed(ops: List[machine.Op], j: u64, d: u8) -> bool {
         }
     }
     false
+}
+
+// Make every reader of the comparison at `at` ask for the carry in its place. `flipped` is for
+// a comparison with the sum on its right. False, with nothing changed, when a reader needs more.
+fn read_carry(mut ops: List[machine.Op], at: u64, flipped: bool) -> bool {
+    let (below, above) = if flipped {
+        (machine.Above, machine.BelowEq)
+    } else {
+        (machine.Below, machine.AboveEq)
+    }
+    let mut end = at + 1
+    let mut readers = 0u64
+    while end < list.len(ops) && !clobbers_flags(ops[end]) {
+        if let Some(c) = flags_read(ops[end]) {
+            if c != below && c != above {
+                return false
+            }
+            readers += 1
+        }
+        end += 1
+    }
+    if readers == 0 || live_past_shift(ops, end) {
+        return false
+    }
+    for k in at + 1 .. end {
+        let Some(c) = flags_read(ops[k]) else {
+            continue
+        }
+        let cond = if c == below {
+            machine.Below
+        } else {
+            machine.AboveEq
+        }
+        if let machine.Branch(to: to, ..) = ops[k] {
+            ops[k] = machine.Branch(cond: cond, to: to)
+        } else if let machine.Select(dst: d, src: s, ..) = ops[k] {
+            ops[k] = machine.Select(cond: cond, dst: d, src: s)
+        } else if let machine.SetBit(dst: d, ..) = ops[k] {
+            ops[k] = machine.SetBit(cond: cond, dst: d)
+        }
+    }
+    true
+}
+
+// The registers that hold what `d` held before op `j` changed it.
+fn copies_before(ops: List[machine.Op], j: u64, d: u8) -> u64 {
+    let mut found = 0u64
+    let mut written = reg_bit(d)
+    let mut k = j
+    for _ in 0u64 .. 8 {
+        if k == 0 {
+            break
+        }
+        k -= 1
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.Imm(dst: r, ..) = ops[k] {
+            if r == d {
+                break
+            }
+            written = written | reg_bit(r)
+            continue
+        }
+        let Some((to, from)) = word_move(ops, k) else {
+            break
+        }
+        if to == d {
+            return found | (reg_bit(from) & ~written)
+        }
+        if from == d {
+            found = found | (reg_bit(to) & ~written)
+        }
+        written = written | reg_bit(to)
+    }
+    found
+}
+
+// A sum below one of its addends has carried, and a product whose high word is not zero has
+// overflowed. The add and the multiply leave both in the carry flag, so a comparison that asks
+// again goes when nothing between them changes the flags.
+fn ask_carries(p: machine.Plan, mut ops: List[machine.Op]) -> bool {
+    let mut changed = false
+    for j in 0u64 .. list.len(ops) {
+        // The registers that hold the answer's word, and those that hold an addend.
+        let mut word = 0u64
+        let mut addends = 0u64
+        let mut added: Option[i32] = None
+        if let machine.Arith(op: machine.Add, dst: d, src: s) = ops[j] && d < 16 && s < 16 {
+            word = reg_bit(d)
+            addends = (copies_before(ops, j, d) | reg_bit(s)) & ~reg_bit(d)
+        } else if let machine.ArithImm(op: machine.Add, dst: d, imm: n) = ops[j] && d < 16 {
+            word = reg_bit(d)
+            addends = copies_before(ops, j, d)
+            added = Some(n)
+        } else if let machine.Wide(op: machine.UMul) = ops[j] {
+            word = reg_bit(machine.RDX)
+        } else {
+            continue
+        }
+        let product = if let machine.Wide(..) = ops[j] {
+            true
+        } else {
+            false
+        }
+        for k in j + 1 .. list.len(ops) {
+            if silent(ops[k]) {
+                continue
+            }
+            if let Some((to, from)) = word_move(ops, k) {
+                let bit = reg_bit(to)
+                word = if word & reg_bit(from) != 0 {
+                    word | bit
+                } else {
+                    word & ~bit
+                }
+                addends = if addends & reg_bit(from) != 0 {
+                    addends | bit
+                } else {
+                    addends & ~bit
+                }
+                continue
+            }
+            if let machine.Move(..) | machine.Imm(..) | machine.Select(..) = ops[k] {
+                let written = writes_of(p, ops, k)
+                word = word & ~written
+                addends = addends & ~written
+                continue
+            }
+            let answered = if let machine.Test(r)
+                | machine.CmpImm(left: r, imm: 0) = ops[k] && product && r < 16 {
+                word & reg_bit(r) != 0 && rewrite_bool_flags(mut ops, k, machine.Below)
+            } else if let machine.Cmp(left: l, right: r) = ops[k] && !product && l < 16 && r < 16 {
+                if word & reg_bit(l) != 0 && addends & reg_bit(r) != 0 {
+                    read_carry(mut ops, k, false)
+                } else if addends & reg_bit(l) != 0 && word & reg_bit(r) != 0 {
+                    read_carry(mut ops, k, true)
+                } else {
+                    false
+                }
+            } else if let machine.CmpImm(left: l, imm: n) = ops[k] && l < 16 && added == Some(n) {
+                word & reg_bit(l) != 0 && read_carry(mut ops, k, false)
+            } else {
+                false
+            }
+            if answered {
+                ops[k] = machine.Term
+                changed = true
+            }
+            break
+        }
+    }
+    changed
+}
+
+fn reuse_carry_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & (ADDRESS_FORM | WIDE_PRODUCT) == 0 {
+            continue
+        }
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        if ask_carries(p, mut ops) {
+            remove_terms(mut ops)
+            list.clear(mut ins)
+        }
+        p.blocks[i].ops = take ops
+    }
 }
 
 // Limb arithmetic spells each carry as a comparison and adds the empty one that starts a
