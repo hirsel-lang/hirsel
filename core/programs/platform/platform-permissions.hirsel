@@ -35,11 +35,12 @@ fn checked_offers(plan: operator.DeploymentPlan, install: operator.InstallPlan) 
     matched == list.len(install.permissions)
 }
 
-fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer], Refused] waits {
+/// The approval of an App whose installation this Catalog owns.
+fn owned_installation(h: Host, name: String) -> Result[Option[HeldInstallation], Refused] waits {
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let Some(owner) = st(store.get(rd, snap, h.t.install_members, name))? else {
-        return Ok(list.new())
+        return Ok(None)
     }
     let head = st(store.get(rd, snap, h.t.deployment_heads, "app-\(owner:x)"))?
         ?=> |_| Missing("installation head")
@@ -48,10 +49,13 @@ fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer]
     let Some(state) = view deployment.installation else {
         return Error(Missing("installation"))
     }
-    for member in state.plan.members {
-        if name == "\(deployment.name)-\(member)" {
-            return Ok(member_offers(state.plan, member))
-        }
+    let key = string.slice(name, string.byte_len(deployment.name) + 1, string.byte_len(name))
+    if list.contains(state.plan.members, key) {
+        return Ok(Some(HeldInstallation(
+            member: clone(key),
+            revision: clone(head),
+            plan: member_plan(state.plan, key),
+        )))
     }
     let leaving = leaving_member(h, deployment, name)
         ?=> |e| match take e {
@@ -62,16 +66,30 @@ fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer]
                 | DeploymentWait(_)
                 | DeploymentRegistration(..) => Missing("installed member"),
         }
-    if let Some(serving) = leaving {
-        let old = st(store.get(rd, snap, h.t.deployment_revisions, serving.revision))?
-            ?=> |_| Missing("installation revision")
-        let Some(approval) = view old.installation else {
-            return Error(Missing("installation"))
-        }
-        let key = string.slice(name, string.byte_len(deployment.name) + 1, string.byte_len(name))
-        return Ok(member_offers(approval.plan, key))
+    let Some(serving) = leaving else {
+        return Error(Denied("member missing from installation"))
     }
-    Error(Denied("member missing from installation"))
+    let old = st(store.get(rd, snap, h.t.deployment_revisions, serving.revision))?
+        ?=> |_| Missing("installation revision")
+    let Some(approval) = view old.installation else {
+        return Error(Missing("installation"))
+    }
+    Ok(Some(HeldInstallation(
+        member: clone(key),
+        revision: clone(serving.revision),
+        plan: member_plan(approval.plan, key),
+    )))
+}
+
+fn approved_offers(h: Host, name: String) -> Result[List[runner.PermissionOffer], Refused] waits {
+    let found = match owned_installation(h, name)? {
+        Some(take owned) => Some(take owned),
+        None => held_installation(h, name)?,
+    }
+    match found {
+        Some(approval) => Ok(clone(approval.plan.permissions)),
+        None => Ok(list.new()),
+    }
 }
 
 fn bind_permissions(
@@ -82,7 +100,16 @@ fn bind_permissions(
     n_place: u64,
     release: Bytes,
 ) -> Result[Option[runner.PermissionProjection], Refused] waits {
-    let offers = approved_offers(h, name)?
+    bind_offers(approved_offers(h, name)?, description, executable, n_place, release)
+}
+
+fn bind_offers(
+    offers: List[runner.PermissionOffer],
+    description: runner.Describe,
+    executable: Bytes,
+    n_place: u64,
+    release: Bytes,
+) -> Result[Option[runner.PermissionProjection], Refused] {
     if list.len(offers) == 0 {
         return Ok(None)
     }
@@ -324,6 +351,12 @@ fn members_serve(h: Host, members: List[ServingMember]) -> Result[bool, Deployme
             || !deployment_member_serves(h, member.request, row)? {
             return Ok(false)
         }
+        if let Some(app) = held_elsewhere(h, row.name) {
+            if app.health != ServingHealth && app.health != ColdHealth {
+                return Ok(false)
+            }
+            continue
+        }
         let Some(g) = group_row(h, row.name) ?=> |e| DeploymentStore(take e) else {
             return Ok(false)
         }
@@ -493,6 +526,18 @@ fn member_hold(h: Host, serving: ServingMember) -> Result[AppHold, DeploymentErr
     if option.is_none(member.candidate.selection) {
         return Ok(StoppedHold(UnfinishedStop))
     }
+    if let Some(app) = held_elsewhere(h, member.name) {
+        return Ok(
+            match app.health {
+                ServingHealth | ColdHealth => ReadyHold,
+                FailedHealth => StoppedHold(FailedStop(option.unwrap_or(
+                    clone(app.failure),
+                    "it did not start on its host",
+                ))),
+                StartingHealth | UnknownHealth => MovingHold,
+            },
+        )
+    }
     group_hold(h, member.name, member.candidate.selection)
 }
 
@@ -533,7 +578,7 @@ fn app_member(
     let Some(
         head,
     ) = deployment_get(h, h.t.installations, install_key(wait.tenant, wait.alias))? else {
-        return Ok(AppUnknownInstallation)
+        return held_member(mut h, wait, now, mut out)
     }
     let revision = deployment_current(h, head)?
     let Some(saved) = view revision.installation else {
@@ -564,6 +609,15 @@ fn app_member(
         }
     }
     if let Some(name) = view root {
+        if let Some(app) = held_elsewhere(h, name) {
+            return Ok(AppElsewhere(
+                if app.node == 0 {
+                    None
+                } else {
+                    Some(app.node)
+                },
+            ))
+        }
         let by = deployment_get(h, h.t.deployment_heads, owner.name)? ?=> |_| DeploymentUnknown
         let Some(needed) = needed_members(h, by, owner, name)? else {
             return Ok(AppStopped(
@@ -611,42 +665,48 @@ fn app_member(
         }
     }
     for name in cold {
-        let Error(why) = wake_cause(mut h, name, Operator, now, mut out) else {
-            moving = true
-            continue
+        if let Some(why) = wake_member(mut h, name, now, mut out) {
+            return Ok(AppStopped(clone(name), take why))
         }
-        match why {
-            Busy(_) | QuotaBusy(..) => {
-                moving = true
-            },
-            Full(_)
-                | Invalid(_)
-                | Unknown
-                | Exists
-                | Retiring
-                | Missing(_)
-                | Denied(_)
-                | Store(_)
-                | FrontConfig(_)
-                | WrongIncarnation(_)
-                | Stale(_)
-                | Place(_)
-                | NoCredentials => return Ok(AppStopped(
-                clone(name),
-                RefusedStop(refused_text(why)),
-            )),
-        }
+        moving = true
     }
     Ok(
         if moving {
             AppStarting
         } else {
-            AppStopped(
-                take own,
-                RefusedStop("it serves other permissions than the installation approved"),
-            )
+            AppStopped(take own, RefusedStop(OTHER_PERMISSIONS))
         },
     )
+}
+
+const OTHER_PERMISSIONS: String = "it serves other permissions than the installation approved"
+
+/// Wakes a Cold App for a held question. Answers why it cannot wake.
+fn wake_member(
+    mut h: Host,
+    name: String,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Option[operator.AppStop] waits {
+    let Error(why) = wake_cause(mut h, name, Operator, now, mut out) else {
+        return None
+    }
+    match why {
+        Busy(_) | QuotaBusy(..) => None,
+        Full(_)
+            | Invalid(_)
+            | Unknown
+            | Exists
+            | Retiring
+            | Missing(_)
+            | Denied(_)
+            | Store(_)
+            | FrontConfig(_)
+            | WrongIncarnation(_)
+            | Stale(_)
+            | Place(_)
+            | NoCredentials => Some(RefusedStop(refused_text(why))),
+    }
 }
 
 /// Answers each held question whose member stopped starting, and the others
@@ -762,7 +822,10 @@ fn app_target(
         mut head,
     ) = st(store.get(rd, snap, h.t.installations, install_key(tenant, alias)))
         ?=> |e| DeploymentStore(take e) else {
-        return Ok(None)
+        if option.is_some(owner) {
+            return Ok(None)
+        }
+        return held_target(h, tenant, alias, member)
     }
     let Some(
         revision,
@@ -820,7 +883,22 @@ fn app_target(
         name = take child
         published = Some((take selected, take digest))
     }
-    let Some(g) = st(store.get(rd, snap, h.t.groups, name)) ?=> |e| DeploymentStore(take e) else {
+    if option.is_some(held_elsewhere(h, name)) {
+        return Ok(None)
+    }
+    bound_target(h, approved, head, member, name, published)
+}
+
+/// The page of a member that serves what `approved` offers.
+fn bound_target(
+    h: Host,
+    approved: operator.InstallPlan,
+    revision: Bytes,
+    member: String,
+    name: String,
+    published: Option[(operator.DeploymentSelection, Bytes)],
+) -> Result[Option[AppTarget], DeploymentError] waits {
+    let Some(g) = deployment_get(h, h.t.groups, name)? else {
         return Ok(None)
     }
     let Some(Binding(permissions: Some(verified), ..)) = view g.open_binding else {
@@ -843,10 +921,10 @@ fn app_target(
     }
     let generation = run_gen(h, name) ?=> |_| DeploymentUnknown
     let scope = operator.AppScope(
-        tenant: clone(tenant),
-        alias: clone(alias),
+        tenant: clone(approved.tenant),
+        alias: clone(approved.alias),
         install_id: clone(approved.install_id),
-        revision: take head,
+        revision: clone(revision),
         root: clone(approved.root),
         release: clone(approved.release),
         member: clone(member),
@@ -860,7 +938,7 @@ fn app_target(
         scope: take scope,
         projection: clone(verified),
     )
-    Ok(Some(WithOffers(take page, take name)))
+    Ok(Some(WithOffers(take page, clone(name))))
 }
 
 type AppChoice: codec + send {

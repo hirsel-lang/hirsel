@@ -661,6 +661,15 @@ deploy. A release of an App that this host serves asks nobody.
   as for any Prepare, then cuts over from the release that it serves, under its own claim. There
   is no Permit. The Store, its data and the approvals stay. The report ends with
   `PrepareServing(activation)` or `PrepareRefused(why)`, and `PrepareReady` is never sent.
+- **The installation's approval.** The Catalog that saved an installation is its only owner. The
+  admission record of an installed App also carries the App's own part of the approved plan:
+  tenant, name, member, revision and permissions. The holder saves it in the transaction that
+  begins the release, beside the one of the release that still serves, and deletes it with the
+  App. `hirsel call --instance`, `mcp --instance` and `status` at the holder answer from the
+  serving release's approval, and nothing there can change it. An update that withdraws a
+  permission makes a new release and record even when the program is the same, and the holder
+  refuses the permission once that release serves. A host that owns or holds an App which another
+  host serves names that host in its refusal. It does not forward the call.
 - **Asking.** The Catalog asks the controller, and the controller asks the holder, once a second
   until the upgrade ends. The controller keeps the last upgrade and its outcome, so a question
   that names the same record never starts it twice. A host that already serves the record answers

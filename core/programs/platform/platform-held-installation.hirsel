@@ -1,0 +1,292 @@
+/// What the owner of an installation approved for one release of one of its Apps. The signed
+/// admission record carries it, and the App's holder answers calls from it. The plan has only this
+/// App's permissions, and neither the installation's bindings nor its publications.
+pub type HeldInstallation: codec + send {
+    member: String,
+    revision: Bytes,
+    plan: operator.InstallPlan
+}
+
+fn member_plan(plan: operator.InstallPlan, member: String) -> operator.InstallPlan {
+    let mut held = clone(plan)
+    held.permissions = member_offers(plan, member)
+    held.bindings = list.new()
+    held.publications = list.new()
+    held.attachment = None
+    held.transfer = None
+    held.rollback = None
+    take held
+}
+
+fn held_release_key(name: String, digest: Bytes) -> String {
+    "\(name)@\(digest:x)"
+}
+
+fn held_name_key(tenant: String, alias: String, member: String) -> String {
+    "\(install_key(tenant, alias):x)/\(member)"
+}
+
+/// Keeps what a signed record says of the App's installation until the App's rows go. The entry of
+/// the release that serves stays beside it, because an update can still fail.
+fn hold_installation(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    serving: Option[AdmissionHead],
+    digest: Bytes,
+    record: AdmissionRecord,
+) -> Result[(), Refused] {
+    let kept = match view serving {
+        Some(head) => Some(held_release_key(name, head.digest)),
+        None => None,
+    }
+    drop_installations(mut tx, t, name, kept)?
+    let Some(held) = view record.installation else {
+        return Ok(())
+    }
+    st(store.put(mut tx, t.held_installations, held_release_key(name, digest), held))?
+    st(store.put(
+        mut tx,
+        t.held_names,
+        held_name_key(held.plan.tenant, held.plan.alias, held.member),
+        name,
+    ))
+}
+
+fn drop_installations(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    kept: Option[String],
+) -> Result[(), Refused] {
+    let prefix = "\(name)@"
+    let mut gone: List[(String, String)] = list.new()
+    {
+        let mut rows = store.range(tx, t.held_installations, Included(clone(prefix)), Unbounded)
+            ?=> |e| Store(take e)
+        while let Some((key, held)) = st(store.next_in(tx, mut rows))? {
+            if !string.starts_with(key, prefix) {
+                break
+            }
+            if kept != Some(clone(key)) {
+                let named = held_name_key(held.plan.tenant, held.plan.alias, held.member)
+                list.push(mut gone, (clone(key), take named))
+            }
+        }
+    }
+    for (key, named) in gone {
+        let _ = st(store.delete(mut tx, t.held_installations, key))?
+        if option.is_none(kept) {
+            let _ = st(store.delete(mut tx, t.held_names, named))?
+        }
+    }
+    Ok(())
+}
+
+/// The approval in the record of the release that this holder prepares, or else of the one it
+/// installed.
+fn held_installation(h: Host, name: String) -> Result[Option[HeldInstallation], Refused] waits {
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    if let Some(id) = st(store.get(rd, snap, h.t.active, name))? {
+        if let Some(
+            RequestRow(principal: FleetRelease(digest), ..),
+        ) = st(store.get(rd, snap, h.t.requests, id))? {
+            let key = held_release_key(name, record_bytes(digest))
+            return Ok(st(store.get(rd, snap, h.t.held_installations, key))?)
+        }
+    }
+    installed_approval(h, name)
+}
+
+fn installed_approval(h: Host, name: String) -> Result[Option[HeldInstallation], Refused] waits {
+    let Some(g) = group_row(h, name)? else {
+        return Ok(None)
+    }
+    let Some(head) = view g.admission else {
+        return Ok(None)
+    }
+    let rd = st(store.reader(h.db))?
+    let key = held_release_key(name, head.digest)
+    Ok(st(store.get(rd, store.snapshot(h.db), h.t.held_installations, key))?)
+}
+
+fn held_group(
+    h: Host,
+    tenant: String,
+    alias: String,
+    member: String,
+) -> Result[Option[String], DeploymentError] waits {
+    deployment_get(h, h.t.held_names, held_name_key(tenant, alias, member))
+}
+
+/// Whether this host has the seat of an App whose installation another host owns.
+fn holds_seat(h: Host, name: String) -> Result[bool, DeploymentError] waits {
+    if option.is_some(vol_read(h, name).deposed) {
+        return Ok(false)
+    }
+    Ok(option.is_some(group_place(h, name) ?=> |e| DeploymentStore(take e)))
+}
+
+fn held_target(
+    h: Host,
+    tenant: String,
+    alias: String,
+    member: String,
+) -> Result[Option[AppTarget], DeploymentError] waits {
+    let Some(name) = held_group(h, tenant, alias, member)? else {
+        return Ok(None)
+    }
+    if !holds_seat(h, name)? {
+        return Ok(None)
+    }
+    let ReadyHold = group_hold(h, name, None)? else {
+        return Ok(None)
+    }
+    let Some(held) = installed_approval(h, name) ?=> |e| DeploymentStore(take e) else {
+        return Ok(None)
+    }
+    bound_target(h, held.plan, held.revision, member, name, None)
+}
+
+/// What an App does whose installation another host owns, or `AppUnknownInstallation`.
+fn held_member(
+    mut h: Host,
+    wait: AppWait,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[operator.AppMember, DeploymentError] waits {
+    let Some(name) = held_group(h, wait.tenant, wait.alias, wait.member)? else {
+        return Ok(AppUnknownInstallation)
+    }
+    if !holds_seat(h, name)? {
+        return Ok(AppElsewhere(None))
+    }
+    match group_hold(h, name, None)? {
+        ReadyHold => Ok(AppStopped(clone(name), RefusedStop(OTHER_PERMISSIONS))),
+        MovingHold => Ok(AppStarting),
+        ColdHold => match wake_member(mut h, name, now, mut out) {
+            Some(why) => Ok(AppStopped(clone(name), take why)),
+            None => Ok(AppStarting),
+        },
+        StoppedHold(take why) => Ok(AppStopped(clone(name), take why)),
+    }
+}
+
+/// The holder's read-only answer for an installation that another host owns.
+fn held_receipt(
+    h: Host,
+    tenant: String,
+    alias: String,
+) -> Result[Option[operator.InstallationReceipt], DeploymentError] waits {
+    let prefix = held_name_key(tenant, alias, "")
+    let mut name: Option[String] = None
+    {
+        let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+        let mut rows = st(store.scan(
+            rd,
+            store.snapshot(h.db),
+            h.t.held_names,
+            Included(clone(prefix)),
+            Unbounded,
+        ))
+            ?=> |e| DeploymentStore(take e)
+        while let Some(
+            (key, found),
+        ) = st(store.next(rd, mut rows)) ?=> |e| DeploymentStore(take e) {
+            if !string.starts_with(key, prefix) {
+                break
+            }
+            if holds_seat(h, found)? {
+                name = Some(clone(found))
+                break
+            }
+        }
+    }
+    let Some(app) = name else {
+        return Ok(None)
+    }
+    let Some(held) = installed_approval(h, app) ?=> |e| DeploymentStore(take e) else {
+        return Ok(None)
+    }
+    Ok(Some(operator.InstallationReceipt(
+        resources: tenant_resources(h, tenant, [clone(app)])?,
+        removal_failure: None,
+        revision: clone(held.revision),
+        plan: clone(held.plan),
+        floor: None,
+        settled: true,
+    )))
+}
+
+/// The approval of the release that an App runs now. The owner of its installation reads its own
+/// revisions, and any other host reads the signed record.
+fn serving_approval(
+    h: Host,
+    name: String,
+) -> Result[Option[HeldInstallation], DeploymentError] waits {
+    let Some(owner) = deployment_get(h, h.t.install_members, name)? else {
+        return Ok(installed_approval(h, name) ?=> |e| DeploymentStore(take e))
+    }
+    let app = "app-\(owner:x)"
+    let head = deployment_get(h, h.t.deployment_heads, app)? ?=> |_| DeploymentUnknown
+    let revision = deployment_get(h, h.t.deployment_revisions, head)? ?=> |_| DeploymentUnknown
+    let serving = match revision_member(h, revision, name)? {
+        Some((id, row)) => serving_member(h, head, id, row)?,
+        None => {
+            let Some(found) = leaving_member(h, revision, name)? else {
+                return Ok(None)
+            }
+            take found
+        },
+    }
+    let approved = deployment_get(h, h.t.deployment_revisions, serving.revision)?
+        ?=> |_| DeploymentUnknown
+    let Some(state) = view approved.installation else {
+        return Ok(None)
+    }
+    let member = string.slice(name, string.byte_len(app) + 1, string.byte_len(name))
+    Ok(Some(HeldInstallation(
+        member: clone(member),
+        revision: clone(serving.revision),
+        plan: member_plan(state.plan, member),
+    )))
+}
+
+/// The binding of the release that a Place opened with. This host may never have prepared it: an
+/// App can be updated at another host and then move here. Its permissions are bound now.
+fn opened_binding(
+    h: Host,
+    name: String,
+    prior: Option[Binding],
+    describe: Bytes,
+) -> Option[Binding] waits {
+    let Ok(description) = runner.decode_description(describe) else {
+        return None
+    }
+    let mut opened = binding_of(description)?
+    if let Some(known) = view prior {
+        if known.identity == opened.identity {
+            return Some(take opened)
+        }
+    }
+    let Ok(Some(approval)) = serving_approval(h, name) else {
+        return Some(take opened)
+    }
+    let Ok(release) = runner.described_release(description) else {
+        return Some(take opened)
+    }
+    if let Ok(
+        take bound,
+    ) = bind_offers(
+        approval.plan.permissions,
+        description,
+        description.digest,
+        description.n_place,
+        release,
+    ) {
+        opened.permissions = take bound
+        opened.schemas = offer_schemas(opened.permissions, description)
+    }
+    Some(take opened)
+}
