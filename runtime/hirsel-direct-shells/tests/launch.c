@@ -24,7 +24,11 @@ static const char **suffix;
 static const char invalid[] = "not started: invalid private launch option\n";
 static const char target[] = "linux";
 static uint8_t image[32];
-static Word params[6], granted;
+static Word params[32], granted;
+typedef struct { void *data; Word len, cap; } Buffer;
+typedef struct { Outcome outcome; Word input, output, err; } Process;
+extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
+                                      uint8_t, uint16_t, uint16_t, Word);
 static const uint8_t revision[32] = {0x7f, [31] = 0xff};
 static const uint8_t payload[] = {0xff, 0, 'a', 0x80, '\n'};
 
@@ -85,6 +89,11 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     assert(!WORD(29, 0) && !WORD(30, 0) && !WORD(31, 0) && !WORD(32, 0));
     assert(WORD(5, 0) == (current == Describe || current == Preview));
     assert(WORD(16, 0) == (current == Describe || current == Ordinary || current == Preview));
+    if (current == Describe || current == Preview) {
+        Buffer name = {"probe", 5, 0}, empty = {0};
+        Process p = hirsel_core_exec_spawn(ctx, 14, &name, &empty, &empty, &empty, &empty, 0, 0, 0, 0);
+        assert(!p.outcome.status && p.outcome.error == 1 && !p.outcome.value);
+    }
     if (current == Describe) {
         assert(WORD(0, 0) == 16777216);
         assert(WORD(3, 0) == 5 && WORD(4, 4) == 'x' && !WORD(4, 5));
@@ -199,6 +208,18 @@ static void run(enum Case scenario, Word skip, const char **argv) {
 #define ID "0123456789abcdef0000000000000001"
 #define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+// A marker outside the private option prefix never suppresses a live Exec approval.
+static void exec_needs_approval(void) {
+    const char required[] = "--hirsel-exec=policy probe", line[] = "not approved\n";
+    const char *args[] = {"--", "--hirsel-describe"};
+    Word views[] = {(Word)args[0], strlen(args[0]), (Word)args[1], strlen(args[1])};
+    Word binding[] = {(Word)line, strlen(line), (Word)(required + 14), strlen(required + 14)};
+    Word input[40] = {[0]=67108864, [1]=(Word)views, [2]=2, [5]=1 << 13,
+        [22]=(Word)(binding + 2), [23]=1, [28]=1};
+    entered = 0;
+    refuse(input, line, false);
+}
+
 // A Place's host serves its Places calls only while it serves.
 static void unserved(void) {
     params[0] = 17;
@@ -291,6 +312,15 @@ int main(int argc, char **argv) {
     RUN(Prepare, 0, "--hirsel-prepare", "/granted", ID, DIGEST, "ff00");
     unserved();
     described_without_assets();
+    exec_needs_approval();
+    const Word needs[] = {1, 7, 11, 13, 14, 15, 17, 18, 21, 26};
+    granted = sizeof(needs) / sizeof(*needs);
+    memset(params, 0, sizeof(params));
+    for (Word i = 0; i < granted; ++i) params[2 * i] = needs[i];
+    writes = 0;
+    RUN(Describe, 2, "--hirsel-n-place=16777216", "--hirsel-describe");
+    preview(Preview, "--hirsel-n-place=5");
+    granted = 0;
     RUN(Verify, 0, "--hirsel-store-verify", "/granted");
     RUN(Refuse, 0, "--hirsel-store-verify", "/other");
     cwd_grants();

@@ -58,7 +58,10 @@ fn run_launch(
     if rt.linux_arm64() == 1 {
         c_void.hirsel_core_init_isa()
     }
-    if exec_admit(input) {
+    // A native non-Place has already checked its argument in the entry stub. Only a
+    // recipe (bit 54) needs the shell to compare it. Places first parse their launch mode.
+    let recipe = (rt.load64(input + 40) & (1 << 54)) != 0
+    if rt.load64(input + 224) != 0 || ((!recipe || exec_requested(input)) && exec_admit(input)) {
         admitted_run(input, names, entry, enter, threads)
     } else {
         103u8
@@ -198,7 +201,7 @@ fn admitted_run(
     let sockets = rt.stack_alloc(bytes[SocketTable], 8)
     let command = rt.stack_alloc(bytes[HostBinding], 8)
     rt.zero(command, bytes[HostBinding])
-    let commands = command_admit(input, command)
+    let place = rt.load64(input + 224) != 0
     let launch = rt.stack_alloc(bytes[Launch], 8)
     let rights = rt.stack_alloc(bytes[LauncherRights], 8)
     rt.zero(rights, bytes[LauncherRights])
@@ -240,16 +243,6 @@ fn admitted_run(
     let secret_count = rt.load64(input + 136)
     let custody = custody_size(secrets, secret_count)
     let table = secret_table(secrets, secret_count, count)
-    let right = if table && grants != 0 {
-        launch_entries(cfg, input, grants, custody)
-    } else {
-        0xffffffffffffffff
-    }
-    let cred = if custody == 0 {
-        right
-    } else {
-        0
-    }
     let places = places_stream(launch + rt.offset_of(Launch, namespace))
     live.places_fd = places
     live.entry.run = entry
@@ -269,7 +262,28 @@ fn admitted_run(
     }
     let handover = handover_capture()
     live.handover = handover
-    let mut ok = commands
+    rt.store64(launch + rt.offset_of(Launch, secrets), rt.u64(custody == 0 && secret_count != 0))
+    let parsed = launch_args(cfg, input, launch)
+    let describe = parsed && rt.borrow(Launch, launch).describe != 0
+    let commands = describe
+        || (
+            command_admit(input, command)
+                && (!place || (exec_requested(input) && exec_admit(input)))
+        )
+    let right = if describe {
+        0
+    } else if parsed && commands && table && grants != 0 {
+        launch_entries(cfg, input, grants, custody)
+    } else {
+        0xffffffffffffffff
+    }
+    let cred = if custody == 0 {
+        right
+    } else {
+        0
+    }
+    let mut ok = parsed
+        && commands
         && start_check(!stream || (serving && listener == 20), rt.global(check_serving))
         && start_check(
             handover != 0xffffffffffffffff && (handover == 0 || serving),
@@ -291,11 +305,7 @@ fn admitted_run(
         && start_check(compiler == 0 || compiler != places, rt.global(check_distinct))
     let open = table && custody == 0 && secrets_open(secrets, secret_count)
     if ok {
-        rt.store64(
-            launch + rt.offset_of(Launch, secrets),
-            rt.u64(custody == 0 && secret_count != 0),
-        )
-        ok = launch_args(cfg, input, launch)
+        ok = launch_streams(cfg, input, launch)
         if !ok && seat_streams(cfg) != 0 {
             ok = start_check(false, rt.global(check_seat))
         }
@@ -305,7 +315,7 @@ fn admitted_run(
                 && start_check(serving_images(held, launch), rt.global(check_assets))
         }
     }
-    let given = open || rt.load64(launch + rt.offset_of(Launch, given)) != 0
+    let given = !describe && (open || rt.load64(launch + rt.offset_of(Launch, given)) != 0)
     if given {
         secrets = if ok {
             give_sources(input, launch)
@@ -314,7 +324,7 @@ fn admitted_run(
         }
         ok = secrets != 0
     }
-    if ok && secret_count != 0 {
+    if ok && !describe && secret_count != 0 {
         ok = start_check(
             secret_bindings(params, count, names, secrets, secret_count, custody),
             rt.global(check_bindings),
@@ -324,9 +334,6 @@ fn admitted_run(
         }
         ok = ok && (custody != 0 || env_separate(params, count, secrets, secret_count))
     }
-    // A Describe launch only prints the Place's contract. The grants its host would bind stay
-    // inert: no Places stream, no Secret, and an empty Seed (key, bytes and PlaceKey).
-    let describe = rt.load64(launch + rt.offset_of(Launch, describe)) != 0
     if ok && secret_count == 0 && !describe {
         ok = secrets_bound(params, count, names, serving || launch_hosted(launch))
     }
@@ -336,7 +343,7 @@ fn admitted_run(
     rt.store64(seed + 8, seed + 24)
     rt.store64(seed + 16, seed + 24)
     let mut i = 0
-    while ok && i < count {
+    while ok && !describe && i < count {
         if rt.load8(params + 16 * i) == 0 {
             let index = rt.load64(params + 16 * i + 8)
             let dirs = rt.load64(input + 24)
@@ -390,7 +397,7 @@ fn admitted_run(
     if ok && sources != 0 {
         ok = start_check(files != 0, rt.global(check_sources))
             && pin_roots(cfg, input, names, grants, secrets, sources, files, rt.ptr(entry), creates)
-    } else if ok {
+    } else if ok && !describe {
         ok = (!lent || wrapper_roots(cfg, params, count, names, rt.ptr(entry), false, false))
             && env_roots(cfg, params, count, names, grants, secrets, secret_count)
     }
@@ -405,12 +412,26 @@ fn admitted_run(
             i = i + 1
         }
     }
+    // Describe and Preview expose no grant. Keep only the inert representations the entry
+    // wrapper needs for an empty Seed and closed directory roots. Other slots stay zeroed.
+    let mut closed_root = 0
+    i = 0
+    while ok && describe && i < count {
+        let kind = rt.load8(params + 16 * i)
+        if kind == 18 {
+            rt.store64(grants + 8 * i, seed)
+        } else if kind == 26 {
+            rt.store64(live.entry_roots + 8 * closed_root, closed_directory() + 1)
+            closed_root = closed_root + 1
+        }
+        i = i + 1
+    }
     let mut secret = 0
     let mut seen = 0
     let mut missing_worker = false
     let mut missing_places = false
     i = 0
-    while ok && i < count {
+    while ok && !describe && i < count {
         let kind = rt.load8(params + 16 * i)
         let bit = if kind < 64 {
             1 << kind
@@ -426,25 +447,17 @@ fn admitted_run(
             handle = 0xffffffffffffffff
         } else if kind == 13 {
             ok = start_check((mask & bit) != 0 && exec_loader(input) != 0, rt.global(check_exec))
-        } else if places == 0
-            && !unserved
-            && (kind == 21 || (!describe && (kind == 17 || kind == 18))) {
+        } else if places == 0 && !unserved && (kind == 21 || kind == 17 || kind == 18) {
             // Report all parameters missing a service together in declaration order.
             missing_places = true
         } else if kind == 17 {
-            ok = start_check(
-                describe || rt.load64(params + 16 * i + 8) >> 63 == 0,
-                rt.global(check_places),
-            )
+            ok = start_check(rt.load64(params + 16 * i + 8) >> 63 == 0, rt.global(check_places))
         } else if kind == 15 {
             ok = start_check((mask & bit) != 0, rt.global(check_grant))
-            missing_worker = compiler == 0 && !describe
+            missing_worker = compiler == 0
         } else if kind == 18 {
-            ok = start_check(describe || serving || unserved, rt.global(check_places))
+            ok = start_check(serving || unserved, rt.global(check_places))
             handle = seed
-        } else if kind == 11 && (secret_count == 0 || (describe && custody == 0)) {
-            // Only a Describe launch gets here, and it opens no source.
-            handle = 0
         } else if kind == 21 {
             ok = start_check((mask & bit) != 0, rt.global(check_places))
         } else if kind == 14 {
@@ -510,7 +523,7 @@ fn admitted_run(
     }
     let foreign = (seen & (1 << 12)) != 0
     ok = ok
-        && start_check(foreign == ((mask & (1 << 12)) != 0), rt.global(check_foreign))
+        && start_check(describe || foreign == ((mask & (1 << 12)) != 0), rt.global(check_foreign))
         && start_check(
             threads || ((seen & thread_grants()) == 0 && (mask >> 62) != 1),
             rt.global(check_threads),
@@ -549,7 +562,7 @@ fn admitted_run(
         // The ingress control session owns fd 4.
         ok = start_check(false, rt.global(check_distinct))
     }
-    if ok {
+    if ok && !describe {
         let placed = serving || rt.load64(rights + rt.offset_of(LauncherRights, session)) != 0
         ok = launch_services(
             cfg,
@@ -559,7 +572,7 @@ fn admitted_run(
             missing_worker,
             missing_places,
             placed,
-            describe || unserved,
+            unserved,
         )
     }
     let resolver = live.resolver_fd
@@ -596,12 +609,11 @@ fn admitted_run(
             rt.global(check_reactor),
         )
     }
-    if ok {
+    if ok && !describe {
         let launched = right != 0
             || places != 0
             || compiler != 0
             || serving
-            || describe
             || report_dir != 0
             || live.base.args_len + rt.load64(launch + rt.offset_of(Launch, given))
                 != rt.load64(input + 16)
