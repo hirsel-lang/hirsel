@@ -1,5 +1,7 @@
 type FrontStage =
     ReservingFront
+    // A created site's old publication ended for a Place upgrade. No old owner or release is used.
+    | AwaitingExpose
     // The Hub is between two runs or in its cutover, and will answer again.
     | AwaitingHub
     | ConsultingFront(runner.HubTicket)
@@ -39,6 +41,7 @@ type FrontRelayPublication: key {
 
 type FrontStep =
     ReservedFront
+    | ExposeReady
     | ConsultedFront(launcher.Child, runner.HubTicket, Bytes)
     | WokeFront
     // Another run of the Hub serves, or none will.
@@ -142,8 +145,16 @@ fn relay_open(
     let (peer, browser) = observed_front(mut h, id, birth, head)?
     let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms)
         ?=> |_| Denied("the opening deadline does not fit the clock")
+    let replaced = match view browser {
+        Some(read) => browser_replacement_pending(h, read.access),
+        None => false,
+    }
     let (take open, take credential): (FrontOpen, Option[Bytes]) = if option.is_some(browser) {
-        (front_reserve(mut h, peer, now.wall_ms, deadline)?, None)
+        if replaced {
+            (front_pending_exposure(h, peer, now.wall_ms, deadline)?, None)
+        } else {
+            (front_reserve(mut h, peer, now.wall_ms, deadline)?, None)
+        }
     } else {
         front_open_wire(mut h, peer, head, now.wall_ms, deadline)?
     }
@@ -162,16 +173,18 @@ fn relay_open(
             "the surface asks the Place itself for admission, which a direct opening does not support",
         ))
     }
-    list.push(
-        mut out,
-        ReserveFront(
-            id,
-            group_of(scope.birth, scope.incarnation),
-            scope.publication,
-            owner.owner,
-            challenge.generation,
-        ),
-    )
+    if !replaced {
+        list.push(
+            mut out,
+            ReserveFront(
+                id,
+                group_of(scope.birth, scope.incarnation),
+                scope.publication,
+                owner.owner,
+                challenge.generation,
+            ),
+        )
+    }
     map.insert(
         mut h.front_relays,
         id,
@@ -179,7 +192,11 @@ fn relay_open(
             open: take open,
             browser: take browser,
             credential: take credential,
-            stage: ReservingFront,
+            stage: if replaced {
+                AwaitingExpose
+            } else {
+                ReservingFront
+            },
             views: map.new(),
             credit: front_credit(0u64, 0u64),
             queues: list.new(),
@@ -191,12 +208,14 @@ fn relay_open(
         map.insert(mut h.front_openings, id, ())
     }
     heap.push(mut h.front_due, (deadline_key, id))
-    let mut ids = match map.remove(mut h.front_publications, publication_key) {
-        Some(take held) => take held,
-        None => map.new(),
+    if !replaced {
+        let mut ids = match map.remove(mut h.front_publications, publication_key) {
+            Some(take held) => take held,
+            None => map.new(),
+        }
+        map.insert(mut ids, id, ())
+        map.insert(mut h.front_publications, take publication_key, take ids)
     }
-    map.insert(mut ids, id, ())
-    map.insert(mut h.front_publications, take publication_key, take ids)
     if is_browser {
         map.insert(mut h.front_browsers, id, ())
     }
@@ -224,7 +243,8 @@ fn front_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Op
         ConsultingFront(
             expected,
         ) if expected == ticket && launcher.same_child(flight.open.issuer, target) => Some(id),
-        platform.ReservingFront
+        platform.AwaitingExpose
+            | platform.ReservingFront
             | platform.AwaitingHub
             | platform.ConsultingFront(..)
             | platform.WakingFront
@@ -447,8 +467,27 @@ fn relay_advance(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
+    let expose_ready = match view flight.stage {
+        AwaitingExpose => if let ExposeReady = view step {
+            true
+        } else {
+            false
+        },
+        ReservingFront
+            | AwaitingHub
+            | ConsultingFront(..)
+            | WakingFront
+            | ReadingAsset
+            | WritingAsset
+            | ClassifyingFront
+            | UpgradingFront
+            | AttachingFront(..)
+            | WaitingFront(..)
+            | ServingFront
+            | ClosingFront => false,
+    }
     if let Some(read) = view flight.browser {
-        if !browser_current_cached(mut h, read.access) {
+        if !browser_current_cached(mut h, read.access) && !expose_ready {
             return Error(Unknown)
         }
     }
@@ -458,6 +497,57 @@ fn relay_advance(
     let prior_stage = replace(mut flight.stage, ClosingFront)
     clear_front_ticket(mut h, prior_stage)
     match (take prior_stage, take step) {
+        (AwaitingExpose, LostView(viewer, reply)) => {
+            return Error(Denied(place_answer_failure(AwaitView(clone(viewer)), reply)))
+        },
+        (AwaitingExpose, ExposeReady) => {
+            let Some(mut read) = replace(mut flight.browser, None) else {
+                return Error(Unknown)
+            }
+            let next = browser_follow_replaced(mut h, read.access) ?=> |_| Unknown
+            let peer = browser_peer_after_exposure(h, flight.open.challenge.peer, next)?
+            let open = front_reserve(mut h, peer, now.wall_ms, front_expiry(flight.open))?
+            let (scope, owner) = front_owner(open)
+            let publication_key = FrontRelayPublication(
+                group: launcher.Group(name: clone(scope.birth), incarnation: scope.incarnation),
+                publication: scope.publication,
+            )
+            read.access = take next
+            flight.browser = Some(take read)
+            flight.open = take open
+            flight.stage = ReservingFront
+            let mut ids = match map.remove(mut h.front_publications, publication_key) {
+                Some(take held) => take held,
+                None => map.new(),
+            }
+            map.insert(mut ids, id, ())
+            map.insert(mut h.front_publications, take publication_key, take ids)
+            let (_, _, challenge) = wire_challenge(flight.open)
+            list.push(
+                mut out,
+                ReserveFront(
+                    id,
+                    group_of(scope.birth, scope.incarnation),
+                    scope.publication,
+                    owner.owner,
+                    challenge.generation,
+                ),
+            )
+        },
+        (AwaitingExpose, ExpiredFront) => return Error(Busy(0u64)),
+        (
+            AwaitingExpose,
+            ReservedFront
+                | ConsultedFront(..)
+                | WokeFront
+                | HubServes
+                | RefusedWake(..)
+                | ReadAsset(..)
+                | ClassifiedFront
+                | ReceivedHello(..)
+                | AdmittedFront
+                | InputFront(..),
+        ) => return Error(Denied("the launcher's event does not fit the opening's stage")),
         (ReservingFront, ReservedFront) => {
             admit_front(mut h, id, mut flight, now, mut out)?
         },
@@ -595,7 +685,8 @@ fn relay_advance(
                 | platform.WaitingFront(..)
                 | platform.ServingFront
                 | platform.ClosingFront,
-            platform.ReservedFront
+            platform.ExposeReady
+                | platform.ReservedFront
                 | platform.ConsultedFront(..)
                 | platform.WokeFront
                 | platform.HubServes
@@ -631,7 +722,8 @@ fn cancel_front_wait(mut h: Host, mut flight: FrontRelay, mut out: List[launcher
         ConsultingFront(ticket) => {
             list.push(mut out, Command(clone(flight.open.issuer), HostCallCancel(ticket)))
         },
-        platform.ServingFront
+        platform.AwaitingExpose
+            | platform.ServingFront
             | platform.ReservingFront
             | platform.AwaitingHub
             | platform.WakingFront
@@ -832,7 +924,7 @@ fn front_opening_retries(h: Host, flight: FrontRelay, step: FrontStep) -> bool {
         }
     }
     match view flight.stage {
-        WakingFront | AwaitingHub => true,
+        AwaitingExpose | WakingFront | AwaitingHub => true,
         ReservingFront
             | ConsultingFront(
                 _,
@@ -867,6 +959,25 @@ fn relay_step(
     let deadline = front_expiry(flight.open)
     let was_opening = front_is_opening(flight)
     let waited = front_opening_step(flight)
+    let pending_expired = match view flight.stage {
+        AwaitingExpose => if let ExpiredFront = view step {
+            true
+        } else {
+            false
+        },
+        ReservingFront
+            | AwaitingHub
+            | ConsultingFront(..)
+            | WakingFront
+            | ReadingAsset
+            | WritingAsset
+            | ClassifyingFront
+            | UpgradingFront
+            | AttachingFront(..)
+            | WaitingFront(..)
+            | ServingFront
+            | ClosingFront => false,
+    }
     let from = front_session_step(flight, step)
     let mut expired = false
     if let ExpiredFront = view step {
@@ -880,6 +991,21 @@ fn relay_step(
         None
     }
     if let Error(take why) = relay_advance(mut h, id, mut flight, take step, now, mut out) {
+        if pending_expired {
+            h.routes_dirty = true
+            let old_activation = match view flight.browser {
+                Some(read) => read.access.site.activation,
+                None => 0u64,
+            }
+            map.insert(
+                mut h.front_replacement_expired,
+                clone(flight.open.scope.birth),
+                old_activation,
+            )
+            if let Ok(data) = runner.encode_browser_response(runner.BrowserUnavailable) {
+                list.push(mut out, BrowserReply(id, front_expiry(flight.open), take data))
+            }
+        }
         if let Some(until) = waited {
             let reason = if expired {
                 "\(until): the opening passed its deadline"
@@ -1009,14 +1135,14 @@ fn front_timer(h: Host) -> Option[u64] {
 }
 
 fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
-    let mut due: List[(u64, bool)] = list.new()
+    let mut due: List[(u64, FrontStep)] = list.new()
     while let Some((at, id)) = heap.peek(h.front_due) {
         if at > h.observed_ms {
             break
         }
         let _ = heap.pop(mut h.front_due)
         if front_due_live(h, id, at) {
-            list.push(mut due, (id, false))
+            list.push(mut due, (id, ExpiredFront))
         }
     }
     for (id, _) in h.front_openings {
@@ -1026,7 +1152,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         if let WakingFront = view flight.stage {
             if front_expiry(flight.open) > h.observed_ms
                 && option.is_some(serving_ready(h, flight.open.scope.birth)) {
-                list.push(mut due, (id, true))
+                list.push(mut due, (id, WokeFront))
             }
         }
     }
@@ -1041,7 +1167,8 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             AwaitingHub => option.is_some(hub_answers(h, issuer.group.name))
                 || !hub_returns(h, issuer.group.name),
             ConsultingFront(_) => front_run_left(h, issuer),
-            platform.ReservingFront
+            platform.AwaitingExpose
+                | platform.ReservingFront
                 | platform.WakingFront
                 | platform.ReadingAsset
                 | platform.WritingAsset
@@ -1070,21 +1197,40 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         let Some(read) = view flight.browser else {
             continue
         }
-        if !browser_current_cached(mut h, read.access) {
-            list.push(mut due, (id, false))
-        } else if let WakingFront = view flight.stage {
-            if option.is_some(serving_ready(h, flight.open.scope.birth)) {
-                list.push(mut due, (id, true))
-            }
+        match view flight.stage {
+            AwaitingExpose => {
+                if browser_replacement_ready(mut h, read.access) {
+                    list.push(mut due, (id, ExposeReady))
+                } else if !browser_replacement_expected(h, read.access) {
+                    list.push(mut due, (id, ExpiredFront))
+                }
+            },
+            WakingFront => {
+                if !browser_current_cached(mut h, read.access) {
+                    list.push(mut due, (id, ExpiredFront))
+                } else if option.is_some(serving_ready(h, flight.open.scope.birth)) {
+                    list.push(mut due, (id, WokeFront))
+                }
+            },
+            ReservingFront
+                | AwaitingHub
+                | ConsultingFront(..)
+                | ReadingAsset
+                | WritingAsset
+                | ClassifyingFront
+                | UpgradingFront
+                | AttachingFront(..)
+                | WaitingFront(..)
+                | ServingFront
+                | ClosingFront => {
+                if !browser_current_cached(mut h, read.access) {
+                    list.push(mut due, (id, ExpiredFront))
+                }
+            },
         }
     }
     let now = Now(wall_ms: h.observed_ms, mono_ns: h.observed_mono_ns)
-    for (id, awake) in due {
-        let step: FrontStep = if awake {
-            WokeFront
-        } else {
-            ExpiredFront
-        }
+    while let Some((id, take step)) = list.pop(mut due) {
         relay_step(mut h, id, take step, now, mut out)
     }
     for (id, serves) in consults {

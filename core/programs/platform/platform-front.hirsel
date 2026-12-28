@@ -442,9 +442,16 @@ fn append_birth_routes_in(
     snap: store.Snapshot,
     mut rows: List[runner.EdgeFeedRow],
 ) -> Result[(), Refused] waits {
-    let mut configs = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
+    // A replaced browser service may settle before its Hub exposes the next
+    // activation. Scan the durable service table rather than the unsettled
+    // index so that this short replacement window keeps its birth route.
+    let mut services = st(store.scan(reader, snap, h.t.place_services, Unbounded, Unbounded))?
     let mut origins: Map[Bytes, u64] = map.new()
-    while let Some((id, config)) = st(store.next(reader, mut configs))? {
+    while let Some((key, service)) = st(store.next(reader, mut services))? {
+        let id = clone(key.0)
+        let Some(config) = st(store.get(reader, snap, h.t.place_configs, clone(id)))? else {
+            continue
+        }
         let suffix = match class_origin_name(config.line.origin) {
             Some(name) => string.from(name),
             None => continue,
@@ -454,33 +461,27 @@ fn append_birth_routes_in(
         }
         let mut visible = false
         let mut loopback = h.dev_host
-        let mut services = st(store.find(
-            reader,
-            snap,
-            h.t.unsettled_services,
-            Included(clone(id)),
-            Included(clone(id)),
-        ))?
-        while let Some((_, service)) = st(store.next(reader, mut services))? {
-            if service.closed || option.is_none(effective_surface(config, service)) {
-                continue
-            }
-            match view service.surface {
-                WireOnly(..) => {
+        let service_copy = clone(service)
+        let service_birth = clone(service_copy.birth)
+        let service_activation = clone(service_copy.activation)
+        let replacing = browser_replaced_service(h, id, clone(service_birth), service_copy)
+            && option.copied(map.get(h.front_replacement_expired, service_birth))
+                != Some(service_activation)
+        if service.closed && !replacing || option.is_none(effective_surface(config, service)) {
+            continue
+        }
+        match view service.surface {
+            WireOnly(..) => {
+                visible = true
+            },
+            BrowserAssets(..) => {
+                if replacing || result.is_ok(browser_site(h, id, service.birth)) {
+                    // A reviewed Dev site also requires the supervised TLS Edge.
+                    // Never route it through the attached plaintext listener.
+                    loopback = false
                     visible = true
-                },
-                BrowserAssets(..) => {
-                    if result.is_ok(browser_site(h, id, service.birth)) {
-                        // A reviewed Dev site also requires the supervised TLS Edge.
-                        // Never route it through the attached plaintext listener.
-                        loopback = false
-                        visible = true
-                    }
-                },
-            }
-            if visible && !loopback {
-                break
-            }
+                }
+            },
         }
         if !visible {
             continue
@@ -1358,6 +1359,50 @@ fn front_reserve(
             publication: scope.publication,
             owner: serial,
             generation,
+            deadline_ms,
+        ),
+        phase: FrontReserved(None),
+        drain_until: None,
+    ))
+}
+
+/// Keeps a browser request in the host while a replaced publication is being exposed again.
+/// No owner is issued and no old publication is reserved until the new service is live.
+fn front_pending_exposure(
+    h: Host,
+    peer: runner.WirePeer,
+    now_ms: u64,
+    deadline_ms: u64,
+) -> Result[FrontOpen, Refused] waits {
+    let group = group_row(h, peer.birth)? ?=> |_| Denied("no Place has the requested birth")
+    let Some(class) = group_config(group) else {
+        return Error(Denied("the requested birth is not a created Place"))
+    }
+    let service = birth_service(h, class, peer.birth)? ?=> |_| Denied("the Place is not exposed")
+    let scope = ServiceScope(
+        class: clone(class),
+        birth: clone(peer.birth),
+        incarnation: service.incarnation,
+        publication: service.publication,
+    )
+    let hub_gen = match service.admission {
+        ByHub(_) => option.unwrap_or(hub_answers(h, class.root), 0u64),
+        ChildManaged | Declared(_) => 0u64,
+    }
+    if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
+        return Error(Denied("invalid opening deadline"))
+    }
+    Ok(FrontOpen(
+        scope: clone(scope),
+        issuer: child_of(class.root, service.issuer.incarnation, hub_gen),
+        decided: 0u64,
+        admission: clone(service.admission),
+        owner: places.Owner(instance: 0u64, generation: 0u64, owner: 0u64),
+        challenge: runner.WireChallenge(
+            peer: clone(peer),
+            publication: scope.publication,
+            owner: 0u64,
+            generation: 0u64,
             deadline_ms,
         ),
         phase: FrontReserved(None),
