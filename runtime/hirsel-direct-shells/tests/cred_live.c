@@ -107,6 +107,13 @@ static uint8_t once(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// A describe or preview launch binds no grant.
+static uint8_t unbound(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)out;
+    assert(!hirsel_core_entry_grant(cfg, 14, 0));
+    return 0;
+}
+
 static uint8_t task(Word ctx, Word *out, Word *input) {
     *out = 7;
     same(fetch(ctx, *input, 0));
@@ -502,7 +509,7 @@ static void identity(void) {
     want = (Outcome){.error = 2, .written = 1};
     for (unsigned i = 0; i < sizeof children / sizeof *children; ++i) {
         words = children[i];
-        assert(!run(source, "kdf", once));
+        assert(!run(source, "kdf", i < 2 ? once : unbound));
         quiet();
     }
     words = 0;
