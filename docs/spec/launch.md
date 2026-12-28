@@ -5341,11 +5341,13 @@ other generation. The serving Place reports its Front socket count in
 to answer a Wire refusal, and the app router's declared socket count when present.
 An in-process shard already holds its Front and requests zero ingress sockets.
 Dev and supervision send the selected child's count in `Attach`. Ingress reserves
-the entire group grant from its own remaining task allowance. On a host with public
-edge listeners, each socket can fund the larger of the HTTP/1 tasks and the HTTP/2 driver.
-If the reservation fails, it closes the transferred rights and answers
+the group's base from its own remaining task allowance and lends the group the rest
+while its connections need it, up to the group's worst case ("Room a supervised Front
+borrows" in [RUNNER-SPEC](../../core/programs/runner/RUNNER-SPEC.md)). On a host with public
+edge listeners, each socket can use the larger of the HTTP/1 tasks and the HTTP/2 driver.
+If the base does not fit, it closes the transferred rights and answers
 `FrontCapacity(6, transfer, requested_bytes, available_bytes)`. The launcher reports
-the capacity refusal for that child. A withdrawn group keeps its grant until it ends.
+the capacity refusal for that child. A withdrawn group keeps its room until it ends.
 At its socket limit the group stops accepting from its listener, leaving pending
 connections in the listener backlog until a slot opens. It closes an excess socket
 already accepted by the shared edge. HTTP/2 stream legs use exchange rows and

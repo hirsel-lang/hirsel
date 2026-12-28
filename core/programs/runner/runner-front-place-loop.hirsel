@@ -222,6 +222,16 @@ fn deliver_front_order(
     if !valid_front_output(message) {
         return false
     }
+    let count = if let Frames(spans, _) = message {
+        list.len(spans)
+    } else {
+        1u64
+    }
+    front_order_room(mut orders, size, count, maximum)
+        && result.is_ok(channel.send(orders.events, PlaceOutput(take message)))
+}
+
+fn front_order_room(mut orders: FrontOrders, size: u64, count: u64, maximum: u64) -> bool waits {
     if orders.queued_bytes + size > maximum || orders.queued_orders >= FRONT_WAITING_MAX {
         let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
         if let Error(_) = channel.send(orders.events, PlaceDrained(take ack)) {
@@ -234,12 +244,8 @@ fn deliver_front_order(
         orders.queued_orders = 0u64
     }
     orders.queued_bytes += size
-    orders.queued_orders += if let Frames(spans, _) = message {
-        list.len(spans)
-    } else {
-        1u64
-    }
-    result.is_ok(channel.send(orders.events, PlaceOutput(take message)))
+    orders.queued_orders += count
+    true
 }
 
 fn read_place_stream(
@@ -324,7 +330,7 @@ fn front_accept_turn(
     }
     let refusal_room = group.admission.refusing < list.len(group.admission.refusals)
     let normal_room = !front_sockets_full(group, map.len(site.legs))
-        && map.len(group.clients.connections) < group.cfg.sockets_max
+        && map.len(group.clients.connections) < front_socket_cap(group)
     let arrival_room = normal_room || (accept.network && refusal_room)
     let backlogged = front_backlogged(site) || option.is_some(accept.held)
     if !accept.closed
@@ -352,6 +358,8 @@ fn place_front_turn(
         if !front_drain_outbound(mut group, mut site) {
             return None
         }
+        let _ = front_make_room(mut group, 0u64, 0u64, false)
+        front_serve_frame_wait(mut group, mut site)
     }
     let resume = match dest {
         ViaLink(
@@ -464,6 +472,8 @@ fn serve_place_front(
     mut early: Deque[FrontEvent],
 ) waits {
     while let Some(wake) = place_front_turn(mut group, mut dest, mut accept) {
+        let promised = front_site_promised(dest)
+        front_rest(mut group, promised)
         let arrived = if deque.len(early) > 0u64 {
             deque.pop_front(mut early)
         } else if wake == FRONT_NEVER_NS && !front_row_timer(dest) {
@@ -512,6 +522,23 @@ fn dispatch_front_event(
     mut accept: FrontAcceptState,
     take item: FrontEvent,
 ) -> bool waits {
+    if !front_room_for(mut group, dest, item) {
+        return false
+    }
+    if let PlaceFrame(raw) = view item {
+        let Some(take message) = decode_place_frame(raw) else {
+            return false
+        }
+        let large = list.len(raw) > FRONT_FRAME_SMALL
+        drop(take item)
+        let ok = dispatch_front_event(mut group, mut dest, mut accept, PlaceOutput(take message))
+        if large {
+            if let ViaLink(mut site) = dest {
+                site.flow.frame_promised = 0u64
+            }
+        }
+        return ok
+    }
     if let SharedReady
         | H1Order(..)
         | H1WriteOrder(..)
@@ -590,6 +617,10 @@ fn on_place_event(
                 true
             },
             LinkRoom => true,
+            PlaceFrameWaits(size, take reply) => {
+                site.flow.frame_wait = Some((size, take reply))
+                true
+            },
             H1LegProbe(session, conn_id, serial, take origin) => {
                 let valid = match map.get(site.table.rows, session) {
                     Some(
@@ -803,6 +834,7 @@ fn on_place_event(
                 | runner.ListenerReleased
                 | runner.SharedReady
                 | runner.LinkRoom
+                | runner.PlaceFrame(..)
                 | runner.H1Order(..)
                 | runner.H1WriteOrder(..)
                 | runner.H1LegClosed(..)

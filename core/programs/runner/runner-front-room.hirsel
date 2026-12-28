@@ -1,0 +1,396 @@
+// A supervised Front starts with a base for a few small messages and one connection, and
+// borrows the rest from its supervisor while it needs it. Free room is measured, so what a
+// client or a Place still holds is never lent twice.
+type FrontRoom: send {
+    transfer: u64,
+    most: u64,
+    events: Sender[IngressEvent],
+    granted: Receiver[u64],
+    asked: bool,
+    borrowed: u64,
+    short: bool,
+}
+
+type FrontLender: send {
+    grants: Sender[u64],
+    wake: Sender[FrontEvent],
+}
+
+// A frame up to this size crosses the link in the readers' and writers' own grants.
+const FRONT_FRAME_SMALL: u64 = 16384u64
+
+const FRONT_LINK_READER_BYTES: u64 = 16384u64 + 4u64 * FRONT_FRAME_SMALL
+
+const FRONT_LINK_WRITER_BYTES: u64 = 81920u64
+
+const FRONT_SMALL_TASK_BYTES: u64 = 16384u64
+
+const FRONT_ROOM_BASE: u64 = 131072u64
+
+// Kept free at every turn, for what one small event allocates.
+const FRONT_ROOM_FLOOR: u64 = 65536u64
+
+const FRONT_ROOM_STEP: u64 = 32768u64
+
+// One arrival: its row, its head or first message and its share of the queues, or the
+// worker that refuses it.
+const FRONT_ARRIVAL_BYTES: u64 = 32768u64
+
+const FRONT_OPENING_BYTES: u64 = 20480u64
+
+const FRONT_CONNECTION_BYTES: u64 = 4608u64
+
+const FRONT_ROOM_WAIT_MS: u64 = 1000u64
+
+// What stays in the ingress process for everything but its Fronts.
+const INGRESS_ROOM_RESERVE: u64 = 4194304u64
+
+fn front_connections_bytes(connections: u64) -> u64 noalloc {
+    connections * FRONT_CONNECTION_BYTES
+        + front_opening_window(connections) * (FRONT_OPENING_BYTES - FRONT_CONNECTION_BYTES)
+}
+
+/// What a supervised Front reserves before any client connects.
+fn routed_front_base(sockets_max: u64) -> u64 {
+    FRONT_ROOM_BASE
+        + FRONT_ROOM_FLOOR
+        + front_connections_bytes(1u64)
+        + digest_trailer_charge()
+        + option.unwrap(charge.seq(bytes[FrontDeadline], sockets_max))
+        + front_outbound_bytes(sockets_max)
+        + option.unwrap(charge.seq(bytes[Option[Task[()]]], std.http.defaults().refuse_max))
+        + charged_task(FRONT_LINK_READER_BYTES)
+        + charged_task(FRONT_LINK_WRITER_BYTES)
+        + 2u64 * charged_task(FRONT_SMALL_TASK_BYTES)
+}
+
+// An assembled message, its copy in the batch, and the same batch on its way to the Place.
+fn front_message_room(maximum: u64) -> u64 noalloc {
+    3u64 * maximum
+}
+
+fn front_promised(site: PlaceFrontLoop) -> u64 noalloc {
+    site.flow.frame_promised + front_message_room(site.table.assembling)
+}
+
+fn front_take_grants(mut room: FrontRoom) {
+    while let Ok(n) = channel.try_receive(room.granted) {
+        room.borrowed += n
+        room.asked = false
+    }
+}
+
+// Whether `extra` more bytes are free beyond the floor, borrowing them if they are not.
+// Without `waiting` the answer comes as a wake, and the caller asks again.
+fn front_make_room(
+    mut group: EdgeTransportLoop,
+    promised: u64,
+    extra: u64,
+    waiting: bool,
+) -> bool waits {
+    let held = map.len(group.clients.connections) + h2_conn_count(group)
+    let clock = group.clock
+    front_borrow(mut group.room, clock, front_connections_bytes(held) + promised + extra, waiting)
+}
+
+fn front_borrow(
+    mut lent: Option[FrontRoom],
+    clock: Clock,
+    needed: u64,
+    waiting: bool,
+) -> bool waits {
+    if let Some(mut room) = lent {
+        front_borrow_from(mut room, clock, FRONT_ROOM_FLOOR + needed, waiting)
+    } else {
+        true
+    }
+}
+
+fn front_borrow_from(mut room: FrontRoom, clock: Clock, wanted: u64, waiting: bool) -> bool waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), FRONT_ROOM_WAIT_MS)
+    loop {
+        front_take_grants(mut room)
+        let free = place_charge_free()
+        if free >= wanted {
+            room.short = false
+            return true
+        }
+        if !room.asked {
+            let steps = (wanted - free + FRONT_ROOM_STEP - 1u64) / FRONT_ROOM_STEP
+            let n = steps * FRONT_ROOM_STEP
+            if n > int.saturating_sub(room.most, room.borrowed) {
+                room.short = true
+                return false
+            }
+            if let Error(_) = channel.send(room.events, IngressRoom(room.transfer, n)) {
+                return false
+            }
+            room.asked = true
+        }
+        if !waiting || room.short {
+            return false
+        }
+        match channel.receive_until(room.granted, At(clock, end)) {
+            Ok(n) => {
+                room.borrowed += n
+                room.asked = false
+            },
+            Error(_) => {
+                room.short = true
+                return false
+            },
+        }
+    }
+}
+
+// Gives back what the Front no longer needs, before it parks.
+fn front_rest(mut group: EdgeTransportLoop, promised: u64) waits {
+    let held = map.len(group.clients.connections) + h2_conn_count(group)
+    let wanted = FRONT_ROOM_FLOOR + front_connections_bytes(held) + promised
+    if let Some(mut room) = group.room {
+        front_take_grants(mut room)
+        let spare = int.saturating_sub(place_charge_free(), wanted) / FRONT_ROOM_STEP
+        if room.borrowed == 0u64 || spare < 2u64 {
+            return
+        }
+        let n = order.min(room.borrowed, (spare - 1u64) * FRONT_ROOM_STEP)
+        if let Ok(()) = task.give_back(bytes n) {
+            room.borrowed -= n
+            let _ = channel.send(room.events, IngressRoomBack(room.transfer, n))
+        }
+    }
+}
+
+// While a Front is short of room it takes no new connection.
+fn front_socket_cap(group: EdgeTransportLoop) -> u64 noalloc {
+    match view group.room {
+        Some(room) if room.short => 0u64,
+        Some(..) | None => group.cfg.sockets_max,
+    }
+}
+
+fn front_refusal_room(group: EdgeTransportLoop) -> bool {
+    option.is_none(group.room)
+        || place_charge_free()
+            >= charged_task(front_refusal_worker_bytes(group.cfg)) + FRONT_ROOM_FLOOR / 2u64
+}
+
+fn front_site_promised(dest: FrontDestination) -> u64 noalloc {
+    match view dest {
+        ViaLink(site) => front_promised(site),
+        ThroughLanes => 0u64,
+    }
+}
+
+// Finds the room an event needs before it runs. An arrival without it meets a full Front,
+// and a digest table without it is unavailable. The Place's own output waits longer, and
+// ends the Front if there is none.
+fn front_room_for(
+    mut group: EdgeTransportLoop,
+    dest: FrontDestination,
+    item: FrontEvent,
+) -> bool waits {
+    if option.is_none(group.room) {
+        return true
+    }
+    let promised = front_site_promised(dest)
+    if let AcceptedClient(..)
+        | HandedClient(..)
+        | HandedH2(..)
+        | HandedEdge(..)
+        | RelayOpen(..)
+        | MuxLegOpen(..) = view item {
+        let _ = front_make_room(mut group, promised, FRONT_ARRIVAL_BYTES, true)
+    } else if let PlaceOutput(DigestTable(_, size, 0u64, _)) = view item {
+        let most = order.min(size, group.limits.frame)
+        let _ = front_make_room(mut group, promised, front_table_charge(most), true)
+    } else if let PlaceFrame(raw) = view item {
+        let needed = 2u64 * list.len(raw)
+        let held = map.len(group.clients.connections) + h2_conn_count(group)
+        let own = front_connections_bytes(held) + int.saturating_sub(promised, needed)
+        let clock = group.clock
+        return front_place_room(mut group.room, clock, own, needed)
+    } else if place_charge_free() < FRONT_ROOM_FLOOR / 2u64 {
+        let _ = front_make_room(mut group, promised, 0u64, true)
+    }
+    true
+}
+
+const FRONT_PLACE_TRIES: u64 = 10u64
+
+// What the Place has sent cannot be refused, so it waits longer than a client does.
+fn front_place_room(
+    mut lent: Option[FrontRoom],
+    clock: Clock,
+    own: u64,
+    needed: u64,
+) -> bool waits {
+    for _ in 0u64 .. FRONT_PLACE_TRIES {
+        if front_borrow(mut lent, clock, own + needed, true)
+            || place_charge_free() >= needed + FRONT_FRAME_SMALL {
+            return true
+        }
+        host.sleep_until(
+            clock,
+            std.clock.deadline_after_ms(host.mono_ns(clock), FRONT_ROOM_WAIT_MS),
+        )
+    }
+    false
+}
+
+// The published index keeps a node, a matcher and its texts for each route.
+fn front_index_bytes(size: u64) -> u64 noalloc {
+    4096u64 + 12u64 * size
+}
+
+// The link reader waits for a large frame's buffer, so only its own Place waits with it.
+fn front_serve_frame_wait(mut group: EdgeTransportLoop, mut site: PlaceFrontLoop) waits {
+    let Some((size, take reply)) = replace(mut site.flow.frame_wait, None) else {
+        return
+    }
+    if !front_make_room(mut group, front_promised(site), 3u64 * size, false) {
+        site.flow.frame_wait = Some((size, take reply))
+        return
+    }
+    site.flow.frame_promised = 2u64 * size
+    let body: Bytes = list.with_capacity(size)
+    // try_send-drop-ok: the reader waits on this slot alone
+    let _ = channel.try_send(reply, take body)
+}
+
+fn decode_place_frame(raw: Bytes) -> Option[FrontOut] {
+    let codec: std.codec.Codec[FrontOut] = std.codec.of()
+    let message = result.ok(std.codec.decode(codec, raw))?
+    if valid_front_output(message) {
+        Some(take message)
+    } else {
+        None
+    }
+}
+
+fn place_frame_orders(raw: Bytes, frames_tag: u32) -> u64 noalloc {
+    if list.len(raw) >= 8u64 && list.word_le(raw, 0u64) == frames_tag {
+        let count: u32 = list.word_le(raw, 4u64)
+        int.widen(count)
+    } else {
+        1u64
+    }
+}
+
+fn next_place_frame(
+    mut input: ReadHalf,
+    maximum: u64,
+    events: Sender[FrontEvent],
+) -> Option[Bytes] waits {
+    let mut header: Bytes = list.with_capacity(4u64)
+    if !read_exact(mut input, mut header, 4u64, Never) {
+        return None
+    }
+    let mut c = std.cursor.new(header)
+    let size = result.ok(std.cursor.take_len(mut c, U32Le, maximum))?
+    let mut body: Bytes = if size <= FRONT_FRAME_SMALL {
+        list.with_capacity(size)
+    } else {
+        let (to, from): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+        if let Error(_) = channel.send(events, PlaceFrameWaits(size, take to)) {
+            return None
+        }
+        result.ok(channel.receive(from))?
+    }
+    if !read_exact(mut input, mut body, size, Never) {
+        return None
+    }
+    Some(take body)
+}
+
+// Reads frames without decoding them: the Front's loop does, in the room it borrowed.
+fn read_place_frames(
+    take source: FrontInput[FrontOut],
+    maximum: u64,
+    take events: Sender[FrontEvent],
+) waits {
+    let Stream(take stream) = take source else {
+        let _ = channel.send(events, PlaceDisconnected)
+        return
+    }
+    let mut input = take stream
+    let mut orders = front_orders(take events)
+    let codec: std.codec.Codec[FrontOut] = std.codec.of()
+    let mut sample: Bytes = list.new()
+    let _ = std.codec.encode(codec, mut sample, Frames(list.new(), list.new()))
+    let frames_tag: u32 = list.word_le(sample, 0u64)
+    while let Some(take raw) = next_place_frame(mut input, maximum, orders.events) {
+        let size = list.len(raw)
+        let queued = if size <= FRONT_FRAME_SMALL {
+            size
+        } else {
+            0u64
+        }
+        let count = place_frame_orders(raw, frames_tag)
+        if !front_order_room(mut orders, queued, count, 2u64 * FRONT_FRAME_SMALL) {
+            break
+        }
+        if let Error(_) = channel.send(orders.events, PlaceFrame(take raw)) {
+            break
+        }
+    }
+    let _ = channel.send(orders.events, PlaceDisconnected)
+}
+
+// Lends from the pool, or from the process's own room when no plan sized a pool.
+fn ingress_free_room(groups: IngressGroups) -> u64 {
+    match groups.room {
+        Some(available) => available,
+        None => int.saturating_sub(place_charge_free(), INGRESS_ROOM_RESERVE),
+    }
+}
+
+fn change_ingress_room(mut groups: IngressGroups, taken: u64, returned: u64) noalloc {
+    if let Some(available) = groups.room {
+        groups.room = Some(available + returned - taken)
+    }
+}
+
+// Fronts that found the pool full wait here in order, each with one request.
+fn serve_room_waiters(mut groups: IngressGroups) {
+    while let Some((transfer, n)) = deque.pop_front(mut groups.waiting) {
+        let Some(take found) = map.remove(mut groups.running, transfer) else {
+            continue
+        }
+        let mut front = take found
+        let lent = n <= ingress_free_room(groups)
+            && result.is_ok(task.widen(mut front.group, bytes n))
+        if lent {
+            front.debit += n
+            change_ingress_room(mut groups, n, 0u64)
+            // try_send-drop-ok: a Front has one request open, and an ended one needs no room
+            let _ = channel.try_send(front.lender.grants, n)
+            // wake-only: an occupied event queue also wakes the group
+            let _ = channel.try_send(front.lender.wake, LinkRoom)
+        }
+        map.insert(mut groups.running, transfer, take front)
+        if !lent {
+            deque.push_front(mut groups.waiting, (transfer, n))
+            return
+        }
+    }
+}
+
+fn front_room_asked(mut groups: IngressGroups, transfer: u64, n: u64) {
+    deque.push_back(mut groups.waiting, (transfer, n))
+    serve_room_waiters(mut groups)
+}
+
+fn front_room_returned(mut groups: IngressGroups, transfer: u64, n: u64) {
+    let found = map.update(
+        mut groups.running,
+        transfer,
+        scoped fn(mut front: IngressRunning) {
+            front.debit -= n
+        },
+    )
+    if option.is_some(found) {
+        change_ingress_room(mut groups, 0u64, n)
+    }
+    serve_room_waiters(mut groups)
+}

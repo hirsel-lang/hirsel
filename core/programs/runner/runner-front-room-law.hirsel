@@ -1,0 +1,453 @@
+type RoomLawSeen: shareable + cross {
+    free: u64,
+    running: u64,
+    most: u64,
+}
+
+type RoomLawFronts: send {
+    pool: u64,
+    sockets_max: u64,
+    held: List[(Listener, Socket)],
+    directory: FrontDirectory,
+    to: Sender[IngressEvent],
+    from: Receiver[IngressEvent],
+    seen: core.Publisher[RoomLawSeen],
+    tasks: Tasks,
+    clock: Clock,
+}
+
+// Lends from a fixed pool as the ingress loop does.
+fn room_law_supervise(take job: RoomLawFronts) waits {
+    let RoomLawFronts(
+        pool,
+        sockets_max,
+        held: take held,
+        directory: take directory,
+        to: take to,
+        from: take from,
+        seen: take seen,
+        tasks,
+        clock,
+    ) = take job
+    let mut groups = IngressGroups(
+        controls: map.new(),
+        withdrawing: map.new(),
+        running: map.new(),
+        room: Some(pool),
+        waiting: deque.new(),
+    )
+    let mut transfer = 0u64
+    let mut waiting = take held
+    while let Some((take listener, take place)) = list.pop(mut waiting) {
+        transfer += 1u64
+        let started = start_ingress_group(
+            mut groups,
+            1u64,
+            sockets_max,
+            RegisterHolder(None),
+            transfer,
+            Some(take listener),
+            take place,
+            tasks,
+            clock,
+            to,
+            directory,
+        )
+        if let Error(Capacity(requested, available)) = started {
+            fail("Place \(transfer) needs \(requested) bytes and \(available) are left")
+        }
+    }
+    let mut most = 0u64
+    loop {
+        let now = RoomLawSeen(
+            free: ingress_free_room(groups),
+            running: map.len(groups.running),
+            most,
+        )
+        let _ = posted.publish(seen, shared.new(now))
+        let Ok(take event) = channel.receive(from) else {
+            return
+        }
+        if let IngressRoom(front, n) = event {
+            front_room_asked(mut groups, front, n)
+        } else if let IngressRoomBack(front, n) = event {
+            front_room_returned(mut groups, front, n)
+        } else if let IngressEnded(front, _) = event {
+            finish_ingress_group(mut groups, front)
+        } else if let IngressLost = event {
+            return
+        }
+        for (_, front) in groups.running {
+            most = order.max(most, front.debit)
+        }
+    }
+}
+
+type RoomLawPlace: send {
+    link: Socket,
+    address: Addr,
+    size: u64,
+    n: Net,
+    tasks: Tasks,
+    ready: Sender[()],
+    go: Receiver[()],
+}
+
+fn room_law_front(take link: Socket, address: Addr, tasks: Tasks) -> FramedLaw waits {
+    let (take input, take output) = split_front_link((Connected(take link) : PlaceFrontLink))
+    let mut law = FramedLaw(
+        input: take input,
+        output: take output,
+        address,
+        group: task.spawn(tasks, bytes 4096u64, fn() {}),
+        frame: INGRESS_MAX_FRAME + 128u64 + CALL_DIGEST_BYTES_MAX,
+    )
+    let mut published: List[(String, String)] = list.new()
+    list.push(mut published, ("GET", "/hirsel"))
+    framed_law_send(mut law, Routes(front_seal(published)))
+    take law
+}
+
+// The Front passes a message on by its leading tag.
+fn room_law_body(size: u64) -> Bytes {
+    let mut body: Bytes = list.with_capacity(size)
+    std.codec.put_u32(mut body, 2u32)
+    for i in 4u64 .. size {
+        list.push(mut body, int.truncate(i * 31u64 + i / 251u64))
+    }
+    take body
+}
+
+fn room_law_client_packet(body: Bytes) -> Bytes {
+    let mut encoder = std.websocket.client_encoder(INGRESS_MAX_FRAME)
+    let mut packet: Bytes = list.with_capacity(list.len(body) + 14u64)
+    result
+        .unwrap(std.websocket.encode_client(
+        mut encoder,
+        mut packet,
+        true,
+        2u8,
+        body,
+        [1u8, 2u8, 3u8, 4u8],
+    ))
+    take packet
+}
+
+// One message each way, whole and unchanged.
+fn room_law_exchange(
+    mut law: FramedLaw,
+    session: u64,
+    mut reader: ReadHalf,
+    take writer: WriteHalf,
+    tasks: Tasks,
+    size: u64,
+) -> WriteHalf waits {
+    let body = room_law_body(size)
+    framed_law_send(mut law, Credit(session, 1u64))
+    let sending = task.spawn(
+        tasks,
+        bytes 65536u64,
+        take writer,
+        room_law_client_packet(body),
+        fn(take to: WriteHalf, take packet: Bytes) -> WriteHalf waits {
+            let mut out = take to
+            assert(edge_law_send_all(mut out, packet, Never))
+            take out
+        },
+    )
+    let got = framed_law_receive(mut law)
+    let Messages(spans, arrived) = got else {
+        fail("the Front did not deliver the client's message")
+    }
+    assert(spans == [(session, size)] && arrived == body)
+    let Ok(take back) = task.join(take sending) else {
+        fail("the client could not send its message")
+    }
+    let mut encoder = std.websocket.server_encoder(INGRESS_MAX_FRAME)
+    let mut packet: Bytes = list.with_capacity(size + 10u64)
+    result.unwrap(std.websocket.encode_server(mut encoder, mut packet, true, 2u8, body))
+    let expected = clone(packet)
+    framed_law_send(
+        mut law,
+        Unit(
+            session,
+            FrontRelease(auth_end: None, guarded: false, starts_frame: true),
+            take packet,
+        ),
+    )
+    let mut heard: Bytes = list.with_capacity(list.len(expected))
+    assert(read_exact(mut reader, mut heard, list.len(expected), Never) && heard == expected)
+    let Sent(_) = framed_law_receive(mut law) else {
+        fail("the Front did not report the written unit")
+    }
+    take back
+}
+
+// Opens one connection, then takes one step for each word on `go`: a message of `size`
+// each way, the end of the connection, the end of the Place.
+fn room_law_place(take job: RoomLawPlace) waits {
+    let RoomLawPlace(
+        link: take link,
+        address,
+        size,
+        n,
+        tasks,
+        ready: take ready,
+        go: take go,
+    ) = take job
+    let mut law = room_law_front(take link, address, tasks)
+    let (session, take from, take to) = framed_law_open(mut law, n, INGRESS_MAX_FRAME)
+    let mut reader = take from
+    let mut writer = room_law_exchange(mut law, session, mut reader, take to, tasks, 5u64)
+    let _ = channel.send(ready, ())
+    let _ = channel.receive(go)
+    writer = room_law_exchange(mut law, session, mut reader, take writer, tasks, size)
+    let _ = channel.send(ready, ())
+    let _ = channel.receive(go)
+    drop(take writer)
+    drop(take reader)
+    let Closed(ended, _) = framed_law_receive(mut law) else {
+        fail("the Front did not report the closed connection")
+    }
+    assert(ended == session)
+    let _ = channel.send(ready, ())
+    let _ = channel.receive(go)
+}
+
+type RoomLaw {
+    places: List[(Task[()], Sender[()])],
+    ready: Receiver[()],
+    spare: List[(Socket, Addr)],
+    seen: core.Reader[RoomLawSeen],
+    events: Sender[IngressEvent],
+    supervisor: Task[()],
+    directory: Task[()],
+    clock: Clock,
+}
+
+fn room_law(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    pool: u64,
+    count: u64,
+    sockets_max: u64,
+    size: u64,
+    spares: u64,
+) -> RoomLaw waits {
+    let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
+    let (to, from): (Sender[IngressEvent], Receiver[IngressEvent]) = channel.new(64u64)
+    let (seen, reader) = posted.new(shared.new(RoomLawSeen(free: 0u64, running: 0u64, most: 0u64)))
+    let (ready, said): (Sender[()], Receiver[()]) = channel.new(count)
+    let (take links, link_address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 4u16))
+    let mut accepting = take links
+    let mut held: List[(Listener, Socket)] = list.new()
+    let mut places: List[(Task[()], Sender[()])] = list.new()
+    let mut spare: List[(Socket, Addr)] = list.new()
+    for i in 0u64 .. count {
+        let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 32u16))
+        let place = result.unwrap(host.connect(n, link_address, Never))
+        let (take front, _) = result.unwrap(host.accept(mut accepting, Never))
+        list.push(mut held, (take listener, take front))
+        if i < spares {
+            list.push(mut spare, (take place, address))
+            continue
+        }
+        let (go, going): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let playing = task.spawn(
+            tasks,
+            bytes (262144u64 + 8u64 * size),
+            RoomLawPlace(
+                link: take place,
+                address,
+                size,
+                n,
+                tasks,
+                ready: channel.sender(ready),
+                go: take going,
+            ),
+            room_law_place,
+        )
+        list.push(mut places, (take playing, take go))
+    }
+    let supervisor = task.spawn(
+        tasks,
+        bytes (pool + 1048576u64),
+        RoomLawFronts(
+            pool,
+            sockets_max,
+            held: take held,
+            directory: take directory,
+            to: channel.sender(to),
+            from: take from,
+            seen: take seen,
+            tasks,
+            clock,
+        ),
+        room_law_supervise,
+    )
+    RoomLaw(
+        places: take places,
+        ready: take said,
+        spare: take spare,
+        seen: take reader,
+        events: take to,
+        supervisor: take supervisor,
+        directory: take dir_task,
+        clock,
+    )
+}
+
+fn room_law_step(law: RoomLaw) waits {
+    for (_, go) in law.places {
+        let _ = channel.send(go, ())
+    }
+}
+
+fn room_law_all(mut law: RoomLaw) waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(law.clock), 20000u64)
+    let count = list.len(law.places)
+    for i in 0u64 .. count {
+        let Ok(()) = channel.receive_until(law.ready, At(law.clock, end)) else {
+            while let Some((take place, _)) = list.pop(mut law.places) {
+                if let Ok(take ended) = task.try_join(take place) {
+                    result.unwrap(take ended)
+                }
+            }
+            fail("only \(i) of \(count) Places finished the step")
+        }
+    }
+}
+
+// The pool's free bytes once every Front has given back what it no longer uses.
+fn room_law_free(law: RoomLaw, wanted: u64) -> bool waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(law.clock), 5000u64)
+    while host.mono_ns(law.clock) < end {
+        if posted.read(law.seen).value.free >= wanted {
+            return true
+        }
+        host.sleep_until(law.clock, std.clock.deadline_after_ms(host.mono_ns(law.clock), 5u64))
+    }
+    false
+}
+
+fn room_law_seen(law: RoomLaw) -> RoomLawSeen {
+    let now = posted.read(law.seen)
+    let RoomLawSeen(free, running, most) = now.value
+    RoomLawSeen(free, running, most)
+}
+
+fn room_law_stop(take law: RoomLaw) waits {
+    let RoomLaw(
+        places: take places,
+        events: take events,
+        supervisor: take supervisor,
+        directory: take directory,
+        ..,
+    ) = take law
+    let mut playing = take places
+    while let Some((take place, take go)) = list.pop(mut playing) {
+        drop(take go)
+        let _ = task.join(take place)
+    }
+    let _ = channel.send(events, IngressLost)
+    let _ = task.join(take supervisor)
+    let _ = task.cancel_join(take directory)
+}
+
+fn room_law_running(law: RoomLaw, wanted: u64) -> bool waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(law.clock), 5000u64)
+    while room_law_seen(law).running != wanted {
+        if host.mono_ns(law.clock) >= end {
+            return false
+        }
+        host.sleep_until(law.clock, std.clock.deadline_after_ms(host.mono_ns(law.clock), 5u64))
+    }
+    true
+}
+
+// Every Place exchanges a message of the law's size, loses its connection and ends, and
+// after each of these the pool holds what it held before.
+fn room_law_run(take running: RoomLaw, pool: u64) waits {
+    let mut law = take running
+    room_law_all(mut law)
+    let connected = room_law_seen(law).free
+    for step in 0u64 .. 2u64 {
+        room_law_step(law)
+        room_law_all(mut law)
+        if !room_law_free(law, connected) {
+            fail("step \(step) left \(room_law_seen(law).free) of \(connected) free bytes")
+        }
+    }
+    room_law_step(law)
+    if !room_law_running(law, 0u64) || room_law_seen(law).free != pool {
+        fail("the ended Places kept \(pool - room_law_seen(law).free) bytes")
+    }
+    room_law_stop(take law)
+}
+
+@test
+fn places_with_one_connection_each_fit_a_small_ingress_pool(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+) waits {
+    // Room for four Places if each reserved its five connections at their largest.
+    let pool = 20971520u64
+    room_law_run(room_law(n, clock, tasks, pool, 32u64, 5u64, 100u64, 0u64), pool)
+}
+
+@test
+fn largest_messages_take_turns_in_a_full_ingress_pool(n: Net, clock: Clock, tasks: Tasks) waits {
+    // Beside four connected Places this has room for one such message, not for two.
+    let pool = 3145728u64
+    room_law_run(room_law(n, clock, tasks, pool, 4u64, 5u64, INGRESS_MAX_FRAME, 0u64), pool)
+}
+
+@test
+fn a_hostile_front_stops_at_its_own_share_of_the_pool(n: Net, clock: Clock, tasks: Tasks) waits {
+    let funding = result.unwrap(wire_front_funding(16u64, INGRESS_MAX_FRAME, false))
+    let share = option.unwrap(ingress_group_charge(funding.group_bytes, 16u64))
+    let pool = share + 2097152u64
+    let mut law = room_law(n, clock, tasks, pool, 2u64, 16u64, INGRESS_MAX_FRAME, 1u64)
+    let (take link, address) = option.unwrap(list.pop(mut law.spare))
+    let mut hostile = room_law_front(take link, address, tasks)
+    let mut clients: List[(ReadHalf, WriteHalf)] = list.new()
+    for _ in 0u64 .. 10u64 {
+        let (session, take from, take to) = framed_law_open(mut hostile, n, INGRESS_MAX_FRAME)
+        framed_law_send(mut hostile, Credit(session, 1u64))
+        list.push(mut clients, (take from, take to))
+    }
+    room_law_all(mut law)
+    let mut unfinished = room_law_client_packet(room_law_body(INGRESS_MAX_FRAME))
+    let _ = list.pop(mut unfinished)
+    let mut held: List[(ReadHalf, WriteHalf)] = list.new()
+    while let Some((take from, take to)) = list.pop(mut clients) {
+        let mut out = take to
+        let soon = std.clock.deadline_after_ms(host.mono_ns(clock), 2000u64)
+        let _ = edge_law_send_all(mut out, unfinished, At(clock, soon))
+        list.push(mut held, (take from, take out))
+    }
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    while room_law_seen(law).most < share / 2u64 {
+        if host.mono_ns(clock) >= end {
+            fail("ten unfinished messages took only \(room_law_seen(law).most) bytes")
+        }
+        host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5u64))
+    }
+    room_law_step(law)
+    room_law_all(mut law)
+    let most = room_law_seen(law).most
+    if most > share {
+        fail("ten unfinished messages took \(most) bytes of a \(share)-byte share")
+    }
+    drop(take held)
+    drop(take hostile)
+    room_law_step(law)
+    room_law_all(mut law)
+    room_law_step(law)
+    if !room_law_running(law, 0u64) || room_law_seen(law).free != pool {
+        fail("the ended Places kept \(pool - room_law_seen(law).free) bytes")
+    }
+    room_law_stop(take law)
+}

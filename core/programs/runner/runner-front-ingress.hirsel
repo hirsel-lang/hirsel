@@ -172,6 +172,8 @@ type FrontEvent: send =
     | ToPlace(Box[FrontIn])
     | BindingClosed(u64, FrontCause)
     | PlaceOutput(FrontOut)
+    | PlaceFrameWaits(u64, Sender[Bytes])
+    | PlaceFrame(Bytes)
     | PlaceDrained(Sender[()])
     | PlaceDisconnected
     | WithdrawListener(Sender[Listener])
@@ -542,6 +544,8 @@ type FrontSessionTable {
     deadlines: List[FrontDeadline],
     last_session: u64,
     scratch_left: u64,
+    // The largest sizes of the messages that hold scratch.
+    assembling: u64,
     unit_left: u64,
 }
 
@@ -567,6 +571,8 @@ type FrontFlow {
     // open legs on, the link reader gets no `link_ack`, so the Place's output stops; the
     // group's own inbox never does, because another loop may be waiting on it.
     link_ack: Option[Sender[()]],
+    frame_wait: Option[(u64, Sender[Bytes])],
+    frame_promised: u64,
 }
 
 type FrontRefusals {
@@ -589,6 +595,7 @@ type EdgeTransportLoop {
     events: Sender[FrontEvent],
     routing: Option[FrontRouting],
     h2: Option[Box[H2FrontPool]],
+    room: Option[FrontRoom],
 }
 
 type PlaceFrontLoop {
@@ -682,6 +689,7 @@ fn edge_transport_loop(
         events: take events,
         routing: take routing,
         h2: None,
+        room: None,
     )
 }
 
@@ -707,6 +715,7 @@ fn place_front_loop(group: EdgeTransportLoop, take out: Sender[FrontIn]) -> Plac
             deadlines: list.with_capacity(sockets),
             last_session: 0u64,
             scratch_left: limits.scratch,
+            assembling: 0u64,
             unit_left: front_unit_room(sockets, limits.frame),
         ),
         flow: FrontFlow(
@@ -716,6 +725,8 @@ fn place_front_loop(group: EdgeTransportLoop, take out: Sender[FrontIn]) -> Plac
             readiness_deferred: false,
             room_wanted: None,
             link_ack: None,
+            frame_wait: None,
+            frame_promised: 0u64,
         ),
     )
 }
@@ -742,7 +753,7 @@ fn h2_stream_count(group: EdgeTransportLoop) -> u64 noalloc {
 
 fn front_sockets_full(group: EdgeTransportLoop, legs: u64) -> bool {
     map.len(group.clients.connections) - legs + h2_conn_count(group) + group.lanes.ends
-        >= group.cfg.sockets_max
+        >= front_socket_cap(group)
 }
 
 fn on_front_transport(
@@ -815,6 +826,8 @@ fn on_front_transport(
             | runner.WithdrawListener(..)
             | runner.ListenerReleased
             | runner.LinkRoom
+            | runner.PlaceFrameWaits(..)
+            | runner.PlaceFrame(..)
             | runner.H1LegProbe(..)
             | runner.H1Protected(..)
             | runner.WriteLegReady(..)
@@ -943,7 +956,7 @@ fn start_front_client(
     mut dest: FrontDestination,
 ) -> bool waits {
     if front_sockets_full(group, attached_legs(dest))
-        || map.len(group.clients.connections) >= group.cfg.sockets_max {
+        || map.len(group.clients.connections) >= front_socket_cap(group) {
         match take arrival {
             NetworkClient(take socket, _) => {
                 let _ = front_try_refuse_socket(mut group, take socket, accepted)
@@ -1157,6 +1170,9 @@ fn stop_front_client_notify(
             }
             if row.scratch {
                 site.table.scratch_left += row.maximum
+            }
+            if row.lent {
+                site.table.assembling -= row.maximum
             }
             site.table.unit_left += row.unit_held
             if map.contains(site.flow.staged_sessions, s) {

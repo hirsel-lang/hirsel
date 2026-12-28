@@ -465,6 +465,9 @@ type IngressEvent: send =
     IngressOrder(Bytes)
     | IngressLost
     | IngressEnded(u64, bool)
+    | IngressWithdrew(u64)
+    | IngressRoom(u64, u64)
+    | IngressRoomBack(u64, u64)
     | IngressEdge(EdgeHandoff)
     | IngressH2Event(FrontEvent)
     | IngressSought(u64, Bytes)
@@ -580,6 +583,7 @@ type IngressGroup: send {
     tasks: Tasks,
     clock: Clock,
     events: Sender[IngressEvent],
+    granted: Receiver[u64],
 }
 
 fn run_ingress_group(take job: IngressGroup) waits {
@@ -595,10 +599,20 @@ fn run_ingress_group(take job: IngressGroup) waits {
         tasks,
         clock,
         events: take events,
+        granted: take granted,
     ) = take job
+    let room = FrontRoom(
+        transfer,
+        most: int.saturating_sub(funding.group_bytes, routed_front_base(sockets_max)),
+        events: channel.sender(events),
+        granted: take granted,
+        asked: false,
+        borrowed: 0u64,
+        short: false,
+    )
     let mut config = std.http.defaults()
     config.sockets_max = sockets_max
-    let clean = match serve_front_group(
+    let clean = match serve_lent_front_group(
         take listener,
         take place,
         tasks,
@@ -608,6 +622,7 @@ fn run_ingress_group(take job: IngressGroup) waits {
         funding,
         take commands,
         take routing,
+        Some(take room),
     ) {
         Ok(()) => true,
         Error(_) => false,
@@ -615,10 +630,32 @@ fn run_ingress_group(take job: IngressGroup) waits {
     let _ = channel.send(events, IngressEnded(transfer, clean))
 }
 
+type IngressRunning {
+    group: Task[()],
+    debit: u64,
+    lender: FrontLender,
+}
+
 type IngressGroups {
     controls: Map[u64, FrontControl],
-    running: Map[u64, (Task[()], u64)],
+    withdrawing: Map[u64, Task[()]],
+    running: Map[u64, IngressRunning],
     room: Option[u64],
+    waiting: Deque[(u64, u64)],
+}
+
+type IngressWithdrawal: send {
+    transfer: u64,
+    control: FrontControl,
+    events: Sender[IngressEvent],
+}
+
+// A Front may be waiting for the supervisor to lend it room, so the supervisor never waits
+// for a Front.
+fn run_ingress_withdrawal(take job: IngressWithdrawal) waits {
+    let IngressWithdrawal(transfer, control: take control, events: take events) = take job
+    let _ = withdraw_front_listener(take control)
+    let _ = channel.send(events, IngressWithdrew(transfer))
 }
 
 fn ingress_notice(mut output: WriteHalf, kind: u8, transfer: u64) -> bool waits {
@@ -678,6 +715,34 @@ fn attach_ingress_group(
     let Some((take listener, take place)) = ingress_attachment(transfer) else {
         return Ok(INGRESS_REFUSED)
     }
+    start_ingress_group(
+        mut groups,
+        generation,
+        sockets_max,
+        take registration,
+        transfer,
+        take listener,
+        take place,
+        tasks,
+        clock,
+        events,
+        directory,
+    )
+}
+
+fn start_ingress_group(
+    mut groups: IngressGroups,
+    generation: u64,
+    sockets_max: u64,
+    take registration: IngressRegistration,
+    transfer: u64,
+    take listener: Option[Listener],
+    take place: Socket,
+    tasks: Tasks,
+    clock: Clock,
+    events: Sender[IngressEvent],
+    directory: FrontDirectory,
+) -> Result[u8, Capacity] {
     let Ok(funding) = wire_front_funding(sockets_max, INGRESS_MAX_FRAME, false) else {
         return Ok(INGRESS_REFUSED)
     }
@@ -686,18 +751,19 @@ fn attach_ingress_group(
     ) = ingress_routing(directory, transfer, take registration, option.is_some(listener)) else {
         return Ok(INGRESS_REFUSED)
     }
-    let Some(debit) = ingress_group_charge(funding.group_bytes, sockets_max) else {
+    let base = routed_front_base(sockets_max)
+    let Some(debit) = ingress_group_charge(base, sockets_max) else {
         return Error(Capacity(requested: int.U64_MAX, available: 0u64))
     }
-    let remaining = match groups.room {
-        Some(available) if debit > available => return Error(Capacity(requested: debit, available)),
-        Some(available) => Some(available - debit),
-        None => None,
+    let available = ingress_free_room(groups)
+    if debit > available {
+        return Error(Capacity(requested: debit, available))
     }
     let (take control, take commands) = ingress_group_control(sockets_max)
+    let (grants, granted): (Sender[u64], Receiver[u64]) = channel.new(1u64)
     let group = task.try_spawn(
         tasks,
-        bytes funding.group_bytes,
+        bytes base,
         IngressGroup(
             transfer,
             generation,
@@ -710,14 +776,29 @@ fn attach_ingress_group(
             tasks,
             clock,
             events: channel.sender(events),
+            granted: take granted,
         ),
         run_ingress_group,
     )
         ?=> |(cap, _)| cap
+    let lender = FrontLender(grants: take grants, wake: channel.sender(control.events))
     map.insert(mut groups.controls, transfer, take control)
-    map.insert(mut groups.running, transfer, (take group, debit))
-    groups.room = remaining
+    map.insert(
+        mut groups.running,
+        transfer,
+        IngressRunning(group: take group, debit, lender: take lender),
+    )
+    change_ingress_room(mut groups, debit, 0u64)
     Ok(INGRESS_ATTACHED)
+}
+
+fn finish_ingress_group(mut groups: IngressGroups, transfer: u64) waits {
+    if let Some(take front) = map.remove(mut groups.running, transfer) {
+        let IngressRunning(group: take group, debit, ..) = take front
+        let _ = task.join(take group)
+        change_ingress_room(mut groups, 0u64, debit)
+        serve_room_waiters(mut groups)
+    }
 }
 
 fn forward_edge_arrivals(
@@ -880,6 +961,9 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
                 runner.IngressOrder(..)
                     | runner.IngressLost
                     | runner.IngressEnded(..)
+                    | runner.IngressWithdrew(..)
+                    | runner.IngressRoom(..)
+                    | runner.IngressRoomBack(..)
                     | runner.IngressEdge(runner.EdgeHanded(..) | runner.EdgeStopping)
                     | runner.IngressH2Event(..)
                     | runner.IngressSought(..)
@@ -1083,7 +1167,7 @@ fn supervise_ingress(
     )
 }
 
-// Cap HTTP/3's upfront task reservation inside `platform_main`'s 1 GiB root limit so HTTP,
+// Cap HTTP/3's upfront task reservation inside `platform_main`'s root limit so HTTP,
 // HTTPS, feeds, H3, and attached Place Front groups always fit together.
 const INGRESS_H3_BUDGET_CAP: u64 = 268435456u64
 
@@ -1250,9 +1334,27 @@ fn apply_ingress_command(
         },
         WithdrawGroup => {
             let kind = match map.remove(mut state.groups.controls, named) {
-                Some(take control) => {
-                    let _ = withdraw_front_listener(take control)
-                    INGRESS_WITHDRAWN
+                Some(
+                    take control,
+                ) => match task.try_spawn(
+                    tasks,
+                    bytes FRONT_SMALL_TASK_BYTES,
+                    IngressWithdrawal(
+                        transfer: named,
+                        control: take control,
+                        events: channel.sender(to),
+                    ),
+                    run_ingress_withdrawal,
+                ) {
+                    Ok(take leaving) => {
+                        map.insert(mut state.groups.withdrawing, named, take leaving)
+                        return true
+                    },
+                    Error((_, take job)) => {
+                        let IngressWithdrawal(control: take kept, ..) = take job
+                        let _ = withdraw_front_listener(take kept)
+                        INGRESS_WITHDRAWN
+                    },
                 },
                 None => INGRESS_REFUSED,
             }
@@ -1472,7 +1574,13 @@ fn supervise_ingress_loop(
         Some(selected) => Some(selected.demand.group_bytes),
         None => None,
     }
-    let groups = IngressGroups(controls: map.new(), running: map.new(), room: group_room)
+    let groups = IngressGroups(
+        controls: map.new(),
+        withdrawing: map.new(),
+        running: map.new(),
+        room: group_room,
+        waiting: deque.new(),
+    )
     let mut listeners = IngressListeners(running: list.new(), stops: list.new(), forwarding: None)
     let mut pending: Option[Listener] = None
     let mut pending_quic: Option[UdpSocket] = take quic_socket
@@ -1720,14 +1828,30 @@ fn supervise_ingress_loop(
                 }
                 continue
             },
+            IngressRoom(borrower, n) => {
+                front_room_asked(mut state.groups, borrower, n)
+                continue
+            },
+            IngressRoomBack(lender, n) => {
+                front_room_returned(mut state.groups, lender, n)
+                continue
+            },
+            IngressWithdrew(left) => {
+                let Some(take leaving) = map.remove(mut state.groups.withdrawing, left) else {
+                    continue
+                }
+                let _ = task.join(take leaving)
+                (INGRESS_WITHDRAWN, left)
+            },
             IngressEnded(ended, clean) => {
                 let was_active = option.is_some(map.remove(mut state.groups.controls, ended))
-                if let Some((take group, debit)) = map.remove(mut state.groups.running, ended) {
-                    let _ = task.join(take group)
-                    if let Some(available) = state.groups.room {
-                        state.groups.room = Some(available + debit)
+                if let Some(take leaving) = map.remove(mut state.groups.withdrawing, ended) {
+                    let _ = task.join(take leaving)
+                    if !ingress_notice(mut output, INGRESS_WITHDRAWN, ended) {
+                        break
                     }
                 }
+                finish_ingress_group(mut state.groups, ended)
                 let notice = if clean && was_active {
                     INGRESS_WITHDRAWN
                 } else {
@@ -1759,6 +1883,10 @@ fn supervise_ingress_loop(
         if !ingress_notice(mut output, kind, transfer) {
             break
         }
+    }
+    let leaving = replace(mut state.groups.withdrawing, map.new())
+    for take (_, take withdrawal) in take leaving {
+        let _ = task.cancel_join(take withdrawal)
     }
     stop_fleet_stream(mut state.fleet)
     while let Some(take running) = list.pop(mut feed_tasks) {

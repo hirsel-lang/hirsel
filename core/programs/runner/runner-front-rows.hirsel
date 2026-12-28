@@ -59,6 +59,7 @@ type FrontRow {
     timer: Option[u32],
     phase: RowPhase,
     scratch: bool,
+    lent: bool,
     shared_h1: bool,
     stated: bool,
     hello: bool,
@@ -322,7 +323,11 @@ fn front_row_emit(
         }
     }
     let size = list.len(payload) + extra
-    let most = group.limits.frame - 64u64
+    let most = if option.is_some(group.room) {
+        FRONT_FRAME_SMALL
+    } else {
+        group.limits.frame - 64u64
+    }
     if list.len(site.batch) + size + 24u64 * (list.len(site.spans) + 1u64) > most {
         if !front_flush(mut group, mut site) {
             return None
@@ -378,9 +383,16 @@ fn front_row_release_scratch(mut site: PlaceFrontLoop, mut row: Box[FrontRow]) {
         if deque.capacity(row.backlog) != 0u64 {
             row.backlog = deque.new()
         }
-        if row.scratch && !std.websocket.incomplete(row.decoder) {
+        if std.websocket.incomplete(row.decoder) {
+            return
+        }
+        if row.scratch {
             row.scratch = false
             site.table.scratch_left += row.maximum
+        }
+        if row.lent {
+            row.lent = false
+            site.table.assembling -= row.maximum
         }
     }
 }
@@ -436,6 +448,7 @@ fn front_row_next(
     data: Bytes,
     mut cursor: u64,
     mut spare: u64,
+    mut large: bool,
 ) -> (std.websocket.Event, CreditAmount) {
     let maximum = row.maximum
     let fixed = order.min(maximum, std.wsock.RECEIVE_LOAN_BYTES)
@@ -462,6 +475,7 @@ fn front_row_next(
         data,
         mut cursor,
         scoped fn(prefix: u64, have: u64, total: u64, text: bool) -> Result[u64, u16] {
+            large = total > fixed
             let limit = wire_preflight_with_limits(
                 prefix,
                 have,
@@ -495,6 +509,38 @@ fn front_row_next(
     (take decoded, remaining)
 }
 
+// The floor holds one piece of any message. A message longer than that waits for the rest
+// of its room before its next piece is read.
+fn front_row_admit(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    mut row: Box[FrontRow],
+    data: Bytes,
+    mut cursor: u64,
+) -> (std.websocket.Event, CreditAmount) waits {
+    let mut large = false
+    if option.is_none(group.room) {
+        return front_row_next(mut row, data, mut cursor, mut site.table.scratch_left, mut large)
+    }
+    let promised = front_promised(site)
+    if place_charge_free() < FRONT_ROOM_FLOOR / 2u64
+        && !front_make_room(mut group, promised, 0u64, true) {
+        return (Reject(1013u16), NO_CREDIT)
+    }
+    let (
+        take event,
+        remaining,
+    ) = front_row_next(mut row, data, mut cursor, mut site.table.scratch_left, mut large)
+    if large && !row.lent {
+        if !front_make_room(mut group, promised, front_message_room(row.maximum), true) {
+            return (Reject(1013u16), remaining)
+        }
+        row.lent = true
+        site.table.assembling += row.maximum
+    }
+    (take event, remaining)
+}
+
 fn front_row_decode(
     mut group: EdgeTransportLoop,
     mut site: PlaceFrontLoop,
@@ -504,7 +550,7 @@ fn front_row_decode(
     mut cursor: u64,
     sampled: Option[u64],
     take first: Option[(std.websocket.Event, CreditAmount)],
-) -> Option[bool] {
+) -> Option[bool] waits {
     let maximum = row.maximum
     let mut cached_now = sampled
     let mut pending = take first
@@ -552,7 +598,7 @@ fn front_row_decode(
         let stated = row.stated
         let (take decoded, remaining) = match replace(mut pending, None) {
             Some(take event) => take event,
-            None => front_row_next(mut row, data, mut cursor, mut site.table.scratch_left),
+            None => front_row_admit(mut group, mut site, mut row, data, mut cursor),
         }
         if std.websocket.incomplete(row.decoder) {
             if assembly == None {
@@ -1168,6 +1214,7 @@ fn front_framed(
             timer: None,
             phase: RowLive,
             scratch: false,
+            lent: false,
             shared_h1: false,
             stated: false,
             hello: false,
@@ -1663,7 +1710,8 @@ fn front_try_refuse_halves(
     take prior: Bytes,
     accepted: u64,
 ) -> bool {
-    if group.admission.refusing >= list.len(group.admission.refusals) {
+    if group.admission.refusing >= list.len(group.admission.refusals)
+        || !front_refusal_room(group) {
         return false
     }
     for position in 0 .. list.len(group.admission.refusals) {

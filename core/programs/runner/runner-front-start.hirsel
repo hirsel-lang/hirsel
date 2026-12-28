@@ -106,6 +106,7 @@ fn run_front_group(
         limits,
         take commands,
         take routing,
+        None,
     )
 }
 
@@ -122,6 +123,7 @@ fn run_front_pump(
     limits: GroupLimits,
     take commands: Option[FrontMailbox],
     take routing: Option[FrontRouting],
+    take lent: Option[FrontRoom],
 ) -> Result[(), NetError] waits {
     if cfg.sockets_max == 0u64
         || cfg.inbox_cap == 0u64
@@ -138,6 +140,8 @@ fn run_front_pump(
     }
     let FrontMailbox(events: take to, inbox: take inbox) = take command_queue
     let mut recycled: Option[Receiver[FrontSlab]] = None
+    let mut room = take lent
+    let borrows = option.is_some(room)
     let (
         take out,
         take room_wanted,
@@ -149,23 +153,39 @@ fn run_front_pump(
         },
         LinkedFront(take stream) => {
             let (take source, take output) = split_front_link(take stream)
-            let reading = task.spawn(
-                tasks,
-                bytes (
-                    limits.reader_bytes
-                        + 2u64 * limits.frame
-                        + front_unit_room(cfg.sockets_max, limits.frame)
-                ),
-                take source,
-                limits.frame,
-                channel.sender(to),
-                read_place_stream,
-            )
+            let reading = if borrows {
+                task.spawn(
+                    tasks,
+                    bytes FRONT_LINK_READER_BYTES,
+                    take source,
+                    limits.frame,
+                    channel.sender(to),
+                    read_place_frames,
+                )
+            } else {
+                task.spawn(
+                    tasks,
+                    bytes (
+                        limits.reader_bytes
+                            + 2u64 * limits.frame
+                            + front_unit_room(cfg.sockets_max, limits.frame)
+                    ),
+                    take source,
+                    limits.frame,
+                    channel.sender(to),
+                    read_place_stream,
+                )
+            }
             let (out, messages): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(cfg.inbox_cap)
             let (room_wanted, room_asked): (Sender[()], Receiver[()]) = channel.new(1u64)
+            let writer_grant = if borrows {
+                FRONT_LINK_WRITER_BYTES
+            } else {
+                limits.writer_bytes + 2u64 * limits.frame
+            }
             let writing = task.spawn(
                 tasks,
-                bytes (limits.writer_bytes + 2u64 * limits.frame),
+                bytes writer_grant,
                 take output,
                 channel.sender(to),
                 take messages,
@@ -179,7 +199,23 @@ fn run_front_pump(
     // The control does not pass through the Place, so its commands can overtake the routes.
     let mut early: Deque[FrontEvent] = deque.new()
     let index = loop {
-        match channel.receive(inbox) {
+        let mut arrived = channel.receive(inbox)
+        let framed = if let Ok(PlaceFrame(raw)) = view arrived {
+            let needed = 2u64 * list.len(raw) + front_index_bytes(list.len(raw))
+            if !front_place_room(mut room, clock, 0u64, needed) {
+                return Error(Exhausted)
+            }
+            let Some(take message) = decode_place_frame(raw) else {
+                return Error(Reset)
+            }
+            Some(take message)
+        } else {
+            None
+        }
+        if let Some(take message) = take framed {
+            arrived = Ok(PlaceOutput(take message))
+        }
+        match take arrived {
             Ok(PlaceOutput(Routes(sealed))) => {
                 let Some(take routes) = unseal_front(sealed) else {
                     return Error(Reset)
@@ -224,6 +260,14 @@ fn run_front_pump(
                         | runner.Busy(..),
                 ),
             ) => return Error(Reset),
+            Ok(PlaceFrameWaits(size, take reply)) => {
+                if !front_place_room(mut room, clock, 0u64, 3u64 * size) {
+                    return Error(Exhausted)
+                }
+                let body: Bytes = list.with_capacity(size)
+                // try_send-drop-ok: the reader waits on this slot alone
+                let _ = channel.try_send(reply, take body)
+            },
             Ok(PlaceDisconnected) => return Error(Reset),
             Ok(
                 take command,
@@ -240,6 +284,8 @@ fn run_front_pump(
                     | runner.ToPlace(..)
                     | runner.BindingClosed(..)
                     | runner.PlaceOutput(..)
+                    | runner.PlaceFrameWaits(..)
+                    | runner.PlaceFrame(..)
                     | runner.PlaceDrained(..)
                     | runner.PlaceDisconnected
                     | runner.WithdrawListener(..)
@@ -291,9 +337,14 @@ fn run_front_pump(
     } else {
         (None, None)
     }
+    let (accept_grant, relay_grant) = if borrows {
+        (FRONT_SMALL_TASK_BYTES, FRONT_SMALL_TASK_BYTES)
+    } else {
+        (limits.reader_bytes, 65536u64)
+    }
     let accepting = task.spawn(
         tasks,
-        bytes limits.reader_bytes,
+        bytes accept_grant,
         FrontAcceptJob(
             counts: take counts,
             intake: take intake,
@@ -312,7 +363,7 @@ fn run_front_pump(
         Ok(take pool) => {
             let relay = task.spawn(
                 tasks,
-                bytes 65536u64,
+                bytes relay_grant,
                 take noted,
                 channel.sender(to),
                 relay_front_readiness,
@@ -339,6 +390,7 @@ fn run_front_pump(
         take to,
     )
     group.admission.refusals = take refusals
+    group.room = take room
     let mut site = place_front_loop(group, take out)
     site.recycled = take recycled
     site.flow.room_wanted = Some(take room_wanted)
@@ -437,6 +489,7 @@ fn standalone_front(
         take cfg,
         front_group_limits(funding, 1u64),
         Some(take mailbox),
+        None,
         None,
         run_front_pump,
     )
@@ -883,19 +936,46 @@ pub fn serve_front_group(
     take commands: FrontMailbox,
     take routing: Option[FrontRouting],
 ) -> Result[(), NetError] waits {
+    serve_lent_front_group(
+        take listener,
+        take place,
+        tasks,
+        clock,
+        take config,
+        generation,
+        funding,
+        take commands,
+        take routing,
+        None,
+    )
+}
+
+fn serve_lent_front_group(
+    take listener: Option[Listener],
+    take place: Socket,
+    tasks: Tasks,
+    clock: Clock,
+    take config: std.http.Config,
+    generation: u64,
+    funding: FrontFunding,
+    take commands: FrontMailbox,
+    take routing: Option[FrontRouting],
+    take room: Option[FrontRoom],
+) -> Result[(), NetError] waits {
     let intake = match take listener {
         Some(take held) => NetworkListener(take held),
         None => RoutedOnly,
     }
-    run_front_group(
+    run_front_pump(
         take intake,
-        Connected(take place),
+        LinkedFront(Connected(take place)),
         tasks,
         clock,
         take config,
         front_group_limits(funding, generation),
         Some(take commands),
         take routing,
+        take room,
     )
 }
 
