@@ -1704,6 +1704,12 @@ grant that permits port 0. Dev reports each address in three places:
   failed edit. `HEALTH` and `ROW` are the session host's own answer for that Place: `Unknown`
   when the host does not answer, `NotInstalled` before the first release takes effect.
 
+For `dev trace`, `dev calls` and `dev replay`, `--state DIR` selects the session
+and `--member KEY` selects one of its Places. The host lists the keys of App
+members and of runtime-created Places, including those without a listener of
+their own. For a created Place the key is `places.key_text(reach.place)`.
+Omit `--member` to see the choices when more than one Place exists.
+
 **Forks in an App.** The root's member key is its tenant. Approving `fork: true`
 grants permission to copy history. The operator supplies the budget separately.
 The App's Catalog state directory is

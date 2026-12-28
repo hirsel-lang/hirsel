@@ -3541,16 +3541,18 @@ unless `--json` is given.
 | `hirsel dev link cut [DIR] [--json]` | Closes every relayed connection and clears both holds. |
 | `hirsel dev checkpoint NAME [DIR] [--json]` | Pauses the App at a clean cut, copies all its Stores, then reopens it. A completed copy replaces any earlier checkpoint with that name. |
 | `hirsel dev restore NAME [DIR] [--json]` | Reopens the App with the rows saved in checkpoint `NAME`. An unknown name returns `unknown_checkpoint` without pausing the host. |
-| `hirsel dev trace [DIR] [--follow] [--json]` | Prints the recent spans and events for a dev Place. Follow continues until the session ends or the reader detaches. |
-| `hirsel dev calls [DIR] [--json]` | Lists recent wire calls captured in the dev session's owner-only bounded call ring (`.hirsel-dev/calls.ring`). |
-| `hirsel dev replay <SEQ\|last> [DIR] [--latest] [--watch] [--json]` | Speculatively replays a captured Query, Transact or Compute call against the Store state the session's dev history captured for that exact call, imported into a private in-memory Store under the eval worker's limits, without touching the live Store; with `--watch`, pins the resolved sequence number and re-evaluates automatically on source edits, taking a fresh bounded read of the history for each evaluation. Exact replay needs the Runner's receipt for that call from the same session and lineage, matching its entry, arguments, caller and returned value. It refuses with a non-zero exit instead of falling back when history is disabled ([`host.dev.desk.timeline_bytes`](../launch-settings.md#host-dev-desk-timeline-bytes) is 0), when no receipt or more than one claims the call, when the call did not return, when its state was evicted or never captured, when the Store was restored or reset after the call or while the replay ran, or when the current schema no longer declares the captured catalog. `--latest` replays against the newest captured state instead. Every reply names the `mode` (`exact` or `latest`), the `requested_head` (the head the call's receipt names) and the `effective_head` (the head the replay read). Writes and emissions are discarded. Refuses Granted entries in favor of tape replay, and refuses event-emitting writers until the session can read their registered event limits and feeds from the serving Place. |
+| `hirsel dev trace [DIR] [--state DIR] [--member KEY] [--json]` | Starts capture on the selected Place and prints its recent wire queries. |
+| `hirsel dev calls [DIR] [--state DIR] [--member KEY] [--json]` | Lists the wire queries captured by that Place since tracing began, up to its ring capacity. |
+| `hirsel dev replay <SEQ\|last> [DIR] [--state DIR] [--member KEY] [--latest] [--json]` | Runs a captured query at its recorded Store head and compares the result with the original. `--latest` uses the latest head instead. The reply names the mode, requested head and effective head. |
 | `hirsel dev wait [DIR] [--json]` | Waits for the edit selected at invocation. Exits 0 when it activates, 1 on a failed edit and 75 if the outcome cannot be observed. |
 | `hirsel status [DIR] --context dev [--ready] [--json]` | Reads the live session's current serving state. |
 | `hirsel dev stop [DIR] [--json]` | Stops the session for the selected package. |
-| `hirsel eval (EXPR \| FILE.hirsel \| -) [--dev] [--in-package DIR] [--store SOURCE [--at SELECTOR]] [--what-if] [--step-limit N] [--byte-limit BYTES] [--row-limit N] [--read-limit BYTES] [--trace] [--json]` | Checks and runs a Hirsel expression or a module’s zero-argument `main()` on the pure evaluator. `--step-limit` counts [language steps](budgets.md#mem-30-step-bounds), including one for entry. Rendering has a separate 1 MiB limit across display and JSON together and a nesting limit of 128. Maps print in iteration order as `{key: value}` and as JSON arrays of key-value pairs. With `--dev` or `--store dev[:DIR]`, binds a read-only snapshot of the latest Store as `db` for an expression or passes it to `main(db: desk.Db)` for a module. Exits 0 on value, 1 on diagnostics, 2 on failure, 3 on cap. |
+| `hirsel eval (EXPR \| FILE.hirsel \| -) [--dev] [--in-package DIR] [--store SOURCE [--at SELECTOR]] [--member KEY] [--what-if] [--step-limit N] [--byte-limit BYTES] [--row-limit N] [--read-limit BYTES] [--trace] [--json]` | Checks and runs a Hirsel expression or a module’s zero-argument `main()` on the pure evaluator. `--step-limit` counts [language steps](budgets.md#mem-30-step-bounds), including one for entry. Rendering has a separate 1 MiB limit across display and JSON together and a nesting limit of 128. Maps print in iteration order as `{key: value}` and as JSON arrays of key-value pairs. With `--dev` or `--store dev[:DIR]`, binds a read-only snapshot of the latest Store as `db` for an expression or passes it to `main(db: desk.Db)` for a module. Exits 0 on value, 1 on diagnostics, 2 on failure, 3 on cap. |
 
-`--store dev:DIR` accepts a Store directory or a dev workspace with one serving
-Place. `--dev` and `--store dev` use `--in-package DIR` or the current directory.
+`--store dev:DIR` accepts a Store directory, a dev workspace or a session directory.
+`--dev` and `--store dev` use `--in-package DIR` or the current directory.
+For a live session, `--member KEY` selects the Place as for `dev calls`. A Store
+directory already selects one Store and refuses `--member`.
 The desk reads the public collections at one pinned head. `--row-limit` and
 `--read-limit` bound the whole snapshot, including keys and stored values.
 If either limit is exceeded the expression never runs. The JSON receipt reports
@@ -3573,11 +3575,28 @@ it reports a failure. A wake shows the time spent opening the store, preparing
 registration and reaching serving. With `--json`, these summaries are `event` records with
 `payload.event: "telemetry"` on the dev stream. Dev reads the Place's ring without a collector.
 
-`hirsel dev trace` defaults to the current package directory. Pass a member
-package directory for a workspace Place. It shows a bounded window from the current
-or most recent session and reports when earlier records expired. Text output
-indents child spans and events under their parent when the parent is present.
-`--json` emits one record per line with monotonic stamps and span and parent IDs.
+`dev trace`, `dev calls` and `dev replay` use the session in the current directory
+or the given App directory. `--state DIR` selects the session started with that
+directory, overriding the directory operand. With one Place the choice is automatic.
+With several, pass `--member KEY`. An omitted or unknown key in a multi-Place
+session lists all available keys. An unknown key also fails in a single-Place session.
+Use the App member key printed by dev or the [key of a created Place](launch.md#the-dev-loop).
+
+Start tracing each Place before making calls. Sequence numbers and `last` belong
+to that Place's capture. For example, run the first command, make a query on
+`hub`, then run the other two commands.
+
+```sh
+hirsel dev trace --state run-a --member hub
+hirsel dev calls --state run-a --member hub
+hirsel dev replay last --state run-a --member hub
+```
+
+With `--json`, trace emits one event per recorded query. Calls and replay return
+one result envelope each. The live Runner keeps its ring and query snapshots
+in memory. After it stops, `dev calls` without a member can still read an existing
+`.hirsel-dev/calls.ring` in the given directory. That file does not identify a
+member or contain the running Place's replay snapshots.
 
 `--link` is off by default. When present it binds a second loopback listener on an OS-assigned port, which dev reports like its other addresses ([dev addresses](launch.md#the-dev-loop)), and runs a protocol-blind byte relay between that listener and the Place's ordinary listener. The relay copies bytes only; it never parses, rewrites, injects or drops an individual frame. `--link` is accepted only on `hirsel dev`. Clients under test connect to the link address; tools that must stay healthy keep using the ordinary public address. A session started without `--link` refuses the `link` verbs as unavailable. With `--json`, each verb returns only after the relay has applied the requested state. Because the relay never parses the wire, client outcomes such as `InDoubt`, `Gap` and `Reset` remain Runner-produced states rather than test doubles.
 
