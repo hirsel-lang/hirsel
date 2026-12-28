@@ -1207,6 +1207,159 @@ fn save_header_group(mut next: Checkpoint, rows: Bytes) {
     }
 }
 
+// Rows of a kind keep their file and ordinal even when an earlier body changes length.
+// Names of functions already stand in the checkpoint directory.
+fn header_names(
+    m: source.syntax.Module,
+    counts: List[u64],
+    selected: Option[MemberEntry],
+) -> Digest {
+    let mut names: Bytes = []
+    put_selected_header(mut names, selected)
+    put_units_header(mut names, m)
+    for p in view m.packages {
+        put_str(mut names, p.id)
+        put_str(mut names, p.root)
+        put_bool(mut names, p.pinned)
+    }
+    for kind in 0u64 .. list.len(counts) {
+        if kind != int.widen(READ_FUNCTION) {
+            for i in 0u64 .. counts[kind] {
+                put_tok(mut names, m, item_name(m, int.narrow(kind), i))
+            }
+        }
+    }
+    digest_bytes(names)
+}
+
+fn header_aliases(m: source.syntax.Module) -> List[Digest] {
+    let mut out: List[Digest] = []
+    for p in view m.packages {
+        let mut buf: Bytes = []
+        for a in view p.aliases {
+            put_str(mut buf, a.alias)
+            put_u32(mut buf, a.package)
+        }
+        list.push(mut out, digest_bytes(buf))
+    }
+    take out
+}
+
+fn edited_headers(
+    m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    prior: Checkpoint,
+    next: Checkpoint,
+    counts: List[u64],
+    rows: HeaderRows,
+    mut went: List[List[u32]],
+) -> bool {
+    let aliases = header_aliases(m)
+    let imports = aliases != rows.aliases
+    if !aligned_units(next, prior)
+        && !(
+            imports
+                && prior.entries == next.entries
+                && next.build == prior.build
+                && next.fn_units == prior.fn_units
+                && next.fn_names == prior.fn_names
+        )
+        || prior.texts == next.texts && !imports
+        || list.len(prior.texts) != list.len(m.units)
+        || list.len(next.texts) != list.len(m.units)
+        || list.len(rows.aliases) != list.len(aliases)
+        || header_names(m, counts, selected) != rows.names
+        || declared_homes(m, counts) != rows.homes {
+        return false
+    }
+    let mut indirect = false
+    for kind in 0u64 .. list.len(counts) {
+        for i in 0u64 .. counts[kind] {
+            let u: u64 = int.widen(rows.homes[kind][i])
+            if u >= list.len(next.texts) {
+                continue
+            }
+            let package: u64 = int.widen(m.units[u].package)
+            if prior.texts[u] != next.texts[u] || aliases[package] != rows.aliases[package] {
+                went[kind][i] = NONE
+                if kind != int.widen(READ_FUNCTION) {
+                    indirect = true
+                }
+            }
+        }
+    }
+    if indirect {
+        drop_header_readers(m, declarations_in_order(m, counts), mut went)
+    }
+    true
+}
+
+// Index the spellings that can carry a changed type, alias or length once.
+// A function can read a declaration in its signature but never propagates
+// the change to another header. Copies and open bodies are checked anew.
+fn drop_header_readers(m: source.syntax.Module, order: List[u64], mut went: List[List[u32]]) {
+    let mut by_name: Map[String, u64] = map.new()
+    let mut readers: List[List[u64]] = []
+    let mut dirty: List[u64] = []
+    for row in order {
+        let kind = row & 7
+        if kind == int.widen(READ_FUNCTION) {
+            continue
+        }
+        let name = token_text(m, ir.narrow(row >> 32))
+        let slot = option.unwrap_or(name_index(by_name, name), list.len(readers))
+        if slot == list.len(readers) {
+            index_name(mut by_name, take name, slot)
+            list.push(mut readers, [])
+        }
+        if went[kind][(row & 0xffffffffu64) >> 3] == NONE {
+            list.push(mut dirty, slot)
+        }
+    }
+    for k in 0u64 .. list.len(order) {
+        let row = order[k]
+        let kind = row & 7
+        let i = (row & 0xffffffffu64) >> 3
+        if went[kind][i] == NONE {
+            continue
+        }
+        let end = if k + 1 < list.len(order) {
+            order[k + 1] >> 32
+        } else {
+            list.len(m.tokens)
+        }
+        let body = if kind == int.widen(READ_FUNCTION) && !signature_only(m.functions[i]) {
+            source.syntax.expr_span(m, m.functions[i].body).start
+        } else {
+            NONE
+        }
+        for t in (row >> 32) .. end {
+            if t >= list.len(m.tokens) || source.lex.span_of(m.tokens[t]).start >= body {
+                break
+            }
+            let Some(word) = string.view_utf8(source.syntax.spelling(m, ir.narrow(t))) else {
+                continue
+            }
+            if let Some(slot) = name_index(by_name, word) {
+                list.push(mut readers[slot], row)
+            }
+        }
+    }
+    while let Some(slot) = ir.pop(mut dirty) {
+        for row in replace(mut readers[slot], []) {
+            let kind = row & 7
+            let i = (row & 0xffffffffu64) >> 3
+            if went[kind][i] != NONE {
+                went[kind][i] = NONE
+                if kind != int.widen(READ_FUNCTION) {
+                    let name = token_text(m, ir.narrow(row >> 32))
+                    list.push(mut dirty, option.unwrap(name_index(by_name, name)))
+                }
+            }
+        }
+    }
+}
+
 // The saved pass of the whole program also serves one where only signatures differ: every other
 // header reads the same text in the same surroundings, and no header reads a signature that is
 // not its own. The requests replay in their order, so one that a changed signature makes or drops
@@ -1215,6 +1368,7 @@ fn save_header_group(mut next: Checkpoint, rows: Bytes) {
 // for something else have to miss them as well.
 fn open_program_headers(
     m: source.syntax.Module,
+    selected: Option[MemberEntry],
     c: Ctx,
     mut s: Session,
     mut headers: HeaderPass,
@@ -1230,9 +1384,6 @@ fn open_program_headers(
         return false
     }
     let changed = signature_edits(s.recording.previous, s.recording.next)
-    if list.is_empty(changed) {
-        return false
-    }
     compile_stats.enter(mut s.stats.sections)
     let own = (c.generic.functions, c.generic.records, c.generic.sums)
     let counts = declared_counts(m, own)
@@ -1246,6 +1397,30 @@ fn open_program_headers(
                 list.push(mut same, ir.narrow(i))
             }
             list.push(mut went, take same)
+        }
+        if list.is_empty(changed) {
+            let fits = edited_headers(
+                m,
+                selected,
+                s.recording.previous,
+                s.recording.next,
+                counts,
+                rows,
+                mut went,
+            )
+            if fits {
+                let was = ir.dup(went)
+                take_rows(m, own, take rows, take went, take was, false, mut headers)
+            }
+            compile_stats.leave(
+                mut s.stats.sections,
+                if fits {
+                    "headers_item_matches"
+                } else {
+                    "headers_item_miss"
+                },
+            )
+            return false
         }
         let mut names = no_changes()
         for i in 0u64 .. list.len(changed) {

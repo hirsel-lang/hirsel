@@ -6,6 +6,9 @@
 // of `formals`.
 type HeaderRows {
     log: HeaderContributions,
+    homes: List[List[u32]],
+    aliases: List[Digest],
+    names: Digest,
     tys: List[types.TypeRow],
     sites: List[Site],
     formals: List[SavedFormal],
@@ -19,6 +22,9 @@ type HeaderRows {
 fn no_header_rows() -> HeaderRows {
     HeaderRows(
         log: no_log(),
+        homes: [],
+        aliases: [],
+        names: [0; 8],
         tys: ir.empty_list(),
         sites: ir.empty_list(),
         formals: ir.empty_list(),
@@ -167,6 +173,16 @@ fn pack_header_rows(r: HeaderRows, counts: List[u64], marks: List[bool]) -> Byte
         par_put_bytes(mut buf, string.as_bytes(key))
     }
     put_bool(mut buf, r.log.bodies)
+    if list.len(counts) > int.widen(READ_CONSTANT) {
+        put_digest(mut buf, r.names)
+        put_var(mut buf, list.len(r.aliases))
+        for digest in r.aliases {
+            put_digest(mut buf, digest)
+        }
+        for rows in view r.homes {
+            put_rows(mut buf, rows)
+        }
+    }
     take buf
 }
 
@@ -332,6 +348,19 @@ fn unpack_header_rows(buf: Bytes, counts: List[u64], marks: List[bool]) -> Optio
         ir.push(mut r.stood, (t, par_rd_str(buf, mut pos, mut ok)))
     }
     r.log.bodies = par_rd_u8(buf, mut pos, mut ok) == 1
+    if list.len(counts) > int.widen(READ_CONSTANT) {
+        r.names = rd_digest(buf, mut pos, mut ok)
+        for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+            list.push(mut r.aliases, rd_digest(buf, mut pos, mut ok))
+        }
+        for n in counts {
+            let homes = rd_rows(buf, mut pos, mut ok)
+            if !ok || list.len(homes) != n {
+                return None
+            }
+            list.push(mut r.homes, take homes)
+        }
+    }
     if !ok || pos != list.len(buf) {
         return None
     }
@@ -531,6 +560,7 @@ type Handed {
     broken: String,
     // Whether the generic bodies are left to it too: only when each is written as it was.
     bodies: bool,
+    exact: bool,
     from: HeaderRows,
     // By kind, the row here of each declaration there, and the row there of each here or `NONE`.
     went: List[List[u32]],
@@ -548,6 +578,7 @@ fn no_handed() -> Handed {
         on: false,
         broken: "",
         bodies: false,
+        exact: false,
         from: no_header_rows(),
         went: ir.empty_list(),
         was: ir.empty_list(),
@@ -729,7 +760,7 @@ fn program_marks(m: source.syntax.Module, contained: bool) -> List[bool] {
 
 // Note what an item asked for in its turn. A pass after the first notes every item it checked.
 fn hear_item(mut c: Ctx, from: ReadMark, kind: u8, row: u64) {
-    if !c.log.on || !declared_in(c, item_kind(kind), row) {
+    if !c.log.on || kind > READ_FUNCTION && !declared_in(c, item_kind(kind), row) {
         return
     }
     let asks: u32 = ir.narrow(list.len(c.log.asks))
@@ -794,7 +825,8 @@ fn hear_values(
         if x.generics.len > 0 && !x.is_scoped {
             return false
         }
-        for v in low(schemas[i]) .. high(schemas[i]) {
+        let variants = own_variants(m, schemas, i)
+        for v in low(variants) .. high(variants) {
             hear_fields(c, m.variants[v].fields, mut out)
         }
     } else {
@@ -934,6 +966,7 @@ fn parameter_owner(m: source.syntax.Module, order: List[u64], i: u32) -> Option[
 // for nothing. A program that asked for no copy numbers its types otherwise, so it has none.
 fn seal_headers(
     m: source.syntax.Module,
+    selected: Option[MemberEntry],
     c: Ctx,
     own: (u64, u64, u64),
     next: Checkpoint,
@@ -1073,6 +1106,9 @@ fn seal_headers(
         return no_handover()
     }
     out.sites = replace(mut s.sites, ir.empty_list())
+    out.homes = declared_homes(m, counts)
+    out.names = header_names(m, counts, selected)
+    out.aliases = header_aliases(m)
     let marks = program_marks(m, contained)
     let rows = pack_header_rows(out, counts, marks)
     if alone {
@@ -1627,6 +1663,7 @@ fn open_header_group(
         let was = ir.dup(went)
         let bodies = saved.log.bodies
         take_rows(m, own, take saved, take went, take was, bodies, mut headers)
+        headers.handed.exact = bodies
         handed = if alone {
             rows_alone(take rows)
         } else {
@@ -1832,7 +1869,7 @@ fn handed_type(m: source.syntax.Module, mut c: Ctx, mut h: Handed, t: u32) -> u3
         types.RecordOf(r) => {
             let own = list.len(h.went[int.widen(READ_RECORD)])
             let x = if int.widen(r) < own {
-                h.went[int.widen(READ_RECORD)][int.widen(r)]
+                ir.narrow::[u64, u32](handed_row(mut h, READ_RECORD, r))
             } else {
                 handed_copy(m, mut c, mut h, int.widen(r) - own)
             }
@@ -1841,7 +1878,7 @@ fn handed_type(m: source.syntax.Module, mut c: Ctx, mut h: Handed, t: u32) -> u3
         types.SumOf(r) => {
             let own = list.len(h.went[int.widen(READ_SUM)])
             let x = if int.widen(r) < own {
-                h.went[int.widen(READ_SUM)][int.widen(r)]
+                ir.narrow::[u64, u32](handed_row(mut h, READ_SUM, r))
             } else {
                 handed_copy(m, mut c, mut h, int.widen(r) - own)
             }
@@ -2045,14 +2082,77 @@ fn set_fields(
     }
 }
 
+// The repeat mask ends at the previous pass. Extend it only for copies that have
+// a value in this pass of the same outline, in the same instance order.
+fn replay_copies(m: source.syntax.Module, mut headers: HeaderPass) -> u64 {
+    let h = view headers.handed
+    if !h.exact || h.pass == 0 {
+        return 0
+    }
+    if let Some(mut again) = headers.again {
+        return mark_copies(m, h, mut again, mut headers.signatures, mut headers.field_ty)
+    }
+    0
+}
+
+fn mark_copies(
+    m: source.syntax.Module,
+    h: Handed,
+    mut again: Repeats,
+    mut signatures: List[Signature],
+    mut field_ty: List[u32],
+) -> u64 {
+    let mut count = 0u64
+    for k in h.next .. list.len(h.from.log.heard) {
+        let x = h.from.log.heard[k]
+        if x.pass != h.pass {
+            break
+        }
+        let kind: u64 = int.widen(x.kind)
+        let i: u64 = int.widen(x.row)
+        if x.kind > READ_FUNCTION || x.values == NONE || i < list.len(h.was[kind]) {
+            continue
+        }
+        let n = if x.kind == READ_RECORD {
+            list.len(m.records)
+        } else if x.kind == READ_SUM {
+            list.len(m.sums)
+        } else {
+            list.len(m.functions)
+        }
+        if i >= n {
+            continue
+        }
+        while list.len(again.rows[kind]) <= i {
+            list.push(mut again.rows[kind], true)
+        }
+        again.rows[kind][i] = false
+        count += 1
+    }
+    if count > 0 {
+        while list.len(signatures) < list.len(m.functions) {
+            list.push(mut signatures, no_signature())
+        }
+        while list.len(field_ty) < list.len(m.fields) {
+            list.push(mut field_ty, types.NO_TYPE)
+        }
+    }
+    count
+}
+
 // What a dropped item asked for, its text here asks for in its own turn. So does a generic body
 // that is checked here.
 fn pass_dropped(mut h: Handed) {
     while h.next < list.len(h.from.log.heard) {
         let x = h.from.log.heard[h.next]
-        let own = x.kind == READ_BODY && !h.bodies
-        if x.pass > h.pass
-            || !own && h.went[int.widen(item_kind(x.kind))][int.widen(x.row)] != NONE {
+        let rows = view h.went[int.widen(item_kind(x.kind))]
+        let i: u64 = int.widen(x.row)
+        let keep = if i < list.len(rows) {
+            rows[i] != NONE && (x.kind != READ_BODY || h.bodies)
+        } else {
+            h.exact
+        }
+        if x.pass > h.pass || keep {
             return
         }
         h.next += 1
@@ -2075,14 +2175,35 @@ fn handed_item(
         return Ok(())
     }
     let declared = item_kind(kind)
-    if i >= list.len(h.was[int.widen(declared)]) {
-        return Ok(())
+    let old = if i < list.len(h.was[int.widen(declared)]) {
+        h.was[int.widen(declared)][i]
+    } else if h.exact && kind <= READ_FUNCTION {
+        ir.narrow(i)
+    } else {
+        NONE
     }
-    let old = h.was[int.widen(declared)][i]
     if old == NONE {
         return Ok(())
     }
     leave_items(mut c)
+    if i >= list.len(h.was[int.widen(declared)]) {
+        let copy_kind = if kind == READ_RECORD {
+            GENERIC_RECORD
+        } else if kind == READ_SUM {
+            GENERIC_SUM
+        } else {
+            GENERIC_FUNCTION
+        }
+        let row = instance_row(c.generic.instances, copy_kind, old)
+        if let Some(j) = row && j < list.len(h.from.copies) && h.from.copies[j].kind == copy_kind {
+            if handed_copy(m, mut c, mut h, j) != old {
+                h.broken = "copy_changed"
+            }
+            c.generic.current = ir.narrow(j)
+        } else {
+            h.broken = "copy_changed"
+        }
+    }
     let mut values = if h.pass == 0 && kind <= READ_FUNCTION {
         h.from.log.first[int.widen(kind)][int.widen(old)]
     } else {
@@ -2130,7 +2251,8 @@ fn handed_item(
         if kind == READ_RECORD {
             set_fields(m, mut c, mut h, mut at, m.records[i].fields, mut field_ty)
         } else if kind == READ_SUM {
-            for v in low(schemas[i]) .. high(schemas[i]) {
+            let variants = own_variants(m, schemas, i)
+            for v in low(variants) .. high(variants) {
                 set_fields(m, mut c, mut h, mut at, m.variants[v].fields, mut field_ty)
             }
         } else {
