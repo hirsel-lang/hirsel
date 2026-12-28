@@ -1795,7 +1795,9 @@ on the JavaScript heap. The exception is a call entry or open of an artifact tha
 fresh key reaches `hc_begin` as two 64-bit bigints. Reentry on a live call is
 refused.
 Run [`hirsel compute parity`](cli.md#checking-compute-parity) to compare
-these encoded calls on the host native target and Wasm32.
+these encoded calls on the host native target and Wasm32. The command accepts
+`--max-steps N` and `--max-memory BYTES` to raise its per-frame limits when a
+replay needs more work or memory.
 
 ### Scoped calls
 

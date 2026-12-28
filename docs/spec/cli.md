@@ -1549,6 +1549,10 @@ command. It never counts as a guest outcome.
 `--export` takes the same full definition path as `--entry`.
 Repeat `--export` or `--input` to run each supplied input against each selected
 export. An empty hex string encodes an empty argument frame.
+`--max-steps N` and `--max-memory BYTES` set the per-frame step and logical
+memory limits on both participants. They use positive decimal integers and
+default to 20000000 steps and 33554432 bytes. `--max-memory` accepts at most
+4294967296 bytes, the Wasm32 memory ceiling.
 
 `hirsel compute parity DIR --inputs FILE` reads a JSON array of objects with
 `export` and `input` string fields. Each object names a full definition path
@@ -1582,11 +1586,13 @@ outcome `NoMachine` on that target. After a failed step, every later frame
 has the outcome `Retired` on that target. Frame zero is the open, and frame
 numbers after it start at one.
 
-Each pair, open and frame gets the same SEM-10 argument frame, 32 MiB of logical byte credit
-and 20 million steps. On both targets the credit of a frame covers the state
-its machine holds. The command accepts at most `compute.wire_bytes` per frame
-(1 MiB by default). It reports the first differing byte or the differing
-outcome for each pair and each trace frame on stderr.
+Each pair, open and frame gets the same SEM-10 argument frame and the limits
+selected by `--max-memory` and `--max-steps`. On both targets the credit of a
+frame covers the state its machine holds. When a frame reaches either limit,
+the command names the limit, its value and the option that raises it. The
+command accepts at most `compute.wire_bytes` per frame (1 MiB by default). It
+reports the first differing byte or the differing outcome for each pair and
+each trace frame on stderr.
 Input numbers start at one and byte offsets start at zero. It exits 0 when
 all pairs and traces agree and 1 when any diverges. See
 [freestanding compute parity](compute.md#freestanding-compute-parity) for the

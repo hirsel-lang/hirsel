@@ -35,6 +35,12 @@ compares outcomes and returned bytes frame by frame. It does not compare held
 bytes across targets, because a build may charge less than the logical charge
 ([MEM-28](budgets.md#mem-28-charges-are-an-upper-bound)).
 
+`compute parity` gives every pair, open and frame the same positive decimal
+`--max-steps` and `--max-memory` values on both targets. Their defaults are
+20000000 steps and 33554432 bytes. Memory values above the Wasm32 ceiling of
+4294967296 bytes are refused before a build or run starts. A frame that reaches
+one of these limits reports the value and the option that raises it.
+
 ## Browser packet compute
 
 A freestanding Wasm32 machine can hold directional packet schedules, a sealer
