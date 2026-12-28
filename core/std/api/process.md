@@ -59,13 +59,37 @@ lifetimes. [Child ownership](../../../docs/spec/exec.md#exec-6-releasing-a-proc-
 
 ## Observing the CLI's stop signal
 
-`host.stopped(p: Process) waits` returns once the current process has received
-its first SIGTERM or SIGINT. If the signal arrived before the call, the call
-returns with that same stop. The wait observes task cancellation. Pass the
-`Process` capability through `main` to handle a stop. `SIGINT` or `SIGTERM`
-that was already ignored when the run started remains ignored.
+Take a subscription before announcing that the program is ready. Keep it
+through cleanup to survive further signals, or drop it before cleanup to
+let another Ctrl-C interrupt the cleanup.
 
-A second SIGTERM or SIGINT terminates the live process immediately. The stop's
-delivery passes [the replay point](../../../docs/spec/capabilities.md#cap-8-the-replay-point).
+```hirsel
+let mut stops = host.stops(p)
+let signal = host.next_stop(mut stops)
+```
+
+`host.stops(p: Process) -> Stops waits noalloc` starts listening immediately.
+`host.next_stop(mut s: Stops) -> StopSignal waits noalloc` waits for and
+removes one signal. The wait observes cancellation. The same subscription
+can wait again. Issue and delivery pass [the replay point](../../../docs/spec/capabilities.md#cap-8-the-replay-point).
+
+| StopSignal | Linux and macOS | Windows console |
+| --- | --- | --- |
+| `Interrupt` | SIGINT | Ctrl-C |
+| `Terminate` | SIGTERM | Console close, subject to the OS grace period |
+| `HangUp` | SIGHUP | No corresponding event |
+| `Quit` | SIGQUIT | Ctrl-Break |
+
+One occurrence of each kind can be pending at once, including between
+waits. Repetitions coalesce until read. If several kinds are pending,
+the first in the table wins. A second subscription shares the queue.
+One wait consumes one occurrence for all subscribers. The last drop
+discards pending signals and restores the previous dispositions. Signals
+inherited as ignored stay ignored. A Linux launcher that reserves SIGHUP
+for Stdin reload delivers it only on Stdin.
+
+A `provide.process()` trigger queues `Interrupt` even before the first
+subscription. Calling `process.trigger(mut trigger)` after a read queues
+another interrupt. Dropping the trigger alone sends nothing.
 
 [API overview](../API.md). [Core provider signatures](../../core/host.hirsel).

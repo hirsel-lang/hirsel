@@ -244,7 +244,9 @@ const DATA_CORES: u64 = DATA_WORKER_WIDTH + 8
 
 const DATA_STOP: u64 = DATA_CORES + 32
 
-const DATA_PROCESS_LOCK: u64 = DATA_STOP + 8
+const DATA_STOP_USERS: u64 = DATA_STOP + 8
+
+const DATA_PROCESS_LOCK: u64 = DATA_STOP_USERS + 8
 
 const DATA_PROCESSES: u64 = DATA_PROCESS_LOCK + 8
 
@@ -11136,9 +11138,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
             EntryProcess => {
-                emit_direct_call_fn(mut code, mut relocs, FN_PROCESS_INIT)
-                emit_test_rr(mut code, machine.RAX, machine.RAX)
-                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_E))
+                emit_mov_imm64(mut code, machine.RAX, 1)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
             EntryTasks => {
@@ -14244,7 +14244,8 @@ pub fn windows_direct_shell_descriptor() -> Bytes {
 }
 
 // The console callback runs on a system thread. It never consults a scheduler,
-// allocates, or takes a lock. 0 = disarmed, 1 = armed, 2 = latched.
+// allocates, or takes a lock. Bit 0 arms the callback. Bits 1, 2 and 4
+// stand for Ctrl-C, console close and Ctrl-Break respectively.
 fn win_process_handler() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
     let unhandled = net_label(mut a)
@@ -14253,10 +14254,20 @@ fn win_process_handler() -> Result[Win64DirectFunction, String] {
     emit_mov_r32_r32(mut a.code, machine.R12, machine.RCX)
     net_branch_imm(mut a, machine.R12, 2, CC_A, unhandled)
     emit_direct_lea_data(mut a.code, mut a.relocs, machine.R10, DATA_STOP)
-    net_imm(mut a, machine.RAX, 1)
-    net_imm(mut a, machine.R11, 2)
+    let enqueue = net_label(mut a)
+    net_imm(mut a, machine.R13, 2)
+    net_branch_zero(mut a, machine.R12, CC_E, enqueue)
+    net_imm(mut a, machine.R13, 16)
+    net_branch_imm(mut a, machine.R12, 1, CC_E, enqueue)
+    net_imm(mut a, machine.R13, 4)
+    net_place(mut a, enqueue)
+    net_load(mut a, machine.RAX, machine.R10, 0)
+    let retry = net_here(mut a)
+    net_branch_zero(mut a, machine.RAX, CC_E, unhandled)
+    net_mov(mut a, machine.R11, machine.RAX)
+    net_op(mut a, OP_OR, machine.R11, machine.R13)
     ir.put_bytes(mut a.code, b"\xf0\x4d\x0f\xb1\x1a") // lock cmpxchg [r10], r11
-    net_branch(mut a, CC_NE, unhandled)
+    net_branch(mut a, CC_NE, retry)
     // Returning from CTRL_CLOSE_EVENT ends the process. Give the main
     // thread the console's grace period to finish and unregister first.
     net_branch_imm(mut a, machine.R12, 2, CC_NE, accepted)
@@ -14279,19 +14290,26 @@ fn win_process_handler() -> Result[Win64DirectFunction, String] {
 
 fn win_process_init() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([], 0, 4)?
+    let ready = net_label(mut a)
     let done = net_label(mut a)
+    win_process_lock(mut a, true)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_STOP_USERS)
+    net_branch_zero(mut a, machine.RAX, CC_NE, ready)
     net_imm(mut a, machine.RDX, 1)
     emit_direct_store_data(mut a.code, mut a.relocs, DATA_STOP, machine.RDX)
     emit_direct_lea_fn(mut a.code, mut a.relocs, machine.RCX, FN_PROCESS_HANDLER)
     net_import(mut a, DIRECT_IAT_CONSOLE_HANDLER)
     emit_mov_r32_r32(mut a.code, machine.RAX, machine.RAX)
-    net_branch_zero(mut a, machine.RAX, CC_NE, done)
+    net_branch_zero(mut a, machine.RAX, CC_NE, ready)
     emit_direct_store_data(mut a.code, mut a.relocs, DATA_STOP, machine.RAX)
+    net_jump(mut a, done)
+    net_place(mut a, ready)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_STOP_USERS)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_STOP_USERS, machine.RAX)
     net_place(mut a, done)
-    // Live designation 1 is distinct from every even virtual generation.
+    win_process_lock(mut a, false)
     emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_STOP)
-    net_imm(mut a, machine.R10, 1)
-    net_at_most(mut a, machine.RAX, machine.R10)
     net_finish(take a, "process_init")
 }
 
@@ -14304,8 +14322,8 @@ fn win_process_lock(mut a: NetCode, acquire: bool) {
     }
 }
 
-// [next, older owned by this task, generation, fired]. Look up each time
-// under the registry lock. A waiter never retains a cell across a yield.
+// Peek for scheduler readiness (0), trigger (1), take one signal (2),
+// acquire (3), or release (4). A result of 5 means a withdrawn generation.
 fn win_process_state() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.R12, machine.R13, machine.R14], 0, 4)?
     let virtual_cell = net_label(mut a)
@@ -14313,33 +14331,79 @@ fn win_process_state() -> Result[Win64DirectFunction, String] {
     let release = net_label(mut a)
     let found = net_label(mut a)
     let read = net_label(mut a)
+    let drop_live = net_label(mut a)
     net_branch_imm(mut a, machine.RCX, 1, CC_NE, virtual_cell)
-    emit_direct_load_data(mut a.code, mut a.relocs, machine.RAX, DATA_STOP)
-    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_branch_imm(mut a, machine.RDX, 4, CC_E, drop_live)
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.R10, DATA_STOP)
+    net_load(mut a, machine.RAX, machine.R10, 0)
+    let retry = net_here(mut a)
+    net_imm(mut a, machine.R14, 0)
+    for arm in [0u64, 1u64, 3u64] {
+        let next = net_label(mut a)
+        net_imm(mut a, machine.R11, 2u64 << arm)
+        net_op(mut a, OP_AND, machine.R11, machine.RAX)
+        net_branch_zero(mut a, machine.R11, CC_E, next)
+        net_imm(mut a, machine.R14, arm + 1)
+        net_branch_zero(mut a, machine.RDX, CC_E, done)
+        net_op(mut a, OP_XOR, machine.R11, machine.RAX)
+        ir.put_bytes(mut a.code, b"\xf0\x4d\x0f\xb1\x1a") // lock cmpxchg [r10], r11
+        net_branch(mut a, CC_NE, retry)
+        net_jump(mut a, done)
+        net_place(mut a, next)
+    }
     net_jump(mut a, done)
+    net_place(mut a, drop_live)
+    win_process_lock(mut a, true)
+    emit_direct_load_data(mut a.code, mut a.relocs, machine.R14, DATA_STOP_USERS)
+    emit_sub_imm32(mut a.code, machine.R14, 1)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_STOP_USERS, machine.R14)
+    net_branch_zero(mut a, machine.R14, CC_NE, release)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_STOP, machine.R14)
+    emit_direct_lea_fn(mut a.code, mut a.relocs, machine.RCX, FN_PROCESS_HANDLER)
+    net_imm(mut a, machine.RDX, 0)
+    net_import(mut a, DIRECT_IAT_CONSOLE_HANDLER)
+    net_jump(mut a, release)
     net_place(mut a, virtual_cell)
     net_mov(mut a, machine.R12, machine.RCX)
     net_mov(mut a, machine.R13, machine.RDX)
-    net_imm(mut a, machine.R14, 2)
+    net_imm(mut a, machine.R14, 5)
     win_process_lock(mut a, true)
     emit_direct_load_data(mut a.code, mut a.relocs, machine.R10, DATA_PROCESSES)
     let walk = net_here(mut a)
     net_branch_zero(mut a, machine.R10, CC_E, release)
-    net_load(mut a, machine.RAX, machine.R10, 16)
+    net_load(mut a, machine.RAX, machine.R10, CELL_HANDLE)
     net_branch_rr(mut a, machine.RAX, machine.R12, CC_E, found)
     net_load(mut a, machine.R10, machine.R10, 0)
     net_jump(mut a, walk)
     net_place(mut a, found)
-    net_branch_zero(mut a, machine.R13, CC_E, read)
-    net_store_imm(mut a, machine.R10, 24, 1)
+    net_load(mut a, machine.R14, machine.R10, CELL_NOW)
+    net_branch_zero(mut a, machine.R13, CC_E, release)
+    net_branch_imm(mut a, machine.R13, 2, CC_E, read)
+    let users = net_label(mut a)
+    net_branch_imm(mut a, machine.R13, 1, CC_NE, users)
+    net_store_imm(mut a, machine.R10, CELL_NOW, 1)
+    net_jump(mut a, release)
+    net_place(mut a, users)
+    net_load(mut a, machine.RAX, machine.R10, CELL_WALL)
+    let drop = net_label(mut a)
+    net_branch_imm(mut a, machine.R13, 4, CC_E, drop)
+    emit_add_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.R10, CELL_WALL, machine.RAX)
+    net_jump(mut a, release)
+    net_place(mut a, drop)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
+    net_store(mut a, machine.R10, CELL_WALL, machine.RAX)
+    net_branch_zero(mut a, machine.RAX, CC_NE, release)
     net_place(mut a, read)
-    net_load(mut a, machine.R14, machine.R10, 24)
+    net_store_imm(mut a, machine.R10, CELL_NOW, 0)
     net_place(mut a, release)
     win_process_lock(mut a, false)
-    net_mov(mut a, machine.RAX, machine.R14)
     net_place(mut a, done)
+    net_mov(mut a, machine.RAX, machine.R14)
     net_finish(take a, "process_state")
 }
+
+const WIN_STOPS: u64 = 0x3000000000000000
 
 fn win_process_withdraw() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([machine.R12, machine.R13, machine.R14], 0, 4)?
@@ -14390,13 +14454,43 @@ fn win_process_provide() -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.R12, machine.RCX)
     net_mov(mut a, machine.R13, machine.RDX)
     net_zero_words(mut a, machine.R13, 4)
+    let held = net_label(mut a)
+    let next = net_label(mut a)
+    let trigger = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.R12, 0)
+    net_branch_imm(mut a, machine.RAX, 30, CC_E, next)
+    net_branch_imm(mut a, machine.RAX, 29, CC_NE, trigger)
+    net_load(mut a, machine.RCX, machine.R12, 8)
+    let virtual_cell = net_label(mut a)
+    net_branch_imm(mut a, machine.RCX, 1, CC_NE, virtual_cell)
+    net_call(mut a, FN_PROCESS_INIT)
+    net_branch_zero(mut a, machine.RAX, CC_E, invalid)
+    net_jump(mut a, held)
+    net_place(mut a, virtual_cell)
+    net_imm(mut a, machine.RDX, 3)
+    net_call(mut a, FN_PROCESS_STATE)
+    net_branch_imm(mut a, machine.RAX, 5, CC_E, invalid)
+    net_place(mut a, held)
+    net_load(mut a, machine.RAX, machine.R12, 8)
+    net_imm(mut a, machine.R10, WIN_STOPS)
+    net_op(mut a, OP_OR, machine.RAX, machine.R10)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_jump(mut a, done)
+    net_place(mut a, next)
+    net_load(mut a, machine.RCX, machine.R12, 8)
+    net_load(mut a, machine.RDX, machine.R12, 32)
+    net_call(mut a, FN_PROCESS_WAIT)
+    task_propagate(mut a)
+    net_store(mut a, machine.R13, 0, machine.RAX)
+    net_jump(mut a, done)
+    net_place(mut a, trigger)
     net_load(mut a, machine.RAX, machine.R12, 24)
     net_branch_zero(mut a, machine.RAX, CC_E, create)
     net_load(mut a, machine.RCX, machine.R12, 8)
     emit_sub_imm32(mut a.code, machine.RCX, 1)
     net_imm(mut a, machine.RDX, 1)
     net_call(mut a, FN_PROCESS_STATE)
-    net_branch_imm(mut a, machine.RAX, 2, CC_E, invalid)
+    net_branch_imm(mut a, machine.RAX, 5, CC_E, invalid)
     net_jump(mut a, done)
     net_place(mut a, create)
     net_imm(mut a, machine.RCX, 0)
@@ -14421,20 +14515,26 @@ fn win_process_provide() -> Result[Win64DirectFunction, String] {
 }
 
 fn win_process_wait() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.R12, machine.R13], 0, 4)?
+    let mut a = net_begin([machine.R12, machine.R13, machine.R14], 0, 4)?
     let done = net_label(mut a)
     let park = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RCX)
     net_mov(mut a, machine.R13, machine.RDX)
-    let again = net_here(mut a)
+    net_imm(mut a, machine.R14, 0)
+    net_imm(mut a, machine.R10, WIN_STOPS)
+    let again = net_label(mut a)
+    net_branch_rr(mut a, machine.R12, machine.R10, CC_B, again)
+    net_op(mut a, OP_XOR, machine.R12, machine.R10)
+    net_imm(mut a, machine.R14, 2)
+    net_place(mut a, again)
     net_mov(mut a, machine.RCX, machine.R13)
     net_call(mut a, FN_TASK_CHECK_CANCEL)
     task_propagate(mut a)
     net_mov(mut a, machine.RCX, machine.R12)
-    net_imm(mut a, machine.RDX, 0)
+    net_mov(mut a, machine.RDX, machine.R14)
     net_call(mut a, FN_PROCESS_STATE)
-    net_branch_imm(mut a, machine.RAX, 1, CC_E, done)
     net_branch_zero(mut a, machine.RAX, CC_E, park)
+    net_branch_imm(mut a, machine.RAX, 5, CC_NE, done)
     net_mov(mut a, machine.RCX, machine.R13)
     task_builtin(mut a, CAUSE_BOUNDS)
     net_place(mut a, park)
@@ -14442,11 +14542,12 @@ fn win_process_wait() -> Result[Win64DirectFunction, String] {
     task_park(mut a, T_STOP, machine.R12, machine.R9, machine.R9)
     net_jump(mut a, again)
     net_place(mut a, done)
+    emit_sub_imm32(mut a.code, machine.RAX, 1)
     net_finish(take a, "process_stopped")
 }
 
 fn win_process_live() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([], 0, 4)?
+    let mut a = net_begin([machine.R12], 0, 4)?
     let wait = net_label(mut a)
     let random = net_label(mut a)
     net_load(mut a, machine.RAX, machine.RCX, 56)
@@ -14459,6 +14560,9 @@ fn win_process_live() -> Result[Win64DirectFunction, String] {
     net_call(mut a, FN_HOST_RANDOM)
     task_exit(mut a)
     net_place(mut a, wait)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_call(mut a, FN_PROCESS_INIT)
+    net_mov(mut a, machine.RCX, machine.R12)
     net_load(mut a, machine.RDX, machine.RCX, 88)
     net_load(mut a, machine.RCX, machine.RCX, 64)
     net_call(mut a, FN_PROCESS_WAIT)

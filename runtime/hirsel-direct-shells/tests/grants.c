@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -78,6 +79,7 @@ extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, 
 
 static unsigned entered, delivered;
 static int first, second;
+static int stop_ready = -1;
 static void add(uint32_t cell, Word amount) {
     assert(cell == 7 && amount == 42);
     delivered++;
@@ -100,8 +102,11 @@ static uint8_t notify(Word ctx, Word *result, Word *input) {
 
 static uint8_t waiter(Word ctx, Word *result, Word *input) {
     (void)result;
-    Outcome wait = hirsel_core_host_io(ctx, 28, *input, 0, 0, 17);
+    Outcome held = hirsel_core_host_io(ctx, 29, *input, 0, 0, 17);
+    assert(!held.status && !held.error && held.value);
+    Outcome wait = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 18);
     assert(wait.status == 1);
+    hirsel_core_hostfile_drop(ctx, held.value);
     return wait.status;
 }
 
@@ -127,9 +132,59 @@ static uint8_t ignored_int_entry(Word ctx, Word cfg, Word out) {
     Join j = hirsel_core_join(ctx, pending, &value, 1);
     assert(!j.status && j.kind == 2 && j.causes);
     hirsel_core_causes_drop(j.causes);
+    Outcome held = hirsel_core_host_io(ctx, 29, process, 0, 0, 2);
+    assert(!held.status && !held.error && held.value);
     assert(!raise(SIGTERM));
-    Outcome wait = hirsel_core_host_io(ctx, 28, process, 0, 0, 2);
+    Outcome wait = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 3);
     assert(!wait.status && !wait.error);
+    hirsel_core_hostfile_drop(ctx, held.value);
+    return 0;
+}
+
+static uint8_t queue_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    assert(hirsel_core_host_io(ctx, 29, 20, 0, 0, 0).error);
+    Outcome a = hirsel_core_host_io(ctx, 29, process, 0, 0, 1);
+    Outcome b = hirsel_core_host_io(ctx, 29, process, 0, 0, 2);
+    assert(!a.status && !a.error && a.value && !b.status && !b.error && b.value);
+    int signals[] = {SIGQUIT, SIGHUP, SIGTERM, SIGINT};
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(!raise(signals[i]));
+        assert(!raise(signals[i]));
+    }
+    hirsel_core_hostfile_drop(ctx, a.value);
+    for (unsigned i = 0; i < 4; ++i) {
+        Outcome got = hirsel_core_host_io(ctx, 30, b.value, 0, 0, 3);
+        assert(!got.status && !got.error && got.value == i);
+    }
+    assert(!raise(SIGINT));
+    hirsel_core_hostfile_drop(ctx, b.value);
+    Outcome c = hirsel_core_host_io(ctx, 29, process, 0, 0, 4);
+    assert(!c.status && !c.error && c.value && !raise(SIGQUIT));
+    Outcome got = hirsel_core_host_io(ctx, 30, c.value, 0, 0, 5);
+    assert(!got.status && !got.error && got.value == 3);
+    hirsel_core_hostfile_drop(ctx, c.value);
+    return 0;
+}
+
+static uint8_t queued_second_stop_entry(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    assert(process == 9);
+    Outcome held = hirsel_core_host_io(ctx, 29, process, 0, 0, 6);
+    assert(!held.status && !held.error && held.value);
+    assert(write(stop_ready, "r", 1) == 1);
+    Outcome first_stop = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 7);
+    assert(!first_stop.status && !first_stop.error && first_stop.value == 0);
+    assert(write(stop_ready, "c", 1) == 1);
+    struct timespec cleanup = {.tv_sec = 0, .tv_nsec = 5000000};
+    while (nanosleep(&cleanup, &cleanup) != 0) {
+        assert(errno == EINTR);
+    }
+    Outcome second_stop = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 8);
+    assert(!second_stop.status && !second_stop.error && second_stop.value == 0);
+    hirsel_core_hostfile_drop(ctx, held.value);
     return 0;
 }
 
@@ -156,17 +211,18 @@ static uint8_t mixed(Word ctx, Word cfg, Word out) {
     hirsel_core_causes_drop(j.causes);
 
     Word task = 0;
+    Outcome held = hirsel_core_host_io(ctx, 29, process, 0, 0, 2);
+    assert(!held.status && !held.error && held.value);
     if (first == SIGINT) assert(!raise(first));
     else task = spawn(ctx, notify, first);
-    for (unsigned i = 0; i < 2; i++) {
-        Outcome wait = hirsel_core_host_io(ctx, 28, process, 0, 0, 2);
-        assert(!wait.status && !wait.error);
-    }
+    Outcome wait = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 3);
+    assert(!wait.status && !wait.error);
     if (task) {
         j = hirsel_core_join(ctx, task, &value, 2);
         assert(!j.status && !j.kind && value == 1);
     }
-    if (second) raise(second);
+    hirsel_core_hostfile_drop(ctx, held.value);
+    if (second) assert(!raise(second));
     return 0;
 }
 
@@ -487,36 +543,6 @@ static Word completed(Word ctx, Word task) {
     return value;
 }
 
-static bool stop_on_submit;
-extern Word __real_hirsel_core_reactor_submit(Word, Word, Word, Word, Word, Word, Word);
-Word __wrap_hirsel_core_reactor_submit(Word r, Word token, Word action, Word fd, Word data, Word len, Word aux) {
-    if (stop_on_submit) {
-        stop_on_submit = false;
-        assert(!raise(SIGTERM));
-    }
-    return __real_hirsel_core_reactor_submit(r, token, action, fd, data, len, aux);
-}
-
-static uint8_t stopped(Word ctx, Word *result, Word *input) {
-    Outcome wait = hirsel_core_host_io(ctx, 28, *input, 0, 0, 17);
-    assert(!wait.status && !wait.error);
-    *result = 1;
-    return 0;
-}
-
-static uint8_t stop_during_registration(Word ctx, Word cfg, Word out) {
-    (void)out;
-    Word process = hirsel_core_entry_grant(cfg, 8, 0);
-    Word a = spawn(ctx, stopped, process);
-    assert(hirsel_core_direct_yield(ctx));
-    // The first task is parked. Interrupt the second between its check and its watch.
-    stop_on_submit = true;
-    Word b = spawn(ctx, stopped, process);
-    assert(hirsel_core_direct_yield(ctx) && !stop_on_submit);
-    assert(completed(ctx, a) == 1 && completed(ctx, b) == 1);
-    return 0;
-}
-
 static uint8_t one_byte(Word ctx, Word *result, Word *input) {
     char byte = 0;
     Word buf[] = {(Word)&byte, 0, 1};
@@ -751,8 +777,6 @@ int main(void) {
     Word rules[11] = {[2] = 0x7f000001, [3] = 32 | (65535UL << 32)};
     Word mask = 14 | (1UL << 9) | (1UL << 8) | (1UL << 19);
     Word input[40] = {1048576, [5] = mask, [7] = (Word)params, [8] = 6, [9] = (Word)rules, [10] = 1};
-    assert(!hirsel_core_os_run(input, 0, stop_during_registration));
-    unchanged();
     for (int i = 0; i < 2; i++) {
         first = i ? SIGTERM : SIGINT;
         assert(!hirsel_core_os_run(input, 0, mixed));
@@ -761,12 +785,38 @@ int main(void) {
         assert(pid >= 0);
         if (!pid) {
             second = i ? SIGINT : SIGTERM;
+            assert(signal(second, SIG_DFL) != SIG_ERR);
             hirsel_core_os_run(input, 0, mixed);
             _exit(1);
         }
         int status;
         assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
         assert(WTERMSIG(status) == (i ? SIGINT : SIGTERM));
+    }
+    {
+        Word end_params[][2] = {{8, 0}, {9, 0}};
+        Word end_input[40] = {1048576, [5] = (1UL << 8) | (1UL << 9), [7] = (Word)end_params, [8] = 2};
+        assert(!hirsel_core_os_run(end_input, 0, queue_entry));
+        int ready[2];
+        assert(!pipe(ready));
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            assert(!close(ready[0]));
+            stop_ready = ready[1];
+            assert(!hirsel_core_os_run(end_input, 0, queued_second_stop_entry));
+            _exit(0);
+        }
+        assert(!close(ready[1]));
+        char byte;
+        assert(read(ready[0], &byte, 1) == 1 && byte == 'r');
+        assert(!kill(pid, SIGINT));
+        assert(read(ready[0], &byte, 1) == 1 && byte == 'c' && !close(ready[0]));
+        struct timespec gap = {.tv_sec = 0, .tv_nsec = 500000};
+        assert(!nanosleep(&gap, NULL));
+        assert(!kill(pid, SIGINT));
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
     assert(entered == 2 && delivered == 2);
     for (int i = 4; i <= 5; i++) {

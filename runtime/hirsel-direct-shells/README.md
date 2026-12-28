@@ -233,7 +233,8 @@ before any thread starts and op 32 reads a signalfd instead of fd 0. Each read
 with 128 bytes of spare capacity appends one `signalfd_siginfo` record. Signals
 sent while one is pending coalesce into the first. SIGHUP stays blocked after
 main returns, so a pending reload cannot change the exit status. Every other
-launch keeps ordinary SIGHUP delivery.
+launch keeps ordinary SIGHUP delivery. While reload is reserved, a held
+stop subscription receives no HangUp. The other three signals still queue.
 
 Op 182 returns an opaque handle only after restoring the terminal. The
 low byte of `error` is 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
@@ -1820,17 +1821,24 @@ read the value. The current limit pays, and mode 12 or the run's end wipes the
 matcher and the held bytes and refunds every payer. A caller that replays a
 recording must not make these calls.
 
-## Virtual process stops
+## Process stops
+
+Op 29 on a granted Process (handle 9) or a provided Process returns an
+owned subscription. Op 30 on that subscription consumes one pending
+signal or parks. Its value is 0 for SIGINT, 1 for SIGTERM, 2 for SIGHUP
+and 3 for SIGQUIT. The live queue holds one bit per kind and serves the
+lowest bit first. A wake is issued only when a bit becomes pending.
+`hirsel_core_hostfile_drop` releases one subscription. The last release
+discards the queue, restores the dispositions and closes the wake pair
+after any handler still using it has returned.
 
 The global ELF function `hirsel_core_provide_process` marks support for
 `hirsel_core_host_io(ctx, 228, 0, 0, 0, site)`. Success returns a Process in
-`value` and its StopTrigger in `written`. The current limit pays 32 bytes.
-Capacity refusal returns error 1, `value = 32` and `written = available`.
+`value` and its StopTrigger in `written`. The current limit pays 448 bytes.
+Capacity refusal returns error 1, `value = 448` and `written = available`.
 
-Call `hirsel_core_host_io(ctx, 228, trigger, 0, 1, site)` to fire the trigger.
-Firing is idempotent and needs no allocation. All current and future
-`hirsel_core_host_io(ctx, 28, process, 0, 0, site)` waits then complete.
-Handle 9 continues to wait on OS signals with a Process grant.
+Call `hirsel_core_host_io(ctx, 228, trigger, 0, 1, site)` to queue Interrupt.
+Firing is allocation-free and coalesces until a wait consumes it.
 `hirsel_core_hostfile_drop` closes the trigger without firing it.
 When the creating limit ends, its cells are withdrawn and refunded.
 Parked waits and later calls on either handle raise Bounds at the call site.

@@ -4,7 +4,8 @@
 /* Provider operations: Open 0, Read 1, Write 2, Close 3, TryLock 4, Unlock 5,
    Mkdir 6, Mkdtemp 7, Remove 8, RemoveTree 9, WallMs 10, MonoNs 11,
    Stdout 12, Stderr 13, Rename 14, SleepUntil 15, Sync 16, SyncDir 17, Random 18,
-   Connect 19, Listen 20, Accept 21, SendPair 26, RecvBounded 27, Stopped 28.
+   Connect 19, Listen 20, Accept 21, SendPair 26, RecvBounded 27, Stopped 28,
+   Stops 29, NextStop 30.
    ReadAt 37, WriteAt 38, Resolve 40, OpenDir 43, Entries 44, NextEntries 45,
    Stat 46, StatFile 47, CloseEntries 48, SleepUntilWall 77, RecvReady 78, Mkstemp 119, ZeroExtension 124,
    RenameDir 214, DirWindowsBacked 215.

@@ -381,18 +381,24 @@ capacity and return the count. With no spare capacity they return `Error(NoSpace
 before issue, even at EOF, and the cursor and buffer are unchanged. With room available, `Ok(0)` means EOF. Clear the buffer to reuse
 its storage, or reserve more space to continue appending.
 
-`host.stopped(p: Process) waits` completes after the process receives its first
-SIGTERM or SIGINT, including a signal received before the call. It is a
-cancellation point at entry and while waiting. Its issue and delivery pass
-the replay point ([CAP-8](#cap-8-the-replay-point)). Native entry installs the
-handlers before entering a program that receives `Process`, leaving `SIGINT`
-or `SIGTERM` ignored if it was already ignored when the run started. A second SIGTERM
-or SIGINT takes its default action and ends the process immediately. A launch
-without `Process` leaves the host's signal dispositions untouched, except as PID 1.
-Linux discards a signal with the default action sent to PID 1, so native entry there
-gives SIGTERM and SIGINT a handler if their action is the default. The signal ends the
-process at once with status 128 plus its number: 143 or 130. The second signal of a
-launch with `Process` does the same.
+A live `Process` allows `host.stops(p) -> Stops`. The first subscription
+starts handling SIGINT, SIGTERM, SIGHUP and SIGQUIT. The grant alone leaves
+signal dispositions unchanged. Ignored signals remain ignored. When the
+launcher reserves SIGHUP for the reload Stdin stream, only that stream
+receives SIGHUP. Each other handled signal queues one pending occurrence,
+including between calls. Further occurrences of the same kind coalesce
+until consumed. Additional subscriptions share the queue. Dropping the
+last subscription discards unread signals and restores the dispositions
+that preceded the first subscription. Linux PID 1 retains the runtime's
+default exit with status 130 for SIGINT and 143 for SIGTERM.
+
+`host.next_stop(mut s) -> StopSignal` removes one pending signal in
+declaration order (`Interrupt`, `Terminate`, `HangUp`, `Quit` respectively),
+waiting if necessary. It observes cancellation at entry and while waiting.
+Issue and delivery pass the replay point ([CAP-8](#cap-8-the-replay-point)).
+On Windows Ctrl-C, console close and Ctrl-Break supply `Interrupt`,
+`Terminate` and `Quit` respectively. Console close allows only the Windows
+grace period for cleanup. There is no Windows event for `HangUp`.
 
 `places.ensure`, `places.ensure_from`, `places.remove` and `places.list` are provider
 operations of a `Places` grant. Forking through `ensure_from` additionally requires

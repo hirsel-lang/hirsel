@@ -2,33 +2,43 @@ extern fn sigaction(sig: i32, action: u64, previous: u64) -> i32 noalloc
 extern fn raise(sig: i32) -> i32 noalloc
 extern fn hirsel_core_host_poll(fds: u64, count: u64, millis: u64) -> u64 noalloc
 
-// One write per Process lifetime. Leave it readable for every waiter, including
-// one interrupted between checking the latch and registering its descriptor.
 @private_kernel
-fn receive_stop(sig: i32) noalloc {
-    let p = rt.atomic_load64(rt.process_word(), Acquire)
-    let state = p + rt.offset_of(KernelState, stop_state)
-    let prior = rt.atomic_cas64(state, 1, 2, AcqRel)
-    if prior == 1 {
-        write_wake(rt.load64(p + rt.offset_of(KernelState, stop_writer)))
-        rt.atomic_store64(state, 3, Release)
-    } else if prior >= 2 {
-        tty_emergency()
-        default_stop(sig)
-    } else if c.raise(sig) != 0i32 {
-        stop(128 + rt.u64(sig))
+fn stop_bit(sig: i32) -> u64 noalloc {
+    if sig == 2i32 {
+        1
+    } else if sig == 15i32 {
+        2
+    } else if sig == 1i32 {
+        4
+    } else {
+        8
     }
 }
 
-// Disarm before closing. A handler that already claimed the write (2) must
-// finish (3) before either descriptor number can be reused.
+// Bit zero arms the writer. Each handler pins it by adding two, even when
+// another signal interrupts a handler. Only a new pending bit needs a wake.
+@private_kernel
+fn receive_stop(sig: i32) noalloc {
+    let p = rt.atomic_load64(rt.process_word(), Acquire)
+    let latch = p + rt.offset_of(KernelState, stop_state)
+    let prior = rt.atomic_fetch_add64(latch, 2, AcqRel)
+    if (prior & 1) != 0 {
+        let bit = stop_bit(sig)
+        let old = rt.atomic_fetch_or64(p + rt.offset_of(KernelState, stop_pending), bit, AcqRel)
+        if (old & bit) == 0 {
+            write_wake(rt.load64(p + rt.offset_of(KernelState, stop_writer)))
+        }
+    }
+    let unpin = rt.atomic_fetch_sub64(latch, 2, Release)
+}
+
+// Restore the dispositions first. Wait for in-flight writes before either
+// descriptor number can be reused. Unread wakes die with the queue.
 @private_kernel
 fn close_stop_wake(p: u64) noalloc {
     let latch = p + rt.offset_of(KernelState, stop_state)
-    if rt.atomic_cas64(latch, 1, 0, AcqRel) != 1 {
-        while rt.atomic_load64(latch, Acquire) == 2 { rt.spin_hint() }
-        rt.atomic_store64(latch, 0, Release)
-    }
+    let old = rt.atomic_fetch_and64(latch, 0xfffffffffffffffe, AcqRel)
+    while rt.atomic_load64(latch, Acquire) != 0 { rt.spin_hint() }
     let state = rt.borrow(KernelState, p)
     if state.stop_writer != state.stop_reader {
         let closed = c.hirsel_core_host_close(state.stop_writer)
@@ -76,6 +86,32 @@ fn init_signals() noalloc {
 }
 
 @private_kernel
+fn stop_signal(value: u64) -> i32 noalloc {
+    if value == 0 { 2i32 } else if value == 1 { 15i32 } else if value == 2 { 1i32 } else { 3i32 }
+}
+
+@private_kernel
+fn prior_action(p: u64, i: u64) -> u64 noalloc {
+    if i == 0 { p + rt.offset_of(KernelState, prior_int) }
+    else if i == 1 { p + rt.offset_of(KernelState, prior_term) }
+    else if i == 2 { p + rt.offset_of(KernelState, prior_hup) }
+    else { p + rt.offset_of(KernelState, prior_quit) }
+}
+
+@private_kernel
+fn restore_stops(p: u64) noalloc {
+    let state = rt.borrow_mut(KernelState, p)
+    let mut i = 0
+    while i < 4 {
+        if (state.stop_hooked & (1u64 << i)) != 0
+            && c.sigaction(stop_signal(i), prior_action(p, i), 0) != 0i32 { stop(102) }
+        i = i + 1
+    }
+    state.stop_hooked = 0
+    close_stop_wake(p)
+}
+
+@private_kernel
 fn acquire_stop() -> bool noalloc {
     let p = kernel_state()
     lock(p + rt.offset_of(KernelState, stop_lock))
@@ -90,26 +126,19 @@ fn acquire_stop() -> bool noalloc {
         rt.zero(action, 152)
         rt.store64(action, rt.ptr(receive_stop))
         restart_syscalls(action)
-        state.stop_hooked = 0
-        rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 1, Release)
-        let previous = p + rt.offset_of(KernelState, prior_int)
-        ok = c.sigaction(2i32, 0, live) == 0i32
-        if ok && rt.load64(live) != 1 {
-            ok = c.sigaction(2i32, action, previous) == 0i32
-            if ok { state.stop_hooked = state.stop_hooked | 1 }
-        }
-        if ok {
-            ok = c.sigaction(15i32, 0, live) == 0i32
-            if ok && rt.load64(live) != 1 {
-                ok = c.sigaction(15i32, action, p + rt.offset_of(KernelState, prior_term)) == 0i32
-                if ok { state.stop_hooked = state.stop_hooked | 2 }
+        state.stop_pending = 0
+        let armed = rt.atomic_fetch_or64(p + rt.offset_of(KernelState, stop_state), 1, AcqRel)
+        let mut i = 0
+        while i < 4 && ok {
+            let sig = stop_signal(i)
+            ok = c.sigaction(sig, 0, live) == 0i32
+            if ok && rt.load64(live) != 1 && (sig != 1i32 || state.stdin_fd == 0) {
+                ok = c.sigaction(sig, action, prior_action(p, i)) == 0i32
+                if ok { state.stop_hooked = state.stop_hooked | (1u64 << i) }
             }
-            if !ok && (state.stop_hooked & 1) != 0 {
-                if c.sigaction(2i32, previous, 0) != 0i32 { stop(102) }
-                state.stop_hooked = 0
-            }
+            i = i + 1
         }
-        if !ok { close_stop_wake(p) }
+        if !ok { restore_stops(p) }
     }
     if ok { state.stop_users = state.stop_users + 1 }
     unlock(p + rt.offset_of(KernelState, stop_lock))
@@ -122,31 +151,49 @@ fn release_stop() noalloc {
     lock(p + rt.offset_of(KernelState, stop_lock))
     let state = rt.borrow_mut(KernelState, p)
     state.stop_users = state.stop_users - 1
-    if state.stop_users == 0 {
-        if (state.stop_hooked & 1) != 0 && c.sigaction(2i32, p + rt.offset_of(KernelState, prior_int), 0) != 0i32 {
-            stop(102)
-        }
-        if (state.stop_hooked & 2) != 0 && c.sigaction(15i32, p + rt.offset_of(KernelState, prior_term), 0) != 0i32 {
-            stop(102)
-        }
-        state.stop_hooked = 0
-        close_stop_wake(p)
-    }
+    if state.stop_users == 0 { restore_stops(p) }
     unlock(p + rt.offset_of(KernelState, stop_lock))
+}
+
+// The nonblocking pipe (Darwin) or semaphore eventfd (Linux) carries one
+// token per bit. Read a token before claiming a bit so simultaneous readers
+// never consume another reader's wake or race publication by a handler.
+@private_kernel
+fn next_stop(ctx: u64, site: u64) -> Outcome noalloc {
+    let p = kernel_state()
+    let pending = p + rt.offset_of(KernelState, stop_pending)
+    let fd = rt.borrow(KernelState, p).stop_reader
+    let wake = rt.stack_alloc(8, 8)
+    let mut status = hirsel_core_poll_cancel(ctx, site)
+    let mut ready = false
+    while !ready && status == 0u8 {
+        let n = c.hirsel_core_host_read(fd, wake, 8)
+        if n == 8 {
+            ready = true
+        } else {
+            if rt.sys_errno(n) != 11 && rt.sys_errno(n) != 35 && rt.sys_errno(n) != 4 { stop(102) }
+            let rc = hirsel_core_io_wait(ctx, fd, 1, 0, 0xffffffffffffffff, 0, true)
+            if rt.sys_errno(rc) != 0 && rt.sys_errno(rc) != 4 { stop(102) }
+            status = hirsel_core_poll_cancel(ctx, site)
+        }
+    }
+    let mut signal = 0
+    while ready {
+        let bits = rt.atomic_load64(pending, Acquire)
+        signal = 0
+        while signal < 3 && (bits & (1u64 << signal)) == 0 { signal = signal + 1 }
+        let bit = 1u64 << signal
+        ready = (rt.atomic_fetch_and64(pending, 0xffffffffffffffff ^ bit, AcqRel) & bit) == 0
+    }
+    outcome(signal, 0, status)
 }
 
 @private_kernel
 fn await_stop(ctx: u64, site: u64) -> Outcome noalloc {
-    let p = kernel_state()
-    let state = p + rt.offset_of(KernelState, stop_state)
-    let fd = rt.borrow(KernelState, p).stop_reader
-    let mut status = 0u8
-    while status == 0u8 && rt.atomic_load64(state, Acquire) == 1 {
-        let rc = hirsel_core_io_wait(ctx, fd, 1, 0, 0xffffffffffffffff, 0, true)
-        if rt.sys_errno(rc) != 0 && rt.sys_errno(rc) != 4 { stop(102) }
-        status = hirsel_core_poll_cancel(ctx, site)
-    }
-    outcome(0, 0, status)
+    if !acquire_stop() { stop(102) }
+    let got = next_stop(ctx, site)
+    release_stop()
+    outcome(0, 0, got.status)
 }
 
 // Serve Stdin from a signalfd. Workers must inherit the blocked SIGHUP, so

@@ -250,6 +250,8 @@ static void reload_record(Word ctx, uint32_t marker) {
 static uint8_t reloading(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
+    Outcome held = hirsel_core_host_io(ctx, 29, 9, 0, 0, 0);
+    assert(!held.status && !held.error && held.value);
     queue_hup(1);
     for (int i = 0; i < 8; i++) assert(!kill(getpid(), SIGHUP));
     assert(hup_pending());
@@ -259,8 +261,9 @@ static uint8_t reloading(Word ctx, Word cfg, Word out) {
     reload_record(ctx, 2);
     assert(!pthread_join(sender, NULL));
     assert(!kill(getpid(), SIGHUP) && !kill(getpid(), SIGTERM));
-    Outcome r = hirsel_core_host_io(ctx, 28, 9, 0, 0, 0);
-    assert(!r.status && !r.error && hup_pending());
+    Outcome r = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 0);
+    assert(!r.status && !r.error && r.value == 1 && hup_pending());
+    hirsel_core_hostfile_drop(ctx, held.value);
     return 0;
 }
 
