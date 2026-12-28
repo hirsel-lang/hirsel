@@ -364,9 +364,10 @@ hirsel_ci lint
   Also supply `place_sdk/` from `hirsel sdk hirsel HOLDER -o place_sdk` on the
   built fleet holder. The SDK package takes its name from that directory.
   Supply the package store below. Extract the authenticated public Iroh tree
-  to `iroh@907b2a1f0ce7dc9938ba3a381f7bb99e74925815/` there. The native client,
-  witness and transport fixtures share that revision and resolve QUIC and
-  multipath from its `vendor/`.
+  to `iroh@006705ddb6efe15ac2cc350ede3d5ed668de6b5a/` there. Apply
+  [the QUIC API patch](../tests/fixtures/iroh-quic.patch) in that input tree
+  with `git apply`. The native client, witness and transport fixtures share
+  that revision and resolve QUIC and multipath from `core/vendor/`.
 * Run from an ordinary clone or an approved [linked worktree](#linked-worktrees).
   A `--shared` clone borrows objects from outside its grants and is refused.
 * On Linux x86-64, run `tools/hirsel-ci/build.sh fixtures INPUTS` with

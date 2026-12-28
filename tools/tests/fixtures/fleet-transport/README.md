@@ -15,19 +15,21 @@ three executable controls and rejected relay import. Use a new private
 ```bash
 set -eu
 export HIRSEL_MAX_JOBS=2 HIRSEL_OFFLINE=1
-pin=907b2a1f0ce7dc9938ba3a381f7bb99e74925815
+pin=006705ddb6efe15ac2cc350ede3d5ed668de6b5a
 git -C "$IROH" archive "$pin" -- iroh libs/paths libs/nat_traversal libs/path_driver \
-  libs/relay_wire libs/relay libs/blake3 libs/relay_transport libs/packet_relay tests/network_lab vendor | tar -xf - -C "$WORK"
+  libs/relay_wire libs/relay libs/blake3 libs/relay_transport libs/packet_relay tests/network_lab | tar -xf - -C "$WORK"
+patch -d "$WORK" -p1 < tools/tests/fixtures/iroh-quic.patch
+store="$PWD/core/vendor"
 cp -R tools/tests/fixtures/fleet-transport "$WORK/tests/"
 cd "$WORK"
 echo 'pkg_v1.Workspace(members:["tests/fleet-transport","tests/network_lab","libs/path_driver","libs/nat_traversal","libs/paths","libs/packet_relay","libs/packet_relay/service","libs/relay_wire","libs/relay","libs/blake3","libs/relay_transport","iroh"])' > hirsel.hdata
-"$HIRSEL" lock . --offline --package-store vendor
-"$HIRSEL" test tests/fleet-transport --all --frozen --package-store vendor \
+"$HIRSEL" lock . --offline --package-store "$store"
+"$HIRSEL" test tests/fleet-transport --all --frozen --package-store "$store" \
   --grant Random -j 2 --test-timeout 300 --rerun
-"$HIRSEL" build tests/fleet-transport --release --frozen --package-store vendor \
+"$HIRSEL" build tests/fleet-transport --release --frozen --package-store "$store" \
   --grant ReadOnlyDir=/keys --dir /quota --grant Args --grant Clock --grant Stdout \
   --grant 'Net=UdpBind 0.0.0.0/0 38223-38223;UdpSend 10.77.0.0/16 38222-38222' -o transit
-"$HIRSEL" build tests/fleet-transport --release --frozen --package-store vendor \
+"$HIRSEL" build tests/fleet-transport --release --frozen --package-store "$store" \
   --entry local/fleet_transport@1/main/endpoint --grant ReadOnlyDir=/keys \
   --grant 'Net=UdpBind 10.77.0.0/16 38222-38222;UdpSend 10.77.0.0/16 38223-38223;UdpBind 10.77.0.0/24 38224-38224;UdpSend 10.77.0.0/24 38224-38224' \
   --grant Clock --grant Random --grant Args --grant Stdout -o endpoint

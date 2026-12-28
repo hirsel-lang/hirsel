@@ -109,8 +109,8 @@ pub fn poll_revoke(mut a: CascadeAdapter, mut hub: LinkHub, room_name: Bytes, fe
 **Peer identity.** `certificate_chain` is a PEM certificate chain with the leaf
 first. Both nodes present their chains and negotiate ALPN
 `hirsel-cascade-1`. Under QUIC-3 the dialer pins the directory entry of the
-intended peer. The acceptor sets `client_pins` to the union of its listed
-`PeerPins`. An unknown certificate fails the handshake before any stream opens.
+intended peer. The acceptor sets `client_trust` to `Some(Pins(pins))`, where
+`pins` is the union of its listed `PeerPins`. An unknown certificate fails the handshake before any stream opens.
 
 Each side sends one wire version 2 `Hello` on the link control stream. A version
 mismatch closes the link with `ERR_MALFORMED_CTRL`. The receiver verifies the

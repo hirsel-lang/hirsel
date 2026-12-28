@@ -18,10 +18,10 @@ is pinned separately in the lock files.
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
 | h3 | [h3](https://github.com/hirsel-lang/h3/tree/8a99cdb642855294e1c80d7f782ebb797e46caca) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
-| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/6e9effb5954eeef83d7c46252aa458f50c7d87e7) |
+| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/f949e5ce0adc7c741f22c00da2774a6e86eb9666) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
-| quic | [quic](https://github.com/hirsel-lang/quic/tree/1079e242892562dd95a70fc0dacae1229def8595) |
+| quic | [quic](https://github.com/hirsel-lang/quic/tree/2a1c18ad73ed821e94b0aad2bf4de8981226ce2e) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/595fc0120ac3a9c0003a1e8c954ffab97cc8d732) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/f9e348aff1e7aeecf62a65928083c06c124c654c) |
 
