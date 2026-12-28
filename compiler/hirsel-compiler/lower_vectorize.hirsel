@@ -3,7 +3,12 @@ type LaneStream: plain + key {
     width: u64
 }
 
-type LaneInput: plain = BroadcastLane(u64) | ReadLanes(u64) | SameLanes | ShiftBy(u64)
+type LaneInput: plain =
+    BroadcastLane(u64)
+    | ReadLanes(u64)
+    | ReadLanes2(u64, u64)
+    | SameLanes
+    | ShiftBy(u64)
 
 type LaneMap: plain =
     IntegerMap(op: ir.BinaryOp, ty: ir.Int)
@@ -471,6 +476,23 @@ fn lane_input(
         return Error(MissMapInput)
     }
     Ok(BroadcastLane(rhs))
+}
+
+fn lane_input_two(
+    other: Option[(LaneStream, u64)],
+    first: Option[(LaneStream, u64)],
+    rhs: u64,
+) -> Result[LaneInput, LaneMiss] {
+    let Some((source, value)) = other else {
+        return Error(MissOperand)
+    }
+    let Some((read, _)) = first else {
+        return Error(MissOperand)
+    }
+    if rhs != value {
+        return Error(MissOperand)
+    }
+    Ok(ReadLanes2(read.base, source.base))
 }
 
 fn numeric_limit(s: Sums, rhs: u64, wide: bool) -> bool {
@@ -1051,6 +1073,7 @@ fn lane_plan(
     let mut stream: Option[LaneStream] = None
     let mut read = PR_NONE
     let mut other: Option[(LaneStream, u64)] = None
+    let mut first_read: Option[(LaneStream, u64)] = None
     let mut store = PR_NONE
     let mut second = PR_NONE
     for t in q.blocks {
@@ -1083,11 +1106,11 @@ fn lane_plan(
                         return Error(MissStreams)
                     }
                     let source = lane_source(b, s, u, c, g, a)?
-                    if let Some(first) = stream {
-                        if first.width != source.width {
+                    if let Some(source_stream) = stream {
+                        if source_stream.width != source.width {
                             return Error(MissWidths)
                         }
-                        if first.base == source.base {
+                        if source_stream.base == source.base {
                             return Error(MissSameStream)
                         }
                         other = Some((source, ir.value_name(x)))
@@ -1098,14 +1121,14 @@ fn lane_plan(
                 }
                 ir.Store(address: a, value: x) => {
                     let target = lane_source(b, s, u, c, g, a)?
-                    if let Some(first) = stream && store != PR_NONE {
+                    if let Some(source_stream) = stream && store != PR_NONE {
                         if read != PR_NONE || second != PR_NONE {
                             return Error(MissStreams)
                         }
-                        if target.width != first.width {
+                        if target.width != source_stream.width {
                             return Error(MissWidths)
                         }
-                        if first.base == target.base {
+                        if source_stream.base == target.base {
                             return Error(MissSameStream)
                         }
                         if !equal_words(words_of(s), store, ir.value_name(x)) {
@@ -1114,15 +1137,24 @@ fn lane_plan(
                         second = target.base
                         continue
                     }
-                    if let Some(first) = stream && first != target {
+                    if let Some(source_stream) = stream && source_stream != target {
                         let Some((source, value)) = other else {
                             return Error(MissStoreTarget)
                         }
                         if source != target {
-                            return Error(MissStoreTarget)
+                            if target.width != source_stream.width || target.width != source.width {
+                                return Error(MissWidths)
+                            }
+                            if source_stream.base == target.base || source.base == target.base {
+                                return Error(MissSameStream)
+                            }
                         }
-                        other = Some((first, read))
-                        read = value
+                        if source == target {
+                            other = Some((source_stream, read))
+                            read = value
+                        } else {
+                            first_read = Some((source_stream, read))
+                        }
                     }
                     store = ir.value_name(x)
                     stream = Some(target)
@@ -1158,7 +1190,9 @@ fn lane_plan(
         if place.width == 8 && other == None {
             return Error(MissOneStreamF64)
         }
-        let input = if rhs == read && other == None {
+        let input = if first_read != None {
+            lane_input_two(other, first_read, rhs)?
+        } else if rhs == read && other == None {
             SameLanes
         } else {
             lane_input(b, s, u, g, other, rhs)?
@@ -1198,7 +1232,11 @@ fn lane_plan(
         && !(op == ir.Mul && place.width < 8) {
         return Error(MissOperation)
     }
-    let input = lane_input(b, s, u, g, other, rhs)?
+    let input = if first_read != None {
+        lane_input_two(other, first_read, rhs)?
+    } else {
+        lane_input(b, s, u, g, other, rhs)?
+    }
     Ok((place, MapLanes(math: math, input: input)))
 }
 
@@ -1490,9 +1528,16 @@ fn vector_prefix(
     let mut extra = factor
     let mut shift = PR_NONE
     let mut other = PR_NONE
+    let mut first = PR_NONE
     let mut fold = ir.Add
     let mut kind = ir.U32
-    let second = if let FillLanes(second: v, ..) | MapLanes(input: ReadLanes(v), ..) = work {
+    let second = match work {
+        FillLanes(second: v, ..) | MapLanes(input: ReadLanes(v), ..) => v,
+        MapLanes(input: ReadLanes2(_, v), ..) => v,
+        FoldLanes(..) | CountLanes(..) | CountBytePair(..) => PR_NONE,
+        MapLanes(input: BroadcastLane(..) | SameLanes | ShiftBy(..), ..) => PR_NONE,
+    }
+    let third = if let MapLanes(input: ReadLanes2(v, _), ..) = work {
         v
     } else {
         PR_NONE
@@ -1506,6 +1551,25 @@ fn vector_prefix(
         let backward = front_word(mut w, mut g, ir.Sub, other, base)
         let mut apart = PR_NONE
         front_less(mut w, mut g, last, largest, mut apart)
+        front_less(mut w, mut g, span, forward, mut apart)
+        front_less(mut w, mut g, span, backward, mut apart)
+        front_test(mut w, mut g, apart)
+    }
+    if third != PR_NONE {
+        first = carry(b, s, u, mut g, mut w, third)
+        let largest = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
+        let extent = front_word(mut w, mut g, ir.Mul, last, stride)
+        let span = front_word(mut w, mut g, ir.Add, extent, stride)
+        let forward = front_word(mut w, mut g, ir.Sub, base, first)
+        let backward = front_word(mut w, mut g, ir.Sub, first, base)
+        let mut apart = PR_NONE
+        front_less(mut w, mut g, last, largest, mut apart)
+        front_less(mut w, mut g, span, forward, mut apart)
+        front_less(mut w, mut g, span, backward, mut apart)
+        front_test(mut w, mut g, apart)
+        let forward = front_word(mut w, mut g, ir.Sub, other, first)
+        let backward = front_word(mut w, mut g, ir.Sub, first, other)
+        let mut apart = PR_NONE
         front_less(mut w, mut g, span, forward, mut apart)
         front_less(mut w, mut g, span, backward, mut apart)
         front_test(mut w, mut g, apart)
@@ -1591,7 +1655,7 @@ fn vector_prefix(
         }
         MapLanes(
             math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ChooseFloat(..),
-            input: ReadLanes(..) | SameLanes,
+            input: ReadLanes(..) | ReadLanes2(..) | SameLanes,
         )
             | MapLanes(
                 math: FloatMap(..) | LimitMap(..) | ChooseFloat(..),
@@ -1627,6 +1691,9 @@ fn vector_prefix(
     if other != PR_NONE {
         other = front_word(mut w, mut g, ir.Add, other, offset)
     }
+    if first != PR_NONE {
+        first = front_word(mut w, mut g, ir.Add, first, offset)
+    }
     for i in 0u64 .. pairs {
         let off: u32 = ir.narrow(i * 16)
         if let FillLanes(..) = work {
@@ -1637,7 +1704,11 @@ fn vector_prefix(
             continue
         }
         let x = lane_pair(mut w)
-        lane_memory(mut w, mut g, address, off, x, false)
+        if first == PR_NONE {
+            lane_memory(mut w, mut g, address, off, x, false)
+        } else {
+            lane_memory(mut w, mut g, first, off, x, false)
+        }
         match work {
             FoldLanes(test: test, signed: signed, ..) => {
                 if stream.width == 1 && kind != ir.U8 {
@@ -1683,7 +1754,7 @@ fn vector_prefix(
             }
             MapLanes(
                 math: IntegerMap(..) | FloatMap(..) | LimitMap(..) | ChooseFloat(..),
-                input: BroadcastLane(..) | ReadLanes(..) | SameLanes,
+                input: BroadcastLane(..) | ReadLanes(..) | ReadLanes2(..) | SameLanes,
             )
                 | MapLanes(
                     math: FloatMap(..) | LimitMap(..) | ChooseFloat(..),
