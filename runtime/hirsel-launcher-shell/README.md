@@ -663,6 +663,8 @@ Failure 10 names one check. host-run makes 1 to 7 and 17 to 19. The pool worker 
 | 18 | The packed image file cannot be opened or stated. The value is the errno. |
 | 19 | The packed image file changed while it was being checked. |
 | 20 | The kernel refused to map the image's code. The value is the errno, 1 when the state directory is mounted `noexec`. |
+| 21 | The pool worker did not answer when it was told to end a Place, and the host is ending it. |
+| 22 | The pool worker does not support the version of the image plan. The value is that version. |
 
 A start with a stream first opens another `custody.sock` connection and
 writes the 8-byte operation number. Host-run checks its peer the same way.

@@ -332,6 +332,8 @@ image on this host until the operator lifts quarantine. Run
 `pack-check unquarantine IMAGE_DIGEST` from the host state directory, using the
 64 hexadecimal digits after `quarantine-` in the marker name. The command removes
 that one marker and syncs the directory. Another fault can quarantine the image again.
+A start that quarantine blocks says so, with how the earlier run ended while the host still
+knows it.
 
 Setting this to 0 ignores existing markers and stops recording new ones. Returning to 1
 restores any remaining blocks. The host checks image integrity and format in both modes.
