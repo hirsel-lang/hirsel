@@ -123,7 +123,7 @@ Running releases remain collection roots independently of this setting.
 
 <a id="host-front-drain-ms"></a>
 
-## host.front_drain_ms
+## `host.front_drain_ms`
 
 Accepts a u64 in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
 
