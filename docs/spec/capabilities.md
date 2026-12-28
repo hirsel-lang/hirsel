@@ -91,8 +91,7 @@ it ([installed profiles](exec.md#installed-profiles)). A `HostExec` parameter is
 `Exec=host` on the build of a standalone executable whose root declares it, or by the operator's
 approval of one `hirsel run`
 ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)). No capability alone
-permits writing a secret in plaintext, which needs a rule of the application root and the
-build's approval ([SECRET-7](secret.md#secret-7-plaintext-delivery)).
+permits writing a secret in plaintext, which needs a rule of the application root ([SECRET-7](secret.md#secret-7-plaintext-delivery)).
 
 A `Handover` grant lets a dedicated process participate in its launcher's
 [live TCP handover](net.md#net-21-live-tcp-handover). It grants no address rules.

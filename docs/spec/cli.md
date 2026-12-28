@@ -1840,7 +1840,7 @@ build puts in `native.policy`:
 | `filesystem_root` | Whether a `Dir`, `ReadOnlyDir` or `DirView` grant has an absolute path whose text resolves to `/`. |
 | `child_authority` | What the mode lets a child do: `none`, `named_profiles`, or `os_user` for the whole authority of the user who runs the program. |
 | `grants` | One row for each grant, with its `origin`, `name` and `scope`, in the record's order. `origin` is `root` for a grant the application's manifest declares and `build` for one a `--grant` gives. |
-| `disclosures` | One row for each [disclosure rule](secret.md#secret-7-plaintext-delivery): `origin`, `recipient` (`stdout_plain` or `host_stdin`), `role` (null for `stdout_plain`), `sources` (`terminal`, `stream`) and `warning`, which says who receives the plaintext. Empty for a program that discloses nothing. |
+| `disclosures` | One row for each [disclosure rule](secret.md#secret-7-plaintext-delivery): `origin`, `recipient` (`stdout_plain` or `host_stdin`), `role` (null for `stdout_plain`), `sources` (a list of the [rule's sources](secret.md#secret-7-plaintext-delivery)) and `warning`, which says who receives the plaintext. Empty for a program that discloses nothing. |
 
 A file with no policy, more than one, or a policy that is malformed or
 contradicts itself is refused with exit 1. The policy is what the file says about
@@ -2650,8 +2650,8 @@ grant ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-an
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only
 once its operator [allowed that run](#approving-what-an-app-asks-for).
-`Disclose=RULE` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is likewise for `hirsel build`
-alone.
+A `Disclose` rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is no `--grant`: the
+manifest alone declares it, and every command refuses a typed one by name.
 
 With `hirsel run --json`, redirect guest stdout to file descriptor 3 and guest
 stderr to file descriptor 4: `hirsel run app --json 3>guest.out 4>guest.err`. Standard output
@@ -2788,8 +2788,8 @@ A build refuses:
 - another root for an `InstalledDir` or `ScopedDir` grant
 - the root of another directory grant of the program
 - these options with `--dir`, `--remote`, `--emit`, `--recipe`, `--inputs`, `--workspace` or
-  `--built-program`, or with a `--grant` that replaces the manifest's grants. `Exec=host` and
-  `Disclose=RULE` only approve a declared grant, so they can stand beside these options.
+  `--built-program`, or with a `--grant` that replaces the manifest's grants. `Exec=host`
+  only approves a declared grant, so it can stand beside these options.
 
 The values are part of the program's identity, so builds with different values never share a
 cached executable. The manifest and lock stay as they are. `hirsel dev` takes none of these
@@ -3184,8 +3184,8 @@ x86-64 Linux executable. A remote build accepts the program's declared grants.
 When the program needs an `Exec` policy or a foreign archive the client links
 the compiled partition with the local policy and verified archive. The worker
 receives no vault values, policy bytes or directory contents. The client refuses
-`HostExec`, disclosure grants, explicit worker counts, native instance limits
-and program arguments before compiling.
+`HostExec`, explicit worker counts, native instance limits and program
+arguments before compiling.
 `--store` and `--metrics` are unavailable remotely.
 The client checks the package locally and sends a batch containing the
 compiler identity and normalized recipe closure to the trusted builder.

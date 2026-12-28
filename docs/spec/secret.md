@@ -334,34 +334,46 @@ retires the binding. Restoration must establish freshness independently.
 
 ### SECRET-7: Plaintext delivery
 
-A program may read a secret from the controlling terminal or from a protected stream, and
-write its bytes to its standard output or to the standard input of a host command. Each
-delivery passes three checks: the secret was read with that exact use, the application root
-declares the rule and the build approves it, and the caller holds the live destination.
+A program may write the bytes of a secret to its standard output or to the standard input of
+a host command. Each delivery passes three checks: the secret has that exact use, the
+application root declares a rule for the use and the secret's source, and the caller holds the
+live destination. The declaration is the only one: no build, run or deployment asks for it again.
 `Stdout`, `Exec=host`, `tls_send`, `seal`, holding the secret and depending on a package give
 none of them.
 
 **Uses.** `stdout_plain` permits `stdout.send_secret`. `host_stdin(<role>)` permits
 `exec.send_secret` to a child whose standard input is `Delivery(<role>)`. A role is 1 to 64
-bytes of `a` to `z`, `0` to `9`, `_` and `-`. A policy holds at most one `host_stdin`. Only
-the reads below make a secret with these uses. `secret.narrow` can keep or drop them. A launch
-grant, a `Vault`, `Env` or `Cred` source, `seal`, `unwrap` and every derivation refuse them,
-so no other secret can gain them.
+bytes of `a` to `z`, `0` to `9`, `_` and `-`. A policy holds at most one `host_stdin`.
+`secret.narrow` can keep or drop them.
 
-**Rules.** The application's program grants list each rule, and the build repeats its text:
+**Rules.** The application's program grants list each rule once:
 
 ```text
 Disclose("host_stdin(helper) from terminal,stream")
-hirsel build app -o tool --grant 'Disclose=host_stdin(helper) from terminal,stream'
+Disclose("stdout_plain from vault,derived")
 ```
 
-A rule is a use, ` from ` and its sources: `terminal`, `stream` or `terminal,stream`. One use
-has one rule. The build refuses a declared rule without the same grant, and a grant without
-the same declared rule. A rule needs the capabilities it uses: `Stdout` for `stdout_plain`,
+A rule is a use, ` from ` and one or more sources in this order, joined by `,`:
+
+| Source | The secrets it covers |
+|---|---|
+| `terminal` | `tty.read_secret` |
+| `stream` | the captures below, from standard input or a child's output |
+| `vault` | a `Secret` grant with a `Sealed` source |
+| `env` | a `Secret` grant with an `Environment` source |
+| `cred` | the secrets of a `Cred` grant, whatever its source |
+| `derived` | every derivation from another secret, and `unwrap` |
+| `file` | a `Secret` grant with a `File` source, a pipe or a `.env` file |
+| `seal` | `secret.seal` of bytes the program already holds |
+
+One use has one rule. A rule needs the capabilities it uses: `Stdout` for `stdout_plain`,
 `HostExec` for `host_stdin`, `ControllingTerminal` for `terminal`, and `Stdin` or `HostExec`
-for `stream`. A read whose uses hold `stdout_plain` or `host_stdin` is refused unless a rule
-names that use and the read's source. A dependency cannot declare a rule for the application.
-`run`, `test`, `deploy` and recipes refuse a rule, and it needs a Linux target.
+for `stream`. A secret whose uses hold `stdout_plain` or `host_stdin` is not made unless a rule
+names that use and the secret's source. A build refuses a `Secret` or `Cred` binding of the
+manifest without that rule, a launch refuses one that a `--grant` gives, and an operation of the
+program returns its own error. A dependency cannot declare a rule for the application. A test
+program declares its rules in its own grants. A rule applies in `run`, `test`, `deploy` and a
+built executable, on Linux and macOS. A Windows target refuses it.
 
 **Reads.** `ControllingTerminal` is the terminal of the caller's session, whatever the
 standard streams are.
@@ -415,7 +427,7 @@ Laws:
 
 - a secret without the exact use, or from a source the rule does not name, reaches no
   recipient, and the refused call writes nothing;
-- a secret that a launch grant, `seal`, `unwrap` or a derivation made has neither use;
+- one declared rule delivers a secret of each source it names, and of no other source;
 - a child launched without the role, or with another one, receives nothing;
-- a build whose rules and approvals differ makes no executable;
+- a manifest binding with a delivery use that no rule covers makes no executable;
 - two builds that differ only in a rule carry different policy records.

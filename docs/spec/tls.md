@@ -633,9 +633,9 @@ most once:
 | `mtls_client_id(<patterns>)` | `tls.connect_presenting`, `tls.connect_presenting_profiled` or `tls.connect_over_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
 
-Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. Only
-the reads of [SECRET-7](secret.md#secret-7-plaintext-delivery) make a secret with them. Every
-grant, `seal`, `unwrap` and derivation refuses them.
+Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. A
+secret has them only where a [SECRET-7](secret.md#secret-7-plaintext-delivery) rule of the
+program names the use and the secret's source.
 
 A bare `*` in `tls_send(*)` or `mtls_client_id(*)` covers every server name, including an
 IP literal. It must be written explicitly. Program review and audit label the use
@@ -1263,8 +1263,9 @@ whoever reads it decodes, so the derivation rule below does not govern it. The c
 goes where the parent may and no further. The results, in this order:
 
 - `Invalid` before issue, with no effect: `prefix` and `suffix` together are over 1024
-  bytes; `uses` is not a policy, holds a use other than `tls_send` and `redact(<max>)`, or
-  its `tls_send` patterns are not within the parent's, as `narrow` requires; `uses` holds
+  bytes; `uses` is not a policy, holds a use other than `tls_send`, `redact(<max>)`
+  and the two plaintext uses, or
+  its `tls_send` patterns or plaintext uses are not within the parent's, as `narrow` requires; `uses` holds
   `redact(m)` and the parent holds no `redact`, or holds `redact(k)` with
   `m < 4 × ⌈(len(prefix) + k + len(suffix)) / 3⌉`. That number is the longest child a
   parent of class `k` can give, so the check uses public numbers only and the child fits
@@ -1313,7 +1314,8 @@ its own (above). The results, in this order:
 
 - `Invalid` before issue, with no effect: the parent does not permit `kdf` (`digest` for
   `derive_digest`); `uses` is not a policy, or holds a use outside `mac`, `verify`, `kdf`,
-  `digest`, `aead(<alg>)` and `open(<alg>)`;
+  `digest`, `aead(<alg>)`, `open(<alg>)` and the plaintext uses that a
+  [SECRET-7](secret.md#secret-7-plaintext-delivery) rule grants to `derived`;
   `len` is below the 16-byte HKDF security floor or above `255 × 32` bytes, 255
   SHA-256 outputs (RFC 5869 §2.3); or, for
   Argon2id, any of `argon2.id`'s `Params` checks fails, `key` and `data` being empty; or,

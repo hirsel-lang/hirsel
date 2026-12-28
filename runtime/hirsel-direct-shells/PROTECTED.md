@@ -148,7 +148,7 @@ Bit 57 of the same word says that the word at input + 232 points to the disclosu
 | Disclosure offset (32 bytes) | Field |
 |---:|---|
 | 0 | u32 recipient: 1 `stdout_plain`, 2 `host_stdin(role)` |
-| 4 | u32 sources: bit 0 the terminal (mode 6), bit 1 a stream (mode 9) |
+| 4 | u32 sources: 1 the terminal (mode 6), 2 a stream (mode 9), 4 the vault, 8 the environment, 16 `Cred`, 32 a derivation or `unwrap`, 64 a file, 128 `seal` |
 | 8, 16 | role text, u64 length. Both 0 for `stdout_plain`, otherwise 1 to 64 bytes of `[a-z0-9_-]` |
 | 24 | zero |
 
@@ -165,9 +165,8 @@ the prompt. It restores the modes on return, and a fatal signal restores them fi
 
 ## Delivery
 
-`stdout_plain` and `host_stdin(<role>)` are secret uses that only modes 6 and 9 can create,
-and only with a disclosure for the same recipient, role and source. A seal, a launch grant and
-a derived Secret refuse them. Sharing keeps them and narrowing can only drop them. A policy
+`stdout_plain` and `host_stdin(<role>)` are secret uses that every source can give, and only
+with a disclosure for the same recipient, role and source. Sharing keeps them and narrowing can only drop them. A policy
 holds at most one `host_stdin`.
 
 Before the first byte, modes 7 and 8 check the disclosure, the destination and the exact use of

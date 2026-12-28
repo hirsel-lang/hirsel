@@ -1233,7 +1233,7 @@ from it. A change of directory inside the run has no effect.
 program, or discarded. The child holds no other descriptor of the run. Standard input may
 instead be `Delivery(role)`, a pipe that also takes a secret under
 [SECRET-7](secret.md#secret-7-plaintext-delivery). A launch with a role that no rule of the
-build names, or with `Delivery` for an output, is refused.
+program names, or with `Delivery` for an output, is refused.
 
 **Process state.** The child keeps the user's `umask`. It starts with an empty signal mask
 and default signal actions, except that signals ignored when the run started stay ignored
@@ -1331,8 +1331,8 @@ Some scopes differ from the text of the grant:
   with the interface as its scope.
 
 A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row with the name
-`Disclose`, origin 1 and the rule's text as its scope. Its origin is the build because only the
-build's approval makes the rule apply.
+`Disclose`, origin 2 and the rule's text as its scope. Its origin is the root because the
+manifest alone declares it.
 
 `InstalledExec`, `BundledExec` and `LaunchExec` count as `Exec` grants for the process mode.
 
@@ -1342,7 +1342,7 @@ that would need one is refused at build.
 
 **Reading.** A reader refuses a record with another magic or version, a size that disagrees
 with its container, bytes left over before the digest, a wrong digest, an unknown origin or
-mode, misordered or repeated grants, a `Disclose` row with origin 2 or a text that is not a
+mode, misordered or repeated grants, a `Disclose` row with origin 1 or a text that is not a
 rule, or more than one record. It also refuses a mode that
 disagrees with the grants: mode 2 needs the `Exec` grant with scope `host` and no other
 `Exec` grant, mode 1 needs `Exec` grants without that scope, and mode 0 needs none. A child's

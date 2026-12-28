@@ -141,6 +141,7 @@ static uint8_t unreachable(Word ctx, Word cfg, Word out) {
 }
 
 static const char **words;
+static unsigned disclosed;
 
 static uint8_t run(const char *source, const char *policy, Entry entry) {
     Word params[][2] = {{2, 0}, {14, 0}};
@@ -154,6 +155,12 @@ static uint8_t run(const char *source, const char *policy, Entry entry) {
     }
     Word input[40] = {1048576, [1]=(Word)views, [2]=count, [5]=4, [7]=(Word)params, [8]=2,
         [25]=(Word)row, [26]=1};
+    // One `stdout_plain` row (PROTECTED.md), whose sources are `disclosed`.
+    Word use[] = {1 | (Word)disclosed << 32, 0, 0, 0}, table[] = {1, (Word)use};
+    if (disclosed) {
+        input[5] |= (Word)1 << 57;
+        input[29] = (Word)table;
+    }
     if (words) {
         input[3] = (Word)dir;
         input[4] = 1;
@@ -292,6 +299,18 @@ static void metadata(void) {
         "mac redact(11) redact(11)", "mac redact(18446744073709551616)", "mac verify", "kdf tls_send(a.test)"};
     for (unsigned i = 0; i < sizeof malformed / sizeof *malformed; ++i)
         assert(run(source, malformed[i], unreachable) == 103);
+    // SECRET-7: source 16 is a `Cred`. The other seven, and no row at all, give its key no delivery use.
+    disclosed = 16;
+    pid = imds(3, cases[0].replies, 21600);
+    want = ok;
+    assert(!run(source, "mac stdout_plain", once));
+    reap(pid);
+    assert(run(source, "mac host_stdin(a)", unreachable) == 103);
+    disclosed = 255 - 16;
+    assert(run(source, "mac stdout_plain", unreachable) == 103);
+    disclosed = 0;
+    assert(run(source, "mac stdout_plain", unreachable) == 103);
+    quiet();
     for (unsigned at = 0; at < 3; ++at) {
         const char *replies[] = {token, role, good};
         replies[at] = 0;
