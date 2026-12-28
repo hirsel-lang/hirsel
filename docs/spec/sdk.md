@@ -999,6 +999,9 @@ epoch. It sends a Window with its demand when the head does not fit. A
 WindowRefused for the current head ends that call with its size and the maximum.
 An item larger than `socket.max_frame − 12` ends its call the same way before it is
 sent, and the connection stays open.
+A saved call on a connection that offers no saved positions ends with
+`SavedCallUnavailable`, and later calls still run
+([CLIENT-SPEC](CLIENT-SPEC.md), “Position”).
 See RUNNER-SPEC §3, “Call credit,” for demand, credit and frame bounds.
 
 Each Hello offers `max_record_bytes`, the largest encoded Batch carrying a Complete the

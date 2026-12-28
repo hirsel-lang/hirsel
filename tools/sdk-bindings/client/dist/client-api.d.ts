@@ -105,4 +105,7 @@ export declare class WindowRefused extends ClientError {
     readonly max: number;
     constructor(head: number, max: number);
 }
+export declare class SavedCallUnavailable extends ClientError {
+    constructor();
+}
 export declare function connectionError(phase: Phase, code: string): ClientError;

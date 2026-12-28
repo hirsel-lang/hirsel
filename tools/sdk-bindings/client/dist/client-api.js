@@ -193,6 +193,13 @@ export class WindowRefused extends ClientError {
         this.max = max;
     }
 }
+// This connection's Welcome offers no saved positions, so a recovered call can never start on it.
+/**
+ * @extends {ClientError}
+ */
+export class SavedCallUnavailable extends ClientError {
+    constructor() { super('SavedCallUnavailable'); }
+}
 /**
  * @param {Phase} phase
  * @param {string} code

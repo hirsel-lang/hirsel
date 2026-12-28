@@ -40,11 +40,11 @@ async function tab(t, storage, managed = true, wants = [edit, read], options = {
           }
         },
         emit(frame) { link.onmessage({data: Frame.encode(frame)}); },
-        async welcome(caller, suffix = [2, 1], release = 3) {
+        async welcome(caller, suffix = [2, 1], release = 3, positions = 64) {
           const prefix = Frame.encode({tag: 'Welcome', values: [caller, 9n,
             {calls: 64n, byte_count: 65536n, share_calls: 64, share_bytes: 65536n}, 65536, 65536n,
             new Uint8Array(32).fill(release), 'test', 4096n, 123456n, 864000000n, {hi: 1n, lo: 4n}, 0,
-            {item_bytes: 65524, positions: 64, retained_bytes: 65536n}]});
+            {item_bytes: 65524, positions, retained_bytes: 65536n}]});
           link.onmessage({data: managed ? Uint8Array.from([...prefix, ...suffix]) : prefix});
           for (const _ of sent[0].values[0]) link.emit({tag: 'Placed', value: {tag: 'Ready', value: 0}});
           await drain();
@@ -213,6 +213,39 @@ test('a fresh call can be allowed independently of prior recovery', async t => {
   assert.notDeepEqual(fresh.link.claims()[0].stream, first.link.claims()[0].stream);
   fresh.link.answer(0, 17);
   assert.deepEqual(await next, {tag: 'Returned', value: 17});
+});
+
+test('a recovered call waits for a taken position and is refused where none can come free', async t => {
+  const once = {...edit, identity: bytes(15), recovery: {tag: 'Some', value: {tag: 'Unrecovered'}}};
+  for (const managed of [false, true]) {
+    const full = await tab(t, new sdk.MemoryStorage(), managed, [edit, once]);
+    await full.link.welcome(alice, [2, 0], 3, 1);
+    const calls = [full.submit(21), full.submit(22)];
+    await drain();
+    assert.deepEqual(full.link.calls().map(call => call.arg), [bytes(21)]);
+    full.link.answer(0, 31);
+    await t.waitFor(() => assert.equal(full.link.calls().length, 2));
+    full.link.answer(1, 32);
+    assert.deepEqual(await Promise.all(calls), [31, 32].map(value => ({tag: 'Returned', value})));
+
+    const {client, link, units, submit} = await tab(t, new sdk.MemoryStorage(), managed, [edit, once]);
+    await link.welcome(alice, [2, 0], 3, 0);
+    const code = {code: 'SavedCallUnavailable'};
+    const stored = [submit(41), submit(42)];
+    await Promise.all(stored.map(call => assert.rejects(call, code)));
+    await assert.rejects(client.call(edit, bytes(43), raw => raw[0], {durable: false}), code);
+    await drain();
+    assert.deepEqual(link.calls(), []);
+    assert.deepEqual(client.pending(), []);
+    assert.deepEqual(units.flatMap(unit => unit.fates ?? []).filter(fate => fate.localRefusal).map(({intent, localRefusal}) => [intent, localRefusal]),
+      stored.map(({intent}) => [intent, 'SavedCallUnavailable']));
+    const later = client.call(once, bytes(44), raw => raw[0]);
+    await t.waitFor(() => assert.equal(link.calls().length, 1));
+    const {epoch, handle, position, arg} = link.calls()[0];
+    link.batch(3n, [], [{epoch, handle, position, send_id: 0n, result: {tag: 'OnceDecided', value: {tag: 'Returned', value: arg}}}]);
+    assert.deepEqual(await later, {tag: 'Returned', value: 44});
+    assert.equal(client.state, 'Ready');
+  }
 });
 
 test('only continuous Caller and release recover the original position, request and owner', async t => {

@@ -1,6 +1,6 @@
 export * from './dynamic.js';
-import {resolveSettings, ClientError, StorageVersion, WindowRefused, connectionError, type EventTransport, type Transport, type Options, type State} from './client-api.js';
-export {Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
+import {resolveSettings, ClientError, SavedCallUnavailable, StorageVersion, WindowRefused, connectionError, type EventTransport, type Transport, type Options, type State} from './client-api.js';
+export {Behind, ClientError, SavedCallUnavailable, StorageVersion, SubjectTooLong, WindowRefused} from './client-api.js';
 export type {CredentialReason, EntryKind, EventTransport, Identity, Options, State, Transport} from './client-api.js';
 import {listenForBrowserWake} from './browser.js';
 import {aliasWants, copyWant, indexWants} from './bindings.js';
@@ -537,6 +537,9 @@ export class Client extends Session implements EventTransport {
       } else if (!call.http && call.args.length > window.argumentMax) {
         this.calls.delete(call);
         this.publications.reject(call, new WindowRefused(call.args.length, window.argumentMax));
+      } else if (!this.ordered.savesCalls && call.binding?.kind === 'transact' && !call.binding.once) {
+        this.calls.delete(call);
+        this.publications.reject(call, new SavedCallUnavailable());
       } else if (call.http) {
         const recovered = this.pendingLanes.find(call.want, call.http);
         if (!recovered) continue;

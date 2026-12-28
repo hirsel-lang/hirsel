@@ -128,6 +128,11 @@ export class WindowRefused extends ClientError {
   constructor(public readonly head: number, public readonly max: number) { super('WindowRefused'); }
 }
 
+// This connection's Welcome offers no saved positions, so a recovered call can never start on it.
+export class SavedCallUnavailable extends ClientError {
+  constructor() { super('SavedCallUnavailable'); }
+}
+
 export function connectionError(phase: Phase, code: string): ClientError {
   if (phase.tag === 'SubjectTooLong') return new SubjectTooLong(phase.limit, phase.actual);
   if (phase.tag === 'Behind') return new Behind(phase.applied);

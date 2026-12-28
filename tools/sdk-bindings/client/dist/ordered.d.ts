@@ -47,6 +47,8 @@ export declare class OrderedDispatch {
     get cursorBuffer(): readonly SettledCursor[];
     queueOf(handle: bigint): bigint | undefined;
     open(history: StoreId, branch: number, limits: QueueLimits): void;
+    get savesCalls(): boolean;
+    private unsaved;
     close(): void;
     private claim;
     private cost;

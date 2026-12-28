@@ -1,6 +1,6 @@
 export * from './dynamic.js';
 import { type EventTransport, type Transport, type Options } from './client-api.js';
-export { Behind, ClientError, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
+export { Behind, ClientError, SavedCallUnavailable, StorageVersion, SubjectTooLong, WindowRefused } from './client-api.js';
 export type { CredentialReason, EntryKind, EventTransport, Identity, Options, State, Transport } from './client-api.js';
 import { type Caller, type HttpRequest, type Installation, type StreamId } from './persistence.js';
 export { CorruptState, RECOVERY_VERSION, intact, validCaller, validHttpRequest } from './persistence.js';

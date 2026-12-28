@@ -1,7 +1,7 @@
 /**
  * @import {BatchFrame} from './image.js'
  */
-import { WindowRefused } from './client-api.js';
+import { SavedCallUnavailable, WindowRefused } from './client-api.js';
 import { empty } from './fifo.js';
 /**
  * @import {SendWindow} from './credit.js'
@@ -261,6 +261,16 @@ export class OrderedDispatch {
      */
     open(history, branch, limits) { this.history = history; this.branch = branch; this.limits = limits; }
     /**
+     * @returns {boolean}
+     */
+    get savesCalls() { return this.limits?.positions !== 0; }
+    // No position can come free for this waiting call on this connection.
+    /**
+     * @param {Item} item
+     * @returns {boolean}
+     */
+    unsaved(item) { return !item.once && item.record.position === undefined && !this.savesCalls; }
+    /**
      * @returns {void}
      */
     close() {
@@ -499,6 +509,11 @@ export class OrderedDispatch {
                 break;
             if (item.inFlight !== undefined)
                 continue;
+            if (this.unsaved(item)) {
+                if (item === first)
+                    out.push(item);
+                break;
+            }
             if (item.record.position === undefined) {
                 if (available === undefined) {
                     const h = claim.record.ordered;
@@ -697,7 +712,7 @@ export class OrderedDispatch {
                     const once = target.once, slot = target.call.binding?.slot, price = this.cost(target, window);
                     if ((once ? !target.record.sent : claim.dispatched !== target) &&
                         !(target.record.position === undefined && slot !== undefined && this.host.gone(slot)) &&
-                        target.record.args.length <= window.argumentMax && price <= window.itemMax) {
+                        !this.unsaved(target) && target.record.args.length <= window.argumentMax && price <= window.itemMax) {
                         const h = claim.record.ordered;
                         if (!once && target.record.position === undefined && Number((h.allocated ?? -1n) - (h.settled ?? -1n)) >= Math.min(64, this.limits.positions))
                             return;
@@ -864,6 +879,11 @@ export class OrderedDispatch {
                         if (item !== queue.items.first)
                             break;
                         return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi, claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, { tag: 'Failed', value: { tag: 'Gone' } });
+                    }
+                    if (this.unsaved(item)) {
+                        const why = new SavedCallUnavailable();
+                        item.call.reject(why);
+                        return this.pumpRefuse(queues === this.scratchQueues ? queues.slice() : queues, window, qi, claims.slice(0, count), items.slice(0, count), prices.slice(0, count), size, item, why.code);
                     }
                     const price = this.cost(item, window), length = item.record.args.length;
                     if (length > window.argumentMax || price > window.itemMax) {

@@ -8,8 +8,8 @@ export interface Fate {
   readonly intent: bigint;
   readonly outcome: Outcome<Uint8Array>;
   readonly deliveryVersion?: bigint;
-  // Set when the client ended a stored intent itself: `Deadline`, `QueueAge`, `WindowRefused`
-  // or `NoEntry`. `outcome` is then the wire refusal nearest to it.
+  // Set when the client ended a stored intent itself: `Deadline`, `QueueAge`, `WindowRefused`,
+  // `SavedCallUnavailable` or `NoEntry`. `outcome` is then the wire refusal nearest to it.
   readonly localRefusal?: string;
 }
 
