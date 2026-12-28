@@ -3677,5 +3677,600 @@ fn x86_wide_loops_pay_the_steps_of_a_task() {
         fail("vector selection")
     }
     assert(direct_check.native_plan(b, p) == Ok(()))
-    assert(wide_rounds(result.unwrap(x86_64.encode_target(b, live, take p, 0, false))) == 1)
+    assert(wide_rounds(result.unwrap(x86_64.encode_target(b, live, take p, 0, false))) == 2)
+}
+
+fn half_swap_kernel(swapped_first: bool) -> String {
+    let pair = if swapped_first {
+        "simd.saturating_sub(turned, b)"
+    } else {
+        "simd.saturating_sub(b, turned)"
+    }
+    "type W16 = Simd[u16, 16]\ntype U8 = Simd[u32, 8]\nfn f(mut c: List[u32], n: u64) noalloc {\n    for i in 0u64 .. n {\n        let x: W16 = simd.cast((list.lanes(c, (i & 31) * 8) : U8))\n        let y: W16 = simd.cast((list.lanes(c, 256 + (i * 5 & 31) * 8) : U8))\n        let a = simd.saturating_sub(simd.wrapping_add(x, y) ^ (y >> 3), simd.wrapping_mul(x, y))\n        let b = simd.saturating_add(simd.wrapping_sub(a, x) & y, a >> 5)\n        let turned = simd.shuffle(b, b, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7])\n        let least = simd.wrapping_sub(b, \(pair))\n        list.set_lanes(mut c, (i & 31) * 8, (simd.cast(least ^ x) : U8))\n    }\n}\n"
+}
+
+@test
+fn x86_wide_loops_swap_halves_with_one_vperm2i128() {
+    for swapped_first in [false, true] {
+        let (m, closed) = encoded_kernel(half_swap_kernel(swapped_first))
+        assert(wide_rounds(m) == 1)
+        let mut perms = 0u64
+        let mut muls = 0u64
+        let mut adds = 0u64
+        for op in ymm_opcodes(m) {
+            if op == 0x346 {
+                perms += 1
+            } else if op == 0x1D5 {
+                muls += 1
+            } else if op == 0x1DD {
+                adds += 1
+            }
+        }
+        assert(perms == 1 && muls == 1 && adds == 1, "\(swapped_first): \(perms) \(muls) \(adds)")
+        assert(list.is_empty(ymm_opcodes(closed)))
+    }
+}
+
+fn half_swap_run(mut c: List[u32], n: u64, swapped_first: bool) noalloc {
+    for i in 0u64 .. n {
+        let x: Simd[u16, 16] = simd.cast((list.lanes(c, (i & 31) * 8) : Simd[u32, 8]))
+        let y: Simd[u16, 16] = simd.cast((list.lanes(c, 256 + (i * 5 & 31) * 8) : Simd[u32, 8]))
+        let a = simd.saturating_sub(simd.wrapping_add(x, y) ^ (y >> 3), simd.wrapping_mul(x, y))
+        let b = simd.saturating_add(simd.wrapping_sub(a, x) & y, a >> 5)
+        let turned = simd.shuffle(b, b, [8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7])
+        let least = if swapped_first {
+            simd.wrapping_sub(b, simd.saturating_sub(turned, b))
+        } else {
+            simd.wrapping_sub(b, simd.saturating_sub(b, turned))
+        }
+        list.set_lanes(mut c, (i & 31) * 8, (simd.cast(least ^ x) : Simd[u32, 8]))
+    }
+}
+
+fn half_swap_float_run(mut xs: List[f32], n: u64) noalloc {
+    for i in 0u64 .. n {
+        let a: Simd[f32, 8] = list.lanes(xs, (i & 3) * 8)
+        let b = simd.add(a, a)
+        let turned = simd.shuffle(b, b, [4, 5, 6, 7, 0, 1, 2, 3])
+        list.set_lanes(mut xs, (i & 3) * 8, simd.add(b, turned))
+    }
+}
+
+@test
+fn x86_wide_half_swap_matches_scalar_lanes() {
+    for swapped_first in [false, true] {
+        let mut c: List[u32] = list.filled(512, 0u32)
+        for i in 0u64 .. 512 {
+            c[i] = int.truncate(i * 2654435761)
+        }
+        c[0] = 0
+        c[1] = 0xFFFF0000
+        c[2] = 0x80007FFF
+        c[256] = 0xFFFFFFFF
+        let mut expect = clone(c)
+        half_swap_run(mut c, 96, swapped_first)
+        for i in 0u64 .. 96 {
+            let mut x: Inline[u16, 16] = [0; 16]
+            let mut y: Inline[u16, 16] = [0; 16]
+            let mut b: Inline[u16, 16] = [0; 16]
+            let bx = (i & 31) * 8
+            let by = 256 + (i * 5 & 31) * 8
+            for k in 0u64 .. 8 {
+                let wx = expect[bx + k]
+                let wy = expect[by + k]
+                x[2 * k] = int.truncate(wx)
+                x[2 * k + 1] = int.truncate(wx >> 16)
+                y[2 * k] = int.truncate(wy)
+                y[2 * k + 1] = int.truncate(wy >> 16)
+            }
+            for k in 0u64 .. 16 {
+                let lhs = int.wrapping_add(x[k], y[k]) ^ (y[k] >> 3)
+                let rhs = int.wrapping_mul(x[k], y[k])
+                let a = if lhs > rhs {
+                    lhs - rhs
+                } else {
+                    0u16
+                }
+                let s1 = int.wrapping_sub(a, x[k]) & y[k]
+                let s2 = a >> 5
+                let sum: u32 = int.widen(s1) + int.widen(s2)
+                b[k] = if sum > 65535 {
+                    65535u16
+                } else {
+                    int.truncate(sum)
+                }
+            }
+            for k in 0u64 .. 8 {
+                let mut out_pair: Inline[u16, 2] = [0; 2]
+                for half in 0u64 .. 2 {
+                    let lane = 2 * k + half
+                    let tv = b[(lane + 8) & 15]
+                    let diff = if swapped_first {
+                        if tv > b[lane] {
+                            tv - b[lane]
+                        } else {
+                            0u16
+                        }
+                    } else if b[lane] > tv {
+                        b[lane] - tv
+                    } else {
+                        0u16
+                    }
+                    out_pair[half] = int.wrapping_sub(b[lane], diff) ^ x[lane]
+                }
+                expect[bx + k] = int.widen(out_pair[0]) | (int.widen(out_pair[1]) << 16)
+            }
+        }
+        assert(c == expect)
+    }
+    let mut fs: List[
+        f32,
+    ] = [
+        0.0f32,
+        -0.0f32,
+        float.from_bits32(0x7FC01234),
+        1.5f32,
+        -2.25f32,
+        -0.0f32,
+        float.from_bits32(0x7FC00001),
+        0.0f32,
+    ]
+    for _ in 0u64 .. 24 {
+        list.push(mut fs, 0.5f32)
+    }
+    let mut expect_f = clone(fs)
+    half_swap_float_run(mut fs, 8)
+    for i in 0u64 .. 8 {
+        let base = (i & 3) * 8
+        let mut b: Inline[f32, 8] = [0.0f32; 8]
+        for k in 0u64 .. 8 {
+            b[k] = expect_f[base + k] + expect_f[base + k]
+        }
+        for k in 0u64 .. 8 {
+            expect_f[base + k] = b[k] + b[(k + 4) & 7]
+        }
+    }
+    for k in 0u64 .. list.len(fs) {
+        assert(float.to_bits32(fs[k]) == float.to_bits32(expect_f[k]))
+    }
+}
+
+fn held_steps_kernel() -> String {
+    #|fn pass(mut out: List[u32], xs: List[u32]) noalloc {
+    #|    for i in 0u64 .. list.len(out) / 8 {
+    #|        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+    #|        let a = (y << 5) ^ y
+    #|        let z = simd.wrapping_add(a, list.lanes(xs, int.widen(xs[i])))
+    #|        let b = (z << 5) ^ z
+    #|        let w = simd.wrapping_add(b, list.lanes(xs, int.widen(xs[i + 1])))
+    #|        let c = (w << 5) ^ w
+    #|        list.set_lanes(mut out, i * 8, simd.wrapping_add(c, list.lanes(xs, int.widen(xs[i + 2]))))
+    #|    }
+    #|}
+    #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+    #|    let _ = t
+    #|    let mut ys: List[u32] = []
+    #|    pass(mut ys, [])
+    #|    Ok(())
+    #|}
+    #|
+}
+
+@test
+fn x86_wide_loops_stay_wide_across_held_step_refills() {
+    let mut m = read_single(held_steps_kernel())
+    let Ok(c) = check.check(mut m) else {
+        fail("check")
+    }
+    let mut shared = lower.program(m, c)
+    let lower.Core(body: take raw, ..) = result.unwrap(lower.core(m, c, 0, mut shared))
+    let b = compiled_float_graph(take raw)
+    assert(b.task_base != 0)
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let encoded = result.unwrap(x86_64.encode_target(b, live, take p, 0, false))
+    let _ = decoded(code_of(encoded))
+    assert(wide_rounds(encoded) == 1)
+}
+
+fn held_steps_pass(mut out: List[u32], xs: List[u32]) noalloc {
+    for i in 0u64 .. list.len(out) / 8 {
+        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+        let a = (y << 5) ^ y
+        let z = simd.wrapping_add(a, list.lanes(xs, int.widen(xs[i])))
+        let b = (z << 5) ^ z
+        let w = simd.wrapping_add(b, list.lanes(xs, int.widen(xs[i + 1])))
+        let c = (w << 5) ^ w
+        list.set_lanes(mut out, i * 8, simd.wrapping_add(c, list.lanes(xs, int.widen(xs[i + 2]))))
+    }
+}
+
+@test
+fn x86_wide_held_steps_match_scalar_across_refills() {
+    let mut ys: List[u32] = list.filled(512, 0u32)
+    let mut xs: List[u32] = list.filled(512, 0u32)
+    ys[0] = 1
+    for i in 1u64 .. 512 {
+        ys[i] = int.wrapping_mul(ys[i - 1], 2654435761)
+    }
+    for i in 0u64 .. 512 {
+        xs[i] = ys[i] & 255
+    }
+    let mut expect = clone(ys)
+    for _ in 0u64 .. 160 {
+        held_steps_pass(mut ys, xs)
+    }
+    for _ in 0u64 .. 160 {
+        for i in 0u64 .. 64 {
+            let p0: u64 = int.widen(xs[i])
+            let p1: u64 = int.widen(xs[i + 1])
+            let p2: u64 = int.widen(xs[i + 2])
+            for k in 0u64 .. 8 {
+                let y = expect[i * 8 + k]
+                let z = int.wrapping_add((y << 5) ^ y, xs[p0 + k])
+                let w = int.wrapping_add((z << 5) ^ z, xs[p1 + k])
+                expect[i * 8 + k] = int.wrapping_add((w << 5) ^ w, xs[p2 + k])
+            }
+        }
+    }
+    assert(ys == expect)
+}
+
+fn lanes_to_words_kernel() -> String {
+    #|fn f(mut out: List[u32], xs: List[u32]) noalloc {
+    #|    let mut at: Inline[u32, 8] = [0; 8]
+    #|    for i in 0u64 .. list.len(out) / 8 {
+    #|        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+    #|        let z = y ^ (y << 5)
+    #|        inline.set_lanes(mut at, 0, z >> 24)
+    #|        let near: Simd[u32, 8] = list.lanes(xs, int.widen(at[1]) + (int.widen(at[6]) & 127))
+    #|        list.set_lanes(mut out, i * 8, simd.wrapping_add(z ^ (z >> 7), near))
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn x86_wide_loops_store_lanes_to_inline_frame_and_read_words() {
+    let (m, closed) = encoded_kernel(lanes_to_words_kernel())
+    assert(wide_rounds(m) == 1)
+    assert(list.is_empty(ymm_opcodes(closed)))
+}
+
+fn lanes_to_words_run(mut out: List[u32], xs: List[u32]) noalloc {
+    let mut at: Inline[u32, 8] = [0; 8]
+    for i in 0u64 .. list.len(out) / 8 {
+        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+        let z = y ^ (y << 5)
+        inline.set_lanes(mut at, 0, z >> 24)
+        let near: Simd[u32, 8] = list.lanes(xs, int.widen(at[1]) + (int.widen(at[6]) & 127))
+        list.set_lanes(mut out, i * 8, simd.wrapping_add(z ^ (z >> 7), near))
+    }
+}
+
+@test
+fn x86_wide_lanes_to_words_matches_scalar() {
+    let mut ys: List[u32] = [0, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF, 1, 2, 0xFF000000, 0x01020304]
+    for i in 8u64 .. 512 {
+        list.push(mut ys, int.wrapping_mul(ys[i - 1] ^ 1, 2654435761))
+    }
+    let xs = clone(ys)
+    let mut expect = clone(ys)
+    for _ in 0u64 .. 16 {
+        lanes_to_words_run(mut ys, xs)
+    }
+    for _ in 0u64 .. 16 {
+        for i in 0u64 .. 64 {
+            let mut z: Inline[u32, 8] = [0; 8]
+            for k in 0u64 .. 8 {
+                let y = expect[i * 8 + k]
+                z[k] = y ^ (y << 5)
+            }
+            let pos: u64 = int.widen(z[1] >> 24) + (int.widen(z[6] >> 24) & 127)
+            for k in 0u64 .. 8 {
+                expect[i * 8 + k] = int.wrapping_add(z[k] ^ (z[k] >> 7), xs[pos + k])
+            }
+        }
+    }
+    assert(ys == expect)
+}
+
+fn byte_madd_kernel() -> String {
+    #|fn f(mut out: List[u32], xs: List[u32]) noalloc {
+    #|    for i in 0u64 .. list.len(out) / 8 {
+    #|        let x: Simd[u32, 8] = list.lanes(xs, i * 8)
+    #|        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+    #|        let a: Simd[i16, 16] = simd.madd_saturating_u8_i8(simd.cast(x), simd.cast(y))
+    #|        list.set_lanes(mut out, i * 8, simd.wrapping_add(y ^ (y << 5), simd.cast(a)))
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn x86_wide_loops_emit_vpmaddubsw_for_byte_multiply_add() {
+    let b = compiled_packed_body(byte_madd_kernel())
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    let closed = result.unwrap(x86_64.encode_closed(b, live, take p, 0))
+    assert(wide_rounds(m) == 1)
+    assert(list.contains(ymm_opcodes(m), 0x204))
+    assert(list.is_empty(ymm_opcodes(closed)))
+}
+
+fn byte_madd_run(mut out: List[u32], xs: List[u32]) noalloc {
+    for i in 0u64 .. list.len(out) / 8 {
+        let x: Simd[u32, 8] = list.lanes(xs, i * 8)
+        let y: Simd[u32, 8] = list.lanes(out, i * 8)
+        let a: Simd[i16, 16] = simd.madd_saturating_u8_i8(simd.cast(x), simd.cast(y))
+        list.set_lanes(mut out, i * 8, simd.wrapping_add(y ^ (y << 5), simd.cast(a)))
+    }
+}
+
+@test
+fn x86_wide_byte_multiply_add_matches_scalar_saturation() {
+    let mut xs: List[
+        u32,
+    ] = [
+        0xFFFFFFFF,
+        0xFFFFFFFF,
+        0x00FF00FF,
+        0x80017F00,
+        0xFF00FF00,
+        0x7F7F8080,
+        0x01020304,
+        0xFEFDFCFB,
+    ]
+    let mut ys: List[
+        u32,
+    ] = [
+        0x7F7F7F7F,
+        0x80808080,
+        0x807F7F80,
+        0xFF01807F,
+        0x7F80807F,
+        0xFFFFFFFF,
+        0x807F00FF,
+        0x7F8001FE,
+    ]
+    for i in 8u64 .. 128 {
+        list.push(mut xs, int.wrapping_mul(xs[i - 1] ^ 7, 2654435761))
+        list.push(mut ys, int.wrapping_mul(ys[i - 1] ^ 13, 2246822519))
+    }
+    let mut expect = clone(ys)
+    for _ in 0u64 .. 8 {
+        byte_madd_run(mut ys, xs)
+    }
+    for _ in 0u64 .. 8 {
+        for i in 0u64 .. 128 {
+            let xv = xs[i]
+            let yv = expect[i]
+            let mut acc = 0u32
+            for half in 0u32 .. 2 {
+                let s0: u32 = half * 16
+                let ub0: u8 = int.truncate((xv >> s0) & 255)
+                let ub1: u8 = int.truncate((xv >> (s0 + 8)) & 255)
+                let u0: i32 = int.widen(ub0)
+                let u1: i32 = int.widen(ub1)
+                let b0: i8 = int.truncate((yv >> s0) & 255)
+                let b1: i8 = int.truncate((yv >> (s0 + 8)) & 255)
+                let sum = u0 * int.widen(b0) + u1 * int.widen(b1)
+                let sat: i16 = if sum > 32767 {
+                    32767
+                } else if sum < -32768 {
+                    -32768
+                } else {
+                    int.truncate(sum)
+                }
+                let bits: u16 = int.truncate(sat)
+                acc = acc | (int.widen(bits) << s0)
+            }
+            expect[i] = int.wrapping_add(yv ^ (yv << 5), acc)
+        }
+    }
+    assert(ys == expect)
+}
+
+fn displaced_load_kernel() -> String {
+    #|fn f(xs: Bytes, byte: u8) -> u64 noalloc {
+    #|    let v: Simd[u8, 32] = simd.splat(byte)
+    #|    let last = list.len(xs) - 128
+    #|    let mut i = 0u64
+    #|    while i <= last {
+    #|        let a: Simd[u8, 32] = list.lanes(xs, i)
+    #|        let b: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 32))
+    #|        let c: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 64))
+    #|        let d: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 96))
+    #|        if simd.bitmask((simd.eq(a, v) | simd.eq(b, v)) | (simd.eq(c, v) | simd.eq(d, v))) != 0 {
+    #|            return i
+    #|        }
+    #|        i = int.wrapping_add(i, 128)
+    #|    }
+    #|    i
+    #|}
+    #|
+}
+
+@test
+fn x86_wide_loops_fold_displaced_loads_into_compares() {
+    let (m, closed) = encoded_kernel(displaced_load_kernel())
+    assert(wide_rounds(m) == 1)
+    assert(list.is_empty(ymm_opcodes(closed)))
+    let code = code_of(m)
+    let insns = decoded(code)
+    let mut cmps = 0u64
+    let mut mem_cmps = 0u64
+    let mut loads = 0u64
+    let mut leas = 0u64
+    let mut found_loop = false
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        if rel >= 0 || back.opcode == 0xE8 {
+            continue
+        }
+        let top = back.at + back.len - int.truncate::[i64, u64](-rel)
+        let mut wide = false
+        let mut clears = false
+        let mut outer = false
+        for i in insns {
+            if i.at >= top && i.at <= back.at {
+                let k = i.at
+                if let Some(n) = i.rel && i.at != back.at && n < 0 && i.opcode != 0xE8 {
+                    outer = true
+                }
+                wide = wide
+                    || code[k] == 0xC5 && code[k + 1] & 4 != 0
+                    || code[k] == 0xC4 && code[k + 2] & 4 != 0
+                clears = clears || code[k] == 0xC5 && code[k + 2] == 0x77 || i.opcode == 0x0F01
+            }
+        }
+        if !wide || clears || outer {
+            continue
+        }
+        found_loop = true
+        for i in insns {
+            if i.at < top || i.at > back.at {
+                continue
+            }
+            let k = i.at
+            if i.opcode == 0x8D {
+                leas += 1
+            }
+            if code[k] == 0xC5 && code[k + 2] == 0x74 {
+                cmps += 1
+                if code[k + 3] & 0xC0 != 0xC0 {
+                    mem_cmps += 1
+                }
+            } else if code[k] == 0xC4 && code[k + 1] & 31 == 1 && code[k + 3] == 0x74 {
+                cmps += 1
+                if code[k + 4] & 0xC0 != 0xC0 {
+                    mem_cmps += 1
+                }
+            } else if code[k] == 0xC5 && code[k + 2] == 0x6F
+                || code[k] == 0xC4 && code[k + 1] & 31 == 1 && code[k + 3] == 0x6F {
+                loads += 1
+            }
+        }
+    }
+    assert(found_loop && cmps == 4 && mem_cmps == 4 && loads == 0 && leas == 0)
+}
+
+fn displaced_find_run(xs: Bytes, byte: u8) -> u64 noalloc {
+    let v: Simd[u8, 32] = simd.splat(byte)
+    let last = list.len(xs) - 128
+    let mut i = 0u64
+    while i <= last {
+        let a: Simd[u8, 32] = list.lanes(xs, i)
+        let b: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 32))
+        let c: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 64))
+        let d: Simd[u8, 32] = list.lanes(xs, int.wrapping_add(i, 96))
+        if simd.bitmask((simd.eq(a, v) | simd.eq(b, v)) | (simd.eq(c, v) | simd.eq(d, v))) != 0 {
+            return i
+        }
+        i = int.wrapping_add(i, 128)
+    }
+    i
+}
+
+@test
+fn x86_wide_displaced_loads_match_scalar_at_all_lane_boundaries() {
+    let mut xs = list.filled(512, 1u8)
+    assert(displaced_find_run(xs, 2) == 512)
+    let positions: List[u64] = [0, 31, 32, 63, 64, 95, 96, 127, 128, 255, 256, 383, 384, 511]
+    for pos in positions {
+        xs[pos] = 2
+        assert(displaced_find_run(xs, 2) == pos / 128 * 128, "pos \(pos)")
+        xs[pos] = 1
+    }
+}
+
+fn const_vecs_kernel() -> String {
+    #|type Row = Simd[u8, 16]
+    #|fn f(mut x: Row, turns: u64) noalloc {
+    #|    if turns > 0 {
+    #|        let odd: Row = simd.from([3, 141, 59, 26, 53, 58, 97, 93, 23, 84, 62, 64, 33, 83, 27, 95])
+    #|        let add: Row = simd.from([2, 71, 82, 81, 82, 84, 59, 4, 52, 35, 36, 2, 87, 47, 13, 52])
+    #|        let flip: Row = simd.from([14, 142, 13, 56, 23, 73, 95, 4, 88, 1, 68, 87, 24, 20, 96, 98])
+    #|        for _ in 0u64 .. turns {
+    #|            x = simd.wrapping_add(x ^ odd, add) ^ flip
+    #|        }
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn x86_constant_vectors_load_from_data_table_not_immediates() {
+    let b = compiled_packed_body(const_vecs_kernel())
+    let (m, _) = encoded_body(clone(b))
+    let m3 = encoded_v3(b)
+    for encoded in [m, m3] {
+        let mut data_len = 0u64
+        for sec in view encoded.sections {
+            if sec.role == member.Data {
+                data_len += sec.len
+            }
+        }
+        assert(data_len == 48, "data_len \(data_len)")
+        let code = code_of(encoded)
+        let mut joins = 0u64
+        for ins in decoded(code) {
+            if ins.opcode == 0x0F6C {
+                joins += 1
+            }
+        }
+        assert(joins == 0, "punpcklqdq count \(joins)")
+    }
+}
+
+fn const_vecs_mix(mut x: Simd[u8, 16], turns: u64) noalloc {
+    if turns > 0 {
+        let odd: Simd[
+            u8,
+            16,
+        ] = simd.from([3, 141, 59, 26, 53, 58, 97, 93, 23, 84, 62, 64, 33, 83, 27, 95])
+        let add: Simd[
+            u8,
+            16,
+        ] = simd.from([2, 71, 82, 81, 82, 84, 59, 4, 52, 35, 36, 2, 87, 47, 13, 52])
+        let flip: Simd[
+            u8,
+            16,
+        ] = simd.from([14, 142, 13, 56, 23, 73, 95, 4, 88, 1, 68, 87, 24, 20, 96, 98])
+        for _ in 0u64 .. turns {
+            x = simd.wrapping_add(x ^ odd, add) ^ flip
+        }
+    }
+}
+
+@test
+fn x86_constant_vectors_preserve_exact_bytes_and_live_regs() {
+    let mut x: Simd[
+        u8,
+        16,
+    ] = simd.from([0, 1, 127, 128, 255, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 254])
+    let mut expect: Inline[u8, 16] = [0, 1, 127, 128, 255, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 254]
+    let odd: Inline[u8, 16] = [3, 141, 59, 26, 53, 58, 97, 93, 23, 84, 62, 64, 33, 83, 27, 95]
+    let add: Inline[u8, 16] = [2, 71, 82, 81, 82, 84, 59, 4, 52, 35, 36, 2, 87, 47, 13, 52]
+    let flip: Inline[u8, 16] = [14, 142, 13, 56, 23, 73, 95, 4, 88, 1, 68, 87, 24, 20, 96, 98]
+    for i in 0u64 .. 32 {
+        let t = 1 + (i & 3)
+        const_vecs_mix(mut x, t)
+        for _ in 0u64 .. t {
+            for k in 0u64 .. 16 {
+                expect[k] = int.wrapping_add(expect[k] ^ odd[k], add[k]) ^ flip[k]
+            }
+        }
+    }
+    let mut got: Inline[u8, 16] = [0; 16]
+    inline.set_lanes(mut got, 0, x)
+    assert(got == expect)
 }

@@ -1831,6 +1831,8 @@ fn ymm_operation(op: machine.PackOp, count: Option[u64]) -> bool {
         | machine.PackSplatI32
         | machine.PackSplatI64
         | machine.PackMulI8
+        | machine.PackMaddsI8
+        | machine.PackMaddI8
         | machine.PackMinF32
         | machine.PackMinF64
         | machine.PackMaxF32
@@ -2067,6 +2069,28 @@ fn pack_reads_memory(op: machine.PackOp) -> bool {
         | machine.PackSubI16
         | machine.PackSubI32
         | machine.PackSubI64
+        | machine.PackUaddsI8
+        | machine.PackUaddsI16
+        | machine.PackSaddsI8
+        | machine.PackSaddsI16
+        | machine.PackUsubsI8
+        | machine.PackUsubsI16
+        | machine.PackSsubsI8
+        | machine.PackSsubsI16
+        | machine.PackMulI16
+        | machine.PackMulhiI16
+        | machine.PackMaddI16
+        | machine.PackSadI8
+        | machine.PackMinU8
+        | machine.PackMaxU8
+        | machine.PackMinI16
+        | machine.PackMaxI16
+        | machine.PackEqI8
+        | machine.PackEqI16
+        | machine.PackEqI32
+        | machine.PackGtI8
+        | machine.PackGtI16
+        | machine.PackGtI32
         | machine.PackOr
         | machine.PackAnd
         | machine.PackXor
@@ -3821,6 +3845,391 @@ fn ymm_runs(
     }
     if before == list.len(runs) {
         scan_ymm(p, i, v3, false, mut ins, mut scratch, mut runs)?
+    }
+    let mut rev: List[YmmRun] = []
+    while list.len(runs) > before {
+        if let Some(take r) = list.pop(mut runs) {
+            ir.push(mut rev, take r)
+        }
+    }
+    let mut pos = 0u64
+    while let Some(take r) = list.pop(mut rev) {
+        let next = r.first
+        let end = r.end
+        scan_const_vecs(p, i, pos, next, v3, mut ins, mut scratch, mut runs)?
+        ir.push(mut runs, take r)
+        pos = end
+    }
+    scan_const_vecs(p, i, pos, list.len(p.blocks[i].ops), v3, mut ins, mut scratch, mut runs)?
+    Ok(())
+}
+
+fn starts_const_vec(ops: List[machine.Op], j: u64, to: u64) -> bool {
+    let machine.Imm(dst: d, ..) = ops[j] else {
+        return false
+    }
+    if d >= 16 {
+        return false
+    }
+    for k in j + 1 .. to {
+        match ops[k] {
+            machine.Origin(..) | machine.Expect(..) | machine.Define(..) | machine.Term => continue,
+            machine.Move(dst: machine.Reg(x), src: machine.Reg(r)) => {
+                if x >= 16 && r == d {
+                    return true
+                }
+                if !(x >= 16 && r < 16) {
+                    return false
+                }
+            }
+            machine.Imm(dst: r, ..) => if r == d || r >= 16 {
+                return false
+            },
+            machine.Enter(..)
+                | machine.Move(..)
+                | machine.Literal(..)
+                | machine.Status(..)
+                | machine.KeepStatus
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.Lea(..)
+                | machine.Field(..)
+                | machine.Arith(..)
+                | machine.ArithImm(..)
+                | machine.BitCount(..)
+                | machine.Prefetch(..)
+                | machine.Wide(..)
+                | machine.Shift(..)
+                | machine.ShiftImm(..)
+                | machine.Float(..)
+                | machine.CanonFloat(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..)
+                | machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.TestBit(..)
+                | machine.Select(..)
+                | machine.SetBit(..)
+                | machine.Address(..)
+                | machine.LoadAt(..)
+                | machine.StoreAt(..)
+                | machine.Extend(..)
+                | machine.ArithSlot(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Load(..)
+                | machine.Store(..)
+                | machine.LoadNarrow(..)
+                | machine.StoreNarrow(..)
+                | machine.Charge
+                | machine.StepOut(..)
+                | machine.TaskGuard(..)
+                | machine.Call(..)
+                | machine.Count(..)
+                | machine.Invoke
+                | machine.SymbolAddress(..)
+                | machine.FrameAddress(..)
+                | machine.TaskEntry(..)
+                | machine.Test(..)
+                | machine.Branch(..)
+                | machine.Jump(..)
+                | machine.Ret
+                | machine.Trap => return false,
+        }
+    }
+    false
+}
+
+fn push_const_bytes(mut data: Bytes, bits: u64) {
+    for k in 0u64 .. 8 {
+        ir.push(mut data, int.truncate(bits >> ir.narrow(k * 8)))
+    }
+}
+
+fn scan_const_vecs(
+    p: machine.Plan,
+    i: u64,
+    from: u64,
+    to: u64,
+    v3: bool,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    mut runs: List[YmmRun],
+) -> Result[(), EncodeFault] {
+    let ops = view p.blocks[i].ops
+    let mut has_join = false
+    for k in from .. to {
+        if let machine.Pack(op: machine.PackJoin, ..) = ops[k] {
+            has_join = true
+            break
+        }
+    }
+    if !has_join {
+        return Ok(())
+    }
+    let mut tail = no_live_tail()
+    let mut j = from
+    while j < to {
+        if !starts_const_vec(ops, j, to) {
+            j += 1
+            continue
+        }
+        let first = j
+        let mut gpr_val: Inline[Option[u64], 16] = [None; 16]
+        let mut xmm_val: Inline[Option[u64], 16] = [None; 16]
+        let mut vec_val: Inline[Option[(u64, u64)], 16] = [None; 16]
+        let mut written_gpr = 0u64
+        let mut written_xmm = 0u64
+        let mut any_zero = false
+        let mut old_insns = 0u64
+        let mut end = 0u64
+        let mut best_old = 0u64
+        let mut best_zero = false
+        let mut best_gpr = gpr_val
+        let mut best_vec = vec_val
+        let mut best_wg = 0u64
+        let mut best_wx = 0u64
+        for k in first .. to {
+            match ops[k] {
+                machine.Origin(..) | machine.Expect(..) | machine.Define(..) | machine.Term => {
+                    continue
+                }
+                machine.Imm(dst: d, bits: bits) if d < 16 => {
+                    gpr_val[int.widen(d)] = Some(bits)
+                    written_gpr = written_gpr | reg_bit(d)
+                    any_zero = any_zero || bits == 0
+                    old_insns += 1
+                }
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) if d >= 16 && r < 16 => {
+                    let Some(bits) = gpr_val[int.widen(r)] else {
+                        break
+                    }
+                    xmm_val[int.widen(d - 16)] = Some(bits)
+                    vec_val[int.widen(d - 16)] = None
+                    written_xmm = written_xmm | reg_bit(d - 16)
+                    old_insns += 1
+                }
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(r))
+                    | machine.MovePack(
+                        dst: machine.Reg(d),
+                        src: machine.Reg(r),
+                    ) if d >= 16 && r >= 16 => {
+                    if let Some(v) = vec_val[int.widen(r - 16)] {
+                        vec_val[int.widen(d - 16)] = Some(v)
+                        xmm_val[int.widen(d - 16)] = None
+                        written_xmm = written_xmm | reg_bit(d - 16)
+                        old_insns += 1
+                        if end != 0 {
+                            end = k + 1
+                            best_old = old_insns
+                            best_zero = any_zero
+                            best_gpr = gpr_val
+                            best_vec = vec_val
+                            best_wg = written_gpr
+                            best_wx = written_xmm
+                        }
+                    } else if let Some(b) = xmm_val[int.widen(r - 16)] {
+                        xmm_val[int.widen(d - 16)] = Some(b)
+                        vec_val[int.widen(d - 16)] = None
+                        written_xmm = written_xmm | reg_bit(d - 16)
+                        old_insns += 1
+                    } else {
+                        break
+                    }
+                }
+                machine.Pack(
+                    op: machine.PackJoin,
+                    count: None,
+                    dst: d,
+                    left: l,
+                    right: r,
+                ) if d >= 16 && l >= 16 && r >= 16 => {
+                    let Some(lo) = xmm_val[int.widen(l - 16)] else {
+                        break
+                    }
+                    let Some(hi) = xmm_val[int.widen(r - 16)] else {
+                        break
+                    }
+                    vec_val[int.widen(d - 16)] = Some((lo, hi))
+                    xmm_val[int.widen(d - 16)] = None
+                    written_xmm = written_xmm | reg_bit(d - 16)
+                    old_insns += if d == l || v3 {
+                        1
+                    } else {
+                        2
+                    }
+                    end = k + 1
+                    best_old = old_insns
+                    best_zero = any_zero
+                    best_gpr = gpr_val
+                    best_vec = vec_val
+                    best_wg = written_gpr
+                    best_wx = written_xmm
+                }
+                machine.Enter(..)
+                    | machine.Move(..)
+                    | machine.Imm(..)
+                    | machine.Literal(..)
+                    | machine.Status(..)
+                    | machine.KeepStatus
+                    | machine.Site(..)
+                    | machine.TaskSite(..)
+                    | machine.Lea(..)
+                    | machine.Field(..)
+                    | machine.Arith(..)
+                    | machine.ArithImm(..)
+                    | machine.BitCount(..)
+                    | machine.Prefetch(..)
+                    | machine.Wide(..)
+                    | machine.Shift(..)
+                    | machine.ShiftImm(..)
+                    | machine.Float(..)
+                    | machine.CanonFloat(..)
+                    | machine.FloatAt(..)
+                    | machine.FloatFlags(..)
+                    | machine.Pack(..)
+                    | machine.MovePack(..)
+                    | machine.LoadPack(..)
+                    | machine.StorePack(..)
+                    | machine.Cmp(..)
+                    | machine.CmpImm(..)
+                    | machine.CmpLiteral(..)
+                    | machine.TestBit(..)
+                    | machine.Select(..)
+                    | machine.SetBit(..)
+                    | machine.Address(..)
+                    | machine.LoadAt(..)
+                    | machine.StoreAt(..)
+                    | machine.Extend(..)
+                    | machine.ArithSlot(..)
+                    | machine.CmpSlot(..)
+                    | machine.CmpSlotImm(..)
+                    | machine.Load(..)
+                    | machine.Store(..)
+                    | machine.LoadNarrow(..)
+                    | machine.StoreNarrow(..)
+                    | machine.Charge
+                    | machine.StepOut(..)
+                    | machine.TaskGuard(..)
+                    | machine.Call(..)
+                    | machine.Count(..)
+                    | machine.Invoke
+                    | machine.SymbolAddress(..)
+                    | machine.FrameAddress(..)
+                    | machine.TaskEntry(..)
+                    | machine.Test(..)
+                    | machine.Branch(..)
+                    | machine.Jump(..)
+                    | machine.Ret
+                    | machine.Trap => break,
+            }
+        }
+        if end == 0 || best_zero && !flags_dead(ops, end - 1) {
+            j = first + 1
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let live = live_at(p, ins, mut tail, i, end)
+        let live_gpr = live & 0xFFFFu64
+        let live_xmm = live >> 16
+        let mut loads: List[(u8, u64, u64)] = []
+        let mut imms: List[(u8, u64)] = []
+        let mut ok = true
+        for r in 0u8 .. 16 {
+            if best_wx & reg_bit(r) != 0 && live_xmm & reg_bit(r) != 0 {
+                if let Some((lo, hi)) = best_vec[int.widen(r)] {
+                    list.push(mut loads, (r, lo, hi))
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if best_wg & reg_bit(r) != 0 && live_gpr & reg_bit(r) != 0 {
+                if let Some(bits) = best_gpr[int.widen(r)] {
+                    list.push(mut imms, (r, bits))
+                } else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if !ok || list.is_empty(loads) {
+            j = first + 1
+            continue
+        }
+        let save_rax = live_gpr & reg_bit(machine.RAX) != 0 && best_wg & reg_bit(machine.RAX) == 0
+        let new_insns = 2
+            + list.len(loads)
+            + list.len(imms)
+            + if save_rax {
+                2
+            } else {
+                0
+            }
+        if save_rax && new_insns + 1 >= best_old || !save_rax && new_insns >= best_old {
+            j = first + 1
+            continue
+        }
+        let mut a = assembler(p.frame, Cached, v3)
+        if save_rax {
+            insn(mut a, b"\x50")?
+        }
+        ymm_table(mut a)?
+        let mut table: List[(u64, u64)] = []
+        for (r, lo, hi) in view loads {
+            let mut slot = list.len(table)
+            for t in 0u64 .. list.len(table) {
+                if table[t] == (lo, hi) {
+                    slot = t
+                    break
+                }
+            }
+            if slot == list.len(table) {
+                list.push(mut table, (lo, hi))
+                push_const_bytes(mut a.data, lo)
+                push_const_bytes(mut a.data, hi)
+            }
+            let off: i32 = ir.narrow(slot * 16)
+            let x = machine.Sum(base: machine.RAX, index: machine.NO_REG, shift: 0, offset: off)
+            if v3 {
+                ymm_memory(mut a, 1, 0x6F, r, 0x7A, x)?
+            } else {
+                load_at_op(mut a, r + 16, x, 16, false)?
+            }
+        }
+        if save_rax {
+            insn(mut a, b"\x58")?
+        }
+        let at = At(block: i, op: first)
+        for (r, bits) in view imms {
+            op(mut a, p, at, machine.Imm(dst: r, bits: bits))?
+        }
+        let Asm(
+            bytes: take code,
+            insns: take insns,
+            data: take data,
+            records: take records,
+            ..,
+        ) = take a
+        ir.push(
+            mut runs,
+            YmmRun(
+                first: first,
+                end: end,
+                bytes: take code,
+                insns: take insns,
+                data: take data,
+                records: take records,
+            ),
+        )
+        j = end
     }
     Ok(())
 }
