@@ -416,7 +416,7 @@ int main(void) {
         calls = created = joined = 0;
         queued = false;
         assert(!hirsel_core_os_run(input, 0, exercise));
-        assert(created >= width + HELPERS && created == joined && !inside);
+        assert(created > HELPERS && created == joined && !inside);
     }
     assert(!hirsel_core_os_run(input, 0, ranges));
     created = joined = 0;

@@ -764,8 +764,9 @@ observable.
 **Workers.** A standalone executable runs its units on a pool of **workers** when it can
 reach a raising or fallible unit spawn or when its reach holds a function of a
 foreign module that declares `thread: Initial` ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
-A worker is an OS thread. The run creates its workers when it spawns its first unit and joins
-them after its last unit ends, so a run that spawns none creates none. Any worker may run any
+A worker is an OS thread. The run creates one when a unit is ready and every worker it has is
+busy, up to their number, and joins them after its last unit ends, so a run that spawns none
+creates none. Any worker may run any
 general-pool unit, a unit moves between workers whole, and at most one worker is inside a unit at a time. No general-pool unit has an OS thread of its
 own; a helper spawned with `task.spawn_unit_on` runs on a dedicated shard owned by its lent
 core for its lifetime, and placement on a dedicated shard is not observable
@@ -774,7 +775,7 @@ number of workers and is its only source: no environment variable, argument or h
 changes it. When the setting is omitted the count is `max(1, C − P)`. `C` is the number of
 CPUs the process may run on when it starts, and `P` is the number of pinned foreign
 interfaces that have a function in the executable's reach. An assigned count is used as given, including one
-above `C`. When the host refuses a worker's thread the run stops at that first spawn with
+above `C`. When the host refuses a worker's thread the run stops there with
 status 102 and reports `workers (W requested): R`. A refused thread for a dedicated shard, or
 for the root when a lane holds the initial thread, stops the run the same way with `W` as 1.
 When it cannot count the CPUs the run does
