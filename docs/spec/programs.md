@@ -975,6 +975,7 @@ fn submit(n: u64) -> u64 {
         Linux => batched(n),
         Macos => target.unsupported("batched submit needs io_uring"),
         Ios => target.unsupported("batched submit needs io_uring"),
+        Windows => target.unsupported("batched submit needs io_uring"),
         Freestanding => target.unsupported("batched submit needs io_uring"),
     }
 }
@@ -992,6 +993,7 @@ fn pick() -> u64 {
         Linux => 1,
         Macos => target.unsupported("needs Linux"),          // reached on every target
         Ios => 1,
+        Windows => 1,
         Freestanding => 1,
     }
 }

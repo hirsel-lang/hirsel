@@ -6,7 +6,7 @@ Core module `target` names the target a build is for, so a program can branch on
 compile time:
 
 ```
-pub type Os: key = Linux | Macos | Ios | Freestanding
+pub type Os: key = Linux | Macos | Ios | Windows | Freestanding
 pub type Arch: key = X86_64 | Aarch64 | Wasm32
 pub const os: Os        // supplied by the toolchain
 pub const arch: Arch    // supplied by the toolchain
@@ -18,8 +18,8 @@ pub fn unsupported(why: String) -> Never
 the toolchain supplies from `--target`. They have no
 initialiser in source and are the only constants that do not. Every target triple the
 module names maps to one pair. The shipped targets are `x86_64-unknown-linux-gnu`,
-`aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`; the iOS triples are named but
-not shipped:
+`aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`; the iOS and Windows triples are
+named but not shipped:
 
 | target | `target.os` | `target.arch` |
 |---|---|---|
@@ -28,6 +28,7 @@ not shipped:
 | `aarch64-apple-darwin` | `Macos` | `Aarch64` |
 | `aarch64-apple-ios` | `Ios` | `Aarch64` |
 | `aarch64-apple-ios-sim` | `Ios` | `Aarch64` |
+| `x86_64-pc-windows-msvc` | `Windows` | `X86_64` |
 | `wasm32-unknown-unknown` (internal) | `Freestanding` | `Wasm32` |
 
 `Macos` and `Ios` name target values. The
