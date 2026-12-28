@@ -958,7 +958,7 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
         assert(!r.value && !r.written && !req[8] && !req[14] && !req[15] && !req[16]);
         assert(hirsel_core_net_split(ctx, a.value, 0).error == 1);
     } else {
-        Word session = legacy ? 0x303 | (Word)29 << 16 | (Word)0xc02c << 32 : receipt(0x100, 0);
+        Word session = legacy ? 0x303 | (Word)29 << 16 | (Word)0xc02b << 32 : receipt(0x100, 0);
         Word auth = want->leaf ? (Word)2 << 48 | (Word)1 << 58 : (Word)3 << 48;
         assert(r.value == a.value && r.written == 1 && req[8] == (session | auth));
         if (!want->leaf) assert(!req[14] && !req[15] && !req[16]);

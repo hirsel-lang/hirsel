@@ -1277,6 +1277,7 @@ and P-384, send an X25519 share first and accept one HelloRetryRequest
 for P-256 or P-384. The retry keeps the original client random, echoes any cookie
 and binds the final ServerHello to the selected suite and group. Public
 servers prefer X25519, then P-256, then P-384 among the offered shares.
+They take the first suite in the client's list that they support.
 A client that offers a supported group without a share gets one
 HelloRetryRequest for it. Its second ClientHello must repeat the first
 one's version, suites, groups, signature schemes, name and protocols.

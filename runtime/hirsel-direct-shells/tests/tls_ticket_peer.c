@@ -19,6 +19,7 @@ static const struct { const char *offer; int chosen; } groups[] = {
 }, *group;
 _Static_assert(sizeof groups / sizeof *groups == TICKET_GROUPS, "both peers run every group");
 static int scenario, received;
+static const char *preferred;
 static SSL_SESSION *first, *rotated;
 
 static int ticket(SSL *ssl, SSL_SESSION *s) {
@@ -71,7 +72,7 @@ static void connect_case(SSL_CTX *ctx, int port) {
     } else {
         if (rc != 1) ERR_print_errors_fp(stderr);
         assert(rc == 1 && SSL_get_verify_result(s) == X509_V_OK);
-        assert(SSL_get_negotiated_group(s) == group->chosen);
+        assert(SSL_get_negotiated_group(s) == group->chosen && !strcmp(SSL_get_cipher_name(s), preferred));
         assert(SSL_session_reused(s) == (scenario == ROTATE || scenario == NEW_KEY || scenario == READ_ONLY));
         const unsigned char *proto;
         unsigned int len;
@@ -105,7 +106,7 @@ static void present(SSL_CTX *ctx, int port, const char *mode, int legacy) {
     if (no_ems) SSL_CTX_set_options(ctx, SSL_OP_NO_EXTENDED_MASTER_SECRET);
     int version = legacy ? TLS1_2_VERSION : TLS1_3_VERSION;
     assert(SSL_CTX_set_min_proto_version(ctx, version) && SSL_CTX_set_max_proto_version(ctx, version));
-    assert(SSL_CTX_set_cipher_list(ctx, "ECDHE-ECDSA-AES256-GCM-SHA384") && SSL_CTX_set1_groups_list(ctx, "X25519:P-256"));
+    assert(SSL_CTX_set_cipher_list(ctx, "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384") && SSL_CTX_set1_groups_list(ctx, "X25519:P-256"));
     EC_KEY *ec = ec_key("server/beta.p8"), *other = ec_key("server/alpha.p8");
     if (forged) assert(EC_KEY_set_private_key(ec, EC_KEY_get0_private_key(other)));
     EVP_PKEY *key = EVP_PKEY_new();
@@ -263,7 +264,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < TICKET_GROUPS * PUBLIC_SUITES; i++) {
         group = &groups[i / PUBLIC_SUITES];
         assert(SSL_CTX_set1_groups_list(ctx, group->offer));
-        assert(SSL_CTX_set_ciphersuites(ctx, public_suites[i % PUBLIC_SUITES]));
+        preferred = public_suites[i % PUBLIC_SUITES];
+        char order[128];
+        snprintf(order, sizeof order, "%s:%s:%s", preferred, public_suites[(i + 1) % PUBLIC_SUITES],
+                 public_suites[(i + 2) % PUBLIC_SUITES]);
+        assert(SSL_CTX_set_ciphersuites(ctx, order));
         for (scenario = EMPTY; scenario < TICKET_CASES; scenario++) connect_case(ctx, atoi(argv[1]));
         SSL_SESSION_free(first);
         SSL_SESSION_free(rotated);
