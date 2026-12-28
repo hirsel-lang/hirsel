@@ -347,8 +347,6 @@ fn publication_result(mut h: Host, receipt: PublicationReceipt, end: PublishEnd)
 type ClassPublication {
     receipt: PublicationReceipt,
     config: PlacesId,
-    // The births this submission counts against while it runs.
-    payers: List[Inline[u8, 41]],
     source_bytes: u64,
     attempt: launcher.Attempt,
     body: Inline[u8, 32],
@@ -1033,7 +1031,7 @@ fn submit_publication(
         list.push(mut h.publishes[i].calls, PlaceCaller(child: clone(child), number: n))
         return Ok(None)
     }
-    let payers = submission_payers(h, id, row, holder, list.len(raw), true)?
+    submission_fits(h, id, list.len(raw), true)?
     if templates == 0u32 {
         return Error(PlaceFull(kind: 4u8, bound: 0u64))
     }
@@ -1084,7 +1082,6 @@ fn submit_publication(
         ClassPublication(
             receipt: take receipt,
             config: clone(id),
-            payers: take payers,
             source_bytes: list.len(raw),
             attempt: attempt,
             body: std.sha256.hash(raw),
@@ -1112,61 +1109,44 @@ fn refuse_submission(
     take end
 }
 
-/// Checks a submission against what every paying birth has left, counting the
-/// builds and uploads already running for it.
-fn submission_payers(
+/// Checks a submission against what the budget has left, counting the builds and uploads
+/// already running on it.
+fn submission_fits(
     h: Host,
     id: PlacesId,
-    row: PlacesRow,
-    holder: Option[Inline[u8, 41]],
     source_bytes: u64,
     build: bool,
-) -> Result[List[Inline[u8, 41]], PlaceStop] waits {
-    if option.is_none(holder) {
-        return Ok(list.new())
-    }
-    let Some(limit) = view row.line.delegation else {
-        return Error(PlaceDenied)
-    }
-    let accounts = place_look(
+) -> Result[(), PlaceStop] waits {
+    let budget = place_look(
         h,
-        scoped fn(tx: store.Tx, t: Tables) -> Result[List[(Inline[u8, 41], u64)], PlaceStop] {
-            let mut found: List[(Inline[u8, 41], u64)] = list.new()
-            for birth in place_payers(tx, t, id, holder)? {
-                let used = spend_of(tx, t, place_identity(id.generation, birth), id.param)?
-                list.push(mut found, (birth, used.retained))
-            }
-            Ok(take found)
+        scoped fn(tx: store.Tx, t: Tables) -> Result[PlaceBudget, PlaceStop] {
+            Ok(pst(store.fetch(tx, t.places.budgets, class_budget(id)))? ?=> |_| PlaceDenied)
         },
     )?
-    let mut payers: List[Inline[u8, 41]] = list.new()
-    for (birth, retained) in accounts {
-        let mut left = int.saturating_sub(limit.retained_bytes, retained)
-        let mut builds = limit.builds
-        for work in h.publishes {
-            if same_places(work.config, id) && list.contains(work.payers, birth) {
-                let size = int.saturating_add(work.source_bytes, work.receipt.assets.bytes)
-                if builds == 0u32 || size > left {
-                    return Error(PlaceBusy)
-                }
-                builds -= 1u32
-                left -= size
+    let mut left = int.saturating_sub(budget.limit.retained, budget.held.retained)
+    let mut builds = budget.builds
+    for work in h.publishes {
+        if same_places(work.config, id) {
+            let size = int.saturating_add(work.source_bytes, work.receipt.assets.bytes)
+            if builds == 0u32 || size > left {
+                return Error(PlaceBusy)
             }
+            builds -= 1u32
+            left -= size
         }
-        for upload in h.asset_uploads {
-            if same_places(upload.class, id) && list.contains(upload.payers, birth) {
-                if upload.selected.bytes > left {
-                    return Error(PlaceBusy)
-                }
-                left -= upload.selected.bytes
-            }
-        }
-        if (build && builds == 0u32) || source_bytes > left {
-            return Error(PlaceBusy)
-        }
-        list.push(mut payers, birth)
     }
-    Ok(take payers)
+    for upload in h.asset_uploads {
+        if same_places(upload.class, id) {
+            if upload.selected.bytes > left {
+                return Error(PlaceBusy)
+            }
+            left -= upload.selected.bytes
+        }
+    }
+    if (build && builds == 0u32) || source_bytes > left {
+        return Error(PlaceBusy)
+    }
+    Ok(())
 }
 
 fn publication_lock(tree: launcher.Tree) -> Option[Inline[u8, 32]] {
@@ -1452,7 +1432,7 @@ fn publish_record(
                     ?=> |_| Full(Templates(slots))
                 {
                     let old = view updated.published[evict]
-                    refund_template(mut tx, t, class, old)?
+                    published(refund_budget(mut tx, t, class_budget(class), template_cost(old)?))?
                     u.template_bytes -= old.image_bytes + old.recipe_bytes + old.asset_bytes
                 }
                 updated.published[evict] = take candidate
@@ -1461,11 +1441,8 @@ fn publish_record(
                 list.push(mut updated.published, take candidate)
                 list.len(updated.published) - 1u64
             }
-            {
-                let item = view updated.published[i]
-                let cost = template_cost(item)?
-                published(charge_places(mut tx, t, class, updated, item.publisher, cost))?
-            }
+            let cost = template_cost(updated.published[i])?
+            published(charge_budget(mut tx, t, class_budget(class), cost))?
             charge_template(mut tx, t, tenant, take u, updated.published[i])?
             i
         },
@@ -1477,11 +1454,11 @@ fn publish_record(
     Ok(take reply)
 }
 
-/// What holding one template costs its publisher.
-fn template_cost(item: HeldTemplate) -> Result[SpendEdit, Refused] {
+/// What holding one template costs its configuration's budget.
+fn template_cost(item: HeldTemplate) -> Result[PlaceCost, Refused] {
     let kept = int.checked_add(item.recipe_bytes, item.image_bytes) ?=> |_| Busy(0u64)
     let retained = int.checked_add(kept, item.asset_bytes) ?=> |_| Busy(0u64)
-    Ok(SpendEdit(births: 0u32, templates: 1u32, retained))
+    Ok(PlaceCost(places: 0u32, templates: 1u32, retained))
 }
 
 /// A Place account's refusal in the terms a publication answers with.
@@ -1593,24 +1570,6 @@ fn publish_assembled(
     publish_finish(mut h, i, take end, mut out)
 }
 
-/// An imported template can outlive its publisher. The publisher pays only on hosts
-/// that have received its birth, while the tenant pays on every host that holds the image.
-fn refund_template(
-    mut tx: store.Tx,
-    t: Tables,
-    id: PlacesId,
-    item: HeldTemplate,
-) -> Result[(), Refused] {
-    if let Some(birth) = item.publisher {
-        if option.is_some(
-            st(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?,
-        ) {
-            published(refund_places(mut tx, t, id, item.publisher, template_cost(item)?))?
-        }
-    }
-    Ok(())
-}
-
 fn template_release_bytes(
     mut tx: store.Tx,
     t: Tables,
@@ -1623,7 +1582,7 @@ fn template_release_bytes(
     }
     let mut used = usage_of(tx, t, tenant)?
     for item in removed {
-        refund_template(mut tx, t, id, item)?
+        published(refund_budget(mut tx, t, class_budget(id), template_cost(item)?))?
         used.template_bytes -= item.image_bytes + item.recipe_bytes + item.asset_bytes
     }
     st(store.put(mut tx, t.usage, tenant, used))

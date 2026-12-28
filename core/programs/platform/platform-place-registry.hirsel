@@ -1,7 +1,5 @@
 const PLACES_PAGE: u64 = 256
 
-const PLACES_DEPTH: u64 = 16
-
 /// Operation receipts are permanent, so each namespace holds a bounded number.
 const PLACES_OPERATIONS: u64 = 1048576
 
@@ -40,15 +38,15 @@ pub type PlaceNamespace: codec + send {
 
 pub type PlaceState: codec + key + send = PlaceLive | PlaceRetiring(u64) | PlaceRetired
 
-/// `creator` is the birth that asked for this one, and `None` the namespace root.
-/// A retired record stays, so its key, charges and lineage keep one meaning.
+/// `budget` names the budget that pays for this birth, whoever asked for it.
+/// A retired record stays, so its key and receipts keep one meaning.
 /// `PlaceRetiring(seq)` is the due retirement the Fleet controller has not
 /// recorded yet. Until it has, the birth keeps its key.
 pub type PlaceRecord: codec + send {
     param: String,
     key: Bytes,
     seed_digest: Inline[u8, 32],
-    creator: Option[Inline[u8, 41]],
+    budget: Inline[u8, 16],
     operation: Inline[u8, 16],
     retained: u64,
     state: PlaceState
@@ -59,15 +57,8 @@ type PlacesReceipt: codec + send {
     birth: Inline[u8, 41]
 }
 
-/// What one birth has created or holds through one `Places` parameter.
-type PlaceSpend: codec + send {
-    births: u32,
-    templates: u32,
-    retained: u64
-}
-
 /// What one budget allows, or what is charged to it.
-pub type PlaceCost: codec + send {
+pub type PlaceCost: codec + key + send {
     places: u32,
     templates: u32,
     retained: u64
@@ -90,7 +81,6 @@ pub type PlaceTables {
     retiring: store.Index[u64, operator.PlaceIdentity, PlaceRecord, ()],
     keys: store.Table[(u64, String, Bytes), Inline[u8, 41]],
     receipts: store.Table[(u64, Inline[u8, 16]), PlacesReceipt],
-    spend: store.Table[(operator.PlaceIdentity, String), PlaceSpend],
     budgets: store.Table[PlaceBudgetId, PlaceBudget]
 }
 
@@ -117,8 +107,131 @@ fn place_retiring_seq(
     }
 }
 
-fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
+fn add_live_cost(
+    mut held: List[(u64, String, PlaceCost)],
+    generation: u64,
+    param: String,
+    retained: u64,
+) {
+    for i in 0u64 .. list.len(held) {
+        if held[i].0 == generation && held[i].1 == param {
+            held[i].2.places += 1u32
+            held[i].2.retained += retained
+            return
+        }
+    }
+    list.push(
+        mut held,
+        (generation, string.from(param), PlaceCost(places: 1u32, templates: 0u32, retained)),
+    )
+}
+
+/// What the live Places of each configuration hold, read from the records of a Catalog that
+/// charged one account for every ancestor. Each Place counts once, whoever asked for it.
+fn live_place_costs(
+    db: store.Db,
+    before: store.Snapshot,
+) -> Result[List[(u64, String, PlaceCost)], store.Error] waits {
+    let mut held: List[(u64, String, PlaceCost)] = list.new()
+    if !store.has_table(before, "platform.place_records")?
+        || store.has_table(before, "platform.place_budgets")? {
+        return Ok(take held)
+    }
+    let reader = store.reader(db)?
+    let asked: Result[
+        store.Rows[operator.PlaceIdentity, AskedPlaceRecord],
+        store.Error,
+    ] = store.snapshot_rows(
+        reader,
+        before,
+        "platform.place_records",
+        std.codec.key_of(),
+        std.codec.of(),
+    )
+    match take asked {
+        Ok(take rows) => {
+            let mut left = take rows
+            while let Some((at, row)) = store.next(reader, mut left)? {
+                if row.state == PlaceLive {
+                    add_live_cost(mut held, at.namespace_generation, row.param, row.retained)
+                }
+            }
+        },
+        Error(take e) => {
+            let Schema(_) = view e else {
+                return Error(take e)
+            }
+            let mut left: store.Rows[
+                operator.PlaceIdentity,
+                FormerPlaceRecord,
+            ] = store.snapshot_rows(
+                reader,
+                before,
+                "platform.place_records",
+                std.codec.key_of(),
+                std.codec.of(),
+            )?
+            while let Some((at, row)) = store.next(reader, mut left)? {
+                if let PlaceLive = row.state {
+                    add_live_cost(mut held, at.namespace_generation, row.param, row.retained)
+                }
+            }
+        },
+    }
+    Ok(take held)
+}
+
+fn seed_place_budget(
+    mut out: store.Seed,
+    mut _lookup: store.Lookup,
+    env: (List[(u64, String, PlaceCost)], store.Target[PlaceBudgetId, PlaceBudget]),
+    id: PlacesId,
+    take row: PlacesRow,
+) -> Result[(), store.Error] {
+    let mut held = NO_PLACE_COST
+    for (generation, param, cost) in env.0 {
+        if generation == id.generation && param == id.param {
+            held = cost
+        }
+    }
+    for item in row.published {
+        let cost = template_cost(item) ?=> |_| MigrationFault
+        held.templates += cost.templates
+        held.retained += cost.retained
+    }
+    let (limit, builds) = budget_limits(row.line)
+    store.emit(mut out, env.1, class_budget(id), PlaceBudget(limit, builds, held))
+}
+
+fn declare_places(
+    mut d: store.Declare,
+    db: store.Db,
+    before: store.Snapshot,
+    classes: store.Table[PlacesId, PlacesRow],
+) -> Result[PlaceTables, store.Error] waits {
     store.evolve(mut d, "platform.place_records", store.read_list(0, []), (), restore_place_record)?
+    store.evolve(
+        mut d,
+        "platform.place_records",
+        store.read_list(0, []),
+        (),
+        restore_asked_place_record,
+    )?
+    let into: store.Target[
+        PlaceBudgetId,
+        PlaceBudget,
+    ] = store.seed_target(mut d, "platform.place_budgets", std.codec.key_of(), std.codec.of())?
+    let env = (live_place_costs(db, before)?, take into)
+    store.seed_from(
+        mut d,
+        "platform.place_budgets",
+        classes,
+        [store.owns(env.1)],
+        store.read_list(0, []),
+        env,
+        seed_place_budget,
+    )?
+    store.former(mut d, "platform.place_spend")?
     let namespaces: store.TableDecl[
         u64,
         PlaceNamespace,
@@ -143,10 +256,6 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         (u64, Inline[u8, 16]),
         PlacesReceipt,
     ] = store.declare_table(mut d, "platform.place_receipts")?
-    let spend: store.TableDecl[
-        (operator.PlaceIdentity, String),
-        PlaceSpend,
-    ] = store.declare_table(mut d, "platform.place_spend")?
     let budgets: store.TableDecl[
         PlaceBudgetId,
         PlaceBudget,
@@ -157,7 +266,6 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         retiring: take retiring,
         keys: store.finish(mut d, take keys)?,
         receipts: store.finish(mut d, take receipts)?,
-        spend: store.finish(mut d, take spend)?,
         budgets: store.finish(mut d, take budgets)?,
     ))
 }
@@ -447,16 +555,22 @@ fn place_permitted(
 }
 
 /// The budget that the grants of one configuration draw on.
-fn places_budget(generation: u64, param: String) -> PlaceBudgetId {
+fn places_budget(param: String) -> Inline[u8, 16] {
     let mut raw = b"hirsel platform Places budget v1\x00"
-    list.append(mut raw, plan_bytes((generation, string.from(param))))
+    list.append(mut raw, string.as_bytes(param))
     let digest = std.sha256.hash(raw)
     let mut id: Inline[u8, 16] = [0; 16]
     for i in 0u64 .. 16 {
         id[i] = digest[i]
     }
-    (generation, id)
+    id
 }
+
+fn class_budget(id: PlacesId) -> PlaceBudgetId {
+    (id.generation, places_budget(id.param))
+}
+
+const NO_PLACE_COST: PlaceCost = PlaceCost(places: 0u32, templates: 0u32, retained: 0u64)
 
 fn budget_limits(line: operator.ClassSpec) -> (PlaceCost, u32) {
     let slots = match line.code {
@@ -488,10 +602,10 @@ fn open_budget(
     id: PlacesId,
     line: operator.ClassSpec,
 ) -> Result[(), store.Error] {
-    let at = places_budget(id.generation, id.param)
+    let at = class_budget(id)
     let held = match store.fetch(tx, t.places.budgets, at)? {
         Some(budget) => budget.held,
-        None => PlaceCost(places: 0u32, templates: 0u32, retained: 0u64),
+        None => NO_PLACE_COST,
     }
     let (limit, builds) = budget_limits(line)
     store.put(mut tx, t.places.budgets, at, PlaceBudget(limit, builds, held))
@@ -504,7 +618,7 @@ fn charge_budget(
     at: PlaceBudgetId,
     cost: PlaceCost,
 ) -> Result[(), PlaceStop] {
-    let mut budget = pst(store.fetch(tx, t.places.budgets, at))? ?=> |_| PlaceDenied
+    let budget = pst(store.fetch(tx, t.places.budgets, at))? ?=> |_| PlaceDenied
     if cost.places > int.saturating_sub(budget.limit.places, budget.held.places) {
         return Error(PlaceFull(kind: 0u8, bound: int.widen(budget.limit.places)))
     }
@@ -514,6 +628,18 @@ fn charge_budget(
     if cost.retained > int.saturating_sub(budget.limit.retained, budget.held.retained) {
         return Error(PlaceFull(kind: 9u8, bound: budget.limit.retained))
     }
+    hold_budget(mut tx, t, at, cost)
+}
+
+/// Charges what a budget already owes, as when an App returns with Places it made under
+/// larger limits. Nothing new fits until enough of them are gone.
+fn hold_budget(
+    mut tx: store.Tx,
+    t: Tables,
+    at: PlaceBudgetId,
+    cost: PlaceCost,
+) -> Result[(), PlaceStop] {
+    let mut budget = pst(store.fetch(tx, t.places.budgets, at))? ?=> |_| PlaceDenied
     budget.held.places += cost.places
     budget.held.templates += cost.templates
     budget.held.retained += cost.retained
@@ -540,26 +666,6 @@ fn refund_budget(
     pst(store.put(mut tx, t.places.budgets, at, budget))
 }
 
-type SpendEdit: codec + send {
-    births: u32,
-    templates: u32,
-    retained: u64
-}
-
-fn spend_of(
-    tx: store.Tx,
-    t: Tables,
-    at: operator.PlaceIdentity,
-    param: String,
-) -> Result[PlaceSpend, PlaceStop] {
-    Ok(
-        match pst(store.fetch(tx, t.places.spend, (at, string.from(param))))? {
-            Some(found) => found,
-            None => PlaceSpend(births: 0u32, templates: 0u32, retained: 0u64),
-        },
-    )
-}
-
 /// `place_permitted` for a caller that only needs yes or no.
 fn place_allowed(
     tx: store.Tx,
@@ -582,103 +688,6 @@ fn place_allowed(
                 | platform.PlaceBusy,
         ) => Ok(false)
     }
-}
-
-/// The births that pay for work `holder` does on `param`: itself, then each
-/// creator that reached it through the same parameter. Records are permanent,
-/// so a refund finds exactly the accounts its charge used.
-fn place_payers(
-    tx: store.Tx,
-    t: Tables,
-    id: PlacesId,
-    holder: Option[Inline[u8, 41]],
-) -> Result[List[Inline[u8, 41]], PlaceStop] {
-    let mut payers: List[Inline[u8, 41]] = list.new()
-    let mut next = holder
-    while let Some(birth) = next {
-        if list.len(payers) == PLACES_DEPTH {
-            return Error(PlaceDenied)
-        }
-        list.push(mut payers, birth)
-        let Some(
-            record,
-        ) = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))? else {
-            // Hosted peers pay directly. Their accounts survive their departure for refunds.
-            break
-        }
-        next = if record.param == id.param {
-            record.creator
-        } else {
-            None
-        }
-    }
-    Ok(take payers)
-}
-
-fn charge_places(
-    mut tx: store.Tx,
-    t: Tables,
-    id: PlacesId,
-    row: PlacesRow,
-    holder: Option[Inline[u8, 41]],
-    cost: SpendEdit,
-) -> Result[(), PlaceStop] {
-    let payers = place_payers(tx, t, id, holder)?
-    if list.len(payers) == 0u64 {
-        return Ok(())
-    }
-    let Some(limit) = view row.line.delegation else {
-        return Error(PlaceDenied)
-    }
-    let mut next: List[PlaceSpend] = list.new()
-    for birth in payers {
-        let mut used = spend_of(tx, t, place_identity(id.generation, birth), id.param)?
-        if cost.births > int.saturating_sub(limit.births, used.births) {
-            return Error(PlaceFull(kind: 0u8, bound: int.widen(limit.births)))
-        }
-        if cost.templates > int.saturating_sub(limit.templates, used.templates) {
-            return Error(PlaceFull(kind: 4u8, bound: int.widen(limit.templates)))
-        }
-        if cost.retained > int.saturating_sub(limit.retained_bytes, used.retained) {
-            return Error(PlaceFull(kind: 9u8, bound: limit.retained_bytes))
-        }
-        used.births += cost.births
-        used.templates += cost.templates
-        used.retained += cost.retained
-        list.push(mut next, used)
-    }
-    for i in 0u64 .. list.len(payers) {
-        pst(store.put(
-            mut tx,
-            t.places.spend,
-            (place_identity(id.generation, payers[i]), string.from(id.param)),
-            clone(next[i]),
-        ))?
-    }
-    Ok(())
-}
-
-fn refund_places(
-    mut tx: store.Tx,
-    t: Tables,
-    id: PlacesId,
-    holder: Option[Inline[u8, 41]],
-    cost: SpendEdit,
-) -> Result[(), PlaceStop] {
-    for birth in place_payers(tx, t, id, holder)? {
-        let at = place_identity(id.generation, birth)
-        let mut used = spend_of(tx, t, at, id.param)?
-        if used.births < cost.births
-            || used.templates < cost.templates
-            || used.retained < cost.retained {
-            return Error(PlaceStore(Invalid("unbalanced Place charge")))
-        }
-        used.births -= cost.births
-        used.templates -= cost.templates
-        used.retained -= cost.retained
-        pst(store.put(mut tx, t.places.spend, (at, string.from(id.param)), used))?
-    }
-    Ok(())
 }
 
 fn ensure_request(
@@ -776,28 +785,18 @@ fn assign_place(
     t: Tables,
     id: PlacesId,
     mut row: PlacesRow,
-    holder: Option[Inline[u8, 41]],
     key: Bytes,
     seed: Bytes,
     operation: Inline[u8, 16],
     birth: Inline[u8, 41],
 ) -> Result[(), PlaceStop] {
-    if row.held >= int.widen(row.line.children) {
-        return Error(PlaceFull(kind: 0u8, bound: int.widen(row.line.children)))
-    }
     let at = place_identity(id.generation, birth)
     if option.is_some(pst(store.fetch(tx, t.places.records, at))?) {
         return Error(PlaceStore(Busy(0u64)))
     }
     let retained = list.len(key) + list.len(seed)
-    charge_places(
-        mut tx,
-        t,
-        id,
-        row,
-        holder,
-        SpendEdit(births: 1u32, templates: 0u32, retained: retained),
-    )?
+    let budget = class_budget(id)
+    charge_budget(mut tx, t, budget, PlaceCost(places: 1u32, templates: 0u32, retained))?
     row.held += 1u64
     pst(store.put(
         mut tx,
@@ -807,7 +806,7 @@ fn assign_place(
             param: string.from(id.param),
             key: clone(key),
             seed_digest: std.sha256.hash(seed),
-            creator: holder,
+            budget: budget.1,
             operation,
             retained,
             state: PlaceLive,
@@ -834,13 +833,8 @@ fn release_place(
     if record.param != id.param {
         return Error(PlaceDenied)
     }
-    refund_places(
-        mut tx,
-        t,
-        id,
-        record.creator,
-        SpendEdit(births: 1u32, templates: 0u32, retained: record.retained),
-    )?
+    let paid = PlaceCost(places: 1u32, templates: 0u32, retained: record.retained)
+    refund_budget(mut tx, t, (id.generation, record.budget), paid)?
     if row.held == 0u64 {
         return Error(PlaceStore(Invalid("unbalanced Place charge")))
     }

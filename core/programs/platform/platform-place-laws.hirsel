@@ -183,7 +183,7 @@ fn ensure_version(
         op[i] = digest[i]
     }
     let ask = EnsureAsk(
-        packed: pooled(line_birth_room(id, root.tenant, root.incarnation, config, None)),
+        packed: line_packed(id, root.tenant, config),
         id: clone(id),
         holder: None,
         key: clone(key),
@@ -1056,7 +1056,7 @@ fn ensure_held_by(
     let config = option.unwrap(must(places_config_row(r.h, id), "configuration"))
     let root = option.unwrap(must(group_row(r.h, id.root), "root group"))
     let ask = EnsureAsk(
-        packed: pooled(line_birth_room(id, root.tenant, root.incarnation, config, None)),
+        packed: line_packed(id, root.tenant, config),
         id: take id,
         holder: match holder {
             Some(name) => named_birth(name),
@@ -2955,6 +2955,158 @@ fn catalog_payloads(c: Clock, r: Random) -> Result[(), store.Error] waits {
         )? else {
             fail("catalog read")
         }
+    }
+    Ok(())
+}
+
+/// A Catalog from when every ancestor's account paid for a Place. The first Place asked for the
+/// second and the second for the third, so three accounts held the last one.
+@test
+fn a_catalog_with_ancestor_accounts_opens_with_one_budget(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), store.Error] waits {
+    let mut db = store.memory(
+        c,
+        rnd,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    )?
+    let id = PlacesId(root: "hub", generation: 7, param: "repos")
+    let mut d = store.declare(db, Migrate)?
+    let classes: store.Table[
+        PlacesId,
+        PlacesRow,
+    ] = declared(mut d, "platform.place_classes", places_id_key(), std.codec.of())?
+    let records: store.Table[
+        operator.PlaceIdentity,
+        AskedPlaceRecord,
+    ] = declared(mut d, "platform.place_records", std.codec.key_of(), std.codec.of())?
+    let spaces: store.Table[
+        u64,
+        PlaceNamespace,
+    ] = declared(mut d, "platform.place_namespaces", std.codec.key_u64(), std.codec.of())?
+    let spend: store.Table[
+        (operator.PlaceIdentity, String),
+        (u32, u32, u64),
+    ] = declared(mut d, "platform.place_spend", std.codec.key_of(), std.codec.of())?
+    let _: store.Table[
+        (PlacesId, String),
+        BirthService,
+    ] = declared(mut d, "platform.place_services", service_id_key(), std.codec.of())?
+    let _: store.Table[
+        PlacesId,
+        u64,
+    ] = declared(mut d, "platform.place_serials", places_id_key(), std.codec.of_u64())?
+    let _ = store.seal(mut db, take d)?
+    let Committed(
+        _,
+    ) = store.run(
+        mut db,
+        None,
+        (classes, records, spaces, spend, clone(id)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(
+                mut tx,
+                e.0,
+                e.4,
+                PlacesRow(
+                    line: operator.class_spec(delegated_line([Ensure], 2)),
+                    held: 3,
+                    open: true,
+                    slot: 0,
+                    retirement_revision: 1,
+                    draining: 0,
+                    image: None,
+                    published: [],
+                    template_clock: 0,
+                    pending: None,
+                ),
+            )?
+            store.put(
+                mut tx,
+                e.2,
+                7,
+                PlaceNamespace(
+                    fleet: None,
+                    root: launcher.Group(name: "hub", incarnation: 1),
+                    tenant: "ci",
+                    birth: [9; 41],
+                    calls: 0,
+                    calls_held: 0,
+                    withdrawals: 0,
+                    operations: 0,
+                    revision: 0,
+                    parameters: None,
+                ),
+            )?
+            let rows: List[
+                (u8, Option[Inline[u8, 41]], u64, PlaceState),
+            ] = [
+                (1, None, 10, PlaceLive),
+                (2, Some([1; 41]), 20, PlaceLive),
+                (3, Some([2; 41]), 30, PlaceLive),
+                (4, Some([1; 41]), 40, PlaceRetired),
+            ]
+            for (n, creator, retained, state) in rows {
+                store.put(
+                    mut tx,
+                    e.1,
+                    place_identity(7, [n; 41]),
+                    AskedPlaceRecord(
+                        param: "repos",
+                        key: [n],
+                        seed_digest: [n; 32],
+                        creator,
+                        operation: [n; 16],
+                        retained,
+                        state,
+                    ),
+                )?
+            }
+            store.put(mut tx, e.3, (place_identity(7, [1; 41]), "repos"), (2, 0, 50))?
+            store.put(mut tx, e.3, (place_identity(7, [2; 41]), "repos"), (1, 0, 30))
+        },
+    )? else {
+        fail("save the older Catalog")
+    }
+    let mut next = store.declare(db, Migrate)?
+    let clears = declare_stream_clears(mut next)?
+    let t = declare_tables(mut next, db, store.snapshot(db), take clears)?
+    let _ = store.seal(mut db, take next)?
+    let Committed(
+        _,
+    ) = store.run(
+        mut db,
+        None,
+        (store.copy_env(t), clone(id)),
+        fn(mut tx, e) -> Result[(), PlaceStop] {
+            let at = class_budget(e.1)
+            let paid = pst(store.fetch(tx, e.0.places.budgets, at))? ?=> |_| PlaceDenied
+            assert(paid.held == PlaceCost(places: 3, templates: 0, retained: 60))
+            let mut row = place_config(tx, e.0, e.1)?
+            let Error(
+                PlaceFull(kind: 0u8, bound: 2),
+            ) = charge_budget(
+                mut tx,
+                e.0,
+                at,
+                PlaceCost(places: 1, templates: 0, retained: 0),
+            ) else {
+                fail("a budget that holds more than its limit took another Place")
+            }
+            // The first Place goes with its row's whole ancestry. What it asked for stays paid.
+            assert(release_place(mut tx, e.0, e.1, mut row, [1; 41])?)
+            assert(!release_place(mut tx, e.0, e.1, mut row, [1; 41])?)
+            let left = pst(store.fetch(tx, e.0.places.budgets, at))? ?=> |_| PlaceDenied
+            assert(left.held == PlaceCost(places: 2, templates: 0, retained: 50))
+            assert(release_place(mut tx, e.0, e.1, mut row, [3; 41])?)
+            assert(release_place(mut tx, e.0, e.1, mut row, [2; 41])?)
+            let none = pst(store.fetch(tx, e.0.places.budgets, at))? ?=> |_| PlaceDenied
+            assert(none.held == NO_PLACE_COST && row.held == 0)
+            Ok(())
+        },
+    )? else {
+        fail("refund the older Catalog's Places")
     }
     Ok(())
 }
