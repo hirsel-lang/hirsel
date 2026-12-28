@@ -60,6 +60,7 @@ pub type HeadInput: send =
     | CallPrepare(Box[CallPrepareWork])
     | FrontPrepare(Box[FrontPreparation])
     | FrontPolicyCommit(Box[FrontPolicyWork])
+    | HorizonTime(u64, HorizonTimeAnswer, Sender[Result[HostReply, store.DeployError]])
 
 type HeadBatch {
     to: Option[WirePort],
@@ -152,6 +153,9 @@ type HeadLoop {
     reported: Option[((u64, u64), (u64, u64, u64, u64, u64, u64))],
     mailbox_reported: Option[u64],
     mailbox_next_ns: u64,
+    next_horizon_ask: u64,
+    horizon_pending: Option[(u64, u64)],
+    horizon_attempted: bool,
     waiting: Deque[HeadBatch],
     buffered: List[HeadInput],
     buffered_next: u64,
@@ -232,6 +236,9 @@ fn head_loop(serving: u64) -> HeadLoop {
         reported: None,
         mailbox_reported: None,
         mailbox_next_ns: 0u64,
+        next_horizon_ask: 1u64,
+        horizon_pending: None,
+        horizon_attempted: false,
         waiting: deque.new(),
         buffered: list.with_capacity(8u64),
         buffered_next: 0u64,
@@ -273,6 +280,7 @@ fn serve_generations[G: send, H: shareable + inert + send, A: send](
     let mut input: Option[HeadInput] = None
     head.upkeep.project_checked = store.main_commit_version(head.db)
     store.begin_head_maintenance(mut head.db)
+    request_horizon_time(head.db, mailbox_to, mut state)?
     let result: Result[bool, store.Error] = loop {
         let result = head_until_wait(
             option.is_some(head.desk.history),
@@ -548,7 +556,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                             | runner.CallPermission(..)
                             | runner.CallPrepare(..)
                             | runner.FrontPrepare(..)
-                            | runner.FrontPolicyCommit(..),
+                            | runner.FrontPolicyCommit(..)
+                            | runner.HorizonTime(..),
                     ) => {
                     gate(mut head)?
                     if head.cut {
@@ -626,7 +635,8 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                     | runner.CallPermission(..)
                     | runner.CallPrepare(..)
                     | runner.FrontPrepare(..)
-                    | runner.FrontPolicyCommit(..),
+                    | runner.FrontPolicyCommit(..)
+                    | runner.HorizonTime(..),
             ) => {
                 state.upkeep_due = true
             },
@@ -1371,7 +1381,29 @@ fn head_store_event[G: send, H: shareable + inert + send](
     staging: bool,
     take event: HeadInput,
 ) -> Result[Option[HeadWait], store.Error] waits {
-    if let ForkCaptureFence(_) = view event {
+    if let HorizonTime(..) = view event {
+        let HorizonTime(ask, take response, take done) = take event else {
+            fail("unreachable")
+        }
+        let result: Result[HostReply, store.DeployError] = match state.horizon_pending {
+            Some((expected, requested_at)) if expected == ask => {
+                state.horizon_pending = None
+                match response {
+                    HorizonTimeNoPolicy | HorizonTimeUnavailable => Ok(PlaceAwake(Control)),
+                    HorizonTimeProof(
+                        take proof,
+                    ) => match store.offer_horizon_time(head.db, take proof, requested_at) {
+                        Ok(Staged) => Ok(PlaceAwake(Control)),
+                        Ok(Refused) => Error(Store(ValidationFailed("HorizonTime"))),
+                        Error(take why) => Error(Store(take why)),
+                    },
+                }
+            },
+            None | Some(..) => Error(Store(ValidationFailed("HorizonTime ask"))),
+        }
+        let _ = channel.try_send(done, take result)
+        Ok(None)
+    } else if let ForkCaptureFence(_) = view event {
         let ForkCaptureFence(take answer) = take event else {
             fail("unreachable")
         }
@@ -1676,7 +1708,8 @@ fn head_wake_event[G: send, H: shareable + inert + send](
             | runner.CallPermission(..)
             | runner.CallPrepare(..)
             | runner.FrontPrepare(..)
-            | runner.FrontPolicyCommit(..) => Ok(None),
+            | runner.FrontPolicyCommit(..)
+            | runner.HorizonTime(..) => Ok(None),
     }
 }
 
@@ -2986,6 +3019,31 @@ fn report_mailbox_depth(
             state.mailbox_next_ns = std.clock.deadline_after_ms(now, 1000u64)
         }
     }
+}
+
+fn request_horizon_time(
+    db: store.Db,
+    mailbox_to: Option[(Clock, Sender[HostOut])],
+    mut state: HeadLoop,
+) -> Result[(), store.Error] waits {
+    if state.horizon_attempted || option.is_some(state.horizon_pending) {
+        return Ok(())
+    }
+    let Some((_, to)) = view mailbox_to else {
+        return Ok(())
+    }
+    if !store.horizon_needs_time(db)? {
+        state.horizon_attempted = true
+        return Ok(())
+    }
+    let ask = state.next_horizon_ask
+    state.next_horizon_ask += 1u64
+    let requested_at = store.horizon_ticket(db)
+    if let Ok(()) = channel.try_send(to, Reply(PlaceHorizonTimeAsk(ask))) {
+        state.horizon_pending = Some((ask, requested_at))
+        state.horizon_attempted = true
+    }
+    Ok(())
 }
 
 fn publish_store(
