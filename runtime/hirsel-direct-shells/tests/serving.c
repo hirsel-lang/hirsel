@@ -142,26 +142,17 @@ static const unsigned char fields[] = {
     0, 0, 0, 0,  8, 0, 0, 0,                          // retention, window
 };
 
+// Not the digest of this program: the Place reports what its launcher checked.
+#define IMAGE "a5" "000000000000000000000000000000000000000000000000000000000000" "5a"
 #define GENERATION "3c" "00000000000000000000000000000000000000000000000000000000000000"
-static unsigned char image[32], want[sizeof fields + 104];
+static unsigned char want[sizeof fields + 104];
 static size_t want_len;
 
-static void read_image(const char *self) {
-    char command[4200];
-    assert(snprintf(command, sizeof command, "sha256sum '%s'", self) < (int)sizeof command);
-    FILE *sum = popen(command, "r");
-    assert(sum);
-    for (int i = 0; i < 32; i++) assert(fscanf(sum, "%2hhx", &image[i]) == 1);
-    while (fgetc(sum) != EOF) {}
-    assert(!pclose(sum));
-}
-
-// The running image and the asset generation the start names. The retention names that
+// The image and the asset generation the start names. The retention names that
 // generation too, after a count of no policies and an absent recipe.
 static void want_release(bool assets) {
-    unsigned char digests[68] = {assets ? 2 : 1, [36] = 0x3c};
+    unsigned char digests[68] = {assets ? 2 : 1, [4] = 0xa5, [35] = 0x5a, [36] = 0x3c};
     size_t n = assets ? 68 : 36;
-    memcpy(digests + 4, image, 32);
     memcpy(want, fields, 48);
     memcpy(want + 48, digests, n);
     memcpy(want + 48 + n, fields + 52, sizeof fields - 52);
@@ -178,7 +169,7 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     (void)cfg, (void)ignored;
     entered++;
     assert((fcntl(4, F_GETFD) & FD_CLOEXEC) && (fcntl(7, F_GETFD) & FD_CLOEXEC));
-    assert(!getenv("HIRSEL_CONTROL_FD") && !getenv("HIRSEL_HOST_PID"));
+    assert(!getenv("HIRSEL_CONTROL_FD") && !getenv("HIRSEL_HOST_IMAGE"));
     Word transfer_at = (Word)&transfer_word, out[2] = {0};
     Bytes view;
     uint8_t factory = 9;
@@ -474,7 +465,7 @@ static void bootstrap(enum Scenario mode, const char *diagnostic) {
         Word args[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
         if (serving) {
             close(life[0]), close(dns[0]);
-            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_PID", "1", 1));
+            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_IMAGE", IMAGE, 1));
             assert(!setenv("HIRSEL_RESOLVER_INSTANCE", "00112233445566778899aabbccddeeff", 1));
             input[1] = (Word)args, input[2] = 2, input[28] = 1;
         } else {
@@ -515,7 +506,7 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     assert(dup2(left, 4) == 4 && dup2(right, 7) == 7);
     close(left), close(right);
     if (fd) setenv("HIRSEL_CONTROL_FD", fd, 1); else unsetenv("HIRSEL_CONTROL_FD");
-    if (host) setenv("HIRSEL_HOST_PID", host, 1); else unsetenv("HIRSEL_HOST_PID");
+    if (host) setenv("HIRSEL_HOST_IMAGE", host, 1); else unsetenv("HIRSEL_HOST_IMAGE");
     Word views[24], count = 0;
     for (; argv[count]; count++) {
         views[2 * count] = (Word)argv[count];
@@ -532,9 +523,7 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     close(4), close(7), close(front), close(control);
 }
 
-int main(int argc, char **argv) {
-    assert(argc > 0);
-    read_image(argv[0]);
+int main(void) {
     fact_word = (Word)fact - (Word)&fact_word;
     release_word = (Word)release - (Word)&release_word;
     transfer_word = (Word)transfer - (Word)&transfer_word;
@@ -549,46 +538,46 @@ int main(int argc, char **argv) {
         "--hirsel-idle=12", "--hirsel-witness=77", "--hirsel-move-envelope=00fe",
         "--hirsel-store-id=0123456789abcdef0000000000000001", NULL, NULL};
     want_release(false);
-    launch(serve, "4", "1", full, 0);
+    launch(serve, "4", IMAGE, full, 0);
     assert(!unlink("made"));
     // A dev session is a role of its own, without a wake flag or supervision.
     want[want_len - 18] = 3;
     memmove(want + want_len - 14, want + want_len - 9, 9);
     want_len -= 5;
     full[7] = "--hirsel-dev-session";
-    launch(serve, "4", "1", full, 0);
+    launch(serve, "4", IMAGE, full, 0);
     assert(!unlink("made"));
     full[7] = "--hirsel-asset-generation=" GENERATION;
-    launch(serve, "4", "1", full, 103);
+    launch(serve, "4", IMAGE, full, 103);
     int tree = open(".", O_RDONLY | O_DIRECTORY);
     char number[12];
     assert(tree >= 0 && snprintf(number, sizeof number, "%d", tree) > 0);
     assert(!setenv("HIRSEL_ASSETS", number, 1));
     want_release(true);
-    launch(serve, "4", "1", full, 0);
+    launch(serve, "4", IMAGE, full, 0);
     assert(!unlink("made"));
     assert(released == 1 && dropped == 1);
-    launch(untaken, "4", "1", plain, 0);
+    launch(untaken, "4", IMAGE, plain, 0);
     assert(released == 1 && dropped == 1);
-    launch(kept, "4", "1", plain, 0);
+    launch(kept, "4", IMAGE, plain, 0);
     assert(released == 1 && dropped == 1);
     outcome = 5;
-    launch(kept, "4", "1", plain, 101);
+    launch(kept, "4", IMAGE, plain, 101);
     assert(released == 1 && dropped == 1);
     outcome = 0;
     fail_transfer = true;
-    launch(kept, "4", "1", plain, 0);
+    launch(kept, "4", IMAGE, plain, 0);
     assert(released == 1 && dropped == 1);
     refusal = 5;
-    launch(rejected, "4", "1", plain, 0);
+    launch(rejected, "4", IMAGE, plain, 0);
     assert(released == 1 && dropped == 1);
     refusal = 0;
     launch(ordinary, NULL, NULL, plain, 0);
     char cwd[4096];
     assert(getcwd(cwd, sizeof cwd));
-    launch(prepares, "4", "1", (const char *[]){"--hirsel-n-place=321", "--hirsel-prepare", cwd,
+    launch(prepares, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", "--hirsel-prepare", cwd,
         "0123456789abcdef0000000000000001", GENERATION, "ff00", NULL}, 0);
-    launch(links, "4", "1", plain, 0);
+    launch(links, "4", IMAGE, plain, 0);
     int places[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
     int kept = fcntl(places[0], F_DUPFD, 30);
@@ -598,10 +587,10 @@ int main(int argc, char **argv) {
     snprintf(text, sizeof text, "%d:7", kept);
     assert(!setenv("HIRSEL_PLACES", text, 1));
     intake = true;
-    launch(links, "4", "1", plain, 0);
+    launch(links, "4", IMAGE, plain, 0);
     close(link_peer);
 
-    launch(leaf, "4", "1", plain, 103);
+    launch(leaf, "4", IMAGE, plain, 103);
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
     kept = fcntl(places[0], F_DUPFD, 30);
     int peer = fcntl(places[1], F_DUPFD, 30);
@@ -611,17 +600,22 @@ int main(int argc, char **argv) {
     unsigned char answers[126] = {107, [9]=80, [17]='a', [97]=1, [105]='b',
                                   [106]=1, [114]='c', [115]=3, [124]='o', [125]='k'};
     assert(write(peer, answers, sizeof answers) == sizeof answers);
-    launch(leaf, "4", "1", plain, 0);
+    launch(leaf, "4", IMAGE, plain, 0);
     unsigned char sent[43], want[43] = {17, [8]=4, [25]=10, [33]=21, [34]=1, [42]=42};
     assert(recv(peer, sent, sizeof sent, MSG_WAITALL) == sizeof sent);
     assert(!memcmp(sent, want, sizeof want) && read(peer, sent, 1) == 0);
     close(peer);
 
-    launch(serve, "5", "1", plain, 103);
+    launch(serve, "5", IMAGE, plain, 103);
     launch(serve, "4", NULL, plain, 103);
-    launch(serve, "4", "1", (const char *[]){"--hirsel-n-place=321", NULL}, 103);
-    launch(serve, "4", "1", (const char *[]){"--hirsel-generation=0", NULL}, 103);
-    launch(serve, "4", "1", (const char *[]){"--hirsel-generation=7", "--hirsel-describe", NULL}, 103);
+    char digits[] = IMAGE "0";
+    launch(serve, "4", digits, plain, 103);
+    digits[63] = 0;
+    launch(serve, "4", digits, plain, 103);
+    launch(serve, "4", "g" "500000000000000000000000000000000000000000000000000000000000005a", plain, 103);
+    launch(serve, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", NULL}, 103);
+    launch(serve, "4", IMAGE, (const char *[]){"--hirsel-generation=0", NULL}, 103);
+    launch(serve, "4", IMAGE, (const char *[]){"--hirsel-generation=7", "--hirsel-describe", NULL}, 103);
     assert(!chdir("..") && !rmdir(dir));
     puts("Serving start rights, fields, bindings and refusals passed");
     return 0;

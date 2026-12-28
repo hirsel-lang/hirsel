@@ -76,12 +76,16 @@ require or extract a constant argument.
   own image. Its target is the immutable record of the slice the library was compiled
   for, never an embedder value. It copies or pins the supplied values for the whole
   launch; later mutation of the embedder's input cannot change them.
-- For a platform launch, the launcher supplies the digest through
-  the embedded identity path. It checks the SHA-256 of the opened, read-only
-  content-addressed image and executes that same file by descriptor. A running
-  host does not read an image again for its later starts while the name holds the
-  same file with the same size and change time. Replacing
-  the store pathname cannot change the executed image or its digest.
+- For a dedicated Place, the launcher supplies the digest in the start, as
+  `HIRSEL_HOST_IMAGE`, and the Place never reads its own image. A start with a
+  lifecycle stream and no well-formed digest is refused. The launcher checks the SHA-256 of
+  the opened, read-only content-addressed image and executes that same file by
+  descriptor. A running host does not read an image again for its later starts
+  while the name holds the same file with the same size and change time. Replacing
+  the store pathname cannot change the executed image or its digest: that start runs
+  the checked file, and the next one checks the new file. The launcher compares the
+  file with what it checked once more after the exec, so a file written between the
+  check and the exec ends that child and fails the start.
 - An image that cannot be read at launch produces `Unavailable(reason)`.
   Missing source-only or embedded identity has the same representation. It
   does not fail launch. Its digest is empty; the known target, `n_place` and

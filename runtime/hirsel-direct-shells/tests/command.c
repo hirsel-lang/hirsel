@@ -494,7 +494,7 @@ static void served(void) {
     snprintf(value, sizeof value, "%d", pair[0]);
     assert(!setenv(served_name, value, 1));
 }
-static void managed(void) { assert(!setenv("HIRSEL_HOST_PID", "1", 1)); }
+static void managed(void) { assert(!setenv("HIRSEL_HOST_IMAGE", "1", 1)); }
 static void closed_stdin(void) { assert(!close(0)); }
 static void closed_stdout(void) { assert(!close(1)); }
 static void closed_stderr(void) { assert(!close(2)); }
@@ -721,7 +721,7 @@ int main(int argc, char **argv) {
     refused(managed, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
     const char *names[] = {
         "HIRSEL_RESOLVER_INSTANCE", "HIRSEL_COMPILER", "HIRSEL_PLACES", "HIRSEL_STORE",
-        "HIRSEL_ASSETS", "HIRSEL_SECRET_RIGHTS", "HIRSEL_CONTROL_FD", "HIRSEL_HOST_PID",
+        "HIRSEL_ASSETS", "HIRSEL_SECRET_RIGHTS", "HIRSEL_CONTROL_FD", "HIRSEL_HOST_IMAGE",
         "HIRSEL_INGRESS", "HIRSEL_JOURNAL", "HIRSEL_FLEET_UDP", "HIRSEL_FLEET_STREAM",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {

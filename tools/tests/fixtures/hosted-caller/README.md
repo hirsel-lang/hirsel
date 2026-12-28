@@ -49,7 +49,7 @@ make -sf tools/pack-host/Makefile -o assembly helpers assembly-sources \
 (
 cd "$work"
 timeout 90 python3 -u - "$root" <<'PY'
-import array, fcntl, os, socket, struct, subprocess, sys
+import array, fcntl, hashlib, os, socket, struct, subprocess, sys
 from pathlib import Path
 
 root = sys.argv[1]
@@ -100,7 +100,7 @@ def run(mode, plan):
         places = socket.socket(socket.AF_UNIX)
         places.connect("places.sock")
         env = {"HIRSEL_PLACES": "8:" + generation, "HIRSEL_CONTROL_FD": "4",
-               "HIRSEL_HOST_PID": str(host.pid)}
+               "HIRSEL_HOST_IMAGE": hashlib.sha256(Path("../../caller").read_bytes()).hexdigest()}
         os.chdir("guest")
         if mode == "Process":
             pid = spawn("../../caller", args, env, [(control, 4), (front, 7), (places, 8)])

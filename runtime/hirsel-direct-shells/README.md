@@ -996,7 +996,7 @@ The global ELF function `hirsel_core_place_link_io` marks op 240. Modes
 allocates nothing. Accept takes a ServingEntry issued by the trusted
 native startup through `hirsel_core_place_serving_bind(ctx, reader, intake)`.
 [Serving startup](adapters/serving.hirsel) runs when `HIRSEL_CONTROL_FD` is
-`4` and `HIRSEL_HOST_PID` is set. It binds one entry and admits the lifecycle stream
+`4` and `HIRSEL_HOST_IMAGE` is the hex SHA-256 digest of the image, which the launcher checked. It binds one entry and admits the lifecycle stream
 on fd 4, the Front stream on fd 7 and the working directory as scratch.
 Each is taken once with that entry, and an untaken one closes with the run.
 A Prepare holds only the lifecycle stream and binds no entry. It takes the stream once
