@@ -53,7 +53,8 @@ node: incarnation, `serving`, `draining` or `drained`, Places held, incoming per
 owed releases and, per reason, the Places that stayed awake past their idle deadline
 (`awake`, RUNNER-SPEC §14.4), as the node last reported them. It then lists the web names of
 the Apps, each with its host, its certificate and what its DNS does or needs from the operator
-(`web_names`, at most 64, and `web_name_count`). `hirsel fleet drain NODE --state DIR [--wait[=DURATION]] [--json]` closes
+(`web_names`, at most 64, and `web_name_count`). It also names each App that no other host can
+take over now, and why (`stranded_apps`, at most 64, and `stranded_app_count`). `hirsel fleet drain NODE --state DIR [--wait[=DURATION]] [--json]` closes
 admission to NODE and prints `drain accepted` with the receipt. `--wait` returns once the
 record is completed, exits 75 if the receipt went stale, the controller stopped
 answering or DURATION passed, and exits 1 if the drain was ended first.

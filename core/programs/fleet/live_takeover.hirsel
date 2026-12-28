@@ -1,0 +1,136 @@
+/// Which Apps no other host can take over now, and why. The hosts tell it (`web_names.Row`), and
+/// the status works it out when it is asked.
+
+pub type StrandedWhy: codec + key + send =
+    NoOtherHost
+    /// The holder has not said which version admitted the App.
+    | HolderSilent
+    | Unrecorded
+    /// Another version admitted the App, and no serving host runs that one. The holder's own version
+    /// has not admitted it again, or cannot.
+    | NotReadmitted(Option[platform.operator.ReadmitRefusal])
+    /// The holder's own version admitted the App, and no other serving host runs it.
+    | VersionsDiffer
+    /// A host of the right version that said no in its present incarnation.
+    | RefusedBy(u64, String)
+
+pub type StrandedApp: codec + key + send {
+    name: String,
+    place: u64,
+    node: u64,
+    why: StrandedWhy
+}
+
+/// A serving host other than the App's holder.
+type Standby {
+    node: u64,
+    version: Option[Bytes],
+    refused: Option[String]
+}
+
+fn first_refusal(hosts: List[Standby], wanted: Option[Bytes]) -> Option[StrandedWhy] {
+    for host in hosts {
+        if let Some(why) = view host.refused {
+            if wanted == None || host.version == wanted {
+                return Some(RefusedBy(host.node, clone(why)))
+            }
+        }
+    }
+    None
+}
+
+fn stranded(
+    take own: Option[Bytes],
+    take record: Option[platform.operator.RecordVersion],
+    hosts: List[Standby],
+) -> Option[StrandedWhy] {
+    if list.is_empty(hosts) {
+        return Some(NoOtherHost)
+    }
+    let (take wanted, take without): (Option[Bytes], StrandedWhy) = match take record {
+        Some(HostVersion) => if own == None {
+            return Some(HolderSilent)
+        } else {
+            (take own, VersionsDiffer)
+        },
+        Some(
+            OtherVersion(take version, take refused),
+        ) => (take version, NotReadmitted(take refused)),
+        Some(NoRecord) => return Some(Unrecorded),
+        // The host asked to take over from a dead holder may have said why it cannot.
+        None => return Some(option.unwrap_or(first_refusal(hosts, None), HolderSilent)),
+    }
+    if wanted == None {
+        return Some(take without)
+    }
+    for host in hosts {
+        if host.version == wanted && host.refused == None {
+            return None
+        }
+    }
+    Some(option.unwrap_or(first_refusal(hosts, wanted), take without))
+}
+
+fn standbys(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> List[Standby] {
+    let refusals = refusals_of(row)
+    let mut out: List[Standby] = list.new()
+    for m in host_links.member_rows(hub) {
+        if m.node == row.kernel.incumbent_node || !eligible(c, hub, m.node) {
+            continue
+        }
+        let incarnation = placement_incarnation(c, m)
+        let mut refused: Option[String] = None
+        for refusal in refusals {
+            if refusal.node == m.node && refusal.incarnation == incarnation {
+                refused = Some(clone(refusal.why))
+            }
+        }
+        list.push(
+            mut out,
+            Standby(
+                node: m.node,
+                version: web_names.version(c.records, m.node, incarnation),
+                refused: take refused,
+            ),
+        )
+    }
+    take out
+}
+
+/// The number of Apps that no other host can take over, and the first `most` of them.
+fn stranded_apps(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    most: u64,
+) -> Result[(u64, List[StrandedApp]), MoveError] waits {
+    let mut total = 0u64
+    let mut out: List[StrandedApp] = list.new()
+    for (place, _) in placed_apps(c, db)? {
+        let Some(row) = live_place_row(c, db, place)? else {
+            continue
+        }
+        let Some(name) = app_name(row) else {
+            continue
+        }
+        let node = row.kernel.incumbent_node
+        let Some(holder) = host_links.member(hub, node) else {
+            continue
+        }
+        let incarnation = placement_incarnation(c, holder)
+        let Some(
+            why,
+        ) = stranded(
+            web_names.version(c.records, node, incarnation),
+            web_names.record(c.records, node, incarnation, place),
+            standbys(c, hub, row),
+        ) else {
+            continue
+        }
+        total += 1
+        if list.len(out) < most {
+            list.push(mut out, StrandedApp(name: take name, place, node, why: take why))
+        }
+    }
+    Ok((total, take out))
+}

@@ -1425,6 +1425,28 @@ can request local founder placement, which also verifies its Catalog attestation
   another set, because it restarted or a step came late, gets every name again. The controller keeps the
   names in memory per host incarnation. It takes the names of its own host from the `NodeAsk` it
   already makes once a second.
+  In the same way, and as a set of its own (`Records`, `RecordsHeld`), each host tells the Hirsel
+  version it runs and, per App, which version admitted the installed release (`HeldRecord`):
+  `NoRecord`, `HostVersion`, or `OtherVersion` with that version and why the host cannot admit the
+  release again. A controller or host of an earlier version ignores this message. That is why it
+  is not part of `MoveReport` or a registration, which such a peer could no longer read.
+  From this, status names every App that no other host can take over now. An App is left out when
+  a serving host other than its holder runs the version of the record and has not refused the
+  release in its present incarnation. Text gives the reason in words. JSON has `stranded_app_count`
+  and `stranded_apps` (at most 64), each with `app`, `place`, `node`, `detail` and one `reason`:
+
+  | `reason` | Meaning |
+  | --- | --- |
+  | `no_other_host` | No other host is serving. |
+  | `holder_silent` | The App's host has not told which version admitted it, for example because it runs an earlier version. |
+  | `no_record` | The Fleet has no admission record of the release. |
+  | `not_admitted_again` | The App's host runs another version than the record names and has not admitted the release again. |
+  | `compiler_refused`, `other_rights`, `other_identity` | The App's host cannot admit the release again (`ReadmitRefusal`). |
+  | `versions_differ` | The App's host admitted the release, and no other serving host runs its version. |
+  | `refused` | A host that could have taken the App over refused it. |
+
+  The controller holds this in memory. After it restarts, an App whose host is gone shows
+  `holder_silent`, or `refused` when the record of the Place has a refusal.
   The Catalog, the controller, the journal helper and the launcher each log bucket failures as one
   line per `BUCKET_LOG_NS` (10 s), with counts by error class and at most three example
   Place numbers, and log one line when a whole window passes with none after a failure.
