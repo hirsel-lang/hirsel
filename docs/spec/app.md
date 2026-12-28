@@ -639,8 +639,9 @@ For either admission mode the author chooses the Wire permission.
 `Subscribe` grants no calls. `Calls(false)` admits fresh calls and
 `Calls(true)` also permits requests for recovery. Permission alone creates
 no saved positions. The relay executes `runner.transact_unrecovered` entries
-and reports missing history for a queue it cannot resume. A subscription
-reads its view once and gets no later rows.
+and reports missing history for a queue it cannot resume. An open subscription
+receives the initial view and subsequent changes until the client unsubscribes,
+access ends or the session closes.
 A WireOnly surface cannot serve browser assets. A bodyless GET of `manifest.json`
 below the Wire path goes through the same admission as a connection to that path. The
 Hub sees the Wire path and the same `DirectWire` audience, Origin and credential. Its

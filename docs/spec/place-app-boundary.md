@@ -52,11 +52,17 @@ different directory need not change the stable member key `counter`.
   an entry, several operations, or none. A Wire client addresses offered operations
   directly and needs no matching HTTP route.
 
-Use the [existing HTTP bindings and handler contexts](http.md#3-runner-bindings).
+Packaged Places already own routes through `PlaceHttp`, `HttpBinding` and
+`HttpHandlerRoute`. Apply the [same HTTP contracts](http.md#3-runner-bindings)
+to created Places. Parse enough of the request to select the route before
+performing its binding. A generic HTTP binding sees the Authorization value.
+A Keyed claim can inspect explicitly selected fields and a bounded body.
+The application handles cookie sessions in its own HTTP code.
 
 1. A direct binding maps one request to one eligible entry. Use Read for a query
-   or compute, Subscribe for a query over SSE, and Stream or Keyed for a recovered
-   transaction. Reject incompatible bindings before activation.
+   or compute, Subscribe for a query or event over SSE, and Stream or Keyed for
+   a recovered transaction. Room and Granted have no direct HTTP binding.
+   Reject incompatible bindings before activation.
 2. A managed handler can implement a webhook or aggregate reads. Its scoped
    context can use only declared operations under the live grant. Several calls
    do not form one transaction. Put an atomic change in one transaction body.
@@ -71,9 +77,13 @@ delivery semantics.
 
 ## Where composition ends
 
-`app.hirsel` stays optional. A standalone deployment supplies the same explicit
-bindings and ceilings as a composed one. Both use the same checked plan. Starting
-a Place never reserves a public name on its own. An App moves as one unit.
+A standalone Place needs no `app.hirsel`. For direct deploy the operator
+supplies public bindings and limits as deployment inputs. Check these under
+the same publication rules as a composed site. Without a binding the Place
+stays private. Code alone cannot claim a public name.
+
+An App is a pure description. It runs no callbacks, sees no requests and
+moves as one unit. The host checks it and supplies the declared capabilities.
 
 | Owner | Decision |
 | --- | --- |
@@ -82,11 +92,19 @@ a Place never reserves a public name on its own. An App moves as one unit.
 | Operator and host | Bind names within delegated authority, validate resource limits, route, wake, meter, fence generations and revoke grants. |
 | Userspace | Product roles, sessions, invitations, pairing, multi-host topology, scheduling across hosts, sharding and worker pools. |
 
-Keep `app.endpoint` and `app.program_endpoint` as typed references for wiring.
-Keep private inputs, fixed addresses, runnable programs, TURN and service
-dependencies. A Runner reference names a typed interface. Wire carries calls.
-These do not require two public listeners. Permission offers describe the
-operations a consumer may request. They confer no consent.
+These [composition declarations](app.md#app-1-one-value-in-ordinary-hirsel) remain.
+
+- Programs, Places, jobs, tools, bundles, SDK outputs, readiness and assets
+  remain composition facts. Placement, room choices, memory, retention, root,
+  network, asset and capability ceilings bound deployment.
+- `app.endpoint` and `app.program_endpoint` remain typed references for wiring.
+  Keep `app.fixed`, `app.expose`, arguments, inputs and private environment
+  bindings. Preserve stream, datagram and TURN features. This change adds no
+  created-Place transports beyond HTTP and Wire.
+- `app.create`, `app.manage` and `app.publish` declare ceilings on the `Places`
+  handle the host gives a holder. The holder exercises that capability at
+  runtime. A permission offer describes what a consumer can request. Only
+  an actual grant authorizes the operation.
 
 Three decisions remain independent.
 
@@ -104,11 +122,14 @@ Three decisions remain independent.
 
 ### Address selection
 
-The deployment plan needs only the target member or configuration, the selected
-interface, the external address and the wake setting for a publication. Bind
-the selection to the package's actual offer. Reject an unknown interface, a
-protocol mismatch or a request beyond the deployment ceiling. A package update
-that drops the interface cannot redirect the binding to another interface.
+Keep `http.site`, `http.publish`, `http.site_path` and `http.private_path`.
+One site claim supplies a target and address. The selected package's
+`PlaceConfig.http` and `PlaceConfig.wire` determine what it can serve.
+An ordinary HTTP claim selects HTTP alone. Wire requires an explicit selection
+on the site, alone or alongside HTTP. Record the selection in the checked
+plan, including for a standalone deployment. Reject an empty selection, a
+protocol mismatch or an excess over the ceiling. An update cannot silently
+add Wire to an existing HTTP-only publication.
 
 For HTTP the host selects the site and longest matching path prefix on a segment
 boundary. Preserve the request path and query for the Place. A prefix claim
@@ -122,59 +143,77 @@ A path prefix cannot isolate two tenants on the same origin.
 
 ## Created Places use the same serving code
 
-A configuration sets ceilings, including which destinations and protocols can be
-published. When an App supplies only a configuration, the installed package
-provides the actual interface. Validate it when the version becomes available.
-A holder with exposure rights can use `places.expose` for a specific created
-instance (a birth) within those ceilings. Keep creation, version publication,
-exposure, granting and ending access separate.
-Default to private. Resolve a request only against a live publication for that
-birth and activation. An address cannot create a missing Place.
+A configuration bounds the allowed suffix, protocols, wake behavior and
+resources. For a configuration supplied without code, check the installed
+version's actual listeners before exposure. Use one isolated TLS origin
+`<birth>.<suffix>` for both protocols. A created Place cannot be reached at
+`/place/<birth>/` on a shared site. The isolated origin cannot route to a
+sibling or to the creator through a reserved path.
 
-Front resolves the destination, enforces bounds and the wake decision, and
-hands traffic to the selected Place's ordinary HTTP and Wire serving paths.
-Keep the generation, grant and connection lifetime attached through delivery.
-Do not implement another Wire interpreter in Front or require a managing Place
-to relay the traffic. Packed and process execution obey the same contract.
+The following describes the target operations, without prescribing syntax.
 
-- Reserve bounded capacity before wake. If waking is disallowed or fails, return
-  unavailable within the request deadline. Revalidate the publication, activation
-  and authority after wake. Release reservations on failure and cancellation.
-- A repeated identical exposure resolves to the same live binding. Reject a
-  conflicting claim. Ending or replacing a publication fences old admissions,
-  including delayed replies. An upgrade cannot silently widen a live grant.
-- A created Place can serve normal HTTP, immutable assets, SSE and Wire on the
-  same terms as a static Place. Live queries continue after the first image.
-  Rooms, recovered calls, resume, backpressure and permission-filtered discovery
-  use the [Runner protocol](../../core/programs/runner/RUNNER-SPEC.md).
-  The same capability and resource ceilings apply throughout.
+- **Expose.** A holder with exposure rights calls `places.expose` with the
+  birth, expected generation, selected protocols and wake choice. The host
+  derives the address within the reserved suffix. Store wake on this publication,
+  bounded by the configuration. The result is a route handle. Identical retries
+  resolve to the same live binding. Reject conflicting claims. A lookup through
+  `places.endpoint` grants no control and never creates a missing Place.
+- **Serve.** Front checks TLS authority, protocol and publication, reserves
+  bounded capacity and applies the wake rule. Recheck birth, incarnation,
+  activation, release and publication generation after wake and before handoff.
+  Hand the connection or request to Runner's normal `serve_sockets` and
+  `PlaceHttp` paths. Keep the publication fence through delivery. The host
+  neither interprets Wire frames nor calls a managing Place per request.
+- **Drain.** Stop new admissions to an old publication when its activation
+  changes. Wait only within the request deadline for a new authorized binding.
+  If service is unavailable, including a sleeping target with wake disabled,
+  return HTTP 503 with `Retry-After` before upgrade. Release reservations on
+  cancellation or failure. Never serve stale content.
+- **End.** `places.end(route, operation_id)` withdraws the entire publication.
+  Fence pending handoffs, close its connections and stop further output.
+  A repeated operation is idempotent. `places.status` reports confirmation
+  only after every affected owner acknowledges or is fenced. A stale handle
+  cannot withdraw a replacement.
+
+Packed and process execution share this contract. The current relay already
+delivers live view changes. Preserve that behavior through the native
+[Runner protocol](../../core/programs/runner/RUNNER-SPEC.md), alongside rooms,
+recovered transactions, resume, backpressure and scoped discovery.
 
 ## Who can call
 
-Application code verifies credentials and chooses a Caller or refuses. Keep
-local binding and optional delegated decisions through an explicitly granted
-reference to an admission operation. Remove the role names `ByHub` and
-`ChildManaged` and the derived `BySurface` selection. The managing program carries no implicit
-authority. No callback is required for a public file or an explicitly anonymous
-operation. A refused, expired or unavailable decision never becomes anonymous.
+The Place verifies credentials and chooses a Caller or refuses. A public file
+needs no Caller. A named operation may allow an anonymous session. A denied,
+expired or unavailable binding never falls back to anonymous. Runner checks
+the operation, granted scope, deadline and budget. Forwarded identity headers
+confer no authority.
 
-The runtime enforces the intersection of offered operations, publication and
-grant rights, and the application's decision. A delegate cannot widen the
-package's authority. Carry approved identity and scope as trusted runtime data.
-Never derive them from caller-supplied forwarding headers. Preserve separate
-operator and hosted callers, reserved issuers and bounded session lifetimes.
+**The host has no per-user admission callback.** A published Place may wake
+before it rejects a credential. Use bounded wake and connection budgets.
+A creator may issue credentials the Place verifies, but cannot force untrusted
+code to check them. If access must be checked before wake or independently of
+the target, keep the target private and publish a trusted userspace service
+that calls it through scoped references. Direct publication makes this extra
+hop unnecessary when the target owns its access decisions.
 
+- **Identity.** Reserve issuer 0 for internal use, 1 for anonymous sessions
+  and 2 for the host's permission projection. Apply one reserved-issuer check
+  to every application-supplied named Caller, including Wire and Keyed claims.
+  Move any application examples or binders using these values to application
+  issuers. Keep the host's existing projected identities stable. Never relabel
+  an existing receipt as belonging to another principal.
 - **Recovery.** Use a stable, verified Caller for retries. Fresh anonymous
   identities cannot recover across requests. Keep Stream position and digest
   checks and the application claim for Keyed HTTP. Identical business input
   alone never deduplicates two calls. There is no general cross-protocol
   deduplication promise. Unrecovered writes stay send-once with an unknown
-  outcome on lost reply. Never downgrade a recovered call.
-- **Revocation.** Recheck before dispatch and release, including queued output.
-  Renewal cannot expand access. Revoke the grant instance across active
-  transports, stop future delivery and close affected streams. Confirm end
-  only after affected owners acknowledge or are fenced. A committed effect
-  remains committed even when its reply is withheld.
+  outcome on lost reply. Never downgrade a recovered call or report an
+  uncertain outcome as proof that no effect occurred.
+- **Revocation.** The Place uses Runner's watched binding and stream guards
+  for per-session revocation. Check expiry and revocation before dispatch and
+  at output release, including queued frames and SSE. Do not release more
+  output after revocation. Bytes already sent cannot be recalled. A committed
+  effect remains committed even when its reply is withheld.
 - **Origin.** Use the [HTTP and WebSocket origin rules](http.md#websocket-origin-policy)
   at the transport boundary. A native client can omit Origin where permitted.
   Enforce configured checks on a supplied Origin. Absence proves no identity.
@@ -183,37 +222,60 @@ operator and hosted callers, reserved issuers and bounded session lifetimes.
 
 ## Remove the displaced paths
 
-Delete the following with their callers, facts, generated codecs, tests,
-settings, SDK branches, examples and obsolete documentation.
+Remove the following in one cutover, including callers, compiler checks,
+archives, generated codecs, Fleet forwarding, SDK branches, settings and tests.
 
-- `app.policy` and its compiler, plan, archive, review and deploy plumbing.
-- The browser-specific `app.surface` declaration, `WireOnly` and `BrowserAssets`
-  split, `BrowserSite`, site tokens, `/hirsel/handoff` and `__Host-hirsel`.
-  Keep ordinary asset staging, HTTP responses, preflight and isolated origins.
-- `AppGuest`, guest recipients, handoff, sessions, watch, read and write RPCs,
-  operator proxying, and guest-only state. Compiler guest evaluation is unrelated.
+- `app.policy`, `app.surface`, `Serving`, `SurfaceOrigin`, and the
+  `WireOnly | BrowserAssets` split in `places.Surface` and `ClassFront`.
+- `places.Admission` including `ByHub`, `ChildManaged`, `Declared`, the class
+  selector `BySurface`, `FrontConsult`, `WireDecision`, `on_front_policy` and
+  consult renewal. Remove publication-specific `places.grant` and the grant
+  selection argument of `places.end`. Keep scoped Place references, operator
+  grants, expiry and ordinary Runner binding watches.
+- The second Wire interpreter in `FrontRelay` and its restricted opening
+  and delivery paths. Keep shared forwarding, private links, budgets and fences.
+- `BrowserSite`, `AppSite`, owner site and handoff requests and replies,
+  `BrowserAsset`, `BrowserHandoff`, browser messages and tokens,
+  `/hirsel/handoff`, `__Host-hirsel` and `host.browser_handoff_ms`. Keep
+  transport preflight, immutable asset staging and origin isolation.
+- `AppGuest`, `AppRecipient`, `guest_identity`, guest RPCs, guest delivery kinds,
+  `SubscribePermission`, `PlacePermissionFrame` and `host.guest_max_ms`.
+  Preserve native live views and generic permission invocation.
 - `AppPairing`, `AppPeer`, `Device`, `HubService`, `PairedCaller`, their proofs,
-  catalog rows and wake queues. Keep operator enrollment, generic permissions,
-  hosted exchange, consent, expiry and revocation.
-- The limited created-Place relay and its independent frame dispatch. Preserve
-  bounded transport forwarding and publication fencing.
+  `AppWake`, pairing queues and `platform.app_pairings`. Keep machine
+  enrollment and compiler sandbox guest evaluation.
 
-Retire persistent catalog data through Store schema evolution. Old role grants
-confer no new rights. Never reinterpret a retired tag, discard an unrelated
-Store, or leave a second protocol, dual reader or compatibility switch.
+Move the operator session and consent functions from the browser module to
+the operator client. Move `InstallChanged`, `app_revoked` and `app_drop_grants`
+out of pairing. Preserve `DirectCaller`, `HostedCaller`, `platform.hosted` and
+revocation on install change.
+
+Retire archive tags 19 and 34 and mark removed protocol ordinals. Use Store
+schema evolution to invalidate old exposures and retire affected grants and
+pairings before decoding retained rows with the new schema. Preserve unrelated
+rows and application Stores. A removed variant marker alone cannot convert a
+live row. Do not retain a second reader or serving protocol.
+
+Update consumers directly. At implementation, fold these rules into the App,
+launch, HTTP and Runner specifications and remove this proposal.
 
 ## Observable behavior
 
-Exercise the counter through the real host, first as a packaged Place and then
-as a created Place. Check the same externally visible results.
+Exercise the counter with both protocols through the real host, first as a
+packaged Place and then as a created Place. Include a room for the connection
+test. Check the same externally visible results.
 
 - Serve the file, read zero, subscribe, add one and lose the reply after commit.
-  Retry with the same identity, observe the original result and a value of one.
+  Retry on the same protocol with the same Caller, retry key and input.
+  Observe the original result and a value of one. Repeat for the other protocol
+  with an independent counter.
   Check the live delta, a room exchange and resume after reconnect. A conflicting
   digest must never cause another increment.
 - Connect with a permitted native credential and no Origin. Reject an unapproved
   Origin, an unoffered operation, an expired grant and an attempt to reach the
-  private prefix through another alias.
+  private prefix through another alias. Exercise every issuer byte through both
+  a Wire binder and a Keyed claim. Verify refusal of 0, 1 and 2 while a genuine
+  host permission still works.
 - While asleep, verify both no-wake refusal and permitted wake. End access while
   a reply and a stream update are pending. After confirmation neither escapes.
   Replace the activation during admission and verify the old decision is unusable.
@@ -221,3 +283,6 @@ as a created Place. Check the same externally visible results.
   without a public site. Change only the host alias and verify the same Store
   and operation identities. A second isolated origin must not resolve the first
   Place's private assets or session.
+- Open a catalog containing retired and surviving rows. Check that the old
+  publication is closed and an unrelated hosted caller still recovers its
+  receipt. Changing the installation must still revoke its outstanding grant.
