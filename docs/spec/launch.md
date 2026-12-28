@@ -4248,14 +4248,19 @@ other bindings' path resolution. `need` starts at cursor zero and returns at mos
 missing digests plus the next cursor. Reuse requires possession by this class. For each
 requested blob the manager sends ordered 64 KiB chunks, with a shorter final chunk where
 needed. The launcher checks the digest. `finish_assets` returns the opaque set that
-the same manager and class can attach to `Tree.assets`. Temporary sets expire. Each file
+the same manager and class can attach to `Tree.assets`. Each file
 counts against the class's `asset_bytes` limit even if two paths share its content.
+
+An upload takes one of the host's `host.places.publish.slots`. A publication the host admits
+holds its files itself, so admission frees the slot, and so does a refusal. After `Busy` or
+`Unavailable` the set stays for a retry. The slots of a manager's process are freed when it
+stops. A set that no publication uses expires after `host.operator.admission_ms`.
 
 A manager offers distinct package roots and lengths to `begin_packages`. Each root
 names one canonical library entry. The manager uses the same `need` and `put` calls for the
 requested entries, and the launcher verifies their package roots and encoding.
-Only roots held by that class can be skipped. A completed upload holds its roots for
-the class until the upload expires. A held template also retains the staged roots it
+Only roots held by that class can be skipped. The manager's next publication takes every
+package set it has completed, by the rules above. A held template also retains the staged roots it
 used as `SuppliedPure`. The launcher stores library entries in `STATE/packages`.
 Release files use the asset store.
 
