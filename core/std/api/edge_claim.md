@@ -24,6 +24,7 @@ pub fn prefix_valid(prefix: Option[String]) -> bool
 pub fn canonical_path(path: Bytes) -> bool
 pub fn name_valid(name: String) -> bool
 pub fn bind_address(addr: Addr) -> bool
+pub fn loopback_bind(addr: Addr) -> bool
 pub fn turn_bind_allowed(addr: Addr, lifetime: u32) -> bool
 pub fn check_stream_listener(listen: String) -> Result[Option[Addr], EdgeRouteError]
 pub fn check_turn_listener(listen: String, lifetime: u32) -> Result[Option[Addr], EdgeRouteError]
