@@ -120,6 +120,13 @@ fn seen(actions: List[Action]) -> String {
                 Retired(_) => "retired",
                 Closed(_) => "closed",
                 ForkRan(a, generation, raw) => "ran-\(a.lo)-\(generation)-\(list.len(raw))",
+                ForkLinkOffered(
+                    transfer,
+                    a,
+                    generation,
+                    place,
+                    names,
+                ) => "links-\(transfer)-\(a.lo)-\(generation)-\(place)-\(list.len(names))",
                 ForkReaped(_, _, a, generation) => "reaped-\(a.lo)-\(generation)",
                 ForkPointRead(a, generation, raw) => "point-\(a.lo)-\(generation)-\(raw:x)",
                 BucketForkFounded(
@@ -348,7 +355,6 @@ fn seen(actions: List[Action]) -> String {
                     | launcher.DevEdit(..)
                     | launcher.PlacesCancelled(..)
                     | launcher.TelemetryTailed(..)
-                    | launcher.ForkLinkOffered(..)
                     | launcher.AssetsAccepted(..)
                     | launcher.DescribedAssembly(..)
                     | launcher.PackagesStaged(..)
@@ -453,7 +459,8 @@ fn seen(actions: List[Action]) -> String {
             RunHelper(op, ..) => "help-\(op)",
             StartJournal(op, inc, ..) => "journal-\(op)-\(inc)",
             StartLink(op, _, _, inc, _) => "link-\(op)-\(inc)",
-            OfferJournal(op) => "offer-\(op)",
+            OfferJournal(op, 0) => "offer-\(op)",
+            OfferJournal(op, links) => "offer-\(op)-\(links)",
             DropJournal(op) => "drop-\(op)",
             SignalProcess(op, kill) => "signal-\(op)-\(kill)",
             Write(op, HostPlaceCall(..)) => "call-\(op)",
@@ -507,6 +514,8 @@ fn seen(actions: List[Action]) -> String {
             KeepFork(_, PlaceFork(..)) => "place-fork",
             KeepFork(_, PublishFork(_)) => "publish-fork",
             KeepFork(_, RemoveFork(..)) => "remove-fork",
+            KeepFork(_, HoldScratch) => "hold-scratch",
+            KeepFork(_, DropScratch) => "drop-scratch",
             ForgetPlace(place) => "forget-\(place)",
             HandoverSend(op, fd, frame) => "hand-\(op)-\(fd)-\(frame[6u64])",
             HandoverDrop(fd) => "shut-\(fd)",
@@ -3319,45 +3328,391 @@ fn a_fork_is_reaped_after_its_helper_and_a_fence_of_its_holder() -> Result[(), S
     expect(asked(mut l, fork_reap(3, false, false)), "remove-fork")
 }
 
-@test
-fn a_fork_in_a_bucket_ends_unsupported_and_leaves_no_reader() -> Result[(), String] {
-    let mut l = hosted()
+// FIPS 180-2 B.1: SHA-256 of "abc", the job of these orders.
+const ABC_DIGEST: String = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+// The orders for fork `n` of Place 3, whose child is Place 9.
+fn point_order(n: u64, generation: u64, take tenant: String) -> launcher.Request {
     let source = launcher.Child(group: group(), role: Serving(1))
-    let id = fork_attempt(1)
-    // FIPS 180-2 B.1: SHA-256 of "abc".
-    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    let why =
-        "complain (refused the fork notes-fork-1: this host has no checkpoint key for its bucket)"
-    let read = launcher.ReadForkPoint(
-        clone(source),
-        fork_target(1),
-        id,
-        7,
+    ReadForkPoint(
+        take source,
+        fork_target(n),
+        fork_attempt(n),
+        generation,
         3,
-        "t",
+        tenant,
         b"a",
         b"abc",
-        "",
+        "pool",
     )
-    expect(asked(mut l, take read), "\(why) point-1-7-\(digest)")?
-    let found = launcher.FoundBucketFork(
-        clone(source),
-        fork_target(1),
-        id,
-        7,
+}
+
+fn founder_order(n: u64, generation: u64, place: u64, job: Bytes) -> launcher.Request {
+    let source = launcher.Child(group: group(), role: Serving(1))
+    FoundBucketFork(
+        take source,
+        fork_target(n),
+        fork_attempt(n),
+        generation,
         3,
-        9,
+        place,
         "t",
         b"a",
         [],
-        b"abc",
+        clone(job),
         "",
     )
-    expect(asked(mut l, take found), "\(why) founded-1-7-9-\(digest)")?
-    let cut = launcher.FoundCutFork(fork_target(1), id, 7, 9, "t", b"a", [], b"abc", "", "")
-    expect(asked(mut l, take cut), "\(why) founded-1-7-9-\(digest)")?
-    expect(asked(mut l, DrainForkReader(Some(take source), fork_target(1), id, 7)), "reaped-1-7")?
-    expect(asked(mut l, DrainForkReader(None, fork_target(1), id, 8)), "reaped-1-8")
+}
+
+fn drain_order(n: u64, generation: u64) -> launcher.Request {
+    DrainForkReader(None, fork_target(n), fork_attempt(n), generation)
+}
+
+fn journal_order(inc: u64) -> launcher.Request {
+    StartJournal(inc, "https://s3", "eu", "stores", "fleet/", 4)
+}
+
+// A host that signs for tenant `t`, with its journal helper started.
+fn signing() -> State {
+    let mut l = hosted()
+    l.bucket_forks.custody = fork_custody("dep", "t", "\(digest(6u8):x)")
+    let _ = asked(mut l, journal_order(1))
+    take l
+}
+
+// The worker's op of a listing, whose worker is started if it is the first.
+fn listed(actions: List[Action]) -> Result[u64, String] {
+    let SendAssembly(op, ListCode(..)) = actions[list.len(actions) - 1] else {
+        return Error("no listing was asked: [\(seen(actions))]")
+    }
+    Ok(op)
+}
+
+fn links_offered(actions: List[Action], links: u64) -> Result[u64, String] {
+    let OfferJournal(op, _) = actions[list.len(actions) - 1] else {
+        return Error("no links were offered: [\(seen(actions))]")
+    }
+    expect(actions, "offer-\(op)-\(links)")?
+    Ok(op)
+}
+
+fn listing_ends(mut l: State, worker: u64, n: u64) -> List[Action] {
+    let head = launcher.CodeHead(recipe: digest(4), recipe_len: 9, prior: [])
+    reported(mut l, AssemblyEvent(worker, code_part(fork_attempt(n), 2, Some(take head))))
+}
+
+@test
+fn a_host_without_custody_of_the_tenant_answers_a_bucket_fork_unsupported() -> Result[(), String] {
+    let hosts: List[
+        (Option[String], String),
+    ] = [
+        (None, "this host has no checkpoint key for its bucket"),
+        (Some("other"), "this host's checkpoint key belongs to another tenant"),
+    ]
+    for (custody, why) in hosts {
+        let mut l = signing()
+        l.bucket_forks.custody = match custody {
+            Some(tenant) => fork_custody("dep", tenant, "\(digest(6u8):x)"),
+            None => None,
+        }
+        let told = "complain (refused the fork notes-fork-1: \(why))"
+        expect(asked(mut l, point_order(1, 7, "t")), "\(told) point-1-7-\(ABC_DIGEST)")?
+        expect(asked(mut l, founder_order(1, 7, 9, b"abc")), "\(told) founded-1-7-9-\(ABC_DIGEST)")?
+        let cut = launcher.FoundCutFork(
+            fork_target(1),
+            fork_attempt(1),
+            7,
+            0,
+            "t",
+            b"a",
+            [],
+            b"abc",
+            "",
+            "cuts/1/",
+        )
+        expect(asked(mut l, take cut), "\(told) founded-1-7-0-\(ABC_DIGEST)")?
+    }
+    Ok(())
+}
+
+@test
+fn a_bucket_fork_gets_its_links_before_its_helper_and_a_repeat_starts_nothing() -> Result[
+    (),
+    String,
+] {
+    let mut l = signing()
+    let quiet = fn(mut l: State) -> Result[(), String] {
+        expect(asked(mut l, point_order(1, 7, "t")), "")
+    }
+    let worker = listed(asked(mut l, point_order(1, 7, "t")))?
+    quiet(mut l)?
+    let part = code_part(fork_attempt(1), 1, None)
+    expect(reported(mut l, AssemblyEvent(worker, take part)), "")?
+    let op = links_offered(listing_ends(mut l, worker, 1), 2)?
+    quiet(mut l)?
+    // A listing that ends twice leaves the offer as it is.
+    expect(listing_ends(mut l, worker, 1), "")?
+    let told = reported(mut l, JournalOffered(op, 5))
+    expect(told, "links-5-1-7-3-3")?
+    let Tell(ForkLinkOffered(_, _, _, _, names)) = view told[0] else {
+        return Error("no offer")
+    }
+    let hex = fn(fill: u8) -> String {
+        "\(digest(fill):x)"
+    }
+    assert(names == ["body/\(hex(1))", "body/\(hex(2))", "recipe/\(hex(4))"])
+    quiet(mut l)?
+    // A decision for another offer starts nothing.
+    expect(asked(mut l, ForkLinkDecision(6, fork_attempt(1), 7, None)), "")?
+    expect(asked(mut l, ForkLinkDecision(5, fork_attempt(1), 6, None)), "")?
+
+    let started = asked(mut l, ForkLinkDecision(5, fork_attempt(1), 7, None))
+    // host-run finds the links by the op of their offer.
+    expect(started, "help-\(op)")?
+    let RunHelper(_, ForkReader(seat), input, _) = view started[0] else {
+        return Error("another helper started")
+    }
+    assert(seat.endpoint == "https://s3" && seat.region == "eu" && seat.bucket == "stores")
+    assert(seat.prefix == "fleet/place/3/")
+    let codec: std.codec.Codec[(Bytes, Bytes, Bytes, String, String)] = std.codec.of()
+    let mut want: Bytes = list.new()
+    let header = (digest(6u8), b"dep", b"t", "fleet/code/", "pool")
+    result.unwrap(std.codec.encode(codec, mut want, header))
+    list.append(mut want, b"abc")
+    assert(input == want)
+
+    expect(reported(mut l, ProcessStarted(op)), "")?
+    quiet(mut l)?
+    expect(asked(mut l, ForkLinkDecision(5, fork_attempt(1), 7, None)), "")?
+    expect(reported(mut l, ChildAnswered(op, b"\xff\x01")), "")?
+    expect(helper_left(mut l, op, Code(0))?, "point-1-7-\(ABC_DIGEST)ff01")
+}
+
+@test
+fn a_founder_plans_from_its_parent_and_writes_only_its_child() -> Result[(), String] {
+    let job = runner.BucketFounderJob(
+        attempt: [0u8; 16],
+        generation: 2,
+        plan: fork_plan(),
+        source: FromCut("cut"),
+        output: None,
+        resident: 1,
+        capture: 1,
+        reseal: 1,
+        pool: None,
+    )
+    let jobs: std.codec.Codec[runner.BucketFounderJob] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(jobs, mut raw, job))
+    let cut = fn(place: u64, root: String, raw: Bytes) -> launcher.Request {
+        FoundCutFork(
+            fork_target(1),
+            fork_attempt(1),
+            7,
+            place,
+            "t",
+            b"a",
+            [],
+            clone(raw),
+            "",
+            clone(root),
+        )
+    }
+    // The Place offered, the prefix of its link, and the parent that the helper compares with it.
+    for (
+        order,
+        place,
+        prefix,
+        parent,
+    ) in [
+        (founder_order(1, 7, 0, raw), 0u64, "fleet/place/3/", "fleet/place/3/"),
+        (founder_order(1, 7, 9, raw), 9u64, "fleet/place/9/", "fleet/place/3/"),
+        (cut(0, "cuts/1/", raw), 0u64, "cuts/1/", "cuts/1/"),
+        (cut(9, "", raw), 9u64, "fleet/place/9/", ""),
+    ] {
+        let mut l = signing()
+        expect(asked(mut l, clone(order)), "hold-scratch")?
+        let placed = reported(mut l, ForkKept(fork_attempt(1), Ok(())))
+        let op = if place == 0 {
+            links_offered(listing_ends(mut l, listed(placed)?, 1), 2)?
+        } else {
+            links_offered(placed, 1)?
+        }
+        let names = if place == 0 {
+            2
+        } else {
+            0
+        }
+        expect(reported(mut l, JournalOffered(op, 5)), "links-5-1-7-\(place)-\(names)")?
+        let started = asked(mut l, ForkLinkDecision(5, fork_attempt(1), 7, None))
+        let RunHelper(_, ForkFounder(seat, scratch), input, _) = view started[0] else {
+            return Error("another helper started: [\(seen(started))]")
+        }
+        assert(seat.prefix == prefix)
+        assert(scratch == ".forks/\(launcher.attempt_bytes(fork_attempt(1)):x)")
+        let codec: std.codec.Codec[
+            (Bytes, Bytes, Bytes, String, String, String, runner.BucketFounderJob),
+        ] = std.codec.of()
+        let Ok((_, _, _, named, code, _, given)) = std.codec.decode(codec, input) else {
+            return Error("the founder cannot read its order")
+        }
+        assert(named == parent && code == "fleet/code/" && given.generation == 2)
+        expect(reported(mut l, ChildAnswered(op, b"\x01")), "")?
+        let ended = helper_left(mut l, op, Code(0))?
+        expect(ended, "founded-1-7-\(place)-\(sha256.hash(raw):x)01")?
+    }
+    Ok(())
+}
+
+// Each stop of a bucket fork, with the answer that lets the Catalog order it again.
+@test
+fn a_bucket_fork_that_fails_is_told_once_and_can_run_again() -> Result[(), String] {
+    let said = fn(why: String) -> String {
+        "complain (the fork notes-fork-1 in the bucket did not run: \(why)) point-1-7-"
+    }
+    let down = "the journal helper of this host is not running"
+    let mut early = hosted()
+    early.bucket_forks.custody = fork_custody("dep", "t", "\(digest(6u8):x)")
+    // An order can come before the first journal helper, and must not end the fork.
+    expect(asked(mut early, point_order(1, 7, "t")), said(down))?
+
+    let mut l = signing()
+    let worker = listed(asked(mut l, point_order(1, 7, "t")))?
+    let missing = launcher.AdmissionFailed(fork_attempt(1), CodeMissing(b"a", "no recipe"))
+    expect(reported(mut l, AssemblyEvent(worker, take missing)), said("no recipe"))?
+
+    let _ = listed(asked(mut l, point_order(1, 7, "t")))?
+    let lost = reported(mut l, ProcessExited(worker, Code(1), None))
+    expect(lost, "close-\(worker) \(said("assembly worker exited"))")?
+
+    let ready = fn(mut l: State) -> Result[u64, String] {
+        let worker = listed(asked(mut l, point_order(1, 7, "t")))?
+        links_offered(listing_ends(mut l, worker, 1), 2)
+    }
+    let first = ready(mut l)?
+    expect(reported(mut l, ProcessFailed(first, 5, 0)), said("host-run made no links for it (5)"))?
+
+    let second = ready(mut l)?
+    expect(reported(mut l, JournalOffered(second, 5)), "links-5-1-7-3-2")?
+    expect(
+        asked(
+            mut l,
+            ForkLinkDecision(5, fork_attempt(1), 7, Some("fork not current")),
+        ), "drop-\(second) \(said("fork not current"))",
+    )?
+
+    let third = ready(mut l)?
+    let _ = reported(mut l, JournalOffered(third, 6))
+    let _ = asked(mut l, ForkLinkDecision(6, fork_attempt(1), 7, None))
+    expect(helper_left(mut l, third, Code(0))?, said("read_fork_point gave no answer"))?
+
+    let fourth = ready(mut l)?
+    let _ = reported(mut l, JournalOffered(fourth, 7))
+    let _ = asked(mut l, ForkLinkDecision(7, fork_attempt(1), 7, None))
+    expect(reported(mut l, ChildAnswered(fourth, b"\x01")), "")?
+    expect(helper_left(mut l, fourth, Signal(9))?, said("read_fork_point ended by signal 9"))?
+
+    // A journal helper that is replaced takes the links with it.
+    let fifth = ready(mut l)?
+    let old = option.unwrap(l.journal).0
+    let gone = said("the journal helper ended before it took the links")
+    let swapped = asked(mut l, journal_order(2))
+    let new = option.unwrap(l.journal).0
+    expect(swapped, "signal-\(old)-true \(gone) drop-\(fifth) journal-\(new)-2")?
+    // The offer that host-run had already made is closed again.
+    expect(reported(mut l, JournalOffered(fifth, 8)), "drop-\(fifth)")?
+
+    let sixth = ready(mut l)?
+    let _ = reported(mut l, JournalOffered(sixth, 9))
+    let hello = seen(asked(mut l, Hello(100)))
+    assert(string.ends_with(hello, "\(said("the Catalog restarted")) drop-\(sixth)"))
+    let _ = ready(mut l)?
+    Ok(())
+}
+
+@test
+fn a_newer_order_replaces_a_bucket_fork_and_waits_for_its_helper() -> Result[(), String] {
+    let mut l = signing()
+    let replaced =
+        "complain (the fork notes-fork-1 in the bucket did not run: a newer order replaces it) point-1-7-"
+    let worker = listed(asked(mut l, point_order(1, 7, "t")))?
+    expect(asked(mut l, point_order(1, 8, "t")), replaced)?
+    // The rest of the first listing never becomes a part of the second.
+    let again = listed(listing_ends(mut l, worker, 1))?
+    let op = links_offered(listing_ends(mut l, again, 1), 2)?
+    expect(reported(mut l, JournalOffered(op, 5)), "links-5-1-8-3-2")?
+    let _ = asked(mut l, ForkLinkDecision(5, fork_attempt(1), 8, None))
+    expect(
+        asked(
+            mut l,
+            point_order(1, 9, "t"),
+        ), "complain (the fork notes-fork-1 in the bucket did not run: a newer order replaces it) point-1-8- signal-\(op)-true",
+    )?
+    expect(asked(mut l, point_order(1, 9, "t")), "")?
+    let next = helper_left(mut l, op, Signal(9))?
+    let _ = listed(next)?
+    assert(list.len(next) == 1)
+    Ok(())
+}
+
+@test
+fn a_bucket_fork_waits_for_a_free_place_and_for_the_transfer_channel() -> Result[(), String] {
+    let mut l = signing()
+    let worker = listed(asked(mut l, point_order(1, 7, "t")))?
+    // A workload that waits for its journal slot goes first.
+    let start = begun(mut l, seated_controlling(1))?
+    expect(reported(mut l, ImageResolved(start, digest(7u8), 5, false, 0)), "offer-\(start)")?
+    expect(listing_ends(mut l, worker, 1), "")?
+    let _ = reported(mut l, JournalOffered(start, 3))
+    let c = launcher.Child(group: group(), role: StoreControl(1))
+    let run = asked(mut l, JournalDecision(3, take c, None))
+    let OfferJournal(op, 2) = run[list.len(run) - 1] else {
+        return Error("the fork was not offered: [\(seen(run))]")
+    }
+
+    // One bucket fork runs at a time, and it leaves one place to the forks on disk.
+    expect(asked(mut l, founder_order(2, 7, 9, b"abc")), "")?
+    expect(asked(mut l, fork_order(3, 1)), "place-fork")?
+    expect(asked(mut l, fork_order(4, 1)), "")?
+    let ended = seen(reported(mut l, ProcessFailed(op, 5, 0)))
+    assert(string.ends_with(ended, "point-1-7- hold-scratch"))
+    // A second disk fork starts only after the last bucket fork.
+    let kept = seen(reported(mut l, ForkKept(fork_attempt(2), Error("no space"))))
+    assert(string.ends_with(kept, "founded-2-7-9- place-fork"))
+    // Both places are taken, and the next one that is free is the bucket fork's.
+    expect(asked(mut l, fork_order(5, 1)), "")?
+    expect(asked(mut l, founder_order(6, 7, 9, b"abc")), "")?
+    let freed = seen(reported(mut l, ForkPlaced(fork_attempt(3), Error("no space"))))
+    assert(string.ends_with(freed, "ran-3-1-0 hold-scratch"))
+    Ok(())
+}
+
+@test
+fn a_bucket_fork_is_drained_after_its_helper_and_its_scratch() -> Result[(), String] {
+    let mut l = signing()
+    expect(asked(mut l, founder_order(1, 7, 9, b"abc")), "hold-scratch")?
+    let op = links_offered(reported(mut l, ForkKept(fork_attempt(1), Ok(()))), 1)?
+    let _ = reported(mut l, JournalOffered(op, 5))
+    let _ = asked(mut l, ForkLinkDecision(5, fork_attempt(1), 7, None))
+    expect(asked(mut l, drain_order(1, 7)), "")?
+    let _ = helper_left(mut l, op, Signal(9))?
+
+    expect(asked(mut l, drain_order(1, 7)), "drop-scratch")?
+    expect(asked(mut l, drain_order(1, 7)), "")?
+    // Nothing runs in a directory that is being removed.
+    expect(asked(mut l, founder_order(1, 7, 9, b"abc")), "")?
+    expect(
+        reported(mut l, ForkKept(fork_attempt(1), Error("held"))),
+        "complain (cannot remove the files of the fork notes-fork-1 yet: held)",
+    )?
+    expect(asked(mut l, drain_order(1, 7)), "drop-scratch")?
+    expect(reported(mut l, ForkKept(fork_attempt(1), Ok(()))), "reaped-1-7")?
+
+    // An offer that nobody decides cannot hold a drain.
+    expect(asked(mut l, founder_order(2, 7, 9, b"abc")), "hold-scratch")?
+    let held = links_offered(reported(mut l, ForkKept(fork_attempt(2), Ok(()))), 1)?
+    let why = "complain (the fork notes-fork-2 in the bucket did not run: it is no longer wanted)"
+    expect(asked(mut l, drain_order(2, 7)), "\(why) founded-2-7-9- drop-\(held) drop-scratch")
 }
 
 fn text_at(d: Dir, path: String) -> String waits {
@@ -4798,7 +5153,7 @@ fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
                     | RunHelper(..)
                     | StartJournal(..)
                     | StartLink(..)
-                    | OfferJournal(_)
+                    | OfferJournal(..)
                     | DropJournal(_)
                     | Write(..)
                     | ReadReport(..)

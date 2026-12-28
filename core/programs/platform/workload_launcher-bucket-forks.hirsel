@@ -1,0 +1,661 @@
+// Runs read_fork_point and found_fork_bucket for each fork of a Store in this host's bucket. A
+// helper gets links from the journal helper and no credential. The Catalog keeps every job and
+// debt and repeats its order until it is answered, so a step that fails here is answered empty.
+type BucketFork: send {
+    target: launcher.Group,
+    attempt: launcher.Attempt,
+    generation: u64,
+    step: BucketStep,
+    assembly: Bytes,
+    job: Bytes,
+    pool: String
+}
+
+type BucketStep: send =
+// The Place that is read.
+    ReadPoint(u64)
+    | PlanChild(BucketParent)
+    // The Place that is written, and its parent.
+    | FoundPlace(u64, BucketParent)
+
+type BucketParent: send = ParentPlace(u64) | CutRoot(String)
+
+type BucketStage =
+    PlacingScratch
+    | ListingCode(List[String])
+    | OfferReady(List[String])
+    | OfferingLinks(u64, List[String])
+    // The helper's op, and the transfer that the Catalog decides.
+    | OfferedLinks(u64, u64)
+    | HelpingBucket(Helper, Bytes)
+
+type RunningBucketFork {
+    order: BucketFork,
+    // Its answer is given, and only its work here has yet to end.
+    told: bool,
+    stage: BucketStage
+}
+
+type BucketDrain: send {
+    source: Option[launcher.Child],
+    target: launcher.Group,
+    generation: u64
+}
+
+/// The public half of this host's checkpoint custody. The journal helper alone holds the key.
+pub type ForkCustody: send {
+    deployment: String,
+    tenant: String,
+    signer: Bytes
+}
+
+/// Where a fork helper reads and writes: an endpoint, a region, a bucket and one Place's prefix.
+pub type ForkSeat: send {
+    endpoint: String,
+    region: String,
+    bucket: String,
+    prefix: String
+}
+
+type BucketForks {
+    custody: Option[ForkCustody],
+    // The bucket of the journal helper, with the host's own prefix.
+    home: Option[ForkSeat],
+    waiting: List[BucketFork],
+    active: Option[RunningBucketFork],
+    drains: Map[launcher.Attempt, BucketDrain]
+}
+
+// The event around the answer has the digest, two names of the fork and its Place.
+const BUCKET_ANSWER_BYTES: u64 = launcher.MAX_FRAME - 128
+
+fn bucket_forks_initial() -> BucketForks {
+    BucketForks(custody: None, home: None, waiting: list.new(), active: None, drains: map.new())
+}
+
+/// `None` unless the texts name a deployment, a tenant and a public key.
+pub fn fork_custody(deployment: String, tenant: String, signer: String) -> Option[ForkCustody] {
+    let key = result.ok(std.hex.decode_string(signer))?
+    if deployment == "" || tenant == "" || list.len(key) != 32 {
+        return None
+    }
+    Some(ForkCustody(
+        deployment: string.from(deployment),
+        tenant: string.from(tenant),
+        signer: take key,
+    ))
+}
+
+fn fork_scratch(attempt: launcher.Attempt) -> String {
+    "\(FORKS)/\(fork_key(attempt))"
+}
+
+// The Catalog reserves a child's Place only after its plan.
+fn bucket_step(place: u64, take parent: BucketParent) -> BucketStep {
+    if place == 0 {
+        PlanChild(take parent)
+    } else {
+        FoundPlace(place, take parent)
+    }
+}
+
+fn bucket_ended(order: BucketFork, take answer: Bytes, mut out: List[Action]) {
+    let event: launcher.Event = match order.step {
+        ReadPoint(_) => ForkPointRead(order.attempt, order.generation, take answer),
+        PlanChild(_) => BucketForkFounded(order.attempt, order.generation, 0, take answer),
+        FoundPlace(place, _) => {
+            BucketForkFounded(order.attempt, order.generation, place, take answer)
+        },
+    }
+    tell(mut out, take event)
+}
+
+fn bucket_failed(order: BucketFork, why: String, mut out: List[Action]) {
+    let what = "the fork \(order.target.name) in the bucket"
+    list.push(mut out, Complain("\(what) did not run: \(why)"))
+    bucket_ended(order, b"", mut out)
+}
+
+// The digest of its job alone tells the Catalog that this host can never run the fork.
+fn bucket_unsupported(order: BucketFork, why: String, mut out: List[Action]) {
+    list.push(mut out, Complain("refused the fork \(order.target.name): \(why)"))
+    bucket_ended(order, clone(bytebuf.view_inline(sha256.hash(order.job), 0, 32)), mut out)
+}
+
+fn order_bucket_fork(mut l: State, take order: BucketFork, tenant: String, mut out: List[Action]) {
+    let refusal: Option[String] = match view l.bucket_forks.custody {
+        None => Some("this host has no checkpoint key for its bucket"),
+        Some(custody) => if custody.tenant == tenant {
+            None
+        } else {
+            Some("this host's checkpoint key belongs to another tenant")
+        },
+    }
+    if let Some(why) = refusal {
+        bucket_unsupported(order, why, mut out)
+        return
+    }
+    let attempt = order.attempt
+    if map.contains(l.bucket_forks.drains, attempt) {
+        return
+    }
+    if let Some(run) = view l.bucket_forks.active {
+        if run.order.attempt == attempt && !run.told {
+            if run.order.generation == order.generation {
+                return
+            }
+            stop_bucket_fork(mut l, "a newer order replaces it", mut out)
+        }
+    }
+    let mut waiting: List[BucketFork] = list.new()
+    for take held in replace(mut l.bucket_forks.waiting, list.new()) {
+        if held.attempt != attempt {
+            list.push(mut waiting, take held)
+        } else if held.generation != order.generation {
+            bucket_ended(held, b"", mut out)
+        }
+    }
+    list.push(mut waiting, take order)
+    l.bucket_forks.waiting = take waiting
+}
+
+fn bucket_fork_waits(l: State) -> bool noalloc {
+    option.is_some(l.bucket_forks.active) || !list.is_empty(l.bucket_forks.waiting)
+}
+
+// Starts the next fork, and offers the links of one that is ready. Its helper gets the transfer
+// channel only while no workload waits for its journal slot.
+fn move_bucket_forks(mut l: State, mut out: List[Action]) {
+    while option.is_none(l.bucket_forks.active) && !list.is_empty(l.bucket_forks.waiting) {
+        if map.len(l.forks) >= FORKS_AT_ONCE {
+            return
+        }
+        let order = list.remove(mut l.bucket_forks.waiting, 0)
+        begin_bucket_fork(mut l, take order, mut out)
+    }
+    let ready = if let Some(run) = view l.bucket_forks.active {
+        if let OfferReady(_) = view run.stage {
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !ready || journal_transfer_waits(l) {
+        return
+    }
+    if option.is_none(l.journal) {
+        fail_bucket_fork(mut l, "the journal helper of this host is not running", mut out)
+        move_bucket_forks(mut l, mut out)
+        return
+    }
+    let mut run = option.unwrap(replace(mut l.bucket_forks.active, None))
+    if let OfferReady(take closure) = replace(mut run.stage, PlacingScratch) {
+        let links: u64 = if let FoundPlace(..) = run.order.step {
+            1
+        } else {
+            2
+        }
+        let op = fresh_op(mut l)
+        list.push(mut out, OfferJournal(op, links))
+        run.stage = OfferingLinks(op, take closure)
+    }
+    l.bucket_forks.active = Some(take run)
+}
+
+fn journal_transfer_waits(l: State) -> bool {
+    for (_, run) in l.runs {
+        if let OfferingJournal(..) = view run.step {
+            return true
+        }
+    }
+    false
+}
+
+fn begin_bucket_fork(mut l: State, take order: BucketFork, mut out: List[Action]) {
+    // The Catalog starts the journal helper after it connects, so an order can come first.
+    if option.is_none(l.journal) || option.is_none(l.bucket_forks.home) {
+        bucket_failed(order, "the journal helper of this host is not running", mut out)
+        return
+    }
+    let attempt = order.attempt
+    if let ReadPoint(_) = order.step {
+        let assembly = clone(order.assembly)
+        l
+            .bucket_forks
+            .active = Some(RunningBucketFork(
+            order: take order,
+            told: false,
+            stage: ListingCode(list.new()),
+        ))
+        list_code(mut l, attempt, take assembly, mut out)
+        return
+    }
+    list.push(mut out, KeepFork(attempt, HoldScratch))
+    l
+        .bucket_forks
+        .active = Some(RunningBucketFork(order: take order, told: false, stage: PlacingScratch))
+}
+
+// Ends the active fork and lets the next one start.
+fn fail_bucket_fork(mut l: State, why: String, mut out: List[Action]) {
+    let Some(run) = replace(mut l.bucket_forks.active, None) else {
+        return
+    }
+    if !run.told {
+        bucket_failed(run.order, why, mut out)
+    }
+}
+
+// Answers the active fork at once. What still runs for it here keeps its place until it ends.
+fn stop_bucket_fork(mut l: State, why: String, mut out: List[Action]) {
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return
+    }
+    let mut run = take held
+    if !run.told {
+        bucket_failed(run.order, why, mut out)
+        run.told = true
+    }
+    match view run.stage {
+        OfferReady(_) => return,
+        OfferingLinks(op, _) | OfferedLinks(op, _) => {
+            list.push(mut out, DropJournal(op))
+            return
+        },
+        HelpingBucket(helper, _) => list.push(mut out, SignalProcess(helper.op, true)),
+        PlacingScratch | ListingCode(_) => (),
+    }
+    l.bucket_forks.active = Some(take run)
+}
+
+// The journal helper that would serve the links has ended.
+fn bucket_links_lost(mut l: State, mut out: List[Action]) {
+    let offered = if let Some(run) = view l.bucket_forks.active {
+        if let OfferReady(_) | OfferingLinks(..) | OfferedLinks(..) = view run.stage {
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if offered {
+        stop_bucket_fork(mut l, "the journal helper ended before it took the links", mut out)
+    }
+}
+
+// A new Catalog knows no transfer of the last one and orders its forks again.
+fn forget_bucket_offers(mut l: State, mut out: List[Action]) {
+    for order in replace(mut l.bucket_forks.waiting, list.new()) {
+        bucket_ended(order, b"", mut out)
+    }
+    let helping = if let Some(run) = view l.bucket_forks.active {
+        if let HelpingBucket(..) = view run.stage {
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !helping {
+        stop_bucket_fork(mut l, "the Catalog restarted", mut out)
+    }
+}
+
+fn bucket_listing_lost(mut l: State, why: String, mut out: List[Action]) {
+    if let Some(run) = view l.bucket_forks.active {
+        if let ListingCode(_) = view run.stage {
+            fail_bucket_fork(mut l, why, mut out)
+        }
+    }
+}
+
+// One part of the listing that `list_code` asked for, the last with its head, or why the worker
+// cannot list the assembly.
+fn fork_code_listed(
+    mut l: State,
+    id: launcher.Attempt,
+    take listed: Result[(List[launcher.CodeMember], Option[launcher.CodeHead]), String],
+    mut out: List[Action],
+) {
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return
+    }
+    let mut run = take held
+    let listing = if let ListingCode(_) = view run.stage {
+        run.order.attempt == id
+    } else {
+        false
+    }
+    if listing {
+        if let ListingCode(take names) = replace(mut run.stage, PlacingScratch) {
+            match take listed {
+                Error(why) => {
+                    if !run.told {
+                        bucket_failed(run.order, why, mut out)
+                    }
+                    return
+                },
+                Ok((members, head)) => {
+                    let mut closure = take names
+                    for member in members {
+                        list.push(mut closure, closure_name(member.want))
+                    }
+                    if let Some(last) = head {
+                        if run.told {
+                            return
+                        }
+                        list.push(mut closure, closure_name(RecipeKey(clone(last.recipe))))
+                        run.stage = OfferReady(take closure)
+                    } else {
+                        run.stage = ListingCode(take closure)
+                    }
+                },
+            }
+        }
+    }
+    l.bucket_forks.active = Some(take run)
+}
+
+fn closure_name(want: launcher.Wanted) -> String {
+    "\(launcher.wanted_kind(want))/\(std.hex.encode(launcher.object_hash(want)))"
+}
+
+fn bucket_offered(mut l: State, op: u64, transfer: u64, mut out: List[Action]) -> bool {
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return false
+    }
+    let mut run = take held
+    let ours = if let OfferingLinks(held_op, _) = view run.stage {
+        held_op == op
+    } else {
+        false
+    }
+    if ours {
+        if let OfferingLinks(_, take closure) = replace(mut run.stage, OfferedLinks(op, transfer)) {
+            let order = view run.order
+            let place = match order.step {
+                ReadPoint(source) => source,
+                PlanChild(_) => 0,
+                FoundPlace(child, _) => child,
+            }
+            tell(
+                mut out,
+                ForkLinkOffered(transfer, order.attempt, order.generation, place, take closure),
+            )
+        }
+    }
+    l.bucket_forks.active = Some(take run)
+    ours
+}
+
+fn bucket_decision(
+    mut l: State,
+    transfer: u64,
+    attempt: launcher.Attempt,
+    generation: u64,
+    take refused: Option[String],
+    mut out: List[Action],
+) {
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return
+    }
+    let mut run = take held
+    let offered: Option[u64] = if let OfferedLinks(op, held_transfer) = view run.stage {
+        if held_transfer == transfer
+            && run.order.attempt == attempt
+            && run.order.generation == generation {
+            Some(op)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    let Some(op) = offered else {
+        l.bucket_forks.active = Some(take run)
+        return
+    }
+    if let Some(why) = refused {
+        list.push(mut out, DropJournal(op))
+        bucket_failed(run.order, why, mut out)
+        return
+    }
+    let Some((take program, take input)) = bucket_helper(l, run.order) else {
+        list.push(mut out, DropJournal(op))
+        bucket_failed(run.order, "its job cannot be encoded", mut out)
+        return
+    }
+    let answers = AnswerOnly(BUCKET_ANSWER_BYTES)
+    let helper = run_program_at(op, take program, take input, take answers, mut out)
+    run.stage = HelpingBucket(take helper, b"")
+    l.bucket_forks.active = Some(take run)
+}
+
+fn place_prefix(home: ForkSeat, place: u64) -> String {
+    "\(home.prefix)place/\(place)/"
+}
+
+fn parent_prefix(home: ForkSeat, parent: BucketParent) -> String {
+    match parent {
+        ParentPlace(place) => place_prefix(home, place),
+        CutRoot(root) => string.from(root),
+    }
+}
+
+// A plan reads its parent, and a found writes its child. The job follows its header as it came.
+fn bucket_helper(l: State, order: BucketFork) -> Option[(HelperProgram, Bytes)] {
+    let (Some(home), Some(custody)) = (view l.bucket_forks.home, view l.bucket_forks.custody) else {
+        return None
+    }
+    let (take prefix, take parent): (String, Option[String]) = match view order.step {
+        ReadPoint(place) => (place_prefix(home, place), None),
+        PlanChild(parent) => (parent_prefix(home, parent), Some(parent_prefix(home, parent))),
+        FoundPlace(place, parent) => {
+            (place_prefix(home, place), Some(parent_prefix(home, parent)))
+        },
+    }
+    let raws: std.codec.Codec[Bytes] = std.codec.of()
+    let texts: std.codec.Codec[String] = std.codec.of()
+    let mut input: Bytes = list.new()
+    for field in [
+        clone(custody.signer),
+        clone(string.as_bytes(custody.deployment)),
+        clone(string.as_bytes(custody.tenant)),
+    ] {
+        result.ok(std.codec.encode(raws, mut input, field))?
+    }
+    if let Some(named) = view parent {
+        result.ok(std.codec.encode(texts, mut input, named))?
+    }
+    result.ok(std.codec.encode(texts, mut input, "\(home.prefix)code/"))?
+    result.ok(std.codec.encode(texts, mut input, order.pool))?
+    list.append(mut input, order.job)
+    let seat = ForkSeat(
+        endpoint: clone(home.endpoint),
+        region: clone(home.region),
+        bucket: clone(home.bucket),
+        prefix: take prefix,
+    )
+    let program: HelperProgram = match parent {
+        None => ForkReader(take seat),
+        Some(_) => ForkFounder(take seat, fork_scratch(order.attempt)),
+    }
+    Some((take program, take input))
+}
+
+fn bucket_fork_report(mut l: State, op: u64, report: Report, mut out: List[Action]) -> bool {
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return false
+    }
+    let mut run = take held
+    if let OfferingLinks(held_op, _) = view run.stage {
+        if held_op == op {
+            if let ProcessFailed(_, code, _) = report {
+                let why = "host-run made no links for it (\(code))"
+                bucket_failed(run.order, why, mut out)
+                return true
+            }
+        }
+    }
+    let ours = if let HelpingBucket(helper, _) = view run.stage {
+        helper.op == op
+    } else {
+        false
+    }
+    if !ours {
+        l.bucket_forks.active = Some(take run)
+        return false
+    }
+    let RunningBucketFork(order, told, stage) = take run
+    let HelpingBucket(take started, take said) = take stage else {
+        return false
+    }
+    let mut helper = take started
+    let mut answer = take said
+    let ended = if let ChildAnswered(_, raw) = report {
+        answer = clone(raw)
+        None
+    } else {
+        helper_said(mut helper, report, mut out)
+    }
+    let Some(status) = ended else {
+        l
+            .bucket_forks
+            .active = Some(RunningBucketFork(
+            order: take order,
+            told,
+            stage: HelpingBucket(take helper, take answer),
+        ))
+        return true
+    }
+    if told {
+        return true
+    }
+    if !exited_zero(status) {
+        bucket_failed(order, helper_refusal(helper, status), mut out)
+    } else if list.is_empty(answer) {
+        bucket_failed(order, "\(helper_name(helper.program)) gave no answer", mut out)
+    } else {
+        let mut signed = clone(bytebuf.view_inline(sha256.hash(order.job), 0, 32))
+        list.append(mut signed, answer)
+        bucket_ended(order, take signed, mut out)
+    }
+    true
+}
+
+// The scratch of `attempt` is ready or removed.
+fn bucket_scratch_kept(
+    mut l: State,
+    attempt: launcher.Attempt,
+    outcome: Result[(), String],
+    mut out: List[Action],
+) -> bool {
+    if let Some(drain) = map.remove(mut l.bucket_forks.drains, attempt) {
+        match outcome {
+            Ok(
+                (),
+            ) => tell(
+                mut out,
+                ForkReaped(clone(drain.source), clone(drain.target), attempt, drain.generation),
+            ),
+            Error(why) => {
+                let what = "the files of the fork \(drain.target.name)"
+                list.push(mut out, Complain("cannot remove \(what) yet: \(why)"))
+            },
+        }
+        return true
+    }
+    let Some(take held) = replace(mut l.bucket_forks.active, None) else {
+        return false
+    }
+    let mut run = take held
+    let placed = if let PlacingScratch = view run.stage {
+        run.order.attempt == attempt
+    } else {
+        false
+    }
+    if !placed {
+        l.bucket_forks.active = Some(take run)
+        return false
+    }
+    if run.told {
+        return true
+    }
+    if let Error(why) = outcome {
+        bucket_failed(run.order, why, mut out)
+        return true
+    }
+    if let FoundPlace(..) = run.order.step {
+        run.stage = OfferReady(list.new())
+        l.bucket_forks.active = Some(take run)
+    } else {
+        let assembly = clone(run.order.assembly)
+        run.stage = ListingCode(list.new())
+        l.bucket_forks.active = Some(take run)
+        list_code(mut l, attempt, take assembly, mut out)
+    }
+    true
+}
+
+// Nothing of an ended fork reads the source once this is answered. While something still runs for
+// it the order only stops an offer, and the Catalog repeats it.
+fn drain_bucket_fork(
+    mut l: State,
+    attempt: launcher.Attempt,
+    take drain: BucketDrain,
+    mut out: List[Action],
+) {
+    if map.contains(l.bucket_forks.drains, attempt) {
+        return
+    }
+    let mut waiting: List[BucketFork] = list.new()
+    for take held in replace(mut l.bucket_forks.waiting, list.new()) {
+        if held.attempt == attempt {
+            bucket_ended(held, b"", mut out)
+        } else {
+            list.push(mut waiting, take held)
+        }
+    }
+    l.bucket_forks.waiting = take waiting
+    let (runs, helps) = bucket_fork_runs(l, attempt)
+    if runs && !helps {
+        stop_bucket_fork(mut l, "it is no longer wanted", mut out)
+    }
+    if bucket_fork_runs(l, attempt).0 {
+        return
+    }
+    list.push(mut out, KeepFork(attempt, DropScratch))
+    map.insert(mut l.bucket_forks.drains, attempt, take drain)
+}
+
+fn bucket_fork_runs(l: State, attempt: launcher.Attempt) -> (bool, bool) {
+    let Some(run) = view l.bucket_forks.active else {
+        return (false, false)
+    }
+    if run.order.attempt != attempt {
+        return (false, false)
+    }
+    if let HelpingBucket(..) = view run.stage {
+        (true, true)
+    } else {
+        (true, false)
+    }
+}
+
+fn hold_scratch(groups: Dir, attempt: launcher.Attempt) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(groups, fork_scratch(attempt))
+        ?=> |e| disk_error("make its directory", e)
+    Ok(())
+}
+
+fn drop_scratch(groups: Dir, attempt: launcher.Attempt) -> Result[(), String] waits {
+    remove_leaf(groups, fork_scratch(attempt))?
+    if let Some(forks) = found(std.dir.narrow(groups, FORKS), "open its parent")? {
+        host.sync_dir(forks) ?=> |e| disk_error("sync its parent", e)
+    }
+    Ok(())
+}

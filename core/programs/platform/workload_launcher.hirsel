@@ -42,7 +42,8 @@ pub type Action: send =
     | StartJournal(u64, u64, String, String, String, String, u64)
     // The link's op, address, node, incarnation and controller roster.
     | StartLink(u64, String, u64, u64, Bytes)
-    | OfferJournal(u64)
+    // The link count of a fork, or 0 for a workload's journal slot.
+    | OfferJournal(u64, u64)
     | DropJournal(u64)
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
@@ -208,6 +209,7 @@ pub opaque type State {
     fork_orders: List[Fork],
     forks: Map[launcher.Attempt, RunningFork],
     reaps: Map[launcher.Attempt, ForkReap],
+    bucket_forks: BucketForks,
     // The parts of a fetch's list, until the last one arrives.
     listing: Map[launcher.Attempt, List[launcher.Wanted]],
     // The record of each assembled attempt until its release. The worker reserves it too,
@@ -277,6 +279,7 @@ pub fn initial() -> State {
         fork_orders: list.new(),
         forks: map.new(),
         reaps: map.new(),
+        bucket_forks: bucket_forks_initial(),
         listing: map.new(),
         assembled: map.new(),
         sweep: None,
@@ -734,6 +737,8 @@ fn pump(mut l: State, mut out: List[Action]) {
         }
     }
     start_removals(mut l, mut out)
+    move_bucket_forks(mut l, mut out)
+    start_forks(mut l, mut out)
 }
 
 fn take_run(mut l: State, op: u64) -> Option[Run] {
@@ -1241,7 +1246,7 @@ fn launch_process(
     let mut run = take held
     if option.is_some(process.seat) {
         run.step = OfferingJournal(take process, None, false)
-        list.push(mut out, OfferJournal(op))
+        list.push(mut out, OfferJournal(op, 0))
         put_run(mut l, op, take run)
         return
     }
@@ -1264,6 +1269,9 @@ fn launch_process(
 }
 
 fn journal_offered(mut l: State, op: u64, transfer: u64, mut out: List[Action]) {
+    if bucket_offered(mut l, op, transfer, mut out) {
+        return
+    }
     let Some(take held) = take_run(mut l, op) else {
         list.push(mut out, DropJournal(op))
         return
@@ -1378,6 +1386,7 @@ fn link_lost(mut l: State, status: launcher.Status, oom: Option[u64], mut out: L
 }
 
 fn journal_fail_offers(mut l: State, mut out: List[Action]) {
+    bucket_links_lost(mut l, mut out)
     let mut ops: List[u64] = list.new()
     for (op, run) in l.runs {
         if let OfferingJournal(..) = view run.step {
@@ -1995,6 +2004,7 @@ fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
         let _ = stop_publication(mut l, id, Forgotten, mut out)
         stop_fetch(mut l, id, mut out)
     }
+    bucket_listing_lost(mut l, why, mut out)
     match l.sweep {
         Some(Fencing(_)) => {
             l.sweep = Some(Fenced(op))
@@ -2897,21 +2907,6 @@ fn list_code(mut l: State, id: launcher.Attempt, take assembly: Bytes, mut out: 
     list.push(mut out, SendAssembly(op, ListCode(id, take assembly)))
 }
 
-/// One part of the listing that `list_code` asked for, the last with its head, or why the worker
-/// cannot list the assembly.
-fn fork_code_listed(
-    mut _: State,
-    id: launcher.Attempt,
-    take listed: Result[(List[launcher.CodeMember], Option[launcher.CodeHead]), String],
-    mut out: List[Action],
-) {
-    let what = match listed {
-        Ok(_) => "CodeListed",
-        Error(why) => "CodeMissing (\(why))",
-    }
-    list.push(mut out, Complain("\(what) for \(id.hi)-\(id.lo) answers no fork of this host"))
-}
-
 fn evaluated(mode: launcher.Mode) -> bool {
     match mode {
         DescribeMode(_) | PreviewMode(..) => true,
@@ -3264,6 +3259,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Hello(stall_ms) => {
             l.stall_ms = stall_ms
             hello(mut l, mut out)
+            forget_bucket_offers(mut l, mut out)
         },
         Bind(take g, address, stream) => bind(mut l, take g, address, stream, mut out),
         Close(take g) => {
@@ -3468,9 +3464,18 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         StartJournal(inc, endpoint, aws, bucket, prefix, places) => {
             if let Some((old_op, _)) = l.journal {
                 list.push(mut out, SignalProcess(old_op, true))
+                bucket_links_lost(mut l, mut out)
             }
             let op = fresh_op(mut l)
             l.journal = Some((op, inc))
+            l
+                .bucket_forks
+                .home = Some(ForkSeat(
+                endpoint: clone(endpoint),
+                region: clone(aws),
+                bucket: clone(bucket),
+                prefix: clone(prefix),
+            ))
             list.push(mut out, StartJournal(op, inc, endpoint, aws, bucket, prefix, places))
         },
         StartLink(take listen, node, inc, take roster) => {
@@ -3505,24 +3510,81 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         DropPlace(place, incarnation) => {
             order_removal(mut l, PlaceOf(place, incarnation), mut out)
         },
-        ReadForkPoint(_, take target, attempt, generation, _, _, _, take job, _) => {
-            let answer = refuse_bucket_fork(target, job, mut out)
-            tell(mut out, ForkPointRead(attempt, generation, take answer))
-        },
-        FoundBucketFork(_, take target, attempt, generation, _, place, _, _, _, take job, _)
-            | FoundCutFork(take target, attempt, generation, place, _, _, _, take job, _, _) => {
-            let answer = refuse_bucket_fork(target, job, mut out)
-            tell(mut out, BucketForkFounded(attempt, generation, place, take answer))
-        },
-        // This host starts no reader, so none is left to drain.
-        DrainForkReader(take source, take target, attempt, generation) => {
-            tell(mut out, ForkReaped(take source, take target, attempt, generation))
-        },
-        ForkLinkDecision(transfer, ..) => {
-            list.push(
-                mut out,
-                Complain("ForkLinkDecision \(transfer) answers no offer of this host"),
+        ReadForkPoint(
+            _,
+            take target,
+            attempt,
+            generation,
+            place,
+            tenant,
+            take assembly,
+            take job,
+            take pool,
+        ) => {
+            let order = BucketFork(
+                target: take target,
+                attempt,
+                generation,
+                step: ReadPoint(place),
+                assembly: take assembly,
+                job: take job,
+                pool: take pool,
             )
+            order_bucket_fork(mut l, take order, tenant, mut out)
+        },
+        FoundBucketFork(
+            _,
+            take target,
+            attempt,
+            generation,
+            parent,
+            place,
+            tenant,
+            take image,
+            _,
+            take job,
+            take pool,
+        ) => {
+            let order = BucketFork(
+                target: take target,
+                attempt,
+                generation,
+                step: bucket_step(place, ParentPlace(parent)),
+                assembly: take image,
+                job: take job,
+                pool: take pool,
+            )
+            order_bucket_fork(mut l, take order, tenant, mut out)
+        },
+        FoundCutFork(
+            take target,
+            attempt,
+            generation,
+            place,
+            tenant,
+            take image,
+            _,
+            take job,
+            take pool,
+            take root,
+        ) => {
+            let order = BucketFork(
+                target: take target,
+                attempt,
+                generation,
+                step: bucket_step(place, CutRoot(take root)),
+                assembly: take image,
+                job: take job,
+                pool: take pool,
+            )
+            order_bucket_fork(mut l, take order, tenant, mut out)
+        },
+        DrainForkReader(take source, take target, attempt, generation) => {
+            let drain = BucketDrain(source: take source, target: take target, generation)
+            drain_bucket_fork(mut l, attempt, take drain, mut out)
+        },
+        ForkLinkDecision(transfer, attempt, generation, take refused) => {
+            bucket_decision(mut l, transfer, attempt, generation, take refused, mut out)
         },
         // StartCapture and ReadCapture are refused, so there is no capture to drop.
         DropCapture(_) => (),
@@ -4514,6 +4576,13 @@ fn push_text(mut body: Bytes, text: String) {
     list.push(mut body, 0u8)
 }
 
+fn push_seat(mut body: Bytes, seat: ForkSeat) {
+    push_text(mut body, seat.endpoint)
+    push_text(mut body, seat.region)
+    push_text(mut body, seat.bucket)
+    push_text(mut body, seat.prefix)
+}
+
 fn pool_key(id: runner.PoolId) -> Result[String, String] {
     let mut key: Bytes = list.new()
     let codec: std.codec.Codec[runner.PoolId] = std.codec.of()
@@ -4795,6 +4864,7 @@ pub fn serve(
     output: Stdout,
     err: Stderr,
     dev: bool,
+    take custody_scope: Option[ForkCustody],
 ) -> Result[(), Exit] waits {
     let socket = match host.connect_unix(n, "ctl", "custody.sock", Never) {
         Ok(take socket) => take socket,
@@ -4872,6 +4942,7 @@ pub fn serve(
     )
     let mut l = initial()
     l.dev = dev
+    l.bucket_forks.custody = take custody_scope
     l.origin = runner.lifecycle_origin(c)
     let mut sides: Map[u64, ChildSide] = map.new()
     let mut assembly: Option[AssemblySide] = None
@@ -5115,9 +5186,17 @@ pub fn serve(
                         Opened(take side) => {
                             map.insert(mut sides, op, take side)
                             let mut body: Bytes = list.new()
-                            if let DirectoryFork(capture, target) = view program {
-                                push_text(mut body, capture)
-                                push_text(mut body, target)
+                            match view program {
+                                CodePublish | StoreErase => (),
+                                DirectoryFork(capture, target) => {
+                                    push_text(mut body, capture)
+                                    push_text(mut body, target)
+                                },
+                                ForkReader(seat) => push_seat(mut body, seat),
+                                ForkFounder(seat, scratch) => {
+                                    push_seat(mut body, seat)
+                                    push_text(mut body, scratch)
+                                },
                             }
                             let frame = custody_frame(11, op, helper_number(program), 0, body)
                             order_child(mut custody, frame, mut lost)
@@ -5159,8 +5238,8 @@ pub fn serve(
                     },
                     Error(_) => handle_report(mut l, PoolMeasured(op, 0, 0, 0), mut next),
                 },
-                OfferJournal(op) => {
-                    let frame = custody_frame(13, op, 0, 0, [])
+                OfferJournal(op, links) => {
+                    let frame = custody_frame(13, op, links, 0, [])
                     order_child(mut custody, frame, mut lost)
                 },
                 DropJournal(op) => {

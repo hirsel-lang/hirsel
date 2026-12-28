@@ -6648,8 +6648,12 @@ generation, refusal)`: `None` starts the worker with the bucket coordinates and 
 descriptors (`ForkReader::{Place, Code}`, `BucketFounder::{Place, Code}`, set-3 fields
 `SeatForkPlace` and `SeatForkCode`) and no credential; any other decision, a lost
 helper or a Catalog restart closes every pair and answers the dispatch empty. A dispatch
-under tape, without a helper, bucket or checkpoint custody record, or for another custody
-tenant gets its digest alone with no offer. See [Fork links](fleet.md#the-seats-journal-slot).
+under tape, on a host without checkpoint custody, or for another custody tenant gets its
+digest alone with no offer. host-run gives the launcher the custody deployment, tenant and
+signer as arguments after the workloads path, and only when it holds all three; it never
+gives it the checkpoint key. With custody, a dispatch that arrives before the host's bucket
+or journal helper is answered empty, so the Catalog sends it again. See
+[Fork links](fleet.md#the-seats-journal-slot).
 
 <a id="journal-slot-right"></a>
 
