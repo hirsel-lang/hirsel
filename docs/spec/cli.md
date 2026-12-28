@@ -2609,7 +2609,13 @@ that is closed, not writable or the same file as standard output exits 2 with
 
 ### Approving what an App asks for
 
-`hirsel run`, `hirsel build` and `hirsel dev` of an `app.hirsel` ask before a selected Program
+`hirsel dev` starts with the grants the App declares. Use `hirsel dev --plan` to show what the
+selected programs may reach and exit, or `hirsel dev --review` to ask before starting them.
+With `--json` the plan is in the end record's `result.review`. A review without a terminal or with
+`--json` reports any unanswered requests there and exits 1. `HostExec` works in the foreground
+program and gives it the user's full access.
+
+`hirsel run` and `hirsel build` of an `app.hirsel` ask before a selected Program
 reaches beyond its workspace, the directory of the nearest manifest at or above `app.hirsel`.
 Relative directories, `Exec` policies and key files are the ones in the workspace, both in the
 review and for the program that `run` or `dev` starts, wherever the command is given. The review
@@ -2632,9 +2638,9 @@ interruption start nothing and record nothing.
 
 `run` asks each time for a program with `HostExec`. It shows every row, offers only `once` and
 `deny`, and neither reads nor writes a record, so an approval remembered for `build` does not
-count. `dev` refuses such a program without asking.
+count.
 
-A prompt needs a terminal on both standard input and standard error. Without one, and with
+A prompt needs a terminal on both standard input and standard error. For `run` and `build`, without one or with
 `--json`, the command exits 1 with `approval_required` before anything starts. It prints the rows
 and the same command with `--approve DIGEST` added, and `--json` carries them in `result.review`
 and `result.command`. The digest covers the App key, the target and every row, including rows
@@ -2700,12 +2706,12 @@ effect until the next review.
 
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
-program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev` ask for each
+program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev --review` ask for each
 `Secret` before anything reads it. A `File` source shows the file with every link above it
 followed, and the program opens that file. A key file that is itself a symbolic link is refused
 before the question.
 
-`hirsel dev` asks once, before anything starts. An edit that asks for more leaves the last allowed
+`hirsel dev --review` asks once, before anything starts. An edit that asks for more leaves the last allowed
 version running, and the session names the new rows. It takes the edit once a record covers them,
 or at the next start. The session's host holds a Place that adds `Net`, `Env`, `Dir` or `Secret`
 ([FLT-6](fleet.md#unattended-releases)). `dev` then names the digest of that decision, because it
@@ -3483,7 +3489,7 @@ unless `--json` is given.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--state DIR] [--fresh] [--link] [--no-reload] [--approve DIGEST] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--state DIR] [--fresh] [--link] [--no-reload] [--review \| --plan] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. Use [--review](#approving-what-an-app-asks-for) to ask before starting. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |

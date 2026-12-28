@@ -1545,7 +1545,7 @@ configuration.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--link] [--no-reload] [--state DIR] [--fresh] [--approve DIGEST] [--driver-provider PATH] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--link] [--no-reload] [--state DIR] [--fresh] [--review \| --plan] [--driver-provider PATH] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
@@ -4190,10 +4190,10 @@ the class's room. A request that needs an authority decision is refused. When th
 operator changes a class line, the deploy holds for approval before admitting code.
 
 In `hirsel dev` the developer is the operator. The session's Catalog installs each
-selected root's Published class lines, lowered as a release lowers them, only after the
-developer approves them: a line outside the recorded approval starts nothing until the
-developer approves exactly the reviewed lines ([APP-6](app.md#app-6-local-execution-and-tools)).
-Inside the approval, publication and child creation need no further answer, and a dev
+selected root's Published class lines, lowered as a release lowers them. The developer can
+review these lines before starting with `hirsel dev --review`
+([APP-6](app.md#app-6-local-execution-and-tools)). The Catalog enforces them on each publication
+and child creation. A dev
 child's public origin is a loopback origin of its own birth.
 
 **The operations.** A Published class can stage files and package roots, publish templates and upgrade children.
