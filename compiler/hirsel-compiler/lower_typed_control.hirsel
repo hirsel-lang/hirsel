@@ -2949,12 +2949,16 @@ fn native_changes(
     }
     match source.syntax.expr(m, x) {
         Continue(..) | Break(value: None, ..) | Return(value: None, ..) => false,
-        Break(value: Some(b), ..) | Return(value: Some(b), ..) => native_changes(m, c, place, b),
-        Block(
-            stmts: stmts,
-            tail: tail,
-            ..,
-        ) => native_written_after(m, c, place, check.low(stmts), check.high(stmts), tail),
+        Return(value: Some(b), ..) => native_changes(m, c, place, b),
+        Break(value: Some(b), ..) | Try(value: b, ..) | Repeat(value: b, ..) => {
+            native_gives(m, c, place, b) || native_changes(m, c, place, b)
+        },
+        Block(stmts: stmts, tail: tail, ..) => {
+            if let Some(b) = tail && native_gives(m, c, place, b) {
+                return true
+            }
+            native_written_after(m, c, place, check.low(stmts), check.high(stmts), tail)
+        },
         If(condition: a, yes: b, no: no, ..) => {
             if native_changes(m, c, place, a) || native_changes(m, c, place, b) {
                 return true
@@ -2965,33 +2969,39 @@ fn native_changes(
             false
         },
         Binary(left: a, right: b, ..)
-            | Index(
-                base: a,
-                index: b,
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(
+                size: a,
+                body: b,
                 ..,
             ) => native_changes(m, c, place, a) || native_changes(m, c, place, b),
+        TryMap(value: a, mapper: b, ..) => {
+            native_gives(m, c, place, a)
+                || native_changes(m, c, place, a)
+                || native_changes(m, c, place, b)
+        },
         Field(base: b, ..)
             | Ascribe(value: b, ..)
-            | Unary(operand: b, ..) => native_changes(m, c, place, b),
-        Call(args: args, ..) if c.kind[int.widen(x.index)] != check.CALL_VALUE => {
-            for k in check.low(args) .. check.high(args) {
-                let arg = m.args[k]
-                if (arg.mode == source.syntax.MUT || arg.mode == source.syntax.TAKE)
-                    && native_alias(m, c, place, arg.value)
-                    || types.scoped_callable(c.tys, c.types[int.widen(arg.value.index)])
-                    || native_changes(m, c, place, arg.value) {
-                    return true
-                }
-            }
-            false
+            | Unary(operand: b, ..)
+            | RegionBlock(body: b, ..)
+            | Entered(body: b, ..) => native_changes(m, c, place, b),
+        // What a called value holds is not known here.
+        Call(..) if c.kind[int.widen(x.index)] == check.CALL_VALUE => true,
+        Call(args: args, ..)
+            | Tuple(items: args, ..)
+            | Elements(items: args, ..)
+            | Format(fields: args, ..) => native_operands_change(m, c, place, x, args),
+        Update(source: b, fields: fields, ..) => {
+            native_alias(m, c, place, b)
+                || native_changes(m, c, place, b)
+                || native_operands_change(m, c, place, x, fields)
         },
         Moved(operand: b, mode: mode, ..) => {
             (mode == source.syntax.MUT || mode == source.syntax.TAKE)
                 && native_alias(m, c, place, b)
                 || native_changes(m, c, place, b)
-        },
-        Interval(low: a, high: b, ..) => {
-            native_changes(m, c, place, a) || native_changes(m, c, place, b)
         },
         While(condition: a, body: b, limit: limit, ..) => {
             native_changes(m, c, place, a)
@@ -3013,7 +3023,8 @@ fn native_changes(
                 return true
             }
             for k in check.low(arms) .. check.high(arms) {
-                if native_changes(m, c, place, m.arms[k].body)
+                if native_gives(m, c, place, m.arms[k].body)
+                    || native_changes(m, c, place, m.arms[k].body)
                     || m.arms[k].guard != None
                         && native_changes(m, c, place, option.unwrap(m.arms[k].guard)) {
                     return true
@@ -3024,25 +3035,61 @@ fn native_changes(
         source.syntax.Literal(..)
             | source.syntax.Name(..)
             | Unit(..)
-            | source.syntax.Call(..)
-            | source.syntax.Return(..)
-            | source.syntax.Break(..)
-            | source.syntax.Try(..)
-            | source.syntax.TryMap(..)
-            | source.syntax.Elements(..)
-            | source.syntax.Repeat(..)
-            | source.syntax.Format(..)
-            | source.syntax.Tuple(..)
             | source.syntax.Explicit(..)
-            | source.syntax.Closure(..)
-            | source.syntax.Bound(..)
-            | source.syntax.StepBound(..)
-            | source.syntax.RegionBlock(..)
             | source.syntax.SizeOf(..)
-            | source.syntax.Unset(..)
-            | source.syntax.Entered(..)
-            | source.syntax.Update(..) => true,
+            | source.syntax.Unset(..) => false,
+        // It may hold the place `mut`.
+        source.syntax.Closure(..) => true,
     }
+}
+
+// Whether the value of `x` moves an owner out of `place` with no `take` written.
+fn native_gives(
+    m: source.syntax.Module,
+    c: check.Checked,
+    place: source.syntax.ExprId,
+    x: source.syntax.ExprId,
+) -> bool {
+    if let Moved(..) = source.syntax.expr(m, x) {
+        return false
+    }
+    native_root(m, c, x) != check.NONE
+        && types.owns(m, c.tys, c.field_ty, c.types[int.widen(x.index)], 0)
+        && native_alias(m, c, place, x)
+}
+
+// Whether evaluating or using up the operands of `x` may change `place`.
+fn native_operands_change(
+    m: source.syntax.Module,
+    c: check.Checked,
+    place: source.syntax.ExprId,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    let assembly = if let Tuple(..) | Elements(..) | Update(..) = source.syntax.expr(m, x) {
+        true
+    } else {
+        kind == check.RECORD
+            || kind == check.CORE_RECORD
+            || kind == check.VARIANT
+            || kind == check.UNWRAP_OR
+            || kind == check.FROM_UTF8
+            || kind == check.UNWRAP
+    }
+    for k in check.low(args) .. check.high(args) {
+        let arg = m.args[k]
+        if (arg.mode == source.syntax.MUT || arg.mode == source.syntax.TAKE)
+            && native_alias(m, c, place, arg.value)
+            || (assembly || takes_operand(c, i, k - check.low(args)))
+                && native_gives(m, c, place, arg.value)
+            || types.scoped_callable(c.tys, c.types[int.widen(arg.value.index)])
+            || native_changes(m, c, place, arg.value) {
+            return true
+        }
+    }
+    false
 }
 
 fn native_lent(c: check.Checked, ids: Indices, local: u32) -> bool {
