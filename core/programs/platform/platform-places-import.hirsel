@@ -1,7 +1,6 @@
 type RecordedBuild {
     class: PlacesId,
     recipe: Bytes,
-    assembly: Bytes,
     approvals: launcher.Approvals
 }
 
@@ -10,7 +9,8 @@ type TemplateStage =
     | AwaitingTemplateSlot
     | FetchingTemplate(Bytes)
     | SendingTemplate
-    | AssemblingTemplate
+    | AssemblingTemplate(launcher.Summary)
+    | DescribingTemplate(summary: launcher.Summary, assembly: Bytes)
 
 type TemplateBuild {
     group: launcher.Group,
@@ -44,7 +44,6 @@ fn recorded_builds(
     let Some(record) = view places else {
         return Ok(take builds)
     }
-    let mut seen: Map[(Bytes, Bytes), ()] = map.new()
     let mut params: Map[String, ()] = map.new()
     for (param, row) in record.configs {
         if map.contains(params, param) {
@@ -60,12 +59,9 @@ fn recorded_builds(
             generation: record.generation,
             param: clone(param),
         )
-        let mut pairs: List[(Bytes, Bytes)] = list.new()
+        let mut recipes: List[Bytes] = list.new()
         if let Pinned(hash) = view row.line.code {
-            let Some(image) = view row.image else {
-                return Error(RecordInvalid(prepare_words("Places `\(param)` has no image")))
-            }
-            list.push(mut pairs, (clone(hash), clone(image.assembly)))
+            list.push(mut recipes, clone(hash))
         }
         for item in row.published {
             if item.asset_bytes != 0 || !list.is_empty(item.asset_roots) {
@@ -73,7 +69,9 @@ fn recorded_builds(
                     "Places `\(param)` has template site files that are not in the release bucket",
                 ))
             }
-            list.push(mut pairs, (clone(item.recipe), clone(item.assembly)))
+            if !list.contains(recipes, item.recipe) {
+                list.push(mut recipes, clone(item.recipe))
+            }
         }
         let approvals = class_approvals(
             line.ceiling,
@@ -81,25 +79,36 @@ fn recorded_builds(
             app.packages,
             None,
         )
-        for pair in pairs {
-            if list.len(pair.0) != 32 || list.len(pair.1) != 32 {
+        for recipe in recipes {
+            if list.len(recipe) != 32 {
                 return Error(RecordInvalid(prepare_words("invalid template of Places `\(param)`")))
             }
-            if !map.contains(seen, pair) {
-                map.insert(mut seen, clone(pair), ())
-                list.push(
-                    mut builds,
-                    RecordedBuild(
-                        class: clone(class),
-                        recipe: clone(pair.0),
-                        assembly: clone(pair.1),
-                        approvals: clone(approvals),
-                    ),
-                )
-            }
+            list.push(
+                mut builds,
+                RecordedBuild(
+                    class: clone(class),
+                    recipe: clone(recipe),
+                    approvals: clone(approvals),
+                ),
+            )
         }
     }
     Ok(take builds)
+}
+
+/// Whether the imported rows still wait for this host's own build of a recorded template.
+fn template_unbuilt(row: PlacesRow, recipe: Bytes) -> bool {
+    if let Pinned(hash) = view row.line.code {
+        if hash == recipe && option.is_none(row.image) {
+            return true
+        }
+    }
+    for item in row.published {
+        if item.recipe == recipe && list.is_empty(item.assembly) {
+            return true
+        }
+    }
+    false
 }
 
 fn template_step(stage: TemplateStage) -> operator.PrepareStep {
@@ -108,7 +117,8 @@ fn template_step(stage: TemplateStage) -> operator.PrepareStep {
             | AwaitingTemplateSlot
             | FetchingTemplate(_)
             | SendingTemplate => FetchingCode,
-        AssemblingTemplate => Building,
+        AssemblingTemplate(_) => Building,
+        DescribingTemplate(..) => Checking,
     }
 }
 
@@ -116,9 +126,20 @@ fn build_templates(
     mut h: Host,
     name: String,
     builds: List[RecordedBuild],
-    index: u64,
+    from: u64,
     mut out: List[launcher.Request],
 ) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let mut index = from
+    while index < list.len(builds) {
+        let item = view builds[index]
+        let found = places_config_row(h, item.class) ?=> |e| host_refused(refused_text(e))
+        if let Some(row) = view found {
+            if template_unbuilt(row, item.recipe) {
+                break
+            }
+        }
+        index += 1
+    }
     if index >= list.len(builds) {
         return Ok(ReleasePrepared(clone(name)))
     }
@@ -271,16 +292,43 @@ fn template_answer(
             if let Some(why) = unsealed_sources(summary.bindings) {
                 return Error(why)
             }
-            list.push(mut out, Assemble(a, code_prefix(h, [], None), h.policy.admission_ms))
-            build.stage = AssemblingTemplate
+            let found = places_config_row(h, item.class) ?=> |e| host_refused(refused_text(e))
+            let row = found ?=> |_| host_refused("the class of the template has ended")
+            if let Some(why) = template_over_ceiling(param, row.line, summary) {
+                return Error(OtherRelease(prepare_words(why)))
+            }
+            let prefix = code_prefix(h, [], None)
+            list.push(
+                mut out,
+                if option.is_none(summary.dedicated) {
+                    AssembleDescribe(a, take prefix, h.policy.admission_ms)
+                } else {
+                    Assemble(a, take prefix, h.policy.admission_ms)
+                },
+            )
+            build.stage = AssemblingTemplate(clone(summary))
         }
-    } else if let Assembled(_, assembly, ..) = view e {
-        if assembly != item.assembly {
-            return Error(OtherRelease(prepare_words("another assembly for Places `\(param)`")))
+    } else if let AssemblingTemplate(summary) = clone(build.stage) {
+        if let DescribedAssembly(_, assembly, _, _, _, _, reply) = view e {
+            return imported_template_built(mut h, build, summary, assembly, reply, mut out)
         }
-        let next = build_templates(mut h, build.group.name, build.builds, build.index + 1, mut out)?
-        list.push(mut out, Release(a))
-        return Ok(take next)
+        if let Assembled(_, assembly, ..) = view e {
+            let name = view build.group.name
+            let found = group_row(h, name) ?=> |e| host_refused(refused_text(e))
+            let g = found ?=> |_| host_refused("the prepared App is gone")
+            list.push(
+                mut out,
+                helper_launch(
+                    name,
+                    g,
+                    assembly,
+                    None,
+                    DescribeMode(a),
+                    helper_seat(h, name, g.incarnation),
+                ),
+            )
+            build.stage = DescribingTemplate(summary: clone(summary), assembly: clone(assembly))
+        }
     }
     if sent {
         build.stage = SendingTemplate
@@ -288,20 +336,171 @@ fn template_answer(
     Ok(BuildingTemplates(take build))
 }
 
+/// Puts this host's own build of a template where every later birth takes its code from.
+fn imported_template_built(
+    mut h: Host,
+    build: TemplateBuild,
+    summary: launcher.Summary,
+    assembly: Bytes,
+    reply: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[PrepareStage, operator.PrepareWhy] waits {
+    let item = view build.builds[build.index]
+    let undescribed: operator.PrepareWhy = BuildFailed(prepare_words(
+        "the template of Places `\(item.class.param)` gave no valid Describe",
+    ))
+    let description = runner.decode_description(reply) ?=> |_| clone(undescribed)
+    let binding = runner.identity_digest(description) ?=> |_| clone(undescribed)
+    let image = template_image(
+        assembly,
+        build.attempt,
+        summary,
+        take description,
+        take binding,
+        reply,
+    )
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(item.class),
+                store.copy_env(item.recipe),
+                store.copy_env(image),
+                store.copy_env(summary),
+                store.copy_env(reply),
+            ),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let mut row = st(store.fetch(tx, env.0.place_configs, env.1))? ?=> |_| Retiring
+                let pinned = if let Pinned(hash) = view row.line.code {
+                    hash == env.2
+                } else {
+                    false
+                }
+                if pinned && option.is_none(row.image) {
+                    row.image = Some(clone(env.3))
+                }
+                for i in 0u64 .. list.len(row.published) {
+                    if row.published[i].recipe == env.2
+                        && list.is_empty(row.published[i].assembly) {
+                        row.published[i].assembly = clone(env.3.assembly)
+                        row.published[i].n_place = env.4.n_place
+                        row.published[i].grants = clone(env.4.grants.added)
+                        row.published[i].bindings = clone(env.4.bindings)
+                        row.published[i].root_limit = env.4.root_limit
+                        row.published[i].describe = clone(env.5)
+                    }
+                }
+                st(store.put(mut tx, env.0.place_configs, env.1, row))
+            },
+        )
+    }
+    decided(mut h, take made) ?=> |e| host_refused(refused_text(e))
+    let next = build_templates(mut h, build.group.name, build.builds, build.index + 1, mut out)?
+    list.push(mut out, Release(build.attempt))
+    Ok(take next)
+}
+
+/// Takes the Describe of a template with its own executable. The worker describes the others.
+fn imported_template_described(
+    mut h: Host,
+    c: launcher.Child,
+    said: Option[Bytes],
+    why: String,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    let Describe(a) = c.role else {
+        return false
+    }
+    let mut found: Option[(u64, TemplateBuild, launcher.Summary, Bytes)] = None
+    for (place, p) in h.preparations {
+        if let BuildingTemplates(build) = view p.stage {
+            if let DescribingTemplate(summary, assembly) = view build.stage {
+                if same_attempt(build.attempt, a) && launcher.same_group(build.group, c.group) {
+                    found = Some((place, clone(build), clone(summary), clone(assembly)))
+                    break
+                }
+            }
+        }
+    }
+    let Some((place, build, summary, assembly)) = found else {
+        return false
+    }
+    let made = match said {
+        Some(reply) => imported_template_built(mut h, build, summary, assembly, reply, mut out),
+        None => {
+            let param = view build.builds[build.index].class.param
+            let refused: Result[
+                PrepareStage,
+                operator.PrepareWhy,
+            ] = Error(BuildFailed(prepare_words(
+                "the template of Places `\(param)` failed its describe check: \(why)",
+            )))
+            take refused
+        },
+    }
+    let stage = match take made {
+        Ok(take next) => take next,
+        Error(why) => {
+            list.push(mut out, Release(a))
+            PrepareStopped(why)
+        },
+    }
+    set_prepare_stage(mut h, place, take stage)
+    true
+}
+
+/// The code a recorded configuration names was built by the host that recorded it. Only what this
+/// host built itself stays: births that remain here run it, and it is the code their calls are
+/// checked against. An image also stays only with the release it was installed with.
+fn own_templates(mut row: PlacesRow, local: Option[PlacesRow], installed: bool) {
+    row.image = None
+    if let Some(old) = view local {
+        if installed && same_class_template(old, row.line) {
+            row.image = clone(old.image)
+        }
+    }
+    for i in 0u64 .. list.len(row.published) {
+        let mut item = clone(row.published[i])
+        item.assembly = list.new()
+        if let Some(old) = view local {
+            if let Some(at) = held_template(old, item.selector) {
+                let built = view old.published[at]
+                if built.recipe == item.recipe
+                    && option
+                        .is_none(unapproved_grant(row.line.ceiling, built.bindings, built.grants)) {
+                    item.assembly = clone(built.assembly)
+                    item.n_place = built.n_place
+                    item.grants = clone(built.grants)
+                    item.bindings = clone(built.bindings)
+                    item.root_limit = built.root_limit
+                    item.describe = clone(built.describe)
+                }
+            }
+        }
+        row.published[i] = take item
+    }
+}
+
 /// A retry replaces the same rows and charges. The App remembers this generation, so even
-/// a host that has never seen it must use the number in the record.
+/// a host that has never seen it must use the number in the record. `installed` says that the App
+/// already has the ordered release here.
 fn import_places(
     mut tx: store.Tx,
     t: Tables,
     mut g: GroupRow,
     record: PlacesRecord,
     prior: List[FormerBirth],
+    installed: bool,
 ) -> Result[(), Refused] {
     let name = view record.root
     let generation = record.generation
     if g.generation != 0 && g.generation != generation {
         return Error(Denied("the App has another Places namespace"))
     }
+    let mut locals: Map[String, PlacesRow] = map.new()
     let mut serials: List[(PlacesId, u64)] = list.new()
     for (id, _) in root_places(tx, t, name, generation)? {
         list.push(mut serials, (clone(id), service_serial(tx, t, id)?))
@@ -332,6 +531,7 @@ fn import_places(
         for (id, row) in root_places(tx, t, name, generation)? {
             template_release_bytes(mut tx, t, id, previous.tenant, row.published)?
             let _ = st(store.delete(mut tx, t.place_configs, id))?
+            map.insert(mut locals, clone(id.param), clone(row))
         }
         forget_former_births(mut tx, t, generation, prior)?
         g.generation = generation
@@ -355,6 +555,7 @@ fn import_places(
     for (param, c) in record.configs {
         let id = PlacesId(root: clone(name), generation, param: clone(param))
         let mut row = recorded_config(c)
+        own_templates(mut row, map.remove(mut locals, param), installed)
         for (previous, serial) in serials {
             if previous.param == param {
                 st(store.put(mut tx, t.place_serials, id, serial))?

@@ -597,8 +597,12 @@ move.
   target checks the Places record against the signed digest and the App name. Before changing
   its Catalog it refuses a class with template site files by name, including a closed class
   with live births. It imports the namespace, configurations and selected templates, keeps
-  the births named by the order and refuses to discard a running birth. It checks each
-  template's assembly before answering `PrepareReady`. A first placement can create a new
+  the births named by the order and refuses to discard a running birth. Before answering
+  `PrepareReady` it builds each template from its recorded recipe under the recorded ceiling
+  and stores its own assembly and Describe in the imported rows, so the record may come from a
+  host of another Hirsel version. A template it has built before stays as it is while births
+  that remain on the host may run it. It refuses another recipe, and a template that reads
+  rights above the ceiling, by the name of the class. A first placement can create a new
   namespace.
 - **Places that follow later.** The App's created Places may reach its host after an update that
   drops their class is approved there. The host keeps the dropped class, closed, until it holds
