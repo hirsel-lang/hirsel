@@ -2691,10 +2691,18 @@ pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
     take out
 }
 
+type DeltaProof = WrittenProof(FnDiscovery) | HelperProof(LoweringKey, HelperDiscovery) | Unproven
+
 type DeltaBody {
     body: ir.Body,
     callees: List[u32],
-    proof: FnDiscovery,
+    fingerprint: Digest,
+    edges: List[u32],
+    // The first helper that this body asked for, and how many.
+    first: u64,
+    asked: u64,
+    moved: bool,
+    proof: DeltaProof,
 }
 
 type DeltaWork {
@@ -2788,14 +2796,13 @@ fn prepare_delta_body(
     if !slot_matches(proof.pinned_slot, id) {
         return None
     }
+    let first = list.len(p.helpers)
     let Ok(take core) = lower.core(m, c, id, mut p) else {
         return None
     }
-    if !list.is_empty(core.helpers)
-        || proof.base != body_base(base, core.outside_flags)
+    if proof.base != body_base(base, core.outside_flags)
         || lower.has_needed_bodies(p.needed_bodies)
         || !same_outside(inputs.facts, proof, core)
-        || save_refs(m, c, p, mut idx, core.functions)? != proof.edges
         || option.is_some(view proof.site) != !list.is_empty(core.body.sites) {
         return None
     }
@@ -2806,6 +2813,9 @@ fn prepare_delta_body(
         fingerprint,
         take callees,
     ) = canonical_digest(m, c, encoder, core.body, core.queries, id, target_tag(batch.target))?
+    let edges = save_refs(m, c, p, mut idx, core.functions)?
+    let moved = !list.is_empty(core.helpers) || edges != proof.edges
+    proof.edges = take edges
     proof.callees = save_refs(m, c, p, mut idx, callees)?
     proof.fingerprint = fingerprint
     let (mode, key) = compute_own_key(m, c, p, mut idx, i)?
@@ -2815,9 +2825,294 @@ fn prepare_delta_body(
         proof.pool_digest = Some(check.statics_pool_digest(c, mut idx))
     }
     proof.pinned_slot = pinned_slot(core.indexed, id)
-    let lower.Core(body: take body, queries: take queries, ..) = take core
+    let asked = list.len(core.helpers)
+    let lower.Core(
+        body: take body,
+        functions: take functions,
+        queries: take queries,
+        ..,
+    ) = take core
     proof.queries = take queries
-    Some(DeltaBody(body: take body, callees: take callees, proof: take proof))
+    Some(DeltaBody(
+        body: take body,
+        callees: take callees,
+        fingerprint: fingerprint,
+        edges: take functions,
+        first: first,
+        asked: asked,
+        moved: moved,
+        proof: WrittenProof(take proof),
+    ))
+}
+
+// A helper that the saved program did not have.
+fn prepare_delta_helper(
+    m: source.syntax.Module,
+    c: check.Checked,
+    batch: Batch,
+    base: check.LoweringBase,
+    id: u32,
+    mut p: lower.Program,
+    mut idx: check.LoweringIndex,
+) -> Option[DeltaBody] {
+    let i: u64 = int.widen(id)
+    let at = i - list.len(c.signatures)
+    if at >= list.len(p.helpers) || lower.is_callback_variant(p.helpers[at].0) {
+        return None
+    }
+    let first = list.len(p.helpers)
+    let Ok(take core) = lower.core(m, c, id, mut p) else {
+        return None
+    }
+    if lower.has_needed_bodies(p.needed_bodies) {
+        return None
+    }
+    let Some((encoder, _)) = view batch.next.prior else {
+        return None
+    }
+    let (
+        fingerprint,
+        take callees,
+    ) = canonical_digest(m, c, encoder, core.body, core.queries, id, target_tag(batch.target))?
+    let proof = if let Some(take key) = member_lowering_id(m, c, p, mut idx, i) {
+        HelperProof(
+            take key,
+            HelperDiscovery(
+                base: body_base(base, core.outside_flags),
+                own_key: helper_body_key(m, c, p, mut idx, i)?,
+                fingerprint: fingerprint,
+                pinned_slot: pinned_slot(core.indexed, id),
+                edges: save_refs(m, c, p, mut idx, core.functions)?,
+                callees: save_refs(m, c, p, mut idx, callees)?,
+            ),
+        )
+    } else {
+        Unproven
+    }
+    let asked = list.len(core.helpers)
+    let lower.Core(body: take body, functions: take functions, ..) = take core
+    Some(DeltaBody(
+        body: take body,
+        callees: take callees,
+        fingerprint: fingerprint,
+        edges: take functions,
+        first: first,
+        asked: asked,
+        moved: true,
+        proof: take proof,
+    ))
+}
+
+fn packed_edges(raw: Bytes) -> View[Bytes] in raw {
+    let pool = after_list(raw, after_list(raw, OUTSIDE_AT, READ_WIDTH), 4)
+    let site = after_list(raw, pool, 32)
+    let at = if count_at(raw, site) == 0 {
+        site + 4
+    } else {
+        after_list(raw, site + 4, 1)
+    }
+    ir.slice_list(raw, at + 4, after_list(raw, at, 1))
+}
+
+// Whether `row` has no proof of its own, so that every build lowers it again.
+fn unproven_row(row: PlannedMember, n: u64, helpers: List[(u8, u32)]) -> bool {
+    let i: u64 = int.widen(row.id)
+    if row.generated || i < n {
+        return row.generated
+    }
+    let action = helpers[i - n].0
+    !lower.is_callback_variant(action)
+        && (lower.is_finalizer_helper(action) || lower.is_fn_helper(action))
+}
+
+// The functions that the saved body of `row` names, in the order that the walk followed them.
+fn saved_targets(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    row: PlannedMember,
+    mut p: lower.Program,
+    mut idx: check.LoweringIndex,
+) -> Option[List[u32]] {
+    let n = list.len(c.signatures)
+    let i: u64 = int.widen(row.id)
+    let count = list.len(p.helpers)
+    if i >= n && i - n >= count {
+        return None
+    }
+    let callback = i >= n && lower.is_callback_variant(p.helpers[i - n].0)
+    if unproven_row(row, n, p.helpers) {
+        let Ok(take core) = lower.core(m, c, row.id, mut p) else {
+            return None
+        }
+        if !list.is_empty(core.helpers) || lower.has_needed_bodies(p.needed_bodies) {
+            return None
+        }
+        let lower.Core(functions: take functions, ..) = take core
+        return Some(take functions)
+    }
+    let edges = if callback {
+        let (_, raw) = view map.get(s.inputs.facts.callbacks, p.helpers[i - n])?
+        if !valid_discovery(raw) {
+            return None
+        }
+        resolve_saved_refs(m, c, mut p, mut batch, mut idx, packed_edges(raw))?
+    } else if i >= n {
+        let key = member_lowering_id(m, c, p, mut idx, i)?
+        let proof = view map.get(s.inputs.proofs, key)?
+        resolve_saved_refs(m, c, mut p, mut batch, mut idx, proof.edges)?
+    } else if let Some(proof) = view s.inputs.fn_proofs[i] {
+        resolve_saved_refs(m, c, mut p, mut batch, mut idx, proof.edges)?
+    } else {
+        let raw = proof_bytes(s.inputs.facts, i)?
+        resolve_saved_refs(m, c, mut p, mut batch, mut idx, packed_edges(raw))?
+    }
+    if list.len(p.helpers) != count {
+        return None
+    }
+    Some(take edges)
+}
+
+// The walk of the edited program, or an empty list if it is the walk of `plan`. A build from
+// scratch numbers the helpers in the order that the walk asks for them, so a walk that differs
+// is of use only if it asked for all the saved ones before it reached the first edit.
+fn delta_walk(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    base: check.LoweringBase,
+    plan: LoweringPlanSummary,
+    mut dirty: Map[u32, DeltaBody],
+    mut p: lower.Program,
+    mut idx: check.LoweringIndex,
+) -> Option[List[u32]] {
+    let Ok((take roots, take ids)) = walk_roots(m, c, p, batch.target, c.entry?) else {
+        return None
+    }
+    let mut seen = take roots
+    let mut pending = take ids
+    let n = list.len(c.signatures)
+    let saved = n + list.len(plan.columns.helpers)
+    let mut places: List[u32] = []
+    ir.fill(mut places, saved, check.NONE)
+    for k in 0u64 .. list.len(plan.order) {
+        let i: u64 = int.widen(plan.order[k].id)
+        if i >= saved {
+            return None
+        }
+        places[i] = ir.narrow(k)
+    }
+    let mut found = 0u64
+    for id in pending {
+        if int.widen::[u32, u64](id) >= n {
+            found += 1
+        }
+    }
+    let mut reached_edit = false
+    let mut settled = false
+    let mut made = saved - n
+    let mut next = 0u64
+    while next < list.len(pending) {
+        let id = pending[next]
+        let i: u64 = int.widen(id)
+        next += 1
+        if i >= saved && !map.contains(dirty, id) {
+            let body = prepare_delta_helper(m, c, batch, base, id, mut p, mut idx)?
+            ir.map_insert(mut dirty, id, take body)
+        }
+        if i < saved && places[i] == check.NONE {
+            return None
+        }
+        while list.len(seen) < n + list.len(p.helpers) {
+            ir.push(mut seen, false)
+        }
+        let edges = if let Some(body) = view map.get(dirty, id) {
+            if body.moved && !reached_edit {
+                reached_edit = true
+                settled = found == saved - n
+            }
+            if body.asked != 0 {
+                if !settled || body.first != made {
+                    return None
+                }
+                made += body.asked
+            }
+            ir.dup(body.edges)
+        } else {
+            saved_targets(s, m, c, mut batch, plan.order[int.widen(places[i])], mut p, mut idx)?
+        }
+        for f in edges {
+            let to: u64 = int.widen(f)
+            if to >= list.len(seen) {
+                return None
+            }
+            if !seen[to] {
+                seen[to] = true
+                ir.push(mut pending, f)
+                if to >= n {
+                    found += 1
+                }
+            }
+        }
+    }
+    let mut same = list.len(pending) == list.len(plan.order)
+    if same {
+        for k in 0u64 .. list.len(pending) {
+            same = same && pending[k] == plan.order[k].id
+        }
+    }
+    if same {
+        return Some([])
+    }
+    if !settled {
+        return None
+    }
+    Some(take pending)
+}
+
+// Puts the rows of `plan` in the order of `walk` and adds one for each new helper.
+fn follow_walk(
+    mut plan: LoweringPlanSummary,
+    walk: List[u32],
+    dirty: Map[u32, DeltaBody],
+    helpers: List[(u8, u32)],
+) -> bool {
+    let mut rows: Map[u32, PlannedMember] = map.new()
+    for take row in replace(mut plan.order, []) {
+        ir.map_insert(mut rows, row.id, take row)
+    }
+    for id in walk {
+        if let Some(take row) = ir.map_remove(mut rows, id) {
+            ir.push(mut plan.order, take row)
+            continue
+        }
+        let Some(body) = view map.get(dirty, id) else {
+            return false
+        }
+        if let HelperProof(HelperKey(action: action, ty: ty), proof) = view body.proof {
+            if !lower.is_dispatch_helper(action) {
+                ir.map_insert(mut plan.helper_keys, id, (ty, proof.own_key))
+            }
+        }
+        ir.push(
+            mut plan.order,
+            PlannedMember(
+                id: id,
+                generated: false,
+                fingerprint: body.fingerprint,
+                callees: ir.dup(body.callees),
+                frame: 0,
+                leaf: false,
+                guarded: false,
+            ),
+        )
+    }
+    plan.columns.helpers = ir.dup(helpers)
+    plan.image = []
+    plan.linked = None
+    map.is_empty(rows)
 }
 
 // Stored rows restore these fields from canonical operands. A moved member
@@ -2964,6 +3259,7 @@ fn delta_columns(
     mut batch: Batch,
     hooks: bool,
     take edited: Option[List[u64]],
+    mut refused: bool,
 ) -> Option[ColumnPlan] {
     if !s.inputs.release_replay
         || s.retain_ir
@@ -3109,8 +3405,6 @@ fn delta_columns(
         }
     }
     follow_literals(c, mut idx, mut plan)
-    let mut edited_ids: Bytes = []
-    ir.fill(mut edited_ids, list.len(c.signatures), 0u8)
     let mut embeds: List[(u64, u8, Digest)] = []
     for i in changed {
         if saved_digest(facts, i, 2) != None {
@@ -3213,15 +3507,33 @@ fn delta_columns(
             }
         }
     }
+    lap(mut at, mut spans.probe)
+    let mut dirty: Map[u32, DeltaBody] = map.new()
+    let mut moved = false
     for i in replayed {
-        if i >= list.len(edited_ids) {
+        let Some(
+            take body,
+        ) = prepare_delta_body(m, c, s.inputs, batch, base, i, mut p, mut idx) else {
+            refused = !lower.has_needed_bodies(p.needed_bodies)
             return None
         }
-        edited_ids[i] = 1
+        moved = moved || body.moved
+        ir.map_insert(mut dirty, ir.narrow(i), take body)
     }
-    if plan.prefix == 0 {
-        return None
+    if moved {
+        let next = delta_walk(s, m, c, mut batch, base, plan, mut dirty, mut p, mut idx)
+        batch.helper_slots = map.new()
+        batch.helper_synced = 0
+        let Some(take walk) = take next else {
+            refused = !lower.has_needed_bodies(p.needed_bodies)
+            return None
+        }
+        if !list.is_empty(walk) && !follow_walk(mut plan, walk, dirty, p.helpers) {
+            refused = true
+            return None
+        }
     }
+    lap(mut at, mut spans.lower)
     let mut seen: List[bool] = []
     if !list.is_empty(plan.image) {
         if list.len(plan.image) != list.len(plan.order) {
@@ -3229,13 +3541,6 @@ fn delta_columns(
         }
         ir.fill(mut seen, list.len(plan.image), false)
     }
-    lap(mut at, mut spans.probe)
-    let mut dirty: Map[u32, DeltaBody] = map.new()
-    for i in replayed {
-        let body = prepare_delta_body(m, c, s.inputs, batch, base, i, mut p, mut idx)?
-        ir.map_insert(mut dirty, ir.narrow(i), take body)
-    }
-    lap(mut at, mut spans.lower)
     // Build the final link array directly. Leave one gap for each edit
     // and for the entry stubs, which arrive after column discovery.
     let mut clean: List[member.Member] = if let Some(mut link) = plan.linked {
@@ -3263,14 +3568,21 @@ fn delta_columns(
         }
         let row = view plan.order[walk_slot(plan, k)]
         let i: u64 = int.widen(row.id)
+        if map.contains(dirty, row.id) {
+            ir.push(mut breaks, k)
+            continue
+        }
         if i < n {
-            if edited_ids[i] == 2 {
-                return None
-            }
-            if edited_ids[i] == 1 {
-                ir.push(mut breaks, k)
-                edited_ids[i] = 2
-                continue
+            if !row.generated {
+                let (slot, key) = if let Some(proof) = view s.inputs.fn_proofs[i] {
+                    (proof.pinned_slot, proof.fingerprint)
+                } else {
+                    let raw = proof_bytes(facts, i)?
+                    (packed_slot(raw), digest_at(raw, 64))
+                }
+                if !slot_matches(slot, row.id) || key != row.fingerprint {
+                    return None
+                }
             }
         } else {
             let at = i - n
@@ -3298,6 +3610,7 @@ fn delta_columns(
                 }
                 let proof = view map.get(s.inputs.proofs, HelperKey(action: action, ty: ty))?
                 if proof.own_key != own
+                    || !slot_matches(proof.pinned_slot, row.id)
                     || proof.fingerprint != row.fingerprint
                     || !check.under_base(base, proof.base) {
                     return None
@@ -3306,13 +3619,7 @@ fn delta_columns(
         }
         // Intrinsics and adapters have no independent discovery row. Verify
         // their lowered identity against this exact slot before using it.
-        if row.generated
-            || i >= n
-                && !lower.is_callback_variant(p.helpers[i - n].0)
-                && (
-                    lower.is_finalizer_helper(p.helpers[i - n].0)
-                        || lower.is_fn_helper(p.helpers[i - n].0)
-                ) {
+        if unproven_row(row, n, p.helpers) {
             let Ok(mut core) = lower.core(m, c, row.id, mut p) else {
                 return None
             }
@@ -3363,7 +3670,7 @@ fn delta_columns(
         }
         list.push(mut clean, take item)
     }
-    if list.len(breaks) != list.len(replayed) {
+    if list.len(breaks) != map.len(dirty) {
         return None
     }
     ir.push(mut breaks, list.len(plan.order))
@@ -3394,6 +3701,53 @@ fn delta_columns(
     ))
 }
 
+fn plan_ready(s: Session) -> bool {
+    match view s.inputs.facts.plan {
+        Some(plan) => plan.prefix != 0,
+        None => false,
+    }
+}
+
+// A plan that this edit cannot follow still holds the return bounds of its producers.
+fn retire_plan(mut s: Session) {
+    if let Some(mut plan) = s.inputs.facts.plan {
+        plan.prefix = 0
+        plan.linked = None
+    }
+}
+
+// The bounds of each producer whose body the saved proof shows to be the same. An image keeps no
+// proof of a test selection's own bodies, so a carried proof can be older than the plan.
+fn resume_bounds(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    base: Option[check.LoweringBase],
+) {
+    let Some(plan) = view s.inputs.facts.plan else {
+        return
+    }
+    if s.inputs.carry || s.inputs.lent || plan.disabled != batch.next.disabled {
+        return
+    }
+    for (old, bits) in plan.columns.answers {
+        let Some(shape) = ir.map_get(plan.columns.shapes, old) else {
+            continue
+        }
+        let Some(i) = new_fn_slot(cache, int.widen(old)) else {
+            continue
+        }
+        let id: u32 = ir.narrow(i)
+        if fn_replay_checks_out(s, mut batch, mut cache, m, c, mut p, mut lidx, id, base) {
+            lower.resume_bound(mut p, id, bits, shape)
+        }
+    }
+}
+
 fn try_delta(
     mut s: Session,
     m: source.syntax.Module,
@@ -3402,13 +3756,17 @@ fn try_delta(
     hooks: bool,
     take edited: Option[List[u64]],
 ) {
-    if option.is_none(view s.inputs.facts.plan) || option.is_some(view s.columns) {
+    if !plan_ready(s) || option.is_some(view s.columns) {
         return
     }
     let served = replace(mut batch.next.served, [])
     let checked = replace(mut batch.next.checked, [])
     let reused = batch.next.reused
-    let ready = delta_columns(mut s, m, c, mut batch, hooks, take edited)
+    let mut refused = false
+    let ready = delta_columns(mut s, m, c, mut batch, hooks, take edited, mut refused)
+    if refused {
+        retire_plan(mut s)
+    }
     s.columns = take ready
     batch.next.served = take served
     batch.next.checked = take checked
@@ -3695,7 +4053,7 @@ fn compile_delta(
     batch.spans.discover += spans.discover
     list.append(mut batch.next.checked, take checked)
     batch.next.placed_stops = take placed_stops
-    let mut changes: List[(u64, FnDiscovery)] = []
+    let mut changes: List[(u64, DeltaProof)] = []
     let first = list.len(members)
     let mut run = 0u64
     for take entry in replace(mut members, []) {
@@ -3715,7 +4073,13 @@ fn compile_delta(
         let id = plan.order[k].id
         if slot == breaks[run] {
             let changed = option.unwrap(map.remove(mut dirty, id))
-            let DeltaBody(body: take body, callees: take callees, proof: take proof) = take changed
+            let DeltaBody(
+                body: take body,
+                callees: take callees,
+                fingerprint: fingerprint,
+                proof: take proof,
+                ..,
+            ) = take changed
             let at_row = first - 1 + slot
             if !linked {
                 push_bare(mut batch, m, n, p, id)
@@ -3724,13 +4088,18 @@ fn compile_delta(
                 batch.next.rows[at_row].replayed = false
             }
             batch.next.lowered += 1
-            let hit = stored_member(mut batch, id, proof.fingerprint, callees)
+            let hit = stored_member(mut batch, id, fingerprint, callees)
             let item = if let Some(take found) = take hit {
                 batch.next.rows[at_row].reused = true
                 record_reused_sample(mut batch, m, n, p, id)
                 take found
             } else {
-                record_recomputed(mut batch, m, n, p, id, OwnInputChanged)
+                let why = if int.widen::[u32, u64](id) < n {
+                    OwnInputChanged
+                } else {
+                    New
+                }
+                record_recomputed(mut batch, m, n, p, id, why)
                 lap(mut at, mut batch.spans.facts)
                 let made = compile_body_job(
                     m,
@@ -3756,7 +4125,7 @@ fn compile_delta(
                     placed = false
                 }
             }
-            plan.order[k].fingerprint = proof.fingerprint
+            plan.order[k].fingerprint = fingerprint
             plan.order[k].callees = take callees
             plan.order[k].frame = item.exec.frame
             plan.order[k].leaf = item.exec.leaf
@@ -3773,11 +4142,16 @@ fn compile_delta(
                 push_bare(mut batch, m, n, p, id)
             }
             let at_row = first - 1 + slot
+            let again = unproven_row(plan.order[k], n, p.helpers)
             batch.next.rows[at_row].reused = true
-            batch.next.rows[at_row].replayed = true
+            batch.next.rows[at_row].replayed = !again
             record_reused_sample(mut batch, m, n, p, id)
             ir.push(mut batch.next.served, id)
-            batch.next.replayed += 1
+            if again {
+                batch.next.lowered += 1
+            } else {
+                batch.next.replayed += 1
+            }
             batch.next.reused += 1
             if linked {
                 continue
@@ -3800,7 +4174,13 @@ fn compile_delta(
         advance_text(mut batch.next, m, c, i)
     }
     for take (i, take proof) in take changes {
-        advance_delta(mut batch.next, i, take proof)
+        match take proof {
+            WrittenProof(take own) => advance_delta(mut batch.next, i, take own),
+            HelperProof(take key, take own) => {
+                ir.map_insert(mut batch.next.proofs, take key, take own)
+            }
+            Unproven => {}
+        }
     }
     for (i, mode, key) in embeds {
         advance_embed(mut batch.next, i, mode, key)

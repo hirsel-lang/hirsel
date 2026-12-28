@@ -542,10 +542,6 @@ fn recover_deferred_leaf(resident: bool) {
         #|    assert(changed(4) + other(5) + up(1) + down(2) > 0)
         #|    Ok(())
         #|}
-    let mut saved = check.no_checkpoint()
-    let mut members = native.empty_members()
-    let mut facts = native.no_lowering()
-    let mut pages: List[Bytes] = []
     let versions: List[
         (String, String, String, Option[String], bool),
     ] = [
@@ -576,13 +572,102 @@ fn recover_deferred_leaf(resident: bool) {
             Some("other"),
             false,
         ),
+        ("down(x) + 2", "let mut n = x; while n < 3 { n += 1 }; return n + 16", "8", None, false),
     ]
+    let mut edits: List[(String, Option[String], List[String])] = []
     for step in 0u64 .. list.len(versions) {
         let (expr, other, up, delta, comment) = view versions[step]
         let mut text = swap(swap(swap(source, "@", expr), "%", other), "~", up)
         if comment {
             text = "// inserted trivia shifts every source site\n\(text)"
         }
+        let unread: List[String] = if step == 1 || step == 2 {
+            ["other"]
+        } else {
+            []
+        }
+        list.push(mut edits, (take text, clone(delta), unread))
+    }
+    follow_edits(resident, ["changed", "other", "up"], edits)
+}
+
+// `cut` leaves out two checks if `pick` returns a word below `hi`.
+fn bounds_text(found: String, more: String) -> String {
+    let source =
+        #|fn twice(x: u64) -> u64 { let mut n = x; while n < 9 { n += n + 1 }; return n }
+        #|fn pick(b: Bytes, lo: u64, hi: u64, ch: u8) -> Option[u64] {
+        #|    if lo < hi { return Some(@) }
+        #|    return None
+        #|}
+        #|fn cut(b: Bytes, lo: u64, hi: u64) -> u64 {
+        #|    let Some(i) = pick(b, lo, hi, 0) else { return 0 }
+        #|    let n = i + 1
+        #|    return n + ~ + list.len(list.slice(b, lo, i))
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let b = b"abcdef"
+        #|    assert(cut(b, 4, 6) + twice(1) > 0)
+        #|    Ok(())
+        #|}
+    swap(swap(source, "@", found), "~", more)
+}
+
+@test
+fn saved_return_bounds_last_until_their_producer_changes() {
+    // The call that `cut` gains or loses rules out a delta plan. The last edit changes `pick` alone.
+    let edits: List[
+        (String, Option[String], List[String]),
+    ] = [
+        (bounds_text("lo", "i"), None, []),
+        (bounds_text("lo", "twice(i)"), None, []),
+        (bounds_text("hi", "i"), None, []),
+        (bounds_text("lo", "twice(i)"), None, []),
+        (bounds_text("hi", "twice(i)"), None, []),
+    ]
+    for resident in [true, false] {
+        follow_edits(resident, [], edits)
+    }
+    let Ok((take m, take c)) = st_check_source(bounds_text("lo", "i")) else {
+        fail("bounds source")
+    }
+    let pick: u32 = int.narrow(wf_fn_index(m, "pick"))
+    let (bits, shape) = bounds_after(m, c, pick, None)
+    assert(bits != 0)
+    // A weaker answer is sound, and shows whether the producer was lowered again.
+    assert(bounds_after(m, c, pick, Some(shape)) == (0, shape))
+    assert(bounds_after(m, c, pick, Some(shape + 1)) == (bits, shape))
+}
+
+// The bounds of `pick`, after a build that kept the answer zero for it at the shape in `saved`.
+fn bounds_after(
+    m: source.syntax.Module,
+    c: check.Checked,
+    pick: u32,
+    saved: Option[u64],
+) -> (u32, u64) {
+    let mut p = lower.program(m, c)
+    if let Some(shape) = saved {
+        lower.resume_bound(mut p, pick, 0, shape)
+    }
+    result.unwrap(lower.prepare_bounds(m, c, mut p))
+    let mut idx = check.lowering_index(m, c, [], true, false)
+    let plan = lower.settle_plan(m, c, mut p, lower.probes(), mut idx)
+    (option.unwrap(map.get(plan.answers, pick)), option.unwrap(map.get(plan.shapes, pick)))
+}
+
+// Builds each text from what the one before it saved, and compares it with a build from scratch.
+// A step names the one function that a delta plan lowers, and the bodies that stay unread.
+fn follow_edits(
+    resident: bool,
+    names: List[String],
+    edits: List[(String, Option[String], List[String])],
+) {
+    let mut saved = check.no_checkpoint()
+    let mut members = native.empty_members()
+    let mut facts = native.no_lowering()
+    let mut pages: List[Bytes] = []
+    for step in 0u64 .. list.len(edits) {
+        let (text, delta, unread) = view edits[step]
         let mut m = read_single(text)
         let entry = resumed_entry(m, 16777216)
         let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), saved)
@@ -623,8 +708,14 @@ fn recover_deferred_leaf(resident: bool) {
             let loaded = check.load_columns(m, mut c, made, needed)
             assert(loaded && map.len(c.unread.rows) < before)
         }
-        if step == 1 || step == 2 {
-            assert(check.left_unread(m, c, wf_fn_index(m, "other")))
+        for name in unread {
+            assert(
+                check.left_unread(
+                    m,
+                    c,
+                    wf_fn_index(m, name),
+                ), "\(name) read, resident \(resident), step \(step)",
+            )
         }
         let image = result.unwrap(native.executable_session(mut warm, m, c))
         let mut fresh = read_single(text)
@@ -633,14 +724,22 @@ fn recover_deferred_leaf(resident: bool) {
         }
         let mut once = native.one_shot()
         once.omit_frames = true
-        assert(image == result.unwrap(native.executable_session(mut once, fresh, cold)))
+        assert(
+            image
+                == result
+                    .unwrap(native.executable_session(
+                    mut once,
+                    fresh,
+                    cold,
+                )), "image, resident \(resident), step \(step)",
+        )
         assert(
             option.unwrap(native.checked_link(warm)).members
                 == option.unwrap(native.checked_link(once)).members,
         )
         if let Some(edited) = view delta {
             if edited != "comment" {
-                for name in ["changed", "other", "up"] {
+                for name in names {
                     let id: u32 = int.narrow(wf_fn_index(m, name))
                     let row = view warm.inputs.rows[option.unwrap(map.get(warm.inputs.index, id))]
                     assert(native.input_replayed(row) == (name != edited))
