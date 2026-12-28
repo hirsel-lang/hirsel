@@ -4,7 +4,7 @@
 
 `builder` starts a route table. `add(mut builder, method, pattern, take route)`
 adds a route with an HTTP method and path pattern. `raw(handler)` supplies
-a route with the server's body limit. Set a route's `body_max` to lower it.
+a route with the server's body limit. Set a route's `body_max` to override it.
 The limit applies to the total decoded bytes of a chunked body.
 Set `upgrade_bytes` to declare how many bytes an upgraded protocol on
 the route may reserve. Set `stream_bytes` to bound a stream group's
@@ -38,8 +38,13 @@ A literal hit takes precedence over parameter routes for that method. The
 most specific matching parameter route wins regardless of order.
 
 HEAD selects an explicit HEAD route if one matches, then falls back to GET.
-A `CONNECT` route takes the pattern `*`, which matches every authority-form
-target. Any other CONNECT pattern returns InvalidPattern.
-Both responses omit the body. An unrouted path gives 404. A path with routes
+Both HEAD responses omit the body. Register `CONNECT` with an authority such
+as `example.com:443` or `[::1]:8443`, or use `*` as a fallback. An exact
+authority wins regardless of registration order. Host letters ignore ASCII
+case. Supply the authority as one segment to `select` and `route_key`.
+An invalid authority or missing port returns `InvalidPattern`. A valid
+CONNECT with no match gets 501.
+
+An unrouted path gives 404. A path with routes
 for other methods gives 405 with Allow. OPTIONS * gives 204 with the server's
 Allow. Allow includes HEAD wherever GET is available.

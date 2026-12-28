@@ -24,16 +24,14 @@ pub type Head {
     rules: http_connection_fields.RequestRules
 }
 
-/// The one HTTP/1 head bound, in bytes: the request or status line, every
-/// field and the blank line. Servers may lower it with `http.Config.head_max`;
-/// clients, WebSocket upgrades and chunked trailers use it as is.
+/// Default limit for the start line, fields and terminating blank line.
 pub const HEAD_MAX: u64 = 32768
 
 pub type Progress: key = Partial | Complete | Bad | TooLarge
 
 // The caller retains the growing buffer, Head and Cursor until completion.
 // A line parser reads one complete line from cur.line and moves cur.line past
-// its LF; on Invalid and on a 65th field, cur.line is the stop. [line, probed)
+// its LF; on Invalid and on a field beyond the limit, cur.line is the stop. [line, probed)
 // holds no LF.
 type Phase: key = RequestLine | StatusLine | FieldLines
 
@@ -455,7 +453,14 @@ cold fn invalid_field_line(
 }
 
 // Field lines until the blank line. Each completed field line commits.
-fn field_lines(b: Bytes, limit: u64, capped: bool, mut h: Head, mut cur: Cursor) -> Step noalloc {
+fn field_lines(
+    b: Bytes,
+    limit: u64,
+    capped: bool,
+    mut h: Head,
+    mut cur: Cursor,
+    fields_max: u64,
+) -> Step noalloc {
     let v_sp32: Simd[u8, 32] = simd.splat(32)
     let v_del32: Simd[u8, 32] = simd.splat(127)
     let v_sp16: Simd[u8, 16] = simd.splat(32)
@@ -486,7 +491,7 @@ fn field_lines(b: Bytes, limit: u64, capped: bool, mut h: Head, mut cur: Cursor)
             h.end = at + 1
             return End
         }
-        if h.count == 64 {
+        if h.count >= fields_max {
             cur.line = at + 1
             return Full
         }
@@ -615,7 +620,9 @@ fn field_lines(b: Bytes, limit: u64, capped: bool, mut h: Head, mut cur: Cursor)
         }
         cur.line = next_line
         let value = Span(start: start, end: end)
-        h.fields[h.count] = Header(name: name, value: value)
+        if h.count < 64 {
+            h.fields[h.count] = Header(name, value)
+        }
         if cur.request {
             http_connection_fields.judge_field(mut h.rules, b, name, value, h.count, h.version)
         }
@@ -630,10 +637,20 @@ fn field_lines(b: Bytes, limit: u64, capped: bool, mut h: Head, mut cur: Cursor)
 /// line is Bad when its LF arrives, or TooLarge at HEAD_MAX. Each head byte is
 /// read at most twice; no allocation or I/O. Ex: `http1.resume(b, mut h, mut cur)`.
 pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
+    resume_limited(b, mut h, mut cur, HEAD_MAX, 64)
+}
+
+pkg fn resume_limited(
+    b: Bytes,
+    mut h: Head,
+    mut cur: Cursor,
+    head_max: u64,
+    fields_max: u64,
+) -> Progress noalloc {
     if cur.result != Partial {
         return cur.result
     }
-    let most = cur.start + HEAD_MAX
+    let most = int.saturating_add(cur.start, head_max)
     let limit = order.min(most, list.len(b))
     let capped = limit == most
     let ends_with_lf = limit > cur.line && b[limit - 1] == 10
@@ -643,7 +660,7 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
         let floor = order.max(cur.line, cur.probed)
         if limit <= floor + 1 {
             if cur.phase != FieldLines
-                || h.count < 64
+                || h.count < fields_max
                 || cur.line == limit
                 || cur.probed > cur.line {
                 cur.probed = limit
@@ -658,7 +675,7 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
     }
     let mut step = Short
     if cur.phase == FieldLines {
-        step = field_lines(b, limit, trusted_lf, mut h, mut cur)
+        step = field_lines(b, limit, trusted_lf, mut h, mut cur, fields_max)
     } else if trusted_lf {
         step = if cur.phase == RequestLine {
             request_line(b, limit, mut h, mut cur)
@@ -666,7 +683,7 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
             status_line(b, limit, mut h, mut cur)
         }
         if step == Next {
-            step = field_lines(b, limit, true, mut h, mut cur)
+            step = field_lines(b, limit, true, mut h, mut cur, fields_max)
         }
     } else {
         loop {
@@ -689,7 +706,7 @@ pub fn resume(b: Bytes, mut h: Head, mut cur: Cursor) -> Progress noalloc {
             break
         }
         if step == Next {
-            step = field_lines(b, limit, false, mut h, mut cur)
+            step = field_lines(b, limit, false, mut h, mut cur, fields_max)
         }
     }
     let result = match step {
@@ -816,6 +833,47 @@ pkg fn copy_head(mut dst: Head, src: Head) noalloc {
     dst.count = src.count
     dst.end = src.end
     dst.rules = src.rules
+}
+
+pub type FieldCursor {
+    index: u64,
+    offset: u64
+}
+
+pub fn fields() -> FieldCursor noalloc {
+    FieldCursor(index: 0, offset: 0)
+}
+
+/// Walk a parsed head in wire order, including fields beyond the inline spans.
+pub fn next_field(input: Bytes, h: Head, mut cur: FieldCursor) -> Option[Header] noalloc {
+    if cur.index >= h.count {
+        return None
+    }
+    let i = cur.index
+    cur.index += 1
+    if i < 64 {
+        return Some(h.fields[i])
+    }
+    let n = list.len(input)
+    if i == 64 {
+        cur.offset = list.find_byte(input, h.fields[63].value.end, n, b'\n')? + 1
+    }
+    let start = cur.offset
+    let colon = list.find_byte(input, start, n, b':')?
+    let lf = list.find_byte(input, colon + 1, n, b'\n')?
+    cur.offset = lf + 1
+    let mut lo = colon + 1
+    let mut hi = lf
+    if hi > lo && input[hi - 1] == b'\r' {
+        hi -= 1
+    }
+    while lo < hi && ows(input[lo]) {
+        lo += 1
+    }
+    while hi > lo && ows(input[hi - 1]) {
+        hi -= 1
+    }
+    Some(Header(name: Span(start, end: colon), value: Span(start: lo, end: hi)))
 }
 
 /// Checks an Upgrade token with an optional protocol version.

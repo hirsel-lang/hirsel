@@ -38,7 +38,8 @@ It returns `None` when the field is to be ignored: another unit, several ranges,
 
 `serve_source(request, take source, room, random, expires_at_ms, take guard, max_ranges)`
 serves an authorized, opened representation. Supply its length, strong ETag,
-optional filename and pull endpoint in `Source`. Keep the same representation
+optional `last_modified: Option[time.Timestamp]`, optional filename and pull
+endpoint in `Source`. Keep the same representation
 available for the lifetime of the endpoint. A pull requests a byte offset and
 a maximum length. Reply with a nonempty prefix, as a `stream.Slice` of a
 shared backing that the writer sends without copying, or a failure. Treat closure of
@@ -46,6 +47,12 @@ the endpoint as the end of the transfer.
 
 `max_ranges` caps the number of byte-range specs accepted in one `Range` header.
 `None` uses `DEFAULT_MAX_RANGES` (16), and `Some(0)` ignores `Range`.
+
+Supply `Some(stamp)` when the modification time is a strong validator at
+one-second resolution. The response includes `Last-Modified`. A single
+`If-Range` matches the strong ETag or an [HTTP-date](http_date.md) equal
+to that timestamp at whole-second precision. Either an earlier or a later
+date selects the full representation. With `None` only the ETag can match.
 
 A matching strong `If-Match` permits the request. A false one returns 412.
 A matching `If-None-Match`, using weak comparison, returns 304. Both fields

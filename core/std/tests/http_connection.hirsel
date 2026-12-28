@@ -11,6 +11,7 @@ fn test_config() -> std.http.Config {
         ip_sockets_max: 2,
         refuse_max: 1,
         refuse_ms: 5,
+        retry_after_s: Some(1),
         inbox_cap: 2,
         head_max: 8192,
         fields_max: 64,
@@ -1178,7 +1179,7 @@ fn http_connect_tunnel(tasks: Tasks) waits {
 }
 
 // HTTP-4(8). Without a CONNECT route a well-formed CONNECT still gives 501, and
-// a CONNECT route names only the `*` pattern.
+// origin-form paths are invalid CONNECT registrations.
 @test
 fn http_connect_unrouted(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let mut probe: std.router.Builder[EchoState] = std.router.builder()
@@ -1246,7 +1247,7 @@ fn leased_server(
         .unwrap(std.router.add(
         mut routes,
         "CONNECT",
-        "*",
+        "EXAMPLE.test:443",
         std.router.Route(
             handler: Waiting(leased_connect),
             body_max: None,
@@ -1262,7 +1263,6 @@ fn leased_server(
         std.http.ConnectionPlan(state: Lease(ports: channel.sender(ports)), retire: None)
     }
     let mut cfg = test_config()
-    cfg.refuse_max = 0
     cfg.upgrades_max = 1
     cfg.state_max = 64
     cfg.first_head_ms = 5000
@@ -1424,34 +1424,11 @@ fn https_tickets_outlive_a_key_change(n: Net, c: Clock, r: Random, tasks: Tasks)
 }
 
 // HTTP-1 and HTTP-10: TLS ingress echoes four bytes. The connection's Lease owns an unshareable
-// sender that reports the CONNECT port 443. TLS ingress names the required refusal setting.
+// sender that reports the CONNECT port 443.
 @test
 fn http_connect_tls_lease(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let (take identities, take roots) = ws_identity()
-    let refused_tls = std.https.share(option.unwrap(std.https.server(take identities)))
-    let served = std.https.share(refused_tls)
-    let empty: std.router.Builder[()] = std.router.builder()
-    let (closed, _) = result.unwrap(host.listen(n, net.localhost(0), 1))
-    let mut unserved: List[Listener] = list.with_capacity(1)
-    list.push(mut unserved, take closed)
-    match std.http.serve(
-        TlsListeners(take unserved, std.https.terminator(take refused_tls), None),
-        c,
-        tasks,
-        discard_diagnostics(),
-        std.http.defaults(),
-        result.unwrap(std.router.build(take empty)),
-        (),
-    ) {
-        Error(TlsConfiguration(message)) if message == "HTTPS requires refuse_max = 0" => {},
-        Ok(..)
-            | Error(
-                std.http.Configuration
-                    | std.http.TlsConfiguration(..)
-                    | std.http.Capacity(..)
-                    | std.http.Network(..),
-            ) => return Error(()),
-    }
+    let served = std.https.share(option.unwrap(std.https.server(take identities)))
     let (ports, seen): (Sender[u16], Receiver[u16]) = channel.new(1)
     let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
     let mut server = task.spawn(
@@ -2508,4 +2485,48 @@ fn warm_worker_stashes_and_reuses_scratch_buffers(n: Net, c: Clock, tasks: Tasks
 @test
 fn http_warm_worker_stashes_and_reuses_scratch_buffers(tasks: Tasks) waits {
     network.simulated_whole(tasks, warm_worker_stashes_and_reuses_scratch_buffers)
+}
+
+@test
+fn connect_authority_routing() {
+    for wildcard_first in [true, false] {
+        let mut routes: std.router.Builder[EchoState] = std.router.builder()
+        if wildcard_first {
+            result.unwrap(std.router.add(mut routes, "CONNECT", "*", std.router.raw(connect_route)))
+        }
+        for name in ["EXAMPLE.test:443", "[::1]:8443", "127.0.0.1:80"] {
+            result
+                .unwrap(std.router.add(mut routes, "CONNECT", name, std.router.raw(connect_route)))
+        }
+        if !wildcard_first {
+            result.unwrap(std.router.add(mut routes, "CONNECT", "*", std.router.raw(connect_route)))
+        }
+        for bad in ["example.test", "a:", ":443", "a:65536", "a:443/path", "::1:443"] {
+            let Error(
+                InvalidPattern,
+            ) = std.router.add(mut routes, "CONNECT", bad, std.router.raw(connect_route)) else {
+                fail("bad CONNECT authority")
+            }
+        }
+        let router = result.unwrap(std.router.build(take routes))
+        let table = std.router.published_routes(router)
+        let index = result.unwrap(std.router.published_index(table))
+        for (
+            target,
+            expected,
+        ) in [
+            ("example.TEST:443", "EXAMPLE.test:443"),
+            ("example.test:80", "*"),
+            ("[::1]:8443", "[::1]:8443"),
+            ("127.0.0.1:80", "127.0.0.1:80"),
+        ] {
+            let path: List[String] = [clone(target)]
+            let key = option.unwrap(std.router.route_key(index, b"CONNECT", path))
+            assert(table[key].1 == expected)
+            assert(
+                option.unwrap(std.router.select(router, b"CONNECT", path)).name.registered
+                    == expected,
+            )
+        }
+    }
 }

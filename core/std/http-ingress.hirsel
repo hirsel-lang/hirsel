@@ -329,6 +329,7 @@ fn reply_head_error(
     if write_succeeded(http_writer.reply_error_until(
         mut b.writer,
         status,
+        b.retry_after_s,
         b.clock,
         clock.deadline_after_ms(host.mono_ns(b.clock), b.write_ms),
         b.stop,
@@ -394,6 +395,7 @@ cold fn open_wire(
         stop: take stop,
         body_idle_ms: cfg.body_ms,
         write_ms: cfg.write_ms,
+        retry_after_s: cfg.retry_after_s,
         pipeline_max: cfg.pipeline_max,
         read_control: take control,
         turn,
@@ -529,9 +531,11 @@ cold fn refuse_batch(
         }
         let until = clock.deadline_after_ms(at, cfg.write_ms)
         let mut started = false
+        let mut wire: Inline[u8, 128] = [0; 128]
+        let end = http_writer.refusal_wire(mut wire, 503, cfg.retry_after_s, false)
         let sent = write_succeeded(http_writer.write_with_progress(
             mut b.writer,
-            string.as_bytes(KEPT_REFUSAL_503),
+            bytebuf.view_inline(wire, 0, end),
             b"",
             b.clock,
             mut at,
@@ -919,6 +923,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 let _ = http_writer.reply_error_until(
                     mut b.writer,
                     400u16,
+                    b.retry_after_s,
                     c,
                     clock.deadline_after_ms(host.mono_ns(c), cfg.write_ms),
                     signal,
@@ -1203,6 +1208,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         clock: c,
                         pre_head: deadline,
                         write_ms: cfg.write_ms,
+                        retry_after_s: cfg.retry_after_s,
                         linger_ms: cfg.linger_ms,
                     )
                     send_upgrade_promotion(
@@ -1233,6 +1239,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         out_cap: cfg.out_cap,
                         pipeline_max: cfg.pipeline_max,
                         write_ms: cfg.write_ms,
+                        retry_after_s: cfg.retry_after_s,
                         linger_ms: cfg.linger_ms,
                         heartbeat_ms: cfg.heartbeat_ms,
                         lease: cfg.lease,
@@ -1506,6 +1513,7 @@ fn refusal_worker(
     slot: u64,
     c: Clock,
     ms: u64,
+    retry_after_s: Option[u64],
 ) waits {
     while let Ok(take job) = channel.receive(jobs) {
         let RefusalJob(socket: take socket, at) = take job
@@ -1514,7 +1522,7 @@ fn refusal_worker(
         let mut w = take output
         // A socket that waited longer than `ms` for its refusal still has room for it.
         let written = order.max(until, host.mono_ns(c) + REFUSAL_NS)
-        let _ = http_writer.reply_error_until(mut w, 503, c, written, None)
+        let _ = http_writer.reply_error_until(mut w, 503, retry_after_s, c, written, None)
         let _ = net.finish(take w, take input, c, until)
         if let Error(_) = channel.send(inbox, Refused(slot)) {
             return
@@ -1864,6 +1872,7 @@ type PromotedSlot =
 resource type ServerTasks {
     seats: http_seats.Seats[HttpSlot, PromotedSlot],
     refusals: List[RefusalSlot],
+    retry_after_s: Option[u64],
     acceptors: List[Task[()]],
     // Whether a task has ended, and with it a reservation, since a socket last found no room.
     freed: bool
@@ -1912,6 +1921,7 @@ fn cancel_owner(mut seats: http_seats.Seats[HttpSlot, PromotedSlot], slot: u64) 
 
 fn refuse(
     mut slots: List[RefusalSlot],
+    retry_after_s: Option[u64],
     take socket: Socket,
     at: u64,
     mut scrap: Bytes,
@@ -1928,7 +1938,7 @@ fn refuse(
         }
     }
     if list.len(slots) != 0 {
-        if refuse_now(take socket, mut scrap, http_desk.counting(desk), c) {
+        if refuse_now(take socket, mut scrap, http_desk.counting(desk), c, retry_after_s) {
             http_desk.client_lost(desk)
         }
     }
@@ -1974,14 +1984,22 @@ fn client_lost(take r: ReadHalf, take w: WriteHalf, c: Clock) -> (ReadHalf, Writ
 // Never waits: a socket that was just accepted has room for the reply. Closing with unread
 // bytes would reset the connection, and the client could lose the reply. With `look`, returns
 // whether the client had left.
-fn refuse_now(take socket: Socket, mut scrap: Bytes, look: bool, c: Clock) -> bool waits {
+fn refuse_now(
+    take socket: Socket,
+    mut scrap: Bytes,
+    look: bool,
+    c: Clock,
+    retry_after_s: Option[u64],
+) -> bool waits {
     let present = look && result.is_ok(net.peer_addr(socket))
     let (take input, take output) = net.split(take socket)
     let mut r = take input
     let mut w = take output
     list.clear(mut scrap)
     let now = host.mono_ns(c)
-    let wire = string.as_bytes(CLOSING_REFUSAL_503)
+    let mut block: Inline[u8, 128] = [0; 128]
+    let end = http_writer.refusal_wire(mut block, 503, retry_after_s, true)
+    let wire = bytebuf.view_inline(block, 0, end)
     let deadline = now + REFUSAL_NS
     let mut drain_at = now
     match host.send_pair(mut w, wire, b"", At(c, deadline)) {
@@ -2396,7 +2414,7 @@ fn decline[E: send](
         if http_desk.shedding(desk) {
             http_desk.client_lost(desk)
         }
-        refuse(mut group.refusals, take socket, arrival.at, mut scrap, desk, c)
+        refuse(mut group.refusals, group.retry_after_s, take socket, arrival.at, mut scrap, desk, c)
         return
     }
     http_desk.set_room(desk, mut line, Spent)
@@ -2423,7 +2441,7 @@ fn decline[E: send](
     }
     if let Error((take kept, _)) = http_parked.add(set, take socket, slot, arrival.until) {
         end_rested(mut group, mut rested, mut admission, slot)
-        refuse(mut group.refusals, take kept, arrival.at, mut scrap, desk, c)
+        refuse(mut group.refusals, group.retry_after_s, take kept, arrival.at, mut scrap, desk, c)
     }
 }
 
@@ -2990,9 +3008,6 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         Listeners(held, _) => list.len(held),
         TlsListeners(held, _, _) => {
             // A socket over a cap is closed with no response under TLS.
-            if cfg.refuse_max != 0 {
-                return Error(TlsConfiguration(string.from("HTTPS requires refuse_max = 0")))
-            }
             list.len(held)
         },
         UnixIngress(_, _) => 1u64,
@@ -3087,11 +3102,17 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let mut rested: List[Option[E]] = list.new()
     let mut parked_rx: Option[Receiver[(u64, E)]] = None
     let mut parked_tx: Option[Sender[(u64, E)]] = None
-    let refusals: List[RefusalSlot] = list.with_capacity(settings.refuse_max)
+    let refuse_max = if let TlsListeners(..) = ingress {
+        0u64
+    } else {
+        settings.refuse_max
+    }
+    let refusals: List[RefusalSlot] = list.with_capacity(refuse_max)
     let acceptors: List[Task[()]] = list.with_capacity(sources + 1)
     let allocated_group = ServerTasks(
         seats: take seats,
         refusals: take refusals,
+        retry_after_s: settings.retry_after_s,
         acceptors: take acceptors,
         freed: false,
     )
@@ -3099,7 +3120,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         Ok(take g) => take g,
         Error((e, _)) => return Error(Capacity(e)),
     }
-    for i in 0 .. settings.refuse_max {
+    for i in 0 .. refuse_max {
         let (job_tx, jobs): (Sender[RefusalJob], Receiver[RefusalJob]) = channel.new(1)
         let child = task.spawn(
             tasks,
@@ -3109,6 +3130,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             i,
             c,
             settings.refuse_ms,
+            settings.retry_after_s,
             refusal_worker,
         )
         list.push(mut group.refusals, RefusalSlot(child: take child, tx: take job_tx, busy: false))
@@ -3439,7 +3461,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     && list.len(group.refusals) != 0
                     && http_desk.start_line_full(desk, mut start_line) {
                     refused += 1
-                    let _ = refuse_now(take socket, mut scrap, false, c)
+                    let _ = refuse_now(take socket, mut scrap, false, c, settings.retry_after_s)
                 } else if fresh
                     && (
                         vacant == http_slots
@@ -3468,7 +3490,15 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         hold_wait(mut admission.waiting, take held, closing)
                     } else {
                         refused += 1
-                        refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
+                        refuse(
+                            mut group.refusals,
+                            group.retry_after_s,
+                            take socket,
+                            at,
+                            mut scrap,
+                            desk,
+                            c,
+                        )
                     }
                 } else {
                     let arrival = Arrival(
@@ -3562,6 +3592,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                     }
                                     refuse(
                                         mut group.refusals,
+                                        group.retry_after_s,
                                         take socket,
                                         arrival.at,
                                         mut scrap,

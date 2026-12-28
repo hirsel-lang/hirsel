@@ -1,28 +1,32 @@
 # HTTP upgrade origin policy
 
-Build `OriginPolicy` with `origin_policy(take origins, require_origin)`. An
-entry that cannot be parsed as a serialized origin returns `InvalidOrigin`
-with its zero-based index. `native_origin()` supplies an empty allowlist and
-permits a missing Origin. These policies use the existing
-[upgrade rules](../../../docs/spec/http.md#websocket-origin-policy).
+[`wsock`](wsock.md) and [`http.websocket_upgrade`](http.md) apply the same
+policy before sending 101. A refused Origin gets 403. Repeated Origin fields
+are ambiguous and fail before the policy runs.
 
-`granted_origin()` requires a verifier to derive the expected Origin from
-a trusted grant. Use `is_granted(policy)` to identify this mode. For this
-mode `origin_allowed` checks syntax only. Before sending 101 the verifier
-must compare the expected bytes with the exact bytes returned by
-`canonical_origin(input, view head)`. A missing, repeated or noncanonical
-Origin returns `None`. Ordinary `wsock.server*` and `http.websocket_upgrade`
-reject this policy with `Configuration`.
+| Constructor | Accepted Origin |
+|---|---|
+| `native_origin()` | Absent |
+| `any_origin()` | Absent or one value, including `null` |
+| `origin_policy(take origins, require_origin)` | A listed value, or absence when `require_origin` is false |
+| `custom_origin(check)` | Whatever `check(Option[View[Bytes]]) -> bool noalloc` admits |
+| `granted_origin()` | One canonical HTTPS origin |
 
-A canonical value starts with lowercase `https://`. The host has at most
-253 bytes and contains lowercase ASCII letters, digits and hyphens in
-dot-separated labels of 1–63 bytes. A label cannot start or end with a
-hyphen, and the final label cannot be all digits. An explicit decimal
-port must be 1–65535 without leading zeros and must differ from 443.
-No other URL components or whitespace are allowed. The header may have
-one space after the colon.
+A list entry can be `*` for any supplied value, a serialized
+`scheme://host[:port]`, or a host wildcard such as `https://*.example:443`.
+The wildcard covers one or more labels. It excludes the bare suffix.
+Match ASCII letters case-insensitively and spell the port exactly.
+`InvalidOrigin(i)` identifies a malformed entry by zero-based index.
 
-For cross-Unit handoff encode `origin_policy_parts(policy)` with
-`codec.Codec[http_origin.OriginPolicyParts]`. The variants are
-`Listed(List[String], bool)`, `Native` and `Granted`.
-`origin_policy_from_parts(take parts)` revalidates listed entries.
+`is_granted(policy)` identifies the canonical HTTPS policy. The socket and
+HTTP upgrade paths check syntax. Applications that bind a grant to an origin
+compare the verified grant with the exact bytes from `canonical_origin(input,
+view head)`. This returns `None` for missing, repeated or noncanonical fields.
+Use lowercase `https://` and a lowercase DNS name, IPv4 address or bracketed
+IPv6 literal. Explicit ports include 443. DNS labels allow lowercase letters,
+digits and interior hyphens. The field permits one space after the colon.
+
+The policy can cross Units directly, including a custom function.
+`origin_policy_parts(policy)` returns serializable parts for `Native`, `Any`,
+`Granted` and `Listed`, or `None` for a callback. `origin_policy_from_parts`
+revalidates list entries before use.

@@ -622,6 +622,7 @@ pub type Config: cross + shareable + send {
     ip_sockets_max: u64,
     refuse_max: u64,
     refuse_ms: u64,
+    retry_after_s: Option[u64],
     inbox_cap: u64,
     head_max: u64,
     fields_max: u64,
@@ -656,6 +657,7 @@ pub fn defaults() -> Config noalloc {
         ip_sockets_max: 512,
         refuse_max: 16,
         refuse_ms: 1000,
+        retry_after_s: Some(1),
         inbox_cap: 64,
         head_max: http1.HEAD_MAX,
         fields_max: 64,
@@ -685,6 +687,7 @@ pub fn defaults() -> Config noalloc {
 pub type TransportPeer: key = IpPeer(Ip) | UnixPeer
 
 pub opaque scoped type Request {
+    clock: Clock,
     input: View[Bytes],
     held: View[Box[HeadBox]],
     meta: http_connection_fields.RequestHead,
@@ -1042,8 +1045,8 @@ fn scan_token68_simd(raw: Bytes, from: u64, end: u64) -> u64 noalloc {
 pub fn bearer_token(r: Request) -> Result[Option[View[Bytes]], ()] in r noalloc {
     let mut found = false
     let mut value_span = http1.Span(start: 0, end: 0)
-    for i in 0 .. r.held.head.count {
-        let received = r.held.head.fields[i]
+    let mut fields = http1.fields()
+    while let Some(received) = http1.next_field(r.input, r.held.head, mut fields) {
         if received.name.end - received.name.start == 13
             && is_authorization_name(r.input, received.name.start) {
             if found {
@@ -1091,8 +1094,8 @@ pub fn origin_matches(r: Request, expected: String) -> bool noalloc {
     let want = string.as_bytes(expected)
     let want_len = list.len(want)
     let mut matched = false
-    for i in 0 .. r.held.head.count {
-        let received = r.held.head.fields[i]
+    let mut fields = http1.fields()
+    while let Some(received) = http1.next_field(r.input, r.held.head, mut fields) {
         if received.name.end - received.name.start == 6
             && is_origin_name(r.input, received.name.start) {
             if matched
@@ -1111,7 +1114,11 @@ pub fn header_at(r: Request, index: u64) -> Option[(View[Bytes], View[Bytes])] i
     if index >= r.held.head.count {
         return None
     }
-    let received = r.held.head.fields[index]
+    let mut fields = http1.FieldCursor(index: order.min(index, 64), offset: 0)
+    while fields.index < index {
+        let _ = http1.next_field(r.input, r.held.head, mut fields)?
+    }
+    let received = http1.next_field(r.input, r.held.head, mut fields)?
     Some((part(r.input, received.name), part(r.input, received.value)))
 }
 
@@ -1131,8 +1138,8 @@ pub fn field_at(r: Request, name: Bytes, index: u64) -> Option[View[Bytes]] in r
     }
     let mut remaining = index
     let size = list.len(name)
-    for i in 0 .. r.held.head.count {
-        let received = r.held.head.fields[i]
+    let mut fields = http1.fields()
+    while let Some(received) = http1.next_field(r.input, r.held.head, mut fields) {
         if received.name.end - received.name.start != size
             || !http1.equal_ascii(part(r.input, received.name), name) {
             continue
@@ -1163,8 +1170,8 @@ pub fn upgrade_offer(r: Request, protocol: String) -> Result[u64, HandlerError] 
     if !r.meta.upgrade_requested || !http1.valid_upgrade_protocol(offered) {
         return Error(InvalidUpgrade)
     }
-    for i in 0 .. r.held.head.count {
-        let f = r.held.head.fields[i]
+    let mut fields = http1.fields()
+    while let Some(f) = http1.next_field(r.input, r.held.head, mut fields) {
         if f.name.end - f.name.start == 7
             && is_upgrade_name(r.input, f.name.start)
             && http1.contains(part(r.input, f.value), offered) {
@@ -1187,6 +1194,10 @@ pub fn tunnel_offer(r: Request) -> Result[u64, HandlerError] noalloc {
 pub type ConnectTarget: send {
     host: String,
     port: u16
+}
+
+pkg fn request_wall_ms(req: Request) -> u64 noalloc {
+    host.wall_ms(req.clock)
 }
 
 pub fn connect_target(r: Request) -> Option[ConnectTarget] {
@@ -1218,9 +1229,6 @@ pub fn websocket_upgrade(
     reserve: u64,
     take session: upgrade.Target,
 ) -> Result[Outcome, HandlerError] {
-    if http_origin.is_granted(origin) {
-        return Error(Configuration)
-    }
     let key = match websocket.accept_head(req.input, req.held.head, subprotocol) {
         Ok(x) => x,
         Error(status) => {

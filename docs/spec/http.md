@@ -69,8 +69,8 @@ bounds or policies.
 | Overload start line | 16 | = | New connections under overload whose task has not started yet |
 | Refusals in a row | 128 | = | Sockets the supervisor refuses under load before it lets every ready task run |
 | `inbox_cap` | 64 | = | Supervisor inbox capacity |
-| `http1.HEAD_MAX`, head field capacity | 32 KiB, 64 | = | Shared head ceilings |
-| `head_max`, `fields_max` | shared head ceilings | = | Per-connection head and trailer limits, lowerable |
+| `http1.HEAD_MAX`, head field capacity | 32 KiB, 64 | = | Standalone parser defaults |
+| `head_max`, `fields_max` | 32 KiB, 64 | = | Configurable per-connection limits shared by the head and trailers |
 | `pipeline_max`, `body_inline` | 8192 B, 16384 B | = | Pipelined tail and inline body |
 | `body_max` | 1 MiB | = | Decoded request body, overridable per route |
 | `out_cap`, `handler_bytes` | 8192 B, 256 KiB | = | Writer buffer and request scope. Runner Places with generated HTTP bindings add the bind allowance, bind-child overhead and handler overhead to this requirement and refuse start or generation switches as `http.handler_bytes` when it does not fit |
@@ -89,7 +89,7 @@ bounds or policies.
 | HTTP/1 chunk line bound | 1024 B | = | Includes extensions |
 | Length, chunk-size and port digit limits | 19, 16, 5 | = | Decimal, hexadecimal and decimal respectively |
 | `place.http.refusal_retry_s` | 1 s | — | Refusal retry delay for runner responses under B-7 and B-11 |
-| Transport refusal retry delay | 1 s (fixed) | = | `Retry-After` on 503 responses issued by the std transport, including socket refusals |
+| `retry_after_s` | `Some(1)` | = | `Retry-After` seconds for transport 429 and 503 replies, including socket refusals. `None` omits it |
 | `place.http.binding_retry_s` | 5 s | — | Binding unavailable retry delay for `Retry-After` on binding or mint unavailability |
 | `place.http.subscription_retry_ms` | 1000 ms | — | Subscription retry delay for the SSE `retry` field |
 | Fingerprinted asset lifetime | 31536000 s | = | `Cache-Control` max-age |
@@ -172,9 +172,9 @@ or IP literal. The handshake shares the first-head deadline. Failure closes with
 response. Each key stays in the provider, has `tls_serve` policy and has one shared holder
 per connection (8 bytes per identity in the supervisor's state charge). A server
 from `https.with_tickets` resumes TLS 1.3 sessions. Its ticket keys belong to the process,
-and the supervisor draws a new one every 11 hours as it accepts. HTTPS requires
-`refuse_max = 0`. Other values give `Error(TlsConfiguration("HTTPS requires refuse_max = 0"))`
-because the ordinary refusal task would send plaintext. `https.run_ca` mints a P-256 CA
+and the supervisor draws a new one every 11 hours as it accepts. HTTPS accepts any
+`refuse_max` and skips the plaintext refusal workers.
+Excess sockets close without a reply before TLS negotiation. `https.run_ca` mints a P-256 CA
 with validity endpoints rounded down to whole seconds. `https.issue` makes a leaf with the
 same validity and its own key restricted to `tls_serve`. `https.push_roots` supplies PEM trust roots. Clients
 verify dNSName and iPAddress SANs exclusively, including when the common name matches.
@@ -360,7 +360,8 @@ close. Their numbers also identify the checks used by handlers and bindings.
 10. `Expect: 100-continue` sends 100 on the handler's first body read. With no read it sends
     none. Other expectations give 417.
 11. The writer owns `Content-Length`, `Transfer-Encoding`, `Connection` and `Trailer`. A handler
-    setting them directly gets `HeaderReserved`. Invalid RFC 9110 §5.1 or §5.5 syntax gives
+    setting them directly gets `HeaderReserved`. Other names, including `Hirsel-*` and
+    `Idempotent-Outcome`, are available to handlers. Invalid RFC 9110 §5.1 or §5.5 syntax gives
     `HeaderInvalid`. `header` takes over owned `Bytes` without copying them.
     `ready_fields` makes the same checks once for a set of fields that any number of
     responses share, and leaves out Date. `header_ready` adds one set to a response; its
@@ -596,6 +597,13 @@ Fields undergo HTTP-4(11). `relay_fields` preserves their order, excluding hop-b
 downstream writer would refuse. Proxy authentication fields apply to the immediate hop
 (RFC 9110 §11.7) and are excluded.
 
+**Local range sources.** `http_range.serve_source` accepts a single `If-Range`
+whose value matches the strong ETag or the source's `last_modified` at whole-second
+precision. Supply a timestamp only when it is a strong validator. The server emits
+it as `Last-Modified` and parses HTTP-dates with `std.http_date`. Weak tags, invalid
+or repeated validators, mismatches and dates without a source timestamp select
+the full representation (RFC 9110 §13.1.5).
+
 **Stored objects.** `s3.serve.serve` in the [`hirsel.ai/s3`](https://github.com/hirsel-lang/s3) package accepts the route's access decision. `Denied` gives
 403 before any store request. Only `Granted(key)` carries a key. A GET with exactly one
 `Range` may select one byte range (RFC 9110 §14.1.2). Unit names ignore ASCII case,
@@ -636,9 +644,10 @@ the halves and tail. An incomplete 101 closes the socket. The runner's `GET /hir
 raw upgrade route. The session's `hello_ms` starts at the 101. HTTP-1 governs both socket
 slots.
 
-**CONNECT.** An application opts in with `router.add(b, "CONNECT", "*", route)`. `*` is
-the only CONNECT pattern and matches every authority, and the route must set
-`upgrade_bytes`. Without such a route a valid CONNECT gives 501. The handler reads the
+**CONNECT.** Register a host and port with `router.add(mut b, "CONNECT", "example.com:443", take route)`.
+Bracket IPv6 addresses. Exact authority matches ignore ASCII case and take precedence over
+the fallback pattern `*` in either registration order. Set `upgrade_bytes` for a tunnel.
+Without a matching route a valid CONNECT gives 501. The handler reads the
 target with `http.connect_target(req)` (host, with IP-literal brackets removed, and port)
 and the request fields with `http.field`. It refuses with any non-2xx `Response`, after
 which the connection stays HTTP. It accepts by returning
@@ -657,20 +666,20 @@ in order. After the 200 the connection never returns to HTTP.
 
 #### WebSocket origin policy
 
-Under SPEC-RULE-1128, `std.wsock.Config.origin` and the `origin` argument to
-`std.http.websocket_upgrade` require a `std.http_origin.OriginPolicy`. Build it with
-an explicit allowlist of serialized origins (`scheme://host[:port]`, RFC 6454
-§6.2) and an explicit `require_origin` flag. A malformed allowlist entry
-refuses configuration with its index. `std.http_origin.native_origin()` specifies an
-empty allowlist and permits clients that omit Origin.
+Under SPEC-RULE-1128, `std.wsock.Config.origin` and `std.http.websocket_upgrade`
+use the same [origin policies](../../core/std/api/http_origin.md). `native_origin()`
+permits an absent Origin only. `any_origin()` accepts absence or a single field.
+`custom_origin(check)` passes the optional borrowed value to the caller.
+`granted_origin()` accepts a single canonical HTTPS origin, including IP literals
+and explicit `:443`. A grant verifier can compare `canonical_origin` with the
+origin bound to the grant before upgrading.
 
-The server compares a supplied Origin to each full entry with ASCII case
-folding on the scheme and host. The port spelling and presence are part of
-the match. Wildcards, suffixes, `null`, origin lists and repeated Origin
-fields grant no admission. A missing Origin is admitted only when
-`require_origin` is false. A refused Origin gets 403 before 101 and the
-protocol session does not start. Ordinary HTTP requests remain subject to
-their route's own rules.
+`origin_policy(entries, require_origin)` matches serialized origins with ASCII
+case folding and exact port spelling. A malformed entry returns its index.
+`*` matches any supplied value. A host wildcard in `https://*.example:443`
+matches one or more labels below `example`. A missing field passes a list
+only when `require_origin` is false. Repeated fields and denied origins get
+403 before 101. Ordinary HTTP requests follow the route's own rules.
 
 ### HTTP-11: Router and raw handlers
 
@@ -714,8 +723,8 @@ hook returns. Without the hook, `C` drops with its last holder.
 
 An unknown path gives 404. A known path with an unrouted method gives 405 with `Allow`
 listing the routed methods. HEAD prefers an explicit HEAD route and otherwise runs GET with
-its body suppressed. `OPTIONS *` gives 204 with `Allow`. A CONNECT route registers the
-pattern `*` and appears in `Allow` only for `OPTIONS *`.
+its body suppressed. `OPTIONS *` gives 204 with `Allow`. CONNECT routes appear in
+`Allow` only for `OPTIONS *`.
 
 ### HTTP-12: Errors are values
 
@@ -811,7 +820,7 @@ promotion while the connection still owns its slot.
 | Reservation | Contents and release |
 |---|---|
 | 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, a count per source with two entries for each HTTP, stream and upgrade slot, two sets of HTTP slots at one bit per slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. The idle set costs 128 bytes, 408 for each HTTP slot, `ch(1, u64)`, `T(0) + 64`, one resting-state slot per HTTP slot, and `ch(max(http_slots, 1), (u64, state_handle))`. A refusal worker costs `R = T(0) + 64 + I`, and refusals without a slot share one buffer of `I`. The overload task costs `T(0) + 1024`, with `ch(1, notice)`, channels of 64 and 32 notices for the overload count, a channel of one notice per HTTP slot, and one shared flag. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
-| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H is the block that holds each parsed head in turn, and `ch(1, reply)` the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
+| 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + H + W + ch(1, reply) + ch(1, demand) + ch(1, pull) + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. H holds the first 64 field spans inline. Additional fields remain in the input block. `ch(1, reply)` is the channel that answers the connection's route claims. W is the block of the input carrier and decoder cursor, with its two shared cells. The demand and pull channels between connection and child stay for the next exchange. Body, drain, finish and held replies share one scratch allowance. P is the promotion reservation: the block of the request to the supervisor and its reply channel. |
 | 8–9 · Handler | X funds the job block, the task and one slot each for dispatch and completion. The slots move the state handle, the head's block and the job block. The job block carries the request, the channel ends and then the handler outcome, which stays in place. The connection allocates it, so it does not count against `handler_bytes`. After ordinary reads, the job returns both empty body channels for reuse. The normalized target draws on `handler_bytes` and the child gets the balance. Before publishing a reusable result the child refunds unused bytes to the connection. The next dispatch funds a new bound, so refunds for earlier results cannot enlarge that bound. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
 | 13d · Relayed reply | The handler funds the boxed upstream connection from `handler_bytes`, including its wire buffer, final-head storage (HTTP-16), authority and encoding buffer. It stays charged there, as an owned reply body does, until the connection task drops the reply at the end of the body, before the next head is read. |

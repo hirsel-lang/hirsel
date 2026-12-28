@@ -6,7 +6,11 @@
 `defaults()` sets ceilings of 512 sockets, HTTP connections, first-phase
 connections and sockets per source IP. It sets a `http1.HEAD_MAX` (32 KiB) head
 bound, an 8 KiB output buffer, 64 fields, a 256 KiB handler budget, 16 refusal workers and a 64-event
-supervisor inbox. Upgrades and event streams are disabled.
+supervisor inbox. Set `head_max` and `fields_max` higher or lower to size
+the head and trailers together. `body_max` defaults to 1 MiB of decoded data
+and a route may override it. Set `retry_after_s` to `Some(seconds)` for
+a transport-generated 429 or 503, or `None` to omit the field. The default
+is `Some(1)`. Upgrades and event streams are disabled.
 
 `Listeners(listeners, source)` serves plain HTTP. `TlsListeners(listeners,
 https.terminator(take server), source)` serves HTTPS. `Exchanges(routes,
@@ -56,10 +60,8 @@ from its socket. At the deadline any remaining socket task is cancelled.
 `TlsListeners(take listeners, https.terminator(take server), None)` serves HTTP/1.1 over TLS 1.3 in
 every form that takes an `Ingress`. Each connection runs the handshake under
 its first-head deadline. It chooses the identity by the client's server name.
-The ingress requires `refuse_max` to be zero, since a refusal would be plaintext.
-Any other value, including the default, gives
-`Error(TlsConfiguration("HTTPS requires refuse_max = 0"))`. A socket over a cap
-is closed with no response. See [HTTPS identities](https.md).
+TLS accepts the same configuration as plain HTTP. It skips the plaintext
+refusal pool regardless of `refuse_max` and closes excess sockets silently. See [HTTPS identities](https.md).
 
 For HTTPS with per-connection state, pass the ingress to
 `serve_connection_ingress`. A CONNECT route there can hold a state that owns a
@@ -184,8 +186,8 @@ The connection parses and routes one request at a time. A worker runs the select
 Build `OriginPolicy` with `origin_policy(take origins, require_origin)`.
 `InvalidOrigin(index)` reports a malformed allowlist entry. `native_origin()`
 permits a missing Origin and refuses every supplied Origin.
-`websocket_upgrade` rejects [`granted_origin()`](http_origin.md) with
-`Configuration` because the handler cannot verify a grant.
+[`any_origin()`, `custom_origin(check)` and `granted_origin()`](http_origin.md)
+also work with `websocket_upgrade`.
 
 When sizing a server with `supervisor_bytes`, `upgrade_retained` is the maximum
 previously funded connection or handler storage that one contextual session
@@ -325,9 +327,9 @@ refuses any other reply with `InvalidRelay`.
 into a body that the response owns until it is sent, and measures JSON over
 1 KiB first, so that such a body has exactly that length. A value the format cannot write is refused
 before a response exists. `header(mut response, take name, take value)` appends a field
-after checking HTTP field syntax. It refuses Content-Length, Transfer-Encoding
-Connection, Idempotent-Outcome, Hirsel-Budget and Hirsel-Refused case-insensitively with
-`HeaderReserved`. Invalid status and field syntax return `StatusInvalid` and
+after checking HTTP field syntax. Only Content-Length, Transfer-Encoding,
+Connection and Trailer return `HeaderReserved`, ignoring ASCII case.
+Applications can supply Idempotent-Outcome and Hirsel-* fields. Invalid status and field syntax return `StatusInvalid` and
 `HeaderInvalid` respectively. `ready_fields(fields)` makes the same checks once and lays
 the fields out for any number of responses; `header_ready(mut response, fields)` adds that
 set after the response's other fields without copying them. A response takes one set. A
@@ -373,7 +375,9 @@ unknown coding gives 501 and close when no earlier framing error applies
 (§6.1). A single `chunked` selects chunked framing. A valid length above the
 body cap gives 413 and close. The selector allocates nothing and performs no I/O.
 
-`decoder(frame, head, body_max, head_max)` starts fixed storage after successful framing.
+`decoder_with_limits(frame, head, ReadLimits(head_max, fields_max, body_max))`
+sets all three budgets after framing. `decoder(frame, head, body_max, head_max)`
+uses the standard 64-field budget.
 `decode(mut decoder, input)` consumes a fresh input fragment and returns one
 `Data(Span)` into it, `More`, `Done` or `Failed(BodyError)`. `decoder.used` is the
 consumed prefix of that call's input, including framing bytes. Pass the

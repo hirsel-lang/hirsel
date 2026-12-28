@@ -28,6 +28,12 @@ root. Pass the core interface first, then std. Use `--check` in place of
 } | hirsel run core/tools/std_api_index --frozen -- --write
 ```
 
+**HTTP servers.** Start with [`http.defaults()`](api/http.md) and set the head,
+field, body and retry limits for your listener. [Routes](api/router.md) can
+override the body limit and select CONNECT authorities. WebSocket upgrades
+share an [origin policy](api/http_origin.md). [Range sources](api/http_range.md)
+can supply a modification timestamp alongside their ETag.
+
 **Core and std code.** `core/core/*.hirsel` contains the core types, engine-backed
 operations and Hirsel bodies over private kernels. `core/std/*.hirsel` extends that library
 with Hirsel bodies over the public core operations. A body can therefore occur in either

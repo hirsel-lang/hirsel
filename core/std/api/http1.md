@@ -19,8 +19,10 @@ reset that storage and parse one bounded head. `Complete` sets `end` to the
 first byte after the head; bytes beyond it remain available to the next
 protocol. `Partial` preserves the offsets of complete lines. `Bad` is malformed
 input; `TooLarge` means more than `HEAD_MAX` (32768) head bytes or 64 fields.
-`HEAD_MAX` is the one HTTP/1 head bound: servers may lower it with
-`http.Config.head_max`; clients and WebSocket upgrades use it as is. Neither parser
+The server and request reader use configurable byte and field limits.
+Start a cursor with `fields()` and call `next_field(input, head, mut cursor)`
+until it returns `None`. This visits the 64 inline spans and locates subsequent
+fields in the original validated bytes without allocating. Neither standalone parser
 allocates, decodes a body, interprets a URL, or gives a request authority.
 
 Strict httparse defaults are preserved: LF-only and CRLF lines, initial empty
