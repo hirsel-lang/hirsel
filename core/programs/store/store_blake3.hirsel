@@ -1,17 +1,24 @@
 // BLAKE3 in the default, keyed and key-derivation modes, over borrowed input.
 // A chunk's or parent's output stays pending until more input proves that it is
-// not the root. Whole subtrees go through kernels of four and eight lanes.
-pub opaque type Hasher {
+// not the root. Single-chunk hashes stay in `One` without touching the subtree
+// stack. Whole subtrees go through kernels of four and eight lanes.
+type Open {
     key: Inline[Simd[u32, 4], 2],
     flags: u32,
     cv: Inline[Simd[u32, 4], 2],
     pending: Inline[u8, 64],
     used: u64,
-    block: u64,
+    block: u64
+}
+
+type Full {
+    open: Open,
     chunk: u64,
     depth: u64,
     stack: Inline[Inline[Simd[u32, 4], 2], 54]
 }
+
+pub opaque type Hasher = One(Open) | Tree(Full)
 
 // What a chunk or a parent compresses last: as the root it gives any number of
 // output bytes, otherwise one chaining value.
@@ -54,22 +61,19 @@ const SPAN: u64 = 1024
 const PLACE: Inline[u64, 16] = [0, 16, 1, 2, 18, 7, 17, 19, 23, 5, 3, 6, 4, 20, 21, 22]
 
 fn begin(key: Inline[Simd[u32, 4], 2], flags: u32) -> Hasher noalloc {
-    Hasher(
-        key,
-        flags,
-        cv: key,
-        pending: [0; 64],
-        used: 0,
-        block: 0,
-        chunk: 0,
-        depth: 0,
-        stack: [[simd.splat(0); 2]; 54],
-    )
+    One(Open(key, flags, cv: key, pending: [0; 64], used: 0, block: 0))
 }
 
 /// Start an unkeyed hash. Alloc: none. Cost: O(1).
 pub fn init() -> Hasher noalloc {
-    begin(pair(IV), 0)
+    let key: Inline[
+        Simd[u32, 4],
+        2,
+    ] = [
+        simd.from([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a]),
+        simd.from([0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]),
+    ]
+    One(Open(key, flags: 0, cv: key, pending: [0; 64], used: 0, block: 0))
 }
 
 /// Start a keyed hash. Alloc: none. Cost: O(1).
@@ -100,72 +104,121 @@ pub fn hash(input: Bytes) -> Inline[u8, 32] noalloc {
 /// Append `input`. Alloc: none; retains no input view. Cost: O(len input).
 pub fn update(mut h: Hasher, input: Bytes) noalloc {
     let n = list.len(input)
-    if h.used > 0 && n <= 64 - h.used {
-        fill(mut h.pending, h.used, input)
-        h.used += n
-        return
-    }
-    let mut at = 0u64
-    let open = h.block * 64 + h.used
-    if open > 0 {
-        at = order.min(n, CHUNK - open)
-        absorb(mut h, input, 0, at)
-        if at == n {
+    if let One(mut o) = h {
+        if n <= 64 - o.used {
+            fill(mut o.pending, o.used, input)
+            o.used += n
             return
         }
-        let cv = chain(tip(h), 0)
-        push(mut h, cv, h.chunk)
-        h.chunk += 1
-        h.cv = h.key
-        h.pending = [0; 64]
-        h.used = 0
-        h.block = 0
-    }
-    while n - at > CHUNK limit n / CHUNK {
-        let high: u64 = int.widen(int.leading_zeros((n - at) / CHUNK))
-        let mut size = order.min(SPAN, 1 << (63 - high))
-        if h.chunk != 0 {
-            let low: u64 = int.widen(int.trailing_zeros(h.chunk))
-            size = order.min(size, 1 << low)
+        let open = o.block * 64 + o.used
+        if n <= CHUNK - open {
+            absorb(mut o, input, 0, n, 0)
+            return
         }
-        if size == 1 {
-            let mut cv = h.key
-            blocks(mut cv, input, at, 0, 16, h.chunk, h.flags)
-            push(mut h, cv, h.chunk)
-        } else {
-            let mut left = h.key
-            let mut right = h.key
-            subtree(mut left, mut right, input, at, h.chunk, size, h.flags)
-            push(mut h, left, h.chunk)
-            push(mut h, right, h.chunk + size / 2)
-        }
-        h.chunk += size
-        at += size * CHUNK
     }
-    if at < n {
-        absorb(mut h, input, at, n)
-        settle(mut h, h.chunk)
+    if let One(o) = h {
+        h = Tree(Full(open: o, chunk: 0, depth: 0, stack: [[simd.splat(0); 2]; 54]))
+    }
+    if let Tree(mut t) = h {
+        if t.open.used > 0 && n <= 64 - t.open.used {
+            fill(mut t.open.pending, t.open.used, input)
+            t.open.used += n
+            return
+        }
+        let mut at = 0u64
+        let open = t.open.block * 64 + t.open.used
+        if open > 0 {
+            at = order.min(n, CHUNK - open)
+            absorb(mut t.open, input, 0, at, t.chunk)
+            if at == n {
+                return
+            }
+            let cv = chain(tip_open(t.open, t.chunk), 0)
+            push(mut t, cv, t.chunk)
+            t.chunk += 1
+            t.open.cv = t.open.key
+            t.open.used = 0
+            t.open.block = 0
+        }
+        while n - at > CHUNK limit n / CHUNK {
+            let high: u64 = int.widen(int.leading_zeros((n - at) / CHUNK))
+            let mut size = order.min(SPAN, 1 << (63 - high))
+            if t.chunk != 0 {
+                let low: u64 = int.widen(int.trailing_zeros(t.chunk))
+                size = order.min(size, 1 << low)
+            }
+            if size == 1 {
+                let mut cv = t.open.key
+                blocks(mut cv, input, at, 0, 16, t.chunk, t.open.flags)
+                push(mut t, cv, t.chunk)
+            } else {
+                let mut left = t.open.key
+                let mut right = t.open.key
+                subtree(mut left, mut right, input, at, t.chunk, size, t.open.flags)
+                push(mut t, left, t.chunk)
+                push(mut t, right, t.chunk + size / 2)
+            }
+            t.chunk += size
+            at += size * CHUNK
+        }
+        if at < n {
+            absorb(mut t.open, input, at, n, t.chunk)
+            settle(mut t, t.chunk)
+        }
     }
 }
 
 /// The 32-byte hash of what was appended; `h` may take more input after.
 /// Alloc: none. Cost: O(1).
 pub fn finalize(h: Hasher) -> Inline[u8, 32] noalloc {
-    let rows = output(root(h), ROOT)
-    let mut out: Inline[u8, 32] = [0; 32]
-    for i in 0 .. 2u64 {
-        let row: Simd[u8, 16] = simd.cast(rows[i])
-        inline.set_lanes(mut out, i * 16, row)
+    let rows = match h {
+        One(o) => compress_open(o, ROOT)
+        Tree(t) => output(root_tree(t), ROOT)
     }
+    let mut out: Inline[u8, 32] = [0; 32]
+    let r0: Simd[u8, 16] = simd.cast(rows[0])
+    let r1: Simd[u8, 16] = simd.cast(rows[1])
+    inline.set_lanes(mut out, 0, r0)
+    inline.set_lanes(mut out, 16, r1)
     out
 }
 
 /// Overwrite all of `out` with the extended output from byte `seek` on; `h` may
 /// take more input after. Alloc: none. Cost: O(len out).
 pub fn finalize_seek(h: Hasher, seek: u64, mut out: Bytes) noalloc {
+    let n = list.len(out)
+    if n == 0 {
+        return
+    }
+    if seek == 0 && n <= 64 {
+        let rows = match h {
+            One(o) => compress_open(o, ROOT)
+            Tree(t) => output(root_tree(t), ROOT)
+        }
+        if n == 32 {
+            let r0: Simd[u8, 16] = simd.cast(rows[0])
+            let r1: Simd[u8, 16] = simd.cast(rows[1])
+            list.set_lanes(mut out, 0, r0)
+            list.set_lanes(mut out, 16, r1)
+            return
+        }
+        if n == 64 {
+            for i in 0 .. 4u64 {
+                let row: Simd[u8, 16] = simd.cast(rows[i])
+                list.set_lanes(mut out, i * 16, row)
+            }
+            return
+        }
+        let mut octets: Inline[u8, 64] = [0; 64]
+        for i in 0 .. 4u64 {
+            let row: Simd[u8, 16] = simd.cast(rows[i])
+            inline.set_lanes(mut octets, i * 16, row)
+        }
+        list.copy_from_slice(mut out, 0, list.slice(inline.as_list(octets), 0, n))
+        return
+    }
     let mut node = root(h)
     node.counter = seek / 64
-    let n = list.len(out)
     let mut skip = seek % 64
     let mut at = 0u64
     while at < n limit n {
@@ -200,34 +253,41 @@ pub fn finalize_seek(h: Hasher, seek: u64, mut out: Bytes) noalloc {
 
 // Appends input[lo,hi) to the open chunk, which has room for it. The chunk's
 // last block stays pending even when full.
-fn absorb(mut h: Hasher, input: Bytes, lo: u64, hi: u64) noalloc {
+fn absorb(mut o: Open, input: Bytes, lo: u64, hi: u64, chunk: u64) noalloc {
     let mut at = lo
-    if h.used > 0 {
-        let part = order.min(hi - lo, 64 - h.used)
-        fill(mut h.pending, h.used, list.slice(input, lo, lo + part))
-        h.used += part
+    if o.used > 0 {
+        let part = order.min(hi - lo, 64 - o.used)
+        fill(mut o.pending, o.used, list.slice(input, lo, lo + part))
+        o.used += part
         at += part
         if at == hi {
             return
         }
-        let start = if h.block == 0 {
+        let start = if o.block == 0 {
             CHUNK_START
         } else {
             0
         }
-        let rows = compress(h.cv, rows4(h.pending), h.chunk, 64, h.flags | start)
-        h.cv = [rows[0], rows[1]]
-        h.block += 1
-        h.pending = [0; 64]
+        let r0: Simd[u8, 16] = inline.lanes(o.pending, 0)
+        let r1: Simd[u8, 16] = inline.lanes(o.pending, 16)
+        let r2: Simd[u8, 16] = inline.lanes(o.pending, 32)
+        let r3: Simd[u8, 16] = inline.lanes(o.pending, 48)
+        let m: Inline[
+            Simd[u32, 4],
+            4,
+        ] = [simd.cast(r0), simd.cast(r1), simd.cast(r2), simd.cast(r3)]
+        let rows = compress(o.cv, m, chunk, 64, o.flags | start)
+        o.cv = [rows[0], rows[1]]
+        o.block += 1
     }
     let whole = (hi - at - 1) / 64
     if whole > 0 {
-        blocks(mut h.cv, input, at, h.block, whole, h.chunk, h.flags)
-        h.block += whole
+        blocks(mut o.cv, input, at, o.block, whole, chunk, o.flags)
+        o.block += whole
         at += whole * 64
     }
-    h.used = hi - at
-    fill(mut h.pending, 0, list.slice(input, at, hi))
+    o.used = hi - at
+    fill(mut o.pending, 0, list.slice(input, at, hi))
 }
 
 // Puts `b`, at most what the open block lacks, at `used` in it. Two moves that
@@ -263,22 +323,22 @@ fn fill(mut pending: Inline[u8, 64], used: u64, b: Bytes) noalloc {
 
 // Joins complete subtrees until the stack holds one value per set bit of
 // `chunks`, the number of chunks it covers.
-fn settle(mut h: Hasher, chunks: u64) noalloc {
+fn settle(mut t: Full, chunks: u64) noalloc {
     let keep: u64 = int.widen(int.count_ones(chunks))
-    while h.depth > keep limit 54 {
-        h.depth -= 1
-        h.stack[
-            h.depth - 1
-        ] = chain(join(h.key, h.flags, h.stack[h.depth - 1], h.stack[h.depth]), 0)
+    while t.depth > keep limit 54 {
+        t.depth -= 1
+        t.stack[
+            t.depth - 1
+        ] = chain(join(t.open.key, t.open.flags, t.stack[t.depth - 1], t.stack[t.depth]), 0)
     }
 }
 
 // Appends the value of a subtree that follows `before` whole chunks. Joining it
 // waits for more input, as it may be the root's child.
-fn push(mut h: Hasher, cv: Inline[Simd[u32, 4], 2], before: u64) noalloc {
-    settle(mut h, before)
-    h.stack[h.depth] = cv
-    h.depth += 1
+fn push(mut t: Full, cv: Inline[Simd[u32, 4], 2], before: u64) noalloc {
+    settle(mut t, before)
+    t.stack[t.depth] = cv
+    t.depth += 1
 }
 
 fn join(
@@ -291,36 +351,72 @@ fn join(
     Node(cv: key, words, counter: 0, len: 64, flags: flags | PARENT)
 }
 
+fn block_words(pending: Inline[u8, 64], used: u64) -> Inline[Simd[u32, 4], 4] noalloc {
+    if used == 64 {
+        return rows4(pending)
+    }
+    let mut buf: Inline[u8, 64] = [0; 64]
+    if used > 0 {
+        fill(mut buf, 0, list.slice(inline.as_list(pending), 0, used))
+    }
+    rows4(buf)
+}
+
+fn compress_open(o: Open, extra: u32) -> Inline[Simd[u32, 4], 4] noalloc {
+    let start = if o.block == 0 {
+        CHUNK_START
+    } else {
+        0
+    }
+    if o.used == 64 {
+        let r0: Simd[u8, 16] = inline.lanes(o.pending, 0)
+        let r1: Simd[u8, 16] = inline.lanes(o.pending, 16)
+        let r2: Simd[u8, 16] = inline.lanes(o.pending, 32)
+        let r3: Simd[u8, 16] = inline.lanes(o.pending, 48)
+        let m: Inline[
+            Simd[u32, 4],
+            4,
+        ] = [simd.cast(r0), simd.cast(r1), simd.cast(r2), simd.cast(r3)]
+        return compress(o.cv, m, 0, 64, o.flags | start | CHUNK_END | extra)
+    }
+    let m = block_words(o.pending, o.used)
+    compress(o.cv, m, 0, int.truncate(o.used), o.flags | start | CHUNK_END | extra)
+}
+
 // The open chunk's last block.
-fn tip(h: Hasher) -> Node noalloc {
-    let start = if h.block == 0 {
+fn tip_open(o: Open, chunk: u64) -> Node noalloc {
+    let start = if o.block == 0 {
         CHUNK_START
     } else {
         0
     }
     Node(
-        cv: h.cv,
-        words: rows4(h.pending),
-        counter: h.chunk,
-        len: int.truncate(h.used),
-        flags: h.flags | start | CHUNK_END,
+        cv: o.cv,
+        words: block_words(o.pending, o.used),
+        counter: chunk,
+        len: int.truncate(o.used),
+        flags: o.flags | start | CHUNK_END,
     )
 }
 
-fn root(h: Hasher) -> Node noalloc {
-    if h.depth == 0 {
-        return tip(h)
-    }
-    let mut depth = h.depth
-    let mut node = tip(h)
-    if h.used == 0 {
+fn root_tree(t: Full) -> Node noalloc {
+    let mut depth = t.depth
+    let mut node = tip_open(t.open, t.chunk)
+    if t.open.used == 0 {
         depth -= 2
-        node = join(h.key, h.flags, h.stack[depth], h.stack[depth + 1])
+        node = join(t.open.key, t.open.flags, t.stack[depth], t.stack[depth + 1])
     }
     for i in 0 .. depth {
-        node = join(h.key, h.flags, h.stack[depth - 1 - i], chain(node, 0))
+        node = join(t.open.key, t.open.flags, t.stack[depth - 1 - i], chain(node, 0))
     }
     node
+}
+
+fn root(h: Hasher) -> Node noalloc {
+    match h {
+        One(o) => tip_open(o, 0)
+        Tree(t) => root_tree(t)
+    }
 }
 
 fn rows4(block: Inline[u8, 64]) -> Inline[Simd[u32, 4], 4] noalloc {
@@ -362,11 +458,15 @@ fn blocks(
     flags: u32,
 ) noalloc {
     for i in first .. first + count {
-        let mut m: Inline[Simd[u32, 4], 4] = [simd.splat(0); 4]
-        for j in 0 .. 4u64 {
-            let row: Simd[u8, 16] = list.lanes(input, at + (i - first) * 64 + j * 16)
-            m[j] = simd.cast(row)
-        }
+        let blk = list.slice(input, at + (i - first) * 64, at + (i - first) * 64 + 64)
+        let r0: Simd[u8, 16] = list.lanes(blk, 0)
+        let r1: Simd[u8, 16] = list.lanes(blk, 16)
+        let r2: Simd[u8, 16] = list.lanes(blk, 32)
+        let r3: Simd[u8, 16] = list.lanes(blk, 48)
+        let m: Inline[
+            Simd[u32, 4],
+            4,
+        ] = [simd.cast(r0), simd.cast(r1), simd.cast(r2), simd.cast(r3)]
         let start = if i == 0 {
             CHUNK_START
         } else {
