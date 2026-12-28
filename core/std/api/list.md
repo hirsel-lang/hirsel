@@ -112,6 +112,9 @@ callback runs. `map` cannot collect views. `try_map` stops at the first
 callback. Scoped callbacks cannot wait. Use a `for` loop for waiting
 calls.
 
+Core's `list.append` copies plain elements. `list.append_owned(mut xs, take ys)` moves any
+elements, such as strings, to the end of `xs` in order, and grows `xs` at most once.
+
 `list.retain` keeps matching elements in order without allocating. It cleans
 removed elements after the last predicate call. A failing predicate leaves
 every original element in the list exactly once, in unspecified order. The
