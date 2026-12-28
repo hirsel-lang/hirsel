@@ -1545,7 +1545,7 @@ configuration.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--approve DIGEST] [--driver-provider PATH] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--link] [--no-reload] [--state DIR] [--fresh] [--approve DIGEST] [--driver-provider PATH] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
@@ -1610,8 +1610,9 @@ hirsel call --url "$URL" --set cli.call_timeout_ms=60000 -- "$ENTRY"
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--store DIR` | use this existing or new store directory; dev never deletes it | the current dev-owned generation |
-| `--fresh` | start a new dev-owned store generation; refused with `--store` | off |
+| `--state DIR` | keep the session under `DIR/.hirsel-session` | the App state directory in the workspace |
+| `--listen IP:PORT` | bind the first selected Place to this address | loopback, reusing the last port if present |
+| `--fresh` | start a new dev-owned store generation | off |
 | `--json` | one v2 [`StreamRecord`](cli.md#machine-output) per line on stdout, and nothing else there | off |
 
 At a project or workspace root, [`app.hirsel`](app.md#app-2-discovery-and-selection) declares
@@ -1738,7 +1739,7 @@ admits the page dev serves. A member runs in its
 package directory, wherever `hirsel dev` was started, unless
 [`app.workdir`](app.md#app-1-one-value-in-ordinary-hirsel) names another directory relative
 to the workspace root; its relative directory grants resolve there.
-Explicit `--link` and `--store` apply to a single selected Place.
+Explicit `--link` applies to a single selected Place.
 
 Each member has its own compiler and watcher. Dev builds a Place module for its pack host
 or an executable for a dedicated process. A plain member is ready when its process starts and is still
@@ -1811,27 +1812,11 @@ nondefault allowance, an HTTP-binding change, a slot-schema change and a backend
 Dev never treats `Describe.digest` (the executable digest) or `Status.release` (the exported
 list's digest) as the identity.
 
-**The dev directory** is `.hirsel-dev/` in `SERVER`. It and every directory dev makes under it,
-App homes included, are owner-only (`0700`). They hold Store data, the developer's class
-approval record and captured wire calls, and `hirsel dev trace` refuses a `.hirsel-dev` that
-another user can read:
-
-| Path | Content |
-|---|---|
-| `dev.lock` | `flock` held by the running loop for this package |
-| `stores/<G>/` | dev-owned store generations. `<G>` is a decimal dev creates with `mkdir` and never reuses; each holds a `.hirsel-dev-owned` marker written at creation |
-| `stores/current` | a regular file naming the current `<G>`, written by temp file, rename and parent sync |
-| `gen/<N>/place` | Immutable modules or executables. Dev keeps the active artifact and both artifacts of an unresolved activation. |
-| `state.json` | The Store path and identity, the active artifact, and pending activation intent. Dev reopens the Store to prove the winning activation. |
-
-**Per-store supervisor lock.** `dev.lock` excludes only this package's loops, and another
-package's dev can name the same store with `--store`. Dev records its PID in
-`hirsel-dev/<st_dev>-<st_ino>.lock` and locks that file under an absolute `XDG_RUNTIME_DIR`,
-else the host's private per-user runtime directory (`/run/user/<uid>` on Linux, the system's
-per-user temporary directory on macOS), else in `/tmp/hirsel-dev-<uid>/`. Dev also locks a private descriptor of the store directory for its
-whole life so a second dev on the same store refuses even with a different runtime root.
-Other writers are fenced by the store's own `LOCK` and by the install's predecessor check
-(rule 6).
+**The dev directory** holds one App session. See [the state layout](cli.md#a-throwaway-session-for-a-test).
+The supervisor takes the App directory lock and records its process identity
+before handing the lock to the host. A second launcher checks the live process
+before and after taking the lock. Separate state directories can serve the same
+App on separate listeners.
 
 **States.** A **receipt** is the SHA-256 over the canonical list of `(path, content digest)` of
 every input a build read, plus the digest of the compiler executable that served it. The build
@@ -1852,9 +1837,8 @@ during a build yields the receipt of the bytes compiled.
 
 Rules:
 
-1. **Start.** Take `dev.lock`. The store is `--store DIR`, else the generation `stores/current`
-   names, else a new generation; with `--fresh`, always a new one (rule 11). Take the per-store
-   supervisor lock, bind the listener, build and describe. Then start the candidate with a
+1. **Start.** Select the App state directory and take the session lock. For
+   `--fresh`, follow rule 11. Bind the listener, build and describe. Then start the candidate with a
    plain reopen (no selection) through the launcher's child path with the host channel. On an
    empty store that is genesis. A `PlaceOpened` reply proves the store holds this identity and
    writes nothing; dev records the store ID from it. Only a `PlaceCurrent(version, read)` reply
@@ -1987,7 +1971,7 @@ Rules:
     not a symlink; it carries the marker; it is not `stores/current`; its `LOCK` can be taken
     without blocking, so no writer holds it; and it overlaps no source, SDK or compiler
     directory. Removal never deletes a held `LOCK` inode, which would let a second opener lock a
-    new inode beside a live writer. A `--store` directory is never removed.
+    new inode beside a live writer. A `--state` directory is never removed.
 12. **Stop.** Each Place and each compiler worker leads a separate process group.
     Both watch the supervisor for process death. SIGINT, SIGQUIT, SIGHUP,
     SIGTERM or a stop request to the dev supervisor ends the session. Each worker uses
@@ -2080,11 +2064,10 @@ location without source text or paths. An install refusal reports its typed reas
 
 | Case | Text |
 |---|---|
-| another loop holds `dev.lock` | "hirsel dev is already running for <dir> (pid N)" |
+| another loop holds the App directory | "hirsel dev is already running for <dir> (pid N)" |
 | another dev holds the store's supervisor lock | "hirsel dev is already supervising store <dir> (pid N)" |
 | another process holds the store | the store's own `Held` refusal |
-| `--fresh` with `--store` | `--fresh starts a dev-owned store; it cannot be combined with --store` |
-| `--store` or `--sdk`<!-- doc-ref: planned --> overlaps sources, the dev directory, the compiler store or each other | `<dir> overlaps <other>` |
+| `--sdk`<!-- doc-ref: planned --> overlaps sources, the dev directory, the compiler store or each other | `<dir> overlaps <other>` |
 | `--sdk DIR`<!-- doc-ref: planned --> is not absent, empty or owned | `<dir> is not an SDK directory hirsel generated; it holds <first unknown entry>` |
 | the exchange is unsupported | `<dir>: directory exchange is not supported on this filesystem` |
 | `SERVER` has no server entry | the build's refusal |
@@ -2099,9 +2082,7 @@ location without source text or paths. An install refusal reports its typed reas
 - a refused migration keeps OLD serving on OLD's data;
 - the three-way gate: an unchanged executable keeps the child PID, and a backend-only change
   gets a new PID at the same activation version with no install;
-- destructive ownership (release gate): `--fresh --store X` refuses; a supplied store, an old
-  generation that is a symlink, lacks the marker, holds a live `LOCK` or overlaps sources is
-  never removed; a held `LOCK` inode is never unlinked;
+- a second session using the same state is refused while the first is live;
 - the allowance and identity match the runner-emitted vectors, and a nondefault `place.n_place`
   session reports it in `Status.n_place`;
 - fencing: a different writer's install between OLD's exit and NEW's install is refused

@@ -336,8 +336,13 @@ fn running(d: Dir, target: String) -> Option[u64] waits {
 
 /// The refusal of a second session for the App that `parsed` names, while the first one lives.
 fn already_running(d: Dir, parsed: dev_launch_core.DevParsed) -> Option[render.Output] waits {
-    let target = view parsed.target_arg
-    let pid = running(d, clone(target))?
+    let target = option.unwrap_or(clone(parsed.state), clone(parsed.target_arg))
+    let pid = if option.is_some(parsed.state) {
+        let (dir, _, _) = result.ok(prepared_run.readonly_dir(target))?
+        live_edit(dir, secret_runner.SESSION_DIR)?.session.0
+    } else {
+        running(d, clone(target))?
+    }
     Some(dev_launch_core.dev_invalid(
         parsed
             .json, "hirsel dev is already running for \(target) (pid \(pid)); stop it with hirsel dev stop \(target)",
@@ -351,6 +356,15 @@ fn session_at(d: Dir, given: String) -> Result[LiveSession, String] waits {
         "."
     } else {
         clone(given)
+    }
+    if let Ok((dir, _, _)) = prepared_run.readonly_dir(target) {
+        if result.is_ok(std.dir.stat(dir, secret_runner.SESSION_DIR)) {
+            let path = secret_runner.SESSION_DIR
+            let Some(take edit) = live_edit(dir, path) else {
+                return Error("no live dev session")
+            }
+            return Ok(LiveSession(workspace: clone(target), dir, path, edit: take edit))
+        }
     }
     let (workspace, source) = session_place(d, target)?
     let (dir, _, _) = prepared_run.readonly_dir(workspace)
@@ -393,6 +407,35 @@ fn session_at(d: Dir, given: String) -> Result[LiveSession, String] waits {
     Ok(option.unwrap(list.pop(mut others)))
 }
 
+fn session_source(live: LiveSession, key: String) -> Result[String, String] waits {
+    let mut text = ""
+    let why = "cannot read the dev session's source directory"
+    std.file.read_string_bounded(live.dir, mut text, "\(live.path)/dev-source", 32768) ?=> |_| why
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| why
+        Ok(std.json.text_field(doc, key) ?=> |_| why)
+    }
+}
+
+fn remember_source(d: Dir, session: Session, app: app_cli.DevApp) -> Result[(), String] waits {
+    let workspace = absolute(app.secrets.workspace)?
+    let mut issuer = ""
+    for place in app.places {
+        let path = place_dir(app, place)
+        if regular_file(d, app_cli.app_join_rel(path, dev_launch_core.DEV_ISSUER_KEY_FILE)) {
+            if issuer != "" {
+                issuer = ""
+                break
+            }
+            issuer = absolute(path)?
+        }
+    }
+    let text = "{\"workspace\":\(std.json.quote(workspace)),\"issuer\":\(std.json.quote(issuer))}"
+    std.file.replace(session.root, "dev-source", string.as_bytes(text))
+        ?=> |_| "cannot record the dev session's source directory"
+    Ok(())
+}
+
 fn files_digest(workspace: Dir, files: List[String]) -> String waits {
     let snap = watch_cli.build_snapshot(workspace, files, watch_dirs(files), map.new())
     std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(snap), 0, 32))
@@ -400,10 +443,20 @@ fn files_digest(workspace: Dir, files: List[String]) -> String waits {
 
 /// Waits until the session has settled the contents the watched files have now.
 fn settled_edit(d: Dir, target: String) -> Result[watch_cli.DevEdit, String] waits {
-    let LiveSession(dir: workspace, path, ..) = session_at(d, target)?
+    let live = session_at(d, target)?
+    let workspace = if live.path == secret_runner.SESSION_DIR {
+        let source = session_source(live, "workspace")?
+        let (opened, _, _) = prepared_run.readonly_dir(source) ?=> |_| "cannot open \(source)"
+        opened
+    } else {
+        live.dir
+    }
     let mut chosen: Option[(List[String], String)] = None
     loop {
-        let Some(take now) = live_edit(workspace, path) else {
+        let Some(take now) = live_edit(live.dir, live.path) else {
+            return Error("the dev session ended before the edit settled")
+        }
+        if now.session != live.edit.session {
             return Error("the dev session ended before the edit settled")
         }
         if let Some((files, wanted)) = view chosen {
@@ -462,10 +515,7 @@ fn stop_session(d: Dir, target: String) -> Result[(), String] waits {
     let live = session_at(d, target)?
     let (pid, started) = live.edit.session
     let state = app_cli.app_join_rel(live.workspace, live.path)
-    let Some((base, below)) = prepared_run.writable_place(d, state)? else {
-        return Error("cannot write in \(state); run hirsel dev stop in the session's directory")
-    }
-    let root = std.dir.narrow(base, below) ?=> |_| "cannot open \(state)"
+    let root = prepared_run.writable_dir(app_cli.whole_path(state)?) ?=> |_| "cannot open \(state)"
     std.file.replace(root, DEV_STOP, string.as_bytes(stop_request(live.edit.session)))
         ?=> |_| "cannot write \(state)/\(DEV_STOP)"
     while process("\(pid)") == Some((pid, started)) {
@@ -652,7 +702,7 @@ fn compile_step(
         json: parsed.json,
         out,
         err,
-        root: "",
+        root: d,
         state: "",
         address: "",
         addresses: map.new(),
@@ -722,8 +772,7 @@ type Session {
     json: bool,
     out: Stdout,
     err: Stderr,
-    // The App's state directory, from the working directory and from the root.
-    root: String,
+    root: Dir,
     state: String,
     // The first Place's address, or "" when the App has none, and the address of each Place by key.
     // The Place's own listener holds it: the host's front edge routes names, and an IP is none.
@@ -854,18 +903,15 @@ fn record_edit(
         message: clone(message),
     )
     let text = watch_cli.dev_edit_text(edit)
-    let written = match std.dir.narrow(d, session.root) {
-        Ok(root) => result.is_ok(std.file.replace(root, DEV_EDIT, string.as_bytes(text))),
-        Error(_) => false,
-    }
-    if !written {
-        dev_problem(session, "cannot write \(session.root)/\(DEV_EDIT)")?
+    if let Error(_) = std.file.replace(session.root, DEV_EDIT, string.as_bytes(text)) {
+        dev_problem(session, "cannot write \(session.state)/\(DEV_EDIT)")?
+        return Error(Exit(status: 1))
     }
     Ok(())
 }
 
-fn address_path(session: Session, key: String) -> String {
-    "\(session.root)/members/\(hex_id(key))"
+fn address_path(key: String) -> String {
+    "members/\(hex_id(key))"
 }
 
 fn write_addresses(
@@ -874,13 +920,13 @@ fn write_addresses(
     places: List[app_cli.DevPlace],
     id: String,
 ) -> Result[(), String] waits {
-    let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
+    let root = session.root
     let (pid, _) = option.unwrap_or(process("self"), (0, 0))
     match prepared_run.private_dir(root, "members") {
         Ok(()) | Error(Exists) => {},
         Error(
             NotFound | Denied | Closed | Other(..) | NoSpace,
-        ) => return Error("cannot create \(session.root)/members"),
+        ) => return Error("cannot create \(session.state)/members"),
     }
     for place in places {
         let at = "members/\(hex_id(place.key))"
@@ -888,12 +934,12 @@ fn write_addresses(
             Ok(()) | Error(Exists) => {},
             Error(
                 NotFound | Denied | Closed | Other(..) | NoSpace,
-            ) => return Error("cannot create \(session.root)/\(at)"),
+            ) => return Error("cannot create \(session.state)/\(at)"),
         }
-        let dir = host.open_dir(root, at) ?=> |_| "cannot open \(session.root)/\(at)"
+        let dir = host.open_dir(root, at) ?=> |_| "cannot open \(session.state)/\(at)"
         let text = "{\"place\":\(std.json.quote(place.key)),\"public\":\"\(place_address(session, place.key))\",\"link\":null,\"edges\":{},\"session\":\"\(id)\",\"pid\":\(pid)}\n"
         std.file.replace(dir, "addresses.json", string.as_bytes(text))
-            ?=> |_| "cannot write \(session.root)/\(at)/addresses.json"
+            ?=> |_| "cannot write \(session.state)/\(at)/addresses.json"
     }
     Ok(())
 }
@@ -904,26 +950,26 @@ fn place_address(session: Session, key: String) -> String {
 
 fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) waits {
     for place in places {
-        let _ = std.file.remove(d, "\(address_path(session, place.key))/addresses.json")
+        let _ = std.file.remove(session.root, "\(address_path(place.key))/addresses.json")
     }
     for name in [DEV_EDIT, DEV_STOP] {
-        let _ = std.file.remove(d, "\(session.root)/\(name)")
+        let _ = std.file.remove(session.root, name)
     }
 }
 
-fn dev_ports(d: Dir, root: String) -> Map[String, u64] waits {
+fn dev_ports(d: Dir) -> Map[String, u64] waits {
     let mut text = ""
-    if let Error(_) = std.file.read_string_bounded(d, mut text, "\(root)/\(DEV_RECORD)", 1048576) {
+    if let Error(_) = std.file.read_string_bounded(d, mut text, DEV_RECORD, 1048576) {
         return map.new()
     }
     release_input.dev_ports(text)
 }
 
 fn record_addresses(d: Dir, session: Session) -> Result[(), String] waits {
-    let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
+    let root = session.root
     let text = release_input.dev_record(session.addresses)
     std.file.replace(root, DEV_RECORD, string.as_bytes(text))
-        ?=> |_| "cannot write \(session.root)/\(DEV_RECORD)"
+        ?=> |_| "cannot write \(session.state)/\(DEV_RECORD)"
     Ok(())
 }
 
@@ -1000,14 +1046,14 @@ fn session_members(
         )
     }
     if !map.is_empty(app.assembly.contents) || !map.is_empty(app.assembly.records) {
-        let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
+        let root = session.root
         match prepared_run.private_dir(root, "objects") {
             Ok(()) | Error(Exists) => {},
             Error(
                 NotFound | Denied | Closed | Other(..) | NoSpace,
-            ) => return Error("cannot create \(session.root)/objects"),
+            ) => return Error("cannot create \(session.state)/objects"),
         }
-        let objects = std.dir.narrow(root, "objects") ?=> |_| "cannot open \(session.root)/objects"
+        let objects = std.dir.narrow(root, "objects") ?=> |_| "cannot open \(session.state)/objects"
         dev_launch_core.install_packages(objects, app.assembly)?
     }
     Ok(take members)
@@ -1846,10 +1892,41 @@ fn start_entry(
 }
 
 fn absolute(relative: String) -> Result[String, String] waits {
+    if string.starts_with(relative, "/") {
+        return Ok(clone(relative))
+    }
     let Some(cwd) = generation_platform.working_directory()? else {
         return Error("this launcher cannot name the working directory")
     }
     Ok(app_cli.app_join_rel(cwd, relative))
+}
+
+fn session_directory(given: String) -> Result[(Dir, String), String] waits {
+    let path = app_cli.whole_path(given)?
+    let mut parent = clone(path)
+    loop {
+        match prepared_run.writable_dir(parent) {
+            Ok(dir) => {
+                if parent == path {
+                    return Ok((dir, take path))
+                }
+                let start = if parent == "/" {
+                    1u64
+                } else {
+                    string.byte_len(parent) + 1
+                }
+                let relative = string.slice(path, start, string.byte_len(path))
+                let made = std.dir.create_dir_all(dir, relative) ?=> |_| "cannot create \(path)"
+                return Ok((made, take path))
+            },
+            Error(NotFound) if parent != "/" => {
+                parent = app_cli.app_parent_dir(parent)
+            },
+            Error(
+                NotFound | Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error("cannot open --state \(given)"),
+        }
+    }
 }
 
 fn refusal(parsed: dev_launch_core.DevParsed, app: app_cli.DevApp) -> Option[String] {
@@ -2059,6 +2136,13 @@ fn serve_app(
             app = take now
         },
     }
+    let store = match view parsed.state {
+        None => None,
+        Some(path) => match session_directory(path) {
+            Ok(take opened) => Some(take opened),
+            Error(why) => return Ok(blocked(why)),
+        },
+    }
     // Of two sessions that start at once, the one that takes the App's lock records itself before
     // it frees the lock, and the other one then finds that record.
     let mut taken: Option[(String, Bytes, HostFile)] = None
@@ -2066,7 +2150,7 @@ fn serve_app(
         if let Some(take refused) = already_running(d, parsed) {
             return Ok(take refused)
         }
-        match secret_runner.app_session(d, app.secrets) {
+        match secret_runner.app_session(d, app.secrets, store) {
             Ok(take found) => {
                 taken = take found
             },
@@ -2078,13 +2162,24 @@ fn serve_app(
         prepared_run.pause_ms(100)
     }
     let Some((root, take rights, take lock)) = take taken else {
+        if let Some(path) = parsed.state {
+            return Ok(blocked("dev state \(path) is locked by another session"))
+        }
         return Ok(blocked(secret_runner.catalog_locked(app.secrets)))
     }
     if let Some(take refused) = already_running(d, parsed) {
         return Ok(take refused)
     }
     let mut sealed = take rights
-    let recorded = dev_ports(d, root)
+    let dir = match view store {
+        Some((base, _)) => std.dir.narrow(base, secret_runner.SESSION_DIR),
+        None => std.dir.narrow(d, root),
+    }
+    let Ok(dir) = dir else {
+        secret_crypto.zero_bytes(mut sealed)
+        return Ok(blocked("cannot open the dev session directory"))
+    }
+    let recorded = dev_ports(dir)
     let mut ports: List[u64] = []
     let mut addresses: Map[String, String] = map.new()
     let serves = !list.is_empty(app.places)
@@ -2108,7 +2203,12 @@ fn serve_app(
         }
         list.push(mut ports, port)
         if i < list.len(app.places) {
-            map.insert(mut addresses, clone(app.places[i].key), "127.0.0.1:\(port)")
+            let ip = if i == 0 {
+                clone(parsed.listen)
+            } else {
+                "127.0.0.1"
+            }
+            map.insert(mut addresses, clone(app.places[i].key), "\(ip):\(port)")
         }
     }
     let state = match absolute(root) {
@@ -2135,10 +2235,10 @@ fn serve_app(
         json: parsed.json,
         out,
         err,
-        root: take root,
+        root: dir,
         state: take state,
         address: if serves {
-            "127.0.0.1:\(ports[0])"
+            "\(parsed.listen):\(ports[0])"
         } else {
             ""
         },
@@ -2150,6 +2250,12 @@ fn serve_app(
         again: step_words(ask),
     )
     let places = clone(app.places)
+    if option.is_some(store) {
+        if let Error(why) = remember_source(d, session, app) {
+            secret_crypto.zero_bytes(mut sealed)
+            return Ok(blocked(why))
+        }
+    }
     // From here on `hirsel dev stop` and a second `hirsel dev` find this session.
     record_edit(d, session, app, watched(app, starter_places(d, app)), None, DevBuilding, "")?
     let _ = host.close(take lock)

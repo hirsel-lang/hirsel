@@ -3483,7 +3483,7 @@ unless `--json` is given.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--approve DIGEST] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach CONSUMER/SLOT=ADDRESS] [--disconnected] [--listen IP:PORT \| --port PORT] [--state DIR] [--fresh] [--link] [--no-reload] [--approve DIGEST] [--driver-provider PATH] [--json] [-- ARGS...]` | Runs the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. It refuses a selected member with a pinned class, whose recipe only a release can carry. What the App asks for is [approved](#approving-what-an-app-asks-for) before anything starts. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
@@ -3549,11 +3549,31 @@ A registration that declares a view no session could serve fails the edit before
 
 A view whose declared `bytes` allowance A exceeds the publisher's staging bound S (derived from [`place.publisher_bytes`](../operator-settings.md#place-publisher-bytes) after slot binding and the outcome reserve, optionally capped by [`place.publisher_staging_bytes`](../operator-settings.md#place-publisher-staging-bytes)) fails the start when the Place opens (RUNNER-SPEC §1.1 "Unfunded views"). `hirsel serve` prints `Place publisher grant: view D declares a A B allowance but place.publisher_bytes leaves its queries S B of staging; raise place.publisher_bytes by at least (A - S) B or lower the view's bytes`.
 
+### A throwaway session for a test
+
+Give each test its own directory. `hirsel dev APP --state DIR --listen 127.0.0.1:0 --json -- ARGS...`
+uses `DIR/.hirsel-session` as its Fleet state directory. It creates the directory
+if needed. A second directory can run the same App at the same time. Reusing the
+first directory after stopping resumes its Stores and Catalog. Without `--state`,
+the state directory is `.hirsel-dev/apps/ID` under the App workspace, where
+`ID` is the first 16 bytes of the SHA-256 digest of the App key in hex.
+
+The state directory holds the Catalog in `catalog/`, the Fleet's Stores and
+objects, and each Place's `members/ID/addresses.json` while the session runs.
+Member IDs use the same digest rule with the Place key. `dev-release` keeps
+the previous ports. `dev-edit` names the running process and the last edit.
+`dev-stop` requests a stop of that process. In a test directory, `dev-source`
+records the source workspace for `wait` and the starter directory for `token`.
+The starter's issuer key stays with its source.
+
+Pass the same `DIR` to `hirsel status DIR --context dev --ready --json`,
+`hirsel dev wait DIR --json`, `hirsel dev token DIR` and `hirsel dev stop DIR --json`.
+A token needs one selected local issuer. Keep the token out of test logs.
+After stop succeeds the runner can remove its test directory.
+
 The [`place.n_place`](../launch-settings.md#place-n-place) setting binds at session start. The session uses this allowance for describe, install and
 serve. The local Catalog assigns the Place a streamed Store on `local_bucket`, with
-`objects-cache=0`. `--fresh` starts a new dev-owned store generation. `--store DIR`
-keeps the local Fleet state under `DIR/fleet` and takes exclusive ownership of `DIR`
-for the session. A Directory Store from an earlier toolchain is refused. A Place that
+`objects-cache=0`. A Directory Store from an earlier toolchain is refused. A Place that
 can run both locally and under a Catalog uses `runner.group_store_target` to open
 the Store selected by its launch. The build
 options remain fixed for each session. The session uses the defaults of the
