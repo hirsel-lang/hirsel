@@ -228,7 +228,7 @@ const DATA_TASK_CTX: u64 = 96
 
 const DATA_FIBER_CURRENT: u64 = DATA_TASK_CTX + TASK_REC_BYTES
 
-const DATA_ROOT_ACCOUNT: u64 = DATA_FIBER_CURRENT + 24
+const DATA_ROOT_ACCOUNT: u64 = DATA_FIBER_CURRENT + 48
 
 const DATA_STEP_ID: u64 = DATA_ROOT_ACCOUNT + 32
 
@@ -236,7 +236,11 @@ const DATA_TLS: u64 = DATA_STEP_ID + 8
 
 const DATA_WORKERS: u64 = DATA_TLS + 8
 
-const DATA_CORES: u64 = DATA_WORKERS + 8
+const DATA_WORKER_LOCK: u64 = DATA_WORKERS + 8
+
+const DATA_WORKER_WIDTH: u64 = DATA_WORKER_LOCK + 8
+
+const DATA_CORES: u64 = DATA_WORKER_WIDTH + 8
 
 const DATA_STOP: u64 = DATA_CORES + 32
 
@@ -724,6 +728,7 @@ type Win64EntryPlan {
     has_stderr: bool,
     has_net: bool,
     has_tasks: bool,
+    unit_pool: bool,
 }
 
 type Win64DirectFrameLayout {
@@ -11257,6 +11262,23 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
 
     let mut grant_fail_sites: List[u64] = ir.empty_list()
 
+    let mut cores: Option[u64] = None
+    for i in 0u64 .. arg_count {
+        if let EntryCores(count) = entry.arg_kinds[i] {
+            cores = Some(count)
+        } else if let EntryArgs | EntryEnv(..) = entry.arg_kinds[i] {
+            let slot = -(int.truncate::[u64, i64](plan.locals_top_offset + (arg_count - i) * 8))
+            emit_mov_imm64(mut code, machine.RAX, 0)
+            emit_store_rbp(mut code, slot, machine.RAX)
+        }
+    }
+    if entry.unit_pool || option.is_some(cores) {
+        emit_mov_imm64(mut code, machine.RCX, option.unwrap_or(cores, 0))
+        emit_direct_call_fn(mut code, mut relocs, FN_CORES_INIT)
+        emit_test_rr(mut code, machine.RAX, machine.RAX)
+        ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_E))
+    }
+
     // Prepare entry arguments into local slots first so nested calls cannot clobber them.
     for i in 0u64 .. arg_count {
         let slot_disp: i64 = -(
@@ -11271,6 +11293,8 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_mov_imm64(mut code, machine.RCX, 0)
                 emit_mov_imm64(mut code, machine.RDX, 0)
                 emit_direct_call_fn(mut code, mut relocs, FN_ARG_TEXT)
+                emit_test_rr(mut code, machine.RDX, machine.RDX)
+                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_NE))
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
             EntryTestStack => {
@@ -11287,11 +11311,8 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_mov_imm64(mut code, machine.RAX, 0)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
-            EntryCores(count) => {
-                emit_mov_imm64(mut code, machine.RCX, count)
-                emit_direct_call_fn(mut code, mut relocs, FN_CORES_INIT)
-                emit_test_rr(mut code, machine.RAX, machine.RAX)
-                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, CC_E))
+            EntryCores(..) => {
+                emit_direct_lea_data(mut code, mut relocs, machine.RAX, DATA_CORES)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
             EntryProcess => {
@@ -11547,6 +11568,35 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     }
     emit_mov_rr(mut code, machine.R12, machine.RCX)
     emit_direct_call_fn(mut code, mut relocs, FN_TASK_SHUTDOWN)
+    // Entry views can be borrowed by any worker until shutdown has joined them.
+    for i in 0u64 .. arg_count {
+        let slot = -(int.truncate::[u64, i64](plan.locals_top_offset + (arg_count - i) * 8))
+        if let EntryEnv(..) = entry.arg_kinds[i] {
+            emit_load_rbp(mut code, machine.RCX, slot)
+            emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+        } else if let EntryArgs = entry.arg_kinds[i] {
+            emit_load_rbp(mut code, machine.R13, slot)
+            emit_test_rr(mut code, machine.R13, machine.R13)
+            let absent = emit_jcc_rel32(mut code, CC_E)
+            let pop = list.len(code)
+            emit_load_mem64(mut code, machine.RAX, machine.R13, 8)
+            emit_test_rr(mut code, machine.RAX, machine.RAX)
+            let empty = emit_jcc_rel32(mut code, CC_E)
+            emit_sub_imm32(mut code, machine.RAX, 1)
+            emit_store_mem64(mut code, machine.R13, 8, machine.RAX)
+            emit_shl_imm8(mut code, machine.RAX, 3)
+            emit_load_mem64(mut code, machine.RCX, machine.R13, 0)
+            emit_alu_rr(mut code, OP_ADD, machine.RAX, machine.RCX)
+            emit_load_mem64(mut code, machine.RCX, machine.RAX, 0)
+            emit_direct_call_fn(mut code, mut relocs, FN_FREE_LIST)
+            let back = emit_jmp_rel32(mut code)
+            patch_local_rel32(mut code, back, pop)
+            patch_local_rel32(mut code, empty, list.len(code))
+            emit_mov_rr(mut code, machine.RCX, machine.R13)
+            emit_direct_call_fn(mut code, mut relocs, FN_FREE_LIST)
+            patch_local_rel32(mut code, absent, list.len(code))
+        }
+    }
     emit_mov_rr(mut code, machine.RCX, machine.R12)
     if entry.has_net {
         emit_mov_rr(mut code, machine.R12, machine.RCX)
@@ -12949,6 +12999,7 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
     let clock = check.served_has(c.served, check.ServedClock)
     let supported = (
         cores
+            || c.bindings.unit_pool
             || process
             || clock
             || c.bindings.dir_views
@@ -12956,7 +13007,6 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
             || check.served_has(c.served, check.ServedKeyOps)
             || check.served_has(c.served, check.ServedSleep) && check.entry_takes(c, types.CLOCK)
     )
-        && (!c.bindings.unit_pool || cores)
         && list.is_empty(c.bindings.foreign_modes)
         && list.is_empty(c.bindings.disclosures)
         && !c.fault_runtime
@@ -13298,6 +13348,7 @@ fn plan_win64_entry(
             has_stderr: has_stderr,
             has_net: has_net,
             has_tasks: has_tasks,
+            unit_pool: c.bindings.unit_pool,
         ))
     }
     for i in 0u64 .. list.len(sig.params) {
@@ -13540,6 +13591,7 @@ fn plan_win64_entry(
         has_stderr: has_stderr,
         has_net: has_net,
         has_tasks: has_tasks,
+        unit_pool: c.bindings.unit_pool,
     ))
 }
 
@@ -14035,6 +14087,7 @@ pub fn compile_win64_standalone(
     win_schedule_functions(mut functions)?
     win_packet_functions(mut functions)?
     win_media_functions(mut functions)?
+    ir.push(mut functions, win_task_spawn_unit()?)
     ir.push(mut functions, win_task_reached()?)
     ir.push(mut functions, win_task_region_slot_alloc()?)
     ir.push(mut functions, win_task_region_close()?)
@@ -14272,13 +14325,19 @@ fn win_process_wait() -> Result[Win64DirectFunction, String] {
 fn win_process_live() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin([], 0, 4)?
     let wait = net_label(mut a)
+    let random = net_label(mut a)
     net_load(mut a, machine.RAX, machine.RCX, 56)
     net_branch_imm(mut a, machine.RAX, 28, CC_E, wait)
+    net_branch_imm(mut a, machine.RAX, int.truncate::[u64, i32](HOST_IO_RANDOM), CC_E, random)
     net_imm(mut a, machine.RDX, 1)
+    task_exit(mut a)
+    net_place(mut a, random)
+    net_load(mut a, machine.RCX, machine.RCX, 72)
+    net_call(mut a, FN_HOST_RANDOM)
     task_exit(mut a)
     net_place(mut a, wait)
     net_load(mut a, machine.RDX, machine.RCX, 88)
     net_load(mut a, machine.RCX, machine.RCX, 64)
     net_call(mut a, FN_PROCESS_WAIT)
-    net_finish_status(take a, "live_process_stopped")
+    net_finish_status(take a, "live_io")
 }

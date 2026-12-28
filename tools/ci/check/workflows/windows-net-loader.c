@@ -44,17 +44,18 @@ static int last_error, loopback, narrow_guest, task_guest, exec_guest, smoke, pi
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
-static int served_clock_cores_guest;
+static int served_clock_cores_guest, ambient_guest, ambient_host_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
 static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest, served_tls_guest;
 static int streams_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
-static uint64_t ticks = 1;
+static _Atomic uint64_t ticks = 1;
 
 static WIN uint64_t heap(void) { return 1; }
 static WIN char *command_line(void) {
+    if (ambient_host_guest) return "windows-ambient-host.exe one two";
     return test_guest
         ? (test_failure_guest
             ? "windows-test-suite-fail.exe suite local/main@0/main/second"
@@ -302,7 +303,7 @@ static __attribute__((noinline)) void unstacked(void) {
     CHECK(!left);
 }
 static WIN void *allocate(void *h, int flags, size_t n) {
-    if (cores_guest) check_parallel();
+    if (cores_guest && !ambient_guest) check_parallel();
     unproved_gone();
     lifted();
     unstacked();
@@ -967,7 +968,9 @@ struct fiber {
     void *arg;
 };
 static _Thread_local struct fiber root, *current;
-static unsigned fibers, deleted, switches, sleeps, entropy_draws;
+static _Atomic unsigned fibers, deleted, switches, dispatches;
+static unsigned sleeps, entropy_draws;
+static _Thread_local void *scheduler;
 
 static WIN void *convert_fiber(void *arg) {
     CHECK(!current && !arg);
@@ -995,6 +998,7 @@ static WIN void *create_fiber(size_t size, fiber_entry start, void *arg) {
 static WIN void switch_fiber(struct fiber *next) {
     struct fiber *from = current;
     CHECK(next && next != from && ++switches < (served_tls_guest ? 20000 : 2000));
+    if (scheduler && next == &root) ++dispatches;
     current = next;
     CHECK(swapcontext(&from->context, &next->context) == 0);
     CHECK(current == from);
@@ -1005,9 +1009,8 @@ static WIN void delete_fiber(struct fiber *f) {
     free(f->context.uc_stack.ss_sp);
     free(f);
 }
-// Hold both callbacks at their first guest allocation until the sibling
+// Hold both dedicated callbacks and the ambient callback until the sibling
 // fiber also executes. Neither thread startup nor an idle worker qualifies.
-static _Thread_local void *scheduler;
 static _Thread_local int participated;
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t progress = PTHREAD_COND_INITIALIZER;
@@ -1019,7 +1022,7 @@ static void check_parallel(void) {
     if (scheduler) ++computing;
     else ++sibling;
     CHECK(!pthread_cond_broadcast(&progress));
-    while (computing < 2 || !sibling) CHECK(!pthread_cond_wait(&progress, &gate));
+    while (computing < 3 || !sibling) CHECK(!pthread_cond_wait(&progress, &gate));
     CHECK(!pthread_mutex_unlock(&gate));
 }
 
@@ -1032,7 +1035,7 @@ struct worker_handle {
     pthread_cond_t wake;
 };
 static unsigned joined, events, freed_events, allocated_tls;
-static _Atomic unsigned dispatches;
+static _Atomic unsigned signals;
 static void *run_worker(void *arg) {
     struct worker_handle *h = arg;
     CHECK(h->entry(h->arg) == 0);
@@ -1040,7 +1043,7 @@ static void *run_worker(void *arg) {
 }
 static WIN struct worker_handle *start_worker(void *attr, uint64_t stack, worker entry, void *arg,
                                                unsigned flags, void *id) {
-    CHECK(!attr && !stack && entry && arg && !flags && !id && threads < 2);
+    CHECK(!attr && !stack && entry && arg && !flags && !id && threads < (ambient_guest ? 1 : 3));
     struct worker_handle *h = calloc(1, sizeof *h);
     CHECK(h);
     h->entry = entry;
@@ -1058,7 +1061,8 @@ static WIN struct worker_handle *create_event(void *attr, int manual, int initia
 }
 static WIN int set_event(struct worker_handle *h) {
     CHECK(h && !h->entry && !pthread_mutex_lock(&h->mutex));
-    CHECK(!h->signalled);
+    // Auto-reset events coalesce posts while the worker is already running.
+    ++signals;
     h->signalled = 1;
     CHECK(!pthread_cond_signal(&h->wake) && !pthread_mutex_unlock(&h->mutex));
     return 1;
@@ -1074,7 +1078,6 @@ static WIN int worker_wait(struct worker_handle *h, unsigned ms) {
         while (!h->signalled) CHECK(!pthread_cond_wait(&h->wake, &h->mutex));
         h->signalled = 0;
         CHECK(!pthread_mutex_unlock(&h->mutex));
-        if (scheduler) ++dispatches;
     }
     return 0;
 }
@@ -1084,13 +1087,13 @@ static WIN int worker_close(struct worker_handle *h) {
         CHECK(h->joined);
         ++handles;
     } else {
-        CHECK(!h->signalled && !pthread_cond_destroy(&h->wake) && !pthread_mutex_destroy(&h->mutex));
+        CHECK(!pthread_cond_destroy(&h->wake) && !pthread_mutex_destroy(&h->mutex));
         ++freed_events;
     }
     free(h);
     return 1;
 }
-static WIN unsigned processors(unsigned group) { CHECK(group == 65535); return 2; }
+static WIN unsigned processors(unsigned group) { CHECK(group == 65535); return ambient_guest ? 1 : 2; }
 static WIN unsigned tls_alloc(void) { CHECK(!allocated_tls++); return 0; }
 static WIN int tls_free(unsigned key) { CHECK(!key && allocated_tls-- == 1 && joined == threads); return 1; }
 static WIN void *tls_get(unsigned key) { if (key || !allocated_tls) abort(); return scheduler; }
@@ -1932,12 +1935,20 @@ static WIN void task_finish(unsigned status) {
             printf("Win64 ServedClock + Cores: %u checks, 0 workers, 0 live blocks\n", checks);
             exit(0);
         }
-        CHECK(threads == 2 && joined == threads && handles == threads);
-        CHECK(events == 4 && freed_events == events && !allocated_tls);
-        CHECK(dispatches == 8 && computing == 2 && sibling == 1);
-        CHECK(fibers == 1 && deleted == fibers && !live_blocks);
-        printf("Win64 Cores: %u checks, %u concurrent workers, %u jobs, %u/%u handles closed, "
-               "%u/%u fibers deleted, %u live blocks\n", checks, computing, dispatches - threads,
+        CHECK(threads == (ambient_guest ? 1 : 3) && joined == threads && handles == threads);
+        CHECK(events == 2 * threads && freed_events == events && !allocated_tls);
+        CHECK(dispatches == (ambient_host_guest ? 1 : ambient_guest ? 14 : 7));
+        CHECK(signals == dispatches + 2 * threads);
+        if (ambient_host_guest) {
+            CHECK(installed == 1 && removed == 1 && !console_handler);
+            CHECK(cleanups == 1 && entropy_draws == 1);
+        }
+        if (!ambient_guest) CHECK(computing == 3 && sibling == 1);
+        CHECK(fibers == dispatches + (ambient_guest && !ambient_host_guest ? 2 : 1));
+        CHECK(deleted == fibers && !live_blocks);
+        const char *name = ambient_host_guest ? "Unit host" : ambient_guest ? "Units" : "Cores";
+        printf("Win64 %s: %u checks, workers=%u, jobs=%u, %u/%u handles closed, "
+               "%u/%u fibers deleted, %u live blocks\n", name, checks, threads, dispatches,
                handles + freed_events, threads + events, deleted, fibers, live_blocks);
         exit(0);
     }
@@ -1991,7 +2002,7 @@ static WIN void task_finish(unsigned status) {
 }
 
 static WIN uint64_t std_handle(unsigned id) {
-    CHECK(id == (unsigned)-11 || (test_guest && id == (unsigned)-12)
+    CHECK(id == (unsigned)-11 || ((test_guest || ambient_host_guest) && id == (unsigned)-12)
           || (pipe_child && id == (unsigned)-10));
     return (pipe_child && id == (unsigned)-10) ? 2 : 1;
 }
@@ -2437,6 +2448,8 @@ static void *thunk(const char *name) {
         {"DeleteFileA", dir_unlink}, {"MoveFileExA", dir_move}, {"SetFileAttributesA", dir_mark},
         {"GetLastError", error}, {"ExitProcess", dir_finish},
     };
+    if (ambient_host_guest && !strcmp(name, "GetStdHandle")) return std_handle;
+    if (ambient_host_guest && !strcmp(name, "BCryptGenRandom")) return fill_random;
     if (scoped_guest && !strcmp(name, "GetEnvironmentVariableA")) return scoped_variable;
     if (dirs_guest)
         for (size_t i = 0; i < sizeof dir_imports / sizeof *dir_imports; ++i)
@@ -2563,7 +2576,11 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--cores")) {
+    if (argc == 3 && (!strcmp(argv[1], "--ambient") || !strcmp(argv[1], "--ambient-host"))) {
+        ambient_host_guest = !strcmp(argv[1], "--ambient-host");
+        task_guest = cores_guest = ambient_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--cores")) {
         task_guest = cores_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--served-clock-cores")) {
