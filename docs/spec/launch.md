@@ -4947,7 +4947,10 @@ read it from the same serving record. Fleet's claim protocol is specified in
 
   Ending a group: on `Retire` and on `Close` the launcher ends every child of the group. A child
   that has opened its Store gets one ordinary stop, so that it finishes its calls and closes the
-  Store. If it is still there after `stall_ms`, the launcher kills it. A child that has not opened
+  Store. On `Retire`, calls still waiting for a member are refused as gone. A dispatched call
+  keeps its reply route to the caller while the member stops, subject to its deadline and the
+  caller's consent. If the member is still there after `stall_ms`, the launcher kills it.
+  The outcome of each unanswered dispatched call is then unknown. A child that has not opened
   a Store, or whose process has not started, may never answer a stop, so the launcher kills it at
   once.
 
