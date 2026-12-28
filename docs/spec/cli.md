@@ -3496,8 +3496,8 @@ unless `--json` is given.
 | `hirsel dev link hold in\|out\|both [DIR] [--json]` | Holds relayed bytes travelling toward the client, toward the Place, or both. |
 | `hirsel dev link open [DIR] [--json]` | Releases every held byte in order. |
 | `hirsel dev link cut [DIR] [--json]` | Closes every relayed connection and clears both holds. |
-| `hirsel dev checkpoint NAME [DIR] [--json]` | Stops the serving Place so its Store closes at a clean cut, copies the Store into `.hirsel-dev/checkpoints/NAME` (a reflink where the file system has one, else a byte copy), and reopens the same release. An earlier checkpoint of that name is replaced only once the copy is whole. |
-| `hirsel dev restore NAME [DIR] [--json]` | Stops the serving Place, replaces the Store's files with checkpoint `NAME`'s, and reopens the release, which then serves the checkpoint's rows. An unknown `NAME` is refused with `unknown_checkpoint` and leaves the Place serving. |
+| `hirsel dev checkpoint NAME [DIR] [--json]` | Pauses the App at a clean cut, copies all its Stores, then reopens it. A completed copy replaces any earlier checkpoint with that name. |
+| `hirsel dev restore NAME [DIR] [--json]` | Reopens the App with the rows saved in checkpoint `NAME`. An unknown name returns `unknown_checkpoint` without pausing the host. |
 | `hirsel dev trace [DIR] [--follow] [--json]` | Prints the recent spans and events for a dev Place. Follow continues until the session ends or the reader detaches. |
 | `hirsel dev calls [DIR] [--json]` | Lists recent wire calls captured in the dev session's owner-only bounded call ring (`.hirsel-dev/calls.ring`). |
 | `hirsel dev replay <SEQ\|last> [DIR] [--latest] [--watch] [--json]` | Speculatively replays a captured Query, Transact or Compute call against the Store state the session's dev history captured for that exact call, imported into a private in-memory Store under the eval worker's limits, without touching the live Store; with `--watch`, pins the resolved sequence number and re-evaluates automatically on source edits, taking a fresh bounded read of the history for each evaluation. Exact replay needs the Runner's receipt for that call from the same session and lineage, matching its entry, arguments, caller and returned value. It refuses with a non-zero exit instead of falling back when history is disabled ([`host.dev.desk.timeline_bytes`](../launch-settings.md#host-dev-desk-timeline-bytes) is 0), when no receipt or more than one claims the call, when the call did not return, when its state was evicted or never captured, when the Store was restored or reset after the call or while the replay ran, or when the current schema no longer declares the captured catalog. `--latest` replays against the newest captured state instead. Every reply names the `mode` (`exact` or `latest`), the `requested_head` (the head the call's receipt names) and the `effective_head` (the head the replay read). Writes and emissions are discarded. Refuses Granted entries in favor of tape replay, and refuses event-emitting writers until the session can read their registered event limits and feeds from the serving Place. |
@@ -3579,6 +3579,13 @@ run or one that does not become ready within a minute reports `Failed`.
 Pass the same `DIR` to `hirsel status DIR --context dev --ready --json`,
 `hirsel dev wait DIR --json`, `hirsel dev token DIR` and `hirsel dev stop DIR --json`.
 A token needs one selected local issuer. Keep the token out of test logs.
+Use `hirsel dev checkpoint NAME DIR --json` to save a known data set, then
+`hirsel dev restore NAME DIR --json` to return to it. The running supervisor
+stops its host, takes the App lock, and copies only `groups/`. It leaves the
+Catalog, sealed values, objects and addresses in place. The checkpoint under
+`checkpoints/` is named by the SHA-256 digest of `NAME`. Restore exchanges
+the live Stores with a complete copy. Both operations wait for the host to
+serve again. Superseded copies remain in `.dev-copy-*` directories.
 After stop succeeds the runner can remove its test directory.
 
 `--fresh` starts with empty Stores and an empty Catalog, including sealed

@@ -552,6 +552,96 @@ fn launch_dev_stop(
     }
 }
 
+const DEV_REQUEST: String = "dev-request"
+
+const DEV_REPLY: String = "dev-reply"
+
+fn checkpoint_request(
+    d: Dir,
+    target: String,
+    name: String,
+    restore: bool,
+) -> Result[(), String] waits {
+    let live = session_at(d, target)?
+    let path = app_cli.whole_path(app_cli.app_join_rel(live.workspace, live.path))?
+    let root = prepared_run.writable_dir(path) ?=> |_| "cannot open \(path)"
+    let _ = dev_launch_core.dev_checkpoint_path(root, name, restore)?
+    let mut lock = std.file.open(root, "dev-control.lock", ReadWrite)
+        ?=> |_| "cannot open dev control"
+    if !(host.try_lock(mut lock) ?=> |_| "cannot lock dev control") {
+        return Error("busy")
+    }
+    let Some(client) = process("self") else {
+        return Error("cannot identify the calling process")
+    }
+    let prefix = stop_request(live.edit.session)
+    let id = stop_request(client)
+    let verb = if restore {
+        "restore"
+    } else {
+        "checkpoint"
+    }
+    let request = "\(prefix)\(id)\(verb)\n\(name)"
+    std.file.replace(root, DEV_REQUEST, string.as_bytes(request)) ?=> |_| "cannot request \(verb)"
+    loop {
+        let mut reply = ""
+        if result.is_ok(std.file.read_string_bounded(root, mut reply, DEV_REPLY, 65536)) {
+            if let Some(answer) = string.strip_prefix(reply, id) {
+                let _ = std.file.remove(root, DEV_REPLY)
+                let _ = host.close(take lock)
+                if answer == "ok" {
+                    return Ok(())
+                }
+                return Error(clone(answer))
+            }
+        }
+        let (pid, _) = live.edit.session
+        if process("\(pid)") != Some(live.edit.session) {
+            return Error("the dev session ended during \(verb)")
+        }
+        prepared_run.pause_ms(POLL_MS)
+    }
+}
+
+fn launch_checkpoint(
+    d: Dir,
+    command: table.Command,
+    target: String,
+    name: Option[String],
+    json: bool,
+) -> render.Output waits {
+    let Some(key) = name else {
+        return render.invalid(command.name, "a checkpoint NAME is required", json)
+    }
+    let restore = command.name == "dev restore"
+    let mode = render.mode(command)
+    if let Error(why) = checkpoint_request(d, target, key, restore) {
+        let reason = if why == "busy" {
+            render.reason(
+                Class(Blocked()),
+                "busy",
+                "a checkpoint or restore is already in progress",
+            )
+        } else if why == "unknown_checkpoint" {
+            render.reason(Class(Negative()), "unknown_checkpoint", "unknown checkpoint \(key)")
+        } else {
+            render.reason(Class(Blocked()), "unavailable", why)
+        }
+        return render.reason_output(json, command.name, mode, reason)
+    }
+    let kind = if restore {
+        "Restored"
+    } else {
+        "Checkpointed"
+    }
+    if json {
+        let answer = "{\"name\":\(std.json.quote(key))}"
+        render.finished(command.name, mode, kind, "committed", answer, [], "[]")
+    } else {
+        render.Output(status: 0, out: "\(kind) \(key)\n", err: "")
+    }
+}
+
 pub fn launch_dev_control(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -595,6 +685,9 @@ pub fn launch_dev_control(
         ""
     } else {
         target_dir
+    }
+    if cmd == "dev checkpoint" || cmd == "dev restore" {
+        return launch_checkpoint(d, command, target_dir, arg, json)
     }
     if cmd == "dev wait" {
         return launch_dev_wait(d, command, target_dir, json)
@@ -713,6 +806,8 @@ fn compile_step(
         err,
         root: d,
         state: "",
+        store: None,
+        ports: [],
         address: "",
         addresses: map.new(),
         arguments: [],
@@ -783,6 +878,8 @@ type Session {
     err: Stderr,
     root: Dir,
     state: String,
+    store: Option[(Dir, String)],
+    ports: List[u64],
     // The first Place's address, or "" when the App has none, and the address of each Place by key.
     // The Place's own listener holds it: the host's front edge routes names, and an IP is none.
     address: String,
@@ -961,7 +1058,7 @@ fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) wa
     for place in places {
         let _ = std.file.remove(session.root, "\(address_path(place.key))/addresses.json")
     }
-    for name in [DEV_EDIT, DEV_STOP] {
+    for name in [DEV_EDIT, DEV_STOP, DEV_REQUEST] {
         let _ = std.file.remove(session.root, name)
     }
 }
@@ -2227,6 +2324,8 @@ fn serve_app(
         err,
         root: dir,
         state: take state,
+        store: take store,
+        ports: clone(ports),
         address: if serves {
             "\(parsed.listen):\(ports[0])"
         } else {
@@ -2240,7 +2339,7 @@ fn serve_app(
         again: step_words(ask),
     )
     let places = clone(app.places)
-    if option.is_some(store) {
+    if option.is_some(session.store) {
         if let Error(why) = remember_source(d, session, app) {
             secret_crypto.zero_bytes(mut sealed)
             return Ok(blocked(why))
@@ -2325,6 +2424,119 @@ fn dev_end(done: render.Output) -> render.Output {
         out: "{\"v\":2,\"kind\":\"end\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(envelope)}\n",
         err: "",
     )
+}
+
+fn paused_checkpoint(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    settings: String,
+    mut child: List[Proc],
+    name: String,
+    restore: bool,
+) -> Result[(), String] waits {
+    let _ = dev_launch_core.dev_checkpoint_path(session.root, name, restore)?
+    if list.is_empty(child) || list.is_empty(app.places) {
+        return Error("the session has no serving Place")
+    }
+    let Some(own) = process("self") else {
+        return Error("cannot identify the dev session")
+    }
+    exec.signal(mut child[0], SigTerm) ?=> |_| "cannot pause the dev host"
+    if !prepared_run.ended_within(child, HOST_END_MS) {
+        return Error("the dev host did not stop for the checkpoint")
+    }
+    let stopped = exec.wait(mut child[0], Never)
+    list.clear(mut child)
+    let Ok(Exited(0)) = stopped else {
+        return Error("the dev host did not close the Stores cleanly")
+    }
+    let Some(
+        (_, take rights, take lock),
+    ) = secret_runner.app_session(
+        d,
+        app.secrets,
+        session.store,
+        false,
+        scoped fn(base: Dir, path: String) -> bool waits {
+            let Some(edit) = live_edit(base, path) else {
+                return true
+            }
+            edit.session != own
+        },
+    )? else {
+        return Error("the session no longer holds the selected state")
+    }
+    let mut sealed = take rights
+    let copied = dev_launch_core.dev_checkpoint(session.root, name, restore)
+    let _ = host.close(take lock)
+    let started = start_dev_host(session.launcher, session.state, settings, session.ports, sealed)
+    secret_crypto.zero_bytes(mut sealed)
+    list.push(mut child, (take started)?)
+    if let Ended(_) = wait_ready(session, mut child) {
+        list.clear(mut child)
+        return Error("the dev host did not reopen")
+    }
+    let start = host.mono_ns(session.clock)
+    let catalog = live_catalog(session.launcher, session.state)
+    for place in app.places {
+        loop {
+            let health = member_health(session.launcher, session.state, place.key, catalog)
+            let elapsed = (host.mono_ns(session.clock) - start) / 1000000
+            match release_input.dev_health(health.health, elapsed) {
+                DevServing => break,
+                DevFailed(message, ..) => return Error("\(place.key): \(message)"),
+                DevPending => {
+                    if stop_asked(session) {
+                        return Error("the dev session is stopping")
+                    }
+                    prepared_run.pause_ms(POLL_MS)
+                },
+            }
+        }
+    }
+    take copied
+}
+
+fn service_checkpoint(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    settings: String,
+    mut child: List[Proc],
+) -> Result[(), String] waits {
+    let mut text = ""
+    if result.is_err(std.file.read_string_bounded(session.root, mut text, DEV_REQUEST, 131072)) {
+        return Ok(())
+    }
+    std.file.remove(session.root, DEV_REQUEST) ?=> |_| "cannot take the dev request"
+    let Some(own) = process("self") else {
+        return Error("cannot identify the dev session")
+    }
+    let Some(request) = string.strip_prefix(text, stop_request(own)) else {
+        return Ok(())
+    }
+    let Some((id, words)) = string.split_once(request, "\n") else {
+        return Error("invalid dev request")
+    }
+    let Some((verb, name)) = string.split_once(words, "\n") else {
+        return Error("invalid checkpoint request")
+    }
+    let result = if verb == "checkpoint" || verb == "restore" {
+        paused_checkpoint(d, session, app, settings, mut child, name, verb == "restore")
+    } else {
+        Error("unknown dev request")
+    }
+    let message = match result {
+        Ok(()) => "ok",
+        Error(why) => clone(why),
+    }
+    std.file.replace(session.root, DEV_REPLY, string.as_bytes("\(id)\n\(message)"))
+        ?=> |_| "cannot answer the dev request"
+    if list.is_empty(child) {
+        return Error(take message)
+    }
+    Ok(())
 }
 
 /// Publishes each version of the App, and starts its program once every Place serves, until
@@ -2574,6 +2786,13 @@ fn follow_app(
         loop {
             if let Ended(take over) = tick(session, mut child, mut program, POLL_MS)? {
                 return Ok(take over)
+            }
+            if let Error(
+                why,
+            ) = service_checkpoint(d, session, app, parsed.host_settings, mut child) {
+                stop(mut program)
+                stop(mut child)
+                return Ok(Error(why))
             }
             polls += 1
             if parsed.no_reload {
