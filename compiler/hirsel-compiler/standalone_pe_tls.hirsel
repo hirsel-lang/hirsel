@@ -101,11 +101,13 @@ const FN_TLS_SEND_FINISHED: u64 = FN_TLS_BASE + 43
 
 const FN_TLS_READ_FINISHED: u64 = FN_TLS_BASE + 44
 
-const FN_TLS_LINGER: u64 = FN_TLS_BASE + 45
+const FN_SOCKET_LINGER: u64 = FN_TLS_BASE + 45
 
 const FN_TLS_SYSTEM_ROOTS: u64 = FN_TLS_BASE + 46
 
-const FN_TLS_END: u64 = FN_TLS_BASE + 47
+const FN_TLS_CLIENT12: u64 = FN_TLS_BASE + 47
+
+const FN_TLS_END: u64 = FN_TLS_BASE + 48
 
 // TlsStream layout, on the heap and at [socket_slot + 40].
 const TLS_FD: i64 = 0
@@ -198,7 +200,12 @@ const TLS_KEEP: i64 = 1056
 // What every receive answers once TLS_CLOSE_STATE is 2.
 const TLS_CLOSE_ERROR: i64 = 1064
 
-const TLS_BYTES: u64 = 1072
+// Nonzero only after a TLS 1.2 ServerHello. TLS_SUITE remains the AEAD index.
+const TLS_WIRE_SUITE: i64 = 1072
+
+const TLS_EXPLICIT: i64 = 1080
+
+const TLS_BYTES: u64 = 1088
 
 const TLS_REC_BUF: u64 = 17000
 
@@ -294,12 +301,13 @@ fn win_tls_functions(
                 "tls_verify_cv",
                 "tls_send_finished",
                 "tls_read_finished",
-                "tls_linger",
-                "tls_system_roots",
             ]
             for n in names {
                 ir.push(mut functions, win_tls_stub(n)?)
             }
+            ir.push(mut functions, win_socket_linger()?)
+            ir.push(mut functions, win_tls_stub("tls_system_roots")?)
+            ir.push(mut functions, win_tls_stub("tls_client12")?)
         },
         Some(base) => {
             ir.push(mut functions, win_tls_free()?)
@@ -347,8 +355,9 @@ fn win_tls_functions(
             ir.push(mut functions, win_tls_verify_cv(base)?)
             ir.push(mut functions, win_tls_send_finished()?)
             ir.push(mut functions, win_tls_read_finished()?)
-            ir.push(mut functions, win_tls_linger()?)
+            ir.push(mut functions, win_socket_linger()?)
             ir.push(mut functions, win_tls_system_roots()?)
+            ir.push(mut functions, win_tls_client12(base)?)
         },
     }
     if list.len(functions) != FN_TLS_END {
@@ -560,7 +569,8 @@ fn win_tls_rekey() -> Result[Win64DirectFunction, String] {
 // (stream, is_send, aad5, data_in, data_len, data_out, tag16) -> 1 or 0.
 // In-place (`data_in == data_out`) is safe for both AES-GCM and ChaCha20-Poly1305.
 fn win_tls_protect() -> Result[Win64DirectFunction, String] {
-    let nonce = 16u64
+    let aad = 16u64
+    let nonce = aad + 16
     let ae = nonce + AE_BYTES
     let mut a = net_begin(win_saved(), ae, 4)?
     let recv_side = net_label(mut a)
@@ -595,15 +605,38 @@ fn win_tls_protect() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RDX, machine.RCX, 4)
     net_op(mut a, OP_XOR, machine.RDX, machine.RAX)
     net_store(mut a, machine.RCX, 4, machine.RDX)
-    // Fill AEAD record.
+    // TLS 1.2 GCM uses the peer's explicit nonce, independent of the
+    // authenticated sequence. ChaCha and TLS 1.3 use the XOR above.
+    let fill = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_EXPLICIT)
+    net_branch_zero(mut a, machine.RAX, CC_E, fill)
+    net_load(mut a, machine.RAX, machine.R14, -8)
+    net_store(mut a, machine.RCX, 4, machine.RAX)
+    net_place(mut a, fill)
     net_local(mut a, machine.RCX, ae)
     net_zero_words(mut a, machine.RCX, AE_BYTES / 8)
     port_add(mut a, machine.RAX, machine.RSI, TLS_DIR_KEY)
     ae_keep(mut a, ae, AE_KEY, machine.RAX)
     net_local(mut a, machine.RAX, nonce)
     ae_keep(mut a, ae, AE_NONCE, machine.RAX)
-    ae_keep(mut a, ae, AE_AAD, machine.R13)
+    let ready = net_label(mut a)
+    net_load(mut a, machine.RCX, machine.RBX, TLS_WIRE_SUITE)
     net_imm(mut a, machine.RAX, 5)
+    net_branch_zero(mut a, machine.RCX, CC_E, ready)
+    net_local(mut a, machine.RCX, aad)
+    net_mov(mut a, machine.RAX, machine.R15)
+    emit_bswap64(mut a.code, machine.RAX)
+    net_store(mut a, machine.RCX, 0, machine.RAX)
+    net_half(mut a, machine.RAX, machine.R13, 0)
+    net_put_half(mut a, machine.RCX, 8, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RBP, 48)
+    emit_store_mem(mut a.code, machine.RCX, 12, machine.RAX, 1)
+    emit_shr_imm8(mut a.code, machine.RAX, 8)
+    emit_store_mem(mut a.code, machine.RCX, 11, machine.RAX, 1)
+    net_mov(mut a, machine.R13, machine.RCX)
+    net_imm(mut a, machine.RAX, 13)
+    net_place(mut a, ready)
+    ae_keep(mut a, ae, AE_AAD, machine.R13)
     ae_keep(mut a, ae, AE_AAD_LEN, machine.RAX)
     ae_keep(mut a, ae, AE_IN, machine.R14)
     net_load(mut a, machine.RAX, machine.RBP, 48)
@@ -804,6 +837,49 @@ fn win_tls_send_record() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.R15, machine.RBX, TLS_OUT_BUF)
     net_branch_imm(mut a, machine.RDI, 16384, CC_A, fail)
     net_branch_zero(mut a, machine.R14, CC_E, plain)
+    let modern = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_WIRE_SUITE)
+    net_branch_zero(mut a, machine.RAX, CC_E, modern)
+    net_load(mut a, machine.R14, machine.RBX, TLS_EXPLICIT)
+    port_add(mut a, machine.RCX, machine.R15, 5)
+    net_op(mut a, OP_ADD, machine.RCX, machine.R14)
+    win_call(mut a, FN_MOVE_BYTES, [ArgReg(machine.RCX), ArgReg(machine.RSI), ArgReg(machine.RDI)])
+    let implicit = net_label(mut a)
+    net_branch_zero(mut a, machine.R14, CC_E, implicit)
+    net_load(mut a, machine.RAX, machine.RBX, int.widen(TLS_SEND_DIR) + TLS_DIR_SEQ)
+    emit_bswap64(mut a.code, machine.RAX)
+    net_store(mut a, machine.R15, 5, machine.RAX)
+    net_place(mut a, implicit)
+    port_add(mut a, machine.RSI, machine.R15, 5)
+    net_op(mut a, OP_ADD, machine.RSI, machine.R14)
+    net_op(mut a, OP_ADD, machine.R14, machine.RDI)
+    emit_add_imm32(mut a.code, machine.R14, 16)
+    emit_store_mem(mut a.code, machine.R15, 0, machine.R13, 1)
+    win32_put_byte(mut a, machine.R15, 1, 3)
+    win32_put_byte(mut a, machine.R15, 2, 3)
+    net_mov(mut a, machine.RCX, machine.R14)
+    emit_shr_imm8(mut a.code, machine.RCX, 8)
+    emit_store_mem(mut a.code, machine.R15, 3, machine.RCX, 1)
+    emit_store_mem(mut a.code, machine.R15, 4, machine.R14, 1)
+    net_mov(mut a, machine.R11, machine.RSI)
+    net_op(mut a, OP_ADD, machine.R11, machine.RDI)
+    win_call(
+        mut a,
+        FN_TLS_PROTECT,
+        [
+            ArgReg(machine.RBX),
+            ArgNum(1),
+            ArgReg(machine.R15),
+            ArgReg(machine.RSI),
+            ArgReg(machine.RDI),
+            ArgReg(machine.RSI),
+            ArgReg(machine.R11),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    emit_add_imm32(mut a.code, machine.R14, 5)
+    net_jump(mut a, send)
+    net_place(mut a, modern)
     // Encrypted TLS 1.3 record: [23, 3, 3, hi, lo] || enc(payload || content_type) || tag16
     win32_put_byte(mut a, machine.R15, 0, 23)
     win32_put_byte(mut a, machine.R15, 1, 3)
@@ -982,6 +1058,52 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     net_place(mut a, body_done)
     // RDI = outer content type.
     net_byte(mut a, machine.RDI, machine.R14, 0)
+    let modern = net_label(mut a)
+    let opened = net_label(mut a)
+    let publish_plain = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_WIRE_SUITE)
+    net_branch_zero(mut a, machine.RAX, CC_E, modern)
+    net_byte(mut a, machine.RAX, machine.R14, 2)
+    net_branch_imm(mut a, machine.RAX, 3, CC_NE, fail)
+    let protected = net_label(mut a)
+    net_branch_zero(mut a, machine.R13, CC_NE, protected)
+    net_branch_imm(mut a, machine.RDI, 20, CC_E, publish_plain)
+    net_jump(mut a, check_plain)
+    net_place(mut a, protected)
+    net_load(mut a, machine.RSI, machine.RBX, TLS_EXPLICIT)
+    port_add(mut a, machine.RAX, machine.RSI, 16)
+    net_branch_rr(mut a, machine.R15, machine.RAX, CC_B, fail)
+    net_op(mut a, OP_SUB, machine.R15, machine.RAX)
+    net_branch_imm(mut a, machine.R15, 16384, CC_A, fail)
+    port_add(mut a, machine.R10, machine.R14, 5)
+    net_op(mut a, OP_ADD, machine.R10, machine.RSI)
+    net_mov(mut a, machine.R11, machine.R10)
+    net_op(mut a, OP_ADD, machine.R11, machine.R15)
+    win_call(
+        mut a,
+        FN_TLS_PROTECT,
+        [
+            ArgReg(machine.RBX),
+            ArgNum(0),
+            ArgReg(machine.R14),
+            ArgReg(machine.R10),
+            ArgReg(machine.R15),
+            ArgReg(machine.R10),
+            ArgReg(machine.R11),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    let implicit = net_label(mut a)
+    net_branch_zero(mut a, machine.RSI, CC_E, implicit)
+    win_call(
+        mut a,
+        FN_MOVE_BYTES,
+        [ArgNear(machine.R14, 5), ArgNear(machine.R14, 13), ArgReg(machine.R15)],
+    )
+    net_place(mut a, implicit)
+    net_mov(mut a, machine.RSI, machine.R15)
+    net_jump(mut a, opened)
+    net_place(mut a, modern)
     // Ignore RFC 8446 middlebox ChangeCipherSpec (type 20, len 1, byte 1).
     net_branch_imm(mut a, machine.RDI, 20, CC_NE, check_plain)
     net_branch_imm(mut a, machine.R15, 1, CC_NE, fail)
@@ -1009,11 +1131,12 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     net_jump(mut a, fail)
     net_place(mut a, not_alert)
     net_branch_imm(mut a, machine.RDI, 22, CC_NE, fail)
+    net_place(mut a, publish_plain)
     net_branch_zero(mut a, machine.R15, CC_E, fail)
     net_store_imm(mut a, machine.RBX, TLS_IN_POS, 5)
     port_add(mut a, machine.RAX, machine.R15, 5)
     net_store(mut a, machine.RBX, TLS_IN_END, machine.RAX)
-    net_store_imm(mut a, machine.RBX, TLS_IN_TYPE, 22)
+    net_store(mut a, machine.RBX, TLS_IN_TYPE, machine.RDI)
     net_imm(mut a, machine.RAX, 1)
     net_jump(mut a, done)
 
@@ -1049,6 +1172,7 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     net_op(mut a, OP_ADD, machine.RAX, machine.RSI)
     net_byte(mut a, machine.RDI, machine.RAX, 0)
     net_branch_zero(mut a, machine.RDI, CC_E, strip)
+    net_place(mut a, opened)
     // RSI = inner payload length, RDI = inner content type.
     net_branch_imm(mut a, machine.RSI, 16384, CC_A, fail)
     net_branch_imm(mut a, machine.RDI, 21, CC_E, enc_alert)
@@ -1336,10 +1460,20 @@ fn win_tls_post_msg() -> Result[Win64DirectFunction, String] {
     let done = net_label(mut a)
     net_mov(mut a, machine.R12, machine.RCX)
     net_load(mut a, machine.RBX, machine.R12, IO_STREAM)
+    // TLS 1.2 has only renegotiation. A TLS 1.3 post-handshake message
+    // must fit entirely in the current record, including its header.
+    net_load(mut a, machine.RAX, machine.RBX, TLS_WIRE_SUITE)
+    net_branch_zero(mut a, machine.RAX, CC_NE, fail)
+    net_load(mut a, machine.RDI, machine.RBX, TLS_IN_END)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_IN_POS)
+    net_op(mut a, OP_SUB, machine.RDI, machine.RAX)
+    net_branch_imm(mut a, machine.RDI, 4, CC_B, fail)
+    emit_sub_imm32(mut a.code, machine.RDI, 4)
     win_call(mut a, FN_TLS_GATHER, [ArgReg(machine.R12), ArgNum(1), ArgLocal(hdr), ArgNum(4)])
     net_branch_zero(mut a, machine.RAX, CC_E, fail)
     net_local(mut a, machine.RCX, hdr)
     tls_message_size(mut a, machine.RSI, machine.RCX)
+    net_branch_rr(mut a, machine.RSI, machine.RDI, CC_A, fail)
     net_byte(mut a, machine.RAX, machine.RCX, 0)
     net_branch_imm(mut a, machine.RAX, 24, CC_E, update)
     net_branch_imm(mut a, machine.RAX, 4, CC_NE, fail)
@@ -2400,26 +2534,27 @@ fn root_store_close(mut a: NetCode) {
 
 // Linger over the stream in RBX, bounded by the deadline of the `TlsIo` at `io`.
 fn tls_linger(mut a: NetCode, io: u8) {
-    net_mov(mut a, machine.RCX, machine.RBX)
+    net_load(mut a, machine.RCX, machine.RBX, TLS_FD)
     port_add(mut a, machine.RDX, io, int.truncate::[i64, i32](IO_UNTIL))
-    net_call(mut a, FN_TLS_LINGER)
+    net_call(mut a, FN_SOCKET_LINGER)
 }
 
 const LINGER_NS: i32 = 1000000000
 
-// (stream, deadline words): end sending, then take what the peer still sends until
+// (socket, deadline words or null after SD_SEND): take what the peer sends until
 // it closes, for a second at most and never past the deadline. Closing a socket with
 // unread bytes resets it, and Winsock then discards an alert the peer has not read.
-fn win_tls_linger() -> Result[Win64DirectFunction, String] {
+fn win_socket_linger() -> Result[Win64DirectFunction, String] {
     let words = 24u64
     let scrap = 2048u64
     let mut a = net_begin([machine.RBX, machine.RSI, machine.RDI, machine.R12], words + scrap, 4)?
     let whole = net_label(mut a)
     let done = net_label(mut a)
-    net_load(mut a, machine.RBX, machine.RCX, TLS_FD)
+    net_mov(mut a, machine.RBX, machine.RCX)
     net_mov(mut a, machine.RSI, machine.RDX)
     net_call(mut a, FN_MONO_NS)
     port_add(mut a, machine.RDI, machine.RAX, LINGER_NS)
+    net_branch_zero(mut a, machine.RSI, CC_E, whole)
     net_load(mut a, machine.RAX, machine.RSI, 0)
     net_branch_zero(mut a, machine.RAX, CC_E, whole)
     net_load(mut a, machine.R10, machine.RSI, 8)
@@ -2431,10 +2566,12 @@ fn win_tls_linger() -> Result[Win64DirectFunction, String] {
     net_store_imm(mut a, machine.R12, 0, 1)
     net_store_imm(mut a, machine.R12, 8, 0)
     net_store(mut a, machine.R12, 16, machine.RDI)
+    let again = net_label(mut a)
+    net_branch_zero(mut a, machine.RSI, CC_E, again)
     net_mov(mut a, machine.RCX, machine.RBX)
     net_imm(mut a, machine.RDX, 1) // SD_SEND
     net_import(mut a, DIRECT_IAT_SHUTDOWN)
-    let again = net_here(mut a)
+    net_place(mut a, again)
     net_deadline_check(mut a, machine.R12, 0, done)
     net_mov(mut a, machine.RCX, machine.RBX)
     net_local(mut a, machine.RDX, words + scrap)
@@ -2446,7 +2583,7 @@ fn win_tls_linger() -> Result[Win64DirectFunction, String] {
     net_retry(mut a, machine.RBX, 1, machine.R12, 0, again)
     net_place(mut a, done)
     net_imm(mut a, machine.RAX, 0)
-    net_finish(take a, "tls_linger")
+    net_finish(take a, "socket_linger")
 }
 
 // (stream): send close_notify on each layer whose handshake is done, top first.
@@ -2864,8 +3001,16 @@ fn tls_receipt(mut a: NetCode, dst: u8, stream: u8) {
     net_load(mut a, machine.RAX, stream, TLS_GROUP)
     emit_shl_imm8(mut a.code, machine.RAX, 16)
     net_op(mut a, OP_OR, dst, machine.RAX)
+    let cipher = net_label(mut a)
+    net_load(mut a, machine.RAX, stream, TLS_WIRE_SUITE)
+    let modern = net_label(mut a)
+    net_branch_zero(mut a, machine.RAX, CC_E, modern)
+    emit_sub_imm32(mut a.code, dst, 1)
+    net_jump(mut a, cipher)
+    net_place(mut a, modern)
     net_load(mut a, machine.RAX, stream, TLS_SUITE)
     emit_add_imm32(mut a.code, machine.RAX, 0x1301)
+    net_place(mut a, cipher)
     emit_shl_imm8(mut a.code, machine.RAX, 32)
     net_op(mut a, OP_OR, dst, machine.RAX)
 }
@@ -3878,6 +4023,232 @@ fn tls_bind_name(mut a: NetCode, base: u64, stream: u8, key: u8, slot: u64, hdr0
     net_place(mut a, named)
 }
 
+// (io, validated leaf information, ServerRandom || ClientRandom) -> success.
+// Use the same agreement, digest and TLS 1.2 PRF as the packet schedule.
+fn win_tls_client12(base: u64) -> Result[Win64DirectFunction, String] {
+    let hdr = 24u64
+    let cert = hdr + 24
+    let seed = cert + 24
+    let point = seed + 104
+    let shared = point + 48
+    let hash = shared + 48
+    let master = hash + 48
+    let block = master + 88
+    let verify = block + 16
+    let mut a = net_begin(win_saved(), verify, 8)?
+    let fail = net_label(mut a)
+    let done = net_label(mut a)
+    let have_end = net_label(mut a)
+    let send_key = net_label(mut a)
+    net_mov(mut a, machine.R12, machine.RCX)
+    net_load(mut a, machine.RBX, machine.R12, IO_STREAM)
+    net_mov(mut a, machine.R13, machine.R8)
+    net_imm(mut a, machine.RAX, TLS_CERT_INFO_BYTES)
+    tls_set_hdr(mut a, cert, machine.RDX, machine.RAX)
+    net_imm(mut a, machine.RAX, 64)
+    tls_set_hdr(mut a, seed, machine.R13, machine.RAX)
+    win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(0)])
+    net_branch_imm(mut a, machine.RAX, 12, CC_NE, fail)
+    tls_message_hdr(mut a, machine.RBX, hdr)
+    win_call(
+        mut a,
+        base + TLS_LIB_EXCHANGE12,
+        [ArgLocal(hdr), ArgLocal(cert), ArgLocal(seed), ArgWord(machine.RBX, TLS_WIRE_SUITE)],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_store(mut a, machine.RBX, TLS_GROUP, machine.RAX)
+    net_kept(mut a, machine.RSI, hdr)
+    net_byte(mut a, machine.RDI, machine.RSI, 3)
+    win_call(
+        mut a,
+        FN_TLS_KEM_SERVER_ANSWER,
+        [
+            ArgWord(machine.RBX, TLS_GROUP),
+            ArgNear(machine.RSI, 4),
+            ArgReg(machine.RDI),
+            ArgLocal(point - 1),
+            ArgLocal(shared),
+        ],
+    )
+    net_branch_rr(mut a, machine.RAX, machine.RDI, CC_NE, fail)
+    net_local(mut a, machine.RSI, point)
+    emit_store_mem(mut a.code, machine.RSI, 0, machine.RDI, 1)
+    emit_add_imm32(mut a.code, machine.RDI, 1)
+
+    net_imm(mut a, machine.R15, 0)
+    win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(0)])
+    net_branch_imm(mut a, machine.RAX, 13, CC_NE, have_end)
+    tls_message_hdr(mut a, machine.RBX, hdr)
+    win_call(mut a, base + TLS_LIB_REQUEST12, [ArgLocal(hdr)])
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_imm(mut a, machine.R15, 1)
+    win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(0)])
+    net_place(mut a, have_end)
+    net_branch_imm(mut a, machine.RAX, 14, CC_NE, fail)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_MSG_LEN)
+    net_branch_zero(mut a, machine.RAX, CC_NE, fail)
+    tls_record_end(mut a, machine.RBX, fail)
+    net_branch_zero(mut a, machine.R15, CC_E, send_key)
+    net_imm(mut a, machine.RAX, 0)
+    net_keep(mut a, verify, machine.RAX)
+    win_call(
+        mut a,
+        FN_TLS_EMIT_MSG,
+        [ArgReg(machine.R12), ArgNum(0), ArgNum(11), ArgLocal(verify), ArgNum(3)],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_place(mut a, send_key)
+    win_call(
+        mut a,
+        FN_TLS_EMIT_MSG,
+        [ArgReg(machine.R12), ArgNum(0), ArgNum(16), ArgLocal(point), ArgReg(machine.RDI)],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+
+    net_load(mut a, machine.RAX, machine.RBX, TLS_SUITE)
+    suite_digest(mut a, machine.R14, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_GROUP)
+    net_imm(mut a, machine.R15, 32)
+    let width = net_label(mut a)
+    net_branch_imm(mut a, machine.RAX, 24, CC_NE, width)
+    net_imm(mut a, machine.R15, 48)
+    net_place(mut a, width)
+    win_call(
+        mut a,
+        FN_DIGEST,
+        [
+            ArgReg(machine.R14),
+            ArgWord(machine.RBX, TLS_TRANSCRIPT),
+            ArgWord(machine.RBX, TLS_T_USED),
+            ArgLocal(hash),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    win_call(
+        mut a,
+        FN_PRF12,
+        [
+            ArgReg(machine.R14),
+            ArgLocal(shared),
+            ArgReg(machine.R15),
+            ArgNum(PRF_EXTENDED),
+            ArgLocal(hash),
+            ArgReg(machine.R14),
+            ArgLocal(master),
+            ArgNum(48),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    win_call(
+        mut a,
+        FN_PRF12,
+        [
+            ArgReg(machine.R14),
+            ArgLocal(master),
+            ArgNum(48),
+            ArgNum(PRF_KEYS),
+            ArgReg(machine.R13),
+            ArgNum(64),
+            ArgLocal(block),
+            ArgNum(88),
+        ],
+    )
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_imm(mut a, machine.RSI, 16)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_SUITE)
+    let key_size = net_label(mut a)
+    net_branch_zero(mut a, machine.RAX, CC_E, key_size)
+    net_imm(mut a, machine.RSI, 32)
+    net_place(mut a, key_size)
+    net_imm(mut a, machine.RDI, 12)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_EXPLICIT)
+    net_op(mut a, OP_SUB, machine.RDI, machine.RAX)
+    net_local(mut a, machine.R15, block)
+    for (field, size) in [(TLS_DIR_KEY, machine.RSI), (TLS_DIR_IV, machine.RDI)] {
+        for dir in [TLS_SEND_DIR, TLS_RECV_DIR] {
+            win_call(
+                mut a,
+                FN_MOVE_BYTES,
+                [ArgNear(machine.RBX, dir + field), ArgReg(machine.R15), ArgReg(size)],
+            )
+            net_op(mut a, OP_ADD, machine.R15, size)
+        }
+    }
+
+    for side in 0u64 .. 2 {
+        win_call(
+            mut a,
+            FN_PRF12,
+            [
+                ArgReg(machine.R14),
+                ArgLocal(master),
+                ArgNum(48),
+                ArgNum(PRF_FINISHED + side),
+                ArgLocal(hash),
+                ArgReg(machine.R14),
+                ArgLocal(verify),
+                ArgNum(12),
+            ],
+        )
+        net_branch_zero(mut a, machine.RAX, CC_E, fail)
+        if side == 0 {
+            net_imm(mut a, machine.RAX, 1)
+            net_keep(mut a, point, machine.RAX)
+            win_call(
+                mut a,
+                FN_TLS_SEND_RECORD,
+                [ArgReg(machine.R12), ArgNum(20), ArgNum(0), ArgLocal(point), ArgNum(1)],
+            )
+            net_branch_zero(mut a, machine.RAX, CC_E, fail)
+            win_call(
+                mut a,
+                FN_TLS_EMIT_MSG,
+                [ArgReg(machine.R12), ArgNum(1), ArgNum(20), ArgLocal(verify), ArgNum(12)],
+            )
+            net_branch_zero(mut a, machine.RAX, CC_E, fail)
+            win_call(
+                mut a,
+                FN_DIGEST,
+                [
+                    ArgReg(machine.R14),
+                    ArgWord(machine.RBX, TLS_TRANSCRIPT),
+                    ArgWord(machine.RBX, TLS_T_USED),
+                    ArgLocal(hash),
+                ],
+            )
+            net_branch_zero(mut a, machine.RAX, CC_E, fail)
+        }
+    }
+    win_call(mut a, FN_TLS_READ_RECORD, [ArgReg(machine.R12), ArgNum(0)])
+    net_branch_imm(mut a, machine.RAX, 1, CC_NE, fail)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_IN_TYPE)
+    net_branch_imm(mut a, machine.RAX, 20, CC_NE, fail)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_IN_END)
+    net_branch_imm(mut a, machine.RAX, 6, CC_NE, fail)
+    net_load(mut a, machine.RSI, machine.RBX, TLS_IN_BUF)
+    net_byte(mut a, machine.RAX, machine.RSI, 5)
+    net_branch_imm(mut a, machine.RAX, 1, CC_NE, fail)
+    net_store_imm(mut a, machine.RBX, TLS_IN_POS, 6)
+    win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(1)])
+    net_branch_imm(mut a, machine.RAX, 20, CC_NE, fail)
+    tls_record_end(mut a, machine.RBX, fail)
+    net_load(mut a, machine.RDI, machine.RBX, TLS_MSG_LEN)
+    net_branch_imm(mut a, machine.RDI, 12, CC_NE, fail)
+    net_load(mut a, machine.RSI, machine.RBX, TLS_TRANSCRIPT)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_MSG_OFF)
+    net_op(mut a, OP_ADD, machine.RSI, machine.RAX)
+    net_local(mut a, machine.R13, verify)
+    tls_check_equal(mut a, machine.RSI, machine.R13, machine.RDI, fail)
+    net_imm(mut a, machine.R15, 1)
+    net_jump(mut a, done)
+    net_place(mut a, fail)
+    net_imm(mut a, machine.R15, 0)
+    net_place(mut a, done)
+    win_call(mut a, FN_WIPE, [ArgLocal(verify), ArgNum(verify)])
+    net_mov(mut a, machine.RAX, machine.R15)
+    net_finish(take a, "tls_client12")
+}
+
 // (args, out, dial request, name size, socket slot): the client's side of a
 // handshake on the slot's socket or, in modes 2 and 3, on its TLS stream.
 // args = [op, net, data, mode, site]. data = [socket, name*, trust, roots*,
@@ -3977,6 +4348,19 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     net_mov(mut a, machine.RAX, machine.RSI)
     emit_and_imm32(mut a.code, machine.RAX, 1)
     net_keep(mut a, sv_presents, machine.RAX)
+    let strict = net_label(mut a)
+    net_imm(mut a, machine.RCX, 0)
+    net_keep(mut a, sv_meta, machine.RCX)
+    net_branch_zero(mut a, machine.RAX, CC_E, strict)
+    net_load(mut a, machine.RAX, machine.R14, 64)
+    port_flag(mut a, machine.RAX, 4, CC_E, strict)
+    net_load(mut a, machine.RAX, machine.R14, 112)
+    net_load(mut a, machine.RAX, machine.RAX, 8)
+    net_branch_zero(mut a, machine.RAX, CC_NE, strict)
+    net_keep(mut a, sv_presents, machine.RAX)
+    net_imm(mut a, machine.RAX, 0x100000)
+    net_keep(mut a, sv_meta, machine.RAX)
+    net_place(mut a, strict)
     net_load(mut a, machine.RAX, machine.R14, 64)
     tls_depth(mut a, machine.RDX, machine.RAX)
     net_keep(mut a, sv_depth, machine.RDX)
@@ -4161,6 +4545,8 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     emit_shl_imm8(mut a.code, machine.RDI, 16)
     net_kept(mut a, machine.RAX, sv_group)
     net_op(mut a, OP_OR, machine.RDI, machine.RAX)
+    net_kept(mut a, machine.RAX, sv_meta)
+    net_op(mut a, OP_OR, machine.RDI, machine.RAX)
     net_mov(mut a, machine.RAX, machine.R14)
     net_imm(mut a, machine.RCX, 0)
     net_kept(mut a, machine.RSI, sv_session)
@@ -4271,15 +4657,58 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     emit_shl_imm8(mut a.code, machine.RDI, 16)
     net_kept(mut a, machine.RAX, sv_group)
     net_op(mut a, OP_OR, machine.RDI, machine.RAX)
+    net_kept(mut a, machine.RAX, sv_meta)
+    net_op(mut a, OP_OR, machine.RDI, machine.RAX)
     net_kept(mut a, machine.RAX, sv_session)
     net_branch_zero(mut a, machine.RAX, CC_E, unoffered)
     tls_or_imm(mut a, machine.RDI, 0x40000)
     net_place(mut a, unoffered)
-    win_call(mut a, base + TLS_LIB_PARSE_SH, [ArgLocal(slot), ArgLocal(hdr0), ArgReg(machine.RDI)])
+    net_kept(mut a, machine.R13, sv_dial)
+    net_byte(mut a, machine.RAX, machine.R13, int.truncate::[u64, i64](R_BYTES))
+    let address = net_label(mut a)
+    net_branch_imm(mut a, machine.RAX, 2, CC_NE, address)
+    tls_or_imm(mut a, machine.RDI, 0x200000)
+    net_place(mut a, address)
+    net_load(mut a, machine.RAX, machine.R13, R_FIELDS + 16)
+    net_load(mut a, machine.RCX, machine.R13, R_FIELDS + 24)
+    tls_set_hdr(mut a, hdr2, machine.RAX, machine.RCX)
+    win_call(
+        mut a,
+        base + TLS_LIB_PARSE_SH,
+        [ArgLocal(slot), ArgLocal(hdr0), ArgReg(machine.RDI), ArgLocal(hdr2)],
+    )
     net_branch_zero(mut a, machine.RAX, CC_E, illegal)
     let greeted = net_label(mut a)
     net_branch_imm(mut a, machine.RAX, 1, CC_E, greeted)
 
+    let retry = net_label(mut a)
+    let certificate = net_label(mut a)
+    let established = net_label(mut a)
+    net_branch_imm(mut a, machine.RAX, 3, CC_NE, retry)
+    net_kept(mut a, machine.RAX, sv_retry)
+    net_branch_zero(mut a, machine.RAX, CC_NE, illegal)
+    net_load(mut a, machine.RAX, machine.RSI, 8)
+    net_store(mut a, machine.RBX, TLS_SUITE, machine.RAX)
+    let implicit = net_label(mut a)
+    net_branch_imm(mut a, machine.RAX, 2, CC_E, implicit)
+    net_store_imm(mut a, machine.RBX, TLS_EXPLICIT, 8)
+    net_place(mut a, implicit)
+    net_load(mut a, machine.RAX, machine.RSI, 16)
+    net_store(mut a, machine.RBX, TLS_WIRE_SUITE, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RSI, 24)
+    net_keep(mut a, sv_alpn_idx, machine.RAX)
+    // Keep ServerRandom || ClientRandom outside the growing transcript.
+    net_kept(mut a, machine.RSI, hdr0)
+    win_call(mut a, FN_MOVE_BYTES, [ArgLocal(text), ArgNear(machine.RSI, 2), ArgNum(32)])
+    win_call(mut a, FN_MOVE_BYTES, [ArgLocal(text - 32), ArgLocal(random), ArgNum(32)])
+    net_kept(mut a, machine.RAX, sv_depth)
+    tls_or_imm(mut a, machine.RAX, 0x200)
+    net_keep(mut a, sv_depth, machine.RAX)
+    win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(0)])
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_jump(mut a, certificate)
+
+    net_place(mut a, retry)
     // HelloRetryRequest: the transcript becomes [message_hash, this message].
     net_kept(mut a, machine.RAX, sv_retry)
     net_branch_zero(mut a, machine.RAX, CC_NE, unexpected)
@@ -4410,6 +4839,7 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     win_call(mut a, FN_TLS_READ_MSG, [ArgReg(machine.R12), ArgNum(1)])
     net_branch_zero(mut a, machine.RAX, CC_E, fail)
     net_place(mut a, shown)
+    net_place(mut a, certificate)
     net_branch_imm(mut a, machine.RAX, 11, CC_NE, unexpected)
 
     let use_custom = net_label(mut a)
@@ -4465,6 +4895,13 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     )
     net_load(mut a, machine.RAX, machine.R13, TLS_CERT_END)
     net_store(mut a, machine.RBX, TLS_PEER_END, machine.RAX)
+    let modern = net_label(mut a)
+    net_load(mut a, machine.RAX, machine.RBX, TLS_WIRE_SUITE)
+    net_branch_zero(mut a, machine.RAX, CC_E, modern)
+    win_call(mut a, FN_TLS_CLIENT12, [ArgReg(machine.R12), ArgReg(machine.R13), ArgLocal(text)])
+    net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    net_jump(mut a, established)
+    net_place(mut a, modern)
     win_call(mut a, FN_TLS_VERIFY_CV, [ArgReg(machine.R12), ArgReg(machine.R13)])
     net_branch_zero(mut a, machine.RAX, CC_E, fail)
     net_branch_imm(mut a, machine.RAX, 2, CC_E, unexpected)
@@ -4520,6 +4957,7 @@ fn win_tls_client_handshake(base: u64) -> Result[Win64DirectFunction, String] {
     net_place(mut a, unkept)
     tls_use_secret(mut a, machine.RBX, TLS_SEND_DIR, secrets, broken)
     tls_use_secret(mut a, machine.RBX, TLS_RECV_DIR, secrets - 48, broken)
+    net_place(mut a, established)
     let timely = net_label(mut a)
     net_kept(mut a, machine.RAX, sv_under)
     net_branch_zero(mut a, machine.RAX, CC_E, timely)

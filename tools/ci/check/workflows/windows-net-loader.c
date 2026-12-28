@@ -48,6 +48,7 @@ static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
 static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest, served_tls_guest;
+static int streams_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -552,7 +553,8 @@ static WIN void finish(unsigned status) {
 
 // Real loopback traffic. Translate Winsock's counted arrays to POSIX bitsets
 // and compact the results, including the connect exception set, in place.
-static unsigned char open_fd[FD_SETSIZE], reset_fd[FD_SETSIZE];
+static unsigned char open_fd[FD_SETSIZE], reset_fd[FD_SETSIZE], send_closed[FD_SETSIZE];
+static unsigned drained_sockets;
 static unsigned peak_read, mixed, timeouts, probes, accepts, received, sent;
 static unsigned clock_bound, socket_bound, capped, udp_sends, udp_reads;
 
@@ -563,7 +565,7 @@ static int checked_fd(uint64_t s) {
 static uint64_t track_fd(int fd) {
     CHECK(fd >= 0 && fd < FD_SETSIZE && !open_fd[fd]);
     open_fd[fd] = 1;
-    reset_fd[fd] = 0;
+    reset_fd[fd] = send_closed[fd] = 0;
     ++created;
     return fd;
 }
@@ -591,7 +593,14 @@ static WIN int posix_nonblock(uint64_t s, unsigned mode, int *on) {
     return ioctl(checked_fd(s), FIONBIO, on);
 }
 static WIN int posix_close(uint64_t s) {
-    CHECK(close(checked_fd(s)) == 0);
+    int fd = checked_fd(s);
+    if (streams_guest && send_closed[fd]) {
+        // This guest queues a finite reply before close. On Winsock, unread
+        // bytes here can reset the connection and discard our last write.
+        int queued;
+        CHECK(ioctl(fd, FIONREAD, &queued) == 0 && queued == 0);
+    }
+    CHECK(close(fd) == 0);
     open_fd[s] = 0;
     ++closed;
     return 0;
@@ -663,6 +672,10 @@ static WIN int posix_send(uint64_t s, void *data, int n, int flags) {
 static WIN int posix_recv(uint64_t s, void *data, int n, int flags) {
     if (socket_reset(checked_fd(s), 10054)) return -1;
     int rc = socket_result(recv(checked_fd(s), data, n, flags));
+    if (streams_guest && send_closed[s] == 1 && rc > 0 && !flags) {
+        ++drained_sockets;
+        send_closed[s] = 2;
+    }
     if (rc > 0) received += rc;
     return rc;
 }
@@ -680,7 +693,9 @@ static WIN int posix_recvfrom(uint64_t s, void *data, int n, int flags, struct s
 }
 static WIN int posix_shutdown(uint64_t s, int how) {
     CHECK(how == SHUT_WR);
-    return shutdown(checked_fd(s), how);
+    int fd = checked_fd(s);
+    if (!send_closed[fd]) send_closed[fd] = 1;
+    return shutdown(fd, how);
 }
 struct win_set { uint32_t count, pad; uint64_t fd[]; };
 static WIN int posix_select(int ignored, struct win_set *r, struct win_set *w,
@@ -2376,6 +2391,8 @@ static WIN uint64_t trust_open(const char *path, unsigned access, unsigned share
 static WIN void tls_live_finish(unsigned status) {
     if (status) fprintf(stderr, "TLS live guest exit %u\n", status);
     CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
+    // The guest leaves data queued on both plain and encrypted streams.
+    if (streams_guest) CHECK(drained_sockets >= 2);
     // A provided Net opens no socket of the system.
     CHECK((created == 0) == served_tls_guest && closed == created && (entropy_draws || udp_group_guest));
     CHECK(keys_gone == keys_made && secrets_gone == secrets_made);
@@ -2579,7 +2596,8 @@ int main(int argc, char **argv) {
     } else if (argc == 3 && !strcmp(argv[1], "--served-tls")) {
         task_guest = loopback = tls_live_guest = served_tls_guest = 1;
         argv++;
-    } else if (argc == 3 && !strcmp(argv[1], "--tls-live")) {
+    } else if (argc == 3 && (!strcmp(argv[1], "--tls-live") || !strcmp(argv[1], "--tls-streams"))) {
+        streams_guest = !strcmp(argv[1], "--tls-streams");
         task_guest = loopback = tls_live_guest = 1;
         tls_live_start();
         argv++;
