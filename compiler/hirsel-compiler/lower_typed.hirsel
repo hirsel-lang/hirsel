@@ -388,6 +388,7 @@ type TypedRow {
     ptr: ir.ValueId,
     ty: u32,
     first: u32,
+    span: Option[(u32, u32)],
     home: Option[ir.AddressBase],
 }
 
@@ -700,9 +701,21 @@ fn typed_locate(
             },
             FieldStep(index) => {
                 p.at += typed_field(m, c, p.ty, 0, index)
+                if p.ty != types.EXIT && types.inline_parts(c.tys, p.ty) == None {
+                    let fields = types.payload(m, c.tys, c.field_ty, p.ty, 0)
+                    if int.widen(index) < list.len(fields) {
+                        p.ty = fields[int.widen(index)]
+                    }
+                }
             },
             VariantFieldStep(arm, index) => {
                 p.at += typed_field(m, c, p.ty, arm, index)
+                if p.ty != types.EXIT && types.inline_parts(c.tys, p.ty) == None {
+                    let fields = types.payload(m, c.tys, c.field_ty, p.ty, arm)
+                    if int.widen(index) < list.len(fields) {
+                        p.ty = fields[int.widen(index)]
+                    }
+                }
             },
             IndexStep(idx) | ElemStep(idx) => {
                 if through {
@@ -725,7 +738,7 @@ fn typed_locate(
                         && types.is_product(c.tys, el) {
                         p = TypedPlace(
                             loan: None,
-                            row: Some(TypedRow(ptr: at, ty: el, first: 0, home: None)),
+                            row: Some(TypedRow(ptr: at, ty: el, first: 0, span: None, home: None)),
                             length: None,
                             handle: None,
                             base: ir.ValueBase(at),
@@ -765,6 +778,23 @@ fn typed_locate(
                         continue
                     }
                 }
+                typed_load_row(m, c, mut l, mut p)?
+                let kept = match p.row {
+                    Some(held) => {
+                        let span = match held.span {
+                            Some(existing) => Some(existing),
+                            None => Some((p.at, ir.narrow(typed_width(m, c, p.ty)))),
+                        }
+                        Some(TypedRow(
+                            ptr: held.ptr,
+                            ty: held.ty,
+                            first: held.first,
+                            span,
+                            home: held.home,
+                        ))
+                    },
+                    None => None,
+                }
                 let base = typed_pointer(mut l, p)
                 let stride = if packed == 0 {
                     words(m, c, el) * 8
@@ -774,7 +804,7 @@ fn typed_locate(
                 let item = inline_element(mut l, base, vs[int.widen(idx)], stride, n)
                 p = TypedPlace(
                     loan: None,
-                    row: None,
+                    row: kept,
                     length: None,
                     handle: None,
                     base: ir.ValueBase(item),
@@ -844,6 +874,35 @@ fn typed_locate(
     Ok(p)
 }
 
+// Whether the lanes for a value of type `t` starting at word `first` of packed row `row_ty`
+// are contiguous 8-byte words, matching its unpacked layout in place.
+fn packed_lanes_in_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row_ty: u32,
+    first: u64,
+    t: u32,
+) -> bool {
+    let w = typed_width(m, c, t)
+    if w == 0 {
+        return false
+    }
+    let Some(layout) = data_schema.list_packing(m, c, row_ty) else {
+        return false
+    }
+    if first + w > list.len(layout.lanes) {
+        return false
+    }
+    let base = layout.lanes[first].offset
+    for k in 0u64 .. w {
+        let lane = layout.lanes[first + k]
+        if lane.width != 8 || lane.offset != base + 8 * k {
+            return false
+        }
+    }
+    true
+}
+
 // Loads the lanes of a packed row that the place names, and no others.
 fn typed_load_row(
     m: source.syntax.Module,
@@ -861,6 +920,19 @@ fn typed_load_row(
         return Error("missing packed row")
     }
     let first: u64 = int.widen(p.at)
+    if packed_lanes_in_place(m, c, row.ty, first, p.ty) {
+        let offset = layout.lanes[first].offset
+        let ptr = if offset == 0 {
+            row.ptr
+        } else {
+            let step = constant(mut l, offset)
+            wrap(mut l, ir.Add, row.ptr, step)
+        }
+        p.row = None
+        p.base = ir.ValueBase(ptr)
+        p.at = 0
+        return Ok(())
+    }
     let mut words: List[ir.ValueId] = ir.empty_list()
     for k in first .. first + typed_width(m, c, p.ty) {
         let from = lane_at(mut l, row.ptr, layout.lanes[k], 0)
@@ -868,7 +940,7 @@ fn typed_load_row(
     }
     let home = ir.SlotBase(ir.SlotId(id: slots_for(mut l, list.len(words))))
     store_aggregate(mut l, home, 0, words)
-    p.row = Some(TypedRow(ptr: row.ptr, ty: row.ty, first: p.at, home: Some(home)))
+    p.row = Some(TypedRow(ptr: row.ptr, ty: row.ty, first: p.at, span: None, home: Some(home)))
     p.base = home
     p.at = 0
     Ok(())
@@ -1588,8 +1660,14 @@ fn typed_memory(
                 part.handle = None
                 // Only the fields this place names, as another place can hold a copy of the
                 // same row with a write of its own.
-                let first: u64 = int.widen(held.first + part.at)
-                let values = typed_words(mut l, part, typed_width(m, c, part.ty))
+                let (first, count): (u64, u64) = match held.span {
+                    Some((off, n)) => {
+                        part.at = off
+                        (int.widen(held.first + off), int.widen(n))
+                    },
+                    None => (int.widen(held.first + part.at), typed_width(m, c, part.ty)),
+                }
+                let values = typed_words(mut l, part, count)
                 for k in 0u64 .. list.len(values) {
                     let v = real(mut l, values[k])
                     let to = lane_at(mut l, held.ptr, row.lanes[first + k], 0)
@@ -4184,30 +4262,58 @@ fn typed_input(
 
 // Whether the storage at address `id` is outside this body's frame: caller memory a parameter in
 // `kept` points at, or memory behind an owner or a sequence. Storage a read may copy is not.
-fn typed_outside_frame(
+fn typed_outside_place(
     m: source.syntax.Module,
     c: check.Checked,
     native: closed.NativeBody,
     kept: List[u32],
+    projected: List[bool],
     id: u32,
-) -> bool {
+) -> (bool, Option[(u32, u64)]) {
     let f = view native.body
     let addr = view f.addresses[int.widen(id)]
     let root: u64 = int.widen(addr.base_id)
     let mut outside = false
+    let mut packed_row: Option[(u32, u64)] = None
     let mut t = types.NO_TYPE
     if addr.base_kind == 2 {
-        outside = typed_outside_frame(m, c, native, kept, addr.base_id)
+        let (base_out, base_row) = typed_outside_place(m, c, native, kept, projected, addr.base_id)
+        outside = base_out
         t = typed_type(native.rows, f.addresses[root].ty)
+        packed_row = match base_row {
+            Some((row_ty, word_off)) => if root < list.len(projected) && projected[root] {
+                Some((row_ty, word_off))
+            } else if packed_lanes_in_place(m, c, row_ty, word_off, t) {
+                None
+            } else {
+                return (false, None)
+            },
+            None => None,
+        }
     } else if addr.base_kind == 1 {
         let PointerVal(row) = f.values[root] else {
-            return false
+            return (false, None)
         }
         t = native.rows[int.widen(row)]
         outside = list.contains(kept, addr.base_id)
         if !outside {
             if let Some(from) = typed_address_of(f, addr.base_id) {
-                outside = typed_outside_frame(m, c, native, kept, from)
+                let (base_out, base_row) = typed_outside_place(m, c, native, kept, projected, from)
+                outside = base_out
+                let from_idx: u64 = int.widen(from)
+                let from_ty = typed_type(native.rows, f.addresses[from_idx].ty)
+                packed_row = match base_row {
+                    Some(
+                        (row_ty, word_off),
+                    ) => if from_idx < list.len(projected) && projected[from_idx] {
+                        Some((row_ty, word_off))
+                    } else if packed_lanes_in_place(m, c, row_ty, word_off, from_ty) {
+                        None
+                    } else {
+                        return (false, None)
+                    },
+                    None => None,
+                }
             }
         }
     } else {
@@ -4216,7 +4322,7 @@ fn typed_outside_frame(
     let mut through = false
     for step in addr.steps {
         if t == types.NO_TYPE || compact(c, t) {
-            return false
+            return (false, None)
         }
         match step {
             FieldStep(_) | VariantFieldStep(..) => {
@@ -4227,25 +4333,35 @@ fn typed_outside_frame(
                         | source.closed_ops.IndexStep(..)
                         | source.closed_ops.ElemStep(..)
                         | source.closed_ops.OffsetStep(..)
-                        | source.closed_ops.HeaderStep(..) => return false,
+                        | source.closed_ops.HeaderStep(..) => return (false, None),
                 }
                 while types.held(c.tys, t) != types.NO_TYPE {
                     t = types.held(c.tys, t)
                     outside = true
+                    packed_row = None
                 }
                 if compact(c, t)
                     || t == types.EXIT
                     || types.inline_parts(c.tys, t) != None
                     || resource_of(m, c, t) != None {
-                    return false
+                    return (false, None)
+                }
+                if let Some((row_ty, word_off)) = packed_row {
+                    packed_row = Some((
+                        row_ty,
+                        word_off + int.widen(typed_field(m, c, t, arm, index)),
+                    ))
                 }
                 let fields = types.payload(m, c.tys, c.field_ty, t, arm)
                 if int.widen(index) >= list.len(fields) {
-                    return false
+                    return (false, None)
                 }
                 t = fields[int.widen(index)]
             },
             DerefStep => {
+                if packed_row != None {
+                    return (false, None)
+                }
                 if types.held(c.tys, t) == types.NO_TYPE {
                     through = true
                 } else {
@@ -4258,25 +4374,53 @@ fn typed_outside_frame(
             IndexStep(_) | ElemStep(_) => {
                 if through {
                     let Some(el) = list_element(c, t) else {
-                        return false
+                        return (false, None)
                     }
                     if index_packed(m, c, t, el) {
-                        return false
+                        if !types.is_integer(el) && types.is_product(c.tys, el) {
+                            packed_row = Some((el, 0))
+                        } else {
+                            return (false, None)
+                        }
+                    } else {
+                        packed_row = None
                     }
                     t = el
                     outside = true
                     through = false
                 } else {
+                    if packed_row != None {
+                        return (false, None)
+                    }
                     let Some((el, _)) = types.inline_parts(c.tys, t) else {
-                        return false
+                        return (false, None)
                     }
                     t = el
                 }
             },
-            OffsetStep(_) | HeaderStep(_) => return false,
+            OffsetStep(_) | HeaderStep(_) => return (false, None),
         }
     }
-    outside && !through
+    (outside && !through, packed_row)
+}
+
+fn typed_outside_frame(
+    m: source.syntax.Module,
+    c: check.Checked,
+    native: closed.NativeBody,
+    kept: List[u32],
+    projected: List[bool],
+    id: u32,
+) -> bool {
+    let (outside, packed_row) = typed_outside_place(m, c, native, kept, projected, id)
+    if !outside {
+        return false
+    }
+    let Some((row_ty, word_off)) = packed_row else {
+        return true
+    }
+    let t = typed_type(native.rows, native.body.addresses[int.widen(id)].ty)
+    packed_lanes_in_place(m, c, row_ty, word_off, t)
 }
 
 fn typed_address_of(f: source.closed_ops.TypedBody, value: u32) -> Option[u32] {
@@ -4307,6 +4451,7 @@ fn typed_lends_frame(
             return true
         }
     }
+    let projected = typed_projected(native.body)
     for b in native.body.blocks {
         for inst in b.insts {
             let Call(callee, site, args, _, _) = inst else {
@@ -4344,7 +4489,7 @@ fn typed_lends_frame(
                     // A short array is passed by its words, and a list of wider elements is repacked.
                     if words(m, c, t) <= 1
                         || inline_stride(m, c, el) != element_size(m, c, el)
-                        || !typed_outside_frame(m, c, native, kept, args[0].id) {
+                        || !typed_outside_frame(m, c, native, kept, projected, args[0].id) {
                         return true
                     }
                 },

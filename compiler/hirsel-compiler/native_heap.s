@@ -16,6 +16,7 @@
 .equ ENTRY_STACK, 3088
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
+.equ ALIGNED_CLASS, 254
 # Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
 .equ LAST_CLASS, 184
 # A list header takes 32 bytes, so its blocks wait on this class's list.
@@ -1227,6 +1228,9 @@
     mov r10d, DIRECT_CLASS
     cmp rax, r10
     je .Lunmap\@
+    mov r10d, ALIGNED_CLASS
+    cmp rax, r10
+    je .Lunmap_aligned\@
     mov [rdi], rax
     lea r10, [r11 + 8*rax + 64]
     mov rcx, [r10]
@@ -1304,6 +1308,17 @@
     mov rdi, r10
     mov rsi, rdx
     jmp .Lkeep\@
+.Lunmap_aligned\@:
+.ifdef HIRSEL_DEBUG_HEAP
+    bts qword ptr [rdi], DEAD_BIT
+.endif
+    mov rsi, [rdi - 8]
+    mov rdi, [rdi - 16]
+    mov eax, STATE
+    cmp r11, rax
+    je .Lreturn\@
+    leave_map rdi, rsi, r11, rax, rcx
+    jmp .Lreturn\@
 .Lrel_trap\@:
     ud2
 .Lreturn\@:
@@ -1613,14 +1628,14 @@
     push r13
     sub rsp, 24
     mov r8, rdx
+    cmp rcx, 16
+    ja .Laligned
     mov rax, rsi
     mul rdi
     jo .Lapart
     lea r9, [rax - 1]
     cmp r9, LIST_STORAGE_LIMIT
     jae .Lapart
-    cmp rcx, 16
-    ja .Lapart
     lea r9, [rax + LIST_STORAGE]
     mov rax, rsi
     mul r8
@@ -1647,6 +1662,118 @@
     pop r13
     pop r15
     ret
+.Laligned:
+    test rsi, rsi
+    je .Lapart
+    mov rax, rsi
+    mul rdi
+    jo .Laligned_ovf
+    mov r9, rax
+    mov rax, rsi
+    mul r8
+    jo .Laligned_ovf
+    add rax, 7
+    jc .Laligned_ovf
+    and rax, -8
+    mov r15, rax
+    mov r10, r9
+    add r10, rcx
+    jc .Laligned_ovf
+    add r10, 4158
+    jc .Laligned_ovf
+    and r10, -4096
+    load_state rdi, rax
+    mov r11, [rdi + 24]
+    add r11, r15
+    jc .Laligned_refuse
+    push r12
+    push rbx
+    mov r12, r10
+    mov rbx, rcx
+    mov [rsp + 16], rsi
+    mov [rsp + 24], r9
+    mov [rsp + 32], r15
+    xor r15d, r15d
+    mov esi, LIST_STORAGE
+    allocate r15, .Laligned_pop_denied, 56, zero=0, resolved=1
+    mov r13, rax
+.Laligned_map:
+    push rdi
+    xor edi, edi
+    mov rsi, r12
+    mov edx, 3
+    mov r10d, 0x4022
+    movabs r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    pop rdi
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja .Laligned_mmap_fail
+    mov [rax], r12
+    mov ecx, STATE
+    cmp rdi, rcx
+    je .Laligned_mapped
+    hold_map rax, r12, rdi, rcx
+.Laligned_mapped:
+    lea rcx, [rax + 47]
+    add rcx, rbx
+    mov rdx, rbx
+    neg rdx
+    and rcx, rdx
+    mov rbx, rcx
+    mov [rbx - 32], rax
+    mov [rbx - 24], r12
+    mov r9d, ALIGNED_CLASS
+    or r9, [rdi + EPOCH - STATE]
+    mov [rbx - 16], r9
+    mov r15, [rsp + 32]
+    mov [rbx - 8], r15
+    add [rdi + 24], r15
+    mov rsi, [rsp + 24]
+    observe rbx, rsi, r9, 56
+    mov rdx, [rdi + CACHE]
+    test rdx, rdx
+    je .Laligned_cache_ok
+    cache_room rdi, r10, r8
+    cmp [rdi + CACHE + 8], r10
+    jbe .Laligned_cache_ok
+    mov r8, rdi
+    flush_cache
+    mov rdi, r8
+.Laligned_cache_ok:
+    mov rsi, [rsp + 16]
+    xor edx, edx
+    mov [r13], rbx
+    mov [r13 + 8], rsi
+    mov [r13 + 16], rsi
+    mov [r13 + 24], rdx
+    mov rax, r13
+    pop rbx
+    pop r12
+    jmp .Lone_made
+.Laligned_mmap_fail:
+    mov r8, rdi
+    mov rdx, [r8 + CACHE]
+    test rdx, rdx
+    je 99f
+    flush_cache
+    mov rdi, r8
+    jmp .Laligned_map
+.Laligned_pop_denied:
+    pop rbx
+    pop r12
+    jmp .Lone_denied
+.Laligned_ovf:
+    load_state rdi, rax
+    mov r15, -1
+.Laligned_refuse:
+    mov r11, [rdi + 24]
+    not r11
+    mov [rdi + CAUSE_REQ - STATE], r15
+    mov [rdi + CAUSE_REQ - STATE + 8], r11
+    jmp .Lone_denied
 .Lapart:
     mov [rsp], rdi
     mov [rsp + 8], rsi

@@ -918,6 +918,8 @@
 .Llarge\@:
     cmp x2, #255
     b.eq .Lunmap\@
+    cmp x2, #254
+    b.eq .Lunmap_aligned\@
     add x5, x4, x2, lsl #3
     ldr x3, [x5, #64]
     stp x2, x3, [x0]
@@ -978,6 +980,8 @@
     mov x0, x5
     mov x1, x6
     b .Lkeep\@
+.Lunmap_aligned\@:
+    ldp x0, x1, [x0, #-16]
 .Lreturn\@:
     stp x29, x30, [sp, #-16]!
     bl munmap
@@ -1036,6 +1040,7 @@
 .endm
 
 .section .text.list_reserve,"ax"
+    mov x10, x5
     ldp x5, x6, [x0, #8]
     adds x7, x5, x2
     b.cs 7f
@@ -1054,6 +1059,7 @@
     mov x19, x0
     mov x20, x7
     mov x21, x9
+    mov x24, x10
     adds x22, x6, x6
     csinv x22, x22, xzr, cc
     cmp x22, x20
@@ -1069,7 +1075,80 @@
     adds x5, x5, #7
     b.cs 9f
     and x5, x5, #-8
+    cmp x24, #16
+    b.hi .Lres_aligned
     allocate 8f, x5, zero=0, kept=1
+    b .Lres_got
+.Lres_aligned:
+    adds x1, x0, x24
+    b.cs 9f
+    mov x13, #16414
+    adds x1, x1, x13
+    b.cs 9f
+    and x1, x1, #-16384
+    load_state x9
+    ldr x10, [x9, #24]
+    adds x10, x10, x5
+    b.cs 8f
+    mov x6, x0
+    mov x7, x5
+    mov x12, #254
+.Lres_aligned_map:
+    stp x29, x30, [sp, #-64]!
+    stp x7, x9, [sp, #16]
+    stp x10, x6, [sp, #32]
+    stp x1, x12, [sp, #48]
+    mov x0, #0
+    mov w2, #3
+    mov w3, #0x1002
+    mov w4, #-1
+    mov x5, #0
+    bl mmap
+    ldp x1, x12, [sp, #48]
+    ldp x10, x6, [sp, #32]
+    ldp x7, x9, [sp, #16]
+    ldp x29, x30, [sp], #64
+    cmn x0, #1
+    b.ne .Lres_aligned_ok
+    add x13, x9, #CACHE
+    ldr x14, [x13]
+    cbz x14, 99f
+.Lres_aligned_flush:
+    add x0, x13, x14
+    ldp x0, x1, [x0]
+    stp x29, x30, [sp, #-80]!
+    stp x7, x9, [sp, #16]
+    stp x10, x6, [sp, #32]
+    stp x13, x14, [sp, #48]
+    str x12, [sp, #64]
+    bl munmap
+    ldr x12, [sp, #64]
+    ldp x13, x14, [sp, #48]
+    ldp x10, x6, [sp, #32]
+    ldp x7, x9, [sp, #16]
+    ldp x29, x30, [sp], #80
+    subs x14, x14, #16
+    b.ne .Lres_aligned_flush
+    stp xzr, xzr, [x13]
+    // Reload map_len = (size + alignment + 16414) & -16384.
+    add x1, x6, x24
+    mov x13, #16414
+    add x1, x1, x13
+    and x1, x1, #-16384
+    b .Lres_aligned_map
+.Lres_aligned_ok:
+    add x13, x0, #31
+    add x13, x13, x24
+    neg x14, x24
+    and x13, x13, x14
+    stp x0, x1, [x13, #-32]
+    ldr x14, [x9, #40]
+    orr x12, x12, x14
+    stp x12, x7, [x13, #-16]
+    str x10, [x9, #24]
+    mov x0, x13
+    observe 0, 1
+.Lres_got:
     mov x23, x0
     ldr x0, [x19]
     // Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
