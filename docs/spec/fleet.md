@@ -2921,6 +2921,9 @@ designation in `fleet@1` before dispatch. Its domain-separated signed order
 binds the Fleet, Bucket and exact prefix, P, removal generation, designation
 sequence, step, claim (Store binding, expected predecessor and Permit attempt),
 node and current incarnation. Fleet advances the sequence on reassignment.
+The controller repeats the order until the erase is done. The first repeat follows after
+50 ms, and each later wait is twice the one before, up to 5 seconds. Only progress of the
+removal starts the waits over; a Bucket answer that changes nothing does not.
 
 The catalog verifies the signed order and its own enrollment and incarnation
 before recording a per-Place job. The order authorizes only that job. It
