@@ -1,0 +1,475 @@
+type TurnItem: shareable + send {
+    code: u64,
+    group: u64,
+}
+
+const TURN_ITEM_ROWS: u64 = 1000u64
+
+const TURN_SCHEMA_STEPS: u64 = 20000u64
+
+fn turn_item_put(v: TurnItem, b: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
+    std.codec_sink.write_u64(v.group, b)
+    std.codec_sink.write_u64(v.code, b)
+    Ok(())
+}
+
+fn turn_item_take(b: Bytes, mut at: u64) -> Result[TurnItem, std.codec.DecodeError] {
+    let group = std.codec.take_u64(b, mut at)?
+    let code = std.codec.take_u64(b, mut at)?
+    Ok(TurnItem(code: code, group: group))
+}
+
+fn turn_item_schema(
+    mut s: std.codec.Schema,
+    dictionary: std.codec.Codec[TurnItem],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.define(mut s, "store.tests.TurnItem", 0)?
+    if std.codec.record(mut s, 2)? {
+        return Ok(())
+    }
+    std.codec.field(mut s, "group")?
+    std.codec.schema_u64(mut s)
+    std.codec.field(mut s, "code")?
+    std.codec.schema_u64(mut s)
+    std.codec.close(mut s)
+    Ok(())
+}
+
+fn turn_item_codec() -> std.codec.Codec[TurnItem] {
+    std.codec.make(turn_item_put, turn_item_take, turn_item_schema, 16)
+}
+
+fn turn_item_code(_key: Bytes, v: TurnItem) -> Result[List[u64], Capacity] {
+    Ok([v.code])
+}
+
+fn turn_item_group(_key: Bytes, v: TurnItem) -> Result[List[u64], Capacity] {
+    Ok([v.group])
+}
+
+type TurnItems: shareable + send {
+    rows: Table[Bytes, TurnItem],
+    by_code: Index[u64, Bytes, TurnItem, ()],
+    by_group: Index[u64, Bytes, TurnItem, ()],
+}
+
+fn turn_items(mut db: Db, mode: Mode) -> Result[TurnItems, Error] waits {
+    let mut d = declare(db, mode)?
+    let mut items = declare_table_with(mut d, "items", std.codec.key_bytes(), turn_item_codec())?
+    let by_code = index(mut d, mut items, "by_code", Unique, turn_item_code, std.codec.key_u64())?
+    let by_group = index(mut d, mut items, "by_group", Many, turn_item_group, std.codec.key_u64())?
+    let rows = finish(mut d, take items)?
+    let _ = seal(mut db, take d)?
+    Ok(TurnItems(rows: rows, by_code: by_code, by_group: by_group))
+}
+
+// Row 0 is the contended row. Its key is wider than a recycled key buffer.
+fn turn_item_key(i: u64) -> Bytes {
+    let mut key: Bytes = list.new()
+    if i == 0u64 {
+        list.fill(mut key, 40u64, 0xffu8)
+    }
+    list.extend(mut key, types.key_word(i))
+    take key
+}
+
+fn turn_item_seek(tx: Tx, t: TurnItems, i: u64) -> Result[TurnItem, Bytes] {
+    match fetch(tx, t.rows, turn_item_key(i)) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Error(b"missing"),
+        Error(_) => Error(b"fetch"),
+    }
+}
+
+fn turn_schema_body(
+    mut draft: BodyDraft,
+    writes: WriteIndexes,
+    t: TurnItems,
+    kind: u64,
+    p: u64,
+) -> Result[Bytes, Bytes] {
+    apply_body(
+        mut draft,
+        writes,
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            let hot = turn_item_seek(tx, t, 0u64)?
+            let next = TurnItem(code: hot.code + TURN_ITEM_ROWS, group: hot.group + 1u64)
+            let reply = types.key_word(hot.code)
+            if kind == 0u64 || kind == 1u64 {
+                if let Error(_) = put(mut tx, t.rows, turn_item_key(0u64), next) {
+                    return Error(b"put")
+                }
+                if kind == 1u64 {
+                    return Error(take reply)
+                }
+                return Ok(take reply)
+            }
+            if kind == 2u64 {
+                let other = turn_item_seek(tx, t, 5u64)?
+                let clash = TurnItem(code: other.code, group: next.group)
+                return match put(mut tx, t.rows, turn_item_key(0u64), clash) {
+                    Ok(_) => Ok(take reply),
+                    Error(_) => Error(b"clash"),
+                }
+            }
+            if kind == 3u64 {
+                if let Error(_) = delete(mut tx, t.rows, turn_item_key(0u64)) {
+                    return Error(b"delete")
+                }
+                if let Error(_) = put(mut tx, t.rows, turn_item_key(0u64), next) {
+                    return Error(b"reinsert")
+                }
+                return Ok(take reply)
+            }
+            if kind == 4u64 {
+                if let Error(_) = put(mut tx, t.rows, turn_item_key(0u64), next) {
+                    return Error(b"put")
+                }
+                let huge: Bytes = list.with_capacity(131072u64)
+                return Ok(types.key_word(list.capacity(huge)))
+            }
+            if kind == 5u64 {
+                let at = 1u64 + (p * 977u64 + 500u64) % (TURN_ITEM_ROWS - 1u64)
+                let cold = turn_item_seek(tx, t, at)?
+                let moved = TurnItem(code: cold.code, group: cold.group + 100u64)
+                if let Error(_) = put(mut tx, t.rows, turn_item_key(at), moved) {
+                    return Error(b"put")
+                }
+                return Ok(types.key_word(cold.group + hot.group))
+            }
+            if kind == 6u64 {
+                let mut sum = 0u64
+                for _ in 0u64 .. TURN_SCHEMA_STEPS {
+                    sum += turn_item_seek(tx, t, 0u64)?.group
+                }
+                return Ok(types.key_word(sum))
+            }
+            let mut found = 0u64
+            let Ok(
+                take matches,
+            ) = lookup(tx, t.by_group, Included(hot.group), Included(hot.group)) else {
+                return Error(b"lookup")
+            }
+            let mut rows = take matches
+            while let Ok(Some((_, v))) = next_indexed(mut rows) forever {
+                found += v.code
+            }
+            Ok(types.key_word(found))
+        },
+    )
+}
+
+type TurnSchemaAnswer: key {
+    kind: String,
+    text: Bytes,
+    version: Option[u64],
+    requested: u64,
+    available: u64,
+}
+
+fn turn_schema_answer(kind: String, text: Bytes, version: Option[u64]) -> TurnSchemaAnswer {
+    TurnSchemaAnswer(
+        kind: clone(kind),
+        text: clone(text),
+        version: version,
+        requested: 0u64,
+        available: 0u64,
+    )
+}
+
+fn turn_schema_outcome(take ran: Outcome[Bytes, Bytes]) -> TurnSchemaAnswer {
+    match take ran {
+        Committed(take done) => {
+            turn_schema_answer("done", done.value, tb_done_version(done.info))
+        },
+        Aborted(take undone) => turn_schema_answer("undone", undone.value, None),
+        Failed(store.Raised(_)) => turn_schema_answer("raised", b"", None),
+        Failed(store.Conflict(take why)) => {
+            turn_schema_answer("conflict", string.as_bytes(why), None)
+        },
+        Failed(store.Drift(take why)) => turn_schema_answer("drift", string.as_bytes(why), None),
+        Refused(_) => turn_schema_answer("refused", b"", None),
+        Stopped(
+            OutOfTime(steps: steps, ..),
+        ) => TurnSchemaAnswer(
+            kind: "steps",
+            text: b"",
+            version: None,
+            requested: steps,
+            available: 0u64,
+        ),
+    }
+}
+
+fn turn_schema_stop(take why: Stop, version: u64) -> TurnSchemaAnswer {
+    let (kind, limit): (String, (u64, u64)) = match take why {
+        store.Raised(code) => ("raised", (int.widen(code), 0u64)),
+        store.OutOfSteps(n) => ("steps", (n, 0u64)),
+        store.OutOfBytes(room) => ("bytes", (room.requested, room.available)),
+        store.Conflict(_) => ("conflict", (0u64, 0u64)),
+        store.ReplyMax(room) => ("reply", (room.requested, room.available)),
+    }
+    TurnSchemaAnswer(
+        kind: kind,
+        text: b"",
+        version: Some(version),
+        requested: limit.0,
+        available: limit.1,
+    )
+}
+
+type TurnSchemaImage: key {
+    answers: List[TurnSchemaAnswer],
+    rows: List[(Bytes, u64, u64)],
+    by_code: List[Bytes],
+    by_group: List[Bytes],
+    logical: u64,
+    rerun_attempts: u64,
+    rerun_steps: u64,
+    version: u64,
+}
+
+fn turn_schema_image(
+    mut db: Db,
+    t: TurnItems,
+    take answers: List[TurnSchemaAnswer],
+) -> Result[TurnSchemaImage, Error] waits {
+    let charges = accounts(db)
+    let at = main_commit_version(db)
+    let Committed(
+        take done,
+    ) = run_scoped(
+        mut db,
+        None,
+        scoped fn(
+            mut tx: Tx,
+        ) -> Result[(List[(Bytes, u64, u64)], List[Bytes], List[Bytes]), Error] {
+            let mut rows: List[(Bytes, u64, u64)] = list.new()
+            for i in 0u64 .. TURN_ITEM_ROWS {
+                let v = option.unwrap(fetch(tx, t.rows, turn_item_key(i))?)
+                list.push(mut rows, (turn_item_key(i), v.code, v.group))
+            }
+            let mut codes: List[Bytes] = list.new()
+            let mut code_rows = lookup(tx, t.by_code, Unbounded, Unbounded)?
+            while let Some((take key, _)) = next_indexed(mut code_rows)? forever {
+                list.push(mut codes, take key)
+            }
+            let mut groups: List[Bytes] = list.new()
+            let mut group_rows = lookup(tx, t.by_group, Unbounded, Unbounded)?
+            while let Some((take key, _)) = next_indexed(mut group_rows)? forever {
+                list.push(mut groups, take key)
+            }
+            Ok((take rows, take codes, take groups))
+        },
+    )? else {
+        fail("read schema image")
+    }
+    let Done(value: (take rows, take by_code, take by_group), ..) = take done
+    Ok(TurnSchemaImage(
+        answers: take answers,
+        rows: take rows,
+        by_code: take by_code,
+        by_group: take by_group,
+        logical: charges.logical,
+        rerun_attempts: charges.rerun_attempts,
+        rerun_steps: charges.rerun_steps,
+        version: at,
+    ))
+}
+
+fn turn_schema_prefix(
+    tasks: Tasks,
+    c: Clock,
+    script: List[(bool, u64, String)],
+    batched: bool,
+    cold: bool,
+) -> Result[TurnSchemaImage, Error] waits {
+    let mut opts = journal_crash_options()
+    opts.pack_bytes = 1048576
+    opts.group_commits = 64
+    let (
+        mut root,
+        mut server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(23), CSIM_ROOM)
+    let mut db = open_funded(tasks, root, c, provide.random(103), clone(opts))?
+    let mut t = turn_items(mut db, Migrate)?
+    let Committed(_) = run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            for i in 0u64 .. TURN_ITEM_ROWS {
+                put(mut tx, t.rows, turn_item_key(i), TurnItem(code: i, group: i / 8u64))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("seed indexed rows")
+    }
+    // A reopened store loads its leaves on demand and leaves the batch path.
+    if cold {
+        let _ = checkpoint(mut db)?
+        close(take db)?
+        let image = sim_disk_unmount(take root, take server)
+        let (
+            take next_root,
+            take next_server,
+        ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(29), CSIM_ROOM)
+        root = take next_root
+        server = take next_server
+        opts.create = false
+        db = open_funded(tasks, root, c, provide.random(107), clone(opts))?
+        t = turn_items(mut db, Open)?
+    }
+    assert(manage_journal_groups(mut db))
+    let name = law_stream_name(b"turn-schema", 4000u64)
+    let QueueReady(
+        take owner,
+        None,
+        None,
+    ) = resume_queue(
+        mut db,
+        name,
+        queue_binding([3u8; 16], [4u8; 16]),
+        1,
+        1,
+        None,
+        None,
+        true,
+    )? else {
+        fail("open schema queue")
+    }
+    let plan = Plan(n_e: 65536, s_e: TURN_SCHEMA_STEPS, reply_max: 64, trace: None)
+    let entry = b"turn-schema"
+    let mut answers: List[TurnSchemaAnswer] = list.new()
+    let mut p = 0u64
+    for i in 0u64 .. list.len(script) {
+        let (ordered, kind, end) = view script[i]
+        let reruns = accounts(db).rerun_attempts
+        if batched && !turn_batch_active(db) {
+            let _ = begin_turn_batch(mut db)?
+        }
+        let body = scoped fn(mut d: BodyDraft, w: WriteIndexes) -> Result[Bytes, Bytes] {
+            turn_schema_body(mut d, w, t, kind, i)
+        }
+        if !ordered {
+            let ran = if batched {
+                run_draft_in_turn(mut db, Some(TURN_SCHEMA_STEPS), body)?
+            } else {
+                run_draft_scoped(mut db, Some(TURN_SCHEMA_STEPS), body)?
+            }
+            list.push(mut answers, turn_schema_outcome(take ran))
+            assert(!cold || kind != 5u64 || accounts(db).rerun_attempts > reruns)
+            assert(!batched || cold || end != "done" || turn_batch_active(db))
+            continue
+        }
+        let digest = request_digest(entry, types.key_word(p))
+        let served = result
+            .unwrap(serve_ordered_in_turn(mut db, owner, p, digest, entry, 64, plan, body))
+        p += 1u64
+        match take served {
+            TurnCommitted(take r, v) => {
+                list.push(mut answers, turn_schema_answer("done", r.reply, Some(v)))
+            },
+            TurnKept(take r, v) => {
+                list.push(mut answers, turn_schema_answer("undone", r.reply, Some(v)))
+            },
+            TurnFailed(take pending, take why) => {
+                let Pending(completion: take complete) = take pending
+                let Committed(
+                    _,
+                ) = result
+                    .unwrap(serve_draft_scoped(
+                    mut db,
+                    take complete,
+                    plan,
+                    scoped fn(mut _d: BodyDraft, _w: WriteIndexes) -> Result[Bytes, Bytes] {
+                        Ok(clone(b"stopped"))
+                    },
+                )) else {
+                    fail("record stopped call")
+                }
+                list.push(mut answers, turn_schema_stop(take why, main_commit_version(db)))
+            },
+            store.TurnNoRoom(..)
+                | store.TurnParked(..)
+                | store.TurnDuplicate(..)
+                | store.TurnSettled(..)
+                | store.TurnGap(..)
+                | store.TurnJoined
+                | store.TurnBusy
+                | store.TurnLost
+                | store.TurnMismatch => fail("schema call was not run"),
+        }
+        assert(!cold || kind != 5u64 || accounts(db).rerun_attempts > reruns)
+        assert(!batched || cold || end != "done" || turn_batch_active(db))
+    }
+    flush_turn_batch(mut db)?
+    let _ = submit_journal_group(mut db, true)?
+    let live = turn_schema_image(mut db, t, clone(answers))?
+    let end = checkpoint(mut db)?
+    durable(mut db, end)?
+    opts.create = false
+    drop(take db)
+    let mut crashed = sim_disk_unmount(take root, take server)
+    let mut cut = std.sim.world.plan(31)
+    std.sim.fs.crash(mut crashed, mut cut)
+    let (again, serving) = sim_disk_mount(tasks, c, take crashed, std.sim.world.plan(37), CSIM_ROOM)
+    let mut reopened = open_funded(tasks, again, c, provide.random(109), opts)?
+    let t = turn_items(mut reopened, Open)?
+    let kept = turn_schema_image(mut reopened, t, take answers)?
+    assert(kept.rows == live.rows && kept.by_code == live.by_code)
+    assert(kept.by_group == live.by_group && list.len(kept.by_code) == TURN_ITEM_ROWS)
+    drop(take reopened)
+    let _ = sim_disk_unmount(take again, take serving)
+    Ok(take live)
+}
+
+// A second schema: custom codec, wide contended key, a Unique and a Many index,
+// app aborts, index clashes, exhausted byte and step grants, resident and cold.
+@test
+fn turn_batch_indexed_schema_matches_serial_prefixes(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(4000u64, 4000u64)
+    let script: List[
+        (bool, u64, String),
+    ] = [
+        (false, 0u64, "done"),
+        (false, 1u64, "undone"),
+        (true, 0u64, "done"),
+        (true, 5u64, "done"),
+        (false, 2u64, "undone"),
+        (true, 1u64, "undone"),
+        (false, 5u64, "done"),
+        (true, 4u64, "bytes"),
+        (false, 7u64, "done"),
+        (true, 2u64, "undone"),
+        (false, 3u64, "done"),
+        (true, 3u64, "done"),
+        (false, 6u64, "steps"),
+        (true, 7u64, "done"),
+        (true, 6u64, "steps"),
+        (false, 0u64, "done"),
+        (true, 5u64, "done"),
+    ]
+    for cold in [false, true] {
+        for count in 1u64 ..= list.len(script) {
+            let mut prefix: List[(bool, u64, String)] = list.new()
+            for i in 0u64 .. count {
+                list.push(mut prefix, clone(script[i]))
+            }
+            let serial = turn_schema_prefix(tasks, c, prefix, false, cold)?
+            let batched = turn_schema_prefix(tasks, c, prefix, true, cold)?
+            for i in 0u64 .. count {
+                if serial.answers[i].kind != script[i].2 {
+                    fail("call \(i) ended \(serial.answers[i].kind), not \(script[i].2)")
+                }
+                if serial.answers[i] != batched.answers[i] {
+                    fail(
+                        "cold \(cold) prefix \(count) call \(i) serial \(serial.answers[i].kind) \(serial.answers[i].requested)/\(serial.answers[i].available) batched \(batched.answers[i].kind) \(batched.answers[i].requested)/\(batched.answers[i].available)",
+                    )
+                }
+            }
+            assert(serial == batched)
+        }
+    }
+    Ok(())
+}

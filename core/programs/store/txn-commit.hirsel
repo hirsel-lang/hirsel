@@ -577,7 +577,9 @@ fn vacant_prepared() -> Prepared {
     )
 }
 
-// A stop can drop the checked-out box. Only an empty draft may cross attempts.
+// A stop can drop the checked-out box. Only an empty draft may cross attempts:
+// every field `seal_prepared` does not write is vacant, and a pooled inline plan
+// is blank so the next call plans into it.
 pkg fn reserve_prepared(pool: PreparedPool) {
     cell.with(
         pool,
@@ -813,17 +815,9 @@ pkg fn seal_prepared[Event: inert + shareable + send](
             break
         }
     }
-    let pages_state = match replace(mut tx.owned.roots, None) {
-        Some(
-            take r,
-        ) => MaterializedRan(box
-            .new(MaterializedRanPages(roots: box.unbox(take r), streams: StreamsReady))),
-        None => NoRanPages,
-    }
-    let disposition = if returned_ok
-        && !saw_info
-        && pages.data_row_count(tx.owned.ops.rows) == 0
-        && pages.data_row_count(tx.owned.stream_ops.rows) == 0 {
+    let no_rows = pages.data_row_count(tx.owned.ops.rows) == 0
+        && pages.data_row_count(tx.owned.stream_ops.rows) == 0
+    let disposition = if returned_ok && !saw_info && no_rows {
         PrepareReadOnly
     } else {
         PrepareCommit
@@ -835,8 +829,13 @@ pkg fn seal_prepared[Event: inert + shareable + send](
         },
         None => box.new(vacant_prepared()),
     }
-    draft.pages = take pages_state
-    draft.tiered_plan = None
+    if let Some(take r) = replace(mut tx.owned.roots, None) {
+        draft
+            .pages = MaterializedRan(box
+            .new(MaterializedRanPages(roots: box.unbox(take r), streams: StreamsReady)))
+    } else if no_rows {
+        draft.pages = NoRanPages
+    }
     draft.tiered = tiered_total
     draft.live = live_bytes
     move_prepared_rows(mut draft.ops, mut tx.owned.ops.rows)
@@ -845,15 +844,9 @@ pkg fn seal_prepared[Event: inert + shareable + send](
     draft.frame_tail = tx.owned.frame_tail
     move_prepared_rows(mut draft.stream_ops, mut tx.owned.stream_ops.rows)
     draft.window_commit = replace(mut tx.owned.window_commit, None)
-    draft.stream_callers = None
     draft.keyed = replace(mut tx.owned.keyed, None)
     draft.first_stamp = first_stamp
-    draft.directory = KeepDirectory
-    draft.keep_slots = false
-    draft.freed = None
-    draft.exact = false
     draft.admits_data = admits_data
-    draft.admits_rows = false
     draft.disposition = disposition
     Ok(take draft)
 }
@@ -942,15 +935,15 @@ pkg fn recycle_prepared(
     let tail_slot = draft.frame_tail
     if pages.data_row_count(draft.ops) <= 2u64 {
         if let Some(take op0) = replace(mut draft.ops.first[0u64], None) {
+            let format.DataOp(key: take key0, ..) = take op0
             if tail_slot != 0u64 {
-                let mut row0 = take op0
-                recycle_key_buf(warm, replace(mut row0.key, list.new()))
+                recycle_key_buf(warm, take key0)
             }
         }
         if let Some(take op1) = replace(mut draft.ops.first[1u64], None) {
+            let format.DataOp(key: take key1, ..) = take op1
             if tail_slot != 1u64 {
-                let mut row1 = take op1
-                recycle_key_buf(warm, replace(mut row1.key, list.new()))
+                recycle_key_buf(warm, take key1)
             }
         }
         draft.ops.count_word = 0u64
@@ -960,34 +953,26 @@ pkg fn recycle_prepared(
     } else {
         draft.ops = pages.new_data_rows()
     }
-    if pages.data_row_count(draft.stream_ops) <= 2u64 {
-        draft.stream_ops.first = [None, None]
-        draft.stream_ops.count_word = 0u64
-        draft.stream_ops.paths = [None, None]
-        draft.stream_ops.arena = None
-        draft.stream_ops.rest = None
-    } else {
+    if draft.stream_ops.count_word != 0u64 || option.is_some(draft.stream_ops.arena) {
         draft.stream_ops = pages.new_data_rows()
     }
-    draft.pages = NoRanPages
+    if let InlineRan(mut plan) = draft.pages {
+        plan.data = page_layout.inline_plan(0)
+        plan.streams = NoStreams
+    } else {
+        draft.pages = NoRanPages
+    }
     draft.tiered_plan = None
-    draft.tiered = None
-    draft.live = 0u64
     draft.frame = None
     draft.order = InOrder
-    draft.base_stamp = 0u64
-    draft.frame_tail = pages.NO_FRAME_TAIL
     draft.window_commit = None
     draft.stream_callers = None
     draft.keyed = None
-    draft.first_stamp = 0u64
     draft.directory = KeepDirectory
     draft.keep_slots = false
     draft.freed = None
     draft.exact = false
-    draft.admits_data = false
     draft.admits_rows = false
-    draft.disposition = PrepareCommit
     cell.set(pool, Some(take draft))
 }
 
@@ -1108,7 +1093,9 @@ fn prepare_metered_pages_inner(
         }
     let mut planned_inline = false
     if can_inline {
-        prepared.pages = InlineRan(empty_inline_draft())
+        if !is_inline_ran(prepared.pages) {
+            prepared.pages = InlineRan(empty_inline_draft())
+        }
         let fit = if let InlineRan(mut draft) = prepared.pages {
             plan_inline_draft_into(
                 prepared.ops,
