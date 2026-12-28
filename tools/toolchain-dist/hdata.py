@@ -197,7 +197,11 @@ def emulator(target):
     machine = target.partition('-')[0]
     if not target.endswith('-linux-gnu') or machine == platform.machine():
         return []
-    return [user_emulator(machine)]
+    cmd = [user_emulator(machine)]
+    sysroot = Path(f'/usr/{machine}-linux-gnu')
+    if not os.environ.get('QEMU_LD_PREFIX') and (sysroot / 'lib').is_dir():
+        cmd.extend(['-L', str(sysroot)])
+    return cmd
 
 
 def libraries(names):
