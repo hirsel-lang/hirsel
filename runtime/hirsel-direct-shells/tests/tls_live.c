@@ -251,12 +251,30 @@ static void zero_tail(Word base, Word used, Word cap) {
 
 extern void *__real_calloc(size_t, size_t) __attribute__((weak));
 static size_t refuse_size;
+static _Thread_local void *plain_buffer;
+static _Thread_local size_t plain_size;
+static _Thread_local unsigned plain_mode, plain_calls, plain_wipes;
+enum { COMPLETE = 1, SHORT, FAILED, PARTIAL, NO_PROGRESS, CANCEL_AFTER };
+
+extern Word __real_hirsel_core_host_socket_send(Word, Word, Word, Word) __attribute__((weak));
+Word __wrap_hirsel_core_host_socket_send(Word fd, Word data, Word n, Word flags) {
+    if (plain_mode) {
+        assert(data == (Word)plain_buffer + plain_size - 1 - n);
+        ++plain_calls;
+        if (plain_mode == FAILED || (plain_mode == PARTIAL && plain_calls == 2))
+            return (Word)-32;
+        if (plain_mode == NO_PROGRESS) return 0;
+        if (plain_mode != COMPLETE && n > 3) n = 3;
+    }
+    return __real_hirsel_core_host_socket_send(fd, data, n, flags);
+}
 
 extern uint8_t __real_hirsel_core_cancel_visible(Word) __attribute__((weak));
 static _Thread_local Stream *cancel_batch;
 static _Thread_local unsigned send_checks;
 
 uint8_t __wrap_hirsel_core_cancel_visible(Word ctx) {
+    if (plain_mode == CANCEL_AFTER && plain_calls) return 1;
     if (cancel_batch && cancel_batch->pending && ++send_checks == 2) {
         cancel_batch = NULL;
         return 1;
@@ -1061,7 +1079,57 @@ void *__wrap_calloc(size_t n, size_t size) {
         refuse_size = 0;
         return NULL;
     }
-    return __real_calloc(n, size);
+    void *p = __real_calloc(n, size);
+    if (plain_mode && n == 1 && size == plain_size) {
+        assert(!plain_buffer && p);
+        plain_buffer = p;
+    }
+    return p;
+}
+
+static void plain_sealed(Word ctx, Address listener) {
+    Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, listener.port, 0,0,0,0));
+    Address peer = hirsel_core_host_accept(ctx, listener.value, 0,0,0,0);
+    assert(!peer.status && !peer.error);
+    Outcome tx = hirsel_core_net_split(ctx, socket, 0);
+    Outcome rx = hirsel_core_net_split(ctx, peer.value, 0);
+    assert(ok(tx) && ok(rx));
+    Word words[] = {1, 0, 0, 0}, id = seal(ctx, text("pencil"), "tls_send(alpha.test)");
+    Buffer wire = text("[]"), secrets = {&id, 1, 0}, marks = {words, 4, 0};
+#define PLAIN_SEND(w, kind) hirsel_core_host_send_secret(ctx, w, &wire, &secrets, &marks, kind,0,0,0)
+    denied(PLAIN_SEND(tx.written, 128));
+    hirsel_core_secret_drop(ctx, id);
+    id = seal(ctx, text("pencil"), "tcp_send");
+    denied(PLAIN_SEND(tx.written, 0));
+    denied(PLAIN_SEND(tx.value, 128));
+    words[0] = 3;
+    denied(PLAIN_SEND(tx.written, 128));
+    words[0] = 1;
+    plain_size = sizeof "[pencil]";
+    refuse_size = plain_size;
+    assert(PLAIN_SEND(tx.written, 128).error == 13 && !refuse_size);
+    for (unsigned mode = COMPLETE; mode <= CANCEL_AFTER; ++mode) {
+        plain_mode = mode;
+        plain_calls = plain_wipes = 0;
+        Outcome r = PLAIN_SEND(tx.written, 128);
+        plain_mode = 0;
+        assert(plain_wipes == 1 && !plain_buffer && !r.value);
+        if (mode == COMPLETE || mode == SHORT) {
+            assert(!r.status && !r.error && !r.written);
+            assert(plain_calls == (mode == SHORT ? 3u : 1u));
+            receive(ctx, rx.value, "[pencil]");
+        } else {
+            assert(r.status || r.error);
+            assert(r.written == (mode == PARTIAL || mode == CANCEL_AFTER));
+            if (r.written) receive(ctx, rx.value, "[pe");
+        }
+    }
+#undef PLAIN_SEND
+    hirsel_core_secret_drop(ctx, id);
+    hirsel_core_socket_drop(ctx, tx.value);
+    hirsel_core_socket_drop(ctx, tx.written);
+    hirsel_core_socket_drop(ctx, rx.value);
+    hirsel_core_socket_drop(ctx, rx.written);
 }
 
 static void refuse_handshake_blocks(Word ctx, Address listener) {
@@ -1090,6 +1158,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     private_key = file("server/alpha.p8", doc);
     Address a = hirsel_core_host_listen(ctx, 2, 0,0,0x7f000001, 0, 4, 0);
     assert(!a.status && !a.error && a.port);
+    if (__real_calloc && __real_hirsel_core_host_socket_send) plain_sealed(ctx, a);
     if (__real_calloc) refuse_handshake_blocks(ctx, a);
     Value v = {8,8,8,0};
     for (scenario = PLAIN; scenario <= UNREQUESTED; ++scenario) {
@@ -1342,6 +1411,11 @@ char *__wrap_getenv(const char *name) {
 #define SCRATCH "# scratch"
 extern void __real_free(void *);
 void __wrap_free(void *p) {
+    if (p && p == plain_buffer) {
+        zero_tail((Word)p, 0, plain_size);
+        ++plain_wipes;
+        plain_buffer = NULL;
+    }
     assert(!p || ((Word)p != held_transcript && (Word)p != held_client &&
                   (Word)p != held_server && (Word)p != held_session));
     assert(!p || !memmem(p, malloc_usable_size(p), SCRATCH, sizeof SCRATCH - 1));

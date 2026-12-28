@@ -206,7 +206,7 @@ static uint8_t vectors(Word ctx, Word cfg, Word result) {
 static uint8_t empty(Word ctx, Word cfg, Word result) {
     (void)cfg;
     (void)result;
-    unsigned char raw[256] = {0}, keys[3136], out[HEADERS], tag[16];
+    unsigned char raw[384] = {0}, keys[3136], out[HEADERS], tag[16];
     Buffer f = {raw, 0, 0}, pubs = {keys, 0, 3136}, h = {out, 0, HEADERS}, chunk = {tag, 0, 16};
     fields(&f);
     Word key = secret(ctx, &restore, 4);
@@ -221,8 +221,29 @@ static uint8_t empty(Word ctx, Word cfg, Word result) {
     memset(out, 42, sizeof out);
     assert(EMPTY(rng).error == 2 && !h.len && out[0] == 42);
     pubs.data += 1568;
-    for (int i = 0; i < 2; ++i) {
+    Buffer custom = TEXT("hse1.abcdefghijklmnopqrstuvwxyz_0123456789-abcdefghijklmnopqrstuvwxyz");
+    assert(custom.len == 69);
+    Word bound = secret(ctx, &custom, 4);
+    Word ordinary = secret(ctx, &kdf, 4);
+    assert(HSE(0, ordinary, (Word)&pubs).error == 1);
+    hirsel_core_secret_drop(ctx, ordinary);
+    Word original = f.len;
+    for (int i = 0; i < 3; ++i) {
         h.len = chunk.len = 0;
+        if (i == 2) {
+            memset(raw + original, 0, 8);
+            f.len += 8 + custom.len;
+            raw[original + 7] = custom.len;
+            memcpy(raw + original + 8, custom.data, custom.len);
+            raw[f.len - 1] = '!';
+            assert(EMPTY(rng).error == 2 && !h.len);
+            raw[f.len - 1] = 'z';
+            raw[original + 7]++;
+            f.len++;
+            assert(EMPTY(rng).error == 2 && !h.len);
+            raw[original + 7]--;
+            f.len--;
+        }
         Word sealer = ok(EMPTY(i ? 4 : rng));
         assert(ok(HSE(4, sealer, (Word)&chunk)) == 16 && chunk.len == 16);
         hirsel_core_hostfile_drop(ctx, sealer);
@@ -236,12 +257,14 @@ static uint8_t empty(Word ctx, Word cfg, Word result) {
         memcpy(leaf + 57, tag, 16);
         assert(hirsel_core_transcript_hash(1, leaf, 73, commit + 96));
         f.len += 144;
-        Word opening = ok(OPEN(key));
+        assert(OPEN(i == 2 ? key : bound).error == 1);
+        Word opening = ok(OPEN(i == 2 ? bound : key));
         Buffer proof = {0};
         assert(ok(READ(0)) == 0 && !chunk.len);
         hirsel_core_hostfile_drop(ctx, opening);
         f.len -= 144;
     }
+    hirsel_core_secret_drop(ctx, bound);
     hirsel_core_secret_drop(ctx, key);
     return 0;
 }

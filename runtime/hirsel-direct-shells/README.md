@@ -1409,6 +1409,14 @@ Linux timestamps require socket options set before lending. The runtime uses
 the defaults of 256 queued completions and 64 drained per socket at a time. An
 idle stamped writer waits for its error queue and costs no turns.
 
+## Sealed TCP writes
+
+`tcp.send_secret` passes bit 7 of the deadline kind to `hirsel_core_host_send_secret`.
+Only a live plain TCP write half and secrets with the exclusive `tcp_send` use
+are eligible. The shell finishes short writes, reports any spent prefix on
+failure and erases the entire rendered allocation before freeing it. Ordinary
+deadline kinds retain the verified TLS and served-provider paths.
+
 ## HSE1
 
 Call `hirsel_core_host_io(ctx, 222, handle, operand, mode, site)`. The
@@ -1428,12 +1436,13 @@ consecutive native u64 words. A star means one pointer to a pinned
 Mode 3 takes the whole object's length. Its fields contain a purpose byte
 (5 or 6), generation and epoch, then deployment, tenant, namespace and
 object, each prefixed by its byte count. All those integers after purpose
-are big-endian u64. Mode 1 appends the three 48-byte commitment digests
+are big-endian u64. An optional fifth length-prefixed field supplies the
+exclusive HSE1 use label. Omission selects `store_restore`. Mode 1 appends the three 48-byte commitment digests
 to the same fields in header, recipients, root order. Public keys are
 concatenated 1,568-byte ML-KEM-1024 keys. Proofs contain 48-byte siblings
 from the leaf up. See [HSE1 sealed objects](../../docs/spec/core-crypto.md#hse1-sealed-objects).
 
-Modes 0 and 1 borrow a 64-byte `store_restore` Secret. Modes 0 and 3
+Modes 0 and 1 borrow a 64-byte HSE1 Secret. Mode 1 requires its exact label. Modes 0 and 3
 append to the output buffer. Modes 2 and 4 replace the chunk in place
 and update its length. Drop each returned handle with
 `hirsel_core_hostfile_drop(ctx, handle)`. The first authentication failure

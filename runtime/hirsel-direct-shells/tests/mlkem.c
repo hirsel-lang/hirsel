@@ -9,7 +9,9 @@ typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { uint8_t *data; Word len, cap; } Bytes;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
-extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Bytes **, uint8_t, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
+extern Outcome hirsel_core_provide_random_tape(Word, Bytes *, Word);
+extern Outcome hirsel_core_provide_random(Word, Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern void hirsel_core_shake256(const uint8_t *, Word, uint8_t *, Word);
@@ -126,9 +128,38 @@ static void published(Word ctx, uint8_t base, Word public_len, Word private_len,
     runs++;
 }
 
+static void provider_draws(Word ctx) {
+    uint8_t tape[96], recorded[96], control[96], public[1184], private[2400];
+    assert(vectors[0][0] == 'G');
+    memcpy(tape, vectors[0] + 3, 64);
+    memset(tape + 64, 0x5a, 32);
+    Bytes src = {tape, 96, 96};
+    Outcome rng = hirsel_core_provide_random_tape(ctx, &src, 7);
+    assert(!rng.error && !rng.status && rng.value);
+    Bytes seed = {recorded, 0, 64}, message = {recorded + 64, 0, 32};
+    Outcome r = hirsel_core_host_io(ctx, 18, rng.value, &seed, 0, 7);
+    assert(!r.error && !r.status && r.written == 64 && seed.len == 64);
+    r = hirsel_core_host_io(ctx, 18, rng.value, &message, 0, 7);
+    assert(!r.error && !r.status && r.written == 32 && message.len == 32);
+    assert(!memcmp(recorded, vectors[0] + 3, 64) && recorded[95] == 0x5a);
+    Bytes ek = {public, 1184, 1184}, dk = {private, 2400, 2400};
+    assert(call(ctx, 0, 0, (Bytes *[]){&seed, &ek, &dk}) == 1);
+    assert(!memcmp(public, vectors[0] + 67, 1184));
+    assert(!memcmp(private, vectors[0] + 67 + 1184, 2400));
+    for (unsigned i = 0; i < 2; ++i) {
+        rng = hirsel_core_provide_random(ctx, 73, 7);
+        assert(!rng.error && !rng.status && rng.value);
+        Bytes draw = {i ? control : recorded, 0, 96};
+        r = hirsel_core_host_io(ctx, 18, rng.value, &draw, 0, 7);
+        assert(!r.error && !r.status && r.written == 96 && draw.len == 96);
+    }
+    assert(!memcmp(recorded, control, 96));
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
+    provider_draws(ctx);
     assert(hirsel_core_limit_enter(ctx, 0).ptr);
     roundtrip(ctx, 0, 1184, 2400, 1088);
     roundtrip(ctx, 3, 1568, 3168, 1568);

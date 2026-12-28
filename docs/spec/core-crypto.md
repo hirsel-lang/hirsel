@@ -406,14 +406,19 @@ pub opaque resource type Sealer
 pub opaque resource type Opening
 
 pub fn seal(o: Object, epoch: u64, recipients: List[Bytes], len: u64, r: Random, mut headers: Bytes) -> Result[Sealer, KeyError]
+pub fn seal_with(o: Object, epoch: u64, recipients: List[Bytes], len: u64, label: String, r: Random, mut headers: Bytes) -> Result[Sealer, KeyError]
 pub fn seal_chunk(mut s: Sealer, mut chunk: Bytes) -> Result[(), KeyError] noalloc
 pub fn open(key: Secret[Bytes], o: Object, epoch: u64, c: Commitment, headers: Bytes) -> Result[Opening, KeyError]
+pub fn open_with(key: Secret[Bytes], o: Object, epoch: u64, c: Commitment, label: String, headers: Bytes) -> Result[Opening, KeyError]
 pub fn open_chunk(mut o: Opening, index: u64, proof: Bytes, mut chunk: Bytes) -> Result[(), KeyError] noalloc
 pub fn recipient(key: Secret[Bytes], mut public: Bytes) -> Result[u64, KeyError]
 ```
 
 `KeyError` is [TLS-5](tls.md#tls-5-secrets)'s. A recipient key is a `Secret[Bytes]` whose one use
-is `store_restore` (TLS-5).
+is `store_restore` or `hse1.` followed by 1 to 64 lowercase ASCII letters, digits,
+underscores or hyphens. `seal` and `open` use `store_restore`. The `_with` operations
+take an explicit label. It must match the key policy and the committed header exactly.
+An invalid label returns `Invalid` before issue.
 
 ### The object
 
@@ -429,7 +434,7 @@ of the concatenation of its arguments is written `S(…)`.
 | deployment, tenant, namespace, object | four vecs, each of at most 255 bytes |
 | purpose | one byte: 5 for `Chunks`, 6 for `Checkpoint` |
 | generation | `u64` |
-| use ceiling | a vec holding the canonical text of a TLS-5 policy. This module writes and accepts the one word `store_restore` |
+| use ceiling | a vec holding the exact HSE1 use label |
 | nonce | 32 random bytes |
 | chunk size | `u32`, 65,536 |
 | length | `u64`, the plaintext length, at most 67,108,864 |
@@ -512,12 +517,12 @@ makes the object a function of its stream.
 object's H ‖ R ‖ MAC, and `c` is the commitment the caller holds for it. This is the
 only operation that uses the recipient key for the object. The results, in this order:
 
-- `Denied` before issue: `key` does not permit `store_restore`.
+- `Denied` before issue: `key` does not permit the requested label.
 - `Invalid` before issue: a field of `o` longer than 255 bytes.
 - `Capacity(c)` before issue: the current limit refuses the opening's charge of 66,048
   bytes.
 - `Denied`: `headers` is not an H with the fields of `o`, the use ceiling
-  `store_restore`, the chunk size 65,536 and a length within the limit, then an R for
+  matching the requested label, the chunk size 65,536 and a length within the limit, then an R for
   `epoch`, then a MAC, with nothing after; or H does not hash to `c.header`; or R ‖ MAC
   does not hash to `c.recipients`; or the key's id is not among R's recipients. No key
   is used.
@@ -541,8 +546,7 @@ and any of them more than once. The results, in this order:
 A refusal leaves `chunk` as it was, and no unverified plaintext reaches the program.
 
 `recipient(key, mut public)` appends the 1,568-byte public key of `key` to the spare of
-`public` and answers 1,568. It is `Denied` before issue when `key` does not permit
-`store_restore`, and `Capacity(c)` when the spare is shorter.
+`public` and answers 1,568. It is `Denied` before issue when `key` has no HSE1 use, and `Capacity(c)` when the spare is shorter.
 
 ### Failed opens
 
@@ -638,9 +642,11 @@ kernel for the specific backend, target, ISA and optimization settings.
 ### ML-KEM-768
 
 `mlkem.generate(Kem768, random, mut public)` appends the 1,184-byte FIPS 203
-encapsulation key and returns an opaque decapsulation key. Both generation and
-encapsulation require a live OS Random. A virtual or recorded Random returns
-`Denied` before consuming randomness or appending output.
+encapsulation key and returns an opaque decapsulation key. Generation draws 64 bytes and encapsulation draws
+32 bytes from the supplied `Random`. The host grant draws fresh OS entropy in
+deployed programs. A test can explicitly pass `provide.random(seed)` or
+`provide.random_tape(take bytes)` to reproduce an exchange. Those draws are
+predictable and only affect calls made with that handle.
 
 `mlkem.public_from_bytes` checks the length and every encoded coefficient.
 `mlkem.encapsulate` appends a 1,088-byte ciphertext on success. Its result and
