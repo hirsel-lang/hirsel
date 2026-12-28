@@ -1498,7 +1498,7 @@ the certificate helper's `certs/` directory. Changes take effect at child start.
 
 | Field under `host.certs` | Default and use |
 |---|---|
-| `supply` | Empty. Each `SuppliedCertificate(name, chain_file, key_file)` selects a leaf-first PEM chain and unencrypted PKCS#8 DER key for one declared name. P-256 and Ed25519 work. Invalid pairs leave the old row intact. Removing the entry resumes ACME. |
+| `supply` | Empty. Each `SuppliedCertificate(name, chain_file, key_file)` selects a leaf-first PEM chain and unencrypted PKCS#8 DER key for one declared name. TLS accepts P-256, Ed25519 and 2,048–4,096-bit RSA. QUIC reports `h3 unsupported leaf key` for an RSA name. The host logs an unusable pair by name and reason, reports `SupplyRefused` in status and keeps serving any valid stored pair. Other names continue normally. Removing the entry resumes ACME. |
 | `directory` | `https://acme-v02.api.letsencrypt.org/directory`. Explicit HTTP confines all CA requests to that cleartext origin. |
 | `roots_file`, `roots_sha256` | System trust. Set both to the CA PEM file and its 64 lowercase hex SHA-256 digits. DNS continues to use system trust. |
 | `contact`, `terms_agreed` | No contact and no agreement. Set a contact URI and accept terms before ordering. |

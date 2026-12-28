@@ -3238,8 +3238,8 @@ its own key. So a program that mints its server identity calls
 `sign_key(P256, r, "tls_serve sign(p256)", …)`, builds the certificate with `std.x509_build`,
 narrows the key to `tls_serve`, and drops the key that can still sign (TLS-8). For Ed25519
 and P-256 a `sign(<alg>)` holder can already make every signature a TLS 1.3 server makes.
-For RSA it cannot, because `sign(rs256)` is PKCS#1 v1.5 and TLS 1.3 signs with PSS; there
-the pairing adds PSS signatures over the protocol inputs. A `tls_serve` holder can
+For RSA the provider uses its RSA-PSS TLS signing path under `tls_serve`, while
+`sign(rs256)` remains the PKCS#1 v1.5 proof path. A `tls_serve` holder can
 sign the TLS 1.3 server CertificateVerify content (RFC 8446 §4.4.3) and, when TLS 1.2
 is enabled, the client and server randoms followed by the ephemeral ECDHE parameters
 (RFC 8422 §5.4). The provider constructs these inputs.
@@ -3367,6 +3367,7 @@ so `admit` returns the material rather than publishing it. Each owner installs o
 
 | owner | installs with |
 |---|---|
+| the HTTPS edge (CERT-5) | a fresh probe verified against the leaf using P-256, Ed25519 or 2,048–4,096-bit RSA, then a separate unwrap for `tls_serve` |
 | the object client (TLS-7) | its lane's `AuthState`, and each lane's refresh channel from the renewal task |
 | the WebTransport endpoint | `quic.set_identity`, for an identity that `browser_server` or `rotate` admitted |
 | the JWKS refresher | `latest.publish` of the verifier's seed |

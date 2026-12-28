@@ -49,7 +49,8 @@ pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiv
 |---|---|---|
 | `account` | directory URL, account URL, contact, the account key as a `wrap` blob, `kek_gen` | one row per directory; the key is ES256 |
 | `names` | name → its `Challenge` and the group that owns it | the holder derives these rows from committed `groups.front.names` over the edge feed |
-| `certs` | `{ name, issuer, chain, key_wrap, kek_gen, not_before, not_after, renew_at, ari }` | one row per name. `issuer` is the ACME directory or `None` for a supplied pair |
+| `certs` | `{ name, issuer, operator_supplied, chain, key_wrap, kek_gen, not_before, not_after, renew_at, ari }` | One row per name. `issuer` names a known ACME directory. A supplied pair has `operator_supplied` set and zero `renew_at`. |
+| `supply_errors` | `{ name, reason }` | Latest operator pair refusal for each affected declaration. |
 | `orders` | the order's step, its URLs, the new key as a `wrap` blob, `attempt`, `retry_at`, and whether it carries `replaces` | at most one live order per name |
 | `challenges` | `Http01(token)` → key authorisation, or `TlsAlpn01(name)` → the 32-byte digest | present only while an authorisation is pending |
 | `budget` | per `Budget` key, the commit times of the counted events inside its window | read before an order starts (CERT-3) |
@@ -98,15 +99,24 @@ pub fn carrier(directory: String, take line: Line, tasks: Tasks, take ca: Receiv
 
 - **Operator pairs.** At startup the helper reads each named leaf-first PEM chain
   and unencrypted PKCS#8 DER key. It checks validity and runs the Front installation
-  proof (CERT-5) before admitting the pair. P-256 and Ed25519 keys can sign that
-  proof. Unsupported key types, mismatched keys, wrong names and expired pairs
-  refuse startup before any replacement. A catalog reconciliation, including a
+  proof (CERT-5) before admitting the pair. TLS accepts P-256, Ed25519 and
+  2,048–4,096-bit RSA keys. An unreadable, mismatched, unsupported, expired or
+  otherwise invalid pair leaves the stored row intact. The helper logs the name
+  and reason. Status carries `SupplyRefused(name, reason)` alongside the state
+  of any retained certificate. Other pairs and ACME renewals proceed.
+  A catalog reconciliation, including a
   repeated position on restart, writes the chain and the key wrapped under the
   current edge KEK together. It retires prior orders, challenges and renewal alarms
   for that name. Already scheduled runs check the source before contacting the CA.
   A supplied pair needs no ACME account, DNS challenge, order budget or ARI.
   Status reports the expiry and no renewal time. Removing the supply entry returns
-  the name to ACME and retains the installed pair until replacement.
+  the name to ACME and retains the installed pair until replacement. Correcting
+  or removing a refused pair clears its refusal. A retained pair can serve only
+  while valid.
+- **Issuer identity.** An ACME row without an issuer uses the only stored
+  account directory when there is exactly one. Otherwise renewal follows the
+  stored deadline without sending ARI or `replaces` to an unconfirmed issuer.
+  Missing issuer information alone never identifies an operator pair.
 - **External accounts.** With `host.certs.eab_kid` and `host.certs.eab_key_file`,
   `newAccount` carries the RFC 8555 §7.3.4 HS256 binding of the public JWK to
   the new-account endpoint and key id. Lookup requests omit it. The MAC key stays outside
@@ -304,8 +314,14 @@ proves it under [TLS-10](tls.md#tls-10-rotation):
 1. It unwraps `key_wrap` under the edge KEK of the row's `kek_gen`.
 2. The chain parses, and its leaf covers the row's name and is not past `not_after`.
 3. The key signs a fresh probe, and the signature verifies under the leaf's public key.
+   The proof unwraps only `sign(p256)`, `sign(ed25519)` or `sign(rs256)` for that leaf.
+   RSA uses PKCS#1 v1.5 with SHA-256 for the probe and RSA-PSS for TLS 1.3.
 
-Only then does it publish a new certificate set with `latest.publish`. The served key is
+QUIC accepts P-256 and Ed25519. An RSA replacement removes the previous
+QUIC identity for that name and reports `h3 unsupported leaf key` in
+`EdgeRowsRefused`. The TLS identity remains available.
+
+After the three checks, the ingress publishes a new certificate set with `latest.publish`. The served key is
 the same blob unwrapped with the single use `tls_serve`; the key that signed the probe is
 dropped. A row that fails any step, or whose `not_after` has passed, is not installed, the
 set in use stays, and the host's status names the row, the snapshot version and the reason
@@ -458,7 +474,7 @@ it does any group's serving child.
   | each DNS provider entry's name and zone | `host.certs.dns` | a codec-encoded list of named grants with explicit secret-right labels | the same `Seed.dns` entry |
   | ACME directory URL, account contact and terms acceptance | `host.certs.directory`, `host.certs.contact` and `host.certs.terms_agreed` | arguments of the child | `Seed.config` |
   | a `Net` that covers the CA directory and each provider's API, and the trust roots | system trust, plus an optional set 9 CA root pin | the helper's Net grant | the carrier's `Line` |
-  | operator pairs and external account binding | `host.certs.supply`, `host.certs.eab_kid` and `host.certs.eab_key_file` | names and file references | `Seed.supplied` and `Seed.binding` |
+  | operator pairs and external account binding | `host.certs.supply`, `host.certs.eab_kid` and `host.certs.eab_key_file` | names and file references | `Seed.supplied`, `Seed.supply_errors` and `Seed.binding` |
   | the Store's directory | the helper's Dir grant | the helper's Dir grant | the Place's backing |
 
   `host.certs.cloudflare_api` defaults to `https://api.cloudflare.com/client/v4`.

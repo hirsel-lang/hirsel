@@ -476,7 +476,7 @@ type H3CertEntry: send {
     names: List[String],
     chain: List[Bytes],
     key: Secret[Bytes],
-    alg: SignAlg,
+    alg: Option[SignAlg],
 }
 
 fn h3_choose_identity(certs: List[H3CertEntry], name: String) -> Option[u64] {
@@ -513,6 +513,7 @@ fn h3_install_sni(
     mut ep: quic.Endpoint,
     mut next_names: List[String],
     mut failed: List[String],
+    mut unsupported: List[String],
     name: String,
     cert: H3CertEntry,
 ) {
@@ -521,10 +522,16 @@ fn h3_install_sni(
     if h3_string_list_contains(next_names, lower) {
         return
     }
+    let Some(alg) = cert.alg else {
+        if !h3_string_list_contains(unsupported, lower) {
+            list.push(mut unsupported, take lower)
+        }
+        return
+    }
     let qid: quic.handshake.Identity = Identity(
         chain: clone(cert.chain),
         key: secret.share(cert.key),
-        alg: cert.alg,
+        alg,
     )
     match quic.set_sni_identity(mut ep, string.from("h3"), string.from(lower), Some(take qid)) {
         Ok(()) => list.push(mut next_names, take lower),
@@ -562,8 +569,11 @@ fn h3_sync_edge(mut m: H3FrontMachine) {
             }
         }
         if names_due {
-            let failed = h3_sync_names(mut m, routes)
-            if list.is_empty(failed) {
+            let (failed, unsupported) = h3_sync_names(mut m, routes)
+            for name in unsupported {
+                list.push(mut refused, h3_refused(name, versions.0, "h3 unsupported leaf key"))
+            }
+            if list.is_empty(failed) && list.is_empty(unsupported) {
                 m.synced_versions = Some(versions)
             }
             for name in failed {
@@ -640,7 +650,7 @@ fn h3_sync_tickets(mut m: H3FrontMachine, rows: Arc[List[EdgeTicket]]) -> bool {
 }
 
 // Offers every routed name its identity. A refused name keeps the identity it had.
-fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String] {
+fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> (List[String], List[String]) {
     let ids = std.https.serving_identities(m.edge.certs)
     let mut certs: List[H3CertEntry] = list.with_capacity(list.len(ids))
     for take ident in take ids {
@@ -653,13 +663,9 @@ fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String]
             Ed25519(_) => Some(Ed25519),
             std.x509_key.P384(..) | std.x509_key.Invalid => None,
         }
-        if let Some(sign_alg) = alg {
-            list.push(
-                mut certs,
-                H3CertEntry(names: take names, chain: take chain, key: take key, alg: sign_alg),
-            )
-        }
+        list.push(mut certs, H3CertEntry(names: take names, chain: take chain, key: take key, alg))
     }
+    let mut unsupported: List[String] = list.new()
     let mut next_names: List[String] = list.new()
     let mut attempted: List[String] = list.new()
     for r_idx in 0 .. list.len(routes.items) {
@@ -667,7 +673,14 @@ fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String]
         if let EdgeHttp(..) = route.forward {
             for rname in route.names {
                 if let Some(idx) = h3_choose_identity(certs, rname) {
-                    h3_install_sni(mut m.ep, mut next_names, mut attempted, rname, certs[idx])
+                    h3_install_sni(
+                        mut m.ep,
+                        mut next_names,
+                        mut attempted,
+                        mut unsupported,
+                        rname,
+                        certs[idx],
+                    )
                 }
             }
         }
@@ -677,7 +690,14 @@ fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String]
             let raw = string.as_bytes(cname)
             if list.len(raw) > 0u64 && raw[0u64] != b'*' {
                 if let Some(EdgeHttp(..)) = edge_route(routes, cname) {
-                    h3_install_sni(mut m.ep, mut next_names, mut attempted, cname, certs[i])
+                    h3_install_sni(
+                        mut m.ep,
+                        mut next_names,
+                        mut attempted,
+                        mut unsupported,
+                        cname,
+                        certs[i],
+                    )
                 }
             }
         }
@@ -706,7 +726,7 @@ fn h3_sync_names(mut m: H3FrontMachine, routes: Arc[EdgeRoutes]) -> List[String]
         list.push(mut next_names, take name)
     }
     m.installed_sni = take next_names
-    take failed
+    (take failed, take unsupported)
 }
 
 fn h3_release_stream_credit(mut conn: H3Conn, mut ep: quic.Endpoint, mut s: H3Stream) {
