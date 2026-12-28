@@ -538,19 +538,33 @@ explicit choices.
 * `ByHub(name)` opts into a decision from the manager's `runner.place_entry`
   with the surface's name. List the entry in the startup plan's `calls` with
   `runner.triggers.place_entry` and supply the `call` mint in `StartupLive`.
+  The handler receives `G`, a `store.Reader` and `store.Snapshot` for the
+  manager's Store, the stamped `places.PlaceKey` and
+  `take runner.FrontConsult`. It can read the manager's rows at the post-mint
+  permission check. Return an error if a read fails.
   Each `runner.FrontConsult` carries the installed child's offered identities
   and kinds for the challenged release. Its `held` field is empty on the first
   question and carries the host's earlier caller, rights, grant and chosen
   identities after wake or on renewal. The handler returns a
   `runner.WireDecision` with `FrontEverything` or `FrontIdentities` containing
   identities from that list. A decision may use `FrontOwnGrant` for the
-  publication's own grant or `FrontNamedGrant` for a live grant issued by the
-  manager. The host resolves the choice against its installed rows and refuses
+  publication's own grant or `FrontNamedGrant` for a live grant that
+  `places.grant` returned for this publication. The own grant has no fixed
+  rights. It gives the rights the decision states, and the host checks at each
+  decision that the manager may give them with `places.grant` now, so the
+  manager needs `Grant` on the class. It lasts as long as the publication: end
+  the whole publication to end its connections. A named grant that ended or
+  belongs to another publication refuses the connection. The host resolves the choice against its installed rows and refuses
   an identity the child did not offer. Its proof keeps those full rows, while
   `rights` still narrows query and transaction use.
   The host asks again after wake with the same credential, and during use
   with `credential: None`. A renewal cannot add an entry that its earlier
-  proof did not allow. A missing entry, a refusal, an unknown identity or a
+  proof did not allow. The host asks for a renewal when half of the decision's
+  time is left, also when the client sends nothing. The connection goes on
+  under the decision it has meanwhile. If the manager is being replaced, the
+  host asks its next run. If no new decision comes, the connection closes at
+  the earlier decision's `expires_ms` and gets nothing after it. A missing
+  entry, a refusal, an unknown identity or a
   stale decision closes the connection. The host never falls back to declared
   access.
 
@@ -569,8 +583,9 @@ A publication belongs to the activation of the birth it was opened for, and is
 judged under the App revision that admitted the release this activation runs. So an
 update of the App leaves the site of a created Place as it is: the site serves the
 release that runs, with that release's assets, until the Place is upgraded or
-retired or the site is withdrawn. A page or a renewal that needs the manager's
-decision waits while the manager changes versions. Access ends at once when the
+retired or the site is withdrawn. A page that needs the manager's
+decision waits while the manager changes versions, and an open connection goes on under
+its last decision until that one expires. Access ends at once when the
 App's current revision no longer declares the class or publishes the member there,
 when the manager or the operator withdraws the site, and when the person's own
 access is withdrawn.
@@ -589,6 +604,10 @@ not expose it again before that bound, the page receives HTTP 503 with `Retry-Af
 and the old publication is never used. A waiting page whose login has ended, or whose
 permission the new release changed, receives that answer at once, and the other pages
 keep waiting. A Hub withdrawal or a removed Place ends the site immediately.
+
+When an update of the App replaces its Hub, a page that the old Hub had not admitted yet
+waits for the new one, if the Place keeps its run. A page that the host gives up while
+the App or the Place changes receives HTTP 503 with `Retry-After`.
 
 After an upgrade of the birth its publication admits nobody and `places.endpoint`
 answers `Unavailable`.
@@ -609,7 +628,11 @@ For either admission mode the author chooses the Wire permission.
 no saved positions. The relay executes `runner.transact_unrecovered` entries
 and reports missing history for a queue it cannot resume. A subscription
 reads its view once and gets no later rows.
-A WireOnly surface cannot serve browser assets.
+A WireOnly surface cannot serve browser assets. A bodyless GET of `manifest.json`
+below the Wire path goes through the same admission as a connection to that path. The
+Hub sees the Wire path and the same `DirectWire` audience, Origin and credential. Its
+decision applies only to that read. The running Place describes the entries the decision
+allows. The subsequent upgrade needs its own decision.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent

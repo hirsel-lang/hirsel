@@ -26,8 +26,15 @@ type FrontRelay {
     // The epoch of each queue this connection claimed. Its handle is its index.
     queues: List[u64],
     renew_at: u64,
-    resume: Option[(u64, Option[runner.Frame])],
+    // What a running session has asked its Hub for. It serves under the decision it has meanwhile.
+    renewal: Option[FrontRenewal],
 }
+
+type FrontRenewal =
+// The Hub is between two runs or in its cutover. The session asks when it answers again.
+    RenewalAwaitsHub
+    // The call, and the deadline that the new decision must repeat.
+    | RenewalAsked(runner.HubTicket, u64)
 
 type FrontSubscription {
     ticket: runner.HubTicket,
@@ -202,7 +209,7 @@ fn relay_open(
             credit: front_credit(0u64, 0u64),
             queues: list.new(),
             renew_at: 0u64,
-            resume: None,
+            renewal: None,
         ),
     )
     if counts_opening {
@@ -229,12 +236,23 @@ fn clear_front_ticket(mut h: Host, stage: FrontStage) {
     }
 }
 
+fn clear_front_renewal(mut h: Host, mut flight: FrontRelay) {
+    if let Some(RenewalAsked(ticket, _)) = replace(mut flight.renewal, None) {
+        let _ = map.remove(mut h.front_relay_tickets, ticket)
+    }
+}
+
 fn front_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Option[u64] {
     if h.calls.session != Some(ticket.0) {
         return None
     }
     let id = map.get(h.front_relay_tickets, ticket)?
     let flight = map.get(h.front_relays, id)?
+    if let Some(RenewalAsked(expected, _)) = view flight.renewal {
+        if expected == ticket && launcher.same_child(flight.open.issuer, target) {
+            return Some(id)
+        }
+    }
     match view flight.stage {
         WaitingFront(
             expected,
@@ -280,8 +298,7 @@ fn hub_returns(h: Host, root: String) -> bool {
     option.is_some(live.cut) || option.is_some(live.run) || option.is_some(live.retry_at)
 }
 
-/// Asks the Hub to decide. While the Hub is away an opening waits for it, and a session goes on
-/// under the decision it has until that one expires.
+/// Asks the Hub to decide an opening. While the Hub is away the opening waits for it.
 fn ask_hub(
     mut h: Host,
     id: u64,
@@ -294,19 +311,123 @@ fn ask_hub(
         if !hub_returns(h, root) {
             return Error(Denied("the Hub is not serving"))
         }
-        if let Some((_, take frame)) = replace(mut flight.resume, None) {
-            if let Some(take frame) = frame {
-                return relay_input(mut h, mut flight, take frame, now, mut out)
-            }
-        }
         flight.stage = AwaitingHub
         map.insert(mut h.front_consults, id, ())
         return Ok(())
     }
-    let command = consult_front(mut h, mut flight, now)?
+    let deadline = flight.open.challenge.deadline_ms
+    let (ticket, take command) = consult_front(mut h, mut flight, deadline, now)?
+    flight.stage = ConsultingFront(ticket)
     map.insert(mut h.front_consults, id, ())
     list.push(mut out, take command)
     Ok(())
+}
+
+/// Asks the Hub to decide a running session again. Whether the Hub answers, is away or never
+/// returns, the session goes on under the decision it has until that one expires.
+fn renew_front(
+    mut h: Host,
+    id: u64,
+    mut flight: FrontRelay,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    clear_front_renewal(mut h, mut flight)
+    map.insert(mut h.front_consults, id, ())
+    if option.is_none(hub_answers(h, flight.open.issuer.group.name)) {
+        flight.renewal = Some(RenewalAwaitsHub)
+        return Ok(())
+    }
+    let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms)
+        ?=> |_| Denied("the renewal deadline does not fit the clock")
+    let (ticket, take command) = consult_front(mut h, mut flight, deadline, now)?
+    flight.renewal = Some(RenewalAsked(ticket, deadline))
+    list.push(mut out, take command)
+    Ok(())
+}
+
+/// Whether a step belongs to the renewal of a session and not to the stage it is in.
+fn front_renewal_step(flight: FrontRelay, step: FrontStep) -> bool {
+    match view step {
+        RenewFront => true,
+        HubServes => option.is_some(flight.renewal),
+        ConsultedFront(
+            _,
+            ticket,
+            _,
+        ) => if let Some(RenewalAsked(expected, _)) = view flight.renewal {
+            expected == ticket
+        } else {
+            false
+        },
+        ReservedFront
+            | ExposeReady
+            | WokeFront
+            | RefusedWake(_)
+            | ReadAsset(_)
+            | ClassifiedFront
+            | ReceivedHello(_)
+            | AdmittedFront
+            | InputFront(_)
+            | LostView(..)
+            | ExpiredFront => false,
+    }
+}
+
+fn relay_renewal(
+    mut h: Host,
+    id: u64,
+    mut flight: FrontRelay,
+    step: FrontStep,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let ConsultedFront(source, _, reply) = view step else {
+        return renew_front(mut h, id, mut flight, now, mut out)
+    }
+    let Some(RenewalAsked(_, deadline)) = view flight.renewal else {
+        return Error(Denied("the session asked for no renewal"))
+    }
+    let asked = deadline
+    if hub_reply_void(h, source, reply) {
+        return renew_front(mut h, id, mut flight, now, mut out)
+    }
+    clear_front_renewal(mut h, mut flight)
+    let decision = hub_decision(reply)?
+    if decision.challenge.deadline_ms != asked {
+        return Error(Denied("the decision answers another renewal"))
+    }
+    let (_, admission, _) = wire_challenge(flight.open)
+    let ByHub(slot) = view admission else {
+        return Error(Denied("only a Hub admission renews a live session"))
+    }
+    front_renew(h, mut flight.open, source, slot, decision, now.wall_ms)?
+    flight.renew_at = front_renewal_due(decision.expires_ms, now)
+    // An unasked Pong: the listener closes the connection when the last output it got expires.
+    list.push(mut out, OutputFront(id, front_expiry(flight.open), Pushing(b"\x8a\x00")))
+    Ok(())
+}
+
+// Half of the time that is left, and never now.
+fn front_renewal_due(expires_ms: u64, now: Now) -> u64 {
+    let left = int.saturating_sub(expires_ms, now.wall_ms)
+    int.saturating_add(now.wall_ms, left - left / 2u64)
+}
+
+fn hub_decision(reply: Bytes) -> Result[runner.WireDecision, Refused] {
+    if list.len(reply) == 0u64 {
+        return Error(Denied("the Hub's answer is empty"))
+    }
+    if reply[0u64] != 0u8 {
+        return Error(Denied(hub_answer_failure(reply[0u64])))
+    }
+    if list.len(reply) == 1u64 || list.len(reply) > 65537u64 {
+        return Error(Denied("the Hub's decision is empty or larger than 65536 bytes"))
+    }
+    let codec: std.codec.Codec[runner.WireDecision] = std.codec.of()
+    let decision = std.codec.decode(codec, list.slice(reply, 1u64, list.len(reply)))
+        ?=> |_| Denied("the Hub's decision does not decode")
+    Ok(take decision)
 }
 
 /// Whether a reply of the Hub decides nothing because its run left or is leaving.
@@ -318,14 +439,13 @@ fn hub_reply_void(h: Host, source: launcher.Child, reply: Bytes) -> bool {
 fn consult_front(
     mut h: Host,
     mut flight: FrontRelay,
+    deadline_ms: u64,
     now: Now,
-) -> Result[launcher.Request, Refused] waits {
+) -> Result[(runner.HubTicket, launcher.Request), Refused] waits {
     let _ = front_current_cached(mut h, flight.open, now.wall_ms)?
     let (_, admission, take original) = wire_challenge(flight.open)
     let mut challenge = take original
-    if let Some((deadline, _)) = view flight.resume {
-        challenge.deadline_ms = deadline
-    }
+    challenge.deadline_ms = deadline_ms
     let ByHub(slot) = view admission else {
         return Error(Denied("the surface has no Hub admission entry"))
     }
@@ -369,18 +489,20 @@ fn consult_front(
             if list.len(payload) > 65536u64 {
                 return Error(Denied("the child's Front offerings exceed the consultation limit"))
             }
-            flight.stage = ConsultingFront(ticket)
             flight.open.issuer = clone(issuer)
             map.insert(mut h.front_relay_tickets, ticket, challenge.peer.connection)
-            return Ok(Command(
-                take issuer,
-                HostFrontCall(
-                    ticket,
-                    clone(slot),
-                    clone(challenge.peer.birth),
-                    export.entry.bytes_max,
-                    end,
-                    take payload,
+            return Ok((
+                ticket,
+                Command(
+                    take issuer,
+                    HostFrontCall(
+                        ticket,
+                        clone(slot),
+                        clone(challenge.peer.birth),
+                        export.entry.bytes_max,
+                        end,
+                        take payload,
+                    ),
                 ),
             ))
         }
@@ -474,11 +596,7 @@ fn relay_decided(
         let selected = relay_selection(h, flight.open)?
         // A wake is followed by a second consult for the same opening.
         flight.credential = None
-        flight
-            .renew_at = int.saturating_add(
-            now.wall_ms,
-            int.saturating_sub(decision.expires_ms, now.wall_ms) / 2u64,
-        )
+        flight.renew_at = front_renewal_due(decision.expires_ms, now)
         flight.stage = ClassifyingFront
         list.push(mut out, ClassifyFront(id, flight.open.owner.instance, take selected))
     }
@@ -517,13 +635,15 @@ fn relay_advance(
             return Error(Unknown)
         }
     }
+    if front_renewal_step(flight, step) {
+        return relay_renewal(mut h, id, mut flight, step, now, mut out)
+    }
     if let LostView(viewer, reply) = view step {
         return Error(Denied(place_answer_failure(AwaitView(clone(viewer)), reply)))
     }
     let prior_stage = replace(mut flight.stage, ClosingFront)
     clear_front_ticket(mut h, prior_stage)
     match (take prior_stage, take step) {
-        (AwaitingExpose, RenewFront) => return Error(Unknown),
         (AwaitingExpose, LostView(viewer, reply)) => {
             return Error(Denied(place_answer_failure(AwaitView(clone(viewer)), reply)))
         },
@@ -573,7 +693,8 @@ fn relay_advance(
                 | ClassifiedFront
                 | ReceivedHello(..)
                 | AdmittedFront
-                | InputFront(..),
+                | InputFront(..)
+                | RenewFront,
         ) => return Error(Denied("the launcher's event does not fit the opening's stage")),
         (ReservingFront, ReservedFront) => {
             admit_front(mut h, id, mut flight, now, mut out)?
@@ -593,37 +714,10 @@ fn relay_advance(
             if hub_reply_void(h, source, reply) {
                 return ask_hub(mut h, id, mut flight, now, mut out)
             }
-            if list.len(reply) == 0u64 {
-                return Error(Denied("the Hub's answer is empty"))
-            }
-            if reply[0u64] != 0u8 {
-                return Error(Denied(hub_answer_failure(reply[0u64])))
-            }
-            if list.len(reply) == 1u64 || list.len(reply) > 65537u64 {
-                return Error(Denied("the Hub's decision is empty or larger than 65536 bytes"))
-            }
-            let codec: std.codec.Codec[runner.WireDecision] = std.codec.of()
-            let decision = std.codec.decode(codec, list.slice(reply, 1u64, list.len(reply)))
-                ?=> |_| Denied("the Hub's decision does not decode")
+            let decision = hub_decision(reply)?
             let (_, admission, _) = wire_challenge(flight.open)
             let ByHub(slot) = view admission else {
                 return Error(Unknown)
-            }
-            if let Some((deadline, take frame)) = replace(mut flight.resume, None) {
-                if decision.challenge.deadline_ms != deadline {
-                    return Error(Unknown)
-                }
-                front_renew(h, mut flight.open, source, slot, decision, now.wall_ms)?
-                flight
-                    .renew_at = int.saturating_add(
-                    now.wall_ms,
-                    int.saturating_sub(decision.expires_ms, now.wall_ms) / 2u64,
-                )
-                if let Some(take frame) = frame {
-                    return relay_input(mut h, mut flight, take frame, now, mut out)
-                }
-                flight.stage = ServingFront
-                return Ok(())
             }
             if option.is_some(flight.browser) {
                 match view decision.permitted {
@@ -673,15 +767,6 @@ fn relay_advance(
             front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
             deliver_front(mut h, mut flight, take request, AwaitSlots, now, mut out)?
         },
-        (ServingFront, RenewFront) => {
-            let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms)
-                ?=> |_| Denied("the renewal deadline does not fit the clock")
-            let ByHub(_) = flight.open.admission else {
-                return Error(Denied("only a Hub admission renews a live session"))
-            }
-            flight.resume = Some((deadline, None))
-            ask_hub(mut h, id, mut flight, now, mut out)?
-        },
         (WaitingFront(expected, take held), ConsultedFront(source, ticket, reply)) => {
             if ticket != expected || !launcher.same_child(source, front_holder(flight.open)) {
                 return Error(Denied("the answer came from another run of the Place"))
@@ -703,9 +788,9 @@ fn relay_advance(
             }
             let codec: std.codec.Codec[runner.Frame] = std.codec.of()
             let frame = std.codec.decode(codec, raw) ?=> |_| Unknown
-            let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms) ?=> |_| Unknown
-            if now.wall_ms >= flight.renew_at && deadline > flight.open.challenge.deadline_ms {
-                if let Declared(_) = flight.open.admission {
+            if let Declared(_) = flight.open.admission {
+                let deadline = int.checked_add(now.wall_ms, h.policy.admission_ms) ?=> |_| Unknown
+                if now.wall_ms >= flight.renew_at && deadline > flight.open.challenge.deadline_ms {
                     front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
                     if let FrontAttached(mut proof, _) = flight.open.phase {
                         proof.challenge.deadline_ms = deadline
@@ -715,13 +800,9 @@ fn relay_advance(
                     }
                     flight.open.challenge.deadline_ms = deadline
                     flight.renew_at = now.wall_ms + (deadline - now.wall_ms) / 2u64
-                    return relay_input(mut h, mut flight, take frame, now, mut out)
                 }
-                flight.resume = Some((deadline, Some(take frame)))
-                return ask_hub(mut h, id, mut flight, now, mut out)
-            } else {
-                relay_input(mut h, mut flight, take frame, now, mut out)?
             }
+            relay_input(mut h, mut flight, take frame, now, mut out)?
         },
         (
             platform.ReservingFront
@@ -786,6 +867,10 @@ fn cancel_front_wait(mut h: Host, mut flight: FrontRelay, mut out: List[launcher
             | platform.AttachingFront(..)
             | platform.ClosingFront => {},
     }
+    if let Some(RenewalAsked(ticket, _)) = view flight.renewal {
+        list.push(mut out, Command(clone(flight.open.issuer), HostCallCancel(ticket)))
+    }
+    clear_front_renewal(mut h, mut flight)
 }
 
 // The Place that a running session keeps awake.
@@ -826,19 +911,20 @@ fn front_due_live(h: Host, id: u64, at: u64) -> bool {
     if let ClosingFront = view flight.stage {
         return false
     }
-    front_expiry(flight.open) == at || front_renew_live(flight, at)
+    front_expiry(flight.open) == at || front_renews_at(flight) == Some(at)
 }
 
-fn front_renew_live(flight: FrontRelay, at: u64) -> bool {
-    if flight.renew_at >= front_expiry(flight.open) {
-        return false
+// When a running session asks its Hub again. None while it asks, or when its end comes first.
+fn front_renews_at(flight: FrontRelay) -> Option[u64] {
+    if option.is_some(flight.renewal) || flight.renew_at >= front_expiry(flight.open) {
+        return None
     }
-    if let ServingFront = view flight.stage {
-        if let ByHub(_) = view flight.open.admission {
-            return flight.renew_at == at
+    if let ByHub(_) = view flight.open.admission {
+        if front_session_runs(flight) {
+            return Some(flight.renew_at)
         }
     }
-    false
+    None
 }
 
 // The pump must not wake for a released or renewed session's old deadline.
@@ -861,8 +947,8 @@ fn front_due_compact(mut h: Host) {
             continue
         }
         heap.push(mut due, (front_expiry(flight.open), id))
-        if front_renew_live(flight, flight.renew_at) {
-            heap.push(mut due, (flight.renew_at, id))
+        if let Some(at) = front_renews_at(flight) {
+            heap.push(mut due, (at, id))
         }
     }
     h.front_due = take due
@@ -957,7 +1043,6 @@ fn cancel_front_owners(
         cancel_front_wait(mut h, mut flight, mut out)
         flight.stage = ClosingFront
         flight.credential = None
-        flight.resume = None
         front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
         map.insert(mut h.front_relays, id, take flight)
         front_opening_changed(mut h, id, was_opening, false)
@@ -1024,6 +1109,7 @@ fn relay_step(
     let mut flight = take held
     let before = front_keeps(flight)
     let deadline = front_expiry(flight.open)
+    let renewed_at = front_renews_at(flight)
     let was_opening = front_is_opening(flight)
     let waited = front_opening_step(flight)
     let pending_expired = match view flight.stage {
@@ -1089,7 +1175,6 @@ fn relay_step(
         cancel_front_wait(mut h, mut flight, mut out)
         flight.stage = ClosingFront
         flight.credential = None
-        flight.resume = None
         list.push(mut out, ReleaseFront(id, close))
     }
     let after = front_keeps(flight)
@@ -1102,10 +1187,13 @@ fn relay_step(
         if deadline != next {
             heap.push(mut h.front_due, (next, id))
         }
-        if front_renew_live(flight, flight.renew_at) {
-            heap.push(mut h.front_due, (flight.renew_at, id))
+        let renews_at = front_renews_at(flight)
+        if renewed_at != renews_at {
+            if let Some(at) = renews_at {
+                heap.push(mut h.front_due, (at, id))
+            }
         }
-        deadline != next
+        deadline != next || renewed_at != renews_at
     }
     map.insert(mut h.front_relays, id, take flight)
     if changed {
@@ -1187,10 +1275,14 @@ fn refresh_front_ceilings(mut h: Host) -> Result[(), Refused] waits {
     }
     for (id, until) in changes {
         if let Some(mut flight) = map.remove(mut h.front_relays, id) {
+            let renewed_at = front_renews_at(flight)
             flight.open.drain_until = until
             heap.push(mut h.front_due, (front_expiry(flight.open), id))
-            if front_renew_live(flight, flight.renew_at) {
-                heap.push(mut h.front_due, (flight.renew_at, id))
+            let renews_at = front_renews_at(flight)
+            if renewed_at != renews_at {
+                if let Some(at) = renews_at {
+                    heap.push(mut h.front_due, (at, id))
+                }
             }
             map.insert(mut h.front_relays, id, take flight)
         }
@@ -1217,7 +1309,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         let _ = heap.pop(mut h.front_due)
         if front_due_live(h, id, at) {
             let step = match map.get(h.front_relays, id) {
-                Some(flight) if front_renew_live(flight, at) => RenewFront,
+                Some(flight) if front_expiry(flight.open) > h.observed_ms => RenewFront,
                 Some(_) | None => ExpiredFront,
             }
             list.push(mut due, (id, take step))
@@ -1234,35 +1326,47 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             }
         }
     }
-    let mut consults: List[(u64, bool)] = list.new()
+    let mut consults: List[u64] = list.new()
+    let mut settled: List[u64] = list.new()
     for (id, _) in h.front_consults {
         let Some(flight) = map.get(h.front_relays, id) else {
-            list.push(mut consults, (id, false))
+            list.push(mut settled, id)
             continue
         }
         let issuer = view flight.open.issuer
-        let turn = match view flight.stage {
-            AwaitingHub => option.is_some(hub_answers(h, issuer.group.name))
-                || !hub_returns(h, issuer.group.name),
-            ConsultingFront(_) => front_run_left(h, issuer),
-            platform.AwaitingExpose
-                | platform.ReservingFront
-                | platform.WakingFront
-                | platform.ReadingAsset
-                | platform.WritingAsset
-                | platform.ClassifyingFront
-                | platform.UpgradingFront
-                | platform.AttachingFront(..)
-                | platform.WaitingFront(..)
-                | platform.ServingFront
-                | platform.ClosingFront => {
-                list.push(mut consults, (id, false))
-                continue
-            },
+        let turn = if let Some(renewal) = view flight.renewal {
+            match renewal {
+                RenewalAwaitsHub => option.is_some(hub_answers(h, issuer.group.name)),
+                RenewalAsked(..) => front_run_left(h, issuer),
+            }
+        } else {
+            match view flight.stage {
+                AwaitingHub => option.is_some(hub_answers(h, issuer.group.name))
+                    || !hub_returns(h, issuer.group.name),
+                ConsultingFront(_) => front_run_left(h, issuer),
+                platform.AwaitingExpose
+                    | platform.ReservingFront
+                    | platform.WakingFront
+                    | platform.ReadingAsset
+                    | platform.WritingAsset
+                    | platform.ClassifyingFront
+                    | platform.UpgradingFront
+                    | platform.AttachingFront(..)
+                    | platform.WaitingFront(..)
+                    | platform.ServingFront
+                    | platform.ClosingFront => {
+                    list.push(mut settled, id)
+                    continue
+                },
+            }
         }
         if turn && front_expiry(flight.open) > h.observed_ms {
-            list.push(mut consults, (id, true))
+            list.push(mut consults, id)
         }
+    }
+    // Before any step below, which may ask again for the same connection.
+    for id in settled {
+        let _ = map.remove(mut h.front_consults, id)
     }
     let mut browser_ids: List[u64] = list.new()
     for (id, _) in h.front_browsers {
@@ -1315,11 +1419,9 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
     for take (id, step) in take due {
         relay_step(mut h, id, take step, now, mut out)
     }
-    for (id, serves) in consults {
-        if serves && map.contains(h.front_relays, id) {
+    for id in consults {
+        if map.contains(h.front_relays, id) {
             relay_step(mut h, id, HubServes, now, mut out)
-        } else {
-            let _ = map.remove(mut h.front_consults, id)
         }
     }
 }

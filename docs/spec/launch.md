@@ -291,12 +291,13 @@ rows. Each offer contains its operation identity and kind. The Hub answers with
 `runner.WireDecision` and its `permitted` choice is `FrontEverything` or
 `FrontIdentities` with a list of offered identities. Its `grant` is either
 `FrontOwnGrant` for the publication's own grant or `FrontNamedGrant` for a
-manager-issued live grant. The host resolves the choice against the installed
+manager-issued live grant. [app.md](app.md) states what each may give. The host resolves the choice against the installed
 `FrontExport` rows and refuses an identity that is absent. It keeps the resolved
 rows in the host proof. A renewal is checked against the earlier proof, so
 `FrontEverything` cannot widen an existing session. Listening sessions renew
-on the host timer before expiry and stop when the Hub refuses or misses the
-renewal.
+on the host timer before expiry. A session keeps serving under its earlier
+decision while the Hub is asked or replaced. It stops when the Hub refuses, or
+when that decision expires without a new one.
 
 `revision` is the launch's entry revision, empty when it is unavailable. A `Describe`'s
 **identity digest** is SHA-256 over `u8 18 ‖ "hirsel.identity.v1" ‖` the value codec's bytes of
@@ -4033,7 +4034,8 @@ frame that carries the same data (RFC 6455 §5.5.2). It reads no frame of the cl
 request of the client waits for its answer, so a Ping sent in that time is answered after it.
 At most one Pong waits behind the output before it: a later Ping replaces its data, as RFC 6455
 §5.5.3 permits. The host ignores a Pong. Neither frame reaches the Place, renews the permission
-or counts as an operation.
+or counts as an operation. After each renewed decision the host sends the client a Pong it did not ask
+for, which RFC 6455 §5.5.3 permits.
 
 **Open views on a published origin.** A subscription is answered with its first value, and then
 stays open until the client unsubscribes, the session ends or the permission is withdrawn. A
