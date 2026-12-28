@@ -1052,8 +1052,15 @@ queue gives `Busy` immediately. Expiry while waiting gives
 prevents serving another ask with an available slot.
 
 Dial under the pool's reservation and the ask's deadline. Try up to `ADDRESSES` addresses in
-resolver order, and use the origin host as the HTTPS name. Report the dial error to its
-asker. If the asker cancels, park a successful dial.
+resolver order, and use the origin host as the HTTPS name. `Limits.family = Some(IPv4)` or
+`Some(IPv6)` filters every direct dial to that family. A numeric host of the other family
+returns `NoAddress` before a socket is opened. A name with no selected-family address also
+returns `NoAddress`. The same choice filters the proxy address when a route is used, and is
+applied again for every redirect. `PoolSettings` does not override this caller-owned choice.
+Every client handle from one pool carries the same choice, so an idle connection cannot have
+the other family. Resolver output is capped at `ADDRESSES` before filtering, so a response
+longer than that cap can hide a selected-family address that appears later.
+Report the dial error to its asker. If the asker cancels, park a successful dial.
 
 Park only when the body ended cleanly, reuse is allowed and no staged bytes follow it. Extra
 bytes close the connection. On leasing an idle connection, a readiness poll at the current

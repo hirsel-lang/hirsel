@@ -206,6 +206,7 @@ pub type RequestLimits: key + send { head_max: u64, fields_max: u64 }
 pub type RetryAfter: key + send = Ignore | Honor(u64, u8)
 pub type RedirectCredentials: key + send = Strip | Forward
 pub type RedirectSealed: key + send = Refuse | Replay
+pub type AddressFamily: key + send = IPv4 | IPv6
 pub type Limits: send {
     redirects: Redirects,
     body_max: u64,            // decoded body bytes
@@ -220,7 +221,8 @@ pub type Limits: send {
     decode: bool,             // offer gzip and zstd; decode gzip, deflate and zstd
     continue_ns: u64,         // how long upload_continue waits for 100 (Continue)
     connect_ns: Option[u64],  // optional connect/slot-wait timeout alongside the absolute deadline
-    silence_ns: Option[u64]   // optional per-read silence timeout alongside the absolute deadline
+    silence_ns: Option[u64],   // optional per-read silence timeout alongside the absolute deadline
+    family: Option[AddressFamily] // optional IPv4-only or IPv6-only dialing
 }
 pub type Timing: key + send {
     deadline_ns: u64,
