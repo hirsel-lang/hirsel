@@ -695,11 +695,15 @@ type Win64StaticEntry: key {
     len: u64,
     cap: u64,
     header_data_off: u64,
+    // Whether it is a table of addresses, whose header has its own address in place of `cap`.
+    table: bool,
 }
 
 type Win64StaticsPlan {
     entries: List[Win64StaticEntry],
     rdata: Bytes,
+    // The words of `rdata` that hold the address of a header, and its offset in `.data`.
+    pointers: List[(u64, u64)],
     desc_table_off: u64,
     data_size: u64,
 }
@@ -10452,75 +10456,18 @@ fn win_library_with_statics(
             }
         }
     }
-    let starts = collect_static_offsets(c.statics)
-    let mut referenced: List[u32] = ir.empty_list()
-    for fid in order {
-        let body = view bodies[int.widen(fid)]
-        for inst in body.insts {
-            if let ir.Literal(
-                result: _,
-                literal: lit,
-                placed: _,
-            ) = inst && lit < lower.FUNCTION_NUMBER {
-                if !list.contains(referenced, lit) {
-                    ir.push(mut referenced, lit)
-                }
-            }
-        }
-    }
-    let mut lib_entries: List[Win64StaticEntry] = ir.empty_list()
-    for ordinal in referenced {
-        let ord_u64: u64 = int.widen(ordinal)
-        if ord_u64 >= list.len(starts) {
-            return Error("static literal \(ordinal) out of bounds in \(label) library")
-        }
-        let at = starts[ord_u64]
-        let len: u64 = int.widen(ir.word_le::[u32](c.statics, at))
-        let cap: u64 = int.widen(ir.word_le::[u32](c.statics, at + 4))
-        while list.len(statics.rdata) % 8 != 0 {
-            ir.push(mut statics.rdata, 0u8)
-        }
-        let payload_off = list.len(statics.rdata)
-        for bi in 0u64 .. len {
-            ir.push(mut statics.rdata, c.statics[at + 8 + bi])
-        }
-        ir.push(mut statics.rdata, 0u8)
-        let header_off = DATA_STATICS_START + list.len(statics.entries) * 24
-        ir.push(
-            mut statics.entries,
-            Win64StaticEntry(
-                ordinal: 0xffffffffu32,
-                payload_off: payload_off,
-                len: len,
-                cap: cap,
-                header_data_off: header_off,
-            ),
-        )
-        ir.push(
-            mut lib_entries,
-            Win64StaticEntry(
-                ordinal: ordinal,
-                payload_off: payload_off,
-                len: len,
-                cap: cap,
-                header_data_off: header_off,
-            ),
-        )
+    let lib_entries = win64_place_literals(c, win64_named_literals(c, bodies, order), mut statics)?
+    for entry in lib_entries {
+        let mut hidden = entry
+        hidden.ordinal = 0xffffffffu32
+        ir.push(mut statics.entries, hidden)
     }
     if !list.is_empty(lib_entries) {
-        while list.len(statics.rdata) % 8 != 0 {
-            ir.push(mut statics.rdata, 0u8)
-        }
-        statics.desc_table_off = list.len(statics.rdata)
-        for entry in statics.entries {
-            put_u64_le(mut statics.rdata, entry.payload_off)
-            put_u64_le(mut statics.rdata, entry.len)
-            put_u64_le(mut statics.rdata, entry.cap)
-        }
-        statics.data_size = DATA_STATICS_START + list.len(statics.entries) * 24
+        win64_describe_literals(mut statics)
     }
     let lib_statics = Win64StaticsPlan(
         rdata: ir.empty_list(),
+        pointers: ir.empty_list(),
         entries: take lib_entries,
         desc_table_off: 0,
         data_size: statics.data_size,
@@ -13012,87 +12959,126 @@ fn collect_static_offsets(statics: Bytes) -> List[u64] {
     starts
 }
 
-fn plan_win64_statics(
-    c: check.Checked,
-    bodies: List[ir.Body],
-    reachable: List[u32],
-) -> Result[Win64StaticsPlan, String] {
-    let starts = collect_static_offsets(c.statics)
-    let mut referenced: List[u32] = ir.empty_list()
-    for fid in reachable {
-        let body = view bodies[int.widen(fid)]
+// The literals that the code of `ids` names, and those that the tables among them name.
+fn win64_named_literals(c: check.Checked, bodies: List[ir.Body], ids: List[u32]) -> List[u32] {
+    let mut named: List[u32] = ir.empty_list()
+    for id in ids {
+        let body = view bodies[int.widen(id)]
         for inst in body.insts {
             if let ir.Literal(
                 result: _,
                 literal: lit,
                 placed: _,
-            ) = inst && lit < lower.FUNCTION_NUMBER {
-                let mut seen = false
-                for existing in referenced {
-                    if existing == lit {
-                        seen = true
-                    }
-                }
-                if !seen {
-                    ir.push(mut referenced, lit)
+            ) = inst && lit < lower.FUNCTION_NUMBER && !list.contains(named, lit) {
+                ir.push(mut named, lit)
+            }
+        }
+    }
+    let starts = collect_static_offsets(c.statics)
+    let mut i = 0u64
+    while i < list.len(named) {
+        let row: u64 = int.widen(named[i])
+        i += 1
+        if row >= list.len(starts) {
+            continue
+        }
+        if let Some((words, places)) = check.static_table(c.statics, starts[row]) {
+            for k in places {
+                let leaf: u32 = int.narrow(words[k] >> 32)
+                if !list.contains(named, leaf) {
+                    ir.push(mut named, leaf)
                 }
             }
         }
     }
+    named
+}
 
-    let mut rdata: Bytes = ir.empty_list()
-    let mut entries: List[Win64StaticEntry] = ir.empty_list()
-    for i in 0u64 .. list.len(referenced) {
-        let ordinal = referenced[i]
-        let ord_u64: u64 = int.widen(ordinal)
-        if ord_u64 >= list.len(starts) {
-            return Error("static literal \(ordinal) out of bounds")
+// Append the payloads of `named` to the read-only data. Their headers follow those of `statics`.
+fn win64_place_literals(
+    c: check.Checked,
+    named: List[u32],
+    mut statics: Win64StaticsPlan,
+) -> Result[List[Win64StaticEntry], String] {
+    let starts = collect_static_offsets(c.statics)
+    let headers = DATA_STATICS_START + list.len(statics.entries) * 24
+    let mut out: List[Win64StaticEntry] = ir.empty_list()
+    for i in 0u64 .. list.len(named) {
+        let row: u64 = int.widen(named[i])
+        if row >= list.len(starts) {
+            return Error("static literal \(row) out of bounds")
         }
-        let at = starts[ord_u64]
-        let len: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+        let at = starts[row]
+        let mut len: u64 = int.widen(ir.word_le::[u32](c.statics, at))
         let cap: u64 = int.widen(ir.word_le::[u32](c.statics, at + 4))
-        // Align each literal payload to 8 bytes in `.rdata`.
-        while list.len(rdata) % 8 != 0 {
-            ir.push(mut rdata, 0u8)
-        }
-        let payload_off = list.len(rdata)
-        for bi in 0u64 .. len {
-            ir.push(mut rdata, c.statics[at + 8 + bi])
+        pad_zero(mut statics.rdata, 8)
+        let payload_off = list.len(statics.rdata)
+        let table = check.static_table(c.statics, at)
+        if let Some((words, places)) = view table {
+            len = 8 * list.len(words)
+            for word in words {
+                put_u64_le(mut statics.rdata, word)
+            }
+            for k in places {
+                let leaf: u32 = int.narrow(words[k] >> 32)
+                for j in 0u64 .. list.len(named) {
+                    if named[j] == leaf {
+                        ir.push(mut statics.pointers, (payload_off + 8 * k, headers + 24 * j))
+                    }
+                }
+            }
+        } else {
+            ir.put_bytes(mut statics.rdata, ir.slice_list(c.statics, at + 8, at + 8 + len))
         }
         // Always include a trailing NUL byte so empty payloads have a distinct address.
-        ir.push(mut rdata, 0u8)
+        ir.push(mut statics.rdata, 0u8)
         ir.push(
-            mut entries,
+            mut out,
             Win64StaticEntry(
-                ordinal: ordinal,
+                ordinal: named[i],
                 payload_off: payload_off,
                 len: len,
                 cap: cap,
-                header_data_off: DATA_STATICS_START + i * 24,
+                header_data_off: headers + 24 * i,
+                table: option.is_some(table),
             ),
         )
     }
+    Ok(take out)
+}
 
-    while list.len(rdata) % 8 != 0 {
-        ir.push(mut rdata, 0u8)
+// Write the table from which startup fills the headers of `statics`.
+fn win64_describe_literals(mut statics: Win64StaticsPlan) {
+    pad_zero(mut statics.rdata, 8)
+    statics.desc_table_off = list.len(statics.rdata)
+    for entry in statics.entries {
+        put_u64_le(mut statics.rdata, entry.payload_off)
+        put_u64_le(mut statics.rdata, entry.len)
+        put_u64_le(mut statics.rdata, entry.cap)
     }
-    let desc_table_off = list.len(rdata)
-    for entry in entries {
-        put_u64_le(mut rdata, entry.payload_off)
-        put_u64_le(mut rdata, entry.len)
-        put_u64_le(mut rdata, entry.cap)
-    }
-    if list.is_empty(rdata) {
-        put_u64_le(mut rdata, 0)
-    }
+    statics.data_size = DATA_STATICS_START + list.len(statics.entries) * 24
+}
 
-    let data_size = DATA_STATICS_START + list.len(entries) * 24
-    Ok(Win64StaticsPlan(
-        entries: take entries,
-        rdata: take rdata,
-        desc_table_off: desc_table_off,
-        data_size: data_size,
-    ))
+fn plan_win64_statics(
+    c: check.Checked,
+    bodies: List[ir.Body],
+    reachable: List[u32],
+) -> Result[Win64StaticsPlan, String] {
+    let mut statics = Win64StaticsPlan(
+        entries: ir.empty_list(),
+        rdata: ir.empty_list(),
+        pointers: ir.empty_list(),
+        desc_table_off: 0,
+        data_size: 0,
+    )
+    let named = win64_named_literals(c, bodies, reachable)
+    let placed = win64_place_literals(c, named, mut statics)?
+    statics.entries = take placed
+    win64_describe_literals(mut statics)
+    if list.is_empty(statics.rdata) {
+        put_u64_le(mut statics.rdata, 0)
+    }
+    Ok(take statics)
 }
 
 fn append_win64_rdata_text(mut rdata: Bytes, text: String) -> (u64, u64) {
@@ -13781,13 +13767,14 @@ fn build_win32_idata(
     (take idata, virtual_size, dir_size, iat_off, table_bytes)
 }
 
-pub fn link_win64_direct_pe_image(
+fn link_win64_direct_pe_image(
     functions: List[Win64DirectFunction],
     entry_index: u64,
-    rdata_payload: Bytes,
-    data_virtual_size: u64,
+    statics: Win64StaticsPlan,
     foreign: Option[Win64Foreign],
 ) -> Result[Bytes, String] {
+    let mut rdata_payload = ir.dup(statics.rdata)
+    let data_virtual_size = statics.data_size
     if list.is_empty(functions) || entry_index >= list.len(functions) {
         return Error("invalid Windows direct PE entry function index")
     }
@@ -13850,6 +13837,18 @@ pub fn link_win64_direct_pe_image(
     let foreign_rva = next_rva
     let mut extra: List[Win64ForeignSection] = ir.empty_list()
     let mut fixed: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(statics.entries) {
+        if statics.entries[i].table {
+            let site = statics.desc_table_off + 24 * i + 16
+            let address = IMAGE_BASE + rdata_rva + statics.entries[i].payload_off
+            set_u64(mut rdata_payload, site, address)
+            ir.push(mut fixed, rdata_rva + site)
+        }
+    }
+    for (site, header) in statics.pointers {
+        set_u64(mut rdata_payload, site, IMAGE_BASE + data_rva + header)
+        ir.push(mut fixed, rdata_rva + site)
+    }
     if let Some(parts) = view foreign {
         let code_rva = TEXT_RVA + fn_offsets[parts.code]
         let mut data = ir.dup(parts.data)
@@ -14143,7 +14142,7 @@ pub fn compile_win64_standalone(
     for take f in take filters {
         ir.push(mut library, take f)
     }
-    win_policy_library(m, c, bodies, reachable, statics, FN_EXEC_INIT, mut library, mut fn_map)?
+    win_policy_library(m, c, bodies, reachable, mut statics, FN_EXEC_INIT, mut library, mut fn_map)?
     let needs_tls = calls_runtime(bodies, reachable, "task_host_tls_connect_live")
         || calls_runtime(bodies, reachable, "task_host_tls_connect_profiled")
         || calls_runtime(bodies, reachable, "task_host_tls_connect_presenting")
@@ -14357,7 +14356,7 @@ pub fn compile_win64_standalone(
         ir.push(mut functions, take compiled)
     }
 
-    link_win64_direct_pe_image(functions, FN_START, statics.rdata, statics.data_size, foreign_parts)
+    link_win64_direct_pe_image(functions, FN_START, statics, foreign_parts)
 }
 
 // Deterministic direct Windows shell identity bytes used by `hirsel build

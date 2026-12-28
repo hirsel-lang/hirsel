@@ -2696,6 +2696,20 @@ int main(int argc, char **argv) {
         CHECK(fread(base + rva, 1, bytes, f) == bytes);
     }
     fclose(f);
+    uint64_t preferred, moved;
+    memcpy(&preferred, opt + 24, 8);
+    unsigned char *fixes = base + word(opt + 152), *end = fixes + word(opt + 156);
+    for (; fixes < end; fixes += word(fixes + 4)) {
+        for (uint32_t i = 8; i < word(fixes + 4); i += 2) {
+            uint32_t fix = word(fixes + i) & 0xffff;
+            if (fix >> 12 == 0) continue;
+            CHECK(fix >> 12 == 10);
+            unsigned char *site = base + word(fixes) + (fix & 4095);
+            memcpy(&moved, site, 8);
+            moved += (uint64_t)base - preferred;
+            memcpy(site, &moved, 8);
+        }
+    }
     unsigned char *dir = base + word(opt + 120);
     for (; word(dir); dir += 20) {
         uint64_t *names = (uint64_t *)(base + word(dir));
