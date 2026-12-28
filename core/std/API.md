@@ -54,6 +54,12 @@ package through the package name: `std.omap.Map[K, V]`, `std.set.Set[u64]`, `std
 `std.pool.Pool[T]`, `std.file.read(d, mut out, p)`, `std.file.Error`. Variants are
 written bare (`Held(f)`, `NotUtf8`).
 
+**Argon2.** Core supplies `argon2.id` and `argon2.derive` for raw tags.
+The [PHC module](api/argon2.md) supplies `hash`, `verify` and `verify_with_limits`
+for canonical Argon2id v19. Use `hash_with_options` and `verify_with_options` with
+`std.argon2.PhcOptions` when a protocol specifies another variant, a key identifier
+or a different parameter order.
+
 **Authority.** The language rules live in `docs/spec/*.md` and `core/core/*.hirsel`. The core
 library is source in `core/core/`; `std` restates none of it. Everything here is library code
 over core, and no rule is bent to make a signature legal.

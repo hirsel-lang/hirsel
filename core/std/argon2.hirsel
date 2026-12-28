@@ -5,22 +5,110 @@ pub fn recommended() -> Argon2Cost noalloc {
     Argon2Cost(memory_kib: 65536, passes: 3, lanes: 4)
 }
 
-fn tag(password: Bytes, salt: Bytes, cost: Argon2Cost, len: u64) -> Result[Bytes, PhcError] {
+pub type PhcOptions {
+    variant: argon2.Variant,
+    maximum: Argon2Cost,
+    max_tag_bytes: u32,
+    min_salt_bytes: u32,
+    max_salt_bytes: u32,
+    allow_reordered: bool,
+    keyid: Bytes,
+    key: Bytes
+}
+
+fn strict(maximum: Argon2Cost, max_tag_bytes: u32) -> PhcOptions {
+    PhcOptions(
+        variant: Argon2id,
+        maximum: maximum,
+        max_tag_bytes: max_tag_bytes,
+        min_salt_bytes: 8,
+        max_salt_bytes: 0xffffffff,
+        allow_reordered: false,
+        keyid: b"",
+        key: b"",
+    )
+}
+
+fn prefix(variant: argon2.Variant) -> String noalloc {
+    match variant {
+        Argon2id => "$argon2id$v=19$",
+        Argon2i => "$argon2i$v=19$",
+        Argon2d => "$argon2d$v=19$",
+    }
+}
+
+fn limits(
+    cost: Argon2Cost,
+    len: u64,
+    salt_len: u64,
+    options: PhcOptions,
+) -> Result[(), PhcError] noalloc {
+    if cost.memory_kib > options.maximum.memory_kib
+        || cost.passes > options.maximum.passes
+        || cost.lanes > options.maximum.lanes
+        || len > int.widen(options.max_tag_bytes)
+        || salt_len > int.widen(options.max_salt_bytes) {
+        return Error(LimitExceeded)
+    }
+    if list.len(options.keyid) > 8 {
+        return Error(Malformed)
+    }
+    Ok(())
+}
+
+fn tag(
+    password: Bytes,
+    salt: Bytes,
+    cost: Argon2Cost,
+    len: u64,
+    options: PhcOptions,
+) -> Result[Bytes, PhcError] {
+    if list.len(salt) < int.widen(options.min_salt_bytes) {
+        return Error(Argon2(Params))
+    }
     let mut out: Bytes = list.with_capacity(len)
-    argon2.id(password, salt, b"", b"", cost, len, mut out) ?=> |error| Argon2(error)
+    let pooled = match options.variant {
+        Argon2id => list.len(salt) >= 8,
+        Argon2i | Argon2d => false,
+    }
+    if pooled {
+        argon2.id(password, salt, options.key, b"", cost, len, mut out) ?=> |error| Argon2(error)
+    } else {
+        argon2.derive(options.variant, password, salt, options.key, b"", cost, len, mut out)
+            ?=> |error| Argon2(error)
+    }
     Ok(take out)
 }
 
-/// Appends the Argon2id PHC string of a 32-byte tag over password and a caller-supplied salt.
-/// An error leaves out unchanged: the tag is computed before the first write.
+/// Append canonical Argon2id v19 with a 32-byte tag.
 pub fn hash(
     mut out: String,
     password: Bytes,
     salt: Bytes,
     cost: Argon2Cost,
 ) -> Result[(), PhcError] {
-    let digest = tag(password, salt, cost, 32)?
-    string.push(mut out, "$argon2id$v=19$m=\(cost.memory_kib),t=\(cost.passes),p=\(cost.lanes)$")
+    hash_with_options(mut out, password, salt, cost, 32, strict(cost, 32))
+}
+
+/// Emit ordered parameters and an optional unpadded key identifier.
+pub fn hash_with_options(
+    mut out: String,
+    password: Bytes,
+    salt: Bytes,
+    cost: Argon2Cost,
+    tag_bytes: u32,
+    options: PhcOptions,
+) -> Result[(), PhcError] {
+    let len: u64 = int.widen(tag_bytes)
+    limits(cost, len, list.len(salt), options)?
+    let digest = tag(password, salt, cost, len, options)?
+    string.push(mut out, prefix(options.variant))
+    string.push(mut out, "m=\(cost.memory_kib),t=\(cost.passes),p=\(cost.lanes)")
+    if !list.is_empty(options.keyid) {
+        string.push(mut out, ",keyid=")
+        base64.encode_unpadded(mut out, options.keyid)
+    }
+    string.push(mut out, "$")
     base64.encode_unpadded(mut out, salt)
     string.push(mut out, "$")
     base64.encode_unpadded(mut out, digest)
@@ -86,43 +174,91 @@ pub fn verify_with_limits(
     maximum: Argon2Cost,
     max_tag_bytes: u32,
 ) -> Result[bool, PhcError] {
-    let prefix = b"$argon2id$v=19$m="
-    let start = list.len(prefix)
+    verify_with_options(password, phc, strict(maximum, max_tag_bytes))
+}
+
+fn decoded_size(encoded: u64) -> u64 noalloc {
+    encoded / 4 * 3 + (encoded % 4) * 3 / 4
+}
+
+fn parameters(
+    phc: Bytes,
+    start: u64,
+    end: u64,
+    options: PhcOptions,
+) -> Result[(Argon2Cost, u64, u64), PhcError] {
+    let mut at = start
+    let mut seen = 0u64
+    let mut m = 0u64
+    let mut t = 0u64
+    let mut p = 0u64
+    let mut id_start = 0u64
+    let mut id_end = 0u64
+    loop {
+        let stop = option.unwrap_or(list.find_byte(phc, at, end, b','), end)
+        let field = list.slice(phc, at, stop)
+        let bit = if list.starts_with(field, b"m=") {
+            m = decimal(phc, at + 2, stop)?
+            1u64
+        } else if list.starts_with(field, b"t=") {
+            t = decimal(phc, at + 2, stop)?
+            2u64
+        } else if list.starts_with(field, b"p=") {
+            p = decimal(phc, at + 2, stop)?
+            4u64
+        } else if list.starts_with(field, b"keyid=") {
+            id_start = at + 6
+            id_end = stop
+            if list.is_empty(options.keyid) || id_start == stop || stop - id_start > 11 {
+                return Error(Malformed)
+            }
+            8u64
+        } else {
+            return Error(Malformed)
+        }
+        if seen & bit != 0 || (!options.allow_reordered && seen != bit - 1) {
+            return Error(Malformed)
+        }
+        seen |= bit
+        if stop == end {
+            break
+        }
+        at = stop + 1
+    }
+    if seen & 7 != 7 || (seen & 8 == 0 && !list.is_empty(options.keyid)) {
+        return Error(Malformed)
+    }
+    let cost = Argon2Cost(memory_kib: cost_word(m)?, passes: cost_word(t)?, lanes: cost_word(p)?)
+    Ok((cost, id_start, id_end))
+}
+
+/// Match one variant and key identifier. Check all ceilings before decoding or hashing.
+pub fn verify_with_options(
+    password: Bytes,
+    phc: Bytes,
+    options: PhcOptions,
+) -> Result[bool, PhcError] {
+    let head = prefix(options.variant)
+    let start = string.byte_len(head)
     let end = list.len(phc)
-    if !list.starts_with(phc, prefix) {
+    if !list.starts_with(phc, string.as_bytes(head)) {
         return Error(Malformed)
     }
-    let m_end = require(list.find_byte(phc, start, end, b','))?
-    if !list.starts_with_at(phc, m_end, b",t=") {
+    let params_end = require(list.find_byte(phc, start, end, b'$'))?
+    let salt_end = require(list.find_byte(phc, params_end + 1, end, b'$'))?
+    let (cost, id_start, id_end) = parameters(phc, start, params_end, options)?
+    let salt_size = decoded_size(salt_end - params_end - 1)
+    let tag_size = decoded_size(end - salt_end - 1)
+    limits(cost, tag_size, salt_size, options)?
+    if id_end != 0 && decode_unpadded(list.slice(phc, id_start, id_end))? != options.keyid {
         return Error(Malformed)
     }
-    let t_end = require(list.find_byte(phc, m_end + 3, end, b','))?
-    if !list.starts_with_at(phc, t_end, b",p=") {
-        return Error(Malformed)
-    }
-    let p_end = require(list.find_byte(phc, t_end + 3, end, b'$'))?
-    let salt_end = require(list.find_byte(phc, p_end + 1, end, b'$'))?
-    let m = decimal(phc, start, m_end)?
-    let t = decimal(phc, m_end + 3, t_end)?
-    let p = decimal(phc, t_end + 3, p_end)?
-    let memory_kib = cost_word(m)?
-    let passes = cost_word(t)?
-    let lanes = cost_word(p)?
-    let cost = Argon2Cost(memory_kib: memory_kib, passes: passes, lanes: lanes)
-    let encoded = end - salt_end - 1
-    let tag_bytes = encoded / 4 * 3 + (encoded % 4) * 3 / 4
-    if memory_kib > maximum.memory_kib
-        || passes > maximum.passes
-        || lanes > maximum.lanes
-        || tag_bytes > int.widen(max_tag_bytes) {
-        return Error(LimitExceeded)
-    }
-    let salt = decode_unpadded(list.slice(phc, p_end + 1, salt_end))?
+    let salt = decode_unpadded(list.slice(phc, params_end + 1, salt_end))?
     let expected = decode_unpadded(list.slice(phc, salt_end + 1, end))?
     let len = list.len(expected)
     if len < 4 {
         return Error(Malformed)
     }
-    let actual = tag(password, salt, cost, len)?
+    let actual = tag(password, salt, cost, len, options)?
     Ok(hmac.equal(actual, expected))
 }

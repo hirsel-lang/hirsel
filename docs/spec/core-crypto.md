@@ -1,7 +1,7 @@
 # Core cryptography
 
-This chapter specifies the core hash and signature verification operations, the Argon2id
-password hash, HSE1 sealed objects and which key state Hirsel erases.
+This chapter specifies the core hash and signature verification operations, the Argon2
+password hashes, HSE1 sealed objects and which key state Hirsel erases.
 
 ## SHA-512
 
@@ -31,7 +31,8 @@ modules and `mldsa65` provide functions of type `(key: Bytes, msg: Bytes, sig: B
 `ed25519.verify`, `p256.verify`, `p256.verify_der`, `p384.verify`, `p384.verify_der` and
 `mldsa65.verify`. The `rsa` module
 takes the key as its two integers, `(n: Bytes, e: Bytes, msg: Bytes, sig: Bytes) -> bool`:
-`rsa.verify_pkcs1_sha256` and `rsa.verify_pss_sha256`. Each returns `true` exactly when
+`rsa.verify_pkcs1_sha256`, `rsa.verify_pss_sha256` and their SHA-384 and SHA-512 counterparts.
+Each returns `true` exactly when
 `sig` is a valid signature of all of `msg` under the key by the rule below, and `false`
 otherwise. Every input that is not well formed gives `false`, including a key or signature
 of the wrong length, and no input makes the call fail. The answer does not say which check
@@ -61,8 +62,15 @@ agreed value never leaves the schedule.
   `crypto_sign_verify_detached` applies. A small-order key would otherwise verify a
   signature anyone can write: the identity as `A` and `R` with `S = 0` satisfies the
   equation for every message. A mixed-order key, a prime-order point plus a small-order one,
-  is accepted whenever the equation holds. Ed25519 here authenticates and is no consensus
-  rule, so ZIP-215's cofactored acceptance set does not apply.
+  is accepted whenever the equation holds.
+
+  `ed25519.verify_with_options(key, msg, sig, options)` takes an `ed25519.VerifyOptions`.
+  `Strict` gives the same answer as `verify`. Choose `Zip215` only for protocols that require
+  the [ZIP-215 consensus rule](https://zips.z.cash/zip-0215). It checks both lengths,
+  `S < L`, decompression of both points and the cofactored equation
+  `[8][S]B = [8]R + [8][k]A`. It accepts noncanonical field encodings, either sign of
+  a zero x-coordinate and small-order points. The challenge hashes the original bytes.
+  Use the strict rule for authentication, including JWS.
 - **P-256.** `p256.verify` and `p256.verify_der` are ECDSA over NIST P-256 with SHA-256
   ([FIPS 186-5 §6.4.2](https://csrc.nist.gov/pubs/fips/186-5/final)). The kernel hashes
   `msg`, and `e` is its SHA-256 digest mod `n`.
@@ -113,7 +121,18 @@ agreed value never leaves the schedule.
   verified by EMSA-PSS-VERIFY ([RFC 8017 §9.1.2](https://www.rfc-editor.org/rfc/rfc8017#section-9.1.2)):
   trailer `0xbc`, the bits above `emBits` zero, the padding `PS` zero then `0x01`, and `H`
   equal to the recomputed hash. The salt length is not detected from the signature, so a
-  signature made with another salt length gives `false`.
+  signature made with another salt length gives `false`. SHA-384 and SHA-512 use the
+  corresponding hash throughout and require 48 and 64 salt bytes respectively.
+
+  `rsa.verify_with_options(n, e, msg, sig, options)` takes an `rsa.VerifyOptions`.
+  The caller chooses `digest` (`Sha256`, `Sha384` or `Sha512`) and `padding`.
+  `Pkcs1(allow_missing_null: false)` requires the NULL. With `true`, a second complete
+  DER encoding with the parameter absent also qualifies. `PssDigest` uses the digest
+  length. `PssExact(n)` requires exactly `n` salt bytes, including zero if requested.
+  A salt that cannot fit the encoded message gives `false`. MGF1 always uses the
+  selected digest. The inclusive `u64` fields `min_modulus_bits`, `max_modulus_bits`
+  and `max_exponent` further constrain the key bounds above. They apply to significant
+  bits after removing leading zeros. The simple calls use 2041, 8192 and 8589934591.
 
 - **ML-DSA-65.** `mldsa65.verify` is pure ML-DSA-65 with an empty context
   ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)). [ML-DSA-65](#ml-dsa-65), below,
@@ -161,6 +180,9 @@ with key `0x04 || Qx || Qy` and signature `R || S`.
 | **SV17** reference charge | a per-byte charge, a missing weight, or RSA's modular exponentiation lowered as a loop | In a test package, whose calls take steps of their own, `bound bytes 0 { bound steps 2050 { rsa.verify_pkcs1_sha256(n, e, m, s) } }` gives `Ok(Ok(true))` for SV13's tcId 1 and `bound steps 2047` gives `Error(OutOfTime(steps: 2047))`; the same two scopes over `rsa.verify_pss_sha256` give the same for `rsa_pss_2048_sha256_mgf1_32_test.json` tcId 1. Both messages are empty. `p384.verify` for its P1363 tcId 1, whose message is 6 bytes, gives `Ok(Ok(true))` under 8194 and refuses under 8192. The arguments are locals bound outside the scopes. By hand from MEM-30's table: the weight (RSA 2048, P-384 8192), the calls' steps, one step for a nonempty message under the quantum, and nothing admitted. |
 | **SV18** Ed25519 edge vectors | a verifier change that switches between the weak-point-refusing, plain cofactorless or cofactored (ZIP-215) acceptance sets, or checks `S <= L` instead of `S < L` | All 12 vectors of "Taming the many EdDSAs" (`novifinancial/ed25519-speccheck`, `cases.json` 0–11), selected ZIP-215 vectors (`hdevalence/ed25519consensus`, `zip215_test.go` cases 0, 8, 12, 14, 112, 168, 182), ZIP-215 case 0 with `S = L` (`[L]B = [0]B`), and Wycheproof `ed25519_test.json` tcIds 18 and 151. One hand-built case has a mixed-order key `[a]B + T`, with `T` of order 8, and the order-4 point `00…00` as `R`; Python integers checked that it satisfies the equation. Expected verdicts follow the rule above: `true` only for speccheck case 3 (mixed `A` and `R`). Each other case gives `false`. Speccheck cases 0–2, 10 and 11, ZIP-215 cases 0, 14, 112, 168 and 182, and the hand-built case have a weak `A` or `R`. Cases 4–5 satisfy only the cofactored equation. `S = L`, `S > L` and `S >> L` (cases 6–7, tcId 18) fail the scalar check. Non-canonical `R` (cases 8–9, ZIP-215 cases 8 and 12, tcId 151) is weak. |
 
+The options laws check both Ed25519 rules against RFC 8032, speccheck and ZIP-215,
+including invalid scalars and altered signatures. RSA laws use Wycheproof's
+`MissingNull`, empty-salt and mixed-salt vectors and check the inclusive key bounds.
 The laws are in `core/core/tests/ed25519.hirsel`,
 `core/core/tests/p256.hirsel`, `core/core/tests/p384.hirsel` and `core/core/tests/rsa.hirsel`.
 SV6, SV11, SV14 and SV15 walk whole Wycheproof files, which are checked in under
@@ -273,6 +295,8 @@ says how to run them.
 pub type Argon2Cost { memory_kib: u32, passes: u32, lanes: u32 }
 pub type Argon2Error = Params | Capacity(Capacity)
 pub fn id(password: Bytes, salt: Bytes, key: Bytes, data: Bytes, cost: Argon2Cost, len: u64, mut out: Bytes) -> Result[(), Argon2Error]
+pub type Variant = Argon2d | Argon2i | Argon2id
+pub fn derive(variant: Variant, password: Bytes, salt: Bytes, key: Bytes, data: Bytes, cost: Argon2Cost, len: u64, mut out: Bytes) -> Result[(), Argon2Error]
 ```
 
 `argon2.id` computes Argon2id version `0x13`, the function `H` of
@@ -284,7 +308,14 @@ hashing; they are there because RFC 9106's own test vector uses them. Lanes run 
 within one hash, which gives the same tag as parallel lanes. Only
 version `0x13` exists here: RFC 9106 specifies no other.
 
-The results, decided in this order:
+`argon2.derive` selects an `argon2.Variant` and applies RFC 9106 §3.1. Salt and
+associated data can each be 0 through 2^32 − 1 bytes. All other parameter and output
+bounds match `id`. Use a fresh random 16-byte salt for passwords. The variant sets the
+type word in the initial hash and address blocks. Argon2d uses data-dependent addressing
+throughout, Argon2i uses data-independent addressing throughout and Argon2id switches
+after the first two slices. Use Argon2id for new password hashes.
+
+The results of `argon2.id`, decided in this order, are
 
 - `Params` before any work, admitting nothing and taking no step beyond the call's own,
   when any of these fails: `1 ≤ lanes ≤ 2^24 − 1`, `memory_kib ≥ 8 × lanes`, `passes ≥ 1`,
@@ -334,8 +365,13 @@ erased private buffer, into a window of `out` it reserves once every refusal has
 decided. The native pooled and opaque-secret paths share the native runtime's own kernel,
 and the hosted evaluator runs a copy of core's kernel. Each works over the admitted blocks.
 
-**Std.** `std.argon2` is library code over the kernel. Its `PhcError` has two cases,
-`Malformed` and `Argon2(Argon2Error)`.
+The explicit `derive` call runs the shared Hirsel kernel synchronously. It charges the
+same rounded block work. Native calls also pay for the workspace resource and ordinary
+Hirsel execution. Its drop clears the block buffer. The simple native `id` call retains
+the pooled path and its charge above.
+
+**Std.** `std.argon2` is library code over the kernel. Its `PhcError` has three cases,
+`Malformed`, `LimitExceeded` and `Argon2(Argon2Error)`.
 
 ```hirsel
 fn hash(mut out: String, password: Bytes, salt: Bytes, cost: Argon2Cost) -> Result[(), std.argon2.PhcError] {
@@ -359,6 +395,14 @@ tag shorter than 4 bytes. A well-formed string whose parameters the kernel refus
 `Argon2(Params)`. The salt is the caller's, drawn with `host.random`; `std.argon2` takes no
 capability. `recommended` returns RFC 9106 §4's second recommendation, `m = 65536`, `t = 3`,
 `p = 4`, which costs `196,609` steps and 64 MiB.
+
+`verify_with_limits` keeps this grammar and caps the cost and decoded tag size.
+`hash_with_options` and `verify_with_options` use the caller's
+[`PhcOptions`](../../core/std/api/argon2.md) for a single variant, salt and tag bounds,
+cost ceilings, an optional key and its expected identifier. Writers emit `m,t,p` followed
+by `keyid` when present. Only `allow_reordered` permits a different order on input.
+Fields must still appear exactly once. The identifier is metadata. Only `key` enters
+the hash as `K`. Exceeding a ceiling returns `LimitExceeded` before decoding or hashing.
 
 **Module memory.** A Wasm32 module takes the working memory from the pages its package
 declares in [`compute.memory_pages`](hdata.md#compute), and that memory never grows. The
@@ -387,6 +431,9 @@ locals bound outside.
 | **AR5** memory admission | working memory taken from nowhere, kept after return, or admitted before the steps | Under a limit with `262,143` bytes free, AR4's call gives `Capacity(c)` with `c.requested = 262,144`; with `262,144` free it succeeds, and afterwards the limit has `262,144` free again. |
 | **AR6** PHC strictness | a lenient parser that accepts a downgraded variant or version | Starting from AR2's first string, `argon2.verify` gives `Malformed` for `$argon2i$` in its place, `v=16`, `v=` removed, `t=2,m=65536` swapped, `m=065536`, a trailing `=` on the salt, and `,keyid=AAAA` after the parameters. |
 
+The variant laws cover RFC 9106 §§5.1–5.3 and libargon2 v19 with multi-block address
+generation and 33 bytes of associated data. The PHC laws check independent keyed tags,
+reordered parameters, missing, duplicate and mismatched identifiers, and limit precedence.
 The laws are in `core/core/tests/argon2.hirsel` and `core/std/tests/argon2.hirsel`
 ([how to run them](../../core/std/tests/README.md)). AR2's larger
 cases take a quarter of a GiB and a fraction of a second each.

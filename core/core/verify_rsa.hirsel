@@ -83,20 +83,23 @@ fn pkcs1(
     k: u64,
     msg: Bytes,
     hlen: u64,
+    allow_missing_null: bool,
     mut row: Inline[u64, 6],
 ) -> bool noalloc {
-    let (low, high) = if hlen == 32 {
-        (0x0304020105000420u64, 0xffffffff00303130u64)
-    } else if hlen == 48 {
-        (0x0304020205000430, 0xffffffff00304130)
-    } else {
-        (0x0304020305000440, 0xffffffff00305130)
-    }
     let header = hlen / 8
     let one = (k - 2) / 8
-    if arena[at + header] != low
-        || arena[at + header + 1] != 0x0d06096086480165
-        || arena[at + header + 2] != high
+    let oid = hlen / 16 - 1
+    let low = arena[at + header]
+    let middle = arena[at + header + 1]
+    let high = arena[at + header + 2]
+    let with_null = low == (0x0304020005000400 | (oid << 32) | hlen)
+        && middle == 0x0d06096086480165
+        && high == (0xffffffff00300030 | ((hlen + 17) << 8))
+    let absent = allow_missing_null
+        && low == (0x0165030402000400 | (oid << 16) | hlen)
+        && middle == (0x00300b0609608648 | ((hlen + 15) << 56))
+        && high == 0xffffffffffff0030
+    if !(with_null || absent)
         || arena[at + one] != (2u64 << ((k - 2) % 8 * 8)) - 1
         || octet(arena, at, k - 1) != 0 {
         return int.work_reject(mut row)
@@ -126,6 +129,7 @@ fn pss(
     bits: u64,
     msg: Bytes,
     hlen: u64,
+    salt_len: u64,
     mut row: Inline[u64, 6],
 ) -> bool noalloc {
     let n = (bits + 7) / 8
@@ -137,11 +141,15 @@ fn pss(
         return int.work_reject(mut row)
     }
     let db_len = n - hlen - 1
+    if salt_len >= db_len {
+        return int.work_reject(mut row)
+    }
+    let delimiter = db_len - salt_len - 1
     let mut hash: Inline[u8, 64] = ZERO_HASH
     for i in 0u64 .. hlen {
         hash[i] = octet(arena, at, hlen - i)
     }
-    let mut input: Inline[u8, 136] = PSS_INPUT
+    let mut input: Inline[u8, 1030] = PSS_INPUT
     let mhash = message_hash(msg, hlen, mut row)
     for i in 0u64 .. hlen {
         input[8 + i] = mhash[i]
@@ -164,20 +172,24 @@ fn pss(
             if i == 0 {
                 value &= allowed
             }
-            if i < db_len - hlen - 1 {
+            if i < delimiter {
                 if value != 0 {
                     return false
                 }
-            } else if i == db_len - hlen - 1 {
+            } else if i == delimiter {
                 if value != 1 {
                     return false
                 }
             } else {
-                input[8 + hlen + i - (db_len - hlen)] = value
+                input[8 + hlen + (i - delimiter - 1)] = value
             }
         }
     }
-    let expected = pair_hash(string.as_bytes(""), bytebuf.view_inline(input, 0, 8 + 2 * hlen), hlen)
+    let expected = pair_hash(
+        string.as_bytes(""),
+        bytebuf.view_inline(input, 0, 8 + hlen + salt_len),
+        hlen,
+    )
     for i in 0u64 .. hlen {
         if expected[i] != hash[i] {
             return false
@@ -279,8 +291,7 @@ pkg fn verify(
     e: Bytes,
     msg: Bytes,
     sig: Bytes,
-    use_pss: bool,
-    hlen: u64,
+    options: rsa.VerifyOptions,
     mut row: Inline[u64, 6],
 ) -> bool noalloc {
     let begin = skip_zeros(n)
@@ -295,11 +306,18 @@ pkg fn verify(
         || e_len > 5 {
         return int.work_reject(mut row)
     }
+    let bits = 8 * k - int.widen(int.leading_zeros(n[begin]))
+    if bits < options.min_modulus_bits || bits > options.max_modulus_bits {
+        return int.work_reject(mut row)
+    }
     let mut exponent = 0u64
     for j in first .. list.len(e) {
         exponent = (exponent << 8) | int.widen(e[j])
     }
-    if exponent < 3 || exponent >= 0x200000000 || exponent & 1 == 0 {
+    if exponent < 3
+        || exponent >= 0x200000000
+        || exponent > options.max_exponent
+        || exponent & 1 == 0 {
         return int.work_reject(mut row)
     }
     let mut less = false
@@ -325,7 +343,6 @@ pkg fn verify(
     let inv = inverse_word(arena[0])
     // The Montgomery form is a remainder by the modulus, which FIELD_RAISE wants with its
     // top bit set: scale both, and the remainder comes out scaled alike.
-    let bits = 8 * k - int.widen(int.leading_zeros(n[begin]))
     let scale = 64 * words - bits
     if scale != 0 {
         rotate(mut arena, 0, words, words, scale)
@@ -377,10 +394,15 @@ pkg fn verify(
             stepped(mut arena, program[i], words, inv)
         }
     }
-    if use_pss {
-        pss(arena, acc, bits - 1, msg, hlen, mut row)
-    } else {
-        pkcs1(arena, acc, k, msg, hlen, mut row)
+    let hlen: u64 = match options.digest {
+        Sha256 => 32,
+        Sha384 => 48,
+        Sha512 => 64,
+    }
+    match options.padding {
+        Pkcs1(allow_missing_null: allow) => pkcs1(arena, acc, k, msg, hlen, allow, mut row),
+        PssDigest => pss(arena, acc, bits - 1, msg, hlen, hlen, mut row),
+        PssExact(len) => pss(arena, acc, bits - 1, msg, hlen, len, mut row),
     }
 }
 
@@ -390,6 +412,6 @@ const ZERO_PROGRAM: Inline[u64, 64] = [0; 64]
 
 const ZERO_HASH: Inline[u8, 64] = [0; 64]
 
-const PSS_INPUT: Inline[u8, 136] = [0; 136]
+const PSS_INPUT: Inline[u8, 1030] = [0; 1030]
 
 const ZERO_COUNTER: Inline[u8, 4] = [0; 4]
