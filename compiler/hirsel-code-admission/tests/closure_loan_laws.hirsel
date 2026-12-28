@@ -1,0 +1,830 @@
+// A closure may leave a loan in a place it captured only when what is lent outlives that place
+// (OWN-21).
+//
+// Each case is one store by a closure into a place that it captured. A model says how long each
+// place lives, and that alone says whether the closure is legal. Every hostile closure differs
+// from a legal one only in the place that it lends.
+//
+// Whether one captured place outlives another is for the body that builds the closure to prove,
+// so a loan of a captured place counts as legal here.
+
+// How the store gets from the environment to the place it writes, after the captured pointer.
+type LwStep: key = LwField | LwTuple | LwFixed | LwIndexed | LwPointer | LwClosure
+
+// What it leaves there: a view, a record, an option or a record of a record that holds one, a
+// view of a place that holds one, or a closure over a place.
+type LwShape: key = LwView | LwRecord | LwOption | LwDeep | LwLoaned | LwCallable
+
+// Where the lent place is: behind a captured pointer, in an argument, in a local, or in the
+// environment's own record.
+type LwRoot: key = LwCaptured | LwArgument | LwLocal | LwEnvironment
+
+// Which part of that is lent: all of it, a field, what a view there already names, an element of
+// a list there, or what a box there owns.
+type LwForm: key = LwWhole | LwPart | LwHeld | LwElement | LwBoxed
+
+type LwWay: key = LwStored | LwBuilt | LwCalled
+
+type LwCase {
+    steps: List[LwStep],
+    shape: LwShape,
+    root: LwRoot,
+    form: LwForm,
+    way: LwWay,
+    // The view is kept in a local record first, and is then passed to another block.
+    kept: bool,
+    passed: bool,
+    // The closure also keeps views of its argument and of its environment in locals.
+    looks: bool,
+    // Whether the destination capture is a mutable wrapper around its borrow.
+    mut_out: bool,
+    // Whether the environment also owns an unrelated list or box.
+    env_owned: bool,
+    env_box: bool,
+    // Whether it holds another captured mutable pointer.
+    mut_env: bool,
+}
+
+const LW_CALL: u64 = 0
+
+const LW_CLOSURE: u64 = 1
+
+const LW_CAPTURED: u64 = 2
+
+// How long the place that the stored view names is sure to live.
+fn lw_life(root: LwRoot, form: LwForm) -> u64 {
+    match root {
+        LwCaptured => LW_CAPTURED,
+        // A callback's parameters, and what they lend, last for one call.
+        LwArgument => LW_CALL,
+        // The local is a copy of a captured value, so a view in it is of a captured place.
+        LwLocal => if form == LwHeld {
+            LW_CAPTURED
+        } else {
+            LW_CALL
+        },
+        LwEnvironment => if form == LwHeld {
+            LW_CAPTURED
+        } else {
+            LW_CLOSURE
+        },
+    }
+}
+
+fn lw_legal(c: LwCase) -> bool {
+    lw_life(c.root, c.form) >= LW_CAPTURED
+}
+
+type LwBlock {
+    params: Bytes,
+    insts: List[Bytes],
+    term: Bytes,
+}
+
+type LwBody {
+    types: List[(String, u8, Bytes)],
+    points: List[Bytes],
+    sigs: List[Bytes],
+    functions: List[Bytes],
+    values: List[Bytes],
+    slots: List[Bytes],
+    addrs: List[Bytes],
+    calls: List[Bytes],
+    // The block each edge goes to, or none for the last, and the value it passes.
+    edges: List[(Option[u8], Bytes)],
+    blocks: List[LwBlock],
+}
+
+fn lw_count[T](rows: List[T]) -> u8 {
+    int.narrow(list.len(rows))
+}
+
+fn lw_joined(parts: List[Bytes]) -> Bytes {
+    let mut out: Bytes = []
+    for part in parts {
+        list.append(mut out, part)
+    }
+    take out
+}
+
+fn lw_rows(mut out: Bytes, rows: List[Bytes]) {
+    list.push(mut out, lw_count(rows))
+    for i in 0u64 .. list.len(rows) {
+        list.append(mut out, rows[i])
+    }
+}
+
+fn lw_row(mut rows: List[Bytes], take row: Bytes) -> u8 {
+    for i in 0u64 .. list.len(rows) {
+        if rows[i] == row {
+            return int.narrow(i)
+        }
+    }
+    list.push(mut rows, take row)
+    lw_count(rows) - 1
+}
+
+fn lw_type(mut b: LwBody, name: String, repr: u8, fields: List[(String, Bytes)]) -> u8 {
+    for i in 0u64 .. list.len(b.types) {
+        if b.types[i].0 == name {
+            return int.narrow(i)
+        }
+    }
+    let mut row: Bytes = [0, lw_count(fields)]
+    for (field, held) in fields {
+        cp_push_str(mut row, field)
+        list.append(mut row, held)
+    }
+    list.push(mut b.types, (clone(name), repr, take row))
+    lw_count(b.types) - 1
+}
+
+fn lw_view(mut b: LwBody, t: u8) -> u8 {
+    lw_row(mut b.points, [0, 1, t])
+}
+
+fn lw_value(mut b: LwBody, take lane: Bytes) -> u8 {
+    list.push(mut b.values, take lane)
+    lw_count(b.values) - 1
+}
+
+fn lw_inst(mut b: LwBody, take row: Bytes) {
+    let last = list.len(b.blocks) - 1
+    list.push(mut b.blocks[last].insts, take row)
+}
+
+// A place: a value or a slot, and the steps from it.
+type LwPlace {
+    base: Bytes,
+    steps: List[Bytes],
+    at: Bytes,
+}
+
+fn lw_in(p: LwPlace, steps: List[Bytes], at: Bytes) -> LwPlace {
+    let mut all = clone(p.steps)
+    for step in steps {
+        list.push(mut all, clone(step))
+    }
+    LwPlace(base: clone(p.base), steps: take all, at: clone(at))
+}
+
+fn lw_address(mut b: LwBody, p: LwPlace) -> u8 {
+    let a = lw_count(b.addrs)
+    list.push(
+        mut b.addrs,
+        lw_joined([clone(p.base), [lw_count(p.steps)], lw_joined(p.steps), clone(p.at)]),
+    )
+    lw_inst(mut b, [0x0b, a, 0])
+    a
+}
+
+fn lw_load(mut b: LwBody, p: LwPlace) -> u8 {
+    let a = lw_address(mut b, p)
+    let v = lw_value(mut b, [p.at[1], p.at[2]])
+    lw_inst(mut b, [0x0c, v, a, 0])
+    v
+}
+
+fn lw_store(mut b: LwBody, p: LwPlace, v: u8) {
+    let a = lw_address(mut b, p)
+    lw_inst(mut b, [0x0d, a, v])
+}
+
+fn lw_lend(mut b: LwBody, p: LwPlace) -> u8 {
+    let point = lw_view(mut b, p.at[1])
+    let a = lw_address(mut b, p)
+    let v = lw_value(mut b, [1, point])
+    lw_inst(mut b, [0x12, v, a])
+    v
+}
+
+fn lw_copy(mut b: LwBody, to: LwPlace, from: LwPlace, mode: u8) {
+    let a = lw_address(mut b, to)
+    let c = lw_address(mut b, from)
+    lw_inst(mut b, [0x16, a, c, 0, mode])
+}
+
+fn lw_slot(mut b: LwBody, t: u8) -> LwPlace {
+    let s = lw_count(b.slots)
+    list.push(mut b.slots, [1, t])
+    lw_inst(mut b, [0x0e, s])
+    LwPlace(base: [0, s], steps: [], at: [1, t])
+}
+
+fn lw_behind(v: u8, at: Bytes) -> LwPlace {
+    LwPlace(base: [1, v], steps: [], at: clone(at))
+}
+
+fn lw_block(mut b: LwBody, take params: Bytes, take term: Bytes) {
+    let last = list.len(b.blocks) - 1
+    b.blocks[last].term = take term
+    list.push(mut b.blocks, LwBlock(params: take params, insts: [], term: []))
+}
+
+// Go on only where `i` is under `n`, and leave otherwise.
+fn lw_under(mut b: LwBody, i: u8, n: u8) {
+    let less = lw_value(mut b, [0, 0])
+    lw_inst(mut b, [0x06, less, 2, i, n])
+    let edge = lw_count(b.edges)
+    list.push(mut b.edges, (Some(lw_count(b.blocks)), []))
+    list.push(mut b.edges, (None, []))
+    lw_block(mut b, [], [1, less, edge, edge + 1])
+}
+
+fn lw_number(mut b: LwBody, n: u64) -> u8 {
+    let v = lw_value(mut b, [0, 9])
+    lw_inst(mut b, cr_const(v, n))
+    v
+}
+
+const LW_INDEX: u8 = 1
+
+// A word as a field, and as a place.
+fn lw_word() -> Bytes {
+    [0, 9]
+}
+
+fn lw_word_at() -> Bytes {
+    [0, 0, 9]
+}
+
+fn lw_deref() -> Bytes {
+    [0]
+}
+
+fn lw_field(i: u8) -> Bytes {
+    [1, i]
+}
+
+fn lw_viewed(point: u8) -> Bytes {
+    [0x0b, 0x1b, point]
+}
+
+fn lw_pointer_to(mut b: LwBody, at: Bytes) -> u8 {
+    if at[0] == 0 {
+        lw_row(mut b.points, [1, 0x0b, 0x1b, at[2]])
+    } else {
+        lw_view(mut b, at[1])
+    }
+}
+
+fn lw_value_lane(at: Bytes) -> Bytes {
+    if at[0] == 0 {
+        [1, at[2]]
+    } else {
+        [1, at[1]]
+    }
+}
+
+// A record that holds one view of a `t`.
+fn lw_holder(mut b: LwBody, t: u8) -> u8 {
+    let point = lw_view(mut b, t)
+    lw_type(mut b, "app@1/m/Holder\(t)", 4, [("k", lw_viewed(point))])
+}
+
+// The type of the place that is lent, and of what the store leaves where it goes, as a place.
+fn lw_shapes(mut b: LwBody, shape: LwShape) -> (u8, Bytes) {
+    // The environment of a scoped closure is a scoped record.
+    let repr = if shape == LwCallable {
+        4u8
+    } else {
+        0u8
+    }
+    let key = lw_type(mut b, "app@1/m/Key", repr, [("x", lw_word())])
+    match shape {
+        LwView => (key, [0, 1, lw_view(mut b, key)]),
+        LwRecord => (key, [1, lw_holder(mut b, key)]),
+        LwDeep => {
+            let holder = lw_holder(mut b, key)
+            (key, [1, lw_type(mut b, "app@1/m/Deep", 4, [("n", lw_word()), ("h", [1, holder])])])
+        },
+        LwOption => {
+            let point = lw_view(mut b, key)
+            let cases = lw_joined([b"\x01\x02\x04None\x00\x04Some\x01\x010", lw_viewed(point)])
+            list.push(mut b.types, ("app@1/m/Option", 4, take cases))
+            (key, [1, lw_count(b.types) - 1])
+        },
+        LwLoaned => {
+            let holder = lw_holder(mut b, key)
+            (holder, [0, 1, lw_view(mut b, holder)])
+        },
+        LwCallable => {
+            let token = lw_row(mut b.points, b"\x0a\x07")
+            let called = lw_row(mut b.sigs, [1, 3, token, 1, 0, 0, 0, 0])
+            (key, [1, lw_type(mut b, "app@1/m/Runner", 4, [("run", [0x0a, called])])])
+        },
+    }
+}
+
+// The same type as a field.
+fn lw_as_field(at: Bytes) -> Bytes {
+    if at[0] == 0 {
+        lw_viewed(at[2])
+    } else {
+        clone(at)
+    }
+}
+
+// The type of what `root` holds, from which a loan of a `t` is taken.
+fn lw_root_type(mut b: LwBody, form: LwForm, t: u8) -> u8 {
+    let repr = b.types[int.widen(t)].1
+    match form {
+        LwWhole => t,
+        LwPart => lw_type(mut b, "app@1/m/Pair", repr, [("a", [1, t]), ("b", [1, t])]),
+        LwHeld => {
+            let point = lw_view(mut b, t)
+            lw_type(mut b, "app@1/m/Held", 4, [("v", lw_viewed(point))])
+        },
+        LwElement => lw_type(mut b, "app@1/m/Items", 0, [("items", [3, 1, t])]),
+        LwBoxed => lw_type(mut b, "app@1/m/Boxed", 0, [("item", [2, t])]),
+    }
+}
+
+// A pointer to the `t` that `form` lends out of the place `p`.
+fn lw_taken(mut b: LwBody, form: LwForm, p: LwPlace, t: u8) -> u8 {
+    let at: Bytes = [1, t]
+    match form {
+        LwWhole => lw_lend(mut b, p),
+        LwPart => lw_lend(mut b, lw_in(p, [lw_field(1)], at)),
+        LwHeld => {
+            let point = lw_view(mut b, t)
+            lw_load(mut b, lw_in(p, [lw_field(0)], [0, 1, point]))
+        },
+        LwElement => {
+            let len = lw_load(mut b, lw_in(p, [b"\x06\x01"], lw_word_at()))
+            let index = lw_number(mut b, 1)
+            lw_under(mut b, index, len)
+            lw_lend(mut b, lw_in(p, [lw_deref(), [3, index]], at))
+        },
+        LwBoxed => lw_lend(mut b, lw_in(p, [lw_field(0), lw_deref()], at)),
+    }
+}
+
+// The types that `steps` lead through to a place of type `last`, outermost first.
+fn lw_path(mut b: LwBody, steps: List[LwStep], last: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = [clone(last)]
+    for i in 0u64 .. list.len(steps) {
+        let step = steps[list.len(steps) - 1 - i]
+        let at = clone(out[i])
+        let held = lw_as_field(at)
+        let t = match step {
+            LwField => lw_type(mut b, "app@1/m/Field\(i)", 4, [("n", lw_word()), ("v", held)]),
+            LwTuple => lw_type(mut b, "(View\(i), u64)", 4, [("0", held), ("1", lw_word())]),
+            LwFixed
+                | LwIndexed => lw_type(
+                mut b, "app@1/m/Array\(i)",
+                4,
+                [("items", lw_joined([b"\x07", held, b"\x02\x00\x00\x00\x00\x00\x00\x00"]))],
+            ),
+            LwPointer => {
+                let to = lw_pointer_to(mut b, at)
+                lw_type(mut b, "app@1/m/Lent\(i)", 4, [("p", [0x1f, to])])
+            },
+            LwClosure => {
+                let to = lw_row(mut b.points, lw_joined([b"\x00", at]))
+                let env = lw_type(mut b, "app@1/m/Outer\(i)", 4, [("out", [0x1f, to])])
+                let point = lw_view(mut b, env)
+                lw_type(mut b, "app@1/m/Within\(i)", 4, [("env", [0x1f, point])])
+            },
+        }
+        list.push(mut out, [1, t])
+    }
+    list.reverse(mut out)
+    take out
+}
+
+fn lw_walk(mut b: LwBody, steps: List[LwStep], ats: List[Bytes], from: LwPlace) -> LwPlace {
+    let mut here = clone(from)
+    for i in 0u64 .. list.len(steps) {
+        let next = view ats[i + 1]
+        here = match steps[i] {
+            LwField => lw_in(here, [lw_field(1)], clone(next)),
+            LwTuple => lw_in(here, [lw_field(0)], clone(next)),
+            LwFixed => {
+                let one = lw_number(mut b, 1)
+                lw_in(here, [lw_field(0), [4, one]], clone(next))
+            },
+            LwIndexed => {
+                let two = lw_number(mut b, 2)
+                lw_under(mut b, LW_INDEX, two)
+                lw_in(here, [lw_field(0), [4, LW_INDEX]], clone(next))
+            },
+            LwPointer => {
+                let to = lw_pointer_to(mut b, next)
+                let a = lw_address(mut b, lw_in(here, [lw_field(0)], [0, 1, to]))
+                let v = lw_value(mut b, lw_value_lane(next))
+                lw_inst(mut b, [0x0c, v, a, 0])
+                lw_behind(v, clone(next))
+            },
+            LwClosure => {
+                let to = lw_row(mut b.points, lw_joined([b"\x00", clone(next)]))
+                let outer = lw_type(mut b, "app@1/m/Outer\(list.len(steps) - 1 - i)", 4, [])
+                let point = lw_view(mut b, outer)
+                let env = lw_load(mut b, lw_in(here, [lw_field(0)], [0, 1, point]))
+                lw_behind(
+                    lw_load(mut b, LwPlace(base: [1, env], steps: [lw_field(0)], at: [0, 1, to])),
+                    clone(next),
+                )
+            },
+        }
+    }
+    take here
+}
+
+// Leave a view of a `t`, which is `v`, in the place `to`.
+fn lw_put(mut b: LwBody, c: LwCase, to: LwPlace, t: u8, v: u8) {
+    let point = lw_view(mut b, t)
+    let word: Bytes = [0, 1, point]
+    if c.way == LwCalled {
+        // A function that keeps its second argument in its first, and says so.
+        list.push(
+            mut b.sigs,
+            lw_joined([
+                b"\x02\x01",
+                clone(to.at),
+                b"\x00\x01\x01",
+                [t],
+                b"\x01\x00\x00\x01\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00",
+            ]),
+        )
+        let g = lw_count(b.sigs) - 1
+        let next_function = lw_count(b.functions) + 1
+        list.push(mut b.functions, [next_function, g, 0, 0])
+        let a = lw_address(mut b, to)
+        let k = lw_address(mut b, lw_behind(v, [1, t]))
+        list.push(mut b.calls, [0, lw_count(b.functions), g, 2, 1, a, 1, k, 0, 0])
+        lw_inst(mut b, [0x11, lw_count(b.calls) - 1])
+        return
+    }
+    let place = if c.way == LwBuilt {
+        lw_slot(mut b, to.at[1])
+    } else {
+        clone(to)
+    }
+    match c.shape {
+        LwView | LwLoaned => lw_store(mut b, place, v),
+        LwRecord => lw_store(mut b, lw_in(place, [lw_field(0)], word), v),
+        LwDeep => {
+            if c.way == LwBuilt {
+                let n = lw_number(mut b, 3)
+                lw_store(mut b, lw_in(place, [lw_field(0)], lw_word_at()), n)
+            }
+            lw_store(mut b, lw_in(place, [lw_field(1), lw_field(0)], word), v)
+        },
+        LwOption => {
+            let a = lw_address(mut b, place)
+            lw_inst(mut b, [0x19, a, 1])
+            lw_store(mut b, lw_in(place, [b"\x02\x01\x00"], word), v)
+        },
+        LwCallable => {
+            let h = lw_row(mut b.sigs, [1, 3, point, 1, 0, 0, 0, 0])
+            let next_function = lw_count(b.functions) + 1
+            list.push(mut b.functions, [next_function, h, 0, 0])
+            let code = lw_row(mut b.points, [5, h])
+            let f = lw_value(mut b, [1, code])
+            lw_inst(mut b, [0x02, f, lw_count(b.functions)])
+            let a = lw_address(mut b, place)
+            lw_inst(mut b, [0x36, a, f, v])
+        },
+    }
+    if c.way == LwBuilt {
+        lw_copy(mut b, to, place, 1)
+    }
+}
+
+fn lw_recipe(c: LwCase) -> Bytes {
+    let mut b = LwBody(
+        types: [],
+        points: [],
+        // The closure's own signature, once its environment has a type.
+        sigs: [[]],
+        functions: [],
+        values: [],
+        slots: [],
+        addrs: [],
+        calls: [],
+        edges: [],
+        blocks: [LwBlock(params: b"\x00\x01", insts: [], term: [])],
+    )
+    let (t, last) = lw_shapes(mut b, c.shape)
+    let root = lw_root_type(mut b, c.form, t)
+    let ats = lw_path(mut b, c.steps, last)
+    let out_point = lw_row(mut b.points, lw_joined([b"\x00", clone(ats[0])]))
+    let root_point = lw_view(mut b, root)
+    let mut env_fields: List[(String, Bytes)] = [
+        (
+            "out",
+            if c.mut_out {
+                [0x1e, 0x1f, out_point]
+            } else {
+                [0x1f, out_point]
+            },
+        ),
+        ("src", lw_viewed(root_point)),
+        ("own", [1, root]),
+    ]
+    if c.mut_env {
+        list.push(mut env_fields, ("mut", [0x1e, 0x1f, root_point]))
+    }
+    if c.env_owned {
+        let owned = if c.env_box {
+            lw_type(mut b, "app@1/m/EnvBox", 0, [("item", [2, root])])
+        } else {
+            lw_type(mut b, "app@1/m/EnvList", 0, [("items", [3, 1, root])])
+        }
+        list.push(mut env_fields, ("extra", [1, owned]))
+    }
+    let env = lw_type(mut b, "app@1/m/Env", 4, env_fields)
+    let env_point = lw_view(mut b, env)
+    b.sigs[0] = [2, 3, env_point, 1, 3, root_point, 1, 0, 0, 0, 0]
+    for lane in ([[1, env_point], [1, root_point]] : List[Bytes]) {
+        list.push(mut b.values, clone(lane))
+    }
+    let here: Bytes = [1, root]
+    let env_at = lw_behind(0, [1, env])
+    let captured = lw_behind(lw_load(mut b, lw_in(env_at, [lw_field(1)], [0, 1, root_point])), here)
+    let argument = lw_behind(1, here)
+    let own = lw_in(env_at, [lw_field(2)], here)
+    if c.looks {
+        let seen = lw_holder(mut b, root)
+        for from in [clone(argument), clone(own)] {
+            let v = lw_lend(mut b, from)
+            let slot = lw_slot(mut b, seen)
+            lw_store(mut b, lw_in(slot, [lw_field(0)], [0, 1, root_point]), v)
+        }
+    }
+    let from = match c.root {
+        LwCaptured => captured,
+        LwArgument => argument,
+        LwEnvironment => own,
+        LwLocal => {
+            let slot = lw_slot(mut b, root)
+            let mode = if b.types[int.widen(root)].1 == 4 {
+                2u8
+            } else {
+                0u8
+            }
+            lw_copy(mut b, slot, captured, mode)
+            slot
+        },
+    }
+    let mut v = lw_taken(mut b, c.form, from, t)
+    let point = lw_view(mut b, t)
+    if c.kept {
+        let holder = lw_holder(mut b, t)
+        let slot = lw_in(lw_slot(mut b, holder), [lw_field(0)], [0, 1, point])
+        lw_store(mut b, slot, v)
+        v = lw_load(mut b, slot)
+    }
+    if c.passed {
+        let next = lw_value(mut b, [1, point])
+        let edge = lw_count(b.edges)
+        list.push(mut b.edges, (Some(lw_count(b.blocks)), [v]))
+        lw_block(mut b, [next], [0, edge])
+        v = next
+    }
+    let first = lw_behind(
+        lw_load(mut b, lw_in(env_at, [lw_field(0)], [0, 1, out_point])),
+        clone(ats[0]),
+    )
+    let to = lw_walk(mut b, c.steps, ats, first)
+    lw_put(mut b, c, to, t, v)
+    let last = lw_count(b.blocks)
+    let at: u64 = int.widen(last - 1)
+    b.blocks[at].term = [3, 0]
+    if c.passed {
+        let last_block = lw_count(b.blocks)
+        b.blocks[int.widen(last_block - 1)].term = [3, 0]
+    }
+    let mut has_exit = false
+    for (to, _) in b.edges {
+        if option.is_none(to) {
+            has_exit = true
+        }
+    }
+    if has_exit {
+        let exit = lw_count(b.blocks)
+        list.push(mut b.blocks, LwBlock(params: [], insts: [], term: [3, 0]))
+        for i in 0u64 .. list.len(b.edges) {
+            if option.is_none(b.edges[i].0) {
+                b.edges[i].0 = Some(exit)
+            }
+        }
+    }
+    lw_encode(b)
+}
+
+fn lw_encode(b: LwBody) -> Bytes {
+    let mut out: Bytes = []
+    cp_push_header(mut out)
+    list.push(mut out, lw_count(b.types))
+    for i in 0u64 .. list.len(b.types) {
+        let (name, repr, fields) = view b.types[i]
+        cp_push_str(mut out, name)
+        list.append(mut out, [repr, 0])
+        list.append(mut out, fields)
+        list.append(mut out, [0; 13])
+    }
+    lw_rows(mut out, b.sigs)
+    lw_rows(mut out, b.points)
+    list.push(mut out, 0u8)
+    list.push(mut out, lw_count(b.functions) + 1)
+    for i in 0u64 .. list.len(b.functions) + 1 {
+        cp_push_instance(mut out, "app@1/m/f\(i)")
+    }
+    list.push(mut out, lw_count(b.functions) + 1)
+    list.append(mut out, b"\x00\x00\x00\x01")
+    let last = lw_count(b.blocks)
+    list.push(mut out, last)
+    for i in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[i]
+        list.push(mut out, lw_count(block.params))
+        list.append(mut out, block.params)
+        lw_rows(mut out, block.insts)
+        list.append(mut out, block.term)
+    }
+    list.push(mut out, 0u8)
+    lw_rows(mut out, b.values)
+    lw_rows(mut out, b.slots)
+    lw_rows(mut out, b.addrs)
+    lw_rows(mut out, b.calls)
+    list.push(mut out, lw_count(b.edges))
+    for i in 0u64 .. list.len(b.edges) {
+        let (to, args) = view b.edges[i]
+        list.push(mut out, option.unwrap_or(to, last))
+        list.push(mut out, lw_count(args))
+        list.append(mut out, args)
+    }
+    for i in 0u64 .. list.len(b.functions) {
+        list.append(mut out, b.functions[i])
+    }
+    body_edits.edits.settle(out, mr_reader())
+}
+
+fn lw_shown(c: LwCase) -> String {
+    let mut out = "a closure stores "
+    let what = match c.shape {
+        LwView => "a view",
+        LwRecord => "a record with a view",
+        LwOption => "Some of a view",
+        LwDeep => "a record in a record with a view",
+        LwLoaned => "a view of a record with a view",
+        LwCallable => "a closure over a view",
+    }
+    string.push(mut out, what)
+    let part = match c.form {
+        LwWhole => " of all of",
+        LwPart => " of a field of",
+        LwHeld => " that it read out of",
+        LwElement => " of a list element in",
+        LwBoxed => " of what a box owns in",
+    }
+    string.push(mut out, part)
+    let root = match c.root {
+        LwCaptured => " a captured place",
+        LwArgument => " its argument",
+        LwLocal => " its own local",
+        LwEnvironment => " its environment's own record",
+    }
+    string.push(mut out, root)
+    string.push(mut out, " in a captured place")
+    for step in c.steps {
+        let by = match step {
+            LwField => ", a record field",
+            LwTuple => ", a tuple field",
+            LwFixed => ", element 1 of an array",
+            LwIndexed => ", element i of an array",
+            LwPointer => ", through a mutable pointer",
+            LwClosure => ", through another closure's environment",
+        }
+        string.push(mut out, by)
+    }
+    let way = match c.way {
+        LwStored => "; stored in place",
+        LwBuilt => "; built in a local and moved",
+        LwCalled => "; stored by a function that says it keeps it",
+    }
+    string.push(mut out, way)
+    for (
+        on,
+        note,
+    ) in [
+        (c.kept, "; the view was kept in a local record"),
+        (c.passed, "; the view was passed to another block"),
+        (c.looks, "; other locals view the argument and the environment"),
+        (c.mut_out, "; the destination capture is mutable"),
+        (
+            c.env_owned,
+            if c.env_box {
+                "; the environment owns an unrelated box"
+            } else {
+                "; the environment owns an unrelated list"
+            },
+        ),
+        (c.mut_env, "; the environment holds another captured mutable pointer"),
+    ] {
+        if on {
+            string.push(mut out, note)
+        }
+    }
+    take out
+}
+
+fn lw_pick[T: plain](mut s: std.prop.Source, of: List[T]) -> T {
+    of[std.prop.below(mut s, list.len(of))]
+}
+
+fn lw_drawn(mut s: std.prop.Source, legal: bool) -> LwCase {
+    let shape = lw_pick(mut s, [LwView, LwRecord, LwOption, LwDeep, LwLoaned, LwCallable])
+    let mut steps: List[LwStep] = []
+    let mut choices: List[LwStep] = [LwField, LwTuple, LwFixed]
+    if shape != LwView && shape != LwDeep && shape != LwLoaned && shape != LwCallable {
+        list.push(mut choices, LwPointer)
+    }
+    list.push(mut choices, LwClosure)
+    for _ in 0u64 .. std.prop.below(mut s, 4) {
+        let step = lw_pick(mut s, choices)
+        list.push(mut steps, step)
+    }
+    if list.len(steps) > 1 {
+        for i in 0u64 .. list.len(steps) {
+            if steps[i] == LwPointer || steps[i] == LwClosure {
+                steps[i] = LwField
+            }
+        }
+    }
+    // A list or a box owns what it holds, so it holds no view and no environment.
+    let owned = shape != LwLoaned && shape != LwCallable
+    let mut from: List[(LwRoot, LwForm)] = []
+    for root in [LwCaptured, LwArgument, LwLocal, LwEnvironment] {
+        for form in [LwWhole, LwPart, LwHeld, LwElement, LwBoxed] {
+            if (lw_life(root, form) >= LW_CAPTURED) == legal
+                && (form != LwElement && form != LwBoxed || owned && root != LwLocal) {
+                list.push(mut from, (root, form))
+            }
+        }
+    }
+    let (root, form) = lw_pick(mut s, from)
+    let ways: List[LwWay] = match shape {
+        LwView | LwLoaned => [LwStored],
+        LwRecord => [LwStored, LwBuilt, LwCalled],
+        LwOption | LwDeep | LwCallable => [LwStored, LwBuilt],
+    }
+    let way = lw_pick(mut s, ways)
+    LwCase(
+        steps: take steps,
+        shape: shape,
+        root: root,
+        form: form,
+        way: way,
+        kept: std.prop.below(mut s, 2) == 1,
+        passed: std.prop.below(mut s, 2) == 1,
+        looks: std.prop.below(mut s, 2) == 1,
+        mut_out: std.prop.below(mut s, 2) == 1,
+        env_owned: std.prop.below(mut s, 2) == 1,
+        env_box: std.prop.below(mut s, 2) == 1,
+        mut_env: std.prop.below(mut s, 2) == 1,
+    )
+}
+
+fn lw_law(c: LwCase) -> Result[(), String] {
+    if lw_legal(c) {
+        if let Error(take why) = cr_assert_accepts(lw_recipe(c)) {
+            return Error("\(lw_shown(c)): \(why)")
+        }
+        return Ok(())
+    }
+    let mut twin = clone(c)
+    twin.root = LwCaptured
+    if let Error(why) = cr_assert_accepts(lw_recipe(twin)) {
+        return Error("the same closure over a captured place: \(why)")
+    }
+    cr_assert_refuses(lw_recipe(c), "leaves in parameter 0 a view ")
+}
+
+fn lw_holds(legal: bool) -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 1500
+    std.prop.check(
+        c,
+        std.prop.make(
+            fn(mut s: std.prop.Source) -> LwCase {
+                lw_drawn(mut s, legal)
+            },
+            fn(c: LwCase, mut out: String) {
+                string.push(mut out, lw_shown(c))
+            },
+        ),
+        lw_law,
+    )
+}
+
+@test
+fn a_closure_may_keep_what_outlives_its_captures() -> Result[(), ()] {
+    lw_holds(true)
+}
+
+@test
+fn a_closure_may_not_keep_what_its_captures_outlive() -> Result[(), ()] {
+    lw_holds(false)
+}
