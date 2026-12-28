@@ -14,6 +14,10 @@ pub type EdgeTls: key = Host | Proxy
 
 pub type Installation {
     units: String,
+    user: String,
+    credentials: String,
+    recovery_dir: String,
+    runtime_dir: String,
     role: InstallRole,
     recovery_recipient: Option[String]
 }
@@ -113,12 +117,44 @@ fn installation(
 ) -> Result[Operation, String] {
     let units = value(opts, "--units", "/etc/systemd/system")
     install_dir(units, "--units")?
+    let user = value(opts, "--user", "hirsel")
+    let credentials = value(opts, "--credentials", "/var/lib/hirsel-credentials")
+    let recovery_dir = value(opts, "--recovery-dir", "/etc/hirsel")
+    let runtime_dir = value(opts, "--runtime-dir", "/run/hirsel-fleet-feeds")
+    install_dir(credentials, "--credentials")?
+    install_dir(recovery_dir, "--recovery-dir")?
+    install_dir(runtime_dir, "--runtime-dir")?
+    if !string.starts_with(runtime_dir, "/run/") || runtime_dir == "/run/" {
+        return Error("--runtime-dir must name a systemd runtime directory under /run")
+    }
+    if user == "" {
+        return Error("--user expects a service account name")
+    }
+    let mut first = true
+    for ch in string.as_bytes(user) {
+        if !(
+            ch >= b'a' && ch <= b'z'
+                || ch >= b'A' && ch <= b'Z'
+                || ch == b'_'
+                || !first && (ch >= b'0' && ch <= b'9' || ch == b'-')
+        ) {
+            return Error("--user expects a service account name")
+        }
+        first = false
+    }
     if let Some(role) = map.get(opts, "--role") {
+        if units != "/etc/systemd/system" {
+            return Error("the runner loads its profile from /etc/systemd/system")
+        }
         if role != "runner" {
             return Error("--role expects runner")
         }
         for flag in [
             "--state",
+            "--user",
+            "--credentials",
+            "--recovery-dir",
+            "--runtime-dir",
             "--ports",
             "--fleet-listen",
             "--recovery-recipient",
@@ -131,6 +167,10 @@ fn installation(
         }
         return Ok(Install(Installation(
             units: take units,
+            user: take user,
+            credentials: take credentials,
+            recovery_dir: take recovery_dir,
+            runtime_dir: take runtime_dir,
             role: Runner(optional(opts, "--runner-profile")),
             recovery_recipient: None,
         )))
@@ -171,6 +211,10 @@ fn installation(
     }
     Ok(Install(Installation(
         units: take units,
+        user: take user,
+        credentials: take credentials,
+        recovery_dir: take recovery_dir,
+        runtime_dir: take runtime_dir,
         role: Serving(take host, take listen, take join, optional(opts, "--invitation")),
         recovery_recipient: take recovery,
     )))
@@ -323,7 +367,15 @@ pub fn host_units(install: Installation, cli: String) -> Result[HostInvocation, 
         return Error("runner installation requires systemd activation and account management")
     }
     install_dir(cli, "CLI")?
-    let mut args: List[String] = [clone(cli), clone(host.state), ports_arg(host)]
+    let mut args: List[
+        String,
+    ] = [
+        clone(cli),
+        clone(host.state),
+        ports_arg(host),
+        clone(install.user),
+        clone(install.runtime_dir),
+    ]
     if host.joined {
         list.push(mut args, "--joined")
     } else if let Some(addr) = listen {
@@ -908,9 +960,10 @@ fn account_fields(row: String) -> List[String] {
 
 fn service_accounts(
     runner: bool,
+    user: String,
     call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
 ) -> Result[Option[(u64, u64)], String] waits {
-    let names = ["hirsel", "hirsel-runner", "hirsel-test", "hirsel-build"]
+    let names = [clone(user), "hirsel-runner", "hirsel-test", "hirsel-build"]
     let mut missing = false
     let mut users: List[u64] = []
     let mut groups: List[u64] = []
@@ -941,20 +994,22 @@ fn service_accounts(
             || fields[0] != names[i]
             || g[0] != names[i]
             || g[2] != fields[3]
-            || g[3] != ""
-            || (
-                fields[6] != "/usr/sbin/nologin"
-                    && fields[6] != "/sbin/nologin"
-                    && fields[6] != "/bin/false"
-            ) {
+            || runner && g[3] != ""
+            || runner
+                && (
+                    fields[6] != "/usr/sbin/nologin"
+                        && fields[6] != "/sbin/nologin"
+                        && fields[6] != "/bin/false"
+                ) {
             return Error(denied)
         }
         let uid: u64 = int.parse(fields[2]) ?=> |_| denied
         let gid: u64 = int.parse(fields[3]) ?=> |_| denied
         if uid == 0
             || gid == 0
-            || uid >= 1000
-            || gid >= 1000
+            || runner && (uid >= 1000 || gid >= 1000)
+            || uid >= 4294967295
+            || gid >= 4294967295
             || list.contains(users, uid)
             || list.contains(groups, gid) {
             return Error(denied)
@@ -991,6 +1046,7 @@ fn unit_name(subject: u64) -> String {
 }
 
 fn service_state(
+    units: String,
     subject: u64,
     status: u8,
     body: String,
@@ -1026,7 +1082,7 @@ fn service_state(
     if status != 0 || load == "" || state == "" {
         return Error(unread)
     }
-    let own = "/etc/systemd/system/\(unit)"
+    let own = "\(units)/\(unit)"
     if path != "" && path != own {
         return Error("\(unit) is loaded from \(path), not \(own); remove that unit and repeat")
     }
@@ -1130,10 +1186,10 @@ fn manager_step(
 }
 
 fn activate_units(
+    install: Installation,
     runner: bool,
     local: bool,
     subjects: List[u64],
-    preflight: scoped fn(List[(u64, bool, u64)]) -> Result[(), String] waits,
     prepare_local: scoped fn() -> Result[(), String] waits,
     before_publish: scoped fn(u64, u64) -> Result[(), String] waits,
     call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
@@ -1144,12 +1200,14 @@ fn activate_units(
     }
     let changed = preview == 3
     let mut live = false
-    let mut states: List[(u64, bool, u64)] = []
+    let mut bucket_running = false
     for n in subjects {
         let (code, body) = call(InspectUnit(n))?
-        let unit = service_state(n, code, body, true)?
+        let unit = service_state(install.units, n, code, body, true)?
         check_drop_ins(n, unit.drop_ins, call)?
-        list.push(mut states, (n, unit.running, unit.pid))
+        if n == 6 {
+            bucket_running = unit.running
+        }
         if unit.running || unit.pid != 0 {
             if runner && changed {
                 return Error("RunnerBusy: stop the active supervisor before changing the profile")
@@ -1157,10 +1215,9 @@ fn activate_units(
             live = true
         }
     }
-    preflight(states)?
-    let mut account = service_accounts(runner, call)?
+    let mut account = service_accounts(runner, install.user, call)?
     if option.is_none(account) && !live && call(Provision(runner))?.0 == 0 {
-        account = service_accounts(runner, call)?
+        account = service_accounts(runner, install.user, call)?
     }
     let Some((uid, gid)) = account else {
         return Error("service identities unavailable")
@@ -1173,12 +1230,6 @@ fn activate_units(
         manager_step(ReloadUnits, "daemon-reload", call)?
     }
     if local {
-        let mut bucket_running = false
-        for (n, running, _) in states {
-            if n == 6 && running {
-                bucket_running = true
-            }
-        }
         if changed || !bucket_running {
             manager_step(StartUnit(7), "start hirsel-state.service", call)
                 ?=> |why| "\(why); see journalctl -u hirsel-state.service"
@@ -1188,18 +1239,32 @@ fn activate_units(
     for n in subjects {
         let name = unit_name(n)
         let (code, body) = call(InspectUnit(n))?
-        let unit = service_state(n, code, body, false)?
+        let unit = service_state(install.units, n, code, body, false)?
         check_drop_ins(n, unit.drop_ins, call)?
         manager_step(EnableUnit(n), "enable \(name)", call)?
         if unit.unsettled {
             manager_step(ResetUnit(n), "reset-failed \(name)", call)?
         }
         if changed || !unit.running {
+            let mut endpoint = ""
+            if let Serving(host, listen, _, _) = install.role {
+                if n >= 2 && n <= 4 {
+                    endpoint = " on [::]:\((int.widen(host.ports[n - 2]): u64))"
+                } else if n == 5 {
+                    endpoint = if local {
+                        " on 127.0.0.1:7443"
+                    } else if let Some(address) = listen {
+                        " on \(address)"
+                    } else {
+                        ""
+                    }
+                }
+            }
             if unit.running || unit.unsettled {
-                manager_step(RestartUnit(n), "restart \(name)", call)
+                manager_step(RestartUnit(n), "restart \(name)\(endpoint)", call)
                     ?=> |why| "\(why); see journalctl -u \(name)"
             } else {
-                manager_step(StartUnit(n), "start \(name)", call)
+                manager_step(StartUnit(n), "start \(name)\(endpoint)", call)
                     ?=> |why| "\(why); see journalctl -u \(name)"
             }
         }
@@ -1212,10 +1277,10 @@ fn activate_units(
         0u64
     }
     let (status, body) = call(InspectUnit(main))?
-    let first = service_state(main, status, body, false)?
+    let first = service_state(install.units, main, status, body, false)?
     if first.running && first.pid > 1 && first.pid <= 2147483647 {
         let (again, now) = call(ConfirmMain(main, first.pid))?
-        let second = service_state(main, again, now, false)?
+        let second = service_state(install.units, main, again, now, false)?
         if second.running && second.pid == first.pid {
             return Ok(())
         }
@@ -1233,11 +1298,9 @@ pub fn with_fleet_listen(install: Installation, listen: String) -> Installation 
         },
         Runner(..) => clone(install.role),
     }
-    Installation(
-        units: clone(install.units),
-        role,
-        recovery_recipient: clone(install.recovery_recipient),
-    )
+    let mut selected = clone(install)
+    selected.role = take role
+    take selected
 }
 
 pub fn activate_install(
@@ -1250,9 +1313,6 @@ pub fn activate_install(
         install,
         cli,
         profile,
-        scoped fn(_states: List[(u64, bool, u64)]) -> Result[(), String] waits {
-            Ok(())
-        },
         scoped fn() -> Result[(), String] waits {
             Ok(())
         },
@@ -1273,14 +1333,10 @@ pub fn activate_install_with(
     install: Installation,
     cli: String,
     profile: Option[String],
-    preflight: scoped fn(List[(u64, bool, u64)]) -> Result[(), String] waits,
     prepare_local: scoped fn() -> Result[(), String] waits,
     enroll: scoped fn(String, String, Option[String], u64, u64) -> Result[(), String] waits,
     issue: scoped fn(ActivationStep, List[String]) -> Result[(u8, String), String] waits,
 ) -> Result[(), String] waits {
-    if install.units != "/etc/systemd/system" {
-        return Error("activation requires /etc/systemd/system")
-    }
     install_dir(cli, "CLI")?
     let mut subjects: List[u64] = []
     let mut local = false
@@ -1319,10 +1375,10 @@ pub fn activate_install_with(
             ) => return Error("activation requires an independent installation"),
     }
     activate_units(
+        install,
         runner,
         local,
         subjects,
-        preflight,
         prepare_local,
         scoped fn(uid: u64, gid: u64) -> Result[(), String] waits {
             if let Serving(host, listen, Some(token), None) = install.role {

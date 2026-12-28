@@ -39,11 +39,20 @@ is no v1 reader for saved plans or receipts.
 
 ## Install a host
 
-`sudo hirsel up [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--fleet-listen IP:PORT] [--recovery-recipient HEX] [--invitation FILE]`
-installs and starts the system service. The defaults are `--state /var/lib/hirsel`,
-`--units /etc/systemd/system` and `--ports 80,443,443`. Before the service starts, it creates a
-missing state directory for the `hirsel` account, and refuses one that
-another account owns. Passing a single port
+`sudo hirsel up [--user NAME] [--state DIR] [--units DIR] [--ports HTTP[,HTTPS[,QUIC]]] [--runtime-dir DIR] [--credentials DIR] [--recovery-dir DIR] [--fleet-listen IP:PORT] [--recovery-recipient HEX] [--invitation FILE]`
+installs and starts the system service. All directory options take absolute paths.
+
+| Option | Default | Use |
+|---|---|---|
+| `--user` | `hirsel` | Non-root service account and its same-named primary group. The installer provisions a missing account. |
+| `--state` | `/var/lib/hirsel` | State owned by the service account. The installer creates a missing directory and preserves existing ownership. |
+| `--units` | `/etc/systemd/system` | Unit directory on the system manager's load path. |
+| `--runtime-dir` | `/run/hirsel-fleet-feeds` | Controller feeds under `/run`, managed by systemd. |
+| `--credentials` | `/var/lib/hirsel-credentials` | Durable enrollment credentials for a joining host. |
+| `--recovery-dir` | `/etc/hirsel` | Directory for the founder's `recovery.key`. |
+| `--ports` | `80,443,443` | HTTP, HTTPS and QUIC listeners. |
+
+Passing a single port
 (for example `--ports 8080`) installs only the HTTP socket unit for deployments
 behind a TLS-terminating load balancer or ingress. That port refuses every
 opening of a created Place by its birth label until the operator sets
@@ -55,8 +64,8 @@ network unencrypted.
 With no `--fleet-listen`, no `--join`, no joined state, no `HIRSEL_FLEET_BUCKET_*` variables in the
 process or systemd environment, and no existing external `STATE/store` without `STATE/bucket`,
 `sudo hirsel up` sets up a single-host Fleet on loopback:
-- Before writing unit files or keys, it refuses and changes nothing if `127.0.0.1:7443` or an
-  existing `STATE/bucket/port.json` port is bound by another program, naming that process.
+- Each service binds its own address when it starts. A failed bind names the address.
+  A retry reuses any keys and unit files already written.
 - It installs and starts units in order: `hirsel-state.service` (oneshot state directory setup),
   `hirsel-fleet-bucket.service` (`hirsel fleet bucket --state DIR`, binding loopback only with
   `fsync` on and verified by `ExecStartPost=hirsel host ready --state DIR --bucket-only`),
@@ -64,11 +73,12 @@ process or systemd environment, and no existing external `STATE/store` without `
   with `ExecStartPost=hirsel host ready --state DIR --fleet-only`), the public socket units, and
   `hirsel.service` (`hirsel host run ... --external-controller`).
 - When `STATE/sealed/host` does not exist yet, `--recovery-recipient HEX` writes that 32-byte
-  X25519 public key into `STATE/recovery.recipient` (`hirsel:hirsel`, `0600`) without creating a
+  X25519 public key into `STATE/recovery.recipient` (service account, `0600`) without creating a
   local key file. Otherwise `up` generates a 32-byte raw X25519 private key from system random,
-  atomically writes `/etc/hirsel/recovery.key` (`root:root`, `0400`, never overwriting an existing
-  file), derives its public key into `STATE/recovery.recipient`, and prints the path with a
-  backup warning (never the key itself). If `STATE/sealed/host` already exists, no key is created.
+  writes `recovery.key` atomically (`root:root`, `0400`, never overwriting an existing file),
+  and derives its public key into `STATE/recovery.recipient`. On creation it prints the file
+  path once on standard output. The key stays in the file. If `STATE/sealed/host` already
+  exists, no key is created.
 - On first start, the bucket daemon initializes `STATE/sealed` using that recipient, generates
   `fleet_control_write` and `fleet_bucket` credentials from system random, and seals them into
   `STATE/sealed/values/`. If either credential is missing while `STATE/bucket` already holds
@@ -117,7 +127,7 @@ Use the single-use token printed by `hirsel fleet invite` on the controller. The
 host generates its link key locally, pins the controller from the token, and
 installs the assigned node identity before starting the service. The controller encrypts
 the bucket worker credential to the joining host. Before it first contacts the controller,
-the host makes its keys and listen address durable under `/var/lib/hirsel-credentials`, so
+the host makes its keys and listen address durable in the `--credentials` directory, so
 every attempt with the token presents the same binding. The first attempt requires
 `--fleet-listen`, and a later different address is refused. When the controller's answer does
 not arrive, the command exits 75, and repeating it with the same token finishes the same
