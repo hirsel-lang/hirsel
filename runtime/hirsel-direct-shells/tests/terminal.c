@@ -11,7 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <stdbool.h>
+#ifdef __linux__
 #include <sys/signalfd.h>
+#endif
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -121,7 +124,11 @@ static Word mac[] = {(Word)"mac", 3, 0};
 
 static Word deadline(void) {
     struct timespec t;
+#ifdef __APPLE__
+    assert(!clock_gettime(CLOCK_UPTIME_RAW, &t));
+#else
     assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+#endif
     return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
@@ -143,6 +150,10 @@ static void *type_line(void *arg) {
         _exit(1);
     }
     assert(write(master, line->text, line->len) == (ssize_t)line->len);
+    if (line->text[line->len - 1] == '\n') {
+        char echo[64];
+        assert(read(master, echo, sizeof echo) == 2 && !memcmp(echo, "\r\n", 2));
+    }
     return NULL;
 }
 
@@ -157,10 +168,6 @@ static Word prompt(Word ctx, const char *text, size_t n, Word expected) {
     if (text) assert(!pthread_join(writer, NULL));
     assert(!tcgetattr(slave, &after) && !memcmp(&before, &after, sizeof before));
     assert(!r.status && !r.written && r.error == expected && !!r.value == !expected);
-    if (text && text[n-1] == '\n') {
-        char echo[64];
-        assert(read(master, echo, sizeof echo) == 2 && !memcmp(echo, "\r\n", 2));
-    }
     return r.value;
 }
 
@@ -221,6 +228,226 @@ static uint8_t prompt_cases(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern bool hirsel_core_direct_yield(Word);
+extern void hirsel_core_cancel(Word, Word);
+extern void hirsel_core_raise_builtin(Word, uint8_t, Word);
+extern bool hirsel_core_step_enter(Word, Word, Word);
+extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
+extern void hirsel_core_step_leave(Word);
+static struct termios original;
+
+static void modes(int reading) {
+    struct termios live = {0}, expected = original;
+    if (reading) {
+        expected.c_lflag &= ~(ECHO | ECHONL | ICANON);
+        expected.c_cc[VMIN] = 1;
+        expected.c_cc[VTIME] = 0;
+    }
+    assert(!tcgetattr(slave, &live));
+#ifdef __APPLE__
+    live.c_lflag &= ~PENDIN;
+    expected.c_lflag &= ~PENDIN;
+#endif
+    assert(!memcmp(&expected, &live, sizeof live));
+}
+
+static Outcome key(Word ctx, char *bytes, Word end) {
+    Word buf[] = {(Word)bytes, 0, 32}, until[] = {(Word)buf, 3, end};
+    Outcome r = hirsel_core_host_io(ctx, 217, 7, end ? (Word)until : (Word)buf, !!end, 9);
+    assert(!r.status && !r.kind);
+    assert(r.error ? !buf[1] && !r.written : buf[1] == 32 && r.written == 32);
+    return r;
+}
+
+static void expect_key(Word ctx, const char *want) {
+    char bytes[32];
+    Outcome r = key(ctx, bytes, deadline() + 2000000000);
+    modes(0);
+    assert(!r.error && r.value == strlen(want) && !memcmp(bytes, want, r.value));
+    for (Word i = r.value; i < 32; ++i) assert(!bytes[i]);
+}
+
+static void type_keys(const char *keys) {
+    assert(write(master, keys, strlen(keys)) == (ssize_t)strlen(keys));
+}
+
+static void *split_key(void *unused) {
+    (void)unused;
+    Word end = deadline() + 2000000000;
+    struct termios live;
+    do {
+        assert(!tcgetattr(slave, &live) && deadline() < end);
+    } while (live.c_lflag & ICANON);
+    modes(1);
+    type_keys("\033");
+    usleep(3000);
+    type_keys("[D");
+    return NULL;
+}
+
+static uint8_t key_cases(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    char bytes[32];
+    assert(key(ctx, bytes, 0).error == 1);
+    assert(dup2(slave, 0) == 0);
+    const char *keys[] = {"z", "\xc3\xa9", "\xf0\x9f\x8c\x8d", "\033[A", "\033OP",
+        "\033[1114111:1114111:1114111;25:3u", "\033[1114111:1114111:1114111;256:3u", "\033"};
+    for (unsigned i = 0; i < sizeof keys / sizeof *keys; ++i) {
+        type_keys(keys[i]);
+        expect_key(ctx, keys[i]);
+    }
+    pthread_t writer;
+    assert(!pthread_create(&writer, NULL, split_key, NULL));
+    expect_key(ctx, "\033[D");
+    assert(!pthread_join(writer, NULL));
+    type_keys("\033[1114111:1114111:1114111;256:33u");
+    expect_key(ctx, "\033[1114111:1114111:1114111;256:33");
+    expect_key(ctx, "u");
+    type_keys("\033x");
+    expect_key(ctx, "\033");
+    expect_key(ctx, "x");
+    type_keys("\xc3");
+    assert(key(ctx, bytes, deadline() + 20000000).error == 5);
+    modes(0);
+    type_keys("\xa9");
+    expect_key(ctx, "\xc3\xa9");
+    assert(key(ctx, bytes, deadline() + 20000000).error == 5);
+    modes(0);
+    type_keys("abtail\n");
+    expect_key(ctx, "a");
+    expect_key(ctx, "b");
+    Word buf[] = {(Word)bytes, 0, 32}, until[] = {(Word)buf, 3, deadline() + 1000000000};
+    Outcome r = hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0);
+    assert(!r.status && !r.error && r.value == 5 && !memcmp(bytes, "tail\n", 5));
+    return 0;
+}
+
+enum action { Cancel, Trap, Steps, Signal, Held, EndBy, Suspend };
+static enum action action;
+static int sig;
+static uint8_t waiting_key(Word ctx, Word *result, Word *arg) {
+    (void)arg;
+    char bytes[32];
+    Outcome r = key(ctx, bytes, 0);
+    *result = r.error;
+    return 0;
+}
+
+static uint8_t interrupt_key(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word held = 0;
+    if (action == Held || action == EndBy) {
+        Outcome h = hirsel_core_host_io(ctx, 29, 9, 0, 0, 1);
+        assert(!h.status && !h.error && h.value);
+        held = h.value;
+    }
+    Value word = {8, 8, 8, 0};
+    Word arg = 0;
+    Spawn task = hirsel_core_spawn(ctx, 10, 4096, &arg, waiting_key, (Layout){word, word}, 1);
+    assert(task.task && !task.status && hirsel_core_direct_yield(ctx));
+    modes(1);
+    char bytes[32];
+    assert(key(ctx, bytes, 0).error == 2);
+    assert(hirsel_core_host_io(ctx, 182, 7, (Word)mac, 0, 0).error == 2);
+    if (action == EndBy) {
+        hirsel_core_host_io(ctx, 31, held, 1, 0, 2);
+        abort();
+    } else if (action == Held || action == Signal) {
+        assert(!raise(sig));
+        assert(action == Held);
+        Outcome got = hirsel_core_host_io(ctx, 30, held, 0, 0, 3);
+        assert(!got.status && !got.error && got.value ==
+            (sig == SIGINT ? 0u : sig == SIGTERM ? 1u : sig == SIGHUP ? 2u : 3u));
+        modes(0);
+    } else {
+        if (action == Suspend) {
+            assert(!raise(SIGTSTP));
+            modes(1);
+        } else if (action == Trap) {
+            hirsel_core_raise_builtin(ctx, 1, 4);
+        } else if (action == Steps) {
+            Word bound[6];
+            assert(hirsel_core_step_enter(ctx, (Word)bound, 1));
+            assert(hirsel_core_work_steps(ctx, 2, 0, 0, 5) == 1);
+            hirsel_core_step_leave(ctx);
+        }
+        hirsel_core_cancel(ctx, task.task);
+    }
+    Word value = 0;
+    Join j = hirsel_core_join(ctx, task.task, &value, 1);
+    modes(0);
+    assert(!j.kind && value == 4);
+    if (held) hirsel_core_hostfile_drop(ctx, held);
+    if (action == Trap || action == Steps) {
+        Word causes = hirsel_core_causes_take(ctx);
+        assert(causes);
+        hirsel_core_causes_drop(causes);
+    }
+    return 0;
+}
+
+static void endings(enum action what, int signal_number) {
+    action = what;
+    sig = signal_number;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        alarm(5);
+        assert(signal(sig, SIG_DFL) != SIG_ERR);
+        Word grants[][2] = {{6, 0}, {9, 0}, {8, 0}};
+        int process = what == Held || what == EndBy;
+        Word input[40] = {1048576, [5] = 576u | (process ? 256u : 0u),
+            [7] = (Word)grants, [8] = 2u + process};
+        _exit(hirsel_core_os_run(input, 0, interrupt_key));
+    }
+    int status;
+    if (what == Suspend) {
+        assert(waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status));
+        modes(0);
+        assert(!kill(pid, SIGCONT));
+    }
+    assert(waitpid(pid, &status, 0) == pid);
+    modes(0);
+    if (what == Signal || what == EndBy) {
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+    } else {
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+
+static void key_tests(Word *input) {
+    assert(!tcgetattr(slave, &original));
+    struct termios saved = original;
+    original.c_lflag |= ECHONL | ISIG | IEXTEN;
+    original.c_cc[VMIN] = 3;
+    original.c_cc[VTIME] = 7;
+    assert(!tcsetattr(slave, TCSANOW, &original));
+    assert(!tcgetattr(slave, &original));
+    assert(!hirsel_core_os_run(input, 0, key_cases));
+    endings(Cancel, SIGTERM);
+    endings(Trap, SIGTERM);
+    endings(Steps, SIGTERM);
+    endings(Suspend, SIGTSTP);
+    endings(EndBy, SIGTERM);
+    int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+    for (unsigned i = 0; i < sizeof signals / sizeof *signals; ++i) {
+        endings(Signal, signals[i]);
+        endings(Held, signals[i]);
+    }
+    assert(!tcsetattr(slave, TCSANOW, &saved));
+    assert(dup2(channel[0], 0) == 0);
+}
+
+#ifdef __linux__
 static int hup_pending(void) {
     sigset_t set;
     assert(!sigpending(&set));
@@ -314,8 +541,12 @@ static void reloads(void) {
 #undef ORDINARY
 }
 
+#endif
+
 int main(void) {
+#ifdef __linux__
     reloads();
+#endif
     master = posix_openpt(O_RDWR | O_NOCTTY);
     assert(master >= 0 && !grantpt(master) && !unlockpt(master));
     slave = open(ptsname(master), O_RDWR | O_NOCTTY);
@@ -331,6 +562,14 @@ int main(void) {
     assert(saved >= 0 && dup2(channel[0], 0) == 0);
     Word grants[][2] = {{6, 0}, {2, 0}};
     Word read_input[40] = {1048576, [5] = 68, [7] = (Word)grants, [8] = 2};
+    key_tests(read_input);
+    int flags = fcntl(master, F_GETFL);
+    assert(flags >= 0 && !fcntl(master, F_SETFL, flags | O_NONBLOCK));
+    char echo[256];
+    while (read(master, echo, sizeof echo) > 0) {}
+    assert(!fcntl(master, F_SETFL, flags));
+    puts("Terminal key input, lookahead and mode restoration passed");
+    fflush(stdout);
     assert(!hirsel_core_os_run(read_input, 0, prompt_cases));
     struct termios before = {0}, after = {0};
     assert(!tcgetattr(slave, &before));

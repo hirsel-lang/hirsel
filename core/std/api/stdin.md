@@ -11,6 +11,9 @@ pub type StdinError = Aborted | TimedOut | Other(u32) | NoSpace
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
 pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
+pub type KeyBytes { len: u64, bytes: Inline[u8, 32] }
+pub type KeyReadError = NotTerminal | Busy | Eof | Aborted | TimedOut | Other(u32)
+pub fn read_key(i: Stdin, until: Until) -> Result[KeyBytes, KeyReadError] waits
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
 pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
 ```
@@ -151,6 +154,39 @@ are used. There is no `stdin.size`, and the run never opens `/dev/tty`.
 | **Virtual size** | a constructor that drops the size, or a query that queues on the port | `provide.stdout(64, Some(TermSize(cols: 100, rows: 30)))` answers that size, a zero dimension answers `None` on a terminal, and `None` answers `None`; no port sees a call. Covered in `core/core/tests/provide.hirsel`. |
 
 
+## Reading one key
+
+`stdin.read_key(i, until)` returns the first `len` bytes of `bytes`, zeroing the unused
+tail. It reads a byte, one UTF-8 character, or a terminal escape sequence. The program
+interprets those bytes. The call needs only `Stdin` for `Never`. Pass `At(clock, ns)`
+to set an absolute deadline. A pipe or redirected file gives `NotTerminal` without
+consuming input, so the caller can fall back to reading a line.
+
+A lone ESC waits up to 30 ms. ESC followed by `[` (CSI) or `O` (SS3) collects through
+the first final byte in 0x40–0x7e, with the same gap between bytes. An ordinary byte
+following ESC starts the next key. The 32-byte bound fits a
+[Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#key-codes)
+report with three seven-digit Unicode key codes, all modifier bits and an event type,
+such as `ESC[1114111:1114111:1114111;256:3u`. Reports with associated text can be
+longer. At the bound the call returns the prefix and leaves the rest in the input
+stream. A later `read_key` starts a new key there. A later `read` sees the same
+remaining bytes, subject to the terminal's restored line discipline.
+
+A competing prompt or active stdin reader gives `Busy`. End of input before a byte
+gives `Eof`, cancellation during the wait gives `Aborted`, and the deadline gives
+`TimedOut`. On Linux and macOS an unfinished prefix survives cancellation or timeout
+for the next key or stream read. `Other(code)` carries a host error.
+
+The host saves the terminal modes, turns off line input and echo, and keeps signal
+keys working. Windows uses processed console input and virtual terminal input, and
+encodes console characters as UTF-8. Linux and macOS use the same terminal owner
+and restore path as [secret input](#secret-input), preserving queued input on
+both mode changes for a key. The saved modes are restored on return, cancellation,
+timeout, a trap or step limit, and before `host.end_by`. A held stop restores the
+modes and aborts the read while the signal remains available to `host.next_stop`.
+Ctrl-Z restores before suspension and the pending read resumes on continue.
+`SIGKILL` cannot be caught to restore terminal modes.
+
 ## Secret input
 
 ```
@@ -219,17 +255,12 @@ prompt.
   before its change, and killed from there, writes nothing over the modes the foreground
   has set since. A process killed by `SIGKILL` cannot restore its terminal; `stty sane`
   repairs it, as after any program.
-- **Signals.** At the first `read_secret` of a run, the host installs a handler that
-  restores the modes and then takes the signal's default action, for `SIGHUP` and
-  `SIGQUIT`, and for `SIGINT` and `SIGTERM` when the run has no `Process` stop relay. A
-  signal whose action is not the default when the handler would be installed keeps it:
-  one that is ignored (a run under `nohup`) or one an embedding host handles. The previous
-  actions are put back at the run's end, except where another owner, such as the stop relay
-  of a run overlapping in the same process, has set the action since. With `Process`, the first
-  `SIGINT` or `SIGTERM` still completes `host.stopped`: the program cancels the read, and
-  the cancellation restores the modes. A second one takes the relay's default action,
-  which restores first. `SIGTSTP` and `SIGCONT` are not handled: an interactive shell saves
-  and restores the terminal modes of a job it stops.
+- **Signals.** While a prompt owns the terminal, the host restores the saved modes
+  on `SIGHUP`, `SIGQUIT`, `SIGINT` and `SIGTERM`. Without a stop relay the default
+  action follows. If a relay catches the signal the prompt gives `Aborted` and
+  the relay keeps the signal. Ignored signals and embedding handlers keep their
+  dispositions. On `SIGTSTP` the host restores the modes before it stops and
+  puts the prompt modes back when continued.
 - **Background.** Changing the modes from a background process group stops the process
   with `SIGTTOU`, as for any program, so a background run does not turn echo off under
   whatever is in the foreground. Every restore blocks `SIGTTOU` while it runs, so a run

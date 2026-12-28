@@ -1052,11 +1052,14 @@ Outcome: success.
   copy of `Stdin` issued it. Like the socket operations of [NET-1](net.md#net-1-socket-operation-declarations), it
   waits after issue for readiness. A cancellation already pending when any read of `Stdin` starts
   raises `Cancelled` before the read checks its buffer or takes any input
-  ([CONC-7](tasks.md#conc-7-cancellation-points)). One that arrives while `stdin.read` or
+  ([CONC-7](tasks.md#conc-7-cancellation-points)). One that arrives while `stdin.read`, `stdin.read_key` or
   `stdin.read_secret` waits makes it give `Aborted`, and it gives `TimedOut` when `until` passes,
   in both cases having appended nothing. Bytes the host supplies afterwards go to the next read.
   The provider never changes the flags of the inherited descriptor
-  ([stdin](../../core/std/api/stdin.md)). `stdin.read_secret(i, uses, until)` reads one
+  ([stdin](../../core/std/api/stdin.md)). `stdin.read_key(i, until)` reads up to 32 bytes
+  of one [terminal key](../../core/std/api/stdin.md#reading-one-key) without echo,
+  restores the saved modes and leaves later input for the next read.
+  `stdin.read_secret(i, uses, until)` reads one
   terminal line with echo off into a `Secret[Bytes]` and restores the terminal's modes before it
   returns ([secret input](../../core/std/api/stdin.md#secret-input)). `stdin.is_terminal(i)`, `stdout.is_terminal(o)`
   and `stderr.is_terminal(e)` return the stream's **terminal bit**: whether its descriptor

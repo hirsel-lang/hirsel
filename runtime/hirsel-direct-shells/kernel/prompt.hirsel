@@ -8,11 +8,22 @@ fn tty_set(fd: u64, buf: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tty_restore(fd: u64, saved: u64) -> u64 noalloc {
+fn tty_apply(fd: u64, modes: u64, key: bool) -> u64 noalloc {
+    if key {
+        let mut rc = tty_set_now(fd, modes)
+        while rt.sys_errno(rc) == 4 { rc = tty_set_now(fd, modes) }
+        rc
+    } else {
+        tty_set(fd, modes)
+    }
+}
+
+@private_kernel
+fn tty_restore(fd: u64, saved: u64, key: bool) -> u64 noalloc {
     let mask = [1 << 21]
     let old = rt.stack_alloc(8, 8)
     let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), old)
-    let rc = tty_finish(fd, saved)
+    let rc = if key { tty_apply(fd, saved, true) } else { tty_finish(fd, saved) }
     if blocked == 0 {
         let prior = c.hirsel_core_host_rt_sigprocmask(2, old, 0)
     }
@@ -24,7 +35,16 @@ fn tty_restore(fd: u64, saved: u64) -> u64 noalloc {
 @private_kernel
 fn tty_emergency() noalloc {
     let p = rt.atomic_load64(rt.process_word(), Acquire)
-    if p != 0 && rt.atomic_load64(p + rt.offset_of(KernelState, tty_active), Acquire) != 0 {
+    if p != 0 {
+        let kind = rt.atomic_load64(p + rt.offset_of(KernelState, tty_active), Acquire) & 3
+        let restored = tty_restore_live(p, kind)
+    }
+}
+
+@private_kernel
+fn tty_restore_live(p: u64, kind: u64) -> bool noalloc {
+    let mut restored = false
+    if kind != 0 {
         let live = rt.stack_alloc(80, 8)
         let fd = rt.load64(p + rt.offset_of(KernelState, tty_fd))
         rt.zero(live, 80)
@@ -44,15 +64,50 @@ fn tty_emergency() noalloc {
             i = i + 4
         }
         if ok {
-            let restored = tty_restore(fd, p + rt.offset_of(KernelState, tty_saved))
+            restored = tty_restore(fd, p + rt.offset_of(KernelState, tty_saved), kind == 2) == 0
         }
     }
+    restored
+}
+
+@private_kernel
+fn tty_suspend_signal() -> i32 noalloc {
+    if tty_darwin() { 18i32 } else { 20i32 }
+}
+
+// Low bits name the prompt (1 line, 2 key) and mark an interrupted read (4).
+// Pin both termios snapshots until the handler has finished with the descriptor.
+@private_kernel
+fn tty_interrupt() noalloc {
+    let p = rt.atomic_load64(rt.process_word(), Acquire)
+    let active = p + rt.offset_of(KernelState, tty_active)
+    let old = rt.atomic_fetch_add64(active, 8, AcqRel)
+    if (old & 3) != 0 {
+        let marked = rt.atomic_fetch_or64(active, 4, AcqRel)
+        let restored = tty_restore_live(p, old & 3)
+    }
+    let released = rt.atomic_fetch_sub64(active, 8, Release)
 }
 
 @private_kernel
 fn tty_signal(sig: i32) noalloc {
-    tty_emergency()
-    default_stop(sig)
+    if sig == tty_suspend_signal() {
+        let p = rt.atomic_load64(rt.process_word(), Acquire)
+        let active = p + rt.offset_of(KernelState, tty_active)
+        let old = rt.atomic_fetch_add64(active, 8, AcqRel)
+        let restored = tty_restore_live(p, old & 3)
+        let stopped = c.raise(if tty_darwin() { 17i32 } else { 19i32 })
+        if restored && (rt.atomic_load64(active, Acquire) & 7) == (old & 3) {
+            let fd = rt.load64(p + rt.offset_of(KernelState, tty_fd))
+            if tty_apply(fd, p + rt.offset_of(KernelState, tty_quiet), (old & 3) == 2) != 0 {
+                let marked = rt.atomic_fetch_or64(active, 4, AcqRel)
+            }
+        }
+        let released = rt.atomic_fetch_sub64(active, 8, Release)
+    } else {
+        tty_emergency()
+        default_stop(sig)
+    }
 }
 
 // Share the relay lock. Never replace an embedding host's signal handler,
@@ -67,12 +122,8 @@ fn tty_handlers(install: bool, prior: u64) -> bool noalloc {
     rt.store64(action, rt.ptr(tty_signal))
     let mut ok = true
     let mut i = 0
-    while i < 4 {
-        let sig = if i == 3 {
-            15i32
-        } else {
-            rt.i32(i + 1)
-        }
+    while i < 5 {
+        let sig = if i == 4 { tty_suspend_signal() } else { stop_signal(i) }
         let row = prior + i * 160
         if c.sigaction(sig, 0, live) != 0i32 {
             ok = false
@@ -82,6 +133,14 @@ fn tty_handlers(install: bool, prior: u64) -> bool noalloc {
             } else {
                 ok = false
             }
+        } else if install && rt.load64(live) == rt.ptr(receive_stop) {
+            // The relay can be released before this prompt returns.
+            let previous = prior_action(kernel_state(), i)
+            if rt.load64(previous) == 0 {
+                rt.copy(row + 8, previous, 152)
+                rt.copy(previous, action, 152)
+                rt.store64(row, 1)
+            }
         } else if !install && rt.load64(row) != 0 {
             if rt.load64(live) == rt.ptr(tty_signal) {
                 if c.sigaction(sig, row + 8, 0) != 0i32 {
@@ -90,8 +149,7 @@ fn tty_handlers(install: bool, prior: u64) -> bool noalloc {
             } else if rt.load64(live) == rt.ptr(receive_stop) {
                 // A Process relay installed while the read was pending
                 // must restore the original disposition when it leaves.
-                let index = if i == 0 { 2u64 } else if i == 1 { 0u64 } else if i == 2 { 3u64 } else { 1u64 }
-                let previous = prior_action(kernel_state(), index)
+                let previous = prior_action(kernel_state(), i)
                 if rt.load64(previous) == rt.ptr(tty_signal) {
                     rt.copy(previous, row + 8, 152)
                 }
@@ -105,7 +163,8 @@ fn tty_handlers(install: bool, prior: u64) -> bool noalloc {
 
 @private_kernel
 fn prompt_due(ctx: u64, clock: u64, at: u64) -> u64 noalloc {
-    if hirsel_core_cancel_visible(ctx) != 0u8 {
+    if hirsel_core_cancel_visible(ctx) != 0u8
+        || (rt.atomic_load64(kernel_state() + rt.offset_of(KernelState, tty_active), Acquire) & 4) != 0 {
         7
     } else if clock != 0 && clock_read(ctx, clock, 11u8) >= at {
         6
@@ -123,7 +182,9 @@ fn prompt_wait(ctx: u64, fd: u64, clock: u64, at: u64) -> u64 noalloc {
         }
         1
     } else {
-        hirsel_core_io_wait(ctx, fd, 1, clock, at, 0, false)
+        let tick = host_nanos(1) + 25000000
+        let end = if clock == 3 && at < tick { at } else { tick }
+        hirsel_core_io_wait(ctx, fd, 1, 0, end, 0, false)
     }
 }
 
@@ -284,7 +345,9 @@ fn prompt_input(ctx: u64, line: u64, fd: u64, saved: u64, clock: u64, at: u64) -
 @private_kernel
 fn prompt_terminal(ctx: u64, line: u64, fd: u64, clock: u64, at: u64) -> Outcome noalloc {
     let p = kernel_state()
-    let hidden = rt.borrow(PromptLine, line).hidden != 0
+    let kind = rt.borrow(PromptLine, line).hidden
+    let hidden = kind != 0
+    let key = kind == 2
     let saved = p + rt.offset_of(KernelState, tty_saved)
     let quiet = p + rt.offset_of(KernelState, tty_quiet)
     let active = p + rt.offset_of(KernelState, tty_active)
@@ -302,24 +365,28 @@ fn prompt_terminal(ctx: u64, line: u64, fd: u64, clock: u64, at: u64) -> Outcome
         rt.store64(p + rt.offset_of(KernelState, tty_fd), fd)
         rt.copy(quiet, saved, 80)
         if tty_darwin() {
-            rt.store64(quiet + 24, rt.load64(saved + 24) & 0xfffffffffffffae7)
+            rt.store64(quiet + 24, rt.load64(saved + 24) & (if key { 0xfffffffffffffee7 } else { 0xfffffffffffffae7 }))
             rt.store16(quiet + 48, 1)
         } else {
-            rt.store32(quiet + 12, rt.load32(saved + 12) & 0xffff7fb5)
+            rt.store32(quiet + 12, rt.load32(saved + 12) & (if key { 0xffffffb5 } else { 0xffff7fb5 }))
             rt.store16(quiet + 22, 256)
         }
-        let prior = rt.stack_alloc(640, 8)
-        rt.zero(prior, 640)
+        let prior = rt.stack_alloc(800, 8)
+        rt.zero(prior, 800)
         if tty_handlers(true, prior) {
-            rt.atomic_store64(active, 1, Release)
-            let rc = tty_set(fd, quiet)
+            let armed = rt.atomic_fetch_or64(active, kind, AcqRel)
+            let rc = tty_apply(fd, quiet, key)
             if rc == 0 {
                 // Echo is off before the prompt invites any typing.
                 r.error = prompt_show(ctx, line, fd, clock, at)
                 if r.error == 0 {
-                    r = prompt_input(ctx, line, fd, saved, clock, at)
+                    r = if key {
+                        key_input(ctx, rt.borrow(PromptLine, line).data, clock, at)
+                    } else {
+                        prompt_input(ctx, line, fd, saved, clock, at)
+                    }
                 }
-                let restored = tty_restore(fd, saved)
+                let restored = tty_restore(fd, saved, key)
                 if restored != 0 {
                     r.value = 0
                     r.error = (rt.sys_errno(restored) << 32) | 8
@@ -327,7 +394,12 @@ fn prompt_terminal(ctx: u64, line: u64, fd: u64, clock: u64, at: u64) -> Outcome
             } else {
                 r.error = (rt.sys_errno(rc) << 32) | 8
             }
-            rt.atomic_store64(active, 0, Release)
+            let prior_mode = rt.atomic_fetch_and64(active, 0xfffffffffffffff8, AcqRel)
+            while rt.atomic_load64(active, Acquire) >= 8 { rt.spin_hint() }
+            let cleared = rt.atomic_fetch_and64(active, 0xfffffffffffffffb, AcqRel)
+            if prior_mode >= 8 && rc == 0 {
+                let restored = tty_restore(fd, saved, key)
+            }
         } else {
             r.error = 0x500000008
         }
@@ -351,7 +423,9 @@ pub fn hirsel_core_prompt_line(
     let mutex = kernel_state() + rt.offset_of(KernelState, stdin_lock)
     let mut r = outcome(0, 0, 0u8)
     r.error = 0x900000008
-    if test_sim(ctx) == 0 && (clock == 0 || names_clock(ctx, clock)) {
+    if test_sim(ctx) != 0 && rt.borrow(PromptLine, line).hidden == 2 {
+        r.error = 1
+    } else if test_sim(ctx) == 0 && (clock == 0 || names_clock(ctx, clock)) {
         r.error = prompt_due(ctx, clock, at)
         if r.error == 0 {
             let fd = rt.borrow(PromptLine, line).terminal
@@ -373,5 +447,88 @@ pub fn hirsel_core_prompt_line(
             }
         }
     }
+    r
+}
+
+// A deadline can split a character. Keep the prefix and any one-byte lookahead
+// with Stdin, under the same exclusion as an ordinary stream read.
+@private_kernel
+fn key_take(dst: u64, room: u64) -> u64 noalloc {
+    let p = kernel_state()
+    let state = rt.borrow_mut(KernelState, p)
+    let data = p + rt.offset_of(KernelState, key_pending)
+    let count = if state.key_count < room { state.key_count } else { room }
+    rt.copy(dst, data, count)
+    state.key_count = state.key_count - count
+    let mut i = 0
+    while i < state.key_count {
+        rt.store8(data + i, rt.load8(data + count + i))
+        i = i + 1
+    }
+    count
+}
+
+// A zero answer needs another byte. CSI and SS3 end at their first final byte.
+@private_kernel
+fn key_length(data: u64, n: u64) -> u64 noalloc {
+    let b = rt.load8(data)
+    if n == 0 { 0 }
+    else if b == 27 {
+        if n == 1 { 0 }
+        else if rt.load8(data + 1) != 91 && rt.load8(data + 1) != 79 { 1 }
+        else if n == 2 { 0 }
+        else {
+            let last = rt.load8(data + n - 1)
+            if last < 32 || last >= 127 { n - 1 }
+            else if n == 32 || last >= 64 { n }
+            else { 0 }
+        }
+    } else if b < 194 || b > 244 { 1 }
+    else if n > 1 && (rt.load8(data + n - 1) & 192) != 128 { n - 1 }
+    else if n == 4 || (n == 3 && b < 240) || (n == 2 && b < 224) { n }
+    else { 0 }
+}
+
+@private_kernel
+fn key_input(ctx: u64, dst: u64, clock: u64, at: u64) -> Outcome noalloc {
+    let p = kernel_state()
+    let state = rt.borrow_mut(KernelState, p)
+    let data = p + rt.offset_of(KernelState, key_pending)
+    let mut count = key_length(data, state.key_count)
+    let mut gap = host_nanos(1) + 30000000
+    let mut r = outcome(0, 0, 0u8)
+    while count == 0 && r.error == 0 {
+        r.error = prompt_due(ctx, clock, at)
+        if r.error == 0 {
+            let esc = state.key_count != 0 && rt.load8(data) == 27
+            let now = host_nanos(1)
+            let mut end = now + 25000000
+            if esc && gap < end { end = gap }
+            if clock == 3 && at < end { end = at }
+            let ready = hirsel_core_io_wait(ctx, 0, 1, 0, end, 0, false)
+            r.error = prompt_due(ctx, clock, at)
+            if r.error == 0 {
+                if ready == 0 {
+                    if esc && host_nanos(1) >= gap { count = state.key_count }
+                } else if rt.sys_errno(ready) == 0 {
+                    let got = c.hirsel_core_host_read(0, data + state.key_count, 1)
+                    if got == 1 {
+                        state.key_count = state.key_count + 1
+                        count = key_length(data, state.key_count)
+                        gap = host_nanos(1) + 30000000
+                    } else if got == 0 {
+                        count = state.key_count
+                        if count == 0 { r.error = 5 }
+                    } else {
+                        let code = rt.sys_errno(got)
+                        if code != 4 && code != 11 && code != 35 { r.error = (code << 32) | 8 }
+                    }
+                } else if rt.sys_errno(ready) != 4 {
+                    r.error = (rt.sys_errno(ready) << 32) | 8
+                }
+            }
+        }
+    }
+    if r.error == 0 { r.value = key_take(dst, count) }
     r
 }

@@ -123,7 +123,10 @@ pub fn trigger(mut t: StopTrigger)
   whether it is `Some`, and `stdout.size` and `stderr.size` return the size, or `None` when
   either dimension is 0 ([Size](../../core/std/api/stdin.md#size)). Both are answered by the
   capability itself, never queued on the port, and a sealed port still answers them. There
-  is no virtual `Stdin`; a model-world stream answers `false` and `None`.
+  is no virtual `Stdin`. A model-world stream answers `false` and `None`.
+  [`stdin.read_key`](../../core/std/api/stdin.md#reading-one-key) uses the live
+  standard input grant (provider operation 217, recipe 424). A nonterminal
+  or simulated input refuses it with `NotTerminal`.
 - **Net authority.** A `provide.net` `Net` permits every address, name and TLS name, and
   `net.narrow` narrows it. Its TLS handshakes are answered by its server, so it never
   authorizes a granted `Secret[Bytes]` ([TLS-5](tls.md#tls-5-secrets)). `net.join` reunites a

@@ -441,6 +441,11 @@ HirselCoreHostOutcome hirsel_core_host_recv_bounded(HirselCoreContext *, uint64_
    early (the following receive then waits). Issue and delivery pass the
    replay point as RECV_BOUNDED's do. */
 HirselCoreHostOutcome hirsel_core_host_recv_ready(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
+/* STDIN_KEY (217) takes Stdin and an empty buffer of at least 32 bytes.
+   Mode 0 passes the buffer, mode 1 passes [buffer, clock, deadline].
+   Success writes 32 bytes padded with zeros and returns the key length in
+   value. Errors 1..6 are NotTerminal, Busy, Eof, Aborted, TimedOut and
+   Other, with the host code in the high word. */
 /* STDIN_SECRET (182): one echo-off terminal line, sealed by the host under
    the policy in the String carrier. Outcome.value is the Secret's
    designation. Errors: 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
