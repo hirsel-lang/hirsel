@@ -1064,15 +1064,18 @@ also `--approve` with a file, `--decision -` and the options `--package-store` a
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
 catalog identity. Only the user the host runs as can sign in. STATE and
-the `hirsel` configuration folder must belong to that user and have mode 0700. Every
-folder above them must belong to that user or to root and must not be writable by group
-or others, so a home folder with mode 0750 or 0755 works. No part of either path may be
-a symbolic link. Login replaces only the
+the `hirsel` configuration folder must belong to that user and have mode 0700. Folders
+above them may have any owner or mode and may be reached through symbolic links. Login
+opens each of the two once and works from that handle. The operator socket and
+`contexts.json` must belong to that user, have mode 0600 and not be symbolic links. Login replaces only the
 `local` context, in one step, and keeps every other saved context. When it
-refuses, it leaves the saved contexts unchanged. Local login works on Linux and macOS. On macOS the host is always [the one `hirsel dev` runs](launch.md#the-dev-loop). `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
+refuses, it names one reason, its path and the command that repairs it, and leaves the saved
+contexts unchanged. On macOS the configuration folder cannot be on a volume that ignores
+file owners. Local login works on Linux and macOS. On macOS the host is always [the one `hirsel dev` runs](launch.md#the-dev-loop). `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
 operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated
-out-of-band channel. Keep the file under a private directory on the workstation, owned by
-the signing-in user with mode 0600, without symbolic links. On Linux, `hirsel login HOST:PORT --invitation FILE`
+out-of-band channel. On the workstation the file must belong to
+the signing-in user with mode 0600 and must not be a symbolic link. The folders above it may
+have any owner or mode and may be reached through symbolic links. On Linux, `hirsel login HOST:PORT --invitation FILE`
 takes an IPv4 address and port or a bracketed IPv6 address and port. It
 verifies the Catalog StoreId and founder's pinned ML-DSA-65 key and proves possession of the invitation
 secret and the workstation's pairing key. After the catalog enrolls the

@@ -36,7 +36,7 @@ For this exercise, keep `.dev-issuer.jwk` on your workstation. The Place needs t
 
 ## Pair a host context
 
-Before deploying, save a context for the target host. On the host itself, sign in as the `hirsel` service user, which owns the operator socket. Any other user is refused, root included. The context is saved under that user's `HOME`, which must belong to that user and must not be writable by group or others:
+Before deploying, save a context for the target host. On the host itself, sign in as the `hirsel` service user, which owns the operator socket. Any other user is refused, root included. The context is saved under that user's `HOME`; the final Hirsel configuration folder is private, while its parent folders may have any owner, mode or symbolic links:
 
 ```sh
 sudo install -d -m 0700 -o hirsel -g hirsel /var/lib/hirsel-cli
