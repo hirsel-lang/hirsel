@@ -239,7 +239,14 @@ def check_seed_image(path: Path, host: tuple[str, str]) -> None:
             ok = links in (([], []), ([LINUX_LOADERS[host[1]]], ["libc.so.6", "libpthread.so.0"]))
         elif host == ("darwin", "arm64"):
             links = macho_dependencies(data)
-            ok = links == ["/usr/lib/libSystem.B.dylib"]
+            ok = links in (
+                ["/usr/lib/libSystem.B.dylib"],
+                [
+                    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+                    "/System/Library/Frameworks/Security.framework/Versions/A/Security",
+                    "/usr/lib/libSystem.B.dylib",
+                ],
+            )
         else:
             raise Refused(f"no native seed image profile for {host}")
     except (ValueError, struct.error) as error:
