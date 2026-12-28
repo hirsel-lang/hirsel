@@ -524,6 +524,88 @@ fn subject_change(h: Host, row: RequestRow) -> Option[String] waits {
     }
 }
 
+/// Whether the host's approval setting covers member `id` of a deployment. A parked decision that
+/// started the member is its approval already. A row that cannot be read stays covered.
+fn needs_approval(h: Host, id: Bytes) -> bool waits {
+    let Some(bounds) = view h.capabilities.operator_bounds else {
+        return false
+    }
+    if !bounds.require_approval {
+        return false
+    }
+    let member = match deployment_get(h, h.t.deployment_members, id) {
+        Ok(Some(take member)) => take member,
+        Ok(None) => return false,
+        Error(_) => return true,
+    }
+    let Ok(Some(head)) = deployment_get(h, h.t.deployment_heads, member.app_key) else {
+        return true
+    }
+    let Ok(Some(revision)) = deployment_get(h, h.t.deployment_revisions, head) else {
+        return true
+    }
+    let Some(park) = view revision.park else {
+        return true
+    }
+    let Accepted = park.state else {
+        return true
+    }
+    !list.any(
+        park.members,
+        scoped fn(started: ParkMember) -> bool {
+            release_member(started) == id
+        },
+    )
+}
+
+/// Whether the installed App changes only after a decision on the prepared release. An approved
+/// class change is that decision unless the release then asks for permissions too.
+fn decides_prepared(h: Host, id: Bytes, row: RequestRow) -> bool waits {
+    let OperatorPrincipal(_) = view row.principal else {
+        return stops_at_plan(row)
+    }
+    stops_at_plan(row)
+        || (
+            (option.is_none(row.class_approval) || !launcher.grants_empty(row.approved))
+                && needs_approval(h, id)
+        )
+}
+
+/// Whether the admission is the last point at which a first release can wait for its decision.
+fn decides_admission(h: Host, id: Bytes, name: String, row: RequestRow) -> bool waits {
+    let OperatorPrincipal(_) = view row.principal else {
+        return false
+    }
+    registering(h, name) && !needs_registration_review(h, name, id) && needs_approval(h, id)
+}
+
+/// Whether `id` still stops for a decision after this step, so that it can take the step before the
+/// members it depends on are installed.
+fn decides_later(h: Host, id: Bytes, name: String, row: Option[RequestRow]) -> bool waits {
+    if !needs_approval(h, id) {
+        return false
+    }
+    let Some(r) = view row else {
+        return true
+    }
+    let first = registering(h, name) && !needs_registration_review(h, name, id)
+    match r.status {
+        Done(_) => false,
+        Open => option.is_none(r.prepared_plan)
+            && option.is_none(r.class_approval)
+            && !(first && option.is_some(r.admission_plan)),
+        Held(facts) => match facts.stage {
+            CreationStage => true,
+            AdmissionStage => !first,
+            PreparedStage
+                | RetirementStage(..)
+                | RegistrationStage(..)
+                | ClassStage
+                | ClassStageWithBase(..) => false,
+        },
+    }
+}
+
 fn stops_at_plan(row: RequestRow) -> bool {
     match decode_deploy(row.begin) {
         Some(BeginAsk(_, _, _, _, _, _, planned)) => planned,

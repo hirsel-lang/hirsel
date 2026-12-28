@@ -76,6 +76,201 @@ fn release_facts(mut out: String, facts: platform.operator.Decision) {
     )
 }
 
+/// Whether the decision on the deployment covers this member now.
+fn covered(member: platform.operator.DeploymentReceipt) -> bool {
+    option.is_some(member.held_digest) && !member.passing
+}
+
+/// The one digest that a decision on every held member names: the revision and, for each of them,
+/// its request, its held plan and the seat it goes to. `None` when no member waits for one.
+fn deployment_digest(status: platform.operator.RevisionStatus) -> Option[Bytes] {
+    let mut raw = b"hirsel.deployment.decision.v1"
+    list.append(mut raw, status.digest)
+    let mut found = false
+    for member in status.members {
+        let (Some(held), false) = (view member.held_digest, member.passing) else {
+            continue
+        }
+        found = true
+        list.append(mut raw, member.request)
+        list.append(mut raw, held)
+        match member.placement {
+            None => list.push(mut raw, 0u8),
+            Some(seat) => {
+                list.push(mut raw, 1u8)
+                std.codec.put_u64(mut raw, seat.place)
+                std.codec.put_u64(mut raw, option.unwrap_or(seat_node(seat), 0))
+            },
+        }
+    }
+    if !found {
+        return None
+    }
+    let hash = std.sha256.hash(raw)
+    Some(clone(bytebuf.view_inline(hash, 0, 32)))
+}
+
+fn undecided(status: platform.operator.RevisionStatus) -> bool {
+    list.any(
+        status.members,
+        scoped fn(member: platform.operator.DeploymentReceipt) -> bool {
+            covered(member) && member.approved_digest != member.held_digest
+        },
+    )
+}
+
+/// The first member that failed, with its reason. The rest of its deployment then does not install.
+fn deployment_failure(status: platform.operator.RevisionStatus) -> Option[String] {
+    for member in status.members {
+        if let Some(failure) = view member.dispatch_failure {
+            return Some("\(member.name): \(failure.detail)")
+        }
+        if let Some(phase) = view member.phase {
+            if ended(phase) == Some(OPERATION_FAILED) {
+                let why = match phase {
+                    FailedPhase(_, why, _) => clone(why),
+                    InstalledPhase(_, _, report) => match report.pause {
+                        StartFailed(why) => "its release is installed but did not start: \(why)",
+                        platform.operator.NotStarted
+                            | platform.operator.AwaitWrite
+                            | platform.operator.Measured(..)
+                            | platform.operator.MeasurementLost => "it did not start",
+                    },
+                    AwaitInput(_)
+                        | AdmittingPhase(_)
+                        | QueuedPhase(_)
+                        | AwaitConfirm(_)
+                        | AssemblingPhase(_)
+                        | PreparingPhase(_)
+                        | PendingPhase(..)
+                        | UndecidedPhase(..)
+                        | AwaitDecision(_)
+                        | RetiringPhase
+                        | RetiredPhase
+                        | AwaitStorePhase(_) => "it did not finish",
+                }
+                return Some("\(member.name): \(why)")
+            }
+        }
+    }
+    None
+}
+
+/// The members that only `hirsel deploy` can take further, because it has their files: those that
+/// have not begun, those with a later hold, and those that wait for one of them.
+fn unstarted(status: platform.operator.RevisionStatus) -> List[String] {
+    let mut names: List[String] = []
+    for member in status.members {
+        if member.unbegun || member.passing {
+            list.push(mut names, clone(member.name))
+        }
+    }
+    loop {
+        let before = list.len(names)
+        for member in status.members {
+            if covered(member) && !list.contains(names, member.name) {
+                let waits = list.any(
+                    member.blocked,
+                    scoped fn(edge: platform.operator.DeploymentDependency) -> bool {
+                        list.contains(names, edge.group)
+                    },
+                )
+                if waits {
+                    list.push(mut names, clone(member.name))
+                }
+            }
+        }
+        if list.len(names) == before {
+            return take names
+        }
+    }
+}
+
+/// How far the deployment is. `approved` means that its decision is saved and that sending the
+/// decision again continues it.
+fn deployment_state(status: platform.operator.RevisionStatus) -> String {
+    if option.is_some(deployment_failure(status)) {
+        return "failed"
+    }
+    if undecided(status) {
+        return "undecided"
+    }
+    let later = unstarted(status)
+    let mut going = false
+    for member in status.members {
+        if covered(member) && !list.contains(later, member.name) {
+            return "approved"
+        }
+        if let Some(phase) = view member.phase {
+            if let AwaitStorePhase(_) = phase {
+                if option.is_some(member.placement) {
+                    return "approved"
+                }
+            }
+            going = going
+                || option.is_none(ended(phase))
+                || ended(phase) == Some(OPERATION_UNDECIDED)
+        }
+    }
+    if going {
+        "going"
+    } else if list.is_empty(later) {
+        "installed"
+    } else {
+        "unfinished"
+    }
+}
+
+fn seat_node(seat: platform.operator.Placement) -> Option[u64] {
+    let nodes = view seat.allowed?
+    if list.len(nodes) == 1 {
+        Some(nodes[0])
+    } else {
+        None
+    }
+}
+
+/// What one held member does when its deployment is approved, and what the host did before it asked.
+fn hold_note(
+    facts: platform.operator.Decision,
+    asks: List[String],
+    seat: Option[platform.operator.Placement],
+) -> String {
+    let mut out: String = match facts.stage {
+        RegistrationStage(_) => "it is built and has not run yet",
+        PreparedStage =>
+            "it is built and prepared, and the installed version runs until the decision",
+        CreationStage | AdmissionStage => "it is checked, and its build starts after the decision",
+        ClassStage
+            | ClassStageWithBase(
+                ..,
+            ) =>
+            "it changes Place classes, which is decided before the build. The release needs a second decision if it then asks for permissions, a migration or an answer for held triggers",
+        RetirementStage(KeepDisposal) => "it ends with this deployment, and its Store is kept",
+        RetirementStage(
+            DeleteDisposal,
+        ) => "it ends with this deployment, and its Store is deleted with it",
+    }
+    if let Some(at) = seat {
+        string.push(mut out, "; it becomes Place \(at.place)")
+        if let Some(node) = seat_node(at) {
+            string.push(mut out, " on host \(node)")
+        }
+    }
+    for i in 0u64 .. list.len(asks) {
+        string.push(
+            mut out,
+            if i == 0 {
+                "; it asks for "
+            } else {
+                ", "
+            },
+        )
+        string.push(mut out, asks[i])
+    }
+    take out
+}
+
 fn input_label(input: platform.operator.Input) -> String {
     match input {
         AttestedInput(_) => "attested",
@@ -93,6 +288,19 @@ fn registration_label(plan: platform.operator.DeployPlan) -> String {
         (Some(_), None) => "proposed",
         (Some(_), Some(_)) => "made",
     }
+}
+
+fn held_release(
+    mut out: String,
+    status: platform.operator.OperationStatus,
+    review: platform.operator.HeldPlan,
+) {
+    if let RecoveredInput(child) = view status.input {
+        recovery_facts(mut out, child, status.group.name)
+    }
+    field(mut out, "input", input_label(status.input))
+    field(mut out, "registration", registration_label(review.plan))
+    release_facts(mut out, review.plan.facts)
 }
 
 /// The members of `operation_json`, and for a held operation what it would do. A held retirement
@@ -115,16 +323,123 @@ fn inspection_json(
             field(mut out, "intent", std.hex.encode(platform.operator.ask_bytes(asked)))
         },
         None => {
-            if let RecoveredInput(child) = view status.input {
-                recovery_facts(mut out, child, status.group.name)
-            }
-            field(mut out, "input", input_label(status.input))
-            field(mut out, "registration", registration_label(review.plan))
-            release_facts(mut out, review.plan.facts)
+            held_release(mut out, status, review)
         },
     }
     string.push(mut out, "}\n")
     Ok(take out)
+}
+
+/// The current deployment that `id` is a member of.
+fn deployment_of(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    until: Until,
+) -> Result[Option[platform.operator.RevisionStatus], platform.operator.ClientError] waits {
+    let read = platform.operator.revision_status(client, RevisionOf(clone(id)), until)
+    if let Error(Refusal(UnknownRequestClass, _)) = read {
+        return Ok(None)
+    }
+    if let Error(Conflict("the deployment revision was superseded")) = read {
+        return Ok(None)
+    }
+    Ok(Some(read?))
+}
+
+/// `text`, an open JSON object, with what one held member of a deployment does.
+fn held_member(
+    mut text: String,
+    status: platform.operator.OperationStatus,
+    review: platform.operator.HeldPlan,
+    member: platform.operator.DeploymentReceipt,
+) {
+    held_release(mut text, status, review)
+    if covered(member) {
+        let facts = view review.plan.facts
+        field(mut text, "note", hold_note(facts, decision_asks(facts), member.placement))
+    }
+}
+
+/// The inspection of a member of a deployment. Its `plan_digest` is the digest of the decision on
+/// the whole deployment, and `deployment` gives the other members. None when a plan changed while
+/// it was read.
+fn deployment_inspection(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    whole: platform.operator.RevisionStatus,
+    until: Until,
+) -> Result[Option[String], platform.operator.ClientError] waits {
+    let mut out = ""
+    let mut phases = ""
+    let mut held = ""
+    for member in whole.members {
+        let label = match view member.phase {
+            Some(phase) => {
+                let (name, _) = phase_facts(phase, None)
+                take name
+            },
+            None if member.unbegun => "not started",
+            None => "unchanged",
+        }
+        field(mut phases, member.name, label)
+        let own = member.request == id
+        if !own && !covered(member) {
+            continue
+        }
+        let mut status = platform.operator.operation_status(client, member.request, until)?
+        let digest: Option[Bytes] = match view status.held {
+            Some(review) => Some(clone(review.digest)),
+            None => None,
+        }
+        if digest != member.held_digest {
+            return Ok(None)
+        }
+        if own {
+            if let Some(mut review) = clone(status.held) {
+                review.digest = option.unwrap_or(deployment_digest(whole), clone(review.digest))
+                status.held = Some(take review)
+            }
+        }
+        let shown = operation_json(std.hex.encode(member.request), status)
+        let mut text = clone(option.unwrap(string.strip_suffix(shown, "}\n")))
+        if let Some(review) = view status.held {
+            held_member(mut text, status, review, member)
+        }
+        if own {
+            out = take text
+        } else {
+            string.push(mut held, ",\(std.json.quote(member.name)):\(text)}")
+        }
+    }
+    let open = scoped fn(fields: String) -> String {
+        match string.strip_prefix(fields, ",") {
+            Some(rest) => clone(rest),
+            None => "",
+        }
+    }
+    let detail = option.unwrap_or(deployment_failure(whole), "")
+    string.push(
+        mut out, ",\"deployment\":{\"members\":{\(open(phases))},\"held\":{\(open(held))},\"later\":\(strings_json(unstarted(whole))),\"revision\":\"\(std.hex.encode(whole.digest))\",\"state\":\"\(deployment_state(whole))\",\"detail\":\(std.json.quote(detail))}}\n",
+    )
+    Ok(Some(take out))
+}
+
+/// What `op inspect` shows of `id`: one operation, or the deployment that it is a member of.
+fn shown_operation(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    until: Until,
+) -> Result[String, platform.operator.ClientError] waits {
+    for _ in 0u64 .. 5 {
+        let Some(whole) = deployment_of(client, id, until)? else {
+            let status = platform.operator.operation_status(client, id, until)?
+            return adoption_readback(client, id, status, until)
+        }
+        if let Some(take text) = deployment_inspection(client, id, whole, until)? {
+            return Ok(take text)
+        }
+    }
+    Error(Refusal(BusyClass, "the deployment keeps changing while it is read"))
 }
 
 // inspect json HI LO ID
@@ -153,11 +468,7 @@ fn ask_inspection(
         return Error(refuse(err, "inspect", "expected a hexadecimal operation ID", 64))
     }
     let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
-    let shown = match platform.operator.operation_status(client, id, within(c, ASK_MS)) {
-        Ok(status) => adoption_readback(client, id, status, within(c, ASK_MS)),
-        Error(why) => Error(take why),
-    }
-    match shown {
+    match shown_operation(client, id, within(c, ASK_MS)) {
         Ok(text) => {
             stdout.write(out, text) ?=> |_| Exit(status: 74)
             Ok(())
@@ -244,6 +555,53 @@ fn deployment_words(
     Ok((take client, take id, take digest))
 }
 
+/// Refuses every held member of the deployment that has `digest`, or the one request when no
+/// deployment has it. Gives the state after it, and whether something still waits for a decision.
+fn refuse_members(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    digest: Bytes,
+    c: Clock,
+) -> Result[(String, bool), platform.operator.ClientError] waits {
+    let Some(whole) = deployment_of(client, id, within(c, ASK_MS))? else {
+        let status = platform.operator.refuse_held_deployment(
+            client,
+            id,
+            digest,
+            within(c, ASK_MS),
+        )?
+        return Ok((inspection_json(id, status)?, option.is_some(status.held)))
+    }
+    if deployment_digest(whole) != Some(clone(digest)) {
+        return Error(Conflict("the deployment waits with another plan"))
+    }
+    let mut kept = false
+    let mut failed: Option[platform.operator.ClientError] = None
+    for member in whole.members {
+        let Some(held) = view member.held_digest else {
+            continue
+        }
+        match platform.operator.refuse_held_deployment(
+            client,
+            member.request,
+            held,
+            within(c, ASK_MS),
+        ) {
+            Ok(status) => {
+                kept = kept || option.is_some(status.held)
+            },
+            // The other members are refused all the same.
+            Error(take why) => {
+                failed = Some(take why)
+            },
+        }
+    }
+    if let Some(take why) = failed {
+        return Error(take why)
+    }
+    Ok((shown_operation(client, id, within(c, ASK_MS))?, kept))
+}
+
 // deploy-refuse json HI LO ID DIGEST
 fn refuse_deployment(
     take route: OperatorRoute,
@@ -258,19 +616,7 @@ fn refuse_deployment(
         id,
         digest,
     ) = deployment_words(take route, argv, "deploy-refuse", format, false, err)?
-    let shown = match platform.operator.refuse_held_deployment(
-        client,
-        id,
-        digest,
-        within(c, ASK_MS),
-    ) {
-        Ok(status) => match inspection_json(id, status) {
-            Ok(take text) => Ok((take text, option.is_some(status.held))),
-            Error(take why) => Error(take why),
-        },
-        Error(take why) => Error(take why),
-    }
-    match shown {
+    match refuse_members(client, id, digest, c) {
         Ok((text, held)) => {
             stdout.write(out, text) ?=> |_| Exit(status: RETIREMENT_UNANSWERED)
             if held {
@@ -388,31 +734,213 @@ fn approve_plan(
     }
 }
 
-// deploy-record json HI LO ID DIGEST REVISION: saves the approval of exactly this plan in the
-// deployment revision, for the submission that holds the files.
-fn record_approval(
-    take route: OperatorRoute,
-    c: Clock,
-    argv: Args,
-    format: String,
-    err: Stderr,
-) -> Result[(), Exit] waits {
-    let (
-        client,
-        id,
-        digest,
-    ) = deployment_words(take route, argv, "deploy-record", format, true, err)?
-    let revision = std.hex.decode_string(option.unwrap_or(argument(argv, 6), ""))
-        ?=> |_| refuse(err, "deploy-record", "expected a deployment revision", 64)
-    if args.len(argv) != 7 || list.len(revision) != 32 {
-        return Error(refuse(err, "deploy-record", "expected a deployment revision", 64))
-    }
-    platform.operator.approve_in_revision(client, revision, id, digest, within(c, ASK_MS))
-        ?=> |why| {
-            let (status, detail) = deployment_refusal(why)
-            cli_support.refuse(err, "hirsel", detail, status)
+/// The answers in `words` for the held runs of one member. The host checks that they fit.
+fn member_fates(
+    words: List[String],
+    facts: platform.operator.Decision,
+    mut used: Map[String, ()],
+) -> places.Fates {
+    let mut fates = runner.fate.none()
+    let mut paths: Map[String, ()] = map.new()
+    for row in facts.triggers.rows {
+        if let Held = row.class {
+            map.insert(mut paths, string.lossy_utf8(row.path), ())
         }
-    Ok(())
+    }
+    if map.len(paths) == 0 {
+        return take fates
+    }
+    for word in words {
+        let taken = match string.rsplit_once(word, "=") {
+            Some(
+                (path, _),
+            ) if map.contains(paths, path) => runner.fate.add_held_entry(mut fates, word),
+            Some(_) => continue,
+            None => runner.fate.add_held(mut fates, word),
+        }
+        if result.is_ok(taken) {
+            map.insert(mut used, clone(word), ())
+        }
+    }
+    take fates
+}
+
+/// Saves the approval of every member that the decision covers, all or none, and then drives the
+/// deployment to its end. `digest` is the one shown for the decision, or the revision when that
+/// decision is saved already.
+fn approve_members(
+    client: platform.operator.OperatorClient,
+    whole: platform.operator.RevisionStatus,
+    digest: Bytes,
+    answers: List[String],
+    c: Clock,
+) -> Result[u8, (u8, String)] waits {
+    if let Some(why) = deployment_failure(whole) {
+        return Error((
+            1, "a member of this deployment has failed, so the rest cannot be approved: \(why)",
+        ))
+    }
+    if undecided(whole) {
+        if deployment_digest(whole) != Some(clone(digest)) {
+            return Error((OPERATION_HELD, "the deployment waits with another plan"))
+        }
+        let mut approvals: List[platform.operator.DeploymentApproval] = []
+        let mut used: Map[String, ()] = map.new()
+        for member in whole.members {
+            let (
+                Some(held),
+                Some(AwaitDecision(facts)),
+                true,
+            ) = (view member.held_digest, view member.phase, covered(member)) else {
+                continue
+            }
+            list.push(
+                mut approvals,
+                platform.operator.DeploymentApproval(
+                    request: clone(member.request),
+                    digest: clone(held),
+                    fates: member_fates(answers, facts, mut used),
+                ),
+            )
+        }
+        for word in answers {
+            if !map.contains(used, word) {
+                return Error((
+                    64, "no member of this deployment holds a run that \(word) answers for",
+                ))
+            }
+        }
+        let saved = platform.operator.approve_in_revision(
+            client,
+            whole.digest,
+            approvals,
+            within(c, ASK_MS),
+        )
+        if let Error(why) = saved {
+            // After a lost answer, the saved approvals say whether the host took the decision.
+            let now = platform.operator.revision_status(
+                client,
+                RevisionDigest(clone(whole.digest)),
+                within(c, ASK_MS),
+            )
+            let taken = match now {
+                Ok(status) => {
+                    status.current
+                        && !undecided(status)
+                        && option.is_none(deployment_failure(status))
+                },
+                Error(_) => false,
+            }
+            if !taken {
+                return Error(deployment_refusal(why))
+            }
+        }
+    } else if whole.digest != digest && deployment_digest(whole) != Some(clone(digest)) {
+        return Error((OPERATION_HELD, "the deployment waits with another plan"))
+    }
+    drive_deployment(client, whole.digest, c)
+}
+
+/// Approves one held member with its saved approval and follows it. When the host is busy or the
+/// member changed, the next look at the deployment says what to do.
+fn drive_member(
+    client: platform.operator.OperatorClient,
+    member: platform.operator.DeploymentReceipt,
+    until: Until,
+) -> Result[(), (u8, String)] waits {
+    let status = platform.operator.operation_status(client, member.request, until)
+        ?=> |e| deployment_refusal(e)
+    let Some(review) = view status.held else {
+        return Ok(())
+    }
+    if Some(clone(review.digest)) != member.approved_digest {
+        return Ok(())
+    }
+    let fates = option.unwrap_or(clone(member.approved_fates), runner.fate.none())
+    let end = platform.operator.approve_deployment(client, member.request, status, fates, until)
+    let Error(why) = end else {
+        return Ok(())
+    }
+    if let Client(Refusal(BusyClass, "the request belongs to a parked decision")) = why {
+        return Error(approval_refusal(why))
+    }
+    if let Client(
+        Refusal(BusyClass, _) | UnknownOutcome(..) | Exchange(Unavailable | WaitEnded),
+    ) = why {
+        return Ok(())
+    }
+    match why {
+        PlanChanged => Ok(()),
+        MissingObject(
+            wanted,
+        ) => Error((
+            75, "the decision is saved, but the host lacks \(wanted_name(wanted)) for \(member.name). Run the same hirsel deploy command with its --request-id again: it sends the files and continues without another decision",
+        )),
+        Client(_) | Declined => Error(approval_refusal(why)),
+    }
+}
+
+/// Takes every approved member to its end, in the order that the host allows. It gives 0 when
+/// nothing is left that it can do, and `HELD_AGAIN` when a member waits for another decision. The
+/// approvals are on the host, so running it again continues where it stopped.
+fn drive_deployment(
+    client: platform.operator.OperatorClient,
+    revision: Bytes,
+    c: Clock,
+) -> Result[u8, (u8, String)] waits {
+    let mut until = within(c, APPROVE_MS)
+    let mut last = ""
+    loop {
+        let read = platform.operator.revision_status(client, RevisionDigest(clone(revision)), until)
+        if let Error(Exchange(Unavailable)) = read {
+            next_observation(until)?
+            continue
+        }
+        let status = read ?=> |why| deployment_refusal(why)
+        if !status.current {
+            return Error((1, "a newer deployment replaced this one before it was finished"))
+        }
+        if option.is_some(deployment_failure(status)) {
+            return Ok(0)
+        }
+        if undecided(status) {
+            return Ok(HELD_AGAIN)
+        }
+        let mut now = ""
+        for member in status.members {
+            if let Some(phase) = view member.phase {
+                let (label, _) = phase_facts(phase, None)
+                string.push(mut now, "\(member.name) \(label)\n")
+            }
+        }
+        if now != last {
+            until = within(c, APPROVE_MS)
+            last = take now
+        }
+        let later = unstarted(status)
+        let mut open = false
+        for member in status.members {
+            let Some(phase) = view member.phase else {
+                continue
+            }
+            if let AwaitDecision(_) = phase {
+                if !list.contains(later, member.name) {
+                    open = true
+                    drive_member(client, member, until)?
+                }
+            } else if let AwaitStorePhase(_) = phase {
+                open = true
+                if option.is_some(member.placement) {
+                    place_registration(client, revision, member.request, Once(until))?
+                }
+            } else if option.is_none(ended(phase)) || ended(phase) == Some(OPERATION_UNDECIDED) {
+                open = true
+            }
+        }
+        if !open || result.is_err(next_observation(until)) {
+            return Ok(0)
+        }
+    }
 }
 
 // deploy-approve json HI LO ID DIGEST [release | cancel | PATH=release | PATH=cancel]...
@@ -430,8 +958,10 @@ fn approve_deployment(
         digest,
     ) = deployment_words(take route, argv, "deploy-approve", format, true, err)?
     let mut fates = runner.fate.none()
+    let mut answers: List[String] = []
     for i in 6u64 .. args.len(argv) {
         let word = option.unwrap_or(argument(argv, i), "")
+        list.push(mut answers, clone(word))
         let taken = if string.contains(word, "=") {
             runner.fate.add_held_entry(mut fates, word)
         } else {
@@ -446,8 +976,20 @@ fn approve_deployment(
             ))
         }
     }
-    let shown = match approve_plan(client, id, digest, fates, c) {
-        Ok((take now, exit)) => match adoption_readback(client, id, now, within(c, ASK_MS)) {
+    let whole = deployment_of(client, id, within(c, ASK_MS))
+        ?=> |why| {
+            let (status, detail) = deployment_refusal(why)
+            cli_support.refuse(err, "hirsel", detail, status)
+        }
+    let settled = match whole {
+        Some(status) => approve_members(client, status, digest, answers, c),
+        None => match approve_plan(client, id, digest, fates, c) {
+            Ok((_, exit)) => Ok(exit),
+            Error(take why) => Error(take why),
+        },
+    }
+    let shown = match settled {
+        Ok(exit) => match shown_operation(client, id, within(c, ASK_MS)) {
             Ok(take text) => Ok((take text, exit)),
             Error(_) => Error((RETIREMENT_UNANSWERED, "the host's answer is not complete")),
         },

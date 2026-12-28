@@ -104,10 +104,34 @@ type Inspection {
     group: GroupRetirement,
     retires: bool,
     intent: String,
-    // Of a held deployment: `none`, `proposed`, or `made` for a group that exists only for it.
-    registration: String,
-    held: List[HeldPath],
+    // What the decision on a deployment covers, the inspected request first.
+    covers: List[HeldMember],
+    whole: Option[WholeDeployment],
     text: String,
+}
+
+/// One group that waits for the decision on its deployment.
+type HeldMember {
+    request: String,
+    group: GroupRetirement,
+    // `none`, `proposed`, or `made` for a group that exists only for this deployment.
+    registration: String,
+    stage: String,
+    // The number of held runs in the plan, of which `held` gives the paths.
+    count: String,
+    held: List[HeldPath],
+}
+
+/// The deployment that the inspected request is a member of.
+type WholeDeployment {
+    revision: String,
+    // `undecided`, `approved`, `going`, `installed`, `failed`, or `unfinished` when only
+    // `hirsel deploy` can continue it, with the files of `later`.
+    state: String,
+    detail: String,
+    later: List[String],
+    // The members that this deployment changes.
+    names: List[String],
 }
 
 /// The runs of one trigger path that a held deployment has to settle.
@@ -254,6 +278,142 @@ fn show_classes(mut out: String, facts: std.json.Json) -> Option[()] {
     Some(())
 }
 
+fn whole_deployment(x: std.json.Json) -> Option[WholeDeployment] {
+    let Obj(members) = std.json.field(x, "members")? else {
+        return None
+    }
+    let mut names: List[String] = []
+    let index = std.json.index(members)
+    for i in 0u64 .. seq.len(members) {
+        let (name, phase) = std.json.shown(index, i)?
+        if std.json.as_text(phase)? != "unchanged" {
+            list.push(mut names, clone(name))
+        }
+    }
+    let waits = std.json.field(x, "later")?
+    let mut later: List[String] = []
+    for i in 0u64 .. std.json.array_len(waits)? {
+        list.push(mut later, clone(std.json.as_text(std.json.array_get(waits, i)?)?))
+    }
+    let revision = clone(result.ok(std.json.text_field(x, "revision"))?)
+    let state = clone(result.ok(std.json.text_field(x, "state"))?)
+    if !result.is_ok(std.hex.decode_fixed32(revision))
+        || !list.contains(
+            ["undecided", "approved", "going", "installed", "failed", "unfinished"],
+            state,
+        ) {
+        return None
+    }
+    Some(WholeDeployment(
+        revision: take revision,
+        state: take state,
+        detail: clone(result.ok(std.json.text_field(x, "detail"))?),
+        later: take later,
+        names: take names,
+    ))
+}
+
+fn held_member(mut out: String, op: HostOperation, doc: std.json.Json) -> Option[HeldMember] {
+    let registration = result.ok(std.json.text_field(doc, "registration"))?
+    if !list.contains(["none", "proposed", "made"], registration) {
+        return None
+    }
+    let facts = std.json.field(doc, "facts")?
+    fact_lines(
+        mut out,
+        "",
+        doc,
+        ["request", "phase", "stage", "facts", "plan_digest", "intent_digest", "deployment"],
+    )
+    let triggers = std.json.field(facts, "triggers")?
+    let stage = result.ok(std.json.text_field(facts, "stage"))?
+    if stage == "class" {
+        fact_lines(mut out, "", facts, ["triggers", "grants"])
+        show_classes(mut out, facts)?
+    } else {
+        fact_lines(mut out, "", facts, ["triggers"])
+    }
+    fact_lines(mut out, "triggers", triggers, ["entries"])
+    let held = held_paths(triggers)?
+    held_lines(mut out, held)
+    let mut count = ""
+    std.json.push_json(mut count, std.json.field(triggers, "held")?)
+    Some(HeldMember(
+        request: clone(result.ok(std.json.text_field(doc, "request"))?),
+        group: GroupRetirement(
+            context: clone(op.context),
+            group: clone(result.ok(std.json.text_field(doc, "group"))?),
+            incarnation: result.ok(int.parse(result.ok(std.json.text_field(doc, "incarnation"))?))?,
+            delete_store: false,
+            plan: false,
+            request: None,
+        ),
+        registration: clone(registration),
+        stage: clone(stage),
+        count: take count,
+        held: take held,
+    ))
+}
+
+// The other members of the deployment that wait for the decision.
+fn other_members(
+    mut out: String,
+    mut covers: List[HeldMember],
+    op: HostOperation,
+    local: LocalCatalog,
+    deployment: std.json.Json,
+) -> Option[()] {
+    let Obj(others) = std.json.field(deployment, "held")? else {
+        return None
+    }
+    let index = std.json.index(others)
+    for i in 0u64 .. seq.len(others) {
+        let (name, doc) = std.json.shown(index, i)?
+        let request = result.ok(std.json.text_field(doc, "request"))?
+        string.push(
+            mut out, "\nmember \(render.terminal(name)), host/\(catalog_name(local))/\(render.terminal(request))\n",
+        )
+        list.push(mut covers, held_member(mut out, op, doc)?)
+    }
+    Some(())
+}
+
+fn whole_lines(mut out: String, whole: WholeDeployment, deployment: std.json.Json) -> Option[()] {
+    if list.len(whole.names) > 1 {
+        fact_lines(mut out, "member", std.json.field(deployment, "members")?, [])
+    }
+    if !list.is_empty(whole.later) {
+        string.push(
+            mut out, "hirsel deploy has to continue after the decision with: \(render.terminal(name_list(whole.later)))\n",
+        )
+    }
+    if whole.state == "failed" {
+        string.push(
+            mut out, "This deployment has failed: \(render.terminal(release_input.failure_text(whole.detail)))\n",
+        )
+    } else if whole.state == "approved" {
+        string.push(mut out, "This deployment is approved, and hirsel op decide continues it.\n")
+    }
+    Some(())
+}
+
+fn name_list(names: List[String]) -> String {
+    let mut out = ""
+    string.join(mut out, names, ", ")
+    take out
+}
+
+// The held runs of every member that the decision covers.
+fn all_held(found: Inspection) -> List[HeldPath] {
+    let mut out: List[HeldPath] = []
+    for member in found.covers {
+        for path in member.held {
+            list.push(mut out, clone(path))
+        }
+    }
+    take out
+}
+
 fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Inspection] {
     let raw = clone(std.string.trim(string.view_utf8(out)?))
     region r {
@@ -281,12 +441,28 @@ fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Insp
             ),
             retires: false,
             intent: "",
-            registration: "",
-            held: [],
+            covers: [],
+            whole: None,
             text: "host/\(catalog_name(local))/\(op.request): \(render.terminal(phase))\n",
         )
+        let deployment = std.json.field(doc, "deployment")
+        if let Some(x) = deployment {
+            found.whole = Some(whole_deployment(x)?)
+        }
         if phase != "awaiting a decision" {
-            fact_lines(mut found.text, "", doc, ["request", "phase"])
+            fact_lines(mut found.text, "", doc, ["request", "phase", "deployment"])
+            if let (Some(whole), Some(x)) = (view found.whole, deployment) {
+                let undecided = whole.state == "undecided"
+                whole_lines(mut found.text, whole, x)?
+                other_members(mut found.text, mut found.covers, op, local, x)?
+                if undecided && !list.is_empty(found.covers) {
+                    string.push(
+                        mut found
+                            .text, "The deployment waits for the decision on host/\(catalog_name(local))/\(render.terminal(found.covers[0].request)).\n",
+                    )
+                    return Some(take found)
+                }
+            }
             string.push(mut found.text, "No decision is waiting.\n")
             return Some(take found)
         }
@@ -296,7 +472,8 @@ fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Insp
         }
         found.digest = clone(digest)
         let facts = std.json.field(doc, "facts")?
-        if result.ok(std.json.text_field(facts, "stage"))? == "retirement" {
+        if option.is_none(deployment)
+            && result.ok(std.json.text_field(facts, "stage"))? == "retirement" {
             found.retires = true
             found.intent = clone(result.ok(std.json.text_field(doc, "intent"))?)
             found.group.delete_store = std.json.text_field(facts, "store") == Ok("delete")
@@ -305,26 +482,13 @@ fn inspection(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[Insp
             fact_lines(mut found.text, "submitted by", std.json.field(doc, "principal")?, [])
         } else {
             string.push(mut found.text, "This is a deployment waiting for a decision.\n")
-            found.registration = clone(result.ok(std.json.text_field(doc, "registration"))?)
-            if !list.contains(["none", "proposed", "made"], found.registration) {
-                return None
+            if let (Some(whole), Some(x)) = (view found.whole, deployment) {
+                whole_lines(mut found.text, whole, x)?
             }
-            fact_lines(
-                mut found.text,
-                "",
-                doc,
-                ["request", "phase", "stage", "facts", "plan_digest", "intent_digest"],
-            )
-            let triggers = std.json.field(facts, "triggers")?
-            if std.json.text_field(facts, "stage") == Ok("class") {
-                fact_lines(mut found.text, "", facts, ["triggers", "grants"])
-                show_classes(mut found.text, facts)?
-            } else {
-                fact_lines(mut found.text, "", facts, ["triggers"])
+            list.push(mut found.covers, held_member(mut found.text, op, doc)?)
+            if let Some(x) = deployment {
+                other_members(mut found.text, mut found.covers, op, local, x)?
             }
-            fact_lines(mut found.text, "triggers", triggers, ["entries"])
-            found.held = held_paths(triggers)?
-            held_lines(mut found.text, found.held)
         }
         string.push(mut found.text, "plan digest: \(render.terminal(digest))\n")
         Some(take found)

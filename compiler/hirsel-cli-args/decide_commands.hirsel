@@ -15,16 +15,6 @@ pub fn decision_request(
             "--decision conflicts with --approve",
         ))
     }
-    if parse.has_option(commands, req, "--revision")
-        && !parse.has_option(commands, req, "--approve") {
-        return Error(declined(
-            json,
-            name,
-            Class(Invalid()),
-            "invalid_input",
-            "--revision needs --approve DIGEST",
-        ))
-    }
     let id = option.unwrap_or(clone(req.positional), "")
     if string.starts_with(id, "store/") {
         return Error(store_later(json, name))
@@ -41,21 +31,7 @@ pub fn decision_request(
                     "--approve takes the plan digest that op inspect shows, 64 hexadecimal digits; a file is not available yet",
                 ))
             }
-            match startup_cmds.cli_opt_value(commands, req, "--revision") {
-                Some(revision) => {
-                    if !result.is_ok(std.hex.decode_fixed32(revision)) {
-                        return Error(declined(
-                            json,
-                            name,
-                            Class(Invalid()),
-                            "invalid_input",
-                            "--revision takes the deployment revision that hirsel deploy shows, 64 hexadecimal digits",
-                        ))
-                    }
-                    ByRevision(clone(given), clone(revision))
-                },
-                None => ByDigest(clone(given)),
-            }
+            ByDigest(clone(given))
         },
         (None, Some(file)) => ByFile(clone(file)),
         (None, None) => Asked,
@@ -188,6 +164,7 @@ fn changed_member(
             "\(path).\(key)"
         }
     }
+    let mut digest: Option[String] = None
     let index = std.json.index(old)
     for i in 0u64 .. seq.len(old) {
         let Some((key, value)) = std.json.shown(index, i) else {
@@ -200,7 +177,13 @@ fn changed_member(
             return Some(named(key))
         }
         if let Some(found) = changed_member(value, other, named(key), []) {
-            return Some(take found)
+            // A digest differs because a fact does, so a changed fact is named before it.
+            if !string.ends_with(key, "_digest") {
+                return Some(take found)
+            }
+            if option.is_none(digest) {
+                digest = Some(take found)
+            }
         }
     }
     let added = std.json.index(new)
@@ -211,11 +194,11 @@ fn changed_member(
             }
         }
     }
-    None
+    take digest
 }
 
 // A digest differs whenever a fact does, so the facts are named first. A saved plan has no
-// submitter and no request bytes.
+// submitter and no request bytes. A deployment gives each other member in `deployment.held`.
 fn changed_request(before: String, after: String) -> Option[String] {
     region r {
         let (
@@ -279,14 +262,43 @@ pub fn saved_decision(
     }
 }
 
+// The member of `found` whose plan has the changed `field`, and the field within that plan.
+fn changed_place(found: Inspection, field: String) -> (Option[String], String) {
+    let Some(whole) = view found.whole else {
+        return (None, clone(field))
+    }
+    if let Some(rest) = string.strip_prefix(field, "deployment.held.") {
+        for name in whole.names {
+            if rest == name {
+                return (Some(clone(name)), "plan_digest")
+            }
+            if let Some(inner) = string.strip_prefix(rest, "\(name).") {
+                return (Some(clone(name)), clone(inner))
+            }
+        }
+        return (Some(clone(rest)), "plan_digest")
+    }
+    if let Some(name) = string.strip_prefix(field, "deployment.members.") {
+        return (Some(clone(name)), "phase")
+    }
+    if string.starts_with(field, "deployment.") {
+        (None, clone(field))
+    } else {
+        (Some(clone(found.group.group)), clone(field))
+    }
+}
+
 fn changed_end(
     op: HostOperation,
     json: bool,
     since: String,
-    field: Option[String],
+    changed: Option[(Option[String], String)],
 ) -> RetirementEnd {
-    let place = match field {
-        Some(name) => " in the field \(std.json.quote(name))",
+    let place = match changed {
+        Some(
+            (Some(member), field),
+        ) => " in the plan of \(render.terminal(member)), in the field \(std.json.quote(field))",
+        Some((None, field)) => " in the field \(std.json.quote(field))",
         None => "",
     }
     undecided_end(
@@ -298,6 +310,22 @@ fn changed_end(
 // The end of a request that waited for no decision when this command first read it.
 fn already_decided(plan: Plan, op: HostOperation, review: HostReview) -> render.Output {
     let found = view review.found
+    if let Some(whole) = view found.whole {
+        if whole.state == "undecided" && !list.is_empty(found.covers) {
+            let member = view found.covers[0]
+            let mut other = clone(op)
+            other.request = clone(member.request)
+            return retirement_output(
+                plan,
+                op,
+                undecided_end(
+                    other,
+                    plan
+                        .json, "this member waits for no decision, and its deployment waits for the one on \(render.terminal(member.group.group)), so nothing was sent.",
+                ),
+            )
+        }
+    }
     let raw = string.into_bytes(clone(found.raw))
     let known = match retirement_reply(review.local, found.group, op.request, clone(raw)) {
         Some(take reply) => Some(take reply),
@@ -347,12 +375,9 @@ fn ended_after(
     Some(seen_end(take end, reply))
 }
 
-// The state of a deployment that no longer waits for a decision.
+// The state of a deployment that no longer waits for a decision, over all its members.
 fn deployment_reply(op: HostOperation, local: LocalCatalog, out: Bytes) -> Option[RetirementReply] {
     let found = inspection(op, local, out)?
-    if found.phase == "awaiting a decision" {
-        return None
-    }
     let mut reply = RetirementReply(
         raw: clone(found.raw),
         phase: clone(found.phase),
@@ -360,6 +385,24 @@ fn deployment_reply(op: HostOperation, local: LocalCatalog, out: Bytes) -> Optio
         detail: "",
         review: "",
     )
+    if let Some(whole) = view found.whole {
+        if whole.state == "undecided" {
+            return None
+        }
+        let started = found.phase == "installed" && list.len(whole.names) < 2
+        if list.contains(["failed", "installed", "unfinished"], whole.state) {
+            if !started {
+                reply.phase = clone(whole.state)
+            }
+        } else if found.phase == "awaiting a decision" || found.phase == "installed" {
+            reply.phase = "pending"
+        }
+        reply.detail = release_input.failure_text(whole.detail)
+        return Some(take reply)
+    }
+    if found.phase == "awaiting a decision" {
+        return None
+    }
     if found.phase == "failed" {
         region r {
             let Ok(doc) = std.json.parse(r, clone(found.raw)) else {
@@ -372,6 +415,19 @@ fn deployment_reply(op: HostOperation, local: LocalCatalog, out: Bytes) -> Optio
     Some(take reply)
 }
 
+// The digest that a saved plan of this request has, and the first difference to the host's.
+fn saved_change(found: Inspection, saved: String) -> Option[String] {
+    if plan_digest(saved) == Some(clone(found.digest)) {
+        return None
+    }
+    if option.is_some(found.whole) && string.contains(saved, "\"deployment\":") {
+        if let Some(field) = changed_request(saved, found.raw) {
+            return Some(clone(field))
+        }
+    }
+    Some("plan_digest")
+}
+
 fn plan_digest(saved: String) -> Option[String] {
     region r {
         let Ok(doc) = std.json.parse(r, clone(saved)) else {
@@ -381,27 +437,47 @@ fn plan_digest(saved: String) -> Option[String] {
     }
 }
 
-// What a refusal does to the group: before it is sent, and in the past tense after it.
+// What a refusal does to each group: before it is sent, and in the past tense after it.
 fn refusal_loss(found: Inspection, done: bool) -> String {
-    let group = render.terminal(group_label(found.group))
-    let name = render.terminal(found.group.group)
-    match (found.registration, done) {
+    let mut out: String = if done {
+        ""
+    } else if list.len(found.covers) > 1 {
+        "Refusing ends this deployment as failed for \(render.terminal(covered_names(found)))."
+    } else {
+        "Refusing ends this request as failed."
+    }
+    for member in found.covers {
+        if out != "" {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, member_loss(member, done))
+    }
+    take out
+}
+
+fn member_loss(member: HeldMember, done: bool) -> String {
+    let group = render.terminal(group_label(member.group))
+    let name = render.terminal(member.group.group)
+    match (member.registration, done) {
         (
             "made",
             false,
-        ) => "Refusing ends this request as failed. It also deletes the registration of \(group), which this request made: its settings, the settings of its Place classes and its Place namespace. \(name) has not run yet, so no stored data is deleted.",
+        ) => "It also deletes the registration of \(group), which this request made: its settings, the settings of its Place classes and its Place namespace. \(name) has not run yet, so no stored data is deleted.",
         ("made", true,) => "The registration of \(group) is deleted. No stored data was deleted.",
-        (
-            "proposed",
-            false,
-        ) => "Refusing ends this request as failed. The host has not made \(name) yet, so nothing is deleted.",
+        ("proposed", false,) => "The host has not made \(name) yet, so nothing is deleted.",
         ("proposed", true) => "The host did not make \(name).",
-        (
-            _,
-            false,
-        ) => "Refusing ends this request as failed. The installed release of \(group) stays and nothing is deleted.",
+        (_, false,) => "The installed release of \(group) stays and nothing is deleted.",
         _ => "The installed release of \(group) stays.",
     }
+}
+
+// The groups that the decision covers.
+fn covered_names(found: Inspection) -> String {
+    let mut names: List[String] = []
+    for member in found.covers {
+        list.push(mut names, clone(member.group.group))
+    }
+    name_list(names)
 }
 
 fn refused_deployment(found: Inspection, reply: RetirementReply) -> RetirementEnd {
@@ -425,42 +501,37 @@ fn refused_deployment(found: Inspection, reply: RetirementReply) -> RetirementEn
 
 // Why this version cannot approve the deployment, or None when it can.
 fn unapprovable(found: Inspection) -> Option[String] {
-    region r {
-        let Ok(doc) = std.json.parse(r, clone(found.raw)) else {
+    if let Some(whole) = view found.whole {
+        if whole.state == "failed" {
+            return Some(
+                "it has failed: \(render.terminal(release_input.failure_text(whole.detail)))",
+            )
+        }
+    }
+    for member in found.covers {
+        let ends = member.stage == "retirement" && option.is_some(found.whole)
+        if !ends
+            && !list.contains(
+                ["creation", "admission", "registration", "prepared", "class"],
+                member.stage,
+            ) {
+            return Some("it waits at the \(member.stage) stage")
+        }
+        if (member.count == "0") != list.is_empty(member.held) {
             return Some("its plan cannot be read")
         }
-        let unread = Some("its plan cannot be read")
-        let Some(facts) = std.json.field(doc, "facts") else {
-            return take unread
-        }
-        let (
-            Ok(stage),
-            Some(triggers),
-        ) = (std.json.text_field(facts, "stage"), std.json.field(facts, "triggers")) else {
-            return take unread
-        }
-        if !list.contains(["creation", "admission", "registration", "prepared", "class"], stage) {
-            return Some("it waits at the \(stage) stage")
-        }
-        let Some(count) = std.json.field(triggers, "held") else {
-            return take unread
-        }
-        let mut held = ""
-        std.json.push_json(mut held, count)
-        if (held == "0") != list.is_empty(found.held) {
-            return take unread
-        }
-        None
     }
+    None
 }
 
 // A group that the host has not made yet has no incarnation to name.
 fn deployed_name(found: Inspection) -> String {
-    if found.registration == "proposed" {
-        clone(found.group.group)
-    } else {
-        group_label(found.group)
+    for member in found.covers {
+        if member.group.group == found.group.group && member.registration != "proposed" {
+            return group_label(member.group)
+        }
     }
+    clone(found.group.group)
 }
 
 // The end of a deployment after its approval, by the state the host gave last.
@@ -470,12 +541,12 @@ fn approved_deployment(
     reply: RetirementReply,
     json: bool,
 ) -> Option[RetirementEnd] {
-    let name = render.terminal(deployed_name(found))
-    let kept = if found.registration == "none" {
-        "\(name) keeps the one it had"
-    } else {
-        "\(name) has no release"
+    let many = match view found.whole {
+        Some(whole) if list.len(whole.names) > 1 => Some(render.terminal(name_list(whole.names))),
+        None | Some(..) => None,
     }
+    let own = render.terminal(deployed_name(found))
+    let name = option.unwrap_or(clone(many), clone(own))
     let end = match reply.phase {
         "installed" => {
             let stopped = region r {
@@ -491,22 +562,63 @@ fn approved_deployment(
                     Negative(),
                     "Failed",
                     "committed",
-                    "failed", "the release of \(name) is installed but did not start: \(render.terminal(why))",
+                    "failed", "the release of \(own) is installed but did not start: \(render.terminal(why))",
                 ),
                 None => retirement_end(
                     Success(),
                     "Completed",
                     "committed",
-                    "", "The release is installed and \(name) runs it.\n",
+                    "",
+                    match many {
+                        Some(names) => "The deployment is finished for \(names).\n",
+                        None => "The release is installed and \(name) runs it.\n",
+                    },
                 ),
             }
         },
-        "failed" => retirement_end(
-            Negative(),
-            "Failed",
-            "none",
-            "failed", "the release was not installed, and \(kept): \(render.terminal(reply.detail))",
-        ),
+        "failed" => match many {
+            Some(
+                names,
+            ) => retirement_end(
+                Negative(),
+                "Failed",
+                "possible",
+                "failed", "the deployment of \(names) failed. Each member that was not installed keeps the release it had: \(render.terminal(reply.detail))",
+            ),
+            None => {
+                let fresh = list.any(
+                    found.covers,
+                    scoped fn(member: HeldMember) -> bool {
+                        member.registration != "none"
+                    },
+                )
+                let kept = if fresh {
+                    "\(name) has no release"
+                } else {
+                    "\(name) keeps the one it had"
+                }
+                retirement_end(
+                    Negative(),
+                    "Failed",
+                    "none",
+                    "failed", "the release was not installed, and \(kept): \(render.terminal(reply.detail))",
+                )
+            },
+        },
+        "unfinished" => {
+            let local = LocalCatalog(state: "", hi: op.hi, lo: op.lo)
+            let after = inspection(op, local, string.into_bytes(clone(reply.raw)))?
+            let later = match view after.whole {
+                Some(whole) => render.terminal(name_list(whole.later)),
+                None => return None,
+            }
+            retirement_end(
+                Blocked(),
+                "Blocked",
+                "committed",
+                "pending", "the approval is saved and the approved members are installed. The host still needs the files of \(later): run the same hirsel deploy again, with the --request-id that it printed",
+            )
+        },
         _ => {
             let (effect, moving) = phase_effect(reply.phase)?
             if !moving {
@@ -619,6 +731,14 @@ fn file_answers(file: DecisionFile, held: List[HeldPath]) -> Result[List[String]
     Ok(take words)
 }
 
+// Whether the request, or another member of its deployment, still waits for a decision.
+fn waits_for_decision(found: Inspection) -> bool {
+    match view found.whole {
+        Some(whole) => whole.state == "undecided",
+        None => found.phase == "awaiting a decision",
+    }
+}
+
 /// What a decision says. The words of an approval answer for the held runs.
 type Verdict = Refusal | Approval(List[String])
 
@@ -662,20 +782,28 @@ pub fn decide_operation(
         Error(refused) => return clone(refused),
     }
     let found = view review.found
-    if found.phase != "awaiting a decision" {
+    // The host has the decision already, and sending it again takes the deployment to its end.
+    let resumed: Option[String] = match view found.whole {
+        Some(whole) if whole.state == "approved" => Some(clone(whole.revision)),
+        None | Some(..) => None,
+    }
+    if option.is_none(resumed) && found.phase != "awaiting a decision" {
         return already_decided(plan, op, review)
     }
     let group = view found.group
-    if let Some(saved) = reviewed {
+    if let (Some(saved), None) = (reviewed, view resumed) {
         let changed = if found.retires {
             changed_request(saved, found.raw)
-        } else if plan_digest(saved) == Some(clone(found.digest)) {
-            None
         } else {
-            Some("plan_digest")
+            saved_change(found, saved)
         }
-        if let Some(take field) = changed {
-            let end = changed_end(op, plan.json, "the saved plan", Some(take field))
+        if let Some(field) = changed {
+            let place: (Option[String], String) = if field == "plan_digest" {
+                (None, clone(field))
+            } else {
+                changed_place(found, field)
+            }
+            let end = changed_end(op, plan.json, "the saved plan", Some(take place))
             return retirement_output(plan, op, end)
         }
     }
@@ -693,16 +821,34 @@ pub fn decide_operation(
     let undecided = scoped fn(why: String) -> render.Output {
         retirement_output(plan, op, undecided_end(op, plan.json, why))
     }
+    let held = all_held(found)
     let given: Option[(String, String)] = match (view by, view file) {
-        (ByDigest(digest), None | Some(..))
-            | (ByRevision(digest, _), _) => Some(("--approve", clone(digest))),
+        (ByDigest(digest), None | Some(..)) => Some(("--approve", clone(digest))),
         (
             service_commands.Asked | service_commands.ByFile(..),
             Some(read)
         ) => Some(("--decision", clone(read.digest))),
         _ => None,
     }
-    let verdict: Verdict = if let Some((flag, digest)) = given {
+    let verdict: Verdict = if option.is_some(resumed) {
+        if let Some(read) = view file {
+            if read.refuses {
+                let mut end = retirement_end(
+                    Negative(),
+                    "Refused",
+                    "none",
+                    "conflict",
+                    "the deployment was already approved, so it cannot be refused. Nothing was sent",
+                )
+                end.next = [(read_command(op, plan.json), "Read the operation.")]
+                return retirement_output(plan, op, end)
+            }
+        }
+        tell(
+            "\(shown_review(review))The decision on this deployment is saved on the host, so nothing is asked again.\n",
+        )
+        Approval([])
+    } else if let Some((flag, digest)) = given {
         if found.retires {
             return undecided("\(flag) takes no retirement, so nothing was decided.")
         }
@@ -723,9 +869,9 @@ pub fn decide_operation(
             }
         }
         let answers = match file {
-            Some(read) if !read.refuses => file_answers(read, found.held),
+            Some(read) if !read.refuses => file_answers(read, held),
             None if !list.is_empty(
-                found.held,
+                held,
             ) => Error(
                 "this plan holds triggers, and --approve answers for none of them; --decision FILE does",
             ),
@@ -746,7 +892,14 @@ pub fn decide_operation(
         let asked = if found.retires {
             "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
         } else {
-            let effect = if found.registration == "proposed" {
+            let effect = if list.len(found.covers) > 1 {
+                "Approving takes the deployment of \(render.terminal(covered_names(found))) to its end, as each plan above says."
+            } else if list.any(
+                found.covers,
+                scoped fn(member: HeldMember) -> bool {
+                    member.registration == "proposed"
+                },
+            ) {
                 "Approving makes \(shown), installs its first release and runs it."
             } else {
                 "Approving installs this release, and \(render.terminal(group.group)) then runs it."
@@ -756,7 +909,7 @@ pub fn decide_operation(
                     reason,
                 ) => "This version cannot approve this deployment, because \(reason). Type refuse to refuse it: ",
                 None if !list.is_empty(
-                    found.held,
+                    held,
                 ) => "\(effect)\nThe held runs need an answer: release continues them on the new release, cancel ends them for good.\nType \(shown) release or \(shown) cancel to approve this deployment with that answer for all of them, or refuse to refuse it. --decision FILE takes an answer for each path: ",
                 None => "\(effect)\nType \(shown) to approve this deployment, or refuse to refuse it: ",
             }
@@ -766,7 +919,7 @@ pub fn decide_operation(
             return undecided(
                 if found.retires || option.is_some(barred) {
                     "there is no terminal to ask at, so nothing was decided."
-                } else if !list.is_empty(found.held) {
+                } else if !list.is_empty(held) {
                     "there is no terminal to ask at, so nothing was decided. Without one, --decision FILE approves this plan with an answer for its held triggers."
                 } else {
                     "there is no terminal to ask at, so nothing was decided. Without one, --approve \(found.digest) approves this plan."
@@ -777,7 +930,7 @@ pub fn decide_operation(
             Refusal
         } else if option.is_some(barred) {
             return undecided("the answer was not refuse, so nothing was decided.")
-        } else if list.is_empty(found.held) {
+        } else if list.is_empty(held) {
             if typed != name {
                 return undecided(
                     "the answer was neither \(shown) nor refuse, so nothing was decided.",
@@ -793,11 +946,6 @@ pub fn decide_operation(
                 "the answer was none of \(shown) release, \(shown) cancel and refuse, so nothing was decided.",
             )
         }
-    }
-    let revision = if let ByRevision(_, saved) = by {
-        Some(clone(saved))
-    } else {
-        None
     }
     let refusing = match verdict {
         Refusal => true,
@@ -822,18 +970,13 @@ pub fn decide_operation(
         [
             if refusing {
                 "deploy-refuse"
-            } else if option.is_some(revision) {
-                "deploy-record"
             } else {
                 "deploy-approve"
             },
             "json", "\(op.hi)", "\(op.lo)",
             clone(op.request),
-            clone(found.digest),
+            option.unwrap_or(clone(resumed), clone(found.digest)),
         ]
-    }
-    if let Some(saved) = view revision {
-        list.push(mut words, clone(saved))
     }
     if let Approval(answers) = verdict {
         for answer in answers {
@@ -854,23 +997,17 @@ pub fn decide_operation(
     }
     let end = match issue("fleet_ask", clone(review.local.state), words) {
         Error(_) => unknown_decision(op, plan.json),
-        Ok(
-            (0, _, _),
-        ) if option.is_some(
-            revision,
-        ) => retirement_end(
-            Success(),
-            "Submitted",
-            "committed",
-            "", "The approval of \(shown) is saved. Run the same hirsel deploy again to send its files and install it.\n",
-        ),
         Ok((0, out, _)) => option.unwrap_or(seen(out), unknown_decision(op, plan.json)),
         // The host took the approval, and then held the request on another plan.
         Ok((71, out, _)) => match inspection(op, review.local, out) {
-            Some(now) if now.phase == "awaiting a decision" => {
+            Some(now) if waits_for_decision(now) => {
                 tell("The request as the host has it now:\n\(now.text)")
+                let mut other = clone(op)
+                if !list.is_empty(now.covers) {
+                    other.request = clone(now.covers[0].request)
+                }
                 let mut end = undecided_end(
-                    op,
+                    other,
                     plan.json,
                     "the host took this approval and then found another plan, which waits for its own decision. The release is not installed yet.",
                 )
@@ -888,13 +1025,18 @@ pub fn decide_operation(
             }
             match host_inspection(plan, op, review.local, issue) {
                 Error(_) => take unnamed,
-                Ok(now) => if now.phase != "awaiting a decision" {
+                Ok(now) => if !waits_for_decision(now) {
                     option.unwrap_or(seen(string.into_bytes(clone(now.raw))), take unnamed)
                 } else {
                     match changed_request(found.raw, now.raw) {
                         Some(field) => {
                             tell("The request as the host has it now:\n\(now.text)")
-                            changed_end(op, plan.json, "the one shown", Some(field))
+                            changed_end(
+                                op,
+                                plan.json,
+                                "the one shown",
+                                Some(changed_place(found, field)),
+                            )
                         },
                         None => take unnamed,
                     }

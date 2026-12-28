@@ -810,7 +810,7 @@ is refused too.
 This catches a mistaken edit. It is not a signature and does not show who wrote the file.
 
 A source deployment has no plan file to approve. Given the file that its `--plan-out` wrote, all three
-commands exit 2 and say so. Run `hirsel deploy`, and approve a step that the host holds with
+commands exit 2 and say so. Run `hirsel deploy`, and approve a deployment that the host holds with
 `hirsel op decide OPERATION`, using the operation ID that `hirsel deploy` prints.
 
 An App archive planned with `--offline` cannot be approved either, because the host has not checked
@@ -920,20 +920,31 @@ digits that `op inspect` shows. `--decision FILE` reads an approval or refusal. 
 the document and check the digest and held entries before sending the decision. Neither
 option decides a retirement.
 
-An approval counts for exactly the plan shown. The host installs the release, and the command
-follows it for up to ten minutes. It uploads nothing.
+When the request is a member of a deployment, the command shows every member that waits and takes
+one decision for all of them. The ID of any member will do. The digest then covers the deployment
+revision and, for each waiting member, its request, its plan and its node and Place. The host saves
+the approvals of all members together, or none of them. A refusal ends every waiting member.
+
+An approval counts for exactly the plan shown. If a member changed since, nothing is decided, and the
+command names the member and the part that changed. With only `--approve DIGEST` it has nothing to
+compare with and says that the host holds another plan. After an approval the command installs the
+members in the order of their dependencies and sends the reviewed placement of a new Fleet member. It
+stops waiting when no member has moved for ten minutes. It uploads nothing.
+
+The approval stays on the host. If the command or the host stops before the end, run the same command
+again: it asks nothing and continues. A refusal at that point exits 1 with `conflict`. A member can
+still need its own decision afterwards, when its plan changed during the installation or when it takes
+a site from a member that leaves. The command then exits 75 and shows it.
 
 For a change of Place classes, both commands show each class added or removed. For each changed
 class they show the old and new grants, limits and code in full. An approval covers the class set
 and any held runs in that plan. If the group, its classes or the plan changed, the command exits
 75 without applying the decision. A later plan that asks for more needs its own approval.
 
-Only the submitter has the files of a new release. For a release that `hirsel deploy` submitted, add
-`--revision DIGEST` to `--approve DIGEST`, as the `next` command of the held deploy does. The host then
-saves the approval in that deployment revision and installs nothing. The command exits 0 with outcome
-`Submitted`. Run the same `hirsel deploy` again: it sends the files that the host lacks and installs the
-release under the saved approval. The host refuses an approval for another plan, for a request outside
-the revision or for a revision that is not current.
+Only the submitter has the files of a new release. A member whose files the host does not have yet
+cannot be installed by this command. It installs the others, exits 75 with `pending` and names the
+members that are left. Run the same `hirsel deploy` with the printed `--request-id` for those. The
+host refuses an approval for a request outside the revision or for a revision that is not current.
 
 | The request | Approving it |
 |---|---|
@@ -955,8 +966,8 @@ For a manual placement of a Fleet root held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
 `request_id`. Choose a free place number: the review refuses one that any host already
 serves, because an approved registration cannot be reviewed again. The review also refuses a
-node other than the one that the App's other members live on. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
-without `--revision`. This admission returns when the group needs its seat. Send it with
+node other than the one that the App's other members live on. Approve the checked registration with `hirsel op decide OP --approve DIGEST`.
+This admission returns when the group needs its seat. Send it with
 `hirsel fleet place --request-id ID`, then use `hirsel op get OP --wait` to follow the
 installation. The catalog refuses approval until the review covers the registration.
 
@@ -990,7 +1001,10 @@ be approved.
 |---|---|---|---|---|
 | the release is installed | 0 | `Completed` | `committed` | |
 | the host still works on the release | 0 | `Submitted` | that of the phase | |
-| `--revision` was given, and the host saved the approval | 0 | `Submitted` | `committed` | |
+| every member of the deployment is installed | 0 | `Completed` | `committed` | |
+| a member of the deployment failed. Each member that was not installed keeps the release it had | 1 | `Failed` | `possible` | `failed` |
+| the approved members are installed, and the host needs the files of others | 75 | `Blocked` | `committed` | `pending` |
+| the deployment was already approved, and the decision is a refusal | 1 | `Refused` | `none` | `conflict` |
 | the release is installed but did not start | 1 | `Failed` | `committed` | `failed` |
 | the release failed. An installed group keeps the release it had, and a new one has none | 1 | `Failed` | `none` | `failed` |
 | the plan is another than the one shown, saved or given to `--approve` or `--decision` | 75 | `AwaitDecision` | `none` | `held` |
@@ -1106,9 +1120,12 @@ starts with `waiting: `. An App that already serves keeps serving. If `--wait` e
 the deployment stays pending; repeat the command with the same `--request-id` to continue it.
 
 Set `host.operator.require_approval=1` on the host that controls deployments to
-hold a deployment for an explicit decision. The default is 0. A held plan exits
-75 with its operation ID and decision details. Use `hirsel op decide` to decide
-the held operation, or `hirsel deploy ... --yes` to approve in the same run with
+hold every deployment for one explicit decision, also when only code changed. The
+default is 0. The deploy builds each member and exits 75 before the installed App
+changes, with an operation ID, the digest of the decision and the command that
+approves it. A change of Place classes is decided before the build, and the release
+then waits again only if it asks for permissions, a migration or held triggers. Use
+`hirsel op decide` to [decide the whole deployment](#deciding-a-held-deployment), or `hirsel deploy ... --yes` to approve in the same run with
 a credential allowed to decide. On a host with the default policy, `--yes` has
 no additional effect. A denial of approval leaves the plan held. Automatic approval
 releases held runs on the new revision. Use a separate decision to cancel them.
@@ -1169,7 +1186,7 @@ each child operation ID and the names of any dependencies still blocking submiss
 The client retries while it waits for dependencies to become ready.
 The deployment revision is named by the release key. A replacement follows the revision that the host
 holds. `--set deploy.previous_revision=DIGEST` makes the deploy exit 1 without any change when that is
-another revision. Decisions use the individual child operation IDs.
+another revision. One decision covers all children, and the ID of any of them names it.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
 The host's `plan_digest` also binds the decision to its catalog, request and observed predecessor.
 
@@ -1254,10 +1271,10 @@ which roots are waiting, held, installed or failed. It resumes each root in its
 ordinary Begin or Register exchange against the saved revision without
 re-evaluating changed `app.hirsel` source.
 
-Operators review a held root with `hirsel op get OP` and can still decide it with
-`hirsel op decide OP`. A client can send one `DeploymentDecide` request containing
+Operators review a held deployment with `hirsel op inspect OP` and decide it with
+`hirsel op decide OP`, where `OP` is any of its roots. The client sends one `DeploymentDecide` request containing
 the revision digest and the reviewed `(request ID, plan digest, fates)` for each
-approved child. All entries must match. A later hold requires another review. The
+held child. All entries must match, or the server saves none. A later hold requires another review. The
 `DeploymentStatus` reply keeps the child's request ID alongside its old, candidate and selected
 release so the operator can tell what took effect after a partial failure.
 

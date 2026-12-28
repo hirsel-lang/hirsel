@@ -135,7 +135,7 @@ A change to a Place class allows an existing Front connection this long to finis
 
 Accepts `0` or `1`. Defaults to 0.
 
-Set it to 1 on the host that controls deployments. Each deployment then waits for a recorded decision before it takes effect.
+Set it to 1 on the host that controls deployments. Each deployment then waits for one [decision](spec/cli.md#deciding-a-held-deployment) on all its members, also when only code changed. The installed releases keep serving until then. A release that an operator [parked](spec/fleet.md#unattended-releases) was decided when it was parked and does not wait again.
 
 <a id="host-operator-admission-ms"></a>
 

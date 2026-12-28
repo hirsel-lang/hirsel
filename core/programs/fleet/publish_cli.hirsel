@@ -2233,13 +2233,21 @@ fn pinned_revisions(release: Release) -> Result[List[Bytes], PublishRefusal] {
     Ok(take pinned)
 }
 
-type Consent: key = Review | Deploy | Blanket | Dev | Reviewed(Bytes)
+type Consent: key =
+    Review
+    | Deploy
+    | Blanket
+    | Dev
+    | Reviewed(Bytes)
+    // One decision on every member, asked at the last hold before the host changes anything.
+    | OneDecision
 
 type Waiting {
     member: String,
     digest: Bytes,
     stage: String,
     asks: List[String],
+    note: Option[String],
 }
 
 type Settled = Accepted(bool) | Waits(Waiting) | Mismatched(Waiting) | Unsettled
@@ -2316,7 +2324,7 @@ fn decision_asks(d: platform.operator.Decision) -> List[String] {
             list.push(mut asks, clone(grant))
         }
     }
-    if option.is_some(d.migration) {
+    if platform.operator.migrates(d) {
         list.push(mut asks, "a migration")
     }
     if !list.is_empty(d.classes) {
@@ -2332,6 +2340,7 @@ fn settle_member(
     revision: Bytes,
     member: String,
     request: Bytes,
+    decision: Option[Bytes],
     consent: Consent,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
 ) -> Settled waits {
@@ -2341,19 +2350,21 @@ fn settle_member(
     if plan.request != request || platform.operator.deploy_plan_digest(plan) != digest {
         return Unsettled
     }
+    let decision = option.unwrap_or(clone(decision), clone(digest))
     let waiting = Waiting(
         member: clone(member),
-        digest: clone(digest),
+        digest: clone(decision),
         stage: stage_label(plan.facts.stage),
         asks: decision_asks(plan.facts),
+        note: None,
     )
     match consent {
-        Review => return Waits(take waiting),
+        Review | OneDecision => return Waits(take waiting),
         Dev | Deploy => (),
         Blanket => if !list.is_empty(waiting.asks) {
             return Waits(take waiting)
         },
-        Reviewed(named) => if named != digest {
+        Reviewed(named) => if named != decision {
             return Mismatched(take waiting)
         },
     }
@@ -2374,7 +2385,7 @@ fn settle_member(
     match answer {
         Some(
             DeploymentStatusAnswer(id, true, _),
-        ) if id == revision => Accepted(consent == Reviewed(clone(digest))),
+        ) if id == revision => Accepted(consent == Reviewed(clone(decision))),
         None
             | Some(
                 platform.operator.StateAnswer(..)
@@ -2471,6 +2482,9 @@ fn settle_member(
 }
 
 fn waiting_text(waiting: Waiting) -> String {
+    if let Some(note) = waiting.note {
+        return clone(note)
+    }
     let mut out = "the host holds this change for review"
     for i in 0u64 .. list.len(waiting.asks) {
         string.push(
@@ -2796,6 +2810,13 @@ fn outcome_line(
                 HELD,
             ),
         },
+        Ok(
+            MemberWaits(why),
+        ) => (
+            "held",
+            Some("\(why). It is not part of this decision and asks for its own after that"),
+            HELD,
+        ),
         Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why)), 1),
         Ok(MemberFailed(_, why)) => ("failed", Some(clone(why)), 1),
         Error(Client(e)) => match e {
@@ -3412,7 +3433,10 @@ fn deploy_members(
     } else {
         let node = platform.operator.node_status(client, platform.operator.wait_end(patience))
             ?=> |e| client_refusal(e)
-        if consent == Deploy || option.is_some(release.node) || option.is_some(release.place) {
+        if consent == Deploy
+            || consent == OneDecision
+            || option.is_some(release.node)
+            || option.is_some(release.place) {
             check_seats(client, release, plan, node, patience)?
         }
         option.is_some(node.enrolled)
@@ -3480,10 +3504,11 @@ fn follow_members(
             },
             object,
             scoped fn(_: platform.operator.Shown) -> bool waits {
-                given == Deploy
+                given == Deploy || given == OneDecision
             },
             waiting,
             patience,
+            given == OneDecision,
         )
             ?=> |e| client_refusal(e)
         for member in published.members {
@@ -3495,7 +3520,7 @@ fn follow_members(
         }
         match view published.saved {
             AlreadyInstalled(..) => {
-                if given == Deploy {
+                if given == Deploy || given == OneDecision {
                     serving_revision(
                         client,
                         plan,
@@ -3511,8 +3536,25 @@ fn follow_members(
             Revision(_) => (),
         }
         let mut settled: Settled = Unsettled
+        let mut held: Map[String, Waiting] = map.new()
         if let platform.operator.Revision(revision) = view published.saved {
-            if !list.is_empty(published.members) {
+            if given == OneDecision {
+                match gather_holds(
+                    client,
+                    catalog,
+                    release,
+                    revision,
+                    published.members,
+                    mut decided,
+                    send,
+                    patience,
+                )? {
+                    Some(take shown) => {
+                        held = take shown
+                    },
+                    None => continue,
+                }
+            } else if !list.is_empty(published.members) {
                 let last = view published.members[list.len(published.members) - 1]
                 if let Ok(MemberAwaitPlacement) = view last.outcome {
                     let request = option.unwrap(member_request(plan, last.name))
@@ -3535,7 +3577,20 @@ fn follow_members(
                             )?
                         }
                     }
-                    settled = settle_member(revision, last.name, request, given, send)
+                    let whole = platform.operator.revision_status(
+                        client,
+                        RevisionDigest(clone(revision)),
+                        platform.operator.wait_end(patience),
+                    )
+                        ?=> |e| client_refusal(e)
+                    settled = settle_member(
+                        revision,
+                        last.name,
+                        request,
+                        deployment_digest(whole),
+                        given,
+                        send,
+                    )
                     if let Accepted(named) = settled {
                         if named {
                             given = Blanket
@@ -3550,12 +3605,22 @@ fn follow_members(
                         continue
                     }
                 }
-                if given == Deploy {
-                    if let Ok(
-                        MemberInstalled(..) | MemberUnchanged(..) | MemberRetired,
-                    ) = view last.outcome {
-                        serving_revision(client, plan, revision, patience)?
-                    }
+            }
+            if (given == Deploy || given == OneDecision) && !list.is_empty(published.members) {
+                let done = list.all(
+                    published.members,
+                    scoped fn(member: platform.operator.PublishedMember) -> bool {
+                        if let Ok(
+                            MemberInstalled(..) | MemberUnchanged(..) | MemberRetired,
+                        ) = view member.outcome {
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                if done {
+                    serving_revision(client, plan, revision, patience)?
                 }
             }
         }
@@ -3571,16 +3636,18 @@ fn follow_members(
                     MemberRetired
                         | MemberHeld(_)
                         | MemberAwaitPlacement
+                        | MemberWaits(_)
                         | MemberNotStarted(_)
                         | MemberFailed(..),
                 )
                     | Error(_) => None,
             }
             let ours = map.contains(changed, member.name)
-            let (
-                line,
-                code,
-            ) = outcome_line(catalog, revision_hex, req, member, ours, settled, places)
+            let own = match map.get(held, member.name) {
+                Some(waiting) => Waits(clone(waiting)),
+                None => clone(settled),
+            }
+            let (line, code) = outcome_line(catalog, revision_hex, req, member, ours, own, places)
             string.push(mut out, line)
             if code != 0 && status != 1 {
                 status = code
@@ -3588,6 +3655,106 @@ fn follow_members(
         }
         return Ok((take out, status))
     }
+}
+
+/// Passes the holds that another hold of the same member follows and places what is already
+/// approved, and then gives `None`. When every member waits for the decision or cannot begin
+/// before it, gives what each held member shows for that one decision.
+fn gather_holds(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    revision: Bytes,
+    members: List[platform.operator.PublishedMember],
+    mut decided: Map[Bytes, String],
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    patience: platform.operator.Patience,
+) -> Result[Option[Map[String, Waiting]], PublishRefusal] waits {
+    let read = scoped fn() -> Result[platform.operator.RevisionStatus, PublishRefusal] waits {
+        Ok(
+            platform.operator.revision_status(
+                client,
+                RevisionDigest(clone(revision)),
+                platform.operator.wait_end(patience),
+            )
+                ?=> |e| client_refusal(e),
+        )
+    }
+    let status = read()?
+    let mut moved = false
+    for member in members {
+        let Some(
+            at,
+        ) = list.find(
+            status.members,
+            scoped fn(row: platform.operator.DeploymentReceipt) -> bool {
+                row.name == member.name
+            },
+        ) else {
+            continue
+        }
+        if let Ok(MemberAwaitPlacement) = view member.outcome {
+            place_registration(client, revision, at.request, patience)?
+            moved = true
+            continue
+        }
+        let Ok(MemberHeld(facts)) = view member.outcome else {
+            continue
+        }
+        if let RegistrationStage(held) = view facts.stage {
+            review_registration(
+                client,
+                catalog,
+                release,
+                revision,
+                at.request,
+                held,
+                send,
+                patience,
+            )?
+        }
+        if !at.passing {
+            continue
+        }
+        let stage = stage_label(facts.stage)
+        if map.get(decided, at.request) == Some(view stage) {
+            return Error((75, "the host still holds \(member.name) after its \(stage) step"))
+        }
+        if let Accepted(_) = settle_member(revision, member.name, at.request, None, Deploy, send) {
+            map.insert(mut decided, clone(at.request), take stage)
+            moved = true
+        }
+    }
+    if moved {
+        return Ok(None)
+    }
+    let status = read()?
+    let mut shown: Map[String, Waiting] = map.new()
+    let Some(digest) = deployment_digest(status) else {
+        return Ok(Some(take shown))
+    }
+    for member in members {
+        let Ok(MemberHeld(facts)) = view member.outcome else {
+            continue
+        }
+        for at in status.members {
+            if at.name == member.name && covered(at) {
+                let asks = decision_asks(facts)
+                map.insert(
+                    mut shown,
+                    clone(member.name),
+                    Waiting(
+                        member: clone(member.name),
+                        digest: clone(digest),
+                        stage: stage_label(facts.stage),
+                        note: Some(hold_note(facts, asks, at.placement)),
+                        asks: take asks,
+                    ),
+                )
+            }
+        }
+    }
+    Ok(Some(take shown))
 }
 
 fn root_identity(begin: Bytes) -> Option[(String, Bytes)] {
@@ -3811,7 +3978,7 @@ fn deploy_consent(
     }
     Ok(
         if bounds.require_approval {
-            Review
+            OneDecision
         } else {
             Deploy
         },

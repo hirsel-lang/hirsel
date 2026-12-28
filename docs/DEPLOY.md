@@ -66,14 +66,14 @@ hirsel status --group notes --context "$HIRSEL_CONTEXT" --ready
 
 The second command exits 0 when the group serves. In a Fleet, a new App goes to the controller node. Add `--node N` for another node and `--place P` for a certain place number. If the command is interrupted, run it again: it continues the release that the host saved. To be sure that it is the same request, give both runs one `--request-id` of 32 hexadecimal digits.
 
-To approve each release yourself, set `host.operator.require_approval=1` on the host. A deploy then exits 75 while the host holds a step, and prints two `next` commands with the operation ID, the plan digest and the revision filled in. Run the first and check the group, the stage and the grants. Then run the second to approve exactly that plan:
+To approve each release yourself, set `host.operator.require_approval=1` on the host. A deploy then builds the release, exits 75 before the installed App changes, and prints two `next` commands with the operation ID and the digest filled in. Run the first and check the groups, the grants and, for a new App in a Fleet, the node and Place. Then run the second to approve exactly that:
 
 ```sh
 hirsel op inspect "$OPERATION" --context "$HIRSEL_CONTEXT"
-hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST" --revision "$REVISION"
+hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST"
 ```
 
-Run the same `hirsel deploy` again to continue. With `--yes`, a deploy approves the held steps itself. To refuse a step, run `hirsel op decide "$OPERATION"` at a terminal without `--approve`. `hirsel op decide @FILE` does not accept the plan of a deployment from source. See [Submitting a release](spec/cli.md#submitting-a-release) and [Deciding a held deployment](spec/cli.md#deciding-a-held-deployment).
+The second command covers every member of the App and installs the release. If it is interrupted, run it again: the approval is saved on the host. An update that changes Place classes asks for them first and can ask once more after the build. With `--yes`, a deploy approves the release itself. To refuse it, run `hirsel op decide "$OPERATION"` at a terminal without `--approve`. `hirsel op decide @FILE` does not accept the plan of a deployment from source. See [Submitting a release](spec/cli.md#submitting-a-release) and [Deciding a held deployment](spec/cli.md#deciding-a-held-deployment).
 
 ## Check the live release
 

@@ -1792,9 +1792,13 @@ A pinned `hirsel deploy` uses the operator credential for the complete release.
 Creation, admission and registration are transitions of the same durable member
 request. The client follows each transition and submits the host's exact decision
 digest. The host checks approval authority, policy, content, trigger fates and the
-observed predecessor as before. Set `host.operator.require_approval=1` to request
-a separate decision at a hold. `--yes` supplies it with the same credential if
-authorized. `--plan` stops before saving the revision. The revision and member
+observed predecessor as before. With `host.operator.require_approval=1` the host
+holds each member of a deployment revision at its last step before the installed
+release changes: an update once it is prepared, and a first release at its
+registration. A member that asks for nothing new is held too. A member that an
+accepted parked release started is not. One
+[decision](cli.md#deciding-a-held-deployment) covers every held member. `--yes`
+supplies it with the same credential if authorized. `--plan` stops before saving the revision. The revision and member
 receipts survive interruption, including release job results. A retry sends only
 missing objects and follows the original operation through placement and readiness.
 The low-level publication modes below are also used by development tools.

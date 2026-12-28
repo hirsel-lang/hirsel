@@ -112,14 +112,14 @@ hirsel deploy . --context "$HIRSEL_CONTEXT" --plan
 hirsel deploy . --context "$HIRSEL_CONTEXT"
 ```
 
-The last command exits 75 when the host holds a step for your approval. It prints these two commands with the values filled in. Run the first, check what it shows, and run the second to approve exactly that plan:
+The last command exits 75 when the host holds the release for your approval. It prints these two commands with the values filled in. Run the first, check what it shows, and run the second to approve exactly that plan:
 
 ```sh
 hirsel op inspect "$OPERATION" --context "$HIRSEL_CONTEXT"
-hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST" --revision "$REVISION"
+hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST"
 ```
 
-Run the same `hirsel deploy` again after each approval. A first release stops three times, and at the last stop you also [choose its node](DEPLOY.md#review-and-apply-the-plan). Then read the operation back with `hirsel op get "$OPERATION" --context "$HIRSEL_CONTEXT" --wait`, which exits 0 when the release is installed.
+The second command installs the release. In a Fleet, the first one also shows the [node and Place](DEPLOY.md#review-and-apply-the-plan) of a new App. Then read the operation back with `hirsel op get "$OPERATION" --context "$HIRSEL_CONTEXT" --wait`, which exits 0 when the release is installed.
 
 ## Publish a library
 

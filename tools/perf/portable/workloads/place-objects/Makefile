@@ -68,7 +68,7 @@ if "the same command resumes" in (r.get("error") or {}).get("message",""):
 elif sys.argv[1]=="75" and r["outcome"]["kind"]=="AwaitDecision":
     m, = [m for m in r["result"]["members"] if m["state"]=="held"]
     if m["member"]!="hub": sys.exit("unexpected decision")
-    print(m["operation"], m["decision"], m["revision"])
+    print(m["operation"], m["decision"])
 else:
     sys.exit(str(r.get("error")))
 endef
@@ -140,9 +140,9 @@ inside:
 	            --set 'deploy.suffix.objects=*.objects.objects.test' --set deploy.listen.hub=127.0.0.1:18881 \
 	            --wait --json) >reply || rc=$$?
 	        if ((rc == 0)); then break; fi
-	        read -r op digest revision < <(python3 -c "$$decision" "$$rc")
+	        read -r op digest < <(python3 -c "$$decision" "$$rc")
 	        if [[ $$op == resume ]]; then continue; fi
-	        "$(HIRSEL)" op decide "$$op" --approve "$$digest" --revision "$$revision" --json >decision 2>review
+	        "$(HIRSEL)" op decide "$$op" --approve "$$digest" --json >decision 2>review
 	    done
 	    ((rc == 0))
 	    "$(HIRSEL)" status --group hub --ready --json >hub-status

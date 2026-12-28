@@ -96,6 +96,17 @@ fn deployment_named(
     match name {
         RevisionDigest(digest) => Ok(Some(clone(digest))),
         CurrentRevision(release) => deployment_get(h, h.t.deployment_heads, release),
+        RevisionOf(id) => {
+            let Some(member) = deployment_get(h, h.t.deployment_members, id)? else {
+                return Ok(None)
+            }
+            let digest = deployment_get(h, h.t.deployment_heads, member.app_key)?
+                ?=> |_| DeploymentUnknown
+            if !deployment_has(deployment_current(h, digest)?, id) {
+                return Error(DeploymentConflict("the deployment revision was superseded"))
+            }
+            Ok(Some(take digest))
+        },
     }
 }
 
@@ -1791,13 +1802,14 @@ fn deployment_allow(
     if !deployment_has(revision, id) {
         return Error(DeploymentConflict("the child belongs to a superseded deployment revision"))
     }
+    let later = decides_later(h, id, member.name, deployment_request(h, id)?)
     if approval || option.is_none(held_digest) {
-        deployment_turn_limit(h, revision, member, id)?
+        deployment_turn_limit(h, revision, member, id, later)?
         return Ok(None)
     }
     if let Some(review) = member.approval {
         if held_digest == Some(clone(review.digest)) {
-            deployment_turn_limit(h, revision, member, id)?
+            deployment_turn_limit(h, revision, member, id, later)?
             return Ok(Some(clone(review)))
         }
     }
@@ -1852,8 +1864,14 @@ fn deployment_turn_limit(
     revision: DeploymentRevision,
     member: DeploymentMemberRow,
     id: Bytes,
+    decides_later: bool,
 ) -> Result[(), DeploymentError] waits {
-    let blocked = deployment_blocked(h, revision, member)?
+    let mut blocked: List[operator.DeploymentDependency] = []
+    if decides_later {
+        let _ = install_waiting(h, revision, member.name, mut blocked)?
+    } else {
+        blocked = deployment_blocked(h, revision, member)?
+    }
     if list.len(blocked) != 0u64 {
         let v = vol_read(h, blocked[0u64].group)
         let why = match held_elsewhere(h, blocked[0u64].group) {
@@ -1926,11 +1944,15 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
             },
             None => MemberCold,
         }
+        let mut passing = false
         let (
             phase,
             held,
         ): (Option[operator.Phase], Option[Bytes]) = match deployment_request(h, id)? {
             Some(row) => {
+                if let Held(_) = row.status {
+                    passing = decides_later(h, id, member.name, Some(clone(row)))
+                }
                 let exact = if let Held(facts) = row.status {
                     Some(digest_of(plan_bytes(deploy_plan(
                         h,
@@ -1957,14 +1979,18 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
         } else {
             []
         }
-        let approved: Option[Bytes] = match member.approval {
-            Some(review) => Some(clone(review.digest)),
-            None => None,
+        let (approved, fates): (Option[Bytes], Option[places.Fates]) = match member.approval {
+            Some(review) => (Some(clone(review.digest)), Some(clone(review.fates))),
+            None => (None, None),
         }
+        let begun = option.is_some(phase)
         list.push(
             mut receipts,
             operator.DeploymentReceipt(
-                placement: if let Some(AwaitStorePhase(_)) = view phase {
+                placement: if let Some(
+                    AwaitStorePhase(_)
+                        | AwaitDecision(operator.Decision(stage: RegistrationStage(_), ..)),
+                ) = view phase {
                     pending_placement(h, id, member.name) ?=> |e| DeploymentStore(take e)
                 } else {
                     None
@@ -1983,6 +2009,9 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
                 job: clone(member.job_result),
                 dispatch_failure: clone(member.dispatch_failure),
                 node: member_node(h, id, member.name) ?=> |e| DeploymentStore(take e),
+                passing,
+                unbegun: !begun && !member.already_at,
+                approved_fates: take fates,
             ),
         )
     }

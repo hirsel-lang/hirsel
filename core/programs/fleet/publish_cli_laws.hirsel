@@ -158,6 +158,7 @@ fn settle_held(
         [9u8; 32],
         "web",
         plan.request,
+        None,
         consent,
         scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
             match ask {
@@ -630,6 +631,9 @@ fn model_receipt(name: String, stage: Stage) -> platform.operator.DeploymentRece
         job: None,
         node: None,
         dispatch_failure: None,
+        passing: false,
+        unbegun: false,
+        approved_fates: None,
     )
 }
 
@@ -2620,11 +2624,23 @@ type DeployHost: send {
 /// A host of a Fleet with one deployment. It holds each new member once and installs it when it is
 /// approved, so after the last approval the whole release is there already.
 fn serve_deploy_host(take incoming: Served[NetOp], take host: DeployHost) waits {
+    let mut held: Map[Bytes, ()] = map.new()
+    serve_asks(
+        take incoming,
+        scoped fn(ask: platform.operator.Ask) -> platform.operator.Answer waits {
+            deploy_host_answer(host, mut held, ask)
+        },
+    )
+}
+
+fn serve_asks(
+    take incoming: Served[NetOp],
+    answered: scoped fn(platform.operator.Ask) -> platform.operator.Answer waits,
+) waits {
     let mut port = take incoming
     let mut opened = 0u64
     let mut heard: Map[u64, Bytes] = map.new()
     let mut owed: Map[u64, Bytes] = map.new()
-    let mut held: Map[Bytes, ()] = map.new()
     while let Some(take next) = provide.next(mut port) {
         let mut call = take next
         let op = provide.net_op(call)
@@ -2644,7 +2660,7 @@ fn serve_deploy_host(take incoming: Served[NetOp], take host: DeployHost) waits 
                     PinnedAsk(_, _, inner),
                 ) = platform.operator.decode_ask(clone(list.slice(said, 4, list.len(said)))) {
                     let ask = option.unwrap(platform.operator.decode_ask(inner))
-                    let answer = deploy_host_answer(host, mut held, ask)
+                    let answer = answered(ask)
                     let body = option
                         .unwrap(platform.operator.encode_answer(
                         answer,
@@ -2720,6 +2736,263 @@ fn deploy_host_answer(
         )
     }
     ErrorAnswer(UnknownRequestClass, "unknown deployment revision")
+}
+
+fn pair_revision() -> Bytes {
+    [9u8; 32]
+}
+
+/// A host with one deployment: `api`, and `web` that depends on it. Both wait for a decision.
+type PairHost: send {
+    // Whether installing `api` changes the plan of `web`.
+    replans: bool,
+    // Whether the host already has the approvals and has installed `api`.
+    resumed: bool,
+    did: Sender[String],
+}
+
+type PairState {
+    phases: Map[String, Stage],
+    approved: Map[String, Bytes],
+    replanned: bool,
+}
+
+fn pair_request(name: String) -> Bytes {
+    if name == "api" {
+        [1u8; 16]
+    } else {
+        [2u8; 16]
+    }
+}
+
+fn pair_plan(s: PairState, name: String) -> platform.operator.DeployPlan {
+    let grant = if name == "api" {
+        "Clock"
+    } else if s.replanned {
+        "Fs"
+    } else {
+        "Net"
+    }
+    let mut plan = held_plan([clone(grant)], [])
+    plan.authority = platform.operator.CatalogStore(hi: 11, lo: 37)
+    plan.request = pair_request(name)
+    plan.subject.name = clone(name)
+    take plan
+}
+
+fn pair_at(s: PairState, name: String) -> Stage {
+    clone(option.unwrap(map.get(s.phases, name)))
+}
+
+fn pair_phase(s: PairState, name: String) -> platform.operator.Phase {
+    let stage = pair_at(s, name)
+    if stage == HeldStage {
+        AwaitDecision(clone(pair_plan(s, name).facts))
+    } else {
+        option.unwrap(clone(model_receipt(name, stage).phase))
+    }
+}
+
+fn pair_rows(s: PairState) -> List[platform.operator.DeploymentReceipt] {
+    let mut rows: List[platform.operator.DeploymentReceipt] = []
+    for name in ["api", "web"] {
+        let mut row = model_receipt(name, Unsent)
+        row.request = pair_request(name)
+        row.phase = Some(pair_phase(s, name))
+        if pair_at(s, name) == HeldStage {
+            row.held_digest = Some(platform.operator.deploy_plan_digest(pair_plan(s, name)))
+        }
+        if let Some(digest) = map.get(s.approved, name) {
+            row.approved_digest = Some(clone(digest))
+        }
+        if name == "web" && pair_at(s, "api") != InstalledStage {
+            row
+                .blocked = [
+                platform.operator.DeploymentDependency(
+                    group: "api",
+                    condition: platform.operator.DependencyStarted,
+                    optional: false,
+                ),
+            ]
+        }
+        list.push(mut rows, take row)
+    }
+    take rows
+}
+
+fn pair_answer(
+    host: PairHost,
+    mut s: PairState,
+    ask: platform.operator.Ask,
+) -> platform.operator.Answer waits {
+    let named = fn(id: Bytes) -> String {
+        if id == [1u8; 16] {
+            "api"
+        } else {
+            "web"
+        }
+    }
+    let state = fn(s: PairState, name: String) -> platform.operator.Answer {
+        StateAnswer(
+            pair_request(name),
+            Uid(1),
+            platform.launcher.Group(name: clone(name), incarnation: 1),
+            SourceInput([]),
+            pair_phase(s, name),
+        )
+    }
+    if let DeploymentStatusAsk(_) = ask {
+        return DeploymentStatusAnswer(pair_revision(), true, pair_rows(s))
+    }
+    if let StatusAsk(id) = ask {
+        return state(s, named(id))
+    }
+    if let PlanAsk(id) = ask {
+        let plan = pair_plan(s, named(id))
+        let digest = platform.operator.deploy_plan_digest(plan)
+        return PlanAnswer(take plan, take digest)
+    }
+    if let DeploymentDecideAsk(_, approvals) = ask {
+        for one in approvals {
+            if one.digest
+                != platform.operator.deploy_plan_digest(pair_plan(s, named(one.request))) {
+                return ErrorAnswer(ConflictClass, "the held plan changed")
+            }
+        }
+        for one in approvals {
+            map.insert(mut s.approved, named(one.request), clone(one.digest))
+        }
+        return DeploymentStatusAnswer(pair_revision(), true, pair_rows(s))
+    }
+    if let DecideAsk(id, digest, verdict) = ask {
+        let name = named(id)
+        if digest != platform.operator.deploy_plan_digest(pair_plan(s, name)) {
+            return ErrorAnswer(ConflictClass, "the held plan changed")
+        }
+        match verdict {
+            Refuse => {
+                map.insert(mut s.phases, clone(name), FailedStage)
+            },
+            Approve(_) => {
+                let early = name == "web" && pair_at(s, "api") != InstalledStage
+                let mut approved = false
+                if let Some(saved) = map.get(s.approved, name) {
+                    approved = saved == digest
+                }
+                if early || !approved {
+                    return ErrorAnswer(ConflictClass, "the member is not approved or not next")
+                }
+                map.insert(mut s.phases, clone(name), InstalledStage)
+                let _ = channel.send(host.did, clone(name))
+                s.replanned = s.replanned || host.replans
+            },
+        }
+        return state(s, name)
+    }
+    ErrorAnswer(UnknownRequestClass, "unknown request")
+}
+
+fn serve_pair(take incoming: Served[NetOp], take host: PairHost) waits {
+    let mut s = PairState(phases: map.new(), approved: map.new(), replanned: false)
+    for name in ["api", "web"] {
+        map.insert(mut s.phases, clone(name), HeldStage)
+    }
+    if host.resumed {
+        map.insert(mut s.phases, "api", InstalledStage)
+        let digest = platform.operator.deploy_plan_digest(pair_plan(s, "web"))
+        map.insert(mut s.approved, "web", take digest)
+    }
+    serve_asks(
+        take incoming,
+        scoped fn(ask: platform.operator.Ask) -> platform.operator.Answer waits {
+            pair_answer(host, mut s, ask)
+        },
+    )
+}
+
+/// oracle: docs/spec/cli.md, `op decide`. One decision is of every held member as it was shown.
+@test
+fn one_decision_takes_every_member_of_a_deployment_to_its_end(tasks: Tasks, c: Clock) waits {
+    for (
+        replans,
+        resumed,
+        verdict,
+        wanted,
+        installs,
+        state,
+    ) in [
+        (false, false, "approve", 0u8, "api web", "installed"),
+        // The approval was saved and `api` installed when the command was stopped.
+        (false, true, "resume", 0u8, "web", "installed"),
+        // `web` asks for more than was shown, so it waits for a decision of its own.
+        (true, false, "approve", HELD_AGAIN, "api", "undecided"),
+        (false, false, "stale", OPERATION_HELD, "", "undecided"),
+        (false, false, "refuse", 0u8, "", "failed"),
+        (false, false, "stale refusal", OPERATION_HELD, "", "undecided"),
+    ] {
+        let (network, take port) = provide.net(bytes 1048576)
+        let (did, done): (Sender[String], Receiver[String]) = channel.new(16)
+        let server = task.spawn(
+            tasks,
+            bytes 4194304,
+            take port,
+            PairHost(replans, resumed, did: take did),
+            serve_pair,
+        )
+        let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
+        let client = platform.operator.unix_client(network, "state", catalog, 1048576)
+        // The decision is made on `web`, and it covers `api` too.
+        let id = pair_request("web")
+        let before = result.unwrap(shown_operation(client, id, within(c, ASK_MS)))
+        let shown = region r {
+            let doc = result.unwrap(std.json.parse(r, clone(before)))
+            if !resumed {
+                let grant = option
+                    .unwrap(std.json.pointer(doc, "/deployment/held/api/facts/grants/added/0"))
+                assert(std.json.as_text(grant) == Some("Clock"))
+            }
+            clone(result.unwrap(std.json.text_field(doc, "plan_digest")))
+        }
+        let digest: Bytes = if string.starts_with(verdict, "stale") {
+            [3u8; 32]
+        } else if verdict == "resume" {
+            pair_revision()
+        } else {
+            result.unwrap(std.hex.decode_string(shown))
+        }
+        let status = if verdict == "refuse" || verdict == "stale refusal" {
+            match refuse_members(client, id, digest, c) {
+                Ok((_, held)) => {
+                    assert(!held)
+                    0u8
+                },
+                Error(why) => deployment_refusal(why).0,
+            }
+        } else {
+            let whole = option.unwrap(result.unwrap(deployment_of(client, id, within(c, ASK_MS))))
+            match approve_members(client, whole, digest, [], c) {
+                Ok(status) => status,
+                Error((status, _)) => status,
+            }
+        }
+        assert(status == wanted)
+        let now = option.unwrap(result.unwrap(deployment_of(client, id, within(c, ASK_MS))))
+        assert(deployment_state(now) == state)
+        if state == "failed" {
+            // A refusal ends every member, so none of them installs later.
+            for member in now.members {
+                assert(option.is_none(member.held_digest))
+            }
+        }
+        let _ = task.cancel_join(take server)
+        let mut order: List[String] = []
+        while let Ok(take name) = channel.try_receive(done) {
+            list.push(mut order, take name)
+        }
+        let mut words = ""
+        string.join(mut words, order, " ")
+        assert(words == installs)
+    }
 }
 
 /// The answer of `hirsel deploy` for a new App on such a host, and how often it saved a release.

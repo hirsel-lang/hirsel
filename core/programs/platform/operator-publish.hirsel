@@ -18,6 +18,8 @@ pub type MemberOutcome =
     | MemberRetired
     | MemberHeld(Decision)
     | MemberAwaitPlacement
+    // It cannot begin before other members are installed, and those wait for a decision.
+    | MemberWaits(String)
     | MemberNotStarted(String)
     | MemberFailed(Class, String)
 
@@ -697,6 +699,7 @@ fn publish_root(
     approve: scoped fn(Shown) -> bool waits,
     waiting: scoped fn(String) waits,
     patience: Patience,
+    others_held: bool,
 ) -> Result[MemberOutcome, PublishError] waits {
     let mut until = wait_end(patience)
     let mut told: Option[OpenStep] = None
@@ -723,7 +726,10 @@ fn publish_root(
             }
         }
         // Busy means the root's turn is not free yet, such as while a dependency becomes ready.
-        if let Error(Client(Refusal(BusyClass, _))) = outcome {
+        if let Error(Client(Refusal(BusyClass, why))) = view outcome {
+            if others_held && waits_for_members(client, root, until) {
+                return Ok(MemberWaits(clone(why)))
+            }
             if let At(clock, deadline) = until {
                 let next = host.mono_ns(clock) + TURN_RETRY_NS
                 if next < deadline {
@@ -758,6 +764,18 @@ fn publish_root(
         }
         return take outcome
     }
+}
+
+fn waits_for_members(client: OperatorClient, root: RootAsk, until: Until) -> bool waits {
+    let Ok(status) = revision_status(client, RevisionOf(clone(root.id)), until) else {
+        return false
+    }
+    list.any(
+        status.members,
+        scoped fn(member: DeploymentReceipt) -> bool {
+            member.request == root.id && !list.is_empty(member.blocked)
+        },
+    )
 }
 
 fn join_root(
@@ -851,6 +869,7 @@ fn root_step(
 /// still lacks. `object` supplies the bytes the host asks for. When the caller is placing a
 /// member, return at the store wait so it can submit the seat. Otherwise follow the host's placement.
 /// `waiting` hears the name of a member that waits for an admission slot of the host.
+/// `gather` goes on past a member that waits for a decision, so that one decision can cover all.
 pub fn publish_revision(
     client: OperatorClient,
     plan: DeploymentPlan,
@@ -860,6 +879,7 @@ pub fn publish_revision(
     approve: scoped fn(Shown) -> bool waits,
     waiting: scoped fn(String) waits,
     patience: Patience,
+    gather: bool,
 ) -> Result[PublishedRevision, ClientError] waits {
     let Some(mut order) = publish_order(plan, [], []) else {
         return Error(Exchange(Malformed))
@@ -869,6 +889,7 @@ pub fn publish_revision(
     let Revision(digest) = view saved else {
         return Ok(PublishedRevision(saved: take saved, members: take members))
     }
+    let mut held = false
     while !list.is_empty(order) {
         if option.is_some(plan.installation)
             && option.is_some(plan.previous)
@@ -881,7 +902,13 @@ pub fn publish_revision(
                 ?=> |_| Conflict("the installation order has a cycle")
         }
         let root = list.remove(mut order, 0)
-        let outcome = publish_root(client, root, placing, object, approve, waiting, patience)
+        let outcome = publish_root(client, root, placing, object, approve, waiting, patience, held)
+        let waits = if let Ok(MemberHeld(..) | MemberWaits(..)) = view outcome {
+            gather
+        } else {
+            false
+        }
+        held = held || waits
         let done = if let Ok(MemberInstalled(..))
             | Ok(MemberUnchanged(..))
             | Ok(MemberRetired) = view outcome {
@@ -890,7 +917,7 @@ pub fn publish_revision(
             false
         }
         list.push(mut members, PublishedMember(name: clone(root.name), outcome: take outcome))
-        if !done {
+        if !done && !waits {
             break
         }
     }
