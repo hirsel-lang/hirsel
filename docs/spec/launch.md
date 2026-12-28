@@ -2834,8 +2834,8 @@ the operator and holds no grant on `operator.sock`. The host binds a second list
 `STATE/fleet-link.sock` (socket node 0600), after it adopts the operator's, and the
 endpoint connects there. Before it starts a host, the launcher removes the socket node the
 last host left. A connection on this listener carries the operator socket's frames and
-codec, and the host answers node and registration reads, signed assignments, move orders and
-signed genesis fences on it. Every other
+codec, and the host answers node and registration reads, signed assignments, move orders,
+signed genesis fences and its own questions for the Fleet controller on it. Every other
 request, a `PinnedAsk` included, is answered `Error(Denied, …)` before the host acts on it,
 so nothing sent there deploys, backs up, takes a snapshot or reads a desk frame
 (RUNNER-SPEC §14.13). (`platform.link_asked`.)

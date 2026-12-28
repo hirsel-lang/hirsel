@@ -651,6 +651,13 @@ An operator deploys and rolls back an App on the controller's own host, wherever
 That host builds and approves the release, and the App's holder installs it with the ordinary
 deploy. A release of an App that this host serves asks nobody.
 
+Only the first host has the controller's socket. The Catalog of any other host keeps its question
+until the host's link fetches it with `HolderNeedAsk` and sends it to the controller as
+`HolderAsk`. The controller answers `HolderTold`, which the link hands over as `HolderToldAsk`. A
+question that got no answer in five seconds counts as unanswered, and the Catalog asks again. The
+controller takes such a question only about a Place that it names, and orders a release or a
+retirement only for the host that runs the App.
+
 - **Who holds the App.** When the release is built, the Catalog sends the controller
   `UpgradePlaceAsk` with the App's group and no record. `UpgradeHere` and `UpgradeUnplaced`
   continue the deploy on this host. For `UpgradeElsewhere(place, node)` the Catalog writes the
@@ -724,7 +731,9 @@ deploy. A release of an App that this host serves asks nobody.
   result, as members on one host do: a refused member does not change the others. A member that
   waits for an App on another host goes on when that App serves the selected activation or is
   parked at it, and otherwise says which host it waits for and why.
-- **Retiring.** The Catalog asks the controller to retire a Fleet App even when the App runs
+- **Retiring.** An operator retires an App with `hirsel host retire` on the first host or on the
+  host that runs the App. An installed App is retired the same way, unless its installation has an
+  open update of it. The Catalog asks the controller to retire a Fleet App even when the App runs
   on the controller's own host. It sets `retire` and names the request digest as the record. The
   controller orders the holder, which stops the App and removes it as its own operator would,
   and answers `PrepareRetired` once the App is gone. The controller then ends the Place but keeps
@@ -750,7 +759,9 @@ Laws `fleet_upgrade_ends_once_with_what_the_holder_reports`,
 `a_first_deploy_to_another_host_ends_once_with_its_answer`,
 `fleet_retired_app_keeps_its_store_and_is_not_placed_again`,
 `fleet_retirement_here_survives_a_later_drain`, `a_retirement_here_waits_for_the_controller`,
-`a_holder_retires_its_app_once` and `a_retirement_waits_for_the_host_that_runs_the_app`.
+`a_holder_retires_its_app_once`, `a_retirement_waits_for_the_host_that_runs_the_app`,
+`an_operator_retires_an_installed_app`, `a_joined_host_reaches_the_controller_over_its_link` and
+`fleet_app_retired_on_its_own_host_survives_a_drain`.
 
 ### The three stale-open races
 

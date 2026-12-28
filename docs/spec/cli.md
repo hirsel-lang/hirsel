@@ -844,7 +844,9 @@ retires one incarnation of a group. The command saves its request under
 `$XDG_STATE_HOME/hirsel/operations` (normally `~/.local/state/hirsel/operations`)
 before it sends it, and prints the operation ID to standard error. The record holds
 names, the store choice and the request bytes, never a key or a token. The host then
-holds the request with its plan, and the group keeps serving. `--plan` ends there.
+holds the request with its plan, and the group keeps serving. An installed App is retired the
+same way, and its installation keeps the name. While the installation has an open update of the
+App, the host refuses with `conflict` and names the installation. `--plan` ends there.
 Without it, the command shows the plan at a terminal and retires the group once
 NAME@INCARNATION is typed.
 

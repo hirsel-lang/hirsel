@@ -40,7 +40,7 @@ type RemoteStart {
 
 fn asks_controller(h: Host, name: String, g: GroupRow) -> bool {
     option.is_some(fleet_bucket(h))
-        && option.is_some(h.placement)
+        && (controller_is_remote(h) || option.is_some(h.placement))
         && !group_is_place(g)
         && name != CERTS_GROUP
 }
@@ -156,13 +156,76 @@ fn asks_for_holder(h: Host, name: String, row: RequestRow) -> bool waits {
     }
 }
 
-fn ask_controller(h: Host, request: Bytes, ask: operator.PlaceUpgrade) -> bool {
+/// How long a joined host's link has to bring the controller's answer.
+const LINK_ANSWER_NS: u64 = 5000000000u64
+
+/// A question for the controller of a joined host. Only the host's link reaches that controller.
+type HolderQuestion {
+    ask: operator.PlaceUpgrade,
+    until_ns: u64,
+    fetched: bool
+}
+
+fn controller_is_remote(h: Host) -> bool {
+    option.is_some(h.policy.fleet_listen) && option.is_some(h.node.enrolled)
+}
+
+fn ask_controller(mut h: Host, request: Bytes, ask: operator.PlaceUpgrade) -> bool waits {
+    if controller_is_remote(h) {
+        let mut placed = clone(ask)
+        if option.is_none(placed.place) {
+            if let Ok(known) = group_place(h, ask.group) {
+                placed.place = known
+            }
+        }
+        map.insert(
+            mut h.holder_questions,
+            clone(request),
+            HolderQuestion(
+                ask: take placed,
+                until_ns: int.saturating_add(h.observed_mono_ns, LINK_ANSWER_NS),
+                fetched: false,
+            ),
+        )
+        return true
+    }
     match view h.placement {
         Some(queue) => match channel.try_send(queue, HolderCall(clone(request), clone(ask))) {
             Ok(()) => true,
             Error(_) => false,
         },
         None => false,
+    }
+}
+
+/// The next question that the link takes to the controller.
+fn link_question(mut h: Host) -> Option[(Bytes, operator.PlaceUpgrade)] {
+    let mut next: Option[Bytes] = None
+    for (request, question) in h.holder_questions {
+        if !question.fetched {
+            next = Some(clone(request))
+            break
+        }
+    }
+    let request = next?
+    let mut question = map.remove(mut h.holder_questions, request)?
+    question.fetched = true
+    let ask = clone(question.ask)
+    map.insert(mut h.holder_questions, clone(request), take question)
+    Some((take request, take ask))
+}
+
+/// Ends each question that the link brought no answer to. The Catalog may ask it again.
+fn lapse_questions(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    let mut lapsed: List[Bytes] = list.new()
+    for (request, question) in h.holder_questions {
+        if question.until_ns <= now.mono_ns {
+            list.push(mut lapsed, clone(request))
+        }
+    }
+    for request in lapsed {
+        let _ = map.remove(mut h.holder_questions, request)
+        holder_told(mut h, request, None, now, mut out)
     }
 }
 
@@ -184,7 +247,7 @@ fn find_holder(
         record: None,
         retire: None,
     )
-    if !ask_controller(h, request, ask) {
+    if !ask_controller(mut h, request, ask) {
         list.push(mut out, Release(a))
         fail_request(mut h, request, BusyClass, "the Fleet controller queue is unavailable")
         return
@@ -447,7 +510,7 @@ fn ask_remote(mut h: Host) waits {
                 record,
                 retire,
             )
-            next.asked = ask_controller(h, request, ask)
+            next.asked = ask_controller(mut h, request, ask)
         }
         map.insert(mut h.remote_waits, clone(request), take next)
     }
@@ -459,6 +522,9 @@ fn remote_timer(h: Host, mono: Option[u64]) -> Option[u64] {
         if !wait.asked {
             soonest = min_mono(soonest, Some(wait.next_ns))
         }
+    }
+    for (_, question) in h.holder_questions {
+        soonest = min_mono(soonest, Some(question.until_ns))
     }
     soonest
 }
