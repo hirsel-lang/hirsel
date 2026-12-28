@@ -11,7 +11,7 @@
 
 typedef struct { const char *name; size_t length; } View;
 typedef uint64_t (*Entry)(void);
-typedef struct { uint64_t size; uint8_t digest[32], key[32], raw[8192]; } Frame;
+typedef struct { uint64_t size; uint8_t digest[32], key[32], raw[65536]; } Frame;
 
 extern uint64_t hirsel_pack_open_pool(View);
 extern long hirsel_core_pool_admit(uint64_t, const void *, size_t, const void *, void *);
