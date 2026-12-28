@@ -171,3 +171,149 @@ fn corrupt_slab_payload_and_descriptor_refetch_tiered_packs(root: Dir, tasks: Ta
     }
     result.unwrap(std.dir.remove_all(root, name))
 }
+
+fn stack_remote(tasks: Tasks, sim: s3.bucket.Bucket, at: String, seed: u64) -> s3.Client waits {
+    let key = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    result
+        .unwrap(s3.start_simulated(
+        sim.endpoint,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: clone(at),
+            style: Virtual,
+        ),
+        std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+        sim.time,
+        provide.random(seed),
+        store.remote_lanes(),
+        std.clock.deadline_after_ms(host.mono_ns(sim.time), 30000),
+    ))
+}
+
+fn stack_op(mut db: store.Db, tables: store.ChaosTables, mut raw: String, op: u64) waits {
+    if op != 0 {
+        remote_invoke(mut raw, op)
+    }
+    let line = match store.remote_step(mut db, tables, op) {
+        Ok(take text) => take text,
+        Error(why) => fail(store.remote_error(why)),
+    }
+    if op != 0 {
+        let _ = result.unwrap(remote_ack(mut raw, line))
+    }
+}
+
+fn stack_cold(h: store.RemoteHost, take client: s3.Client) -> String waits {
+    let mut db = match store.remote_open(h, take client, false) {
+        Ok(take opened) => take opened,
+        Error(why) => fail(store.remote_error(why)),
+    }
+    let tables = store.chaos_schema(mut db, false)
+    let image = store.chaos_image(db, tables)
+    result.unwrap(store.close(take db))
+    take image
+}
+
+fn stack_listing(tasks: Tasks, sim: s3.bucket.Bucket, at: String, seed: u64) -> String waits {
+    let mut client = stack_remote(tasks, sim, at, seed)
+    let mut text = string.new()
+    for (key, size) in result.unwrap(store.remote_keys(mut client)) {
+        string.push(mut text, "OBJECT \(key) \(size)\n")
+    }
+    take text
+}
+
+@test
+fn live_steps_restore_fork_and_reclaim_over_the_simulator(root: Dir, tasks: Tasks) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let scratch = result.unwrap(std.dir.create_temp(root, mut name))
+    let (clock, _hand) = provide.clock(0, 1000)
+    let sim = s3.bucket.start(tasks, clock, s3.bucket.spec(29))
+    let h = store.RemoteHost(tasks, clock: sim.time, random: provide.random(91), scratch)
+    let mut db = result.unwrap(store.remote_open(h, stack_remote(tasks, sim, "live/", 1), true))
+    let tables = store.chaos_schema(mut db, true)
+    let mut raw = "{\"event\":\"base\",\"version\":\(store.version(store.snapshot(db)))}\n"
+    for op in [1u64, 2u64, 0u64, 3u64] {
+        stack_op(mut db, tables, mut raw, op)
+    }
+    let first = store.chaos_image(db, tables)
+    let _ = result.unwrap(remote_check(mut raw, first))
+    let point = result.unwrap(remote_head(first))
+    stack_op(mut db, tables, mut raw, 4)
+    result.unwrap(store.close(take db))
+    match store.remote_restore(
+        h,
+        stack_remote(tasks, sim, "live/", 2),
+        stack_remote(tasks, sim, "past/", 3),
+        point,
+    ) {
+        Ok(version) => assert(version == point),
+        Error(why) => fail(store.remote_deploy_error(why)),
+    }
+    assert(stack_cold(h, stack_remote(tasks, sim, "past/", 4)) == first)
+    if let Error(
+        why,
+    ) = store.remote_fork(
+        h,
+        stack_remote(tasks, sim, "live/", 5),
+        stack_remote(tasks, sim, "fork/", 6),
+    ) {
+        fail(store.remote_deploy_error(why))
+    }
+    let fork_image = stack_cold(h, stack_remote(tasks, sim, "fork/", 7))
+    let _ = result.unwrap(check(raw, fork_image))
+    let held = stack_listing(tasks, sim, "live/", 8)
+    let mut again = result.unwrap(store.remote_open(h, stack_remote(tasks, sim, "live/", 9), false))
+    let handles = store.chaos_schema(mut again, false)
+    for op in [5u64, 6u64, 7u64, 8u64, 0u64, 9u64, 10u64, 11u64, 12u64, 0u64] {
+        stack_op(mut again, handles, mut raw, op)
+    }
+    let plan = result.unwrap(store.remote_reclaim(mut again))
+    result.unwrap(store.close(take again))
+    let _ = result.unwrap(remote_retired(held, plan, stack_listing(tasks, sim, "live/", 10)))
+    let _ = result.unwrap(check(raw, stack_cold(h, stack_remote(tasks, sim, "live/", 11))))
+    assert(stack_cold(h, stack_remote(tasks, sim, "fork/", 12)) == fork_image)
+    let mut broom = stack_remote(tasks, sim, "live/", 13)
+    let (objects, _) = result.unwrap(store.remote_sweep(mut broom))
+    drop(take broom)
+    assert(objects > 0 && stack_listing(tasks, sim, "live/", 14) == "")
+    assert(stack_cold(h, stack_remote(tasks, sim, "fork/", 15)) == fork_image)
+    let _ = s3.bucket.finish(take sim)
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn live_takeover_fences_the_writer_and_the_follower_catches_up(root: Dir, tasks: Tasks) waits {
+    let (clock, _hand) = provide.clock(0, 1000)
+    let sim = s3.bucket.start(tasks, clock, s3.bucket.spec(31))
+    let h = store.RemoteHost(tasks, clock: sim.time, random: provide.random(92), scratch: root)
+    let mut old = result.unwrap(store.remote_open(h, stack_remote(tasks, sim, "live/", 3), true))
+    let tables = store.chaos_schema(mut old, true)
+    let mut raw = "{\"event\":\"base\",\"version\":\(store.version(store.snapshot(old)))}\n"
+    stack_op(mut old, tables, mut raw, 1)
+    let mut mirror = match store.remote_mirror(h, stack_remote(tasks, sim, "live/", 4)) {
+        Ok(take opened) => take opened,
+        Error(why) => fail(store.remote_error(why)),
+    }
+    let _ = result
+        .unwrap(remote_check(mut raw, result.unwrap(store.remote_mirror_image(h, mut mirror))))
+    let mut heir = result.unwrap(store.remote_open(h, stack_remote(tasks, sim, "live/", 5), false))
+    assert(result.unwrap(store.claim_of(heir)).epoch > result.unwrap(store.claim_of(old)).epoch)
+    let handles = store.chaos_schema(mut heir, false)
+    stack_op(mut heir, handles, mut raw, 2)
+    remote_invoke(mut raw, 3)
+    assert(result.is_err(store.remote_step(mut old, tables, 3)))
+    stack_crash(take old)
+    stack_op(mut heir, handles, mut raw, 0)
+    stack_op(mut heir, handles, mut raw, 4)
+    let live = store.chaos_image(heir, handles)
+    let _ = result.unwrap(check(raw, live))
+    assert(result.unwrap(store.remote_mirror_image(h, mut mirror)) == live)
+    result.unwrap(store.remote_mirror_close(take mirror))
+    result.unwrap(store.close(take heir))
+    let _ = s3.bucket.finish(take sim)
+}

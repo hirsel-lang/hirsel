@@ -1,0 +1,772 @@
+// Store processes of the live S3 suite. Every step takes its client from the
+// caller, so the stack laws run the same steps over the simulator.
+const REMOTE_OP_MS: u64 = 30000
+
+pub type RemoteHost {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    scratch: Dir
+}
+
+pub type RemoteMirror {
+    service: FollowerService,
+    follower: Follower,
+    reader: Reader,
+    tables: ChaosTables
+}
+
+type BulkTables {
+    small: Table[u64, Bytes],
+    large: Blobs[u64]
+}
+
+type BulkTx {
+    tables: BulkTables,
+    key: u64,
+    width: u64
+}
+
+pub fn remote_lanes() -> s3.LaneConfig {
+    s3.LaneConfig(requested_lanes: 4, lane_bytes: 1048576)
+}
+
+fn remote_reason(why: s3.Reason) -> String {
+    match why {
+        Status(code, name) => "status-\(code)-\(string.lossy_utf8(name))",
+        Net(_) => "net",
+        Http(_) => "http",
+        CredentialRefresh(_) => "credential",
+        Source(_) => "source",
+        Malformed => "malformed",
+        Deadline => "deadline",
+        Cancelled => "cancelled",
+        Lanes => "lanes",
+    }
+}
+
+pub fn remote_s3_error(e: s3.Error) -> String {
+    match e {
+        Fatal(why) => "fatal-\(remote_reason(why))",
+        Retriable(why) => "retriable-\(remote_reason(why))",
+        Uncertain(why) => "uncertain-\(remote_reason(why))",
+        TooLarge => "too-large",
+        NotFound => "s3-not-found",
+        Precondition => "precondition",
+    }
+}
+
+pub fn remote_error(e: Error) -> String {
+    if let Remote(why) = e {
+        return remote_s3_error(why)
+    }
+    if let Fenced(epoch) = e {
+        return "fenced-\(epoch)"
+    }
+    if let Superseded(claim, _, _) = e {
+        return "superseded-\(claim.epoch)"
+    }
+    if let Corrupt(fault) = e {
+        return "corrupt-\(fault.file)"
+    }
+    if let Undecided = e {
+        return "undecided"
+    }
+    if let Lost = e {
+        return "lost"
+    }
+    if let Full(_) = e {
+        return "full"
+    }
+    if let Behind(_) = e {
+        return "behind"
+    }
+    if let Reclaimed(_) = e {
+        return "reclaimed"
+    }
+    if let Missing(name) = e {
+        return "missing-\(name)"
+    }
+    "store"
+}
+
+pub fn remote_deploy_error(e: DeployError) -> String {
+    if let Store(why) = e {
+        return remote_error(why)
+    }
+    if let Scratch(why) = e {
+        return "scratch-\(remote_error(why))"
+    }
+    "deploy"
+}
+
+pub fn remote_open(h: RemoteHost, take client: s3.Client, create: bool) -> Result[Db, Error] waits {
+    let mut o = writer_opening(Bucket(Lanes(remote_lanes())), 2147483648, default_settings())
+    o.settings.create = Some(create)
+    o.settings.retained_checkpoints = Some(1)
+    o.claim_auth = Some(ClaimAuth(attempt: store.fresh_attempt(h.random), mode: Adopt(None)))
+    match open_authority(
+        h.tasks,
+        object_authority(take client, "bucket", REMOTE_OP_MS),
+        h.clock,
+        h.random,
+        o,
+    ) {
+        Ok(take db) => Ok(take db),
+        Error(Refusal(error: take why, ..)) => Error(take why),
+    }
+}
+
+/// One served byte: 0 installs a cut, any other byte commits that operation.
+/// The reply names only durable work.
+pub fn remote_step(mut db: Db, tables: ChaosTables, op: u64) -> Result[String, Error] waits {
+    if op == 0 {
+        let cut = checkpoint(mut db)?
+        durable(mut db, cut)?
+        return Ok("CUT")
+    }
+    let (at, left, right) = chaos_commit(mut db, tables, op)?
+    Ok("ACK \(at) \(op) \(left) \(right)")
+}
+
+pub fn remote_mirror(h: RemoteHost, take client: s3.Client) -> Result[RemoteMirror, Error] waits {
+    let mut input = writer_opening(Bucket(Lanes(remote_lanes())), 402653184, default_settings())
+    input.settings.cache_bytes = Some(67108864)
+    let plan = result.unwrap(follower_plan(Bucket(Lanes(remote_lanes())), input))
+    let service = follower_service(h.tasks, option.unwrap(service_bytes([clone(plan)])))?
+    let slot = follower_slot(follower_owner(service)?, plan)?
+    let mut source = followers()
+    let mirror = follower(
+        mut source,
+        take slot,
+        object_authority(take client, "bucket", REMOTE_OP_MS),
+        h.clock,
+        None,
+    )?
+    let mut decl = declare_follower(mirror)
+    let tables = chaos_declare(mut decl)
+    seal_follower(mirror, take decl)?
+    let rd = follower_reader(mirror, 34471936)?
+    Ok(RemoteMirror(service: take service, follower: take mirror, reader: take rd, tables))
+}
+
+pub fn remote_mirror_image(h: RemoteHost, mut m: RemoteMirror) -> Result[String, Error] waits {
+    let due = std.clock.deadline_after_ms(host.mono_ns(h.clock), 60000)
+    let snap = fresh(mut m.follower, due)?
+    Ok(chaos_render(m.reader, snap, m.tables))
+}
+
+pub fn remote_mirror_close(take m: RemoteMirror) -> Result[(), Error] waits {
+    let RemoteMirror(service: take service, follower: take mirror, reader: take rd, ..) = take m
+    drop(take rd)
+    drop(take mirror)
+    close_follower_service(take service)
+}
+
+fn remote_scratch(h: RemoteHost) -> Dir waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    result.unwrap(std.dir.create_temp(h.scratch, mut name))
+}
+
+fn remote_capture(
+    h: RemoteHost,
+    take client: s3.Client,
+) -> Result[(Dir, StoreId), DeployError] waits {
+    let mut db = remote_open(h, take client, false) ?=> Store
+    let id = identity(db)
+    let target = remote_scratch(h)
+    let mut attempt: Bytes = list.with_capacity(16)
+    host.random(h.random, mut attempt)
+    let job = begin_backup(mut db, target, clone(attempt))?
+    let _ = export_copy(take job)?
+    release_export(mut db, attempt)
+    close(take db) ?=> Store
+    Ok((target, id))
+}
+
+fn remote_restore_opening() -> Opening {
+    let mut settings = default_settings()
+    settings.create = Some(true)
+    writer_opening(Directory, 2147483648, settings)
+}
+
+pub fn remote_fork(
+    h: RemoteHost,
+    take parent: s3.Client,
+    take child: s3.Client,
+) -> Result[u64, DeployError] waits {
+    let names = RestoreNamespaces(source_place: Some(s3.bucket_config(parent)), host_stream: None)
+    let (capture, id) = remote_capture(h, take parent)?
+    let mut source: RestoreSource = StampedBackup(capture)
+    let RestorePresent(point) = plan_restore(mut source, Latest)? else {
+        return Error(Store(NotFound))
+    }
+    let at = point.version
+    let plan = ForkRestorePlan(
+        point,
+        child: fork_restore_identity(h.random, id) ?=> Store,
+        attempt: restore_attempt(h.random),
+    )
+    let scratch = remote_scratch(h)
+    let _ = prepare_bucket_fork(
+        h.tasks,
+        Some(take source),
+        scratch,
+        h.clock,
+        h.random,
+        remote_restore_opening(),
+        plan,
+        ForkRestoreBytes(capture: 268435456, reseal: 268435456),
+        None,
+        plain_restore_release,
+    )?
+    let mut destination = take child
+    let receipt = found_bucket_restore(
+        h.tasks,
+        None,
+        mut destination,
+        "bucket",
+        names,
+        scratch,
+        h.clock,
+        h.random,
+        remote_restore_opening(),
+        plan,
+        ForkRestoreBytes(capture: 0, reseal: 268435456),
+        None,
+        REMOTE_OP_MS,
+        plain_restore_release,
+    )?
+    let _ = verify_restored_bucket(mut destination, receipt, None, REMOTE_OP_MS) ?=> Store
+    Ok(at)
+}
+
+pub fn remote_restore(
+    h: RemoteHost,
+    take parent: s3.Client,
+    take child: s3.Client,
+    at: u64,
+) -> Result[u64, DeployError] waits {
+    let names = RestoreNamespaces(source_place: Some(s3.bucket_config(parent)), host_stream: None)
+    let (capture, _) = remote_capture(h, take parent)?
+    let mut destination = take child
+    let done = restore_to_bucket(
+        h.tasks,
+        StampedBackup(capture),
+        mut destination,
+        "bucket",
+        names,
+        remote_scratch(h),
+        h.clock,
+        h.random,
+        remote_restore_opening(),
+        Version(0, at),
+        restore_attempt(h.random),
+        REMOTE_OP_MS,
+        plain_restore_release,
+    )?
+    Ok(done.point.version)
+}
+
+pub fn remote_reclaim(mut db: Db) -> Result[String, Error] waits {
+    let plan = reclaim_preview(mut db, 4096)?
+    let mut text = string.new()
+    for item in plan.items {
+        string.push(mut text, "PLAN \(item.key) \(item.size)\n")
+    }
+    let done = match reclaim_purge(mut db, plan) {
+        Ok(report) => report,
+        Error(Store(take why)) => return Error(take why),
+        Error(
+            ToolVersionMismatch(..) | FormatVersionMismatch(..) | StoreMismatch,
+        ) => return Error(Foreign),
+    }
+    string.push(
+        mut text, "PURGED \(done.deleted) \(done.aborted) \(done.skipped) \(done.freed_bytes)\n",
+    )
+    Ok(take text)
+}
+
+pub fn remote_keys(mut client: s3.Client) -> Result[List[(String, u64)], s3.Error] waits {
+    let mut out: List[(String, u64)] = []
+    let mut after = ""
+    loop forever {
+        let mut rows: List[s3.Entry] = list.with_capacity(1000)
+        let due = s3.deadline_after_ms(client, REMOTE_OP_MS)
+        let page = s3.list(mut client, mut rows, "", after, 1000, due)?
+        for row in rows {
+            let mut key = string.new()
+            s3.push_key(mut key, row.key)
+            list.push(mut out, (take key, row.size))
+        }
+        if !page.truncated {
+            return Ok(take out)
+        }
+        after = ""
+        s3.push_key(mut after, page.after)
+    }
+}
+
+/// Aborts every pending upload and erases every object under the client's
+/// prefix. Returns only after a listing of both came back empty.
+pub fn remote_sweep(mut client: s3.Client) -> Result[(u64, u64), s3.Error] waits {
+    let mut objects = 0u64
+    let mut uploads = 0u64
+    for _ in 0u64 .. 64 {
+        let mut held: List[s3.Upload] = list.with_capacity(1000)
+        let due = s3.deadline_after_ms(client, REMOTE_OP_MS)
+        let more = s3.pending_uploads(mut client, mut held, "", due)?
+        let rows = remote_keys(mut client)?
+        if !more && list.is_empty(held) && list.is_empty(rows) {
+            return Ok((objects, uploads))
+        }
+        for take upload in take held {
+            let until = s3.deadline_after_ms(client, REMOTE_OP_MS)
+            s3.abort(mut client, take upload, until)?
+            uploads += 1
+        }
+        for (key, _) in rows {
+            let until = s3.deadline_after_ms(client, REMOTE_OP_MS)
+            s3.erase(mut client, key, until)?
+            objects += 1
+        }
+    }
+    Error(TooLarge)
+}
+
+pub fn remote_lincheck(c: Clock, take a: s3.Client, take b: s3.Client) waits {
+    let mut left = take a
+    let mut right = take b
+    provider_lincheck(c, mut left, mut right)
+}
+
+fn bulk_chunk(key: u64, part: u64, width: u64) -> Bytes {
+    let mut rng = std.rand.new(key * 65536 + part, width)
+    let mut raw: Bytes = list.with_capacity(width)
+    for _ in 0u64 .. width / 8 {
+        list.put_word_le(mut raw, std.rand.next(mut rng))
+    }
+    take raw
+}
+
+fn bulk_body(mut tx: Tx, job: BulkTx) -> Result[(), Error] {
+    if job.width == 4096 {
+        for part in 0u64 .. 256 {
+            put(mut tx, job.tables.small, job.key * 256 + part, bulk_chunk(job.key, part, 4096))?
+        }
+        return Ok(())
+    }
+    let blobs = view job.tables.large
+    let upload = blob_begin(mut tx, blobs)?
+    for part in 0u64 .. 1048576 / job.width {
+        let _ = blob_append(mut tx, blobs, upload, bulk_chunk(job.key, part, job.width))?
+    }
+    let _ = blob_attach(mut tx, blobs, job.key, upload)?
+    Ok(())
+}
+
+fn bulk_schema(mut db: Db, create: bool) -> Result[BulkTables, Error] waits {
+    let mut decl = declare(
+        db,
+        if create {
+            Migrate
+        } else {
+            Open
+        },
+    )?
+    let rows = declare_table_with(mut decl, "small", std.codec.key_u64(), std.codec.of_bytes())?
+    let small = finish(mut decl, take rows)?
+    let large = declare_blobs(
+        mut decl,
+        "large",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 65536, max: 1048576),
+    )?
+    let sealed = seal(mut db, take decl)?
+    durable(mut db, sealed)?
+    if create {
+        let entries = catalog_entries(reader(db)?, snapshot(db))?
+        for entry in entries {
+            if entry.name == "small" || entry.name == "large" {
+                set_residency(mut db, entry.id, Tiered(compress: false))?
+            }
+        }
+    }
+    Ok(BulkTables(small: take small, large: take large))
+}
+
+fn remote_us(c: Clock, since: u64) -> u64 {
+    (host.mono_ns(c) - since) / 1000
+}
+
+// Nearest-rank percentile of an ascending list.
+fn remote_rank(xs: List[u64], percent: u64) -> u64 {
+    xs[(list.len(xs) * percent + 99) / 100 - 1]
+}
+
+fn remote_sample(kind: String, take samples: List[u64]) -> String {
+    let mut xs = take samples
+    list.sort_ordered(mut xs)
+    let n = list.len(xs)
+    "SAMPLE \(kind) \(n) \(remote_rank(xs, 50)) \(remote_rank(xs, 99)) \(xs[n - 1])\n"
+}
+
+fn pack_bytes(rows: List[(String, u64)]) -> (u64, String) {
+    let mut total = 0u64
+    let mut largest = 0u64
+    let mut name = ""
+    for (key, size) in rows {
+        if string.starts_with(key, "p-") {
+            total += size
+            if size > largest {
+                largest = size
+                name = clone(key)
+            }
+        }
+    }
+    (total, take name)
+}
+
+// 4 KiB rows commit in one journal PUT per MiB. 64 KiB blob chunks each need
+// their own direct pack first, so both widths are timed.
+fn remote_bulk(
+    h: RemoteHost,
+    take client: s3.Client,
+    take observer: s3.Client,
+) -> Result[String, Error] waits {
+    let mut seen = take observer
+    let mut db = remote_open(h, take client, true)?
+    let tables = bulk_schema(mut db, true)?
+    let mut text = string.new()
+    let mut commits: List[u64] = []
+    for round in 0u64 .. 4 {
+        let width = if round % 2 == 0 {
+            4096u64
+        } else {
+            65536u64
+        }
+        let flush = host.mono_ns(h.clock)
+        let mut last: Option[Ticket] = None
+        for key in round * 16 .. round * 16 + 16 {
+            let from = host.mono_ns(h.clock)
+            let job = BulkTx(tables: clone(tables), key, width)
+            let Committed(done) = run(mut db, Some(1000000000), copy_env(job), bulk_body)? else {
+                return Error(Missing("bulk transaction"))
+            }
+            if round == 3 {
+                durable(mut db, done.ticket)?
+                list.push(mut commits, remote_us(h.clock, from))
+            }
+            last = Some(done.ticket)
+        }
+        durable(mut db, option.unwrap(last))?
+        let flushed = remote_us(h.clock, flush)
+        let (before, _) = pack_bytes(remote_keys(mut seen) ?=> Remote)
+        let cut = host.mono_ns(h.clock)
+        let ticket = checkpoint(mut db)?
+        durable(mut db, ticket)?
+        let installed = remote_us(h.clock, cut)
+        let (after, _) = pack_bytes(remote_keys(mut seen) ?=> Remote)
+        string.push(
+            mut text, "FLUSH \(width) 16777216 \(flushed)\nCUT \(width) \(after - before) \(installed)\n",
+        )
+    }
+    string.push(mut text, remote_sample("commit-1MiB", take commits))
+    close(take db)?
+    Ok(take text)
+}
+
+// Reads one chunk per 128 KiB of packed data, so each Store read misses the
+// tile cache of this new process.
+fn remote_chunks(
+    h: RemoteHost,
+    db: Db,
+    tables: BulkTables,
+    first: u64,
+    width: u64,
+) -> Result[List[u64], Error] waits {
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    let mut samples: List[u64] = []
+    let stride = 131072 / width
+    for round in 0u64 .. 2 {
+        let base = first + round * 32
+        for key in base .. base + 16 {
+            let info = if width == 4096 {
+                None
+            } else {
+                blob_info(rd, snap, tables.large, key)?
+            }
+            for step in 0u64 .. 8 {
+                let part = step * stride
+                let from = host.mono_ns(h.clock)
+                let chunk = match info {
+                    Some(found) => blob_read(rd, snap, tables.large, found, part)?,
+                    None => get(rd, snap, tables.small, key * 256 + part)?,
+                }
+                list.push(mut samples, remote_us(h.clock, from))
+                if chunk != Some(bulk_chunk(key, part, width)) {
+                    return Error(Missing("bulk chunk"))
+                }
+            }
+        }
+    }
+    Ok(take samples)
+}
+
+fn remote_ranges(
+    h: RemoteHost,
+    mut client: s3.Client,
+    key: String,
+    size: u64,
+    width: u64,
+) -> Result[List[u64], s3.Error] waits {
+    let mut seed: Bytes = list.with_capacity(16)
+    host.random(h.random, mut seed)
+    let mut rng = std.rand.new(list.word_le(seed, 0), list.word_le(seed, 8))
+    let mut samples: List[u64] = []
+    let mut buffer: Bytes = list.with_capacity(width)
+    for _ in 0u64 .. 400 {
+        list.clear(mut buffer)
+        let lo = std.rand.below(mut rng, size - width)
+        let due = s3.deadline_after_ms(client, REMOTE_OP_MS)
+        let from = host.mono_ns(h.clock)
+        let (
+            reply,
+            take body,
+        ) = s3.fetch_range(
+            mut client,
+            s3.GetRange(
+                key: clone(key),
+                lo,
+                hi: lo + width,
+                revision: Latest,
+                buffer: take buffer,
+                deadline: due,
+            ),
+        )
+        list.push(mut samples, remote_us(h.clock, from))
+        let _ = reply?
+        if list.len(body) != width {
+            return Error(TooLarge)
+        }
+        buffer = take body
+    }
+    Ok(take samples)
+}
+
+fn remote_cold(
+    h: RemoteHost,
+    take client: s3.Client,
+    take observer: s3.Client,
+) -> Result[String, Error] waits {
+    let mut raw = take observer
+    let mut db = remote_open(h, take client, false)?
+    let tables = bulk_schema(mut db, false)?
+    let mut text = string.new()
+    string.push(mut text, remote_sample("store-4KiB", remote_chunks(h, db, tables, 0, 4096)?))
+    string.push(mut text, remote_sample("store-64KiB", remote_chunks(h, db, tables, 16, 65536)?))
+    close(take db)?
+    let rows = remote_keys(mut raw) ?=> Remote
+    let (_, name) = pack_bytes(rows)
+    let mut size = 0u64
+    for (key, bytes1) in rows {
+        if key == name {
+            size = bytes1
+        }
+    }
+    if size <= 65536 {
+        return Error(Missing("bulk pack"))
+    }
+    for (kind, width) in [("range-4KiB", 4096u64), ("range-64KiB", 65536u64)] {
+        string.push(
+            mut text,
+            remote_sample(kind, remote_ranges(h, mut raw, name, size, width) ?=> Remote),
+        )
+    }
+    Ok(take text)
+}
+
+fn remote_say(out: Stdout, line: String) waits {
+    result.unwrap(stdout.write(out, line))
+}
+
+fn remote_listen(
+    input: Stdin,
+    out: Stdout,
+    step: scoped fn(u64) -> Result[String, Error] waits,
+) -> Result[(), String] waits {
+    let mut buf: Bytes = list.with_capacity(1)
+    loop forever {
+        list.clear(mut buf)
+        if result.unwrap(stdin.read(input, mut buf, Never)) == 0 {
+            return Ok(())
+        }
+        let line = step(int.widen(buf[0])) ?=> |why| "LOST \(remote_error(why))"
+        remote_say(out, "\(line)\n")
+    }
+}
+
+fn remote_run(
+    h: RemoteHost,
+    words: List[String],
+    connect: scoped fn(String) -> s3.Client waits,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mode = view words[0]
+    let at = view words[1]
+    if mode == "sweep" {
+        let mut client = connect(at)
+        let (objects, uploads) = remote_sweep(mut client) ?=> |e| remote_s3_error(e)
+        remote_say(out, "SWEPT \(objects) \(uploads)\n")
+        return Ok(())
+    }
+    if mode == "keys" {
+        let mut client = connect(at)
+        for (key, size) in remote_keys(mut client) ?=> |e| remote_s3_error(e) {
+            remote_say(out, "OBJECT \(key) \(size)\n")
+        }
+        return Ok(())
+    }
+    if mode == "lincheck" {
+        remote_lincheck(h.clock, connect(at), connect(at))
+        remote_say(out, "LINEARIZABLE\n")
+        return Ok(())
+    }
+    if mode == "fork" {
+        let version = remote_fork(h, connect(at), connect(words[2])) ?=> |e| remote_deploy_error(e)
+        remote_say(out, "FORKED \(version)\n")
+        return Ok(())
+    }
+    if mode == "restore" {
+        let target = int.parse_uint(words[3], 10) ?=> |_| "invalid version"
+        let version = remote_restore(h, connect(at), connect(words[2]), target)
+            ?=> |e| remote_deploy_error(e)
+        remote_say(out, "RESTORED \(version)\n")
+        return Ok(())
+    }
+    if mode == "follow" {
+        let mut mirror = remote_mirror(h, connect(at)) ?=> |e| remote_error(e)
+        remote_say(out, "READY\n")
+        remote_listen(
+            input,
+            out,
+            scoped fn(_op: u64) -> Result[String, Error] waits {
+                Ok("\(remote_mirror_image(h, mut mirror)?)END")
+            },
+        )?
+        remote_mirror_close(take mirror) ?=> |e| remote_error(e)
+        return Ok(())
+    }
+    if mode == "bulk" {
+        remote_say(out, remote_bulk(h, connect(at), connect(at)) ?=> |e| remote_error(e))
+        return Ok(())
+    }
+    if mode == "cold" {
+        remote_say(out, remote_cold(h, connect(at), connect(at)) ?=> |e| remote_error(e))
+        return Ok(())
+    }
+    if !list.contains(["init", "serve", "dump", "reclaim"], mode) {
+        return Error("unknown mode")
+    }
+    let create = mode == "init"
+    let began = host.mono_ns(h.clock)
+    let client = connect(at)
+    let connected = remote_us(h.clock, began)
+    let mut db = remote_open(h, take client, create) ?=> |e| "LOST \(remote_error(e))"
+    let opened = remote_us(h.clock, began)
+    let epoch = claim_of(db) ?=> |e| remote_error(e)
+    if mode == "serve" {
+        remote_say(out, "EPOCH \(epoch.epoch)\n")
+    }
+    let tables = chaos_schema(mut db, create)
+    if create {
+        remote_say(out, "BASE \(version(snapshot(db)))\n")
+    } else if mode == "dump" {
+        let image = chaos_image(db, tables)
+        let whole = remote_us(h.clock, began)
+        remote_say(out, "COLD \(connected) \(opened) \(whole)\n\(image)")
+    } else if mode == "reclaim" {
+        remote_say(out, remote_reclaim(mut db) ?=> |e| remote_error(e))
+    } else {
+        remote_say(out, "READY\n")
+        remote_listen(
+            input,
+            out,
+            scoped fn(op: u64) -> Result[String, Error] waits {
+                remote_step(mut db, tables, op)
+            },
+        )?
+    }
+    close(take db) ?=> |e| "LOST \(remote_error(e))"
+    Ok(())
+}
+
+pub fn chaos_remote_main(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    root: Secret[Bytes],
+    work: Dir,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, string.from(option.unwrap(args.get(argv, i))))
+    }
+    let need = if list.len(words) == 0 {
+        2u64
+    } else if words[0] == "fork" {
+        3
+    } else if words[0] == "restore" {
+        4
+    } else {
+        2
+    }
+    if list.len(words) != need || !string.starts_with(words[1], "store-e2e-") {
+        return Error(Exit(status: 2))
+    }
+    let mut head: Bytes = list.with_capacity(4096)
+    while !std.list.ends_with(head, b"\n\n") limit 4096 {
+        let mut one: Bytes = list.with_capacity(1)
+        if result.unwrap(stdin.read(input, mut one, Never)) == 0 {
+            return Error(Exit(status: 3))
+        }
+        list.append(mut head, one)
+    }
+    let Ok(Some(settings)) = remote_settings(string.lossy_utf8(head)) else {
+        return Error(Exit(status: 3))
+    }
+    let connect = scoped fn(at: String) -> s3.Client waits {
+        let creds = std.cred.from_secret(clone(settings.access), secret.share(root), string.new())
+        result
+            .unwrap(s3.start(
+            n,
+            tasks,
+            s3.Bucket(
+                endpoint: clone(settings.endpoint),
+                aws_region: clone(settings.region_name),
+                bucket: clone(settings.bucket),
+                prefix: clone(at),
+                style: Path,
+            ),
+            take creds,
+            None,
+            System,
+            c,
+            r,
+            remote_lanes(),
+            std.clock.deadline_after_ms(host.mono_ns(c), REMOTE_OP_MS),
+        ))
+    }
+    let h = RemoteHost(tasks, clock: c, random: r, scratch: work)
+    if let Error(why) = remote_run(h, words, connect, input, out) {
+        let _ = stdout.write(out, "\(why)\n")
+        return Error(Exit(status: 5))
+    }
+    Ok(())
+}

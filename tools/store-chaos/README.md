@@ -74,6 +74,31 @@ tg=$(<target/tigris.grant)
 target/tigris "--hirsel-exec=$tg" "$BUCKET"
 ```
 
+## Live S3 suite
+
+The `remote` entry runs the Store against a real S3 endpoint. Its four scenarios cover the full Store lifecycle, racing owners, `SIGKILL` recovery with followers, and latency. The Store runs only in `fixture` child processes, which share nothing but a random `store-e2e-<hex>/` prefix. The host checks every image they print against its own replay of the acknowledgements. It sweeps the prefix after a pass or a failure and requires a second sweep to find no object or multipart upload.
+
+Copy the settings into `target/remote/run/store.env` with mode 600: `HIRSEL_S3_TEST_ENDPOINT`, `HIRSEL_S3_TEST_REGION`, `HIRSEL_S3_TEST_BUCKET`, `HIRSEL_S3_TEST_ACCESS_KEY` and `HIRSEL_S3_TEST_SECRET_KEY`. Without a bucket name the suite prints `SKIP` and opens no connection. Children receive the first four on standard input and the signing key only through their `Secret` grant. The stage names the `fr-par` endpoint in the fixture's network grant.
+
+```bash
+set -e
+mkdir -p target/remote
+"$HIRSEL" build tools/store-chaos/stage --frozen -o target/remote/stage
+work=$(mktemp -d target/remote/work.XXXXXXXX)
+target/remote/stage remote "$work" >"$work/args"
+mapfile -t args <"$work/args"
+"$HIRSEL" lock "$work/src" --offline --package-store core/vendor
+run="$PWD/target/remote/run"
+mkdir -p -m 700 "$run"
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor "${args[@]}" -o "$run/fixture"
+printf 'exec_v1.Policy(profiles: [("fixture", Profile(image: "%s/fixture", argv0: "fixture", args: [[Rest]], env: [], dirs: [("work", "%s")]))])\n' "$run" "$run" >"$run/exec.hdata"
+"$HIRSEL" build tools/store-chaos --frozen --entry local/store_chaos@1/main/remote --dir "$run" --grant Clock --grant Random --grant Stdout --grant Stderr --grant "Exec=$run/exec.hdata fixture" -o target/remote/remote
+target/remote/remote "--hirsel-exec=target/remote/run/exec.hdata fixture"
+rm "$run/store.env"
+```
+
+Name `lifecycle`, `fencing`, `crash` or `wan` to run one scenario. `FLUSH` and `CUT` lines give the value width, bytes and microseconds. `SAMPLE` lines give the count, then the p50, p99 and maximum in microseconds.
+
 ## Recovery history
 
 The working directory is the evidence directory. The controller runs `base FILE VERSION` once, then `invoke FILE OP` before issuing each operation and `reply FILE OP` with the fixture output on standard input. Missing acknowledgements record a timeout. The command syncs each event before returning.

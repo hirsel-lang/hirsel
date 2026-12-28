@@ -2798,3 +2798,128 @@ fn residency_cache_case(
     }
     Ok(())
 }
+
+fn follower_law_blob(mut db: Db, files: Blobs[u64]) -> Result[BlobInfo, Error] waits {
+    let upload = blob_law_begin(mut db, files)?
+    let value = blob_law_append(mut db, files, upload, 0, 2, 4096)?
+    let written = Ticket(store: db.store, open: open_token(db), mark: Journal(db.frame_seq, 0, 0))
+    durable(mut db, written)?
+    Ok(take value)
+}
+
+// Every chunk here lies in its own direct pack, which no MANIFEST or LOCATE
+// lists until the next cut. A follower learns of it from the journal alone.
+fn follow_direct_suffix(
+    tasks: Tasks,
+    c: Clock,
+    mut db: Db,
+    plan: FollowerPlan,
+    take source: Authority,
+) -> Result[(), Error] waits {
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "direct",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let (_, collection) = blobs_identity(files)
+    set_residency(mut db, collection, Tiered(compress: true))?
+    let widths = blob_law_widths(2, 4096, 0)
+    let first = follower_law_blob(mut db, files)?
+    let service = follower_law_service(tasks, plan, 1)?
+    let mut ids = followers()
+    {
+        let mut mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            take source,
+            c,
+            Some(db.store),
+        )?
+        let opened = snapshot_follower(mirror, follower_main(mirror))?
+        blob_law_reads(follower_reader(mirror, READER_PIN_MIN)?, opened, files, first, widths)?
+        let second = follower_law_blob(mut db, files)?
+        let caught = at_least(
+            mut mirror,
+            Position(store: db.store, branch: 0, version: version(snapshot(db))),
+            clock.deadline_after_ms(host.mono_ns(c), DF_OP_MS),
+        )?
+        let reading = follower_reader(mirror, READER_PIN_MIN)?
+        blob_law_reads(reading, caught, files, first, widths)?
+        blob_law_reads(reading, caught, files, second, widths)?
+        let cut = checkpoint(mut db)?
+        durable(mut db, cut)?
+        let third = follower_law_blob(mut db, files)?
+        let rebased = at_least(
+            mut mirror,
+            Position(store: db.store, branch: 0, version: version(snapshot(db))),
+            clock.deadline_after_ms(host.mono_ns(c), DF_OP_MS),
+        )?
+        let current = follower_reader(mirror, READER_PIN_MIN)?
+        blob_law_reads(current, rebased, files, first, widths)?
+        blob_law_reads(current, rebased, files, second, widths)?
+        blob_law_reads(current, rebased, files, third, widths)?
+    }
+    close_follower_service(take service)
+}
+
+@test
+fn test_follower_reads_tiered_blobs_of_the_journal_suffix(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let options = directory_cold_follower_options()?
+    {
+        let mut db = open_funded(tasks, d, c, r, l70_source_plan(options, 65536))?
+        let plan = result.unwrap(follower_plan_funded(Directory, options))
+        follow_direct_suffix(tasks, c, mut db, plan, log_authority(d))?
+        close(take db)?
+    }
+    for mode in 0u64 .. 2 {
+        let sim = df_complete_expired_sim(tasks, c, 375900 + mode)
+        let mut world = level_world(tasks, sim.time, list.new(), 1048576)?
+        let mut service = df_start_service_host(
+            sim,
+            tasks,
+            r,
+            "spare.test",
+            70,
+            df_sid_a(),
+            4,
+            0,
+            DF_OP_MS,
+        )?
+        let (take db, _) = l70_bucket_open(sim, tasks, r, mode, mut world, mut service, true)?
+        let mut writing = take db
+        let independent = df_client_host(
+            sim.endpoint,
+            sim.time,
+            tasks,
+            "spare.test",
+            79,
+            "residency/",
+            1,
+        )?
+        let objects = object_authority(take independent, "bucket", DF_OP_MS)
+        let source = if mode == 1 {
+            stream_reader(take objects, StreamRoot(prefix: string.from(STREAM_SERVICE_ROOT)))?
+        } else {
+            take objects
+        }
+        let plan = result.unwrap(follower_plan_funded(Bucket(Lanes(bucket_law_lanes(1))), options))
+        let checked = follow_direct_suffix(tasks, sim.time, mut writing, plan, take source)
+        let shut = close(take writing)
+        let closed = close_journal_service(take service)
+        let events = level_log(take world)
+        let _ = s3.bucket.finish(take sim)
+        checked?
+        shut?
+        closed?
+        let _ = events?
+    }
+    Ok(())
+}

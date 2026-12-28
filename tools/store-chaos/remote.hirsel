@@ -1,0 +1,726 @@
+// Drives the live S3 suite. The Store runs only in child processes that share
+// nothing but the bucket prefix; every image they print is checked against the
+// independent replay of the acknowledgements this process read.
+const REMOTE_WAIT_NS: u64 = 300000000000
+
+type RemoteRun {
+    clock: Clock,
+    random: Random,
+    tools: Exec,
+    out: Stdout,
+    err: Stderr,
+    root: String,
+    header: String,
+    opens: List[(u64, u64, u64)]
+}
+
+type RemoteChild {
+    process: Proc,
+    input: Option[WriteHalf],
+    output: ReadHalf,
+    errors: ReadHalf,
+    buffer: Bytes,
+    done: bool
+}
+
+type RemoteClaim: key {
+    epoch: u64,
+    contender: u64
+}
+
+type RemoteAck: key {
+    contender: u64,
+    version: u64
+}
+
+fn remote_say(h: RemoteRun, line: String) -> Result[(), String] waits {
+    stdout.write(h.out, "\(line)\n") ?=> |_| "cannot write receipt"
+    Ok(())
+}
+
+fn remote_spawn(h: RemoteRun, words: List[String]) -> Result[RemoteChild, String] waits {
+    let mut argv: List[Bytes] = []
+    for word in words {
+        list.push(mut argv, string.into_bytes(clone(word)))
+    }
+    let command = Launch(
+        program: "fixture",
+        dir: "work",
+        path: "",
+        args: take argv,
+        env: [],
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Ok(
+        Spawned(take process, take input, Some(take output), Some(take errors)),
+    ) = exec.spawn(h.tools, command) else {
+        return Error("cannot start fixture")
+    }
+    let mut child = RemoteChild(
+        process: take process,
+        input: take input,
+        output: take output,
+        errors: take errors,
+        buffer: [],
+        done: false,
+    )
+    remote_send(h, mut child, string.as_bytes(h.header))?
+    Ok(take child)
+}
+
+fn remote_send(h: RemoteRun, mut child: RemoteChild, data: Bytes) -> Result[(), String] waits {
+    if let Some(mut pipe) = child.input {
+        let _ = std.net.send_all(
+            mut pipe,
+            data,
+            b"",
+            At(h.clock, host.mono_ns(h.clock) + REMOTE_WAIT_NS),
+        )
+        return Ok(())
+    }
+    Error("fixture input closed")
+}
+
+fn remote_line(mut child: RemoteChild) -> Result[Option[String], String] {
+    let Some(i) = list.find_byte(child.buffer, 0, list.len(child.buffer), 10) else {
+        return Ok(None)
+    }
+    let line = string.from_utf8(clone(list.slice(child.buffer, 0, i))) ?=> |_| "invalid fixture row"
+    child.buffer = clone(list.slice(child.buffer, i + 1, list.len(child.buffer)))
+    Ok(Some(take line))
+}
+
+fn remote_pump(h: RemoteRun, mut child: RemoteChild, wait_ns: u64) -> Result[(), String] waits {
+    if child.done {
+        return Ok(())
+    }
+    list.reserve(mut child.buffer, 65536)
+    let until = At(h.clock, host.mono_ns(h.clock) + wait_ns)
+    let got = host.recv_bounded(mut child.output, mut child.buffer, 65536, until)
+    if let Ok(n) = got {
+        child.done = n == 0
+        return Ok(())
+    }
+    if let Error(TimedOut) = got {
+        return Ok(())
+    }
+    Error("cannot read fixture output")
+}
+
+fn remote_next(h: RemoteRun, mut child: RemoteChild) -> Result[Option[String], String] waits {
+    let until = host.mono_ns(h.clock) + REMOTE_WAIT_NS
+    loop {
+        if let Some(line) = remote_line(mut child)? {
+            return Ok(Some(take line))
+        }
+        if child.done {
+            return Ok(None)
+        }
+        if host.mono_ns(h.clock) >= until {
+            return Error("fixture timed out")
+        }
+        remote_pump(h, mut child, 1000000000)?
+    }
+}
+
+fn remote_reap(h: RemoteRun, mut child: RemoteChild) -> Result[i64, String] waits {
+    child.input = None
+    let until = At(h.clock, host.mono_ns(h.clock) + REMOTE_WAIT_NS)
+    let mut said: Bytes = list.with_capacity(4096)
+    while let Ok(n) = host.recv_bounded(mut child.errors, mut said, 4096, until) {
+        if n == 0 {
+            break
+        }
+        let _ = stderr.write(h.err, string.lossy_utf8(said))
+        list.clear(mut said)
+    }
+    Ok(status_code(exec.wait(mut child.process, until) ?=> |_| "cannot reap fixture"))
+}
+
+fn remote_rest(h: RemoteRun, mut child: RemoteChild) -> Result[(i64, String), String] waits {
+    child.input = None
+    let mut text = string.new()
+    while let Some(line) = remote_next(h, mut child)? {
+        string.push(mut text, "\(line)\n")
+    }
+    Ok((remote_reap(h, mut child)?, take text))
+}
+
+fn remote_once(h: RemoteRun, words: List[String]) -> Result[String, String] waits {
+    let mut child = remote_spawn(h, words)?
+    let (code, text) = remote_rest(h, mut child)?
+    if code != 0 {
+        return Error("\(words[0]) exited \(code): \(text)")
+    }
+    Ok(take text)
+}
+
+fn remote_invoke(mut raw: String, op: u64) {
+    string.push(mut raw, "{\"event\":\"invoke\",\"op\":\(op)}\n")
+}
+
+fn remote_ack(mut raw: String, line: String) -> Result[RemoteAck, String] {
+    let Some(rest) = string.strip_prefix(line, "ACK ") else {
+        return Error("expected a durable reply: \(line)")
+    }
+    let xs = values(rest, 4)?
+    string.push(mut raw, "{\(reply(xs[1], line)?)}\n")
+    Ok(RemoteAck(contender: 0, version: xs[0]))
+}
+
+fn remote_field(line: String, name: String) -> Result[u64, String] {
+    let Some(rest) = string.strip_prefix(string.trim_ascii(line), "\(name) ") else {
+        return Error("expected \(name): \(line)")
+    }
+    number(rest)
+}
+
+fn remote_init(h: RemoteRun, at: String) -> Result[String, String] waits {
+    let base = remote_field(remote_once(h, ["init", clone(at)])?, "BASE")?
+    Ok("{\"event\":\"base\",\"version\":\(base)}\n")
+}
+
+fn remote_ready(h: RemoteRun, mut child: RemoteChild) -> Result[(), String] waits {
+    while let Some(line) = remote_next(h, mut child)? {
+        if line == "READY" {
+            return Ok(())
+        }
+        if !string.starts_with(line, "EPOCH ") {
+            return Error("fixture did not open: \(line)")
+        }
+    }
+    Error("fixture ended before READY")
+}
+
+fn remote_serve(h: RemoteRun, at: String, mut raw: String, ops: Bytes) -> Result[(), String] waits {
+    let mut child = remote_spawn(h, ["serve", clone(at)])?
+    remote_ready(h, mut child)?
+    for op in ops {
+        if op != 0 {
+            remote_invoke(mut raw, int.widen(op))
+        }
+    }
+    remote_send(h, mut child, ops)?
+    let (code, text) = remote_rest(h, mut child)?
+    let mut replies = 0u64
+    let mut from = 0u64
+    while let Some((line, next)) = string.next_line(text, from) {
+        from = next
+        replies += 1
+        if line != "CUT" {
+            let _ = remote_ack(mut raw, line)?
+        }
+    }
+    if code != 0 || replies != list.len(ops) {
+        return Error("writer exited \(code) after \(replies) of \(list.len(ops)) replies: \(text)")
+    }
+    Ok(())
+}
+
+// A new process with no local state reads the whole Store from the bucket.
+fn remote_dump(mut h: RemoteRun, at: String) -> Result[String, String] waits {
+    let text = remote_once(h, ["dump", clone(at)])?
+    let Some((first, image)) = string.split_once(text, "\n") else {
+        return Error("empty dump")
+    }
+    let Some(times) = string.strip_prefix(first, "COLD ") else {
+        return Error("missing cold open timing")
+    }
+    let xs = values(times, 3)?
+    list.push(mut h.opens, (xs[0], xs[1], xs[2]))
+    Ok(string.from(image))
+}
+
+fn remote_check(mut raw: String, dump: String) -> Result[String, String] {
+    let (report, observed) = check(raw, dump)?
+    string.push(mut raw, "{\(observed)}\n")
+    Ok(take report)
+}
+
+fn remote_head(dump: String) -> Result[u64, String] {
+    let Some((_, head)) = string.split_once(dump, "\nHEAD ") else {
+        return Error("missing head")
+    }
+    number(string.trim_ascii(head))
+}
+
+fn remote_objects(text: String, kind: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(rest) = string.strip_prefix(line, "\(kind) ") {
+            if let Some((key, _)) = string.split_once(rest, " ") {
+                list.push(mut out, string.from(key))
+            }
+        }
+    }
+    take out
+}
+
+// Reclaim must remove what it planned and at least one pack that an earlier
+// listing held. The live image is checked separately.
+fn remote_retired(before: String, plan: String, after: String) -> Result[u64, String] {
+    let held = remote_objects(after, "OBJECT")
+    for key in remote_objects(plan, "PLAN") {
+        if list.contains(held, key) {
+            return Error("planned object survived reclaim: \(key)")
+        }
+    }
+    let mut retired = 0u64
+    let mut packs = 0u64
+    for key in remote_objects(before, "OBJECT") {
+        if !list.contains(held, key) {
+            retired += 1
+            if string.starts_with(key, "p-") {
+                packs += 1
+            }
+        }
+    }
+    if packs == 0 {
+        return Error("no retired pack left the bucket")
+    }
+    Ok(retired)
+}
+
+// Fencing: one owner per epoch, and commits in version order never return to
+// an earlier epoch. After the claims settle only the newest owner may commit.
+fn remote_fencing(
+    claims: List[RemoteClaim],
+    acks: List[RemoteAck],
+    settled: List[RemoteAck],
+) -> Result[u64, String] {
+    let mut newest = 0u64
+    for i in 0u64 .. list.len(claims) {
+        for j in i + 1 .. list.len(claims) {
+            if claims[i].epoch == claims[j].epoch {
+                return Error("two owners of epoch \(claims[i].epoch)")
+            }
+        }
+        newest = order.max(newest, claims[i].epoch)
+    }
+    let mut order1: List[(u64, u64)] = []
+    for ack in acks {
+        list.push(mut order1, (ack.version, remote_epoch(claims, ack.contender)?))
+    }
+    list.sort_ordered(mut order1)
+    for i in 1u64 .. order.max(1u64, list.len(order1)) {
+        if order1[i].0 == order1[i - 1].0 {
+            return Error("two owners committed version \(order1[i].0)")
+        }
+        if order1[i].1 < order1[i - 1].1 {
+            return Error("epoch \(order1[i].1) committed after epoch \(order1[i - 1].1)")
+        }
+    }
+    if list.len(settled) != 1 || remote_epoch(claims, settled[0].contender)? != newest {
+        return Error("expected one settled commit by epoch \(newest)")
+    }
+    Ok(newest)
+}
+
+fn remote_epoch(claims: List[RemoteClaim], contender: u64) -> Result[u64, String] {
+    for claim in claims {
+        if claim.contender == contender {
+            return Ok(claim.epoch)
+        }
+    }
+    Error("commit by a contender without a claim")
+}
+
+fn remote_lifecycle(mut h: RemoteRun) -> Result[(), String] waits {
+    let at = "\(h.root)lifecycle/"
+    let child = "\(h.root)fork/"
+    let past = "\(h.root)restore/"
+    let mut raw = remote_init(h, at)?
+    remote_serve(h, at, mut raw, [1, 2, 3, 0, 8, 9, 0, 4])?
+    let first = remote_dump(mut h, at)?
+    let mut before = clone(raw)
+    let report = remote_check(mut raw, first)?
+    remote_say(h, "lifecycle cold image \(report)")?
+    let point = remote_head(first)?
+    remote_serve(h, at, mut raw, [5, 6])?
+    let restored = remote_once(h, ["restore", clone(at), clone(past), "\(point)"])?
+    if remote_field(restored, "RESTORED")? != point {
+        return Error("restore selected another version")
+    }
+    let old = remote_dump(mut h, past)?
+    if old != first {
+        return Error("restored image differs from the image at version \(point)")
+    }
+    let _ = remote_check(mut before, old)?
+    remote_say(h, "lifecycle restore to version \(point) equal to the image taken there")?
+    let _ = remote_once(h, ["fork", clone(at), clone(child)])?
+    let mut fork_raw = clone(raw)
+    remote_serve(h, child, mut fork_raw, [20, 21, 0, 22])?
+    remote_serve(h, at, mut raw, [30, 31, 0])?
+    let fork_image = remote_dump(mut h, child)?
+    let _ = remote_check(mut fork_raw, fork_image)?
+    let parent = remote_dump(mut h, at)?
+    let _ = remote_check(mut raw, parent)?
+    if fork_image == parent {
+        return Error("fork and parent did not diverge")
+    }
+    remote_say(h, "lifecycle fork and parent diverged; both match their own histories")?
+    let held = remote_once(h, ["keys", clone(at)])?
+    remote_serve(h, at, mut raw, [40, 41, 42, 43, 44, 0, 45, 46, 47, 48, 49, 0, 50, 51, 0])?
+    let plan = remote_once(h, ["reclaim", clone(at)])?
+    let left = remote_once(h, ["keys", clone(at)])?
+    let retired = remote_retired(held, plan, left)?
+    let live = remote_dump(mut h, at)?
+    let _ = remote_check(mut raw, live)?
+    if remote_dump(mut h, child)? != fork_image {
+        return Error("parent reclaim changed the fork")
+    }
+    let planned = list.len(remote_objects(plan, "PLAN"))
+    let Some((_, purged)) = string.split_once("\n\(plan)", "\nPURGED ") else {
+        return Error("missing purge report")
+    }
+    remote_say(
+        h, "lifecycle reclaim retired=\(retired) of \(list.len(remote_objects(held, "OBJECT"))) objects, planned=\(planned), purge=\(string.trim_ascii(purged))",
+    )
+}
+
+// Reads every contender until each has answered `want` operations or ended.
+fn remote_settle(
+    h: RemoteRun,
+    mut racers: List[RemoteChild],
+    mut answered: List[u64],
+    want: u64,
+    mut raw: String,
+    mut claims: List[RemoteClaim],
+    mut lost: List[String],
+) -> Result[List[RemoteAck], String] waits {
+    let until = host.mono_ns(h.clock) + REMOTE_WAIT_NS
+    let mut acks: List[RemoteAck] = []
+    loop {
+        let mut pending = false
+        for i in 0u64 .. list.len(racers) {
+            remote_pump(h, mut racers[i], 1000000)?
+            while let Some(line) = remote_line(mut racers[i])? {
+                if string.starts_with(line, "EPOCH ") {
+                    list.push(
+                        mut claims,
+                        RemoteClaim(epoch: remote_field(line, "EPOCH")?, contender: i),
+                    )
+                } else if line == "READY" {
+                    answered[i] += 1
+                } else if string.starts_with(line, "LOST ") {
+                    list.push(mut lost, string.from(line))
+                } else {
+                    let ack = remote_ack(mut raw, line)?
+                    answered[i] += 1
+                    list.push(mut acks, RemoteAck(contender: i, version: ack.version))
+                }
+            }
+            if !racers[i].done && answered[i] < want {
+                pending = true
+            }
+        }
+        if !pending {
+            return Ok(take acks)
+        }
+        if host.mono_ns(h.clock) >= until {
+            return Error("contenders did not settle")
+        }
+    }
+}
+
+fn remote_race(mut h: RemoteRun) -> Result[(), String] waits {
+    let cas = remote_once(h, ["lincheck", "\(h.root)fencing/cas/"])?
+    if cas != "LINEARIZABLE\n" {
+        return Error("missing conditional PUT verdict")
+    }
+    remote_say(h, "fencing conditional PUT history linearizable; stale ETag rejected")?
+    let at = "\(h.root)fencing/store/"
+    let mut raw = remote_init(h, at)?
+    let mut op = 0u8
+    let mut last = 0u64
+    let mut fenced = 0u64
+    for round in 0u64 .. 6 {
+        let early = round % 2 == 0
+        let mut racers: List[RemoteChild] = []
+        let mut answered: List[u64] = []
+        let mut claims: List[RemoteClaim] = []
+        let mut lost: List[String] = []
+        let mut acks: List[RemoteAck] = []
+        // Even rounds commit while the claims still race. Odd rounds take the
+        // Store from an open writer, which must then lose its next commit.
+        for i in 0u64 .. 4 {
+            list.push(mut racers, remote_spawn(h, ["serve", clone(at)])?)
+            list.push(mut answered, 0)
+            if !early && (i == 0 || i == 3) {
+                for ack in remote_settle(
+                    h,
+                    mut racers,
+                    mut answered,
+                    1,
+                    mut raw,
+                    mut claims,
+                    mut lost,
+                )? {
+                    list.push(mut acks, ack)
+                }
+            }
+        }
+        for turn in 0u64 .. 3 {
+            for i in 0u64 .. 4 {
+                op += 1
+                remote_invoke(mut raw, int.widen(op))
+                remote_send(h, mut racers[i], [op])?
+            }
+        }
+        for ack in remote_settle(h, mut racers, mut answered, 4, mut raw, mut claims, mut lost)? {
+            list.push(mut acks, ack)
+        }
+        for i in 0u64 .. 4 {
+            op += 1
+            remote_invoke(mut raw, int.widen(op))
+            remote_send(h, mut racers[i], [op])?
+        }
+        let settled = remote_settle(h, mut racers, mut answered, 5, mut raw, mut claims, mut lost)?
+        let newest = remote_fencing(claims, acks, settled)?
+        if newest <= last {
+            return Error("epoch did not advance")
+        }
+        last = newest
+        fenced += list.len(claims) - 1
+        for i in 0u64 .. 4 {
+            let code = remote_reap(h, mut racers[i])?
+            if (code == 0) != (i == settled[0].contender) {
+                return Error("contender \(i) exited \(code)")
+            }
+        }
+        let report = remote_check(mut raw, remote_dump(mut h, at)?)?
+        let mut reasons = string.new()
+        for why in lost {
+            string.push(mut reasons, " \(why)")
+        }
+        remote_say(
+            h, "fencing round \(round): claims=\(list.len(claims)) owner epoch=\(newest) racing commits=\(list.len(acks));\(reasons); \(report)",
+        )?
+    }
+    if fenced == 0 {
+        return Error("no writer lost a claim it held")
+    }
+    Ok(())
+}
+
+fn remote_follow(h: RemoteRun, mut mirror: RemoteChild) -> Result[String, String] waits {
+    remote_send(h, mut mirror, [1])?
+    let mut image = string.new()
+    while let Some(line) = remote_next(h, mut mirror)? {
+        if line == "END" {
+            return Ok(take image)
+        }
+        string.push(mut image, "\(line)\n")
+    }
+    let code = remote_reap(h, mut mirror)?
+    Error("follower exited \(code): \(image)")
+}
+
+fn remote_crash(mut h: RemoteRun) -> Result[(), String] waits {
+    let at = "\(h.root)crash/"
+    let mut raw = remote_init(h, at)?
+    remote_serve(h, at, mut raw, [1, 0])?
+    let mut mirror = remote_spawn(h, ["follow", clone(at)])?
+    remote_ready(h, mut mirror)?
+    let _ = remote_check(mut raw, remote_follow(h, mut mirror)?)?
+    let mut op = 1u8
+    for round in 0u64 .. 8 {
+        let mut writer = remote_spawn(h, ["serve", clone(at)])?
+        remote_ready(h, mut writer)?
+        let mut ops: Bytes = []
+        for _ in 0u64 .. 6 {
+            for _ in 0u64 .. 3 {
+                op += 1
+                remote_invoke(mut raw, int.widen(op))
+                list.push(mut ops, op)
+            }
+            list.push(mut ops, 0)
+        }
+        remote_send(h, mut writer, ops)?
+        let mut replies = 0u64
+        let mut acked = 0u64
+        // The kill falls inside a journal PUT or, on every fourth reply, a cut.
+        while replies < 3 + round {
+            let Some(line) = remote_next(h, mut writer)? else {
+                return Error("writer ended before the kill")
+            }
+            replies += 1
+            if line != "CUT" {
+                let _ = remote_ack(mut raw, line)?
+                acked += 1
+            }
+        }
+        let mut noise: Bytes = list.with_capacity(8)
+        host.random(h.random, mut noise)
+        let delay = (list.word_le(noise, 0) : u64) % 60000
+        host.sleep_until(h.clock, host.mono_ns(h.clock) + delay * 1000)
+        exec.signal(mut writer.process, SigKill) ?=> |_| "cannot kill writer"
+        let (code, tail) = remote_rest(h, mut writer)?
+        let mut from = 0u64
+        let mut during = "commit"
+        while let Some((line, next)) = string.next_line(tail, from) {
+            from = next
+            replies += 1
+            if line != "CUT" {
+                let _ = remote_ack(mut raw, line)?
+                acked += 1
+            }
+        }
+        if code != -9 || replies >= list.len(ops) {
+            return Error("writer exited \(code) after \(replies) replies, not mid-flight")
+        }
+        if ops[replies] == 0 {
+            during = "cut"
+        }
+        let cold = remote_dump(mut h, at)?
+        let report = remote_check(mut raw, cold)?
+        if remote_follow(h, mut mirror)? != cold {
+            return Error("running follower differs from the recovered Store")
+        }
+        let mut late = remote_spawn(h, ["follow", clone(at)])?
+        remote_ready(h, mut late)?
+        if remote_follow(h, mut late)? != cold || remote_reap(h, mut late)? != 0 {
+            return Error("new follower differs from the recovered Store")
+        }
+        remote_say(
+            h, "crash round \(round): SIGKILL \(delay) us after reply \(3 + round), during a \(during), acked=\(acked) of 18; followers equal; \(report)",
+        )?
+    }
+    if remote_reap(h, mut mirror)? != 0 {
+        return Error("follower failed")
+    }
+    Ok(())
+}
+
+fn remote_wan(mut h: RemoteRun) -> Result[(), String] waits {
+    let at = "\(h.root)wan/"
+    let small = "\(h.root)open/"
+    let mut raw = remote_init(h, small)?
+    remote_serve(h, small, mut raw, [1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10])?
+    h.opens = []
+    for _ in 0u64 .. 20 {
+        let _ = remote_check(mut raw, remote_dump(mut h, small)?)?
+    }
+    let mut connects: List[u64] = []
+    let mut opens: List[u64] = []
+    let mut reads: List[u64] = []
+    for (connect, open, whole) in h.opens {
+        list.push(mut connects, connect)
+        list.push(mut opens, open)
+        list.push(mut reads, whole)
+    }
+    list.sort_ordered(mut connects)
+    list.sort_ordered(mut opens)
+    list.sort_ordered(mut reads)
+    remote_say(
+        h, "wan cold open us n=20 connect p50=\(connects[9]) open p50=\(opens[9]) max=\(opens[19]) full image p50=\(reads[9]) max=\(reads[19])",
+    )?
+    let written = remote_once(h, ["bulk", clone(at)])?
+    let read = remote_once(h, ["cold", clone(at)])?
+    let mut from = 0u64
+    let report = "\(written)\(read)"
+    while let Some((line, next)) = string.next_line(report, from) {
+        from = next
+        remote_say(h, "wan \(line)")?
+    }
+    Ok(())
+}
+
+fn remote_suite(mut h: RemoteRun, only: Option[String]) -> Result[(), String] waits {
+    let mut ran = false
+    for name in ["lifecycle", "fencing", "crash", "wan"] {
+        if let Some(chosen) = only {
+            if chosen != name {
+                continue
+            }
+        }
+        ran = true
+        let done = match name {
+            "lifecycle" => remote_lifecycle(mut h),
+            "fencing" => remote_race(mut h),
+            "crash" => remote_crash(mut h),
+            _ => remote_wan(mut h),
+        }
+        done ?=> |why| "\(name): \(why)"
+        remote_say(h, "\(name) PASS")?
+    }
+    if !ran {
+        return Error("scenario must be lifecycle, fencing, crash or wan")
+    }
+    Ok(())
+}
+
+fn remote_clean(h: RemoteRun) -> Result[(), String] waits {
+    let first = remote_once(h, ["sweep", clone(h.root)])?
+    let second = remote_once(h, ["sweep", clone(h.root)])?
+    if second != "SWEPT 0 0\n" {
+        return Error("objects appeared after cleanup: \(second)")
+    }
+    remote_say(
+        h, "cleanup \(string.trim_ascii(first)) objects/uploads; 0 objects and 0 uploads remain",
+    )
+}
+
+fn remote_start(
+    d: Dir,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    random: Random,
+    tools: Exec,
+    only: Option[String],
+) -> Result[(), String] waits {
+    let mut raw = string.new()
+    if result.is_ok(host.stat(d, "store.env")) {
+        std.file.read_string(d, mut raw, "store.env") ?=> |_| "cannot read store.env"
+    }
+    let Some(settings) = remote_settings(raw)? else {
+        stdout.write(out, "SKIP HIRSEL_S3_TEST_BUCKET is unset\n") ?=> |_| "cannot write receipt"
+        return Ok(())
+    }
+    let _ = std.dir.create_dir_all(d, "scratch") ?=> |_| "cannot create scratch"
+    let mut id: Bytes = list.with_capacity(16)
+    host.random(random, mut id)
+    let mut h = RemoteRun(
+        clock,
+        random,
+        tools,
+        out,
+        err,
+        root: "store-e2e-\(std.hex.encode(id))/",
+        header: remote_header(settings),
+        opens: [],
+    )
+    remote_say(h, "bucket \(settings.bucket) region \(settings.region_name) prefix \(h.root)")?
+    let verdict = remote_suite(mut h, only)
+    let cleaned = remote_clean(h)
+    std.dir.remove_all(d, "scratch") ?=> |_| "cannot remove scratch"
+    if let Error(why) = cleaned {
+        return Error(
+            "cleanup of \(h.root): \(why); suite \(if result.is_ok(verdict) { "passed" } else { "failed" })",
+        )
+    }
+    verdict
+}
+
+pub fn remote(
+    argv: Args,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tools: Exec,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let only = match args.get(argv, 0) {
+        Some(name) => Some(string.from(name)),
+        None => None,
+    }
+    if let Error(why) = remote_start(d, out, err, clock, random, tools, only) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
