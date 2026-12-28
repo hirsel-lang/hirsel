@@ -927,9 +927,12 @@ pub type StreamKey: codec + key + shareable + send { caller: Caller, id: StreamI
 pub fn admit(mut db: Db, stream: StreamKey, p: u64, d: RequestDigest) -> Result[Admission, Error] waits
 pub type Stored { reply: Bytes }   // AN2: the saved reply, unchanged
 pub fn stream_latest(db: Db, stream: StreamKey) -> Result[Option[(u64, RequestDigest)], Error]
+pub fn stream_named(mut db: Db, caller: Caller, n: u64) -> Result[Option[StreamId], Error]
 ```
 
 **Reading a stream's latest position.** `stream_latest(db, s)` returns the latest completed position q of `s` and its request digest, or `None` for a missing or bound-empty stream. Trimming through q preserves the Latest digest. A live reservation is not a completed position. A kept `Error` or concluded fault has spent its position, so it is reported. The read admits, reserves, commits and runs nothing, and applies no floor or age check; `admit` decides those. A stream that retention removed reads as `None`. Runner serves it to clients as the `Latest` frame (RUNNER-SPEC §3), so a client resuming a file of calls on one stream resends the call at q and continues at q + 1.
+
+**Finding a stream by its nonce.** `stream_named(db, caller, n)` returns the id of the first stored stream of `caller`, in order of `t`, whose nonce is `n`, or `None`. It is for a caller whose nonce names the request while each sender stamps its own `t` (RUNNER-SPEC, recovered permission calls). Like `stream_latest` it admits, reserves and commits nothing and applies no floor or age check. It first writes edits that a turn left owed, as admission does. It reads at most the caller's streams, which its quota bounds.
 
 **S7. Recovered stream positions.** The head reserves an eligible position in this open before running the call. Its move-only `Completion` identifies the stream, position, digest and reservation. The reservation consumes no branch version, writes no journal frame and issues no durability ticket. The terminal receipt carries the ticket that covers the call. Only the holder can finish it. A parked attempt keeps its reservation. Releasing a failed reservation makes the position eligible again for either digest, subject to the floors and limits below.
 

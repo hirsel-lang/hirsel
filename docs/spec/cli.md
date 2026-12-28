@@ -402,8 +402,10 @@ A query sends no recorded request and runs again each time. For every other
 entry the call prints its 16-byte operation ID on stderr and saves the exact
 intent privately before it is sent. If the reply is lost, repeat the command
 with `--request-id HEX` using the same operator context. The host then returns the
-outcome of a recovered transaction and does not apply it again. An entry without
-recovery is not sent a second time. A call that was given `--request-id` also
+outcome of a recovered transaction and does not apply it again. That also holds on
+another host of the Fleet after the App moved there. An entry without recovery is
+not sent a second time to the host that it was sent to. Read the App before you
+call it on another host. A call that was given `--request-id` also
 saves its answer, and repeating it prints that answer. A changed intent or
 a session whose binding has changed is refused. The direct call ends its session after a reply.
 

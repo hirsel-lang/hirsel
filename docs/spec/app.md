@@ -631,6 +631,7 @@ its retained handle.
 `AppResultAnswer`. The host selects the original offer and supplies the
 Runner permission Caller. Its issuer is 2 and its stable subject is
 `browser.guest_subject(guest.issuer, selection.scope.install_id, recipient)`.
+`guest.issuer` names the Fleet, or the host when it is in none.
 The recipient cannot supply a different offer or Caller.
 
 For live delivery dedicate one authenticated operator connection to
@@ -743,6 +744,33 @@ checks the current consent before use. Before issuance it saves the exact
 call intent. The original selection and arguments recover the same request
 after a lost issue reply. Changing either after issuance conflicts.
 Removing and later approving the selection again does not revive that request.
+
+#### Repeating a request on another host
+
+An App that moves within a Fleet, by a planned move or after its host failed, takes
+its receipts along in its Store. The same operation ID from the same caller with the
+same entry and arguments then returns the first result on the new host and changes
+nothing. Another entry or other arguments are refused. The App knows a caller by an
+identity that names no host:
+
+| Caller | Identity in a Fleet |
+|---|---|
+| operator key | the Fleet and the public key |
+| account on a host's own socket | the Fleet; every host admits one such account, so these are one operator |
+| Place of an App | the Fleet, the App's installation ID and the Place name |
+| guest | the Fleet, the App's installation ID and the recipient |
+| paired caller | the Fleet, the pairing ID, its kind and its subject |
+
+The Fleet is named by its public key. A host outside a Fleet uses its own Catalog
+instance instead, for as long as it stays outside. It can join a Fleet only while it
+has opened no App Store, so no receipt changes its caller by joining.
+
+The App keeps a receipt for 60 days and for a caller's latest 256 requests. After
+that a repeat is a new request. An unrecovered transaction keeps no receipt, so no
+host can tell its repeat from a new call.
+
+A request that the host issued before it used these identities is refused when it is
+sent again on that host, because it may have been applied. Read the App's data first.
 
 During an update the serving release answers calls until takeover, including
 calls it accepted before. The host reports “This call was not applied” in two
