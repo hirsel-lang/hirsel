@@ -1,0 +1,757 @@
+const CORPUS_SEED: u64 = 0x464c5431u64
+
+const PROFILE_COUNT: u64 = 1000000u64
+
+const NEGATIVE_GENERATED_COUNT: u64 = 440u64
+
+fn sm64(mut s: u64) -> u64 noalloc {
+    s = int.wrapping_add(s, 0x9e3779b97f4a7c15u64)
+    let mut z = s
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn push_u64(mut out: String, v: u64) {
+    string.push_radix(mut out, v, 10, 1, '0')
+}
+
+fn push_digits(mut out: String, mut rng: u64, count: u64) {
+    let mut rem = count
+    while rem >= 9 {
+        let v = sm64(mut rng) % 1000000000u64
+        string.push_radix(mut out, v, 10, 9, '0')
+        rem -= 9
+    }
+    if rem > 0 {
+        let mut scale = 1u64
+        for _ in 0u64 .. rem {
+            scale *= 10
+        }
+        let v = sm64(mut rng) % scale
+        string.push_radix(mut out, v, 10, rem, '0')
+    }
+}
+
+fn push_nonzero_digit(mut out: String, r: u64) {
+    let d: u8 = b'1' + int.truncate(r % 9)
+    string.push_char(mut out, option.unwrap(char.from_u32(int.widen(d))))
+}
+
+// Profile 1: 1,000,000 short JSON telemetry/coordinates (1-12 significant digits).
+// Hits short_decimal SWAR path, short_tail (<9 bytes), and Clinger fast paths.
+// Every token is finite in both f64 and f32.
+fn gen_short(mut rng: u64) -> String {
+    let mut out = string.with_capacity(14000000)
+    // Include deterministic boundary sentinels first.
+    let fixed: List[
+        String,
+    ] = [
+        "0",
+        "-0",
+        "0.0",
+        "-0.0",
+        "0.0000000",
+        "-0.0000000",
+        "1",
+        "-1",
+        "0.5",
+        "-0.5",
+        "3.14159265",
+        "-122.4194155",
+        "37.7749295",
+        "180.0",
+        "-180.0",
+        "90.0",
+        "-90.0",
+        "9999999.5",
+        "-9999999.5",
+        "1.25e-3",
+        "-9.81e+2",
+        "1E0",
+        "-0e0",
+        "16777216",
+    ]
+    for tok in fixed {
+        string.push(mut out, tok)
+        string.push_char(mut out, '\n')
+    }
+    let rem = PROFILE_COUNT - list.len(fixed)
+    for _ in 0u64 .. rem {
+        let a = sm64(mut rng)
+        let b = sm64(mut rng)
+        let bucket = a % 100
+        if ((a >> 8) & 1) == 1 {
+            string.push_char(mut out, '-')
+        }
+        if bucket < 40 {
+            // Coordinates / telemetry: 1-3 whole digits + 4-9 fractional digits (length >= 9).
+            let whole = (a >> 16) % 360
+            let frac_len = 4 + ((a >> 32) % 6)
+            push_u64(mut out, whole)
+            string.push_char(mut out, '.')
+            let mut scale = 1u64
+            for _ in 0u64 .. frac_len {
+                scale *= 10
+            }
+            string.push_radix(mut out, b % scale, 10, frac_len, '0')
+        } else if bucket < 65 {
+            // Short decimals: 1-3 whole digits + 1-4 fractional digits (mostly < 9 bytes).
+            let whole = (a >> 16) % 1000
+            let frac_len = 1 + ((a >> 32) % 4)
+            push_u64(mut out, whole)
+            string.push_char(mut out, '.')
+            let mut scale = 1u64
+            for _ in 0u64 .. frac_len {
+                scale *= 10
+            }
+            string.push_radix(mut out, b % scale, 10, frac_len, '0')
+        } else if bucket < 85 {
+            // Short integers (1-9 digits).
+            let kind = (a >> 16) % 4
+            let val = if kind == 0 {
+                b % 100
+            } else if kind == 1 {
+                b % 10000
+            } else if kind == 2 {
+                b % 1000000
+            } else {
+                b % 1000000000
+            }
+            push_u64(mut out, val)
+        } else {
+            // Short scientific (1-9 significant digits, |exp| <= 10).
+            push_nonzero_digit(mut out, a >> 16)
+            let frac_len = 1 + ((a >> 24) % 7)
+            string.push_char(mut out, '.')
+            let mut scale = 1u64
+            for _ in 0u64 .. frac_len {
+                scale *= 10
+            }
+            string.push_radix(mut out, b % scale, 10, frac_len, '0')
+            string.push_char(
+                mut out,
+                if ((a >> 32) & 1) == 1 {
+                    'E'
+                } else {
+                    'e'
+                },
+            )
+            let exp_neg = ((a >> 33) & 1) == 1
+            let exp_mag = (a >> 34) % 11
+            if exp_neg {
+                string.push_char(mut out, '-')
+            } else if ((a >> 40) & 1) == 1 {
+                string.push_char(mut out, '+')
+            }
+            push_u64(mut out, exp_mag)
+        }
+        string.push_char(mut out, '\n')
+    }
+    take out
+}
+
+// Profile 2: 1,000,000 full-precision f64 decimals (15-17 significant digits).
+// 75% scientific across [-300, +300] (general 128-bit Eisel-Lemire),
+// 25% fixed 1-3 whole + 13-15 fractional digits (short_decimal normal_fraction Eisel-Lemire).
+fn gen_full64(mut rng: u64) -> String {
+    let mut out = string.with_capacity(24000000)
+    let fixed: List[
+        String,
+    ] = [
+        "1.7976931348623157e+308",
+        "-1.7976931348623157e+308",
+        "2.2250738585072014e-308",
+        "-2.2250738585072014e-308",
+        "9.007199254740991",
+        "9.007199254740992",
+        "9.007199254740993",
+        "-123.45678901234567",
+        "1.9999999999999999",
+        "999.9999999999999999",
+        "1.2345678901234567e-100",
+        "-9.8765432109876543e+200",
+    ]
+    for tok in fixed {
+        string.push(mut out, tok)
+        string.push_char(mut out, '\n')
+    }
+    let rem = PROFILE_COUNT - list.len(fixed)
+    for _ in 0u64 .. rem {
+        let a = sm64(mut rng)
+        let b = sm64(mut rng)
+        let c = sm64(mut rng)
+        if ((a >> 8) & 1) == 1 {
+            string.push_char(mut out, '-')
+        }
+        if (a % 100) < 75 {
+            // Scientific 15-17 significant digits, exponent in [-300, +300].
+            push_nonzero_digit(mut out, a >> 16)
+            string.push_char(mut out, '.')
+            let frac_digits = 14 + ((a >> 24) % 3)
+            let hi = b % 100000000u64
+            string.push_radix(mut out, hi, 10, 8, '0')
+            let tail = frac_digits - 8
+            let mut scale = 1u64
+            for _ in 0u64 .. tail {
+                scale *= 10
+            }
+            string.push_radix(mut out, c % scale, 10, tail, '0')
+            string.push_char(
+                mut out,
+                if ((a >> 32) & 1) == 1 {
+                    'E'
+                } else {
+                    'e'
+                },
+            )
+            let raw_exp = (a >> 34) % 601
+            if raw_exp < 300 {
+                string.push_char(mut out, '-')
+                push_u64(mut out, 300 - raw_exp)
+            } else {
+                if ((a >> 48) & 1) == 1 {
+                    string.push_char(mut out, '+')
+                }
+                push_u64(mut out, raw_exp - 300)
+            }
+        } else {
+            // Fixed 1-3 whole digits + 13-15 fractional digits (hits normal_fraction).
+            let whole = 1 + ((a >> 16) % 999)
+            let frac_digits = 13 + ((a >> 28) % 3)
+            push_u64(mut out, whole)
+            string.push_char(mut out, '.')
+            string.push_radix(mut out, b % 100000000u64, 10, 8, '0')
+            let tail = frac_digits - 8
+            let mut scale = 1u64
+            for _ in 0u64 .. tail {
+                scale *= 10
+            }
+            string.push_radix(mut out, c % scale, 10, tail, '0')
+        }
+        string.push_char(mut out, '\n')
+    }
+    take out
+}
+
+const EXACT_HALFWAY_TEMPLATES: Inline[
+    String,
+    8,
+] = [
+    "1.00000000000000011102230246251565404236316680908203125",
+    "1.00000000000000033306690738754696212708950042724609375",
+    "1.50000000000000011102230246251565404236316680908203125",
+    "2.0000000000000002220446049250313080847263336181640625",
+    "0.500000000000000055511151231257827021181583404541015625",
+    "0.750000000000000055511151231257827021181583404541015625",
+    "1.25000000000000011102230246251565404236316680908203125",
+    "3.0000000000000002220446049250313080847263336181640625",
+]
+
+const SUBNORMAL_HALFWAY_BELOW: String =
+    "2.4703282292062327208828439643411068618252990130716238221279284125033775363e-324"
+
+const SUBNORMAL_HALFWAY_ABOVE: String =
+    "2.4703282292062327208828439643411068618252990130716238221279284125033775364e-324"
+
+const MAX_FINITE_EXACT: String =
+    "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791"
+
+// Profile 3: 1,000,000 subnormal/extreme-exponent and 20-768-digit halfway inputs.
+// Exercises subnormal Eisel-Lemire, underflow-to-signed-zero, long() rescan (>19 digits),
+// and the stack big-decimal slow() fallback including 768-digit truncation.
+fn gen_extreme(mut rng: u64) -> String {
+    let mut out = string.with_capacity(48000000)
+    let fixed: List[
+        String,
+    ] = [
+        "4.9406564584124654e-324",
+        "-4.9406564584124654e-324",
+        "2.4703282292062327e-324",
+        "-2.4703282292062327e-324",
+        "2.4703282292062328e-324",
+        "-2.4703282292062328e-324",
+        "2.2250738585072009e-308",
+        "2.2250738585072014e-308",
+        "1e-350",
+        "-1e-350",
+        "1e-400",
+        "-1e-400",
+        "9007199254740993",
+        "9007199254740993.00000000000000000000",
+        "9007199254740993.00000000000000000001",
+        "9007199254740992.99999999999999999999",
+        SUBNORMAL_HALFWAY_BELOW,
+        SUBNORMAL_HALFWAY_ABOVE,
+        MAX_FINITE_EXACT, "-\(MAX_FINITE_EXACT)",
+    ]
+    for tok in fixed {
+        string.push(mut out, tok)
+        string.push_char(mut out, '\n')
+    }
+    let rem = PROFILE_COUNT - list.len(fixed)
+    for _ in 0u64 .. rem {
+        let a = sm64(mut rng)
+        let b = sm64(mut rng)
+        let bucket = a % 100
+        if ((a >> 8) & 1) == 1 {
+            string.push_char(mut out, '-')
+        }
+        if bucket < 40 {
+            // Subnormals, underflow-to-zero, and near-max extreme exponents.
+            let sub = (a >> 10) % 10
+            if sub < 6 {
+                // Subnormal range: e-324 .. e-308.
+                push_nonzero_digit(mut out, a >> 16)
+                string.push_char(mut out, '.')
+                let frac_len = 4 + ((a >> 24) % 13)
+                push_digits(mut out, mut rng, frac_len)
+                string.push(mut out, "e-")
+                let exp_mag = 308 + ((a >> 32) % 17)
+                push_u64(mut out, exp_mag)
+            } else if sub < 8 {
+                // Underflow to +/-0.0: e-325 .. e-360.
+                push_nonzero_digit(mut out, a >> 16)
+                string.push_char(mut out, '.')
+                push_digits(mut out, mut rng, 6)
+                string.push(mut out, "e-")
+                let exp_mag = 325 + ((a >> 32) % 36)
+                push_u64(mut out, exp_mag)
+            } else {
+                // Near-max finite: 1.0..1.7976931348623157e+308.
+                string.push(mut out, "1.")
+                let tail15 = b % 797693134862315u64
+                string.push_radix(mut out, tail15, 10, 15, '0')
+                string.push(mut out, "e+308")
+            }
+        } else if bucket < 85 {
+            // 20-38 significant digits (hits long() rescan + Eisel-Lemire interval check).
+            if ((a >> 12) & 3) == 0 {
+                // Leading-zero fraction with 20-32 significant digits.
+                let lead_zeros = 4 + ((a >> 16) % 16)
+                string.push(mut out, "0.")
+                string.push_fill(mut out, '0', lead_zeros)
+                push_nonzero_digit(mut out, a >> 24)
+                let sig_tail = 19 + ((a >> 32) % 13)
+                push_digits(mut out, mut rng, sig_tail)
+            } else {
+                // Scientific 20-38 significant digits, exponent in [-290, +290].
+                push_nonzero_digit(mut out, a >> 16)
+                string.push_char(mut out, '.')
+                let sig_tail = 19 + ((a >> 24) % 19)
+                push_digits(mut out, mut rng, sig_tail)
+                string.push_char(mut out, 'e')
+                let raw_exp = (a >> 34) % 581
+                if raw_exp < 290 {
+                    string.push_char(mut out, '-')
+                    push_u64(mut out, 290 - raw_exp)
+                } else {
+                    push_u64(mut out, raw_exp - 290)
+                }
+            }
+        } else if bucket < 97 {
+            // 24-80 digit exact/perturbed binary64 halfways forcing stack big-decimal slow().
+            let kind = (a >> 12) % 3
+            if kind < 2 {
+                // Distinct odd midpoint M = 2^53 + 2*r + 1 straddling [M, M+1) in 19 digits.
+                let r = b & 0x000fffffffffffffu64
+                let m = 9007199254740993u64 + (r << 1)
+                let pad = 6 + ((a >> 24) % 52)
+                let pert = (a >> 32) % 3
+                if pert == 0 {
+                    push_u64(mut out, m)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '0', pad)
+                } else if pert == 1 {
+                    push_u64(mut out, m)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '0', pad)
+                    push_nonzero_digit(mut out, a >> 40)
+                } else {
+                    push_u64(mut out, m - 1)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '9', pad)
+                }
+            } else {
+                // Exact binary64 halfway decimal template with trailing zeros / sticky digit.
+                let tpl = EXACT_HALFWAY_TEMPLATES[(a >> 16) & 7]
+                string.push(mut out, tpl)
+                let pad = (a >> 24) % 20
+                string.push_fill(mut out, '0', pad)
+                if ((a >> 32) & 1) == 1 {
+                    push_nonzero_digit(mut out, a >> 40)
+                }
+            }
+        } else {
+            // 120-768+ digit halfway/truncation boundary inputs hitting core_decimal.DIGITS.
+            let r = b & 0x000fffffffffffffu64
+            let m = 9007199254740993u64 + (r << 1)
+            // Total digits spans 120..776 (crossing the 768-digit stack buffer limit!).
+            let pad = 104 + ((a >> 20) % 656)
+            let pert = (a >> 32) % 3
+            if pert == 0 {
+                push_u64(mut out, m)
+                string.push_char(mut out, '.')
+                string.push_fill(mut out, '0', pad)
+            } else if pert == 1 {
+                push_u64(mut out, m)
+                string.push_char(mut out, '.')
+                string.push_fill(mut out, '0', pad)
+                push_nonzero_digit(mut out, a >> 40)
+            } else {
+                push_u64(mut out, m - 1)
+                string.push_char(mut out, '.')
+                string.push_fill(mut out, '9', pad)
+            }
+        }
+        string.push_char(mut out, '\n')
+    }
+    take out
+}
+
+// Profile 4: 1,000,000 mixed f32 decimals targeting parse32.
+// 40% short Clinger f32, 40% full-precision f32 Eisel-Lemire, 20% f32 subnormals & halfways.
+fn gen_mixed32(mut rng: u64) -> String {
+    let mut out = string.with_capacity(18000000)
+    let fixed: List[
+        String,
+    ] = [
+        "0",
+        "-0",
+        "0.0",
+        "-0.0",
+        "1.0",
+        "-1.0",
+        "0.1",
+        "-0.1",
+        "16777216",
+        "16777217",
+        "16777217.00000000000000000000",
+        "16777217.00000000000000000001",
+        "1.000000059604644775390625",
+        "1.000000059604644775390625000001",
+        "3.4028234663852886e+38",
+        "-3.4028234663852886e+38",
+        "1.17549435e-38",
+        "1.1754942e-38",
+        "1.4012985e-45",
+        "-1.4012985e-45",
+        "7.0064923e-46",
+        "-7.0064923e-46",
+        "1e-50",
+        "-1e-50",
+    ]
+    for tok in fixed {
+        string.push(mut out, tok)
+        string.push_char(mut out, '\n')
+    }
+    let rem = PROFILE_COUNT - list.len(fixed)
+    for _ in 0u64 .. rem {
+        let a = sm64(mut rng)
+        let b = sm64(mut rng)
+        let bucket = a % 100
+        if ((a >> 8) & 1) == 1 {
+            string.push_char(mut out, '-')
+        }
+        if bucket < 40 {
+            // Short f32 (1-7 significant digits, |exp| <= 10, Clinger fast path).
+            let kind = (a >> 10) % 3
+            if kind == 0 {
+                let whole = (a >> 16) % 1000
+                let frac_len = 1 + ((a >> 28) % 4)
+                push_u64(mut out, whole)
+                string.push_char(mut out, '.')
+                let mut scale = 1u64
+                for _ in 0u64 .. frac_len {
+                    scale *= 10
+                }
+                string.push_radix(mut out, b % scale, 10, frac_len, '0')
+            } else if kind == 1 {
+                push_u64(mut out, b % 16777217)
+            } else {
+                push_nonzero_digit(mut out, a >> 16)
+                let frac_len = 1 + ((a >> 24) % 5)
+                string.push_char(mut out, '.')
+                let mut scale = 1u64
+                for _ in 0u64 .. frac_len {
+                    scale *= 10
+                }
+                string.push_radix(mut out, b % scale, 10, frac_len, '0')
+                string.push_char(mut out, 'e')
+                let exp_mag = (a >> 34) % 10
+                if ((a >> 32) & 1) == 1 {
+                    string.push_char(mut out, '-')
+                }
+                push_u64(mut out, exp_mag)
+            }
+        } else if bucket < 80 {
+            // Full-precision f32 (8-12 significant digits, exponent in [-37, +37], Eisel-Lemire).
+            push_nonzero_digit(mut out, a >> 16)
+            string.push_char(mut out, '.')
+            let frac_len = 7 + ((a >> 24) % 5)
+            let mut scale = 1u64
+            for _ in 0u64 .. frac_len {
+                scale *= 10
+            }
+            string.push_radix(mut out, b % scale, 10, frac_len, '0')
+            string.push_char(
+                mut out,
+                if ((a >> 32) & 1) == 1 {
+                    'E'
+                } else {
+                    'e'
+                },
+            )
+            let raw_exp = (a >> 34) % 75
+            if raw_exp < 37 {
+                string.push_char(mut out, '-')
+                push_u64(mut out, 37 - raw_exp)
+            } else {
+                push_u64(mut out, raw_exp - 37)
+            }
+        } else {
+            // Subnormals, underflow, near-max, and f32 halfway boundaries.
+            let sub = (a >> 10) % 10
+            if sub < 4 {
+                // f32 subnormal: e-45 .. e-38.
+                push_nonzero_digit(mut out, a >> 16)
+                string.push_char(mut out, '.')
+                push_digits(mut out, mut rng, 6)
+                string.push(mut out, "e-")
+                push_u64(mut out, 38 + ((a >> 32) % 8))
+            } else if sub < 6 {
+                // f32 underflow to +/-0.0: e-46 .. e-65.
+                push_nonzero_digit(mut out, a >> 16)
+                string.push_char(mut out, '.')
+                push_digits(mut out, mut rng, 4)
+                string.push(mut out, "e-")
+                push_u64(mut out, 46 + ((a >> 32) % 20))
+            } else if sub < 7 {
+                // Near-max finite f32: 1.0..3.4028234e+38.
+                let mant = 10000000 + (b % 24028235)
+                let lead = mant / 10000000
+                let tail = mant % 10000000
+                push_u64(mut out, lead)
+                string.push_char(mut out, '.')
+                string.push_radix(mut out, tail, 10, 7, '0')
+                string.push(mut out, "e+38")
+            } else {
+                // f32 halfway boundary (>19 digits, forces format32 slow() fallback).
+                let r = b & 0x7fffffu64
+                let m32 = 16777217u64 + (r << 1)
+                let pad = 14 + ((a >> 24) % 36)
+                let pert = (a >> 32) % 3
+                if pert == 0 {
+                    push_u64(mut out, m32)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '0', pad)
+                } else if pert == 1 {
+                    push_u64(mut out, m32)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '0', pad)
+                    push_nonzero_digit(mut out, a >> 40)
+                } else {
+                    push_u64(mut out, m32 - 1)
+                    string.push_char(mut out, '.')
+                    string.push_fill(mut out, '9', pad)
+                }
+            }
+        }
+        string.push_char(mut out, '\n')
+    }
+    take out
+}
+
+const MAX_OVERFLOW_TIE: String =
+    "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792"
+
+// Profile 5: Overflow-to-infinity and malformed negative oracle tokens.
+fn gen_negative(mut rng: u64) -> String {
+    let mut out = string.with_capacity(16384)
+    let fixed: List[
+        String,
+    ] = [
+        "",
+        "-",
+        "+",
+        "+0",
+        "+1",
+        "+1.0",
+        "+1e2",
+        "+0.5",
+        "00",
+        "-00",
+        "01",
+        "-01.5",
+        "00.0",
+        "-01.1234567890123456",
+        ".",
+        ".5",
+        "-.5",
+        "1.",
+        "-0.",
+        "123.",
+        "1e",
+        "1E",
+        "1e+",
+        "1e-",
+        "1.5e",
+        "1.5E+",
+        "12345678e",
+        "123.45678901234567E-",
+        "inf",
+        "-inf",
+        "+inf",
+        "Inf",
+        "INF",
+        "infinity",
+        "Infinity",
+        "-Infinity",
+        "nan",
+        "-nan",
+        "NaN",
+        "NAN",
+        "nan(1)",
+        "0x1p0",
+        "0x1.8p1",
+        "-0x0p0",
+        "0X1p0",
+        " 1.0",
+        "1.0 ",
+        "\t1.0",
+        "1.0\t",
+        "1x",
+        "0.5x",
+        "12.3456789012x",
+        "1.2.3",
+        "1.2e3.4",
+        "1.2e3e4",
+        "1.2e3x",
+        "1e400x",
+        "1.1234567:",
+        "1.1234567/",
+        "--1",
+        "1-1",
+        "e1",
+        "E-1",
+        "1_000",
+        "1,000",
+        // f64 + f32 overflow (OutOfRange for both)
+        "1e309",
+        "-1e309",
+        "1e400",
+        "-1e400",
+        "1e99999999999999999999",
+        "-1e99999999999999999999",
+        "1.7976931348623159e308",
+        "-1.7976931348623159e308",
+        "179.76931348623159e306",
+        MAX_OVERFLOW_TIE, "-\(MAX_OVERFLOW_TIE)",
+        // f32-only overflow (Ok for parse64, OutOfRange for parse32)
+        "3.4028236e38",
+        "-3.4028236e38",
+        "340.28236000000000e36",
+        "1e39",
+        "-1e39",
+        "1e100",
+        "-1e308",
+        "340282356779733661637539395458142568448",
+        "-340282356779733661637539395458142568448",
+    ]
+    for tok in fixed {
+        string.push(mut out, tok)
+        string.push_char(mut out, '\n')
+    }
+    for _ in 0u64 .. NEGATIVE_GENERATED_COUNT {
+        let a = sm64(mut rng)
+        let b = sm64(mut rng)
+        let kind = a % 8
+        if kind == 0 {
+            // Leading plus with valid digits.
+            string.push_char(mut out, '+')
+            push_u64(mut out, b % 100000)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 20) % 10000)
+        } else if kind == 1 {
+            // Leading zero violation.
+            if ((a >> 8) & 1) == 1 {
+                string.push_char(mut out, '-')
+            }
+            string.push_char(mut out, '0')
+            push_nonzero_digit(mut out, b)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 16) % 1000000)
+        } else if kind == 2 {
+            // Trailing byte after valid float.
+            push_u64(mut out, b % 10000)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 16) % 100000000)
+            let bad: Inline[u8, 4] = [b'x', b':', b'/', b' ']
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(bad[(a >> 16) & 3]))))
+        } else if kind == 3 {
+            // Double decimal point.
+            push_u64(mut out, b % 1000)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 12) % 1000)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 24) % 1000)
+        } else if kind == 4 {
+            // Missing exponent digits.
+            push_u64(mut out, b % 100000)
+            string.push(
+                mut out,
+                if ((a >> 12) & 1) == 1 {
+                    "e+"
+                } else {
+                    "E-"
+                },
+            )
+        } else if kind == 5 {
+            // f64 + f32 overflow.
+            if ((a >> 8) & 1) == 1 {
+                string.push_char(mut out, '-')
+            }
+            push_nonzero_digit(mut out, b)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 16) % 1000000)
+            string.push(mut out, "e+")
+            push_u64(mut out, 309 + ((a >> 16) % 500))
+        } else if kind == 6 {
+            // f32-only overflow (valid f64).
+            if ((a >> 8) & 1) == 1 {
+                string.push_char(mut out, '-')
+            }
+            push_nonzero_digit(mut out, b)
+            string.push_char(mut out, '.')
+            push_u64(mut out, (b >> 16) % 1000000)
+            string.push(mut out, "e+")
+            push_u64(mut out, 39 + ((a >> 16) % 250))
+        } else {
+            // Leading dot / trailing dot.
+            if ((a >> 12) & 1) == 1 {
+                string.push_char(mut out, '.')
+                push_u64(mut out, b % 1000000)
+            } else {
+                push_u64(mut out, b % 1000000)
+                string.push_char(mut out, '.')
+            }
+        }
+        string.push_char(mut out, '\n')
+    }
+    take out
+}
+
+fn generate_all(d: Dir) -> Result[(), String] waits {
+    let mut rng = CORPUS_SEED
+    let short_txt = gen_short(mut rng)
+    std.file.write(d, "short.txt", string.as_bytes(short_txt)) ?=> |_| "write short.txt"
+    let full64_txt = gen_full64(mut rng)
+    std.file.write(d, "full64.txt", string.as_bytes(full64_txt)) ?=> |_| "write full64.txt"
+    let extreme_txt = gen_extreme(mut rng)
+    std.file.write(d, "extreme.txt", string.as_bytes(extreme_txt)) ?=> |_| "write extreme.txt"
+    let mixed32_txt = gen_mixed32(mut rng)
+    std.file.write(d, "mixed32.txt", string.as_bytes(mixed32_txt)) ?=> |_| "write mixed32.txt"
+    let neg_txt = gen_negative(mut rng)
+    std.file.write(d, "negative.txt", string.as_bytes(neg_txt)) ?=> |_| "write negative.txt"
+    Ok(())
+}

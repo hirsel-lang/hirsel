@@ -192,6 +192,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
 | [`odiff`](workloads/odiff/) | RGBA comparison, antialiasing and complete PNG and JPEG file jobs against odiff |
 | [`yaml-tree-drop`](workloads/yaml-tree-drop/) | YAML 1.2 Core Schema owned `Value` parse, prune, replace and recursive teardown with `hirsel.ai/yaml` against rapidyaml and an owned C++ tree |
+| [`std-float-parse`](workloads/std-float-parse/README.md) | Exact IEEE-754 decimal `f64` and `f32` parsing (`std.float.parse64` / `parse32`) across 4,000,000 frozen tokens against `fast_float` 9.0.2 |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
