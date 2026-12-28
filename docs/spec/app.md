@@ -827,7 +827,8 @@ release with its current approval. If an earlier attempt was sent, the host
 says instead that it may have been applied. A lost reply, cancellation,
 competing dispatch or restart leaves the original binding in place. A pause on
 a later attempt cannot settle an earlier one. A hosted caller receives
-`platform.hosted.NotApplied`.
+`platform.hosted.NotApplied`. `hirsel call --instance` retries by itself
+and prints the refusal after four attempts.
 
 These refusals never mean missing permission.
 

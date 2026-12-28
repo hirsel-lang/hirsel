@@ -30,10 +30,18 @@ type InstalledSession {
 }
 
 /// How a delivery ended: a printed outcome and whether the entry returned a value, a refusal that
-/// reached no entry, or no answer that settles it.
-type Delivery = Settled(String, bool) | Declined(u8, String) | Unsettled(String)
+/// reached no entry, a stop by an App update before the call was applied, or no answer that settles
+/// it.
+type Delivery = Settled(String, bool) | Declined(u8, String) | Switched(String) | Unsettled(String)
 
 const INSTALLED_PREFIX: String = "hirsel call --instance: "
+
+/// The helper's status for a step that an App update stopped before it was applied.
+const INSTALLED_SWITCH: u8 = 69
+
+/// How often a call meets an update before its refusal is printed. Opening the App waits until it
+/// serves, so each turn sees a later state of the update.
+const SWITCH_TURNS: u64 = 4
 
 const INSTALLED_REPLY: String = "the host's reply does not describe this App entry"
 
@@ -268,13 +276,23 @@ fn open_session(
     for field in target {
         list.push(mut fields, clone(field))
     }
-    let (status, out, err) = session_step(local, fields, issue) ?=> |why| (75, why)
-    if status != 0 {
-        return Error((status, refusal_reason(status, err, INSTALLED_PREFIX)))
+    let mut turn = 1u64
+    loop {
+        let (status, out, err) = session_step(local, fields, issue) ?=> |why| (75, why)
+        if status == INSTALLED_SWITCH {
+            if turn == SWITCH_TURNS {
+                return Error((1, refusal_reason(status, err, INSTALLED_PREFIX)))
+            }
+            turn += 1
+            continue
+        }
+        if status != 0 {
+            return Error((status, refusal_reason(status, err, INSTALLED_PREFIX)))
+        }
+        let raw = clone(std.string.trim(string.lossy_utf8(out)))
+        let session = installed_session(raw) ?=> |why| (65, why)
+        return Ok((take raw, take session))
     }
-    let raw = clone(std.string.trim(string.lossy_utf8(out)))
-    let session = installed_session(raw) ?=> |why| (65, why)
-    Ok((take raw, take session))
 }
 
 fn deliver(
@@ -306,7 +324,9 @@ fn deliver(
         },
         Ok((status, _, err)) => {
             let why = refusal_reason(status, err, INSTALLED_PREFIX)
-            if status == 1 || status == 64 || status == 67 || status == 77 {
+            if status == INSTALLED_SWITCH {
+                Switched(take why)
+            } else if status == 1 || status == 64 || status == 67 || status == 77 {
                 Declined(status, take why)
             } else {
                 Unsettled(take why)
@@ -397,12 +417,6 @@ pub fn installed_call(
         json: false,
         operation: Helper(HelperRequest(image: "fleet_ask", state: None, arguments: [])),
     )
-    let refuse = scoped fn(exit: table.ExitClass, code: String, why: String) -> render.Output {
-        declined(false, "call", Class(clone(exit)), code, render.terminal(why))
-    }
-    let refused = scoped fn(status: u8, why: String) -> render.Output {
-        read_refusal(plan, status, string.as_bytes(why), "failed", "")
-    }
     let local = match saved_host(plan, asked.context, resolve) {
         Ok(take local) => take local,
         Error(why) => return clone(why),
@@ -410,6 +424,26 @@ pub fn installed_call(
     let request = match asked.request_id {
         Some(given) => std.hex.encode(result.unwrap(std.hex.decode_string(given))),
         None => std.hex.encode(fresh_id()),
+    }
+    call_turn(plan, asked, local, request, 1, issue, records, tell)
+}
+
+/// One attempt at a call. An App update that stopped it before it was applied starts the next one.
+fn call_turn(
+    plan: Plan,
+    asked: InstalledCall,
+    local: LocalCatalog,
+    request: String,
+    turn: u64,
+    issue: scoped fn(String, List[String], Bytes) -> Result[(u8, Bytes, Bytes), String] waits,
+    records: scoped fn(String, RequestChange) -> RequestAnswer waits,
+    tell: scoped fn(String) -> () waits,
+) -> render.Output waits {
+    let refuse = scoped fn(exit: table.ExitClass, code: String, why: String) -> render.Output {
+        declined(false, "call", Class(clone(exit)), code, render.terminal(why))
+    }
+    let refused = scoped fn(status: u8, why: String) -> render.Output {
+        read_refusal(plan, status, string.as_bytes(why), "failed", "")
     }
     let key = "call-\(catalog_name(local))-\(request)"
     let reply_key = "\(key)-reply"
@@ -528,7 +562,9 @@ pub fn installed_call(
                 },
             }
         }
-        tell("operation \(request)\n")
+        if turn == 1 {
+            tell("operation \(request)\n")
+        }
     }
     match deliver(local, session, 0, request, argument, false, issue) {
         Settled(text, ok) => {
@@ -574,6 +610,20 @@ pub fn installed_call(
                 let _ = records(key, ForgetRequest(clone(saved)))
             }
             refused(status, why)
+        },
+        Switched(why) => {
+            if repeated {
+                return refused(
+                    1, "the earlier outcome of this request stays unknown, because the host no longer accepts it: \(why)",
+                )
+            }
+            if !reads {
+                let _ = records(key, ForgetRequest(clone(saved)))
+            }
+            if turn == SWITCH_TURNS {
+                return refused(1, why)
+            }
+            call_turn(plan, asked, local, request, turn + 1, issue, records, tell)
         },
         Unsettled(why) => {
             if chosen.recovered {
@@ -639,14 +689,16 @@ pub fn installed_mcp(
             scoped fn(at: u64, argument: Bytes) -> Result[(String, bool), String] waits {
                 match run(at, argument) {
                     Settled(text, ok) => Ok((clone(text), ok)),
-                    Declined(_, why) => Ok((agent_problem("NotSent", why), false)),
+                    Declined(_, why) | Switched(why) => Ok((agent_problem("NotSent", why), false)),
                     Unsettled(why) => Ok((agent_problem("InDoubt", why), false)),
                 }
             },
             scoped fn(at: u64, argument: Bytes) -> Result[String, String] waits {
                 match run(at, argument) {
                     Settled(text, _) => Ok(clone(text)),
-                    Declined(_, why) | Unsettled(why) => Error(render.terminal(why)),
+                    Declined(_, why)
+                        | Switched(why)
+                        | Unsettled(why) => Error(render.terminal(why)),
                 }
             },
         ),
