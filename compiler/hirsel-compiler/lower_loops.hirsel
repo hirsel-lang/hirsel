@@ -945,7 +945,7 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     if let NoReads = view plan {
-        return cur
+        return finish_reuse_led(b, take cur, mut known)
     }
     let retained = match view cur {
         Some(w) => retain_list_headers(w, mut known, take plan),
@@ -953,12 +953,25 @@ pkg fn reuse_led(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     if let Some(take r) = take retained {
         let again = reuse_words(r, mut known)
-        if again != None {
-            return again
+        let after = if let Some(take w) = take again {
+            Some(take w)
+        } else {
+            Some(take r)
         }
-        return Some(take r)
+        return finish_reuse_led(b, take after, mut known)
     }
-    cur
+    finish_reuse_led(b, take cur, mut known)
+}
+
+fn finish_reuse_led(b: ir.Body, take cur: Option[ir.Body], mut known: Known) -> Option[ir.Body] {
+    let clamped = match view cur {
+        Some(w) => clamp_loops(w, mut known),
+        None => clamp_loops(b, mut known),
+    }
+    if clamped != None {
+        return clamped
+    }
+    take cur
 }
 
 fn looping(known: Known) -> bool {
@@ -972,23 +985,515 @@ fn looping(known: Known) -> bool {
 // `held_counter` for the loops that still tick: a slow tick goes back to a copy's tests with a
 // later count, which what the way in proves of them must allow for.
 pkg fn tested_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let mut out = pick_loops(b, mut known)
+    let clamped = clamp_loops(b, mut known)
+    let mut out = match view clamped {
+        Some(w) => pick_loops(w, mut known),
+        None => pick_loops(b, mut known),
+    }
     let roomy = match view out {
         Some(w) => room_loops(w, mut known),
-        None => room_loops(b, mut known),
+        None => match view clamped {
+            Some(w) => room_loops(w, mut known),
+            None => room_loops(b, mut known),
+        },
     }
     if option.is_some(view roomy) {
         out = take roomy
     }
-    let Some(take copied) = out else {
+    if let Some(take copied) = out {
+        let w = option.unwrap_or(reuse_words(copied, mut known), copied)
+        let split = split_tests(w, mut known)
+        if option.is_none(view split) {
+            return Some(take w)
+        }
+        return split
+    }
+    let Some(take w) = clamped else {
         return split_tests(b, mut known)
     }
-    let w = option.unwrap_or(reuse_words(copied, mut known), copied)
     let split = split_tests(w, mut known)
     if option.is_none(view split) {
         return Some(take w)
     }
     split
+}
+
+// A loop-invariant bound available before a loop header.
+type ClampBound: key = ClampConst(bits: u64) | ClampValue(value: ir.ValueId)
+
+// How a header comparison and an immediate pure early-exit guard on the same value combine.
+type ClampKind =
+    ClampSelect(cmp_op: ir.CompareOp, head_op: ir.CompareOp, b1: ClampBound, b2: ClampBound)
+    | ClampKeepHead
+
+type ClampPlan {
+    head: u64,
+    mid: u64,
+    stay1: ir.EdgeId,
+    leave1: ir.EdgeId,
+    stay2: ir.EdgeId,
+    into: List[u64],
+    idx: ir.ValueId,
+    ty: ir.Int,
+    origin: ir.Origin,
+    kind: ClampKind,
+}
+
+const CLAMP_ROUNDS: u64 = 8
+
+// Combines a loop header's ordering test with an immediate pure early-exit guard on the same
+// value against another loop-invariant bound when both leave to the same exit with the same
+// arguments, e.g. `for i in 0 .. n { if i >= cap { break } ... }` -> `i < min(n, cap)`.
+fn clamp_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let mut cur: Option[ir.Body] = None
+    for _ in 0u64 .. CLAMP_ROUNDS {
+        let plan = match view cur {
+            Some(w) => find_clamp(w, mut known),
+            None => find_clamp(b, mut known),
+        }
+        let Some(p) = plan else {
+            break
+        }
+        let next = match view cur {
+            Some(w) => apply_clamp(w, p),
+            None => apply_clamp(b, p),
+        }
+        cur = Some(option.unwrap_or(reuse_words(next, mut known), next))
+    }
+    cur
+}
+
+fn clamp_defs(b: ir.Body) -> List[u64] {
+    let mut defs: List[u64] = ir.empty_list()
+    ir.fill(mut defs, ir.names(b), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, ..) | ir.Compare(result: r, ..) => {
+                defs[ir.value_name(r)] = i
+            }
+            ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    take defs
+}
+
+fn find_clamp(b: ir.Body, mut known: Known) -> Option[ClampPlan] {
+    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = clamp_defs(b)
+    for q in loop_groups(b, f, false, None) {
+        if let Some(plan) = loop_clamp(b, f, defs, q) {
+            return Some(plan)
+        }
+    }
+    None
+}
+
+fn clamp_follow_exit(b: ir.Body, f: PrFlow, start: ir.EdgeId) -> Option[ir.EdgeId] {
+    let mut cur = start
+    for _ in 0u64 .. 4 {
+        let t: u64 = int.widen(b.edges[int.widen(cur.id)].target.id)
+        if f.exc[t] || !list.is_empty(b.raises) && b.raises[t] != 0 {
+            return None
+        }
+        let blk = b.blocks[t]
+        if blk.params.len != 0 || blk.insts.len != 0 {
+            return Some(cur)
+        }
+        if let ir.Jump(next) = blk.term {
+            cur = next
+        } else {
+            return Some(cur)
+        }
+    }
+    Some(cur)
+}
+
+fn clamp_same_exit(b: ir.Body, f: PrFlow, e1: ir.EdgeId, e2: ir.EdgeId) -> bool {
+    let Some(a_id) = clamp_follow_exit(b, f, e1) else {
+        return false
+    }
+    let Some(c_id) = clamp_follow_exit(b, f, e2) else {
+        return false
+    }
+    let a = b.edges[int.widen(a_id.id)]
+    let c = b.edges[int.widen(c_id.id)]
+    if a.target != c.target || a.args.len != c.args.len {
+        return false
+    }
+    for i in 0u64 .. int.widen(a.args.len) {
+        if b.pool[int.widen(a.args.start) + i] != b.pool[int.widen(c.args.start) + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn clamp_bound_of(
+    b: ir.Body,
+    defs: List[u64],
+    u: Turned,
+    v: ir.ValueId,
+) -> Option[(ClampBound, Option[u64])] {
+    let name = ir.value_name(v)
+    let at = defs[name]
+    if at != PR_NONE {
+        if let ir.Const(bits: bits, ..) = b.insts[at] {
+            let bound = if u.within[name] {
+                ClampConst(bits: bits)
+            } else {
+                ClampValue(value: v)
+            }
+            return Some((bound, Some(bits)))
+        }
+    }
+    if !u.within[name] {
+        return Some((ClampValue(value: v), None))
+    }
+    None
+}
+
+fn clamp_combine(
+    ty: ir.Int,
+    rel1: ir.CompareOp,
+    b1: ClampBound,
+    k1: Option[u64],
+    rel2: ir.CompareOp,
+    b2: ClampBound,
+    k2: Option[u64],
+) -> Option[ClampKind] {
+    let top = greatest(ty)
+    let signed = rw_signed(ty)
+    match (rel1, rel2) {
+        (ir.Lt, ir.Lt) => if b1 == b2 {
+            Some(ClampKeepHead)
+        } else {
+            Some(ClampSelect(cmp_op: ir.Lt, head_op: ir.Lt, b1: b1, b2: b2))
+        },
+        (ir.Le, ir.Le) => if b1 == b2 {
+            Some(ClampKeepHead)
+        } else {
+            Some(ClampSelect(cmp_op: ir.Lt, head_op: ir.Le, b1: b1, b2: b2))
+        },
+        (ir.Gt, ir.Gt) => if b1 == b2 {
+            Some(ClampKeepHead)
+        } else {
+            Some(ClampSelect(cmp_op: ir.Gt, head_op: ir.Gt, b1: b1, b2: b2))
+        },
+        (ir.Ge, ir.Ge) => if b1 == b2 {
+            Some(ClampKeepHead)
+        } else {
+            Some(ClampSelect(cmp_op: ir.Gt, head_op: ir.Ge, b1: b1, b2: b2))
+        },
+        (ir.Lt, ir.Le) => if let Some(c2) = k2 && c2 <= top {
+            if c2 == top {
+                Some(ClampKeepHead)
+            } else {
+                Some(ClampSelect(
+                    cmp_op: ir.Lt,
+                    head_op: ir.Lt,
+                    b1: b1,
+                    b2: ClampConst(bits: c2 + 1),
+                ))
+            }
+        } else if let Some(c1) = k1 && c1 > 0 && c1 <= top {
+            Some(ClampSelect(cmp_op: ir.Lt, head_op: ir.Le, b1: ClampConst(bits: c1 - 1), b2: b2))
+        } else {
+            None
+        },
+        (ir.Le, ir.Lt) => if let Some(c2) = k2 && c2 > 0 && c2 <= top {
+            Some(ClampSelect(cmp_op: ir.Lt, head_op: ir.Le, b1: b1, b2: ClampConst(bits: c2 - 1)))
+        } else if let Some(c1) = k1 && c1 < top {
+            Some(ClampSelect(cmp_op: ir.Lt, head_op: ir.Lt, b1: ClampConst(bits: c1 + 1), b2: b2))
+        } else {
+            None
+        },
+        (ir.Gt, ir.Ge) => if let Some(c2) = k2 && c2 <= top {
+            if c2 == 0 && !signed {
+                Some(ClampKeepHead)
+            } else if c2 > 0 {
+                Some(ClampSelect(
+                    cmp_op: ir.Gt,
+                    head_op: ir.Gt,
+                    b1: b1,
+                    b2: ClampConst(bits: c2 - 1),
+                ))
+            } else {
+                None
+            }
+        } else if let Some(c1) = k1 && c1 < top {
+            Some(ClampSelect(cmp_op: ir.Gt, head_op: ir.Ge, b1: ClampConst(bits: c1 + 1), b2: b2))
+        } else {
+            None
+        },
+        (ir.Ge, ir.Gt) => if let Some(c2) = k2 && c2 < top {
+            Some(ClampSelect(cmp_op: ir.Gt, head_op: ir.Ge, b1: b1, b2: ClampConst(bits: c2 + 1)))
+        } else if let Some(c1) = k1 && c1 > 0 && c1 <= top {
+            Some(ClampSelect(cmp_op: ir.Gt, head_op: ir.Gt, b1: ClampConst(bits: c1 - 1), b2: b2))
+        } else {
+            None
+        },
+        (
+            ir.Eq | ir.Ne | ir.Lt | ir.Le | ir.Gt | ir.Ge,
+            ir.Eq | ir.Ne | ir.Lt | ir.Le | ir.Gt | ir.Ge
+        ) => None,
+    }
+}
+
+fn loop_clamp(b: ir.Body, f: PrFlow, defs: List[u64], q: Turning) -> Option[ClampPlan] {
+    if !natural_loop(f, q) || q.head == 0 || list.is_empty(q.into) {
+        return None
+    }
+    for e in q.into {
+        if f.exc[f.src[e]] {
+            return None
+        }
+    }
+    let h = q.head
+    let ir.Branch(condition: v1, yes: y1, no: n1) = b.blocks[h].term else {
+        return None
+    }
+    let y1_in = q.inside[int.widen(b.edges[int.widen(y1.id)].target.id)]
+    let n1_in = q.inside[int.widen(b.edges[int.widen(n1.id)].target.id)]
+    if y1_in == n1_in {
+        return None
+    }
+    let (stay1, leave1, stay1_yes) = if y1_in {
+        (y1, n1, true)
+    } else {
+        (n1, y1, false)
+    }
+    let mut prev = h
+    let mut mid: u64 = int.widen(b.edges[int.widen(stay1.id)].target.id)
+    let mut reached_branch = false
+    for _ in 0u64 .. 4 {
+        if mid == h
+            || !q.inside[mid]
+            || f.exc[mid]
+            || (!list.is_empty(b.raises) && b.raises[mid] != 0)
+            || b.blocks[mid].params.len != 0
+            || list.len(f.preds[mid]) != 1
+            || f.preds[mid][0] != prev {
+            return None
+        }
+        let mid_r = b.blocks[mid].insts
+        for i in int.widen(mid_r.start) .. ir.end(mid_r) {
+            if !guard_pure_stay_inst(b.insts[i]) {
+                return None
+            }
+        }
+        if let ir.Jump(next) = b.blocks[mid].term {
+            prev = mid
+            mid = int.widen(b.edges[int.widen(next.id)].target.id)
+        } else {
+            reached_branch = true
+            break
+        }
+    }
+    if !reached_branch {
+        return None
+    }
+    let ir.Branch(condition: v2, yes: y2, no: n2) = b.blocks[mid].term else {
+        return None
+    }
+    let y2_in = q.inside[int.widen(b.edges[int.widen(y2.id)].target.id)]
+    let n2_in = q.inside[int.widen(b.edges[int.widen(n2.id)].target.id)]
+    if y2_in == n2_in {
+        return None
+    }
+    let (stay2, leave2, stay2_yes) = if y2_in {
+        (y2, n2, true)
+    } else {
+        (n2, y2, false)
+    }
+    if !clamp_same_exit(b, f, leave1, leave2) {
+        return None
+    }
+    let at1 = defs[ir.value_name(v1)]
+    let at2 = defs[ir.value_name(v2)]
+    if at1 == PR_NONE || at2 == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op1, ty: ty1, left: l1, right: r1, ..) = b.insts[at1] else {
+        return None
+    }
+    let ir.Compare(op: op2, ty: ty2, left: l2, right: r2, ..) = b.insts[at2] else {
+        return None
+    }
+    if ty1 != ty2 {
+        return None
+    }
+    let eff1 = if stay1_yes {
+        op1
+    } else {
+        ir.opposite(op1)
+    }
+    let eff2 = if stay2_yes {
+        op2
+    } else {
+        ir.opposite(op2)
+    }
+    let u = turn_defs(b, q, None)
+    let origin = if list.len(b.origins) == list.len(b.insts) {
+        b.origins[at1]
+    } else {
+        ir.origin(0, false, 0)
+    }
+    for (
+        idx,
+        other1,
+        rel1,
+        other2,
+        rel2,
+    ) in [
+        (l1, r1, eff1, r2, eff2),
+        (l1, r1, eff1, l2, mirrored(eff2)),
+        (r1, l1, mirrored(eff1), r2, eff2),
+        (r1, l1, mirrored(eff1), l2, mirrored(eff2)),
+    ] {
+        let match_idx = (idx == l1 || idx == r1) && (idx == l2 || idx == r2)
+        if !match_idx || idx == other1 || idx == other2 {
+            continue
+        }
+        // Confirm `idx` is actually the shared operand in this pairing.
+        let paired = (idx == l1 && other1 == r1 || idx == r1 && other1 == l1)
+            && (idx == l2 && other2 == r2 || idx == r2 && other2 == l2)
+        if !paired {
+            continue
+        }
+        let Some((b1, k1)) = clamp_bound_of(b, defs, u, other1) else {
+            continue
+        }
+        let Some((b2, k2)) = clamp_bound_of(b, defs, u, other2) else {
+            continue
+        }
+        let Some(kind) = clamp_combine(ty1, rel1, b1, k1, rel2, b2, k2) else {
+            continue
+        }
+        return Some(ClampPlan(
+            head: h,
+            mid: mid,
+            stay1: stay1,
+            leave1: leave1,
+            stay2: stay2,
+            into: clone(q.into),
+            idx: idx,
+            ty: ty1,
+            origin: origin,
+            kind: kind,
+        ))
+    }
+    None
+}
+
+fn clamp_materialize(
+    mut w: ir.Body,
+    bound: ClampBound,
+    origin: ir.Origin,
+    keep_origins: bool,
+) -> ir.ValueId {
+    match bound {
+        ClampValue(value: v) => v,
+        ClampConst(bits: bits) => {
+            let c = fresh_value(mut w)
+            ir.push(mut w.insts, ir.Const(result: c, bits: bits))
+            if keep_origins {
+                ir.push(mut w.origins, origin)
+            }
+            c
+        }
+    }
+}
+
+fn apply_clamp(b: ir.Body, plan: ClampPlan) -> ir.Body {
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let mut w = ir.dup(b)
+    w.blocks[plan.mid].term = ir.Jump(plan.stay2)
+    match plan.kind {
+        ClampKeepHead => keep_reached(w, reached_blocks(w)),
+        ClampSelect(cmp_op: cmp_op, head_op: head_op, b1: b1, b2: b2) => {
+            let ph_id = list.len(w.blocks)
+            let ph_start = list.len(w.insts)
+            let v1 = clamp_materialize(mut w, b1, plan.origin, keep_origins)
+            let v2 = clamp_materialize(mut w, b2, plan.origin, keep_origins)
+            let cmp_v = fresh_value(mut w)
+            ir.push(
+                mut w.insts,
+                ir.Compare(op: cmp_op, ty: plan.ty, result: cmp_v, left: v1, right: v2),
+            )
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+            }
+            let clamped = fresh_value(mut w)
+            let callee = intrinsic_name(mut w, machine.SELECT_WORD)
+            ir.push(mut w.insts, pk_call(mut w, callee, [cmp_v, v1, v2], clamped))
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+            }
+            let ph_insts = pk_range(ph_start, list.len(w.insts))
+            if list.len(plan.into) == 1 {
+                let e = plan.into[0]
+                let orig_args = w.edges[e].args
+                let jump = step_edge(mut w, ir.BlockId(id: ir.narrow(plan.head)), orig_args)
+                let none = ir.Range(start: 0, len: 0)
+                w.edges[e] = ir.Edge(target: ir.BlockId(id: ir.narrow(ph_id)), args: none)
+                ir.push(mut w.blocks, ir.Block(params: none, insts: ph_insts, term: ir.Jump(jump)))
+            } else {
+                let mut ps: List[ir.ValueId] = ir.empty_list()
+                for _ in 0u64 .. int.widen(w.blocks[plan.head].params.len) {
+                    ir.push(mut ps, fresh_value(mut w))
+                }
+                let opening = pk_pool(mut w, ps)
+                let jump = fresh_edge(mut w, plan.head, ps)
+                for e in plan.into {
+                    w.edges[e].target = ir.BlockId(id: ir.narrow(ph_id))
+                }
+                ir.push(
+                    mut w.blocks,
+                    ir.Block(params: opening, insts: ph_insts, term: ir.Jump(jump)),
+                )
+            }
+            if !list.is_empty(w.raises) {
+                ir.push(mut w.raises, 0)
+            }
+            let h_start = list.len(w.insts)
+            let old_r = w.blocks[plan.head].insts
+            for k in int.widen(old_r.start) .. ir.end(old_r) {
+                let inst = w.insts[k]
+                ir.push(mut w.insts, inst)
+                if keep_origins {
+                    let orig = w.origins[k]
+                    ir.push(mut w.origins, orig)
+                }
+            }
+            let v_new = fresh_value(mut w)
+            ir.push(
+                mut w.insts,
+                ir.Compare(op: head_op, ty: plan.ty, result: v_new, left: plan.idx, right: clamped),
+            )
+            if keep_origins {
+                ir.push(mut w.origins, plan.origin)
+            }
+            w.blocks[plan.head].insts = pk_range(h_start, list.len(w.insts))
+            w.blocks[plan.head].term = ir.Branch(condition: v_new, yes: plan.stay1, no: plan.leave1)
+            keep_reached(w, reached_blocks(w))
+        }
+    }
 }
 
 fn split_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
