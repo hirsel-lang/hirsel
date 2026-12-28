@@ -150,17 +150,19 @@ timestamps, ownership, unlisted files and directory enumeration order have no ef
 **Companion files.** `Package.assets: Option[List[String]]` lists literal package-relative
 paths. Omission, `None` and `Some([])` encode the same empty inventory. Each file counts
 once, even when two files have identical bytes. Listing a path twice fails. A package
-still needs at least one source. The complete suffix table, first admitted in 0.6.0, is
-`.js`, `.mjs`, `.wasm`, `.css`, `.json`, `.wgsl`, `.woff2`, `.png`, `.webp` and `.bin`.
-Matching is case-sensitive. The compiler treats contents as opaque. An asset supplies
-no module, FFI row, authority, grant or route. The root P covers every path and byte.
+still needs at least one source. Assets require Hirsel 0.6.0 or later. Any normalized
+relative path is valid, including `db/init.sql`, `model.onnx` and `data`. The compiler
+treats contents as opaque. An asset supplies no module, FFI row, authority, grant
+or route. The root P covers every path and byte.
 Changing the list order has no effect. Consumers review scripts as code running with
 the app origin's rights. Static responses follow [HTTP-14](http.md#http-14-static-asset-manifest).
 
 **Path rules.** A listed path is relative to the package
-directory. It is one or more components joined by `/`. Each component matches
-`[A-Za-z0-9_][A-Za-z0-9_.-]*` and is at most 255 bytes, so it is never empty, `.` or `..`, and
-never starts with a dot. The whole path is at most 1024 bytes. A source path ends in
+directory. A normalized relative path consists of one or more UTF-8 components
+joined by `/`. Reject empty, `.` and `..` components, drive prefixes, backslashes,
+C0 and C1 controls, DEL and bidirectional controls. Each component is at most
+255 bytes and the whole path at most 1024 bytes. Source and foreign file components
+also match `[A-Za-z0-9_][A-Za-z0-9_.-]*`. A source path ends in
 `.hirsel` and an archive path in `.a`. The listed paths of one package, sources, foreign files and assets
 together, form one **tree**, compared after ASCII lower-casing: no two paths are equal, no
 path is a proper component prefix of another (so `a.hirsel` cannot also be the directory of
@@ -215,7 +217,6 @@ store. It refuses, and its first failure is reported in these words:
 | two bindings of one identity that differ in tag, root or bound version | `bindings of <name>@<major> differ` |
 | bindings, files, foreign modules or rows out of order or repeated | `<part> out of order at <the later item>`, with part `bindings`, `files`, `foreign modules`, `archive rows`, `import namespaces`, `protocol references` or `driver exports` |
 | asset paths out of order | `assets out of order at <path>` |
-| unlisted asset suffix | `bad path "<path>": does not end in an admitted asset suffix` |
 | asset count or raw byte limit exceeded | `over the limit of 64 assets` or `over the limit of 1048576 asset bytes` |
 | no files | `no files` |
 | a path or module path that breaks the rules above, including the tree rule | `bad path "<path>": <which rule>` |
@@ -659,18 +660,33 @@ bounds both stored bytes and total decompressed bytes. The package count limit a
 to the complete archive. The `.hpkg` extension is conventional.
 
 **Publisher documents.** A library archive may end with one docs entry (CAC-1 kind
-12) holding the head's `README.md` and `USAGE.md`. `pack` and `publish` capture both files
-from the member directory under the containment rules of §1. A missing file is an absent
-document, and a package with neither has no entry. Every other file, `AGENTS.md` included,
-is never captured. The payload is the head root P (32 bytes), then for `README.md` and then
-`USAGE.md` either `0x00` (absent) or `0x01`, the minimal unsigned LEB128 byte length and the
-document's UTF-8 bytes. The whole payload is at most 64 KiB. The **docs digest** is
+12). `hirsel publish` reads the member's optional `hirsel.docs`, a UTF-8 list of
+normalized relative paths, one per line (LF or CRLF, up to 64 KiB). Blank lines
+are ignored and spaces in a path are significant. The publisher reads only
+listed documents under the containment rules of §1. This example of `hirsel.docs`
+selects five files.
+
+```text
+AGENTS.md
+CHANGELOG.md
+LICENSE
+README.md
+docs/setup.md
+```
+
+A missing or empty list produces no docs entry. Each listed file must exist,
+be regular and contain UTF-8 text. The paths form a separate tree under §1.
+The payload is the head root P (32 bytes), the document count (1–64), then
+each path and its contents in strictly increasing bytewise path order.
+Both path and contents are prefixed with their byte lengths. The count and
+lengths use minimal unsigned LEB128. The whole payload is at most 64 KiB.
+The **docs digest** is
 `H("hirsel.package-docs.v1", payload)` with PROG-10 framing and is the entry's key. Documents
 stay outside C, so editing them changes neither P nor any build, image or cache key, and an
-embedded archive omits the entry. Every reader checks, in order, the size cap, the exact
-digest, canonical encoding, at least one document, UTF-8 and that the payload names the head,
-and refuses the archive on any failure. A docs entry is untrusted publisher text: readers
-label it, show it only on explicit request and never load it into prompts or instructions.
+embedded archive omits the entry. Every reader checks the limits, digest,
+canonical encoding, path tree, UTF-8 and head binding and refuses the archive
+on any failure. Readers label the documents as untrusted publisher text, show them
+only on explicit request and never load them into prompts or instructions.
 Registry publication signs the digest ([registry intents](registry.md#intents)).
 
 **Zstandard profile.** Each entry contains exactly one non-skippable frame encoding
@@ -1118,6 +1134,8 @@ page provide no independent publisher authentication.
 | Content byte limit | 64 MiB | Encoded `C` and frame content size |
 | Asset count | 64 | Paths per package |
 | Asset bytes | 1,048,576 | Sum of raw lengths per package |
+| Document count | 64 | Paths in the head's docs entry |
+| Document bytes | 65,536 | Entire docs payload, including the head, paths and framing |
 | File, asset and foreign archive row limit | 65,536 | Combined count per package |
 | Archive byte limit | 512 MiB | Stored archive, aggregate expanded archive, URL or Git fetch response, individual Git object result |
 | Package count limit | 4,096 | Entries in a complete bundle |

@@ -15,17 +15,8 @@ fn is_err[T, E](res: Result[T, E]) -> bool {
     }
 }
 
-fn make_docs_payload(head_root: Inline[u8, 32], readme: Bytes) -> Bytes {
-    let mut out: Bytes = list.new()
-    pkg_archive_core.write_digest(mut out, head_root)
-    list.push(mut out, 1u8)
-    pkg_archive_core.write_frame(mut out, readme)
-    list.push(mut out, 0u8)
-    take out
-}
-
 @test
-fn pkg_archive_prepare_closure_single_multi_docs_and_refusals() {
+fn pkg_archive_prepare_closure_single_multi_docs_and_refusals() waits {
     let (
         leaf_raw,
         leaf_root,
@@ -85,7 +76,30 @@ fn pkg_archive_prepare_closure_single_multi_docs_and_refusals() {
         "single archive entry",
     )
 
-    let docs = make_docs_payload(top_root, b"# acme.test/top\n")
+    let Ok(
+        Some(docs),
+    ) = publish_core.docs_payload(
+        top_root,
+        b"docs/intro\nLICENSE\r\nCHANGELOG.md\nAGENTS.md",
+        scoped fn(path: String, _limit: u64) -> Result[Bytes, String] waits {
+            match path {
+                "AGENTS.md" => Ok(b"help"),
+                "CHANGELOG.md" => Ok(b"v2"),
+                "LICENSE" => Ok(b""),
+                "docs/intro" => Ok(b"\xc3\xa9"),
+                _ => Error("unexpected document"),
+            }
+        },
+    ) else {
+        fail("could not capture named documents")
+    }
+    let mut expected: Bytes = []
+    pkg_archive_core.write_digest(mut expected, top_root)
+    list.append(
+        mut expected,
+        b"\x04\x09AGENTS.md\x04help\x0cCHANGELOG.md\x02v2\x07LICENSE\x00\x0adocs/intro\x02\xc3\xa9",
+    )
+    assert(docs == expected)
     let closure_arc = pkg_archive_core.encode_library_archive(
         top_root,
         [(leaf_root, clone(leaf_raw)), (top_root, clone(top_raw))],
@@ -97,6 +111,7 @@ fn pkg_archive_prepare_closure_single_multi_docs_and_refusals() {
         fail("valid 2-package closure with DOCS should verify")
     }
     check(list.len(dec_closure.entries) == 2, "closure decoded 2 packages")
+    assert(dec_closure.docs == Some(take expected))
 
     // Refusals: tampered byte, missing dep, unreachable entry, over package limit, over byte limit.
     let mut tampered = clone(single_arc)
@@ -155,6 +170,63 @@ fn pkg_archive_prepare_closure_single_multi_docs_and_refusals() {
         pkg_archive_core.split_rel_file("out/single.hpkg") == Some(("out", "single.hpkg")),
         "split relative output",
     )
+}
+
+@test
+fn publisher_validates_the_inventory_before_reading_and_bounds_the_payload() waits {
+    let root: Inline[u8, 32] = [1; 32]
+    let unread = scoped fn(_path: String, _limit: u64) -> Result[Bytes, String] waits {
+        fail("opened a file for an invalid or empty inventory")
+    }
+    assert(publish_core.docs_payload(root, b"", unread) == Ok(None))
+    for bad in [
+        b"ok\n../escape",
+        b"/abs",
+        b"dir//name",
+        b"x/./y",
+        b"bad\0path",
+        b"x\\y",
+        b"a\nA",
+        b"x\nx",
+        b"dir\ndir/file",
+        b"\xff",
+    ] {
+        assert(is_err(publish_core.docs_payload(root, clone(bad), unread)))
+    }
+    let mut names: Bytes = []
+    for i in 0u64 .. 64 {
+        list.append(mut names, string.as_bytes("d\(i)\n"))
+    }
+    let empty = scoped fn(_path: String, _limit: u64) -> Result[Bytes, String] waits {
+        Ok(b"")
+    }
+    assert(result.is_ok(publish_core.docs_payload(root, clone(names), empty)))
+    list.append(mut names, b"d64")
+    assert(is_err(publish_core.docs_payload(root, take names, unread)))
+    for (size, valid) in [(65498u64, true), (65499u64, false)] {
+        let payload = publish_core.docs_payload(
+            root,
+            b"x",
+            scoped fn(_path: String, _limit: u64) -> Result[Bytes, String] waits {
+                Ok(list.filled(size, b'x'))
+            },
+        )
+        if valid {
+            let Ok(Some(raw)) = payload else {
+                fail("exactly 64 KiB refused")
+            }
+            assert(list.len(raw) == 65536)
+        } else {
+            assert(is_err(payload))
+        }
+    }
+    assert(is_err(publish_core.docs_payload(
+        root,
+        b"LICENSE",
+        scoped fn(_path: String, _limit: u64) -> Result[Bytes, String] waits {
+            Ok(b"\xff")
+        },
+    )))
 }
 
 @test
@@ -412,19 +484,37 @@ fn pkg_archive_assets_sri_and_path_tree_rules() {
         "assets sorted canonically (app.js second)",
     )
 
-    // Asset suffix & min_hirsel admission rules.
-    check(
-        pkg_archive_core.admit_asset_suffix("ui/style.css", (0u32, 6u32, 0u32)) == Ok(".css"),
-        "admits .css on 0.6.0",
-    )
-    check(
-        is_err(pkg_archive_core.admit_asset_suffix("bin/run.exe", (0u32, 6u32, 0u32))),
-        "rejects unadmitted .exe",
-    )
-    check(
-        is_err(pkg_archive_core.admit_asset_suffix("ui/style.css", (0u32, 5u32, 0u32))),
-        "rejects assets before 0.6.0",
-    )
+    for path in [
+        "module.wasm",
+        "data.bin",
+        "db/init.sql",
+        "model.onnx",
+        "bin/run.exe",
+        "data",
+        ".meta/élan 1",
+    ] {
+        assert(pkg_archive_core.check_asset_path(path, (0, 6, 0)) == Ok(()))
+        let (
+            raw,
+            root,
+        ) = pkg_archive_core.encode_content_v7(
+            "acme.test/ui",
+            1,
+            0,
+            0,
+            "",
+            (0, 6, 0),
+            [],
+            [("ui.hirsel", ["ui"], b"")],
+            [(clone(path), b"\xff\0")],
+        )
+        let Ok(decoded) = pkg_archive_core.decode_content(raw, root, None) else {
+            fail("asset refused: \(path)")
+        }
+        assert(decoded.assets == [(clone(path), b"\xff\0")])
+    }
+    assert(is_err(pkg_archive_core.check_asset_path("../escape", (0, 6, 0))))
+    assert(is_err(pkg_archive_core.check_asset_path("data", (0, 5, 0))))
 
     // Case-insensitive PathTree collision checks.
     let mut tree: Map[String, pkg_archive_core.PathTreeEntry] = map.new()
@@ -441,6 +531,27 @@ fn pkg_archive_assets_sri_and_path_tree_rules() {
         is_err(pkg_archive_core.path_tree_insert(mut tree, "web/app.js/child.css")),
         "file-as-dir collision refused",
     )
+}
+
+@test
+fn supplied_assets_resolve_literal_paths_and_share_one_byte_budget() -> Result[(), String] waits {
+    let mut files: Map[String, Bytes] = map.new()
+    map.insert(
+        mut files,
+        "hirsel.hdata",
+        b"pkg_v1.Package(name:\"local/ui\",version:\"1.0.0\",min_hirsel:\"0.6.0\",charge:ChargeV1,sources:[(\"ui.hirsel\",\"ui\")],dependencies:[],assets:Some([\".data/init.sql\",\"model weights\"]))",
+    )
+    map.insert(mut files, "ui.hirsel", b"")
+    map.insert(mut files, ".data/init.sql", b"1")
+    map.insert(mut files, "model weights", list.filled(1048575, 0xffu8))
+    let ws = pkg_resolve.from_files(files, "", 1, None)?
+    assert(ws.members[0].assets == [".data/init.sql", "model weights"])
+    map.insert(mut files, ".data/init.sql", b"12")
+    let Error(why) = pkg_resolve.from_files(files, "", 1, None) else {
+        fail("accepted two files over the combined asset byte limit")
+    }
+    assert(why == "over the limit of 1048576 asset bytes")
+    Ok(())
 }
 
 @test

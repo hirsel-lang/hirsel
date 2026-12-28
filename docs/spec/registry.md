@@ -151,7 +151,7 @@ An omitted manifest allowance yields an empty kind list. Admission rejects unkno
 duplicate or missing aliases, duplicate kinds and grants on toolchain bindings. These are
 the publisher's declared allowances for the consumer. Build-time authority checks still apply.
 `docs` is the head's docs digest `sha256:<64 hex>` ([packages §7](packages.md#7-package-archives-fetching-and-the-store)),
-or null when the package has neither `README.md` nor `USAGE.md`. Signing it binds the
+or null when the package has no docs entry. Signing it binds the
 publisher's documents to publisher, identity, version and P. A docs edit changes `docs` and
 never P.
 
