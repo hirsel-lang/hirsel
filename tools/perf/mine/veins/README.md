@@ -2,11 +2,13 @@
 
 A vein is one thing the compiler or runtime does worse than a native compiler, found by comparing a
 workload with its peer. Each has a directory named after the problem, such as
-`x64-variable-rotate`, that holds two files of at most 30 lines:
+`x64-variable-rotate`, that holds three files. The first two have at most 30 lines:
 
 - `main.hirsel`: ordinary Hirsel that shows the problem in one loop.
 - `twin.c`: the same loop in C. It does the same work without giving the C compiler anything the
   Hirsel source lacks. A difference in checks is part of the vein only when the name says so.
+- `baseline.hdata`: the measured ratios, the output at three sizes and the workloads. The
+  `manifest_laws` tests fail for a vein without one.
 
 Both take the number of iterations as their only argument and print one line that depends on every
 iteration. The lines must be equal. Fold every byte of the final state in order, as in
