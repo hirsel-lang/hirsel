@@ -661,26 +661,24 @@ their payload key as [HSE1](#keys-memory-and-replay) says, under the same exclus
 
 ### CT-1: Private kernel admission
 
-`@private_kernel` declares a monomorphic function with private scalar inputs
-and private buffer contents. The allocation address and length of a borrowed
-byte buffer are public. Private control flow, indexing, division, traps,
-callbacks, serialization and charges that depend on private data are refused.
-Direct callees must also satisfy the kernel contract. A private function
-cannot be taken as a callable or called from ordinary application code.
+Any package may declare a [`secret fn`](secret.md), whose body works on private bytes. In a
+kernel body the contents of a `Secret` are private, and the address and length of a borrowed
+byte buffer are public. Control flow, indexing, division, traps, callbacks, serialization and
+charges that depend on private data are refused.
 
-Only core states a kernel body. Hirsel checks each body that a read of core keeps, and
-checks every ordinary function the body reaches as a kernel. A kernel is `noalloc`, does
-not wait and only borrows its arguments. Private data may pass through bitwise operators,
+Hirsel checks every ordinary function that the body reaches as a kernel, in any package. Such a
+function is `noalloc`, does not wait and only borrows its arguments. Private data may pass through bitwise operators,
 shifts and rotations by a public count, `int.widen`, `int.truncate`, `int.swap_bytes` and
 the wrapping operations. A local that receives private data is private from then on.
-A kernel without a body names native code, which this check does not cover.
+`@private_kernel` marks a kernel of core, which cannot be taken as a callable or called from
+ordinary application code. One without a body names native code, which this check does not cover.
 
 `core.ct.Mask` holds an opaque comparison result. `eq_fixed` requires equal
 public lengths and reads every byte. `lookup_u8` requires a 256-byte table.
 It reads the table at fixed addresses and combines the bytes with masks.
 `select_u32` applies a mask to two words. The three unsigned value barriers
 preserve the input bits through an opaque register dependency in native code.
-`wipe` consumes a private region. Mechanical storage release erases every allocated byte before reuse,
+`sealed` returns private bytes as the new `Secret` of a `secret fn`. Mechanical storage release erases every allocated byte before reuse,
 including when a failed or exhausted finalizer abandons its body.
 
 Admission of production key material requires inspection of the final linked

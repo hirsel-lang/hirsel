@@ -326,9 +326,9 @@ fn step(x: u64) -> u64 { if x > 1000 { report(x) } else { x } }
 ```
 
 The modifier `secret` is contextual immediately before `fn`. It remains an ordinary
-identifier elsewhere, including in `secret.share(s)`. A `secret fn` declares a
-single [protected invocation](secret.md#invocation) with a named private kernel
-and a literal contract. Its declaration grants no rights. A byte designation
+identifier elsewhere, including in `secret.share(s)`. A `secret fn` computes on
+the bytes of the secrets that it takes ([SECRET-2](secret.md#secret-2-protected-invocation)).
+Its declaration grants no rights. A byte designation
 has type `Secret[Bytes]`. A designation for a closed record `Pair` of
 fixed-width fields has type `Secret[Pair]`. Both types are opaque. Passing, moving,
 borrowing or sharing a designation preserves its payload type. A bare

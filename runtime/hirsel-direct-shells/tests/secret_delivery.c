@@ -26,10 +26,9 @@ extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 
 #define OP(mode, handle, words) hirsel_core_host_io(ctx, 254, (handle), (words), (mode), 7)
 #define ROLE(s) (s), sizeof(s) - 1
-#define LAB "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 #define TOKEN "synthetic-token"
-#define PLAIN "mac stdout_plain host_stdin(agent)"
-enum { LINE, FRAMED };
+#define SEE "kernel(t@1/m.see)"
+#define PLAIN "mac stdout_plain host_stdin(agent) " SEE
 enum { DENIED = 1, INVALID, CLOSED, CAPACITY = 4, LATE = 4 };
 
 // No freed block may still hold the token. `charge` never exceeds a block's size.
@@ -52,30 +51,10 @@ static uint8_t observe(const View *v) {
     memcpy(seen, v[0].data, seen_len = v[0].len);
     return 0;
 }
-// `left=right` gives two counted children, and no `=` leaves the second absent. A leading `!`
-// claims one byte more than the slot holds.
-static uint8_t parse(const View *v) {
-    runs++;
-    const uint8_t *in = v[0].data, *at = memchr(in, '=', v[0].len);
-    Word n = at ? (Word)(at - in) : v[0].len, m = at ? v[0].len - n - 1 : ANY;
-    observe(v);
-    runs--;
-    memcpy(v[5].data + 8, in, n);
-    if (v[0].len && *in == '!') n = 57;
-    memcpy(v[5].data, &n, 8);
-    memcpy(v[5].data + 64, &m, 8);
-    if (at) memcpy(v[5].data + 72, at + 1, m);
-    v[5].data[128] = v[0].len;
-    return 0;
-}
-
-static const Input stream = {.len = ANY, .role = ROLE("frame:parse"), .mode = 1};
-static const Input key = {.len = ANY, .role = ROLE("key:mac")};
-static const Output counted[] = {{.at = 0, .len = 64, .zero = 1}, {.at = 64, .len = 64, .zero = 1}};
-static const Output fixed[] = {{.at = 0, .len = 64, .rights = ROLE(LAB ":half:open")}, {.at = 64, .len = 64, .zero = 1}};
-enum { PARSE, SEE, MIXED, ABSENT, ROWS };
-static Row kernels[ROWS];
-static const Table table = {ROWS, kernels};
+static const Input key = {.len = ANY};
+static const Row kernel = {.version = 3, .inputs = 1, .updated = NONE, .depth = ROOMY, .steps = 1,
+                           .name = SEE, .name_len = sizeof SEE - 1, .entry = observe, .input = &key};
+static const Table table = {1, &kernel};
 
 typedef struct { uint32_t recipient, sources; const char *role; Word role_len, zero; } Grant;
 typedef struct { Word count; const Grant *rows; } Grants;
@@ -121,10 +100,24 @@ static void fails(Outcome r, Word error) {
     assert(!r.status && r.error == error);
 }
 
-static Outcome capture(Word ctx, Word handle, int row, const char *uses, Word framing, Word max, Word *out) {
-    Operands o = {.uses = uses, .uses_len = strlen(uses)};
-    Word words[] = {(Word)&kernels[row], 0, (Word)&o, (Word)out, framing, max, 1, 3, now() + 2000000000};
+// The Secret, a status, and what the frame says for each of four public names.
+typedef struct {
+    Word id;
+    uint8_t status;
+    struct { uint8_t present, len[2], text[256]; } __attribute__((packed)) facts[4];
+} Taken;
+_Static_assert(offsetof(Taken, facts) == 9, "facts");
+typedef char Names[5][32];
+static Outcome capture(Word ctx, Word handle, const Names *names, const char *uses, void *to) {
+    Word words[] = {(Word)names, names ? sizeof *names : 0, (Word)uses, strlen(uses), (Word)to, 1, 3, now() + 2000000000};
     return OP(9, handle, words);
+}
+// What a kernel that may read the Secret receives.
+static void holds(Word ctx, Word id, const void *want, Word n) {
+    Operands none = {0};
+    Word words[] = {(Word)&kernel, (Word)&id, (Word)&none, 0};
+    ok(OP(0, 0, words));
+    assert(seen_len == n && !memcmp(seen, want, n));
 }
 static Outcome send_until(Word ctx, uint8_t mode, Word handle, Word secret, Word at) {
     Word mark[] = {2, 0, 0, 0};
@@ -148,7 +141,8 @@ static Outcome place(Word ctx, Word handle, Word *secrets, Word n, Word offsets)
 }
 
 static int in, out, stdout_end;
-static void feed(const char *s) { assert(write(in, s, strlen(s)) == (ssize_t)strlen(s)); }
+static void put(const void *s, Word n) { assert(write(in, s, n) == (ssize_t)n); }
+static void feed(const char *s) { put(s, strlen(s)); }
 // Exactly these bytes wait in the pipe.
 static void waits_in(int fd, const char *want) {
     char got[256];
@@ -180,64 +174,98 @@ static void finish(Word ctx, Word proc, Word *pipes) {
     hirsel_core_media_drop(ctx, proc);
 }
 
+static const Names names = {"password=", "user=", "host=", "\n", "\n"};
+
 static void captures(Word ctx) {
-    Word ids[3];
-    feed(TOKEN "=second\r\nrest");
-    assert(ok(capture(ctx, 7, PARSE, "mac", LINE, 64, ids)) == 0 && ids[0] && ids[1]);
+    Taken t;
+    feed(TOKEN "\r\nrest");
+    ok(capture(ctx, 7, 0, SEE, &t));
+    assert(t.status == 1);
+    holds(ctx, t.id, ROLE(TOKEN "\r"));
+    hirsel_core_secret_drop(ctx, t.id);
     waits_in(0, "rest");
-    // The disclosed byte follows both handles.
-    assert((uint8_t)ids[2] == sizeof TOKEN - 1 + 8);
-    Operands none = {0};
-    Word see[] = {(Word)&kernels[SEE], (Word)&ids[1], (Word)&none, 0};
-    ok(OP(0, 0, see));
-    assert(seen_len == 7 && !memcmp(seen, "second\r", 7));
-    hirsel_core_secret_drop(ctx, ids[0]);
-    hirsel_core_secret_drop(ctx, ids[1]);
+    feed("\n");
+    ok(capture(ctx, 7, 0, SEE, &t));
+    assert(t.status == 2 && !t.id);
 
-    feed("a\nb\n\nZ");
-    ok(capture(ctx, 7, PARSE, "mac", FRAMED, 64, ids));
-    assert(seen_len == 4 && !memcmp(seen, "a\nb\n", 4) && ids[0] && !ids[1]);
-    waits_in(0, "Z");
-    hirsel_core_secret_drop(ctx, ids[0]);
+    // SECRET-1: a line holds at most 1024 bytes, a frame 4096, a sealed value 1024 and a public
+    // one 256. One name appears at most once, and no byte before the frame's end is a NUL.
+    static char x[8192];
+    memset(x, 'x', sizeof x);
+    put(x, 1024);
+    feed("\n");
+    ok(capture(ctx, 7, 0, SEE, &t));
+    holds(ctx, t.id, x, 1024);
+    hirsel_core_secret_drop(ctx, t.id);
+    put(x, 1025);
+    fails(capture(ctx, 7, 0, SEE, &t), INVALID);
 
-    // A frame may fill the limit exactly. One byte more refuses it, and so does a false length.
-    feed("1234\n");
-    ok(capture(ctx, 7, PARSE, "mac", LINE, 4, ids));
-    hirsel_core_secret_drop(ctx, ids[0]);
-    Word ran = runs;
-    ids[0] = ids[1] = 9;
-    feed("12345");
-    fails(capture(ctx, 7, PARSE, "mac", LINE, 4, ids), INVALID);
-    assert(runs == ran);
-    feed("!" TOKEN "\n");
-    fails(capture(ctx, 7, PARSE, "mac", LINE, 64, ids), INVALID);
-    assert(runs == ran + 1);
+    // `n` more bytes of filler follow `head`, and then `tail`.
+    static const struct { const char *head; Word n; const char *tail, *sealed, *user, *host; } frames[] = {
+        {"user=u\npassword=" TOKEN "\nhost=h.example\n", 0, "", TOKEN, "u", "h.example"},
+        {"password=password=user=1\n", 0, "", "password=user=1", 0, 0},
+        {"host=\nmy user=1\nuser\npassword=a\nUSER=2\n", 0, "", "a", 0, ""},
+        {"password=a\npassword=b\n", 0, "", 0, 0, 0},
+        {"password=a\nuser=1\nhost=2\nuser=1\n", 0, "", 0, 0, 0},
+        {"password=\nuser=" TOKEN "\n", 0, "", 0, 0, 0},
+        {"user=" TOKEN "\nhost=h\n", 0, "", 0, 0, 0},
+        {"password=", 1024, "\nuser=u\n", x, "u", 0},
+        {"password=", 1025, "\nuser=u\n", 0, 0, 0},
+        {"user=", 256, "\npassword=p\n", "p", x, 0},
+        {"user=", 257, "\npassword=p\n", 0, 0, 0},
+        {"password=p\n", 4084, "\n", "p", 0, 0},
+    };
+    for (unsigned i = 0; i < sizeof frames / sizeof *frames; i++) {
+        feed(frames[i].head);
+        put(x, frames[i].n);
+        feed(frames[i].tail);
+        feed("\nZ");
+        memset(&t, 9, sizeof t);
+        ok(capture(ctx, 7, &names, SEE " mac", &t));
+        char z;
+        assert(read(0, &z, 1) == 1 && z == 'Z');
+        const char *sealed = frames[i].sealed, *want[4] = {frames[i].user, frames[i].host};
+        if (t.status != (sealed ? 1 : 2)) fprintf(stderr, "frame %u has status %u\n", i, t.status);
+        assert(t.status == (sealed ? 1 : 2) && !t.id == !sealed);
+        for (int k = 0; k < 4; k++) {
+            uint8_t text[256] = {0};
+            Word n = want[k] ? want[k] == x ? frames[i].n : strlen(want[k]) : 0;
+            if (n) memcpy(text, want[k], n);
+            assert(t.facts[k].present == !!want[k] && t.facts[k].len[0] + 256 * t.facts[k].len[1] == (int)n);
+            assert(!memcmp(t.facts[k].text, text, 256));
+        }
+        if (!sealed) continue;
+        holds(ctx, t.id, sealed, sealed == x ? frames[i].n : strlen(sealed));
+        hirsel_core_secret_drop(ctx, t.id);
+    }
+    put(ROLE("password=a\0b\n\n"));
+    ok(capture(ctx, 7, &names, SEE, &t));
+    assert(t.status == 2 && !t.id);
+    feed("password=p\n");
+    put(x, 4086);
+    fails(capture(ctx, 7, &names, SEE, &t), INVALID);
 
     // These refuse before the stream is read.
     feed(TOKEN "\n");
-    ran = runs;
-    fails(capture(ctx, 7, PARSE, "mac host_stdin(vault)", LINE, 64, ids), INVALID);
-    fails(capture(ctx, 7, PARSE, "host_stdin(other)", LINE, 64, ids), INVALID);
-    fails(capture(ctx, 7, PARSE, "", LINE, 64, ids), INVALID);
-    fails(capture(ctx, 7, PARSE, "mac", LINE, 0, ids), INVALID);
-    fails(capture(ctx, 7, PARSE, "mac", 2, 64, ids), INVALID);
-    fails(capture(ctx, 7, SEE, "mac", LINE, 64, ids), DENIED);
-    fails(capture(ctx, 7, MIXED, "mac", LINE, 64, ids), DENIED);
-    fails(capture(ctx, 7, ABSENT, "mac", LINE, 64, ids), DENIED);
-    fails(capture(ctx, 5, PARSE, "mac", LINE, 64, ids), DENIED);
-    Word *here = (Word[]){(Word)&kernels[PARSE], (Word)ids, (Word)&none, (Word)ids};
-    fails(OP(0, 0, here), DENIED);
+    memset(&t, 9, sizeof t);
+    fails(capture(ctx, 7, 0, "mac host_stdin(vault)", &t), INVALID);
+    fails(capture(ctx, 7, 0, "host_stdin(other)", &t), INVALID);
+    fails(capture(ctx, 7, 0, "kernel(t@1)", &t), INVALID);
+    fails(capture(ctx, 7, 0, "", &t), INVALID);
+    Word words[] = {(Word)names, sizeof names - 1, (Word)SEE, sizeof SEE - 1, (Word)&t, 0, 0, 0};
+    fails(OP(9, 7, words), INVALID);
+    fails(capture(ctx, 5, 0, SEE, &t), DENIED);
     assert(hirsel_core_limit_enter(ctx, 100).ptr);
-    fails(capture(ctx, 7, PARSE, "mac", LINE, 64, ids), CAPACITY);
+    fails(capture(ctx, 7, 0, SEE, &t), CAPACITY);
     hirsel_core_limit_exit(ctx);
     waits_in(0, TOKEN "\n");
-    assert(runs == ran && ids[0] == 9 && ids[1] == 9);
+    assert(t.id == 0x0909090909090909 && t.status == 9);
 }
 
 static Word token(Word ctx, const char *uses) {
-    Word ids[3];
+    Word ids[2];
     feed(TOKEN "\n");
-    ok(capture(ctx, 7, PARSE, uses, LINE, 64, ids));
+    ok(capture(ctx, 7, 0, uses, ids));
     return ids[0];
 }
 
@@ -266,7 +294,7 @@ static void sends(Word ctx, Word cfg) {
     // Each offset takes its own Secret, and a count that differs is no message.
     Word pair[3] = {0};
     feed("second\n");
-    ok(capture(ctx, 7, PARSE, PLAIN, LINE, 64, pair));
+    ok(capture(ctx, 7, 0, PLAIN, pair));
     pair[1] = pair[0];
     pair[0] = both;
     assert(!ok(place(ctx, 5, pair, 2, 2)));
@@ -284,7 +312,7 @@ static void sends(Word ctx, Word cfg) {
     *provider = cfg;
     Word tty[6] = {0};
     Outcome r[] = {OP(5, 29, tty), OP(6, 29, tty), deliver(ctx, 7, 5, both), deliver(ctx, 8, 5, both),
-                   capture(ctx, 7, PARSE, "mac", LINE, 64, ids), place(ctx, 5, &both, 1, 1)};
+                   capture(ctx, 7, 0, "mac", ids), place(ctx, 5, &both, 1, 1)};
     *provider = live;
     for (int i = 0; i < 6; i++) fails(r[i], i < 2 ? 0x4000000300000008 : DENIED);
     waits_in(out, "");
@@ -292,7 +320,7 @@ static void sends(Word ctx, Word cfg) {
 
     // A child that exposes a token, then one that reads it in a role.
     Word pipes[3], from[3], proc = ok(start(ctx, "printf '" TOKEN "\\nmore'", 0, from));
-    ok(capture(ctx, from[1], PARSE, PLAIN, LINE, 64, ids));
+    ok(capture(ctx, from[1], 0, PLAIN, ids));
     finish(ctx, proc, from);
     fails(start(ctx, "touch effect", "other", pipes), DENIED);
     assert(access("effect", F_OK) == -1);
@@ -373,8 +401,8 @@ static uint8_t broken(Word ctx, Word cfg, Word unused) {
     (void)cfg; (void)unused;
     Word both = token(ctx, PLAIN), ids[3] = {9, 9, 9};
     close(in);
-    Outcome end = capture(ctx, 7, PARSE, "mac", LINE, 64, ids);
-    assert(ok(end) == 1 && !ids[0] && !ids[1]);
+    Outcome end = capture(ctx, 7, 0, "mac", ids);
+    assert(ok(end) == 1 && !ids[0]);
     close(out);
     Outcome r = deliver(ctx, 7, 5, both);
     fails(r, CLOSED);
@@ -387,9 +415,9 @@ static uint8_t ungranted(Word ctx, Word cfg, Word unused) {
     (void)cfg; (void)unused;
     Word ids[3], pipes[3];
     feed(TOKEN "\n");
-    fails(capture(ctx, 7, PARSE, "mac stdout_plain", LINE, 64, ids), INVALID);
-    fails(capture(ctx, 7, PARSE, "host_stdin(agent)", LINE, 64, ids), INVALID);
-    ok(capture(ctx, 7, PARSE, "mac", LINE, 64, ids));
+    fails(capture(ctx, 7, 0, "mac stdout_plain", ids), INVALID);
+    fails(capture(ctx, 7, 0, "host_stdin(agent)", ids), INVALID);
+    ok(capture(ctx, 7, 0, "mac", ids));
     fails(deliver(ctx, 7, 5, ids[0]), DENIED);
     fails(place(ctx, 5, ids, 1, 1), DENIED);
     fails(start(ctx, "exit 0", "agent", pipes), DENIED);
@@ -465,10 +493,7 @@ static uint8_t terminal(Word ctx, Word cfg, Word unused) {
     waits_in(out, "<<" TOKEN ">>");
     waits_in(0, "stdin");
     // A kernel sees the typed length, not the room that the line was read into.
-    Operands none = {0};
-    Word see[] = {(Word)&kernels[SEE], (Word)&secret, (Word)&none, 0};
-    ok(OP(0, 0, see));
-    assert(seen_len == sizeof TOKEN - 1 && !memcmp(seen, TOKEN, seen_len));
+    holds(ctx, secret, ROLE(TOKEN));
     return 0;
 }
 
@@ -576,13 +601,6 @@ static int through_pipe(void) {
 }
 
 int main(void) {
-    for (int i = 0; i < ROWS; i++) {
-        kernels[i] = (Row){.version = i == ABSENT ? 0 : 2, .inputs = 1, .outputs = 2, .updated = NONE, .depth = ROOMY, .disclosed = 1, .stage = 129,
-                           .steps = 1, .entry = parse, .input = &stream, .output = counted};
-        hex(kernels[i].contract, LAB);
-    }
-    kernels[SEE] = (Row){.version = 2, .inputs = 1, .updated = NONE, .depth = ROOMY, .steps = 1, .entry = observe, .input = &key};
-    kernels[MIXED].output = fixed;
     Grants all = {3, approved}, none = {0, approved};
     const Word tty = 1 << 28;
     assert(!child(live, &all, 0, -1) && !child(broken, &all, 0, -1));

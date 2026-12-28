@@ -270,7 +270,8 @@ type PolicySlots {
     mtls: PolicySpan,
     single: PolicySpan,
     stdout_plain: PolicySpan,
-    host_stdin: PolicySpan
+    host_stdin: PolicySpan,
+    kernel: PolicySpan
 }
 
 // A secret record is one designation: the common header, its policy, then this

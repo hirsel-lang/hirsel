@@ -1919,6 +1919,7 @@ build puts in `native.policy`:
 | `child_authority` | What the mode lets a child do: `none`, `named_profiles`, or `os_user` for the whole authority of the user who runs the program. |
 | `grants` | One row for each grant, with its `origin`, `name` and `scope`, in the record's order. `origin` is `root` for a grant the application's manifest declares and `build` for one a `--grant` gives. |
 | `disclosures` | One row for each [disclosure rule](secret.md#secret-7-plaintext-delivery): `origin`, `recipient` (`stdout_plain` or `host_stdin`), `role` (null for `stdout_plain`), `sources` (a list of the [rule's sources](secret.md#secret-7-plaintext-delivery)) and `warning`, which says who receives the plaintext. Empty for a program that discloses nothing. |
+| `secret_fns` | One row for each [`secret fn`](secret.md#secret-2-protected-invocation) that the file links: `right`, the right that a secret names to let it read, and `sha256`, the digest of its placed machine code. It is read from the file's code, not from the policy record, and no build or run is refused for it. |
 
 A file with no policy, more than one, or a policy that is malformed or
 contradicts itself is refused with exit 1. The policy is what the file says about

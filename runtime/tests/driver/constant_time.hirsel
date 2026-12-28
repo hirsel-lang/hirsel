@@ -1,12 +1,34 @@
-// Compares credentials of both roles, which links the core kernels the tests call.
-const ISSUER_PROGRAM: String =
-    #|pub fn main(issuer: Cred) -> Result[(), Exit] waits {
-    #|    let (access, refresh, first) = result.unwrap(cred.acquire(issuer, Never))
-    #|    result.unwrap(cred.use_access(issuer, access, first.generation, Never))
-    #|    let _ = result.unwrap(cred.renew(issuer, refresh, first.generation, 1, Never))
+// Runs its own secret fns, and is refused by the one that its keys do not name.
+const SECRET_PROGRAM: String =
+    #|secret fn same(a: Secret[Bytes], b: Secret[Bytes]) -> u8 {
+    #|    int.truncate(ct.select_u32(ct.eq_fixed(a, b), 1, 0))
+    #|}
+    #|
+    #|secret fn copied(a: Secret[Bytes], len: u64, uses: String) -> Secret[Bytes] { ct.sealed(a) }
+    #|
+    #|secret fn other(a: Secret[Bytes]) -> u8 { a[0] }
+    #|
+    #|fn key(text: String) -> Secret[Bytes] {
+    #|    let uses = "kernel(local/frames@1/main.copied) kernel(local/frames@1/main.same)"
+    #|    result.unwrap(secret.seal(clone(string.as_bytes(text)), uses))
+    #|}
+    #|
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let one = key("0123456789abcdef")
+    #|    let two = result.unwrap(copied(one, 16, "kernel(local/frames@1/main.same)"))
+    #|    assert(result.unwrap(same(one, two)) == 1)
+    #|    assert(result.unwrap(same(two, key("0123456789abcdeF"))) == 0)
+    #|    assert(result.is_err(other(one)))
+    #|    assert(result.is_err(copied(two, 16, "kernel(local/frames@1/main.same)")))
     #|    Ok(())
     #|}
     #|
+
+fn secret_fns() -> List[String] {
+    ["main.hirsel.same", "main.hirsel.copied", "main.hirsel.other"]
+}
+
+const KERNEL: String = "kernel(local/frames@1/main.same)"
 
 // Code that handles keys, by the start of a function's name. Every entry must match code in
 // both architectures, so that a rename cannot take a cipher out of the audit.
@@ -46,6 +68,7 @@ fn secret_code() -> List[String] {
         "secret_",
         "signature",
         "envelope",
+        "capture_",
     ]
 }
 
@@ -245,9 +268,8 @@ fn audit_code(h: Host, dir: String) -> Result[(), String] waits {
     report(h, "No variable-time instructions in the secret code of \(dir)")
 }
 
-// Builds the issuer program as `issuer`, and audits the kernels it carries and the core
-// functions they are made of.
-fn issuer_program(
+// Builds the program as `program`, and audits the secret fns it carries.
+fn secret_program(
     h: Host,
     work: String,
     cli: String,
@@ -256,17 +278,7 @@ fn issuer_program(
 ) -> Result[(), String] waits {
     let mut cmd: List[
         String,
-    ] = [
-        clone(cli),
-        "build",
-        "issuer-program",
-        "--grant",
-        "Cred:issuer=synthetic-v1",
-        "--report-frames",
-        "--json",
-        "-o",
-        "issuer",
-    ]
+    ] = [clone(cli), "build", "secret-program", "--report-frames", "--json", "-o", "program"]
     let mut tool: List[String] = ["objdump", "-drw"]
     let mut key = "traffic"
     if arm {
@@ -275,7 +287,7 @@ fn issuer_program(
         key = "stack_traffic"
     }
     let report = text(h, work, cmd)?
-    let segments = elf_load_segments(text(h, work, ["readelf", "-Wl", "issuer"])?)?
+    let segments = elf_load_segments(text(h, work, ["readelf", "-Wl", "program"])?)?
     let mut ranges: List[(String, u64, u64)] = []
     region r {
         let doc = std.json.parse(r, report) ?=> |_| "invalid frame report"
@@ -286,24 +298,19 @@ fn issuer_program(
         for i in 0u64 .. option.unwrap_or(std.json.array_len(frames), 0) {
             let frame = option.unwrap(std.json.array_get(frames, i))
             let name = std.json.text_field(frame, "function") ?=> |_| "unnamed frame"
-            if string.starts_with(name, "core.cred_intake.compare_")
-                || string.starts_with(name, "core.ct.") {
+            if list.contains(secret_fns(), name) {
                 let code = std.json.object_field(frame, key) ?=> |_| "\(name) has no \(key)"
                 let base = elf_vma(segments, prof_number(code, "file_offset")?)?
                 list.push(mut ranges, (clone(name), base, base + prof_number(code, "code_bytes")?))
             }
         }
     }
-    let mut kernels = 0u64
     let mut faults: List[String] = []
     for (name, start, end) in ranges {
-        if string.ends_with(name, "_kernel") {
-            kernels += 1
-        }
         let mut dump = clone(tool)
         extend(
             mut dump,
-            ["--no-show-raw-insn", "--start-address=\(start)", "--stop-address=\(end)", "issuer"],
+            ["--no-show-raw-insn", "--start-address=\(start)", "--stop-address=\(end)", "program"],
         )
         let listing = text(h, work, dump)?
         let mut at = 0u64
@@ -312,9 +319,10 @@ fn issuer_program(
             audit_line(name, line, mut faults)
         }
     }
-    verify(kernels == 2, "the issuer program has \(kernels) kernels that compare credentials")?
+    let linked = list.len(ranges)
+    verify(linked == 3, "the program links \(linked) of its 3 secret fns")?
     let why = joined(faults, "\n")
-    verify(list.is_empty(faults), "the issuer program is not constant time:\n\(why)")
+    verify(list.is_empty(faults), "the program is not constant time:\n\(why)")
 }
 
 // Runs the protected calls and the secret-taint program on the objects of each directory,
@@ -330,16 +338,19 @@ fn constant_time(
     let tests = absolute(h, "\(DIRECT)/tests")?
     let server = absolute(h, "runtime/testdata/tls/server")?
     run(h, work, ["ln", "-s", server, "server"])?
-    run(h, work, ["mkdir", "issuer-program"])?
-    save(h, "\(work)/issuer-program/hirsel.hdata", FRAME_PACKAGE)?
-    save(h, "\(work)/issuer-program/main.hirsel", ISSUER_PROGRAM)?
+    run(h, work, ["mkdir", "secret-program"])?
+    save(h, "\(work)/secret-program/hirsel.hdata", FRAME_PACKAGE)?
+    save(h, "\(work)/secret-program/main.hirsel", SECRET_PROGRAM)?
     for dir in dirs {
         let arm = is_arm(h, dir)?
-        issuer_program(h, work, cli, dir, arm)?
+        secret_program(h, work, cli, dir, arm)?
         let mut start: List[String] = []
         if arm {
             start = ["qemu-aarch64-static", "-L", "/usr/aarch64-linux-gnu"]
         }
+        let mut program = clone(start)
+        list.push(mut program, "./program")
+        run(h, work, program)?
         for (
             name,
             wraps,
@@ -375,7 +386,7 @@ fn constant_time(
             extend(mut cmd, ["-pthread", "-Wl,-z,noexecstack", "-o", clone(name)])
             run(h, work, cmd)?
             let mut check = clone(start)
-            extend(mut check, ["./\(name)", "issuer"])
+            extend(mut check, ["./\(name)", "program", KERNEL])
             run(h, work, check)?
         }
         if !arm {
@@ -388,7 +399,8 @@ fn constant_time(
                     "--error-exitcode=1",
                     "--error-limit=no", "--suppressions=\(tests)/secrets.supp",
                     "./secrets",
-                    "issuer",
+                    "program",
+                    KERNEL,
                 ],
             )?
         } else {

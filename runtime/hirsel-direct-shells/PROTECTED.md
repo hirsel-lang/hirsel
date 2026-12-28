@@ -29,7 +29,7 @@ operand points to native u64 words. A cancelled caller gets status 1.
 
 The word at launch input + 248 points to `{count, rows*}` when bit 59 of the word at
 input + 40 is set. Rows are contiguous. Every descriptor passed to mode 0 must be a
-row of this table with version 2. A clear bit, a null pointer or an empty table
+row of this table with version 3. A clear bit, a null pointer or an empty table
 denies, as does a row with version 0, which stands for a kernel the program does not
 link. The table and all it points to must stay read-only for the whole launch.
 
@@ -43,7 +43,9 @@ All records are little-endian and 8-aligned. `ANY` is `u64::MAX`, `NONE` is `u32
 | 24, 32 | witness bytes, scratch bytes |
 | 40, 48 | disclosed bytes (the end of the stage), stage bytes |
 | 56, 64, 72 | steps, steps for each block, block bytes (0 with 0 steps) |
-| 80, 112 | contract ID, implementation ID (32 bytes each) |
+| 80, 88 | name text, u64 length: the right `kernel(PACKAGE/MODULE.NAME)` that every input must hold |
+| 96 | 16 zero bytes |
+| 112 | SHA-256 of the placed code, for `hirsel inspect`. The runtime does not check it |
 | 144 | entry |
 | 152, 160 | input rows, output rows |
 | 168, 176 | variant masks, variant count |
@@ -52,18 +54,16 @@ All records are little-endian and 8-aligned. `ANY` is `u64::MAX`, `NONE` is `u32
 |---:|---|
 | 0 | layout ID (32 zero bytes for Bytes) |
 | 32 | length or `ANY` |
-| 40, 48 | `role:capability` text, u32 length |
-| 52 | u32 issuer: 0 takes `capability` as a secret use, 2 takes only a right of this contract |
-| 56, 60 | u32 mode, zero. Mode 1 is a [captured stream](#stream-capture) |
+| 40, 48, 56 | zero |
 
 | Output row offset (72 bytes) | Field |
 |---:|---|
 | 0 | layout ID |
 | 32, 40 | stage offset, length (`ANY` only for the last output, after the fixed stage) |
-| 48, 56 | child rights text, u32 length (0 takes the caller's `uses`) |
+| 48, 56 | zero. The child takes the caller's `uses` |
 | 60, 64 | u32 1 for a child whose length is in the stage (mode 9 only), mask of the inputs whose origin the child keeps |
 
-Mode 0 denies an updated input, a nonzero input mode, a counted output and issuer 1.
+Mode 0 denies an updated input and a counted output.
 An input view has the length of the Secret, also for one that was typed.
 
 The operands are `a*, a_len, b*, b_len, requested_len, uses*, uses_len, random`.
@@ -87,14 +87,18 @@ published, and then the disclosed bytes. With variants, stage word 0 is the tag 
 its mask selects the published outputs. A tag past the last mask publishes none. A
 refusal leaves `stage_out` untouched.
 
-The call site pays the first step. The shell pays the others and those for the
-blocks of `a` and `b` together.
+The call site pays the first step. The shell pays the declared ones before the entry runs.
+A `secret fn` counts its own steps and writes them to `len` of the empty witness view, and the
+shell charges them before it publishes. They follow only public sizes. Before the entry runs,
+the shell refuses a call whose stack depth would pass the task's stack limit.
+
+The compiler places 16 marker bytes, `secret fn table3`, after the table's two words, and then
+the names in row order. `hirsel inspect --binary` finds the table by them.
 
 ## Rights
 
-A child right is `<contract hex>:role:capability`, and several are joined by one
-space in ascending order. Only the runtime gives a record the flag that makes these
-words count. Sealing or narrowing a Secret with the same text gives no authority.
+An input Secret must hold the descriptor's name among its uses. A child takes the caller's
+`uses`, and each of them must be a use of every input in its origin mask.
 
 ## Synthetic issuer
 
@@ -105,10 +109,9 @@ failed commit or delivery closes the issuer, and later calls return Uncertain.
 Access ends 30 seconds after issue. The issuer remembers which bytes it bound, not
 the bytes themselves, and never holds them alive.
 
-Modes 10 to 12 serve code recipes, which carry no protected kernel. The shell
+Modes 10 to 12 serve `cred.acquire`, `cred.renew` and `cred.use_access`. The shell
 checks the refresh child, retires its generation and issues both new children in
-one call, so no reply or reference reaches the caller and no linked contract is
-needed. The children carry the same rights as those of modes 1 to 4. `facts` is
+one call, so no reply or reference reaches the caller. The children carry the same rights as those of modes 1 to 4. `facts` is
 five words: account, payer, scope, expiry in wall milliseconds, and generation.
 
 # Terminal, plaintext delivery and capture
@@ -189,7 +192,7 @@ Ordinary writes still work. `value` is 0 when no byte was written.
 
 ## Stream capture
 
-Mode 9 reads one frame, runs a qualified kernel over it and publishes its children. The
+Mode 9 reads one frame, runs a linked `secret fn` over it and publishes its children. The
 descriptor has one input, with mode 1, length `ANY` and issuer 0. Every output has 1 at offset 60
 and a fixed slot: a u64 length and then the bytes. The child gets exactly that many bytes, and
 `u64::MAX` publishes none. A longer length than the slot holds is Invalid. Rights length 0

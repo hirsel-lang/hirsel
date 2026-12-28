@@ -27,6 +27,7 @@ extern fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, align: u64, charge:
 extern fn hirsel_core_free(p: u64, charge: u64) noalloc
 extern fn hirsel_core_refunds_drain(ctx: u64) noalloc
 extern fn hirsel_core_work_steps(ctx: u64, units: u64, shift: u64, weight: u64, site: u64) -> u8 noalloc
+extern fn hirsel_core_stack_out(ctx: u64, site: u64) -> u8 noalloc
 extern fn hirsel_core_run_ended(ctx: u64) -> bool noalloc
 extern fn hirsel_core_net_scopes(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_raise_capacity(ctx: u64, site: u64, requested: u64, available: u64) noalloc

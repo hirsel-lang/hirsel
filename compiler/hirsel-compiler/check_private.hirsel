@@ -1,22 +1,30 @@
-// CT-1. A value in a private kernel is public or private. Every parameter and the contents
-// of every buffer are private. Literals, constants, buffer lengths and what is computed from
-// them alone are public. A local is private once any assignment gives it private data. An
-// ordinary function that a kernel reaches is checked as though it were a kernel itself.
+// CT-1. A value in a secret fn or a private kernel is public or private. Each `Secret` parameter
+// of a secret fn, and every parameter of a private kernel, is private. Literals, constants, buffer
+// lengths and what is computed from public values alone are public. A local is private once any
+// assignment gives it private data, and a parameter once any call does. Every function that a
+// secret fn or a kernel reaches is checked with them.
 
-// `private` holds a flag for each local. Passes run with `report` clear until no flag
-// changes, then one pass refuses each private value that needs to be public.
+// `private` holds a flag for each local and `answers` one for what each function returns. Passes
+// run with `report` clear until no flag changes, then one pass refuses each private value that
+// needs to be public.
 type KernelFlow {
     private: List[bool],
+    answers: List[bool],
+    base: List[u32],
     changed: bool,
     report: bool,
     reached: List[bool],
+    // Whether a secret fn reaches the function, so that nothing can stop a loop in it.
+    bounded: List[bool],
+    // The local that holds the rights of what a secret fn seals.
+    rights: Option[u32],
     queue: List[u32]
 }
 
-/// The kernel modules behind the calls of `cred`, and behind those `delivery_function` lists.
-pub const CREDENTIAL_UNIT: String = "cred_intake"
-
+/// The core module behind the calls that `delivery_function` lists.
 pub const DELIVERY_UNIT: String = "secret_delivery"
+
+const UNBOUNDED: String = "a loop in a secret fn needs a range or a `limit`"
 
 const PRIVATE_KERNEL: String = "a private kernel body is outside the source subset"
 
@@ -51,51 +59,25 @@ pub fn read_kernel_graph(
     )
 }
 
-fn kernel_source(name: String) -> String {
-    if name == "core.ct" {
-        return CT_KERNELS
+fn body_source(name: String) -> String {
+    match name {
+        "core.secret_delivery" => DELIVERY_SOURCE,
+        "core.argon2" => ARGON2_ID,
+        "core.argon2_kernel" => ARGON2_KERNEL,
+        "core.argon2_blake" => ARGON2_BLAKE,
+        "core.argon2_block" => ARGON2_BLOCK,
+        _ => "",
     }
-    if name == "core.protected" {
-        return PROTECTED_FORMS
-    }
-    if name == "core.protected_hkdf_sha256" {
-        return HKDF_KERNELS
-    }
-    if name == "core.cred_intake" {
-        return CRED_KERNELS
-    }
-    if name == "core.secret_delivery" {
-        return DELIVERY_KERNELS
-    }
-    if name == "core.argon2" {
-        return ARGON2_ID
-    }
-    if name == "core.argon2_kernel" {
-        return ARGON2_KERNEL
-    }
-    if name == "core.argon2_blake" {
-        return ARGON2_BLAKE
-    }
-    if name == "core.argon2_block" {
-        return ARGON2_BLOCK
-    }
-    ""
 }
 
-// The core kernel modules that the named calls reach, read staged with their bodies kept.
-fn kernel_units(named: u64, mut extra: List[(String, String)]) {
-    let cred = (named & NAMES_CRED_INTAKE) != 0
-    let hkdf = (named & NAMES_HKDF) != 0
+// The core modules that the named calls run, read with their bodies.
+fn body_units(named: u64, mut extra: List[(String, String)]) {
     let delivery = (named & NAMES_DELIVERY) != 0
     let argon2 = (named & NAMES_ARGON2) != 0
     for (
         name,
         wanted,
     ) in [
-        ("core.ct", cred || hkdf || delivery || argon2),
-        ("core.protected", cred || hkdf || delivery),
-        ("core.protected_hkdf_sha256", hkdf),
-        ("core.cred_intake", cred),
         ("core.secret_delivery", delivery),
         ("core.argon2", argon2),
         ("core.argon2_kernel", argon2),
@@ -103,40 +85,79 @@ fn kernel_units(named: u64, mut extra: List[(String, String)]) {
         ("core.argon2_block", argon2),
     ] {
         if wanted {
-            ir.push(mut extra, (ir.dup(name), ir.dup(kernel_source(name))))
+            ir.push(mut extra, (ir.dup(name), ir.dup(body_source(name))))
         }
     }
 }
 
 // Whether unit `i` is one of those projections, whose bodies and operations have native code.
-pub fn bound_kernels(m: source.syntax.Module, i: u64) -> bool {
+pub fn bound_bodies(m: source.syntax.Module, i: u64) -> bool {
     if !staged_core_unit(m, i) || list.len(m.units[i].module) != 1 {
         return false
     }
     let name = m.units[i].module[0]
-    let text = kernel_source(ir.cat2("core.", name))
+    let text = body_source(ir.cat2("core.", name))
     !string.is_empty(text) && bound_source(m, i, name, text)
 }
 
-/// The `secret fn`s of this program's kernel modules, in the order of their descriptors.
-pub fn protected_functions(m: source.syntax.Module) -> List[u32] {
+/// The `secret fn`s that this program can hold, in the order of their descriptors.
+pub fn protected_functions(m: source.syntax.Module, c: Checked) -> List[u32] {
     let mut out: List[u32] = list.new()
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
-        if f.secret_fn && !signature_only(f) && bound_kernels(m, int.widen(f.unit)) {
+        if f.secret_fn && !signature_only(f) && function_reached(c, i) {
             ir.push(mut out, ir.narrow(i))
         }
     }
     out
 }
 
-/// The function `name` of the kernel module `module`.
-pub fn kernel_function(m: source.syntax.Module, module: String, name: String) -> Option[u32] {
+/// Which functions the `secret fn`s of a checked program reach, themselves included. A recipe or an
+/// assembly body must not stand for one, since its time could follow a secret.
+pub fn secret_reach(m: source.syntax.Module, c: Checked) -> List[bool] {
+    let nf = list.len(m.functions)
+    let mut reached: List[bool] = ir.empty_list()
+    ir.fill(mut reached, nf, false)
+    let mut queue: List[u32] = list.new()
+    for i in 0u64 .. nf {
+        if m.functions[i].secret_fn {
+            reached[i] = true
+            ir.push(mut queue, ir.narrow(i))
+        }
+    }
+    while let Some(i) = ir.pop(mut queue) {
+        let f = view m.functions[int.widen(i)]
+        if signature_only(f) {
+            continue
+        }
+        let mut callees: List[u32] = list.new()
+        if let Some(saved) = unread_calls(c.unread, f.body) {
+            ir.extend(mut callees, saved)
+        } else {
+            for e in body_expressions(m, f.body) {
+                if c.kind[int.widen(e)] == FUNCTION {
+                    ir.push(mut callees, c.target[int.widen(e)])
+                }
+            }
+        }
+        for callee in callees {
+            let at: u64 = int.widen(callee)
+            if at < nf && !reached[at] {
+                reached[at] = true
+                ir.push(mut queue, callee)
+            }
+        }
+    }
+    reached
+}
+
+/// The function `name` of the bound core module `module`.
+pub fn bound_function(m: source.syntax.Module, module: String, name: String) -> Option[u32] {
     let mut unit: Option[u64] = None
     for i in 0u64 .. list.len(m.units) {
         if list.len(m.units[i].module) == 1
             && m.units[i].module[0] == module
-            && bound_kernels(m, i) {
+            && bound_bodies(m, i) {
             unit = Some(i)
         }
     }
@@ -197,10 +218,8 @@ pub fn library_callees(m: source.syntax.Module, e: u32) -> List[u32] {
     if spelled(m, q, "ed25519") && name == "verify" {
         return pinned_functions(m, [("ed25519", "verify")])
     }
-    let target = if spelled(m, q, "cred") && listed(" acquire renew use_access ", name) {
-        kernel_function(m, CREDENTIAL_UNIT, name)
-    } else if let Some(function) = delivery_function(token_text(m, q), name) {
-        kernel_function(m, DELIVERY_UNIT, function)
+    let target = if let Some(function) = delivery_function(token_text(m, q), name) {
+        bound_function(m, DELIVERY_UNIT, function)
     } else {
         None
     }
@@ -208,6 +227,11 @@ pub fn library_callees(m: source.syntax.Module, e: u32) -> List[u32] {
         Some(f) => [f],
         None => list.new(),
     }
+}
+
+/// Whether the digest of a member of unit `i` covers more than its body. None does.
+pub fn bound_kernels(_: source.syntax.Module, _: u64) -> bool {
+    false
 }
 
 // Only the toolchain states a kernel body, and only a monomorphic one.
@@ -219,8 +243,8 @@ fn kernel_declaration(m: source.syntax.Module, f: source.syntax.Function) -> Res
     Ok(())
 }
 
-// Check every secret fn body of `m`, and every private kernel body and each function it
-// reaches, whose expressions `c` has resolved. `local_base` gives the first local of each function.
+// Check every secret fn and private kernel body of `m` and each function they reach, whose
+// expressions `c` has resolved. `local_base` gives the first local of each function.
 fn kernel_bodies(
     m: source.syntax.Module,
     c: Ctx,
@@ -228,87 +252,113 @@ fn kernel_bodies(
     roots_known: bool,
     roots: List[u64],
 ) -> Result[(), Refusal] {
+    let mut from: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if (f.private_kernel || f.secret_fn)
+            && !signature_only(f)
+            && (!roots_known || list.contains(roots, i)) {
+            ir.push(mut from, i)
+        }
+    }
+    if list.is_empty(from) {
+        return Ok(())
+    }
     let mut w = KernelFlow(
         private: ir.empty_list(),
+        answers: ir.empty_list(),
+        base: ir.dup(local_base),
         changed: false,
         report: false,
         reached: ir.empty_list(),
+        bounded: ir.empty_list(),
+        rights: None,
         queue: ir.empty_list(),
     )
-    ir.fill(mut w.reached, list.len(m.functions), false)
-    if roots_known {
-        for i in roots {
-            if i >= list.len(m.functions) || signature_only(m.functions[i]) {
-                continue
-            }
-            if m.functions[i].secret_fn {
-                secret_body(m, c, m.functions[i])?
-            }
-            if m.functions[i].private_kernel {
-                w.reached[i] = true
-                ir.push(mut w.queue, int.narrow(i))
-            }
-        }
-    } else {
-        for i in 0u64 .. list.len(m.functions) {
-            if m.functions[i].secret_fn && !signature_only(m.functions[i]) {
-                secret_body(m, c, m.functions[i])?
-            }
-            let kernel = m.functions[i].private_kernel && !signature_only(m.functions[i])
-            w.reached[i] = kernel
-            if kernel {
-                ir.push(mut w.queue, int.narrow(i))
-            }
-        }
-    }
-    approve_form_callers(m, c)?
-    if list.is_empty(w.queue) {
-        return Ok(())
-    }
     ir.fill(mut w.private, list.len(c.item.local_ty), false)
-    let mut next = 0u64
-    while next < list.len(w.queue) {
-        let f: u64 = int.widen(w.queue[next])
-        next += 1
-        kernel_body(m, c, mut w, m.functions[f], int.widen(local_base[f]))?
-    }
-    Ok(())
-}
-
-fn kernel_body(
-    m: source.syntax.Module,
-    c: Ctx,
-    mut w: KernelFlow,
-    f: source.syntax.Function,
-    base: u64,
-) -> Result[(), Refusal] {
-    if !f.noalloc || f.waits {
-        return Error(refuse(
-            m,
-            f.name,
-            "CT-1",
-            "a private kernel must be `noalloc` and cannot wait",
-        ))
-    }
-    for k in 0u64 .. int.widen(f.params.len) {
-        let p = m.params[low(f.params) + k]
-        // Dropping an owned value would run a finalizer on private data.
-        if p.mode == source.syntax.TAKE {
-            return Error(refuse(m, p.name, "CT-1", "a private kernel only borrows its arguments"))
+    ir.fill(mut w.answers, list.len(m.functions), false)
+    ir.fill(mut w.reached, list.len(m.functions), false)
+    ir.fill(mut w.bounded, list.len(m.functions), false)
+    for i in from {
+        kernel_reach(m, mut w, i, m.functions[i].secret_fn)
+        if m.functions[i].secret_fn {
+            let shape = secret_shape(m, m.functions[i])
+            for k in 0u64 .. list.len(shape.secret) {
+                w.private[int.widen(local_base[i]) + k] = shape.secret[k]
+            }
         }
-        w.private[base + k] = true
     }
-    w.report = false
     loop {
         w.changed = false
-        let _ = kernel_value(m, c, mut w, f.body)?
+        let mut next = 0u64
+        while next < list.len(w.queue) {
+            kernel_body(m, c, mut w, int.widen(w.queue[next]))?
+            next += 1
+        }
         if !w.changed {
             break
         }
     }
     w.report = true
-    let _ = kernel_value(m, c, mut w, f.body)?
+    for i in ir.dup(w.queue) {
+        kernel_body(m, c, mut w, int.widen(i))?
+    }
     Ok(())
+}
+
+fn kernel_reach(m: source.syntax.Module, mut w: KernelFlow, f: u64, bounded: bool) {
+    if !w.reached[f] {
+        w.reached[f] = true
+        w.changed = true
+        ir.push(mut w.queue, int.narrow(f))
+        if m.functions[f].private_kernel {
+            for k in 0u64 .. int.widen(m.functions[f].params.len) {
+                w.private[int.widen(w.base[f]) + k] = true
+            }
+        }
+    }
+    if bounded && !w.bounded[f] {
+        w.bounded[f] = true
+        w.changed = true
+    }
+}
+
+fn kernel_body(m: source.syntax.Module, c: Ctx, mut w: KernelFlow, i: u64) -> Result[(), Refusal] {
+    let f = m.functions[i]
+    if !f.secret_fn && (!f.noalloc || f.waits) {
+        return Error(refuse(
+            m,
+            f.name,
+            "CT-1",
+            "a function that computes on secrets must be `noalloc` and cannot wait",
+        ))
+    }
+    w.rights = None
+    for k in 0u64 .. int.widen(f.params.len) {
+        let p = m.params[low(f.params) + k]
+        // Dropping an owned value would run a finalizer on private data.
+        if p.mode == source.syntax.TAKE {
+            return Error(refuse(
+                m,
+                p.name,
+                "CT-1",
+                "a function that computes on secrets only borrows its arguments",
+            ))
+        }
+        if f.secret_fn && secret_shape(m, f).uses == Some(k) {
+            w.rights = Some(w.base[i] + int.narrow(k))
+        }
+    }
+    let private = kernel_value(m, c, mut w, i, f.body)?
+    kernel_answer(mut w, i, private)
+    Ok(())
+}
+
+fn kernel_answer(mut w: KernelFlow, f: u64, private: bool) {
+    if private && !w.answers[f] {
+        w.answers[f] = true
+        w.changed = true
+    }
 }
 
 fn kernel_taint(mut w: KernelFlow, local: u32, private: bool) {
@@ -332,9 +382,10 @@ fn kernel_public(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     e: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
-    if kernel_value(m, c, mut w, e)? && w.report {
+    if kernel_value(m, c, mut w, owner, e)? && w.report {
         return Error(kernel_refuse(m, e, PRIVATE_OPERAND))
     }
     Ok(())
@@ -345,11 +396,12 @@ fn kernel_items(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     r: source.syntax.Range,
 ) -> Result[bool, Refusal] {
     let mut private = false
     for i in 0u64 .. int.widen(r.len) {
-        if kernel_value(m, c, mut w, arg(m, r, i).value)? {
+        if kernel_value(m, c, mut w, owner, arg(m, r, i).value)? {
             private = true
         }
     }
@@ -361,12 +413,16 @@ fn kernel_value(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     e: source.syntax.ExprId,
 ) -> Result[bool, Refusal] {
     let at: u64 = int.widen(e.index)
     match source.syntax.expr(m, e) {
         Literal(..) | Unit(..) | SizeOf(..) | Unset(..) | Continue(..) => Ok(false),
         Name(..) => if c.item.kind[at] == LOCAL {
+            if w.rights == Some(c.item.target[at]) {
+                return Error(kernel_refuse(m, e, "the body of a secret fn cannot read `uses`"))
+            }
             Ok(w.private[int.widen(c.item.target[at])])
         } else if c.item.kind[at] == CONSTANT || c.item.kind[at] == VARIANT {
             Ok(false)
@@ -376,99 +432,110 @@ fn kernel_value(
         Field(base: b, ..) => if c.item.kind[at] == CONSTANT || c.item.kind[at] == VARIANT {
             Ok(false)
         } else if c.item.kind[at] == FIELD {
-            kernel_value(m, c, mut w, b)
+            kernel_value(m, c, mut w, owner, b)
         } else {
             Error(kernel_refuse(m, e, "a private kernel cannot use this value"))
         },
         Index(base: b, index: i, ..) => {
-            kernel_public(m, c, mut w, i)?
-            kernel_value(m, c, mut w, b)
+            kernel_public(m, c, mut w, owner, i)?
+            kernel_value(m, c, mut w, owner, b)
         }
         Unary(op: op, operand: x, ..) => {
             // Negation traps at the minimum value.
             if op == source.syntax.NEG {
-                kernel_public(m, c, mut w, x)?
+                kernel_public(m, c, mut w, owner, x)?
                 return Ok(false)
             }
-            kernel_value(m, c, mut w, x)
+            kernel_value(m, c, mut w, owner, x)
         }
-        Binary(..) => kernel_chain(m, c, mut w, e),
-        Call(callee: f, args: r, ..) => kernel_call(m, c, mut w, e, f, r),
+        Binary(..) => kernel_chain(m, c, mut w, owner, e),
+        Call(callee: f, args: r, ..) => kernel_call(m, c, mut w, owner, e, f, r),
         If(condition: x, yes: y, no: n, ..) => {
-            kernel_public(m, c, mut w, x)?
-            let yes = kernel_value(m, c, mut w, y)?
+            kernel_public(m, c, mut w, owner, x)?
+            let yes = kernel_value(m, c, mut w, owner, y)?
             let no = match n {
-                Some(z) => kernel_value(m, c, mut w, z)?,
+                Some(z) => kernel_value(m, c, mut w, owner, z)?,
                 None => false,
             }
             Ok(yes || no)
         }
         Block(stmts: r, tail: x, ..) => {
             for s in low(r) .. high(r) {
-                kernel_statement(m, c, mut w, s)?
+                kernel_statement(m, c, mut w, owner, s)?
             }
             match x {
-                Some(y) => kernel_value(m, c, mut w, y),
+                Some(y) => kernel_value(m, c, mut w, owner, y),
                 None => Ok(false),
             }
         }
-        Return(value: v, ..) | Break(value: v, ..) => {
+        Return(value: v, ..) => {
             if let Some(x) = v {
-                let _ = kernel_value(m, c, mut w, x)?
+                let private = kernel_value(m, c, mut w, owner, x)?
+                kernel_answer(mut w, owner, private)
+            }
+            Ok(false)
+        }
+        Break(value: v, ..) => {
+            if let Some(x) = v {
+                let _ = kernel_value(m, c, mut w, owner, x)?
             }
             Ok(false)
         }
         Loop(body: b, limit: k, ..) => {
             if let Some(x) = k {
-                kernel_public(m, c, mut w, x)?
+                kernel_public(m, c, mut w, owner, x)?
+            } else if w.bounded[owner] {
+                return Error(kernel_refuse(m, e, UNBOUNDED))
             }
-            let _ = kernel_value(m, c, mut w, b)?
+            let _ = kernel_value(m, c, mut w, owner, b)?
             // A `break` may give the loop a private value.
             Ok(true)
         }
         While(condition: x, body: b, limit: k, ..) => {
             if let Some(y) = k {
-                kernel_public(m, c, mut w, y)?
+                kernel_public(m, c, mut w, owner, y)?
+            } else if w.bounded[owner] {
+                return Error(kernel_refuse(m, e, UNBOUNDED))
             }
-            kernel_public(m, c, mut w, x)?
-            let _ = kernel_value(m, c, mut w, b)?
+            kernel_public(m, c, mut w, owner, x)?
+            let _ = kernel_value(m, c, mut w, owner, b)?
             Ok(false)
         }
         For(pattern: p, iter: x, body: b, ..) => {
-            if kernel_value(m, c, mut w, x)? {
-                kernel_bind(m, c, mut w, p, x)?
+            if kernel_value(m, c, mut w, owner, x)? {
+                kernel_bind(m, c, mut w, owner, p, x)?
             }
-            let _ = kernel_value(m, c, mut w, b)?
+            let _ = kernel_value(m, c, mut w, owner, b)?
             Ok(false)
         }
         Interval(low: a, high: b, ..) => {
-            kernel_public(m, c, mut w, a)?
-            kernel_public(m, c, mut w, b)?
+            kernel_public(m, c, mut w, owner, a)?
+            kernel_public(m, c, mut w, owner, b)?
             Ok(false)
         }
         Match(subject: x, arms: r, ..) => {
-            kernel_public(m, c, mut w, x)?
+            kernel_public(m, c, mut w, owner, x)?
             let mut private = false
             for i in low(r) .. high(r) {
                 if let Some(g) = m.arms[i].guard {
-                    kernel_public(m, c, mut w, g)?
+                    kernel_public(m, c, mut w, owner, g)?
                 }
-                if kernel_value(m, c, mut w, m.arms[i].body)? {
+                if kernel_value(m, c, mut w, owner, m.arms[i].body)? {
                     private = true
                 }
             }
             Ok(private)
         }
-        Elements(items: r, ..) | Tuple(items: r, ..) => kernel_items(m, c, mut w, r),
+        Elements(items: r, ..) | Tuple(items: r, ..) => kernel_items(m, c, mut w, owner, r),
         Repeat(value: x, ..)
             | Ascribe(value: x, ..)
             | Moved(operand: x, ..)
             | Entered(body: x, ..) => {
-            kernel_value(m, c, mut w, x)
+            kernel_value(m, c, mut w, owner, x)
         }
         Update(source: x, fields: r, ..) => {
-            let source = kernel_value(m, c, mut w, x)?
-            let fields = kernel_items(m, c, mut w, r)?
+            let source = kernel_value(m, c, mut w, owner, x)?
+            let fields = kernel_items(m, c, mut w, owner, r)?
             Ok(source || fields)
         }
         source.syntax.Try(..)
@@ -488,29 +555,30 @@ fn kernel_statement(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     s: u64,
 ) -> Result[(), Refusal] {
     match m.stmts[s] {
         Let(value: v, ..) => {
-            let private = kernel_value(m, c, mut w, v)?
+            let private = kernel_value(m, c, mut w, owner, v)?
             if c.item.binds[s] != NONE {
                 kernel_taint(mut w, c.item.binds[s], private)
             }
         }
         Eval(x) => {
-            let _ = kernel_value(m, c, mut w, x)?
+            let _ = kernel_value(m, c, mut w, owner, x)?
         }
         Assign(op: op, target: x, value: v, ..) => {
             // Reading the target also checks the indices on its path.
-            let _ = kernel_value(m, c, mut w, x)?
+            let _ = kernel_value(m, c, mut w, owner, x)?
             let private = if op == source.syntax.SET {
-                kernel_value(m, c, mut w, v)?
+                kernel_value(m, c, mut w, owner, v)?
             } else {
-                kernel_count(m, c, mut w, op, v)?
-                let left = kernel_value(m, c, mut w, x)?
-                kernel_operator(m, c, mut w, op, x, left, v)?
+                kernel_count(m, c, mut w, owner, op, v)?
+                let left = kernel_value(m, c, mut w, owner, x)?
+                kernel_operator(m, c, mut w, owner, op, x, left, v)?
             }
-            kernel_write(m, c, mut w, x, private)?
+            kernel_write(m, c, mut w, owner, x, private)?
         }
     }
     Ok(())
@@ -521,6 +589,7 @@ fn kernel_write(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     x: source.syntax.ExprId,
     private: bool,
 ) -> Result[(), Refusal] {
@@ -540,6 +609,7 @@ fn kernel_bind(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     p: source.syntax.PatId,
     x: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
@@ -562,12 +632,19 @@ fn kernel_bind(
     Ok(())
 }
 
-// Bitwise operators and shifts by a public count take the same time for every value. The
-// others can trap, branch or take variable time.
+// Whether `op` compares two integers or two bools, which one instruction does.
+fn compared_whole(c: Ctx, op: u8, a: source.syntax.ExprId) -> bool {
+    let t = c.item.types[int.widen(a.index)]
+    (op == source.syntax.EQ || op == source.syntax.NE) && (t == types.BOOL || types.is_integer(t))
+}
+
+// Bitwise operators, shifts by a public count and whole comparisons take the same time for every
+// value. The others can trap, branch or take variable time.
 fn kernel_operator(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     op: u8,
     a: source.syntax.ExprId,
     left: bool,
@@ -577,13 +654,17 @@ fn kernel_operator(
         return Ok(left)
     }
     if op == source.syntax.BIT_AND || op == source.syntax.BIT_OR || op == source.syntax.BIT_XOR {
-        let right = kernel_value(m, c, mut w, b)?
+        let right = kernel_value(m, c, mut w, owner, b)?
+        return Ok(left || right)
+    }
+    if compared_whole(c, op, a) {
+        let right = kernel_value(m, c, mut w, owner, b)?
         return Ok(left || right)
     }
     if left && w.report {
         return Error(kernel_refuse(m, a, PRIVATE_OPERAND))
     }
-    kernel_public(m, c, mut w, b)?
+    kernel_public(m, c, mut w, owner, b)?
     Ok(false)
 }
 
@@ -592,11 +673,12 @@ fn kernel_count(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     op: u8,
     b: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
     if op == source.syntax.SHL || op == source.syntax.SHR {
-        kernel_public(m, c, mut w, b)?
+        kernel_public(m, c, mut w, owner, b)?
     }
     Ok(())
 }
@@ -606,6 +688,7 @@ fn kernel_chain(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     e: source.syntax.ExprId,
 ) -> Result[bool, Refusal] {
     let mut operators = source.syntax.chain(m, e)
@@ -613,14 +696,14 @@ fn kernel_chain(
         let Binary(op: op, right: b, ..) = source.syntax.expr(m, x) else {
             break
         }
-        kernel_count(m, c, mut w, op, b)?
+        kernel_count(m, c, mut w, owner, op, b)?
     }
-    let mut private = kernel_value(m, c, mut w, source.syntax.chain_start(m, e))?
+    let mut private = kernel_value(m, c, mut w, owner, source.syntax.chain_start(m, e))?
     while let Some(x) = list.pop(mut operators) {
         let Binary(op: op, left: a, right: b, ..) = source.syntax.expr(m, x) else {
             break
         }
-        private = kernel_operator(m, c, mut w, op, a, private, b)?
+        private = kernel_operator(m, c, mut w, owner, op, a, private, b)?
     }
     Ok(private)
 }
@@ -629,6 +712,7 @@ fn kernel_call(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     e: source.syntax.ExprId,
     callee: source.syntax.ExprId,
     args: source.syntax.Range,
@@ -636,20 +720,34 @@ fn kernel_call(
     let at: u64 = int.widen(e.index)
     let kind = c.item.kind[at]
     if kind == RECORD || kind == CORE_RECORD || kind == VARIANT {
-        return kernel_items(m, c, mut w, args)
+        return kernel_items(m, c, mut w, owner, args)
     }
     if kind == ASSERT || kind == FAIL {
-        return kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+        return kernel_publics(m, c, mut w, owner, args, 0, int.widen(args.len))
     }
     if let Some((q, n)) = kernel_operation(m, kind, c.item.target[at], callee) {
         if spelled(m, q, "int") {
-            return kernel_integer(m, c, mut w, n, args)
+            return kernel_integer(m, c, mut w, owner, n, args)
         }
         if spelled(m, q, "list") {
-            if let Some(private) = kernel_list(m, c, mut w, n, args)? {
+            if let Some(private) = kernel_list(m, c, mut w, owner, n, args)? {
                 return Ok(private)
             }
         }
+    }
+    if kind == CT_CALL {
+        // Lengths are public, and only the shape that `require_shape` tests can stop the code.
+        let Some((_, n)) = kernel_operation(m, kind, c.item.target[at], callee) else {
+            return Error(kernel_refuse(m, e, PRIVATE_KERNEL))
+        }
+        if spelled(m, n, "require_shape") {
+            return kernel_publics(m, c, mut w, owner, args, 0, int.widen(args.len))
+        }
+        return kernel_items(m, c, mut w, owner, args)
+    }
+    if kind == INLINE_AS_LIST || kind == INLINE_VIEW {
+        let _ = kernel_publics(m, c, mut w, owner, args, 1, int.widen(args.len))?
+        return kernel_value(m, c, mut w, owner, arg(m, args, 0).value)
     }
     if kind != FUNCTION {
         return Error(kernel_refuse(
@@ -658,7 +756,7 @@ fn kernel_call(
             "a private kernel calls only private kernels and constant-time operations",
         ))
     }
-    kernel_enter(m, c, mut w, e, args)
+    kernel_enter(m, c, mut w, owner, e, args)
 }
 
 // The module and name of a call to an operation of `core.int` or `core.list`, whether the
@@ -698,12 +796,13 @@ fn kernel_publics(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     args: source.syntax.Range,
     from: u64,
     to: u64,
 ) -> Result[bool, Refusal] {
     for i in from .. to {
-        kernel_public(m, c, mut w, arg(m, args, i).value)?
+        kernel_public(m, c, mut w, owner, arg(m, args, i).value)?
     }
     Ok(false)
 }
@@ -712,6 +811,7 @@ fn kernel_integer(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     n: u32,
     args: source.syntax.Range,
 ) -> Result[bool, Refusal] {
@@ -725,14 +825,14 @@ fn kernel_integer(
         "swap_bytes",
     ] {
         if spelled(m, n, op) {
-            return kernel_items(m, c, mut w, args)
+            return kernel_items(m, c, mut w, owner, args)
         }
     }
     if spelled(m, n, "rotate_left") || spelled(m, n, "rotate_right") {
-        kernel_public(m, c, mut w, arg(m, args, 1).value)?
-        return kernel_value(m, c, mut w, arg(m, args, 0).value)
+        kernel_public(m, c, mut w, owner, arg(m, args, 1).value)?
+        return kernel_value(m, c, mut w, owner, arg(m, args, 0).value)
     }
-    kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+    kernel_publics(m, c, mut w, owner, args, 0, int.widen(args.len))
 }
 
 // `None` for an operation a kernel cannot call. A length is public, whatever the buffer holds.
@@ -740,6 +840,7 @@ fn kernel_list(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     n: u32,
     args: source.syntax.Range,
 ) -> Result[Option[bool], Refusal] {
@@ -749,18 +850,18 @@ fn kernel_list(
     let first = arg(m, args, 0).value
     let count: u64 = int.widen(args.len)
     if spelled(m, n, "len") {
-        let _ = kernel_value(m, c, mut w, first)?
+        let _ = kernel_value(m, c, mut w, owner, first)?
         return Ok(Some(false))
     }
     if spelled(m, n, "slice") {
-        let _ = kernel_publics(m, c, mut w, args, 1, count)?
-        return Ok(Some(kernel_value(m, c, mut w, first)?))
+        let _ = kernel_publics(m, c, mut w, owner, args, 1, count)?
+        return Ok(Some(kernel_value(m, c, mut w, owner, first)?))
     }
     if spelled(m, n, "fill_slice") || spelled(m, n, "copy_from_slice") {
-        let _ = kernel_value(m, c, mut w, first)?
-        let _ = kernel_publics(m, c, mut w, args, 1, count - 1)?
-        let private = kernel_value(m, c, mut w, arg(m, args, count - 1).value)?
-        kernel_write(m, c, mut w, first, private)?
+        let _ = kernel_value(m, c, mut w, owner, first)?
+        let _ = kernel_publics(m, c, mut w, owner, args, 1, count - 1)?
+        let private = kernel_value(m, c, mut w, owner, arg(m, args, count - 1).value)?
+        kernel_write(m, c, mut w, owner, first, private)?
         return Ok(Some(false))
     }
     Ok(None)
@@ -772,32 +873,41 @@ fn kernel_enter(
     m: source.syntax.Module,
     c: Ctx,
     mut w: KernelFlow,
+    owner: u64,
     e: source.syntax.ExprId,
     args: source.syntax.Range,
 ) -> Result[bool, Refusal] {
     let f = c.item.target[int.widen(e.index)]
     let def = m.functions[int.widen(f)]
-    if signature_only(def) && !def.private_kernel || def.generics.len > 0 {
+    if signature_only(def) && !def.private_kernel || def.generics.len > 0 || def.secret_fn {
         return Error(kernel_refuse(
             m,
             e,
-            "a private kernel calls only functions checked as private kernels",
+            "code on secrets calls only plain functions whose bodies are checked with it",
         ))
     }
     let unit = view m.units[int.widen(def.unit)]
     if signature_only(def) && spelled(m, def.name, "require_shape") && unit.module == ["ct"] {
-        return kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+        return kernel_publics(m, c, mut w, owner, args, 0, int.widen(args.len))
     }
-    if !signature_only(def) && !w.reached[int.widen(f)] {
-        w.reached[int.widen(f)] = true
-        ir.push(mut w.queue, f)
+    let native = signature_only(def)
+    let first: u64 = if native {
+        0
+    } else {
+        kernel_reach(m, mut w, int.widen(f), w.bounded[owner])
+        int.widen(w.base[int.widen(f)])
+    }
+    for i in 0u64 .. int.widen(args.len) {
+        let private = kernel_value(m, c, mut w, owner, arg(m, args, i).value)?
+        if !native {
+            kernel_taint(mut w, int.narrow(first + i), private)
+        }
     }
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
-        let _ = kernel_value(m, c, mut w, a.value)?
         if a.mode == source.syntax.MUT {
-            kernel_write(m, c, mut w, a.value, true)?
+            kernel_write(m, c, mut w, owner, a.value, native || w.private[first + i])?
         }
     }
-    Ok(true)
+    Ok(native || w.answers[int.widen(f)])
 }

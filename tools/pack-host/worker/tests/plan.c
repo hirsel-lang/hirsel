@@ -131,7 +131,7 @@ typedef struct {
     Input input;
     Word tag;
     Layout task;
-    char key[17], uses[4], role[8];
+    char key[17], right[16];
 } Protected;
 enum { OTHERS_ROW = TEXT - 8, PROTECTED_DATA = SLOTS + sizeof(Protected) };
 
@@ -145,7 +145,7 @@ IMAGE static uint8_t discloses(const View *v) {
 
 IMAGE static uint8_t calls_both(Word ctx) {
     Protected *own = OWN;
-    Buffer key = {own->key, 16, 0}, uses = {own->uses, 3, 0};
+    Buffer key = {own->key, 16, 0}, uses = {own->right, sizeof own->right - 1, 0};
     const Outcome sealed = SLOT(hirsel_core_secret_seal)(ctx, &key, &uses, 0);
     if (sealed.status || sealed.error) return 2;
     Word keys[1];
@@ -287,20 +287,21 @@ static void two_images(pid_t worker) {
     static const Value word = {8, 8, 8, 0};
     const uint32_t fixes[] = {
         SLOTS + offsetof(Protected, table.rows),
+        SLOTS + offsetof(Protected, row.name),
         SLOTS + offsetof(Protected, row.entry),
         SLOTS + offsetof(Protected, row.input),
-        SLOTS + offsetof(Protected, input.role),
     };
     Protected own = {
         .table = {1, (const Row *)(TEXT + row_offset())},
         .row = {
-            .version = 2, .inputs = 1, .updated = NONE, .depth = ROOMY, .disclosed = 1, .stage = 1, .steps = 1,
+            .version = 3, .inputs = 1, .updated = NONE, .depth = ROOMY, .disclosed = 1, .stage = 1, .steps = 1,
+            .name = (const char *)(Word)(TEXT + SLOTS + offsetof(Protected, right)), .name_len = sizeof own.right - 1,
             .entry = (Kernel)((const uint8_t *)discloses - __start_image),
             .input = (const Input *)(Word)(TEXT + SLOTS + offsetof(Protected, input)),
         },
-        .input = {.len = ANY, .role = (const char *)(Word)(TEXT + SLOTS + offsetof(Protected, role)), .role_len = 7},
+        .input = {.len = ANY},
         .task = {word, word},
-        .key = "kkkkkkkkkkkkkkkk", .uses = "mac", .role = "key:mac",
+        .key = "kkkkkkkkkkkkkkkk", .right = "kernel(t@0/m.f)",
     };
     if (mkdir("export", 0700)) assert(errno == EEXIST);
     Image images[2];
@@ -326,7 +327,7 @@ static void two_images(pid_t worker) {
     }
     for (int i = 0; i < 2; ++i) drop_image(&images[i]);
 
-    // Every part of the table lies in its image.
+    // Every part of the table lies in its image and has the current shape.
     const struct { Word *word, value; const char *what; } wrong[] = {
         {&own.table.count, UINT64_MAX / sizeof(Row) + 2, "a count that wraps"},
         {&own.table.count, 1 << 20, "a count past the image"},
@@ -336,8 +337,15 @@ static void two_images(pid_t worker) {
         {(Word *)&own.row.entry, -(Word)16, "code before the image"},
         {(Word *)&own.row.input, TEXT + PROTECTED_DATA - sizeof(Input) + 8, "an input past the image"},
         {(Word *)&own.row.input, -(Word)8, "an input before the image"},
-        {(Word *)&own.row.version, 1, "an older descriptor"},
+        {(Word *)&own.row.name, TEXT + PROTECTED_DATA - 8, "a name past the image"},
+        {(Word *)&own.row.name, -(Word)8, "a name before the image"},
+        {&own.row.name_len, 0, "no name"},
+        {&own.input.zero[0], 1, "an input with a role"},
     };
+    own.row.version = 2;
+    assert(launch_image(&images[0], 199, &own, fixes, 4) == REFUSED);
+    drop_image(&images[0]);
+    own.row.version = 3;
     for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
         const Word held = *wrong[i].word;
         *wrong[i].word = wrong[i].value;

@@ -59,8 +59,7 @@ its own layout identity in lowercase hexadecimal. A payload that is not a record
 has the text of its type in part 2 and no fields. `Bytes` has the identity of 32
 zero bytes.
 
-The checker derives the identity from the type. It refuses a protected contract
-that states another identity or length for a Secret its invocation borrows. The
+The checker derives the identity from the type. The
 layout is trusted metadata outside the bytes. An invocation compares it before
 it reads a payload, so equal bytes of equal length under another record, field
 name or field type are refused.
@@ -90,8 +89,7 @@ is protected.
 - Elements past the length must be zero. The kernel that seals or updates the
   record is responsible for this. Nothing enforces it, so a kernel that reads the
   record must not rely on it.
-- A result that says that a value is empty or too long is a disclosure. The
-  contract states it, and it is reviewed as one.
+- A public result that says that a value is empty or too long is a disclosure.
 - The terminal and stream readers seal `Bytes`, whose length is public. Copying
   such a value into a bounded record later does not make its length private.
 
@@ -99,210 +97,82 @@ is protected.
 
 ### SECRET-2: Protected invocation
 
-A `secret fn` wrapper has one checked invocation. A kernel of `protected.seal`,
-`protected.disclose`, `protected.combine` or `protected.update` reads one Secret.
-Several values that a kernel reads together are the fields of one record.
-`protected.matches(kernel, CONTRACT, value, reference)` compares two
-inputs and returns the verdict as a `bool`. Its contract states the disclosure
-`matches` with a one-byte result. The kernel and contract are statically bound.
-The token `mut` requires exclusive access at the call.
+A `secret fn` computes on the bytes of secrets. Any package can declare one. In its body
+each `Secret` parameter is the payload itself: a view of the bytes for `Secret[Bytes]`, and
+the value for a fixed-width payload. The body cannot show what it reads, and only a secret
+whose rights name the function lets it read.
 
-A Secret that a `secret fn` takes or returns has at most 65,536 bytes. A longer fixed-width
-type is refused at the `secret fn` with its name and length. A longer `Bytes` value is
-refused with `Capacity(requested: 65537, available: 65536)` before the kernel runs. The
-counts state the limit and do not tell the length.
+```hirsel
+secret fn seal_tag(key: Secret[Bytes], message: Bytes, len: u64, uses: String) -> (u32, Secret[Bytes]) {
+    let same = ct.eq_fixed(key, message)
+    (ct.select_u32(same, 1, 0), ct.sealed(key))
+}
+```
 
-The caller supplies the verified entry, up to four ordered designation words,
-the declared randomness source if any, two ordinary byte views, the requested
-length and uses where applicable, the internal private source where applicable,
-the public destination where applicable and the call site. Native code calls
-the host operation that `hirsel_core_protected_io` marks. Eval uses the same
-checked `ProtectedInvoke` operation and verifies its actual interpreted CoreIR
-separately.
+**Header.** The header states all that the function takes and all that it can disclose. A
+header that breaks one of these rules is refused at the function or the parameter:
 
-A native image carries one read-only table of qualified descriptors in its
-sealed launch data. A descriptor is 184 bytes. It holds its version, the
-recording class, the input and output counts, the witness, scratch, public and
-stage sizes, the steps, the contract and implementation identities, the kernel
-entry and the rows of its inputs and outputs. Each input row names the role,
-capability, issuer class, length and record layout. Each output row names the
-length, layout and rights of one child and the inputs whose origin it keeps.
-A call must name a descriptor in that table. A row for a kernel that the image
-does not contain has version 0 and denies access. So does an image without a table.
+- It reads one to four parameters of type `Secret[T]`, written with that name and not an alias.
+- It takes at most two public operands. A `Bytes` or a `String` is one operand, and all
+  fixed-width values together are one.
+- It only reads its arguments, is not generic, a test or a kernel, and cannot wait.
+- It returns fixed-width values, up to four new secrets, or a tuple of them. Public values and
+  fixed-width secrets take at most 65,536 bytes together. Everything it returns outside a
+  `Secret` is public. One `Secret[Bytes]` may come last.
+- It takes a last `uses: String` exactly when it returns a `Secret`, and `len: u64` before
+  `uses` exactly when it returns a `Secret[Bytes]`. The caller therefore chooses the length of new
+  secret bytes, and the function cannot disclose anything by it.
 
-A descriptor also states the most stack that the kernel entry and all it calls take. The
-link computes it from the machine code it places. A kernel that recurses, calls through a
-pointer or calls a routine whose frame the link does not know is refused. When the entry
-returns, on success or refusal, the runtime clears that much dead stack and every general
-and vector register that a call may lose, and keeps only the status. A row that states no
-depth denies access. A signal handled on the same stack while the kernel runs may leave a
-copy of the registers below that depth.
+**Body.** A body follows [CT-1](core-crypto.md#ct-1-private-kernel-admission), and so does every
+function it calls. A payload cannot decide a branch, an index, a division, a trap or the number
+of steps. `ct.sealed(bytes)` fills the returned `Secret[Bytes]`. Its argument must have exactly
+`len` bytes, or the program traps.
 
-For Eval and native admission the shared `InputGrant` supplies policy,
-source length and the actual layout identity. Validation takes the total
-requested result length. `ValidatedOutput` includes the result
-`payload` and `public_len` in bytes.
+**Rights.** A secret lets a `secret fn` read it only if its uses contain the right
+`kernel(PACKAGE/MODULE.NAME)` of that function, with the package's identity, such as
+`kernel(acme/vault@1/tokens.seal_tag)`. The owner of a secret names the right in
+`secret.seal` or in the grant. `secret.narrow` removes a right and never adds one. A returned
+secret has the rights in `uses`, and each of them must be a right of every secret that
+the function read. No list in the compiler or in core approves a function.
 
-The contract digest covers the reviewed meaning, form, witness, result,
-recording class, disclosure, result rights and ordered roles including type,
-length, capability and issuer class. Use SHA-256 over
-`hirsel.protected-contract.v2\0` followed by the canonical ASCII fields.
-Each ordinary role has four tokens `role capability class length`. The
-`operator-provisioned` and `child-only` classes designate byte strings.
-A role of a fixed-width payload uses `child-only@layout` with the layout
-identity in lowercase hexadecimal, and the length of the payload. Only a reviewed result transition can confer child-only rights.
-All rights on one slot must agree on its layout. The existing `ikm kdf` role
-requires the independent review of its meaning and retains its exact derivation
-and replay rules.
+**Call.** A call has the type `Result[R, SecretError]`, where `R` is the declared result. The
+runtime checks the recording, the image's table, each secret and its rights, the sizes, the
+stack room, cancellation and the charges before the body reads anything. A missing right, a
+released secret or an active recording gives `Invalid`. A payload, an operand or a `len` of
+more than 65,536 bytes gives `Capacity(requested: 65537, available: 65536)`, which states the
+limit and does not tell the length. A refused call publishes nothing.
 
-**Qualification.** The contract says what a kernel may do. The approval says which checked
-code does it. The compiler derives each kernel's parts from the checked program: the
-kernel, every function, constant, type, cleanup and named operation that it can reach, and
-its contract. A part that the compiler cannot name, such as a call without one fixed
-target, is refused.
+The call is charged for the steps of the body, which depend only on public sizes. Private
+bytes are held in one staged block. Results leave it only after a last check of cancellation.
+The runtime then erases the stage, the dead stack that the body used and every register that a
+call may lose.
 
-An approval covers exactly four things: the source structure of those parts, the target, the
-CPU features that the kernel is compiled for, and the build profile. Its identity is a
-digest of them. Changing a helper at any depth changes the identity. Comments, line
-positions and unrelated code do not.
+**Image.** An image carries one read-only table of the `secret fn`s that it links. A
+descriptor has 184 bytes and holds the version, the right, the most stack that the function
+and all it calls take, the SHA-256 of its placed machine code, its entry and the rows of its
+inputs and outputs. Each row states a length and a [layout](#secret-1-payload-layouts). A call
+must name a descriptor in that table. A row with version 0 or no stack depth denies access, and
+so does an image without a table.
 
-An approval does not cover the compiler version or the emitted machine code, and it does not
-vouch for the compiler itself. A build that refuses a kernel prints the compiler's identity
-beside the difference for that reason.
+The link computes the depth from the machine code it places. A function that recurses, calls
+through a pointer or calls a routine whose frame the link does not know is refused. A signal
+handled on the same stack while the body runs may leave a copy of the registers below that
+depth.
 
-`compiler/hirsel-compiler/check_core_reviews.hirsel` is the only copy of the approvals. The
-toolchain is compiled with it. A build only reads it, and no command writes it.
-
-| Constant | Each line |
-| --- | --- |
-| `QUALIFIED_KERNELS` | A build, a contract with its charges, or one part, and the kernels it approves. A build is a target, a feature set and a profile. |
-| `AUTHORIZED_CONTRACTS` | What one protected contract may do, behind its identity. |
-| `QUALIFIED_RECEIVERS` | One function or operation outside the kernels that receives a protected value, with the types it takes and returns and the runtime routines that it hands the value to. |
-
-A kernel is approved for a build when its contract is authorized and the lines that name it
-are exactly its build, its contract and charges, and the parts it reaches. A line that is
-missing, left over or repeated refuses it. A contract without a kernel line authorizes no
-code.
-
-To approve a changed kernel:
-
-1. Build the compiler from the edited tree, then a program that uses the kernel. The refusal
-   names the kernel, says what changed and prints the lines to remove behind `-` and to add
-   behind `+`.
-2. Read the changed source. A new contract needs its own line in `AUTHORIZED_CONTRACTS`.
-3. Edit the lines by hand. A line names all of its kernels, so add or remove the kernel's name
-   where other kernels keep the line.
-4. Build the compiler again and run the law `every_linked_kernel_is_the_reviewed_one`. It
-   compares the whole table for every target and profile, and prints what still differs.
-5. A person other than the author reviews the edit and the source change together.
-
-`QUALIFIED_RECEIVERS` starts with four shared lines. Each names its members one by one and
-gives the reason.
-
-- `every open type` names the opaque types of core that hold nothing protected. Every other
-  opaque type of core counts as protected, so a new one is refused until a line names what
-  may receive it.
-- `every receiver` names the storage routines that any receiver may use. The bytes of a
-  protected value are overwritten before its storage is freed or reused, and the line says
-  what overwrites them.
-- `every mover` names the routines that pass a designation on, count or release its holders,
-  narrow its uses or charge for a move. They read none of its bytes.
-- `every holder` names the operations that take a value of any type, or a designation of any
-  payload. They may use only the routines of the `every receiver` and `every mover` lines, and
-  they may take only handles.
-  Comparing two keys of a map does not count as using a routine, unless the key's type holds a
-  protected value.
-
-A protected value is a handle to a block of its own, so storage that grows moves the handle
-and never the bytes. The exception is a type that holds its protected bits in place, such as
-`Mask` of `core.ct`. A line marks it `inline`, and no shared line covers it: storing one in a
-list is refused.
-
-Every other receiver needs its own line. No module is exempt. A function with a body needs
-no line for holding, passing, sharing or narrowing a value, because each step in the body is
-checked. A step that hands the value to a routine, an operation or a protected call without
-approval is refused.
-
-An operation that the compiler or its runtime supplies is trusted by its name and signature,
-even where the source shows a body for it. `core.ct.opaque_word` and
-`core.ct.require_shape` are examples. **A change to what such an operation does changes no
-line in this file.** The laws below cover its behaviour instead. An operation that no
-line names is refused. A routine with numbered operations is approved for each number; a
-number that is computed as the program runs is refused.
-
-A native build refuses a kernel whose approval is missing or differs, and a receiver without
-an approved line. The refusal names it, says what differs and prints the change that a
-reviewer would have to approve. It shows no protected data, and the build never writes the
-lines itself. A cached kernel is used only under the approval it was compiled with.
-
-Core is compiled into the toolchain, and so are its approvals. `build --source-core`
-refuses an edited core: testing the edit takes a compiler built from the edited tree.
-
-Grants survive requalification for the same contract. Changed powers, roles, disclosures or
-result rights require new authorization even under the same name. Missing evidence, a stale
-dependency or an unaccounted target denies access. No caller-supplied callback, generic
-reveal, or application-issued qualification is admitted.
+[`hirsel inspect --binary`](cli.md#embedded-policy) lists each linked `secret fn` with its right
+and digest. The list informs a reader. It approves and refuses nothing.
 
 Laws:
 
-- a changed helper two calls away in another module changes the identity, and a comment, a
-  moved line or an unrelated function does not;
-- a kernel is refused by name for each part that its approval lacks, repeats or keeps after the
-  kernel no longer reaches it;
-- a kernel compiled under an old approval is compiled again before it is linked;
-- a new function that reads a protected value is refused by name in any module, including one
-  that only holds values;
-- an operation or routine that is removed from a shared line is refused by name;
-- the last release of a block that the program owns leaves none of the value in it;
+- a `secret fn` reads each payload layout, public operand and scalar as the caller wrote them,
+  and its result equals the one computed by hand, on both architectures and in equal steps for
+  different payloads;
+- a header or body that could show a payload is refused, and the refusal names the rule;
+- a secret whose uses name one `secret fn` is refused by another;
+- a call with the wrong length, layout or holder, without stack room or under a recording
+  reaches no body ([protected.c](../../runtime/hirsel-direct-shells/tests/protected.c));
 - no key operation of the runtime leaves a secret in a freed block or dead stack frame, on
-  success or refusal ([secrets.c](../../runtime/hirsel-direct-shells/tests/secrets.c));
-- the credential comparisons accept only equal values, in a number of steps that does not
-  depend on where two values differ;
-- a protected call with the wrong role, length, issuer or holder reaches no kernel
-  ([protected.c](../../runtime/hirsel-direct-shells/tests/protected.c)).
-
-Before any private access or draw, check the recording class, evidence, complete
-request, every live issuer and current holder in role order, requested result
-and disclosure, exclusivity, destination capacity, stack room, cancellation and
-charges. Origin alone conveys no rights. A wrong role, narrowed holder, stale
-binding or wrong shape cannot cause a loan or delivery. Kernel views are the
-ordered read-only inputs (one placeholder or internal source for zero keys),
-witness, two ordinary operands, mutable scratch and mutable staged result.
-The entry cannot suspend or retain views. [CT-1](core-crypto.md#ct-1-private-kernel-admission)
-applies throughout, including helpers. Buffer lengths and addresses are public.
-Private control flow, indexing, division, traps and data-dependent charges are
-forbidden.
-
-| Form | Completion |
-| --- | --- |
-| 0 | Seal a child with the checked length and allowed uses. |
-| 1 | Append only the fixed reviewed disclosure, with a witness. |
-| 2 | Return only whether two inputs match. |
-| 3, 4 | Draw into private storage or seal the restricted internal result. |
-| 5 | Seal the typed prefix and append exactly the reviewed public suffix. |
-| 6 | Replace the exclusively borrowed first payload and append exactly the reviewed public suffix. |
-| 7 | Read one frame of a stream, seal the counted child and append exactly the reviewed public suffix ([SECRET-7](#secret-7-plaintext-delivery)). |
-
-Forms 5 and 6 have zero witness, recording class zero, fixed total result size,
-non-null public destination, zero requested length and absent uses and private
-source. The disclosure token `label:N` authorizes precisely the last N bytes,
-with 0 < N < result size. Form 5 requires an exact transition to the prefix
-length and child rights. It returns the new designation. Form 6 requires a
-unique owned first slot with no other holder, outstanding backing alias or
-overlapping operand. The prefix has that slot's exact length and layout.
-The operation returns N and preserves the slot's rights. No rights transfer
-from another operand.
-
-Use checked arithmetic. The call pays one step. Prepay the remaining declared
-steps and the per-block cost for the combined ordinary lengths. Reserve the
-logical size of the child policy and private bytes plus temporary scratch,
-witness and the entire staged result for form 5. An update reserves the whole staged result
-in addition to the live slot. Preserve the existing derivation charges on
-recording and replay. On success transfer only the retained child charge.
-Recheck cancellation and exclusive ownership before publication. Publish the
-private change and public suffix together. Refusal, trap or cancellation
-publishes neither, preserves the prior payload and public destination, erases
-private temporaries and refunds temporary and uncommitted storage.
+  success or refusal ([secrets.c](../../runtime/hirsel-direct-shells/tests/secrets.c)).
 
 ## Recording and protected intake
 
@@ -329,20 +199,16 @@ Neither a stored snapshot nor a designation is a reusable plaintext codec.
 
 ### Issuer binding
 
-A bounded source binds its private reply only to the reviewed validator.
-The source supplies the independent public expectation. A qualified combined
-call returns a private record and staged facts. Only a successful validation
-permits the two qualified extractions from that record. Each extraction
-requires its own role and yields exactly one independently charged byte child.
-The first has the access role and the second the renewal role. Neither can
-serve as the issuer's comparison reference. No ordinary caller chooses the
-reference, policy or destination.
+The runtime reads the private reply of a bounded source and validates it against the caller's
+expectation, so no program sees the reply. Only a valid reply gives two new secrets, each
+charged on its own. The first has the access role and the second the renewal role. Neither can
+serve as the issuer's comparison reference. The caller chooses neither the reference nor the
+policy.
 
 The validator discloses one byte that says whether the reply was valid, then five facts:
 account, payer, scope, expiry and generation. It discloses them only when all 104 public
 bytes of the reply equal the caller's expectation, so the caller already holds each fact.
-A refused reply gives a result of zeros. The `facts` of its line in
-`AUTHORIZED_CONTRACTS` permit these 41 bytes.
+A refused reply gives a result of zeros.
 
 The issuer holds both children and all facts privately until it has verified
 the two distinct transitions and rechecked the live account, generation,
@@ -459,9 +325,8 @@ pub fn capture_fields(i: Stdin, secret_name: String, public_names: List[String],
 
 `exec.capture_line` and `exec.capture_fields` are the same reads over a child's output pipe.
 The terminal reads take one line of at most 1,024 bytes, and `read_secret` turns echo off
-while it waits. A capture reads one frame into private storage and runs a
-[SECRET-2](#secret-2-protected-invocation) kernel on it. The program sees only what the
-reviewed contract discloses:
+while it waits. A capture reads one frame into private storage, and the
+runtime parses it there. The program sees only this:
 
 - `capture_line` seals one line of at most 1,024 bytes without its line feed. It discloses
   whether the line was accepted. An empty line is refused.

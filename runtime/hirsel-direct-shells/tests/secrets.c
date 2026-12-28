@@ -30,7 +30,6 @@ extern Outcome hirsel_core_secret_hmac_sha512(Word, Word, Buffer *, void *, Word
 extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_aead_seal(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_aead_open(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
-extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern void hirsel_core_media_drop(Word, Word);
 extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
 extern Word __real_hirsel_core_aes_mode(void);
@@ -513,73 +512,91 @@ static void mac(Word ctx) {
     }
 }
 
-// Mix the key with the witness through scratch into one child and 32 public bytes.
+// Mix the key with public bytes through scratch into one child and 32 disclosed bytes.
 static uint8_t blend(const View *v) {
     for (Word i = 0; i < 32; i++) {
-        v[4].data[i] = v[0].data[i] ^ v[1].data[i];
-        v[5].data[i] = v[4].data[i] + v[0].data[31 - i];
-        v[5].data[i + 32] = v[4].data[i] + v[1].data[31 - i];
+        v[4].data[i] = v[0].data[i] ^ v[0].data[31 - i] ^ v[2].data[i];
+        v[5].data[i] = v[4].data[i] + v[0].data[i];
+        v[5].data[i + 32] = v[4].data[i] * 3 + v[0].data[31 - i];
     }
-    return v[2].len != 0;
+    return v[3].len != 0;
 }
 
-static const Input blended[] = {{.len = 32, .role = "key:mac", .role_len = 7}};
-static const Input compared[] = {{.len = 32, .role = "key:mac", .role_len = 7}, {.len = 32, .role = "key:mac", .role_len = 7}};
-static const Output child[] = {{.len = 32, .rights = SOURCE ":half:open", .rights_len = 74, .parents = 1}};
+#define BLEND "kernel(a@1/m.blend)"
+static const char *same_right;
+static const Input keys[] = {{.len = 32}, {.len = 32}};
+static const Input open_keys[] = {{.len = ANY}, {.len = ANY}};
+static const Output child[] = {{.len = 32, .parents = 1}};
 static Row rows[] = {
-    {.version = 2, .inputs = 1, .outputs = 1, .updated = NONE, .depth = ROOMY, .witness = 32, .scratch = 32, .disclosed = 32,
-     .stage = 64, .steps = 1, .entry = blend, .input = blended, .output = child},
-    {.version = 2}, {.version = 2},
-    {.version = 2, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared},
-    {.version = 2, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared}
+    {.version = 3, .inputs = 1, .outputs = 1, .updated = NONE, .depth = ROOMY, .scratch = 32, .disclosed = 32, .stage = 64,
+     .steps = 1, .name = BLEND, .name_len = sizeof BLEND - 1, .entry = blend, .input = keys, .output = child},
+    {.version = 3, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .name = "",
+     .name_len = 1, .input = open_keys}
 };
-static const Table table = {5, rows};
+static const Table table = {2, rows};
 
 static void protected(Word ctx) {
     static uint8_t raw[32];
     struct { Word id; uint8_t mixed[32]; } out;
     draw(raw, 32);
-    Word key = seal(ctx, raw, 32, "mac");
-    Operands o = {.random = 4};
+    Word key = seal(ctx, raw, 32, "mac " BLEND);
+    Operands o = {.a = "thirty-two bytes that are public", .a_len = 32, .uses = "mac", .uses_len = 3};
     Word call[] = {(Word)&rows[0], (Word)&key, (Word)&o, (Word)&out};
     ok(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)));
     publish(out.mixed, 32);
     hirsel_core_secret_drop(ctx, out.id);
-    o.a = "fail";
-    o.a_len = 4;
+    o.b = "fail";
+    o.b_len = 4;
     assert(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)).status == 1);
     hirsel_core_secret_drop(ctx, key);
-    static uint8_t header[104];
-    Buffer expected = {header, 0, 104};
-    Word begin[] = {0, 0, (Word)&expected, 0, 0, 0}, issuer = hirsel_core_entry_grant(config, 14, 0);
-    hirsel_core_secret_drop(ctx, ok(CALL(hirsel_core_host_io(ctx, 254, issuer, begin, 1, 0))));
 }
 
-// The kernels a program compares credentials with, on a value and itself, then on another.
+// The secret fn of a compiled program, on a value and itself, then on another.
 static void compare(Word ctx) {
     static uint8_t raw[2][32];
-    for (int row = 3; row < 5; row++) {
-        draw(raw[0], 32);
-        draw(raw[1], 32);
-        Word value = seal(ctx, raw[0], 32, "mac");
-        for (int other = 0; other < 2; other++) {
-            uint8_t same = 7;
-            Word reference = seal(ctx, raw[other], 32, "mac"), keys[] = {value, reference};
-            Operands none = {0};
-            Word call[] = {(Word)&rows[row], (Word)keys, (Word)&none, (Word)&same};
-            ok(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)));
-            publish(&same, 1);
-            assert(same == !other);
-            hirsel_core_secret_drop(ctx, reference);
-        }
-        hirsel_core_secret_drop(ctx, value);
+    draw(raw[0], 32);
+    draw(raw[1], 32);
+    Word value = seal(ctx, raw[0], 32, same_right);
+    for (int other = 0; other < 2; other++) {
+        uint8_t same = 7;
+        Word reference = seal(ctx, raw[other], 32, same_right), pair[] = {value, reference};
+        Operands none = {0};
+        Word call[] = {(Word)&rows[1], (Word)pair, (Word)&none, (Word)&same};
+        ok(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)));
+        publish(&same, 1);
+        assert(same == !other);
+        hirsel_core_secret_drop(ctx, reference);
     }
+    hirsel_core_secret_drop(ctx, value);
+}
+
+// One line, then one field of a frame, from standard input.
+static void capture(Word ctx) {
+    static const char frame[5][32] = {"password=", "user=", "\n", "\n", "\n"};
+    static uint8_t raw[32], facts[1048];
+    int ends[2];
+    assert(!pipe(ends) && dup2(ends[0], 0) == 0 && !close(ends[0]));
+    for (int framed = 0; framed < 2; framed++) {
+        draw(raw, 32);
+        VALGRIND_MAKE_MEM_DEFINED(raw, 32);
+        for (int i = 0; i < 32; i++) raw[i] |= 128;
+        include(&secrets, raw, 32);
+        if (framed) assert(write(ends[1], "user=u\npassword=", 16) == 16);
+        assert(write(ends[1], raw, 32) == 32 && write(ends[1], "\n\n", 1 + framed) == 1 + framed);
+        Word words[] = {framed ? (Word)frame : 0, framed ? sizeof frame : 0, (Word)"mac", 3, (Word)facts, 0, 0, 0};
+        ok(CALL(hirsel_core_host_io(ctx, 254, 7, words, 9, 0)));
+        Word id;
+        memcpy(&id, facts, 8);
+        assert(facts[8] == 1);
+        hirsel_core_secret_drop(ctx, id);
+    }
+    close(ends[1]);
 }
 
 static const struct { const char *name; void (*run)(Word); } operations[] = {
     {"rsa", rsa}, {"ed25519", ed25519}, {"p256", p256}, {"mldsa65", mldsa65}, {"x25519", x25519},
     {"ecdh p256", ecdh256}, {"ecdh p384", ecdh384}, {"mlkem768", mlkem768}, {"mlkem1024", mlkem1024},
-    {"aead", aead}, {"mac", mac}, {"protected", protected}, {"compare", compare}
+    {"aead", aead}, {"mac", mac}, {"protected", protected}, {"compare", compare}, {"capture", capture}
 };
 
 static size_t chosen;
@@ -653,21 +670,17 @@ static void departure(Word *input, Word names) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
-    rows[3].entry = shipped(argv[1], ACCESS, &rows[3].depth);
-    rows[4].entry = shipped(argv[1], REFRESH, &rows[4].depth);
-    for (int i = 3; i < 5; i++) hex(rows[i].contract, SOURCE);
-    hex(rows[0].contract, SOURCE);
-    hex(rows[1].contract, ACCESS);
-    hex(rows[2].contract, REFRESH);
+    assert(argc == 3);
+    same_right = argv[2];
+    rows[1].name = same_right, rows[1].name_len = strlen(same_right);
+    rows[1].entry = shipped(argv[1], same_right, &rows[1].depth);
     int runs = RUNNING_ON_VALGRIND ? 1 : RUNS;
     if (runs == RUNS) control();
     for (portable = 0; portable < 2; portable++) for (chosen = 0; chosen < sizeof operations / sizeof *operations; chosen++)
         for (run = 0; run < runs; run++) {
-            Word params[][2] = {{3, 0}, {14, 0}}, names[] = {(Word)"random", 6, (Word)"issuer", 6};
-            Word source[] = {(Word)"issuer", 6, (Word)"synthetic-v1", 12, 0, 0};
-            Word input[40] = {4194304, [5] = 8 | (Word)1 << 59, [7] = (Word)params, [8] = 2,
-                              [25] = (Word)source, [26] = 1, [31] = (Word)&table};
+            Word params[][2] = {{3, 0}, {6, 0}}, names[] = {(Word)"random", 6, (Word)"stdin", 5};
+            Word input[40] = {4194304, [5] = 8 | 1 << 6 | (Word)1 << 59, [7] = (Word)params, [8] = 2,
+                              [31] = (Word)&table};
             operation = operations[chosen].name;
             VALGRIND_PRINTF("%s, AES mode %lu, field mode %lu\n", operation, __wrap_hirsel_core_aes_mode(), __wrap_hirsel_core_field_mode());
             start();
