@@ -62,6 +62,8 @@ type ListAlias {
     bare_handle: List[bool],
     fixed_list: List[bool],
     home: List[(u64, u64)],
+    // The list whose elements each value was read out of.
+    within: List[u64],
     fresh: List[bool],
     outside: List[bool],
     // Values reached through a list handle across a possible task pause.
@@ -1618,6 +1620,7 @@ fn list_invariants(
         bare_handle: [],
         fixed_list: [],
         home: [],
+        within: [],
         fresh: [],
         outside: clone(s.given),
         led: if list.contains(s.pause, true) {
@@ -1631,6 +1634,7 @@ fn list_invariants(
     ir.fill(mut lists.bare_handle, n, false)
     ir.fill(mut lists.fixed_list, n, false)
     ir.fill(mut lists.home, n, (PR_NONE, 0u64))
+    ir.fill(mut lists.within, n, PR_NONE)
     let used = word_accesses(b, s.quiet, info.base, def, true)
     // Parameters whose object is more than a word that only ever leads to a list. A sum is
     // tested, or keeps its tag beside what it holds.
@@ -1661,6 +1665,9 @@ fn list_invariants(
                 lists.home[v] = (root, offset)
                 let start = address_value(b, a)
                 if start != PR_NONE {
+                    if s.element[start] {
+                        lists.within[v] = info.elem_owner[start]
+                    }
                     let owner = info.base[start]
                     wide[
                         owner
@@ -2233,6 +2240,8 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
     }
     !apart(s, x, y)
         && !apart(s, y, x)
+        && !nested(s, x, y)
+        && !nested(s, y, x)
         && !(own_word(s, x) && own_word(s, y) && two_lists(s, x.root, y.root))
         && !(
             element_owner(s, x) != PR_NONE
@@ -2243,6 +2252,17 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
         && !(own_word(s, y) && list_word(s, x))
         && !(own_word(s, x) && elsewhere(s, y, x.root))
         && !(own_word(s, y) && elsewhere(s, x, y.root))
+}
+
+// Whether `x` lies in the elements of a list that was itself read out of the elements `y` lies
+// in. No list holds itself, so the two are never the same memory.
+fn nested(s: Sums, x: HeldWord, y: HeldWord) -> bool {
+    let Some(lists) = list_alias(s) else {
+        return false
+    }
+    let inner = element_owner(s, x)
+    let outer = element_owner(s, y)
+    inner != PR_NONE && outer != PR_NONE && lists.within[inner] == outer
 }
 
 // Whether a word was reached some way that never leads to a list the body made.
@@ -3453,6 +3473,107 @@ fn narrow_round_trip(at: HeldWord, facts: Facts, value: u64) -> bool {
     }
 }
 
+// How many values `kept_within` follows.
+const KEPT_WORDS: u64 = 16
+
+// Whether every way `value` is made leaves the bits above `mask` clear. What a loop hands back
+// to its own header is taken to fit while the rest is followed: only a step on the way round
+// could set a higher bit, and each one is looked at.
+fn kept_within(b: ir.Body, f: PrFlow, to: List[u64], facts: Facts, value: u64, mask: u64) -> bool {
+    let mut seen: List[u64] = [value]
+    let mut next = 0u64
+    while next < list.len(seen) {
+        if next == KEPT_WORDS {
+            return false
+        }
+        let x = seen[next]
+        next += 1
+        if facts.top[x] <= mask {
+            continue
+        }
+        let at = if facts.at[x] != PR_NONE || list.is_empty(facts.cursor_at) {
+            facts.at[x]
+        } else {
+            facts.cursor_at[x]
+        }
+        if at == PR_NONE {
+            let ways = incoming_words(b, f, to, facts, x, FACT_WAYS)
+            if list.is_empty(ways) {
+                return false
+            }
+            for (_, arg) in ways {
+                follow_word(mut seen, arg)
+            }
+            continue
+        }
+        match b.insts[at] {
+            ir.Const(bits: bits, ..) => if bits > mask {
+                return false
+            },
+            ir.Binary(op: ir.BitOr | ir.BitXor, left: l, right: r, fail: None, ..) => {
+                follow_word(mut seen, pr_resolve(to, ir.value_name(l)))
+                follow_word(mut seen, pr_resolve(to, ir.value_name(r)))
+            }
+            ir.Binary(
+                op: ir.BitAnd,
+                left: l,
+                right: r,
+                fail: None,
+                ..,
+            ) => if !clear_above(b, to, facts, l, mask) && !clear_above(b, to, facts, r, mask) {
+                return false
+            },
+            ir.Read(address: a, ..) => if !reads_within(b, a, mask) {
+                return false
+            },
+            ir.Binary(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => return false,
+        }
+    }
+    true
+}
+
+fn follow_word(mut seen: List[u64], x: u64) {
+    if !list.contains(seen, x) {
+        list.push(mut seen, x)
+    }
+}
+
+fn clear_above(b: ir.Body, to: List[u64], facts: Facts, v: ir.ValueId, mask: u64) -> bool {
+    let x = pr_resolve(to, ir.value_name(v))
+    if facts.top[x] <= mask {
+        return true
+    }
+    if list.is_empty(facts.cursor_at) || facts.cursor_at[x] == PR_NONE {
+        return false
+    }
+    if let ir.Const(bits: bits, ..) = b.insts[facts.cursor_at[x]] {
+        bits <= mask
+    } else {
+        false
+    }
+}
+
+// Whether a read at `a` takes only as many low bits as `mask` has, and no sign.
+fn reads_within(b: ir.Body, a: ir.AddressId, mask: u64) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len == 0 {
+        return false
+    }
+    match b.steps[ir.end(row.steps) - 1] {
+        ir.Lane(width: width, signed: false, ..) => width < 8 && sp_mask(int.widen(width)) <= mask,
+        ir.Byte(_) => mask >= 255,
+        ir.Lane(..) | ir.Field(..) | ir.Index(..) | ir.Element(..) | ir.Deref => false,
+    }
+}
+
 fn reuse_main_inst(
     cur: ir.Body,
     f: PrFlow,
@@ -3661,7 +3782,11 @@ fn reuse_main_inst(
             if let Some(x) = at {
                 if x.width >= 8 {
                     hold_cache_noted(mut held, s, x, value, place_of(cur, i), mut notes)
-                } else if narrow_round_trip(x, facts, value) {
+                } else if narrow_round_trip(x, facts, value)
+                    || x.packed
+                        && !x.signed
+                        && x.width == 4
+                        && kept_within(cur, f, to, facts, value, sp_mask(x.width)) {
                     let mut word = x
                     word.value = value
                     narrow = Some(word)
@@ -4796,7 +4921,56 @@ fn exit_covered(
     take acc
 }
 
-fn find_covered(w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> Option[List[bool]] {
+// A store only one way out of its block still needs, and the block that way leads to.
+type Sunk: plain {
+    store: u64,
+    into: u64
+}
+
+// The words one way out of a branch writes again and the other may still read, each with the
+// block of that other way, where a store before the branch does as well.
+fn half_covered(
+    w: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    enter: List[Option[List[HeldWord]]],
+    t: u64,
+    covered: List[HeldWord],
+) -> List[HeldWord] {
+    let mut out: List[HeldWord] = ir.empty_list()
+    let ir.Branch(yes: y, no: n, ..) = w.blocks[t].term else {
+        return take out
+    }
+    for (again, other) in [(y, n), (n, y)] {
+        let next: u64 = int.widen(w.edges[int.widen(again.id)].target.id)
+        let into: u64 = int.widen(w.edges[int.widen(other.id)].target.id)
+        if next == into || f.exc[next] || f.exc[into] || list.len(f.preds[into]) != 1 {
+            continue
+        }
+        if let Some(src) = view enter[next] {
+            for x in edge_covered(w, s, next, again, src) {
+                let mut both = false
+                for z in covered {
+                    both = both || covers(z, x)
+                }
+                if !both && whole_word(x) {
+                    let mut word = x
+                    word.value = into
+                    ir.push(mut out, word)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_covered(
+    w: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    mut sunk: List[Sunk],
+    mut notes: Option[Asker],
+) -> Option[List[bool]] {
     let n = list.len(w.blocks)
     let mut enter: List[Option[List[HeldWord]]] = list.with_capacity(n)
     for _ in 0u64 .. n {
@@ -4816,6 +4990,7 @@ fn find_covered(w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> Opt
         if let Some(take words) = exit_covered(w, f, s, enter, edges) {
             covered = take words
         }
+        let mut half = half_covered(w, f, s, enter, t, covered)
         let start: u64 = int.widen(w.blocks[t].insts.start)
         let mut i = ir.end(w.blocks[t].insts)
         while i > start {
@@ -4832,13 +5007,30 @@ fn find_covered(w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> Opt
                     if gone[i] {
                         any = true
                     } else {
-                        hold(mut covered, at, PR_NONE)
+                        for x in view half {
+                            if covers(x, at) {
+                                gone[i] = true
+                                any = true
+                                list.push(mut sunk, Sunk(store: i, into: x.value))
+                                break
+                            }
+                        }
+                        forget(mut half, s, at)
+                        if !gone[i] {
+                            hold(mut covered, at, PR_NONE)
+                        }
                     }
+                } else {
+                    ir.clear(mut half)
                 },
-                _ if list.is_empty(covered) => {}
+                _ if list.is_empty(covered) && list.is_empty(half) => {}
                 ir.Read(result: r, address: a) => match touched(w, s, a, r) {
-                    Some(at) => forget(mut covered, s, at),
+                    Some(at) => {
+                        forget(mut covered, s, at)
+                        forget(mut half, s, at)
+                    }
                     None => {
+                        ir.clear(mut half)
                         if option.is_some(view notes) && !list.is_empty(covered) {
                             note_decision(
                                 mut notes,
@@ -4870,7 +5062,9 @@ fn find_covered(w: ir.Body, f: PrFlow, s: Sums, mut notes: Option[Asker]) -> Opt
                     | ir.Tick(..)
                     | ir.Call(..) => {
                     disturb(w, s, inst, mut covered)
+                    disturb(w, s, inst, mut half)
                     if ir.fail_of(w, inst) != None {
+                        ir.clear(mut half)
                         if option.is_some(view notes) && !list.is_empty(covered) {
                             note_decision(
                                 mut notes,
@@ -4912,20 +5106,76 @@ fn drop_covered(
     s: Sums,
     mut notes: Option[Asker],
 ) -> bool {
+    let mut sunk: List[Sunk] = ir.empty_list()
     let found = match view owned {
-        Some(w) => find_covered(w, f, s, mut notes),
-        None => find_covered(b, f, s, mut notes),
+        Some(w) => find_covered(w, f, s, mut sunk, mut notes),
+        None => find_covered(b, f, s, mut sunk, mut notes),
     }
-    let Some(take gone) = take found else {
+    let Some(take found) = take found else {
         return false
     }
+    let mut gone = take found
     let mut w = match replace(mut owned, None) {
         Some(take w) => take w,
         None => ir.dup(b),
     }
+    sink_stores(mut w, sunk, mut gone)
     pr_apply(mut w, ir.empty_list(), gone)
     owned = Some(take w)
     true
+}
+
+// Where a store starts, with the instruction before it that makes its address.
+fn placed_from(w: ir.Body, i: u64) -> u64 {
+    if i > 0 {
+        if let (
+            ir.Store(address: a, ..),
+            ir.Place(address: made, fail: None),
+        ) = (w.insts[i], w.insts[i - 1]) && a == made {
+            return i - 1
+        }
+    }
+    i
+}
+
+// Puts each store at the start of its block, in the order the stores ran.
+fn sink_stores(mut w: ir.Body, sunk: List[Sunk], mut gone: List[bool]) {
+    for k in 0u64 .. list.len(sunk) {
+        let into = sunk[k].into
+        let mut first = true
+        for j in 0u64 .. k {
+            first = first && sunk[j].into != into
+        }
+        if !first {
+            continue
+        }
+        let start = list.len(w.insts)
+        let mut left = list.len(sunk)
+        while left > k {
+            left -= 1
+            if sunk[left].into == into {
+                let i = sunk[left].store
+                for from in placed_from(w, i) .. i + 1 {
+                    let inst = w.insts[from]
+                    let origin = w.origins[from]
+                    ir.push(mut w.insts, inst)
+                    ir.push(mut w.origins, origin)
+                    ir.push(mut gone, false)
+                    gone[from] = true
+                }
+            }
+        }
+        for from in int.widen(w.blocks[into].insts.start) .. ir.end(w.blocks[into].insts) {
+            let inst = w.insts[from]
+            let origin = w.origins[from]
+            let dropped = gone[from]
+            ir.push(mut w.insts, inst)
+            ir.push(mut w.origins, origin)
+            ir.push(mut gone, dropped)
+            gone[from] = true
+        }
+        w.blocks[into].insts = pk_range(start, list.len(w.insts))
+    }
 }
 
 fn covers(x: HeldWord, y: HeldWord) -> bool {

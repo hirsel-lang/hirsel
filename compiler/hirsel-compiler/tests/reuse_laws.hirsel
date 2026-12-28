@@ -6697,6 +6697,165 @@ fn element_owner_reuse_is_precise_only_for_stable_distinct_lists() {
     }
 }
 
+const LENT_ROWS: String =
+    #|fn turn(n: u64, k: u64) -> u64 {
+    #|    let mut lists: List[List[u32]] = [[1, 2], [3, 4], [], [5]]
+    #|    let mut x = 0u32
+    #|    for i in 0u64 .. n {
+    #|        let mut ws = replace(mut lists[i & 1], list.new())
+    #|        ws[0] = ws[0] ^ x
+    #|        x = ws[0] ^ int.truncate(i)
+    #|        lists[i & 1] = take ws
+    #|    }
+    #|    int.widen(x) + list.len(lists[k & 3])
+    #|}
+    #|
+
+// A list lent out of its slot for a turn costs the turn one read of the slot, of the length, of
+// the elements and of the word, and one store of the word: nothing it writes can reach the slot,
+// so the empty list left there is only written where the turn stops. The other rows reach the
+// slot, need the word masked, or stop with the slot empty.
+@test
+fn a_list_lent_out_of_its_slot_is_put_back_without_reading_the_slot_again() {
+    let (_, _, raw) = wf_lower(LENT_ROWS)
+    let done = led_loops(raw)
+    let (reads, stores) = count_inner_loop_mem_ops(done[0])
+    assert(reads <= 4 && stores <= 1, graph.print(done[0]))
+    let work = "ws[0] = ws[0] ^ x"
+    let back = "lists[i & 1] = take ws"
+    let rows = [
+        LENT_ROWS,
+        swap(
+            swap(LENT_ROWS, "lists[i & 1], list.new()", "lists[i & 3], list.new()"),
+            back,
+            "lists[i & 3] = take ws",
+        ),
+        swap(LENT_ROWS, work, "lists[k & 1] = [9, x]\n\(work)"),
+        swap(LENT_ROWS, work, "list.push(mut lists[k & 1], x)\n\(work)"),
+        swap(LENT_ROWS, work, "list.push(mut ws, x)\n\(work)"),
+        swap(LENT_ROWS, work, "x = x + int.truncate(list.len(lists[k & 1]))\n\(work)"),
+        swap(LENT_ROWS, back, "if i & 2 == k { \(back) }"),
+        swap(
+            LENT_ROWS,
+            back, "if x & 1 == 0 { x = x + 7 * int.truncate(list.len(lists[i & 1])) }\n\(back)",
+        ),
+        swap(LENT_ROWS, back, "lists[k & 1] = take ws"),
+        swap(LENT_ROWS, back, "\(back)\nlists[k & 1][0] = x + 1"),
+    ]
+    for text in rows {
+        same_runs(text)
+    }
+}
+
+fn same_runs(text: String) {
+    let (_, _, raw) = wf_lower(text)
+    let done = led_loops(raw)
+    for n in [0u64, 1u64, 2u64, 3u64, 6u64] {
+        for k in [0u64, 1u64, 2u64] {
+            let (want, status, limit, live, _) = left_behind(raw, 0, [n, k], RN_NONE)
+            let (got, stopped, left, held, _) = left_behind(done, 0, [n, k], RN_NONE)
+            assert(
+                want == got
+                    && status == stopped
+                    && limit == left
+                    && live == held, "\(n) \(k)\n\(text)\n\(graph.print(done[0]))",
+            )
+        }
+    }
+}
+
+fn stores_at_entry(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in int.widen(b.blocks[0].insts.start) .. ir.end(b.blocks[0].insts) {
+        if let ir.Store(..) = b.insts[i] {
+            n += 1
+        }
+    }
+    n
+}
+
+// A store only one way out of a branch still needs moves to that way, unless something between
+// it and the branch reads the word, writes over it, or can stop and leave it to be read.
+@test
+fn a_store_one_way_overwrites_is_still_seen_by_every_other_use() {
+    for (
+        between,
+        moves,
+    ) in [
+        ("", true),
+        ("  address a3\n  v6 = read a3\n", true),
+        ("  address a1\n  store a1, v4\n", false),
+        ("  address a1\n  v6 = read a1\n", false),
+        ("  v6 = div u64 v4, v2 fail b4\n", false),
+    ] {
+        for ways in ["b1, b2", "b2, b1"] {
+            let last = if string.contains(between, "v6 = read") {
+                "v6"
+            } else {
+                "v5"
+            }
+            let tail = if string.contains(between, "fail b4") {
+                "b4:\n  propagate\n"
+            } else {
+                ""
+            }
+            let b = rv_finish(load(
+                "graph v1\nvalues 7\naddr a0 = v0 field 0\naddr a1 = v1 field 0\naddr a2 = v0 field 0\naddr a3 = v0 field 1\naddr a4 = v0 field 0\nb0(v0, v1, v2):\n  v3 = const 7\n  v4 = const 9\n  address a0\n  store a0, v3\n\(between)  branch v2, \(ways)\nb1:\n  address a2\n  store a2, v4\n  jump b3\nb2:\n  jump b3\nb3:\n  address a4\n  v5 = read a4\n  return v5, \(last)\n\(tail)",
+            ))
+            let done = reuse_once(b)
+            assert(ir.validate(done, ir.After) == Ok(()))
+            assert((stores_at_entry(done) < stores_at_entry(b)) == moves, graph.print(done))
+            for (other, way) in [(0u64, 0u64), (0u64, 1u64), (8u64, 0u64), (8u64, 1u64)] {
+                let mut before = rn_vm()
+                let mut after = rn_vm()
+                let at = rn_alloc(mut before, 16)
+                assert(rn_alloc(mut after, 16) == at)
+                let want = rn_exec(mut before, [], b, [at, at + other, way])
+                let got = rn_exec(mut after, [], done, [at, at + other, way])
+                assert(got == want && before.status == after.status, graph.print(done))
+                for word in [at, at + 8] {
+                    assert(rn_read_bytes(before, word, 8) == rn_read_bytes(after, word, 8))
+                }
+            }
+        }
+    }
+}
+
+// The word a narrow store takes stands for the read after it only where every turn of the loop
+// leaves the bits the read clears alone.
+@test
+fn a_word_carried_round_a_loop_is_masked_unless_every_turn_keeps_it_narrow() {
+    for (
+        first,
+        step,
+        kept,
+    ) in [
+        ("v8", "bitxor u32 v5, v9", true),
+        ("v8", "bitor v5, v3", false),
+        ("v8", "bitand v3, v9", true),
+        ("v1", "bitxor u32 v5, v9", false),
+        ("v9", "add v5, v8", false),
+        ("v8", "bitxor u64 v5, v10", false),
+        ("v8", "bitand v1, v10", false),
+        ("v10", "bitxor u32 v5, v9", false),
+    ] {
+        let b = rv_finish(load(
+            "graph v1\nvalues 13\naddr a0 = v0 lane 0 4 0\naddr a1 = v0 lane 0 4 0\nb0(v0, v1):\n  v2 = const 0\n  v8 = const 5\n  v9 = const 4294967295\n  v10 = const 4294967296\n  jump b1(v2, \(first))\nb1(v3, v4):\n  address a0\n  store a0, v4\n  address a1\n  v5 = read a1\n  v6 = \(step)\n  v7 = add v3, v8\n  v11 = const 14\n  v12 = lt u64 v7, v11\n  branch v12, b2, b3\nb2:\n  jump b1(v7, v6)\nb3:\n  return v5, v6\n",
+        ))
+        let done = reuse_once(b)
+        assert(ir.validate(done, ir.After) == Ok(()))
+        assert((reuse_read_count(done) == 0) == kept, "\(first) \(step)\n\(graph.print(done))")
+        for x in [0u64, 0xffffffffu64, 0x1ffffffffu64, int.U64_MAX] {
+            let mut before = rn_vm()
+            let mut after = rn_vm()
+            let at = rn_alloc(mut before, 16)
+            assert(rn_alloc(mut after, 16) == at)
+            let want = rn_exec(mut before, [], b, [at, x])
+            assert(want == rn_exec(mut after, [], done, [at, x]), graph.print(done))
+        }
+    }
+}
+
 fn count_div_rem(b: ir.Body, op: ir.BinaryOp, ty: ir.Int) -> u64 {
     let mut n = 0u64
     for inst in b.insts {
