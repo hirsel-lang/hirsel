@@ -455,7 +455,7 @@ fn append_birth_routes_in(
         let mut visible = false
         let mut loopback = h.dev_host
         for service in config.services {
-            if service.closed {
+            if service.closed || option.is_none(effective_surface(config, service)) {
                 continue
             }
             match view service.surface {
@@ -1195,9 +1195,6 @@ fn service_refusal(
     if !row.open {
         return Some("the Place's class is not open")
     }
-    if option.is_some(row.pending) {
-        return Some("the Place's class waits for a decision on a new release")
-    }
     if option.is_some(group.retiring) {
         return Some("the Place is retiring")
     }
@@ -1225,16 +1222,19 @@ fn service_refusal(
         || !same_places(scope.class, class) {
         return Some("the publication belongs to another Place")
     }
-    if !service_allowed(row, scope.birth, service.surface, service.admission) {
-        return Some("the class no longer approves the published surface")
-    }
-    if !front_release_matches(row, group, peer.release) {
-        return Some("the Place's release changed")
-    }
     if option.is_some(group.readers) {
         return Some("the Place is a reader")
     }
     None
+}
+
+fn front_audience(row: PlacesRow, service: BirthService, peer: runner.WirePeer) -> Option[bool] {
+    let surface = effective_surface(row, service)?
+    match view row.line.ceiling.front {
+        Some(WireOnly(wake, ..)) if runner.wire_audience(peer, surface) => Some(wake),
+        Some(BrowserAssets(wake, ..)) if browser_audience(peer, surface) => Some(wake),
+        None | Some(operator.WireOnly(..) | operator.BrowserAssets(..)) => None,
+    }
 }
 
 fn approved_service(
@@ -1273,13 +1273,7 @@ fn approved_service_at(
         if !front_release_matches(row, group, peer.release) {
             return Error(Denied("the Place's release changed"))
         }
-        match view row.line.ceiling.front {
-            Some(WireOnly(wake, ..)) if runner.wire_audience(peer, service.surface) => wake,
-            Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
-            None => return Error(Denied("the Place's class approves no surface")),
-            Some(operator.WireOnly(..) | operator.BrowserAssets(..)) =>
-                return Error(Denied(audience_refusal(peer, service.surface))),
-        }
+        front_audience(row, service, peer) ?=> |_| Denied(audience_refusal(peer, service.surface))
     }
     let issuer = st(store.get(reader, snap, h.t.groups, scope.class.root))?
         ?=> |_| Denied("the Hub is gone")
@@ -1334,7 +1328,7 @@ fn front_reserve(
     }
     let hub_gen = match service.admission {
         ByHub(_) => serving_ready(h, class.root) ?=> |_| Denied("the Hub is not serving"),
-        ChildManaged => 0u64,
+        ChildManaged | Declared(_) => 0u64,
     }
     if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
         return Error(Denied("invalid opening deadline"))
@@ -1465,6 +1459,11 @@ fn front_current_with(
     take group: GroupRow,
     wake: bool,
 ) -> Result[(GroupRow, bool), Refused] {
+    if let Some(end) = open.drain_until {
+        if now_ms >= end {
+            return Error(Denied("the previous class ceiling has expired"))
+        }
+    }
     if !list.contains(service.owners, open.owner) {
         return Error(Denied("the connection's owner record was ended"))
     }
@@ -1497,7 +1496,11 @@ fn front_current_with(
 }
 
 fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
-    let (service, take group, wake) = approved_service(h, open.scope, open.challenge.peer, option.is_some(open.drain_until))?
+    let (
+        service,
+        take group,
+        wake,
+    ) = approved_service(h, open.scope, open.challenge.peer, option.is_some(open.drain_until))?
     front_current_with(h, open, now_ms, service, take group, wake)
 }
 
@@ -1553,6 +1556,21 @@ pub fn front_decide(
     let Serving(gen) = source.role else {
         return Error(Denied("the Hub is not a serving run"))
     }
+    if !launcher.same_child(source, open.issuer) || expected != slot {
+        return Error(Denied("the decision came from another Hub run or entry"))
+    }
+    if serving_ready(h, source.group.name) != Some(gen) {
+        return Error(Denied("the Hub was replaced by another run"))
+    }
+    accept_front(mut h, mut open, decision, now)
+}
+
+fn accept_front(
+    mut h: Host,
+    mut open: FrontOpen,
+    decision: runner.WireDecision,
+    now: Now,
+) -> Result[List[launcher.Request], Refused] waits {
     let (prior, response): (Option[runner.WireDecision], Option[Bytes]) = match view open.phase {
         FrontReserved(response) => (None, clone(response)),
         FrontDecided(proof, response) => (Some(clone(proof)), clone(response)),
@@ -1560,17 +1578,15 @@ pub fn front_decide(
             return Error(Denied("the connection already has its decision"))
         },
     }
-    if !launcher.same_child(source, open.issuer) || expected != slot {
-        return Error(Denied("the decision came from another Hub run or entry"))
-    }
-    if serving_ready(h, source.group.name) != Some(gen) {
-        return Error(Denied("the Hub was replaced by another run"))
-    }
     if open.owner.generation != 0u64 {
         return Error(Denied("the connection already has its decision"))
     }
-    if let Some(why) = runner.wire_decision_refusal(open.challenge, decision, prior, now.wall_ms) {
-        return Error(Denied(why))
+    if let ByHub(_) = open.admission {
+        if let Some(
+            why,
+        ) = runner.wire_decision_refusal(open.challenge, decision, prior, now.wall_ms) {
+            return Error(Denied(why))
+        }
     }
     let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
     let selected = front_selection(h, open, decision)?
@@ -1667,7 +1683,7 @@ pub fn front_hello(
         return Error(Denied("the Hub's rights do not allow this Hello"))
     }
     let managed = match view open.admission {
-        ByHub(_) => {
+        ByHub(_) | Declared(_) => {
             let Hello(wants, _, None, _) = view hello else {
                 return Error(Denied(
                     "the Hello resumes from a bookmark, which a managed session does not support",
