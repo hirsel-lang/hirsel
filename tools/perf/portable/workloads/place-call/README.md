@@ -292,44 +292,96 @@ included `front_consult_entry` on the stack. After the change, none of
 2,861 and 7,706 did. The allocation and copying rows include the work of
 building the schemas. The allocator and scheduler were unchanged.
 
-### Relay synchronization inventory
+## Joining the call body directly
 
-The following are source-level counts for one accepted call that reaches a
-terminal reply. A channel operation counts once even when its value is already
-queued. The counts include the Head's response sends and the terminal writer
-acknowledgement. Socket framing is outside this inventory.
+In `c0edebbad4c`, `await_call_body` started a watcher at
+`runner-place-relay.hirsel:257`. The watcher started and joined the body
+(lines 229–230), then sent its result (245). Even success caused the relay
+to cancel and join the watcher (271). In `4335018c6ea` the
+[relay](../../../../../core/programs/runner/runner-place-relay.hirsel#L235)
+owns the body handle. Dropping its per-attempt completion guard signals the
+relay even on failure. The result travels through the join. A stop or expiry
+still cancels and joins that same body before releasing any credit.
 
-| Operation | Baseline | Relay slice | Cause and disposition |
-|---|---:|---:|---|
-| Task starts | 3 | 2 | `admit_call:208` starts `serve_call_relay`. The baseline `await_call_body` started `watch_call_result`, which then started `run_call_job`. The slice starts `run_notifying_call` directly at `await_call_body:240-247`, removing the forwarding watcher. |
-| Nested task joins | 2 | 1 | Baseline `watch_call_result` joined the body and `await_call_body` cancelled and joined the watcher. `await_call_body:249-263` now joins the body directly, with cancellation using the same body handle. |
-| Relay reaping join | 1 | 1 | `reap_calls:96-108` still tries to join the outer relay so its per-call flight is retired. |
-| Potential task parks | 5 | 5 | The five blocking receives are the prepare reply (`runner-place-relay:299`), body completion (`:249`), permission reply (`runner-place-call:205`), Head hold release (`runner-place-relay:326`) and writer ack (`:383`). The removed watcher did not remove a wait because its completion notification still has one receiver. |
-| Potential wakes | 5 | 5 | Each receive has one matching producer. The body completion wake changes from `CallResult` in baseline `watch_call_result` to the `CallCompletion` drop at `runner-place-relay:7`; the other four wakes are unchanged. |
-| Channel sends | 8 | 8 | Prepare request (`:288-298`), prepare response (`runner-head-loop:1301-1316`), completion notice, permission request (`runner-place-call:195-204`), permission response (`runner-head-loop:1272-1284`), terminal write (`runner-place-relay:376-382`), writer ack and `HeadWake` (`:345`). |
-| Channel receives | 5 | 5 | The five receive sites listed under parks remain. The completion receive is still required to distinguish a body result from a deadline or cancellation before joining the body. |
-| Task hand-off submissions | 3 | 2 | Each task start submits one unit to the scheduler. The removed submission is the result-only watcher. No kernel hand-off code changed. |
-| Explicit Runner lock acquisitions | 0 | 0 | The Runner path has no explicit lock operation. Kernel channel and scheduler locks are implementation events, were not separately counted by this instruction profile and were unchanged. |
+The split-worker probe above alternated the two plans on the eight-vCPU
+AMD EPYC guest. Both used kit `156903db9dc` with Runner, Store and claim_rule
+from `c0edebbad4c`. Only the relay changed. Plan SHA-256 prefixes were
+`63a431b77718` and `5994f58f2a6c`. Each arm checked 12 × 2,048 calls at 1→1
+and 3 × 32,768 at 16→4, or 245,760 in all, with zero refusals. The range of
+each all-process series was under 0.03% of its median. Timing remains pending.
 
-The one redundant step removed was the task that only forwarded a body result
-to its relay. Its completion notification, body join, cancellation flag,
-Head hold, terminal writer acknowledgement and `HeadWake` remain. These
-remaining waits cover distinct ownership or live-state boundaries, so merging
-them would change cancellation, FIFO settlement or credit return semantics.
-The focused law was also run with `cancel_call` deliberately changed to stop
-the first active flight for every requested ID. It failed at its third terminal
-receive with `Empty`, demonstrating that the law detects a cancellation sent to
-the wrong attempt. The source was restored before the passing run below.
-
-The relay comparison checked 122,880 calls per shape, 245,760 total, with the
-same profiling method and call count as the workload receipt. These are callee
-user-instruction medians. The synchronization row is the task, channel and
-cell portion attributed to the callee.
-
-| Shape | Callee before | Callee after | Synchronization before | Synchronization after |
+| User instructions per checked call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
 |---|---:|---:|---:|---:|
-| 1→1 | 170,790 | 164,116 | 61,813 | 58,913 |
-| 16→4 | 168,685 | 161,361 | 66,375 | 59,518 |
+| Driver median | 658 | 658 | 737 | 732 |
+| Caller pack median | 8,261 | 8,261 | 8,265 | 8,266 |
+| Callee pack median | 170,790 | 164,116 | 168,685 | 161,361 |
+| **Inherited counter median** | **179,709** | **173,035** | **177,693** | **170,358** |
+| Task, channel and cell primitives, estimated | 57,700 | 52,400 | 54,900 | 52,500 |
 
-The caller and kernel were unchanged. The timed comparison remains pending on
-a qualifying host, and no timing result is used here.
+Medians are independent. The last row uses pooled sample shares per worker
+and shape. It counts kernel functions in tasks, channel, cells, units and
+idle, plus `park_word`, `dispatch_before_park`, `park_timed`, `yield_worker`,
+`wake_workers` and `reset_stacks`. Assign lock leaves by their enclosing
+function and kernel interrupts by the first user frame. Exclude memory
+primitives and generated drops. This narrower grouping applies to both
+arms here. Callee samples assigned were 961/2,847, 881/2,758, 2,511/7,724
+and 2,377/7,327 in column order. Use the counters for the total difference.
+
+### Where the relay waits
+
+A separate run counted events in the callee pack with inherited Linux
+uprobes on a copy of the same worker (`91bf09f35d7e`) across the warm and
+finish barriers, 2,048 and 32,768 checked calls per arm. Probes perturb
+scheduling. Figures include concurrent upkeep, ready queue changes and
+work crossing the barriers. A wait can find its result already queued.
+
+| Events per checked call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Task starts | 3 | 2 | 3 | 2 |
+| Joins | 2 | 1 | 2 | 1 |
+| Nonblocking join attempts | 1.00 | 1.00 | 1.66 | 1.54 |
+| Cancellation requests | 1 | 0 | 1 | 0 |
+| Sends / nonblocking sends | 6 / 6 | 5 / 7 | 6 / 6 | 5 / 7 |
+| Receives / deadline receives | 8 / 5 | 8 / 5 | 7.99 / 5 | 7.99 / 5 |
+| Nonblocking receive probes | 6.00 | 6.00 | 9.95 | 9.20 |
+| Child parks / wakes | 6.02 / 6.02 | 5.01 / 5.01 | 3.88 / 3.88 | 2.34 / 2.34 |
+| Channel wait registrations | 12.00 | 12.00 | 11.99 | 11.98 |
+| Pool suspensions / wake claims / hand-offs | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Lock / spin lock acquisitions | 75.00 / 74.04 | 67.00 / 72.02 | 74.14 / 71.59 | 66.04 / 68.93 |
+
+Runner lines below refer to `4335018c6ea`. Count runtime calls at the
+corresponding `hirsel_core_*` entries, including unsuccessful probes.
+
+* In `runner-place-relay.hirsel`, intake spawns the relay (208) and
+  `reap_calls` tries each live handle (106). The relay starts one body
+  (240) and joins it (250 or 263). Completion sends one tag (7) to the
+  stop-or-result wait (249). A join alone could miss a cancellation while
+  the body blocks. The entry keeps its byte budget and step bound.
+* Preparation (288, 299), mint (runner-place-call.hirsel 175–176) and two
+  permissions (195, 205) use four request/reply pairs. The mint receives
+  and answers at runner-mint.hirsel 68–71. The Head receives through
+  runner-cutover.hirsel 108 or 114 and answers at runner-head-loop.hirsel
+  1318 and 1285. The checks precede minting, effects and reply respectively.
+* The relay waits for the last outstanding Head mark to close (326), even
+  when a cancelled call has abandoned a queued decision. The writer pair
+  (379, 383, 456, 498) holds the slot through the final cancellation and
+  deadline check and FIFO write. Only then can `HeadWake` (345) prompt an
+  otherwise idle Head to sweep the generation hold (runner.hirsel 842).
+  These are twelve messages in all, plus the closure receive. Nonblocking
+  sweeps and batching vary with the number in flight.
+* In the worker at `156903db9dc`, count the waiting branch of
+  [park_child](../../../../../runtime/hirsel-direct-shells/kernel/variants/live/tasks.hirsel#L511)
+  and its removal at `finish_unpark` (588). Channel wait registration runs at
+  variants/unobserved/channel.hirsel 66. A local task start does not imply
+  a pool hand-off. Count `suspend_unit`, successful `claim_parked` and the
+  [handoff insertion](../../../../../runtime/hirsel-direct-shells/kernel/base/units.hirsel#L783)
+  separately. Count `lock` and `spin_lock` at base/memory_locks.hirsel 2, 21.
+  Sampled callers include latest reads (base/cells.hirsel 165), channel
+  access (base/channel.hirsel 286, 367, 423, 620) and child notices
+  (variants/live/tasks.hirsel 335, 605, 639).
+
+The law `place_call_settles_each_attempt_once` holds two entered bodies
+while a third replies. It checks each terminal by ID, joins all three and
+checks the starting byte credit after every round. Always stopping the
+first active flight left one terminal missing and the law failed with
+`Empty`. Restoring the ID match passed.
