@@ -5325,10 +5325,15 @@ fn split_loop(
     mut notes: Option[Asker],
 ) -> u64 {
     let from = body_sizes(w)
-    let entry = try_split(b, f, s, bounds, q, u, c, steps, exact, mut w, mut notes)
+    let entry = try_split(b, f, s, bounds, q, u, c, steps, exact, from, mut w, mut notes)
     if entry != PR_NONE {
         return entry
     }
+    discard_front(mut w, from)
+    PR_NONE
+}
+
+fn discard_front(mut w: ir.Body, from: Inline[u64, 7]) {
     w.values = ir.narrow(from[0])
     ir.truncate(mut w.addresses, from[1])
     ir.truncate(mut w.steps, from[2])
@@ -5338,7 +5343,6 @@ fn split_loop(
     ir.truncate(mut w.origins, from[4])
     ir.truncate(mut w.edges, from[5])
     ir.truncate(mut w.pool, from[6])
-    PR_NONE
 }
 
 fn body_sizes(w: ir.Body) -> Inline[u64, 7] {
@@ -5423,6 +5427,117 @@ fn saved_tests(b: ir.Body, q: Turning, settled: List[Option[bool]]) -> u64 {
     saved
 }
 
+// A read-only scalar fold whose only side exit is k < length needs no
+// checked copy. With a unit stride, a nonempty row fails exactly when
+// hi > length. No store, call, earlier failure or early return may be
+// skipped, and leaves_alone has excluded cleanup uses of loop values.
+fn scalar_row(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+) -> Option[(ir.ValueId, ir.EdgeId, ir.EdgeId)] {
+    let FixedStep(1) = c.step else {
+        return None
+    }
+    if b.task_base != 0
+        || c.wraps
+        || c.lead != 1
+        || u.within[c.limit]
+        || list.len(q.back) != 1
+        || !list.is_empty(u.stores) {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        left: k,
+        right: hi,
+        ..,
+    ) = b.insts[head_test(b, q, u)] else {
+        return None
+    }
+    if ir.value_name(k) != c.count || ir.value_name(hi) != c.limit {
+        return None
+    }
+    let guard: u64 = int.widen(b.edges[c.stay].target.id)
+    let ir.Branch(condition: v, yes: pass, no: fail_edge) = b.blocks[guard].term else {
+        return None
+    }
+    let test = u.def[ir.value_name(v)]
+    if guard == q.head
+        || test == PR_NONE
+        || !q.inside[lane_target(b, pass)]
+        || b.edges[int.widen(fail_edge.id)].args.len != 0
+        || stopped_by(b, lane_target(b, fail_edge)) != Some(ir.Bounds) {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, ty: ir.U64, left: index, right: length, ..) = b.insts[test] else {
+        return None
+    }
+    if index != k || u.within[ir.value_name(length)] {
+        return None
+    }
+    for t in q.blocks {
+        if t != q.head && t != guard {
+            let ir.Jump(_) = b.blocks[t].term else {
+                return None
+            }
+        }
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            let inst = view b.insts[i]
+            if let ir.Const(..)
+                | ir.Compare(..)
+                | ir.Place(fail: None, ..)
+                | ir.Read(..)
+                | ir.Binary(
+                    op: ir.Add | ir.Sub | ir.Mul | ir.BitAnd | ir.BitOr | ir.BitXor,
+                    fail: None,
+                    ..,
+                ) = inst {
+                continue
+            }
+            return None
+        }
+    }
+    Some((length, pass, fail_edge))
+}
+
+// Check the upper endpoint first. Only the cold edge needs to distinguish
+// an empty out-of-range row from a real Bounds failure.
+fn guard_row(
+    b: ir.Body,
+    q: Turning,
+    c: Counted,
+    length: ir.ValueId,
+    pass: ir.EdgeId,
+    fail_edge: ir.EdgeId,
+    mut w: ir.Body,
+) -> u64 {
+    let entry = list.len(w.blocks)
+    let mut g = fresh_front(b, q)
+    for _ in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        ir.push(mut g.params, fresh_value(mut w))
+    }
+    g.opening = pk_pool(mut w, g.params)
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, c.limit, ir.value_name(length), mut fits)
+    let start = fresh_edge(mut w, q.head, g.params)
+    let cold = fresh_edge(mut w, entry + 1, [])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: start, no: cold))
+    let mut empty = PR_NONE
+    let lo = ir.value_name(g.params[c.at])
+    front_less(mut w, mut g, c.limit, lo, mut empty)
+    let skip = fresh_edge(mut w, q.head, g.params)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(empty), yes: skip, no: fail_edge))
+    w.blocks[int.widen(b.edges[c.stay].target.id)].term = ir.Jump(pass)
+    for e in q.into {
+        w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
+    }
+    entry
+}
+
 fn try_split(
     b: ir.Body,
     f: PrFlow,
@@ -5433,6 +5548,7 @@ fn try_split(
     c: Counted,
     steps: Option[TurnSteps],
     exact: bool,
+    from: Inline[u64, 7],
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> u64 {
@@ -5549,6 +5665,12 @@ fn try_split(
             w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
         }
         return entry
+    }
+    if !exact && t == q.head {
+        if let Some((length, pass, fail_edge)) = scalar_row(b, q, u, c) {
+            discard_front(mut w, from)
+            return guard_row(b, q, c, length, pass, fail_edge, mut w)
+        }
     }
     let saved = saved_tests(b, q, settled)
     let size = loop_size(b, q)
