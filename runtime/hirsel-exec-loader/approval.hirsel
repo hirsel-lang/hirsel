@@ -10,22 +10,24 @@ fn loader_ends(text: u64, byte: u64) -> bool noalloc {
     n != 0 && rt.load8(text + 3 + n) == byte
 }
 
-// A recipe's record of its images, in the order of the policy. Each row has a u32 that is 1 when
-// startup reports the image, then the start of its line, its path and the end of its line. The six
-// texts of `APPROVAL_TEXTS` in the compiler's native_process.hirsel follow. The cursor stops at
-// those texts.
+// Each row gives the report bit and checks, the lead, image, tail and optional interpreter.
+// The six diagnostic strings follow all rows.
 @private_kernel
 fn loader_approvals(r: u64) -> bool noalloc {
     let count = loader_count(r)
     let mut ok = count != 0
     let mut i = 0
     while ok && i < count && loader_good(r) {
-        let reported = loader_count(r)
+        let flags = loader_count(r)
+        let reported = flags & 1
         let lead = loader_text(r)
         let image = loader_text(r)
         let tail = loader_text(r)
+        let script = (flags & 64) != 0
+        let valid = !script || ((flags & 8) == 0 && loader_absolute(loader_text(r)))
         ok = loader_good(r)
-            && reported <= 1
+            && valid
+            && (flags & 93) == flags
             && rt.load32(lead) > 6
             && loader_equal(lead + 4, rt.global(loader_lead), 6)
             && loader_ends(lead, 32)
@@ -53,24 +55,14 @@ fn loader_approvals(r: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn loader_fault(stat: u64) -> u64 noalloc {
+fn loader_fault(stat: u64, flags: u64) -> u64 noalloc {
     if stat == 0 {
         1
     } else if (stat & 0xf000) != 0x8000 {
         2
     } else if (stat & 73) == 0 {
         3
-    } else if (
-        stat
-            & (
-                if stat >> 32 == 0 {
-                    18
-                } else {
-                    146
-                }
-            )
-    )
-        != 0 {
+    } else if (flags & 16) != 0 && (stat >> 32 != 0 || (stat & 4095) != 493) {
         4
     } else {
         0
@@ -89,10 +81,16 @@ fn loader_append(line: u64, at: u64, data: u64, n: u64) -> u64 noalloc {
 // `dir`, then a path and the line.
 @private_kernel
 fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noalloc {
-    let reported = loader_count(r)
+    let flags = loader_count(r)
+    let reported = flags & 1
     let lead = loader_text(r)
     let image = loader_text(r)
     let tail = loader_text(r)
+    let interpreter = if (flags & 64) != 0 {
+        loader_text(r)
+    } else {
+        0
+    }
     let path = scratch + 4096
     let line = scratch + 8192
     let root = if loader_absolute(image) {
@@ -107,12 +105,12 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
     if (loader_absolute(image) || root != 0)
         && loader_copy(path, 0, scratch, root)
         && loader_copy(path, root, image + 4, rt.load32(image)) {
-        fd = loader_open(path, false, root != 0)
+        fd = loader_open_image(path, root != 0 || (flags & 4) != 0)
         if rt.sys_errno(fd) == 0 {
             loader_mode(fd, stat)
         }
     }
-    let mut fault = loader_fault(rt.load64(stat))
+    let mut fault = loader_fault(rt.load64(stat), flags)
     let size = rt.load64(stat + 8)
     let mut file = 0 - 1
     if fault == 0 {
@@ -120,8 +118,16 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
         if size != 0 {
             file = c.hirsel_core_host_mmap(0, size, 1, 2, fd, 0)
         }
-        if rt.sys_errno(file) == 0 && loader_interpreter(file, size, name) {
-            fault = 0
+        if rt.sys_errno(file) == 0 {
+            if interpreter == 0 {
+                if loader_interpreter(file, size, name) {
+                    fault = 0
+                }
+            } else if loader_shebang(file, size, interpreter + 4, rt.load32(interpreter)) {
+                rt.store64(name, interpreter + 4)
+                rt.store64(name + 8, rt.load32(interpreter))
+                fault = 0
+            }
         }
     }
     if rt.sys_errno(fd) == 0 {
@@ -151,7 +157,7 @@ fn loader_approve_image(r: u64, texts: u64, scratch: u64, dir: u64) -> bool noal
 // Check every image of a recipe's Exec grant and write the lines that a native program writes. The
 // result is 0 to start, 1 after a refused image and 2 for an unusable record.
 @private_kernel
-fn loader_approve(record: u64, len: u64) -> u64 noalloc {
+fn loader_approve(record: u64, len: u64, staged: u64) -> u64 noalloc {
     let r = rt.stack_alloc(bytes[LoaderReader], 8)
     let mut code = 2
     if record != 0 && len != 0 && len <= 0x7fffffff {
@@ -161,7 +167,11 @@ fn loader_approve(record: u64, len: u64) -> u64 noalloc {
             let room = len + 16384
             let scratch = c.hirsel_core_host_mmap(0, room, 3, loader_anon(), 0 - 1, 0)
             if rt.sys_errno(scratch) == 0 {
-                let dir = loader_parent(scratch, loader_executable(scratch))
+                let dir = if staged != 0 {
+                    loader_installation(scratch, staged)
+                } else {
+                    loader_parent(scratch, loader_executable(scratch))
+                }
                 loader_reader(r, record, len)
                 let mut left = loader_count(r)
                 code = 0

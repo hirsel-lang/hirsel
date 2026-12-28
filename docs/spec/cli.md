@@ -2629,12 +2629,13 @@ order. Reordering other kinds leaves the build key unchanged.
 `run` and `build` ask the operator for what a package's manifest declares, as they do for
 [an App](#approving-what-an-app-asks-for). `--grant` answers for one grant beforehand and changes
 none of the others: for `run`, `Exec=FILE NAME[,NAME]` or `InstalledExec=FILE NAME[,NAME]` with the
-policy path and profiles of the manifest, and `Secret:NAME=SOURCE POLICY`. With a different policy
-path or profile, `run` exits 1 and names the grant to pass. Any other `--grant` of `run` beside a
+policy path and some or all profiles of the manifest, and `Secret:NAME=SOURCE POLICY`. With a different policy
+path or another profile, `run` exits 1 and names the declared grant. Any other `--grant` of `run` beside a
 manifest that declares grants is refused.
 
-`hirsel test` never asks. A test uses the grants that its manifest declares, except that `Exec` and
-`Foreign` need a `--grant` on the command line.
+`hirsel test` never asks. A test uses the grants that its manifest declares, except that
+`Foreign` needs a `--grant` on the command line. A `--grant 'Exec=...'` may narrow a declared `Exec`
+grant ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them)).
 
 `Exec=host` is a `--grant` for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `dev`, `test` and `deploy` refuse it. `run` starts a program that declares `HostExec` only

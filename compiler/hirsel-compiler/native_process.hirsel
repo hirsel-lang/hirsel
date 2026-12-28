@@ -446,17 +446,15 @@ const APPROVAL_TEXTS: Inline[
     " refused: cannot open it as a file\n",
     " refused: not a regular file\n",
     " refused: no execute permission\n",
-    " refused: writable by someone other than a root owner\n",
+    " refused: expected root ownership and mode 0755\n",
     " refused: not a native executable for this machine\n",
 ]
 
 const APPROVAL: String =
     #|fn access_fault(stat: u64) -> u64 {
-    #|    let writes = if stat >> 32 == 0 { 18u64 } else { 146u64 }
     #|    if stat == 0 { 1 }
     #|    else if stat & 0xf000 != 0x8000 { 2 }
     #|    else if stat & 73 == 0 { 3 }
-    #|    else if stat & writes != 0 { 4 }
     #|    else { 0 }
     #|}
     #|
@@ -733,17 +731,16 @@ fn c_path(mut pool: Bytes, path: String) -> u64 {
 
 // A macOS program without a scheduler or a scoped grant starts its children itself, unless a
 // profile allows a terminal.
-pub fn loads_exec(c: check.Checked, target: member.Target, terminal: bool) -> bool {
+pub fn loads_exec(c: check.Checked, target: member.Target, helper: bool) -> bool {
     lower.host_exec(c)
-        && (
-            target != member.Aarch64Darwin || terminal || check.task_root(c) || check.scoped_root(c)
-        )
+        && (target != member.Aarch64Darwin || helper || check.task_root(c) || check.scoped_root(c))
 }
 
-pub fn allows_terminal(g: Grant) -> bool {
+// Whether a profile asks for something that only the helper process does on macOS.
+pub fn needs_helper(g: Grant) -> bool {
     if let Exec(policy) = g {
         for p in policy.profiles {
-            if p.terminal {
+            if profile_flags(p) & 93 != 0 {
                 return true
             }
         }
@@ -755,9 +752,9 @@ pub fn allows_terminal(g: Grant) -> bool {
 // finds its refusal text after them.
 pub fn binding_size(beneath: bool) -> u64 {
     if beneath {
-        96
+        88
     } else {
-        64
+        56
     }
 }
 
@@ -873,7 +870,19 @@ fn policy_data(mut pool: Bytes, policy: ExecPolicy, compares: bool) -> u64 {
     let value = exec_request(policy, names)
     let approval = c_path(mut pool, ir.cat2("--hirsel-exec=", value))
     let file = c_path(mut pool, policy.path)
-    let digest = frozen(mut pool, policy.digest, 32)
+    let mut pinned = false
+    for p in policy.profiles {
+        pinned = pinned || p.pin_policy
+    }
+    let digest = frozen(
+        mut pool,
+        policy.digest,
+        if pinned {
+            32
+        } else {
+            0
+        },
+    )
     let mut movable = false
     let mut located: List[u64] = []
     if let Some(beneath) = beneath_image(policy) {
@@ -940,16 +949,6 @@ fn policy_data(mut pool: Bytes, policy: ExecPolicy, compares: bool) -> u64 {
         }
         ir.push(mut located, refusal)
     }
-    ir.push(
-        mut located,
-        if launch_policy(policy) {
-            0u64
-        } else {
-            text_data(
-                mut pool, "not started: Exec[\(names)] policy `\(policy.path)`: \(check.CONFINE_RETIRED)\n",
-            )
-        },
-    )
     let mut hex_digest = ""
     let _ = append_pin_hex(mut hex_digest, policy.identity)
     let mut texts: Bytes = []
@@ -1114,6 +1113,32 @@ fn policy_map(mut data: Bytes, take pairs: List[(String, String)]) {
     }
 }
 
+fn profile_flags(p: check.ExecProfile) -> u8 {
+    let mut flags = 0u8
+    if p.terminal {
+        flags = flags | 1
+    }
+    if p.bundled {
+        flags = flags | 2
+    }
+    if p.no_symlink {
+        flags = flags | 4
+    }
+    if p.no_shebang {
+        flags = flags | 8
+    }
+    if p.root_0755 {
+        flags = flags | 16
+    }
+    if p.pin_policy {
+        flags = flags | 32
+    }
+    if p.interpreter != "" {
+        flags = flags | 64
+    }
+    flags
+}
+
 fn policy_encoding(profiles: List[check.ExecProfile]) -> Bytes {
     let mut data = b"hirsel.exec-policy.v3"
     policy_count(mut data, list.len(profiles))
@@ -1157,16 +1182,10 @@ fn policy_encoding(profiles: List[check.ExecProfile]) -> Bytes {
             policy_text(mut data, key)
         }
         policy_map(mut data, ir.dup(p.dirs))
-        ir.push(
-            mut data,
-            if p.bundled {
-                2u8
-            } else if p.terminal {
-                1u8
-            } else {
-                0u8
-            },
-        )
+        ir.push(mut data, profile_flags(p))
+        if p.interpreter != "" {
+            policy_text(mut data, p.interpreter)
+        }
     }
     take data
 }
@@ -1228,20 +1247,27 @@ pub fn approval_record(
     } else {
         check.exec_profiles(take source_bytes, profiles)?
     }
+    Ok(image_record(selected, path, beneath, identity))
+}
+
+fn image_record(
+    selected: List[check.ExecProfile],
+    path: String,
+    beneath: bool,
+    identity: Bytes,
+) -> Bytes {
     let mut digest = ""
     let _ = append_pin_hex(mut digest, identity)
     let mut data: Bytes = []
     policy_count(mut data, list.len(selected))
     for p in selected {
         let end = approval_end(p, digest)
-        policy_count(
-            mut data,
-            if string.is_empty(end) {
-                0
-            } else {
-                1
-            },
-        )
+        let reported = if string.is_empty(end) {
+            0u64
+        } else {
+            1u64
+        }
+        policy_count(mut data, (int.widen::[u8, u64](profile_flags(p)) & 92) | reported)
         policy_text(mut data, "exec: \(p.name): image ")
         policy_text(
             mut data,
@@ -1252,11 +1278,14 @@ pub fn approval_record(
             },
         )
         policy_text(mut data, end)
+        if p.interpreter != "" {
+            policy_text(mut data, p.interpreter)
+        }
     }
     for text in APPROVAL_TEXTS {
         policy_text(mut data, text)
     }
-    Ok(take data)
+    take data
 }
 
 // The start checks every pin. The digest that a person approves leaves out the bytes of the
@@ -1754,7 +1783,6 @@ fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64, beneath: bo
         let _ = relative(mut pool, mut sites, base + binding_size(beneath))
     }
     let _ = relative_list(mut pool, mut sites, base + 48)
-    let _ = relative_list(mut pool, mut sites, base + binding_size(beneath) - 8)
     if beneath {
         let _ = relative_list(mut pool, mut sites, base + 56)
         let (files, n) = relative_list(mut pool, mut sites, base + 64)
@@ -2108,6 +2136,15 @@ fn scoped_exec(mut pool: Bytes, policy: ExecPolicy, helper: Bytes) -> Result[u64
         (b"\0embed:", policy_encoding(policy.profiles))
     }
     ir.put_bytes(mut pool, standalone.sha256_bytes(encoded))
+    let record = image_record(
+        policy.profiles,
+        policy.path,
+        option.is_some(beneath_image(policy)),
+        policy.identity,
+    )
+    ir.put_word_le(mut pool, check.STATIC + binding + 80)
+    ir.put_word_le(mut pool, list.len(record))
+    ir.put_bytes(mut pool, record)
     ir.put_bytes(mut pool, b"--hirsel-exec=")
     launch_view(mut pool, binding, request)
     ir.push(mut pool, 0)

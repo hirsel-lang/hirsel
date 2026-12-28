@@ -1,7 +1,7 @@
 # Process creation
 
 A program starts a native process only through an `Exec` or `HostExec` capability. An `Exec` grant names
-**launch profiles** that the operator approved when starting the run. Each profile names an
+**launch profiles** that its manifest, its configuration or the launching command names. Each profile names an
 executable image by its path and lists the argument forms, environment and working
 directories a child may receive. The program supplies literal argument bytes and owns the
 child through a `Proc` handle, with pipes or a controlling terminal.
@@ -91,9 +91,11 @@ pack host's import mask admits the `exec` class
 ([launch](launch.md#the-launcher)) places it alone. A virtual provider
 constructed within a run models child operations under EXEC-8.
 
-**The operator.** An `Exec` grant is explicit at launch. It is given on the command that
-starts the run: `--grant 'Exec=FILE NAME[,NAME]'` for `hirsel run`, `hirsel test` and
-`hirsel deploy`. It is never given only by a package's configuration or a recipe. `FILE` is
+**The grant.** An `Exec` grant that a package's manifest or test configuration declares is
+enough. `hirsel run` and `hirsel test` use it without a `--grant`. A command line may narrow it
+with `--grant 'Exec=FILE NAME[,NAME]'`: the same `FILE` and some of its declared profiles. Any
+other file or profile is refused, so a command line never widens a declared grant. A program
+whose manifest declares no grants takes its `Exec` grant from the command line. `FILE` is
 resolved against the launch's working directory, as a `Dir` path is
 ([launch](launch.md#release-recipe-and-host-assembly)), and is read on the host that starts
 the run. For `hirsel build`, `hirsel run` and `hirsel test`, an absolute `FILE` beneath that
@@ -101,32 +103,30 @@ directory is read, and matched with a manifest's grant, as its path from there. 
 leaves the directory is refused. Every grant has a **policy digest** (EXEC-2), and the build
 that the run launches carries it in its `Exec` binding
 ([launch](launch.md#release-recipe-and-host-assembly)).
-`--grant 'InstalledExec=PATH NAME[,NAME]'` is the same grant with `PATH` read beneath the
-installation root at startup instead ([installed policies](#installed-policies)).
+`--grant 'InstalledExec=PATH NAME[,NAME]'` is the same grant with `PATH` named beneath the
+installation root instead ([installed policies](#installed-policies)).
 
-**One rule for every launch.** A process that starts a run with an `Exec` grant loads the
-policy from `FILE` once, computes its digest, and compares it with the binding of the build
-it launches. It then builds the grant, and checks every image, from that same parsed policy,
-never from a second read of `FILE`. Where one process checks and another launches, the
-launching process loads and compares the policy itself. A mismatch refuses that launch
-before any process runs with the grant. For `hirsel run`, the binding is the digest computed
-when the run's build was made, so a profile file edited between the build and the launch
-refuses the run. The rest follows
-[FFI-4](foreign.md#ffi-4-the-foreign-capability)'s rules for `Foreign=D` with `Exec=FILE NAME`
-in its place:
+`Describe` and `Preview` of a Place bind no grant. They read no policy and no image.
 
-- `hirsel test` grants a test's configured `"Exec=FILE NAME"` only when its own command line
-  holds the same string, and the policy that file gives there has the digest the test build
-  was given. Otherwise that test is not started and is reported failed with
-  `not granted: Exec[NAME]: pass --grant 'Exec=FILE NAME' to hirsel test`, one line for each
-  grant it is not given ([FFI-4](foreign.md#ffi-4-the-foreign-capability)), and the other tests
-  run.
+**One policy for every start.** A build loads the policy from `FILE` once and seals the selected
+profiles in the program with their digest. Every start of a program takes its profiles from those
+sealed bytes, after it has checked them against the digest. It refuses bytes that differ. It does
+not read `FILE` again, so an edit of `FILE` takes effect with the next build. `hirsel run` builds
+again when the file changed. A profile with `pin_policy: true` adds a check of the file
+([EXEC-2](#exec-2-launch-profiles-and-narrowing)).
+
+- `hirsel test` gives a test the `Exec` grant that its configuration declares. With a
+  `--grant 'Exec=...'` for other profiles or another file, that test is not started and is
+  reported failed, and the other tests run.
+- `hirsel deploy` takes no `--grant`. Whoever approves its plan approves the `Exec` grants in it.
 - For a Process Place the host requires the same policy path and profiles in the
   deployment request and the recipe. A relative path begins at the App workspace root.
   The host checks the policy against the submitted file and the selected profiles against
   the policy digest. The recipe keeps the exact file bytes, so even a comment changes
   the recipe identity. A restart or a cached assembly uses that same policy. Describe
   and Preview run without the grant.
+- An executable that `hirsel build` wrote and that a user starts directly takes
+  `--hirsel-exec=FILE NAME[,NAME]` as its first argument.
 
 The digest binds the policy's contents, including each image's and each label's *path*. It
 does not identify the file or directory found at that path, or an image's interpreter and
@@ -138,9 +138,9 @@ that does not start a [bundled helper](#bundled-helpers)
 `exec: NAME: image PATH, interpreter I, policy P`. `I` is the `PT_INTERP` path read
 from the checked image, or `none` for a static image (and `none` on macOS, where `dyld` is
 implicit). `P` is the grant's policy digest. The
-line shows no environment value. What Hirsel enforces as approval is the explicit grant on
-the launching command, the match between the loaded policy and the build's binding, and
-this emitted record. It cannot establish that anyone read the record.
+line shows no environment value. What Hirsel enforces is the grant of
+the launch, the match between the sealed policy and its digest, and this emitted record. It
+cannot establish that anyone read the record.
 
 ## Profiles and authority
 
@@ -159,7 +159,18 @@ designates a set of launch profiles. A profile has these parts:
   profile, relative to the installation root;
 - a `terminal` permission, which defaults to `false`. A `Terminal` launch requires this
   permission in the effective grant. A `Streams` launch works with either setting. A build
-  refuses a `LaunchExec` profile with this permission.
+  refuses a `LaunchExec` profile with this permission;
+- an optional `interpreter`, the absolute path of the program that runs an image that is a
+  script ([EXEC-4](#exec-4-the-image-is-the-file-at-the-profiles-path));
+- four optional checks, each `false` unless the profile sets it to `true`. A `LaunchExec` profile
+  has none of them and no `interpreter`:
+
+| Field | What it refuses |
+|---|---|
+| `no_symlink` | An image or interpreter whose path has a symbolic link in any component. |
+| `no_shebang` | An image that is a script. It cannot stand beside `interpreter`. |
+| `root_0755` | An image or interpreter that is not owned by root with mode 0755 exactly. |
+| `pin_policy` | A policy file that is missing or whose bytes differ from the ones the build read. One profile that sets it pins the file for every start of the grant. |
 
 A profile file is an `exec_v1.Policy` containing named `Profile` records.
 
@@ -192,15 +203,14 @@ The launcher reads the profile file before the run starts. A missing file, a mal
 a non-absolute path in a profile that is not installed, a value with a NUL, a malformed
 profile, an unknown name, an installation that the checks below refuse, or an image that
 EXEC-4 refuses makes the run not start ([CAP-4](capabilities.md#cap-4-entry-grants)), and
-its one line names the profile and the cause. A script runs through its interpreter's
-profile, with the script path as a literal argument, and EXEC-4 checks only the
-interpreter's image.
+its one line names the profile and the cause. A profile can also name an interpreter as its
+image and a script path as a literal argument. EXEC-4 then checks only the interpreter.
 
-A built program checks at startup that the policy file still has the exact bytes it had at
-the build. If the file is missing or differs in any byte, the program exits 103 and prints
-one line that names the profiles and the file and says that the policy is missing or differs
-from the one approved at build time. If the changed file has a `confine` field, the line says
-instead that confined profiles were retired. The line never shows the policy's contents.
+When a selected profile has `pin_policy: true`, a built program checks at startup, and again at
+each spawn, that the policy file still has the exact bytes it had at the build. If the file is
+missing or differs in any byte at startup, the program exits 103 and prints one line that names
+the profiles and the file and says that the policy is missing or differs from the one approved at
+build time. The line never shows the policy's contents. A spawn gives `Denied`.
 
 The **policy digest** of a grant is the SHA-256 of `"hirsel.exec-policy.v3"` followed by the
 granted profiles in bytewise order of name. Each profile is encoded as its name, image path,
@@ -211,8 +221,10 @@ follows the domain string. Each form token starts with a byte
 (`0` for a literal, `1` for `Any`, `2` for `Rest`, `3` for a bundled helper's path, `4` for
 a prefix followed by its SHA-256). A literal carries a length and bytes, token 3 carries the
 helper's destination, and token 4 carries the prefix and then the destination. After the
-directories of each selected profile comes one byte: 0, 1 for a profile that allows a
-terminal, or 2 for a bundled helper, whose fixed keys are the reserved name prefixes. On
+directories of each selected profile comes one byte of flags: 1 for a profile that allows a
+terminal, 2 for a bundled helper, whose fixed keys are the reserved name prefixes, 4 for
+`no_symlink`, 8 for `no_shebang`, 16 for `root_0755`, 32 for `pin_policy` and 64 for a profile with
+an `interpreter`, whose length and bytes follow the flags. A bundled helper has no other flag. On
 macOS the bytes that a program carries, but not the digest, end in the bundled images and
 their code hashes: a count, then each image path in bytewise order with 20 bytes. The
 approval line of a profile that allows a terminal ends in `, terminal`.
@@ -291,12 +303,14 @@ the image's code directory hash. The build requires it there and refuses it else
 selects a helper by that name. The runtime applies these rules at every start, and `exec.spawn`
 returns `Denied` when one of them refuses it:
 
-- No argument, at any position, is a program option: none starts with "--hirsel-".
+- Every argument reaches the helper unchanged. A bundled helper has no program options of its own,
+  so an argument that starts with `--hirsel-` is an ordinary one. What it may use and its rights
+  travel separately from its arguments.
 - Each variable is one that the helper declares, is given once, and does not start with
   `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The helper
   receives nothing else, so it never inherits a variable.
-- `dir` is `"."` and `path` is empty. The helper starts in the working directory of the
-  program that starts it.
+- `dir` is `"."`, the working directory of the program that starts it. `path` names a directory
+  beneath that one, as for any profile (EXEC-3).
 
 A direct start passes only the [entry rights](launch.md#secret-rights-for-bundled-helpers)
 the helper declares and its owner holds. They use a separate pipe, leaving standard input
@@ -310,7 +324,7 @@ that the file is missing:
 |---|---|
 | `Other(74)` on Linux, `Other(94)` on macOS | The helper does not match its record. |
 | `Other(26)`, Linux only | Something has the helper open for writing. |
-| `Other(13)` | The helper's file is writable, is not executable or is not a regular file. This is checked before the file is hashed. |
+| `Other(13)` | The helper's file is not executable or is not a regular file. This is checked before the file is hashed. |
 
 - On Linux the runtime hashes the opened file under a read lease and executes that same open
   file. A process that opens the helper for writing meanwhile waits until the start is over, or
@@ -339,8 +353,7 @@ A host profile in the same policy can start a helper through a launcher. In its 
 `Bundled("name")` stands for the helper's absolute path and `BundledSha256("prefix", "name")`
 for the prefix followed by the 64 hex digits of its recorded SHA-256. The caller passes
 neither: its arguments are matched against the rest of the form, and the first form that
-matches supplies them. Such a profile also passes no program option and no variable with
-a reserved name. The launcher opens the helper by its path after the runtime has checked it,
+matches supplies them. Such a profile also passes no variable with a reserved name. The launcher opens the helper by its path after the runtime has checked it,
 so a launcher that does not check the SHA-256 itself can start a file replaced in between.
 
 A program whose every `Exec` profile starts a bundled helper needs no approval on its command
@@ -407,19 +420,18 @@ development slab's script, checked by device and inode, never argv, the environm
 working directory). `PATH` follows the recorded-path rule above and names a file, never `.`;
 the build and `--grant` refuse any other path, and startup refuses it again. The build reads
 `PATH` from the CLI working directory to seal the digest, which binds no root, so the
-staging directory is never baked in. At startup the launch opens `PATH` beneath the root
-without following any symbolic link, and the directory that holds it is the installation
-root of its installed profiles. The approval is unchanged: the launching command approves `PATH NAME[,NAME]` as
-for any `Exec` grant, and the digest must equal the binding's. A missing
-policy, a link on its path or an escaping path refuses the start before `main` with one
-line naming `Exec[NAME] policy` and the path. A plain `Exec=FILE` keeps its working-directory
+staging directory is never baked in. The directory that holds `PATH` beneath the root is the
+installation root of its installed profiles. The start reads the policy file only for a selected
+profile with `pin_policy: true`, without following any symbolic link. A missing or changed policy
+file, or a link on its path, then refuses the start before `main` with one line naming
+`Exec[NAME] policy` and the path. A plain `Exec=FILE` keeps its working-directory
 meaning. A start the launcher runs for a group and an in-process execution have no
 installation and refuse the grant, a release recipe refuses it, and the
 [law gate](launch.md#the-law-gate-and-the-settler) denies it.
 
 An install record grants nothing. Declaring a helper in the record, or as a profile that
-the grant does not name, neither starts it nor authorizes its execution. Only the explicit
-`--grant` on the launching command names the profiles a run may use, and EXEC-1 still holds:
+the grant does not name, neither starts it nor authorizes its execution. Only the grant names
+the profiles a run may use, and EXEC-1 still holds:
 an installed helper is not sandboxed, and the platform's own signing and execution policy
 still applies to it. On iOS no `Exec` provider exists, installed or not.
 
@@ -563,12 +575,14 @@ and a recording supplies it on replay, which consults no host state:
 
 The child receives exactly:
 
-- **argv** `argv0` followed by `args`.
+- **argv** `argv0` followed by `args`. A script's interpreter receives its own path,
+  `/proc/self/fd/4` and `args`.
 - **envp** the profile's fixed values and the caller's values for caller-settable keys.
   Nothing is inherited from the run's environment, and the order is bytewise by key.
 - **cwd** the directory that resolution found.
 - **descriptors** 0, 1 and 2: `/dev/null` for `Discard`, or a new pipe for `Piped`. For `Terminal`, all three refer to the slave of one fresh terminal at the requested size. No
-  other descriptor survives exec.
+  other descriptor survives exec, except descriptor 4 of a script (EXEC-4) and the
+  [entry rights](launch.md#secret-rights-for-bundled-helpers) of a bundled helper.
 - **session** the child leads a fresh session and its initial process group. A stream launch
   inherits no controlling terminal. Terminal signals directed at the caller's foreground
   group leave the child running. The caller can signal the launch group through its `Proc`.
@@ -585,12 +599,13 @@ child's identity is pinned before anything can reap it. The child then works onl
 descriptor state of its own:
 
 1. It places its standard descriptors on 0, 1 and 2. Every descriptor the setup still
-   needs that sits on 0, 1 or 2 is first moved above 2: each standard source, the cwd, and
-   the verified image. Placing a descriptor on an occupied number would close that number's
+   needs that sits on 0, 1 or 2 is first moved above 2: each standard source, the cwd, the
+   verified image and an open script. Placing a descriptor on an occupied number would close that number's
    occupant.
 2. It enters the resolved cwd by its descriptor.
 3. It closes every descriptor except 0, 1, 2 and the verified image. The image
-   stays close-on-exec and open until `execveat` runs it from its descriptor.
+   stays close-on-exec and open until `execveat` runs it from its descriptor. For a script, the
+   image is the interpreter, and the open script stays on descriptor 4 for it to read.
 4. It creates a new session before unblocking signals, discards any terminal
    interrupt, quit or suspend signal pending from that group, and restores the default dispositions and
    an empty mask. It sets no-new-privileges. It arms the
@@ -667,9 +682,10 @@ and no memfd.
 
 At launch, for each granted profile, the launcher:
 
-1. opens the profile path with `O_NOFOLLOW` and requires a regular file with an execute
-   permission bit that no one may write, except its owner when that owner is root;
-2. checks that it is a native executable of the host's architecture with no `#!` line:
+1. opens the profile path once, following symbolic links, and requires a regular file with an
+   execute permission bit;
+2. applies the profile's `no_symlink` and `root_0755` checks to that open file;
+3. checks that it is a native executable of the host's architecture:
    - on Linux, a 64-bit ELF executable for the machine, reading the `PT_INTERP` path that the
      approval line shows;
    - on macOS, a 64-bit Mach-O executable for the machine, or a universal file with at least
@@ -679,17 +695,31 @@ At launch, for each granted profile, the launcher:
 
 If any step fails, the run does not start, and its line names the profile and the step.
 
-Each spawn of that profile opens the path again with `O_NOFOLLOW`, requires the same
-regular, executable and unwritable file, and executes the file it opened. A path that is now
-a symlink, not a regular file or writable refuses the spawn with `Other(errno)`. Linux
-executes the open file with `execveat`. The macOS terminal trampoline uses `execve`, and a
-macOS Streams launch uses `posix_spawn`.
+Each spawn of that profile opens the path once more, makes the same checks on the open file and
+starts that open file. A symbolic link that changes after the open has no effect on what runs. A
+refusal gives `Other(errno)`: 40 for a link that `no_symlink` refuses on Linux and 62 on macOS, 13
+for a file that is not regular or executable or that `root_0755` refuses, and 8 for a file of
+another format. Linux executes the open file with `execveat`. macOS has no call that starts an
+open file, so a start there uses the path that the kernel gives for the open file. Whoever may
+replace the file at that path can still do so before the kernel loads it. Only a bundled helper
+has a check of the started code there.
+
+**Scripts.** On Linux a profile whose image is a `#!` script names its interpreter in
+`interpreter`. The first line of the script must be `#!`, optional blanks, exactly that path and a
+newline, within the first 256 bytes. The path is absolute, has no blanks and is at most 253 bytes
+long. A line with an argument, such as `#!/usr/bin/env python3`, is refused, as is a script
+without a named `interpreter`, or an `interpreter` for an image that is no script. The
+interpreter must itself be a native executable. It is opened once and passes the profile's
+`no_symlink` and `root_0755` checks. The child runs that open interpreter with the open script as
+descriptor 4, so the interpreter reads the script that was checked. The start line shows it as
+`interpreter`. The script sees `/proc/self/fd/4` as its own name. macOS starts no scripts: name
+the interpreter as the image there.
 
 The profile binds the path, not the bytes. Replacing the file at that path mid-run (for
 example, an in-place package upgrade) makes later spawns of that profile run the new file
 when it passes the same checks, with no new approval. Whoever may replace the file or a
-directory on its path is trusted as the image is (EXEC-1). An installed profile's launch
-also checks the image's recorded SHA-256 once ([installed profiles](#installed-profiles)).
+directory on its path is trusted as the image is (EXEC-1). An installed profile's image must also
+have its recorded SHA-256 at launch and at each spawn ([installed profiles](#installed-profiles)).
 
 On Linux the kernel gives an image run this way a synthetic `AT_EXECFN` of `/dev/fd/N`, where
 `N` is the image's descriptor number in the child. The child may not open that path: the
@@ -701,9 +731,8 @@ a compatible tool, such as `/usr/bin/gnucat`.
 
 Executing in place preserves `$ORIGIN` (Linux) and `@executable_path` (macOS) library
 resolution and satisfies platform launch constraints on system binaries. A system tool works as
-a profile image when its path is a regular file, not a symlink, and on Linux when that file is a
-descriptor-compatible ELF executable. Where `/bin/sh` or `/bin/cat` is a
-symlink, the profile names the file it resolves to, if that file is compatible. The image's
+a profile image when its path leads to a regular file, and on Linux when that file is a
+descriptor-compatible ELF executable. The image's
 dynamic loader and shared libraries are host files resolved at each exec.
 
 Laws:
@@ -711,9 +740,12 @@ Laws:
 - each spawn executes the file at the profile's path in place, with no clone and no memfd,
   including a system tool that is a regular file and, on Linux, a descriptor-compatible ELF
   executable, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path` (macOS);
-- a profile path that is a symlink, a directory, a file without an execute bit or a file
-  that someone other than a root owner may write refuses the launch, and the same change
-  after launch makes later spawns refuse with `Other(errno)`;
+- a profile path that is a directory or a file without an execute bit refuses the launch, and the
+  same change after launch makes later spawns refuse with `Other(errno)`. `no_symlink`,
+  `no_shebang` and `root_0755` each add their refusal only where the profile sets them;
+- a symbolic link that changes between the check and the start does not change what runs;
+- a script runs with the interpreter that the policy names and is refused when its first line names
+  another;
 - a bundled helper whose file differs from its record, or is open for writing on Linux, does not
   start, and the helper process survives a writer that arrives while it hashes.
 
