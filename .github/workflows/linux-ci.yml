@@ -345,116 +345,49 @@ jobs:
           printf '%s\n' "$listed"
           "$image" run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks \
             --grant "Exec=target/mutants-exec.hdata hirsel" --dir . -- mutants --target all "${changed_args[@]}" --enforce -j 2 --timeout 300
-  native:
-    name: Native compiler gates
+  package-laws:
+    name: Package laws ${{ matrix.part }}/${{ strategy.job-total }}
     needs:
       - compiler
       - plan
     if: ${{ !cancelled() && !inputs.release_cut }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - 1
+          - 2
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
-    env:
-      BASE: ${{ needs.plan.outputs.base }}
-      H2SPEC_URL: https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
-      H2SPEC_SHA256: "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318"
-      H3SPEC_URL: https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64
-      H3SPEC_SHA256: c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
-    outputs:
-      gates: ${{ steps.gates.outputs.gates }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install host dependencies
-        timeout-minutes: 10
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-venv qemu-user ripgrep strace valgrind zstd
-          # The tests run the -static name, which only Ubuntu 24.04 has a package for.
-          sudo ln -s /usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64-static
       - name: Use this run's Linux compiler
         timeout-minutes: 10
         uses: ./.github/actions/linux-compiler
         with:
           artifact: ${{ needs.compiler.outputs.artifact }}
           sha256: ${{ needs.compiler.outputs.sha256 }}
-      - name: Check the launcher and stage the profiler and the serving programs
-        id: native-cli
-        timeout-minutes: 15
-        run: |
-          "$HIRSEL_BIN" self-host check
-          tools/compiler-cycle programs "$(dirname "$HIRSEL_BIN")" linux-x86_64 "$RUNNER_TEMP/kit-programs" prof host-run packed-place code_publish store_control
-          tools/compiler-cycle add-programs "$(dirname "$HIRSEL_BIN")" "$RUNNER_TEMP/kit-programs"
-      - name: Run Compute coordinator and worker laws
-        id: compute-laws
-        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          laws() {
-            local name=${1##*/}
-            local report="$RUNNER_TEMP/$name.json"
-            "$HIRSEL_BIN" test "$@" --frozen --package-store core/vendor --all -j 2 --test-timeout 300 --rerun --no-cache-write \
-              --json > "$report" || { cat "$report"; return 1; }
-            jq -e --arg prefix "local/${name//-/_}@0/" '
-              .exit == 0 and .result.impact_complete and (.result |
-                .summary == {passed:(.tests|length), failed:0, timed_out:0, incomplete:0, cached:0, not_run:0} and
-                (.tests | length > 0 and all(.passed and .source == "executed" and .wall_ms != null and
-                  (.definition | startswith($prefix))) and (map(.definition) | length == (unique | length))))
-            ' "$report" || { cat "$report"; return 1; }
-            jq -r --arg name "$name" '"\($name) executed \(.result.summary.passed) distinct laws"' "$report"
-          }
-          status=0
-          laws compiler/hirsel-compute-coordinator --grant Clock --grant Random --grant Tasks --grant Fs --grant Net || status=1
-          laws compiler/hirsel-compute-worker --grant Clock --grant Fs --grant Tasks || status=1
-          exit "$status"
-      - name: Start Linux children in control groups with and without clone3
-        id: child-launches
-        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
-        timeout-minutes: 15
-        run: |
-          set -uo pipefail
-          export LC_ALL=C HIRSEL_MAX_JOBS=2
-          compiler=$(realpath "$HIRSEL_BIN")
-          tools=target/launch-laws
-          red=()
-          stage() {
-            mkdir -p "$tools" &&
-            make -sf runtime/tests/Makefile HIRSEL="$compiler" &&
-            cp target/runtime-tools/rt-build "$tools/" &&
-            cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/{posix.inc,posix.hirsel,linux.hirsel} |
-              "$tools/rt-build" --runtime-build --emit=obj --target=linux-x86_64 > "$tools/launch.o" &&
-            cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$tools/launch.o" -o "$tools/launch" &&
-            "$compiler" build runtime/hirsel-native-tests --frozen -o "$tools/driver"
-          }
-          # Launches enter new cgroups and read their memory events, so each suite runs in a group the runner owns that delegates memory.
-          owned() (
-            group=/sys/fs/cgroup/hirsel-launches
-            pid=$BASHPID; sudo mkdir -p "$group/run" && echo '+memory +pids' | sudo tee "$group/cgroup.subtree_control" &&
-              sudo chown -R "$(id -u)" "$group" && echo "$pid" | sudo tee "$group/run/cgroup.procs" && "$@"
-          )
-          timed() { local t0=$SECONDS rc=0; "$@" || rc=$?; echo "$* finished with $rc after $((SECONDS - t0))s"; return "$rc"; }
-          stage || red+=(stage)
-          timed owned "$tools/launch" "$tools/driver" "$tools" host "$compiler" || red+=(runtime/hirsel-rt-host)
-          timed owned "$tools/launch" "$tools/driver" "$tools" confine "$compiler" || red+=(runtime/hirsel-confine)
-          timed target/runtime-tools/host target/runtime-tools/driver --prof runtime target/runtime-tools/rt-build build "$tools/prof" || red+=(tools/prof)
-          timed owned make -f runtime/hirsel-serving-linux/tests/Makefile packed HIRSEL="$compiler" || red+=(runtime/hirsel-serving-linux)
-          timed owned make -f runtime/hirsel-serving-linux/tests/Makefile publish HIRSEL="$compiler" || red+=(runtime/hirsel-serving-linux/tests/publish)
-          if (( ${#red[@]} )); then printf 'red launch suites: %s\n' "${red[*]}" >&2; exit 1; fi
       - name: Run the package laws no other gate runs
         id: package-laws
-        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 20
+        env:
+          SHARD: ${{ strategy.job-index }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           set -uo pipefail
           # Packages whose laws no other step, suite or law board part runs. Each runs whole and every red is named.
           cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel tools/pack-host/mod/
           red=()
+          row=0
           while read -r dir args; do
+            # Alternate four-row blocks to spread the slow compiler packages across runners.
+            (( row++ / 4 % SHARDS == SHARD )) || continue
             read -r -a flags <<< "$args"
             "$HIRSEL_BIN" test "$dir" "${flags[@]}" --all --rerun -j 2 --test-timeout 300 < /dev/null || red+=("$dir")
           done <<'PACKAGES'
@@ -563,6 +496,35 @@ jobs:
           tools/toolchain-dist/images --frozen --package-store core/vendor
           tools/toolchain-dist/programs --frozen --package-store core/vendor --grant Tasks
           PACKAGES
+          if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+  staged-laws:
+    name: Staged package laws
+    needs:
+      - compiler
+      - plan
+    if: ${{ !cancelled() && !inputs.release_cut }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use this run's Linux compiler
+        timeout-minutes: 10
+        uses: ./.github/actions/linux-compiler
+        with:
+          artifact: ${{ needs.compiler.outputs.artifact }}
+          sha256: ${{ needs.compiler.outputs.sha256 }}
+      - name: Run config export, launcher, distribution, edit and store-chaos laws
+        id: staged-laws
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          red=()
           # This package executes the staged schema generator and config exporter via an exec policy grant.
           config_export_laws() {
             tools/compiler-cycle config-exporter &&
@@ -624,6 +586,44 @@ jobs:
               (cd "$dir/src" && "$compiler" test tools/store-chaos --frozen --all --rerun --package-store "$OLDPWD/core/vendor" "${grants[@]}" -j 2 --test-timeout 300)
           )
           store_chaos_stack_laws || red+=(tools/store-chaos/stack_laws)
+          if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+  pack-host-laws:
+    name: Pack-host laws
+    needs:
+      - compiler
+      - plan
+    if: ${{ !cancelled() && !inputs.release_cut }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install host dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-venv qemu-user ripgrep strace valgrind zstd
+          # The tests run the -static name, which only Ubuntu 24.04 has a package for.
+          sudo ln -s /usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64-static
+      - name: Use this run's Linux compiler
+        id: compiler
+        timeout-minutes: 10
+        uses: ./.github/actions/linux-compiler
+        with:
+          artifact: ${{ needs.compiler.outputs.artifact }}
+          sha256: ${{ needs.compiler.outputs.sha256 }}
+      - name: Stage pack-host archives and run driver, host and integration laws
+        id: pack-host-laws
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          red=()
+          compiler=$(realpath "$HIRSEL_BIN")
           # The pack-host packages need archives built from this checkout, so staging runs first and leaves both workspaces.
           # Staging names the compiler under a home directory, so it gets a private one.
           pack=tools/pack-host/.build
@@ -650,8 +650,6 @@ jobs:
           "$compiler" test "$packs/pack-runtime" --frozen --all --rerun -j 2 --test-timeout 300 --grant Foreign=local/pack_runtime@0/runtime/Host || red+=(tools/pack-host/pack-runtime)
           "$compiler" test "$packs/host" --frozen --all --rerun -j 2 --test-timeout 300 --grant Fs --grant Net --grant Tasks --grant Clock --grant Random \
             --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host || red+=(tools/pack-host/host)
-          make -sf tools/pack-host/Makefile OUT="$pack" assembly-sources &&
-            "$compiler" test "$pack/assembly/program" --frozen --all --rerun -j 2 --test-timeout 300 --grant Tasks || red+=(tools/pack-host/assembly/program)
           # These laws start children in new cgroups, so each shell joins a group the runner owns.
           own_group() {
             group=/sys/fs/cgroup/hirsel-packs
@@ -669,6 +667,116 @@ jobs:
           )
           helper_law || red+=(tools/pack-host/integration/embedded)
           if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Run assembly worker laws
+        id: assembly-laws
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          compiler=$(realpath "$HIRSEL_BIN")
+          pack=tools/pack-host/.build
+          time make -sf tools/pack-host/Makefile OUT="$pack" assembly-sources
+          time "$compiler" test "$pack/assembly/program" --frozen --all --rerun -j 2 --test-timeout 300 --grant Tasks
+  native:
+    name: Native compiler gates
+    needs:
+      - compiler
+      - plan
+    if: ${{ !cancelled() && !inputs.release_cut }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: ${{ needs.plan.outputs.base }}
+      H2SPEC_URL: https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+      H2SPEC_SHA256: "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318"
+      H3SPEC_URL: https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64
+      H3SPEC_SHA256: c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
+    outputs:
+      gates: ${{ steps.gates.outputs.gates }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install host dependencies
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3-venv qemu-user ripgrep strace valgrind zstd
+          # The tests run the -static name, which only Ubuntu 24.04 has a package for.
+          sudo ln -s /usr/bin/qemu-aarch64 /usr/local/bin/qemu-aarch64-static
+      - name: Use this run's Linux compiler
+        timeout-minutes: 10
+        uses: ./.github/actions/linux-compiler
+        with:
+          artifact: ${{ needs.compiler.outputs.artifact }}
+          sha256: ${{ needs.compiler.outputs.sha256 }}
+      - name: Check the launcher and stage the profiler and the serving programs
+        id: native-cli
+        timeout-minutes: 15
+        run: |
+          "$HIRSEL_BIN" self-host check
+          tools/compiler-cycle programs "$(dirname "$HIRSEL_BIN")" linux-x86_64 "$RUNNER_TEMP/kit-programs" prof host-run packed-place code_publish store_control
+          tools/compiler-cycle add-programs "$(dirname "$HIRSEL_BIN")" "$RUNNER_TEMP/kit-programs"
+      - name: Run Compute coordinator and worker laws
+        id: compute-laws
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          laws() {
+            local name=${1##*/}
+            local report="$RUNNER_TEMP/$name.json"
+            "$HIRSEL_BIN" test "$@" --frozen --package-store core/vendor --all -j 2 --test-timeout 300 --rerun --no-cache-write \
+              --json > "$report" || { cat "$report"; return 1; }
+            jq -e --arg prefix "local/${name//-/_}@0/" '
+              .exit == 0 and .result.impact_complete and (.result |
+                .summary == {passed:(.tests|length), failed:0, timed_out:0, incomplete:0, cached:0, not_run:0} and
+                (.tests | length > 0 and all(.passed and .source == "executed" and .wall_ms != null and
+                  (.definition | startswith($prefix))) and (map(.definition) | length == (unique | length))))
+            ' "$report" || { cat "$report"; return 1; }
+            jq -r --arg name "$name" '"\($name) executed \(.result.summary.passed) distinct laws"' "$report"
+          }
+          status=0
+          laws compiler/hirsel-compute-coordinator --grant Clock --grant Random --grant Tasks --grant Fs --grant Net || status=1
+          laws compiler/hirsel-compute-worker --grant Clock --grant Fs --grant Tasks || status=1
+          exit "$status"
+      - name: Start Linux children in control groups with and without clone3
+        id: child-launches
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -uo pipefail
+          export LC_ALL=C HIRSEL_MAX_JOBS=2
+          compiler=$(realpath "$HIRSEL_BIN")
+          tools=target/launch-laws
+          red=()
+          stage() {
+            mkdir -p "$tools" &&
+            make -sf runtime/tests/Makefile HIRSEL="$compiler" &&
+            cp target/runtime-tools/rt-build "$tools/" &&
+            cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/{posix.inc,posix.hirsel,linux.hirsel} |
+              "$tools/rt-build" --runtime-build --emit=obj --target=linux-x86_64 > "$tools/launch.o" &&
+            cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$tools/launch.o" -o "$tools/launch" &&
+            "$compiler" build runtime/hirsel-native-tests --frozen -o "$tools/driver"
+          }
+          # Launches enter new cgroups and read their memory events, so each suite runs in a group the runner owns that delegates memory.
+          owned() (
+            group=/sys/fs/cgroup/hirsel-launches
+            pid=$BASHPID; sudo mkdir -p "$group/run" && echo '+memory +pids' | sudo tee "$group/cgroup.subtree_control" &&
+              sudo chown -R "$(id -u)" "$group" && echo "$pid" | sudo tee "$group/run/cgroup.procs" && "$@"
+          )
+          timed() { local t0=$SECONDS rc=0; "$@" || rc=$?; echo "$* finished with $rc after $((SECONDS - t0))s"; return "$rc"; }
+          stage || red+=(stage)
+          timed owned "$tools/launch" "$tools/driver" "$tools" host "$compiler" || red+=(runtime/hirsel-rt-host)
+          timed owned "$tools/launch" "$tools/driver" "$tools" confine "$compiler" || red+=(runtime/hirsel-confine)
+          timed target/runtime-tools/host target/runtime-tools/driver --prof runtime target/runtime-tools/rt-build build "$tools/prof" || red+=(tools/prof)
+          timed owned make -f runtime/hirsel-serving-linux/tests/Makefile packed HIRSEL="$compiler" || red+=(runtime/hirsel-serving-linux)
+          timed owned make -f runtime/hirsel-serving-linux/tests/Makefile publish HIRSEL="$compiler" || red+=(runtime/hirsel-serving-linux/tests/publish)
+          if (( ${#red[@]} )); then printf 'red launch suites: %s\n' "${red[*]}" >&2; exit 1; fi
       - name: Capture live profiles of programs with known answers
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 5
@@ -1741,7 +1849,7 @@ jobs:
         if: ${{ always() }}
         timeout-minutes: 5
         env:
-          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"rust-client\": \"${{ steps.rust-client.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"command-smoke\": \"${{ steps.command-smoke.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"sim\": \"${{ steps.sim-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
+          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"rust-client\": \"${{ steps.rust-client.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"command-smoke\": \"${{ steps.command-smoke.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"sim\": \"${{ steps.sim-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
   lint:
     name: Source lints
@@ -2178,6 +2286,9 @@ jobs:
       - plan
       - release-records
       - native
+      - package-laws
+      - staged-laws
+      - pack-host-laws
       - core-laws
       - ownership-mutants
       - lint
