@@ -568,22 +568,55 @@ pub fn cut_owner_recover(
     Ok(Some(epoch))
 }
 
-fn cut_resolve_position(
-    parent_key: Bytes,
-    version: u64,
+/// Capture a live Directory in an empty caller-owned directory and resolve its
+/// exact main-branch Version. Use store.restore_attempt(r) for a fresh attempt.
+/// Keep the stamped capture for replay with store.open_backup_mount. Directory
+/// captures support EvaluateOnly and cannot grant a Promotable pin.
+pub fn resolve_directory_owner_cut(
+    mut db: store.Db,
+    at: places.ForkAt,
     mode: places.CutMode,
+    target: Dir,
+    attempt: Inline[u8, 16],
+    capture_bytes: u64,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let Version(version) = at else {
+        return Error(Unsupported)
+    }
+    if let Promotable(..) = mode {
+        return Error(Unsupported)
+    }
+    let id = store.identity(db)
+    let nonce = bytebuf.view_inline(attempt, 0, 16)
+    let job = store.begin_fork_directory_capture(mut db, target, clone(nonce), id, capture_bytes)
+        ?=> directory_fork_refusal
+    let copied = store.export_fork_directory(take job, capture_bytes)
+    store.release_export(mut db, nonce)
+    let exported = copied ?=> directory_fork_refusal
+    let store.BackupMounted(
+        point,
+        _,
+    ) = store.open_backup_mount(exported.dir, Version(0, version)) ?=> directory_fork_refusal else {
+        return Error(SourceMissing)
+    }
+    if point.token.parent != id
+        || point.token.capture_attempt != attempt
+        || point.branch != 0
+        || point.version != version {
+        return Error(CutMismatch)
+    }
+    fork_point_cut(at, point)
+}
+
+fn cut_resolve_position(
     c: Clock,
     resolve_end_ns: u64,
     retry_ms: u64,
-    resolve_cut: scoped fn(
-        Bytes,
-        places.ForkAt,
-        places.CutMode,
-    ) -> Result[places.CutId, places.ForkRefused] waits,
+    resolve: scoped fn() -> Result[places.CutId, places.ForkRefused] waits,
 ) -> CutResolveStep waits {
     let mut attempts = 0u64
     loop {
-        match resolve_cut(parent_key, Version(version), mode) {
+        match resolve() {
             Ok(take id) => return CutResolved(take id),
             Error(take refusal) => {
                 match view refusal {
@@ -755,6 +788,9 @@ fn cut_member_refused(
     }
 }
 
+/// After the durable seal, resolve_owner borrows the live writer at the version
+/// marked when the wave opened. For a Directory use resolve_directory_owner_cut.
+/// resolve_member is called only for roster keys. Both share the resolution deadline.
 pub fn cut_group_with(
     mut owner_db: store.Db,
     c: Clock,
@@ -762,7 +798,12 @@ pub fn cut_group_with(
     roster: List[Bytes],
     deadline_ms: u64,
     member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits,
-    resolve_cut: scoped fn(
+    resolve_owner: scoped fn(
+        mut store.Db,
+        places.ForkAt,
+        places.CutMode,
+    ) -> Result[places.CutId, places.ForkRefused] waits,
+    resolve_member: scoped fn(
         Bytes,
         places.ForkAt,
         places.CutMode,
@@ -903,6 +944,16 @@ pub fn cut_group_with(
         return Error(TooMany)
     }
 
+    // A Directory checkpoint advances the restore floor. Keep the opening
+    // version as the base and let the durable seal follow it in the journal.
+    let Ok(checkpoint) = store.checkpoint(mut owner_db) else {
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        return Error(Unavailable)
+    }
+    if let Error(_) = store.durable(mut owner_db, checkpoint) {
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        return Error(Unavailable)
+    }
     match cut_owner_cas(mut owner_db, tables, epoch, CasSeal(clone(shards), clone(nested))) {
         Ok(CasApplied) => {},
         Ok(CasMismatch) => return Error(Abandoned(epoch)),
@@ -911,18 +962,15 @@ pub fn cut_group_with(
             return Error(Unavailable)
         },
     }
-    let owner_ckpt = store.checkpoint(mut owner_db) ?=> |_| Unavailable
-    store.durable(mut owner_db, owner_ckpt) ?=> |_| Unavailable
 
     let resolve_end_ns = std.clock.deadline_after_ms(host.mono_ns(c), config.resolution_deadline_ms)
     let owner_cut = match cut_resolve_position(
-        config.owner_key,
-        owner_at.version,
-        config.cut_mode,
         c,
         resolve_end_ns,
         config.resolve_retry_ms,
-        resolve_cut,
+        scoped fn() -> Result[places.CutId, places.ForkRefused] waits {
+            resolve_owner(mut owner_db, Version(owner_at.version), config.cut_mode)
+        },
     ) {
         CutResolved(take id) => take id,
         CutResolveTimedOut => {
@@ -939,13 +987,12 @@ pub fn cut_group_with(
     for take shard in take shards {
         let ShardCut(key: take key, at: at, inflight: take inflight) = take shard
         let member_cut = match cut_resolve_position(
-            key,
-            at.version,
-            config.cut_mode,
             c,
             resolve_end_ns,
             config.resolve_retry_ms,
-            resolve_cut,
+            scoped fn() -> Result[places.CutId, places.ForkRefused] waits {
+                resolve_member(key, Version(at.version), config.cut_mode)
+            },
         ) {
             CutResolved(take id) => take id,
             CutResolveTimedOut => {

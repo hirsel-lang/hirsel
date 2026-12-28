@@ -147,6 +147,34 @@ fn cut_law_stub_cut_id(key: Bytes, version: u64) -> places.CutId {
     )
 }
 
+fn cut_law_resolve_member(
+    parent_key: Bytes,
+    at: places.ForkAt,
+    _m: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let Version(v) = at else {
+        return Error(Unsupported)
+    }
+    Ok(cut_law_stub_cut_id(parent_key, v))
+}
+
+fn cut_law_resolve_owner(
+    mut db: store.Db,
+    at: places.ForkAt,
+    mode: places.CutMode,
+) -> Result[places.CutId, places.ForkRefused] waits {
+    let row = option.unwrap(result.unwrap(cut_owner_row(mut db)))
+    let Some(CutOwnerOpen(phase: Phase2Sealing, owner_at, ..)) = view row.open else {
+        fail("owner resolved before seal")
+    }
+    let Version(v) = at else {
+        return Error(Unsupported)
+    }
+    assert(v == owner_at.version)
+    assert(v < store.version(store.snapshot(db)))
+    cut_law_resolve_member(b"owner", at, mode)
+}
+
 fn cut_law_rewave(cut: MultiCut, epoch: ActiveCutEpoch) -> MultiCut {
     let mut out = clone(cut)
     out.epoch = epoch
@@ -175,6 +203,133 @@ fn cut_law_deliver_credit(
     let amount = cut_law_decode_amount(body)
     let _ = cut_law_adjust_balance(mut db, amount, true)?
     Ok(())
+}
+
+@test
+fn cut_group_live_directory_owner_resolves_exact_pre_seal_cut(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let budget = 268435456u64
+    let opts = store.writer_opening(Directory, budget, store.default_settings())
+    let mut owner = store.open(tasks, triggers.law_directory(d), c, r, opts)?
+    let tables = store.bind_declaration(mut owner, Migrate, declare_cut_owner_tables)?
+    let id = store.identity(owner)
+    let mut leaf = store.open(tasks, triggers.law_directory(d), c, r, opts)?
+    let leaf_tables = store.bind_declaration(mut leaf, Migrate, declare_cut_member_tables)?
+    let mut member = cut_member_open(
+        b"leaf",
+        take leaf,
+        c,
+        take leaf_tables,
+        list.new(),
+        list.new(),
+        false,
+    )?
+    for wave in 1u64 .. 3u64 {
+        let capture = triggers.law_directory(d)
+        let leaf_capture = triggers.law_directory(d)
+        let attempt = store.restore_attempt(r)
+        let cut = result
+            .unwrap(cut_group_with(
+            mut owner,
+            c,
+            cut_group_config(b"owner"),
+            [b"leaf"],
+            5000u64,
+            scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
+                let CutMemberCall(_, request, _) = view op else {
+                    return Error(Failed)
+                }
+                let CutMemberDone(
+                    take shard,
+                ) = cut_member_handle_request(
+                    mut member,
+                    request,
+                    scoped fn(_to: Bytes, take _marker: CutMarker) -> () waits {},
+                )? else {
+                    fail("single leaf did not complete")
+                }
+                let nonce = backup_law_attempt(1u8)
+                let job = result
+                    .unwrap(store.begin_backup(mut member.db, leaf_capture, clone(nonce)))
+                let _ = result.unwrap(store.export_copy(take job))
+                store.release_export(mut member.db, nonce)
+                Ok(SlotLeaf(take shard))
+            },
+            scoped fn(
+                mut db: store.Db,
+                at: places.ForkAt,
+                mode: places.CutMode,
+            ) -> Result[places.CutId, places.ForkRefused] waits {
+                resolve_directory_owner_cut(mut db, at, mode, capture, attempt, budget)
+            },
+            scoped fn(
+                key: Bytes,
+                at: places.ForkAt,
+                _mode: places.CutMode,
+            ) -> Result[places.CutId, places.ForkRefused] waits {
+                assert(key == b"leaf")
+                let Version(v) = at else {
+                    return Error(Unsupported)
+                }
+                let resolved = store.plan_backup_restore(leaf_capture, Version(0, v))
+                    ?=> directory_fork_refusal
+                fork_point_cut(at, selected_fork_point(at, take resolved)?)
+            },
+        ))
+        assert(active_cut_counter(cut.epoch) == wave)
+        assert(!store.export_leased(owner))
+        assert(cut.owner.store_hi == id.hi && cut.owner.store_lo == id.lo)
+        assert(cut.owner.branch == 0 && cut.owner.root != [0u8; 32])
+        let reader = store.reader(owner)?
+        let marked = option.unwrap(
+            store.get(reader, store.snapshot(owner), tables.positions, cut.epoch)?,
+        )
+        assert(marked.store == id && marked.branch == 0)
+        assert(option.unwrap(cut_owner_installed(mut owner, cut.epoch)?).owner == cut.owner)
+        let exact = main_restore_target(Cut(cut.owner), attempt)
+        let store.BackupMounted(
+            point,
+            take opened,
+        ) = result.unwrap(store.open_backup_mount(capture, exact)) else {
+            fail("owner CutId did not mount")
+        }
+        assert(point.version == marked.version)
+        assert(store.version(store.read_only_snapshot(opened)) == marked.version)
+        assert(store.restore_point_cut(point) == Some(cut.owner))
+        assert(point.base_manifest_digest != [0u8; 48])
+        assert(
+            cut.owner.root == store.cut_root(id, 0, cut.owner.boundary, point.base_manifest_digest),
+        )
+        let bound = store.bind_timeline(opened, declare_cut_owner_tables)?
+        let row = option.unwrap(store.read_only_get(opened, bound.state, 0u8)?)
+        let Some(state) = view row.open else {
+            fail("opening row missing from the cut")
+        }
+        let Phase1Collecting = state.phase else {
+            fail("owner cut mounted after seal")
+        }
+        assert(state.epoch == cut.epoch && state.owner_at.version == marked.version)
+        assert(list.len(state.shards) == 0)
+        assert(option.is_none(store.read_only_get(opened, bound.installed, cut.epoch)?))
+        let store.BackupMounted(
+            head,
+            take sealed,
+        ) = result.unwrap(store.open_backup_mount(capture, Latest)) else {
+            fail("sealed capture head did not mount")
+        }
+        assert(head.version > marked.version && store.restore_point_cut(head) != Some(cut.owner))
+        let latest = option.unwrap(store.read_only_get(sealed, bound.state, 0u8)?)
+        let Some(CutOwnerOpen(phase: Phase2Sealing, ..)) = view latest.open else {
+            fail("owner capture did not include the seal")
+        }
+    }
+    let CutMember(db: take db, ..) = take member
+    store.close(take db)?
+    store.close(take owner)
 }
 
 @test
@@ -333,6 +488,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                 },
             }
         },
+        cut_law_resolve_owner,
         scoped fn(
             parent_key: Bytes,
             at: places.ForkAt,
@@ -405,6 +561,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
                 Error(Denied)
             },
+            cut_law_resolve_owner,
             scoped fn(
                 _k: Bytes,
                 _a: places.ForkAt,
@@ -436,6 +593,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
                 Error(Denied)
             },
+            cut_law_resolve_owner,
             scoped fn(
                 _k: Bytes,
                 _a: places.ForkAt,
@@ -463,6 +621,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
                 Error(Denied)
             },
+            cut_law_resolve_owner,
             scoped fn(
                 _k: Bytes,
                 _a: places.ForkAt,
@@ -505,16 +664,8 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                 },
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _mode: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     ) {
         Ok(take mc) => take mc,
         Error(_) => fail("cut law 1: K=1 cut failed"),
@@ -549,16 +700,8 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                 )),
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     )
     let Ok(parent_mc) = take nested_ok else {
         fail("cut law 1: nested Hub-of-Hubs cut failed")
@@ -592,16 +735,8 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
                 )),
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     )
     assert(
         if let Error(TooMany) = take too_deep {
@@ -656,6 +791,7 @@ fn cut_group_token_conservation_during_exchange(r: Random) -> Result[(), store.E
             scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
                 Error(Denied)
             },
+            cut_law_resolve_owner,
             scoped fn(
                 _k: Bytes,
                 _a: places.ForkAt,
@@ -711,16 +847,8 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
                 },
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     )
     assert(
         if let Error(Uninstrumented(who)) = take uninst {
@@ -770,16 +898,8 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
                 },
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     )
     assert(
         if let Error(Abandoned(e)) = take timed_out {
@@ -815,16 +935,8 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
                 },
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     )
     let Ok(sealed) = take next_ok else {
         fail("cut law 2: next epoch after Abandoned did not succeed")
@@ -856,6 +968,7 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
                 },
             }
         },
+        cut_law_resolve_owner,
         scoped fn(
             parent_key: Bytes,
             at: places.ForkAt,
@@ -907,13 +1020,14 @@ fn cut_group_uninstrumented_and_abandoned_recovery(r: Random) -> Result[(), stor
             }
         },
         scoped fn(
-            _parent_key: Bytes,
+            mut _db: store.Db,
             _at: places.ForkAt,
             _m: places.CutMode,
         ) -> Result[places.CutId, places.ForkRefused] waits {
             clock.advance_to(mut clock_hand, host.mono_ns(c) + 200000000u64)
             Error(Target(VersionAbsent))
         },
+        cut_law_resolve_member,
     )
     assert(
         if let Error(Abandoned(e)) = take resolve_timeout {
@@ -1008,16 +1122,8 @@ fn cut_group_receive_rule_excludes_post_cut_message(r: Random) -> Result[(), sto
                 },
             }
         },
-        scoped fn(
-            parent_key: Bytes,
-            at: places.ForkAt,
-            _m: places.CutMode,
-        ) -> Result[places.CutId, places.ForkRefused] waits {
-            let Version(v) = at else {
-                return Error(Unsupported)
-            }
-            Ok(cut_law_stub_cut_id(parent_key, v))
-        },
+        cut_law_resolve_owner,
+        cut_law_resolve_member,
     ) {
         Ok(take mc) => take mc,
         Error(_) => fail("cut law 3: receive-rule cut failed"),
