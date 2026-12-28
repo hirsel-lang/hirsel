@@ -1445,7 +1445,10 @@ Front answers `GET` and `HEAD /hirsel/manifest.json` with the manifest of its
 activated release: what `hirsel sdk json` writes for that source, with the
 serving image's `launch` fields. When the release ships assets, `launch.deployment` also
 names the deployment digest that Welcome carries. Before the Store is activated it answers 503. `hirsel dev` serves the same path from
-the active generation's Describe. The Frame codec
+the active generation's Describe. For a created Place the [Wire surface](app.md)
+admits the GET separately and describes only the selected entries. With
+`--origin` the CLI offers `hirsel.18` and `hirsel.17` in one upgrade and checks
+the Welcome for the selected protocol. The Frame codec
 is the same one the SDK uses, from the checked-in Runner frame schema. Before sending a Call, the CLI
 checks two things:
 

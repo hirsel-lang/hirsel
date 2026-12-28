@@ -181,8 +181,9 @@ The last three rows hold the host text outside the active rule list.
 
 Use `ws://` or `wss://` with a DNS name, IPv4 address or bracketed IPv6
 address. The port defaults to 80 or 443 respectively. The path may be
-empty, `/`, `/hirsel` or `/place/<key>/hirsel`. Userinfo, queries and
-fragments are refused. A nonempty credential selector must match
+empty or absolute. The pinned client checks the standalone Wire route or,
+with an Origin, the canonical surface path. The launcher refuses userinfo,
+queries, fragments and dot segments. A nonempty credential selector must match
 `[A-Za-z_][A-Za-z0-9_]*`. Only its exact value is exposed to Env under
 `PLACE_CLIENT_CREDENTIAL`. An empty selector or missing variable leaves
 that entry absent. A present empty value stays empty.

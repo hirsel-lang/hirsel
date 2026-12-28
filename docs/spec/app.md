@@ -607,7 +607,12 @@ For either admission mode the author chooses the Wire permission.
 no saved positions. The relay executes `runner.transact_unrecovered` entries
 and reports missing history for a queue it cannot resume. A subscription
 reads its view once and gets no later rows.
-A WireOnly surface cannot serve browser assets.
+A WireOnly surface cannot serve browser assets. A bodyless GET of
+`manifest.json` below the Wire path goes through the same admission as
+a connection to that path. The Hub sees the Wire path and the same
+`DirectWire` audience, Origin and credential. Its decision applies only
+to that read. The running Place describes the entries the decision allows.
+The subsequent upgrade needs its own decision.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent

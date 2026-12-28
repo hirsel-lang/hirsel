@@ -288,11 +288,11 @@ and `--set` accepts its [deadline](../launch-settings.md#build-place-timeout-ms)
 built Place is refused before it runs. For a retained Packed module,
 the launcher can provide the full Describe reported by Runner at the requested
 allowance. The command checks that the Describe names the exact module digest.
-Otherwise it fetches the
-published SDK manifest from `http://HOST:PORT/PATH/manifest.json`, which a
-serving Place's Front answers at `/hirsel/manifest.json` with the manifest of
-its activated release. The command
-checks the launch identity and entry fingerprints when opening the session.
+Otherwise it reads the SDK manifest at the Wire URL with `manifest.json`
+appended as a path segment, using HTTPS for `wss://` and HTTP for `ws://`.
+For example, a Wire surface at `/keys` serves `/keys/manifest.json`.
+The command checks the launch identity and entry fingerprints when opening
+the session.
 Use `hirsel call [SERVER] --url URL --list` to list entries without opening a
 session. Select an entry by its listed `MODULE/NAME` key, for example `a/b` or
 `a.b/c`. The key escapes literal `%`, `.` and `/` in each component as `%25`,
@@ -320,9 +320,14 @@ standard input, which is described offline without network access.
 
 For a Wire surface that lists allowed origins, pass one of them with
 `--origin ORIGIN`, for example `--origin https://app.example`. Both `call`
-and `mcp` send this canonical HTTPS origin in the WebSocket upgrade request
-on each connection, including reconnects. They omit the Origin header by
-default. The option requires `--url` and is refused with `--instance` or
+and `mcp` send this canonical HTTPS origin and any supplied Bearer credential
+on the manifest GET and the WebSocket upgrade. Each reconnect sends them
+again. A [created Place](app.md#created-places) admits the manifest read and
+the session separately. The manifest lists only the entries granted for that
+read. For example, to call an entry on a created Place, use
+`hirsel call --url wss://BIRTH.example/keys --origin https://app.example --credential-env VAR -- main/read --arg 7`.
+Without `--origin` the client omits Origin and reads the public catalog without
+credentials. The option requires `--url` and is refused with `--instance` or
 `call --list`, which opens no Wire session.
 
 `--credential-env VAR` passes the hex-encoded credential in VAR to the

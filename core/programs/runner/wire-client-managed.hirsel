@@ -61,10 +61,10 @@ pub fn managed_rights(c: Managed) -> places.Permission {
     c.rights
 }
 
-fn managed_welcome(
+fn managed_frame(
     raw: Bytes,
     expected: Bytes,
-) -> Result[(runner.Caller, places.Permission, runner.CallCredit, Home), std.wsock.Error] {
+) -> Result[(runner.Frame, places.Permission), std.wsock.Error] {
     let n = list.len(raw)
     if n < 6u64 || list.len(expected) != 32u64 {
         return Error(Protocol(1007u16))
@@ -73,24 +73,11 @@ fn managed_welcome(
         (1u8, 0u8) => Subscribe,
         (2u8, 0u8) => Calls(false),
         (2u8, 1u8) => Calls(true),
-        _ => return Error(Protocol(1007u16)),
+        (_, _) => return Error(Protocol(1007u16)),
     }
     let codec: std.codec.Codec[runner.Frame] = std.codec.of()
-    let Welcome(
-        take who,
-        1u64,
-        credit,
-        limit,
-        _,
-        release,
-        _,
-        _,
-        _,
-        now_ms,
-        history,
-        branch,
-        limits,
-    ) = std.codec.decode(codec, list.slice(raw, 0u64, n - 2u64)) ?=> |_| Protocol(1007u16) else {
+    let frame = std.codec.decode(codec, list.slice(raw, 0u64, n - 2u64)) ?=> |_| Protocol(1007u16)
+    let Welcome(who, 1u64, credit, limit, _, release, ..) = view frame else {
         return Error(Protocol(1007u16))
     }
     if !runner.front_caller(who)
@@ -100,6 +87,31 @@ fn managed_welcome(
         || credit.share_bytes > credit.byte_count
         || (rights == Subscribe && (credit.calls != 0u64 || credit.byte_count != 0u64)) {
         return Error(Protocol(1008u16))
+    }
+    Ok((take frame, rights))
+}
+
+fn managed_welcome(
+    raw: Bytes,
+    expected: Bytes,
+) -> Result[(runner.Caller, places.Permission, runner.CallCredit, Home), std.wsock.Error] {
+    let (take frame, rights) = managed_frame(raw, expected)?
+    let Welcome(
+        take who,
+        _,
+        credit,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        now_ms,
+        history,
+        branch,
+        limits,
+    ) = take frame else {
+        return Error(Protocol(1007u16))
     }
     Ok((take who, rights, credit, Home(history, branch, now_ms, positions: limits.positions)))
 }
@@ -150,10 +162,7 @@ fn managed_wants(
     Ok(take offered)
 }
 
-// Use net.split or tls.connect halves. Only a TLS stream with the required
-// name grant can send a sealed credential. The public upgrade offers just
-// hirsel.18. Nothing may precede the client's Hello on this protocol.
-pub fn open_managed(
+fn open_wire_surface(
     take input: ReadHalf,
     take output: WriteHalf,
     authority: String,
@@ -163,18 +172,10 @@ pub fn open_managed(
     take token: Option[credential.Token],
     clock: Clock,
     random: Random,
-    describe: runner.Describe,
-    take entries: List[runner.FrontExport],
-) -> Result[Managed, std.wsock.Error] waits {
-    if list.len(describe.digest) != 32u64 {
-        return Error(Configuration)
-    }
-    let wants = managed_wants(runner.front_exports(describe.exported), entries)?
-    let hello: runner.Frame = Hello(take wants, one_call(65536u64), None, 65536u32)
-    let request = frame_bytes(hello)
-    if list.len(request) > 65536u64 {
-        return Error(Configuration)
-    }
+    end: u64,
+    take protocols: List[String],
+    take settings: std.wsock.Config,
+) -> Result[(std.wsock.Connected, bool), std.wsock.Error] waits {
     let mut nonce: Bytes = list.with_capacity(16u64)
     host.random(random, mut nonce)
     let headers: List[
@@ -183,14 +184,13 @@ pub fn open_managed(
     let offer = match view token {
         Some(
             Sealed(_),
-        ) => std.websocket.offer_sealed(authority, path, ["hirsel.18"], headers, nonce),
+        ) => std.websocket.offer_sealed(authority, path, take protocols, headers, nonce),
         Some(
             Clear(b),
-        ) => std.websocket.offer_bearer(authority, path, ["hirsel.18"], headers, nonce, b),
-        None => std.websocket.offer(authority, path, ["hirsel.18"], headers, nonce),
+        ) => std.websocket.offer_bearer(authority, path, take protocols, headers, nonce, b),
+        None => std.websocket.offer(authority, path, take protocols, headers, nonce),
     }
         ?=> route_refusal
-    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
     let opened = match take token {
         Some(
             Sealed(take secret),
@@ -216,18 +216,68 @@ pub fn open_managed(
         cursor,
         protocol,
     ) = take opened
-    if protocol != Some("hirsel.18") || cursor != list.len(read_ahead) {
+    if option.is_none(protocol) || cursor != list.len(read_ahead) {
         return Error(Protocol(1008u16))
     }
-    let mut config = std.wsock.defaults(std.http_origin.native_origin())
-    config.max_frame = 65536u64
-    let mut socket = std.wsock.admitted_client(
+    let managed = protocol == Some("hirsel.18")
+    let mut config = take settings
+    if managed {
+        config.max_frame = 65536u64
+    }
+    let socket = std.wsock.admitted_client(
         Stream(take reader),
         Stream(take writer),
         config,
         clock,
         random,
     )?
+    Ok((take socket, managed))
+}
+
+// Use net.split or tls.connect halves. Only a TLS stream with the required
+// name grant can send a sealed credential. The public upgrade offers just
+// hirsel.18. Nothing may precede the client's Hello on this protocol.
+pub fn open_managed(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    authority: String,
+    path: String,
+    origin: String,
+    secure: bool,
+    take token: Option[credential.Token],
+    clock: Clock,
+    random: Random,
+    describe: runner.Describe,
+    take entries: List[runner.FrontExport],
+) -> Result[Managed, std.wsock.Error] waits {
+    if list.len(describe.digest) != 32u64 {
+        return Error(Configuration)
+    }
+    let wants = managed_wants(runner.front_exports(describe.exported), entries)?
+    let hello: runner.Frame = Hello(take wants, one_call(65536u64), None, 65536u32)
+    let request = frame_bytes(hello)
+    if list.len(request) > 65536u64 {
+        return Error(Configuration)
+    }
+    let end = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    let (
+        take connected,
+        _,
+    ) = open_wire_surface(
+        take input,
+        take output,
+        authority,
+        path,
+        origin,
+        secure,
+        take token,
+        clock,
+        random,
+        end,
+        ["hirsel.18"],
+        std.wsock.defaults(std.http_origin.native_origin()),
+    )?
+    let mut socket = take connected
     send(mut socket.writer, mut socket.outgoing, 2u8, request, clock)?
     let mut code: Option[u16] = None
     let raw = read_message(
