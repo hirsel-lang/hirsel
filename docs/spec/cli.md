@@ -3588,7 +3588,9 @@ A view whose declared `bytes` allowance A exceeds the publisher's staging bound 
 Give each test its own directory. `hirsel dev APP --state DIR --listen 127.0.0.1:0 --json -- ARGS...`
 uses `DIR/.hirsel-session` as its Fleet state directory. It creates the directory
 if needed. A second directory can run the same App at the same time. Reusing the
-first directory after stopping resumes its Stores and Catalog. Without `--state`,
+first directory after stopping resumes its Stores and Catalog. Keep the same
+listen address on restart. A port of `0` selects a free port on the first
+start and reuses the recorded port on subsequent starts. Without `--state`,
 the state directory is `.hirsel-dev/apps/ID` under the App workspace, where
 `ID` is the first 16 bytes of the SHA-256 digest of the App key in hex.
 
@@ -3614,8 +3616,8 @@ Catalog, sealed values, objects and addresses in place. The checkpoint under
 `checkpoints/` is named by the SHA-256 digest of `NAME`. Restore moves the
 live Stores aside and installs a complete copy. If interrupted between
 renames, dev recovers the previous Stores before it starts a host.
-Both operations wait for the host to
-serve again. Superseded copies remain in `.dev-copy-*` directories.
+Both operations wait for the host to serve again. Superseded copies remain
+in `.dev-copy-*` directories.
 After stop succeeds the runner can remove its test directory.
 
 `--fresh` starts with empty Stores and an empty Catalog, including sealed
