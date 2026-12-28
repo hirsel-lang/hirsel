@@ -136,9 +136,8 @@ Before any process runs with the grant, the launcher writes one line to stderr f
 that does not start a [bundled helper](#bundled-helpers)
 (for `hirsel deploy`, to the deploy's output):
 `exec: NAME: image PATH, interpreter I, policy P`. `I` is the `PT_INTERP` path read
-from the checked image, or `none` for a static image (and `none` on macOS, where `dyld` is
-implicit). `P` is the grant's policy digest. The
-line shows no environment value. What Hirsel enforces is the grant of
+from the checked image, or `none` for a static image. On macOS it is `dyld`. `P` is the
+grant's policy digest. The line shows no environment value. What Hirsel enforces is the grant of
 the launch, the match between the sealed policy and its digest, and this emitted record. It
 cannot establish that anyone read the record.
 
