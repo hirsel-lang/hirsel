@@ -802,7 +802,7 @@ export function inspectOutcomes(lanes, local, done, replies) {
                 }
                 continue;
             }
-            if (row.outcome.tag === 'InDoubt' || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag)))
+            if ((row.outcome.tag === 'InDoubt' && lane.binding?.kind !== 'granted') || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag)))
                 return;
             order.set(lane.call?.intent ?? (/**
              * @type {Pending}
@@ -842,7 +842,8 @@ export function collectAnswers(lanes, rows, deliveryVersion, seen, complete, val
         const { outcome } = row;
         if (validate && outcome.tag === 'Returned')
             lane.call?.validate?.(outcome.value);
-        if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
+        if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed'
+            || (outcome.tag === 'InDoubt' && lane.binding?.kind === 'granted'))) {
             seen.add(lane);
             complete.push({ lane, outcome, deliveryVersion, advance: false });
         }

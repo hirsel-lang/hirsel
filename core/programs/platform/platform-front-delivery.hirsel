@@ -1,3 +1,7 @@
+// The calls of one connection that may run beside each other, as many as its credit admits in one
+// frame.
+const FRONT_CALLS: u64 = 32
+
 type FrontAwait =
     AwaitManifest
     | AwaitSlots
@@ -16,22 +20,41 @@ fn deliver_front(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] {
+    let expiry = front_expiry(flight.open)
+    // A view lives until it is cancelled: the client ends it, or this host ends its session.
+    let validity = if let AwaitView(_) = view held {
+        None
+    } else {
+        Some(std.order.min(10000u64, int.saturating_sub(expiry, now.wall_ms)))
+    }
+    let ticket = send_front(mut h, flight, take request, validity, now, mut out)?
+    flight.stage = WaitingFront(ticket, take held)
+    Ok(())
+}
+
+// Sends one request to the Place under the decision the session has now.
+fn send_front(
+    mut h: Host,
+    flight: FrontRelay,
+    take request: runner.FrontRequest,
+    validity_ms: Option[u64],
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[runner.HubTicket, Refused] {
     let Some(proof) = front_proof(flight.open) else {
         return Error(Denied("the connection has no decision"))
     }
     let ask = view proof.challenge
     let origin = h.calls.origin ?=> |_| Denied("the host has no clock origin for calls yet")
-    let expiry = front_expiry(flight.open)
-    if expiry <= now.wall_ms {
+    if front_expiry(flight.open) <= now.wall_ms {
         return Error(Denied("the Hub's decision expired"))
     }
-    // A view lives until it is cancelled: the client ends it, or this host ends its session.
-    let end = if let AwaitView(_) = view held {
-        int.U64_MAX
-    } else {
-        let remaining = std.order.min(10000u64, expiry - now.wall_ms)
-        int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, remaining))
-            ?=> |_| Denied("the decision's deadline does not fit the clock")
+    let end = match validity_ms {
+        None => int.U64_MAX,
+        Some(
+            valid,
+        ) => int.checked_add(origin, std.clock.deadline_after_ms(now.mono_ns, valid))
+            ?=> |_| Denied("the decision's deadline does not fit the clock"),
     }
     let payload = plan_bytes(runner.FrontDelivery(
         generation: ask.generation,
@@ -50,9 +73,8 @@ fn deliver_front(
             HostFrontDelivery(ask.peer.connection, ticket, end, take payload),
         ),
     )
-    flight.stage = WaitingFront(ticket, take held)
     map.insert(mut h.front_relay_tickets, ticket, ask.peer.connection)
-    Ok(())
+    Ok(ticket)
 }
 
 fn front_binary(mut output: Bytes, frame: Bytes) -> Result[(), Refused] {
@@ -279,8 +301,18 @@ fn relay_item(
                 trace: clone(item.trace),
             ))
         },
-        // The Welcome offers no saved positions.
-        NumberedStart(..) | StreamStart(..) => Error(Unknown),
+        // The Welcome offers no saved positions. Here a stream's position only labels its call.
+        StreamStart(
+            _,
+            item,
+        ) => Ok(runner.LocalItem(
+            id: i,
+            slot: item.slot,
+            deadline_ms: item.deadline_ms,
+            arg: clone(item.arg),
+            trace: clone(item.trace),
+        )),
+        NumberedStart(..) => Error(Unknown),
     }
 }
 
@@ -290,10 +322,14 @@ fn relay_done(
     version: u64,
     take outcome: runner.Outcome,
 ) -> runner.Frame {
+    let mut done: List[runner.Done] = list.new()
     let mut local: List[runner.LocalDone] = list.new()
     let mut queues: List[runner.QueueReply] = list.new()
-    if let OnceStart(_, item) = view start {
-        list.push(
+    match view start {
+        OnceStart(
+            _,
+            item,
+        ) => list.push(
             mut queues,
             runner.QueueReply(
                 send_id: id,
@@ -302,11 +338,60 @@ fn relay_done(
                 position: item.position,
                 result: OnceDecided(take outcome),
             ),
-        )
-    } else {
-        list.push(mut local, runner.LocalDone(id, outcome: take outcome))
+        ),
+        StreamStart(
+            _,
+            item,
+        ) => list.push(
+            mut done,
+            runner.Done(stream: clone(item.stream), p: item.p, outcome: take outcome),
+        ),
+        LocalStart(..)
+            | NumberedStart(
+                ..,
+            ) => list.push(mut local, runner.LocalDone(id, outcome: take outcome)),
     }
-    Batch(version, Holder, 0u64, list.new(), list.new(), take local, take queues, None, None)
+    Batch(version, Holder, 0u64, list.new(), take done, take local, take queues, None, None)
+}
+
+fn relay_call_done(call: FrontCall, version: u64, take outcome: runner.Outcome) -> runner.Frame {
+    Batch(
+        version,
+        Holder,
+        0u64,
+        list.new(),
+        [runner.Done(stream: clone(call.stream), p: call.p, outcome: take outcome)],
+        list.new(),
+        list.new(),
+        None,
+        None,
+    )
+}
+
+// Starts a Granted or Compute call and returns at once, so a slow one holds back neither the
+// batch nor the session. A refusal answers a call that did not start.
+fn relay_detach(
+    mut h: Host,
+    mut flight: FrontRelay,
+    take export: runner.FrontExport,
+    take item: runner.LocalItem,
+    start: runner.CallItem,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[Option[runner.Refusal], Refused] {
+    if map.len(flight.calls) >= FRONT_CALLS {
+        return Ok(Some(Overloaded))
+    }
+    let id = item.id
+    let validity: u64 = int.widen(std.order.min(item.deadline_ms, CALL_VALIDITY_MS))
+    let request: runner.FrontRequest = InvokeSlot(clone(export), take item)
+    let ticket = send_front(mut h, flight, take request, Some(validity), now, mut out)?
+    map.insert(
+        mut flight.calls,
+        ticket,
+        FrontCall(stream: clone(start.stream), p: start.p, id, export: take export),
+    )
+    Ok(None)
 }
 
 // A holder response is a wait boundary. Retain the original batch items and
@@ -343,33 +428,33 @@ fn relay_batch(
         }
     }
     for i in start .. list.len(items) {
-        let next_step: Result[runner.FrontRequest, u64] = {
-            let item = relay_item(flight, items, i)?
-            if front_call_item_allowed(flight.open, items[i]) {
-                let exported = front_managed_export(flight.open, item.slot) ?=> |_| Unknown
-                if list.len(item.arg) > std.order.min(exported.args_max, flight.argument_max) {
+        let item = relay_item(flight, items, i)?
+        let id = item.id
+        let refusal = match front_call_export(flight.open, items[i]) {
+            None => Some(runner.NotAllowed),
+            Some(take export) => {
+                if !front_call_form(export.kind, items[i]) {
                     return Error(Unknown)
                 }
-                Ok(InvokeSlot(take exported, take item))
-            } else {
-                Error(item.id)
-            }
+                if list.len(item.arg) > std.order.min(export.args_max, flight.argument_max) {
+                    return Error(Unknown)
+                }
+                let StreamStart(_, stream) = view items[i] else {
+                    return deliver_front(
+                        mut h,
+                        mut flight,
+                        InvokeSlot(take export, take item),
+                        AwaitLocal(take items, i, take output),
+                        now,
+                        mut out,
+                    )
+                }
+                relay_detach(mut h, mut flight, take export, take item, stream, now, mut out)?
+            },
         }
-        match take next_step {
-            Ok(take request) => {
-                return deliver_front(
-                    mut h,
-                    mut flight,
-                    take request,
-                    AwaitLocal(take items, i, take output),
-                    now,
-                    mut out,
-                )
-            },
-            Error(item_id) => {
-                let refusal = relay_done(items[i], item_id, 0u64, Refused(NotAllowed))
-                front_binary(mut output, plan_bytes(refusal))?
-            },
+        if let Some(take why) = refusal {
+            let refused = relay_done(items[i], id, 0u64, Refused(take why))
+            front_binary(mut output, plan_bytes(refused))?
         }
     }
     if flight.credit.share_calls > 0u32 {
@@ -501,7 +586,7 @@ fn relay_answer(
             relay_output(mut flight, take output, mut out)
         },
         (AwaitLocal(take items, i, take prior), Answer(frame)) => {
-            if i >= list.len(items) || !front_call_item_allowed(flight.open, items[i]) {
+            if i >= list.len(items) || option.is_none(front_call_export(flight.open, items[i])) {
                 return Error(Denied("operation outside Wire permission"))
             }
             let original = relay_item(flight, items, i)?
@@ -660,6 +745,86 @@ fn front_view_lost(
     if let Some(take held) = gone {
         relay_step(mut h, id, LostView(held.viewer, clone(reply)), now, mut out)
     }
+}
+
+// The Place answered a call that runs beside the session. The decision must still hold now, as
+// before the call; a renewal that dropped the entry has ended the call already.
+fn front_call_answered(
+    mut h: Host,
+    target: launcher.Child,
+    ticket: runner.HubTicket,
+    reply: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> bool waits {
+    if h.calls.session != Some(ticket.0) {
+        return false
+    }
+    let Some(id) = option.copied(map.get(h.front_relay_tickets, ticket)) else {
+        return false
+    }
+    let Some(take taken) = map.remove(mut h.front_relays, id) else {
+        return false
+    }
+    let mut flight = take taken
+    if !launcher.same_child(front_holder(flight.open), target)
+        || !map.contains(flight.calls, ticket) {
+        map.insert(mut h.front_relays, id, take flight)
+        return false
+    }
+    let _ = map.remove(mut h.front_relay_tickets, ticket)
+    let sent = relay_call_answer(mut h, mut flight, ticket, reply, now, mut out)
+    map.insert(mut h.front_relays, id, take flight)
+    if result.is_err(sent) {
+        relay_step(mut h, id, ExpiredFront, now, mut out)
+    }
+    true
+}
+
+fn relay_call_answer(
+    mut h: Host,
+    mut flight: FrontRelay,
+    ticket: runner.HubTicket,
+    reply: Bytes,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let Some(take call) = map.remove(mut flight.calls, ticket) else {
+        return Error(Unknown)
+    }
+    front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
+    let (version, outcome) = front_call_outcome(call, reply)?
+    relay_push(flight, relay_call_done(call, version, take outcome), mut out)
+}
+
+fn front_call_outcome(call: FrontCall, reply: Bytes) -> Result[(u64, runner.Outcome), Refused] {
+    if let Some(take why) = front_unrun(reply) {
+        return Ok((0u64, Refused(take why)))
+    }
+    if list.len(reply) == 1u64 {
+        // The Place refuses an entry that its own config does not grant.
+        if reply[0u64] == 4u8 {
+            return Ok((0u64, Refused(NotAllowed)))
+        }
+        if reply[0u64] == 24u8 && call.export.kind == Granted {
+            return Ok((0u64, InDoubt))
+        }
+    }
+    if list.len(reply) <= 1u64 || list.len(reply) > 65537u64 || reply[0u64] != 0u8 {
+        return Error(Unknown)
+    }
+    let codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
+    let Ok(
+        Answer(Batch(version, Holder, _, groups, done, local, queues, None, None)),
+    ) = std.codec.decode(codec, list.slice(reply, 1u64, list.len(reply))) else {
+        return Error(Unknown)
+    }
+    if list.len(local) != 1u64
+        || local[0u64].id != call.id
+        || list.len(groups) + list.len(done) + list.len(queues) != 0u64 {
+        return Error(Unknown)
+    }
+    Ok((version, clone(local[0u64].outcome)))
 }
 
 // The synchronized End intent is only the first step. On End or a retry,

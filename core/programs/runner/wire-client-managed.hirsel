@@ -142,11 +142,12 @@ fn managed_wants(
     }
     let mut offered: List[runner.Want] = list.new()
     for entry in entries {
-        if entry.kind != Query
-            && (
-                entry.kind != Transact
-                    || (entry.recovery != Some(Unrecovered) && entry.recovery != Some(Recovered))
-            ) {
+        let callable = match entry.kind {
+            Query | Granted | Compute => true,
+            Transact => entry.recovery == Some(Unrecovered) || entry.recovery == Some(Recovered),
+            Room | runner.Event => false,
+        }
+        if !callable {
             return Error(Configuration)
         }
         let mut found = false
@@ -570,8 +571,10 @@ fn check_managed_size(c: Managed, index: u64, size: u64) -> Result[(), ManagedRe
     } else {
         let metadata = if entry.recovery == Some(Recovered) {
             runner.QUEUE_ITEM_HEADER_BYTES + list.len(entry.identity) + 17u64
-        } else {
+        } else if entry.kind == Transact {
             runner.LOCAL_ITEM_HEADER_BYTES
+        } else {
+            runner.CALL_ITEM_HEADER_BYTES
         }
         let room = order.min(int.widen(c.home.item_max), c.credit.share_bytes)
         if size + metadata > room {
@@ -735,6 +738,66 @@ fn credit_after(mut c: Managed, grant: runner.CallCredit) -> Result[(), std.wsoc
     Ok(())
 }
 
+// The Place saves nothing for a Granted or Compute call, so its stream and position only label the
+// answer. The connection gives the call's credit back at once and may answer much later.
+fn labelled_request(
+    mut c: Managed,
+    slot: u32,
+    take arg: Bytes,
+    deadline_ms: u32,
+) -> Result[runner.Frame, std.wsock.Error] waits {
+    if c.rights == Subscribe || c.credit.share_calls == 0u32 {
+        return Error(Configuration)
+    }
+    let stream = store.StreamId(t: c.home.now_ms, n: 0u64)
+    let p = c.next
+    let item = runner.CallItem(stream, p, slot, deadline_ms, arg: take arg, trace: None)
+    let payload = frame_bytes(Call([runner.inline_stream(take item)], list.new()))
+    if list.len(payload) > int.widen(c.home.frame_max)
+        || list.len(payload) - runner.CALL_FRAME_HEADER_BYTES > c.credit.share_bytes {
+        return Error(Configuration)
+    }
+    let Some(take held) = replace(mut c.socket, None) else {
+        return Error(Eof)
+    }
+    let mut socket = take held
+    let until = within(c.clock, int.widen(deadline_ms))
+    send(mut socket.writer, mut socket.outgoing, 2u8, payload, c.clock)?
+    let mut credited = false
+    let mut answer: Option[runner.Frame] = None
+    while !credited || option.is_none(answer) {
+        let frame = receive(
+            mut socket.reader,
+            mut socket.writer,
+            mut socket.outgoing,
+            c.clock,
+            until,
+        )?
+        if let Credit(1u64, grant) = view frame {
+            if credited {
+                return Error(Protocol(1008u16))
+            }
+            credit_after(mut c, grant)?
+            credited = true
+            continue
+        }
+        let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
+            return Error(Protocol(1008u16))
+        }
+        if option.is_some(answer)
+            || list.len(groups) + list.len(local) + list.len(queues) != 0u64
+            || list.len(done) != 1u64
+            || done[0u64].stream != stream
+            || done[0u64].p != p {
+            return Error(Protocol(1008u16))
+        }
+        answer = Some(take frame)
+    }
+    c.next += 1u64
+    c.socket = Some(take socket)
+    Ok(option.unwrap(take answer))
+}
+
 // Exactly one request at a time. Consume the socket on ambiguous transport
 // failure, including a lost reply. Never automatically repeat a local write.
 pub fn managed_request(
@@ -757,7 +820,11 @@ fn issue_managed(
     if c.next > 4294967295u64 {
         return Error(Configuration)
     }
-    let call = c.entries[index].kind == Transact
+    let call = match c.entries[index].kind {
+        Granted | Compute => return labelled_request(mut c, slot, take arg, deadline_ms),
+        Transact => true,
+        Query | Room | runner.Event => false,
+    }
     if call && c.entries[index].recovery == Some(Recovered) {
         let position = {
             let Some(queue) = view c.ordered else {

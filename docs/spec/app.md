@@ -560,7 +560,11 @@ explicit choices.
   the whole publication to end its connections. A named grant that ended or
   belongs to another publication refuses the connection. The host resolves the choice against its installed rows and refuses
   an identity the child did not offer. Its proof keeps those full rows, while
-  `rights` still narrows query and transaction use.
+  `rights` still narrows query and transaction use. On a `ByHub` or
+  `ChildManaged` surface, a decision with `Calls(false)` or `Calls(true)` can
+  also select `granted` and `compute` entries. A `Declared` surface offers
+  queries and transactions only, and no surface offers Room or Event entries
+  to a decision.
   A decision's `key` is up to 128 bytes that the manager chooses, such as the id
   of the credential it checked, and may be empty. A longer one refuses the
   connection. The host does not read it and returns it only in `held.key`. It
@@ -642,6 +646,14 @@ no saved positions. The relay executes `runner.transact_unrecovered` entries
 and reports missing history for a queue it cannot resume. An open subscription
 receives the initial view and subsequent changes until the client unsubscribes,
 access ends or the session closes.
+A `granted` entry also needs the created Place's own consent: its startup plan
+lists the entry in `calls`, and an unlisted one answers `NotAllowed`. A
+`granted` or `compute` call runs beside the connection's other calls until its
+own deadline, at most 300 seconds. A connection has at most 32 such calls
+running and gets `Overloaded` for the next. If the decision or the publication
+ends during such a call, the host cancels it and the caller gets no result. A
+`granted` call that a narrower decision ends answers `InDoubt`, because it can
+already have acted outside. A closed connection leaves it in doubt as well.
 
 The managed Wire manifest gives each entry's `args_max` and `reply_max` in bytes.
 Native and page clients ask for the largest argument among the entries they select,

@@ -22,6 +22,8 @@ type FrontRelay {
     stage: FrontStage,
     // The open views, by the number the client gave each. The Place bounds how many it runs.
     views: Map[u32, FrontSubscription],
+    // The Granted and Compute calls that run. Their answers go out in any order.
+    calls: Map[runner.HubTicket, FrontCall],
     credit: runner.CallCredit,
     frame_max: u64,
     argument_max: u64,
@@ -42,6 +44,14 @@ type FrontRenewal =
 type FrontSubscription {
     ticket: runner.HubTicket,
     viewer: FrontView,
+}
+
+type FrontCall {
+    stream: store.StreamId,
+    p: u64,
+    // The answer of the Place repeats it.
+    id: u64,
+    export: runner.FrontExport,
 }
 
 type FrontRelayPublication: key {
@@ -215,6 +225,7 @@ fn relay_open(
                 ReservingFront
             },
             views: map.new(),
+            calls: map.new(),
             credit: front_credit(0u64, 0u64),
             frame_max: 0,
             argument_max: 0,
@@ -418,6 +429,7 @@ fn relay_renewal(
         return Error(Denied("only a Hub admission renews a live session"))
     }
     front_renew(h, mut flight.open, source, slot, decision, now.wall_ms)?
+    cancel_narrowed_calls(mut h, mut flight, mut out)?
     flight.renew_at = front_renewal_due(decision.expires_ms, now)
     // An unasked Pong: the listener closes the connection when the last output it got expires.
     list.push(mut out, OutputFront(id, front_expiry(flight.open), Pushing(b"\x8a\x00")))
@@ -870,8 +882,49 @@ fn cancel_front_views(mut h: Host, mut flight: FrontRelay, mut out: List[launche
     flight.views = map.new()
 }
 
+fn cancel_front_calls(mut h: Host, mut flight: FrontRelay, mut out: List[launcher.Request]) {
+    for (ticket, _) in flight.calls {
+        let _ = map.remove(mut h.front_relay_tickets, ticket)
+        list.push(mut out, Command(front_holder(flight.open), HostCallCancel(ticket)))
+    }
+    flight.calls = map.new()
+}
+
+// Ends the calls that the session's new decision no longer selects. A Granted one can have
+// reached outside already, so its caller hears that it is in doubt.
+fn cancel_narrowed_calls(
+    mut h: Host,
+    mut flight: FrontRelay,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] {
+    let Some(proof) = front_proof(flight.open) else {
+        return Ok(())
+    }
+    let mut ended: List[runner.HubTicket] = list.new()
+    for (ticket, call) in flight.calls {
+        if proof.rights == Subscribe || !list.contains(proof.permitted, call.export) {
+            list.push(mut ended, ticket)
+        }
+    }
+    for ticket in ended {
+        let Some(take call) = map.remove(mut flight.calls, ticket) else {
+            continue
+        }
+        let _ = map.remove(mut h.front_relay_tickets, ticket)
+        list.push(mut out, Command(front_holder(flight.open), HostCallCancel(ticket)))
+        let outcome: runner.Outcome = if call.export.kind == Granted {
+            InDoubt
+        } else {
+            Refused(NotAllowed)
+        }
+        relay_push(flight, relay_call_done(call, 0u64, take outcome), mut out)?
+    }
+    Ok(())
+}
+
 fn cancel_front_wait(mut h: Host, mut flight: FrontRelay, mut out: List[launcher.Request]) {
     cancel_front_views(mut h, mut flight, mut out)
+    cancel_front_calls(mut h, mut flight, mut out)
     clear_front_ticket(mut h, flight.stage)
     match view flight.stage {
         WaitingFront(ticket, _) => {
@@ -1602,6 +1655,28 @@ fn front_installed(h: Host, open: FrontOpen) -> Result[List[runner.FrontExport],
     }
 }
 
+// A Declared surface has no caller that some App decided on, so it offers no Granted or Compute
+// entry.
+fn front_kind_selected(
+    admission: places.Admission,
+    rights: places.Permission,
+    kind: runner.Kind,
+) -> bool {
+    let calls = match rights {
+        Subscribe => false,
+        Calls(_) => true,
+    }
+    match kind {
+        Query => true,
+        Transact => calls,
+        Granted | Compute => match view admission {
+            ByHub(_) | ChildManaged => calls,
+            Declared(_) => false,
+        },
+        Room | runner.Event => false,
+    }
+}
+
 fn front_selection(
     h: Host,
     open: FrontOpen,
@@ -1645,7 +1720,7 @@ fn front_selection(
     }
     let mut selected: List[runner.FrontExport] = list.new()
     for item in offered {
-        if item.kind != Query && (item.kind != Transact || decision.rights == Subscribe) {
+        if !front_kind_selected(open.admission, decision.rights, item.kind) {
             continue
         }
         if let Some(prior) = front_proof(open) {
@@ -1776,10 +1851,10 @@ fn front_selected_input(open: FrontOpen, proof: runner.WireProof, frame: runner.
                 return false
             }
             for item in items {
-                let Some(slot) = runner.front_call_slot(item) else {
+                let Some(export) = front_call_export(open, item) else {
                     return false
                 }
-                if !front_has_slot(open, proof, slot, Transact) {
+                if !front_call_form(export.kind, item) {
                     return false
                 }
             }
@@ -1823,20 +1898,31 @@ fn front_selected_input(open: FrontOpen, proof: runner.WireProof, frame: runner.
     }
 }
 
-fn front_call_item_allowed(open: FrontOpen, item: runner.CallStart) -> bool {
+// The entry that a call names, when the connection's decision permits calls and selected it.
+fn front_call_export(open: FrontOpen, start: runner.CallStart) -> Option[runner.FrontExport] {
     let FrontAttached(proof, _) = view open.phase else {
-        return false
+        return None
     }
     if proof.rights == Subscribe {
-        return false
+        return None
     }
-    if open.admission == ChildManaged {
-        return true
+    let export = front_managed_export(open, runner.front_call_slot(start)?)?
+    if open.admission != ChildManaged && !list.contains(proof.permitted, export) {
+        return None
     }
-    let Some(slot) = runner.front_call_slot(item) else {
-        return false
+    match export.kind {
+        Transact | Granted | Compute => Some(take export),
+        Query | Room | runner.Event => None,
     }
-    front_has_slot(open, proof, slot, Transact)
+}
+
+// Clients label a call that saves nothing with a place in their stream. An unrecovered Transact
+// call is local to its connection or sent once from a queue.
+fn front_call_form(kind: runner.Kind, start: runner.CallStart) -> bool {
+    match start {
+        LocalStart(..) | NumberedStart(..) | OnceStart(..) => kind == Transact,
+        StreamStart(..) => kind == Granted || kind == Compute,
+    }
 }
 
 fn front_batch_item(

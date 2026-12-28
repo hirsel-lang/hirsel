@@ -44,8 +44,8 @@ type FrontPlan: send =
     | PausedWrite
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
-    | InvokeGranted(FrontGrantedLaunch, Caller, Bytes, u64)
-    | InvokeCompute(u64, own[send] fn(Bytes) -> Outcome, Bytes)
+    | InvokeGranted(u64, FrontGrantedLaunch, Caller, Bytes, u64)
+    | InvokeCompute(u64, u64, own[send] fn(Bytes) -> Outcome, Bytes)
     | ReadView(FrontRead)
 
 type FrontRead: send {
@@ -67,6 +67,8 @@ type PermissionRead: send {
 }
 
 type FrontGrantedLaunch: send {
+    allowance: u64,
+    reply_max: u64,
     go: own[send] fn(
         Tasks,
         take HttpGrantAuthority,
@@ -161,6 +163,7 @@ fn front_compute[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     take key: Bytes,
     take arg: Bytes,
+    id: u64,
 ) -> Result[FrontPlan, places.CallError] {
     let Some(Compute(_)) = registered_adapter(r, key) else {
         return Error(Denied)
@@ -169,7 +172,7 @@ fn front_compute[G: send, H: shareable + inert + send](
         return Error(Denied)
     }
     let run = make()
-    Ok(InvokeCompute(store.version(store.snapshot(db)), take run, take arg))
+    Ok(InvokeCompute(id, store.version(store.snapshot(db)), take run, take arg))
 }
 
 // A relayed call travels whole. Leave room for both its public CallStart and
@@ -373,7 +376,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 return Error(Denied)
             }
             let plan: Result[FrontPlan, places.CallError] = match offer.kind {
-                Compute => front_compute(db, r, take key, clone(arg)),
+                Compute => front_compute(db, r, take key, clone(arg), 1),
                 Query => Ok(ReadView(FrontRead(
                     publisher: share_post(publisher),
                     sub: 1,
@@ -427,6 +430,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                     clone(d.caller),
                     take key,
                     clone(arg),
+                    1,
                     10000,
                     now,
                     op.end,
@@ -441,24 +445,39 @@ fn front_prepare[G: send, H: shareable + inert + send](
             take plan
         },
         InvokeSlot(selected, item) => {
-            let key = front_registered(r, selected, Transact)?
+            let key = front_registered(r, selected, selected.kind)?
             if list.len(item.arg) > order.min(selected.args_max, r.front_budget) {
                 return Error(TooLarge)
             }
-            if selected.recovery != Some(Unrecovered) {
-                return Error(Denied)
+            let deadline_ms: u64 = int.widen(item.deadline_ms)
+            match selected.kind {
+                Transact if selected.recovery == Some(Unrecovered) => {
+                    front_local(
+                        r,
+                        d.caller,
+                        take key,
+                        item.arg,
+                        item.id,
+                        deadline_ms,
+                        now,
+                        op.end,
+                        None,
+                    )
+                },
+                Granted => front_granted(
+                    r,
+                    clone(d.caller),
+                    take key,
+                    clone(item.arg),
+                    item.id,
+                    deadline_ms,
+                    now,
+                    op.end,
+                    latest.handle(op.cancelled),
+                ),
+                Compute => front_compute(db, r, take key, clone(item.arg), item.id),
+                runner.Transact | Query | Room | runner.Event => Error(Denied),
             }
-            front_local(
-                r,
-                d.caller,
-                take key,
-                item.arg,
-                item.id,
-                int.widen(item.deadline_ms),
-                now,
-                op.end,
-                None,
-            )
         },
         ReadSlot(selected, sub, arg) => {
             let key = front_registered(r, selected, Query)?
@@ -528,6 +547,7 @@ fn front_granted[G: send, H: shareable + inert + send](
     take caller: Caller,
     take key: Bytes,
     take arg: Bytes,
+    id: u64,
     deadline_ms: u64,
     now: u64,
     end: u64,
@@ -554,6 +574,8 @@ fn front_granted[G: send, H: shareable + inert + send](
     let launched = make_launch()
     let mint = call_mint_of(calls)
     let prepared = FrontGrantedLaunch(
+        allowance: launched.allowance,
+        reply_max: entry_reply_max(r, key),
         go: fn(
             tasks: Tasks,
             take authority: HttpGrantAuthority,
@@ -576,7 +598,7 @@ fn front_granted[G: send, H: shareable + inert + send](
             )
         },
     )
-    Ok(InvokeGranted(take prepared, take caller, take arg, until))
+    Ok(InvokeGranted(id, take prepared, take caller, take arg, until))
 }
 
 type DeliveryOrigin: send = IngressDelivery(u64) | AppDelivery
@@ -592,6 +614,8 @@ type FrontJob: send {
     replied: Latest[bool],
     // True once the Head has a request of this delivery. The desk no longer ends it then.
     submitted: Latest[bool],
+    // True once a Granted body holds its grant, so it can have reached outside.
+    minted: Latest[bool],
     end: u64,
     payload: Bytes,
     // The desk, where a live permission asks for its next turn. No other delivery has it.
@@ -710,16 +734,66 @@ fn front_request(job: FrontJob) -> Result[FrontDelivery, places.CallError] {
     Ok(take delivery)
 }
 
-// Only a permission call reaches a Compute, and the Head refuses an offer whose kind is not the
-// registered one, so this names every delivery whose plan is InvokeCompute.
-fn asks_compute(request: Option[Result[FrontDelivery, places.CallError]]) -> bool {
+// The kind of the entry a delivery calls. The Head refuses an offer or a selection whose kind is
+// not the registered one, so this is also the kind of its plan.
+fn delivery_calls(delivery: FrontDelivery) -> Option[Kind] {
+    match view delivery.request {
+        InvokePermission(_, offer, _) => Some(offer.kind),
+        InvokeSlot(selected, _) => Some(selected.kind),
+        PlaceSlots(..) | ReadSlot(..) | SubscribePermission(..) | DescribeSlots(..) => None,
+    }
+}
+
+// The lane in which a slow delivery waits its turn. The plan of a Granted call says how much room
+// its entry needs, and has started nothing when it is dropped. A call without a plan is not slow:
+// it only answers why.
+fn delivery_lane(
+    job: DeskJob,
+    request: Option[Result[FrontDelivery, places.CallError]],
+) -> Option[DeskLane] waits {
+    let DeliveryJob(front) = view job else {
+        return None
+    }
     let Some(Ok(delivery)) = view request else {
-        return false
+        return None
     }
-    let InvokePermission(_, offer, _) = view delivery.request else {
-        return false
+    match delivery_calls(delivery)? {
+        Compute => Some(ComputeLane),
+        Granted => match prepare_delivery(front, delivery) {
+            Ok(InvokeGranted(_, launch, _, arg, _)) => {
+                Some(GrantedLane(granted_delivery_bytes(
+                    launch.allowance,
+                    list.len(arg),
+                    launch.reply_max,
+                )))
+            },
+            Ok(
+                PlacedSlots(..)
+                    | DescribedSlots(..)
+                    | PausedWrite
+                    | InvokeLocal(..)
+                    | InvokeRecovered(..)
+                    | InvokeCompute(..)
+                    | ReadView(..),
+            )
+                | Error(_) => None,
+        },
+        Query | Transact | Room | runner.Event => None,
     }
-    offer.kind == Compute
+}
+
+fn local_answer(version: u64, id: u64, take outcome: Outcome) -> FrontResult {
+    Answer(Batch(
+        version,
+        Holder,
+        0,
+        list.new(),
+        list.new(),
+        [LocalDone(id, outcome: take outcome)],
+        list.new(),
+        None,
+        None,
+    ))
 }
 
 fn front_answer(
@@ -743,7 +817,7 @@ fn front_answer(
         },
         PlacedSlots(take welcome, take answers) => Ok(Slots(take welcome, take answers)),
         PausedWrite => Ok(WritePaused),
-        InvokeCompute(version, take run, take arg) => {
+        InvokeCompute(id, version, take run, take arg) => {
             latest.publish(job.submitted, arc.new(true))
             let (
                 to,
@@ -764,17 +838,7 @@ fn front_answer(
                 Ok(take child) => Some(take child),
                 Error((cap, _)) => {
                     let result: Outcome = Refused(Budget(capacity_room(cap)))
-                    return Ok(Answer(Batch(
-                        version,
-                        Holder,
-                        0,
-                        list.new(),
-                        list.new(),
-                        [LocalDone(id: 1, outcome: result)],
-                        list.new(),
-                        None,
-                        None,
-                    )))
+                    return Ok(local_answer(version, id, take result))
                 },
             }
             let watching = match task.try_spawn(
@@ -795,17 +859,7 @@ fn front_answer(
                     }
                     let _ = task.cancel_join(take child)
                     let result: Outcome = Refused(Budget(capacity_room(cap)))
-                    return Ok(Answer(Batch(
-                        version,
-                        Holder,
-                        0,
-                        list.new(),
-                        list.new(),
-                        [LocalDone(id: 1, outcome: result)],
-                        list.new(),
-                        None,
-                        None,
-                    )))
+                    return Ok(local_answer(version, id, take result))
                 },
             }
             let outcome = match delivery_receive(job, inbox) {
@@ -861,17 +915,7 @@ fn front_answer(
                     return Error(take why)
                 },
             }
-            Ok(Answer(Batch(
-                version,
-                Holder,
-                0,
-                list.new(),
-                list.new(),
-                [LocalDone(id: 1, outcome: take outcome)],
-                list.new(),
-                None,
-                None,
-            )))
+            Ok(local_answer(version, id, take outcome))
         },
         InvokeLocal(id, take send, take grant) => {
             let lease = head_lease(LifecycleHead(channel.sender(job.head))) ?=> |_| Busy
@@ -944,7 +988,7 @@ fn front_answer(
                 None,
             )))
         },
-        InvokeGranted(take prepared, take caller, take arg, until) => {
+        InvokeGranted(id, take prepared, take caller, take arg, until) => {
             let (to, inbox): (Sender[HttpGrantNote], Receiver[HttpGrantNote]) = channel.new(2u64)
             let authority = HttpGrantAuthority(
                 clock: job.clock,
@@ -958,7 +1002,7 @@ fn front_answer(
                 expires: None,
                 deadline: until,
             )
-            let started = latest.new(arc.new(false))
+            let started = latest.handle(job.minted)
             let outcome: Outcome = match (prepared.go)(
                 job.tasks,
                 take launch_authority,
@@ -1422,6 +1466,7 @@ fn start_delivery(
     let cancelled = latest.new(arc.new(false))
     let replied = latest.new(arc.new(false))
     let submitted = latest.new(arc.new(false))
+    let minted = latest.new(arc.new(false))
     let (notice, _): (Sender[CallNote], Receiver[CallNote]) = channel.new(1u64)
     let job = FrontJob(
         origin,
@@ -1433,6 +1478,7 @@ fn start_delivery(
         cancelled: latest.handle(cancelled),
         replied: take replied,
         submitted: take submitted,
+        minted: take minted,
         end: cutoff,
         live,
         payload: take payload,

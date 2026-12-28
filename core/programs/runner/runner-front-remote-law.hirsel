@@ -1219,12 +1219,14 @@ fn front_granted_start(
         take caller,
         take key,
         take raw,
+        1u64,
         10000u64,
         host.mono_ns(clock),
         end,
         latest.new(arc.new(false)),
     )?
     let InvokeGranted(
+        _,
         take prepared,
         take prepared_caller,
         take prepared_arg,
@@ -1569,6 +1571,7 @@ fn front_permission_compute_is_deferred_off_head_and_paused_is_inert(
             cancelled: latest.new(arc.new(false)),
             replied: latest.new(arc.new(false)),
             submitted: latest.new(arc.new(false)),
+            minted: latest.new(arc.new(false)),
             end,
             live: None,
             payload: clone(payload),
@@ -1585,7 +1588,7 @@ fn front_permission_compute_is_deferred_off_head_and_paused_is_inert(
                 fail("a paused Place accepted Compute")
             }
         } else {
-            let Ok(InvokeCompute(at, _, _)) = view plan else {
+            let Ok(InvokeCompute(_, at, _, _)) = view plan else {
                 fail("FrontPrepare executed or rejected the Compute body")
             }
             assert(at == version)
@@ -2323,7 +2326,44 @@ fn compute_lane_allow(_context: PermissionContext, _offer: PermissionOffer, _arg
     true
 }
 
+fn compute_lane_mint(_seed: (), _handles: (), _input: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+// Adds one hundred for each write that its snapshot shows.
+fn compute_lane_granted(
+    _grant: (),
+    reader: store.Reader,
+    snap: store.Snapshot,
+    _caller: store.Caller,
+    take turns: u64,
+) -> Result[u64, Capacity] waits {
+    let mut declared = store.declare_snapshot(snap)
+    let columns = result
+        .unwrap(store.declare_table_with(
+        mut declared,
+        "data",
+        std.codec.key_u64(),
+        std.codec.of_u32(),
+    ))
+    let data: store.Table[u64, u32] = result.unwrap(store.finish(mut declared, take columns))
+    let writes = option.unwrap_or(result.unwrap(store.get(reader, snap, data, 7u64)), 0u32)
+    let turned = compute_lane_spin(turns)?
+    Ok(turned + 100u64 * int.widen(writes))
+}
+
+fn compute_lane_unlisted(
+    _grant: (),
+    _reader: store.Reader,
+    _snap: store.Snapshot,
+    _caller: store.Caller,
+    take turns: u64,
+) -> Result[u64, Capacity] waits {
+    compute_lane_spin(turns)
+}
+
 type ComputeLane: send {
+    exports: List[FrontExport],
     place: LiveLawPlace,
     input: ReadHalf,
     clock: Clock,
@@ -2375,6 +2415,48 @@ fn compute_lane_spin_for(mut lane: ComputeLane, number: u64, turns: u64, end: u6
     std.codec.put_u64(mut arg, turns)
     let offer = clone(lane.spin)
     compute_lane_send(mut lane, number, offer, take arg, end)
+}
+
+// Calls an entry as the relay does for a client of the Place's door.
+fn compute_lane_slot(
+    mut lane: ComputeLane,
+    number: u64,
+    identity: Bytes,
+    turns: u64,
+    end: u64,
+) waits {
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, turns)
+    compute_lane_slot_bytes(mut lane, number, identity, take arg, end)
+}
+
+fn compute_lane_slot_bytes(
+    mut lane: ComputeLane,
+    number: u64,
+    identity: Bytes,
+    take arg: Bytes,
+    end: u64,
+) waits {
+    let mut selected: Option[FrontExport] = None
+    for row in lane.exports {
+        if row.identity == identity {
+            selected = Some(clone(row))
+        }
+    }
+    let item = LocalItem(id: number + 100, slot: 0, deadline_ms: 60000, arg: take arg, trace: None)
+    let request = FrontDelivery(
+        generation: 1,
+        release: clone(lane.place.release),
+        caller: store.Caller(issuer: 2u8, subject: b"caller"),
+        request: InvokeSlot(option.unwrap(take selected), take item),
+    )
+    let mut payload: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut payload, request))
+    let ticket: HubTicket = ([8u8; 16], number)
+    deploy_law_send(
+        mut lane.place.output,
+        HostFrontDelivery(number, ticket, lane.origin + end, take payload),
+    )
 }
 
 // The Place's next reply must be for `number`.
@@ -2431,36 +2513,77 @@ fn compute_lane_others(mut lane: ComputeLane, first: u64, end: u64) waits {
 fn compute_lane_drive(mut lane: ComputeLane) waits {
     let c = lane.clock
     let sample = 1u64 << 21
-    let began = host.mono_ns(c)
-    assert(result.unwrap(compute_lane_spin(sample)) == sample)
-    let took = std.order.max(host.mono_ns(c) - began, 1u64)
-    // About three seconds, three times the deadline of the first.
+    let mut took = int.U64_MAX
+    for _ in 0u64 .. 4 {
+        let began = host.mono_ns(c)
+        assert(result.unwrap(compute_lane_spin(sample)) == sample)
+        took = std.order.min(took, std.order.max(host.mono_ns(c) - began, 1u64))
+    }
+    // At least three seconds, three times the deadline of the first.
     let long = std.order.min(sample * (3000000000u64 / took + 1u64), DEFAULT_STEPS / 2)
+    let grant = code.identity(code.describe(compute_lane_granted))
+    let within = std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+    // A Granted call that runs holds back no other delivery, and no second Granted call.
+    compute_lane_slot(mut lane, 1, grant, long, within)
+    compute_lane_others(mut lane, 2, within)
+    // It reads the write that was answered before it was sent.
+    compute_lane_slot(mut lane, 5, grant, 5, within)
+    assert(compute_lane_value(compute_lane_reply(mut lane, 5)) == 105)
+    let spin = code.identity(code.describe(compute_lane_spin))
+    compute_lane_slot(mut lane, 6, spin, 6, within)
+    assert(compute_lane_value(compute_lane_reply(mut lane, 6)) == 6)
+    // The Place runs only what its own config grants.
+    let unlisted = code.identity(code.describe(compute_lane_unlisted))
+    compute_lane_slot(mut lane, 7, unlisted, 7, within)
+    assert(compute_lane_reply(mut lane, 7) == b"\x04")
+
+    // A Compute that runs beside it takes none of the others' room either.
+    compute_lane_spin_for(mut lane, 8, long, within)
+    compute_lane_others(mut lane, 9, within)
+    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 8)))
+    assert(compute_lane_reply(mut lane, 8) == b"\x04")
+    // Cancelled after it got its grant, it may have reached outside.
+    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 1)))
+    assert(compute_lane_reply(mut lane, 1) == b"\x18")
+    // The cancelled Compute runs on to its end, and then the lane opens.
+    compute_lane_spin_for(mut lane, 12, 12, within)
+    assert(compute_lane_value(compute_lane_reply(mut lane, 12)) == 12)
+
     let start = host.mono_ns(c)
     let end = std.clock.deadline_after_ms(start, 12000)
 
-    compute_lane_spin_for(mut lane, 1, long, std.clock.deadline_after_ms(start, 1000))
-    compute_lane_spin_for(mut lane, 2, long, std.clock.deadline_after_ms(start, 1100))
-    compute_lane_spin_for(mut lane, 3, long, end)
-    compute_lane_others(mut lane, 4, end)
+    compute_lane_spin_for(mut lane, 13, long, std.clock.deadline_after_ms(start, 1000))
+    compute_lane_spin_for(mut lane, 14, long, std.clock.deadline_after_ms(start, 1100))
+    compute_lane_spin_for(mut lane, 15, long, end)
+    compute_lane_others(mut lane, 16, end)
 
     // The first runs on after its deadline and keeps the lane, so neither other body starts.
-    assert(compute_lane_reply(mut lane, 1) == b"\x14")
-    assert(compute_lane_reply(mut lane, 2) == b"\x14")
-    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 3)))
-    assert(compute_lane_reply(mut lane, 3) == b"\x04")
+    assert(compute_lane_reply(mut lane, 13) == b"\x14")
+    assert(compute_lane_reply(mut lane, 14) == b"\x14")
+    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 15)))
+    assert(compute_lane_reply(mut lane, 15) == b"\x04")
+
+    // Almost all the bytes that may wait do. More are refused, and another delivery still enters.
+    compute_lane_slot_bytes(mut lane, 19, spin, list.filled(250000u64, 0u8), end)
+    compute_lane_slot_bytes(mut lane, 20, spin, list.filled(16384u64, 0u8), end)
+    assert(compute_lane_reply(mut lane, 20) == b"\x0a")
+    let write = code.identity(code.describe(front_grant_write))
+    compute_lane_slot_bytes(mut lane, 21, write, list.filled(100000u64, 0u8), end)
+    assert(compute_lane_reply(mut lane, 21) == b"\x15")
+    deploy_law_send(mut lane.place.output, HostCallCancel(([8u8; 16], 19)))
+    assert(compute_lane_reply(mut lane, 19) == b"\x04")
 
     // As many as may wait do. One more is refused, and the others still have their room.
-    let first = 10u64
-    for i in 0u64 .. COMPUTE_WAITING + 1 {
+    let first = 24u64
+    for i in 0u64 .. DESK_LANE_WAITING + 1 {
         compute_lane_spin_for(mut lane, first + i, i, end)
     }
-    let after = first + COMPUTE_WAITING
+    let after = first + DESK_LANE_WAITING
     assert(compute_lane_reply(mut lane, after) == b"\x0a")
     compute_lane_others(mut lane, after + 1, end)
 
     // The lane opens when the first body ends, and the rest run in the order they came.
-    for i in 0u64 .. COMPUTE_WAITING {
+    for i in 0u64 .. DESK_LANE_WAITING {
         assert(compute_lane_value(compute_lane_reply(mut lane, first + i)) == i)
     }
 }
@@ -2486,9 +2609,10 @@ fn compute_lane_run(take lane: ComputeLane) waits {
     compute_lane_drive(mut held)
 }
 
-// Computes that outlive their deadlines leave a Place its sessions, writes and reads.
+// Granted calls that run, and Computes that outlive their deadlines, leave a Place its sessions,
+// writes and reads.
 @test
-fn slow_computes_never_take_the_room_of_other_deliveries(
+fn slow_calls_never_take_the_room_of_other_deliveries(
     d: Dir,
     n: Net,
     tasks: Tasks,
@@ -2500,6 +2624,32 @@ fn slow_computes_never_take_the_room_of_other_deliveries(
     front_law_install(mut rig.head.db, 8)?
     result.unwrap(on_permission(mut rig.head.r, compute_lane_allow))
     result.unwrap(compute(mut rig.head.r, compute_lane_spin, 4096u64, DEFAULT_STEPS))
+    result.unwrap(granted(mut rig.head.r, compute_lane_granted, 262144u64, DEFAULT_STEPS))
+    result.unwrap(granted(mut rig.head.r, compute_lane_unlisted, 4096u64, DEFAULT_STEPS))
+    let mut allowed = triggers.empty_entries()
+    result
+        .unwrap(triggers.allow(mut allowed, result.unwrap(triggers.granted(compute_lane_granted))))
+    let reading = result.unwrap(grant_reading(mut rig.head.db))
+    let grants = call_grant_task(
+        tasks,
+        (),
+        Grants(
+            attempt: None,
+            call: Some(CallMint(
+                mint: Mint(
+                    seed: (),
+                    mint: compute_lane_mint,
+                    mint_bytes: 65536u64,
+                    mint_steps: DEFAULT_STEPS,
+                ),
+                entries: take allowed,
+            )),
+            claim: None,
+            bind: None,
+        ),
+        reading,
+    )
+    rig.head.r.place_mint = grant_calls_of(grants)
     result.unwrap(transact_unrecovered(mut rig.head.r, front_grant_write, 65536, DEFAULT_STEPS))
     result.unwrap(query_as(mut rig.head.r, permission_law_view, slots(), 131072, DEFAULT_STEPS))
     let (
@@ -2534,9 +2684,9 @@ fn slow_computes_never_take_the_room_of_other_deliveries(
         )),
         tasks,
         c,
-        65536u64,
+        1048576u64,
         0u64,
-        result.unwrap(call_funding(list.new(), 0)),
+        result.unwrap(fund_granted_calls(result.unwrap(call_funding(list.new(), 0)), true)),
         to,
         events,
         list.new(),
@@ -2559,6 +2709,7 @@ fn slow_computes_never_take_the_room_of_other_deliveries(
     }
     result.unwrap(channel.send(ack, ()))
     let lane = ComputeLane(
+        exports: front_exports(rig.head.r.t.exported),
         place: take place,
         input: take from,
         clock: c,
@@ -2586,6 +2737,7 @@ fn slow_computes_never_take_the_room_of_other_deliveries(
         fail(std.task.causes_text(causes))
     }
     drop(take attached)
+    stop_grants(Some(take grants))
     ordered_law_finish(mut rig, take publishing)
     w3c_close(take rig)
     Ok(())
@@ -2958,6 +3110,7 @@ fn idle_permission_round(
             cancelled: latest.handle(cancelled),
             replied: latest.new(arc.new(false)),
             submitted: latest.new(arc.new(false)),
+            minted: latest.new(arc.new(false)),
             end: if number == 2 {
                 early
             } else {

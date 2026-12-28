@@ -402,7 +402,7 @@ export function inspectOutcomes(lanes: LeasedStreams, local: ReadonlyMap<bigint,
         }
         continue;
       }
-      if (row.outcome.tag === 'InDoubt' || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag))) return;
+      if ((row.outcome.tag === 'InDoubt' && lane.binding?.kind !== 'granted') || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag))) return;
       order.set(lane.call?.intent ?? lane.record.pending!.intent, index);
       if (row.outcome.tag === 'Returned') lane.call?.validate?.(row.outcome.value);
     }
@@ -423,7 +423,8 @@ export function collectAnswers(lanes: LeasedStreams, rows: readonly Done[], deli
     if (!lane) continue;
     const {outcome} = row;
     if (validate && outcome.tag === 'Returned') lane.call?.validate?.(outcome.value);
-    if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
+    if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed'
+        || (outcome.tag === 'InDoubt' && lane.binding?.kind === 'granted'))) {
       seen.add(lane);
       complete.push({lane, outcome, deliveryVersion, advance: false});
     }

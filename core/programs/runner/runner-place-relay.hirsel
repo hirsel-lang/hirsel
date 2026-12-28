@@ -6,11 +6,20 @@ type DeskJob: send = DeliveryJob(FrontJob) | RelayJob(CallRelay, u64)
 type DeskWork: send =
 // The first channel closes once the job and its payload are gone. The second leads back here.
     DeskStart(Box[DeskJob], Sender[()], Sender[DeskWork])
-    // A delivery that turned out to be a Compute and gave its room back to wait its turn.
-    | DeskCompute(Box[DeskJob], Sender[()])
+    // A delivery that turned out to be slow and gave its room back to wait its turn.
+    | DeskWait(DeskWaiting)
     | DeskTurn(LiveTurn)
     | DeskWake
     | DeskClose
+
+// Where a delivery waits when its body can run long. A Granted one needs this much room.
+type DeskLane: key + send = ComputeLane | GrantedLane(u64)
+
+type DeskWaiting: send {
+    job: Box[DeskJob],
+    ended: Sender[()],
+    lane: DeskLane,
+}
 
 // Reaches the desk from the tasks that stop deliveries. They set the flag first, and the desk
 // reads every flag after each item it takes, so one queued wake serves them all.
@@ -139,9 +148,12 @@ fn refuse_call(answer: Sender[HostOut], id: CallId, error: places.CallError) -> 
         .is_ok(channel.send(answer, Reply(call_reply(id, place_tag_reply(call_error_byte(error))))))
 }
 
-fn desk_need(job: DeskJob) -> u64 {
+fn desk_need(job: DeskJob, lane: Option[DeskLane]) -> u64 {
     match job {
-        DeliveryJob(..) => FRONT_DELIVERY_BYTES,
+        DeliveryJob(..) => match lane {
+            Some(GrantedLane(need)) => need,
+            Some(ComputeLane) | None => FRONT_DELIVERY_BYTES,
+        },
         RelayJob(_, need) => need,
     }
 }
@@ -187,12 +199,14 @@ type DeskDelivery {
     task: u64,
     ticket: HubTicket,
     live: bool,
-    compute: bool,
+    lane: Option[DeskLane],
+    payload: u64,
     cancelled: Latest[bool],
     submitted: Latest[bool],
+    minted: Latest[bool],
 }
 
-fn desk_delivery(job: DeskJob, compute: bool) -> Option[DeskDelivery] {
+fn desk_delivery(job: DeskJob, lane: Option[DeskLane]) -> Option[DeskDelivery] {
     match job {
         DeliveryJob(
             delivery,
@@ -200,9 +214,11 @@ fn desk_delivery(job: DeskJob, compute: bool) -> Option[DeskDelivery] {
             task: 0u64,
             ticket: delivery.ticket,
             live: option.is_some(delivery.live),
-            compute,
+            lane,
+            payload: list.len(delivery.payload),
             cancelled: latest.handle(delivery.cancelled),
             submitted: latest.handle(delivery.submitted),
+            minted: latest.handle(delivery.minted),
         )),
         RelayJob(..) => None,
     }
@@ -211,19 +227,19 @@ fn desk_delivery(job: DeskJob, compute: bool) -> Option[DeskDelivery] {
 type DeskTask: send {
     job: Box[DeskJob],
     ended: Sender[()],
-    // Where a Compute goes to wait its turn. None once it has it.
-    lane: Option[Sender[DeskWork]],
+    // Where a slow delivery goes to wait its turn. None once it has it.
+    back: Option[Sender[DeskWork]],
 }
 
 fn run_desk_work(take work: DeskTask) waits {
-    let DeskTask(job: take job, ended: take ended, lane: take lane) = take work
+    let DeskTask(job: take job, ended: take ended, back: take back) = take work
     let request = match view job {
         DeliveryJob(delivery) => Some(front_request(delivery)),
         RelayJob(..) => None,
     }
-    if let Some(desk) = lane {
-        if asks_compute(request) {
-            queue_compute(desk, take job, take ended)
+    if let Some(desk) = back {
+        if let Some(lane) = delivery_lane(job, request) {
+            queue_slow(desk, DeskWaiting(job: take job, ended: take ended, lane))
             return
         }
     }
@@ -236,22 +252,19 @@ fn run_desk_work(take work: DeskTask) waits {
     drop(take ended)
 }
 
-// Hands a Compute back to the desk without waiting, since this task still has a delivery's room.
-// The control reader allocated the job, so none of that room goes with it.
-fn queue_compute(desk: Sender[DeskWork], take job: Box[DeskJob], take ended: Sender[()]) waits {
+// Hands a slow delivery back to the desk without waiting, since this task still has a delivery's
+// room. The control reader allocated the job, so none of that room goes with it.
+fn queue_slow(desk: Sender[DeskWork], take waiting: DeskWaiting) waits {
     let (
         take work,
         why,
-    ): (
-        DeskWork,
-        places.CallError,
-    ) = match channel.try_send(desk, DeskCompute(take job, take ended)) {
+    ): (DeskWork, places.CallError) = match channel.try_send(desk, DeskWait(take waiting)) {
         Ok(()) => return,
         Error(Full(take work)) => (take work, Busy),
         Error(Closed(take work)) => (take work, Unavailable),
     }
-    if let DeskCompute(held, _) = work {
-        if let DeliveryJob(delivery) = view held {
+    if let DeskWait(held) = work {
+        if let DeliveryJob(delivery) = view held.job {
             let _ = refuse_call(delivery.answer, Ticketed(delivery.ticket), why)
         }
     }
@@ -260,17 +273,30 @@ fn queue_compute(desk: Sender[DeskWork], take job: Box[DeskJob], take ended: Sen
 type DeskRun {
     tasks: TaskSet[()],
     deliveries: List[DeskDelivery],
-    // Computes that wait for the running one, oldest first. They hold no delivery room.
-    computes: List[(Box[DeskJob], Sender[()])],
+    // Computes and Granted calls that wait for running ones, oldest first. They hold no
+    // delivery room.
+    waiting: List[DeskWaiting],
 }
 
 fn desk_computing(run: DeskRun) -> bool {
     for row in run.deliveries {
-        if row.compute {
+        if row.lane == Some(ComputeLane) {
             return true
         }
     }
     false
+}
+
+fn desk_grants(desk: CallDesk, run: DeskRun, need: u64) -> bool {
+    let mut held = charged_task(need)
+    let mut others = 0u64
+    for row in run.deliveries {
+        if let Some(GrantedLane(taken)) = row.lane {
+            held += charged_task(taken)
+            others += 1u64
+        }
+    }
+    others == 0u64 || others < DESK_RUNNING / 2u64 && held <= granted_lane_bytes(desk.room)
 }
 
 fn desk_job_payload(job: DeskJob) -> u64 {
@@ -281,56 +307,81 @@ fn desk_job_payload(job: DeskJob) -> u64 {
 }
 
 // A withdrawn Compute is Denied whether it waits or runs.
-fn compute_refusal(desk: CallDesk, job: DeskJob) -> Option[places.CallError] {
+fn lane_refusal(desk: CallDesk, job: DeskJob, lane: DeskLane) -> Option[places.CallError] {
     let draining: bool = latest.read(desk.draining)
     if draining {
         return Some(Unavailable)
     }
     let why = desk_refusal(desk.clock, job)?
-    if let Unavailable = why {
+    if let (Unavailable, ComputeLane) = (view why, lane) {
         return Some(Denied)
     }
     Some(why)
 }
 
-fn desk_queue_compute(
-    desk: CallDesk,
-    mut run: DeskRun,
-    take job: Box[DeskJob],
-    take ended: Sender[()],
-) waits {
-    let mut held = desk_job_payload(job)
-    for row in run.computes {
-        held += desk_job_payload(row.0)
+fn desk_queue_slow(desk: CallDesk, mut run: DeskRun, take slow: DeskWaiting) waits {
+    let mut held = desk_job_payload(slow.job)
+    for row in run.waiting {
+        held += desk_job_payload(row.job)
     }
-    if list.len(run.computes) >= COMPUTE_WAITING || held > COMPUTE_PAYLOAD_BYTES {
-        let _ = refuse_call(desk.answer, desk_job_id(job), Busy)
+    for row in run.deliveries {
+        if option.is_some(row.lane) {
+            held += row.payload
+        }
+    }
+    if list.len(run.waiting) >= DESK_LANE_WAITING || held > DESK_LANE_PAYLOAD_BYTES {
+        let _ = refuse_call(desk.answer, desk_job_id(slow.job), Busy)
         return
     }
-    list.push(mut run.computes, (take job, take ended))
+    list.push(mut run.waiting, take slow)
 }
 
-// Refuses each waiting Compute that must no longer start.
-fn desk_end_computes(desk: CallDesk, mut run: DeskRun) waits {
+// Refuses each waiting delivery that must no longer start.
+fn desk_end_waiting(desk: CallDesk, mut run: DeskRun) waits {
     let mut at = 0u64
-    while at < list.len(run.computes) {
-        let Some(why) = compute_refusal(desk, run.computes[at].0) else {
+    while at < list.len(run.waiting) {
+        let Some(why) = lane_refusal(desk, run.waiting[at].job, run.waiting[at].lane) else {
             at += 1u64
             continue
         }
-        let (take job, _) = list.remove(mut run.computes, at)
-        let _ = refuse_call(desk.answer, desk_job_id(job), why)
+        let ended = list.remove(mut run.waiting, at)
+        let _ = refuse_call(desk.answer, desk_job_id(ended.job), why)
     }
 }
 
-// Starts the oldest waiting Compute once the last one's task has ended. It then waits for room
-// like any other job, and only for deliveries that are not Computes.
-fn desk_next_compute(desk: CallDesk, mut run: DeskRun) waits {
-    desk_reap(mut run)
-    desk_end_stopped(desk, mut run)
-    if list.len(run.computes) != 0u64 && !desk_computing(run) {
-        let (take job, take ended) = list.remove(mut run.computes, 0u64)
-        desk_start(desk, mut run, take job, take ended, None)
+// The oldest waiting delivery that may start: a Compute once the last one's task has ended, and
+// a Granted call that leaves the other deliveries their room. No Granted call overtakes another.
+fn desk_next_slow(desk: CallDesk, run: DeskRun) -> Option[u64] {
+    let mut passed = false
+    for i in 0u64 .. list.len(run.waiting) {
+        match run.waiting[i].lane {
+            ComputeLane => {
+                if !desk_computing(run) {
+                    return Some(i)
+                }
+            },
+            GrantedLane(need) => {
+                if !passed && desk_grants(desk, run, need) {
+                    return Some(i)
+                }
+                passed = true
+            },
+        }
+    }
+    None
+}
+
+// Starts what may start now. It then waits for room like any other job, and only for deliveries
+// that are not slow.
+fn desk_start_waiting(desk: CallDesk, mut run: DeskRun) waits {
+    loop {
+        desk_reap(mut run)
+        desk_end_stopped(desk, mut run)
+        let Some(at) = desk_next_slow(desk, run) else {
+            return
+        }
+        let DeskWaiting(job: take job, ended: take ended, lane) = list.remove(mut run.waiting, at)
+        desk_start(desk, mut run, take job, take ended, None, Some(lane))
     }
 }
 
@@ -357,13 +408,13 @@ fn desk_live(run: DeskRun) -> u64 {
 // handed its request to the Head runs on, since only the Head knows what became of it. A Compute
 // ends itself: its body cannot be cancelled, and the desk must never wait for one.
 fn desk_end_stopped(desk: CallDesk, mut run: DeskRun) waits {
-    desk_end_computes(desk, mut run)
+    desk_end_waiting(desk, mut run)
     let draining: bool = latest.read(desk.draining)
     let mut at = 0u64
     while at < list.len(run.deliveries) {
         let submitted: bool = latest.read(run.deliveries[at].submitted)
         if submitted
-            || run.deliveries[at].compute
+            || run.deliveries[at].lane == Some(ComputeLane)
             || !(
                 ticket_cancelled(run.deliveries[at].cancelled)
                     || draining && run.deliveries[at].live
@@ -376,10 +427,11 @@ fn desk_end_stopped(desk: CallDesk, mut run: DeskRun) waits {
             continue
         }
         // A task that ended by itself has already answered. One that reached the Head before the
-        // cancel did has an unknown outcome.
+        // cancel did has an unknown outcome, and so has a Granted body that held its grant.
         if let Error(_) = std.task.cancel_join(take held) {
             let reached: bool = latest.read(ended.submitted)
-            let why: places.CallError = if reached {
+            let minted: bool = latest.read(ended.minted)
+            let why: places.CallError = if reached || minted {
                 InDoubt
             } else {
                 Unavailable
@@ -412,21 +464,22 @@ fn desk_start(
     mut run: DeskRun,
     take job: Box[DeskJob],
     take ended: Sender[()],
-    take lane: Option[Sender[DeskWork]],
+    take back: Option[Sender[DeskWork]],
+    lane: Option[DeskLane],
 ) waits {
-    let compute = option.is_none(lane)
-    let need = desk_need(job)
-    let mut delivery = desk_delivery(job, compute)
-    let mut work = DeskTask(job: take job, ended: take ended, lane: take lane)
+    let need = desk_need(job, lane)
+    let mut delivery = desk_delivery(job, lane)
+    let mut work = DeskTask(job: take job, ended: take ended, back: take back)
     loop {
         desk_reap(mut run)
         desk_end_stopped(desk, mut run)
         let refusal: Option[places.CallError] = if charged_task(need) > desk.room {
             Some(Busy)
-        } else if compute {
-            compute_refusal(desk, work.job)
         } else {
-            desk_refusal(desk.clock, work.job)
+            match lane {
+                Some(held) => lane_refusal(desk, work.job, held),
+                None => desk_refusal(desk.clock, work.job),
+            }
         }
         if let Some(why) = refusal {
             let _ = refuse_call(desk.answer, desk_job_id(work.job), why)
@@ -484,19 +537,20 @@ fn desk_turn(desk: CallDesk, mut run: DeskRun, take turn: LiveTurn) waits {
 // Runs the Place's calls and deliveries in arrival order, each in its own grant from the
 // desk's room. The first one that does not fit waits for one that is running to end. It is
 // refused before it starts when it is cancelled or its deadline passes. A live permission holds
-// a delivery's room only while it opens or sends a change, and waits its turn for each. One
-// Compute runs at a time and the others wait without room, so a body that cannot be cancelled
-// never takes the room of the other deliveries.
+// a delivery's room only while it opens or sends a change, and waits its turn for each. Computes
+// and Granted calls can be slow, so they wait beside the line and without room: one Compute runs
+// at a time, since its body cannot be cancelled, and Granted calls share the room that the Place
+// sets aside for them.
 fn serve_call_desk(take desk: CallDesk) waits {
     let mut run = DeskRun(
         tasks: result.unwrap(task.set(DESK_RUNNING + desk.live)),
         deliveries: list.new(),
-        computes: list.new(),
+        waiting: list.new(),
     )
     loop {
-        desk_next_compute(desk, mut run)
-        // Nothing tells the desk that a task ended, so a waiting Compute looks for it.
-        let until = if list.len(run.computes) == 0u64 {
+        desk_start_waiting(desk, mut run)
+        // Nothing tells the desk that a task ended, so a waiting delivery looks for it.
+        let until = if list.len(run.waiting) == 0u64 {
             Never
         } else {
             At(desk.clock, std.clock.deadline_after_ms(host.mono_ns(desk.clock), 5u64))
@@ -511,11 +565,8 @@ fn serve_call_desk(take desk: CallDesk) waits {
                 take job,
                 take ended,
                 take back,
-            ) => desk_start(desk, mut run, take job, take ended, Some(take back)),
-            DeskCompute(
-                take job,
-                take ended,
-            ) => desk_queue_compute(desk, mut run, take job, take ended),
+            ) => desk_start(desk, mut run, take job, take ended, Some(take back), None),
+            DeskWait(take slow) => desk_queue_slow(desk, mut run, take slow),
             DeskTurn(take turn) => desk_turn(desk, mut run, take turn),
             DeskWake => latest.publish(desk.rung, arc.new(false)),
             DeskClose => break,
@@ -523,12 +574,12 @@ fn serve_call_desk(take desk: CallDesk) waits {
     }
     desk_end_stopped(desk, mut run)
     while let Done(..) = task.next(mut run.tasks, Never) {}
-    for row in run.computes {
-        let _ = refuse_call(desk.answer, desk_job_id(row.0), Unavailable)
+    for row in run.waiting {
+        let _ = refuse_call(desk.answer, desk_job_id(row.job), Unavailable)
     }
     while let Ok(take late) = channel.try_receive(desk.waiting) {
-        if let DeskCompute(job, _) = late {
-            let _ = refuse_call(desk.answer, desk_job_id(job), Unavailable)
+        if let DeskWait(slow) = late {
+            let _ = refuse_call(desk.answer, desk_job_id(slow.job), Unavailable)
         }
     }
 }
@@ -580,7 +631,7 @@ fn enter_desk(
     let full = if live {
         others >= intake.desk.live || held > intake.desk.live * LIVE_PAYLOAD_BYTES
     } else {
-        others >= DESK_WAITING + DESK_RUNNING || held > DESK_PAYLOAD_BYTES
+        others >= DESK_WAITING + DESK_RUNNING || held > DESK_PAYLOAD_BYTES + DESK_LANE_PAYLOAD_BYTES
     }
     if full {
         return Some(Busy)

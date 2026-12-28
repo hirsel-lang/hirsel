@@ -282,6 +282,28 @@ test('a recovered call waits for a taken position and is refused where none can 
   }
 });
 
+test('only a granted call can be in doubt, and it ends without a retry', async t => {
+  const entry = {...read, identity: bytes(16)};
+  for (const kind of ['granted', 'compute']) {
+    const {client, link, links} = await tab(t, new sdk.MemoryStorage(), true, [entry], {kinds: [kind]});
+    await link.welcome(alice);
+    const call = client.call(entry, bytes(5), raw => raw[0]);
+    const ended = Promise.allSettled([call]);
+    await t.waitFor(() => assert.equal(link.calls().length, 1));
+    const {stream, p, arg} = link.calls()[0];
+    assert.deepEqual(arg, bytes(5));
+    link.emit({tag: 'Batch', values: [0n, {tag: 'Holder'}, 0n, [], [{stream, p, outcome: {tag: 'InDoubt'}}], [], [], none, none]});
+    if (kind === 'granted') {
+      assert.deepEqual(await call, {tag: 'InDoubt'});
+      assert.equal(client.state, 'Ready');
+    } else await t.waitFor(() => assert.equal(client.state, 'Incompatible'));
+    await drain();
+    assert.equal(links.flatMap(each => each.calls()).length, 1);
+    await client.close();
+    await ended;
+  }
+});
+
 test('only continuous Caller and release recover the original position, request and owner', async t => {
   const storage = new sdk.MemoryStorage();
   const initial = await tab(t, storage);
