@@ -29,9 +29,9 @@ VARIABLES
     prog,       \* the current program
     pc,
     plan,       \* the plan being made
-    rows,       \* what the last build observed at each function's first visit
+    rows,       \* what the last build saw at each visit to a function, in turn
     mask,       \* the last build's demand
-    seen,       \* what this build's first visits observed so far
+    seen,       \* the same for this build so far
     reach,      \* the functions the last finished image holds
     frags,      \* the last lowering of each function and of Main
     builds
@@ -129,8 +129,7 @@ WarmReach ==
     ELSE FreshReach(prog)
 
 ----------------------------------------------------------------------------
-NoRow == [body |-> "none", same |-> None, words |-> None, visible |-> None]
-Unseen == [i \in Funs |-> NoRow]
+Unseen == [i \in Funs |-> <<>>]
 
 Init ==
     /\ prog \in Programs
@@ -169,9 +168,8 @@ Fits(i, row) ==
 
 Advance(i, same, words, wakes) ==
     /\ plan' = Visit(plan, i, Callees(prog, i), same, words, wakes)
-    /\ seen' = IF seen[i] /= NoRow THEN seen
-               ELSE [seen EXCEPT ![i] = [body |-> Body(prog, i), same |-> same, words |-> words,
-                                         visible |-> Visible(prog, i, plan.known)]]
+    /\ seen' = [seen EXCEPT ![i] = Append(@, [body |-> Body(prog, i), same |-> same, words |-> words,
+                                              visible |-> Visible(prog, i, plan.known)])]
     /\ UNCHANGED <<prog, pc, rows, mask, reach, frags, builds>>
 
 (* Observe the body. The result waits for its turn, so it saw what the turn sees. *)
@@ -182,15 +180,14 @@ Observe ==
            same == Constants(prog, i, known)
        IN Advance(i, same, LeftOut(same, WarmDemand(i)), TRUE)
 
-(* Take the saved observation, under the demand of this build. A woken function is observed. *)
+(* Take a saved observation that fits, under the demand of this build. *)
 Replay ==
     /\ pc = "plan" /\ plan.queue /= <<>>
     /\ LET i == Head(plan.queue) IN
-        /\ rows[i] /= NoRow /\ seen[i] = NoRow
-        /\ Fits(i, rows[i])
-        /\ LET same == rows[i].same
-               words == IF Fault = "OldWords" THEN rows[i].words ELSE LeftOut(same, WarmDemand(i))
-           IN Advance(i, same, words, Fault /= "Wakeup")
+        \E k \in DOMAIN rows[i] :
+            LET row == rows[i][k]
+                words == IF Fault = "OldWords" THEN row.words ELSE LeftOut(row.same, WarmDemand(i))
+            IN Fits(i, row) /\ Advance(i, row.same, words, Fault /= "Wakeup")
 
 (* Lower what the image holds, or take a saved lowering whose whole key fits. *)
 Lower ==
@@ -251,15 +248,15 @@ Plans == pc = "plan" ~> pc = "done"
 
 ----------------------------------------------------------------------------
 Warm == builds < MaxBuilds - 1
-Replayed(i) == seen[i] /= NoRow /\ rows[i] = seen[i]
+Replayed(i) == seen[i] /= <<>> /\ rows[i] = seen[i]
 
 NeverReplayed == ~(Warm /\ pc = "plan" /\ plan.queue = <<>> /\ \A i \in Funs : Replayed(i))
 NeverSwapped ==
     ~(/\ Warm /\ pc = "plan" /\ plan.queue = <<>>
-      /\ rows["F"].body = seen["F"].body /\ rows["G"].body = seen["G"].body
-      /\ DOMAIN rows["F"].same = {1} /\ DOMAIN seen["F"].same = {1, 2})
+      /\ \A i \in Funs : rows[i] /= <<>> /\ rows[i][1].body = seen[i][1].body
+      /\ DOMAIN rows["F"][1].same = {1} /\ DOMAIN seen["F"][1].same = {1, 2})
 NeverWoken ==
-    ~(pc = "plan" /\ Len(plan.queue) = 1 /\ seen[Head(plan.queue)] /= NoRow)
+    ~(pc = "plan" /\ Len(plan.queue) = 1 /\ seen[Head(plan.queue)] /= <<>>)
 NeverUncalled == ~(pc = "done" /\ Warm /\ mask["F"] = Words /\ ~Called(prog, "F") /\ reach = {})
 NeverDiscarded == ~(pc = "done" /\ mask["F"] = {})
 ============================================================================

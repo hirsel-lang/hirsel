@@ -1390,6 +1390,17 @@ type Probe: codec + key {
     seen: Option[Inline[u32, 8]],
     indexed: bool,
     own_raw: u32,
+    // What it gave when a callee's constants had it lowered again, in that order.
+    again: List[ProbedAgain],
+}
+
+// As the fields of `Probe`.
+type ProbedAgain: codec + key {
+    same: List[(u32, u64)],
+    functions: List[Inline[u32, 8]],
+    callees: List[Inline[u32, 8]],
+    seen: Option[Inline[u32, 8]],
+    indexed: bool,
 }
 
 type ObservedProbe {
@@ -1652,6 +1663,158 @@ fn initial_probes(
         }
     }
     take rows
+}
+
+// The key of each of the first `count` queued functions, from `workers` workers, or an empty list.
+// A function that has no key has None.
+fn body_keys(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    lidx: check.LoweringIndex,
+    queue: List[u64],
+    count: u64,
+    workers: u64,
+) -> List[Option[Inline[u32, 8]]] {
+    let mut costs: List[u64] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        ir.push(mut costs, native.lowering_cost(m, c, queue[k]))
+    }
+    let owner = native.balance(costs, workers)
+    let order = native.visits(count, m.visits)
+    let Some(
+        take streams,
+    ) = native.seeded_map(
+        workers,
+        m.visits,
+        scoped fn(w: u64, shared: bool) -> Bytes {
+            let mut wlidx = check.worker_lowering_index(lidx, c, shared, count)
+            let mut buf: Bytes = []
+            for k in 0u64 .. count {
+                let q = native.visit(order, k)
+                if owner[q] != w {
+                    continue
+                }
+                if let Some(
+                    key,
+                ) = check.lowering_body_key(
+                    m,
+                    c,
+                    mut wlidx,
+                    queue[q],
+                    p.header_counts,
+                    p.view_ptrs,
+                    p.inline_loans,
+                    p.recursive,
+                    p.verifier_units,
+                ) {
+                    ir.put_word_le(mut buf, q)
+                    for j in 0u64 .. 8 {
+                        ir.put_word_le(mut buf, key[j])
+                    }
+                }
+            }
+            if shared {
+                native.par_leave(take wlidx)
+            }
+            take buf
+        },
+    ) else {
+        return []
+    }
+    let mut keys: List[Option[Inline[u32, 8]]] = list.with_capacity(count)
+    ir.fill(mut keys, count, None)
+    for buf in view streams {
+        let mut at = 0u64
+        while at < list.len(buf) {
+            let q: u64 = ir.word_le(buf, at)
+            let mut key: Inline[u32, 8] = [0u32; 8]
+            for j in 0u64 .. 8 {
+                key[j] = ir.word_le(buf, at + 8 + j * 4)
+            }
+            keys[q] = Some(key)
+            at += 40
+        }
+    }
+    take keys
+}
+
+// What lowering function `i` again would give, where a saved row of the same body read what the
+// plan now holds for its callees.
+fn replayed(
+    mut lidx: check.LoweringIndex,
+    p: Program,
+    saved: Probe,
+    i: u64,
+    width: u64,
+) -> Option[ObservedProbe] {
+    if let Some(
+        take row,
+    ) = replayed_row(
+        mut lidx,
+        p,
+        saved,
+        i,
+        width,
+        saved.same,
+        saved.functions,
+        saved.callees,
+        saved.seen,
+        saved.indexed,
+    ) {
+        return Some(take row)
+    }
+    for a in saved.again {
+        if let Some(
+            take row,
+        ) = replayed_row(
+            mut lidx,
+            p,
+            saved,
+            i,
+            width,
+            a.same,
+            a.functions,
+            a.callees,
+            a.seen,
+            a.indexed,
+        ) {
+            return Some(take row)
+        }
+    }
+    None
+}
+
+fn replayed_row(
+    mut lidx: check.LoweringIndex,
+    p: Program,
+    saved: Probe,
+    i: u64,
+    width: u64,
+    same: List[(u32, u64)],
+    functions: List[Inline[u32, 8]],
+    callees: List[Inline[u32, 8]],
+    seen: Option[Inline[u32, 8]],
+    indexed: bool,
+) -> Option[ObservedProbe] {
+    if indexed && saved.own_raw != ir.narrow(i) {
+        return None
+    }
+    let callees = resolve_probe_callees(mut lidx, callees)?
+    if native.planned(p, check.NONE, callees) != seen {
+        return None
+    }
+    let same = numbered_same(mut lidx, same, functions)?
+    let words = left_out(same, p.read[i], width)
+    Some(ObservedProbe(
+        body: saved.body,
+        same: take same,
+        words: take words,
+        callees: take callees,
+        seen: seen,
+        indexed: indexed,
+        outside_flags: 0,
+    ))
 }
 
 // Whether lowering again would read the same planned words as the probe did.
@@ -2083,6 +2246,11 @@ fn plan_results(
     } else {
         []
     }
+    let keys = if same && workers > 1 {
+        body_keys(m, c, p, lidx, queue, limit, workers)
+    } else {
+        []
+    }
     let mut next = 0u64
     while next < list.len(queue) {
         let i = queue[next]
@@ -2094,6 +2262,8 @@ fn plan_results(
         }
         let key = if let Some(row) = view candidate {
             row.body
+        } else if next < list.len(keys) {
+            keys[next]
         } else if next < limit {
             check.lowering_body_key(
                 m,
@@ -2107,40 +2277,22 @@ fn plan_results(
                 p.verifier_units,
             )
         } else {
-            None
+            ir.map_get(p.probe_keys, i)
         }
-        if let Some(d) = key {
+        if let Some(d) = key && next < limit {
             ir.map_insert(mut p.probe_keys, i, d)
         }
-        let cid = if next < limit {
+        let cid = if limit > 0 {
             check.fn_canonical_id(lidx, i)
         } else {
             None
         }
         let mut replayed_row: Option[ObservedProbe] = None
-        if same && next < limit && key != None {
+        if same && key != None {
             if let Some(fn_key) = cid {
                 if let Some(saved) = map.get(previous.rows, fn_key) {
-                    if saved.body == key && (!saved.indexed || saved.own_raw == ir.narrow(i)) {
-                        if let Some(
-                            take resolved_callees,
-                        ) = resolve_probe_callees(mut lidx, saved.callees) {
-                            let same_words = numbered_words(mut lidx, saved)
-                            if same_words != None
-                                && native.planned(p, check.NONE, resolved_callees) == saved.seen {
-                                let same_words = option.unwrap_or(take same_words, ir.empty_list())
-                                let words = left_out(same_words, p.read[i], width[i])
-                                replayed_row = Some(ObservedProbe(
-                                    body: saved.body,
-                                    same: take same_words,
-                                    words: take words,
-                                    callees: take resolved_callees,
-                                    seen: saved.seen,
-                                    indexed: saved.indexed,
-                                    outside_flags: 0,
-                                ))
-                            }
-                        }
+                    if saved.body == key {
+                        replayed_row = replayed(mut lidx, p, saved, i, width[i])
                     }
                 }
             }
@@ -2171,25 +2323,50 @@ fn plan_results(
         }
         let constant = !list.is_empty(row.same)
         unread[i] = ir.dup(row.words)
-        if next < limit && (!testing || row.outside_flags == 0) {
+        if !testing || row.outside_flags == 0 {
             if let Some(fn_key) = cid {
                 if let (
                     Some(take callee_keys),
                     Some((take same_words, take functions)),
                 ) = (save_probe_callees(lidx, row.callees), named_words(lidx, row.same)) {
-                    ir.map_insert(
-                        mut current.rows,
-                        fn_key,
-                        Probe(
-                            body: row.body,
-                            same: take same_words,
-                            functions: take functions,
-                            callees: take callee_keys,
-                            seen: row.seen,
-                            indexed: row.indexed,
-                            own_raw: ir.narrow(i),
-                        ),
-                    )
+                    if next < limit {
+                        ir.map_insert(
+                            mut current.rows,
+                            fn_key,
+                            Probe(
+                                body: row.body,
+                                same: take same_words,
+                                functions: take functions,
+                                callees: take callee_keys,
+                                seen: row.seen,
+                                indexed: row.indexed,
+                                own_raw: ir.narrow(i),
+                                again: [],
+                            ),
+                        )
+                    } else if row.body != None {
+                        // One that failed to lower names no callee to compare.
+                        let mut more: List[
+                            ProbedAgain,
+                        ] = [
+                            ProbedAgain(
+                                same: take same_words,
+                                functions: take functions,
+                                callees: take callee_keys,
+                                seen: row.seen,
+                                indexed: row.indexed,
+                            ),
+                        ]
+                        let _ = map.update(
+                            mut current.rows,
+                            fn_key,
+                            scoped fn(mut first: Probe) {
+                                if let Some(take row) = list.pop(mut more) {
+                                    ir.push(mut first.again, take row)
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -2281,10 +2458,18 @@ fn named_words(
 }
 
 fn numbered_words(mut lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u32, u64)]] {
-    let mut out = ir.dup(saved.same)
+    numbered_same(mut lidx, saved.same, saved.functions)
+}
+
+fn numbered_same(
+    mut lidx: check.LoweringIndex,
+    same: List[(u32, u64)],
+    functions: List[Inline[u32, 8]],
+) -> Option[List[(u32, u64)]] {
+    let mut out = ir.dup(same)
     for k in 0u64 .. list.len(out) {
         if out[k].0 >= FUNCTION_NUMBER {
-            let id = list.get(saved.functions, out[k].1)?
+            let id = list.get(functions, out[k].1)?
             out[k] = (out[k].0, int.widen(check.resolve_fn_id(mut lidx, id)?))
         }
     }

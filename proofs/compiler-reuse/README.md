@@ -142,7 +142,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Reuse `WritePage`, `Written` | `checkpoint_pages` and `atomic_write_rel`; each page is staged once |
 | Reuse `Lock`, `Repair`, `Root` | `acquire_lock`, a second look at the pages, and the root's rename. The root is replaced only if its digest is still the pinned one, or if there is none to read |
 | Reuse `Reclaim`, `Damage` | the capacity sweep, and a page `lookup_pack` refuses |
-| Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel`. Only first visits are saved and replayed |
+| Plan `Observe`, `Replay` | `plan_bodies` and `valid_probe` in `lower_function.hirsel`. Every visit is saved, and a visit replays any saved one of its function that fits |
 | Plan demand | `demanded`, `left_out` and `few_read` in `lower_demand.hirsel`: callers in the current program, reached or not. A test program counts only the callers its tests reach, and lowers no other body: that is `words` in `CompilerShared` |
 | Plan `Lower` | `member_body_key` and `release_key`, and discovery from the current roots |
 | Output `Take`, `Emit` | `keep_pages`, and the fragment cache with the origin its producer wrote |
@@ -192,8 +192,9 @@ The trace does not cover the image (`Lower` after the words are fixed), nor the 
   whose own tests serve no stream was given a scheduler because another program's test serves one.
   The drop code of an erased value has a case for each payload that another program's test erases.
   Each fact that shapes a program must come from what its own tests reach (`Beside`).
-- `CompilerPlan` once saved what the last visit to a function saw. The compiler saves the first. The
-  trace showed it: the compiler replayed a first visit for which the model had no row that fits.
+- `CompilerPlan` once saved only what the last visit to a function saw, when the compiler saved the
+  first. The trace showed it: the compiler replayed a first visit for which the model had no row that
+  fits. Both now save every visit.
 - A held state is about one module. If the run went on after a refused program, a later one could
   leave its own module there (`Continue`, which needs four programs).
 - A compacted history was renamed into place before its pages were on disk, so a power cut could
