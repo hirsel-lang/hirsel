@@ -3562,7 +3562,10 @@ The operator approves the class line in the deploy decision before the host admi
 templates. Changing any of the approved facts holds for a new decision, so that the
 operator can review the exact plan. An approval
 binds the values in the ceiling, including each network rule and each named Secret or
-Cred binding with its source and uses. The same inclusion check requires the class
+Cred binding with its source and uses. A child must name the same parameter and
+sealed source (`sealed:NAME`) and may use a subset of the approved uses. The host
+reads the value for each start and names a missing value in the refusal.
+The same inclusion check requires the class
 ceiling to contain the template's verified grants. A `Connect`, `Listen`, `UdpBind` or
 `UdpSend` rule is contained when one approved rule of the same kind covers its addresses and
 ports, and it is `public` where that rule is; any other network rule has to equal an approved

@@ -146,7 +146,16 @@ app.new("sites", [
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
-A member published with `app.publish` can hold `Dir`, `ReadOnlyDir`, `InstalledDir`, `Net`, `Env`, `Cores`, `Clock`, `Random`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Tasks`, `Args`, `Compiler`, `Seed`, `Telemetry` and `Handover`. Packing the App refuses any other grant and names it: `KEY publishes the member SELECTOR, whose grant Secret a published Place cannot hold`.
+A child class can grant a vault secret or credential to bundled code, a member named by `app.publication` or code the hub publishes while running. The package manifest and `app.grants` use the same grant declarations. For example, a configuration without a package can declare both bindings.
+
+```hirsel
+app.grants(site, [
+    "Secret(parameter: \"pin\", source: Sealed(\"site_pin\"), policy: \"mac kdf\")",
+    "Cred(parameter: \"login\", source: \"sealed:site_login\", policy: \"kdf\")",
+])
+```
+
+The operator approves each parameter, vault name and set of uses with the App. A child can omit a grant or request fewer uses for the same parameter and source. Every child of the class shares the named secret. **Whoever can publish code into the class can run code that reads the secret.** The host resolves the name from its vault at each start and refuses a missing name before starting the child. The App and its publication carry only the binding.
 
 A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
 

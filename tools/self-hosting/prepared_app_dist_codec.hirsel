@@ -726,6 +726,7 @@ fn publication_grants(
     owner: AppPackage,
     effective: List[String],
 ) -> Result[List[String], String] {
+    let mut from_manifest = false
     let mut grants: List[String] = []
     let mut names: List[String] = []
     for text in effective {
@@ -776,15 +777,16 @@ fn publication_grants(
                 )
                     | None => None,
             },
-            // Nothing gives a published Place the source of a `Secret` or a `Cred`.
-            app_grants.Secret(..)
-                | app_grants.Cred(..)
-                | app_grants.Directory(
-                    app_grants.DirView(..)
-                        | app_grants.ReadOnlyDirView(..)
-                        | app_grants.InstalledDirView(..)
-                        | app_grants.ScopedDir(..),
-                )
+            app_grants.Secret(..) | app_grants.Cred(..) => {
+                from_manifest = true
+                continue
+            },
+            app_grants.Directory(
+                app_grants.DirView(..)
+                    | app_grants.ReadOnlyDirView(..)
+                    | app_grants.InstalledDirView(..)
+                    | app_grants.ScopedDir(..),
+            )
                 | app_grants.Exec(..)
                 | app_grants.HostExec
                 | app_grants.Foreign(..)
@@ -799,6 +801,14 @@ fn publication_grants(
             return Error("duplicate publication grant")
         }
         list.push(mut grants, take line)
+    }
+    if from_manifest {
+        if effective != owner.grants {
+            return Error("the publication does not bind every declared grant")
+        }
+        // The build reads the manifest. Restating individual fields would lose which use
+        // belongs to which named source when more than one secret has the same use.
+        return Ok([])
     }
     if !list.is_empty(names) {
         let mut joined = "Env="
@@ -937,11 +947,8 @@ fn dist_metadata(
         if child.kind != std.app.Publication {
             continue
         }
-        let ceiling = if string.is_empty(child.package) {
-            let Some(direct) = map.get(plan.checked.creation_ceilings, child.key) else {
-                return Error("missing configuration ceiling")
-            }
-            clone(direct)
+        let ceiling = if let Some(checked) = map.get(plan.checked.creation_ceilings, child.key) {
+            clone(checked)
         } else if let Some(grants) = map.get(ceiling_grants, child.package) {
             clone(grants)
         } else {
@@ -1042,23 +1049,23 @@ pub type DevApp {
 fn app_sealed(
     rows: List[std.app.Fact],
     selected: List[String],
-    packages: Map[String, AppPackage],
+    grants: Map[String, List[app_grants.ResolvedGrant]],
 ) -> (List[secret_status.Binding], bool) {
     let mut required: List[secret_status.Binding] = []
     let mut place = false
     for r in rows {
-        let (member, selector) = if r.kind == std.app.Create {
-            (clone(r.peer), clone(r.selector))
+        let member = if r.kind == std.app.Create {
+            clone(r.peer)
         } else if app_member_kind(r.kind) {
-            (clone(r.key), clone(r.package))
+            clone(r.key)
         } else {
             continue
         }
         if (r.kind == std.app.Host || r.kind == std.app.Local) && list.contains(selected, r.key) {
             place = true
         }
-        if let Some(package) = map.get(packages, selector) {
-            bind_sealed(package.resolved, member, mut required)
+        if let Some(resolved) = map.get(grants, member) {
+            bind_sealed(resolved, member, mut required)
         }
     }
     (take required, place)
@@ -1455,7 +1462,7 @@ fn dev_app(
             ),
         )
     }
-    let (required, _) = app_sealed(plan.rows, plan.checked.selected, plan.packages)
+    let (required, _) = app_sealed(plan.rows, plan.checked.selected, plan.checked.grants)
     let workspace = view plan.checked.workspace
     let mut inputs: List[
         (String, Bytes),
@@ -2283,31 +2290,19 @@ fn lower_resolved_ceiling(
                 ),
             )
         },
-        app_grants.Secret(..) => {
-            let mut vals: List[String] = []
-            for (_, v) in app_grants.row_fields(grant.detail) {
-                list.push(mut vals, clone(v))
+        app_grants.Secret(..) | app_grants.Cred(..) => {
+            let (parameter, source, uses) = app_grants.vault_binding(grant)?
+            let kind = if let app_grants.Secret(..) = view grant.detail {
+                release_input.CeilingSecret
+            } else {
+                release_input.CeilingCred
             }
             list.push(
                 mut other,
                 release_input.CeilingBinding(
-                    kind: release_input.CeilingSecret,
-                    parameter: clone(grant.parameter),
-                    values: take vals,
-                ),
-            )
-        },
-        app_grants.Cred(..) => {
-            let mut vals: List[String] = []
-            for (_, v) in app_grants.row_fields(grant.detail) {
-                list.push(mut vals, clone(v))
-            }
-            list.push(
-                mut other,
-                release_input.CeilingBinding(
-                    kind: release_input.CeilingCred,
-                    parameter: clone(grant.parameter),
-                    values: take vals,
+                    kind,
+                    parameter: Some(take parameter),
+                    values: [take source, take uses],
                 ),
             )
         },
@@ -2492,26 +2487,6 @@ fn lower_package_ceiling(
             ) if !skipped_store => {
                 skipped_store = true
             },
-            app_grants.Secret(policy, ..) => {
-                list.push(
-                    mut other,
-                    release_input.CeilingBinding(
-                        kind: release_input.CeilingSecret,
-                        parameter: Some(option.unwrap_or(clone(grant.parameter), "")),
-                        values: [option.unwrap_or(clone(policy), "")],
-                    ),
-                )
-            },
-            app_grants.Cred(policy, ..) => {
-                list.push(
-                    mut other,
-                    release_input.CeilingBinding(
-                        kind: release_input.CeilingCred,
-                        parameter: Some(option.unwrap_or(clone(grant.parameter), "")),
-                        values: [option.unwrap_or(clone(policy), "")],
-                    ),
-                )
-            },
             app_grants.Directory(
                 app_grants.Dir(
                     path: _,
@@ -2545,8 +2520,7 @@ fn lower_ceiling_strings(
     let mut other: List[release_input.CeilingBinding] = []
     let mut cores: Option[u32] = None
     for raw in grants {
-        let (doc, item) = grant_document(raw) ?=> |_| "cannot parse ceiling grant \(raw)"
-        for resolved in app_grants.read_grant(doc, item, 0u32)? {
+        for resolved in app_grants.read_declaration(raw, 0u32)? {
             lower_resolved_ceiling(resolved, mut other, mut cores)?
         }
     }
