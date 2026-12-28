@@ -1,69 +1,19 @@
-type PlanBytes: codec {
-    allowance: u64,
-    image: u64,
-    shared_text: u64,
-    private_data: u64,
-    private_plan: u64,
-}
+// Starts asked for beyond the first that waits.
+const BEYOND: u64 = 8
 
-// Two CheckedPlan words, then the first six fields of the versioned PlanHead.
-// Read only sizes from the sealed descriptor. No payload or launch arguments.
-fn image_bytes(h: Host, m: Memory) -> Result[PlanBytes, String] waits {
-    for p in m.processes {
-        if p.name != "host-run" {
-            continue
-        }
-        let (
-            _,
-            take fd,
-        ) = command(
-            h,
-            "/usr/bin/find",
-            ["/proc/\(p.pid)/fd", "-lname", "/memfd:pack-check*", "-print", "-quit"],
-        )?
-        if fd != "" {
-            let (
-                _,
-                take header,
-            ) = command(
-                h,
-                "/usr/bin/od",
-                ["-An", "-tu8", "-w8", "-N64", "-v", string.from(string.trim_ascii(fd))],
-            )?
-            let mut fields: List[u64] = []
-            let mut at = 0u64
-            while let Some((line, next)) = string.next_line(header, at) {
-                at = next
-                list.push(mut fields, number(line)?)
-            }
-            if list.len(fields) != 8
-                || fields[2] != 2
-                || fields[0] != fields[4]
-                || fields[0] == 0
-                || fields[1] < fields[7] + 208 {
-                return Error("unexpected packed plan header")
-            }
-            return Ok(PlanBytes(
-                allowance: fields[0],
-                image: fields[1],
-                shared_text: fields[6],
-                private_data: fields[7],
-                private_plan: fields[1] - fields[7],
-            ))
-        }
-    }
-    Error("missing packed launch plan")
-}
+// n_place in actor/hirsel.hdata.
+const ALLOWANCE: u64 = 1048576
 
 fn capacity(
     h: Host,
     c: Client,
+    t: Tasks,
     hub: String,
     actor: String,
     row: String,
 ) -> Result[(), String] waits {
     let mut attempted = plan([])
-    let outcome = climb(h, c, hub, actor, mut attempted)
+    let outcome = climb(h, c, t, hub, actor, mut attempted)
     if let Error(take why) = take outcome {
         let totals = plan(levels_for(row))
         let fields = evidence(h, row, totals, 0, false, false, false)
@@ -73,17 +23,35 @@ fn capacity(
     Ok(())
 }
 
+// What the host asks for one Place beside its allowance, from the launcher's line about a start
+// that waits.
+fn beside(h: Host) -> Result[u64, String] waits {
+    let text = load(h.root, "host.log")?
+    let mark = ", asked: "
+    let Some(at) = string.find(text, 0, mark) else {
+        return Error("no start waits for memory")
+    }
+    let from = at + string.byte_len(mark)
+    let Some(end) = string.find(text, from, ")") else {
+        return Error("bad memory line")
+    }
+    Ok(number(string.from(string.slice(text, from, end)))? - ALLOWANCE)
+}
+
+// Opens Places one by one until a start is held back. Their sessions stay open.
 fn climb(
     h: Host,
     c: Client,
+    t: Tasks,
     hub: String,
     actor: String,
     mut totals: Totals,
 ) -> Result[(), String] waits {
     deploy(h, hub, actor)?
     let mut keys: List[String] = []
-    let mut bytes_in_plan: Option[PlanBytes] = None
     let mut sessions: List[std.wsock.Connected] = []
+    let mut worker = 0u64
+    let mut first = 0u64
     for i in 0u64 .. 128u64 {
         totals.planned += 1
         let mut r = visit(clone(c), i, 0, 1, host.mono_ns(c.clk))
@@ -91,8 +59,8 @@ fn climb(
         totals.sent += r.sent
         totals.acknowledged += r.acknowledged
         totals.late += r.late
-        if r.opened == 0 {
-            totals.admission_errors += 1
+        if r.opened == 0 && i != 0 {
+            return beyond(h, c, t, keys, worker, first, mut totals)
         }
         if r.problem != "" || r.late != 0 || r.acknowledged != 1 {
             totals.errors += 1
@@ -101,23 +69,88 @@ fn climb(
         list.push(mut sessions, option.unwrap(replace(mut r.socket, None)))
         list.push(mut keys, clone(r.key))
         let point = sample(h, "pool", keys, i + 1, false)?
-        let m = view point.memory
-        if point.count.active != i + 1 || m.pool_limit != 134217728 {
+        if point.count.active != i + 1 || point.memory.pool_limit != 134217728 {
             return Error("pool census")
         }
         if i == 0 {
-            bytes_in_plan = Some(image_bytes(h, m)?)
-        }
-        let held = m.pool_current - m.pool_file
-        let info = option.unwrap(bytes_in_plan)
-        let next = held + info.image + info.allowance
-        if next > m.pool_limit {
-            let n = i + 1
-            let result1 = "{\"limit\":\(m.pool_limit),\"held\":\(held),\"bytes\":\(as_json(info)),\"next\":\(next),\"places\":\(n),\"calls\":\(as_json(totals)),\"stop\":\"memory\"}"
-            std.file.replace(h.root, "pool.json", string.as_bytes(result1))
-                ?=> |_| "cannot save pool census"
-            return Ok(())
+            worker = pool_worker(point.memory)?
+            first = point.memory.pool_current - point.memory.pool_file
         }
     }
     Error("did not exhaust pool")
+}
+
+fn pool_worker(m: Memory) -> Result[u64, String] {
+    for p in m.processes {
+        if p.name == "pack-worker" {
+            return Ok(p.pid)
+        }
+    }
+    Error("missing packed worker")
+}
+
+// One start has had no answer. Asks for more at once: each must wait, and the worker must keep
+// every Place it holds. The first may still open once the pool's use has settled.
+fn beyond(
+    h: Host,
+    c: Client,
+    t: Tasks,
+    keys: List[String],
+    worker: u64,
+    first: u64,
+    mut totals: Totals,
+) -> Result[(), String] waits {
+    let open = list.len(keys)
+    let mut jobs: List[Task[Receipt]] = []
+    for n in 1u64 .. BEYOND + 1 {
+        totals.planned += 1
+        list.push(
+            mut jobs,
+            task.spawn(t, bytes 16777216, clone(c), open + n, 0, 1, host.mono_ns(c.clk), visit),
+        )
+    }
+    let mut opened = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        let r = task.join(take job) ?=> |_| "client task failed"
+        opened += r.opened
+    }
+    totals.opened += opened
+    let seen = report(h)?
+    let mut waiting = 0u64
+    let mut places = 0u64
+    for (name, state) in seen {
+        if name == "hub" {
+            continue
+        }
+        if state == "Starting" {
+            waiting += 1
+        } else if state == "Serving" {
+            places += 1
+        }
+    }
+    for key in keys {
+        if map.get(seen, key) != Some("Serving") {
+            return Error("the pool lost \(key) with \(open) Places")
+        }
+    }
+    let m = memory(h)?
+    if opened != 0
+        || waiting + places != open + 1 + BEYOND
+        || waiting < BEYOND
+        || pool_worker(m)? != worker {
+        return Error("\(opened) of \(BEYOND) later starts opened and \(waiting) wait")
+    }
+    let held = m.pool_current - m.pool_file
+    // An idle Place that costs more than the host asks for could end its pool.
+    let grown = (held - first) / (places - 1)
+    let room = beside(h)?
+    if grown > room {
+        return Error(
+            "a Place takes \(grown) bytes, but the host asks for \(room) beside its allowance",
+        )
+    }
+    let result1 = "{\"limit\":\(m.pool_limit),\"held\":\(held),\"places\":\(places),\"per_place\":\(grown),\"beside\":\(room),\"waiting\":\(waiting),\"calls\":\(as_json(totals)),\"stop\":\"waiting\"}"
+    std.file.replace(h.root, "pool.json", string.as_bytes(result1))
+        ?=> |_| "cannot save pool census"
+    Ok(())
 }

@@ -4727,10 +4727,12 @@ OLD leaves the worker idle, and it is ended when NEW asks for another limit.
 **Room in a pool.** The launcher holds a packed start while its pool has no room for it. The first
 Place of an empty pool starts at once. For any other, the launcher asks host-run for the pool's
 limit and use, and the start goes ahead when `use + allowances + asked` is at most the limit.
-`asked` is the Place's memory allowance (`n_place`), and `allowances` is that of the pool's starts
-which have not reported `PlaceOpened`. `use` is what the kernel can't take back, `memory.current`
-without the file pages of `memory.stat`, plus the plan and data of one start (on Linux code text
-is mapped straight from the image file as file pages and is not copied into the pool). Held starts
+`asked` is what the Place needs: its memory allowance (`n_place`), and beside it the plan and data
+of its image and the memory the worker and the kernel take for any Place, which host-run states with
+each answer. `allowances` is the same sum for the pool's starts which have not reported
+`PlaceOpened`. `use` is what the kernel can't take back, `memory.current` without the file pages of
+`memory.stat`. On Linux code text is mapped straight from the image file as file pages and is not
+copied into the pool. So idle Places alone don't end their pool. Held starts
 go in the order they arrived. The launcher asks again when a Place of
 the pool opens or ends or another start arrives, never on a timer. A held start
 stays `Starting`: its callers wait until their own deadline, as for any start in the launcher's

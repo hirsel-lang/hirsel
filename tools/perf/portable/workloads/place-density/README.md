@@ -75,14 +75,14 @@ files. The cgroup charges pages to their owner and also counts kernel memory and
 unmapped cache. Compare the sum of Pss_Anon with anon at the same cut.
 
 The separate 128 MiB probe climbs one correct write at a time. Its clients and
-counters are kept in `pool.calls` separately from the fixed-size row. It stops
-before the next
-admission would exceed the limit. The calculation uses memory.current less
-active_file and inactive_file, one additional checked launch image and the
-child's 1 MiB allowance. The image length comes from the launcher's pack-check
-descriptor. The first two words give the allowance and plan size. The version
-2 plan header records the shared text length mapped from the image file
-separately from the private data and retained plan carried in the descriptor.
+counters are kept in `pool.calls` separately from the fixed-size row. The first
+start without an answer in 10 s ends the climb. The probe then asks for eight
+more Places at once. Each must wait as `Starting`, and the same worker must
+still serve every Place that was open. The first may open late, when the pool's use has settled. `pool.places` is the number it holds and
+`pool.held` its memory.current less active_file and inactive_file. `pool.per_place` is
+what one more idle Place added to it. The probe fails when that is more than `pool.beside`,
+which the host asks for beside `n_place`; then raise `slot_memory` in
+`runtime/hirsel-serving-linux/packed.hirsel`.
 `regions.txt` groups the largest active worker's mappings by backing, mode and
 size. Its per-mapping PSS figures lose more precision to rounding than the
 rollup used for the fits. The independent 4 GiB class supplies
