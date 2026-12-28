@@ -253,13 +253,13 @@ receive slot can hold a coalesced datagram and does not determine this ceiling.
 After handshake confirmation and path validation, `poll` may send one probe at a time,
 subject to pacing and congestion credit for its full size. The probe is a padded 1-RTT
 PING. The first probe tests the ceiling. An ACK raises the validated size.
-[`place.quic.pmtu_probes`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L17)
+[`place.quic.pmtu_probes`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/mtu.hirsel#L17)
 losses at a size rule out that size and larger ones. Subsequent probes bisect the
 remaining interval to byte precision. Probe loss neither reduces the congestion window
 nor starts a persistent congestion period (RFC 9000 §14.4).
 
 Below the ceiling, a converged search reports a wake after
-[`place.quic.reprobe_ns`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L18) through `poll`. Expiry
+[`place.quic.reprobe_ns`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/mtu.hirsel#L18) through `poll`. Expiry
 reopens the search above the validated size. At the ceiling the timer stops. A new peer IP
 address or persistent congestion above the base returns the MTU to base and restarts
 discovery. A change of port alone keeps the validated size. Frame space is the validated size less the header and AEAD tag. For 1-RTT,
@@ -304,7 +304,7 @@ Each holder keeps its backing alive and pays the charge in QUIC-9.
 `priority` sets stream priority. Streams and DATAGRAMs compete on
 `(urgency, order, then_high, then, turn)`, lexicographically lowest first. Urgency
 ranges from 0 to 7 and `then_high` from 0 to 1. An invalid value returns `Config`.
-[`place.quic.stream_tie_order`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L16)
+[`place.quic.stream_tie_order`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/mtu.hirsel#L16)
 selects how streams tied on every priority field share the current packet.
 [MOQ-5](moq.md) defines the MoQ mapping.
 
@@ -479,12 +479,12 @@ the empty reliable-reset parameter (QUIC-5). A nonempty value gives `TRANSPORT_P
 ## QUIC-4: Connections, CIDs and address validation
 
 Use `read_cid_settings` and `bind_cids` to configure the endpoint at open.
-[`place.quic.cid_len`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/admission.hirsel#L5) selects the length of
+[`place.quic.cid_len`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/admission.hirsel#L5) selects the length of
 its local CIDs. Octets 1 and 2 hold the big-endian NET-16 routing member. Each member
 owns its connections in its own unit. The endpoint uses neither encrypted load-balancer
 CIDs nor multipath. The client's
 first Initial uses a separately drawn eight-byte destination CID (RFC 9000 §7.2).
-[`place.quic.active_cids`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L350) sets both the
+[`place.quic.active_cids`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L351) sets both the
 advertised limit and the local issuance target. Each end issues up to the smaller of
 its target and the peer's limit after handshake confirmation. The closed retirement
 allowance is twice the validated local limit, as recommended by RFC 9000 §5.1.2.
@@ -520,8 +520,23 @@ The endpoint sends at most one short-header reset per datagram. For `n ≤ 43` t
 On an unvalidated server path the RFC 9000 §8.1 amplification budget counts UDP bytes
 per path, including padding and coalesced packets. QUIC-1 defines when sends count. For passive
 rebinding a non-probing packet from a new address starts PATH_CHALLENGE. Data waits for
-PATH_RESPONSE, and the budget applies to the new path until then. Congestion state resets unless only the port changed (§§9.3–9.4). The
-client keeps its path. Active migration and `preferred_address` are unsupported.
+PATH_RESPONSE, and the budget applies to the new path until then. Congestion state resets unless only the port changed (§§9.3–9.4). A
+client never moves to another local address on its own.
+
+A server offers a second address of its own with `set_preferred_address`, called before it
+accepts connections. The offer is `preferred_address` in its transport parameters and is off
+by default. The second address has its own UDP socket. `drive_listeners` serves both sockets.
+A caller with its own loop passes that socket's datagrams to `receive_preferred` and asks
+`preferred_sources` which socket sends each staged datagram.
+
+A client takes the address of the offer that has the IP version it already uses. It starts to
+validate that address once the handshake is confirmed and the server has acknowledged a spare
+client CID, since the server needs an unused one to answer from there (RFC 9000 §§5.1.1 and
+9.6). A client with no spare CID to give stays on the original address. Stream data uses the
+original address until PATH_RESPONSE arrives. The client then moves, with fresh congestion
+state and the base MTU, and stays where it is if no answer comes in time. The server
+validates the client's address from the second socket as well. It moves after that answer and
+a non-probing packet that the client sent to the second address.
 
 A Retry token encodes `type ‖ salt ‖ sealed`, with type octet `0x01` and a fresh
 16-byte salt from `Random`. An Initial with any other token type counts as tokenless.
@@ -530,9 +545,9 @@ The server derives a 32-byte key with HKDF-SHA256 from `token_key`, the salt and
 with ChaCha20-Poly1305 and a zero nonce. The AAD is `type ‖ salt ‖ address ‖ Retry SCID`.
 The server checks the binding using the presenting Initial's source IP and port and its
 DCID. A failed binding or an age past
-[`place.quic.retry_life`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L15) invalidates
+[`place.quic.retry_life`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L15) invalidates
 the token. The endpoint binds that lifetime and
-[`place.quic.retry_policy`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L19) when
+[`place.quic.retry_policy`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L19) when
 it opens. Use `read_retry_settings` and `bind_retry` to configure them through a
 typed `quic.RetrySettings` document. Members that validate the same tokens use
 the same lifetime and token key.
@@ -561,7 +576,7 @@ Receive credit bounds buffered bytes by `initial_max_stream_data` per stream and
 `initial_max_data` per connection. Application reads advance credit, at the credit
 update threshold. Unread data that a peer reset discards also returns its connection
 credit. A frame that would exceed
-[`place.quic.max_gaps`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/admission.hirsel#L61) disjoint out-of-order ranges is
+[`place.quic.max_gaps`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/admission.hirsel#L61) disjoint out-of-order ranges is
 dropped without an ACK, so the sender can retransmit.
 
 `send_bytes` bounds queued and unacknowledged data across the connection's streams. The
@@ -602,12 +617,12 @@ sends at most 10 packets at once (RFC 9002 §7.7): a new or idle one, one on a l
 or a path that has met congestion, and BBRv2. The congestion window bounds every burst.
 
 Initial and Handshake acknowledge immediately. Application
-[`ack_every`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L25) (default 1) sets how many
+[`ack_every`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L25) (default 1) sets how many
 ack-eliciting packets make an ACK due at the next `poll` (RFC 9000 §§13.2.1–13.2.2).
-The endpoint advertises its local [`max_ack_delay`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L26)
+The endpoint advertises its local [`max_ack_delay`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L26)
 and schedules a wake for the first packet's deadline. Reordering and CE can make an
 ACK immediate. It forgets the oldest received range when a new one would exceed
-[`place.quic.ack_ranges`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/connection.hirsel#L27) and bounds the ranges
+[`place.quic.ack_ranges`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/connection.hirsel#L27) and bounds the ranges
 it advertises by the same limit (RFC 9000 §13.2.3). NET-16 supplies received ECN marks. ACK_ECN
 validates the path under RFC 9000 §13.4.2. A validated CE increase elicits the loss
 response at most once per RTT. The endpoint does not implement L4S.
@@ -637,7 +652,7 @@ Its frame size is one type byte plus the length varint plus `framed_len`. Exceed
 the peer's limit or the frame space of one empty 1-RTT packet (QUIC-1) gives
 `TooLarge(n)` with `n = framed_len` and sends nothing. Exceeding `send_bytes` gives
 `Limit`. The first poll sets the datagram deadline from
-[`place.quic.datagram_expiry`](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/mtu.hirsel#L15).
+[`place.quic.datagram_expiry`](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/mtu.hirsel#L15).
 An expired datagram still uncommitted to UDP is dropped and counted as
 `DatagramLate`. QUIC-9 defines its charge.
 
@@ -791,8 +806,8 @@ without debiting the new grant.
 
 ## Laws
 
-- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/hirsel.hdata)
-- [QUIC interoperability runner](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/interop.py)
+- [QUIC law declarations](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/hirsel.hdata)
+- [QUIC interoperability runner](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/interop.py)
 - Release gate (QUIC-10): `release_gate_holds_stream_packets` in
-  [the stream laws](https://github.com/hirsel-lang/quic/blob/eff1495de0e14fb9f822251b9592859f47ebd9ff/stream_laws.hirsel) holds new and
+  [the stream laws](https://github.com/hirsel-lang/quic/blob/e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2/stream_laws.hirsel) holds new and
   retransmitted stream data behind a closed gate and bounds each release by its grant.
