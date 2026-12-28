@@ -4936,7 +4936,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
   the host, with the Clean report of RUNNER-SPEC §14.4 when the child sends one.
 
   Helper limits: the launcher kills a Describe, Preview or Prepare that makes no progress
-  for `stall_ms`, the host's `admission_ms` as the last assembly gave it. Describe and
+  for `stall_ms`, the host's `admission_ms` sent in `Hello` at each session opening. Describe and
   Preview answer once, so for them that is their whole time. A Prepare also makes progress
   by writing its export or by taking the orders of a row migration, so a long copy of a large
   Store runs on. The launcher then reports the helper as refused, with the reason, before its
