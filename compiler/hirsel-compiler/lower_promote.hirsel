@@ -687,21 +687,25 @@ fn pr_literal_test(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.CompareOp, ir.I
     None
 }
 
-fn pr_test_of(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.EdgeId, ir.EdgeId)] {
-    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
-        return None
-    }
-    if y == n {
-        return None
+// The parameter of its own block that a test alone decides on.
+fn pr_test_of(b: ir.Body, t: u64) -> Option[ir.ValueId] {
+    let c = match b.blocks[t].term {
+        ir.Branch(condition: c, yes: y, no: n) => if y == n {
+            return None
+        } else {
+            c
+        },
+        ir.Switch(value: c, ..) => c,
+        ir.Jump(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => return None,
     }
     if b.blocks[t].insts.len != 0 {
         let (p, _, _, _) = pr_literal_test(b, t)?
-        return Some((p, y, n))
+        return Some(p)
     }
     if pr_param_index(b, t, c) == PR_NONE {
         return None
     }
-    Some((c, y, n))
+    Some(c)
 }
 
 fn pr_tested_arg(b: ir.Body, source: u64, edge: u64, arg: ir.ValueId) -> Option[bool] {
@@ -827,8 +831,9 @@ fn pr_clear_tests(mut w: ir.Body, f: PrFlow) -> bool {
     true
 }
 
-// Where only the blocks under one successor of a test read a parameter of its block, that
-// successor takes the parameter from the edge, so that threading can go past the test.
+// Where only blocks under the successors of a test read a parameter of its block, each of those
+// successors takes the parameter from its edge, so that threading can go past the test. The
+// variants of a sum share their payload words, so more than one successor may read the same one.
 fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
     let mut consts: List[bool] = []
     let mut decided: List[u64] = []
@@ -841,7 +846,7 @@ fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
         if edge.args.len == 0 || f.src[e] == PR_NONE || edge.args.len != ps.len {
             continue
         }
-        let Some((c, _, _)) = pr_test_of(w, t) else {
+        let Some(c) = pr_test_of(w, t) else {
             continue
         }
         if list.is_empty(taken) {
@@ -918,102 +923,133 @@ fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
             k += 1
         }
     }
-    let idom = view f.idom
+    let mut ways: List[u64] = ir.empty_list()
+    let mut names: List[u64] = ir.empty_list()
     for t in decided {
-        let Some((c, y, n)) = pr_test_of(w, t) else {
+        if pr_test_of(w, t) == None {
             continue
         }
-        let sides = [y, n]
+        ir.clear(mut ways)
+        rw_term_edges(w, t, mut ways)
+        if list.len(ways) > 16 {
+            continue
+        }
         let params = w.blocks[t].params
         for i in int.widen(params.start) .. ir.end(params) {
             let p = w.pool[i]
-            let at = row[ir.value_name(p)]
+            let at = if ir.value_name(p) < list.len(row) {
+                row[ir.value_name(p)]
+            } else {
+                PR_NONE
+            }
             if at == PR_NONE {
                 continue
             }
-            let mut to = PR_NONE
-            let mut one = true
+            // Each block past the test that reads p, and the way out of the test it is under.
+            let mut under: List[(u64, u64)] = ir.empty_list()
+            let mut all = true
             for u in readers[at] {
-                if u == t {
+                if u == t || !list.is_empty(under) && under[list.len(under) - 1].0 == u {
                     continue
                 }
-                let mut side = PR_NONE
-                for k in 0u64 .. 2 {
-                    let s: u64 = int.widen(w.edges[int.widen(sides[k].id)].target.id)
-                    if f.reach[u]
-                        && list.len(f.preds[s]) == 1
-                        && !f.exc[s]
-                        && pr_dominates(idom, s, u) {
-                        side = k
-                    }
+                let Some(e) = pr_way_to(w, f, ways, t, u) else {
+                    all = false
+                    break
                 }
-                one = one && side != PR_NONE && (to == PR_NONE || to == side)
-                to = side
+                ir.push(mut under, (u, e))
             }
-            if to == PR_NONE || !one {
+            if !all || list.is_empty(under) {
                 continue
             }
             let own = ir.ValueId(id: w.values)
             w.values += 1
             w.pool[i] = own
-            for side in sides {
-                let e: u64 = int.widen(side.id)
-                let old = w.edges[e].args
-                let args = pr_append(mut w, old, None)
-                w.edges[e].args = args
-                for k in int.widen(w.edges[e].args.start) .. ir.end(w.edges[e].args) {
-                    if w.pool[k] == p {
-                        w.pool[k] = own
+            pr_rename_in(mut w, mut names, t, p, own)
+            // The first of them keeps the name.
+            let mut first = true
+            for e in ways {
+                let mut kept: List[u64] = ir.empty_list()
+                for (u, way) in under {
+                    if way == e {
+                        ir.push(mut kept, u)
                     }
                 }
-            }
-            if c == p {
-                if w.blocks[t].insts.len == 0 {
-                    w.blocks[t].term = ir.Branch(condition: own, yes: y, no: n)
+                if list.is_empty(kept) {
+                    continue
+                }
+                let name = if first {
+                    p
                 } else {
-                    let k = ir.end(w.blocks[t].insts) - 1
-                    let ir.Compare(op: op, ty: ty, result: r, left: l, right: x) = w.insts[k] else {
-                        fail("missing parameter comparison")
-                    }
-                    w.insts[k] = ir.Compare(
-                        op: op,
-                        ty: ty,
-                        result: r,
-                        left: if l == p {
-                            own
-                        } else {
-                            l
-                        },
-                        right: if x == p {
-                            own
-                        } else {
-                            x
-                        },
-                    )
+                    w.values += 1
+                    ir.ValueId(id: w.values - 1)
                 }
+                let old = w.edges[e].args
+                let args = pr_append(mut w, old, Some(own))
+                w.edges[e].args = args
+                let s: u64 = int.widen(w.edges[e].target.id)
+                let old = w.blocks[s].params
+                let params = pr_append(mut w, old, Some(name))
+                w.blocks[s].params = params
+                if first {
+                    readers[at] = take kept
+                } else {
+                    for u in kept {
+                        pr_rename_in(mut w, mut names, u, p, name)
+                    }
+                    while list.len(row) <= ir.value_name(name) {
+                        ir.push(mut row, PR_NONE)
+                    }
+                    row[ir.value_name(name)] = list.len(readers)
+                    ir.push(mut readers, take kept)
+                }
+                first = false
             }
-            let e: u64 = int.widen(sides[to].id)
-            let s: u64 = int.widen(w.edges[e].target.id)
-            let old = w.edges[e].args
-            let args = pr_append(mut w, old, Some(own))
-            w.edges[e].args = args
-            let old = w.blocks[s].params
-            let params = pr_append(mut w, old, Some(p))
-            w.blocks[s].params = params
-            readers[at] = pr_without(readers[at], t)
         }
     }
     uses = pr_uses(w)
 }
 
-fn pr_without(xs: List[u64], gone: u64) -> List[u64] {
-    let mut out: List[u64] = ir.empty_list()
-    for x in xs {
-        if x != gone {
-            ir.push(mut out, x)
+// The edge of `ways`, those out of `t`, that every path to `u` takes last out of `t`.
+fn pr_way_to(w: ir.Body, f: PrFlow, ways: List[u64], t: u64, u: u64) -> Option[u64] {
+    if !f.reach[u] {
+        return None
+    }
+    let mut s = u
+    while s != 0 && f.idom[s] != t {
+        s = f.idom[s]
+    }
+    if s == 0 || f.exc[s] || list.len(f.preds[s]) != 1 {
+        return None
+    }
+    for e in ways {
+        if int.widen::[u32, u64](w.edges[e].target.id) == s {
+            return Some(e)
         }
     }
-    out
+    None
+}
+
+// Reads `own` for `p` in block `t`. `names` is left empty of renames.
+fn pr_rename_in(mut w: ir.Body, mut names: List[u64], t: u64, p: ir.ValueId, own: ir.ValueId) {
+    let at = ir.value_name(p)
+    while list.len(names) <= at {
+        ir.push(mut names, PR_NONE)
+    }
+    names[at] = ir.value_name(own)
+    let mut read: List[u64] = ir.empty_list()
+    let mut made: List[u64] = ir.empty_list()
+    for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+        ir.clear(mut read)
+        ir.clear(mut made)
+        let inst = w.insts[k]
+        ir.operands(w, inst, mut read, mut made)
+        if list.contains(read, at) {
+            let renamed = remap_inst(mut w, names, inst)
+            w.insts[k] = renamed
+        }
+    }
+    remap_term(mut w, names, t)
+    names[at] = PR_NONE
 }
 
 // A copy of the pool's range `r` with `more` after it.
@@ -1140,24 +1176,28 @@ fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
             } else {
                 match blk.term {
                     ir.Branch(condition: c, ..) | ir.Switch(value: c, ..) => c,
-                    ir.Jump(out) if blk.params.len == 1 => {
+                    ir.Jump(out) => {
                         let after = w.edges[int.widen(out.id)]
-                        if after.args.len != 1
-                            || pr_literal_test(w, int.widen(after.target.id)) == None {
+                        let to: u64 = int.widen(after.target.id)
+                        if after.args.len != w.blocks[to].params.len {
                             break
                         }
-                        let arg = w.pool[int.widen(edge.args.start)]
+                        let Some(tested) = pr_test_of(w, to) else {
+                            break
+                        }
+                        let v = w.pool[int.widen(after.args.start) + pr_param_index(w, to, tested)]
+                        let at = pr_param_index(w, t, v)
+                        if at == PR_NONE {
+                            break
+                        }
+                        let arg = w.pool[int.widen(edge.args.start) + at]
                         if ir.map_get(consts, arg.id) == None {
                             break
                         }
                         decision = Some(out)
-                        w.pool[int.widen(after.args.start)]
+                        v
                     }
-                    ir.Jump(..)
-                        | ir.Raise(..)
-                        | ir.Return(..)
-                        | ir.Propagate
-                        | ir.Unreachable => break,
+                    ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => break,
                 }
             }
             let i = pr_param_index(w, t, c)

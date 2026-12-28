@@ -893,3 +893,132 @@ fn overwriting_a_record_of_literals_calls_no_release() {
         assert(ran.result != None && (ran.leaked != 0) == owner, "\(fields) of \(values)")
     }
 }
+
+// Every way out of an inlined helper knows its variant, so none may arrive with a literal tag at
+// a block that only tests it.
+@test
+fn a_return_of_an_inlined_helper_goes_straight_to_its_arm() {
+    for (
+        kinds,
+        body,
+        arms,
+    ) in [
+        (
+            "Valid(a: u64, b: u64) | Bad(at: u64, code: u64)",
+            "if n >= 12 { Bad(at: n, code: n) } else if n > 4 { Bad(at: n + 1, code: n) } else { Valid(a: n, b: n * 3) }",
+            "Valid(a, b) => d * 7 + (a ^ (b << 8)), Bad(at, code) => d * 11 + ((at << 16) ^ code)",
+        ),
+        (
+            "Bad(at: u64, code: u64) | Valid(a: u64, b: u64)",
+            "if n >= 12 { return Bad(at: n, code: n) }\n if n > 4 { return Bad(at: n + 1, code: n) }\n Valid(a: n, b: n * 3)",
+            "Valid(a, b) => d * 7 + (a ^ (b << 8)), Bad(at, code) => d * 11 + ((at << 16) ^ code)",
+        ),
+    ] {
+        let source = "type Out = \(kinds)\nfn parse(n: u64) -> Out { \(body) }\nfn main() -> u64 {\n    let mut d = 1u64\n    for i in 0u64 .. 999 {\n        d = match parse(i & 15) { \(arms) } & 0xffffff\n    }\n    d\n}\n"
+        let (m, c, take bodies) = wf_lower(source)
+        let mut bodies = take bodies
+        let at = wf_fn_index(m, "main")
+        let mut work = lower.no_passes()
+        let b = match lower.compiled_body(bodies[at], mut work, still_clock) {
+            Ok(Some(take b)) => b,
+            Ok(None) => fail("nothing threaded"),
+            Error(take e) => fail(lower.rewrite_diagnostic(take e)),
+        }
+        let mut literal: List[u32] = []
+        for inst in view b.insts {
+            if let ir.Const(result: r, ..) = inst {
+                list.push(mut literal, r.id)
+            }
+        }
+        for e in view b.edges {
+            let blk = b.blocks[int.widen(e.target.id)]
+            let mut tested: List[ir.ValueId] = []
+            if let ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) = blk.term {
+                list.push(mut tested, v)
+                for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+                    if let ir.Compare(op: ir.Eq | ir.Ne, left: x, right: y, ..) = b.insts[i] {
+                        list.push(mut tested, x)
+                        list.push(mut tested, y)
+                    }
+                }
+            }
+            for k in 0u64 .. int.widen(blk.params.len) {
+                if list.contains(tested, b.pool[int.widen(blk.params.start) + k]) {
+                    let passed = b.pool[int.widen(e.args.start) + k]
+                    assert(!list.contains(literal, passed.id), "\(kinds)\n\(graph.print(b))")
+                }
+            }
+        }
+        bodies[at] = take b
+        let mut d = 1u64
+        for i in 0u64 .. 999 {
+            let n = i & 15
+            d = if n <= 4 {
+                d * 7 + (n ^ (n * 768))
+            } else {
+                d * 11
+                    + (
+                        (
+                            n
+                                + if n < 12 {
+                                    1
+                                } else {
+                                    0
+                                }
+                        )
+                            * 65536
+                            + n
+                    )
+            }
+                & 0xffffff
+        }
+        assert(rn_start(c, bodies).result == Some([d]), kinds)
+    }
+}
+
+// Each arm must see the payload of its own variant, after what the helper did on the way there,
+// and whatever the other ways would have moved or kept must still be freed once.
+@test
+fn an_inlined_helper_with_many_returns_keeps_its_effects_and_releases() {
+    let code =
+        #|type Out = Text(List[u64]) | Bad(at: u64, code: u64) | Gone
+        #|type Pair = Left(Out) | Right(u64)
+        #|fn parse(mut log: List[u64], n: u64) -> Out {
+        #|    let held: List[u64] = [n, n + 1]
+        #|    list.push(mut log, 1)
+        #|    if n == 0 { return Gone }
+        #|    list.push(mut log, 2)
+        #|    if n == 1 { return Bad(at: list.len(log), code: held[1]) }
+        #|    list.push(mut log, 3)
+        #|    if n == 2 { return Text(held) }
+        #|    Bad(at: n, code: held[0])
+        #|}
+        #|fn outer(mut log: List[u64], n: u64) -> Pair {
+        #|    if n > 3 { return Right(n) }
+        #|    match parse(mut log, n) {
+        #|        Gone => Right(9),
+        #|        Bad(at, code) => Left(Bad(at: at, code: code)),
+        #|        Text(t) => Left(Text(t)),
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut log: List[u64] = []
+        #|    let mut t = 0u64
+        #|    for n in 0u64 .. 5 {
+        #|        let own: List[u64] = [n]
+        #|        t = t * 100 + match outer(mut log, n) {
+        #|            Right(k) => k,
+        #|            Left(Text(x)) => list.len(x) * 10 + x[1],
+        #|            Left(Bad(at, code)) => at * 10 + code,
+        #|            Left(Gone) => 99,
+        #|        } + own[0] - n
+        #|    }
+        #|    let mut order = 0u64
+        #|    for x in log { order = order * 10 + x }
+        #|    t * 1000000000 + order
+        #|}
+        #|
+    // The log is 1, then 1 2, then 1 2 3 twice. n = 0 gives 9; n = 1 finds 3 entries logged and
+    // gives 32; n = 2 gives 2 * 10 + 3; n = 3 gives 33; and n = 4 gives 4.
+    assert(rn_gave(code, 932233304112123123, ""), "a return reached the wrong arm or lost a value")
+}
