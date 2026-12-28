@@ -417,3 +417,29 @@ stop and tests a late stop between queuing and acknowledging a reply.
 Giving the writer a snapshot instead of the live flag failed the late-stop
 assertion. The restored law and both binding and mint checks passed with
 the `79d4c1f7ecd` kit plus `25c02e01cf4`.
+
+## Validating the birth without allocating a key at preparation
+
+In `cfa383625ce`, `prepare_call_worker` discarded the second value from
+`checked_call_worker` (runner-place-call.hirsel 137). That constructed a
+codec buffer and decoded a PlaceKey. Preparation now borrows the birth
+from the source after validating its spelling in `permitted_call_binding`.
+Both permission replies still own their keys. The live checks, including
+the one after minting, run in their original order.
+
+The split-worker probe on kit `156903db9dc` compared plans `cbb336f27ebd`
+and `ec12e8c6e054`, keeping the previous changes in both. All 245,760
+answers matched with zero refusals. Each of the 15 pairs used fewer
+instructions. All-process ranges were below 0.26% of their medians.
+Separate callee probes counted calls to `alloc_small` and `free_small`.
+
+| Per checked call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Callee instruction median | 163,523 | 161,619 | 161,322 | 159,389 |
+| **Inherited instruction median** | **172,429** | **170,508** | **170,312** | **168,377** |
+| Small allocations | 53.00 | 51.00 | 53.80 | 51.77 |
+| Small frees | 40.00 | 38.00 | 40.79 | 38.77 |
+
+Removing the birth check let an invalid caller pass preparation in the
+contention law. Restoring it passed that law, the Front policy, binding
+replacement and post-mint checks on `79d4c1f7ecd` plus `25c02e01cf4`.
