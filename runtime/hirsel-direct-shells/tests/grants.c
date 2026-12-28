@@ -487,6 +487,36 @@ static Word completed(Word ctx, Word task) {
     return value;
 }
 
+static bool stop_on_submit;
+extern Word __real_hirsel_core_reactor_submit(Word, Word, Word, Word, Word, Word, Word);
+Word __wrap_hirsel_core_reactor_submit(Word r, Word token, Word action, Word fd, Word data, Word len, Word aux) {
+    if (stop_on_submit) {
+        stop_on_submit = false;
+        assert(!raise(SIGTERM));
+    }
+    return __real_hirsel_core_reactor_submit(r, token, action, fd, data, len, aux);
+}
+
+static uint8_t stopped(Word ctx, Word *result, Word *input) {
+    Outcome wait = hirsel_core_host_io(ctx, 28, *input, 0, 0, 17);
+    assert(!wait.status && !wait.error);
+    *result = 1;
+    return 0;
+}
+
+static uint8_t stop_during_registration(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    Word a = spawn(ctx, stopped, process);
+    assert(hirsel_core_direct_yield(ctx));
+    // The first task is parked. Interrupt the second between its check and its watch.
+    stop_on_submit = true;
+    Word b = spawn(ctx, stopped, process);
+    assert(hirsel_core_direct_yield(ctx) && !stop_on_submit);
+    assert(completed(ctx, a) == 1 && completed(ctx, b) == 1);
+    return 0;
+}
+
 static uint8_t one_byte(Word ctx, Word *result, Word *input) {
     char byte = 0;
     Word buf[] = {(Word)&byte, 0, 1};
@@ -721,6 +751,8 @@ int main(void) {
     Word rules[11] = {[2] = 0x7f000001, [3] = 32 | (65535UL << 32)};
     Word mask = 14 | (1UL << 9) | (1UL << 8) | (1UL << 19);
     Word input[40] = {1048576, [5] = mask, [7] = (Word)params, [8] = 6, [9] = (Word)rules, [10] = 1};
+    assert(!hirsel_core_os_run(input, 0, stop_during_registration));
+    unchanged();
     for (int i = 0; i < 2; i++) {
         first = i ? SIGTERM : SIGINT;
         assert(!hirsel_core_os_run(input, 0, mixed));

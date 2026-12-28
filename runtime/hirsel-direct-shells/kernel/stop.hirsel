@@ -2,20 +2,38 @@ extern fn sigaction(sig: i32, action: u64, previous: u64) -> i32 noalloc
 extern fn raise(sig: i32) -> i32 noalloc
 extern fn hirsel_core_host_poll(fds: u64, count: u64, millis: u64) -> u64 noalloc
 
-// The handler can interrupt a thread holding any runtime lock. Only touch
-// the already-published process word and lock-free stop state.
+// One write per Process lifetime. Leave it readable for every waiter, including
+// one interrupted between checking the latch and registering its descriptor.
 @private_kernel
 fn receive_stop(sig: i32) noalloc {
-    let state = rt.atomic_load64(rt.process_word(), Acquire) + rt.offset_of(KernelState, stop_state)
+    let p = rt.atomic_load64(rt.process_word(), Acquire)
+    let state = p + rt.offset_of(KernelState, stop_state)
     let prior = rt.atomic_cas64(state, 1, 2, AcqRel)
-    if prior != 1 {
-        if prior == 2 {
-            tty_emergency()
-            default_stop(sig)
-        } else if c.raise(sig) != 0i32 {
-            stop(128 + rt.u64(sig))
-        }
+    if prior == 1 {
+        write_wake(rt.load64(p + rt.offset_of(KernelState, stop_writer)))
+        rt.atomic_store64(state, 3, Release)
+    } else if prior >= 2 {
+        tty_emergency()
+        default_stop(sig)
+    } else if c.raise(sig) != 0i32 {
+        stop(128 + rt.u64(sig))
     }
+}
+
+// Disarm before closing. A handler that already claimed the write (2) must
+// finish (3) before either descriptor number can be reused.
+@private_kernel
+fn close_stop_wake(p: u64) noalloc {
+    let latch = p + rt.offset_of(KernelState, stop_state)
+    if rt.atomic_cas64(latch, 1, 0, AcqRel) != 1 {
+        while rt.atomic_load64(latch, Acquire) == 2 { rt.spin_hint() }
+        rt.atomic_store64(latch, 0, Release)
+    }
+    let state = rt.borrow(KernelState, p)
+    if state.stop_writer != state.stop_reader {
+        let closed = c.hirsel_core_host_close(state.stop_writer)
+    }
+    let closed = c.hirsel_core_host_close(state.stop_reader)
 }
 
 // Linux drops a signal with the default action when its target is PID 1,
@@ -62,8 +80,11 @@ fn acquire_stop() -> bool noalloc {
     let p = kernel_state()
     lock(p + rt.offset_of(KernelState, stop_lock))
     let state = rt.borrow_mut(KernelState, p)
-    let mut ok = true
-    if state.stop_users == 0 {
+    let mut ok = state.stop_users != 0 || open_stop_wake(
+        p + rt.offset_of(KernelState, stop_reader),
+        p + rt.offset_of(KernelState, stop_writer),
+    )
+    if ok && state.stop_users == 0 {
         let action = rt.stack_alloc(152, 8)
         let live = rt.stack_alloc(152, 8)
         rt.zero(action, 152)
@@ -88,7 +109,7 @@ fn acquire_stop() -> bool noalloc {
                 state.stop_hooked = 0
             }
         }
-        if !ok { rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 0, Release) }
+        if !ok { close_stop_wake(p) }
     }
     if ok { state.stop_users = state.stop_users + 1 }
     unlock(p + rt.offset_of(KernelState, stop_lock))
@@ -109,20 +130,20 @@ fn release_stop() noalloc {
             stop(102)
         }
         state.stop_hooked = 0
-        rt.atomic_store64(p + rt.offset_of(KernelState, stop_state), 0, Release)
+        close_stop_wake(p)
     }
     unlock(p + rt.offset_of(KernelState, stop_lock))
 }
 
 @private_kernel
 fn await_stop(ctx: u64, site: u64) -> Outcome noalloc {
-    let state = kernel_state() + rt.offset_of(KernelState, stop_state)
-    let word = rt.stack_alloc(24, 8)
+    let p = kernel_state()
+    let state = p + rt.offset_of(KernelState, stop_state)
+    let fd = rt.borrow(KernelState, p).stop_reader
     let mut status = 0u8
     while status == 0u8 && rt.atomic_load64(state, Acquire) == 1 {
-        // The handler cannot take a lock to wake a task, so look again every 50 ms.
-        rt.store64(word, 0)
-        park_predicate(ctx, word, 0, host_nanos(1) + 50000000)
+        let rc = hirsel_core_io_wait(ctx, fd, 1, 0, 0xffffffffffffffff, 0, true)
+        if rt.sys_errno(rc) != 0 && rt.sys_errno(rc) != 4 { stop(102) }
         status = hirsel_core_poll_cancel(ctx, site)
     }
     outcome(0, 0, status)
