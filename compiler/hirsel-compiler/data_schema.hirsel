@@ -656,3 +656,314 @@ fn instance(
     }
     Error(Unsupported)
 }
+
+// The tables of core.description, four words of counts and then the rows. Text is a byte
+// offset of a length and its bytes, and an edge is a node's index.
+type Graph {
+    types: List[u32],
+    seen: Map[u32, u32],
+    nodes: Bytes,
+    fields: Bytes,
+    variants: Bytes,
+    names: Bytes,
+    offsets: Map[String, u32],
+    // The words of the rows that hold an offset of `names`, by table.
+    node_text: List[u64],
+    field_text: List[u64],
+    variant_text: List[u64],
+}
+
+/// The representation `t` declares, as core.description reads it. Each type is one node, so a
+/// recursive type refers back to its node, and an array is one node whatever its length.
+pkg fn description(m: source.syntax.Module, c: check.Ctx, t: u32) -> Bytes {
+    let mut g = Graph(
+        types: ir.empty_list(),
+        seen: map.new(),
+        nodes: ir.empty_list(),
+        fields: ir.empty_list(),
+        variants: ir.empty_list(),
+        names: ir.empty_list(),
+        offsets: map.new(),
+        node_text: ir.empty_list(),
+        field_text: ir.empty_list(),
+        variant_text: ir.empty_list(),
+    )
+    let _ = node_of(mut g, t)
+    let mut k = 0u64
+    while k < list.len(g.types) {
+        let next = g.types[k]
+        describe_node(m, c, mut g, next)
+        k += 1
+    }
+    let start = 16 + list.len(g.nodes) + list.len(g.fields) + list.len(g.variants)
+    moved_text(mut g.nodes, g.node_text, start)
+    moved_text(mut g.fields, g.field_text, start)
+    moved_text(mut g.variants, g.variant_text, start)
+    let mut out: Bytes = ir.empty_list()
+    put_word(mut out, list.len(g.types))
+    put_word(mut out, list.len(g.fields) / 16)
+    put_word(mut out, list.len(g.variants) / 16)
+    put_word(mut out, 0)
+    ir.extend(mut out, g.nodes)
+    ir.extend(mut out, g.fields)
+    ir.extend(mut out, g.variants)
+    ir.extend(mut out, g.names)
+    out
+}
+
+fn put_word(mut out: Bytes, n: u64) {
+    ir.put_word_le(mut out, ir.narrow::[u64, u32](n))
+}
+
+fn moved_text(mut rows: Bytes, at: List[u64], by: u64) {
+    for i in at {
+        let old: u64 = int.widen(ir.word_le::[u32](rows, i))
+        list.set_word_le(mut rows, i, ir.narrow::[u64, u32](old + by))
+    }
+}
+
+fn node_of(mut g: Graph, t: u32) -> u32 {
+    if let Some(k) = map.get(g.seen, t) {
+        return k
+    }
+    let k: u32 = ir.narrow(list.len(g.types))
+    ir.push(mut g.types, t)
+    ir.map_insert(mut g.seen, t, k)
+    k
+}
+
+fn name_at(mut g: Graph, text: String) -> u64 {
+    if let Some(at) = ir.map_get(g.offsets, text) {
+        return int.widen(at)
+    }
+    let at = list.len(g.names)
+    put_word(mut g.names, string.byte_len(text))
+    ir.extend(mut g.names, string.as_bytes(text))
+    ir.map_insert(mut g.offsets, ir.dup(text), ir.narrow(at))
+    at
+}
+
+fn put_node(mut g: Graph, tag: u64, a: u64, b: u64, high: u64, name: String, path: String) {
+    for n in [tag, a, b, high] {
+        put_word(mut g.nodes, n)
+    }
+    for text in [ir.dup(name), ir.dup(path)] {
+        let at = name_at(mut g, text)
+        ir.push(mut g.node_text, list.len(g.nodes))
+        put_word(mut g.nodes, at)
+    }
+}
+
+fn put_field(mut g: Graph, name: String, wire: String, t: u32, has_default: bool) {
+    for text in [ir.dup(name), ir.dup(wire)] {
+        let at = name_at(mut g, text)
+        ir.push(mut g.field_text, list.len(g.fields))
+        put_word(mut g.fields, at)
+    }
+    put_word(mut g.fields, int.widen(node_of(mut g, t)))
+    put_word(
+        mut g.fields,
+        if has_default {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn scalar_tag(s: source.schema.Scalar) -> u64 {
+    match s {
+        Bool => 0,
+        Char => 1,
+        U8 => 2,
+        U16 => 3,
+        U32 => 4,
+        U64 => 5,
+        I8 => 6,
+        I16 => 7,
+        I32 => 8,
+        I64 => 9,
+        F32 => 10,
+        F64 => 11,
+        Str => 12,
+        Octets => 13,
+    }
+}
+
+fn wire_text(m: source.syntax.Module, token: u32, name: String) -> String {
+    if token == source.syntax.NO_TOKEN {
+        return ir.dup(name)
+    }
+    let mut data: Bytes = ir.empty_list()
+    let _ = source.lex.decode(m.source, source.syntax.token(m, token), mut data, 4294967295)
+    match string.from_utf8(take data) {
+        Ok(take text) => take text,
+        Error(_) => ir.dup(name),
+    }
+}
+
+// Append the fields `fs`, whose rows are together, and give the first row.
+fn describe_fields(
+    m: source.syntax.Module,
+    c: check.Ctx,
+    mut g: Graph,
+    fs: source.syntax.Range,
+) -> u64 {
+    let first = list.len(g.fields) / 16
+    for i in 0u32 .. fs.len {
+        let k: u64 = int.widen(fs.start + i)
+        let f = m.fields[k]
+        let name = if f.name == source.syntax.NO_TOKEN {
+            ""
+        } else {
+            check.token_text(m, f.name)
+        }
+        let wire = wire_text(m, f.wire, name)
+        put_field(mut g, name, wire, c.field_ty[k], f.default_value != source.syntax.NO_TOKEN)
+    }
+    first
+}
+
+// The representation the owner of an opaque type names in its `via` clause: what the declared
+// conversion returns. A generic owner's clause has no closed type here.
+fn owner_wire(
+    m: source.syntax.Module,
+    c: check.Ctx,
+    unit: u32,
+    via: Option[source.syntax.CodecVia],
+) -> Option[u32] {
+    let v = via?
+    for symbol in source.syntax.named(m, v.to)? {
+        let i: u64 = int.widen(symbol.row)
+        if symbol.kind == source.syntax.FUNCTION_NAME
+            && symbol.unit == unit
+            && m.functions[i].generics.len == 0
+            && i < list.len(c.signatures) {
+            return Some(c.signatures[i].result)
+        }
+    }
+    None
+}
+
+fn hidden_node(mut g: Graph, wire: Option[u32], name: String, path: String) {
+    let edge: u64 = match wire {
+        Some(t) => int.widen(node_of(mut g, t)),
+        None => 0,
+    }
+    put_node(mut g, 25, edge, 0, 0, name, path)
+}
+
+fn describe_node(m: source.syntax.Module, c: check.Ctx, mut g: Graph, t: u32) {
+    if t == types.UNIT {
+        put_node(mut g, 14, 0, 0, 0, "", "")
+        return
+    }
+    match c.tys[int.widen(t)] {
+        Fixed => match scalar(t) {
+            Ok(s) => put_node(mut g, scalar_tag(s), 0, 0, 0, "", ""),
+            Error(_) => put_node(mut g, 26, 0, 0, 0, types.type_text(m, c.tys, t), ""),
+        },
+        RecordOf(r) => {
+            let d = view m.records[int.widen(r)]
+            let name = check.token_text(m, d.name)
+            let path = check.definition_path(m, d.unit, name)
+            if d.sealed || d.is_resource || d.is_scoped {
+                hidden_node(mut g, owner_wire(m, c, d.unit, d.via), name, path)
+                return
+            }
+            let first = describe_fields(m, c, mut g, d.fields)
+            put_node(mut g, 23, first, int.widen(d.fields.len), 0, name, path)
+        }
+        SumOf(r) => {
+            let d = view m.sums[int.widen(r)]
+            let name = check.token_text(m, d.name)
+            let path = check.definition_path(m, d.unit, name)
+            if d.sealed || d.is_scoped {
+                hidden_node(mut g, owner_wire(m, c, d.unit, d.via), name, path)
+                return
+            }
+            let first = list.len(g.variants) / 16
+            for i in 0u32 .. d.variants.len {
+                let v = m.variants[int.widen(d.variants.start + i)]
+                let label = check.token_text(m, v.name)
+                let wire = wire_text(m, v.wire, label)
+                let from = describe_fields(m, c, mut g, v.fields)
+                for text in [label, wire] {
+                    let at = name_at(mut g, text)
+                    ir.push(mut g.variant_text, list.len(g.variants))
+                    put_word(mut g.variants, at)
+                }
+                put_word(mut g.variants, from)
+                put_word(mut g.variants, int.widen(v.fields.len))
+            }
+            put_node(mut g, 24, first, int.widen(d.variants.len), 0, name, path)
+        }
+        ListOf(e) => if e == types.U8 {
+            put_node(mut g, scalar_tag(Octets), 0, 0, 0, "", "")
+        } else {
+            let item = node_of(mut g, e)
+            put_node(mut g, 18, int.widen(item), 0, 0, "", "")
+        },
+        types.FrozenBuffer => put_node(mut g, 15, 0, 0, 0, "", ""),
+        OptionOf(e) => {
+            let item = node_of(mut g, e)
+            put_node(mut g, 16, int.widen(item), 0, 0, "", "")
+        }
+        types.ResultOf(ok: a, err: b) => {
+            let ok = node_of(mut g, a)
+            let err = node_of(mut g, b)
+            put_node(mut g, 17, int.widen(ok), int.widen(err), 0, "", "")
+        }
+        MapOf(k: k, v: v) => {
+            let key = node_of(mut g, k)
+            let value = node_of(mut g, v)
+            put_node(mut g, 19, int.widen(key), int.widen(value), 0, "", "")
+        }
+        types.BoxOf(e) => {
+            let item = node_of(mut g, e)
+            put_node(mut g, 20, int.widen(item), 0, 0, "", "")
+        }
+        types.InlineOf(element: e, count: n) => {
+            let item = node_of(mut g, e)
+            put_node(mut g, 21, int.widen(item), n & 0xFFFFFFFF, n >> 32, "", "")
+        }
+        TupleOf(..) => {
+            let items = types.items(c.tys, t)
+            let first = list.len(g.fields) / 16
+            for item in items {
+                put_field(mut g, "", "", item, false)
+            }
+            put_node(mut g, 22, first, list.len(items), 0, "", "")
+        }
+        types.Formal(..)
+            | types.Applied(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.StaticFnOf(..)
+            | types.CodeOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskOf(..)
+            | types.TaskSetOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.ColumnsOf(..)
+            | types.SimdOf(..)
+            | types.OptionViewOf(..)
+            | types.CallableOf(..) => {
+            put_node(mut g, 26, 0, 0, 0, types.type_text(m, c.tys, t), "")
+        }
+    }
+}

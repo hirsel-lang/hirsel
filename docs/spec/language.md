@@ -1212,8 +1212,7 @@ its value holds none: only a manifest constant may hold a vector (**Vectors in c
 A `region` block refuses a constant too. So does building a resource: a constant runs no finalizer,
 so reaching the constructor of a resource type refuses it, wherever the constructor is. The refusal
 names the type and the chain of calls, or, when core builds the resource, the core function that
-code outside core called. So does a call to a function with a `mut` parameter whose type is a
-vector ([SEM-11](semantics.md#sem-11-vectors)), and the refusal names that function.
+code outside core called.
 
 `list.lanes` runs over `Bytes`, and is refused, as listed, over a list of wider elements. So is
 `list.set_lanes`, which is not listed because it runs over `Bytes`.
@@ -1339,6 +1338,22 @@ it. It has no value of its own and runs nothing.
 - **Cycles.** A constant per type whose initialiser names itself, directly or through other constants
   per type, is refused where it is declared, whatever types it names them for. The refusal gives
   the path.
+
+**Descriptions.** `description.of::[T]()` gives the representation `T` declares, as a
+`description.Description`, in a constant and in an ordinary function alike. A description is a table
+of nodes, and node 0 is `T`. `nodes(d)` counts them. A node, a field and a variant refer to others by
+index, never by reference, so a recursive type refers back to its own node and a type used twice has
+one node.
+- `shape(d, node)` is what a node is: a `Leaf` with its `Scalar`, a container with the nodes it
+  holds, a `Record` or a `TupleOf` with its `Rows` of fields, a `Sum` with its `Rows` of variants, or
+  an `ArrayOf` with one item node and a count, whatever the count is.
+- `field(d, row)` and `variant(d, row)` read one row: the name in the application, the name on the
+  wire, and a field's node and whether it has a default. `name(d, node)` and `path(d, node)` give
+  the declared name and the definition path
+  ([SEM-10](semantics.md#sem-10-codecs)) of a node's type.
+- An `opaque` type is `Opaque`, with the node of the public representation its owner declares, if
+  any. No description holds the type's own fields, and having a `codec` does not change that.
+- A description gives no access to a value of `T`.
 
 **Assertions.** A constant named `_`, `const _: T = e`, is an
 **assertion**. Its initialiser is evaluated like any other constant's, manifest or computed,

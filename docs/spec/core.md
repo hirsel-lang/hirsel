@@ -36,6 +36,7 @@ fn unknown() -> u64 { missing() }                       // refused: LANG-7, miss
 | `bytebuf` | [bytebuf](../../core/core/bytebuf.hirsel) | MEM-21, MEM-28 |
 | `columns` | [columns](../../core/core/columns.hirsel) | Columns, SEM-6, OWN-9, MEM-24 |
 | `deque` | [deque](../../core/core/deque.hirsel) | Deques and heaps, MEM-24 |
+| `description` | [description](../../core/core/description.hirsel) | [LANG-20](language.md#lang-20-constants) |
 | `heap` | [heap](../../core/core/heap.hirsel) | Deques and heaps, MEM-24 |
 | `hashbank` | [hashbank](../../core/core/hashbank.hirsel) | Hash bank, MEM-30 |
 | `seq`, `indexed`, `writer` | [seq](../../core/core/seq.hirsel), [indexed](../../core/core/indexed.hirsel), [writer](../../core/core/writer.hirsel) | MEM-4, MEM-12 |
