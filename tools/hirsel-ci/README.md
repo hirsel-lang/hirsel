@@ -337,9 +337,8 @@ hirsel_ci lint
   row to match the manifest's name, major version and empty dependencies. It refuses a
   toolchain package that has a lock or no such user.
   `lint` runs the same verification for `core/std`. `check` then checks those packages with
-  `--source-core --libraries core`, which refuses a kit whose `core/core` or `core/std` sources
-  differ from the checkout. A change to either needs a kit built from the candidate; the
-  installed kit fails the check and never passes it.
+  `--libraries core`, so the staged checkout supplies its toolchain package sources. A change to
+  the compiler's embedded core still needs a candidate kit built from that checkout.
 * `stage` requires a fresh `.hirsel-ci-work`. It stages fixture workspaces
   and isolates standalone packages nested under workspaces that do not
   list them. It copies the declared compiler sources into their toolchain

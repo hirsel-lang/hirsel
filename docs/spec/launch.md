@@ -1572,7 +1572,7 @@ configuration.
 `SERVER` is a package or workspace directory (defaulting to the current directory) or an
 explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
 The loop also accepts the build options `--grant`, `--dir`,
-`--libraries`, `--runtime` and `--source-core`, and passes arguments after `--`
+`--libraries` and `--runtime`, and passes arguments after `--`
 to the place. When the selection includes a hosted Place
 (`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
 its grants in `Program.grants`. For an ordinary package with `program: Some(Program(…))`,
@@ -2012,8 +2012,8 @@ Rules:
     rule 6's signal sequence to stop and reap its Place, then removes `dev.sock`.
     The supervisor joins every worker before exiting 0.
 
-**Inputs fixed for a session.** The trees named by `--libraries`, `--runtime`
-and `--source-core`, and the build options, are not watched. Changing them needs a dev restart.
+**Inputs fixed for a session.** The trees named by `--libraries` and `--runtime`, and the build
+options, are not watched. Changing them needs a dev restart.
 A replaced compiler executable is in the receipt, so it does trigger a cycle.
 
 **Clients across a swap.** Every open connection belongs to the child that accepted it and

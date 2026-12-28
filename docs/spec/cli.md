@@ -2071,9 +2071,7 @@ its size, before any of it is printed. The package need not check.
 `ROOT/programs`, toolchain package sources. `check`, `fix`, `build`, `run` and `test` refuse a
 `ROOT/std` file that differs from this toolchain's std. `--libraries` alone does not compare
 `ROOT/core`: core is compiled into the toolchain, and a compile does not read an edit there.
-`--source-core` also compares every core source, under
-`./core` when `--libraries` is absent, and refuses the first file that differs, is missing or is
-extra, by name. Testing an edit of core takes a toolchain built from the edited tree.
+Testing an edit of core takes a toolchain built from the edited tree.
 `inspect --std` prints the
 standard library this toolchain holds, or `ROOT/std` with `--libraries`; `inspect --core` prints
 the core library in the installed toolchain directory, or `ROOT/core` with `--libraries`.
