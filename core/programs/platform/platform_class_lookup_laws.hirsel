@@ -3633,9 +3633,29 @@ fn service_law_renewed(ask: runner.FrontConsult, expires: u64) -> Bytes {
     take reply
 }
 
-type LawHubTurn: key = HubStays | HubAway | HubLeaves
+type LawHubTurn: key =
+    HubStays
+    | HubAway
+    | HubLeaves
+    // The Hub answers the question with this status and no decision.
+    | HubFails(u8)
 
-fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHubTurn]) waits {
+fn service_law_asks(out: List[launcher.Request]) -> bool {
+    for request in out {
+        if let Command(_, HostFrontCall(..)) = view request {
+            return true
+        }
+    }
+    false
+}
+
+fn service_law_leases(
+    clock: Clock,
+    rnd: Random,
+    talks: bool,
+    turns: List[LawHubTurn],
+    last: LawHubTurn,
+) waits {
     let (take made, hub) = service_law_rig(clock, rnd)
     let mut r = take made
     r.h.calls.origin = Some(0u64)
@@ -3664,7 +3684,7 @@ fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHub
     service_law_read(mut decoder, out, end, mut seen)
     for i in 0u64 .. list.len(turns) {
         let gen = run_gen_of(r)
-        let at = option.unwrap(timers(r.h).wall_ms)
+        let mut at = option.unwrap(timers(r.h).wall_ms)
         expect(at < end, "renewal \(i:d) starts at the end of the permission")
         if turns[i] == HubAway {
             service_law_hub_run(mut r, gen + 1u64, false)
@@ -3708,9 +3728,24 @@ fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHub
         if turns[i] == HubAway {
             service_law_hub_run(mut r, gen + 1u64, true)
         }
-        if turns[i] != HubStays {
-            asked = service_law_drive(mut r, at + 1u64)
-            service_law_read(mut decoder, asked, end, mut seen)
+        match turns[i] {
+            HubStays => {},
+            HubAway | HubLeaves => {
+                asked = service_law_drive(mut r, at + 1u64)
+                service_law_read(mut decoder, asked, end, mut seen)
+            },
+            HubFails(status) => {
+                let (run, ticket, _) = service_law_question(asked)
+                out = list.new()
+                place_call_answered(mut r.h, run, ticket, place_tag(status), mut out)
+                service_law_read(mut decoder, out, end, mut seen)
+                let again = option.unwrap(timers(r.h).wall_ms)
+                expect(at < again && again < end, "status \(status:d) ends the renewal")
+                assert(!service_law_asks(service_law_drive(mut r, again - 1u64)))
+                at = again
+                asked = service_law_drive(mut r, at)
+                service_law_read(mut decoder, asked, end, mut seen)
+            },
         }
         let (run, ticket, consult) = service_law_question(asked)
         assert(serving_run(run) == run_gen_of(r))
@@ -3725,13 +3760,22 @@ fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHub
         list.push(mut due, "c\(i:d)")
         service_law_read(mut decoder, out, end, mut seen)
     }
-    // The Hub leaves for good. The last decision holds to its end, and nothing is sent after it.
-    service_law_hub_run(mut r, run_gen_of(r) + 1u64, false)
+    // No other decision comes. The last one holds to its end, and nothing is sent after it.
+    if last == HubAway {
+        service_law_hub_run(mut r, run_gen_of(r) + 1u64, false)
+    }
     while let Some(at) = timers(r.h).wall_ms {
         if at >= end {
             break
         }
-        service_law_read(mut decoder, service_law_drive(mut r, at), end, mut seen)
+        let asked = service_law_drive(mut r, at)
+        service_law_read(mut decoder, asked, end, mut seen)
+        if let HubFails(status) = last {
+            let (run, ticket, _) = service_law_question(asked)
+            out = list.new()
+            place_call_answered(mut r.h, run, ticket, place_tag(status), mut out)
+            service_law_read(mut decoder, out, end, mut seen)
+        }
     }
     service_law_read(mut decoder, service_law_drive(mut r, end - 1u64), end, mut seen)
     for (at, row) in [(end - 1u64, "last"), (end, "late")] {
@@ -3739,7 +3783,9 @@ fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHub
         service_law_push(mut r, holder, query, row, at, mut out)
         service_law_read(mut decoder, out, end, mut seen)
     }
-    list.push(mut due, "last")
+    if last != HubFails(4u8) && last != HubFails(23u8) {
+        list.push(mut due, "last")
+    }
     list.push(mut due, "closed 4401")
     service_law_read(mut decoder, service_law_drive(mut r, end), end, mut seen)
     let mut read = ""
@@ -3748,19 +3794,25 @@ fn service_law_leases(clock: Clock, rnd: Random, talks: bool, turns: List[LawHub
 }
 
 /// The Hub decides for 100 ms at a time. While it is asked again the listener and its Place go on,
-/// whether that run answers, is away when the time comes, or leaves with the question.
+/// whether that run answers, is away when the time comes, leaves with the question, or has no room
+/// or time for it: Unavailable 5, Busy 10, Deadline 20, InDoubt 24. Denied 4 and Failed 23 are the
+/// Hub's refusal and end the session at once.
 @test
 fn a_listener_is_served_across_renewals_until_its_rights_end(clock: Clock, rnd: Random) waits {
     let rows: List[
-        (bool, List[LawHubTurn]),
+        (bool, List[LawHubTurn], LawHubTurn),
     ] = [
-        (false, [HubStays, HubStays, HubStays]),
-        (true, [HubStays, HubStays, HubStays]),
-        (false, [HubAway, HubLeaves, HubStays]),
-        (true, [HubLeaves, HubAway, HubStays]),
+        (false, [HubStays, HubStays, HubStays], HubAway),
+        (true, [HubStays, HubStays, HubStays], HubAway),
+        (false, [HubAway, HubLeaves, HubStays], HubAway),
+        (true, [HubLeaves, HubAway, HubStays], HubAway),
+        (false, [HubFails(10u8), HubStays, HubFails(20u8)], HubFails(10u8)),
+        (true, [HubFails(24u8), HubFails(5u8), HubStays], HubFails(24u8)),
+        (false, [HubStays], HubFails(4u8)),
+        (false, [HubFails(10u8)], HubFails(23u8)),
     ]
-    for (talks, turns) in rows {
-        service_law_leases(clock, rnd, talks, turns)
+    for (talks, turns, last) in rows {
+        service_law_leases(clock, rnd, talks, turns, last)
     }
 }
 

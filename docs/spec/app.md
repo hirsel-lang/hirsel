@@ -562,7 +562,9 @@ explicit choices.
   proof did not allow. The host asks for a renewal when half of the decision's
   time is left, also when the client sends nothing. The connection goes on
   under the decision it has meanwhile. If the manager is being replaced, the
-  host asks its next run. If no new decision comes, the connection closes at
+  host asks its next run. If the manager has no room for the question or does
+  not answer it in time, the host asks again when half of the time then left has
+  passed. If no new decision comes, the connection closes at
   the earlier decision's `expires_ms` and gets nothing after it. A missing
   entry, a refusal, an unknown identity or a
   stale decision closes the connection. The host never falls back to declared

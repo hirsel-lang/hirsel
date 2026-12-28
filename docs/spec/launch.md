@@ -296,8 +296,8 @@ manager-issued live grant. [app.md](app.md) states what each may give. The host 
 rows in the host proof. A renewal is checked against the earlier proof, so
 `FrontEverything` cannot widen an existing session. Listening sessions renew
 on the host timer before expiry. A session keeps serving under its earlier
-decision while the Hub is asked or replaced. It stops when the Hub refuses, or
-when that decision expires without a new one.
+decision while the Hub is asked, replaced or too busy to answer. It stops when the
+Hub refuses, or when that decision expires without a new one.
 
 `revision` is the launch's entry revision, empty when it is unavailable. A `Describe`'s
 **identity digest** is SHA-256 over `u8 18 ‖ "hirsel.identity.v1" ‖` the value codec's bytes of
