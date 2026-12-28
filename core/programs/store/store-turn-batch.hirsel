@@ -882,6 +882,34 @@ fn install_turn_streams(mut db: Db, mut draft: txn.Prepared) {
     }
 }
 
+// `install_turn_streams` for a staged window.
+fn install_turn_window(mut db: Db, mut draft: txn.Prepared) {
+    if let Some(mut wc) = draft.window_commit {
+        apply_window_commit(mut db, wc)
+        let Some(take staged) = replace(mut wc.staged, None) else {
+            fail("store: an expanded window reached its turn's index")
+        }
+        stage_turn_window(mut db, take staged, wc)
+    }
+    draft.window_commit = None
+}
+
+fn stage_turn_window(mut db: Db, take staged: pages.StagedWindow, wc: txn.WindowCommit) {
+    let Some(scratch) = view db.writer_scratch.scratch else {
+        fail("store: a placed window outside its scratch")
+    }
+    if let BatchActive(mut active) = db.turn_batch {
+        active.edited = true
+        txn.coalesce_window_warm(
+            scratch.warm,
+            mut active.streams,
+            take staged,
+            wc.header,
+            wc.self_trimmed_count,
+        )
+    }
+}
+
 fn draft_window_slot(draft: txn.Prepared) -> Option[u64] {
     match view draft.window_commit {
         Some(wc) => Some(wc.slot),
@@ -986,7 +1014,10 @@ fn commit_placed_in_turn(
         return None
     }
     let size = turn_frame_admitted(db, draft.frame)?
-    let stream_rows = pages.data_row_count(draft.stream_ops)
+    let stream_rows = match view draft.window_commit {
+        Some(wc) => 2 + wc.self_trimmed_count,
+        None => 0u64,
+    }
     if stream_rows != 0 && !turn_streams_admitted(mut db, mut draft, stream_rows) {
         return None
     }
@@ -1013,7 +1044,7 @@ fn commit_placed_in_turn(
         remember_inline_turn(mut db, true)
     }
     if stream_rows != 0 {
-        install_turn_streams(mut db, mut draft)
+        install_turn_window(mut db, mut draft)
     }
     db.accounting.resident = draft.live
     pages.advance_head(mut db.holders, 0u64, info.at)
@@ -1128,6 +1159,7 @@ fn finish_placed_ordered_in_turn(
         }
         return Ok(ordered_turn_committed(db, ticket, take value))
     }
+    expand_placed_window(db, mut draft)
     txn.plan_placed_draft(mut draft, pages.holder_heads(db.holders)[0].roots.collections.root)
     finish_ordered_in_turn_inner(
         mut db,
@@ -1607,8 +1639,10 @@ fn frame_placed(
         let (start, available) = directory_commit_room(db, directory)
         let mut size = txn.placed_frame_bytes(prepared.ops)
         let mut compressed = format.COMMIT_ZSTD1_MIN_BYTES
-        if pages.data_row_count(prepared.stream_ops) != 0 {
-            size += stream_section_bytes(prepared.stream_ops)
+        if let Some(wc) = view prepared.window_commit {
+            if let Some(staged) = view wc.staged {
+                size += window_section_bytes(wc, staged)
+            }
             compressed = format.COMMIT_ZSTD1_STREAM_MIN_BYTES
         }
         if size <= available && size <= db.limits.frame && size < compressed {
@@ -1627,15 +1661,20 @@ fn frame_placed(
             )
         }
     }
-    frame_draft(db, base, ci, false, take prepared)
+    let mut draft = take prepared
+    expand_placed_window(db, mut draft)
+    frame_draft(db, base, ci, false, take draft)
 }
 
-fn stream_section_bytes(rows: pages.DataRows) -> u64 {
-    let mut size = 5u64
-    for slot in 0 .. pages.data_row_count(rows) {
-        size += format.data_op_size(pages.data_row(rows, slot), true)
+fn expand_placed_window(db: Db, mut draft: txn.Prepared) {
+    if option.is_none(draft.window_commit) {
+        return
     }
-    size
+    let Some(scratch) = view db.writer_scratch.scratch else {
+        fail("store: a placed window outside its scratch")
+    }
+    let inline = pages.holder_heads(db.holders)[0].roots.streams.inline
+    txn.expand_prepared_window(mut draft, scratch.warm, inline)
 }
 
 fn stage_placed_frame(
@@ -1646,10 +1685,10 @@ fn stage_placed_frame(
     let mut draft = take held
     list.truncate(mut active, start)
     pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
-    let streams = pages.data_row_count(draft.stream_ops)
+    let windowed = option.is_some(draft.window_commit)
     let mut rows = size
     let mut sections = 1u8
-    if streams != 0 {
+    if windowed {
         rows = txn.placed_frame_bytes(draft.ops)
         sections = 2
     }
@@ -1659,8 +1698,11 @@ fn stage_placed_frame(
     list.set_word_le(mut active, start + 20, ci.id.version)
     list.set_word_le(mut active, start + 28, ci.at)
     assert(txn.stage_placed_rows(mut active, start + 36, sections, draft.ops) == start + rows)
-    if streams != 0 {
-        assert(place_stream_rows(mut active, start + rows, draft.stream_ops)? == start + size)
+    if let Some(wc) = view draft.window_commit {
+        let Some(staged) = view wc.staged else {
+            fail("store: a placed draft lost its window")
+        }
+        assert(place_window_rows(mut active, start + rows, wc, staged) == start + size)
     }
     draft.frame = Some(InGroup(size))
     Ok(take draft)

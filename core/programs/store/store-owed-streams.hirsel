@@ -70,6 +70,13 @@ pkg type SpareRows {
     rest: Option[List[format.DataOp]]
 }
 
+/// The rows of a one-row window reply: `stream`'s header, the deletes of the entries it
+/// trims, then `entry` at the header's latest position. All but `entry` follow from the header.
+pkg type StagedWindow: shareable + send {
+    stream: Bytes,
+    entry: Bytes
+}
+
 type OwedRef {
     run: u64,
     slot: u64
@@ -108,6 +115,20 @@ pkg fn ready_spare_rows(mut spare: SpareRows) {
     if option.is_none(spare.rest) {
         spare.rest = Some(list.with_capacity(SPARE_TRIMS))
     }
+}
+
+pkg fn spare_buf(mut held: List[Bytes], cap: u64, need: u64) -> Bytes {
+    if need <= cap {
+        if let Some(take buf) = list.pop(mut held) {
+            return take buf
+        }
+    }
+    list.with_capacity(need)
+}
+
+/// Whether `coalesce_window` can index a window of `trimmed` trims from `spare` alone.
+pkg fn spares_window(spare: SpareRows, key_size: u64, trimmed: u64) -> bool noalloc {
+    key_size <= SPARE_KEY_CAP && list.len(spare.keys) > trimmed && !list.is_empty(spare.values)
 }
 
 fn spare_key(mut spare: SpareRows, take key: Bytes) {
@@ -312,75 +333,159 @@ fn coalesce_stream_edit(mut ix: StreamIndex, take row: format.DataOp, mut spare:
     let format.DataOp(key: take key, value: take staged, ..) = take row
     let value = stream_edit_value(take staged)
     if !format.stream_entry_index(key) {
-        let last: u64 = int.widen(ix.last_header)
-        if last < list.len(ix.stream_edits) && ix.stream_edits[last].key == key {
-            replace_stream_value(mut ix, last, take value, mut spare)
+        if let Some(slot) = header_slot(ix, key) {
+            ix.last_header = int.narrow(slot)
+            replace_stream_value(mut ix, slot, take value, mut spare)
             spare_key(mut spare, take key)
-            return
-        }
-        match stream_index_place(ix, key, 0) {
-            Ok(at) => {
-                let slot = stream_index_slot(ix, at)
-                ix.last_header = int.narrow(slot)
-                replace_stream_value(mut ix, slot, take value, mut spare)
-                spare_key(mut spare, take key)
-            },
-            Error(at) => {
-                let slot = insert_stream_edit(mut ix, at, take key, take value, false)
-                ix.last_header = slot
-                if at < ix.append_place {
-                    ix.append_place += 1
-                }
-                if at < ix.settle_place {
-                    ix.settle_place += 1
-                }
-            },
+        } else {
+            insert_header(mut ix, take key, take value)
         }
         return
     }
-    let created_entry = option.is_some(value)
-    let near = if created_entry {
-        ix.append_place
-    } else {
-        ix.settle_place
+    if option.is_some(value) {
+        add_entry(mut ix, take key, take value, mut spare)
+        return
     }
-    match stream_index_place(ix, key, near) {
+    if settle_entry(mut ix, key, mut spare) {
+        spare_key(mut spare, take key)
+    } else {
+        insert_settlement(mut ix, take key)
+    }
+}
+
+fn header_slot(ix: StreamIndex, key: Bytes) -> Option[u64] {
+    let last: u64 = int.widen(ix.last_header)
+    if last < list.len(ix.stream_edits) && ix.stream_edits[last].key == key {
+        return Some(last)
+    }
+    match stream_index_place(ix, key, 0) {
+        Ok(at) => Some(stream_index_slot(ix, at)),
+        Error(_) => None,
+    }
+}
+
+fn insert_header(mut ix: StreamIndex, take key: Bytes, take value: Option[page_layout.BatchValue]) {
+    let at = match stream_index_place(ix, key, 0) {
+        Ok(at) | Error(at) => at,
+    }
+    let slot = insert_stream_edit(mut ix, at, take key, take value, false)
+    ix.last_header = slot
+    if at < ix.append_place {
+        ix.append_place += 1
+    }
+    if at < ix.settle_place {
+        ix.settle_place += 1
+    }
+}
+
+fn add_entry(
+    mut ix: StreamIndex,
+    take key: Bytes,
+    take value: Option[page_layout.BatchValue],
+    mut spare: SpareRows,
+) {
+    match stream_index_place(ix, key, ix.append_place) {
         Ok(at) => {
             let slot = stream_index_slot(ix, at)
-            if !created_entry && ix.stream_edits[slot].created_entry {
-                // An entry created and settled in one run leaves nothing to write.
-                let StreamEdit(
-                    key: take held,
-                    value: take settled,
-                    ..,
-                ) = remove_stream_edit(mut ix, at)
-                spare_key(mut spare, take held)
-                spare_key(mut spare, take key)
-                spare_value(mut spare, take settled)
-                ix.settle_place = at
-                if at < ix.append_place {
-                    ix.append_place -= 1
-                }
-                return
-            }
             replace_stream_value(mut ix, slot, take value, mut spare)
             spare_key(mut spare, take key)
         },
         Error(at) => {
-            let _ = insert_stream_edit(mut ix, at, take key, take value, created_entry)
-            if created_entry {
-                ix.append_place = at + 1
-                if at < ix.settle_place {
-                    ix.settle_place += 1
-                }
-            } else {
-                ix.settle_place = at + 1
-                if at < ix.append_place {
-                    ix.append_place += 1
-                }
+            let _ = insert_stream_edit(mut ix, at, take key, take value, true)
+            ix.append_place = at + 1
+            if at < ix.settle_place {
+                ix.settle_place += 1
             }
         },
     }
+}
+
+// False leaves an entry the index does not hold to `insert_settlement`.
+fn settle_entry(mut ix: StreamIndex, key: Bytes, mut spare: SpareRows) -> bool {
+    let at = match stream_index_place(ix, key, ix.settle_place) {
+        Ok(found) => found,
+        Error(place) => {
+            ix.settle_place = place
+            return false
+        },
+    }
+    let slot = stream_index_slot(ix, at)
+    if !ix.stream_edits[slot].created_entry {
+        replace_stream_value(mut ix, slot, None, mut spare)
+        return true
+    }
+    // An entry created and settled in one run leaves nothing to write.
+    let StreamEdit(key: take held, value: take settled, ..) = remove_stream_edit(mut ix, at)
+    spare_key(mut spare, take held)
+    spare_value(mut spare, take settled)
+    ix.settle_place = at
+    if at < ix.append_place {
+        ix.append_place -= 1
+    }
+    true
+}
+
+// `settle_entry` left the key's place in `settle_place`.
+fn insert_settlement(mut ix: StreamIndex, take key: Bytes) {
+    let at = ix.settle_place
+    let _ = insert_stream_edit(mut ix, at, take key, None, false)
+    ix.settle_place = at + 1
+    if at < ix.append_place {
+        ix.append_place += 1
+    }
+}
+
+/// `coalesce_stream_edits` for a `staged` window that `spares_window` admitted.
+pkg fn coalesce_window(
+    mut ix: StreamIndex,
+    take staged: StagedWindow,
+    header: format.QueueWindow,
+    trimmed: u64,
+    mut spare: SpareRows,
+) {
+    let StagedWindow(stream: take stream, entry: take entry) = take staged
+    let mut key = spare_buf(
+        mut spare.keys,
+        SPARE_KEY_CAP,
+        list.len(stream) + format.STREAM_ENTRY_EXTRA,
+    )
+    let (first, latest) = format.window_positions(header, trimmed)
+    format.put_stream_entry_key(mut key, stream, first, 0)
+    let position = list.len(stream) + 2
+    if let Some(slot) = header_slot(ix, stream) {
+        ix.last_header = int.narrow(slot)
+        put_header(mut ix, slot, header, mut spare)
+        spare_key(mut spare, take stream)
+    } else {
+        let mut raw = spare_buf(mut spare.values, SPARE_VALUE_CAP, format.QUEUE_WINDOW_BYTES)
+        format.put_queue_window(mut raw, header)
+        insert_header(mut ix, take stream, Some(BatchBytes(take raw)))
+    }
+    for i in 0 .. trimmed {
+        if i != 0 {
+            list.set_word_be(mut key, position, first + i)
+        }
+        if !settle_entry(mut ix, key, mut spare) {
+            let mut held = spare_buf(mut spare.keys, SPARE_KEY_CAP, list.len(key))
+            let _ = bytebuf.append_within(mut held, key)
+            insert_settlement(mut ix, take held)
+        }
+    }
+    list.set_word_be(mut key, position, latest)
+    add_entry(mut ix, take key, Some(BatchBytes(take entry)), mut spare)
+}
+
+fn put_header(mut ix: StreamIndex, slot: u64, header: format.QueueWindow, mut spare: SpareRows) {
+    if let Some(BatchBytes(mut raw)) = ix.stream_edits[slot].value {
+        if list.len(raw) == format.QUEUE_WINDOW_BYTES {
+            list.clear(mut raw)
+            format.put_queue_window(mut raw, header)
+            return
+        }
+    }
+    let mut raw = spare_buf(mut spare.values, SPARE_VALUE_CAP, format.QUEUE_WINDOW_BYTES)
+    format.put_queue_window(mut raw, header)
+    replace_stream_value(mut ix, slot, Some(BatchBytes(take raw)), mut spare)
 }
 
 /// Take a draft's stream rows. `reserve_stream_index` held the room for them.
