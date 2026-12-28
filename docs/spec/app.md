@@ -438,7 +438,11 @@ The same release with the same settings is refused as already installed. After a
 
 When an update or rollback leaves out a member on this host, the host keeps it available for calls, waking it if it goes cold. Once every member of the new release is installed and running, the host retires the omitted member's group and keeps its Store. A release job counts for this step once its request is installed. A refusal or failure before this step leaves the member in place. If another plan replaces the update, only the newest plan decides which members go.
 
-There is one exception on this host. If a new or changed member needs a web name, listener, tenant group slot or space under the host's configured memory limit that a departing member holds, the host starts retiring that member when it saves the plan. A later refusal or failure does not undo that retirement.
+If a new or changed member needs a departing member's web name, listener, tenant group slot or memory under the host's configured `capacity_bytes` limit, the live review names both members and the resource for each conflict. The host installs the independent members first. It then retires the holder and installs the member that needs the resource. Members that depend on that member still wait for it. The host refuses a dependency cycle before saving the plan.
+
+The holder keeps serving through earlier failures and refusals. The host asks for the replacement's approvals before retiring the holder whenever possible. A new group needs its listener and group slot at creation. In that case creation approval comes first, but admission and any Fleet registration decision follow retirement because they need the newly created group and its admitted program.
+
+After a restart the host uses the latest saved plan and the groups that remain. If the replacement fails after retirement, the failure names both members. The host keeps the retired member's Store. Use `hirsel rollback` to bring it back with its data.
 
 `hirsel deploy` can return while a member is still draining. The host finishes removals on its own, including after a restart. The installation reports `settled: false` until the groups are gone. Their names stay with the installation.
 

@@ -307,6 +307,7 @@ fn installation(
         && install_children_done(h, head, true)?
         && option.is_none(install_failure(h, revision)?)
     Ok(InstallationAnswer(Some(operator.InstallationReceipt(
+        resources: install_resources(h, revision, install_owed(h, revision)?)?,
         revision: take head,
         plan: clone(state.plan),
         floor: clone(state.floor),
@@ -619,119 +620,281 @@ fn same_listener(listen: String, other: String) -> bool {
     listeners_overlap(a, b)
 }
 
-type InstallOrder {
-    immediate: List[String],
-    transfers: List[(String, String)],
+type InstallDemand {
+    spec: operator.Registration,
+    create: bool,
+    growth: u64,
+}
+
+pub type InstallTransfer {
+    target: String,
+    holder: String,
+    reason: String,
+    at_creation: bool,
+}
+
+fn install_claim(
+    mut transfers: List[InstallTransfer],
+    target: String,
+    holder: String,
+    reason: String,
+    at_creation: bool,
+) {
+    list.push(
+        mut transfers,
+        InstallTransfer(
+            target: clone(target),
+            holder: clone(holder),
+            reason: clone(reason),
+            at_creation,
+        ),
+    )
+}
+
+fn install_capacity(
+    mut transfers: List[InstallTransfer],
+    incoming: List[InstallDemand],
+    departing: List[operator.InstallHolding],
+    limit: u64,
+    used: u64,
+    groups: bool,
+) -> Result[(), Refused] {
+    let mut total = used
+    let mut remaining: List[u64] = []
+    for item in incoming {
+        let need = if !groups {
+            item.growth
+        } else if item.create {
+            1u64
+        } else {
+            0u64
+        }
+        total = int.saturating_add(total, need)
+        list.push(mut remaining, need)
+    }
+    let mut shortage = int.saturating_sub(total, limit)
+    if shortage == 0 || total == used {
+        return Ok(())
+    }
+    let mut allocated: Map[String, ()] = map.new()
+    // Prefer a member already waiting for a name or listener. A slot or byte is credited once.
+    for direct in [true, false] {
+        for i in 0 .. list.len(incoming) {
+            let at = list.len(incoming) - 1 - i
+            let target = view incoming[at].spec.name
+            if remaining[at] == 0 {
+                continue
+            }
+            for old in departing {
+                if map.contains(allocated, old.name) {
+                    continue
+                }
+                let same = list.any(
+                    transfers,
+                    scoped fn(change: InstallTransfer) -> bool {
+                        change.target == target && change.holder == old.name
+                    },
+                )
+                if same != direct {
+                    continue
+                }
+                let credit = if groups {
+                    1u64
+                } else {
+                    old.bytes
+                }
+                if credit == 0 {
+                    continue
+                }
+                let reason = if groups {
+                    "tenant group limit \(limit)"
+                } else {
+                    "memory under the host limit of \(limit) bytes"
+                }
+                install_claim(mut transfers, target, old.name, reason, groups)
+                map.insert(mut allocated, clone(old.name), ())
+                shortage = int.saturating_sub(shortage, credit)
+                if shortage == 0 {
+                    return Ok(())
+                }
+                remaining[at] = int.saturating_sub(remaining[at], credit)
+                if remaining[at] == 0 {
+                    break
+                }
+            }
+        }
+    }
+    if groups {
+        return Error(Full(Groups(clone(incoming[0].spec.tenant), limit)))
+    }
+    Error(Denied(
+        "the new release exceeds the host memory limit by \(shortage) bytes even after removals",
+    ))
+}
+
+pub fn install_transfers(
+    live: operator.InstallResources,
+    roots: List[operator.DeploymentMember],
+    unchanged: List[String],
+) -> Result[List[InstallTransfer], Refused] {
+    let mut incoming: List[InstallDemand] = []
+    let mut retained: Map[String, ()] = map.new()
+    for root in roots {
+        let (
+            _,
+            subject,
+            spec,
+            create,
+        ) = deployment_intent(root) ?=> |_| Denied("invalid installation request")
+        map.insert(mut retained, clone(subject.name), ())
+        if list.contains(unchanged, subject.name) {
+            continue
+        }
+        let was = list.position(
+            live.holdings,
+            scoped fn(old: operator.InstallHolding) -> bool {
+                old.name == subject.name
+            },
+        )
+        let held = match was {
+            Some(at) => live.holdings[at].bytes,
+            None => 0u64,
+        }
+        let growth = int.saturating_sub(option.unwrap_or(spec.memory, 0u64), held)
+        list.push(
+            mut incoming,
+            InstallDemand(spec: take spec, create: create && option.is_none(was), growth),
+        )
+    }
+    let mut departing: List[operator.InstallHolding] = []
+    for old in live.holdings {
+        if !map.contains(retained, old.name) {
+            list.push(mut departing, clone(old))
+        }
+    }
+    if list.is_empty(departing) {
+        return Ok([])
+    }
+    let mut transfers: List[InstallTransfer] = []
+    for old in departing {
+        let installed = site_rows(
+            GroupSites(
+                group: clone(old.name),
+                listen: clone(old.listen),
+                stream_listen: clone(old.stream_listen),
+                fronts: clone(old.fronts),
+            ),
+            0,
+        )
+        for item in incoming {
+            let next = view item.spec
+            for listen in [clone(next.listen), clone(next.stream_listen)] {
+                if same_listener(old.listen, listen) || same_listener(old.stream_listen, listen) {
+                    install_claim(mut transfers, next.name, old.name, "listener \(listen)", true)
+                }
+            }
+            if list.is_empty(installed) {
+                continue
+            }
+            for row in site_rows(group_sites(next), 0) {
+                for named in row.names {
+                    let mut one = clone(row)
+                    one.names = [clone(named)]
+                    if let Some(name) = site_clash(installed, [take one])? {
+                        install_claim(mut transfers, next.name, old.name, "web name \(name)", false)
+                    }
+                }
+            }
+        }
+    }
+    if let Some(limit) = live.groups {
+        install_capacity(mut transfers, incoming, departing, limit, live.used, true)?
+    }
+    if live.capacity != 0 {
+        install_capacity(mut transfers, incoming, departing, live.capacity, live.wanted, false)?
+    }
+    Ok(take transfers)
+}
+
+fn install_resources(
+    h: Host,
+    revision: DeploymentRevision,
+    owed: List[String],
+) -> Result[operator.InstallResources, DeploymentError] waits {
+    let Some(state) = view revision.installation else {
+        return Error(DeploymentUnknown)
+    }
+    let tenant = view state.plan.tenant
+    let groups = match deployment_get(h, h.t.quotas, tenant)? {
+        Some(q) => Some(q.groups),
+        None => None,
+    }
+    let usage = usage_or_zero(deployment_get(h, h.t.usage, tenant)?)
+    let mut names = clone(owed)
+    for member in state.plan.members {
+        list.push(mut names, "\(revision.name)-\(member)")
+    }
+    list.sort(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut holdings: List[operator.InstallHolding] = []
+    for name in names {
+        if let Some(group) = deployment_get(h, h.t.groups, name)? {
+            list.push(
+                mut holdings,
+                operator.InstallHolding(
+                    name: clone(name),
+                    listen: clone(group.listen),
+                    stream_listen: clone(group.stream_listen),
+                    fronts: clone(group.fronts),
+                    bytes: group_wanted_bytes(h, name),
+                ),
+            )
+        }
+    }
+    let (_, wanted) = node_planned_bytes(h)
+    Ok(operator.InstallResources(
+        holdings: take holdings,
+        groups,
+        used: usage.groups,
+        capacity: h.policy.capacity_bytes,
+        wanted,
+    ))
 }
 
 fn install_early(
     h: Host,
     revision: DeploymentRevision,
     roots: List[DeploymentMemberRow],
-) -> Result[InstallOrder, DeploymentError] waits {
-    let mut early = InstallOrder(immediate: [], transfers: [])
+) -> Result[List[InstallTransfer], DeploymentError] waits {
     let owed = install_owed(h, revision)?
     if list.is_empty(owed) {
-        return Ok(take early)
+        return Ok([])
     }
     let Some(state) = view revision.installation else {
         return Error(DeploymentUnknown)
     }
-    let tenant = view state.plan.tenant
-    let mut added = 0u64
-    let mut growth = 0u64
-    let mut sites: List[GroupSites] = []
-    for i in 0 .. list.len(roots) {
-        if roots[i].already_at {
-            continue
-        }
-        let (_, subject, spec, create) = deployment_intent(state.roots[i])?
-        list.push(mut sites, group_sites(spec))
-        if create && option.is_none(deployment_get(h, h.t.groups, subject.name)?) {
-            added += 1
-        }
-        if h.policy.capacity_bytes != 0 {
-            let asked = option.unwrap_or(spec.memory, 0u64)
-            let held = match vol_read(h, subject.name).run {
-                Some(run) => run.planned_bytes,
-                None => 0u64,
-            }
-            growth = int.saturating_add(growth, int.saturating_sub(asked, held))
+    let mut unchanged: List[String] = []
+    for row in roots {
+        if row.already_at {
+            list.push(mut unchanged, clone(row.name))
         }
     }
-    let mut slots = 0u64
-    if added != 0 {
-        if let Some(q) = deployment_get(h, h.t.quotas, tenant)? {
-            let usage = usage_or_zero(deployment_get(h, h.t.usage, tenant)?)
-            slots = int.saturating_sub(usage.groups + added, q.groups)
-        }
-    }
-    let mut needed_bytes = 0u64
-    if growth != 0 {
-        let (_, wanted) = node_planned_bytes(h)
-        needed_bytes = int.saturating_sub(
-            int.saturating_add(wanted, growth),
-            h.policy.capacity_bytes,
-        )
-    }
-    let mut candidates: List[(String, u64)] = []
-    for name in owed {
-        let group = deployment_get(h, h.t.groups, name)? ?=> |_| DeploymentUnknown
-        if option.is_some(group.retiring) {
-            continue
-        }
-        let mut clash = option.is_some(held_elsewhere(h, name))
-        let installed = GroupSites(
-            group: clone(name),
-            listen: clone(group.listen),
-            stream_listen: clone(group.stream_listen),
-            fronts: clone(group.fronts),
-        )
-        let mut transfer = false
-        for next in sites {
-            if same_listener(group.listen, next.listen)
-                || same_listener(group.listen, next.stream_listen)
-                || same_listener(group.stream_listen, next.listen)
-                || same_listener(group.stream_listen, next.stream_listen) {
-                clash = true
-            }
-            if option.is_some(
-                site_clash(site_rows(installed, 0), site_rows(next, 0))
-                    ?=> |e| DeploymentStore(take e),
-            ) {
-                list.push(mut early.transfers, (clone(next.group), clone(name)))
-                transfer = true
-            }
-        }
-        let size = place_planned_bytes(group)
-        if clash || transfer {
-            if clash {
-                list.push(mut early.immediate, clone(name))
-            }
-            slots = int.saturating_sub(slots, 1u64)
-            needed_bytes = int.saturating_sub(needed_bytes, size)
-        } else {
-            list.push(mut candidates, (clone(name), size))
-        }
-    }
-    for (name, size) in candidates {
-        if slots != 0 || (needed_bytes != 0 && size != 0) {
-            list.push(mut early.immediate, clone(name))
-            slots = int.saturating_sub(slots, 1u64)
-            needed_bytes = int.saturating_sub(needed_bytes, size)
-        }
-    }
-    Ok(take early)
+    let live = install_resources(h, revision, owed)?
+    Ok(install_transfers(live, state.roots, unchanged) ?=> |e| DeploymentStore(take e))
 }
 
 fn install_predecessors(
-    order: InstallOrder,
+    order: List[InstallTransfer],
     roots: List[DeploymentMemberRow],
     name: String,
 ) -> List[u64] {
     let mut later: Map[String, ()] = map.new()
-    for (target, _) in order.transfers {
-        map.insert(mut later, clone(target), ())
+    for item in order {
+        map.insert(mut later, clone(item.target), ())
     }
     if !map.contains(later, name) {
         return []
@@ -767,7 +930,7 @@ fn install_waiting(
     revision: DeploymentRevision,
     name: String,
     mut blocked: List[operator.DeploymentDependency],
-) -> Result[List[String], DeploymentError] waits {
+) -> Result[List[InstallTransfer], DeploymentError] waits {
     if option.is_none(revision.installation) || option.is_none(revision.previous) {
         return Ok([])
     }
@@ -776,10 +939,10 @@ fn install_waiting(
         list.push(mut roots, deployment_member(h, id)?)
     }
     let order = install_early(h, revision, roots)?
-    let mut remove: List[String] = []
-    for (target, holder) in order.transfers {
-        if target == name {
-            list.push(mut remove, clone(holder))
+    let mut remove: List[InstallTransfer] = []
+    for item in order {
+        if item.target == name {
+            list.push(mut remove, clone(item))
         }
     }
     if list.is_empty(remove) {
@@ -805,7 +968,7 @@ fn install_waiting(
 fn install_holders(
     h: Host,
     id: Bytes,
-) -> Result[(Bytes, String, List[String]), DeploymentError] waits {
+) -> Result[(Bytes, String, List[InstallTransfer]), DeploymentError] waits {
     let Some(member) = deployment_get(h, h.t.deployment_members, id)? else {
         return Ok(([], "", []))
     }
@@ -823,17 +986,33 @@ fn install_holders(
     Ok((take head, clone(revision.name), take remove))
 }
 
+fn transfer_holders(order: List[InstallTransfer]) -> List[String] {
+    let mut holders: List[String] = []
+    for item in order {
+        if !list.contains(holders, item.holder) {
+            list.push(mut holders, clone(item.holder))
+        }
+    }
+    take holders
+}
+
 fn install_takeover(
     mut h: Host,
     id: Bytes,
+    creating: bool,
     mut out: List[launcher.Request],
 ) -> Result[(), DeploymentError] waits {
     let (head, app, remove) = install_holders(h, id)?
-    for holder in remove {
-        install_remove_member(mut h, head, app, holder, mut out)?
-        if let Some(g) = deployment_get(h, h.t.groups, holder)? {
-            if option.is_none(g.retiring) {
-                return Error(DeploymentWait("\(app) is waiting for \(holder) to stop"))
+    for item in remove {
+        if creating && !item.at_creation {
+            continue
+        }
+        install_remove_member(mut h, head, app, item.holder, mut out)?
+        if let Some(g) = deployment_get(h, h.t.groups, item.holder)? {
+            if item.at_creation || option.is_none(g.retiring) {
+                return Error(DeploymentWait(
+                    "\(item.target) is waiting for \(item.holder) to release \(item.reason)",
+                ))
             }
         }
     }
@@ -863,26 +1042,43 @@ fn install_loss(
     if !deployment_has(revision, id) || option.is_none(revision.previous) {
         return Ok(clone(why))
     }
-    let prefix = "\(app)-"
-    let mut keys = store.range(tx, t.install_members, Included(clone(prefix)), Unbounded)
-        ?=> |e| Store(take e)
+    let mut previous = clone(revision.previous)
     let mut missing: List[String] = []
-    while let Some((group, install)) = st(store.next_in(tx, mut keys))? {
-        if !string.starts_with(group, prefix) {
+    // A failed revision may itself have left an earlier member serving.
+    while let Some(digest) = replace(mut previous, None) {
+        let Some(prior) = st(store.fetch(tx, t.deployment_revisions, digest))? else {
             break
         }
-        let key = string.slice(group, string.byte_len(prefix), string.byte_len(group))
-        if install != owner
-            || list.contains(state.plan.members, key)
-            || option.is_none(st(store.fetch(tx, t.name_generations, group))?) {
-            continue
+        let Some(old) = view prior.installation else {
+            break
         }
-        if let Some(g) = st(store.fetch(tx, t.groups, group))? {
-            if option.is_none(g.retiring) {
+        let mut complete = true
+        for i in 0 .. list.len(prior.requests) {
+            let Some(member) = st(store.fetch(tx, t.deployment_members, prior.requests[i]))? else {
                 continue
             }
+            if member.job {
+                continue
+            }
+            if option.is_none(member.candidate.selection) {
+                complete = false
+                continue
+            }
+            if list.contains(state.plan.members, old.plan.members[i])
+                || list.contains(missing, member.name) {
+                continue
+            }
+            if let Some(g) = st(store.fetch(tx, t.groups, member.name))? {
+                if option.is_none(g.retiring) {
+                    continue
+                }
+            }
+            list.push(mut missing, clone(member.name))
         }
-        list.push(mut missing, clone(group))
+        if complete {
+            break
+        }
+        previous = clone(prior.previous)
     }
     if list.is_empty(missing) {
         return Ok(clone(why))
@@ -890,7 +1086,7 @@ fn install_loss(
     let mut names = string.new()
     string.join(mut names, missing, ", ")
     Ok(
-        "\(name) failed: \(why). Retired members: \(names). Use hirsel rollback to restore them with their Stores.",
+        "\(name) failed (\(why)). Use hirsel rollback to restore the retired members \(names) with their Stores.",
     )
 }
 
@@ -899,9 +1095,7 @@ fn install_record(
     t: Tables,
     revision: DeploymentRevision,
     digest: Bytes,
-    early: List[String],
-) -> Result[List[(String, GroupRow, bool)], Refused] {
-    let mut removed: List[(String, GroupRow, bool)] = []
+) -> Result[(), Refused] {
     if let Some(saved) = view revision.installation {
         let plan = view saved.plan
         let key = install_key(plan.tenant, plan.alias)
@@ -909,10 +1103,6 @@ fn install_record(
             || st(store.fetch(tx, t.deployment_heads, revision.name))? != revision.previous
             || option.is_some(st(store.fetch(tx, t.install_operations, plan.operation))?) {
             return Error(Denied("installation guard changed"))
-        }
-        for name in early {
-            let (row, gone) = retire_rows(mut tx, t, name, Keep)?
-            list.push(mut removed, (clone(name), take row, gone))
         }
         if let Some(binding) = view plan.attachment {
             record_attachment(mut tx, t, saved, binding, revision.previous, digest)?
@@ -927,7 +1117,7 @@ fn install_record(
             ))?
         }
     }
-    Ok(take removed)
+    Ok(())
 }
 
 fn install_hub(
