@@ -1930,3 +1930,247 @@ fn builds_use_the_quietest_eligible_general_box_and_timings_use_pmu_hosts(
     assert(commands.awaited_boxes(hosts, [], general, []) == [])
     Ok(())
 }
+
+fn read_repo_text(root: Dir, path: String) -> Result[String, String] waits {
+    let mut f = std.file.open(root, clone(path), Read) ?=> |_| "cannot open \(path)"
+    let mut buf: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536u64)
+    loop {
+        list.clear(mut chunk)
+        let n = std.file.read_into(mut f, mut chunk) ?=> |_| "cannot read \(path)"
+        if n == 0u64 {
+            break
+        }
+        list.extend(mut buf, chunk)
+    }
+    let _ = std.file.close(take f)
+    Ok(string.lossy_utf8(buf))
+}
+
+fn count_occurrences(haystack: String, needle: String) -> u64 {
+    let mut count = 0u64
+    let mut from = 0u64
+    let step = order.max(string.byte_len(needle), 1u64)
+    while let Some(at) = string.find(haystack, from, needle) {
+        count += 1u64
+        from = at + step
+    }
+    count
+}
+
+@test
+fn board_c_incremental_probes_exist_uniquely_and_survive_compile_reports_beside_evidence(
+    root: Dir,
+) -> Result[(), String] waits {
+    let probes = commands.incremental_probes()
+    assert(list.len(probes) >= 4u64)
+    for p in probes {
+        let rel = "\(p.package_dir)/\(p.edit_file)"
+        let src = read_repo_text(root, clone(rel))?
+        assert(count_occurrences(src, p.before) == 1u64)
+        assert(p.before != p.after)
+    }
+    let script = commands.compile_probe_script("$HOME/.cache/hirsel/self-host/hirsel")
+    assert(string.contains(script, "mktemp -d"))
+    assert(string.contains(script, "--report-phases"))
+    assert(!string.contains(script, "--emit-evidence"))
+    assert(!string.contains(script, "--prof-markers"))
+    let warm_raw =
+        "{\"v\":2,\"exit\":0,\"result\":{\"phases\":[{\"name\":\"check\",\"ns\":1200000},{\"name\":\"lower\",\"ns\":300000}],\"counters\":{\"compiled\":0,\"reused\":0,\"rechecked\":0}}}"
+    let body_raw =
+        "{\"v\":2,\"exit\":0,\"result\":{\"phases\":[{\"name\":\"check\",\"ns\":4500000},{\"name\":\"lower\",\"ns\":8200000}],\"counters\":{\"compiled\":1,\"reused\":48,\"rechecked\":1},\"invalidation\":{\"reused\":48,\"reasons\":{\"body_changed\":1}}}}"
+    let evidence_raw =
+        "{\"v\":2,\"exit\":0,\"result\":{\"phases\":[{\"name\":\"check\",\"ns\":15000000},{\"name\":\"codegen\",\"ns\":22000000}],\"counters\":{\"compiled\":20,\"reused\":0,\"rechecked\":20},\"native\":{\"evidence\":\"ok\"}}}"
+    let probe_stdout = "@probe json warm_noop \(warm_raw)\n@probe json body_only \(body_raw)\n@probe speedtest warm_noop \(body_raw)\n@probe_err broken failed\n"
+    let (parsed, errors) = commands.parse_compile_probe_output(probe_stdout)
+    assert(list.len(parsed) == 2u64)
+    assert(list.len(errors) == 2u64)
+    assert(parsed[0].0 == "report-phases_probe_json_warm_noop.json")
+    assert(parsed[0].1.project == "json" && parsed[0].1.edit_kind == model.compile_speed.WarmNoOp)
+    assert(parsed[1].0 == "report-phases_probe_json_body_only.json")
+    assert(parsed[1].1.project == "json" && parsed[1].1.edit_kind == model.compile_speed.BodyOnly)
+    // Persist probe files alongside a classic evidence sidecar and a legacy cold-tagged evidence file.
+    let (ev_sidecars, _) = commands.sidecars("json", evidence_raw)
+    assert(list.len(ev_sidecars) == 1u64)
+    let mut files: List[(String, String)] = []
+    for (name, report) in parsed {
+        list.push(mut files, (clone(name), model.compile_speed.report_json(report)))
+    }
+    for (name, body) in ev_sidecars {
+        if string.starts_with(name, "report-phases") {
+            list.push(mut files, (clone(name), clone(body)))
+        }
+    }
+    let legacy_cold = model
+        .compile_speed
+        .report_json(model.compile_speed.CompileReport(
+        schema: "report-phases",
+        project: "parquet",
+        edit_kind: model.compile_speed.Cold,
+        wall_ns: 9000000u64,
+        queue_ns: 0u64,
+        replay_floor_ns: 0u64,
+        stages: [
+            model.compile_speed.CompileStage(
+                name: "codegen",
+                wall_ns: 9000000u64,
+                queue_ns: 0u64,
+                worker_work_ns: 0u64,
+                work_done: 10u64,
+                reused_bodies: 0u64,
+                changed_body_work: 0u64,
+                invalidation: model.compile_speed.BodyKeyCause(
+                    key: "",
+                    cause: "",
+                    first_difference: "",
+                ),
+            ),
+        ],
+    ))
+    list.push(mut files, ("report-phases_parquet.json", legacy_cold))
+    let loaded = commands.parse_compile_report_files(files)
+    assert(list.len(loaded) == 4u64)
+    assert(loaded[0].edit_kind == model.compile_speed.WarmNoOp)
+    assert(loaded[1].edit_kind == model.compile_speed.BodyOnly)
+    assert(loaded[2].edit_kind == model.compile_speed.Evidence)
+    assert(loaded[3].edit_kind == model.compile_speed.Evidence)
+    // Even if a WarmNoOp or BodyOnly report uses the classic filename, it is never clobbered.
+    assert(
+        commands.normalize_compile_report_kind(
+            "report-phases_json.json",
+            model.compile_speed.WarmNoOp,
+            "json",
+        )
+            == model.compile_speed.WarmNoOp,
+    )
+    assert(
+        commands.normalize_compile_report_kind(
+            "report-phases_json.json",
+            model.compile_speed.BodyOnly,
+            "json",
+        )
+            == model.compile_speed.BodyOnly,
+    )
+    let ranked = model.compile_speed.rank(loaded)
+    let md = model.compile_speed.render_markdown(clone(ranked))
+    let js = model.compile_speed.render_json(ranked)
+    assert(string.contains(md, "| json | warm no-op |"))
+    assert(string.contains(md, "| json | body-only edit |"))
+    assert(string.contains(md, "| json | instrumented evidence |"))
+    assert(string.contains(md, "| parquet | instrumented evidence |"))
+    assert(string.contains(js, "\"edit_kind\":\"warm no-op\""))
+    assert(string.contains(js, "\"edit_kind\":\"body-only edit\""))
+    assert(string.contains(js, "\"edit_kind\":\"instrumented evidence\""))
+    Ok(())
+}
+
+@test
+fn portable_failure_strips_exec_policy_banner_and_portable_policy_admits_shell(
+    root: Dir,
+) -> Result[(), String] waits {
+    let policy = read_repo_text(root, "tools/perf/portable/exec.policy")?
+    assert(string.contains(policy, "(\"shell\", Profile("))
+    assert(string.contains(policy, "image: \"/usr/bin/bash\""))
+    assert(string.contains(policy, "[Lit(\"-c\"), Any, Rest]"))
+    let raw =
+        "policy local/perf_portable.main.main for linux-x86_64\n  child processes: only the named profiles\n  files: a directory grant covers the whole filesystem\n  Args (build)\n  Exec=shell sha256:8dc49584 (build)\nexec: shell: image /usr/bin/bash, interpreter /lib64/ld-linux-x86-64.so.2, policy 8dc49584\nws-fanout: preparing\nws-fanout/fanout-50 hirsel: FAILED: instructions_per_op is not positive\n"
+    let budget = commands.RowBudget(limit_s: 30u64, lock_wait_s: 30u64)
+    let commands.Refused(msg) = commands.portable_end(raw, Exited(1), budget) else {
+        return Error("expected Refused")
+    }
+    assert(!string.contains(msg, "policy local/perf_portable"))
+    assert(string.starts_with(msg, "portable runner failed: ws-fanout: preparing"))
+    assert(string.contains(msg, "instructions_per_op is not positive"))
+    let denied =
+        "policy local/perf_portable.main.main for linux-x86_64\n  Args (build)\nexec: shell: denied argv\n"
+    let commands.Refused(denied_msg) = commands.portable_end(denied, Exited(126), budget) else {
+        return Error("expected Refused for denied")
+    }
+    assert(string.contains(denied_msg, "exec: shell: denied argv"))
+    Ok(())
+}
+
+@test
+fn four_unblocked_axes_cover_and_portable_workloads_have_no_missing_rust_toolchain_pin(
+    root: Dir,
+) -> Result[(), String] waits {
+    let portfolio = mine.manifest.load_portfolio(root)?
+    let Some(w_ds) = mine.manifest.find_workload(portfolio, "data_structures") else {
+        return Error("missing data_structures")
+    }
+    let Some(w_flex) = mine.manifest.find_workload(portfolio, "flex_layout") else {
+        return Error("missing flex_layout")
+    }
+    let Some(w_deep) = mine.manifest.find_workload(portfolio, "deep_parser") else {
+        return Error("missing deep_parser")
+    }
+    assert(w_ds.axis == GenericsMonomorphization)
+    assert(w_flex.axis == GenericsMonomorphization)
+    assert(w_deep.axis == DeepRecursion)
+    let ds_json = read_repo_text(
+        root,
+        "tools/perf/portable/workloads/data-structures/workload.json",
+    )?
+    let st_json = read_repo_text(root, "tools/perf/portable/workloads/speedtest/workload.json")?
+    assert(!string.contains(ds_json, "RUSTUP_TOOLCHAIN=1.99.1"))
+    assert(!string.contains(st_json, "RUSTUP_TOOLCHAIN=1.99.1"))
+    // Build measured receipts for all four previously-unmeasured axes and verify full coverage.
+    let mut rows: List[commands.MineReceipt] = []
+    for (
+        id,
+        axis,
+    ) in [
+        ("data_structures", model.vocab.GenericsMonomorphization),
+        ("flex_layout", model.vocab.GenericsMonomorphization),
+        ("bigint", model.vocab.WideIntU128Bigint),
+        ("wide_arith", model.vocab.WideIntU128Bigint),
+        ("http", model.vocab.SyscallFfiBoundary),
+        ("ws_fanout", model.vocab.SyscallFfiBoundary),
+        ("proc_dag", model.vocab.SyscallFfiBoundary),
+    ] {
+        let mut receipt = measured(NEW_KIT)
+        receipt.workload_id = clone(id)
+        receipt.axis = axis
+        let mut r = swept(id, [])
+        r.status = "measured"
+        r.candidate = Some(take receipt)
+        r.profile_samples = 2400u64
+        r
+            .observations = [
+            model.coverage.ExecutedSamples(axis: axis, samples: 2400u64, total: 2400u64),
+        ]
+        list.push(mut rows, take r)
+    }
+    let mut comp = answered("compiler", "[2,3,-2,-3,1]")?
+    comp.timing = Some(commands.evaluate_interleaved_ab("compiler", 0, 0, [pair("a", "a")], 0.02))
+    commands.compile_peers("\(builds(0, mine.compile_peer.ROUNDS))\n@others\n200\n", mut comp)
+    list.push(mut rows, take comp)
+    let mut inputs: List[model.coverage.Workload] = []
+    for row in rows {
+        if let Some(receipt) = row.candidate {
+            list.push(
+                mut inputs,
+                model.coverage.Workload(
+                    receipt: clone(receipt),
+                    observations: clone(row.observations),
+                ),
+            )
+        }
+    }
+    let planned = commands.planned_axes(rows, Ok(portfolio))
+    let matrix = model.coverage.derive_matrix(NEW_KIT, "now", inputs, [], planned)
+    for axis in [
+        model.vocab.GenericsMonomorphization,
+        model.vocab.WideIntU128Bigint,
+        model.vocab.SyscallFfiBoundary,
+        model.vocab.ExternalCompileTimePeer,
+    ] {
+        assert(status(matrix, axis) == model.coverage.Covered)
+        for cell in matrix.axes {
+            if cell.axis == axis {
+                assert(list.is_empty(cell.missed))
+            }
+        }
+    }
+    Ok(())
+}

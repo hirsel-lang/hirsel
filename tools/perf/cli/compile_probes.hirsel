@@ -1,0 +1,354 @@
+// Board C incremental compile-speed probes (`WarmNoOp` and `BodyOnly`) over a representative
+// set of benchmark apps staged in a scratch directory without mutating tracked repository files.
+
+pub type IncrementalProbe: key {
+    project: String,
+    package_dir: String,
+    edit_file: String,
+    before: String,
+    after: String,
+    build_flags: List[String]
+}
+
+/// Representative core benchmark apps staged from `portable_sources()` for clean `WarmNoOp` and
+/// single-function-body `BodyOnly` compile-phase measurements.
+pub fn incremental_probes() -> List[IncrementalProbe] {
+    [
+        IncrementalProbe(
+            project: "json",
+            package_dir: "tools/perf/portable/workloads/json/sums",
+            edit_file: "main.hirsel",
+            before: "Closed(id) => id,",
+            after: "Closed(id) => id + 1u64,",
+            build_flags: ["--grant", "Args", "--grant", "Clock", "--grant", "Stdout"],
+        ),
+        IncrementalProbe(
+            project: "clickbench",
+            package_dir: "tools/perf/portable/workloads/clickbench/hirsel",
+            edit_file: "main.hirsel",
+            before: "let v = i * 104729 % 250007",
+            after: "let v = (i * 104729 + 1u64) % 250007",
+            build_flags: ["--grant", "Args", "--grant", "Clock", "--grant", "Stdout", "--dir", "."],
+        ),
+        IncrementalProbe(
+            project: "flex_layout",
+            package_dir: "tools/perf/portable/workloads/flex-layout/hirsel",
+            edit_file: "main.hirsel",
+            before: "visited != 0 && float.eq(tree.local_rects[0].w, width)",
+            after: "visited > 0 && float.eq(tree.local_rects[0].w, width)",
+            build_flags: [
+                "--grant",
+                "Args",
+                "--grant",
+                "Clock",
+                "--grant",
+                "Stdout",
+                "--grant",
+                "Tasks",
+                "--dir",
+                ".",
+            ],
+        ),
+        IncrementalProbe(
+            project: "codecs",
+            package_dir: "tools/perf/portable/workloads/flate/hirsel",
+            edit_file: "main.hirsel",
+            before: "let mut end = i + 5552u64",
+            after: "let mut end = i + 5553u64",
+            build_flags: ["--grant", "Args", "--grant", "Clock", "--grant", "Stdout", "--dir", "."],
+        ),
+        IncrementalProbe(
+            project: "speedtest",
+            package_dir: "tools/perf/portable/workloads/speedtest/hirsel",
+            edit_file: "main.hirsel",
+            before: "let mut i = 5u64",
+            after: "let mut i = 7u64",
+            build_flags: ["--grant", "Args", "--grant", "Clock", "--grant", "Stdout"],
+        ),
+    ]
+}
+
+pub fn probe_filename(project: String, edit_kind: model.compile_speed.EditKind) -> String {
+    let suffix = match edit_kind {
+        WarmNoOp => "warm_noop",
+        BodyOnly => "body_only",
+        Cold => "cold",
+        Evidence => "evidence",
+        Signature => "signature",
+        Dep => "dep",
+        GenericInstance => "generic_instance",
+        Toolchain => "toolchain",
+    }
+    "report-phases_probe_\(project)_\(suffix).json"
+}
+
+/// Preserves real incremental `WarmNoOp` and `BodyOnly` reports when loading Board C sidecars
+/// while continuing to label legacy/evidence `report-phases_<project>.json` files as `Evidence`.
+pub fn normalize_compile_report_kind(
+    name: String,
+    edit_kind: model.compile_speed.EditKind,
+    project: String,
+) -> model.compile_speed.EditKind {
+    match edit_kind {
+        WarmNoOp | BodyOnly => edit_kind,
+        Cold
+            | Evidence
+            | Signature
+            | Dep
+            | GenericInstance
+            | Toolchain => if name == "report-phases_\(project).json" {
+            model.compile_speed.Evidence
+        } else {
+            edit_kind
+        },
+    }
+}
+
+/// Parses `(filename, raw_json)` Board C compile-phase sidecars while preserving `WarmNoOp` and
+/// `BodyOnly` probe reports alongside `Evidence` builds.
+pub fn parse_compile_report_files(
+    files: List[(String, String)],
+) -> List[model.compile_speed.CompileReport] {
+    let mut out: List[model.compile_speed.CompileReport] = []
+    for (name, raw) in files {
+        if let Ok(take report) = model.compile_speed.parse_report(raw) {
+            let mut saved = take report
+            saved
+                .edit_kind = normalize_compile_report_kind(
+                clone(name),
+                saved.edit_kind,
+                clone(saved.project),
+            )
+            list.push(mut out, take saved)
+        }
+    }
+    take out
+}
+
+fn shell_quote(text: String) -> String {
+    let mut s = "'"
+    std.string.push_replaced(mut s, text, "'", "'\\''")
+    string.push(mut s, "'")
+    take s
+}
+
+/// Shell script that reads a `portable_sources()` tarball from stdin into a throwaway scratch dir
+/// and runs a seed build, a clean `WarmNoOp` build, and a single-function-body `BodyOnly` build
+/// for every configured probe app.
+pub fn compile_probe_script(kit: String) -> String {
+    let probes = incremental_probes()
+    let mut extract = string.from("core/vendor")
+    for p in probes {
+        string.push(mut extract, " ")
+        string.push(mut extract, shell_quote(clone(p.package_dir)))
+    }
+    let mut s =
+        #|set -eu
+        #|tmp=$(mktemp -d "${TMPDIR:-/tmp}/hirsel-compile-probes.XXXXXX")
+        #|trap 'rm -rf "$tmp"' EXIT
+        #|export LC_ALL=C HIRSEL_NO_RESIDENT=1 HIRSEL_CACHE_DIR="$tmp/cache" HIRSEL_MAX_JOBS=4
+        #|
+    string.push(mut s, "h=\(kit_word(remote_home_path(kit)))\n")
+    string.push(
+        mut s,
+        #|if test -d "$h"; then h=$h/hirsel; fi
+        #|test -x "$h" || { echo "missing kit $h" >&2; exit 1; }
+        #|
+        ,
+    )
+    string.push(mut s, "tar -xzf - -C \"$tmp\" \(extract)\n")
+    string.push(
+        mut s,
+        #|run_probe() {
+        #|  local name=$1 pkg=$2 rel=$3 before=$4 after=$5
+        #|  shift 5
+        #|  local work="$tmp/work-$name"
+        #|  mkdir -p "$work"
+        #|  cp -R "$tmp/$pkg" "$work/app"
+        #|  cd "$work"
+        #|  "$h" lock app --offline --package-store "$tmp/core/vendor" >/dev/null
+        #|  "$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin" >/dev/null
+        #|  local warm body
+        #|  warm=$("$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin")
+        #|  printf '@probe %s warm_noop %s\n' "$name" "$(printf '%s' "$warm" | tr -d '\n')"
+        #|  awk -v b="$before" -v a="$after" 'BEGIN{n=0} {i=index($0,b); if(!n && i>0){$0=substr($0,1,i-1) a substr($0,i+length(b)); n=1} print} END{if(!n) exit 7}' "$work/app/$rel" > "$work/app/$rel.new"
+        #|  mv "$work/app/$rel.new" "$work/app/$rel"
+        #|  body=$("$h" build app --release --frozen --offline --package-store "$tmp/core/vendor" --no-debug-bundle --json --report-phases "$@" -o "$work/bin")
+        #|  printf '@probe %s body_only %s\n' "$name" "$(printf '%s' "$body" | tr -d '\n')"
+        #|}
+        #|
+        ,
+    )
+    for p in probes {
+        let mut flags = string.new()
+        for f in p.build_flags {
+            string.push(mut flags, " ")
+            string.push(mut flags, shell_quote(clone(f)))
+        }
+        string.push(
+            mut s, "( run_probe \(shell_quote(p.project)) \(shell_quote(p.package_dir)) \(shell_quote(p.edit_file)) \(shell_quote(p.before)) \(shell_quote(p.after))\(flags) ) || printf '@probe_err %s failed\\n' \(shell_quote(p.project))\n",
+        )
+    }
+    take s
+}
+
+fn expected_probe_kind(tag: String) -> Option[model.compile_speed.EditKind] {
+    match tag {
+        "warm_noop" => Some(model.compile_speed.WarmNoOp),
+        "body_only" => Some(model.compile_speed.BodyOnly),
+        _ => None,
+    }
+}
+
+/// Parses `@probe <project> <warm_noop|body_only> <json>` lines emitted by `compile_probe_script`.
+/// Refuses any report whose observed `edit_kind` does not match the probe tag.
+pub fn parse_compile_probe_output(
+    output: String,
+) -> (List[(String, model.compile_speed.CompileReport)], List[String]) {
+    let mut reports: List[(String, model.compile_speed.CompileReport)] = []
+    let mut errors: List[String] = []
+    let mut next = 0u64
+    while let Some((line, after)) = string.next_split(output, next, "\n") {
+        next = after
+        let trimmed = string.trim(line)
+        if let Some(err) = string.strip_prefix(trimmed, "@probe_err ") {
+            list.push(mut errors, "compile probe: \(err)")
+            continue
+        }
+        let Some(rest) = string.strip_prefix(trimmed, "@probe ") else {
+            continue
+        }
+        let Some((project_s, after_proj)) = string.split_once(rest, " ") else {
+            list.push(mut errors, "compile probe: incomplete line")
+            continue
+        }
+        let Some((tag_s, raw_json)) = string.split_once(after_proj, " ") else {
+            list.push(mut errors, "compile probe \(project_s): missing payload")
+            continue
+        }
+        let project = string.from(project_s)
+        let tag = string.from(tag_s)
+        let Some(expected) = expected_probe_kind(clone(tag)) else {
+            list.push(mut errors, "compile probe \(project): unknown probe kind \(tag)")
+            continue
+        }
+        match model.compile_speed.parse_report(string.from(raw_json)) {
+            Ok(take parsed) => {
+                if parsed.edit_kind != expected {
+                    list.push(
+                        mut errors, "compile probe \(project) (\(tag)): got \(model.compile_speed.edit_kind_name(parsed.edit_kind))",
+                    )
+                    continue
+                }
+                let mut saved = take parsed
+                saved.project = clone(project)
+                let filename = probe_filename(project, saved.edit_kind)
+                list.push(mut reports, (filename, take saved))
+            },
+            Error(
+                e,
+            ) => list.push(
+                mut errors, "compile probe \(project) (\(tag)): \(model.compile_speed.error_text(e))",
+            ),
+        }
+    }
+    (take reports, take errors)
+}
+
+fn pick_probe_box(
+    candidates: List[String],
+    reserved: List[String],
+    machines: Map[String, Machine],
+) -> Option[String] {
+    let mut best: Option[String] = None
+    let mut least = int.U64_MAX
+    for box in candidates {
+        if list.contains(reserved, box) {
+            continue
+        }
+        if let Some(m) = map.get(machines, box) {
+            if m.kit_sha == "" {
+                continue
+            }
+            let load = m.load / order.max(list.len(m.topo.cores), 1u64)
+            if load < least {
+                least = load
+                best = Some(clone(box))
+            }
+        }
+    }
+    best
+}
+
+fn stream_probe_sources(
+    env: RuntimeEnv,
+    path: String,
+    box: String,
+    cmd: String,
+    seconds: u64,
+) -> Result[String, String] waits {
+    let rel = data_path(env.data, "\(path)/compile-probes-source.tar.gz") ?=> |e| fail_text(e)
+    let mirror = source_mirror(env.environment) ?=> |e| fail_text(e)
+    let argv = source_archive(
+        mirror,
+        archive_absolute_path(data_root(path), rel),
+        "origin/main",
+        portable_sources(),
+    )
+    let ran = match exec(env, GIT, argv, "", 120u64) {
+        Ok(_) => {
+            check_open(env, box)?
+            let mut body = std.file.open(env.data, rel, Read)
+                ?=> |e| "cannot open the probe sources: \(host.durable.io_text(e))"
+            let reply = transport.stream(
+                env.e,
+                env.c,
+                portable_spec(box, cmd, PORTABLE_OUTPUT_MAX),
+                mut body,
+                PORTABLE_OUTPUT_MAX,
+                core.host.mono_ns(env.c) + seconds * 1000000000u64,
+            )?
+            let text = string.lossy_utf8(reply.stdout)
+            match reply.termination {
+                Exited(0) if !reply.truncated => Ok(text),
+                Exited(..) | Signalled(..) => Error("compile probes failed: \(string.trim(text))"),
+            }
+        },
+        Error(e) => Error(fail_text(e)),
+    }
+    if let Error(e) = std.file.remove(env.data, rel) {
+        let _ = ran?
+        return Error("cannot remove \(rel): \(host.durable.io_text(e))")
+    }
+    ran
+}
+
+/// Runs the Board C incremental compile probes on an open box and persists their `WarmNoOp` and
+/// `BodyOnly` compile-phase reports into `d`.
+fn run_compile_probes(
+    env: RuntimeEnv,
+    path: String,
+    d: Dir,
+    kit: String,
+    candidates: List[String],
+    machines: Map[String, Machine],
+) -> List[String] waits {
+    let reserved = match reserved_now(env) {
+        Ok(list) => list,
+        Error(why) => return ["compile probes skipped: \(why)"],
+    }
+    let Some(box) = pick_probe_box(candidates, reserved, machines) else {
+        return ["compile probes skipped: no open box available"]
+    }
+    let output = match stream_probe_sources(env, path, box, compile_probe_script(kit), 180u64) {
+        Ok(text) => text,
+        Error(why) => return [why],
+    }
+    let (reports, mut errors) = parse_compile_probe_output(output)
+    for (filename, report) in reports {
+        if let Error(e) = put(d, filename, model.compile_speed.report_json(report)) {
+            list.push(mut errors, "compile probe save \(filename): \(fail_text(e))")
+        }
+    }
+    take errors
+}
