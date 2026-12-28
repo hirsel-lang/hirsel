@@ -1,0 +1,625 @@
+// Drives one Log Unit on a real directory, with the head's two credits and a
+// cut's file traffic behind every rotation. See
+// tools/perf/suites/store_journal_1m/README.md.
+type Shape {
+    width: u64,
+    window: u64,
+    rate: u64,
+    seconds: u64,
+    cut: u64,
+    pack: u64
+}
+
+const FRAME: u64 = 104
+
+const GROUP_BYTES: u32 = 4194304
+
+const SLOTS: u64 = 100001
+
+// Slow intervals are counted from here. Twice the target interval at width 256.
+const SLOW_US: u64 = 512
+
+type Tally {
+    counts: List[u64],
+    total: u64,
+    worst: u64
+}
+
+fn tally() -> Tally {
+    let mut counts: List[u64] = list.with_capacity(SLOTS)
+    list.fill(mut counts, SLOTS, 0u64)
+    Tally(counts: take counts, total: 0, worst: 0)
+}
+
+fn record(mut t: Tally, ns: u64) {
+    let slot = order.min(ns / 1000, SLOTS - 1)
+    t.counts[slot] += 1
+    t.total += 1
+    t.worst = order.max(t.worst, ns)
+}
+
+fn permille(t: Tally, rank: u64) -> u64 {
+    let need = (t.total * rank + 999) / 1000
+    let mut seen = 0u64
+    for slot in 0u64 .. SLOTS {
+        seen += t.counts[slot]
+        if seen >= need && seen != 0 {
+            return slot
+        }
+    }
+    0
+}
+
+fn slow(t: Tally) -> u64 {
+    let mut found = 0u64
+    for slot in SLOW_US .. SLOTS {
+        found += t.counts[slot]
+    }
+    found
+}
+
+fn report(out: Stdout, name: String, t: Tally) waits {
+    let line = "  \(name) n=\(t.total) slow=\(slow(t)) p50=\(permille(t, 500)) p95=\(permille(t, 950)) p99=\(permille(t, 990)) p999=\(permille(t, 999)) max=\(t.worst / 1000)\n"
+    result.unwrap(stdout.write(out, line))
+}
+
+type Cut: send + cross {
+    seq: u64,
+    pack: u64
+}
+
+// When each stage of a cut ended.
+type CutDone: send + cross {
+    started: u64,
+    packed: u64,
+    named: u64,
+    removed: u64
+}
+
+fn publish(d: Dir, name: String, bytes_out: Bytes) waits {
+    let temporary = "\(name).tmp"
+    let mut file = result.unwrap(host.open(d, temporary, Write))
+    result.unwrap(host.write(mut file, bytes_out))
+    result.unwrap(host.sync(mut file))
+    result.unwrap(host.close(take file))
+    result.unwrap(host.rename(d, temporary, name))
+}
+
+// The file operations of one Directory cut: a pack in 512 KiB writes with a
+// sync per MiB, both manifest slots, then the retired files.
+fn cut_unit(
+    d: Dir,
+    c: Clock,
+    take ready: core.Client[core.Client[Cut]],
+    take done: core.Client[CutDone],
+) -> Result[(), Exit] waits {
+    let (asks, asked): (core.Client[Cut], Inbox[Cut]) = result.unwrap(conn.new(1, bytes 0))
+    result.unwrap(conn.send(ready, take asks))
+    drop(take ready)
+    let mut chunk: Bytes = list.with_capacity(524288)
+    list.fill(mut chunk, 524288, 90u8)
+    let mut slot: Bytes = list.with_capacity(4096)
+    list.fill(mut slot, 4096, 7u8)
+    while let Ok(cut) = conn.receive(asked) forever {
+        let started = host.mono_ns(c)
+        if cut.pack != 0 {
+            let mut file = result.unwrap(host.open(d, "p-\(cut.seq).tmp", Write))
+            let mut at = 0u64
+            while at < cut.pack forever {
+                result.unwrap(host.write(mut file, chunk))
+                at += 524288
+                if at % 1048576 == 0 {
+                    result.unwrap(host.sync(mut file))
+                }
+            }
+            result.unwrap(host.sync(mut file))
+            result.unwrap(host.close(take file))
+            result.unwrap(host.rename(d, "p-\(cut.seq).tmp", "p-\(cut.seq)"))
+            result.unwrap(host.sync_dir(d))
+        }
+        let packed = host.mono_ns(c)
+        publish(d, "MANIFEST", slot)
+        result.unwrap(host.sync_dir(d))
+        publish(d, "MANIFEST.1", slot)
+        result.unwrap(host.sync_dir(d))
+        let named = host.mono_ns(c)
+        let _ = host.remove(d, "j-\(cut.seq)")
+        let _ = host.remove(d, "j-\(cut.seq).end")
+        let _ = host.remove(d, "p-\(cut.seq - 1)")
+        let removed = host.mono_ns(c)
+        let answer = CutDone(started, packed, named, removed)
+        if let Error(_) = conn.send(done, answer) {
+            break
+        }
+    }
+    Ok(())
+}
+
+type Load {
+    shape: Shape,
+    started: u64,
+    submitted: u64,
+    acked: u64,
+    written: u64,
+    writes: u64,
+    half: bool,
+    last_write: u64,
+    ready_at: List[u64],
+    gaps: Tally,
+    cut_gaps: Tally,
+    // The current cut's gaps, each with its end, until the cut reports its stages.
+    held: List[(u64, u64)],
+    calls: Tally,
+    cut_calls: Tally,
+    turns: Tally,
+    answers: Tally,
+    rotated_at: Option[u64],
+    turn_after: Option[(u64, u64)],
+    cutting: bool,
+    cuts: u64
+}
+
+fn arrival(load: Load, frame: u64) -> u64 {
+    load.started + frame * 1000000000 / load.shape.rate
+}
+
+// Takes one ack. True when it answers the rotation.
+fn settle(mut load: Load, ack: journal.DirAck, now: u64) -> bool {
+    let (last, joined) = match ack {
+        DirJournaled(last, _) => (last, false),
+        DirCoalesced(last, _) => (last, true),
+        DirRotated(_) => {
+            if let Some(at) = load.rotated_at {
+                record(mut load.answers, now - at)
+            }
+            load.rotated_at = None
+            return true
+        },
+        DirBroken(_) => fail("journal bench: the Log Unit failed"),
+    }
+    let busy = load.cutting || option.is_some(load.rotated_at)
+    // A joined write sends two acks.
+    let complete = !joined || load.half
+    load.half = joined && !load.half
+    if complete {
+        load.writes += 1
+        if load.last_write != 0 {
+            if busy {
+                record(mut load.cut_gaps, now - load.last_write)
+                list.push(mut load.held, (now, now - load.last_write))
+            } else {
+                record(mut load.gaps, now - load.last_write)
+            }
+        }
+        load.last_write = now
+    }
+    if let Some((after, at)) = load.turn_after && last > after {
+        record(mut load.turns, now - at)
+        load.turn_after = None
+    }
+    let rate = load.shape.rate
+    let window = load.shape.window
+    if rate != 0 || window != 0 {
+        for frame in load.acked + 1 .. last + 1 {
+            let from = if rate != 0 {
+                arrival(load, frame)
+            } else {
+                replace(mut load.ready_at[frame % window], now)
+            }
+            let waited = int.saturating_sub(now, from)
+            if busy {
+                record(mut load.cut_calls, waited)
+            } else {
+                record(mut load.calls, waited)
+            }
+        }
+    }
+    load.acked = last
+    false
+}
+
+fn drain(
+    mut load: Load,
+    c: Clock,
+    acks: Inbox[journal.DirAck],
+    cuts: core.Client[Cut],
+    seq: u64,
+) -> Result[(), Exit] waits {
+    while let Ok(ack) = conn.try_receive(acks) forever {
+        if settle(mut load, ack, host.mono_ns(c)) {
+            load.cutting = true
+            result.unwrap(conn.send(cuts, Cut(seq: seq - 1, pack: load.shape.pack)))
+        }
+    }
+    Ok(())
+}
+
+fn ready(load: Load, now: u64) -> u64 {
+    let shape = view load.shape
+    if shape.rate != 0 {
+        let arrived = int.saturating_sub(now, load.started) * shape.rate / 1000000000
+        return order.min(shape.width, int.saturating_sub(arrived, load.submitted))
+    }
+    if shape.window != 0 {
+        return order.min(shape.width, load.acked + shape.window - load.submitted)
+    }
+    shape.width
+}
+
+fn group_of(count: u64) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(count * FRAME)
+    list.fill(mut raw, count * FRAME, 90u8)
+    let head: u64 = 0x10011u64 | ((FRAME - 16) << 32)
+    for frame in 0u64 .. count {
+        list.set_word_le(mut raw, frame * FRAME, head)
+    }
+    take raw
+}
+
+fn run_shape(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    label: String,
+    take shape: Shape,
+) -> Result[(), Exit] waits {
+    let journal.DirJournalChannels(
+        acks: take ack_send,
+        received: take acks,
+        ready: take ready_send,
+        waiting: take waiting,
+        written_send: take notices,
+        written_receive: take _written,
+        synced_send: take synced_send,
+        synced_receive: take synced,
+        returned_send: take returned_send,
+        returned_receive: take returned,
+    ) = result.unwrap(journal.dir_journal_channels())
+    let id = store.StoreId(hi: 1, lo: 2)
+    let input = journal.LogUnitStart(
+        d: d,
+        clock: c,
+        store: id,
+        seq: 1,
+        prev_end: 0,
+        poll_ns: 1000000,
+        group_bytes: GROUP_BYTES,
+        cadence: journal.directory_cadence(64),
+        mode: journal.EagerSegment,
+        acks: take ack_send,
+        ready: take ready_send,
+        written: take notices,
+        synced: take synced_send,
+        returned: take returned_send,
+        trace: None,
+    )
+    let grant = journal.log_unit_grant(int.widen(GROUP_BYTES)) + 1048576
+    let Ok(take worker) = journal.spawn_log(tasks, grant, take input) else {
+        fail("journal bench: no room for the Log Unit")
+    }
+    let send = result.unwrap(result.unwrap(conn.receive(waiting)))
+    let (
+        cut_ready,
+        cut_waiting,
+    ): (
+        core.Client[core.Client[Cut]],
+        Inbox[core.Client[Cut]],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        finished,
+        cut_done,
+    ): (core.Client[CutDone], Inbox[CutDone]) = result.unwrap(conn.new(1, bytes 0))
+    let cutter = task.spawn_unit(
+        tasks,
+        bytes 4194304,
+        d,
+        c,
+        take cut_ready,
+        take finished,
+        cut_unit,
+    )
+    let cuts = result.unwrap(conn.receive(cut_waiting))
+    let began = host.mono_ns(c)
+    let mut ready_at: List[u64] = list.new()
+    list.fill(mut ready_at, order.max(1u64, shape.window), began)
+    let mut load = Load(
+        shape: take shape,
+        started: began,
+        submitted: 0,
+        acked: 0,
+        written: 0,
+        writes: 0,
+        half: false,
+        last_write: 0,
+        ready_at: take ready_at,
+        gaps: tally(),
+        cut_gaps: tally(),
+        held: list.new(),
+        calls: tally(),
+        cut_calls: tally(),
+        turns: tally(),
+        answers: tally(),
+        rotated_at: None,
+        turn_after: None,
+        cutting: false,
+        cuts: 0,
+    )
+    let stop = began + load.shape.seconds * 1000000000
+    let mut credits = 2u64
+    let mut seq = 1u64
+    let mut end = 72u64
+    let mut packs = tally()
+    let mut names = tally()
+    let mut removals = tally()
+    let mut turn_gaps = tally()
+    let mut pack_gaps = tally()
+    let mut name_gaps = tally()
+    let mut remove_gaps = tally()
+    let mut late = 0u64
+    loop forever {
+        drain(mut load, c, acks, cuts, seq)?
+        if let Ok(done) = conn.try_receive(cut_done) {
+            load.cutting = false
+            load.cuts += 1
+            record(mut packs, done.packed - done.started)
+            record(mut names, done.named - done.packed)
+            record(mut removals, done.removed - done.named)
+            for (at, gap) in replace(mut load.held, list.new()) {
+                if at < done.started {
+                    record(mut turn_gaps, gap)
+                } else if at < done.packed {
+                    record(mut pack_gaps, gap)
+                } else if at < done.named {
+                    record(mut name_gaps, gap)
+                } else {
+                    record(mut remove_gaps, gap)
+                }
+            }
+        }
+        let now = host.mono_ns(c)
+        if now >= stop {
+            break
+        }
+        if load.shape.cut != 0 && end >= load.shape.cut {
+            if !load.cutting && load.rotated_at == None {
+                result.unwrap(conn.send(send, Rotate(seq + 1, end)))
+                load.rotated_at = Some(now)
+                load.turn_after = Some((load.submitted, now))
+                seq += 1
+                end = 72
+            } else if end >= 2 * load.shape.cut {
+                late += 1
+            }
+        }
+        let count = ready(load, now)
+        if count == 0 {
+            if load.shape.rate == 0 {
+                result.unwrap(conn.receive(synced))
+            } else {
+                let next = arrival(load, load.submitted + 1) + 1000
+                let _ = conn.receive_until(synced, At(c, next))
+            }
+            continue
+        }
+        while let Ok(()) = conn.try_receive(returned) forever {
+            credits += 1
+        }
+        if credits == 0 {
+            result.unwrap(conn.receive(synced))
+            drain(mut load, c, acks, cuts, seq)?
+            result.unwrap(conn.receive(returned))
+            credits = 1
+            continue
+        }
+        let size = count * FRAME
+        load.submitted += count
+        credits -= 1
+        end += size
+        load.written += size
+        result
+            .unwrap(conn.send(
+            send,
+            Group(group_of(count), load.submitted, size, int.narrow(count)),
+        ))
+    }
+    while load.acked < load.submitted || option.is_some(load.rotated_at) forever {
+        result.unwrap(conn.receive(synced))
+        drain(mut load, c, acks, cuts, seq)?
+    }
+    let elapsed = host.mono_ns(c) - began
+    drop(take send)
+    result.unwrap(result.unwrap(task.join(take worker)))
+    drop(take cuts)
+    while let Ok(_) = conn.receive(cut_done) forever {}
+    result.unwrap(result.unwrap(task.join(take cutter)))
+    // END names every acknowledged byte of the open segment, and no more.
+    if result.unwrap(journal.disk_end(d, id, seq)) != Some(end) {
+        fail("journal bench: END is not the acknowledged end")
+    }
+    let frames = load.acked * 1000000000 / elapsed
+    let writes = load.writes * 1000000000 / elapsed
+    let rate = load.written * 1000 / elapsed
+    result
+        .unwrap(stdout.write(
+        out, "\(label) frames_s=\(frames) writes_s=\(writes) frames_per_write=\(load.acked / order.max(1u64, load.writes)) mb_s=\(rate) cuts=\(load.cuts) late=\(late)\n",
+    ))
+    report(out, "gap_us.quiet", load.gaps)
+    report(out, "gap_us.cut", load.cut_gaps)
+    if load.calls.total != 0 {
+        report(out, "call_us.quiet", load.calls)
+        report(out, "call_us.cut", load.cut_calls)
+    }
+    if load.cuts != 0 {
+        report(out, "gap_us.cut.rotate", turn_gaps)
+        report(out, "gap_us.cut.pack", pack_gaps)
+        report(out, "gap_us.cut.manifest", name_gaps)
+        report(out, "gap_us.cut.remove", remove_gaps)
+        report(out, "turn_us", load.turns)
+        report(out, "rotated_us", load.answers)
+        report(out, "pack_us", packs)
+        report(out, "manifest_us", names)
+        report(out, "remove_us", removals)
+    }
+    Ok(())
+}
+
+fn timed(mut t: Tally, c: Clock, started: u64) -> u64 {
+    let now = host.mono_ns(c)
+    record(mut t, now - started)
+    now
+}
+
+// Each host operation a journal can issue, alone or beside a running cut.
+fn run_steps(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    pack: u64,
+    width: u64,
+    rounds: u64,
+) -> Result[(), Exit] waits {
+    let (
+        cut_ready,
+        cut_waiting,
+    ): (
+        core.Client[core.Client[Cut]],
+        Inbox[core.Client[Cut]],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let (
+        finished,
+        cut_done,
+    ): (core.Client[CutDone], Inbox[CutDone]) = result.unwrap(conn.new(1, bytes 0))
+    let cutter = task.spawn_unit(
+        tasks,
+        bytes 4194304,
+        d,
+        c,
+        take cut_ready,
+        take finished,
+        cut_unit,
+    )
+    let cuts = result.unwrap(conn.receive(cut_waiting))
+    let group = group_of(width)
+    let size = list.len(group)
+    let mut zeros: Bytes = list.with_capacity(262144)
+    list.fill(mut zeros, 262144, 0u8)
+    let mut header: Bytes = list.with_capacity(72)
+    list.fill(mut header, 72, 1u8)
+    let mut appends = tally()
+    let mut steps = tally()
+    let mut places = tally()
+    let mut creates = tally()
+    let mut headers = tally()
+    let mut ends = tally()
+    let mut dirs = tally()
+    let mut busy = false
+    let mut cut = 1u64
+    for round in 0u64 .. rounds {
+        if pack != 0 {
+            if let Ok(_) = conn.try_receive(cut_done) {
+                busy = false
+            }
+            if !busy {
+                cut += 1
+                result.unwrap(conn.send(cuts, Cut(seq: cut + 1000000, pack: pack)))
+                busy = true
+            }
+        }
+        let mut at = host.mono_ns(c)
+        let mut file = result.unwrap(host.open(d, "s-\(round)", Durable))
+        let mut end_file = result.unwrap(host.open(d, "s-\(round).end", Write))
+        at = timed(mut creates, c, at)
+        result.unwrap(host.write_at(mut file, 0, header))
+        at = timed(mut headers, c, at)
+        result.unwrap(host.write_at(mut end_file, 0, header))
+        result.unwrap(host.sync(mut end_file))
+        at = timed(mut ends, c, at)
+        result.unwrap(host.sync_dir(d))
+        let _ = timed(mut dirs, c, at)
+        let mut end = 72u64
+        for _ in 0u64 .. 9 {
+            at = host.mono_ns(c)
+            result.unwrap(host.write_at(mut file, end, group))
+            let _ = timed(mut appends, c, at)
+            end += size
+        }
+        at = host.mono_ns(c)
+        result.unwrap(host.write_at(mut file, end, zeros))
+        let _ = timed(mut steps, c, at)
+        let limit_end = end + 262144
+        while end + size <= limit_end forever {
+            at = host.mono_ns(c)
+            result.unwrap(host.write_at(mut file, end, group))
+            let _ = timed(mut places, c, at)
+            end += size
+        }
+        result.unwrap(host.close(take file))
+        result.unwrap(host.close(take end_file))
+        result.unwrap(host.remove(d, "s-\(round)"))
+        result.unwrap(host.remove(d, "s-\(round).end"))
+    }
+    drop(take cuts)
+    while let Ok(_) = conn.receive(cut_done) forever {}
+    result.unwrap(result.unwrap(task.join(take cutter)))
+    result.unwrap(stdout.write(out, "steps width=\(width) pack=\(pack)\n"))
+    report(out, "create_pair_us", creates)
+    report(out, "header_us", headers)
+    report(out, "end_sync_us", ends)
+    report(out, "dir_sync_us", dirs)
+    report(out, "group_extend_us", appends)
+    report(out, "group_in_place_us", places)
+    report(out, "zero_256k_us", steps)
+    Ok(())
+}
+
+fn number(argv: Args, at: u64) -> u64 {
+    let Some(word) = args.get(argv, at) else {
+        return 0
+    }
+    let parsed: Result[u64, ParseError] = int.parse(word)
+    result.unwrap(parsed)
+}
+
+pub fn main(
+    dir: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let name = "journal-bench-\(host.mono_ns(clock))"
+    result.unwrap(host.mkdir(dir, name))
+    let d = result.unwrap(host.open_dir(dir, name))
+    let width = number(argv, 1)
+    let outcome = if mode == "steps" {
+        run_steps(d, clock, tasks, out, number(argv, 2) * 1048576, width, number(argv, 3))
+    } else {
+        // MODE WIDTH AMOUNT SECONDS CUT_MIB PACK_MIB
+        let amount = number(argv, 2)
+        let shape = Shape(
+            width: width,
+            window: if mode == "closed" {
+                amount
+            } else {
+                0
+            },
+            rate: if mode == "offered" {
+                amount
+            } else {
+                0
+            },
+            seconds: number(argv, 3),
+            cut: number(argv, 4) * 1048576,
+            pack: number(argv, 5) * 1048576,
+        )
+        run_shape(d, clock, tasks, out, "\(mode) width=\(width) amount=\(amount)", take shape)
+    }
+    drop(take d)
+    result.unwrap(host.remove_tree(dir, name))
+    outcome
+}

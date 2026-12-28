@@ -33,7 +33,8 @@
  * old value, the new one or a torn file. Damage makes one settled frame, or
  * one MANIFEST slot, unreadable.
  *
- * Not modelled: when a zero step is due, pack contents, FORK frames, failed host calls
+ * Not modelled: when a zero step is due, zeros a staged segment takes before its HEADER
+ * (pin_cut_staged_recovers_from_every_power_cut covers them), pack contents, FORK frames, failed host calls
  * (§3.8), readers, a repairing open, and index files emptied in part (StorePurge). The
  * §3.9 executable models and StoreForkJournal cover the first three.
  *

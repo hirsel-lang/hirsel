@@ -125,6 +125,13 @@ const JOURNAL_ZERO_RUN: u64 = 64
 // frequent that they slow concurrent writers.
 const JOURNAL_ZERO_ROOM: u64 = 32768
 
+// A group this large is as wide as its callers make it, so a cheaper sync no longer
+// splits it. While such groups arrive the END task writes the successor's zeros.
+const JOURNAL_ZERO_WIDE: u64 = 8192
+
+// The most zeros behind one END sync.
+const JOURNAL_ZERO_AHEAD: u64 = 1048576
+
 const JOURNAL_ZERO_IDLE_NS: u64 = 250000
 
 const JOURNAL_ZERO_YIELDS: u64 = 2
@@ -203,24 +210,32 @@ fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
     synced
 }
 
-// Work for a segment's END task. `Settle` is its last request: the segment is
-// complete and the Log Unit already writes the successor it names.
+// Work for a segment's END task. `SyncAndZero` extends the staged successor's
+// zeros to an offset. `Settle` is its last request: the segment is complete and
+// the Log Unit already writes the successor it names.
 type EndRequest: send + cross =
     SyncEnd
     | SyncAndStage
+    | SyncAndZero(u64)
     | Settle(u64, core.Client[DirAck], core.Client[()])
 
 // Whether the flusher's next request also stages the segment after this one.
-type Successor: key = Unstaged | StageDue | StageAsked
+// `Staged` holds the end of its durable zeros.
+type Successor: key = Unstaged | StageDue | StageAsked | Staged(u64) | Refused
 
 type EndFlusher {
     requests: core.Client[EndRequest],
     completed: Inbox[Result[(), store.Error]],
-    staged: Inbox[Result[bool, store.Error]],
+    staged: Inbox[Result[Option[u64], store.Error]],
     worker: Task[Result[(), store.Error]],
     pending: u64,
     queued: u64,
-    successor: Successor
+    successor: Successor,
+    // Open since before the END task saw the file, because opening it again
+    // would drop its zeros.
+    next_file: Option[HostFile],
+    // Where the successor's zeros should reach, or zero for none.
+    zero_to: u64
 }
 
 type EndSettler {
@@ -228,19 +243,12 @@ type EndSettler {
     worker: Task[Result[(), store.Error]]
 }
 
-// Makes the successor's two names durable while both files are empty. An empty
-// HEADER with no END reads as an unfinished creation, so a crash loses nothing.
-// A refused creation leaves the work to the rotation; a failed directory sync
-// is never retried.
+// Makes the successor's two names durable. The Log Unit has created its segment
+// file. A HEADER of zeros or of no bytes with no END reads as an unfinished
+// creation, so a crash loses nothing. A refused creation leaves the work to the
+// rotation; a failed directory sync is never retried.
 fn stage_segment(d: Dir, seq: u64) -> Result[Option[HostFile], store.Error] waits {
-    let path = manifest.journal_path(seq, "")?
     let end_path = manifest.journal_path(seq, ".end")?
-    let Ok(take file) = host.open(d, path, Durable) else {
-        return Ok(None)
-    }
-    let Ok(()) = host.close(take file) else {
-        return Ok(None)
-    }
     let Ok(take end_file) = host.open(d, end_path, Write) else {
         return Ok(None)
     }
@@ -248,16 +256,43 @@ fn stage_segment(d: Dir, seq: u64) -> Result[Option[HostFile], store.Error] wait
     Ok(Some(take end_file))
 }
 
+// Extends the successor's durable zeros and returns their end. The Log Unit
+// writes nothing to that file before it has this task's answer. A refused write
+// leaves the end where it was, since no frame needs these zeros; a failed sync is
+// never retried.
+fn zero_successor(
+    d: Dir,
+    seq: u64,
+    mut file: Option[HostFile],
+    from: u64,
+    to: u64,
+) -> Result[u64, store.Error] waits {
+    if option.is_none(file) {
+        let path = manifest.journal_path(seq, "")?
+        file = Some(manifest.disk_io(host.open(d, path, ReadWrite))?)
+    }
+    if let Some(mut f) = file {
+        // Without a buffer: this handle is not `Durable`, so only the sync waits.
+        if let Error(_) = host.zero_at(mut f, from, to - from) {
+            return Ok(from)
+        }
+        manifest.disk_io(host.sync(mut f))?
+    }
+    Ok(to)
+}
+
 fn flush_end_worker(
     d: Dir,
     seq: u64,
     take ready: core.Client[core.Client[EndRequest]],
     take completed: core.Client[Result[(), store.Error]],
-    take staged: core.Client[Result[bool, store.Error]],
+    take staged: core.Client[Result[Option[u64], store.Error]],
 ) -> Result[(), store.Error] waits {
     let path = manifest.journal_path(seq, ".end")?
     let mut file = manifest.disk_io(host.open(d, path, Read))?
     let mut successor: Option[HostFile] = None
+    let mut next_file: Option[HostFile] = None
+    let mut zeroed = 0u64
     let mut failed: Option[IoError] = None
     // One sync running, one queued behind it, and the final Settle.
     let (
@@ -271,9 +306,10 @@ fn flush_end_worker(
                     failed = Some(terminal_cause(failure))
                 }
             }
-            let stage = match take request {
-                SyncEnd => false,
-                SyncAndStage => true,
+            let (stage, zero_to) = match take request {
+                SyncEnd => (false, 0u64),
+                SyncAndStage => (true, 0u64),
+                SyncAndZero(to) => (false, to),
                 Settle(next_seq, take acks, take synced) => {
                     if option.is_none(failed) {
                         if let Some(mut next_end) = successor {
@@ -301,10 +337,32 @@ fn flush_end_worker(
                 break
             }
             if stage && option.is_none(failed) {
-                let answer: Result[bool, store.Error] = match stage_segment(d, seq + 1) {
+                let answer: Result[Option[u64], store.Error] = match stage_segment(d, seq + 1) {
                     Ok(take made) => {
                         successor = take made
-                        Ok(option.is_some(successor))
+                        Ok(
+                            if option.is_some(successor) {
+                                Some(0u64)
+                            } else {
+                                None
+                            },
+                        )
+                    },
+                    Error(take failure) => {
+                        failed = Some(terminal_cause(failure))
+                        Error(take failure)
+                    },
+                }
+                let _ = conn.send(staged, take answer)
+            }
+            if zero_to != 0 && option.is_none(failed) {
+                let answer: Result[
+                    Option[u64],
+                    store.Error,
+                ] = match zero_successor(d, seq + 1, mut next_file, zeroed, zero_to) {
+                    Ok(reached) => {
+                        zeroed = reached
+                        Ok(Some(zeroed))
                     },
                     Error(take failure) => {
                         failed = Some(terminal_cause(failure))
@@ -314,6 +372,9 @@ fn flush_end_worker(
                 let _ = conn.send(staged, take answer)
             }
         }
+    }
+    if let Some(take f) = take next_file {
+        manifest.disk_io(host.close(take f))?
     }
     if let Some(take next_end) = take successor {
         manifest.disk_io(host.close(take next_end))?
@@ -351,8 +412,8 @@ fn start_end_flusher(tasks: Tasks, d: Dir, seq: u64) -> Result[EndFlusher, store
         staged_send,
         staged,
     ): (
-        core.Client[Result[bool, store.Error]],
-        Inbox[Result[bool, store.Error]],
+        core.Client[Result[Option[u64], store.Error]],
+        Inbox[Result[Option[u64], store.Error]],
     ) = types.capacity(conn.new(1, bytes 0))?
     let worker = match task.try_spawn_unit(
         tasks,
@@ -379,6 +440,8 @@ fn start_end_flusher(tasks: Tasks, d: Dir, seq: u64) -> Result[EndFlusher, store
         pending: 0,
         queued: 0,
         successor: Unstaged,
+        next_file: None,
+        zero_to: 0,
     ))
 }
 
@@ -402,7 +465,65 @@ fn end_progress(mut flusher: EndFlusher, wait: bool) -> Result[(), store.Error] 
     Ok(())
 }
 
+// Takes the END task's answer about the successor, if one is owed.
+fn staged_progress(mut f: EndFlusher, wait: bool) -> Result[(), store.Error] waits {
+    if f.successor != StageAsked {
+        return Ok(())
+    }
+    let answer = if wait {
+        match conn.receive(f.staged) {
+            Ok(take answer) => take answer,
+            Error(_) => {
+                end_progress(mut f, true)?
+                return Error(Io(Closed))
+            },
+        }
+    } else {
+        match conn.try_receive(f.staged) {
+            Ok(take answer) => take answer,
+            Error(_) => return Ok(()),
+        }
+    }
+    f.successor = match (take answer)? {
+        Some(zeroed) => Staged(zeroed),
+        None => Refused,
+    }
+    Ok(())
+}
+
+// The flusher's next request. A segment file that cannot be created leaves the
+// work to the rotation.
+fn next_end_request(d: Dir, seq: u64, mut f: EndFlusher) -> Result[EndRequest, store.Error] waits {
+    match f.successor {
+        StageDue => {
+            let path = manifest.journal_path(seq + 1, "")?
+            match host.open(d, path, Durable) {
+                Ok(take file) => {
+                    f.next_file = Some(take file)
+                    f.successor = StageAsked
+                    Ok(SyncAndStage)
+                },
+                Error(_) => {
+                    f.successor = Refused
+                    Ok(SyncEnd)
+                },
+            }
+        },
+        Staged(zeroed) => {
+            let to = order.min(f.zero_to, zeroed + JOURNAL_ZERO_AHEAD) / 4096 * 4096
+            // Each step costs a file system journal commit, so only the first is short.
+            if to == 0 || (zeroed != 0 && to < zeroed + JOURNAL_ZERO_STEP) {
+                return Ok(SyncEnd)
+            }
+            f.successor = StageAsked
+            Ok(SyncAndZero(to))
+        },
+        Unstaged | StageAsked | Refused => Ok(SyncEnd),
+    }
+}
+
 fn request_end_sync(
+    d: Dir,
     seq: u64,
     mut end_handle: Option[HostFile],
     mut flusher: Option[EndFlusher],
@@ -416,12 +537,8 @@ fn request_end_sync(
             f.queued += count
             return Ok(())
         }
-        let request = if f.successor == StageDue {
-            f.successor = StageAsked
-            SyncAndStage
-        } else {
-            SyncEnd
-        }
+        staged_progress(mut f, false)?
+        let request = next_end_request(d, seq, mut f)?
         if let Error(_) = conn.send(f.requests, take request) {
             end_progress(mut f, true)?
             return Error(Io(Closed))
@@ -437,18 +554,16 @@ fn request_end_sync(
     Ok(())
 }
 
-// Whether the successor's names are durable. Waits only for a staging that has
-// been asked for and not yet answered.
-fn segment_staged(mut f: EndFlusher) -> Result[bool, store.Error] waits {
-    if f.successor != StageAsked {
-        return Ok(false)
+// The successor's segment file and the end of its zeros, once its names are
+// durable. Waits only for an answer that is owed.
+fn segment_staged(mut f: EndFlusher) -> Result[Option[(HostFile, u64)], store.Error] waits {
+    staged_progress(mut f, true)?
+    let Staged(zeroed) = f.successor else {
+        return Ok(None)
     }
-    match conn.receive(f.staged) {
-        Ok(take answer) => take answer,
-        Error(_) => {
-            end_progress(mut f, true)?
-            Error(Io(Closed))
-        },
+    match replace(mut f.next_file, None) {
+        Some(take file) => Ok(Some((take file, zeroed))),
+        None => Ok(None),
     }
 }
 
@@ -495,11 +610,17 @@ fn finish_end_settler(take settler: EndSettler) -> Result[(), store.Error] waits
 fn finish_end_flusher(d: Dir, seq: u64, take flusher: EndFlusher) -> Result[(), store.Error] waits {
     let mut f = take flusher
     end_progress(mut f, true)?
-    let EndFlusher(requests: take requests, worker: take worker, successor, ..) = take f
+    let EndFlusher(
+        requests: take requests,
+        worker: take worker,
+        next_file: take next_file,
+        ..,
+    ) = take f
     drop(take requests)
     join_end_worker(take worker)?
-    if successor == StageAsked {
-        // An unused successor is empty. A leftover reads as an unfinished creation.
+    if let Some(take file) = take next_file {
+        manifest.disk_io(host.close(take file))?
+        // An unused successor holds no frame. A leftover reads as an unfinished creation.
         let mut name = string.new()
         let _ = manifest.remove_numbered(d, "j-", seq + 1, true, mut name)
     }
@@ -1048,6 +1169,7 @@ fn log_unit_run(
                         buffered_groups += 1
                     } else {
                         request_end_sync(
+                            d,
                             seq,
                             mut end_handle,
                             mut flusher,
@@ -1429,7 +1551,11 @@ fn log_unit_run(
             }
         }
         let rotate_now = option.is_some(rotate_target)
+        // One or two serial writers keep the window that the steps below give them.
+        let wide = group_bytes >= JOURNAL_ZERO_WIDE && run < JOURNAL_ZERO_RUN
+        // Wide groups ask at half the cap, so the sync ends before the cap holds one back.
         let load_end = pending + buffered_groups + groups >= group_cap
+            || (wide && buffered_groups + groups >= order.max(1u64, group_cap / 2))
         let time_end = match end_due {
             Some(due) => group_bytes != 0 && host.mono_ns(clock) >= due,
             None => false,
@@ -1437,17 +1563,31 @@ fn log_unit_run(
         if time_end || closing || rotate_now || load_end {
             // A small segment is far from its next cut, so it pays for no successor.
             if let Some(mut f) = flusher {
-                if f.successor != StageAsked {
+                if f.successor == Unstaged || f.successor == StageDue {
                     f.successor = if !closing && end >= JOURNAL_ZERO_START {
                         StageDue
                     } else {
                         Unstaged
                     }
                 }
+                f.zero_to = 0
+                if !closing && !rotate_now && wide {
+                    if admitted == None {
+                        admitted = Some(
+                            match host.zero_extension(d) {
+                                Ok(yes) => yes,
+                                Error(_) => false,
+                            },
+                        )
+                    }
+                    if admitted == Some(true) {
+                        f.zero_to = end
+                    }
+                }
             }
             // The rotation's Settle syncs END for a segment that has a flusher.
             if (buffered_groups != 0 || groups != 0) && !(rotate_now && option.is_some(flusher)) {
-                request_end_sync(seq, mut end_handle, mut flusher, buffered_groups + groups)?
+                request_end_sync(d, seq, mut end_handle, mut flusher, buffered_groups + groups)?
             }
             buffered_groups = 0
             groups = 0
@@ -1522,12 +1662,15 @@ fn log_unit_run(
             let staged = if let Some(mut f) = flusher {
                 segment_staged(mut f)?
             } else {
-                false
+                None
             }
-            let (take new_file, take new_end) = if staged {
-                start_segment(d, clock, id, new_seq, previous_end, poll_ns)?
-            } else {
-                disk_new_segment(d, clock, id, new_seq, previous_end, poll_ns)?
+            let mut next_zeroed = 0u64
+            let (take new_file, take new_end) = match take staged {
+                Some((take file, durable_zeros)) => {
+                    next_zeroed = durable_zeros
+                    start_segment(d, clock, id, new_seq, previous_end, poll_ns, Some(take file))?
+                },
+                None => disk_new_segment(d, clock, id, new_seq, previous_end, poll_ns)?,
             }
             if let Some(take old_seg) = replace(mut segment_file, Some(take new_file)) {
                 manifest.disk_io(host.close(take old_seg))?
@@ -1538,7 +1681,7 @@ fn log_unit_run(
             seq = new_seq
             journal_end_header(id, seq, mut end_bytes, mut schema_binding)
             end = 72
-            zeroed = 0
+            zeroed = next_zeroed
             zero_yields = 0
             if let Some(take f) = replace(mut flusher, None) {
                 // Groups go on in the successor. The head hears of the rotation,
@@ -1585,7 +1728,7 @@ pkg fn disk_new_segment_with_sync(
     poll_ns: u64,
     sync_dir: bool,
 ) -> Result[(HostFile, HostFile), store.Error] waits {
-    let (take file, take started) = start_segment(d, c, id, seq, prev_end, poll_ns)?
+    let (take file, take started) = start_segment(d, c, id, seq, prev_end, poll_ns, None)?
     let mut end_file = take started
     sync_end(seq, mut end_file)?
     if sync_dir {
@@ -1623,7 +1766,8 @@ pkg fn disk_new_segment_with_sync(
 }
 
 // Locks the segment, makes its HEADER durable and then writes END(72) without a
-// sync. Every group of the segment before it must already be durable.
+// sync. Every group of the segment before it must already be durable. `staged`
+// is the segment file when the Log Unit already holds it open.
 fn start_segment(
     d: Dir,
     c: Clock,
@@ -1631,6 +1775,7 @@ fn start_segment(
     seq: u64,
     prev_end: u64,
     poll_ns: u64,
+    take staged: Option[HostFile],
 ) -> Result[(HostFile, HostFile), store.Error] waits {
     let (
         take path,
@@ -1658,7 +1803,10 @@ fn start_segment(
             Ok((take path, take end_path, take header, take end_bytes))
         },
     )?
-    let mut file = manifest.disk_io(host.open(d, path, Durable))?
+    let mut file = match take staged {
+        Some(take open) => take open,
+        None => manifest.disk_io(host.open(d, path, Durable))?,
+    }
     while !manifest.disk_io(host.try_lock(mut file))? forever {
         std.clock.sleep_ns(c, poll_ns)
     }
