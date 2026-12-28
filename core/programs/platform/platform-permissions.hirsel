@@ -2363,24 +2363,43 @@ fn app_owner_kept(h: Host, scope: operator.AppScope, owner: Option[Bytes]) -> bo
     state.plan.install_id == scope.install_id && state.owner == manager
 }
 
-fn app_reply_standing(h: Host, session: AppSession, call: AppCall) -> AppStanding waits {
+/// Whether the App still offers what the call was approved for, and otherwise why not.
+fn app_offered(
+    h: Host,
+    mut offers: AppOffers,
+    session: AppSession,
+    call: AppCall,
+) -> (bool, AppGap) waits {
+    let owner = app_session_owner(session)
+    let key = (clone(call.approval), clone(owner))
+    if let Some(found) = map.get(offers, key) {
+        return clone(found)
+    }
+    let found = if let Ok(Some(..)) = app_session_offer(h, session, call.selection, NoMember) {
+        (true, AppPaused)
+    } else {
+        (false, result.unwrap_or(app_gap(h, call.selection, owner), AppWithdrawn))
+    }
+    if map.len(offers) >= 256u64 {
+        offers = map.new()
+    }
+    map.insert(mut offers, take key, clone(found))
+    found
+}
+
+fn app_reply_standing(
+    h: Host,
+    mut offers: AppOffers,
+    session: AppSession,
+    call: AppCall,
+) -> AppStanding waits {
     if !map.contains(session.selections, call.approval) {
         return Withdrawn
     }
     let Sent(child) = view call.stage else {
         return StillHeld
     }
-    let owner = app_session_owner(session)
-    let known = if let Ok(Some(..)) = app_session_offer(h, session, call.selection, NoMember) {
-        true
-    } else {
-        false
-    }
-    let gap = if known {
-        AppPaused
-    } else {
-        result.unwrap_or(app_gap(h, call.selection, owner), AppWithdrawn)
-    }
+    let (known, gap) = app_offered(h, mut offers, session, call)
     let Some(group) = app_running(h, child) else {
         return if gap == AppWithdrawn {
             Withdrawn
@@ -2392,7 +2411,7 @@ fn app_reply_standing(h: Host, session: AppSession, call: AppCall) -> AppStandin
     // calls.
     let owed = known
         || if option.is_some(group.retiring) {
-            app_owner_kept(h, call.selection.scope, owner)
+            app_owner_kept(h, call.selection.scope, app_session_owner(session))
         } else {
             gap == AppPaused && group.activation == call.selection.scope.activation
         }
@@ -2418,7 +2437,8 @@ fn app_running(h: Host, child: launcher.Child) -> Option[GroupRow] waits {
 }
 
 fn app_pending_current(h: Host, call: AppCall) -> bool waits {
-    app_standing(h, call) == StillHeld
+    let mut offers: AppOffers = map.new()
+    app_standing_in(h, mut offers, call) == StillHeld
 }
 
 fn guest_standing(h: Host, guest: GuestSession, call: AppCall) -> AppStanding waits {
@@ -2443,7 +2463,25 @@ fn guest_standing(h: Host, guest: GuestSession, call: AppCall) -> AppStanding wa
     }
 }
 
-fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
+/// Takes the offers that hold for this state out of the cache. Give them back with
+/// `keep_app_offers` before the state changes.
+fn known_app_offers(mut h: Host) -> AppOffers {
+    ensure_serving_cache(mut h)
+    replace(mut h.serving_cache.app_offers, map.new())
+}
+
+fn keep_app_offers(mut h: Host, take offers: AppOffers) {
+    h.serving_cache.app_offers = take offers
+}
+
+fn app_standing(mut h: Host, call: AppCall) -> AppStanding waits {
+    let mut offers = known_app_offers(mut h)
+    let standing = app_standing_in(h, mut offers, call)
+    keep_app_offers(mut h, take offers)
+    standing
+}
+
+fn app_standing_in(h: Host, mut offers: AppOffers, call: AppCall) -> AppStanding waits {
     if h.observed_mono_ns >= call.deadline {
         return OutOfTime
     }
@@ -2481,7 +2519,7 @@ fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
         },
     }
     if held {
-        app_reply_standing(h, session, call)
+        app_reply_standing(h, mut offers, session, call)
     } else {
         Withdrawn
     }
@@ -2521,15 +2559,17 @@ fn drive_app_calls(mut h: Host, now: Now, mut out: List[launcher.Request]) waits
         return
     }
     let mut waiting: List[runner.HubTicket] = list.new()
+    let mut offers = known_app_offers(mut h)
     for (ticket, call) in h.calls.apps {
         let waits_now = match call.stage {
             Waiting(_) => true,
-            Sent(_) => app_repeats(call) && app_standing(h, call) == RunEnded,
+            Sent(_) => app_repeats(call) && app_standing_in(h, mut offers, call) == RunEnded,
         }
         if waits_now {
             list.push(mut waiting, ticket)
         }
     }
+    keep_app_offers(mut h, take offers)
     for ticket in waiting {
         // The call before this one may have woken its App, which writes a row.
         let Ok(()) = synced(mut h) else {
@@ -2591,7 +2631,7 @@ fn app_advance(
     mut out: List[launcher.Request],
 ) waits {
     let (conn, place) = (call.conn, clone(call.place))
-    let doubt = app_doubt(h, call)
+    let doubt = app_doubt(mut h, call)
     let mut pending = take call
     let refused = match app_next(mut h, mut pending, now, mut out) {
         Ok(Some(take target)) => app_send(mut h, take pending, take target, mut out),
@@ -2607,11 +2647,11 @@ fn app_advance(
 }
 
 /// What to say of a waiting call that an ended run may have applied, if it can wait no longer.
-fn app_doubt(h: Host, call: AppCall) -> Option[String] waits {
+fn app_doubt(mut h: Host, call: AppCall) -> Option[String] waits {
     if !call.doubted {
         return None
     }
-    let standing = match app_standing(h, call) {
+    let standing = match app_standing(mut h, call) {
         OutOfTime => OutOfTime,
         Withdrawn => Withdrawn,
         RunEnded | StillHeld => RunEnded,
@@ -2627,7 +2667,7 @@ fn app_next(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[Option[(runner.PermissionProjection, u64, Bytes, String)], DeploymentError] waits {
-    match app_standing(h, call) {
+    match app_standing(mut h, call) {
         StillHeld => (),
         OutOfTime => return Error(app_unsent(mut h, call, AppPaused)),
         Withdrawn | RunEnded => return Error(app_withdrawn(mut h, call)),
@@ -2825,7 +2865,7 @@ fn app_answer(
     let standing = if reply == b"\x14" {
         OutOfTime
     } else {
-        app_standing(h, call)
+        app_standing(mut h, call)
     }
     let current = standing == StillHeld
     let paused = reply == app_pause_reply()
@@ -2909,18 +2949,20 @@ fn app_pause_reply() -> Bytes {
 
 fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) waits {
     let mut expired: List[(runner.HubTicket, AppStanding)] = list.new()
+    let mut offers = known_app_offers(mut h)
     for (ticket, call) in h.calls.apps {
         let ended = reset || (conn == Some(call.conn) && option.is_none(call.place))
         let standing = if ended || option.is_some(conn) {
             StillHeld
         } else {
-            app_standing(h, call)
+            app_standing_in(h, mut offers, call)
         }
         let waits_again = standing == RunEnded && app_repeats(call)
         if ended || standing != StillHeld && !waits_again {
             list.push(mut expired, (ticket, standing))
         }
     }
+    keep_app_offers(mut h, take offers)
     for (ticket, standing) in expired {
         // The Runners before a reset are gone with their calls.
         let mut withdrawn: List[launcher.Request] = list.new()
@@ -2940,7 +2982,7 @@ fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launche
             continue
         }
         if let Waiting(_) = view call.stage {
-            let doubt = app_doubt(h, call)
+            let doubt = app_doubt(mut h, call)
             let why = if reset || standing == OutOfTime {
                 app_unsent(mut h, call, AppPaused)
             } else {
