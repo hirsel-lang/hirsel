@@ -4110,7 +4110,10 @@ revoking again waits again.
 
 `places.delegate` gives another birth a durable grant and answers its number. It needs
 the `Delegate` right. An attenuated or received `Ref` can delegate the same or fewer rights
-to its own entry. The receiver opens that entry with `places.ref`. Each grant has nonzero
+to its own entry. A `Ref` made with `places.ref`, or attenuated from one, can be delegated
+only while its holder still has `Refer`. A `Ref` parameter and a received grant need no
+`Refer`. The receiver opens the entry with `places.ref`, from a `Places` whose key prefix
+covers the target. Each grant has nonzero
 credits and a lifetime of 1 to 300,000 ms, bounded by the giver's limits. Its deadline
 cannot exceed any ancestor's deadline. Queued and running calls share every ancestor's
 credit limit. The launcher stamps the actual caller, including at the end of a chain.
