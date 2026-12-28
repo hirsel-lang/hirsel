@@ -1,4 +1,4 @@
-// Op 254 modes 5 to 9 on real pipes, children and a controlling terminal. The oracles are the
+// Op 254 modes 5 to 9 and 13 on real pipes, children and a controlling terminal. The oracles are the
 // bytes that arrive outside the process and the table in PROTECTED.md.
 #define _GNU_SOURCE
 #include "protected.h"
@@ -136,6 +136,14 @@ static Outcome deliver(Word ctx, uint8_t mode, Word handle, Word secret) {
     return send_until(ctx, mode, handle, secret, now() + 2000000000);
 }
 
+// Mode 13 holds one offset for each Secret.
+static Outcome place(Word ctx, Word handle, Word *secrets, Word n, Word offsets) {
+    Word at[] = {2, 4};
+    Buffer wire = {"<<>>", 4, 4}, ids = {secrets, n, n}, marks = {at, offsets, 2};
+    Word words[] = {(Word)&wire, (Word)&ids, (Word)&marks, 1, 3, now() + 2000000000};
+    return OP(13, handle, words);
+}
+
 static int in, out, stdout_end;
 static void feed(const char *s) { assert(write(in, s, strlen(s)) == (ssize_t)strlen(s)); }
 // Exactly these bytes wait in the pipe.
@@ -252,15 +260,30 @@ static void sends(Word ctx, Word cfg) {
     ok(deliver(ctx, 7, 5, same));
     waits_in(out, "<<" TOKEN ">>");
 
+    // Each offset takes its own Secret, and a count that differs is no message.
+    Word pair[3] = {0};
+    feed("second\n");
+    ok(capture(ctx, 7, PARSE, PLAIN, LINE, 64, pair));
+    pair[1] = pair[0];
+    pair[0] = both;
+    assert(!ok(place(ctx, 5, pair, 2, 2)));
+    waits_in(out, "<<" TOKEN ">>second");
+    fails(place(ctx, 5, pair, 2, 1), INVALID);
+    fails(place(ctx, 5, pair, 1, 2), INVALID);
+    fails(place(ctx, 5, pair, 1, 0), INVALID);
+    fails(place(ctx, 7, pair, 1, 1), DENIED);
+    fails(place(ctx, 5, refused, 1, 1), DENIED);
+    waits_in(out, "");
+
     // A provider that records refuses every mode before any effect.
     Word *provider = (Word *)(cfg + 40), live = *provider, ids[3];
     feed("kept");
     *provider = cfg;
     Word tty[6] = {0};
     Outcome r[] = {OP(5, 29, tty), OP(6, 29, tty), deliver(ctx, 7, 5, both), deliver(ctx, 8, 5, both),
-                   capture(ctx, 7, PARSE, "mac", LINE, 64, ids)};
+                   capture(ctx, 7, PARSE, "mac", LINE, 64, ids), place(ctx, 5, &both, 1, 1)};
     *provider = live;
-    for (int i = 0; i < 5; i++) fails(r[i], i < 2 ? 0x4000000300000008 : DENIED);
+    for (int i = 0; i < 6; i++) fails(r[i], i < 2 ? 0x4000000300000008 : DENIED);
     waits_in(out, "");
     waits_in(0, "kept");
 
@@ -359,6 +382,7 @@ static uint8_t ungranted(Word ctx, Word cfg, Word unused) {
     fails(capture(ctx, 7, PARSE, "host_stdin(agent)", LINE, 64, ids), INVALID);
     ok(capture(ctx, 7, PARSE, "mac", LINE, 64, ids));
     fails(deliver(ctx, 7, 5, ids[0]), DENIED);
+    fails(place(ctx, 5, ids, 1, 1), DENIED);
     fails(start(ctx, "exit 0", "agent", pipes), DENIED);
     waits_in(out, "");
     return 0;

@@ -1334,8 +1334,8 @@ Some scopes differ from the text of the grant:
   with the interface as its scope.
 
 A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row with the name
-`Disclose`, origin 2 and the rule's text as its scope. Its origin is the root because the
-manifest alone declares it.
+`Disclose` and the rule's text as its scope. Its origin is the root, or the recipe for an
+executable assembled from one, because the manifest alone declares it.
 
 `InstalledExec`, `BundledExec` and `LaunchExec` count as `Exec` grants for the process mode.
 

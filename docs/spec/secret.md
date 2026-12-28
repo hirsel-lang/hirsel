@@ -387,9 +387,36 @@ names that use and the secret's source. A build refuses a `Secret` or `Cred` bin
 manifest without that rule, a launch refuses one that a `--grant` gives, and an operation of the
 program returns its own error. A dependency cannot declare a rule for the application. A test
 program declares its rules in its own grants. A rule applies in `run`, `test` and a built
-executable, on Linux and macOS. A Windows target refuses it. A code recipe carries neither
-`stdout.send_secret` nor `exec.send_secret`, so `hirsel dev` and `hirsel deploy` refuse an App
-whose Place calls one, and name the call.
+executable, on Linux and macOS. A Windows target refuses it.
+
+**In an App.** A Place declares the rule in its own manifest, next to the `Stdout` that it
+covers, and calls `stdout.send_secret`. `hirsel dev` and `hirsel deploy` take it like any other
+grant:
+
+```text
+grants: Some([Stdout, Disclose("stdout_plain from vault,seal")])
+```
+
+The rule travels in the recipe as the second value of that `Stdout` grant. The host checks each
+send against the copy it read at launch, which the Place cannot reach. A code recipe does not
+carry `exec.send_secret`, so `hirsel dev` and `hirsel deploy` refuse an App whose Place calls it,
+and name the call.
+
+**Warning: in an App, `stdout_plain` puts the secret in the host's log.** The log is on disk, and
+anyone who can read it can read the secret. A Place in a pack worker has no output stream of its
+own. The worker writes each line of its standard output to the error stream of the host, after
+`stdout: `. It replaces control bytes with `.` and splits a line into records of 4 KiB. That stream
+is the terminal under `hirsel dev`, and the journal of the host's unit on an installed host.
+
+A Place that serves in a process of its own has the null device as standard output, so there a send
+reaches nobody. A Place has its own process when its manifest binds a `Secret`, a
+`Cred` or another grant that a pack worker cannot supply, and when it is created in the Process
+room. So a secret bound from the vault does not reach the host's log. A secret that a packed Place
+seals itself does.
+
+`hirsel logs`, `hirsel tail` and the telemetry export never carry standard output. A log collector
+that the operator adds to the host sends the secret wherever it sends the rest of the journal. The
+build and the review of a deploy show this warning beside the rule.
 
 **Reads.** `ControllingTerminal` is the terminal of the caller's session, whatever the
 standard streams are.
