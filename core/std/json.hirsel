@@ -34,7 +34,7 @@ pub type Member {
 /// byte in a string, a lone surrogate, a leading zero, trailing bytes, or the end of the
 /// input. NotFinite(i): the number at i rounds to an infinity (`1e999`). Build(e): the
 /// document did not fit (Capacity) or exceeds W's blob cap (Overflow). Depth means
-/// the sizing pass encountered a 129th nested array or object. WrongKind(i)
+/// an array or object exceeded the selected nesting limit. WrongKind(i)
 /// means a cursor reader expected another kind at i. IntegerRange(i) means
 /// the integer at i does not fit the requested width.
 pub type Error =
@@ -45,8 +45,12 @@ pub type Error =
     | WrongKind(u64)
     | IntegerRange(u64)
 
-/// Maximum number of open containers in a compact JSON document.
-pub const MAX_DEPTH: u64 = 128
+/// Maximum number of simultaneously open arrays and objects. Zero allows scalars only.
+pub type Limits: plain + key + send {
+    max_depth: u64
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits(max_depth: 128)
 
 /// Checks that s is one JSON value, which may have whitespace around it, and returns the
 /// exact number of bytes its document takes. `parse` admits exactly that many.
@@ -55,8 +59,12 @@ pub const MAX_DEPTH: u64 = 128
 /// Alloc: nothing. Cost: O(len); each number once more through float.parse64.
 /// Ex: `let n = std.json.size(line)?`; `[12,"ab",[true,30],[]]` takes 73 bytes
 pub fn size(s: String) -> Result[u64, Error] noalloc {
-    let mut i: u64 = 0
-    let n = value_size(s, mut i)?
+    size_with_limits(s, DEFAULT_LIMITS)
+}
+
+/// As size, with a caller-selected container depth. No heap allocation.
+pub fn size_with_limits(s: String, limits: Limits) -> Result[u64, Error] noalloc {
+    let (n, mut i) = sized_value_at(s, 0, limits.max_depth)?
     skip(s, mut i)
     if i != string.byte_len(s) {
         return Error(Syntax(i))
@@ -73,7 +81,12 @@ pub fn size(s: String) -> Result[u64, Error] noalloc {
 /// Cost: two passes over s.
 /// Ex: `region r { let doc = std.json.parse(r, line)?; .. }`
 pub fn parse(r: Region, s: String) -> Result[Json in r, Error] {
-    let n = size(s)?
+    parse_with_limits(r, s, DEFAULT_LIMITS)
+}
+
+/// As parse, checking limits before admitting any bytes in r.
+pub fn parse_with_limits(r: Region, s: String, limits: Limits) -> Result[Json in r, Error] {
+    let n = size_with_limits(s, limits)?
     let mut i: u64 = 0
     match build_stream_in(
         r,
@@ -90,7 +103,7 @@ pub fn parse(r: Region, s: String) -> Result[Json in r, Error] {
 /// A byte cursor borrowed by the composable JSON readers. Start one with decode.
 pub opaque type Cursor {
     at: u64,
-    depth: u64
+    remaining: u64
 }
 
 /// Half-open UTF-8 byte range `[start, end)` in the JSON input string.
@@ -116,7 +129,16 @@ pub fn decode[T](
     s: String,
     read: scoped fn(String, mut Cursor) -> Result[T, Error],
 ) -> Result[T, Error] {
-    let mut c = Cursor(at: 0, depth: 0)
+    decode_with_limits(s, DEFAULT_LIMITS, read)
+}
+
+/// As decode, sharing the remaining container budget with every nested reader and skip.
+pub fn decode_with_limits[T](
+    s: String,
+    limits: Limits,
+    read: scoped fn(String, mut Cursor) -> Result[T, Error],
+) -> Result[T, Error] {
+    let mut c = Cursor(at: 0, remaining: limits.max_depth)
     skip(s, mut c.at)
     let value = read(s, mut c)?
     skip(s, mut c.at)
@@ -149,12 +171,12 @@ fn list_items[T](
     item: scoped fn(String, mut Cursor) -> Result[T, Error],
 ) -> Result[(), Error] {
     opening(s, mut c.at, b'[')?
-    if c.depth == MAX_DEPTH {
+    if c.remaining == 0 {
         return Error(Depth)
     }
-    c.depth += 1
+    c.remaining -= 1
     let read = list_items_body(mut out, s, mut c, item)
-    c.depth -= 1
+    c.remaining += 1
     read
 }
 
@@ -186,12 +208,12 @@ pub fn record_of[T](
     field: scoped fn(String, String, mut Cursor, mut T) -> Result[(), Error],
 ) -> Result[T, Error] {
     opening(s, mut c.at, b'{')?
-    if c.depth == MAX_DEPTH {
+    if c.remaining == 0 {
         return Error(Depth)
     }
-    c.depth += 1
+    c.remaining -= 1
     let read = record_items(s, mut c, take seed, field)
-    c.depth -= 1
+    c.remaining += 1
     read
 }
 
@@ -232,13 +254,13 @@ pub fn visit_array(
     item: scoped fn(u64, String, mut Cursor) -> Result[VisitControl, Error],
 ) -> Result[(), Error] {
     let (_, after_open) = expect_kind(s, c.at, JsonArray)?
-    if c.depth == MAX_DEPTH {
+    if c.remaining == 0 {
         return Error(Depth)
     }
     c.at = after_open
-    c.depth += 1
+    c.remaining -= 1
     let outcome = visit_array_items(s, mut c, item)
-    c.depth -= 1
+    c.remaining += 1
     outcome
 }
 
@@ -263,7 +285,7 @@ fn visit_array_items(
             },
             Stop => {
                 if c.at == value_start_at {
-                    let (_, after) = sized_value_at(s, value_start_at, c.depth)?
+                    let (_, after) = sized_value_at(s, value_start_at, c.remaining)?
                     c.at = after
                 }
                 return skip_rest_of_array(s, mut c)
@@ -281,7 +303,7 @@ fn skip_rest_of_array(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
         if after_item(s, mut c.at, b']')? {
             return Ok(())
         }
-        let (_, after) = sized_value_at(s, c.at, c.depth)?
+        let (_, after) = sized_value_at(s, c.at, c.remaining)?
         c.at = after
     }
 }
@@ -301,17 +323,17 @@ pub fn visit_object(
 ) -> Result[(), Error] {
     begin_object_visit(s, mut c)?
     let outcome = visit_object_items(s, mut c, member)
-    c.depth -= 1
+    c.remaining += 1
     outcome
 }
 
 fn begin_object_visit(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
     let (_, after_open) = expect_kind(s, c.at, JsonObject)?
-    if c.depth == MAX_DEPTH {
+    if c.remaining == 0 {
         return Error(Depth)
     }
     c.at = after_open
-    c.depth += 1
+    c.remaining -= 1
     Ok(())
 }
 
@@ -376,8 +398,19 @@ pub fn parse_tree[T, E](
     make: scoped fn(take TreeValue[T]) -> T,
     wrap: scoped fn(take Error) -> E,
 ) -> Result[T, E] {
+    parse_tree_with_limits(s, DEFAULT_LIMITS, before, make, wrap)
+}
+
+/// As parse_tree, counting containers against limits.max_depth.
+pub fn parse_tree_with_limits[T, E](
+    s: String,
+    limits: Limits,
+    before: scoped fn() -> Result[(), E],
+    make: scoped fn(take TreeValue[T]) -> T,
+    wrap: scoped fn(take Error) -> E,
+) -> Result[T, E] {
     let mut i: u64 = 0
-    let value = tree_value(s, mut i, 0, before, make, wrap)?
+    let value = tree_value(s, mut i, limits.max_depth, before, make, wrap)?
     skip(s, mut i)
     if i != string.byte_len(s) {
         return Error(wrap(Syntax(i)))
@@ -385,11 +418,10 @@ pub fn parse_tree[T, E](
     Ok(take value)
 }
 
-// depth counts the containers open around this value; size's MAX_DEPTH rule.
 fn tree_value[T, E](
     s: String,
     mut i: u64,
-    depth: u64,
+    remaining: u64,
     before: scoped fn() -> Result[(), E],
     make: scoped fn(take TreeValue[T]) -> T,
     wrap: scoped fn(take Error) -> E,
@@ -398,7 +430,7 @@ fn tree_value[T, E](
     let first = next_byte(s, mut i)
     let value_at = i
     let kind = result.map_err(value_from(s, mut i, first), wrap)?
-    if depth == MAX_DEPTH && (kind == JsonArray || kind == JsonObject) {
+    if remaining == 0 && (kind == JsonArray || kind == JsonObject) {
         return Error(wrap(Depth))
     }
     let node: TreeValue[T] = match kind {
@@ -421,7 +453,7 @@ fn tree_value[T, E](
             let mut values: List[T] = list.new()
             if !ends(s, mut i, b']') {
                 loop {
-                    let value = tree_value(s, mut i, depth + 1, before, make, wrap)?
+                    let value = tree_value(s, mut i, remaining - 1, before, make, wrap)?
                     list.push(mut values, take value)
                     if result.map_err(after_item(s, mut i, b']'), wrap)? {
                         break
@@ -435,7 +467,7 @@ fn tree_value[T, E](
             if !ends(s, mut i, b'}') {
                 loop {
                     let key = result.map_err(tree_key(s, mut i), wrap)?
-                    let value = tree_value(s, mut i, depth + 1, before, make, wrap)?
+                    let value = tree_value(s, mut i, remaining - 1, before, make, wrap)?
                     map.insert(mut members, take key, take value)
                     if result.map_err(after_item(s, mut i, b'}'), wrap)? {
                         break
@@ -542,7 +574,7 @@ pub fn read_option[T](
 pub fn read_raw_span(s: String, mut c: Cursor) -> Result[Span, Error] noalloc {
     let mut start = c.at
     skip(s, mut start)
-    let (_, end) = sized_value_at(s, start, c.depth)?
+    let (_, end) = sized_value_at(s, start, c.remaining)?
     c.at = end
     Ok(Span(start, end))
 }
@@ -564,7 +596,7 @@ pub fn read_f64(s: String, mut c: Cursor) -> Result[f64, Error] noalloc {
 
 /// Checks and consumes one complete value without allocating a document.
 pub fn skip_value(s: String, mut c: Cursor) -> Result[(), Error] noalloc {
-    let (_, after) = sized_value_at(s, c.at, c.depth)?
+    let (_, after) = sized_value_at(s, c.at, c.remaining)?
     c.at = after
     Ok(())
 }
@@ -1232,18 +1264,9 @@ fn value_from(s: String, mut i: u64, c: u8) -> Result[ValueKind, Error] noalloc 
     }
 }
 
-fn value_size(s: String, mut i: u64) -> Result[u64, Error] noalloc {
-    let (n, after) = sized_value_at(s, i, 0)?
-    i = after
-    Ok(n)
-}
-
-// One value from byte `from` at container nesting `base_depth`: its size and the byte after it.
-// Iterative, with serde_json's depth limit: each open container's closing bracket is one bit
-// (1 = '}') of a 128-bit shift register, so nothing is initialized per call. The
-// position comes in and goes out by value, so the walk stays one shared copy that
-// size and every cursor skip/raw call share.
-fn sized_value_at(s: String, from: u64, base_depth: u64) -> Result[(u64, u64), Error] noalloc {
+// Each 128-container chunk keeps its closing brackets in two words. Deeper values
+// start a new chunk with only the unused portion of the caller's budget.
+fn sized_value_at(s: String, from: u64, remaining: u64) -> Result[(u64, u64), Error] noalloc {
     let b = string.as_bytes(s)
     let len = list.len(b)
     let mut i = from
@@ -1254,28 +1277,35 @@ fn sized_value_at(s: String, from: u64, base_depth: u64) -> Result[(u64, u64), E
     let mut high: u64 = 0
     loop {
         let first = next_byte_in(b, len, mut i)
-        let opened: u8 = match value_from(s, mut i, first)? {
-            JsonNull => {
-                n += 1
-                0
-            },
-            JsonBool => {
-                n += 1
-                0
-            },
-            JsonString => {
-                n += 5 + string_size_in(s, b, len, mut i)?
-                0
-            },
-            JsonNumber => {
-                n += 5 + number_size(s, mut i)?
-                0
-            },
-            JsonArray => b']',
-            JsonObject => b'}',
+        let opened: u8 = if depth == 128 && (first == b'[' || first == b'{') {
+            let (size, after) = sized_value_at(s, i, remaining - depth)?
+            n += size
+            i = after
+            0
+        } else {
+            match value_from(s, mut i, first)? {
+                JsonNull => {
+                    n += 1
+                    0
+                },
+                JsonBool => {
+                    n += 1
+                    0
+                },
+                JsonString => {
+                    n += 5 + string_size_in(s, b, len, mut i)?
+                    0
+                },
+                JsonNumber => {
+                    n += 5 + number_size(s, mut i)?
+                    0
+                },
+                JsonArray => b']',
+                JsonObject => b'}',
+            }
         }
         if opened != 0 {
-            if base_depth + depth >= MAX_DEPTH {
+            if depth >= remaining {
                 return Error(Depth)
             }
             n += 9
@@ -1918,7 +1948,7 @@ pub fn visit_selected_indexed(
 ) -> Result[(), Error] {
     begin_object_visit(s, mut c)?
     let outcome = visit_selected_items(s, mut c, keys, member)
-    c.depth -= 1
+    c.remaining += 1
     outcome
 }
 

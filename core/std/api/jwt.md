@@ -14,7 +14,10 @@ JWK thumbprints ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638),
 
 ```
 pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps256
-pub type Allow: shareable + send { first: Alg, rest: List[Alg] }
+pub type KeySelection: key = UniqueKid | TryCandidates
+pub type Allow: shareable + send {
+    first: Alg, rest: List[Alg], selection: KeySelection, max_token: u64
+}
 pub type Claim: send = Iss | Aud | Exp
 pub opaque type PublicKey: shareable + send
 pub opaque type PublicKeys: shareable + send
@@ -35,6 +38,8 @@ pub fn public_with_alg(take k: PublicKey, alg: Alg) -> Result[PublicKey, Error] 
 pub fn public_kid(k: PublicKey) -> Option[String]
 pub fn public_alg(k: PublicKey) -> Option[Alg] noalloc
 pub fn peek_header(token: String) -> Result[Header, Error]
+pub fn peek_header_with_limit(token: String, max_token: u64) -> Result[Header, Error]
+pub fn signer_with_limit(take s: Signer, max_token: u64) -> Signer noalloc
 pub fn verify_jws_public(token: String, accept: Allow, k: PublicKey) -> Result[Jws, Error]
 pub fn verify_jws_public_set(token: String, accept: Allow, keys: PublicKeys) -> Result[Jws, Error]
 pub fn verify_jws_with(
@@ -51,6 +56,7 @@ pub fn sign_jws(s: Signer, mut out: String, header: String, payload: Bytes) -> R
 pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
 pub fn sign_jws_with(
     alg: Alg,
+    max_token: u64,
     mut out: String,
     header: String,
     payload: Bytes,
@@ -58,6 +64,7 @@ pub fn sign_jws_with(
 ) -> Result[(), Error]
 pub fn sign_jwt_with(
     alg: Alg,
+    max_token: u64,
     kid: Option[String],
     mut out: String,
     claims: String,
@@ -65,8 +72,10 @@ pub fn sign_jwt_with(
 ) -> Result[(), Error]
 pub fn jwk_public(text: String) -> Result[PublicKey, Error]
 pub fn jwks_public(text: String) -> Result[PublicKeys, Error]
+pub fn jwks_public_with_limit(text: String, max_bytes: u64) -> Result[PublicKeys, Error]
 pub fn jwk_hmac(text: String) -> Result[HmacKey, Error]
 pub fn jwks_hmac(text: String) -> Result[HmacKeys, Error]
+pub fn jwks_hmac_with_limit(text: String, max_bytes: u64) -> Result[HmacKeys, Error]
 pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys
 pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys
 pub fn public_len(keys: PublicKeys) -> u64 noalloc
@@ -118,23 +127,31 @@ Each invariant is a property of the types, not a caller's discipline.
    - `nbf > t + leeway` or `iat > t + leeway` gives `NotYetValid`.
    - A missing `exp` when `require_exp` is set gives `Mismatch(Exp)`.
    - `iss` must equal `Rules.iss` when that is set (`Mismatch(Iss)`).
-   - `aud` is a string or an array of strings. When `Rules.aud` is set it must be listed;
-     when it is not and the token has `aud`, the token is refused, since RFC 7519 §4.1.3
-     says a recipient that does not identify itself with a value in `aud` must reject it.
-   - An `aud` that is present but empty names nobody and always gives `Mismatch(Aud)`.
+   - `aud` must be a string or an array of strings when present. `Rules.aud: None`
+     skips audience comparison. `Some(expected)` requires membership and gives
+     `Mismatch(Aud)` for a missing, empty or nonmatching list. The claims retain the
+     decoded audiences either way.
    Leeway is added to the trusted clock with saturation, so no claim value can overflow it.
    NumericDate values must be non-negative integers; fractions and negatives are `Malformed(Json)`.
-5. **One key per `kid`.** Verification against a set selects exactly one key. Two keys with
-   the token's `kid` give `AmbiguousKey`; no match gives `NoKey`. A token without `kid`
-   selects the set's only key, and is `AmbiguousKey` when the set holds more than one.
-   An empty set gives `NoKey`.
-6. **Strict parsing.** A token is at most `MAX_TOKEN` (64 KiB) and has exactly three
+5. **Key selection.** `allow` and `allow_many` default to `UniqueKid`. A token with a
+   `kid` selects its unique matching key. Without a `kid` the set must have one key.
+   Multiple candidates give `AmbiguousKey` and no candidates give `NoKey`.
+   For rotation, set `accept.selection = TryCandidates` or `rules.allow.selection = TryCandidates`.
+   Verification tries matching keys in order, or the whole set if the token omits `kid`.
+   It skips incompatible families and algorithm pins and stops at the first valid signature.
+   No compatible key gives `WrongKey` and failed signatures give `BadSignature`.
+6. **Parsing and size.** `Allow.max_token` defaults to `DEFAULT_MAX_TOKEN` (64 KiB).
+   `signer_with_limit`, the `max_token` argument to callback signers and
+   `peek_header_with_limit` choose the same inclusive byte limit for their operations.
+   A token has exactly three
    segments. Each segment is canonical unpadded base64url: padding, other alphabets and
    nonzero trailing bits are `Malformed(Encoding)`. The header must be a UTF-8 JSON object
    with unique member names and an `alg`. Any `crit` gives `UnsupportedCrit`, because this
    module understands no header extension (RFC 7515 §4.1.11). A `b64` value of `false`
    also gives `UnsupportedCrit` (RFC 7797). The `std.json` 128-level limit counts
-   containers from the document root. A JWK Set is at most `MAX_JWKS` (1 MiB).
+   containers from the document root. The default JWK Set limit is `DEFAULT_MAX_JWKS`
+   (1 MiB). `jwks_public_with_limit` and `jwks_hmac_with_limit` take an inclusive byte
+   limit for the complete input, including whitespace. Excess bytes give `Malformed(Size)`.
 
 Errors distinguish malformed input, an unsupported algorithm, the wrong key, a bad
 signature, expiry, not-yet-valid and claim mismatch. Signature checks run only after the
@@ -148,16 +165,16 @@ header has been fully admitted, and claims are read only after the signature ver
   (RFC 7517 §5) and is `UnsupportedKey` from a single-key reader. Duplicate `key_ops`
   entries or operations inconsistent with `use` give `BadKey`.
 - `jwk_public` and `jwks_public` retain RSA, EC P-256, EC P-384 and Ed25519 verification
-  keys. An `oct` key is `UnsupportedKey`, and an `oct` member gives `UnsupportedKey` for the
-  whole set, even when its algorithm or use would otherwise exclude it. `public_len` counts
+  keys. A single `oct` key gives `UnsupportedKey`. The public set reader skips `oct`
+  entries, including ones sharing a `kid` with a public key. `public_len` counts
   usable keys, including zero for an empty or fully skipped set. `public_keys`,
   `public_with_kid`, `public_with_alg`, `public_kid`, `public_alg`, `find_public_by_kid` and
   `filter_public` build and query `PublicKeys` sets.
 - `jwk_hmac` reads one `oct` key and `jwks_hmac` retains a set's `oct` keys, skipping the
   public ones; each is sealed with the `verify` use only. `hmac_len` counts keys in `HmacKeys`.
 - `hmac_keys` makes `HmacKeys` of keys the caller built, in order, such as several
-  `with_kid(hmac_key(s), kid)` keys. It checks nothing itself: `verify_jwt_hmac` refuses a
-  repeated or missing `kid` when a token selects among them (invariant 5).
+  `with_kid(hmac_key(s), kid)` keys. Verification applies the chosen
+  key selection policy (invariant 5).
 - `verify_jwt_public` and `verify_jwt_hmac` apply the same allowlist, key family,
   signature and claim checks. The returned `Jwt` includes the protected header's `typ`
   for callers that apply their own token-type policy. A caller whose claim policy differs from

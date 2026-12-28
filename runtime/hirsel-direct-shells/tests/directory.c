@@ -2073,16 +2073,18 @@ static uint8_t chosen_modes(Word ctx, Word cfg, Word out) {
         assert(!unlink("root/new"));
     }
 
-    // A temporary file stays for its owner, and never gets a wider mode.
     char name[64] = "root/";
     Buffer tmp = {name + 5, 0, sizeof name - 6};
     created = ok(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
     static const Word wider[] = {0601, 0610, 0604, 0640, 0644, 0700, 0777};
-    for (unsigned i = 0; i < sizeof wider / sizeof *wider; ++i) denied(sets(ctx, created, wider[i]));
     has_mode(name, 0600);
+    for (unsigned i = 0; i < sizeof wider / sizeof *wider; ++i) {
+        assert(!ok(sets(ctx, created, wider[i])));
+        has_mode(name, wider[i]);
+    }
     assert(!ok(sets(ctx, created, 0400)));
     has_mode(name, 0400);
-    denied(sets(ctx, created, 0440));
+    denied(sets(ctx, created, 04755));
     ok(hirsel_core_host_op(ctx, 3, created, NULL, 0, 0));
     assert(!unlink(name));
     umask(0002);

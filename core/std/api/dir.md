@@ -436,7 +436,8 @@ directory itself is not returned.
 ## Copying a tree
 
 ```
-pub type CopyLimits { entries: u64, bytes: u64 }
+pub type LinkPolicy: key = Error | Skip | CopyLink | Follow
+pub type CopyLimits { entries: u64, bytes: u64, links: LinkPolicy }
 pub type Copied { entries: u64, bytes: u64 }
 pub type CopyTreeError = Walk(WalkError) | Link(String) | Special(String) | TooManyEntries(u64) | TooManyBytes(u64) | Source(String, IoError) | Target(String, IoError) | Copy(String, io.CopyError)
 pub fn dir.copy_tree(from: Dir, to: Dir, limits: CopyLimits, mut scratch: Bytes) -> Result[Copied, CopyTreeError] waits
@@ -445,40 +446,38 @@ pub fn dir.copy_tree(from: Dir, to: Dir, limits: CopyLimits, mut scratch: Bytes)
 ```hirsel
 fn replicate(snapshot: Dir, replica: Dir) -> Result[std.dir.Copied, std.dir.CopyTreeError] waits {
     let mut scratch: Bytes = list.with_capacity(1048576)
-    let limits = std.dir.CopyLimits(entries: 100000, bytes: 1 << 34)
+    let limits = std.dir.CopyLimits(entries: 100000, bytes: 1 << 34, links: Error)
     std.dir.copy_tree(snapshot, replica, limits, mut scratch)
 }
 ```
 
-`copy_tree` copies every directory and regular file below `from` to the same relative
-paths below `to`, in walk order, and returns how many entries it created and how many
-file bytes it wrote. It works in two passes.
+`copy_tree` visits entries in walk order. Choose how it handles symbolic links in
+`CopyLimits.links`. Use `Error` for snapshots that must contain only regular files and directories.
 
-- **Plan.** The first pass walks `from` (Walk, above) and stats each file. It refuses a
-  symbolic link (`Link(path)`), a device, FIFO or socket (`Special(path)`), more than
-  `limits.entries` entries (`TooManyEntries`) and more than `limits.bytes` file bytes
-  (`TooManyBytes`), and a listing error is `Walk`. Every first-pass refusal comes before
-  anything is created below `to`. The limits are inclusive: a tree of exactly
-  `limits.entries` entries and `limits.bytes` bytes copies.
-- **Copy.** The second pass creates each directory with `create_dir` and each file with
-  `file.open(.., CreateNew)`, and copies its bytes between the two files through `scratch`.
-  As in `io.copy_all`, an empty allocation triggers a single 8192-byte reserve.
-  A file that grew since the plan cannot take the total past `limits.bytes`: the copy stops
-  at the limit with `TooManyBytes`.
-- **No overwrite, no links.** An existing directory, file or link at a target path is
-  `Target(path, Exists)`, so a copy never merges into or replaces what `to` holds, and a
-  link in `to` is never followed. Links in `from` are refused, never followed or
-  recreated, so the copy cannot loop or read outside `from`.
-- **Errors.** `Source(path, e)` when a source file cannot be opened or read, `Target(path,
-  e)` when a target path cannot be created or closed (`Denied` for a read-only `to`), and
-  `Copy(path, e)` when copying its bytes fails, with `io.CopyError`'s committed prefix.
-- **Prefix.** A first-pass error creates nothing. A later error leaves what was created
-  before it, the file it names possibly partial. The copy is not atomic; `remove_all`
-  undoes it.
-- **Authority.** `from` for reading and `to` for creating, nothing else. Paths come from
-  `from`'s own listings, so each is a run of valid components, and each resolves below
-  `to` with `to`'s confinement. **Charging.** The walk's storage, one path per entry (at
-  most `limits.entries`), and `scratch`. **Cost.** O(entries + bytes) host work.
+| Policy | Effect on a source link |
+|---|---|
+| `Error` | Stop with `Link(path)` before creating anything. |
+| `Skip` | Omit the link. |
+| `CopyLink` | Recreate the link with its exact target bytes, even if dangling. Requires `ReadLinkData` on the source and `CreateLink` on the destination. |
+| `Follow` | Copy the file or directory at the link's relative UTF-8 target under the link's name. Requires `ReadLinkData`. |
+
+`Follow` interprets each target relative to the link's parent. It expands links before
+processing the next component, so `..` can reach a sibling inside `from`. An absolute target,
+an escape above `from`, an invalid target or a cycle gives `Link`. Missing targets give
+`Source(path, NotFound)`. Two links to one directory produce two independent copies.
+
+The first pass plans the whole copy. A listing failure gives `Walk` and special files give
+`Special`. `limits.entries` counts visited names, including skipped links and every entry of
+each copied subtree. `limits.bytes` counts regular file data and copied link target bytes.
+Both limits are inclusive. Exceeding either gives `TooManyEntries` or `TooManyBytes` before
+the first write. The plan holds paths and any link data alongside the walk's storage.
+
+The second pass creates directories, links and new files exclusively. An occupied name
+gives `Target(path, Exists)`. Files are copied through `scratch` as in `io.copy_all` and
+growth since planning cannot take the total past `limits.bytes`. `Source` and `Target`
+report host errors. `Copy` reports the file copy error and its committed prefix.
+A second-pass error leaves the created prefix, possibly including a partial file.
+`Copied` counts entries created and bytes written.
 
 ## Glob
 

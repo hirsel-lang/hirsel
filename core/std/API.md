@@ -139,6 +139,11 @@ Module contracts live in [api/](api/), one file per module named `<module>.md`.
 [Process](api/process.md) covers CLI child processes and the core stop wait.
 After changing a module contract, regenerate the index and its links with the command above.
 
+[JSON](api/json.md) defaults to 128 open containers and accepts a caller-selected depth.
+[JWT](api/jwt.md) supports explicit audience checks, rotating keys and byte limits.
+[Tree copies](api/dir.md#copying-a-tree) take a link policy. [Temporary files](api/file.md)
+start at mode 0600 and support the same mode changes as other exclusive creations.
+
 ## Reading a contract
 
 The module's `.hirsel` file holds each signature and its operation contract.

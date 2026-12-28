@@ -139,7 +139,7 @@ Ops 87 and 88 write nothing unless they succeed. For op 87 a single component ta
 nested path also opens and closes its parent, by the rule for `host_stat` 46.
 Ops 90 and 91 refuse a mode above 0777 before any system call. The registry marks a file
 record as created (bit 18) only when `CreateNew`, op 84, op 90 or op 119 made it, and op 91 needs that mark.
-Op 119 also marks its temporary file for the owner only (bit 19), and op 91 then refuses a bit beyond 0600.
+Op 119 creates a temporary file at 0600. Op 91 can change that mode under the same rights as any exclusive creation.
 Child directories and files inherit the opening view without its `read_root`. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their

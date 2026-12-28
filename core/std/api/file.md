@@ -30,9 +30,9 @@ bits in `mode`, whatever the umask is, and reads them back. Both need `host.SetM
 `0o777` gives `Denied`.
 
 `file.set_mode` takes only a file that this program created exclusively and has open from that
-creation, by `file.create_mode`, `CreateNew` or `dir.create_executable`. The rights that count are
-those the `Dir` held then. A file opened by name gives `Denied`, and so does a file from
-`file.create_temp` for a bit beyond `0o600`. Example: to replace a file and keep its mode, read the
+creation, by `file.create_mode`, `file.create_temp`, `CreateNew` or `dir.create_executable`.
+The rights that count are those the `Dir` held then. A file opened by name gives `Denied`.
+Temporary files start at `0o600`. To replace a file and keep its mode, read the
 mode with `file.posix_metadata`, create the new file under another name, write it, give it that mode and
 rename it.
 

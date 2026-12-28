@@ -343,11 +343,16 @@ Otherwise the visitor returns `Error(Syntax(offset))` at the value's first byte.
 value and the remaining members without calling the callback again. An empty
 key list validates the entire object without invoking the callback.
 
-`size`, `parse`, and cursor readers (`visit_array`, `visit_object`, `list_of`, `record_of`,
-`read_raw`, `read_raw_span`, `skip_value`) share the 128-container nesting limit, counting
-the root container as one. A 129th container returns `Error(Depth)`. The sizing pass checks
-the limit before `parse` admits or writes the document. The threshold follows
-[serde_json's default recursion limit](https://github.com/serde-rs/json/blob/f51fa15a7015c7d02817a46d2db44c899a0016e8/src/de.rs#L63).
+`DEFAULT_LIMITS` sets `max_depth` to 128 for `size`, `parse`, `decode` and `parse_tree`.
+Their `_with_limits` forms take `Limits(max_depth: n)` after the input string.
+For example, `std.json.parse_with_limits(r, text, std.json.Limits(max_depth: 256))`
+accepts up to 256 nested arrays and objects. The root container counts as one.
+Zero admits only scalars. The next container beyond the limit gives `Error(Depth)`.
+Sizing checks the bound before region admission, and cursor callbacks share it
+with raw spans, skipped values, unselected fields and tails after `Stop`.
+Sizing uses two stack words per 128 levels for closing brackets. Compact document
+writing, tree construction and recursive callbacks also use the call stack.
+
 
 Use `write` to serialize one value directly into a caller-owned `String`.
 The callback receives the formatting state and the output as a `mut String`
@@ -383,10 +388,8 @@ size of `append_quoted`, including both delimiters.
 
 ## Prepaid deep JSON traversal
 
-Ordinary compact JSON (`size`, `parse`, `skip_value`, `parse_tree`)
-keeps its 128-container limit, and typed/B-4 JSON keeps its 64-container limit
-and 1024-byte inline writer cursor. When an application needs deeper nesting, it
-purchases explicit traversal workspace with `DeepLimits(depth, work_bytes)`.
+Typed/B-4 JSON uses a 64-container limit and a 1024-byte inline writer cursor.
+For deep inputs requiring explicit traversal storage, use `DeepLimits(depth, work_bytes)`.
 
 `traversal_bytes(depth)` quotes the exact fixed frame storage for `depth`
 simultaneously open JSON containers (depth zero permits scalars only).

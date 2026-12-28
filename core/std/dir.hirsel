@@ -605,25 +605,25 @@ pub fn glob(d: Dir, mut out: List[String], pattern: String) -> Result[(), GlobEr
     }
 }
 
-/// Upper bounds for copy_tree: `entries` counts every directory and file below the source,
-/// `bytes` the sum of their file sizes.
+/// How copy_tree handles a symbolic link. Follow resolves relative to its parent below from.
+pub type LinkPolicy: key = Error | Skip | CopyLink | Follow
+
+/// Entries counts every name visited, including skipped links. Bytes counts copied file
+/// contents and, for CopyLink, the raw target bytes.
 pub type CopyLimits {
     entries: u64,
-    bytes: u64
+    bytes: u64,
+    links: LinkPolicy
 }
 
-/// What copy_tree created below the target: directories and files, and file bytes written.
+/// Entries created and bytes copied, excluding skipped links.
 pub type Copied {
     entries: u64,
     bytes: u64
 }
 
-/// Why copy_tree stopped. Paths are relative to the source and target roots.
-/// `Walk`: a source directory could not be listed. `Link` and `Special`: a symbolic link, or
-/// a device, FIFO or socket, at that path; copy_tree never follows or recreates either.
-/// `TooManyEntries` and `TooManyBytes`: the tree is over that limit. `Source`: that source
-/// path could not be read. `Target`: that target path could not be created, including
-/// `Exists`, since copy_tree overwrites nothing. `Copy`: copying that file's bytes failed.
+/// Paths name entries in the copied tree. Link reports a refused link or a cycle.
+/// Special reports a device, FIFO or socket. Target includes Exists at an occupied name.
 pub type CopyTreeError =
     Walk(WalkError)
     | Link(String)
@@ -634,76 +634,228 @@ pub type CopyTreeError =
     | Target(String, IoError)
     | Copy(String, io.CopyError)
 
+type CopyAction = MakeDir | WriteFile(String) | MakeLink(Bytes)
+
 type Planned {
     path: String,
-    directory: bool
+    action: CopyAction
 }
 
-/// Copies every directory and regular file below from to the same relative paths below to,
-/// in walk order, and returns the counts. Two passes: the first walks from (as walk does)
-/// and stats each file, refusing a symbolic link, a special file, more than limits.entries
-/// entries or more than limits.bytes file bytes before anything is created; the second
-/// creates each directory and each file (CreateNew) and copies its bytes through scratch
-/// using only file reads and writes. A file that grew since the first pass may not take the
-/// total past limits.bytes: the copy stops at the limit with TooManyBytes.
-/// Fails: as CopyTreeError. Authority: from (read) and to (create) alone; paths come from
-/// from's own listings and resolve below to, which they cannot leave.
-/// Prefix: a first-pass error creates nothing; a later error leaves what was created
-/// before it, the file it names possibly partial. Not atomic; `remove_all` undoes it.
-/// Alloc: the walk's, one path per entry (at most limits.entries), and scratch as in
-/// io.copy_all. Cost: O(entries + bytes) host work.
-/// Ex: `let copied = std.dir.copy_tree(snapshot, replica, CopyLimits(entries: 4096, bytes: 1 << 30), mut buf)?`
+fn link_location(d: Dir, p: String) -> Result[(Dir, Component), IoError] waits {
+    let parent = match path.parent(p) {
+        None => d,
+        Some(base) => narrow(d, base)?,
+    }
+    let leaf = component(clone(string.as_bytes(path.name(p)))) ?=> |_| Denied
+    Ok((parent, take leaf))
+}
+
+fn link_bytes(d: Dir, p: String) -> Result[Bytes, IoError] waits {
+    let (parent, leaf) = link_location(d, p)?
+    let mut out: Bytes = list.with_capacity(128)
+    loop {
+        let read = read_link(parent, leaf, mut out)
+        if let Error(NoSpace) = read {
+            let more = list.capacity(out) + 1
+            list.reserve(mut out, more)
+        } else {
+            let _ = read?
+            return Ok(take out)
+        }
+    }
+}
+
+fn copy_link(d: Dir, p: String, target: Bytes) -> Result[(), IoError] waits {
+    let (parent, leaf) = link_location(d, p)?
+    create_link(parent, leaf, target)
+}
+
+fn parent_path(p: String) -> String {
+    match path.parent(p) {
+        Some(base) => string.from(base),
+        None => string.new(),
+    }
+}
+
+type Expansion {
+    link: String,
+    text: String,
+    at: u64
+}
+
+fn expand(d: Dir, p: String, dest: String) -> Result[Expansion, CopyTreeError] waits {
+    let raw = link_bytes(d, p) ?=> |e| Source(string.from(dest), e)
+    let text = string.from_utf8(take raw) ?=> |_| Link(string.from(dest))
+    if text == "" || string.starts_with(text, "/") {
+        return Error(Link(string.from(dest)))
+    }
+    Ok(Expansion(link: string.from(p), text: take text, at: 0))
+}
+
+// Expand each component before interpreting a following "..". Only active expansions
+// form cycles, so a path can use the same link again after leaving its target.
+fn follow_link(d: Dir, p: String, dest: String) -> Result[(String, Kind), CopyTreeError] waits {
+    let mut stack: List[Expansion] = [expand(d, p, dest)?]
+    let mut resolved = parent_path(p)
+    let mut kind: Kind = Directory
+    while !list.is_empty(stack) {
+        let i = list.len(stack) - 1
+        let Some((part, next)) = string.next_split(stack[i].text, stack[i].at, "/") else {
+            let _ = list.pop(mut stack)
+            continue
+        }
+        if let Directory = kind {} else {
+            return Error(Source(string.from(dest), Denied))
+        }
+        if part == ".." {
+            if resolved == "" {
+                return Error(Link(string.from(dest)))
+            }
+            resolved = parent_path(resolved)
+        } else if part != "" && part != "." {
+            path.join(mut resolved, part) ?=> |_| Link(string.from(dest))
+            let s = stat(d, resolved) ?=> |e| Source(string.from(dest), e)
+            kind = s.kind
+        }
+        stack[i].at = next
+        if let Symlink = kind {
+            for active in stack {
+                if active.link == resolved {
+                    return Error(Link(string.from(dest)))
+                }
+            }
+            list.push(mut stack, expand(d, resolved, dest)?)
+            resolved = parent_path(resolved)
+            kind = Directory
+        }
+    }
+    Ok((take resolved, kind))
+}
+
+type CopyWalk {
+    walker: Walker,
+    prefix: String,
+    start: u64
+}
+
+fn plan_tree(from: Dir, limits: CopyLimits) -> Result[List[Planned], CopyTreeError] waits {
+    let mut plan: List[Planned] = list.new()
+    let mut room = limits.bytes
+    let mut left = limits.entries
+    let mut walks: List[
+        CopyWalk,
+    ] = [CopyWalk(walker: walk(from, None), prefix: string.new(), start: 0)]
+    while !list.is_empty(walks) {
+        let i = list.len(walks) - 1
+        let found = match advance(mut walks[i].walker) {
+            Ok(Some(kind)) => kind,
+            Ok(None) => {
+                let _ = list.pop(mut walks)
+                continue
+            },
+            Error(take e) => return Error(Walk(take e)),
+        }
+        if left == 0 {
+            return Error(TooManyEntries(limits.entries))
+        }
+        left -= 1
+        let mut src = string.from(walks[i].walker.path)
+        let dest = if i == 0 {
+            string.from(src)
+        } else {
+            let tail = string.slice(src, walks[i].start, string.byte_len(src))
+            "\(walks[i].prefix)/\(tail)"
+        }
+        let mut kind = found
+        if let Symlink = found {
+            match limits.links {
+                Error => return Error(Link(take dest)),
+                Skip => continue,
+                CopyLink => {
+                    let target = link_bytes(from, src) ?=> |e| Source(string.from(dest), e)
+                    if list.len(target) > room {
+                        return Error(TooManyBytes(limits.bytes))
+                    }
+                    room -= list.len(target)
+                    list.push(mut plan, Planned(path: take dest, action: MakeLink(take target)))
+                    continue
+                },
+                Follow => {
+                    let (resolved, actual) = follow_link(from, src, dest)?
+                    src = take resolved
+                    kind = actual
+                    if let Directory = kind {
+                        for active in walks {
+                            if src == ""
+                                || option.is_some(path.strip_base(active.walker.path, src)) {
+                                return Error(Link(take dest))
+                            }
+                        }
+                        list.push(
+                            mut walks,
+                            CopyWalk(
+                                walker: walk(from, Some(string.from(src))),
+                                prefix: string.from(dest),
+                                start: string.byte_len(src) + 1,
+                            ),
+                        )
+                    }
+                },
+            }
+        }
+        let action: CopyAction = match kind {
+            Directory => MakeDir,
+            Symlink => return Error(Link(take dest)),
+            Other => return Error(Special(take dest)),
+            File => {
+                let s = stat(from, src) ?=> |e| Source(string.from(dest), e)
+                match s.kind {
+                    File => {},
+                    Symlink => return Error(Link(take dest)),
+                    Directory | Other => return Error(Special(take dest)),
+                }
+                if s.size > room {
+                    return Error(TooManyBytes(limits.bytes))
+                }
+                room -= s.size
+                WriteFile(take src)
+            },
+        }
+        list.push(mut plan, Planned(path: take dest, action: take action))
+    }
+    Ok(take plan)
+}
+
+/// Plans the complete tree in walk order before creating anything. Error refuses links,
+/// Skip omits them, CopyLink preserves their bytes and Follow copies their referents.
+/// Link reads require ReadLinkData and link creation requires CreateLink.
+/// Fails: as CopyTreeError. No overwrite. A second-pass failure leaves the created prefix,
+/// possibly including a partial file. Growth never takes the total beyond limits.bytes.
+/// Alloc: the walk, paths and link data in the plan, and scratch as in io.copy_all.
+/// Ex: `let copied = std.dir.copy_tree(src, dst, CopyLimits(entries: 4096, bytes: 1 << 30, links: Error), mut buf)?`
 pub fn copy_tree(
     from: Dir,
     to: Dir,
     limits: CopyLimits,
     mut scratch: Bytes,
 ) -> Result[Copied, CopyTreeError] waits {
-    let mut plan: List[Planned] = list.new()
-    let mut planned_bytes: u64 = 0
-    let mut w = walk(from, None)
-    loop {
-        let found = match next(mut w) {
-            Ok(Some(take e)) => take e,
-            Ok(None) => break,
-            Error(take e) => return Error(Walk(take e)),
-        }
-        let Entry(name: take p, kind: kind) = take found
-        let directory = match kind {
-            Directory => true,
-            File => false,
-            Symlink => return Error(Link(take p)),
-            Other => return Error(Special(take p)),
-        }
-        if list.len(plan) == limits.entries {
-            return Error(TooManyEntries(limits.entries))
-        }
-        if !directory {
-            let s = match stat(from, p) {
-                Ok(s) => s,
-                Error(e) => return Error(Source(take p, e)),
-            }
-            match s.kind {
-                File => {},
-                Symlink => return Error(Link(take p)),
-                Directory | Other => return Error(Special(take p)),
-            }
-            if s.size > limits.bytes - planned_bytes {
-                return Error(TooManyBytes(limits.bytes))
-            }
-            planned_bytes += s.size
-        }
-        list.push(mut plan, Planned(path: take p, directory: directory))
-    }
+    let plan = plan_tree(from, limits)?
     let mut copied = Copied(entries: 0, bytes: 0)
     for item in plan {
-        if item.directory {
-            if let Error(e) = create_dir(to, item.path) {
-                return Error(Target(string.from(item.path), e))
-            }
-        } else {
-            let room = limits.bytes - copied.bytes
-            copied.bytes += copy_file(from, to, item.path, room, limits.bytes, mut scratch)?
+        let room = limits.bytes - copied.bytes
+        match view item.action {
+            MakeDir => create_dir(to, item.path) ?=> |e| Target(string.from(item.path), e),
+            MakeLink(target) => {
+                if list.len(target) > room {
+                    return Error(TooManyBytes(limits.bytes))
+                }
+                copy_link(to, item.path, target) ?=> |e| Target(string.from(item.path), e)
+                copied.bytes += list.len(target)
+            },
+            WriteFile(src) => {
+                copied
+                    .bytes += copy_file(from, to, src, item.path, room, limits.bytes, mut scratch)?
+            },
         }
         copied.entries += 1
     }
@@ -714,12 +866,13 @@ pub fn copy_tree(
 fn copy_file(
     from: Dir,
     to: Dir,
+    src: String,
     p: String,
     room: u64,
     limit: u64,
     mut scratch: Bytes,
 ) -> Result[u64, CopyTreeError] waits {
-    let mut source = match file.open(from, p, Read) {
+    let mut source = match file.open(from, src, Read) {
         Ok(take f) => take f,
         Error(e) => return Error(Source(string.from(p), e)),
     }

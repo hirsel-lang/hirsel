@@ -205,8 +205,8 @@ directory grant has the right. It passes to directories opened below the view, a
 `file.set_mode` is not a `chmod` of a path. It takes only a file that this program created
 exclusively and still has open from that creation, and the rights count that the directory held
 then. A file opened by name answers `Denied`, even when the program created it earlier. A
-temporary file stays for its owner, so it never gets a bit beyond 0600. A served directory or a
-directory in a test answers `Denied` to both operations.
+temporary file starts at 0600 and its creator can change that mode on the original handle.
+A served directory needs the same rights. An ordinary test directory lacks them.
 
 A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
 build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.
