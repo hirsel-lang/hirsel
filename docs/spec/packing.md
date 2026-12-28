@@ -940,6 +940,12 @@ symbol. An allowed row must still resolve to an implementation on that host. The
 worker serves two launch rows for admission probes and no foreign or exec rows. A pure pool also lacks provider
 authority, and only the serving installer can bind Runner-only rows.
 
+The Linux task shell resolves pure, metered and task imports from the functions it
+defines. Its byte operations and floating-point rounding use the same import rows
+as the desktop archive. A missing or forbidden row has no address and refuses
+admission before text is made executable. Startup opens a pool only for a Loader
+parameter.
+
 Before submitting a pinned pooled template, the CLI checks the final linked
 imports when it can build locally. A forbidden row identifies the first
 affected class parameter, row number, symbol and import class. The launcher
