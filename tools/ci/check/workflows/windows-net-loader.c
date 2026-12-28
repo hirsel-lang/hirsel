@@ -43,7 +43,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest;
+static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -1089,6 +1089,11 @@ static void *send_console(void *arg) {
     CHECK(!fn(0));
     return NULL;
 }
+static WIN void wall_clock_real(uint64_t *v) {
+    struct timespec ts;
+    CHECK(!clock_gettime(CLOCK_REALTIME, &ts));
+    *v = 116444736000000000ULL + (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+}
 static WIN void wall_clock(uint64_t *v) { *v = 116444736000000000 + ticks / 100; }
 // What the loader's own hashes leave on the stack is not the guest's.
 static __attribute__((noinline)) void unhashed(void) {
@@ -1284,7 +1289,7 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     if (key_ops_guest && !held[3].size) {
         CHECK(n == sizeof ticket_key);
         memcpy(ticket_key, to, held[3].size = n);
-    } else if (points_made && n >= 32) {
+    } else if (!tls_live_guest && points_made && n >= 32) {
         size_t part = n > 48 ? 32 : n;
         for (size_t at = 0; at < n; at += part) make_private(to + at, part, 0);
     }
@@ -1525,6 +1530,7 @@ static WIN int gcm_key(void *algorithm, struct gcm **out, void *object, unsigned
     k->rounds = size / 4 + 6;
     k->blocks = algorithm == (void *)0x1b1;
     came_up(secret, size);
+    if (tls_live_guest) make_private(secret, size, 1);
     unsigned char *w = k->round[0], turn = 1;
     memcpy(w, secret, size);
     for (unsigned i = size; i < (k->rounds + 1) * 16; ++i) {
@@ -1831,7 +1837,9 @@ static WIN void task_sleep(uint32_t ms) {
         return;
     }
     static const unsigned expected[] = {1, 2, 3, 117, 1, 1, 1};
-    if (loopback || exec_guest) {
+    if (tls_live_guest) {
+        CHECK(ms && ms <= 10 && sleeps < 4096);
+    } else if (loopback || exec_guest) {
         CHECK(ms && ms <= 2 && sleeps < 32);
     } else {
         CHECK(sleeps < sizeof expected / sizeof *expected && ms == expected[sleeps]);
@@ -2232,6 +2240,17 @@ static WIN int tls_crypto_write(uint64_t h, char *src, unsigned len, unsigned *n
     *n = len;
     return 1;
 }
+static WIN void tls_live_finish(unsigned status) {
+    if (status) fprintf(stderr, "TLS live guest exit %u\n", status);
+    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
+    CHECK(created && closed == created && entropy_draws);
+    CHECK(keys_gone == keys_made && secrets_gone == secrets_made);
+    fprintf(stderr, "Win64 TLS live: %u checks, %u/%u sockets closed, %u entropy draws, %u/%u keys and %u/%u agreements destroyed, "
+            "%u/%u fibers deleted, %u live blocks\n",
+            checks, closed, created, entropy_draws, keys_gone, keys_made, secrets_gone, secrets_made,
+            deleted, fibers, live_blocks);
+    exit(0);
+}
 static WIN void tls_crypto_finish(unsigned status) {
     if (status) fprintf(stderr, "TLS guest exit %u\n", status);
     CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
@@ -2297,6 +2316,13 @@ static void *thunk(const char *name) {
     if (verifiers_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
         if (!strcmp(name, "ExitProcess")) return verifiers_finish;
+    }
+    if (tls_live_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock_real;
+        if (!strcmp(name, "GetStdHandle")) return std_handle;
+        if (!strcmp(name, "WriteFile")) return tls_crypto_write;
+        if (!strcmp(name, "ExitProcess")) return tls_live_finish;
     }
     if (tls_crypto_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
@@ -2401,6 +2427,9 @@ int main(int argc, char **argv) {
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--verifiers")) {
         task_guest = verifiers_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--tls-live")) {
+        task_guest = loopback = tls_live_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--tls-crypto")) {
         task_guest = tls_crypto_guest = 1;
