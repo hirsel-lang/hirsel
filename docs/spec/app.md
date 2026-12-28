@@ -515,37 +515,49 @@ The declaration digest includes the per-member map ordered by encoded member key
 
 ### Browser access to created Places
 
-Created Places are private. `app.surface` publishes nothing by itself. The
-approved plan names the surface, its path, its origins and the entry that
-admits connections. A changed surface or origin needs a new approval.
+Created Places are private by default. An `app.surface` lists the kind, name,
+path, initiating origins and wake choice that the manager may expose. It
+opens nothing. The manager must explicitly call `places.expose` for the
+birth, exact authority and path and a nonempty subset of those origins.
+The admission argument is required. There is no implicit public admission.
+The defaults are a private surface, no policy handler, and `Subscribe` when a
+declared permission is selected. `ByHub` and `Calls(false)` or `Calls(true)` are
+explicit choices.
 
-The manager explicitly exposes a service with `places.expose`. The host
-refuses a surface, path or origin outside the declaration, and an admission
-other than `ByHub` with the surface's name. That name is a `runner.place_entry`
-of the manager. The manager's startup plan must also list the entry in `calls`
-with `runner.triggers.place_entry`, and its `StartupLive` must supply the `call`
-mint. Otherwise its Runner denies every consult and the host closes every
-connection. The entry receives each connection's `runner.FrontConsult` and
-answers with a `runner.WireDecision`. Its `instance` and `rights` must match a
-`places.grant` on the open publication, or the host closes the connection. A
-new publication needs a new grant. The host asks again after it has started a
-sleeping Place, with the same credential, and again while the connection
-stays open, with `credential: None`. Recognise the later requests by
-`challenge.peer.connection` and `challenge.owner`. Refusing one closes the
-connection. The manager also registers `runner.on_front_policy`, because
-`places.end` completes only after that handler has committed the end in the
-manager's Store. The host answers `places.expose` with `NoFrontPolicy` when
-the manager's release has no such handler. Use `places.endpoint(p,
+* `Declared(Subscribe)` admits the listed origins without a Hub call. It
+  allows queries on the Wire surface. Transactions are off unless the author
+  selects `Declared(Calls(false))` or `Declared(Calls(true))`. The publication
+  itself identifies the grant. This choice requires Control and Grant on
+  the class, and Expose and Grant on the manager's Places handle.
+  A direct Wire connection gets a fresh anonymous Caller. An Authorization
+  header confers no additional rights. Browser assets still require their
+  authenticated handoff and live consent.
+* `ByHub(name)` opts into a decision from the manager's `runner.place_entry`
+  with the surface's name. List the entry in the startup plan's `calls` with
+  `runner.triggers.place_entry` and supply the `call` mint in `StartupLive`.
+  Each `runner.FrontConsult` must receive a `runner.WireDecision` whose
+  instance and rights match a live `places.grant` for that publication.
+  The host asks again after wake with the same credential, and during use
+  with `credential: None`. A missing entry, a refusal or a stale decision
+  closes the connection. The host never falls back to declared access.
+
+The optional `runner.on_front_policy` handles grant ends. By default an end
+completes when the host has recorded every physical close. With a handler
+it also requires the manager's durable policy commit. Neither choice changes
+the admission argument.
+
+Use `places.endpoint(p,
 generation, birth)` on the owning manager to check the current binding.
 `Private` means there is no open service. `Unavailable` means the binding
 could not be verified. Only `Bound(origin, publication, activation,
 surface)` identifies a usable site. Check the activation and surface before
 use and resolve again after a restart or cutover.
-A connection that a `ByHub` entry admits keeps no saved decisions, so it can
-call only entries registered with `runner.transact_unrecovered`. Grant and
-answer `Calls(false)`: `Calls(true)` promises a recovery that the relay does not
-have. A client's call to a recovered entry stays pending. A subscription on
-this connection reads its view once and gets no later rows.
+For either admission mode the author chooses the Wire permission.
+`Subscribe` grants no calls. `Calls(false)` admits fresh calls and
+`Calls(true)` also permits requests for recovery. Permission alone creates
+no saved positions. The relay executes `runner.transact_unrecovered` entries
+and reports missing history for a queue it cannot resume. A subscription
+reads its view once and gets no later rows.
 A WireOnly surface cannot serve browser assets.
 
 For a bound BrowserAssets surface, the installation owner uses a

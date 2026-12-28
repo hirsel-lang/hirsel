@@ -4615,6 +4615,23 @@ Clients in the kernel backlog stay on the same listener. The old generation
 finishes its admitted exchanges and closes each connection at the exchange
 boundary. Withdrawal also releases a listener whose Place has yet to publish routes.
 
+**Replacing a class ceiling.** The host validates the complete class change
+before publishing it in one Catalog transaction. Starts and new openings use
+the committed ceiling. A proposal does not change the active surface. A
+failed transaction leaves the previous class, publications and timers in
+place. Restart sees either complete class. Each birth keeps the manager's
+exposure, restricted to the intersection with the current class. A widening
+cannot add an origin or path that the manager did not expose.
+
+An opening still awaiting admission must satisfy the new ceiling. The host
+keeps admitted connections that still fit. For each other session, the host
+uses the existing Front expiry timer to allow at most
+[`host.front_drain_ms`](../launch-settings.md#host-front-drain-ms) to finish.
+A shorter decision, a grant end, a changed holder or a retired birth still
+cuts it off. A second narrowing cannot extend an outstanding deadline.
+Rollback is another class replacement. It cancels the ceiling deadline for
+a session that fits again and never restores an ended grant or connection.
+
 **Ending a Front grant on one host.** A hard end uses the supervising
 launcher’s exchange inventory. A route is one birth key, group incarnation
 and publication number. Catalog supplies a fresh, increasing owner number
@@ -4655,9 +4672,10 @@ The pack host closes only the named exchange stream and answers over a private
 return channel. It never signals a Place, stops a pool or shuts down a shared
 carrier for this purpose. The origin answers only after abort. The launcher
 retains issued receipts for redelivery until reconciled. Catalog can record
-one stopped owner after every side for that owner has acknowledged. Completion
-also requires the durable policy commit. That is the success answer of the
-issuer's `runner.on_front_policy` handler to this operation. A refusal, a
+one stopped owner after every side for that owner has acknowledged. By
+default that completes the end once all owners have stopped. If the issuer
+registered `runner.on_front_policy`, Catalog records that requirement with
+the operation and also waits for the handler's durable policy commit. A refusal, a
 malformed answer or an answer from another Place is no commit. The next end
 or status request for the operation sends the command again once the previous
 one has expired or the host has restarted. Removing the Place

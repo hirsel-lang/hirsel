@@ -1125,6 +1125,7 @@ pub opaque type FrontOpen: send {
     owner: places.Owner,
     challenge: runner.WireChallenge,
     phase: FrontPhase,
+    drain_until: Option[u64],
 }
 
 fn front_proof(open: FrontOpen) -> Option[runner.WireDecision] {
@@ -1240,12 +1241,13 @@ fn approved_service(
     h: Host,
     scope: ServiceScope,
     peer: runner.WirePeer,
+    draining: bool,
 ) -> Result[(BirthService, GroupRow, bool), Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
         ?=> |_| Denied("the Place's class is gone")
-    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth))
+    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth), draining)
 }
 
 fn approved_service_at(
@@ -1256,6 +1258,7 @@ fn approved_service_at(
     snap: store.Snapshot,
     row: PlacesRow,
     index: Option[u64],
+    draining: bool,
 ) -> Result[(BirthService, GroupRow, bool), Refused] waits {
     let at = index ?=> |_| Denied("the Place is not exposed")
     let service = view row.services[at]
@@ -1264,13 +1267,19 @@ fn approved_service_at(
     let Some(class) = group_config(group) else {
         return Error(Denied("the requested birth is not a created Place"))
     }
-    let wake = match view row.line.ceiling.front {
-        Some(WireOnly(wake, ..)) if runner.wire_audience(peer, service.surface) => wake,
-        Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
-        None => return Error(Denied("the Place's class approves no surface")),
-        Some(
-            operator.WireOnly(..) | operator.BrowserAssets(..),
-        ) => return Error(Denied(audience_refusal(peer, service.surface))),
+    let wake = if draining {
+        false
+    } else {
+        if !front_release_matches(row, group, peer.release) {
+            return Error(Denied("the Place's release changed"))
+        }
+        match view row.line.ceiling.front {
+            Some(WireOnly(wake, ..)) if runner.wire_audience(peer, service.surface) => wake,
+            Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
+            None => return Error(Denied("the Place's class approves no surface")),
+            Some(operator.WireOnly(..) | operator.BrowserAssets(..)) =>
+                return Error(Denied(audience_refusal(peer, service.surface))),
+        }
     }
     let issuer = st(store.get(reader, snap, h.t.groups, scope.class.root))?
         ?=> |_| Denied("the Hub is gone")
@@ -1344,6 +1353,7 @@ fn front_reserve(
             deadline_ms,
         ),
         phase: FrontReserved(None),
+        drain_until: None,
     ))
 }
 
@@ -1419,14 +1429,14 @@ fn approved_class_service(
     if let Some(saved) = view h.serving_cache.class_services {
         if same_places(scope.class, saved.id) {
             let at = option.copied(map.get(saved.by_birth, peer.birth))
-            return approved_service_at(h, scope, peer, reader, snap, saved.row, at)
+            return approved_service_at(h, scope, peer, reader, snap, saved.row, at, false)
         }
     }
     h.serving_cache.class_services = None
     let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
         ?=> |_| Denied("the Place's class is gone")
     h.serving_cache.class_services = class_services(scope.class, row, h.policy.metadata_bytes)
-    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth))
+    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth), false)
 }
 
 fn approved_service_cached(
@@ -1487,7 +1497,7 @@ fn front_current_with(
 }
 
 fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
-    let (service, take group, wake) = approved_service(h, open.scope, open.challenge.peer)?
+    let (service, take group, wake) = approved_service(h, open.scope, open.challenge.peer, option.is_some(open.drain_until))?
     front_current_with(h, open, now_ms, service, take group, wake)
 }
 
@@ -1496,6 +1506,9 @@ fn front_current_cached(
     open: FrontOpen,
     now_ms: u64,
 ) -> Result[(GroupRow, bool), Refused] waits {
+    if option.is_some(open.drain_until) {
+        return front_current(h, open, now_ms)
+    }
     let (
         service,
         take group,
@@ -1715,7 +1728,7 @@ pub fn front_child_wake(
     if !wake {
         return Error(Denied("public wake denied"))
     }
-    let (service, _, _) = approved_service(h, open.scope, open.challenge.peer)?
+    let (service, _, _) = approved_service(h, open.scope, open.challenge.peer, false)?
     let rights = service_grant(service, instance) ?=> |_| Unknown
     let next = places.Owner(instance, generation: 0u64, owner: open.owner.owner)
     let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, rights))?

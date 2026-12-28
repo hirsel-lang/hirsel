@@ -109,6 +109,15 @@ A value of 1 keeps the current revision alone for new rollback requests. A pendi
 rollback retains its original window until the head settles, even across a restart.
 Running releases remain collection roots independently of this setting.
 
+
+<a id="host-front-drain-ms"></a>
+
+## host.front_drain_ms
+
+Accepts a u64 in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
+
+A change to a Place class allows an existing Front connection this long to finish if it no longer fits the new ceiling. A grant end or an earlier expiry still closes it first.
+
 <a id="host-operator-admission-ms"></a>
 
 ## `host.operator.admission_ms`

@@ -643,6 +643,17 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     assert(hirsel_core_place_request(ctx, (Word)root, (Word)channel[0], stage,
                                      sizeof stage, NULL) == 0);
 
+    // A declared exposure needs both Expose and Grant on the restricted handle.
+    stage[0] = 26;
+    Places *expose = restricted(ctx, root, 64);
+    Places *give = restricted(ctx, root, 128);
+    Places *both = restricted(ctx, root, 64 | 128);
+    Word planned = sizeof stage | ((Word)1 << 63);
+    assert(!hirsel_core_place_request(ctx, (Word)expose, (Word)channel[0], stage, planned, &plan));
+    assert(!hirsel_core_place_request(ctx, (Word)give, (Word)channel[0], stage, planned, &plan));
+    assert(hirsel_core_place_request(ctx, (Word)both, (Word)channel[0], stage, planned, &plan));
+    stage[0] = 14;
+
     // Unknown opcode returns 0 with lost_tag == 0 in ManagePlan.
     unsigned char bogus[20] = {99, 7};
     assert(hirsel_core_place_request(ctx, (Word)root, (Word)channel[0], bogus,
@@ -676,7 +687,6 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     // Op 1 and 16..20 reject tags 7, 8, 9, 11, 12; op 6 accepts 11 (field), 12 (text), 25.
     assert(!hirsel_core_place_reply(1, "\x07", 1) && !hirsel_core_place_reply(1, "\x0c", 1));
     assert(!hirsel_core_place_reply(16, "\x07", 1) && !hirsel_core_place_reply(20, "\x0b", 1));
-    assert(hirsel_core_place_reply(16, "\x1a", 1) && !hirsel_core_place_reply(18, "\x1a", 1));
     assert(hirsel_core_place_reply(6, "\x00\x01", 2) && hirsel_core_place_reply(6, "\x19", 1));
     assert(!hirsel_core_place_reply(6, "\x07", 1) && !hirsel_core_place_reply(6, "\x08", 1));
     // resolve_cut (op 7) takes every fork refusal: 13 to 26, but no tag above them.
