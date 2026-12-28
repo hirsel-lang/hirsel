@@ -199,6 +199,8 @@ pub type HotPlace {
     row: PlaceRow,
     read_at: u64,
     sent_at: u64,
+    /// The wait before the next repeat of the claim sent at `sent_at`.
+    claim_wait_ns: u64,
     reading: Option[u64],
     delivery: Option[HotDelivery]
 }
@@ -611,7 +613,14 @@ fn put_hot_row(mut c: Control, place: u64, take row: PlaceRow) {
         entry.row = take row
         take entry
     } else {
-        HotPlace(row: take row, read_at: 0, sent_at: 0, reading: None, delivery: None)
+        HotPlace(
+            row: take row,
+            read_at: 0,
+            sent_at: 0,
+            claim_wait_ns: 0,
+            reading: None,
+            delivery: None,
+        )
     }
     map.insert(mut c.places, place, Hot(take next))
 }
@@ -649,15 +658,24 @@ fn set_reading(mut c: Control, place: u64, ticket: Option[u64], read_at: Option[
     }
 }
 
-fn set_sent_at(mut c: Control, place: u64, at: u64) {
+fn set_sent_at(mut c: Control, place: u64, at: u64, claim_wait_ns: u64) {
     match map.remove(mut c.places, place) {
         Some(Hot(take prev)) => {
             let mut entry = take prev
             entry.sent_at = at
+            entry.claim_wait_ns = claim_wait_ns
             map.insert(mut c.places, place, Hot(take entry))
         },
         Some(Staging) => map.insert(mut c.places, place, Staging),
         None => (),
+    }
+}
+
+fn claim_wait_after(wait_ns: u64) -> u64 noalloc {
+    if wait_ns == 0 {
+        CLAIM_RESEND_NS
+    } else {
+        std.order.min(int.saturating_mul(wait_ns, 2u64), ASSIGN_RESEND_NS)
     }
 }
 
@@ -995,6 +1013,7 @@ pub fn places_open(mut c: Control, d: Deliveries, db: store.Db) -> Result[(), Mo
                     row: take saved,
                     read_at: 0,
                     sent_at: 0,
+                    claim_wait_ns: 0,
                     reading: None,
                     delivery: take delivery,
                 )),
@@ -1039,6 +1058,7 @@ pub fn load_place(
             row: take saved,
             read_at: 0,
             sent_at: 0,
+            claim_wait_ns: 0,
             reading: None,
             delivery: take delivery,
         )),
@@ -1166,7 +1186,7 @@ fn head_seen(
             ),
             winner,
         )?
-        set_sent_at(mut c, place, 0)
+        set_sent_at(mut c, place, 0, 0)
     }
     Ok(())
 }
@@ -1874,7 +1894,7 @@ fn keep_refusal(
     append_refusal(mut kept, take refusal, c.host_limits.move_refusals)
     row.refused = Some(take kept)
     save(mut c, mut db, place, take row, None)?
-    set_sent_at(mut c, place, 0)
+    set_sent_at(mut c, place, 0, 0)
     Ok(())
 }
 
@@ -2621,9 +2641,17 @@ pub fn control_pump_at(
             hosted,
             read_at,
             sent_at,
+            claim_wait_ns,
             reading,
         ) = if let Some(Hot(h)) = map.get(c.places, place) {
-            (clone(h.row), option.is_some(h.delivery), h.read_at, h.sent_at, h.reading)
+            (
+                clone(h.row),
+                option.is_some(h.delivery),
+                h.read_at,
+                h.sent_at,
+                h.claim_wait_ns,
+                h.reading,
+            )
         } else {
             continue
         }
@@ -2646,7 +2674,7 @@ pub fn control_pump_at(
             if !hosted && (sent_at == 0 || now < sent_at || now - sent_at >= SERVE_NS) {
                 if let Some(m) = host_links.member(hub, row.kernel.incumbent_node) {
                     if m.status == Serving || m.status == Draining {
-                        set_sent_at(mut c, place, stamp_now)
+                        set_sent_at(mut c, place, stamp_now, CLAIM_RESEND_NS)
                         let own = fleet_kernel.move_kernel.ClaimAuth(
                             expect: Some(row.kernel.known_head.pair),
                             attempt: head_attempt(row.kernel.known_head),
@@ -2661,10 +2689,10 @@ pub fn control_pump_at(
         if option.is_some(birth_namespace(row)) {
             map.insert(mut c.births_moving, place, ())
         }
-        if sent_at != 0 && now >= sent_at && now - sent_at < RESEND_NS {
+        if sent_at != 0 && now >= sent_at && now - sent_at < claim_wait_ns {
             continue
         }
-        set_sent_at(mut c, place, stamp_now)
+        set_sent_at(mut c, place, stamp_now, claim_wait_after(claim_wait_ns))
         if list.len(row.kernel.open_permits) == 1 {
             if let Some(target) = recovery_target(c, hub, db, row)? {
                 recover_move(mut c, hub, mut db, row, target)?

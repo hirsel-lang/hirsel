@@ -153,7 +153,8 @@ pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, 
   re-signed one included, takes a generation above every permit's, open or settled.
 - The controller's move (`live_control`) is that claim and nothing else. It persists the
   permit, sends the destination `MoveClaim`, and the destination opens the Place's Store
-  under `head_auth` of the claim. For a Place deployed as a platform group, the
+  under `head_auth` of the claim. It repeats the claim after 2 ms, and each later wait is
+  twice the one before, up to 50 ms. For a Place deployed as a platform group, the
   controller also sends the destination `Move(place, order, claim, signature)`
   (`live.move_pump`): the group assigned to the permitted host incarnation at the
   permit's generation, the claim as `live.claim_envelope` encodes it (`head_auth` under
@@ -1239,7 +1240,9 @@ can request local founder placement, which also verifies its Catalog attestation
   ledger answers `Taken`. A host that is busy or whose Store failed gets no answer sent,
   so the controller's next resend asks again. Every other refusal travels back in the
   host's words. The endpoint repeats its last answer to a resent order without asking the
-  host. It passes each move and its signature to the host as `MoveAsk` the same way. It
+  host. While the host has not answered an order, a repeat of it is dropped, so repeats never
+  delay the host's other questions, such as an App's request for its created Places. It
+  passes each move and its signature to the host as `MoveAsk` the same way. It
   answers a move only when the host refuses it for good (FLT-2 "A refused permit"), and
   writes that refusal to the host's log. The controller settles a move from the Place's head.
   The controller and host can use separate state directories. A deploy must start

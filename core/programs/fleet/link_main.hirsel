@@ -418,15 +418,26 @@ type HostIpcResult: send =
 
 const HOST_JOB_QUEUE_LIMIT: u64 = 1024u64
 
+/// An order the host has not answered yet, by its Place and generation or its
+/// bytes. The controller repeats it, and the host is asked once at a time.
+type AskedOrder: key = MoveAsked(u64, u64) | AssignAsked(u64, u64) | HorizonAsked(Bytes)
+
 type HostJobQueue {
     tx: Sender[HostIpcJob],
     ready: List[HostIpcJob],
     incoming: List[HostIpcJob],
+    asked: Map[AskedOrder, ()],
     closed: bool,
 }
 
 fn host_job_queue(take tx: Sender[HostIpcJob]) -> HostJobQueue {
-    HostJobQueue(tx: take tx, ready: list.new(), incoming: list.new(), closed: false)
+    HostJobQueue(
+        tx: take tx,
+        ready: list.new(),
+        incoming: list.new(),
+        asked: map.new(),
+        closed: false,
+    )
 }
 
 fn flush_host_jobs(mut q: HostJobQueue) {
@@ -481,6 +492,16 @@ fn push_host_job(mut q: HostJobQueue, take job: HostIpcJob) -> bool {
     }
     list.push(mut q.incoming, take job)
     true
+}
+
+fn push_order(mut q: HostJobQueue, take asked: AskedOrder, take job: HostIpcJob) {
+    if !map.contains(q.asked, asked) && push_host_job(mut q, take job) {
+        map.insert(mut q.asked, take asked, ())
+    }
+}
+
+fn order_answered(mut q: HostJobQueue, asked: AskedOrder) {
+    let _ = map.remove(mut q.asked, asked)
 }
 
 fn try_send_poll_host_job(mut q: HostJobQueue, take job: HostIpcJob) -> bool {
@@ -1266,8 +1287,9 @@ fn dispatch_order_payload(
         (place, take order, take claim, take signature),
     ) = live.move_order(from, controller, data) {
         if moved != Some((place, order.generation)) {
-            let _ = push_host_job(
+            push_order(
                 mut host_jobs,
+                MoveAsked(place, order.generation),
                 AskMove(place, take order, take claim, take signature),
             )
         }
@@ -1285,7 +1307,11 @@ fn dispatch_order_payload(
             return
         }
     }
-    let _ = push_host_job(mut host_jobs, AskAssign(place, take order, take signature))
+    push_order(
+        mut host_jobs,
+        AssignAsked(place, order.generation),
+        AskAssign(place, take order, take signature),
+    )
 }
 
 fn refuse(err: Stderr, text: String, status: u8) -> Exit waits {
@@ -1907,6 +1933,7 @@ pub fn main(
                     }
                 },
                 HorizonOrderDone(order_data, ok) => {
+                    order_answered(mut host_jobs, HorizonAsked(clone(order_data)))
                     if ok {
                         dispatch_order_payload(
                             mut host_jobs,
@@ -1966,22 +1993,26 @@ pub fn main(
                         live.send(mut hub, controller, 0, PreparedDropped(take order))
                     }
                 },
-                MoveDone(place, gen, take outcome) => match take outcome {
-                    Some(Taken) => {
-                        moved = Some((place, gen))
-                    },
-                    Some(Refusal(take why)) => {
-                        if move_refusal_logged != Some((place, gen)) {
-                            let _ = stderr.write(
-                                err, "hirsel fleet link: place \(place) not taken: \(why)\n",
-                            )
-                            move_refusal_logged = Some((place, gen))
-                        }
-                        live.move_answer(mut hub, controller, place, gen, take why)
-                    },
-                    None => (),
+                MoveDone(place, gen, take outcome) => {
+                    order_answered(mut host_jobs, MoveAsked(place, gen))
+                    match take outcome {
+                        Some(Taken) => {
+                            moved = Some((place, gen))
+                        },
+                        Some(Refusal(take why)) => {
+                            if move_refusal_logged != Some((place, gen)) {
+                                let _ = stderr.write(
+                                    err, "hirsel fleet link: place \(place) not taken: \(why)\n",
+                                )
+                                move_refusal_logged = Some((place, gen))
+                            }
+                            live.move_answer(mut hub, controller, place, gen, take why)
+                        },
+                        None => (),
+                    }
                 },
                 AssignDone(place, gen, opt_outcome) => {
+                    order_answered(mut host_jobs, AssignAsked(place, gen))
                     if let Some(take outcome) = opt_outcome {
                         live.assign_answer(mut hub, controller, place, gen, clone(outcome))
                         settled = Some((place, gen, take outcome))
@@ -2082,8 +2113,9 @@ pub fn main(
                 }
             }
             if let Some(HorizonOrder(scope, policies, order)) = view stream {
-                let _ = push_host_job(
+                push_order(
                     mut host_jobs,
+                    HorizonAsked(clone(order)),
                     AskHorizonOrder(clone(scope), clone(policies), clone(order)),
                 )
                 continue
