@@ -7,6 +7,8 @@ const log_key: Inline[u64, 2] = [0x4c5f4c4553524948, 0x3d474f]
 // "HIRSEL_COMPILER=6"
 const compiler_entry: Inline[u64, 3] = [0x435f4c4553524948, 0x3d52454c49504d4f, 0x36]
 
+const retention_name: Inline[u64, 2] = [0x6e6f69746e657465, 0x6e6f6974]
+
 @private_kernel
 fn workload_env(table: u64, argc: u64) -> u64 noalloc {
     table + (argc + 1) * bytes[u64]
@@ -65,9 +67,42 @@ fn word_table(
     }
 }
 
-const evaluate_steps_key: Inline[u64, 4] = [0x6d6f632e74736f68, 0x76652e72656c6970, 0x735f657461756c61, 0x3d73706574]
+@private_kernel
+fn retention_file(data: u64, n: u64) -> u64 noalloc {
+    let fd = if n == 0 || n > 16777216 {
+        0 - 1
+    } else {
+        os_private_file(rt.global(retention_name))
+    }
+    let mut at = 0
+    let mut ok = !bad(fd)
+    while ok && at < n {
+        let wrote = os_write(fd, data + at, n - at)
+        if bad(wrote) || wrote == 0 || wrote > n - at {
+            ok = false
+        } else {
+            at = at + wrote
+        }
+    }
+    if ok {
+        fd
+    } else {
+        if !bad(fd) {
+            close_fd(fd)
+        }
+        0 - 1
+    }
+}
 
-const evaluate_bytes_key: Inline[u64, 4] = [0x6d6f632e74736f68, 0x76652e72656c6970, 0x625f657461756c61, 0x3d73657479]
+const evaluate_steps_key: Inline[
+    u64,
+    4,
+] = [0x6d6f632e74736f68, 0x76652e72656c6970, 0x735f657461756c61, 0x3d73706574]
+
+const evaluate_bytes_key: Inline[
+    u64,
+    4,
+] = [0x6d6f632e74736f68, 0x76652e72656c6970, 0x625f657461756c61, 0x3d73657479]
 
 // A supervisor for a workload with a Compiler grant: 0 without one, or its descriptor. The
 // workers sit beside this program.
@@ -170,8 +205,8 @@ fn export_directory(group: u64, table: u64, argc: u64, path: u64, image: u64) ->
 
 // Failure codes: 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process
 // (b is the error number), 8 release files, 9 a sealed value, 10 the pool cannot take the
-// Place (b is `pool_refused` without its code), 11 not a packed image, 15 the export of a
-// Prepare start.
+// Place (b is `pool_refused` without its code), 11 not a packed image, 12 retention delivery,
+// 15 the export of a Prepare start.
 @private_kernel
 fn start_workload(
     s: u64,
@@ -184,15 +219,23 @@ fn start_workload(
 ) -> bool noalloc {
     let session = rt.borrow(ServingSession, s)
     let before = session.count
-    let stream = streams & 3
-    let prefix = if (streams & 16) == 0 {
+    let retention_size = streams >> 32
+    let stream_modes = streams & 0xffffffff
+    let stream = stream_modes & 3
+    let prefix = if (stream_modes & 16) == 0 {
         0
     } else {
         8
     }
     let body = payload + prefix
     let n = size - prefix
-    let seated = (streams & 8) != 0
+    let retention_valid = retention_size <= n && retention_size <= 16777216
+    let word_n = if retention_valid {
+        n - retention_size
+    } else {
+        0
+    }
+    let seated = (stream_modes & 8) != 0
     let record = rt.stack_alloc(bytes[AssemblyRecord], 8)
     let name = rt.stack_alloc(72, 8)
     let checked = rt.stack_alloc(88, 8)
@@ -214,36 +257,37 @@ fn start_workload(
     rt.zero(jfds, bytes[JournalDescriptors])
     let argc = counts & 0xffffffff
     let envc = counts >> 32
-    let words = body + ((n + 8) & (0 - 8))
-    let framed = word_table(
-        body,
-        n,
-        argc,
-        envc,
-        words,
-        if stream == 1 {
-            checked
-        } else {
-            0
-        },
-        if packed {
-            5
-        } else {
-            4
-        },
-        seated,
-        seat_slot,
-    )
+    let words = body + ((word_n + 8) & (0 - 8))
+    let framed = retention_valid
+        && word_table(
+            body,
+            word_n,
+            argc,
+            envc,
+            words,
+            if stream == 1 {
+                checked
+            } else {
+                0
+            },
+            if packed {
+                5
+            } else {
+                4
+            },
+            seated,
+            seat_slot,
+        )
     let seat_ptr = rt.load64(seat_slot)
     let seat_len = if seated && seat_ptr != 0 {
-        body + n - seat_ptr
+        body + word_n - seat_ptr
     } else {
         0
     }
     let args_end = if seated && seat_ptr != 0 {
         seat_ptr
     } else {
-        body + n
+        body + word_n
     }
     let has_jfds = if framed && seated {
         journal_take_offer(s, op, jfds)
@@ -255,7 +299,7 @@ fn start_workload(
     } else {
         0
     }
-    let places = if framed && !bad(fd) && (streams & 4) != 0 {
+    let places = if framed && !bad(fd) && (stream_modes & 4) != 0 {
         accept_stream(s, op)
     } else {
         0
@@ -275,6 +319,7 @@ fn start_workload(
     let mut tree = 0
     let mut compiler = 0
     let mut rights = 0
+    let mut retention = 0
     if code == 0 && packed && rt.borrow(AssemblyRecord, record).version != 6 {
         code = 11
     } else if code == 0 && !packed && rt.borrow(AssemblyRecord, record).version != 7 {
@@ -309,13 +354,21 @@ fn start_workload(
             group_directory(session.dir, leaf)
         }
         tree = asset_tree(session.dir, find(find(leaf, 0) + 1, 0) + 1)
-        if !bad(cwd) && (streams & 128) != 0 {
+        if !retention_valid {
+            code = 12
+        } else if retention_size != 0 {
+            retention = retention_file(body + word_n, retention_size)
+            if bad(retention) {
+                code = 12
+            }
+        }
+        if !bad(cwd) && (stream_modes & 128) != 0 {
             let group = cwd
             cwd = export_directory(group, words, argc, export_path, name)
             close_fd(group)
         }
         if bad(cwd) {
-            code = if (streams & 128) == 0 {
+            code = if (stream_modes & 128) == 0 {
                 4
             } else {
                 15
@@ -339,6 +392,8 @@ fn start_workload(
                 seat_ptr,
                 seat_len,
                 jfds,
+                retention,
+                retention_size,
             )
             error = code >> 8
             code = code & 255
@@ -348,7 +403,7 @@ fn start_workload(
             rights = if certs {
                 edge_rights(session.root, session.sources, true)
             } else {
-                workload_rights(s, image, seat_ptr, body + n)
+                workload_rights(s, image, seat_ptr, body + word_n)
             }
         }
         if code != 0 || packed {
@@ -397,7 +452,7 @@ fn start_workload(
                 hex_number(log_entry + length(rt.global(log_key)), op)
                 append_word(env, log_entry)
                 // A Prepare reaches no network, so it gets no resolver.
-                channel = if (streams & 128) == 0 {
+                channel = if (stream_modes & 128) == 0 {
                     serving_channel(image, fd, resolver)
                 } else {
                     0
@@ -420,8 +475,15 @@ fn start_workload(
                     && !designate_listener(s, rt.load64(payload), op, table, env, stream_env) {
                     code = 5
                 }
-                if (streams & 96) != 0 {
-                    area = offer_channel(s, handover, table, env, handover_env, (streams & 64) != 0)
+                if (stream_modes & 96) != 0 {
+                    area = offer_channel(
+                        s,
+                        handover,
+                        table,
+                        env,
+                        handover_env,
+                        (stream_modes & 64) != 0,
+                    )
                     if area == 0 {
                         code = 5
                     }
@@ -432,6 +494,9 @@ fn start_workload(
                 )
             }
             rt.store32(table + rt.offset_of(ServingDescriptors, fd5), tree)
+            if retention != 0 {
+                rt.store32(table + bytes[u32] * 15, retention)
+            }
             rt.store32(
                 table + rt.offset_of(ServingDescriptors, fd8),
                 if control {
@@ -527,6 +592,9 @@ fn start_workload(
     }
     if rights != 0 && !bad(rights) {
         close_fd(rights)
+    }
+    if retention != 0 && !bad(retention) {
+        close_fd(retention)
     }
     let count = session.count
     if code == 0 - 1 {

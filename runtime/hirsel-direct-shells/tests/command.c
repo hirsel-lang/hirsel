@@ -722,7 +722,7 @@ int main(int argc, char **argv) {
     const char *names[] = {
         "HIRSEL_RESOLVER_INSTANCE", "HIRSEL_COMPILER", "HIRSEL_PLACES", "HIRSEL_STORE",
         "HIRSEL_ASSETS", "HIRSEL_SECRET_RIGHTS", "HIRSEL_CONTROL_FD", "HIRSEL_HOST_IMAGE",
-        "HIRSEL_INGRESS", "HIRSEL_JOURNAL", "HIRSEL_FLEET_UDP", "HIRSEL_FLEET_STREAM",
+        "HIRSEL_RETENTION", "HIRSEL_INGRESS", "HIRSEL_JOURNAL", "HIRSEL_FLEET_UDP", "HIRSEL_FLEET_STREAM",
         "HIRSEL_LOG",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
