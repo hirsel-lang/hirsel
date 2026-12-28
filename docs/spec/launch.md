@@ -291,7 +291,8 @@ rows. Each offer contains its operation identity and kind. The Hub answers with
 `runner.WireDecision` and its `permitted` choice is `FrontEverything` or
 `FrontIdentities` with a list of offered identities. Its `grant` is either
 `FrontOwnGrant` for the publication's own grant or `FrontNamedGrant` for a
-manager-issued live grant. [app.md](app.md) states what each may give. The host resolves the choice against the installed
+manager-issued live grant. Its `key` comes back in the next question's held
+decision. [app.md](app.md) states what each grant may give and what a key is. The host resolves the choice against the installed
 `FrontExport` rows and refuses an identity that is absent. It keeps the resolved
 rows in the host proof. A renewal is checked against the earlier proof, so
 `FrontEverything` cannot widen an existing session. Listening sessions renew

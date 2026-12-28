@@ -366,6 +366,10 @@ fn service_exports() -> List[runner.Exported] {
     take exports
 }
 
+fn service_law_key(connection: u64) -> Bytes {
+    clone(string.as_bytes("credential \(connection:d)"))
+}
+
 fn service_law_allow(
     open: FrontOpen,
     instance: u64,
@@ -376,6 +380,7 @@ fn service_law_allow(
     runner.WireDecision(
         challenge: clone(ask),
         caller: store.Caller(issuer: 2u8, subject: clone(subject)),
+        key: service_law_key(ask.peer.connection),
         rights,
         grant: if instance == ask.publication {
             runner.FrontOwnGrant
@@ -3598,10 +3603,10 @@ fn service_law_hub_run(mut r: Rig, gen: u64, ready: bool) {
     set_run(mut r.h, "hub", Some(take next))
 }
 
-/// The one question to the Hub in `out`. The Hub that answers it knows only this payload.
-fn service_law_question(
+/// The questions to the Hub in `out`. The Hub that answers one knows only this payload.
+fn service_law_questions(
     out: List[launcher.Request],
-) -> (launcher.Child, runner.HubTicket, runner.FrontConsult) {
+) -> List[(launcher.Child, runner.HubTicket, runner.FrontConsult)] {
     let mut found: List[(launcher.Child, runner.HubTicket, runner.FrontConsult)] = list.new()
     for request in out {
         if let Command(run, HostFrontCall(ticket, _, _, _, _, payload)) = view request {
@@ -3609,11 +3614,18 @@ fn service_law_question(
             list.push(mut found, (clone(run), ticket, take ask))
         }
     }
+    take found
+}
+
+fn service_law_question(
+    out: List[launcher.Request],
+) -> (launcher.Child, runner.HubTicket, runner.FrontConsult) {
+    let mut found = service_law_questions(out)
     assert(list.len(found) == 1u64)
     list.remove(mut found, 0u64)
 }
 
-fn service_law_renewed(ask: runner.FrontConsult, expires: u64) -> Bytes {
+fn service_law_renewed(ask: runner.FrontConsult, take key: Bytes, expires: u64) -> Bytes {
     let Some(held) = view ask.held else {
         fail("a renewal names nothing that the client already has")
     }
@@ -3624,6 +3636,7 @@ fn service_law_renewed(ask: runner.FrontConsult, expires: u64) -> Bytes {
         plan_bytes(runner.WireDecision(
             challenge: clone(ask.challenge),
             caller: clone(held.caller),
+            key: take key,
             rights: held.rights,
             grant: clone(held.grant),
             expires_ms: expires,
@@ -3750,7 +3763,7 @@ fn service_law_leases(
         let (run, ticket, consult) = service_law_question(asked)
         assert(serving_run(run) == run_gen_of(r))
         end = at + 101u64
-        let reply = service_law_renewed(consult, end)
+        let reply = service_law_renewed(consult, service_law_key(7u64), end)
         out = list.new()
         r.h.observed_ms = at + 1u64
         place_call_answered(mut r.h, run, ticket, take reply, mut out)
@@ -3793,6 +3806,80 @@ fn service_law_leases(
     expect(seen == due, "the client read \(read)")
 }
 
+/// Two credentials of one person with the same rights. The Hub gives each decision another key and
+/// knows a session only by the key it gets back, so it can end the one whose credential was
+/// replaced. A key of 128 bytes is the longest.
+fn service_law_two_credentials(clock: Clock, rnd: Random) waits {
+    let (take made, hub) = service_law_rig(clock, rnd)
+    let mut r = take made
+    r.h.calls.origin = Some(0u64)
+    r.h.calls.session = Some([5u8; 16])
+    service_law_hub_entries(mut r)
+    let id = service_law_id(service_law_request(mut r, hub, 16u8, 0u64, service_law_expose(), []))
+    let all = runner.front_exports(service_exports())
+    let mut end = r.now.wall_ms + 100u64
+    let mut live: List[Bytes] = list.new()
+    for connection in [7u64, 8u64] {
+        let cold = connection == 7u64
+        let open = service_law_attach(mut r, hub, id, b"one", Subscribe, connection, cold, all)
+        heap.push(mut r.h.front_due, (end, connection))
+        heap.push(mut r.h.front_due, (end - 50u64, connection))
+        map.insert(mut r.h.front_relays, connection, service_law_session(take open, end - 50u64))
+        list.push(mut live, service_law_key(connection))
+    }
+    let long: Bytes = list.filled(128u64, b'k')
+    let over: Bytes = list.filled(129u64, b'k')
+    // What each round gives out as the next key of the second credential, and who is closed.
+    let rows: List[
+        (Bytes, List[u64], List[u64]),
+    ] = [
+        (b"second", [7u64, 8u64], []),
+        (clone(long), [7u64, 8u64], [7u64]),
+        (b"", [8u64], []),
+        (b"third", [8u64], []),
+        (take over, [8u64], [8u64]),
+    ]
+    for round in 0u64 .. list.len(rows) {
+        let (next, asks, closes) = view rows[round]
+        if round == 1u64 {
+            // The first credential is replaced.
+            live[0u64] = b"replaced"
+        }
+        let at = option.unwrap(timers(r.h).wall_ms)
+        assert(at < end)
+        let questions = service_law_questions(service_law_drive(mut r, at))
+        end = at + 100u64
+        let mut asked: List[u64] = list.new()
+        let mut closed: List[u64] = list.new()
+        for (run, ticket, consult) in questions {
+            let connection = consult.challenge.peer.connection
+            let i = connection - 7u64
+            list.push(mut asked, connection)
+            let Some(held) = view consult.held else {
+                fail("a renewal names nothing that the client already has")
+            }
+            assert(held.caller == store.Caller(issuer: 2u8, subject: b"one"))
+            let mut reply = place_tag(23u8)
+            if held.key == live[i] {
+                if connection == 8u64 {
+                    live[i] = clone(next)
+                }
+                reply = service_law_renewed(consult, clone(live[i]), end)
+            }
+            let mut out: List[launcher.Request] = list.new()
+            place_call_answered(mut r.h, run, ticket, take reply, mut out)
+            for request in out {
+                if let ReleaseFront(gone, code) = view request {
+                    assert(code == Some(4401u16))
+                    list.push(mut closed, gone)
+                }
+            }
+        }
+        list.sort_ordered(mut asked)
+        expect(asked == asks && closed == closes, "round \(round:d) of two credentials")
+    }
+}
+
 /// The Hub decides for 100 ms at a time. While it is asked again the listener and its Place go on,
 /// whether that run answers, is away when the time comes, leaves with the question, or has no room
 /// or time for it: Unavailable 5, Busy 10, Deadline 20, InDoubt 24. Denied 4 and Failed 23 are the
@@ -3814,6 +3901,7 @@ fn a_listener_is_served_across_renewals_until_its_rights_end(clock: Clock, rnd: 
     for (talks, turns, last) in rows {
         service_law_leases(clock, rnd, talks, turns, last)
     }
+    service_law_two_credentials(clock, rnd)
 }
 
 fn run_gen_of(r: Rig) -> u64 {

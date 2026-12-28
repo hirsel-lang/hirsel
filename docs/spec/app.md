@@ -545,7 +545,8 @@ explicit choices.
   Each `runner.FrontConsult` carries the installed child's offered identities
   and kinds for the challenged release. Its `held` field is empty on the first
   question and carries the host's earlier caller, rights, grant and chosen
-  identities after wake or on renewal. The handler returns a
+  identities after wake or on renewal, and the `key` of the latest decision. The
+  handler returns a
   `runner.WireDecision` with `FrontEverything` or `FrontIdentities` containing
   identities from that list. A decision may use `FrontOwnGrant` for the
   publication's own grant or `FrontNamedGrant` for a live grant that
@@ -557,6 +558,12 @@ explicit choices.
   belongs to another publication refuses the connection. The host resolves the choice against its installed rows and refuses
   an identity the child did not offer. Its proof keeps those full rows, while
   `rights` still narrows query and transaction use.
+  A decision's `key` is up to 128 bytes that the manager chooses, such as the id
+  of the credential it checked, and may be empty. A longer one refuses the
+  connection. The host does not read it and returns it only in `held.key`. It
+  appears in no log or error and goes to neither the client nor the created Place.
+  With it a manager can tell two credentials of one caller apart on a renewal and
+  refuse the one that was replaced. A renewal may name another key.
   The host asks again after wake with the same credential, and during use
   with `credential: None`. A renewal cannot add an entry that its earlier
   proof did not allow. The host asks for a renewal when half of the decision's
