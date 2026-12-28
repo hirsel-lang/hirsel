@@ -1,10 +1,10 @@
 # SparseSet
 
 `std.sparse_set.SparseSet[T]` maps `u64` keys to owned values while keeping a
-packed dense key/value pair for cache-friendly scans. The sparse index is a
-`Map[u64, Page]` of lazily allocated 256-entry pages. A page stores dense-index
-sentinels, so scattered keys do not allocate a huge flat index. Removing an
-entry swap-removes the dense slot and updates the moved key in O(1).
+packed dense key/value pair for cache-friendly scans. The sparse index maps page
+numbers to entries in a lazily allocated list of 256-entry pages. A page stores
+dense-index sentinels, so scattered keys do not allocate a huge flat index.
+Removing an entry swap-removes the dense slot and updates the moved key in O(1).
 
 `new` allocates nothing. `with_capacity` and `try_with_capacity` reserve dense
 entries and return or raise `Capacity` on refusal. `insert` replaces an existing
