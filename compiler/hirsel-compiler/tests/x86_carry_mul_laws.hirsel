@@ -553,3 +553,282 @@ fn x86_bit_probe_loops_keep_their_own_test_behind_many_silent_ops() {
     }
     assert(probes == 2, "\(probes)")
 }
+
+@test
+fn x86_limb_reads_keep_carry_and_borrow() {
+    let add =
+        #|fn f(a: List[u64], b: List[u64], i: u64) -> (u64, u64) noalloc {
+        #|    let x = list.slice(a, i, i + 4)
+        #|    let y = list.slice(b, i, i + 4)
+        #|    let (s0, c) = int.add_carry(x[0], y[0], false)
+        #|    let (s1, c) = int.add_carry(x[1], y[1], c)
+        #|    let (s2, c) = int.add_carry(x[2], y[2], c)
+        #|    let (s3, c) = int.add_carry(x[3], y[3], c)
+        #|    (int.add_carry(0, 0, c).0, s0 ^ s1 ^ s2 ^ s3)
+        #|}
+
+    for sub in [false, true] {
+        let src = if sub {
+            let mut out = ""
+            string.push_replaced(mut out, add, "int.add_carry(x", "int.sub_borrow(x")
+            take out
+        } else {
+            clone(add)
+        }
+        let bodies = do_rewrite_bodies(src, cost_bodies(src))
+        let b = view bodies[0]
+        let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, false))
+        let mut at = runtime_drop()
+        at.defs[0].symbol = member.Runtime(direct.FIRST_RUNTIME + 2)
+        at.header.origin = at.defs[0].symbol
+        assert(direct_check.references([take at, clone(m)], 1) == Ok(()))
+        let seen = carry_use(code_of(m))
+        assert(seen.adds == 3 && seen.sets == 1, "\(sub) \(seen.adds) \(seen.sets)")
+    }
+}
+
+@test
+fn x86_limb_uses_the_carry_from_before_the_read_and_the_intervening_flags() {
+    for sub in [false, true] {
+        let op = if sub {
+            machine.Sub
+        } else {
+            machine.Add
+        }
+        for kind in 0u64 .. 5 {
+            let mut ops: List[
+                machine.Op,
+            ] = [
+                machine.Arith(op: op, dst: machine.RSI, src: machine.RDX),
+                machine.SetBit(cond: machine.Below, dst: machine.R8),
+                machine.Extend(dst: machine.R8, src: machine.R8, width: 1, signed: false),
+                machine.Field(base: machine.RDI, offset: 8),
+                machine.Load(dst: machine.RAX),
+            ]
+            if kind == 1 || kind == 2 {
+                let other = if kind == 1 {
+                    machine.Add
+                } else {
+                    machine.Sub
+                }
+                list.push(mut ops, machine.Arith(op: other, dst: machine.RCX, src: machine.RDX))
+            } else if kind == 3 {
+                list.push(mut ops, machine.Cmp(left: machine.RCX, right: machine.RDX))
+                list.push(mut ops, machine.SetBit(cond: machine.Above, dst: machine.RCX))
+                list.push(
+                    mut ops,
+                    machine.Extend(dst: machine.RCX, src: machine.RCX, width: 1, signed: false),
+                )
+            } else if kind == 4 {
+                list.push(
+                    mut ops,
+                    machine.ShiftImm(op: machine.ShiftRight, dst: machine.RCX, count: 1),
+                )
+            }
+            list.push(mut ops, machine.Arith(op: op, dst: machine.RAX, src: machine.R8))
+            list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RCX))
+            let m = encoded(word_sequence(take ops), 0, 0)
+            assert(direct_check.references([clone(m)], 0) == Ok(()))
+            let code = code_of(m)
+            let seen = carry_use(code)
+            if kind == 0 {
+                assert(seen.adds == 1 && seen.sets == 0, std.hex.encode(code))
+            } else {
+                assert(seen.sets > 0, std.hex.encode(code))
+            }
+            let run = loading_from_r9(code)
+            for x in carry_edges() {
+                for y in carry_edges() {
+                    let (_, bit) = limb_of(sub, x, y, 0)
+                    for z in carry_edges() {
+                        let other = match kind {
+                            1 => int.wrapping_add(z, y),
+                            2 => int.wrapping_sub(z, y),
+                            3 => if z > y {
+                                1u64
+                            } else {
+                                0u64
+                            },
+                            4 => z >> 1,
+                            _ => z,
+                        }
+                        let want = limb_of(sub, z, 0, bit).0 ^ other
+                        assert(
+                            bytes_leave(run, [0, x, y, z, 0, z]).0
+                                == want, "mode \(kind) \(sub) \(x) \(y) \(z)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_limb_stores_keep_their_header() {
+    let src =
+        #|fn put(mut z: List[u64], x: u64, y: u64) noalloc {
+        #|    let (h, l) = int.mul_wide(x, y)
+        #|    z[0] = l ^ y
+        #|    z[1] = h ^ x
+        #|    let (h, l) = int.mul_wide(h ^ y, x)
+        #|    z[2] = l ^ x
+        #|    z[3] = h ^ y
+        #|    let (h, l) = int.mul_wide(h ^ x, y)
+        #|    z[4] = l ^ y
+        #|    z[5] = h ^ x
+        #|    if h == 77 {
+        #|        put(mut z, y, l)
+        #|    }
+        #|}
+        #|fn main() -> u64 { 1u64 }
+
+    let bodies = do_rewrite_bodies(src, cost_bodies(src))
+    let mut raw = clone(bodies[0])
+    raw.source = 0
+    assert(list.is_empty(direct.header_uses(raw)))
+    assert(list.len(direct.header_uses(bodies[0])) == 10, graph.print(bodies[0]))
+    let (m, _) = encoded_body(bodies[0])
+    let code = code_of(m)
+    let mut reads = 0u64
+    for i in decoded(code) {
+        if i.opcode == 0xC3 {
+            break
+        }
+        if i.opcode == 0x81 || i.opcode == 0x83 {
+            let at = if code[i.at] >= 0x40 && code[i.at] < 0x50 {
+                i.at + 2
+            } else {
+                i.at + 1
+            }
+            let modrm = code[at]
+            assert((modrm >> 3) & 7 != 7 || modrm >> 6 == 3, "memory compare reloaded length")
+        }
+        if i.opcode == 0x8B && !frame_word(code, i) {
+            reads += 1
+        }
+    }
+    assert(reads == 4, "stack floor, header, length and data: \(reads)")
+    let (mut plan, _) = native_test_plan(bodies[0])
+    x86_64.reuse_headers(bodies[0], mut plan)
+    x86_64.tighten(mut plan)
+    let plans: List[machine.Plan] = [take plan]
+    for x in carry_edges() {
+        for y in carry_edges() {
+            let (h0, l0) = product_in_halves(x, y)
+            let (h1, l1) = product_in_halves(h0 ^ y, x)
+            let (h2, l2) = product_in_halves(h1 ^ x, y)
+            let want = [l0 ^ y, h0 ^ x, l1 ^ x, h1 ^ y, l2 ^ y, h2 ^ x]
+            for n in 0u64 .. 7 {
+                let mut mem: Map[u64, u64] = map.new()
+                x86_store(mut mem, native.STACK_FLOOR, 8, 0)
+                x86_store(mut mem, 256, 8, 512)
+                x86_store(mut mem, 512, 8, 1024)
+                x86_store(mut mem, 520, 8, n)
+                for i in 0u64 .. 6 {
+                    x86_store(mut mem, 1024 + i * 8, 8, 77)
+                }
+                let (_, _, status) = do_x86_run_plans(plans, 0, [256, x, y], 0, 0, mut mem)
+                assert((status == 0) == (n == 6))
+                for i in 0u64 .. 6 {
+                    let word = if i < n {
+                        want[i]
+                    } else {
+                        77
+                    }
+                    assert(x86_load(mem, 1024 + i * 8, 8, false) == word)
+                }
+            }
+        }
+    }
+}
+
+fn limb_plan_loads(p: machine.Plan) -> u64 {
+    let mut reads = 0u64
+    for blk in view p.blocks {
+        for o in view blk.ops {
+            if let machine.Load(..) = o {
+                reads += 1
+            }
+        }
+    }
+    reads
+}
+
+@test
+fn x86_limb_stores_reload_after_a_list_change_or_an_unknown_write() {
+    for change in [
+        "list.push(mut z, 9)",
+        "list.reserve(mut z, x)",
+        "list.clear(mut z)",
+        "touch(mut z, x)",
+        "other = x",
+    ] {
+        let src = "fn f(mut z: List[u64], mut other: u64, x: u64) {\n    z[0] = 2\n    \(change)\n    z[1] = x\n}\nfn touch(mut z: List[u64], x: u64) { if x != 0 { list.clear(mut z) } }\nfn main() -> u64 { 1u64 }\n"
+        let bodies = do_rewrite_bodies(src, cost_bodies(src))
+        let b = view bodies[0]
+        assert(b.source != 0 && list.is_empty(direct.header_uses(b)), change)
+        let (mut p, _) = native_test_plan(b)
+        let reads = limb_plan_loads(p)
+        x86_64.reuse_headers(b, mut p)
+        let left = limb_plan_loads(p)
+        assert(left == reads && reads >= 3, "\(change) \(reads) \(left) \(graph.print(b))")
+    }
+}
+
+@test
+fn x86_limb_product_stays_in_the_accumulator() {
+    let src =
+        #|fn f(x: u64, n: u64) -> u64 {
+        #|    let mut v = x
+        #|    for _ in 0u64 .. n {
+        #|        let (hi, lo) = int.mul_wide(v ^ 0x9e3779b97f4a7c15, 0xd6e8feb86659fd93)
+        #|        v = hi ^ lo
+        #|    }
+        #|    v
+        #|}
+
+    let bodies = do_rewrite_bodies(src, cost_bodies(src))
+    let b = view bodies[0]
+    let (m, _) = encoded_body(b)
+    for code in [code_of(m), code_of(encoded_v3(b))] {
+        let ops = decoded(code)
+        let mut products = 0u64
+        for k in 1u64 .. list.len(ops) - 1 {
+            if ops[k].opcode == 0xF7 {
+                products += 1
+                assert(ops[k - 1].opcode == 0x31 && ops[k + 1].opcode == 0x31, std.hex.encode(code))
+            }
+        }
+        assert(products == 1, std.hex.encode(code))
+    }
+    for keep in [false, true] {
+        let mut text = ""
+        string.push_replaced(
+            mut text,
+            src,
+            "    v\n}",
+            if keep {
+                "    v ^ x\n}"
+            } else {
+                "    v\n}"
+            },
+        )
+        let p = built_plan(text)
+        for x in edge_words() {
+            let mut v = x
+            for n in 0u64 .. 9 {
+                let want = if keep {
+                    v ^ x
+                } else {
+                    v
+                }
+                assert(x86_run(p, [x, n]) == (want, 0))
+                let (h, l) = product_in_halves(v ^ 0x9e3779b97f4a7c15, 0xd6e8feb86659fd93)
+                v = h ^ l
+            }
+        }
+    }
+}

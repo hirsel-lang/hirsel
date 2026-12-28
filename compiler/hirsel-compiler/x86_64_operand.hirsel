@@ -44,6 +44,8 @@ const PACK_MEMORY: u64 = 4096
 
 const LOW_EXTEND: u64 = 8192
 
+const WIDE_PRODUCT: u64 = 16384
+
 // After immediate folding, later passes can rename or remove these operands.
 // Include the operations float lowering and address fusion can introduce.
 fn patterns(ops: List[machine.Op]) -> u64 {
@@ -51,6 +53,7 @@ fn patterns(ops: List[machine.Op]) -> u64 {
     for o in view ops {
         found = found
             | match o {
+                machine.Wide(op: machine.UMul) => WIDE_PRODUCT,
                 machine.Imm(bits: n, ..) if n > 0xffffffff => LARGE_WORD,
                 machine.Imm(bits: 0, ..) => ZERO_WORD,
                 machine.ArithImm(op: machine.And, imm: 31 | 63, ..) => SHIFT_MASK,
@@ -251,8 +254,170 @@ fn tighten_with(
             widen_answers(mut p, kinds)
         }
     }
+    if any & WIDE_PRODUCT != 0 {
+        keep_products(mut p, mut ins, mut scratch, kinds)
+    }
     scratch.kinds = take kinds
     scratch.ins = take ins
+}
+
+// A loop which mixes a word, multiplies it and combines the halves can keep that
+// word in rax. The old register is needed only on entry and on the way out.
+type ProductLoop {
+    test: u64,
+    mix: u64,
+    input: u64,
+    high: u64,
+    fold: u64,
+    word: u8,
+}
+
+fn product_loop(p: machine.Plan, i: u64) -> Option[ProductLoop] {
+    let ops = view p.blocks[i].ops
+    let mut at = 0u64
+    let mix = next_op(ops, mut at)?
+    let machine.Arith(dst: r, src: x, ..) = ops[mix] else {
+        return None
+    }
+    let input = next_op(ops, mut at)?
+    let factor = next_op(ops, mut at)?
+    let Some((tmp, y)) = word_move(ops, factor) else {
+        return None
+    }
+    if tmp != machine.R10
+        || r == machine.RAX
+        || r == machine.RDX
+        || r == machine.R10
+        || r == x
+        || r == y
+        || x == machine.RAX
+        || word_move(ops, input) != Some((machine.RAX, r)) {
+        return None
+    }
+    let machine.Wide(op: machine.UMul) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let high = next_op(ops, mut at)?
+    if word_move(ops, high) != Some((r, machine.RDX)) {
+        return None
+    }
+    let fold = next_op(ops, mut at)?
+    let machine.Arith(
+        op: machine.Xor | machine.Add | machine.Or | machine.And,
+        dst: d,
+        src: low,
+    ) = ops[fold] else {
+        return None
+    }
+    if d != r || low != machine.RAX {
+        return None
+    }
+    while let Some(k) = next_op(ops, mut at) {
+        if let machine.Jump(to: test) = ops[k] {
+            return Some(ProductLoop(
+                test: test,
+                mix: mix,
+                input: input,
+                high: high,
+                fold: fold,
+                word: r,
+            ))
+        }
+        let machine.ArithImm(..) | machine.Arith(..) | machine.Address(..) = ops[k] else {
+            return None
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if (reads | writes) & (reg_bit(r) | reg_bit(machine.RAX)) != 0 {
+            return None
+        }
+    }
+    None
+}
+
+fn keep_products(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    kinds: List[u64],
+) {
+    for i in 1u64 .. list.len(p.blocks) {
+        if kinds[i] & WIDE_PRODUCT == 0 {
+            continue
+        }
+        let Some(product) = product_loop(p, i) else {
+            continue
+        }
+        let test = product.test
+        let r = product.word
+        if test == 0
+            || test >= list.len(p.blocks)
+            || test == i
+            || !departs(p.blocks[test - 1].ops) {
+            continue
+        }
+        let ops = view p.blocks[test].ops
+        let mut at = 0u64
+        let Some(cmp) = next_op(ops, mut at) else {
+            continue
+        }
+        let machine.Cmp(..) | machine.CmpImm(..) = ops[cmp] else {
+            continue
+        }
+        let Some(branch) = next_op(ops, mut at) else {
+            continue
+        }
+        let machine.Branch(to: body, ..) = ops[branch] else {
+            continue
+        }
+        if body != i || reg_effect(p, ops, cmp).0 & (reg_bit(r) | reg_bit(machine.RAX)) != 0 {
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        if ins[test] & reg_bit(machine.RAX) != 0 || only_predecessor(p, scratch, i) != Some(test) {
+            continue
+        }
+        let first = scratch.links[test].first
+        if first == int.U64_MAX {
+            continue
+        }
+        let second = scratch.edges[first].next
+        if second == int.U64_MAX || scratch.edges[second].next != int.U64_MAX {
+            continue
+        }
+        let a = scratch.edges[first].pred
+        let b = scratch.edges[second].pred
+        let pre = if a == i {
+            b
+        } else if b == i {
+            a
+        } else {
+            continue
+        }
+        if pre == i || pre == test {
+            continue
+        }
+        let Some(before) = preheader_insert_at(p.blocks[pre].ops, test, false) else {
+            continue
+        }
+        let ax = machine.Reg(machine.RAX)
+        let old = machine.Reg(r)
+        list.insert(mut p.blocks[pre].ops, before, machine.Move(dst: ax, src: old))
+        list.insert(mut p.blocks[test].ops, branch + 1, machine.Move(dst: old, src: ax))
+        if let machine.Arith(op: op, src: x, ..) = p.blocks[i].ops[product.mix] {
+            p.blocks[i].ops[product.mix] = machine.Arith(op: op, dst: machine.RAX, src: x)
+        }
+        if let machine.Arith(op: op, ..) = p.blocks[i].ops[product.fold] {
+            p.blocks[i].ops[
+                product.fold
+            ] = machine.Arith(op: op, dst: machine.RAX, src: machine.RDX)
+        }
+        p.blocks[i].ops[product.input] = machine.Term
+        p.blocks[i].ops[product.high] = machine.Term
+        remove_terms(mut p.blocks[i].ops)
+        list.clear(mut ins)
+    }
 }
 
 type LargeWords: plain {

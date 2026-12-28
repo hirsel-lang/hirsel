@@ -1195,6 +1195,7 @@ type CarryFrom: key = NoCarryIn | FlagIn | OneIn
 type ChainStep =
     Put(dst: u8, src: Operand)
     | Keep(slot: u64, src: u8)
+    | Fetch(dst: u8, at: machine.Sum, width: u8, signed: bool)
     // `dst` = `x` plus or minus `y` and the carry, which leaves its own carry.
     | Limb(sub: bool, from: CarryFrom, dst: u8, x: Operand, y: Operand)
     // The carry of `x` less `y`.
@@ -1451,6 +1452,47 @@ fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, lat
     }
     chain_held(mut w, d, v, false)
     w.links += 1
+    true
+}
+
+// A field and its load are one instruction. Never stop a chain between the two.
+fn chain_read(ops: List[machine.Op], j: u64, limit: u64) -> Option[(u64, machine.Op)] {
+    if let machine.LoadAt(..) = ops[j] {
+        return Some((j, ops[j]))
+    }
+    let machine.Field(base: b, offset: off) = ops[j] else {
+        return None
+    }
+    let k = past(ops, j + 1)
+    if k >= limit || off > 2147483647 {
+        return None
+    }
+    let x = machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.truncate(off))
+    let o = access_at(ops[k], x)?
+    if let machine.LoadAt(..) = o {
+        return Some((k, o))
+    }
+    None
+}
+
+fn chain_fetch(mut w: ChainWalk, o: machine.Op) -> bool {
+    let machine.LoadAt(dst: d, at: x, width: width, signed: signed) = o else {
+        return false
+    }
+    if d >= 16 || width > 8 {
+        return false
+    }
+    for r in [x.base, x.index] {
+        if r != machine.NO_REG && (r >= 16 || w.want[int.widen(r)] != w.have[int.widen(r)]) {
+            return false
+        }
+    }
+    // Even two reads of the same address get distinct words.
+    let v = list.len(w.nodes)
+    list.push(mut w.nodes, Unknown)
+    w.want[int.widen(d)] = v
+    chain_held(mut w, d, v, false)
+    list.push(mut w.steps, Fetch(dst: d, at: x, width: width, signed: signed))
     true
 }
 
@@ -1763,6 +1805,10 @@ fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.C
         if let machine.Move(..) | machine.Imm(..) = ops[at] {
             continue
         }
+        if let Some((k, _)) = chain_read(ops, at, limit) {
+            at = k
+            continue
+        }
         if !opens_chain(ops[at]) {
             return None
         }
@@ -1782,6 +1828,7 @@ fn step_effect(s: ChainStep) -> (u64, u64) {
     match s {
         Put(dst: d, src: x) => (operand_bit(x), reg_bit(d)),
         Keep(src: r, ..) => (reg_bit(r), 0),
+        Fetch(dst: d, at: x, ..) => (sum_regs(x), reg_bit(d)),
         Limb(dst: d, x: x, y: y, ..) => (operand_bit(x) | operand_bit(y), reg_bit(d)),
         Ask(x: x, y: y) => (operand_bit(x) | operand_bit(y), 0),
         Raise(src: r, ..) => (reg_bit(r), 0),
@@ -1840,6 +1887,9 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
         while k > 0 {
             k -= 1
             let (reads, writes) = step_effect(steps[k])
+            if let Fetch(..) = steps[k] && reads & reg_bit(s) != 0 {
+                break
+            }
             if writes == reg_bit(s) {
                 made = Some(k)
                 break
@@ -1860,7 +1910,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                 }
                 Limb(sub: sub, from: from, dst: d, x: x, y: y)
             }
-            Keep(..) | Ask(..) | Raise(..) => continue,
+            Keep(..) | Ask(..) | Raise(..) | Fetch(..) => continue,
         }
         steps[first] = first_step
         for k in first + 1 .. at {
@@ -1891,6 +1941,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                     Raise(src: from, by: from)
                 }
                 Flag(dst: to) => Flag(dst: to),
+                Fetch(..) => steps[k],
             }
         }
         for k in at + 1 .. list.len(steps) {
@@ -1963,6 +2014,7 @@ fn step_cost(s: ChainStep) -> Option[(u64, u64)] {
             },
         )),
         Keep(..) => Some((1, 8)),
+        Fetch(..) => Some((1, 9)),
         Flag(..) => Some((2, 8)),
         Ask(x: AsNumber(_), ..) | Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) => None,
         Ask(x: InFrame(_), y: InRegister(_)) => Some((1, 8)),
@@ -2074,6 +2126,13 @@ fn carry_chain(
             }
             if asked == machine.NonZero && asks_zero(ops[j]) {
                 w.opened = true
+            }
+            if let Some((k, read)) = chain_read(ops, j, limit) {
+                if !chain_fetch(mut w, read) {
+                    break
+                }
+                j = k
+                continue
             }
             if !follow_chain(mut w, p, ops, j, late) {
                 break
@@ -2189,6 +2248,9 @@ fn emit_chain(mut a: Asm, at: At, steps: List[ChainStep]) -> Result[(), EncodeFa
         match s {
             Put(dst: d, src: x) => put_operand(mut a, at, d, x)?,
             Keep(slot: slot, src: r) => frame_op(mut a, at, 0x89, r, slot)?,
+            Fetch(dst: d, at: x, width: width, signed: signed) => {
+                load_at_op(mut a, d, x, width, signed)?
+            }
             Flag(dst: d) => {
                 set_bit(mut a, machine.Below, d)?
                 low_op(mut a, [0x0F, 0xB6], d, d, false, true)?
