@@ -5280,6 +5280,9 @@ pub fn changes(r: Reader, a: Snapshot, b: Snapshot) -> Result[Changes, Error] wa
 pub fn changes_page(r: Reader, a: Option[Snapshot], b: Snapshot, lo: Bytes, hi: Bytes, l: Limits) -> Result[ChangePage, Error] waits   // (§1.5)
 pub fn count_at[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K]) -> Result[u64, Error] waits   // AP7's bounded count descends interiors
 pub fn split_points[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32) -> Result[List[K], Error] waits   // advisory interior split keys for parallel scans
+pub type SplitPointsOptions: cross { max_parts: Option[u32], max_bytes: Option[u64], max_plan_pages: Option[u64] }
+pub fn default_split_points_options() -> SplitPointsOptions
+pub fn split_points_with_options[K, V](r: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], max_parts: u32, options: SplitPointsOptions) -> Result[List[K], Error] waits
 pub fn scan_page[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], lo: Bound[K], hi: Bound[K], l: Limits) -> Result[Page[K, V], Error] waits
 pub fn find_page[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V, P], lo: Bound[J], hi: Bound[J], l: Limits) -> Result[Page[K, V], Error] waits
 pub fn scan_next[K, V](read_handle: Reader, s: Snapshot, t: Table[K, V], take r: Resume, l: Limits) -> Result[Resumed[K, V], Error] waits
