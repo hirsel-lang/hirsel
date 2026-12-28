@@ -322,19 +322,51 @@ fn rn_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> Option[u64] {
         ir.BitOr => Some(x | y),
         ir.BitXor => Some(x ^ y),
         ir.Min => Some(
-            if x < y {
+            if rn_compare(ir.Lt, ty, x, y) == 1 {
                 x
             } else {
                 y
             },
         ),
         ir.Max => Some(
-            if x > y {
+            if rn_compare(ir.Gt, ty, x, y) == 1 {
                 x
             } else {
                 y
             },
         ),
+    }
+}
+
+// Whether a sum, difference or product of `ty` is in its range. `rn_binary` refuses the
+// `u64` sums itself and wraps a `u64` product, as `map_upsert_laws` needs.
+fn rn_fits(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> bool {
+    if ty == ir.U64 {
+        return true
+    }
+    let (a, b): (i64, i64) = (int.truncate(x), int.truncate(y))
+    let whole = match op {
+        ir.Add => int.checked_add(a, b),
+        ir.Sub => int.checked_sub(a, b),
+        ir.Mul => int.checked_mul(a, b),
+        ir.Div
+            | ir.Rem
+            | ir.Shl
+            | ir.Shr
+            | ir.BitAnd
+            | ir.BitOr
+            | ir.BitXor
+            | ir.Min
+            | ir.Max => return true,
+    }
+    let Some(n) = whole else {
+        return false
+    }
+    if rn_signed(ty) {
+        let top: i64 = int.truncate(rn_top(ty) >> 1)
+        n >= -top - 1 && n <= top
+    } else {
+        n >= 0 && n <= int.truncate::[u64, i64](rn_top(ty))
     }
 }
 
@@ -388,15 +420,17 @@ fn rn_inst(
             names[ir.value_name(r)] = bits
         }
         ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
-            if op == ir.Shr && f != None && names[ir.value_name(y)] >= direct.width_of(ty) {
+            let (lhs, rhs) = (names[ir.value_name(x)], names[ir.value_name(y)])
+            if f != None
+                && (op == ir.Shr && rhs >= direct.width_of(ty) || !rn_fits(op, ty, lhs, rhs)) {
                 vm.status = OVER
                 return rn_fails(f)
             }
-            let Some(w) = rn_binary(op, ty, names[ir.value_name(x)], names[ir.value_name(y)]) else {
-                vm.status = if let ir.Div | ir.Rem = op {
-                    8
+            let Some(w) = rn_binary(op, ty, lhs, rhs) else {
+                vm.status = if rhs == 0 && (op == ir.Div || op == ir.Rem) {
+                    ZERO_DIV
                 } else {
-                    1
+                    OVER
                 }
                 return rn_fails(f)
             }
@@ -6732,4 +6766,421 @@ fn x86_a_word_masked_on_one_way_only_is_multiplied_whole() {
             }
         }
     }
+}
+
+const LANE_INTS: Inline[String, 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
+
+fn failing_ops() -> List[String] {
+    ["add", "sub", "mul", "div", "rem", "shl", "shr"]
+}
+
+fn choosing_ops() -> List[String] {
+    ["min", "max", "lt", "le", "gt", "ge", "eq", "ne"]
+}
+
+// One body as the evaluator reads it, and as each machine's selections run it.
+type IntLanes {
+    body: ir.Body,
+    evaluated: bool,
+    arm: layout.Link,
+    x86: List[machine.Plan]
+}
+
+// x86-64 selects no `min` or `max`, so only the evaluator and AArch64 run those.
+fn x86_lanes(b: ir.Body) -> List[machine.Plan] {
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Min | ir.Max, ..) = inst {
+            return []
+        }
+    }
+    x86_selections(b)
+}
+
+// The evaluator wraps a checked `u64` product instead of failing.
+fn evaluator_covers(b: ir.Body) -> bool {
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Mul, ty: ir.U64, fail: Some(_), ..) = inst {
+            return false
+        }
+    }
+    true
+}
+
+fn selected_lanes(take body: ir.Body) -> IntLanes {
+    let plan = arm_plan_of(body)
+    assert(direct_check.arm_plan(body, plan) == Ok(()))
+    let m = result.unwrap(direct_aarch64.encode(plan, 0, 0))
+    let x86 = x86_lanes(body)
+    let evaluated = evaluator_covers(body)
+    IntLanes(body: take body, evaluated: evaluated, arm: clean([take m]), x86: take x86)
+}
+
+fn optimized_lanes(take raw: ir.Body) -> IntLanes {
+    let m = result.unwrap(native.compile_target(raw, 0, member.Aarch64Linux))
+    let x86 = x86_lanes(auto_body(raw))
+    let evaluated = evaluator_covers(raw)
+    IntLanes(body: take raw, evaluated: evaluated, arm: clean([take m]), x86: take x86)
+}
+
+fn lanes_answer(mut vm: RnVm, l: IntLanes, args: List[u64], want: (u64, u64)) {
+    vm.fuel = RN_FUEL
+    let read = if l.evaluated {
+        match rn_exec(mut vm, [], l.body, args) {
+            Some(words) => (words[0], 0u64),
+            None => (0u64, vm.status),
+        }
+    } else {
+        want
+    }
+    let arm = arm_pair(l.arm, args)
+    if read != want || arm != want {
+        fail(
+            "\(graph.print(l.body)) of \(args[0]), \(args[list.len(args) - 1]): evaluator \(read.0) status \(read.1), aarch64 \(arm.0) status \(arm.1), not \(want.0) status \(want.1)",
+        )
+    }
+    for i in 0u64 .. list.len(l.x86) {
+        let got = x86_run(l.x86[i], args)
+        if got != want {
+            fail(
+                "\(graph.print(l.body)) of \(args[0]), \(args[list.len(args) - 1]): x86-64 selection \(i) \(got.0) status \(got.1), not \(want.0) status \(want.1)",
+            )
+        }
+    }
+}
+
+// The language's value and status for `l op r`, computed on whole words.
+fn lane_answer(ty: String, op: String, l: u64, r: u64) -> (u64, u64) {
+    match op {
+        "min" | "max" => (
+            if word_holds(ty, "lt", l, r) == (op == "min") {
+                l
+            } else {
+                r
+            },
+            0,
+        ),
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => (
+            if word_holds(ty, op, l, r) {
+                1
+            } else {
+                0
+            },
+            0,
+        ),
+        _ => match arithmetic(ty, op, l, r) {
+            Some(w) => (w, 0),
+            None => (
+                0,
+                if r == 0 && (op == "div" || op == "rem") {
+                    ZERO_DIV
+                } else {
+                    OVER
+                },
+            ),
+        },
+    }
+}
+
+// Each distinct word `ty` keeps of the values around zero, its shift counts and every
+// width's sign bit, and of their negations.
+fn lane_boundaries(ty: String) -> List[u64] {
+    let bits = fact_bits(ty)
+    let mut out: List[u64] = []
+    for w in [
+        0u64,
+        1u64,
+        2u64,
+        3u64,
+        10u64,
+        bits - 1,
+        bits,
+        1u64 << (bits - 2),
+        0x7fu64,
+        0x80u64,
+        0xffu64,
+        0x7fffu64,
+        0x8000u64,
+        0xffffu64,
+        0x7fffffffu64,
+        0x80000000u64,
+        0xfffffff0u64,
+        0xffffffffu64,
+        MAX,
+        MIN,
+    ] {
+        for word in [kept_as(ty, w), kept_as(ty, int.wrapping_sub(0, w))] {
+            if !list.contains(out, word) {
+                list.push(mut out, word)
+            }
+        }
+    }
+    out
+}
+
+// `op` of `ty` on the named operands, failing to block 1 when `guarded`.
+fn integer_step(op: String, ty: String, operands: String, guarded: bool) -> String {
+    let fails = if guarded {
+        " fail b1"
+    } else {
+        ""
+    }
+    "\(op) \(spelled_type(ty))\(operands)\(fails)"
+}
+
+fn integer_body(text: String) -> ir.Body {
+    rv_finish(load("graph v1\nvalues 9\n\(text)b1:\n  propagate\n"))
+}
+
+@test
+fn integer_operations_agree_with_the_language_at_every_boundary() {
+    let mut vm = rn_vm()
+    for ty in LANE_INTS {
+        let words = lane_boundaries(ty)
+        let least = kept_as(ty, 1u64 << (fact_bits(ty) - 1))
+        for (
+            ops,
+            guarded,
+        ) in [
+            (failing_ops(), true),
+            (clone(list.slice(failing_ops(), 3, 7)), false),
+            (choosing_ops(), false),
+        ] {
+            for op in ops {
+                let l = selected_lanes(integer_body(
+                    "b0(v0, v1):\n  v2 = \(integer_step(op, ty, "v0, v1", guarded))\n  return v2\n",
+                ))
+                let divides = op == "div" || op == "rem"
+                for x in words {
+                    for y in words {
+                        let want = lane_answer(ty, op, x, y)
+                        // Without a failure edge an operation is only run where it cannot fail,
+                        // and the processor's divide faults on the least word by -1.
+                        if !guarded
+                            && (
+                                want.1 != 0
+                                    || divides && signed(ty) && x == least && y == int.U64_MAX
+                            ) {
+                            continue
+                        }
+                        lanes_answer(mut vm, l, [x, y], want)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn constant_operands_agree(types: List[String]) {
+    let mut vm = rn_vm()
+    for ty in types {
+        let bits = fact_bits(ty)
+        let words = lane_boundaries(ty)
+        let mut constants: List[u64] = []
+        for w in [
+            0u64,
+            1u64,
+            2u64,
+            3u64,
+            10u64,
+            bits - 1,
+            1u64 << (bits - 2),
+            1u64 << (bits - 1),
+            (1u64 << (bits - 1)) - 1,
+            int.U64_MAX,
+        ] {
+            let word = kept_as(ty, w)
+            if !list.contains(constants, word) {
+                list.push(mut constants, word)
+            }
+        }
+        for (ops, guarded) in [(failing_ops(), true), (choosing_ops(), false)] {
+            for op in ops {
+                for c in constants {
+                    for left in [false, true] {
+                        let operands = if left {
+                            "v1, v0"
+                        } else {
+                            "v0, v1"
+                        }
+                        let l = optimized_lanes(integer_body(
+                            "b0(v0):\n  v1 = const \(c)\n  v2 = \(integer_step(op, ty, operands, guarded))\n  return v2\n",
+                        ))
+                        for x in words {
+                            let want = if left {
+                                lane_answer(ty, op, c, x)
+                            } else {
+                                lane_answer(ty, op, x, c)
+                            }
+                            lanes_answer(mut vm, l, [x], want)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn signed_operations_on_a_constant_agree_with_the_language() {
+    constant_operands_agree(["i8", "i16", "i32", "i64"])
+}
+
+@test
+fn unsigned_operations_on_a_constant_agree_with_the_language() {
+    constant_operands_agree(["u8", "u16", "u32", "u64"])
+}
+
+// A mask or a remainder bounds one operand, and the other is a constant or in 1 ..= 8, so
+// reuse can prove the check away.
+fn proved_operations_agree(types: List[String]) {
+    let mut vm = rn_vm()
+    for ty in types {
+        let bits = fact_bits(ty)
+        let words = lane_boundaries(ty)
+        let most = if signed(ty) {
+            low_ones(bits - 1)
+        } else {
+            low_ones(bits)
+        }
+        for op in failing_ops() {
+            let mut unguarded = 0u64
+            for (bound, by) in [("bitand", most >> 3), ("bitand", most), ("rem", 10u64)] {
+                let first = if bound == "rem" {
+                    integer_step(bound, ty, "v0, v2", true)
+                } else {
+                    "bitand v0, v2"
+                }
+                for (
+                    c,
+                    operands,
+                ) in [
+                    (0u64, "v3, v7"),
+                    (1u64, "v3, v7"),
+                    (2u64, "v3, v7"),
+                    (3u64, "v3, v7"),
+                    (10u64, "v3, v7"),
+                    (0u64, "v7, v3"),
+                    (10u64, "v7, v3"),
+                ] {
+                    let second = if c == 0 {
+                        "v4 = const 7\n  v5 = bitand v1, v4\n  v6 = const 1\n  v7 = \(integer_step("add", ty, "v5, v6", true))"
+                    } else {
+                        "v7 = const \(c)"
+                    }
+                    let raw = integer_body(
+                        "b0(v0, v1):\n  v2 = const \(by)\n  v3 = \(first)\n  \(second)\n  v8 = \(integer_step(op, ty, operands, true))\n  return v8\n",
+                    )
+                    let done = reuse_once(raw)
+                    if checks(done) == 0 {
+                        unguarded += 1
+                    }
+                    let seconds: List[u64] = if c == 0 {
+                        [0, 2, 7]
+                    } else {
+                        [0]
+                    }
+                    let once = selected_lanes(take done)
+                    let whole = optimized_lanes(take raw)
+                    for x in words {
+                        let l = lane_answer(ty, bound, x, by).0
+                        for y in seconds {
+                            let r = if c == 0 {
+                                (y & 7) + 1
+                            } else {
+                                c
+                            }
+                            let want = if operands == "v3, v7" {
+                                lane_answer(ty, op, l, r)
+                            } else {
+                                lane_answer(ty, op, r, l)
+                            }
+                            lanes_answer(mut vm, once, [x, y], want)
+                            lanes_answer(mut vm, whole, [x, y], want)
+                        }
+                    }
+                }
+            }
+            if bits < 64 && unguarded == 0 {
+                fail("no \(op) \(ty) lost its check")
+            }
+        }
+    }
+}
+
+@test
+fn signed_operations_whose_check_a_range_removes_agree_with_the_language() {
+    proved_operations_agree(["i8", "i16", "i32", "i64"])
+}
+
+@test
+fn unsigned_operations_whose_check_a_range_removes_agree_with_the_language() {
+    proved_operations_agree(["u8", "u16", "u32", "u64"])
+}
+
+fn chained_operations_agree(types: List[String]) {
+    let mut vm = rn_vm()
+    let dirty = [
+        0u64,
+        1u64,
+        3u64,
+        0x7fu64,
+        0x80u64,
+        0x8000u64,
+        0x7fff_ffffu64,
+        0x8000_0000u64,
+        0xffff_fff0u64,
+        0x1234_5678_8001_8081u64,
+        int.U64_MAX,
+    ]
+    for ty in types {
+        for op in ["add", "sub", "mul", "div", "rem", "shl", "shr", "min", "max"] {
+            let guarded = op != "min" && op != "max"
+            for (
+                then,
+                as_type,
+                c,
+            ) in [
+                ("add", "i64", 1u64 << 40),
+                ("mul", "i64", 3u64),
+                ("div", "i64", 3u64),
+                ("rem", clone(ty), 3u64),
+                ("shr", clone(ty), 1u64),
+                ("lt", "i64", 1u64),
+                ("ge", "u64", 0x8000_0000u64),
+                ("shl", "i8", 0u64),
+                ("shl", "u16", 0u64),
+                ("shl", "i32", 0u64),
+                ("shl", "u32", 0u64),
+            ] {
+                let fails = c != 0 && then != "lt" && then != "ge"
+                let raw = integer_body(
+                    "b0(v0, v1):\n  v2 = const 0\n  v3 = \(integer_step("shl", ty, "v0, v2", false))\n  v4 = \(integer_step("shl", ty, "v1, v2", false))\n  v5 = \(integer_step(op, ty, "v3, v4", guarded))\n  v6 = const \(c)\n  v7 = \(integer_step(then, as_type, "v5, v6", fails))\n  return v7\n",
+                )
+                let once = selected_lanes(clone(raw))
+                let whole = optimized_lanes(take raw)
+                for x in dirty {
+                    for y in dirty {
+                        let (word, status) = lane_answer(ty, op, kept_as(ty, x), kept_as(ty, y))
+                        let want = if status == 0 {
+                            lane_answer(as_type, then, word, c)
+                        } else {
+                            (0u64, status)
+                        }
+                        lanes_answer(mut vm, once, [x, y], want)
+                        lanes_answer(mut vm, whole, [x, y], want)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn signed_results_keep_their_extension_into_the_next_operation() {
+    chained_operations_agree(["i8", "i16", "i32", "i64"])
+}
+
+@test
+fn unsigned_results_keep_their_extension_into_the_next_operation() {
+    chained_operations_agree(["u8", "u16", "u32", "u64"])
 }
