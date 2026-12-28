@@ -16,14 +16,14 @@ is pinned separately in the lock files.
 | xml | [formats](https://github.com/hirsel-lang/formats/tree/7f5c3de21046a33f6993d8d474950e30cd3370f9) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
-| h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
-| h3 | [h3](https://github.com/hirsel-lang/h3/tree/8a99cdb642855294e1c80d7f782ebb797e46caca) |
-| http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
+| h2 | [h2](https://github.com/hirsel-lang/h2/tree/ff0db808fb3d55a1e12d9e5633ca3fc0e2e498b8) |
+| h3 | [h3](https://github.com/hirsel-lang/h3/tree/96f7f05eee137abb00e7aa63befc8dd0e82dadac) |
+| http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/295639a805a58e9aa93c3388214c38c1db159fca) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/f949e5ce0adc7c741f22c00da2774a6e86eb9666) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/eff1495de0e14fb9f822251b9592859f47ebd9ff) |
-| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/904f4a6c8becc75d2ecd5660a5f82f3fd91d6a25) |
+| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/109e10bc2ebffb2ee64c053da3d03d84266d6298) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/35ec2582df87a9cb28ca978972e93207a9e646dc) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
