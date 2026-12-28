@@ -52,6 +52,7 @@ pub fn flate.encoder(format: Format, level: Level) -> Encoder
 pub fn flate.compact_encoder(format: Format, level: Level) -> Encoder
 pub fn flate.reset(mut e: Encoder, format: Format, requested: Level)
 pub fn flate.encode_step(mut e: Encoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64) -> Step
+pub fn flate.flush_step(mut e: Encoder, mut out: Bytes) -> Step
 pub fn flate.finish_step(mut e: Encoder, mut out: Bytes) -> Step
 ```
 
@@ -68,7 +69,8 @@ spare capacity is the step's window, the one exception to the
 - `Done`: the stream ended. After that, `decode_step` consumes nothing, and the caller reads
   `lo + consumed` to find what follows (the next gzip member, a protocol frame).
   `finish_step` returns `Done` once the final block and trailer are written, and
-  `NeedOutput` until then.
+  `NeedOutput` until then. `flush_step` returns `Done` once everything taken so far is
+  written.
 
 `reset` starts another stream on an encoder and keeps its buffers, so a caller that writes
 many short streams makes one encoder and resets it for each. Reset drops any unfinished
@@ -92,10 +94,46 @@ No block is longer than its stored form, its input plus 5 bytes. Every block but
 covers at least 16,384 input bytes for `encoder` and, above level 0, 1,536 for
 `compact_encoder`, 1,024 at level 0. So a stream of n bytes is at most
 n + 5 × (n / 16,384 + 1) or n + 5 × (n / 1,024 + 1) bytes, plus 18 bytes of gzip or 6 of
-zlib framing.
+zlib framing. Each flush may add 10 bytes more.
 
 A caller branches on `stop`, never on `consumed` or `produced` being zero: a step can
 consume header bytes and still need output room, and a full `out` is not the end of input.
+
+### Flushing
+
+`flush_step` writes out all input taken so far and leaves the stream open. It closes the open
+block, then writes an empty stored block that is not final (RFC 1951, section 3.2.3), so the
+output ends on a byte boundary, as after zlib's `Z_SYNC_FLUSH`. A decoder given those bytes
+returns all of the input. The caller repeats it until it returns `Done`, and then goes on with
+`encode_step`, `flush_step` or `finish_step`. A flush without new input since the last one writes
+nothing. Later matches may still reach back across a flush. Frequent flushes cost size, since
+each ends a block early. On an encoder whose `finish_step` has begun, it is `finish_step`.
+
+### Joining parts
+
+```
+pub fn flate.adler32(sum: u32, input: Bytes, lo: u64, hi: u64) -> u32
+pub fn flate.adler32_combine(first: u32, second: u32, second_len: u64) -> u32
+```
+
+Parts compressed apart, for example on several cores, join into one stream:
+
+1. Cut the data into parts. Compress each with its own `Raw` encoder, new or `reset`. Call
+   `encode_step` over the part, then `flush_step` until `Done`, and for the last part
+   `finish_step` until `Done` instead. Only the last part may be finished, since that marks its
+   last block final and a decoder stops there.
+2. Append the compressed parts in order, with nothing between them. That is a valid `Raw`
+   stream of the whole data. An empty part other than the last is fine too.
+3. For zlib, put the two bytes `78 01` in front and the Adler-32 of the whole data behind, most
+   significant byte first (`list.put_word_be`). For gzip, put the ten bytes
+   `1f 8b 08 00 00 00 00 00 00 ff` in front and the CRC-32 of the whole data and then its length
+   modulo 2^32 behind, both `u32` and least significant byte first (`list.put_word_le`).
+
+The checksum of the whole comes from the parts' own: `adler32(1, part, 0, len)` for each, folded
+from the left with `sum = adler32_combine(sum, part_sum, part_len)` from `sum = 1`, or
+`crc32.hash` and [`crc32.combine`](crc32.md) from `sum = 0`. The length is always the uncompressed
+length of the part on the right. A part starts with an empty history, so smaller parts
+compress less well.
 
 - **Authority.** None. Compression is pure computation over bytes the caller holds.
 - **Charging.** `decoder` admits its 32 KiB window plus its code tables, and `encoder` its

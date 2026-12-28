@@ -1427,6 +1427,8 @@ pub opaque type Encoder {
     span_end: u64,
     last: bool,
     finishing: bool,
+    // Whether a flush wrote its empty block and no input came after it.
+    flushed: bool,
     word: u64,
     bits: u64,
     crc: u32,
@@ -1490,6 +1492,7 @@ fn make_encoder(format: Format, level: Level, shape: Shape) -> Encoder {
         span_end: 0,
         last: false,
         finishing: false,
+        flushed: false,
         word: 0,
         bits: 0,
         crc: 0,
@@ -1600,6 +1603,7 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
     e.extra_bits = 0
     e.last = false
     e.finishing = false
+    e.flushed = false
     e.word = 0
     e.bits = 0
     e.crc = 0
@@ -1676,9 +1680,10 @@ fn smaller(a: u64, b: u64) -> u64 noalloc {
     }
 }
 
-// Scans the window as far as its lookahead allows. Returns true when that
-// ended a block, which the writer must send before scanning resumes.
-fn scan(mut e: Encoder) -> bool {
+// Scans the window as far as its lookahead allows, or all of it when whole.
+// Returns true when that ended a block, which the writer must send before
+// scanning resumes.
+fn scan(mut e: Encoder, whole: bool) -> bool {
     if e.level == 0 {
         e.scan.at = e.fill
         return false
@@ -1700,18 +1705,10 @@ fn scan(mut e: Encoder) -> bool {
             COMPACT,
             level,
             e.fill,
-            e.finishing,
+            whole,
         ),
         Full(w, mut t) => if level == 1 {
-            scan_fast(
-                w.all,
-                mut t.heads,
-                mut t.literals,
-                mut t.records,
-                mut e.scan,
-                e.fill,
-                e.finishing,
-            )
+            scan_fast(w.all, mut t.heads, mut t.literals, mut t.records, mut e.scan, e.fill, whole)
         } else {
             scan_tables(
                 w.all,
@@ -1724,7 +1721,7 @@ fn scan(mut e: Encoder) -> bool {
                 FULL,
                 level,
                 e.fill,
-                e.finishing,
+                whole,
             )
         },
     }
@@ -2477,6 +2474,7 @@ fn take_input(mut e: Encoder, input: Bytes, lo: u64, hi: u64) {
         },
     }
     e.size = int.wrapping_add(e.size, int.truncate(hi - lo))
+    e.flushed = false
 }
 
 /// Consume bytes into the encoder and append as much pending output as fits
@@ -2501,7 +2499,7 @@ pub fn encode_step(mut e: Encoder, mut out: Bytes, input: Bytes, lo: u64, hi: u6
         if !write(mut e, mut out) {
             return Step(consumed: at - lo, produced: list.len(out) - start, stop: NeedOutput())
         }
-        if scan(mut e) {
+        if scan(mut e, false) {
             continue
         }
         if at == hi {
@@ -2518,6 +2516,42 @@ pub fn encode_step(mut e: Encoder, mut out: Bytes, input: Bytes, lo: u64, hi: u6
     Step(consumed: at - lo, produced: list.len(out) - start, stop: NeedInput())
 }
 
+/// Write out all input taken so far and end on a byte boundary, without ending
+/// the stream: an empty stored block follows the last one (RFC 1951, 3.2.3).
+/// Call until the step is Done. A decoder then has every byte submitted.
+/// The stream goes on with encode_step or finish_step, or with the blocks of
+/// another Raw encoder, whose matches never reach back past its own start.
+/// Without new input a second flush writes nothing. Each flush may end a block
+/// early and adds at most 10 bytes. Alloc: none.
+pub fn flush_step(mut e: Encoder, mut out: Bytes) -> Step {
+    if e.finishing {
+        return finish_step(mut e, mut out)
+    }
+    let start = list.len(out)
+    while true {
+        if !write(mut e, mut out) {
+            return Step(consumed: 0, produced: list.len(out) - start, stop: NeedOutput())
+        }
+        if e.flushed {
+            break
+        }
+        if scan(mut e, true) {
+            continue
+        }
+        // A block that began before the window has a wrapped start.
+        if e.block_start != e.scan.at {
+            end_block(mut e, false)
+            continue
+        }
+        e.span_at = e.block_start
+        e.span_end = e.block_start
+        e.last = false
+        write_stored_head(mut e, 0, 0)
+        e.flushed = true
+    }
+    Step(consumed: 0, produced: list.len(out) - start, stop: Done())
+}
+
 /// Flush the final block and framing trailer. Call until the step is Done.
 /// Alloc: none.
 pub fn finish_step(mut e: Encoder, mut out: Bytes) -> Step {
@@ -2530,11 +2564,34 @@ pub fn finish_step(mut e: Encoder, mut out: Bytes) -> Step {
             break
         }
         e.finishing = true
-        if !scan(mut e) {
+        if !scan(mut e, true) {
             end_block(mut e, true)
         }
     }
     Step(consumed: 0, produced: list.len(out) - start, stop: Done())
+}
+
+/// Continue an Adler-32 over input[lo, hi). A new sum starts at 1. Ranges are
+/// checked as in list.slice. Alloc: none. Cost: O(hi-lo).
+/// Ex: `flate.adler32(1, b, 0, list.len(b))`.
+pub fn adler32(sum: u32, input: Bytes, lo: u64, hi: u64) -> u32 noalloc {
+    let part = list.slice(input, lo, hi)
+    let mut a = sum & 0xffff
+    let mut b = sum >> 16
+    adler(mut a, mut b, part, 0, list.len(part))
+    (b << 16) | a
+}
+
+/// The Adler-32 of two parts in a row, from each part's own sum and the second
+/// part's length. Alloc: none. Cost: O(1).
+pub fn adler32_combine(first: u32, second: u32, second_len: u64) -> u32 noalloc {
+    let a1: u64 = int.widen(first & 0xffff)
+    let b1: u64 = int.widen(first >> 16)
+    let a2: u64 = int.widen(second & 0xffff)
+    let b2: u64 = int.widen(second >> 16)
+    let a = (a1 + a2 + 65520) % 65521
+    let b = (b1 + b2 + second_len % 65521 * (a1 + 65520)) % 65521
+    int.narrow((b << 16) | a)
 }
 
 /// Encode exactly one stream at level 0 through 9 and append it to out.

@@ -610,6 +610,106 @@ fn encode_splits(root: Dir) -> Result[(), String] waits {
     Ok(())
 }
 
+// Compresses data[lo, hi) on its own, flushing after every width bytes too, and
+// ends with a flush or, for the last part, the final block.
+fn raw_part(
+    mut e: std.flate.Encoder,
+    level: std.flate.Level,
+    data: Bytes,
+    lo: u64,
+    hi: u64,
+    width: u64,
+    room: u64,
+    last: bool,
+) -> Bytes {
+    std.flate.reset(mut e, Raw, level)
+    let mut piece: Bytes = list.with_capacity(room)
+    let mut out: Bytes = list.new()
+    let mut at = lo
+    while true {
+        let stop = order.min(hi, at + width)
+        while at < stop {
+            list.clear(mut piece)
+            at += std.flate.encode_step(mut e, mut piece, data, at, stop).consumed
+            list.append(mut out, piece)
+        }
+        while true {
+            list.clear(mut piece)
+            let step = if last && at == hi {
+                std.flate.finish_step(mut e, mut piece)
+            } else {
+                std.flate.flush_step(mut e, mut piece)
+            }
+            list.append(mut out, piece)
+            if step.stop == Done {
+                break
+            }
+        }
+        if at == hi {
+            return take out
+        }
+    }
+    take out
+}
+
+// Parts compressed apart and joined as api/flate.md says are one stream of the
+// whole in every framing: parts are empty, tiny, longer than a block and longer
+// than the window, are flushed inside too, and leave through sinks of any size.
+@test
+fn joined_parts(root: Dir) -> Result[(), String] waits {
+    let mut data = clone(texts(root)[0])
+    list.append(mut data, noise(13, 1 << 32, 20000))
+    list.append(mut data, noise(17, 700, 70000))
+    let n = list.len(data)
+    let cuts: List[
+        List[u64],
+    ] = [[0, 0, 1, 4, 300, 300, n], [n - 60000, n - 1, n, n], [16384, 16385, 49152, 49153, n]]
+    let steps: List[(u64, u64)] = [(1 << 32, 100000), (5000, 1), (16384, 7), (777, 64)]
+    for compact in [false, true] {
+        for n_level in [0u8, 1u8, 2u8, 6u8, 9u8] {
+            let level = option.unwrap(std.flate.checked_level(n_level))
+            let mut e = new_encoder(compact, Raw, level)
+            for ends in cuts {
+                for (width, room) in steps {
+                    let mut body: Bytes = list.new()
+                    let mut adler = 1u32
+                    let mut crc = 0u32
+                    let mut lo = 0u64
+                    for i in 0 .. list.len(ends) {
+                        let hi = ends[i]
+                        let last = i + 1 == list.len(ends)
+                        list.append(
+                            mut body,
+                            raw_part(mut e, level, data, lo, hi, width, room, last),
+                        )
+                        let part = list.slice(data, lo, hi)
+                        let part_adler = std.flate.adler32(1, part, 0, hi - lo)
+                        adler = std.flate.adler32_combine(adler, part_adler, hi - lo)
+                        crc = std.crc32.combine(crc, std.crc32.hash(part), hi - lo)
+                        lo = hi
+                    }
+                    let mut zlib: Bytes = clone(b"\x78\x01")
+                    list.append(mut zlib, body)
+                    list.put_word_be(mut zlib, adler)
+                    let mut gzip: Bytes = clone(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+                    list.append(mut gzip, body)
+                    list.put_word_le(mut gzip, crc)
+                    let size: u32 = int.truncate(n)
+                    list.put_word_le(mut gzip, size)
+                    for (id, wire) in [(0u8, body), (1u8, zlib), (2u8, gzip)] {
+                        let mut plain: Bytes = list.new()
+                        if result.is_err(std.flate.decode(mut plain, framing(id), wire, n))
+                            || plain != data {
+                            fail("joined_parts")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // Matches reach back across blocks and input chunks: 64 KiB repeating one 1 KiB
 // noise period, which no 1 KiB alone compresses, packs below a tenth of its
 // size in either encoder.
