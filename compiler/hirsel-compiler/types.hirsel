@@ -2977,9 +2977,97 @@ pub fn lends_slot(tys: List[TypeRow], t: u32) -> bool {
     }
 }
 
-// Whether a field of written type `t`, in a scoped record or variant of `unit`, holds a view.
-fn holds_view(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> bool {
-    check.mentions_view(m, t)
+// Whether type `t`, written in `unit` under the type parameters `g`, names a view, itself or
+// through aliases at any depth.
+fn names_view(
+    m: source.syntax.Module,
+    unit: u32,
+    g: source.syntax.Range,
+    t: source.syntax.TypeId,
+) -> bool {
+    if check.mentions_view(m, t) {
+        return true
+    }
+    if list.is_empty(m.aliases) {
+        return false
+    }
+    let mut seen: List[u32] = ir.empty_list()
+    alias_names_view(m, unit, g, t, mut seen)
+}
+
+// The aliases in `seen` are read already, which also ends a cycle of them.
+fn alias_names_view(
+    m: source.syntax.Module,
+    unit: u32,
+    g: source.syntax.Range,
+    t: source.syntax.TypeId,
+    mut seen: List[u32],
+) -> bool {
+    let (owner, name, args) = match source.syntax.type_expr_of(m, t) {
+        source.syntax.Named(name: n, args: a) => {
+            for i in check.low(g) .. check.high(g) {
+                if check.same_name(m, m.generics[i].name, n) {
+                    return false
+                }
+            }
+            (Some(unit), n, a)
+        }
+        source.syntax.Qualified(module: q, name: n, args: a) => (named_module(m, unit, q, n), n, a),
+        source.syntax.TupleType(items: a, ..) => (None, source.syntax.NO_TOKEN, a),
+        source.syntax.UnitType(..)
+            | source.syntax.Inferred(..)
+            | source.syntax.BoundTerms(..)
+            | source.syntax.FnType(..) => return false,
+    }
+    for i in check.low(args) .. check.high(args) {
+        if alias_names_view(m, unit, g, m.type_args[i], mut seen) {
+            return true
+        }
+    }
+    let Some(u) = owner else {
+        return false
+    }
+    let Some(rows) = source.syntax.named(m, name) else {
+        return false
+    }
+    for entry in rows {
+        if entry.unit != u || entry.kind != source.syntax.ALIAS_NAME {
+            continue
+        }
+        for prev in seen {
+            if prev == entry.row {
+                return false
+            }
+        }
+        ir.push(mut seen, entry.row)
+        let def = m.aliases[int.widen(entry.row)]
+        return check.mentions_view(m, def.ty)
+            || alias_names_view(m, def.unit, def.generics, def.ty, mut seen)
+    }
+    false
+}
+
+// The unit that the path from `q` to the type name `n` names from `unit`.
+fn named_module(m: source.syntax.Module, unit: u32, q: u32, n: u32) -> Option[u32] {
+    if n == q + 2
+        && check.core_module(m, q)
+        && check.core_name(check.token_text(m, q), check.token_text(m, n)) {
+        if let Some(u) = ir.map_get(m.paths.names, ir.cat2("core.", check.token_text(m, q))) {
+            return Some(u)
+        }
+    }
+    check.unit_named(m, unit, (q, n - 2))
+}
+
+// Whether a field of written type `t`, in a scoped record or variant of `unit` with the type
+// parameters `g`, holds a view.
+fn holds_view(
+    m: source.syntax.Module,
+    unit: u32,
+    g: source.syntax.Range,
+    t: source.syntax.TypeId,
+) -> bool {
+    names_view(m, unit, g, t)
         || check.scoped_result(m, unit, t)
         || callback_field(m, unit, t)
         || t.anchor != source.syntax.NO_TOKEN && check.document_unit(m, unit)
@@ -3007,7 +3095,7 @@ pub fn has_view_field(m: source.syntax.Module, tys: List[TypeRow], t: u32) -> bo
         for j in check.low(def.variants) .. check.high(def.variants) {
             let fs = m.variants[j].fields
             for i in check.low(fs) .. check.high(fs) {
-                if holds_view(m, def.unit, m.fields[i].ty) {
+                if holds_view(m, def.unit, def.generics, m.fields[i].ty) {
                     return true
                 }
             }
@@ -3020,7 +3108,7 @@ pub fn has_view_field(m: source.syntax.Module, tys: List[TypeRow], t: u32) -> bo
     let def = m.records[int.widen(r)]
     if def.is_scoped {
         for i in check.low(def.fields) .. check.high(def.fields) {
-            if holds_view(m, def.unit, m.fields[i].ty) {
+            if holds_view(m, def.unit, def.generics, m.fields[i].ty) {
                 return true
             }
         }
@@ -3078,12 +3166,21 @@ pub fn owns(
         InlineOf(element: e, ..) => owns(m, tys, field_ty, e, depth + 1),
         RecordOf(r) if m.records[int.widen(r)].is_resource => true,
         RecordOf(r) if m.records[int.widen(r)].is_scoped => {
-            fields_own(m, tys, field_ty, m.records[int.widen(r)].fields, depth)
+            let def = m.records[int.widen(r)]
+            fields_own(m, tys, field_ty, def.unit, def.generics, def.fields, depth)
         }
         SumOf(x) if m.sums[int.widen(x)].is_scoped => {
-            let vs = m.sums[int.widen(x)].variants
-            for v in check.low(vs) .. check.high(vs) {
-                if fields_own(m, tys, field_ty, m.variants[v].fields, depth) {
+            let def = m.sums[int.widen(x)]
+            for v in check.low(def.variants) .. check.high(def.variants) {
+                if fields_own(
+                    m,
+                    tys,
+                    field_ty,
+                    def.unit,
+                    def.generics,
+                    m.variants[v].fields,
+                    depth,
+                ) {
                     return true
                 }
             }
@@ -3142,11 +3239,13 @@ fn fields_own(
     m: source.syntax.Module,
     tys: List[TypeRow],
     field_ty: List[u32],
+    unit: u32,
+    g: source.syntax.Range,
     fs: source.syntax.Range,
     depth: u64,
 ) -> bool {
     for i in check.low(fs) .. check.high(fs) {
-        if !check.mentions_view(m, m.fields[i].ty)
+        if !names_view(m, unit, g, m.fields[i].ty)
             && owns(m, tys, field_ty, field_ty[i], depth + 1) {
             return true
         }
