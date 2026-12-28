@@ -30,8 +30,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("fixtures") / "front.tar.gz"
-REVISION = "257e6f2ebf57f13cc9382f0547c49afd42058733"
-SHA256 = "53579bde1a2fb3273f9118cb1c3c57fbb71324424e0218071ee4976ea4bde53e"
+REVISION = "305a725e3ce11032b3fb71f4f109cb7f8691bb2f"
+SHA256 = "a99704cb3f7f6eb3260c62c272e364d1d369aea32c773263414c969bd40069da"
 
 
 def input_path(name):
