@@ -385,3 +385,35 @@ while a third replies. It checks each terminal by ID, joins all three and
 checks the starting byte credit after every round. Always stopping the
 first active flight left one terminal missing and the law failed with
 `Empty`. Restoring the ID match passed.
+
+## Moving the live handles into the reply
+
+The next comparison kept the preceding guest sources and kit, with the
+direct join in both arms. The plans were `5994f58f2a6c` and `cbb336f27ebd`.
+The same alternating split-worker series checked another 245,760 calls.
+No call was refused. Every paired observation used fewer instructions.
+The largest range divided by its all-process median was 0.16%.
+
+| Per checked call | 1→1 before | 1→1 after | 16→4 before | 16→4 after |
+|---|---:|---:|---:|---:|
+| Callee instruction median | 164,099 | 163,534 | 161,676 | 161,186 |
+| **Inherited instruction median** | **173,022** | **172,445** | **170,681** | **170,181** |
+| Sender copies | 15 | 13 | 15 | 13 |
+| Latest handle copies | 13 | 9 | 13 | 9 |
+| Reference increments (`share`) | 77.00 | 70.99 | 76.95 | 70.95 |
+
+The last three rows come from separate callee probes as above. The first
+two kinds of copy contribute to the third row. Preparation borrows the
+mint sender because the entry already takes an owned handle for its closure.
+The job borrows its attempt inside the step bound, so it can still read
+`entered` on failure. After the last permission check the relay moves the
+Head sender and both flags out of its control, drops its outstanding mark
+and waits for the remaining marks. The writer takes the cancellation flag
+directly. A queued Head turn still needs independent handles and may outlive
+the requester's wait.
+
+The contention law now checks the cancelled ID before issuing a second
+stop and tests a late stop between queuing and acknowledging a reply.
+Giving the writer a snapshot instead of the live flag failed the late-stop
+assertion. The restored law and both binding and mint checks passed with
+the `79d4c1f7ecd` kit plus `25c02e01cf4`.
