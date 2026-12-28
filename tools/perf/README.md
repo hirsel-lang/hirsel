@@ -57,7 +57,7 @@ program by Hirsel, `rustc` and `cc`. Each builds it five times, one job at a tim
 core, and Hirsel starts each build from an empty cache of its own.
 
 For an absolute `--out`, grant its first path component as the first `--dir`.
-For example, `/workspace/notes/hirsel-perf-snapshots/mine` requires `/workspace`.
+For example, `/data/hirsel-perf-snapshots/mine` requires `/data`.
 The miner creates `notes/…` under that grant and passes the absolute path to
 `tar`. A deeper grant puts the stage in the wrong directory. `--plan` skips staging.
 Copy `tools/perf/mine` to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
@@ -105,19 +105,24 @@ The warm restart of the deployment under test is only its recovery check.
 
 ## Dispatch and scoring
 
-A portable row gets its box when it starts: the longest waiting row goes to the emptiest box
-that accepts it. A box carries two rows, one building while the other holds
-`portable-run.lock` for its profile and measurement. A workload with `needs_idle_box` has its
-box to itself among the portable rows. A row may work for twice its `estimated_wall_s`, from
-480 s up to an hour, and is then recorded as `timed out after 1200s` (its own limit) with the
-phase it was in. Its wait for the lock does not count, and may last as long as the longest row
-of the sweep. A classic row's measurement gets twice its estimate too, from 240 s up.
+A portable row gets its box when it starts: the longest waiting row goes to the emptiest box that
+accepts it, and to the least loaded of those. The miner reads every box's one-minute load once
+before it hands out rows. A box with a load of 1 or more per CPU, or one that does not answer,
+gets a row only when every box that accepts the row is like that. Cycles count when the load that
+the runner recorded before and after the row is at most 1. A box carries two rows, one building
+while the other holds `portable-run.lock` for its profile and measurement. A workload with
+`needs_idle_box` has its box to itself among the portable rows. A row may work for twice its
+`estimated_wall_s`, from 480 s up to an hour, and is then recorded as `timed out after 1200s` (its
+own limit) with the phase it was in. Its wait for the lock does not count, and may last as long as
+the longest row of the sweep. A classic row's measurement gets twice its estimate too, from 240 s
+up.
 
 A classic row reads its sources and data from `~/.cache/hirsel-bench-peers` on its box, and no two
-boxes hold the same ones. It goes to the emptiest box that holds all of them. The miner keeps a
-copy of them in `inputs/` beside the receipts, and refreshes it when they change. When every
-holder is reserved or away, the row runs on another box from that copy. When there is no copy
-either, the row's receipt names the inputs that no available box holds.
+boxes hold the same ones. It goes to the box that holds all of them and has the least load per
+CPU, counting the rows already placed there. The miner keeps a copy of them in `inputs/` beside
+the receipts, and refreshes it when they change. When every holder is reserved or away, the row
+runs on another box from that copy. When there is no copy either, the row's receipt names the
+inputs that no available box holds.
 
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top

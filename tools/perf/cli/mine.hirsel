@@ -2139,6 +2139,46 @@ fn on_box(env: RuntimeEnv, box: String, cmd: String, seconds: u64) -> Result[Str
     exec(env, SSH, ssh_args(box, cmd), "", seconds)
 }
 
+/// The one-minute load of a box, and that load per CPU, both in thousandths.
+pub fn parse_load(raw: String) -> Option[(u64, u64)] {
+    let Some((load, cpus)) = string.split_once(string.trim(raw), " ") else {
+        return None
+    }
+    let (Ok(load), Ok(cpus)) = (int.parse_uint(load, 10), int.parse_uint(cpus, 10)) else {
+        return None
+    }
+    if cpus == 0 {
+        None
+    } else {
+        Some((load, load / cpus))
+    }
+}
+
+/// Reads the load of every box once. A box that does not answer is left out.
+fn read_loads(env: RuntimeEnv, mut machines: Map[String, Machine]) -> Map[String, u64] waits {
+    let probe =
+        #|awk -v n="$(nproc)" '{printf "%.0f %d\n",$1*1000,n}' /proc/loadavg
+    let mut boxes: List[String] = []
+    for (box, _) in machines {
+        list.push(mut boxes, clone(box))
+    }
+    let mut loads: Map[String, u64] = map.new()
+    for box in boxes {
+        let Ok(raw) = on_box(env, box, probe, 5) else {
+            continue
+        }
+        if let Some((load, per_cpu)) = parse_load(raw) {
+            if let Some(take found) = map.remove(mut machines, box) {
+                let mut m = take found
+                m.load = load
+                map.put(mut machines, clone(box), take m)
+            }
+            map.put(mut loads, clone(box), per_cpu)
+        }
+    }
+    loads
+}
+
 type Machine {
     model: String,
     topo: mine.pcore.Topology,
@@ -3380,6 +3420,8 @@ type PortableMetric {
     cycle_rounds: List[f64],
     instruction_rounds: List[f64],
     elapsed_ns: Option[u64],
+    load1: Option[u64],
+    load1_after: Option[u64],
     observations: List[model.coverage.Observation]
 }
 
@@ -3468,6 +3510,20 @@ fn portable_counter[in r](row: std.json.Json in r, field: String, prefix: String
         return None
     }
     result.ok(float.to_int(float.round(value)))
+}
+
+/// A load average that the runner recorded with a row, in thousandths.
+fn portable_load[in r](row: std.json.Json in r, field: String) -> Option[u64] {
+    let load = result.ok(std.json.f64_field(row, field))?
+    result.ok(float.to_int(float.round(load * 1000.0)))
+}
+
+fn higher(a: Option[u64], b: Option[u64]) -> Option[u64] {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(order.max(x, y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 fn portable_named[in r](row: std.json.Json in r, name: String) -> Option[u64] {
@@ -3983,6 +4039,8 @@ fn mine_portable_metrics(
                     samples: portable_metric_samples(row),
                     cycle_rounds: portable_metric_rounds(row, "cycles_per_"),
                     instruction_rounds: portable_metric_rounds(row, "instructions_per_"),
+                    load1: portable_load(row, "load1"),
+                    load1_after: portable_load(row, "load1_after"),
                     elapsed_ns: if id == "shared_table" {
                         shared_table_time(row)
                     } else {
@@ -4149,11 +4207,19 @@ pub fn portable_receipt(
     r.status = "measured"
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
+    // The runner reads the load around each row. The box's load when the row started stands in
+    // for a runner that did not.
+    let mut before: Option[u64] = None
+    let mut after: Option[u64] = None
+    for i in 0u64 .. list.len(candidates) {
+        before = higher(higher(before, candidates[i].load1), references[i].load1)
+        after = higher(higher(after, candidates[i].load1_after), references[i].load1_after)
+    }
     let timing = evaluate_interleaved_window(
         w.id,
         cpu,
-        load,
-        None,
+        option.unwrap_or(before, load),
+        after,
         rounds,
         DEFAULT_MAX_MAD,
         DEFAULT_MAX_LOAD_MILLI,
@@ -4805,11 +4871,14 @@ pub fn accepts(inputs: List[String], w: mine.manifest.Workload, compare: bool) -
     true
 }
 
-/// A box that answered, the inputs it holds and the cores that classic rows have on it.
+/// A box that answered, the inputs it holds, the CPUs that classic rows have on it, its one-minute
+/// load in thousandths and its CPUs.
 pub type OpenBox {
     name: String,
     inputs: List[String],
     taken: u64,
+    load: u64,
+    cpus: u64,
 }
 
 /// Where a classic row runs: a box that holds its inputs, one that gets the kept copy, or none.
@@ -4821,22 +4890,19 @@ fn emptiest(
     fits: scoped fn(OpenBox) -> bool,
 ) -> Option[String] {
     let mut best: Option[String] = None
-    let mut fewest = int.U64_MAX
+    let mut least = int.U64_MAX
     for b in boxes {
-        let weight = if b.name == first {
-            b.taken
-        } else {
-            b.taken + 1
-        }
-        if fits(b) && weight < fewest {
-            fewest = weight
+        let load = (b.load + b.taken * 1000) / order.max(b.cpus, 1)
+        if fits(b) && (load < least || load == least && b.name == first) {
+            least = load
             best = Some(clone(b.name))
         }
     }
     best
 }
 
-/// Places a classic row, on the planned box `first` when it is as empty as the others. `kept`
+/// Places a classic row on the box with the least load per CPU once the rows it was given run, and
+/// on the planned box `first` when that ties. `kept`
 /// says whether the miner has a copy of the row's inputs.
 pub fn place(
     w: mine.manifest.Workload,
@@ -4984,7 +5050,13 @@ fn sweep(
                 }
                 list.push(
                     mut boxes,
-                    OpenBox(name: clone(box), inputs: clone(m.inputs), taken: taken),
+                    OpenBox(
+                        name: clone(box),
+                        inputs: clone(m.inputs),
+                        taken: taken,
+                        load: m.load,
+                        cpus: list.len(m.topo.cores),
+                    ),
                 )
             }
         }
@@ -5086,7 +5158,12 @@ fn sweep(
             list.push(mut row.diagnostics, "no unreserved box can run it")
             save_row(d, mut rows, take row)?
         }
-        while let Some(next) = mine.fanout.start_next(mut queue) {
+        let loads: Map[String, u64] = if list.is_empty(queue.waiting) {
+            map.new()
+        } else {
+            read_loads(env, mut machines)
+        }
+        while let Some(next) = mine.fanout.start_next(mut queue, loads) {
             let Some(m) = map.get(machines, next.host) else {
                 return Error(Unavailable("no topology for \(next.host)"))
             }
