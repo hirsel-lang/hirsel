@@ -2691,7 +2691,12 @@ pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
     take out
 }
 
-type DeltaProof = WrittenProof(FnDiscovery) | HelperProof(LoweringKey, HelperDiscovery) | Unproven
+type DeltaProof =
+    WrittenProof(FnDiscovery)
+    | HelperProof(LoweringKey, HelperDiscovery)
+    // One callback variant, with the digest of the convention that it was lowered for.
+    | VariantProof((u8, u32), Digest, FnDiscovery)
+    | Unproven
 
 type DeltaBody {
     body: ir.Body,
@@ -2781,6 +2786,44 @@ fn around_edits(inputs: Inputs, edited: List[u64]) -> List[u64] {
     take all
 }
 
+// Adds the callback variants of `owner` that hold a body of `edited` to `out`. None if one of
+// them is no longer in the program, since nothing lowers its proof again.
+fn add_variants(
+    facts: SavedFacts,
+    plan: LoweringPlanSummary,
+    helpers: List[(u8, u32)],
+    n: u64,
+    owner: u64,
+    edited: List[u64],
+    mut out: List[u64],
+) -> Option[()] {
+    let mut holders: Map[(u8, u32), bool] = map.new()
+    for (helper, row) in facts.callbacks {
+        if int.widen::[u32, u64](helper.1) != owner {
+            continue
+        }
+        let proof = unpack_discovery(facts, row.1)?
+        for read in proof.outside {
+            if read.kind == lower.EMBEDDED && list.contains(edited, int.widen(read.slot)) {
+                ir.map_insert(mut holders, helper, true)
+            }
+        }
+    }
+    for row in plan.order {
+        let i: u64 = int.widen(row.id)
+        if i >= n && i - n < list.len(helpers) {
+            if let Some(_) = ir.map_remove(mut holders, helpers[i - n]) {
+                ir.push(mut out, i)
+            }
+        }
+    }
+    if map.is_empty(holders) {
+        Some(())
+    } else {
+        None
+    }
+}
+
 fn prepare_delta_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2791,7 +2834,18 @@ fn prepare_delta_body(
     mut p: lower.Program,
     mut idx: check.LoweringIndex,
 ) -> Option[DeltaBody] {
-    let mut proof = delta_proof(inputs, i)?
+    let n = list.len(c.signatures)
+    let variant = if i < n {
+        None
+    } else {
+        Some(p.helpers[i - n])
+    }
+    let (mut proof, owner) = if let Some(helper) = variant {
+        let (_, raw) = view map.get(inputs.facts.callbacks, helper)?
+        (unpack_discovery(inputs.facts, raw)?, int.widen::[u32, u64](helper.1))
+    } else {
+        (delta_proof(inputs, i)?, i)
+    }
     let id: u32 = ir.narrow(i)
     if !slot_matches(proof.pinned_slot, id) {
         return None
@@ -2818,7 +2872,7 @@ fn prepare_delta_body(
     proof.edges = take edges
     proof.callees = save_refs(m, c, p, mut idx, callees)?
     proof.fingerprint = fingerprint
-    let (mode, key) = compute_own_key(m, c, p, mut idx, i)?
+    let (mode, key) = compute_own_key(m, c, p, mut idx, owner)?
     proof.own_mode = mode
     proof.own_key = key
     if proof.pool_digest != None {
@@ -2841,7 +2895,11 @@ fn prepare_delta_body(
         first: first,
         asked: asked,
         moved: moved,
-        proof: WrittenProof(take proof),
+        proof: if let Some(helper) = variant {
+            VariantProof(helper, convention_digest(p, owner), take proof)
+        } else {
+            WrittenProof(take proof)
+        },
     ))
 }
 
@@ -3415,6 +3473,7 @@ fn delta_columns(
     if !list.is_empty(embeds) && s.inputs.carry && !list.is_empty(facts.backing) {
         return None
     }
+    let n = list.len(c.signatures)
     // The checker can reach functions that the executable never emits. Such
     // a function has no member proof. Still validate its plan row above and
     // rebuild any member that embedded it.
@@ -3428,14 +3487,21 @@ fn delta_columns(
     }
     let mut replayed: List[u64] = []
     for i in with_embedders(facts, changed) {
-        if i < list.len(coded) && coded[i] {
-            if !list.contains(changed, i) && map.contains(p.callbacks, ir.narrow(i)) {
-                return None
-            }
+        let written = i < list.len(coded) && coded[i]
+        if written {
             ir.push(mut replayed, i)
-        } else if !list.contains(changed, i) {
+        }
+        if list.contains(changed, i) {
+            continue
+        }
+        if map.contains(p.callbacks, ir.narrow(i)) {
+            add_variants(facts, plan, p.helpers, n, i, changed, mut replayed)?
+        } else if !written {
             return None
         }
+    }
+    if list.len(replayed) > MOST_REPLAYED {
+        return None
     }
     if !list.is_empty(plan.observed) {
         let mut marks = check.type_marks(c)
@@ -3450,7 +3516,6 @@ fn delta_columns(
         }
         let current_pool = check.statics_pool_digest(c, mut idx)
         for id in plan.observed {
-            let n = list.len(c.signatures)
             let mut i: u64 = int.widen(id)
             let pool = if i < n {
                 if let Some(proof) = view s.inputs.fn_proofs[i] {
@@ -3491,17 +3556,18 @@ fn delta_columns(
             }
             if let Some(expected) = pool {
                 if current_pool != expected {
-                    if int.widen::[u32, u64](id) >= n || check.left_unread(m, c, i) {
+                    if check.left_unread(m, c, i) {
                         return None
                     }
+                    let body: u64 = int.widen(id)
                     // A revised constant pool can leave the machine code identical.
                     // Refresh the observer's proof even when the edited function
                     // itself has no emitted member.
-                    if !list.contains(replayed, i) {
+                    if !list.contains(replayed, body) {
                         if list.len(replayed) >= MOST_REPLAYED || map.contains(p.callbacks, id) {
                             return None
                         }
-                        list.push(mut replayed, i)
+                        list.push(mut replayed, body)
                     }
                 }
             }
@@ -3557,7 +3623,6 @@ fn delta_columns(
         ir.fill(mut placed_stops, list.len(c.signatures), false)
     }
     let mut breaks: List[u64] = []
-    let n = list.len(c.signatures)
     for k in 0u64 .. list.len(plan.order) {
         if !list.is_empty(seen) {
             let slot: u64 = int.widen(plan.image[k])
@@ -4094,7 +4159,8 @@ fn compile_delta(
                 record_reused_sample(mut batch, m, n, p, id)
                 take found
             } else {
-                let why = if int.widen::[u32, u64](id) < n {
+                let why = if int.widen::[u32, u64](id) < n
+                    || lower.is_callback_variant(p.helpers[int.widen(id) - n].0) {
                     OwnInputChanged
                 } else {
                     New
@@ -4178,6 +4244,11 @@ fn compile_delta(
             WrittenProof(take own) => advance_delta(mut batch.next, i, take own),
             HelperProof(take key, take own) => {
                 ir.map_insert(mut batch.next.proofs, take key, take own)
+            }
+            VariantProof(helper, convention, take own) => {
+                let mut raw: Bytes = []
+                pack_discovery(mut raw, own)
+                ir.map_insert(mut batch.next.facts.callbacks, helper, (convention, take raw))
             }
             Unproven => {}
         }
