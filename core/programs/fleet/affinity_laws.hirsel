@@ -618,6 +618,178 @@ fn fleet_moves_an_app_and_its_created_places_together_or_not_at_all(
     move_done(take cl)
 }
 
+fn expect_places_block(mut cl: MoveCluster, words: String) waits {
+    let DrainAccepted(receipt, first) = operator_ask(mut cl, DrainNode(1)) else {
+        fail("the drain was not accepted")
+    }
+    let mut named = false
+    for p in first.places {
+        if p.place == 1 && p.waiting == Some(clone(words)) {
+            named = true
+        }
+    }
+    if !named {
+        fail("fleet drain omitted the App's Places refusal")
+    }
+    let clock = cl.clock
+    let random = cl.random
+    let start = host.mono_ns(clock)
+    loop {
+        move_step(mut cl, clock, random)
+        let DrainRecorded(status) = operator_ask(mut cl, DrainRecord(receipt)) else {
+            fail("the blocked drain lost its receipt")
+        }
+        if status.blocked {
+            break
+        }
+        check_time(clock, start, "the drain did not report its Places refusal")
+    }
+    let FleetRecord(_, _, nodes, _, _, _) = operator_ask(mut cl, FleetStatus) else {
+        fail("the controller did not report the blocked drain")
+    }
+    for node in nodes {
+        if node.node == 1 {
+            assert(node.blocked && node.held == 3 && list.len(node.places) == 3)
+            for p in node.places {
+                assert(p.disposition == OnNode && p.waiting == Some(clone(words)))
+            }
+            return
+        }
+    }
+    fail("fleet status omitted the draining host")
+}
+
+@test
+fn fleet_affinity_drain_waits_for_the_last_created_place(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster_offering(network, clock, random, tasks, 3)
+    let key = app_with_created_places(mut cl, clock, random)
+    let unit: List[u64] = [1, KID_A_PLACE, KID_B_PLACE]
+    for count in [2u64, 1u64] {
+        report_places(mut cl, key, Kept([7u8; 32], count))
+        let DeployRefused(
+            PlacesBehind(behind),
+        ) = operator_ask(mut cl, MoveUnit(clone(unit), 2)) else {
+            fail("a planned move did not name the created Places still on the old image")
+        }
+        assert(behind == count)
+        let words = if count == 1 {
+            "1 created Place still runs the earlier version. Finish the rollout or roll it back before draining."
+        } else {
+            "2 created Places still run the earlier version. Finish the rollout or roll it back before draining."
+        }
+        expect_places_block(mut cl, words)
+    }
+    report_places(mut cl, key, Kept([7u8; 32], 0))
+    for place in unit {
+        wait_settled_on(mut cl, clock, random, place, 2)
+    }
+    assert(drain_of(cl, 1).completed)
+    move_done(take cl)
+}
+
+@test
+fn fleet_affinity_recovers_a_dead_holders_unit_once(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let unit: List[u64] = [1, KID_A_PLACE, KID_B_PLACE]
+    for refused in [false, true] {
+        let mut cl = move_cluster_offering(network, clock, random, tasks, 2)
+        let key = app_with_created_places(mut cl, clock, random)
+        cl.control.founder = Some((OWN_CATALOG, 3 * 4096))
+        cl.pump_moves = false
+        let UnitMoved(_) = operator_ask(mut cl, MoveUnit(clone(unit), 0)) else {
+            fail("fixture: the primary permits were not issued")
+        }
+        report_places(mut cl, key, Kept([7u8; 32], 2))
+        if refused {
+            report_places(mut cl, key, TooLarge)
+            let generation = stored_place(cl).kernel.open_permits[0].generation
+            result
+                .unwrap(live.move_refused(
+                mut cl.control,
+                mut cl.db,
+                cl.root.hub,
+                1,
+                0,
+                OWN_CATALOG,
+                generation,
+                "refused",
+            ))
+        } else {
+            cl.control.founder = None
+        }
+        result.unwrap(host_links.shutdown(mut cl.b.hub, mut cl.b.socket, clock))
+        cl.offline1 = true
+        let start = host.mono_ns(clock)
+        while host_links.connected(cl.root.hub, 1) && host_links.health(cl.root.hub, 1) == Healthy {
+            move_step(mut cl, clock, random)
+            check_time(clock, start, "the controller did not lose host 1")
+        }
+        cl.pump_moves = true
+        controller_steps(mut cl, clock)
+        if drain_of(cl, 2).incoming_permits != 0 {
+            fail("recovery put the App and its two Places on a host with only two slots")
+        }
+        for place in unit {
+            let Some(Hot(active)) = map.get(cl.control.places, place) else {
+                fail("missing moving Place")
+            }
+            let Some(sent) = view active.delivery else {
+                fail("missing moving order")
+            }
+            if map.len(sent.move_sigs) != 0 {
+                fail("the controller sent a member of the unit to a host that could not take it")
+            }
+        }
+        cl.w2.metadata_bytes = 3 * 4096
+        let began = host.mono_ns(clock)
+        while drain_of(cl, 2).incoming_permits == 0 {
+            move_step(mut cl, clock, random)
+            check_time(
+                clock,
+                began,
+                "no common recovery host was chosen for the App and its two Places",
+            )
+        }
+        if drain_of(cl, 2).incoming_permits != 3 {
+            fail("only part of the unit got a recovery permit")
+        }
+        let chosen = drain_of(cl, 2).places
+        reopen_controller(mut cl, random)
+        let after = drain_of(cl, 2)
+        assert(after.incoming_permits == 3)
+        for i in 0u64 .. 3 {
+            let MovingIn(before) = chosen[i].disposition else {
+                fail("missing recovery permit")
+            }
+            let MovingIn(now) = after.places[i].disposition else {
+                fail("restart lost a permit")
+            }
+            assert(
+                chosen[i].place == after.places[i].place
+                    && before.attempt == now.attempt
+                    && now.target == 2,
+            )
+        }
+        for place in unit {
+            wait_settled_on(mut cl, clock, random, place, 2)
+            assert(routed(cl, place) == (2, 2))
+            assert(option.unwrap(live.holding(cl.w2, place)).epoch == 2)
+        }
+        assert(drain_of(cl, 2).held == 3 && drain_of(cl, 2).incoming_permits == 0)
+        move_done(take cl)?
+    }
+    Ok(())
+}
+
 fn forget_start(mut cl: MoveCluster, birth: String) waits {
     let ran = store.run(
         mut cl.db,
@@ -638,6 +810,10 @@ fn forget_start(mut cl: MoveCluster, birth: String) waits {
 fn leave_behind(mut cl: MoveCluster, clock: Clock, random: Random, place: u64) waits {
     law_seat(mut cl, place, 1, 6)
     reopen_controller(mut cl, random)
+    await_move_reports(mut cl, clock, random)
+}
+
+fn await_move_reports(mut cl: MoveCluster, clock: Clock, random: Random) waits {
     let start = host.mono_ns(clock)
     while !map.contains(cl.control.witness, 1) || !map.contains(cl.control.witness, 2) {
         move_step(mut cl, clock, random)

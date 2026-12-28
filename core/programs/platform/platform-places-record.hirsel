@@ -33,6 +33,7 @@ type RecordStep: send =
     | RecordWaiting(u64)
     | RecordUploading(NamedRecord, launcher.Attempt, u64)
     | RecordAsking(NamedRecord)
+    | ReportingSize(u64)
 
 /// `changed` numbers the changes to an App's Places. Creations wait until `covered` reaches
 /// `needed`. `kept` is what the controller confirmed for `seat`, the Place and its generation.
@@ -96,7 +97,7 @@ fn note_places(mut h: Host, root: String, urgent: bool) {
         RecordWaiting(due) if at < due => {
             held.step = RecordWaiting(at)
         },
-        RecordWaiting(_) | RecordUploading(..) | RecordAsking(_) => (),
+        RecordWaiting(_) | RecordUploading(..) | RecordAsking(_) | ReportingSize(_) => (),
     }
     map.insert(mut h.fleet_places.records, string.from(root), take held)
 }
@@ -317,7 +318,7 @@ fn name_record(
     root: String,
     generation: u64,
     mut held: RecordedPlaces,
-    named: NamedRecord,
+    named: Option[NamedRecord],
 ) {
     let operation = fresh_operation(h)
     let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
@@ -325,12 +326,37 @@ fn name_record(
         mut h,
         PlacesId(root: string.from(root), generation, param: ""),
         operation,
-        KeepPlaces(named.digest, named.behind),
+        KeepPlaces(
+            match named {
+                Some(record) => Kept(record.digest, record.behind),
+                None => TooLarge,
+            },
+        ),
         KeepRecord(string.from(root)),
         None,
         deadline,
     )
-    held.step = RecordAsking(clone(named))
+    held.step = match named {
+        Some(record) => RecordAsking(clone(record)),
+        None => ReportingSize(held.changed),
+    }
+}
+
+fn report_oversize(
+    mut h: Host,
+    root: String,
+    generation: u64,
+    mut held: RecordedPlaces,
+    size: u64,
+) -> bool {
+    if size <= launcher.MAX_FRAME - 4096u64 {
+        return false
+    }
+    // Creations continue, but the next upload must be named even if its digest repeats.
+    held.needed = held.covered
+    held.kept = None
+    name_record(mut h, root, generation, mut held, None)
+    true
 }
 
 /// Builds the record of one App and takes it as far as it goes in this turn. `false` when this host
@@ -351,10 +377,7 @@ fn record_step(
         held.kept = None
         held.uploaded = None
     }
-    if list.len(drafted.raw) + 4096u64 > launcher.MAX_FRAME {
-        // The App still creates Places. It is not on record for a move.
-        held.needed = held.covered
-        held.step = RecordIdle
+    if report_oversize(mut h, root, drafted.generation, mut held, list.len(drafted.raw)) {
         return Ok(true)
     }
     let named = NamedRecord(
@@ -367,7 +390,7 @@ fn record_step(
         return Ok(true)
     }
     if held.uploaded == Some(named.digest) {
-        name_record(mut h, root, drafted.generation, mut held, named)
+        name_record(mut h, root, drafted.generation, mut held, Some(named))
         return Ok(true)
     }
     let attempt = record_attempt(mut h)?
@@ -396,7 +419,7 @@ fn recorded_roots(h: Host) -> Result[List[String], Refused] waits {
 /// When this step is due without an answer from outside.
 fn record_due(step: RecordStep) -> Option[u64] {
     match step {
-        RecordIdle | RecordAsking(_) => None,
+        RecordIdle | RecordAsking(_) | ReportingSize(_) => None,
         RecordWaiting(at) => Some(at),
         RecordUploading(_, _, deadline) => Some(deadline),
     }
@@ -467,7 +490,7 @@ fn places_published(
         } else {
             held.uploaded = Some(named.digest)
             match group_row(h, root) {
-                Ok(Some(g)) => name_record(mut h, root, g.generation, mut held, named),
+                Ok(Some(g)) => name_record(mut h, root, g.generation, mut held, Some(named)),
                 Ok(None) | Error(_) => look_again(mut held, now),
             }
         }
@@ -483,7 +506,15 @@ fn record_named(mut h: Host, root: String, kept: bool) {
     }
     let mut held = take found
     let now = h.observed_mono_ns
-    if let RecordAsking(take named) = clone(held.step) {
+    if let ReportingSize(change) = held.step {
+        if !kept {
+            look_again(mut held, now)
+        } else if change < held.changed {
+            held.step = RecordWaiting(now)
+        } else {
+            held.step = RecordIdle
+        }
+    } else if let RecordAsking(take named) = clone(held.step) {
         if kept {
             record_covered(mut held, named, now)
         } else {

@@ -457,6 +457,111 @@ pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64]
     Ok(take unit)
 }
 
+/// A refusal of the App also rules out sending a birth to that host. Keep the primary
+/// permit as evidence of a possible earlier claim, but only dispatch the common recovery.
+fn withhold_unit_primary(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+) -> Result[bool, MoveError] waits {
+    let recovering = list.len(row.kernel.open_permits) > 1
+    if list.is_empty(row.kernel.open_permits)
+        || (!recovering && holder_answers(c, hub, row.kernel.incumbent_node)) {
+        return Ok(false)
+    }
+    let unit = hard_unit_places(c, db, row.kernel.place_id)?
+    if list.len(unit) <= 1 {
+        return Ok(false)
+    }
+    if recovering {
+        return Ok(true)
+    }
+    let primary = row.kernel.open_permits[0]
+    for place in unit {
+        if let Some(partner) = live_place_row(c, db, place)? {
+            if permit_refused(c, hub, partner, primary) {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The primary already reserves every member on its target. A replacement needs room for
+/// all of them, including the ones whose permits were not themselves refused.
+fn lost_unit_target(
+    c: Control,
+    hub: host_links.HostLinks,
+    db: store.Db,
+    unit: List[u64],
+    source: u64,
+) -> Result[Option[u64], MoveError] waits {
+    let Some(first) = live_place_row(c, db, unit[0])? else {
+        return Ok(None)
+    }
+    let refusals = unit_refusals(c, db, unit)?
+    let mut moving: List[u64] = list.new()
+    let mut settled: Option[u64] = None
+    let mut primary: Option[u64] = None
+    for place in unit {
+        let Some(row) = live_place_row(c, db, place)? else {
+            return Ok(None)
+        }
+        if list.len(row.kernel.open_permits) == 0 {
+            let at = row.kernel.incumbent_node
+            if at == source || (settled != None && settled != Some(at)) {
+                return Ok(None)
+            }
+            settled = Some(at)
+            continue
+        }
+        let target = row.kernel.open_permits[0].target_node
+        if row.kernel.incumbent_node != source
+            || list.len(row.kernel.open_permits) != 1
+            || (primary != None && primary != Some(target)) {
+            return Ok(None)
+        }
+        primary = Some(target)
+        list.push(mut moving, place)
+    }
+    let Some((demand, cores)) = unit_demand_for(c, db, moving)? else {
+        return Ok(None)
+    }
+    if let Some(target) = primary {
+        if reachable(hub, target) && (settled == None || settled == primary) {
+            if let Some(seen) = fresh_witness(c, hub, target) {
+                if !refused_by(refusals, target, seen.incarnation)
+                    && node_net_eligible_charged(c, target, seen.net, demand)
+                    && option
+                        .is_some(move_room(
+                        c,
+                        seen,
+                        platform.operator.default_net_allowances(),
+                        0,
+                        0,
+                    )) {
+                    return Ok(Some(target))
+                }
+            }
+        }
+    }
+    if let Some(target) = settled {
+        let Some(seen) = fresh_witness(c, hub, target) else {
+            return Ok(None)
+        }
+        if primary != Some(target)
+            && reachable(hub, target)
+            && !refused_by(refusals, target, seen.incarnation)
+            && node_net_eligible(c, target, seen.net, demand)
+            && option.is_some(move_room(c, seen, demand, cores, list.len(moving))) {
+            return Ok(Some(target))
+        }
+        return Ok(None)
+    }
+    Ok(destination_for_unit(c, hub, source, first.room, list.len(moving), demand, cores, refusals))
+}
+
 fn affinity_recovery_target(
     c: Control,
     hub: host_links.HostLinks,
@@ -466,6 +571,10 @@ fn affinity_recovery_target(
     let primary = row.kernel.open_permits[0]
     let source = row.kernel.incumbent_node
     let demand = effective_net_allowances(row.net_allowances)
+    let unit = hard_unit_places(c, db, row.kernel.place_id)?
+    if list.len(unit) > 1 && !holder_answers(c, hub, source) {
+        return lost_unit_target(c, hub, db, unit, source)
+    }
     if reachable(hub, primary.target_node) {
         let Some(member) = host_links.member(hub, primary.target_node) else {
             return Ok(None)
@@ -480,7 +589,6 @@ fn affinity_recovery_target(
         }
         return Ok(None)
     }
-    let unit = hard_unit_places(c, db, row.kernel.place_id)?
     if list.len(unit) > 1u64 {
         if eligible(c, hub, source) {
             if let Some(seen) = fresh_witness(c, hub, source) {
@@ -633,6 +741,29 @@ fn unit_away(
     Ok(take away)
 }
 
+fn check_places_move(
+    c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+) -> Result[(), MoveError] waits {
+    if !holder_answers(c, hub, row.kernel.incumbent_node) || birth_namespace(row) != None {
+        return Ok(())
+    }
+    let place = row.kernel.place_id
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    if let Some(()) = store.get(reader, snap, c.tables.places_too_large, place) ?=> |_| Storage {
+        return Error(PlacesTooLarge)
+    }
+    if let Some(record) = store.get(reader, snap, c.tables.places_records, place) ?=> |_| Storage {
+        if record.behind > 0 {
+            return Error(PlacesBehind(record.behind))
+        }
+    }
+    Ok(())
+}
+
 fn start_missing_words(place: u64) -> String {
     "nothing says what the created Place \(place) starts from; remove it and create it again"
 }
@@ -712,6 +843,7 @@ fn prepare_co_move(
         if map.contains(c.upgrades, p) {
             return Error(UpgradeOpen)
         }
+        check_places_move(c, db, hub, row)?
         check_move_affinity(c, db, p, row, target, co_moving)?
         check_birth_start(c, db, row)?
         let Some(
@@ -825,8 +957,58 @@ const NO_HOST_WORDS: String = "no other host can take it now"
 /// Keeps why the Places of a draining unit have not started to move, for the drain's status.
 fn note_drain_wait(mut c: Control, unit: List[u64], why: String) {
     for place in unit {
-        map.insert(mut c.drain_waits, place, clone(why))
+        map.insert(mut c.drain_waits, place, DrainWait(words: clone(why), blocked: false))
     }
+}
+
+fn drain_blocked(c: Control, place: u64) -> bool {
+    match map.get(c.drain_waits, place) {
+        Some(wait) => wait.blocked,
+        None => false,
+    }
+}
+
+fn note_places_block(mut c: Control, unit: List[u64], words: String) {
+    for place in unit {
+        map.insert(mut c.drain_waits, place, DrainWait(words: clone(words), blocked: true))
+    }
+}
+
+/// A drain without --wait returns before the first scheduler pass, even for cold Apps.
+fn report_places_blocks(
+    mut c: Control,
+    d: Deliveries,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    node: u64,
+) -> Result[(), MoveError] waits {
+    if !holder_answers(c, hub, node) {
+        return Ok(())
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut blocked: Map[u64, String] = map.new()
+    let mut records = store.scan(reader, snap, c.tables.places_records, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, record)) = store.next(reader, mut records) ?=> |_| Storage {
+        if record.behind > 0 {
+            map.insert(mut blocked, place, places_behind_words(record.behind))
+        }
+    }
+    let mut large = store.scan(reader, snap, c.tables.places_too_large, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, _)) = store.next(reader, mut large) ?=> |_| Storage {
+        map.insert(mut blocked, place, PLACES_TOO_LARGE)
+    }
+    for (place, why) in blocked {
+        if let Some(row) = live_place_row(c, db, place)? {
+            if row.kernel.incumbent_node == node && list.len(row.kernel.open_permits) == 0 {
+                let _ = load_place(mut c, d, db, place)?
+                note_places_block(mut c, [place], why)
+            }
+        }
+    }
+    Ok(())
 }
 
 fn note_drain_start(
@@ -844,6 +1026,14 @@ fn note_drain_start(
         Some(why) => {
             if let Storage = why {
                 return Error(Storage)
+            }
+            if let PlacesBehind(behind) = why {
+                note_places_block(mut c, unit, places_behind_words(behind))
+                return Ok(())
+            }
+            if let PlacesTooLarge = why {
+                note_places_block(mut c, unit, PLACES_TOO_LARGE)
+                return Ok(())
             }
             if let SlotsShort(missing) = why {
                 note_drain_wait(mut c, unit, slots_words(target, missing, list.len(unit)))
@@ -953,6 +1143,12 @@ fn drain_prepared(
     target: u64,
 ) -> Result[bool, MoveError] waits {
     for p in moving {
+        if let Some(row) = live_place_row(c, db, p)? {
+            if let Error(why) = check_places_move(c, db, hub, row) {
+                note_drain_start(mut c, moving, target, Some(why))?
+                return Ok(false)
+            }
+        }
         if let Some(open) = map.get(c.upgrades, p) {
             let node = open.order.node
             note_drain_wait(mut c, moving, "node \(node) is installing a new release of the App")
@@ -1035,6 +1231,10 @@ fn drain_start_step(
             }
         }
         let unit = hard_unit_places(c, db, place)?
+        if let Error(why) = check_places_move(c, db, hub, row) {
+            note_drain_start(mut c, unit, m.node, Some(why))?
+            continue
+        }
         if list.len(unit) > 1u64 {
             let Some((unit_demand, cores)) = unit_demand_for(c, db, clone(unit))? else {
                 continue
