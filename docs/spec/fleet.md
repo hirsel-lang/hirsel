@@ -3110,7 +3110,8 @@ after the last one it committed and no restart pattern starves the tail. The cur
 commits in the same transaction as the pass's entry updates, never once per LIST. When
 the ceiling stretches a round of the settled entries past `tombstone_sweep_period_ms`,
 the controller reports the stretched round as owed beside the period. It does not cap
-or refuse. The permanent cost is one head per removed Bucket Place.
+or refuse. An entry recorded under other bucket coordinates than the controller's is
+not swept. The controller reports it as a failed sweep and tries it again a period later. The permanent cost is one head per removed Bucket Place.
 
 #### Retiring a registered Place
 
