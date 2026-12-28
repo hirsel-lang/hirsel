@@ -538,6 +538,10 @@ explicit choices.
 * `ByHub(name)` opts into a decision from the manager's `runner.place_entry`
   with the surface's name. List the entry in the startup plan's `calls` with
   `runner.triggers.place_entry` and supply the `call` mint in `StartupLive`.
+  The handler receives `G`, a `store.Reader` and `store.Snapshot` for the
+  manager's Store, the stamped `places.PlaceKey` and `take runner.FrontConsult`.
+  It can read the manager's rows at the post-mint permission check. Return
+  an error if a read fails.
   Each `runner.FrontConsult` must receive a `runner.WireDecision` whose
   instance and rights match a live `places.grant` for that publication.
   The host asks again after wake with the same credential, and during use

@@ -8,6 +8,8 @@ fn call_law_birth(fill: u8) -> String {
 
 fn call_law_identity(
     _g: (),
+    _reader: store.Reader,
+    _snap: store.Snapshot,
     _caller: places.PlaceKey,
     take value: u8,
 ) -> Result[u32, Capacity] waits {
@@ -20,6 +22,8 @@ fn call_law_identity(
 // its own birth stays in the body until its call is cancelled.
 fn call_law_echo(
     grant: Sender[String],
+    _reader: store.Reader,
+    _snap: store.Snapshot,
     caller: places.PlaceKey,
     take claim: places.PlaceKey,
 ) -> Result[String, Capacity] waits {
@@ -34,6 +38,8 @@ fn call_law_echo(
 
 fn call_law_consult(
     grant: Sender[String],
+    _reader: store.Reader,
+    _snap: store.Snapshot,
     caller: places.PlaceKey,
     take _consult: FrontConsult,
 ) -> Result[WireDecision, Capacity] waits {
@@ -268,7 +274,13 @@ fn place_call_class_follows_the_binding(
 // The Head's check after the mint is the last one before the body runs: a Head that closed
 // in between refuses the call and the body never starts.
 @test
-fn place_call_rechecks_the_head_after_its_mint(tasks: Tasks, c: Clock) waits {
+fn place_call_rechecks_the_head_after_its_mint(tasks: Tasks, c: Clock, r: Random) waits {
+    let db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let mut reg = call_law_registry()
     let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
     let drain = call_law_drain(c, tasks, to, standalone_fields(launch_env()))
@@ -293,7 +305,7 @@ fn place_call_rechecks_the_head_after_its_mint(tasks: Tasks, c: Clock) waits {
     let Ok(CallPermission(take op)) = channel.receive(inbox) else {
         fail("the body started without the Head's permission")
     }
-    let verdict = check_call_control(reg, drain, true, op.control, op.entering)
+    let verdict = check_call_control(db, reg, drain, true, op.control, op.entering)
     let _ = channel.send(op.answer, take verdict)
     let Ok(Error(Unavailable)) = task.join(take running) else {
         fail("a closed Head let the body run")
@@ -301,6 +313,7 @@ fn place_call_rechecks_the_head_after_its_mint(tasks: Tasks, c: Clock) waits {
     let entered: bool = latest.read(ctrl.entered)
     assert(!entered && result.is_err(channel.try_receive(observer)))
     stop_grants(Some(take active))
+    result.unwrap(store.close(take db))
 }
 
 fn call_law_answer(mut input: ReadHalf, c: Clock, expected: HubTicket) -> Bytes waits {
@@ -665,6 +678,7 @@ fn places_law_fields() -> ServingFields {
 }
 
 fn admit_law_call(
+    db: store.Db,
     tasks: Tasks,
     c: Clock,
     mut intake: CallIntake,
@@ -712,12 +726,12 @@ fn admit_law_call(
         fail("missing entry check")
     }
     assert(op.entering)
-    let permit = check_call_control(reg, drain, false, op.control, op.entering)
+    let permit = check_call_control(db, reg, drain, false, op.control, op.entering)
     result.unwrap(channel.send(op.answer, take permit))
     assert(result.unwrap(channel.receive_until(seen, until)) == birth)
 }
 
-fn contended_call_round(tasks: Tasks, c: Clock, first: u64) waits {
+fn contended_call_round(db: store.Db, tasks: Tasks, c: Clock, first: u64) waits {
     let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8)
     let (out, refused): (Sender[HostOut], Receiver[HostOut]) = channel.new(4)
     let relay = charged_task(option.unwrap(call_relay_allowance(524288u64)))
@@ -747,6 +761,7 @@ fn contended_call_round(tasks: Tasks, c: Clock, first: u64) waits {
             clone(callers[i])
         }
         admit_law_call(
+            db,
             tasks,
             c,
             mut intake,
@@ -772,7 +787,7 @@ fn contended_call_round(tasks: Tasks, c: Clock, first: u64) waits {
         let cancelled: bool = latest.read(flight.cancelled)
         assert(cancelled == (flight.id == Called(first + 1u64)))
     }
-    let permit = check_call_control(reg, drain, false, finish.control, finish.entering)
+    let permit = check_call_control(db, reg, drain, false, finish.control, finish.entering)
     result.unwrap(channel.send(finish.answer, take permit))
     drop(take finish)
     cancel_call(intake, Called(first))
@@ -821,10 +836,153 @@ fn contended_call_round(tasks: Tasks, c: Clock, first: u64) waits {
 }
 
 @test
-fn place_call_settles_each_attempt_once(tasks: Tasks, c: Clock) waits {
+fn place_call_settles_each_attempt_once(tasks: Tasks, c: Clock, r: Random) waits {
+    let db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
     let free = place_charge_free()
     for i in 0u64 .. 4u64 {
-        contended_call_round(tasks, c, i * 3u64 + 1u64)
+        contended_call_round(db, tasks, c, i * 3u64 + 1u64)
         assert(place_charge_free() == free)
     }
+    result.unwrap(store.close(take db))
+}
+
+pub type AdmissionRows: shareable + send {
+    local: store.Table[u64, u64],
+    other: store.Table[u64, u64],
+}
+
+pub fn admission_rows(c: Clock, r: Random) -> (store.Db, AdmissionRows) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
+    let mut foreign = result
+        .unwrap(store.memory(
+        c,
+        r,
+        store.writer_opening(Memory, 268435456, store.default_settings()),
+    ))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, watch_law_schema))
+    let other = result.unwrap(store.bind_declaration(mut foreign, Migrate, watch_law_schema))
+    result.unwrap(store.close(take foreign))
+    (take db, AdmissionRows(local: clone(h.live), other: clone(other.live)))
+}
+
+pub fn admission_mint(_seed: (), h: AdmissionRows, _input: ()) -> Result[AdmissionRows, Capacity] {
+    Ok(clone(h))
+}
+
+pub fn admission_commit(mut db: store.Db, h: AdmissionRows, present: bool) waits {
+    let Committed(
+        done,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (clone(h.local), present),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            if env.1 {
+                store.put(mut tx, env.0, 7u64, 42u64)
+            } else {
+                assert(store.delete(mut tx, env.0, 7u64)?)
+                Ok(())
+            }
+        },
+    )) else {
+        fail("admission row did not commit")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+}
+
+fn admit_place_row(
+    h: AdmissionRows,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    _caller: places.PlaceKey,
+    take foreign: bool,
+) -> Result[bool, Capacity] waits {
+    let table = if foreign {
+        view h.other
+    } else {
+        view h.local
+    }
+    let row = store.get(reader, snap, table, 7u64) ?=> |_| Capacity(requested: 1, available: 0)
+    Ok(row == Some(42u64))
+}
+
+@test
+fn place_entry_reads_admission_row(c: Clock, r: Random, tasks: Tasks) waits {
+    let (take opened, take h) = admission_rows(c, r)
+    let mut db = take opened
+    let mut reg: Registry[AdmissionRows, AdmissionRows] = registry()
+    result.unwrap(place_entry(mut reg, "admit", admit_place_row, 65536, DEFAULT_STEPS))
+    let mut entries = triggers.empty_entries()
+    result.unwrap(triggers.allow(mut entries, result.unwrap(triggers.place_entry(admit_place_row))))
+    let grants: Grants[
+        AdmissionRows,
+        AdmissionRows,
+        (),
+    ] = Grants(
+        attempt: None,
+        bind: None,
+        claim: None,
+        call: Some(CallMint(
+            mint: Mint(
+                seed: (),
+                mint: admission_mint,
+                mint_bytes: 65536,
+                mint_steps: DEFAULT_STEPS,
+            ),
+            entries: take entries,
+        )),
+    )
+    let running = grant_task(tasks, h, take grants)
+    reg.place_mint = grant_calls_of(running)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let drain = call_law_drain(c, tasks, to, standalone_fields(launch_env()))
+    for present in [true, false, true] {
+        admission_commit(mut db, h, present)
+        for foreign in [false, true] {
+            let (mark, _held): (Sender[()], Receiver[()]) = channel.new(1)
+            let src = FromPlace(3, call_law_birth(b'a'), "admit")
+            let ctrl = call_law_control(c, to, take src, take mark)
+            let until = At(c, ctrl.end_ns)
+            let arg: Bytes = if foreign {
+                b"\x01"
+            } else {
+                b"\x00"
+            }
+            let job = result.unwrap(prepare_call_worker(reg, drain, false, ctrl, arg))
+            let attempt = CallAttempt(control: take ctrl, arg: take arg)
+            let child = task.spawn(tasks, bytes 65536, take job, take attempt, run_call_job)
+            let Ok(CallPermission(take op)) = channel.receive_until(inbox, until) else {
+                fail("missing admission check")
+            }
+            assert(op.entering)
+            let permit = check_call_control(db, reg, drain, false, op.control, op.entering)
+            result.unwrap(channel.send(op.answer, take permit))
+            let answer = result.unwrap(task.join(take child))
+            if foreign {
+                let Error(Failed) = answer else {
+                    fail("a failed admission read produced a reply")
+                }
+            } else {
+                let expected: Bytes = if present {
+                    b"\x01"
+                } else {
+                    b"\x00"
+                }
+                assert(result.unwrap(take answer) == expected)
+            }
+        }
+    }
+    stop_grants(Some(take running))
+    result.unwrap(store.close(take db))
 }

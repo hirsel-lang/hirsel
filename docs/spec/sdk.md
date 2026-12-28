@@ -1044,7 +1044,11 @@ different Caller follows the Caller change rules above, and the anonymous
 issuer-1 reset to LocallyUnknown is unchanged. Calls queued in memory wait
 through `CredentialNeeded`, and so do stored intents.
 
-A watched binding's Caller can be revoked before any expiry (RUNNER-SPEC §3).
+For HTTP and WebSocket, `runner.watched_wire` passes the grant, a
+`store.Reader`, the latest published `store.Snapshot` of the Place and the
+credential bytes to the initial binding. A failed read should return
+`Error(Unavailable)`. The separate `live` check can revoke a watched
+binding's Caller before any expiry (RUNNER-SPEC §3).
 The place then closes the socket with the private code 4402 `BindingRevoked`.
 This is not a credential recovery, and no client calls the credential source
 for it. The TypeScript client drops the revoked bytes, clears every public

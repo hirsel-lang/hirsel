@@ -138,7 +138,7 @@ fn snapshot_pager(
         pager.TieredPinRoot,
     ),
     Error,
-] {
+] waits {
     read.snapshot_pager(
         r.inner,
         snapshot_lease_clone(s),
@@ -284,35 +284,114 @@ pub fn db_share_after(
     Ok(SharedCapture(inner: take packed))
 }
 
-/// A Reader on this open. On a funded pager it reserves the open's
-/// `store.readers` bytes (§13.4); before that it reserves nothing.
-pub fn reader(db: Db) -> Result[Reader, Error] waits {
-    let input = read.ReaderInput(
+/// The read side of one open. A worker can obtain its own Reader without
+/// reserving pins, allocating caches or waiting for the pager on the writer.
+pub opaque type ReaderSource: send {
+    store: StoreId,
+    opened: OpenToken,
+    pin_bytes: u64,
+    requests: Option[pager.PagerPort],
+    witness: read.LiveWitness,
+    hydrated: Option[Latest[Map[u64, Arc[page_layout.Page]]]],
+    lazy_cache: Option[Latest[pages.CheckpointReadCache]],
+    lazy_load: Option[pages.LazyLoad],
+    domain: u64,
+}
+
+pub fn reader_source(db: Db) -> ReaderSource {
+    let mut source = ReaderSource(
         store: db.store,
         opened: open_token(db),
         pin_bytes: pager.reader_pins(db.pager),
+        requests: match pager.pager_requests(db.pager) {
+            Some(port) => Some(pager.share_port(port)),
+            None => None,
+        },
+        witness: Unwitnessed,
+        hydrated: None,
+        lazy_cache: None,
+        lazy_load: None,
+        domain: open_domain(db),
     )
-    let witness: read.LiveWitness = if let DiskDb(disk) = view db.mode {
-        match view disk.leases {
-            Some(leases) => read.witness_holder(db.clock, leases.floor, object_sender_clone(disk)),
-            None => Unwitnessed,
-        }
-    } else {
-        Unwitnessed
-    }
-    let mut r = wrap_reader(read.open_reader(input, pager.pager_requests(db.pager), take witness)?)?
     if let DiskDb(disk) = view db.mode {
+        if let Some(leases) = view disk.leases {
+            source.witness = read.witness_holder(db.clock, leases.floor, object_sender_clone(disk))
+        }
         if let Some(lazy) = view disk.lazy {
-            r.hydrated = Some(latest.handle(lazy.hydrated_holders))
-            r.lazy_cache = Some(latest.handle(lazy.read_cache))
-            r.lazy_load = pages.lazy_load_handle(lazy.load)
+            source.hydrated = Some(latest.handle(lazy.hydrated_holders))
+            source.lazy_cache = Some(latest.handle(lazy.read_cache))
+            source.lazy_load = pages.lazy_load_handle(lazy.load)
         }
     }
-    if is_overlay(db) {
-        r.domain = open_domain(db)
-        r.app = true
+    take source
+}
+
+pub fn copy_reader_source(source: ReaderSource) -> ReaderSource {
+    ReaderSource(
+        store: source.store,
+        opened: source.opened,
+        pin_bytes: source.pin_bytes,
+        requests: match source.requests {
+            Some(port) => Some(pager.share_port(port)),
+            None => None,
+        },
+        witness: read.copy_live_witness(source.witness),
+        hydrated: match source.hydrated {
+            Some(h) => Some(latest.handle(h)),
+            None => None,
+        },
+        lazy_cache: match source.lazy_cache {
+            Some(h) => Some(latest.handle(h)),
+            None => None,
+        },
+        lazy_load: pages.lazy_load_handle(source.lazy_load),
+        domain: source.domain,
+    )
+}
+
+fn reader_with_open_state(
+    source: ReaderSource,
+    take inner: read.ReaderState,
+) -> Result[Reader, Error] {
+    let mut r = wrap_reader(take inner)?
+    if let Some(h) = view source.hydrated {
+        r.hydrated = Some(latest.handle(h))
     }
+    if let Some(h) = view source.lazy_cache {
+        r.lazy_cache = Some(latest.handle(h))
+    }
+    r.lazy_load = pages.lazy_load_handle(source.lazy_load)
+    r.domain = source.domain
+    r.app = overlay_open(source.opened)
     Ok(take r)
+}
+
+/// An application Reader that reserves its own pins on its first Tiered read.
+pub fn deferred_app_reader(take source: ReaderSource) -> Result[Reader, Error] {
+    let mut owned = take source
+    let requests = replace(mut owned.requests, None)
+    let witness = replace(mut owned.witness, Unwitnessed)
+    let input = read.ReaderInput(
+        store: owned.store,
+        opened: owned.opened,
+        pin_bytes: owned.pin_bytes,
+    )
+    Ok(app_reader(
+        reader_with_open_state(owned, read.demand_reader(input, take requests, take witness))?,
+    ))
+}
+
+/// A Reader on this open. On a funded pager it reserves the open's
+/// `store.readers` bytes (§13.4); before that it reserves nothing.
+pub fn reader(db: Db) -> Result[Reader, Error] waits {
+    let mut source = reader_source(db)
+    let witness = replace(mut source.witness, Unwitnessed)
+    let input = read.ReaderInput(
+        store: source.store,
+        opened: source.opened,
+        pin_bytes: source.pin_bytes,
+    )
+    reader_with_open_state(source, read.open_reader(input, source.requests, take witness)?)
 }
 
 pub fn follower_reader(f: Follower, pin_bytes: u64) -> Result[Reader, Error] waits {

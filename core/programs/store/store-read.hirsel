@@ -4,9 +4,17 @@ pkg type ReaderInput {
     pin_bytes: u64
 }
 
+type ReaderPins: shareable + send {
+    held: Option[Arc[pager.TieredReaderGrant]]
+}
+
+type ReaderReservation: send =
+    ReservedPins(Arc[pager.TieredReaderGrant])
+    | DemandPins(Latest[ReaderPins])
+
 type ReaderPool: send {
     requests: pager.PagerPort,
-    grant: Arc[pager.TieredReaderGrant]
+    grant: ReaderReservation
 }
 
 // A read-only capture's Reader has no pager task (§3.3b): its misses are
@@ -48,7 +56,7 @@ pkg fn open_reader(
     let pool: Option[ReaderPool] = match requests_in {
         Some(requests) => {
             let grant = pager.pager_reader_grant(requests, input.pin_bytes)?
-            Some(ReaderPool(requests: pager.share_port(requests), grant: take grant))
+            Some(ReaderPool(requests: pager.share_port(requests), grant: ReservedPins(take grant)))
         },
         None => None,
     }
@@ -60,6 +68,25 @@ pkg fn open_reader(
     )
     reader.checkpoint_pin_bytes = input.pin_bytes
     Ok(take reader)
+}
+
+pkg fn demand_reader(
+    input: ReaderInput,
+    take requests: Option[pager.PagerPort],
+    take witness: LiveWitness,
+) -> ReaderState {
+    let pool = match take requests {
+        Some(
+            take port,
+        ) => Some(ReaderPool(
+            requests: take port,
+            grant: DemandPins(latest.new(arc.new(ReaderPins(held: None)))),
+        )),
+        None => None,
+    }
+    let mut r = make_reader(input.store, input.opened, None, LiveReader(take pool, take witness))
+    r.checkpoint_pin_bytes = input.pin_bytes
+    take r
 }
 
 fn make_reader(
@@ -196,7 +223,7 @@ pkg fn observed_reader(
     shared: pages.BucketObservations,
 ) -> Result[ReaderState, store.Error] waits {
     let grant = pager.pager_reader_grant(requests, input.pin_bytes)?
-    let pool = ReaderPool(requests: pager.share_port(requests), grant: take grant)
+    let pool = ReaderPool(requests: pager.share_port(requests), grant: ReservedPins(take grant))
     let mut r = make_reader(
         input.store,
         input.opened,
@@ -231,7 +258,7 @@ pkg fn snapshot_pager(
         pager.TieredPinRoot,
     ),
     store.Error,
-] {
+] waits {
     let direct = match reader_direct(r) {
         Some(own) => Some(pager.share_direct_pages(own)),
         None => None,
@@ -240,8 +267,8 @@ pkg fn snapshot_pager(
         Some(port) => Some(pager.share_port(port)),
         None => None,
     }
-    let grant = match reader_grant(r) {
-        Some(held) => arc.share(held),
+    let grant = match acquire_reader_grant(r)? {
+        Some(take held) => take held,
         None => {
             // A follower with an empty Tiered root can read its journal overlay
             // before it needs a pager. Only a demand requires a request sender.
@@ -674,7 +701,7 @@ fn snapshot_point_tiered(
         ),
     ],
     store.Error,
-] {
+] waits {
     if let Some(inventory) = view tree.paging {
         if let Some(
             (_, descriptor),
@@ -948,11 +975,33 @@ pkg fn visit_shared_resident_rows[E](
 
 pkg fn reader_grant(r: ReaderState) -> Option[View[Arc[pager.TieredReaderGrant]]] in r {
     match view r.backend {
-        LiveReader(Some(pool), _) => Some(view pool.grant),
-        ObservedReader(pool, _) => Some(view pool.grant),
+        LiveReader(Some(pool), _) | ObservedReader(pool, _) => match view pool.grant {
+            ReservedPins(held) => Some(view held),
+            DemandPins(_) => None,
+        },
         LocalReader(own, _) => Some(view own.grant),
         ObjectReader(own, _) => Some(view own.grant),
         LiveReader(None, _) => None,
+    }
+}
+
+pkg fn acquire_reader_grant(
+    r: ReaderState,
+) -> Result[Option[Arc[pager.TieredReaderGrant]], store.Error] waits {
+    if let LiveReader(Some(pool), _) = view r.backend {
+        if let DemandPins(slot) = view pool.grant {
+            let current = latest.read(slot)
+            if let Some(held) = view current.held {
+                return Ok(Some(arc.share(held)))
+            }
+            let grant = pager.pager_reader_grant(pool.requests, r.checkpoint_pin_bytes)?
+            latest.publish(slot, arc.new(ReaderPins(held: Some(arc.share(grant)))))
+            return Ok(Some(take grant))
+        }
+    }
+    match reader_grant(r) {
+        Some(held) => Ok(Some(arc.share(held))),
+        None => Ok(None),
     }
 }
 
