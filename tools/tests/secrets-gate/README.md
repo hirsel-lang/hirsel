@@ -37,9 +37,9 @@ a seat's host over a simulated bucket.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
-`systemd-creds`, which can need privileges. Nightly skips `state`, `inventory`, `malformed`,
-`terminal_set`, `terminal_encrypt`, `terminal_binary`, `app_state` and `app_manifest` there with a
-warning.
+`systemd-creds`, which can need privileges. Nightly skips `config_permissions`,
+`state`, `inventory`, `malformed`, `terminal_set`, `terminal_encrypt`, `terminal_binary`, `app_state`,
+`app_lifecycle` and `app_manifest` there with a warning.
 
 Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
 `http_client`), not checks here.
@@ -51,7 +51,7 @@ Nightly runs these:
 
 | check | proves |
 |---|---|
-| `config_permissions` | Host keys stay owner-only in shared configuration and state directories reached through symlinks. Duplicate initialization still fails. |
+| `config_permissions` | Host keys stay owner-only in shared configuration and state directories reached through symlinks. A key file in a shared folder that has another mode, is a symlink or named pipe, or has a second link is refused with the reason. Duplicate initialization still fails. |
 | `state` | `hirsel secret` with `--state` seals, rotates, reopens and recovers a value across processes. A repeated set, a wrong generation, name, recipient or recovery key, an empty value and an escaping name are refused and leave every stored byte unchanged. Another host cannot open the state until it recovers it, and the recipient survives recovery. |
 | `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
 | `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |
@@ -59,6 +59,7 @@ Nightly runs these:
 | `terminal_encrypt` | `hirsel secret encrypt` reads a hidden line, as `set` does. |
 | `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
 | `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Every command refuses while another process holds the App's state directory. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
+| `app_lifecycle` | After `app_state`, `hirsel dev` serves that App with the rotated value and stops cleanly. While it serves, every secret command on the App refuses. |
 | `app_manifest` | `hirsel secret status --manifest` with `--state` reports an App's bound secret as missing until the state holds it. |
 | `mac_sha1`, `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 2202 or RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
@@ -89,16 +90,6 @@ Nightly runs these:
 | `failure_detail` | A failed unwrap writes the error it held, cut at 256 bytes and five nested values, with a secret as `[secret]`. A program that uses host capabilities and one that uses none write the same text. |
 | `redactor_type` | A package can name `secret.Redactor` in a signature, and can hold one only by moving it. |
 | `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
-
-The installed command does not serve this yet. It last failed on a compiler built from `6ec2ccd992`, the
-only check that did. Move it into the nightly step when it passes.
-
-| check | waits for |
-|---|---|
-| `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
-
-`app_lifecycle` stops at its first missing step, so its later steps have never run. Expect to
-correct them when that step works.
 
 These have no positive check, because the installed command cannot do them at all:
 

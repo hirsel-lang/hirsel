@@ -1751,9 +1751,8 @@ initialize [backup custody](#backup-custody-keys) there for the root's tenant be
 starting the session.
 
 While dev is running, `hirsel login STATE --local` selects the Catalog and replaces the
-`local` context, on Linux and macOS. STATE is the parent of that `catalog` directory. It must
-be yours with mode 0700. Folders above it may have any owner or mode and may be reached
-through symbolic links. `hirsel ps`, `status`, `deploy` and `rollback` then use the
+`local` context, on Linux and macOS. STATE is the parent of that `catalog` directory. Login
+accepts it with any mode that lets you in, also through symbolic links. `hirsel ps`, `status`, `deploy` and `rollback` then use the
 development host. A deploy keeps what the session published, so it names the session's address in
 `deploy.listen` and sets `deploy.trusted=true`. Before creating the child, set
 [retention](fleet.md#place-history-retention).
@@ -2708,7 +2707,8 @@ reconciled is answered `Error(Busy)`.
 
 An operator exchange has one transport-authenticated principal. On
 `STATE/operator.sock` the launcher passes its passive Unix listener to the host.
-The state directory has mode 0700 and the socket has mode 0600. Before accepting
+The socket has mode 0600. The operator's commands accept a state directory of any owner or
+mode that lets the user in: the socket's owner, mode and peer decide. Before accepting
 a frame, the listener checks the peer's effective UID against the operator UID.
 The principal is `Uid(u32)`.
 
@@ -3092,7 +3092,9 @@ a recording image through `Approvals.recording`. Admission refuses a foreign cal
 
 ### The operator CLI
 
-The service owns `S=/var/lib/hirsel` (or the `--state` directory) with mode 0700. Run local operator commands
+The service owns `S=/var/lib/hirsel` (or the `--state` directory) with mode 0700. The controller
+and an enrolled host start only then, because they read their keys there without checking who owns
+the files. Run local operator commands
 as the `hirsel` service user. Repeating `hirsel up` preserves an unchanged running service,
 updates Hirsel-managed unit files in place when options or binary paths change, and refuses
 to overwrite foreign unit files or occupy an already-bound public port.
@@ -6570,7 +6572,11 @@ HKDF derives the application's X25519 recipient key from the root with a distinc
 purpose. Clients generate an ephemeral X25519 share and use the shared secret with
 the same authenticated key-wrap provider. The authenticated context includes both
 public shares, the entry name and its generation. A different recipient or altered
-envelope gives `HostSealRefused`. A separately encrypted copy of the root can be
+envelope gives `HostSealRefused`. When a folder or file is the cause, the message adds the
+reason, its path and the command that repairs it. The state and configuration folders may have
+any owner or mode that lets the user in and may be reached through symbolic links. The host key
+and each sealed file must be regular, belong to the user, have mode 0600 and one link, and not
+be symbolic links. A separately encrypted copy of the root can be
 opened only with the operator's recovery key. Recovery uses its own authenticated
 purpose and atomically installs a machine seal for the replacement host.
 

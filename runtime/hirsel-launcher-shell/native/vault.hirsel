@@ -21,38 +21,57 @@ const vault_temp: Inline[u64, 1] = [0x2d77656e2e]
 
 const vault_session: Inline[u64, 3] = [0, 0, 0]
 
+// Where the running vault operation notes what refused it, or 0.
+const vault_fault: Inline[u64, 1] = [0]
+
 // 0 is idle, 1 held and 2 quiet, then the saved and quiet terminal modes.
 const line_state: Inline[u64, 21] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
+// Notes the entry `name` in `dir`, its kind (1 the state folder, 2 another folder, 3 a file) and
+// the error. A later note replaces an earlier one. Returns the error.
 @private_kernel
-fn vault_dir(base: u64, name: u64, create: bool, strict: bool) -> u64 noalloc {
-    vault_checked_dir(base, name, create, strict, 0 - 13)
+fn vault_refuse(dir: u64, name: u64, kind: u64, rc: u64) -> u64 noalloc {
+    let note = rt.load64(rt.global(vault_fault))
+    if note != 0 {
+        let at = note + 16
+        let mut n = if dir == 0 - 100 { 0 } else { fd_path(dir, at) }
+        let size = context_len(name)
+        if !failed(n) && n + size + 2 <= 4096 {
+            if n > 0 {
+                rt.store8(at + n, 47)
+                n = n + 1
+            }
+            rt.copy(at + n, name, size)
+            rt.store8(at + n + size, 0)
+            rt.store64(note, kind)
+            rt.store64(note + 8, 0 - rc)
+        } else {
+            rt.store64(note, 0)
+        }
+    }
+    rc
 }
 
+// `private` is for a folder whose files another program reads without checking their owner. Only
+// the folder's own owner and mode keep another user's file out of it.
 @private_kernel
-fn vault_checked_dir(
-    base: u64,
-    name: u64,
-    create: bool,
-    strict: bool,
-    private_error: u64,
-) -> u64 noalloc {
-    let mut fd = os_open(base, name, 3, if strict { 6 } else { 0 })
+fn vault_dir(base: u64, name: u64, create: bool, private: bool) -> u64 noalloc {
+    let mut fd = os_open(base, name, 3, if private { 6 } else { 0 })
     if fd == 0 - 2 && create && vault_mkdir(base, name) {
-        fd = os_open(base, name, 3, if strict { 6 } else { 0 })
+        fd = os_open(base, name, 3, if private { 6 } else { 0 })
     }
     let s = rt.stack_alloc(56, 8)
-    if failed(fd) {
-        fd
-    } else if facts(fd, s) != 0 {
-        close_fd(fd)
-        0 - 13
-    } else if strict && (!private_dir(s) || mode(s) != 0x41c0) {
-        close_fd(fd)
-        private_error
-    } else {
-        checked_fd(fd)
+    let mut rc = fd
+    if fd == 0 - 13 {
+        rc = denied_entry(base, name)
+    } else if !failed(fd) && private {
+        rc = if facts(fd, s) != 0 { 0 - 13 }
+            else if !owned(s) { wrong_owner() }
+            else if mode(s) != 0x41c0 { wrong_mode() }
+            else { fd }
+        if failed(rc) { close_fd(fd) }
     }
+    if failed(rc) { vault_refuse(base, name, 2, rc) } else { checked_fd(fd) }
 }
 
 @private_kernel
@@ -66,7 +85,10 @@ fn vault_missing(dir: u64, name: u64) -> bool noalloc {
 
 @private_kernel
 fn vault_begin(path_name: u64, create: bool, bound: bool) -> u64 noalloc {
-    let state = private_path(path_name, context_len(path_name), create && !bound)
+    let state = state_folder(path_name, context_len(path_name), create && !bound)
+    if failed(state) {
+        let _ = vault_refuse(0 - 100, path_name, 1, state)
+    }
     let held = rt.load64(rt.global(context_binding))
     let a = rt.stack_alloc(56, 8)
     let b = rt.stack_alloc(56, 8)
@@ -75,10 +97,14 @@ fn vault_begin(path_name: u64, create: bool, bound: bool) -> u64 noalloc {
     context_reset()
     let mut rc = 0 - 13
     if ok {
-        let dir = vault_dir(state, rt.global(vault_sealed), create, true)
+        let dir = vault_dir(state, rt.global(vault_sealed), create, false)
         if !failed(dir) {
-            if vault_lock(dir) && (!create || vault_missing(dir, rt.global(vault_host))) {
-                let values = vault_dir(dir, rt.global(vault_values), create, true)
+            if !vault_lock(dir) {
+                rc = 0 - 13
+            } else if create && !vault_missing(dir, rt.global(vault_host)) {
+                let _ = vault_refuse(dir, rt.global(vault_host), 3, 0 - 17)
+            } else {
+                let values = vault_dir(dir, rt.global(vault_values), create, false)
                 if !failed(values) {
                     let session = rt.global(vault_session)
                     rt.store64(session, dir)
@@ -101,6 +127,9 @@ fn vault_begin(path_name: u64, create: bool, bound: bool) -> u64 noalloc {
 @private_kernel
 fn vault_read(dir: u64, name: u64, dst: u64, limit: u64) -> u64 noalloc {
     let n = private_read(dir, name, dst, limit)
+    if failed(n) {
+        let _ = vault_refuse(dir, name, 3, n)
+    }
     if failed(n) && n != 0 - 2 {
         0 - 13
     } else {
@@ -155,7 +184,8 @@ fn vault_publish(dir: u64, name: u64, src: u64, n: u64, replace: bool) -> u64 no
             i = i + 1
         }
         rt.store8(tmp + 37, 0)
-        vault_place(dir, tmp, name, src, n, replace)
+        let rc = vault_place(dir, tmp, name, src, n, replace)
+        if rc != 0 { vault_refuse(dir, name, 3, rc) } else { 0 }
     } else {
         0 - 13
     }
@@ -167,8 +197,15 @@ fn vault_place(dir: u64, tmp: u64, name: u64, src: u64, n: u64, replace: bool) -
     let mut rc = 0 - 13
     if n > 0 {
         let fd = os_open(dir, tmp, 2, 14)
-        if !failed(fd) {
-            if chmod_fd(fd, 384) == 0 && write_all(fd, src, n) == 0 {
+        if failed(fd) {
+            // Only `name` can be taken: 17 for the temporary name is not that answer.
+            rc = if fd == 0 - 17 { 0 - 13 } else { fd }
+        } else {
+            rc = chmod_fd(fd, 384)
+            if rc == 0 {
+                rc = write_all(fd, src, n)
+            }
+            if rc == 0 {
                 rc = vault_sync(fd)
             }
             close_fd(fd)
@@ -199,7 +236,6 @@ fn vault_place(dir: u64, tmp: u64, name: u64, src: u64, n: u64, replace: bool) -
 
 @private_kernel
 fn vault_key(dst: u64, create: bool) -> u64 noalloc {
-    let non_private = 0 - 4095
     let xdg = startup_value(rt.global(config_home), 16)
     let home = xdg == 0 || rt.load8(xdg) != 47
     let path_name = if home {
@@ -208,20 +244,21 @@ fn vault_key(dst: u64, create: bool) -> u64 noalloc {
         xdg
     }
     let mut base = if path_name != 0 && rt.load8(path_name) == 47 {
-        vault_checked_dir(0 - 100, path_name, create && !home, false, non_private)
+        vault_dir(0 - 100, path_name, create && !home, false)
     } else {
         0 - 13
     }
     if home && !failed(base) {
         let parent = base
-        base = vault_checked_dir(parent, rt.global(dot_config), create, false, non_private)
+        base = vault_dir(parent, rt.global(dot_config), create, false)
         close_fd(parent)
     }
     let mut rc = base
     if !failed(base) {
-        let dir = owned_volume(
-            vault_checked_dir(base, rt.global(vault_directory), create, true, non_private),
-        )
+        let dir = owned_volume(vault_dir(base, rt.global(vault_directory), create, false))
+        if dir == no_owners() {
+            let _ = vault_refuse(base, rt.global(vault_directory), 2, dir)
+        }
         close_fd(base)
         rc = dir
         if !failed(dir) {
@@ -236,7 +273,7 @@ fn vault_key(dst: u64, create: bool) -> u64 noalloc {
             close_fd(dir)
         }
     }
-    if rc == 32 || rc == non_private {
+    if rc == 32 {
         rc
     } else {
         0 - 13
@@ -466,6 +503,9 @@ fn vault_packet(data: u64) -> u64 noalloc {
     let session = rt.global(vault_session)
     let dir = rt.load64(session)
     let values = rt.load64(session + 8)
+    let note = rt.stack_alloc(4120, 8)
+    rt.store64(note, 0)
+    rt.store64(rt.global(vault_fault), note)
     let mut len = 0
     while len < 256 && rt.load8(name + len) != 0 {
         len = len + 1
@@ -544,8 +584,14 @@ fn vault_packet(data: u64) -> u64 noalloc {
             }
         }
     }
+    rt.store64(rt.global(vault_fault), 0)
     if failed(rc) {
         rt.wipe(body, 65536)
+        if rt.load64(note) != 0 {
+            rt.copy(data, rt.global(refused_reply), 16)
+            rt.copy(data + 16, note, 16)
+            rt.copy(data + 32, note + 16, 4096)
+        }
         rc
     } else {
         rt.store64(data + 16, 0)
@@ -614,7 +660,7 @@ const recipient_leaf: Inline[u64, 3] = [0x797265766f636572, 0x656970696365722e, 
 
 @private_kernel
 fn bucket_port(state: u64, body: u64) -> u64 noalloc {
-    let bdir = vault_dir(state, rt.global(bucket_dir), false, true)
+    let bdir = vault_dir(state, rt.global(bucket_dir), false, false)
     if bdir == 0 - 2 {
         0
     } else if failed(bdir) {
@@ -644,7 +690,7 @@ fn bucket_port(state: u64, body: u64) -> u64 noalloc {
 
 @private_kernel
 fn bucket_has_data(state: u64, body: u64) -> u64 noalloc {
-    let bdir = vault_dir(state, rt.global(bucket_dir), false, true)
+    let bdir = vault_dir(state, rt.global(bucket_dir), false, false)
     if bdir == 0 - 2 {
         rt.store8(body, 0)
         1

@@ -1082,9 +1082,9 @@ also `--approve` with a file, `--decision -` and the options `--package-store` a
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
-catalog identity. Only the user the host runs as can sign in. STATE and
-the `hirsel` configuration folder must belong to that user and have mode 0700. Folders
-above them may have any owner or mode and may be reached through symbolic links. Login
+catalog identity. Only the user the host runs as can sign in. STATE,
+the `hirsel` configuration folder and the folders above them may have any owner or mode
+that lets the user in, and may be reached through symbolic links. Login
 opens each of the two once and works from that handle. The operator socket and
 `contexts.json` must belong to that user, have mode 0600 and not be symbolic links. Login replaces only the
 `local` context, in one step, and keeps every other saved context. When it
@@ -1099,7 +1099,7 @@ takes an IPv4 address and port or a bracketed IPv6 address and port. It
 verifies the Catalog StoreId and founder's pinned ML-DSA-65 key and proves possession of the invitation
 secret and the workstation's pairing key. After the catalog enrolls the
 workstation's transport key, login atomically saves the host address, transport pin,
-Catalog identity and workstation key in mode-0600 `contexts.json` inside the mode-0700
+Catalog identity and workstation key in mode-0600 `contexts.json` in the
 `hirsel` configuration folder. The address becomes the active context. Login preserves
 all other contexts, including `local`. Use `hirsel host show` with the active context
 or `hirsel ps --context HOST:PORT` to select the same address explicitly. The CLI never prints the secret or takes it as an argument.

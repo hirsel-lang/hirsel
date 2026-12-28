@@ -267,7 +267,7 @@ Step 5 is safe even if the store now holds more than the normal limit. A store a
 | `hirsel store snapshot DIR --release EXE -o FILE` | Export a row-free `CatalogSnapshot` for offline rehearsal |
 | `hirsel store horizon SOURCE` | Inspect retained history horizons and retention floors |
 | `hirsel store scrub DIR` | Run a physical verification scrub pass on a Store |
-| `hirsel store custody-init --custody DIR --deployment ID --tenant ID` | Initialize sealed backup custody keys and anchor state. First seal `DIR` (mode 0700) with `hirsel secret init --state DIR --recovery-recipient HEX` |
+| `hirsel store custody-init --custody DIR --deployment ID --tenant ID` | Initialize sealed backup custody keys and anchor state. First seal `DIR` with `hirsel secret init --state DIR --recovery-recipient HEX` |
 | `hirsel store custody-recipient --custody DIR` | Print the backup custody's public ML-KEM recipient |
 
 ---

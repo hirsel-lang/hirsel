@@ -1057,6 +1057,32 @@ pub fn host_platform_path(launcher: Launcher) -> Result[String, PrepareError] wa
     host_image_path(launcher, "platform_main")
 }
 
+// The Fleet programs read their keys in STATE without checking who owns the files, so only the
+// folder's own owner and mode keep another user's key out.
+fn closed_state(state: String) -> Result[(), String] waits {
+    let shown = std.json.quote(state)
+    let word = startup_cmds.shell_word(state)
+    let (
+        dir,
+        _,
+        _,
+    ) = readonly_dir(state)
+        ?=> |_| "\(shown) cannot be opened as a folder. Check it with `ls -ld \(word)`."
+    let meta = generation_platform.directory(dir)
+        ?=> |_| "\(shown) cannot be inspected. Check it with `ls -ld \(word)`."
+    if !meta.effective_owner {
+        return Error(
+            "\(shown) holds the Fleet's keys, but belongs to another user. Run this command as that user.",
+        )
+    }
+    if meta.mode & 4095u32 != 448u32 {
+        return Error(
+            "\(shown) holds the Fleet's keys, so it must have mode 0700. Run `chmod 700 \(word)`.",
+        )
+    }
+    Ok(())
+}
+
 fn control_issue(
     launcher: Launcher,
     cwd: String,
@@ -1071,7 +1097,7 @@ fn control_issue(
     let (_, dev, ino) = readonly_dir(cwd) ?=> |_| Refused
     let store = service_commands.control_store(intent[1] == "1", io)
         ?=> |why| CheckFailed(clone(why))
-    let authority = secret_vault.fleet_authority(io) ?=> |_| Refused
+    let authority = secret_vault.fleet_authority(io) ?=> |why| CheckFailed(clone(why))
     let argv = service_commands.control_words(intent, store, authority.recovery, dns, io)
         ?=> |_| Refused
     let (
@@ -1097,10 +1123,12 @@ fn control_issue(
         return Error(Refused)
     }
     let mut rights = take body
-    if store.fresh && io(21, "", store.descriptor) != Ok(b"") {
-        secret_crypto.zero_bytes(mut rights)
-        let _ = host.close(take file)
-        return Error(Refused)
+    if store.fresh {
+        if let Error(why) = io(21, "", store.descriptor) {
+            secret_crypto.zero_bytes(mut rights)
+            let _ = host.close(take file)
+            return Error(CheckFailed(clone(why)))
+        }
     }
     let started = issue_piped(file, launcher.toolchain, specs, rights, bound)
     secret_crypto.zero_bytes(mut rights)
@@ -1210,6 +1238,7 @@ fn run_control(
     dns: Option[service_commands.FleetDns],
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[u8, PrepareError] waits {
+    closed_state(cwd) ?=> |why| CheckFailed(clone(why))
     let mut grant = ""
     let mut dns_right: Bytes = []
     if let Some(given) = view dns {
@@ -1218,9 +1247,9 @@ fn run_control(
         dns_right = secret_vault.edge_rights(cwd, string.as_bytes(given.credential), true, io)
             ?=> |why| CheckFailed("identity/dns.hdata: \(why)")
     }
-    if let Error(_) = io(1, "", string.as_bytes(cwd)) {
+    if let Error(why) = io(1, "", string.as_bytes(cwd)) {
         secret_crypto.zero_bytes(mut dns_right)
-        return Error(Refused)
+        return Error(CheckFailed(clone(why)))
     }
     let issued = control_issue(launcher, cwd, intent, grant, dns_right, io)
     secret_crypto.zero_bytes(mut dns_right)
@@ -1692,7 +1721,18 @@ fn run_pair(
         Some((p, l)) => (clone(p), clone(l)),
         None => (".", clone(argv[2])),
     }
-    let (take held, device, inode) = open_readonly_dir(string.as_bytes(parent)) ?=> |_| denied
+    let word = startup_cmds.shell_word(parent)
+    let (
+        take held,
+        device,
+        inode,
+    ) = open_readonly_dir(string.as_bytes(parent))
+        ?=> |_| "the invitation's folder \(std.json.quote(parent)) cannot be opened. Check it with `ls -ld \(word)`"
+    if result.is_ok(host.stat(held, leaf)) {
+        return Error(
+            "the invitation file \(std.json.quote(argv[2])) already exists. Choose another name or remove it with `rm \(startup_cmds.shell_word(argv[2]))`",
+        )
+    }
     let mut dest: Bytes = []
     list.put_word_le(mut dest, device)
     list.put_word_le(mut dest, inode)
@@ -1750,6 +1790,7 @@ pub fn read_join(
 ) -> Result[(service_commands.FleetLink, Bytes), String] waits {
     let bad = "Fleet enrollment unavailable or untrusted"
     require_programs(["fleet_link", "fleet_join"])?
+    closed_state(state)?
     let started = spawn_bound(
         launcher,
         "fleet_join",
@@ -2194,6 +2235,7 @@ pub fn run_fleet_helper(
         ) {
         6u64
     } else {
+        closed_state(cwd)?
         let (state, dev, ino) = readonly_dir(cwd) ?=> |_| "cannot open Fleet state directory"
         if name == "fleet_ask" && argv == ["ready", "bucket-only"] {
             let start_ns = sample_time()

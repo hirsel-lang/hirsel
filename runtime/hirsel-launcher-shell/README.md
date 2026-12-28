@@ -488,11 +488,15 @@ launchers do not trace.
 A 65,824-byte slot 26 buffer starting `HIRSEL_VAULT__01` carries an operation
 at 16, a payload length at 24, a name at 32 and the payload at 288. Success
 clears the operation and returns 288 plus the payload size. Failure wipes the
-payload and returns an I/O error. For host key reads and creation (13 and 14),
-status `-4095` gives `Error(Other(4095))` (reply words `1, 4, 4095`) when a
-directory fails the ownership or write-permission check. This covers the
-absolute `$XDG_CONFIG_HOME` or the fallback `$HOME` and `$HOME/.config`, and
-the `hirsel-sealing` subdirectory. The latter also requires mode 0700.
+payload and returns an I/O error. When a folder or file is the cause, the buffer then holds
+`HIRSEL_REFUSED_1`, at 16 the failing entry (1 the state folder, 2 another folder, 3 a file),
+at 24 the error and at 32 its zero-terminated path.
+
+Every folder may have any owner or mode that lets the caller in and may be reached through
+symbolic links. A file must be regular, the caller's, 0600 and single-link, and is opened
+without following a link in its own name. Only `STATE/identity`, which operation 21 makes, must
+be the caller's with mode 0700 and no link: the controller reads its keys there without checking
+who owns the files.
 
 Operation 18 prepares sealed input from descriptor 0. Its eight-byte payload is a limit
 from 1 to 1024.
@@ -738,11 +742,14 @@ on success is the output length. Failure uses the existing I/O outcome.
 | `HIRSEL_LOGIN_V01` | 4128-byte buffer, path length at 16, UTF-8 STATE at 24, absolute or relative to cwd | 32 bytes, marker and catalog hi/lo at 16/24. Saves active `local` after authenticating the socket and identifying the catalog. |
 | `HIRSEL_CONTEXT01` | 4128-byte buffer, name length at 16, name at 24, zero padded. Zero length selects active. | `HIRSEL_CATALOG01`, hi/lo at 16/24, absolute state at 32. Holds one checked state descriptor. |
 
+A refusal with a known reason leaves `HIRSEL_REFUSED_1` in the buffer, with the failing entry at
+16 (1 the host's STATE, 2 its socket, 3 the `hirsel` folder, 4 `contexts.json`, 5 the named
+context), the error at 24 and the folder's zero-terminated path at 32.
+
 Login uses `$XDG_CONFIG_HOME/hirsel/contexts.json` or
-`$HOME/.config/hirsel/contexts.json`. The `hirsel` folder and the host's STATE
-must be the caller's with mode 0700. Folders above them may have any owner or mode and
-may be reached through symbolic links. The launcher opens each final private folder once.
-Existing files must be owned, single-link and 0600. The
+`$HOME/.config/hirsel/contexts.json`. The `hirsel` folder, the host's STATE and the folders
+above them may have any owner or mode that lets the caller in and may be reached through
+symbolic links. The launcher opens each of the two once. Existing files must be owned, single-link and 0600. The
 writer locks the directory, preserves the other entries, syncs and verifies a
 temporary file, renames it and syncs the directory. Login checks the socket
 inode, 0600 mode, ownership and peer UID.
@@ -762,8 +769,8 @@ receives no path or directory handle.
 | 35 | Read one file | 1 read, 2 absent, 3 a link or not the caller's single-link 0600 file |
 | 36 | Remove one file if it still holds the given data | 1 removed, 2 absent, 3 as for 35, or other data |
 
-Each answers 0 on any other failure, which includes a folder that fails its
-check. A file that fails the check is never changed.
+Each answers 0 on any other failure, which includes a folder that cannot be
+opened. A file that fails the check is never changed.
 
 Answers 1 and 2 of a save and answer 1 of a read come after a sync of the
 folder, because an earlier save may have stopped before its own. A save that
@@ -810,7 +817,7 @@ A passing refusal law only verifies the absence of unauthorized effects.
 
 | Positive case | Isolated test double | Required authority |
 | --- | --- | --- |
-| **Supported and verified on Linux** — active or named local context for operator list, revoke and served Store reads | `--contexts OUT` runs the prepared CLI and a pinned test client in an isolated tree, including changed pins and replaced state directories | `startup_image` slot 26 reads private `contexts.json` (0600, a single link, in a 0700 folder, neither a symlink; the folders above are not checked) and returns only state and catalog pin. `issue_piped` slot 16 mode 6 checks the pin and held directory identity before launching `fleet_ask`. No home grant. |
+| **Supported and verified on Linux** — active or named local context for operator list, revoke and served Store reads | `--contexts OUT` runs the prepared CLI and a pinned test client in an isolated tree, including changed pins and replaced state directories | `startup_image` slot 26 reads private `contexts.json` (0600, a single link, not a symlink; the folders are not checked) and returns only state and catalog pin. `issue_piped` slot 16 mode 6 checks the pin and held directory identity before launching `fleet_ask`. No home grant. |
 | **Supported and verified on Linux and macOS** — `login STATE --local`, `op get host/CATALOG/REQUEST`, `status --group`, `ps`, `host show` and `host retire` | `--login OUT KIT` runs a finished kit against [test hosts](tests/operator_host.hirsel) on their own sockets with an empty `HOME`. It covers text and JSON reads, waits that end, fail, expire, lose their connection or are interrupted, foreign and missing replies, groups whose state is stale or unknown, a stopped host, retirements that are planned, approved, repeated or lose a reply, wrong owners and modes, links, damaged contexts, a second login and a write that is cut short. | `startup_image` slot 26 identifies the host over its owned 0600 `operator.sock`, then merges and replaces the private `contexts.json` under its lock. The command receives only the catalog identity. `issue_piped` slot 16 mode 6 runs the pinned `fleet_ask` for each read. |
 | **Supported and verified on Linux** — `host pair FILE` and `up --invitation FILE` after host readiness | `--pair OUT FLEET_PAIR` stages the prepared CLI with the built `fleet_control/pair` helper, a readiness double and a disposable issuer. Both commands check exact bytes, mode, refusal output, races and cleanup. | ABI03 slot 16 mode 8 binds the selected local context or ready state to an owned 0600 `launcher-pair.sock` and checks `SO_PEERCRED`. Pinned `fleet_pair` checks the 2064-byte `HOPAIR03` record and catalog. Slot 17 mode 0600 publishes exclusively without following links or replacing a file. No activation or join authority. |
 | **Supported and verified on Linux** — activate host or runner units and verify the service | `--activation OUT KIT MANAGER` runs the prepared CLI, pinned `host-units` renderer and synthetic runner kit with recording systemd and account doubles in private namespaces. It checks refusal without mutation and simulates live and dead main PIDs. | ABI03 `issue_piped` slot 16 mode 10 requires root and verifies the selected unit directory and managed files. Fixed operations check and provision service identities, reload, enable and start or restart Hirsel units. A pidfd check and a second manager lookup confirm the same active MainPID. No new kit pin or default grant. |
