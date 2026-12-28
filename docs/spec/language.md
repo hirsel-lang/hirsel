@@ -1276,8 +1276,8 @@ holds a vector is always a manifest constant.
   gives a vector is refused there: `simd.from`, a vector operator, a function's result, an indexed
   element, and a splat of a computed value.
 - **Reading one.** A body reads any part of the constant at run time. A constant that holds a
-  vector itself may read it by name or by field. Any other constant that reads it is refused, even
-  for a field that holds no vector, and so is one that calls a function that reads it.
+  vector itself may read it by name or by field. Any other constant may read any part of it, or
+  call a function that does, as long as its own value holds no vector.
 
 To name one vector, wrap it in a record, or call `simd.splat` where the vector is used.
 
@@ -1429,7 +1429,7 @@ const ALONE: Simd[u32, 4] = simd.splat(3)                 // refused: LANG-20, `
 ```hirsel
 type Lanes { v: Simd[u32, 4], n: u64 }
 const THREES: Lanes = Lanes(v: simd.splat(3), n: 4)
-const COUNT: u64 = THREES.n                               // refused: LANG-20, only a constant that holds a vector reads THREES
+const COUNT: u64 = THREES.n                               // its value holds no vector
 ```
 
 ### LANG-21: Operators
