@@ -4,6 +4,9 @@ const STEP_NODES: u64 = 96
 
 const INLINE_WORDS: u64 = 16
 
+// The widest result, in words, that a body with a loop still returns from a call.
+const LOOP_RESULT: u64 = 4
+
 const NO_CYCLE: u64 = 1000000
 
 type InlineBudget {
@@ -15,6 +18,8 @@ type InlineBudget {
     fails: bool,
     /// The function whose own body is judged, its calls to others taken as they stand.
     own: Option[u64],
+    /// Whether each callee stays a call, because the bodies of all of them do not fit.
+    apart: bool,
     current: u64,
     /// Call stack of functions currently being expanded, for mutual-recursion cycle detection.
     active: List[u64],
@@ -78,6 +83,7 @@ fn inline_budget(own: Option[u64], steps: bool, lent: bool) -> InlineBudget {
         },
         fails: false,
         own: own,
+        apart: false,
         current: 0,
         active: ir.empty_list(),
         cycle_depth: NO_CYCLE,
@@ -95,10 +101,48 @@ pkg fn inline_shape(
     let mut budget = inline_budget(None, steps, !steps)
     ir.push(mut budget.active, id)
     let limit = budget.left
-    if inline_alone(m, c, id, steps, !steps) && inline_function(m, c, id, mut budget) {
-        Some((budget.fails, limit - budget.left, budget.looped))
+    if !inline_alone(m, c, id, steps, !steps) {
+        return None
+    }
+    if inline_function(m, c, id, mut budget) {
+        return Some((budget.fails, limit - budget.left, budget.looped))
+    }
+    if steps || budget.left > 0 || budget.cycle_depth == 0 || !inline_wide(m, c, id) {
+        return None
+    }
+    // The body fits and what it calls does not. What the calls run is unread, so it may loop, and
+    // only a trial can price it.
+    budget = inline_budget(None, false, true)
+    budget.apart = true
+    ir.push(mut budget.active, id)
+    if inline_function(m, c, id, mut budget) {
+        Some((true, limit, true))
     } else {
         None
+    }
+}
+
+// Whether a call of `id` writes out a result wider than the registers, and lends it no callback. A
+// body that takes one is embedded for its callback, or not at all.
+pkg fn inline_wide(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    let sig = view c.signatures[id]
+    for t in sig.params {
+        if types.callable_scope(c.tys, t) != None {
+            return false
+        }
+    }
+    types.words(m, c.tys, c.field_ty, sig.result) > LOOP_RESULT
+}
+
+// Whether `id` may give its caller a slice its body makes. A call returns a narrow view in
+// registers, where the slice would be written out.
+fn inline_gives_slice(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    if id >= list.len(m.functions) || !inline_wide(m, c, id) {
+        return false
+    }
+    match m.functions[id].result {
+        Some(t) => mentions_view(m, t),
+        None => false,
     }
 }
 
@@ -633,6 +677,7 @@ fn inline_lent(m: source.syntax.Module, c: Checked, t: u32) -> bool {
             | types.BoxOf(..)
             | types.ArcOf(..)
             | types.RcOf(..)
+            | types.SharedOf(..)
             | types.CellOf(..)
             | types.FrozenBuffer
             | types.StaticFnOf(..) => true,
@@ -679,7 +724,6 @@ fn inline_lent(m: source.syntax.Module, c: Checked, t: u32) -> bool {
             | types.ViewParamOf(..)
             | types.SenderOf(..)
             | types.ReceiverOf(..)
-            | types.SharedOf(..)
             | types.RegionParam
             | types.Stream(..)
             | types.CompactRef(..)
@@ -864,8 +908,11 @@ fn inline_result(m: source.syntax.Module, c: Checked, t: u32, lent: bool, mut wo
             if inline_viewed(m, c, p, mut words) {
                 return true
             }
+            // A call gives a view of a wide record as its address, which costs less than its words.
             words = room
-            return lent && inline_carried(m, c, t, mut words)
+            return lent
+                && types.words(m, c.tys, c.field_ty, p) <= 2
+                && inline_carried(m, c, t, mut words)
         }
     }
     if inline_held(m, c, t, lent, mut words) || lent && inline_list(m, c, t) {
@@ -905,12 +952,13 @@ fn inline_owner(m: source.syntax.Module, c: Checked, t: u32) -> bool {
 }
 
 // What a lent body can name, move and give away: owned data, views, and the tuples, sums and
-// records of them. The typed body drops what it still owns wherever it leaves. A finalizer, a
-// callback or a handle to a task or channel stays with its call.
+// records of them. The typed body drops what it still owns wherever it leaves. A `Shared` holder is
+// counted as an `Arc` is. A finalizer, a callback or a handle to a task or channel stays with its
+// call.
 fn inline_kept(m: source.syntax.Module, c: Checked, t: u32) -> bool {
     if int.widen(t) < types.FIRST_COMPOSITE {
         let mut words = 1u64
-        return t == types.STRING || inline_value(m, c, t, mut words)
+        return t == types.STRING || t == types.CAPACITY || inline_value(m, c, t, mut words)
     }
     match c.tys[int.widen(t)] {
         types.ListOf(..)
@@ -919,6 +967,7 @@ fn inline_kept(m: source.syntax.Module, c: Checked, t: u32) -> bool {
             | types.BoxOf(..)
             | types.ArcOf(..)
             | types.RcOf(..)
+            | types.SharedOf(..)
             | types.FrozenBuffer
             | types.StaticFnOf(..) => true,
         types.OptionViewOf(payload: p, ..) => inline_lent(m, c, p),
@@ -963,7 +1012,6 @@ fn inline_kept(m: source.syntax.Module, c: Checked, t: u32) -> bool {
             | types.ViewParamOf(..)
             | types.SenderOf(..)
             | types.ReceiverOf(..)
-            | types.SharedOf(..)
             | types.RegionParam
             | types.Stream(..)
             | types.CompactRef(..)
@@ -1034,6 +1082,20 @@ fn inline_given(
         }
     }
     false
+}
+
+fn inline_names_view(
+    m: source.syntax.Module,
+    c: Checked,
+    x: source.syntax.ExprId,
+    budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(x.index)
+    if let Name(..) = source.syntax.expr(m, x) {
+        c.kind[at] == LOCAL && inline_view_name(m, c, int.widen(c.target[at]), budget)
+    } else {
+        false
+    }
 }
 
 // Whether `x` names a whole list the body holds.
@@ -1390,6 +1452,15 @@ fn inline_expr(
             budget.looped = true
             inline_expr(m, c, x, mut budget) && inline_expr(m, c, b, mut budget)
         }
+        // A turn past the limit stops the run, as a failed index does.
+        While(condition: x, body: b, limit: Some(n), ..) if budget.lent && !budget.steps => {
+            budget.looped = true
+            budget.fails = true
+            inline_expr(m, c, n, mut budget)
+                && inline_expr(m, c, x, mut budget)
+                && inline_expr(m, c, b, mut budget)
+        }
+        Entered(body: x, ..) if budget.lent => inline_expr(m, c, x, mut budget),
         Break(value: Some(x), ..) if !budget.steps => inline_expr(m, c, x, mut budget),
         Break(value: None, ..) if !budget.steps => true,
         Continue(..) if !budget.steps => true,
@@ -1562,6 +1633,12 @@ fn inline_borrow(m: source.syntax.Module, c: Checked, x: source.syntax.ExprId) -
     }
 }
 
+// Whether local `k` names a view of what the body was lent. It is an address and owns nothing, so
+// the body can point it at another place.
+fn inline_view_name(m: source.syntax.Module, c: Checked, k: u64, budget: InlineBudget) -> bool {
+    budget.lent && c.local_view[k] && inline_lent(m, c, c.local_ty[k])
+}
+
 fn inline_place_path(m: source.syntax.Module, c: Checked, x: source.syntax.ExprId) -> bool {
     let at: u64 = int.widen(x.index)
     if let Field(base: b, ..) = source.syntax.expr(m, x) {
@@ -1586,6 +1663,7 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
                             && c.kind[int.widen(x.index)] != SAME_WORDS
                             && inline_roomy(m, c, c.local_ty[int.widen(c.binds[s])])
                         || !mutable && budget.lent && inline_borrow(m, c, x)
+                        || inline_view_name(m, c, int.widen(c.binds[s]), budget)
                         || types.simd_parts(c.tys, c.types[int.widen(x.index)]) != None
                         || budget.steps
                             && vector_value(m, c, c.types[int.widen(x.index)], 0) == Ok(())
@@ -1602,6 +1680,7 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             (
                 inline_held(m, c, t, budget.lent, mut words)
                     || budget.lent && inline_list(m, c, t)
+                    || op == source.syntax.SET && inline_names_view(m, c, x, budget)
                     || budget.steps && vector_value(m, c, t, 0) == Ok(())
             )
                 && inline_path(m, c, x, true, mut budget)
@@ -1634,7 +1713,11 @@ fn inline_path(
         Name(
             ..,
         ) if written => return c.kind[at] == LOCAL
-            && (inline_place(m, c, c.types[at]) || budget.lent && inline_owner(m, c, c.types[at])),
+            && (
+                inline_place(m, c, c.types[at])
+                    || budget.lent && inline_owner(m, c, c.types[at])
+                    || inline_view_name(m, c, int.widen(c.target[at]), budget)
+            ),
         source.syntax.Literal(..)
             | source.syntax.Name(..)
             | Unit(..)
@@ -1765,6 +1848,7 @@ fn inline_call(
                 || kind == SET_WORD_LE
                 || kind == LIST_POP
                 || kind == COLUMNS_GET
+                || kind == LIST_SLICE && budget.lent && inline_gives_slice(m, c, budget.current)
                 || kind == FLOAT_TO_INT
                 || kind == ILOG2
                 || kind == DIV_WIDE
@@ -1789,13 +1873,15 @@ fn inline_call(
     let mut words = INLINE_WORDS
     let result_ok = if c.types[at] == types.UNIT {
         true
+    } else if kind == LIST_SLICE {
+        inline_lent(m, c, c.types[at])
     } else if kind == SAME_WORDS || kind == LIST_GET || kind == COLUMNS_GET {
         if int.widen(c.types[at]) >= types.FIRST_COMPOSITE {
             if let types.OptionViewOf(
                 payload: p,
                 tuple_views: false,
             ) = c.tys[int.widen(c.types[at])] {
-                inline_viewed(m, c, p, mut words)
+                inline_seen(m, c, p, budget.lent, mut words)
             } else {
                 inline_viewed(m, c, c.types[at], mut words)
             }
@@ -1871,7 +1957,7 @@ fn inline_call(
     let saved_cycle = budget.cycle_depth
     let saved_fails = budget.fails
     let saved_at = budget.at
-    if inline_alone(m, c, id, budget.steps, budget.lent) {
+    if !budget.apart && inline_alone(m, c, id, budget.steps, budget.lent) {
         ir.push(mut budget.active, id)
         budget.cycle_depth = NO_CYCLE
         let ok = inline_function(m, c, id, mut budget)
