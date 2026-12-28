@@ -51,7 +51,7 @@ Nightly runs these:
 
 | check | proves |
 |---|---|
-| `config_permissions` | Host key creation and reads explain writable config directories. A private directory works and duplicate initialization still fails. |
+| `config_permissions` | Host keys stay owner-only in shared configuration and state directories reached through symlinks. Duplicate initialization still fails. |
 | `state` | `hirsel secret` with `--state` seals, rotates, reopens and recovers a value across processes. A repeated set, a wrong generation, name, recipient or recovery key, an empty value and an escaping name are refused and leave every stored byte unchanged. Another host cannot open the state until it recovers it, and the recipient survives recovery. |
 | `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
 | `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |
