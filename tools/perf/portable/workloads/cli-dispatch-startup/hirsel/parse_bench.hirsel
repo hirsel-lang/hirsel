@@ -1,0 +1,129 @@
+type Vector {
+    kind: String,
+    words: List[String],
+}
+
+fn load_schedule(d: Dir, path: String) -> Result[(List[Vector], String), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    let sched_sha = std.digest.sha256_hex(raw)
+    let text = string.from_utf8(take raw) ?=> |_| "schedule is not UTF-8"
+    let mut out: List[Vector] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if string.is_empty(line) {
+            continue
+        }
+        let mut cols: List[String] = list.new()
+        let mut c = 0u64
+        while let Some((part, cnext)) = string.next_split(line, c, "\t") {
+            c = cnext
+            list.push(mut cols, string.from(part))
+        }
+        if list.len(cols) < 3u64 {
+            return Error("malformed schedule row")
+        }
+        let argc = int.parse_uint(cols[2], 10u32) ?=> |_| "bad argc"
+        if list.len(cols) != 3u64 + argc {
+            return Error("argc mismatch")
+        }
+        let mut words: List[String] = list.with_capacity(argc)
+        for i in 0u64 .. argc {
+            list.push(mut words, clone(cols[3u64 + i]))
+        }
+        list.push(mut out, Vector(kind: clone(cols[0]), words: take words))
+    }
+    Ok((take out, sched_sha))
+}
+
+fn eval_vector(words: List[String], environment: Env) -> (u64, u8, String) {
+    let (s, h) = build_spec()
+    match cli.parse_words(s, words, Some(environment), 8u64) {
+        Run(m) => (0u64, 1u8, format_dispatch(m, h)),
+        Version => (0u64, 2u8, string.from(VERSION_TEXT)),
+        Help(cmd) => (0u64, 3u8, cli.help(s, cmd, 80u64)),
+        Failed(f) => (2u64, 4u8, cli.report(s, f)),
+    }
+}
+
+pub fn parse_bench(
+    d: Dir,
+    argv: Args,
+    environment: Env,
+    out: Stdout,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let sched_path = match args.get(argv, 0u64) {
+        Some(p) => string.from(p),
+        None => return Error(
+            "usage: parse_bench <schedule.tsv> <rounds> [--perf-fifo <ctl> <ack>]",
+        ),
+    }
+    let rounds = match args.get(argv, 1u64) {
+        Some(r) => int.parse_uint(r, 10u32) ?=> |_| "invalid rounds",
+        None => 50u64,
+    }
+    let fifo = match (args.get(argv, 2u64), args.get(argv, 3u64), args.get(argv, 4u64)) {
+        (Some("--perf-fifo"), Some(ctl), Some(ack)) => {
+            perf_fifo_ready(d, Some((string.from(ctl), string.from(ack))))
+        }
+        (None | Some(..), None | Some(..), None | Some(..)) => None,
+    }
+    let (vectors, sched_sha) = load_schedule(d, sched_path)?
+    let n = list.len(vectors)
+
+    let mut oracle_buf: Bytes = list.new()
+    for i in 0u64 .. n {
+        let (code, tag, text) = eval_vector(vectors[i].words, environment)
+        let expect_code = if vectors[i].kind == "error" {
+            2u64
+        } else {
+            0u64
+        }
+        if code != expect_code {
+            return Error("vector \(i): exit code \(code) != \(expect_code)")
+        }
+        if tag == 3u8 {
+            if !string.contains(text, "Usage: htool") {
+                return Error("vector \(i): missing Usage in help")
+            }
+            list.extend(mut oracle_buf, string.as_bytes("0\thelp\t1\n"))
+        } else if tag == 4u8 {
+            if !string.contains(text, "error:") {
+                return Error("vector \(i): missing error: diagnostic")
+            }
+            list.extend(mut oracle_buf, string.as_bytes("2\terror\t1\n"))
+        } else {
+            list.extend(mut oracle_buf, string.as_bytes("\(code)\t"))
+            list.extend(mut oracle_buf, string.as_bytes(text))
+        }
+    }
+    let digest = std.digest.sha256_hex(oracle_buf)
+
+    let mut exact_bytes = 0u64
+    let mut nonempty_other = 0u64
+    let mut exit_sum = 0u64
+    toggle(d, fifo, "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for i in 0u64 .. n {
+            let (code, tag, text) = eval_vector(vectors[i].words, environment)
+            exit_sum += code
+            if tag == 1u8 || tag == 2u8 {
+                exact_bytes += string.byte_len(text)
+            } else if string.byte_len(text) > 0u64 {
+                nonempty_other += 1u64
+            }
+        }
+    }
+    let kernel_ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+
+    let units = n * rounds
+    stdout.write(
+        out, "{\"vectors\":\(n),\"rounds\":\(rounds),\"units\":\(units),\"kernel_ns\":\(kernel_ns),\"output_bytes\":\(exact_bytes),\"nonempty_other\":\(nonempty_other),\"exit_sum\":\(exit_sum),\"schedule_sha256\":\"\(sched_sha)\",\"digest\":\"\(digest)\"}\n",
+    )
+        ?=> |_| "stdout write failed"
+    Ok(())
+}

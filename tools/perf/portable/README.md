@@ -149,6 +149,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
 | [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses with `hirsel.ai/hgrep` against tree-sitter, plus region and packed storage for parsed identifiers |
+| [`cli-dispatch-startup`](workloads/cli-dispatch-startup/README.md) | Cold CLI process startup and in-process flag dispatch with `hirsel.ai/cli` against `clap` 4.6.10 over a frozen 200-vector argv schedule |
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
 | [`range-alloc`](workloads/range-alloc/README.md) | Aligned buffer, staging and texture ranges retired after three frames, against Rust BTreeMap |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
@@ -184,7 +185,6 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`nav-field`](workloads/nav-field/README.md) | Full navigation-field rebuild versus incremental repair over 4k/16k/65k/262k nodes, edits and queries, with counters, p100 steps, RSS and crossovers |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
-| [`awk-bytecode-vm`](workloads/awk-bytecode-vm/README.md) | Six frozen POSIX AWK programs compiled and run by the `hirsel.ai/awk` bytecode VM on 16 MiB inputs against `mawk 1.3.4-20261228` |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
 | [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
