@@ -2191,7 +2191,7 @@ monotonic nanoseconds and in this order:
 | `lower_codegen` | Both of the above, for a build that interleaved them. `--report-frames`, `--prof-markers` and one-worker builds do. |
 | `link` | Placement and the finished image. |
 | `save` | Saving the revision, with any upload to the remote cache, and writing the executable. |
-| `report` | Making the frame census and the debug file. |
+| `report` | Making the frame census, the debug file and the build evidence. |
 
 A phase the build did not enter, or could not measure because its clock is unbound, is left
 out. `packages` is left out when nothing was resolved or fetched, as with `--offline`. A build

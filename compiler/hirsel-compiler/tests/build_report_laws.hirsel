@@ -1187,8 +1187,8 @@ fn frame_census_forwarding_rebinds_edits_and_rejects_stale_or_ambiguous_sites() 
 @test
 fn frame_census_separates_byte_copy_and_cleared_list_cleanup() -> Result[(), ()] {
     let text =
-        #|fn finish(take b: Bytes) -> Bytes { take b }
-        #|fn discard(take b: Bytes) {}
+        #|fn finish(take b: Bytes) -> Bytes { return take b }
+        #|fn discard(take b: Bytes) { return }
         #|pub fn main() -> Result[(), Exit] {
         #|    let mut a: Bytes = list.new()
         #|    list.push(mut a, 97)
@@ -1825,8 +1825,8 @@ fn whole_stack_cache_matches_uncached_and_invalidates_on_edit() {
 // The guard replaces the first block, so a value the loop calls lose cannot be written to
 // its frame word there.
 const BR_NARROW: String =
-    #|fn identity[T](take x: T) -> T { take x }
-    #|fn nested[T](take x: T) -> T { identity(take x) }
+    #|fn identity[T](take x: T) -> T { return take x }
+    #|fn nested[T](take x: T) -> T { return identity(take x) }
     #|fn first(x: i64) -> i64 { nested(x) }
     #|fn second(x: i64) -> i64 { nested(x) }
     #|pub fn main() -> Result[(), Exit] {
@@ -1835,8 +1835,8 @@ const BR_NARROW: String =
     #|}
 
 const BR_WIDE: String =
-    #|fn identity[T](take x: T) -> T { take x }
-    #|fn nested[T](take x: T) -> T { identity(take x) }
+    #|fn identity[T](take x: T) -> T { return take x }
+    #|fn nested[T](take x: T) -> T { return identity(take x) }
     #|fn first(x: i64) -> i64 { nested(x) }
     #|fn second(x: i64) -> i64 { nested(x) }
     #|fn direct(x: i64) -> i64 { identity(x) }
@@ -2357,4 +2357,289 @@ fn report_census_requests_and_remarks_scale_across_many_functions() -> Result[()
     }
     assert(list.slice(dbg, off, off + size) == fast_json)
     Ok(())
+}
+
+type BrFlags: plain + key {
+    evidence: bool,
+    traced: bool,
+    markers: bool,
+    omit_frames: bool,
+    x86_v3: bool,
+    root_limit: Option[u64],
+    target: member.Target,
+}
+
+type BrReports {
+    image: Bytes,
+    debug: Option[(String, Bytes)],
+    frames: List[(String, u64, String)],
+    asked: List[String],
+    stack: String,
+}
+
+fn br_same(a: BrReports, b: BrReports, what: String) {
+    assert(a.image == b.image, "image: \(what)")
+    assert(a.debug == b.debug, "debug: \(what)")
+    assert(a.frames == b.frames, "frames: \(what)")
+    assert(a.asked == b.asked, "asked: \(what)")
+    assert(a.stack == b.stack, "stack: \(what)")
+}
+
+type BrSaved: codec {
+    plan: String,
+    members: native.Members,
+    reports: native.SavedReports,
+    rows: List[native.SavedRows],
+}
+
+// The flags in the identity of a build. Builds that differ here keep their members apart.
+fn br_plan(f: BrFlags) -> String {
+    let x86 = f.target == member.X86_64Linux
+    "\(f.markers) \(f.omit_frames) \(f.x86_v3) \(x86)"
+}
+
+// Every report of `text` under `flags`, what a later process can start from, and how many
+// bodies were lowered. `saved` is what an earlier one left.
+fn br_reported(text: String, saved: Bytes, flags: BrFlags) -> (BrReports, Bytes, u64) {
+    let codec: std.codec.Codec[BrSaved] = std.codec.of()
+    let mut members = native.empty_members()
+    let mut reports: Option[(native.SavedReports, List[native.SavedRows])] = None
+    if !list.is_empty(saved) {
+        let BrSaved(
+            plan: plan,
+            members: take held,
+            reports: take left,
+            rows: take rows,
+        ) = result.unwrap(std.codec.decode(codec, saved))
+        if plan == br_plan(flags) {
+            members = take held
+        }
+        reports = Some((take left, take rows))
+    }
+    let mut m = read_single(text)
+    let mut c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    c.prof_markers = flags.markers
+    if let Some(limit) = flags.root_limit {
+        c.root_limit = Some(limit)
+    }
+    let mut s = native.incremental(code.describe(revision_fingerprint), take members)
+    s.omit_frames = flags.omit_frames
+    s.x86_v3 = flags.x86_v3
+    native.configure_reports(mut s, flags.evidence, flags.traced)
+    if let Some((take left, take rows)) = take reports {
+        native.resume_reports(mut s, take left, take rows)
+    }
+    let shell = sd_noted_shell(flags.target)
+    let read = result.unwrap(standalone.read_shell(flags.target, shell))
+    let pin = st_pin_for(read, None, 67108864)
+    let image = match standalone.compile_standalone(mut s, m, c, [], shell, pin) {
+        Ok(take image) => take image,
+        Error(e) => fail(standalone.fault_text(e)),
+    }
+    let mut work = lower.no_passes()
+    let debug = result.unwrap(standalone.remarks_sidecar(m, c, s, image, mut work))
+    let frames = result.unwrap(standalone.frame_census(m, c, s, image, true))
+    let asked = br_asked(standalone.generic_requests(m, c, s))
+    let stack = if flags.target == member.X86_64Linux {
+        native.whole_stack_v1_json(ws_rows(m, c, s))
+    } else {
+        ""
+    }
+    let mut record: Bytes = []
+    let left = option.unwrap(native.saved_reports(s))
+    let mut rows: List[native.SavedRows] = []
+    for i in 0u64 .. native.saved_groups(left) {
+        list.push(mut rows, native.saved_rows(s, left, i))
+    }
+    let next = BrSaved(
+        plan: br_plan(flags),
+        members: native.checkpoint(s),
+        reports: take left,
+        rows: take rows,
+    )
+    assert(result.is_ok(std.codec.encode(codec, mut record, next)))
+    let told = BrReports(
+        image: take image,
+        debug: take debug,
+        frames: take frames,
+        asked: take asked,
+        stack: take stack,
+    )
+    (take told, take record, s.inputs.lowered)
+}
+
+const BR_REPORTED: String =
+    #|type Wide { a: u64, b: u64, c: u64 }
+    #|fn produce(x: u64, y: u64, z: u64) -> Wide {
+    #|    return Wide(a: x + 1, b: y * 2, c: z + 3)
+    #|}
+    #|fn wrap(x: u64, y: u64, z: u64) -> u64 {
+    #|    let old = produce(x, y, z)
+    #|    let mut w = old; w.a = w.a + 10
+    #|    return w.a + w.b + w.c
+    #|}
+    #|fn held[T](take x: T) -> T { return take x }
+    #|fn early(n: u64) -> String { return if n > 3 { "many" } else { "a few" } }
+    #|fn late(n: u64) -> String { return if n > 5 { "very late" } else { "just late" } }
+    #|fn sum(xs: List[u64], n: u64) -> u64 {
+    #|    let mut total = 0u64
+    #|    for i in 0u64 .. n { total += xs[i] / 3 }
+    #|    return total
+    #|}
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let mut xs: List[u64] = []
+    #|    for i in 0u64 .. 9 { list.push(mut xs, held(i)) }
+    #|    prof.memory_point("full", list.len(xs))
+    #|    if early(sum(xs, 9)) == late(9) { return Error(Exit(status: 4)) }
+    #|    if sum(xs, 9) + wrap(1, 2, 3) == held(7) { return Error(Exit(status: 3)) }
+    #|    Ok(())
+    #|}
+    #|
+
+// A later process that starts from saved bodies has to say exactly what a clean one says, and
+// what was saved under one set of flags must not reach a build with another.
+@test
+fn reports_from_saved_bodies_match_a_clean_build() {
+    let plain = BrFlags(
+        evidence: true,
+        traced: true,
+        markers: false,
+        omit_frames: false,
+        x86_v3: false,
+        root_limit: None,
+        target: member.X86_64Linux,
+    )
+    let (cold, saved, all) = br_reported(BR_REPORTED, [], plain)
+    assert(all > 5)
+    let (warm, again, lowered) = br_reported(BR_REPORTED, saved, plain)
+    assert(lowered == 0)
+    br_same(warm, cold, "repeat")
+    let (third, _, lowered) = br_reported(BR_REPORTED, again, plain)
+    assert(lowered == 0)
+    br_same(third, cold, "second repeat")
+
+    for (
+        from,
+        to,
+    ) in [
+        ("xs[i] / 3", "xs[i] / 5"),
+        ("fn wrap(", "\n\nfn wrap("),
+        ("    let old =", "    let _ = produce(z, y, x)\n    let old ="),
+        ("pub fn main", "fn unused(x: u64) -> u64 { return x }\npub fn main"),
+        ("a: u64, b: u64, c: u64", "b: u64, a: u64, c: u64"),
+        // Each text after these takes another number and another place.
+        ("{ \"many\" }", "{ if n > 9 { \"a great many\" } else { \"many\" } }"),
+        // The helpers that later bodies name are asked for in another order.
+        (
+            "    let mut xs: List[u64] = []\n",
+            "    let mut ys: List[String] = []\n    list.push(mut ys, held(\"y\"))\n    let mut xs: List[u64] = []\n",
+        ),
+    ] {
+        let edited = swap(BR_REPORTED, from, to)
+        let (clean, _, _) = br_reported(edited, [], plain)
+        let (told, _, lowered) = br_reported(edited, saved, plain)
+        br_same(told, clean, from)
+        if from == "xs[i] / 3" {
+            assert(lowered == 1)
+        }
+    }
+
+    let mut others: List[BrFlags] = []
+    for k in 0u64 .. 6 {
+        let mut f = plain
+        match k {
+            0 => {
+                f.traced = false
+            }
+            1 => {
+                f.markers = true
+            }
+            2 => {
+                f.omit_frames = true
+            }
+            3 => {
+                f.x86_v3 = true
+            }
+            4 => {
+                f.root_limit = Some(1048576)
+            }
+            _ => {
+                f.target = member.Aarch64Linux
+            }
+        }
+        list.push(mut others, f)
+    }
+    for k in 0u64 .. list.len(others) {
+        let f = others[k]
+        let (clean, own, rows) = br_reported(BR_REPORTED, [], f)
+        let (told, _, lowered) = br_reported(BR_REPORTED, saved, f)
+        br_same(told, clean, "to flags \(k)")
+        assert(lowered == rows)
+        let (back, _, lowered) = br_reported(BR_REPORTED, own, plain)
+        br_same(back, cold, "from flags \(k)")
+        assert(lowered == all)
+    }
+}
+
+fn br_named(doc: std.json.Json, path: String) -> String {
+    match std.json.pointer(doc, path) {
+        Some(v) => string.from(option.unwrap(std.json.as_text(v))),
+        None => "",
+    }
+}
+
+// The release and copy functions the compiler makes have numbers of their own. Read as
+// numbers of types, theirs would name the package of any type with a `drop`.
+@test
+fn a_remark_names_the_package_of_a_written_callee_only() {
+    let mut shape =
+        "pub fn label(n: u64) -> String { return if n > 3 { \"many\" } else { \"few\" } }\n"
+    for i in 0u64 .. 12 {
+        string.push(mut shape, "pub resource type Held\(i) { n: u64 } drop(h) { let _ = h.n }\n")
+    }
+    let app =
+        #|type Named { a: String, b: List[String] }
+        #|fn twice(n: Named) -> List[Named] { return [clone(n), clone(n)] }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let named = Named(a: shape.label(4), b: [shape.label(2)])
+        #|    assert(list.len(twice(named)) == 2)
+        #|    Ok(())
+        #|}
+        #|
+    let Ok(
+        take mut m,
+    ) = scope_read(
+        [scope_package("shape@1", "shape", []), scope_package("app@1", "app", [("shape", 2)])],
+        ["std.string", "shape/lib.hirsel", "app/main.hirsel"],
+        [(check.STD_PACKAGE, ["string"], ""), (2, ["shape"], take shape), (3, ["main"], app)],
+    ) else {
+        fail("read")
+    }
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    let mut s = native.session()
+    native.configure_reports(mut s, true, true)
+    let image = br_forward_image(mut s, m, c)
+    let text = result
+        .unwrap(string.from_utf8(result.unwrap(standalone.remarks_json(m, c, s, image))))
+    let mut made = 0u64
+    region r {
+        let doc = result.unwrap(std.json.parse(r, text))
+        let mut i = 0u64
+        while option.is_some(std.json.pointer(doc, "/\(i)")) {
+            let callee = br_named(doc, "/\(i)/8/cost/callee")
+            let package = br_named(doc, "/\(i)/8/cost/callee_package")
+            assert(string.starts_with(callee, package), "\(callee) in \(package)")
+            if string.starts_with(callee, "{") {
+                made += 1
+            }
+            i += 1
+        }
+    }
+    assert(made > 0)
 }

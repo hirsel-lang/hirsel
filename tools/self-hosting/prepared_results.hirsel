@@ -2237,3 +2237,306 @@ pub fn missing_client_settings(client: RemoteClient) -> Option[String] waits {
     }
     None
 }
+
+// Where a build keeps what its next one reports from. Builds that ask for different reports, or
+// place markers, never read each other's.
+fn reports_key(identity: Bytes, evidence: bool, remarks: bool) -> (Bytes, Bytes) {
+    let mut framed = clone(b"hirsel.lowered_reports.v1\0")
+    list.append(mut framed, writer_identity())
+    list.append(mut framed, string.as_bytes("\(evidence) \(remarks)"))
+    let scope = standalone.sha256_bytes(framed)
+    let mut key = clone(scope)
+    list.append(mut key, identity)
+    (take scope, standalone.sha256_bytes(key))
+}
+
+/// The most bytes in one part of a value that is too long for one pack.
+const PART_BYTES: u64 = 16777216
+
+/// The most bytes that a build reads back for its reports.
+const REPORT_BYTES: u64 = 4294967296
+
+const REPORT_PART: String = "report part"
+
+type Parts: codec {
+    head: Bytes,
+    // Each part's length and the digest of the content that holds it.
+    parts: List[(u64, Bytes)],
+}
+
+fn packed(raw: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    std.zstd.encode(mut out, raw, option.unwrap(std.zstd.checked_level(1u8)))
+    let mut sealed: Bytes = list.with_capacity(list.len(out) + 8)
+    list.put_word_le(mut sealed, list.len(raw))
+    list.append(mut sealed, out)
+    take sealed
+}
+
+fn unpacked(sealed: Bytes, length: u64) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(length)
+    let data = list.slice(sealed, 8, list.len(sealed))
+    if result.is_err(std.zstd.decode(mut raw, data, length, PART_BYTES)) {
+        raw = []
+    }
+    take raw
+}
+
+// `sealed` holds what `packed` made of each part. The parts go first, so a head never names one
+// that was not stored.
+fn save_parts(
+    store: self_host.BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    take head: Bytes,
+    sealed: List[Bytes],
+) waits {
+    let mut parts: List[(u64, Bytes)] = list.with_capacity(list.len(sealed))
+    let mut total = 0u64
+    for part in sealed {
+        let length: u64 = list.word_le(part, 0)
+        total = int.saturating_add(total, length)
+        if total > REPORT_BYTES {
+            return
+        }
+        let Ok(
+            take digest,
+        ) = self_host.store_content(store, REPORT_PART, self_host.content(part)) else {
+            return
+        }
+        list.push(mut parts, (length, take digest))
+    }
+    let codec: std.codec.Codec[Parts] = std.codec.of()
+    let mut raw: Bytes = []
+    if result.is_ok(std.codec.encode(codec, mut raw, Parts(head: take head, parts: take parts))) {
+        let _ = self_host.cache_store(store, scope, key, raw)
+    }
+}
+
+fn load_parts(
+    store: self_host.BuildCache,
+    scope: Bytes,
+    key: Bytes,
+) -> Option[(Bytes, List[Bytes])] waits {
+    let Ok(Some((raw, _))) = self_host.cache_lookup_quiet(store, scope, key) else {
+        return None
+    }
+    let codec: std.codec.Codec[Parts] = std.codec.of()
+    let Ok(Parts(head: take head, parts: take parts)) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    let mut total = 0u64
+    let mut sealed: List[Bytes] = list.with_capacity(list.len(parts))
+    for (length, digest) in parts {
+        total = int.saturating_add(total, length)
+        if total > REPORT_BYTES {
+            return None
+        }
+        let part = self_host.load_content(store, REPORT_PART, digest)?
+        if list.len(part) < 8 {
+            return None
+        }
+        list.push(mut sealed, take part)
+    }
+    let out = self_host.kit_parts(
+        list.len(parts),
+        scoped fn(i: u64) -> Bytes {
+            unpacked(sealed[i], parts[i].0)
+        },
+    )
+    for i in 0u64 .. list.len(out) {
+        if list.len(out[i]) != parts[i].0 {
+            return None
+        }
+    }
+    Some((take head, take out))
+}
+
+pub fn load_reports(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    evidence: bool,
+    remarks: bool,
+) -> Option[(native.SavedReports, List[native.SavedRows])] waits {
+    let (scope, key) = reports_key(identity, evidence, remarks)
+    let (head, parts) = load_parts(store, scope, key)?
+    let codec: std.codec.Codec[native.SavedReports] = std.codec.of()
+    let saved = result.ok(std.codec.decode(codec, head))?
+    let rows: std.codec.Codec[native.SavedRows] = std.codec.of()
+    let mut groups: List[native.SavedRows] = list.with_capacity(list.len(parts))
+    for part in parts {
+        list.push(mut groups, result.ok(std.codec.decode(rows, part))?)
+    }
+    Some((take saved, take groups))
+}
+
+/// Keep the bodies that `s` lowered for its reports.
+pub fn save_reports(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    evidence: bool,
+    remarks: bool,
+    s: native.Session,
+) waits {
+    let Some(saved) = native.saved_reports(s) else {
+        return
+    }
+    let codec: std.codec.Codec[native.SavedReports] = std.codec.of()
+    let mut head: Bytes = []
+    if result.is_err(std.codec.encode(codec, mut head, saved)) {
+        return
+    }
+    let sealed = self_host.kit_parts(
+        native.saved_groups(saved),
+        scoped fn(i: u64) -> Bytes {
+            let rows: std.codec.Codec[native.SavedRows] = std.codec.of()
+            let mut raw: Bytes = []
+            if result.is_err(std.codec.encode(rows, mut raw, native.saved_rows(s, saved, i))) {
+                return []
+            }
+            packed(raw)
+        },
+    )
+    for part in sealed {
+        if list.is_empty(part) {
+            return
+        }
+    }
+    let (scope, key) = reports_key(identity, evidence, remarks)
+    save_parts(store, scope, key, take head, sealed)
+}
+
+/// The debug file, the frame census and the build evidence of one image.
+pub type Sidecars {
+    debug: Option[(String, Bytes)],
+    frames: List[(String, u64, String)],
+    evidence: String,
+}
+
+/// What the sidecars of a build depend on besides its image. `inputs` is the key that the same
+/// build would have without any report.
+pub fn sidecar_inputs(
+    inputs: Bytes,
+    identity: Bytes,
+    capture: Bytes,
+    plan: String,
+    evidence: bool,
+    census: bool,
+    prof_markers: bool,
+    report_reach: bool,
+) -> Bytes {
+    let mut framed = clone(b"hirsel.sidecars.v1\0")
+    list.append(mut framed, writer_identity())
+    list.append(mut framed, inputs)
+    list.append(mut framed, identity)
+    list.append(mut framed, standalone.sha256_bytes(capture))
+    let flags = "\(evidence) \(census) \(prof_markers) \(report_reach) \(plan)"
+    list.append(mut framed, string.as_bytes(flags))
+    standalone.sha256_bytes(framed)
+}
+
+fn sidecar_key(inputs: Bytes, image: Bytes) -> (Bytes, Bytes) {
+    let scope = standalone.sha256_bytes(b"hirsel.sidecars.v1")
+    let mut key = clone(scope)
+    list.append(mut key, inputs)
+    list.append(mut key, standalone.sha256_bytes(image))
+    (take scope, standalone.sha256_bytes(key))
+}
+
+type SidecarHead: codec {
+    debug: Option[String],
+    // How many parts hold the debug file, the evidence and the frames, in that order.
+    split: (u64, u64, u64),
+}
+
+type FrameRows: codec {
+    rows: List[(String, u64, String)],
+}
+
+fn joined(parts: List[Bytes], from: u64, count: u64) -> Bytes {
+    let mut out: Bytes = []
+    for i in from .. from + count {
+        list.append(mut out, parts[i])
+    }
+    take out
+}
+
+fn part_count(data: Bytes) -> u64 {
+    (list.len(data) + PART_BYTES - 1) / PART_BYTES
+}
+
+pub fn load_sidecars(
+    store: self_host.BuildCache,
+    inputs: Bytes,
+    image: Bytes,
+) -> Option[Sidecars] waits {
+    let (scope, key) = sidecar_key(inputs, image)
+    let (raw, parts) = load_parts(store, scope, key)?
+    let codec: std.codec.Codec[SidecarHead] = std.codec.of()
+    let SidecarHead(
+        debug: take debug,
+        split: (files, texts, tables),
+    ) = result.ok(std.codec.decode(codec, raw))?
+    if int.saturating_add(int.saturating_add(files, texts), tables) != list.len(parts) {
+        return None
+    }
+    let rows: std.codec.Codec[FrameRows] = std.codec.of()
+    let framed = joined(parts, files + texts, tables)
+    let FrameRows(rows: take frames) = result.ok(std.codec.decode(rows, framed))?
+    Some(Sidecars(
+        debug: match take debug {
+            Some(take name) => Some((take name, joined(parts, 0, files))),
+            None => None,
+        },
+        frames: take frames,
+        evidence: result.ok(string.from_utf8(joined(parts, files, texts)))?,
+    ))
+}
+
+pub fn save_sidecars(
+    store: self_host.BuildCache,
+    inputs: Bytes,
+    image: Bytes,
+    debug: Option[(String, Bytes)],
+    frames: List[(String, u64, String)],
+    evidence: String,
+) waits {
+    let empty: Bytes = []
+    let name = match debug {
+        Some((name, _)) => Some(clone(name)),
+        None => None,
+    }
+    let file = match view debug {
+        Some((_, held)) => view held,
+        None => view empty,
+    }
+    let text = string.as_bytes(evidence)
+    let rows: std.codec.Codec[FrameRows] = std.codec.of()
+    let mut table: Bytes = []
+    if result.is_err(std.codec.encode(rows, mut table, FrameRows(rows: clone(frames)))) {
+        return
+    }
+    let split = (part_count(file), part_count(text), part_count(table))
+    let codec: std.codec.Codec[SidecarHead] = std.codec.of()
+    let mut head: Bytes = []
+    if result
+        .is_err(std.codec.encode(codec, mut head, SidecarHead(debug: take name, split: split))) {
+        return
+    }
+    let sealed = self_host.kit_parts(
+        split.0 + split.1 + split.2,
+        scoped fn(i: u64) -> Bytes {
+            let (from, at) = if i < split.0 {
+                (file, i)
+            } else if i < split.0 + split.1 {
+                (text, i - split.0)
+            } else {
+                (table, i - split.0 - split.1)
+            }
+            let start = at * PART_BYTES
+            packed(list.slice(from, start, order.min(list.len(from), start + PART_BYTES)))
+        },
+    )
+    let (scope, key) = sidecar_key(inputs, image)
+    save_parts(store, scope, key, take head, sealed)
+}

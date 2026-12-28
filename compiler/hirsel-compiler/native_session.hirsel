@@ -1124,6 +1124,9 @@ type Discovery: codec {
     planned: Option[Digest],
     body: Digest,
     site: Option[String],
+    // The body itself, then what `outer_names` finds in it, named as `save_refs` does.
+    name: Digest,
+    outer: Bytes,
 }
 
 type InputCore: codec {
@@ -1253,6 +1256,14 @@ pub type Inputs {
     // The passes its bodies are compiled without, as `lower.pass_set` numbers them.
     disabled: u64,
     rows: List[Input],
+    // By function, the row of an earlier process whose body this link took over.
+    restored: List[(u32, u64)],
+    // Whether those are all of its rows and all of that process's.
+    resumed_whole: bool,
+    // For each row of an earlier process, by the name in its proof: its place and its number then.
+    resumed: Map[Digest, (u64, u32)],
+    // The number that the last body replayed had in the build it came from.
+    replayed_from: u32,
     // Published with the checked link. None means this walk did not trace.
     forwarding: Option[ForwardTrace],
     probes: lower.Probes,
@@ -1659,6 +1670,10 @@ fn inputs(object: bool) -> Inputs {
         object: object,
         disabled: 0,
         rows: ir.empty_list(),
+        restored: ir.empty_list(),
+        resumed: map.new(),
+        replayed_from: check.NONE,
+        resumed_whole: false,
         forwarding: None,
         probes: lower.probes(),
         reach: None,
@@ -2232,6 +2247,200 @@ fn previous(
     None
 }
 
+// A row that `resume_reports` read back, and the number its body had then. It has no link, so its
+// code comes from the saved members. A checked function keeps its number, which the rest of the
+// row may hold. A helper is numbered as it is asked for.
+fn restored(s: Session, object: bool, n: u64, id: u32, name: Digest) -> Option[(u64, u32)] {
+    if !s.retain_ir
+        || option.is_some(view s.link)
+        || s.inputs.object != object
+        || is_replaced(s, id) {
+        return None
+    }
+    let (slot, was) = ir.map_get(s.inputs.resumed, name)?
+    if int.widen(id) < n && was != id {
+        return None
+    }
+    Some((slot, was))
+}
+
+fn body_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    id: u32,
+) -> Option[Digest] {
+    Some(check.digest_bytes(save_refs(m, c, p, mut lidx, [id])?))
+}
+
+// The static records that `b` names, as it meets them, then the functions whose source positions
+// it holds. The first count is of the records.
+fn outer_names(b: ir.Body) -> (List[u32], u64) {
+    let mut out: List[u32] = []
+    let mut seen: Map[u32, bool] = map.new()
+    for inst in b.insts {
+        if let ir.Literal(literal: k, ..) = inst && k < lower.FUNCTION_NUMBER {
+            if ir.map_get(seen, k) == None {
+                ir.map_insert(mut seen, k, true)
+                ir.push(mut out, LITERAL_SLOT | k)
+            }
+        }
+    }
+    let records = list.len(out)
+    if b.source != 0 {
+        ir.push(mut out, source_slot(b.source))
+    }
+    if b.task_base != 0 {
+        ir.push(mut out, source_slot(b.task_base))
+    }
+    for at in b.inlined {
+        if at.base != 0 {
+            ir.push(mut out, source_slot(at.base))
+        }
+    }
+    (take out, records)
+}
+
+type Placed = InPlace | Moved(ir.Body) | Unplaced
+
+// `b` with each function and static record under the number and at the place it has in this build.
+// `from` and `to` list the same functions, and `outer` what `outer_names` finds in `b`.
+fn placed_body(
+    b: ir.Body,
+    from: List[u32],
+    to: List[u32],
+    outer: List[u32],
+    literals: List[(Digest, u32)],
+    ranks: List[u32],
+) -> Placed {
+    let (names, records) = outer_names(b)
+    if list.len(from) != list.len(to) || list.len(names) != list.len(outer) {
+        return Unplaced
+    }
+    for k in records .. list.len(names) {
+        if names[k] != outer[k] {
+            return Unplaced
+        }
+    }
+    let mut functions: Map[u32, u32] = map.new()
+    for k in 0u64 .. list.len(from) {
+        ir.map_insert(mut functions, from[k], to[k])
+    }
+    let mut texts: Map[u32, u32] = map.new()
+    for k in 0u64 .. records {
+        ir.map_insert(mut texts, names[k] ^ LITERAL_SLOT, outer[k] ^ LITERAL_SLOT)
+    }
+    let mut same = from == to
+    let mut held: List[(u64, u32, u32)] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Literal(literal: number, placed: at, ..) = b.insts[k] else {
+            continue
+        }
+        let (next, place) = if number >= lower.FUNCTION_NUMBER {
+            let Some(f) = ir.map_get(functions, number ^ lower.FUNCTION_NUMBER) else {
+                return Unplaced
+            }
+            if int.widen(f) >= list.len(ranks) {
+                return Unplaced
+            }
+            (lower.FUNCTION_NUMBER | f, ranks[int.widen(f)])
+        } else {
+            let Some(text) = ir.map_get(texts, number) else {
+                return Unplaced
+            }
+            if int.widen(text) >= list.len(literals) {
+                return Unplaced
+            }
+            (text, literals[int.widen(text)].1)
+        }
+        if next != number || place != at {
+            same = false
+        }
+        ir.push(mut held, (k, next, place))
+    }
+    if same {
+        return InPlace
+    }
+    let mut out = ir.dup(b)
+    for (k, number, place) in held {
+        if let ir.Literal(result: r, ..) = out.insts[k] {
+            out.insts[k] = ir.Literal(result: r, literal: number, placed: place)
+        }
+    }
+    for k in 0u64 .. list.len(out.calls) {
+        match out.calls[k].callee {
+            ir.Direct(f) => {
+                let Some(g) = ir.map_get(functions, f) else {
+                    return Unplaced
+                }
+                out.calls[k].callee = ir.Direct(g)
+            }
+            ir.TaskEntry(f) => {
+                let Some(g) = ir.map_get(functions, f) else {
+                    return Unplaced
+                }
+                out.calls[k].callee = ir.TaskEntry(g)
+            }
+            ir.Indirect(..) | ir.Closure(..) | ir.Runtime(..) | ir.Import(..) => {}
+        }
+    }
+    for k in 0u64 .. list.len(out.addresses) {
+        if let ir.FunctionBase(f) = out.addresses[k].base {
+            let Some(g) = ir.map_get(functions, f) else {
+                return Unplaced
+            }
+            out.addresses[k].base = ir.FunctionBase(g)
+        }
+    }
+    Moved(take out)
+}
+
+fn emit_restored(
+    s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    old: u64,
+    take moved: Option[ir.Body],
+    take row: Input,
+) -> Result[member.Member, String] {
+    let mut row = take row
+    let built = {
+        let body = match view moved {
+            Some(b) => view b,
+            None => view s.inputs.rows[old].core.body,
+        }
+        match cached_member(mut batch, m, c, id, body, row.core.queries) {
+            Some(take item) => {
+                row.reused = true
+                take item
+            },
+            None => {
+                row.reused = false
+                compile_counted(
+                    body,
+                    id,
+                    batch.target,
+                    false,
+                    codegen(batch),
+                    mut batch.spans.passes,
+                )?
+            },
+        }
+    }
+    match take moved {
+        Some(take b) => {
+            row.core.body = take b
+        },
+        None => ir.push(mut batch.next.restored, (id, old)),
+    }
+    ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+    ir.push(mut batch.next.rows, take row)
+    Ok(take built)
+}
+
 fn with_values(row: Input) -> List[u32] {
     let mut out = ir.dup(row.core.functions)
     ir.extend(mut out, row.core.numbers)
@@ -2544,6 +2753,54 @@ fn embedded_match(
     true
 }
 
+fn embedded_rows(
+    mut lidx: check.LoweringIndex,
+    reads: List[(Digest, u8, Digest, u64)],
+) -> Option[List[u64]] {
+    let mut out: List[u64] = []
+    for (name, _, _, _) in reads {
+        ir.push(mut out, int.widen(check.resolve_fn_id(mut lidx, name)?))
+    }
+    Some(take out)
+}
+
+// Whether the body of row `old` can stand for one whose references are now `resolved`, and its
+// copy for this build if the numbers in it changed.
+fn replayed_body(
+    s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut batch: Batch,
+    mut lidx: check.LoweringIndex,
+    old: u64,
+    linked: bool,
+    outer: Bytes,
+    resolved: List[u32],
+) -> Option[Option[ir.Body]] {
+    let held = with_values(s.inputs.rows[old])
+    if linked {
+        return if resolved == held && same_literals(s, batch.next, old) {
+            Some(None)
+        } else {
+            None
+        }
+    }
+    let named = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, outer)?
+    match placed_body(
+        s.inputs.rows[old].core.body,
+        held,
+        resolved,
+        named,
+        batch.next.literals,
+        batch.next.ranks,
+    ) {
+        InPlace => Some(None),
+        Moved(take b) => Some(Some(take b)),
+        Unplaced => None,
+    }
+}
+
 fn reachable_member(
     s: Session,
     mut batch: Batch,
@@ -2557,6 +2814,7 @@ fn reachable_member(
     instances: Map[u32, String],
     allow_hooks: bool,
 ) -> Result[member.Member, String] {
+    batch.next.replayed_from = id
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     let name = if let Some(label) = map.get(instances, id) {
@@ -2599,7 +2857,18 @@ fn reachable_member(
     // A previous quiet walk has no choices to replay. Lower again when tracing
     // starts, still allowing emit_member to share identical machine code.
     if let Some(d) = key && (!p.forward.trace || option.is_some(view s.inputs.forwarding)) {
-        if let Some(old) = previous(s, batch.target, batch.next.object, id, name) {
+        let linked = previous(s, batch.target, batch.next.object, id, name)
+        let found = match linked {
+            Some(slot) => Some((slot, id)),
+            None => if map.is_empty(s.inputs.resumed) {
+                None
+            } else if let Some(called) = body_name(m, c, p, mut lidx, id) {
+                restored(s, batch.next.object, n, id, called)
+            } else {
+                None
+            },
+        }
+        if let Some((old, was)) = found {
             if list.len(s.inputs.rows[old].discovery) == 1 {
                 let (proof, saved_edges) = view s.inputs.rows[old].discovery[0]
                 if proof.base == base
@@ -2614,8 +2883,11 @@ fn reachable_member(
                         == premises.Match {
                     let site_ok = match view proof.site {
                         None => true,
-                        Some(expected) => match check.body_site(m, c, i, mut marks) {
-                            Some(actual) => actual == expected,
+                        Some(expected) => match embedded_rows(mut lidx, proof.embedded) {
+                            Some(
+                                rows,
+                            ) => check.body_sites_for(m, c, i, rows, mut marks)
+                                == Some(ir.dup(expected)),
                             None => false,
                         },
                     }
@@ -2623,34 +2895,63 @@ fn reachable_member(
                         let h_start = list.len(p.helpers)
                         if let Some(
                             take resolved,
-                        ) = resolve_saved_refs(
-                            m,
-                            c,
-                            mut p,
-                            mut batch,
-                            mut lidx,
-                            saved_edges,
-                        ) && resolved == with_values(s.inputs.rows[old])
-                            && same_literals(s, batch.next, old) {
-                            let row = Input(
-                                definition: take name,
-                                core: InputCore(
-                                    body: ir.empty(),
-                                    functions: ir.dup(s.inputs.rows[old].core.functions),
-                                    numbers: ir.dup(s.inputs.rows[old].core.numbers),
-                                    queries: ir.dup(s.inputs.rows[old].core.queries),
-                                ),
-                                discovery: [(ir.dup(proof), ir.dup(saved_edges))],
-                                reused: true,
-                                replayed: true,
-                                // The numbers of this build. A helper leaves no word out.
-                                known: if i < n {
-                                    ir.dup(p.known[i])
-                                } else {
-                                    ir.empty_list()
-                                },
-                            )
-                            return Ok(share(s, mut batch, id, old, take row))
+                        ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved_edges) {
+                            if let Some(
+                                take placing,
+                            ) = replayed_body(
+                                s,
+                                m,
+                                c,
+                                mut p,
+                                mut batch,
+                                mut lidx,
+                                old,
+                                linked != None,
+                                proof.outer,
+                                resolved,
+                            ) {
+                                batch.next.replayed_from = was
+                                let direct = list.len(s.inputs.rows[old].core.functions)
+                                let row = Input(
+                                    definition: take name,
+                                    core: InputCore(
+                                        body: ir.empty(),
+                                        functions: ir.dup(ir.slice_list(resolved, 0, direct)),
+                                        numbers: ir
+                                            .dup(ir.slice_list(
+                                            resolved,
+                                            direct,
+                                            list.len(resolved),
+                                        )),
+                                        queries: ir.dup(s.inputs.rows[old].core.queries),
+                                    ),
+                                    discovery: [(ir.dup(proof), ir.dup(saved_edges))],
+                                    reused: true,
+                                    replayed: true,
+                                    // The numbers of this build. A helper leaves no word out.
+                                    known: if i < n {
+                                        ir.dup(p.known[i])
+                                    } else {
+                                        ir.empty_list()
+                                    },
+                                )
+                                if linked != None {
+                                    return Ok(share(s, mut batch, id, old, take row))
+                                }
+                                return match emit_restored(
+                                    s,
+                                    mut batch,
+                                    m,
+                                    c,
+                                    id,
+                                    old,
+                                    take placing,
+                                    take row,
+                                ) {
+                                    Ok(take item) => Ok(take item),
+                                    Error(why) => Error(compile_error(m, c, i, why)),
+                                }
+                            }
                         }
                         forget_helpers(mut p, mut batch, h_start)
                     }
@@ -2673,14 +2974,28 @@ fn reachable_member(
     }
     if let Some(d) = key {
         let named = with_values(row)
+        let (others, _) = outer_names(row.core.body)
         if let (
             Some(take saved_edges),
             Some(take embedded),
-        ) = (save_refs(m, c, p, mut lidx, named), embedded_reads(m, c, p, mut lidx, outside)) {
+            Some(called),
+            Some(take outer),
+        ) = (
+            save_refs(m, c, p, mut lidx, named),
+            embedded_reads(m, c, p, mut lidx, outside),
+            body_name(m, c, p, mut lidx, id),
+            save_refs(m, c, p, mut lidx, others),
+        ) {
             let site = if list.is_empty(row.core.body.sites) {
                 None
             } else {
-                check.body_site(m, c, i, mut marks)
+                let mut rows: List[u64] = []
+                for fact in outside {
+                    if fact.kind == lower.EMBEDDED {
+                        ir.push(mut rows, int.widen(fact.slot))
+                    }
+                }
+                check.body_sites_for(m, c, i, rows, mut marks)
             }
             if list.is_empty(row.core.body.sites) || option.is_some(view site) {
                 let proof = Discovery(
@@ -2689,6 +3004,8 @@ fn reachable_member(
                     planned: planned(p, id, row.core.functions),
                     body: d,
                     site: take site,
+                    name: called,
+                    outer: take outer,
                 )
                 row.discovery = [(take proof, take saved_edges)]
             }
@@ -2937,6 +3254,14 @@ fn publish(
     // its ordered inputs must still be usable after a refusal.
     for pair in shared {
         let (slot, old) = pair
+        ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
+    }
+    ready
+        .resumed_whole = !list.is_empty(ready.restored)
+        && list.len(ready.restored) == list.len(ready.rows)
+        && list.len(ready.rows) == list.len(s.inputs.rows)
+    for (id, old) in replace(mut ready.restored, ir.empty_list()) {
+        let slot = option.unwrap(ir.map_get(ready.index, id))
         ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
     }
     if !list.is_empty(s.inputs.facts.backing)
@@ -3918,6 +4243,321 @@ pub fn take_lowering(mut s: Session) -> Lowering {
         fn_proofs: replace(mut s.inputs.fn_proofs, ir.empty_list()),
         proofs: replace(mut s.inputs.proofs, map.new()),
     )
+}
+
+// What a lowering kept for reports depends on beyond the base that each body's proof names.
+type ReportFlags: codec + key {
+    object: bool,
+    traced: bool,
+    omit_frames: bool,
+    x86_v3: bool,
+    recording: bool,
+    check_all: bool,
+    disabled: u64,
+}
+
+type SavedDecision: codec {
+    place: u32,
+    kind: String,
+    outcome: String,
+    pass: String,
+    reason: String,
+    reason_kind: u8,
+    evidence_json: String,
+    insns: u64,
+    spills: u64,
+    calls: u64,
+    next_step: String,
+    decision_id: String,
+    mechanism: String,
+}
+
+/// What `saved_reports` leaves for a later process, besides the bodies in its groups.
+pub opaque type SavedReports: codec {
+    flags: ReportFlags,
+    probes: lower.Probes,
+    ids: List[u32],
+}
+
+type SavedRow: codec {
+    id: u32,
+    input: Input,
+    choices: Option[List[(u64, u32, u64, u8)]],
+    decisions: Option[List[SavedDecision]],
+}
+
+/// One group of the lowered bodies that `saved_rows` took.
+pub opaque type SavedRows: codec {
+    rows: List[SavedRow],
+}
+
+const ROWS_IN_GROUP: u64 = 256
+
+fn report_flags(s: Session) -> ReportFlags {
+    ReportFlags(
+        object: s.inputs.object,
+        traced: s.trace_forwarding,
+        omit_frames: s.omit_frames,
+        x86_v3: s.x86_v3,
+        recording: s.recording,
+        check_all: s.check_all,
+        disabled: s.inputs.disabled,
+    )
+}
+
+fn outcome_tag(outcome: lower.ForwardOutcome) -> u8 {
+    match outcome {
+        Applied => 0,
+        Missed(SharedTemporary) => 1,
+        Missed(ShortReload) => 2,
+        Missed(ReusedReload) => 3,
+        Missed(StoreShape) => 4,
+        Missed(NoSingleStore) => 5,
+        Missed(ObservedOutput) => 6,
+        Missed(SlotOverlap) => 7,
+        Missed(ClobberedDestination) => 8,
+        Missed(UnsafeFailurePath) => 9,
+        Missed(Conflicting) => 10,
+        Missed(Isolated) => 11,
+    }
+}
+
+fn tagged_outcome(tag: u8) -> Option[lower.ForwardOutcome] {
+    match tag {
+        0 => Some(Applied),
+        1 => Some(Missed(SharedTemporary)),
+        2 => Some(Missed(ShortReload)),
+        3 => Some(Missed(ReusedReload)),
+        4 => Some(Missed(StoreShape)),
+        5 => Some(Missed(NoSingleStore)),
+        6 => Some(Missed(ObservedOutput)),
+        7 => Some(Missed(SlotOverlap)),
+        8 => Some(Missed(ClobberedDestination)),
+        9 => Some(Missed(UnsafeFailurePath)),
+        10 => Some(Missed(Conflicting)),
+        11 => Some(Missed(Isolated)),
+        _ => None,
+    }
+}
+
+fn reason_tag(kind: lower.ReasonKind) -> u8 {
+    match kind {
+        SafetyLimit => 0,
+        Profitability => 1,
+        Unsupported => 2,
+        UnavailableData => 3,
+    }
+}
+
+fn tagged_reason(tag: u8) -> Option[lower.ReasonKind] {
+    match tag {
+        0 => Some(SafetyLimit),
+        1 => Some(Profitability),
+        2 => Some(Unsupported),
+        3 => Some(UnavailableData),
+        _ => None,
+    }
+}
+
+fn saved_decision(d: lower.DecisionNote) -> SavedDecision {
+    SavedDecision(
+        place: d.place,
+        kind: ir.dup(d.kind),
+        outcome: ir.dup(d.outcome),
+        pass: ir.dup(d.pass),
+        reason: ir.dup(d.reason),
+        reason_kind: reason_tag(d.reason_kind),
+        evidence_json: ir.dup(d.evidence_json),
+        insns: d.insns,
+        spills: d.spills,
+        calls: d.calls,
+        next_step: ir.dup(d.next_step),
+        decision_id: ir.dup(d.decision_id),
+        mechanism: ir.dup(d.mechanism),
+    )
+}
+
+fn read_decision(take d: SavedDecision) -> Option[lower.DecisionNote] {
+    let reason_kind = tagged_reason(d.reason_kind)?
+    let SavedDecision(
+        place: place,
+        kind: take kind,
+        outcome: take outcome,
+        pass: take pass,
+        reason: take reason,
+        evidence_json: take evidence_json,
+        insns: insns,
+        spills: spills,
+        calls: calls,
+        next_step: take next_step,
+        decision_id: take decision_id,
+        mechanism: take mechanism,
+        ..,
+    ) = take d
+    Some(lower.DecisionNote(
+        place: place,
+        kind: take kind,
+        outcome: take outcome,
+        pass: take pass,
+        reason: take reason,
+        reason_kind: reason_kind,
+        evidence_json: take evidence_json,
+        insns: insns,
+        spills: spills,
+        calls: calls,
+        next_step: take next_step,
+        decision_id: take decision_id,
+        mechanism: take mechanism,
+    ))
+}
+
+/// What a later process needs, with every group of `saved_rows`, to report from the bodies that
+/// the reports of `s` read.
+pub fn saved_reports(s: Session) -> Option[SavedReports] {
+    if !s.retain_ir || option.is_some(view s.assembly) || option.is_none(view s.link) {
+        return None
+    }
+    let mut ids: List[u32] = list.with_capacity(map.len(s.inputs.index))
+    for (id, slot) in s.inputs.index {
+        if list.len(s.inputs.rows[slot].discovery) == 1 {
+            ir.push(mut ids, id)
+        }
+    }
+    list.sort_ordered(mut ids)
+    Some(SavedReports(flags: report_flags(s), probes: ir.dup(s.inputs.probes), ids: take ids))
+}
+
+pub fn saved_groups(saved: SavedReports) -> u64 {
+    (list.len(saved.ids) + ROWS_IN_GROUP - 1) / ROWS_IN_GROUP
+}
+
+/// Group `at` of the bodies in `saved`, which came from `s`: each with the proof that admits it
+/// and the choices its lowering noted.
+pub fn saved_rows(s: Session, saved: SavedReports, at: u64) -> SavedRows {
+    let first = at * ROWS_IN_GROUP
+    let end = order.min(list.len(saved.ids), first + ROWS_IN_GROUP)
+    let mut rows: List[SavedRow] = list.with_capacity(ROWS_IN_GROUP)
+    for i in first .. end {
+        let id = saved.ids[i]
+        let mut choices: Option[List[(u64, u32, u64, u8)]] = None
+        let mut decisions: Option[List[SavedDecision]] = None
+        if let Some(trace) = view s.inputs.forwarding {
+            if let Some(found) = map.get(trace.rows, id) {
+                let mut out: List[(u64, u32, u64, u8)] = list.with_capacity(list.len(found))
+                for r in found {
+                    ir.push(
+                        mut out,
+                        (r.site.body, r.site.call, r.site.pass, outcome_tag(r.outcome)),
+                    )
+                }
+                choices = Some(take out)
+            }
+            if let Some(found) = map.get(trace.decisions, id) {
+                let mut out: List[SavedDecision] = list.with_capacity(list.len(found))
+                for d in found {
+                    ir.push(mut out, saved_decision(d))
+                }
+                decisions = Some(take out)
+            }
+        }
+        ir.push(
+            mut rows,
+            SavedRow(
+                id: id,
+                input: ir.dup(s.inputs.rows[option.unwrap(ir.map_get(s.inputs.index, id))]),
+                choices: take choices,
+                decisions: take decisions,
+            ),
+        )
+    }
+    SavedRows(rows: take rows)
+}
+
+/// Whether the build took over every body that `resume_reports` gave it and lowered no other, so
+/// that saving them again would write the same groups.
+pub fn reports_unchanged(s: Session) -> bool {
+    s.inputs.resumed_whole
+}
+
+/// Start a build that reports from the bodies an earlier one left in `saved_reports` and
+/// `saved_rows`. Set every flag of the session first: bodies lowered under others are not taken
+/// up. Each body still has to match its proof.
+pub fn resume_reports(mut s: Session, take saved: SavedReports, take groups: List[SavedRows]) {
+    if !s.retain_ir
+        || option.is_some(view s.assembly)
+        || option.is_some(view s.link)
+        || !list.is_empty(s.inputs.rows) {
+        return
+    }
+    let SavedReports(flags: flags, probes: take probes, ids: ids) = take saved
+    let mut wanted = report_flags(s)
+    wanted.object = flags.object
+    if flags != wanted {
+        return
+    }
+    let mut trace = ForwardTrace(
+        revision: [0; 8],
+        rows: map.new(),
+        decisions: map.new(),
+        bounds_decisions: map.new(),
+    )
+    let mut rows: List[Input] = list.with_capacity(list.len(ids))
+    let mut index: Map[u32, u64] = map.new()
+    let mut resumed: Map[Digest, (u64, u32)] = map.new()
+    for take group in groups {
+        let SavedRows(rows: take packed) = take group
+        for take entry in packed {
+            let SavedRow(
+                id: id,
+                input: take row,
+                choices: take choices,
+                decisions: take decisions,
+            ) = take entry
+            if let Some(found) = choices {
+                let mut out: List[lower.ForwardRemark] = list.with_capacity(list.len(found))
+                for (body, call, pass, tag) in found {
+                    let Some(outcome) = tagged_outcome(tag) else {
+                        return
+                    }
+                    ir.push(
+                        mut out,
+                        lower.ForwardRemark(
+                            site: lower.ForwardSite(body: body, call: call, pass: pass),
+                            outcome: outcome,
+                        ),
+                    )
+                }
+                ir.map_insert(mut trace.rows, id, take out)
+            }
+            if let Some(take found) = take decisions {
+                let mut out: List[lower.DecisionNote] = list.with_capacity(list.len(found))
+                for take d in found {
+                    let Some(take note) = read_decision(take d) else {
+                        return
+                    }
+                    ir.push(mut out, take note)
+                }
+                ir.map_insert(mut trace.decisions, id, take out)
+            }
+            if list.len(row.discovery) != 1 {
+                return
+            }
+            ir.map_insert(mut resumed, row.discovery[0].0.name, (list.len(rows), id))
+            ir.map_insert(mut index, id, list.len(rows))
+            ir.push(mut rows, take row)
+        }
+    }
+    if list.len(rows) != list.len(ids) {
+        return
+    }
+    s.inputs.object = flags.object
+    s.inputs.probes = take probes
+    s.inputs.rows = take rows
+    s.inputs.index = take index
+    s.inputs.resumed = take resumed
+    if s.trace_forwarding {
+        s.inputs.forwarding = Some(take trace)
+    }
 }
 
 fn member_lowering_id(
