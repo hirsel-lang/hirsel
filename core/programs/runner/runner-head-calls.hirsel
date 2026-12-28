@@ -1151,6 +1151,13 @@ scoped type TurnQueue {
     session: View[Option[SessionWork]],
 }
 
+fn row_queue(ports: HeadPorts, row_id: u64, queue_id: u64) -> Option[View[SessionQueue]] in ports {
+    match map.get(ports.cross_queues, queue_id) {
+        Some(binding) if binding.row == row_id => Some(binding),
+        Some(_) | None => None,
+    }
+}
+
 // The queues of a row share one lease: they are reclaimed before anything under the row's
 // next lease arrives. `lease` keeps one read of it for consecutive queues of a row.
 fn cross_queue(
@@ -1158,12 +1165,7 @@ fn cross_queue(
     meta: CrossQueueDeliveryMeta,
     mut lease: Option[(u64, bool)],
 ) -> Option[View[Arc[store.QueueOwner]]] in ports {
-    let Some(binding) = map.get(ports.cross_queues, meta.queue_id) else {
-        return None
-    }
-    if binding.row != meta.row_id {
-        return None
-    }
+    let binding = row_queue(ports, meta.row_id, meta.queue_id)?
     let active = match lease {
         Some((row, active)) if row == meta.row_id => active,
         Some(_) | None => {
@@ -1675,39 +1677,49 @@ fn ordered_delivery_committed(
             ),
         ) => {
             let issue = store.queue_issue_committed(take owner, p, ticket)
-            QueueDelivery(
-                request,
-                payload: LocalQueueDelivery(LocalQueueReply(
-                    deferred: None,
-                    wake: take wake,
-                    waker,
-                    to: take to,
-                    size: list.len(raw),
-                    answer: QueueAnswer(
-                        position: Numbered(take issue),
-                        version: 0,
-                        body: ready_reply(take raw),
-                        credit: take writer,
-                        head: Some(take head),
-                        fence: None,
-                    ),
-                    watch: take watch,
-                )),
+            let reply = LocalQueueReply(
+                deferred: None,
+                wake: take wake,
+                waker,
+                to: take to,
+                size: list.len(raw),
+                answer: QueueAnswer(
+                    position: Numbered(take issue),
+                    version: 0,
+                    body: ready_reply(take raw),
+                    credit: take writer,
+                    head: Some(take head),
+                    fence: None,
+                ),
+                watch: take watch,
             )
+            QueueDelivery(request, payload: LocalQueueDelivery(box.new(take reply)))
         },
     }
 }
 
-fn sent_delivery(route: TurnRoute, admitted: bool, take outcome: Outcome) -> QueueDelivery {
+fn sent_delivery(
+    q: LocalTurnCall,
+    row_id: u64,
+    ordered: CrossOrderedMeta,
+    admitted: bool,
+    take outcome: Outcome,
+) -> QueueDelivery {
     QueueDelivery(
-        request: route.request,
+        request: q.request,
         payload: CrossQueueDelivery(CrossQueueReply(
             body: fresh_reply(take outcome),
-            position: match route.owner {
-                Some(_) if admitted => CrossUnnumbered(route.call.position),
-                Some(_) | None => InvalidQueueSend,
+            position: if admitted {
+                CrossUnnumbered(q.id)
+            } else {
+                InvalidQueueSend
             },
-            meta: turn_route_meta(route),
+            meta: CrossQueueDeliveryMeta(
+                row_id,
+                send_id: ordered.send_id,
+                queue_id: ordered.queue_id,
+                position: q.id,
+            ),
         )),
     )
 }
@@ -1898,27 +1910,29 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
     q: LocalTurnCall,
-    route: TurnRoute,
+    row_id: u64,
+    ordered: CrossOrderedMeta,
+    work: Option[SessionWork],
     owner: u64,
     entry: TurnEntry,
     mut turn_now: Option[u64],
     authority: QueueAuthority,
 ) -> Result[(), store.Error] waits {
-    let preflight = if entry.reply_max > int.widen(route.ordered.reply_max) {
+    let preflight = if entry.reply_max > int.widen(ordered.reply_max) {
         Some(Overloaded)
     } else {
-        clone(route.ordered.refusal)
+        clone(ordered.refusal)
     }
-    let current = match route.owner {
-        Some(bound) => match authority {
-            ClaimedSession => claimed_owner_current(hd.db, bound, owner)?,
-            CheckRequest => store.queue_session_matches(hd.db, bound, q.caller, owner)?,
+    let current = match row_queue(hd.ports, row_id, ordered.queue_id) {
+        Some(binding) => match authority {
+            ClaimedSession => claimed_owner_current(hd.db, binding.owner, owner)?,
+            CheckRequest => store.queue_session_matches(hd.db, binding.owner, q.caller, owner)?,
         },
         None => false,
     }
     let admitted = current && send_admitted(entry, preflight)
-    let sent_by = match view route.work {
-        Some(work) => hooked_session(hd.r, Some(work.id)),
+    let sent_by = match view work {
+        Some(held) => hooked_session(hd.r, Some(held.id)),
         None => None,
     }
     let outcome = run_local_in_turn(
@@ -1933,9 +1947,12 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
         mut turn_now,
     )?
     if option.is_some(hd.last) {
-        list.push(mut queued_batch, sent_delivery(route, admitted, take outcome))
+        list.push(mut queued_batch, sent_delivery(q, row_id, ordered, admitted, take outcome))
     } else {
-        release_turn_answer(mut hd, OrderedAnswer(sent_delivery(route, admitted, take outcome)))
+        release_turn_answer(
+            mut hd,
+            OrderedAnswer(sent_delivery(q, row_id, ordered, admitted, take outcome)),
+        )
     }
     Ok(())
 }
