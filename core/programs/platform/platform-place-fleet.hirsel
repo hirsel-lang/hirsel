@@ -22,7 +22,7 @@ type FleetWork: send =
     | ReadPage(Bytes, u64, List[PlaceLine])
     | FindPlace(Bytes)
     | TakeStart(Inline[u8, 41])
-    | KeepRecord(String)
+    | KeepRecord(String, Option[u64])
 
 type FleetAsk: send {
     id: PlacesId,
@@ -50,6 +50,12 @@ type OwedEnding: send {
     deadline: u64
 }
 
+type WaitingChange: send {
+    root: String,
+    caller: PlaceCaller,
+    frame: Bytes
+}
+
 type FleetPlaces {
     next: u64,
     asks: Map[u64, FleetAsk],
@@ -57,6 +63,8 @@ type FleetPlaces {
     endings: List[OwedEnding],
     starts: Map[String, HeldStart],
     records: Map[String, RecordedPlaces],
+    settled: Map[String, u64],
+    waiting: List[WaitingChange],
     /// `false` until this process has looked for the Apps whose Places it records.
     records_read: bool
 }
@@ -85,6 +93,8 @@ fn no_fleet_places() -> FleetPlaces {
         endings: list.new(),
         starts: map.new(),
         records: map.new(),
+        settled: map.new(),
+        waiting: list.new(),
         records_read: false,
     )
 }
@@ -528,7 +538,7 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
     let mut found: Option[u64] = None
     for (sequence, held) in h.fleet_places.asks {
         if let EnsurePlace(..) = view held.action {
-            if !places_recorded(h, held.id.root) {
+            if settled_root(h, held.id.root) || !places_recorded(h, held.id.root) {
                 continue
             }
         }
@@ -965,8 +975,8 @@ fn fleet_decided(
         }
         return Ok(FleetReply(list.new()))
     }
-    if let KeepRecord(root) = view held.work {
-        record_named(mut h, root, answer == PlacesKept)
+    if let KeepRecord(root, attempt) = view held.work {
+        record_named(mut h, root, attempt, answer == PlacesKept)
         return Ok(FleetReply(list.new()))
     }
     if let PlacesRefused(why) = answer {
@@ -1037,7 +1047,12 @@ fn fleet_decided(
             }
         },
         (
-            MakePlace(_) | MakeFork(_) | ReadPage(..) | FindPlace(_) | TakeStart(_) | KeepRecord(_),
+            MakePlace(_)
+                | MakeFork(_)
+                | ReadPage(..)
+                | FindPlace(_)
+                | TakeStart(_)
+                | KeepRecord(..),
             operator.PlaceEnsured(..)
                 | operator.PlaceGone(..)
                 | operator.PlaceEnded(..)
@@ -1060,6 +1075,11 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
     let now = h.observed_mono_ns
     let mut late: List[u64] = list.new()
     for (sequence, held) in h.fleet_places.asks {
+        if let EnsurePlace(..) = view held.action {
+            if settled_root(h, held.id.root) {
+                continue
+            }
+        }
         if held.deadline <= now {
             list.push(mut late, sequence)
         }
@@ -1069,8 +1089,8 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
         let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
             continue
         }
-        if let KeepRecord(root) = view held.work {
-            record_named(mut h, root, false)
+        if let KeepRecord(root, attempt) = view held.work {
+            record_named(mut h, root, attempt, false)
         }
         if let Some(waiter) = view held.waiter {
             list.push(
@@ -1106,6 +1126,11 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
 fn fleet_ask_timer(h: Host, prior: Option[u64]) -> Option[u64] {
     let mut next = prior
     for (_, held) in h.fleet_places.asks {
+        if let EnsurePlace(..) = view held.action {
+            if settled_root(h, held.id.root) {
+                continue
+            }
+        }
         if option.is_none(next) || Some(held.deadline) < next {
             next = Some(held.deadline)
         }
@@ -1146,6 +1171,13 @@ fn fleet_ask_cancelled(mut h: Host, child: launcher.Child, n: u64) {
             map.insert(mut h.fleet_places.asks, sequence, take left)
         }
     }
+    let mut waiting: List[WaitingChange] = list.new()
+    for change in h.fleet_places.waiting {
+        if change.caller.number != n || !launcher.same_child(change.caller.child, child) {
+            list.push(mut waiting, clone(change))
+        }
+    }
+    h.fleet_places.waiting = take waiting
     let mut kept: List[OwedEnding] = list.new()
     for held in h.fleet_places.endings {
         if held.waiter.number != n || !launcher.same_child(held.waiter.child, child) {

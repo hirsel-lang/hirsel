@@ -44,6 +44,7 @@ type RecordedPlaces: send {
     covered: u64,
     uploaded: Option[Inline[u8, 32]],
     kept: Option[(Inline[u8, 32], u64)],
+    settle_attempt: Option[u64],
     step: RecordStep
 }
 
@@ -66,11 +67,17 @@ fn new_record(at: u64) -> RecordedPlaces {
         covered: 0u64,
         uploaded: None,
         kept: None,
+        settle_attempt: None,
         step: RecordWaiting(at),
     )
 }
 
+fn settled_root(h: Host, root: String) -> bool {
+    map.contains(h.fleet_places.settled, root)
+}
+
 fn note_places(mut h: Host, root: String, urgent: bool) {
+    let urgent = urgent || settled_root(h, root)
     // The first look after a start finds every App.
     if !h.fleet_places.records_read {
         return
@@ -202,6 +209,20 @@ fn draft_places(h: Host, root: String) -> Result[Option[DraftedPlaces], Refused]
     if seat.group_incarnation != g.incarnation {
         return Ok(None)
     }
+    let settling = settled_root(h, root)
+    if settling {
+        for job in h.publishes {
+            if job.config.root == root {
+                return Error(Busy(0u64))
+            }
+        }
+        let owner = vol_read(h, root)
+        if option.is_some(owner.cut)
+            || option.is_some(owner.prep)
+            || option.is_some(st(store.get(reader, snap, h.t.active, root))?) {
+            return Error(Busy(0u64))
+        }
+    }
     let mut record = PlacesRecord(
         format: PLACES_FORMAT,
         root: string.from(root),
@@ -237,6 +258,9 @@ fn draft_places(h: Host, root: String) -> Result[Option[DraftedPlaces], Refused]
         if id.root != root || id.generation != g.generation {
             break
         }
+        if settling && option.is_some(c.pending) {
+            return Error(Busy(0u64))
+        }
         list.push(mut record.configs, (string.from(id.param), recorded_config(c)))
         let mut births = st(store.find(
             reader,
@@ -246,6 +270,16 @@ fn draft_places(h: Host, root: String) -> Result[Option[DraftedPlaces], Refused]
             Included(clone(id)),
         ))?
         while let Some((name, child)) = st(store.next(reader, mut births))? {
+            if settling {
+                let v = vol_read(h, name)
+                if option.is_some(v.cut)
+                    || option.is_some(v.prep)
+                    || option.is_some(v.class_install)
+                    || option.is_some(child.recovery)
+                    || option.is_some(st(store.get(reader, snap, h.t.active, name))?) {
+                    return Error(Busy(0u64))
+                }
+            }
             if option.is_some(child.retiring) {
                 continue
             }
@@ -319,9 +353,13 @@ fn name_record(
     generation: u64,
     mut held: RecordedPlaces,
     named: Option[NamedRecord],
+    settled: Option[u64],
 ) {
     let operation = fresh_operation(h)
-    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+    let deadline = match settled {
+        Some(_) => 0xffffffffffffffffu64,
+        None => std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS),
+    }
     queue_fleet_ask(
         mut h,
         PlacesId(root: string.from(root), generation, param: ""),
@@ -331,8 +369,9 @@ fn name_record(
                 Some(record) => Kept(record.digest, record.behind),
                 None => TooLarge,
             },
+            settled,
         ),
-        KeepRecord(string.from(root)),
+        KeepRecord(string.from(root), settled),
         None,
         deadline,
     )
@@ -355,7 +394,8 @@ fn report_oversize(
     // Creations continue, but the next upload must be named even if its digest repeats.
     held.needed = held.covered
     held.kept = None
-    name_record(mut h, root, generation, mut held, None)
+    let attempt = held.settle_attempt
+    name_record(mut h, root, generation, mut held, None, attempt)
     true
 }
 
@@ -387,10 +427,15 @@ fn record_step(
     )
     if held.kept == Some((named.digest, named.behind)) {
         record_covered(mut held, named, now)
+        if option.is_some(held.settle_attempt) {
+            let settled = held.settle_attempt
+            name_record(mut h, root, drafted.generation, mut held, Some(named), settled)
+            return Ok(true)
+        }
         return Ok(true)
     }
     if held.uploaded == Some(named.digest) {
-        name_record(mut h, root, drafted.generation, mut held, Some(named))
+        name_record(mut h, root, drafted.generation, mut held, Some(named), None)
         return Ok(true)
     }
     let attempt = record_attempt(mut h)?
@@ -416,6 +461,151 @@ fn recorded_roots(h: Host) -> Result[List[String], Refused] waits {
     Ok(take roots)
 }
 
+/// Restore the hold before the launcher can submit work, even before the first record is due.
+fn load_settled_places(mut h: Host) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let mut rows = st(store.scan(
+        reader,
+        store.snapshot(h.db),
+        h.t.assignments,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some((name, seat)) = st(store.next(reader, mut rows))? {
+        if let Some((attempt, true)) = seat.settlement {
+            map.insert(mut h.fleet_places.settled, clone(name), attempt)
+        }
+    }
+    Ok(())
+}
+
+fn forget_settlement(
+    mut h: Host,
+    root: String,
+    resume: bool,
+    mut out: List[launcher.Request],
+) waits {
+    let _ = map.remove(mut h.fleet_places.settled, root)
+    let mut affected: List[u64] = list.new()
+    for (sequence, ask) in h.fleet_places.asks {
+        if ask.id.root == root {
+            if let KeepRecord(_, Some(_)) = view ask.work {
+                list.push(mut affected, sequence)
+            } else if let EnsurePlace(..) = view ask.action {
+                list.push(mut affected, sequence)
+            }
+        }
+    }
+    let mut unnamed = false
+    for sequence in affected {
+        let Some(mut ask) = map.remove(mut h.fleet_places.asks, sequence) else {
+            continue
+        }
+        let _ = map.remove(mut h.fleet_places.sent, Volatile(sequence))
+        if let KeepRecord(..) = view ask.work {
+            unnamed = true
+        } else if resume {
+            ask.deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+            map.insert(mut h.fleet_places.asks, sequence, take ask)
+        }
+    }
+    if let Some(take held) = map.remove(mut h.fleet_places.records, root) {
+        let mut next = take held
+        next.settle_attempt = None
+        if unnamed {
+            next.step = RecordWaiting(h.observed_mono_ns)
+        }
+        map.insert(mut h.fleet_places.records, clone(root), take next)
+    }
+    let waiting = replace(mut h.fleet_places.waiting, list.new())
+    for change in waiting {
+        if change.root != root {
+            list.push(mut h.fleet_places.waiting, clone(change))
+        } else if resume {
+            places_asked(
+                mut h,
+                change.caller.child,
+                change.caller.number,
+                clone(change.frame),
+                mut out,
+            )
+        }
+    }
+}
+
+/// A withdrawn attempt stays withdrawn even when a delayed copy of the signed order arrives.
+fn settlement_asked(
+    mut h: Host,
+    order: operator.PrepareOrder,
+    sig: Bytes,
+    wanted: bool,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    let message = if wanted {
+        operator.prepare_message(order)
+    } else {
+        operator.drop_prepared_message(order)
+    }
+    check_prepare_order(h, order, message, sig)?
+    let generation = option.unwrap(order.settle)
+    let Some((root, _, _)) = placed_app(h, order.place)? else {
+        return Ok(PrepareAnswer(None))
+    }
+    let made = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t.assignments),
+            clone(root),
+            order.place,
+            generation,
+            order.attempt,
+            wanted,
+        ),
+        fn(mut tx, e) -> Result[bool, Refused] {
+            let Some(mut seat) = st(store.fetch(tx, e.0, e.1))? else {
+                return Ok(false)
+            }
+            if seat.place != e.2 || (seat.generation != e.3 && (e.5 || seat.seated_at > e.3)) {
+                return Ok(false)
+            }
+            if let Some((prior, active)) = seat.settlement {
+                if prior > e.4 || (prior == e.4 && !active) {
+                    return Ok(false)
+                }
+                if prior == e.4 && e.5 {
+                    return Ok(true)
+                }
+            }
+            seat.settlement = Some((e.4, e.5))
+            st(store.put(mut tx, e.0, e.1, seat))?
+            Ok(true)
+        },
+    )
+    if !decided(mut h, take made)? {
+        return Ok(PrepareAnswer(None))
+    }
+    synced(mut h)?
+    if wanted {
+        map.insert(mut h.fleet_places.settled, clone(root), order.attempt)
+        if h.fleet_places.records_read {
+            let mut next = option.unwrap_or(
+                map.remove(mut h.fleet_places.records, root),
+                new_record(h.observed_mono_ns),
+            )
+            next.settle_attempt = Some(order.attempt)
+            next.needed = next.changed
+            if let RecordIdle | RecordWaiting(_) = view next.step {
+                next.step = RecordWaiting(h.observed_mono_ns)
+            }
+            map.insert(mut h.fleet_places.records, clone(root), take next)
+        }
+    } else {
+        forget_settlement(mut h, root, true, mut out)
+    }
+    Ok(PrepareAnswer(None))
+}
+
 /// When this step is due without an answer from outside.
 fn record_due(step: RecordStep) -> Option[u64] {
     match step {
@@ -435,7 +625,12 @@ fn record_places(mut h: Host, mut out: List[launcher.Request]) waits {
             return
         }
         for root in roots {
-            map.insert(mut h.fleet_places.records, string.from(root), new_record(now))
+            let mut held = new_record(now)
+            if let Some(attempt) = map.get(h.fleet_places.settled, root) {
+                held.settle_attempt = Some(attempt)
+                held.needed = held.changed
+            }
+            map.insert(mut h.fleet_places.records, string.from(root), take held)
         }
         h.fleet_places.records_read = true
     }
@@ -490,7 +685,7 @@ fn places_published(
         } else {
             held.uploaded = Some(named.digest)
             match group_row(h, root) {
-                Ok(Some(g)) => name_record(mut h, root, g.generation, mut held, Some(named)),
+                Ok(Some(g)) => name_record(mut h, root, g.generation, mut held, Some(named), None),
                 Ok(None) | Error(_) => look_again(mut held, now),
             }
         }
@@ -500,13 +695,16 @@ fn places_published(
 }
 
 /// Takes the controller's answer, or `false` when it refused or gave none in time.
-fn record_named(mut h: Host, root: String, kept: bool) {
+fn record_named(mut h: Host, root: String, attempt: Option[u64], kept: bool) {
     let Some(take found) = map.remove(mut h.fleet_places.records, root) else {
         return
     }
     let mut held = take found
     let now = h.observed_mono_ns
     if let ReportingSize(change) = held.step {
+        if kept && held.settle_attempt == attempt {
+            held.settle_attempt = None
+        }
         if !kept {
             look_again(mut held, now)
         } else if change < held.changed {
@@ -517,6 +715,11 @@ fn record_named(mut h: Host, root: String, kept: bool) {
     } else if let RecordAsking(take named) = clone(held.step) {
         if kept {
             record_covered(mut held, named, now)
+            if held.settle_attempt == attempt {
+                held.settle_attempt = None
+            } else if option.is_some(held.settle_attempt) {
+                held.step = RecordWaiting(now)
+            }
         } else {
             look_again(mut held, now)
         }

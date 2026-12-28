@@ -59,6 +59,11 @@ fn prepares_open(mut c: Control, db: store.Db) -> Result[(), MoveError] waits {
         }
         track_upgrade(mut c, place, row)
     }
+    let mut settlements = store.scan(reader, snap, c.tables.settlements, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, _)) = store.next(reader, mut settlements) ?=> |_| Storage {
+        map.insert(mut c.settlement_sent, place, 0)
+    }
     let mut drops = store.scan(reader, snap, c.tables.prepared_drops, Unbounded, Unbounded)
         ?=> |_| Storage
     while let Some((at, drop)) = store.next(reader, mut drops) ?=> |_| Storage {
@@ -162,6 +167,88 @@ fn kept_places(
     )
 }
 
+fn settlement(c: Control, db: store.Db, place: u64) -> Result[Option[SettleRow], MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    Ok(store.get(reader, store.snapshot(db), c.tables.settlements, place) ?=> |_| Storage)
+}
+
+fn save_settlement(
+    mut c: Control,
+    mut db: store.Db,
+    place: u64,
+    row: Option[SettleRow],
+) -> Result[(), MoveError] waits {
+    let made = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables.settlements), place, clone(row)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            if let Some(held) = view e.2 {
+                store.put(mut tx, e.0, e.1, clone(held))?
+            } else {
+                let _ = store.delete(mut tx, e.0, e.1)?
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| Storage
+    let Committed(done) = made else {
+        return Error(Storage)
+    }
+    store.durable(mut db, done.ticket) ?=> |_| Storage
+    if option.is_some(row) {
+        map.insert(mut c.settlement_sent, place, 0)
+    } else {
+        let _ = map.remove(mut c.settlement_sent, place)
+    }
+    Ok(())
+}
+
+/// Only planned moves have a live holder to settle. A recovery already has an open Permit.
+fn settle_start(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    target: platform.operator.PrepareOrder,
+    holder: u64,
+) -> Result[(), MoveError] waits {
+    let place = target.place
+    let Some(member) = host_links.member(hub, holder) else {
+        return Ok(())
+    }
+    let Some(incarnation) = host_incarnation(c, member) else {
+        return Ok(())
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let generation = match store.get(
+        reader,
+        store.snapshot(db),
+        c.tables.incumbent_generations,
+        place,
+    )
+        ?=> |_| Storage {
+        Some(winner) => winner,
+        None => {
+            let Some(first) = delivery(c, d, db, place) else {
+                return Ok(())
+            }
+            first.order.generation
+        },
+    }
+    let mut order = clone(target)
+    order.node = holder
+    order.incarnation = incarnation
+    order.places = None
+    order.settle = Some(generation)
+    if let Some(prior) = settlement(c, db, place)? {
+        if prior.order == order {
+            return Ok(())
+        }
+    }
+    save_settlement(mut c, mut db, place, Some(SettleRow(order: take order, answered: false)))
+}
+
 /// The created Places of the App at `place` that `node` has or is about to get. A move that ended
 /// early may have left some there.
 fn births_at(
@@ -232,6 +319,7 @@ fn prepare_order(
         places: take places,
         activation,
         retire: None,
+        settle: None,
     ))
 }
 
@@ -597,15 +685,37 @@ fn prepare_admits(
     node: u64,
     incarnation: u64,
 ) -> Result[bool, MoveError] waits {
-    if let Some(open) = map.get(c.prepares, place) {
-        return Ok(
-            open.order.node == node
-                && open.order.incarnation == incarnation
-                && places_named(open.order) == kept_places(c, db, place)?
-                && open.state == Some(PrepareReady),
-        )
+    if !target_prepare_ready(c, db, place, node, incarnation)? {
+        return Ok(false)
     }
-    Ok(option.is_none(release_row(c, db, place)?))
+    let Some(open) = map.get(c.prepares, place) else {
+        return Ok(true)
+    }
+    if option.is_none(open.order.places) {
+        return Ok(true)
+    }
+    let Some(held) = settlement(c, db, place)? else {
+        return Ok(false)
+    }
+    Ok(held.answered && held.order.attempt == open.order.attempt)
+}
+
+fn target_prepare_ready(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    node: u64,
+    incarnation: u64,
+) -> Result[bool, MoveError] waits {
+    let Some(open) = map.get(c.prepares, place) else {
+        return Ok(option.is_none(release_row(c, db, place)?))
+    }
+    Ok(
+        open.order.node == node
+            && open.order.incarnation == incarnation
+            && open.order.places == prepare_places(c, db, place, node)?
+            && open.state == Some(PrepareReady),
+    )
 }
 
 /// Ends the open Prepare. The host keeps its copy only when it now holds the Place.
@@ -641,6 +751,9 @@ fn prepare_done(mut c: Control, mut db: store.Db, place: u64) -> Result[(), Move
 
 /// Ends the open Prepare without a move and has the host remove its copy.
 pub fn prepare_drop(mut c: Control, mut db: store.Db, place: u64) -> Result[(), MoveError] waits {
+    if map.contains(c.settlement_sent, place) {
+        map.insert(mut c.settlement_sent, place, 0)
+    }
     prepare_end(mut c, mut db, place, true)
 }
 
@@ -759,6 +872,19 @@ pub fn prepare_dropped(
     incarnation: u64,
     order: platform.operator.PrepareOrder,
 ) -> Result[(), MoveError] waits {
+    if option.is_some(order.settle) {
+        if let Some(wanted) = settlement(c, db, order.place)? {
+            if order.node == from
+                && order.incarnation == incarnation
+                && wanted.order.node == from
+                && wanted.order.attempt == order.attempt
+                && wanted.order.settle == order.settle
+                && !map.contains(c.prepares, order.place) {
+                save_settlement(mut c, mut db, order.place, None)?
+            }
+        }
+        return Ok(())
+    }
     let Some(held) = map.get(c.drops, (order.place, from)) else {
         return Ok(())
     }
@@ -836,6 +962,90 @@ pub fn prepare_pump(
     for at in drops {
         drop_step(mut c, d, mut db, mut hub, clock, now, at)?
     }
+    settlement_pump(mut c, d, mut db, mut hub, clock, now)?
+    Ok(())
+}
+
+fn settlement_pump(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now: u64,
+) -> Result[(), MoveError] waits {
+    let mut pending: List[u64] = list.new()
+    for (place, sent) in c.settlement_sent {
+        if prepare_due(sent, now) {
+            list.push(mut pending, place)
+        }
+    }
+    for place in pending {
+        map.insert(mut c.settlement_sent, place, std.order.max(now, 1u64))
+        let Some(held) = settlement(c, db, place)? else {
+            let _ = map.remove(mut c.settlement_sent, place)
+            continue
+        }
+        let node = held.order.node
+        let Some(row) = live_place_row(c, db, place)? else {
+            save_settlement(mut c, mut db, place, None)?
+            continue
+        }
+        if row.kernel.incumbent_node != node {
+            // The seat is gone. Nothing may restart on the old holder.
+            save_settlement(mut c, mut db, place, None)?
+            continue
+        }
+        // Even a cancelled drain cannot release the holder while a Permit can win.
+        if !list.is_empty(row.kernel.open_permits) {
+            continue
+        }
+        if map.contains(c.prepares, place) {
+            if let Error(why) = check_places_move(c, db, hub, row) {
+                if why == Storage {
+                    return Error(Storage)
+                }
+                prepare_drop(mut c, mut db, place)?
+            }
+        }
+        let drop = !map.contains(c.prepares, place)
+        if !drop && held.answered {
+            continue
+        }
+        let Some(member) = host_links.member(hub, node) else {
+            continue
+        }
+        let Some(incarnation) = host_incarnation(c, member) else {
+            continue
+        }
+        let mut order = clone(held.order)
+        order.incarnation = incarnation
+        let message = if drop {
+            platform.operator.drop_prepared_message(order)
+        } else {
+            platform.operator.prepare_message(order)
+        }
+        let Some(take sig) = sign_bytes(d.signer, message) else {
+            return Error(Storage)
+        }
+        if node == c.me {
+            if drop {
+                if let Some(
+                    PrepareAnswer(None),
+                ) = ask_own_catalog(mut c, d, clock, DropPreparedAsk(clone(order), take sig)) {
+                    prepare_dropped(mut c, mut db, node, incarnation, order)?
+                }
+            } else {
+                let _ = ask_own_catalog(mut c, d, clock, PrepareAsk(clone(order), take sig))
+            }
+        } else if host_links.connected(hub, node) {
+            if drop {
+                send(mut hub, node, 0, DropPrepared(take order, take sig))
+            } else {
+                send(mut hub, node, 0, Prepare(take order, take sig))
+            }
+        }
+    }
     Ok(())
 }
 
@@ -898,6 +1108,19 @@ fn prepare_step(
     if incarnation != order.incarnation {
         let _ = prepare_start(mut c, mut db, hub, place, order.node)?
         return Ok(())
+    }
+    if !order.first && option.is_some(order.places) {
+        if let Some(row) = live_place_row(c, db, place)? {
+            if list.is_empty(row.kernel.open_permits) {
+                if order.places != prepare_places(c, db, place, order.node)? {
+                    let _ = prepare_start(mut c, mut db, hub, place, order.node)?
+                    return Ok(())
+                }
+                if ready {
+                    settle_start(mut c, d, mut db, hub, order, row.kernel.incumbent_node)?
+                }
+            }
+        }
     }
     send_prepare(mut c, d, mut db, mut hub, clock, take order)
 }
@@ -971,6 +1194,7 @@ fn drop_step(
         places: None,
         activation: None,
         retire: None,
+        settle: None,
     )
     let Some(take sig) = sign_bytes(d.signer, platform.operator.drop_prepared_message(order)) else {
         return Error(Storage)
@@ -995,6 +1219,7 @@ fn end_release(mut tx: store.Tx, tables: ControlTables, place: u64) -> Result[()
         }
         let _ = store.delete(mut tx, tables.releases, place)?
     }
+    let _ = store.delete(mut tx, tables.settlements, place)?
     let _ = store.delete(mut tx, tables.places_records, place)?
     Ok(())
 }
@@ -1017,6 +1242,9 @@ fn prepares_due_ns(c: Control, now: u64) -> u64 {
     }
     for (_, open) in c.upgrades {
         due = std.order.min(due, prepare_wake_ns(open.sent_ns, now))
+    }
+    for (_, sent) in c.settlement_sent {
+        due = std.order.min(due, prepare_wake_ns(sent, now))
     }
     for (_, held) in c.drops {
         due = std.order.min(due, prepare_wake_ns(held.sent_ns, now))
