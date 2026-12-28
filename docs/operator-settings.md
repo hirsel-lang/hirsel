@@ -190,7 +190,6 @@ Runner binds this setting at Place activation. The Place owner can override the 
 
 Sets the longest a desk pin lives from the frame that took it, however often it is named. A frame after that is refused SnapshotExpired. Refuses zero and values above the range.
 
-
 <a id="place-cover-max"></a>
 
 ## `place.cover_max`
