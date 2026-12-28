@@ -62,8 +62,8 @@ POSIX_SPAWN_CLOEXEC_DEFAULT. Darwin custody covers the process group.
 Images must be regular executables. Reject parent traversal, final symlinks,
 group or world write bits and owner write bits on non-root-owned images.
 Root-owned 0755 system tools remain usable. Relative images open beneath
-the transferred cwd. Linux executes the opened descriptor with execveat
-and CLOEXEC. Darwin checks the opened file, then spawns it in place by path.
+the transferred cwd. Linux executes the opened descriptor as /proc/self/fd/3,
+or with execveat where /proc is not mounted, and with CLOEXEC. Darwin checks the opened file, then spawns it in place by path.
 
 A frame with an image SHA-256 starts only that file. Linux takes a read lease on the
 opened file, hashes it, checks that the lease still holds and executes the same

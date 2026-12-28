@@ -604,7 +604,7 @@ descriptor state of its own:
    occupant.
 2. It enters the resolved cwd by its descriptor.
 3. It closes every descriptor except 0, 1, 2 and the verified image. The image
-   stays close-on-exec and open until `execveat` runs it from its descriptor. For a script, the
+   stays close-on-exec and open until the child runs it from its descriptor. For a script, the
    image is the interpreter, and the open script stays on descriptor 4 for it to read.
 4. It creates a new session before unblocking signals, discards any terminal
    interrupt, quit or suspend signal pending from that group, and restores the default dispositions and
@@ -699,7 +699,8 @@ Each spawn of that profile opens the path once more, makes the same checks on th
 starts that open file. A symbolic link that changes after the open has no effect on what runs. A
 refusal gives `Other(errno)`: 40 for a link that `no_symlink` refuses on Linux and 62 on macOS, 13
 for a file that is not regular or executable or that `root_0755` refuses, and 8 for a file of
-another format. Linux executes the open file with `execveat`. macOS has no call that starts an
+another format. Linux executes the open file through `/proc/self/fd`, or with `execveat` where
+`/proc` is not mounted. macOS has no call that starts an
 open file, so a start there uses the path that the kernel gives for the open file. Whoever may
 replace the file at that path can still do so before the kernel loads it. Only a bundled helper
 has a check of the started code there.
@@ -721,25 +722,21 @@ when it passes the same checks, with no new approval. Whoever may replace the fi
 directory on its path is trusted as the image is (EXEC-1). An installed profile's image must also
 have its recorded SHA-256 at launch and at each spawn ([installed profiles](#installed-profiles)).
 
-On Linux the kernel gives an image run this way a synthetic `AT_EXECFN` of `/dev/fd/N`, where
-`N` is the image's descriptor number in the child. The child may not open that path: the
-descriptor closes on exec. `argv[0]` is the profile's `argv0`, and `/proc/self/exe` names the
-real file. An image that takes its own name from `AT_EXECFN` is not descriptor-compatible. It
-starts, then fails by its own rules, which the launcher does not detect or work around. The
-uutils multicall binary behind `cat` on Ubuntu 26.04 is one such image. There the profile names
-a compatible tool, such as `/usr/bin/gnucat`.
+On Linux an image run this way sees `/proc/self/fd/3` as its `AT_EXECFN`. It may not open that
+path: the descriptor closes on exec. `argv[0]` is the profile's `argv0`, and `/proc/self/exe`
+names the real file. A binary that holds many tools and picks one by its name, such as the one
+behind `cat` on Ubuntu 26.04, therefore takes the name from `argv0`. Where `/proc` is not
+mounted, `AT_EXECFN` is `/dev/fd/3`, which such a binary may refuse.
 
 Executing in place preserves `$ORIGIN` (Linux) and `@executable_path` (macOS) library
 resolution and satisfies platform launch constraints on system binaries. A system tool works as
-a profile image when its path leads to a regular file, and on Linux when that file is a
-descriptor-compatible ELF executable. The image's
-dynamic loader and shared libraries are host files resolved at each exec.
+a profile image when its path leads to a regular file, and on Linux when that file is an ELF
+executable. The image's dynamic loader and shared libraries are host files resolved at each exec.
 
 Laws:
 
 - each spawn executes the file at the profile's path in place, with no clone and no memfd,
-  including a system tool that is a regular file and, on Linux, a descriptor-compatible ELF
-  executable, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path` (macOS);
+  including a system tool that is a regular file and, on Linux, an ELF executable, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path` (macOS);
 - a profile path that is a directory or a file without an execute bit refuses the launch, and the
   same change after launch makes later spawns refuse with `Other(errno)`. `no_symlink`,
   `no_shebang` and `root_0755` each add their refusal only where the profile sets them;
