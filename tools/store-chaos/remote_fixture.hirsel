@@ -2,6 +2,9 @@
 // caller, so the stack laws run the same steps over the simulator.
 const REMOTE_OP_MS: u64 = 30000
 
+// Lets a commit that sends its chunks one at a time finish and be timed.
+const REMOTE_BLOBS_OP_MS: u64 = 120000
+
 pub type RemoteHost {
     tasks: Tasks,
     clock: Clock,
@@ -24,11 +27,12 @@ type BulkTables {
 type BulkTx {
     tables: BulkTables,
     key: u64,
+    blobs: bool,
     width: u64
 }
 
 pub fn remote_lanes() -> s3.LaneConfig {
-    s3.LaneConfig(requested_lanes: 4, lane_bytes: 1048576)
+    s3.LaneConfig(requested_lanes: 8, lane_bytes: 1048576)
 }
 
 fn remote_reason(why: s3.Reason) -> String {
@@ -101,13 +105,22 @@ pub fn remote_deploy_error(e: DeployError) -> String {
 }
 
 pub fn remote_open(h: RemoteHost, take client: s3.Client, create: bool) -> Result[Db, Error] waits {
+    remote_open_within(h, take client, create, REMOTE_OP_MS)
+}
+
+fn remote_open_within(
+    h: RemoteHost,
+    take client: s3.Client,
+    create: bool,
+    op_ms: u64,
+) -> Result[Db, Error] waits {
     let mut o = writer_opening(Bucket(Lanes(remote_lanes())), 2147483648, default_settings())
     o.settings.create = Some(create)
     o.settings.retained_checkpoints = Some(1)
     o.claim_auth = Some(ClaimAuth(attempt: store.fresh_attempt(h.random), mode: Adopt(None)))
     match open_authority(
         h.tasks,
-        object_authority(take client, "bucket", REMOTE_OP_MS),
+        object_authority(take client, "bucket", op_ms),
         h.clock,
         h.random,
         o,
@@ -350,7 +363,7 @@ fn bulk_chunk(key: u64, part: u64, width: u64) -> Bytes {
 }
 
 fn bulk_body(mut tx: Tx, job: BulkTx) -> Result[(), Error] {
-    if job.width == 4096 {
+    if !job.blobs {
         for part in 0u64 .. 256 {
             put(mut tx, job.tables.small, job.key * 256 + part, bulk_chunk(job.key, part, 4096))?
         }
@@ -365,7 +378,7 @@ fn bulk_body(mut tx: Tx, job: BulkTx) -> Result[(), Error] {
     Ok(())
 }
 
-fn bulk_schema(mut db: Db, create: bool) -> Result[BulkTables, Error] waits {
+fn bulk_schema(mut db: Db, create: bool, chunk: u32) -> Result[BulkTables, Error] waits {
     let mut decl = declare(
         db,
         if create {
@@ -380,7 +393,7 @@ fn bulk_schema(mut db: Db, create: bool) -> Result[BulkTables, Error] waits {
         mut decl,
         "large",
         std.codec.key_u64(),
-        BlobLimits(chunk: 65536, max: 1048576),
+        BlobLimits(chunk, max: 1048576),
     )?
     let sealed = seal(mut db, take decl)?
     durable(mut db, sealed)?
@@ -436,9 +449,8 @@ fn remote_bulk(
 ) -> Result[String, Error] waits {
     let mut seen = take observer
     let mut db = remote_open(h, take client, true)?
-    let tables = bulk_schema(mut db, true)?
+    let tables = bulk_schema(mut db, true, 65536)?
     let mut text = string.new()
-    let mut commits: List[u64] = []
     for round in 0u64 .. 4 {
         let width = if round % 2 == 0 {
             4096u64
@@ -448,14 +460,9 @@ fn remote_bulk(
         let flush = host.mono_ns(h.clock)
         let mut last: Option[Ticket] = None
         for key in round * 16 .. round * 16 + 16 {
-            let from = host.mono_ns(h.clock)
-            let job = BulkTx(tables: clone(tables), key, width)
+            let job = BulkTx(tables: clone(tables), key, blobs: width != 4096, width)
             let Committed(done) = run(mut db, Some(1000000000), copy_env(job), bulk_body)? else {
                 return Error(Missing("bulk transaction"))
-            }
-            if round == 3 {
-                durable(mut db, done.ticket)?
-                list.push(mut commits, remote_us(h.clock, from))
             }
             last = Some(done.ticket)
         }
@@ -471,9 +478,34 @@ fn remote_bulk(
             mut text, "FLUSH \(width) 16777216 \(flushed)\nCUT \(width) \(after - before) \(installed)\n",
         )
     }
-    string.push(mut text, remote_sample("commit-1MiB", take commits))
     close(take db)?
     Ok(take text)
+}
+
+// Durable 1 MiB commits of one blob each, in chunks of `width`.
+fn remote_blobs(
+    h: RemoteHost,
+    take client: s3.Client,
+    width: u64,
+    count: u64,
+) -> Result[String, Error] waits {
+    let mut db = remote_open_within(h, take client, true, REMOTE_BLOBS_OP_MS)?
+    let tables = bulk_schema(mut db, true, int.truncate(width))?
+    let mut commits: List[u64] = []
+    let flush = host.mono_ns(h.clock)
+    for key in 0u64 .. count {
+        let from = host.mono_ns(h.clock)
+        let job = BulkTx(tables: clone(tables), key, blobs: true, width)
+        let Committed(done) = run(mut db, Some(1000000000), copy_env(job), bulk_body)? else {
+            return Error(Missing("blob transaction"))
+        }
+        durable(mut db, done.ticket)?
+        list.push(mut commits, remote_us(h.clock, from))
+    }
+    let flushed = remote_us(h.clock, flush)
+    let sample = remote_sample("commit-1MiB-\(width)", take commits)
+    close(take db)?
+    Ok("BLOBS \(width) \(count * 1048576) \(flushed)\n\(sample)")
 }
 
 // Reads one chunk per 128 KiB of packed data, so each Store read misses the
@@ -562,7 +594,7 @@ fn remote_cold(
 ) -> Result[String, Error] waits {
     let mut raw = take observer
     let mut db = remote_open(h, take client, false)?
-    let tables = bulk_schema(mut db, false)?
+    let tables = bulk_schema(mut db, false, 65536)?
     let mut text = string.new()
     string.push(mut text, remote_sample("store-4KiB", remote_chunks(h, db, tables, 0, 4096)?))
     string.push(mut text, remote_sample("store-64KiB", remote_chunks(h, db, tables, 16, 65536)?))
@@ -663,6 +695,12 @@ fn remote_run(
         remote_say(out, remote_bulk(h, connect(at), connect(at)) ?=> |e| remote_error(e))
         return Ok(())
     }
+    if mode == "blobs" {
+        let width = int.parse_uint(words[2], 10) ?=> |_| "invalid width"
+        let count = int.parse_uint(words[3], 10) ?=> |_| "invalid count"
+        remote_say(out, remote_blobs(h, connect(at), width, count) ?=> |e| remote_error(e))
+        return Ok(())
+    }
     if mode == "cold" {
         remote_say(out, remote_cold(h, connect(at), connect(at)) ?=> |e| remote_error(e))
         return Ok(())
@@ -722,7 +760,7 @@ pub fn chaos_remote_main(
         2u64
     } else if words[0] == "fork" {
         3
-    } else if words[0] == "restore" {
+    } else if words[0] == "restore" || words[0] == "blobs" {
         4
     } else {
         2

@@ -235,3 +235,240 @@ fn test_direct_blob_bucket_idle_retirement(c: Clock, tasks: Tasks) -> Result[(),
     }
     Ok(())
 }
+
+const WINDOW_LAW_CHUNKS: u64 = 40
+
+const WINDOW_LAW_WIDTH: u64 = 1024
+
+const WINDOW_LAW_FAULT: u64 = 5
+
+type WindowLaw {
+    db: Db,
+    files: Blobs[u64],
+    upload: BlobUpload
+}
+
+fn window_law_open(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[WindowLaw, Error] waits {
+    let mut db = open_authority_funded(
+        tasks,
+        bucket_law_authority(sim, tasks, "s3.test", 241)?,
+        sim.time,
+        provide.random(1339),
+        bucket_law_options(true),
+    )
+        ?=> |denied| clone(denied.error)
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "files",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 1024, max: 65536),
+    )?
+    let sealed = seal(mut db, take schema)?
+    durable(mut db, sealed)?
+    let upload = blob_law_begin(mut db, files)?
+    Ok(WindowLaw(db: take db, files: take files, upload))
+}
+
+// The object keys the first append of this fixed history installs.
+fn window_law_keys(c: Clock, tasks: Tasks) -> Result[List[String], Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(2357))
+    let mut law = window_law_open(tasks, sim)?
+    let first = manifest.pack_allocation_next(disk_state(law.db).packs)
+    let _ = blob_law_append(
+        mut law.db,
+        law.files,
+        law.upload,
+        0,
+        WINDOW_LAW_CHUNKS,
+        WINDOW_LAW_WIDTH,
+    )?
+    let mut keys: List[String] = list.with_capacity(WINDOW_LAW_CHUNKS)
+    for n in first .. first + WINDOW_LAW_CHUNKS {
+        let Some(
+            row,
+        ) = manifest.disk_index_get(manifest.direct_packs(disk_state(law.db).packs).rows, n) else {
+            return Error(Missing("append did not introduce its pack"))
+        }
+        list.push(
+            mut keys,
+            history.history_key("p-", pages.pack_history_ref(option.unwrap(row.pack.object))),
+        )
+    }
+    let WindowLaw(db: take db, ..) = take law
+    close(take db)?
+    let _ = bucket_law_finish(take sim)
+    Ok(take keys)
+}
+
+// Attaches the committed upload and reads every chunk through the writer and
+// through a follower on its own client.
+fn window_law_read(
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+    mut law: WindowLaw,
+) -> Result[(), Error] waits {
+    let widths = blob_law_widths(WINDOW_LAW_CHUNKS, WINDOW_LAW_WIDTH, 0)
+    let value = blob_law_attach(mut law.db, law.files, 7, law.upload)?
+    blob_law_require(value.digest == blob_law_digest(widths), "content digest")?
+    let cut = checkpoint(mut law.db)?
+    durable(mut law.db, cut)?
+    blob_law_reads(reader(law.db)?, snapshot(law.db), law.files, value, widths)?
+    let options = follower_law_options(bucket_law_options(false))
+    let plan = result.unwrap(follower_plan_funded(Bucket(Lanes(bucket_law_lanes(0))), options))
+    let service = follower_law_service(tasks, plan, 1)?
+    {
+        let mut ids = followers()
+        let mut mirror = follower(
+            mut ids,
+            follower_slot(follower_owner(service)?, plan)?,
+            bucket_law_authority(sim, tasks, "s3.test", 252)?,
+            sim.time,
+            Some(law.db.store),
+        )?
+        let caught = at_least(
+            mut mirror,
+            Position(store: law.db.store, branch: 0, version: version(snapshot(law.db))),
+            clock.deadline_after_ms(host.mono_ns(sim.time), BUCKET_LAW_OP_MS),
+        )?
+        blob_law_reads(follower_reader(mirror, READER_PIN_MIN)?, caught, law.files, value, widths)?
+    }
+    close_follower_service(take service)
+}
+
+fn window_law_put(
+    key: String,
+    count: u64,
+    take until: s3.sim.Until,
+    take then: s3.sim.Then,
+) -> s3.sim.Hold {
+    s3.sim.Hold(method: "PUT", key: clone(key), from: 1, count, until: take until, then: take then)
+}
+
+// The first request for `key` in decision order.
+fn window_law_first(report: s3.sim.Report, key: String) -> Option[u64] {
+    for i in 0 .. list.len(report.requests) {
+        if report.requests[i].method == "PUT" && report.requests[i].key == key {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The first pack's reply waits for the request that fills the window, which a
+// narrower or serial upload never sends. A second PUT is applied and loses
+// its reply, so its retry finds the object it wrote.
+@test
+fn test_direct_blob_window_installs_one_commit(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    let keys = window_law_keys(c, tasks)?
+    let window = history.PACK_WINDOW
+    let mut spec = s3.bucket.spec(2357)
+    spec
+        .holds = [
+        window_law_put(keys[0], 1, Requested("PUT", clone(keys[window - 1]), 1), Apply),
+        window_law_put(keys[3], 1, Requested("PUT", clone(keys[4]), 1), ApplyLoseReply),
+    ]
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut law = window_law_open(tasks, sim)?
+    let _ = blob_law_append(
+        mut law.db,
+        law.files,
+        law.upload,
+        0,
+        WINDOW_LAW_CHUNKS,
+        WINDOW_LAW_WIDTH,
+    )?
+    window_law_read(tasks, sim, mut law)?
+    let WindowLaw(db: take db, ..) = take law
+    close(take db)?
+    let report = bucket_law_finish(take sim)
+    let released = option.unwrap(window_law_first(report, keys[0]))
+    let beyond = option.unwrap(window_law_first(report, keys[window]))
+    blob_law_require(released < beyond, "a pack left before the window had room")
+}
+
+// The idle writer erases every pack of the failed batch.
+fn window_law_reclaimed(
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+    keys: List[String],
+) -> Result[(), Error] waits {
+    let client = bucket_law_client(sim, tasks, "s3.test", 253)?
+    let due = s3.deadline_after_ms(client, 60000)
+    let observer = s3.opener(client)
+    for key in keys {
+        loop forever {
+            match s3.stat(observer, key, Latest, due) {
+                Ok(_) => (),
+                Error(take problem) => {
+                    if let NotFound = view problem {
+                        break
+                    } else {
+                        return Error(Remote(take problem))
+                    }
+                },
+            }
+            if s3.deadline_after_ms(client, 0) >= due {
+                return Error(Missing("the idle writer kept a failed batch's pack"))
+            }
+        }
+    }
+    Ok(())
+}
+
+// A refused PUT, and one whose replies never arrive before the operation
+// deadline. Neither sends the packs beyond the window, moves the head or
+// leaves an object, and the same upload then commits.
+@test
+fn test_direct_blob_window_failure_leaves_no_pack(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let keys = window_law_keys(c, tasks)?
+    for expires in [false, true] {
+        let mut spec = s3.bucket.spec(2357)
+        spec.holds = [
+            if expires {
+                window_law_put(keys[WINDOW_LAW_FAULT], 1000, Never, Drop)
+            } else {
+                window_law_put(keys[WINDOW_LAW_FAULT], 1, At(0), DenyAccess)
+            },
+        ]
+        let sim = s3.bucket.start(tasks, c, take spec)
+        let mut law = window_law_open(tasks, sim)?
+        let floor = version(snapshot(law.db))
+        let failed = blob_law_append(
+            mut law.db,
+            law.files,
+            law.upload,
+            0,
+            WINDOW_LAW_CHUNKS,
+            WINDOW_LAW_WIDTH,
+        )
+        blob_law_require(!result.is_ok(failed), "a batch with a failed pack committed")?
+        blob_law_require(version(snapshot(law.db)) == floor, "a failed batch moved the head")?
+        window_law_reclaimed(tasks, sim, keys)?
+        let _ = blob_law_append(
+            mut law.db,
+            law.files,
+            law.upload,
+            0,
+            WINDOW_LAW_CHUNKS,
+            WINDOW_LAW_WIDTH,
+        )?
+        window_law_read(tasks, sim, mut law)?
+        let WindowLaw(db: take db, ..) = take law
+        close(take db)?
+        let report = bucket_law_finish(take sim)
+        for i in 0 .. WINDOW_LAW_CHUNKS {
+            blob_law_require(!map.contains(report.objects, keys[i]), "a failed batch left a pack")?
+            if i >= WINDOW_LAW_FAULT + history.PACK_WINDOW {
+                blob_law_require(
+                    option.is_none(window_law_first(report, keys[i])),
+                    "a failed batch kept sending",
+                )?
+            }
+        }
+    }
+    Ok(())
+}

@@ -535,6 +535,69 @@ fn bucket_test_m2_multipart_restart(c: Clock, tasks: Tasks) -> Result[(), Error]
     Ok(())
 }
 
+// Holds the caller's free memory down to `room` bytes.
+fn window_ballast(room: u64) -> Result[Bytes, Error] {
+    let mut held: Bytes = list.new()
+    let Error(free) = list.try_reserve(mut held, 1099511627776) else {
+        fail("the law unit has no memory limit")
+    }
+    types.capacity(list.try_reserve(mut held, free.available - room))?
+    Ok(take held)
+}
+
+// Sixteen 128 KiB packs fill the 2 MiB window. With room for two bodies the
+// batch still installs. With room for none it is refused before any request,
+// and the same client then installs it.
+@test
+fn test_direct_pack_window_fits_free_memory(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(61))
+    let mut packs: List[history.PackUpload] = list.new()
+    for n in 0u64 .. 16 {
+        let place = format.DirectBlob(
+            stamp: n + 1,
+            len: 0,
+            checksum: 0,
+            pack: n + 1,
+            offset: 72,
+            epoch: 1,
+            pack_len: 131072,
+            digest: 0,
+        )
+        let mut wire: Bytes = list.with_capacity(131072)
+        list.fill(mut wire, 131072, int.truncate(n))
+        let write = format.DirectWrite(place, stored: arc.new(list.new()), wire: take wire)
+        list.push(mut packs, history.PackUpload(key: "p-\(n)", write: arc.new(take write)))
+    }
+    let mut client = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
+    {
+        let _ballast = window_ballast(100000)?
+        let refused = history.history_upload_packs(mut client, packs, mut scratch, deadline)
+        let Error(Full(_)) = refused else {
+            fail("a pack body larger than the free memory was not refused")
+        }
+        if let Ok(_) = s3.stat(s3.opener(client), "p-0", Latest, deadline) {
+            fail("a refused batch sent a pack")
+        }
+    }
+    {
+        let _ballast = window_ballast(400000)?
+        history.history_upload_packs(mut client, packs, mut scratch, deadline)?
+    }
+    drop(take client)
+    let report = s3.bucket.finish(take sim)
+    for pack in packs {
+        let Some(saved) = map.get(report.objects, pack.key) else {
+            fail("a pack of the narrowed window is missing")
+        }
+        if saved.data != pack.write.wire {
+            fail("a pack of the narrowed window has other bytes")
+        }
+    }
+    Ok(())
+}
+
 fn object_cut_upload_budget_law(
     c: Clock,
     r: Random,

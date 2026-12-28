@@ -682,3 +682,148 @@ pkg fn history_upload_pack(
     }
     Error(Remote(take last_upload_error))
 }
+
+pkg const PACK_WINDOW: u64 = 16
+
+const PACK_WINDOW_BYTES: u64 = 2 * MIB
+
+// Held free beside a new body for the client's own request storage.
+const PACK_ISSUE_ROOM: u64 = 65536
+
+pkg type PackUpload {
+    key: String,
+    write: Arc[format.DirectWrite]
+}
+
+fn history_pack_body(raw: Bytes) -> Result[Bytes, store.Error] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[Bytes, store.Error] {
+            let room: Bytes = list.with_capacity(PACK_ISSUE_ROOM)
+            let mut body: Bytes = list.with_capacity(list.len(raw))
+            list.append(mut body, raw)
+            drop(take room)
+            Ok(take body)
+        },
+    )
+}
+
+fn history_pack_settle(
+    mut client: s3.Client,
+    pack: PackUpload,
+    take outcome: Result[s3.Conditional, s3.Error],
+    mut scratch: Bytes,
+    deadline: u64,
+) -> Result[(), store.Error] waits {
+    match take outcome {
+        Ok(Applied(_)) => return Ok(()),
+        Ok(Mismatch) => (),
+        Error(take problem) => {
+            let Uncertain(_) = view problem else {
+                return Error(Remote(take problem))
+            }
+        },
+    }
+    if history_confirm_pack(mut client, pack.key, pack.write.wire, mut scratch, deadline)? {
+        return Ok(())
+    }
+    history_upload_pack(mut client, pack.key, pack.write.wire, mut scratch, deadline)
+}
+
+// The client's lanes carry a window of create-only PUTs, so this starts no
+// task. Packs settle in order and the first failure in that order is returned.
+// A failure stops the issue and waits for every PUT already issued, so none
+// can create an object after the caller retires these identities. A linked
+// client has one lane, and its grant may refuse S3PutIf: it uploads in turn.
+pkg fn history_upload_packs(
+    mut client: s3.Client,
+    packs: List[PackUpload],
+    mut scratch: Bytes,
+    deadline: u64,
+) -> Result[(), store.Error] waits {
+    let serial = s3.linked(client)
+    let mut pending = manifest.disk_allocation(
+        scoped fn() -> Result[List[Option[s3.PendingStore]], store.Error] {
+            let mut slots: List[Option[s3.PendingStore]] = list.with_capacity(PACK_WINDOW)
+            for _ in 0u64 .. PACK_WINDOW {
+                list.push(mut slots, None)
+            }
+            Ok(take slots)
+        },
+    )?
+    let mut failure: Option[store.Error] = None
+    let mut failed_at = list.len(packs)
+    let mut issued = 0u64
+    let mut settled = 0u64
+    let mut flying = 0u64
+    while settled < issued || (issued < list.len(packs) && option.is_none(failure)) forever {
+        if issued < list.len(packs) && option.is_none(failure) {
+            let pack = packs[issued]
+            let size = list.len(pack.write.wire)
+            if settled == issued && (serial || size > PACK_WINDOW_BYTES) {
+                if let Error(
+                    take problem,
+                ) = history_upload_pack(
+                    mut client,
+                    pack.key,
+                    pack.write.wire,
+                    mut scratch,
+                    deadline,
+                ) {
+                    failed_at = issued
+                    failure = Some(take problem)
+                }
+                issued += 1
+                settled += 1
+                continue
+            }
+            if issued - settled < PACK_WINDOW && flying + size <= PACK_WINDOW_BYTES {
+                match history_pack_body(pack.write.wire) {
+                    Ok(take body) => {
+                        match s3.store_if_issue(mut client, pack.key, Absent, take body, deadline) {
+                            Ok(take sent) => {
+                                pending[issued % PACK_WINDOW] = Some(take sent)
+                                issued += 1
+                                flying += size
+                            },
+                            Error((_, take problem)) => {
+                                failed_at = issued
+                                failure = Some(Remote(take problem))
+                            },
+                        }
+                        continue
+                    },
+                    Error(take problem) => {
+                        if settled == issued {
+                            failed_at = issued
+                            failure = Some(take problem)
+                            continue
+                        }
+                    },
+                }
+            }
+        }
+        let sent = option.unwrap(replace(mut pending[settled % PACK_WINDOW], None))
+        let (take outcome, _) = s3.store_if_finish(mut client, take sent)
+        let pack = packs[settled]
+        let result = if option.is_none(failure) {
+            history_pack_settle(mut client, pack, take outcome, mut scratch, deadline)
+        } else {
+            match take outcome {
+                Ok(_) => Ok(()),
+                Error(take problem) => Error(Remote(take problem)),
+            }
+        }
+        if let Error(take problem) = take result {
+            if settled < failed_at {
+                failed_at = settled
+                failure = Some(take problem)
+            }
+        }
+        settled += 1
+        flying -= list.len(pack.write.wire)
+    }
+    match take failure {
+        Some(take problem) => Error(take problem),
+        None => Ok(()),
+    }
+}

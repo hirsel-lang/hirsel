@@ -97,7 +97,7 @@ target/remote/remote "--hirsel-exec=target/remote/run/exec.hdata fixture"
 rm "$run/store.env"
 ```
 
-Name `lifecycle`, `fencing`, `crash` or `wan` to run one scenario. `FLUSH` and `CUT` lines give the value width, bytes and microseconds. `SAMPLE` lines give the count, then the p50, p99 and maximum in microseconds.
+Name `lifecycle`, `fencing`, `crash` or `wan` to run one scenario. `FLUSH`, `CUT` and `BLOBS` lines give the value width, bytes and microseconds. `BLOBS` times durable 1 MiB commits of blobs in 64 KiB and 4 KiB chunks, one direct pack a chunk, under a 120 s operation deadline; the other steps use 30 s. `SAMPLE` lines give the count, then the p50, p99 and maximum in microseconds.
 
 ## Recovery history
 
