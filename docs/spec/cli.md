@@ -1552,7 +1552,10 @@ export. An empty hex string encodes an empty argument frame.
 `--max-steps N` and `--max-memory BYTES` set the per-frame step and logical
 memory limits on both participants. They use positive decimal integers and
 default to 20000000 steps and 33554432 bytes. `--max-memory` accepts at most
-4294967296 bytes, the Wasm32 memory ceiling.
+4294967296 bytes, the Wasm32 memory ceiling. The module itself has the fixed memory that
+`memory_pages` in the manifest's [`Compute`](hdata.md#compute) declares, 128 pages (8 MiB) by
+default. A frame that needs more stops with `HostMemory` whatever `--max-memory` says, and the
+command then names that field.
 
 `hirsel compute parity DIR --inputs FILE` reads a JSON array of objects with
 `export` and `input` string fields. Each object names a full definition path
