@@ -1035,8 +1035,10 @@ interval is a root: nothing re-runs a stored call, so no retained journal needs 
 (RUNNER-SPEC §7), but `hirsel rollback --revision` starts an older release again, so its code
 stays while the host accepts the revision.
 
-The **rollback window** of an App is its current head deployment revision and the 7 revisions
-before it, following each revision's saved predecessor. The number is fixed. For each non-job
+The **rollback window** of an App follows each revision's saved predecessor from the current
+head. [`host.operator.rollback_revisions`](../launch-settings.md#host-operator-rollback-revisions)
+sets the count including the head and defaults to 8. The head records the window used when
+it was saved so lowering the count leaves a pending rollback intact. For each non-job
 member of a revision in the window, the release that the revision installed is a root. For the
 head, so is the release that each member held before it. While a non-job member of the head has
 no installed release, the roots also include everything that the previous head's window could

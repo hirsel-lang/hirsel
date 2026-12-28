@@ -2,8 +2,6 @@ const DEPLOYMENT_MEMBERS_MAX: u64 = 64u64
 
 const DEPLOYMENT_EDGES_MAX: u64 = 256u64
 
-const DEPLOYMENT_WINDOW: u64 = 8u64
-
 type DeploymentRevision: codec + send {
     author: OperatorIdentity,
     park: Option[ParkedDecision] = None,
@@ -13,6 +11,8 @@ type DeploymentRevision: codec + send {
     requests: List[Bytes],
     origins: bool,
     installation: Option[InstallState] = None,
+    // The window from which a pending rollback could have picked its release.
+    saved_window: u64 = 8u64,
 }
 
 type DeploymentTarget: codec + send {
@@ -112,16 +112,29 @@ fn deployment_history(
     snap: store.Snapshot,
     t: Tables,
     name: String,
-    count: u64,
+    window: u64,
+    protect_pending: bool,
 ) -> Result[List[(Bytes, DeploymentRevision)], Refused] waits {
     let mut found: List[(Bytes, DeploymentRevision)] = list.new()
     let mut next: Option[Bytes] = st(store.get(reader, snap, t.deployment_heads, name))?
+    let mut count = window
     while list.len(found) < count {
         let Some(take digest) = replace(mut next, None) else {
             break
         }
         let revision = st(store.get(reader, snap, t.deployment_revisions, digest))?
             ?=> |_| Missing("deployment revision")
+        if protect_pending && list.is_empty(found) {
+            for id in revision.requests {
+                let member = st(store.get(reader, snap, t.deployment_members, id))?
+                    ?=> |_| Missing("deployment revision member")
+                if !member.job && !deployment_installed(reader, snap, t, member)? {
+                    // A restart may have lowered the setting after the rollback was saved.
+                    count = std.order.max(count, int.saturating_add(revision.saved_window, 1u64))
+                    break
+                }
+            }
+        }
         next = clone(revision.previous)
         list.push(mut found, (take digest, take revision))
     }
@@ -161,7 +174,14 @@ fn restores_installed(h: Host, name: String, input: operator.Input) -> Result[bo
     let Some(app) = st(store.get(reader, snap, h.t.deployment_groups, name))? else {
         return Ok(false)
     }
-    let history = deployment_history(reader, snap, h.t, app, DEPLOYMENT_WINDOW + 1u64)?
+    let history = deployment_history(
+        reader,
+        snap,
+        h.t,
+        app,
+        h.policy.limits.rollback_revisions,
+        true,
+    )?
     for (_, revision) in history {
         for id in revision.requests {
             let Some(member) = st(store.get(reader, snap, h.t.deployment_members, id))? else {
@@ -184,9 +204,10 @@ fn deployment_roots(
     snap: store.Snapshot,
     t: Tables,
     name: String,
+    window: u64,
     mut roots: List[Bytes],
 ) -> Result[(), Refused] waits {
-    let history = deployment_history(reader, snap, t, name, DEPLOYMENT_WINDOW + 1u64)?
+    let history = deployment_history(reader, snap, t, name, window, true)?
     let mut settled = true
     for at in 0 .. list.len(history) {
         let (_, revision) = view history[at]
@@ -200,9 +221,7 @@ fn deployment_roots(
             if at == 0u64 && !installed {
                 settled = false
             }
-            if installed
-                && option.is_some(revision.installation)
-                && (at < DEPLOYMENT_WINDOW || !settled) {
+            if installed && option.is_some(revision.installation) && (at < window || !settled) {
                 if let Some(selected) = view member.candidate.selection {
                     list.push(mut roots, clone(selected.assembly))
                     push_generation(mut roots, member.candidate.generation)
@@ -211,9 +230,7 @@ fn deployment_roots(
             let Some(g) = st(store.get(reader, snap, t.groups, member.name))? else {
                 continue
             }
-            if installed
-                && option.is_none(revision.installation)
-                && (at < DEPLOYMENT_WINDOW || !settled) {
+            if installed && option.is_none(revision.installation) && (at < window || !settled) {
                 push_target(mut roots, g, deployment_target(member, false))
             }
             if at == 0u64 || (at == 1u64 && !settled) {
@@ -1260,6 +1277,7 @@ fn deployment_record(
     }
     deployment_validate_graph(roots)?
     let revision = DeploymentRevision(
+        saved_window: h.policy.limits.rollback_revisions,
         park: None,
         author: clone(principal),
         name: string.from(plan.name),
@@ -2287,7 +2305,7 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
     let (revision, is_current) = deployment_open(h, digest)?
     if is_current && option.is_some(revision.installation) {
         return Error(DeploymentInvalid(
-            "deployment revision \(std.hex.encode(digest)) is already running; choose one of the 7 revisions before it",
+            "deployment revision \(std.hex.encode(digest)) is already running; choose an earlier retained revision",
         ))
     }
     let current_head = deployment_get(h, h.t.deployment_heads, revision.name)?
@@ -2295,7 +2313,14 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
     let head_revision = deployment_current(h, current_head)?
     let reader = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
     let snap = store.snapshot(h.db)
-    let window = deployment_history(reader, snap, h.t, revision.name, DEPLOYMENT_WINDOW)
+    let window = deployment_history(
+        reader,
+        snap,
+        h.t,
+        revision.name,
+        h.policy.limits.rollback_revisions,
+        false,
+    )
         ?=> |e| DeploymentStore(take e)
     let mut retained = false
     for (kept, _) in window {

@@ -100,6 +100,15 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 A browser sign-in code expires after this interval or when its grant expires, whichever comes first. Redeeming a code consumes it.
 
+<a id="host-operator-rollback-revisions"></a>
+
+## `host.operator.rollback_revisions`
+
+Accepts 1 through 4294967295. Defaults to 8, including the current revision.
+A value of 1 keeps the current revision alone for new rollback requests. A pending
+rollback retains its original window until the head settles, even across a restart.
+Running releases remain collection roots independently of this setting.
+
 <a id="host-operator-admission-ms"></a>
 
 ## `host.operator.admission_ms`
@@ -329,6 +338,33 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 Bounds the wall-clock time of each Source publish build child and law-gate child, inside `host.operator.admission_ms`. For the image build and Describe it bounds the time between completed steps, and each completed step starts it again. Expiry kills the child's whole process group.
 
+<a id="host-fleet-move-refusals"></a>
+
+## `host.fleet.move_refusals`
+
+Defaults to 8. The controller remembers this many recent destination refusals per Place.
+The count starts at 1. The host checks the Place row limit, and the controller checks
+the space left in its Store after the move outbox, history and fixed fields.
+
+<a id="host-fleet-pack-gc"></a>
+
+## `host.fleet.pack_gc`
+
+The Fleet controller reads these numbers from its local host when the founder enrolls.
+A controller without a local host uses the defaults. All values are unsigned integers.
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `host.fleet.pack_gc.grace_ms` | 900000 | Minimum interval between two sightings before deletion. Must exceed the staging deadline. |
+| `host.fleet.pack_gc.staging_deadline_ms` | 60000 | Time a cut can remain in staging. |
+| `host.fleet.pack_gc.cut_quota_bytes` | 1073741824 | Space available for staging cuts. |
+| `host.fleet.pack_gc.max_deletes` | 32 | Combined deletes and upload aborts per round. Minimum 1. |
+| `host.fleet.pack_gc.period_ms` | 60000 | Interval between rounds. |
+| `host.fleet.pack_gc.lists_per_s` | 10 | List requests per second, from 1 through 18446744073709551. |
+| `host.fleet.pack_gc.worker_bytes` | 8388608 | Background task budget in bytes, from 1 through 134217728. |
+
+Time settings accept 1 through 18446744073709 milliseconds.
+
 <a id="host-fleet-background"></a>
 
 ## `host.fleet.background`
@@ -440,6 +476,21 @@ Bounds the wait for a Place open reply. Only the expected reply proves readiness
 Accepts a `u64` in bytes from 0 through 1073741824. Defaults to 16777216 bytes.
 
 Bounds in-memory history for one dev session across active and draining Places. Capture grants, transfers, retained snapshots and receipts share the bound. Oldest entries evict first. Zero disables history. Production hosts retain no history.
+
+<a id="host-compiler-evaluate-steps"></a>
+
+## `host.compiler.evaluate_steps`
+
+Accepts 0 through 1099511627775. Defaults to 50000000. Sets the largest evaluation
+step budget a workload can request through the Compiler grant.
+
+<a id="host-compiler-evaluate-bytes"></a>
+
+## `host.compiler.evaluate_bytes`
+
+Accepts 0 through 536870912. Defaults to 16777216. Sets the largest evaluation
+memory budget a workload can request. The input counts toward this budget.
+The worker still enforces its process limits.
 
 <a id="host-compiler-resident-idle-exit"></a>
 

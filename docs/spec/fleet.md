@@ -806,9 +806,10 @@ for byte. It is the only principal that lists or aborts pool uploads. Each
 round, it marks what every pinned Place's head reaches inside that Place's pinned pool, and
 what every `Pinned` cut's staged copy reaches inside its tenant's pool. It deletes an
 unrooted pack, pending upload or rowless cut generation only after two sightings at least
-`900_000` ms apart, and sends at most `32` DELETEs and aborts per
-round (fixed constants in `core/programs/fleet/live_pack_gc.hirsel`, alongside the `60_000` ms
-staging deadline and `1 GiB` cut quota; not currently exposed as operator settings). An expired
+the configured grace interval apart, and limits the combined DELETEs and aborts per round.
+[`host.fleet.pack_gc`](../launch-settings.md#host-fleet-pack-gc) sets these bounds and the
+staging deadline, cut quota, round period, list rate and worker budget. Defaults are 900,000 ms,
+32 operations, 60,000 ms, 1 GiB, 60,000 ms, 10 lists per second and 8 MiB respectively. An expired
 or abandoned cut loses its row first and is then deleted as a rowless generation, under the same
 grace and budget. A head it cannot read freezes that Place's pool and no other. A round that a
 refused request or a missing credential stops or cuts short is reported as a bucket failure.
@@ -901,7 +902,8 @@ can request local founder placement, which also verifies its Catalog attestation
   with no destination stays on the draining node and the drain stays incomplete.
   A drain does not choose a host whose current incarnation has refused the Place. The refusal
   counts until the Place changes holder, that host restarts, or the operator drains the node
-  again or ends its drain. A Place keeps its last 8 refusals. The reason of a refused move
+  again or ends its drain. A Place keeps its latest refusals up to
+  [`host.fleet.move_refusals`](../launch-settings.md#host-fleet-move-refusals), 8 by default. The reason of a refused move
   is cut to 120 bytes and the reason of a refused Prepare to 512.
 - **New durable placement.** Intersect mandatory sites and approved targets with the
   existing admission, hard affinity, slot, dedicated core, network and Store requirements.

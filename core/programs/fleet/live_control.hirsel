@@ -18,8 +18,6 @@ pub type MoveRefusal: codec + key + send {
     why: String
 }
 
-const MOVE_REFUSALS: u64 = 8
-
 const REFUSAL_BYTES: u64 = 120
 
 const HEAD_NS: u64 = 100000000
@@ -254,6 +252,7 @@ pub type Control {
     tombstone_due_cache: TombstoneDueCache,
     sweep: SweepCeiling,
     sweep_worker: Option[SweepWorker],
+    host_limits: platform.operator.HostLimits,
     pack_gc: PackGcConfig,
     pack_gc_worker: Option[PackGcWorker],
     inspection: InspectionLimits,
@@ -644,7 +643,7 @@ fn set_sent_at(mut c: Control, place: u64, at: u64) {
     }
 }
 
-fn fixed_control_row_bytes() -> u64 {
+fn fixed_control_row_bytes(count: u64, reason_bytes: u64) -> u64 {
     let id = fleet_kernel.move_kernel.id16_zero()
     let pair = fleet_kernel.move_kernel.HeadPair(epoch: 0, holder: id)
     let head = fleet_kernel.move_kernel.HeadView(
@@ -668,11 +667,10 @@ fn fixed_control_row_bytes() -> u64 {
     let mut max_pool: Bytes = list.new()
     list.fill(mut max_pool, 16u64, 0u8)
     let mut longest = ""
-    string.push_repeat(mut longest, "x", REFUSAL_BYTES)
-    let mut refusals: List[MoveRefusal] = list.new()
-    for _ in 0 .. MOVE_REFUSALS {
-        list.push(mut refusals, MoveRefusal(node: 0, incarnation: 0, why: clone(longest)))
-    }
+    string.push_repeat(mut longest, "x", reason_bytes)
+    let refusal = MoveRefusal(node: 0, incarnation: 0, why: take longest)
+    let reasons: std.codec.Codec[MoveRefusal] = std.codec.of()
+    let each = result.unwrap(std.codec.encoded_len(reasons, refusal))
     let row = PlaceRow(
         kernel: take kernel,
         head_store: Some(store.StoreId(hi: 0, lo: 0)),
@@ -682,11 +680,51 @@ fn fixed_control_row_bytes() -> u64 {
         affinity: Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 0u64)),
         net_allowances: Some(platform.operator.default_net_allowances()),
         core_allowances: Some(platform.operator.CoreAllowances(dedicated: 0)),
-        refused: Some(take refusals),
+        refused: Some(list.new()),
     )
     let rooms: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
     let process = result.unwrap(std.codec.encoded_len(rooms, Process))
-    2u64 + result.unwrap(std.codec.encoded_len(codec, row)) - process
+    2u64 + result.unwrap(std.codec.encoded_len(codec, row)) - process + count * each
+}
+
+fn configured_pack_gc(limits: platform.operator.HostLimits) -> Result[PackGcConfig, MoveError] {
+    pack_gc_config(
+        limits.gc_grace_ms,
+        limits.gc_staging_ms,
+        limits.gc_max_deletes,
+        limits.gc_cut_bytes,
+    )
+}
+
+/// The local catalog owns host settings. Price the variable fields with the actual
+/// controller Store and move policy before accepting a new host incarnation.
+pub fn configure_host_limits(
+    mut c: Control,
+    db: store.Db,
+    limits: platform.operator.HostLimits,
+) -> Result[(), String] waits {
+    platform.operator.validate_host_limits(limits)?
+    let available = store.store_limits(db).value
+    // A catalog can also refuse Prepare and give a longer reason than a move.
+    let used = fixed_control_row_bytes(limits.move_refusals, platform.operator.PREPARE_WORDS_BYTES)
+        + fleet_kernel.move_kernel.collection_bytes(c.policy)
+    let codec: std.codec.Codec[runner.ResolvedRoom] = std.codec.of()
+    if used + result.unwrap(std.codec.encoded_len(codec, Process)) > available {
+        return Error(
+            "host.fleet.move_refusals leaves no room for the move policy in a \(available) byte Place row",
+        )
+    }
+    let config = configured_pack_gc(limits) ?=> |_| "invalid host.fleet.pack_gc limits"
+    if c.gc_lists.lists_per_s != limits.gc_lists_per_s {
+        c.gc_lists = sweep_ceiling(limits.gc_lists_per_s)
+    }
+    if c.host_limits.gc_period_ms != limits.gc_period_ms {
+        c.pack_gc_due_ms = 0
+    }
+    c.room_bytes = available - used
+    c.host_limits = limits
+    c.pack_gc = take config
+    Ok(())
 }
 
 /// Does not scan `fleet.places`; call `places_open` after both `control_open` and `delivery_open`.
@@ -698,7 +736,11 @@ pub fn control_open(
     take bucket: platform.operator.BucketCoordinates,
 ) -> Result[Control, MoveError] waits {
     let value_limit = store.store_limits(db).value
-    let room = int.saturating_sub(value_limit, fixed_control_row_bytes())
+    let limits = platform.operator.default_host_limits()
+    let room = int.saturating_sub(
+        value_limit,
+        fixed_control_row_bytes(limits.move_refusals, REFUSAL_BYTES),
+    )
     let policy = fleet_kernel.move_kernel.resolve(settings, room)
         ?=> |take name| MoveSetting(take name)
     let reader = store.reader(db) ?=> |_| Storage
@@ -780,14 +822,10 @@ pub fn control_open(
             work: 8u64 << 30,
             time_ms: 900000,
         ),
-        pack_gc: pack_gc_config(
-            PACK_GC_GRACE_MS,
-            CUT_STAGING_DEADLINE_MS,
-            PACK_GC_MAX_DELETES,
-            CUT_QUOTA_BYTES,
-        )?,
+        host_limits: limits,
+        pack_gc: configured_pack_gc(limits)?,
         pack_gc_worker: None,
-        gc_lists: sweep_ceiling(PACK_GC_LISTS_PER_S),
+        gc_lists: sweep_ceiling(limits.gc_lists_per_s),
         gc_last_attempted: None,
         pack_gc_due_ms: 0,
         cut_copies: map.new(),
@@ -1621,6 +1659,13 @@ pub fn move_refused(
     keep_refusal(mut c, mut db, hub, place, take row, from, incarnation, take why)
 }
 
+fn append_refusal(mut kept: List[MoveRefusal], take refusal: MoveRefusal, count: u64) {
+    if list.len(kept) >= count {
+        kept = clone(list.slice(kept, list.len(kept) - count + 1u64, list.len(kept)))
+    }
+    list.push(mut kept, take refusal)
+}
+
 fn keep_refusal(
     mut c: Control,
     mut db: store.Db,
@@ -1645,10 +1690,8 @@ fn keep_refusal(
             }
         }
     }
-    if list.len(kept) == MOVE_REFUSALS {
-        let _ = list.remove(mut kept, 0u64)
-    }
-    list.push(mut kept, MoveRefusal(node: from, incarnation, why: take why))
+    let refusal = MoveRefusal(node: from, incarnation, why: take why)
+    append_refusal(mut kept, take refusal, c.host_limits.move_refusals)
     row.refused = Some(take kept)
     save(mut c, mut db, place, take row, None)?
     set_sent_at(mut c, place, 0)

@@ -188,7 +188,7 @@ telemetry enabled is refused with `invalid_input`.
 
 `hirsel rollback --revision REV [--plan] [--plan-out FILE] [--context NAME|/FILE] [--request-id D] [--json]`
 plans the return of an App to the earlier deployment revision `REV`, without `app.hirsel` on disk. `REV` is the
-64-character hexadecimal digest of one of the 7 revisions before the current head. The host keeps the
+64-character hexadecimal digest of a retained revision before the current head (7 by default). The host keeps the
 code of those revisions, and refuses the current head, an older revision and an unknown one before it
 writes anything ([launch.md](launch.md#release-recipe-and-host-assembly)). `--plan` gives the same
 refusals.

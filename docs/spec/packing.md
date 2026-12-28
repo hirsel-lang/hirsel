@@ -587,7 +587,10 @@ run the guest is stopped by a process cap, stops outside its protocol, or report
 count or one above `step_limit`, the caller is charged the whole `step_limit` and gets a
 refusal. A request refused before its guest runs charges nothing.
 
-`step_limit` may not exceed 50,000,000 and `byte_limit` may not exceed 16,777,216.
+The serving host bounds `step_limit` by
+[`host.compiler.evaluate_steps`](../launch-settings.md#host-compiler-evaluate-steps)
+and `byte_limit` by [`host.compiler.evaluate_bytes`](../launch-settings.md#host-compiler-evaluate-bytes).
+The defaults are 50,000,000 steps and 16,777,216 bytes.
 `compiler.limits(c)` reports both values. A larger request returns
 `Refused(Limit(Input))`; the host never lowers a request to the limit. A worker that a process cap stops
 during an evaluation returns that cap's refusal, never a canonical stop.
