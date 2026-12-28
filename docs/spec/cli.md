@@ -359,7 +359,7 @@ entries. Add `--json` for the whole page.
 | `revision`, `install_id`, `operation`, `decision` | The installation revision that the member serves and its identities, in hexadecimal. Before it serves, the last saved revision. |
 | `update` | A later saved `revision` that the member does not serve, with the reason in `refused`, or null in `refused` while the update is open. Null when there is none. |
 | `root`, `declarations`, `release` | The installed App. `release` is null for an unsigned archive. |
-| `settled` | Whether every member of the last saved revision serves. |
+| `settled` | Whether every member of the last saved revision serves. Null when the member runs on another host than the one that owns the installation: only the owner knows. |
 | `state` | What the host says about the member now. See below. |
 | `active` | The member's `birth`, `activation`, `generation` and `offers` digest and its `revision`, or null before it serves. |
 | `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and the readable `entry`. |
