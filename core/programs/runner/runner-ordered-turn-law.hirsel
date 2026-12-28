@@ -1,0 +1,459 @@
+type TurnFixture {
+    rows: Map[u64, RootRowLease],
+    to: Sender[HeadInput],
+    inbox: Receiver[HeadInput],
+    routes: ReplyRoutes,
+    answers: Inbox[HeadToServe],
+    stream: StreamId,
+    owner: store.QueueOwner,
+    caller: Caller,
+    state: HeadLoop,
+}
+
+fn turn_fixture(mut rig: W3cRig) -> TurnFixture waits {
+    let caller = group_caller(rig)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (
+        serve,
+        answers,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 4096u64))
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let (take live, take identity, _) = root_row_lease(mut rows, 11u64)
+    assert(bind_row_caller(mut rows, 11u64, caller, false, to))
+    latest.publish(identity, arc.new(OwnerNumber(number: store.queue_owner_claim(owner))))
+    map.insert(
+        mut rig.head.ports.cross_queues,
+        71u64,
+        SessionQueue(row: 11u64, owner: arc.new(clone(owner)), stream, live: take live),
+    )
+    TurnFixture(
+        rows: take rows,
+        to: take to,
+        inbox: take inbox,
+        routes: ReplyRoutes(workers: [take serve]),
+        answers: take answers,
+        stream,
+        owner: take owner,
+        caller: take caller,
+        state: head_loop(0u64),
+    )
+}
+
+fn turn_fixture_item(
+    f: TurnFixture,
+    key: Bytes,
+    recovered: bool,
+    position: u64,
+    id: u64,
+    value: u32,
+) -> CrossHeadItem {
+    let arg = w3c_arg(value)
+    CrossHeadItem(
+        call: CrossCall(
+            send_id: id,
+            dispatch_ns: 0u64,
+            position,
+            recovered: if recovered {
+                Some((f.stream, store.request_digest(key, arg)))
+            } else {
+                None
+            },
+            deadline: int.U64_MAX,
+            ordinal: None,
+            activation: None,
+            ordered: Some(CrossOrderedMeta(
+                queue_id: 71u64,
+                send_id: id,
+                reply_max: int.narrow(DEFAULT_REPLY_MAX),
+                refusal: None,
+            )),
+        ),
+        caller: clone(f.caller),
+        key: clone(key),
+        arg: take arg,
+    )
+}
+
+fn turn_fixture_input(
+    mut f: TurnFixture,
+    items: List[CrossHeadItem],
+    clock: Clock,
+) -> Box[WriterTurn] waits {
+    let mut batch = empty_cross_turn()
+    append_cross_run(mut batch, 11u64, None, items, 0u64)
+    assert(cross_turn_ingress((), 0, take batch, mut f.rows, f.to, f.routes, clock))
+    let Ok(RunTurn(take turn)) = channel.try_receive(f.inbox) else {
+        fail("missing ordered turn")
+    }
+    take turn
+}
+
+fn turn_fixture_reply(row: CrossQueueReply) -> Bytes {
+    match view row.fresh {
+        Some(value) => result.unwrap(encode_runner_reply(value)),
+        None => clone(row.payload),
+    }
+}
+
+pub fn ordered_turn_main(
+    argv: Args,
+    _dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    sink: Telemetry,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0u64))
+    let recovered = match mode {
+        "send-once" => false,
+        "recovered" => true,
+        _ => fail("expected send-once or recovered"),
+    }
+    let width = result.unwrap(std.int.parse_uint(option.unwrap(args.get(argv, 1u64)), 10u32))
+    let rounds = result.unwrap(std.int.parse_uint(option.unwrap(args.get(argv, 2u64)), 10u32))
+    assert(width > 0u64 && rounds > 0u64)
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    rig.head.tel.t = None
+    let mut f = turn_fixture(mut rig)
+    let key = if recovered {
+        http_law_key(rig.head.r.t.exported[0u64])
+    } else {
+        result.unwrap(transact_unrecovered(mut rig.head.r, w3c_put, 65536u64, DEFAULT_STEPS))
+        http_law_key(rig.head.r.t.exported[list.len(rig.head.r.t.exported) - 1u64])
+    }
+    let start = store.main_commit_version(rig.head.db)
+    let mut elapsed = 0u64
+    for round in 0u64 .. rounds {
+        let base = round * width
+        let mut items: List[CrossHeadItem] = list.with_capacity(width)
+        for i in base .. base + width {
+            list.push(mut items, turn_fixture_item(f, key, recovered, i, i, int.narrow(i)))
+        }
+        let turn = turn_fixture_input(mut f, items, clock)
+        let mut next: Option[HeadInput] = None
+        f.state.project_left = width
+        let before = host.mono_ns(clock)
+        result
+            .unwrap(consume_writer_turn(
+            mut rig.head,
+            mut f.state,
+            take turn,
+            None,
+            false,
+            mut next,
+        ))
+        elapsed += host.mono_ns(clock) - before
+        assert(option.is_none(next) && !store.turn_batch_active(rig.head.db))
+        let ticket = option.unwrap(replace(mut rig.head.last, None))
+        result.unwrap(store.durable(mut rig.head.db, ticket))
+        let Some(QueuedBatch(take rows)) = list.pop(mut rig.head.group) else {
+            fail("missing ordered replies")
+        }
+        assert(list.is_empty(rig.head.group) && list.len(rows) == width)
+        for i in 0u64 .. width {
+            let CrossQueueDelivery(row) = view rows[i].payload else {
+                fail("expected cross-worker delivery")
+            }
+            let p = base + i
+            assert(row.meta.position == p && row.meta.send_id == p)
+            assert(
+                turn_fixture_reply(row)
+                    == result.unwrap(encode_runner_reply(w3c_ok(start + p + 1u64))),
+            )
+            if recovered {
+                let Numbered(issue) = view row.position else {
+                    fail("missing durable issue")
+                }
+                assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+            } else {
+                let Unnumbered(bound, id) = view row.position else {
+                    fail("send-once acquired a stream position")
+                }
+                assert(bound == f.owner && id == p)
+            }
+        }
+        if recovered {
+            assert(result
+                .unwrap(store.queue_cursor(mut rig.head.db, f.owner, Some(base + width - 1u64))))
+        }
+    }
+    let calls = rounds * width
+    assert(store.main_commit_version(rig.head.db) == start + calls)
+    let reader = result.unwrap(store.reader(rig.head.db))
+    assert(
+        result.unwrap(store.get(reader, store.snapshot(rig.head.db), rig.head.h.data, 0u64))
+            == Some(int.narrow(calls - 1u64)),
+    )
+    w3c_close(take rig)
+    result.unwrap(stdout.write(out, "\(mode) width=\(width) calls=\(calls) head_ns=\(elapsed)\n"))
+    Ok(())
+}
+
+const TURN_LAW_STEPS: u64 = 1048576u64
+
+fn turn_law_write(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    _caller: Caller,
+    take value: u32,
+) -> Result[u32, u32] {
+    let old = option.unwrap_or(result.unwrap(store.fetch(tx, h.data, 0u64)), 0u32)
+    let next = old + value
+    result.unwrap(store.put(mut tx, h.data, 0u64, next))
+    if value == 2u32 {
+        return Error(next)
+    }
+    if value == 3u32 {
+        let mut sum = next
+        for _ in 0u64 .. TURN_LAW_STEPS {
+            sum += option.unwrap(result.unwrap(store.fetch(tx, h.data, 0u64)))
+        }
+        return Ok(sum)
+    }
+    if value == 4u32 {
+        let huge: Bytes = list.with_capacity(int.widen(value) * 32768u64)
+        return Ok(int.narrow(list.capacity(huge)))
+    }
+    Ok(next)
+}
+
+fn turn_law_collect(
+    mut db: store.Db,
+    owner: store.QueueOwner,
+    delivery: QueueDelivery,
+    actions: Inline[u32, 5],
+    mut replies: List[Bytes],
+) {
+    let CrossQueueDelivery(row) = view delivery.payload else {
+        fail("missing cross-worker reply")
+    }
+    let id = list.len(replies)
+    let p = id % 5u64
+    assert(row.meta.row_id == 11u64 && row.meta.queue_id == 71u64)
+    assert(row.meta.send_id == id && row.meta.position == p)
+    if id < 5u64 {
+        let Unnumbered(bound, at) = view row.position else {
+            fail("send-once reply acquired a position")
+        }
+        assert(bound == owner && at == p)
+    } else {
+        let Numbered(issue) = view row.position else {
+            fail("recovered reply has no ticket")
+        }
+        let (bound, at) = store.queue_issue_position(issue)
+        assert(bound == owner && at == p)
+        assert(result.unwrap(store.queue_issued(mut db, issue)))
+    }
+    let raw = turn_fixture_reply(row)
+    assert(cross_reply_size(row) == list.len(raw))
+    let outcome: Outcome = result.unwrap(std.codec.decode(std.codec.of(), raw))
+    let action = actions[p]
+    if action == 3u32 {
+        let Failed(OutOfTime(n)) = outcome else {
+            fail("missing step refusal")
+        }
+        assert(n == TURN_LAW_STEPS)
+    } else if action == 4u32 && id < 5u64 {
+        let Refused(Overloaded) = outcome else {
+            fail("send-once allocation was not refused")
+        }
+    } else if action == 4u32 {
+        let Failed(OutOfBytes(room)) = outcome else {
+            fail("missing byte refusal for \(id) got \(std.hex.encode(raw))")
+        }
+        assert(room.requested > room.available)
+    } else {
+        let Returned(payload) = view outcome else {
+            fail("expected application result")
+        }
+        let got: Result[u32, u32] = result.unwrap(std.codec.decode(std.codec.of(), payload))
+        let base = if id < 5u64 {
+            0u32
+        } else {
+            6u32
+        }
+        let expected: Result[u32, u32] = match action {
+            1u32 => Ok(base + 1u32),
+            2u32 => Error(base + 3u32),
+            5u32 => Ok(base + 6u32),
+            _ => fail("unexpected application reply"),
+        }
+        assert(got == expected)
+    }
+    list.push(mut replies, take raw)
+}
+
+fn turn_law_prefix(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    actions: Inline[u32, 5],
+    count: u64,
+    width: u64,
+) -> (List[Bytes], u64, u64, u64, u64, Option[u32]) waits {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(61u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, clone(options)))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, sink)
+    let mut f = turn_fixture(mut rig)
+    result.unwrap(transact_unrecovered(mut rig.head.r, turn_law_write, 65536u64, TURN_LAW_STEPS))
+    let once = http_law_key(rig.head.r.t.exported[list.len(rig.head.r.t.exported) - 1u64])
+    result.unwrap(transact_recovered(mut rig.head.r, turn_law_write, 65536u64, TURN_LAW_STEPS))
+    let key = http_law_key(rig.head.r.t.exported[list.len(rig.head.r.t.exported) - 1u64])
+    let mut items: List[CrossHeadItem] = []
+    for id in 0u64 .. count {
+        let p = id % 5u64
+        let recovered = id >= 5u64
+        let entry = if recovered {
+            view key
+        } else {
+            view once
+        }
+        list.push(mut items, turn_fixture_item(f, entry, recovered, p, id, actions[p]))
+        if list.len(items) == width {
+            let turn = turn_fixture_input(mut f, items, clock)
+            let mut next: Option[HeadInput] = None
+            f.state.project_left = width
+            result
+                .unwrap(consume_writer_turn(
+                mut rig.head,
+                mut f.state,
+                take turn,
+                None,
+                false,
+                mut next,
+            ))
+            assert(option.is_none(next) && !store.turn_batch_active(rig.head.db))
+            list.clear(mut items)
+        }
+    }
+    let ticket = option.unwrap(rig.head.last)
+    result.unwrap(store.durable(mut rig.head.db, ticket))
+    let mut replies: List[Bytes] = []
+    for group in rig.head.group {
+        if let QueuedBatch(rows) = view group {
+            for row in rows {
+                turn_law_collect(mut rig.head.db, f.owner, row, actions, mut replies)
+            }
+        } else if let LocalReply(OrderedAnswer(row)) = view group {
+            turn_law_collect(mut rig.head.db, f.owner, row, actions, mut replies)
+        } else {
+            fail("unexpected ordered reply route")
+        }
+    }
+    assert(list.len(replies) == count)
+    let charges = store.accounts(rig.head.db)
+    let version = store.main_commit_version(rig.head.db)
+    let before = result
+        .unwrap(store.get(
+        result.unwrap(store.reader(rig.head.db)),
+        store.snapshot(rig.head.db),
+        rig.head.h.data,
+        0u64,
+    ))
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut crashed = take image
+    let mut plan = std.sim.world.plan(67u64)
+    std.sim.fs.crash(mut crashed, mut plan)
+    let (root, srv) = fate_crash_mount(tasks, clock, take crashed, std.sim.world.plan(71u64))
+    options.settings.create = Some(false)
+    let mut reopened = result.unwrap(store.open(tasks, root, clock, random, options))
+    let data = gt_schema(mut reopened, Open)
+    assert(store.main_commit_version(reopened) == version)
+    let after = result
+        .unwrap(store.get(
+        result.unwrap(store.reader(reopened)),
+        store.snapshot(reopened),
+        data,
+        0u64,
+    ))
+    assert(before == after)
+    let last = if count > 5u64 {
+        Some(count - 6u64)
+    } else {
+        None
+    }
+    let name = store.StreamKey(caller: clone(f.caller), id: f.stream)
+    let binding = store.queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        take owner,
+        None,
+        latest,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut reopened,
+        name,
+        binding,
+        2u64,
+        42u64,
+        None,
+        last,
+        false,
+    )) else {
+        fail("lost durable window")
+    }
+    assert(latest == last)
+    for id in 5u64 .. order.max(count, 5u64) {
+        let p = id - 5u64
+        let digest = store.request_digest(key, w3c_arg(actions[p]))
+        let QueueDuplicate(
+            _,
+            raw,
+        ) = result
+            .unwrap(store.admit_queue(
+            mut reopened,
+            owner,
+            p,
+            digest,
+            key,
+            DEFAULT_REPLY_MAX,
+        )) else {
+            fail("lost durable reply")
+        }
+        assert(raw == replies[id])
+        let changed = store.request_digest(key, w3c_arg(99u32))
+        let QueueMismatch = result
+            .unwrap(store.admit_queue(
+            mut reopened,
+            owner,
+            p,
+            changed,
+            key,
+            DEFAULT_REPLY_MAX,
+        )) else {
+            fail("mismatched retry accepted")
+        }
+    }
+    drop(take reopened)
+    let _ = fate_crash_unmount(take root, take srv)
+    (take replies, charges.logical, charges.rerun_attempts, charges.rerun_steps, version, after)
+}
+
+@test
+fn ordered_writer_turn_matches_single_call_prefixes(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) waits {
+    for actions in [[1u32, 2u32, 3u32, 4u32, 5u32], [1u32, 4u32, 2u32, 3u32, 5u32]] {
+        for count in 2u64 .. 11u64 {
+            let serial = turn_law_prefix(tasks, clock, random, sink, actions, count, 1u64)
+            let batched = turn_law_prefix(tasks, clock, random, sink, actions, count, count)
+            for i in 0u64 .. count {
+                if serial.0[i] != batched.0[i] {
+                    fail(
+                        "prefix \(count) reply \(i) serial \(std.hex.encode(serial.0[i])) batched \(std.hex.encode(batched.0[i]))",
+                    )
+                }
+            }
+            assert(serial == batched)
+        }
+    }
+}
