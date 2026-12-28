@@ -1242,7 +1242,7 @@ The Fleet controller binds this `String` at start, from the bucket rights the la
 
 ## `fleet.bucket.name`
 
-The Fleet controller binds this `String` at start, from the bucket rights the launcher gives it. No default. The bucket's name, addressed path-style. With an endpoint set, omission refuses the start with `Missing("fleet.bucket.name")`. The launcher reads it from its `HIRSEL_FLEET_BUCKET_NAME`.
+The Fleet controller binds this `String` at start, from the bucket rights the launcher gives it. No default. The bucket's name. Put it at the start of the endpoint host followed by a dot for virtual hosting, or use the service host for path addressing. With an endpoint set, omission refuses the start with `Missing("fleet.bucket.name")`. The launcher reads it from its `HIRSEL_FLEET_BUCKET_NAME`.
 
 <a id="fleet-bucket-prefix"></a>
 

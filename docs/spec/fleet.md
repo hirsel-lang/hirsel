@@ -840,8 +840,11 @@ bucket request, and every later start, including after a reboot that clears the 
 environment, reads them from there. A start whose variables name other coordinates is
 refused and leaves `STATE/store` as it was. A founding start without the endpoint, region
 or name exits `75`, names the missing variables and writes nothing. The endpoint is any parseable `http` or `https` URL with a host, optional port and root path.
-The operator chooses path-style or virtual-hosted bucket addressing. Fleet signs the exact host
-and path sent on the wire. A malformed endpoint is refused with its field name. `STATE/store` holds public coordinates only;
+For a bucket named `backups`, use a service host such as `s3:9000` for path addressing or
+`backups.s3:9000` for virtual hosting. Fleet preserves that choice in its saved coordinates and
+signs the exact host and path it sends. A malformed endpoint is refused with its field name.
+The current S3 client reserves numeric HTTP loopback addresses for the authenticated simulator
+and requires a root path and a DNS name or IPv4 address. `STATE/store` holds public coordinates only;
 `fleet_bucket` and `fleet_control_write` stay in the sealed vault.
 
 Provision a restricted standby outside the Catalog with the same controller TLS identity,
