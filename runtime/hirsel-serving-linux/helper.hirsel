@@ -201,6 +201,169 @@ fn helper_start(s: u64, op: u64, program: u64, words: u64, n: u64) -> bool noall
     }
 }
 
+// "read_fork_point"
+const fork_reader: Inline[u64, 2] = [0x726f665f64616572, 0x746e696f705f6b]
+
+// "found_fork_bucket"
+const fork_founder: Inline[u64, 3] = [0x6f665f646e756f66, 0x656b6375625f6b72, 0x74]
+
+// The rights of a fork worker: where the Place is and its links. No bucket value is among them.
+@private_kernel
+fn fork_right(place: u64, end: u64, coded: bool) -> u64 noalloc {
+    let out = mapped(65536)
+    let mut fd = out
+    if !bad(out) {
+        rt.store8(out, 1)
+        let mut used = seat_stream(out, seat_place(place, end, out, 1), SeatForkPlace)
+        if coded {
+            used = seat_stream(out, used, SeatForkCode)
+        }
+        fd = if used == 0 {
+            0 - 22
+        } else {
+            rights_pipe(out, used)
+        }
+        let freed = os_unmap(out, 65536)
+    }
+    fd
+}
+
+// Helper 4 is read_fork_point and helper 5 is found_fork_bucket. The same op offered its links to
+// the journal helper, and this takes the other ends. The body holds the bucket's endpoint, region
+// and name and the prefix of the Place. For helper 5 the scratch directory below the groups
+// follows. The offer ends here whether the program starts or not.
+@private_kernel
+fn fork_worker_start(s: u64, op: u64, program: u64, words: u64, n: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let stream = accept_stream(s, op)
+    let before = session.count
+    let pins = session.pins
+    let founds = program == 5
+    let name = if founds {
+        rt.global(fork_founder)
+    } else {
+        rt.global(fork_reader)
+    }
+    let pin = if founds {
+        rt.offset_of(ServingPins, founder)
+    } else {
+        rt.offset_of(ServingPins, reader)
+    }
+    let links = rt.stack_alloc(bytes[JournalDescriptors], 8)
+    let offered = journal_take_offer(s, op, links)
+    let coded = offered && rt.u64(rt.borrow(JournalDescriptors, links).control) != 0
+    let mut end = words
+    let mut i = 0
+    while i < 4 && end < words + n {
+        end = find(end, 0) + 1
+        i = i + 1
+    }
+    let mut image = 0 - 1
+    let mut scratch = 0 - 1
+    let mut rights = 0 - 1
+    let mut error = 0
+    let mut code = if bad(stream)
+        || session_has_op(s, op)
+        || !offered
+        || rt.u64(rt.borrow(JournalDescriptors, links).observer) != 0
+        || i != 4
+        || founds != (end < words + n)
+        || (founds && end + length(end) + 1 != words + n)
+        || (!founds && !coded) {
+        5
+    } else {
+        0
+    }
+    if code == 0 {
+        image = packed_image(name)
+        if bad(image) || pins == 0 || !valid_image(image, pins + pin) {
+            code = 3
+        }
+    }
+    if code == 0 {
+        rights = fork_right(words, end, coded)
+        if bad(rights) {
+            code = 6
+            error = 0 - rights
+        }
+    }
+    if code == 0 && founds {
+        scratch = below_groups(session.dir, end)
+        if bad(scratch) {
+            code = 4
+        }
+    }
+    if code == 0 && !grow_nodes(s) {
+        code = 6
+        error = 12
+    }
+    if code == 0 {
+        let designated = rt.stack_alloc(40, 8)
+        designation(designated, rt.global(rights_key), rt.global(child_rights))
+        let argv = [name, 0]
+        let env = [designated, 0]
+        let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+        rt.zero(table, bytes[ServingDescriptors])
+        rt.store32(table + rt.offset_of(ServingDescriptors, stdin), stream)
+        rt.store32(table + rt.offset_of(ServingDescriptors, stdout), stream)
+        rt.store32(table + rt.offset_of(ServingDescriptors, stderr), session.null_fd)
+        rt.store32(table + rt.offset_of(ServingDescriptors, fd3), rights)
+        if founds {
+            rt.store32(table + rt.offset_of(ServingDescriptors, fd8), scratch)
+        }
+        rt.store32(
+            table + bytes[u32] * seat_descriptor(SeatForkPlace),
+            rt.u64(rt.borrow(JournalDescriptors, links).data),
+        )
+        if coded {
+            rt.store32(
+                table + bytes[u32] * seat_descriptor(SeatForkCode),
+                rt.u64(rt.borrow(JournalDescriptors, links).control),
+            )
+        }
+        error = spawn_node(
+            s,
+            Dedicated(op),
+            image,
+            session.dir,
+            rt.global(assembly_memory),
+            rt.ptr(argv),
+            rt.ptr(env),
+            table,
+            0,
+        )
+        code = start_code(error)
+    }
+    if offered {
+        close_offer(links)
+    }
+    if !bad(rights) {
+        close_fd(rights)
+    }
+    if !bad(scratch) {
+        close_fd(scratch)
+    }
+    if !bad(image) {
+        close_fd(image)
+    }
+    if !bad(stream) {
+        close_fd(stream)
+    }
+    if code == 0 {
+        custody_reply(s, 2, op, 0, 0)
+    } else {
+        let mut ok = true
+        if session.count > before {
+            let node = node_at(s, before)
+            let out = rt.stack_alloc(bytes[CustodyExit], 8)
+            kill_node(s, node)
+            ok = end_node(s, node, out)
+            drop_node(s, node)
+        }
+        ok && custody_reply(s, 3, op, code, error)
+    }
+}
+
 // "fleet_janitor"
 const fleet_janitor_name: Inline[u64, 2] = [0x616a5f7465656c66, 0x726f74696e]
 
@@ -590,8 +753,9 @@ fn link_start(s: u64, op: u64, body: u64, n: u64) -> bool noalloc {
     }
 }
 
+// Send the first `count` of the three descriptors to the journal helper in one transfer.
 @private_kernel
-fn journal_attach_three(receiver: u64, d_fd: u64, c_fd: u64, o_fd: u64) -> u64 noalloc {
+fn journal_attach(receiver: u64, count: u64, d_fd: u64, c_fd: u64, o_fd: u64) -> u64 noalloc {
     let id = rt.borrow(IngressReceiver, receiver).transfer + 1
     let data = rt.stack_alloc(bytes[IngressTransfer], 8)
     let rights = rt.stack_alloc(bytes[JournalDescriptors], 8)
@@ -608,7 +772,7 @@ fn journal_attach_three(receiver: u64, d_fd: u64, c_fd: u64, o_fd: u64) -> u64 n
             data,
             bytes[IngressTransfer],
             rights,
-            3,
+            count,
             buf,
         )
             == bytes[IngressTransfer] {
@@ -681,72 +845,84 @@ fn journal_take_offer(s: u64, op: u64, out_fds: u64) -> bool noalloc {
     found
 }
 
+// Close the ends an offer holds. A fork's offer has no observer, and may have no control.
+@private_kernel
+fn close_offer(fds: u64) noalloc {
+    let held = rt.borrow(JournalDescriptors, fds)
+    let ends = [rt.u64(held.data), rt.u64(held.control), rt.u64(held.observer)]
+    let mut i = 0
+    while i < 3 {
+        let fd = rt.load64(rt.ptr(ends) + i * bytes[u64])
+        if fd != 0 {
+            close_fd(fd)
+        }
+        i = i + 1
+    }
+}
+
 @private_kernel
 fn journal_drop(s: u64, op: u64) -> bool noalloc {
     let fds = rt.stack_alloc(bytes[JournalDescriptors], 8)
     if journal_take_offer(s, op, fds) {
-        close_fd(rt.u64(rt.borrow(JournalDescriptors, fds).data))
-        close_fd(rt.u64(rt.borrow(JournalDescriptors, fds).control))
-        close_fd(rt.u64(rt.borrow(JournalDescriptors, fds).observer))
+        close_offer(fds)
     }
     true
 }
 
+// Make the streams of a journal slot, or the `links` links of a fork worker, and send one end of
+// each to the journal helper. The other ends wait for the start that `op` names.
 @private_kernel
-fn journal_offer(s: u64, op: u64) -> bool noalloc {
+fn journal_offer(s: u64, op: u64, links: u64) -> bool noalloc {
     let session = rt.borrow_mut(ServingSession, s)
-    let d_pair = rt.stack_alloc(bytes[ServingPair], 8)
-    let c_pair = rt.stack_alloc(bytes[ServingPair], 8)
-    let o_pair = rt.stack_alloc(bytes[ServingPair], 8)
-    if rt.u64(rt.borrow(IngressReceiver, s + rt.offset_of(ServingSession, journal)).datagram) == 0
-        || !grow_offers(s) {
-        custody_reply(s, 3, op, 5, 0)
-    } else if os_stream_pair(d_pair) != 0 {
-        custody_reply(s, 3, op, 5, 0)
-    } else if os_stream_pair(c_pair) != 0 {
-        close_fd(rt.u64(rt.borrow(ServingPair, d_pair).first))
-        close_fd(rt.u64(rt.borrow(ServingPair, d_pair).second))
-        custody_reply(s, 3, op, 5, 0)
-    } else if os_stream_pair(o_pair) != 0 {
-        close_fd(rt.u64(rt.borrow(ServingPair, d_pair).first))
-        close_fd(rt.u64(rt.borrow(ServingPair, d_pair).second))
-        close_fd(rt.u64(rt.borrow(ServingPair, c_pair).first))
-        close_fd(rt.u64(rt.borrow(ServingPair, c_pair).second))
+    let count = if links == 0 {
+        3
+    } else {
+        links
+    }
+    let pair = rt.stack_alloc(bytes[ServingPair], 8)
+    let theirs = rt.stack_alloc(bytes[JournalDescriptors], 8)
+    let ours = rt.stack_alloc(bytes[JournalDescriptors], 8)
+    rt.zero(theirs, bytes[JournalDescriptors])
+    rt.zero(ours, bytes[JournalDescriptors])
+    let mut made = rt.u64(
+        rt.borrow(IngressReceiver, s + rt.offset_of(ServingSession, journal)).datagram,
+    )
+        != 0
+        && grow_offers(s)
+    let mut i = 0
+    while made && i < count {
+        made = os_stream_pair(pair) == 0
+        if made {
+            rt.store32(theirs + i * bytes[u32], rt.u64(rt.borrow(ServingPair, pair).first))
+            rt.store32(ours + i * bytes[u32], rt.u64(rt.borrow(ServingPair, pair).second))
+        }
+        i = i + 1
+    }
+    let transfer = if made {
+        journal_attach(
+            s + rt.offset_of(ServingSession, journal),
+            count,
+            rt.u64(rt.borrow(JournalDescriptors, theirs).data),
+            rt.u64(rt.borrow(JournalDescriptors, theirs).control),
+            rt.u64(rt.borrow(JournalDescriptors, theirs).observer),
+        )
+    } else {
+        0
+    }
+    close_offer(theirs)
+    if transfer == 0 {
+        close_offer(ours)
         custody_reply(s, 3, op, 5, 0)
     } else {
-        let transfer = journal_attach_three(
-            s + rt.offset_of(ServingSession, journal),
-            rt.u64(rt.borrow(ServingPair, d_pair).first),
-            rt.u64(rt.borrow(ServingPair, c_pair).first),
-            rt.u64(rt.borrow(ServingPair, o_pair).first),
-        )
-        close_fd(rt.u64(rt.borrow(ServingPair, d_pair).first))
-        close_fd(rt.u64(rt.borrow(ServingPair, c_pair).first))
-        close_fd(rt.u64(rt.borrow(ServingPair, o_pair).first))
-        if transfer == 0 {
-            close_fd(rt.u64(rt.borrow(ServingPair, d_pair).second))
-            close_fd(rt.u64(rt.borrow(ServingPair, c_pair).second))
-            close_fd(rt.u64(rt.borrow(ServingPair, o_pair).second))
-            custody_reply(s, 3, op, 5, 0)
-        } else {
-            let count = session.offer_count
-            let row = session.offers + count * bytes[JournalOffer]
-            rt.store64(row + rt.offset_of(JournalOffer, op), op)
-            rt.store32(
-                row + rt.offset_of(JournalOffer, data),
-                rt.u64(rt.borrow(ServingPair, d_pair).second),
-            )
-            rt.store32(
-                row + rt.offset_of(JournalOffer, control),
-                rt.u64(rt.borrow(ServingPair, c_pair).second),
-            )
-            rt.store32(
-                row + rt.offset_of(JournalOffer, observer),
-                rt.u64(rt.borrow(ServingPair, o_pair).second),
-            )
-            session.offer_count = count + 1
-            custody_reply(s, 9, op, transfer, 0)
-        }
+        let held = session.offer_count
+        let row = session.offers + held * bytes[JournalOffer]
+        let kept = rt.borrow(JournalDescriptors, ours)
+        rt.store64(row + rt.offset_of(JournalOffer, op), op)
+        rt.store32(row + rt.offset_of(JournalOffer, data), rt.u64(kept.data))
+        rt.store32(row + rt.offset_of(JournalOffer, control), rt.u64(kept.control))
+        rt.store32(row + rt.offset_of(JournalOffer, observer), rt.u64(kept.observer))
+        session.offer_count = held + 1
+        custody_reply(s, 9, op, transfer, 0)
     }
 }
 
@@ -754,15 +930,9 @@ fn journal_offer(s: u64, op: u64) -> bool noalloc {
 fn journal_cleanup(s: u64) noalloc {
     let session = rt.borrow_mut(ServingSession, s)
     journal_close_receiver(s)
-    let count = session.offer_count
     let base = session.offers
-    let mut i = 0
-    while i < count {
-        let row = base + i * bytes[JournalOffer]
-        close_fd(rt.u64(rt.borrow(JournalOffer, row).data))
-        close_fd(rt.u64(rt.borrow(JournalOffer, row).control))
-        close_fd(rt.u64(rt.borrow(JournalOffer, row).observer))
-        i = i + 1
+    while session.offer_count != 0 {
+        let dropped = journal_drop(s, rt.borrow(JournalOffer, base).op)
     }
     if session.offer_capacity != 0 {
         let freed = os_unmap(base, session.offer_capacity * bytes[JournalOffer])

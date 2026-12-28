@@ -592,6 +592,17 @@ directories below `groups`. host-run opens them without following a link and pas
 the first as descriptor 8, which the program may only read, and the second as
 descriptor 9. This program gets no bucket value, no pipe and no network.
 
+The last two are `read_fork_point`, which finds where a fork of a Store in a bucket
+starts, and `found_fork_bucket`, which writes the first state of that fork. Their only way
+to the bucket is a link to the journal helper. The launcher first asks for the links by
+number. host-run makes one socket pair for the Place and, for a read, one for the code,
+sends one end of each to the journal helper and keeps the others until the launcher starts
+the program under the same operation or drops the offer. The request to start names the
+bucket's endpoint, region and name and the Place's prefix. For `found_fork_bucket` it also
+names a scratch directory below `groups`, which becomes descriptor 8. The links are
+descriptors 10 and 11, and descriptor 3 is a pipe that names them and the Place as set 3
+records. Neither program gets a bucket value or a network.
+
 SETTINGS is `NAME=VALUE` rows separated by `;`, or empty. For a host joined to a Fleet
 (`hirsel host run --joined`) the CLI adds `host.fleet.listen=IP:PORT` and
 `host.bucket.cred=sealed:fleet_bucket` from the enrollment. host-run passes SETTINGS on unread. The
@@ -601,8 +612,9 @@ setting on stderr and exits 64.
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
 digests of platform_main, the compiler, assembly-worker, packed-place,
-code_publish, store_control, directory_fork, fleet_janitor, certs_host, fleet_link and
-store_erase in that order. A digest of zeros stands for one of the last four that the kit lacks. The Catalog
+code_publish, store_control, directory_fork, fleet_janitor, certs_host, fleet_link,
+store_erase, read_fork_point and found_fork_bucket in that order. The last six come together or
+not at all, and a digest of zeros stands for one of them that the kit lacks. The Catalog
 publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with

@@ -924,6 +924,7 @@ fn test_packed_workloads() noalloc {
     test_start(fd, link, keys + 65, 64, 0)
     test_dedicated(fd, keys + 65)
     test_fork_helper(fd)
+    test_bucket_fork_helpers(fd)
     // Standard input, directory views, child execution and the process
     // environment all require a dedicated process, as do the three
     // socket grants for which the worker lacks a route.
@@ -1259,6 +1260,162 @@ fn test_fork_helper(fd: u64) noalloc {
     close_fd(refused)
 }
 
+// What a helper of a fork in a bucket finds: its open descriptors as a mask, the links whose
+// other end is open, and the bytes of its rights.
+type TestBucketView {
+    open: u64,
+    linked: u64,
+    length: u64,
+    rights: Inline[u8, 512],
+}
+
+@private_kernel
+fn report_bucket_fork(env: u64) noalloc {
+    let found = rt.stack_alloc(bytes[TestBucketView], 8)
+    rt.zero(found, bytes[TestBucketView])
+    let seen = rt.borrow_mut(TestBucketView, found)
+    let mut fd = 0
+    while fd < 64 {
+        if !bad(rt.syscall(72, fd, 1)) {
+            seen.open = seen.open | (1 << fd)
+        }
+        fd = fd + 1
+    }
+    fd = 10
+    while fd < 12 {
+        if wait_event(fd, 4, 0) && !wait_event(fd, 16, 0) {
+            seen.linked = seen.linked | (1 << fd)
+        }
+        fd = fd + 1
+    }
+    let rights = found + rt.offset_of(TestBucketView, rights)
+    let mut n = 0
+    let mut more = true
+    while more {
+        let got = rt.syscall(0, 3, rights + n, 512 - n)
+        require(!bad(got), 200)
+        n = n + got
+        more = got != 0
+    }
+    seen.length = n
+    // "HIRSEL_SECRET_RI"
+    let named = rt.load64(env)
+    require(
+        named != 0
+            && rt.load64(named) == 0x535f4c4553524948
+            && rt.load64(named + 8) == 0x49525f5445524345
+            && rt.load64(env + 8) == 0,
+        201,
+    )
+    require(send_all(1, found, bytes[TestBucketView]), 202)
+}
+
+@private_kernel
+fn expect_right(
+    out: u64,
+    at: u64,
+    number: u64,
+    policy: u64,
+    size: u64,
+    value: u64,
+    n: u64,
+) -> u64 noalloc {
+    rt.store32(out + at, number)
+    rt.store32(out + at + 4, 3)
+    rt.store16(out + at + 8, size)
+    rt.store64(out + at + 10, policy)
+    rt.store32(out + at + 10 + size, n)
+    rt.store64(out + at + 14 + size, value)
+    at + 14 + size + n
+}
+
+// Offer `links`, start helper `program` with `body`, and compare all that the helper holds.
+@private_kernel
+fn test_bucket_fork(
+    fd: u64,
+    op: u64,
+    program: u64,
+    links: u64,
+    body: u64,
+    n: u64,
+    open: u64,
+    code: u64,
+) noalloc {
+    request(fd, 13, op, links, 0, 0, 0)
+    require(reply(fd, 9, op) != 0, code)
+    let stream = named_stream(op)
+    request(fd, 11, op, program, 0, body, n)
+    require(reply(fd, 2, op) == 0, code + 1)
+    let found = rt.stack_alloc(bytes[TestBucketView], 8)
+    require(receive_all(stream, found, bytes[TestBucketView]) && reply(fd, 4, op) == 0, code + 2)
+    close_fd(stream)
+    let seen = rt.borrow(TestBucketView, found)
+    require(seen.open == open && seen.linked == (open & 0xc00), code + 3)
+    // Policies "text" and "fd", then the place's four words and the two links.
+    let want = rt.stack_alloc(512, 8)
+    rt.store8(want, 1)
+    let mut at = expect_right(want, 1, 0, 0x74786574, 4, 0x65, 1)
+    at = expect_right(want, at, 1, 0x74786574, 4, 0x72, 1)
+    at = expect_right(want, at, 2, 0x74786574, 4, 0x62, 1)
+    at = expect_right(want, at, 3, 0x74786574, 4, 0x2f702f, 3)
+    at = expect_right(want, at, 20, 0x6466, 2, 0x3031, 2)
+    if links == 2 {
+        at = expect_right(want, at, 21, 0x6466, 2, 0x3131, 2)
+    }
+    let mut same = seen.length == at
+    let mut i = 0
+    while same && i < at {
+        same = rt.load8(want + i) == rt.load8(found + rt.offset_of(TestBucketView, rights) + i)
+        i = i + 1
+    }
+    require(same, code + 4)
+}
+
+// The helpers of a fork in a bucket hold their stream, their links, the founder's scratch
+// directory and the location of their Store. They get no bucket value, and none starts without
+// the links that its operation offered to the journal helper.
+@private_kernel
+fn test_bucket_fork_helpers(fd: u64) noalloc {
+    // "e", "r", "b" and "/p/", then "A"
+    let place = [0x702f006200720065, 0x0041002f]
+    let words = rt.ptr(place)
+    // "e", "r", "b", "/p/" and a limit of "9" Places
+    let journal = [0x702f006200720065, 0x0039002f]
+    request(fd, 13, 92, 2, 0, 0, 0)
+    require(reply(fd, 3, 92) == 5, 203)
+    let listener = listen_private(rt.global(journal_sock))
+    require(!bad(listener), 204)
+    request(fd, 12, 93, 7, 0, rt.ptr(journal), 12)
+    require(reply(fd, 2, 93) == 0, 205)
+    require(wait_event(listener, 1, 5000), 206)
+    let held = rt.syscall(288, listener, 0, 0, 0x80000)
+    let named = rt.stack_alloc(8, 8)
+    require(receive_all(held, named, 8) && rt.load64(named) == 7, 207)
+    test_bucket_fork(fd, 94, 4, 2, words, 10, 0xc0f, 210)
+    test_bucket_fork(fd, 95, 5, 2, words, 12, 0xd0f, 220)
+    test_bucket_fork(fd, 96, 5, 1, words, 12, 0x50f, 230)
+    // A start without an offer, one after its offer was dropped, and a reader with one link.
+    let mut op = 97
+    while op < 100 {
+        if op != 97 {
+            request(fd, 13, op, 100 - op, 0, 0, 0)
+            require(reply(fd, 9, op) != 0, 240)
+        }
+        if op == 98 {
+            request(fd, 14, op, 0, 0, 0, 0)
+        }
+        let refused = named_stream(op)
+        request(fd, 11, op, 4, 0, words, 10)
+        require(reply(fd, 3, op) == 5, 241)
+        close_fd(refused)
+        op = op + 1
+    }
+    request(fd, 3, 93, 9, 0, 0, 0)
+    require(test_exit(fd) == 93, 242)
+    close_fd(held)
+    close_fd(listener)
+}
+
 type TestInotifyEvent {
     watch: u32,
     mask: u32,
@@ -1303,11 +1460,14 @@ fn wait_compiler(path: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_test_platform(argc: i32, argv: u64, env: u64) -> i32 noalloc {
-    // "pack-wor", "director", then "ingress"
+    // "pack-wor", "director", "read_for", "found_fo", then "ingress"
     if rt.load64(rt.load64(argv)) == 0x726f772d6b636170 {
         report_worker(argv)
     } else if rt.load64(rt.load64(argv)) == 0x726f746365726964 {
         report_fork(env)
+    } else if rt.load64(rt.load64(argv)) == 0x726f665f64616572
+        || rt.load64(rt.load64(argv)) == 0x6f665f646e756f66 {
+        report_bucket_fork(env)
     } else if argc == 4i32 && rt.load64(rt.load64(argv + bytes[u64] * 1)) == 0x0073736572676e69 {
         test_ingress()
     } else if argc == 4i32 {

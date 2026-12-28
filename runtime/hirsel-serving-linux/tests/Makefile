@@ -33,14 +33,16 @@ packed-tree:
 	printf 'exec_v1.Policy(profiles: [("tool", Profile(image: "%s", argv0: "true", args: [[]], env: [], dirs: [("work", "/tmp")]))])\n' "$$(readlink -f "$$(type -P true)")" > $(OUT)/state/host.hdata
 	mkdir -m700 $(OUT)/state/objects
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
-	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
+	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture $(HERE)/journal_hold \
 	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-macho-input,hirsel-code-admission,hirsel-contained-code,hirsel-contained-guest,hirsel-read-source,hirsel-native-archive,hirsel-source,hirsel-packed-place} $(OUT)/project/
 	cp tools/pack-host/check/program/pool_rows.hirsel compiler/hirsel-packed-place/tests/provider_programs.hirsel $(OUT)/project/fixture/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(OUT)/project/mod/
-	sed -i 's/"program"/"fixture", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-contained-code", "hirsel-contained-guest", "hirsel-packed-place", "hirsel-macho-input"/' $(OUT)/project/hirsel.hdata
+	sed -i 's/"program"/"fixture", "journal_hold", "hirsel-compiler", "hirsel-guest-eval", "hirsel-unicode-text", "hirsel-contained-code", "hirsel-contained-guest", "hirsel-packed-place", "hirsel-macho-input"/' $(OUT)/project/hirsel.hdata
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --dir "$(abspath core/std)" --grant Stdout --grant Stderr -o $(OUT)/make-fixture
+	$(HIRSEL) build $(OUT)/project/journal_hold --frozen -o $(OUT)/fleet_janitor
+	chmod 500 $(OUT)/fleet_janitor
 	cat $(HERE)/serve.inc $(HERE)/serve.hirsel > $(OUT)/serve.hirsel
 	$(R) --runtime-build --target=linux-x86_64 --emit=obj $(OUT)/serve.hirsel > $(OUT)/state/serve.o
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $(HERE)/packed.hirsel > $(OUT)/packed.o
@@ -50,6 +52,8 @@ packed-tree:
 	pin=$$(sha256sum packed | cut -d' ' -f1)
 	cp packed state/dedicated
 	cp packed directory_fork
+	cp packed read_fork_point
+	cp packed found_fork_bucket
 	mkdir -m 700 state/groups state/places
 	mkdir -p state/groups/{A,B/data,I} state/places/41/3
 	touch state/groups/{A/a,B/data/b,B/a,I/a} state/places/41/3/a
@@ -221,7 +225,11 @@ packed: serving-layout-guard
 	    plain_rec=$$(od -An -v -tx1 "state/objects/assemblies/$$plain_key" | tr -d ' \n')
 	    plain_img=$${plain_rec:128:64}
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
+	    hold=$$(sha256sum fleet_janitor | cut -d' ' -f1)
+	    none=$$(printf '%064d' 0)
+	    pins=$$pin$$pin$$pin$$pin$$pin$$pin$$pin$$hold$$none$$none$$none$$pin$$pin
+	    # The bucket value that a fork's helper must not get.
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pins" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1 7< <(printf '\1\0\0\0\0\10\0\0\0\14\0fleet_bucket\125\0\0\0{"AccessKeyId":"AKIDFORKLAW","SecretAccessKey":"law","Token":"","Expiration":"never"}'); }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
