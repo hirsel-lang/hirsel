@@ -3955,6 +3955,15 @@ the host ends a session that already began, it sends one of these codes:
 | 1013 | The host has no room for the client's next frame. Before the 101, no room to start the Place: the answer is then HTTP 503 with `Retry-After` |
 | 4401 | The permission expired, was withdrawn or was not renewed. The client opens again with its credential, and the Hub decides anew |
 
+An opening that meets a limit of the host is answered before its 101, with `503`,
+`Retry-After: 1`, `Connection: close` and a body that names the limit. Nothing ran, so the
+client may open again:
+
+| Body | Limit |
+|------|-------|
+| `{"refused":"openings_full"}` | The host already has 64 Wire openings between their upgrade request and their Welcome, over all its Places |
+| `{"refused":"place_busy"}` | No room to start the Place, or its run or publication is changing |
+
 The Close replaces output that has not started. The connection closes without a Close frame
 when a frame is half written, when the client does not read until the write deadline, or when
 the session has not begun and no 503 is due. The platform host logs the cause of each session it ended and of
