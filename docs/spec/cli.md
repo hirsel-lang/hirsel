@@ -1187,6 +1187,8 @@ Rollback uses the ordinary deployment plan, review, approval, Prepare and switch
 <a id="created-places-after-a-deploy"></a>
 A deploy, an update and a rollback replace the App's own members. The [Places a member created](launch.md#updating-a-pinned-template) follow in moves of their own. Once a member has its release, the command waits up to 15 seconds for its running created Places. If some do not serve the release, the member's row carries `places`, and the text form prints the same facts below the member. A repeated deploy that changes nothing reports them again.
 
+Each member row of an installed App carries `member`, the group name the host uses, and `label`, the name you gave it, such as `board/api`. A member that the release drops has a row until the host has removed it. Its state is `retiring` with exit 75 while the host works on it, and `failed` with exit 1 and the host's reason when the host could not remove it.
+
 `places` counts the Places that `moved`, `failed` to take the release, took it and are down (`not_started`), are still `moving` or are `stopped`. `behind` names the first eight that do not serve the release, in the order failed, not started, moving and stopped, each with its `class`, `key`, `group`, `state`, `reason` and the `assembly` it has. `unread` says why the host could not report them. `hirsel status --group NAME` shows their current state. A Place that never started is not listed, since it starts on the new release.
 
 When every member has its release, the created Places decide how the command ends:
