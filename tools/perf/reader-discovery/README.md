@@ -38,7 +38,7 @@ churn levels. The read phase can also include host lookup by key.
 ## Run on a Linux measurement host
 
 From the checkout root, set `RUN` to an absolute path for an empty output
-directory and `CPU` to an allowed core. The build approves the manifest's
+directory and `CPU` to an allowed core. The manifest declares the
 loopback listen and connect rules. Use a host with at least 16384 available
 file descriptors.
 
@@ -50,8 +50,7 @@ pkg=tools/perf/reader-discovery
   --exact local/reader_discovery@1/main/ready_order_allowance_payload_and_retired_keys \
   --grant Net --grant Clock --grant Tasks
 mkdir -p "$RUN"
-(cd "$pkg" && "$HIRSEL" build . --release --locked -o "$RUN/readers" \
-  --approve sha256:5405a017b62e6994ab027c632cb53bf7cb3c7bda0ea23d83fd7f06e7c10d3f27)
+(cd "$pkg" && "$HIRSEL" build . --release --locked -o "$RUN/readers")
 cd "$RUN"
 ulimit -Sn 16384
 for ready in 64 512 4096; do

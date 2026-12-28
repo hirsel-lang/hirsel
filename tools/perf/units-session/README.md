@@ -26,10 +26,8 @@ done
     --grant Stderr --grant Args --grant 'Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535' \
     -o "$R/bin/session")
 (cd "$R/api/toolsrv" && "$HIRSEL" build . --release --set build.root_limit=1073741824 \
-    --approve sha256:b6f7a42914cfac767e05f68322866bca7e5387ae39f3da2dfbeaf7902d4f0812 \
     -o "$R/bin/toolsrv")
 (cd "$R/gen" && "$HIRSEL" build . --release \
-    --approve sha256:55023624d7eff14a7f12cecb4e020862a7766b3e52178b88384578f7179b0e8b \
     -o "$R/bin/loadgen")
 for rate in 250 1000 2500 5000; do
     mkdir "$R/$rate"
@@ -38,7 +36,7 @@ for rate in 250 1000 2500 5000; do
 done
 ```
 
-The benchmark at `57a82b1869940dc169b831fba3b0cb85497ac95d` unwraps a fallible `task.spawn_unit`. The rolling kit names that operation `task.try_spawn_unit`. Only the generated server build inputs receive this spelling change. The tool server reserves 960 MiB across its workers. The two approval digests cover the tool server's loopback listener and the generator's loopback connections.
+The benchmark at `57a82b1869940dc169b831fba3b0cb85497ac95d` unwraps a fallible `task.spawn_unit`. The rolling kit names that operation `task.try_spawn_unit`. Only the generated server build inputs receive this spelling change. The tool server reserves 960 MiB across its workers.
 
 The stock load generator has no standalone manifest. Its entry point uses a foreign dispatcher and exports aggregates and selected slow turns. The build takes its turn construction, digest table, connection and ready handshake functions verbatim. [client.hirsel](client.hirsel) supplies the Hirsel scheduler and retains all offers and replies. No peer binary or performance ratio is included.
 

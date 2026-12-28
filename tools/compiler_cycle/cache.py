@@ -760,15 +760,6 @@ REQUIRED_STAGE_PROGRAMS = frozenset(("dev-control", "place-starter", "secret-too
 PROGRAM_LIST = "programs.json"
 
 
-def build_approved(argv: list, cwd: Path) -> subprocess.CompletedProcess:
-    """Run the build `argv` of a program whose grants its caller wrote, and approve them if the CLI asks."""
-    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
-    if proc.returncode and (asked := re.search(r"--approve (sha256:[0-9a-f]{64})", proc.stderr)):
-        print(proc.stderr.strip(), file=sys.stderr)
-        proc = subprocess.run([*argv, "--approve", asked[1]], cwd=cwd, capture_output=True, text=True)
-    return proc
-
-
 def _program_builder(cli: Path, top: Path, root: Path, scratch: Path) -> Path:
     """Build tools/toolchain-dist/programs with `cli`, allowed to read `root`, write `top` and start commands."""
     shutil.copytree(root / "tools/toolchain-dist/programs", scratch / "programs")
@@ -780,8 +771,8 @@ def _program_builder(cli: Path, top: Path, root: Path, scratch: Path) -> Path:
     if text.count(entry) != 1:
         raise Refused(f"expected one {entry} in the programs manifest")
     manifest.write_text(text.replace(entry, f"{entry}, grants: Some({grants})"))
-    proc = build_approved([cli, "build", "programs", "--frozen", "--grant", "Exec=host",
-                           "--set", "build.root_limit=2147483648", "-o", "builder"], scratch)
+    proc = subprocess.run([cli, "build", "programs", "--frozen", "--grant", "Exec=host",
+                           "--set", "build.root_limit=2147483648", "-o", "builder"], cwd=scratch, capture_output=True, text=True)
     if proc.returncode:
         raise Refused(f"cannot build the program builder: {proc.stderr.strip()}")
     return scratch / "builder"

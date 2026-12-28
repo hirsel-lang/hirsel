@@ -181,24 +181,18 @@ read -r triple target tools <<<"$host"
     "$HIRSEL" lock . --offline --package-store "$repo/core/vendor"
 )
 # Runs a build again with the digest its refusal names, when the program's grants need approval.
-approved() {
-    local said
-    said=$("$@" 2>&1) && return
-    printf '%s\n' "$said" >&2
-    [[ $said =~ --approve\ (sha256:[0-9a-f]{64}) ]] && "$@" --approve "${BASH_REMATCH[1]}"
-}
 args=(--frozen --package-store "$repo/core/vendor" --target "$triple" --no-debug-bundle)
 if [[ $arch == x86_64 ]]; then
     (cd "$work/source" && "$HIRSEL" build candidate --frozen --package-store "$repo/core/vendor" -o hirsel-candidate)
     mv "$work/source/hirsel-candidate" "$work/"
 fi
 cd "$work/source"
-approved "$HIRSEL" build cli "${args[@]}" -o hirsel-sdk-dist
-approved "$HIRSEL" build release "${args[@]}" -o hirsel-release
+"$HIRSEL" build cli "${args[@]}" -o hirsel-sdk-dist
+"$HIRSEL" build release "${args[@]}" -o hirsel-release
 chmod a-w hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
 # The resumable client needs the host runtime's network grants.
 if [[ $arch == x86_64 ]]; then
-    approved "$HIRSEL" build install --frozen --package-store "$repo/core/vendor" --no-debug-bundle -o hirsel-install-mirror
+    "$HIRSEL" build install --frozen --package-store "$repo/core/vendor" --no-debug-bundle -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
 fi

@@ -1725,10 +1725,9 @@ change its output.
 A replay checks the manifests against the lock, and each package against its pin, as every build
 does. It then works out the contract again from the held bytes and refuses a request that states
 anything else. It also refuses a request that is damaged, lacks a file, has another version or comes
-from another compiler. A request never carries approval: a program that needs
-[approval](#approving-what-an-app-asks-for) needs it for the replay too.
+from another compiler. The caller chooses whether to review a replay.
 
-A replay takes only `-o`, `--json`, `--approve`, `--store`, `--local`, `--no-remote-cache`,
+A replay takes only `-o`, `--json`, `--review`, `--plan`, `--store`, `--local`, `--no-remote-cache`,
 `--no-cache-write`, `--timeout` and `--compile-timeout`. The request decides the rest. A build with
 no `hirsel.lock`, with foreign code, a guest image or an Exec policy file, or with an option that a
 request cannot carry, writes no request.
@@ -2650,14 +2649,18 @@ that is closed, not writable or the same file as standard output exits 2 with
 
 ### Approving what an App asks for
 
-`hirsel dev` starts with the grants the App declares. Use `hirsel dev --plan` to show what the
-selected programs may reach and exit, or `hirsel dev --review` to ask before starting them.
-With `--json` the plan is in the end record's `result.review`. A review without a terminal or with
-`--json` reports any unanswered requests there and exits 1. `HostExec` works in the foreground
-program and gives it the user's full access.
+`hirsel dev`, `hirsel run` and `hirsel build` use the grants declared by the package and
+permitted by the App. They start without a prompt or a saved approval, including in CI.
+A program with `HostExec` can run commands with your full access.
 
-`hirsel run` and `hirsel build` of an `app.hirsel` ask before a selected Program
-reaches beyond its workspace, the directory of the nearest manifest at or above `app.hirsel`.
+- Use `--plan` to see what the program may reach and exit without starting or building it.
+  With `--json` the plan is in `result.review`.
+- Use `--review` to ask before granting access beyond the workspace. A prompt needs a terminal
+  on standard input and standard error. Without one or with `--json`, an unanswered request
+  exits 1 with `approval_required`. The command prints the rows or returns them in
+  `result.review`. A saved answer counts for all three commands, including for `HostExec`.
+
+For an App the workspace is the directory of the nearest manifest at or above `app.hirsel`.
 Relative directories, `Exec` policies and key files are the ones in the workspace, both in the
 review and for the program that `run` or `dev` starts, wherever the command is given. The review
 shows one row for each of these grants, after the App has narrowed them:
@@ -2677,47 +2680,7 @@ invocation. `remember` also records the rows, so that later commands ask only fo
 does not cover. A narrower grant and an edit to source, a helper's included, ask nothing. Denial, end of input and an
 interruption start nothing and record nothing.
 
-`run` asks each time for a program with `HostExec`. It shows every row, offers only `once` and
-`deny`, and neither reads nor writes a record, so an approval remembered for `build` does not
-count.
-
-A prompt needs a terminal on both standard input and standard error. For `run` and `build`, without one or with
-`--json`, the command exits 1 with `approval_required` before anything starts. It prints the rows
-and the same command with `--approve DIGEST` added, and `--json` carries them in `result.review`
-and `result.command`. The digest covers the App key, the target and every row, including rows
-already recorded. Paths in the workspace count relative to it, so two checkouts of one App have the
-same digest. `--approve` with any other digest is refused with `approval_mismatch`. It allows this
-invocation and records nothing.
-
-In non-interactive CI, `--approve` takes one exact `sha256:...` digest per `(program, target,
-canonical authority rows)`, where the rows include every `Foreign` archive hash and system library
-for that target. There is no `@file`, digest set, wildcard or auto-trust from the checkout: the
-trusted CI matrix selects one reviewed digest per app, target and authority variant from a
-protected workflow definition or operator-controlled CI variable outside `hirsel.hdata` and
-dependency locks. Obtain digests for human review from `--json`
-`result.review.{program,target,digest,rows}` on each actual target; never approve by echoing that
-same run's output. An absent or mismatched pin fails closed (`approval_required` or
-`approval_mismatch`) and surfaces the review. Omit `--approve` when no approval is needed. Reuse a
-digest across commands only when they produce identical reviews. Source-only edits and relocated
-checkouts keep the same digest; any change to the exact canonical rows — even narrowing — changes
-the digest and requires review, unlike remembered interactive ceilings.
-
-```yaml
-strategy:
-  matrix:
-    include:
-      - os: ubuntu-latest
-        target: x86_64-unknown-linux-gnu
-        approve: sha256:<reviewed-linux-x86_64-digest>
-      - os: macos-15
-        target: aarch64-apple-darwin
-        approve: sha256:<reviewed-macos-arm64-digest>
-steps:
-  - run: hirsel run tool --locked --approve "${{ matrix.approve }}"
-```
-
-`run` and `build` of a package's directory, outside an App, ask by the same rules, with these
-differences:
+For a package outside an App, `run` and `build` use the same review rules with these differences.
 
 - The workspace is the nearest enclosing workspace root (stopping at `--workspace-root` when given),
   or the package's own directory for a standalone package, and the program goes by `NAME@MAJOR` of
@@ -2730,24 +2693,22 @@ differences:
 - A grant that `--grant` approves is not asked about, except that `run` of a program with
   `HostExec` still asks and lists every `Secret` supplied via `--grant` in the review. Where
   `--grant` or `--dir` replaces the manifest's grants, only `Foreign` asks.
-- `run` refuses a program with `Disclose`, or with both `HostExec` and fixed `Exec` profiles,
-  without asking.
+- `run` refuses a program that combines `HostExec` with fixed `Exec` profiles.
 - Nothing asks for a `.hirsel` file, or for a build with `--recipe`, `--inputs`, `--workspace`,
-  `--built-program`, `--show-settings` or an `--emit` other than `exe`. These refuse `--approve`.
+  `--built-program`, `--show-settings` or an `--emit` other than `exe`. These do not offer a review.
 
 The record lies in `$XDG_STATE_HOME/hirsel/approvals/`, or `~/.local/state/hirsel/approvals/`, and
 holds for one user, checkout, App key and target. A copied, moved or recreated checkout asks again.
-Where the file system does not report when a directory was created, only `once` and `--approve` are
-offered. `hirsel approval forget [DIR] [--json]` removes every record of the checkout at `DIR`, by
+Where the file system does not report when a directory was created, the command cannot remember the answer. `hirsel approval forget [DIR] [--json]` removes every record of the checkout at `DIR`, by
 default the current directory. Running sessions keep what they were given.
 
 The program compiles from the manifest, and starts with the `Exec` policies, that the review read,
 and with `Foreign` from the sources it read. An edit to one of them in between is refused, or has no
 effect until the next review.
 
-`hirsel build` lists a relative directory without asking, because whoever starts the built program
+A build review lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
-program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev --review` ask for each
+program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run --review` and `dev --review` ask for each
 `Secret` before anything reads it. A `File` source shows the file with every link above it
 followed, and the program opens that file. A key file that is itself a symbolic link is refused
 before the question.

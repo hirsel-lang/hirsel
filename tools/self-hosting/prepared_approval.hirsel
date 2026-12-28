@@ -19,12 +19,9 @@ pub type ApprovalAsk {
     err: Stderr,
 }
 
-/// Why nothing started. `result` is JSON.
-pub type NotApproved {
-    code: String,
-    message: String,
-    result: String,
-}
+pub type ReviewStop =
+    Planned(render.Output)
+    | NotApproved(code: String, message: String, result: String)
 
 // Where one program's record lies. Without a directory, or without the checkout's birth time to
 // tell it from a later one at the same path, nothing is remembered.
@@ -33,17 +30,7 @@ type ApprovalSlot {
     name: String,
 }
 
-/// The value of `--approve`.
-fn given_digest(ask: ApprovalAsk) -> Option[String] {
-    for given in ask.request.options {
-        if table.option_name(ask.commands[ask.request.command], given.option) == "--approve" {
-            return clone(given.value)
-        }
-    }
-    None
-}
-
-pub fn approval_broken(why: String) -> NotApproved {
+pub fn approval_broken(why: String) -> ReviewStop {
     NotApproved(code: "approval_state", message: clone(why), result: "null")
 }
 
@@ -256,68 +243,18 @@ pub fn authority_plan(command: String, json: bool, review: app_authority.Review)
     render.finished(command, "execute", "Passed", "none", "{\"review\":\(report)}", [], "[]")
 }
 
-fn approval_required(
-    ask: ApprovalAsk,
-    review: app_authority.Review,
-    asked: List[app_authority.Row],
-    known: bool,
-    code: String,
-    lead: String,
-) -> NotApproved {
-    if ask.commands[ask.request.command].name == "dev" {
-        return NotApproved(
-            code: clone(code),
-            message: clone(string.trim(app_approval.review_text(review, asked, known))),
-            result: "{\"review\":\(app_authority.review_json(review, asked))}",
-        )
-    }
-    let digest = app_authority.digest(review)
-    let command = app_approval.approving_command(ask.commands, ask.request, digest)
-    NotApproved(
-        code: clone(code),
-        message: "\(lead)\(string.trim(app_approval.refusal_text(review, asked, known, command)))",
-        result: "{\"review\":\(app_authority.review_json(review, asked)),\"command\":\(std.json.quote(command))}",
-    )
-}
-
 /// Whether the operator allows `review`. True when somebody answered, which takes long enough
-/// that the caller reviews again and refuses if the digest changed.
+/// that the caller reviews again and refuses if the grants changed.
 pub fn settle_approval(
     launcher: prepared_run.Launcher,
     workspace: String,
     ask: ApprovalAsk,
     review: app_authority.Review,
-) -> Result[bool, NotApproved] waits {
-    if let Some(given) = given_digest(ask) {
-        if given == app_authority.digest(review) {
-            return Ok(false)
-        }
-        if list.is_empty(review.rows) {
-            return Error(NotApproved(
-                code: "approval_mismatch",
-                message: "\(app_authority.plain(review.program)) asks for nothing beyond its workspace; leave out --approve",
-                result: "null",
-            ))
-        }
-        return Error(approval_required(
-            ask,
-            review,
-            review.rows,
-            false,
-            "approval_mismatch",
-            "--approve names another review.\n",
-        ))
-    }
-    if list.is_empty(review.rows) {
+) -> Result[bool, ReviewStop] waits {
+    if !parse.has_option(ask.commands, ask.request, "--review") || list.is_empty(review.rows) {
         return Ok(false)
     }
-    // A run with the operator's full access is asked about each time, whatever a record holds.
-    let place = if ask.commands[ask.request.command].name == "run"
-        && app_approval.full_access(review.rows) {
-        None
-    } else {
-        approval_slot(launcher, workspace, review) ?=> |why| approval_broken(why)
-    }
+    let place = approval_slot(launcher, workspace, review) ?=> |why| approval_broken(why)
     let mut answered = false
     loop {
         let seen = match view place {
@@ -345,7 +282,11 @@ pub fn settle_approval(
         )
         let json = parse.has_option(ask.commands, ask.request, "--json")
         if json || !prepared_run.at_terminal(launcher) {
-            return Error(approval_required(ask, review, asked, known, "approval_required", ""))
+            return Error(NotApproved(
+                code: "approval_required",
+                message: clone(string.trim(app_approval.review_text(review, asked, known))),
+                result: "{\"review\":\(app_authority.review_json(review, asked))}",
+            ))
         }
         let text = app_approval.review_text(review, asked, known)
         match ask_operator(ask, text, option.is_some(place)) {
@@ -371,7 +312,7 @@ pub fn settle_approval(
 }
 
 /// The refusal when what the operator allowed is no longer what would start.
-pub fn approval_changed() -> NotApproved {
+pub fn approval_changed() -> ReviewStop {
     NotApproved(
         code: "approval_changed",
         message: "what the program asks for changed while you answered; nothing was started. Run the command again",
@@ -405,39 +346,38 @@ pub fn held_edit_text(review: app_authority.Review, rows: List[app_authority.Row
     "\(app_approval.review_text(review, rows, true))The session keeps the last version you allowed. Restart hirsel dev to review this one."
 }
 
-/// The result of a `run` or `build` that was not allowed.
-pub fn approval_refused(command: String, json: bool, r: NotApproved) -> render.Output {
-    if !json {
-        return render.Output(status: 1, out: "", err: "hirsel: \(r.message)\n")
+pub fn review_output(command: String, json: bool, stop: ReviewStop) -> render.Output {
+    match view stop {
+        Planned(done) => clone(done),
+        NotApproved(code, message, result) => {
+            if !json {
+                return render.Output(status: 1, out: "", err: "hirsel: \(message)\n")
+            }
+            if command == "dev" {
+                let mut shown = render.refusal_envelope(
+                    command,
+                    "execute",
+                    Class(Negative()),
+                    code,
+                    Authority(),
+                    message,
+                    Some("dev"),
+                )
+                shown.result = clone(result)
+                return render.stream_refused("{\"kind\":\"dev\"}", shown)
+            }
+            render.refuse(
+                command,
+                "execute",
+                Class(Negative()),
+                code,
+                Authority(),
+                None,
+                result,
+                message,
+            )
+        },
     }
-    render.refuse(
-        command,
-        "execute",
-        Class(Negative()),
-        r.code,
-        Authority(),
-        None,
-        r.result,
-        r.message,
-    )
-}
-
-/// The result of a `dev` session that was not allowed.
-pub fn dev_approval_refused(json: bool, r: NotApproved) -> render.Output {
-    if !json {
-        return approval_refused("dev", false, r)
-    }
-    let mut shown = render.refusal_envelope(
-        "dev",
-        "execute",
-        Class(Negative()),
-        r.code,
-        Authority(),
-        r.message,
-        Some("dev"),
-    )
-    shown.result = clone(r.result)
-    render.stream_refused("{\"kind\":\"dev\"}", shown)
 }
 
 fn forget_approvals(

@@ -1093,18 +1093,18 @@ pipe, wait and release rules apply, including EXEC-8 for recording and replay.
 ### EXEC-10: A host command runs a program the user chose
 
 `HostExec` is a capability type of its own. The grant is `Exec=host`, and the application root
-must declare it. It is given when a standalone executable is built, to a foreground program in `hirsel dev` or by the operator who
-allows one `hirsel run` ([approval](cli.md#approving-what-an-app-asks-for)). A dependency can take a
+must declare it. A standalone build, `hirsel run` and the foreground program in `hirsel dev`
+use that declaration. With [`--review`](cli.md#approving-what-an-app-asks-for) a remembered
+answer also covers host commands. A dependency can take a
 `HostExec` parameter but cannot add the grant. An `Exec` declaration, an `Exec` grant or a
 missing profile never authorizes a host command, and `HostExec` never opens a profile.
 
 ```sh
-hirsel build app -o tool --grant 'Exec=host'
+hirsel build app -o tool
 ```
 
-The build refuses the option without the declaration. For the declaration without the option it
-[asks](cli.md#approving-what-an-app-asks-for).
-The option approves that declaration and leaves the root's other grants in force.
+The build option `--grant Exec=host` requires the declaration and leaves the root's
+other grants in force.
 
 **Authority.** A host command has the whole authority of the OS user. It can use files, the
 network and services that the program's other grants exclude. EXEC-1's promises about
@@ -1113,8 +1113,7 @@ and the launch group do not.
 
 **Where it runs.** Only a standalone executable on Linux or macOS, and a program that its
 operator starts with `hirsel run` or `hirsel dev`, run with `Exec=host`.
-`hirsel run`, `hirsel dev`, `hirsel test` and `hirsel deploy` refuse the grant as an option and
-never read a standalone grant in place of an operator's approval. `hirsel test`
+`hirsel run`, `hirsel dev`, `hirsel test` and `hirsel deploy` refuse `--grant Exec=host`. `hirsel test`
 starts no program that declares `HostExec`. An embedded launch and the iOS targets refuse it.
 A program that also needs a compiler worker, a sealed secret or an STS endpoint with a DNS name
 does not start: only a launcher supplies those, and a program with `HostExec` takes no launcher state.
