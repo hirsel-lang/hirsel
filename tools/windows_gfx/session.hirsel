@@ -1,0 +1,194 @@
+//! One Windows session, and the packets that its Vulkan and window calls take.
+
+pub opaque type Service {}
+
+pub opaque type SessionKind {}
+
+pub opaque resource type Session {
+    grant: Foreign[Service],
+    handle: foreign.Ptr[SessionKind]
+} drop(s) {
+    native.close(s.grant, s.handle)
+}
+
+/// Which step failed. A Vulkan step has its VkResult, a refused packet `REFUSED`.
+pub type Failure {
+    step: String,
+    code: u32
+}
+
+pub const REFUSED: u32 = 0xffffffff
+
+pub fn failed(step: String, code: u32) -> Failure {
+    Failure(step: clone(step), code: code)
+}
+
+pub fn open(f: Foreign[Service]) -> Option[Session] waits {
+    match native.open(f) {
+        None => None,
+        Some(handle) => match Session(grant: f, handle: handle) {
+            Ok(take s) => Some(take s),
+            Error((_, (f, handle))) => {
+                native.close(f, handle)
+                None
+            },
+        },
+    }
+}
+
+/// Bytes of a packet, and the places in them that hold offsets for the session to turn into
+/// pointers. The session follows them in a fixed order for each call.
+pub type Packet {
+    data: Bytes,
+    pointers: List[u64]
+}
+
+pub fn block(size: u64) -> Packet {
+    let mut data: Bytes = list.with_capacity_aligned(size + 8, 8)
+    list.fill(mut data, size, 0)
+    Packet(data: take data, pointers: [])
+}
+
+pub fn word(mut p: Packet, at: u64, value: u32) {
+    list.set_word_le(mut p.data, at, value)
+}
+
+pub fn words(mut p: Packet, at: u64, values: List[u32]) {
+    for i in 0u64 .. list.len(values) {
+        word(mut p, at + 4 * i, values[i])
+    }
+}
+
+pub fn wide(mut p: Packet, at: u64, value: u64) {
+    list.set_word_le(mut p.data, at, value)
+}
+
+pub fn ptr(mut p: Packet, at: u64, target: u64) {
+    wide(mut p, at, target)
+    list.push(mut p.pointers, at)
+}
+
+/// Bytes with a terminator at the end of the packet, and a pointer to them at `at`.
+pub fn text(mut p: Packet, at: u64, value: Bytes) {
+    ptr(mut p, at, list.len(p.data))
+    list.append(mut p.data, value)
+    list.push(mut p.data, 0)
+}
+
+pub fn u32_at(p: Packet, at: u64) -> u32 {
+    list.word_le(p.data, at)
+}
+
+pub fn u64_at(p: Packet, at: u64) -> u64 {
+    list.word_le(p.data, at)
+}
+
+/// The VkResult of one Vulkan call, whatever it is.
+pub fn result_of(
+    os: Session,
+    step: String,
+    id: u32,
+    args: List[u64],
+    mask: u64,
+    mut p: Packet,
+) -> Result[u32, Failure] waits {
+    let mut out: List[u64] = [0]
+    if native.vulkan(os.grant, os.handle, id, args, mask, p.pointers, mut p.data, mut out) != 0 {
+        return Error(failed(step, REFUSED))
+    }
+    Ok(int.truncate(out[0]))
+}
+
+/// One Vulkan call that has to succeed.
+pub fn vulkan(
+    os: Session,
+    step: String,
+    id: u32,
+    args: List[u64],
+    mask: u64,
+    mut p: Packet,
+) -> Result[(), Failure] waits {
+    let code = result_of(os, step, id, args, mask, mut p)?
+    if code != 0 {
+        return Error(failed(step, code))
+    }
+    Ok(())
+}
+
+/// One Vulkan call without a packet.
+pub fn plain(os: Session, step: String, id: u32, args: List[u64]) -> Result[(), Failure] waits {
+    let mut p = block(0)
+    vulkan(os, step, id, args, 0, mut p)
+}
+
+/// One window call. None is a refusal.
+pub fn window(
+    os: Session,
+    id: u32,
+    args: List[u64],
+    mask: u64,
+    mut p: Packet,
+) -> Option[u64] waits {
+    let mut out: List[u64] = [0]
+    if native.window(os.grant, os.handle, id, args, mask, p.pointers, mut p.data, mut out) == 0 {
+        Some(out[0])
+    } else {
+        None
+    }
+}
+
+pub fn next(os: Session, window: u64, mut meta: List[u64], mut args: List[u64]) -> i32 waits {
+    let mut none: Bytes = []
+    native.next(os.grant, os.handle, window, mut meta, mut args, mut none)
+}
+
+fn use_released(f: Foreign[Service]) waits {
+    let Some(take os) = open(f) else {
+        return
+    }
+    let handle = os.handle
+    drop(take os)
+    let mut data: Bytes = []
+    let mut out: List[u64] = [0]
+    let _ = native.window(f, handle, 333, [], 0, [], mut data, mut out)
+}
+
+/// What a call on a released session fails with.
+pub fn released(f: Foreign[Service], t: Tasks) -> Option[String] waits {
+    if let Error(Failed(causes)) = task.join(task.spawn(t, bytes 65536, f, use_released)) {
+        for cause in causes {
+            if let Fail(message) = cause.kind {
+                return Some(clone(message))
+            }
+        }
+    }
+    None
+}
+
+fn open_late(
+    f: Foreign[Service],
+    take started: Sender[()],
+    take go: Receiver[()],
+    take opened: Sender[()],
+) waits {
+    let _ = channel.try_send(started, ())
+    // Taking without waiting is no cancellation point, so the call is the first one.
+    while result.is_err(channel.try_receive(go)) {}
+    let _ = native.open(f)
+    let _ = channel.try_send(opened, ())
+}
+
+/// Whether a call in a task that was cancelled just before it never runs.
+pub fn cancelled(f: Foreign[Service], t: Tasks) -> bool waits {
+    let (started, was_started): (Sender[()], Receiver[()]) = channel.new(1)
+    let (go, may_go): (Sender[()], Receiver[()]) = channel.new(1)
+    let (opened, was_opened): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut late = task.spawn(t, bytes 65536, f, take started, take may_go, take opened, open_late)
+    let ran = result.is_ok(channel.receive(was_started))
+    task.cancel(mut late)
+    let _ = channel.try_send(go, ())
+    let Error(Cancelled(_)) = task.join(take late) else {
+        return false
+    }
+    ran && result.is_err(channel.try_receive(was_opened))
+}

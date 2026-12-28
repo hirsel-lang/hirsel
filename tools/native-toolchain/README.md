@@ -52,7 +52,8 @@ Each kit carries both JSON files beside the maps in `toolchain/linux`,
 `toolchain/targets/aarch64-apple-darwin/system` and
 `toolchain/targets/x86_64-pc-windows-msvc/system`. The Windows directory also holds
 `session.o`, the window, Vulkan and WASAPI session every Windows program with System calls links.
-`tools/compiler-cycle` builds it from `runtime/hirsel-direct-shells/windows`. Each directory's
+`tools/compiler-cycle` builds it from `runtime/hirsel-direct-shells/windows`.
+`tools/windows_gfx` runs it on a Windows desktop in the `windows-smoke` job. Each directory's
 `lists.sha256` binds both files into the existing foreign input identity.
 Run `python3 -B tools/native-toolchain/link_kit.py --check-system-abi` to
 check the catalog against source maps. Append a staged `toolchain` directory

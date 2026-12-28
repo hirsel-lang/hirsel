@@ -1,0 +1,211 @@
+//! Runs one window for the driver, which writes a command a line and reads the answer up to
+//! `done`. The driver holds the program still between commands, so it knows what waits where.
+
+fn line(out: Stdout, s: String) waits {
+    let _ = stdout.write_line(out, s)
+}
+
+fn signed(x: u64) -> i64 {
+    if x >> 63 == 0 {
+        int.narrow(x)
+    } else {
+        let below: i64 = int.narrow(0xffffffffffffffff - x)
+        -below - 1
+    }
+}
+
+fn events(os: session.Session, window: u64, out: Stdout) waits {
+    let mut meta: List[u64] = [0; 5]
+    let mut args: List[u64] = [0; 4]
+    loop {
+        let status = session.next(os, window, mut meta, mut args)
+        if status == 1 {
+            line(
+                out, "event \(meta[1]) \(signed(args[0])) \(signed(args[1])) \(args[3]) \(meta[2])",
+            )
+        } else if status == -1 {
+            line(out, "lost \(meta[4])")
+        } else {
+            if status != 0 {
+                line(out, "next \(status)")
+            }
+            return
+        }
+    }
+}
+
+fn state(os: session.Session, window: u64, out: Stdout) waits {
+    let mut p = session.block(16)
+    match session.window(os, 340, [window, 0], 2, mut p) {
+        None => line(out, "refused"),
+        Some(
+            _,
+        ) => line(
+            out, "state \(session.u32_at(p, 0)) \(session.u32_at(p, 4)) \(session.u32_at(p, 8)) \(session.u32_at(p, 12))",
+        ),
+    }
+}
+
+// Rows of `width` words each, as many as the call says there are.
+fn rows(
+    os: session.Session,
+    id: u32,
+    args: List[u64],
+    mask: u64,
+    width: u64,
+    most: u64,
+    out: Stdout,
+) waits {
+    let mut p = session.block(4 * width * most)
+    let Some(count) = session.window(os, id, args, mask, mut p) else {
+        line(out, "refused")
+        return
+    }
+    for i in 0u64
+        .. if count < most {
+            count
+        } else {
+            most
+        } {
+        let mut row = clone("row")
+        for j in 0u64 .. width {
+            string.push(mut row, " \(session.u32_at(p, 4 * (width * i + j)))")
+        }
+        line(out, row)
+    }
+}
+
+fn answer(done: Option[u64], out: Stdout) waits {
+    match done {
+        None => line(out, "refused"),
+        Some(_) => (),
+    }
+}
+
+fn drawn(result: Result[(), session.Failure], out: Stdout) waits {
+    if let Error(e) = result {
+        line(out, "failed \(e.step) \(e.code)")
+    }
+}
+
+fn show(
+    os: session.Session,
+    window: u64,
+    validate: bool,
+    mut gpu: Option[vulkan.Gpu],
+) -> Result[(), session.Failure] waits {
+    if option.is_none(gpu) {
+        gpu = Some(vulkan.start(os, validate, window, 50)?)
+    }
+    if let Some(mut g) = gpu {
+        vulkan.resize(os, mut g)?
+        vulkan.present(os, g)?
+    }
+    Ok(())
+}
+
+// Ends every Vulkan object of the window, so that it can close.
+fn hide(os: session.Session, gpu: vulkan.Gpu) -> Result[(), session.Failure] waits {
+    vulkan.destroy_device(os, gpu)?
+    session.plain(os, "vkDestroySurfaceKHR", 64, [gpu.instance, gpu.surface, 0])?
+    session.plain(os, "vkDestroyInstance", 57, [gpu.instance, 0])
+}
+
+// The name and the numbers of a command, which spaces separate. Byte by byte, because a Windows
+// program has no string search yet.
+pub fn words(command: Bytes) -> (String, List[u64]) {
+    let mut name: Bytes = []
+    let mut numbers: List[u64] = []
+    let mut within = false
+    for b in command {
+        if b >= 48 && b <= 57 {
+            if !within {
+                list.push(mut numbers, 0)
+            }
+            within = true
+            let last = list.len(numbers) - 1
+            numbers[last] = numbers[last] * 10 + int.widen(b - 48)
+        } else {
+            within = false
+            if b > 32 {
+                list.push(mut name, b)
+            }
+        }
+    }
+    (string.lossy_utf8(name), numbers)
+}
+
+pub fn run(os: session.Session, clk: Clock, mut input: ReadHalf, out: Stdout) waits {
+    let mut window = 0u64
+    let mut gpu: Option[vulkan.Gpu] = None
+    let mut read: Bytes = list.with_capacity(4096)
+    loop {
+        list.clear(mut read)
+        // The driver writes one command and waits, so a read never holds two.
+        while list.is_empty(read) || read[list.len(read) - 1] != 10 {
+            match host.recv_bounded(mut input, mut read, 256, Never) {
+                Ok(0) | Error(_) => return,
+                Ok(_) => (),
+            }
+        }
+        let (name, mut args) = words(read)
+        while list.len(args) < 5 {
+            list.push(mut args, 0)
+        }
+        if name == "open" {
+            let mut p = session.block(0)
+            list.append(mut p.data, b"Hirsel window \xc3\xa9")
+            match session.window(os, 331, [0, args[0], args[1]], 1, mut p) {
+                None => line(out, "refused"),
+                Some(token) => {
+                    window = token
+                }
+            }
+        } else if name == "close" {
+            let mut p = session.block(0)
+            answer(session.window(os, 332, [window], 0, mut p), out)
+        } else if name == "pump" {
+            let before = host.mono_ns(clk)
+            let mut p = session.block(0)
+            answer(session.window(os, 333, [], 0, mut p), out)
+            line(out, "clock \(before) \(host.mono_ns(clk))")
+            events(os, window, out)
+        } else if name == "hold" {
+            // Runs the messages and leaves their events in the ring.
+            let mut p = session.block(0)
+            answer(session.window(os, 333, [], 0, mut p), out)
+            state(os, window, out)
+        } else if name == "place" {
+            let mut p = session.block(0)
+            answer(
+                session.window(
+                    os,
+                    334,
+                    [window, args[0], args[1], args[2], args[3], args[4]],
+                    0,
+                    mut p,
+                ),
+                out,
+            )
+        } else if name == "lock" {
+            let mut p = session.block(0)
+            answer(session.window(os, 335, [window, args[0]], 0, mut p), out)
+        } else if name == "state" {
+            state(os, window, out)
+        } else if name == "displays" {
+            rows(os, 336, [0], 1, 10, 64, out)
+        } else if name == "modes" {
+            rows(os, 337, [args[0], 0], 2, 3, 4096, out)
+        } else if name == "show" {
+            drawn(show(os, window, args[0] != 0, mut gpu), out)
+        } else if name == "hide" {
+            if let Some(g) = gpu {
+                drawn(hide(os, g), out)
+            }
+            gpu = None
+        } else {
+            line(out, "unknown")
+        }
+        line(out, "done")
+    }
+}
