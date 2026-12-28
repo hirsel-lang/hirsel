@@ -292,7 +292,9 @@ const DATA_LANE_WORK: u64 = DATA_LANE_LAST + 8
 
 const DATA_LANE_DONE: u64 = DATA_LANE_WORK + 8
 
-const DATA_STATICS_START: u64 = DATA_LANE_DONE + 8
+const DATA_RUN_STOP: u64 = DATA_LANE_DONE + 8
+
+const DATA_STATICS_START: u64 = DATA_RUN_STOP + 8
 
 // Reserve virtual memory in `.data` for both `STATIC_ROOM` (0x2ff000) and the
 // `NamedRoom`/`RelativeRoom` 4 KiB native state pages (`0x2ff000..0x301000`),
@@ -568,7 +570,11 @@ const FN_EXEC_STORE_FILE: u64 = 124
 
 const FN_EXEC_WIDE: u64 = 125
 
-const FN_EXEC_INIT: u64 = FN_TLS_END
+const FN_RUN_STOP: u64 = FN_TLS_END
+
+const FN_LATEST_HANDLE: u64 = FN_RUN_STOP + 1
+
+const FN_EXEC_INIT: u64 = FN_LATEST_HANDLE + 1
 
 const FN_EXEC_PLAN: u64 = FN_EXEC_INIT + 1
 
@@ -1334,6 +1340,92 @@ fn emit_win32_static_base() -> Result[Win64DirectFunction, String] {
     ))
 }
 
+const STOP_MEMORY: u64 = 1
+
+const STOP_THREADS: u64 = 2
+
+const STOP_DEADLOCK: u64 = 3
+
+const STOP_COUNT: u64 = 4
+
+const STOP_SENDERS: u64 = 5
+
+const STOP_LATEST: u64 = 6
+
+const STOP_ENTROPY: u64 = 7
+
+fn win_stop(mut a: NetCode, reason: u64) {
+    net_imm(mut a, machine.RCX, reason)
+    net_call(mut a, FN_RUN_STOP)
+}
+
+// The first thread reports the stop, even before task initialization and without
+// a guest Stderr grant. The list header is on the stack, its bytes in .rdata.
+fn win_run_stop(mut rdata: Bytes) -> Result[Win64DirectFunction, String] {
+    let mut a = net_begin([], 16, 4)?
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.R10, DATA_RUN_STOP)
+    net_imm(mut a, machine.RAX, 1)
+    ir.put_bytes(mut a.code, b"\x49\x87\x02") // xchg rax, [r10]
+    let report = net_label(mut a)
+    net_branch_zero(mut a, machine.RAX, CC_E, report)
+    let wait = net_here(mut a)
+    ir.put_bytes(mut a.code, b"\xf3\x90")
+    net_jump(mut a, wait)
+    net_place(mut a, report)
+    let write = net_label(mut a)
+    for (
+        reason,
+        line,
+    ) in [
+        (STOP_MEMORY, "run stop: HostMemory\n"),
+        (STOP_THREADS, "run stop: HostThreads\n"),
+        (STOP_DEADLOCK, "run stop: Deadlock\n"),
+        (STOP_COUNT, "run stop: CountOverflow\n"),
+        (STOP_SENDERS, "run stop: ChannelSenders\n"),
+        (STOP_LATEST, "run stop: LatestHandles\n"),
+        (STOP_ENTROPY, "secret: random source failed\n"),
+    ] {
+        let next = net_label(mut a)
+        net_branch_imm(mut a, machine.RCX, int.narrow(reason), CC_NE, next)
+        let (off, len) = append_win64_rdata_text(mut rdata, line)
+        emit_direct_lea_rdata(mut a.code, mut a.relocs, machine.RAX, off)
+        net_keep(mut a, 16, machine.RAX)
+        net_imm(mut a, machine.RAX, len)
+        net_keep(mut a, 8, machine.RAX)
+        net_jump(mut a, write)
+        net_place(mut a, next)
+    }
+    emit_ud2(mut a.code)
+    net_place(mut a, write)
+    net_imm(mut a, machine.RCX, 0xfffffff4)
+    net_import(mut a, DIRECT_IAT_GET_STD_HANDLE)
+    emit_direct_store_data(mut a.code, mut a.relocs, DATA_STDERR, machine.RAX)
+    net_local(mut a, machine.RCX, 16)
+    net_imm(mut a, machine.RDX, 2)
+    net_call(mut a, FN_WRITE_BYTES)
+    net_imm(mut a, machine.RCX, 102)
+    net_import(mut a, DIRECT_IAT_EXIT_PROCESS)
+    emit_ud2(mut a.code)
+    net_finish(take a, "win32_run_stop")
+}
+
+// Arithmetic overflow is a capacity refusal. Once Windows has been asked for
+// storage, a null result must never reach the caller as status 7.
+fn win_heap_result(mut code: Bytes, mut relocs: List[Win64DirectReloc], too_large: u64) {
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let ok = emit_jcc_rel32(mut code, CC_NE)
+    emit_mov_imm64(mut code, machine.RCX, STOP_MEMORY)
+    emit_direct_call_fn(mut code, mut relocs, FN_RUN_STOP)
+    patch_local_rel32(mut code, too_large, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+    let done = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ok, list.len(code))
+    emit_add_imm32(mut code, machine.RAX, 16)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    patch_local_rel32(mut code, done, list.len(code))
+}
+
 fn emit_win32_heap_alloc() -> Result[Win64DirectFunction, String] {
     // Zeroed prefix [charge, payer] survives reallocation. Keep the payload
     // 16-byte aligned, including for blocks without a logical budget charge.
@@ -1354,16 +1446,7 @@ fn emit_win32_heap_alloc() -> Result[Win64DirectFunction, String] {
     emit_mov_imm64(mut code, machine.RDX, 8)
     emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_HEAP_ALLOC)
 
-    emit_test_rr(mut code, machine.RAX, machine.RAX)
-    let ok_alloc = emit_jcc_rel32(mut code, 0x05u8)
-    patch_local_rel32(mut code, too_large, list.len(code))
-    emit_mov_imm64(mut code, machine.RAX, 0)
-    emit_mov_imm64(mut code, machine.RDX, 7)
-    let done_jmp = emit_jmp_rel32(mut code)
-    patch_local_rel32(mut code, ok_alloc, list.len(code))
-    emit_add_imm32(mut code, machine.RAX, 16)
-    emit_mov_imm64(mut code, machine.RDX, 0)
-    patch_local_rel32(mut code, done_jmp, list.len(code))
+    win_heap_result(mut code, mut relocs, too_large)
 
     emit_win64_epilogue(mut code, plan)
     Ok(Win64DirectFunction(
@@ -1404,16 +1487,7 @@ fn emit_win32_heap_realloc() -> Result[Win64DirectFunction, String] {
     emit_mov_imm64(mut code, machine.RDX, 8)
     emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_HEAP_REALLOC)
 
-    emit_test_rr(mut code, machine.RAX, machine.RAX)
-    let ok_realloc = emit_jcc_rel32(mut code, 0x05u8)
-    patch_local_rel32(mut code, too_large, list.len(code))
-    emit_mov_imm64(mut code, machine.RAX, 0)
-    emit_mov_imm64(mut code, machine.RDX, 7)
-    let done_jmp = emit_jmp_rel32(mut code)
-    patch_local_rel32(mut code, ok_realloc, list.len(code))
-    emit_add_imm32(mut code, machine.RAX, 16)
-    emit_mov_imm64(mut code, machine.RDX, 0)
-    patch_local_rel32(mut code, done_jmp, list.len(code))
+    win_heap_result(mut code, mut relocs, too_large)
     patch_local_rel32(mut code, finish_alloc, list.len(code))
 
     emit_win64_epilogue(mut code, plan)
@@ -14118,14 +14192,14 @@ pub fn compile_win64_standalone(
     ir.push(mut functions, win_task_region_slot_alloc()?)
     ir.push(mut functions, win_task_region_close()?)
     ir.push(mut functions, win_conn_new()?)
-    ir.push(mut functions, win_retain_handle("task_conn_client", CH_REFS)?)
+    ir.push(mut functions, win_retain_handle("task_conn_client", CH_REFS, STOP_SENDERS)?)
     ir.push(mut functions, win_conn_send()?)
     ir.push(mut functions, win_conn_receive(false)?)
     ir.push(mut functions, win_conn_receive(true)?)
     ir.push(mut functions, win_conn_drop(false)?)
     ir.push(mut functions, win_conn_drop(true)?)
     ir.push(mut functions, win_counted_init()?)
-    ir.push(mut functions, win_retain_handle("task_share", 0)?)
+    ir.push(mut functions, win_retain_handle("task_share", 0, STOP_COUNT)?)
     ir.push(mut functions, win_counted_last()?)
     ir.push(mut functions, win_counted_new(false)?)
     ir.push(mut functions, win_latest_read()?)
@@ -14139,6 +14213,8 @@ pub fn compile_win64_standalone(
     ir.push(mut functions, win_finalizer_end()?)
     ir.push(mut functions, win_dest_id()?)
     win_tls_functions(mut functions, tls_lib_base)?
+    ir.push(mut functions, win_run_stop(mut statics.rdata)?)
+    ir.push(mut functions, win_retain_handle("task_latest_handle", 0, STOP_LATEST)?)
     for take f in take library {
         ir.push(mut functions, take f)
     }

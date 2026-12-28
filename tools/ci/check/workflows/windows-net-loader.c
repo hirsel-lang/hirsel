@@ -48,6 +48,8 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest, ambient_guest, ambient_host_guest, connections_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
+static int memory_guest, refuse_growth, refuse_owner, registered, refused;
+static unsigned allocation, refuse_at, stop_bytes;
 static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest, served_tls_guest;
 static int streams_guest;
 static unsigned test_report_bytes, test_report_writes;
@@ -305,7 +307,42 @@ static __attribute__((noinline)) void unstacked(void) {
     }
     CHECK(!left);
 }
+static WIN int register_class(void *spec) {
+    CHECK(spec && !registered++);
+    return 1;
+}
+static WIN uint64_t stop_handle(unsigned id) {
+    CHECK(id == (unsigned)-12);
+    return 23;
+}
+static const char memory_line[] = "run stop: HostMemory\n";
+static WIN int stop_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
+    CHECK(refused && h == 23 && !over && len && stop_bytes + len <= sizeof memory_line - 1);
+    CHECK(!memcmp(src, memory_line + stop_bytes, len));
+    *n = len > 7 ? 7 : len;
+    stop_bytes += *n;
+    return 1;
+}
+static WIN void memory_finish(unsigned status) {
+    fprintf(stderr, "Win64 memory: allocation %u, registered %d, exit %u, %u stderr bytes\n",
+            allocation, registered, status, stop_bytes);
+    CHECK(refused && status == 102 && stop_bytes == sizeof memory_line - 1);
+    if (refuse_growth) {
+        CHECK(allocation && !registered);
+        printf("%u\n", allocation);
+    }
+    exit(0);
+}
 static WIN void *allocate(void *h, int flags, size_t n) {
+    if (memory_guest) {
+        CHECK(!refused);
+        ++allocation;
+        // The first allocation after RegisterClassExW delivers the session handle.
+        if (allocation == refuse_at || (refuse_owner && registered)) {
+            refused = 1;
+            return NULL;
+        }
+    }
     if (cores_guest && !ambient_guest) check_parallel();
     unproved_gone();
     lifted();
@@ -341,6 +378,13 @@ static WIN int release(void *h, int flags, void *p) {
     return 1;
 }
 static WIN void *resize(void *h, int flags, void *p, size_t n) {
+    if (memory_guest) {
+        CHECK(!refused);
+        if (refuse_growth) {
+            refused = 1;
+            return NULL;
+        }
+    }
     if (!key_ops_guest && !pq_guest && !ml_dsa_guest && !tls_crypto_guest) return realloc(p, n);
     // The system moves a block without clearing the old one.
     void *moved = allocate(h, flags, n);
@@ -1048,7 +1092,11 @@ static void *run_worker(void *arg) {
 }
 static WIN struct worker_handle *start_worker(void *attr, uint64_t stack, worker entry, void *arg,
                                                unsigned flags, void *id) {
-    CHECK(!attr && !stack && entry && arg && !flags && !id && threads < (ambient_guest ? 1 : 3));
+    if (memory_guest) {
+        CHECK(!attr && stack && entry && !arg && flags == 0x10000 && !id && !threads);
+    } else {
+        CHECK(!attr && !stack && entry && arg && !flags && !id && threads < (ambient_guest ? 1 : 3));
+    }
     struct worker_handle *h = calloc(1, sizeof *h);
     CHECK(h);
     h->entry = entry;
@@ -2461,7 +2509,13 @@ static void *thunk(const char *name) {
     if (dirs_guest)
         for (size_t i = 0; i < sizeof dir_imports / sizeof *dir_imports; ++i)
             if (!strcmp(name, dir_imports[i].name)) return dir_imports[i].fn;
-    if (cores_guest)
+    if (memory_guest) {
+        if (!strcmp(name, "RegisterClassExW")) return register_class;
+        if (!strcmp(name, "GetStdHandle")) return stop_handle;
+        if (!strcmp(name, "WriteFile")) return stop_write;
+        if (!strcmp(name, "ExitProcess")) return memory_finish;
+    }
+    if (cores_guest || memory_guest)
         for (size_t i = 0; i < sizeof pool_imports / sizeof *pool_imports; ++i)
             if (!strcmp(name, pool_imports[i].name)) return pool_imports[i].fn;
     if (!strcmp(name, "SetConsoleCtrlHandler")) return set_console;
@@ -2583,7 +2637,18 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && (!strcmp(argv[1], "--ambient") || !strcmp(argv[1], "--ambient-host") ||
+    if (argc == 4 && !strcmp(argv[1], "--host-memory")) {
+        memory_guest = task_guest = 1;
+        refuse_growth = !strcmp(argv[2], "grow");
+        refuse_owner = !strcmp(argv[2], "owner");
+        if (!refuse_growth && !refuse_owner) {
+            char *end;
+            unsigned long index = strtoul(argv[2], &end, 10);
+            CHECK(index && index <= UINT_MAX && !*end);
+            refuse_at = index;
+        }
+        argv += 2;
+    } else if (argc == 3 && (!strcmp(argv[1], "--ambient") || !strcmp(argv[1], "--ambient-host") ||
                       !strcmp(argv[1], "--connections"))) {
         connections_guest = !strcmp(argv[1], "--connections");
         ambient_host_guest = !strcmp(argv[1], "--ambient-host");
@@ -2685,14 +2750,15 @@ int main(int argc, char **argv) {
     unsigned char header[1024];
     CHECK(f && fread(header, 1, sizeof(header), f) == sizeof(header));
     CHECK(!memcmp(header, "MZ", 2) && word(header + 60) == 128);
-    CHECK(!memcmp(header + 128, "PE\0\0\x64\x86\x05\0", 8));
+    unsigned sections = memory_guest ? 7 : 5;
+    CHECK(!memcmp(header + 128, "PE\0\0\x64\x86", 6) && (word(header + 134) & 0xffff) == sections);
     unsigned char *opt = header + 0x98;
     CHECK((word(opt) & 0xffff) == 0x20b);
     size_t length = word(opt + 56);
     unsigned char *base = mmap(NULL, length, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(base != MAP_FAILED);
-    for (int i = 0; i < 5; i++) {
+    for (unsigned i = 0; i < sections; i++) {
         unsigned char *s = header + 0x188 + i * 40;
         size_t rva = word(s + 12), bytes = word(s + 16);
         CHECK(rva + bytes <= length && !fseek(f, word(s + 20), SEEK_SET));
