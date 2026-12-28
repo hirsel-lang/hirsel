@@ -131,7 +131,15 @@ pub fn main(init: std.process.Init) !void {
         var a: image.Image = if (files) undefined else raster(&src, w, h);
         var b: image.Image = if (files) undefined else raster(&src, cw, ch);
         var result: diff.DiffVariant = .layout;
-        var png: []u8 = &.{};
+        // Only the upstream save path tries encodeBands. Give it a file in
+        // memory so neither side has to write the encoded PNG to disk.
+        const fd = if (files) std.os.linux.memfd_create("odiff", 0) else 0;
+        if (files and std.os.linux.errno(fd) != .SUCCESS) return error.OutputFile;
+        defer if (files) {
+            _ = std.os.linux.close(@intCast(fd));
+        };
+        var path_buf: [64]u8 = undefined;
+        const path = if (files) try std.fmt.bufPrint(&path_buf, "/proc/self/fd/{d}", .{fd}) else "";
         var decode_ns: u64 = 0;
         var compare_ns: u64 = 0;
         var encode_ns: u64 = 0;
@@ -143,7 +151,6 @@ pub fn main(init: std.process.Init) !void {
                 if (files) {
                     a.deinit(alloc);
                     b.deinit(alloc);
-                    alloc.free(png);
                 }
             }
             if (files) {
@@ -167,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
             if (files) {
                 const end = now(io);
                 compare_ns += end - mid;
-                png = try image.encodePngAlloc(alloc, result.pixel.diff_output.?);
+                try image.saveImageWithFormat(result.pixel.diff_output.?, path, .png);
                 encode_ns += now(io) - end;
             }
         }
@@ -180,6 +187,7 @@ pub fn main(init: std.process.Init) !void {
             var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
             const writer = &stdout.interface;
             if (files) {
+                const png = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(512 << 20));
                 try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[6], .data = png });
                 const decoded = try image.loadImage(alloc, args[6], .precise);
                 defer decoded.deinit(alloc);

@@ -54,13 +54,15 @@ storage. Zig uses the normal allocation behavior of `diff.diff`, which
 calls `diff.compare` after the layout check.
 
 Each file job reads both files, decodes them, compares, draws over a copy
-and encodes a level-one PNG. Serial jobs use one CPU on both sides. Zig's
+and encodes a level-one PNG. The peer calls `saveImageWithFormat` with a
+Linux memory file as its sink. Its separate `encodePngAlloc` API would
+bypass band selection. Serial jobs use one CPU on both sides. Zig's
 Linux CPU count follows affinity, so the upstream PNG band selector falls
 back to one encoder. Parallel jobs allow concurrent decode and the peer's
 band encoder. The JPEG threshold is zero to select the accurate DCT.
 The jobs compare the decoded input digests and decode each output PNG
 back to RGBA. PNG byte lengths and phase times are reported separately.
-File writing, output verification and hashing are outside the measured interval.
+Writing to disk, output verification and hashing are outside the measured interval.
 
 Setup compares binary answers for every kernel row and checks both input
 and result digests for every file row before sampling. The pinned answers
