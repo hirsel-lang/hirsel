@@ -116,6 +116,197 @@ pkg fn analysis_used(a: Analysis) -> u64 {
     400000000 - a.budget
 }
 
+// A computed element, spelled by the values that chose it and not by its number in one analysis.
+fn put_part(mut out: Bytes, pairs: Map[u64, (u64, u64)], part: u64) {
+    let Some((from, by)) = ir.map_get(pairs, part) else {
+        ir.put_byte(mut out, 0u8)
+        return
+    }
+    if by & PART != 0 {
+        ir.put_byte(mut out, 2u8)
+        put_part(mut out, pairs, from)
+        put_part(mut out, pairs, by ^ PART)
+    } else {
+        ir.put_byte(mut out, 1u8)
+        put_part(mut out, pairs, from)
+        ir.put_word_le(mut out, by)
+    }
+}
+
+fn take_part(mut a: Analysis, data: Bytes, mut at: u64) -> u64 {
+    let kind = data[at]
+    at += 1
+    if kind == 0 {
+        return 0
+    }
+    let from = take_part(mut a, data, mut at)
+    let by = if kind == 2 {
+        PART | take_part(mut a, data, mut at)
+    } else {
+        take_word(data, mut at)
+    }
+    pair(mut a, from, by)
+}
+
+fn take_word(data: Bytes, mut at: u64) -> u64 {
+    let v = ir.word_le::[u64](data, at)
+    at += 8
+    v
+}
+
+fn put_extent(mut out: Bytes, pairs: Map[u64, (u64, u64)], e: Extent) {
+    put_part(mut out, pairs, e.part)
+    ir.put_word_le(mut out, e.lo)
+    ir.put_word_le(mut out, e.hi)
+}
+
+fn put_extents(mut out: Bytes, pairs: Map[u64, (u64, u64)], extents: List[Extent]) {
+    ir.put_word_le(mut out, list.len(extents))
+    for e in extents {
+        put_extent(mut out, pairs, e)
+    }
+}
+
+fn take_extent(mut a: Analysis, data: Bytes, mut at: u64) -> Extent {
+    let part = take_part(mut a, data, mut at)
+    let lo = take_word(data, mut at)
+    let hi = take_word(data, mut at)
+    Extent(part: part, lo: lo, hi: hi)
+}
+
+fn put_path(mut out: Bytes, p: Path) {
+    ir.put_word_le(mut out, p.depth)
+    ir.put_word_le(mut out, p.at)
+    ir.put_word_le(mut out, p.then)
+}
+
+fn take_path(data: Bytes, mut at: u64) -> Path {
+    let depth = take_word(data, mut at)
+    let from = take_word(data, mut at)
+    let then = take_word(data, mut at)
+    Path(depth: depth, at: from, then: then)
+}
+
+fn put_use(mut out: Bytes, pairs: Map[u64, (u64, u64)], u: BodyUse) {
+    ir.put_byte(mut out, flag(u.allocates, 1) | flag(u.shares, 2))
+    ir.put_word_le(mut out, list.len(u.params))
+    for p in view u.params {
+        let ParamUse(
+            reads: reads,
+            writes: writes,
+            beyond: beyond,
+            lost: lost,
+            open: open,
+            wild: wild,
+            deep: deep,
+            frees: frees,
+            keeps: keeps,
+        ) = view p
+        ir.put_byte(mut out, flag(wild, 1) | flag(deep, 2) | flag(frees, 4) | flag(keeps, 8))
+        ir.put_word_le(mut out, string.byte_len(open))
+        ir.put_bytes(mut out, string.as_bytes(open))
+        put_extents(mut out, pairs, reads)
+        put_extents(mut out, pairs, writes)
+        ir.put_word_le(mut out, list.len(beyond))
+        for b in beyond {
+            put_path(mut out, b.path)
+            put_extent(mut out, pairs, b.read)
+        }
+        ir.put_word_le(mut out, list.len(lost))
+        for path in lost {
+            put_path(mut out, path)
+        }
+    }
+}
+
+fn flag(set: bool, bit: u8) -> u8 {
+    if set {
+        bit
+    } else {
+        0
+    }
+}
+
+fn take_extents(mut a: Analysis, data: Bytes, mut at: u64) -> List[Extent] {
+    let n = take_word(data, mut at)
+    let mut out: List[Extent] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut out, take_extent(mut a, data, mut at))
+    }
+    take out
+}
+
+fn take_param(mut a: Analysis, data: Bytes, mut at: u64) -> ParamUse {
+    let flags = data[at]
+    at += 1
+    let mut u = unused_param()
+    u.wild = flags & 1 != 0
+    u.deep = flags & 2 != 0
+    u.frees = flags & 4 != 0
+    u.keeps = flags & 8 != 0
+    let len = take_word(data, mut at)
+    u.open = result.unwrap_or(string.from_utf8(clone(ir.slice_list(data, at, at + len))), "")
+    at += len
+    u.reads = take_extents(mut a, data, mut at)
+    u.writes = take_extents(mut a, data, mut at)
+    for _ in 0u64 .. take_word(data, mut at) {
+        let path = take_path(data, mut at)
+        let read = take_extent(mut a, data, mut at)
+        ir.push(mut u.beyond, Beyond(path: path, read: read))
+    }
+    for _ in 0u64 .. take_word(data, mut at) {
+        ir.push(mut u.lost, take_path(data, mut at))
+    }
+    take u
+}
+
+/// Gives the analysis what `summarized` found that `id` does, so it doesn't read that body.
+pkg fn recall(mut a: Analysis, id: u32, data: Bytes) {
+    if list.is_empty(data) || ir.map_contains(a.uses, id) {
+        return
+    }
+    let mut at = 1u64
+    let mut params: List[ParamUse] = []
+    for _ in 0u64 .. take_word(data, mut at) {
+        ir.push(mut params, take_param(mut a, data, mut at))
+    }
+    let found = BodyUse(params: take params, allocates: data[0] & 1 != 0, shares: data[0] & 2 != 0)
+    map.insert(mut a.uses, id, take found)
+}
+
+/// What each body of `group` does through its parameters, and what it took to find out. `known` has
+/// that of every callee outside the group. The bodies of a group call each other, and what is known
+/// of one depends on which was read first, so they are always read in this order.
+pkg fn summarized(
+    s: native.Session,
+    group: List[u32],
+    callees: List[u32],
+    known: Map[u32, Bytes],
+) -> (List[Bytes], u64) {
+    let mut a = analysis()
+    for id in callees {
+        if let Some(data) = map.get(known, id) {
+            recall(mut a, id, data)
+        }
+    }
+    for id in group {
+        body_use(mut a, s, id)
+    }
+    let mut pairs: Map[u64, (u64, u64)] = map.new()
+    for (from, id) in a.pairs {
+        ir.map_insert(mut pairs, id, from)
+    }
+    let mut out: List[Bytes] = list.with_capacity(list.len(group))
+    for id in group {
+        let mut data: Bytes = []
+        if let Some(u) = map.get(a.uses, id) {
+            put_use(mut data, pairs, u)
+        }
+        ir.push(mut out, take data)
+    }
+    (take out, analysis_used(a))
+}
+
 fn push_residual_cost(mut out: String, insns: u64, spills: u64, calls: u64) {
     fast_push_kv_u64(mut out, ",\"residual_cost\":{\"insns\":", insns)
     fast_push_kv_u64(mut out, ",\"spills\":", spills)
