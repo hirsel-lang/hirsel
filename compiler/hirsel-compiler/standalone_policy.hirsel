@@ -1,5 +1,8 @@
 pub const POLICY_NOTE: String = ".note.hirsel.policy"
 
+/// The section that lists the `secret fn`s a program links (SECRET-2).
+pub const SECRET_FNS_NOTE: String = ".note.hirsel.secret-fns"
+
 pub const POLICY_SECTION: String = "__hirsel_policy"
 
 const POLICY_MAGIC: String = "HRSLPOL\0"
@@ -9,6 +12,10 @@ const POLICY_VERSION: u32 = 1
 const POLICY_LIMIT: u64 = 1048576
 
 const NOTE_OWNER: String = "Hirsel\0\0"
+
+const POLICY_KIND: u32 = 1
+
+const SECRET_FNS_KIND: u32 = 2
 
 /// The name of a rule that a program may write a Secret's bytes under (SECRET-7).
 pub const DISCLOSE: String = "Disclose"
@@ -232,22 +239,26 @@ pub fn decode_policy(data: Bytes) -> Result[BinaryPolicy, String] {
 }
 
 pub fn policy_note(record: Bytes) -> NoteSection {
+    hirsel_note(POLICY_NOTE, POLICY_KIND, record)
+}
+
+fn hirsel_note(name: String, kind: u32, record: Bytes) -> NoteSection {
     let mut out: Bytes = ir.empty_list()
     let size: u32 = ir.narrow(list.len(record))
     ir.put_word_le(mut out, 7u32)
     ir.put_word_le(mut out, size)
-    ir.put_word_le(mut out, 1u32)
+    ir.put_word_le(mut out, kind)
     ir.put_bytes(mut out, string.as_bytes(NOTE_OWNER))
     ir.put_bytes(mut out, record)
     pad_zero(mut out, 4)
-    NoteSection(name: ir.dup(POLICY_NOTE), bytes: take out)
+    NoteSection(name: ir.dup(name), bytes: take out)
 }
 
-fn note_record(note: Bytes) -> Result[Bytes, String] {
+fn note_record(note: Bytes, kind: u32) -> Result[Bytes, String] {
     let total = list.len(note)
     if total < 20
         || u32_le(note, 0) != 7
-        || u32_le(note, 8) != 1
+        || u32_le(note, 8) != kind
         || !bytes_eq_at(note, 12, string.as_bytes(NOTE_OWNER), 0, 8) {
         return Error("malformed embedded policy note")
     }
@@ -278,7 +289,13 @@ fn fixed_name(image: Bytes, at: u64, name: String) -> bool {
     true
 }
 
-fn elf_policy(image: Bytes) -> Result[(member.Target, Option[Bytes]), String] {
+// The target of an ELF image and the record in its one section named `want`, which its section
+// headers place. Bytes that only look like the record are never read.
+fn elf_note(
+    image: Bytes,
+    want: String,
+    kind: u32,
+) -> Result[(member.Target, Option[Bytes]), String] {
     let total = list.len(image)
     if total < 64 || image[4] != 2 || image[5] != 1 {
         return Error("expected a 64-bit little-endian executable")
@@ -302,7 +319,7 @@ fn elf_policy(image: Bytes) -> Result[(member.Target, Option[Bytes]), String] {
     if text > total || text_len > total - text {
         return Error("malformed executable sections")
     }
-    let want = string.as_bytes(POLICY_NOTE)
+    let want = string.as_bytes(want)
     let mut found: Option[Bytes] = None
     for i in 0u64 .. count {
         let at = table + i * 64
@@ -325,7 +342,7 @@ fn elf_policy(image: Bytes) -> Result[(member.Target, Option[Bytes]), String] {
             || size > POLICY_LIMIT + 23 {
             return Error("malformed embedded policy section")
         }
-        found = Some(note_record(clone(list.slice(image, start, start + size)))?)
+        found = Some(note_record(clone(list.slice(image, start, start + size)), kind)?)
     }
     Ok((target, take found))
 }
@@ -388,7 +405,7 @@ pub fn read_policy(image: Bytes) -> Result[BinaryPolicy, String] {
         return Error("expected an ELF or Mach-O executable")
     }
     let (target, record) = if bytes_eq_at(image, 0, b"\x7fELF", 0, 4) {
-        elf_policy(image)?
+        elf_note(image, POLICY_NOTE, POLICY_KIND)?
     } else if u32_le(image, 0) == 0xfeedfacf {
         macho_policy(image)?
     } else {
@@ -402,6 +419,50 @@ pub fn read_policy(image: Bytes) -> Result[BinaryPolicy, String] {
         return Error("embedded policy names another target")
     }
     Ok(take policy)
+}
+
+/// The note that lists `fns`, the right and the code hash of each `secret fn` a program links.
+fn secret_fns_note(fns: List[(String, Bytes)]) -> Result[NoteSection, String] {
+    let Some(count): Option[u32] = int.try_narrow(list.len(fns)) else {
+        return Error("too many secret fns")
+    }
+    let mut out: Bytes = ir.empty_list()
+    ir.put_word_le(mut out, count)
+    for (right, digest) in fns {
+        policy_string(mut out, right)?
+        ir.put_bytes(mut out, digest)
+    }
+    if list.len(out) > POLICY_LIMIT {
+        return Error("too many secret fns")
+    }
+    Ok(hirsel_note(SECRET_FNS_NOTE, SECRET_FNS_KIND, out))
+}
+
+/// Each `secret fn` that the executable `image` links, by its right, with the SHA-256 of all the
+/// code it can run. Only an ELF program links any.
+pub fn linked_secret_fns(image: Bytes) -> Result[List[(String, Bytes)], String] {
+    let mut out: List[(String, Bytes)] = ir.empty_list()
+    if list.len(image) < 4 || !bytes_eq_at(image, 0, b"\x7fELF", 0, 4) {
+        return Ok(take out)
+    }
+    let (_, record) = elf_note(image, SECRET_FNS_NOTE, SECRET_FNS_KIND)?
+    let Some(data) = record else {
+        return Ok(take out)
+    }
+    let end = list.len(data)
+    let mut r = PolicyReader(data: take data, at: 0, end: end)
+    for _ in 0u32 .. take_word(mut r)? {
+        let right = take_string(mut r)?
+        if r.end - r.at < 32 {
+            return Error("truncated embedded secret fn list")
+        }
+        ir.push(mut out, (take right, clone(list.slice(r.data, r.at, r.at + 32))))
+        r.at += 32
+    }
+    if r.at != r.end {
+        return Error("trailing bytes in embedded secret fn list")
+    }
+    Ok(take out)
 }
 
 fn hex_name(digest: Bytes) -> String {

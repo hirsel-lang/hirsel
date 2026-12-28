@@ -252,35 +252,175 @@ fn a_program_without_a_grant_links_the_secret_fn_it_calls() -> Result[(), String
     Ok(())
 }
 
-@test
-fn an_image_names_each_secret_fn_that_it_links() -> Result[(), String] {
-    let mut digests: List[Bytes] = []
-    for (name, word) in [("same", "1"), ("equal", "2")] {
-        let mut m = check.read(
-            clone(string.as_bytes(
-                "secret fn \(name)(key: Secret[Bytes], other: Bytes) -> u32 { ct.select_u32(ct.eq_fixed(key, other), \(word), 0) }\npub fn main() -> Result[(), String] {\n    let key = secret.seal(b\"key\", \"kernel(local/main.\(name))\") ?=> |_| \"unsealed\"\n    let _ = \(name)(key, b\"key\") ?=> |_| \"refused\"\n    Ok(())\n}\n",
-            )),
-            1048576,
-        )
-            ?=> |_| "unread"
-        let c = check.check(mut m) ?=> |r| clone(r.message)
-        for target in [member.X86_64Linux, member.Aarch64Linux] {
-            let mut session = native.session()
-            let mut image = native.standalone_target(mut session, m, c, [], target)?
-            assert(list.is_empty(native.linked_secret_fns(image)))
-            let pool = 8 + native.static_bytes(session)
-            // Startup copies this data a word at a time.
-            assert((list.len(image) - pool) % 8 == 0)
-            let _ = native.qualify_protected(mut image, pool, m, c, session)?
-            let mut rows = native.linked_secret_fns(image)
-            assert(list.len(rows) == 1)
-            let Some((right, digest)) = list.pop(mut rows) else {
-                return Error("no secret fn")
-            }
-            assert(string.ends_with(right, ".\(name))"))
-            assert(!list.contains(digests, digest))
-            list.push(mut digests, take digest)
+// A program whose `main` calls the secret fn `f` and the function `other`, which `text` declares.
+fn secret_program(text: String) -> Result[(source.syntax.Module, check.Checked), String] {
+    let whole = "\(text)\npub fn main() -> Result[(), String] {\n    let key = secret.seal(b\"key\", \"kernel(@1/.f)\") ?=> |_| \"unsealed\"\n    let _ = f(key) ?=> |_| \"refused\"\n    if other() == 7 { return Error(\"seven\") }\n    Ok(())\n}\n"
+    let mut m = check.read(clone(string.as_bytes(whole)), 1048576) ?=> |_| "unread"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    Ok((take m, take c))
+}
+
+// The hash of all the code of `f` in `text`, and the bytes of its body alone.
+fn secret_identity(text: String, target: member.Target) -> Result[(Bytes, Bytes), String] {
+    let (m, c) = secret_program(text)?
+    let mut session = native.session()
+    let mut image = native.standalone_target(mut session, m, c, [], target)?
+    let pool = 8 + native.static_bytes(session)
+    // Startup copies this data a word at a time.
+    assert((list.len(image) - pool) % 8 == 0)
+    let mut found = native.qualify_protected(mut image, pool, m, c, session)?
+    let Some((right, take digest)) = list.pop(mut found.fns) else {
+        return Error("no secret fn")
+    }
+    assert(right == "kernel(@1/.f)" && list.is_empty(found.fns))
+    let Some(link) = native.checked_link(session) else {
+        return Error("the program has no link")
+    }
+    let mut body: Option[member.Symbol] = None
+    for item in link.members {
+        if item.header.origin == member.Runtime(direct.PROTECTED_FIRST) {
+            body = Some(item.refs[0].target)
         }
+    }
+    for item in link.members {
+        if Some(item.header.origin) == body {
+            return Ok((take digest, clone(item.bytes)))
+        }
+    }
+    Error("no body")
+}
+
+@test
+fn the_hash_of_a_secret_fn_covers_all_the_code_it_can_run() -> Result[(), String] {
+    // SECRET-2: `f` calls `h1`, which calls `h2` and reads `T`.
+    let text =
+        #|const T: Inline[u64, 12] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        #|fn h2(k: Bytes) -> u64 noalloc {
+        #|    let mut n = 3u64
+        #|    for b in k { n = (n << 5) ^ (n >> 3) ^ int.widen(b) }
+        #|    n
+        #|}
+        #|fn h1(k: Bytes) -> u64 noalloc {
+        #|    let mut n = 77u64
+        #|    for i in 0u64 .. 12 { n = (n << 7) ^ h2(k) ^ T[i] }
+        #|    n
+        #|}
+        #|secret fn f(k: Secret[Bytes]) -> u64 {
+        #|    let mut n = 0u64
+        #|    for i in 0u64 .. 3 { n = (n << 9) ^ h1(k) ^ i }
+        #|    n
+        #|}
+    let plain = "fn other() -> u64 { 1 }\n\(text)"
+    let moved = "const A: Inline[String, 3] = [\"four\", \"five\", \"six\"]\nfn other() -> u64 { let mut n = 0u64\n for i in 0u64 .. 3 { for b in string.as_bytes(A[i]) { n = (n << 3) ^ int.widen(b) } }\n n }\n\(text)"
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let (whole, body) = secret_identity(plain, target)?
+        assert(secret_identity(plain, target)?.0 == whole)
+        // Other code and constants move all that `f` reaches but change none of it.
+        assert(secret_identity(moved, target)?.0 == whole)
+        let mut seen: List[Bytes] = [clone(whole)]
+        for (from, to) in [("n >> 3", "n >> 4"), ("77u64", "78u64"), ("12, 13", "12, 99")] {
+            let mut edited = ""
+            string.push_replaced(mut edited, plain, from, to)
+            let (changed, same) = secret_identity(edited, target)?
+            // The body of `f` stays as it was, so only its callees tell.
+            assert(same == body)
+            assert(!list.contains(seen, changed))
+            list.push(mut seen, take changed)
+        }
+    }
+    Ok(())
+}
+
+// A task shell that says it can run a secret fn.
+fn secret_shell() -> Bytes {
+    let mut raw = sd_task_shell()
+    let symtab = st_u64(raw, 40) + 8 * 64
+    let mut parts: List[Bytes] = []
+    for header in [symtab, symtab + 64] {
+        let at = st_u64(raw, header + 24)
+        list.push(mut parts, clone(list.slice(raw, at, at + st_u64(raw, header + 32))))
+    }
+    let name = st_add_str(mut parts[1], "hirsel_core_protected_io")
+    st_put_sym(mut parts[0], name, 0x12, 3, 4096, 1)
+    for i in 0u64 .. 2 {
+        st_pad(mut raw, (list.len(raw) + 7) / 8 * 8)
+        st_set_u64(mut raw, symtab + 64 * i + 24, list.len(raw))
+        st_set_u64(mut raw, symtab + 64 * i + 32, list.len(parts[i]))
+        list.append(mut raw, parts[i])
+    }
+    raw
+}
+
+// `raw` as a bytes literal.
+fn bytes_literal(raw: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = "b\""
+    for b in raw {
+        let hi: u64 = int.widen(b >> 4)
+        let lo: u64 = int.widen(b & 15)
+        string.push(
+            mut out, "\\x\(string.slice(digits, hi, hi + 1))\(string.slice(digits, lo, lo + 1))",
+        )
+    }
+    string.push(mut out, "\"")
+    out
+}
+
+@test
+fn no_constant_of_a_program_hides_or_forges_a_secret_fn() -> Result[(), String] {
+    let forged = "kernel(@1/.forged)"
+    // One descriptor, the count, its address, "secret fn table3" and the right: what a scan of
+    // the image once took for the table.
+    let mut decoys: List[Bytes] = []
+    for (version, len) in [(0u64, 0u64), (3u64, string.byte_len(forged))] {
+        let mut raw: Bytes = []
+        list.put_word_le(mut raw, version)
+        while list.len(raw) < 88 {
+            list.push(mut raw, 0u8)
+        }
+        list.put_word_le(mut raw, len)
+        while list.len(raw) < 184 {
+            list.push(mut raw, 0x5Au8)
+        }
+        list.put_word_le(mut raw, 1u64)
+        list.put_word_le(mut raw, 0u64)
+        list.append(mut raw, string.as_bytes("secret fn table3"))
+        list.append(mut raw, string.as_bytes(forged))
+        list.push(mut decoys, take raw)
+    }
+    // The note that lists one forged row.
+    let mut row: Bytes = []
+    list.put_word_le(mut row, 1u32)
+    let size: u32 = int.truncate(string.byte_len(forged))
+    list.put_word_le(mut row, size)
+    list.append(mut row, string.as_bytes(forged))
+    for _ in 0u64 .. 32 {
+        list.push(mut row, 0x5Au8)
+    }
+    let mut note: Bytes = []
+    for word in [7u32, size + 40, 2u32] {
+        list.put_word_le(mut note, word)
+    }
+    list.append(mut note, b"Hirsel\0\0")
+    list.append(mut note, row)
+    list.push(mut decoys, take note)
+    let kept = "secret fn f(k: Secret[Bytes]) -> u64 { int.widen(k[0]) }"
+    let raw = secret_shell()
+    let shell = standalone.read_shell(member.X86_64Linux, raw) ?=> |why| standalone.fault_text(why)
+    let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    for decoy in decoys {
+        let source = "const D: FrozenBytes = \(bytes_literal(decoy))\nfn other() -> u64 { let mut n = 0u64\n for b in bytebuf.as_bytes(D) { n = (n << 3) ^ int.widen(b) }\n n }\n\(kept)"
+        let (m, c) = secret_program(source)?
+        let mut session = native.session()
+        let image = standalone.compile_standalone(mut session, m, c, [], raw, pin)
+            ?=> |why| standalone.fault_text(why)
+        let mut at = 0u64
+        while list.slice(image, at, at + list.len(decoy)) != decoy {
+            at += 8
+        }
+        let rows = standalone.linked_secret_fns(image)?
+        assert(list.len(rows) == 1 && rows[0].0 == "kernel(@1/.f)")
+        assert(rows[0].1 == secret_identity(source, member.X86_64Linux)?.0)
     }
     Ok(())
 }
@@ -628,6 +768,8 @@ fn a_secret_fn_that_could_show_a_secret_is_refused() {
             "secret fn f(k: Secret[Bytes], uses: String) -> Secret[Bytes] { ct.sealed(k) }",
             "takes `len: u64` before `uses`",
         ),
+        ("secret fn f(k: Secret[u64], uses: String) -> u64 { 1 }", "only when it returns a Secret"),
+        ("secret fn f(k: Secret[u64], len: u64) -> u64 { 1 }", "only when it returns a Secret"),
         ("type S = Secret[u64]\nsecret fn f(k: S) -> u64 { 1 }", "not an alias of it"),
         ("secret fn f[T](k: Secret[u64], x: T) -> u64 { 1 }", "is not generic"),
         ("secret fn f(k: Secret[u64]) -> u64 waits { 1 }", "it cannot wait"),

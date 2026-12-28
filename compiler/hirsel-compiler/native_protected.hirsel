@@ -3,9 +3,6 @@
 // The launch mask bit that says the record carries a protected table.
 const PROTECTED_PRESENT: u64 = 0x0800000000000000
 
-// "secret fn table3" after the table's two words lets a reader of an image find the table.
-const PROTECTED_MARK: (u64, u64) = (0x6620746572636573, 0x33656C626174206E)
-
 const ANY_LENGTH: u64 = 18446744073709551615
 
 const KERNEL_STEPS: u64 = 0x4000000000000000
@@ -244,7 +241,7 @@ fn protected_table(
     align_pool(mut pool)
     let first = check.STATIC + list.len(pool)
     let table = first + list.len(descriptors)
-    let mut name = table + 32
+    let mut name = table + 16
     for i in 0u64 .. list.len(rows) {
         ir.set_word_le(mut descriptors, i * lower.PROTECTED_DESCRIPTOR + 80, name)
         name += string.byte_len(rows[i].right)
@@ -253,8 +250,6 @@ fn protected_table(
     ir.set_word_le(mut pool, lower.PROTECTED_TABLE, table)
     ir.put_word_le(mut pool, list.len(rows))
     ir.put_word_le(mut pool, first)
-    ir.put_word_le(mut pool, PROTECTED_MARK.0)
-    ir.put_word_le(mut pool, PROTECTED_MARK.1)
     for row in rows {
         ir.put_bytes(mut pool, string.as_bytes(row.right))
     }
@@ -500,65 +495,140 @@ fn kernel_routine(id: u32) -> String {
     }
 }
 
-/// Each `secret fn` that `image` links, by its right, with the SHA-256 of its placed code.
-pub fn linked_secret_fns(image: Bytes) -> List[(String, Bytes)] {
-    let total = list.len(image)
-    let mut at = 16u64
-    while at + 16 <= total {
-        if ir.word_le::[u64](image, at) == PROTECTED_MARK.0
-            && ir.word_le::[u64](image, at + 8) == PROTECTED_MARK.1 {
-            if let Some(take rows) = marked_rows(image, at) {
-                return take rows
-            }
-        }
-        at += 8
+// What the static record at `at` holds. A table names the records its cursors lead to by what they
+// hold, since their places change with the rest of the program.
+fn record_identity(statics: Bytes, at: u64) -> Bytes {
+    let mut out: Bytes = ir.empty_list()
+    let Some((words, places)) = check.static_table(statics, at) else {
+        ir.put_word_le(mut out, 0u64)
+        ir.put_bytes(mut out, ir.slice_list(statics, at, check.next_static(statics, at)))
+        return standalone.sha256_bytes(out)
     }
-    list.new()
+    ir.put_word_le(mut out, 1u64)
+    let mut next = 0u64
+    for k in 0u64 .. list.len(words) {
+        let cursor = next < list.len(places) && places[next] == k
+        if cursor {
+            next += 1
+            ir.put_word_le(mut out, 1u64)
+            ir.put_bytes(mut out, record_identity(statics, words[k] & 0xFFFFFFFF))
+        } else {
+            ir.put_word_le(mut out, 0u64)
+            ir.put_word_le(mut out, words[k])
+        }
+    }
+    standalone.sha256_bytes(out)
 }
 
-// The rows of the table whose mark is at `at`. A program can hold these 16 bytes for another reason.
-fn marked_rows(image: Bytes, at: u64) -> Option[List[(String, Bytes)]] {
-    let count = ir.word_le::[u64](image, at - 16)
-    if count == 0 || count > (at - 16) / lower.PROTECTED_DESCRIPTOR {
-        return None
+// The SHA-256 of all the code that the C entry at `entry` in `members` can run, and of the
+// constants that this code names. Each member comes once, in the order of its first call, and a
+// call names the place of its callee in that order. So no address or number that depends on the
+// rest of the program counts. It follows the calls that `kernel_depth` follows. `records` holds
+// where each static record starts.
+fn code_identity(
+    c: check.Checked,
+    records: List[u64],
+    members: List[member.Member],
+    places: member.SymbolTable,
+    entry: u64,
+) -> Result[Bytes, String] {
+    let mut queue: List[u64] = [entry]
+    let mut rows: Map[u64, u64] = map.new()
+    map.insert(mut rows, entry, 0)
+    let mut out: Bytes = ir.empty_list()
+    let mut done = 0u64
+    while done < list.len(queue) {
+        let item = view members[queue[done]]
+        done += 1
+        let mut raw = ir.dup(item.bytes)
+        for u in item.exec.literals {
+            if !member.place_literal(mut raw, item.header.target, u.field, 0) {
+                return Error("a constant outside its code")
+            }
+        }
+        ir.put_word_le(mut out, list.len(raw))
+        ir.put_bytes(mut out, raw)
+        ir.put_word_le(mut out, list.len(item.exec.literals))
+        for u in item.exec.literals {
+            let number: u64 = int.widen(u.literal)
+            if number >= list.len(records) {
+                return Error("a function as a value")
+            }
+            ir.put_word_le(mut out, u.field)
+            ir.put_bytes(mut out, record_identity(c.statics, records[number]))
+        }
+        let within = match item.header.origin {
+            member.Runtime(id) => kernel_routine(id),
+            member.Function(_) | member.Pool(_) | member.Slot(_) => "",
+        }
+        if task_check(within) {
+            continue
+        }
+        ir.put_word_le(mut out, list.len(item.refs))
+        for r in item.refs {
+            let from = match r.pc {
+                member.FieldStart => r.field,
+                member.InstructionStart => r.insn,
+            }
+            for word in [r.section, r.field, from, int.truncate::[i64, u64](r.addend)] {
+                ir.put_word_le(mut out, word)
+            }
+            let callee = match r.target {
+                member.Pool(_) => {
+                    let mut own = false
+                    for d in item.defs {
+                        own = own || d.symbol == r.target
+                    }
+                    if !own {
+                        return Error("data outside its code")
+                    }
+                    int.U64_MAX
+                }
+                member.Slot(_) => return Error("a call through the loader"),
+                member.Function(_) | member.Runtime(_) => {
+                    let Some(at) = member.symbol_get(places, r.target) else {
+                        return Error("a call of code that is not linked")
+                    }
+                    match ir.map_get(rows, at) {
+                        Some(row) => row,
+                        None => {
+                            let row = list.len(queue)
+                            ir.push(mut queue, at)
+                            map.insert(mut rows, at, row)
+                            row
+                        }
+                    }
+                }
+            }
+            ir.put_word_le(mut out, callee)
+        }
     }
-    let mut row = at - 16 - count * lower.PROTECTED_DESCRIPTOR
-    let mut name = at + 16
-    let mut out: List[(String, Bytes)] = list.new()
-    for _ in 0u64 .. count {
-        let version = ir.word_le::[u32](image, row)
-        let len = ir.word_le::[u64](image, row + 88)
-        if version != 0 && version != 3 || len > list.len(image) - name {
-            return None
-        }
-        let Ok(right) = string.from_utf8(clone(ir.slice_list(image, name, name + len))) else {
-            return None
-        }
-        if version == 3 {
-            ir.push(mut out, (take right, clone(ir.slice_list(image, row + 112, row + 144))))
-        }
-        name += len
-        row += lower.PROTECTED_DESCRIPTOR
-    }
-    Some(take out)
+    Ok(standalone.sha256_bytes(out))
+}
+
+/// The `secret fn`s that a link qualifies.
+pub type Qualified {
+    // Each entry word as an offset in the launch pool, with the entry's offset in the image.
+    sites: List[(u64, u64)],
+    // The right of each and the hash of its code.
+    fns: List[(String, Bytes)],
 }
 
 /// Qualifies the rows whose C entry the link places and gives each the hash of its code.
-/// Returns each entry word as an offset in the launch pool with the entry's offset in the image.
 pub fn qualify_protected(
     mut data: Bytes,
     pool: u64,
     m: source.syntax.Module,
     c: check.Checked,
     s: Session,
-) -> Result[List[(u64, u64)], String] {
-    let mut sites: List[(u64, u64)] = list.new()
+) -> Result[Qualified, String] {
+    let mut out = Qualified(sites: list.new(), fns: list.new())
     let Some(link) = checked_link(s) else {
         return Error("a protected table without its link")
     }
     if list.len(data) < pool + lower.PROTECTED_TABLE + 8
         || ir.word_le::[u64](data, pool + 40) & PROTECTED_PRESENT == 0 {
-        return Ok(take sites)
+        return Ok(take out)
     }
     let rows = lower.protected_rows(m, c)
     let table = ir.word_le::[u64](data, pool + lower.PROTECTED_TABLE) - check.STATIC
@@ -571,6 +641,12 @@ pub fn qualify_protected(
     for i in 0u64 .. list.len(link.members) {
         member.symbol_set(mut places, link.members[i].header.origin, i)
     }
+    let mut records: List[u64] = list.with_capacity(c.static_count)
+    let mut start = 0u64
+    for _ in 0u64 .. c.static_count {
+        ir.push(mut records, start)
+        start = check.next_static(c.statics, start)
+    }
     for i in 0u64 .. list.len(link.members) {
         let header = view link.members[i].header
         let member.Runtime(id) = header.origin else {
@@ -581,25 +657,18 @@ pub fn qualify_protected(
             continue
         }
         let at: u64 = int.widen(id - direct.PROTECTED_FIRST)
-        let body = member.Function(rows[at].call)
-        let Some(place) = member.symbol_get(places, body) else {
-            return Error("a protected entry without its body")
-        }
-        let start = link.starts[place]
-        let Some(section) = member.code_section(link.members[place]) else {
-            return Error("a protected body without code")
-        }
-        let end = start + link.members[place].sections[section].len
-        let code = standalone.sha256_bytes(ir.slice_list(link.image, start, end))
+        let depth = kernel_depth(link.members, places, i)
+            ?=> |why| "\(rows[at].right): the stack to clear after it is not known: it has \(why)"
+        let code = code_identity(c, records, link.members, places, i)
+            ?=> |why| "\(rows[at].right): its code has no identity: it has \(why)"
         let row = first + at * lower.PROTECTED_DESCRIPTOR
         for k in 0u64 .. 32 {
             data[pool + row + 112 + k] = code[k]
         }
-        let depth = kernel_depth(link.members, places, i)
-            ?=> |why| "\(rows[at].right): the stack to clear after it is not known: it has \(why)"
         ir.set_word_le(mut data, pool + row, 3u32)
         ir.set_word_le(mut data, pool + row + 20, depth)
-        ir.push(mut sites, (row + 144, link.starts[i]))
+        ir.push(mut out.sites, (row + 144, link.starts[i]))
+        ir.push(mut out.fns, (ir.dup(rows[at].right), take code))
     }
-    Ok(take sites)
+    Ok(take out)
 }
