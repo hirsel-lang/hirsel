@@ -10,6 +10,7 @@
 //   poller.
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
@@ -71,12 +72,16 @@ static void init_input(void) {
     }
 }
 
+// A case that hangs dies by SIGALRM, so its parent names it.
+#define CASE_SECONDS 60
+
 static void expect_stop(const char *name, Entry fn, bool sim, const char *want_err) {
     int pipefd[2];
     assert(pipe(pipefd) == 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        alarm(CASE_SECONDS);
         close(pipefd[0]);
         assert(dup2(pipefd[1], STDERR_FILENO) >= 0);
         close(pipefd[1]);
@@ -344,6 +349,7 @@ static void expect_ok(const char *name, Entry fn) {
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
+        alarm(CASE_SECONDS);
         unsetenv("HIRSEL_TEST_SIM_SEED");
         init_input();
         uint8_t rc = hirsel_core_os_run(run_input, 0, fn);
@@ -364,7 +370,9 @@ static void expect_ok(const char *name, Entry fn) {
 
 // The linker sends the runtime's calls here with --wrap. While `staged` is set,
 // the second worker starts late: it first goes idle once the poll thread has
-// been joined, or when teardown joins the workers.
+// been joined, or when teardown joins the workers. The scheduler counts a worker
+// it has started as awake, and may leave the run's next step to it, so a run that
+// needs this worker gets it after a second.
 typedef void *(*Start)(void *);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, Start, void *);
 extern int __real_pthread_join(pthread_t, void **);
@@ -377,7 +385,10 @@ static sem_t late_gate;
 static atomic_bool late_done;
 
 static void *late_worker(void *arg) {
-    while (sem_wait(&late_gate)) {}
+    struct timespec at;
+    assert(!clock_gettime(CLOCK_REALTIME, &at));
+    at.tv_sec += 1;
+    while (sem_timedwait(&late_gate, &at) && errno == EINTR) {}
     void *result = late_start(arg);
     atomic_store(&late_done, true);
     return result;
