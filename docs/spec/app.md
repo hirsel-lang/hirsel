@@ -9,20 +9,22 @@ boundary between a Place's request handlers and an App's publication declaration
 
 ## APP-1: One value in ordinary Hirsel
 
-An optional root `app.hirsel` defines one zero-argument, non-waiting, capability-free function `pub fn compose() -> app.App`. Its return value answers what to run, what to build, what to connect, and what to deploy.
+An optional root `app.hirsel` defines one zero-argument, non-waiting, capability-free function `pub fn compose() -> List[app.Decl]`. Its return value answers what to run, what to build, what to connect, and what to deploy.
+
+The owning `hirsel.hdata` supplies the App key under the [manifest rules](packages.md#4-workspaces). For example, an unnamed workspace can set `apps: [("app.hirsel", "notes"), ("ops/staging.hirsel", "staging")],`. A package named `local/notes` needs no entry for its root `app.hirsel`. The checker evaluates `compose` once within the evaluation limits. It passes the key to projection separately.
 
 ### Reference compositions
 
 A mixed application with a desktop editor, a CLI importer, a private indexer helper, and a hosted sync Place:
 
 ```hirsel unbuilt
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let editor = app.program("editor", "desktop")
     let importer = app.program("import", "tools/importer")
     let sync = app.place("sync", "services/sync")
     let api = http.site("sync.example", sync)
 
-    app.new("notes", [
+    [
         app.entry(editor),
         app.entry(importer),
         app.default(editor),
@@ -33,19 +35,19 @@ pub fn compose() -> app.App {
         app.bundle(editor, "index", "tools/indexer"),
         app.optional(editor, "NOTES_SYNC", api),
         app.require(importer, "NOTES_SYNC", api),
-    ])
+    ]
 }
 ```
 
 A local-only executable with packaged read-only assets uses the same model:
 
 ```hirsel unbuilt
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let render = app.program("render", "cli")
-    app.new("render", [
+    [
         app.entry(render),
         app.assets(render, "fonts", "assets/fonts"),
-    ])
+    ]
 }
 ```
 
@@ -53,7 +55,7 @@ pub fn compose() -> app.App {
 
 The composition libraries (`std.app`, the App-site constructors in `std.http`, `std.stream`, and `std.turn`) are pure. Their constructors borrow arguments and return inert values. No constructor starts a process, acquires a credential, binds a port, or writes a file.
 
-All items in the list passed to `app.new` share one opaque declaration type `app.Decl`. Reference constructors return distinct opaque types (`app.ProgramRef`, `app.PlaceRef`, `app.SiteRef`, `app.Endpoint`, `turn.SiteRef`), preserving static checks without heterogeneous lists or mutable builders.
+All items in the list returned by `compose` share one opaque declaration type `app.Decl`. Reference constructors return distinct opaque types (`app.ProgramRef`, `app.PlaceRef`, `app.SiteRef`, `app.Endpoint`, `turn.SiteRef`), preserving static checks without heterogeneous lists or mutable builders.
 
 | Library | Constructor | Result and validation |
 |---|---|---|
@@ -69,7 +71,7 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 | `std.app` | `app.create(holder, configuration, limit)`, `app.manage(holder, configuration, rights)`, `app.publish(holder, configuration, limit)`, `app.publication(configuration, source)` | Give a Place the capability to create Places from one configuration, to operate on them and to publish their code. `publication` takes the first published version from a captured Local Place. |
 | `std.app` | `app.rooms(place, allowed)`, `app.network(place, allowances)`, `app.surface(place, name, serving, path, origins, wake)`, `app.asset_bytes(place, bytes)` | Configure created Places: the rooms a birth may select, extra network resources, the one surface browsers may reach (`origins`: a list of `SurfaceOrigin`, `Fixed("https://…") \| Slot(app.origin(key))`) and the staged asset ceiling. |
 | `std.app` | `app.placement(place, location)`, `app.region_placement(place, region)`, `app.memory(place, bytes)`, `app.grants(place, allow)`, `app.program_grants(program, allow)`, `app.root_limit(place, bytes)`, `app.program_root_limit(program, bytes)`, `app.retention(place, seconds)`, `app.policy(place, name, enabled)`, `app.readiness(place, other, predicate)` | Declare hosted placement (fixed or operator-bound `Region`), memory limits, narrowed grant ceilings, per-member root limits, retention, policy flags, and startup prerequisites (`Predicate`: `Started \| Healthy \| CompletedJob`). |
-| `std.app` | `app.group(decls)`, `app.new(key, decls)`, `app.located(decl, site)`, `app.project(app, sel)`, `app.project_site(app, sel, values)` | Group nested declarations, produce the final `app.App`, attach compiler diagnostic locations, or project checked declarations (with optional bound site slots). Nested groups flatten at construction with no name, scope, order, or identity effect. |
+| `std.app` | `app.group(decls)`, `app.located(decl, site)`, `app.project(key, decls, sel)`, `app.project_site(key, decls, sel, values)` | Group nested declarations, attach compiler diagnostic locations, or project checked declarations (with optional bound site slots). Nested groups flatten at construction with no name, scope, order, or identity effect. |
 | `std.http` | `http.site(host, owner)`, `http.origin_site(origin, owner)`, `http.suffix_site(suffix, owner)`, `http.site_path(host, path, owner)`, `http.origin_site_path(origin, path, owner)`, `http.suffix_site_path(suffix, path, owner)`, `http.publish(site)`, `http.private_path(host, path, owner)`, `http.origin_private_path(origin, path, owner)` | Construct a fixed or operator-bound HTTP site reference, publish its route claim, or mark a path prefix private. The Front answers 404 under that prefix on the site, and on `/place/<key>` requests for the owner through any site. |
 | `std.stream` | `stream.publish(host, owner)` | Reserve the entire normalized SNI hostname for a hosted stream listener. It cannot overlap an HTTP or TURN publication. |
 | `std.turn` | `turn.site(host, owner, ttl)`, `turn.origin_site(origin, owner, ttl)`, `turn.publish(site)` | Construct and publish a fixed or operator-bound TURN SNI site reference with a positive credential TTL in seconds (`1..=4294967295`). |
@@ -81,10 +83,10 @@ Names resolve globally across the flattened declaration list before relationship
 A Place can hold a capability to create other Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted Place can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
 
 ```hirsel unbuilt
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let hub = app.place("hub", "hub")
     let site = app.place("site", "site")
-    app.new("sites", [
+    [
         app.host(hub, app.Process),
         app.create(hub, site, 8),
         app.manage(hub, site, [
@@ -96,7 +98,7 @@ pub fn compose() -> app.App {
         app.memory(site, 268435456),
         app.asset_bytes(site, 1048576),
         http.publish(http.site("*.apps.example", site)),
-    ])
+    ]
 }
 ```
 
@@ -121,13 +123,13 @@ A configuration can itself hold `app.create` over another configuration. A chain
 
 ```hirsel unbuilt
 let site = app.configuration("site")
-app.new("sites", [
+[
     app.host(hub, app.Process),
     app.create(hub, site, 8),
     app.publish(hub, site, 4),
     app.memory(site, 268435456),
     app.grants(site, ["Clock", "Random"]),
-])
+]
 ```
 
 - A publisher and one `app.grants` declaration are required. An explicit empty list allows nothing.
@@ -207,7 +209,7 @@ Global structural validity is checked even when a command selects one member. Ho
 
 ### Selection and CheckedPlan
 
-The pure checker takes the evaluated `app.App` and a `Selection` (`command`: `Run | Dev | Build | Deploy | Inspect`, `members`, `attached`, `disconnected`, `offline`) and produces one `CheckedPlan` with four independent projections:
+The pure checker takes the manifest key, the evaluated `List[app.Decl]` and a `Selection` (`command`: `Run | Dev | Build | Deploy | Inspect`, `members`, `attached`, `disconnected`, `offline`) and produces one `CheckedPlan` with four independent projections:
 
 1. **Ship.** Follows package, artifact, asset, and explicit `bundle` dependencies and stops at service interfaces. Shared libraries are included; conflicting destinations, circular executable pins, and unexpected files are refused. The delivered inventory is hashed per owner so editing a bundled helper changes its owner's bundle without altering an unrelated hosted release.
 2. **Connect.** Resolves endpoints against exports and consumer requirements (`External`, `Session`, `Absent`, `Contract`). Enforces unique bindings per destination, permitted rights, and protocol compatibility. Private endpoints stay private; possessing an address grants no network or data authority. Ordinary endpoint cycles are legal.
@@ -502,12 +504,14 @@ The record carries the declaration digest, taken under the domain `hirsel.app-de
 An App holds each manifest in a normalized form, so comments and layout never change the root. The value is written on one line as `pkg_v1.Package(…)` or `pkg_v1.Workspace(…)`, with `, ` between items and `: ` after a label. Text is quoted as Hirsel data: `"`, `\`, newline, carriage return and tab are written `\"`, `\\`, `\n`, `\r` and `\t`, any other character that Hirsel data refuses raw in quoted text as `\u{…}` with at least two lowercase hex digits and no other leading zeros, and every other character as itself. In a package:
 
 - Fields keep the order of the source manifest. Reordering them changes the root.
-- `tests`, `toolchain` and every field whose value is `None` are left out. A field that spells out a default stays.
+- `apps`, `tests`, `toolchain` and every field whose value is `None` are left out. A field that spells out a default stays.
 - `dependencies`, `foreign`, `sources` and `assets` are sorted by key. Keys compare as counted text, so a shorter key comes first when both are under 128 bytes. A repeated key is refused.
 - `Inherit` becomes the dependency that the workspace declares, and `WorkspaceCharge` becomes `ChargeV1`.
 - A `locator` becomes `Store`.
 
-A workspace keeps only `members`, `root_package` and `selections`. `members` lists the members that the App reaches, sorted, without the root package. `root_package` is present when the App reaches it. `selections` keeps the published packages that the App reaches, sorted by key as above, and is left out when none remain.
+For the declaration digest, a workspace keeps only `members`, `root_package` and `selections`. `members` lists the members that the App reaches, sorted, without the root package. `root_package` is present when the App reaches it. `selections` keeps the published packages that the App reaches, sorted by key as above, and is left out when none remain.
+
+After hashing the normalized manifests, the packer adds one `apps` entry to the archived root manifest. It maps `app.hirsel`, the name used inside the archive, to the selected key. This preserves the key even when packing another file or omitting an unreached root package.
 
 `compiler.prepare_app` and `compiler.check_app` give an App the same root as `hirsel pack`, or refuse it. They refuse an App whose Host, Job or Local member declares `app_permissions`, and an App with an `app.publication`. Use `hirsel pack` for these.
 

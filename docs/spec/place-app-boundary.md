@@ -25,15 +25,15 @@ The author can ship only HTTP, only Wire, both or neither. There is no inferred
 URL or public Wire slot for the maintenance operation. A CLI can use the two
 offered operations over Wire without any application HTTP routes.
 
-Here is the complete composition for an HTTP-only counter package.
+Here is the complete composition for an HTTP-only counter package named `local/counts`.
 
 ```hirsel unbuilt
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let counter = app.place("counter", "services/counter")
-    app.new("counts", [
+    [
         app.host(counter, app.Process),
         http.publish(http.site("counter.example", counter)),
-    ])
+    ]
 }
 ```
 

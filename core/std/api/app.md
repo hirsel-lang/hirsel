@@ -4,8 +4,8 @@
 
 A program or Place reference pairs an explicit member key with a package
 directory, and `program_entry` or `place_entry` selects a specific public entry
-function within that package. Creating a reference has no effect. Pass
-declarations to `new` to register entries, hosted Places, local providers and
+function within that package. Creating a reference has no effect. Return a `List[app.Decl]`
+from `compose()` to register entries, hosted Places, local providers and
 release jobs. `host_program` hosts a standalone program on the App's group: it
 keeps its package's program grants and `program_*` facts and owns no Place
 creation capabilities, publications, Place assets or private Env. `group` flattens nested declarations without assigning new names.
@@ -49,6 +49,7 @@ registered Runner operation may omit `app_permissions` or return an empty list.
 Both forms expose zero operations through consent. Use `sdk_from` to generate an
 SDK from a separate source package.
 
-`project` checks the complete value and returns decisions referring to
+`project` takes the App key from `hirsel.hdata` separately from the list,
+checks all declarations and returns decisions referring to
 the flattened declarations. Composition and projection are pure. They
 never start a program, read a secret, or bind a listener.

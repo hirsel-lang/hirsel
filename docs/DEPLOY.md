@@ -17,18 +17,20 @@ hirsel test --all
 hirsel sdk ts . -o web/dist/sdk/main --browser-only
 ```
 
+Set `apps: [("app.hirsel", "notes")],` inside `pkg_v1.Package(` in `hirsel.hdata` to give the release the key `notes`.
+
 Edit the generated `app.hirsel` file in the `notes` directory (created by `hirsel new notes --place`). Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages the `web` directory under the Place's read-only `web` grant. See [App composition](spec/app.md).
 
 ```text
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let notes = app.place("notes", ".")
     let web = http.site("notes.example.com", notes)
-    app.new("notes", [
+    [
         app.host(notes, app.Process),
         app.memory(notes, 3221225472),
         app.place_assets(notes, "web", "web"),
         http.publish(web),
-    ])
+    ]
 }
 ```
 

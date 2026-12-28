@@ -657,12 +657,7 @@ fn a_watch_runs_again_when_a_file_its_package_reads_changes(root: Dir, x: Exec, 
         ("", "check ws/top", clone(member), clone(near_changed)),
         ("/ws/top", "check .", clone(member), clone(near_changed)),
         ("", "check bare", "bare/main.hirsel", clone(alone_changed)),
-        (
-            "",
-            "check one",
-            "one/app.hirsel",
-            "pub fn compose() -> app.App {\n    app.new(\"one\", [])\n}\n",
-        ),
+        ("", "check one", "one/app.hirsel", "pub fn compose() -> List[app.Decl] {\n    []\n}\n"),
     ] {
         cli.put(s, "ws/near/near.hirsel", near)
         cli.put(s, "one/one.hirsel", alone)
@@ -1261,7 +1256,7 @@ fn an_app_packs_a_member_with_a_foreign_file_whatever_the_order_of_its_sources(
     cli.put(
         s,
         "app/app.hirsel",
-        "pub fn compose() -> app.App {\n    app.new(\"tool\", [app.entry(app.program(\"tool\", \".\"))])\n}\n",
+        "pub fn compose() -> List[app.Decl] {\n    [app.entry(app.program(\"tool\", \".\"))]\n}\n",
     )
     cli.put_bytes(s, "app/part/part.a", native)
     cli.put(s, "app/part/box.hirsel", "pub opaque type Box {}\n")
@@ -1301,15 +1296,159 @@ fn an_app_packs_a_member_with_a_foreign_file_whatever_the_order_of_its_sources(
     cli.absent(s, "unpinned.hpkg")
 }
 
+fn inspect_key(s: cli.Site, path: String, expected: String) waits {
+    let report = cli.pass(s, "inspect \(path) --json")
+    region r {
+        let doc = result.unwrap(std.json.parse(r, report))
+        cli.same(path, option.unwrap(cli.text_at(doc, "/result/key")), expected)
+    }
+}
+
+fn app_declarations(s: cli.Site, file: String, archive: String) -> String waits {
+    let _ = cli.pass(s, "pack \(file) --offline -o \(archive).hpkg")
+    let report = cli.pass(s, "inspect \(archive).hpkg --json")
+    region r {
+        let doc = result.unwrap(std.json.parse(r, report))
+        return option.unwrap(cli.text_at(doc, "/result/declarations"))
+    }
+}
+
+/// APP-1, APP-2. The same source can have different identities. Moving it with
+/// its metadata keeps its identity, including when reopened from a pruned archive.
+@test
+fn app_keys_follow_the_manifest_across_moves_and_edits(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "app-keys")
+    let manifest =
+        "pkg_v1.Workspace(members: [\"api\"], apps: [(\"./app.hirsel\", \"notes\"), (\"ops/staging.hirsel\", \"staging\")])\n"
+    let source =
+        #|fn launch(tool: app.ProgramRef) -> app.Decl { app.group([app.entry(tool)]) }
+        #|pub fn compose() -> List[app.Decl] {
+        #|    let tool = app.program("tool", "api")
+        #|    [launch(tool), app.default(tool)]
+        #|}
+        #|
+    cli.put(s, "ws/hirsel.hdata", manifest)
+    member(s, "api", package_files.MAIN)
+    cli.put(s, "ws/app.hirsel", source)
+    cli.put(s, "ws/ops/staging.hirsel", source)
+    let standalone = package_files.manifest("fixture.test/tenant/counter", "1.0.0", "main", "")
+    cli.put(s, "solo/hirsel.hdata", standalone)
+    cli.put(s, "solo/main.hirsel", package_files.MAIN)
+    cli.put(s, "solo/app.hirsel", cli.replace_all(source, "\"api\"", "\".\""))
+    inspect_key(s, "ws", "notes")
+    inspect_key(s, "ws/ops/./staging.hirsel", "staging")
+    inspect_key(s, "solo", "counter")
+    let _ = cli.pass(s, "lock ws")
+    let _ = cli.pass(s, "lock solo")
+    let notes = app_declarations(s, "ws/app.hirsel", "notes")
+    let stage = app_declarations(s, "ws/ops/staging.hirsel", "stage")
+    let counter = app_declarations(s, "solo/app.hirsel", "counter")
+    assert(stage != notes)
+    let moved = shell(
+        s,
+        "mv ws moved && mv moved/ops/staging.hirsel moved/test.hirsel && mv solo alone",
+    )
+    cli.same(moved.err, "\(moved.status)", "0")
+    cli.put(s, "moved/hirsel.hdata", cli.replace_all(manifest, "ops/staging.hirsel", "test.hirsel"))
+    inspect_key(s, "moved", "notes")
+    inspect_key(s, "moved/test.hirsel", "staging")
+    inspect_key(s, "alone", "counter")
+    cli.same("notes", app_declarations(s, "moved/app.hirsel", "after"), notes)
+    cli.same("staging", app_declarations(s, "moved/test.hirsel", "test"), stage)
+    cli.same("counter", app_declarations(s, "alone/app.hirsel", "alone"), counter)
+    let recipe = "build alone --emit recipe --code-store code"
+    let before = cli.pass(s, recipe)
+    let _ = cli.pass(s, "pack alone --offline -o package.hpkg")
+    cli.put(
+        s,
+        "alone/hirsel.hdata",
+        cli.replace_all(
+            standalone,
+            "pkg_v1.Package(",
+            "pkg_v1.Package(apps: [(\"app.hirsel\", \"custom\")], ",
+        ),
+    )
+    inspect_key(s, "alone", "custom")
+    cli.same("package recipe", cli.pass(s, recipe), before)
+    let _ = cli.pass(s, "pack alone --offline -o renamed.hpkg")
+    assert(cli.get_bytes(s, "package.hpkg") == cli.get_bytes(s, "renamed.hpkg"))
+    let root_package = cli.replace_all(standalone, "pkg_v1.Package(", "Package(")
+    cli.put(
+        s,
+        "alone/hirsel.hdata", "pkg_v1.Workspace(members: [], root_package: Some(\(root_package)))\n",
+    )
+    inspect_key(s, "alone", "counter")
+    cli.put(
+        s,
+        "moved/app.hirsel",
+        cli.replace_all(
+            source,
+            "launch(tool), app.default(tool)",
+            "app.default(tool), app.entry(app.program(\"second\", \"api\")), launch(tool)",
+        ),
+    )
+    inspect_key(s, "moved", "notes")
+    cli.put(s, "moved/app.hirsel", "pub fn compose() -> app.App { app.new(\"notes\", []) }\n")
+    let _ = cli.fails(s, "inspect moved", 1, ["pub fn compose() -> List[app.Decl]"])
+    cli.put(s, "moved/app.hirsel", source)
+    cli.put(s, "moved/hirsel.hdata", "pkg_v1.Workspace(members: [\"api\"])\n")
+    let _ = cli.fails(
+        s,
+        "inspect moved",
+        1,
+        ["hirsel.hdata", "apps: [(\"app.hirsel\", \"my-app\")],"],
+    )
+    for (
+        file,
+        key,
+        why,
+    ) in [
+        ("test.hirsel", "notes", "duplicate App key notes"),
+        ("app.hirsel", "staging", "duplicate App file app.hirsel"),
+        ("../test.hirsel", "staging", "leaves the workspace"),
+        ("test.hirsel", "", "empty App key"),
+    ] {
+        let entries = cli.replace_all(manifest, "ops/staging.hirsel", file)
+        cli.put(s, "moved/hirsel.hdata", cli.replace_all(entries, "\"staging\"", "\"\(key)\""))
+        let _ = cli.fails(s, "inspect moved", 2, [clone(why)])
+    }
+    cli.put(
+        s,
+        "alone/hirsel.hdata",
+        cli.replace_all(
+            standalone,
+            "pkg_v1.Package(",
+            "pkg_v1.Package(apps: [(\"other.hirsel\", \"counter\")], ",
+        ),
+    )
+    let _ = cli.fails(s, "inspect alone", 2, ["duplicate App key counter"])
+    let linked = shell(s, "cd moved && ln -s app.hirsel alias.hirsel")
+    cli.same(linked.err, "\(linked.status)", "0")
+    cli.put(
+        s,
+        "moved/hirsel.hdata",
+        cli.replace_all(manifest, "ops/staging.hirsel", "alias.hirsel"),
+    )
+    let _ = cli.fails(s, "inspect moved", 1, ["alias.hirsel", "symbolic link"])
+}
+
 @test
 fn pack_accepts_a_composition_file_with_a_non_default_name(root: Dir, x: Exec) waits {
     let s = cli.site(root, x, "pack-named-composition")
-    cli.put(s, "named/hirsel.hdata", package_files.manifest("local/named", "1.0.0", "main", ""))
+    cli.put(
+        s,
+        "named/hirsel.hdata",
+        cli.replace_all(
+            package_files.manifest("local/primary", "1.0.0", "main", ""),
+            "pkg_v1.Package(",
+            "pkg_v1.Package(apps: [(\"OTHER.hirsel\", \"named\")], ",
+        ),
+    )
     cli.put(s, "named/main.hirsel", package_files.MAIN)
     cli.put(
         s,
         "named/OTHER.hirsel",
-        "pub fn compose() -> app.App { app.new(\"named\", [app.entry(app.program(\"main\", \".\"))]) }\n",
+        "pub fn compose() -> List[app.Decl] { [app.entry(app.program(\"main\", \".\"))] }\n",
     )
     let _ = cli.pass(s, "lock named")
     let _ = cli.pass(s, "build named/OTHER.hirsel --member main -o named/program")
@@ -1326,7 +1465,7 @@ fn pack_reopens_a_mixed_path_and_inherit_closure(root: Dir, x: Exec) waits {
         "(\"shared\", Path(package: \"fixture.test/shared\", major: 1, path: \"shared\", authority: []))"
     cli.put(
         s,
-        "mixed/hirsel.hdata", "pkg_v1.Workspace(members: [\"offers\", \"shared\"], dependencies: Some([\(offers_path), \(shared_path)]), root_package: Some(Package(name: \"fixture.test/root\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"offers\", Inherit), (\"offers_path\", Path(package: \"fixture.test/offers\", major: 1, path: \"offers\", authority: [])), (\"shared\", Inherit), (\"shared_path\", Path(package: \"fixture.test/shared\", major: 1, path: \"shared\", authority: []))])))\n",
+        "mixed/hirsel.hdata", "pkg_v1.Workspace(apps: [(\"app.hirsel\", \"mixed\")], members: [\"offers\", \"shared\"], dependencies: Some([\(offers_path), \(shared_path)]), root_package: Some(Package(name: \"fixture.test/root\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"offers\", Inherit), (\"offers_path\", Path(package: \"fixture.test/offers\", major: 1, path: \"offers\", authority: [])), (\"shared\", Inherit), (\"shared_path\", Path(package: \"fixture.test/shared\", major: 1, path: \"shared\", authority: []))])))\n",
     )
     cli.put(s, "mixed/main.hirsel", package_files.MAIN)
     cli.put(
@@ -1344,7 +1483,7 @@ fn pack_reopens_a_mixed_path_and_inherit_closure(root: Dir, x: Exec) waits {
     cli.put(
         s,
         "mixed/app.hirsel",
-        "pub fn compose() -> app.App { app.new(\"mixed\", [app.entry(app.program(\"root\", \".\"))]) }\n",
+        "pub fn compose() -> List[app.Decl] { [app.entry(app.program(\"root\", \".\"))] }\n",
     )
     let _ = cli.pass(s, "lock mixed")
     let _ = cli.pass(s, "check mixed --locked")
@@ -1418,16 +1557,20 @@ fn an_app_tracks_dependency_edits_through_refusal_and_repair(root: Dir, x: Exec)
             fail("\(line) exited \(made.status)\n\(made.out)\(made.err)")
         }
     }
-    cli.put(s, "hirsel.hdata", "pkg_v1.Workspace(members: [\"app\", \"rates\"])\n")
+    cli.put(
+        s,
+        "hirsel.hdata",
+        "pkg_v1.Workspace(apps: [(\"app.hirsel\", \"shop\")], members: [\"app\", \"rates\"])\n",
+    )
     let app_dir = cli.Site(x: s.x, home: s.home, name: "\(s.name)/app")
     let _ = cli.pass(app_dir, "add ../rates")
     cli.put(
         s,
         "app.hirsel",
-        #|pub fn compose() -> app.App {
+        #|pub fn compose() -> List[app.Decl] {
         #|    let catalog = app.program("catalog", "app")
         #|    let quote = app.program_entry("quote", "app", "main.quote")
-        #|    app.new("shop", [app.entry(catalog), app.default(catalog), app.entry(quote)])
+        #|    [app.entry(catalog), app.default(catalog), app.entry(quote)]
         #|}
         #|
         ,
@@ -1519,9 +1662,13 @@ fn an_app_in_a_folder_is_the_same_app_from_everywhere(root: Dir, x: Exec) waits 
     let manifest =
         "pkg_v1.Package(name: \"local/show\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Dir(\"data\"), Stdout]))))\n"
     let compose = fn(member: String) -> String {
-        "pub fn compose() -> app.App {\n    app.new(\"shown\", [app.entry(app.program(\"show\", \"\(member)\"))])\n}\n"
+        "pub fn compose() -> List[app.Decl] {\n    [app.entry(app.program(\"show\", \"\(member)\"))]\n}\n"
     }
-    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"examples/x/show\"])\n")
+    cli.put(
+        s,
+        "ws/hirsel.hdata",
+        "pkg_v1.Workspace(apps: [(\"examples/x/app.hirsel\", \"shown\")], members: [\"examples/x/show\"])\n",
+    )
     cli.put(s, "\(FOLDER)/app.hirsel", compose("examples/x/show"))
     for member in ["show", "unlisted"] {
         cli.put(s, "\(FOLDER)/\(member)/hirsel.hdata", manifest)
@@ -2209,7 +2356,7 @@ fn a_listed_app_module_leaves_its_directory_a_package(root: Dir, x: Exec) waits 
         "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")\(sources)], dependencies: [\(dependencies)], program: Some(Program(grants: Some([Stdout]))))\n"
     }
     let compose =
-        "pub fn compose() -> app.App {\n    app.new(\"shop\", [app.entry(app.program(\"tool\", \".\"))])\n}\n"
+        "pub fn compose() -> List[app.Decl] {\n    [app.entry(app.program(\"tool\", \".\"))]\n}\n"
     let sibling = package_files.path("base", "local/base", "../base")
     let listed = ", (\"app.hirsel\", \"app\")"
     cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"base\", \"ui\"])\n")

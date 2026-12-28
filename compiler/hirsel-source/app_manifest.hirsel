@@ -131,6 +131,133 @@ pub fn member_package(doc: hdata.Document) -> Result[hdata.NodeId, String] {
     Error("expected pkg_v1.Package or pkg_v1.Workspace with root_package")
 }
 
+pub fn normalize_path(path: String) -> Option[String] {
+    let b = string.as_bytes(path)
+    if list.is_empty(b) || b[0u64] == b'/' {
+        return None
+    }
+    let mut parts: List[String] = list.new()
+    let mut start = 0u64
+    for i in 0u64 .. list.len(b) + 1u64 {
+        if i == list.len(b) || b[i] == b'/' {
+            let seg = string.slice(path, start, i)
+            if seg == ".." {
+                return None
+            }
+            if !string.is_empty(seg) && seg != "." {
+                list.push(mut parts, clone(seg))
+            }
+            start = i + 1u64
+        }
+    }
+    if list.is_empty(parts) {
+        return Some(".")
+    }
+    let mut out = string.new()
+    for i in 0u64 .. list.len(parts) {
+        if i > 0u64 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    Some(take out)
+}
+
+pub fn package_key(name: String) -> String {
+    let b = string.as_bytes(name)
+    let mut at = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            at = i + 1
+        }
+    }
+    clone(string.slice(name, at, list.len(b)))
+}
+
+fn composition_path(file: String) -> Result[String, String] {
+    let Some(path) = normalize_path(file) else {
+        return Error("App path \(file) leaves the workspace")
+    }
+    if !string.ends_with(path, ".hirsel")
+        || string.contains(file, "\\")
+        || string.contains(file, "\0") {
+        return Error("invalid composition file \(file) in apps")
+    }
+    Ok(take path)
+}
+
+pub fn app_keys(doc: hdata.Document) -> Result[Map[String, String], String] {
+    let mut files: Map[String, String] = map.new()
+    let mut keys: Map[String, String] = map.new()
+    if let Some(rows) = hdata.field(doc, hdata.root(), "apps") ?=> |_| "duplicate apps" {
+        let n = hdata.node(doc, rows)
+        if n.kind != hdata.LIST {
+            return Error("expected a list of (file, key) pairs in apps")
+        }
+        for i in 0u32 .. n.count {
+            let item = hdata.child(doc, rows, i)
+            let pair = hdata.node(doc, item)
+            if pair.kind != hdata.TUPLE || pair.count != 2 {
+                return Error("expected (file, key) in apps")
+            }
+            let Some(file) = string_value(doc, hdata.child(doc, item, 0)) else {
+                return Error("expected a composition file in apps")
+            }
+            let path = composition_path(file)?
+            let Some(key) = string_value(doc, hdata.child(doc, item, 1)) else {
+                return Error("expected an App key for \(path)")
+            }
+            if string.is_empty(key) {
+                return Error("empty App key for \(path)")
+            }
+            if map.contains(files, path) {
+                return Error("duplicate App file \(path)")
+            }
+            if let Some(first) = map.get(keys, key) {
+                return Error("duplicate App key \(key) for \(first) and \(path)")
+            }
+            map.insert(mut keys, clone(key), clone(path))
+            map.insert(mut files, take path, take key)
+        }
+    }
+    if let Ok(pkg) = member_package(doc) {
+        if pkg != hdata.root() && hdata.field(doc, pkg, "apps") != Ok(None) {
+            return Error("declare apps on the workspace")
+        }
+        let package = match hdata.field(doc, pkg, "name") {
+            Ok(Some(node)) => string_value(doc, node),
+            Ok(None) | Error(_) => None,
+        }
+        if let Some(name) = package && !map.contains(files, "app.hirsel") {
+            let key = package_key(name)
+            if let Some(first) = map.get(keys, key) {
+                return Error("duplicate App key \(key) for \(first) and app.hirsel")
+            }
+            if !string.is_empty(key) {
+                map.insert(mut files, "app.hirsel", take key)
+            }
+        }
+    }
+    Ok(take files)
+}
+
+pub fn app_key(raw: Bytes, file: String) -> Result[String, String] {
+    let doc = hdata.read(clone(raw), hdata.limits()) ?=> |_| "invalid hirsel.hdata"
+    let files = app_keys(doc) ?=> |why| "hirsel.hdata: \(why)"
+    let path = composition_path(file)?
+    if let Some(key) = map.get(files, path) {
+        return Ok(clone(key))
+    }
+    let mut entries: List[String] = []
+    for (name, key) in files {
+        list.push(mut entries, "(\(lock.quote(name)), \(lock.quote(key)))")
+    }
+    list.push(mut entries, "(\(lock.quote(path)), \"my-app\")")
+    let mut line = "apps: ["
+    string.join(mut line, entries, ", ")
+    Error("no App key for \(path) in hirsel.hdata. Set this field in hirsel.hdata:\n    \(line)],")
+}
+
 pub fn some_value(doc: hdata.Document, id: hdata.NodeId) -> Option[hdata.NodeId] {
     let n = hdata.node(doc, id)
     if n.kind == hdata.CALL && n.count == 1u32 {
@@ -404,7 +531,7 @@ pub fn render_package(
             None => "",
         }
         let fval = hdata.child(doc, ch, 0u32)
-        if fname == "tests" || fname == "toolchain" || is_none(doc, fval) {
+        if fname == "tests" || fname == "apps" || fname == "toolchain" || is_none(doc, fval) {
             continue
         }
         if emitted > 0u64 {
@@ -540,6 +667,14 @@ pub fn portable_manifest(
     }
     string.push(mut out, ")")
     Ok(clone(string.as_bytes(out)))
+}
+
+/// An archive stores the selected composition under the root name, even if its package
+/// was pruned. Its declaration digest already includes the key separately.
+pub fn archive_manifest(normalized: Bytes, key: String) -> Bytes {
+    let mut out = clone(list.slice(normalized, 0, list.len(normalized) - 1))
+    list.append(mut out, string.as_bytes(", apps: [(\"app.hirsel\", \(lock.quote(key)))])"))
+    take out
 }
 
 fn push_file(mut files: List[String], doc: hdata.Document, row: hdata.NodeId) {

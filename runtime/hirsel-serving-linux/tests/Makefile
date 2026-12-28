@@ -741,13 +741,14 @@ sealed-start:
 	src=tools/tests/fixtures/operator-lifecycle
 	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred, out: Stdout,/; /runner.serve_checked(/i\    check_entries(early, late, login, out)?' "$$src/place.hirsel" > "$$root/main.hirsel"
 	cat $(HERE)/entries.hirsel >> "$$root/main.hirsel"
-	sed -e 's/536870912/1073741824/' \
+	sed -e 's/pkg_v1.Package(/pkg_v1.Package(apps: [("app.hirsel", "entries")],/' \
+	    -e 's/536870912/1073741824/' \
 	    -e 's/Stdin/Secret(parameter: "early", source: Sealed("before"), policy: "mac stdout_plain"), Secret(parameter: "late", source: Sealed("after"), policy: "mac"), Cred(parameter: "login", source: "sealed:account", policy: "kdf"), Stdout, Disclose("stdout_plain from vault")/' \
 	    "$$src/place.hdata" > "$$root/hirsel.hdata"
 	cd "$$root"
 	mkdir state config operator
 	export XDG_CONFIG_HOME=$$root/config XDG_STATE_HOME=$$root/operator
-	echo 'pub fn compose() -> app.App { let p = app.place("ledger", "."); app.new("entries", [app.host(p, app.Process), app.memory(p, 3221225472u64)]) }' > app.hirsel
+	echo 'pub fn compose() -> List[app.Decl] { let p = app.place("ledger", "."); [app.host(p, app.Process), app.memory(p, 3221225472u64)] }' > app.hirsel
 	"$$cli" lock . --offline
 	seal() { "$$cli" secret "$$@" --state state; }
 	seal init --recovery-recipient de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
@@ -822,12 +823,13 @@ certs:
 	"$$cli" build ca --frozen --dir . --grant Args --grant Stdout --grant Clock --grant Random \
 	    --grant 'Net=Listen 127.0.0.1/32 1-65535' -o ca/acme-ca
 	"$$cli" new app --place >/dev/null
+	sed -i 's/pkg_v1.Package(/pkg_v1.Package(apps: [("app.hirsel", "site")],/' app/hirsel.hdata
 	cat > app/app.hirsel <<-'END'
-	pub fn compose() -> app.App {
+	pub fn compose() -> List[app.Decl] {
 	    let place = app.place("site", ".")
-	    app.new("site", [app.host(place, app.Process), app.memory(place, 3221225472u64),
+	    [app.host(place, app.Process), app.memory(place, 3221225472u64),
 	        app.place_assets(place, "web", "web"),
-	        http.publish(http.site("www.test", place)), http.publish(http.site("*.wild.test", place))])
+	        http.publish(http.site("www.test", place)), http.publish(http.site("*.wild.test", place))]
 	}
 	END
 	"$$cli" lock app --offline

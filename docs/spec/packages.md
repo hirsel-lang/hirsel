@@ -386,6 +386,22 @@ operands are still relative to the current directory, except `vendor --output` (
 
 ## 4. Workspaces
 
+**App keys.** A top-level `pkg_v1.Package` or `pkg_v1.Workspace` may list
+composition files and their nonempty App keys in `apps`. For example,
+
+```text
+apps: [("app.hirsel", "notes"), ("ops/staging.hirsel", "staging")],
+```
+
+Paths are relative to the manifest. Each normalized file and each key may occur
+only once. Paths cannot escape the workspace or use symbolic links. An unlisted
+root `app.hirsel` takes the final component of the package name, including for
+a workspace with a `root_package`. That key is reserved even if another file
+is selected. A workspace without a root package must list every composition.
+Every other composition file also needs an entry. Renaming a file together with
+its entry or moving the project preserves the key. These entries are App
+metadata and do not enter package recipes or published package identities.
+
 A workspace manifest declares its members and may supply charge, dependencies and selections.
 
 **Members.** Each member is a directory relative to the root, under the section 1 path

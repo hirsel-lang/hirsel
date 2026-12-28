@@ -230,14 +230,14 @@ echo 'Front ready'
 "$h" new site --place
 cd site
 cat >app.hirsel <<'APP'
-pub fn compose() -> app.App {
+pub fn compose() -> List[app.Decl] {
     let place = app.place("app", ".")
-    app.new("app", [
+    [
         app.host(place, app.Process),
         app.memory(place, 3221225472u64),
         app.place_assets(place, "web", "web"),
         http.publish(http.site("front.local.test", place)),
-    ])
+    ]
 }
 APP
 deploy_site() {
