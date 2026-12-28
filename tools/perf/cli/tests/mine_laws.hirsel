@@ -908,14 +908,14 @@ fn table_pair(name: String, ns: u64) -> String {
     "\(table_row(name, "rust", 99, "a", false)),\(table_row(name, "hirsel", ns, "a", false))"
 }
 
-fn sparse_arm(name: String, engine: String, cycles: u64, instructions: u64, after: f64) -> String {
+fn sparse_arm(name: String, engine: String, cycles: u64, instructions: u64, others: f64) -> String {
     let c = "{\"name\":\"cycles_per_op\",\"value\":\(cycles),\"samples\":[\(cycles),\(cycles),\(cycles),\(cycles),\(cycles)]}"
     let i = "{\"name\":\"instructions_per_op\",\"value\":\(instructions),\"samples\":[\(instructions),\(instructions),\(instructions),\(instructions),\(instructions)]}"
-    "{\"row\":\"sparse/\(name)\",\"engine\":\"\(engine)\",\"workload_sha256\":\"a\",\"status\":\"ok\",\"load1\":0.25,\"load1_after\":\(after),\"metrics\":[\(c),\(i)]}"
+    "{\"row\":\"sparse/\(name)\",\"engine\":\"\(engine)\",\"workload_sha256\":\"a\",\"status\":\"ok\",\"others_cpu\":\(others),\"metrics\":[\(c),\(i)]}"
 }
 
-fn sparse_pair(name: String, cycles: u64, after: f64) -> String {
-    "\(sparse_arm(name, "rust", 100, 100, 0.3)),\(sparse_arm(name, "hirsel", cycles, 137, after))"
+fn sparse_pair(name: String, cycles: u64, others: f64) -> String {
+    "\(sparse_arm(name, "rust", 100, 100, 0.3)),\(sparse_arm(name, "hirsel", cycles, 137, others))"
 }
 
 fn profiled(
@@ -934,10 +934,12 @@ fn table_receipt(w: mine.manifest.Workload, rows: String) -> Result[commands.Min
     commands.portable_receipt(w, raw, "box", "cpu", 3, 41650, 1)
 }
 
-/// The runner reads the load beside each row, so a box that was busy only before or after the row
-/// does not decide whether its cycles count.
+/// The runner counts what other programs used during each row. The load average also counts the row
+/// itself, so it does not decide whether the cycles count.
 @test
-fn cycles_are_judged_by_the_load_around_the_row(root: Dir) -> Result[(), String] waits {
+fn cycles_are_judged_by_what_other_programs_used_during_the_row(
+    root: Dir,
+) -> Result[(), String] waits {
     let portfolio = mine.manifest.load_portfolio(root)?
     let w = workload(portfolio, "shared_table")
     for (
@@ -946,9 +948,14 @@ fn cycles_are_judged_by_the_load_around_the_row(root: Dir) -> Result[(), String]
         peak,
     ) in [
         ("", "", 41650u64),
-        (",\"load1\":0.2,\"load1_after\":0.4", ",\"load1\":0.3,\"load1_after\":0.9", 900u64),
-        (",\"load1\":0.2,\"load1_after\":0.4", ",\"load1\":0.3,\"load1_after\":2.5", 2500u64),
-        (",\"load1\":3.25,\"load1_after\":0.4", ",\"load1\":0.3,\"load1_after\":0.5", 3250u64),
+        (",\"others_cpu\":0.4", ",\"others_cpu\":0.9", 900u64),
+        (",\"others_cpu\":0.4", ",\"others_cpu\":2.5", 2500u64),
+        (",\"others_cpu\":3.25", ",\"others_cpu\":0.5", 3250u64),
+        (
+            ",\"load1\":0.2,\"load1_after\":31.5,\"others_cpu\":0.1",
+            ",\"load1\":31.5,\"load1_after\":44.0,\"others_cpu\":0.4",
+            400u64,
+        ),
     ] {
         let mut rows: List[String] = []
         for (engine, load) in [("rust", clone(peer)), ("hirsel", clone(own))] {
@@ -964,7 +971,7 @@ fn cycles_are_judged_by_the_load_around_the_row(root: Dir) -> Result[(), String]
         let Some(timing) = r.timing else {
             return Error("missing portable timing")
         }
-        assert(timing.load1_milli == peak)
+        assert(timing.others_milli == peak)
         assert((timing.cycles_qualification == commands.LoadContaminated) == (peak > 1000))
     }
     Ok(())
@@ -990,7 +997,7 @@ fn worst_clean_cycles_and_profiled_row_stay_distinct_in_both_reports(
             return Error("missing paired portable timing")
         }
         assert(
-            t.cycles_qualification == commands.Qualified && t.load1_milli == 300 && t.rounds == 5,
+            t.cycles_qualification == commands.Qualified && t.others_milli == 300 && t.rounds == 5,
         )
         assert(float.eq(t.median_cycle_ratio, 1.6) && float.eq(t.median_insn_ratio, 1.37))
         assert(list.len(r.findings) == 1 && string.contains(r.findings[0].site_id, profile))
@@ -1235,21 +1242,33 @@ fn only_clean_builds_beside_another_compiler_cover_the_compile_peer_axis(
 ) -> Result[(), String] waits {
     let portfolio = mine.manifest.load_portfolio(root)?
     // The no-op build against the base kit alone, with no profile.
-    let base = answered("compiler", "[2,3,-2,-3,1]")?
+    let mut base = answered("compiler", "[2,3,-2,-3,1]")?
+    base.timing = Some(commands.evaluate_interleaved_ab("compiler", 0, 0, [pair("a", "a")], 0.02))
     let alone = swept_matrix(base, portfolio)
     assert(status(alone, ExternalCompileTimePeer) == model.coverage.Unmeasured)
     let rounds = mine.compile_peer.ROUNDS
     for (
         output,
+        others,
         covered,
     ) in [
-        (builds(0, rounds), true),
-        (builds(3, rounds), false),
-        (builds(0, rounds - 1), false),
-        ("", false),
+        (builds(0, rounds), 300u64, true),
+        (builds(0, rounds), 1500u64, true),
+        (builds(3, rounds), 300u64, false),
+        (builds(0, rounds - 1), 300u64, false),
+        ("", 300u64, false),
     ] {
         let mut row = clone(base)
-        commands.compile_peers(output, mut row)
+        commands.compile_peers("\(output)\n@others\n\(others)\n", mut row)
+        let benches = commands.peer_benches([clone(row)], ["compiler"], [], NEW_KIT, row.recorded)
+        if covered && others <= 1000 {
+            let m = result.unwrap(clone(benches[0].found))
+            assert(float.eq(m.ratio, 40.0 / 210.0) && m.peer_name == "rustc 1.93.1")
+            assert(m.row == "speedtest/clean-build")
+            assert(model.bench.freshness(benches[0]) == model.bench.Fresh)
+        } else {
+            assert(result.is_err(benches[0].found))
+        }
         let m = swept_matrix(row, portfolio)
         for c in m.axes {
             if c.axis != ExternalCompileTimePeer {
@@ -1437,14 +1456,8 @@ fn http_sample(cycles: u64, insns: u64, coverage: String, atom_line: String, ts:
     "\(answer)\n@counts\n\(atom_line)\(cycles);;cpu_core/cycles/u;500000;\(coverage);;\n\(insns);;cpu_core/instructions/u;500000;100.00;;\n42;;cpu_core/branch-misses/u;500000;100.00;;\n@ts\n\(ts)\n"
 }
 
-fn abba_transcript(
-    rounds: u64,
-    load_before: u64,
-    load_after: u64,
-    coverage: String,
-    atom_line: String,
-) -> String {
-    let mut raw = "kit_new\nkit_base\nsrc_sha\n@load_before\n\(load_before)\n"
+fn abba_transcript(rounds: u64, others_milli: u64, coverage: String, atom_line: String) -> String {
+    let mut raw = "kit_new\nkit_base\nsrc_sha\n"
     for r in 0u64 .. rounds {
         let t0 = 1000u64 + r * 20u64
         let t1 = t0 + 10u64
@@ -1473,7 +1486,7 @@ fn abba_transcript(
         }
         string.push(mut raw, "\n@sample\n\(first)\n@sample\n\(second)")
     }
-    string.push(mut raw, "\n@load_after\n\(load_after)\n")
+    string.push(mut raw, "\n@others\n\(others_milli)\n")
     raw
 }
 
@@ -1493,12 +1506,11 @@ fn evidence_hardening_catches_load_spikes_pmu_contamination_and_unpaired_runs() 
     // 2. Clean 5-round ABBA hybrid P-core transcript with <not counted> cpu_atom qualifies.
     let clean = abba_transcript(
         5u64,
-        150u64,
         220u64,
         "100.00",
         "<not counted>;;cpu_atom/instructions/u;0;0.00;;\n",
     )
-    let (pairs, ok) = commands.evaluate_timed_transcript("http", clean, 5u64, 0u64, 0u64)?
+    let (pairs, ok) = commands.evaluate_timed_transcript("http", clean, 5u64, 0u64)?
     assert(list.len(pairs) == 5u64)
     for p in pairs {
         // Odd rounds were emitted BA and must demultiplex back to A=1000, B=800.
@@ -1506,69 +1518,51 @@ fn evidence_hardening_catches_load_spikes_pmu_contamination_and_unpaired_runs() 
         assert(p.a_instructions == 2000u64 && p.b_instructions == 1600u64)
     }
     assert(ok.cycles_qualification == commands.Qualified)
-    assert(ok.digests_matched && ok.insns_admitted && ok.load1_milli == 220u64)
+    assert(ok.digests_matched && ok.insns_admitted && ok.others_milli == 220u64)
     assert(float.eq(ok.median_cycle_ratio, 0.8) && float.eq(ok.relative_mad, 0.0))
 
-    // 3. Load spike BEFORE or AFTER measurement rejects cycle qualification as LoadContaminated.
-    let spiked_before = abba_transcript(
+    // 3. Other programs at work during the rounds reject the cycles as LoadContaminated.
+    let crowded = abba_transcript(
         5u64,
         1450u64,
-        200u64,
         "100.00",
         "<not counted>;;cpu_atom/instructions/u;0;0.00;;\n",
     )
-    let (
-        _,
-        before_res,
-    ) = commands.evaluate_timed_transcript("http", spiked_before, 5u64, 0u64, 0u64)?
-    assert(before_res.cycles_qualification == commands.LoadContaminated)
-    assert(before_res.load1_milli == 1450u64)
-
-    let spiked_after = abba_transcript(
-        5u64,
-        180u64,
-        1620u64,
-        "100.00",
-        "<not counted>;;cpu_atom/instructions/u;0;0.00;;\n",
-    )
-    let (_, after_res) = commands.evaluate_timed_transcript("http", spiked_after, 5u64, 0u64, 0u64)?
-    assert(after_res.cycles_qualification == commands.LoadContaminated)
-    assert(after_res.load1_milli == 1620u64)
+    let (_, crowded_res) = commands.evaluate_timed_transcript("http", crowded, 5u64, 0u64)?
+    assert(crowded_res.cycles_qualification == commands.LoadContaminated)
+    assert(crowded_res.others_milli == 1450u64)
 
     // 4. Hybrid cpu_atom E-core leak is refused during counter parsing.
     let atom_leaked = abba_transcript(
         5u64,
         100u64,
-        100u64,
         "100.00",
         "42;;cpu_atom/instructions/u;1000;100.00;;\n",
     )
-    assert(result.is_err(commands.evaluate_timed_transcript("http", atom_leaked, 5u64, 0u64, 0u64)))
+    assert(result.is_err(commands.evaluate_timed_transcript("http", atom_leaked, 5u64, 0u64)))
 
     // 5. Scaled / multiplexed PMU counter (< 100.00%) is refused during counter parsing.
     let multiplexed = abba_transcript(
         5u64,
         100u64,
-        100u64,
         "66.67",
         "<not counted>;;cpu_atom/instructions/u;0;0.00;;\n",
     )
-    assert(result.is_err(commands.evaluate_timed_transcript("http", multiplexed, 5u64, 0u64, 0u64)))
+    assert(result.is_err(commands.evaluate_timed_transcript("http", multiplexed, 5u64, 0u64)))
 
     // 6. Non-monotonic sample timestamp rollback is refused.
     let mut rolled_ts = string.new()
     string.push_replaced(mut rolled_ts, clean, "\n@ts\n1030\n", "\n@ts\n1005\n")
-    assert(result.is_err(commands.evaluate_timed_transcript("http", rolled_ts, 5u64, 0u64, 0u64)))
+    assert(result.is_err(commands.evaluate_timed_transcript("http", rolled_ts, 5u64, 0u64)))
 
     // 7. Unpaired / truncated transcript and out-of-order/missing round indices are refused.
     let truncated = abba_transcript(
         4u64,
         100u64,
-        100u64,
         "100.00",
         "<not counted>;;cpu_atom/instructions/u;0;0.00;;\n",
     )
-    assert(result.is_err(commands.evaluate_timed_transcript("http", truncated, 5u64, 0u64, 0u64)))
+    assert(result.is_err(commands.evaluate_timed_transcript("http", truncated, 5u64, 0u64)))
     let mut gapped = clone(pairs)
     gapped[2].round = 9u64
     let gap_res = commands.evaluate_interleaved_ab("http", 0u64, 100u64, gapped, 0.02)
@@ -1896,10 +1890,38 @@ fn builds_use_the_quietest_eligible_general_box_and_timings_use_pmu_hosts(
     map.put(mut loads, "box-1", 50)
     assert(commands.build_host("box-4", hosts, pmu, loads) == "box-1")
     let reserved = "box-1 110 run\nbox-3 101 draining\nbox-2 99 expired\n"
-    let plan = commands.mine_plan(root, None, "kit", ["jpeg"], Some(hosts), false, reserved, 100)?
+    let plan = commands.mine_plan(
+        root,
+        None,
+        "kit",
+        ["jpeg"],
+        Some(clone(hosts)),
+        false,
+        reserved,
+        100,
+    )?
     let eligible = view plan.fanout.available_hosts
     assert(commands.measurement_hosts(eligible, pmu, false) == ["box-4"])
     assert(commands.build_host("box-4", eligible, pmu, loads) == "box-2")
     assert(commands.build_host("box-4", ["box-4"], pmu, loads) == "box-4")
+    // The window of one row does not close its box to the next.
+    let window = "box-3 101 draining\nbox-4 110 \(mine.fanout.MINER)mine-1-jpeg draining\n"
+    let next = commands.mine_plan(
+        root,
+        None,
+        "kit",
+        ["jpeg"],
+        Some(clone(hosts)),
+        false,
+        window,
+        100,
+    )?
+    assert(next.fanout.available_hosts == ["box-1", "box-2", "box-4"])
+    // A box reserved since before the sweep may be a timing box; a known general box is not one.
+    let general: List[String] = ["box-1", "box-2"]
+    assert(commands.awaited_boxes(hosts, pmu, general, []) == pmu)
+    assert(commands.awaited_boxes(hosts, ["box-1", "box-3", "box-4"], hosts, pmu) == pmu)
+    assert(commands.awaited_boxes(hosts, ["box-3"], hosts, pmu) == [])
+    assert(commands.awaited_boxes(hosts, [], general, []) == [])
     Ok(())
 }

@@ -1,0 +1,124 @@
+// While a row is timed, `pick-box` keeps other work off its box. The timing boxes also carry offload
+// jobs, so a window covers one row and starts when the jobs already there have ended.
+
+const PICK_BOX: String = "pick-box"
+
+const PICK_BOX_SCRIPT: String = "/workspace/code/hirsel-briefs/tools/pick-box"
+
+const WINDOW_POLL_NS: u64 = 10000000000u64
+
+// How long a row waits for the windows of the rows before it.
+const WINDOW_WAIT_NS: u64 = 3600000000000u64
+
+// How long a reserved box may take to drain. The row is then timed as the box is, and its receipt
+// says what the other programs used.
+const DRAIN_NS: u64 = 600000000000u64
+
+const DRAINING_EXIT: u8 = 11
+
+fn window_owner(j: MineJob) -> String {
+    "\(mine.fanout.MINER)\(j.scratch)"
+}
+
+fn holder_of(env: RuntimeEnv, box: String) -> Result[Option[String], String] waits {
+    let text = need_text(env.briefs, "tools/pick-box.reserved", 1048576)
+        ?=> |_| "could not recheck host reservations"
+    for r in mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000) {
+        if r.host == box {
+            return Ok(Some(clone(r.reason)))
+        }
+    }
+    Ok(None)
+}
+
+/// Keeps new work off a timing box for one row, and waits for the work already there. It fails when
+/// the box belongs to someone else.
+fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
+    if !j.timing_box {
+        return Ok(())
+    }
+    let owner = window_owner(j)
+    let minutes = order.min(j.budget.limit_s / 60 + 1, 30)
+    let args: List[
+        String,
+    ] = [PICK_BOX_SCRIPT, "--drain-reserve", clone(j.box), "\(minutes)", clone(owner)]
+    let until = core.host.mono_ns(env.c) + WINDOW_WAIT_NS
+    let mut drained_by: Option[u64] = None
+    loop {
+        let ran = spawn_bounded(env, PICK_BOX, args, "", 60, 65536) ?=> |e| fail_text(e)
+        let now = core.host.mono_ns(env.c)
+        match ran.termination {
+            Exited(0) => return Ok(()),
+            Exited(code) if code == DRAINING_EXIT => {
+                let limit = option.unwrap_or(drained_by, now + DRAIN_NS)
+                drained_by = Some(limit)
+                if now >= limit {
+                    return Ok(())
+                }
+            },
+            Exited(_) | Signalled(..) => match holder_of(env, j.box)? {
+                Some(other) if !string.starts_with(other, mine.fanout.MINER) => {
+                    return Error("host reserved before measurement")
+                },
+                Some(_) | None if now >= until => {
+                    return Error(
+                        "no timing window: \(string.trim(string.lossy_utf8(ran.stderr.data)))",
+                    )
+                },
+                Some(_) | None => (),
+            },
+        }
+        std.clock.sleep_ns(env.c, WINDOW_POLL_NS)
+    }
+}
+
+/// `pick-box --release` drops the box's entry whoever wrote it, so only a window still held is.
+fn close_window(env: RuntimeEnv, j: MineJob) waits {
+    if j.timing_box && holder_of(env, j.box) == Ok(Some(window_owner(j))) {
+        let _ = spawn_bounded(
+            env,
+            PICK_BOX,
+            [PICK_BOX_SCRIPT, "--release", clone(j.box)],
+            "",
+            30,
+            65536,
+        )
+    }
+}
+
+// How long a sweep waits for a timing box that others hold. A reservation lasts at most 30 minutes.
+const QUIET_WAIT_NS: u64 = 2100000000000u64
+
+const QUIET_POLL_NS: u64 = 20000000000u64
+
+/// The reserved boxes worth a wait: timing boxes, and those that were reserved since before the
+/// sweep, which may be ones.
+pub fn awaited_boxes(
+    candidates: List[String],
+    reserved: List[String],
+    probed: List[String],
+    pmu_hosts: List[String],
+) -> List[String] {
+    let mut out: List[String] = []
+    for box in candidates {
+        if !list.contains(reserved, box) {
+            if list.contains(pmu_hosts, box) {
+                return []
+            }
+        } else if list.contains(pmu_hosts, box) || !list.contains(probed, box) {
+            list.push(mut out, clone(box))
+        }
+    }
+    out
+}
+
+/// Whether a saved receipt is worth another run on a timing box: its cycles were withheld for the
+/// load of a box that is not one.
+fn worth_a_quiet_run(row: MineReceipt, pmu_hosts: List[String]) -> bool {
+    match row.timing {
+        Some(
+            t,
+        ) => t.cycles_qualification == LoadContaminated && !list.contains(pmu_hosts, row.host),
+        None => false,
+    }
+}

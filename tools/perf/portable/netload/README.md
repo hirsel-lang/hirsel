@@ -12,9 +12,9 @@ port, and stops when the load ends. The load dies with the server, so neither ou
 The server is pinned to one CPU. The load moves to the others, away from that CPU and the one that
 shares its core. It counts total instructions and cycles, including kernel work, plus branch misses
 and cache misses for its control group on the server's CPU, from the first measured request to the
-last reply. User-only instructions and cycles are emitted as diagnostic fields. `server_ns` is how
-long the server ran there, in user space and in the kernel, without the time it waited for the CPU.
-Both servers are counted this way.
+last reply. A counter that shared its hardware with others fails the row, because its count is an
+estimate. `server_ns` is how long the server ran there, in user space and in the kernel, without the
+time it waited for the CPU. Both servers are counted this way.
 
 The counters need a control group that holds nothing but the sample. A row that records `peak_memory`
 gets one from the runner, so every row here records it. It includes the load's memory. Started by

@@ -94,9 +94,9 @@ static inline int finish_load(int fd) {
 /* The load's side. Only the server's work is measured: the counters of this control group on the one
  * processor the server is pinned to, which the load has left. Total instructions and cycles include
  * kernel work because syscall-heavy rows otherwise turn a small user wrapper into a false headline.
- * User-only instructions and cycles remain in the output as diagnostics. A program with the Exec
- * grant refuses counters on its own threads, and is not the load's parent. */
-static int events[4] = {-1, -1, -1, -1}, user_events[2] = {-1, -1}, server_cpu = -1;
+ * Four events fit the counters of every pool processor beside the NMI watchdog. A program with the
+ * Exec grant refuses counters on its own threads, and is not the load's parent. */
+static int events[4] = {-1, -1, -1, -1}, server_cpu = -1;
 static int perf_mode;
 static u64 wall_start, cpu_start;
 
@@ -175,27 +175,11 @@ static inline int open_perf_set(pid_t server, int cpu, int group, int cgroup) {
         events[i] = syscall(SYS_perf_event_open, &a, target, cpu, -1, flags);
         if (events[i] < 0) goto failed;
     }
-    for (int i = 0; i < 2; ++i) {
-        struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE,
-                                    .size = sizeof a,
-                                    .config = config[i],
-                                    .read_format = PERF_FORMAT_TOTAL_TIME_ENABLED |
-                                                   PERF_FORMAT_TOTAL_TIME_RUNNING,
-                                    .inherit = cgroup ? 0 : 1,
-                                    .exclude_kernel = 1,
-                                    .exclude_hv = 1};
-        user_events[i] = syscall(SYS_perf_event_open, &a, target, cpu, -1, flags);
-        if (user_events[i] < 0) goto failed;
-    }
     return 1;
 failed:
     for (int i = 0; i < 4; ++i) {
         if (events[i] >= 0) close(events[i]);
         events[i] = -1;
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (user_events[i] >= 0) close(user_events[i]);
-        user_events[i] = -1;
     }
     return 0;
 }
@@ -221,24 +205,23 @@ static inline void measure_start(void) {
 static inline u64 event_value(int fd) {
     u64 got[3];
     CHECK(read(fd, got, sizeof got) == sizeof got);
-    return got[1] == got[2] ? got[0] : 0;
+    if (got[1] != got[2]) {
+        fprintf(stderr, "a counter ran for %lu of %lu ns, so its count is not exact\n", got[2], got[1]);
+        exit(1);
+    }
+    return got[0];
 }
 
 static inline void measure_end(u64 ops, u64 bytes, u64 digest) {
     u64 wall = clock_ns(CLOCK_MONOTONIC) - wall_start;
     u64 cpu = clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu_start;
-    u64 total[4] = {0}, user_instructions = 0, user_cycles = 0;
+    u64 total[4] = {0};
     for (int i = 0; perf_mode && i < 4; ++i) {
         total[i] = event_value(events[i]);
     }
-    if (perf_mode) {
-        user_instructions = event_value(user_events[0]);
-        user_cycles = event_value(user_events[1]);
-    }
     printf("{\"ops\":%lu,\"bytes\":%lu,\"digest\":\"%016lx\",\"wall_ns\":%lu,\"server_ns\":%lu,"
-           "\"instructions\":%lu,\"cycles\":%lu,\"instructions_user\":%lu,\"cycles_user\":%lu,"
-           "\"branch_misses\":%lu,\"cache_misses\":%lu}\n",
-           ops, bytes, digest, wall, cpu, total[0], total[1], user_instructions, user_cycles, total[2], total[3]);
+           "\"instructions\":%lu,\"cycles\":%lu,\"branch_misses\":%lu,\"cache_misses\":%lu}\n",
+           ops, bytes, digest, wall, cpu, total[0], total[1], total[2], total[3]);
     CHECK(!fflush(stdout));
 }
 

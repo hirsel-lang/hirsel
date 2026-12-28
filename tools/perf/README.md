@@ -15,7 +15,7 @@ $HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
   --dir /path/to/briefs --grant Args --grant Stdout --grant Stderr \
   --grant Clock --grant Tasks \
   --grant 'Env=HOME' \
-  --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make' \
+  --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' \
   -o "$STAGE/bin/hirsel-perf"
 ```
 
@@ -36,10 +36,13 @@ prints `inactive`, move `exec.policy` and `bin/hirsel-perf` into `$INSTALL`.
 Start the miner from its installation directory with the approved policy.
 
 ```sh
-POLICY='--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make'
+POLICY='--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box'
 cd "$INSTALL"
-bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make' mine
+bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' mine
 ```
+
+The `pick-box` profile runs `/workspace/code/hirsel-briefs/tools/pick-box` with
+`--drain-reserve BOX MINUTES OWNER` or `--release BOX`. Its image is `/usr/bin/bash`.
 
 The command admits the canonical portfolio from `tools/perf/mine/portfolio.hdata`,
 stages portable workloads, dispatches measurements to the unreserved boxes in
@@ -122,8 +125,17 @@ between them, rechecking reservations and kit revisions. A single eligible host 
 A reservation or failed timing lock returns the affected row to the queue. A retry shares
 the row's original deadline. When no eligible host answers, the queue waits one second
 between probes and retries up to four times. Product rows run on general boxes.
-Cycles count when the load that the runner recorded
-before and after the row is at most 1. Only profiling and measurement hold
+
+Every other row waits up to 35 minutes for a PMU box that is reserved when no other PMU box is
+open. While a row is timed on a PMU box, the miner holds the box in `tools/pick-box.reserved` under
+an owner that starts with `hirsel-perf-mine:`, so no other work starts there. The hold covers one row
+and lasts at most 30 minutes. It starts after preparation, and the row waits up to 10 minutes for the
+work already on the box to end. A saved receipt whose cycles were withheld on another box is measured
+again when a PMU box is open.
+
+Cycles count when programs other than the row used at most 1 CPU, on average, while it ran. The
+load average does not serve here, because the row itself raises it. A box resolves the kit link
+once, so a kit refresh during a row does not change the row's kit. Only profiling and measurement hold
 `portable-run.lock`. A workload with
 `needs_idle_box` has its box to itself among the portable rows. A row may work for twice its
 `estimated_wall_s`, from 480 s up to an hour, and is then recorded as `timed out after 1200s` (its
@@ -150,12 +162,14 @@ evidence builds separately from clean warm no-ops.
 share, or its instruction share when no cycles were counted. The leverage sums, over the
 apps a vein is in, its cycle share there times `max(0, 1 - 1 / ratio)`, where `ratio` is how
 far Hirsel is behind that app's external peer. A run against the base kit is a regression
-check and never counts as a peer.
+check and never counts as a peer. A sweep compares two kits only when `--kit` and `--base` name
+different paths. Otherwise each classic row runs beside its external peer. The peer of `compiler`
+is the `rustc` or `cc` build of `speedtest` that Hirsel is furthest behind.
 
 The live portfolio lists paired cycle ratios by clean portable row. Its workload bench
 names the worst clean row. A function's gap and leverage use only the row that supplied
-its profile. A contaminated profile has no paired ratio. A classic suite takes its ratio from
-the newest live receipt for that suite, from the row of the case the miner profiles;
+its profile. A contaminated profile has no paired ratio. A classic suite that the miner has not
+run beside its peer takes its ratio from the newest live receipt for that suite, from the row of the case the miner profiles;
 `tools/perf/model/bench.hirsel` holds the map and the rule. A bench loses weight as it ages,
 when it measured another kit and when its receipt is unqualified. `VEINS.md` prints each one
 with its peer and `[fresh]`, `[stale]` or `[missing]`, and lists those to measure again
