@@ -338,7 +338,7 @@ Store binds this `u64` at open. Directory paced tours. Required from the Store o
 
 ## `store.scrub.round_history`
 
-Store binds this `u64` at open. Directory. Defaults to 64 recent rounds. Accepts zero through 64. The next recorded round trims the history and retains the last clean round separately. Zero still retains restart evidence. Use `hirsel store stats DIR` to see checked bytes, preads, bytes returned, last save and whether work is overdue. Missing or invalid history makes a scan due. For a block-level clone that preserves inode numbers and modification times, discard the advisory `SCRUB` file on the stopped copy before opening it. See [Store scrub](../core/programs/store/STORE-SPEC.md#1117-scrub).
+Store binds this `u64` at open. Directory. Defaults to 64 recent rounds. Zero disables retained rounds. Positive values above 64 are accepted, bounded by the scrub history file and allocation budgets. The next recorded round trims the history and retains the last clean round separately. Zero still retains restart evidence. Use `hirsel store stats DIR` to see checked bytes, preads, bytes returned, last save and whether work is overdue. Missing or invalid history makes a scan due. For a block-level clone that preserves inode numbers and modification times, discard the advisory `SCRUB` file on the stopped copy before opening it. See [Store scrub](../core/programs/store/STORE-SPEC.md#1117-scrub).
 
 <a id="store-scrub-repair-round-bytes"></a>
 
