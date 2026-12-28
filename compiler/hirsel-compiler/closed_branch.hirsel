@@ -4,7 +4,7 @@ type JoinKind: plain =
     VoidJoin
     | ScalarJoin(result: u32)
     | AggregateJoin(result: u32, row: u32, site: u32, octet: bool, lends: bool)
-    | SplitErrorJoin(parts: u32, output: u32, row: u32, site: u32)
+    | PartsJoin(parts: u32, held: u32, output: u32, row: u32, site: u32)
 
 type Join: plain {
     block: Option[u32],
@@ -25,10 +25,16 @@ fn join(
 ) -> Result[Join, Issue] {
     let t = c.types[int.widen(x.index)]
     let kind = if let Some(layout) = declared(c, ids, t) {
-        let parts = error_row(m, c, ids, w, x)
+        let parts = joined_row(m, c, ids, w, x)
         if parts != check.NONE {
-            let at = declared_slot(mut w, parts, layout.size)
-            SplitErrorJoin(parts: at, output: output, row: layout.row, site: x.index)
+            want_parts(m, c, mut w, x, parts)
+            PartsJoin(
+                parts: parts_slot(ids, mut w, parts, layout.size),
+                held: parts,
+                output: output,
+                row: layout.row,
+                site: x.index,
+            )
         } else if output == check.NONE && view_join(m, c, w, x, t) {
             ScalarJoin(result: pointer(mut w, layout.row))
         } else {
@@ -59,6 +65,17 @@ fn join(
     Ok(Join(block: None, kind: kind))
 }
 
+// Whether `x`, of type `t`, is wanted as the address of the original.
+fn wants_address(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    x: source.syntax.ExprId,
+    t: u32,
+) -> bool {
+    w.normal && holds_address_type(m, c, t) && w.view_expr == x.index
+}
+
 fn view_join(
     m: source.syntax.Module,
     c: check.Checked,
@@ -66,7 +83,7 @@ fn view_join(
     x: source.syntax.ExprId,
     t: u32,
 ) -> bool {
-    if !w.normal || !holds_address_type(m, c, t) || w.view_expr != x.index {
+    if !wants_address(m, c, w, x, t) {
         return false
     }
     if c.kind[int.widen(x.index)] == check.UNWRAP_OR {
@@ -181,7 +198,7 @@ fn leg(mut w: Writer, mut j: Join, v: u32) -> Result[(), Issue] {
             }
             jump_with(mut w, b, [value])
         },
-        SplitErrorJoin(site: site, ..) => return Error(Expression(site)),
+        PartsJoin(site: site, ..) => return Error(Expression(site)),
     }
     Ok(())
 }
@@ -201,7 +218,7 @@ fn resume(mut w: Writer, j: Join) -> u32 {
             bind_row(mut w.origins, v, result)
             v
         },
-        SplitErrorJoin(..) => return check.NONE,
+        PartsJoin(..) => return check.NONE,
     }
     start_with(mut w, b, [param])
     param
@@ -266,7 +283,13 @@ fn bind_parts(
             }
             return Ok(())
         }
-        bind(mut w, local, value)
+        let split = w.normal && split_parts(w, value) != None
+        let held = if split && !names_in_place(m, c, ids, w, local, None) {
+            settled_parts(m, c, ids, mut w, c.pat_ty[index], value, false)?
+        } else {
+            value
+        }
+        bind(mut w, local, held)
         return Ok(())
     }
     if kind == patterns.P_ALT {
@@ -324,58 +347,220 @@ fn pattern_fields(
     Ok(())
 }
 
-// Selection visits nested product fields even when their children only
-// bind names. Binding makes its own projections after proving the tag.
-fn immutable_root(
+// Whether nothing that `x` may lie in changes once `x` is read. A name for a part of `x` can then
+// stand for the part itself. Otherwise it needs a copy, since the name keeps the value it had.
+fn lies_still(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
     x: source.syntax.ExprId,
     depth: u32,
 ) -> bool {
+    let at: u64 = int.widen(x.index)
     if depth >= 32 {
         return false
     }
-    if let Moved(mode: md, operand: o, ..) = source.syntax.expr(m, x) {
-        return md == source.syntax.VIEW && immutable_root(m, c, ids, o, depth + 1)
+    if c.types[at] < ir.narrow(types.FIRST_COMPOSITE) {
+        return true
     }
-    if let Ascribe(value: v, ..) = source.syntax.expr(m, x) {
-        return immutable_root(m, c, ids, v, depth + 1)
+    if c.kind[at] == check.LOCAL {
+        return local_lies_still(m, c, ids, w, x, depth)
     }
-    if let Field(base: b, ..) | Index(base: b, ..) = source.syntax.expr(m, x) {
-        return immutable_root(m, c, ids, b, depth + 1)
-    }
-    let at: u64 = int.widen(x.index)
-    if c.kind[at] != check.LOCAL {
-        return false
-    }
-    let r = c.target[at]
-    if c.local_binding[int.widen(r)] == check.Mutable || ir.map_contains(ids.moved_locals, r) {
-        return false
-    }
-    if c.local_view[int.widen(r)] || ir.map_contains(ids.lent_locals, r) {
-        if let Some(src) = ir.map_get(ids.named, r) {
-            return immutable_root(m, c, ids, src, depth + 1)
+    if let Some(ends) = passed_on(m, x) {
+        for y in ends {
+            if !lies_still(m, c, ids, w, y, depth + 1) {
+                return false
+            }
         }
-        if let Some(src) = ir.map_get(ids.matched, r) {
-            return immutable_root(m, c, ids, src, depth + 1)
+        return true
+    }
+    if let Field(base: b, ..)
+        | Index(base: b, ..)
+        | Try(value: b, ..)
+        | TryMap(value: b, ..) = source.syntax.expr(m, x) {
+        return lies_still(m, c, ids, w, b, depth + 1)
+    }
+    let (Call(args: args, ..) | Tuple(items: args, ..)) = source.syntax.expr(m, x) else {
+        return false
+    }
+    let lenders = if c.kind[at] == check.FUNCTION {
+        if option.is_none(view_result_for_function(ids, c.target[at])) {
+            return false
+        }
+        Some(anchor_params(m, c.target[at]))
+    } else if views_first(c.kind[at]) {
+        Some([0u64])
+    } else if let Tuple(..) = source.syntax.expr(m, x) {
+        None
+    } else if c.kind[at] == check.VARIANT {
+        None
+    } else {
+        return false
+    }
+    for k in check.low(args) .. check.high(args) {
+        let lends = match lenders {
+            Some(ks) => list.contains(ks, k - check.low(args)),
+            None => true,
+        }
+        if lends && !lies_still(m, c, ids, w, m.args[k].value, depth + 1) {
+            return false
         }
     }
     true
 }
 
-fn pattern_view_place(m: source.syntax.Module, c: check.Checked, ids: Indices, local: u32) -> bool {
-    if !option.unwrap_or(ir.map_get(ids.lent_locals, local), false) {
+fn local_lies_still(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    depth: u32,
+) -> bool {
+    let r = c.target[int.widen(x.index)]
+    if ir.map_contains(ids.moved_locals, r) {
         return false
     }
-    let subj = match ir.map_get(ids.matched, local) {
+    let lent = c.local_view[int.widen(r)] || ir.map_contains(ids.lent_locals, r) || in_parts(c, x)
+    if c.local_binding[int.widen(r)] == check.Mutable {
+        return !lent && r >= w.base && !changes_from(m, c, w.body, r, x)
+    }
+    let made = if lent {
+        match ir.map_get(ids.named, r) {
+            Some(src) => Some(src),
+            None => ir.map_get(ids.matched, r),
+        }
+    } else {
+        None
+    }
+    match made {
+        Some(src) => lies_still(m, c, ids, w, src, depth + 1),
+        None => true,
+    }
+}
+
+// Whether `body` may write the local `r` after it reads `x`, in the same turn of a loop or a later
+// one. What a pattern, a loan or a closure can write is counted for all of its scope.
+fn changes_from(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: source.syntax.ExprId,
+    r: u32,
+    x: source.syntax.ExprId,
+) -> bool {
+    let nodes = check.written_nodes(m, body)
+    let mut writes: List[u32] = ir.empty_list()
+    let mut turns: List[(u32, u32, bool)] = ir.empty_list()
+    for s in nodes.stmts {
+        if let Assign(
+            target: a,
+            value: v,
+            ..,
+        ) = m.stmts[int.widen(s)] && native_root(m, c, a) == r {
+            ir.push(mut writes, v.index)
+        }
+    }
+    for e in nodes.exprs {
+        let y = source.syntax.ExprId(index: e)
+        match source.syntax.expr(m, y) {
+            Call(args: args, ..) => {
+                for k in check.low(args) .. check.high(args) {
+                    let arg = m.args[k]
+                    if (arg.mode == source.syntax.MUT || arg.mode == source.syntax.TAKE)
+                        && native_root(m, c, arg.value) == r {
+                        ir.push(mut writes, e)
+                    }
+                }
+            },
+            Moved(operand: v, mode: mode, ..) => {
+                if mode != source.syntax.VIEW && native_root(m, c, v) == r {
+                    return true
+                }
+            },
+            Match(subject: v, arms: arms, ..) => {
+                if native_root(m, c, v) == r && lower.native_arms_change(m, c, arms) {
+                    return true
+                }
+            },
+            For(iter: v, ..) => {
+                if native_root(m, c, v) == r {
+                    ir.push(mut writes, e)
+                }
+                ir.push(mut turns, (check.first_expression(m, y), e, false))
+            },
+            Loop(..) | While(..) => ir.push(mut turns, (check.first_expression(m, y), e, false)),
+            Closure(..) => ir.push(mut turns, (check.first_expression(m, y), e, true)),
+            source.syntax.Literal(..)
+                | source.syntax.Name(..)
+                | Unit(..)
+                | source.syntax.Unary(..)
+                | source.syntax.Binary(..)
+                | source.syntax.Field(..)
+                | source.syntax.Index(..)
+                | source.syntax.If(..)
+                | source.syntax.Block(..)
+                | source.syntax.Return(..)
+                | source.syntax.Interval(..)
+                | source.syntax.Break(..)
+                | source.syntax.Continue(..)
+                | source.syntax.Try(..)
+                | source.syntax.TryMap(..)
+                | source.syntax.Elements(..)
+                | source.syntax.Repeat(..)
+                | source.syntax.Format(..)
+                | source.syntax.Tuple(..)
+                | source.syntax.Ascribe(..)
+                | source.syntax.Explicit(..)
+                | source.syntax.Bound(..)
+                | source.syntax.StepBound(..)
+                | source.syntax.RegionBlock(..)
+                | source.syntax.SizeOf(..)
+                | source.syntax.Unset(..)
+                | source.syntax.Entered(..)
+                | source.syntax.Update(..) => {},
+        }
+    }
+    for at in writes {
+        if at >= x.index {
+            return true
+        }
+        for (first, last, closed) in turns {
+            if at >= first && at <= last && (closed || x.index >= first && x.index <= last) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Whether the pattern binding `local` can name its part of the matched value in place. A tuple
+// that is split where it is written lies nowhere, so only its `item` matters.
+fn names_in_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    local: u32,
+    item: Option[u32],
+) -> bool {
+    let made = match ir.map_get(ids.matched, local) {
         Some(x) => x,
         None => match ir.map_get(ids.named, local) {
             Some(x) => x,
             None => return false,
         },
     }
-    immutable_root(m, c, ids, subj, 0)
+    if let (Some(k), Tuple(items: items, ..)) = (item, source.syntax.expr(m, made)) {
+        return lies_still(m, c, ids, w, m.args[check.low(items) + int.widen(k)].value, 1)
+    }
+    lies_still(m, c, ids, w, made, 0)
+}
+
+// Whether the binding `p` is a view.
+fn binds_view(c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    c.pat_kind[at] == patterns.P_BIND && c.local_view[int.widen(c.pat_target[at])]
 }
 
 fn walk_fields(
@@ -439,6 +624,7 @@ fn walk_fields(
         if empty_type(ty) && c.pat_kind[at] != patterns.P_BIND {
             continue
         }
+        let mut away = false
         let v = if let Some(parts) = view tuple_parts {
             parts[int.widen(c.pat_field[k])]
         } else {
@@ -447,6 +633,7 @@ fn walk_fields(
             }
             let whole = payload_place(mut w, value, parent.row)
             let from = known_payload(w, value, whole)
+            away = place_holds_address(ids, w, from, arm, c.pat_field[k])
             // A mut binding without take lends the stored payload in place. When the matched
             // value is an owned temporary, transfer or share its drop guard so a later `take`
             // out of the mut binding clears cleanup instead of double-dropping the payload.
@@ -549,18 +736,21 @@ fn walk_fields(
             bind_parts(m, c, ids, mut w, part, v, site)?
             continue
         }
+        let parts = split_parts(w, v)
+        let item = if tuple_parts == None {
+            None
+        } else {
+            Some(c.pat_field[k])
+        }
+        let in_place = w.normal
+            && c.pat_kind[at] == patterns.P_BIND
+            && (parts != None || away || holds_address_type(m, c, ty))
+            && (binds_view(c, part) || names_in_place(m, c, ids, w, c.pat_target[at], item))
         let held = if let Some(layout) = inline_layout(c, ids, ty) {
             if c.pat_kind[at] == patterns.P_BIND
+                && parts == None
                 && !channel_end(c, ty)
-                && !(
-                    w.normal
-                        && option.is_none(tuple_parts)
-                        && (
-                            views_by_address(m, c, c.pat_ty[index], arm, c.pat_field[k], ty)
-                                || holds_address_type(m, c, ty)
-                                    && pattern_view_place(m, c, ids, c.pat_target[at])
-                        )
-                )
+                && !in_place
                 && (!w.normal || types.plain(m, c.tys, c.field_ty, ty)) {
                 snapshot(mut w, layout, v)
             } else {
@@ -987,6 +1177,8 @@ type PatternJoin: plain =
     BoundValue(param: u32)
     | BoundLoan(param: u32, row: u32)
     | BoundPlace(home: u32, row: u32)
+    | BoundAddress(param: u32)
+    | BoundParts(param: u32, parts: u32, held: u32, row: u32)
     | BoundOwner(home: u32, value: u32, outer: bool)
 
 fn pattern_join(
@@ -1012,6 +1204,11 @@ fn pattern_join(
             return Ok(BoundOwner(home: at, value: ptr, outer: false))
         }
         if !mutable {
+            if w.normal
+                && holds_address_type(m, c, t)
+                && (c.local_view[int.widen(key)] || names_in_place(m, c, ids, w, key, None)) {
+                return Ok(BoundAddress(param: pointer(mut w, layout.row)))
+            }
             let at = declared_slot(mut w, layout.row, layout.size)
             if !types.plain(m, c.tys, c.field_ty, t) {
                 ir.map_insert(mut w.homes, at, false)
@@ -1024,6 +1221,62 @@ fn pattern_join(
         return Ok(BoundLoan(param: pointer(mut w, row), row: row))
     }
     Ok(BoundValue(param: register(mut w, t)?))
+}
+
+// The row that holds the parts of what `p` binds to `key`, if that is a lent result. `held` is
+// the row of the matched value.
+fn bound_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    p: source.syntax.PatId,
+    value: u32,
+    held: Option[u32],
+    key: u32,
+) -> Option[u32] {
+    let at: u64 = int.widen(p.index)
+    let row = if let Some(parts) = split_parts(w, value) {
+        lent_place_row(ids, w, parts)
+    } else {
+        held
+    }
+    if c.pat_kind[at] == patterns.P_BIND {
+        return if c.pat_target[at] == key {
+            row
+        } else {
+            None
+        }
+    }
+    let arm = if c.pat_kind[at] == patterns.P_TAG {
+        c.pat_target[at]
+    } else {
+        0
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) | Alt(items: fs) => fs,
+        source.syntax.Wild(..)
+            | source.syntax.Bind(..)
+            | source.syntax.Scalar(..)
+            | source.syntax.ScalarRange(..) => return None,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        let part = m.pat_fields[k].pattern
+        let found = if c.pat_kind[at] == patterns.P_ALT {
+            bound_row(m, c, ids, w, part, value, row, key)
+        } else if let Some(parts) = map.get(w.tuple_subjects, value) {
+            bound_row(m, c, ids, w, part, parts[int.widen(c.pat_field[k])], None, key)
+        } else if let Some(whole) = row {
+            let inner = nested_row(ids, whole, arm, c.pat_field[k])
+            bound_row(m, c, ids, w, part, check.NONE, inner, key)
+        } else {
+            None
+        }
+        if found != None {
+            return found
+        }
+    }
+    None
 }
 
 fn bind_alternatives(
@@ -1054,11 +1307,19 @@ fn bind_alternatives(
             && pattern_takes_owner(m, c, ids, p)
             && option.is_some(row_for(w.move_guards, value))
     let mut bindings: List[(u32, PatternJoin)] = ir.empty_list()
-    let mut params: List[u32] = ir.empty_list()
     for key in keys {
-        let dest = pattern_join(m, c, ids, mut w, key, taking)?
-        if let BoundLoan(param: v, ..) | BoundValue(param: v) = dest {
-            ir.push(mut params, v)
+        let lent = if w.normal {
+            bound_row(m, c, ids, w, p, value, None, key)
+        } else {
+            None
+        }
+        let dest = match (lent, declared(c, ids, c.local_ty[int.widen(key)])) {
+            (Some(held), Some(layout)) => {
+                let parts = parts_slot(ids, mut w, held, layout.size)
+                let param = pointer(mut w, held)
+                BoundParts(param: param, parts: parts, held: held, row: layout.row)
+            },
+            (None, _) | (_, None) => pattern_join(m, c, ids, mut w, key, taking)?,
         }
         ir.push(mut bindings, (key, dest))
     }
@@ -1091,7 +1352,13 @@ fn bind_alternatives(
         for (key, dest) in bindings {
             let v = local(w, key)?
             match dest {
-                BoundValue(..) => ir.push(mut args, v),
+                BoundValue(..) | BoundAddress(..) => ir.push(mut args, v),
+                BoundParts(parts: parts, held: held, row: row, ..) => {
+                    let from = payload_place(mut w, v, row)
+                    let t = c.local_ty[int.widen(key)]
+                    copy_parts(m, c, ids, mut w, t, parts, from, None, 2)?
+                    ir.push(mut args, address_of(mut w, parts, held))
+                },
                 BoundLoan(row: row, ..) => ir.push(mut args, address_of(mut w, v, row)),
                 BoundPlace(home: at, row: row) => {
                     let from = declared_place(mut w, 1, v, row)
@@ -1111,10 +1378,25 @@ fn bind_alternatives(
     }
     emit_term(mut w, source.closed_ops.Unreachable)
     w.opening = opening
+    let mut params: List[u32] = ir.empty_list()
+    for (_, dest) in bindings {
+        if let BoundLoan(param: v, ..)
+            | BoundValue(param: v)
+            | BoundAddress(param: v)
+            | BoundParts(param: v, ..) = dest {
+            ir.push(mut params, v)
+        }
+    }
     start_with(mut w, matched, take params)
     for (key, dest) in bindings {
         let held = match dest {
-            BoundValue(param: v) => v,
+            BoundValue(param: v) | BoundAddress(param: v) => v,
+            BoundParts(param: v, held: held, row: row, ..) => {
+                let parts = declared_place(mut w, 1, v, held)
+                let t = c.local_ty[int.widen(key)]
+                let whole = joined_parts(m, c, ids, mut w, t, parts, check.NONE)?
+                address_of(mut w, whole, row)
+            },
             BoundLoan(param: v, row: row) => {
                 let t = c.local_ty[int.widen(key)]
                 if option.is_some(declared(c, ids, t)) {
@@ -1201,6 +1483,38 @@ fn tuple_arms_ok(m: source.syntax.Module, c: check.Checked, arms: source.syntax.
         }
     }
     true
+}
+
+// Whether the one arm of a `let` can name an item of the written tuple `x` in place. The tuple
+// needs no place then, which would hold a copy.
+fn splits_views(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+) -> bool {
+    let source.syntax.Tuple(..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    let p = m.arms[check.low(arms)].pattern
+    let TuplePattern(items: fs, ..) = source.syntax.pattern_of(m, p) else {
+        return false
+    }
+    if arms.len != 1 || !tuple_arm_ok(m, c, p) {
+        return false
+    }
+    for k in check.low(fs) .. check.high(fs) {
+        let part = m.pat_fields[k].pattern
+        let at: u64 = int.widen(part.index)
+        if c.pat_kind[at] == patterns.P_BIND
+            && holds_address_type(m, c, c.pat_ty[at])
+            && names_in_place(m, c, ids, w, c.pat_target[at], Some(c.pat_field[k])) {
+            return true
+        }
+    }
+    false
 }
 
 // Whether an arm binds a `mut` part of the subject, which writes through to the subject.
@@ -1325,6 +1639,25 @@ fn arm_value(
     held_at(c, ids, mut w, held, base, want, site)
 }
 
+// The value of the only arm of `x` that gives one, wanted as `x` is.
+fn arm_result(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+    output: u32,
+) -> Result[u32, Issue] {
+    let saved = w.view_expr
+    if saved == x.index {
+        w.view_expr = body.index
+    }
+    let v = only_value(m, c, ids, mut w, body, c.types[int.widen(x.index)], output)
+    w.view_expr = saved
+    v
+}
+
 fn match_value(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1374,7 +1707,8 @@ fn match_value(
         return scalar_match(m, c, ids, mut w, x, subject, arms, keyword != "match", output)
     }
     let named = names_whole(m, c, arms)
-    if case_count(m, c, t) == 0 && arms.len == 1 && (is_product || named) {
+    let shown_parts = w.normal && keyword == "let" && splits_views(m, c, ids, w, subject, arms)
+    if !shown_parts && case_count(m, c, t) == 0 && arms.len == 1 && (is_product || named) {
         let a = m.arms[check.low(arms)]
         if a.guard == None
             && c.pat_kind[int.widen(a.pattern.index)] != patterns.P_ALT
@@ -1422,7 +1756,7 @@ fn match_value(
             }
             let owners = ir.dup(list.slice(w.owned_text, held_at, list.len(w.owned_text)))
             open_arms(m, c, ids, mut w, x)?
-            let v = only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)?
+            let v = arm_result(m, c, ids, mut w, x, a.body, output)?
             if owned && keyword == "match" {
                 end_unread(m, c, ids, mut w, x, arms, check.high(arms), owners, false)
             }
@@ -1447,7 +1781,7 @@ fn match_value(
     let mut virtual_owners: List[u32] = ir.empty_list()
     if w.normal
         && !any_through
-        && keyword == "match"
+        && (keyword == "match" || shown_parts)
         && !owned_subject(m, c, ids, w, subject)
         && !owns_error(m, c, ids, w, subject)
         && tuple_arms_ok(m, c, arms) {
@@ -1468,7 +1802,17 @@ fn match_value(
                     part = own_error(mut w, check.NONE, part, item.index)?.0
                     ir.push(mut virtual_owners, part)
                 }
-                part = settled_whole(m, c, ids, mut w, part, c.types[int.widen(item.index)])
+                let item_ty = c.types[int.widen(item.index)]
+                part = settled_whole(m, c, ids, mut w, part, item_ty)
+                // An item keeps the value it had when a later one writes where it lies.
+                let root = native_root(m, c, item)
+                if root != check.NONE
+                    && types.plain(m, c.tys, c.field_ty, item_ty)
+                    && changes_from(m, c, subject, root, item) {
+                    if let Some(layout) = declared(c, ids, item_ty) {
+                        part = snapshot(mut w, layout, part)
+                    }
+                }
                 ir.push(mut parts, part)
             }
             ptr = 2147483648u32 + ir.narrow(map.len(w.tuple_subjects))
@@ -1501,12 +1845,12 @@ fn match_value(
     if keyword != "match" && !tested {
         end_temporaries(mut w, outside, check.NONE, None)
     }
-    if arms.len > 1 && end_at == first + 1 {
+    if (arms.len > 1 || virtual_tuple && shown_parts) && end_at == first + 1 {
         let a = m.arms[first]
         let arm_ty = c.pat_ty[int.widen(a.pattern.index)]
         let arm_ptr = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
         bind_parts(m, c, ids, mut w, a.pattern, arm_ptr, x.index)?
-        let v = only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)?
+        let v = arm_result(m, c, ids, mut w, x, a.body, output)?
         if keyword == "match" {
             end_unread(m, c, ids, mut w, x, arms, end_at, owners, !owned)
         }
@@ -1579,7 +1923,7 @@ fn match_value(
             }
             chosen_arm(m, c, ids, mut w, arm_ptr, layout_row, a.pattern, x.index, opens)?
         }
-        return only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)
+        return arm_result(m, c, ids, mut w, x, a.body, output)
     }
     // An `if let` releases a refused subject before its `else` runs, so each leg releases
     // the subject itself and none is left where they join.
@@ -1689,7 +2033,7 @@ fn match_value(
         } else if split {
             end_subject(mut w, outside, kept)?
         }
-        let dest = leg_output(j)
+        let dest = leg_output(w, j)
         let saved_view = w.view_expr
         if let ScalarJoin(..) = j.kind {
             w.view_expr = a.body.index
@@ -1935,13 +2279,17 @@ fn propagate(
     }
     if !w.terminated {
         let (want, output) = (w.result, w.output)
-        let result = wrap_payload(c, ids, mut w, want, out_tag, dest, mapped, output)?
+        let result = if returns_parts(w, output) {
+            give_case(m, c, ids, mut w, out_tag, dest, mapped)?
+        } else {
+            wrap_payload(c, ids, mut w, want, out_tag, dest, mapped, output)?
+        }
         return_value(m, c, ids, mut w, result, x.index, Some(out_tag))?
     }
     w.owned_text = take owners
     start(mut w, success, 0)
     if empty_type(ok) {
-        return get_field(c, ids, mut w, from, 1 - tag, 0, ok)
+        return Ok(check.NONE)
     }
     let viewed = c.kind[int.widen(x.index)] == check.UNWRAP_VIEW
     let copied = lent && !viewed && copies_payload(m, c, x)
@@ -2014,7 +2362,11 @@ fn unwrap_value(
                     | types.TupleOf(..)
                     | types.CallableOf(..) => (),
             }
-            declared_place(mut w, 1, raw, l.row)
+            if c.kind[i] == check.UNWRAP_VIEW {
+                payload_place(mut w, raw, l.row)
+            } else {
+                declared_place(mut w, 1, raw, l.row)
+            }
         },
         None | Some(..) => raw,
     }
@@ -2070,7 +2422,7 @@ fn unwrap_value(
             return Ok(address_of(mut w, dst, layout.row))
         }
     }
-    get_field(c, ids, mut w, from, arm, 0, t)
+    payload_value(m, c, ids, mut w, from, arm, 0, t)
 }
 
 // Raises the causes of the joined task that `error` holds, behind those already recorded.

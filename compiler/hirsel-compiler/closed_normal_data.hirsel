@@ -1233,34 +1233,113 @@ fn lends_success(
     }
 }
 
-// The `Result` of `row` with its success lent and its error owned.
-fn split_row(mut ids: Indices, mut splits: Map[u32, u32], row: u32) -> Result[u32, String] {
-    if let Some(id) = ir.map_get(splits, row) {
-        return Ok(ir.dup(id))
+// The types that the parts of a `Result` or tuple name where it is written, in order.
+fn written_parts(m: source.syntax.Module, written: source.syntax.TypeId) -> source.syntax.Range {
+    if let source.syntax.Named(args: r, ..)
+        | source.syntax.TupleType(items: r, ..) = m.types[int.widen(written.index)] {
+        r
+    } else {
+        source.syntax.Range(start: 0, len: 0)
     }
-    let Some(whole) = map.get(ids.data, LayoutRow(row)) else {
+}
+
+// The row in which a call lends the parts of its `Result` or tuple of type `ty`, or `None` if
+// the value can be lent whole. A part written as a view of what holds an array is the address of
+// the original, because a slice of the array would otherwise read a copy. With `lends`, the error
+// has an owner of its own.
+fn lent_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    mut made: Map[String, u32],
+    written: source.syntax.TypeId,
+    ty: u32,
+    lends: bool,
+) -> Result[Option[u32], String] {
+    let sum = if let types.ResultOf(..) = c.tys[int.widen(ty)] {
+        true
+    } else if let types.TupleOf(..) = c.tys[int.widen(ty)] {
+        false
+    } else {
+        return Ok(None)
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Ok(None)
+    }
+    let r = written_parts(m, written)
+    let mut held: List[Option[DataField]] = ir.empty_list()
+    let mut away = 0u32
+    let mut key = ir.int_text(layout.row)
+    for k in 0u32 .. r.len {
+        let item = m.type_args[check.low(r) + int.widen(k)]
+        let (arm, index) = if sum {
+            (k, 0u32)
+        } else {
+            (0u32, k)
+        }
+        let parts = layout_fields(m, c, ty, arm)
+        if int.widen(index) >= list.len(parts) {
+            return Ok(None)
+        }
+        let part = parts[int.widen(index)]
+        if check.direct_view(m, item) && holds_address_type(m, c, part) {
+            let Some(child) = declared(c, ids, part) else {
+                return Ok(None)
+            }
+            away += 1
+            ir.put_text(mut key, " at")
+            ir.push(
+                mut held,
+                Some(ViewEdge(DataEdge(lists: 0, item: PointerField(LayoutRow(child.row))))),
+            )
+        } else if let Some(row) = lent_row(m, c, mut ids, mut made, item, part, false)? {
+            away += option.unwrap_or(ir.map_get(ids.lent_rows, row), 0)
+            ir.put_text2(mut key, " in ", ir.int_text(row))
+            ir.push(mut held, Some(Edge(DataEdge(lists: 0, item: InlineField(LayoutRow(row))))))
+        } else {
+            ir.put_text(
+                mut key,
+                if check.mentions_view(m, item) {
+                    " view"
+                } else {
+                    " own"
+                },
+            )
+            ir.push(mut held, None)
+        }
+    }
+    if away == 0 && !lends {
+        return Ok(None)
+    }
+    if let Some(id) = map.get(made, key) {
+        return Ok(Some(ir.dup(id)))
+    }
+    let Some(whole) = map.get(ids.data, LayoutRow(layout.row)) else {
         return Error("missing result layout")
     }
     let mut cases: List[DataCase] = ir.empty_list()
-    for k in 0u64 .. list.len(whole.cases) {
+    for arm in 0u64 .. list.len(whole.cases) {
+        let case = view whole.cases[arm]
         let mut fields: List[(String, DataField)] = ir.empty_list()
-        for (name, field) in whole.cases[k].fields {
-            let part = match field {
-                Edge(x) if k == 0 => ViewEdge(ir.dup(x)),
-                closed.Edge(..)
-                    | closed.ViewEdge(..)
-                    | closed.RegionEdge(..)
-                    | closed.ColumnsField(..)
-                    | closed.MapField(..) => ir.dup(field),
+        for index in 0u64 .. list.len(case.fields) {
+            let next = arm + index
+            let (name, field) = view case.fields[index]
+            let views = check.mentions_view(m, m.type_args[check.low(r) + next])
+            let part = if let Some(other) = held[next] {
+                ir.dup(other)
+            } else if let (true, Edge(x)) = (views, field) {
+                ViewEdge(ir.dup(x))
+            } else {
+                ir.dup(field)
             }
             ir.push(mut fields, (ir.dup(name), part))
         }
-        ir.push(mut cases, DataCase(name: ir.dup(whole.cases[k].name), fields: take fields))
+        ir.push(mut cases, DataCase(name: ir.dup(case.name), fields: take fields))
     }
     let shape = DataShape(
         name: ir.cat3("Lent[", whole.name, "]"),
         cases: take cases,
-        variant: true,
+        variant: whole.variant,
         is_scoped: true,
         word: None,
         empty: false,
@@ -1269,11 +1348,12 @@ fn split_row(mut ids: Indices, mut splits: Map[u32, u32], row: u32) -> Result[u3
     )
     let id = add_row(mut ids, Plain)
     ir.map_insert(mut ids.data, LayoutRow(id), take shape)
-    if ir.map_contains(ids.shared.fallible, row) {
+    if ir.map_contains(ids.shared.fallible, layout.row) {
         set_fallible(mut ids, id, None)
     }
-    ir.map_insert(mut splits, row, id)
-    Ok(id)
+    ir.map_insert(mut ids.lent_rows, id, away)
+    ir.map_insert(mut made, take key, id)
+    Ok(Some(id))
 }
 
 fn declares_scoped(c: check.Checked, ids: Indices, t: u32) -> bool {
@@ -2076,7 +2156,7 @@ fn result_views(
     mut ids: Indices,
 ) -> Result[(), String] {
     let mut views: Map[(u32, bool), u32] = map.new()
-    let mut splits: Map[u32, u32] = map.new()
+    let mut made: Map[String, u32] = map.new()
     for i in 0u64 .. list.len(graph.members) {
         let f = int.widen::[u32, u64](graph.members[i])
         let def = view m.functions[f]
@@ -2218,9 +2298,10 @@ fn result_views(
             )
             continue
         }
-        let split = lends_success(m, c, ids, result, ty)
-        let row = if split {
-            split_row(mut ids, mut splits, layout.row)?
+        let lends = lends_success(m, c, ids, result, ty)
+        let parts = lent_row(m, c, mut ids, mut made, result, ty, lends)?
+        let row = if let Some(id) = parts {
+            id
         } else {
             // Only a result that is itself a view has storage that outlives the body.
             let shown = check.direct_view(m, result) && holds_address_type(m, c, ty)
@@ -2231,7 +2312,7 @@ fn result_views(
             ir.narrow::[u64, u32](i),
             ViewResult(
                 row: row,
-                delivery: if split {
+                delivery: if parts != None {
                     SplitResult
                 } else {
                     WrappedView

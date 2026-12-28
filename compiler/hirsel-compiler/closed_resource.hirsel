@@ -473,7 +473,7 @@ fn own_subject(
     Ok(value)
 }
 
-// The place that owns the error of the lent result `v`.
+// The place that holds the parts of the lent result `v`.
 fn split_parts(w: Writer, v: u32) -> Option[u32] {
     Some(ir.dup(row_for(w.split_results, row_for(w.origins, v)?)?))
 }
@@ -500,6 +500,128 @@ fn payload_place(mut w: Writer, v: u32, row: u32) -> u32 {
         Some(parts) => parts,
         None => declared_place(mut w, 1, v, row),
     }
+}
+
+// The place that holds the parts of the value at `at`, which is that place unless a lent result
+// lies there.
+fn parts_at(w: Writer, at: u32) -> u32 {
+    if !w.normal || map.is_empty(w.split_results) {
+        return at
+    }
+    if let Some(parts) = row_for(w.split_results, at) {
+        return parts
+    }
+    let spec = view w.addresses[int.widen(at)]
+    if spec.base_kind == 1 && list.is_empty(spec.steps) {
+        option.unwrap_or(split_parts(w, spec.base_id), at)
+    } else {
+        at
+    }
+}
+
+fn parts_slot(ids: Indices, mut w: Writer, row: u32, size: u64) -> u32 {
+    let away = option.unwrap_or(ir.map_get(ids.lent_rows, row), 0)
+    declared_slot(mut w, row, size + 8 * int.widen(away))
+}
+
+// The value whose parts lie at `parts`. Nothing reads it whole.
+fn parts_value(mut w: Writer, layout: Fixed, parts: u32) -> u32 {
+    let whole = declared_slot(mut w, layout.row, layout.size)
+    ir.map_insert(mut w.homes, whole, false)
+    ir.map_insert(mut w.split_results, whole, parts)
+    address_of(mut w, whole, layout.row)
+}
+
+// The row of `at` if it holds the parts of a lent result.
+fn lent_place_row(ids: Indices, w: Writer, at: u32) -> Option[u32] {
+    if map.is_empty(ids.lent_rows) || at == check.NONE {
+        return None
+    }
+    let row = row_for(w.core.address_rows, at)?
+    if ir.map_contains(ids.lent_rows, row) {
+        Some(row)
+    } else {
+        None
+    }
+}
+
+fn nested_row(ids: Indices, row: u32, arm: u32, index: u32) -> Option[u32] {
+    if map.is_empty(ids.lent_rows) {
+        return None
+    }
+    lent_part(ids, map.get(ids.data, LayoutRow(row))?, arm, index)
+}
+
+// Whether `row` only lends its part `index`.
+fn lends_part(ids: Indices, row: u32, arm: u32, index: u32) -> bool {
+    let Some(shape) = map.get(ids.data, LayoutRow(row)) else {
+        return false
+    }
+    if let Some(ViewEdge(_)) = shape_field(shape, arm, index) {
+        true
+    } else {
+        false
+    }
+}
+
+// Whether what `row` holds of a `t` owns anything.
+fn owned_parts(m: source.syntax.Module, c: check.Checked, ids: Indices, t: u32, row: u32) -> bool {
+    let cases = case_count(m, c, t)
+    for arm in 0u32
+        .. if cases == 0 {
+            1
+        } else {
+            cases
+        } {
+        let parts = layout_fields(m, c, t, arm)
+        for k in 0u32 .. ir.narrow(list.len(parts)) {
+            let part = parts[int.widen(k)]
+            if empty_type(part) || !owns(m, c, part) || lends_part(ids, row, arm, k) {
+                continue
+            }
+            match nested_row(ids, row, arm, k) {
+                Some(child) if !owned_parts(m, c, ids, part, child) => {},
+                None | Some(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+// Part `index` of the value at `base`, in a place of the type `t` that the part has.
+fn part_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let from = parts_at(w, base)
+    let at = field_place(c, ids, mut w, from, arm, index, t)?
+    if w.normal && lent_place_row(ids, w, at) != None {
+        return joined_parts(m, c, ids, mut w, t, at, check.NONE)
+    }
+    Ok(at)
+}
+
+fn payload_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    from: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    if empty_type(t) {
+        return Ok(check.NONE)
+    }
+    let at = part_place(m, c, ids, mut w, from, arm, index, t)?
+    placed_value(c, ids, mut w, at, t)
 }
 
 // Where the payload of `v`, whose case is known, is read. `at` holds the rest of it.
@@ -544,6 +666,7 @@ fn joined_parts(
         t,
         whole,
         parts,
+        None,
         if fresh {
             2u8
         } else {
@@ -555,6 +678,44 @@ fn joined_parts(
         ir.map_insert(mut w.split_results, whole, parts)
     }
     Ok(whole)
+}
+
+// The lent result `v` of type `t` with copies of what it views by address. The lender can change
+// while a name for the result, or for a part of it, keeps what it was. With `moves` the new parts
+// own what the parts of `v` did.
+fn settled_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    v: u32,
+    moves: bool,
+) -> Result[u32, Issue] {
+    let Some(from) = split_parts(w, v) else {
+        return Ok(v)
+    }
+    let (Some(layout), Some(row)) = (declared(c, ids, t), lent_place_row(ids, w, from)) else {
+        return Error(Layout(t))
+    }
+    let parts = parts_slot(ids, mut w, row, layout.size)
+    copy_parts(
+        m,
+        c,
+        ids,
+        mut w,
+        t,
+        parts,
+        from,
+        None,
+        if moves {
+            3u8
+        } else {
+            4u8
+        },
+    )?
+    let whole = joined_parts(m, c, ids, mut w, t, parts, check.NONE)?
+    Ok(address_of(mut w, whole, layout.row))
 }
 
 // Move the result `v` of the local `x`, which lends its success, with the error that `x` owned.
@@ -580,8 +741,8 @@ fn pass_error(
     if c.local_binding[int.widen(c.target[int.widen(x.index)])] != check.Immutable {
         return Error(Expression(x.index))
     }
-    let parts = declared_slot(mut w, row, layout.size)
-    copy_parts(m, c, ids, mut w, t, parts, from, 1)?
+    let parts = parts_slot(ids, mut w, row, layout.size)
+    copy_parts(m, c, ids, mut w, t, parts, from, None, 1)?
     let whole = joined_parts(m, c, ids, mut w, t, parts, output)?
     Ok(address_of(mut w, whole, layout.row))
 }
@@ -594,15 +755,102 @@ fn error_row(
     w: Writer,
     x: source.syntax.ExprId,
 ) -> u32 {
-    let is_result = if let types.ResultOf(..) = c.tys[int.widen(c.types[int.widen(x.index)])] {
+    if !w.normal || !in_parts(c, x) {
+        return check.NONE
+    }
+    option.unwrap_or(error_ends(m, c, ids, x), check.NONE)
+}
+
+fn in_parts(c: check.Checked, x: source.syntax.ExprId) -> bool {
+    if let types.ResultOf(..) | types.TupleOf(..) = c.tys[int.widen(c.types[int.widen(x.index)])] {
         true
     } else {
         false
     }
-    if !w.normal || !is_result {
+}
+
+// The row that holds the parts of what the branches of `x` give, or `NONE` if they give a whole.
+fn joined_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> u32 {
+    if !w.normal || !in_parts(c, x) {
         return check.NONE
     }
-    option.unwrap_or(error_ends(m, c, ids, x), check.NONE)
+    if let Some(row) = ir.map_get(w.parts_rows, x.index) {
+        return row
+    }
+    let row = error_row(m, c, ids, w, x)
+    if row != check.NONE {
+        return row
+    }
+    match address_end(m, c, ids, x) {
+        Some(at) if !owned_parts(m, c, ids, c.types[int.widen(x.index)], at) => at,
+        None | Some(_) => check.NONE,
+    }
+}
+
+// The row of a call whose value `x` may give and which holds a part by address.
+fn address_end(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> Option[u32] {
+    let i: u64 = int.widen(x.index)
+    if map.is_empty(ids.lent_rows) {
+        return None
+    }
+    if c.kind[i] == check.FUNCTION {
+        let row = view_result_for_function(ids, c.target[i])?.row
+        return if option.unwrap_or(ir.map_get(ids.lent_rows, row), 0) != 0 {
+            Some(row)
+        } else {
+            None
+        }
+    }
+    if c.kind[i] == check.LOCAL {
+        let key = c.target[i]
+        let made = ir.map_get(ids.named, key)?
+        return if c.types[int.widen(made.index)] == c.types[i] {
+            address_end(m, c, ids, made)
+        } else {
+            None
+        }
+    }
+    for y in passed_on(m, x)? {
+        if let Some(row) = address_end(m, c, ids, y) {
+            return Some(row)
+        }
+    }
+    None
+}
+
+// Build what `x` gives in parts of `row`.
+fn want_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    row: u32,
+) {
+    let ends = passed_on(m, x)
+    let made = if let Tuple(..) = source.syntax.expr(m, x) {
+        true
+    } else {
+        c.kind[int.widen(x.index)] == check.VARIANT
+    }
+    if made || ends != None {
+        ir.map_insert(mut w.parts_rows, x.index, row)
+    }
+    if let Some(ys) = ends {
+        for y in ys {
+            want_parts(m, c, mut w, y, row)
+        }
+    }
 }
 
 // The expressions whose value `x` gives unchanged, or `None` if it makes its own.
@@ -691,10 +939,7 @@ fn error_ends(
     let ends: List[source.syntax.ExprId] = match source.syntax.expr(m, x) {
         Call(..) if c.kind[i] == check.FUNCTION => {
             let vr = view_result_for_function(ids, c.target[i])?
-            let types.ResultOf(err: e, ..) = c.tys[int.widen(c.types[i])] else {
-                return None
-            }
-            return if vr.delivery == SplitResult && owns(m, c, e) {
+            return if vr.delivery == SplitResult && owned_parts(m, c, ids, c.types[i], vr.row) {
                 Some(vr.row)
             } else {
                 None
@@ -747,16 +992,17 @@ fn error_ends(
     Some(row)
 }
 
-// Where a branch of `j` builds its value. One whose error the join owns keeps its own place.
-fn leg_output(j: Join) -> u32 {
+// Where a branch of `j` builds its value. One in parts keeps its own place, unless it returns.
+fn leg_output(w: Writer, j: Join) -> u32 {
     match j.kind {
         AggregateJoin(result: result, ..) => result,
-        VoidJoin | ScalarJoin(..) | SplitErrorJoin(..) => check.NONE,
+        PartsJoin(output: output, ..) if returns_parts(w, output) => output,
+        VoidJoin | ScalarJoin(..) | PartsJoin(..) => check.NONE,
     }
 }
 
-// End the branch `x` of `j` with its value `v`. A branch that makes one case of the lent result
-// that the function gives returns it there, while it is known which case that is.
+// End the branch `x` of `j` with its value `v`. A branch of the lent result that the function
+// gives returns it there, while it is known what the parts view.
 fn end_branch(
     m: source.syntax.Module,
     c: check.Checked,
@@ -767,10 +1013,8 @@ fn end_branch(
     v: u32,
 ) -> Result[(), Issue] {
     if !w.terminated && w.split_output != check.NONE {
-        if let AggregateJoin(result: result, site: site, ..) = j.kind {
-            if result == w.output && known_case(m, c, source.syntax.ExprId(index: site)) == None {
-                return return_value(m, c, ids, mut w, v, x.index, known_case(m, c, x))
-            }
+        if let PartsJoin(output: output, ..) = j.kind && output == w.output {
+            return return_value(m, c, ids, mut w, v, x.index, known_case(m, c, x))
         }
     }
     give_leg(m, c, ids, mut w, mut j, x, v)
@@ -787,7 +1031,7 @@ fn give_leg(
     v: u32,
 ) -> Result[(), Issue] {
     match j.kind {
-        SplitErrorJoin(parts: parts, row: row, site: site, ..) => {
+        PartsJoin(parts: parts, held: held, row: row, site: site, ..) => {
             if w.terminated {
                 return Ok(())
             }
@@ -800,17 +1044,10 @@ fn give_leg(
                 },
             }
             let from = payload_place(mut w, v, row)
-            copy_known(
-                m,
-                c,
-                ids,
-                mut w,
-                c.types[int.widen(site)],
-                parts,
-                from,
-                known_case(m, c, x),
-            )?
-            jump(mut w, b)
+            let t = c.types[int.widen(site)]
+            copy_parts(m, c, ids, mut w, t, parts, from, known_case(m, c, x), 1)?
+            let at = address_of(mut w, parts, held)
+            jump_with(mut w, b, [at])
             Ok(())
         },
         VoidJoin | ScalarJoin(..) | AggregateJoin(..) => leg(mut w, mut j, v),
@@ -826,11 +1063,15 @@ fn joined(
     j: Join,
 ) -> Result[u32, Issue] {
     match j.kind {
-        SplitErrorJoin(parts: parts, output: out, row: row, site: site) => {
+        // Admission sees what every branch lends only where they meet, so the parts are read
+        // through the address that each branch passes.
+        PartsJoin(held: held, output: out, row: row, site: site, ..) => {
             let Some(b) = j.block else {
                 return Ok(check.NONE)
             }
-            start(mut w, b, 0)
+            let v = pointer(mut w, held)
+            start_with(mut w, b, [v])
+            let parts = declared_place(mut w, 1, v, held)
             let whole = joined_parts(m, c, ids, mut w, c.types[int.widen(site)], parts, out)?
             Ok(address_of(mut w, whole, row))
         },
@@ -1013,7 +1254,7 @@ fn leave_bound(
         let Some(parts) = split_parts(w, v) else {
             return Error(Expression(x.index))
         }
-        copy_parts(m, c, ids, mut w, inner, at, parts, 1)?
+        copy_parts(m, c, ids, mut w, inner, at, parts, None, 1)?
         set_flag(mut w, flag, 1)?
         release_leaving(mut w, mark, check.NONE, None)
         return Ok(())
@@ -1028,29 +1269,9 @@ fn leave_bound(
     Ok(())
 }
 
-// Move the parts of a `Result` of type `t`. A `case` that it is known to hold needs no test.
-fn copy_known(
-    m: source.syntax.Module,
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    t: u32,
-    dst: u32,
-    src: u32,
-    case: Option[u32],
-) -> Result[(), Issue] {
-    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(t)] else {
-        return Error(Layout(t))
-    }
-    match case {
-        Some(0) => copy_case(m, c, ids, mut w, dst, src, 0, ok, 1),
-        Some(_) => copy_case(m, c, ids, mut w, dst, src, 1, err, 1),
-        None => copy_parts(m, c, ids, mut w, t, dst, src, 1),
-    }
-}
-
-// Copy a `Result` of type `t` part by part. The success stays lent; `mode` says
-// whether the error moves (1) or is lent too (2).
+// Copy a `Result` or tuple of type `t` part by part. A `case` that it is known to hold needs no
+// test. What a row views stays lent; `mode` says whether the rest moves (1) or is lent too (2).
+// Mode 3 moves and mode 4 lends the rest, and both copy what the parts view by address.
 fn copy_parts(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1059,10 +1280,17 @@ fn copy_parts(
     t: u32,
     dst: u32,
     src: u32,
+    case: Option[u32],
     mode: u8,
 ) -> Result[(), Issue] {
-    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(t)] else {
-        return Error(Layout(t))
+    if dst == src {
+        return Ok(())
+    }
+    if let types.TupleOf(..) = c.tys[int.widen(t)] {
+        return copy_case(m, c, ids, mut w, t, dst, src, 0, mode)
+    }
+    if let Some(arm) = case {
+        return copy_case(m, c, ids, mut w, t, dst, src, arm, mode)
     }
     let tag = selector(mut w, src)?
     let error = literal(mut w, types.U32, 1)?
@@ -1071,9 +1299,9 @@ fn copy_parts(
     let no = block(mut w)
     let yes = block(mut w)
     split(mut w, failed, no, yes)
-    for (arm, at, field) in [(0u32, yes, ok), (1u32, no, err)] {
+    for (arm, at) in [(0u32, yes), (1u32, no)] {
         start(mut w, at, 0)
-        copy_case(m, c, ids, mut w, dst, src, arm, field, mode)?
+        copy_case(m, c, ids, mut w, t, dst, src, arm, mode)?
         jump(mut w, after)
     }
     start(mut w, after, 0)
@@ -1115,39 +1343,144 @@ fn wrap_payload(
     Ok(address_of(mut w, dst, layout.row))
 }
 
-// Copy case `arm` of a result, which `src` is known to hold.
+// Build case `tag` of the lent result that the function gives, in the caller's place.
+fn give_case(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    tag: u32,
+    field: u32,
+    part: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, w.result) else {
+        return Error(Layout(w.result))
+    }
+    let dst = w.split_output
+    emit_inst(mut w, source.closed_ops.TagWrite(dst, tag))
+    if !empty_type(field) {
+        put_part(m, c, ids, mut w, dst, tag, 0, field, part)?
+    }
+    Ok(parts_value(mut w, layout, dst))
+}
+
+// Write the value `v` of type `t` into part `index` of `to`.
+fn put_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    to: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+    v: u32,
+) -> Result[(), Issue] {
+    let Some(child) = declared(c, ids, t) else {
+        let at = field_place(c, ids, mut w, to, arm, index, t)?
+        write(mut w, at, v)
+        return Ok(())
+    }
+    if place_holds_address(ids, w, to, arm, index) {
+        return store_address(c, ids, mut w, to, arm, index, t, v)
+    }
+    let at = field_place(c, ids, mut w, to, arm, index, t)?
+    if w.normal && lent_place_row(ids, w, at) != None {
+        let from = payload_place(mut w, v, child.row)
+        return copy_parts(m, c, ids, mut w, t, at, from, None, 1)
+    }
+    let from = declared_place(mut w, 1, v, child.row)
+    transfer(mut w, at, from)
+    Ok(())
+}
+
+// Whether the value at `at` holds the address of what its part `index` views.
+fn place_holds_address(ids: Indices, w: Writer, at: u32, arm: u32, index: u32) -> bool {
+    if !w.normal {
+        return false
+    }
+    match row_for(w.core.address_rows, at) {
+        Some(row) => held_by_address(ids, row, arm, index),
+        None => false,
+    }
+}
+
+// Copy case `arm` of a `t`, which `src` is known to hold.
 fn copy_case(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
+    t: u32,
     dst: u32,
     src: u32,
     arm: u32,
-    field: u32,
     mode: u8,
 ) -> Result[(), Issue] {
-    let part = if empty_type(field) || option.is_some(declared(c, ids, field)) {
-        check.NONE
-    } else {
-        get_field(c, ids, mut w, src, arm, 0, field)?
+    let parts = layout_fields(m, c, t, arm)
+    let mut words: List[u32] = ir.empty_list()
+    for k in 0u32 .. ir.narrow(list.len(parts)) {
+        let part = parts[int.widen(k)]
+        ir.push(
+            mut words,
+            if empty_type(part) || option.is_some(declared(c, ids, part)) {
+                check.NONE
+            } else {
+                get_field(c, ids, mut w, src, arm, k, part)?
+            },
+        )
     }
-    emit_inst(mut w, source.closed_ops.TagWrite(dst, arm))
-    if empty_type(field) {
-        return Ok(())
+    if let types.ResultOf(..) = c.tys[int.widen(t)] {
+        emit_inst(mut w, source.closed_ops.TagWrite(dst, arm))
     }
-    let to = field_place(c, ids, mut w, dst, arm, 0, field)?
-    if part != check.NONE {
-        write(mut w, to, part)
-        return Ok(())
-    }
-    let from = field_place(c, ids, mut w, src, arm, 0, field)?
-    if arm == 0 || mode == 2 {
-        lend(m, c, ids, mut w, to, from, field)
-    } else {
-        emit_inst(mut w, source.closed_ops.Copy(to, from, source.closed_ops.CopyWhole, mode, false))
+    for k in 0u32 .. ir.narrow(list.len(parts)) {
+        let part = parts[int.widen(k)]
+        if empty_type(part) {
+            continue
+        }
+        let word = words[int.widen(k)]
+        if word != check.NONE {
+            let to = field_place(c, ids, mut w, dst, arm, k, part)?
+            write(mut w, to, word)
+            continue
+        }
+        let Some(layout) = declared(c, ids, part) else {
+            return Error(Layout(part))
+        }
+        let from = field_place(c, ids, mut w, src, arm, k, part)?
+        if place_holds_address(ids, w, dst, arm, k) {
+            let mut v = address_of(mut w, from, layout.row)
+            if mode > 2 {
+                v = snapshot(mut w, layout, v)
+            }
+            store_address(c, ids, mut w, dst, arm, k, part, v)?
+            continue
+        }
+        let to = field_place(c, ids, mut w, dst, arm, k, part)?
+        if lent_place_row(ids, w, to) != None || lent_place_row(ids, w, from) != None {
+            copy_parts(m, c, ids, mut w, part, to, from, None, mode)?
+        } else if place_holds_address(ids, w, src, arm, k) && !owns(m, c, part) {
+            duplicate(mut w, to, from)
+        } else if mode == 2
+            || mode == 4
+            || place_lends(ids, w, dst, arm, k)
+            || place_lends(ids, w, src, arm, k) {
+            lend(m, c, ids, mut w, to, from, part)
+        } else {
+            emit_inst(
+                mut w,
+                source.closed_ops.Copy(to, from, source.closed_ops.CopyWhole, 1, false),
+            )
+        }
     }
     Ok(())
+}
+
+fn place_lends(ids: Indices, w: Writer, at: u32, arm: u32, index: u32) -> bool {
+    match lent_place_row(ids, w, at) {
+        Some(row) => lends_part(ids, row, arm, index),
+        None => false,
+    }
 }
 
 // The case of the result that `x` gives, if every branch makes the same one.

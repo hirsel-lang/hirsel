@@ -1003,6 +1003,7 @@ fn field_place(
     // A variant field must carry its discriminant, including case zero.
     let mut variant = true
     let mut away = false
+    let mut nested: Option[u32] = None
     if w.compact {
         let Some(row) = row_for(w.core.address_rows, base) else {
             return Error(Layout(t))
@@ -1033,6 +1034,7 @@ fn field_place(
             }
             variant = shape.variant
             away = holds_address(shape, arm, index)
+            nested = lent_part(ids, shape, arm, index)
         }
     }
     ir.push(
@@ -1052,10 +1054,11 @@ fn field_place(
     } else {
         inline_layout(c, ids, t)
     }
+    let row = option.unwrap_or(nested, option.unwrap_or(layout_row(inner), check.NONE))
     let held = if is_lane(t) {
         scalar_slot(word_tag(w.reference, t)?)
-    } else if let Some(layout) = inner {
-        source.closed_ops.LayoutSlot(layout.row)
+    } else if row != check.NONE {
+        source.closed_ops.LayoutSlot(row)
     } else if let Some(desc) = code_row(ids, t) {
         pointer_slot(intern_row(mut w, desc))
     } else if let Some(vt) = vector_tag(c, t) {
@@ -1067,26 +1070,75 @@ fn field_place(
     if let Some(own) = home {
         ir.map_insert(mut w.homes, dst, own)
     }
-    if let Some(layout) = inner {
+    if away
+        && kind == 2
+        && (lent_place_row(ids, w, base) != None || w.normal && in_frame(w, base)) {
+        ir.map_insert(mut w.lent_items, dst, ())
+    }
+    if row != check.NONE {
         if w.normal {
-            bind_item(c, mut w, t, dst, layout.row)
+            bind_item(c, mut w, t, dst, row)
         } else if w.compact {
-            bind_row(mut w.core.address_rows, dst, layout.row)
+            bind_row(mut w.core.address_rows, dst, row)
         }
     }
     Ok(dst)
 }
 
-// Whether `shape` holds the address of what its field `index` views.
-fn holds_address(shape: DataShape, arm: u32, index: u32) -> bool {
-    if !shape.is_scoped || int.widen(arm) >= list.len(shape.cases) {
+// Whether `at` is reached through the address of what one of the function's own slots holds.
+fn in_frame(w: Writer, at: u32) -> bool {
+    let spec = view w.addresses[int.widen(at)]
+    if spec.base_kind != 1 {
         return false
+    }
+    match row_for(w.origins, spec.base_id) {
+        Some(from) => !ir.map_contains(w.lent_items, from) && home_slot(w, from) != None,
+        None => false,
+    }
+}
+
+fn layout_row(layout: Option[Fixed]) -> Option[u32] {
+    match layout {
+        Some(l) => Some(l.row),
+        None => None,
+    }
+}
+
+// How `shape` holds its field `index`.
+fn shape_field(shape: DataShape, arm: u32, index: u32) -> Option[DataField] {
+    if int.widen(arm) >= list.len(shape.cases) {
+        return None
     }
     let fields = view shape.cases[int.widen(arm)].fields
     if int.widen(index) >= list.len(fields) {
+        return None
+    }
+    Some(ir.dup(fields[int.widen(index)].1))
+}
+
+// The row of the parts that field `index` of `shape` lends, if it is a lent result.
+fn lent_part(ids: Indices, shape: DataShape, arm: u32, index: u32) -> Option[u32] {
+    if map.is_empty(ids.lent_rows) || !shape.is_scoped {
+        return None
+    }
+    let Some(
+        Edge(DataEdge(item: InlineField(LayoutRow(row)), ..)),
+    ) = shape_field(shape, arm, index) else {
+        return None
+    }
+    if ir.map_contains(ids.lent_rows, row) {
+        Some(row)
+    } else {
+        None
+    }
+}
+
+// Whether `shape` holds the address of what its field `index` views.
+fn holds_address(shape: DataShape, arm: u32, index: u32) -> bool {
+    if !shape.is_scoped {
         return false
     }
-    if let ViewEdge(DataEdge(item: PointerField(row), ..)) = fields[int.widen(index)].1 {
+    if let Some(ViewEdge(DataEdge(item: PointerField(row), ..))) = shape_field(shape, arm, index) {
         row != Synthetic(RegionToken)
     } else {
         false
@@ -1144,6 +1196,16 @@ fn get_field(
         return Ok(check.NONE)
     }
     let at = field_place(c, ids, mut w, base, arm, index, t)?
+    placed_value(c, ids, mut w, at, t)
+}
+
+fn placed_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    t: u32,
+) -> Result[u32, Issue] {
     if let Some(layout) = inline_layout(c, ids, t) {
         return Ok(address_of(mut w, at, layout.row))
     }
@@ -1287,6 +1349,9 @@ fn borrowed_field(
     }
     if option.is_some(map.get(w.view_places, output)) {
         return true
+    }
+    if let Some(row) = lent_place_row(ids, w, output) {
+        return lends_part(ids, row, arm, index)
     }
     let paired = if let types.OptionViewOf(tuple_views: pair, ..) = c.tys[int.widen(t)] {
         pair
@@ -1770,7 +1835,17 @@ fn construct_fields(
             may_leave(m, c, args)
                 || output == w.output && c.kind[i] == check.VARIANT && returns_inside(m, x)
         )
-    let to = if output == check.NONE || leaves {
+    let lent = if w.normal {
+        ir.map_get(w.parts_rows, x.index)
+    } else {
+        None
+    }
+    let built = option.unwrap_or(lent, layout.row)
+    let to = if lent != None && !leaves && returns_parts(w, output) {
+        w.split_output
+    } else if let Some(row) = lent {
+        parts_slot(ids, mut w, row, layout.size)
+    } else if output == check.NONE || leaves {
         declared_slot(mut w, layout.row, layout.size)
     } else {
         output
@@ -1803,12 +1878,22 @@ fn construct_fields(
         } else {
             declared(c, ids, ty)
         }
-        if held_by_address(ids, layout.row, arm, index) {
+        if let Some(row) = nested_row(ids, built, arm, index) {
+            want_parts(m, c, mut w, arg, row)
+            let v = callable_as(m, c, ids, mut w, arg, ty, check.NONE)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            put_part(m, c, ids, mut w, to, arm, index, ty, v)?
+        } else if held_by_address(ids, built, arm, index) {
             let v = viewed_operand(m, c, ids, mut w, arg, t, arm, index, ty)?
             if w.terminated {
                 return Ok(check.NONE)
             }
             store_address(c, ids, mut w, to, arm, index, ty, v)?
+            if lent != None {
+                ir.map_insert(mut w.lent_words, (to, arm, index), v)
+            }
         } else if let Some(child) = inline {
             let at = field_place(c, ids, mut w, to, arm, index, ty)?
             // What holds views and owns nothing is built in its place, or copied whole into it.
@@ -1895,6 +1980,9 @@ fn construct_fields(
         if view_part(m, c, t, arm, index) || !owns(m, c, ty) {
             lend_part(mut w, before)
         }
+    }
+    if lent != None {
+        return Ok(parts_value(mut w, layout, to))
     }
     Ok(address_of(mut w, to, layout.row))
 }
