@@ -24,6 +24,11 @@ index order by a scoped callback. It reserves all output space before calling
 capacity admits nothing. Use a `:016x` field to write a `u64` with sixteen
 lowercase digits, including leading zeros.
 
+`hex.append(mut out, input)` appends the lowercase digits of every byte in
+`input`. It reserves the complete two-byte-per-input length before its first
+write, so a `Capacity` refusal leaves `out` unchanged. The operation handles
+empty input and a nonempty output prefix.
+
 ## Owned values and strings
 
 `encode(input)` and `encode_upper(input)` return lowercase and uppercase

@@ -124,13 +124,23 @@ returns `f` still open (or `Error((e, f))` on an unlock failure), ending `l` onc
 pub fn host.mkstemp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
 pub fn file.create_temp(d: Dir, mut name: String) -> Result[HostFile, IoError] waits
 pub type ReplaceError = NotReplaced(IoError) | Unsynced(IoError)
+pub type ReplaceSync = NoSync | FileOnly | FileAndDir
+pub fn file.replace_with(
+    d: Dir,
+    name: String,
+    data: Bytes,
+    sync: ReplaceSync,
+) -> Result[(), failure.Failure[ReplaceError]] waits
 pub fn file.replace(d: Dir, name: String, data: Bytes) -> Result[(), failure.Failure[ReplaceError]] waits
 ```
 
-`file.replace(d, name, data)` makes the file `name` in `d` hold exactly `data`, so that a
-reader or a host crash sees either the old contents or the new ones, never a mix. This is
-the write-to-temp, sync, rename, sync-directory sequence that every program writing a
-config, state or cache file otherwise hand-rolls, often without one of the two syncs.
+`file.replace_with` makes the replacement atomic to readers in every mode. `NoSync` writes the
+temporary file and renames it without a sync. `FileOnly` syncs the temporary file before the
+rename. `FileAndDir` also syncs the directory after the rename. `NoSync` can leave the new name
+with missing or partial contents after a crash or power cut. `FileOnly` can bring back the old
+file. `FileAndDir` gives the old-or-new complete-file result across the two sync barriers.
+`Unsynced` can only report a failed directory sync. `file.replace` is the same operation with
+`FileAndDir`.
 
 ```hirsel
 let state_dir = std.dir.narrow(d, "state")?                   // once, at startup
@@ -154,7 +164,7 @@ with which the name is not one valid component gives `Denied`, and on an error n
 created or appended. A Unix host creates the file with mode 0600, whatever the umask. It is not removed automatically. `file.create_temp` is the std name, as
 `dir.create_temp` is for `mkdtemp`.
 
-**The sequence.** `replace` does, in order:
+**The sequence.** `replace_with` does, in order:
 
 1. Refuse before issue, with `NotReplaced(Denied)` and no host effect, a `name` that is not
    a valid path of exactly one component (`path.is_valid` and no `/`).
@@ -163,13 +173,14 @@ created or appended. A Unix host creates the file with mode 0600, whatever the u
    itself, even when the target is absent and the suffix is predictable. The native host
    appends 32 hex digits, for a 45-byte name. The same capacity covers every allowed
    provider suffix.
-3. `host.write` all of `data`, then `host.sync` the file, then `host.close` it.
+3. `host.write` all of `data`, then `host.sync` the file for `FileOnly` or `FileAndDir`, then
+   `host.close` it.
 4. `host.rename(d, tmp, name)`.
-5. `host.sync_dir(d)`.
+5. `host.sync_dir(d)` for `FileAndDir`.
 
 The error is a `std.failure.Failure` whose `primary` is the
 `ReplaceError`. A failure in steps 2 to 4 returns `NotReplaced(e)` with effect `Unchanged`.
-Before it returns, `replace` removes the temp file (`host.remove`) if step 2 created it. If
+Before it returns, `replace_with` removes the temp file (`host.remove`) if step 2 created it. If
 that removal fails, the failure's `cleanup` records step `remove temp`, the temp file's
 name as the resource and the removal's error as the reason. `name` still holds its old
 contents, or is still absent. A failure in step 5 returns `Unsynced(e)` with effect
@@ -196,11 +207,11 @@ passes through from the host primitive that failed:
   [cancellation point](../../../docs/spec/tasks.md#conc-7-cancellation-points) at
   issue) stops `replace` without its removal step. Cleanup closes the temp file,
   and the file stays in `d` under a `.hirsel-tmp-` name. `name` is unchanged.
-- A cancellation observed at the delivery of step 4 or at step 5 leaves `name` holding
-  the new contents for readers, with durability unknown, as `Unsynced`.
-- A host crash before step 5 completes leaves `name` holding the old contents or the new
-  ones, each complete, because the data was synced before the rename. It may also leave
-  one `.hirsel-tmp-` file. Nothing removes stale temp files automatically (Open, below).
+- A cancellation observed at the delivery of step 4 leaves `name` holding the new contents
+  for readers. A cancellation at step 5 is `Unsynced`.
+- A host crash before the selected barriers complete has the mode-specific results above. It
+  may also leave one `.hirsel-tmp-` file. Nothing removes stale temp files automatically (Open,
+  below).
 
 The [`save_draft` package](https://github.com/hirsel-lang/hirsel/blob/main/core/programs/save_draft)
 is a runnable example. Its editor keeps the latest edit until a save succeeds and tells

@@ -44,6 +44,130 @@ fn assert_file_bytes(dir: Dir, want: Bytes) waits {
     assert(got == want)
 }
 
+fn assert_named_file_bytes(dir: Dir, name: String, want: Bytes) waits {
+    let mut got: Bytes = list.new()
+    result.unwrap(std.file.read(dir, mut got, name))
+    assert(got == want)
+}
+
+fn prepare_replace_disk(
+    tasks: Tasks,
+    clock: Clock,
+    take plan: std.sim.world.Plan,
+) -> (Dir, Task[std.sim.fs.Fs], Receiver[std.sim.world.Receipt]) {
+    let (d, take server, events) = fault_mount(tasks, clock, take plan)
+    let mut old = result.unwrap(host.open(d, "target", Durable))
+    result.unwrap(host.write(mut old, b"old"))
+    result.unwrap(host.sync(mut old))
+    result.unwrap(host.close(take old))
+    result.unwrap(host.sync_dir(d))
+    (d, take server, take events)
+}
+
+fn replace_directory_barrier(tasks: Tasks, sync: std.file.ReplaceSync) -> bool waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(17)
+    // Setup uses sites 0..4. FileAndDir's directory barrier is site 10.
+    std.sim.world.script(mut plan, 10, Eio)
+    let (d, take server, take events) = prepare_replace_disk(tasks, clock, take plan)
+    let outcome = std.file.replace_with(d, "target", b"new", sync)
+    let passed = match sync {
+        std.file.NoSync | std.file.FileOnly => result.is_ok(outcome),
+        std.file.FileAndDir => {
+            match outcome {
+                Error(f) => match f.primary {
+                    std.file.Unsynced(Other(code)) => f.effect == Committed && code == 5,
+                    std.file.NotReplaced(
+                        NotFound | Denied | Exists | Closed | NoSpace | Other(_),
+                    ) => false,
+                },
+                Ok(()) => false,
+            }
+        },
+    }
+    if let std.file.FileAndDir = sync {
+        let event = result.unwrap(channel.try_receive(events))
+        if event.op != "sync_dir" {
+            return false
+        }
+    }
+    drop(take d)
+    let _ = std.task.value(take server)
+    drop(take hand)
+    passed
+}
+
+@test
+fn replace_with_sync_modes_issue_only_their_barriers(tasks: Tasks) -> Result[(), ()] waits {
+    assert(replace_directory_barrier(tasks, std.file.NoSync))
+    assert(replace_directory_barrier(tasks, std.file.FileOnly))
+    assert(replace_directory_barrier(tasks, std.file.FileAndDir))
+    Ok(())
+}
+
+fn replace_file_barrier_receipt(tasks: Tasks, sync: std.file.ReplaceSync) -> bool waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(19)
+    // Setup uses sites 0..4. FileOnly and FileAndDir sync the file at site 7.
+    std.sim.world.script(mut plan, 7, Eio)
+    let (d, take server, take events) = prepare_replace_disk(tasks, clock, take plan)
+    let outcome = std.file.replace_with(d, "target", b"new", sync)
+    let event = result.unwrap(channel.try_receive(events))
+    let want = match sync {
+        std.file.NoSync => "close",
+        std.file.FileOnly | std.file.FileAndDir => "sync",
+    }
+    let kept = match outcome {
+        Error(f) => match f.primary {
+            std.file.NotReplaced(Other(code)) => {
+                let good = event.op == want && f.effect == Unchanged && code == 5
+                if good {
+                    assert_named_file_bytes(d, "target", b"old")
+                }
+                good
+            },
+            std.file.NotReplaced(NotFound | Denied | Exists | Closed | NoSpace)
+                | std.file.Unsynced(
+                    Other(_) | NotFound | Denied | Exists | Closed | NoSpace,
+                ) => false,
+        },
+        Ok(()) => false,
+    }
+    drop(take d)
+    let _ = std.task.value(take server)
+    drop(take hand)
+    kept
+}
+
+@test
+fn replace_with_file_sync_is_distinct_from_no_sync(tasks: Tasks) -> Result[(), ()] waits {
+    assert(replace_file_barrier_receipt(tasks, std.file.NoSync))
+    assert(replace_file_barrier_receipt(tasks, std.file.FileOnly))
+    assert(replace_file_barrier_receipt(tasks, std.file.FileAndDir))
+    Ok(())
+}
+
+@test
+fn replace_with_failed_write_keeps_old_file(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(23)
+    // Setup uses sites 0..4 and the temporary write is site 6.
+    std.sim.world.script(mut plan, 6, Eio)
+    let (d, take server, _events) = prepare_replace_disk(tasks, clock, take plan)
+    let Error(f) = std.file.replace_with(d, "target", b"new", std.file.NoSync) else {
+        fail("failed write was accepted")
+    }
+    let std.file.NotReplaced(Other(code)) = f.primary else {
+        fail("failed write lost its cause")
+    }
+    assert(f.effect == Unchanged && code == 5)
+    assert_named_file_bytes(d, "target", b"old")
+    drop(take d)
+    let _ = std.task.value(take server)
+    drop(take hand)
+    Ok(())
+}
+
 fn writeback_cut(tasks: Tasks, rewrite: bool) waits {
     let (clock, take hand) = provide.clock(0, 0)
     let (dir, port) = provide.dir(bytes 65536)
