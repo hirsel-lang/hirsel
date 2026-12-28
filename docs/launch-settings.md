@@ -84,6 +84,22 @@ Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000
 
 Makes an idle Place eligible for passivation. Pending durable wake obligations still govern wakeup.
 
+<a id="host-guest-max-ms"></a>
+
+## `host.guest_max_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 300000 milliseconds.
+
+Bounds the lifetime of a new guest grant for a browser or a hosted reader.
+
+<a id="host-browser-handoff-ms"></a>
+
+## `host.browser_handoff_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 30000 milliseconds.
+
+A browser sign-in code expires after this interval or when its grant expires, whichever comes first. Redeeming a code consumes it.
+
 <a id="host-operator-admission-ms"></a>
 
 ## `host.operator.admission_ms`

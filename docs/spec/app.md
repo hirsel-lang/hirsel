@@ -565,7 +565,8 @@ owns invitation redemption, recovery and delivery to that recipient.
 The host checks the owner, installation, revision, member, birth,
 activation, serving generation, projection, offer key, interface and
 callable identity before it returns `AppGuestHandoffAnswer(guest, url, code)`. The requested
-exclusive Unix millisecond expiry must be in the next five minutes.
+exclusive Unix millisecond expiry must be in the future and at most
+`host.guest_max_ms` milliseconds away.
 `guest.until_ms` is that expiry.
 The host also enforces elapsed time on its monotonic clock.
 
@@ -573,7 +574,8 @@ Use `platform.browser.guest_handoff(selection, publication, origin,
 recipient, until_ms, now_ms, exchange)`. Keep the returned `AppGuest`
 handle with the issuer. Give the recipient only the `Handoff` form, over
 the approved channel. POST `code` from that exact Origin to
-`https://<authority>/hirsel/handoff` within 30 seconds and before expiry.
+`https://<authority>/hirsel/handoff` before `host.browser_handoff_ms` milliseconds
+elapse and before the grant expires.
 The code is a one-use bearer value. Front commits the usual host-only
 cookie for protected asset GET and HEAD requests. A supplied guest
 Origin must match the initiating Origin. The browser needs no
@@ -587,7 +589,7 @@ For a hosted member without a child site, call
 after redeeming the invitation. Its `AppGuestReaderAsk(selection, recipient,
 until_ms)` returns `AppGuestReaderAnswer(guest)` only for a checked Query
 on a direct member of the owner's installation. It issues no code or
-cookie and cannot select a published child. The five-minute limit applies.
+cookie and cannot select a published child. The same `host.guest_max_ms` limit applies.
 
 Authenticate the recipient before each read or subscription and look up
 its retained handle.
