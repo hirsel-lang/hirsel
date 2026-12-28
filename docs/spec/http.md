@@ -1055,7 +1055,8 @@ Dial under the pool's reservation and the ask's deadline. Try up to `ADDRESSES` 
 resolver order, and use the origin host as the HTTPS name. `Limits.family = Some(IPv4)` or
 `Some(IPv6)` filters every direct dial to that family. A numeric host of the other family
 returns `NoAddress` before a socket is opened. A name with no selected-family address also
-returns `NoAddress`. The same choice filters the proxy address when a route is used, and is
+returns `NoAddress`. With a family chosen, `localhost` is that family's loopback address and
+isn't looked up. The same choice filters the proxy address when a route is used, and is
 applied again for every redirect. `PoolSettings` does not override this caller-owned choice.
 Every client handle from one pool carries the same choice, so an idle connection cannot have
 the other family. Resolver output is capped at `ADDRESSES` before filtering, so a response
