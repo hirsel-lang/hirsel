@@ -50,12 +50,8 @@ fn placement_capacity(
         }
         (count, c.founder_net, c.founder_cores)
     } else {
-        if !reachable(hub, m.node) {
-            return Error(TargetUnhealthy)
-        }
-        let Some(seen) = fresh_witness(c, hub, m.node) else {
-            return Error(TargetUnhealthy)
-        }
+        check_reachable(hub, m.node)?
+        let seen = require_fresh_witness(c, hub, m.node)?
         (seen.metadata_bytes, seen.net, seen.cores)
     }
     if !cores_fit(c, m.node, offered, cores) {
@@ -108,9 +104,11 @@ fn pinned_target(
         map.insert(mut eligible, target, true)
         let v = score_view_prefer(c, member, Process, None, free)
         let now = host_links.boot_now(hub)
-        if !fleet_kernel.placement.domains_fit(evidence, [v], eligible, now)
-            || !fleet_kernel.placement.feasible(evidence, target, eligible, now) {
-            return Error(TargetUnhealthy)
+        if !fleet_kernel.placement.domains_fit(evidence, [v], eligible, now) {
+            return Error(HostUnhealthy(member.node, "failure domain check"))
+        }
+        if !fleet_kernel.placement.feasible(evidence, target, eligible, now) {
+            return Error(HostUnhealthy(member.node, "survival feasibility check"))
         }
     }
     Ok((member.node, incarnation))
@@ -162,6 +160,7 @@ fn placement_target(
     let mut saw_net_allowance = false
     let mut saw_target_full = false
     let mut saw_net_capability = false
+    let mut saw_unhealthy: Option[(u64, String)] = None
     let mut fewest: Option[u64] = None
     for m in host_links.member_rows(hub) {
         if Some(m.node) == leaving {
@@ -187,6 +186,11 @@ fn placement_target(
             },
             Error(NetCapability) => {
                 saw_net_capability = true
+            },
+            Error(HostUnhealthy(node, check)) => {
+                if option.is_none(saw_unhealthy) {
+                    saw_unhealthy = Some((node, clone(check)))
+                }
             },
             Error(SlotsShort(missing)) => match fewest {
                 Some(least) if least <= missing => (),
@@ -228,6 +232,8 @@ fn placement_target(
         TargetFull
     } else if saw_net_capability {
         NetCapability
+    } else if let Some((node, take check)) = take saw_unhealthy {
+        HostUnhealthy(node, take check)
     } else {
         TargetFull
     }
@@ -620,7 +626,7 @@ fn placement_commit(
     let prepared: Result[PlacementEdit, MoveError] = match take input {
         Some(PlacementInput(plan: take plan, ..)) => {
             if !current_tenures(c, db, plan.policy)? {
-                Error(TargetUnhealthy)
+                Error(HostUnhealthy(c.me, "placement tenure check"))
             } else {
                 plan_placement(mut c, mut d, mut db, hub, command, Some(take plan), identity)
             }
@@ -671,6 +677,17 @@ fn placement_commit(
                 candidates: take candidates,
                 outcome: take outcome,
             )))
+        }
+    }
+    if let Error(reason) = view verdict {
+        if is_temporary_placement_refusal(clone(reason)) {
+            return Ok(Placed(
+                ticket: None,
+                place: command.place,
+                edit: None,
+                verdict: take verdict,
+                want: None,
+            ))
         }
     }
     let receipt = PlacementReceipt(command: clone(command), verdict: clone(verdict))
@@ -923,12 +940,45 @@ pub fn round_close[R](
     Ok(take out)
 }
 
+fn is_temporary_placement_refusal(e: MoveError) -> bool noalloc {
+    match e {
+        TargetNotServing
+            | TargetUnhealthy
+            | HostUnhealthy(..)
+            | Busy
+            | DisruptionFrozen
+            | NoHead
+            | UpgradeOpen
+            | PlacesBehind(..)
+            | PlacesTooLarge
+            | NotPrepared => true,
+        Storage
+            | UnknownPlace
+            | TargetFull
+            | MoveSetting(..)
+            | GroupName
+            | PlacementConflict
+            | InvalidRequest
+            | AffinityIncompatible
+            | AffinitySplit
+            | CoreAllowance
+            | NetAllowance
+            | NetCapability
+            | RecordMissing
+            | SlotsShort(..)
+            | StartMissing(..) => false,
+    }
+}
+
 fn placement_result(verdict: Result[(u64, u64), MoveError]) -> platform.operator.PlacementResult {
     let result: platform.operator.PlacementResult = match verdict {
         Ok((node, incarnation)) => PlacementAccepted(node, incarnation),
         Error(UnknownPlace) => PlacementDenied(InvalidClass, "UnknownPlace"),
         Error(TargetNotServing) => PlacementDenied(BusyClass, "TargetNotServing"),
         Error(TargetUnhealthy) => PlacementDenied(BusyClass, "TargetUnhealthy"),
+        Error(
+            HostUnhealthy(node, check),
+        ) => PlacementDenied(BusyClass, "TargetUnhealthy: host \(node:d) failed \(check)"),
         Error(TargetFull) => PlacementDenied(FullClass, "TargetFull"),
         Error(
             SlotsShort(missing),
@@ -1195,7 +1245,8 @@ fn want_decision(
                     | live.SlotsShort(..)
                     | live.StartMissing(..)
                     | live.PlacesBehind(..)
-                    | live.PlacesTooLarge,
+                    | live.PlacesTooLarge
+                    | live.HostUnhealthy(..),
             ) => return Ok(Some(Refused(NetCapabilityRefused))),
         }
     }
@@ -1308,7 +1359,8 @@ fn want_commit(
                 | live.SlotsShort(..)
                 | live.StartMissing(..)
                 | live.PlacesBehind(..)
-                | live.PlacesTooLarge,
+                | live.PlacesTooLarge
+                | live.HostUnhealthy(..),
         ) => return Ok(None),
     }
     // Its host asks again. A Place that started now would miss the App's move.
@@ -1513,7 +1565,7 @@ pub fn place_pump(
         c.founder_sample_ns = now
         let needs_plan = founder_needs_plan(c, db)
             ?=> |e| "placement pump reader lookup failed: \(placement_store_kind(e))"
-        if let Ok(NodeAnswer(status)) = local_catalog(clock, net, NodeAsk) {
+        if let Ok(NodeAnswer(status)) = local_catalog(me, clock, net, NodeAsk) {
             if status.enrolled == Some(me) && status.incarnation == incarnation {
                 let told = web_names.told_of(status.web, status.apps)
                 web_names.set(mut c.web, me, incarnation, take told)
@@ -1524,7 +1576,7 @@ pub fn place_pump(
                         (take plan, take signature),
                     ) = plan_for_report(mut c, d, db, hub, me, incarnation, gauge)
                         ?=> |_| "placement pump reader plan failed" {
-                        let _ = local_catalog(clock, net, ReaderPlanAsk(take plan, take signature))
+                        let _ = local_catalog(me, clock, net, ReaderPlanAsk(take plan, take signature))
                     }
                     route_sync(mut c, d, mut db, hub, me, incarnation)
                         ?=> |_| "placement pump route sync failed"
