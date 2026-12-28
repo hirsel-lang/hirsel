@@ -144,10 +144,16 @@ fn install_publication(
     head: Bytes,
     template: Bytes,
     hub: GroupRow,
+    serving: Option[Bytes],
 ) -> Result[(PublicationReceipt, AdmittedPublication), Refused] {
     let index = held_template(line, template) ?=> |_| Denied("missing publication")
     let held = view line.published[index]
-    let state = attached_state(tx, t, head)?
+    let state = if serving == Some(clone(head)) {
+        let manager = st(store.fetch(tx, t.deployment_revisions, head))? ?=> |_| Unknown
+        clone(manager.installation) ?=> |_| Unknown
+    } else {
+        attached_state(tx, t, head)?
+    }
     let publication = if option.is_some(state.plan.attachment) {
         clone(state.plan.operation)
     } else {
@@ -165,15 +171,52 @@ fn install_publication(
         || !place_allowed(tx, t, class, line, receipt.publisher, Publish)? {
         return Error(Denied("publication selection changed"))
     }
-    publication_guard(tx, t, receipt, hub, line)?
+    publication_guard(tx, t, receipt, hub, line, serving)?
     Ok((take receipt, take link))
+}
+
+fn serving_hub(h: Host, root: String) -> Result[Bytes, DeploymentError] waits {
+    let owner = deployment_get(h, h.t.install_members, root)? ?=> |_| DeploymentUnknown
+    let name = "app-\(owner:x)"
+    let head = deployment_get(h, h.t.deployment_heads, name)? ?=> |_| DeploymentUnknown
+    let current = deployment_current(h, head)?
+    let Some(state) = view current.installation else {
+        return Error(app_denied())
+    }
+    let prefix = "\(name)-"
+    if !string.starts_with(root, prefix)
+        || state.plan.install_id != owner
+        || !list.contains(
+            state.plan.members,
+            string.slice(root, string.byte_len(prefix), string.byte_len(root)),
+        )
+        || deployment_get(h, h.t.installations, install_key(state.plan.tenant, state.plan.alias))?
+            != Some(clone(head)) {
+        return Error(app_denied())
+    }
+    let by = answering_revision(h, head, current, root)? ?=> |_| app_denied()
+    if by != head {
+        let old = deployment_get(h, h.t.deployment_revisions, by)? ?=> |_| DeploymentUnknown
+        let Some(prior) = view old.installation else {
+            return Error(app_denied())
+        }
+        if prior.owner != state.owner
+            || prior.epoch != state.epoch
+            || prior.plan.install_id != owner
+            || prior.plan.tenant != state.plan.tenant
+            || prior.plan.alias != state.plan.alias {
+            return Error(app_denied())
+        }
+    }
+    Ok(take by)
 }
 
 fn current_publication(
     h: Host,
     class: PlacesId,
     selector: Bytes,
-    key: Option[Bytes],
+    key: Bytes,
+    manager: Bytes,
 ) -> Result[Option[AdmittedPublication], Refused] waits {
     let reader = st(store.reader(h.db))?
     let t = view h.t
@@ -183,15 +226,15 @@ fn current_publication(
         None,
         scoped fn(tx: store.Tx) -> Result[Option[AdmittedPublication], Refused] {
             let hub = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
-            let Some((head, _)) = install_hub(tx, t, class, hub)? else {
+            let Some((head, _)) = selected_hub(tx, t, class, hub, manager)? else {
                 return Ok(None)
             }
             let line = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
-            let revision = match key {
-                Some(child) => attached_head(tx, t, class, child, head)?,
-                None => clone(head),
-            }
-            let (_, link) = install_publication(tx, t, class, line, revision, selector, hub)?
+            let revision = attached_head(tx, t, class, key, head)?
+            let (
+                _,
+                link,
+            ) = install_publication(tx, t, class, line, revision, selector, hub, Some(clone(head)))?
             Ok(Some(take link))
         },
     ))?
@@ -232,32 +275,29 @@ fn install_published_child(
     (operator.DeploymentChild, operator.DeploymentSelection, runner.PermissionProjection),
     DeploymentError,
 ] waits {
-    let deployment = deployment_current(h, revision)?
-    if let Some(state) = view deployment.installation {
-        if let Some(binding) = view state.plan.attachment {
-            if binding.retire {
-                return Error(DeploymentUnknown)
-            }
-            let HubTargetAnswer(
-                current,
-            ) = hub_target(
-                h,
-                state.owner,
-                state.plan.tenant,
-                binding.target.manager_alias,
-                state.plan.publications[0].hub,
-                binding.target.line.param,
-            )? else {
-                return Error(DeploymentUnknown)
-            }
-            if plan_bytes(current) != plan_bytes(binding.target) {
-                return Error(DeploymentConflict("the attached manager changed"))
-            }
-        }
+    let (deployment, current) = deployment_open(h, revision)?
+    let Some(state) = view deployment.installation else {
+        return Error(DeploymentUnknown)
     }
-    if option.is_none(deployment.installation)
-        || !install_settled(h, deployment)?
-        || !install_children_done(h, revision, true)? {
+    let mut manager = clone(revision)
+    if let Some(binding) = view state.plan.attachment {
+        if !current || binding.retire {
+            return Error(DeploymentUnknown)
+        }
+        manager = serving_hub(h, binding.target.group)?
+        let key = attachment_key(attachment_class(binding), binding.key)
+        let held = deployment_get(h, h.t.attachments, key)? ?=> |_| DeploymentUnknown
+        if manager != binding.target.revision || held.retired || held.revision != revision {
+            return Error(DeploymentConflict("the attached manager changed"))
+        }
+        let child = install_children(h, revision, None)? ?=> |_| DeploymentUnknown
+        if held.child != Some(clone(child.child)) || child.key != binding.key {
+            return Error(DeploymentConflict("the attached child changed"))
+        }
+    } else if !install_settled(h, deployment)? {
+        return Error(DeploymentWait("unsettled installation"))
+    }
+    if !install_children_done(h, revision, true)? {
         return Error(DeploymentWait("unsettled installation"))
     }
     let mut after: Option[Bytes] = None
@@ -303,7 +343,10 @@ fn install_published_child(
         let hub = deployment_get(h, h.t.groups, owner.root)? ?=> |_| DeploymentUnknown
         let id = clone(child.publication) ?=> |_| DeploymentUnknown
         let receipt = deployment_get(h, h.t.publications, id)? ?=> |_| DeploymentUnknown
-        let link = current_publication(h, owner, child.template, Some(clone(child.key)))
+        if !current && serving_hub(h, child.hub)? != revision {
+            return Error(DeploymentConflict("the deployment revision was superseded"))
+        }
+        let link = current_publication(h, owner, child.template, child.key, manager)
             ?=> |e| DeploymentStore(take e)
         let Some(take actual) = take link else {
             return Error(DeploymentUnknown)
@@ -354,7 +397,7 @@ fn bind_publication(
         return Ok(())
     }
     let revision = attached_head(tx, t, class, group_place_key(g), head)?
-    let (_, admitted) = install_publication(tx, t, class, line, revision, held.selector, hub)?
+    let (_, admitted) = install_publication(tx, t, class, line, revision, held.selector, hub, None)?
     let desc = runner.decode_description(held.describe) ?=> |_| Invalid("published Describe")
     let mut binding = binding_of(desc) ?=> |_| Invalid("published binding")
     let AdmittedPublication(projection: take projection, ..) = take admitted
