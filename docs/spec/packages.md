@@ -2014,6 +2014,9 @@ transaction as `add`.
    under the [registry selection rules](registry.md#5-client-selection-and-transport). A row whose source now yields another root is rebound to it and its
    `rev` with it. A row with `root` alone has nothing to re-read. Each new bundle is captured
    and verified as `add`'s step 4.
+   If only a transitive dependency matches the identity, refuse without writing.
+   Name the direct dependency that brings it in and print the `hirsel update`
+   command for that binding. An unknown identity still reports no match.
 2. **Select.** For every identity whose edges in the new closure do not all accept one root
    (section 5), the candidates are the roots those edges name plus eligible verified releases for registry rows, members aside. The selected root
    is the candidate of highest version that every edge accepts; for major 0 it stays within the
