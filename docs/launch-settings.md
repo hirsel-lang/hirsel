@@ -129,6 +129,14 @@ Accepts a u64 in milliseconds from 1 through 18446744073709. Defaults to 30000 m
 
 A change to a Place class allows an existing Front connection this long to finish if it no longer fits the new ceiling. A grant end or an earlier expiry still closes it first.
 
+<a id="host-operator-require-approval"></a>
+
+## `host.operator.require_approval`
+
+Accepts `0` or `1`. Defaults to 0.
+
+Set it to 1 on the host that controls deployments. Each deployment then waits for a recorded decision before it takes effect.
+
 <a id="host-operator-admission-ms"></a>
 
 ## `host.operator.admission_ms`
@@ -383,17 +391,63 @@ the space left in its Store after the move outbox, history and fixed fields.
 The Fleet controller reads these numbers from its local host when the founder enrolls.
 A controller without a local host uses the defaults. All values are unsigned integers.
 
-| Setting | Default | Meaning |
-|---|---:|---|
-| `host.fleet.pack_gc.grace_ms` | 900000 | Minimum interval between two sightings before deletion. Must exceed the staging deadline. |
-| `host.fleet.pack_gc.staging_deadline_ms` | 60000 | Time a cut can remain in staging. |
-| `host.fleet.pack_gc.cut_quota_bytes` | 1073741824 | Space available for staging cuts. |
-| `host.fleet.pack_gc.max_deletes` | 32 | Combined deletes and upload aborts per round. Minimum 1. |
-| `host.fleet.pack_gc.period_ms` | 60000 | Interval between rounds. |
-| `host.fleet.pack_gc.lists_per_s` | 10 | List requests per second, from 1 through 18446744073709551. |
-| `host.fleet.pack_gc.worker_bytes` | 8388608 | Background task budget in bytes, from 1 through 134217728. |
+Each setting below is one part of this group.
 
-Time settings accept 1 through 18446744073709 milliseconds.
+<a id="host-fleet-pack-gc-grace-ms"></a>
+
+## `host.fleet.pack_gc.grace_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 900000 milliseconds.
+
+The minimum interval between two sightings of an unused object before its deletion. It must exceed the staging deadline.
+
+<a id="host-fleet-pack-gc-staging-deadline-ms"></a>
+
+## `host.fleet.pack_gc.staging_deadline_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 60000 milliseconds.
+
+The time a cut can remain in staging.
+
+<a id="host-fleet-pack-gc-cut-quota-bytes"></a>
+
+## `host.fleet.pack_gc.cut_quota_bytes`
+
+Accepts a `u64` in bytes from 0 through 18446744073709551615. Defaults to 1073741824 bytes.
+
+The space available for staging cuts.
+
+<a id="host-fleet-pack-gc-max-deletes"></a>
+
+## `host.fleet.pack_gc.max_deletes`
+
+Accepts a `u64` in items from 1 through 18446744073709551615. Defaults to 32 items.
+
+The combined deletes and upload aborts per round.
+
+<a id="host-fleet-pack-gc-period-ms"></a>
+
+## `host.fleet.pack_gc.period_ms`
+
+Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 60000 milliseconds.
+
+The interval between rounds.
+
+<a id="host-fleet-pack-gc-lists-per-s"></a>
+
+## `host.fleet.pack_gc.lists_per_s`
+
+Accepts a `u64` in requests per second from 1 through 18446744073709551. Defaults to 10 requests per second.
+
+The rate of bucket list requests.
+
+<a id="host-fleet-pack-gc-worker-bytes"></a>
+
+## `host.fleet.pack_gc.worker_bytes`
+
+Accepts a `u64` in bytes from 1 through 134217728. Defaults to 8388608 bytes.
+
+The memory budget of the background task.
 
 <a id="host-fleet-background"></a>
 
