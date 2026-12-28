@@ -53,6 +53,17 @@ fn verify_text(raw: Bytes) -> Result[(), String] {
     Ok(())
 }
 
+fn section_digest(raw: Bytes, name: String) -> Result[Option[(u64, String)], String] {
+    let Some(span) = host.elf.find(raw, name)? else {
+        return Ok(None)
+    }
+    if span.sh_type == 8 {
+        return Ok(None)
+    }
+    let end = host.parts.range_end(raw, name, span.offset, span.size)?
+    Ok(Some((span.size, std.digest.sha256_hex(list.slice(raw, span.offset, end)))))
+}
+
 pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] {
     verify_text(plain)?
     verify_text(marked)?
@@ -60,7 +71,7 @@ pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] 
         return Ok(false)
     }
     for name in [".text", ".text.hirsel"] {
-        if host.elf.section(plain, name)? != host.elf.section(marked, name)? {
+        if section_digest(plain, name)? != section_digest(marked, name)? {
             return Ok(false)
         }
     }
@@ -420,6 +431,116 @@ pub fn prof_costs(raw: Bytes, top: Option[Bytes]) -> Result[Profile, String] {
             sites: take sites,
         ))
     }
+}
+
+pub type MarkedSummary {
+    arch: census.ByteArch,
+    build_id: Option[String],
+    text_digest: Option[(u64, String)],
+    hirsel_text_digest: Option[(u64, String)]
+}
+
+pub type DebugSummary {
+    arch: census.ByteArch,
+    build_id: Option[String],
+    digest: String,
+    ranges: List[census.Func]
+}
+
+pub type VerifiedPlain {
+    digest: String,
+    build_id: Option[String],
+    sidecar_digest: String,
+    image: census.ByteImage,
+    markers_equal: bool
+}
+
+pub fn summarize_marked(marked: Bytes) -> Result[MarkedSummary, CensusError] {
+    verify_text(marked) ?=> |why| InvalidImage(why)
+    let arch = census.elf_arch(marked) ?=> |why| InvalidImage(why)
+    let build_id = census.build_id(marked) ?=> |why| InvalidImage(why)
+    let text_digest = section_digest(marked, ".text") ?=> |why| InvalidImage(why)
+    let hirsel_text_digest = section_digest(marked, ".text.hirsel") ?=> |why| InvalidImage(why)
+    Ok(MarkedSummary(
+        arch: arch,
+        build_id: take build_id,
+        text_digest: take text_digest,
+        hirsel_text_digest: take hirsel_text_digest,
+    ))
+}
+
+pub fn summarize_debug(debug: Bytes) -> Result[DebugSummary, CensusError] {
+    let has_remarks = remarks.has_remarks_section(debug) ?=> |why| InvalidImage(why)
+    if !has_remarks {
+        return Error(InvalidImage("missing .debug_hirsel_remarks"))
+    }
+    let arch = census.elf_arch(debug) ?=> |why| InvalidImage(why)
+    let build_id = census.build_id(debug) ?=> |why| InvalidImage(why)
+    let digest = std.digest.sha256_hex(debug)
+    let ranges = census.dwarf_functions(debug) ?=> |why| InvalidImage(why)
+    Ok(DebugSummary(arch: arch, build_id: take build_id, digest: take digest, ranges: take ranges))
+}
+
+pub fn verify_plain(
+    plain: Bytes,
+    marked: MarkedSummary,
+    debug: DebugSummary,
+) -> Result[VerifiedPlain, CensusError] {
+    remarks.check_uninstrumented_image(plain) ?=> |why| InvalidImage(why)
+    let arch = census.elf_arch(plain) ?=> |why| InvalidImage(why)
+    if arch != debug.arch {
+        return Error(InvalidImage("different image architectures"))
+    }
+    let Some(want) = view marked.build_id else {
+        return Error(InvalidImage(string.from(
+            "the image has no build ID to match a debug file against",
+        )))
+    }
+    let Some(got) = view debug.build_id else {
+        return Error(InvalidImage(string.from("the debug file has no build ID")))
+    }
+    if got != want {
+        return Error(InvalidImage("the debug file's build ID \(got) is not the image's \(want)"))
+    }
+    verify_text(plain) ?=> |why| InvalidImage(why)
+    let text_digest = section_digest(plain, ".text") ?=> |why| InvalidImage(why)
+    let hirsel_text_digest = section_digest(plain, ".text.hirsel") ?=> |why| InvalidImage(why)
+    if arch != marked.arch
+        || text_digest != marked.text_digest
+        || hirsel_text_digest != marked.hirsel_text_digest {
+        return Error(MarkerPerturbed)
+    }
+    let build_id = census.build_id(plain) ?=> |why| InvalidImage(why)
+    let digest = std.digest.sha256_hex(plain)
+    let image = census.census_elf(plain, debug.ranges) ?=> |why| InvalidImage(why)
+    Ok(VerifiedPlain(
+        digest: take digest,
+        build_id: take build_id,
+        sidecar_digest: clone(debug.digest),
+        image: take image,
+        markers_equal: true,
+    ))
+}
+
+pub fn join_verified_costs(
+    take verified: VerifiedPlain,
+    raw: Bytes,
+    top: Option[Bytes],
+) -> Result[Mining, CensusError] {
+    let VerifiedPlain(
+        digest: digest,
+        build_id: build_id,
+        sidecar_digest: sidecar_digest,
+        image: take image,
+        markers_equal: markers_equal,
+    ) = take verified
+    let profile = prof_costs(raw, top) ?=> |why| InvalidCosts(why)
+    if profile.image_digest != digest
+        || profile.build_id != build_id
+        || profile.sidecar_digest != Some(sidecar_digest) {
+        return Error(InvalidCosts("prof costs does not match the timing image and sidecar"))
+    }
+    Ok(Mining(profile: take profile, image: take image, markers_equal: markers_equal))
 }
 
 pub fn join_costs(

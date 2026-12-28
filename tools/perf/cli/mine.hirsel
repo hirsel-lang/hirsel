@@ -1800,14 +1800,19 @@ fn portable_attempt(
     deadline: u64,
 ) -> PortableEnd waits {
     match portable_stream(env, j, archive, scratch, deadline) {
-        Ok(reply) => {
-            let Ok(text) = string.from_utf8(clone(reply.stdout)) else {
-                return Refused("portable runner output is not UTF-8")
-            }
-            if reply.truncated {
+        Ok(take reply) => {
+            let transport.Reply(
+                termination: term,
+                stdout: take stdout,
+                truncated: truncated,
+            ) = take reply
+            if truncated {
                 return Refused("portable runner output exceeded capture limit")
             }
-            portable_end(text, reply.termination, j.budget)
+            let Ok(text) = string.from_utf8(take stdout) else {
+                return Refused("portable runner output is not UTF-8")
+            }
+            portable_end(text, term, j.budget)
         },
         Error(_) if core.host.mono_ns(env.c) >= deadline => {
             Refused("no answer from its box after \(portable_reply_s(j.budget))s")
@@ -3983,24 +3988,137 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
     take r
 }
 
+pub fn capture_stdout(
+    take reply: transport.Reply,
+    path: String,
+    box: String,
+) -> Result[Bytes, String] {
+    let transport.Reply(termination: term, stdout: take stdout, truncated: truncated) = take reply
+    match term {
+        Exited(0) if !truncated && !list.is_empty(stdout) => Ok(take stdout),
+        Exited(..) | Signalled(..) => Error("missing or oversized \(path) from \(box)"),
+    }
+}
+
 fn image_bytes(env: RuntimeEnv, j: MineJob, path: String) -> Result[Bytes, String] waits {
     let cmd = "cd $HOME/.cache/hirsel-scratch/\(j.scratch) && cat \(path)"
-    let mut run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, EVIDENCE_OUTPUT_MAX)
-        ?=> |e| fail_text(e)
-    if let Exited(255) = run.termination {
+    let spec = portable_spec(j.box, cmd, EVIDENCE_OUTPUT_MAX)
+    let deadline = core.host.mono_ns(env.c) + 45u64 * 1000000000u64
+    let mut reply = transport.capture(env.e, env.c, spec, EVIDENCE_OUTPUT_MAX, deadline)?
+    if let Exited(255) = reply.termination {
         std.clock.sleep_ns(env.c, RECONNECT_NS)
-        run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, EVIDENCE_OUTPUT_MAX)
-            ?=> |e| fail_text(e)
+        let retry_deadline = core.host.mono_ns(env.c) + 45u64 * 1000000000u64
+        reply = transport.capture(env.e, env.c, spec, EVIDENCE_OUTPUT_MAX, retry_deadline)?
     }
-    if !host.command.clean(run) || list.is_empty(run.stdout.data) {
-        return Error("missing or oversized \(path) from \(j.box)")
-    }
-    Ok(clone(run.stdout.data))
+    capture_stdout(take reply, path, j.box)
 }
 
 fn static_image(raw: Bytes) -> Result[model.mine.StructuralSummary, String] {
     let image = runners.census.census_elf(raw, [])?
     Ok(runners.census.summary(image))
+}
+
+fn fetch_arm_census(
+    env: RuntimeEnv,
+    j: MineJob,
+    mut b: model.mine.WorkloadReceipt,
+    mut r: MineReceipt,
+) waits {
+    match image_bytes(env, j, "arm") {
+        Ok(take data) => match static_image(data) {
+            Ok(summary) => {
+                b.arm64_static = Some(summary)
+            },
+            Error(e) => list.push(mut r.diagnostics, "ARM64 census: \(e)"),
+        },
+        Error(e) => list.push(mut r.diagnostics, "ARM64: \(e)"),
+    }
+}
+
+fn fetch_sidecars(
+    env: RuntimeEnv,
+    d: Dir,
+    j: MineJob,
+    mut r: MineReceipt,
+) -> Result[(), String] waits {
+    match image_bytes(env, j, "evidence.json") {
+        Ok(take data) => {
+            let response = string.from_utf8(take data) ?=> |_| "the build report is not UTF-8"
+            let (files, failed) = sidecars(j.id, response)
+            for (name, text) in files {
+                if let Error(e) = put(d, name, text) {
+                    list.push(mut r.diagnostics, fail_text(e))
+                }
+            }
+            for why in failed {
+                list.push(mut r.diagnostics, clone(why))
+            }
+        },
+        Error(e) => list.push(mut r.diagnostics, "build report: \(e)"),
+    }
+    Ok(())
+}
+
+fn fetch_plain_census(env: RuntimeEnv, j: MineJob, mut r: MineReceipt) -> Result[(), String] waits {
+    let plain = image_bytes(env, j, "plain/app")?
+    match static_image(plain) {
+        Ok(summary) => {
+            r.census = Some(summary)
+        },
+        Error(e) => list.push(mut r.diagnostics, "census: \(e)"),
+    }
+    Ok(())
+}
+
+fn fetch_marked_summary(
+    env: RuntimeEnv,
+    j: MineJob,
+) -> Result[runners.mine_census.MarkedSummary, String] waits {
+    let marked = image_bytes(env, j, "marked/app")?
+    Ok(runners.mine_census.summarize_marked(marked) ?=> |e| runners.mine_census.error_text(e))
+}
+
+fn fetch_debug_summary(
+    env: RuntimeEnv,
+    j: MineJob,
+) -> Result[runners.mine_census.DebugSummary, String] waits {
+    let debug = image_bytes(env, j, "debug")?
+    Ok(runners.mine_census.summarize_debug(debug) ?=> |e| runners.mine_census.error_text(e))
+}
+
+fn fetch_verified_plain(
+    env: RuntimeEnv,
+    j: MineJob,
+    mut r: MineReceipt,
+    take marked_summary: Result[runners.mine_census.MarkedSummary, String],
+    take debug_summary: Result[runners.mine_census.DebugSummary, String],
+) -> Result[runners.mine_census.VerifiedPlain, String] waits {
+    let plain = image_bytes(env, j, "plain/app")?
+    match static_image(plain) {
+        Ok(summary) => {
+            r.census = Some(summary)
+        },
+        Error(e) => list.push(mut r.diagnostics, "census: \(e)"),
+    }
+    let marked = marked_summary?
+    let debug = debug_summary?
+    Ok(
+        runners.mine_census.verify_plain(plain, marked, debug)
+            ?=> |e| runners.mine_census.error_text(e),
+    )
+}
+
+fn fetch_joined_costs(
+    env: RuntimeEnv,
+    j: MineJob,
+    take verified: runners.mine_census.VerifiedPlain,
+) -> Result[runners.mine_census.Mining, String] waits {
+    let costs = image_bytes(env, j, "costs.json")?
+    let top = image_bytes(env, j, "top.json")?
+    Ok(
+        runners.mine_census.join_verified_costs(take verified, costs, Some(take top))
+            ?=> |e| runners.mine_census.error_text(e),
+    )
 }
 
 /// The files the boards read for workload `id`, by name, made from `response`, what its marked
@@ -4117,15 +4235,7 @@ fn analyze_mine(
         }
     }
     if remote.arm {
-        match image_bytes(env, j, "arm") {
-            Ok(data) => match static_image(data) {
-                Ok(summary) => {
-                    b.arm64_static = Some(summary)
-                },
-                Error(e) => list.push(mut r.diagnostics, "ARM64 census: \(e)"),
-            },
-            Error(e) => list.push(mut r.diagnostics, "ARM64: \(e)"),
-        }
+        fetch_arm_census(env, j, mut b, mut r)
     }
     if let Some(output) = remote.arm_run {
         arm64_answer(output, mut b, mut r)
@@ -4137,35 +4247,18 @@ fn analyze_mine(
     if j.id == "compiler" {
         return Ok(())
     }
-    let plain = image_bytes(env, j, "plain/app")?
-    match static_image(plain) {
-        Ok(summary) => {
-            r.census = Some(summary)
-        },
-        Error(e) => list.push(mut r.diagnostics, "census: \(e)"),
-    }
     if !remote.profile {
-        return Ok(())
+        return fetch_plain_census(env, j, mut r)
     }
-    match image_bytes(env, j, "evidence.json") {
-        Ok(data) => {
-            let response = string.from_utf8(data) ?=> |_| "the build report is not UTF-8"
-            let (files, failed) = sidecars(j.id, response)
-            for (name, text) in files {
-                if let Error(e) = put(d, name, text) {
-                    list.push(mut r.diagnostics, fail_text(e))
-                }
-            }
-            for why in failed {
-                list.push(mut r.diagnostics, clone(why))
-            }
-        },
-        Error(e) => list.push(mut r.diagnostics, "build report: \(e)"),
+    // Consume each large remote artifact in its own helper scope so its raw buffer is
+    // dropped before the next fetch begins.
+    fetch_sidecars(env, d, j, mut r)?
+    let marked_summary = fetch_marked_summary(env, j)
+    let debug_summary = match view marked_summary {
+        Ok(_) => fetch_debug_summary(env, j),
+        Error(e) => Error(clone(e)),
     }
-    let marked = image_bytes(env, j, "marked/app")?
-    let debug = image_bytes(env, j, "debug")?
-    let costs = image_bytes(env, j, "costs.json")?
-    let top = image_bytes(env, j, "top.json")?
+    let verified = fetch_verified_plain(env, j, mut r, take marked_summary, take debug_summary)?
     let Some(peer) = r.reference else {
         return Error("missing reference receipt")
     }
@@ -4185,8 +4278,7 @@ fn analyze_mine(
                 ?=> |e| "paired timing: \(e)"
         }
     }
-    let joined = runners.mine_census.join_costs(plain, debug, Some(clone(marked)), costs, Some(top))
-        ?=> |e| runners.mine_census.error_text(e)
+    let joined = fetch_joined_costs(env, j, take verified)?
     let findings = runners.mine_census.findings(joined, comparison) ?=> |e| e
     for finding in findings {
         r.profile_samples = order.max(r.profile_samples, finding.samples)
