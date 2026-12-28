@@ -100,6 +100,40 @@ length followed by UTF-8 without a terminator. Missing values have length
 zero. Parse the raw metadata JSON in the package to recover the `name` field.
 The [catalog](system-abi.json) records the storage, event and field limits.
 
+### WASAPI endpoints and streams
+
+`miniaudio/wasapi@1` serves shared mode streams at 48 kHz on `x86_64-pc-windows-msvc`, from
+the libraries `ole32` and `avrt`. The root package uses `Foreign[miniaudio.Audio]`, and its
+headers are
+
+```hirsel
+pub fn endpoints(f: Foreign[miniaudio.Audio], mut out: Bytes) -> i32 waits
+
+pub fn endpoint_open(
+    f: Foreign[miniaudio.Audio],
+    direction: u32,
+    capacity: u64,
+    endpoint: Bytes,
+    mut status: List[i32],
+) -> Option[foreign.Ptr[miniaudio.DeviceHandle]] waits
+```
+
+`endpoints` writes a little-endian u32 count and then each active endpoint: the u32 values flow
+(0 plays, 1 records), default (0 or 1), channels and rate, then its identity and its name. Each
+string has a u32 byte length followed by UTF-8 without a terminator. The result is the number of
+bytes, or a negative HRESULT. `0x8007007a` means that the buffer is too short. A PC without
+endpoints gives the count 0.
+
+`endpoint_open` takes the direction 1 to play stereo or 0 to record mono, a ring of 1 to 480,000
+frames and an identity from `endpoints`. On `None` the status holds the HRESULT: `0x80070490`
+for an unknown identity, `0x80070005` when Windows refuses the microphone. The stream runs from
+`wasapi.pcm.start` to `wasapi.pcm.stop` or `wasapi.pcm.release`, at the smallest period that the
+endpoint offers. `push`, `pull` and `stats` follow the PipeWire rules, and `stats` returns 1 once
+the endpoint is lost.
+
+`avrt.dll` is not an import of the image. The session loads it from System32 for the thread
+priority "Pro Audio" and runs without the priority where the library is absent.
+
 ## Additional native inputs
 
 `native.lock.json` pins the AArch64-hosted Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
