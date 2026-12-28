@@ -41,7 +41,23 @@ type ConstantPlan {
     image: closed.ConstantImage,
     // Runs a reader asked for ahead of their constant's turn, and those kept for one budget or target.
     done: Map[(u32, u64, Comptime), RunEnd],
+    // Per constant, its runs in the earlier build, or none when there are none to take.
+    kept: List[KeptConstant],
+    kept_buffers: List[Bytes],
+    // Per constant, whether `untouched` holds.
+    held: List[u8],
+    // Per constant that ended in its turn, whether its value is that of the earlier build.
+    same: List[bool],
+    // How many runs of constants this plan made.
+    ran: u64,
+    book: RunBook,
 }
+
+const UNASKED: u8 = 0
+
+const HELD: u8 = 1
+
+const TOUCHED: u8 = 2
 
 fn constant_plan(
     m: source.syntax.Module,
@@ -127,6 +143,12 @@ fn constant_plan(
         view: take v,
         image: closed.constant_image(m, take paths),
         done: map.new(),
+        kept: ir.empty_list(),
+        kept_buffers: ir.empty_list(),
+        held: ir.empty_list(),
+        same: ir.empty_list(),
+        ran: 0,
+        book: no_book(),
     )
 }
 
@@ -212,32 +234,339 @@ fn run_needs(
     at: u64,
     b: Comptime,
 ) -> Result[(), Refusal] {
-    let mut work = ir.dup(needs)
+    end_runs(mut m, mut c, mut plan, ir.dup(needs), NONE, at, b)
+}
+
+// Find how the run of each constant in `work` ends for `targets[at]` within `b`, after those it
+// needs. A run of the earlier build stands when nothing it ran or read has changed, so what it read
+// is found first. `asked` runs even if no other constant could read it.
+fn end_runs(
+    mut m: source.syntax.Module,
+    mut c: Ctx,
+    mut plan: ConstantPlan,
+    take work: List[u32],
+    asked: u32,
+    at: u64,
+    b: Comptime,
+) -> Result[(), Refusal] {
+    let mut work = take work
+    // Those that read a constant with another value than in the earlier build.
+    let mut stale: Map[u32, ()] = map.new()
     while !list.is_empty(work) {
         let k = work[list.len(work) - 1]
         let i: u64 = int.widen(k)
-        if !runs_first(m, c, i) || c.const_state[i] == REFUSED || run_ready(m, plan, k, at, b) {
+        if k != asked && (!runs_first(m, c, i) || c.const_state[i] == REFUSED)
+            || run_ready(m, plan, k, at, b) {
             let _ = ir.pop(mut work)
             continue
         }
         let own = needs_of(m, c, mut plan, k)
+        let found = if map.contains(stale, k) {
+            None
+        } else {
+            kept_run(m, plan, i, at, b)
+        }
         let depth = list.len(work)
         for n in own {
             let j: u64 = int.widen(n)
-            if runs_first(m, c, j) && c.const_state[j] != REFUSED && !run_ready(m, plan, n, at, b) {
+            if !runs_first(m, c, j) || c.const_state[j] == REFUSED || run_ready(m, plan, n, at, b) {
+                continue
+            }
+            if option.is_none(found) || !untouched(m, c, mut plan, n) {
                 ir.push(mut work, n)
             }
         }
         if list.len(work) != depth {
             continue
         }
+        let end = if let Some(r) = found {
+            if !same_reads(m, c, mut plan, own, at, b) {
+                ir.map_insert(mut stale, k, ())
+                continue
+            }
+            kept_end(plan, i, r)
+        } else {
+            let entry = constant_entry(m, c, i)
+            plan.ran += 1
+            run_entry(mut m, mut c, mut plan, entry, own, at, b)?
+        }
         let _ = ir.pop(mut work)
-        let entry = constant_entry(m, c, i)
-        let end = run_entry(mut m, mut c, mut plan, entry, own, at, b)?
         let key = run_key(plan, k, at, b)
         ir.map_insert(mut plan.done, key, take end)
     }
     Ok(())
+}
+
+// The place of the earlier run of constant `k` that `targets[at]` takes, if it stands within `b`
+// unless what it read has changed.
+fn kept_run(
+    m: source.syntax.Module,
+    plan: ConstantPlan,
+    k: u64,
+    at: u64,
+    b: Comptime,
+) -> Option[u64] {
+    if k >= list.len(plan.kept) || !plan.kept[k].clean || plan.kept[k].reads != plan.targeted[k] {
+        return None
+    }
+    // It ran within the budget of its own package, so a run within less may stop earlier.
+    let own = plan.budgets[constant_package(m, k)]
+    if b.steps < own.steps || b.bytes < own.bytes || b.activations < own.activations {
+        return None
+    }
+    let first = representative(plan, plan.targeted[k], at)
+    for r in 0u64 .. list.len(plan.kept[k].runs) {
+        if plan.kept[k].runs[r].at == first {
+            return Some(r)
+        }
+    }
+    None
+}
+
+// Whether neither constant `k` nor any constant that it needs, however far, has to run again.
+fn untouched(m: source.syntax.Module, c: Ctx, mut plan: ConstantPlan, k: u32) -> bool {
+    let mut work: List[u32] = [k]
+    while !list.is_empty(work) {
+        let at = work[list.len(work) - 1]
+        let i: u64 = int.widen(at)
+        if plan.held[i] != UNASKED {
+            let _ = ir.pop(mut work)
+            continue
+        }
+        if c.const_state[i] == REFUSED
+            || !plan.kept[i].clean
+            || list.is_empty(plan.kept[i].runs)
+            || plan.kept[i].reads != plan.targeted[i] {
+            plan.held[i] = TOUCHED
+            continue
+        }
+        let depth = list.len(work)
+        let mut held = HELD
+        for n in needs_of(m, c, mut plan, at) {
+            let j: u64 = int.widen(n)
+            if !runs_first(m, c, j) {
+                continue
+            }
+            if plan.held[j] == UNASKED {
+                ir.push(mut work, n)
+            } else if plan.held[j] == TOUCHED {
+                held = TOUCHED
+            }
+        }
+        if list.len(work) == depth {
+            plan.held[i] = held
+        }
+    }
+    plan.held[int.widen(k)] == HELD
+}
+
+// Whether each constant in `needs` gives a run within `b` for `targets[at]` what it gave the run of
+// the earlier build. Those that were touched have ended.
+fn same_reads(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut plan: ConstantPlan,
+    needs: List[u32],
+    at: u64,
+    b: Comptime,
+) -> bool {
+    for n in needs {
+        let j: u64 = int.widen(n)
+        if !runs_first(m, c, j) {
+            continue
+        }
+        if c.const_state[j] == REFUSED {
+            return false
+        }
+        if untouched(m, c, mut plan, n) {
+            continue
+        }
+        let same = if let Some(end) = map.get(plan.done, run_key(plan, n, at, b)) {
+            same_answer(m, c, plan, j, at, end.answer)
+        } else {
+            plan.same[j]
+        }
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+// Whether `answer` is the value that constant `k` had in the earlier build for `targets[at]`.
+fn same_answer(
+    m: source.syntax.Module,
+    c: Ctx,
+    plan: ConstantPlan,
+    k: u64,
+    at: u64,
+    answer: closed.ConstantAnswer,
+) -> bool {
+    let Value(words: words, buffers: buffers) = view answer else {
+        return false
+    }
+    if k >= list.len(plan.kept) || plan.kept[k].reads != plan.targeted[k] {
+        return false
+    }
+    let first = representative(plan, plan.targeted[k], at)
+    for run in view plan.kept[k].runs {
+        if run.at != first {
+            continue
+        }
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
+        if list.len(words) != list.len(run.words) || list.len(leaves) != list.len(run.leaves) {
+            return false
+        }
+        let mut next = 0u64
+        for i in 0u64 .. list.len(words) {
+            if next < list.len(leaves) && leaves[next].leaf == i {
+                if run.leaves[next].leaf != i
+                    || buffers[words[i]] != plan.kept_buffers[run.words[i]] {
+                    return false
+                }
+                next += 1
+            } else if words[i] != run.words[i] {
+                return false
+            }
+        }
+        return next == list.len(leaves)
+    }
+    false
+}
+
+// The end of run `r` of constant `k` in the earlier build.
+fn kept_end(plan: ConstantPlan, k: u64, r: u64) -> RunEnd {
+    let run = view plan.kept[k].runs[r]
+    let mut words = ir.dup(run.words)
+    let mut buffers: List[Bytes] = ir.empty_list()
+    for leaf in run.leaves {
+        ir.push(mut buffers, ir.dup(plan.kept_buffers[words[leaf.leaf]]))
+        words[leaf.leaf] = list.len(buffers) - 1
+    }
+    RunEnd(
+        answer: Value(words: take words, buffers: take buffers),
+        trail: ir.empty_list(),
+        site: NONE,
+        behind: ir.empty_list(),
+        steps: run.steps,
+    )
+}
+
+// Has `plan` take the runs in `kept` that stand, and record its own for the next build.
+fn keep_plan(mut plan: ConstantPlan, take kept: KeptValues) {
+    plan.book.on = kept.record
+    let KeptValues(rows: take rows, buffers: take buffers, ..) = take kept
+    if list.is_empty(rows) {
+        return
+    }
+    ir.fill(mut plan.held, list.len(rows), UNASKED)
+    ir.fill(mut plan.same, list.len(rows), false)
+    plan.kept = take rows
+    plan.kept_buffers = take buffers
+}
+
+// The runs of each constant so far, for the next build. Each string and frozen buffer stands once,
+// in the order that the runs come to them.
+type RunBook {
+    on: bool,
+    count: u64,
+    places: Map[Digest, u64],
+    buffers: Bytes,
+    rows: Bytes,
+}
+
+fn no_book() -> RunBook {
+    RunBook(on: false, count: 0, places: map.new(), buffers: ir.empty_list(), rows: ir.empty_list())
+}
+
+// Write the accepted `runs` of constant `k`, and what they show of the earlier build's.
+fn keep_runs(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut plan: ConstantPlan,
+    k: u64,
+    runs: List[ConstantRun],
+) {
+    if k < list.len(plan.same) {
+        let mut same = true
+        for r in runs {
+            same = same && same_answer(m, c, plan, k, r.at, r.end.answer)
+        }
+        plan.same[k] = same
+    }
+    if !plan.book.on {
+        return
+    }
+    let built = built_run(plan, runs)
+    let reads = plan.targeted[k]
+    book_runs(m, c, mut plan.book, k, reads, built, runs)
+}
+
+fn book_runs(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut book: RunBook,
+    k: u64,
+    reads: u8,
+    built: u64,
+    runs: List[ConstantRun],
+) {
+    while book.count < k {
+        put_var(mut book.rows, 0)
+        book.count += 1
+    }
+    book.count += 1
+    put_var(mut book.rows, list.len(runs))
+    put_var(mut book.rows, int.widen(reads))
+    put_var(mut book.rows, built)
+    for r in runs {
+        put_var(mut book.rows, r.at)
+        put_var(mut book.rows, r.end.steps)
+        let Value(words: words, buffers: buffers) = view r.end.answer else {
+            put_var(mut book.rows, 0)
+            continue
+        }
+        if assertion(m, c, k) {
+            put_var(mut book.rows, 0)
+            continue
+        }
+        let mut packed = ir.dup(words)
+        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+        let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
+        for leaf in leaves {
+            let data = view buffers[words[leaf.leaf]]
+            let key = digest_bytes(data)
+            let next = map.len(book.places)
+            let place = option.unwrap_or(ir.map_get(book.places, key), next)
+            if place == next {
+                ir.map_insert(mut book.places, key, next)
+                par_put_bytes(mut book.buffers, data)
+            }
+            packed[leaf.leaf] = place
+        }
+        put_var(mut book.rows, list.len(packed))
+        for word in packed {
+            put_var(mut book.rows, word)
+        }
+    }
+}
+
+// The runs in `book` of a program with `n` constants.
+fn closed_book(take book: RunBook, n: u64) -> Bytes {
+    if !book.on {
+        return ir.empty_list()
+    }
+    let mut book = take book
+    while book.count < n {
+        put_var(mut book.rows, 0)
+        book.count += 1
+    }
+    let mut buf: Bytes = ir.empty_list()
+    put_var(mut buf, map.len(book.places))
+    ir.extend(mut buf, book.buffers)
+    ir.extend(mut buf, book.rows)
+    take buf
 }
 
 type RunEntry: plain {
@@ -497,11 +826,7 @@ fn constant_runs(
     for i in distinct_runs(plan, plan.targeted[k]) {
         let key = run_key(plan, row, i, b)
         if !map.contains(plan.done, key) {
-            let own = needs_of(m, c, mut plan, row)
-            run_needs(mut m, mut c, mut plan, own, i, b)?
-            let entry = constant_entry(m, c, k)
-            let end = run_entry(mut m, mut c, mut plan, entry, own, i, b)?
-            ir.map_insert(mut plan.done, key, take end)
+            end_runs(mut m, mut c, mut plan, [row], row, i, b)?
         }
         // A later reader takes the words of a run that is the same on every target from the view.
         let end = if plan.targeted[k] != 0 {
@@ -661,6 +986,43 @@ fn runs_refused(
     None
 }
 
+// What a run for `targets[at]` and all that agree with it on `reads` cost.
+type RunCost: plain {
+    at: u64,
+    reads: u8,
+    steps: u64,
+}
+
+// Charge the runs of a constant to its package on each of `targets`, whose steps so far stand in
+// `spent` from `base`. The first target past the budget `b` of a package, and whether no target was
+// within it.
+fn charge_costs(
+    targets: List[ConstantTarget],
+    b: Comptime,
+    mut spent: List[u64],
+    base: u64,
+    costs: List[RunCost],
+) -> Option[(u64, bool)] {
+    let mut over: Option[u64] = None
+    let mut all = true
+    for i in 0u64 .. list.len(targets) {
+        let mut steps = 0u64
+        for cost in costs {
+            if same_target(targets[cost.at], targets[i], cost.reads) {
+                steps = cost.steps
+                break
+            }
+        }
+        if steps <= b.package_steps - spent[base + i] {
+            spent[base + i] += steps
+            all = false
+        } else if over == None {
+            over = Some(i)
+        }
+    }
+    Some((over?, all))
+}
+
 // Charge `runs` of constant `k` to its package on each target; the first past its budget is
 // refused (MEM-34).
 fn charged(
@@ -670,20 +1032,12 @@ fn charged(
     runs: List[ConstantRun],
 ) -> Result[(), Refusal] {
     let b = plan.budgets[constant_package(m, k)]
-    let n = list.len(plan.targets)
-    let base = constant_package(m, k) * n
-    let mut over: Option[u64] = None
-    let mut all = true
-    for i in 0u64 .. n {
-        let steps = runs[run_of(plan, runs, i)].end.steps
-        if steps <= b.package_steps - plan.spent[base + i] {
-            plan.spent[base + i] += steps
-            all = false
-        } else if over == None {
-            over = Some(i)
-        }
+    let base = constant_package(m, k) * list.len(plan.targets)
+    let mut costs: List[RunCost] = ir.empty_list()
+    for r in runs {
+        ir.push(mut costs, RunCost(at: r.at, reads: r.reads, steps: r.end.steps))
     }
-    let Some(first) = over else {
+    let Some((first, all)) = charge_costs(plan.targets, b, mut plan.spent, base, costs) else {
         return Ok(())
     }
     let cause = ir.cat4(
@@ -1032,7 +1386,9 @@ fn asserted(
     if let Some(take r) = runs_refused(m, c, k, mut plan, runs) {
         return Error(take r)
     }
-    charged(m, mut plan, k, runs)
+    charged(m, mut plan, k, runs)?
+    keep_runs(m, c, mut plan, k, runs)
+    Ok(())
 }
 
 // Whether a build keeps the value of manifest constant `k`, so no read runs its initialiser.
@@ -1066,6 +1422,7 @@ fn constant_values(
     if computed {
         charged(m, mut plan, k, runs)?
     }
+    keep_runs(m, c, mut plan, k, runs)
     let placed = placed_words(m, mut c, k, ir.dup(words), leaves, buffers)?
     if plan.targeted[k] == 0 {
         plan.view.const_words[k] = ir.dup(placed)

@@ -81,15 +81,8 @@ fn save_contributions(
     }
     if r.next.build != None {
         if let Some(row) = view selected {
-            let kept = replace(mut r.values, ir.empty_list())
-            facts
-                .values = seal_fact(
-                if list.is_empty(kept) || map.len(c.ranges) > 0 || c.dynamic_bounds {
-                    pack_values(m, c, row)
-                } else {
-                    take kept
-                },
-            )
+            let runs = replace(mut r.values, ir.empty_list())
+            facts.values = seal_fact(pack_values(m, c, row, runs))
         }
     }
     if facts != no_check_facts() || r.next.build != None && r.next.schedule != [0; 8] {
@@ -1157,19 +1150,38 @@ fn joined_facts(
     merge_rows(earlier, fresh, read, places, list.len(read))
 }
 
-// The words of each constant, and which of them stand for a place among `buffers`. Without
-// `whole` there are none.
+// What the runs of an earlier build gave. With `whole` every one of them stands, and without it
+// those of the constants whose row is `clean` can.
 type KeptValues {
     whole: bool,
     kernels: bool,
     kernel_roots_known: bool,
     kernel_roots: List[u64],
     bounds: Digest,
-    rows: List[KeptWords],
-    buffers: List[Bytes]
+    // Whether the next build starts from the runs of this check.
+    record: bool,
+    rows: List[KeptConstant],
+    buffers: List[Bytes],
+    // The rows and buffers as they were packed.
+    data: Bytes
 }
 
-type KeptWords {
+// The runs of one constant, none when it does not run. `reads` holds the toolchain constants that
+// they tell apart, and `built` is the place of the run whose words the program keeps. `clean` says
+// that no function it runs has changed and that its package gives a run what it gave before. The
+// constants that it reads are not looked at.
+type KeptConstant {
+    reads: u8,
+    built: u64,
+    clean: bool,
+    runs: List[KeptRun]
+}
+
+// What a run came to and what it cost. Each of `leaves` is a word that stands for a place among
+// the buffers.
+type KeptRun {
+    at: u64,
+    steps: u64,
     words: List[u64],
     leaves: List[types.StaticLeaf]
 }
@@ -1181,8 +1193,10 @@ fn no_values() -> KeptValues {
         kernel_roots_known: false,
         kernel_roots: [],
         bounds: [0; 8],
+        record: false,
         rows: [],
         buffers: [],
+        data: [],
     )
 }
 
@@ -1231,7 +1245,7 @@ fn kernel_values(m: source.syntax.Module, c: Ctx, r: Recording) -> KeptValues {
     take out
 }
 
-// The values that the earlier build found, when no constant runs a changed body.
+// The runs that the earlier build found, and which of them stand.
 fn kept_values(
     m: source.syntax.Module,
     c: Ctx,
@@ -1240,24 +1254,45 @@ fn kept_values(
     earlier: Option[SavedFacts],
 ) -> KeptValues {
     ir.clear(mut r.values)
-    let Some(saved) = view earlier else {
-        return kernel_values(m, c, r)
+    let mut found = match standing_values(m, c, r, selected, earlier) {
+        Some(take known) => take known,
+        None => if option.is_some(earlier) && option.is_some(selected) {
+            no_values()
+        } else {
+            kernel_values(m, c, r)
+        },
     }
-    let Some(entry) = view selected else {
-        return kernel_values(m, c, r)
-    }
+    found.record = saves_proofs(r) && r.next.build != None
+    take found
+}
+
+fn standing_values(
+    m: source.syntax.Module,
+    c: Ctx,
+    r: Recording,
+    selected: Option[MemberEntry],
+    earlier: Option[SavedFacts],
+) -> Option[KeptValues] {
+    let saved = view earlier?
+    let entry = view selected?
+    let part = view r.previous.facts.values?
+    let mut found = unpack_values(m, c, entry, part.data)?
     let mut run: List[bool] = ir.empty_list()
     ir.fill(mut run, list.len(m.functions), false)
     constants_name(m, c, mut run)
     let changed = changed_bodies(r, list.len(run))
-    if folds(saved.facts, run, saved.head.dropped, changed) {
-        return no_values()
+    let kept = !folds(saved.facts, run, saved.head.dropped, changed)
+    if !kept {
+        let moved = runs_changed(saved.facts, saved.head.dropped, changed)
+        for k in 0u64 .. list.len(found.rows) {
+            if found.rows[k].clean && !list.is_empty(found.rows[k].runs) {
+                found.rows[k].clean = !runs_moved(m, c, m.constants[k].value, moved)
+            }
+        }
     }
-    let Some(part) = view r.previous.facts.values else {
-        return no_values()
-    }
-    let Some(mut found) = unpack_values(m, c, entry, part.data) else {
-        return no_values()
+    found.whole = kept && all_stand(m, c, found.rows) && admitted(m, c, entry, found.rows)
+    if !found.whole {
+        return Some(take found)
     }
     // Kernel rules inspect callees too. A changed path must first change
     // a body in the old closure, including any reachable drop code.
@@ -1267,10 +1302,77 @@ fn kept_values(
     }
     found.kernels = !folds(saved.facts, run, saved.head.dropped, changed)
     found.kernel_roots_known = found.kernels
-    if found.bounds == [0; 8] && map.len(c.ranges) == 0 {
-        r.values = ir.dup(part.data)
+    Some(take found)
+}
+
+// The functions that `folds` answers for when it starts from any one of them.
+fn runs_changed(a: AuthorityFacts, dropped: List[bool], changed: List[bool]) -> List[bool] {
+    let moved = facts_reaching(a, ir.dup(changed))
+    let mut drops = false
+    for i in 0u64 .. list.len(moved) {
+        drops = drops || moved[i] && dropped[i]
     }
-    take found
+    if !drops {
+        return take moved
+    }
+    let mut from = ir.dup(changed)
+    for i in 0u64 .. list.len(from) {
+        from[i] = from[i] || a.shape[i] & SHAPE_DROPS != 0
+    }
+    facts_reaching(a, take from)
+}
+
+// Whether evaluating `e` runs one of the functions in `moved`.
+fn runs_moved(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, moved: List[bool]) -> bool {
+    let mut named: List[bool] = ir.empty_list()
+    ir.fill(mut named, list.len(moved), false)
+    let mut dropped: List[bool] = ir.empty_list()
+    ir.fill(mut dropped, list.len(m.records), false)
+    mark_run(m, c, e, mut named, mut dropped)
+    for i in 0u64 .. list.len(moved) {
+        if named[i] && moved[i] {
+            return true
+        }
+    }
+    false
+}
+
+// Whether each constant that runs has a clean row.
+fn all_stand(m: source.syntax.Module, c: Ctx, rows: List[KeptConstant]) -> bool {
+    for k in 0u64 .. list.len(rows) {
+        if !rows[k].clean
+            || list.is_empty(rows[k].runs) && (runs_first(m, c, k) || assertion(m, c, k)) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether each package still pays for the runs in `rows` (MEM-34). A limit on the steps of a
+// package can be lower than when they ran.
+fn admitted(m: source.syntax.Module, c: Ctx, entry: MemberEntry, rows: List[KeptConstant]) -> bool {
+    let (targets, _) = target_plan(m, c)
+    let mut spent: List[u64] = ir.empty_list()
+    ir.fill(mut spent, list.len(m.packages) * list.len(targets), 0u64)
+    for k in 0u64 .. list.len(rows) {
+        if !computed_constant(m, c, k) && !assertion(m, c, k) {
+            continue
+        }
+        let p = constant_package(m, k)
+        let b = if p < list.len(entry.comptime) {
+            entry.comptime[p]
+        } else {
+            default_comptime()
+        }
+        let mut costs: List[RunCost] = ir.empty_list()
+        for run in view rows[k].runs {
+            ir.push(mut costs, RunCost(at: run.at, reads: rows[k].reads, steps: run.steps))
+        }
+        if option.is_some(charge_costs(targets, b, mut spent, p * list.len(targets), costs)) {
+            return false
+        }
+    }
+    true
 }
 
 // The code addresses that the last test run found and no changed body can have moved. `whole` says
@@ -1429,46 +1531,40 @@ fn unpack_addresses(buf: Bytes, moved: List[bool]) -> Option[closed.AddressBook]
     }
 }
 
-fn seal_budgets(entry: MemberEntry) -> Digest {
+// Names the rows of `pack_values` and the evaluator that found them. A change to either, or to what
+// a run costs, takes another name.
+const VALUE_ROWS: String = "hirsel.constant-runs.v1"
+
+// What every run of a build shares: the evaluator and the targets it tells apart.
+fn seal_runs(m: source.syntax.Module, c: Ctx) -> Digest {
+    let (targets, bound) = target_plan(m, c)
     let mut buf: Bytes = ir.empty_list()
-    put_budgets(mut buf, entry)
+    ir.extend(mut buf, string.as_bytes(VALUE_ROWS))
+    for t in targets {
+        put_u64(mut buf, t.row)
+        put_u32(mut buf, t.os)
+        put_u32(mut buf, t.arch)
+    }
+    if let Some((os, arch)) = bound {
+        put_u32(mut buf, os)
+        put_u32(mut buf, arch)
+    }
     digest_bytes(buf)
 }
 
-// Each string and frozen buffer once, in the order that the constants come to them, and behind
-// them the words of each constant.
-fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Bytes {
-    let mut places: Map[u64, u64] = map.new()
-    let mut buffers: Bytes = ir.empty_list()
-    let mut rows: Bytes = ir.empty_list()
-    for k in 0u64 .. list.len(c.const_words) {
-        let mut words = ir.dup(c.const_words[k])
-        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-        if !list.is_empty(words) {
-            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
-        }
-        for leaf in leaves {
-            let cursor = words[leaf.leaf]
-            let next = map.len(places)
-            words[leaf.leaf] = option.unwrap_or(ir.map_get(places, cursor), next)
-            if words[leaf.leaf] == next {
-                ir.map_insert(mut places, cursor, next)
-                let at = static_offset(cursor)
-                let size: u64 = int.widen(ir.word_le::[u32](c.statics, at))
-                par_put_bytes(mut buffers, ir.slice_list(c.statics, at + 8, at + 8 + size))
-            }
-        }
-        put_var(mut rows, list.len(words))
-        for word in words {
-            put_var(mut rows, word)
-        }
-    }
+// The runs of `book`'s constants behind what they hold for. The steps of a whole package are left
+// out, as each build charges them again.
+fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry, runs: Bytes) -> Bytes {
     let mut buf: Bytes = ir.empty_list()
-    put_digest(mut buf, seal_budgets(entry))
+    put_digest(mut buf, seal_runs(m, c))
     put_digest(mut buf, construction_key(c))
-    put_var(mut buf, map.len(places))
-    ir.extend(mut buf, buffers)
-    ir.extend(mut buf, rows)
+    put_var(mut buf, list.len(entry.comptime))
+    for b in entry.comptime {
+        put_var(mut buf, b.steps)
+        put_var(mut buf, b.bytes)
+        put_var(mut buf, int.widen(b.activations))
+    }
+    ir.extend(mut buf, runs)
     take buf
 }
 
@@ -1480,42 +1576,82 @@ fn unpack_values(
 ) -> Option[KeptValues] {
     let mut pos = 0u64
     let mut ok = true
-    if rd_digest(buf, mut pos, mut ok) != seal_budgets(entry) {
+    if rd_digest(buf, mut pos, mut ok) != seal_runs(m, c) {
         return None
     }
     let bounds = rd_digest(buf, mut pos, mut ok)
+    let packages = rd_count(buf, mut pos, mut ok)
+    if packages != list.len(entry.comptime) {
+        return None
+    }
+    let mut same_limits: List[bool] = ir.empty_list()
+    for b in entry.comptime {
+        let steps = rd_var(buf, mut pos, mut ok)
+        let size = rd_var(buf, mut pos, mut ok)
+        let activations = rd_var(buf, mut pos, mut ok)
+        ir.push(
+            mut same_limits,
+            steps == b.steps && size == b.bytes && activations == int.widen(b.activations),
+        )
+    }
+    let start = pos
     let mut buffers: List[Bytes] = ir.empty_list()
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
         ir.push(mut buffers, par_rd_bytes(buf, mut pos, mut ok))
     }
-    let mut rows: List[KeptWords] = ir.empty_list()
+    let mut rows: List[KeptConstant] = ir.empty_list()
     for k in 0u64 .. list.len(m.constants) {
-        let mut words: List[u64] = ir.empty_list()
-        for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
-            ir.push(mut words, rd_var(buf, mut pos, mut ok))
-        }
-        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-        if !list.is_empty(words) {
-            let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)?
-        }
-        for leaf in leaves {
-            if words[leaf.leaf] >= list.len(buffers) {
+        let p = constant_package(m, k)
+        let mut row = KeptConstant(
+            reads: 0,
+            built: 0,
+            clean: p >= list.len(same_limits) || same_limits[p],
+            runs: ir.empty_list(),
+        )
+        let count = rd_count(buf, mut pos, mut ok)
+        if count > 0 {
+            row.reads = int.truncate(rd_var(buf, mut pos, mut ok))
+            row.built = rd_var(buf, mut pos, mut ok)
+            if row.built >= count {
                 return None
             }
         }
-        ir.push(mut rows, KeptWords(words: take words, leaves: take leaves))
+        for _ in 0u64 .. count {
+            let at = rd_var(buf, mut pos, mut ok)
+            let steps = rd_var(buf, mut pos, mut ok)
+            let mut words: List[u64] = ir.empty_list()
+            for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+                ir.push(mut words, rd_var(buf, mut pos, mut ok))
+            }
+            let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+            if !list.is_empty(words) {
+                let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)?
+            }
+            for leaf in leaves {
+                if words[leaf.leaf] >= list.len(buffers) {
+                    return None
+                }
+            }
+            ir.push(
+                mut row.runs,
+                KeptRun(at: at, steps: steps, words: take words, leaves: take leaves),
+            )
+        }
+        ir.push(mut rows, take row)
     }
     if !ok || pos != list.len(buf) {
         return None
     }
     Some(KeptValues(
-        whole: true,
+        whole: false,
         kernels: false,
         kernel_roots_known: false,
         kernel_roots: [],
         bounds: bounds,
+        record: false,
         rows: take rows,
         buffers: take buffers,
+        data: ir.dup(ir.slice_list(buf, start, list.len(buf))),
     ))
 }
 
@@ -1907,7 +2043,9 @@ fn end_headers(
         || map.len(c.item.inspection.unresolved) > 0
         || c.item.inspection.declined
     if headers.handed.on {
-        if failed || refused {
+        // An initializer that needs a copy still to be made is refused for now. The next pass
+        // checks it beside the copy.
+        if failed || refused && !requested(c) {
             compile_stats.enter(mut s.stats.sections)
             let why = if headers.handed.broken == "" {
                 "refused"
@@ -1921,6 +2059,10 @@ fn end_headers(
         if headers.settled {
             headers.handed = no_handed()
         }
+    }
+    // It ended before it could name the items that wait for a copy, so the next checks every one.
+    if failed && requested(c) {
+        headers.settled = false
     }
     if headers.log.on && headers.settled && !failed {
         let log = replace(mut headers.log, no_log())
