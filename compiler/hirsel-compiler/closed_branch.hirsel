@@ -209,7 +209,7 @@ fn bind_parts(
 ) -> Result[(), Issue] {
     let index: u64 = int.widen(p.index)
     let kind = c.pat_kind[index]
-    if kind == patterns.P_WILD || kind == patterns.P_VALUE {
+    if kind == patterns.P_WILD || kind == patterns.P_VALUE || kind == patterns.P_RANGE {
         return Ok(())
     }
     if kind == patterns.P_BIND {
@@ -1222,6 +1222,25 @@ fn names_whole(m: source.syntax.Module, c: check.Checked, arms: source.syntax.Ra
     true
 }
 
+fn arm_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    held: u32,
+    ptr: u32,
+    want: u32,
+    site: u32,
+) -> Result[u32, Issue] {
+    if w.terminated || want == held {
+        return Ok(ptr)
+    }
+    let Some(layout) = declared(c, ids, held) else {
+        return Error(Layout(held))
+    }
+    let base = declared_place(mut w, 1, ptr, layout.row)
+    held_at(c, ids, mut w, held, base, want, site)
+}
+
 fn match_value(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1234,21 +1253,27 @@ fn match_value(
     output: u32,
 ) -> Result[u32, Issue] {
     let held = c.types[int.widen(subject.index)]
-    let held_inner = types.held(c.tys, held)
-    // A normal match on a Box, Arc or Shared holder reads its payload in place.
-    let through = w.normal
-        && case_count(m, c, held) == 0
-        && !types.is_product(c.tys, held)
-        && (case_count(m, c, held_inner) != 0 || types.is_product(c.tys, held_inner))
-    let t = if through {
-        held_inner
+    let inner = if w.normal {
+        innermost_payload(c, held)
+    } else {
+        held
+    }
+    let mut any_through = false
+    if inner != held {
+        for k in check.low(arms) .. check.high(arms) {
+            if c.pat_ty[int.widen(m.arms[k].pattern.index)] != held {
+                any_through = true
+                break
+            }
+        }
+    }
+    let t = if any_through {
+        inner
     } else {
         held
     }
     let is_product = types.is_product(c.tys, t) || composite(t) && document_type(c, t)
     let keyword = check.token_text(m, token)
-    // The parser represents while let as a match with a break on failure.
-    // The matching arm enters the body directly, without a match result join.
     let repeating = keyword == "while"
     if repeating
         && !ids.hook
@@ -1258,7 +1283,9 @@ fn match_value(
         && !types.plain(m, c.tys, c.field_ty, t) {
         return Error(Expression(x.index))
     }
-    if arms.len != 0 && (types.is_integer(t) || t == types.CHAR || t == types.BOOL) {
+    if !any_through
+        && arms.len != 0
+        && (types.is_integer(t) || t == types.CHAR || t == types.BOOL) {
         open_arms(m, c, ids, mut w, x)?
         return scalar_match(m, c, ids, mut w, x, subject, arms, keyword != "match", output)
     }
@@ -1269,15 +1296,11 @@ fn match_value(
             && c.pat_kind[int.widen(a.pattern.index)] != patterns.P_ALT
             && !has_nested_tag(m, c, a.pattern) {
             let before = list.len(w.owned_text)
-            let mut ptr = if through {
-                holder_payload(m, c, ids, mut w, subject)?
-            } else {
-                subject_value(m, c, ids, mut w, subject, arms)?
-            }
+            let mut ptr = subject_value(m, c, ids, mut w, subject, arms)?
             share_guard(c, mut w, subject, ptr)
-            let owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
+            let owned = w.normal && owned_subject(m, c, ids, w, subject)
             if keyword != "match" {
-                let row = match declared(c, ids, t) {
+                let row = match declared(c, ids, held) {
                     Some(layout) if owned => Some(layout.row),
                     None | Some(..) => None,
                 }
@@ -1285,26 +1308,33 @@ fn match_value(
             }
             open_own(m, c, ids, mut w, x, before)?
             let held_at = list.len(w.owned_text)
+            let arm_ty = c.pat_ty[int.widen(a.pattern.index)]
+            let arm_through = arm_ty != held
             let record = c.pat_kind[int.widen(a.pattern.index)] == patterns.P_RECORD
-            let opens = if owned && record {
-                resource_layout(c, ids, t)
+            let opens = if owned && !arm_through && record {
+                resource_layout(c, ids, held)
             } else {
                 None
             }
             if ir.map_contains(w.beyond, x.index) {
                 ptr = hold_subject(m, c, ids, mut w, x, subject, ptr, owned)?
-                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, false)?
+                let matched = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
+                bind_subject(m, c, ids, mut w, a.pattern, matched, x.index, false)?
             } else if let Some(res) = opens {
                 destructure_resource(m, c, ids, mut w, a.pattern, ptr, res, x.index)?
-            } else if owned && record && splits_record(m, c, ids, t, a.pattern, keyword) {
+            } else if owned
+                && !arm_through
+                && record
+                && splits_record(m, c, ids, held, a.pattern, keyword) {
                 w.opening = true
                 pattern_fields(m, c, ids, mut w, a.pattern, ptr, x.index, false, true)?
                 w.opening = false
             } else {
                 if owned {
-                    ptr = own_subject(c, ids, mut w, t, ptr)?
+                    ptr = own_subject(c, ids, mut w, held, ptr)?
                 }
-                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, owned)?
+                let matched = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
+                bind_subject(m, c, ids, mut w, a.pattern, matched, x.index, owned && !arm_through)?
             }
             let owners = ir.dup(list.slice(w.owned_text, held_at, list.len(w.owned_text)))
             open_arms(m, c, ids, mut w, x)?
@@ -1316,12 +1346,14 @@ fn match_value(
         }
     }
     let text = text_pattern(c, ids, t)
-    if (case_count(m, c, t) == 0 && !is_product && !text && !named) || arms.len == 0 {
+    let scalar_inner = any_through && (types.is_integer(t) || t == types.CHAR || t == types.BOOL)
+    if (case_count(m, c, t) == 0 && !is_product && !text && !scalar_inner && !named)
+        || arms.len == 0 {
         return Error(Expression(x.index))
     }
     let layout_row = match declared(c, ids, t) {
         Some(l) => l.row,
-        None if named => check.NONE,
+        None if named || scalar_inner => check.NONE,
         None => return Error(Layout(t)),
     }
     let outside = list.len(w.owned_text)
@@ -1330,7 +1362,7 @@ fn match_value(
     let mut virtual_tuple = false
     let mut virtual_owners: List[u32] = ir.empty_list()
     if w.normal
-        && !through
+        && !any_through
         && keyword == "match"
         && !owned_subject(m, c, ids, w, subject)
         && !owns_error(m, c, ids, w, subject)
@@ -1361,17 +1393,13 @@ fn match_value(
         }
     }
     if !virtual_tuple {
-        ptr = if through {
-            holder_payload(m, c, ids, mut w, subject)?
-        } else {
-            subject_value(m, c, ids, mut w, subject, arms)?
-        }
+        ptr = subject_value(m, c, ids, mut w, subject, arms)?
         share_guard(c, mut w, subject, ptr)
-        owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
+        owned = w.normal && owned_subject(m, c, ids, w, subject)
     }
     open_own(m, c, ids, mut w, x, outside)?
     let held_at = list.len(w.owned_text)
-    if !through && !virtual_tuple {
+    if !virtual_tuple {
         ptr = hold_subject(m, c, ids, mut w, x, subject, ptr, owned)?
     }
     let owners = if virtual_tuple {
@@ -1391,7 +1419,9 @@ fn match_value(
     }
     if arms.len > 1 && end_at == first + 1 {
         let a = m.arms[first]
-        bind_parts(m, c, ids, mut w, a.pattern, ptr, x.index)?
+        let arm_ty = c.pat_ty[int.widen(a.pattern.index)]
+        let arm_ptr = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
+        bind_parts(m, c, ids, mut w, a.pattern, arm_ptr, x.index)?
         let v = only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)?
         if keyword == "match" {
             end_unread(m, c, ids, mut w, x, arms, end_at, owners, !owned)
@@ -1402,8 +1432,11 @@ fn match_value(
         let a = m.arms[first]
         let other = m.arms[first + 1]
         let at: u64 = int.widen(a.pattern.index)
+        let arm_ty = c.pat_ty[at]
+        let arm_through = arm_ty != held
         let record_pat = c.pat_kind[at] == patterns.P_RECORD
-            || text && c.pat_kind[at] == patterns.P_VALUE
+            || (text || scalar_inner)
+                && (c.pat_kind[at] == patterns.P_VALUE || c.pat_kind[at] == patterns.P_RANGE)
         let either = c.pat_kind[at] == patterns.P_ALT
         if (c.pat_kind[at] != patterns.P_TAG && !record_pat && !either)
             || c.pat_kind[int.widen(other.pattern.index)] != patterns.P_WILD
@@ -1412,13 +1445,14 @@ fn match_value(
             return Error(Expression(x.index))
         }
         let nested = record_pat || either || has_nested_tag(m, c, a.pattern)
+        let arm_ptr = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
         let yes = block(mut w)
         let no = block(mut w)
         if nested {
-            test_pattern(m, c, ids, mut w, a.pattern, ptr, no, x.index)?
+            test_pattern(m, c, ids, mut w, a.pattern, arm_ptr, no, x.index)?
             jump(mut w, yes)
         } else {
-            arm_test(mut w, ptr, layout_row, c.pat_target[at], yes, no)?
+            arm_test(mut w, arm_ptr, layout_row, c.pat_target[at], yes, no)?
         }
         start(mut w, no, 0)
         let prior = w.erased_drops
@@ -1449,17 +1483,17 @@ fn match_value(
             without_error(c, mut w, a.pattern, owners)?
         }
         end_temporaries(mut w, outside, check.NONE, None)
-        let opens = opens_arm(m, c, ids, w, subject, a.pattern, owned)
+        let opens = !arm_through && opens_arm(m, c, ids, w, subject, a.pattern, owned)
         if nested {
-            bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, opens)?
+            bind_subject(m, c, ids, mut w, a.pattern, arm_ptr, x.index, opens)?
         } else {
             if repeating {
-                pattern_fields(m, c, ids, mut w, a.pattern, ptr, x.index, true, false)?
+                pattern_fields(m, c, ids, mut w, a.pattern, arm_ptr, x.index, true, false)?
             } else {
                 let chosen = block(mut w)
                 jump_to(mut w, chosen)
             }
-            chosen_arm(m, c, ids, mut w, ptr, layout_row, a.pattern, x.index, opens)?
+            chosen_arm(m, c, ids, mut w, arm_ptr, layout_row, a.pattern, x.index, opens)?
         }
         return only_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], output)
     }
@@ -1500,9 +1534,12 @@ fn match_value(
         }
         let a = m.arms[k]
         let at: u64 = int.widen(a.pattern.index)
+        let arm_ty = c.pat_ty[at]
+        let arm_through = arm_ty != held
+        let arm_ptr = arm_value(c, ids, mut w, held, ptr, arm_ty, x.index)?
         let nested = has_nested_tag(m, c, a.pattern)
         let mut next = check.NONE
-        let opens = opens_arm(m, c, ids, w, subject, a.pattern, owned)
+        let opens = !arm_through && opens_arm(m, c, ids, w, subject, a.pattern, owned)
         w.guarding = a.guard != None
         if c.pat_kind[at] == patterns.P_TAG {
             // Only a constructor whose inhabitance depends on a formal
@@ -1513,18 +1550,20 @@ fn match_value(
             }
             next = block(mut w)
             if nested {
-                test_pattern(m, c, ids, mut w, a.pattern, ptr, next, x.index)?
-                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, opens)?
+                test_pattern(m, c, ids, mut w, a.pattern, arm_ptr, next, x.index)?
+                bind_subject(m, c, ids, mut w, a.pattern, arm_ptr, x.index, opens)?
             } else {
                 let yes = block(mut w)
-                arm_test(mut w, ptr, layout_row, c.pat_target[at], yes, next)?
+                arm_test(mut w, arm_ptr, layout_row, c.pat_target[at], yes, next)?
                 start(mut w, yes, 0)
-                chosen_arm(m, c, ids, mut w, ptr, layout_row, a.pattern, x.index, opens)?
+                chosen_arm(m, c, ids, mut w, arm_ptr, layout_row, a.pattern, x.index, opens)?
             }
-        } else if c.pat_kind[at] == patterns.P_ALT || text && c.pat_kind[at] == patterns.P_VALUE {
+        } else if c.pat_kind[at] == patterns.P_ALT
+            || (text || scalar_inner)
+                && (c.pat_kind[at] == patterns.P_VALUE || c.pat_kind[at] == patterns.P_RANGE) {
             next = block(mut w)
-            test_pattern(m, c, ids, mut w, a.pattern, ptr, next, x.index)?
-            bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, opens)?
+            test_pattern(m, c, ids, mut w, a.pattern, arm_ptr, next, x.index)?
+            bind_subject(m, c, ids, mut w, a.pattern, arm_ptr, x.index, opens)?
         } else if c.pat_kind[at] == patterns.P_RECORD {
             if nested || a.guard != None {
                 next = block(mut w)
@@ -1532,9 +1571,9 @@ fn match_value(
                 return Error(Expression(x.index))
             }
             if nested {
-                test_pattern(m, c, ids, mut w, a.pattern, ptr, next, x.index)?
+                test_pattern(m, c, ids, mut w, a.pattern, arm_ptr, next, x.index)?
             }
-            bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, opens)?
+            bind_subject(m, c, ids, mut w, a.pattern, arm_ptr, x.index, opens)?
         } else if c.pat_kind[at] == patterns.P_WILD || c.pat_kind[at] == patterns.P_BIND {
             if a.guard == None && k + 1 != end_at {
                 return Error(Expression(x.index))
@@ -1543,13 +1582,13 @@ fn match_value(
                 next = block(mut w)
             }
             if c.pat_kind[at] == patterns.P_BIND {
-                bind_subject(m, c, ids, mut w, a.pattern, ptr, x.index, opens)?
+                bind_subject(m, c, ids, mut w, a.pattern, arm_ptr, x.index, opens)?
             }
         } else {
             return Error(Expression(x.index))
         }
         if let Some(guard) = a.guard {
-            arm_guard(m, c, ids, mut w, a.pattern, ptr, guard, next, x.index, opens)?
+            arm_guard(m, c, ids, mut w, a.pattern, arm_ptr, guard, next, x.index, opens)?
         }
         if keyword == "if" && k != first {
             end_refused(m, mut w, x)?
