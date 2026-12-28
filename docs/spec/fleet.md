@@ -561,7 +561,8 @@ move.
   App over builds its own. Only then does the App name the new record. Its activation, assembly
   and process stay as they are. Until the new record is there, no other host of the new version
   can take the App over, and deploying the same source is not unchanged: it admits the release
-  and writes a record.
+  and writes a record. The host that takes over runs its own build of the release under the same
+  activation, so a call is checked against the image that runs, not the one in the Store's row.
 - **When the release cannot be renewed.** The App keeps its old record and goes on serving. A
   deploy, a move or the removal of the App ends the work, and the host does not wait for it.
   After a failure that can pass, such as a full launcher or an unreachable bucket, the host
