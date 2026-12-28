@@ -731,6 +731,15 @@ call intent. The original selection and arguments recover the same request
 after a lost issue reply. Changing either after issuance conflicts.
 Removing and later approving the selection again does not revive that request.
 
+During an update the serving release answers calls until takeover. The host
+reports “This call was not applied” only when the serving Runner stopped a
+transaction at the write pause before submitting it, and the host witnessed
+its issuance and only dispatch. The host releases the operation and request
+together before reporting this. Retry with the same operation ID, issuing a
+new request against the serving release with its current approval. A lost
+reply, cancellation, competing dispatch or restart leaves the original
+binding in place. A pause on a later attempt cannot settle an earlier one.
+
 ### Calls from a serving Place
 
 The host opens the caller's session with `AppHostedSessionAsk` and approves the
@@ -764,6 +773,8 @@ This example assumes one approved offer. Choose an offer from the returned list,
 encode the arguments using its schema and save the selection, arguments and a
 16-byte operation ID before issuance. Repeat an uncertain issuance with that record.
 Dispatch performs one exchange and never retries automatically.
+`platform.hosted.NotApplied` means the App is changing versions. Issue
+again with the same operation ID once the selected offer is available.
 
 A manager can use its existing `places.Places` parameter instead. Bind
 `let p = places.restrict(repos, [places.Hosted])` and use

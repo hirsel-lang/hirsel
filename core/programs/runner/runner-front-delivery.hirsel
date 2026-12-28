@@ -14,7 +14,7 @@ pub type FrontRequest: codec + send =
     | InvokePermission(PermissionContext, PermissionOffer, Bytes)
     | SubscribePermission(PermissionContext, PermissionOffer, Bytes)
 
-pub type FrontResult: codec + send = Slots(Frame, List[Entry]) | Answer(Frame)
+pub type FrontResult: codec + send = Slots(Frame, List[Entry]) | Answer(Frame) | WritePaused
 
 type FrontPreparation: send {
     delivery: FrontDelivery,
@@ -30,6 +30,7 @@ fn ticket_cancelled(flag: Latest[bool]) -> bool {
 
 type FrontPlan: send =
     PlacedSlots(Frame, List[Entry])
+    | PausedWrite
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
     | Computed(u64, Outcome)
@@ -87,7 +88,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     publisher: PublisherPost,
     drain: Option[HeadDrain],
-    closed: bool,
+    paused: bool,
     op: FrontPreparation,
 ) -> Result[FrontPlan, places.CallError] waits {
     let Some(ctl) = view drain else {
@@ -95,8 +96,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
     }
     let d = view op.delivery
     let now = host.mono_ns(ctl.clock)
-    if closed
-        || ticket_cancelled(op.cancelled)
+    if ticket_cancelled(op.cancelled)
         || now >= op.end
         || option.is_some(drain_window(latest.read(ctl.window)))
         || !front_caller(d.caller)
@@ -104,6 +104,14 @@ fn front_prepare[G: send, H: shareable + inert + send](
         || deployment_digest(serving_executable(ctl.fields), serving_assets(ctl.fields))
             != d.release {
         return Error(Denied)
+    }
+    if paused {
+        let InvokePermission(_, offer, _) = view d.request else {
+            return Error(Denied)
+        }
+        if offer.kind != Transact {
+            return Error(Denied)
+        }
     }
     match view d.request {
         PlaceSlots(wants, window) => {
@@ -188,7 +196,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 || ticket_cancelled(op.cancelled) {
                 return Error(Denied)
             }
-            match offer.kind {
+            let plan: Result[FrontPlan, places.CallError] = match offer.kind {
                 Compute => Ok(Computed(store.version(store.snapshot(db)), call(r, key, arg))),
                 Query => Ok(ReadView(
                     share_post(publisher),
@@ -238,6 +246,11 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 },
                 runner.Transact | runner.Granted | Room | runner.Event => Error(Denied),
             }
+            if paused {
+                let _ = plan?
+                return Ok(PausedWrite)
+            }
+            take plan
         },
         InvokeSlot(selected, item) => {
             let key = front_registered(r, selected, Transact)?
@@ -427,6 +440,7 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
     }
     match take plan {
         PlacedSlots(take welcome, take answers) => Ok(Slots(take welcome, take answers)),
+        PausedWrite => Ok(WritePaused),
         Computed(
             version,
             take result,

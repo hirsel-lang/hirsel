@@ -905,6 +905,7 @@ type AppCall {
     target: launcher.Child,
     deadline: u64,
     grant: Bytes,
+    first_write: Option[(Bytes, store.GrantReceipt)],
     kind: AppDeliveryKind,
     selection: operator.AppSelection,
 }
@@ -1203,6 +1204,7 @@ fn app_deliver(
 ) -> Result[(), DeploymentError] waits {
     let (take checked, index, take release, take name) = take target
     let offer = clone(checked.offers[index])
+    let writing = offer.kind == Transact
     if list.len(args) > offer.args_max {
         return Error(app_denied())
     }
@@ -1254,6 +1256,14 @@ fn app_deliver(
     let end = int.checked_add(origin, deadline) ?=> |_| app_denied()
     let ticket = next_call_ticket(mut h) ?=> |_| app_denied()
     let target = child_of(name, scope.birth, scope.generation)
+    let mut first_write: Option[(Bytes, store.GrantReceipt)] = None
+    // A second dispatch spends the evidence even if it is cancelled before the first answers.
+    if let Some(AwaitDispatch) = map.remove(mut h.calls.fresh, binding.request) {
+        if writing {
+            map.insert(mut h.calls.fresh, clone(binding.request), FirstDispatch)
+            first_write = Some((app_operation_key(grant, binding.operation), clone(binding)))
+        }
+    }
     map.insert(
         mut h.calls.apps,
         ticket,
@@ -1263,6 +1273,7 @@ fn app_deliver(
             deadline,
             place: clone(place),
             grant: clone(grant.grant),
+            first_write: take first_write,
             kind,
             selection: clone(selection),
         ),
@@ -1754,6 +1765,42 @@ fn app_answer(
         return
     }
     let current = app_pending_current(h, call)
+    let paused = reply == app_pause_reply()
+    let mut released = false
+    if let Some((key, binding)) = view call.first_write {
+        if let Some(FirstDispatch) = map.remove(mut h.calls.fresh, binding.request) {
+            if paused && current {
+                if let Ok(true) = app_release_paused_write(mut h, key, binding) {
+                    released = true
+                }
+            }
+        }
+    }
+    if paused {
+        if let Some((child, n)) = view call.place {
+            let mut body = place_tag(
+                if released {
+                    PLACE_OK
+                } else {
+                    PLACE_UNAVAILABLE
+                },
+            )
+            if released {
+                list.append(mut body, reply)
+            }
+            list.push(mut out, PlacesAnswered(clone(child), n, take body))
+        } else if released {
+            refuse(
+                mut h,
+                call.conn,
+                ConflictClass,
+                "The App is changing versions. This call was not applied. Retry with the same request ID.",
+            )
+        } else {
+            refuse(mut h, call.conn, BusyClass, "application call outcome unknown")
+        }
+        return
+    }
     if let Some((child, n)) = view call.place {
         let mut body = place_tag(
             if current {
@@ -1773,6 +1820,13 @@ fn app_answer(
     } else {
         deployment_refuse(mut h, call.conn, app_denied())
     }
+}
+
+fn app_pause_reply() -> Bytes {
+    let mut reply: Bytes = b"\x00"
+    let paused: runner.FrontResult = WritePaused
+    list.append(mut reply, plan_bytes(paused))
+    take reply
 }
 
 fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launcher.Request]) waits {
