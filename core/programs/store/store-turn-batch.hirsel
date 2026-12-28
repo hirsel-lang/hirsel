@@ -152,13 +152,12 @@ fn turn_captures_tiered(mut db: Db) -> bool {
 }
 
 // An overwrite in place changes only the collection tree's stamp in what the turn remembers.
-fn carry_inline_turn(mut db: Db, from: u64, to: u64) -> bool {
-    if let BatchActive(mut active) = db.turn_batch {
-        if let Some(mut known) = active.resident {
-            if known.root == from && to != 0 {
-                known.root = to
-                return true
-            }
+// False when the turn remembers no such tree.
+fn carry_inline_turn(mut active: ActiveTurnBatch, from: u64, to: u64) -> bool {
+    if let Some(mut known) = active.resident {
+        if known.root == from {
+            known.root = to
+            return true
         }
     }
     false
@@ -990,6 +989,10 @@ fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), 
     if size == 0 {
         return Ok(())
     }
+    stage_turn_bytes(mut db, size)
+}
+
+fn stage_turn_bytes(mut db: Db, size: u64) -> Result[(), Error] waits {
     {
         let DiskDb(state) = view db.mode else {
             fail("store: a disk store is required")
@@ -1066,15 +1069,15 @@ fn turn_streams_admitted(mut db: Db, mut ran: RanDraft, rows: u64) -> bool {
 
 // The frame bytes this draft adds to the staged group. None sends the draft to
 // `admit_draft_for_commit`, which alone refuses or settles a commit.
-fn turn_frame_admitted(db: Db, ran: RanDraft) -> Option[u64] {
+fn turn_frame_admitted(db: Db, frame: Option[format.DraftFrame]) -> Option[u64] {
     let DiskDb(state) = view db.mode else {
-        return if option.is_none(ran.draft.frame) {
+        return if option.is_none(frame) {
             Some(0u64)
         } else {
             None
         }
     }
-    let Some(InGroup(size)) = view ran.draft.frame else {
+    let Some(InGroup(size)) = view frame else {
         return None
     }
     if !dir_batch_staging_active(db) {
@@ -1092,8 +1095,7 @@ fn turn_frame_admitted(db: Db, ran: RanDraft) -> Option[u64] {
 
 type TurnCommit {
     ticket: Ticket,
-    window_slot: Option[u64],
-    remembered: bool
+    window_slot: Option[u64]
 }
 
 // Commits same-width overwrites in one page walk when no snapshot shares an
@@ -1107,7 +1109,7 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
         || over_bound(db, ran) {
         return None
     }
-    let size = turn_frame_admitted(db, ran)?
+    let size = turn_frame_admitted(db, ran.draft.frame)?
     let stream_rows = pages.data_row_count(ran.draft.stream_ops)
     let deferred = txn.streams_deferred(ran.draft.pages)
     if deferred {
@@ -1148,15 +1150,6 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
             coalesce_turn_stream_edits(mut active.streams, mut ran.draft.stream_ops)
         }
     }
-    let mut remembered = false
-    if ran.draft.placed {
-        let from = ran.draft.base_stamp
-        let to = pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.collections)
-        if let Some(scratch) = view db.writer_scratch.scratch {
-            txn.carry_hot_rows(scratch.warm, from, to)
-        }
-        remembered = carry_inline_turn(mut db, from, to)
-    }
     db.accounting.resident = ran.draft.live
     pages.advance_head(mut db.holders, 0u64, ran.info.at)
     db.accounting.changes += 1
@@ -1187,8 +1180,89 @@ fn commit_unshared_in_turn(mut db: Db, mut ran: RanDraft) -> Option[TurnCommit] 
             mark: Journal(sequence, head.id, head.head),
         ),
         window_slot: window_slot,
-        remembered: remembered,
     ))
+}
+
+// `commit_unshared_in_turn` for a placed draft, which edits data rows alone and needs no plan.
+// None leaves the head, the pages and the draft as they were.
+fn commit_placed_in_turn(mut db: Db, draft: txn.Prepared, info: CallInfo) -> Option[(Ticket, u64)] {
+    if has_lazy_checkpoint(db)
+        || draft.live
+            > txn.available_resident(
+                db.accounting,
+                txn.draft_credit(db.call_streams.keyed_credit, draft.keyed),
+            ) {
+        return None
+    }
+    let BatchActive(_) = view db.turn_batch else {
+        return None
+    }
+    let size = turn_frame_admitted(db, draft.frame)?
+    if !pages.edit_inline_collection(
+        mut db.holders,
+        0u64,
+        scoped fn(mut tree: pages.PageTree) -> bool {
+            txn.overwrite_placed(mut tree, draft)
+        },
+    ) {
+        return None
+    }
+    if let Some(scratch) = view db.writer_scratch.scratch {
+        txn.carry_hot_rows(scratch.warm, draft.base_stamp, draft.first_stamp)
+    }
+    let mut carried = false
+    if let BatchActive(mut active) = db.turn_batch {
+        carried = carry_inline_turn(mut active, draft.base_stamp, draft.first_stamp)
+        if active.followers != NoFollowers {
+            active.followers = FollowersDirty
+        }
+    }
+    if !carried {
+        remember_inline_turn(mut db, true)
+    }
+    db.accounting.resident = draft.live
+    pages.advance_head(mut db.holders, 0u64, info.at)
+    db.accounting.changes += 1
+    let sequence = if let DiskDb(mut state) = db.mode {
+        advance_frame_offset(mut state, size)
+        db.frame_seq += 1
+        db.frame_seq
+    } else {
+        db.accounting.changes
+    }
+    Some((
+        Ticket(
+            store: db.store,
+            open: open_token(db),
+            // The call was numbered as the head this commit advances to.
+            mark: Journal(sequence, info.id.branch, info.id.version),
+        ),
+        size,
+    ))
+}
+
+fn finish_placed_in_turn[R, A](
+    mut db: Db,
+    take value: Result[R, A],
+    take prepared: Box[txn.Prepared],
+    info: CallInfo,
+) -> Result[Outcome[R, A], Error] waits {
+    let mut draft = take prepared
+    if let Some((ticket, size)) = commit_placed_in_turn(mut db, draft, info) {
+        if let Some(scratch) = view db.writer_scratch.scratch {
+            txn.recycle_prepared(scratch.prepared, scratch.cache, scratch.warm, take draft)
+        }
+        if size != 0 {
+            stage_turn_bytes(mut db, size)?
+        }
+        return Ok(committed_outcome(take value, ticket, info, None))
+    }
+    txn.plan_placed_draft(mut draft, pages.holder_heads(db.holders)[0].roots.collections.root)
+    finish_draft_in_turn(
+        mut db,
+        take value,
+        txn.RanDraft(draft: take draft, info: info, reads: None),
+    )
 }
 
 fn prof_turn_overwrite(db: Db, ran: RanDraft, edited: u64, stream_rows: u64) {
@@ -1694,13 +1768,12 @@ fn stage_placed_frame(
     let mut draft = take held
     list.truncate(mut active, start)
     pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
-    list.put_word_le(mut active, 0x00010011u64 | ((size - 16) << 32))
-    list.put_word_le(mut active, 0u64)
-    list.put_word_le(mut active, ci.id.branch)
-    list.put_word_le(mut active, ci.id.version)
-    list.put_word_le(mut active, ci.at)
-    txn.stage_placed_rows(mut active, draft.ops)
-    assert(list.len(active) == start + size)
+    list.fill(mut active, size, 0u8)
+    list.set_word_le(mut active, start, 0x00010011u64 | ((size - 16) << 32))
+    list.set_word_le(mut active, start + 16, ci.id.branch)
+    list.set_word_le(mut active, start + 20, ci.id.version)
+    list.set_word_le(mut active, start + 28, ci.at)
+    assert(txn.stage_placed_rows(mut active, start + 36, draft.ops) == start + size)
     draft.frame = Some(InGroup(size))
     Ok(take draft)
 }
@@ -1716,9 +1789,7 @@ fn finish_draft_in_turn[R, A](
         let info = draft.info
         let reads = replace(mut draft.reads, None)
         recycle_ran_draft(mut db, take draft)
-        if !committed.remembered {
-            remember_inline_turn(mut db, true)
-        }
+        remember_inline_turn(mut db, true)
         stage_turn_frame(mut db, frame)?
         return Ok(committed_outcome(take value, committed.ticket, info, take reads))
     }
@@ -1774,19 +1845,15 @@ fn run_draft_in_turn_once[R, A](
         }
         let track = view scratch.track
         let local_cache = view scratch.cache
+        let head = view pages.holder_heads(db.holders)[0]
         txn.reserve_prepared(scratch.prepared)
         txn.reset_tx_track(track)
         txn.ready_row_arena(local_cache)
-        txn.begin_warm_call(
-            scratch.warm,
-            pages.holder_heads(db.holders)[0].id,
-            pages.holder_point_gen(db.holders),
-        )
+        txn.begin_warm_call(scratch.warm, head.id, pages.holder_point_gen(db.holders))
         let perform: scoped[view] fn() -> (
             Finished[R, A],
             u64,
         ) = scoped fn() -> (Finished[R, A], u64) {
-            let head = view pages.holder_heads(db.holders)[0]
             let finished: Finished[
                 R,
                 A,
@@ -1870,11 +1937,7 @@ fn run_draft_in_turn_once[R, A](
                 Prepared(take outcome, take prepared) => {
                     let info = CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None)
                     if prepared.placed {
-                        return finish_draft_in_turn(
-                            mut db,
-                            take outcome,
-                            txn.RanDraft(draft: take prepared, info: info, reads: None),
-                        )
+                        return finish_placed_in_turn(mut db, take outcome, take prepared, info)
                     }
                     let accepted: Ran[
                         R,
@@ -1943,13 +2006,10 @@ pub fn run_draft_in_turn[R, A](
         note_journal_failure(mut db, ran)
         return take ran
     }
-    let ci = call_info(
-        db.store,
-        0u32,
-        pages.holder_heads(db.holders)[0u64].head + 1u64,
-        wall,
-        pages.holder_heads(db.holders)[0u64].at,
-    )
+    let ci = {
+        let head = view pages.holder_heads(db.holders)[0u64]
+        call_info(db.store, 0u32, head.head + 1u64, wall, head.at)
+    }
     let ran = run_draft_in_turn_once(mut db, ci, steps, body)
     note_journal_failure(mut db, ran)
     take ran

@@ -547,7 +547,7 @@ pkg type Prepared {
     admits_data: bool,
     admits_rows: bool,
     disposition: PreparedDisposition,
-    // Sealed with its page plan, by `seal_placed`.
+    // Sealed from its rows' places, by `seal_placed`.
     placed: bool
 }
 
@@ -732,13 +732,15 @@ fn placed_row(rows: pages.DataRows, slot: u64) -> bool noalloc {
     rows.places[slot].value != 0 && row.prior == Some(1 + width) && option.is_none(row.trim)
 }
 
-/// Seal and plan a draft of nothing but overwrites whose places this call's reads proved. None
-/// leaves the draft to `seal_prepared`, which also refuses a plan over the memory bound.
+/// Seal a draft of nothing but overwrites whose places this call's reads proved. None leaves
+/// the draft to `seal_prepared`, which also refuses a plan over the memory bound. A draft not
+/// `planned` here still pays for its plan, which only `plan_placed_draft` builds.
 pkg fn seal_placed(
     mut owned: TxOwned,
     base: pages.Roots,
     track: core.Cell[TxTrack],
     pool: PreparedPool,
+    planned: bool,
 ) -> Option[Box[Prepared]] {
     let rows = view owned.ops.rows
     let swap = !pages.rows_ascending(rows)
@@ -767,42 +769,32 @@ pkg fn seal_placed(
         || (count == 2 && !placed_row(rows, 1)) {
         return None
     }
+    let (left, right) = if swap {
+        (1u64, 0u64)
+    } else {
+        (0u64, 1u64)
+    }
+    let (
+        charge,
+        stamps,
+    ) = page_layout.placed_cost(
+        base.collections.root,
+        rows.places[left],
+        rows.places[right],
+        count == 2,
+    )?
+    let first_stamp = owned.private_from
+    let next = int.checked_add(first_stamp, stamps)?
+    if result.is_err(
+        bound bytes charge {
+            ()
+        },
+    ) {
+        return None
+    }
     let mut draft = cell.replace(pool, None)?
     if !is_inline_ran(draft.pages) {
         draft.pages = InlineRan(empty_inline_draft())
-    }
-    let (left, right): (page_layout.PointPlace, Option[page_layout.PointPlace]) = if count == 1 {
-        (rows.places[0], None)
-    } else if swap {
-        (rows.places[1], Some(rows.places[0]))
-    } else {
-        (rows.places[0], Some(rows.places[1]))
-    }
-    let first_stamp = owned.private_from
-    let mut next = first_stamp
-    let mut charge = 0u64
-    let mut planned = false
-    if let InlineRan(mut out) = draft.pages {
-        planned = page_layout.plan_placed_overwrite(
-            mut out.data,
-            base.collections.root,
-            left,
-            right,
-            mut charge,
-        )
-            && result.is_ok(page_layout.stamp_inline_plan(mut out.data, mut next))
-            && result.is_ok(
-                bound bytes charge {
-                    ()
-                },
-            )
-        if !planned {
-            page_layout.clear_inline_plan(mut out.data)
-        }
-    }
-    if !planned {
-        cell.set(pool, Some(take draft))
-        return None
     }
     tx_track_raise_issued(track, next - 1)
     draft.tiered = None
@@ -820,7 +812,65 @@ pkg fn seal_placed(
     draft.admits_rows = true
     draft.disposition = PrepareCommit
     draft.placed = true
+    if planned {
+        plan_placed_draft(mut draft, base.collections.root)
+    }
     Some(take draft)
+}
+
+/// Give a placed draft the page plan its places describe, for a commit that cannot overwrite
+/// in place. `root` is the tree it was sealed over.
+pkg fn plan_placed_draft(mut draft: Prepared, root: Arc[page_layout.Page]) {
+    let left = placed_first(draft)
+    let first = draft.ops.places[left]
+    let second = if pages.data_row_count(draft.ops) == 2 {
+        Some(draft.ops.places[1 - left])
+    } else {
+        None
+    }
+    // Sealing charged it and checked its stamps.
+    let mut charge = 0u64
+    let mut next = draft.first_stamp
+    let ready = if let InlineRan(mut out) = draft.pages {
+        page_layout.plan_placed_overwrite(mut out.data, root, first, second, mut charge)
+            && result.is_ok(page_layout.stamp_inline_plan(mut out.data, mut next))
+    } else {
+        false
+    }
+    assert(ready)
+}
+
+// The slot of a placed draft's first row in key order.
+fn placed_first(draft: Prepared) -> u64 noalloc {
+    if let ReversePair = draft.order {
+        1
+    } else {
+        0
+    }
+}
+
+/// Commit a placed draft in one walk. False means some page is shared and nothing was written.
+pkg fn overwrite_placed(mut tree: pages.PageTree, draft: Prepared) -> bool {
+    let rows = view draft.ops
+    let left = placed_first(draft)
+    let pair = pages.data_row_count(rows) == 2
+    let right = if pair {
+        1 - left
+    } else {
+        left
+    }
+    let (Some(first), Some(second)) = (placed_value(rows, left), placed_value(rows, right)) else {
+        return false
+    }
+    page_layout.overwrite_placed(
+        mut tree.root,
+        rows.places[left],
+        rows.places[right],
+        pair,
+        draft.first_stamp,
+        first,
+        second,
+    )
 }
 
 pkg fn seal_prepared[Event: inert + shareable + send](
@@ -1075,35 +1125,37 @@ pkg fn placed_frame_bytes(rows: pages.DataRows) -> u64 noalloc {
     size
 }
 
-/// The section count and data section of a placed draft, in key order.
-pkg fn stage_placed_rows(mut out: Bytes, rows: pages.DataRows) {
+/// Write the section count and data section of a placed draft, in key order, over the zeroes
+/// at `start`, and return the offset past them.
+pkg fn stage_placed_rows(mut out: Bytes, start: u64, rows: pages.DataRows) -> u64 noalloc {
     let count = pages.data_row_count(rows)
-    list.push(mut out, 1u8)
-    list.push(mut out, 0u8)
+    out[start] = 1u8
     let written: u32 = int.truncate(count)
-    list.put_word_le(mut out, written)
+    list.set_word_le(mut out, start + 2, written)
     let swap = !pages.rows_ascending(rows)
+    let mut at = start + 6
     for i in 0 .. count {
         let slot = if swap {
             count - 1 - i
         } else {
             i
         }
-        let Some(row) = view rows.first[slot] else {
+        let (Some(row), Some(value)) = (view rows.first[slot], placed_value(rows, slot)) else {
             fail("store: a placed draft lost a row")
         }
-        let Some(value) = placed_value(rows, slot) else {
-            fail("store: a placed draft lost a value")
-        }
-        list.push(mut out, 1u8)
-        let key_len: u32 = int.truncate(list.len(row.key))
-        list.put_word_le(mut out, key_len)
-        list.append(mut out, row.key)
-        list.put_word_le(mut out, option.unwrap(row.prior))
-        let width: u32 = int.truncate(list.len(value))
-        list.put_word_le(mut out, width)
-        list.append(mut out, value)
+        let key_len = list.len(row.key)
+        let width = list.len(value)
+        out[at] = 1u8
+        let stored_key: u32 = int.truncate(key_len)
+        list.set_word_le(mut out, at + 1, stored_key)
+        page_inline.write_fixed_bytes(mut out, at + 5, row.key)
+        at += 5 + key_len
+        // The prior width and this one share a word.
+        list.set_word_le(mut out, at, int.widen(option.unwrap(row.prior)) | (width << 32))
+        page_inline.write_fixed_bytes(mut out, at + 8, value)
+        at += 8 + width
     }
+    at
 }
 
 // The key the frame's tail keeps stays with the frame.
@@ -1158,7 +1210,9 @@ pkg fn recycle_prepared(
     if draft.placed {
         draft.placed = false
         if let InlineRan(mut plan) = draft.pages {
-            page_layout.clear_inline_plan(mut plan.data)
+            if page_layout.inline_is_direct(plan.data) {
+                page_layout.clear_inline_plan(mut plan.data)
+            }
         }
     } else {
         if draft.stream_ops.count_word != 0u64 || option.is_some(draft.stream_ops.arena) {

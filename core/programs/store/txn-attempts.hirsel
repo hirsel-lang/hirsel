@@ -258,18 +258,27 @@ pkg opaque type TxLocalCache {
 // Kept beside the pooled local cache so a call's own cache never pays for it. Each part has
 // its own cell, so reading a plain one is a copy.
 pkg opaque type WriterWarm {
-    point: core.Cell[PointIndex],
     // Two key buffers of `RECYCLED_KEY_CAP`, lent to a call's keys and back when it ends.
-    key0: core.Cell[Option[Bytes]],
-    key1: core.Cell[Option[Bytes]],
+    keys: core.Cell[WarmKeys],
     even: core.Cell[HotTable],
     odd: core.Cell[HotTable],
+    reads: core.Cell[WarmReads]
+}
+
+type WarmKeys {
+    newer: Option[Bytes],
+    older: Option[Bytes]
+}
+
+// What a resident read consults and leaves behind, in one cell so a read enters it twice.
+type WarmReads {
+    point: PointIndex,
     // The collection the last read descended into, by the stamp of its map.
-    rows: core.Cell[HotRows],
-    // Rows reads placed. `last` holds the newest one's stamp above a bit naming its cell.
-    row0: core.Cell[TxHotRow],
-    row1: core.Cell[TxHotRow],
-    last: core.Cell[u64]
+    rows: HotRows,
+    // Rows reads placed. `last` holds the newest one's stamp above a bit naming its slot.
+    row0: TxHotRow,
+    row1: TxHotRow,
+    last: u64
 }
 
 type HotRows: plain {
@@ -358,67 +367,75 @@ pkg fn new_tx_local_cache() -> core.Cell[TxLocalCache] {
 
 pkg fn new_writer_warm(resident_limit: u64) -> WriterWarm {
     WriterWarm(
-        point: cell.new(allocate_point_index(resident_limit)),
-        key0: cell.new(None),
-        key1: cell.new(None),
+        keys: cell.new(WarmKeys(newer: None, older: None)),
         even: cell.new(EMPTY_HOT_TABLE),
         odd: cell.new(EMPTY_HOT_TABLE),
-        rows: cell
-            .new(HotRows(
-            stamp: 0,
-            collection: 0,
-            slot: 0,
-            top: page_layout.PlacedTop(units: 0, pairs: false),
+        reads: cell
+            .new(WarmReads(
+            point: allocate_point_index(resident_limit),
+            rows: HotRows(
+                stamp: 0,
+                collection: 0,
+                slot: 0,
+                top: page_layout.PlacedTop(units: 0, pairs: false),
+            ),
+            row0: EMPTY_HOT_ROW,
+            row1: EMPTY_HOT_ROW,
+            last: 0,
         )),
-        row0: cell.new(EMPTY_HOT_ROW),
-        row1: cell.new(EMPTY_HOT_ROW),
-        last: cell.new(0),
     )
 }
 
-fn ready_key(mut lent: Option[Bytes], take _unit: ()) {
-    if option.is_none(lent) {
-        lent = Some(list.with_capacity(RECYCLED_KEY_CAP))
+fn ready_keys(mut keys: WarmKeys, take _unit: ()) {
+    if option.is_none(keys.newer) {
+        keys.newer = Some(list.with_capacity(RECYCLED_KEY_CAP))
+    }
+    if option.is_none(keys.older) {
+        keys.older = Some(list.with_capacity(RECYCLED_KEY_CAP))
     }
 }
 
 pkg fn begin_warm_call(warm: WriterWarm, branch_id: u32, gen: u64) {
-    cell.with(warm.key0, (), ready_key)
-    cell.with(warm.key1, (), ready_key)
+    cell.with(warm.keys, (), ready_keys)
     cell.with(
-        warm.point,
+        warm.reads,
         (branch_id, gen),
-        fn(mut local: PointIndex, take state: (u32, u64)) {
-            if list.is_empty(local.slots) {
-                return ()
-            }
-            if local.branch_id == state.0 && local.gen == state.1 {
-                return ()
-            }
-            let was_init = local.gen != 0u64
-            local.branch_id = state.0
-            local.gen = state.1
-            if was_init {
-                local.invalidations += 1u64
-                if local.epoch == 65535u16 {
-                    let n = list.len(local.slots)
-                    for i in 0u64 .. n {
-                        local.slots[i] = EMPTY_POINT_ENTRY
-                    }
-                    local.epoch = 1u16
-                } else {
-                    local.epoch += 1u16
-                }
-            }
+        fn(mut reads: WarmReads, take state: (u32, u64)) {
+            enter_point_index(mut reads.point, state.0, state.1)
         },
     )
 }
 
+fn enter_point_index(mut local: PointIndex, branch_id: u32, gen: u64) {
+    if list.is_empty(local.slots) {
+        return ()
+    }
+    if local.branch_id == branch_id && local.gen == gen {
+        return ()
+    }
+    let was_init = local.gen != 0u64
+    local.branch_id = branch_id
+    local.gen = gen
+    if was_init {
+        local.invalidations += 1u64
+        if local.epoch == 65535u16 {
+            let n = list.len(local.slots)
+            for i in 0u64 .. n {
+                local.slots[i] = EMPTY_POINT_ENTRY
+            }
+            local.epoch = 1u16
+        } else {
+            local.epoch += 1u16
+        }
+    }
+}
+
 pkg fn point_index_stats(warm: WriterWarm) -> PointIndexStats {
     cell.with(
-        warm.point,
+        warm.reads,
         (),
-        fn(mut local: PointIndex, take _unit: ()) -> PointIndexStats {
+        fn(mut reads: WarmReads, take _unit: ()) -> PointIndexStats {
+            let local = view reads.point
             let cap = list.len(local.slots)
             PointIndexStats(
                 capacity: cap,
@@ -471,35 +488,42 @@ fn point_index_probe[Event: inert + shareable + send](
         || list.len(inner) > POINT_INDEX_KEY_MAX {
         return None
     }
-    point_probe(warm.point, point_hash(collection, inner))
+    point_probe(warm, point_hash(collection, inner))
 }
 
-fn point_probe(point: core.Cell[PointIndex], hash: u64) -> Option[page_inline.RowPath] {
+fn point_probe(warm: WriterWarm, hash: u64) -> Option[page_inline.RowPath] {
+    let (_, hint) = begin_writer_row(warm, hash)
+    hint
+}
+
+// The collection the last read descended into, and the route the point index holds for `hash`.
+fn begin_writer_row(warm: WriterWarm, hash: u64) -> (HotRows, Option[page_inline.RowPath]) {
     cell.with(
-        point,
+        warm.reads,
         hash,
-        fn(mut local: PointIndex, take hash: u64) -> Option[page_inline.RowPath] {
-            let mask = local.mask
+        fn(mut reads: WarmReads, take hash: u64) -> (HotRows, Option[page_inline.RowPath]) {
+            let held = reads.rows
+            let mask = reads.point.mask
             if mask == 0 {
-                return None
+                return (held, None)
             }
-            let epoch = local.epoch
+            let epoch = reads.point.epoch
             let group: u32 = int.truncate(hash >> 4)
             let bit: u16 = 1u16 << int.truncate(hash & 15)
             let mut at = (hash >> 4) & mask
             for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
-                let entry = local.slots[at]
+                let entry = reads.point.slots[at]
                 if entry.epoch != epoch {
                     break
                 }
                 if entry.group == group && entry.members & bit != 0 {
-                    local.hits += 1
-                    return Some(page_inline.run_member(entry.end, hash & 15))
+                    reads.point.hits += 1
+                    return (held, Some(page_inline.run_member(entry.end, hash & 15)))
                 }
                 at = (at + 1) & mask
             }
-            local.misses += 1
-            None
+            reads.point.misses += 1
+            (held, None)
         },
     )
 }
@@ -518,70 +542,71 @@ fn point_index_store[Event: inert + shareable + send](
         || list.len(inner) > POINT_INDEX_KEY_MAX {
         return ()
     }
-    point_learn(warm.point, point_hash(collection, inner), path)
+    point_learn(warm, point_hash(collection, inner), path)
 }
 
 // An empty path only drops the candidate this hash named.
-fn point_learn(point: core.Cell[PointIndex], hash: u64, path: page_inline.RowPath) {
+fn point_learn(warm: WriterWarm, hash: u64, path: page_inline.RowPath) {
     cell.with(
-        point,
+        warm.reads,
         (hash, path),
-        fn(mut local: PointIndex, take item: (u64, page_inline.RowPath)) {
-            let mask = local.mask
-            if mask == 0 {
-                return ()
-            }
-            let (hash, path) = item
-            let epoch = local.epoch
-            let group: u32 = int.truncate(hash >> 4)
-            let bit: u16 = 1u16 << int.truncate(hash & 15)
-            let end = page_inline.run_end(path, hash & 15)
-            let home = (hash >> 4) & mask
-            let mut at = home
-            let mut free: Option[u64] = None
-            let mut merge: Option[u64] = None
-            for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
-                let held = local.slots[at]
-                if held.epoch != epoch {
-                    free = Some(option.unwrap_or(free, at))
-                    break
-                }
-                let mut members = held.members
-                if held.group == group {
-                    if held.end == end {
-                        merge = Some(at)
-                    }
-                    if members & bit != 0 {
-                        // Only a rejected candidate is refreshed or removed.
-                        local.hits -= 1
-                        local.misses += 1
-                        members = members ^ bit
-                        local.slots[at].members = members
-                    }
-                }
-                if members == 0 && option.is_none(free) {
-                    free = Some(at)
-                }
-                at = (at + 1) & mask
-            }
-            if !page_inline.row_path_empty(path) {
-                if let Some(slot) = merge {
-                    local.slots[slot].members = local.slots[slot].members | bit
-                    return ()
-                }
-                let slot = match free {
-                    Some(index) => index,
-                    None => {
-                        local.evictions += 1
-                        home
-                    },
-                }
-                local.slots[
-                    slot
-                ] = PointIndexEntry(group: group, epoch: epoch, members: bit, end: end)
-            }
+        fn(mut reads: WarmReads, take item: (u64, page_inline.RowPath)) {
+            learn_point(mut reads.point, item.0, item.1)
         },
     )
+}
+
+fn learn_point(mut local: PointIndex, hash: u64, path: page_inline.RowPath) {
+    let mask = local.mask
+    if mask == 0 {
+        return ()
+    }
+    let epoch = local.epoch
+    let group: u32 = int.truncate(hash >> 4)
+    let bit: u16 = 1u16 << int.truncate(hash & 15)
+    let end = page_inline.run_end(path, hash & 15)
+    let home = (hash >> 4) & mask
+    let mut at = home
+    let mut free: Option[u64] = None
+    let mut merge: Option[u64] = None
+    for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
+        let held = local.slots[at]
+        if held.epoch != epoch {
+            free = Some(option.unwrap_or(free, at))
+            break
+        }
+        let mut members = held.members
+        if held.group == group {
+            if held.end == end {
+                merge = Some(at)
+            }
+            if members & bit != 0 {
+                // Only a rejected candidate is refreshed or removed.
+                local.hits -= 1
+                local.misses += 1
+                members = members ^ bit
+                local.slots[at].members = members
+            }
+        }
+        if members == 0 && option.is_none(free) {
+            free = Some(at)
+        }
+        at = (at + 1) & mask
+    }
+    if !page_inline.row_path_empty(path) {
+        if let Some(slot) = merge {
+            local.slots[slot].members = local.slots[slot].members | bit
+            return ()
+        }
+        let slot = match free {
+            Some(index) => index,
+            None => {
+                local.evictions += 1
+                home
+            },
+        }
+        local.slots[slot] = PointIndexEntry(group: group, epoch: epoch, members: bit, end: end)
+    }
 }
 
 fn point_index_remove[Event: inert + shareable + send](
@@ -603,11 +628,16 @@ pkg fn take_recycled_key[Event: inert + shareable + send](
     if min_cap > RECYCLED_KEY_CAP {
         return None
     }
-    let mut lent = cell.replace(warm.key0, None)
-    if option.is_none(lent) {
-        lent = cell.replace(warm.key1, None)
-    }
-    let mut buf = lent?
+    let mut buf = cell.with(
+        warm.keys,
+        (),
+        fn(mut keys: WarmKeys, take _unit: ()) -> Option[Bytes] {
+            if let Some(take newer) = replace(mut keys.newer, None) {
+                return Some(take newer)
+            }
+            replace(mut keys.older, None)
+        },
+    )?
     list.put_word_be(mut buf, id)
     Some(take buf)
 }
@@ -625,19 +655,30 @@ pkg fn recycle_key_buf(warm: WriterWarm, take key: Bytes) {
     }
     let mut buf = take key
     list.clear(mut buf)
-    if let Some(take older) = cell.replace(warm.key0, Some(take buf)) {
-        cell.set(warm.key1, Some(take older))
-    }
+    cell.with(
+        warm.keys,
+        take buf,
+        fn(mut keys: WarmKeys, take buf: Bytes) {
+            if let Some(take older) = replace(mut keys.newer, Some(take buf)) {
+                keys.older = Some(take older)
+            }
+        },
+    )
 }
 
 fn drop_recycled_keys(warm: WriterWarm) {
-    cell.set(warm.key0, None)
-    cell.set(warm.key1, None)
+    cell.set(warm.keys, WarmKeys(newer: None, older: None))
 }
 
 fn forget_hot_rows(warm: WriterWarm) {
-    cell.set(warm.row0, EMPTY_HOT_ROW)
-    cell.set(warm.row1, EMPTY_HOT_ROW)
+    cell.with(
+        warm.reads,
+        (),
+        fn(mut reads: WarmReads, take _unit: ()) {
+            reads.row0 = EMPTY_HOT_ROW
+            reads.row1 = EMPTY_HOT_ROW
+        },
+    )
 }
 
 fn hot_table_cell(warm: WriterWarm, id: u32) -> View[core.Cell[HotTable]] in warm noalloc {
@@ -668,29 +709,58 @@ fn hot_row_names(row: TxHotRow, stamp: u64, key: Bytes) -> bool noalloc {
     row.stamp == stamp && int.widen(row.len) == list.len(key) && short_words_match(row.words, key)
 }
 
+type HotName: plain {
+    stamp: u64,
+    len: u64,
+    words: Inline[u64, 4]
+}
+
+type RowHit: plain {
+    place: page_layout.PointPlace,
+    prior: u32
+}
+
+// Zero when `row` is the row `name` names.
+fn hot_row_differs(row: TxHotRow, name: HotName) -> u64 noalloc {
+    (row.words[0] ^ name.words[0])
+        | (row.words[1] ^ name.words[1])
+        | (row.words[2] ^ name.words[2])
+        | (row.words[3] ^ name.words[3])
+        | (row.stamp ^ name.stamp)
+        | (int.widen(row.len) ^ name.len)
+}
+
 // The place a read of this tree found `key` at, if it is one of the last two.
 fn hot_row[Event: inert + shareable + send](
     tx: TxState[Event],
     stamp: u64,
     key: Bytes,
-) -> Option[TxHotRow] {
+) -> Option[RowHit] {
     if stamp == 0 {
         return None
     }
     if let WriterCache(_, _, warm) = tx.cache {
-        // A put no read came before stops here.
-        if cell.get(warm.last) >> 1 != stamp {
+        let n = list.len(key)
+        if n > TX_INLINE_KEY_MAX {
             return None
         }
-        let first = cell.get(warm.row0)
-        if hot_row_names(first, stamp, key) {
-            return Some(first)
-        }
-        let second = cell.get(warm.row1)
-        if hot_row_names(second, stamp, key) {
-            return Some(second)
-        }
-        return None
+        return cell.with(
+            warm.reads,
+            HotName(stamp: stamp, len: n, words: short_words(key)),
+            fn(mut reads: WarmReads, take name: HotName) -> Option[RowHit] {
+                // A put no read came before stops here.
+                if reads.last >> 1 != name.stamp {
+                    return None
+                }
+                if hot_row_differs(reads.row0, name) == 0 {
+                    return Some(RowHit(place: reads.row0.place, prior: reads.row0.prior))
+                }
+                if hot_row_differs(reads.row1, name) == 0 {
+                    return Some(RowHit(place: reads.row1.place, prior: reads.row1.prior))
+                }
+                None
+            },
+        )
     }
     if let SnapshotCache(_, _) = tx.cache {
         return None
@@ -706,10 +776,10 @@ fn hot_row[Event: inert + shareable + send](
         },
     )
     if hot_row_names(first, stamp, key) {
-        return Some(first)
+        return Some(RowHit(place: first.place, prior: first.prior))
     }
     if hot_row_names(second, stamp, key) {
-        return Some(second)
+        return Some(RowHit(place: second.place, prior: second.prior))
     }
     None
 }
@@ -750,24 +820,42 @@ fn remember_row[Event: inert + shareable + send](
 }
 
 fn remember_writer_row(warm: WriterWarm, row: TxHotRow) {
-    let slot = (cell.get(warm.last) & 1) ^ 1
-    cell.set(warm.last, row.stamp << 1 | slot)
-    if slot == 0 {
-        cell.set(warm.row0, row)
-    } else {
-        cell.set(warm.row1, row)
-    }
+    cell.with(
+        warm.reads,
+        row,
+        fn(mut reads: WarmReads, take row: TxHotRow) {
+            let slot = (reads.last & 1) ^ 1
+            reads.last = row.stamp << 1 | slot
+            if slot == 0 {
+                reads.row0 = row
+            } else {
+                reads.row1 = row
+            }
+        },
+    )
+}
+
+fn remember_writer_rows(warm: WriterWarm, held: HotRows) {
+    cell.with(
+        warm.reads,
+        held,
+        fn(mut reads: WarmReads, take held: HotRows) {
+            reads.rows = held
+        },
+    )
 }
 
 /// An overwrite in place gave the map a new stamp and moved none of its slots.
 pkg fn carry_hot_rows(warm: WriterWarm, from: u64, to: u64) {
-    let held = cell.get(warm.rows)
-    if held.stamp == from {
-        cell.set(
-            warm.rows,
-            HotRows(stamp: to, collection: held.collection, slot: held.slot, top: held.top),
-        )
-    }
+    cell.with(
+        warm.reads,
+        (from, to),
+        fn(mut reads: WarmReads, take moved: (u64, u64)) {
+            if reads.rows.stamp == moved.0 {
+                reads.rows.stamp = moved.1
+            }
+        },
+    )
 }
 
 fn forget_rows[Event: inert + shareable + send](tx: TxState[Event]) {
