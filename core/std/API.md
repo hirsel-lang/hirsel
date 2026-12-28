@@ -140,7 +140,7 @@ Module contracts live in [api/](api/), one file per module named `<module>.md`.
 After changing a module contract, regenerate the index and its links with the command above.
 
 [JSON](api/json.md) defaults to 128 open containers and accepts a caller-selected depth.
-[JWT](api/jwt.md) supports explicit audience checks, rotating keys and byte limits.
+[JWT](api/jwt.md) supports explicit audience checks, rotating keys, byte limits and caller-selected Ed25519/RSA verification profiles.
 [Tree copies](api/dir.md#copying-a-tree) take a link policy. [Temporary files](api/file.md)
 start at mode 0600 and support the same mode changes as other exclusive creations.
 
