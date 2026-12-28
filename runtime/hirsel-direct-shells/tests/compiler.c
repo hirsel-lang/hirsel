@@ -625,6 +625,15 @@ static uint8_t absent(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static const char *group_failure;
+
+static uint8_t refused_group(Word ctx, Word cfg, Word out) {
+    (void)cfg, (void)out;
+    ++runs;
+    reply(ctx, ok(begin(ctx, CHECK)), UNAVAILABLE, group_failure, strlen(group_failure));
+    return 0;
+}
+
 static uint8_t alone(Word ctx, Word cfg, Word out) {
     (void)cfg, (void)out;
     ++runs;
@@ -841,7 +850,7 @@ static void serve(const char *supervisor, int image, int kit, Entry entry) {
         dup2(peer, 3);
         if (self >= 0) dup2(self, 4);
         if (tools >= 0) dup2(tools, 6);
-        if (root >= 0) dup2(root, 5);
+        if (root >= 0) dup2(root, entry == refused_group ? 7 : 5);
         close(peer);
         close(self);
         close(tools);
@@ -852,6 +861,29 @@ static void serve(const char *supervisor, int image, int kit, Entry entry) {
     assert(!close(words[0]) && !close(words[1]) && !close(channel[1]));
     assert(!start(1, entry));
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+static void check_delegation(const char *supervisor, int image, int kit) {
+    char path[] = "controllers-XXXXXX";
+    const char *saved = group;
+    group = mkdtemp(path);
+    assert(group);
+    int parent = open(group, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    assert(parent >= 0);
+    assert(!close(openat(parent, "cgroup.procs", O_WRONLY | O_CREAT, 0600)));
+    static const char *controls[] = {"memory\n", "pids\n", "memory pids\n"};
+    for (unsigned i = 0; i < 3; i++) {
+        int fd = openat(parent, "cgroup.subtree_control", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        assert(fd >= 0);
+        put(fd, controls[i], strlen(controls[i]));
+        assert(!close(fd));
+        group_failure = i == 2 ? "compiler worker cannot be confined" :
+            "compiler worker needs a parent cgroup that delegates memory and pids";
+        serve(supervisor, image, kit, refused_group);
+    }
+    assert(!unlinkat(parent, "cgroup.subtree_control", 0) && !unlinkat(parent, "cgroup.procs", 0));
+    assert(!close(parent) && !rmdir(path));
+    group = saved;
 }
 
 int main(int argc, char **argv) {
@@ -902,6 +934,7 @@ int main(int argc, char **argv) {
     assert(write(kit, &(Word){TOOLCHAIN}, 8) == 8 && write(kit, tools, TOOLCHAIN) == TOOLCHAIN);
     free(tools);
     memcpy(limits, base, sizeof limits);
+    check_delegation(argv[1], image, kit);
     serve(argv[1], image, kit, served);
     serve(argv[1], -1, kit, absent);
     serve(argv[1], image, -1, absent);
@@ -917,6 +950,6 @@ int main(int argc, char **argv) {
     serve(argv[1], image, kit, shared);
     limits[OUTPUT_BYTES] = 1 << 23;
     serve(argv[1], image, kit, crowded);
-    assert(runs == 9);
+    assert(runs == 12);
     puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits, queue, shared workers and kept replies passed");
 }
