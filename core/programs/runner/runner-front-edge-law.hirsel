@@ -412,6 +412,261 @@ fn edge_https_relays_turn_beside_http(
     Ok(())
 }
 
+fn edge_law_http_row(key: String, name: String, take policies: List[EdgePolicy]) -> EdgeFeedRow {
+    EdgeFeedRow(
+        group: clone(key),
+        incarnation: 1u64,
+        names: [EdgeFeedName(name: clone(name), challenge: TlsAlpn01)],
+        forward: EdgeFeedHttp(clone(key), take policies),
+    )
+}
+
+fn edge_law_admit(
+    binding: EdgeBinding,
+    routing: Option[FrontRouting],
+    clock: Clock,
+    protocol: u64,
+    name: String,
+    method: String,
+    target: String,
+    length: u64,
+    upgrade: bool,
+) -> Result[EdgeRequestPolicy, u16] waits {
+    let peer = Addr(ip: V4(10, 0, 0, int.narrow(protocol)), port: 4321)
+    if protocol == 1 {
+        let mut raw = "\(method) \(target) HTTP/1.1\r\nHost: \(name)\r\nContent-Length: \(length)\r\n"
+        if upgrade {
+            string.push(
+                mut raw,
+                "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            )
+        }
+        string.push(mut raw, "\r\n")
+        let mut head = std.http1.head()
+        assert(std.http1.request(string.as_bytes(raw), mut head) == Complete)
+        return edge_request_policy(binding, string.as_bytes(raw), head, peer, clock, routing)
+    }
+    let fields = [
+        (":method", clone(method)),
+        (":scheme", "https"),
+        (":authority", clone(name)),
+        (":path", clone(target)),
+        ("content-length", "\(length)"),
+    ]
+    let parsed = if protocol == 2 {
+        let mut block = result.unwrap(h2.hpack.fields(4096, 32))
+        for (k, v) in fields {
+            h2.hpack.push(mut block, string.as_bytes(k), string.as_bytes(v), false)
+        }
+        h2_build_http1_request(block, length == 0)?
+    } else {
+        let mut block = h3.qpack.empty_fields()
+        for (k, v) in fields {
+            h3.qpack.push(mut block, string.as_bytes(k), string.as_bytes(v), false)
+        }
+        h3_build_http1_request(result.unwrap(h3.message.request(block)), length == 0)?
+    }
+    front_mux_select_request(binding, peer, clock, routing, parsed)
+}
+
+fn edge_keyed_path_case(
+    take trial: std.prop.Case[(u64, u64, u64), ()],
+) -> Result[(), String] waits {
+    let (id, site, cap) = trial.value
+    let key = "web\(id)"
+    let host_name = "gateway\(site).test"
+    let owner = "owner\(id).test"
+    let entry = if site % 2 == 0 {
+        clone(key)
+    } else {
+        "gateway"
+    }
+    let hidden = if id % 2 == 0 {
+        "/admin"
+    } else {
+        "/internal/\(id)"
+    }
+    let limited = "/files/\(site)"
+    let method = if cap % 2 == 0 {
+        "POST"
+    } else {
+        "GET"
+    }
+    let other = if cap % 2 == 0 {
+        "GET"
+    } else {
+        "POST"
+    }
+    let mut deny = edge_default_policy()
+    deny.prefix = Some(clone(hidden))
+    deny.exposure = Private
+    let mut narrower = edge_default_policy()
+    narrower.prefix = Some("\(hidden)/more")
+    let mut allow = edge_default_policy()
+    allow.prefix = Some(clone(limited))
+    allow.methods = [clone(method)]
+    allow.allow_query = false
+    allow.body_max = Some(cap)
+    allow.rate = Some(EdgeRate(requests: 1, window_ms: 1000, burst: 0, clients_max: 8))
+    let mut deeper = edge_default_policy()
+    deeper.prefix = Some("\(limited)/deep")
+    deeper.rate = clone(allow.rate)
+    // A name kept for a rollback is closed whole. It says nothing about the group's paths.
+    let mut closed = edge_default_policy()
+    closed.exposure = Private
+    let gateway = edge_law_http_row(entry, host_name, edge_default_routes())
+    let mut rows: List[
+        EdgeFeedRow,
+    ] = [
+        clone(gateway),
+        edge_law_http_row(key, owner, [take allow, take narrower]),
+        edge_law_http_row(key, "deep.test", [take deeper]),
+        edge_law_http_row(key, "private.test", [take deny]),
+        edge_law_http_row(key, "former.test", [take closed]),
+    ]
+    if site % 3 == 1 {
+        list.reverse(mut rows)
+    }
+    let table = arc.new(option.unwrap(compile_edge_routes(rows)))
+    let current = EdgeBinding(
+        routes: indexed_edge_routes(2, take table),
+        security: NoTls,
+        owner: clone(string.as_bytes(entry)),
+        attached: false,
+    )
+    // The connection may be older than the group it asks for.
+    let binding = EdgeBinding(
+        routes: if site % 4 < 2 {
+            indexed_edge_routes(1, arc.new(option.unwrap(compile_edge_routes([take gateway]))))
+        } else {
+            arc.share(current.routes)
+        },
+        security: NoTls,
+        owner: clone(string.as_bytes(entry)),
+        attached: false,
+    )
+    let (clock, _hand) = provide.clock(1000000, 1700000000000)
+    let (directory, take worker) = result.unwrap(front_directory_for_pool(trial.tasks, None, 0))
+    install_front_origins(directory, arc.share(current.routes))
+    let routing = front_routing(directory, 1, None, HolderRoute)
+    let base = "/place/\(key)"
+    for protocol in [1u64, 2u64, 3u64] {
+        // Choose the rule first, then construct representatives of its path language.
+        let cases: List[
+            (String, String, u64, u16),
+        ] = [
+            (clone(hidden), "GET", 0, 404),
+            ("\(hidden)/", "GET", 0, 404),
+            ("\(hidden)/more/\(site)?x", "GET", 0, 404),
+            ("\(hidden)/manifest.json", "GET", 0, 404),
+            ("/%61dmin", "GET", 0, 400),
+            ("/\(hidden)", "GET", 0, 400),
+            ("/.\(hidden)", "GET", 0, 400),
+            ("/x/..\(hidden)", "GET", 0, 400),
+            ("", "GET", 0, 404),
+            ("/", "GET", 0, 200),
+            ("\(hidden)x", "GET", 0, 200),
+            ("\(base)\(hidden)", "GET", 0, 200),
+            ("\(limited)/", clone(other), 0, 405),
+            ("\(limited)?", clone(method), 0, 400),
+            ("\(limited)/data", clone(method), cap + 1, 413),
+            ("\(limited)/data", clone(method), cap, 200),
+        ]
+        for (rest, verb, length, expected) in cases {
+            let uri = "\(base)\(rest)"
+            let answer = edge_law_admit(
+                binding,
+                routing,
+                clock,
+                protocol,
+                host_name,
+                verb,
+                uri,
+                length,
+                rest == hidden,
+            )
+            let status = match answer {
+                Error(status) => status,
+                Ok(p) => match edge_policy_target(p.target, string.as_bytes(uri)) {
+                    NoPlaceTarget => 404u16,
+                    PlaceTarget(k, n) => {
+                        if k != string.as_bytes(key) || n != string.byte_len(base) {
+                            return Error("the selected Place or strip length changed")
+                        }
+                        if length == cap && p.body_max != Some(cap) {
+                            return Error("the streaming body lost its limit")
+                        }
+                        200u16
+                    },
+                    OwnTarget | ChallengeTarget(..) => return Error("the relay lost its target"),
+                },
+            }
+            if status != expected {
+                return Error("H\(protocol) \(verb) \(uri) expected \(expected), got \(status)")
+            }
+        }
+        // The deeper path has its own limits: no body cap, and one request from either way in.
+        for (
+            name,
+            path,
+            length,
+            wanted,
+        ) in [
+            (clone(owner), clone(limited), 0u64, 429u16),
+            ("deep.test", "\(limited)/deep", cap + 1, 200u16),
+            (clone(host_name), "\(base)\(limited)/deep", cap + 1, 429u16),
+        ] {
+            let answer = edge_law_admit(
+                current,
+                routing,
+                clock,
+                protocol,
+                name,
+                method,
+                path,
+                length,
+                false,
+            )
+            let status = match answer {
+                Ok(_) => 200u16,
+                Error(status) => status,
+            }
+            if status != wanted {
+                return Error("H\(protocol) \(name)\(path) expected \(wanted), got \(status)")
+            }
+        }
+        let bare = edge_law_admit(
+            binding,
+            routing,
+            clock,
+            protocol,
+            host_name,
+            "GET", "/place/bare\(hidden)",
+            0,
+            false,
+        )
+        if let Error(_) = bare {
+            return Error("a group without a public front inherited another group's policy")
+        }
+    }
+    let _ = task.cancel_join(take worker)
+    Ok(())
+}
+
+@test
+fn edge_place_paths_obey_group_policy(tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = std.prop.config()
+    cfg.seed = 932451
+    cfg.cases = 32
+    cfg.case_bytes = 8388608
+    let inputs = std.prop.triple(
+        std.prop.u64_in(0, 31),
+        std.prop.u64_in(0, 15),
+        std.prop.u64_in(1, 64),
+    )
+    std.prop.check_tasks(tasks, (), cfg, inputs, edge_keyed_path_case)
+}
+
 @test
 fn edge_plain_routes_by_host(r: Random, tasks: Tasks) -> Result[(), u64] waits {
     let (clock, _clock_hand) = provide.clock(1000000u64, 1700000000000u64)

@@ -5523,6 +5523,18 @@ The launcher takes the attachment's role from the selected child's placement. Th
 role word is 0 for a holder and 1 for a local reader. Reattaching that child
 preserves its role.
 
+When a site's fallback selects a Place by key, the Front applies the path policies of the
+destination group, from every site of that group in the current route table. It matches
+them against the path that the Place receives: the target without its query and without
+one `/place/<key>` prefix. A private path prefix on any site of the group gives 404 before
+lookup or wake, even if another site declares a longer public prefix. A private fallback
+closes its hostname only. Otherwise the group's longest matching prefix, or its fallback,
+sets the method, query, body, rate and concurrency limits. Direct and keyed requests
+share the same counters and count a client by the same trusted-peer rule. If the group has
+no matching policy, as when it has no public Front, the limits of the dialed site's
+fallback apply. The dialed site always sets the client address that the Place sees and the
+response headers. The rule is the same for HTTP/1.1, HTTP/2, HTTP/3 and WebSocket upgrades.
+
 The registered Place receives the exchange on its own Front stream, with its published
 route key and the `/place/<key>` prefix removed from the target and request line. On the
 shared route, Front strips request `Cookie`, response `Set-Cookie` and `Clear-Site-Data`,
@@ -5541,7 +5553,8 @@ exactly one of these for each exchange:
 
 | Condition | Answer |
 |-----------|--------|
-| The key has a live registration | The registrant serves the exchange |
+| A private path of the group matches the stripped path | `404` |
+| The request passes policy and the key has a live registration | The registrant serves the exchange |
 | The host has no Place registered under the key (never registered, or removed), the key is malformed, or nothing follows the key (`/place/<key>` with no `/`) | `404` with the body `{"refused":"place_unknown"}` and `Connection: close`. A removed Place never answers `503`, which would invite a retry |
 | The Place is registered, has no live registration, and the host does not wake it | `503` with `Retry-After: 1`, the body `{"refused":"place_stopped"}` and `Connection: close` |
 | The Front stops before it hands the exchange to the registrant | The same `503` |
