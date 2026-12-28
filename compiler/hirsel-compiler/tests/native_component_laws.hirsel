@@ -574,7 +574,7 @@ fn recover_deferred_leaf(resident: bool) {
         ),
         ("down(x) + 2", "let mut n = x; while n < 3 { n += 1 }; return n + 16", "8", None, false),
     ]
-    let mut edits: List[(String, Option[String], List[String])] = []
+    let mut edits: List[NativeEdit] = []
     for step in 0u64 .. list.len(versions) {
         let (expr, other, up, delta, comment) = view versions[step]
         let mut text = swap(swap(swap(source, "@", expr), "%", other), "~", up)
@@ -586,7 +586,7 @@ fn recover_deferred_leaf(resident: bool) {
         } else {
             []
         }
-        list.push(mut edits, (take text, clone(delta), unread))
+        list.push(mut edits, PlanEdit(take text, clone(delta), unread))
     }
     follow_edits(resident, ["changed", "other", "up"], edits)
 }
@@ -616,13 +616,13 @@ fn bounds_text(found: String, more: String) -> String {
 fn saved_return_bounds_last_until_their_producer_changes() {
     // The call that `cut` gains or loses rules out a delta plan. The last edit changes `pick` alone.
     let edits: List[
-        (String, Option[String], List[String]),
+        NativeEdit,
     ] = [
-        (bounds_text("lo", "i"), None, []),
-        (bounds_text("lo", "twice(i)"), None, []),
-        (bounds_text("hi", "i"), None, []),
-        (bounds_text("lo", "twice(i)"), None, []),
-        (bounds_text("hi", "twice(i)"), None, []),
+        PlanEdit(bounds_text("lo", "i"), None, []),
+        PlanEdit(bounds_text("lo", "twice(i)"), None, []),
+        PlanEdit(bounds_text("hi", "i"), None, []),
+        PlanEdit(bounds_text("lo", "twice(i)"), None, []),
+        PlanEdit(bounds_text("hi", "twice(i)"), None, []),
     ]
     for resident in [true, false] {
         follow_edits(resident, [], edits)
@@ -655,28 +655,113 @@ fn bounds_after(
     (option.unwrap(map.get(plan.answers, pick)), option.unwrap(map.get(plan.shapes, pick)))
 }
 
-// Builds each text from what the one before it saved, and compares it with a build from scratch.
-// A step names the one function that a delta plan lowers, and the bodies that stay unread.
-fn follow_edits(
-    resident: bool,
-    names: List[String],
-    edits: List[(String, Option[String], List[String])],
-) {
+type NativeEdit =
+    PlanEdit(String, Option[String], List[String])
+    | CallbackEdit(List[(String, String)], CallbackUse)
+
+type CallbackUse: plain = DirectOnly | PassedValue | TriviaOnly | RefusedConstant
+
+fn callback_edit(
+    leaf: u64,
+    middle: String,
+    call: String,
+    moved: bool,
+    expect: CallbackUse,
+) -> NativeEdit {
+    let mut seed = "pub const LEAF: u64 = \(leaf)\n"
+    string.push(mut seed, "pub const BASE: u64 = read_leaf()\nfn read_leaf() -> u64 { LEAF + 1 }\n")
+    let mut app = ""
+    let weight = "pub const WEIGHT: u64 = middle()\nfn middle() -> u64 { \(middle) }\n"
+    if moved {
+        string.push(mut seed, swap(weight, "seed.BASE", "BASE"))
+    } else {
+        string.push(mut app, weight)
+    }
+    let value = if moved {
+        "seed.WEIGHT"
+    } else {
+        "WEIGHT"
+    }
+    let program =
+        #|const SCORE: u64 = route(2, true)
+        #|fn bump(n: u64) -> u64 { n + 3 }
+        #|fn finish(n: u64) -> u64 { n + 1 }
+        #|fn apply(f: scoped fn(u64) -> u64, n: u64) -> u64 { f(n) }
+        #|fn route[T](x: u64, tag: T) -> u64 { choose(x) }
+        #|fn choose(x: u64) -> u64 {
+        #|    let n = x + @
+        #|    ~
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    Error(Exit(status: int.truncate(apply(finish, route(SCORE, 1u32)))))
+        #|}
+        #|
+    string.push(mut app, swap(swap(program, "@", value), "~", call))
+    if let TriviaOnly = expect {
+        app = swap(app, "{ n + 1 }", "{ // shift the following bodies\n    n  + 1 }")
+    }
+    CallbackEdit([("seed", take seed), ("app", take app)], expect)
+}
+
+@test
+fn transitive_constants_and_callback_edits_match_fresh_native_builds() {
+    let first = "seed.BASE + 2"
+    let changed = "seed.BASE * 2"
+    let direct = "bump(n)"
+    let passed = "apply(bump, n)"
+    let closure = "apply(fn(y: u64) -> u64 { bump(y) + x }, n)"
+    let edits: List[
+        NativeEdit,
+    ] = [
+        callback_edit(3, first, direct, false, DirectOnly),
+        callback_edit(5, first, direct, false, DirectOnly),
+        callback_edit(5, changed, direct, false, DirectOnly),
+        callback_edit(5, changed, passed, false, PassedValue),
+        callback_edit(5, changed, passed, false, TriviaOnly),
+        callback_edit(7, changed, passed, false, PassedValue),
+        callback_edit(7, changed, closure, false, DirectOnly),
+        callback_edit(7, changed, closure, true, DirectOnly),
+        callback_edit(7, "48 / (seed.BASE - 8)", closure, true, RefusedConstant),
+        callback_edit(9, "48 / (seed.BASE - 8)", closure, true, DirectOnly),
+        callback_edit(9, changed, passed, true, PassedValue),
+        callback_edit(9, changed, direct, true, DirectOnly),
+        callback_edit(3, first, direct, false, DirectOnly),
+    ]
+    for resident in [true, false] {
+        follow_edits(resident, [], edits)
+    }
+}
+
+fn edit_module(edit: NativeEdit) -> source.syntax.Module {
+    match view edit {
+        PlanEdit(text, ..) => read_single(text),
+        CallbackEdit(units, _) => inc_read_units(units),
+    }
+}
+
+fn disk_bytes(raw: Bytes) -> Bytes {
+    let mut disk = std.sim.fs_disk.empty()
+    let mut plan = std.sim.world.plan(0)
+    let _ = std.sim.fs_disk.write(mut disk, 0, raw, None, mut plan)
+    std.sim.fs_disk.read(disk, 0, list.len(raw), true)
+}
+
+// Each edit starts from the last successful build, even after a refusal.
+fn follow_edits(resident: bool, names: List[String], edits: List[NativeEdit]) {
     let mut saved = check.no_checkpoint()
     let mut members = native.empty_members()
     let mut facts = native.no_lowering()
     let mut pages: List[Bytes] = []
     for step in 0u64 .. list.len(edits) {
-        let (text, delta, unread) = view edits[step]
-        let mut m = read_single(text)
+        let edit = view edits[step]
+        let label = "resident \(resident), step \(step)"
+        let mut m = edit_module(edit)
         let entry = resumed_entry(m, 16777216)
         let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), saved)
         let mut made = check.no_checkpoint()
         let mut count = 0u64
         let mut stats = compile_stats.check_stats(true)
-        let Ok(
-            mut c,
-        ) = check.check_build(
+        let checked = check.check_build(
             mut saved,
             mut made,
             take next,
@@ -685,8 +770,52 @@ fn follow_edits(
             native.deferred_bodies(facts),
             mut count,
             mut stats,
-        ) else {
-            fail("edited program did not check")
+        )
+        let mut fresh = edit_module(edit)
+        let mut every = 0u64
+        let clean = check.check_refusals_counted(mut fresh, Some(entry), false, mut every)
+        if let Error(want) = view clean {
+            let Error(got) = view checked else {
+                fail("warm accepted, fresh refused \(check.ruled_text(want[0])), \(label)")
+            }
+            assert(list.len(got) == list.len(want) && !list.is_empty(want), label)
+            for i in 0u64 .. list.len(want) {
+                assert(
+                    got[i].message == want[i].message
+                        && got[i].span == want[i].span
+                        && got[i].detail == want[i].detail,
+                    label,
+                )
+            }
+            let CallbackEdit(_, RefusedConstant) = view edit else {
+                fail("unexpected \(check.ruled_text(want[0])), \(label)")
+            }
+            assert(string.contains(want[0].message, "Division"), label)
+            continue
+        }
+        let cold = result.unwrap(take clean)
+        let mut c = match take checked {
+            Ok(take answer) => take answer,
+            Error(got) => fail("warm refused \(check.ruled_text(got[0])), \(label)"),
+        }
+        if let CallbackEdit(_, expect) = view edit {
+            assert(option.is_some(made.facts.values), label)
+            assert(c.const_words == cold.const_words, "constant words, \(label)")
+            assert(c.numbers == cold.numbers, "function numbers, \(label)")
+            let passed = match expect {
+                DirectOnly => false,
+                PassedValue => true,
+                TriviaOnly => {
+                    assert(count < every, "no body reuse, \(label)")
+                    assert(barrier_count(c, "constants_ran") == 0, "reran constants, \(label)")
+                    true
+                },
+                RefusedConstant => fail("accepted a division by zero, \(label)"),
+            }
+            let bump = wf_fn_index(m, "bump")
+            assert(
+                bump < list.len(c.numbers) && check.value_made(c, bump) == passed, "bump, \(label)",
+            )
         }
         let mut warm = native.encoded_incremental(
             code.describe(encode_body_key),
@@ -708,36 +837,27 @@ fn follow_edits(
             let loaded = check.load_columns(m, mut c, made, needed)
             assert(loaded && map.len(c.unread.rows) < before)
         }
-        for name in unread {
-            assert(
-                check.left_unread(
-                    m,
-                    c,
-                    wf_fn_index(m, name),
-                ), "\(name) read, resident \(resident), step \(step)",
-            )
-        }
-        let image = result.unwrap(native.executable_session(mut warm, m, c))
-        let mut fresh = read_single(text)
-        let Ok(cold) = check.check_entry(mut fresh, Some(entry)) else {
-            fail("cold check")
+        if let PlanEdit(_, _, unread) = view edit {
+            for name in unread {
+                assert(check.left_unread(m, c, wf_fn_index(m, name)), "\(name) read, \(label)")
+            }
         }
         let mut once = native.one_shot()
         once.omit_frames = true
-        assert(
-            image
-                == result
-                    .unwrap(native.executable_session(
-                    mut once,
-                    fresh,
-                    cold,
-                )), "image, resident \(resident), step \(step)",
-        )
+        let expected = match native.executable_session(mut once, fresh, cold) {
+            Ok(take image) => take image,
+            Error(why) => fail("fresh lowering: \(why), \(label)"),
+        }
+        let image = match native.executable_session(mut warm, m, c) {
+            Ok(take image) => take image,
+            Error(why) => fail("warm lowering: \(why), \(label)"),
+        }
+        assert(image == expected, "image, \(label)")
         assert(
             option.unwrap(native.checked_link(warm)).members
-                == option.unwrap(native.checked_link(once)).members,
+                == option.unwrap(native.checked_link(once)).members, "members, \(label)",
         )
-        if let Some(edited) = view delta {
+        if let PlanEdit(_, Some(edited), _) = view edit {
             if edited != "comment" {
                 for name in names {
                     let id: u32 = int.narrow(wf_fn_index(m, name))
@@ -748,15 +868,21 @@ fn follow_edits(
         }
         members = native.checkpoint(warm)
         let lowering = native.take_lowering(mut warm)
-        assert(
-            native.used_delta_plan(lowering)
-                == option.is_some(view delta), "resident \(resident), step \(step)",
-        )
-        facts = if resident {
-            take lowering
-        } else {
-            restart_pages(take lowering, 0, mut pages)
+        if let PlanEdit(_, delta, _) = view edit {
+            assert(native.used_delta_plan(lowering) == option.is_some(delta), label)
         }
-        saved = take made
+        if resident {
+            facts = take lowering
+            saved = take made
+        } else {
+            facts = restart_pages(take lowering, 0, mut pages)
+            let codec: std.codec.Codec[check.Checkpoint] = std.codec.of()
+            saved = result.unwrap(std.codec.decode(codec, disk_bytes(proof_bytes(made))))
+            let mut reopened = native.empty_members()
+            for page in members.pages {
+                assert(native.merge_member_page(mut reopened, disk_bytes(page), true), label)
+            }
+            members = take reopened
+        }
     }
 }
