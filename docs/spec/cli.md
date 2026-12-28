@@ -1093,6 +1093,11 @@ root. Otherwise the number follows from the request. All members of an App live 
 one node: a new member of a deployed App goes there by default, and `--node` with
 another node is refused before anything changes.
 
+When every admission slot of the host is taken, the deployment
+[waits for its turn](launch.md) and the command says so on standard error with a line that
+starts with `waiting: `. An App that already serves keeps serving. If `--wait` ends first,
+the deployment stays pending; repeat the command with the same `--request-id` to continue it.
+
 Set `host.operator.require_approval=1` on the host that controls deployments to
 hold a deployment for an explicit decision. The default is 0. A held plan exits
 75 with its operation ID and decision details. Use `hirsel op decide` to decide
