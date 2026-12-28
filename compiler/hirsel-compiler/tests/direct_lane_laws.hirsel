@@ -7435,6 +7435,8 @@ type Aside: plain =
     | Pushed(u64)
     | Popped(u64)
     | Left
+    // The instructions a processor with BMI2 has: `op` is the prefix they are told apart by.
+    | Counted(op: u8, wide: bool, to: u64, from: u64, by: u64)
     // A word of the frame, so far from rbp.
     | Loaded(to: u64, at: u64)
     | Stored(at: u64, from: u64)
@@ -7464,6 +7466,20 @@ fn divider(code: List[u8]) -> Divider {
                 is_signed: (m >> 3) & 7 == 7,
                 wide: rex & 8 != 0,
                 by: int.widen((m & 7) | ((rex & 1) << 3)),
+            )
+        } else if code[k] == 0xC4
+            && (
+                code[k + 3] == 0xF7 && code[k + 2] & 3 != 0
+                    || code[k + 3] == 0xF5 && code[k + 2] & 3 == 0
+            ) {
+            let (b1, b2, m) = (code[k + 1], code[k + 2], code[k + 4])
+            assert(b1 & 31 == 2 && b2 & 4 == 0 && m >> 6 == 3)
+            Counted(
+                op: b2 & 3,
+                wide: b2 >> 7 == 1,
+                to: int.widen(((m >> 3) & 7) | (((~b1) >> 7) << 3)),
+                from: int.widen((m & 7) | ((((~b1) >> 5) & 1) << 3)),
+                by: int.widen(((~b2) >> 3) & 15),
             )
         } else if code[k] >> 3 == 10 {
             Pushed(low)
@@ -7585,6 +7601,31 @@ fn divider_leaves(d: Divider, args: List[u64]) -> (u64, u64) {
         }
         if let Some(Loaded(to: r, at: at)) = what {
             regs[r] = frame[int.wrapping_add(regs[5], at) / 8]
+            continue
+        }
+        if let Some(Counted(op: op, wide: wide, to: to, from: from, by: by)) = what {
+            let bits = if wide {
+                64u64
+            } else {
+                32
+            }
+            let a = regs[from] & low_ones(bits)
+            let count = regs[by] & (bits - 1)
+            regs[to] = low_ones(bits)
+                & match op {
+                    // bzhi reads the low byte of its count, and keeps the word from the width up.
+                    0 => if regs[by] & 255 < bits {
+                        a & low_ones(regs[by] & 255)
+                    } else {
+                        a
+                    },
+                    1 => a << count,
+                    3 => a >> count,
+                    _ => fail("unmodelled shift"),
+                }
+            if op == 0 {
+                flags = None
+            }
             continue
         }
         if let Some(Divided(is_signed: is_signed, wide: wide, by: by)) = what {
@@ -7860,6 +7901,89 @@ fn signed_product(a: u64, b: u64) -> (u64, u64) {
     (high, low)
 }
 
+// A mask of low bits is one instruction where the processor has BMI2, and the word it leaves is the
+// one the bits of the source give at every count, whatever the count holds above the bits the shift
+// reads.
+@test
+fn x86_low_bits_agree_at_every_count() {
+    let rows: List[
+        (String, u64, u64, bool),
+    ] = [
+        ("w & int.wrapping_sub(1u64 << (n & 63), 1)", 64, 63, true),
+        ("w & ((1u64 << (n & 31)) - 1)", 64, 31, true),
+        ("int.wrapping_sub(1u64 << (n & 63), 1) & w", 64, 63, true),
+        ("(w >> (n & 7)) & int.wrapping_sub(1u64 << (n & 63), 1)", 64, 63, true),
+        ("w & int.wrapping_sub(1u64 << n, 1)", 64, ALL, true),
+        ("w & int.wrapping_sub(int.wrapping_shl(1u64, int.truncate(n)), 1)", 64, 63, true),
+        ("w & int.wrapping_sub(1u32 << (n & 31), 1)", 32, 31, true),
+        ("w & int.wrapping_sub(1u32 << n, 1)", 32, ALL, true),
+        // The mask is read again.
+        ("{ let m = int.wrapping_sub(1u64 << (n & 63), 1)\n (w & m) ^ m }", 64, 63, false),
+        ("w & (1u64 << (n & 63))", 64, 63, false),
+    ]
+    let words = [
+        0u64,
+        ALL,
+        0x9e3779b97f4a7c15u64,
+        0x8000_0000_8000_0001u64,
+        0x5555_5555_5555_5555u64,
+    ]
+    for i in 0u64 .. list.len(rows) {
+        let (expr, width, reads, short) = clone(rows[i])
+        let b = compiled_packed_body("fn f(w: u\(width), n: u\(width)) -> u\(width) { \(expr) }\n")
+        for v3 in [false, true] {
+            let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+            let code = code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, v3)))
+            let mut found = false
+            for ins in decoded(code) {
+                found = found || code[ins.at] == 0xC4 && code[ins.at + 3] == 0xF5
+            }
+            assert(found == (v3 && short), "bzhi in \(expr), v3 \(v3)")
+            let d = divider(code)
+            let mut counts: List[u64] = [255, 256, 257, 319, 1u64 << 31]
+            if width == 64 {
+                list.push(mut counts, ALL)
+            }
+            for n in 0u64 ..= 70 {
+                list.push(mut counts, n)
+            }
+            for n in counts {
+                for word in words {
+                    let w = word & low_ones(width)
+                    let count = n & reads
+                    let from = if i == 3 {
+                        n & 7
+                    } else {
+                        0
+                    }
+                    // Bit by bit, without a mask.
+                    let mut want = 0u64
+                    for bit in 0u64 .. width {
+                        let set = bit + from < width && (w >> (bit + from)) & 1 == 1
+                        let on = match i {
+                            8 => bit < count && !set,
+                            9 => bit == count && set,
+                            _ => bit < count && set,
+                        }
+                        if on {
+                            want += 1u64 << bit
+                        }
+                    }
+                    let (got, status) = divider_leaves(d, [w, n])
+                    if count >= width {
+                        assert(status != 0, "\(expr) at \(n) did not stop")
+                    } else {
+                        assert(
+                            status == 0
+                                && got == want, "\(expr) of \(w) at \(n): \(got), not \(want)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 // A divide leaves its remainder in rdx, and an instruction after it may read it there instead of
 // where it was copied to. That holds on every path the encoder gives the divide.
 @test
@@ -8011,4 +8135,69 @@ fn signed_divisions_agree_with_the_language_in_the_bytes_of_both_machines() {
 @test
 fn unsigned_divisions_agree_with_the_language_in_the_bytes_of_both_machines() {
     divisions_agree(["u8", "u16", "u32", "u64"])
+}
+
+// A signed word by every power of two and its negative, and by divisors of every length: at the
+// ends of the word, beside the multiples of the divisor nearest to those ends and to zero, and at
+// random words.
+@test
+fn x86_signed_divisions_by_a_constant_agree_at_every_length_of_divisor() {
+    let mut x: u64 = 0x5EED
+    for ty in ["i32", "i64"] {
+        let bits = fact_bits(ty)
+        let extend: i64 = int.truncate(64 - bits)
+        let least = int.wrapping_shl(ALL, int.truncate(bits - 1))
+        let mut divisors: List[u64] = [least]
+        for k in 0u64 .. bits - 1 {
+            x = int.wrapping_mul(x ^ x >> 29, 0x9E3779B97F4A7C15)
+            let size = 1u64 << k
+            for by in [size, size | x >> (64 - bits) & (size - 1)] {
+                list.push(mut divisors, by)
+                list.push(mut divisors, int.wrapping_neg(by))
+            }
+        }
+        let mut text = ""
+        for i in 0u64 .. list.len(divisors) {
+            let by = signed_of(divisors[i])
+            text = "\(text)fn q\(i)(a: \(ty)) -> \(ty) { a / (\(by)) }\nfn r\(i)(a: \(ty)) -> \(ty) { a % (\(by)) }\n"
+        }
+        let bodies = cost_bodies(text)
+        for i in 0u64 .. list.len(divisors) {
+            let by = divisors[i]
+            let size = if by >> 63 == 1 {
+                int.wrapping_neg(by)
+            } else {
+                by
+            }
+            let top = low_ones(bits) >> 1
+            let mut words: List[u64] = [least, least + 1, 0, top]
+            for near in [size, top / size * size] {
+                for beside in [int.wrapping_sub(near, 1), near, int.wrapping_add(near, 1)] {
+                    list.push(mut words, beside)
+                    list.push(mut words, int.wrapping_neg(beside))
+                }
+            }
+            for _ in 0u64 .. 12 {
+                x = int.wrapping_mul(x ^ x >> 29, 0x9E3779B97F4A7C15)
+                list.push(mut words, x)
+            }
+            for (at, op) in [(0u64, "div"), (1u64, "rem")] {
+                let code = code_of(result
+                    .unwrap(native.compile_target(bodies[2 * i + at], 0, member.X86_64Linux)))
+                let made = divider(code)
+                for w in words {
+                    // Every word as the type holds it, its sign in the bits above.
+                    let up = int.wrapping_shl(w, int.truncate(extend))
+                    let a: u64 = int.truncate(signed_of(up) >> extend)
+                    let want = division_answer(ty, op, a, by)
+                    let got = divider_leaves(made, [a])
+                    if got.1 != want.1 || want.1 == 0 && got.0 != want.0 {
+                        fail(
+                            "\(ty) \(op) of \(signed_of(a)), \(signed_of(by)): \(got.0) status \(got.1), not \(want.0) status \(want.1)",
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

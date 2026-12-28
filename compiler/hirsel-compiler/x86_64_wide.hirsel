@@ -160,6 +160,11 @@ type WideLoop {
     // holds. Stores to `held` ones stay in the loop, and `sunk` ones are written on the way out.
     held: List[u64],
     sunk: List[u64],
+    // Slots read after the loop, each with its bit in `awaited`, that are written only on the ways
+    // out where something still reads them.
+    late: List[u64],
+    // Those of `late` live at each way out, in the order of the events.
+    awaited: List[u64],
     // Slots written and read in memory every time, for want of a register.
     spilt: List[u64],
     // The displacement of the entry guard's branch.
@@ -652,6 +657,8 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         skip: [],
         held: [],
         sunk: [],
+        late: [],
+        awaited: [],
         spilt: [],
         field: None,
     )
@@ -1717,6 +1724,32 @@ fn wide_owes(mut w: WideLoop, slots: Map[u64, u64], mut out: List[(u64, u64)]) {
     }
 }
 
+// Add the slots of `late` that something reads after this way out, but for those it writes itself.
+fn wide_awaits(mut w: WideLoop, slots: Map[u64, u64], mut out: List[(u64, u64)]) {
+    if list.is_empty(w.awaited) {
+        return
+    }
+    let live = w.awaited[list.len(w.exits)]
+    let own = list.len(out)
+    for i in 0u64 .. list.len(w.late) {
+        let t = w.late[i]
+        let mut wanted = live >> i & 1 == 1
+            && !list.contains(w.spilt, t)
+            && !list.contains(w.sunk, t)
+        for k in 0u64 .. own {
+            wanted = wanted && out[k].0 != t
+        }
+        if wanted {
+            let v = if let Some(v) = ir.map_get(slots, t) {
+                v
+            } else {
+                wide_half(mut w, HeadSlot(t), 0)
+            }
+            list.push(mut out, (t, v))
+        }
+    }
+}
+
 // Follow every half around the loop once. `private` holds the slots nothing else reads.
 fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] {
     let mut regs: List[u64] = []
@@ -1771,6 +1804,7 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] 
                     list.push(mut written, (t, v))
                 }
                 wide_owes(mut w, slots, mut written)
+                wide_awaits(mut w, slots, mut written)
                 list.push(
                     mut w.exits,
                     WideExit(at: e, regs: take held, moves: [], slots: take written, keeps: []),
@@ -1796,6 +1830,7 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] 
                     list.push(mut kept, (t, v))
                 }
                 wide_owes(mut w, slots, mut kept)
+                wide_awaits(mut w, slots, mut kept)
                 list.push(
                     mut w.exits,
                     WideExit(at: e, regs: take held, moves: [], slots: take kept, keeps: []),
@@ -1889,7 +1924,10 @@ fn wide_flow(mut w: WideLoop, private: Map[u64, bool], ones: u64) -> Option[()] 
                     } else {
                         ir.map_insert(mut slots, t, v)
                     }
-                    if spilt || !map.contains(private, t) && !list.contains(w.sunk, t) {
+                    if spilt
+                        || !map.contains(private, t)
+                            && !list.contains(w.sunk, t)
+                            && !list.contains(w.late, t) {
                         list.push(mut w.sinks, (e, WideKeep(t, v)))
                     }
                 }
@@ -2613,7 +2651,7 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
         if wide_find(w, h, e) != None {
             continue
         }
-        let mut best: Option[(u64, u64, u64)] = None
+        let mut best: Option[(u64, u64, u64, u64)] = None
         for j in 0u64 .. list.len(wanted) {
             let (_, other, s) = wanted[j]
             if other == h || w.born[other] > e || work > WIDE_SEARCH {
@@ -2634,14 +2672,18 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
                     if let (Some(x), Some(z)) = (low, high) && x == z + 16 {
                         cost -= 1
                     }
-                    if let Some((least, _, _)) = best && least <= cost {
+                    // Then one that reads what other pairs already hold.
+                    let made = map.len(seen)
+                    if let Some(
+                        (least, few, _, _),
+                    ) = best && (least < cost || least == cost && few <= made) {
                         continue
                     }
-                    best = Some((cost, lo, hi))
+                    best = Some((cost, made, lo, hi))
                 }
             }
         }
-        let (lo, hi) = if let Some((_, lo, hi)) = best {
+        let (lo, hi) = if let Some((_, _, lo, hi)) = best {
             (lo, hi)
         } else {
             (h, h)
@@ -4353,6 +4395,91 @@ fn wide_outlives(p: machine.Plan, w: WideLoop, s: u64) -> bool {
     false
 }
 
+// Which of `slots` are read from op `from` of block `b` on before all of each is written, given
+// those live where each block starts.
+fn wide_live(p: machine.Plan, slots: List[u64], ins: List[u64], b: u64, from: u64) -> u64 {
+    let ops = view p.blocks[b].ops
+    let mut live = wide_live_in(ins, b + 1)
+    let mut j = list.len(ops)
+    while j > from {
+        j -= 1
+        let o = ops[j]
+        if let machine.Jump(to: t) = o {
+            live = wide_live_in(ins, t)
+            continue
+        }
+        if let machine.Ret | machine.Trap = o {
+            live = 0
+            continue
+        }
+        if let machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) = o {
+            live = live | wide_live_in(ins, t)
+        }
+        // `wide_reach` answers for a slot read through an address.
+        if let machine.Lea(..) = o {
+            continue
+        }
+        for i in 0u64 .. list.len(slots) {
+            if let machine.MovePack(dst: machine.Slot(t), ..) = o && t == slots[i] {
+                live = live & ~(1u64 << i)
+            }
+            if op_reads_slot(o, slots[i]) || op_reads_slot(o, slots[i] - 8) {
+                live = live | (1u64 << i)
+            }
+        }
+    }
+    live
+}
+
+fn wide_live_in(ins: List[u64], b: u64) -> u64 {
+    if b < list.len(ins) {
+        ins[b]
+    } else {
+        0
+    }
+}
+
+// Let the slots that the loop writes and something after it reads wait for the ways out.
+fn wide_await(p: machine.Plan, mut w: WideLoop, reach: u64, private: Map[u64, bool]) {
+    for e in 0u64 .. list.len(w.events) {
+        if let WideRun(machine.MovePack(dst: machine.Slot(t), ..)) = w.events[e].1 {
+            if t >= reach + 8
+                && !map.contains(private, t)
+                && !list.contains(w.late, t)
+                && list.len(w.late) < 64 {
+                list.push(mut w.late, t)
+            }
+        }
+    }
+    if list.is_empty(w.late) {
+        return
+    }
+    let mut ins: List[u64] = []
+    list.fill(mut ins, list.len(p.blocks), 0)
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut b = list.len(p.blocks)
+        while b > 0 {
+            b -= 1
+            let live = wide_live(p, w.late, ins, b, 0)
+            if live != ins[b] {
+                ins[b] = live
+                changed = true
+            }
+        }
+    }
+    for e in 0u64 .. list.len(w.events) {
+        let (at, event) = view w.events[e]
+        let live = match event {
+            WideRun(_) => continue,
+            WideLeave(_, to, _) => wide_live_in(ins, to),
+            WidePay(_) => wide_live(p, w.late, ins, at.block, at.op),
+        }
+        list.push(mut w.awaited, live)
+    }
+}
+
 // Past the deepest word that an address taken in this frame reaches. Slots count down from the
 // frame's top, and what an address points at lies at and above it.
 fn wide_reach(p: machine.Plan) -> u64 {
@@ -4962,6 +5089,7 @@ fn wide_plan(
         }
     }
     let ones = wide_ones_regs(p, w)
+    wide_await(p, mut w, reach, private)
     let mut fitted: Option[WideLoop] = None
     let mut barred: List[u64] = []
     let mut spilt: List[u64] = []
@@ -4981,6 +5109,12 @@ fn wide_plan(
                 WideCrowded(take tight) => Some(take tight),
                 WideBroken => None,
             }
+        }
+        if !list.is_empty(w.late) {
+            // Slots that wait take registers all the way around. Written each turn, they take none.
+            w.late = []
+            w.awaited = []
+            continue
         }
         if let Some(take tight) = crowded {
             last = None

@@ -1059,16 +1059,37 @@ fn wide_rounds(m: member.Member) -> u64 {
 
 // The opcodes on whole registers in each of those loops, as `ymm_opcodes` gives them.
 fn wide_loops(m: member.Member) -> List[List[u64]] {
-    let (take rounds, _) = wide_nests(m)
+    let (take rounds, _, _) = wide_nests(m)
     take rounds
 }
 
-// The innermost loops on whole registers, and the loops around others that clear them each turn.
-fn wide_nests(m: member.Member) -> (List[List[u64]], u64) {
+// Whether the VEX instruction at `k` writes a vector to the frame.
+fn stores_frame_vector(code: List[u8], k: u64) -> bool {
+    let (map, at) = if code[k] == 0xC5 {
+        (1u8, k + 2)
+    } else if code[k] == 0xC4 {
+        (code[k + 1] & 31, k + 3)
+    } else {
+        return false
+    }
+    let op = code[at]
+    let writes = if map == 1 {
+        op == 0x11 || op == 0x29 || op == 0x7F
+    } else {
+        map == 3 && (op == 0x19 || op == 0x39)
+    }
+    let m = code[at + 1]
+    writes && (m >> 6 == 1 || m >> 6 == 2) && m & 7 == 5
+}
+
+// The innermost loops on whole registers, the loops around others that clear them each turn, and
+// how many vectors the innermost ones write to the frame.
+fn wide_nests(m: member.Member) -> (List[List[u64]], u64, u64) {
     let code = code_of(m)
     let insns = decoded(code)
     let mut found: List[List[u64]] = []
     let mut cleared = 0u64
+    let mut stores = 0u64
     let mut before = 0u64
     for back in insns {
         let after = before
@@ -1090,6 +1111,7 @@ fn wide_nests(m: member.Member) -> (List[List[u64]], u64) {
         let mut legacy = false
         let mut blends = false
         let mut outer = false
+        let mut kept = 0u64
         // A stub's jump back into straight code closes no loop: nothing after its target reaches it.
         let mut live = true
         let mut targets: List[u64] = []
@@ -1117,6 +1139,9 @@ fn wide_nests(m: member.Member) -> (List[List[u64]], u64) {
                 let map: u64 = int.widen(code[k + 1] & 31)
                 list.push(mut wide, map * 256 + int.widen(code[k + 3]))
             }
+            if stores_frame_vector(code, k) {
+                kept += 1
+            }
             clears = clears || code[k] == 0xC5 && code[k + 2] == 0x77 || i.opcode == 0x0F01
             blends = blends || code[k] == 0xC4 && code[k + 1] & 31 == 3 && code[k + 3] == 0x4A
             legacy = legacy
@@ -1139,10 +1164,11 @@ fn wide_nests(m: member.Member) -> (List[List[u64]], u64) {
         assert(!blends)
         if !list.is_empty(wide) {
             assert(!legacy)
+            stores += kept
             list.push(mut found, take wide)
         }
     }
-    (found, cleared)
+    (found, cleared, stores)
 }
 
 // Two vectors of products added to a buffer of bytes each turn.
@@ -1881,7 +1907,7 @@ fn x86_wide_nests_clear_once_when_the_inner_count_is_known() {
         let b = compiled_packed_body(src)
         let (m, closed) = encoded_body(b)
         for code in [m, encoded_v3(b)] {
-            let (nests, cleared) = wide_nests(code)
+            let (nests, cleared, _) = wide_nests(code)
             let rounds = list.len(nests)
             assert(rounds == 1, "\(name): \(rounds)")
             assert((cleared == 0) == whole, "\(name): \(cleared) clear")
@@ -3709,6 +3735,63 @@ fn x86_wide_loops_pay_the_steps_of_a_task() {
     }
     assert(direct_check.native_plan(b, p) == Ok(()))
     assert(wide_rounds(result.unwrap(x86_64.encode_target(b, live, take p, 0, false))) == 2)
+}
+
+// Three rows of two running vectors, which code after the loop reads. The task's step has a way out
+// of its own, so the rows wait in registers for that one too, and no turn writes them.
+fn tile_kernel() -> String {
+    #|fn f(a: List[f32], n: u64, mut out: List[f32]) {
+    #|    let (mut u, mut f): (Simd[f32, 8], Simd[f32, 8]) = (list.lanes(a, 0), list.lanes(a, 8))
+    #|    let (mut v, mut g): (Simd[f32, 8], Simd[f32, 8]) = (list.lanes(a, 16), list.lanes(a, 24))
+    #|    let (mut w, mut h): (Simd[f32, 8], Simd[f32, 8]) = (list.lanes(a, 32), list.lanes(a, 40))
+    #|    for i in 0u64 .. n {
+    #|        let p = (i & 7) * 16
+    #|        let (x, y): (Simd[f32, 8], Simd[f32, 8]) = (list.lanes(a, p), list.lanes(a, p + 8))
+    #|        let (r, s): (Simd[f32, 8], Simd[f32, 8]) = (simd.splat(a[p + 16]), simd.splat(a[p + 17]))
+    #|        let z: Simd[f32, 8] = simd.splat(a[p + 18])
+    #|        u = simd.add(u, simd.mul(r, x))
+    #|        f = simd.add(f, simd.mul(r, y))
+    #|        v = simd.add(v, simd.mul(s, x))
+    #|        g = simd.add(g, simd.mul(s, y))
+    #|        w = simd.add(w, simd.mul(z, x))
+    #|        h = simd.add(h, simd.mul(z, y))
+    #|    }
+    #|    let sums: Inline[Simd[f32, 8], 6] = [u, f, v, g, w, h]
+    #|    for j in 0u64 .. 6 {
+    #|        list.set_lanes(mut out, j * 8, sums[j])
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn x86_a_tile_in_a_task_writes_its_rows_only_on_the_ways_out() {
+    let main =
+        "pub fn main(t: Tasks) -> Result[(), Exit] waits {\n    let _ = t\n    let mut c: List[f32] = []\n    f([], 0, mut c)\n    Ok(())\n}\n"
+    let mut m = read_single("\(tile_kernel())\(main)")
+    let Ok(c) = check.check(mut m) else {
+        fail("check")
+    }
+    let mut shared = lower.program(m, c)
+    let lower.Core(body: take raw, ..) = result.unwrap(lower.core(m, c, 0, mut shared))
+    let b = compiled_float_graph(take raw)
+    assert(b.task_base != 0)
+    for v3 in [false, true] {
+        let Ok((take p, _, take live)) = direct.native_selection(b) else {
+            fail("vector selection")
+        }
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        let code = result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))
+        let (rounds, _, stores) = wide_nests(code)
+        assert(stores == 0, "\(stores) stores")
+        // Each row is two products and two sums, and no half is worked out twice.
+        let (mut products, mut sums) = (0u64, 0u64)
+        for ops in view rounds {
+            products += times(ops, 0x159)
+            sums += times(ops, 0x158)
+        }
+        assert(products == 6 && sums == 6, "\(products) products, \(sums) sums")
+    }
 }
 
 fn half_swap_kernel(swapped_first: bool) -> String {
