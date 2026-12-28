@@ -167,6 +167,14 @@ def _recall(kind: str, key: str) -> Tree | None:
         return None
 
 
+OFFLINE = "HIRSEL_OFFLINE is set"
+
+
+def _offline() -> bool:
+    """Whether a CLI started here would refuse every request to the remote cache."""
+    return os.environ.get("HIRSEL_OFFLINE") == "1"
+
+
 # HIRSEL_* settings that choose where, when or how fast a build runs. Every other one is part of a key.
 NEUTRAL_ENV = re.compile(r"HIRSEL|HIRSEL_(BIN|CACHE_DIR|OFFLINE|REMOTE|FRESH|LOCAL_CACHE|JOBS|MAX_JOBS|CYCLE_JOBS|"
                          r"MEMORY_LIMIT|NO_RESIDENT|MAX_RESIDENTS|RESIDENT_\w+)")
@@ -174,17 +182,25 @@ NEUTRAL_ENV = re.compile(r"HIRSEL|HIRSEL_(BIN|CACHE_DIR|OFFLINE|REMOTE|FRESH|LOC
 CC_ENV = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "LD_RUN_PATH", "SOURCE_DATE_EPOCH")
 
 
+def _settings() -> list[str]:
+    return [f"{name}={value}" for name, value in sorted(os.environ.items())
+            if name in CC_ENV or name.startswith("HIRSEL") and not NEUTRAL_ENV.fullmatch(name)]
+
+
+def _reads_local() -> bool:
+    """Whether a kit found by its path may stand for one staged here. It does not say which settings made it."""
+    return not _settings() and os.environ.get("HIRSEL_FRESH") != "1" and os.environ.get("HIRSEL_LOCAL_CACHE") != "0"
+
+
 def _key(kind: str, *fields: bytes) -> str:
     """A key of `fields`, this machine's target, the settings a build can read and the C tools that link."""
     h = hashlib.sha256(f"hirsel.{kind}.v1\0".encode())
-    settings = [f"{name}={value}" for name, value in sorted(os.environ.items())
-                if name in CC_ENV or name.startswith("HIRSEL") and not NEUTRAL_ENV.fullmatch(name)]
     tools = []
     for tool in ("gcc", "ld"):
         path = shutil.which(tool)
         tools.append(b"none" if path is None else path.encode() + b"\0" + subprocess.run(
             [path, "--version"], capture_output=True).stdout)
-    for field in (_host_target().encode(), canonical_json(settings), *tools, *fields):
+    for field in (_host_target().encode(), canonical_json(_settings()), *tools, *fields):
         _hash_field(h, field)
     return h.hexdigest()
 
@@ -565,6 +581,15 @@ def _link_shells_with_seed(seed: Path, root: Path) -> Shells:
         return _link_every_shell(seed, tree)
 
 
+def _unlisted_inputs(root: Path) -> list[str]:
+    """What the checkout's lists of command sources and packages name outside KIT_TREES."""
+    here = "tools/self-hosting"
+    sources = re.findall(r'\("([^"]+\.hirsel)", "[\w.]+"\)', (root / here / "launcher.hdata").read_text())
+    packages = re.findall(r'"(\w+)"', (root / "core/programs/toolchain-packages.hdata").read_text())
+    named = [os.path.normpath(f"{here}/{each}") for each in sources] + [f"core/programs/{each}" for each in packages]
+    return [each for each in named if not any(f"{each}/".startswith(f"{tree}/") for tree in KIT_TREES)]
+
+
 def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | None = None,
                     remote_client: bytes | None = None) -> None:
     """Stage `dest` with `seed`, then again with its own CLI, so its bytes depend on this checkout alone.
@@ -572,6 +597,8 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
     The first stage takes the shells of the `reuse`, `dest` or `seed` kit as a guess, and its compiler links them
     all afresh. After a right guess the second stage finds everything built. After a wrong one it builds the CLI
     again, whose compiler must then link the same shells once more."""
+    if unlisted := _unlisted_inputs(root):
+        raise Refused(f"kit-inputs.json lacks what the kit is staged from: {', '.join(unlisted)}")
     remote = {} if remote_client is None else {"remote_client": remote_client}
     cli = dest / "hirsel"
     guess = None
@@ -693,16 +720,55 @@ def _recall_kit(key: str, kit: Path, inputs: bytes) -> bool:
     if tree is None:
         return False
     _put_tree(tree, kit)
-    record = json.loads(_read_regular_nofollow(kit / "record.json"))
-    shells = _held_shells(kit)
-    pins = {} if shells is None else {f"{name}_digest": sha256_bytes(data) for name, data in shells.items()
-                                      if isinstance(data, bytes)}
-    if (_read_regular_nofollow(kit / KIT_INPUTS) == _input_list(kit, inputs)
-            and record.get("digest") == sha256_bytes(_read_regular_nofollow(kit / "hirsel"))
-            and (pins or not _links_every_shell()) and all(record.get(name) == pin for name, pin in pins.items())):
+    if _unlike(kit, inputs) is None:
         return True
     shutil.rmtree(kit)
     return False
+
+
+def _unlike(kit: Path, inputs: bytes) -> str | None:
+    """Why `kit` is not a whole kit staged from `inputs`, or None when it is one."""
+    listed = _read_regular_nofollow(kit / KIT_INPUTS)
+    if listed != _input_list(kit, inputs):
+        rows = [dict(reversed(row.split(b"  ", 1)) for row in text.splitlines())
+                for text in (listed.partition(b"\n")[2], inputs)]
+        changed = sorted(name for name in rows[0].keys() | rows[1].keys() if rows[0].get(name) != rows[1].get(name))
+        if not changed:
+            return f"its {KIT_INPUTS} does not name its record.json"
+        more = f" and {len(changed) - 1} more" if len(changed) > 1 else ""
+        return f"it was staged from another {os.fsdecode(changed[0])}{more}"
+    record = json.loads(_read_regular_nofollow(kit / "record.json"))
+    pins = {"digest": sha256_bytes(_read_regular_nofollow(kit / "hirsel"))}
+    if (shells := _held_shells(kit)) is not None:
+        pins |= {f"{name}_digest": sha256_bytes(data) for name, data in shells.items() if isinstance(data, bytes)}
+    elif _links_every_shell():
+        return "it lacks a shell"
+    damaged = sorted(name for name, pin in pins.items() if record.get(name) != pin)
+    return f"its record.json has another {damaged[0]}" if damaged else None
+
+
+def _reuse_core(held: Path, kit: Path, inputs: bytes, remote: bytes | None, work: Path) -> str | None:
+    """Put what the finished kit `held` was before it got its commit, programs and docs in the new directory `kit`,
+    or say why it is no kit of `inputs` and the client `remote`."""
+    try:
+        if (why := _unlike(held, inputs)) is not None:
+            return why
+        client = held / KIT_PROGRAMS / "remote-client"
+        if (_read_regular_nofollow(client, max_bytes=16 << 20) if client.exists() else None) != remote:
+            return "it was staged with another remote client"
+    except (OSError, Refused, ValueError) as exc:
+        return str(exc)
+    docs, programs = held / KIT_DOCS, held / KIT_PROGRAMS
+
+    def added(at: str, names: list[str]) -> set[str]:
+        here = Path(at)
+        return {name for name in names if here / name in (docs, held / "revision")
+                or here == programs and name not in STAGE_PROGRAMS}
+
+    shutil.copytree(held, kit, ignore=added)
+    _restamp(kit, release_images(work, held / "hirsel"), "clear")
+    atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
+    return None
 
 
 def check_compiler_library(kit: Path, *, root: Path = ROOT) -> None:
@@ -766,6 +832,7 @@ def _restamp(kit: Path, images: Path, *words: str, programs: dict | None = None)
     stamp(images, image, *words)
     record = json.loads(_read_regular_nofollow(path))
     record["digest"] = sha256_bytes(image.read_bytes())
+    record.pop("programs", None)
     if programs is not None:
         record["programs"] = programs
     atomic_write_bytes(path, json.dumps(record, separators=(",", ":")).encode(), mode=0o400)
@@ -935,10 +1002,11 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
             missed = {name: row for name, row in ask("keys").items() if row["source"] == "absent"}
             for name in _reuse_programs(top, reuse, missed):
                 del missed[name]
-            with ThreadPoolExecutor(_cycle_jobs()) as pool:
-                for name, found in zip(missed, pool.map(lambda name: _fetch_program(
-                        cli, top, name, missed[name], root), missed)):
-                    missed[name]["source"] = "fetched" if found else "absent"
+            if not _offline():
+                with ThreadPoolExecutor(_cycle_jobs()) as pool:
+                    for name, found in zip(missed, pool.map(lambda name: _fetch_program(
+                            cli, top, name, missed[name], root), missed)):
+                        missed[name]["source"] = "fetched" if found else "absent"
         rows = ask("shared" if shared else "build")
         for name, row in rows.items():
             image = _read_regular_nofollow(run / "images" / name)
@@ -949,7 +1017,7 @@ def build_programs(kit: Path, target: str, out: Path, *names: str, root: Path = 
             if row["source"] == "kept":
                 row["source"] = "built"
         unsent = [name for name, row in missed.items() if row["source"] == "absent"]
-        commit = _clean_commit(root) if unsent else None
+        commit = _clean_commit(root) if unsent and not _offline() else None
         if commit is not None:
             with ThreadPoolExecutor(_cycle_jobs()) as pool:
                 refused = set(pool.map(
@@ -1094,13 +1162,14 @@ def _write_docs(kit: Path, root: Path, commit: str) -> None:
         raise Refused(f"cannot write the kit's docs ({proc.returncode}): {proc.stderr.strip()}")
 
 
-def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root: Path = ROOT,
-              seed: Path | None = None) -> Path:
+def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reuse_core_kit: Path | None = None,
+              root: Path = ROOT, seed: Path | None = None) -> Path:
     """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
 
     The local store keeps what was staged under a key of the seed, KIT_TREES and the remote client, committed or not.
-    Then add `programs`, each of which has a key of its own. `out` may hold an earlier kit, which it replaces. A checkout
-    that edits KIT_TREES only stages."""
+    A kit at `out` or beside the seed that was staged from the same KIT_TREES gives its compiler, shells and helpers.
+    With `reuse_core_kit` that kit must give them, and nothing is staged. Then add `programs`, each of which has a key
+    of its own. `out` may hold an earlier kit, which it replaces. A checkout that edits KIT_TREES only stages."""
     start = time.monotonic()
     seed = seed or find_hirsel_seed(root)
     if out.exists() and not _is_kit(out):
@@ -1117,10 +1186,19 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
     with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".kit-") as held:
         work = Path(held)
         kit, archive = work / "kit", work / "archive"
+        held_kits = [each for each in (reuse_core_kit, out, seed.parent) if each and _is_kit(each)]
         local = _key("core-kit", _files_digest(_cli_files(seed)), inputs, remote or b"")
-        kept = _recall_kit(local, kit, inputs)
-        missed = None if kept else "the checkout edits its sources" if key is None else _fetch_kit(
-            kit, key, root=root, seed=seed, compiler=compiler, archive=archive)
+        if reuse_core_kit is not None:
+            if (why := _reuse_core(reuse_core_kit, kit, inputs, remote, work)) is not None:
+                raise Refused(f"cannot reuse the core of {reuse_core_kit}: {why}")
+            kept = f"reused from {reuse_core_kit}"
+        elif _recall_kit(local, kit, inputs):
+            kept = "kept"
+        else:
+            kept = next((f"reused from {each}" for each in held_kits if _reads_local()
+                         and _reuse_core(each, kit, inputs, remote, work) is None), None)
+        missed = (None if kept else "the checkout edits its sources" if key is None else OFFLINE if _offline()
+                  else _fetch_kit(kit, key, root=root, seed=seed, compiler=compiler, archive=archive))
         unsent = None
         if missed is not None:
             stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
@@ -1129,7 +1207,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
                 raise Refused("the kit's sources changed while it was staged")
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
             _keep("core-kits", local, _tree_of(kit))
-            if key is not None:
+            if key is not None and not _offline():
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
         elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
             raise Refused(f"the published kit {key} was not staged from this checkout's sources")
@@ -1140,7 +1218,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             atomic_write_bytes(kit / "revision", f"{commit}\n".encode(), mode=0o400)
         if programs:
             built = build_programs(kit, _host_target(), work / "programs", *programs, root=root,
-                                   shared=True, reuse=[held for held in (out, seed.parent) if _is_kit(held)])
+                                   shared=True, reuse=held_kits)
             add_programs(kit, built, images=images, fetched=True)
         _write_docs(kit, root, commit if key is not None else "0" * 40)
         if (kit / KIT_INPUTS).exists():
@@ -1152,7 +1230,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, root
             kit.rename(out)
         else:
             _install_kit(kit, out)
-    how = "kept" if kept else "fetched" if missed is None else f"staged ({missed})"
+    how = kept or "fetched" if missed is None else f"staged ({missed})"
     print(f"compiler-cycle: kit {key or 'uncommitted'} {how} in {time.monotonic() - start:.1f} s"
           + (f"; not published: {unsent}" if unsent else ""), file=sys.stderr)
     return out

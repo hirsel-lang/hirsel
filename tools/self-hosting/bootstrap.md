@@ -21,8 +21,10 @@ this shell, so no byte of the seed's shell reaches the kit. The build cache hold
 the shell under the seed, its shell and the builder's sources. `--fresh` links it
 again and requires the same bytes.
 
-C1 is built in process from the `--compiler` sources with the new shell. C2 is
-built by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must be
+C1 is built in process from the `--compiler` sources. The compiler that builds the
+shell's builder is C1 when the cache holds no fixed point for the seed's shell, whatever
+shell it stands on: what it builds depends only on its input. C2 is built on the new shell
+by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must be
 byte-identical. The fixed point is stored in the build cache under the compiler
 sources, the seed and the shell, and again under the fixed point itself, so a CLI
 built from these sources reuses it. `--out` writes the driver image.
@@ -47,7 +49,9 @@ mismatch fails the run.
 
 A stage run by the compiler it stages links the launcher in its own process. With
 `--fresh`, and when the compiler moved, a sealed builder made by the new fixed point
-links it instead. Both must produce the same bytes.
+links it instead. Both must produce the same bytes. The cache holds the launcher's object under
+the fixed point, the code that links it and its units, so a CLI built from these sources reuses
+what its builder linked and only binds it to the shell.
 
 C2 builds the helpers, the workers and that builder at once, while C3 is still being
 built. `HIRSEL_MAX_JOBS` bounds how many run at a time. A stage reports nothing and
@@ -99,14 +103,25 @@ fast, while `--fresh` remains the explicit path when a new comparison is require
 ## Kit of a commit
 
 ```sh
-tools/compiler-cycle kit OUT [PROGRAM...] [--remote-client PATH]
+tools/compiler-cycle kit OUT [PROGRAM...] [--remote-client PATH] [--reuse-core-kit KIT]
 ```
 
-This puts the checkout's complete kit at `OUT` and prints its path. It first asks
-the remote cache of `config.hdata` for the kit published under this commit's kit key. On a
-miss it stages the kit and, for a user with a signing key, publishes it. A checkout that edits
-a kit source has no key and only stages; its kit names no commit. Each `PROGRAM` is then built,
-or fetched under a key of its own, and [added](#programs-of-a-kit).
+This puts the checkout's complete kit at `OUT` and prints its path. The compiler, shells and
+helpers come from the first of these that has them:
+
+1. the user's cache, under the seed, the kit inputs and the remote client
+2. the kit already at `OUT` or beside the seed, when its `inputs.sha256` lists the same inputs
+3. the remote cache of `config.hdata`, under this commit's kit key
+4. a stage, which a user with a signing key then publishes
+
+With `--reuse-core-kit` they come from `KIT`, and a `KIT` of other inputs or another remote
+client is refused. A checkout that edits a kit source has no key, so its kit names no commit.
+`tools/compiler_cycle/kit-inputs.json` lists the kit inputs: every tree the stage reads, and no
+other, so a change elsewhere stages nothing.
+
+Each `PROGRAM` is then copied from one of those kits when it was built from the same sources by
+the same compiler, else built or fetched under a key of its own, and
+[added](#programs-of-a-kit). With `HIRSEL_OFFLINE` set nothing is fetched or published.
 
 `OUT` holds the commit in `revision` and in the version slot of `hirsel`, and the compiler in
 `record.json` as `driver_digest`, with its size as `driver_bytes`. The published kit names no
