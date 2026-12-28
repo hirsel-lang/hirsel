@@ -363,3 +363,362 @@ fn crc_near_matches() {
         0,
     )
 }
+
+// The x86-64 CRC-32C routine read from its bytes and executed one instruction at a time, each as
+// the Intel manual defines it. An instruction outside those below fails.
+type CrcRun {
+    x: List[u64],
+    v: List[u64],
+    probe: u64,
+    clmul: u64,
+    cpuid: u64
+}
+
+const CRC_RUN_DATA: u64 = 0x20000
+
+const CRC32C_REFLECTED: u64 = 0x82f63b78
+
+fn crc32c_bits(state: u64, byte: u64) -> u64 {
+    let mut crc = state ^ byte
+    for _ in 0u64 .. 8 {
+        crc = if crc & 1 == 1 {
+            (crc >> 1) ^ CRC32C_REFLECTED
+        } else {
+            crc >> 1
+        }
+    }
+    crc
+}
+
+fn crc32c_oracle(seed: u64, data: Bytes, from: u64, to: u64) -> u64 {
+    let mut crc = seed ^ 0xffffffff
+    for i in from .. to {
+        crc = crc32c_bits(crc, int.widen(data[i]))
+    }
+    crc ^ 0xffffffff
+}
+
+fn crc_run_load(data: Bytes, at: u64, size: u64) -> u64 {
+    assert(at >= CRC_RUN_DATA && at + size <= CRC_RUN_DATA + list.len(data))
+    let mut word = 0u64
+    for k in 0u64 .. size {
+        word = word | int.widen(data[at - CRC_RUN_DATA + k]) << (8 * k)
+    }
+    word
+}
+
+// `probe` is what CRC_PROBE holds on entry, and `ecx` what cpuid answers there.
+fn crc_run_x86(
+    r: CrcRoutine,
+    probe: u64,
+    ecx: u64,
+    seed: u64,
+    data: Bytes,
+    from: u64,
+    to: u64,
+) -> (u64, CrcRun) {
+    let mut m = CrcRun(x: [], v: [], probe: probe, clmul: 0, cpuid: 0)
+    for i in 0u64 .. 32 {
+        list.push(mut m.x, 0xabcd000000000000 + i)
+        list.push(mut m.v, 0xdcba000000000000 + i)
+    }
+    m.x[7] = seed
+    m.x[6] = CRC_RUN_DATA + from
+    m.x[2] = to - from
+    let code = view r.code
+    let mut stack: List[u64] = []
+    let mut zero = false
+    let mut carry = false
+    let mut at = 0u64
+    loop {
+        let insn = view r.insns[option.unwrap(map.get(r.index, at))]
+        let end = at + insn.len
+        let mut k = at
+        let mut prefix = 0u64
+        while code[k] == 0x66 || code[k] == 0xf2 || code[k] == 0xf3 {
+            prefix = int.widen(code[k])
+            k += 1
+        }
+        let mut rex = 0u64
+        if code[k] & 0xf0 == 0x40 {
+            rex = int.widen(code[k])
+            k += 1
+        }
+        let wide = rex & 8 != 0
+        let mask = if wide {
+            int.U64_MAX
+        } else {
+            0xffffffff
+        }
+        let mut op: u64 = int.widen(code[k])
+        k += 1
+        while op == 0x0f || op == 0x0f38 || op == 0x0f3a {
+            op = op << 8 | int.widen(code[k])
+            k += 1
+        }
+        at = end
+        // The instructions without a ModRM byte.
+        if op == 0xc3 {
+            assert(list.is_empty(stack) && m.x[2] == 0 && m.x[3] == 0xabcd000000000003)
+            return (m.x[0], take m)
+        } else if op == 0x53 {
+            list.push(mut stack, m.x[3])
+            continue
+        } else if op == 0x5b {
+            m.x[3] = option.unwrap(list.pop(mut stack))
+            continue
+        } else if op == 0x0fa2 {
+            assert(m.x[0] == 1)
+            m.cpuid += 1
+            m.x[0] = 0x111
+            m.x[3] = 0x333
+            m.x[1] = ecx
+            m.x[2] = 0x222
+            continue
+        } else if op >= 0xb8 && op < 0xc0 {
+            assert(!wide)
+            m.x[op - 0xb8 + (rex & 1) * 8] = int.widen(list.word_le::[u32](code, k))
+            continue
+        } else if op >= 0x72 && op <= 0x75 || op >= 0x0f82 && op <= 0x0f85 {
+            let flag = if op & 7 < 4 {
+                carry
+            } else {
+                zero
+            }
+            if flag == (op & 1 == 0) {
+                at = int.narrow(int.narrow::[u64, i64](end) + option.unwrap(insn.rel))
+            }
+            continue
+        }
+        let byte: u64 = int.widen(code[k])
+        k += 1
+        let reg = (byte >> 3 & 7) + (rex & 4) * 2
+        let rm = (byte & 7) + (rex & 1) * 8
+        let mode = byte >> 6
+        let mut address = m.x[rm]
+        if mode != 3 {
+            assert(mode < 2 && rm & 7 != 4 && !(mode == 0 && rm & 7 == 5))
+            if mode == 1 {
+                assert(code[k] < 0x80)
+                address += int.widen(code[k])
+                k += 1
+            }
+        }
+        if op == 0x81 || op == 0x83 {
+            assert(mode == 3)
+            let by: u64 = if op == 0x81 {
+                int.widen(list.word_le::[u32](code, k))
+            } else {
+                int.widen(code[k])
+            }
+            assert(by < 0x80 || op == 0x81 && by < 0x80000000)
+            let old = m.x[rm] & mask
+            let which = byte >> 3 & 7
+            let value = if which == 0 {
+                int.wrapping_add(old, by) & mask
+            } else if which == 4 {
+                old & by
+            } else {
+                assert(which == 5 || which == 7)
+                int.wrapping_sub(old, by) & mask
+            }
+            zero = value == 0
+            carry = which == 0 && value < old || which > 4 && old < by
+            if which != 7 {
+                m.x[rm] = value
+            }
+        } else if op == 0xf7 {
+            assert(mode == 3 && byte >> 3 & 7 == 2)
+            m.x[rm] = (m.x[rm] ^ int.U64_MAX) & mask
+        } else if op == 0x31 {
+            assert(mode == 3)
+            m.x[rm] = (m.x[rm] ^ m.x[reg]) & mask
+            zero = m.x[rm] == 0
+            carry = false
+        } else if op == 0x85 {
+            assert(mode == 3)
+            zero = m.x[rm] & m.x[reg] & mask == 0
+            carry = false
+        } else if op == 0x89 && mode == 3 {
+            m.x[rm] = m.x[reg] & mask
+        } else if op == 0x89 {
+            assert(!wide && address == native.CRC_PROBE)
+            m.probe = m.x[reg] & mask
+        } else if op == 0x8b {
+            assert(!wide && mode != 3 && address == native.CRC_PROBE)
+            m.x[reg] = m.probe
+        } else if op == 0x8d {
+            assert(mode != 3)
+            m.x[reg] = address & mask
+        } else if op == 0x0f38f0 || op == 0x0f38f1 {
+            assert(prefix == 0xf2)
+            let size: u64 = if op == 0x0f38f0 {
+                1
+            } else {
+                assert(wide)
+                8
+            }
+            let word = if mode == 3 {
+                assert(size == 8)
+                m.x[rm]
+            } else {
+                crc_run_load(data, address, size)
+            }
+            let mut crc = m.x[reg] & 0xffffffff
+            for i in 0u64 .. size {
+                crc = crc32c_bits(crc, word >> (8 * i) & 0xff)
+            }
+            m.x[reg] = crc
+        } else if op == 0x0f6e {
+            assert(prefix == 0x66 && mode == 3)
+            m.v[2 * reg] = m.x[rm] & mask
+            m.v[2 * reg + 1] = 0
+        } else if op == 0x0f7e {
+            assert(prefix == 0x66 && mode == 3)
+            m.x[rm] = m.v[2 * reg] & mask
+        } else if op == 0x0f6f && mode != 3 {
+            assert(prefix == 0xf3)
+            m.v[2 * reg] = crc_run_load(data, address, 8)
+            m.v[2 * reg + 1] = crc_run_load(data, address + 8, 8)
+        } else {
+            assert(prefix == 0x66 && mode == 3)
+            let (lo, hi) = (m.v[2 * rm], m.v[2 * rm + 1])
+            if op == 0x0f6f {
+                m.v[2 * reg] = lo
+                m.v[2 * reg + 1] = hi
+            } else if op == 0x0f6c {
+                m.v[2 * reg + 1] = lo
+            } else if op == 0x0f6d {
+                m.v[2 * reg] = m.v[2 * reg + 1]
+                m.v[2 * reg + 1] = hi
+            } else if op == 0x0fef {
+                m.v[2 * reg] ^= lo
+                m.v[2 * reg + 1] ^= hi
+            } else {
+                assert(op == 0x0f3a44)
+                let half: u64 = int.widen(code[k])
+                assert(half & 0xee == 0)
+                let by = if half & 0x10 == 0 {
+                    lo
+                } else {
+                    hi
+                }
+                let (low, high) = ar_clmul64(m.v[2 * reg + (half & 1)], by)
+                m.v[2 * reg] = low
+                m.v[2 * reg + 1] = high
+                m.clmul += 1
+            }
+        }
+    }
+}
+
+type CrcRoutine {
+    code: Bytes,
+    insns: List[direct_check.Insn],
+    index: Map[u64, u64]
+}
+
+fn crc32c_routine(closed: bool) -> CrcRoutine {
+    let code = native.x86_crc(1, closed)
+    let insns = result.unwrap(direct_check.decode(code))
+    let mut index: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(insns) {
+        map.insert(mut index, insns[i].at, i)
+    }
+    CrcRoutine(code: code, insns: insns, index: index)
+}
+
+// The checksum, which must have folded exactly when the processor can and 128 bytes are there.
+fn crc32c_run(
+    r: CrcRoutine,
+    probe: u64,
+    ecx: u64,
+    seed: u64,
+    data: Bytes,
+    from: u64,
+    to: u64,
+) -> u64 {
+    let (crc, m) = crc_run_x86(r, probe, ecx, seed, data, from, to)
+    let long = to - from >= 128
+    let asked = long && probe == 0
+    assert(
+        m.cpuid
+            == if asked {
+                1u64
+            } else {
+                0u64
+            },
+    )
+    let known = if asked {
+        (ecx & 2) + 1
+    } else {
+        probe
+    }
+    assert(m.probe == known)
+    assert((m.clmul != 0) == (long && known == 3))
+    crc
+}
+
+@test
+fn x86_crc32c_folds_and_falls_back_to_the_same_checksum() {
+    let open = crc32c_routine(false)
+    let closed = crc32c_routine(true)
+    let mut data: Bytes = []
+    let mut random = 0xb800face3412abcdu64
+    for _ in 0u64 .. 4200 {
+        random = int.wrapping_add(int.wrapping_mul(random, 6364136223846793005), 1)
+        list.push(mut data, int.truncate(random >> 56))
+    }
+    for off in 0u64 .. 16 {
+        let seed = if off == 0 {
+            0u64
+        } else if off == 1 {
+            0xffffffff
+        } else {
+            int.wrapping_mul(off, 0x9e3779b97f4a7c15) >> 32
+        }
+        let mut state = seed ^ 0xffffffff
+        for n in 0u64 .. 513 {
+            let want = state ^ 0xffffffff
+            for probe in [1u64, 3u64] {
+                assert(crc32c_run(open, probe, 0, seed, data, off, off + n) == want)
+            }
+            state = crc32c_bits(state, int.widen(data[off + n]))
+        }
+        for n in [
+            0u64,
+            7u64,
+            8u64,
+            63u64,
+            64u64,
+            65u64,
+            127u64,
+            128u64,
+            129u64,
+            191u64,
+            192u64,
+            193u64,
+            4095u64,
+            4096u64,
+            4097u64,
+        ] {
+            let end = off + n
+            let want = crc32c_oracle(seed, data, off, end)
+            for (
+                probe,
+                ecx,
+            ) in [(0u64, 0xffffffffu64), (0u64, 0xfffffffdu64), (1u64, 0u64), (3u64, 0u64)] {
+                assert(crc32c_run(open, probe, ecx, seed, data, off, end) == want)
+            }
+            // A closed component has no probe to read.
+            let (crc, m) = crc_run_x86(closed, 0, 0xffffffff, seed, data, off, end)
+            assert(crc == want && m.cpuid == 0 && m.clmul == 0)
+            for cut in [1u64, 64u64, 127u64, 128u64, 200u64, n / 3] {
+                if cut <= n {
+                    let prior = crc32c_run(open, 3, 0, seed, data, off, off + cut)
+                    assert(crc32c_run(open, 3, 0, prior, data, off + cut, end) == want)
+                }
+            }
+        }
+    }
+}
