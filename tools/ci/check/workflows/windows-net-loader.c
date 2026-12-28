@@ -44,7 +44,7 @@ static int last_error, loopback, narrow_guest, task_guest, exec_guest, smoke, pi
 static _Atomic unsigned live_blocks;
 static unsigned startup_blocks;
 static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, provided_guest;
-static int served_clock_cores_guest, ambient_guest, ambient_host_guest;
+static int served_clock_cores_guest, ambient_guest, ambient_host_guest, connections_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
 static int key_ops_guest, ml_dsa_guest, pq_guest, scalars_guest, verifiers_guest, tls_crypto_guest, tls_live_guest, udp_group_guest, served_tls_guest;
@@ -227,7 +227,7 @@ static void came_up(const unsigned char *at, size_t size) {
 }
 // The start of the plaintext that AES-GCM wrote before it refused a tag. The
 // guest must clear it before it next asks for a block or a key.
-static struct { const void *at; size_t size; unsigned char bytes[16]; } unproved;
+static _Thread_local struct { const void *at; size_t size; unsigned char bytes[16]; } unproved;
 static void unproved_gone(void) {
     CHECK(!unproved.at || memcmp(unproved.at, unproved.bytes, unproved.size));
     unproved.at = NULL;
@@ -235,8 +235,8 @@ static void unproved_gone(void) {
 // BCryptHash is given the password, which is in a block, and is given or gives
 // each SCRAM key, which the guest has on its stack. The guest must clear those
 // before it next asks for or gives back a block.
-static struct { const void *at; size_t n; } laid[16];
-static size_t lays;
+static _Thread_local struct { const void *at; size_t n; } laid[16];
+static _Thread_local size_t lays;
 static void lay(const void *p, unsigned size) {
     for (size_t n = HELD - 4; key_ops_guest && n < HELD; ++n)
         if (size >= held[n].size && !memcmp(p, held[n].bytes, held[n].size)) {
@@ -248,8 +248,10 @@ static void lay(const void *p, unsigned size) {
         }
 }
 static void lifted(void) {
-    while (lays--) CHECK(memcmp(laid[lays].at, held[laid[lays].n].bytes, 32));
-    lays = 0;
+    while (lays) {
+        --lays;
+        CHECK(memcmp(laid[lays].at, held[laid[lays].n].bytes, 32));
+    }
 }
 static void *blocks[1024];
 static int holds(void *p, size_t i) {
@@ -1880,6 +1882,7 @@ static WIN int gcm_open(struct gcm *k, unsigned char *in, unsigned size, struct 
 static WIN void provided_finish(unsigned status) {
     static const struct { const char *name; unsigned fibers, draws; int sleeps; } expected[] = {
         {"Clock", 15, 0, 0}, {"Random", 8, 2, 0}, {"direct providers", 0, 2, 1},
+        {"Local connections", 0, 0, 0},
     };
     int i = provided_guest - 1;
     if (status) fprintf(stderr, "%s guest exit %u (%u fibers, %u sleeps)\n", expected[i].name, status, fibers, sleeps);
@@ -1937,16 +1940,17 @@ static WIN void task_finish(unsigned status) {
         }
         CHECK(threads == (ambient_guest ? 1 : 3) && joined == threads && handles == threads);
         CHECK(events == 2 * threads && freed_events == events && !allocated_tls);
-        CHECK(dispatches == (ambient_host_guest ? 1 : ambient_guest ? 14 : 7));
+        CHECK(dispatches == (connections_guest ? 2 : ambient_host_guest ? 1 : ambient_guest ? 14 : 7));
         CHECK(signals == dispatches + 2 * threads);
         if (ambient_host_guest) {
             CHECK(installed == 1 && removed == 1 && !console_handler);
             CHECK(cleanups == 1 && entropy_draws == 1);
         }
         if (!ambient_guest) CHECK(computing == 3 && sibling == 1);
-        CHECK(fibers == dispatches + (ambient_guest && !ambient_host_guest ? 2 : 1));
+        CHECK(fibers == dispatches + (connections_guest ? 6 : ambient_guest && !ambient_host_guest ? 2 : 1));
         CHECK(deleted == fibers && !live_blocks);
-        const char *name = ambient_host_guest ? "Unit host" : ambient_guest ? "Units" : "Cores";
+        const char *name = connections_guest ? "Connections" :
+                           ambient_host_guest ? "Unit host" : ambient_guest ? "Units" : "Cores";
         printf("Win64 %s: %u checks, workers=%u, jobs=%u, %u/%u handles closed, "
                "%u/%u fibers deleted, %u live blocks\n", name, checks, threads, dispatches,
                handles + freed_events, threads + events, deleted, fibers, live_blocks);
@@ -2576,7 +2580,9 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && (!strcmp(argv[1], "--ambient") || !strcmp(argv[1], "--ambient-host"))) {
+    if (argc == 3 && (!strcmp(argv[1], "--ambient") || !strcmp(argv[1], "--ambient-host") ||
+                      !strcmp(argv[1], "--connections"))) {
+        connections_guest = !strcmp(argv[1], "--connections");
         ambient_host_guest = !strcmp(argv[1], "--ambient-host");
         task_guest = cores_guest = ambient_guest = 1;
         argv++;
@@ -2637,8 +2643,10 @@ int main(int argc, char **argv) {
         console_guest = !strcmp(argv[1], "--ctrl-c") ? 1 : !strcmp(argv[1], "--break") ? 2 : 3;
         task_guest = 1;
         argv++;
-    } else if (argc == 3 && (!strcmp(argv[1], "--clock") || !strcmp(argv[1], "--random") || !strcmp(argv[1], "--provided"))) {
-        provided_guest = !strcmp(argv[1], "--clock") ? 1 : !strcmp(argv[1], "--random") ? 2 : 3;
+    } else if (argc == 3 && (!strcmp(argv[1], "--clock") || !strcmp(argv[1], "--random") ||
+                             !strcmp(argv[1], "--provided") || !strcmp(argv[1], "--local-connections"))) {
+        provided_guest = !strcmp(argv[1], "--clock") ? 1 : !strcmp(argv[1], "--random") ? 2 :
+                         !strcmp(argv[1], "--provided") ? 3 : 4;
         task_guest = provided_guest < 3;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--dirs")) {

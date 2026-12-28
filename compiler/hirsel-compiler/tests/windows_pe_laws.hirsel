@@ -7331,6 +7331,259 @@ fn windows_pe_tasks_exec() -> Result[(), String] {
 }
 
 @test
+fn windows_pe_reached_skips_dead_and_generic_bodies() -> Result[(), String] {
+    let src =
+        #|fn identity[T: cross](take x: T) -> T { take x }
+        #|fn unused(take i: Inbox[u64]) -> u64 waits { result.unwrap(conn.receive(i)) }
+        #|pub fn main() {}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    let entry = option.unwrap(c.entry)
+    let bodies = standalone.win64_program_bodies(m, c, entry)?
+    assert(list.is_empty(bodies[0].blocks) && list.is_empty(bodies[1].blocks))
+    assert(!list.is_empty(bodies[int.widen(entry)].blocks))
+    win_pe_compiles(m, c, [])
+}
+
+@test
+fn windows_pe_inbox_stays_in_its_unit() -> Result[(), String] {
+    let src =
+        #|fn consume(take i: Inbox[u64]) {}
+        #|pub fn main(t: Tasks) {
+        #|    let (tx, rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        #|    let _ = task.spawn_unit(t, bytes 4096, take rx, consume)
+        #|}
+        #|
+    let mut m = check.read(ir.dup(string.as_bytes(src)), 1048576) ?=> |_| "cannot parse inbox guest"
+    let Error(r) = check.check(mut m) else {
+        return Error("an inbox crossed units")
+    }
+    let finding = option.unwrap(check.finding(r))
+    assert(finding.rule == "CONC-2" && finding.required == Some("cross"))
+    Ok(())
+}
+
+@test
+fn windows_pe_connections_without_tasks_grant() -> Result[(), String] {
+    let src =
+        #|pub fn main() -> Result[(), Exit] waits {
+        #|    let (a, b): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(2, bytes 8))
+        #|    result.unwrap(conn.send(a, clone(b"test")))
+        #|    let Ok(data) = conn.receive(b) else { return Error(Exit(status: 1)) }
+        #|    if data != b"test" { return Error(Exit(status: 2)) }
+        #|    result.unwrap(conn.send(a, clone(b"")))
+        #|    Ok(())
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    win_pe_compiles(m, c, [])
+}
+
+@test
+fn windows_pe_connections_without_entry_keeps_the_graph() -> Result[(), String] {
+    let (
+        m,
+        c,
+    ) = check_windows_program_module("pub fn first() -> u64 { 7 }\npub fn second() -> u64 { 9 }\n")?
+    assert(c.entry == None)
+    let bodies = native.bodies(m, c, member.X86_64Windows)?
+    assert(!list.is_empty(bodies[0].blocks) && !list.is_empty(bodies[1].blocks))
+    Ok(())
+}
+
+@test
+fn windows_pe_connections() -> Result[(), String] {
+    let src =
+        #|type Snapshot: shareable + cross { data: Shared[Bytes], tick: u64 }
+        #|type Chain: shareable + cross = Leaf(Shared[Snapshot]) | Next(Shared[Chain])
+        #|type Ask: cross = Ping | Data(Bytes, Client[Bytes], String) | State(Shared[Snapshot])
+        #|type Status: shareable + send { tick: u64, data: Bytes }
+        #|
+        #|fn snapshots() -> Result[(), Exit] waits {
+        #|    let current = latest.new(arc.new(Status(tick: 41, data: clone(b"old"))))
+        #|    let peer = latest.handle(current)
+        #|    let first = latest.read(peer)
+        #|    latest.publish(current, arc.share(first))
+        #|    latest.publish(current, arc.new(Status(tick: 42, data: clone(b"new"))))
+        #|    drop(take current)
+        #|    let last = latest.read(peer)
+        #|    drop(take peer)
+        #|    if first.tick != 41 || first.data != b"old" || last.tick != 42 || last.data != b"new" {
+        #|        return Error(Exit(status: 41))
+        #|    }
+        #|    let (to, inbox): (Client[Shared[Chain]], Inbox[Shared[Chain]]) = result.unwrap(conn.new(2, bytes 0))
+        #|    let state = shared.new(Snapshot(data: shared.new(clone(b"queued")), tick: 40))
+        #|    let mut node = shared.new(Leaf(take state))
+        #|    for _ in 0u64 .. 128 { node = shared.new(Next(take node)) }
+        #|    result.unwrap(conn.send(to, shared.share(node)))
+        #|    result.unwrap(conn.send(to, take node))
+        #|    drop(take inbox)
+        #|    Ok(())
+        #|}
+        #|
+        #|fn register(take ready: Client[Client[Ask]]) -> bool waits {
+        #|    let (to, inbox): (Client[Ask], Inbox[Ask]) = result.unwrap(conn.new(2, bytes 24))
+        #|    result.unwrap(conn.send(ready, take to))
+        #|    for _ in 0u64 .. 32 {
+        #|        let Ok(Ping) = conn.receive(inbox) else { return false }
+        #|    }
+        #|    let Ok(State(take snap)) = conn.receive(inbox) else { return false }
+        #|    if snap.tick != 42 || snap.data[0] != 33 { return false }
+        #|    let Ok(Data(mut b, take reply, label)) = conn.receive(inbox) else { return false }
+        #|    if b != b"question!" || label != "answer" { return false }
+        #|    list.push(mut b, 42)
+        #|    result.unwrap(conn.send(reply, take b))
+        #|    let Error(Closed) = conn.receive(inbox) else { return false }
+        #|    true
+        #|}
+        #|
+        #|fn publish(take dst: Client[Client[u64]]) -> bool waits {
+        #|    let (tx, rx): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        #|    result.unwrap(conn.send(dst, take tx))
+        #|    drop(take rx)
+        #|    true
+        #|}
+        #|
+        #|fn across(t: Tasks, c: Clock) -> Result[(), Exit] waits {
+        #|    let (ready, registered): (Client[Client[Ask]], Inbox[Client[Ask]]) = result.unwrap(conn.new(1, bytes 0))
+        #|    let Ok(worker) = task.try_spawn_unit(t, bytes 32768, take ready, register) else { return Error(Exit(status: 1)) }
+        #|    let Ok(take tx) = conn.receive_until(registered, At(c, host.mono_ns(c) + 5000000000)) else { return Error(Exit(status: 2)) }
+        #|    let (reply, answers): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(1, bytes 16))
+        #|    for _ in 0u64 .. 32 { result.unwrap(conn.send(tx, Ping)) }
+        #|    result.unwrap(conn.send(tx, State(shared.new(Snapshot(data: shared.new(clone(b"!")), tick: 42)))))
+        #|    result.unwrap(conn.send(tx, Data(clone(b"question!"), take reply, string.from("answer"))))
+        #|    drop(take tx)
+        #|    let Ok(take value) = conn.receive_until(answers, Never) else { return Error(Exit(status: 3)) }
+        #|    let Ok(true) = task.join(take worker) else { return Error(Exit(status: 4)) }
+        #|    if value != b"question!*" { return Error(Exit(status: 5)) }
+        #|    let Error(Closed) = conn.try_receive(answers) else { return Error(Exit(status: 6)) }
+        #|    let (give, take_back): (Client[Client[u64]], Inbox[Client[u64]]) = result.unwrap(conn.new(1, bytes 0))
+        #|    let other = task.spawn_unit(t, bytes 4096, take give, publish)
+        #|    let Ok(true) = task.join(take other) else { return Error(Exit(status: 7)) }
+        #|    let Ok(last) = conn.receive(take_back) else { return Error(Exit(status: 8)) }
+        #|    let Error(Closed(39)) = conn.try_send(last, 39) else { return Error(Exit(status: 9)) }
+        #|    Ok(())
+        #|}
+        #|
+        #|fn too_big() waits {
+        #|    let (tx, rx): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(1, bytes 8))
+        #|    let _ = conn.send(tx, clone(b"123456789"))
+        #|}
+        #|
+        #|fn parked(take tx: Client[Bytes], take started: Sender[u64], take data: Bytes) -> u64 waits {
+        #|    result.unwrap(channel.send(started, 1))
+        #|    match conn.send(tx, take data) {
+        #|        Ok(()) => 1,
+        #|        Error(Closed(rest)) => if rest == b"closed" { 2 } else { 0 },
+        #|    }
+        #|}
+        #|
+        #|fn waiting(take rx: Inbox[Bytes], take started: Sender[u64]) waits {
+        #|    result.unwrap(channel.send(started, 1))
+        #|    let _ = conn.receive(rx)
+        #|}
+        #|
+        #|fn timed(take input: Inbox[u64], take c: Clock) -> bool waits {
+        #|    let Error(Empty) = conn.receive_until(input, At(c, 100)) else { return false }
+        #|    let Ok(42) = conn.receive_until(input, At(c, 200)) else { return false }
+        #|    let Error(Closed) = conn.receive(input) else { return false }
+        #|    true
+        #|}
+        #|
+        #|fn deadlines(t: Tasks) -> Result[(), Exit] waits {
+        #|    let (c, mut hand) = provide.clock(50, 0)
+        #|    let (tx, input): (Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 0))
+        #|    let listener = task.spawn(t, bytes 4096, take input, c, timed)
+        #|    let Some(100) = clock.idle(mut hand) else { return Error(Exit(status: 37)) }
+        #|    clock.advance_to(mut hand, 100)
+        #|    let Some(200) = clock.idle(mut hand) else { return Error(Exit(status: 38)) }
+        #|    result.unwrap(conn.try_send(tx, 42))
+        #|    drop(take tx)
+        #|    let Ok(true) = task.join(take listener) else { return Error(Exit(status: 39)) }
+        #|    if host.mono_ns(c) != 100 { return Error(Exit(status: 40)) }
+        #|    Ok(())
+        #|}
+        #|
+        #|fn queue(t: Tasks, c: Clock) -> Result[(), Exit] waits {
+        #|    let refused = bound bytes 87 {
+        #|        let made: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(2, bytes 8)
+        #|        if let Error(cap) = made { cap.requested == 88 && cap.available == 87 } else { false }
+        #|    }
+        #|    let Ok(true) = refused else { return Error(Exit(status: 10)) }
+        #|    let big = task.spawn(t, bytes 4096, too_big)
+        #|    let Error(Failed(reasons)) = task.join(take big) else { return Error(Exit(status: 11)) }
+        #|    let mut bounds = false
+        #|    for reason in reasons { if let Bounds = reason.kind { bounds = true } }
+        #|    if !bounds { return Error(Exit(status: 12)) }
+        #|    let (tx, rx): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(2, bytes 16))
+        #|    let Error(Empty) = conn.try_receive(rx) else { return Error(Exit(status: 13)) }
+        #|    let until = host.mono_ns(c) + 1000000
+        #|    let Error(Empty) = conn.receive_until(rx, At(c, until)) else { return Error(Exit(status: 14)) }
+        #|    if host.mono_ns(c) < until { return Error(Exit(status: 15)) }
+        #|    result.unwrap(conn.try_send(tx, clone(b"123456789")))
+        #|    let Error(Full(take kept)) = conn.try_send(tx, clone(b"small")) else { return Error(Exit(status: 16)) }
+        #|    if kept != b"small" { return Error(Exit(status: 17)) }
+        #|    let short = bound bytes 8 {
+        #|        if let Error(Capacity(k)) = conn.try_receive(rx) { k.requested == 16 && k.available == 8 } else { false }
+        #|    }
+        #|    let Ok(true) = short else { return Error(Exit(status: 18)) }
+        #|    let Ok(first) = conn.receive_until(rx, At(c, 0)) else { return Error(Exit(status: 19)) }
+        #|    if first != b"123456789" { return Error(Exit(status: 20)) }
+        #|    result.unwrap(conn.send(tx, take kept))
+        #|    let (up, started) = channel.new::[u64](2)
+        #|    let mut a = task.spawn(t, bytes 4096, conn.client(tx), channel.sender(up), clone(b"too large"), parked)
+        #|    let Ok(1) = channel.receive(started) else { return Error(Exit(status: 21)) }
+        #|    task.check_cancel()
+        #|    let Error(Full(take again)) = conn.try_send(tx, clone(b"second")) else { return Error(Exit(status: 22)) }
+        #|    let b = task.spawn(t, bytes 4096, conn.client(tx), channel.sender(up), take again, parked)
+        #|    let Ok(1) = channel.receive(started) else { return Error(Exit(status: 23)) }
+        #|    task.check_cancel()
+        #|    task.cancel(mut a)
+        #|    let Error(Cancelled(_)) = task.join(take a) else { return Error(Exit(status: 24)) }
+        #|    let Ok(1) = task.join(take b) else { return Error(Exit(status: 25)) }
+        #|    let Error(Full(_)) = conn.try_send(tx, clone(b"")) else { return Error(Exit(status: 26)) }
+        #|    let Ok(x) = conn.receive(rx) else { return Error(Exit(status: 27)) }
+        #|    let Ok(y) = conn.try_receive(rx) else { return Error(Exit(status: 28)) }
+        #|    if x != b"small" || y != b"second" { return Error(Exit(status: 29)) }
+        #|    result.unwrap(conn.send(tx, clone(b"123456789")))
+        #|    let closing = task.spawn(t, bytes 4096, conn.client(tx), channel.sender(up), clone(b"closed"), parked)
+        #|    let Ok(1) = channel.receive(started) else { return Error(Exit(status: 30)) }
+        #|    task.check_cancel()
+        #|    drop(take rx)
+        #|    let Ok(2) = task.join(take closing) else { return Error(Exit(status: 31)) }
+        #|    let (other, input): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(1, bytes 8))
+        #|    let mut reader = task.spawn(t, bytes 4096, take input, take up, waiting)
+        #|    let Ok(1) = channel.receive(started) else { return Error(Exit(status: 32)) }
+        #|    task.check_cancel()
+        #|    task.cancel(mut reader)
+        #|    let Error(Cancelled(_)) = task.join(take reader) else { return Error(Exit(status: 33)) }
+        #|    let Error(Closed(take back)) = conn.send(other, clone(b"intact")) else { return Error(Exit(status: 34)) }
+        #|    if back != b"intact" { return Error(Exit(status: 35)) }
+        #|    let (route, messages): (Client[Ask], Inbox[Ask]) = result.unwrap(conn.new(2, bytes 16))
+        #|    let (last, observe): (Client[Bytes], Inbox[Bytes]) = result.unwrap(conn.new(1, bytes 8))
+        #|    result.unwrap(conn.send(route, Data(take back, take last, string.from("drop"))))
+        #|    result.unwrap(conn.send(route, Ping))
+        #|    drop(take messages)
+        #|    let Error(Closed) = conn.receive_until(observe, At(c, 0)) else { return Error(Exit(status: 36)) }
+        #|    Ok(())
+        #|}
+        #|
+        #|pub fn main(t: Tasks, c: Clock) -> Result[(), Exit] waits {
+        #|    snapshots()?
+        #|    deadlines(t)?
+        #|    queue(t, c)?
+        #|    across(t, c)
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    win_pe_compiles(
+        m,
+        c,
+        [option.unwrap(native.grant("Tasks")), option.unwrap(native.grant("Clock"))],
+    )
+}
+
+@test
 fn windows_pe_ambient_units() -> Result[(), String] {
     let src =
         #|type Pair: key { left: u64, right: u64 }
