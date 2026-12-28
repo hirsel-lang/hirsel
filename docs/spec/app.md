@@ -796,10 +796,13 @@ A request that the host issued before it used these identities is refused when i
 sent again on that host, because it may have been applied. Read the App's data first.
 
 During an update the serving release answers calls until takeover. At the
-switch, the host holds an undispatched call to an installed member when
-both releases offer the same permission to the same caller. This includes
-a write whose only dispatch the Runner stopped before submission. The
-call keeps its request ID and deadline in the same bounded queue used for
+switch, the host holds undispatched calls to installed members and created
+Places when both releases offer the same permission to the same caller.
+This includes a write whose only dispatch the Runner stopped before submission.
+A signed-in guest can issue a request while the Place switches. Its intent
+stays bound to the original approval. Before delivery the host checks the
+full offer and the site again, including its owner, authority and origins.
+The call keeps its request ID and deadline in the same bounded queue used for
 idle Apps. The host checks consent and the serving offer again before
 delivery. If the switch starts over, the old run can answer. A write that
 may already have run never follows its replacement.

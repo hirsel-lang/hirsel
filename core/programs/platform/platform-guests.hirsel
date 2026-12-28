@@ -1,6 +1,7 @@
 type GuestSession {
     key: Bytes,
     grant: operator.AppGrant,
+    approval: operator.AppSelection,
     selection: operator.AppSelection,
     offer: Bytes,
     site: Option[BrowserSite],
@@ -59,6 +60,7 @@ fn remember_guest(
         GuestSession(
             key: clone(key),
             grant: clone(grant),
+            approval: clone(selection),
             selection: clone(selection),
             offer: take offer,
             site: take site,
@@ -159,71 +161,75 @@ fn guest_expired(h: Host, guest: GuestSession) -> bool {
         || guest.deadline <= h.observed_mono_ns
 }
 
+/// The grant keeps the selection used to bind requests. Only delivery follows the serving run.
+/// A pause leaves the approved offer available to callers, without a target for delivery.
 fn guest_offer(
     h: Host,
     guest: GuestSession,
-    must_run: MustRun,
-) -> Result[(runner.PermissionProjection, u64, Bytes, String), DeploymentError] waits {
+) -> Result[Option[(operator.AppSelection, Option[BrowserSite])], DeploymentError] waits {
     if guest_expired(h, guest) || deployment_get(h, h.t.operator_keys, guest.key)? != Some(true) {
         return Error(app_denied())
     }
+    let choice = view guest.selection
     if let Some(site) = view guest.site {
-        match site_login(h, guest.selection, guest.offer, site, site.origins, must_run)? {
-            LoginAt(
-                selection,
-                now,
-            ) if same_release(selection.scope, guest.selection.scope)
-                && plan_bytes(now) == plan_bytes(site)
-                && !h.routes_dirty => {},
-            LoginAt(..) | LoginPaused => return Error(DeploymentMoved(operator.APP_PAUSED)),
-            LoginEnded => return Error(app_denied()),
+        return match site_login(h, choice, guest.offer, site, site.origins, NoMember)? {
+            LoginAt(take selection, take now) if !h.routes_dirty => {
+                Ok(Some((take selection, Some(take now))))
+            },
+            LoginAt(..) | LoginPaused => Ok(None),
+            LoginEnded => Error(app_denied()),
         }
     }
-    let Some(take target) = app_scoped_offer(h, guest.selection, None, must_run)? else {
-        return Error(
-            if app_gap(h, guest.selection, None)? == AppPaused {
-                DeploymentMoved(operator.APP_PAUSED)
-            } else {
-                app_denied()
-            },
-        )
+    let scope = view choice.scope
+    guest_member(h, Key(clone(guest.key)), scope)?
+    let Some(
+        WithOffers(page, _),
+    ) = app_target(h, scope.tenant, scope.alias, scope.member, None, NoMember)? else {
+        if app_gap(h, choice, None)? == AppPaused
+            && option.is_some(app_switch_offer(h, choice, None)?) {
+            return Ok(None)
+        }
+        return Error(app_denied())
     }
-    if option.is_none(guest.site) {
-        guest_member(h, Key(clone(guest.key)), guest.selection.scope)?
+    if page.scope.birth != scope.birth
+        || page.scope.install_id != scope.install_id
+        || !same_release(scope, page.scope) && option.is_none(app_switch_offer(h, choice, None)?) {
+        return Error(app_denied())
     }
-    Ok(take target)
+    for item in page.projection.offers {
+        if plan_bytes(item) == guest.offer {
+            let mut next = clone(choice)
+            next.scope = clone(page.scope)
+            return Ok(Some((take next, None)))
+        }
+    }
+    Error(DeploymentConflict("the App changed the guest permission"))
 }
 
-/// Drops each guest whose access ended, and moves a site's guest to the release that serves it.
+fn guest_approved(guest: GuestSession) -> Result[runner.PermissionOffer, DeploymentError] {
+    let offer: runner.PermissionOffer = std.codec.decode(std.codec.of(), guest.offer)
+        ?=> |_| app_denied()
+    Ok(take offer)
+}
+
 fn retire_guests(mut h: Host) waits {
     ensure_serving_cache(mut h)
     let mut stale: List[Bytes] = list.new()
-    let mut moved: List[(Bytes, operator.AppSelection, BrowserSite)] = list.new()
+    let mut moved: List[(Bytes, operator.AppSelection, Option[BrowserSite])] = list.new()
     for (id, guest) in h.guests {
-        let mut gone = guest_expired(h, guest)
-        if !gone && !h.serving_cache.guests_checked {
-            let offered = guest_offer(h, guest, NoMember)
-            if let Error(DeploymentMoved(_)) = offered {
-                if let Some(site) = view guest.site {
-                    if let Ok(
-                        LoginAt(take selection, take now),
-                    ) = site_login(
-                        h,
-                        guest.selection,
-                        guest.offer,
-                        site,
-                        site.origins,
-                        RootMember,
-                    ) {
-                        list.push(mut moved, (clone(id), take selection, take now))
-                    }
-                }
-                continue
-            }
-            gone = result.is_err(offered)
-        }
-        if gone {
+        if guest_expired(h, guest) {
             list.push(mut stale, clone(id))
+        } else if !h.serving_cache.guests_checked {
+            match guest_offer(h, guest) {
+                Ok(Some((take next, take site))) => {
+                    if !same_release(next.scope, guest.selection.scope)
+                        || plan_bytes(guest.site) != plan_bytes(site) {
+                        list.push(mut moved, (clone(id), take next, take site))
+                    }
+                },
+                Ok(None) => (),
+                Error(_) => list.push(mut stale, clone(id)),
+            }
         }
     }
     h.serving_cache.guests_checked = true
@@ -233,7 +239,7 @@ fn retire_guests(mut h: Host) waits {
             id,
             fn(mut guest) {
                 guest.selection = clone(selection)
-                guest.site = Some(clone(site))
+                guest.site = clone(site)
             },
         )
     }
@@ -261,15 +267,9 @@ fn guest_issue_request(
         return Error(app_denied())
     }
     let grant = clone(guest.grant)
-    let selection = clone(guest.selection)
-    let found = guest_offer(h, guest, NoMember)
-    if let Error(DeploymentMoved(_)) = view found {
-        let unsent = app_operation_unsent(mut h, grant, operation)?
-        return Error(app_gap_error(h, selection, None, !unsent))
-    }
-    let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
-    let (checked, index, _, _) = found?
-    let offer = view checked.offers[index]
+    let selection = clone(guest.approval)
+    let _ = guest_offer(h, guest)?
+    let offer = guest_approved(guest)?
     if !guest_can_write(guest, offer) {
         return Error(app_denied())
     }
@@ -315,22 +315,10 @@ fn guest_dispatch(
     if !guest.redeemed {
         return Error(app_denied())
     }
-    let selection = clone(guest.selection)
+    let selection = clone(guest.approval)
     let grant = clone(guest.grant)
-    let known = guest_offer(h, guest, NoMember)
-    if let Error(DeploymentMoved(_)) = view known {
-        let unsent = match operation {
-            GuestWrite(id) => {
-                let bound = app_bound_request(h, id, grant, selection, GUEST_SINCE, args)?
-                app_release_unsent(mut h, grant, bound)?
-            },
-            GuestPull | GuestWatch => true,
-        }
-        return Error(app_gap_error(h, selection, None, !unsent))
-    }
-    let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
-    let (checked, index, _, _) = known?
-    let offer = view checked.offers[index]
+    let serving = guest_offer(h, guest)?
+    let offer = guest_approved(guest)?
     let deadline = guest.deadline
     let binding = match operation {
         GuestWrite(id) if guest_can_write(guest, offer) => {
@@ -354,11 +342,28 @@ fn guest_dispatch(
     } else {
         GuestInvoke
     }
-    let call = app_accept(h, grant, deadline, kind, conn, None, selection, offer, binding, args)?
-    match app_scoped_offer(h, selection, None, RootMember)? {
-        Some(take target) => app_send(mut h, take call, take target, mut out),
-        None => app_queue(mut h, take call),
+    let mut call = app_accept(
+        h,
+        grant,
+        deadline,
+        kind,
+        conn,
+        None,
+        selection,
+        offer,
+        binding,
+        args,
+    )?
+    if let Some((take now, _)) = serving {
+        call.selection = take now
+        if let Some(take target) = app_scoped_offer(h, call.selection, None, RootMember)? {
+            return app_send(mut h, take call, take target, mut out)
+        }
     }
+    if call.may_write && !app_undispatched(h, binding.request) {
+        return Error(DeploymentWait(APP_SPENT))
+    }
+    app_queue(mut h, take call)
 }
 
 // A subscription owns its operator connection. Other connections using the

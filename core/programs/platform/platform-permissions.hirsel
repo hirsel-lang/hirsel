@@ -1381,6 +1381,57 @@ fn app_gap_refusal(gap: AppGap, spent: bool) -> DeploymentError {
     }
 }
 
+/// The revision that published a created Place holds its admission receipt.
+fn app_published_switch_offer(
+    h: Host,
+    choice: operator.AppSelection,
+    plan: operator.InstallPlan,
+    manager: Bytes,
+) -> Result[Option[runner.PermissionOffer], DeploymentError] waits {
+    let scope = view choice.scope
+    let Some(prior) = deployment_get(h, h.t.deployment_revisions, scope.revision)? else {
+        return Ok(None)
+    }
+    let Some(old) = view prior.installation else {
+        return Ok(None)
+    }
+    if old.owner != manager || old.plan.install_id != scope.install_id {
+        return Ok(None)
+    }
+    let mut after: Option[Bytes] = None
+    while let Some(child) = install_children(h, scope.revision, after)? {
+        after = Some(clone(child.request))
+        if child.member_key != scope.member
+            || child.child.incarnation != scope.birth
+            || child.offer_digest != scope.digest {
+            continue
+        }
+        let Some(id) = view child.publication else {
+            continue
+        }
+        let receipt = deployment_get(h, h.t.publications, id)? ?=> |_| DeploymentUnknown
+        let Some(admitted) = view receipt.admitted else {
+            continue
+        }
+        for item in admitted.projection.offers {
+            if item.key != choice.key
+                || item.interface != choice.interface
+                || item.identity != choice.identity {
+                continue
+            }
+            for next in plan.publications {
+                if next.member_key == scope.member
+                    && next.param == child.param
+                    && "app-\(plan.install_id:x)-\(next.hub)" == child.hub
+                    && list.contains(next.permissions, item) {
+                    return Ok(Some(clone(item)))
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// A selection made on the predecessor may wait for its replacement only when both plans
 /// offer exactly the same permission. Neither plan by itself authorizes delivery.
 fn app_switch_offer(
@@ -1404,7 +1455,7 @@ fn app_switch_offer(
     }
     let name = "\(revision.name)-\(scope.member)"
     let Some((_, row)) = revision_member(h, revision, name)? else {
-        return Ok(None)
+        return app_published_switch_offer(h, selection, next.plan, next.owner)
     }
     let (Some(prior), Some(before)) = (view row.replaces, view row.predecessor.selection) else {
         return Ok(None)
@@ -2337,13 +2388,7 @@ fn app_pending_current(h: Host, call: AppCall) -> bool waits {
 }
 
 fn guest_standing(h: Host, guest: GuestSession, call: AppCall) -> AppStanding waits {
-    let offered = guest_offer(h, guest, NoMember)
-    let moving = if let Error(DeploymentMoved(_)) = offered {
-        true
-    } else {
-        false
-    }
-    if !moving && result.is_err(offered) {
+    let Ok(serving) = guest_offer(h, guest) else {
         return Withdrawn
     }
     let Sent(child) = view call.stage else {
@@ -2352,7 +2397,12 @@ fn guest_standing(h: Host, guest: GuestSession, call: AppCall) -> AppStanding wa
     let Some(group) = app_running(h, child) else {
         return RunEnded
     }
-    if !moving || group.activation == call.selection.scope.activation {
+    if let Some((now, _)) = view serving {
+        if !same_release(now.scope, call.selection.scope) {
+            return Withdrawn
+        }
+    }
+    if group.activation == call.selection.scope.activation {
         StillHeld
     } else {
         Withdrawn
@@ -2367,12 +2417,7 @@ fn app_standing(h: Host, call: AppCall) -> AppStanding waits {
         let Some(guest) = map.get(h.guests, call.grant.grant) else {
             return Withdrawn
         }
-        // A guest's selection moves with the runs of its site.
-        let mut held = clone(guest.selection)
-        held.scope = clone(call.selection.scope)
-        if !guest.redeemed
-            || !same_release(guest.selection.scope, call.selection.scope)
-            || plan_bytes(held) != plan_bytes(call.selection) {
+        if !guest.redeemed || digest_of(plan_bytes(guest.approval)) != call.approval {
             return Withdrawn
         }
         return guest_standing(h, guest, call)
@@ -2470,7 +2515,7 @@ fn drive_app_calls(mut h: Host, now: Now, mut out: List[launcher.Request]) waits
 
 /// Whether a call goes to the next run when its App stops under it.
 fn app_repeats(call: AppCall) -> bool {
-    (!call.may_write || call.recovered) && call.kind != GuestSubscribe
+    (!call.may_write || call.recovered && call.kind == OwnerInvoke) && call.kind != GuestSubscribe
 }
 
 /// Takes back a dispatch whose run ended without an answer. The call may have run, so its request is
@@ -2551,7 +2596,17 @@ fn app_next(
     match app_standing(h, call) {
         StillHeld => (),
         OutOfTime => return Error(app_unsent(mut h, call, AppPaused)),
-        Withdrawn | RunEnded => return Error(app_denied()),
+        Withdrawn | RunEnded => return Error(app_withdrawn(mut h, call)),
+    }
+    if call.kind != OwnerInvoke {
+        let guest = map.get(h.guests, call.grant.grant) ?=> |_| app_denied()
+        let Some((take now, _)) = guest_offer(h, guest)? else {
+            return Ok(None)
+        }
+        if call.may_write && !app_undispatched(h, call.binding.request) {
+            return Error(DeploymentWait(APP_SPENT))
+        }
+        call.selection = take now
     }
     let owner = match map.get(h.sessions, call.grant.grant) {
         Some(session) if call.kind == OwnerInvoke => app_session_owner(session),
@@ -2589,7 +2644,9 @@ fn app_next(
         ) = app_target(h, scope.tenant, scope.alias, scope.member, owner, RootMember)? else {
             return Error(app_unsent(mut h, call, gap))
         }
-        if !list.contains(page.projection.offers, offer) {
+        if page.scope.birth != scope.birth
+            || page.scope.install_id != scope.install_id
+            || !list.contains(page.projection.offers, offer) {
             return Error(app_unsent(mut h, call, gap))
         }
         call.selection.scope = clone(page.scope)
@@ -2610,6 +2667,22 @@ fn app_next(
             | AppUnknownInstallation
             | AppUnknownMember(_) => Error(app_unsent(mut h, call, AppPaused)),
     }
+}
+
+fn app_withdrawn(mut h: Host, call: AppCall) -> DeploymentError waits {
+    if call.kind == OwnerInvoke {
+        return app_denied()
+    }
+    if call.may_write {
+        match app_release_unsent(mut h, call.grant, call.binding) {
+            Error(take why) => return take why,
+            Ok(false) => return DeploymentWait(APP_SPENT),
+            Ok(true) => (),
+        }
+    }
+    DeploymentConflict(
+        "the guest login ended or its site or permission changed before the call ran",
+    )
 }
 
 /// The refusal of a call that no run of the App took, which frees its request.
@@ -2660,6 +2733,32 @@ fn app_drop(
     Some(take call)
 }
 
+fn app_can_wait_after_pause(h: Host, call: AppCall) -> bool waits {
+    let Some(FirstDispatch) = map.get(h.calls.fresh, call.binding.request) else {
+        return false
+    }
+    if call.kind != OwnerInvoke {
+        let Some(guest) = map.get(h.guests, call.grant.grant) else {
+            return false
+        }
+        if let Ok(None) = guest_offer(h, guest) {
+            return true
+        }
+        return false
+    }
+    let Some(session) = map.get(h.sessions, call.grant.grant) else {
+        return false
+    }
+    let owner = app_session_owner(session)
+    let Ok(AppPaused) = app_gap(h, call.selection, owner) else {
+        return false
+    }
+    if let Ok(Some(_)) = app_switch_offer(h, call.selection, owner) {
+        return true
+    }
+    false
+}
+
 fn app_answer(
     mut h: Host,
     ticket: runner.HubTicket,
@@ -2677,6 +2776,13 @@ fn app_answer(
         return
     }
     // The run ended with the call in hand and does not know whether it ran.
+    if reply == b"\x18" && call.kind == GuestInvoke && call.may_write {
+        if call.first {
+            let _ = map.remove(mut h.calls.fresh, call.binding.request)
+        }
+        refuse(mut h, call.conn, BusyClass, app_lost(call, RunEnded))
+        return
+    }
     if reply == b"\x18" && app_repeats(call) {
         app_lost_run(mut h, mut call)
         map.insert(mut h.calls.apps, ticket, take call)
@@ -2691,20 +2797,11 @@ fn app_answer(
     let paused = reply == app_pause_reply()
     // The pause proves nonexecution only for this dispatch. A drifted cut can put the
     // same run back in service, so there is no minimum generation for this wait.
-    if paused && current && call.first && call.kind == OwnerInvoke {
-        if let Some(FirstDispatch) = map.get(h.calls.fresh, call.binding.request) {
-            if let Some(session) = map.get(h.sessions, call.grant.grant) {
-                let owner = app_session_owner(session)
-                if let Ok(AppPaused) = app_gap(h, call.selection, owner) {
-                    if let Ok(Some(_)) = app_switch_offer(h, call.selection, owner) {
-                        app_unsend(mut h, mut call)
-                        call.stage = Waiting(None)
-                        map.insert(mut h.calls.apps, ticket, take call)
-                        return
-                    }
-                }
-            }
-        }
+    if paused && current && call.first && app_can_wait_after_pause(h, call) {
+        app_unsend(mut h, mut call)
+        call.stage = Waiting(None)
+        map.insert(mut h.calls.apps, ticket, take call)
+        return
     }
     let mut released = false
     if call.first {
@@ -2813,7 +2910,7 @@ fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launche
             let why = if reset || standing == OutOfTime {
                 app_unsent(mut h, call, AppPaused)
             } else {
-                app_denied()
+                app_withdrawn(mut h, call)
             }
             app_refuse(mut h, call.conn, call.place, doubt, take why, mut out)
         } else if let Some((child, n)) = view call.place {
