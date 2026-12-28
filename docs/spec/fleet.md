@@ -627,6 +627,9 @@ move.
 - **Places that follow later.** The App's created Places may reach its host after an update that
   drops their class is approved there. The host keeps the dropped class, closed, until it holds
   no Place of it and the controller lists none, so a late Place is taken in like the others.
+  A class that the update keeps cannot change its Room or origin in that time either: the
+  deploy is refused with that reason until its Places have arrived or the controller lists
+  none.
 - **Planned moves.** Once the target is ready the controller asks the holder to settle the
   App's Places for that attempt. The holder saves the order, lets cutovers finish and waits
   to start further changes. Calls to running Places continue. The holder uploads its last

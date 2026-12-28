@@ -3840,6 +3840,7 @@ itself. A root that is removed and deployed again gets a new generation.
 | `platform.place_classes[root, generation, parameter]` | the approved class line, the templates held, the charges, and whether it is open |
 | `platform.place_services[root, generation, parameter, birth]` | the birth's exposed service: its publication, grants, open connections and pending ends |
 | `platform.place_serials[root, generation, parameter]` | the last number given to a publication, grant or connection |
+| `platform.followed_classes[root, generation, parameter]` | the class came here with its moved App, and Places of it may still follow |
 | `platform.place_records[generation, birth]` | parameter, key, seed digest, creating birth, live or retired |
 | `platform.place_keys[generation, parameter, key]` | the key's live birth |
 | `platform.place_receipts[generation, operation]` | the digest of the request and the birth it answered |
