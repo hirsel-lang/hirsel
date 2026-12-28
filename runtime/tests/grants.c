@@ -167,6 +167,21 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
     assert(!hirsel_core_host_dir_entry(ctx,92,rw,&from,(void *)times,0).error.tag);
     assert(!stat("scope/from",&timed) && timed.st_atim.tv_sec == -1 && timed.st_atim.tv_nsec == 999999999);
     assert(timed.st_mtim.tv_sec > 1234567890);
+    word dest[] = {rw, (word)&to};
+    assert(io_err(hirsel_core_host_dir_entry(ctx,93,ro,&from,(void *)dest,0).error, 2, 0));
+    assert(access("scope/to",F_OK) && errno == ENOENT);
+    dest[0] = ro;
+    assert(io_err(hirsel_core_host_dir_entry(ctx,93,rw,&from,(void *)dest,0).error, 2, 0));
+    dest[0] = rw;
+    assert(!hirsel_core_host_dir_entry(ctx,93,rw,&from,(void *)dest,0).error.tag);
+    struct stat a, b;
+    assert(!stat("scope/from",&a) && !stat("scope/to",&b) && a.st_ino == b.st_ino && a.st_nlink == 2);
+    assert(hirsel_core_host_dir_entry(ctx,93,rw,&from,(void *)dest,0).error.tag == 3);
+    assert(!unlink("scope/to"));
+    assert(!symlink("from","scope/sym"));
+    HirselCoreBuffer sym = BUFFER("sym");
+    assert(hirsel_core_host_dir_entry(ctx,93,rw,&sym,(void *)dest,0).error.tag == 2);
+    assert(access("scope/to",F_OK) && errno == ENOENT && !unlink("scope/sym"));
     for (size_t i=0;i<sizeof entry + sizeof at;i++) {
         bool second = i >= sizeof entry;
         byte op = second ? at[i - sizeof entry] : entry[i];
@@ -195,6 +210,9 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             r = hirsel_core_host_dir_entry(ctx,op,rw,&from,&to,0);
             assert(access("scope/from",F_OK) && !rename("scope/to","scope/from"));
         } else if (!second && op == 92) {
+            // Checked above.
+            r.status = 0;
+        } else if (!second && op == 93) {
             // Checked above.
             r.status = 0;
         } else if (!second && op == 82) {

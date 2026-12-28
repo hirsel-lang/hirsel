@@ -2705,6 +2705,49 @@
     jne \denied
 .endm
 
+# dir_hard_link(dir, from, [dest, to]) pins both parents and never follows the source leaf.
+.section .text.dir_hard_link,"ax"
+    keep rbx
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov QWORD PTR [rbp-216], -1
+    mov [rbp-232], rdx
+    or rdi, [rdx]
+    mov rax, 0x100000000
+    and rax, rdi
+    jnz .Llink_denied
+    beneath_path .Llink_denied, .Llink_long
+    existing_leaf .Llink_denied, .Llink_done
+    sub rsp, 4112
+    mov rdx, [rbp-232]
+    mov r9, [rdx]
+    mov rsi, [rdx+8]
+    beneath_path .Llink_denied, .Llink_long
+    mov rbx, rsp
+    mov r8, rdx
+    parent_open 216, 224, .Llink_done
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    mov rdx, [rbp-216]
+    mov r10, [rbp-224]
+    xor r8d, r8d
+    mov eax, 265
+    syscall
+    jmp .Llink_done
+.Llink_long:
+    mov rax, -36
+    jmp .Llink_done
+.Llink_denied:
+    mov rax, -13
+.Llink_done:
+    parent_close 200
+    parent_close 216
+    leave
+    finish rbx
+
 .section .text.dir_set_times,"ax"
     keep rbx
     push rbp

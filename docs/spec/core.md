@@ -887,6 +887,12 @@ Outcome: success.
   `host.executable_relative(d, mut out)` returns the byte length of the running executable's
   path below `d`. It appends the path only when the entire path fits in the spare capacity of
   `out`. The call waits and allocates no storage.
+  `host.hard_link(source, from, destination, to)` adds a second name for the same regular
+  file. Both directories must be writable and on the same filesystem. A served pair must
+  belong to the same provider. A read-only directory or a final source symlink gives
+  `Denied`. A missing source gives `NotFound` and an existing destination gives `Exists`.
+  Removing either name leaves the other valid. Windows returns `Other(38)` for writable
+  directories and `Denied` if either is read-only.
   `host.set_times(d, path, access, modified)` updates a regular file through a writable
   directory. A missing file gives `NotFound` and a final symlink is refused. Each
   `FileTime` is `Leave` to preserve the value, `Now` for the kernel's current
