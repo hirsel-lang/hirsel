@@ -3351,9 +3351,7 @@ fn helpers_that_are_not_small_embed_in_stepped_callers_and_keep_their_step() {
     }
 }
 
-// A packet helper too long to embed is still small up to the bound on its source, so its call
-// takes no step. Past the bound, on list lanes, or where it could fail with no source to name,
-// the call takes one.
+// Charging follows the source even when the call disappears.
 @test
 fn packet_helpers_that_stay_calls_take_a_step_unless_small() {
     let mut chains: List[String] = list.new()
@@ -3365,22 +3363,24 @@ fn packet_helpers_that_stay_calls_take_a_step_unless_small() {
         }
     }
     let cases = [
-        ("fn step(a: T, b: T) -> T { \(chains[0]) }", "step(a, b)", clone(chains[0]), 0u64),
-        ("fn step(a: T, b: T) -> T { \(chains[1]) }", "step(a, b)", clone(chains[1]), 5u64),
+        ("fn step(a: T, b: T) -> T { \(chains[0]) }", "step(a, b)", clone(chains[0]), 1u64, 0u64),
+        ("fn step(a: T, b: T) -> T { \(chains[1]) }", "step(a, b)", clone(chains[1]), 1u64, 5u64),
         (
             "fn step(a: T, xs: List[u32], i: u64) -> T { let p: T = list.lanes(xs, i)\n simd.wrapping_add(a, p) }",
             "step(a, xs, i - i)",
             "simd.wrapping_add(a, (list.lanes(xs, i - i) : T))",
+            0u64,
             5u64,
         ),
         (
             "fn step(a: T, k: u32) -> T { simd.wrapping_add(a, simd.splat(k + 1)) }",
             "step(a, 3)",
             "simd.wrapping_add(a, simd.splat(4))",
+            0u64,
             5u64,
         ),
     ]
-    for (helper, call, hand, extra) in cases {
+    for (helper, call, hand, calls, extra) in cases {
         let seed = "simd.from([1, 2, 3, 4])"
         let (
             kept,
@@ -3395,10 +3395,208 @@ fn packet_helpers_that_stay_calls_take_a_step_unless_small() {
             hand,
         ))
         assert(
-            kept == 1
+            kept == calls
                 && helped == by_hand + extra, "\(kept) calls, \(helped) for \(by_hand): \(helper)",
         )
     }
+}
+
+fn lane_bounds_sites(b: ir.Body) -> List[u64] {
+    let mut sites: List[u64] = []
+    for i in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(cause: ir.Bounds, ..) = b.blocks[i].term {
+            list.push(mut sites, ir.task_site(b.source, b.inlined, b.raises[i]))
+        }
+    }
+    take sites
+}
+
+fn lane_kernel_length(b: ir.Body, id: u64, target: member.Target) -> u64 {
+    assert(ir.validate(b, ir.Before) == Ok(()))
+    assert(direct_call_count(b) == 0, "retained a lane helper in body \(id)")
+    let item = result.unwrap(native.compile_target(b, int.narrow(id), target))
+    let code = item.sections[option.unwrap(member.code_section(item))]
+    assert(code.len > 0)
+    if target == member.Aarch64Linux {
+        return code.len / 4
+    }
+    list.len(decoded(clone(list.slice(item.bytes, code.start, code.start + code.len))))
+}
+
+@test
+fn lane_butterflies_embed_and_match_the_written_loop_on_both_targets() {
+    let kernel =
+        #|type Pair { a: V, b: V }
+        #|fn load(xs: List[T], at: u64) -> V { list.lanes(xs, at) }
+        #|fn store(mut xs: List[T], at: u64, v: V) { list.set_lanes(mut xs, at, v) }
+        #|fn butterfly(p: Pair) -> Pair {
+        #|    Pair(a: simd.add(p.a, p.b), b: simd.sub(p.a, p.b))
+        #|}
+        #|fn helped(mut xs: List[T], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let j = i + 8
+        #|        let a = load(xs, i)
+        #|        let b = load(xs, j)
+        #|        let p = butterfly(Pair(a: a, b: b))
+        #|        store(mut xs, i, p.a)
+        #|        store(mut xs, j, p.b)
+        #|    }
+        #|}
+        #|fn written(mut xs: List[T], n: u64) {
+        #|    for i in 0u64 .. n {
+        #|        let j = i + 8
+        #|        let a: V = list.lanes(xs, i)
+        #|        let b: V = list.lanes(xs, j)
+        #|        let p = Pair(a: simd.add(a, b), b: simd.sub(a, b))
+        #|        list.set_lanes(mut xs, i, p.a)
+        #|        list.set_lanes(mut xs, j, p.b)
+        #|    }
+        #|}
+        #|
+    for (
+        lane,
+        width,
+        one,
+        three,
+        four,
+        two,
+    ) in [
+        ("f64", 2u64, "1.0", "3.0", "4.0", "2.0"),
+        ("f64", 4u64, "1.0", "3.0", "4.0", "2.0"),
+        ("f32", 8u64, "1.0", "3.0", "4.0", "2.0"),
+        ("i32", 8u64, "1", "3", "4", "2"),
+    ] {
+        let mut body = clone(kernel)
+        if lane == "i32" {
+            for name in ["add", "sub"] {
+                while string.contains(body, "simd.\(name)") {
+                    body = swap(body, "simd.\(name)", "simd.wrapping_\(name)")
+                }
+            }
+        }
+        for (entry, stepped) in [("main() -> u64", false), ("main(_: Tasks) -> u64 waits", true)] {
+            let eq = if lane == "i32" {
+                "a == b"
+            } else if lane == "f32" {
+                "float.to_bits32(a) == float.to_bits32(b)"
+            } else {
+                "float.to_bits64(a) == float.to_bits64(b)"
+            }
+            let source = "type T = \(lane)\ntype V = Simd[T, \(width)]\n\(body)fn equal(a: T, b: T) -> bool { \(eq) }\nfn \(entry) {\n    let mut xs: List[T] = [\(one); 16]\n    xs[0] = \(three)\n    let mut ys = clone(xs)\n    helped(mut xs, 1)\n    written(mut ys, 1)\n    for i in 0u64 .. 16 { if !equal(xs[i], ys[i]) { return 0 } }\n    if equal(xs[0], \(four)) && equal(xs[8], \(two)) { 42 } else { 0 }\n}\n"
+            let mut m = read_single(source)
+            let c = match check.check(mut m) {
+                Ok(take c) => c,
+                Error(r) => fail("\(r.message): \(source)"),
+            }
+            let h = wf_fn_index(m, "helped")
+            let w = wf_fn_index(m, "written")
+            for target in [member.X86_64Linux, member.Aarch64Linux] {
+                let bodies = result.unwrap(native.bodies(m, c, target))
+                let helped = lane_kernel_length(bodies[h], h, target)
+                let written = lane_kernel_length(bodies[w], w, target)
+                if !stepped {
+                    assert(
+                        helped
+                            == written, "\(lane)x\(width): \(helped) vs \(written), arm=\(target == member.Aarch64Linux)",
+                    )
+                }
+                let ran = rn_start(c, bodies)
+                assert(ran.result == Some([42u64]) && ran.leaked == 0, source)
+            }
+        }
+    }
+}
+
+@test
+fn lane_borrows_cover_slices_views_bytes_fields_and_inline_arrays() {
+    let text =
+        #|type V = Simd[u8, 16]
+        #|type Buffer { xs: Bytes, start: u64 }
+        #|fn read(b: Buffer) -> V { list.lanes(b.xs, b.start + 1) }
+        #|fn write(mut b: Buffer, v: V) { list.set_lanes(mut b.xs, b.start, v) }
+        #|fn part(xs: View[Bytes], i: u64) -> V {
+        #|    let s = list.slice(xs, i, list.len(xs))
+        #|    let v: V = list.lanes(s, 0)
+        #|    simd.wrapping_add(v, simd.splat(xs[i]))
+        #|}
+        #|fn scratch(mut xs: Inline[u8, 16], v: V) -> V {
+        #|    inline.set_lanes(mut xs, 0, v)
+        #|    inline.lanes(xs, 0)
+        #|}
+        #|fn run(mut b: Buffer, i: u64) -> u64 {
+        #|    let mut temp: Inline[u8, 16] = [0; 16]
+        #|    let p = part(list.slice(b.xs, 1, 18), i)
+        #|    let v = scratch(mut temp, simd.wrapping_add(p, read(b)))
+        #|    write(mut b, v)
+        #|    int.widen(b.xs[0]) + int.widen(b.xs[1]) + int.widen(temp[15])
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut b = Buffer(xs: [3; 18], start: 1)
+        #|    b.xs[2] = 4
+        #|    run(mut b, 1)
+        #|}
+        #|
+    for source in [clone(text), swap(text, "main() -> u64", "main(_: Tasks) -> u64 waits")] {
+        let (m, c, bodies) = wf_lower(source)
+        let id = wf_fn_index(m, "run")
+        let arm = result.unwrap(native.bodies(m, c, member.Aarch64Linux))
+        assert(lane_kernel_length(bodies[id], id, member.X86_64Linux) > 0)
+        assert(lane_kernel_length(arm[id], id, member.Aarch64Linux) > 0)
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([25u64]) && ran.leaked == 0)
+        let bad = rn_run(swap(source, "run(mut b, 1)", "run(mut b, 2)"))
+        assert(bad.result == None && bad.leaked == 0)
+    }
+}
+
+@test
+fn lane_writes_respect_exclusive_borrows_and_taken_lists_drop_at_every_step() {
+    let ops =
+        #|type V = Simd[u32, 4]
+        #|fn write(mut xs: List[u32], ys: List[u32], v: V) {
+        #|    let a: V = list.lanes(ys, 0)
+        #|    list.set_lanes(mut xs, 0, simd.wrapping_add(a, v))
+        #|}
+        #|
+    let call = "fn run(mut xs: List[u32], ys: List[u32], v: V) { write(mut xs, ys, v) }\n"
+    let alias = swap(call, "mut xs, ys, v", "mut xs, xs, v")
+    if let Error(
+        why,
+    ) = own9_twins("\(ops)\(alias)", "\(ops)\(call)", "`xs` is lent `mut` to this call") {
+        fail(why)
+    }
+    let body =
+        #|fn consume(take xs: List[u32]) -> V { list.lanes(xs, 0) }
+        #|fn main(_: Tasks) -> u64 waits {
+        #|    let xs: List[u32] = [1, 2, 3, 4]
+        #|    let mut dst: List[u32] = [0; 4]
+        #|    let v = consume(take xs)
+        #|    write(mut dst, [7, 8, 9, 10], v)
+        #|    int.widen(dst[0] + dst[3])
+        #|}
+        #|
+    let text = "\(ops)\(body)"
+    let kept = swap(
+        swap(text, "list.lanes(xs", "return list.lanes(xs"),
+        "list.set_lanes",
+        "return list.set_lanes",
+    )
+    let mut costs: List[u64] = []
+    for (source, calls) in [(text, 0u64), (kept, 2u64)] {
+        let (m, c, bodies) = wf_lower(source)
+        let main = view bodies[wf_fn_index(m, "main")]
+        assert(direct_call_count(main) == calls, source)
+        for n in 1u64 .. 32 {
+            let ran = stopped_after(n, c, bodies)
+            assert(ran.leaked == 0, "leak at step \(n): \(source)")
+            if ran.result != None {
+                assert(ran.result == Some([22u64]), source)
+                list.push(mut costs, n)
+                break
+            }
+        }
+    }
+    assert(list.len(costs) == 2 && costs[0] == costs[1] && costs[0] >= 3)
 }
 
 @test
@@ -3413,7 +3611,18 @@ fn lane_helpers_in_a_stepped_program_still_stop_outside_the_list() {
         #|    int.widen(xs[1] + xs[2] + xs[3] + xs[4])
         #|}
         #|
-    let ran = rn_run(source)
+    let (m, c, bodies) = wf_lower(source)
+    let main = view bodies[wf_fn_index(m, "main")]
+    assert(direct_call_count(main) == 0)
+    let held = lane_bounds_sites(main)
+    for name in ["read", "write"] {
+        let own = lane_bounds_sites(bodies[wf_fn_index(m, name)])
+        assert(!list.is_empty(own), name)
+        for site in own {
+            assert(site != 0 && list.contains(held, site), name)
+        }
+    }
+    let ran = rn_start(c, bodies)
     assert(ran.result == Some([34u64]) && ran.leaked == 0)
     for (
         inside,

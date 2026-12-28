@@ -177,7 +177,16 @@ pkg fn note_inline_refusal(mut notes: List[DecisionNote], at: u32, why: String, 
         ),
         "unsupported_expression_call" => (Unsupported, "separate unsupported work from the helper"),
         "vec_op_budget" | "vec_leaf_statements" => (Profitability, "split the vector helper"),
-        "vec_helper_depth" | "vec_helper_rows" => (SafetyLimit, "reduce nested vector calls"),
+        "vec_helper_depth" => (SafetyLimit, "reduce nested vector calls"),
+        "vec_helper_rows" => (SafetyLimit, "split the caller to fit inlined source rows"),
+        "inline_unnumbered" => (
+            SafetyLimit,
+            "split oversized source body to fit inline site encoding",
+        ),
+        "vec_op_lane_access" => (
+            Unsupported,
+            "use fixed-width list or inline lane reads and writes",
+        ),
         "callee_takes_step" | "vec_helper_tasks" => (SafetyLimit, "preserve task step attribution"),
         _ => (Unsupported, "simplify the callee signature or body to allow inlining"),
     }
@@ -962,11 +971,10 @@ fn choice_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u64
         || !numbered(m, c, mut l, f) {
         return false
     }
-    if l.program.tasks && !takes_no_step(m, c, mut l.program, f) {
-        let steps = declared_steps(m, mut l.program, f)
-        if !steps.entry || !steps.turns || steps.probe {
-            return false
-        }
+    if l.program.tasks
+        && !takes_no_step(m, c, mut l.program, f)
+        && !ordinary_entry_step(m, mut l.program, f) {
+        return false
     }
     let mut body = embedded_body(m, mut l.program, f)
     if let Block(stmts: stmts, tail: Some(x), ..) = source.syntax.expr(m, body) && stmts.len == 0 {
@@ -1070,7 +1078,11 @@ fn profitable_inline(
     if facts & LEAF_EMBEDS == 0 && (vector || !record) && !choice {
         let cost = if vector {
             let body = embedded_body(m, mut l.program, target)
-            let mut budget = VectorBudget(left: VECTOR_LEAF_OPS, at: body)
+            let mut budget = VectorBudget(
+                left: VECTOR_LEAF_OPS,
+                at: body,
+                charged: l.program.tasks && facts & LEAF_FREE == 0,
+            )
             let n = match vector_leaf_cost(m, c, body, mut budget) {
                 Ok(n) => n,
                 Error(why) => {
@@ -1323,6 +1335,43 @@ fn vector_array(c: check.Checked, t: u32) -> bool {
     n <= 32 && (types.is_integer(el) || types.is_float(el))
 }
 
+fn vector_list(c: check.Checked, t: u32) -> bool {
+    let Some(el) = types.element(c.tys, t) else {
+        return false
+    }
+    types.is_integer(el) || types.is_float(el)
+}
+
+// Inputs can lend lane storage. Constructed and returned records still have to be packet values.
+fn vector_storage(m: source.syntax.Module, c: check.Checked, t: u32, depth: u64) -> bool {
+    if vector_list(c, t) {
+        return true
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let row = view m.records[int.widen(r)]
+    if depth == 4
+        || row.fields.len > 4
+        || row.is_resource
+        || row.is_scoped
+        || row.finalizer != None {
+        return false
+    }
+    let mut storage = false
+    for i in check.low(row.fields) .. check.high(row.fields) {
+        let field = c.field_ty[i]
+        if check.vector_scalar(field) || types.simd_parts(c.tys, field) != None {
+            continue
+        }
+        if !vector_storage(m, c, field, depth + 1) {
+            return false
+        }
+        storage = true
+    }
+    storage
+}
+
 fn vector_conversion(c: check.Checked, t: u32) -> bool {
     let Some((items, err)) = types.result_parts(c.tys, t) else {
         return false
@@ -1405,12 +1454,16 @@ fn vector_helper(
         }
     }
     for i in 0u64 .. list.len(sig.params) {
-        if sig.modes[i] != source.syntax.PLAIN && sig.modes[i] != source.syntax.MUT {
+        let t = sig.params[i]
+        if sig.modes[i] != source.syntax.PLAIN
+            && sig.modes[i] != source.syntax.MUT
+            && !(sig.modes[i] == source.syntax.TAKE && vector_list(c, t)) {
             return Error("vec_helper_mode")
         }
-        let t = sig.params[i]
         if types.simd_parts(c.tys, t) != None {
             packet = true
+        } else if vector_storage(m, c, t, 0) {
+            packet = packet || has_packet(m, c, t, 0)
         } else if let types.RecordOf(_) = c.tys[int.widen(t)] {
             check.vector_value(m, c, t, 0)?
             packet = true
@@ -1433,8 +1486,13 @@ fn vector_helper(
     if !ordinary_helper(m, f) {
         return Error("vec_helper_reserved")
     }
-    // The count of steps cannot depend on whether the body stands here.
-    if l.program.tasks && !takes_no_step(m, c, mut l.program, f) {
+    if !numbered(m, c, mut l, f) {
+        return Error("inline_unnumbered")
+    }
+    // The straight-line leaf check excludes loops. embed_body emits any charged entry step.
+    if l.program.tasks
+        && !takes_no_step(m, c, mut l.program, f)
+        && !ordinary_entry_step(m, mut l.program, f) {
         return Error("vec_helper_tasks")
     }
     Ok(())
@@ -1443,6 +1501,7 @@ fn vector_helper(
 type VectorBudget: plain {
     left: u64,
     at: source.syntax.ExprId,
+    charged: bool,
 }
 
 fn vector_blocker(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> String {
@@ -1520,7 +1579,7 @@ fn vector_operand(
         budget.left -= 1
     }
     match source.syntax.expr(m, e) {
-        source.syntax.Literal(..) => Ok(()),
+        source.syntax.Literal(..) | Unit(..) => Ok(()),
         source.syntax.Name(..) | source.syntax.Field(..) if c.kind[k] == check.VARIANT => Ok(()),
         source.syntax.Unary(operand: x, ..) | source.syntax.Ascribe(value: x, ..) => {
             vector_operand(m, c, x, mut budget)
@@ -1529,10 +1588,26 @@ fn vector_operand(
             if c.kind[k] != check.FIELD {
                 return Error("vec_op_field")
             }
-            check.vector_value(m, c, c.types[int.widen(b.index)], 0)?
+            let t = type_at(c, b)
+            if !vector_storage(m, c, t, 0) {
+                check.vector_value(m, c, t, 0)?
+            }
+            vector_operand(m, c, b, mut budget)
+        }
+        source.syntax.Index(base: a, index: b, ..) => {
+            let t = type_at(c, a)
+            if !vector_list(c, t) && !vector_array(c, t) {
+                return Error("vec_op_index")
+            }
+            vector_operand(m, c, a, mut budget)?
             vector_operand(m, c, b, mut budget)
         }
         Binary(op: op, left: a, right: b, ..) => {
+            if (types.is_integer(c.types[k]) || types.is_float(c.types[k]))
+                && (op == source.syntax.ADD || op == source.syntax.SUB || op == source.syntax.MUL) {
+                vector_operand(m, c, a, mut budget)?
+                return vector_operand(m, c, b, mut budget)
+            }
             let Some((lane, _)) = types.simd_parts(c.tys, c.types[k]) else {
                 return Error("vec_op_non_simd")
             }
@@ -1567,7 +1642,19 @@ fn vector_operand(
                 }
             } else if c.kind[k] == check.RECORD {
                 check.vector_value(m, c, c.types[k], 0)?
-            } else {
+            } else if c.kind[k] == check.LANES_CALL {
+                if !library_member(m, e, "list", "lanes")
+                    && !library_member(m, e, "list", "set_lanes")
+                    && !library_member(m, e, "inline", "lanes")
+                    && !library_member(m, e, "inline", "set_lanes") {
+                    return Error("vec_op_lane_access")
+                }
+            } else if c.kind[k] != check.LIST_LEN
+                && c.kind[k] != check.LIST_SLICE
+                && c.kind[k] != check.WRAPPING {
+                if budget.charged {
+                    return Error("vec_helper_tasks")
+                }
                 return Error("vec_op_call")
             }
             // The literal indices of a shuffle are part of its instruction.
@@ -1596,8 +1683,6 @@ fn vector_operand(
             vector_operand(m, c, x, mut budget)
         }
         source.syntax.Name(..)
-            | Unit(..)
-            | source.syntax.Index(..)
             | source.syntax.If(..)
             | source.syntax.Block(..)
             | source.syntax.Return(..)
@@ -1654,11 +1739,20 @@ fn vector_leaf_cost(
             }
             Let(value: v, ..) if c.binds[i] != check.NONE => v,
             source.syntax.Let(..) => return Error("vec_leaf_binding"),
+            source.syntax.Eval(x) if c.kind[int.widen(x.index)] == check.LANES_CALL => x,
             source.syntax.Eval(..) => return Error("vec_leaf_eval"),
+        }
+        if vector_storage(m, c, type_at(c, v), 0)
+            && c.kind[int.widen(v.index)] != check.LIST_SLICE {
+            return Error("vec_leaf_storage_copy")
         }
         vector_operand(m, c, v, mut budget)?
     }
     if let Some(x) = tail {
+        if let Binary(..) = source.syntax.expr(m, x) && check.vector_scalar(type_at(c, x)) {
+            budget.at = x
+            return Error("vec_op_non_simd")
+        }
         vector_operand(m, c, x, mut budget)?
     }
     Ok(1 + (VECTOR_LEAF_OPS - budget.left) / 8)
@@ -2487,12 +2581,12 @@ fn step_in_place(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u
     let Some((_, _, false)) = check.inline_shape(m, c, f, false) else {
         return false
     }
+    p.component_headers == None && ordinary_helper(m, f) && ordinary_entry_step(m, mut p, f)
+}
+
+fn ordinary_entry_step(m: source.syntax.Module, mut p: Program, f: u64) -> bool {
     let steps = declared_steps(m, mut p, f)
-    p.component_headers == None
-        && ordinary_helper(m, f)
-        && steps.entry
-        && steps.turns
-        && !steps.probe
+    steps.entry && steps.turns && !steps.probe
 }
 
 // Whether places in this body and in `target` fit beside an inlined row.
