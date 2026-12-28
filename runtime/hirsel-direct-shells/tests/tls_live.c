@@ -214,7 +214,7 @@ static Word receipt(Word profile, Word auth) {
 // Both Hello's SNI and the verified DNS name borrow the live stream's name.
 typedef struct {
     Word fd, outer, key, role, flags, protocol, suite, tls12_suite, group, selected, name_len;
-    Word name[32], offers[3], bound, binding[4], session, offer, transcript[5], keys[270];
+    Word name[32], offers[3], bound, binding[4], session, offer, transcript[15], keys[270];
     Word in_pos, received, start, left, close_state, close_error, spent, sent, pending, update;
     Word incoming, plain, plain_cap, outgoing, outgoing_cap, stamp_flags, rx_stamp[2];
 } Stream;

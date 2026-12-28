@@ -61,12 +61,93 @@ const resumption: Inline[u64, 2] = [0x6974706d75736572, 0x6e6f]
 // c e traffic
 const early_traffic: Inline[u64, 2] = [0x6661727420652063, 0x636966]
 
+// The hash of no bytes.
+const empty_sha256: Inline[
+    u64,
+    4,
+] = [0x141cfc9842c4b0e3, 0x24b96f99c8f4fb9a, 0x4c939b64e441ae27, 0x55b852781b9995a4]
+
+const empty_sha384: Inline[
+    u64,
+    6,
+] = [
+    0x3896ac51a760b038,
+    0x6ae3b1b17e32d94c,
+    0x4307be1411b7fd21,
+    0xdae1f663bfc70c4c,
+    0xfb656fe7bfde4e27,
+    0x5bb99848f1d21ad5,
+]
+
+// hmac_start of TLS 1.3's "derived" secret under the Early Secret without a PSK.
+const early_sha256: Inline[
+    u64,
+    16,
+] = [
+    0x8324ce6f8b35051c,
+    0x05006b0bd35fd442,
+    0x8717002411f653de,
+    0x1a2e89f553923a72,
+    0,
+    0,
+    0,
+    0,
+    0xa7f9ba5522b91d2f,
+    0xa6bef047ba705a48,
+    0xc425b796f5ba9b91,
+    0x9037dbc2db8072a6,
+    0,
+    0,
+    0,
+    0,
+]
+
+const early_sha384: Inline[
+    u64,
+    16,
+] = [
+    0x9540faa284271b10,
+    0x940f9b21f2567a8c,
+    0x43d6380a7b89a867,
+    0xedb7635f9865feb1,
+    0x7c8b33059f3e823e,
+    0x9eb66f676065f021,
+    0x79f7d919bede4e6d,
+    0x80ad994f8a39c726,
+    0x9dcd6bc600f811e3,
+    0xc556680dbba9586e,
+    0x987fb78efb62dcb7,
+    0xb639835d0b42573a,
+    0x81cf02b2e173ad99,
+    0x30a7f1029298d495,
+    0x8aa72679937f7672,
+    0xd31f72c4ad9a4b4c,
+]
+
 @private_kernel
 fn digest_size(suite: u64) -> u64 noalloc {
     if suite == 1 {
         48
     } else {
         32
+    }
+}
+
+@private_kernel
+fn empty_hash(n: u64) -> u64 noalloc {
+    if n == 32 {
+        rt.global(empty_sha256)
+    } else {
+        rt.global(empty_sha384)
+    }
+}
+
+@private_kernel
+fn early_state(n: u64) -> u64 noalloc {
+    if n == 32 {
+        rt.global(early_sha256)
+    } else {
+        rt.global(early_sha384)
     }
 }
 
@@ -84,12 +165,13 @@ fn extract_key(n: u64, salt: u64, data: u64, size: u64, dst: u64) -> bool noallo
     hmac(n, salt, n, data, size, dst)
 }
 
-// RFC 8446 section 7.1. All supported labels need a single HKDF block.
+// RFC 8446 section 7.1. All supported labels need a single HKDF block. `h` is
+// the secret's hmac_start.
 @private_kernel
 fn expand_label(
     profile: u64,
     n: u64,
-    key: u64,
+    h: u64,
     label: u64,
     size: u64,
     data: u64,
@@ -116,7 +198,7 @@ fn expand_label(
         rt.copy(buf + 10 + size, data, len)
     }
     rt.store8(buf + 10 + size + len, 1)
-    let ok = extract_key(n, key, buf, 11 + size + len, block)
+    let ok = hmac_finish(n, h, 0, 0, buf, 11 + size + len, 0, block)
     if ok {
         rt.copy(dst, block, width)
     }
@@ -124,22 +206,74 @@ fn expand_label(
     ok
 }
 
+// expand_label for a secret with a single use.
 @private_kernel
-fn next_secret(profile: u64, n: u64, key: u64, input: u64, size: u64, dst: u64) -> bool noalloc {
-    let tmp = rt.stack_alloc(96, 8)
-    let ok = hash_bytes(n, tmp, 0, tmp)
-        && expand_label(profile, n, key, rt.global(derived), 7, tmp, n, tmp + 48, n)
-        && extract_key(n, tmp + 48, input, size, dst)
-    rt.wipe(tmp, 96)
+fn expand_secret(
+    profile: u64,
+    n: u64,
+    key: u64,
+    label: u64,
+    size: u64,
+    data: u64,
+    len: u64,
+    dst: u64,
+    width: u64,
+) -> bool noalloc {
+    let h = rt.stack_alloc(128, 8)
+    let ok = hmac_start(n, key, n, h)
+        && expand_label(profile, n, h, label, size, data, len, dst, width)
+    rt.wipe(h, 128)
     ok
+}
+
+@private_kernel
+fn next_secret(profile: u64, n: u64, h: u64, input: u64, size: u64, dst: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(48, 8)
+    let ok = expand_label(profile, n, h, rt.global(derived), 7, empty_hash(n), n, tmp, n)
+        && extract_key(n, tmp, input, size, dst)
+    rt.wipe(tmp, 48)
+    ok
+}
+
+// The Handshake Secret. A null `early` is the Early Secret without a PSK.
+@private_kernel
+fn handshake_secret(
+    profile: u64,
+    n: u64,
+    early: u64,
+    input: u64,
+    size: u64,
+    dst: u64,
+) -> bool noalloc {
+    if early == 0 && profile != 1 {
+        hmac_finish(n, early_state(n), 0, 0, input, size, 0, dst)
+    } else {
+        let h = rt.stack_alloc(176, 8)
+        let zero = h + 128
+        rt.zero(zero, 48)
+        let ok = (early != 0 || extract_key(n, zero, zero, n, zero))
+            && hmac_start(
+                n,
+                if early == 0 {
+                    zero
+                } else {
+                    early
+                },
+                n,
+                h,
+            )
+            && next_secret(profile, n, h, input, size, dst)
+        rt.wipe(h, 176)
+        ok
+    }
 }
 
 @private_kernel
 fn update_secret(profile: u64, n: u64, key: u64, dst: u64) -> bool noalloc {
     if profile == 0 || profile == 3 {
-        expand_label(profile, n, key, rt.global(quic_update), 7, 0, 0, dst, n)
+        expand_secret(profile, n, key, rt.global(quic_update), 7, 0, 0, dst, n)
     } else {
-        expand_label(profile, n, key, rt.global(tls_update), 11, 0, 0, dst, n)
+        expand_secret(profile, n, key, rt.global(tls_update), 11, 0, 0, dst, n)
     }
 }
 
@@ -176,16 +310,15 @@ fn tls_child(parent: u64, n: u64, step: u64, transcript: u64, uses: u64, out: u6
         }
         len == 0
             && matches_text(text, size, rt.global(kdf_use), 3)
-            && hash_bytes(n, tmp, 0, tmp)
-            && expand_label(2, n, key, label, 10, tmp, n, out, n)
+            && expand_secret(2, n, key, label, 10, empty_hash(n), n, out, n)
     } else if step == 3 {
         len == 0
             && matches_text(text, size, rt.global(mac_use), 3)
-            && expand_label(2, n, key, rt.global(finished_label), 8, 0, 0, out, n)
+            && expand_secret(2, n, key, rt.global(finished_label), 8, 0, 0, out, n)
     } else if step == 4 {
         len <= 255
             && matches_text(text, size, psk_use(n), 15)
-            && expand_label(
+            && expand_secret(
                 2,
                 n,
                 key,
@@ -203,7 +336,7 @@ fn tls_child(parent: u64, n: u64, step: u64, transcript: u64, uses: u64, out: u6
                 matches_text(text, size, rt.global(early_send), 23)
                     || matches_text(text, size, rt.global(early_recv), 26)
             )
-            && expand_label(
+            && expand_secret(
                 2,
                 n,
                 key,

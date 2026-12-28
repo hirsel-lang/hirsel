@@ -9,10 +9,11 @@ fn equal_tag(a: u64, b: u64, n: u64) -> bool noalloc {
     diff == 0
 }
 
+// Every state takes 64 bytes; SHA-256 uses the first 32.
 const sha256_iv: Inline[
     u64,
-    4,
-] = [0xbb67ae856a09e667, 0xa54ff53a3c6ef372, 0x9b05688c510e527f, 0x5be0cd191f83d9ab]
+    8,
+] = [0xbb67ae856a09e667, 0xa54ff53a3c6ef372, 0x9b05688c510e527f, 0x5be0cd191f83d9ab, 0, 0, 0, 0]
 
 const sha384_iv: Inline[
     u64,
@@ -65,12 +66,36 @@ fn swap_words(v: u64) -> u64 noalloc {
 
 @private_kernel
 fn hash_pair(n: u64, prefix: u64, len: u64, data: u64, size: u64, dst: u64) -> bool noalloc {
-    hash_message(n, prefix, len, data, size, 0, dst)
+    hash_from(n, hash_iv(n), 0, prefix, len, data, size, 0, dst)
 }
 
 @private_kernel
-fn hash_message(
+fn hash_block(n: u64) -> u64 noalloc {
+    if n == 32 {
+        64
+    } else {
+        128
+    }
+}
+
+@private_kernel
+fn hash_iv(n: u64) -> u64 noalloc {
+    if n == 32 {
+        rt.global(sha256_iv)
+    } else if n == 48 {
+        rt.global(sha384_iv)
+    } else {
+        rt.global(sha512_iv)
+    }
+}
+
+// Continue a copy of the state at `from`, which has absorbed `done` bytes of
+// whole blocks.
+@private_kernel
+fn hash_from(
     n: u64,
+    from: u64,
+    done: u64,
     prefix: u64,
     len: u64,
     data: u64,
@@ -78,22 +103,12 @@ fn hash_message(
     counter: u64,
     dst: u64,
 ) -> bool noalloc {
-    let block = if n == 32 {
-        64
-    } else {
-        128
-    }
+    let block = hash_block(n)
     let state = rt.stack_alloc(320, 8)
     let tail = state + 64
     let ok = n == 32 || n == 48 || n == 64
     if ok {
-        if n == 32 {
-            rt.copy(state, rt.global(sha256_iv), 32)
-        } else if n == 48 {
-            rt.copy(state, rt.global(sha384_iv), 64)
-        } else {
-            rt.copy(state, rt.global(sha512_iv), 64)
-        }
+        rt.copy(state, from, 64)
         let mut used = len & (block - 1)
         if len > used {
             hash_compress(state, block, prefix, len - used)
@@ -118,7 +133,7 @@ fn hash_message(
             rt.copy(tail + used, data + size - rem, rem)
         }
         used = used + rem
-        let mut total = len + size
+        let mut total = done + len + size
         if counter != 0 {
             rt.store8(tail + used, counter)
             used = used + 1
@@ -154,6 +169,54 @@ fn hash_message(
 @private_kernel
 fn hash_bytes(n: u64, src: u64, size: u64, dst: u64) -> bool noalloc {
     hash_pair(n, 0, 0, src, size, dst)
+}
+
+// Fill `h` with the HMAC states after the inner pad and, 64 bytes on, after the
+// outer pad. They are as secret as the key.
+@private_kernel
+fn hmac_start(n: u64, key: u64, len: u64, h: u64) -> bool noalloc {
+    let block = hash_block(n)
+    let pad = rt.stack_alloc(128, 8)
+    rt.zero(pad, block)
+    let mut ok = true
+    if len > block {
+        ok = hash_bytes(n, key, len, pad)
+    } else if len != 0 {
+        rt.copy(pad, key, len)
+    }
+    let mut i = 0
+    while i < block {
+        rt.store64(pad + i, rt.load64(pad + i) ^ 0x3636363636363636)
+        i = i + 8
+    }
+    rt.copy(h, hash_iv(n), 64)
+    hash_compress(h, block, pad, block)
+    i = 0
+    while i < block {
+        rt.store64(pad + i, rt.load64(pad + i) ^ 0x6a6a6a6a6a6a6a6a)
+        i = i + 8
+    }
+    rt.copy(h + 64, hash_iv(n), 64)
+    hash_compress(h + 64, block, pad, block)
+    rt.wipe(pad, 128)
+    ok
+}
+
+// dst can overlap either input.
+@private_kernel
+fn hmac_finish(
+    n: u64,
+    h: u64,
+    first: u64,
+    used: u64,
+    data: u64,
+    size: u64,
+    counter: u64,
+    dst: u64,
+) -> bool noalloc {
+    let block = hash_block(n)
+    hash_from(n, h, block, first, used, data, size, counter, dst)
+        && hash_from(n, h + 64, block, 0, 0, dst, n, 0, dst)
 }
 
 // In HKDF-Expand dst contains T(i-1) until the inner hash has consumed it.
@@ -196,34 +259,8 @@ fn hmac_parts(
     counter: u64,
     dst: u64,
 ) -> bool noalloc {
-    let block = if n == 32 {
-        64
-    } else {
-        128
-    }
-    let pad = rt.stack_alloc(192, 8)
-    rt.zero(pad, block)
-    let mut ok = true
-    if len > block {
-        ok = hash_bytes(n, key, len, pad)
-    } else if len != 0 {
-        rt.copy(pad, key, len)
-    }
-    let mut i = 0
-    while i < block {
-        rt.store64(pad + i, rt.load64(pad + i) ^ 0x3636363636363636)
-        i = i + 8
-    }
-    if used != 0 {
-        rt.copy(pad + block, first, used)
-    }
-    ok = ok && hash_message(n, pad, block + used, data, size, counter, pad + 128)
-    i = 0
-    while i < block {
-        rt.store64(pad + i, rt.load64(pad + i) ^ 0x6a6a6a6a6a6a6a6a)
-        i = i + 8
-    }
-    ok = ok && hash_pair(n, pad, block, pad + 128, n, dst)
-    rt.wipe(pad, 192)
+    let h = rt.stack_alloc(128, 8)
+    let ok = hmac_start(n, key, len, h) && hmac_finish(n, h, first, used, data, size, counter, dst)
+    rt.wipe(h, 128)
     ok
 }

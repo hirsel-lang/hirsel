@@ -22,6 +22,10 @@ extern Outcome hirsel_core_secret_finish_client(Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_schedule_tls13(Word, Word, Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_schedule_tls13_pq(Word, Word, Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_schedule_finished(Word, Word, Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_schedule_application(Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_schedule_sealer(Word, Word, Word, Word, Word, Word);
+extern Outcome hirsel_core_schedule_key_update(Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_tls_resumption_master(Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_wrap(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_unwrap(Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
@@ -386,6 +390,14 @@ static void rsa(Word ctx) {
     }
 }
 
+// The key schedule from the handshake's end on.
+static void application(Word ctx, Word key, Buffer *transcript) {
+    ok(CALL(hirsel_core_schedule_application(ctx, key, transcript, 0)));
+    hirsel_core_media_drop(ctx, ok(CALL(hirsel_core_schedule_sealer(ctx, key, 2, 0, 0, 0))));
+    ok(CALL(hirsel_core_schedule_key_update(ctx, key, 1, 0)));
+    hirsel_core_secret_drop(ctx, ok(CALL(hirsel_core_tls_resumption_master(ctx, key, transcript, 0))));
+}
+
 // A run refuses to spend one shared secret twice, so each use has its own shares.
 static void agreement(Word ctx, Word group, Word n) {
     static uint8_t points[2][97], tag[32];
@@ -409,6 +421,7 @@ static void agreement(Word ctx, Word group, Word n) {
             Word key = ok(CALL(hirsel_core_schedule_tls13(ctx, 2, 0, 0, left, &b, &transcript, 0)));
             ok(CALL(hirsel_core_schedule_finished(ctx, key, 0, &transcript, &finished, 0)));
             publish(tag, 32);
+            application(ctx, key, &transcript);
             hirsel_core_media_drop(ctx, key);
         } else if (use == 1) {
             hirsel_core_secret_drop(ctx, ok(CALL(hirsel_core_host_io(ctx, 237, left, args, 0, 0))));
@@ -467,6 +480,7 @@ static void mlkem1024(Word ctx) {
     Word server = ok(CALL(hirsel_core_schedule_tls13_pq(ctx, 2, 1, 1, reply, &transcript, 0)));
     ok(CALL(hirsel_core_schedule_finished(ctx, client, 0, &transcript, &finished, 0)));
     publish(tag, 48);
+    application(ctx, client, &transcript);
     hirsel_core_media_drop(ctx, client);
     hirsel_core_media_drop(ctx, server);
 }

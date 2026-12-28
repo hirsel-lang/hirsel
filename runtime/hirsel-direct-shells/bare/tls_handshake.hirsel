@@ -71,11 +71,40 @@ fn tls_emit(io: u64, tag: u64, encrypted: bool, n: u64) -> bool noalloc {
     tls_queue(io, 22, encrypted, p, 4 + n)
 }
 
+// The hash of the transcript up to `end`, which never precedes an earlier
+// call's. Bytes before `end` stay as they are until tls_hash_hello.
 @private_kernel
-fn tls_keys(stream: u64, master: u64, application: bool, used: u64) -> bool noalloc {
+fn tls_digest_at(stream: u64, n: u64, end: u64, out: u64) -> bool noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    let state = stream + rt.offset_of(TlsStream, hash)
+    if s.hash_size != n {
+        rt.copy(state, hash_iv(n), 64)
+        s.hashed = 0
+        s.hash_size = n
+    }
+    let block = hash_block(n)
+    let ok = end >= s.hashed
+    if ok && end - s.hashed >= block {
+        let whole = (end - s.hashed) & (0 - block)
+        hash_compress(state, block, s.transcript + s.hashed, whole)
+        s.hashed = s.hashed + whole
+    }
+    ok && hash_from(n, state, s.hashed, 0, 0, s.transcript + s.hashed, end - s.hashed, 0, out)
+}
+
+@private_kernel
+fn tls_digest(stream: u64, out: u64) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    tls_digest_at(stream, digest_size(s.suite), s.used, out)
+}
+
+// A handshake keeps its secrets in 224 bytes: the hmac_start of the current
+// extract, then the client's and the server's Finished keys. With `finished`
+// the extract is the Handshake Secret, else the Master Secret.
+@private_kernel
+fn tls_keys(stream: u64, h: u64, digest: u64, finished: u64) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
     let n = digest_size(s.suite)
-    let digest = rt.stack_alloc(48, 8)
     let read = stream + rt.offset_of(TlsStream, read_key)
     let write = stream + rt.offset_of(TlsStream, write_key)
     let client = if s.role == 0 {
@@ -88,89 +117,92 @@ fn tls_keys(stream: u64, master: u64, application: bool, used: u64) -> bool noal
     } else {
         write
     }
-    let cl = if application {
+    let cl = if finished == 0 {
         rt.global(c_ap)
     } else {
         rt.global(c_hs)
     }
-    let sv = if application {
+    let sv = if finished == 0 {
         rt.global(s_ap)
     } else {
         rt.global(s_hs)
     }
-    hash_bytes(n, s.transcript, used, digest)
-        && expand_label(2, n, master, cl, 12, digest, n, client, n)
-        && expand_label(2, n, master, sv, 12, digest, n, server, n)
-        && tls_record_key(s.suite, read)
-        && tls_record_key(s.suite, write)
+    expand_label(2, n, h, cl, 12, digest, n, client, n)
+        && expand_label(2, n, h, sv, 12, digest, n, server, n)
+        && tls_record_key(s.suite, client, finished)
+        && tls_record_key(
+            s.suite,
+            server,
+            if finished == 0 {
+                0
+            } else {
+                finished + 48
+            },
+        )
 }
 
 @private_kernel
-fn tls_schedule(stream: u64, ikm: u64, master: u64, psk: u64) -> bool noalloc {
+fn tls_schedule(stream: u64, ikm: u64, secrets: u64, psk: u64) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
     let n = digest_size(s.suite)
-    let tmp = rt.stack_alloc(144, 8)
-    rt.zero(tmp, 48)
+    let tmp = rt.stack_alloc(96, 8)
+    let zero = tmp + 48
+    rt.zero(zero, 48)
     let ok = s.left == 0
-        && extract_key(
-            n,
-            tmp,
-            if psk == 0 {
-                tmp
-            } else {
-                psk
-            },
-            n,
-            tmp + 48,
-        )
-        && next_secret(
+        && (psk == 0 || extract_key(n, zero, psk, n, tmp))
+        && handshake_secret(
             2,
             n,
-            tmp + 48,
+            if psk == 0 {
+                0
+            } else {
+                tmp
+            },
             ikm,
             if s.group == 0x11ec {
                 64
             } else {
                 group_scalar(tls_group_index(s.group))
             },
-            tmp + 96,
+            tmp,
         )
-        && tls_keys(stream, tmp + 96, false, s.used)
-        && next_secret(2, n, tmp + 96, tmp, n, master)
-    rt.wipe(tmp, 144)
+        && hmac_start(n, tmp, n, secrets)
+        && tls_digest(stream, tmp)
+        && tls_keys(stream, secrets, tmp, secrets + 128)
+        && next_secret(2, n, secrets, zero, n, tmp)
+        && hmac_start(n, tmp, n, secrets)
+    rt.wipe(tmp, 96)
     ok
 }
 
 @private_kernel
-fn tls_finished(io: u64, send: bool) -> bool noalloc {
+fn tls_finished(io: u64, send: bool, secrets: u64, digest: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let key = a.stream
+    let key = secrets
         + (
-            if send {
-                rt.offset_of(TlsStream, write_key)
+            if send == (s.role == 0) {
+                128
             } else {
-                rt.offset_of(TlsStream, read_key)
+                176
             }
         )
     let n = digest_size(s.suite)
-    let tmp = rt.stack_alloc(144, 8)
-    let mut ok = expand_label(2, n, key, rt.global(finished_label), 8, 0, 0, tmp, n)
-        && hash_bytes(n, s.transcript, s.used, tmp + 48)
-        && hmac(n, tmp, n, tmp + 48, n, tmp + 96)
+    let tag = rt.stack_alloc(48, 8)
+    let mut ok = hmac(n, key, n, digest, n, tag)
     if ok && send {
         ok = tls_transcript_reserve(a.stream, s.used + 4 + n)
         if ok {
-            rt.copy(s.transcript + s.used + 4, tmp + 96, n)
+            rt.copy(s.transcript + s.used + 4, tag, n)
             ok = tls_emit(io, 20, true, n) && tls_drain(io)
         }
     } else if ok {
         ok = tls_read_message(io, true) == 20
             && s.left == 0
             && s.size == n
-            && equal_tag(tmp + 96, s.transcript + s.message_offset, n)
+            && equal_tag(tag, s.transcript + s.message_offset, n)
     }
-    rt.wipe(tmp, 144)
+    rt.wipe(tag, 48)
     ok
 }
 
@@ -542,8 +574,9 @@ fn tls_hash_hello(stream: u64, n: u64) -> bool noalloc {
     let s = rt.borrow_mut(TlsStream, stream)
     let size = digest_size(s.suite)
     let digest = rt.stack_alloc(48, 8)
-    let ok = n > 4 + size && hash_bytes(size, s.transcript, n, digest)
+    let ok = n > 4 + size && tls_digest_at(stream, size, n, digest)
     if ok {
+        s.hash_size = 0
         rt.store8(s.transcript, 254)
         big_endian(s.transcript + 1, 3, size)
         rt.copy(s.transcript + 4, digest, size)
@@ -590,7 +623,7 @@ fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool 
 }
 
 @private_kernel
-fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool noalloc {
+fn tls_client_exchange(io: u64, offers: u64, state: u64, secrets: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
     let table = rt.stack_alloc(512, 8)
@@ -639,7 +672,7 @@ fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool no
                 && tls_schedule(
                     a.stream,
                     ikm,
-                    master,
+                    secrets,
                     if s.offer == 0 {
                         0
                     } else {
