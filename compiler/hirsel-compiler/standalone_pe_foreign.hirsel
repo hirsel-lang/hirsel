@@ -1,0 +1,477 @@
+// FFI-3: the System calls of a Windows program. The linked foreign code is one function of the
+// image, and its data is a section of its own. Its functions use the System V convention, so
+// these entries keep the registers that only Windows preserves.
+type Win64Foreign {
+    // The function that holds the foreign code.
+    code: u64,
+    data: Bytes,
+    words: List[(u64, ForeignSpot)],
+    offsets: List[(u64, ForeignSpot, i64)],
+    imports: List[(Bytes, List[String])],
+    functions: List[(Bytes, u64, u64)],
+}
+
+const FOREIGN_BIND: u64 = 1
+
+const FOREIGN_CALL: u64 = 2
+
+const FOREIGN_CLEANUP: u64 = 3
+
+// Native code runs on the caller's fiber, below the 1 MiB that Hirsel frames may use.
+const FOREIGN_STACK: u64 = 0x900000
+
+const WIN_FOREIGN_FIRST: u32 = 0xfffffe00u32
+
+fn win_foreign_names() -> List[String] {
+    ["task_foreign_call", "task_foreign_cleanup"]
+}
+
+// Add the foreign code and its entries to `library`, whose first function has the index `first`.
+fn win_foreign_library(
+    img: ForeignImage,
+    first: u64,
+    mut statics: Win64StaticsPlan,
+    mut library: List[Win64DirectFunction],
+    mut fn_map: List[(u32, u64)],
+) -> Result[Win64Foreign, String] {
+    if has_calls(img, 1) {
+        return Error("contained foreign modules are not yet supported on target x86_64-pc-windows-msvc")
+    }
+    if img.text_align > 16 || img.data_align > SECTION_ALIGNMENT || img.thread_size != 0 {
+        return Error("unsupported layout of the foreign code of target x86_64-pc-windows-msvc")
+    }
+    let code = first + list.len(library)
+    let mut data = ir.dup(img.data)
+    pad_zero(mut data, 8)
+    let table = list.len(data)
+    let mut words: List[(u64, ForeignSpot)] = ir.empty_list()
+    for at in img.calls {
+        ir.push(mut words, (list.len(data), AtData(at)))
+        ir.fill(mut data, 8, 0u8)
+    }
+    let mut text = ir.dup(img.text)
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    let mut offsets: List[(u64, ForeignSpot, i64)] = ir.empty_list()
+    for fixup in img.fixups {
+        match fixup {
+            ForeignPc32(site: site, target: AtText(to), addend: addend) => {
+                let from_site = int.wrapping_sub(to, site)
+                let delta = int.wrapping_add(from_site, int.truncate::[i64, u64](addend))
+                set_u32(mut text, site, int.truncate(delta))
+            },
+            ForeignPc32(site: site, target: AtData(to), addend: addend) => {
+                // A link measures from the end of the field.
+                let target = int.wrapping_add(to, int.truncate::[i64, u64](addend + 4))
+                ir.push(mut relocs, Win64DirectReloc(site, target: DirectForeign(target)))
+            },
+            ForeignDataPc32(site: site, target: target, addend: addend) => {
+                ir.push(mut offsets, (site, target, addend))
+            },
+            ForeignAbs64(site: site, target: target) => ir.push(mut words, (site, target)),
+            ForeignThread(..) | ForeignField(..) => {
+                return Error("unsupported foreign reference on target x86_64-pc-windows-msvc")
+            },
+        }
+    }
+    ir.push(
+        mut library,
+        Win64DirectFunction(
+            name: "foreign_code",
+            frame: win64_plan_frame([], [], 0, 0, false)?,
+            code: take text,
+            relocs: take relocs,
+        ),
+    )
+    let (take bind, take imports) = win_foreign_bind(img)?
+    ir.push(mut library, take bind)
+    ir.push(mut library, win_foreign_call(img, table, mut statics.rdata)?)
+    ir.push(mut library, win_foreign_cleanup(img)?)
+    ir.push(mut fn_map, (WIN_FOREIGN_FIRST, code + FOREIGN_CALL))
+    ir.push(mut fn_map, (WIN_FOREIGN_FIRST + 1, code + FOREIGN_CLEANUP))
+    let mut functions: List[(Bytes, u64, u64)] = ir.empty_list()
+    for (name, at, size) in img.functions {
+        ir.push(mut functions, (ir.dup(name), at, size))
+    }
+    Ok(Win64Foreign(
+        code: code,
+        data: take data,
+        words: take words,
+        offsets: take offsets,
+        imports: take imports,
+        functions: take functions,
+    ))
+}
+
+// Copies the address of each imported function from the import table to the word its callers read.
+fn win_foreign_bind(
+    img: ForeignImage,
+) -> Result[(Win64DirectFunction, List[(Bytes, List[String])]), String] {
+    let mut a = net_begin([], 0, 0)?
+    let mut imports: List[(Bytes, List[String])] = ir.empty_list()
+    let mut slot = win32_import_slots()
+    let mut placed: List[String] = ir.empty_list()
+    for library in img.libraries {
+        if list.contains(placed, library.1) {
+            continue
+        }
+        ir.push(mut placed, ir.dup(library.1))
+        let mut names: List[String] = ir.empty_list()
+        for (symbol, cell, soname) in img.imports {
+            if soname != library.1 {
+                continue
+            }
+            let name = string.from_utf8(ir.dup(symbol)) ?=> |_| "invalid foreign import name"
+            ir.push(mut names, take name)
+            // mov rax, [rip+import]; mov [rip+cell], rax
+            ir.put_bytes(mut a.code, b"\x48\x8b\x05")
+            foreign_site(mut a, DirectIat(slot))
+            ir.put_bytes(mut a.code, b"\x48\x89\x05")
+            foreign_site(mut a, DirectForeign(cell))
+            slot += 1
+        }
+        if list.is_empty(names) {
+            continue
+        }
+        let mut dll = ir.dup(string.as_bytes(library.1))
+        ir.push(mut dll, 0u8)
+        ir.push(mut imports, (take dll, take names))
+        slot += 1
+    }
+    Ok((net_finish(take a, "foreign_bind")?, take imports))
+}
+
+fn foreign_site(mut a: NetCode, target: Win64DirectRelocTarget) {
+    ir.push(mut a.relocs, Win64DirectReloc(site: list.len(a.code), target))
+    put_u32_le(mut a.code, 0u32)
+}
+
+fn foreign_begin(saved: List[u8]) -> Result[NetCode, String] {
+    let mut kept: List[u8] = [machine.RSI, machine.RDI]
+    for reg in saved {
+        ir.push(mut kept, reg)
+    }
+    let plan = win64_plan_frame(kept, win64_callee_saved_xmms(), 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    Ok(NetCode(
+        plan: take plan,
+        code: take code,
+        relocs: ir.empty_list(),
+        labels: ir.empty_list(),
+        jumps: ir.empty_list(),
+    ))
+}
+
+fn foreign_code_at(img: ForeignImage, name: String) -> Option[u64] {
+    for (known, at, _) in img.functions {
+        if known == string.as_bytes(name) {
+            return Some(at)
+        }
+    }
+    None
+}
+
+// task_foreign_call(table offset, argument rows, result, site)
+fn win_foreign_call(
+    img: ForeignImage,
+    table: u64,
+    mut rdata: Bytes,
+) -> Result[Win64DirectFunction, String] {
+    let mut a = foreign_begin([machine.R12, machine.R13, machine.R14, machine.R15])?
+    let Some(entry) = foreign_code_at(img, "hirsel_core_foreign_call") else {
+        // No reached function has a binding here, so each call is closed.
+        ir.put_bytes(mut a.code, b"\x0f\x0b")
+        return net_finish(take a, "task_foreign_call")
+    }
+    let enter = net_label(mut a)
+    let raise = net_label(mut a)
+    let done = net_label(mut a)
+    // lea rax, [rip+table]; mov r12, [rax+rcx]
+    ir.put_bytes(mut a.code, b"\x48\x8d\x05")
+    foreign_site(mut a, DirectForeign(table))
+    ir.put_bytes(mut a.code, b"\x4c\x8b\x24\x08")
+    net_mov(mut a, machine.R13, machine.RDX)
+    net_mov(mut a, machine.R14, machine.R8)
+    net_mov(mut a, machine.R15, machine.R9)
+    // A call that waits is a cancellation point, unless it releases a handle.
+    net_byte(mut a, machine.RAX, machine.R12, 33)
+    net_branch_zero(mut a, machine.RAX, CC_E, enter)
+    net_byte(mut a, machine.RAX, machine.R12, 34)
+    net_branch_zero(mut a, machine.RAX, CC_NE, enter)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_call(mut a, FN_TASK_CHECK_CANCEL)
+    task_propagate(mut a)
+    net_place(mut a, enter)
+    net_mov(mut a, machine.RDI, machine.R12)
+    net_mov(mut a, machine.RSI, machine.R13)
+    net_mov(mut a, machine.RDX, machine.R14)
+    ir.push(mut a.code, 0xe8u8)
+    foreign_site(mut a, DirectForeignCode(entry))
+    net_branch_zero(mut a, machine.RAX, CC_E, done)
+    for (
+        reason,
+        text,
+    ) in [
+        (2i32, "foreign handle released"),
+        (3i32, "foreign handle in use"),
+        (4i32, "foreign handle of another kind"),
+        (5i32, "foreign pointer already held"),
+    ] {
+        let other = net_label(mut a)
+        let (off, len) = append_win64_rdata_text(mut rdata, text)
+        net_branch_imm(mut a, machine.RAX, reason, CC_NE, other)
+        emit_direct_lea_rdata(mut a.code, mut a.relocs, machine.RDX, off)
+        net_imm(mut a, machine.R8, len)
+        net_jump(mut a, raise)
+        net_place(mut a, other)
+    }
+    ir.put_bytes(mut a.code, b"\x0f\x0b")
+    net_place(mut a, raise)
+    net_mov(mut a, machine.RCX, machine.R15)
+    net_imm(mut a, machine.R9, 0)
+    net_call(mut a, FN_TASK_RECORD)
+    task_exit(mut a)
+    net_place(mut a, done)
+    net_finish(take a, "task_foreign_call")
+}
+
+// task_foreign_cleanup(value, paths, words)
+fn win_foreign_cleanup(img: ForeignImage) -> Result[Win64DirectFunction, String] {
+    let mut a = foreign_begin([])?
+    if let Some(entry) = foreign_code_at(img, "hirsel_core_foreign_cleanup") {
+        net_mov(mut a, machine.RDI, machine.RCX)
+        net_mov(mut a, machine.RSI, machine.RDX)
+        net_mov(mut a, machine.RDX, machine.R8)
+        ir.push(mut a.code, 0xe8u8)
+        foreign_site(mut a, DirectForeignCode(entry))
+    }
+    net_finish(take a, "task_foreign_cleanup")
+}
+
+// The base relocations of the words at `sites`, which hold absolute addresses. The sites are RVAs.
+fn win64_base_relocs(take sites: List[u64]) -> Bytes {
+    let mut sites = take sites
+    list.sort_ordered(mut sites)
+    let mut out: Bytes = ir.empty_list()
+    let mut i = 0u64
+    while i < list.len(sites) {
+        let page = sites[i] - sites[i] % 4096
+        let start = list.len(out)
+        put_u32_le(mut out, int.narrow(page))
+        put_u32_le(mut out, 0u32)
+        while i < list.len(sites) && sites[i] < page + 4096 {
+            let entry = 0xa000 | (sites[i] - page)
+            ir.push(mut out, int.truncate(entry))
+            ir.push(mut out, int.truncate(entry >> 8))
+            i += 1
+        }
+        pad_zero(mut out, 4)
+        let size = list.len(out) - start
+        set_u32(mut out, start + 4, int.narrow(size))
+    }
+    take out
+}
+
+fn win64_foreign_spot(spot: ForeignSpot, code_rva: u64, data_rva: u64) -> u64 {
+    match spot {
+        AtText(at) => code_rva + at,
+        AtData(at) => data_rva + at,
+    }
+}
+
+type Win64ForeignSection {
+    name: Bytes,
+    flags: u32,
+    rva: u64,
+    file: u64,
+    data: Bytes,
+}
+
+// Append a section and move the cursors past it.
+fn win64_foreign_section(
+    mut out: List[Win64ForeignSection],
+    mut rva: u64,
+    mut file: u64,
+    name: Bytes,
+    flags: u32,
+    take data: Bytes,
+) {
+    let size = list.len(data)
+    ir.push(mut out, Win64ForeignSection(name: ir.dup(name), flags, rva, file, data: take data))
+    rva += align_up(size, SECTION_ALIGNMENT)
+    file += align_up(size, FILE_ALIGNMENT)
+}
+
+fn code_starts(code: Bytes, with: Bytes) -> bool {
+    list.len(code) >= list.len(with) && list.slice(code, 0, list.len(with)) == with
+}
+
+const UNWIND_PUSH: u8 = 0
+
+const UNWIND_ALLOC_LARGE: u8 = 1
+
+const UNWIND_ALLOC_SMALL: u8 = 2
+
+const UNWIND_SET_FRAME: u8 = 3
+
+const UNWIND_SAVE_XMM: u8 = 8
+
+// One UNWIND_INFO. Each step is an operation, its operand, the prologue offset after its
+// instruction, and the words that follow its code. Windows reads the last step first.
+fn win64_unwind_info(frame: u8, steps: List[(u8, u8, u64, List[u64])]) -> Bytes {
+    let mut codes: Bytes = ir.empty_list()
+    let mut size = 0u64
+    let mut k = list.len(steps)
+    while k > 0 {
+        k -= 1
+        let (operation, operand, at, extra) = view steps[k]
+        size = order.max(size, at)
+        ir.push(mut codes, int.narrow(at))
+        ir.push(mut codes, operation | (operand << 4))
+        for word in extra {
+            ir.push(mut codes, int.truncate(word))
+            ir.push(mut codes, int.truncate(word >> 8))
+        }
+    }
+    let mut out: Bytes = [1u8, int.narrow(size), int.narrow(list.len(codes) / 2), frame]
+    ir.put_bytes(mut out, codes)
+    pad_zero(mut out, 4)
+    take out
+}
+
+fn win64_alloc_step(amount: u64, at: u64) -> (u8, u8, u64, List[u64]) {
+    if amount <= 128 {
+        (UNWIND_ALLOC_SMALL, int.narrow(amount / 8 - 1), at, [])
+    } else if amount < 0x80000 {
+        (UNWIND_ALLOC_LARGE, 0u8, at, [amount / 8])
+    } else {
+        (UNWIND_ALLOC_LARGE, 1u8, at, [amount & 0xffff, amount >> 16])
+    }
+}
+
+// How Windows leaves a function that starts with the prologue of its plan. A function without
+// one keeps its return address on top of the stack, and Windows expects no entry for it. RSP is
+// fixed after the prologue, so it is the base of the frame.
+fn win64_plan_unwind(f: Win64DirectFunction) -> Option[Bytes] {
+    let plan = view f.frame
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    if !code_starts(f.code, code) {
+        return None
+    }
+    let mut steps: List[(u8, u8, u64, List[u64])] = ir.empty_list()
+    let mut seen: Bytes = ir.empty_list()
+    emit_push(mut seen, machine.RBP)
+    ir.push(mut steps, (UNWIND_PUSH, machine.RBP, list.len(seen), []))
+    emit_mov_rr(mut seen, machine.RBP, machine.RSP)
+    for reg in plan.saved_gprs {
+        emit_push(mut seen, reg)
+        ir.push(mut steps, (UNWIND_PUSH, reg, list.len(seen), []))
+    }
+    if plan.sub_rsp != 0 {
+        emit_sub_rsp(mut seen, plan.sub_rsp)
+        ir.push(mut steps, win64_alloc_step(plan.sub_rsp, list.len(seen)))
+    }
+    let depth = list.len(plan.saved_gprs) * 8 + plan.sub_rsp
+    for i in 0u64 .. list.len(plan.saved_xmms) {
+        let below = plan.xmm_top_offset + (i + 1) * 16
+        emit_movdqu_save_rbp(
+            mut seen,
+            -(int.truncate::[u64, i64](below)),
+            plan.saved_xmms[i],
+        )
+        ir.push(
+            mut steps,
+            (
+                UNWIND_SAVE_XMM,
+                plan.saved_xmms[i] - machine.XMM0,
+                list.len(seen),
+                [(depth - below) / 16],
+            ),
+        )
+    }
+    Some(win64_unwind_info(0, steps))
+}
+
+// How Windows leaves a function of the foreign code: the window procedure it calls, or a
+// function that keeps its frame in RBP.
+fn win64_foreign_unwind(name: Bytes, code: Bytes) -> Option[Bytes] {
+    if name == b"window.message" {
+        // push rdi; push rsi; sub rsp, 168; then XMM6 to XMM15 from RSP up.
+        let mut steps: List[
+            (u8, u8, u64, List[u64]),
+        ] = [
+            (UNWIND_PUSH, machine.RDI, 1, []),
+            (UNWIND_PUSH, machine.RSI, 2, []),
+            win64_alloc_step(168, 9),
+        ]
+        let ends: List[u64] = [13, 18, 24, 30, 36, 42, 48, 54, 63, 72]
+        for i in 0u64 .. list.len(ends) {
+            ir.push(mut steps, (UNWIND_SAVE_XMM, int.narrow(6 + i), ends[i], [i]))
+        }
+        return Some(win64_unwind_info(0, steps))
+    }
+    if code_starts(code, b"\x55\x48\x89\xe5") {
+        return Some(win64_unwind_info(
+            machine.RBP,
+            [(UNWIND_PUSH, machine.RBP, 1, []), (UNWIND_SET_FRAME, 0, 4, [])],
+        ))
+    }
+    None
+}
+
+// The exception directory of the image, sorted by address, and the unwind data behind it.
+// `base` is the RVA of the first byte. Also returns the size of the directory.
+fn win64_exception_table(
+    functions: List[Win64DirectFunction],
+    fn_offsets: List[u64],
+    foreign: Win64Foreign,
+    base: u64,
+) -> (Bytes, u64) {
+    let mut rows: List[(u64, u64, Bytes)] = ir.empty_list()
+    for i in 0u64 .. list.len(functions) {
+        let start = TEXT_RVA + fn_offsets[i]
+        if i != foreign.code {
+            if let Some(take info) = win64_plan_unwind(functions[i]) {
+                ir.push(mut rows, (start, start + list.len(functions[i].code), take info))
+            }
+            continue
+        }
+        let mut spans: List[(u64, u64)] = ir.empty_list()
+        for k in 0u64 .. list.len(foreign.functions) {
+            ir.push(mut spans, (foreign.functions[k].1, k))
+        }
+        list.sort_ordered(mut spans)
+        let mut covered = 0u64
+        for (at, k) in spans {
+            let size = foreign.functions[k].2
+            if size == 0 || at < covered {
+                continue
+            }
+            covered = at + size
+            let code = list.slice(functions[i].code, at, at + size)
+            if let Some(take info) = win64_foreign_unwind(foreign.functions[k].0, code) {
+                ir.push(mut rows, (start + at, start + at + size, take info))
+            }
+        }
+    }
+    let size = list.len(rows) * 12
+    let mut out: Bytes = ir.empty_list()
+    let mut infos: Bytes = ir.empty_list()
+    let mut known: Map[Bytes, u64] = map.new()
+    for (from, to, info) in rows {
+        let at = if let Some(at) = map.get(known, info) {
+            at
+        } else {
+            let at = list.len(infos)
+            ir.put_bytes(mut infos, info)
+            map.insert(mut known, ir.dup(info), at)
+            at
+        }
+        put_u32_le(mut out, int.narrow(from))
+        put_u32_le(mut out, int.narrow(to))
+        put_u32_le(mut out, int.narrow(base + size + at))
+    }
+    ir.put_bytes(mut out, infos)
+    (take out, size)
+}

@@ -673,6 +673,9 @@ pub type Win64DirectRelocTarget: key =
     | DirectRdata(u64)
     | DirectData(u64)
     | DirectFn(u64)
+    // An offset in the data, or in the code, of the foreign objects.
+    | DirectForeign(u64)
+    | DirectForeignCode(u64)
 
 pub type Win64DirectReloc: key {
     site: u64,
@@ -706,6 +709,7 @@ type Win64EntryArgKind: key =
     | EntryTestStack
     | EntryClock
     | EntryRandom
+    | EntryForeign
     | EntryTasks
     | EntryCores(u64)
     | EntryProcess
@@ -729,6 +733,8 @@ type Win64EntryPlan {
     has_net: bool,
     has_tasks: bool,
     unit_pool: bool,
+    // The function that binds the imports of the foreign code.
+    foreign: Option[u64],
 }
 
 type Win64DirectFrameLayout {
@@ -11244,6 +11250,9 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     if entry.has_tasks {
         emit_direct_call_fn(mut code, mut relocs, FN_TASK_INIT)
     }
+    if let Some(bind) = entry.foreign {
+        emit_direct_call_fn(mut code, mut relocs, bind)
+    }
 
     let grant_hdr_disp: i64 = -(
         int.truncate::[u64, i64](plan.locals_top_offset + args_bytes + hdr_bytes)
@@ -11307,7 +11316,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 emit_mov_imm64(mut code, machine.RAX, 0)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
-            EntryRandom => {
+            EntryRandom | EntryForeign => {
                 emit_mov_imm64(mut code, machine.RAX, 0)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
             },
@@ -11457,6 +11466,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
                 | EntryTestStack
                 | EntryClock
                 | EntryRandom
+                | EntryForeign
                 | EntryTasks
                 | EntryCores(..)
                 | EntryProcess
@@ -13030,8 +13040,8 @@ fn append_win64_rdata_text(mut rdata: Bytes, text: String) -> (u64, u64) {
 
 pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
     // Win64 has a cooperative scheduler, so Tasks may be combined with the
-    // ordinary direct capabilities. Provider registries and foreign scopes
-    // still require their launcher-backed runtimes.
+    // ordinary direct capabilities. Provider registries still require their
+    // launcher-backed runtime.
     let cores = check.entry_takes(c, types.CORES)
     let process = check.entry_takes(c, types.PROCESS)
         || check.served_has(c.served, check.ServedProcess)
@@ -13042,11 +13052,11 @@ pkg fn win64_scoped_entry_supported(c: check.Checked) -> bool {
             || process
             || clock
             || c.bindings.dir_views
+            || check.entry_foreign(c)
             || check.served_has(c.served, check.ServedRandom)
             || check.served_has(c.served, check.ServedKeyOps)
             || check.served_has(c.served, check.ServedSleep) && check.entry_takes(c, types.CLOCK)
     )
-        && list.is_empty(c.bindings.foreign_modes)
         && list.is_empty(c.bindings.disclosures)
         && !c.fault_runtime
         && !c.runner_launch
@@ -13388,6 +13398,7 @@ fn plan_win64_entry(
             has_net: has_net,
             has_tasks: has_tasks,
             unit_pool: c.bindings.unit_pool,
+            foreign: None,
         ))
     }
     for i in 0u64 .. list.len(sig.params) {
@@ -13520,13 +13531,12 @@ fn plan_win64_entry(
             grant_idx += 1
             continue
         }
-        let kind_name = if check.foreign_entry(m, c, ty) {
-            "Foreign"
-        } else {
-            "unsupported capability"
+        if check.foreign_entry(m, c, ty) {
+            ir.push(mut explicit_args, EntryForeign)
+            continue
         }
         return Error(
-            "entry capability \(kind_name) is not yet supported on target x86_64-pc-windows-msvc",
+            "entry capability unsupported capability is not yet supported on target x86_64-pc-windows-msvc",
         )
     }
     if !list.is_empty(grants) && grant_idx != list.len(grants) {
@@ -13631,18 +13641,32 @@ fn plan_win64_entry(
         has_net: has_net,
         has_tasks: has_tasks,
         unit_pool: c.bindings.unit_pool,
+        foreign: None,
     ))
 }
 
-fn build_win32_idata(idata_rva: u64) -> (Bytes, u64, u64, u64, u64) {
-    let dlls: List[
-        (Bytes, List[String]),
-    ] = [
+fn win32_imports() -> List[(Bytes, List[String])] {
+    [
         (b"kernel32.dll\0", win32_kernel32_imports()),
         (b"bcrypt.dll\0", win32_bcrypt_imports()),
         (b"ws2_32.dll\0", win32_ws2_32_imports()),
         (b"crypt32.dll\0", win32_crypt32_imports()),
     ]
+}
+
+// The words of the import table before the imports of foreign code.
+fn win32_import_slots() -> u64 {
+    let mut slots = 0u64
+    for (_, imports) in win32_imports() {
+        slots += list.len(imports) + 1
+    }
+    slots
+}
+
+fn build_win32_idata(
+    idata_rva: u64,
+    dlls: List[(Bytes, List[String])],
+) -> (Bytes, u64, u64, u64, u64) {
     // One IMAGE_IMPORT_DESCRIPTOR for each DLL and a null one.
     let dir_size = (list.len(dlls) + 1) * 20
     let mut table_bytes = 0u64
@@ -13694,6 +13718,7 @@ pub fn link_win64_direct_pe_image(
     entry_index: u64,
     rdata_payload: Bytes,
     data_virtual_size: u64,
+    foreign: Option[Win64Foreign],
 ) -> Result[Bytes, String] {
     if list.is_empty(functions) || entry_index >= list.len(functions) {
         return Error("invalid Windows direct PE entry function index")
@@ -13735,20 +13760,84 @@ pub fn link_win64_direct_pe_image(
     let idata_rva = data_rva + align_up(data_vsize, SECTION_ALIGNMENT)
     let idata_file = data_file + data_raw_size
 
+    let mut exception_dir = (0u64, 0u64)
+    let mut dlls = win32_imports()
+    if let Some(parts) = view foreign {
+        for (name, imports) in parts.imports {
+            ir.push(mut dlls, (ir.dup(name), clone(imports)))
+        }
+    }
     let (
         take idata_bytes,
         idata_virtual_size,
         import_dir_size,
         iat_off,
         iat_size,
-    ) = build_win32_idata(idata_rva)
+    ) = build_win32_idata(idata_rva, dlls)
     let idata_raw_size = list.len(idata_bytes)
 
-    let reloc_rva = idata_rva + align_up(idata_virtual_size, SECTION_ALIGNMENT)
-    let reloc_file = idata_file + idata_raw_size
-    let reloc_raw_size = FILE_ALIGNMENT
+    // The foreign data and the unwind data stand between the imports and the relocations.
+    let mut next_rva = idata_rva + align_up(idata_virtual_size, SECTION_ALIGNMENT)
+    let mut next_file = idata_file + idata_raw_size
+    let foreign_rva = next_rva
+    let mut extra: List[Win64ForeignSection] = ir.empty_list()
+    let mut fixed: List[u64] = ir.empty_list()
+    if let Some(parts) = view foreign {
+        let code_rva = TEXT_RVA + fn_offsets[parts.code]
+        let mut data = ir.dup(parts.data)
+        for (site, target) in parts.words {
+            let address = IMAGE_BASE + win64_foreign_spot(target, code_rva, foreign_rva)
+            set_u64(mut data, site, address)
+            ir.push(mut fixed, foreign_rva + site)
+        }
+        for (site, target, addend) in parts.offsets {
+            let to = win64_foreign_spot(target, code_rva, foreign_rva)
+            let delta = int.wrapping_sub(
+                int.wrapping_add(to, int.truncate::[i64, u64](addend)),
+                foreign_rva + site,
+            )
+            set_u32(mut data, site, int.truncate(delta))
+        }
+        win64_foreign_section(
+            mut extra,
+            mut next_rva,
+            mut next_file,
+            b".foreign",
+            0xc0000040u32,
+            take data,
+        )
+        let (take table, size) = win64_exception_table(functions, fn_offsets, parts, next_rva)
+        exception_dir = (next_rva, size)
+        win64_foreign_section(
+            mut extra,
+            mut next_rva,
+            mut next_file,
+            b".pdata\0\0",
+            0x40000040u32,
+            take table,
+        )
+    }
+    let relocs = if list.is_empty(fixed) {
+        // Minimal valid `.reloc` block (ABSOLUTE padding entries; code is 100% RIP-relative).
+        let mut empty: Bytes = ir.empty_list()
+        ir.fill(mut empty, RELOC_VIRTUAL_SIZE, 0u8)
+        set_u32(mut empty, 0, int.narrow(TEXT_RVA))
+        set_u32(mut empty, 4, int.narrow(RELOC_VIRTUAL_SIZE))
+        take empty
+    } else {
+        win64_base_relocs(take fixed)
+    }
+    let mut extra_raw_size = 0u64
+    for section in extra {
+        extra_raw_size += align_up(list.len(section.data), FILE_ALIGNMENT)
+    }
 
-    let size_of_image = reloc_rva + SECTION_ALIGNMENT
+    let reloc_rva = next_rva
+    let reloc_file = next_file
+    let reloc_size = list.len(relocs)
+    let reloc_raw_size = align_up(reloc_size, FILE_ALIGNMENT)
+
+    let size_of_image = reloc_rva + align_up(reloc_size, SECTION_ALIGNMENT)
     let total_file_size = reloc_file + reloc_raw_size
 
     let mut image: Bytes = ir.empty_list()
@@ -13766,11 +13855,11 @@ pub fn link_win64_direct_pe_image(
     put(mut image, 0x40, b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21")
     put(mut image, 0x4e, b"This program cannot be run in DOS mode.\r\n$")
 
-    // PE signature & COFF header (5 sections: .text, .rdata, .data, .idata, .reloc)
+    // PE signature & COFF header (.text, .rdata, .data, .idata, foreign sections, .reloc)
     let pe = 0x80u64
     put(mut image, pe, b"PE\0\0")
     set_u16(mut image, pe + 4, IMAGE_FILE_MACHINE_AMD64)
-    set_u16(mut image, pe + 6, 5u16)
+    set_u16(mut image, pe + 6, int.narrow(5 + list.len(extra)))
     set_u16(mut image, pe + 20, 0x00f0u16)
     set_u16(mut image, pe + 22, 0x0022u16)
 
@@ -13782,7 +13871,9 @@ pub fn link_win64_direct_pe_image(
     set_u32(
         mut image,
         oh + 8,
-        int.narrow(rdata_raw_size + data_raw_size + idata_raw_size + reloc_raw_size),
+        int.narrow(
+            rdata_raw_size + data_raw_size + idata_raw_size + extra_raw_size + reloc_raw_size,
+        ),
     )
     set_u32(mut image, oh + 16, int.narrow(TEXT_RVA + fn_offsets[entry_index]))
     set_u32(mut image, oh + 20, int.narrow(TEXT_RVA))
@@ -13795,22 +13886,29 @@ pub fn link_win64_direct_pe_image(
     set_u32(mut image, oh + 60, int.narrow(HEADERS_SIZE))
     set_u16(mut image, oh + 68, IMAGE_SUBSYSTEM_WINDOWS_CUI)
     set_u16(mut image, oh + 70, IMAGE_DLL_CHARACTERISTICS)
-    set_u64(mut image, oh + 72, 0x100000u64)
+    let stack = if option.is_some(foreign) {
+        FOREIGN_STACK
+    } else {
+        0x100000
+    }
+    set_u64(mut image, oh + 72, stack)
     set_u64(mut image, oh + 80, 0x1000u64)
     set_u64(mut image, oh + 88, 0x100000u64)
     set_u64(mut image, oh + 96, 0x1000u64)
     set_u32(mut image, oh + 108, 16u32)
 
-    // Data Directories: Import(1), BaseReloc(5), IAT(12)
+    // Data Directories: Import(1), Exception(3), BaseReloc(5), IAT(12)
     let dd = oh + 112
     set_u32(mut image, dd + 1 * 8, int.narrow(idata_rva))
     set_u32(mut image, dd + 1 * 8 + 4, int.narrow(import_dir_size))
+    set_u32(mut image, dd + 3 * 8, int.narrow(exception_dir.0))
+    set_u32(mut image, dd + 3 * 8 + 4, int.narrow(exception_dir.1))
     set_u32(mut image, dd + 5 * 8, int.narrow(reloc_rva))
-    set_u32(mut image, dd + 5 * 8 + 4, int.narrow(RELOC_VIRTUAL_SIZE))
+    set_u32(mut image, dd + 5 * 8 + 4, int.narrow(reloc_size))
     set_u32(mut image, dd + 12 * 8, int.narrow(idata_rva + iat_off))
     set_u32(mut image, dd + 12 * 8 + 4, int.narrow(iat_size))
 
-    // Section Table (5 * 40 = 200 bytes; ends at 0x250 <= 0x400 HEADERS_SIZE)
+    // Section Table (at most 7 * 40 = 280 bytes; ends at 0x2a0 <= 0x400 HEADERS_SIZE)
     let sh = oh + 0xf0
     // 0: .text
     put(mut image, sh, b".text\0\0\0")
@@ -13847,10 +13945,23 @@ pub fn link_win64_direct_pe_image(
     set_u32(mut image, sh3 + 20, int.narrow(idata_file))
     set_u32(mut image, sh3 + 36, 0xc0000040u32)
 
-    // 4: .reloc
-    let sh4 = sh + 160
+    for i in 0u64 .. list.len(extra) {
+        let section = view extra[i]
+        let at = sh + 160 + i * 40
+        let size = list.len(section.data)
+        put(mut image, at, section.name)
+        set_u32(mut image, at + 8, int.narrow(size))
+        set_u32(mut image, at + 12, int.narrow(section.rva))
+        set_u32(mut image, at + 16, int.narrow(align_up(size, FILE_ALIGNMENT)))
+        set_u32(mut image, at + 20, int.narrow(section.file))
+        set_u32(mut image, at + 36, section.flags)
+        put(mut image, section.file, section.data)
+    }
+
+    // Last: .reloc
+    let sh4 = sh + 160 + list.len(extra) * 40
     put(mut image, sh4, b".reloc\0\0")
-    set_u32(mut image, sh4 + 8, int.narrow(RELOC_VIRTUAL_SIZE))
+    set_u32(mut image, sh4 + 8, int.narrow(reloc_size))
     set_u32(mut image, sh4 + 12, int.narrow(reloc_rva))
     set_u32(mut image, sh4 + 16, int.narrow(reloc_raw_size))
     set_u32(mut image, sh4 + 20, int.narrow(reloc_file))
@@ -13875,6 +13986,13 @@ pub fn link_win64_direct_pe_image(
                     }
                     TEXT_RVA + fn_offsets[idx]
                 },
+                DirectForeign(off) => int.wrapping_add(foreign_rva, off),
+                DirectForeignCode(off) => {
+                    let Some(parts) = view foreign else {
+                        return Error("Windows direct relocation without foreign code")
+                    }
+                    TEXT_RVA + fn_offsets[parts.code] + off
+                },
             }
             set_rel32_at(mut image, TEXT_FILE + site_off, site_rva, target_rva)
         }
@@ -13885,9 +14003,7 @@ pub fn link_win64_direct_pe_image(
     }
     put(mut image, idata_file, idata_bytes)
 
-    // Minimal valid `.reloc` block (ABSOLUTE padding entries; code is 100% RIP-relative).
-    set_u32(mut image, reloc_file, int.narrow(TEXT_RVA))
-    set_u32(mut image, reloc_file + 4, int.narrow(RELOC_VIRTUAL_SIZE))
+    put(mut image, reloc_file, relocs)
 
     Ok(take image)
 }
@@ -13898,6 +14014,7 @@ pub fn compile_win64_standalone(
     m: source.syntax.Module,
     c: check.Checked,
     grants: List[native.Grant],
+    foreign: Option[ForeignImage],
 ) -> Result[Bytes, String] {
     let Some(root_id) = c.entry else {
         return Error("missing program entry for target x86_64-pc-windows-msvc")
@@ -13977,6 +14094,12 @@ pub fn compile_win64_standalone(
         Some(base)
     } else {
         None
+    }
+    let mut foreign_parts: Option[Win64Foreign] = None
+    if let Some(img) = view foreign {
+        let parts = win_foreign_library(img, FN_EXEC_INIT, mut statics, mut library, mut fn_map)?
+        entry_plan.foreign = Some(parts.code + FOREIGN_BIND)
+        foreign_parts = Some(take parts)
     }
     entry_plan.entry_fn_idx += list.len(library)
     for i in 0u64 .. list.len(reachable) {
@@ -14162,7 +14285,7 @@ pub fn compile_win64_standalone(
         ir.push(mut functions, take compiled)
     }
 
-    link_win64_direct_pe_image(functions, FN_START, statics.rdata, statics.data_size)
+    link_win64_direct_pe_image(functions, FN_START, statics.rdata, statics.data_size, foreign_parts)
 }
 
 // Deterministic direct Windows shell identity bytes used by `hirsel build
