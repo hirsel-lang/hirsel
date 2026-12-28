@@ -70,7 +70,7 @@ def gates(directory, request, checkout):
 def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, archive_cache=None,
                docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
     environment = dict(os.environ, RELEASE_TAG=tag)
-    work.mkdir(parents=True)
+    work.mkdir(mode=0o700, parents=True)
     prefix = work / 'prefix'
     plan = verify("linux-plan", target=target, tag=tag, work=str(work), release=str(release), rolling=rolling,
                   cache=str(archive_cache) if archive_cache else None,
@@ -88,7 +88,6 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
     if plan["signer"]:
         invoke(*plan["signer"], env=dict(environment, HIRSEL=str((prefix / "hirsel").resolve())))
     shutil.rmtree(prefix)
-    shutil.rmtree(work / "prefix-work", ignore_errors=True)
 
 
 def smoke(checkout, target, tag, digest, mount, invoke, *, public=False, rolling=False):
@@ -143,8 +142,9 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
     with TemporaryDirectory(prefix=f".{target}-", dir=directory) as raw:
         scratch = Path(raw)
         destination = scratch / target
+        destination.mkdir(mode=0o700)
         assets = destination / "assets"
-        assets.mkdir(parents=True)
+        assets.mkdir()
         work = destination / "build"
         build_host(checkout, target, request["tag"], work, assets,
                    invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,

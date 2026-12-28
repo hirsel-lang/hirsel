@@ -225,6 +225,12 @@ interruption. It keeps two builder worktrees, retains completed host stages,
 and marks the candidate ready only after both exact installer smokes pass.
 Use `cut status TAG` for the stored result.
 
+Each `cut` invocation creates a private directory under `/dev/shm` and
+removes it on exit. To use another executable filesystem, set
+`HIRSEL_RELEASE_TMPDIR` to a directory owned by the signing user with mode
+`0700`. The controller creates a missing directory and leaves it in place.
+Use a path without symlinks or parents that let other users replace it.
+
 `cut warm` prepares the Developer Build from origin/main. It resumes an
 interrupted generation first and takes at most one new head per invocation.
 Pushes during that build coalesce at the next hourly run. The builder cools down

@@ -61,9 +61,7 @@ def check_machos(root, images, *, witness=False):
 
 def link_kit_tree(work):
     kit = work / 'kit'
-    if kit.exists():
-        shutil.rmtree(kit)
-    kit.mkdir(parents=True)
+    kit.mkdir()
     allowlists = {library: ROOT / f'tools/native-toolchain/darwin/{library}.symbols'
                   for library in DARWIN}
     pin = json.loads((NATIVE / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
@@ -76,7 +74,6 @@ def link_kit_tree(work):
 
 def build(output, work, archives):
     require_host()
-    work.mkdir(parents=True, exist_ok=True)
     if not os.environ.get("HIRSEL_BIN"):
         raise SystemExit("Set HIRSEL_BIN to the staged Apple Silicon compiler with its native helpers")
     compiler = Path(os.environ["HIRSEL_BIN"]).resolve(strict=True)
@@ -89,9 +86,7 @@ def build(output, work, archives):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
     kit = link_kit_tree(work)
     scratch = work / 'install'
-    if scratch.exists():
-        shutil.rmtree(scratch)
-    scratch.mkdir(parents=True)
+    scratch.mkdir(mode=0o700)
     jobs = os.environ.get('HIRSEL_JOBS') or str(os.cpu_count() or 1)
     install = dict(os.environ, **{APPLE['deployment_env']: FLOOR}, SOURCE_DATE_EPOCH='0',
                    TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),

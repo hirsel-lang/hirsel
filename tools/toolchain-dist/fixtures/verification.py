@@ -12,7 +12,7 @@ def run_driver():
     with tempfile.TemporaryDirectory() as raw:
         scratch = Path(raw).resolve()
         work = scratch / 'work'
-        work.mkdir()
+        work.mkdir(mode=0o700)
         git = os.getenv('HIRSEL_TEST_GIT')
         plan = hdata.verify('fixture-plan', args=sys.argv[1:], compiler=str(compiler), work=str(work),
                            git=str(Path(git).resolve()) if git else '', defpath=os.defpath)
@@ -54,6 +54,51 @@ def run_driver():
             for name in ('corpus.json', 'oracle.json'):
                 shutil.copyfile(DIST.parent / 'distribution/fixtures' / name, work / name)
         return hdata.driver(compiler, 'ready', scratch, tools, [SCRIPT, plan['selected']], script=str(SCRIPT), env=env)
+
+
+def cut_tmp(op, args):
+    """Observe the controller at the point where warm would start external work."""
+    import stat
+    import tempfile
+
+    root = Path.cwd()
+    if args:
+        os.environ['HIRSEL_RELEASE_TMPDIR'] = args[0]
+    if op == 'masked':
+        os.umask(0o777)
+    if op == 'foreign':
+        lstat = os.lstat
+
+        def foreign_owner(path, **kwargs):
+            info = lstat(path, **kwargs)
+            if Path(path).absolute() == root / args[0]:
+                fields = list(info)
+                fields[stat.ST_UID] += 1
+                return os.stat_result(fields)
+            return info
+
+        os.lstat = foreign_owner
+    tempfile.gettempdir()
+    observed = {}
+
+    def warm(*args, **kwargs):
+        path = Path(os.environ['TMPDIR'])
+        info = path.lstat()
+        observed.update(path=str(path), temporary=tempfile.gettempdir(), directory=stat.S_ISDIR(info.st_mode),
+                        mode=oct(stat.S_IMODE(info.st_mode)), owner=info.st_uid, euid=os.geteuid())
+        if op == 'interrupt':
+            tempfile.mkdtemp(prefix='unfinished-')
+            raise KeyboardInterrupt
+
+    main = runpy.run_path(str(DIST / 'cut'))['main']
+    main.__globals__.update(ROOT=root / 'origin', warm=warm)
+    sys.argv = ['cut', '--state-dir', str(root / 'state'), 'warm']
+    try:
+        main()
+    finally:
+        if observed:
+            observed['retained'] = os.path.lexists(observed['path'])
+            (root / 'observed').write_text(json.dumps(observed))
 
 
 def controller(op, args):
@@ -495,19 +540,21 @@ def build(op, args):
         trace(name, compiler.name, compiler.is_file(), work.is_dir(), 'QEMU_LD_PREFIX' in (env or {}))
         return []
 
-    def assemble(out, target, programs=None):
+    def release_images(work):
+        (root / 'image-work').write_text(str(work.relative_to(root)))
+        return images
+
+    def assemble(out, kits, target):
         shutil.copytree('input', out)
-        kits = root / 'kits'
-        kits.mkdir()
+        (root / 'kit-work').write_text(str(kits.relative_to(root)))
         if target == api['HOST_TARGET']:
-            return out / 'hirsel', kits
+            return out / 'hirsel'
         shutil.copyfile('builder', kits / 'hirsel')
-        return kits / 'hirsel', kits
+        return kits / 'hirsel'
 
     api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: {
                    'rev-parse': 'a' * 40, 'status': (root / 'edits').read_text()}.get(argv[1], '')),
-               build=assemble,
-               release_images=lambda _: images,
+               assemble=assemble, release_images=release_images,
                check_programs=lambda _, kit, names: trace('programs', kit, len(names) > 0),
                inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
@@ -535,6 +582,8 @@ def build(op, args):
         return api['witness'](root / 'input', args[0])
     if op != 'main':
         raise ValueError(op)
+    api['ROOT'] = root / 'checkout'
+    api['ROOT'].mkdir(mode=0o700)
     sys.modules['darwin_host'] = SimpleNamespace(TARGET='aarch64-apple-darwin')
     os.environ['RELEASE_TAG'] = args[0]
     sys.argv = ['build', *args[1:]]
@@ -630,7 +679,7 @@ if __name__ == '__main__':
         group, op, *args = sys.argv[1:]
         from contextlib import redirect_stdout
         with redirect_stdout(sys.stderr):
-            result = {'archive': archive, 'controller': controller, 'canary': canary,
+            result = {'archive': archive, 'controller': controller, 'canary': canary, 'cut-tmp': cut_tmp,
                       'catalog': catalog, 'kit': kit, 'build': build}[group](op, args)
         if result is not None:
             print(json.dumps(result, separators=(',', ':')))

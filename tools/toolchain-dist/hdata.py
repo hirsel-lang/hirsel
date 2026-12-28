@@ -1,4 +1,5 @@
 """Host I/O for the native release product and the toolchain config exporter."""
+from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,49 @@ def compiler():
     return Path(os.environ.get('HIRSEL_BIN') or find_hirsel_seed()).resolve()
 
 
+def scratch_parent(path=None, *, create=False):
+    """Keep path-based launches and signer inputs below non-replaceable directories."""
+    if path is None:
+        path = Path(tempfile.gettempdir()).resolve(strict=True)
+    uid = os.geteuid()
+    for parent in (*reversed(path.parents), path):
+        try:
+            info = os.lstat(parent)
+        except FileNotFoundError:
+            if not create:
+                raise
+            parent.mkdir(mode=0o700)
+            info = os.lstat(parent)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f'release scratch requires a real directory: {parent}')
+        if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise ValueError(f'release scratch parent permits replacement by other users: {parent}')
+    return path
+
+
+@contextmanager
+def private_tmpdir(path):
+    """Bind subprocesses and Python's cached tempfile directory to the same checked root."""
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f'release scratch must be a real directory: {path}')
+    uid = os.geteuid()
+    if info.st_uid != uid:
+        raise ValueError(f'release scratch must be owned by uid {uid}: {path}')
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError(f'release scratch must have mode 0700: {path}')
+    previous, cached = os.environ.get('TMPDIR'), tempfile.tempdir
+    try:
+        os.environ['TMPDIR'] = tempfile.tempdir = str(path)
+        yield
+    finally:
+        tempfile.tempdir = cached
+        if previous is None:
+            os.environ.pop('TMPDIR', None)
+        else:
+            os.environ['TMPDIR'] = previous
+
+
 _workspace_lock = Lock()
 _policy_lock = Lock()
 _verifier_lock = Lock()
@@ -34,7 +79,7 @@ _images = None
 
 @lru_cache(maxsize=1)
 def _create_workspace():
-    scratch = tempfile.TemporaryDirectory(prefix='release-product-')
+    scratch = tempfile.TemporaryDirectory(prefix='release-product-', dir=scratch_parent())
     work = Path(scratch.name)
     packages = ['toolchain-dist/verification', 'toolchain-dist/product', 'toolchain-dist/images', 'distribution', 'ci/projection', 'ci/tooling']
     for src in packages:

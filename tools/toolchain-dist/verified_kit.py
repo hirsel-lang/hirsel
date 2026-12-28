@@ -26,7 +26,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 from lib.hashutil import sha256_bytes, sha256_file
-from hdata import verify as check_kit
+from hdata import scratch_parent, verify as check_kit
 
 PYTHON = sys.executable or '/usr/bin/python3'
 TARGET = 'x86_64-unknown-linux-gnu'
@@ -61,7 +61,7 @@ def source_at(repo, sha, scratch):
 
 
 def build_kit(source, kit, scratch, cache):
-    env = dict(os.environ, HIRSEL_JOBS='2', HIRSEL_CACHE_DIR=str(cache))
+    env = dict(os.environ, HIRSEL_JOBS='2', HIRSEL_CACHE_DIR=str(cache), TMPDIR=str(scratch))
     for name in ('HIRSEL_CONFIG_PROJECTIONS', 'HIRSEL_CONFIG_EXPORTER', 'HIRSEL_DOCS_SIGNING_KEY',
                  'HIRSEL_DOCS_TRUST_ROOT', 'HIRSEL_DOCS_TRUST_KEYS'):
         env.pop(name, None)
@@ -184,7 +184,7 @@ def verify(source, sha, kit, figments, figments_sha, scratch, cache):
     build = check_kit('kit-build', rev=sha, manifest=(kit / 'hirsel-build.json').read_text(),
                       digest=sha256_file(compiler))
     env = dict(PATH=os.environ.get('PATH', os.defpath), HOME=str(Path.home()),
-               TMPDIR=tempfile.gettempdir(), XDG_CONFIG_HOME=str(scratch / 'config'),
+               TMPDIR=str(scratch), XDG_CONFIG_HOME=str(scratch / 'config'),
                HIRSEL_CACHE_DIR=str(cache), HIRSEL_JOBS='1', HIRSEL_MEMORY_LIMIT='4G')
     if 'XDG_RUNTIME_DIR' in os.environ:
         env['XDG_RUNTIME_DIR'] = os.environ['XDG_RUNTIME_DIR']
@@ -198,7 +198,7 @@ def verify(source, sha, kit, figments, figments_sha, scratch, cache):
 
 
 def publish(repo, sha, figments, figments_sha, output, cache):
-    output.mkdir(parents=True, exist_ok=True)
+    scratch_parent(output, create=True)
     final = output / sha
     key = dict(schema=1, rev=sha, target=TARGET, figments_rev=figments_sha)
     paths = dict(kit_path=str(final / 'kit'), path=str(final / 'kit/hirsel'),
