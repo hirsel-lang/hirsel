@@ -1,8 +1,10 @@
 # Archives and compression
 
-Measures writing and reading a ustar archive with `hirsel.ai/archive`, and zstd and gzip both ways
-with the standard library, beside C. The C side has a small ustar writer and reader in `peer.c`, and
-calls the system's libzstd and zlib. It is built with GCC `-O3 -march=x86-64-v3`.
+Measures writing and reading a ustar archive with
+[`hirsel.ai/archive`](https://github.com/hirsel-lang/archive/tree/db047591c2ed204fd8ae17eab359f173be3b4da8),
+and zstd and gzip both ways with the standard library, beside C. The C side has a small ustar
+writer and reader in `peer.c`, and calls the system's libzstd and zlib. It is built with GCC
+`-O3 -march=x86-64-v3`.
 
 Run `bash hirsel-perf/run --rows archive-compress` in a Linux x86-64 bundle with GCC, GNU Make,
 `libzstd.so.1` and `libz.so.1`. Everything runs on one thread and in memory: no row touches a file
@@ -32,5 +34,5 @@ decoded again, because two encoders may choose different matches; `compressed_ra
 The C reader accepts only what this archive needs: files and directories with ustar headers. The
 Hirsel reader also handles long names, extended headers and links, refuses unsafe paths, and lends
 each body from the archive input. The timed extraction path copies each body once into its output,
-matching the C peer. The Hirsel writer streams through one buffer to a sink, which here appends to
-the output, so it copies each small body twice where the C writer copies it once.
+matching the C peer. The Hirsel writer buffers headers and padding and sends body ranges
+directly to the sink. Both writers copy each body once into the output.
