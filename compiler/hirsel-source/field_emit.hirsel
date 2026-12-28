@@ -65,7 +65,8 @@ pub const FIELD_P256_ADD_AFFINE: u64 = 15
 // instructions after it as the repeat byte says. On ARM64 it does nothing.
 pub const FIELD_OVER: u64 = 16
 
-// The operations modulo 2^255 - 19, only for the runtime's routine on x86-64 with MULX and ADX.
+// The operations modulo 2^255 - 19, only for the runtime's routine on x86-64 with MULX, ADX
+// and AVX2.
 //
 // The X25519 ladder with the clamped scalar in slot 4 of 32 bytes, from the point whose x, below
 // 2^255, is in slot 3. Leaves x and z in slots 5 and 6, and uses the slots up to 21.
@@ -73,6 +74,17 @@ pub const FIELD_X25519: u64 = 17
 
 // dst = a * b, below 2^256 - 38. The operands may be any four limbs.
 pub const FIELD_MUL_25519: u64 = 18
+
+// The Edwards point x, y, z, t in slots 3 to 6, with temporaries in slots 7 to 14.
+//
+// Doubles the point as often as the repeat byte says.
+pub const FIELD_ED_DOUBLE: u64 = 19
+
+// Adds to the point, for each of as many bytes at a as the repeat byte says, that byte less 15
+// times the first entry of its row. A row is the multiples from 1 to 16 as y + x, y - x and 2dxy.
+// The word at slot 20 is the address of the rows, the one after it and slots 15 to 17 are
+// temporaries.
+pub const FIELD_ED_COMB: u64 = 20
 
 const RAX: u8 = 0
 
@@ -1167,13 +1179,25 @@ const CURVE_SUB_LONG: u32 = 6
 // dst = 121666 * a + b
 const CURVE_MULTIPLE: u32 = 7
 
-// An opcode, a result and two operands, a byte each, in slots of 32 bytes from rbp. The bounds
-// are those of s2n-bignum's curve25519_x25519, whose operations these are.
+// A slot of 32 bytes from rbp, or from rsi with the top bit.
+fn x86_curve_slot(at: u32) -> (u8, u64) {
+    let slot: u64 = int.widen(at & 127)
+    (
+        if at & 128 == 0 {
+            RBP
+        } else {
+            RSI
+        },
+        slot * 32,
+    )
+}
+
+// An opcode, a result and two operands, a byte each. The bounds are those of s2n-bignum's
+// curve25519_x25519, whose operations these are.
 fn x86_curve_row(mut code: Bytes, row: u32) {
-    let word: u64 = int.widen(row)
-    let dst = (RBP, (word >> 16 & 255) * 32)
-    let a = (RBP, (word >> 8 & 255) * 32)
-    let b = (RBP, (word & 255) * 32)
+    let dst = x86_curve_slot(row >> 16 & 255)
+    let a = x86_curve_slot(row >> 8 & 255)
+    let b = x86_curve_slot(row & 255)
     let op = row >> 24
     if op == CURVE_MUL {
         x86_product4(mut code, a, b)
@@ -1329,6 +1353,140 @@ fn x86_x25519(mut code: Bytes) {
     x86_word(mut code, 0xFF, 1, RBP, turns)
     list.append(mut code, b"\x0f\x89") // jns
     list.put_word_le(mut code, -int.narrow::[u64, i32](list.len(code) + 4 - step))
+    x86_load(mut code, RBX, DST)
+}
+
+// The complete formulas of Hisil, Wong, Carter and Dawson for a = -1. An operand of a sum or a
+// difference is a product, or its other one leaves room for a second carry.
+const ED_DOUBLE: Inline[u32, 13] = [
+    0x03_07_03_03, // a = x * x
+    0x03_08_04_04, // b = y * y
+    0x03_09_05_05, // c = z * z
+    0x00_09_09_09, // c = c + c
+    0x00_0b_03_04, // e = x + y
+    0x03_0b_0b_0b, // e = e * e
+    0x00_0e_07_08, // h = a + b
+    0x01_0d_07_08, // g = a - b
+    0x00_0c_0d_09, // f = g + c
+    0x01_0b_0e_0b, // e = h - e
+    0x02_03_0b_0c, // x = e * f
+    0x02_04_0d_0e, // y = g * h
+    0x02_05_0c_0d, // z = f * g
+]
+
+// Of the entry at rsi, where d is twice the product of both z.
+const ED_ADD: Inline[u32, 13] = [
+    0x01_07_04_03, // a = y - x
+    0x00_08_04_03, // b = y + x
+    0x02_07_07_81, // a = a * (y2 - x2)
+    0x02_08_08_80, // b = b * (y2 + x2)
+    0x02_09_06_82, // c = t * 2d * t2
+    0x01_0b_08_07, // e = b - a
+    0x00_0e_08_07, // h = b + a
+    0x01_0c_0a_09, // f = d - c
+    0x00_0d_0a_09, // g = d + c
+    0x02_03_0b_0c, // x = e * f
+    0x02_04_0d_0e, // y = g * h
+    0x02_05_0c_0d, // z = f * g
+    0x02_06_0b_0e, // t = e * h
+]
+
+const ED_ENTRY: u64 = 15 * 32
+
+const ED_ROWS: u64 = 20 * 32
+
+const ED_DIGITS: u64 = 20 * 32 + 8
+
+fn x86_ymm_word(mut code: Bytes, op: u8, to: u8, left: u8, base: u8, disp: u64) {
+    list.push(mut code, 0xC5)
+    list.push(mut code, 0xFD - left * 8)
+    list.push(mut code, op)
+    x86_mem(mut code, to, base, int.narrow(disp))
+}
+
+// rbp = the arena and TIMES = the repeat byte. rbx is kept in DST.
+fn x86_edwards_start(mut code: Bytes) {
+    x86_store(mut code, RBX, DST)
+    list.append(mut code, b"\x0f\xb6\x43\xf9") // movzx eax,byte [rbx-7]
+    x86_store(mut code, RAX, TIMES)
+    x86_load(mut code, RBP, ARENA)
+}
+
+fn x86_edwards_double(mut code: Bytes) {
+    x86_edwards_start(mut code)
+    let again = list.len(code)
+    for row in ED_DOUBLE {
+        x86_curve_row(mut code, row)
+    }
+    x86_word(mut code, 0xFF, 1, RSP, TIMES)
+    x86_jne(mut code, again)
+    x86_curve_row(mut code, ED_ADD[12])
+    x86_load(mut code, RBX, DST)
+}
+
+// Reads every entry of a row for each digit.
+fn x86_edwards_comb(mut code: Bytes) {
+    x86_edwards_start(mut code)
+    x86_word(mut code, MOV_STORE, RSI, RBP, ED_DIGITS)
+    list.append(mut code, x86_ymm(0x76, 1, 1, 1)) // all ones
+    let turn = list.len(code)
+    x86_word(mut code, 0xFF, 1, RSP, TIMES)
+    x86_word(mut code, MOV_LOAD, RAX, RBP, ED_DIGITS)
+    x86_load(mut code, RCX, TIMES)
+    list.append(mut code, b"\x0f\xb6\x04\x08") // movzx eax,byte [rax+rcx]
+    // rdx = the digit's sign as a mask, ymm0 = its magnitude in each lane.
+    x86_small(mut code, 5, RAX, 15)
+    x86_reg(mut code, MOV_LOAD, RDX, RAX)
+    x86_signed_shift(mut code, RDX, 63)
+    x86_reg(mut code, XOR, RAX, RDX)
+    x86_reg(mut code, SUB, RAX, RDX)
+    list.append(mut code, b"\xc5\xf9\x6e\xc0\xc4\xe2\x7d\x58\xc0") // vmovd, vpbroadcastd ymm0
+    // ymm4 to ymm6 = 1, 1, 0 for the digit zero.
+    x86_small(mut code, 5, RAX, 1)
+    x86_shift(mut code, false, RAX, 63)
+    list.append(mut code, b"\xc5\xf9\x6e\xe0") // vmovd xmm4,eax
+    list.append(mut code, x86_ymm(0x6F, 5, 0, 4))
+    list.append(mut code, x86_ymm(0xEF, 6, 6, 6))
+    list.append(mut code, x86_ymm(0xEF, 2, 2, 2))
+    list.append(mut code, b"\x48\x69\xc9\x00\x06\x00\x00") // imul rcx,rcx,1536
+    x86_word(mut code, ADD, RCX, RBP, ED_ROWS)
+    for entry in 0u64 .. 16u64 {
+        list.append(mut code, x86_ymm(0xFA, 2, 2, 1))
+        list.append(mut code, x86_ymm(0x76, 3, 2, 0))
+        for i in 0u8 .. 3u8 {
+            x86_ymm_word(mut code, 0xDB, 7, 3, RCX, entry * 96 + int.widen(i) * 32)
+            list.append(mut code, x86_ymm(0xEB, 4 + i, 4 + i, 7))
+        }
+    }
+    // A negative digit swaps the first two and negates the third, where ~x is 37 more than -x.
+    list.append(mut code, b"\xc5\xf9\x6e\xda\xc4\xe2\x7d\x58\xdb") // vmovd, vpbroadcastd ymm3
+    list.append(mut code, x86_ymm(0xEF, 7, 4, 5))
+    list.append(mut code, x86_ymm(0xDB, 7, 7, 3))
+    list.append(mut code, x86_ymm(0xEF, 4, 4, 7))
+    list.append(mut code, x86_ymm(0xEF, 5, 5, 7))
+    x86_word(mut code, LEA, RSI, RBP, ED_ENTRY)
+    for i in 0u8 .. 3u8 {
+        list.append(mut code, b"\xc5\xfe\x7f") // vmovdqu
+        x86_mem(mut code, 4 + i, RSI, int.widen(i) * 32)
+    }
+    x86_limbs(mut code, MOV_LOAD, (RSI, 64), 4)
+    for i in 8u8 .. 12u8 {
+        x86_reg(mut code, XOR, i, RDX)
+    }
+    x86_small(mut code, 4, RDX, 37)
+    x86_reg(mut code, SUB, 8, RDX)
+    for i in 9u8 .. 12u8 {
+        x86_small(mut code, 3, i, 0)
+    }
+    x86_limbs(mut code, MOV_STORE, (RSI, 64), 4)
+    x86_curve_row(mut code, 0x00_0a_05_05) // d = z + z
+    for row in ED_ADD {
+        x86_curve_row(mut code, row)
+    }
+    x86_load(mut code, RAX, TIMES)
+    x86_reg(mut code, 0x85, RAX, RAX)
+    x86_jne(mut code, turn)
+    list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
     x86_load(mut code, RBX, DST)
 }
 
@@ -2007,7 +2165,7 @@ fn x86_field_six(mut code: Bytes, wide: bool, next: u64, mut ends: List[u64]) {
 }
 
 // The interpreter, entered with the arguments in rdi, rsi, rdx, rcx and r8 and falling
-// through at its end. With `wide`, a nonzero rax says that the CPU has BMI2 and ADX. `six`
+// through at its end. With `wide`, a nonzero rax says that the CPU has BMI2 and ADX, and with `six` AVX2. `six`
 // adds the operations of six limbs.
 pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
     let kept: Inline[u8, 6] = [RBX, RBP, 12, 13, 14, 15]
@@ -2075,11 +2233,22 @@ pub fn x86_field_run(mut code: Bytes, wide: bool, six: bool) {
             x86_step(mut code, next)
             list.push(mut ends, x86_ahead(mut code, b"\xe9"))
             x86_land(mut code, product)
+            list.append(mut code, b"\x83\xf9\x13")
+            let double = x86_ahead(mut code, b"\x0f\x84")
+            let comb = x86_ahead(mut code, b"\x0f\x87")
             x86_store(mut code, RBX, DST)
             x86_product4(mut code, (RSI, 0), (RBP, 0))
             x86_25519_fold(mut code)
             x86_25519_settle(mut code, (RDI, 0))
             x86_load(mut code, RBX, DST)
+            x86_step(mut code, next)
+            list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+            x86_land(mut code, double)
+            x86_edwards_double(mut code)
+            x86_step(mut code, next)
+            list.push(mut ends, x86_ahead(mut code, b"\xe9"))
+            x86_land(mut code, comb)
+            x86_edwards_comb(mut code)
             x86_step(mut code, next)
             list.push(mut ends, x86_ahead(mut code, b"\xe9"))
             x86_land(mut code, points)

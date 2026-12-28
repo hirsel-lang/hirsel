@@ -170,7 +170,7 @@ Word __wrap_hirsel_core_field_mode(void) {
         FILE *f = RUNNING_ON_VALGRIND ? fopen("/proc/cpuinfo", "r") : NULL;
         char line[8192];
         while (f && !mode && fgets(line, sizeof line, f))
-            mode = !strncmp(line, "flags", 5) && strstr(line, " adx") && strstr(line, " bmi2");
+            mode = !strncmp(line, "flags", 5) && strstr(line, " adx") && strstr(line, " bmi2") && strstr(line, " avx2");
         if (f) fclose(f);
     }
     return portable ? 0 : mode;
