@@ -128,7 +128,8 @@ version and `@` for a non-default version. ELF object rows give their size in by
 An installed link names optional stubs only when a reached archive declares them.
 The libSystem and glibc runtime stubs also satisfy the runtime's own imports.
 The separate audited base list excludes entry points that load libraries by name.
-Security is a runtime input for Trust.System and has no audited list.
+The [Security list](darwin/Security.symbols) is reserved for the runtime's
+`Trust.System` verifier. Its CoreFoundation imports are a subset of the SDK catalog.
 
 The [registry](system-libraries.json) supplies the desktop admission names and
 install names. The Zig pin checks the curated libSystem list. On the Mac with

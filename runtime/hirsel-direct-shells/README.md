@@ -670,8 +670,8 @@ an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
 link into `__DATA_CONST,__const` outside the 290 slot exports.
 
 The cross-link checks the complete slot export list of each library and
-libSystem-only imports for each library and scoped HKDF executable.
-`rt-build` links both. The Exec link uses
+the libSystem, CoreFoundation and Security dependencies of each library and scoped HKDF
+executable. `rt-build` links both with `--system-trust`. The Exec link uses
 the Sim program object and explicitly requires the binding. Execution
 requires macOS.
 
@@ -1256,12 +1256,19 @@ with SHA-256, SHA-384 or SHA-512, and Ed25519. RSA keys span 2048 to 8192
 bits. Leaf-first DER chains may also carry RSA PKCS#1 v1.5 signatures and
 pair any of the three hashes with either curve. Servers and presenting
 clients sign with P-256, Ed25519 or 2048 to 4096-bit RSA keys. Unsupported certificate
-algorithms and unhandled critical extensions fail verification. System
-roots come from `/etc/ssl/certs/ca-certificates.crt` on Linux and
-`/etc/ssl/cert.pem` on Darwin. On Linux a set `SSL_CERT_FILE` replaces
-that path. An empty or unreadable value supplies no roots, so the
-handshake fails with UnknownIssuer. A presenting client must receive a
-CertificateRequest.
+algorithms and unhandled critical extensions fail verification. A presenting
+client must receive a CertificateRequest.
+
+On Linux, `Trust.System` reads `/etc/ssl/certs/ca-certificates.crt`. A set
+`SSL_CERT_FILE` replaces that path. An empty or unreadable value supplies no
+roots, so the handshake fails with UnknownIssuer.
+
+On macOS, `Trust.System` checks the leaf and then passes the peer's DER chain,
+verified name and the same wall-clock sample to SecTrust. SecTrust applies the
+Keychain's SSL server trust settings with network fetches disabled. Each connection
+performs a full handshake so changes to trust settings take effect immediately.
+There is no fallback to a file. `Trust.Roots(b)` uses only the PEM certificates in
+`b` on both platforms.
 
 `accept_verified` requires a client certificate. Identity 0 takes the
 leaf's only DNS or IP name and identity 1 requires `name`. The Net must
@@ -2046,7 +2053,8 @@ The [host-command probe](tests/command.c) covers the modes, environment,
 streams, terminal and refusals. Run it with `"$d/launch" "$d/driver" "$out" direct-command x86_64`.
 Run the built `$out/command` again as root, on the host and in a container with the default
 seccomp filter, to cover root launches and raised IDs.
-On macOS, compile it with the capabilities, kernel, core and platform objects.
+On macOS, link the capabilities, kernel, core and platform objects with
+`-framework Security -framework CoreFoundation`.
 
 ### Places prefixes
 

@@ -826,9 +826,10 @@ applies its own local trust policy. That policy may include revocation and distr
 the system already holds, and its certificate-transparency requirements. A chain that
 policy rejects gets the mapped code above, usually `Invalid`.
 
-On macOS, `Trust.System` does not use SecTrust or read the Keychain. The provider loads the
-roots in `/etc/ssl/cert.pem` once per run ([TLS](tls.md)), so a root installed only in the
-Keychain is not trusted.
+On macOS, `Trust.System` evaluates the peer chain with SecTrust against the current
+Keychain trust settings at each handshake. The SSL server policy uses the verified
+DNS name or IP address and the provider's wall clock. Network fetches are disabled.
+There is no PEM fallback. [`Trust.Roots(b)`](tls.md) uses only the supplied bundle.
 
 ## EMB-8: Refusals
 

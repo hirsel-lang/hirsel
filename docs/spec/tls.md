@@ -89,13 +89,13 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
   already sent a share for, when a second one follows, or when the ServerHello then changes
   the suite. Under TLS 1.2 the server names the group in its ServerKeyExchange, with no
   retry.
-- **Trust.** `System` uses the host's root store. On Linux and macOS the OS provider
+- **Trust.** `System` uses the host's root store. On Linux the OS provider
   loads it once per run, at the first `System` handshake. `Roots(b)` trusts exactly the
-  certificates in the PEM bundle `b`, and the host store is not used. On iOS `System` is
-  Apple's platform verifier (SecTrust), evaluated at each handshake against the device's
+  certificates in the PEM bundle `b`, and the host store is not used. On macOS and iOS
+  `System` uses Apple's platform verifier (SecTrust) at each handshake against the device's
   current trust settings, after the provider's own leaf checks
   ([EMB-7](embed.md#emb-7-capabilities-on-ios)). Verification uses the provider's own wall
-  clock. It cannot be turned off. Hirsel checks no revocation; on iOS the system evaluator
+  clock. It cannot be turned off. Hirsel checks no revocation. On Apple platforms SecTrust
   still applies its own local trust policy (revocation and distrust data it already holds,
   certificate transparency), with network fetch off, and a chain it rejects is a mapped
   certificate failure. RSA keys in peer certificates and handshake signatures must have a
@@ -118,7 +118,8 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
   With `HIRSEL_XSTATS` enabled, the provider reports `tls_cache_refused` when the
   run releases its cache.
   The connection can perform a full handshake using its own configuration. The
-  native system trust snapshot is loaded independently of the cache. A resumed server proves possession of
+  Linux system trust snapshot is loaded independently of the cache. On macOS a `System`
+  connection always performs a full handshake to consult the Keychain. A resumed server proves possession of
   the resumption secret. The provider uses the originally verified leaf for the leaf certificate
   digest and channel binding. A server that declines the ticket completes a full
   handshake with the usual certificate checks. TLS 1.2 always uses a full handshake.
