@@ -96,6 +96,200 @@ fn reserve(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, count: ir.ValueId)
     extend_list(mut l, ptr, layout, count, LIST_MIN)
 }
 
+// The header shared by every list that has never grown. No path may write it or free it.
+fn empty_header(mut l: Lower) -> ir.ValueId {
+    static_addr(mut l, native.EMPTY_LIST - check.STATIC)
+}
+
+fn has_empty_header(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
+    let empty = empty_header(mut l)
+    compare(mut l, ir.Eq, types.U64, ptr, empty)
+}
+
+// Whether a list word owns no block: a moved list or the shared empty one.
+fn list_moved(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
+    let empty = empty_header(mut l)
+    if fixed_room(l.program) {
+        return compare(mut l, ir.Le, types.U64, ptr, empty)
+    }
+    let zero = constant(mut l, 0)
+    let is_zero = compare(mut l, ir.Eq, types.U64, ptr, zero)
+    let is_shared = compare(mut l, ir.Eq, types.U64, ptr, empty)
+    wrap(mut l, ir.BitOr, is_zero, is_shared)
+}
+
+fn free_owned_list(mut l: Lower, ptr: ir.ValueId) {
+    let moved = list_moved(mut l, ptr)
+    let free = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, moved, done, free)
+    l.cur = Some(free)
+    let _ = runtime1(mut l, "free_list", ptr, 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+// The place that names the list an operation grows, for the list to take a header of its own on
+// its first growth. None when it already has one.
+fn list_home(
+    args: List[source.closed_ops.CallArg],
+    places: List[TypedPlace],
+    k: u64,
+) -> Result[Option[TypedPlace], String] {
+    if k >= list.len(args) || !args[k].is_place {
+        return Error("a growing list without its place")
+    }
+    let p = places[int.widen(args[k].id)]
+    if p.handle == None {
+        Ok(Some(p))
+    } else {
+        Ok(None)
+    }
+}
+
+// The same place for a member that `library_call` lowers.
+fn library_home(l: Lower, x: source.syntax.ExprId) -> Result[Option[TypedPlace], String] {
+    let Some(p) = operand_place(l, x) else {
+        return Error("a growing list without its place")
+    }
+    let Some(at) = p.at else {
+        return Error("a growing list without its place")
+    }
+    Ok(Some(TypedPlace(
+        loan: None,
+        row: None,
+        handle: None,
+        length: None,
+        base: ir.ValueBase(at),
+        at: ir.narrow(p.offset),
+        packed: p.packed,
+        ty: types.NO_TYPE,
+    )))
+}
+
+fn rehome(mut l: Lower, home: TypedPlace, ptr: ir.ValueId) {
+    let at = typed_address(mut l, home)
+    emit(mut l, ir.Store(address: at, value: ptr))
+}
+
+// The first growth of a list with the shared header: its own header, `count` elements long,
+// and where they go. `count` is not 0.
+fn first_growth(
+    mut l: Lower,
+    home: TypedPlace,
+    layout: ListLayout,
+    count: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    let floor = constant(mut l, LIST_MIN)
+    let (own, data) = if one_block_lists(l) {
+        let room = match const_value(l, count) {
+            Some(n) if n >= LIST_MIN => count,
+            Some(_) => floor,
+            None => {
+                let few = compare(mut l, ir.Lt, types.U64, count, floor)
+                select(mut l, few, floor, count)
+            },
+        }
+        let (own, data) = unwritten_list(mut l, layout, room)
+        store_word(mut l, own, 1, count)
+        (own, data)
+    } else {
+        let own = one(runtime0(mut l, "list_new", 1, true))
+        (own, extend_new(mut l, own, layout, count, LIST_MIN, 8))
+    }
+    rehome(mut l, home, own)
+    (own, data)
+}
+
+// The list at `ptr` with a header of its own.
+fn own_header(mut l: Lower, home: Option[TypedPlace], ptr: ir.ValueId) -> ir.ValueId {
+    let Some(p) = home else {
+        return ptr
+    }
+    let shared = has_empty_header(mut l, ptr)
+    let first = block(mut l, 0)
+    let done = block(mut l, 1)
+    let same = block(mut l, 0)
+    branch(mut l, shared, first, same)
+    l.cur = Some(same)
+    jump1(mut l, done, ptr)
+    l.cur = Some(first)
+    let own = one(runtime0(mut l, "list_new", 1, true))
+    rehome(mut l, p, own)
+    jump1(mut l, done, own)
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
+// `reserve` for a list a program holds: its header after the growth, and the first new element.
+// `count` is not 0.
+fn grow_list(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    count: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    let Some(p) = home else {
+        return (ptr, reserve(mut l, ptr, layout, count))
+    }
+    let shared = has_empty_header(mut l, ptr)
+    let first = block(mut l, 0)
+    let again = block(mut l, 0)
+    let done = block(mut l, 2)
+    branch(mut l, shared, first, again)
+    l.cur = Some(again)
+    let moved = reserve(mut l, ptr, layout, count)
+    jump2(mut l, done, ptr, moved)
+    l.cur = Some(first)
+    let (own, data) = first_growth(mut l, p, layout, count)
+    jump2(mut l, done, own, data)
+    l.cur = Some(done)
+    let out = params_of(l, done)
+    (out[0], out[1])
+}
+
+// `reserve_room` for a list a program holds: its header after the growth, and its length.
+fn grow_room(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    count: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    let Some(p) = home else {
+        return (ptr, reserve_room(mut l, ptr, layout, count))
+    }
+    let n = read_word(mut l, ptr, 1)
+    let shared = has_empty_header(mut l, ptr)
+    let first = block(mut l, 0)
+    let again = block(mut l, 0)
+    let done = block(mut l, 1)
+    branch(mut l, shared, first, again)
+    l.cur = Some(again)
+    let _ = reserve(mut l, ptr, layout, count)
+    store_word(mut l, ptr, 1, n)
+    jump1(mut l, done, ptr)
+    l.cur = Some(first)
+    if const_value(l, count) == None {
+        let some = block(mut l, 0)
+        let none = block(mut l, 0)
+        branch(mut l, count, some, none)
+        l.cur = Some(none)
+        jump1(mut l, done, ptr)
+        l.cur = Some(some)
+    }
+    if const_value(l, count) == Some(0) {
+        jump1(mut l, done, ptr)
+    } else {
+        let (own, _) = first_growth(mut l, p, layout, count)
+        store_word(mut l, own, 1, n)
+        jump1(mut l, done, own)
+    }
+    l.cur = Some(done)
+    (params_of(l, done)[0], n)
+}
+
 // Growth extends the length. Restore it without visiting the uninitialized tail.
 fn reserve_room(
     mut l: Lower,
@@ -112,11 +306,27 @@ fn reserve_room(
 // list_reserve only fails with Capacity, before changing the list.
 fn try_reserve(
     mut l: Lower,
+    home: Option[TypedPlace],
     ptr: ir.ValueId,
     layout: ListLayout,
     count: ir.ValueId,
 ) -> List[ir.ValueId] {
     if l.program.tasks {
+        if option.is_some(home) {
+            let zero = constant(mut l, 0)
+            let some = block(mut l, 0)
+            let none = block(mut l, 0)
+            let done = block(mut l, 3)
+            branch(mut l, count, some, none)
+            l.cur = Some(none)
+            jump(mut l, done, [zero, zero, zero])
+            l.cur = Some(some)
+            let own = own_header(mut l, home, ptr)
+            let tried = try_reserve(mut l, None, own, layout, count)
+            jump(mut l, done, tried)
+            l.cur = Some(done)
+            return params_of(l, done)
+        }
         let stride = constant(mut l, layout.stride)
         let logical = if layout.logical == layout.stride {
             stride
@@ -140,7 +350,7 @@ fn try_reserve(
     let done = block(mut l, 3)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: refused))
-    let n = reserve_room(mut l, ptr, layout, count)
+    let (_, n) = grow_room(mut l, home, ptr, layout, count)
     l.fail = outer
     let zero = constant(mut l, 0)
     jump(mut l, done, [zero, zero, zero])
@@ -185,40 +395,57 @@ fn reserve_one(mut l: Lower, ptr: ir.ValueId, layout: ListLayout) -> ir.ValueId 
 }
 
 // `reserve` of `n` elements that calls the runtime only to grow the list.
-fn reserve_few(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, n: u64) -> ir.ValueId {
+fn reserve_few(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    n: u64,
+) -> ir.ValueId {
     let fits = block(mut l, 0)
-    let grow = block(mut l, 0)
+    let full = block(mut l, 0)
     let done = block(mut l, 1)
     let count = constant(mut l, n)
     let len = read_word(mut l, ptr, 1)
     let cap = read_word(mut l, ptr, 2)
     let room = wrap(mut l, ir.Sub, cap, len)
     let fit = compare(mut l, ir.Le, types.U64, count, room)
-    branch(mut l, fit, fits, grow)
+    branch(mut l, fit, fits, full)
     l.cur = Some(fits)
     let longer = wrap(mut l, ir.Add, len, count)
     store_word(mut l, ptr, 1, longer)
     let spare = element_address(mut l, ptr, len, layout.stride)
     jump1(mut l, done, spare)
-    l.cur = Some(grow)
-    let moved = reserve(mut l, ptr, layout, count)
+    l.cur = Some(full)
+    let (_, moved) = grow_list(mut l, home, ptr, layout, count)
     jump1(mut l, done, moved)
     l.cur = Some(done)
     params_of(l, done)[0]
 }
 
-// Room for one more element, with the length unchanged. Calls the runtime only to grow.
-fn reserve_spare(mut l: Lower, ptr: ir.ValueId, layout: ListLayout, len: ir.ValueId) {
-    let grow = block(mut l, 0)
-    let done = block(mut l, 0)
+// The list with room for one more element and its length unchanged. Calls the runtime only
+// to grow.
+fn reserve_spare(
+    mut l: Lower,
+    home: Option[TypedPlace],
+    ptr: ir.ValueId,
+    layout: ListLayout,
+    len: ir.ValueId,
+) -> ir.ValueId {
+    let fits = block(mut l, 0)
+    let full = block(mut l, 0)
+    let done = block(mut l, 1)
     let cap = read_word(mut l, ptr, 2)
     let fit = compare(mut l, ir.Lt, types.U64, len, cap)
-    branch(mut l, fit, done, grow)
-    l.cur = Some(grow)
+    branch(mut l, fit, fits, full)
+    l.cur = Some(fits)
+    jump1(mut l, done, ptr)
+    l.cur = Some(full)
     let one = constant(mut l, 1)
-    let _ = reserve_room(mut l, ptr, layout, one)
-    jump0(mut l, done)
+    let (own, _) = grow_room(mut l, home, ptr, layout, one)
+    jump1(mut l, done, own)
     l.cur = Some(done)
+    params_of(l, done)[0]
 }
 
 // A value computed at 64 bits that wraps instead of failing.
@@ -243,15 +470,16 @@ fn write_literal(mut l: Lower, ptr: ir.ValueId, data: Bytes) {
     }
 }
 
-// Static string and frozen byte headers lie below the runtime state page.
+// Static string and frozen byte headers lie below the runtime state page. A byte list taken as
+// text can still have the empty header in that page.
 fn fixed_buffer(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
     if fixed_room(l.program) || l.program.addressing == NamedRoom {
-        let edge = static_addr(mut l, check.STATIC_ROOM)
-        return compare(mut l, ir.Lt, types.U64, h, edge)
+        let edge = empty_header(mut l)
+        return compare(mut l, ir.Le, types.U64, h, edge)
     }
     let extent = option.unwrap_or(l.program.component_headers, check.STATIC_ROOM)
     let base = static_addr(mut l, check.STATIC_ROOM - extent)
-    let room = constant(mut l, extent)
+    let room = constant(mut l, extent + (native.EMPTY_LIST - check.STATIC - check.STATIC_ROOM) + 1)
     let zero = constant(mut l, 0)
     let is_zero = compare(mut l, ir.Eq, types.U64, h, zero)
     let off = wrap(mut l, ir.Sub, h, base)
@@ -493,7 +721,7 @@ fn grow_from(
     } else if source_type == types.CHAR {
         push_scalar(mut l, own, from[0], extra)
     } else {
-        append_sized(mut l, own, from[0], packed_list(1), known, disjoint)
+        append_sized(mut l, None, own, from[0], packed_list(1), known, disjoint)
     }
     if room {
         jump0(mut l, finish)
@@ -594,7 +822,7 @@ type Prepared =
     | IntegerBytes(target: u32, field: ir.AddressId)
     | WriteBytes(target: u32, args: List[ir.Arg])
 
-type FormatSink = OwnedText | LentTail(ir.Arg, u32) | ByteBuffer(ir.ValueId)
+type FormatSink = OwnedText | LentTail(ir.Arg, u32) | ByteBuffer(ir.ValueId, Option[TypedPlace])
 
 fn format_values(
     m: source.syntax.Module,
@@ -728,11 +956,11 @@ fn format_values(
     text_copy_work(mut l, total)
     // Reserve only after every field succeeded. A failing writer may leave
     // spare bytes changed, but the old logical length stays published.
-    let (out, first, end) = if let ByteBuffer(ptr) = sink {
-        let start = reserve_room(mut l, ptr, packed_list(1), total)
-        let data = read_word(mut l, ptr, 0)
+    let (out, first, end) = if let ByteBuffer(ptr, home) = sink {
+        let (own, start) = grow_room(mut l, home, ptr, packed_list(1), total)
+        let data = read_word(mut l, own, 0)
         let first = wrap(mut l, ir.Add, data, start)
-        (ptr, first, wrap(mut l, ir.Add, start, total))
+        (own, first, wrap(mut l, ir.Add, start, total))
     } else {
         let fresh = one(call(mut l, ir.Direct(plan.init), [ir.ByValue(total)], 1, true))
         (fresh, read_word(mut l, fresh, 0), total)
@@ -790,13 +1018,20 @@ fn format_values(
     if let Some(id) = undo {
         let written = l.cur
         l.cur = Some(id)
-        let _ = runtime1(mut l, "free_list", out, 0, false)
+        free_owned_list(mut l, out)
         let bad = fail_block(mut l)
         jump0(mut l, bad.id)
         l.cur = written
     }
+    // An empty text adds nothing to a length that is already right.
+    let publish = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, total, publish, done)
+    l.cur = Some(publish)
     store_word(mut l, out, 1, end)
-    if let ByteBuffer(_) = sink {
+    jump0(mut l, done)
+    l.cur = Some(done)
+    if let ByteBuffer(..) = sink {
         return Ok(Some(ir.empty_list()))
     }
     single_result(out)
@@ -811,7 +1046,14 @@ fn tail_storage(mut l: Lower, kind: u8, values: List[ir.ValueId]) {
     if kind == check.PUBLISH_TAIL {
         let fits = compare(mut l, ir.Le, types.U64, at, cap)
         bounds_unless(mut l, fits, dst)
+        // Without capacity the length is 0 and stays so.
+        let publish = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, cap, publish, done)
+        l.cur = Some(publish)
         store_word(mut l, dst, 1, at)
+        jump0(mut l, done)
+        l.cur = Some(done)
         return
     }
     let count = read_word(mut l, values[2], 1)
@@ -930,6 +1172,7 @@ fn emit_overlap_copy(
 
 fn append_sized(
     mut l: Lower,
+    home: Option[TypedPlace],
     ptr: ir.ValueId,
     from: ir.ValueId,
     layout: ListLayout,
@@ -943,20 +1186,20 @@ fn append_sized(
         if layout.stride == 1 {
             let count = constant(mut l, size)
             let fits = block(mut l, 0)
-            let grow = block(mut l, 0)
+            let full = block(mut l, 0)
             let write = block(mut l, 1)
             let len = read_word(mut l, ptr, 1)
             let room = spare_capacity(mut l, ptr, len)
             let fit = compare(mut l, ir.Le, types.U64, count, room)
-            branch(mut l, fit, fits, grow)
+            branch(mut l, fit, fits, full)
             l.cur = Some(fits)
             let longer = wrap(mut l, ir.Add, len, count)
             store_word(mut l, ptr, 1, longer)
             let base = read_word(mut l, ptr, 0)
             let spare = wrap(mut l, ir.Add, base, len)
             jump1(mut l, write, spare)
-            l.cur = Some(grow)
-            let moved = reserve(mut l, ptr, layout, count)
+            l.cur = Some(full)
+            let (_, moved) = grow_list(mut l, home, ptr, layout, count)
             jump1(mut l, write, moved)
             l.cur = Some(write)
             let dst = params_of(l, write)[0]
@@ -973,19 +1216,19 @@ fn append_sized(
     branch(mut l, has, nonempty, done)
     l.cur = Some(nonempty)
     let fits = block(mut l, 0)
-    let grow = block(mut l, 0)
+    let full = block(mut l, 0)
     let write = block(mut l, 1)
     let len = read_word(mut l, ptr, 1)
     let room = spare_capacity(mut l, ptr, len)
     let fit = compare(mut l, ir.Le, types.U64, count, room)
-    branch(mut l, fit, fits, grow)
+    branch(mut l, fit, fits, full)
     l.cur = Some(fits)
     let longer = wrap(mut l, ir.Add, len, count)
     store_word(mut l, ptr, 1, longer)
     let spare = element_address(mut l, ptr, len, layout.stride)
     jump1(mut l, write, spare)
-    l.cur = Some(grow)
-    let moved = reserve(mut l, ptr, layout, count)
+    l.cur = Some(full)
+    let (_, moved) = grow_list(mut l, home, ptr, layout, count)
     jump1(mut l, write, moved)
     l.cur = Some(write)
     let dst = params_of(l, write)[0]
@@ -1047,7 +1290,7 @@ fn append_sized(
 // Append the elements of the list at `from`, its length read before growth and its data
 // after, to the list at `ptr`.
 fn append(mut l: Lower, ptr: ir.ValueId, from: ir.ValueId, layout: ListLayout) {
-    append_sized(mut l, ptr, from, layout, None, false)
+    append_sized(mut l, None, ptr, from, layout, None, false)
 }
 
 // A valid UTF-8 string has exactly one non-continuation byte per scalar.
@@ -2399,6 +2642,26 @@ fn with_capacity(mut l: Lower, layout: ListLayout, n: ir.ValueId) -> ir.ValueId 
 }
 
 fn initial_backing(mut l: Lower, layout: ListLayout, n: ir.ValueId, alignment: u64) -> ir.ValueId {
+    match const_value(l, n) {
+        Some(0) => return empty_header(mut l),
+        Some(_) => return new_backing(mut l, layout, n, alignment),
+        None => {},
+    }
+    let some = block(mut l, 0)
+    let none = block(mut l, 0)
+    let done = block(mut l, 1)
+    branch(mut l, n, some, none)
+    l.cur = Some(some)
+    let own = new_backing(mut l, layout, n, alignment)
+    jump1(mut l, done, own)
+    l.cur = Some(none)
+    let shared = empty_header(mut l)
+    jump1(mut l, done, shared)
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
+fn new_backing(mut l: Lower, layout: ListLayout, n: ir.ValueId, alignment: u64) -> ir.ValueId {
     let ptr = if let Some(whole) = one_block_list(mut l, layout, n, alignment) {
         whole
     } else {

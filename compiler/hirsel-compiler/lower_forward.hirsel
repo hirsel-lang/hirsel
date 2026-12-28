@@ -4678,13 +4678,17 @@ fn shift_slot_groups(mut groups: List[(u32, u32)], elim_ranges: List[(u64, u64)]
 
 // A list push of an element that a call builds. `block` calls it and checks for room, `fits`
 // takes the element past the last one, `grows` reserves one, and `join` starts by storing the
-// `stores` words of the element at `element`. The call returns through the `words` slots from
+// `stores` words of the element at `element`. For a list that may still have the shared header,
+// `grows` branches to `first` or `again`, which meet in `met`: otherwise all are `grows`. The call returns through the `words` slots from
 // `low`, and word `k` of its result is word `offset + k` of the element.
 type PushPlan: plain {
     block: u64,
     call: u64,
     fits: u64,
     grows: u64,
+    first: u64,
+    again: u64,
+    met: u64,
     join: u64,
     low: u64,
     words: u64,
@@ -4740,6 +4744,19 @@ fn const_in(b: ir.Body, from: u64, to: u64, v: u32) -> Option[u64] {
     None
 }
 
+// The value block `t` passes to `next`, where it jumps, as parameter `p`.
+fn passed_as(b: ir.Body, t: u64, next: u64, p: ir.ValueId) -> Option[ir.ValueId] {
+    let ir.Jump(e) = b.blocks[t].term else {
+        return None
+    }
+    for i in 0u64 .. int.widen(b.blocks[next].params.len) {
+        if ir.param(b, next, i) == p {
+            return Some(b.pool[int.widen::[u32, u64](b.edges[int.widen(e.id)].args.start) + i])
+        }
+    }
+    None
+}
+
 fn jump_with(b: ir.Body, t: u64) -> Option[(u64, ir.ValueId)] {
     let ir.Jump(e) = b.blocks[t].term else {
         return None
@@ -4749,6 +4766,34 @@ fn jump_with(b: ir.Body, t: u64) -> Option[(u64, ir.ValueId)] {
         return None
     }
     Some((int.widen(edge.target.id), b.pool[int.widen(edge.args.start)]))
+}
+
+// The blocks a full list grows in, from `grows`: a first growth, a later one, and the block
+// after both with the place of the new element.
+fn growth_arms(b: ir.Body, grows: u64) -> Option[(u64, u64, u64)] {
+    let ir.Branch(yes: y, no: n, ..) = b.blocks[grows].term else {
+        return Some((grows, grows, grows))
+    }
+    for k in int.widen(b.blocks[grows].insts.start) .. ir.end(b.blocks[grows].insts) {
+        if !pure_word(b.insts[k]) {
+            return None
+        }
+    }
+    let (yes, no) = (b.edges[int.widen(y.id)], b.edges[int.widen(n.id)])
+    let first: u64 = int.widen(yes.target.id)
+    let again: u64 = int.widen(no.target.id)
+    let (ir.Jump(e), ir.Jump(g)) = (b.blocks[first].term, b.blocks[again].term) else {
+        return None
+    }
+    let met = b.edges[int.widen(e.id)].target
+    if yes.args.len != 0
+        || no.args.len != 0
+        || first == again
+        || b.edges[int.widen(g.id)].target != met
+        || b.blocks[int.widen(met.id)].insts.len != 0 {
+        return None
+    }
+    Some((first, again, int.widen(met.id)))
 }
 
 fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
@@ -4790,7 +4835,8 @@ fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
     if top + 1 < words {
         return None
     }
-    let grow = b.blocks[grows].insts
+    let (first, again, met) = growth_arms(b, grows)?
+    let grow = b.blocks[again].insts
     if grow.len == 0 {
         return None
     }
@@ -4822,10 +4868,15 @@ fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
     if const_in(b, k + 1, end, count.id) != Some(1) {
         return None
     }
-    let (join, grown) = jump_with(b, grows)?
+    let (join, grown) = jump_with(b, met)?
     let (same, spare) = jump_with(b, fits)?
+    let moved = if met == grows {
+        grown
+    } else {
+        passed_as(b, again, met, grown)?
+    }
     if join != same
-        || b.pool[int.widen(grower.results.start)] != grown
+        || b.pool[int.widen(grower.results.start)] != moved
         || b.blocks[join].params.len != 1 {
         return None
     }
@@ -4934,6 +4985,9 @@ fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
         call: k,
         fits: fits,
         grows: grows,
+        first: first,
+        again: again,
+        met: met,
         join: join,
         low: low,
         words: words,
@@ -5183,7 +5237,13 @@ fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]])
         let plan = plans[q]
         if list.len(preds[plan.fits]) != 1
             || list.len(preds[plan.grows]) != 1
-            || list.len(preds[plan.join]) != 2 {
+            || list.len(preds[plan.join]) != 2
+            || plan.met != plan.grows
+                && (
+                    list.len(preds[plan.first]) != 1
+                        || list.len(preds[plan.again]) != 1
+                        || list.len(preds[plan.met]) != 2
+                ) {
             kept[q] = false
         }
         for s in plan.low .. plan.low + plan.words {
@@ -5235,6 +5295,9 @@ fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]])
                     let plan = plans[q]
                     let inside = t == plan.fits
                         || t == plan.grows
+                        || t == plan.first
+                        || t == plan.again
+                        || t == plan.met
                         || t == plan.block && k > plan.call
                         || t == plan.join && k < start + 2 * plan.stores
                     if !inside {
@@ -5452,6 +5515,7 @@ fn build_pushed_in_place(
             push_part(mut grown, b, b.insts[k], k)
         }
 
+        let mut landed = no_parts()
         let mut room = no_parts()
         for k in plan.call + 1 .. end {
             if early[k - plan.call] {
@@ -5534,8 +5598,8 @@ fn build_pushed_in_place(
                 push_part(mut fast, b, store, k + 1)
             }
             b.addresses[int.widen(a.id)].base = ir.ValueBase(plan.grown)
-            push_part(mut grown, b, b.insts[k], k)
-            push_part(mut grown, b, b.insts[k + 1], k + 1)
+            push_part(mut landed, b, b.insts[k], k)
+            push_part(mut landed, b, b.insts[k + 1], k + 1)
         }
         if let Some(k) = length_place {
             let place = copy_push_inst(mut b, mut names, b.insts[k])
@@ -5547,7 +5611,7 @@ fn build_pushed_in_place(
         if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[plan.block].term {
             b.blocks[plan.block].term = ir.Branch(condition: push_value(names, v), yes: y, no: n)
         }
-        for t in [plan.fits, plan.grows] {
+        for t in [plan.fits, plan.met] {
             if let ir.Jump(e) = b.blocks[t].term {
                 b.edges[int.widen(e.id)].args = ir.Range(start: 0, len: 0)
             }
@@ -5559,6 +5623,12 @@ fn build_pushed_in_place(
         cut[plan.grows] = int.widen(grow.start)
         parts[plan.block] = Some(take room)
         parts[plan.fits] = Some(take fast)
+        if plan.met == plan.grows {
+            list.append(mut grown.insts, landed.insts)
+            list.append(mut grown.origins, landed.origins)
+        } else {
+            parts[plan.met] = Some(take landed)
+        }
         parts[plan.grows] = Some(take grown)
     }
     if !changed {

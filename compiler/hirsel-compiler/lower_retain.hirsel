@@ -239,6 +239,7 @@ fn retain_one_each(
         return None
     }
     let orig_blocks = list.len(b.blocks)
+    let def = made_at(b)
     let mut touched: List[bool] = ir.empty_list()
     ir.fill(mut touched, orig_blocks, false)
     let mut w = ir.empty()
@@ -284,6 +285,7 @@ fn retain_one_each(
             ir.empty_list()
         }
         given_roots(b, s, mut known)
+        made_roots(b, f, s, def, q, mut known)
         let Some(take lists) = retain_candidates(b, f, s, q, u, known) else {
             continue
         }
@@ -299,6 +301,9 @@ fn retain_one_each(
             }
             if !again {
                 if let Some(grows) = retain_fits(b, s, q, x) {
+                    if !keeps_own_header(b, f, s, def, q, x, grows) {
+                        continue
+                    }
                     ptr = x
                     has_reserve = grows
                     break
@@ -511,6 +516,169 @@ fn retain_fits(b: ir.Body, s: Sums, q: Turning, ptr: u64) -> Option[bool] {
     } else {
         None
     }
+}
+
+// Whether each value is made by an instruction, and by which.
+fn made_at(b: ir.Body) -> List[u64] {
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, ir.names(b), PR_NONE)
+    let mut used: List[u64] = ir.empty_list()
+    let mut made: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        ir.clear(mut used)
+        ir.clear(mut made)
+        ir.operands(b, b.insts[k], mut used, mut made)
+        for v in made {
+            def[v] = k
+        }
+    }
+    def
+}
+
+// Adds the lists that joined a header of their own on the way to the loop.
+fn made_roots(b: ir.Body, f: PrFlow, s: Sums, def: List[u64], q: Turning, mut known: List[u64]) {
+    for t in 1u64 .. list.len(b.blocks) {
+        if q.inside[t] {
+            continue
+        }
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let v = ir.param(b, t, i)
+            let x = ir.value_name(v)
+            if x < list.len(s.list) && s.list[x] && !listed_in(known, x) {
+                if made_apart(b, f, def, v, 4) {
+                    ir.push(mut known, x)
+                }
+            }
+        }
+    }
+}
+
+// Whether a length written back after the loop never lands in the header lists share, which
+// nothing may write. A loop that grows the list without asking knew the answer before it.
+fn keeps_own_header(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    def: List[u64],
+    q: Turning,
+    ptr: u64,
+    grows: bool,
+) -> bool {
+    if made_apart(b, f, def, ir.ValueId(id: ir.narrow(ptr)), 4) {
+        return true
+    }
+    if grows {
+        for t in q.blocks {
+            if let ir.Branch(condition: c, ..) = b.blocks[t].term {
+                if let Some(IsShared(v) | NotOwned(v)) = home_test(b, def, c) {
+                    if s.root[v] == ptr {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
+    }
+    writes_length(b, s, q, q.head, ptr)
+}
+
+fn writes_length(b: ir.Body, s: Sums, q: Turning, start: u64, ptr: u64) -> bool {
+    for at in uncond_accessed_words(b, s, q, start, true) {
+        if at.root == ptr && at.offset == 8 && at.width == 8 && at.index == PR_NONE && !at.packed {
+            return true
+        }
+    }
+    false
+}
+
+// Whether the word at `root` may be a list a caller or a record gave, which may be empty.
+fn may_name_list(b: ir.Body, def: List[u64], root: u64) -> bool {
+    if def[root] != PR_NONE {
+        return match b.insts[def[root]] {
+            ir.Read(..) => true,
+            ir.Call(..) => !made_header(b, def[root]),
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => false,
+        }
+    }
+    let params = b.blocks[0].params
+    let mut entry = false
+    for i in int.widen(params.start) .. ir.end(params) {
+        entry = entry || ir.value_name(b.pool[i]) == root
+    }
+    if !entry {
+        return true
+    }
+    // What an entry only reaches through is a record.
+    for inst in view b.insts {
+        if let ir.Store(value: v, ..) = inst && ir.value_name(v) == root {
+            return true
+        }
+    }
+    for row in b.calls {
+        for i in int.widen(row.args.start) .. ir.end(row.args) {
+            if let ir.ByValue(v) = b.args[i] && ir.value_name(v) == root {
+                return true
+            }
+        }
+    }
+    for e in b.edges {
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            if ir.value_name(b.pool[i]) == root {
+                return true
+            }
+        }
+    }
+    for block in b.blocks {
+        if let ir.Return(r) = block.term {
+            for i in int.widen(r.start) .. ir.end(r) {
+                if ir.value_name(b.pool[i]) == root {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Drops the words a loop may only write back into the header lists share.
+fn own_lengths(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    def: List[u64],
+    q: Turning,
+    guard: LoopGuard,
+    take fields: List[RetainField],
+) -> List[RetainField] {
+    let start = if guard.can_guard {
+        guard.body_blk
+    } else {
+        q.head
+    }
+    let mut out: List[RetainField] = ir.empty_list()
+    for x in fields {
+        if x.mutable
+            && x.offset == 8
+            && x.width == 8
+            && !x.packed
+            && x.root < SLOT_ROOTS
+            && local_of(s, field_as_word(x)) == None
+            && may_name_list(b, def, x.root)
+            && !made_apart(b, f, def, ir.ValueId(id: ir.narrow(x.root)), 4)
+            && !writes_length(b, s, q, start, x.root) {
+            continue
+        }
+        ir.push(mut out, x)
+    }
+    out
 }
 
 fn retain_rewrite_fail(mut w: ir.Body, inst: ir.Inst, flush_blk: ir.BlockId) -> ir.Inst {
@@ -2052,7 +2220,13 @@ fn remap_term(mut w: ir.Body, vmap: List[u64], t: u64) {
     w.blocks[t].term = term
 }
 
-fn uncond_accessed_words(b: ir.Body, s: Sums, q: Turning, start_blk: u64) -> List[HeldWord] {
+fn uncond_accessed_words(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    start_blk: u64,
+    stored: bool,
+) -> List[HeldWord] {
     let mut out: List[HeldWord] = ir.empty_list()
     let mut visited: List[bool] = ir.empty_list()
     ir.fill(mut visited, list.len(b.blocks), false)
@@ -2078,11 +2252,11 @@ fn uncond_accessed_words(b: ir.Body, s: Sums, q: Turning, start_blk: u64) -> Lis
                     stopped = true
                     break
                 }
-                ir.Read(result: r, address: a) => {
+                ir.Read(result: r, address: a) => if !stored {
                     if let Some(at) = touched(b, s, a, r) {
                         ir.push(mut out, at)
                     }
-                }
+                },
                 ir.Store(address: a, value: v) => {
                     if let Some(at) = touched(b, s, a, v) {
                         ir.push(mut out, at)
@@ -2379,7 +2553,7 @@ fn collect_retain_fields(
     } else {
         q.head
     }
-    let uncond = uncond_accessed_words(b, s, q, start_blk)
+    let uncond = uncond_accessed_words(b, s, q, start_blk, false)
     let mut cands: List[RetainField] = ir.empty_list()
     let mut index: Map[u64, u64] = map.new()
     let mut indexed = false
@@ -3776,6 +3950,7 @@ fn retain_fields_pass(
             def[ir.value_name(r)] = i
         }
     }
+    let mut makers: List[u64] = ir.empty_list()
     let mut packed_args: List[bool] = ir.empty_list()
     for row in b.calls {
         if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
@@ -3903,7 +4078,14 @@ fn retain_fields_pass(
                 guard,
             )
         }
-        let Some(take fields) = take opt_fields else {
+        let Some(take found) = take opt_fields else {
+            continue
+        }
+        if list.is_empty(makers) {
+            makers = made_at(b)
+        }
+        let fields = own_lengths(b, f, s, makers, q, guard, take found)
+        if list.is_empty(fields) {
             continue
         }
         if !any {

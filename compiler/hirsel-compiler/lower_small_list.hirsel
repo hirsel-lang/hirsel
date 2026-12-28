@@ -166,12 +166,21 @@ fn first_push(
     if g == 0 || f.exc[g] || list.len(f.preds[g]) != 1 {
         return None
     }
-    let t = f.preds[g][0]
+    // A settled test of which header the list has can stand between the two.
+    let mut top = g
+    let mut t = f.preds[g][0]
+    while let ir.Jump(_) = b.blocks[t].term {
+        if t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 {
+            return None
+        }
+        top = t
+        t = f.preds[t][0]
+    }
     let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
         return None
     }
     let fast: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
-    if int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) != g
+    if int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) != top
         || fast == 0
         || fast == g
         || f.exc[fast]
@@ -274,19 +283,25 @@ fn separate_pushes(f: PrFlow, pushes: List[FirstPush]) -> bool {
 // A cleanup edge can keep an otherwise promotable handle in its slot. Require
 // one private writer and no path to a read that misses it, even on failure.
 fn small_handles(b: ir.Body, u: SmallListUses, root: ir.ValueId) -> Option[List[ir.ValueId]] {
-    let uses = small_sites(u, ir.value_name(root))
-    if list.len(uses) != 1 || uses[0] >= list.len(b.insts) {
-        return Some([root])
+    let mut home: Option[(u64, ir.AddressId)] = None
+    for k in small_sites(u, ir.value_name(root)) {
+        if k < list.len(b.insts) {
+            if let ir.Store(address: a, ..) = b.insts[k] {
+                if home != None {
+                    return None
+                }
+                home = Some((k, a))
+            }
+        }
     }
-    let store = uses[0]
-    let ir.Store(address: a, ..) = b.insts[store] else {
+    let Some((store, a)) = home else {
         return Some([root])
     }
     let slot = u.slot[int.widen(a.id)]
     if slot >= list.len(u.private) || !u.private[slot] {
         return None
     }
-    let mut handles: List[ir.ValueId] = []
+    let mut handles: List[ir.ValueId] = [root]
     for k in small_sites(u, ir.names(b) + slot) {
         if k != store {
             let ir.Read(result: r, ..) = b.insts[k] else {
@@ -447,6 +462,8 @@ fn small_plan(
                     }
                 }
                 ir.Place(fail: None, ..) => {}
+                // The home `small_handles` found.
+                ir.Store(..) if ptr == root => {}
                 ir.Const(..)
                     | ir.Literal(..)
                     | ir.Binary(..)
@@ -487,8 +504,8 @@ fn small_slot(id: u64) -> ir.AddressRow {
     )
 }
 
-fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.packed.len != 0 || list.is_empty(b.calls) {
+fn small_plans(b: ir.Body, mut known: Known) -> Option[List[SmallList]] {
+    if list.is_empty(b.calls) {
         return None
     }
     let mut freed = false
@@ -536,6 +553,24 @@ fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             ir.push(mut plans, take plan)
         }
     }
+    Some(take plans)
+}
+
+// The lists `two_word_lists` would keep in two words, by the header each begins with.
+fn small_roots(b: ir.Body, mut known: Known) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = []
+    if let Some(plans) = small_plans(b, mut known) {
+        for plan in view plans {
+            if let ir.Call(call: c) = b.insts[plan.init] {
+                ir.push(mut out, b.pool[int.widen(b.calls[int.widen(c.id)].results.start)])
+            }
+        }
+    }
+    out
+}
+
+fn two_word_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let plans = small_plans(b, mut known)?
     if list.is_empty(plans) {
         return None
     }
@@ -608,4 +643,1743 @@ fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let _ = drop_unused(mut w, flow)
     }
     Some(take w)
+}
+
+// Lists that never grew share one header, and the first growth stores a header of the list's
+// own into its home, the word that names it. Where a loop may be what grows a list, its own
+// header is made on the way in: no turn then changes the home, and what the loop does to the
+// list is known as well as if the list had never shared.
+type Holds: key = Unreached | SharedHeader | OwnHeader | SomeList | Unsure
+
+// What a home holds, and a value known to be the same word.
+type HomeState: key {
+    holds: Holds,
+    value: u64
+}
+
+// A slot, or a word past an entry parameter. Its root is `PR_NONE` for any other place.
+type ListHome: key {
+    root: u64,
+    offset: u64
+}
+
+type HomeTest: key = IsShared(u64) | NotOwned(u64) | HasRoom(u64)
+
+type HomeEffect: key = Misses | Names | Loses
+
+type HomeFacts {
+    s: Sums,
+    def: List[u64],
+    block: List[u64],
+    private: List[bool],
+    // Each address as a home.
+    names: List[ListHome],
+    // The values that point into what lists hold.
+    data: List[bool],
+    // The blocks reached without a failure.
+    normal: List[bool],
+    // The instructions that may change or read a home, by block.
+    acts: List[u64],
+    first: List[u64]
+}
+
+// What touches one home, by block.
+type HomeUses {
+    insts: List[u64],
+    lost: List[bool],
+    first: List[u64]
+}
+
+type HeaderHoist {
+    turn: u64,
+    home: ListHome,
+    entry: Holds,
+    shared: ir.ValueId,
+    fail: u64,
+    origin: ir.Origin
+}
+
+const HOMING_ROUNDS: u64 = 4
+
+const NO_HOME: ListHome = ListHome(root: PR_NONE, offset: 0)
+
+fn runtime_named(b: ir.Body, k: u64, name: String) -> bool {
+    if k == PR_NONE {
+        return false
+    }
+    if let ir.Call(call: c) = b.insts[k] {
+        if let ir.Runtime(r) = b.calls[int.widen(c.id)].callee {
+            return ir.spelled(b, r, name)
+        }
+    }
+    false
+}
+
+fn made_header(b: ir.Body, k: u64) -> bool {
+    if k == PR_NONE {
+        return false
+    }
+    if let ir.Call(call: c) = b.insts[k] {
+        if let ir.Runtime(r) = b.calls[int.widen(c.id)].callee {
+            return makes_list(b, r)
+        }
+    }
+    false
+}
+
+// Whether `v` is the address of the header lists share.
+pkg fn shared_header(b: ir.Body, def: List[u64], v: ir.ValueId) -> bool {
+    let k = def[ir.value_name(v)]
+    if k == PR_NONE {
+        return false
+    }
+    if let ir.Const(bits: x, ..) = b.insts[k] {
+        return x == native.EMPTY_LIST
+    }
+    if let ir.Binary(op: ir.Add, left: l, right: r, ..) = b.insts[k] {
+        let at = Some(native.EMPTY_LIST - check.STATIC)
+        return bits_made(b, def, ir.value_name(r)) == at
+            && runtime_named(b, def[ir.value_name(l)], "static_base")
+            || bits_made(b, def, ir.value_name(l)) == at
+                && runtime_named(b, def[ir.value_name(r)], "static_base")
+    }
+    false
+}
+
+fn mentions_shared(b: ir.Body) -> bool {
+    for inst in view b.insts {
+        if let ir.Const(bits: x, ..) = inst {
+            if x == native.EMPTY_LIST || x == native.EMPTY_LIST - check.STATIC {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn list_home_at(b: ir.Body, s: Sums, def: List[u64], a: ir.AddressId) -> ListHome {
+    let Some(at) = held_at(b, s, a) else {
+        return NO_HOME
+    }
+    if at.index != PR_NONE || at.width != 8 || at.packed {
+        return NO_HOME
+    }
+    if at.root >= SLOT_ROOTS {
+        return ListHome(root: at.root, offset: 0)
+    }
+    if def[at.root] != PR_NONE {
+        let ir.Locate(address: x, ..) = b.insts[def[at.root]] else {
+            return NO_HOME
+        }
+        let row = b.addresses[int.widen(x.id)]
+        let ir.SlotBase(slot) = row.base else {
+            return NO_HOME
+        }
+        let top: u64 = int.widen(slot.id)
+        if row.steps.len != 0
+            || at.offset % 8 != 0
+            || at.offset / 8 > top
+            || top < list.len(b.slot_words) && b.slot_words[top] > 1 {
+            return NO_HOME
+        }
+        return ListHome(root: SLOT_ROOTS + top - at.offset / 8, offset: 0)
+    }
+    let params = b.blocks[0].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        if ir.value_name(b.pool[i]) == at.root {
+            return ListHome(root: at.root, offset: at.offset)
+        }
+    }
+    NO_HOME
+}
+
+// Marks the values that point into the elements of a list, through which no home is reached.
+fn list_data(b: ir.Body, f: PrFlow, s: Sums, def: List[u64]) -> List[bool] {
+    let mut data: List[bool] = []
+    ir.fill(mut data, int.widen(b.values), false)
+    for t in f.order {
+        if t != 0 {
+            for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
+                data[ir.value_name(b.pool[i])] = true
+            }
+        }
+    }
+    let mut again = true
+    while again {
+        again = false
+        for t in f.order {
+            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                match b.insts[k] {
+                    ir.Binary(op: ir.Add, result: r, left: l, ..) => {
+                        data[ir.value_name(r)] = data[ir.value_name(l)]
+                    }
+                    ir.Read(result: r, address: a) => {
+                        if let ir.ValueBase(x) = b.addresses[int.widen(a.id)].base {
+                            let from = ir.value_name(x)
+                            data[
+                                ir.value_name(r)
+                            ] = bare_word(b, from, a) == Some(0)
+                                && (s.list[from] || made_header(b, def[from]))
+                        }
+                    }
+                    ir.Call(call: c) => if runtime_named(b, k, "list_reserve") {
+                        let results = b.calls[int.widen(c.id)].results
+                        for i in int.widen(results.start) .. ir.end(results) {
+                            data[ir.value_name(b.pool[i])] = true
+                        }
+                    },
+                    ir.Const(..)
+                        | ir.Literal(..)
+                        | ir.Binary(..)
+                        | ir.Compare(..)
+                        | ir.Place(..)
+                        | ir.Locate(..)
+                        | ir.Store(..)
+                        | ir.Drop(..)
+                        | ir.Tick(..) => {}
+                }
+            }
+        }
+        for e in 0u64 .. list.len(b.edges) {
+            if f.src[e] == PR_NONE {
+                continue
+            }
+            let edge = b.edges[e]
+            let to: u64 = int.widen(edge.target.id)
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let p = ir.value_name(ir.param(b, to, i))
+                if data[p] && !data[ir.value_name(b.pool[int.widen(edge.args.start) + i])] {
+                    data[p] = false
+                    again = true
+                }
+            }
+        }
+    }
+    data
+}
+
+fn home_facts(b: ir.Body, f: PrFlow) -> Option[HomeFacts] {
+    if !single_words(b) {
+        return None
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let n = list.len(b.blocks)
+    let mut def: List[u64] = []
+    let mut block: List[u64] = []
+    ir.fill(mut def, ir.names(b), PR_NONE)
+    ir.fill(mut block, ir.names(b), PR_NONE)
+    let mut used: List[u64] = []
+    let mut made: List[u64] = []
+    for t in f.order {
+        for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
+            block[ir.value_name(b.pool[i])] = t
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut made)
+            ir.clear(mut used)
+            ir.operands(b, b.insts[k], mut used, mut made)
+            for v in made {
+                def[v] = k
+                block[v] = t
+            }
+        }
+    }
+    let mut slot_of: List[u64] = []
+    let private = pr_candidates(b, mut slot_of)
+    let mut names: List[ListHome] = list.with_capacity(list.len(b.addresses))
+    for i in 0u64 .. list.len(b.addresses) {
+        ir.push(mut names, list_home_at(b, s, def, ir.AddressId(id: ir.narrow(i))))
+    }
+    let mut normal: List[bool] = []
+    ir.fill(mut normal, n, false)
+    let mut pending: List[u64] = [0]
+    while let Some(t) = ir.pop(mut pending) {
+        if normal[t] {
+            continue
+        }
+        normal[t] = true
+        if let ir.Raise(..) = b.blocks[t].term {
+            continue
+        }
+        ir.successors(b, t, mut pending)
+    }
+    let mut acts: List[u64] = []
+    let mut first: List[u64] = []
+    for t in 0u64 .. n {
+        ir.push(mut first, list.len(acts))
+        if !f.reach[t] {
+            continue
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let acting = match b.insts[k] {
+                ir.Store(..) | ir.Drop(..) => true,
+                ir.Read(address: a, ..) => names[int.widen(a.id)] != NO_HOME,
+                ir.Call(call: c) => !s.quiet[int.widen(c.id)],
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Tick(..) => false,
+            }
+            if acting {
+                ir.push(mut acts, k)
+            }
+        }
+    }
+    ir.push(mut first, list.len(acts))
+    let data = list_data(b, f, s, def)
+    Some(HomeFacts(
+        s: take s,
+        def: take def,
+        block: take block,
+        private: take private,
+        names: take names,
+        data: take data,
+        normal: take normal,
+        acts: take acts,
+        first: take first,
+    ))
+}
+
+fn private_home(h: HomeFacts, home: ListHome) -> bool {
+    home.root >= SLOT_ROOTS
+        && home.root - SLOT_ROOTS < list.len(h.private)
+        && h.private[home.root - SLOT_ROOTS]
+}
+
+fn home_effect(b: ir.Body, h: HomeFacts, home: ListHome, k: u64) -> HomeEffect {
+    if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = b.insts[k] {
+        if h.names[int.widen(a.id)] == home {
+            return Names
+        }
+    }
+    if let ir.Read(..) = b.insts[k] {
+        return Misses
+    }
+    if private_home(h, home) {
+        return Misses
+    }
+    let word = HeldWord(
+        root: home.root,
+        index: PR_NONE,
+        offset: home.offset,
+        width: 8,
+        signed: false,
+        packed: false,
+        value: PR_NONE,
+    )
+    if let ir.Store(address: a, ..) = b.insts[k] {
+        let name = h.names[int.widen(a.id)]
+        if name != NO_HOME {
+            if name.root == home.root {
+                let apart = int.wrapping_sub(name.offset, home.offset)
+                if apart >= 8 && int.wrapping_sub(0, apart) >= 8 {
+                    return Misses
+                }
+            } else if name.root >= SLOT_ROOTS && home.root >= SLOT_ROOTS {
+                return Misses
+            }
+        }
+        if let ir.ValueBase(v) = b.addresses[int.widen(a.id)].base && h.data[ir.value_name(v)] {
+            return Misses
+        }
+        if let Some(at) = held_at(b, h.s, a) {
+            let header = own_word(h.s, at)
+                || at.root < SLOT_ROOTS
+                    && at.index == PR_NONE
+                    && at.offset < LIST_BYTES
+                    && made_header(b, h.def[at.root])
+            if header || !may_overlap(h.s, at, word) {
+                return Misses
+            }
+        }
+        return Loses
+    }
+    if let ir.Call(call: c) = b.insts[k] {
+        let row = b.calls[int.widen(c.id)]
+        if let ir.Runtime(r) = row.callee {
+            if makes_list(b, r)
+                || ir.spelled(b, r, "list_reserve")
+                || ir.spelled(b, r, "free_list")
+                || ir.spelled(b, r, "free") {
+                return Misses
+            }
+            if ir.spelled(b, r, "move_bytes") {
+                if let ir.ByValue(to) = b.args[int.widen(row.args.start)] {
+                    if h.data[ir.value_name(to)] {
+                        return Misses
+                    }
+                }
+            }
+        }
+        if !call_modifies_field(b, h.s, int.widen(c.id), word) {
+            return Misses
+        }
+    }
+    Loses
+}
+
+fn home_uses(b: ir.Body, h: HomeFacts, home: ListHome) -> HomeUses {
+    let mut u = HomeUses(insts: [], lost: [], first: [])
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.push(mut u.first, list.len(u.insts))
+        for i in h.first[t] .. h.first[t + 1] {
+            let effect = home_effect(b, h, home, h.acts[i])
+            if effect != Misses {
+                ir.push(mut u.insts, h.acts[i])
+                ir.push(mut u.lost, effect == Loses)
+            }
+        }
+    }
+    ir.push(mut u.first, list.len(u.insts))
+    take u
+}
+
+fn either_holds(x: Holds, y: Holds) -> Holds {
+    if x == y || y == Unreached {
+        x
+    } else if x == Unreached {
+        y
+    } else if x == Unsure || y == Unsure {
+        Unsure
+    } else {
+        SomeList
+    }
+}
+
+fn either_state(x: HomeState, y: HomeState) -> HomeState {
+    if x.holds == Unreached {
+        return y
+    }
+    if y.holds == Unreached {
+        return x
+    }
+    HomeState(
+        holds: either_holds(x.holds, y.holds),
+        value: if x.value == y.value {
+            x.value
+        } else {
+            PR_NONE
+        },
+    )
+}
+
+fn header_kind(b: ir.Body, f: PrFlow, h: HomeFacts, v: ir.ValueId, depth: u64) -> Holds {
+    if shared_header(b, h.def, v) {
+        return SharedHeader
+    }
+    let x = ir.value_name(v)
+    if made_header(b, h.def[x]) {
+        return OwnHeader
+    }
+    let t = h.block[x]
+    if h.def[x] != PR_NONE || depth == 0 || t == PR_NONE || t == 0 {
+        return Unsure
+    }
+    let mut out = Unreached
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        if f.src[e] != PR_NONE && int.widen::[u32, u64](edge.target.id) == t {
+            for i in 0u64 .. int.widen(edge.args.len) {
+                if ir.param(b, t, i) == v {
+                    let arg = b.pool[int.widen(edge.args.start) + i]
+                    out = either_holds(out, header_kind(b, f, h, arg, depth - 1))
+                }
+            }
+        }
+    }
+    out
+}
+
+// Whether `v` is a list with a header of its own, by how it was made or what was asked of it.
+fn made_apart(b: ir.Body, f: PrFlow, def: List[u64], v: ir.ValueId, depth: u64) -> bool {
+    let x = ir.value_name(v)
+    if made_header(b, def[x]) {
+        return true
+    }
+    if def[x] != PR_NONE || depth == 0 {
+        return false
+    }
+    for t in 1u64 .. list.len(b.blocks) {
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            if ir.param(b, t, i) != v {
+                continue
+            }
+            let mut any = false
+            for e in 0u64 .. list.len(b.edges) {
+                let edge = b.edges[e]
+                if f.src[e] == PR_NONE || int.widen::[u32, u64](edge.target.id) != t {
+                    continue
+                }
+                let arg = b.pool[int.widen(edge.args.start) + i]
+                if arg != v
+                    && !told_apart(b, f, def, e, arg)
+                    && !made_apart(b, f, def, arg, depth - 1) {
+                    return false
+                }
+                any = true
+            }
+            return any
+        }
+    }
+    false
+}
+
+// Whether a branch leads to the edge `e` only where `v` isn't the header lists share.
+fn told_apart(b: ir.Body, f: PrFlow, def: List[u64], e: u64, v: ir.ValueId) -> bool {
+    let mut at = e
+    for _ in 0u64 .. 4 {
+        let p = f.src[at]
+        if let ir.Branch(condition: c, no: n, ..) = b.blocks[p].term {
+            if int.widen::[u32, u64](n.id) == at {
+                if let Some(IsShared(x) | NotOwned(x)) = home_test(b, def, c) {
+                    if x == ir.value_name(v) {
+                        return true
+                    }
+                }
+            }
+        }
+        if p == 0 || list.len(f.preds[p]) != 1 {
+            return false
+        }
+        let mut into = PR_NONE
+        for i in 0u64 .. list.len(b.edges) {
+            if f.src[i] == f.preds[p][0] && int.widen::[u32, u64](b.edges[i].target.id) == p {
+                into = i
+            }
+        }
+        if into == PR_NONE {
+            return false
+        }
+        at = into
+    }
+    false
+}
+
+// What a branch on `c` asks about the list it names.
+fn home_test(b: ir.Body, def: List[u64], c: ir.ValueId) -> Option[HomeTest] {
+    let k = def[ir.value_name(c)]
+    if k == PR_NONE {
+        return None
+    }
+    if let ir.Binary(op: ir.BitOr, left: x, right: y, ..) = b.insts[k] {
+        let ends = (def[ir.value_name(x)], def[ir.value_name(y)])
+        if ends.0 == PR_NONE || ends.1 == PR_NONE {
+            return None
+        }
+        if let ir.Compare(op: ir.Eq, left: p, right: zero, ..) = b.insts[ends.0] {
+            if let Some(IsShared(q)) = home_test(b, def, y) {
+                if q == ir.value_name(p) && bits_made(b, def, ir.value_name(zero)) == Some(0) {
+                    return Some(NotOwned(q))
+                }
+            }
+        }
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[k] else {
+        return None
+    }
+    if shared_header(b, def, r) {
+        if op == ir.Eq {
+            return Some(IsShared(ir.value_name(l)))
+        }
+        if op == ir.Le {
+            return Some(NotOwned(ir.value_name(l)))
+        }
+        return None
+    }
+    if op != ir.Le || option.unwrap_or(bits_made(b, def, ir.value_name(l)), 0) == 0 {
+        return None
+    }
+    let room = def[ir.value_name(r)]
+    if room == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Sub, left: cap, right: len, ..) = b.insts[room] else {
+        return None
+    }
+    let ends = (def[ir.value_name(cap)], def[ir.value_name(len)])
+    if ends.0 == PR_NONE || ends.1 == PR_NONE {
+        return None
+    }
+    let ir.Read(address: a, ..) = b.insts[ends.0] else {
+        return None
+    }
+    let ir.Read(address: n, ..) = b.insts[ends.1] else {
+        return None
+    }
+    let ir.ValueBase(p) = b.addresses[int.widen(a.id)].base else {
+        return None
+    }
+    let list = ir.value_name(p)
+    if bare_word(b, list, a) != Some(2) || bare_word(b, list, n) != Some(1) {
+        return None
+    }
+    Some(HasRoom(list))
+}
+
+fn home_verdict(test: HomeTest, st: HomeState) -> Option[bool] {
+    let (v, shared, own) = match test {
+        IsShared(v) | NotOwned(v) => (v, Some(true), Some(false)),
+        HasRoom(v) => (v, Some(false), None),
+    }
+    if v != st.value {
+        None
+    } else if st.holds == SharedHeader {
+        shared
+    } else if st.holds == OwnHeader {
+        own
+    } else {
+        None
+    }
+}
+
+fn home_past(test: Option[HomeTest], st: HomeState, yes: bool) -> HomeState {
+    let Some(asked) = test else {
+        return st
+    }
+    let (v, holds) = match asked {
+        IsShared(v) => (
+            v,
+            if yes {
+                SharedHeader
+            } else {
+                OwnHeader
+            },
+        ),
+        NotOwned(v) => (
+            v,
+            if !yes {
+                OwnHeader
+            } else if st.holds == Unsure {
+                Unsure
+            } else {
+                SharedHeader
+            },
+        ),
+        HasRoom(v) => (
+            v,
+            if yes {
+                OwnHeader
+            } else {
+                st.holds
+            },
+        ),
+    }
+    if v == st.value {
+        HomeState(holds: holds, value: v)
+    } else {
+        st
+    }
+}
+
+fn home_end(
+    b: ir.Body,
+    f: PrFlow,
+    h: HomeFacts,
+    u: HomeUses,
+    t: u64,
+    start: HomeState,
+) -> HomeState {
+    let mut st = start
+    for i in u.first[t] .. u.first[t + 1] {
+        if u.lost[i] {
+            st = HomeState(holds: Unsure, value: PR_NONE)
+        } else if let ir.Read(result: r, ..) = b.insts[u.insts[i]] {
+            st.value = ir.value_name(r)
+        } else if let ir.Store(value: v, ..) = b.insts[u.insts[i]] {
+            if ir.value_name(v) != st.value {
+                st = HomeState(holds: header_kind(b, f, h, v, 4), value: ir.value_name(v))
+            }
+        }
+    }
+    st
+}
+
+// What a home holds at the end of each block.
+fn home_ends(b: ir.Body, f: PrFlow, h: HomeFacts, u: HomeUses) -> List[HomeState] {
+    let n = list.len(b.blocks)
+    let nothing = HomeState(holds: Unreached, value: PR_NONE)
+    let unsure = HomeState(holds: Unsure, value: PR_NONE)
+    let mut starts: List[HomeState] = []
+    let mut ends: List[HomeState] = []
+    ir.fill(mut starts, n, nothing)
+    ir.fill(mut ends, n, nothing)
+    for t in f.order {
+        if t == 0 || f.exc[t] {
+            starts[t] = unsure
+        }
+    }
+    let mut again = true
+    while again {
+        again = false
+        for t in f.order {
+            if starts[t].holds == Unreached {
+                continue
+            }
+            let st = home_end(b, f, h, u, t, starts[t])
+            if ends[t] == st {
+                continue
+            }
+            ends[t] = st
+            again = true
+            if let ir.Branch(condition: c, yes: y, no: x) = b.blocks[t].term {
+                let test = home_test(b, h.def, c)
+                for (e, yes) in [(y, true), (x, false)] {
+                    let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                    if !f.exc[to] {
+                        starts[to] = either_state(starts[to], home_past(test, st, yes))
+                    }
+                }
+            } else {
+                for to in f.succs[t] {
+                    if !f.exc[to] {
+                        starts[to] = either_state(starts[to], st)
+                    }
+                }
+            }
+        }
+    }
+    ends
+}
+
+// The homes a branch asks about, and whether some branch asks which header each holds.
+fn tested_homes(b: ir.Body, f: PrFlow, h: HomeFacts) -> List[(ListHome, bool)] {
+    let mut out: List[(ListHome, bool)] = []
+    for t in f.order {
+        let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+            continue
+        }
+        if !h.normal[t] {
+            continue
+        }
+        let Some(test) = home_test(b, h.def, c) else {
+            continue
+        }
+        let (v, shared) = match test {
+            IsShared(v) => (v, true),
+            NotOwned(v) => (v, false),
+            HasRoom(_) => continue,
+        }
+        if h.def[v] == PR_NONE {
+            continue
+        }
+        let ir.Read(address: a, ..) = b.insts[h.def[v]] else {
+            continue
+        }
+        let home = h.names[int.widen(a.id)]
+        if home == NO_HOME {
+            continue
+        }
+        let mut seen = false
+        for i in 0u64 .. list.len(out) {
+            if out[i].0 == home {
+                seen = true
+                out[i] = (home, out[i].1 || shared)
+            }
+        }
+        if !seen {
+            ir.push(mut out, (home, shared))
+        }
+    }
+    out
+}
+
+// Whether `v` is stored once, into `home`.
+fn begins_only(b: ir.Body, h: HomeFacts, home: ListHome, v: u64) -> bool {
+    let mut stores = 0u64
+    for inst in b.insts {
+        if let ir.Store(address: a, value: x) = inst && ir.value_name(x) == v {
+            if h.names[int.widen(a.id)] != home {
+                return false
+            }
+            stores += 1
+        }
+    }
+    stores == 1
+}
+
+// Whether the store at `k` gives the home it names the header of a first growth.
+fn first_header(b: ir.Body, f: PrFlow, h: HomeFacts, k: u64, t: u64) -> bool {
+    let ir.Store(address: a, value: v) = b.insts[k] else {
+        return false
+    }
+    let home = h.names[int.widen(a.id)]
+    if home == NO_HOME || header_kind(b, f, h, v, 4) != OwnHeader {
+        return false
+    }
+    let mut at = t
+    while at != 0 {
+        if list.len(f.preds[at]) == 1 {
+            let p = f.preds[at][0]
+            if let ir.Branch(condition: c, yes: y, ..) = b.blocks[p].term {
+                if let Some(IsShared(x)) = home_test(b, h.def, c) {
+                    if int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == at
+                        && h.def[x] != PR_NONE {
+                        if let ir.Read(address: from, ..) = b.insts[h.def[x]] {
+                            return h.names[int.widen(from.id)] == home
+                        }
+                        return begins_only(b, h, home, x)
+                    }
+                }
+            }
+        }
+        if f.idom[at] == at || f.idom[at] == PR_NONE {
+            return false
+        }
+        at = f.idom[at]
+    }
+    false
+}
+
+// Whether a value the program chose a variant by decides `c`.
+fn tests_tag(b: ir.Body, h: HomeFacts, home: ListHome, c: ir.ValueId, depth: u64) -> bool {
+    let k = h.def[ir.value_name(c)]
+    if k == PR_NONE {
+        return false
+    }
+    if depth == 0 {
+        return true
+    }
+    match b.insts[k] {
+        ir.Read(address: a, ..) => match held_at(b, h.s, a) {
+            Some(
+                at,
+            ) => at.root == home.root
+                || home.root >= SLOT_ROOTS
+                    && (
+                        at.root >= SLOT_ROOTS || h.block[at.root] == 0 && h.def[at.root] == PR_NONE
+                    ),
+            None => true,
+        },
+        ir.Compare(op: op, ty: ty, left: l, right: r, ..) => {
+            (op == ir.Eq || op == ir.Ne || ty != ir.U64 && ty != ir.I64)
+                && (tests_tag(b, h, home, l, depth - 1) || tests_tag(b, h, home, r, depth - 1))
+        }
+        ir.Binary(op: ir.BitAnd | ir.BitOr | ir.BitXor, left: l, right: r, ..) => {
+            tests_tag(b, h, home, l, depth - 1) || tests_tag(b, h, home, r, depth - 1)
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => false,
+    }
+}
+
+// Whether the home holds a list wherever the loop is entered, not only where a variant that
+// has one was found on the way to `t`.
+fn always_list(b: ir.Body, f: PrFlow, h: HomeFacts, q: Turning, home: ListHome, t: u64) -> bool {
+    let mut at = t
+    while at != q.head {
+        let below = at
+        at = f.idom[at]
+        let on = match b.blocks[at].term {
+            ir.Branch(condition: c, ..) => c,
+            ir.Switch(value: v, ..) => v,
+            ir.Jump(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => continue,
+        }
+        if list.contains(f.succs[at], below) && tests_tag(b, h, home, on, 4) {
+            return false
+        }
+    }
+    true
+}
+
+// The slot an address starts from, or `PR_NONE`.
+fn slot_named(b: ir.Body, a: ir.AddressId) -> u64 {
+    if let ir.SlotBase(s) = b.addresses[int.widen(a.id)].base {
+        int.widen(s.id)
+    } else {
+        PR_NONE
+    }
+}
+
+// Whether a store outside the loop always wrote slot `s` before the head runs, or `None` when
+// no store outside it writes the slot.
+fn stored_before(b: ir.Body, f: PrFlow, q: Turning, s: u64) -> Option[bool] {
+    let mut out: Option[bool] = None
+    for t in f.order {
+        if q.inside[t] {
+            continue
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Store(address: a, ..) = b.insts[k] {
+                if slot_named(b, a) == s {
+                    if pr_dominates(f.idom, t, q.head) {
+                        return Some(true)
+                    }
+                    out = Some(false)
+                }
+            }
+        }
+    }
+    out
+}
+
+// Whether code after the head may read slot `s` before it writes it.
+fn slot_live(b: ir.Body, f: PrFlow, h: HomeFacts, head: u64, s: u64) -> bool {
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    let mut pending: List[u64] = [head]
+    while let Some(t) = ir.pop(mut pending) {
+        if seen[t] || !h.normal[t] {
+            continue
+        }
+        seen[t] = true
+        let mut written = false
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[k] {
+                ir.Store(address: a, ..) if slot_named(b, a) == s => {
+                    written = true
+                    break
+                }
+                ir.Read(address: a, ..) | ir.Locate(address: a, ..) if slot_named(b, a) == s => {
+                    return true
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => {}
+            }
+        }
+        if !written {
+            ir.extend(mut pending, f.succs[t])
+        }
+    }
+    false
+}
+
+// The blocks a failure runs from `start`, each with the step it belongs to: a step is a block
+// that jumps on, or a block that chooses whether another runs before the next step.
+fn cleanup_steps(b: ir.Body, h: HomeFacts, start: u64) -> Option[List[(u64, u64)]] {
+    let mut out: List[(u64, u64)] = []
+    let mut t = start
+    let mut step = 0u64
+    loop {
+        if h.normal[t] || step > list.len(b.blocks) || b.blocks[t].params.len != 0 {
+            return None
+        }
+        ir.push(mut out, (t, step))
+        match b.blocks[t].term {
+            ir.Jump(e) => {
+                t = int.widen(b.edges[int.widen(e.id)].target.id)
+            }
+            ir.Branch(yes: y, no: n, ..) => {
+                let yes: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                let no: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+                let past = jumps_to(b, no)
+                let around = jumps_to(b, yes)
+                if past == yes {
+                    ir.push(mut out, (no, step))
+                    t = yes
+                } else if around == no {
+                    ir.push(mut out, (yes, step))
+                    t = no
+                } else {
+                    return None
+                }
+            }
+            ir.Propagate => return Some(take out),
+            ir.Switch(..) | ir.Raise(..) | ir.Return(..) | ir.Unreachable => return None,
+        }
+        step += 1
+    }
+}
+
+fn jumps_to(b: ir.Body, t: u64) -> u64 {
+    if let ir.Jump(e) = b.blocks[t].term && b.blocks[t].params.len == 0 {
+        int.widen(b.edges[int.widen(e.id)].target.id)
+    } else {
+        PR_NONE
+    }
+}
+
+// Where a failure on the way into the loop continues: the part of the cleanup from `start`
+// that releases what was held before the loop, all of it and nothing else.
+fn entry_cleanup(b: ir.Body, f: PrFlow, h: HomeFacts, q: Turning, start: u64) -> Option[u64] {
+    let steps = cleanup_steps(b, h, start)?
+    let mut inside: List[bool] = []
+    ir.fill(mut inside, list.len(b.blocks), false)
+    for (t, _) in steps {
+        inside[t] = true
+    }
+    // The first step from which every step can run before the loop.
+    let mut from = 0u64
+    let mut uses: List[u64] = []
+    let mut made: List[u64] = []
+    for (t, step) in steps {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(address: a, ..) | ir.Locate(address: a, ..) = b.insts[k] {
+                let s = slot_named(b, a)
+                if s != PR_NONE {
+                    if stored_before(b, f, q, s) != Some(true) {
+                        from = step + 1
+                    }
+                    continue
+                }
+            }
+            ir.clear(mut uses)
+            ir.clear(mut made)
+            ir.operands(b, b.insts[k], mut uses, mut made)
+            for v in uses {
+                let at = h.block[v]
+                if at == PR_NONE
+                    || !inside[at] && !(pr_dominates(f.idom, at, q.head) && at != q.head) {
+                    from = step + 1
+                }
+            }
+        }
+    }
+    let mut kept: List[u64] = []
+    let mut held: List[u64] = []
+    let mut first = PR_NONE
+    for (t, step) in steps {
+        if step >= from && first == PR_NONE {
+            first = t
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(address: a, ..) | ir.Locate(address: a, ..) = b.insts[k] {
+                let s = slot_named(b, a)
+                if s != PR_NONE {
+                    if step >= from {
+                        ir.push(mut kept, s)
+                    } else if stored_before(b, f, q, s) != None {
+                        return None
+                    }
+                }
+            }
+            ir.clear(mut uses)
+            ir.operands(b, b.insts[k], mut uses, mut made)
+            if step >= from {
+                ir.extend(mut held, uses)
+            }
+        }
+    }
+    if first == PR_NONE {
+        return None
+    }
+    // What the loop put into a slot again was moved out of it before.
+    for t in q.blocks {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Store(address: a, ..) = b.insts[k] {
+                let s = slot_named(b, a)
+                if s != PR_NONE && list.contains(kept, s) && !first_header(b, f, h, k, t) {
+                    return None
+                }
+            }
+        }
+    }
+    // What another cleanup releases was moved before the failing step, or is still held here.
+    for t in f.order {
+        if h.normal[t] || inside[t] {
+            continue
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(address: a, ..) | ir.Locate(address: a, ..) = b.insts[k] {
+                let s = slot_named(b, a)
+                if s != PR_NONE
+                    && !list.contains(kept, s)
+                    && stored_before(b, f, q, s) != None
+                    && slot_live(b, f, h, q.head, s) {
+                    return None
+                }
+            }
+            if let ir.Call(call: c) = b.insts[k] {
+                let args = b.calls[int.widen(c.id)].args
+                for i in int.widen(args.start) .. ir.end(args) {
+                    if let ir.ByValue(v) = b.args[i] {
+                        let x = ir.value_name(v)
+                        let at = h.block[x]
+                        if h.normal[at]
+                            && !q.inside[at]
+                            && h.def[x] != PR_NONE
+                            && !list.contains(held, x)
+                            && pr_dominates(f.idom, at, q.head) {
+                            return None
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(first)
+}
+
+// The value a home word is compared with, and the first growth's failure, at the test in `t`.
+fn first_failure(b: ir.Body, t: u64) -> Option[(u64, ir.Origin)] {
+    let ir.Branch(yes: y, ..) = b.blocks[t].term else {
+        return None
+    }
+    let to: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    for k in int.widen(b.blocks[to].insts.start) .. ir.end(b.blocks[to].insts) {
+        if let ir.Call(call: c) = b.insts[k] {
+            if let Some(fail) = b.calls[int.widen(c.id)].fail {
+                return Some((int.widen(fail.id), b.origins[k]))
+            }
+        }
+    }
+    None
+}
+
+// Whether no turn of the loop changes the home but to grow the list the first time.
+fn steady_home(b: ir.Body, f: PrFlow, h: HomeFacts, u: HomeUses, q: Turning) -> bool {
+    for t in q.blocks {
+        for i in u.first[t] .. u.first[t + 1] {
+            if u.lost[i] {
+                return false
+            }
+            if let ir.Store(..) = b.insts[u.insts[i]] {
+                if !first_header(b, f, h, u.insts[i], t) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// What a home holds where the loop is entered.
+fn entry_holds(b: ir.Body, f: PrFlow, h: HomeFacts, ends: List[HomeState], q: Turning) -> Holds {
+    let mut entry = Unreached
+    for e in q.into {
+        let p = f.src[e]
+        let mut st = ends[p]
+        if let ir.Branch(condition: on, yes: y, ..) = b.blocks[p].term {
+            st = home_past(home_test(b, h.def, on), st, int.widen::[u32, u64](y.id) == e)
+        }
+        entry = either_holds(entry, st.holds)
+    }
+    entry
+}
+
+fn header_hoist(
+    b: ir.Body,
+    f: PrFlow,
+    h: HomeFacts,
+    u: HomeUses,
+    ends: List[HomeState],
+    loops: List[Turning],
+    home: ListHome,
+    t: u64,
+) -> Option[HeaderHoist] {
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return None
+    }
+    let ir.Compare(right: shared, ..) = b.insts[h.def[ir.value_name(c)]] else {
+        return None
+    }
+    let (failing, origin) = first_failure(b, t)?
+    for i in 0u64 .. list.len(loops) {
+        let q = view loops[i]
+        if !q.inside[t]
+            || !natural_loop(f, q)
+            || !retain_can_make_preheader(b, q)
+            || !steady_home(b, f, h, u, q) {
+            continue
+        }
+        let entry = entry_holds(b, f, h, ends, q)
+        if entry == Unreached || entry == OwnHeader {
+            continue
+        }
+        if entry == Unsure {
+            if home.root >= SLOT_ROOTS
+                && stored_before(b, f, q, home.root - SLOT_ROOTS) != Some(true) {
+                continue
+            }
+            if !always_list(b, f, h, q, home, t) {
+                continue
+            }
+        }
+        if let Some(fail) = entry_cleanup(b, f, h, q, failing) {
+            return Some(HeaderHoist(
+                turn: i,
+                home: home,
+                entry: entry,
+                shared: shared,
+                fail: fail,
+                origin: origin,
+            ))
+        }
+    }
+    None
+}
+
+fn home_field(home: ListHome) -> RetainField {
+    RetainField(
+        root: home.root,
+        offset: home.offset,
+        width: 8,
+        signed: false,
+        packed: false,
+        mutable: true,
+        reads: 0,
+        stores: 0,
+        non_barrier_ops: 0,
+        has_call_free_op: false,
+        call_barriers: 0,
+        emit_root: home.root,
+    )
+}
+
+// Computes the shared header again, where the value a loop compares with isn't made yet.
+fn shared_again(
+    mut w: ir.Body,
+    def: List[u64],
+    v: ir.ValueId,
+    mut out: List[ir.Inst],
+) -> ir.ValueId {
+    let r = fresh_value(mut w)
+    match w.insts[def[ir.value_name(v)]] {
+        ir.Const(bits: x, ..) => ir.push(mut out, ir.Const(result: r, bits: x)),
+        ir.Binary(op: op, ty: ty, left: x, right: y, ..) => {
+            let l = shared_again(mut w, def, x, mut out)
+            let n = shared_again(mut w, def, y, mut out)
+            ir.push(mut out, ir.Binary(op: op, ty: ty, result: r, left: l, right: n, fail: None))
+        }
+        ir.Call(call: c) => {
+            let callee = w.calls[int.widen(c.id)].callee
+            ir.push(mut out, intrinsic_call(mut w, callee, [], [r]))
+        }
+        ir.Literal(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => {}
+    }
+    r
+}
+
+fn hoist_headers(
+    b: ir.Body,
+    def: List[u64],
+    loops: List[Turning],
+    hoists: List[HeaderHoist],
+    done: List[(u64, bool)],
+) -> ir.Body {
+    let mut to: List[u64] = []
+    let mut insts: List[List[ir.Inst]] = []
+    let mut origins: List[List[ir.Origin]] = []
+    let mut w = retain_begin(b, mut to, mut insts, mut origins)
+    for (t, yes) in done {
+        if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term {
+            w.blocks[t].term = ir.Jump(
+                if yes {
+                    y
+                } else {
+                    n
+                },
+            )
+        }
+    }
+    let mut into: List[List[u64]] = []
+    for q in view loops {
+        ir.push(mut into, clone(q.into))
+    }
+    for x in view hoists {
+        let head = loops[x.turn].head
+        let mut params: List[ir.ValueId] = []
+        for _ in 0u64 .. int.widen(b.blocks[head].params.len) {
+            ir.push(mut params, fresh_value(mut w))
+        }
+        let opening = pk_pool(mut w, params)
+        let enter = fresh_edge(mut w, head, params)
+        let at = list.len(w.blocks)
+        for e in into[x.turn] {
+            w.edges[e].target = ir.BlockId(id: ir.narrow(at))
+        }
+        into[x.turn] = [int.widen(enter.id)]
+        let word = home_field(x.home)
+        let mut own: List[ir.Inst] = []
+        let mut own_at: List[ir.Origin] = []
+        let made = fresh_value(mut w)
+        let callee = intrinsic_name(mut w, "list_new")
+        let call = intrinsic_call(mut w, callee, [], [made])
+        if let ir.Call(call: c) = call {
+            w.calls[int.widen(c.id)].fail = Some(ir.BlockId(id: ir.narrow(x.fail)))
+        }
+        ir.push(mut own, call)
+        ir.push(mut own_at, x.origin)
+        fresh_field_store(mut w, word, ir.value_name(made), mut own, mut own_at, x.origin)
+        if x.entry == SharedHeader {
+            ir.push(
+                mut w.blocks,
+                ir.Block(params: opening, insts: ir.Range(start: 0, len: 0), term: ir.Jump(enter)),
+            )
+            ir.push(mut w.raises, 0)
+            ir.push(mut insts, take own)
+            ir.push(mut origins, take own_at)
+            continue
+        }
+        let mut ask: List[ir.Inst] = []
+        let mut ask_at: List[ir.Origin] = []
+        let held = fresh_field_read(mut w, word, mut ask, mut ask_at, x.origin)
+        let shared = shared_again(mut w, def, x.shared, mut ask)
+        let first = fresh_value(mut w)
+        ir.push(
+            mut ask,
+            ir.Compare(op: ir.Eq, ty: ir.U64, result: first, left: value_of(held), right: shared),
+        )
+        while list.len(ask_at) < list.len(ask) {
+            ir.push(mut ask_at, x.origin)
+        }
+        let yes = fresh_edge(mut w, at + 1, [])
+        let no = fresh_edge(mut w, at + 2, [])
+        let on = fresh_edge(mut w, at + 2, [])
+        let none = ir.Range(start: 0, len: 0)
+        ir.push(
+            mut w.blocks,
+            ir.Block(
+                params: opening,
+                insts: none,
+                term: ir.Branch(condition: first, yes: yes, no: no),
+            ),
+        )
+        ir.push(mut w.blocks, ir.Block(params: none, insts: none, term: ir.Jump(on)))
+        ir.push(mut w.blocks, ir.Block(params: none, insts: none, term: ir.Jump(enter)))
+        for _ in 0u64 .. 3 {
+            ir.push(mut w.raises, 0)
+        }
+        ir.push(mut insts, take ask)
+        ir.push(mut origins, take ask_at)
+        ir.push(mut insts, take own)
+        ir.push(mut origins, take own_at)
+        ir.push(mut insts, [])
+        ir.push(mut origins, [])
+    }
+    retain_finish(mut w, mut to, insts, origins)
+    take w
+}
+
+// Passes on what a block with one way in only passes on.
+fn join_first_growth(mut w: ir.Body) {
+    let mut ways: List[u64] = []
+    ir.fill(mut ways, list.len(w.blocks), 0)
+    let mut out: List[u64] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.clear(mut out)
+        ir.successors(w, t, mut out)
+        for x in out {
+            ways[x] += 1
+        }
+    }
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(w.values))
+    let mut any = false
+    for t in 0u64 .. list.len(w.blocks) {
+        let ir.Jump(e) = w.blocks[t].term else {
+            continue
+        }
+        let edge = w.edges[int.widen(e.id)]
+        let at: u64 = int.widen(edge.target.id)
+        if at == t || ways[at] != 1 || edge.args.len == 0 || w.blocks[at].insts.len != 0 {
+            continue
+        }
+        let ir.Jump(next) = w.blocks[at].term else {
+            continue
+        }
+        for i in 0u64 .. int.widen(edge.args.len) {
+            to[
+                ir.value_name(ir.param(w, at, i))
+            ] = ir.value_name(w.pool[int.widen(edge.args.start) + i])
+        }
+        w.blocks[t].term = ir.Jump(next)
+        w.blocks[at].params.len = 0
+        w.blocks[at].term = ir.Unreachable
+        any = true
+    }
+    if any {
+        let mut gone: List[bool] = []
+        ir.fill(mut gone, list.len(w.insts), false)
+        pr_apply(mut w, to, gone)
+    }
+}
+
+// Skips each block that only goes on to another once its test is settled, so that a growth
+// again follows straight from the test for room.
+fn skip_settled(mut w: ir.Body) {
+    let mut defs: List[u64] = []
+    let uses = word_uses(w, mut defs)
+    let mut ways: List[u64] = []
+    ir.fill(mut ways, list.len(w.blocks), 0)
+    let mut out: List[u64] = []
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.clear(mut out)
+        ir.successors(w, t, mut out)
+        for x in out {
+            ways[x] += 1
+        }
+    }
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.clear(mut out)
+        rw_term_edges(w, t, mut out)
+        for e in out {
+            let at: u64 = int.widen(w.edges[e].target.id)
+            let ir.Jump(next) = w.blocks[at].term else {
+                continue
+            }
+            let to = w.edges[int.widen(next.id)]
+            if ways[at] == 1 && int.widen(to.target.id) != at && keeps_to_itself(w, at, uses) {
+                w.edges[e] = to
+            }
+        }
+    }
+}
+
+// Whether block `t` takes no values, writes nothing and makes only values it alone reads.
+fn keeps_to_itself(b: ir.Body, t: u64, uses: List[u64]) -> bool {
+    let insts = b.blocks[t].insts
+    if b.blocks[t].params.len != 0 || !room_quiet(b, int.widen(insts.start), ir.end(insts)) {
+        return false
+    }
+    let mut used: List[u64] = []
+    let mut made: List[u64] = []
+    for k in int.widen(insts.start) .. ir.end(insts) {
+        ir.operands(b, b.insts[k], mut used, mut made)
+    }
+    for v in made {
+        let mut here = 0u64
+        for x in used {
+            if x == v {
+                here += 1
+            }
+        }
+        if uses[v] != here {
+            return false
+        }
+    }
+    true
+}
+
+// Settles the tests whose answer a home already gives and moves first headers out of loops.
+fn header_round(b: ir.Body, mut known: Known, moving: bool) -> Option[ir.Body] {
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let h = home_facts(b, f)?
+    let homes = tested_homes(b, f, h)
+    if list.is_empty(homes) {
+        return None
+    }
+    let loops = turning_loops(b, f, h.s, false, false)
+    let mut done: List[(u64, bool)] = []
+    let mut hoists: List[HeaderHoist] = []
+    for (home, shared) in homes {
+        let u = home_uses(b, h, home)
+        let ends = home_ends(b, f, h, u)
+        // A loop entered without knowing keeps its tests, or what it settles could be read as
+        // known where it starts.
+        let mut unsettled: List[u64] = []
+        for i in 0u64 .. list.len(loops) {
+            if entry_holds(b, f, h, ends, loops[i]) != OwnHeader
+                && steady_home(b, f, h, u, loops[i]) {
+                ir.push(mut unsettled, i)
+            }
+        }
+        for t in f.order {
+            let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+                continue
+            }
+            if !h.normal[t] || ends[t].value == PR_NONE {
+                continue
+            }
+            let Some(test) = home_test(b, h.def, c) else {
+                continue
+            }
+            if let Some(yes) = home_verdict(test, ends[t]) {
+                let mut settled = true
+                if ends[t].holds == OwnHeader {
+                    for i in unsettled {
+                        settled = settled && !loops[i].inside[t]
+                    }
+                }
+                if settled {
+                    ir.push(mut done, (t, yes))
+                    continue
+                }
+            }
+            if !shared || !moving {
+                continue
+            }
+            if let IsShared(v) = test && v == ends[t].value {
+                if let Some(take x) = header_hoist(b, f, h, u, ends, loops, home, t) {
+                    let mut again = false
+                    for y in view hoists {
+                        again = again || y.turn == x.turn && y.home == home
+                    }
+                    if !again {
+                        ir.push(mut hoists, take x)
+                    }
+                }
+            }
+        }
+    }
+    if list.is_empty(done) && list.is_empty(hoists) {
+        return None
+    }
+    let mut w = hoist_headers(b, h.def, loops, hoists, done)
+    if let Some(take live) = without_unreached(w, mut known) {
+        w = take live
+    }
+    join_first_growth(mut w)
+    skip_settled(mut w)
+    if let Some(take live) = without_unreached(w, mut known) {
+        w = take live
+    }
+    Some(take w)
+}
+
+// The slot lists a body only ever makes empty, each with the instruction that makes it.
+fn slot_lists(b: ir.Body, f: PrFlow, h: HomeFacts) -> List[(ListHome, u64)] {
+    let mut out: List[(ListHome, u64)] = []
+    for (home, _) in tested_homes(b, f, h) {
+        if !private_home(h, home) {
+            continue
+        }
+        let u = home_uses(b, h, home)
+        let mut init = PR_NONE
+        let mut fits = true
+        let mut freed = false
+        for t in f.order {
+            for i in u.first[t] .. u.first[t + 1] {
+                let k = u.insts[i]
+                if let ir.Store(value: v, ..) = b.insts[k] {
+                    if first_header(b, f, h, k, t) {
+                        continue
+                    }
+                    fits = fits
+                        && init == PR_NONE
+                        && shared_header(b, h.def, v)
+                        && begins_only(b, h, home, ir.value_name(v))
+                    init = h.def[ir.value_name(v)]
+                } else if let ir.Read(result: r, ..) = b.insts[k] {
+                    freed = freed || only_freed(b, f, h, t, r)
+                }
+            }
+        }
+        if fits && freed && init != PR_NONE {
+            ir.push(mut out, (home, init))
+        }
+    }
+    out
+}
+
+// Whether the block that reads `v` ends by asking whether to free it, and nothing else reads it.
+fn only_freed(b: ir.Body, f: PrFlow, h: HomeFacts, t: u64, v: ir.ValueId) -> bool {
+    let ir.Branch(condition: c, no: n, ..) = b.blocks[t].term else {
+        return false
+    }
+    if home_test(b, h.def, c) != Some(NotOwned(ir.value_name(v))) {
+        return false
+    }
+    let to: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+    if list.len(f.preds[to]) != 1 || b.blocks[to].insts.len != 1 {
+        return false
+    }
+    let ir.Call(call: c) = b.insts[int.widen(b.blocks[to].insts.start)] else {
+        return false
+    }
+    let row = b.calls[int.widen(c.id)]
+    frees_list(b, row) && row.args.len == 1 && b.args[int.widen(row.args.start)] == ir.ByValue(v)
+}
+
+// The body as if each list of `lists` had a header of its own from the start.
+fn with_headers(b: ir.Body, h: HomeFacts, lists: List[(ListHome, u64)]) -> ir.Body {
+    let mut w = ir.dup(b)
+    for (home, init) in lists {
+        let ir.Const(result: r, ..) | ir.Binary(result: r, ..) = b.insts[init] else {
+            continue
+        }
+        let callee = intrinsic_name(mut w, "list_new")
+        let made = intrinsic_call(mut w, callee, [], [r])
+        w.insts[init] = made
+        for t in 0u64 .. list.len(b.blocks) {
+            let ir.Branch(condition: c, no: n, ..) = b.blocks[t].term else {
+                continue
+            }
+            if h.normal[t] {
+                continue
+            }
+            if let Some(NotOwned(x)) = home_test(b, h.def, c) && h.def[x] != PR_NONE {
+                if let ir.Read(address: a, ..) = b.insts[h.def[x]] {
+                    if h.names[int.widen(a.id)] == home {
+                        // `free_list` also takes the null of a list a failure came before.
+                        w.blocks[t].term = ir.Jump(n)
+                    }
+                }
+            }
+        }
+    }
+    take w
+}
+
+// Clears the comparisons nothing reads once a branch is settled, as each still names its list.
+fn drop_unread_tests(mut w: ir.Body) {
+    let mut uses: List[u64] = []
+    ir.fill(mut uses, ir.names(w), 0)
+    let mut used: List[u64] = []
+    let mut made: List[u64] = []
+    for inst in w.insts {
+        ir.operands(w, inst, mut used, mut made)
+    }
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.terminator_uses(w, t, mut used)
+    }
+    for name in used {
+        uses[name] += 1
+    }
+    let mut k = list.len(w.insts)
+    while k > 0 {
+        k -= 1
+        let inst = w.insts[k]
+        let test = if let ir.Compare(result: r, ..) = inst {
+            Some(r)
+        } else if let ir.Binary(op: ir.BitOr, result: r, fail: None, ..) = inst {
+            Some(r)
+        } else {
+            None
+        }
+        let Some(r) = test else {
+            continue
+        }
+        if uses[ir.value_name(r)] != 0 {
+            continue
+        }
+        ir.clear(mut used)
+        ir.operands(w, inst, mut used, mut made)
+        for name in used {
+            uses[name] -= 1
+        }
+        w.insts[k] = ir.Const(result: r, bits: 0)
+    }
+}
+
+// Keeps in two words each list that grows once at most, though it began with the shared header.
+fn small_shared_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.contains(f.reach, false) {
+        return None
+    }
+    let h = home_facts(b, f)?
+    let lists = slot_lists(b, f, h)
+    if list.is_empty(lists) {
+        return None
+    }
+    let mut tried = header_round(with_headers(b, h, lists), mut known, false)?
+    drop_unread_tests(mut tried)
+    let mut kept: List[(ListHome, u64)] = []
+    for root in small_roots(tried, mut known) {
+        for (home, init) in lists {
+            let ir.Const(result: r, ..) | ir.Binary(result: r, ..) = b.insts[init] else {
+                continue
+            }
+            if r == root {
+                ir.push(mut kept, (home, init))
+            }
+        }
+    }
+    if list.is_empty(kept) {
+        return None
+    }
+    if list.len(kept) == list.len(lists) {
+        return two_word_lists(tried, mut known)
+    }
+    let mut some = header_round(with_headers(b, h, kept), mut known, false)?
+    drop_unread_tests(mut some)
+    if list.len(small_roots(some, mut known)) < list.len(kept) {
+        return None
+    }
+    two_word_lists(some, mut known)
+}
+
+// Settles what a body asks of a list right where a call made its header.
+fn without_made_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let def = room_defs(b)
+    let mut w: Option[ir.Body] = None
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(condition: c, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        let Some(IsShared(v) | NotOwned(v)) = home_test(b, def, c) else {
+            continue
+        }
+        if made_header(b, def[v]) {
+            let mut next = match take w {
+                Some(take x) => take x,
+                None => ir.dup(b),
+            }
+            next.blocks[t].term = ir.Jump(n)
+            w = Some(take next)
+        }
+    }
+    let mut out = (take w)?
+    drop_unread_tests(mut out)
+    if let Some(take live) = without_unreached(out, mut known) {
+        out = take live
+    }
+    Some(take out)
+}
+
+fn own_headers(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if !mentions_shared(b) {
+        return None
+    }
+    let mut cur = match without_made_tests(b, mut known) {
+        Some(take w) => match small_shared_lists(w, mut known) {
+            Some(take x) => Some(take x),
+            None => Some(take w),
+        },
+        None => small_shared_lists(b, mut known),
+    }
+    for _ in 0u64 .. HOMING_ROUNDS {
+        let next = match view cur {
+            Some(w) => header_round(w, mut known, true),
+            None => header_round(b, mut known, true),
+        }
+        let Some(take w) = take next else {
+            break
+        }
+        cur = Some(take w)
+    }
+    take cur
+}
+
+fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.is_empty(b.insts) {
+        return None
+    }
+    let homed = own_headers(b, mut known)
+    let small = match view homed {
+        Some(w) => two_word_lists(w, mut known),
+        None => two_word_lists(b, mut known),
+    }
+    match take small {
+        Some(take w) => Some(take w),
+        None => take homed,
+    }
 }
