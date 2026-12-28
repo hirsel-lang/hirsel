@@ -148,7 +148,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
-| [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses after an edit with the packed-table parser of `hirsel.ai/hgrep` against tree-sitter |
+| [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses with `hirsel.ai/hgrep` against tree-sitter, plus region and packed storage for parsed identifiers |
 | [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
 | [`alloc-stress`](workloads/alloc-stress/README.md) | Allocating, handing over and freeing small blocks on one and four cores, against C and Rust with glibc's allocator |
 | [`archive-compress`](workloads/archive-compress/README.md) | Writing and reading a ustar archive of 10,000 files, and zstd and gzip both ways, against C, libzstd and zlib |
