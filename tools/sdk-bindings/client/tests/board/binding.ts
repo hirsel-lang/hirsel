@@ -58,7 +58,7 @@ export interface Binding {
 export const callerOf = (name: string): Caller => {
   const subject = new Uint8Array(16);
   subject.set(utf8.encode(name).subarray(0, 16));
-  return {issuer: 2, subject};
+  return {issuer: 3, subject};
 };
 
 // One codec object per kind, so handles on equal arguments share one interest (keyed by entry, args, codec).

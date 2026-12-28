@@ -245,7 +245,7 @@ async function bit_pixels() {
 
 async function bearer_binding() {
   const credential = Buffer.from('checkbox-legacy!');
-  const savedCaller = {issuer: 2, subject: Uint8Array.from(Buffer.from('ae90d0b7b8708922145eabaea91780c4', 'hex'))};
+  const savedCaller = {issuer: 3, subject: Uint8Array.from(Buffer.from('ae90d0b7b8708922145eabaea91780c4', 'hex'))};
   const browser = await raw(credential, [], noCalls);
   const native = await raw(null, [], noCalls, 'Bearer ' + credential.toString('hex'));
   for (const peer of [browser, native]) {

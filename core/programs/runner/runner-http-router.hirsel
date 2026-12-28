@@ -573,6 +573,9 @@ fn compile_keyed_operation(
 ) -> Result[HttpOperation, BindCheck] {
     let codec: std.codec.Codec[KeyedEntryRecord] = std.codec.of()
     let record = std.codec.decode(codec, policy.record) ?=> |_| Shape(0u8, 0u8)
+    if !direct_http_binding_compatible(Transact, Some(Recovered), Keyed, record.method) {
+        return Error(Mode)
+    }
     let mut defaults: List[std.codec.SchemaDefault] = list.with_capacity(list.len(record.defaults))
     for item in record.defaults {
         list.push(
@@ -625,6 +628,15 @@ fn add_http_operation[A: send](
 ) -> Result[(), BindError] {
     let failed = scoped fn(take check: BindCheck) -> BindError {
         BindError(op: string.from(saved.binding.op), check: take check)
+    }
+    if saved.binding.mode == Keyed
+        || !direct_http_binding_compatible(
+            entry.described.kind,
+            entry.described.recovery,
+            saved.binding.mode,
+            saved.binding.method,
+        ) {
+        return Error(failed(Mode))
     }
     let query_index = if entry.described.kind == Query || entry.described.kind == Event {
         Some(add_http_query(mut plan.queries, saved.binding.entry, entry) ?=> failed)
@@ -790,7 +802,21 @@ fn http_router_with_policy[A: send](
     }
     for (name, keyed) in registered.keyed {
         let policy = match view keyed.policy {
-            Some(saved) => Some(saved),
+            Some(saved) => {
+                let op_name = result.unwrap(string.from_utf8(clone(name)))
+                let index = find_binding_entry(registered.exported, saved.entry)
+                    ?=> |_| BindError(op: string.from(op_name), check: NoEntry)
+                let entry = view registered.exported[index]
+                if !direct_http_binding_compatible(
+                    entry.described.kind,
+                    entry.described.recovery,
+                    Keyed,
+                    keyed.method,
+                ) {
+                    return Error(BindError(op: take op_name, check: Mode))
+                }
+                Some(saved)
+            },
             None => map.get(retired.policies, name),
         }
         if let Some(saved) = policy {
@@ -1262,22 +1288,26 @@ fn http_generated_handler[A: send](
                 context.guard,
                 context.expires_at_ms,
             )
-            Ok(Reply(
-                http_render_delivery(
-                    req,
-                    binding,
-                    operation.output,
-                    take delivery,
-                    http_reads_store(conn.reads),
-                    retry_s,
-                )?,
-            ))
+            let mut reply = http_render_delivery(
+                req,
+                binding,
+                operation.output,
+                take delivery,
+                http_reads_store(conn.reads),
+                retry_s,
+            )?
+            std.http.guard_read(
+                mut reply,
+                std.stream_watch.copy_guard(context.guard),
+                context.expires_at_ms,
+            )
+            Ok(Reply(take reply))
         },
-        Compute => match http_run_compute(state, reg, binding.entry, payload) {
-            Returned(
-                take data,
-            ) => Ok(Reply(
-                http_json_reply(
+        Compute => {
+            let mut reply = match http_run_compute(state, reg, binding.entry, payload) {
+                Returned(
+                    take data,
+                ) => http_json_reply(
                     binding.ok_status,
                     take data,
                     0u64,
@@ -1286,10 +1316,16 @@ fn http_generated_handler[A: send](
                     false,
                     false,
                 )?,
-            )),
-            Failed(detail) => Ok(Reply(http_fault(detail, false)?)),
-            Refused(take why) => Ok(Reply(http_refusal(take why, retry_s)?)),
-            runner.Abandoned | runner.InDoubt => fail("compute cannot be owed or be in doubt"),
+                Failed(detail) => http_fault(detail, false)?,
+                Refused(take why) => http_refusal(take why, retry_s)?,
+                runner.Abandoned | runner.InDoubt => fail("compute cannot be owed or be in doubt"),
+            }
+            std.http.guard_read(
+                mut reply,
+                std.stream_watch.copy_guard(context.guard),
+                context.expires_at_ms,
+            )
+            Ok(Reply(take reply))
         },
         Query => {
             let query_index = option.unwrap(operation.query)

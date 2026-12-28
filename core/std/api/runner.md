@@ -21,7 +21,7 @@ per-caller grant and no `Arc[G]`. Your application does both:
   alone and needs no bind mint. In both cases the credential comes from the `Authorization`
   value of the WebSocket upgrade or HTTP request. The binding returns
   `Result[BindAnswer[BoundCaller], BindRefusal]`. `Ok(Named(BoundCaller(..)))` names the
-  session's Caller. Issuer 1 gives `ReservedIssuer`. `Ok(Anonymous)` admits a guest under a
+  session's Caller. Issuers 0, 1, and 2 are reserved and give `ReservedIssuer`. `Ok(Anonymous)` admits a guest under a
   fresh anonymous Caller. `Rejected` gives Close 1008 or HTTP 401. `Unavailable` gives
   Close 1013 or HTTP 503 with `Retry-After: 5`.
   A minted wire requires a bind mint at open (`BindNoGrant`). A changing key set can ride in

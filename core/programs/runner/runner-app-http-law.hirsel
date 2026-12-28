@@ -2263,3 +2263,213 @@ fn app_http_managed_with_app_host_caps(
     let _ = task.cancel_join(take upstream_task)
     Ok(())
 }
+
+fn revoke_stream_tx(
+    mut tx: store.Tx,
+    h: SseLawTables,
+    _caller: Caller,
+    take _arg: (),
+) -> Result[u32, ()] {
+    store.put(mut tx, h.unit_rows, 99u32, ()) ?=> |_| ()
+    store.put(mut tx, h.option_rows, 2u32, Some(77u32)) ?=> |_| ()
+    Ok(77u32)
+}
+
+fn revoke_read_compute(take _arg: ()) -> Result[u32, Capacity] {
+    Ok(42u32)
+}
+
+fn revoke_direct_http_place(
+    mut r: Registry[SseLawTables, SseLawTables],
+) -> Result[(), RegisterError] {
+    query(mut r, sse_law_query, sse_law_views(), 65536u64, DEFAULT_STEPS)?
+    transact_recovered(mut r, revoke_stream_tx, 65536u64, DEFAULT_STEPS)?
+    compute(mut r, revoke_read_compute, 65536u64, DEFAULT_STEPS)?
+    let query_key = http_law_key(r.t.exported[0u64])
+    let stream_key = http_law_key(r.t.exported[1u64])
+    let compute_key = http_law_key(r.t.exported[2u64])
+    let subscribe_mode: Mode = Subscribe
+    bind(
+        mut r,
+        HttpBinding(
+            op: "events",
+            method: Get,
+            path: "/events",
+            entry: clone(query_key),
+            fields: list.new(),
+            mode: subscribe_mode,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 1000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )?
+    bind(
+        mut r,
+        HttpBinding(
+            op: "read",
+            method: Get,
+            path: "/read",
+            entry: take query_key,
+            fields: list.new(),
+            mode: Read,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 1000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )?
+    bind(
+        mut r,
+        HttpBinding(
+            op: "revoke",
+            method: Post,
+            path: "/revoke-stream",
+            entry: take stream_key,
+            fields: list.new(),
+            mode: Stream,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 1000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )?
+    bind(
+        mut r,
+        HttpBinding(
+            op: "compute",
+            method: Get,
+            path: "/compute",
+            entry: take compute_key,
+            fields: list.new(),
+            mode: Read,
+            ok_status: 200u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 1000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )
+}
+
+@test
+fn direct_http_release_after_revocation(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mint = Mint(
+        seed: (),
+        mint: unrec_http_watch_mint,
+        mint_bytes: 65536u64,
+        mint_steps: DEFAULT_STEPS,
+    )
+    let revoke_http: PlaceHttp[SseLawTables, SseLawTables, ()] = direct_law_http()
+    let config: PlaceConfig[
+        SseLawTables,
+        SseLawTables,
+        (),
+        (),
+    ] = PlaceConfig(
+        backing: memory_backing(),
+        sizes: store.default_settings(),
+        selection: Current(0u64),
+        place: code.describe(revoke_direct_http_place),
+        n_place: HTTP_LAW_PLACE_BYTES,
+        schema: code.describe(sse_law_schema),
+        session: wire_defaults(262144u64, std.http_origin.native_origin()),
+        max_sessions: 4u64,
+        proxies: list.new(),
+        publisher_bytes: Some(8388608u64),
+        listen: Network(std.net.localhost(0u16)),
+        net: n,
+        tasks,
+        clock: c,
+        random: r,
+        telemetry: trace_sink,
+        stop: Stop(lag_ms: 1u64, grace_ms: 2000u64),
+        wire: Some(watched_wire(unrec_http_watch_bind, unrec_http_watch_live, 65536u64, 65536u64)),
+        grants: Some(Grants(attempt: None, call: None, claim: None, bind: Some(take mint))),
+        triggers: None,
+        idle: None,
+        http: Some(take revoke_http),
+        members: None,
+    )
+    let served = result.unwrap(fixture.start(take config, 5000u64))
+    let addr = app_http_law_addr(served)
+    let before_compute = http_law_exchange(
+        n,
+        c,
+        addr,
+        b"GET /compute HTTP/1.1\r\nHost: a\r\nAuthorization: token\r\nConnection: close\r\n\r\n",
+    )
+    if before_compute.status != 200u16 || before_compute.body != b"42" {
+        fail("direct HTTP Compute did not succeed before revocation")
+    }
+    let mut sse = sse_law_dial(n, c, addr, "/events", false)
+    result.unwrap(std.http_client.finish_request(mut sse, 65536u64))
+    if std.http_client.status(std.http_client.head(sse)) != 200u16 {
+        fail("unrendered direct HTTP SSE did not open before revocation")
+    }
+    let initial = sse_law_event(mut sse)
+    if initial != sse_law_vector(B9_EMPTY, 1u64) {
+        fail("unrendered direct HTTP SSE did not deliver initial snapshot")
+    }
+    let stream = http_law_stream(host.wall_ms(c), 1u32)
+    let revoked_stream = http_law_post(
+        n,
+        c,
+        addr,
+        "/revoke-stream",
+        b"token",
+        stream,
+        0u64,
+        b"",
+        1000u32,
+    )
+    if revoked_stream.status != 401u16 || list.len(revoked_stream.body) != 0u64 {
+        fail("direct HTTP Stream released reply after self-revocation")
+    }
+    let sse_tail = sse_law_body(mut sse)
+    std.http_client.close(take sse)
+    if sse_tail != b"event: expired\ndata: {\"reason\":\"auth_expired\"}\n\n" {
+        fail(
+            "unrendered direct HTTP SSE released data after revocation or missed expired terminal event",
+        )
+    }
+    let anon_read = http_law_exchange(
+        n,
+        c,
+        addr,
+        b"GET /read HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+    )
+    if anon_read.status != 200u16
+        || !option
+            .is_some(string.find(
+            result.unwrap(string.from_utf8(clone(anon_read.body))),
+            0u64,
+            "77",
+        )) {
+        fail("self-revoking Stream transaction did not commit its Store effect")
+    }
+    let after_compute = http_law_exchange(
+        n,
+        c,
+        addr,
+        b"GET /compute HTTP/1.1\r\nHost: a\r\nAuthorization: token\r\nConnection: close\r\n\r\n",
+    )
+    if after_compute.status != 401u16 {
+        fail("direct HTTP Compute did not refuse revoked binding")
+    }
+    app_http_law_end(take served)
+    Ok(())
+}
