@@ -214,6 +214,11 @@ pub fn hot_delivery(take row: Delivery) -> HotDelivery {
     )
 }
 
+type HostWatch {
+    since_ns: u64,
+    seen_ns: u64
+}
+
 pub type Control {
     charge_trace: Option[ChargeTrace],
     placement_input: Option[(reviewed_placement.Intent, reviewed_placement.Observations)],
@@ -229,6 +234,10 @@ pub type Control {
     // What this host's Catalog was last told of the Apps on other hosts, and when.
     apps_told: Option[(u64, List[platform.operator.HeldApp])],
     founder: Option[(u64, u64)],
+    // Boot-clock times. None until the first pump.
+    listening: Option[HostWatch],
+    // Since when this host's own Catalog has not answered.
+    own_silent_ns: Option[u64],
     founder_net: platform.operator.NodeNetCapabilities,
     founder_cores: NodeCoreCapabilities,
     policy: fleet_kernel.move_kernel.Policy,
@@ -269,7 +278,12 @@ pub type Control {
     ticket: u64,
     read_from: u64,
     drain_from: u64,
-    draining: Map[u64, bool],
+    leaving: Map[u64, bool],
+    // Each lost host, with the time at which its Places' refusals are forgotten next.
+    lost: Map[u64, u64],
+    // The lost holder of each Place that is being prepared elsewhere because of it.
+    recovering: Map[u64, u64],
+    births_moving: Map[u64, ()],
     drain_again: Map[u64, bool],
     move_log: List[String],
     drain_waits: Map[u64, DrainWait],
@@ -850,10 +864,13 @@ pub fn control_open(
         ticket: 0,
         read_from: 0,
         drain_from: 0,
-        draining: map.new(),
+        leaving: map.new(),
         drain_again: map.new(),
         move_log: list.new(),
         drain_waits: map.new(),
+        lost: map.new(),
+        recovering: map.new(),
+        births_moving: map.new(),
         scheduler: Scheduler(
             sweep: Sweep(rows: 0, cursor: 0, next_at: 0, out: 0),
             drain: DrainPass(active: false, cursor: 0, again: false),
@@ -872,6 +889,8 @@ pub fn control_open(
         reader_plan_sent: map.new(),
         routes: route_ledger(),
         founder_sample_ns: 0,
+        listening: None,
+        own_silent_ns: None,
         load: map.new(),
         pool_members: map.new(),
         hard_out: map.new(),
@@ -1021,7 +1040,7 @@ pub fn load_place(
     Ok(true)
 }
 
-pub fn control_settle(mut c: Control, hub: host_links.HostLinks) {
+pub fn control_settle(mut c: Control) {
     let mut evict: List[u64] = list.new()
     for (place, active) in c.places {
         let Hot(h) = active else {
@@ -1030,10 +1049,9 @@ pub fn control_settle(mut c: Control, hub: host_links.HostLinks) {
         let Some(hd) = view h.delivery else {
             continue
         }
-        if let Some(m) = host_links.member(hub, h.row.kernel.incumbent_node) {
-            if m.status == Draining {
-                continue
-            }
+        if map.contains(c.leaving, h.row.kernel.incumbent_node)
+            || map.contains(c.births_moving, place) {
+            continue
         }
         if hd.row.outcome == None
             || h.row.head_store == None
@@ -1296,11 +1314,23 @@ pub fn request_move(
     place: u64,
     target: u64,
 ) -> Result[fleet_kernel.move_kernel.Id16, MoveError] waits {
+    start_move(mut c, mut d, mut db, hub, place, target, Asked)
+}
+
+fn start_move(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    target: u64,
+    cause: MoveCause,
+) -> Result[fleet_kernel.move_kernel.Id16, MoveError] waits {
     if let Some(unit) = endpoint_unit(c, db, place)? {
         if let Some(row) = live_place_row(c, db, place)? && row.kernel.incumbent_node == target {
             return Error(Busy)
         }
-        let attempts = request_co_move(mut c, mut d, mut db, hub, unit, target)?
+        let attempts = start_co_move(mut c, mut d, mut db, hub, unit, target, cause)?
         for (moved, attempt) in attempts {
             if moved == place {
                 return Ok(attempt)
@@ -1308,7 +1338,7 @@ pub fn request_move(
         }
         return Error(Busy)
     }
-    let (take row, attempt) = prepare_move(mut c, mut d, mut db, hub, place, target)?
+    let (take row, attempt) = prepare_move(mut c, mut d, mut db, hub, place, target, cause)?
     save(mut c, mut db, place, take row, None)?
     Ok(attempt)
 }
@@ -1370,8 +1400,9 @@ fn prepare_move(
     hub: host_links.HostLinks,
     place: u64,
     target: u64,
+    cause: MoveCause,
 ) -> Result[(PlaceRow, fleet_kernel.move_kernel.Id16), MoveError] waits {
-    let _ = permit_admission(mut c, mut db, hub)?
+    let _ = permit_admission(mut c, mut db, hub, cause)?
     if !load_place(mut c, d, db, place)? {
         return Error(UnknownPlace)
     }
@@ -1407,7 +1438,7 @@ fn prepare_move(
         return Error(TargetFull)
     }
     stage_move_head(mut c, mut row)?
-    let authority = permit_admission(mut c, mut db, hub)?
+    let authority = permit_admission(mut c, mut db, hub, cause)?
     let seen2 = require_fresh_witness(c, hub, target)?
     if !cores_fit(c, target, seen2.cores, platform.operator.dedicated(row.core_allowances)) {
         return Error(CoreAllowance)
@@ -1460,8 +1491,7 @@ fn require_fresh_witness(
     }
     if seen.incarnation != m.incarnation {
         return Error(HostUnhealthy(
-            node,
-            "host witness incarnation \(seen.incarnation:d) != roster \(m.incarnation:d)",
+            node, "host witness incarnation \(seen.incarnation:d) != roster \(m.incarnation:d)",
         ))
     }
     let remaining = int.saturating_sub(WITNESS_NS, seen.sample_age_ns)
@@ -1471,8 +1501,7 @@ fn require_fresh_witness(
         let age_ms = int.saturating_add(seen.sample_age_ns, elapsed_ns) / 1000000u64
         let limit_ms = WITNESS_NS / 1000000u64
         return Error(HostUnhealthy(
-            node,
-            "stale host witness (age \(age_ms:d)ms >= \(limit_ms:d)ms)",
+            node, "stale host witness (age \(age_ms:d)ms >= \(limit_ms:d)ms)",
         ))
     }
     Ok(seen)
@@ -1518,7 +1547,7 @@ fn recovery_target(
 ) -> Result[Option[u64], MoveError] waits {
     let primary = row.kernel.open_permits[0]
     if !permit_refused(c, hub, row, primary) {
-        if reachable(hub, primary.target_node) {
+        if reachable(hub, primary.target_node) && !host_lost(c, hub, primary.target_node) {
             if let Some(m) = host_links.member(hub, primary.target_node) {
                 if host_incarnation(c, m) == Some(primary.target_incarnation) {
                     return Ok(None)
@@ -1646,11 +1675,123 @@ fn permit_refused(
     false
 }
 
+/// Whether an enrolled host has been silent for `host.fleet.host_lost_ms`. Only silence that this
+/// controller could hear counts, so a restart or a stall of the controller starts the wait again.
+fn host_lost(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
+    let Some(m) = host_links.member(hub, node) else {
+        return false
+    }
+    if m.status != Serving && m.status != Draining {
+        return false
+    }
+    let since = if node == c.me {
+        let Some(at) = c.own_silent_ns else {
+            return false
+        }
+        at
+    } else {
+        let Some(watch) = view c.listening else {
+            return false
+        }
+        match host_links.last_heard(hub, node) {
+            Some(at) => std.order.max(at, watch.since_ns),
+            None => watch.since_ns,
+        }
+    }
+    int.saturating_sub(host_links.boot_now(hub), since)
+        >= int.saturating_mul(c.host_limits.host_lost_ms, 1000000)
+}
+
+const REFUSALS_LOST_NS: u64 = 60000000000
+
+/// Notes which hosts are silent, and which nodes the controller has to empty: the draining ones
+/// and the lost ones. Returns whether one of them is new.
+fn watch_hosts(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+) -> Result[bool, MoveError] waits {
+    let now = host_links.boot_now(hub)
+    let since_ns = match view c.listening {
+        Some(
+            watch,
+        ) if int.saturating_sub(now, watch.seen_ns) <= 2 * disruption.TICK => watch.since_ns,
+        None | Some(..) => now,
+    }
+    c.listening = Some(HostWatch(since_ns, seen_ns: now))
+    if option.is_none(d.local_catalog_net) || option.is_some(c.founder) {
+        c.own_silent_ns = None
+    } else if c.own_silent_ns == None {
+        c.own_silent_ns = Some(now)
+    }
+    let mut leaving: Map[u64, bool] = map.new()
+    let mut lost: Map[u64, u64] = map.new()
+    let mut entered = false
+    for m in host_links.member_rows(hub) {
+        if host_lost(c, hub, m.node) {
+            let mut forget_ns = map.get_or(
+                c.lost,
+                m.node,
+                int.saturating_add(now, REFUSALS_LOST_NS),
+            )
+            if now >= forget_ns {
+                // Nobody asks again for a lost host, so a refusal must not end its recovery.
+                forget_refusals(mut c, mut db, m.node)?
+                forget_ns = int.saturating_add(now, REFUSALS_LOST_NS)
+            }
+            map.insert(mut lost, m.node, forget_ns)
+        } else if m.status != Draining {
+            continue
+        }
+        map.insert(mut leaving, m.node, true)
+        entered = entered || !map.contains(c.leaving, m.node)
+    }
+    c.leaving = take leaving
+    c.lost = take lost
+    Ok(entered)
+}
+
+/// A holder that answers again before any Permit was written keeps its Places.
+fn end_recoveries(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+) -> Result[(), MoveError] waits {
+    let mut returned: List[(u64, u64)] = list.new()
+    for (place, node) in c.recovering {
+        if !map.contains(c.lost, node) {
+            list.push(mut returned, (place, node))
+        }
+    }
+    for (place, node) in returned {
+        let stays = match live_place_row(c, db, place)? {
+            Some(
+                row,
+            ) => row.kernel.incumbent_node == node && list.is_empty(row.kernel.open_permits),
+            None => false,
+        }
+        if stays && !holder_answers(c, hub, node) {
+            continue
+        }
+        let _ = map.remove(mut c.recovering, place)
+        if !stays || map.contains(c.leaving, node) {
+            continue
+        }
+        let _ = map.remove(mut c.drain_waits, place)
+        if map.contains(c.prepares, place) && !map.contains(c.upgrades, place) {
+            prepare_drop(mut c, mut db, place)?
+        }
+    }
+    Ok(())
+}
+
 fn holder_answers(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
     let Some(m) = host_links.member(hub, node) else {
         return false
     }
     (m.status == Serving || m.status == Draining)
+        && !host_lost(c, hub, node)
         && (
             node == c.me
                 || (host_links.health(hub, node) == Healthy && host_links.connected(hub, node))
@@ -2415,19 +2556,8 @@ pub fn control_pump_at(
     let probes = observe_disruption(mut c, mut db, hub, true)?
     host_links.send_probes(mut hub, probes)
     let now = host.mono_ns(clock)
-    let mut next_draining: Map[u64, bool] = map.new()
-    let mut entered_drain = false
-    for m in host_links.member_rows(hub) {
-        if m.status == Draining {
-            map.insert(mut next_draining, m.node, true)
-            if !map.contains(c.draining, m.node) {
-                entered_drain = true
-            }
-        }
-    }
     forget_departed_readers(mut c, hub)
-    c.draining = take next_draining
-    if entered_drain {
+    if watch_hosts(mut c, d, mut db, hub)? {
         if c.scheduler.drain.active {
             c.scheduler.drain.again = true
         } else {
@@ -2489,6 +2619,7 @@ pub fn control_pump_at(
         }
     }
     let stamp_now = std.order.max(now, 1u64)
+    end_recoveries(mut c, mut db, hub)?
     prepare_pump(mut c, mut d, mut db, mut hub, clock, now)?
     for place in ordered_hot_places(c, c.read_from) {
         let (
@@ -2532,6 +2663,9 @@ pub fn control_pump_at(
                 }
             }
             continue
+        }
+        if option.is_some(birth_namespace(row)) {
+            map.insert(mut c.births_moving, place, ())
         }
         if sent_at != 0 && now >= sent_at && now - sent_at < RESEND_NS {
             continue

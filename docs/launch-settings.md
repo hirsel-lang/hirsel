@@ -384,6 +384,18 @@ Defaults to 8. The controller remembers this many recent destination refusals pe
 The count starts at 1. The host checks the Place row limit, and the controller checks
 the space left in its Store after the move outbox, history and fixed fields.
 
+<a id="host-fleet-host-lost-ms"></a>
+
+## `host.fleet.host_lost_ms`
+
+Accepts a `u64` in milliseconds from 2000 through 18446744073709. Defaults to 6000 milliseconds.
+
+Sets how long an enrolled host can stay silent before the Fleet controller moves its Places to
+other hosts. A smaller value shortens the outage after a host dies and moves Places on shorter
+interruptions. The Store claim decides who may write, so no value lets two copies write. The
+controller reads this number from its local host when the founder enrolls. A controller without
+a local host, or whose local host does not answer at that moment, uses the default.
+
 <a id="host-fleet-pack-gc"></a>
 
 ## `host.fleet.pack_gc`

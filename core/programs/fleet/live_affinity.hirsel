@@ -591,7 +591,7 @@ fn affinity_recovery_target(
     if list.len(unit) > 1 && !holder_answers(c, hub, source) {
         return lost_unit_target(c, hub, db, unit, source)
     }
-    if reachable(hub, primary.target_node) {
+    if reachable(hub, primary.target_node) && !host_lost(c, hub, primary.target_node) {
         let Some(member) = host_links.member(hub, primary.target_node) else {
             return Ok(None)
         }
@@ -729,7 +729,22 @@ pub fn request_co_move(
     places: List[u64],
     target: u64,
 ) -> Result[List[(u64, fleet_kernel.move_kernel.Id16)], MoveError] waits {
-    let (take rows, take attempts) = prepare_co_move(mut c, mut d, mut db, hub, places, target)?
+    start_co_move(mut c, mut d, mut db, hub, places, target, Asked)
+}
+
+fn start_co_move(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    places: List[u64],
+    target: u64,
+    cause: MoveCause,
+) -> Result[List[(u64, fleet_kernel.move_kernel.Id16)], MoveError] waits {
+    let (
+        take rows,
+        take attempts,
+    ) = prepare_co_move(mut c, mut d, mut db, hub, places, target, cause)?
     commit_places(mut c, mut db, rows)?
     Ok(take attempts)
 }
@@ -810,6 +825,7 @@ fn prepare_co_move(
     hub: host_links.HostLinks,
     places: List[u64],
     target: u64,
+    cause: MoveCause,
 ) -> Result[(List[(u64, PlaceRow)], List[(u64, fleet_kernel.move_kernel.Id16)]), MoveError] waits {
     let mut unique: List[u64] = list.new()
     let mut co_moving: Map[u64, ()] = map.new()
@@ -830,7 +846,7 @@ fn prepare_co_move(
     if list.len(unique) == 0u64 {
         return Error(Busy)
     }
-    let _ = permit_admission(mut c, mut db, hub)?
+    let _ = permit_admission(mut c, mut db, hub, cause)?
     let Some(m) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
     }
@@ -852,7 +868,7 @@ fn prepare_co_move(
         if list.len(row.kernel.open_permits) != 0u64 || row.kernel.incumbent_node == target {
             return Error(Busy)
         }
-        if map.contains(c.upgrades, p) {
+        if map.contains(c.upgrades, p) && !recovering_upgrade(c, hub, row) {
             return Error(UpgradeOpen)
         }
         check_places_move(c, db, hub, row)?
@@ -882,7 +898,7 @@ fn prepare_co_move(
     for i in 0 .. list.len(prepared) {
         stage_move_head(mut c, mut prepared[i].1)?
     }
-    let authority = permit_admission(mut c, mut db, hub)?
+    let authority = permit_admission(mut c, mut db, hub, cause)?
     let Some(m2) = host_links.member(hub, target) else {
         return Error(TargetNotServing)
     }
@@ -1161,6 +1177,14 @@ fn drain_prepared(
         }
         if let Some(open) = map.get(c.upgrades, p) {
             let node = open.order.node
+            if list.len(moving) > 1u64 && host_lost(c, hub, node) {
+                // The Store's head says which release the lost host left.
+                if let Some(known) = release_row(c, db, p)? {
+                    if option.is_some(known.current.activation) {
+                        continue
+                    }
+                }
+            }
             note_drain_wait(mut c, moving, "node \(node) is installing a new release of the App")
             return Ok(false)
         }
@@ -1188,7 +1212,16 @@ fn drain_prepared(
                     Some(row) => row.kernel.incumbent_node,
                     None => target,
                 }
-                note_drain_wait(mut c, moving, "node \(holder) is settling the App's Places")
+                let limit = c.host_limits.host_lost_ms
+                note_drain_wait(
+                    mut c,
+                    moving,
+                    if holder_answers(c, hub, holder) {
+                        "node \(holder) is settling the App's Places"
+                    } else {
+                        "node \(holder) does not answer; the App's Places move when it has been silent for \(limit) ms"
+                    },
+                )
             } else {
                 note_drain_wait(mut c, moving, "preparing on node \(target)")
             }
@@ -1219,6 +1252,38 @@ fn partner_host(
     Ok(None)
 }
 
+/// The App's host, when a move that ended early left this created Place on another one.
+fn app_elsewhere(
+    mut c: Control,
+    db: store.Db,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+) -> Result[Option[u64], MoveError] waits {
+    let place = row.kernel.place_id
+    if !map.contains(c.births_moving, place) {
+        return Ok(None)
+    }
+    let Some(app) = birth_app(c, db, row)? else {
+        let _ = map.remove(mut c.births_moving, place)
+        return Ok(None)
+    }
+    if !list.is_empty(app.kernel.open_permits) {
+        return Ok(None)
+    }
+    let node = app.kernel.incumbent_node
+    if node == row.kernel.incumbent_node {
+        let _ = map.remove(mut c.births_moving, place)
+        return Ok(None)
+    }
+    let Some(seen) = fresh_witness(c, hub, node) else {
+        return Ok(None)
+    }
+    if !reachable(hub, node) || refused_by(refusals_of(row), node, seen.incarnation) {
+        return Ok(None)
+    }
+    Ok(Some(node))
+}
+
 fn drain_start_step(
     mut c: Control,
     mut d: Deliveries,
@@ -1239,8 +1304,14 @@ fn drain_start_step(
         let Some(m) = host_links.member(hub, row.kernel.incumbent_node) else {
             continue
         }
-        if m.status != Draining {
-            continue
+        let lost = host_lost(c, hub, m.node)
+        let partner = if lost || m.status == Draining {
+            None
+        } else {
+            let Some(node) = app_elsewhere(mut c, db, hub, row)? else {
+                continue
+            }
+            Some(node)
         }
         // The App stands for the Places it created, but not for one that an ended move left here.
         if let Some(app) = birth_app(c, db, row)? {
@@ -1248,7 +1319,17 @@ fn drain_start_step(
                 continue
             }
         }
+        let cause: MoveCause = if lost {
+            HolderLost
+        } else {
+            Asked
+        }
         let unit = hard_unit_places(c, db, place)?
+        if lost {
+            for p in unit {
+                map.insert(mut c.recovering, p, m.node)
+            }
+        }
         if let Error(why) = check_places_move(c, db, hub, row) {
             note_drain_start(mut c, unit, m.node, Some(why))?
             continue
@@ -1258,18 +1339,22 @@ fn drain_start_step(
                 continue
             }
             let refusals = unit_refusals(c, db, unit)?
-            let chosen = match partner_host(c, db, hub, unit, m.node)? {
-                Some(node) => Some(node),
-                None => destination_for_unit(
-                    c,
-                    hub,
-                    m.node,
-                    row.room,
-                    list.len(unit),
-                    unit_demand,
-                    cores,
-                    refusals,
-                ),
+            let chosen = if partner != None {
+                partner
+            } else {
+                match partner_host(c, db, hub, unit, m.node)? {
+                    Some(node) => Some(node),
+                    None => destination_for_unit(
+                        c,
+                        hub,
+                        m.node,
+                        row.room,
+                        list.len(unit),
+                        unit_demand,
+                        cores,
+                        refusals,
+                    ),
+                }
             }
             let Some(target) = chosen else {
                 let why = no_host_words(c, hub, m.node, list.len(unit), refusals)
@@ -1282,7 +1367,7 @@ fn drain_start_step(
             if !drain_prepared(mut c, mut db, hub, away, target)? {
                 continue
             }
-            let started = request_co_move(mut c, mut d, mut db, hub, unit, target)
+            let started = start_co_move(mut c, mut d, mut db, hub, unit, target, cause)
             note_drain_start(
                 mut c,
                 away,
@@ -1315,7 +1400,7 @@ fn drain_start_step(
             if !drain_prepared(mut c, mut db, hub, unit, target)? {
                 continue
             }
-            let started = request_move(mut c, mut d, mut db, hub, place, target)
+            let started = start_move(mut c, mut d, mut db, hub, place, target, cause)
             note_drain_start(
                 mut c,
                 unit,

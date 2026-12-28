@@ -589,14 +589,15 @@ move.
 - **Planned moves.** Once the target is ready the controller asks the holder to settle the
   App's Places for that attempt. The holder saves the order, lets cutovers finish and waits
   to start further changes. Calls to running Places continue. The holder uploads its last
-  record and names the attempt in `KeepPlaces`. A drain waits for that answer. A record too
+  record and names the attempt in `KeepPlaces`. A drain waits for that answer while the
+  holder is not lost. A record too
   large to keep or births behind their current template stop a planned move with
   `PlacesTooLarge` or `PlacesBehind`. A signed withdrawal lets the holder resume changes.
 - **Before a Permit.** The controller checks both the newest digest and the list of births
   the target holds or has a Permit for. A change to either starts another Prepare, even when
   the release is unchanged. The earlier ready answer and settlement cannot admit that move.
-  Recovery after loss of the holder uses the last record the controller kept and waits only
-  for the target. Each birth starts with its recorded selection when one exists.
+  Recovery after loss of the holder, with or without a drain, uses the last record the
+  controller kept and waits only for the target. Each birth starts with its recorded selection when one exists.
 - **No Permit before `PrepareReady`.** For a Place with a release row, a move, a co-move of a
   unit and a recovery Permit to a host other than the holder need an open Prepare of the
   current release that this incarnation of the target answered with `PrepareReady`. Without
@@ -917,7 +918,21 @@ can request local founder placement, which also verifies its Catalog attestation
   per Place replaced by a higher generation, and end at the Place's assignment or at the end
   of the incarnation that made them (RUNNER-SPEC §14.12.3). Drain proceeds in phases (close admission, warm/transfer, collect settled receipts)
   against declared disruption budgets. A drain needs nothing from the node it drains:
-  a Place leaves a silent enrolled holder as soon as a destination wins its head.
+  a Place leaves a silent enrolled holder as soon as a destination wins its head. An App with
+  Places leaves it once the holder is lost, because until then the holder may still settle.
+- **Loss of a host.** An enrolled host is lost once the controller has heard nothing from it
+  for [`host.fleet.host_lost_ms`](../launch-settings.md#host-fleet-host-lost-ms), 6 seconds by
+  default. Only silence that this controller process listened to counts: the time starts again
+  when the process starts and after a gap of more than two seconds in its own work. The
+  controller's own host is lost when its Catalog has not answered for that long. The Places of
+  a lost host move without an operator, along the path of a drain: the same choice of
+  destination, the same Prepare and the same Permit, each App together with its created Places.
+  This is recovery, so the correlated-disruption breaker does not stop it. The host stays
+  `Serving` in the roster and is no destination while it is silent. A holder that is heard again
+  before a Permit is written keeps its Places, and the Prepare ends. After a Permit the head
+  decides: a holder that continued its claim first keeps the Place, and otherwise it is refused
+  as `NotHolder` when it returns. A created Place whose old holder won that race follows its App
+  in another move, unless the App's host refused it.
 - **Destination choice.** Each host's Place worker reports to the controller the place
   slots it offers and a count of its durable commits in this incarnation. The report is
   volatile and bound to the link-pinned `(node, incarnation)`. A node is a destination only
@@ -949,7 +964,8 @@ can request local founder placement, which also verifies its Catalog attestation
   with no destination stays on the draining node and the drain stays incomplete.
   A drain does not choose a host whose current incarnation has refused the Place. The refusal
   counts until the Place changes holder, that host restarts, or the operator drains the node
-  again or ends its drain. A Place keeps its latest refusals up to
+  again or ends its drain. While the holder is lost it counts for at most one minute, because
+  nobody may be there to try again. A Place keeps its latest refusals up to
   [`host.fleet.move_refusals`](../launch-settings.md#host-fleet-move-refusals), 8 by default. The reason of a refused move
   is cut to 120 bytes and the reason of a refused Prepare to 512.
 - **New durable placement.** Intersect mandatory sites and approved targets with the
