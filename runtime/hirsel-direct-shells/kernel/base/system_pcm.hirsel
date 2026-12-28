@@ -1,0 +1,226 @@
+// The PCM ring, statistics and sample arithmetic that every audio service shares.
+type SysFloat {
+    x: f32
+}
+
+// SPSC ring cursor padded to a full 64-byte cache line so producer and
+// consumer never share a line.
+type PcmCursor {
+    count: u64,
+    index: u64,
+    pad: Inline[u64, 6],
+}
+
+type PcmOwner {
+    owner: SysOwner,
+    lost: u64,
+    stopped: u64,
+    rt_busy: u64,
+    write_cursor: PcmCursor,
+    read_cursor: PcmCursor,
+    capacity: u64,
+    direction: u64,
+    ring: u64,
+    meta_pad: Inline[u64, 5],
+    stats_seq: u64,
+    stats: Inline[u64, 5],
+}
+
+@private_kernel
+fn pcm_ring_offset() -> u64 noalloc {
+    2048
+}
+
+// Each SPSC cursor is a monotone counter and a separate wrapped frame index.
+// The two writers never share a cursor cache line, even at u64 rollover.
+@private_kernel
+fn pcm_new(plan: u64, kind: u64, direction: u64, capacity: u64) -> u64 noalloc {
+    let p = sys_new(plan, kind, pcm_ring_offset() + capacity * 8)
+    if p != 0 {
+        let pcm = rt.borrow_mut(PcmOwner, p)
+        pcm.capacity = capacity
+        pcm.direction = direction
+        pcm.ring = p + pcm_ring_offset()
+    }
+    p
+}
+
+@private_kernel
+fn pcm_lost(p: u64) noalloc {
+    rt.atomic_store64(p + rt.offset_of(PcmOwner, lost), 1, Release)
+    rt.atomic_store64(p + rt.offset_of(SysOwner, gate), 0, Release)
+}
+
+@private_kernel
+fn pcm_count(p: u64, i: u64, n: u64) noalloc {
+    let counter = p + rt.offset_of(PcmOwner, stats) + i * 8
+    rt.atomic_store64(counter, rt.atomic_load64(counter, Relaxed) + n, Relaxed)
+}
+
+@private_kernel
+fn pcm_copy(dst: u64, src: u64, n: u64, write: bool, silence: bool) noalloc {
+    if silence {
+        rt.zero(dst, n)
+    } else if write {
+        rt.copy(dst, src, n)
+    } else {
+        rt.copy(src, dst, n)
+    }
+}
+
+@private_kernel
+fn pcm_move(p: u64, data: u64, frames: u64, write: bool, silence: bool) -> u64 noalloc {
+    let pcm = rt.borrow(PcmOwner, p)
+    let write_ptr = p + rt.offset_of(PcmOwner, write_cursor)
+    let read_ptr = p + rt.offset_of(PcmOwner, read_cursor)
+    let cursor_ptr = if write {
+        write_ptr
+    } else {
+        read_ptr
+    }
+    let cursor = rt.borrow_mut(PcmCursor, cursor_ptr)
+    let own = rt.atomic_load64(cursor_ptr + rt.offset_of(PcmCursor, count), Relaxed)
+    let cap = pcm.capacity
+    let room = if write {
+        cap - (own - rt.atomic_load64(read_ptr + rt.offset_of(PcmCursor, count), Acquire))
+    } else {
+        rt.atomic_load64(write_ptr + rt.offset_of(PcmCursor, count), Acquire) - own
+    }
+    let n = sys_min(frames, room)
+    let index = cursor.index
+    let ring = pcm.ring
+    let stride = if pcm.direction == 1 {
+        8
+    } else {
+        4
+    }
+    let first = sys_min(n, cap - index)
+    if n != 0 {
+        pcm_copy(ring + index * stride, data, first * stride, write, silence)
+        if n > first {
+            pcm_copy(ring, data + first * stride, (n - first) * stride, write, silence)
+        }
+        cursor.index = if index + n >= cap {
+            index + n - cap
+        } else {
+            index + n
+        }
+        rt.atomic_store64(cursor_ptr + rt.offset_of(PcmCursor, count), own + n, Release)
+    }
+    n
+}
+
+@private_kernel
+fn pcm_transfer(p: u64, row: u64, push: bool) -> u64 noalloc {
+    let pcm = rt.borrow(PcmOwner, p)
+    let stride = if push {
+        8
+    } else {
+        4
+    }
+    let len = rt.load64(row + 8)
+    let mut rc = sys_err(2)
+    if pcm.stopped != 0 {
+        rc = sys_err(1)
+    } else if !sys_loan(row, 1, 0x7fffffff) || (len & (stride - 1)) != 0 {
+        rc = sys_err(3)
+    } else if (pcm.direction == 1) == push
+        && rt.atomic_load64(p + rt.offset_of(PcmOwner, lost), Acquire) == 0 {
+        let frames = if push {
+            len >> 3
+        } else {
+            len >> 2
+        }
+        rc = pcm_move(p, rt.load64(row), frames, push, false)
+        if push {
+            pcm_count(p, 0, frames - rc)
+        } else {
+            pcm_count(p, 3, frames - rc)
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn pcm_snapshot(p: u64, row: u64) -> u64 noalloc {
+    let pcm = rt.borrow(PcmOwner, p)
+    let mut status = sys_err(3)
+    if pcm.stopped != 0 {
+        status = sys_err(1)
+    } else if sys_exact(row, 1, 40) {
+        let out = rt.load64(row)
+        let seq = p + rt.offset_of(PcmOwner, stats_seq)
+        let stats = p + rt.offset_of(PcmOwner, stats)
+        let mut ready = false
+        while !ready {
+            let start = rt.atomic_load64(seq, Acquire)
+            let mut i = 0
+            while i < 40 {
+                rt.store64(out + i, rt.atomic_load64(stats + i, Relaxed))
+                i = i + 8
+            }
+            rt.fence(Acquire)
+            ready = (start & 1) == 0 && start == rt.atomic_load64(seq, Relaxed)
+        }
+        status = rt.atomic_load64(p + rt.offset_of(PcmOwner, lost), Acquire)
+    }
+    status
+}
+
+@private_kernel
+fn pcm_begin(p: u64) -> bool noalloc {
+    let ok = rt.atomic_cas64(p + rt.offset_of(PcmOwner, rt_busy), 0, 1, Acquire) == 0
+    if ok {
+        let seq = rt.atomic_fetch_add64(p + rt.offset_of(PcmOwner, stats_seq), 1, AcqRel)
+    } else {
+        pcm_lost(p)
+    }
+    ok
+}
+
+@private_kernel
+fn pcm_end(p: u64) noalloc {
+    let seq = rt.atomic_fetch_add64(p + rt.offset_of(PcmOwner, stats_seq), 1, Release)
+    rt.atomic_store64(p + rt.offset_of(PcmOwner, rt_busy), 0, Release)
+}
+
+@private_kernel
+fn pcm_render(p: u64, data: u64, n: u64) noalloc {
+    let used = pcm_move(p, data, n, false, false)
+    if used < n {
+        rt.zero(data + used * 8, (n - used) * 8)
+    }
+    pcm_count(p, 1, n - used)
+    pcm_count(p, 4, n)
+}
+
+@private_kernel
+fn hal_float(bits: u64) -> f32 noalloc {
+    let a = rt.stack_alloc(4, 4)
+    rt.store32(a, bits)
+    rt.borrow(SysFloat, a).x
+}
+
+@private_kernel
+fn hal_bits(x: f32) -> u64 noalloc {
+    let a = rt.stack_alloc(4, 4)
+    let v = rt.borrow_mut(SysFloat, a)
+    v.x = x
+    rt.load32(a)
+}
+
+// HAL conversion uses the package's two-sample delay line. Exact unsigned
+// conversion below 2^23 avoids any dependency on compiler conversion helpers.
+@private_kernel
+fn hal_mix(a: u64, b: u64, pos: u64, total: u64) -> u64 noalloc {
+    if pos == 0 {
+        a
+    } else if pos == total {
+        b
+    } else {
+        let x = hal_float(0x4b000000 + pos) - 8388608.0f32
+        let y = hal_float(0x4b000000 + total) - 8388608.0f32
+        let t = x / y
+        hal_bits(hal_float(a) * (1.0f32 - t) + hal_float(b) * t)
+    }
+}

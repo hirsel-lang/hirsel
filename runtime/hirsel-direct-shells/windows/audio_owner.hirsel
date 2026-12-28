@@ -1,0 +1,846 @@
+// The WASAPI session of a Windows program: shared mode, driven by events, 48 kHz f32.
+//
+// Each open stream has one thread. The thread makes, uses and releases every COM object of the
+// stream, in an apartment of its own. The program and the thread share only the ring, the
+// statistics and the four events of `AudioOwner`.
+//
+// Cells of an audio plan, in the order of `wasapi_cells`. Cells 2 to 5 are those of `win32_cells`,
+// because the memory calls go through the plan of the first session, whichever it is.
+//    0 AvSetMmThreadCharacteristicsW   1 AvRevertMmThreadCharacteristics
+//    2 GetProcessHeap              3 HeapAlloc                   4 HeapFree
+//    5 ExitProcess                 6 LoadLibraryExW              7 GetProcAddress
+//    8 MultiByteToWideChar         9 WideCharToMultiByte        10 CreateThread
+//   11 CreateEventW               12 SetEvent                   13 WaitForSingleObject
+//   14 WaitForMultipleObjects     15 CloseHandle                16 CoInitializeEx
+//   17 CoUninitialize             18 CoCreateInstance           19 CoTaskMemFree
+//   20 PropVariantClear
+type AudioOwner {
+    pcm: PcmOwner,
+    endpoint: u64,
+    thread: u64,
+    code: u64,
+    started: u64,
+    // Go, quit, wake and ready. The thread waits for the first two before the stream runs and
+    // for the middle two while it runs.
+    events: Inline[u64, 4],
+}
+
+// What the thread holds. It is on the stack of the thread.
+type AudioStream {
+    client: u64,
+    service: u64,
+    buffer: u64,
+    period: u64,
+    width: u64,
+}
+
+type AudioWriter {
+    at: u64,
+    end: u64,
+    count: u64,
+}
+
+const audio_library: Inline[u64, 3] = [0x74007200760061, 0x6c006c0064002e, 0]
+
+const audio_set_name: Inline[
+    u64,
+    4,
+] = [0x546d4d7465537641, 0x6168436461657268, 0x7369726574636172, 0x5773636974]
+
+const audio_revert_name: Inline[
+    u64,
+    4,
+] = [0x7472657665527641, 0x6461657268546d4d, 0x6574636172616843, 0x73636974736972]
+
+const audio_task: Inline[u64, 3] = [0x20006f00720050, 0x69006400750041, 0x6f]
+
+const audio_class_enumerator: Inline[u64, 2] = [0x467ce52fbcde0395, 0x2e69919257c43d8e]
+
+const audio_iid_enumerator: Inline[u64, 2] = [0x4f359614a95664d2, 0xe61736b68dde46a7]
+
+const audio_iid_client: Inline[u64, 2] = [0x4c32dbfa1cb9ad4c, 0xb203a768f5c278b1]
+
+const audio_iid_client3: Inline[u64, 2] = [0x4cd48e677ed4ee07, 0x42ad87597a2b1a8c]
+
+const audio_iid_render: Inline[u64, 2] = [0x44833146f294acfc, 0xe260c2a7dcadbfa7]
+
+const audio_iid_capture: Inline[u64, 2] = [0x48a0e71ec8adbd64, 0x17d35c395c18dea4]
+
+// PKEY_Device_FriendlyName and PKEY_AudioEngine_DeviceFormat
+const audio_key_name: Inline[u64, 3] = [0x4efddf1ca45c254e, 0xe050a846d1672080, 14]
+
+const audio_key_format: Inline[u64, 3] = [0x4e27082cf19f064d, 0x4c8ebba1826873bc, 0]
+
+// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+const audio_float: Inline[u64, 2] = [0x10000000000003, 0x719b3800aa000080]
+
+@private_kernel
+fn audio_ok(code: u64) -> bool noalloc {
+    (code & 0x80000000) == 0
+}
+
+@private_kernel
+fn audio_no_memory() -> u64 noalloc {
+    0x8007000e
+}
+
+@private_kernel
+fn audio_quantum() -> u64 noalloc {
+    64
+}
+
+// IUnknown::Release, and the pointer is gone.
+@private_kernel
+fn audio_drop(at: u64) noalloc {
+    let object = rt.load64(at)
+    if object != 0 {
+        rt.store64(at, 0)
+        let left = audio_method(object, 2, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+// Call the method in `slot` of a COM object. The result is an HRESULT in the low 32 bits.
+@private_kernel
+fn audio_method(
+    object: u64,
+    slot: u64,
+    a: u64,
+    b: u64,
+    c0: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+) -> u64 noalloc {
+    sys_call(rt.load64(object) + 8 * slot, object, a, b, c0, d, e, f, 0) & 0xffffffff
+}
+
+@private_kernel
+fn audio_free(plan: u64, p: u64) noalloc {
+    if p != 0 {
+        let done = sys_word(plan, 19, p)
+    }
+}
+
+// COINIT_MULTITHREADED. A thread that already has another apartment keeps it.
+@private_kernel
+fn audio_enter(plan: u64) -> bool noalloc {
+    audio_ok(sys_invoke(plan, 16, 0, 0, 0, 0, 0, 0))
+}
+
+@private_kernel
+fn audio_enumerator(plan: u64, out: u64) -> u64 noalloc {
+    // CLSCTX_ALL
+    sys_invoke(
+        plan,
+        18,
+        rt.global(audio_class_enumerator),
+        0,
+        23,
+        rt.global(audio_iid_enumerator),
+        out,
+        0,
+    )
+        & 0xffffffff
+}
+
+@private_kernel
+fn audio_put(w: u64, value: u64) noalloc {
+    let out = rt.borrow_mut(AudioWriter, w)
+    if out.end - out.at >= 4 {
+        rt.store32(out.at, value)
+        out.at = out.at + 4
+    } else {
+        out.end = 0
+        out.at = 0
+    }
+}
+
+// Write UTF-16 text as a length and UTF-8. An unpaired surrogate becomes U+FFFD.
+@private_kernel
+fn audio_put_text(plan: u64, w: u64, text: u64) noalloc {
+    let out = rt.borrow_mut(AudioWriter, w)
+    let start = out.at
+    audio_put(w, 0)
+    if out.at != 0 && text != 0 {
+        let room = sys_min(out.end - out.at, 0x7fffffff)
+        let n = if room == 0 {
+            0
+        } else {
+            sys_call(sys_slot(plan, 9), 65001, 0, text, 0xffffffff, out.at, room, 0, 0) & 0xffffffff
+        }
+        if n == 0 {
+            out.end = 0
+            out.at = 0
+        } else {
+            rt.store32(start, n - 1)
+            out.at = out.at + n - 1
+        }
+    }
+}
+
+// Append one endpoint. An endpoint that disappears between two calls is left out.
+@private_kernel
+fn audio_put_endpoint(plan: u64, w: u64, device: u64, flow: u64, standard: u64) noalloc {
+    let cells = rt.stack_alloc(72, 8)
+    rt.zero(cells, 72)
+    let store = cells + 8
+    let name = cells + 24
+    let format = cells + 48
+    if audio_ok(audio_method(device, 5, cells, 0, 0, 0, 0, 0))
+        && audio_ok(audio_method(device, 4, 0, store, 0, 0, 0, 0)) {
+        let id = rt.load64(cells)
+        let object = rt.load64(store)
+        let named = audio_method(object, 5, rt.global(audio_key_name), name, 0, 0, 0, 0)
+        let shaped = audio_method(object, 5, rt.global(audio_key_format), format, 0, 0, 0, 0)
+        audio_put(w, flow)
+        audio_put(w, rt.u64(standard != 0 && audio_same_text(id, standard)))
+        // VT_BLOB with a WAVEFORMATEX
+        let wave = rt.load64(format + 16)
+        let known = audio_ok(shaped)
+            && rt.load16(format) == 65
+            && rt.load32(format + 8) >= 16
+            && wave != 0
+        audio_put(
+            w,
+            if known {
+                rt.load16(wave + 2)
+            } else {
+                0
+            },
+        )
+        audio_put(
+            w,
+            if known {
+                rt.load32(wave + 4)
+            } else {
+                0
+            },
+        )
+        audio_put_text(plan, w, id)
+        // VT_LPWSTR
+        audio_put_text(
+            plan,
+            w,
+            if audio_ok(named) && rt.load16(name) == 31 {
+                rt.load64(name + 8)
+            } else {
+                0
+            },
+        )
+        let a = sys_word(plan, 20, name)
+        let b = sys_word(plan, 20, format)
+        let out = rt.borrow_mut(AudioWriter, w)
+        out.count = out.count + 1
+    }
+    audio_drop(store)
+    audio_free(plan, rt.load64(cells))
+}
+
+@private_kernel
+fn audio_same_text(a: u64, b: u64) -> bool noalloc {
+    let mut i = 0
+    while rt.load16(a + i) != 0 && rt.load16(a + i) == rt.load16(b + i) {
+        i = i + 2
+    }
+    rt.load16(a + i) == rt.load16(b + i)
+}
+
+@private_kernel
+fn audio_put_flow(plan: u64, w: u64, enumerator: u64, flow: u64) -> u64 noalloc {
+    let cells = rt.stack_alloc(32, 8)
+    rt.zero(cells, 32)
+    let standard = cells + 8
+    // eConsole. Without a default the call fails and no endpoint is marked.
+    if audio_ok(audio_method(enumerator, 4, flow, 0, cells, 0, 0, 0)) {
+        let named = audio_method(rt.load64(cells), 5, standard, 0, 0, 0, 0, 0)
+        audio_drop(cells)
+    }
+    // DEVICE_STATE_ACTIVE
+    let list = cells + 16
+    let count = cells + 24
+    let mut code = audio_method(enumerator, 3, flow, 1, list, 0, 0, 0)
+    if audio_ok(code) {
+        code = audio_method(rt.load64(list), 3, count, 0, 0, 0, 0, 0)
+    }
+    let mut i = 0
+    while audio_ok(code) && i < rt.load32(count) {
+        if audio_ok(audio_method(rt.load64(list), 4, i, cells, 0, 0, 0, 0)) {
+            audio_put_endpoint(plan, w, rt.load64(cells), flow, rt.load64(standard))
+            audio_drop(cells)
+        }
+        i = i + 1
+    }
+    audio_drop(list)
+    audio_free(plan, rt.load64(standard))
+    code
+}
+
+// Write a count, then for each active endpoint its flow (0 plays, 1 records), whether it is the
+// default, its channels, its rate, its identity and its name. The result is the byte count or
+// the HRESULT that failed.
+@private_kernel
+fn audio_endpoints(rows: u64, plan: u64) -> u64 noalloc {
+    audio_plan(plan)
+    let mut code = sys_err(3)
+    if sys_loan(rows, 1, 0x7fffffff) && rt.load64(rows + 8) >= 4 {
+        let start = rt.load64(rows)
+        let cells = rt.stack_alloc(8, 8)
+        rt.store64(cells, 0)
+        let w = rt.stack_alloc(bytes[AudioWriter], 8)
+        let out = rt.borrow_mut(AudioWriter, w)
+        out.at = start
+        out.end = start + rt.load64(rows + 8)
+        out.count = 0
+        audio_put(w, 0)
+        let entered = audio_enter(plan)
+        code = audio_enumerator(plan, cells)
+        let mut flow = 0
+        while audio_ok(code) && flow < 2 {
+            code = audio_put_flow(plan, w, rt.load64(cells), flow)
+            flow = flow + 1
+        }
+        audio_drop(cells)
+        if entered {
+            let left = sys_word(plan, 17, 0)
+        }
+        if audio_ok(code) {
+            // ERROR_INSUFFICIENT_BUFFER
+            code = 0x8007007a
+            if out.at != 0 {
+                rt.store32(start, out.count)
+                code = out.at - start
+            }
+        }
+    }
+    sys_status(code)
+}
+
+// The fixed format: IEEE float, two channels to play and one to record.
+@private_kernel
+fn audio_format(at: u64, channels: u64) noalloc {
+    rt.store32(at, 3 | channels << 16)
+    rt.store32(at + 4, 48000)
+    rt.store32(at + 8, 48000 * 4 * channels)
+    rt.store32(at + 12, 4 * channels | 32 << 16)
+    rt.store32(at + 16, 0)
+}
+
+// The channel count of a mix format this session can fill without conversion, or 0.
+@private_kernel
+fn audio_mix_width(format: u64) -> u64 noalloc {
+    let channels = rt.load16(format + 2)
+    let tag = rt.load16(format)
+    let float = tag == 3
+        || tag == 0xfffe
+            && rt.load16(format + 16) >= 22
+            && sys_same(format + 24, rt.global(audio_float), 16)
+    if float
+        && channels != 0
+        && channels <= 64
+        && rt.load32(format + 4) == 48000
+        && rt.load16(format + 12) == 4 * channels
+        && rt.load16(format + 14) == 32 {
+        channels
+    } else {
+        0
+    }
+}
+
+// Take the smallest period of the engine, through IAudioClient3. This works only when the mix
+// format is already 48 kHz float, because this interface converts nothing.
+@private_kernel
+fn audio_open_fast(plan: u64, device: u64, s: u64) -> u64 noalloc {
+    let stream = rt.borrow_mut(AudioStream, s)
+    let cells = rt.stack_alloc(40, 8)
+    rt.zero(cells, 40)
+    let mut code = audio_method(
+        device,
+        3,
+        rt.global(audio_iid_client3),
+        23,
+        0,
+        s + rt.offset_of(AudioStream, client),
+        0,
+        0,
+    )
+    if audio_ok(code) {
+        let client = stream.client
+        code = audio_method(client, 8, cells, 0, 0, 0, 0, 0)
+        if audio_ok(code) {
+            let format = rt.load64(cells)
+            let width = audio_mix_width(format)
+            // AUDCLNT_E_UNSUPPORTED_FORMAT
+            code = 0x88890008
+            if width != 0 {
+                code = audio_method(
+                    client,
+                    18,
+                    format,
+                    cells + 8,
+                    cells + 12,
+                    cells + 16,
+                    cells + 20,
+                    0,
+                )
+            }
+            if audio_ok(code) {
+                stream.width = width
+                stream.period = rt.load32(cells + 16)
+                // AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                code = audio_method(client, 20, 0x40000, stream.period, format, 0, 0, 0)
+                // AUDCLNT_E_ENGINE_PERIODICITY_LOCKED: another program holds the period.
+                if code == 0x88890028
+                    && audio_ok(audio_method(client, 19, cells + 24, cells + 32, 0, 0, 0, 0)) {
+                    audio_free(plan, rt.load64(cells + 24))
+                    stream.period = rt.load32(cells + 32)
+                    code = audio_method(client, 20, 0x40000, stream.period, format, 0, 0, 0)
+                }
+            }
+            audio_free(plan, format)
+        }
+    }
+    if !audio_ok(code) {
+        audio_drop(s + rt.offset_of(AudioStream, client))
+    }
+    code
+}
+
+// Let the engine convert between the fixed format and the format of the device.
+@private_kernel
+fn audio_open_converted(device: u64, s: u64, channels: u64) -> u64 noalloc {
+    let stream = rt.borrow_mut(AudioStream, s)
+    let cells = rt.stack_alloc(32, 8)
+    let mut code = audio_method(
+        device,
+        3,
+        rt.global(audio_iid_client),
+        23,
+        0,
+        s + rt.offset_of(AudioStream, client),
+        0,
+        0,
+    )
+    if audio_ok(code) {
+        audio_format(cells, channels)
+        // EVENTCALLBACK, AUTOCONVERTPCM and SRC_DEFAULT_QUALITY
+        code = audio_method(stream.client, 3, 0, 0x88040000, 0, 0, cells, 0)
+        if audio_ok(code) {
+            code = audio_method(stream.client, 9, cells + 24, 0, 0, 0, 0, 0)
+            stream.width = channels
+            // A period counts units of 100 ns.
+            stream.period = sys_div(rt.load64(cells + 24) * 48 + 9999, 10000)
+        }
+    }
+    code
+}
+
+@private_kernel
+fn audio_connect(p: u64, s: u64) -> u64 noalloc {
+    let owner = rt.borrow(AudioOwner, p)
+    let plan = owner.pcm.owner.plan
+    let output = owner.pcm.direction == 1
+    let stream = rt.borrow_mut(AudioStream, s)
+    let cells = rt.stack_alloc(24, 8)
+    rt.zero(cells, 24)
+    let mut code = audio_enumerator(plan, cells)
+    if audio_ok(code) {
+        code = audio_method(rt.load64(cells), 5, owner.endpoint, cells + 8, 0, 0, 0, 0)
+    }
+    if audio_ok(code) {
+        let device = rt.load64(cells + 8)
+        code = audio_open_fast(plan, device, s)
+        if !audio_ok(code) {
+            code = audio_open_converted(
+                device,
+                s,
+                if output {
+                    2
+                } else {
+                    1
+                },
+            )
+        }
+    }
+    audio_drop(cells + 8)
+    audio_drop(cells)
+    if audio_ok(code) {
+        code = audio_method(stream.client, 13, owner.events[2], 0, 0, 0, 0, 0)
+    }
+    if audio_ok(code) {
+        code = audio_method(stream.client, 4, cells + 16, 0, 0, 0, 0, 0)
+        stream.buffer = rt.load32(cells + 16)
+    }
+    if audio_ok(code) {
+        code = audio_method(
+            stream.client,
+            14,
+            if output {
+                rt.global(audio_iid_render)
+            } else {
+                rt.global(audio_iid_capture)
+            },
+            s + rt.offset_of(AudioStream, service),
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+    code
+}
+
+// Give the engine `n` frames of the ring. The first two channels of the device are left and
+// right, the others stay silent, and a device with one channel gets the mean.
+@private_kernel
+fn audio_fill(p: u64, data: u64, n: u64, width: u64) noalloc {
+    if width == 2 {
+        pcm_render(p, data, n)
+    } else {
+        let frames = rt.stack_alloc(512, 8)
+        rt.zero(data, n * width * 4)
+        let mut done = 0
+        while done < n {
+            let part = sys_min(n - done, audio_quantum())
+            pcm_render(p, frames, part)
+            let mut i = 0
+            while i < part {
+                let left = rt.load32(frames + 8 * i)
+                let right = rt.load32(frames + 8 * i + 4)
+                let at = data + (done + i) * width * 4
+                if width == 1 {
+                    rt.store32(at, hal_mix(left, right, 1, 2))
+                } else {
+                    rt.store32(at, left)
+                    rt.store32(at + 4, right)
+                }
+                i = i + 1
+            }
+            done = done + part
+        }
+    }
+}
+
+// Keep two periods in the buffer of the device: one that plays and one to spare.
+@private_kernel
+fn audio_play(p: u64, s: u64) -> u64 noalloc {
+    let stream = rt.borrow(AudioStream, s)
+    let cell = rt.stack_alloc(8, 8)
+    rt.store64(cell, 0)
+    let mut code = audio_method(stream.client, 6, cell, 0, 0, 0, 0, 0)
+    let held = rt.load32(cell)
+    let goal = sys_min(stream.period * 2, stream.buffer)
+    if audio_ok(code) && held < goal {
+        let n = goal - held
+        code = audio_method(stream.service, 3, n, cell, 0, 0, 0, 0)
+        if audio_ok(code) {
+            if pcm_begin(p) {
+                audio_fill(p, rt.load64(cell), n, stream.width)
+                pcm_end(p)
+            }
+            code = audio_method(stream.service, 4, n, 0, 0, 0, 0, 0)
+        }
+    }
+    code
+}
+
+// Take `n` frames from the engine. A device with more than one channel gives the mean of the
+// first two. The newest frames are lost when the ring is full.
+@private_kernel
+fn audio_keep(p: u64, data: u64, n: u64, width: u64, silent: bool) noalloc {
+    let samples = rt.stack_alloc(256, 8)
+    let mut done = 0
+    while done < n {
+        let part = sys_min(n - done, audio_quantum())
+        if !silent {
+            let mut i = 0
+            while i < part {
+                let at = data + (done + i) * width * 4
+                let left = rt.load32(at)
+                rt.store32(
+                    samples + 4 * i,
+                    if width == 1 {
+                        left
+                    } else {
+                        hal_mix(left, rt.load32(at + 4), 1, 2)
+                    },
+                )
+                i = i + 1
+            }
+        }
+        pcm_count(p, 2, part - pcm_move(p, samples, part, true, silent))
+        done = done + part
+    }
+    pcm_count(p, 4, n)
+}
+
+@private_kernel
+fn audio_record(p: u64, s: u64) -> u64 noalloc {
+    let stream = rt.borrow(AudioStream, s)
+    let cells = rt.stack_alloc(24, 8)
+    rt.zero(cells, 24)
+    let mut code = 0
+    let mut more = true
+    while more {
+        code = audio_method(stream.service, 5, cells, 0, 0, 0, 0, 0)
+        more = audio_ok(code) && rt.load32(cells) != 0
+        if more {
+            code = audio_method(stream.service, 3, cells + 16, cells, cells + 8, 0, 0, 0)
+            let n = rt.load32(cells)
+            more = audio_ok(code) && n != 0
+            if more {
+                if pcm_begin(p) {
+                    // AUDCLNT_BUFFERFLAGS_SILENT
+                    let silent = (rt.load32(cells + 8) & 2) != 0
+                    audio_keep(p, rt.load64(cells + 16), n, stream.width, silent)
+                    pcm_end(p)
+                }
+                code = audio_method(stream.service, 4, n, 0, 0, 0, 0, 0)
+                more = audio_ok(code)
+            }
+        }
+    }
+    code
+}
+
+@private_kernel
+fn audio_step(p: u64, s: u64) -> u64 noalloc {
+    if rt.borrow(PcmOwner, p).direction == 1 {
+        audio_play(p, s)
+    } else {
+        audio_record(p, s)
+    }
+}
+
+// Wait for one of two events from `first`. The result is its index, or 258 after `limit` ms.
+@private_kernel
+fn audio_wait(p: u64, first: u64, limit: u64) -> u64 noalloc {
+    let events = p + rt.offset_of(AudioOwner, events) + 8 * first
+    sys_invoke(rt.borrow(SysOwner, p).plan, 14, 2, events, 0, limit, 0, 0) & 0xffffffff
+}
+
+@private_kernel
+fn audio_ready(p: u64, code: u64) noalloc {
+    let owner = rt.borrow_mut(AudioOwner, p)
+    owner.code = code
+    let set = sys_word(owner.pcm.owner.plan, 12, owner.events[3])
+}
+
+// A device that goes away sends no more events, so the wait has a limit and the next call to
+// the client reports the loss.
+@private_kernel
+fn audio_run(p: u64, s: u64) noalloc {
+    let client = rt.borrow(AudioStream, s).client
+    let mut code = 0
+    if rt.borrow(PcmOwner, p).direction == 1 {
+        code = audio_play(p, s)
+    }
+    if audio_ok(code) {
+        code = audio_method(client, 10, 0, 0, 0, 0, 0, 0)
+    }
+    let running = audio_ok(code)
+    audio_ready(p, code)
+    while audio_ok(code) && audio_wait(p, 1, 200) != 0 {
+        code = audio_step(p, s)
+    }
+    if !audio_ok(code) {
+        pcm_lost(p)
+    }
+    if running {
+        let halted = audio_method(client, 11, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+@private_kernel
+fn audio_thread(p: u64, b: u64, c0: u64, d: u64) -> u64 noalloc {
+    let plan = rt.borrow(SysOwner, p).plan
+    let s = rt.stack_alloc(bytes[AudioStream], 8)
+    rt.zero(s, bytes[AudioStream])
+    let index = rt.stack_alloc(8, 8)
+    rt.store64(index, 0)
+    let entered = audio_enter(plan)
+    let code = audio_connect(p, s)
+    let mut task = 0
+    if audio_ok(code) && rt.load64(sys_slot(plan, 0)) != 0 {
+        task = sys_invoke(plan, 0, rt.global(audio_task), index, 0, 0, 0, 0)
+    }
+    audio_ready(p, code)
+    // INFINITE
+    if audio_ok(code) && audio_wait(p, 0, 0xffffffff) == 0 {
+        audio_run(p, s)
+    }
+    audio_drop(s + rt.offset_of(AudioStream, service))
+    audio_drop(s + rt.offset_of(AudioStream, client))
+    if task != 0 && rt.load64(sys_slot(plan, 1)) != 0 {
+        let reverted = sys_word(plan, 1, task)
+    }
+    if entered {
+        let left = sys_word(plan, 17, 0)
+    }
+    0
+}
+
+// Wait for the answer of the thread to an open or a start.
+@private_kernel
+fn audio_answer(p: u64) -> u64 noalloc {
+    let owner = rt.borrow(AudioOwner, p)
+    let done = sys_invoke(owner.pcm.owner.plan, 13, owner.events[3], 0xffffffff, 0, 0, 0, 0)
+    sys_status(owner.code)
+}
+
+@private_kernel
+fn audio_plan(plan: u64) noalloc {
+    if rt.load64(rt.global(win_plan)) == 0 {
+        rt.store64(rt.global(win_plan), plan)
+    }
+}
+
+// The priority class of audio is optional. avrt.dll is missing on some editions of Windows.
+@private_kernel
+fn audio_load(plan: u64) noalloc {
+    let library = sys_invoke(plan, 6, rt.global(audio_library), 0, 0x800, 0, 0, 0)
+    if library != 0 && rt.load64(sys_slot(plan, 0)) == 0 {
+        rt.store64(
+            sys_slot(plan, 0),
+            sys_invoke(plan, 7, library, rt.global(audio_set_name), 0, 0, 0, 0),
+        )
+        rt.store64(
+            sys_slot(plan, 1),
+            sys_invoke(plan, 7, library, rt.global(audio_revert_name), 0, 0, 0, 0),
+        )
+    }
+}
+
+@private_kernel
+fn audio_wide(plan: u64, text: u64, n: u64) -> u64 noalloc {
+    let units = sys_call(sys_slot(plan, 8), 65001, 8, text, n, 0, 0, 0, 0) & 0xffffffff
+    let out = if units == 0 {
+        0
+    } else {
+        sys_alloc(units + 1, 2)
+    }
+    if out != 0 {
+        let done = sys_call(sys_slot(plan, 8), 65001, 8, text, n, out, units, 0, 0)
+    }
+    out
+}
+
+@private_kernel
+fn audio_open(rows: u64, plan: u64) -> u64 noalloc {
+    audio_plan(plan)
+    let mut result = 0
+    if sys_exact(rows + 48, 4, 1) {
+        let status = rt.load64(rows + 48)
+        let direction = rt.load32(rows)
+        let capacity = rt.load64(rows + 16)
+        let text = rt.load64(rows + 32)
+        let n = rt.load64(rows + 40)
+        rt.store32(status, sys_err(3))
+        if direction <= 1
+            && capacity != 0
+            && capacity <= 480000
+            && sys_loan(rows + 32, 1, 4096)
+            && n != 0 {
+            let p = pcm_new(plan, 90, direction, capacity)
+            rt.store32(status, audio_no_memory())
+            if p != 0 {
+                let owner = rt.borrow_mut(AudioOwner, p)
+                let mut code = audio_no_memory()
+                let mut i = 0
+                let mut ready = true
+                while i < 4 {
+                    // Quit stays set.
+                    owner.events[i] = sys_invoke(plan, 11, 0, rt.u64(i == 1), 0, 0, 0, 0)
+                    ready = ready && owner.events[i] != 0
+                    i = i + 1
+                }
+                owner.endpoint = audio_wide(plan, text, n)
+                if ready && owner.endpoint != 0 {
+                    audio_load(plan)
+                    rt.store64(plan + 24, rt.ptr(audio_thread))
+                    owner.thread = sys_invoke(plan, 10, 0, 0, rt.load64(plan + 8), p, 0, 0)
+                    if owner.thread != 0 {
+                        code = audio_answer(p)
+                    }
+                }
+                if audio_ok(code) {
+                    rt.store32(status, 0)
+                    result = p
+                } else {
+                    rt.store32(status, code)
+                    audio_release(p)
+                }
+            }
+        }
+    }
+    result
+}
+
+@private_kernel
+fn audio_start(p: u64) -> u64 noalloc {
+    let owner = rt.borrow_mut(AudioOwner, p)
+    let mut code = sys_err(2)
+    if owner.thread != 0 && owner.started == 0 {
+        owner.started = 1
+        let set = sys_word(owner.pcm.owner.plan, 12, owner.events[0])
+        code = audio_answer(p)
+    }
+    code
+}
+
+@private_kernel
+fn audio_stop(p: u64) noalloc {
+    let owner = rt.borrow_mut(AudioOwner, p)
+    let plan = owner.pcm.owner.plan
+    sys_close(p)
+    if owner.thread != 0 {
+        let set = sys_word(plan, 12, owner.events[1])
+        let done = sys_invoke(plan, 13, owner.thread, 0xffffffff, 0, 0, 0, 0)
+        let closed = sys_word(plan, 15, owner.thread)
+        owner.thread = 0
+    }
+    owner.pcm.stopped = 1
+}
+
+@private_kernel
+fn audio_release(p: u64) noalloc {
+    let owner = rt.borrow_mut(AudioOwner, p)
+    audio_stop(p)
+    let mut i = 0
+    while i < 4 {
+        if owner.events[i] != 0 {
+            let closed = sys_word(owner.pcm.owner.plan, 15, owner.events[i])
+        }
+        i = i + 1
+    }
+    sys_dealloc(owner.endpoint)
+    sys_free(p)
+}
+
+@private_kernel
+fn audio_owner(rows: u64, plan: u64) -> u64 noalloc {
+    let op = rt.load64(plan)
+    let mut rc = sys_err(2)
+    if op == 90 {
+        rc = audio_endpoints(rows, plan)
+    } else if op == 91 {
+        rc = audio_open(rows, plan)
+    } else if rt.load64(rows) != 0 && rt.load64(rows + 8) != 0 {
+        let p = rt.load64(rows + 8)
+        if rt.borrow(SysOwner, p).kind == 90 {
+            if op == 92 {
+                rc = audio_start(p)
+            } else if op == 93 || op == 94 {
+                rc = pcm_transfer(p, rows + 16, op == 93)
+            } else if op == 95 {
+                rc = pcm_snapshot(p, rows + 16)
+            } else if op == 96 {
+                audio_stop(p)
+                rc = 0
+            } else if op == 97 {
+                audio_release(p)
+                rc = 0
+            }
+        }
+    }
+    rc
+}
