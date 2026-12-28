@@ -1,0 +1,2242 @@
+// Rows, packets and Vulkan calls that every packet service shares. The file beside this one
+// that owns the window system supplies `sys_alloc`, `sys_dealloc`, `sys_call`, `stop`,
+// `apple_unlink`, `vk_bias`, the `packet_*` cases outside Vulkan, the `window_*` surface parts
+// and the `clock_*` names of the program's own clock.
+type SysFloat {
+    x: f32
+}
+
+// Pinned 104-byte owner header. External callback trampolines in
+// compiler/hirsel-native-archive/system_callbacks.hirsel rely on state at
+// offset 0 and callback slots 1..7 starting at offset 8.
+type SysOwner {
+    state: u64,
+    slots: Inline[u64, 7],
+    raw: u64,
+    kind: u64,
+    plan: u64,
+    serial: u64,
+    gate: u64,
+}
+
+type GfxOwner {
+    owner: SysOwner,
+    high_water: u64,
+    free_head: u64,
+    apple_failed: u64,
+    apple_pool_top: u64,
+    wl_events: u64,
+    wl_write: u64,
+    wl_read: u64,
+    wl_failed: u64,
+    wl_cap: u64,
+    wl_bytes: u64,
+    wl_tokens: Inline[u64, 18],
+    wl_ext_tokens: Inline[u64, 21],
+    vk_phase_head: Inline[u16, 19],
+    wl_other_head: u16,
+    wl_proxy_head: u16,
+    wl_fd_head: u16,
+    wl_map_head: u16,
+    wl_display_slot: u16,
+    apple_live_head: u16,
+    apple_pending_head: u16,
+    apple_pool_head: u16,
+    lists_ready: u16,
+}
+
+type GfxRowHead {
+    token: u64,
+    native: u64,
+    kind: u64,
+    parent: u64,
+}
+
+// 80-byte session row slot. Live Linux row overlays stay within bytes 0..56,
+// while compact u16 intrusive links (0xffff sentinel) live in bytes 64..79.
+// free_next at offset 56 is free of live-field aliasing for all Linux overlays.
+type GfxRow {
+    head: GfxRowHead,
+    payload: Inline[u64, 3],
+    free_next: u64,
+    first_child: u16,
+    next_sibling: u16,
+    prev_sibling: u16,
+    next_list: u16,
+    prev_list: u16,
+    next_aux: u16,
+    prev_aux: u16,
+    list_tag: u16,
+}
+
+type GfxMapRow {
+    head: GfxRowHead,
+    base: u64,
+    size: u64,
+    fence_token: u64,
+}
+
+type VkRootRow {
+    head: GfxRowHead,
+    table: u64,
+    features: u64,
+}
+
+type VkPhysicalRow {
+    head: GfxRowHead,
+    api_version: u32,
+    host_visible_mask: u32,
+    clocks: u64,
+}
+
+type VkMemoryRow {
+    head: GfxRowHead,
+    size: u64,
+    mappable: bool,
+}
+
+type VkCaseDesc {
+    slot: u64,
+    name: u64,
+    shape: u64,
+    alt_shape: u64,
+    returns: u8,
+    present: u8,
+    scope: u8,
+    pad: Inline[u8, 5],
+    feature_mask: u64,
+    extensions: u64,
+    reserved: u64,
+}
+
+const sys_serial: u64 = 0
+
+@private_kernel
+fn sys_min(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@private_kernel
+fn sys_span(p: u64, n: u64, off: u64, size: u64) -> bool noalloc {
+    p != 0 && p + n >= p && off <= n && size <= n - off
+}
+
+@private_kernel
+fn sys_loan(row: u64, width: u64, limit: u64) -> bool noalloc {
+    let n = rt.load64(row + 8)
+    let p = rt.load64(row)
+    n <= limit && (p & (width - 1)) == 0 && sys_span(p, n * width, 0, n * width)
+}
+
+@private_kernel
+fn sys_exact(row: u64, width: u64, n: u64) -> bool noalloc {
+    sys_loan(row, width, n) && rt.load64(row + 8) == n
+}
+
+@private_kernel
+fn sys_slot(plan: u64, id: u64) -> u64 noalloc {
+    if id < 64 {
+        rt.load64(plan + 64 + id * 8)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn sys_invoke(plan: u64, id: u64, a: u64, b: u64, x: u64, y: u64, e: u64, f: u64) -> u64 noalloc {
+    sys_call(sys_slot(plan, id), a, b, x, y, e, f, 0, 0)
+}
+
+@private_kernel
+fn sys_word(plan: u64, id: u64, a: u64) -> u64 noalloc {
+    sys_invoke(plan, id, a, 0, 0, 0, 0, 0)
+}
+
+@private_kernel
+fn sys_err(n: u64) -> u64 noalloc {
+    0 - n
+}
+
+@private_kernel
+fn sys_status(n: u64) -> u64 noalloc {
+    rt.u64(rt.i32(n))
+}
+
+@private_kernel
+fn sys_drain(p: u64) noalloc {
+    let state = p + rt.offset_of(SysOwner, state)
+    while (rt.atomic_load64(state, Acquire) & 0x7fffffffffffffff) != 0 {
+        rt.spin_hint()
+    }
+}
+
+@private_kernel
+fn sys_close(p: u64) noalloc {
+    let before = rt.atomic_fetch_or64(p + rt.offset_of(SysOwner, state), 0x8000000000000000, AcqRel)
+    rt.atomic_store64(p + rt.offset_of(SysOwner, gate), 0, Release)
+    sys_drain(p)
+}
+
+@private_kernel
+fn sys_leave(p: u64) noalloc {
+    let active = rt.atomic_fetch_sub64(p + rt.offset_of(SysOwner, state), 1, Release)
+}
+
+@private_kernel
+fn sys_new(plan: u64, kind: u64, n: u64) -> u64 noalloc {
+    let raw = sys_alloc(1, n + 63)
+    let mut p = 0
+    if raw != 0 {
+        p = (raw + 63) & 0xffffffffffffffc0
+        let owner = rt.borrow_mut(SysOwner, p)
+        owner.raw = raw
+        owner.kind = kind
+        owner.plan = plan
+        owner.serial = rt.atomic_fetch_add64(rt.global(sys_serial), 1, Relaxed) + 1
+        let mut i = 0
+        while i < n {
+            rt.store8(p + i, 0)
+            i = i + 4096
+        }
+    }
+    p
+}
+
+@private_kernel
+fn sys_free(p: u64) noalloc {
+    sys_drain(p)
+    let owner = rt.borrow_mut(SysOwner, p)
+    let raw = owner.raw
+    owner.kind = 0
+    sys_dealloc(raw)
+}
+
+@private_kernel
+fn sys_same(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(a + i) == rt.load8(b + i) {
+        i = i + 1
+    }
+    i == n
+}
+
+@private_kernel
+fn sys_equal(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    if a != 0 && b != 0 {
+        while i < n && rt.load8(a + i) != 0 && rt.load8(a + i) == rt.load8(b + i) {
+            i = i + 1
+        }
+    }
+    a != 0 && b != 0 && i < n && rt.load8(a + i) == 0 && rt.load8(b + i) == 0
+}
+
+// HAL conversion uses the package's two-sample delay line. Exact unsigned
+// conversion below 2^23 avoids any dependency on compiler conversion helpers.
+@private_kernel
+fn hal_float(bits: u64) -> f32 noalloc {
+    let a = rt.stack_alloc(4, 4)
+    rt.store32(a, bits)
+    rt.borrow(SysFloat, a).x
+}
+
+// Session rows contain token, native value, kind, parent and four private
+// words. Recycling a row assigns a new serial. Logical mappings have a
+// separate nonoverlapping address space, including for offset zero.
+const sys_range: u64 = 0x4000000000000000
+
+@private_kernel
+fn gfx_nil() -> u16 noalloc {
+    0xffffu16
+}
+
+// list_tag values for GfxRow.next_list / prev_list membership:
+//   0      = not on a primary release/lookup list
+//   1..19  = vk_phase_head[tag - 1]
+//   20     = wl_other_head (XKB rows 301/303/306/315/317)
+//   21     = wl_proxy_head (Wayland proxy rows 213)
+//   22     = wl_fd_head (Linux fd rows 101)
+//   23     = wl_map_head (Wayland mmap rows 105)
+//   24     = apple_live_head (all live Apple/Darwin rows)
+
+@private_kernel
+fn gfx_rows_offset() -> u64 noalloc {
+    640
+}
+
+@private_kernel
+fn gfx_row_at(p: u64, index: u64) -> u64 noalloc {
+    p + gfx_rows_offset() + index * bytes[GfxRow]
+}
+
+@private_kernel
+fn gfx_row_index(p: u64, row: u64) -> u64 noalloc {
+    (row - p - gfx_rows_offset()) / bytes[GfxRow]
+}
+
+@private_kernel
+fn gfx_ensure_lists(p: u64) noalloc {
+    let gfx = rt.borrow_mut(GfxOwner, p)
+    if gfx.lists_ready == 0u16 {
+        let mut i = 0
+        while i < 19 {
+            gfx.vk_phase_head[i] = gfx_nil()
+            i = i + 1
+        }
+        gfx.wl_other_head = gfx_nil()
+        gfx.wl_proxy_head = gfx_nil()
+        gfx.wl_fd_head = gfx_nil()
+        gfx.wl_map_head = gfx_nil()
+        gfx.wl_display_slot = gfx_nil()
+        gfx.apple_live_head = gfx_nil()
+        gfx.apple_pending_head = gfx_nil()
+        gfx.apple_pool_head = gfx_nil()
+        gfx.lists_ready = 1u16
+    }
+}
+
+@private_kernel
+fn gfx_row_is_slot(p: u64, addr: u64) -> bool noalloc {
+    let gfx = rt.borrow(GfxOwner, p)
+    let base = p + gfx_rows_offset()
+    addr >= base && addr < base + gfx.high_water * bytes[GfxRow]
+}
+
+@private_kernel
+fn gfx_phase_for_kind(kind: u64) -> u64 noalloc {
+    if kind == 84 {
+        0
+    } else if kind == 38 {
+        1
+    } else if kind == 40 {
+        2
+    } else if kind == 31 {
+        3
+    } else if kind == 39 {
+        4
+    } else if kind == 47 {
+        5
+    } else if kind == 32 {
+        6
+    } else if kind == 34 {
+        7
+    } else if kind == 42 {
+        8
+    } else if kind == 35 {
+        9
+    } else if kind == 43 {
+        10
+    } else if kind == 44 {
+        11
+    } else if kind == 45 {
+        12
+    } else if kind == 37 {
+        13
+    } else if kind == 46 {
+        14
+    } else if kind == 4 {
+        15
+    } else if kind == 36 {
+        16
+    } else if kind == 48 {
+        17
+    } else if kind == 41 {
+        18
+    } else {
+        19
+    }
+}
+
+@private_kernel
+fn gfx_list_tag_for(p: u64, kind: u64) -> u16 noalloc {
+    if rt.borrow(SysOwner, p).kind == 7 {
+        24u16
+    } else {
+        let phase = gfx_phase_for_kind(kind)
+        if phase < 19 {
+            rt.u16(phase + 1)
+        } else if kind == 301 || kind == 303 || kind == 306 || kind == 315 || kind == 317 {
+            20u16
+        } else if kind == 213 {
+            21u16
+        } else if kind == 101 {
+            22u16
+        } else if kind == 105 {
+            23u16
+        } else {
+            0u16
+        }
+    }
+}
+
+@private_kernel
+fn gfx_list_head(p: u64, tag: u16) -> u16 noalloc {
+    let gfx = rt.borrow(GfxOwner, p)
+    let t = rt.u64(tag)
+    if t >= 1 && t <= 19 {
+        gfx.vk_phase_head[t - 1]
+    } else if t == 20 {
+        gfx.wl_other_head
+    } else if t == 21 {
+        gfx.wl_proxy_head
+    } else if t == 22 {
+        gfx.wl_fd_head
+    } else if t == 23 {
+        gfx.wl_map_head
+    } else if t == 24 {
+        gfx.apple_live_head
+    } else {
+        gfx_nil()
+    }
+}
+
+@private_kernel
+fn gfx_list_set_head(p: u64, tag: u16, head: u16) noalloc {
+    let gfx = rt.borrow_mut(GfxOwner, p)
+    let t = rt.u64(tag)
+    if t >= 1 && t <= 19 {
+        gfx.vk_phase_head[t - 1] = head
+    } else if t == 20 {
+        gfx.wl_other_head = head
+    } else if t == 21 {
+        gfx.wl_proxy_head = head
+    } else if t == 22 {
+        gfx.wl_fd_head = head
+    } else if t == 23 {
+        gfx.wl_map_head = head
+    } else if t == 24 {
+        gfx.apple_live_head = head
+    }
+}
+
+@private_kernel
+fn gfx_list_link(p: u64, idx: u16, tag: u16) noalloc {
+    if tag != 0u16 {
+        let head = gfx_list_head(p, tag)
+        let slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(idx)))
+        slot.list_tag = tag
+        slot.prev_list = gfx_nil()
+        slot.next_list = head
+        if head != gfx_nil() {
+            let head_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(head)))
+            head_slot.prev_list = idx
+        }
+        gfx_list_set_head(p, tag, idx)
+    }
+}
+
+@private_kernel
+fn gfx_list_unlink(p: u64, idx: u16) noalloc {
+    let slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(idx)))
+    let tag = slot.list_tag
+    if tag != 0u16 {
+        let prev = slot.prev_list
+        let next = slot.next_list
+        if prev != gfx_nil() {
+            let prev_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(prev)))
+            prev_slot.next_list = next
+        } else {
+            gfx_list_set_head(p, tag, next)
+        }
+        if next != gfx_nil() {
+            let next_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(next)))
+            next_slot.prev_list = prev
+        }
+        slot.prev_list = gfx_nil()
+        slot.next_list = gfx_nil()
+        slot.list_tag = 0u16
+    }
+}
+
+@private_kernel
+fn gfx_child_link(p: u64, parent_row: u64, child_idx: u16) noalloc {
+    let parent = rt.borrow_mut(GfxRow, parent_row)
+    let first = parent.first_child
+    let child = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(child_idx)))
+    child.prev_sibling = gfx_nil()
+    child.next_sibling = first
+    if first != gfx_nil() {
+        let first_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(first)))
+        first_slot.prev_sibling = child_idx
+    }
+    parent.first_child = child_idx
+}
+
+@private_kernel
+fn gfx_child_unlink(p: u64, parent_row: u64, child_idx: u16) noalloc {
+    let child = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(child_idx)))
+    let prev = child.prev_sibling
+    let next = child.next_sibling
+    let parent = rt.borrow_mut(GfxRow, parent_row)
+    if prev != gfx_nil() {
+        let prev_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(prev)))
+        prev_slot.next_sibling = next
+    } else if parent.first_child == child_idx {
+        parent.first_child = next
+    }
+    if next != gfx_nil() {
+        let next_slot = rt.borrow_mut(GfxRow, gfx_row_at(p, rt.u64(next)))
+        next_slot.prev_sibling = prev
+    }
+    child.prev_sibling = gfx_nil()
+    child.next_sibling = gfx_nil()
+}
+
+@private_kernel
+fn gfx_case(p: u64, id: u64) -> u64 noalloc {
+    rt.borrow(SysOwner, p).plan + 576 + id * bytes[VkCaseDesc]
+}
+
+@private_kernel
+fn gfx_slot(p: u64, id: u64) -> u64 noalloc {
+    rt.borrow(VkCaseDesc, gfx_case(p, id)).slot
+}
+
+@private_kernel
+fn gfx_find(p: u64, token: u64, kind: u64) -> u64 noalloc {
+    let gfx = rt.borrow(GfxOwner, p)
+    let index = token & 0x3fff
+    let mut found = 0
+    if token != 0 && index < gfx.high_water {
+        let row = gfx_row_at(p, index)
+        let head = rt.borrow(GfxRowHead, row)
+        if head.token == token && (kind == 0 || head.kind == kind) {
+            found = row
+        }
+    }
+    found
+}
+
+@private_kernel
+fn gfx_lookup(p: u64, kind: u64, native: u64) -> u64 noalloc {
+    gfx_ensure_lists(p)
+    let gfx = rt.borrow(GfxOwner, p)
+    let mut row = 0
+    if kind == 202 {
+        if gfx.wl_display_slot != gfx_nil() {
+            let r = gfx_row_at(p, rt.u64(gfx.wl_display_slot))
+            let head = rt.borrow(GfxRowHead, r)
+            if head.kind == 202 && (native == 0 || head.native == native) {
+                row = r
+            }
+        }
+    } else if kind >= 214 && kind <= 231 {
+        let r = gfx_find(p, gfx.wl_tokens[kind - 214], kind)
+        if r != 0 && (native == 0 || rt.borrow(GfxRowHead, r).native == native) {
+            row = r
+        }
+    } else if kind >= 400 && kind <= 420 {
+        let r = gfx_find(p, gfx.wl_ext_tokens[kind - 400], kind)
+        if r != 0 && (native == 0 || rt.borrow(GfxRowHead, r).native == native) {
+            row = r
+        }
+    } else if kind == 72 {
+        let mut dev_idx = gfx.vk_phase_head[16]
+        while dev_idx != gfx_nil() && row == 0 {
+            let dev_row = gfx_row_at(p, rt.u64(dev_idx))
+            let mut child_idx = rt.borrow(GfxRow, dev_row).first_child
+            while child_idx != gfx_nil() && row == 0 {
+                let cr = gfx_row_at(p, rt.u64(child_idx))
+                let head = rt.borrow(GfxRowHead, cr)
+                if head.kind == 72 && (native == 0 || head.native == native) {
+                    row = cr
+                }
+                child_idx = rt.borrow(GfxRow, cr).next_sibling
+            }
+            dev_idx = rt.borrow(GfxRow, dev_row).next_list
+        }
+    } else if kind == 2 {
+        let mut pool_idx = gfx.vk_phase_head[6]
+        while pool_idx != gfx_nil() && row == 0 {
+            let pool_row = gfx_row_at(p, rt.u64(pool_idx))
+            let mut c2 = rt.borrow(GfxRow, pool_row).first_child
+            while c2 != gfx_nil() && row == 0 {
+                let cr2 = gfx_row_at(p, rt.u64(c2))
+                let head2 = rt.borrow(GfxRowHead, cr2)
+                if head2.kind == 2 && (native == 0 || head2.native == native) {
+                    row = cr2
+                }
+                c2 = rt.borrow(GfxRow, cr2).next_sibling
+            }
+            pool_idx = rt.borrow(GfxRow, pool_row).next_list
+        }
+    } else {
+        let tag = gfx_list_tag_for(p, kind)
+        let mut idx = gfx_list_head(p, tag)
+        while idx != gfx_nil() && row == 0 {
+            let r = gfx_row_at(p, rt.u64(idx))
+            let head = rt.borrow(GfxRowHead, r)
+            if head.kind == kind && (native == 0 || head.native == native) {
+                row = r
+            }
+            idx = rt.borrow(GfxRow, r).next_list
+        }
+    }
+    row
+}
+
+@private_kernel
+fn gfx_child(p: u64, kind: u64, parent: u64) -> u64 noalloc {
+    let mut row = 0
+    if parent != 0 && gfx_row_is_slot(p, parent) {
+        let mut idx = rt.borrow(GfxRow, parent).first_child
+        while idx != gfx_nil() && row == 0 {
+            let r = gfx_row_at(p, rt.u64(idx))
+            let head = rt.borrow(GfxRowHead, r)
+            if head.kind == kind && head.parent == parent {
+                row = r
+            }
+            idx = rt.borrow(GfxRow, r).next_sibling
+        }
+    }
+    row
+}
+
+@private_kernel
+fn gfx_reserve(p: u64, kind: u64, parent: u64) -> u64 noalloc {
+    gfx_ensure_lists(p)
+    let gfx = rt.borrow_mut(GfxOwner, p)
+    let mut index = gfx.high_water
+    let mut row = gfx.free_head
+    if row != 0 {
+        let slot = rt.borrow_mut(GfxRow, row)
+        gfx.free_head = slot.free_next
+        index = gfx_row_index(p, row)
+        slot.free_next = 0
+    } else if index < 16384 {
+        row = gfx_row_at(p, index)
+        gfx.high_water = index + 1
+    }
+    if row != 0 {
+        let serial = rt.atomic_fetch_add64(rt.global(sys_serial), 1, Relaxed) + 1
+        let head = rt.borrow_mut(GfxRowHead, row)
+        head.token = (serial << 14) | index
+        head.kind = kind
+        head.parent = parent
+        let slot = rt.borrow_mut(GfxRow, row)
+        slot.first_child = gfx_nil()
+        slot.next_sibling = gfx_nil()
+        slot.prev_sibling = gfx_nil()
+        slot.next_list = gfx_nil()
+        slot.prev_list = gfx_nil()
+        slot.next_aux = gfx_nil()
+        slot.prev_aux = gfx_nil()
+        slot.list_tag = 0u16
+        let idx = rt.u16(index)
+        if rt.borrow(SysOwner, p).kind == 7 {
+            gfx_list_link(p, idx, 24u16)
+        } else {
+            let tag = gfx_list_tag_for(p, kind)
+            gfx_list_link(p, idx, tag)
+            if kind == 202 {
+                gfx.wl_display_slot = idx
+            } else if kind >= 214 && kind <= 231 {
+                gfx.wl_tokens[kind - 214] = head.token
+            } else if kind >= 400 && kind <= 420 {
+                gfx.wl_ext_tokens[kind - 400] = head.token
+            }
+            if parent != 0 && gfx_row_is_slot(p, parent) {
+                gfx_child_link(p, parent, idx)
+            }
+        }
+    }
+    row
+}
+
+@private_kernel
+fn gfx_forget(p: u64, row: u64) noalloc {
+    if row != 0 {
+        let idx = rt.u16(gfx_row_index(p, row))
+        let gfx = rt.borrow_mut(GfxOwner, p)
+        if gfx.owner.kind == 7 {
+            apple_unlink(p, row, idx)
+            gfx_list_unlink(p, idx)
+        } else {
+            let head = rt.borrow(GfxRowHead, row)
+            let kind = head.kind
+            let parent = head.parent
+            if kind == 202 && gfx.wl_display_slot == idx {
+                gfx.wl_display_slot = gfx_nil()
+            } else if kind >= 214 && kind <= 231 && gfx.wl_tokens[kind - 214] == head.token {
+                gfx.wl_tokens[kind - 214] = 0
+            } else if kind >= 400 && kind <= 420 && gfx.wl_ext_tokens[kind - 400] == head.token {
+                gfx.wl_ext_tokens[kind - 400] = 0
+            }
+            if parent != 0 && gfx_row_is_slot(p, parent) {
+                gfx_child_unlink(p, parent, idx)
+            }
+            gfx_list_unlink(p, idx)
+        }
+        rt.zero(row, bytes[GfxRow])
+        let slot = rt.borrow_mut(GfxRow, row)
+        slot.free_next = gfx.free_head
+        gfx.free_head = row
+    }
+}
+
+@private_kernel
+fn gfx_mapping(p: u64, kind: u64, address: u64, n: u64) -> u64 noalloc {
+    gfx_ensure_lists(p)
+    let tag = gfx_list_tag_for(p, kind)
+    let mut idx = gfx_list_head(p, tag)
+    let mut found = 0
+    while idx != gfx_nil() && found == 0 {
+        let r = gfx_row_at(p, rt.u64(idx))
+        let map = rt.borrow(GfxMapRow, r)
+        let start = map.base
+        if map.head.kind == kind
+            && address >= start
+            && sys_span(start, map.size, address - start, n) {
+            found = r
+        }
+        idx = rt.borrow(GfxRow, r).next_list
+    }
+    found
+}
+
+@private_kernel
+fn gfx_map(row: u64, native: u64, n: u64) -> u64 noalloc {
+    let base = rt.atomic_fetch_add64(rt.global(sys_range), (n + 15) & 0xfffffffffffffff8, Relaxed)
+    let map = rt.borrow_mut(GfxMapRow, row)
+    map.head.native = native
+    map.base = base
+    map.size = n
+    base
+}
+
+// Offsets are patched only in owned aligned copies. Consume the next
+// expected relocation, rejecting duplicates, omissions and arbitrary fields.
+type PacketLinks {
+    data: u64,
+    len: u64,
+    next: u64,
+    left: u64
+}
+
+@private_kernel
+fn gfx_link(cursor: u64, at: u64, to: u64) -> bool noalloc {
+    let l = rt.borrow_mut(PacketLinks, cursor)
+    let ok = l.left != 0
+        && (at & 7) == 0
+        && rt.load64(l.next) == at
+        && at + 8 <= l.len
+        && to < l.len
+        && rt.load64(l.data + at) == to
+    if ok {
+        rt.store64(l.data + at, l.data + to)
+        l.next = l.next + 8
+        l.left = l.left - 1
+    }
+    ok
+}
+
+@private_kernel
+fn gfx_call(slot: u64, a: u64) -> u64 noalloc {
+    sys_call(
+        slot,
+        rt.load64(a),
+        rt.load64(a + 8),
+        rt.load64(a + 16),
+        rt.load64(a + 24),
+        rt.load64(a + 32),
+        rt.load64(a + 40),
+        rt.load64(a + 48),
+        rt.load64(a + 56),
+    )
+}
+
+const vk_destroyed: Inline[
+    u64,
+    17,
+] = [31, 32, 34, 35, 36, 37, 39, 40, 41, 38, 42, 43, 44, 45, 46, 48, 47]
+
+@private_kernel
+fn vk_kind(id: u64, index: u64) -> u64 noalloc {
+    if index == 0 {
+        if id == 5 || id >= 8 && id <= 30 || id == 67 || id == 87 || id == 92 || id == 93 {
+            2
+        } else if id == 36 || id == 94 || id == 95 || id == 96 || id == 99 || id >= 75 && id <= 81 {
+            68
+        } else if id == 48 || id == 57 || id == 64 || id == 68 {
+            41
+        } else if id == 85 || id == 86 {
+            72
+        } else {
+            36
+        }
+    } else if id >= 49 && id <= 65 {
+        rt.load64(rt.global(vk_destroyed) + (id - 49) * 8)
+    } else if id == 1 {
+        if index == 1 {
+            47
+        } else {
+            45
+        }
+    } else if id == 6 || id == 7 {
+        if index == 2 {
+            4
+        } else if id == 6 {
+            31
+        } else {
+            39
+        }
+    } else if id == 9 || id == 23 {
+        42
+    } else if id == 11 {
+        38
+    } else if id == 13 && index == 2
+        || id == 14 && index == 1
+        || id == 93 && (index == 1 || index == 3)
+        || id == 74 {
+        39
+    } else if id == 24 || id == 30 || id == 82 {
+        43
+    } else if id == 69 {
+        32
+    } else if id == 70 || id == 84 || id == 89 {
+        4
+    } else if id == 73 || id == 86 {
+        37
+    } else if id >= 78 && id <= 81 {
+        48
+    } else if id == 83 {
+        47
+    } else {
+        31
+    }
+}
+
+@private_kernel
+fn vk_ancestor(r: u64, kind: u64) -> u64 noalloc {
+    let mut at = r
+    let mut depth = 0
+    while at != 0 && rt.borrow(GfxRowHead, at).kind != kind && depth < 8 {
+        at = rt.borrow(GfxRowHead, at).parent
+        depth = depth + 1
+    }
+    if at != 0 && rt.borrow(GfxRowHead, at).kind == kind {
+        at
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_project(p: u64, root: u64, at: u64, kind: u64, nullable: bool) -> bool noalloc {
+    let value = rt.load64(at)
+    let obj = gfx_find(p, value, kind)
+    let mut ok = value == 0 && nullable
+    if obj != 0 && root != 0 && vk_ancestor(obj, rt.borrow(GfxRowHead, root).kind) == root {
+        rt.store64(at, rt.borrow(GfxRowHead, obj).native)
+        ok = true
+    }
+    ok
+}
+
+type VkDeviceTable {
+    slots: Inline[u64, 124],
+    submit_epoch: u64,
+    retired_epoch: u64,
+    in_flight_fences: u64,
+    unfenced_in_flight: bool
+}
+
+type VkFenceRow {
+    head: GfxRowHead,
+    submit_epoch: u64
+}
+
+@private_kernel
+fn vk_features_enabled(root: u64, needed: u64) -> bool noalloc {
+    let row = rt.borrow(VkRootRow, root)
+    // Clock domain queries on an instance are checked against the physical device.
+    let held = if row.head.kind == 41 {
+        row.features | 6
+    } else {
+        row.features
+    }
+    (held & needed) == needed
+}
+
+@private_kernel
+fn vk_slot(p: u64, root: u64, id: u64) -> u64 noalloc {
+    let spec = rt.borrow(VkCaseDesc, gfx_case(p, id))
+    let mut slot = spec.slot
+    if root != 0 && spec.present == 1u8 && vk_features_enabled(root, spec.feature_mask) {
+        let root_row = rt.borrow(VkRootRow, root)
+        if root_row.table != 0 {
+            let table = rt.borrow_mut(VkDeviceTable, root_row.table)
+            let device = root_row.head.kind == 36
+            if id < rt.len(table.slots)
+                && rt.u64(spec.scope)
+                    == (
+                        if device {
+                            2
+                        } else {
+                            1
+                        }
+                    ) {
+                slot = rt.ptr(table.slots) + 8 * id
+                if rt.load64(slot) == 0 {
+                    let resolver = if device {
+                        1
+                    } else {
+                        0
+                    }
+                    let proc = sys_invoke(
+                        rt.borrow(SysOwner, p).plan,
+                        resolver,
+                        root_row.head.native,
+                        spec.name,
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                    rt.store64(slot, proc)
+                }
+            }
+        }
+    }
+    if slot != 0 && rt.load64(slot) != 0 {
+        slot
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_header(b: u64, tag: u64) -> bool noalloc {
+    rt.load32(b) == tag && rt.load64(b + 8) == 0
+}
+
+@private_kernel
+fn vk_fixed(b: u64, n: u64, end: u64, size: u64, tag: u64) -> bool noalloc {
+    n == size + 8 && end == b + size && vk_header(b, tag)
+}
+
+@private_kernel
+fn vk_name(b: u64, start: u64, end: u64) -> u64 noalloc {
+    let mut i = start
+    while i < end && rt.load8(b + i) != 0 {
+        i = i + 1
+    }
+    if i == end || i == start {
+        0
+    } else {
+        i + 1
+    }
+}
+
+const vk_surface: Inline[u64, 2] = [0x735f52484b5f4b56, 0x656361667275] // VK_KHR_surface
+
+const vk_swapchain: Inline[
+    u64,
+    3,
+] = [0x735f52484b5f4b56, 0x6e69616863706177, 0x0] // VK_KHR_swapchain
+
+const vk_calibrated_khr: Inline[
+    u64,
+    4,
+] = [
+    0x635f52484b5f4b56,
+    0x6574617262696c61,
+    0x7473656d69745f64,
+    0x73706d61,
+] // VK_KHR_calibrated_timestamps
+
+const vk_calibrated_ext: Inline[
+    u64,
+    4,
+] = [
+    0x635f5458455f4b56,
+    0x6574617262696c61,
+    0x7473656d69745f64,
+    0x73706d61,
+] // VK_EXT_calibrated_timestamps
+
+const vk_validation: Inline[
+    u64,
+    4,
+] = [
+    0x524559414c5f4b56,
+    0x534f4e4f52484b5f,
+    0x746164696c61765f,
+    0x6e6f69,
+] // VK_LAYER_KHRONOS_validation
+
+const vk_debug_utils: Inline[
+    u64,
+    3,
+] = [0x645f5458455f4b56, 0x6974755f67756265, 0x736c] // VK_EXT_debug_utils
+
+@private_kernel
+fn vk_surface_names(c0: u64, slots: u64, names: u64) -> bool noalloc {
+    let b = rt.borrow(PacketLinks, c0).data
+    gfx_link(c0, slots, names)
+        && gfx_link(c0, slots + 8, names + 15)
+        && sys_same(b + names, rt.global(vk_surface), 15)
+        && window_surface_name(b + names + 15)
+}
+
+// Feature bits: 1 swapchain, 2 and 4 KHR and EXT calibrated timestamps, 8 surface,
+// 16 window surface, 32 drawIndirectCount, 64 synchronization2, 128 dynamicRendering.
+// Called only after validating the exact table, name strings and output offset.
+@private_kernel
+fn vk_instance_mask(n: u64) -> u64 noalloc {
+    if n == 151 + window_surface_bytes() || n == 234 + window_surface_bytes() {
+        24
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_instance_names(c0: u64) -> bool noalloc {
+    let links = rt.borrow(PacketLinks, c0)
+    let b = links.data
+    let n = links.len
+    let layers = rt.load32(b + 32)
+    let extensions = rt.load32(b + 48)
+    if layers == 0 && rt.load64(b + 40) == 0 {
+        if extensions == 0 {
+            n == 136 && rt.load64(b + 56) == 0
+        } else {
+            extensions == 2
+                && n == 151 + window_surface_bytes()
+                && gfx_link(c0, 56, 120)
+                && vk_surface_names(c0, 120, 136)
+        }
+    } else if layers == 1 {
+        let surface = extensions == 3
+        let debug = if surface {
+            200
+        } else {
+            184
+        }
+        (extensions == 1 && n == 203 || surface && n == 234 + window_surface_bytes())
+            && gfx_link(c0, 40, 136)
+            && gfx_link(c0, 136, 144)
+            && sys_same(b + 144, rt.global(vk_validation), 28)
+            && rt.load32(b + 172) == 0
+            && gfx_link(c0, 56, 176)
+            && gfx_link(c0, 176, debug)
+            && sys_same(b + debug, rt.global(vk_debug_utils), 19)
+            && (!surface || vk_surface_names(c0, 184, 219))
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn vk_clock_bit(name: u64) -> u64 noalloc {
+    if sys_same(name, rt.global(vk_calibrated_khr), 29) {
+        2
+    } else if sys_same(name, rt.global(vk_calibrated_ext), 29) {
+        4
+    } else {
+        0
+    }
+}
+
+// One name uses the original table at 120. A pair follows the feature structs.
+@private_kernel
+fn vk_device_extensions(c0: u64, b: u64, n: u64) -> bool noalloc {
+    let count = rt.load32(b + 48)
+    if count == 0 {
+        n == 728 && rt.load64(b + 56) == 0
+    } else if count == 1 {
+        gfx_link(c0, 56, 120)
+            && gfx_link(c0, 120, 720)
+            && (
+                n == 752 && sys_same(b + 720, rt.global(vk_swapchain), 17)
+                    || n == 760 && vk_clock_bit(b + 720) != 0
+            )
+    } else {
+        count == 2
+            && n == 800
+            && gfx_link(c0, 56, 720)
+            && gfx_link(c0, 720, 736)
+            && gfx_link(c0, 728, 760)
+            && sys_same(b + 736, rt.global(vk_swapchain), 17)
+            && vk_clock_bit(b + 760) != 0
+    }
+}
+
+// Called only after validating the exact table, name strings and output offset.
+@private_kernel
+fn vk_device_mask(b: u64, n: u64) -> u64 noalloc {
+    if n == 800 {
+        1 | vk_clock_bit(b + 760)
+    } else if n == 760 {
+        vk_clock_bit(b + 720)
+    } else if n == 752 {
+        1
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn vk_bootstrap(id: u64, c0: u64, end: u64) -> bool noalloc {
+    let links = rt.borrow(PacketLinks, c0)
+    let b = links.data
+    let n = links.len
+    if id == 41 {
+        n >= 136
+            && end == b + 112
+            && vk_header(b, 1)
+            && vk_header(b + 64, 0)
+            && rt.load64(b + 80) == 0
+            && rt.load64(b + 96) == 0
+            && rt.load32(b + 108) == 0x403000
+            && gfx_link(c0, 24, 64)
+            && vk_instance_names(c0)
+    } else {
+        let mut ok = n >= 728
+            && rt.load32(b + 32) == 0
+            && rt.load64(b + 40) == 0
+            && end + 8 == b + n
+            && rt.load32(b) == 3
+            && rt.load32(b + 20) == 1
+            && vk_header(b + 72, 2)
+            && rt.load32(b + 96) == 1
+            && gfx_link(c0, 24, 72)
+            && gfx_link(c0, 104, 112)
+            && vk_device_extensions(c0, b, n)
+            && vk_header(b + 400, 53)
+            && rt.load32(b + 452) == 1
+            && rt.load32(b + 464) == 1
+        // Both profiles enable synchronization2 and dynamicRendering. Only the
+        // full feature chain enables drawIndirectCount.
+        if ok && rt.load64(b + 8) == 400 {
+            ok = gfx_link(c0, 8, 400) && rt.load64(b + 64) == 0
+        } else {
+            ok = ok
+                && rt.load32(b + 128) == 49
+                && rt.load32(b + 192) == 51
+                && rt.load32(b + 212) == 1
+                && gfx_link(c0, 8, 128)
+                && gfx_link(c0, 136, 192)
+                && gfx_link(c0, 200, 400)
+                && gfx_link(c0, 64, 480)
+        }
+        ok
+    }
+}
+
+@private_kernel
+fn vk_specialization(c0: u64, b: u64, n: u64, second: u64) -> bool noalloc {
+    if rt.load64(b + 224) == 0 && rt.load64(b + 272) == 0 {
+        true
+    } else {
+        let at = rt.load64(b + 224)
+        n == 872
+            && (at & 7) == 0
+            && at == 808
+            && rt.load32(b + 204) == 1
+            && rt.load32(b + 252) == 16
+            && second == 797
+            && rt.load32(b + 792) == 0x6e69616d
+            && sys_same(b + 792, b + second, 5)
+            && rt.load32(b + 808) == 1
+            && rt.load64(b + 824) == 4
+            && rt.load32(b + 840) == 0
+            && rt.load32(b + 844) == 0
+            && rt.load64(b + 848) == 4
+            && gfx_link(c0, 224, 808)
+            && gfx_link(c0, 272, 808)
+            && gfx_link(c0, 816, 840)
+            && gfx_link(c0, 832, 856)
+    }
+}
+
+@private_kernel
+fn vk_pipeline(p: u64, root: u64, c0: u64, end: u64, compute: bool) -> bool noalloc {
+    let links = rt.borrow(PacketLinks, c0)
+    let b = links.data
+    let n = links.len
+    let mut ok = end + 8 == b + n
+    if compute {
+        ok = ok
+            && n > 104
+            && vk_header(b, 29)
+            && vk_header(b + 24, 18)
+            && rt.load64(b + 64) == 0
+            && rt.load64(b + 80) == 0
+            && gfx_link(c0, 56, 96)
+            && vk_name(b, 96, n - 8) != 0
+            && vk_project(p, root, b + 48, 46, false)
+            && vk_project(p, root, b + 72, 42, false)
+    } else {
+        ok = ok
+            && n > 800
+            && rt.load32(b) == 28
+            && rt.load32(b + 20) == 2
+            && rt.load64(b + 48) == 0
+            && rt.load64(b + 112) == 0
+            && rt.load64(b + 128) == 0
+        if ok {
+            let second = vk_name(b, 792, n - 8)
+            let colors = rt.load32(b + 164)
+            ok = second > 0
+                && vk_name(b, second, n - 8) != 0
+                && colors <= 1
+                && colors == rt.load32(b + 652)
+                && vk_header(b + 144, 1000044002)
+                && vk_header(b + 184, 18)
+                && vk_header(b + 232, 18)
+                && vk_header(b + 280, 19)
+                && rt.load32(b + 300) == 0
+                && rt.load64(b + 304) == 0
+                && rt.load32(b + 312) == 0
+                && rt.load64(b + 320) == 0
+                && vk_header(b + 328, 20)
+                && vk_header(b + 360, 22)
+                && rt.load32(b + 380) == 1
+                && rt.load64(b + 384) == 0
+                && rt.load32(b + 392) == 1
+                && rt.load64(b + 400) == 0
+                && vk_header(b + 408, 23)
+                && vk_header(b + 472, 24)
+                && rt.load64(b + 504) == 0
+                && vk_header(b + 520, 25)
+                && vk_header(b + 624, 26)
+                && vk_header(b + 736, 27)
+                && (
+                    rt.load32(b + 756) == 5
+                        || rt.load32(b + 756) == 2
+                            && rt.load32(b + 768) == 0
+                            && rt.load32(b + 772) == 1
+                )
+                && gfx_link(c0, 8, 144)
+                && gfx_link(c0, 24, 184)
+                && (
+                    if colors == 1 {
+                        gfx_link(c0, 168, 732)
+                    } else {
+                        rt.load64(b + 168) == 0
+                    }
+                )
+                && gfx_link(c0, 32, 280)
+                && gfx_link(c0, 40, 328)
+                && gfx_link(c0, 56, 360)
+                && gfx_link(c0, 64, 408)
+                && gfx_link(c0, 72, 472)
+                && gfx_link(c0, 80, 520)
+                && gfx_link(c0, 88, 624)
+                && (
+                    if colors == 1 {
+                        gfx_link(c0, 656, 680)
+                    } else {
+                        rt.load64(b + 656) == 0
+                    }
+                )
+                && gfx_link(c0, 96, 736)
+                && gfx_link(c0, 760, 768)
+                && vk_project(p, root, b + 104, 42, false)
+                && vk_project(p, root, b + 208, 46, false)
+                && vk_project(p, root, b + 256, 46, false)
+                && gfx_link(c0, 216, 792)
+                && gfx_link(c0, 264, second)
+                && vk_specialization(c0, b, n, second)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_create_packet(p: u64, root: u64, id: u64, a: u64, c0: u64) -> bool noalloc {
+    let links = rt.borrow(PacketLinks, c0)
+    let b = links.data
+    let n = links.len
+    let end = rt.load64(a + 24)
+    if id == 41 {
+        vk_bootstrap(id, c0, rt.load64(a + 16))
+    } else if id == 36 {
+        vk_bootstrap(id, c0, end)
+    } else if id == 2 {
+        vk_fixed(b, n, rt.load64(a + 16), 32, 40)
+            && rt.load32(b + 28) == 1
+            && vk_project(p, root, b + 16, 32, false)
+    } else if id == 3 {
+        vk_fixed(b, n, rt.load64(a + 16), 48, 34)
+            && rt.load32(b + 24) == 1
+            && gfx_link(c0, 32, 40)
+            && vk_project(p, root, b + 16, 34, false)
+            && vk_project(p, root, b + 40, 35, false)
+    } else if id == 4 {
+        vk_fixed(b, n, end, 32, 5)
+    } else if id == 31 {
+        vk_fixed(b, n, end, 56, 12) && rt.load32(b + 40) == 0 && rt.load64(b + 48) == 0
+    } else if id == 32 {
+        vk_fixed(b, n, end, 24, 39)
+    } else if id == 33 || id == 38 {
+        vk_pipeline(p, root, c0, rt.load64(a + 40), id == 33)
+    } else if id == 34 {
+        vk_fixed(b, n, end, 64, 33) && rt.load32(b + 24) == 3 && gfx_link(c0, 32, 40)
+    } else if id == 35 {
+        n == 160
+            && end == b + 152
+            && rt.load32(b) == 32
+            && rt.load32(b + 20) == 3
+            && vk_header(b + 32, 1000161000)
+            && rt.load32(b + 48) == 3
+            && rt.load64(b + 80) == 0
+            && rt.load64(b + 104) == 0
+            && rt.load64(b + 128) == 0
+            && gfx_link(c0, 8, 32)
+            && gfx_link(c0, 24, 64)
+            && gfx_link(c0, 56, 136)
+    } else if id == 37 {
+        vk_fixed(b, n, end, 24, 8)
+    } else if id == 39 {
+        vk_fixed(b, n, end, 88, 14) && rt.load32(b + 64) == 0 && rt.load64(b + 72) == 0
+    } else if id == 40 {
+        vk_fixed(b, n, end, 80, 15) && vk_project(p, root, b + 24, 39, false)
+    } else if id == 42 {
+        vk_fixed(b, n, end, 72, 30)
+            && rt.load32(b + 20) == 1
+            && rt.load32(b + 32) == 1
+            && gfx_link(c0, 24, 48)
+            && gfx_link(c0, 40, 56)
+            && vk_project(p, root, b + 48, 35, false)
+    } else if id == 43 {
+        vk_fixed(b, n, end, 32, 11)
+    } else if id == 44 {
+        vk_fixed(b, n, end, 80, 31)
+    } else if id == 45 {
+        vk_fixed(b, n, end, 24, 9)
+    } else if id == 46 {
+        n >= 68
+            && end + 8 == b + n
+            && vk_header(b, 16)
+            && gfx_link(c0, 32, 40)
+            && rt.load64(b + 24) >= 20
+            && rt.load64(b + 24) <= n - 48
+            && (rt.load64(b + 24) & 3) == 0
+            && rt.load32(b + 40) == 0x07230203
+    } else if id == 47 {
+        vk_fixed(b, n, end, 104, 1000001000)
+            && rt.load32(b + 64) == 0
+            && rt.load64(b + 72) == 0
+            && vk_project(p, vk_ancestor(root, 41), b + 24, 48, false)
+            && vk_project(p, root, b + 96, 47, true)
+    } else if id == 48 {
+        vk_fixed(b, n, end, 40, window_surface_tag()) && window_surface(p, b)
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn vk_copy_layer(b: u64) -> bool noalloc {
+    // One color layer at mip zero and origin (0,0,0).
+    rt.load32(b) == 1
+        && rt.load32(b + 4) == 0
+        && rt.load32(b + 8) == 0
+        && rt.load32(b + 12) == 1
+        && rt.load32(b + 16) == 0
+        && rt.load32(b + 20) == 0
+        && rt.load32(b + 24) == 0
+}
+
+@private_kernel
+fn vk_clock_info(b: u64) -> bool noalloc {
+    vk_header(b, 1000184000) && clock_info(b)
+}
+
+@private_kernel
+fn vk_layout(p: u64, root: u64, id: u64, a: u64, c0: u64) -> bool noalloc {
+    let links = rt.borrow(PacketLinks, c0)
+    let b = links.data
+    let n = links.len
+    if id >= 2 && id <= 4 || id >= 31 && id <= 48 {
+        vk_create_packet(p, root, id, a, c0)
+    } else if id == 1 || id == 81 {
+        n == 4
+    } else if id == 5 {
+        n == 32 && vk_header(b, 42) && rt.load64(b + 24) == 0
+    } else if id == 8 {
+        n == 216
+            && vk_header(b, 1000044000)
+            && rt.load64(b + 64) == 0
+            && rt.load32(b + 44) <= 1
+            && (
+                if rt.load32(b + 44) == 1 {
+                    vk_header(b + 72, 1000044001)
+                        && gfx_link(c0, 48, 72)
+                        && vk_project(p, root, b + 88, 40, false)
+                        && vk_project(p, root, b + 104, 40, true)
+                } else {
+                    rt.load64(b + 48) == 0
+                }
+            )
+            && (
+                rt.load64(b + 56) == 0
+                    || vk_header(b + 144, 1000044001)
+                        && gfx_link(c0, 56, 144)
+                        && vk_project(p, root, b + 160, 40, false)
+                        && vk_project(p, root, b + 176, 40, true)
+            )
+    } else if id == 9 {
+        n == 8 && vk_project(p, root, b, 3, false)
+    } else if id == 92 {
+        n == 0
+    } else if id == 93 {
+        n == 68
+            && rt.load64(a + 16) == 6
+            && rt.load64(a + 32) == 7
+            && vk_copy_layer(b)
+            && vk_copy_layer(b + 28)
+            && rt.load32(b + 56) > 0
+            && rt.load32(b + 60) > 0
+            && rt.load32(b + 64) == 1
+    } else if id == 97 || id == 98 {
+        let count = rt.load64(a + 8)
+        count > 0
+            && count <= 2
+            && n == count * 32 + 8
+            && rt.load64(a + 24) == b + count * 24
+            && rt.load64(a + 32) == b + count * 32
+            && vk_clock_info(b)
+            && (count == 1 || vk_clock_info(b + 24) && rt.load32(b + 16) != rt.load32(b + 40))
+    } else if id == 99 {
+        (n == 840 || n == 1376)
+            && (b & 7) == 0
+            && rt.load32(b) == 1000059001
+            && (
+                if n == 840 {
+                    rt.load64(b + 8) == 0
+                } else {
+                    gfx_link(c0, 8, 840) && vk_header(b + 840, 1000196000)
+                }
+            )
+    } else if id == 94 || id == 95 || id == 96 {
+        let dst = if id == 94 {
+            rt.load64(a + 24)
+        } else {
+            rt.load64(a + 16)
+        }
+        let stride = if id == 94 {
+            260
+        } else {
+            4
+        }
+        if dst == 0 {
+            n == 4
+        } else {
+            n > 8 && dst == b + 8 && 8 + rt.load32(b) * stride == n
+        }
+    } else if id == 12 || id == 29 || id == 71 || id == 74 {
+        n == 24
+    } else if id == 13 || id == 14 {
+        n == 56
+    } else if id == 22 {
+        n >= 112
+            && vk_header(b, 1000314003)
+            && rt.load32(b + 32) == 0
+            && rt.load64(b + 40) == 0
+            && (
+                if n == 112 {
+                    rt.load32(b + 20) == 1
+                        && rt.load32(b + 48) == 0
+                        && rt.load64(b + 56) == 0
+                        && vk_header(b + 64, 1000314000)
+                        && gfx_link(c0, 24, 64)
+                } else {
+                    n == 160
+                        && rt.load32(b + 20) == 0
+                        && rt.load64(b + 24) == 0
+                        && rt.load32(b + 48) == 1
+                        && vk_header(b + 64, 1000314002)
+                        && gfx_link(c0, 56, 64)
+                        && vk_project(p, root, b + 128, 39, false)
+                }
+            )
+    } else if id == 23 {
+        n > 0
+            && n <= 128
+            && rt.load64(a + 32) == n
+            && rt.load64(a + 24) <= 128 - n
+            && ((rt.load64(a + 24) | n) & 3) == 0
+    } else if id == 28 {
+        n == 16
+    } else if id == 68 || id == 77 || id == 79 || id == 80 || id == 83 {
+        let dst = if id == 68 || id == 77 {
+            rt.load64(a + 16)
+        } else {
+            rt.load64(a + 24)
+        }
+        let stride = if id == 77 {
+            24
+        } else if id == 80 {
+            4
+        } else {
+            8
+        }
+        if dst == 0 {
+            id == 77 && n == 4
+        } else {
+            n >= 8 && dst == b + 8 && 8 + rt.load32(b) * stride <= n
+        }
+    } else if id == 69 {
+        n == 8 && vk_project(p, root, b, 2, false)
+    } else if id == 72 || id == 84 {
+        n == 8
+    } else if id == 75 {
+        n == 520
+    } else if id == 76 {
+        n == 824
+    } else if id == 78 {
+        n == 52
+    } else if id == 82 {
+        n == 1024
+            && (rt.load64(a + 16) == 0 || rt.load64(a + 16) == 64)
+            && rt.load64(a + 24) == 64
+            && rt.load64(a + 32) == 1024
+            && rt.load64(a + 48) == 16
+            && rt.load64(a + 56) == 5
+    } else if id == 85 {
+        n == 88
+            && vk_header(b, 1000001001)
+            && rt.load32(b + 16) == 1
+            && rt.load32(b + 32) == 1
+            && rt.load64(b + 56) == 0
+            && gfx_link(c0, 24, 64)
+            && gfx_link(c0, 40, 72)
+            && gfx_link(c0, 48, 80)
+            && vk_project(p, root, b + 64, 45, false)
+            && vk_project(p, root, b + 72, 47, false)
+    } else if id == 86 {
+        n == 104
+            && vk_header(b, 4)
+            && rt.load32(b + 40) == 1
+            && gfx_link(c0, 48, 72)
+            && vk_project(p, root, b + 72, 2, false)
+            && (
+                if rt.load32(b + 16) == 0 {
+                    rt.load64(b + 24) == 0
+                        && rt.load64(b + 32) == 0
+                        && rt.load32(b + 56) == 0
+                        && rt.load64(b + 64) == 0
+                } else {
+                    rt.load32(b + 16) == 1
+                        && rt.load32(b + 56) == 1
+                        && gfx_link(c0, 24, 80)
+                        && gfx_link(c0, 32, 88)
+                        && gfx_link(c0, 64, 96)
+                        && vk_project(p, root, b + 80, 45, false)
+                        && vk_project(p, root, b + 96, 45, false)
+                }
+            )
+    } else if id == 88 || id == 91 {
+        n == 8 && vk_project(p, root, b, 37, false)
+    } else if id == 90 {
+        n == 88
+            && vk_header(b, 35)
+            && rt.load32(b + 32) == 1
+            && rt.load64(b + 56) == 0
+            && vk_project(p, root, b + 16, 3, false)
+            && (
+                if rt.load32(b + 36) == 7 {
+                    rt.load64(b + 40) == 0
+                        && gfx_link(c0, 48, 64)
+                        && vk_project(p, root, b + 64, 31, false)
+                } else {
+                    rt.load64(b + 48) == 0
+                        && gfx_link(c0, 40, 64)
+                        && (
+                            if rt.load32(b + 36) == 2 {
+                                rt.load64(b + 64) == 0 && vk_project(p, root, b + 72, 40, false)
+                            } else {
+                                rt.load32(b + 36) == 0
+                                    && rt.load64(b + 72) == 0
+                                    && vk_project(p, root, b + 64, 44, false)
+                            }
+                        )
+                }
+            )
+    } else {
+        n == 0
+    }
+}
+
+@private_kernel
+fn vk_fence_pending(fence: u64) -> bool noalloc {
+    let row = rt.borrow(VkFenceRow, fence)
+    let table = rt.borrow(VkDeviceTable, rt.borrow(VkRootRow, row.head.parent).table)
+    row.submit_epoch > table.retired_epoch
+}
+
+@private_kernel
+fn vk_device_pending(device: u64) -> bool noalloc {
+    let table = rt.borrow(VkDeviceTable, rt.borrow(VkRootRow, device).table)
+    table.in_flight_fences != 0 || table.unfenced_in_flight
+}
+
+@private_kernel
+fn vk_submitted(device: u64, fence: u64) noalloc {
+    let table = rt.borrow_mut(VkDeviceTable, rt.borrow(VkRootRow, device).table)
+    table.submit_epoch = table.submit_epoch + 1
+    if fence == 0 {
+        table.unfenced_in_flight = true
+    } else {
+        let row = rt.borrow_mut(VkFenceRow, fence)
+        row.submit_epoch = table.submit_epoch
+        table.in_flight_fences = table.in_flight_fences + 1
+    }
+}
+
+@private_kernel
+fn vk_fence_retired(fence: u64) noalloc {
+    let row = rt.borrow_mut(VkFenceRow, fence)
+    let table = rt.borrow_mut(VkDeviceTable, rt.borrow(VkRootRow, row.head.parent).table)
+    if row.submit_epoch > table.retired_epoch {
+        table.in_flight_fences = table.in_flight_fences - 1
+    }
+    row.submit_epoch = 0
+}
+
+@private_kernel
+fn vk_device_idle(device: u64) noalloc {
+    let table = rt.borrow_mut(VkDeviceTable, rt.borrow(VkRootRow, device).table)
+    table.retired_epoch = table.submit_epoch
+    table.in_flight_fences = 0
+    table.unfenced_in_flight = false
+}
+
+@private_kernel
+fn vk_destroyable(p: u64, obj: u64) -> bool noalloc {
+    let kind = rt.borrow(GfxRowHead, obj).kind
+    let mut ok = kind != 39 || vk_ancestor(obj, 47) == 0
+    if kind == 37 {
+        ok = !vk_fence_pending(obj)
+    }
+    if kind == 41 {
+        let mut child_idx = rt.borrow(GfxRow, obj).first_child
+        while ok && child_idx != gfx_nil() {
+            let cr = gfx_row_at(p, rt.u64(child_idx))
+            let ck = rt.borrow(GfxRowHead, cr).kind
+            if ck == 36 || ck == 48 {
+                ok = false
+            } else if ck == 68 {
+                let mut gc = rt.borrow(GfxRow, cr).first_child
+                while ok && gc != gfx_nil() {
+                    let gcr = gfx_row_at(p, rt.u64(gc))
+                    let gck = rt.borrow(GfxRowHead, gcr).kind
+                    if gck == 36 || gck == 48 {
+                        ok = false
+                    }
+                    gc = rt.borrow(GfxRow, gcr).next_sibling
+                }
+            }
+            child_idx = rt.borrow(GfxRow, cr).next_sibling
+        }
+    } else if kind == 36 {
+        let mut child_idx = rt.borrow(GfxRow, obj).first_child
+        while ok && child_idx != gfx_nil() {
+            let cr = gfx_row_at(p, rt.u64(child_idx))
+            if rt.borrow(GfxRowHead, cr).kind != 72 {
+                ok = false
+            }
+            child_idx = rt.borrow(GfxRow, cr).next_sibling
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_erase(p: u64, obj: u64) noalloc {
+    let kind = rt.borrow(GfxRowHead, obj).kind
+    if kind == 41 || kind == 36 {
+        sys_dealloc(rt.borrow(VkRootRow, obj).table)
+    }
+    if kind == 41 || kind == 36 || kind == 47 || kind == 32 || kind == 34 {
+        let mut child_idx = rt.borrow(GfxRow, obj).first_child
+        while child_idx != gfx_nil() {
+            let child = gfx_row_at(p, rt.u64(child_idx))
+            let next = rt.borrow(GfxRow, child).next_sibling
+            gfx_forget(p, child)
+            child_idx = next
+        }
+    }
+    gfx_forget(p, obj)
+}
+
+@private_kernel
+fn vk_copy(p: u64, id: u64, a: u64, b: u64, n: u64, words: u64) -> bool noalloc {
+    let address = if id == 104 {
+        rt.load64(a + 8)
+    } else {
+        rt.load64(a)
+    }
+    let mapping = gfx_mapping(p, 84, address, n)
+    let device = vk_ancestor(mapping, 36)
+    let mut ok = device != 0 && n > 0 && n == rt.load64(a + 16)
+    if ok {
+        let map = rt.borrow_mut(GfxMapRow, mapping)
+        if id == 108 && words == 4 {
+            let token = rt.load64(a + 24)
+            let fence = gfx_find(p, token, 37)
+            let owner = map.fence_token
+            ok = fence != 0
+                && vk_ancestor(fence, 36) == device
+                && !vk_fence_pending(fence)
+                && (owner == 0 || owner == token)
+            if ok && owner == 0 {
+                map.fence_token = token
+            }
+        } else {
+            ok = !vk_device_pending(device)
+        }
+        if ok {
+            let ptr = map.head.native + (address - map.base)
+            if id == 104 {
+                rt.copy(b, ptr, n)
+            } else {
+                rt.copy(ptr, b, n)
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn vk_enumerated(p: u64, id: u64, args: u64, b: u64, n: u64, dest: u64) -> bool noalloc {
+    let count = rt.load32(b)
+    let stride = if id == 94 {
+        260
+    } else {
+        4
+    }
+    let ok = n == 4 || 8 + count * stride <= n
+    if ok {
+        if id == 94 && n > 4 {
+            let physical = gfx_find(p, rt.load64(args), 68)
+            let mut clocks = 0
+            let mut i = 0
+            while i < count {
+                clocks = clocks | vk_clock_bit(b + 8 + i * 260)
+                i = i + 1
+            }
+            let phys = rt.borrow_mut(VkPhysicalRow, physical)
+            phys.clocks = clocks
+        } else if n > 4 {
+            clock_domains(b + 8, count)
+        }
+        rt.copy(dest, b, n)
+    }
+    ok
+}
+
+@private_kernel
+fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u64) -> u64 noalloc {
+    let links = rt.borrow(PacketLinks, cursor)
+    let b = links.data
+    let n = links.len
+    let args = rt.load64(rows + 32)
+    let dest = rt.load64(rows + 80)
+    let slot = vk_slot(p, root, id)
+    let create = id >= 2 && id <= 4 || id >= 31 && id <= 48
+    let single = create || id == 72 || id == 84
+    let array = id == 68 || id == 83
+    let count = if array {
+        rt.load32(b)
+    } else if single {
+        1
+    } else {
+        0
+    }
+    let parent = if id == 36 {
+        gfx_find(p, rt.load64(args), 68)
+    } else if id == 2 || id == 3 {
+        gfx_find(
+            p,
+            rt.load64(dest + 16),
+            if id == 2 {
+                32
+            } else {
+                34
+            },
+        )
+    } else if id == 83 || id == 84 {
+        gfx_find(
+            p,
+            rt.load64(args + 8),
+            if id == 83 {
+                47
+            } else {
+                4
+            },
+        )
+    } else {
+        root
+    }
+    let kind = if id == 33 {
+        38
+    } else if id == 83 {
+        39
+    } else {
+        id
+    }
+    let mut ok = slot != 0 && count <= 16384
+    let extensions = if id == 36 {
+        vk_device_mask(b, n)
+    } else {
+        0
+    }
+    if id == 36 {
+        let phys = rt.borrow(VkPhysicalRow, parent)
+        ok = ok
+            && rt.u64(phys.api_version) >= 0x403000
+            && ((extensions & 1) == 0 || vk_features_enabled(root, 8))
+            && (extensions & 6 & phys.clocks) == (extensions & 6)
+    }
+    if id == 53 || id == 57 {
+        ok = ok && vk_destroyable(p, root)
+    }
+    let fence = if id == 86 {
+        gfx_find(p, rt.load64(args + 24), 37)
+    } else if id == 73 || id == 54 {
+        gfx_find(p, rt.load64(args + 8), 37)
+    } else if id == 88 || id == 91 {
+        gfx_find(p, rt.load64(dest), 37)
+    } else {
+        0
+    }
+    if id == 86 {
+        let table = rt.borrow(VkDeviceTable, rt.borrow(VkRootRow, root).table)
+        ok = ok
+            && table.submit_epoch != 0xffffffffffffffff
+            && (fence == 0 || !vk_fence_pending(fence))
+    } else if id == 88 {
+        ok = ok && !vk_fence_pending(fence)
+    } else if id == 54 {
+        ok = ok && vk_destroyable(p, fence)
+    } else if id == 55 {
+        ok = ok && vk_destroyable(p, gfx_find(p, rt.load64(args + 8), 39))
+    }
+    if id == 69 {
+        ok = ok
+            && rt.borrow(GfxRowHead, gfx_find(p, rt.load64(dest), 2)).parent
+                == gfx_find(p, rt.load64(args + 8), 32)
+    }
+    let scratch = if count > 0 && ok {
+        sys_alloc(count, 8)
+    } else {
+        0
+    }
+    if id == 84 {
+        let mem = rt.borrow(VkMemoryRow, parent)
+        ok = ok
+            && rt.load64(a + 24) > 0
+            && rt.load64(a + 24) <= mem.size
+            && gfx_child(p, 84, parent) == 0
+            && mem.mappable
+    }
+    let mapping = if id == 89 || id == 70 {
+        gfx_child(p, 84, gfx_find(p, rt.load64(args + 8), 4))
+    } else {
+        0
+    }
+    if id == 89 {
+        ok = ok && mapping != 0
+    }
+    if id == 70 {
+        ok = ok && mapping == 0
+    }
+    let mut i = 0
+    while ok && i < count {
+        ok = scratch != 0
+        if ok {
+            let r = gfx_reserve(p, kind, parent)
+            ok = r != 0
+            if ok {
+                rt.store64(scratch + i * 8, r)
+                if id == 41 || id == 36 {
+                    let cache = sys_alloc(128, 8)
+                    let root_row = rt.borrow_mut(VkRootRow, r)
+                    root_row.table = cache
+                    if id == 36 {
+                        root_row.features = extensions | 192
+                        if rt.load64(b + 8) == b + 128 {
+                            root_row.features = extensions | 224
+                        }
+                    } else {
+                        root_row.features = vk_instance_mask(n)
+                    }
+                    ok = cache != 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    let mut status = if slot == 0 {
+        sys_err(1)
+    } else {
+        sys_err(2)
+    }
+    let mut committed = 0
+    if ok {
+        let offset = if array {
+            8
+        } else if create {
+            if id == 41 {
+                112
+            } else {
+                n - 8
+            }
+        } else {
+            0
+        }
+        if single || array {
+            rt.zero(b + offset, count * 8)
+        } else if id >= 94 && id <= 96 {
+            // Never authorize an extension from caller-supplied output bytes.
+            if n == 4 {
+                rt.zero(b, 4)
+            } else {
+                rt.zero(b + 4, n - 4)
+            }
+        }
+        let mut rc = 0
+        if id == 26 {
+            vk_bias(slot, a)
+        } else {
+            let bits = gfx_call(slot, a)
+            if rt.borrow(VkCaseDesc, gfx_case(p, id)).returns == 1u8 {
+                rc = bits & 0xffffffff
+            }
+        }
+        rt.store64(out, rc)
+        status = 0
+        if rc == 0 && (single || array) {
+            let used = if array {
+                rt.load32(b)
+            } else {
+                1
+            }
+            ok = used <= count
+            let mut k = 0
+            while k < used && ok {
+                ok = rt.load64(b + offset + k * 8) != 0
+                k = k + 1
+            }
+            if ok {
+                while committed < used {
+                    let r = rt.load64(scratch + committed * 8)
+                    let pos = offset + committed * 8
+                    let native = rt.load64(b + pos)
+                    let head = rt.borrow_mut(GfxRowHead, r)
+                    head.native = native
+                    let mut token = head.token
+                    if id == 84 {
+                        token = gfx_map(r, native, rt.load64(a + 24))
+                    } else if id == 4 {
+                        let mem = rt.borrow_mut(VkMemoryRow, r)
+                        mem.size = rt.load64(b + 16)
+                        let index = rt.load32(b + 24)
+                        let physical = rt.borrow(VkPhysicalRow, rt.borrow(GfxRowHead, root).parent)
+                        if index < 32 && (rt.u64(physical.host_visible_mask) & (1 << index)) != 0 {
+                            mem.mappable = true
+                        }
+                    }
+                    rt.store64(dest + pos, token)
+                    committed = committed + 1
+                }
+                if array {
+                    rt.store32(dest, used)
+                }
+            } else {
+                status = sys_err(2)
+            }
+        } else if !single && !array {
+            if id >= 94 && id <= 96 {
+                if (rc == 0 || rc == 5) && !vk_enumerated(p, id, args, b, n, dest) {
+                    status = sys_err(2)
+                }
+            } else if id == 97 || id == 98 {
+                if rc == 0 {
+                    let start = rt.load64(a + 8) * 24
+                    clock_result(p, b, rt.load64(a + 8))
+                    rt.copy(dest + start, b + start, n - start)
+                }
+            } else if id == 99 {
+                // Leave both headers in packet form, including the pNext offset.
+                let physical = gfx_find(p, rt.load64(args), 68)
+                let phys = rt.borrow_mut(VkPhysicalRow, physical)
+                phys.api_version = rt.u32(rt.load32(b + 16))
+                rt.copy(dest + 16, b + 16, 824)
+                if n == 1376 {
+                    rt.copy(dest + 856, b + 856, 520)
+                }
+            } else if id == 1 || id == 71 || id >= 74 && id <= 82 {
+                if id == 76 {
+                    let physical = gfx_find(p, rt.load64(args), 68)
+                    let phys = rt.borrow_mut(VkPhysicalRow, physical)
+                    phys.api_version = rt.u32(rt.load32(b))
+                }
+                if id == 75 {
+                    let physical = gfx_find(p, rt.load64(args), 68)
+                    let mut k = 0
+                    let mut flags = 0
+                    while k < rt.load32(b) && k < 32 {
+                        if (rt.load32(b + 4 + k * 8) & 6) == 6 {
+                            flags = flags | (1 << k)
+                        }
+                        k = k + 1
+                    }
+                    let phys = rt.borrow_mut(VkPhysicalRow, physical)
+                    phys.host_visible_mask = rt.u32(flags)
+                }
+                rt.copy(dest, b, n)
+            }
+            if id == 86 && rc == 0 {
+                vk_submitted(root, fence)
+            } else if id == 66 && rc == 0 {
+                vk_device_idle(root)
+            } else if (id == 73 || id == 91) && rc == 0 {
+                vk_fence_retired(fence)
+            }
+            if id == 89 {
+                gfx_forget(p, mapping)
+            }
+            if id == 69 {
+                gfx_forget(p, gfx_find(p, rt.load64(dest), 2))
+            }
+            if id >= 49 && id <= 65 || id == 70 {
+                let obj = if id == 53 || id == 57 {
+                    root
+                } else {
+                    gfx_find(p, rt.load64(args + 8), 0)
+                }
+                vk_erase(p, obj)
+            }
+        }
+    }
+    if scratch != 0 {
+        while committed < count {
+            let r = rt.load64(scratch + committed * 8)
+            if r != 0 {
+                vk_erase(p, r)
+            }
+            committed = committed + 1
+        }
+        sys_dealloc(scratch)
+    }
+    status
+}
+
+@private_kernel
+fn vk_call(p: u64, id: u64, a: u64, cursor: u64, out: u64, rows: u64, shape: u64) -> u64 noalloc {
+    let spec = rt.borrow(VkCaseDesc, gfx_case(p, id))
+    let first = gfx_find(p, rt.load64(a), vk_kind(id, 0))
+    let root = vk_ancestor(
+        first,
+        if spec.scope == 1u8 {
+            41
+        } else {
+            36
+        },
+    )
+    let mut ok = id == 41 || root != 0
+    // Domains are queried before device creation. Instance slots are shared,
+    // but enumeration grants support only to the physical device queried.
+    if id == 95 || id == 96 {
+        let needed = spec.feature_mask
+        ok = ok && (rt.borrow(VkPhysicalRow, first).clocks & needed) == needed
+    }
+    let mut i = 0
+    while i < rt.load64(rows + 40) && ok {
+        let ch = rt.load8(shape + i)
+        if ch == 104 || ch == 110 {
+            ok = vk_project(p, root, a + i * 8, vk_kind(id, i), ch == 110)
+        }
+        i = i + 1
+    }
+    if ok && vk_layout(p, root, id, a, cursor) && rt.borrow(PacketLinks, cursor).left == 0 {
+        vk_execute(p, id, root, a, cursor, out, rows)
+    } else {
+        sys_err(2)
+    }
+}
+
+@private_kernel
+fn gfx_shape(s: u64, rows: u64, a: u64, b: u64, n: u64) -> bool noalloc {
+    let count = rt.load64(rows + 40)
+    let args = rt.load64(rows + 32)
+    let mask = rt.load64(rows + 48)
+    let mut ok = s != 0
+    let mut i = 0
+    let mut seen = 0
+    while i < count && ok {
+        let ch = rt.load8(s + i)
+        let v = rt.load64(args + 8 * i)
+        rt.store64(a + i * 8, v)
+        if ch == 112 || ch == 111 {
+            ok = v < n && (v & 7) == 0 && (ch == 111 || v == 0)
+            seen = seen | (1 << i)
+            rt.store64(a + i * 8, b + v)
+        } else if ch == 117 || ch == 102 {
+            ok = v <= 0xffffffff
+        } else if ch == 104 || ch == 109 {
+            ok = v != 0
+        } else {
+            ok = ch == 110 || ch == 113 || ch >= 48 && ch <= 50 && v == ch - 48
+        }
+        i = i + 1
+    }
+    ok && seen == mask && rt.load8(s + count) == 0
+}
+
+@private_kernel
+fn gfx_packet(p: u64, rows: u64, op: u64) -> u64 noalloc {
+    let id = rt.load32(rows + 16)
+    let mut status = sys_err(2)
+    let family = if id >= 1 && id <= 99 || id == 104 || id == 108 {
+        3
+    } else {
+        packet_family(id)
+    }
+    if family == op
+        && sys_exact(rows + 96, 8, 1)
+        && sys_loan(rows + 32, 8, 8)
+        && sys_loan(rows + 64, 8, 65536)
+        && sys_loan(
+            rows + 80,
+            1,
+            if id == 92 {
+                0
+            } else if id == 93 {
+                68
+            } else if id == 94 {
+                8 + 1024 * 260
+            } else if id == 95 || id == 96 {
+                8 + 8 * 4
+            } else if id == 97 || id == 98 {
+                72
+            } else if id == 99 {
+                1376
+            } else if id == 36 {
+                800
+            } else {
+                packet_limit(id)
+            },
+        ) {
+        let spec = rt.borrow(VkCaseDesc, gfx_case(p, id))
+        let out = rt.load64(rows + 96)
+        rt.store64(out, 0)
+        let n = rt.load64(rows + 88)
+        let src = rt.load64(rows + 80)
+        let count = rt.load64(rows + 72)
+        let b = sys_alloc(1, n + 8)
+        if b != 0 && spec.present == 1u8 {
+            rt.copy(b, src, n)
+            let cursor = rt.stack_alloc(bytes[PacketLinks], 8)
+            let links = rt.borrow_mut(PacketLinks, cursor)
+            links.data = b
+            links.len = n
+            links.next = rt.load64(rows + 64)
+            links.left = count
+            let a = rt.stack_alloc(64, 8)
+            rt.zero(a, 64)
+            let mut shape = spec.shape
+            let mut ok = gfx_shape(shape, rows, a, b, n)
+            if !ok && spec.alt_shape != 0 {
+                shape = spec.alt_shape
+                ok = gfx_shape(shape, rows, a, b, n)
+            }
+            if id <= 99 {
+                if ok {
+                    status = vk_call(p, id, a, cursor, out, rows, shape)
+                }
+            } else if id == 104 || id == 108 {
+                if ok && count == 0 && vk_copy(p, id, a, src, n, rt.load64(rows + 40)) {
+                    status = 0
+                }
+            } else if packet_call(p, id, a, cursor, out, rows, ok) {
+                status = 0
+            }
+        }
+        sys_dealloc(b)
+    }
+    status
+}
+
+@private_kernel
+fn vk_retire(p: u64, obj: u64, id: u64, root: u64) noalloc {
+    let slot = vk_slot(p, root, id)
+    if slot == 0 {
+        stop(103)
+    } else {
+        let issued = sys_call(
+            slot,
+            rt.borrow(GfxRowHead, root).native,
+            if obj == root {
+                0
+            } else {
+                rt.borrow(GfxRowHead, obj).native
+            },
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        if id == 66 && (issued & 0xffffffff) == 0 {
+            vk_device_idle(root)
+        } else if id != 66 && id != 89 {
+            vk_erase(p, obj)
+        }
+    }
+}
+
+const vk_cleanup_order: Inline[
+    u64,
+    20,
+] = [66, 89, 58, 56, 49, 55, 65, 50, 51, 59, 52, 60, 61, 62, 54, 63, 70, 53, 64, 57]
+
+// Destroys the Vulkan objects of a session, newest and most dependent first.
+@private_kernel
+fn vk_release(p: u64) noalloc {
+    let gfx = rt.borrow(GfxOwner, p)
+    let mut phase = 0
+    while phase < 20 {
+        let id = rt.load64(rt.global(vk_cleanup_order) + 8 * phase)
+        let phase_slot = if phase == 0 {
+            16
+        } else {
+            phase - 1
+        }
+        let mut idx = gfx.vk_phase_head[phase_slot]
+        while idx != gfx_nil() {
+            let obj = gfx_row_at(p, rt.u64(idx))
+            let next = rt.borrow(GfxRow, obj).next_list
+            let head = rt.borrow(GfxRowHead, obj)
+            let root = vk_ancestor(
+                obj,
+                if id == 64 || id == 57 {
+                    41
+                } else {
+                    36
+                },
+            )
+            if root != 0 {
+                if id == 89 {
+                    vk_retire(p, head.parent, id, root)
+                    gfx_forget(p, obj)
+                } else if id != 55 || vk_ancestor(obj, 47) == 0 {
+                    vk_retire(p, obj, id, root)
+                }
+            }
+            idx = next
+        }
+        phase = phase + 1
+    }
+}

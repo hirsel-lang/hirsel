@@ -1,0 +1,226 @@
+// Foreign handles of a Windows program. Every System call runs on the initial thread, one at
+// a time, so a row is never seen during a call and needs no lock or busy word.
+type ForeignOwner {
+    next: u64,
+    ordinal: u64,
+    pointer: u64,
+    kind: u64,
+}
+
+type ForeignArg {
+    value: u64,
+    pointer: u64,
+}
+
+type ForeignParam {
+    kind: u64,
+    mode: u8,
+}
+
+type ForeignCall {
+    invoke: fn(u64, u64) -> u64,
+    params: u64,
+    count: u64,
+    kind: u64,
+    return_canon: u8,
+    waits: u8,
+    releases: u8,
+}
+
+type ForeignKind {
+    invoke: fn(u64, u64) -> u64,
+}
+
+type ForeignPath {
+    offset: u64,
+    count: u64,
+}
+
+type ForeignTest {
+    offset: u64,
+    width: u64,
+    expected: u64,
+    dataful: u64,
+    first: u64,
+    last: u64,
+    base: u64,
+}
+
+const foreign_owners: u64 = 0
+
+const foreign_serial: u64 = 0
+
+@private_kernel
+fn owner_link(ordinal: u64) -> u64 noalloc {
+    let mut link = rt.global(foreign_owners)
+    while rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).ordinal != ordinal {
+        link = rt.load64(link)
+    }
+    link
+}
+
+@private_kernel
+fn foreign_handle(params: u64, i: u64) -> bool noalloc {
+    rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).mode == 3u8
+}
+
+// Fills the native pointer of each handle argument, or returns the reason for a refusal.
+@private_kernel
+fn foreign_handles(params: u64, args: u64, count: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut reason = 0
+    while i < count && reason == 0 {
+        if foreign_handle(params, i) {
+            let arg = rt.borrow_mut(ForeignArg, args + i * bytes[ForeignArg])
+            let row = rt.load64(owner_link(arg.value))
+            if row == 0 {
+                reason = 2
+            } else if rt.borrow(ForeignOwner, row).kind
+                != rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).kind {
+                reason = 4
+            } else {
+                arg.pointer = rt.borrow(ForeignOwner, row).pointer
+                let mut j = 0
+                while j < i {
+                    if foreign_handle(params, j)
+                        && rt.load64(args + j * bytes[ForeignArg]) == arg.value {
+                        reason = 3
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    reason
+}
+
+@private_kernel
+fn deliver_owner(kind: u64, pointer: u64, out: u64) -> u64 noalloc {
+    let mut row = rt.load64(rt.global(foreign_owners))
+    while row != 0 && rt.borrow(ForeignOwner, row).pointer != pointer {
+        row = rt.load64(row)
+    }
+    let mut reason = 5
+    if row == 0 {
+        row = sys_alloc(1, bytes[ForeignOwner])
+        if row == 0 {
+            stop(102)
+        }
+        let id = rt.load64(rt.global(foreign_serial)) + 1
+        rt.store64(rt.global(foreign_serial), id)
+        let owner = rt.borrow_mut(ForeignOwner, row)
+        owner.next = rt.load64(rt.global(foreign_owners))
+        owner.ordinal = id
+        owner.pointer = pointer
+        owner.kind = kind
+        rt.store64(rt.global(foreign_owners), row)
+        rt.store64(out, id)
+        reason = 0
+    }
+    reason
+}
+
+// Runs one call and returns 0, or the reason that `task_foreign_call` raises.
+@private_kernel
+pub fn hirsel_core_foreign_call(call: u64, args: u64, out: u64) -> u64 noalloc {
+    let thunk = rt.borrow(ForeignCall, call)
+    let mut reason = foreign_handles(thunk.params, args, thunk.count)
+    if reason == 0 {
+        if thunk.releases != 0u8 {
+            let link = owner_link(rt.load64(args))
+            let old = rt.load64(link)
+            rt.store64(link, rt.load64(old))
+            sys_dealloc(old)
+        }
+        rt.fp_reset()
+        let bits = thunk.invoke(args, rt.ptr(system_owner))
+        rt.fp_reset()
+        if thunk.kind != 0 && bits != 0 {
+            reason = deliver_owner(thunk.kind, bits, out)
+        } else {
+            rt.store64(out, bits)
+        }
+    }
+    reason
+}
+
+@private_kernel
+fn release_foreign(id: u64) noalloc {
+    let link = owner_link(id)
+    let row = rt.load64(link)
+    if row != 0 {
+        rt.store64(link, rt.load64(row))
+        let kind = rt.borrow(ForeignKind, rt.borrow(ForeignOwner, row).kind)
+        rt.fp_reset()
+        let done = kind.invoke(row + rt.offset_of(ForeignOwner, ordinal), rt.ptr(system_owner))
+        rt.fp_reset()
+        sys_dealloc(row)
+    }
+}
+
+@private_kernel
+fn active_handle(value: u64, test: u64) -> bool noalloc {
+    let check = rt.borrow(ForeignTest, test)
+    let slot = value + check.offset
+    let width = check.width
+    let raw = if width == 1 {
+        rt.load8(slot)
+    } else if width == 2 {
+        rt.load16(slot)
+    } else if width == 4 {
+        rt.load32(slot)
+    } else {
+        rt.load64(slot)
+    }
+    let dataful = check.dataful
+    let mut tag = raw
+    if dataful != 0xffffffffffffffff {
+        let mask = if width == 8 {
+            0xffffffffffffffff
+        } else {
+            (1 << (width * 8)) - 1
+        }
+        let rel = (raw - check.base) & mask
+        let first = check.first
+        tag = if rel <= check.last - first {
+            first + rel
+        } else {
+            dataful
+        }
+    }
+    tag == check.expected
+}
+
+// Releases the live handles of a value, newest first.
+@private_kernel
+pub fn hirsel_core_foreign_cleanup(value: u64, paths: u64, words: u64) noalloc {
+    let mut before = 0
+    let mut more = true
+    while more {
+        let mut path = paths
+        let mut best = 0
+        while path < paths + words * 8 {
+            let header = rt.borrow(ForeignPath, path)
+            let slot = value + header.offset
+            let end = path + bytes[ForeignPath] + bytes[ForeignTest] * header.count
+            path = path + bytes[ForeignPath]
+            let mut active = true
+            while path < end {
+                active = active && active_handle(value, path)
+                path = path + bytes[ForeignTest]
+            }
+            if active {
+                let id = rt.load64(slot)
+                if id > best && (before == 0 || id < before) {
+                    best = id
+                }
+            }
+        }
+        more = best != 0
+        if more {
+            release_foreign(best)
+        }
+        before = best
+    }
+}
