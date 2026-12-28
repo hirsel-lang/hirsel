@@ -1,0 +1,624 @@
+type EditOp {
+    op: u8,
+    tpl_id: u64,
+    child_idx: u64,
+    seed: u64,
+    path: List[u64],
+}
+
+type PackDoc {
+    id: u64,
+    tier_depth: u64,
+    yaml: String,
+    edits: List[EditOp],
+}
+
+type RefuseCase {
+    name: String,
+    yaml: String,
+}
+
+type Counts {
+    nodes: u64,
+    keys: u64,
+    scalars: u64,
+}
+
+type CheckSummary {
+    pre_digest: String,
+    post_digest: String,
+    pre: Counts,
+    post: Counts,
+    destroyed: u64,
+}
+
+type Window {
+    rounds: u64,
+    fifo: Option[(String, String)],
+}
+
+fn parse_limits(input_len: u64) -> yaml.Limits {
+    if input_len <= 65536 {
+        return yaml.Limits(
+            input_bytes: 1048576,
+            allocation_bytes: 8388608,
+            steps: 8388608,
+            depth: 64,
+        )
+    }
+    yaml.Limits(input_bytes: 16777216, allocation_bytes: 268435456, steps: 268435456, depth: 64)
+}
+
+fn read_u32(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 4 > list.len(raw) {
+        return Error("truncated pack")
+    }
+    let v: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    Ok(v)
+}
+
+fn read_u16(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 2 > list.len(raw) {
+        return Error("truncated pack")
+    }
+    let lo: u64 = int.widen(raw[at])
+    let hi: u64 = int.widen(raw[at + 1])
+    at += 2
+    Ok(lo | (hi << 8))
+}
+
+fn push_u32_le(mut out: Bytes, v: u64) {
+    list.push(mut out, int.narrow(v & 0xff))
+    list.push(mut out, int.narrow((v >> 8) & 0xff))
+    list.push(mut out, int.narrow((v >> 16) & 0xff))
+    list.push(mut out, int.narrow((v >> 24) & 0xff))
+}
+
+fn load_pack(d: Dir, path: String) -> Result[List[PackDoc], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 200000000) ?=> |_| string.from("cannot read pack")
+    if list.len(raw) < 8 || raw[0] != b'Y' || raw[1] != b'T' || raw[2] != b'D' || raw[3] != b'1' {
+        return Error("bad pack magic")
+    }
+    let mut at = 4u64
+    let count = read_u32(raw, mut at)?
+    let mut docs: List[PackDoc] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let id = read_u32(raw, mut at)?
+        let tier_depth = read_u32(raw, mut at)?
+        let ylen = read_u32(raw, mut at)?
+        let elen = read_u32(raw, mut at)?
+        if at + ylen > list.len(raw) {
+            return Error("truncated yaml in pack")
+        }
+        let mut ybytes: Bytes = list.with_capacity(ylen)
+        list.append(mut ybytes, list.slice(raw, at, at + ylen))
+        let text = string.from_utf8(take ybytes) ?=> |_| string.from("yaml is not UTF-8")
+        at += ylen
+        let mut edits: List[EditOp] = list.with_capacity(elen)
+        for _ in 0 .. elen {
+            if at + 2 > list.len(raw) {
+                return Error("truncated edit in pack")
+            }
+            let op = raw[at]
+            let plen: u64 = int.widen(raw[at + 1])
+            at += 2
+            let tpl_id = read_u16(raw, mut at)?
+            let child_idx = read_u32(raw, mut at)?
+            let seed = read_u32(raw, mut at)?
+            let mut ep: List[u64] = list.with_capacity(plen)
+            for _ in 0 .. plen {
+                list.push(mut ep, read_u32(raw, mut at)?)
+            }
+            list.push(mut edits, EditOp(op, tpl_id, child_idx, seed, path: take ep))
+        }
+        list.push(mut docs, PackDoc(id, tier_depth, yaml: take text, edits: take edits))
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in pack")
+    }
+    Ok(take docs)
+}
+
+fn load_refuse_pack(d: Dir, path: String) -> Result[List[RefuseCase], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| string.from("cannot read refuse pack")
+    if list.len(raw) < 8 || raw[0] != b'Y' || raw[1] != b'T' || raw[2] != b'R' || raw[3] != b'1' {
+        return Error("bad refuse pack magic")
+    }
+    let mut at = 4u64
+    let count = read_u32(raw, mut at)?
+    let mut out: List[RefuseCase] = list.with_capacity(count)
+    for _ in 0 .. count {
+        let nlen = read_u32(raw, mut at)?
+        let ylen = read_u32(raw, mut at)?
+        if at + nlen + ylen > list.len(raw) {
+            return Error("truncated refuse case")
+        }
+        let mut nb: Bytes = list.with_capacity(nlen)
+        list.append(mut nb, list.slice(raw, at, at + nlen))
+        let name = string.from_utf8(take nb) ?=> |_| string.from("invalid name utf8")
+        at += nlen
+        let mut yb: Bytes = list.with_capacity(ylen)
+        list.append(mut yb, list.slice(raw, at, at + ylen))
+        let text = string.from_utf8(take yb) ?=> |_| string.from("invalid yaml utf8")
+        at += ylen
+        list.push(mut out, RefuseCase(name: take name, yaml: take text))
+    }
+    Ok(take out)
+}
+
+fn parse_one(source: String) -> Result[yaml.Value, String] {
+    let Ok(take mut docs) = yaml.parse_with(source, parse_limits(string.byte_len(source))) else {
+        return Error("yaml parse failed")
+    }
+    if list.len(docs) != 1 {
+        return Error("expected 1 document")
+    }
+    match list.pop(mut docs) {
+        Some(take doc) => Ok(take doc),
+        None => Error("empty document list"),
+    }
+}
+
+fn make_replacement(tpl_id: u64, seed: u64) -> yaml.Value {
+    let k = tpl_id % 3
+    let s_str = "\(seed)"
+    if k == 0 {
+        let mut seq: List[yaml.Value] = list.with_capacity(3)
+        list.push(mut seq, yaml.Integer("\(seed + 1)"))
+        list.push(mut seq, yaml.Integer("\(seed + 2)"))
+        list.push(mut seq, yaml.Integer("\(seed + 3)"))
+
+        let mut m: List[yaml.Entry] = list.with_capacity(4)
+        list.push(mut m, yaml.Entry(key: yaml.Text("tag"), value: yaml.Text("rep-\(s_str)")))
+        list.push(mut m, yaml.Entry(key: yaml.Text("nums"), value: yaml.Sequence(take seq)))
+        list.push(
+            mut m,
+            yaml.Entry(
+                key: yaml.Text("note"),
+                value: yaml.Text("replaced-payload-\(s_str)-extra-long-owned-buffer"),
+            ),
+        )
+        let f: f64 = float.from_int(seed % 10000) * 0.25
+        list.push(mut m, yaml.Entry(key: yaml.Text("score"), value: yaml.Float(float.to_bits64(f))))
+        yaml.Mapping(take m)
+    } else if k == 1 {
+        let mut inner: List[yaml.Entry] = list.with_capacity(2)
+        list.push(mut inner, yaml.Entry(key: yaml.Text("id"), value: yaml.Integer(clone(s_str))))
+        list.push(mut inner, yaml.Entry(key: yaml.Text("ok"), value: yaml.Boolean((seed & 1) != 0)))
+
+        let mut seq: List[yaml.Value] = list.with_capacity(4)
+        list.push(mut seq, yaml.Null)
+        list.push(mut seq, yaml.Boolean((seed & 2) != 0))
+        list.push(mut seq, yaml.Text("long-seq-item-\(s_str)-abcdefghijklmnopqrstuvwxyz"))
+        list.push(mut seq, yaml.Mapping(take inner))
+        yaml.Sequence(take seq)
+    } else {
+        let mut inner: List[yaml.Entry] = list.with_capacity(2)
+        list.push(mut inner, yaml.Entry(key: yaml.Text("a"), value: yaml.Integer("\(seed * 3)")))
+        list.push(mut inner, yaml.Entry(key: yaml.Text("b"), value: yaml.Text("v-\(s_str)")))
+
+        let mut seq: List[yaml.Value] = list.with_capacity(2)
+        list.push(mut seq, yaml.Text("x-\(s_str)"))
+        list.push(mut seq, yaml.Text("y-\(s_str)"))
+
+        let mut m: List[yaml.Entry] = list.with_capacity(2)
+        list.push(mut m, yaml.Entry(key: yaml.Text("meta"), value: yaml.Mapping(take inner)))
+        list.push(mut m, yaml.Entry(key: yaml.Text("tags"), value: yaml.Sequence(take seq)))
+        yaml.Mapping(take m)
+    }
+}
+
+fn apply_one_edit(take node: yaml.Value, edit: EditOp, at: u64) -> yaml.Value {
+    if at == list.len(edit.path) {
+        if edit.op == 0 {
+            return match take node {
+                yaml.Sequence(take mut items) => {
+                    let _ = std.list.remove(mut items, edit.child_idx)
+                    yaml.Sequence(take items)
+                },
+                yaml.Mapping(take mut entries) => {
+                    let _ = std.list.remove(mut entries, edit.child_idx)
+                    yaml.Mapping(take entries)
+                },
+                yaml.Null => yaml.Null,
+                yaml.Boolean(b) => yaml.Boolean(b),
+                yaml.Integer(take s) => yaml.Integer(take s),
+                yaml.Float(bits) => yaml.Float(bits),
+                yaml.Text(take s) => yaml.Text(take s),
+            }
+        }
+        let rep = make_replacement(edit.tpl_id, edit.seed)
+        return match take node {
+            yaml.Sequence(take mut items) => {
+                let _ = list.set(mut items, edit.child_idx, take rep)
+                yaml.Sequence(take items)
+            },
+            yaml.Mapping(take mut entries) => {
+                let old_entry = list.set(
+                    mut entries,
+                    edit.child_idx,
+                    yaml.Entry(key: yaml.Null, value: yaml.Null),
+                )
+                let yaml.Entry(key: take k, value: _) = take old_entry
+                let _ = list.set(
+                    mut entries,
+                    edit.child_idx,
+                    yaml.Entry(key: take k, value: take rep),
+                )
+                yaml.Mapping(take entries)
+            },
+            yaml.Null => yaml.Null,
+            yaml.Boolean(b) => yaml.Boolean(b),
+            yaml.Integer(take s) => yaml.Integer(take s),
+            yaml.Float(bits) => yaml.Float(bits),
+            yaml.Text(take s) => yaml.Text(take s),
+        }
+    }
+    let step = edit.path[at]
+    match take node {
+        yaml.Sequence(take mut items) => {
+            let old = list.set(mut items, step, yaml.Null)
+            let updated = apply_one_edit(take old, edit, at + 1)
+            let _ = list.set(mut items, step, take updated)
+            yaml.Sequence(take items)
+        },
+        yaml.Mapping(take mut entries) => {
+            let old_entry = list.set(
+                mut entries,
+                step,
+                yaml.Entry(key: yaml.Null, value: yaml.Null),
+            )
+            let yaml.Entry(key: take k, value: take v) = take old_entry
+            let updated = apply_one_edit(take v, edit, at + 1)
+            let _ = list.set(mut entries, step, yaml.Entry(key: take k, value: take updated))
+            yaml.Mapping(take entries)
+        },
+        yaml.Null => yaml.Null,
+        yaml.Boolean(b) => yaml.Boolean(b),
+        yaml.Integer(take s) => yaml.Integer(take s),
+        yaml.Float(bits) => yaml.Float(bits),
+        yaml.Text(take s) => yaml.Text(take s),
+    }
+}
+
+fn apply_edits(take root: yaml.Value, edits: List[EditOp]) -> yaml.Value {
+    let mut cur = take root
+    for e in edits {
+        cur = apply_one_edit(take cur, e, 0)
+    }
+    take cur
+}
+
+fn sha_u8(mut h: std.sha256.Sha256, b: u8) {
+    std.sha256.add_byte(mut h, b)
+}
+
+fn sha_u64_le(mut h: std.sha256.Sha256, v: u64) {
+    std.sha256.add_byte(mut h, int.narrow(v & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 8) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 16) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 24) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 32) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 40) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 48) & 0xff))
+    std.sha256.add_byte(mut h, int.narrow((v >> 56) & 0xff))
+}
+
+fn hash_value(mut h: std.sha256.Sha256, v: yaml.Value, mut c: Counts) {
+    c.nodes += 1
+    match v {
+        yaml.Null => {
+            c.scalars += 1
+            sha_u8(mut h, 0)
+        },
+        yaml.Boolean(b) => {
+            c.scalars += 1
+            sha_u8(mut h, 1)
+            sha_u8(
+                mut h,
+                if b {
+                    1
+                } else {
+                    0
+                },
+            )
+        },
+        yaml.Integer(s) => {
+            c.scalars += 1
+            let raw = string.as_bytes(s)
+            sha_u8(mut h, 2)
+            sha_u64_le(mut h, list.len(raw))
+            std.sha256.add(mut h, raw, 0, list.len(raw))
+        },
+        yaml.Float(bits) => {
+            c.scalars += 1
+            sha_u8(mut h, 3)
+            sha_u64_le(mut h, bits)
+        },
+        yaml.Text(s) => {
+            c.scalars += 1
+            let raw = string.as_bytes(s)
+            sha_u8(mut h, 4)
+            sha_u64_le(mut h, list.len(raw))
+            std.sha256.add(mut h, raw, 0, list.len(raw))
+        },
+        yaml.Sequence(items) => {
+            sha_u8(mut h, 5)
+            sha_u64_le(mut h, list.len(items))
+            for it in items {
+                hash_value(mut h, it, mut c)
+            }
+        },
+        yaml.Mapping(entries) => {
+            sha_u8(mut h, 6)
+            sha_u64_le(mut h, list.len(entries))
+            for e in entries {
+                c.keys += 1
+                hash_value(mut h, e.key, mut c)
+                hash_value(mut h, e.value, mut c)
+            }
+        },
+    }
+}
+
+fn destroy_counting(take v: yaml.Value) -> u64 {
+    match take v {
+        yaml.Sequence(take mut items) => {
+            let mut cnt = 1u64
+            while let Some(take it) = list.pop(mut items) {
+                cnt += destroy_counting(take it)
+            }
+            cnt
+        },
+        yaml.Mapping(take mut entries) => {
+            let mut cnt = 1u64
+            while let Some(take e) = list.pop(mut entries) {
+                let yaml.Entry(key: take k, value: take val) = take e
+                cnt += destroy_counting(take k)
+                cnt += destroy_counting(take val)
+            }
+            cnt
+        },
+        yaml.Null | yaml.Boolean(..) | yaml.Integer(..) | yaml.Float(..) | yaml.Text(..) => 1u64,
+    }
+}
+
+fn root_size(v: yaml.Value) -> u64 {
+    match v {
+        yaml.Sequence(items) => list.len(items),
+        yaml.Mapping(entries) => list.len(entries),
+        yaml.Null | yaml.Boolean(..) | yaml.Integer(..) | yaml.Float(..) | yaml.Text(..) => 1,
+    }
+}
+
+fn drop_batches(take _batches: List[List[yaml.Value]]) {}
+
+fn check_pack(
+    docs: List[PackDoc],
+    out: Stdout,
+    print_per_doc: bool,
+) -> Result[CheckSummary, String] waits {
+    let mut pre_all = std.sha256.start()
+    let mut post_all = std.sha256.start()
+    let mut pre = Counts(nodes: 0, keys: 0, scalars: 0)
+    let mut post = Counts(nodes: 0, keys: 0, scalars: 0)
+    let mut destroyed = 0u64
+
+    for d in docs {
+        let mut tree = parse_one(d.yaml)?
+        let mut dh1 = std.sha256.start()
+        let mut c1 = Counts(nodes: 0, keys: 0, scalars: 0)
+        hash_value(mut dh1, tree, mut c1)
+        let hex1 = std.sha256.hex_of(std.sha256.finish(dh1))
+        let h1b = string.as_bytes(hex1)
+        std.sha256.add(mut pre_all, h1b, 0, list.len(h1b))
+        pre.nodes += c1.nodes
+        pre.keys += c1.keys
+        pre.scalars += c1.scalars
+
+        tree = apply_edits(take tree, d.edits)
+        let mut dh2 = std.sha256.start()
+        let mut c2 = Counts(nodes: 0, keys: 0, scalars: 0)
+        hash_value(mut dh2, tree, mut c2)
+        let hex2 = std.sha256.hex_of(std.sha256.finish(dh2))
+        let h2b = string.as_bytes(hex2)
+        std.sha256.add(mut post_all, h2b, 0, list.len(h2b))
+        post.nodes += c2.nodes
+        post.keys += c2.keys
+        post.scalars += c2.scalars
+
+        destroyed += destroy_counting(take tree)
+
+        if print_per_doc {
+            stdout.write(
+                out, "\(d.id) \(hex1) \(hex2) \(c1.nodes) \(c1.keys) \(c1.scalars) \(c2.nodes) \(c2.keys) \(c2.scalars)\n",
+            )
+                ?=> |_| string.from("stdout")
+        }
+    }
+
+    Ok(CheckSummary(
+        pre_digest: std.sha256.hex_of(std.sha256.finish(pre_all)),
+        post_digest: std.sha256.hex_of(std.sha256.finish(post_all)),
+        pre,
+        post,
+        destroyed,
+    ))
+}
+
+fn start(d: Dir, clock: Clock, w: Window) -> Result[u64, String] waits {
+    toggle(d, w.fifo, "enable\n")?
+    Ok(host.mono_ns(clock))
+}
+
+fn stop(d: Dir, clock: Clock, w: Window, begin: u64) -> Result[u64, String] waits {
+    let elapsed = host.mono_ns(clock) - begin
+    toggle(d, w.fifo, "disable\n")?
+    Ok(elapsed)
+}
+
+fn run_emit_pack(
+    d: Dir,
+    in_path: String,
+    out_path: String,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let docs = load_pack(d, in_path)?
+    let mut pack: Bytes = list.new()
+    list.append(mut pack, b"YTD1")
+    push_u32_le(mut pack, list.len(docs))
+    let mut all = std.sha256.start()
+    let mut tot = Counts(nodes: 0, keys: 0, scalars: 0)
+    let lim = parse_limits(16777216)
+    for doc in docs {
+        let mut tree = parse_one(doc.yaml)?
+        tree = apply_edits(take tree, doc.edits)
+        let mut dh = std.sha256.start()
+        let mut c = Counts(nodes: 0, keys: 0, scalars: 0)
+        hash_value(mut dh, tree, mut c)
+        let hex = std.sha256.hex_of(std.sha256.finish(dh))
+        let hb = string.as_bytes(hex)
+        std.sha256.add(mut all, hb, 0, list.len(hb))
+        tot.nodes += c.nodes
+        tot.keys += c.keys
+        tot.scalars += c.scalars
+
+        let mut emitted: Bytes = list.new()
+        let mut list_one: List[yaml.Value] = list.with_capacity(1)
+        list.push(mut list_one, take tree)
+        if let Error(_) = yaml.emit(mut emitted, list_one, lim) {
+            return Error("yaml.emit failed on doc \(doc.id)")
+        }
+        push_u32_le(mut pack, doc.id)
+        push_u32_le(mut pack, doc.tier_depth)
+        push_u32_le(mut pack, list.len(emitted))
+        push_u32_le(mut pack, 0)
+        list.append(mut pack, emitted)
+    }
+    std.file.write(d, out_path, pack) ?=> |_| string.from("cannot write emit pack")
+    let digest = std.sha256.hex_of(std.sha256.finish(all))
+    stdout.write(
+        out, "{\"docs\":\(list.len(docs)),\"nodes\":\(tot.nodes),\"keys\":\(tot.keys),\"scalars\":\(tot.scalars),\"digest\":\"\(digest)\"}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(cmd) = args.get(argv, 0) else {
+        return Error("usage: <job|teardown|dump|emit-pack|check-refuse> ...")
+    }
+    if cmd == "check-refuse" {
+        let Some(path) = args.get(argv, 1) else {
+            return Error("missing refuse pack path")
+        }
+        let cases = load_refuse_pack(d, path)?
+        let mut refused = 0u64
+        for c in cases {
+            match yaml.parse_with(c.yaml, parse_limits(string.byte_len(c.yaml))) {
+                Ok(_) => return Error("refuse FAILED (hirsel accepted): \(c.name)"),
+                Error(_) => {
+                    refused += 1
+                },
+            }
+        }
+        stdout.write(out, "{\"refused\":\(refused),\"total\":\(list.len(cases))}\n")
+            ?=> |_| string.from("stdout")
+        return Ok(())
+    }
+    if cmd == "dump" {
+        let Some(path) = args.get(argv, 1) else {
+            return Error("missing pack path")
+        }
+        let docs = load_pack(d, path)?
+        let _ = check_pack(docs, out, true)?
+        return Ok(())
+    }
+    if cmd == "emit-pack" {
+        let (Some(in_path), Some(out_path)) = (args.get(argv, 1), args.get(argv, 2)) else {
+            return Error("usage: emit-pack IN OUT")
+        }
+        return run_emit_pack(d, in_path, out_path, out)
+    }
+
+    let (Some(path), Some(rtext)) = (args.get(argv, 1), args.get(argv, 2)) else {
+        return Error("usage: <job|teardown> PACK ROUNDS [--perf-fifo CTL ACK]")
+    }
+    let rounds: u64 = int.parse(rtext) ?=> |_| string.from("invalid rounds")
+    if rounds == 0 {
+        return Error("invalid rounds")
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 3), args.get(argv, 4), args.get(argv, 5)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let w = Window(rounds, fifo: take fifo)
+    let docs = load_pack(d, path)?
+    let chk = check_pack(docs, out, false)?
+    if chk.destroyed != chk.post.nodes {
+        return Error("destroyed node count mismatch")
+    }
+
+    if cmd == "job" {
+        let mut sink = 0u64
+        let begin = start(d, clock, w)?
+        for _ in 0 .. rounds {
+            for doc in docs {
+                let mut tree = parse_one(doc.yaml)?
+                tree = apply_edits(take tree, doc.edits)
+                sink += root_size(tree)
+            }
+        }
+        let ns = stop(d, clock, w, begin)?
+        let total_docs = rounds * list.len(docs)
+        let total_nodes = rounds * chk.pre.nodes
+        let sink_flag = if sink != 0 {
+            1u64
+        } else {
+            0u64
+        }
+        stdout.write(
+            out, "{\"rounds\":\(rounds),\"docs\":\(total_docs),\"nodes\":\(total_nodes),\"pre_nodes\":\(chk.pre.nodes),\"post_nodes\":\(chk.post.nodes),\"pre_keys\":\(chk.pre.keys),\"post_keys\":\(chk.post.keys),\"pre_scalars\":\(chk.pre.scalars),\"post_scalars\":\(chk.post.scalars),\"destroyed_nodes\":\(chk.destroyed),\"pre_digest\":\"\(chk.pre_digest)\",\"post_digest\":\"\(chk.post_digest)\",\"sink\":\(sink_flag),\"kernel_ns\":\(ns)}\n",
+        )
+            ?=> |_| string.from("stdout")
+        return Ok(())
+    }
+    if cmd == "teardown" {
+        let mut batches: List[List[yaml.Value]] = list.with_capacity(rounds)
+        for _ in 0 .. rounds {
+            let mut trees: List[yaml.Value] = list.with_capacity(list.len(docs))
+            for doc in docs {
+                let mut tree = parse_one(doc.yaml)?
+                tree = apply_edits(take tree, doc.edits)
+                list.push(mut trees, take tree)
+            }
+            list.push(mut batches, take trees)
+        }
+        let begin = start(d, clock, w)?
+        drop_batches(take batches)
+        let ns = stop(d, clock, w, begin)?
+        let total_docs = rounds * list.len(docs)
+        let total_nodes = rounds * chk.post.nodes
+        stdout.write(
+            out, "{\"rounds\":\(rounds),\"docs\":\(total_docs),\"nodes\":\(total_nodes),\"pre_nodes\":\(chk.pre.nodes),\"post_nodes\":\(chk.post.nodes),\"pre_keys\":\(chk.pre.keys),\"post_keys\":\(chk.post.keys),\"pre_scalars\":\(chk.pre.scalars),\"post_scalars\":\(chk.post.scalars),\"destroyed_nodes\":\(chk.destroyed),\"pre_digest\":\"\(chk.pre_digest)\",\"post_digest\":\"\(chk.post_digest)\",\"kernel_ns\":\(ns)}\n",
+        )
+            ?=> |_| string.from("stdout")
+        return Ok(())
+    }
+    Error("unknown command")
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
