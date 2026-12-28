@@ -36,7 +36,7 @@ The relay accepts a plaintext stream. A direct TCP listener reads no PROXY
 header and uses the accepted connection's addresses. On the shared TLS port
 (TURN-11), the ingress terminates TLS and routes on the TURN hostname in SNI without
 requiring ALPN. It binds
-[`place.turn.idle_timeout`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L51)
+[`place.turn.idle_timeout`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L54)
 in milliseconds at activation. The exact cross-owner bound with the allocation lifetime
 is part of the relay settings below.
 
@@ -53,6 +53,7 @@ nonce, source limits and mapped-address response in TURN-5 and TURN-7.
 ```hirsel signatures turn/turn
 pub type Family: key = V4 | V6
 pub type Algorithm: key = Md5 | Sha256
+pub type PasswordAlgorithms: key = Sha256First | Md5First | Md5Only
 pub type Transport: key = Datagram | Stream
 
 pub type Now { mono_ns: u64, unix_s: u64 }
@@ -63,7 +64,7 @@ pub type TurnError = Config | ClientSetting(ClientSettingsError) | RelaySetting(
     | Clock | Closed(Failure) | NotAllocated | Unpermitted(Addr)
                    | ChannelsFull | StreamsFull | Framing | Wire(stun_ice.Error)
                    | Secret(SecretError) | Mac(MacError) | Capacity(Capacity)
-pub type Failure = Local | Rejected(u16) | Timeout | Credentials | Mismatch | Disconnected
+pub type Failure = Local | Rejected(u16) | Timeout | Integrity | Credentials | Mismatch | Disconnected
 ```
 
 The caller supplies monotonic nanoseconds for timers and Unix seconds for wall-time
@@ -94,7 +95,9 @@ pub type Header { method: u16, class: Class, transaction: Transaction, length: u
 
 pub fn header(packet: Bytes) -> Result[Header, Error]
 pub fn attrs(packet: Bytes, mut out: List[Attr]) -> Result[Integrity, Error]
+pub fn attrs_with(packet: Bytes, strict_trailers: bool, mut out: List[Attr]) -> Result[Integrity, Error]
 pub fn verify_key(packet: Bytes, key: Key, mut scratch: Bytes) -> Result[Integrity, Error]
+pub fn verify_key_with(packet: Bytes, key: Key, strict_trailers: bool, mut scratch: Bytes) -> Result[Integrity, Error]
 
 pub opaque type Builder
 pub fn start(method: u16, class: Class, tx: Transaction, mut out: Bytes) -> Result[Builder, Error]
@@ -105,12 +108,21 @@ pub fn finish(take b: Builder, integrity: Integrity, key: Key, fingerprint: bool
 ```
 
 `header` reads the RFC 8489 §5 header. `attrs` appends attribute value ranges in
-wire order and checks lengths, padding and integrity-trailer order. After
-MESSAGE-INTEGRITY it accepts only MESSAGE-INTEGRITY-SHA256 and FINGERPRINT, in
-that order if both occur. Only FINGERPRINT may follow MESSAGE-INTEGRITY-SHA256.
-Hirsel rejects a misplaced trailer to keep a single accepted attribute order.
-RFC 8489 §9 directs receivers to ignore unexpected attributes after integrity. An unknown comprehension-required kind yields
+wire order and checks lengths and padding. After MESSAGE-INTEGRITY it reads only
+MESSAGE-INTEGRITY-SHA256 and FINGERPRINT, and after MESSAGE-INTEGRITY-SHA256 only
+FINGERPRINT. It ignores every other attribute there (RFC 8489 §§14.5, 14.6), known
+or unknown, leaves it out of `out`, and never answers it with 420. No integrity
+tag covers such an attribute, so it can change nothing: not a relay request, an
+indication, a client's state or an ICE agent's role, priority or nomination.
+FINGERPRINT is the last attribute (§14.7), so any attribute after it is an error.
+An unknown comprehension-required kind in the covered part yields
 `UnknownRequired(kind)`. TURN-5 specifies when it may receive a 420.
+
+`attrs_with` and `verify_key_with` with `strict_trailers` true refuse a message that
+has an ignored attribute with `BadAttribute(kind)`. `attrs` and `verify_key` are the
+same functions with it false. `decode_with` and `verify_with` give Binding messages the
+choice, and `full_strict_trailers(agent, true)` and `lite_strict_trailers(agent, true)`
+set it for one ICE agent.
 
 `Key.Short` holds ICE password bytes. `Key.Long` holds the derived `Secret[Bytes]` of
 TURN-5. Signing requires `mac`, verification requires `mac` or `verify`.
@@ -152,7 +164,10 @@ The nonce is the RFC 8489 §9.2 cookie followed by the base64 feature word, the
 issue time in hex, and the first 16 bytes of a keyed tag in hex. The issue time
 is `floor(mono_ns / 10^6)` encoded as eight big-endian bytes. The tag is
 HMAC-SHA256 over those bytes followed by the ingress kind, canonical local
-address and canonical client address. TURN-2 supplies both addresses behind H1.
+address, canonical client address and the PASSWORD-ALGORITHMS value sent with the
+nonce. TURN-2 supplies both addresses behind H1. A nonce whose feature word was
+altered, or that was issued with another list, fails the check
+(RFC 8489 §9.2.1).
 The nonce key has `mac`. A caller can supply it directly or derive it with
 `derive_hkdf_sha256(master, "", "hirsel turn nonce", 32, "mac")`.
 To verify a nonce, the relay recomputes the HMAC and compares its truncated tag
@@ -186,15 +201,28 @@ table leaves established allocations and stream clients able to proceed.
 Binding returns XOR-MAPPED-ADDRESS without integrity. Indications and ChannelData
 carry no request authentication. For other requests, including Refresh, apply
 the following order. A challenge carries REALM, a fresh NONCE and
-PASSWORD-ALGORITHMS containing SHA-256 then MD5 with no parameters.
+PASSWORD-ALGORITHMS with no parameters. The TURN-7 settings choose the list:
+
+| Settings | Offered, in order |
+|---|---|
+| `password_algorithms: Sha256First`, the default | SHA-256, MD5 |
+| `password_algorithms: Md5First` | MD5, SHA-256 |
+| `password_algorithms: Md5Only` | MD5 |
+| `require_sha256: true` | SHA-256 |
+
+A client that follows RFC 8489 §9.2.5 takes the first entry it supports.
 RFC 8489 §9.2.4 defines the base exchange.
 
 1. Missing both integrity attributes gives an unsigned 401 challenge.
 2. With integrity present, missing a name (USERNAME or USERHASH), REALM or NONCE
    gives an unsigned 400.
 3. If both password-algorithm attributes are absent, process the request as MD5.
-   Otherwise the request must echo the exact list and select one entry. A missing
-   attribute or mismatch gives 400.
+   Under `require_sha256` such a request gives a 401 challenge without key
+   derivation. Otherwise the request must echo the exact list and select one entry.
+   One attribute alone, another list or another selection gives an unsigned 400,
+   or a 438 challenge if its nonce was not issued with the current list.
+   Under `require_sha256`, a request that selects SHA-256 and carries only
+   MESSAGE-INTEGRITY gives 400.
 4. USERHASH, a username outside the minted grammar, a revoked subject, or an
    expiry outside `unix_s < expiry <= unix_s + credential_max_s` gives a 401
    challenge.
@@ -224,29 +252,42 @@ MESSAGE-INTEGRITY-SHA256 (RFC 8489 §9.2.4).
 #### Client authentication
 
 The client's initial request has no integrity. On a 401 with REALM and NONCE the client
-derives one key per realm and algorithm and retries once. It prefers SHA-256
-when the cookie advertises password algorithms and the list includes it.
-Otherwise it uses MD5 when available. Preferring SHA-256 selects the stronger
-supported algorithm even when the server lists MD5 first, a departure from
-RFC 8489 §9.2.5. Once offered PASSWORD-ALGORITHMS, the client refuses a
-downgrade from a selected SHA-256 to MD5 for that server. A second 401 for the
+derives one key per realm and algorithm and retries once. It takes the first
+algorithm it supports from PASSWORD-ALGORITHMS, in the server's order, and echoes the
+whole list with its selection (RFC 8489 §9.2.5). It supports SHA-256 and MD5 without
+parameters. Without the nonce cookie or the list it uses MD5.
+
+A 401 or 438 whose cookie advertises password algorithms but carries no list is
+never retried (§9.2.5). Neither is one whose list is malformed or offers
+nothing the client supports, nor a later challenge without a list once the server has
+sent one. The client counts and discards each, so someone on the path who strips the
+list causes a refusal and never a request signed with MD5. A second 401 for the
 same credentials ends the request with a refusal (TURN-6). A 438 retries with
-the new nonce and the same key.
+the new nonce, and keeps the selected algorithm and key while the new list still has
+that algorithm.
+
+`require_sha256` accepts SHA-256 alone. The client then discards a challenge that does not
+offer it, including a 438 that would move an open allocation from SHA-256 to MD5, and
+refuses a response signed with MESSAGE-INTEGRITY. A server that never offers SHA-256
+ends the client with `Closed(Timeout)`.
 
 A capacity refusal during derivation leaves the client ready to process the same
 401 again and reports `Capacity`. Other secret failures are fatal. The client
 checks any integrity attribute supplied in a response, including a 401 or 438.
 Replies to a request with integrity must verify except that a 401 or a
 pre-verification 438 challenge may be unsigned (RFC 8489 §§9.2.4–9.2.5).
-The client counts and discards an unsigned 400 and counts tampered responses.
-It discards a bad tag on either transport,
-including on a stream, where RFC 8489 §9.2.5 calls for ending the transaction.
-A discarded packet leaves the transaction pending for its TURN-6 deadline.
+The client counts and discards an unsigned 400. A response with wrong or missing
+integrity counts as `tampered`. On a datagram transport it is discarded and the transaction
+stays pending for its TURN-6 deadline. If that deadline passes, the failure is
+`Integrity` and not `Timeout`. On a stream the transaction ends at once with
+`Integrity` (RFC 8489 §9.2.5).
 
 ### TURN-6: The client
 
 ```hirsel signatures turn/turn
 pub type ClientConfig {
+    require_sha256: bool,
+    strict_trailers: bool,
     transport: Transport,
     family: Family,
     lifetime_s: u32,
@@ -259,6 +300,8 @@ pub type ClientConfig {
     refresh_margin: u64
 }
 pub type ClientSettings {
+    require_sha256: Option[bool],
+    strict_trailers: Option[bool],
     transport: Option[Transport],
     family: Option[Family],
     lifetime_s: Option[u32],
@@ -305,25 +348,25 @@ quarantine. The client uses a Send indication until ChannelBind succeeds.
 
 `send_to` frames `slot[lo..hi)` in place and returns the range to transmit.
 Leave `HEADROOM` before the payload and room for up to three pad bytes after it.
-Exceeding [`place.turn.client.payload_max`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L23)
+Exceeding [`place.turn.client.payload_max`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L26)
 gives `Config`.
 An IP without an installed permission yields `Unpermitted(peer)` before any
 write. A received Data indication or ChannelData message yields
 `Data(peer, range)` pointing into the input packet.
 
-RFC 8489 §§6.2.1–6.2.2 use [`place.turn.client.rto_ms`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L18),
-[`place.turn.client.rc`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L19),
-[`place.turn.client.rm`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L20) and
-[`place.turn.client.ti_ms`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L21). Datagram send
+RFC 8489 §§6.2.1–6.2.2 use [`place.turn.client.rto_ms`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L21),
+[`place.turn.client.rc`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L22),
+[`place.turn.client.rm`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L23) and
+[`place.turn.client.ti_ms`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L24). Datagram send
 number `k`, starting at zero, is due at `(2^k - 1) * rto_ms` after the first
 send. After `rc` sends, the final wait is `rm * rto_ms`. A stream transaction
 sends once and expires at `ti_ms`. An Allocate or Refresh timeout closes with
-`Timeout`. A CreatePermission or ChannelBind timeout drops the affected
-permission or channel and leaves the client open.
+`Timeout`, or with `Integrity` as TURN-5 says. A CreatePermission or ChannelBind
+timeout drops the affected permission or channel and leaves the client open.
 
 The client schedules the allocation refresh from receipt of the grant
 (RFC 8656 §§3, 8.3). If the granted lifetime exceeds
-[`place.turn.refresh_margin`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L24), the
+[`place.turn.refresh_margin`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L27), the
 delay is the lifetime minus the margin. Otherwise the delay is half the
 granted lifetime. For a wanted permission or channel it refreshes at the
 RFC 8656 §9 or §12 lifetime minus the same margin. To close an allocation, `close` sends one
@@ -349,6 +392,9 @@ pub type Allow: send { prefix: Prefix, ports_lo: u16, ports_hi: u16 }
 pub type PeerPolicy: send { deny: List[Prefix], allow: List[Allow], local: List[Ip] }
 
 pub type RelayConfig: send {
+    password_algorithms: PasswordAlgorithms,
+    require_sha256: bool,
+    strict_trailers: bool,
     realm: Bytes,
     lifetime_s: u32,
     lifetime_max_s: u32,
@@ -367,6 +413,9 @@ pub type RelayConfig: send {
     policy: PeerPolicy
 }
 pub type RelaySettings: send {
+    password_algorithms: Option[PasswordAlgorithms],
+    require_sha256: Option[bool],
+    strict_trailers: Option[bool],
     lifetime_s: Option[u32],
     lifetime_max_s: Option[u32],
     nonce_s: Option[u32],
@@ -383,7 +432,7 @@ pub type RelaySettings: send {
     idle_timeout: Option[u32],
 }
 
-pub type RelaySettingsError: key = Lifetime | LifetimeMax | NonceLifetime | CredentialLifetime
+pub type RelaySettingsError: key = AlgorithmConflict | Lifetime | LifetimeMax | NonceLifetime | CredentialLifetime
     | Quota | PermissionCount | BindingCount | StreamCount | SourceStreams | AllocateTime | Sources
     | IdleTimeout | IdleTimeoutBelowLifetimeMax
 
@@ -414,18 +463,30 @@ pub fn relay_counts(r: Relay) -> RelayCounts noalloc
 
 The client decodes `turn.ClientSettings` with `read_client_settings` and resolves
 its configuration with `client_config` before calling `client`. The open checks
-[`place.turn.client.transport`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L15),
-[`place.turn.client.family`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L16),
-[`place.turn.client.lifetime_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L17)
-and [`place.turn.client.channels`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L22)
+[`place.turn.client.transport`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L18),
+[`place.turn.client.family`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L19),
+[`place.turn.client.lifetime_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L20)
+and [`place.turn.client.channels`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L25)
 with its timers and payload limit. A zero requested client lifetime asks for
 the server's default. The realm must satisfy the settings table.
+`turn.RelaySettings` has 17 fields and `turn.ClientSettings` has 12, so the
+`std.data.Limits.collection` given to each decoder must be at least that.
 
 | Owner | Setting | Default | Meaning |
 |---|---|---|---|
+| Client | `require_sha256` | `false` | Refuse every algorithm but SHA-256 (TURN-5) |
+| Client | `strict_trailers` | `false` | Refuse a message with an attribute TURN-4 ignores |
+| Relay | `password_algorithms` | `Sha256First` | The offered password algorithms and their order (TURN-5) |
+| Relay | `require_sha256` | `false` | Offer only SHA-256 and refuse a client that cannot use it |
+| Relay | `strict_trailers` | `false` | Drop a message with an attribute TURN-4 ignores, and count it as `malformed` |
 | Relay | `policy.deny`, `policy.allow`, `policy.local` | Empty lists | Operator exclusions, exceptions and host addresses |
 | Standalone SFU | Allocation count | Caller supplies | Number of bound relay sockets |
 | Local demo and browser fixture | Allocation count | 16 | Pool size supplied to the standalone deployment |
+
+`require_sha256` on the relay shuts out every client that knows only MD5. That includes
+coturn's client and Pion, which predate RFC 8489's password algorithms: they
+sign with MESSAGE-INTEGRITY, get a 401 again and report wrong credentials. Leave it off
+while such clients must connect. It refuses `Md5Only` with `AlgorithmConflict`.
 
 The relay decodes `turn.RelaySettings` with `read_relay_settings` and resolves it
 with `relay_config`. `relay` checks the profile before opening. It reserves the
@@ -435,21 +496,21 @@ returns `Capacity`, and an empty pool, duplicate addresses or invalid peer polic
 returns `Config`.
 
 The allocation policy binds
-[`place.turn.lifetime_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L38),
-[`place.turn.lifetime_max_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L39),
-[`place.turn.nonce_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L40),
-[`place.turn.credential_max_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L41),
-[`place.turn.quota`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L42),
-[`place.turn.permissions`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L43)
-and [`place.turn.channels`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L44).
+[`place.turn.lifetime_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L41),
+[`place.turn.lifetime_max_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L42),
+[`place.turn.nonce_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L43),
+[`place.turn.credential_max_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L44),
+[`place.turn.quota`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L45),
+[`place.turn.permissions`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L46)
+and [`place.turn.channels`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L47).
 The front and authentication gate bind
-[`place.turn.streams`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L45),
-[`place.turn.streams_per_source`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L46),
-[`place.turn.allocate_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L80),
-[`place.turn.sources`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L48),
-[`place.turn.challenge_per_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L49),
-[`place.turn.derive_per_source_s`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L50)
-and [`place.turn.idle_timeout`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/relay.hirsel#L51).
+[`place.turn.streams`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L48),
+[`place.turn.streams_per_source`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L49),
+[`place.turn.allocate_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L92),
+[`place.turn.sources`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L51),
+[`place.turn.challenge_per_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L52),
+[`place.turn.derive_per_source_s`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L53)
+and [`place.turn.idle_timeout`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/relay.hirsel#L54).
 
 The TURN front's exact cross-owner bound is
 
@@ -463,7 +524,7 @@ A shorter front timeout refuses before activation with the typed relation
 `place.turn.lifetime_max_s` relation. Equality is the
 accepted boundary. RFC 8656 §7 caps the grant at the server's maximum allowed lifetime,
 and §8 requires a client preserving the allocation to refresh it before expiry. Under the
-[`place.turn.refresh_margin`](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn/client.hirsel#L24) rule a
+[`place.turn.refresh_margin`](https://github.com/hirsel-lang/realtime/blob/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn/client.hirsel#L27) rule a
 positive grant longer than the margin refreshes at lifetime minus the positive margin,
 while a grant at or below the margin refreshes after half its lifetime. Both send times are
 strictly before allocation expiry, so a timeout equal to the maximum expiry cannot close
@@ -683,4 +744,4 @@ the firewall fallback port (443), plain TCP needs a dedicated address and TLS
 uses the H1 front.
 
 The package is `hirsel.ai/turn@1`, published from the
-[realtime repository](https://github.com/hirsel-lang/realtime/tree/106520de3018dbf66b2feb4b6aeb57cb4d87915a/turn).
+[realtime repository](https://github.com/hirsel-lang/realtime/tree/595fc0120ac3a9c0003a1e8c954ffab97cc8d732/turn).
