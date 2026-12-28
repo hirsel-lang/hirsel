@@ -12,12 +12,18 @@ type OriginStep: plain =
     | StopPath(u64)
     | FromCall(callee: u64, slot: u64, value: u64)
 
+// The type that context gives an expression. `Unwritten` is a place where no type is
+// expected, so a scalar field is copied there and never lent. `Untold` promises nothing.
+type ExpectedType: plain = Untold | Unwritten | Written(unit: u32, ty: source.syntax.TypeId)
+
 type BorrowPlan {
     solved: u64,
     changed: u64,
     uses: List[BorrowUse],
     origin_places: List[source.borrow_contract.ResultOrigin],
     steps: List[OriginStep],
+    // Whether a step reads a later one, as a loop's second turn reads its first.
+    cyclic: bool,
     result: Option[u64],
     returned: u32,
     calls: List[u64],
@@ -42,6 +48,7 @@ scoped type BorrowEnv {
 type BorrowExit: plain {
     label: u32,
     is_block: bool,
+    expected: ExpectedType,
     origins: Option[u64],
 }
 
@@ -75,6 +82,7 @@ type BorrowWalk {
     seen_callee: List[u32],
     seen_epoch: u32,
     breaks: List[BorrowExit],
+    expected: ExpectedType,
     plan: BorrowPlan,
     closure: bool,
 }
@@ -490,6 +498,223 @@ fn join_origins(mut w: BorrowWalk, left: Option[u64], right: Option[u64]) -> Opt
     origin_step(mut w, JoinOrigins(a, b))
 }
 
+// Whether a value of type `t`, written in `unit`, surely holds no borrow. An alias holds
+// what the type it names holds.
+fn owned_type(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId, depth: u64) -> bool {
+    if depth > MOST_ALIAS_DEPTH || holds_borrow(m, unit, t) {
+        return false
+    }
+    let parts = match source.syntax.type_expr_of(m, t) {
+        source.syntax.UnitType(..) => return true,
+        source.syntax.Inferred(..) | source.syntax.BoundTerms(..) => return false,
+        FnType(scope: s, ..) => return s == source.syntax.PLAIN || types.owning_scope(s),
+        TupleType(items: r, ..) => r,
+        Named(args: r, ..) | Qualified(args: r, ..) => {
+            let Some(name) = signature_name(m, unit, t) else {
+                return false
+            }
+            if let Some(AliasDecl(a)) = name.decl {
+                if !owned_type(m, name.unit, m.aliases[int.widen(a)].ty, depth + 1) {
+                    return false
+                }
+            }
+            r
+        }
+    }
+    for i in low(parts) .. high(parts) {
+        if !owned_type(m, unit, m.type_args[i], depth) {
+            return false
+        }
+    }
+    true
+}
+
+fn expects_owned(m: source.syntax.Module, expected: ExpectedType) -> bool {
+    match expected {
+        Written(unit: u, ty: t) => owned_type(m, u, t, 0),
+        Untold | Unwritten => false,
+    }
+}
+
+fn result_expected(m: source.syntax.Module, w: BorrowWalk) -> ExpectedType {
+    let f = m.functions[w.function]
+    if w.closure {
+        return Untold
+    }
+    match f.result {
+        Some(t) => Written(unit: f.unit, ty: t),
+        None => Untold,
+    }
+}
+
+// What the payload of `Ok`, `Some` or `Error` is expected to be, given what the call is.
+fn payload_expected(m: source.syntax.Module, expected: ExpectedType, n: u32) -> ExpectedType {
+    let Written(unit: u, ty: t) = expected else {
+        return expected
+    }
+    let Named(name: head, args: a) = source.syntax.type_expr_of(m, t) else {
+        return Untold
+    }
+    let k = if core_type(m, head, "Result") && a.len == 2 {
+        if spelled(m, n, "Ok") {
+            0u64
+        } else if spelled(m, n, "Error") {
+            1u64
+        } else {
+            return Untold
+        }
+    } else if core_type(m, head, "Option") && a.len == 1 && spelled(m, n, "Some") {
+        0u64
+    } else {
+        return Untold
+    }
+    Written(unit: u, ty: m.type_args[low(a) + k])
+}
+
+fn item_expected(m: source.syntax.Module, expected: ExpectedType, i: u64) -> ExpectedType {
+    let Written(unit: u, ty: t) = expected else {
+        return expected
+    }
+    if let TupleType(
+        items: items,
+        ..,
+    ) = source.syntax.type_expr_of(m, t) && i < int.widen(items.len) {
+        return Written(unit: u, ty: m.type_args[low(items) + i])
+    }
+    Untold
+}
+
+// What argument `a` of the constructor or core function `n` is expected to be. A view in a
+// payload other than those of `Ok`, `Some` and `Error` is always written `view`.
+fn argument_expected(
+    m: source.syntax.Module,
+    env: BorrowEnv,
+    w: BorrowWalk,
+    expected: ExpectedType,
+    n: u32,
+    a: source.syntax.Arg,
+) -> ExpectedType {
+    if a.label != source.syntax.NO_TOKEN {
+        if let Some(row) = record_in(m, m.functions[w.function].unit, n) {
+            let r = m.records[int.widen(row)]
+            if let Some(k) = field_number(m, env.names, row, a.label) {
+                return Written(unit: r.unit, ty: m.fields[low(r.fields) + int.widen(k)].ty)
+            }
+        }
+    }
+    if spelled(m, n, "Ok") || spelled(m, n, "Some") || spelled(m, n, "Error") {
+        return payload_expected(m, expected, n)
+    }
+    Unwritten
+}
+
+// Whether argument `a` gives its constructor or tuple no borrow.
+fn owned_argument(
+    m: source.syntax.Module,
+    env: BorrowEnv,
+    mut w: BorrowWalk,
+    expected: ExpectedType,
+    a: source.syntax.Arg,
+) -> bool {
+    match expected {
+        Untold => false,
+        Written(..) => expects_owned(m, expected),
+        Unwritten => {
+            if a.mode != source.syntax.PLAIN {
+                return false
+            }
+            let Some((_, ty, _)) = borrow_place(m, env, mut w, a.value) else {
+                return false
+            }
+            ty != types.NO_TYPE
+                && int.widen(ty) < types.FIRST_COMPOSITE
+                && types.plain(m, env.ctx.tys, env.ctx.field_ty, ty)
+        }
+    }
+}
+
+fn expect_operand(
+    m: source.syntax.Module,
+    env: BorrowEnv,
+    mut w: BorrowWalk,
+    e: source.syntax.ExprId,
+    a: BorrowAction,
+    expected: ExpectedType,
+) -> Option[u64] {
+    w.expected = expected
+    borrow_operand(m, env, mut w, e, a)
+}
+
+fn expect_expr(
+    m: source.syntax.Module,
+    env: BorrowEnv,
+    mut w: BorrowWalk,
+    e: source.syntax.ExprId,
+    expected: ExpectedType,
+) -> Option[u64] {
+    w.expected = expected
+    borrow_expr(m, env, mut w, e)
+}
+
+fn note_result(mut w: BorrowWalk, values: Option[u64]) {
+    let prior = w.plan.result
+    let joined = join_origins(mut w, prior, values)
+    w.plan.result = joined
+}
+
+// What the error of a failed `?` or `?=>` is expected to be, or None where it leaves no
+// payload in the function's result.
+fn error_expected(m: source.syntax.Module, w: BorrowWalk) -> Option[ExpectedType] {
+    if w.closure || !w.track_origins {
+        return None
+    }
+    let result = result_expected(m, w)
+    if let Written(ty: t, ..) = result {
+        if let Named(name: head, args: a) = source.syntax.type_expr_of(m, t) {
+            if core_type(m, head, "Option") && a.len == 1 {
+                return None
+            }
+            if core_type(m, head, "Result") && a.len == 2 {
+                let error = Written(unit: m.functions[w.function].unit, ty: m.type_args[low(a) + 1])
+                return if expects_owned(m, error) {
+                    None
+                } else {
+                    Some(error)
+                }
+            }
+        }
+    }
+    Some(Untold)
+}
+
+// A turn of a loop reads what the turn before it left in each local. Give each local a step
+// for its value at the start of a turn, to be joined with its value at the end.
+fn open_loop(mut w: BorrowWalk) -> List[Option[u64]] {
+    let before = ir.dup(w.sources)
+    for i in 0u64 .. list.len(before) {
+        let at = list.len(w.plan.steps)
+        let start = origin_step(mut w, JoinOrigins(at, at))
+        w.sources[i] = start
+    }
+    take before
+}
+
+fn close_loop(mut w: BorrowWalk, first: u64, before: List[Option[u64]]) {
+    for i in 0u64 .. list.len(before) {
+        let at = first + i
+        let start = option.unwrap_or(before[i], at)
+        let after = option.unwrap_or(w.sources[i], at)
+        if after == at {
+            w.plan.steps[at] = JoinOrigins(start, start)
+            w.sources[i] = before[i]
+        } else {
+            w.plan.steps[at] = JoinOrigins(start, after)
+            w.plan.cyclic = true
+            w.sources[i] = Some(at)
+        }
+    }
+}
+
 fn record_access(
     m: source.syntax.Module,
     env: BorrowEnv,
@@ -765,6 +990,7 @@ fn borrow_call(
     call: source.syntax.ExprId,
     target: source.syntax.ExprId,
     args: source.syntax.Range,
+    expected: ExpectedType,
 ) -> Option[u64] {
     let (callee, _) = written_callee(m, target)
     let mut resolved = false
@@ -779,6 +1005,15 @@ fn borrow_call(
     } else if !callee_may_be_direct(m, w, callee) {
         resolved = true
         let _ = borrow_expr(m, env, mut w, callee)
+    }
+    // The bare name of a constructor or core function that no local or function hides.
+    let mut built: Option[u32] = None
+    if w.track_origins && !resolved {
+        direct = template_callee(m, env.ctx, m.functions[w.function], w.locals, callee)
+        resolved = true
+        if let Name(token: n) = source.syntax.expr(m, callee) && direct == None {
+            built = Some(n)
+        }
     }
     let mut out: Option[u64] = None
     for i in 0u64 .. int.widen(args.len) {
@@ -813,7 +1048,11 @@ fn borrow_call(
             let _ = record_access(m, env, mut w, k, [], access, n)
             continue
         }
-        let Some(value) = borrow_operand(m, env, mut w, a.value, access) else {
+        let wanted = match built {
+            Some(n) => argument_expected(m, env, w, expected, n, a),
+            None => Untold,
+        }
+        let Some(value) = expect_operand(m, env, mut w, a.value, access, wanted) else {
             continue
         }
         if !resolved {
@@ -849,21 +1088,12 @@ fn borrow_call(
             ) && i != 0 && listed(core_names(source.syntax.spelling(m, q)), token_text(m, n)) {
                 continue
             }
-            if let Name(token: n) = source.syntax.expr(m, callee) {
-                if spelled(m, n, "Error") || spelled(m, n, "clone") {
-                    continue
-                }
-                if a.label != source.syntax.NO_TOKEN && w.capture == None {
-                    if let Some(row) = record_in(m, m.functions[w.function].unit, n) {
-                        let r = m.records[int.widen(row)]
-                        if let Some(k) = field_number(m, env.names, row, a.label) {
-                            let t = m.fields[low(r.fields) + int.widen(k)].ty
-                            if !holds_borrow(m, r.unit, t) {
-                                continue
-                            }
-                        }
-                    }
-                }
+            // `clone` takes no scoped value, so what it returns is owned.
+            if let Some(n) = built && spelled(m, n, "clone") {
+                continue
+            }
+            if owned_argument(m, env, mut w, wanted, a) {
+                continue
             }
             let step = origin_step(mut w, StopPath(value))
             out = join_origins(mut w, out, step)
@@ -886,6 +1116,7 @@ fn borrow_operand(
     e: source.syntax.ExprId,
     a: BorrowAction,
 ) -> Option[u64] {
+    let expected = replace(mut w.expected, Untold)
     if let Some((param, ty, tpl)) = borrow_place(m, env, mut w, e) {
         let inline_rec = inline_record_type(m, env.ctx, ty, tpl) != None
         let action = if inline_rec {
@@ -954,7 +1185,7 @@ fn borrow_operand(
             | source.syntax.SizeOf(..)
             | source.syntax.Unset(..)
             | source.syntax.Entered(..)
-            | source.syntax.Update(..) => borrow_expr(m, env, mut w, e),
+            | source.syntax.Update(..) => expect_expr(m, env, mut w, e, expected),
     }
 }
 
@@ -1066,6 +1297,7 @@ fn borrow_expr(
     e: source.syntax.ExprId,
 ) -> Option[u64] {
     let mark = list.len(w.locals)
+    let expected = replace(mut w.expected, Untold)
     let mut out: Option[u64] = None
     match source.syntax.expr(m, e) {
         Name(token: n) if !w.track_origins && w.capture == None => {
@@ -1087,15 +1319,22 @@ fn borrow_expr(
             x,
             DirectAccess(md == source.syntax.TAKE || md == source.syntax.MUT),
         ),
-        Call(callee: t, args: a, ..) => return borrow_call(m, env, mut w, e, t, a),
+        Call(callee: t, args: a, ..) => return borrow_call(m, env, mut w, e, t, a, expected),
         Block(stmts: r, tail: tail, label: label, ..) => {
             if label != source.syntax.NO_TOKEN {
-                list.push(mut w.breaks, BorrowExit(label: label, is_block: true, origins: None))
+                list.push(
+                    mut w.breaks,
+                    BorrowExit(label: label, is_block: true, expected: expected, origins: None),
+                )
             }
             for i in low(r) .. high(r) {
                 match m.stmts[i] {
-                    Let(name: n, value: v, ..) => {
-                        let values = borrow_expr(m, env, mut w, v)
+                    Let(name: n, ty: t, value: v, ..) => {
+                        let written = match t {
+                            Some(ty) => Written(unit: m.functions[w.function].unit, ty: ty),
+                            None => Unwritten,
+                        }
+                        let values = expect_expr(m, env, mut w, v, written)
                         borrow_bind(m, mut w, n, values)
                     }
                     Assign(target: x, value: v, ..) => {
@@ -1117,7 +1356,7 @@ fn borrow_expr(
                 }
             }
             if let Some(x) = tail {
-                out = borrow_expr(m, env, mut w, x)
+                out = expect_expr(m, env, mut w, x, expected)
             }
             if label != source.syntax.NO_TOKEN {
                 if let Some(frame) = list.pop(mut w.breaks) {
@@ -1127,9 +1366,9 @@ fn borrow_expr(
         }
         If(condition: cond, yes: y, no: no, ..) => {
             let _ = borrow_expr(m, env, mut w, cond)
-            out = borrow_expr(m, env, mut w, y)
+            out = expect_expr(m, env, mut w, y, expected)
             if let Some(n) = no {
-                let other = borrow_expr(m, env, mut w, n)
+                let other = expect_expr(m, env, mut w, n, expected)
                 out = join_origins(mut w, out, other)
             }
         }
@@ -1153,7 +1392,7 @@ fn borrow_expr(
             let values = if option.is_some(projected) {
                 None
             } else {
-                borrow_operand(m, env, mut w, x, DirectAccess(write))
+                expect_operand(m, env, mut w, x, DirectAccess(write), Unwritten)
             }
             for i in low(arms) .. high(arms) {
                 let arm = m.arms[i]
@@ -1165,7 +1404,7 @@ fn borrow_expr(
                 if let Some(g) = arm.guard {
                     let _ = borrow_expr(m, env, mut w, g)
                 }
-                let result = borrow_expr(m, env, mut w, arm.body)
+                let result = expect_expr(m, env, mut w, arm.body, expected)
                 out = join_origins(mut w, out, result)
                 borrow_pop(m, mut w, mark)
             }
@@ -1179,12 +1418,11 @@ fn borrow_expr(
             w.closure = outer
         }
         Return(value: Some(x), ..) => {
-            let result = borrow_expr(m, env, mut w, x)
+            let written = result_expected(m, w)
+            let result = expect_expr(m, env, mut w, x, written)
             if !w.closure && w.track_origins {
                 w.plan.returned = token_of(m, x)
-                let prior = w.plan.result
-                let joined = join_origins(mut w, prior, result)
-                w.plan.result = joined
+                note_result(mut w, result)
             }
         }
         TryMap(value: x, param: p, mapper: mapper, ..) => {
@@ -1192,15 +1430,33 @@ fn borrow_expr(
             if p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
                 borrow_bind(m, mut w, p, out)
             }
-            let _ = borrow_expr(m, env, mut w, mapper)
+            let error = error_expected(m, w)
+            let mapped = expect_expr(m, env, mut w, mapper, option.unwrap_or(error, Untold))
+            if option.is_some(error) {
+                note_result(mut w, mapped)
+                // A bare path may name a constructor or function that is given the payload.
+                if p == source.syntax.NO_TOKEN {
+                    if let Name(..) | Field(..) = source.syntax.expr(m, mapper) {
+                        note_result(mut w, out)
+                    }
+                }
+            }
         }
-        Ascribe(value: x, ..)
-            | Try(value: x, ..)
-            | Entered(body: x, ..)
-            | RegionBlock(body: x, ..) => return borrow_expr(m, env, mut w, x),
+        Try(value: x, ..) => {
+            out = borrow_expr(m, env, mut w, x)
+            if option.is_some(error_expected(m, w)) {
+                note_result(mut w, out)
+            }
+        }
+        Ascribe(value: x, ty: t, ..) => {
+            let written = Written(unit: m.functions[w.function].unit, ty: t)
+            return expect_expr(m, env, mut w, x, written)
+        }
+        Entered(body: x, ..)
+            | RegionBlock(body: x, ..) => return expect_expr(m, env, mut w, x, expected),
         Bound(size: size, body: body, ..) | StepBound(size: size, body: body, ..) => {
             let _ = borrow_expr(m, env, mut w, size)
-            return borrow_expr(m, env, mut w, body)
+            return expect_expr(m, env, mut w, body, expected)
         }
         Tuple(items: r, ..) | Elements(items: r, ..) | Format(fields: r, ..) => {
             let is_tuple = if let Tuple(..) = source.syntax.expr(m, e) {
@@ -1210,15 +1466,21 @@ fn borrow_expr(
             }
             for i in low(r) .. high(r) {
                 let a = m.args[i]
-                let values = borrow_operand(
+                let wanted = if is_tuple {
+                    item_expected(m, expected, i - low(r))
+                } else {
+                    Untold
+                }
+                let values = expect_operand(
                     m,
                     env,
                     mut w,
                     a.value,
                     DirectAccess(a.mode == source.syntax.TAKE || a.mode == source.syntax.MUT),
+                    wanted,
                 )
-                if is_tuple && tuple_view_item(m, w, i - low(r), a) {
-                    if let Some(v) = values {
+                if let Some(v) = values && is_tuple {
+                    if !owned_argument(m, env, mut w, wanted, a) {
                         let step = origin_step(mut w, StopPath(v))
                         out = join_origins(mut w, out, step)
                     }
@@ -1233,8 +1495,11 @@ fn borrow_expr(
         }
         For(pattern: p, iter: x, body: b, ..) => {
             let items = borrow_operand(m, env, mut w, x, DirectAccess(lends_mut(m, p)))
+            let first = list.len(w.plan.steps)
+            let before = open_loop(mut w)
             borrow_pattern(m, mut w, p, items)
             let _ = borrow_expr(m, env, mut w, b)
+            close_loop(mut w, first, before)
         }
         Interval(low: a, high: b, ..) => {
             let _ = borrow_expr(m, env, mut w, a)
@@ -1253,33 +1518,49 @@ fn borrow_expr(
             let _ = borrow_expr(m, env, mut w, x)
         }
         While(condition: cond, limit: limit, body: body, ..) => {
-            let _ = borrow_expr(m, env, mut w, cond)
             if let Some(x) = limit {
                 let _ = borrow_expr(m, env, mut w, x)
             }
+            let first = list.len(w.plan.steps)
+            let before = open_loop(mut w)
+            let _ = borrow_expr(m, env, mut w, cond)
             let _ = borrow_expr(m, env, mut w, body)
+            close_loop(mut w, first, before)
         }
         Loop(limit: limit, body: body, label: label, ..) => {
             if let Some(x) = limit {
                 let _ = borrow_expr(m, env, mut w, x)
             }
-            list.push(mut w.breaks, BorrowExit(label: label, is_block: false, origins: None))
+            list.push(
+                mut w.breaks,
+                BorrowExit(label: label, is_block: false, expected: expected, origins: None),
+            )
+            let first = list.len(w.plan.steps)
+            let before = open_loop(mut w)
             let _ = borrow_expr(m, env, mut w, body)
+            close_loop(mut w, first, before)
             if let Some(frame) = list.pop(mut w.breaks) {
                 out = frame.origins
             }
         }
         Break(label: label, value: Some(x), ..) => {
-            let result = borrow_expr(m, env, mut w, x)
             let mut i = list.len(w.breaks)
-            while i > 0 && result != None {
+            let mut target: Option[u64] = None
+            while i > 0 && target == None {
                 i -= 1
-                let frame = w.breaks[i]
-                if jump_matches(m, label, frame.label, frame.is_block) {
-                    let joined = join_origins(mut w, frame.origins, result)
-                    w.breaks[i].origins = joined
-                    break
+                if jump_matches(m, label, w.breaks[i].label, w.breaks[i].is_block) {
+                    target = Some(i)
                 }
+            }
+            let wanted = match target {
+                Some(k) => w.breaks[k].expected,
+                None => Untold,
+            }
+            let result = expect_expr(m, env, mut w, x, wanted)
+            if let Some(k) = target {
+                let prior = w.breaks[k].origins
+                let joined = join_origins(mut w, prior, result)
+                w.breaks[k].origins = joined
             }
         }
         Unary(operand: x, ..) => {
@@ -1325,30 +1606,6 @@ fn borrow_expr(
     out
 }
 
-fn tuple_view_item(m: source.syntax.Module, w: BorrowWalk, i: u64, a: source.syntax.Arg) -> bool {
-    if w.capture != None || w.closure {
-        return false
-    }
-    if a.mode == source.syntax.VIEW {
-        return true
-    }
-    let f = m.functions[w.function]
-    if let Some(t) = f.result {
-        let mut result = t
-        while let Some((_, inner)) = success_type(m, result) {
-            result = inner
-        }
-        if let TupleType(
-            items: items,
-            ..,
-        ) = source.syntax.type_expr_of(m, result) && i < int.widen(items.len) {
-            let item = m.type_args[low(items) + i]
-            return holds_borrow(m, f.unit, item)
-        }
-    }
-    true
-}
-
 fn new_borrow_walk(n_callees: u64) -> BorrowWalk {
     let mut seen: List[u32] = list.with_capacity(n_callees)
     ir.fill(mut seen, n_callees, 0u32)
@@ -1382,6 +1639,7 @@ fn new_borrow_walk(n_callees: u64) -> BorrowWalk {
         seen_callee: take seen,
         seen_epoch: 0,
         breaks: [],
+        expected: Untold,
         plan: empty_borrow_plan(),
         closure: false,
     )
@@ -1438,6 +1696,7 @@ fn reset_borrow_walk(
     ir.clear(mut w.sources)
     w.seen_epoch += 1
     ir.clear(mut w.breaks)
+    w.expected = Untold
     w.plan = take plan
     w.closure = capture != None
 }
@@ -1480,11 +1739,10 @@ fn borrow_body(
         list.push(mut w.param_tys, ty)
         list.push(mut w.param_shadow, 0u32)
     }
-    let tail = borrow_expr(m, env, mut w, f.body)
+    let written = result_expected(m, w)
+    let tail = expect_expr(m, env, mut w, f.body, written)
     if w.track_origins {
-        let prior = w.plan.result
-        let joined = join_origins(mut w, prior, tail)
-        w.plan.result = joined
+        note_result(mut w, tail)
     }
     for k in 0u64 .. n_params {
         let base = if w.plan.infer[k] {
@@ -1688,11 +1946,13 @@ fn widen_recursive_paths(
 fn add_tracked_origins(
     mut out: List[(source.borrow_contract.ResultOrigin, bool)],
     values: List[(source.borrow_contract.ResultOrigin, bool)],
-) {
+) -> bool {
+    let mut grew = false
     for (v, exact) in values {
         let mut merged = false
         for i in 0u64 .. list.len(out) {
             if out[i].0 == v {
+                grew = grew || out[i].1 && !exact
                 out[i].1 = out[i].1 && exact
                 merged = true
                 break
@@ -1700,55 +1960,79 @@ fn add_tracked_origins(
         }
         if !merged {
             list.push(mut out, (clone(v), exact))
+            grew = true
         }
     }
+    grew
+}
+
+fn step_origins(
+    c: Ctx,
+    plan: BorrowPlan,
+    values: List[List[(source.borrow_contract.ResultOrigin, bool)]],
+    step: OriginStep,
+) -> List[(source.borrow_contract.ResultOrigin, bool)] {
+    let mut out: List[(source.borrow_contract.ResultOrigin, bool)] = []
+    match step {
+        FromPlace(k) => list.push(mut out, (clone(plan.origin_places[k]), true)),
+        JoinOrigins(a, b) => {
+            out = clone(values[a])
+            if a != b {
+                let _ = add_tracked_origins(mut out, values[b])
+            }
+        }
+        StopPath(k) => {
+            for (v, _) in values[k] {
+                let _ = add_tracked_origins(mut out, [(clone(v), false)])
+            }
+        }
+        FromCall(callee: g, slot: k, value: j) => {
+            for root in c.borrow_contracts[g].results {
+                if int.widen(root.param) != k {
+                    continue
+                }
+                for (v, exact) in values[j] {
+                    let mut path = clone(v.path)
+                    if exact {
+                        list.append(mut path, root.path)
+                    }
+                    let from = source.borrow_contract.ResultOrigin(param: v.param, path: take path)
+                    let _ = add_tracked_origins(mut out, [(take from, false)])
+                }
+            }
+        }
+    }
+    take out
 }
 
 fn borrow_results(c: Ctx, plan: BorrowPlan) -> List[source.borrow_contract.ResultOrigin] {
     let Some(last) = plan.result else {
         return []
     }
-    let mut values: List[List[(source.borrow_contract.ResultOrigin, bool)]] = []
-    for i in 0u64 .. last + 1 {
-        let mut out: List[(source.borrow_contract.ResultOrigin, bool)] = []
-        match plan.steps[i] {
-            FromPlace(k) => list.push(mut out, (clone(plan.origin_places[k]), true)),
-            JoinOrigins(a, b) => {
-                out = clone(values[a])
-                add_tracked_origins(mut out, values[b])
-            }
-            StopPath(k) => {
-                for (v, _) in values[k] {
-                    add_tracked_origins(mut out, [(clone(v), false)])
-                }
-            }
-            FromCall(callee: g, slot: k, value: j) => {
-                for root in c.borrow_contracts[g].results {
-                    if int.widen(root.param) != k {
-                        continue
-                    }
-                    for (v, exact) in values[j] {
-                        let mut path = clone(v.path)
-                        if exact {
-                            list.append(mut path, root.path)
-                        }
-                        add_tracked_origins(
-                            mut out,
-                            [
-                                (
-                                    source.borrow_contract.ResultOrigin(
-                                        param: v.param,
-                                        path: take path,
-                                    ),
-                                    false,
-                                ),
-                            ],
-                        )
-                    }
-                }
+    let n = if plan.cyclic {
+        list.len(plan.steps)
+    } else {
+        last + 1
+    }
+    let mut values: List[List[(source.borrow_contract.ResultOrigin, bool)]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut values, [])
+    }
+    // Each turn only adds paths, or ends one, among the finitely many the steps can make.
+    loop {
+        let mut grew = false
+        for i in 0u64 .. n {
+            let out = step_origins(c, plan, values, plan.steps[i])
+            if list.is_empty(values[i]) {
+                grew = grew || !list.is_empty(out)
+                values[i] = take out
+            } else if add_tracked_origins(mut values[i], out) {
+                grew = true
             }
         }
-        list.push(mut values, take out)
+        if !plan.cyclic || !grew {
+            break
+        }
     }
     let mut results: List[source.borrow_contract.ResultOrigin] = []
     for (v, _) in values[last] {
@@ -2084,6 +2368,7 @@ fn empty_borrow_plan() -> BorrowPlan {
         uses: [],
         origin_places: [],
         steps: [],
+        cyclic: false,
         result: None,
         returned: source.syntax.NO_TOKEN,
         calls: [],
