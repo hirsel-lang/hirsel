@@ -75,7 +75,7 @@ Names resolve globally across the flattened declaration list before relationship
 
 ### Created Places
 
-A Place can hold a capability to create other Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the `Places` parameter with the configuration's key.
+A Place can hold a capability to create other Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted Place can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
 
 ```hirsel unbuilt
 pub fn compose() -> app.App {
