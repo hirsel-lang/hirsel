@@ -729,6 +729,9 @@ fn pack_insns_v3(
     if let Some(n) = count && op == machine.PackPickI8 {
         return pick_lanes_v3(mut a, size, dst - 16, left - 16, n)
     }
+    if half_products(op, count) {
+        return vex_rr(mut a, 1 | size, 1, false, 0xF4, dst - 16, left - 16, right - 16, None)
+    }
     if op == machine.PackMaskI8 {
         return vex_rr(mut a, 1, 1, false, 0xD7, dst, 0, left - 16, None)
     }
@@ -1838,6 +1841,751 @@ fn ymm_access(ops: List[machine.Op], j: u64, words: bool) -> Option[(machine.Op,
     }
 }
 
+// Whether `count` stands in for the right operand of `op`.
+fn pack_counted(op: machine.PackOp, count: Option[u64]) -> bool {
+    count != None && op != machine.PackMulI32
+}
+
+fn half_products(op: machine.PackOp, count: Option[u64]) -> bool {
+    op == machine.PackMulI32 && count != None
+}
+
+fn pack_step(
+    mut a: Asm,
+    at: At,
+    op: machine.PackOp,
+    count: Option[u64],
+    dst: u8,
+    left: u8,
+    right: u8,
+) -> Result[(), EncodeFault] {
+    if a.v3 || !half_products(op, count) {
+        return pack_insns(mut a, at, op, count, dst, left, right)
+    }
+    let (l, r) = if dst == right {
+        (right, left)
+    } else {
+        (left, right)
+    }
+    xmm_copy(mut a, dst - 16, l - 16)?
+    vector_pair(mut a, true, 0xF4, dst - 16, r - 16, None)
+}
+
+const LOW_HALF: u64 = 4294967295
+
+// What is known of the words in each register, one in a general register and two in a vector,
+// a bit for each register: all below 2^32, all zero, or all with every bit of the low half set,
+// and the last of only the first word.
+type HalfFacts: plain {
+    short: u64,
+    zero: u64,
+    full: u64,
+    first: u64,
+}
+
+fn no_half_facts() -> HalfFacts {
+    HalfFacts(short: 0, zero: 0, full: 0, first: 0)
+}
+
+// Whether `o` may change registers its own operands do not name.
+fn leaves_registers(o: machine.Op) -> bool {
+    if let machine.Enter(..)
+        | machine.Status(..)
+        | machine.KeepStatus
+        | machine.Site(..)
+        | machine.TaskSite(..)
+        | machine.Charge
+        | machine.StepOut(..)
+        | machine.TaskGuard(..)
+        | machine.Call(..)
+        | machine.Count(..)
+        | machine.Invoke
+        | machine.SymbolAddress(..)
+        | machine.FrameAddress(..)
+        | machine.TaskEntry(..) = o {
+        true
+    } else {
+        false
+    }
+}
+
+// The result register of op `o` and whether its words are below 2^32, zero and full in the low
+// half, when the operands or the operation itself say.
+fn half_facts_of(f: HalfFacts, o: machine.Op) -> Option[(u8, bool, bool, bool)] {
+    if let machine.Imm(dst: d, bits: n) = o && d < 16 {
+        return Some((d, n <= LOW_HALF, n == 0, n & LOW_HALF == LOW_HALF))
+    }
+    if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+        let bit = reg_bit(s)
+        // A word moved to a vector leaves zero above it.
+        if d >= 16 && s >= 16 {
+            return None
+        }
+        return Some((d, f.short & bit != 0, f.zero & bit != 0, d < 16 && f.full & bit != 0))
+    }
+    if let machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+        let bit = reg_bit(s)
+        return Some((d, f.short & bit != 0, f.zero & bit != 0, f.full & bit != 0))
+    }
+    if let machine.LoadNarrow(dst: d, width: _, signed: false) = o && d < 16 {
+        return Some((d, true, false, false))
+    }
+    if let machine.LoadAt(dst: d, at: _, width: 1 | 2 | 4, signed: false) = o && d < 16 {
+        return Some((d, true, false, false))
+    }
+    if let machine.Extend(dst: d, src: s, width: w, signed: false) = o {
+        let bit = reg_bit(s)
+        return Some((d, true, f.zero & bit != 0, w == 4 && f.full & bit != 0))
+    }
+    if let machine.ArithImm(op: machine.And, dst: d, imm: n) = o {
+        let bit = reg_bit(d)
+        return Some((d, n >= 0 || f.short & bit != 0, f.zero & bit != 0, false))
+    }
+    if let machine.ShiftImm(op: machine.ShiftRight, dst: d, count: n) = o {
+        let bit = reg_bit(d)
+        return Some((d, n >= 32 || f.short & bit != 0, f.zero & bit != 0, false))
+    }
+    if let machine.Select(dst: d, src: s, ..) = o {
+        let both = reg_bit(d) | reg_bit(s)
+        return Some((d, f.short & both == both, f.zero & both == both, f.full & both == both))
+    }
+    if let machine.Arith(op: op, dst: d, src: s) = o {
+        let both = reg_bit(d) | reg_bit(s)
+        if op == machine.And {
+            return Some((d, f.short & both != 0, f.zero & both != 0, f.full & both == both))
+        }
+        if op == machine.Or {
+            return Some((d, f.short & both == both, f.zero & both == both, f.full & both != 0))
+        }
+        if op == machine.Xor {
+            return Some((d, f.short & both == both, f.zero & both == both, false))
+        }
+        return None
+    }
+    let machine.Pack(op: op, count: n, dst: d, left: l, right: r) = o else {
+        return None
+    }
+    if op == machine.PackZero {
+        return Some((d, true, true, false))
+    }
+    if op == machine.PackOnes {
+        return Some((d, false, false, true))
+    }
+    let one = reg_bit(l)
+    if op == machine.PackSplatI64 {
+        return Some((d, f.short & one != 0, f.zero & one != 0, f.first & one != 0))
+    }
+    if op == machine.PackLow || op == machine.PackHigh {
+        return Some((d, f.short & one != 0, f.zero & one != 0, f.full & one != 0))
+    }
+    if op == machine.PackShrI64 {
+        let gone = if let Some(count) = n {
+            count >= 32
+        } else {
+            false
+        }
+        return Some((d, gone || f.short & one != 0, f.zero & one != 0, false))
+    }
+    let both = one | reg_bit(r)
+    if op == machine.PackAnd {
+        return Some((d, f.short & both != 0, f.zero & both != 0, f.full & both == both))
+    }
+    if op == machine.PackOr {
+        return Some((d, f.short & both == both, f.zero & both == both, f.full & both != 0))
+    }
+    if op == machine.PackXor || op == machine.PackJoin {
+        let full = op == machine.PackJoin && f.full & both == both
+        return Some((d, f.short & both == both, f.zero & both == both, full))
+    }
+    // Interleaved with zeros, each half becomes a word of its own.
+    if op == machine.PackLowI32 || op == machine.PackHighI32 {
+        return Some((d, f.zero & reg_bit(r) != 0, f.zero & both == both, false))
+    }
+    None
+}
+
+// The registers op `j` may write, with those a vector operation works in.
+fn scratched(p: machine.Plan, ops: List[machine.Op], j: u64) -> u64 {
+    let writes = writes_of(p, ops, j)
+    if let machine.Pack(op: op, ..) = ops[j] {
+        let third = if machine.pack_third(op) {
+            reg_bit(machine.XMM15)
+        } else {
+            0
+        }
+        return writes | reg_bit(machine.XMM0) | reg_bit(machine.XMM1) | third
+    }
+    writes
+}
+
+fn half_facts_after(p: machine.Plan, f: HalfFacts, ops: List[machine.Op], j: u64) -> HalfFacts {
+    if silent(ops[j]) {
+        return f
+    }
+    if leaves_registers(ops[j]) {
+        return no_half_facts()
+    }
+    let gone = scratched(p, ops, j)
+    let mut out = HalfFacts(
+        short: f.short & ~gone,
+        zero: f.zero & ~gone,
+        full: f.full & ~gone,
+        first: f.first & ~gone,
+    )
+    if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
+        if f.first & reg_bit(s) != 0 {
+            out.first = out.first | reg_bit(d)
+        }
+    }
+    if let Some((d, short, zero, full)) = half_facts_of(f, ops[j]) {
+        if short {
+            out.short = out.short | reg_bit(d)
+        }
+        if zero {
+            out.zero = out.zero | reg_bit(d)
+        }
+        if full {
+            out.full = out.full | reg_bit(d)
+            out.first = out.first | reg_bit(d)
+        }
+    }
+    out
+}
+
+fn half_facts_reach(
+    p: machine.Plan,
+    mut into: List[Option[HalfFacts]],
+    to: u64,
+    f: HalfFacts,
+) -> bool {
+    if to >= list.len(into) {
+        return false
+    }
+    let next = if let machine.Fail(..) = p.blocks[to].kind {
+        no_half_facts()
+    } else {
+        f
+    }
+    let Some(old) = into[to] else {
+        into[to] = Some(next)
+        return true
+    }
+    let short = old.short & next.short
+    let zero = old.zero & next.zero
+    let full = old.full & next.full
+    let first = old.first & next.first
+    if short == old.short && zero == old.zero && full == old.full && first == old.first {
+        return false
+    }
+    into[to] = Some(HalfFacts(short: short, zero: zero, full: full, first: first))
+    true
+}
+
+// What holds of the registers on every way into each block, and nothing for one never reached.
+fn half_facts(p: machine.Plan) -> List[Option[HalfFacts]] {
+    let mut into: List[Option[HalfFacts]] = []
+    list.fill(mut into, list.len(p.blocks), None)
+    into[0] = Some(no_half_facts())
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0u64 .. list.len(p.blocks) {
+            let Some(start) = into[i] else {
+                continue
+            }
+            let mut f = start
+            let ops = view p.blocks[i].ops
+            let mut falls = true
+            for j in 0u64 .. list.len(ops) {
+                if let machine.Branch(to: to, ..) = ops[j] {
+                    changed = half_facts_reach(p, mut into, to, f) || changed
+                } else if let machine.TaskGuard(to: to, ..) = ops[j] {
+                    changed = half_facts_reach(p, mut into, to, no_half_facts()) || changed
+                } else if let machine.Jump(to: to) = ops[j] {
+                    changed = half_facts_reach(p, mut into, to, f) || changed
+                    falls = false
+                    break
+                } else if let machine.Ret | machine.Trap = ops[j] {
+                    falls = false
+                    break
+                }
+                f = half_facts_after(p, f, ops, j)
+            }
+            if falls {
+                changed = half_facts_reach(p, mut into, i + 1, f) || changed
+            }
+        }
+    }
+    take into
+}
+
+// Where a scalar factor of one lane comes from: a word of a vector taken at op `at`, a constant,
+// or a register the block has not written.
+type LaneWord: key = LaneOf(vector: u8, high: bool, at: u64) | LaneBits(u64) | LaneHeld(u8)
+
+// Both lanes of one factor: the vector they were taken from at ops `at` and `last`, or one word.
+type LaneFactor: key = WholeVector(vector: u8, at: u64, last: u64) | EachBits(u64) | EachHeld(u8)
+
+// The op before `before` that made the word in `r`, following copies, or the register the word
+// was in when the block began.
+fn lane_source(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    before: u64,
+    r: u8,
+) -> Option[(u8, Option[u64])] {
+    let mut held = r
+    let mut k = before
+    while k > 0 {
+        k -= 1
+        if silent(ops[k]) {
+            continue
+        }
+        if leaves_registers(ops[k]) {
+            return None
+        }
+        if writes_of(p, ops, k) & reg_bit(held) == 0 {
+            continue
+        }
+        let Some((_, s)) = word_move(ops, k) else {
+            return Some((held, Some(k)))
+        }
+        held = s
+    }
+    Some((held, None))
+}
+
+fn lane_word(p: machine.Plan, ops: List[machine.Op], before: u64, r: u8) -> Option[LaneWord] {
+    let (held, made) = lane_source(p, ops, before, r)?
+    let Some(at) = made else {
+        return Some(LaneHeld(held))
+    }
+    if let machine.Imm(bits: n, ..) = ops[at] {
+        return Some(LaneBits(n))
+    }
+    if let machine.Move(src: machine.Reg(v), ..) = ops[at] && v >= 16 {
+        return Some(LaneOf(vector: v, high: false, at: at))
+    }
+    if let machine.Pack(op: op, left: v, ..) = ops[at] && v >= 16 {
+        if op == machine.PackLow || op == machine.PackHigh {
+            return Some(LaneOf(vector: v, high: op == machine.PackHigh, at: at))
+        }
+    }
+    None
+}
+
+fn lane_product(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    before: u64,
+    r: u8,
+) -> Option[(LaneWord, LaneWord)] {
+    if r >= 16 {
+        return None
+    }
+    let (_, made) = lane_source(p, ops, before, r)?
+    let at = made?
+    if let machine.Arith(op: machine.Mul, dst: d, src: s) = ops[at] {
+        return Some((lane_word(p, ops, at, d)?, lane_word(p, ops, at, s)?))
+    }
+    if let machine.ArithImm(op: machine.Mul, dst: d, imm: n) = ops[at] && n >= 0 {
+        return Some((lane_word(p, ops, at, d)?, LaneBits(int.truncate(int.widen::[i32, i64](n)))))
+    }
+    None
+}
+
+fn lane_factor(low: LaneWord, high: LaneWord) -> Option[LaneFactor] {
+    if let (
+        LaneOf(vector: v, high: false, at: x),
+        LaneOf(vector: w, high: true, at: y),
+    ) = (low, high) && v == w {
+        return Some(WholeVector(
+            vector: v,
+            at: if x < y {
+                x
+            } else {
+                y
+            },
+            last: if x < y {
+                y
+            } else {
+                x
+            },
+        ))
+    }
+    if let (LaneBits(n), LaneBits(m)) = (low, high) && n == m {
+        return Some(EachBits(n))
+    }
+    if let (LaneHeld(x), LaneHeld(y)) = (low, high) && x == y {
+        return Some(EachHeld(x))
+    }
+    None
+}
+
+fn written_between(p: machine.Plan, ops: List[machine.Op], r: u8, from: u64, to: u64) -> bool {
+    for k in from .. to {
+        if !silent(ops[k]) && (leaves_registers(ops[k]) || scratched(p, ops, k) & reg_bit(r) != 0) {
+            return true
+        }
+    }
+    false
+}
+
+fn half_facts_before(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    start: HalfFacts,
+    j: u64,
+) -> HalfFacts {
+    let mut f = start
+    for k in 0u64 .. j {
+        f = half_facts_after(p, f, ops, k)
+    }
+    f
+}
+
+// Whether every word of the factor is below 2^32.
+fn short_factor(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    start: HalfFacts,
+    x: LaneFactor,
+    j: u64,
+) -> bool {
+    match x {
+        WholeVector(vector: v, at: at, last: last) => {
+            half_facts_before(p, ops, start, at).short & reg_bit(v) != 0
+                && !written_between(p, ops, v, at, last)
+        }
+        EachBits(n) => n <= LOW_HALF,
+        EachHeld(r) => start.short & reg_bit(r) != 0 && !written_between(p, ops, r, 0, j),
+    }
+}
+
+// Whether the vector of the factor is still there at op `j`.
+fn factor_stays(p: machine.Plan, ops: List[machine.Op], x: LaneFactor, j: u64) -> bool {
+    if let WholeVector(vector: v, at: at, ..) = x {
+        return !written_between(p, ops, v, at, j)
+    }
+    true
+}
+
+// Make the vector whose lanes ops `at` and `last` take, and nothing else reads, in a register
+// nothing uses up to op `j`.
+fn keep_factor(
+    mut p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    x: LaneFactor,
+    j: u64,
+) -> bool {
+    let WholeVector(vector: v, at: at, last: last) = x else {
+        return false
+    }
+    let mut made = at
+    loop {
+        if made == 0 {
+            return false
+        }
+        made -= 1
+        let o = p.blocks[i].ops[made]
+        if silent(o) {
+            continue
+        }
+        if leaves_registers(o) {
+            return false
+        }
+        if scratched(p, p.blocks[i].ops, made) & reg_bit(v) != 0 {
+            break
+        }
+        let (reads, _) = reg_effect(p, p.blocks[i].ops, made)
+        if reads & reg_bit(v) != 0 {
+            return false
+        }
+        if let machine.Branch(..) = o {
+            return false
+        }
+    }
+    let mut used = live_at(p, ins, mut scratch.tail, i, made + 1)
+    let mut held = true
+    for k in made .. j + 1 {
+        let ops = view p.blocks[i].ops
+        if silent(ops[k]) {
+            continue
+        }
+        if leaves_registers(ops[k]) {
+            return false
+        }
+        let (reads, _) = reg_effect(p, ops, k)
+        let writes = scratched(p, ops, k)
+        used = used | reads | writes
+        if k == made || !held {
+            continue
+        }
+        if reads & reg_bit(v) != 0 && k != at && k != last {
+            return false
+        }
+        if let machine.Branch(..) = ops[k] {
+            return false
+        }
+        held = writes & reg_bit(v) == 0
+    }
+    let mut r = machine.XMM1 + 1
+    while r <= machine.XMM15 && used & reg_bit(r) != 0 {
+        r += 1
+    }
+    if held || r > machine.XMM15 {
+        return false
+    }
+    p.blocks[i].ops[
+        made
+    ] = if let machine.Pack(
+        op: op,
+        count: n,
+        dst: _,
+        left: a,
+        right: b,
+    ) = p.blocks[i].ops[made] && !machine.pack_third(op) {
+        machine.Pack(op: op, count: n, dst: r, left: a, right: b)
+    } else if let machine.MovePack(dst: _, src: from) = p.blocks[i].ops[made] {
+        machine.MovePack(dst: machine.Reg(r), src: from)
+    } else {
+        return false
+    }
+    for k in [at, last] {
+        p.blocks[i].ops[k] = if let machine.Move(dst: to, ..) = p.blocks[i].ops[k] {
+            machine.Move(dst: to, src: machine.Reg(r))
+        } else if let machine.Pack(op: op, count: n, dst: to, ..) = p.blocks[i].ops[k] {
+            machine.Pack(op: op, count: n, dst: to, left: r, right: r)
+        } else {
+            p.blocks[i].ops[k]
+        }
+    }
+    scratch.tail.block = int.U64_MAX
+    true
+}
+
+// The two factors when op `j` joins the products of the lanes of two pairs.
+fn joined_products(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+) -> Option[(LaneFactor, LaneFactor)] {
+    let machine.Pack(op: machine.PackJoin, count: None, dst: d, left: l, right: h) = ops[j] else {
+        return None
+    }
+    if d < 16 {
+        return None
+    }
+    let (a, b) = lane_product(p, ops, j, l)?
+    let (x, y) = lane_product(p, ops, j, h)?
+    if let (Some(left), Some(right)) = (lane_factor(a, x), lane_factor(b, y)) {
+        return Some((left, right))
+    }
+    Some((lane_factor(a, y)?, lane_factor(b, x)?))
+}
+
+// Multiply two pairs of words at once when each word is below 2^32, where the lanes were taken
+// out, multiplied one by one and joined again. A product of two such words fits a word, and one
+// of any longer word depends on the half this multiply does not read, so it is left alone.
+fn widen_products(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut into: List[Option[HalfFacts]] = []
+    let mut ins: List[u64] = []
+    let mut found: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut j = 0u64
+        while j < list.len(p.blocks[i].ops) {
+            let at = j
+            j += 1
+            let Some((x, y)) = joined_products(p, p.blocks[i].ops, at) else {
+                continue
+            }
+            if list.is_empty(into) {
+                into = half_facts(p)
+            }
+            let Some(start) = into[i] else {
+                break
+            }
+            if !short_factor(p, p.blocks[i].ops, start, x, at)
+                || !short_factor(p, p.blocks[i].ops, start, y, at) {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            let gone = if !factor_stays(p, p.blocks[i].ops, x, at) {
+                Some(x)
+            } else if !factor_stays(p, p.blocks[i].ops, y, at) {
+                Some(y)
+            } else {
+                None
+            }
+            if let Some(factor) = gone {
+                if keep_factor(mut p, ins, mut scratch, i, factor, at) {
+                    j = at
+                }
+                continue
+            }
+            let (v, other) = if let WholeVector(vector: v, ..) = x {
+                (v, y)
+            } else if let WholeVector(vector: v, ..) = y {
+                (v, x)
+            } else {
+                continue
+            }
+            let machine.Pack(dst: d, left: l, ..) = p.blocks[i].ops[at] else {
+                continue
+            }
+            let temp = if d == v {
+                machine.XMM1
+            } else {
+                d
+            }
+            let mut word: Option[u8] = None
+            let right = match other {
+                WholeVector(vector: w, ..) => w,
+                EachBits(n) => {
+                    if live_at(p, ins, mut scratch.tail, i, j) & reg_bit(l) != 0 {
+                        continue
+                    }
+                    list.insert(mut p.blocks[i].ops, at, machine.Imm(dst: l, bits: n))
+                    j += 1
+                    word = Some(l)
+                    temp
+                }
+                EachHeld(r) => {
+                    word = Some(r)
+                    temp
+                }
+            }
+            if let Some(r) = word {
+                let splat = machine.Pack(
+                    op: machine.PackSplatI64,
+                    count: None,
+                    dst: temp,
+                    left: r,
+                    right: r,
+                )
+                list.insert(mut p.blocks[i].ops, j - 1, splat)
+                j += 1
+            }
+            p.blocks[i].ops[
+                j - 1
+            ] = machine.Pack(op: machine.PackMulI32, count: Some(32), dst: d, left: v, right: right)
+            scratch.tail.block = int.U64_MAX
+            if list.is_empty(found) || found[list.len(found) - 1] != i {
+                list.push(mut found, i)
+            }
+        }
+    }
+    if list.is_empty(found) {
+        return
+    }
+    list.clear(mut ins)
+    drop_dead_words(mut p, mut ins, mut scratch, false)
+    list.clear(mut ins)
+    find_live_ins(p, mut ins, mut scratch)
+    for i in found {
+        let Some(start) = into[i] else {
+            continue
+        }
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            for side in 0u64 .. 2 {
+                let machine.Pack(
+                    op: op,
+                    count: n,
+                    dst: d,
+                    left: l,
+                    right: r,
+                ) = p.blocks[i].ops[j] else {
+                    break
+                }
+                if !half_products(op, n) {
+                    break
+                }
+                let v = if side == 0 {
+                    l
+                } else {
+                    r
+                }
+                if v != d && live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(v) != 0 {
+                    continue
+                }
+                let Some((at, s)) = useless_mask(p, p.blocks[i].ops, start, v, j) else {
+                    continue
+                }
+                if s != v && written_between(p, p.blocks[i].ops, s, at + 1, j) {
+                    p.blocks[i].ops[at] = machine.MovePack(dst: machine.Reg(v), src: machine.Reg(s))
+                } else {
+                    p.blocks[i].ops[at] = machine.Term
+                    p.blocks[i].ops[j] = machine.Pack(
+                        op: op,
+                        count: n,
+                        dst: d,
+                        left: if l == v {
+                            s
+                        } else {
+                            l
+                        },
+                        right: if r == v {
+                            s
+                        } else {
+                            r
+                        },
+                    )
+                }
+                // What is read where has changed, though not at any block's start.
+                scratch.tail.block = int.U64_MAX
+            }
+        }
+        remove_terms(mut p.blocks[i].ops)
+        scratch.tail.block = int.U64_MAX
+    }
+}
+
+// The op that masks `v` for the products of low halves at op `j` and nothing before it, and the
+// vector it masks, when the mask keeps every bit those products read.
+fn useless_mask(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    start: HalfFacts,
+    v: u8,
+    j: u64,
+) -> Option[(u64, u8)] {
+    let mut at = j
+    loop {
+        at = preceding_op(ops, at)?
+        if leaves_registers(ops[at]) {
+            return None
+        }
+        let (reads, _) = reg_effect(p, ops, at)
+        if scratched(p, ops, at) & reg_bit(v) != 0 {
+            break
+        }
+        if reads & reg_bit(v) != 0 {
+            return None
+        }
+        if let machine.Branch(..) = ops[at] {
+            return None
+        }
+    }
+    let machine.Pack(op: machine.PackAnd, count: None, dst: _, left: l, right: r) = ops[at] else {
+        return None
+    }
+    if l < 18 || r < 18 {
+        return None
+    }
+    let f = half_facts_before(p, ops, start, at)
+    if f.full & reg_bit(r) != 0 {
+        return Some((at, l))
+    }
+    if f.full & reg_bit(l) != 0 {
+        return Some((at, r))
+    }
+    None
+}
+
 fn ymm_operation(op: machine.PackOp, count: Option[u64]) -> bool {
     if machine.pack_shift(op) != None {
         return count != None
@@ -2917,7 +3665,7 @@ fn repeated_sse2(mut a: Asm, at: At, y: YmmPlan, live: u64) -> Result[bool, Enco
                         xmm_indexed_op(mut a, 0x11, l, machine.R10, half)?
                     }
                 }
-                ComputePair(op, n) => pack_insns(mut a, at, op, n, d + 16, l + 16, r + 16)?,
+                ComputePair(op, n) => pack_step(mut a, at, op, n, d + 16, l + 16, r + 16)?,
                 RotateBytes(n) => {
                     let bits: u64 = int.widen(n) * 8
                     xmm_copy(mut a, 0, l)?
@@ -3895,7 +4643,7 @@ fn ymm_schedule(
                 } else {
                     regs[int.widen(l)]
                 }
-                let right = if inputs < 2 || n != None {
+                let right = if inputs < 2 || pack_counted(op, n) {
                     NO_YMM
                 } else {
                     regs[int.widen(r)]

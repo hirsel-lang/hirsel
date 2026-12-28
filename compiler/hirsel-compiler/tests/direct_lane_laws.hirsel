@@ -6129,3 +6129,561 @@ fn gathered_floats_keep_their_lane_sign_and_canonical_nan() {
         int.wrapping_add(0x8000000080000000u64, int.wrapping_mul(0x7FC000007FC00000u64, 31)),
     )
 }
+
+// Whether the member multiplies the low halves of whole vectors.
+fn multiplies_halves(m: member.Member) -> bool {
+    let code = code_of(m)
+    for i in decoded(code) {
+        let at = if i.opcode == 0xC5 {
+            i.at + 2
+        } else {
+            i.at + 3
+        }
+        let vex = i.opcode == 0xC5 || i.opcode == 0xC4 && code[i.at + 1] & 31 == 1
+        if i.opcode == 0x0FF4 || vex && code[at] == 0xF4 {
+            return true
+        }
+    }
+    false
+}
+
+// The half word of the two words at `from` that the low two bits of `pick` name.
+fn picked_half(words: List[u64], from: u64, pick: u64) -> u64 {
+    (words[from + ((pick & 3) >> 1)] >> ((pick & 1) * 32)) & LOW32
+}
+
+// The word a leaf member returns, from the instruction set's definitions of the steps in it. A
+// vector register holds four words, and one without a value holds words that show. `probe` is
+// the cached answer to whether the processor has the wider steps: 3 when it does, 1 when not.
+fn product_exec(code: Bytes, args: List[u64], probe: u64) -> u64 {
+    let insns = decoded(code)
+    let mut regs: List[u64] = []
+    let mut words: List[u64] = []
+    for r in 0u64 .. 16 {
+        list.push(mut regs, 0xdead_beef_0000_0000 | r)
+        for lane in 0u64 .. 4 {
+            list.push(mut words, 0xfeed_f00d_0000_0000 | (r << 8) | lane)
+        }
+    }
+    let places = [7u64, 6u64, 2u64, 1u64, 8u64, 9u64]
+    for i in 0u64 .. list.len(args) {
+        regs[places[i]] = args[i]
+    }
+    // The frame, as words from address zero up.
+    let mut frame: List[u64] = []
+    list.fill(mut frame, 512, 0xabad_1dea)
+    regs[4] = 4032
+    let mut carry = false
+    let mut zero = false
+    let mut pc = 0u64
+    for _ in 0u64 .. 4096 {
+        let mut found: Option[direct_check.Insn] = None
+        for i in insns {
+            if i.at == pc {
+                found = Some(i)
+            }
+        }
+        let Some(ins) = found else {
+            fail("no instruction at \(pc)")
+        }
+        let end = pc + ins.len
+        let mut k = pc
+        pc = end
+        if ins.opcode == 0x90 || ins.opcode == 0x0F1F {
+            continue
+        }
+        if ins.opcode == 0xC3 {
+            return regs[0]
+        }
+        if let Some(rel) = ins.rel {
+            let cond = ins.opcode & 15
+            let taken = if ins.opcode == 0xE9 || ins.opcode == 0xEB {
+                true
+            } else {
+                let holds = match cond >> 1 {
+                    1 => carry,
+                    2 => zero,
+                    3 => carry || zero,
+                    _ => fail("unmodelled condition \(cond)"),
+                }
+                holds != (cond & 1 == 1)
+            }
+            if taken {
+                pc = int.wrapping_add(end, bits_of(rel))
+            }
+            continue
+        }
+        let mut prefix = 0u8
+        if code[k] == 0x66 || code[k] == 0xF3 {
+            prefix = if code[k] == 0x66 {
+                1
+            } else {
+                2
+            }
+            k += 1
+        }
+        let mut rex = 0u8
+        let mut map = 0u8
+        let mut other: Option[u64] = None
+        let mut wide = false
+        if code[k] == 0xC4 || code[k] == 0xC5 {
+            let mut fields = code[k + 1]
+            rex = (~fields >> 5) & 4
+            map = 1
+            if code[k] == 0xC4 {
+                map = fields & 31
+                rex = (~fields >> 5) & 7
+                k += 1
+                fields = code[k + 1]
+                rex = rex | ((fields >> 4) & 8)
+            }
+            prefix = fields & 3
+            wide = fields & 4 != 0
+            other = Some(int.widen((~fields >> 3) & 15))
+            k += 2
+        } else {
+            if code[k] >> 4 == 4 {
+                rex = code[k]
+                k += 1
+            }
+            if code[k] == 0x0F {
+                map = 1
+                k += 1
+            }
+        }
+        let op = code[k]
+        if map == 0 && op >> 3 == 0x17 {
+            let d: u64 = int.widen((op & 7) | ((rex & 1) << 3))
+            regs[d] = if rex & 8 != 0 {
+                ir.word_le(code, k + 1)
+            } else {
+                int.widen(ir.word_le::[u32](code, k + 1))
+            }
+            continue
+        }
+        if map == 0 && op >> 4 == 5 {
+            let r: u64 = int.widen((op & 7) | ((rex & 1) << 3))
+            if op < 0x58 {
+                regs[4] -= 8
+                frame[regs[4] / 8] = regs[r]
+            } else {
+                let v = frame[regs[4] / 8]
+                regs[4] += 8
+                regs[r] = v
+            }
+            continue
+        }
+        if map == 0 && op == 0xC9 {
+            regs[4] = regs[5] + 8
+            regs[5] = frame[regs[5] / 8]
+            continue
+        }
+        if map == 1 && op == 0x77 {
+            for r in 0u64 .. 16 {
+                words[r * 4 + 2] = 0
+                words[r * 4 + 3] = 0
+            }
+            continue
+        }
+        let m = code[k + 1]
+        let reg: u64 = int.widen(((m >> 3) & 7) | ((rex & 4) << 1))
+        let rm: u64 = int.widen((m & 7) | ((rex & 1) << 3))
+        let all = if rex & 8 != 0 {
+            int.U64_MAX
+        } else {
+            LOW32
+        }
+        let mut memory: Option[u64] = None
+        if m >> 6 != 3 {
+            assert(map < 2)
+            let mut at = k + 2
+            let mut sum = 0u64
+            if m & 7 == 4 {
+                let sib = code[at]
+                at += 1
+                let index: u64 = int.widen(((sib >> 3) & 7) | ((rex & 2) << 2))
+                if index != 4 {
+                    sum = regs[index] << int.widen(sib >> 6)
+                }
+                if m >> 6 == 0 && sib & 7 == 5 {
+                    // The cached answer to what the processor has.
+                    assert(op == 0x83 && reg == 7 && index == 4)
+                    let asked: u64 = int.widen(code[end - 1])
+                    carry = probe < asked
+                    zero = probe == asked
+                    continue
+                }
+                sum = int.wrapping_add(sum, regs[int.widen((sib & 7) | ((rex & 1) << 3))])
+            } else {
+                assert(m >> 6 != 0 || m & 7 != 5)
+                sum = regs[rm]
+            }
+            if m >> 6 == 1 {
+                sum = int.wrapping_add(sum, bits_of(int.widen(ir.word_le::[i8](code, at))))
+            } else if m >> 6 == 2 {
+                sum = int.wrapping_add(sum, bits_of(int.widen(ir.word_le::[i32](code, at))))
+            }
+            if op == 0x8D && map == 0 {
+                regs[reg] = sum
+                continue
+            }
+            assert(sum % 8 == 0)
+            memory = Some(sum / 8)
+            if map == 1 && (op == 0x11 || op == 0x29 || op == 0x7F || op == 0xD6) {
+                for lane in 0u64
+                    .. if op == 0xD6 {
+                        1
+                    } else {
+                        2
+                    } {
+                    frame[sum / 8 + lane] = words[reg * 4 + lane]
+                }
+                continue
+            }
+            if map == 0 {
+                assert(all == int.U64_MAX)
+                if op == 0x8B {
+                    regs[reg] = frame[sum / 8]
+                } else {
+                    assert(op == 0x89)
+                    frame[sum / 8] = regs[reg]
+                }
+                continue
+            }
+            assert(op != 0xAF && op != 0x12 && op != 0x73 && op != 0x70)
+        }
+        if map == 0 || map == 1 && op == 0xAF {
+            let imm = if op == 0x81 || op == 0xC7 || op == 0x69 {
+                bits_of(int.widen(ir.word_le::[i32](code, k + 2)))
+            } else if op == 0x83 || op == 0xC1 || op == 0x6B {
+                bits_of(int.widen(ir.word_le::[i8](code, k + 2)))
+            } else {
+                1
+            }
+            let grouped = op == 0x81 || op == 0x83
+            let (d, r) = if grouped {
+                (rm, imm)
+            } else if op & 2 != 0 && op < 0x40 || op == 0x8B {
+                (reg, regs[rm])
+            } else {
+                (rm, regs[reg])
+            }
+            let l = regs[d] & all
+            let right = r & all
+            if op == 0x89 || op == 0x8B {
+                regs[d] = right
+            } else if op == 0xC7 {
+                regs[rm] = imm & all
+            } else if op == 0xAF {
+                regs[reg] = int.wrapping_mul(regs[reg], regs[rm]) & all
+            } else if op == 0x69 || op == 0x6B {
+                regs[reg] = int.wrapping_mul(regs[rm], imm) & all
+            } else if op == 0xC1 || op == 0xD1 {
+                let by = imm & 63
+                regs[rm] = match reg & 7 {
+                    4 => (l << by) & all,
+                    5 => l >> by,
+                    _ => fail("unmodelled shift"),
+                }
+                assert(by != 0)
+            } else if grouped || op < 0x40 && (op & 7 == 1 || op & 7 == 3) || op == 0x85 {
+                let kind = if grouped {
+                    reg & 7
+                } else if op == 0x85 {
+                    8
+                } else {
+                    int.widen(op >> 3)
+                }
+                let v = match kind {
+                    0 => int.wrapping_add(l, right) & all,
+                    1 => l | right,
+                    4 | 8 => l & right,
+                    5 | 7 => int.wrapping_sub(l, right) & all,
+                    6 => l ^ right,
+                    _ => fail("unmodelled arithmetic \(kind)"),
+                }
+                carry = kind == 0 && v < l || (kind == 5 || kind == 7) && l < right
+                zero = v == 0
+                if kind < 7 {
+                    regs[d] = v
+                }
+            } else {
+                fail("unmodelled \(op)")
+            }
+            continue
+        }
+        if map == 1 && op == 0xA3 {
+            carry = (regs[rm] >> (regs[reg] & 63)) & 1 == 1
+            continue
+        }
+        let y = if let Some(from) = memory {
+            clone(list.slice(frame, from, from + 4))
+        } else {
+            clone(list.slice(words, rm * 4, rm * 4 + 4))
+        }
+        let left = option.unwrap_or(other, reg)
+        let x = clone(list.slice(words, left * 4, left * 4 + 4))
+        let kept = other != None
+        if map == 1 && op == 0x7E && prefix == 1 {
+            assert(all == int.U64_MAX)
+            regs[rm] = words[reg * 4]
+            continue
+        }
+        let imm: u64 = if list.len(code) > k + 2 {
+            int.widen(code[k + 2])
+        } else {
+            0
+        }
+        let mut to = reg
+        let mut full = wide
+        let mut out: List[u64] = []
+        for lane in 0u64 .. 4 {
+            let half = lane & 2
+            let v = if map == 1 && op == 0x73 {
+                to = left
+                if !kept {
+                    to = rm
+                }
+                match (m >> 3) & 7 {
+                    2 => y[lane] >> imm,
+                    6 => y[lane] << imm,
+                    _ => fail("unmodelled vector shift"),
+                }
+            } else if map == 1 && op == 0x6E {
+                assert(all == int.U64_MAX)
+                if lane == 0 {
+                    if memory == None {
+                        regs[rm]
+                    } else {
+                        y[0]
+                    }
+                } else {
+                    0
+                }
+            } else if map == 1 && op == 0x7E && prefix == 2 {
+                if lane == 0 {
+                    y[0]
+                } else {
+                    0
+                }
+            } else if map == 1 {
+                match op {
+                    0x28 | 0x6F | 0x10 => y[lane],
+                    0x54 | 0xDB => x[lane] & y[lane],
+                    0x56 | 0xEB => x[lane] | y[lane],
+                    0x57 | 0xEF => x[lane] ^ y[lane],
+                    0xD4 => int.wrapping_add(x[lane], y[lane]),
+                    0xF4 => int.wrapping_mul(x[lane] & LOW32, y[lane] & LOW32),
+                    0x6C => if lane & 1 == 0 {
+                        x[lane]
+                    } else {
+                        y[half]
+                    },
+                    0x6D => if lane & 1 == 0 {
+                        x[half + 1]
+                    } else {
+                        y[lane]
+                    },
+                    0x70 => {
+                        assert(prefix == 1)
+                        picked_half(y, half, imm >> ((lane & 1) * 4))
+                            | (picked_half(y, half, imm >> ((lane & 1) * 4 + 2)) << 32)
+                    }
+                    0x12 => if lane == 0 {
+                        y[1]
+                    } else {
+                        x[lane]
+                    },
+                    _ => fail("unmodelled 0F \(op)"),
+                }
+            } else if map == 2 && op == 0x59 {
+                y[0]
+            } else if map == 3 && op == 0x38 {
+                full = true
+                if half == (imm & 1) * 2 {
+                    y[lane & 1]
+                } else {
+                    x[lane]
+                }
+            } else if map == 3 && op == 0x39 {
+                to = rm
+                full = false
+                words[reg * 4 + (imm & 1) * 2 + (lane & 1)]
+            } else if map == 3 && op == 0x00 {
+                y[(imm >> (lane * 2)) & 3]
+            } else {
+                fail("unmodelled map \(map) \(op)")
+            }
+            list.push(mut out, v)
+        }
+        for lane in 0u64 .. 4 {
+            if lane < 2 || full {
+                words[to * 4 + lane] = out[lane]
+            } else if kept {
+                words[to * 4 + lane] = 0
+            }
+        }
+    }
+    fail("the code does not return")
+}
+
+// One factor of each lane's product: `text` is the word of `x` under `keep`, moved down `by`, or
+// else the word `bits`.
+type ProductFactor {
+    text: String,
+    keep: u64,
+    by: u64,
+    bits: u64,
+}
+
+fn product_factor(text: String, keep: u64, by: u64, bits: u64) -> ProductFactor {
+    ProductFactor(text: clone(text), keep: keep, by: by, bits: bits)
+}
+
+fn product_word(f: ProductFactor, x: u64) -> u64 {
+    ((x & f.keep) >> f.by) | f.bits
+}
+
+// A product of two words below 2^32 is one packed multiply of their low halves. Every other
+// product depends on a high half that multiply does not read. The oracle multiplies lane by
+// lane, over words with empty, full and ordinary halves.
+@test
+fn x86_word_lanes_multiply_at_once_only_when_their_high_halves_are_empty() {
+    let c = 0x9e37_79b9_7f4a_7c15u64
+    let edges: List[
+        u64,
+    ] = [
+        0u64,
+        1u64,
+        LOW32,
+        0x1_0000_0000u64,
+        0xffff_ffff_0000_0000u64,
+        int.U64_MAX,
+        0x1234_5678_9abc_def0u64,
+    ]
+    let short = [
+        product_factor("x & simd.splat(0xffffffff)", LOW32, 0, 0),
+        product_factor("x >> 32", int.U64_MAX, 32, 0),
+        product_factor("x >> 35", int.U64_MAX, 35, 0),
+        product_factor("simd.splat(4294967295)", 0, 0, LOW32),
+        product_factor("simd.splat(c & 0xffffffff)", 0, 0, c & LOW32),
+    ]
+    let long = [
+        product_factor("x", int.U64_MAX, 0, 0),
+        product_factor("x >> 31", int.U64_MAX, 31, 0),
+        product_factor("x & simd.splat(0x1ffffffff)", 0x1_ffff_ffff, 0, 0),
+        product_factor("simd.splat(4294967297)", 0, 0, 0x1_0000_0001),
+        product_factor("simd.splat(c)", 0, 0, c),
+    ]
+    for lanes in [2u64, 4u64] {
+        let from = if lanes == 2 {
+            "a, b"
+        } else {
+            "a, b, c, d"
+        }
+        let mut out = clone("simd.extract(x, 0)")
+        for i in 1u64 .. lanes {
+            string.push(mut out, " ^ int.wrapping_mul(simd.extract(x, \(i)), \(2 * i + 1))")
+        }
+        for i in 0u64 .. 2 {
+            for k in 0u64 .. 10 {
+                let f = view short[i]
+                let g = if k < 5 {
+                    clone(short[k])
+                } else {
+                    clone(long[k - 5])
+                }
+                for turned in [false, true] {
+                    let factors = if turned {
+                        "\(g.text), \(f.text)"
+                    } else {
+                        "\(f.text), \(g.text)"
+                    }
+                    let src = "fn f(a: u64, b: u64, c: u64, d: u64, n: u64) -> u64 noalloc {\n    let mut x: Simd[u64, \(lanes)] = simd.from([\(from)])\n    let k: Simd[u64, \(lanes)] = simd.splat(c)\n    for _ in 0u64 .. n {\n        x = simd.wrapping_add(simd.wrapping_mul(\(factors)), k)\n    }\n    \(out)\n}\n"
+                    let b = compiled_packed_body(src)
+                    for v3 in [false, true] {
+                        let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+                        let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))
+                        if multiplies_halves(m) != (k < 5) {
+                            fail("the packed multiply, v3 \(v3), of \(src)")
+                        }
+                        let code = code_of(m)
+                        for e in 0u64 .. list.len(edges) {
+                            let b0 = edges[(e * 3 + 1) % 7]
+                            let start: List[u64] = [edges[e], b0, c, edges[(e + 2) % 7]]
+                            let mut words: List[u64] = clone(list.slice(start, 0, lanes))
+                            for n in 1u64 .. 4 {
+                                let mut want = 0u64
+                                for lane in 0u64 .. lanes {
+                                    let x = words[lane]
+                                    words[
+                                        lane
+                                    ] = int.wrapping_add(
+                                        int.wrapping_mul(product_word(f, x), product_word(g, x)),
+                                        c,
+                                    )
+                                    want = want ^ int.wrapping_mul(words[lane], 2 * lane + 1)
+                                }
+                                for probe in [1u64, 3u64] {
+                                    let got = product_exec(
+                                        code,
+                                        [start[0], start[1], c, start[3], n],
+                                        probe,
+                                    )
+                                    if got != want {
+                                        fail(
+                                            "\(got) is not \(want), v3 \(v3), probe \(probe), after \(n) of \(src)",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A factor that one way into the product leaves whole is whole there.
+@test
+fn x86_a_word_masked_on_one_way_only_is_multiplied_whole() {
+    let c = 0x9e37_79b9_7f4a_7c15u64
+    for (other, shift) in [("x", 0u64), ("x >> 32", 32u64)] {
+        let src = "fn f(a: u64, b: u64, c: u64, d: u64, n: u64) -> u64 noalloc {\n    let mut x: Simd[u64, 2] = simd.from([a, b])\n    let k: Simd[u64, 2] = simd.splat(c)\n    for i in 0u64 .. n {\n        let mut y = x & simd.splat(0xffffffff)\n        if (d >> (i & 63)) & 1 == 1 {\n            y = \(other)\n        }\n        x = simd.wrapping_add(simd.wrapping_mul(y, x >> 32), k)\n    }\n    simd.extract(x, 0) ^ int.wrapping_mul(simd.extract(x, 1), 3)\n}\n"
+        let b = compiled_packed_body(src)
+        for v3 in [false, true] {
+            let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+            let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, v3))
+            if shift == 0 && multiplies_halves(m) {
+                fail("the packed multiply, v3 \(v3), of \(src)")
+            }
+            let code = code_of(m)
+            for ways in 0u64 .. 8 {
+                let mut words = [int.U64_MAX, 0x1234_5678_9abc_def0u64]
+                for n in 1u64 .. 4 {
+                    for lane in 0u64 .. 2 {
+                        let x = words[lane]
+                        let y = if (ways >> (n - 1)) & 1 == 1 {
+                            x >> shift
+                        } else {
+                            x & LOW32
+                        }
+                        words[lane] = int.wrapping_add(int.wrapping_mul(y, x >> 32), c)
+                    }
+                    let want = words[0] ^ int.wrapping_mul(words[1], 3)
+                    for probe in [1u64, 3u64] {
+                        let got = product_exec(
+                            code,
+                            [int.U64_MAX, 0x1234_5678_9abc_def0u64, c, ways, n],
+                            probe,
+                        )
+                        if got != want {
+                            fail("\(got) is not \(want), v3 \(v3), after \(n) of \(ways) in \(src)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
