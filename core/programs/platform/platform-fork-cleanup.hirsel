@@ -243,6 +243,7 @@ fn fork_reaped(
     target: launcher.Group,
     attempt: launcher.Attempt,
     generation: u64,
+    mut out: List[launcher.Request],
 ) waits {
     if h.node.incarnation != generation {
         return
@@ -256,14 +257,14 @@ fn fork_reaped(
             store.copy_env(target),
             attempt_bytes(attempt),
         ),
-        fn(mut tx, e) -> Result[Option[CutWait], Refused] {
+        fn(mut tx, e) -> Result[Option[(Option[CutWait], bool)], Refused] {
             let t = view e.0
             let Some(work) = st(store.fetch(tx, t.fork_cleanup, e.3))? else {
                 return Ok(None)
             }
-            let holder = match view work.issuer {
-                Directory(child, _) => Some(clone(child)),
-                Bucket(reader) => clone(reader),
+            let (holder, held) = match view work.issuer {
+                Directory(child, _) => (Some(clone(child)), true),
+                Bucket(reader) => (clone(reader), false),
             }
             if holder != e.1 || work.target != e.2 {
                 return Ok(None)
@@ -287,11 +288,21 @@ fn fork_reaped(
                 st(store.put(mut tx, t.usage, work.tenant, u))?
             }
             let _ = st(store.delete(mut tx, t.fork_cleanup, e.3))?
-            Ok(take waits)
+            Ok(Some((take waits, held)))
         },
     )
-    if let Ok(Some(take wait)) = decided(mut h, take made) {
+    let Ok(Some((take waits, held))) = decided(mut h, take made) else {
+        return
+    }
+    if let Some(take wait) = waits {
         await_cut_source(mut h, take wait)
+    }
+    if held {
+        // No timer is left to ask for the deletions this fork held back.
+        if let Some(holder) = view source {
+            ask_deletion(mut h, holder.group.name, mut out)
+        }
+        ask_deletion(mut h, target.name, mut out)
     }
 }
 
@@ -426,6 +437,14 @@ fn drive_queued_fork(mut h: Host, now: Now, mut out: List[launcher.Request]) wai
     }
 }
 
+/// Whether a fork or a cut resolve has Directory work that has not ended.
+fn directory_work_open(h: Host) -> Result[bool, Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut rows = st(store.scan(reader, snap, h.t.directory_forks, Unbounded, Unbounded))?
+    Ok(option.is_some(st(store.next(reader, mut rows))?))
+}
+
 fn fork_job_timer(h: Host) -> Option[u64] waits {
     if !h.binds_sent || h.failed {
         return None
@@ -434,7 +453,7 @@ fn fork_job_timer(h: Host) -> Option[u64] waits {
         return Some(h.scheduler.fork_retry_at)
     }
     if let (Ok(None), Ok(None)) = (next_fork_cleanup(h, None), next_fork_job(h, None)) {
-        if let Ok(None) = next_bucket_source(h, None) {
+        if let (Ok(None), Ok(false)) = (next_bucket_source(h, None), directory_work_open(h)) {
             None
         } else {
             Some(h.scheduler.fork_retry_at)

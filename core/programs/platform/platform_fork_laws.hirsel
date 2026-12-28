@@ -465,6 +465,38 @@ type CaptureCase: send =
     | HolderUnreplaced(bool)
     | FailedAfterPin
     | RetiredAfterPin(bool)
+    | SelectionLost(LostSelection)
+    | TemplateEvicted(bool)
+    | ResolveUnasked(bool)
+
+/// The source is lost after its export, or still retiring, and the answer of
+/// the running selection is lost with the host.
+type LostSelection: send {
+    retiring: bool,
+    refused: bool
+}
+
+@test
+fn exported_fork_finishes_without_its_source(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    for retiring in [false, true] {
+        for refused in [false, true] {
+            exercise_directory_capture(c, rnd, SelectionLost(LostSelection(retiring, refused)))?
+        }
+    }
+    Ok(())
+}
+
+@test
+fn pinned_fork_ends_when_its_template_is_evicted(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, TemplateEvicted(false))?
+    exercise_directory_capture(c, rnd, TemplateEvicted(true))
+}
+
+@test
+fn recorded_resolve_ends_without_another_ask(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, ResolveUnasked(false))?
+    exercise_directory_capture(c, rnd, ResolveUnasked(true))
+}
 
 @test
 fn catalog_retires_only_the_failed_pinned_plan(c: Clock, rnd: Random) -> Result[(), ()] waits {
@@ -530,7 +562,8 @@ fn reap_fork(
         for req in tick(mut r.h, r.now) {
             if let ReapFork(src, dst, a, g, _, _, _, remove) = req {
                 assert(src == holder && dst.name == dest && a == attempt && remove == discard)
-                let _ = apply(mut r, Got(ForkReaped(Some(clone(src)), clone(dst), a, g)))
+                let next = apply(mut r, Got(ForkReaped(Some(clone(src)), clone(dst), a, g)))
+                pump(mut r, take next)
                 reaped = true
             }
         }
@@ -835,6 +868,49 @@ fn next_fork_capture(mut r: Rig) -> (launcher.Child, ForkHandoff) waits {
     fail("the fork was not captured from its source's next holder")
 }
 
+/// Runs the Catalog's timers until it asks for the lost selection of `attempt`
+/// again, and returns the generation it asks as.
+fn repeated_selection(
+    mut r: Rig,
+    holder: launcher.Child,
+    dest: String,
+    attempt: launcher.Attempt,
+) -> u64 waits {
+    for _ in 0u64 .. 8 {
+        let from = list.len(r.asked)
+        turn_forks(mut r)
+        for i in from .. list.len(r.asked) {
+            if let RunFork(src, dst, a, gen, raw) = view r.asked[i] {
+                assert(src == holder.group && dst.name == dest && a == attempt)
+                let co: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+                let SelectFork(..) = result.unwrap(std.codec.decode(co, raw)).step else {
+                    fail("an unselected fork was founded")
+                }
+                return gen
+            }
+        }
+    }
+    fail("a finished export waited for its lost source")
+}
+
+/// Whether the Catalog asks for the Store of `name`, by its own timers only.
+fn deletion_follows(mut r: Rig, from: u64, name: String) -> bool waits {
+    for _ in 0u64 .. 4 {
+        for i in from .. list.len(r.asked) {
+            if let DeleteStore(gone) = view r.asked[i] {
+                if gone == name {
+                    return true
+                }
+            }
+        }
+        if option.is_none(timers(r.h).mono_ns) {
+            return false
+        }
+        turn_forks(mut r)
+    }
+    false
+}
+
 /// The holder dies and its source is removed, or cannot be started again.
 fn refuse_unreplaced_holder(
     mut r: Rig,
@@ -901,15 +977,20 @@ fn exercise_directory_capture(
     }
     line.code = Pinned(clone(identity))
     line.fork = Some(true)
-    if let RetiredAfterPin(true) = scenario {
+    if let RetiredAfterPin(true) | SelectionLost(_) | ResolveUnasked(_) = scenario {
         line.retire = DeleteDisposal
     }
     let mut built = harness_class_image(identity)
     built.descriptions = Some(class_describe_digests(clone(description), described))
     approve_class_image(mut r, line, take built)
     let mut recipe: Inline[u8, 32] = [0; 32]
-    if let TemplateMismatch = scenario {
-        let mut open = operator.class_spec(open_class(2u32))
+    if let TemplateMismatch | TemplateEvicted(_) = scenario {
+        let slots = if let TemplateEvicted(_) = scenario {
+            1u32
+        } else {
+            2u32
+        }
+        let mut open = operator.class_spec(open_class(slots))
         open.fork = Some(true)
         open.room = Some(Pool("ci"))
         let pinned = repos(r)
@@ -930,6 +1011,10 @@ fn exercise_directory_capture(
         ResolveLabel(lost) => {
             resolve_directory_label(mut r, holder, binding, lost)
             close_rig(take r)
+            return Ok(())
+        },
+        ResolveUnasked(captured) => {
+            end_an_unasked_resolve(take r, holder, captured)
             return Ok(())
         },
         EveryHolderLost(clean, resolving) => {
@@ -959,7 +1044,9 @@ fn exercise_directory_capture(
             | platform.HolderLost(..)
             | platform.HolderUnreplaced(..)
             | platform.FailedAfterPin
-            | platform.RetiredAfterPin(..) => ()
+            | platform.RetiredAfterPin(..)
+            | platform.SelectionLost(..)
+            | platform.TemplateEvicted(..) => ()
     }
     let asked_at = list.len(r.asked)
     assert(root_forks(mut r, q) == runner.fork_refused_reply(Busy))
@@ -1096,8 +1183,39 @@ fn exercise_directory_capture(
         }
         assert(option.is_some(selecting) == matches)
     }
-    let Some(RunFork(_, _, attempt, gen, _)) = selecting else {
+    let Some(RunFork(_, _, attempt, first_gen, _)) = selecting else {
         fail("missing Directory selector")
+    }
+    let mut gen = first_gen
+    if let SelectionLost(how) = scenario {
+        if !how.retiring {
+            lose_holder(mut r, holder, true)
+        }
+        place_must(retire_child_on(mut r, PLACE_R1), "remove the exported source")
+        assert(has_group(r, PLACE_R1) == how.retiring)
+        r = reopened_root(take r, 4)
+        gen = repeated_selection(mut r, holder, dest, attempt)
+        assert(gen != first_gen)
+        if how.retiring {
+            finish(mut r, clone(holder), Signal(9i32), None)
+            assert(!has_group(r, PLACE_R1))
+        }
+        if how.refused {
+            let refusal = plan_bytes(runner.DirectoryForkAnswer(
+                generation: gen,
+                outcome: ForkRefusal(Damaged),
+            ))
+            let _ = apply(mut r, Got(ForkRan(attempt, gen, take refusal)))
+            assert(root_forks(mut r, q) == runner.fork_refused_reply(Damaged))
+            let after = list.len(r.asked)
+            assert(reap_fork(mut r, holder, dest, attempt, false))
+            expect(
+                deletion_follows(mut r, after, PLACE_R1),
+                "the source's Store stayed owed after its last fork ended",
+            )
+            close_rig(take r)
+            return Ok(())
+        }
     }
     if let SelectorFuture = scenario {
         let refusal = plan_bytes(runner.DirectoryForkAnswer(
@@ -1154,6 +1272,26 @@ fn exercise_directory_capture(
             }
         }
         repeats_ended_fork(take r, q, dest, runner.fork_refused_reply(Damaged))
+        return Ok(())
+    }
+    if let TemplateEvicted(restarted) = scenario {
+        lose_holder(mut r, holder, true)
+        place_must(retire_child_on(mut r, PLACE_R1), "remove the pinned fork's source")
+        let hub = last(r, "hub")
+        open_place_ask(mut r, hub, 31, open_publish_request("next template"))
+        let a = open_publish_admitted(mut r, 82u8, launcher.no_grants(), [], [])
+        feed(mut r, [PublishAssembled(a, bytes_of(32, 82u8), 19u64, 1u64, clone(described))])
+        let row = option.unwrap(must(places_config_row(r.h, repos(r)), "configuration"))
+        assert(option.is_none(held_template(row, clone(bytebuf.view_inline(recipe, 0, 32)))))
+        if restarted {
+            r = reopened_root(take r, 4)
+        }
+        turn_forks(mut r)
+        expect(
+            root_forks(mut r, q) == runner.fork_refused_reply(Denied),
+            "a pinned fork waited for a template that is no longer held",
+        )
+        close_rig(take r)
         return Ok(())
     }
     if let RetiredAfterPin(discard) = scenario {
@@ -1432,12 +1570,19 @@ fn exercise_directory_capture(
         (clone(source), generation, 0u64),
         (clone(source), generation, 0u64),
     ] {
-        let _ = apply(mut again, Got(ForkReaped(Some(clone(peer)), clone(target), nonce, gen)))
+        let next = apply(mut again, Got(ForkReaped(Some(clone(peer)), clone(target), nonce, gen)))
+        pump(mut again, take next)
         let observed = tenant_usage(mut again, "ci")
         assert(
             observed.fork_workers == remaining
                 && observed.fork_capture_bytes == remaining * 3072
                 && observed.fork_reseal_bytes == remaining * 6144,
+        )
+    }
+    if let SelectionLost(_) = scenario {
+        expect(
+            deletion_follows(mut again, 0, PLACE_R1),
+            "the source's Store stayed owed after its last fork was seated",
         )
     }
     close_rig(take again)

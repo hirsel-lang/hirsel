@@ -496,7 +496,11 @@ fn drive_waiting_cut(
     Ok(false)
 }
 
-fn probe_cut_disposition(mut h: Host) waits {
+type CutProbe: send = ProbeWait(CutWait) | ProbeSend(DirectoryFork, ForkJob)
+
+/// Takes the next open resolve one step on. Work that has started is sent
+/// again, because its answer may have been lost with the host.
+fn probe_cut_disposition(mut h: Host, mut out: List[launcher.Request]) waits {
     let tag = match next_cut_resolution(h, h.scheduler.resolve_after) {
         Ok(Some((take key, row))) => {
             h.scheduler.resolve_after = Some(clone(key))
@@ -589,7 +593,7 @@ fn probe_cut_disposition(mut h: Host) waits {
         mut h.db,
         None,
         (store.copy_env(h.t), take tag),
-        fn(mut tx, e) -> Result[Option[CutWait], Refused] {
+        fn(mut tx, e) -> Result[Option[CutProbe], Refused] {
             let Some(row) = st(store.fetch(tx, e.0.cut_resolves, e.1))? else {
                 return Ok(None)
             }
@@ -606,10 +610,24 @@ fn probe_cut_disposition(mut h: Host) waits {
                 return Ok(None)
             }
             let tag = bytebuf.view_inline(row.job.handoff.intent.attempt, 0, 16)
-            let unstarted = if let ResolveSelecting = view row.state {
-                option.is_none(st(store.fetch(tx, e.0.directory_forks, tag))?)
-            } else {
-                false
+            let mut unstarted = false
+            if let ResolveSelecting = view row.state {
+                if let Some(take started) = st(store.fetch(tx, e.0.directory_forks, tag))? {
+                    return match directory_work(mut tx, e.0, row.job, Some(take started), None)? {
+                        WorkReady(take work) => Ok(Some(ProbeSend(take work, clone(row.job)))),
+                        WorkWaits => Ok(None),
+                        WorkLost => {
+                            settle_cut_resolve(
+                                mut tx,
+                                e.0,
+                                row.job.handoff.destination,
+                                runner.fork_refused_reply(SourceMissing),
+                            )?
+                            Ok(None)
+                        },
+                    }
+                }
+                unstarted = true
             }
             if unstarted || option.is_some(st(store.fetch(tx, e.0.bucket_fork_sources, e.1))?) {
                 if !cut_source_live(tx, e.0, row.job)? {
@@ -625,13 +643,21 @@ fn probe_cut_disposition(mut h: Host) waits {
             let restarted = row.job.handoff.intent.attempt
                 != runner.fork_attempt(row.job.handoff.destination)
             if unstarted && restarted {
-                return Ok(cut_wait(row.job.handoff))
+                return Ok(
+                    match cut_wait(row.job.handoff) {
+                        Some(take wait) => Some(ProbeWait(take wait)),
+                        None => None,
+                    },
+                )
             }
             Ok(None)
         },
     )
     match decided_route_neutral(mut h, take made) {
-        Ok(Some(take wait)) => await_cut_source(mut h, take wait),
+        Ok(Some(ProbeWait(take wait))) => await_cut_source(mut h, take wait),
+        Ok(Some(ProbeSend(work, job))) => {
+            list.push(mut out, directory_fork_command(work, job, h.node.incarnation))
+        },
         Ok(None) => (),
         Error(why) => if let Store(Poisoned(_)) = why {
             fail_catalog(mut h)
