@@ -252,6 +252,24 @@ bytes. Diagnostics, sites and annexes name the requested member's files by their
 package-relative paths. Every other file is `name@major/path`, including those of
 coalesced members. Neither the workspace path nor the store path enters the name.
 
+### Reading `C` in a program
+
+The toolchain package `source@1` holds the decoder the compiler uses. It is pure: it needs no
+grant and never waits, so it can run inside a Store transaction.
+
+- `source.library.read(root, encoded, rules, limits)` checks `encoded` against its root and
+  returns its scoped name, version and bindings. `Bound.tag` is the binding's tag above. For
+  tags 1 and 2 the 32 bytes of `encoded` from `Bound.pin` are the exact or tested root, and a
+  floor also has `minor` and `patch`.
+- `source.library.verify_entries(root, entries, rules, limits)` checks that `entries` are the
+  complete closure of `root`: every bound library is there under its name and major, nothing
+  else is, and there is no cycle. `verify_bundle` does the same for a package archive.
+- `source.library.rules(release, false)` gives the rules of a toolchain at `release`, and
+  `source.library.LIMITS` the limits of this document. A program can pass lower limits.
+
+A refusal has a `cause` to match on and the message of the table above. `C` does not say what
+authority a package needs. That is what the consumer's own manifest grants (§11).
+
 ### Minimum Hirsel
 
 Every package with a scoped or local name declares `min_hirsel` (MIN-1), the least Hirsel
