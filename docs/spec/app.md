@@ -721,7 +721,8 @@ withdraws consent. Replacing, retiring or transferring either installation,
 replacing the caller or target birth, or cutting over either activation
 also stops reuse. The host cancels pending calls, except those a retiring or
 updating target already accepted: its serving release still answers them until
-it stops. A replacement needs new consent and cannot recover the old request.
+it stops. Transferring the target to another owner cancels those too. A
+replacement needs new consent and cannot recover the old request.
 An update that leaves the target member's release unchanged keeps its consent.
 
 For a recovered transaction, keep the same `--request-id` (32 hex digits)
