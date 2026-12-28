@@ -143,16 +143,17 @@ how the launcher resolves and creates directory grants.
 `ReadOnlyDirView(path)`, or `--grant ReadOnlyDirView=path`, grants a read-only path
 whose view holds `ReadLinkData` and `ClassifyExecutable`, so the program may call
 `host.read_link` and `host.classify_executable` through it. It never holds a create
-right. The build refuses the grant beside `Exec` or `InstalledDir`, in a test, and on a
-launch transport that cannot carry the view.
+right. Programs and tests can take views alongside `Exec` and `InstalledDir`.
+The launcher binds each directory separately, including the read-only installation anchor.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
 `ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot`,
 `ReadPosixMetadata`, `ReadEffectiveUid` and `SetMode`. An unknown or repeated
 choice fails checking. A read-only view rejects `SetMode` and either create right. No
-command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
-to every view.
+command-line grant carries a create right. Any holder of a directory can make a view
+with `dir.restrict`. It keeps the same root and access mode. A request for a right
+absent from the parent returns `Denied`. Descending never exposes a parent directory.
 
 `InstalledDirView(up: 0, read_only: true, rights: [ReadRoot])` anchors the view at the
 directory containing the running executable. Each step of `up` selects its parent.
@@ -166,10 +167,7 @@ access and rights. Two plain grants of one path fail checking.
 A plain `Dir` grant holds `DiscoverCwd` and no other extra right. With it,
 `dir.cwd_relative` reports where the program's working directory lies below the
 directory, and answers `Denied` when it lies outside. `host.read_only` removes the
-right. A read-only grant holds it only when a `DirView` lists it. A program whose
-entry takes a `Dir` and reaches `dir.cwd_relative` uses the launcher's registry, so
-the refusals of `ReadOnlyDirView` beside `Exec` and `InstalledDir` apply to it.
-A served directory and a directory in a test answer `Denied`.
+right. A read-only grant holds it only when a `DirView` lists it. A served directory answers `Denied`.
 
 A view with `ReadRoot` lets `dir.root` read the absolute path it was granted by, so that one
 program serves several installations. Its path must be absolute and spelled one way: without

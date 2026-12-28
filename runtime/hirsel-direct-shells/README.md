@@ -54,7 +54,8 @@ exchange and a real listener in the same process.
 
 A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
-with one leading NUL byte. The writable `DirView` spelling is
+with one leading NUL byte. An `InstalledDir` slot uses `\0in:PATH` to pin
+a read-only directory beneath the executable. The writable `DirView` spelling is
 `\0view:rw:RIGHTS:PATH` and also takes `create_executable`, `create_link` and `set_mode`.
 Both take `discover_cwd`, `read_root`, `read_posix_metadata` and `read_effective_uid`. Any right may be omitted. The registry sets read-only
 (bit 16) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (bit 17) with the selected low bits.
