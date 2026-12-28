@@ -171,8 +171,8 @@ namespace maps the invoking user to its own root with all capabilities dropped.
 The network namespace has only loopback. The recovery key, sealed credentials,
 operator context, runtime sockets and state live in a new private directory.
 
-This example approves the decisions for the generated site. Inspect the decisions
-before approving an App from another source. Front listens on port 18480 inside
+This example deploys the generated site. Add `--plan` to inspect the proposed
+release without changing the host. Front listens on port 18480 inside
 the namespace. The last request verifies the bytes that the site serves. Exiting
 drains Host, stops the remaining processes with their service and removes the
 directory, including its recovery key.
@@ -244,33 +244,8 @@ deploy_site() {
   "$h" deploy app.hirsel --set deploy.listen=127.0.0.1:18481 \
     --set 'deploy.arguments=["--origin","http://front.local.test:18480"]' --json >../deploy.json
 }
-for stage in creation admission registration; do
-  rc=0
-  deploy_site || rc=$?
-  test "$rc" = 75
-  python3 - "$stage" >../decision <<'PY'
-import json, sys
-d = json.load(open("../deploy.json"))
-m, = d["result"]["members"]
-assert m["member"] == "app" and m["state"] == "held" and m["stage"] == sys.argv[1]
-print(m["operation"], m["decision"], m["revision"])
-PY
-  read -r op digest revision <../decision
-  echo "$stage $op $digest"
-  if [[ $stage == registration ]]; then
-    parent=$(openssl rand -hex 16)
-    "$h" fleet review --group app --registration "$op" --place 1 --node 1 --request-id "$parent" --json
-    "$h" op decide "$op" --approve "$digest"
-    "$h" fleet place --request-id "$parent" --json >../placed.json
-    "$h" fleet place --request-id "$parent" --json >../replay.json
-    cmp ../placed.json ../replay.json
-    python3 -c 'import json; d=json.load(open("../placed.json")); assert d["result"]["node"] == 1; print(d["outcome"], d["result"])'
-    "$h" op get "$op" --wait=3m --json >../end.json
-    python3 -c 'import json; d=json.load(open("../end.json")); print(d["outcome"]); assert d["result"]["phase"] == "installed"'
-  else
-    "$h" op decide "$op" --approve "$digest" --revision "$revision"
-  fi
-done
+deploy_site
+python3 -c 'import json; d=json.load(open("../deploy.json")); assert d["exit"]==0 and d["result"]["members"][0]["state"] in ("installed", "unchanged")'
 "$h" status --group app --ready --json >../status.json
 curl -fsS --retry 4 --max-time 10 -H 'Host: front.local.test:18480' http://127.0.0.1:18480/ -o ../index -w 'HTTP %{http_code}\n'
 cmp ../index web/dist/index.html
@@ -927,8 +902,10 @@ command shows what `op inspect` shows and says what a refusal deletes. Type the 
 NAME@INCARNATION to approve it or `refuse` to refuse it. A group that the host has not made yet has
 no incarnation, so its NAME approves it. Any other answer decides nothing.
 Without a terminal, `--approve DIGEST` approves the plan with that digest, the 64 hexadecimal
-digits that `op inspect` shows. `--decision FILE` takes the whole decision from a file instead, an
-approval or a refusal. Neither option decides a retirement.
+digits that `op inspect` shows. `--decision FILE` reads an approval or refusal. Use
+`--decision -` to read the same `host_v1.Decision` from standard input. Both paths validate
+the document and check the digest and held entries before sending the decision. Neither
+option decides a retirement.
 
 An approval counts for exactly the plan shown. The host installs the release, and the command
 follows it for up to ten minutes. It uploads nothing.
@@ -961,7 +938,7 @@ code. Changing a class keeps its Places and their Stores too. A Place whose publ
 the new class [no longer allows](launch.md#place-classes) cannot start until it moves to an
 allowed template.
 
-For a Fleet root, or an App member on a Fleet founder, held at `registration`, run
+For a manual placement of a Fleet root held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
 `request_id`. Choose a free place number: the review refuses one that any host already
 serves, because an approved registration cannot be reviewed again. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
@@ -1093,10 +1070,37 @@ authority, completion, receipt and output properties. Both work offline.
 
 ### Submitting a release
 
-`hirsel deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--wait[=DURATION]] [--request-id D] [--json]`
-deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hdata` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). An archive with `--as NAME` always plans. Use `--plan --offline` for a local review without a host revision.
+`hirsel deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--node N] [--place P] [--plan [--offline] | --yes] [--plan-out FILE] [--wait[=DURATION]] [--request-id D] [--json]`
+deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hdata` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). Use `--plan --offline` for a local review without a host revision.
 
-`hirsel deploy FILE.hpkg --as NAME --plan-out PLAN.json` plans a first install or an update for that tenant and name. Use `--set deploy.origin.SLOT=HOST` or `--set 'deploy.suffix.SLOT=*.HOST'` to choose a published site's name. The [installation review](app.md#installing-an-app-archive) gives the saved revision, old and new releases, changes to settings, members, publication trees and asset generations, and permission offers, and the proposed revision. Check both versions of every changed offer. A host or site name already claimed by another App is refused before submission. Removing a member keeps its Store, and removing a site stops serving it.
+```sh
+hirsel deploy notes.hpkg --as personal --request-id 00112233445566778899aabbccddeeff
+```
+
+This command plans, submits, approves and waits for the App to serve. The selected
+operator credential authorizes the deployment. There is no terminal question. The
+host checks the actual grants, dependencies and placement before activation. For a
+new Fleet root the default destination is the controller node. Use `--node N` to
+choose another member, and `--place P` to assign a specific number to a single
+root. Otherwise the number follows from the request.
+
+Set `host.operator.require_approval=1` on the host that controls deployments to
+hold a deployment for an explicit decision. The default is 0. A held plan exits
+75 with its operation ID and decision details. Use `hirsel op decide` to decide
+the held operation, or `hirsel deploy ... --yes` to approve in the same run with
+a credential allowed to decide. On a host with the default policy, `--yes` has
+no additional effect. A denial of approval leaves the plan held. Automatic approval
+releases held runs on the new revision. Use a separate decision to cancel them.
+
+`--plan` only reads the host and reports the proposed revision. No request, group,
+review or placement is created. A plan cannot also wait, choose a placement or give
+approval. A live deployment can take `--wait=DURATION` to limit the wait. If it is
+interrupted, rerun it with the same inputs and 32 hexadecimal digits in `--request-id`.
+The catalog keeps the original revision, member requests, approvals, job results and
+placement review. A changed intent under that ID is refused. No seat file is needed
+for a deployment started this way.
+
+`hirsel deploy FILE.hpkg --as NAME --plan --plan-out PLAN.json` plans a first install or an update for that tenant and name. Use `--set deploy.origin.SLOT=HOST` or `--set 'deploy.suffix.SLOT=*.HOST'` to choose a published site's name. The [installation review](app.md#installing-an-app-archive) gives the saved revision, old and new releases, changes to settings, members, publication trees and asset generations, and permission offers, and the proposed revision. Check both versions of every changed offer. A host or site name already claimed by another App is refused before submission. Removing a member keeps its Store, and removing a site stops serving it.
 
 `hirsel rollback --revision REV --plan-out PLAN.json` plans a return to the named earlier deployment revision on this host. This works for Apps deployed from source and from an archive. Use the 64 hexadecimal digits from `result.revision`, which `hirsel status` and deploy output show. The host keeps the current revision and seven earlier ones. A revision outside that window is refused with the revisions you can choose in the error. An unknown revision and the one already running are refused too. All three exit 1. While an operation of the running revision is open, the command exits 75 and names that operation. Rollback does not rewind Store data. A member that the named revision did not deploy keeps running when the App came from source, and the review names it ([details](cli-tools.md)).
 
@@ -1118,7 +1122,7 @@ When every member has its release, the created Places decide how the command end
 
 `outcome.effect` still says whether the command changed the members: `committed` after a deploy, and `none` when every member was unchanged.
 
-Submit either live plan with `hirsel op decide @PLAN.json [--wait[=DURATION]]`. Waiting applies to submission. A hold still needs its own decision. After a lost reply, repeat the same submission. If a different revision has replaced the one you reviewed, the command exits 75 and submits nothing.
+Submit either live plan with `hirsel op decide @PLAN.json [--wait[=DURATION]]`. Submitting the reviewed revision authorizes its member decisions and waits for installation. After a lost reply, repeat the same submission. If a different revision has replaced the one you reviewed, the command exits 75 and submits nothing.
 
 For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified
 library store for discovery, package-backed assets and revalidation. A missing or
@@ -1141,7 +1145,7 @@ The operator admits an attested publisher with `--set deploy.trusted=true` or `-
 A release deploy uses a whole-host context. It saves the complete revision, then submits
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes
 each child operation ID and the names of any dependencies still blocking submission.
-Run the same deploy again after a dependency becomes ready.
+The client retries while it waits for dependencies to become ready.
 The deployment revision is named by the release key. A replacement supplies the last deployment revision
 digest as `deploy.previous_revision`. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
@@ -1192,23 +1196,17 @@ Deploy adds `--origin {origin}`<!-- doc-ref: external --> to them. At each start
 is exactly `{origin}` with `http://` and the address the Place's HTTP listener is bound to.
 
 The host reports either an existing predecessor or an absent group at its last observed incarnation.
-A new group requires a decision on its proposed name, listener, store and policy.
-The first release shows its grants against empty authority. A hold returns 75.
-An explicit plan returns 0 at the hold with effect `none`.
+The host checks a proposed group’s name, listener, Store and policy. The first release shows its grants against empty authority. An explicit plan returns 0 with effect `none`.
 
 An App release binds a Place's `Places` parameters to configurations through `app.create`. The configuration's Program supplies the created Place's grants.
 The deploy preview includes these grants, the child bound, memory allowance and removal disposition.
 See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and [Place classes](launch.md#place-classes).
 
-A deploy can change a Place's memory and arguments. The plan shows each as `+ memory: N bytes` or `+ args: [...]` with the old value on a `-` line, holds for a decision, and [restarts the Place](launch.md#the-launcher) on its existing Store. A changed listener or other fixed setting is refused by name.
+A deploy can change a Place's memory and arguments. The plan shows each as `+ memory: N bytes` or `+ args: [...]` with the old value on a `-` line, and [restarts the Place](launch.md#the-launcher) on its existing Store. A changed listener or other fixed setting is refused by name.
 
-The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor, and holds for a decision. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, hold for a decision that states the class and its count of registered children.
+The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, report the class and its count of registered children.
 
-**Not available in this version:** the operation record below. `hirsel deploy` saves nothing on the client and refuses `--request-id` unless `--plan --offline` is given. The request ID follows from the release and the revision it replaces, so running the same deploy again rejoins its operation.
-
-Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
-
-**Not available in this version:** the rest of this section on `op decide`. It decides [a held retirement](#deciding-a-held-retirement) and [a held deployment](#deciding-a-held-deployment) as described there. `--approve` takes a plan digest and no file, and `--decision` takes no standard input.
+See [deciding a held retirement](#deciding-a-held-retirement) and [deciding a held deployment](#deciding-a-held-deployment) for the decisions supported here. `--approve` takes a plan digest.
 
 `hirsel op decide OP [--decision FILE] [--wait[=DURATION]]` reads a `host_v1.Decision`. Use `--decision -` for standard input. Without a decision option the command reads an explicit verdict and any held fates from the controlling terminal. The digest identifies the exact plan returned by the host. For example, a decision with no held entries supplies `verdict: Approve, entries: []` and the plan's `plan_digest`. A refusal has no fates. An approval covers every held path or supplies a single `all: Some(Release)` or `all: Some(Cancel)`.
 

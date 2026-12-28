@@ -369,6 +369,7 @@ fn follow(
     client: OperatorClient,
     root: RootAsk,
     placing: bool,
+    rejoin: bool,
     object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
     approve: scoped fn(Shown) -> bool waits,
     until: Until,
@@ -376,13 +377,29 @@ fn follow(
     let begin: Ask = PinnedAsk(client.catalog.hi, client.catalog.lo, clone(root.frame))
     send_ask(mut link, bounded_ask(begin) ?=> |e| Client(Exchange(e)), until) ?=> |e| lost(root, e)
     let mut need: Option[Needed] = None
+    let mut watching = false
     loop {
-        let answer = receive(mut link, client.reply_bytes, until) ?=> |e| lost(root, e)
+        // A reattached operator can receive one snapshot, then lose the control stream.
+        // Bound idle observation, leaving object transfers on the caller's full deadline.
+        let by = if watching {
+            match until {
+                At(
+                    c,
+                    deadline,
+                ) => At(c, order.min(deadline, std.clock.deadline_after_ms(host.mono_ns(c), 1000))),
+                Never => Never,
+            }
+        } else {
+            until
+        }
+        let answer = receive(mut link, client.reply_bytes, by) ?=> |e| lost(root, e)
+        watching = false
         match take answer {
             StateAnswer(d, _, _, _, take phase) if d == root.id => {
                 if let Some(take outcome) = settled(take phase, placing) {
                     return Ok(take outcome)
                 }
+                watching = rejoin
             },
             NeedAnswer(d, attempt, take keys, done) if d == root.id => {
                 let mut all = match replace(mut need, None) {
@@ -609,6 +626,7 @@ pub fn approve_with_objects(
         client,
         root,
         placing,
+        false,
         object,
         scoped fn(asked: Shown) -> bool waits {
             match held.plan.facts.approvals {
@@ -633,6 +651,26 @@ fn publish_root(
     let mut told: Option[OpenStep] = None
     loop {
         let outcome = join_root(client, root, object, approve, until)
+        // The connection is only a way to observe a durable request. After a lost reply,
+        // read what the host saved before rejoining it under the same request and intent.
+        if let Error(
+            Client(UnknownOutcome(_, Unavailable) | Exchange(Unavailable)),
+        ) = view outcome {
+            if let At(c, deadline) = until {
+                if host.mono_ns(c) < deadline {
+                    if let Ok(status) = operation_status(client, root.id, until) {
+                        if let Some(take done) = settled(clone(status.phase), true) {
+                            return Ok(take done)
+                        }
+                    }
+                    let next = int.saturating_add(host.mono_ns(c), 50000000)
+                    if next < deadline {
+                        host.sleep_until(c, next)
+                        continue
+                    }
+                }
+            }
+        }
         // Busy means the root's turn is not free yet, such as while a dependency becomes ready.
         if let Error(Client(Refusal(BusyClass, _))) = outcome {
             if let At(clock, deadline) = until {
@@ -679,7 +717,7 @@ fn join_root(
     until: Until,
 ) -> Result[MemberOutcome, PublishError] waits {
     let mut link = connect(client.route, until) ?=> |e| Client(Exchange(e))
-    let outcome = follow(mut link, client, root, false, object, approve, until)
+    let outcome = follow(mut link, client, root, true, true, object, approve, until)
     hang_up(take link)
     take outcome
 }

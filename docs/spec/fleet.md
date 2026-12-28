@@ -1225,7 +1225,15 @@ can request local founder placement, which also verifies its Catalog attestation
   of its digest and the request's assets) and the command the catalog would stamp for the
   root. The catalog refuses to approve the stage until a review covers the request. Once a
   review covers it, the next decide runs the Store wait and records the admission.
-  `hirsel fleet review --group G --registration OP --place P --node N` reads that hold,
+  `hirsel deploy` reads this hold itself. It derives the review parent from the member
+  request, chooses the controller node unless `--node` names a member and derives the
+  Place number from the parent unless `--place` supplies one. It submits the review,
+  approves the registration and sends the reviewed placement. On reconnect the
+  catalog reconstructs the pending placement from the saved review and group stamps
+  in the deployment receipt. Replays undergo the same command and principal checks.
+  A manual seat saved before an upgrade can still be submitted with
+  `hirsel fleet place --request-id ID`. A missing review is reported to the operator.
+  For manual placement, `hirsel fleet review --group G --registration OP --place P --node N` reads that hold,
   asks the controller for its members and for Place P, and refuses a node that is no member
   or is draining and a Place that any host serves. N may be any other member, also one that
   never had the App. The command
@@ -1652,6 +1660,17 @@ post-send stall.
   reclaimed only by Fleet removal.
 
 ### Unattended releases
+
+A pinned `hirsel deploy` uses the operator credential for the complete release.
+Creation, admission and registration are transitions of the same durable member
+request. The client follows each transition and submits the host's exact decision
+digest. The host checks approval authority, policy, content, trigger fates and the
+observed predecessor as before. Set `host.operator.require_approval=1` to request
+a separate decision at a hold. `--yes` supplies it with the same credential if
+authorized. `--plan` stops before saving the revision. The revision and member
+receipts survive interruption, including release job results. A retry sends only
+missing objects and follows the original operation through placement and readiness.
+The low-level publication modes below are also used by development tools.
 
 `fleet_ask publish DIGEST MODE` deploys a saved release. The mode says which decisions it may
 approve without a person:

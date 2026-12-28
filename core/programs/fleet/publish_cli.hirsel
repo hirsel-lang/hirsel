@@ -1,13 +1,11 @@
 // `fleet_ask publish` reads a release from stdin (u64 LE length, JSON header, then file/asset/code
 // object payloads back to back) and plans or publishes it to the local operator socket.
-// Pinned context mode (`publish context HI LO WANTED (review|plan)`) verifies the catalog pin,
-// wraps every ask in `PinnedAsk(HI, LO, ...)`, and never grants implicit consent.
+// Pinned context mode verifies the catalog before planning or submitting a deployment.
+// The host supplies its approval policy. An authenticated deploy can follow every member.
 
 const RELEASE_BYTES: u64 = 536870912
 
 const PUBLISH_MS: u64 = 600000
-
-const APPROVE_ROUNDS: u64 = 8
 
 /// How long a finished deployment waits for its running created Places to move.
 const PLACES_MOVE_MS: u64 = 15000
@@ -27,8 +25,7 @@ const MAX_TURN_TTL_S: u64 = 86400
 
 const PUBLISH_MODES: String = "expected the mode approve, review or the digest of a decision"
 
-const CONTEXT_PUBLISH_MODES: String =
-    "pinned context publish allows only review or plan; approve decisions with hirsel op decide"
+const CONTEXT_PUBLISH_MODES: String = "expected a pinned context and plan, deploy or yes"
 
 type ReleaseFile {
     path: String,
@@ -72,6 +69,9 @@ type ReleaseMember {
 }
 
 type Release {
+    request: Option[Bytes],
+    node: Option[u64],
+    place: Option[u64],
     name: String,
     previous: List[String],
     members: List[ReleaseMember],
@@ -1043,6 +1043,9 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
         }
         endpoint_affinities(mut members)
         Ok(Release(
+            request: None,
+            node: None,
+            place: None,
             name: std.json.text_field(doc, "name") ?=> |_| invalid,
             previous: release_words(doc, "previous") ?=> |_| invalid,
             members: take members,
@@ -1447,6 +1450,17 @@ fn release_root(
     subject: platform.operator.Precondition,
     previous: Option[Bytes],
 ) -> Result[platform.operator.DeploymentMember, String] {
+    requested_root(member, digests, asset_digests, subject, previous, None)
+}
+
+fn requested_root(
+    member: ReleaseMember,
+    digests: List[Bytes],
+    asset_digests: List[Bytes],
+    subject: platform.operator.Precondition,
+    previous: Option[Bytes],
+    request: Option[Bytes],
+) -> Result[platform.operator.DeploymentMember, String] {
     let spec = release_registration(member, asset_digests)
     let register_input: platform.operator.Input = match view member.recipe {
         Some(recipe) => AttestedInput(clone(recipe)),
@@ -1491,7 +1505,7 @@ fn release_root(
     }
     list.append(mut seed, ask([]))
     let digest = std.sha256.hash(seed)
-    let begin = ask(clone(bytebuf.view_inline(digest, 0, 16)))
+    let begin = ask(option.unwrap_or(clone(request), clone(bytebuf.view_inline(digest, 0, 16))))
     Ok(platform.operator.DeploymentMember(
         intent_digest: digest_bytes(begin),
         begin: take begin,
@@ -1836,12 +1850,17 @@ fn release_plan(
     for i in 0u64 .. list.len(release.members) {
         list.push(
             mut roots,
-            release_root(
+            requested_root(
                 release.members[i],
                 release.digests[i],
                 release.asset_digests[i],
                 subjects[i],
                 previous,
+                if i == 0 {
+                    clone(release.request)
+                } else {
+                    None
+                },
             )
                 ?=> |why| (65u8, clone(why)),
         )
@@ -2226,7 +2245,7 @@ fn resolve_plan(
     }
     let open = revision_open(members)
     let named = list.contains(release.previous, "current") || list.contains(known, head)
-    if open || !named {
+    if open || !named || option.is_some(release.request) {
         let rebuild = scoped fn(
             previous: Option[Bytes],
             subjects: List[platform.operator.Precondition],
@@ -2234,7 +2253,7 @@ fn resolve_plan(
             release_plan(release, previous, subjects)
         }
         match saved_plan(catalog, release, head, send, rebuild)? {
-            Some(take plan) => if open {
+            Some(take plan) => if open || option.is_some(release.request) {
                 return Ok(take plan)
             },
             None => if !named {
@@ -2264,7 +2283,7 @@ fn known_revisions(release: Release, wanted: String) -> Result[List[Bytes], Publ
     Ok(take known)
 }
 
-type Consent: key = Review | Blanket | Dev | Reviewed(Bytes)
+type Consent: key = Review | Deploy | Blanket | Dev | Reviewed(Bytes)
 
 type Waiting {
     member: String,
@@ -2369,6 +2388,9 @@ fn settle_member(
     let Some(PlanAnswer(plan, digest)) = send(PlanAsk(clone(request))) else {
         return Unsettled
     }
+    if plan.request != request || platform.operator.deploy_plan_digest(plan) != digest {
+        return Unsettled
+    }
     let waiting = Waiting(
         member: clone(member),
         digest: clone(digest),
@@ -2377,7 +2399,7 @@ fn settle_member(
     )
     match consent {
         Review => return Waits(take waiting),
-        Dev => (),
+        Dev | Deploy => (),
         Blanket => if !list.is_empty(waiting.asks) {
             return Waits(take waiting)
         },
@@ -2385,13 +2407,24 @@ fn settle_member(
             return Mismatched(take waiting)
         },
     }
+    let mut fates = runner.fate.none()
+    if consent == Deploy && platform.operator.shows_held(plan.facts) {
+        // Resume held runs with the selected release. A separate decision may cancel them.
+        result.unwrap(runner.fate.add_held(mut fates, "release"))
+    }
     let review = platform.operator.DeploymentApproval(
         request: clone(request),
         digest: clone(digest),
-        fates: runner.fate.none(),
+        fates: take fates,
     )
-    match send(DeploymentDecideAsk(clone(revision), [take review])) {
-        Some(DeploymentStatusAnswer(..)) => Accepted(consent == Reviewed(clone(digest))),
+    let answer = send(DeploymentDecideAsk(clone(revision), [take review]))
+    if let Some(ErrorAnswer(DeniedClass, _)) = view answer {
+        return Waits(take waiting)
+    }
+    match answer {
+        Some(
+            DeploymentStatusAnswer(id, true, _),
+        ) if id == revision => Accepted(consent == Reviewed(clone(digest))),
         None
             | Some(
                 platform.operator.StateAnswer(..)
@@ -2967,6 +3000,159 @@ fn unchanged_output(
     (take out, status)
 }
 
+// Bind the seat to the member request. A retry of the same review is idempotent.
+fn review_registration(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    request: Bytes,
+    held: platform.operator.RegistrationHold,
+    patience: platform.operator.Patience,
+) -> Result[(), PublishRefusal] waits {
+    let until = platform.operator.wait_end(patience)
+    let host = platform.operator.node_status(client, until) ?=> |e| client_refusal(e)
+    if let Some(why) = joined_refusal("deploy", host) {
+        return Error((1, clone(why)))
+    }
+    let Some(seed) = view host.seed else {
+        return Error((1, "the host has no Fleet seed"))
+    }
+    let Some(local) = host.enrolled else {
+        return Error((1, "the host has no Fleet node"))
+    }
+    let node = option.unwrap_or(release.node, local)
+    let mut tag = b"hirsel.deploy.seat.v1"
+    list.append(mut tag, request)
+    let hash = std.sha256.hash(tag)
+    let parent = clone(bytebuf.view_inline(hash, 0, 16))
+    let place = option.unwrap_or(release.place, platform.operator.place_number(parent))
+    let (
+        review,
+        _,
+    ) = local_review(catalog, seed.fleet_key, parent, request, held, host.assignments, place, node)?
+    platform.operator.submit_review(client, review, until) ?=> |e| client_refusal(e)
+    Ok(())
+}
+
+fn next_observation(until: Until) -> Result[(), PublishRefusal] waits {
+    if let At(c, deadline) = until {
+        let now = host.mono_ns(c)
+        if now >= deadline {
+            return Error((
+                75,
+                "the deployment is still pending; repeat the same deploy to continue",
+            ))
+        }
+        host.sleep_until(c, order.min(deadline, int.saturating_add(now, 50000000)))
+    }
+    Ok(())
+}
+
+// The catalog saved the review before registration. Read back that exact seat even when a
+// previous publisher went away after registration or the controller accepted its command.
+fn place_registration(
+    client: platform.operator.OperatorClient,
+    revision: Bytes,
+    request: Bytes,
+    patience: platform.operator.Patience,
+) -> Result[(), PublishRefusal] waits {
+    let until = platform.operator.wait_end(patience)
+    let status = platform.operator.revision_status(client, RevisionDigest(clone(revision)), until)
+        ?=> |e| client_refusal(e)
+    if !status.current {
+        return Error((1, "the deployment was superseded before placement"))
+    }
+    for member in status.members {
+        if member.request != request {
+            continue
+        }
+        let Some(AwaitStorePhase(_)) = view member.phase else {
+            return Ok(())
+        }
+        let Some(command) = view member.placement else {
+            return Error((
+                1,
+                "no reviewed placement for this registration; submit its saved seat with hirsel fleet place --request-id ID",
+            ))
+        }
+        loop {
+            let placed = platform.operator.submit_placement(client, command, until)
+            if let Error(Refusal(BusyClass, why)) = view placed {
+                next_observation(until) ?=> |(_, message)| (75u8, "\(why). \(message)")
+                continue
+            }
+            if let Error(UnknownOutcome(_, Unavailable) | Exchange(Unavailable)) = view placed {
+                next_observation(until)?
+                continue
+            }
+            placed ?=> |e| client_refusal(e)
+            break
+        }
+        loop {
+            let status = platform.operator.operation_status(client, request, until)
+            if let Error(Exchange(Unavailable)) = view status {
+                next_observation(until)?
+                continue
+            }
+            let row = status ?=> |e| client_refusal(e)
+            if let AwaitStorePhase(_) = view row.phase {} else {
+                return Ok(())
+            }
+            next_observation(until)?
+        }
+    }
+    Error((1, "the pending registration does not belong to this deployment"))
+}
+
+fn serving_revision(
+    client: platform.operator.OperatorClient,
+    plan: platform.operator.DeploymentPlan,
+    revision: Bytes,
+    patience: platform.operator.Patience,
+) -> Result[(), PublishRefusal] waits {
+    let until = platform.operator.wait_end(patience)
+    loop {
+        let observed = platform.operator.revision_status(
+            client,
+            RevisionDigest(clone(revision)),
+            until,
+        )
+        if let Error(Exchange(Unavailable)) = view observed {
+            next_observation(until)?
+            continue
+        }
+        let status = observed ?=> |e| client_refusal(e)
+        if !status.current {
+            return Error((1, "the deployment was superseded before it served"))
+        }
+        let mut ready = true
+        for member in status.members {
+            if let Some(failure) = view member.dispatch_failure {
+                return Error((1, clone(failure.detail)))
+            }
+            if let Some(FailedPhase(_, why, _)) = view member.phase {
+                return Error((1, clone(why)))
+            }
+            for root in plan.roots {
+                if root.job {
+                    continue
+                }
+                if let Some((name, _)) = root_identity(root.begin) {
+                    if name == member.name {
+                        if let MemberReady | MemberPublicRouteReady = member.readiness {} else {
+                            ready = false
+                        }
+                    }
+                }
+            }
+        }
+        if ready {
+            return Ok(())
+        }
+        next_observation(until)?
+    }
+}
+
 /// Deploys `plan` and prints one line per member. Status 0 means every member runs this release.
 fn deploy_release(
     client: platform.operator.OperatorClient,
@@ -2981,7 +3167,7 @@ fn deploy_release(
     let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
         release_object(release, wanted)
     }
-    let mut rounds = 0u64
+    let mut decided: Map[Bytes, String] = map.new()
     let mut given = clone(consent)
     loop {
         let published = platform.operator.publish_revision(
@@ -2992,33 +3178,63 @@ fn deploy_release(
             },
             object,
             scoped fn(_: platform.operator.Shown) -> bool waits {
-                false
+                given == Deploy
             },
             patience,
         )
             ?=> |e| client_refusal(e)
         match view published.saved {
-            AlreadySelected(..)
-                | AlreadyInstalled(
-                    ..,
-                ) => return Ok(unchanged_output(catalog, plan, send, patience)),
+            AlreadyInstalled(..) => {
+                if given == Deploy {
+                    serving_revision(
+                        client,
+                        plan,
+                        platform.operator.revision_digest(catalog, plan),
+                        patience,
+                    )?
+                }
+                return Ok(unchanged_output(catalog, plan, send, patience))
+            },
+            AlreadySelected(..) => return Ok(unchanged_output(catalog, plan, send, patience)),
             Revision(_) => (),
         }
         let mut settled: Settled = Unsettled
-        if rounds < APPROVE_ROUNDS && !list.is_empty(published.members) {
-            let last = view published.members[list.len(published.members) - 1]
-            if let (
-                Ok(MemberHeld(_)),
-                platform.operator.Revision(revision),
-            ) = (view last.outcome, view published.saved) {
-                let request = option.unwrap(member_request(plan, last.name))
-                settled = settle_member(revision, last.name, request, given, send)
-                if let Accepted(named) = settled {
-                    if named {
-                        given = Blanket
-                    }
-                    rounds += 1
+        if let platform.operator.Revision(revision) = view published.saved {
+            if !list.is_empty(published.members) {
+                let last = view published.members[list.len(published.members) - 1]
+                if let Ok(MemberAwaitPlacement) = view last.outcome {
+                    let request = option.unwrap(member_request(plan, last.name))
+                    place_registration(client, revision, request, patience)?
                     continue
+                }
+                if let Ok(MemberHeld(facts)) = view last.outcome {
+                    let request = option.unwrap(member_request(plan, last.name))
+                    if given == Deploy {
+                        if let RegistrationStage(held) = view facts.stage {
+                            review_registration(client, catalog, release, request, held, patience)?
+                        }
+                    }
+                    settled = settle_member(revision, last.name, request, given, send)
+                    if let Accepted(named) = settled {
+                        if named {
+                            given = Blanket
+                        }
+                        let stage = stage_label(facts.stage)
+                        if map.get(decided, request) == Some(view stage) {
+                            return Error((
+                                75, "the host still holds \(last.name) after its \(stage) decision; repeat the same deploy",
+                            ))
+                        }
+                        map.insert(mut decided, take request, take stage)
+                        continue
+                    }
+                }
+                if given == Deploy {
+                    if let Ok(
+                        MemberInstalled(..) | MemberUnchanged(..) | MemberRetired,
+                    ) = view last.outcome {
+                        serving_revision(client, plan, revision, patience)?
+                    }
                 }
             }
         }
@@ -3228,10 +3444,50 @@ fn read_stdin_release(input: Stdin, err: Stderr) -> Result[Release, Exit] waits 
 
 fn parse_context_mode(mode: String) -> Result[bool, String] {
     match mode {
-        "review" => Ok(false),
+        "deploy" | "yes" => Ok(false),
         "plan" => Ok(true),
         _ => Error(CONTEXT_PUBLISH_MODES),
     }
+}
+
+fn placement_options(mut release: Release, argv: Args, at: u64) -> Result[(), ()] {
+    if args.get(argv, at) != Some("-") {
+        release.node = Some(count_arg(argv, at, int.U64_MAX) ?=> |_| ())
+    }
+    if args.get(argv, at + 1) != Some("-") {
+        release.place = Some(count_arg(argv, at + 1, int.U64_MAX) ?=> |_| ())
+        if list.len(release.members) != 1 {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+fn deployment_wait(c: Clock, argv: Args, at: u64) -> Result[platform.operator.Patience, ()] {
+    match args.get(argv, at) {
+        Some("-") => Ok(WhileWorking(c, PUBLISH_MS)),
+        Some("0") => Ok(Once(At(c, int.U64_MAX))),
+        None | Some(_) => Ok(Once(within(c, count_arg(argv, at, int.U64_MAX) ?=> |_| ()))),
+    }
+}
+
+fn deploy_consent(
+    mode: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[Consent, PublishRefusal] waits {
+    if mode != "deploy" {
+        return Ok(Deploy)
+    }
+    let Some(BoundsAnswer(bounds)) = send(BoundsAsk) else {
+        return Error((75, "the host did not report its deployment policy"))
+    }
+    Ok(
+        if bounds.require_approval {
+            Review
+        } else {
+            Deploy
+        },
+    )
 }
 
 fn verify_pinned_catalog(
@@ -3259,7 +3515,7 @@ fn ask_publish_context(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    if args.len(argv) != 6 {
+    if args.len(argv) != 10 {
         return Error(refuse(err, "publish", CONTEXT_PUBLISH_MODES, 64))
     }
     let (
@@ -3276,7 +3532,17 @@ fn ask_publish_context(
         return Error(refuse(err, "publish", CONTEXT_PUBLISH_MODES, 64))
     }
     let plan_only = parse_context_mode(mode) ?=> |why| refuse(err, "publish", why, 64)
-    let release = read_stdin_release(input, err)?
+    let mut release = read_stdin_release(input, err)?
+    if args.get(argv, 6) != Some("-") {
+        let id = hex_arg(argv, 6) ?=> |_| refuse(err, "publish", "invalid request id", 64)
+        if list.len(id) != 16 {
+            return Error(refuse(err, "publish", "invalid request id", 64))
+        }
+        release.request = Some(take id)
+    }
+    placement_options(mut release, argv, 8)
+        ?=> |_| refuse(err, "publish", "invalid node or Place for this release", 64)
+    let patience = deployment_wait(c, argv, 7) ?=> |_| refuse(err, "publish", "invalid wait", 64)
     let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
     let raw_send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
         platform.operator.exchange_client(client, ask, within(c, PUBLISH_MS))
@@ -3294,8 +3560,9 @@ fn ask_publish_context(
         release,
         wanted,
         plan_only,
+        mode,
         pinned_send,
-        WhileWorking(c, PUBLISH_MS),
+        patience,
     )
     match answer {
         Ok((text, status)) => {
@@ -3316,6 +3583,7 @@ fn context_publish_answer(
     release: Release,
     wanted: String,
     plan_only: bool,
+    mode: String,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     patience: platform.operator.Patience,
 ) -> Result[(String, u8), PublishRefusal] waits {
@@ -3330,7 +3598,7 @@ fn context_publish_answer(
     if wanted != "submit" && wanted != digest {
         return Error((75u8, "the host changed since this release was planned"))
     }
-    deploy_release(client, catalog, release, plan, Review, send, patience)
+    deploy_release(client, catalog, release, plan, deploy_consent(mode, send)?, send, patience)
 }
 
 fn ask_publish(

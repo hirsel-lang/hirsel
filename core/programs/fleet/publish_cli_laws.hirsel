@@ -566,13 +566,30 @@ fn pinned_catalog_mismatch_refuses_with_changed_catalog() waits {
 }
 
 @test
-fn context_publish_never_grants_implicit_approval() waits {
-    assert(parse_context_mode("review") == Ok(false))
+fn context_publish_applies_host_approval_only_when_requested() waits {
+    assert(parse_context_mode("deploy") == Ok(false))
+    assert(parse_context_mode("yes") == Ok(false))
     assert(parse_context_mode("plan") == Ok(true))
     for bad in ["approve", "", "0000000000000000000000000000000000000000000000000000000000000000"] {
         assert(result.is_err(parse_context_mode(bad)))
     }
     let plan = held_plan(["Clock"], [])
+    for required in [false, true] {
+        let send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+            if let BoundsAsk = ask {
+                return Some(BoundsAnswer(platform.operator.Bounds(
+                    require_approval: required,
+                    recipe_bytes: 4096,
+                    target: "test",
+                )))
+            }
+            None
+        }
+        let (_, _, automatic) = settle_held(plan, result.unwrap(deploy_consent("deploy", send)))
+        assert(list.is_empty(automatic) == required)
+        let (_, _, explicit) = settle_held(plan, result.unwrap(deploy_consent("yes", send)))
+        assert(list.len(explicit) == 1)
+    }
     let (line, status, sent) = settle_held(plan, Review)
     assert(status == HELD && list.is_empty(sent))
     region r {
@@ -604,6 +621,7 @@ type ModelHost {
 
 fn model_receipt(name: String, stage: Stage) -> platform.operator.DeploymentReceipt {
     platform.operator.DeploymentReceipt(
+        placement: None,
         name: clone(name),
         request: [1u8; 16],
         intent_digest: [],
@@ -1375,6 +1393,73 @@ fn model_resources() -> platform.operator.InstallResources {
     platform.operator.InstallResources(holdings: [], groups: None, used: 0, capacity: 0, wanted: 0)
 }
 
+// Interrupt after saving, after either hold, after failure and after the last activation.
+// The CLI only has the input archive and its operation ID, not the saved revision digest.
+@test
+fn one_archive_deploy_rejoins_every_saved_step() waits {
+    let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
+    let input = installation_input(INSTALL_LAW_ID, INSTALL_LAW_EVIDENCE)
+    let release = installing_release(b"one", input)
+    for stage in [Unsent, Proposed, HeldStage, FailedStage, InstalledStage] {
+        let mut host = ModelHost(
+            groups: map.new(),
+            plans: map.new(),
+            members: map.new(),
+            head: None,
+        )
+        for name in ["web", "api"] {
+            map.insert(mut host.groups, clone(name), empty_subject(name))
+        }
+        let ask = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+            if let BoundsAsk = ask {
+                return Some(BoundsAnswer(platform.operator.Bounds(
+                    require_approval: false,
+                    recipe_bytes: 4096,
+                    target: "x86_64-unknown-linux-gnu",
+                )))
+            }
+            if let InstallationAsk(..) = ask {
+                let Some(head) = view host.head else {
+                    return Some(InstallationAnswer(None))
+                }
+                let saved = map.get(host.plans, head)?
+                return Some(InstallationAnswer(Some(platform.operator.InstallationReceipt(
+                    resources: model_resources(),
+                    removal_failure: None,
+                    revision: clone(head),
+                    plan: clone(saved.installation)?,
+                    floor: None,
+                    settled: stage == InstalledStage,
+                ))))
+            }
+            model_answer(host, ask)
+        }
+        let (
+            _,
+            first,
+            false,
+        ) = result.unwrap(planned_installation(catalog, release, None, None, "deploy", ask)) else {
+            fail("a new request had a predecessor")
+        }
+        assert(option.is_none(host.head) && map.is_empty(host.members))
+        let revision = result.unwrap(model_save(mut host, catalog, first, [stage, stage]))
+        let (
+            _,
+            again,
+            true,
+        ) = result
+            .unwrap(planned_installation(catalog, release, None, host.head, "deploy", ask)) else {
+            fail("the retry created a successor")
+        }
+        assert(again.previous == None && again.roots[0].begin == first.roots[0].begin)
+        assert(result.unwrap(model_save(mut host, catalog, again, [stage, stage])) == revision)
+        let changed = installing_release(b"two", input)
+        assert(result
+            .is_err(planned_installation(catalog, changed, None, host.head, "deploy", ask)))
+        assert(map.len(host.plans) == 1 && host.head == Some(clone(revision)))
+    }
+}
+
 /// A lost reply is retried with the same input. It must reach the revision that the host saved, also
 /// when the first try got as far as creating the groups. Any other input under the alias is refused
 /// before a submission.
@@ -1396,6 +1481,7 @@ fn an_installation_returns_to_its_saved_plan_and_keeps_its_alias() waits {
             scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
                 if let BoundsAsk = ask {
                     return Some(BoundsAnswer(platform.operator.Bounds(
+                        require_approval: false,
                         recipe_bytes: 0,
                         target: "x86_64-unknown-linux-gnu",
                     )))
@@ -1608,6 +1694,7 @@ fn a_source_app_plans_its_rollback_and_names_a_member_it_leaves_running() waits 
     ) -> Option[platform.operator.Answer] waits {
         if let BoundsAsk = body {
             return Some(BoundsAnswer(platform.operator.Bounds(
+                require_approval: false,
                 recipe_bytes: 0,
                 target: "x86_64-unknown-linux-gnu",
             )))
@@ -1770,6 +1857,7 @@ fn an_installed_release_takes_other_settings() waits {
         let ask = scoped fn(body: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
             if let BoundsAsk = body {
                 return Some(BoundsAnswer(platform.operator.Bounds(
+                    require_approval: false,
                     recipe_bytes: 0,
                     target: "x86_64-unknown-linux-gnu",
                 )))
@@ -1893,6 +1981,7 @@ fn an_update_shows_every_widened_or_replaced_permission() waits {
     let ask = scoped fn(body: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
         if let BoundsAsk = body {
             return Some(BoundsAnswer(platform.operator.Bounds(
+                require_approval: false,
                 recipe_bytes: 0,
                 target: "x86_64-unknown-linux-gnu",
             )))
