@@ -66,13 +66,32 @@ type PlaceSpend: codec + send {
     retained: u64
 }
 
+/// What one budget allows, or what is charged to it.
+pub type PlaceCost: codec + send {
+    places: u32,
+    templates: u32,
+    retained: u64
+}
+
+/// One allowance, in a row of its own. A configuration names the budget its grants draw on, so
+/// every holder and every copy of a grant shares it. A Place's record names the budget that
+/// pays for it, and that charge stays until the Place is gone, whoever asked for it.
+pub type PlaceBudget: codec + send {
+    limit: PlaceCost,
+    builds: u32,
+    held: PlaceCost
+}
+
+pub type PlaceBudgetId = (u64, Inline[u8, 16])
+
 pub type PlaceTables {
     namespaces: store.Table[u64, PlaceNamespace],
     records: store.Table[operator.PlaceIdentity, PlaceRecord],
     retiring: store.Index[u64, operator.PlaceIdentity, PlaceRecord, ()],
     keys: store.Table[(u64, String, Bytes), Inline[u8, 41]],
     receipts: store.Table[(u64, Inline[u8, 16]), PlacesReceipt],
-    spend: store.Table[(operator.PlaceIdentity, String), PlaceSpend]
+    spend: store.Table[(operator.PlaceIdentity, String), PlaceSpend],
+    budgets: store.Table[PlaceBudgetId, PlaceBudget]
 }
 
 pub type PlaceStop: send =
@@ -128,6 +147,10 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         (operator.PlaceIdentity, String),
         PlaceSpend,
     ] = store.declare_table(mut d, "platform.place_spend")?
+    let budgets: store.TableDecl[
+        PlaceBudgetId,
+        PlaceBudget,
+    ] = store.declare_table(mut d, "platform.place_budgets")?
     Ok(PlaceTables(
         namespaces: store.finish(mut d, take namespaces)?,
         records: store.finish(mut d, take records)?,
@@ -135,6 +158,7 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         keys: store.finish(mut d, take keys)?,
         receipts: store.finish(mut d, take receipts)?,
         spend: store.finish(mut d, take spend)?,
+        budgets: store.finish(mut d, take budgets)?,
     ))
 }
 
@@ -383,8 +407,8 @@ fn root_permitted(row: PlacesRow, right: operator.PlaceRight) -> bool {
     true
 }
 
-/// App grants name the caller's own class, independently of who created it.
-/// Operator delegations without named holders attenuate along the birth chain.
+/// Whether the caller's present grant names `right`. Nothing about a key or a birth is read
+/// first, so a caller without the right learns nothing about either.
 fn place_permitted(
     tx: store.Tx,
     t: Tables,
@@ -393,68 +417,127 @@ fn place_permitted(
     holder: Option[Inline[u8, 41]],
     right: operator.PlaceRight,
 ) -> Result[(), PlaceStop] {
-    let Some(first) = holder else {
+    let Some(caller) = holder else {
         return if root_permitted(row, right) {
             Ok(())
         } else {
             Error(PlaceDenied)
         }
     }
-    if let Some(policy) = view row.line.delegation {
-        if let Some(holders) = view policy.holders {
-            if !row.open {
-                return Error(PlaceDenied)
-            }
-            let at = place_identity(id.generation, first)
-            let key = if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
-                if record.state != PlaceLive {
-                    return Error(PlaceGone)
-                }
-                clone(record.param)
-            } else {
-                hosted_holder(tx, t, id, first)?
-            }
-            return if holders_permit(holders, key, right) {
-                Ok(())
-            } else {
-                Error(PlaceDenied)
-            }
-        }
-    }
-    let Some(policy) = view row.line.delegation else {
+    let Some(Delegation(holders: Some(holders), ..)) = view row.line.delegation else {
         return Error(PlaceDenied)
     }
-    if !list.contains(policy.rights, right) {
+    if !row.open {
         return Error(PlaceDenied)
     }
-    let mut at = first
-    for level in 0u64 .. order.min(int.widen(policy.depth), PLACES_DEPTH) {
-        let Some(
-            record,
-        ) = pst(store.fetch(tx, t.places.records, place_identity(id.generation, at)))? else {
-            return Error(PlaceDenied)
-        }
-        if level == 0u64 && record.state != PlaceLive {
+    let at = place_identity(id.generation, caller)
+    let key = if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
+        if record.state != PlaceLive {
             return Error(PlaceGone)
         }
-        let Some(creator) = record.creator else {
-            return Ok(())
-        }
-        let owner = PlacesId(
-            root: string.from(id.root),
-            generation: id.generation,
-            param: string.from(record.param),
-        )
-        let approved = place_config(tx, t, owner)?
-        let Some(enclosing) = view approved.line.delegation else {
-            return Error(PlaceDenied)
-        }
-        if !list.contains(enclosing.rights, Delegate) || !list.contains(enclosing.rights, right) {
-            return Error(PlaceDenied)
-        }
-        at = creator
+        clone(record.param)
+    } else {
+        hosted_holder(tx, t, id, caller)?
     }
-    Error(PlaceDenied)
+    if holders_permit(holders, key, right) {
+        Ok(())
+    } else {
+        Error(PlaceDenied)
+    }
+}
+
+/// The budget that the grants of one configuration draw on.
+fn places_budget(generation: u64, param: String) -> PlaceBudgetId {
+    let mut raw = b"hirsel platform Places budget v1\x00"
+    list.append(mut raw, plan_bytes((generation, string.from(param))))
+    let digest = std.sha256.hash(raw)
+    let mut id: Inline[u8, 16] = [0; 16]
+    for i in 0u64 .. 16 {
+        id[i] = digest[i]
+    }
+    (generation, id)
+}
+
+fn budget_limits(line: operator.ClassSpec) -> (PlaceCost, u32) {
+    let slots = match line.code {
+        Pinned(_) => 0u32,
+        Published(_, slots) => slots,
+    }
+    match view line.delegation {
+        Some(
+            grant,
+        ) => (
+            PlaceCost(
+                places: order.min(line.children, grant.births),
+                templates: order.min(slots, grant.templates),
+                retained: grant.retained_bytes,
+            ),
+            grant.builds,
+        ),
+        None => (
+            PlaceCost(places: line.children, templates: slots, retained: 18446744073709551615u64),
+            slots,
+        ),
+    }
+}
+
+/// Gives a configuration its budget, or changes what an existing one allows. What it holds stays.
+fn open_budget(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    line: operator.ClassSpec,
+) -> Result[(), store.Error] {
+    let at = places_budget(id.generation, id.param)
+    let held = match store.fetch(tx, t.places.budgets, at)? {
+        Some(budget) => budget.held,
+        None => PlaceCost(places: 0u32, templates: 0u32, retained: 0u64),
+    }
+    let (limit, builds) = budget_limits(line)
+    store.put(mut tx, t.places.budgets, at, PlaceBudget(limit, builds, held))
+}
+
+/// Charges one budget once. The scope named here is the one a later refund has to name.
+fn charge_budget(
+    mut tx: store.Tx,
+    t: Tables,
+    at: PlaceBudgetId,
+    cost: PlaceCost,
+) -> Result[(), PlaceStop] {
+    let mut budget = pst(store.fetch(tx, t.places.budgets, at))? ?=> |_| PlaceDenied
+    if cost.places > int.saturating_sub(budget.limit.places, budget.held.places) {
+        return Error(PlaceFull(kind: 0u8, bound: int.widen(budget.limit.places)))
+    }
+    if cost.templates > int.saturating_sub(budget.limit.templates, budget.held.templates) {
+        return Error(PlaceFull(kind: 4u8, bound: int.widen(budget.limit.templates)))
+    }
+    if cost.retained > int.saturating_sub(budget.limit.retained, budget.held.retained) {
+        return Error(PlaceFull(kind: 9u8, bound: budget.limit.retained))
+    }
+    budget.held.places += cost.places
+    budget.held.templates += cost.templates
+    budget.held.retained += cost.retained
+    pst(store.put(mut tx, t.places.budgets, at, budget))
+}
+
+fn refund_budget(
+    mut tx: store.Tx,
+    t: Tables,
+    at: PlaceBudgetId,
+    cost: PlaceCost,
+) -> Result[(), PlaceStop] {
+    let unbalanced = "unbalanced Place charge"
+    let mut budget = pst(store.fetch(tx, t.places.budgets, at))?
+        ?=> |_| PlaceStore(Invalid(string.from(unbalanced)))
+    if budget.held.places < cost.places
+        || budget.held.templates < cost.templates
+        || budget.held.retained < cost.retained {
+        return Error(PlaceStore(Invalid(string.from(unbalanced))))
+    }
+    budget.held.places -= cost.places
+    budget.held.templates -= cost.templates
+    budget.held.retained -= cost.retained
+    pst(store.put(mut tx, t.places.budgets, at, budget))
 }
 
 type SpendEdit: codec + send {
