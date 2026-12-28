@@ -1,0 +1,245 @@
+pub type Syntax: key = Fixed | Perl | Basic | Extended
+
+type Engine = Literal(String) | Pattern(regex.Regex, regex.Cache, regex.Groups)
+
+pub opaque type Matcher {
+    engine: Engine,
+}
+
+type Part = Text(String) | Group(u64)
+
+pub opaque type Replacement {
+    parts: List[Part],
+    captures: bool,
+}
+
+fn literal(s: String) -> bool {
+    let mut at = 0u64
+    while let Some((c, end)) = string.next_scalar(s, at) {
+        match c {
+            '\\'
+                | '.'
+                | '*'
+                | '+'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '|' => return false,
+            _ => {
+                at = end
+            },
+        }
+    }
+    true
+}
+
+pub fn compile(pattern: String, syntax: Syntax, fold: bool) -> Result[Matcher, String] {
+    if !string.is_empty(pattern) && (syntax == Fixed || (!fold && literal(pattern))) {
+        return Ok(Matcher(engine: Literal(string.from(pattern))))
+    }
+    let opts = regex.Options(
+        syntax: match syntax {
+            Basic => Basic,
+            Extended => Extended,
+            Fixed | Perl => Perl,
+        },
+        longest: syntax == Basic || syntax == Extended,
+        ignore_case: fold,
+        newline: syntax == Perl,
+    )
+    let re = regex.new_with(pattern, opts) ?=> |_| "invalid regular expression: \(pattern)"
+    let cache = regex.cache(re)
+    let groups = regex.groups(re)
+    Ok(Matcher(engine: Pattern(take re, take cache, take groups)))
+}
+
+pub fn matches(mut m: Matcher, s: String) -> bool {
+    match m.engine {
+        Literal(lit) => string.contains(s, lit),
+        Pattern(re, mut cache, _) => regex.is_match(re, mut cache, s, 0),
+    }
+}
+
+pub fn find(mut m: Matcher, s: String, at: u64) -> Option[(u64, u64)] {
+    match m.engine {
+        Literal(lit) => match string.find(s, at, lit) {
+            Some(lo) => Some((lo, lo + string.byte_len(lit))),
+            None => None,
+        },
+        Pattern(re, mut cache, _) => match regex.find(re, mut cache, s, at) {
+            Some(hit) => Some((hit.start, hit.end)),
+            None => None,
+        },
+    }
+}
+
+fn reference(s: String, start: u64) -> Option[(u64, u64)] {
+    let b = string.as_bytes(s)
+    let braces = start < list.len(b) && b[start] == b'{'
+    let lo = if braces {
+        start + 1
+    } else {
+        start
+    }
+    let mut i = lo
+    while i < list.len(b) && b[i] >= b'0' && b[i] <= b'9' {
+        i += 1
+    }
+    if i == lo || (braces && (i == list.len(b) || b[i] != b'}')) {
+        return None
+    }
+    let Ok(n) = int.parse_uint(string.slice(s, lo, i), 10) else {
+        return None
+    }
+    Some((
+        n,
+        if braces {
+            i + 1
+        } else {
+            i
+        },
+    ))
+}
+
+pub fn replacement(s: String, syntax: Syntax) -> Replacement {
+    let mut parts: List[Part] = list.new()
+    let mut text = string.new()
+    let mut captures = false
+    let mut at = 0u64
+    while let Some((c, end)) = string.next_scalar(s, at) {
+        at = end
+        let mut group: Option[u64] = None
+        if syntax == Perl && c == '$' {
+            if let Some(('$', next)) = string.next_scalar(s, end) {
+                at = next
+                string.push_char(mut text, '$')
+                continue
+            }
+            if let Some((n, next)) = reference(s, end) {
+                at = next
+                group = Some(n)
+            }
+        } else if (syntax == Basic || syntax == Extended) && c == '&' {
+            group = Some(0)
+        } else if syntax != Fixed && c == '\\' {
+            if let Some((ch, next)) = string.next_scalar(s, end) {
+                at = next
+                if syntax != Perl && ch >= '1' && ch <= '9' {
+                    group = Some(int.widen(string.as_bytes(s)[end] - b'0'))
+                } else {
+                    if syntax == Perl && ch != 'n' && ch != 'r' && ch != 't' && ch != '\\' {
+                        string.push_char(mut text, '\\')
+                    }
+                    string.push_char(
+                        mut text,
+                        match ch {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            _ => ch,
+                        },
+                    )
+                    continue
+                }
+            }
+        }
+        if let Some(n) = group {
+            if !string.is_empty(text) {
+                list.push(mut parts, Text(take text))
+                text = string.new()
+            }
+            captures = captures || n != 0
+            list.push(mut parts, Group(n))
+        } else {
+            string.push_char(mut text, c)
+        }
+    }
+    if !string.is_empty(text) {
+        list.push(mut parts, Text(take text))
+    }
+    Replacement(parts: take parts, captures)
+}
+
+fn emit(m: Matcher, rep: Replacement, s: String, lo: u64, hi: u64, mut out: String) {
+    for part in rep.parts {
+        match part {
+            Text(t) => string.push(mut out, t),
+            Group(0) => string.push(mut out, string.slice(s, lo, hi)),
+            Group(n) => {
+                if let Pattern(_, _, g) = m.engine {
+                    if let Some(hit) = regex.group(g, n) {
+                        string.push(mut out, string.slice(s, hit.start, hit.end))
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn advance(
+    mut m: Matcher,
+    s: String,
+    at: u64,
+    mut k: regex.Cursor,
+    captures: bool,
+) -> Option[(u64, u64)] {
+    match m.engine {
+        Literal(lit) => match string.find(s, at, lit) {
+            Some(lo) => Some((lo, lo + string.byte_len(lit))),
+            None => None,
+        },
+        Pattern(re, mut cache, mut g) => {
+            let hit = if captures {
+                if !regex.next_captures(re, mut cache, s, mut k, mut g) {
+                    return None
+                }
+                regex.group(g, 0)
+            } else {
+                regex.next(re, mut cache, s, mut k)
+            }
+            match hit {
+                Some(h) => Some((h.start, h.end)),
+                None => None,
+            }
+        },
+    }
+}
+
+pub fn rewrite(
+    mut m: Matcher,
+    rep: Replacement,
+    s: String,
+    skip: u64,
+    limit: u64,
+    mut out: String,
+) -> u64 {
+    let mut k = regex.cursor(0)
+    let mut at = 0u64
+    let mut last = 0u64
+    let mut seen = 0u64
+    let mut count = 0u64
+    while let Some((lo, hi)) = advance(mut m, s, at, mut k, rep.captures) {
+        at = hi
+        seen += 1
+        if seen <= skip {
+            continue
+        }
+        string.push(mut out, string.slice(s, last, lo))
+        emit(m, rep, s, lo, hi, mut out)
+        last = hi
+        count += 1
+        if count == limit {
+            break
+        }
+    }
+    if count > 0 {
+        string.push(mut out, string.slice(s, last, string.byte_len(s)))
+    }
+    count
+}

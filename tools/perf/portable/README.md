@@ -185,6 +185,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`nav-field`](workloads/nav-field/README.md) | Full navigation-field rebuild versus incremental repair over 4k/16k/65k/262k nodes, edits and queries, with counters, p100 steps, RSS and crossovers |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
+| [`awk-bytecode-vm`](workloads/awk-bytecode-vm/README.md) | Six frozen POSIX AWK programs compiled and run by the `hirsel.ai/awk` bytecode VM on 16 MiB inputs against `mawk 1.3.4-20261228` |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
 | [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
