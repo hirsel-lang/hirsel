@@ -209,7 +209,7 @@ def check_system_abi(toolchain=None):
     registry = read(root / "system-libraries.json")
     expected_providers = {
         "gfx/vulkan@0", "gfx/win32@1", "gfx/metal@1", "miniaudio/coreaudio@1",
-        "miniaudio/pipewire@1", "ui/darwin@1",
+        "miniaudio/pipewire@1", "miniaudio/wasapi@1", "ui/darwin@1",
     }
     providers = abi.get("providers")
     if abi["version"] != 1 or not isinstance(providers, dict) or set(providers) != expected_providers:
