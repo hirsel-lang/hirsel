@@ -476,7 +476,8 @@ fn walk_from(
     let mut inline_reads: Map[Hash, List[u64]] = map.new()
     if let Some(mut cache) = results {
         walk_context(mut cache, raw, index, option.is_some(store))
-        if !map.is_empty(cache.spans) {
+        if !map.is_empty(cache.spans)
+            || !track_store && target == X86_64Linux && hcompiler.native.par_cpus() > 1 {
             for (id, def) in index.defs {
                 if def.inline == LeafBody || def.flags != 0 {
                     continue
@@ -534,20 +535,30 @@ fn walk_from(
             }
         }
     }
-    Ok(Walk(
+    let mut walk = new_walk(take store, take results)
+    walk.work = clone(roots)
+    walk.seen = take seen
+    walk.out = take out
+    walk.remaining = take remaining
+    walk.inline_reads = take inline_reads
+    Ok(take walk)
+}
+
+fn new_walk(take store: Option[Map[Hash, StoreCalls]], take kept: Option[Kept]) -> Walk {
+    Walk(
         printed: map.new(),
-        work: clone(roots),
-        seen: take seen,
-        out: take out,
-        remaining: take remaining,
-        inline_reads: take inline_reads,
+        work: [],
+        seen: map.new(),
+        out: [],
+        remaining: [],
+        inline_reads: map.new(),
         leaves: Leaves(known: map.new(), nested: map.new(), closure_kinds: map.new()),
         templates: map.new(),
         specs: map.new(),
         store: take store,
         launches: false,
-        kept: take results,
-    ))
+        kept: take kept,
+    )
 }
 
 // A replayed leaf does not populate the inliner's tables. Keep it until any
@@ -658,7 +669,6 @@ fn walk_on(
         }
         left -= 1
         map.insert(mut walk.seen, id, true)
-        let waiting = list.len(walk.work)
         let spec = if let Some(found) = map.get(walk.specs, id) {
             Some(clone(found))
         } else {
@@ -684,288 +694,83 @@ fn walk_on(
             replay(mut walk, mut pages, d, id, take found)
             continue
         }
-        if let Some(take spec) = spec {
-            let Some(
-                take tmpl,
-            ) = get_template(
-                spec.base_id,
-                spec.base_name,
-                d,
-                raw,
-                index,
-                mut walk.templates,
-            )? else {
-                return Error("missing specialization template for \(spec.base_name)")
-            }
-            let (
-                core_direct.Unit(graph: g, drops: generated, recipes: _, programs),
-                take prepared,
-                take forwarded,
-            ) = projected_spec(
-                tmpl,
-                name,
-                spec,
-                raw,
-                index,
-                refused,
-                target,
-                mut walk.leaves,
-                mut walk.templates,
-                mut walk.specs,
-            )?
-            let mut drops: List[(String, Hash)] = []
-            for (_, graph) in generated {
-                let code = generated_code(
-                    mut walk.printed,
-                    tmpl.fn_count,
-                    scoped fn(i: u64) -> Result[(String, Hash), String] {
-                        template_instance(tmpl.fn_instances, i)
-                    },
-                    spec.base_id,
-                    0,
-                    "drop",
-                    [],
-                    graph,
-                )?
-                let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
-                add_part(mut state, wide(code.text))
-                let key = std.sha256.finish(state)
-                let symbol = generated_name("drop", key)
-                list.push(mut drops, (clone(symbol), key))
-                if option.is_some(map.get(walk.seen, key)) {
-                    continue
-                }
-                map.insert(mut walk.seen, key, true)
-                list.push(
-                    mut walk.out,
-                    encoded_from_template(
-                        mut pages,
-                        target,
-                        [],
-                        tmpl.fn_count,
-                        tmpl.fn_instances,
-                        tmpl.constants,
-                        symbol,
-                        key,
-                        tmpl.def,
-                        passed(symbol, clone(graph))?,
-                        [],
-                        [],
-                        [],
-                        false,
-                        None,
-                    )?,
-                )
-                keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
-            }
-            let made = list.len(drops)
-            for target in forwarded {
-                list.push(mut drops, clone(target))
-            }
-            let mut next = callees_with(tmpl.fn_count, tmpl.fn_instances, g, drops)?
-            for addr in g.addresses {
-                match addr.base {
-                    hcompiler.ir.FunctionBase(f) if int.widen(f) < tmpl.fn_count => {
-                        list.push(
-                            mut walk.work,
-                            template_instance(tmpl.fn_instances, int.widen(f))?,
-                        )
-                    },
-                    hcompiler.ir.DataBase(k) => {
-                        if let Some(desc_target) = map.get(tmpl.descriptor_targets, k) {
-                            list.push(mut walk.work, clone(desc_target))
-                        }
-                    },
-                    hcompiler.ir.SlotBase(..)
-                        | hcompiler.ir.ValueBase(..)
-                        | hcompiler.ir.BaseAddress(..)
-                        | hcompiler.ir.FunctionBase(..)
-                        | hcompiler.ir.StackBase
-                        | hcompiler.ir.ContextBase => {},
-                }
-            }
-            while let Some(c) = list.pop(mut next) {
-                if let Some(take callee) = c {
-                    list.push(mut walk.work, take callee)
-                }
-            }
-            walk.launches = walk.launches || tmpl.launches
-            let mut store_row: Option[StoreCalls] = None
-            if let Some(mut calls) = walk.store {
-                let mut row = StoreCalls(
-                    own: string.starts_with(name, STORE_CODE),
-                    host: tmpl.host || calls_unknown(g),
-                    callees: [],
-                )
-                for i in waiting .. list.len(walk.work) {
-                    list.push(mut row.callees, walk.work[i].1)
-                }
-                store_row = Some(clone(row))
-                map.insert(mut calls, id, take row)
-            }
-            let row = encoded_from_template(
-                mut pages,
-                target,
-                programs,
-                tmpl.fn_count,
-                tmpl.fn_instances,
-                tmpl.constants,
-                name,
-                id,
-                tmpl.def,
-                g,
-                drops,
-                [],
-                [],
-                false,
-                take prepared,
-            )?
-            if let Some(mut kept) = walk.kept {
-                if let Some(k) = key {
-                    let mut generated_ids: List[Hash] = []
-                    for (_, own) in list.slice(drops, 0, made) {
-                        list.push(mut generated_ids, own)
-                    }
-                    keep_function(
-                        mut kept,
-                        walk.work,
-                        walk.seen,
-                        walk.specs,
-                        pages,
-                        index,
-                        k,
-                        row,
-                        generated_ids,
-                        waiting,
-                        tmpl.launches,
-                        take store_row,
-                    )
-                }
-            }
-            list.push(mut walk.out, take row)
-            continue
-        }
-        let a = load(raw, bodies, index, d.body)?
-        if let Some(msg) = map.get(refused, id) {
-            visited(mut walk, mut raw, id, d)
-            let Some(b) = view a.module.functions[d.function].body else {
-                return Error("missing factory body")
-            }
-            let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
-            list.push(
-                mut walk.out,
-                encoded(mut pages, target, [], a, name, id, d, g, [], [], msg, false, None)?,
-            )
-            continue
-        }
-        let allow = option.is_none(picks) && d.flags == 0
-        let (
-            core_direct.Unit(graph: g, drops: generated, recipes: callbacks, programs),
-            take prepared,
-            take forwarded,
-        ) = projected_body(
-            a,
+        let ordinary = option.is_none(spec)
+        compile_function(
+            mut walk,
+            mut pages,
+            raw,
+            bodies,
+            index,
+            refused,
+            target,
+            mut picks,
             name,
             id,
             d,
+            take spec,
+            key,
+        )?
+        if ordinary {
+            visited(mut walk, mut raw, id, d)
+        }
+    }
+    Ok(())
+}
+
+fn compile_function(
+    mut walk: Walk,
+    mut pages: List[Page],
+    raw: Bodies,
+    bodies: List[Admitted],
+    index: Index,
+    refused: Map[Hash, Bytes],
+    target: Target,
+    mut picks: Option[hcompiler.native.RecipeCode],
+    name: String,
+    id: Hash,
+    d: Def,
+    take spec: Option[Spec],
+    key: Option[Hash],
+) -> Result[(), String] {
+    let waiting = list.len(walk.work)
+    if let Some(take spec) = spec {
+        let Some(
+            take tmpl,
+        ) = get_template(spec.base_id, spec.base_name, d, raw, index, mut walk.templates)? else {
+            return Error("missing specialization template for \(spec.base_name)")
+        }
+        let (
+            core_direct.Unit(graph: g, drops: generated, recipes: _, programs),
+            take prepared,
+            take forwarded,
+        ) = projected_spec(
+            tmpl,
+            name,
+            spec,
             raw,
             index,
             refused,
             target,
-            allow,
             mut walk.leaves,
             mut walk.templates,
             mut walk.specs,
         )?
-        visited(mut walk, mut raw, id, d)
-        let n = list.len(a.module.functions)
-        let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
-            instance(a.module, i)
-        }
-        let mut codes: List[GeneratedCode] = []
-        for cb in callbacks {
-            let payload = if let core_direct.Resume(descriptor) = cb.kind {
-                clone(descriptor)
-            } else {
-                []
-            }
-            list.push(
-                mut codes,
-                generated_code(
-                    mut walk.printed,
-                    n,
-                    lookup,
-                    id,
-                    list.len(callbacks),
-                    recipe_family(cb.kind),
-                    payload,
-                    cb.graph,
-                )?,
-            )
-            for take call in callees(a, cb.graph, [])? {
-                if let Some(take callee) = take call {
-                    list.push(mut walk.work, take callee)
-                }
-            }
-        }
-        let mut recipes: List[Hash] = []
-        for i in 0u64 .. list.len(callbacks) {
-            list.push(mut recipes, callback_identity(codes, i)?)
-        }
-        for i in 0u64 .. list.len(callbacks) {
-            let key = recipes[i]
-            if option.is_some(map.get(walk.seen, key)) {
-                continue
-            }
-            map.insert(mut walk.seen, key, true)
-            let cb = view callbacks[i]
-            let family = recipe_family(cb.kind)
-            let mut graph = passed(family, clone(cb.graph))?
-            if cb.kind == core_direct.Transform {
-                core_direct.incoming_words(mut graph, 1, target_is_arm(target))?
-            }
-            let descriptor = if let core_direct.Resume(payload) = cb.kind {
-                clone(payload)
-            } else {
-                []
-            }
-            list.push(
-                mut walk.out,
-                encoded(
-                    mut pages,
-                    target,
-                    [],
-                    a,
-                    generated_name(family, key),
-                    key,
-                    d,
-                    graph,
-                    [],
-                    recipes,
-                    descriptor,
-                    cb.kind != core_direct.Field,
-                    None,
-                )?,
-            )
-            keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
-        }
         let mut drops: List[(String, Hash)] = []
         for (_, graph) in generated {
             let code = generated_code(
                 mut walk.printed,
-                n,
-                lookup,
-                id,
-                list.len(callbacks),
+                tmpl.fn_count,
+                scoped fn(i: u64) -> Result[(String, Hash), String] {
+                    template_instance(tmpl.fn_instances, i)
+                },
+                spec.base_id,
+                0,
                 "drop",
                 [],
                 graph,
             )?
             let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
             add_part(mut state, wide(code.text))
-            for callback in code.callbacks {
-                add_part(mut state, wide(recipe_key(recipes, callback)?))
-            }
             let key = std.sha256.finish(state)
             let symbol = generated_name("drop", key)
             list.push(mut drops, (clone(symbol), key))
@@ -975,17 +780,19 @@ fn walk_on(
             map.insert(mut walk.seen, key, true)
             list.push(
                 mut walk.out,
-                encoded(
+                encoded_from_template(
                     mut pages,
                     target,
                     [],
-                    a,
+                    tmpl.fn_count,
+                    tmpl.fn_instances,
+                    tmpl.constants,
                     symbol,
                     key,
-                    d,
+                    tmpl.def,
                     passed(symbol, clone(graph))?,
                     [],
-                    recipes,
+                    [],
                     [],
                     false,
                     None,
@@ -997,29 +804,21 @@ fn walk_on(
         for target in forwarded {
             list.push(mut drops, clone(target))
         }
-        let mut next = callees(a, g, drops)?
-        let Some(lb) = view a.module.functions[d.function].body else {
-            return Error("missing definition")
-        }
+        let mut next = callees_with(tmpl.fn_count, tmpl.fn_instances, g, drops)?
         for addr in g.addresses {
             match addr.base {
-                hcompiler.ir.FunctionBase(f) if int.widen(f) < list.len(a.module.functions) => {
-                    list.push(mut walk.work, instance(a.module, int.widen(f))?)
+                hcompiler.ir.FunctionBase(f) if int.widen(f) < tmpl.fn_count => {
+                    list.push(mut walk.work, template_instance(tmpl.fn_instances, int.widen(f))?)
                 },
-                hcompiler.ir.DataBase(k) if int.widen(k) < list.len(lb.instructions) => {
-                    let inst = view lb.instructions[int.widen(k)]
-                    if inst.opcode == 3 {
-                        list.push(
-                            mut walk.work,
-                            instance(a.module, int.widen(inst.operands.refs[1].id))?,
-                        )
+                hcompiler.ir.DataBase(k) => {
+                    if let Some(desc_target) = map.get(tmpl.descriptor_targets, k) {
+                        list.push(mut walk.work, clone(desc_target))
                     }
                 },
                 hcompiler.ir.SlotBase(..)
                     | hcompiler.ir.ValueBase(..)
                     | hcompiler.ir.BaseAddress(..)
                     | hcompiler.ir.FunctionBase(..)
-                    | hcompiler.ir.DataBase(..)
                     | hcompiler.ir.StackBase
                     | hcompiler.ir.ContextBase => {},
             }
@@ -1029,13 +828,12 @@ fn walk_on(
                 list.push(mut walk.work, take callee)
             }
         }
-        let launches = reads_launch(a.raw, lb)
-        walk.launches = walk.launches || launches
+        walk.launches = walk.launches || tmpl.launches
         let mut store_row: Option[StoreCalls] = None
         if let Some(mut calls) = walk.store {
             let mut row = StoreCalls(
                 own: string.starts_with(name, STORE_CODE),
-                host: calls_host(a.raw, lb) || calls_unknown(g),
+                host: tmpl.host || calls_unknown(g),
                 callees: [],
             )
             for i in waiting .. list.len(walk.work) {
@@ -1044,27 +842,29 @@ fn walk_on(
             store_row = Some(clone(row))
             map.insert(mut calls, id, take row)
         }
-        let row = encoded(
+        let row = encoded_from_template(
             mut pages,
             target,
             programs,
-            a,
+            tmpl.fn_count,
+            tmpl.fn_instances,
+            tmpl.constants,
             name,
             id,
-            d,
+            tmpl.def,
             g,
             drops,
-            recipes,
+            [],
             [],
             false,
             take prepared,
         )?
-        offer_reached(mut picks, pages, a, d, g, row)?
         if let Some(mut kept) = walk.kept {
-            for (_, own) in list.slice(drops, 0, made) {
-                list.push(mut recipes, own)
-            }
             if let Some(k) = key {
+                let mut generated_ids: List[Hash] = []
+                for (_, own) in list.slice(drops, 0, made) {
+                    list.push(mut generated_ids, own)
+                }
                 keep_function(
                     mut kept,
                     walk.work,
@@ -1074,15 +874,251 @@ fn walk_on(
                     index,
                     k,
                     row,
-                    recipes,
+                    generated_ids,
                     waiting,
-                    launches,
+                    tmpl.launches,
                     take store_row,
                 )
             }
         }
         list.push(mut walk.out, take row)
+        return Ok(())
     }
+    let a = load(raw, bodies, index, d.body)?
+    if let Some(msg) = map.get(refused, id) {
+        let Some(b) = view a.module.functions[d.function].body else {
+            return Error("missing factory body")
+        }
+        let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
+        list.push(
+            mut walk.out,
+            encoded(mut pages, target, [], a, name, id, d, g, [], [], msg, false, None)?,
+        )
+        return Ok(())
+    }
+    let allow = option.is_none(picks) && d.flags == 0
+    let (
+        core_direct.Unit(graph: g, drops: generated, recipes: callbacks, programs),
+        take prepared,
+        take forwarded,
+    ) = projected_body(
+        a,
+        name,
+        id,
+        d,
+        raw,
+        index,
+        refused,
+        target,
+        allow,
+        mut walk.leaves,
+        mut walk.templates,
+        mut walk.specs,
+    )?
+    let n = list.len(a.module.functions)
+    let lookup = scoped fn(i: u64) -> Result[(String, Hash), String] {
+        instance(a.module, i)
+    }
+    let mut codes: List[GeneratedCode] = []
+    for cb in callbacks {
+        let payload = if let core_direct.Resume(descriptor) = cb.kind {
+            clone(descriptor)
+        } else {
+            []
+        }
+        list.push(
+            mut codes,
+            generated_code(
+                mut walk.printed,
+                n,
+                lookup,
+                id,
+                list.len(callbacks),
+                recipe_family(cb.kind),
+                payload,
+                cb.graph,
+            )?,
+        )
+        for take call in callees(a, cb.graph, [])? {
+            if let Some(take callee) = take call {
+                list.push(mut walk.work, take callee)
+            }
+        }
+    }
+    let mut recipes: List[Hash] = []
+    for i in 0u64 .. list.len(callbacks) {
+        list.push(mut recipes, callback_identity(codes, i)?)
+    }
+    for i in 0u64 .. list.len(callbacks) {
+        let key = recipes[i]
+        if option.is_some(map.get(walk.seen, key)) {
+            continue
+        }
+        map.insert(mut walk.seen, key, true)
+        let cb = view callbacks[i]
+        let family = recipe_family(cb.kind)
+        let mut graph = passed(family, clone(cb.graph))?
+        if cb.kind == core_direct.Transform {
+            core_direct.incoming_words(mut graph, 1, target_is_arm(target))?
+        }
+        let descriptor = if let core_direct.Resume(payload) = cb.kind {
+            clone(payload)
+        } else {
+            []
+        }
+        list.push(
+            mut walk.out,
+            encoded(
+                mut pages,
+                target,
+                [],
+                a,
+                generated_name(family, key),
+                key,
+                d,
+                graph,
+                [],
+                recipes,
+                descriptor,
+                cb.kind != core_direct.Field,
+                None,
+            )?,
+        )
+        keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
+    }
+    let mut drops: List[(String, Hash)] = []
+    for (_, graph) in generated {
+        let code = generated_code(
+            mut walk.printed,
+            n,
+            lookup,
+            id,
+            list.len(callbacks),
+            "drop",
+            [],
+            graph,
+        )?
+        let mut state = hirsel_mod.framed(b"hirsel.direct.cleanup.v2")
+        add_part(mut state, wide(code.text))
+        for callback in code.callbacks {
+            add_part(mut state, wide(recipe_key(recipes, callback)?))
+        }
+        let key = std.sha256.finish(state)
+        let symbol = generated_name("drop", key)
+        list.push(mut drops, (clone(symbol), key))
+        if option.is_some(map.get(walk.seen, key)) {
+            continue
+        }
+        map.insert(mut walk.seen, key, true)
+        list.push(
+            mut walk.out,
+            encoded(
+                mut pages,
+                target,
+                [],
+                a,
+                symbol,
+                key,
+                d,
+                passed(symbol, clone(graph))?,
+                [],
+                recipes,
+                [],
+                false,
+                None,
+            )?,
+        )
+        keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
+    }
+    let made = list.len(drops)
+    for target in forwarded {
+        list.push(mut drops, clone(target))
+    }
+    let mut next = callees(a, g, drops)?
+    let Some(lb) = view a.module.functions[d.function].body else {
+        return Error("missing definition")
+    }
+    for addr in g.addresses {
+        match addr.base {
+            hcompiler.ir.FunctionBase(f) if int.widen(f) < list.len(a.module.functions) => {
+                list.push(mut walk.work, instance(a.module, int.widen(f))?)
+            },
+            hcompiler.ir.DataBase(k) if int.widen(k) < list.len(lb.instructions) => {
+                let inst = view lb.instructions[int.widen(k)]
+                if inst.opcode == 3 {
+                    list.push(
+                        mut walk.work,
+                        instance(a.module, int.widen(inst.operands.refs[1].id))?,
+                    )
+                }
+            },
+            hcompiler.ir.SlotBase(..)
+                | hcompiler.ir.ValueBase(..)
+                | hcompiler.ir.BaseAddress(..)
+                | hcompiler.ir.FunctionBase(..)
+                | hcompiler.ir.DataBase(..)
+                | hcompiler.ir.StackBase
+                | hcompiler.ir.ContextBase => {},
+        }
+    }
+    while let Some(c) = list.pop(mut next) {
+        if let Some(take callee) = c {
+            list.push(mut walk.work, take callee)
+        }
+    }
+    let launches = reads_launch(a.raw, lb)
+    walk.launches = walk.launches || launches
+    let mut store_row: Option[StoreCalls] = None
+    if let Some(mut calls) = walk.store {
+        let mut row = StoreCalls(
+            own: string.starts_with(name, STORE_CODE),
+            host: calls_host(a.raw, lb) || calls_unknown(g),
+            callees: [],
+        )
+        for i in waiting .. list.len(walk.work) {
+            list.push(mut row.callees, walk.work[i].1)
+        }
+        store_row = Some(clone(row))
+        map.insert(mut calls, id, take row)
+    }
+    let row = encoded(
+        mut pages,
+        target,
+        programs,
+        a,
+        name,
+        id,
+        d,
+        g,
+        drops,
+        recipes,
+        [],
+        false,
+        take prepared,
+    )?
+    offer_reached(mut picks, pages, a, d, g, row)?
+    if let Some(mut kept) = walk.kept {
+        for (_, own) in list.slice(drops, 0, made) {
+            list.push(mut recipes, own)
+        }
+        if let Some(k) = key {
+            keep_function(
+                mut kept,
+                walk.work,
+                walk.seen,
+                walk.specs,
+                pages,
+                index,
+                k,
+                row,
+                recipes,
+                waiting,
+                launches,
+                take store_row,
+            )
+        }
+    }
+    list.push(mut walk.out, take row)
     Ok(())
 }
 
@@ -2078,6 +2114,19 @@ fn project_streamed(
         tracks_store(mode),
         take kept,
     )?
+    let workers = hcompiler.native.par_cpus()
+    if workers > 1 && target == X86_64Linux && !tracks_store(mode) && option.is_none(picks) {
+        compile_ahead(
+            mut walk,
+            raw,
+            bodies,
+            index,
+            projection_refused(mode),
+            workers,
+            hcompiler.native.par_map,
+            worked,
+        )?
+    }
     while !list.is_empty(walk.work) {
         if let Some(mut pending) = walk.kept {
             if list.len(pending.out) >= KEPT_PIECE {

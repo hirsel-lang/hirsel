@@ -653,6 +653,187 @@ type Again {
     store: Option[StoreCalls],
 }
 
+type CompileJob {
+    name: String,
+    id: Hash,
+    def: Def,
+    spec: Option[Spec],
+    key: Option[Hash],
+}
+
+type Compiled: codec {
+    records: Bytes,
+    work: List[(String, Hash)],
+    specs: List[Spec],
+}
+
+fn compile_share(
+    raw: Bodies,
+    bodies: List[Admitted],
+    index: Index,
+    refused: Map[Hash, Bytes],
+    jobs: List[CompileJob],
+    worker: u64,
+    width: u64,
+) -> Bytes {
+    let mut walk = new_walk(None, Some(open_kept([0; 32], "", [])))
+    let mut pages: List[Page] = []
+    let mut picks: Option[hcompiler.native.RecipeCode] = None
+    let mut at = worker
+    while at < list.len(jobs) {
+        let job = view jobs[at]
+        map.insert(mut walk.seen, job.id, true)
+        if result
+            .is_err(compile_function(
+            mut walk,
+            mut pages,
+            raw,
+            bodies,
+            index,
+            refused,
+            X86_64Linux,
+            mut picks,
+            job.name,
+            job.id,
+            job.def,
+            clone(job.spec),
+            job.key,
+        )) {
+            // Only the ordered walk can say which refusal comes first.
+            return [0u8]
+        }
+        at += width
+    }
+    let mut specs: List[Spec] = []
+    for (_, spec) in walk.specs {
+        list.push(mut specs, clone(spec))
+    }
+    let Kept(out: take records, ..) = option.unwrap(replace(mut walk.kept, None))
+    let batch = Compiled(records: take records, work: replace(mut walk.work, []), specs: take specs)
+    let mut buf: Bytes = [1u8]
+    if result.is_err(std.codec.encode(std.codec.of(), mut buf, batch)) {
+        return []
+    }
+    take buf
+}
+
+fn merge_compiled(mut kept: Kept, data: Bytes) -> Result[bool, String] {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let Some((key, _, end)) = kept_record(data, at) else {
+            return Error("packed compiler worker returned a truncated record")
+        }
+        if !map.contains(kept.spans, key) {
+            if list.is_empty(kept.old) {
+                list.fill(mut kept.old, KEPT_HEAD, 0u8)
+            }
+            let start = list.len(kept.old)
+            if start + end - at + list.len(kept.out) > KEPT_LIMIT {
+                return Ok(false)
+            }
+            list.append(mut kept.old, list.slice(data, at, end))
+            map.insert(mut kept.spans, key, (start + 37, list.len(kept.old)))
+            kept.fresh = true
+        }
+        at = end
+    }
+    Ok(true)
+}
+
+fn compile_ahead(
+    mut walk: Walk,
+    raw: Bodies,
+    bodies: List[Admitted],
+    index: Index,
+    refused: Map[Hash, Bytes],
+    workers: u64,
+    across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
+    worked: scoped fn() waits,
+) -> Result[(), String] waits {
+    let mut work = clone(walk.work)
+    let mut seen = clone(walk.seen)
+    let mut specs: Map[Hash, Spec] = map.new()
+    if let Some(mut kept) = walk.kept {
+        while !list.is_empty(work) {
+            let mut jobs: List[CompileJob] = []
+            while list.len(jobs) < 128 * workers {
+                let Some((take name, id)) = list.pop(mut work) else {
+                    break
+                }
+                if map.contains(seen, id) {
+                    continue
+                }
+                map.insert(mut seen, id, true)
+                let spec = map.remove(mut specs, id)
+                let key = compiled_key(mut kept, index, refused, id, spec)
+                if let Some(k) = key {
+                    if let Some(take hit) = found_again(mut kept, index, k) {
+                        for next in hit.work {
+                            list.push(mut work, clone(next))
+                        }
+                        for (sid, info) in hit.specs {
+                            map.insert(mut specs, sid, clone(info))
+                        }
+                        continue
+                    }
+                }
+                let base = if let Some(s) = view spec {
+                    s.base_id
+                } else {
+                    id
+                }
+                let Some(d) = map.get(index.defs, base) else {
+                    // A cleanup reached by a call is already in its parent's records.
+                    continue
+                }
+                list.push(
+                    mut jobs,
+                    CompileJob(name: take name, id: id, def: clone(d), spec: take spec, key: key),
+                )
+            }
+            let width = std.order.min(workers, list.len(jobs))
+            if width == 0 {
+                break
+            }
+            let run = scoped fn(w: u64) -> Bytes {
+                compile_share(raw, bodies, index, refused, jobs, w, width)
+            }
+            let parts: List[Bytes] = if width == 1 {
+                [run(0)]
+            } else {
+                let Some(take rows) = across(width, run) else {
+                    return Error("packed compiler worker dispatch failed")
+                }
+                take rows
+            }
+            for part in parts {
+                if part == [0u8] {
+                    return Ok(())
+                }
+                if list.is_empty(part) || part[0] != 1 {
+                    return Error("packed compiler worker returned no result")
+                }
+                let batch: Compiled = std.codec.decode(
+                    std.codec.of(),
+                    list.slice(part, 1, list.len(part)),
+                )
+                    ?=> |_| "invalid packed compiler worker result"
+                if !merge_compiled(mut kept, batch.records)? {
+                    return Ok(())
+                }
+                for spec in batch.specs {
+                    map.insert(mut specs, spec_identity(spec.base_id, spec.bindings), clone(spec))
+                }
+                for next in batch.work {
+                    list.push(mut work, clone(next))
+                }
+            }
+            worked()
+        }
+    }
+    Ok(())
+}
+
 fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
     let found: Option[KeptCode] = kept_value(kept, (KEPT_CODE, key), std.codec.of())
     let Some(

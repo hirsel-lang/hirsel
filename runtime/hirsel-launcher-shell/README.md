@@ -366,13 +366,13 @@ starting with the 16 ASCII bytes `HIRSEL_UNITS_V01` to `startup_image`
 offsets 16 and 24. They hold the worker count (slot 11, 1–32) and the
 address of `hirsel_core_launcher_units`. Discovery only writes the reply.
 
-On Linux x86-64, `hirsel self-host build-worker -o PATH` builds the staged
-`compiler/hirsel-build-worker` package with its private `worker_startup_image`
-import bound to slot 26. The worker keeps standard streams and
-`LaunchReadOnlyDir=toolchain`. Its startup skips CLI activation and accepts
-only the units request. Both discovery and execution cap the affinity width
-at two, respecting a lower `HIRSEL_JOBS` or `HIRSEL_MAX_JOBS`. The worker uses one unit
-when the parallel runtime is unavailable.
+On Linux x86-64, `hirsel self-host build-worker PACKAGE -o PATH` binds the
+private `worker_startup_image` import to slot 26. Both workers keep standard
+streams, skip CLI activation and accept only the units request.
+`compiler/hirsel-build-worker` (mode 1) has `LaunchReadOnlyDir=toolchain`
+and caps discovery and execution at two CPUs. `compiler/hirsel-packed-place`
+(mode 2) takes Args and uses the assembly worker's memory-based job limit.
+Both respect affinity, `HIRSEL_JOBS` and `HIRSEL_MAX_JOBS`.
 
 `launcher run` accepts only PIE executables (`ET_DYN`) with a verified GNU
 build ID; it refuses static `ET_EXEC` workers. Run the static worker directly
