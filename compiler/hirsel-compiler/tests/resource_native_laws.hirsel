@@ -37,6 +37,8 @@ type RnVm {
     cancel: bool,
     cancel_wait: bool,
     sealed: u64,
+    // Where the target keeps its state page.
+    state: u64,
     payloads: (u64, Bytes),
     room: u64,
     budget: u64,
@@ -184,6 +186,7 @@ fn rn_vm() -> RnVm {
         cancel: false,
         cancel_wait: false,
         sealed: native.STATE,
+        state: native.STATE,
         payloads: (0, []),
         room: RN_NONE,
         budget: RN_NONE,
@@ -218,6 +221,10 @@ fn rn_load(vm: RnVm, addr: u64) -> u64 {
     }
 }
 
+fn rn_state(vm: RnVm, slot: u64) -> u64 {
+    vm.state + (slot - native.STATE)
+}
+
 fn rn_store(mut vm: RnVm, addr: u64, w: u64) {
     if addr % 8 != 0 {
         if addr < native.ASSERTION + 64 || addr + 8 > native.BASE {
@@ -228,10 +235,12 @@ fn rn_store(mut vm: RnVm, addr: u64, w: u64) {
         }
         return
     }
-    if addr >= vm.sealed && addr < native.STATE || addr >= native.BASE && addr < RN_HEAP {
+    let on_page = addr >= vm.state && addr < vm.state + native.STATE_PAGE_BYTES
+    if addr >= vm.sealed && addr < RN_HEAP && !on_page {
         fail("word write at \(addr) into the read-only static image")
     }
-    if addr >= native.EMPTY_LIST && addr < native.EMPTY_LIST + native.EMPTY_LIST_BYTES {
+    let empty = rn_state(vm, native.EMPTY_LIST)
+    if addr >= empty && addr < empty + native.EMPTY_LIST_BYTES {
         fail("word write at \(addr) into the header every empty list shares")
     }
     rn_check(vm, addr, 8)
@@ -930,6 +939,10 @@ fn rn_run_in(text: String, take vm: RnVm) -> RnRan {
 }
 
 fn rn_lowered(text: String) -> (check.Checked, List[ir.Body]) {
+    rn_lowered_for(text, member.X86_64Linux)
+}
+
+fn rn_lowered_for(text: String, target: member.Target) -> (check.Checked, List[ir.Body]) {
     let mut raw: Bytes = list.new()
     list.append(mut raw, string.as_bytes(text))
     let Ok(take parsed) = check.read(take raw, 1048576) else {
@@ -940,7 +953,7 @@ fn rn_lowered(text: String) -> (check.Checked, List[ir.Body]) {
         Ok(take c) => c,
         Error(r) => fail("refused: \(r.message)"),
     }
-    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+    let bodies = match native.bodies(m, c, target) {
         Ok(take b) => b,
         Error(why) => fail("not lowered: \(why)"),
     }
@@ -1013,8 +1026,9 @@ fn rn_start_in(take vm: RnVm, c: check.Checked, bodies: List[ir.Body]) -> RnRan 
     let mut vm = take vm
     // The start code sets both limits from the top of the stack.
     let floor = vm.sp - 7864320
-    rn_store(mut vm, native.STACK_FLOOR, floor)
-    rn_store(mut vm, native.STACK_FLOOR + 8, floor - 262144)
+    let limits = rn_state(vm, native.STACK_FLOOR)
+    rn_store(mut vm, limits, floor)
+    rn_store(mut vm, limits + 8, floor - 262144)
     rn_statics(mut vm, c)
     let mut args: List[u64] = list.new()
     list.fill(mut args, int.widen(bodies[int.widen(entry)].blocks[0].params.len), 0)
@@ -1028,7 +1042,7 @@ fn rn_start_in(take vm: RnVm, c: check.Checked, bodies: List[ir.Body]) -> RnRan 
 
 // The uncaught Fail label, whose blocks pass to the exit report.
 fn rn_label(mut vm: RnVm) -> String {
-    let note = rn_load(vm, native.FAIL_TEXT)
+    let note = rn_load(vm, rn_state(vm, native.FAIL_TEXT))
     let mut label: Bytes = list.new()
     if note != 0 {
         let data = rn_load(vm, note)
@@ -4356,6 +4370,82 @@ fn rn_cut_everywhere(declarations: String, n: u64, size: u64) {
             steps += 1
         }
         assert(steps > 8, "only \(steps) ticks")
+    }
+}
+
+// Sums whose release or copy has few cases to choose from or none, each made by an expression of
+// `n`.
+fn rn_sparse_sums() -> List[(String, String)] {
+    [
+        ("Off", "Off()"),
+        ("Dim", "if n == 1 { Dark } else { Lit(n) }"),
+        ("DimRow", "if n == 1 { DarkRow } else { LitRow([n; 4]) }"),
+        ("Only", "Only(text(n))"),
+        ("OnlyRow", "OnlyRow([n; 4], text(n))"),
+        ("Last", "if n == 1 { None1 } else if n == 2 { None2(n) } else { Held(text(n)) }"),
+        ("Option[()]", "if n == 1 { None } else { Some(()) }"),
+        ("Option[Never]", "None"),
+        ("Option[Only]", "if n == 1 { None } else { Some(Only(text(n))) }"),
+        ("Result[String, Never]", "Ok(text(n))"),
+        ("Result[Never, String]", "Error(text(n))"),
+        ("Result[(), ()]", "if n == 1 { Ok(()) } else { Error(()) }"),
+    ]
+}
+
+@test
+fn a_sum_with_few_owning_cases_or_none_is_released_once_on_every_target() {
+    let holders = [
+        ("", "", "", ""),
+        ("Option[", "]", "Some(", ")"),
+        ("Box[", "]", "box.new(", ")"),
+        ("List[", "]", "[", "]"),
+        ("(", ", String)", "(", ", text(n))"),
+        ("Result[", ", String]", "if n == 3 { Error(text(n)) } else { Ok(", ") }"),
+    ]
+    let mut declared = ""
+    let mut calls = ""
+    let mut dropped = 0u64
+    let mut k = 0u64
+    for (inner, made) in rn_sparse_sums() {
+        // The finalizer's own call of `eaten` is lowered with its type still open.
+        string.push(
+            mut declared, "fn drop\(k)(n: u64) -> u64 { match Kept(held: Some(make\(k)(n))) { Ok(_) => 1, Error(_) => 0 } }\n",
+        )
+        string.push(mut calls, "total += drop\(k)(n)\n")
+        dropped += 1
+        for (before, after, open, close) in holders {
+            let t = "\(before)\(inner)\(after)"
+            let e = "\(open)make\(k)(n)\(close)"
+            string.push(
+                mut declared, "fn make\(k)(n: u64) -> \(inner) { \(made) }\nfn hold\(k)(n: u64) -> \(t) { \(e) }\nfn eat\(k)(take x: \(t)) -> u64 { 1 }\nfn use\(k)(n: u64) -> u64 { let a = hold\(k)(n)\nlet b = clone(a)\neat\(k)(take a) + eat\(k)(take b) }\n",
+            )
+            string.push(mut calls, "total += use\(k)(n)\n")
+            k += 1
+        }
+    }
+    let source =
+        #|type Off = Off()
+        #|type Dim = Dark | Lit(u64)
+        #|type DimRow = DarkRow | LitRow(Inline[u64, 4])
+        #|type Only = Only(String)
+        #|type OnlyRow = OnlyRow(Inline[u64, 4], String)
+        #|type Last = None1 | None2(u64) | Held(String)
+        #|fn text(n: u64) -> String { "text \(n)" }
+        #|fn eaten[T](take x: T) -> u64 { 1 }
+        #|resource type Kept[T] { held: Option[T] } drop(own) {
+        #|    if let Some(take x) = replace(mut own.held, None) { let _ = eaten(take x) }
+        #|}
+        #|
+    let main = "pub fn main(out: Stdout) -> u64 { let mut total = 0u64\nfor n in 1u64 .. 4 {\n\(calls)}\ntotal }\n"
+    for target in [member.X86_64Linux, member.Aarch64Linux, member.X86_64Windows] {
+        let (c, bodies) = rn_lowered_for("\(source)\(declared)\(main)", target)
+        let mut vm = rn_vm()
+        if target != member.X86_64Linux {
+            vm.state = native.BASE
+        }
+        let ran = rn_start_in(take vm, c, bodies)
+        assert(ran.result == Some([3 * (2 * k + dropped)]), "result")
+        assert(ran.leaked == 0, "\(ran.leaked) left")
     }
 }
 
