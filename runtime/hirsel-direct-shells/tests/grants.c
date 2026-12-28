@@ -567,6 +567,41 @@ static Word completed(Word ctx, Word task) {
     return value;
 }
 
+static bool stop_on_submit;
+extern Word __real_hirsel_core_reactor_submit(Word, Word, Word, Word, Word, Word, Word);
+Word __wrap_hirsel_core_reactor_submit(Word r, Word token, Word action, Word fd, Word data, Word len, Word aux) {
+    if (stop_on_submit) {
+        stop_on_submit = false;
+        assert(!raise(SIGTERM));
+        assert(!raise(SIGINT));
+    }
+    return __real_hirsel_core_reactor_submit(r, token, action, fd, data, len, aux);
+}
+
+static uint8_t stopped(Word ctx, Word *result, Word *input) {
+    Outcome held = hirsel_core_host_io(ctx, 29, *input, 0, 0, 16);
+    assert(!held.status && !held.error && held.value);
+    Outcome wait = hirsel_core_host_io(ctx, 30, held.value, 0, 0, 17);
+    hirsel_core_hostfile_drop(ctx, held.value);
+    assert(!wait.status && !wait.error);
+    *result = wait.value;
+    return 0;
+}
+
+static uint8_t stop_during_registration(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word process = hirsel_core_entry_grant(cfg, 8, 0);
+    Word a = spawn(ctx, stopped, process);
+    assert(hirsel_core_direct_yield(ctx));
+    // The first task is parked. Interrupt the second between its check and its watch.
+    stop_on_submit = true;
+    Word b = spawn(ctx, stopped, process);
+    assert(hirsel_core_direct_yield(ctx) && !stop_on_submit);
+    Word left = completed(ctx, a), right = completed(ctx, b);
+    assert((left == 1 && right == 0) || (left == 0 && right == 1));
+    return 0;
+}
+
 static uint8_t one_byte(Word ctx, Word *result, Word *input) {
     char byte = 0;
     Word buf[] = {(Word)&byte, 0, 1};
@@ -870,6 +905,8 @@ int main(void) {
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
     }
     assert(entered == 2 && delivered == 2);
+    assert(!hirsel_core_os_run(input, 0, stop_during_registration));
+    unchanged();
     for (int i = 4; i <= 5; i++) {
         input[5] = mask ^ (1UL << params[i][0]);
         assert(hirsel_core_os_run(input, 0, mixed) == 103);
