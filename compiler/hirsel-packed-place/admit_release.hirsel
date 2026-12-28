@@ -15,6 +15,69 @@ pub fn admit_local_serving(
     admit_with_packs(take frame, root, limits, installed, validate, false, mut reuse)
 }
 
+// A recipe commits to the source file as well as the selected profiles. Recheck their
+// interpretation even when the worker is opening an existing recipe or assembly.
+fn check_exec(launch: admission.publication.Launch, values: List[String]) -> Result[(), String] {
+    for grant in launch.grants {
+        let admission.publication.ExecGrant(Some(req)) = view grant else {
+            continue
+        }
+        if admission.publication.grant_values(grant) != values {
+            continue
+        }
+        if list.is_empty(req.file) || list.len(req.file) > source.hdata.limits().bytes {
+            return Error("missing or oversized Exec policy \(req.path)")
+        }
+        let base = assemble_dedicated.policy_base(req, launch.target, clone(req.file))?
+        if base != b"." {
+            return Error("invalid Process Place Exec policy \(req.path)")
+        }
+        return Ok(())
+    }
+    Error("invalid Exec binding")
+}
+
+// Only the assembly worker supplies these already checked bodies. The compiler returns
+// its updated store including the rows still owed to the worker's on-disk journal.
+pub type LocalRequest: codec {
+    frame: Bytes,
+    root: Hash,
+    limits: admission.publication.Limits,
+    seen: admission.publication.CheckedBodies,
+}
+
+pub type LocalReply: codec =
+    CheckedLocal(
+        projection: admission.publication.ServingProjection,
+        plan: LaunchPlan,
+        facts: List[Option[Bytes]],
+        seen: admission.publication.CheckedBodies,
+    )
+    | RejectedRecipe(stored: String, compiled: String)
+    | RejectedLaunch(String)
+
+pub fn check_local(take request: LocalRequest) -> LocalReply waits {
+    let LocalRequest(frame: take frame, root, limits, seen: take old) = take request
+    let mut seen = take old
+    match admit_local_serving_after(take frame, root, limits, mut seen) {
+        Ok(Release(projection: take projection, plan: take plan, facts: take facts, ..)) => {
+            CheckedLocal(
+                projection: take projection,
+                plan: take plan,
+                facts: take facts,
+                seen: take seen,
+            )
+        },
+        Error(
+            OfRecipe(e),
+        ) => RejectedRecipe(
+            stored: assemble_dedicated.stored_refusal(e),
+            compiled: assemble_dedicated.admission_error_text(e),
+        ),
+        Error(OfLaunch(e)) => RejectedLaunch(admission.publication.publication_error(e)),
+    }
+}
+
 /// What a local admission refuses: the recipe itself, or how it is launched.
 pub type LocalRefusal = OfRecipe(Fault) | OfLaunch(Fault)
 
@@ -25,17 +88,18 @@ pub fn admit_local_serving_after(
     take frame: Bytes,
     root: Hash,
     limits: admission.publication.Limits,
-    installed: scoped fn(
-        String,
-        String,
-        u64,
-        u64,
-    ) -> Result[Bytes, compiler.PreparedIndexError] waits,
-    validate: scoped fn(launch_grant.GrantKind, String, List[String]) -> Result[(), String],
     mut seen: admission.publication.CheckedBodies,
 ) -> Result[Release, LocalRefusal] waits {
     let mut d = admission.publication.debit(limits, root)
     let c = admission.publication.decode_recipe_bundle(take frame, mut d) ?=> |e| OfRecipe(take e)
+    let installed = scoped fn(
+        _: String,
+        _: String,
+        _: u64,
+        _: u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        Error(PreparedDigest)
+    }
     let mut notes: Option[admission.publication.BodyNotes] = None
     let checked = if contained_release(c.recipe) {
         admission.publication.reached_runtime_serving(c, installed, mut d) ?=> |e| OfRecipe(take e)
@@ -55,7 +119,40 @@ pub fn admit_local_serving_after(
         )
             ?=> |e| OfRecipe(take e)
     }
-    let mut release = released(take c, root, take checked, validate, false, mut d)
+    let launch = clone(c.recipe.launch)
+    let policy = scoped fn(
+        k: launch_grant.GrantKind,
+        _: String,
+        values: List[String],
+    ) -> Result[(), String] {
+        match k {
+            Env => hcompiler.check.env_patterns(values[0]),
+            Exec => check_exec(launch, values),
+            Dir
+                | Net
+                | Clock
+                | Random
+                | Stdout
+                | Stderr
+                | Stdin
+                | Process
+                | Tasks
+                | Args
+                | Secret
+                | Foreign
+                | Cred
+                | Compiler
+                | Loader
+                | Places
+                | Seed
+                | Telemetry
+                | TelemetrySource
+                | Ref
+                | Cores
+                | Handover => Ok(()),
+        }
+    }
+    let mut release = released(take c, root, take checked, policy, false, mut d)
         ?=> |e| OfLaunch(take e)
     if let Some(admission.publication.BodyNotes(rows: take rows, ..)) = take notes {
         release.facts = take rows

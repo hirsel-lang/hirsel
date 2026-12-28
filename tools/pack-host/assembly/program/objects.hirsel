@@ -72,51 +72,78 @@ fn verify_candidate(
     )
 }
 
-/// Admits the recipe `root` the compiler wrote to `d`. The compiler does not admit it, so nothing
-/// may read it before this does. A recipe refused here reads as the compiler refusing it.
-fn admit_compiled(
-    d: Dir,
+// The host has Tasks and Exec. The packed compiler has the worker threads. Keep small
+// checks here and give larger ones to the compiler under the same deadline and memory cap.
+// Only a refusal of a recipe just built by the compiler is a source diagnostic.
+fn check_job(
+    ctx: Context,
+    take candidate: admission.publication.Candidate,
     root: Hash,
+    compiled: bool,
+    until: u64,
     mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, Failure] waits {
-    let c = candidate(d, root) ?=> |why| Invalid(take why)
-    Ok(
-        admit_candidate(c, root, mut seen)
-            ?=> |refusal| match refusal {
-                OfRecipe(
-                    e,
-                ) => Uncompiled("hirsel: \(packed.assemble_dedicated.admission_error_text(e))\n"),
-                OfLaunch(e) => Invalid(admission.publication.publication_error(e)),
-            },
+    if list.len(candidate.recipe.bodies) < 16
+        || packed.admit_serving.contained_release(candidate.recipe) {
+        return Ok(
+            admit_candidate(candidate, root, mut seen)
+                ?=> |refusal| match refusal {
+                    OfRecipe(e) => if compiled {
+                        Uncompiled("hirsel: \(packed.assemble_dedicated.admission_error_text(e))\n")
+                    } else {
+                        Invalid(packed.assemble_dedicated.stored_refusal(e))
+                    },
+                    OfLaunch(e) => Invalid(admission.publication.publication_error(e)),
+                },
+        )
+    }
+    let request = packed.admit_serving.LocalRequest(
+        frame: bundle(candidate, root),
+        root,
+        limits: publication_limits(),
+        seen: replace(mut seen.bodies, admission.publication.checked_bodies_within(CHECKED_BYTES)),
     )
+    let encoded = request_bytes(std.codec.of(), request)
+    let packed.admit_serving.LocalRequest(seen: take held, ..) = take request
+    seen.bodies = take held
+    let data = (take encoded) ?=> |why| Invalid(take why)
+    let mut w = Window(ms: 0, end: until, fixed: true)
+    let raw = ctx.packed(mut w, None, packed.packed_wire.CheckLocal, take data)
+        ?=> |why| Invalid(take why)
+    let reply: packed.admit_serving.LocalReply = std.codec.decode(std.codec.of(), raw)
+        ?=> |_| Invalid("invalid local admission reply")
+    match take reply {
+        packed.admit_serving.RejectedRecipe(
+            stored: take stored,
+            compiled: take why,
+        ) => if compiled {
+            Error(Uncompiled("hirsel: \(why)\n"))
+        } else {
+            Error(Invalid(take stored))
+        },
+        packed.admit_serving.RejectedLaunch(take why) => Error(Invalid(take why)),
+        packed.admit_serving.CheckedLocal(
+            projection: take projection,
+            plan: take plan,
+            facts: take facts,
+            seen: take checked,
+        ) => {
+            seen.bodies = take checked
+            Ok(packed.admit_serving.Release(
+                root,
+                candidate: take candidate,
+                projection: take projection,
+                plan: take plan,
+                facts: take facts,
+            ))
+        },
+    }
 }
 
 fn exec_spec(req: admission.publication.ExecRequest) -> String {
     let mut request = "\(req.path) "
     string.join(mut request, req.profiles, ",")
     take request
-}
-
-// A recipe commits to the source file as well as the selected profiles. Recheck their
-// interpretation even when the worker is opening an existing recipe or assembly.
-fn check_exec(launch: admission.publication.Launch, values: List[String]) -> Result[(), String] {
-    for grant in launch.grants {
-        let admission.publication.ExecGrant(Some(req)) = view grant else {
-            continue
-        }
-        if admission.publication.grant_values(grant) != values {
-            continue
-        }
-        if list.is_empty(req.file) || list.len(req.file) > package_source.hdata.limits().bytes {
-            return Error("missing or oversized Exec policy \(req.path)")
-        }
-        let base = packed.assemble_dedicated.policy_base(req, launch.target, clone(req.file))?
-        if base != b"." {
-            return Error("invalid Process Place Exec policy \(req.path)")
-        }
-        return Ok(())
-    }
-    Error("invalid Exec binding")
 }
 
 fn check_exec_files(
@@ -147,52 +174,10 @@ fn admit_candidate(
     mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, packed.admit_serving.LocalRefusal] waits {
     let frame = bundle(c, root)
-    let installed = scoped fn(
-        _: String,
-        _: String,
-        _: u64,
-        _: u64,
-    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
-        Error(PreparedDigest)
-    }
-    let policy = scoped fn(
-        k: launch_grant.GrantKind,
-        _: String,
-        values: List[String],
-    ) -> Result[(), String] {
-        match k {
-            Env => hcompiler.check.env_patterns(values[0]),
-            Exec => check_exec(c.recipe.launch, values),
-            Dir
-                | Net
-                | Clock
-                | Random
-                | Stdout
-                | Stderr
-                | Stdin
-                | Process
-                | Tasks
-                | Args
-                | Secret
-                | Foreign
-                | Cred
-                | Compiler
-                | Loader
-                | Places
-                | Seed
-                | Telemetry
-                | TelemetrySource
-                | Ref
-                | Cores
-                | Handover => Ok(()),
-        }
-    }
     packed.admit_serving.admit_local_serving_after(
         take frame,
         root,
         publication_limits(),
-        installed,
-        policy,
         mut seen.bodies,
     )
 }
@@ -576,7 +561,8 @@ fn admit_job(
                     ?=> |_| Invalid("missing publication")
                 check_time(ctx, until, "verification")?
                 compiled = key
-                admit_compiled(code, pin, mut seen)?
+                let c = candidate(code, pin) ?=> |why| Invalid(take why)
+                check_job(ctx, take c, pin, true, until, mut seen)?
             }
             if option.is_some(tree.gate) {
                 law_gate(ctx, scratch, tree.tree, until, publish)?
@@ -591,11 +577,13 @@ fn admit_job(
                 return Error(MissingRecipe(raw_hash(key)))
             }
             check_time(ctx, until, "verification")?
-            checked(ctx.root, key, mut seen) ?=> |why| Invalid(take why)
+            let c = candidate(ctx.root, key) ?=> |why| Invalid(take why)
+            check_job(ctx, take c, key, false, until, mut seen)?
         },
         Recheck(key) => {
             check_time(ctx, until, "verification")?
-            checked(ctx.root, key, mut seen) ?=> |why| Invalid(take why)
+            let c = candidate(ctx.root, key) ?=> |why| Invalid(take why)
+            check_job(ctx, take c, key, false, until, mut seen)?
         },
         Verify(..)
             | Recover(..)
