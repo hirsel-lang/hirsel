@@ -73,7 +73,7 @@ bounds or policies.
 | `head_max`, `fields_max` | shared head ceilings | = | Per-connection head and trailer limits, lowerable |
 | `pipeline_max`, `body_inline` | 8192 B, 16384 B | = | Pipelined tail and inline body |
 | `body_max` | 1 MiB | = | Decoded request body, overridable per route |
-| `out_cap`, `handler_bytes` | 8192 B, 256 KiB | = | Writer buffer and request scope |
+| `out_cap`, `handler_bytes` | 8192 B, 256 KiB | = | Writer buffer and request scope. Runner Places with generated HTTP bindings add the bind allowance, bind-child overhead and handler overhead to this requirement and refuse start or generation switches as `http.handler_bytes` when it does not fit |
 | `first_head_ms` | 5000 | = | Runner upgrade deadline |
 | `hello_ms` | 10000 | — | Runner session deadline from the 101 |
 | `idle_ms`, `head_ms` | 60000, 10000 | = | Keep-alive idle and subsequent head |
