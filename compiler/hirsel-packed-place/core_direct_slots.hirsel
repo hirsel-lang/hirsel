@@ -1,0 +1,534 @@
+// Which bytes of its slots, and of the result it builds in place, a body clears.
+//
+// A worker runs Places of different Apps on one stack, so a slot starts with whatever ran
+// there before. Admission (`written` in `written.hirsel`) refuses a body that reads a place
+// on a path that does not write it, but it goes by the names of places. A write counts there
+// for its whole place where it may fill less: through an index, by a length known only when
+// it runs, through a pointer, or by the runtime. Padding and the fields of the cases a
+// value does not hold have no names at all.
+//
+// So a slot is not cleared where every write to it fills all the bytes it counts for, and
+// nothing copies out bytes that those writes leave. A callee writes every place of its result
+// but not what lies between them: its caller clears for that, and it clears the rest itself.
+type Spot {
+    // The slot, or one past the last for the result.
+    root: u64,
+    // Bytes past the start, or nothing for a place that an index chose.
+    offset: Option[u64],
+}
+
+// How much of its bytes a write fills: all, or every place in them.
+type Fill: plain + key = AllBytes | EveryPlace
+
+type Filled: plain + key {
+    from: u64,
+    to: u64,
+    fill: Fill,
+}
+
+// Bytes something copies out together, with the type encoded there.
+type Taken: plain + key {
+    from: u64,
+    at: u64,
+}
+
+type Uses {
+    // Per root, whether something may write or read it in a way not followed here.
+    open: List[bool],
+    filled: List[Map[Filled, bool]],
+    taken: List[Map[Taken, bool]],
+}
+
+// The bytes to clear of each root, as a start and an end.
+type Clears = List[(u64, u64)]
+
+fn spot_of(from: Option[Spot], segments: List[u64], cuts: List[Cut]) -> Option[Spot] {
+    let base = from?
+    let mut offset = base.offset
+    for i in 0u64 .. list.len(cuts) {
+        match cuts[i] {
+            Load(..) => return None,
+            RegionOffset(..) | Scale(..) => {
+                offset = None
+            },
+        }
+    }
+    if let Some(n) = offset {
+        offset = int.checked_add(n, segments[0])
+    }
+    Some(Spot(root: base.root, offset: offset))
+}
+
+fn leave_open(mut u: Uses, spots: List[Option[Spot]], r: Reference) {
+    if let Some(s) = spots[int.widen(r.id)] {
+        u.open[s.root] = true
+    }
+}
+
+// A write to the whole place at `r`.
+fn fills(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    lb: Admission,
+    spots: List[Option[Spot]],
+    r: Reference,
+    fill: Fill,
+    mut u: Uses,
+) -> Result[(), String] {
+    let Some(s) = spots[int.widen(r.id)] else {
+        return Ok(())
+    }
+    let Some(from) = s.offset else {
+        u.open[s.root] = true
+        return Ok(())
+    }
+    let (size, _) = place_layout(raw, shapes, placements, lb.addresses[int.widen(r.id)].place_at)?
+    map.insert(mut u.filled[s.root], Filled(from: from, to: from + size, fill: fill), true)
+    Ok(())
+}
+
+// A place that an index chose may be any part of its slot.
+fn takes(mut u: Uses, spots: List[Option[Spot]], lb: Admission, whole: List[u64], r: Reference) {
+    let Some(s) = spots[int.widen(r.id)] else {
+        return
+    }
+    let taken = match s.offset {
+        Some(offset) => Taken(from: offset, at: lb.addresses[int.widen(r.id)].place_at),
+        None => Taken(from: 0, at: whole[s.root]),
+    }
+    map.insert(mut u.taken[s.root], taken, true)
+}
+
+fn call_uses(
+    raw: Bytes,
+    m: admission.publication.Module,
+    placements: Placements,
+    lb: Admission,
+    spots: List[Option[Spot]],
+    whole: List[u64],
+    c: admission.publication.Call,
+    mut u: Uses,
+) -> Result[(), String] {
+    let refs = view c.row.refs
+    let runtime = raw[c.row.start] == 2
+    let sig = view m.tables.signatures[int.widen(refs[c.args - 1].id)]
+    let first = if admission.publication.sig_dest(sig) == None {
+        c.args
+    } else {
+        c.args + 1
+    }
+    // A closure's environment is a parameter that the call does not name.
+    let skip = if raw[c.row.start] == 4 {
+        1u64
+    } else {
+        0u64
+    }
+    for i in c.args .. c.results.start {
+        if refs[i].kind != admission.publication.AddressRef {
+            continue
+        }
+        if i < first {
+            if runtime {
+                leave_open(mut u, spots, refs[i])
+            } else {
+                fills(raw, m.tables.shapes, placements, lb, spots, refs[i], EveryPlace, mut u)?
+            }
+            continue
+        }
+        // What a callee is lent to change it has read, unless it is the runtime or is
+        // lent only some fields.
+        let written = match view sig.params[i - first + skip] {
+            admission.publication.ParamPlace(_, loan) => match view loan {
+                admission.publication.PlaceMut => runtime,
+                admission.publication.PlacePartial(_) => true,
+                admission.publication.PlaceView | admission.publication.PlaceTake => false,
+            },
+            admission.publication.ParamValue(..)
+                | admission.publication.ParamOwn(..)
+                | admission.publication.ParamPointer(..) => false,
+        }
+        if written {
+            leave_open(mut u, spots, refs[i])
+        } else {
+            takes(mut u, spots, lb, whole, refs[i])
+        }
+    }
+    Ok(())
+}
+
+// The pointer to the result counts only as the base of an address.
+fn escapes(refs: List[Reference], dest: Option[u32], mut u: Uses) {
+    for r in refs {
+        if r.kind == admission.publication.ValueRef && dest == Some(r.id) {
+            let last = list.len(u.open) - 1
+            u.open[last] = true
+        }
+    }
+}
+
+fn slot_uses(
+    raw: Bytes,
+    m: admission.publication.Module,
+    placements: Placements,
+    lb: Admission,
+    spots: List[Option[Spot]],
+    whole: List[u64],
+    loose: Bytes,
+    dest: Option[u32],
+) -> Result[Uses, String] {
+    let shapes = view m.tables.shapes
+    let mut u = Uses(open: list.new(), filled: list.new(), taken: list.new())
+    for _ in 0u64 .. list.len(lb.slots) + 1 {
+        list.push(mut u.open, false)
+        list.push(mut u.filled, map.new())
+        list.push(mut u.taken, map.new())
+    }
+    for inst in lb.instructions {
+        let r = view inst.operands.refs
+        escapes(r, dest, mut u)
+        match inst.opcode {
+            11 | 12 | 14 | 15 | 23 | 24 | 58 => {},
+            13 => fills(raw, shapes, placements, lb, spots, r[0], AllBytes, mut u)?,
+            17 => {
+                let c = view lb.calls[int.widen(r[0].id)]
+                call_uses(raw, m, placements, lb, spots, whole, c, mut u)?
+            },
+            22 | 44 => {
+                takes(mut u, spots, lb, whole, r[1])
+                if raw[r[1].end] == 0 {
+                    fills(raw, shapes, placements, lb, spots, r[0], AllBytes, mut u)?
+                } else {
+                    leave_open(mut u, spots, r[0])
+                }
+            },
+            // What a pointer that is not loose leads to has spots of its own.
+            18 => if loose[int.widen(r[0].id)] != 0 {
+                leave_open(mut u, spots, r[1])
+            },
+            // The case that a niche leaves unmarked is told by its field, written after.
+            25 => if let Some(s) = spots[int.widen(r[0].id)] {
+                let mut at = lb.addresses[int.widen(r[0].id)].place_at + 1
+                let Some(p) = view placements[leb(raw, mut at)] else {
+                    return Error("unplaced variant")
+                }
+                let Some(tag) = p.tag else {
+                    return Error("missing variant tag")
+                }
+                if let Some(offset) = s.offset {
+                    let from = offset + tag.offset
+                    map.insert(
+                        mut u.filled[s.root],
+                        Filled(from: from, to: from + tag.width, fill: AllBytes),
+                        true,
+                    )
+                } else {
+                    u.open[s.root] = true
+                }
+            },
+            31 => if !plain(raw, shapes, r[1].id) {
+                takes(mut u, spots, lb, whole, r[0])
+            },
+            54 | 55 => {
+                let kind = raw[r[0].end]
+                let words = if inst.opcode == 54 {
+                    2u64
+                } else if kind == 13 {
+                    4u64
+                } else {
+                    3u64
+                }
+                if option.is_some(spots[int.widen(r[0].id)]) {
+                    let at = lb.addresses[int.widen(r[0].id)].place_at
+                    if place_layout(raw, shapes, placements, at)?.0 == words * 8 {
+                        fills(raw, shapes, placements, lb, spots, r[0], AllBytes, mut u)?
+                    } else {
+                        leave_open(mut u, spots, r[0])
+                    }
+                }
+                if inst.opcode == 55
+                    && list.len(r) > 1
+                    && r[1].kind == admission.publication.AddressRef {
+                    if kind == 8 {
+                        leave_open(mut u, spots, r[1])
+                    } else {
+                        takes(mut u, spots, lb, whole, r[1])
+                    }
+                }
+            },
+            56 => takes(mut u, spots, lb, whole, r[1]),
+            57 => fills(raw, shapes, placements, lb, spots, r[1], EveryPlace, mut u)?,
+            59 => {
+                for i in 0u64 .. 2 {
+                    takes(mut u, spots, lb, whole, r[i])
+                    fills(raw, shapes, placements, lb, spots, r[i], AllBytes, mut u)?
+                }
+            },
+            // Whatever else is given a place.
+            _ => {
+                for a in r {
+                    if a.kind == admission.publication.AddressRef {
+                        leave_open(mut u, spots, a)
+                    }
+                }
+            },
+        }
+    }
+    for c in lb.calls {
+        escapes(c.row.refs, dest, mut u)
+    }
+    for e in lb.edges {
+        escapes(e.refs, dest, mut u)
+    }
+    for block in lb.blocks {
+        escapes(block.term.row.refs, dest, mut u)
+        for r in block.term.row.refs {
+            if r.kind != admission.publication.AddressRef {
+                continue
+            }
+            if block.term.opcode == 5 {
+                takes(mut u, spots, lb, whole, r)
+            } else {
+                leave_open(mut u, spots, r)
+            }
+        }
+    }
+    Ok(take u)
+}
+
+// Whether some write leaves it to the types in these bytes which of them it fills.
+fn in_parts(filled: Map[Filled, bool], from: u64, to: u64) -> bool {
+    for (w, _) in filled {
+        if w.from < to && w.to > from && (w.fill == EveryPlace || w.from > from || w.to < to) {
+            return true
+        }
+    }
+    false
+}
+
+const NESTED: u64 = 32
+
+// Whether a value of the field type at `ft`, `from` bytes into its root, may have bytes that
+// the writes leave; `full` has the rows known to have none. A word is written as one.
+fn field_leaves(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    filled: Map[Filled, bool],
+    ft: u64,
+    from: u64,
+    depth: u64,
+    mut full: Map[(u64, u64), bool],
+) -> Result[bool, String] {
+    let (size, _) = field_layout(raw, shapes, placements, ft)?
+    if size == 0 || !in_parts(filled, from, from + size) {
+        return Ok(false)
+    }
+    if raw[ft] == 11 {
+        return Ok(true)
+    }
+    if raw[ft] == 7 {
+        // Its first element stands for all that are written as one with it.
+        let (each, _) = field_layout(raw, shapes, placements, ft + 1)?
+        for (w, _) in filled {
+            if w.from >= from + each && w.from < from + size {
+                return Ok(true)
+            }
+        }
+        return field_leaves(raw, shapes, placements, filled, ft + 1, from, depth, mut full)
+    }
+    if raw[ft] != 1 {
+        return Ok(false)
+    }
+    let mut at = ft + 1
+    row_leaves(raw, shapes, placements, filled, leb(raw, mut at), from, depth, mut full)
+}
+
+fn row_leaves(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    filled: Map[Filled, bool],
+    t: u64,
+    from: u64,
+    depth: u64,
+    mut full: Map[(u64, u64), bool],
+) -> Result[bool, String] {
+    let row = view shapes[t]
+    if let Pointer(_) = kind_of(raw, shapes, int.narrow(t)) {
+        return Ok(false)
+    }
+    let Some(p) = view placements[t] else {
+        return Error("place of unplaced t\(t)")
+    }
+    if p.size == 0 || !in_parts(filled, from, from + p.size) {
+        return Ok(false)
+    }
+    if repr(raw, row) != 0 || depth == NESTED {
+        return Ok(true)
+    }
+    if map.contains(full, (t, from)) {
+        return Ok(false)
+    }
+    for case in 0u64 .. list.len(p.cases) {
+        let mut covered = 0u64
+        if let Some(tag) = p.tag {
+            covered = match tag.niche {
+                Some(n) if n.dataful == case => 0u64,
+                Some(_) | None => tag.width,
+            }
+        }
+        let first = row.cases[case].start
+        for i in 0u64 .. list.len(p.cases[case]) {
+            let ft = row.field_ranges[first + i].start
+            covered += field_layout(raw, shapes, placements, ft)?.0
+            if field_leaves(
+                raw,
+                shapes,
+                placements,
+                filled,
+                ft,
+                from + p.cases[case][i],
+                depth + 1,
+                mut full,
+            )? {
+                return Ok(true)
+            }
+        }
+        if covered != p.size {
+            return Ok(true)
+        }
+    }
+    map.insert(mut full, (t, from), true)
+    Ok(false)
+}
+
+// What this body clears of each slot when it comes live, and of its result when it starts.
+fn slot_clears(
+    raw: Bytes,
+    m: admission.publication.Module,
+    placements: Placements,
+    lb: Admission,
+    spots: List[Option[Spot]],
+    dest: Option[(u32, u64)],
+) -> Result[Clears, String] {
+    let shapes = view m.tables.shapes
+    let mut whole: List[u64] = list.with_capacity(list.len(lb.slots) + 1)
+    for s in lb.slots {
+        list.push(mut whole, s.place_at)
+    }
+    let mut pointer: Option[u32] = None
+    if let Some((v, at)) = dest {
+        pointer = Some(v)
+        list.push(mut whole, at)
+    }
+    let Ok(loose) = admission.publication.loose_pointers(raw, m, lb) else {
+        return Error("address of an unknown step")
+    }
+    let u = slot_uses(raw, m, placements, lb, spots, whole, loose, pointer)?
+    let mut out: Clears = list.with_capacity(list.len(whole))
+    for k in 0u64 .. list.len(whole) {
+        if u.open[k] {
+            let (size, _) = place_layout(raw, shapes, placements, whole[k])?
+            list.push(mut out, (0u64, size))
+            continue
+        }
+        let mut from = 0u64
+        let mut to = 0u64
+        let mut full: Map[(u64, u64), bool] = map.new()
+        for (r, _) in u.taken[k] {
+            if raw[r.at] == 0 {
+                continue
+            }
+            let mut at = r.at + 1
+            if !row_leaves(
+                raw,
+                shapes,
+                placements,
+                u.filled[k],
+                leb(raw, mut at),
+                r.from,
+                0,
+                mut full,
+            )? {
+                continue
+            }
+            let (size, _) = place_layout(raw, shapes, placements, r.at)?
+            if to == 0 || r.from < from {
+                from = r.from
+            }
+            if r.from + size > to {
+                to = r.from + size
+            }
+        }
+        list.push(mut out, (from, to))
+    }
+    Ok(take out)
+}
+
+// The pointer to the result a body builds in place, and the type encoded there.
+fn result_place(
+    raw: Bytes,
+    m: admission.publication.Module,
+    f: admission.publication.Function,
+    lb: Admission,
+) -> Result[Option[(u32, u64)], String] {
+    let sig = view m.tables.signatures[int.widen(f.signature)]
+    if admission.publication.sig_dest(sig) == None {
+        return Ok(None)
+    }
+    let v = lb.blocks[0].params.refs[0].id
+    let row = view m.tables.pointees[int.widen(lb.values[int.widen(v)].refs[0].id)]
+    if raw[row.wire.start] != 0 {
+        return Error("result pointer to no place")
+    }
+    Ok(Some((v, row.place_at)))
+}
+
+fn clear_bytes(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    p: hcompiler.ir.ValueId,
+    from: u64,
+    to: u64,
+) {
+    if from == 0 {
+        clear_block(mut b, mut out, p, to)
+        return
+    }
+    let by = constant(mut b, mut out.raw, from)
+    let start = wrapping(mut b, mut out.raw, hcompiler.ir.Add, p, by)
+    clear_block(mut b, mut out, start, to - from)
+}
+
+fn clear_slot(mut b: hcompiler.ir.Body, mut out: BodyOut, slot: u32) {
+    let (from, to) = out.clears[int.widen(slot)]
+    if from == to {
+        return
+    }
+    let a = hcompiler.ir.AddressId(id: out.slot_address + slot)
+    list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
+    let p = locate(mut b, mut out.raw, a)
+    clear_bytes(mut b, mut out, p, from, to)
+}
+
+// A slot that no instruction brings to life is live from the start.
+fn clear_start(lb: Admission, mut b: hcompiler.ir.Body, mut out: BodyOut) {
+    let mut starts = list.filled(list.len(lb.slots), true)
+    for inst in lb.instructions {
+        if inst.opcode == 14 {
+            starts[int.widen(inst.operands.refs[0].id)] = false
+        }
+    }
+    for s in 0u64 .. list.len(starts) {
+        if starts[s] {
+            clear_slot(mut b, mut out, count(s))
+        }
+    }
+    if let Some(v) = out.result {
+        let (from, to) = out.clears[list.len(lb.slots)]
+        if from != to {
+            clear_bytes(mut b, mut out, hcompiler.ir.ValueId(id: v), from, to)
+        }
+    }
+}

@@ -3,9 +3,10 @@
 // A body translates only when every operation it holds has a native counterpart with
 // the same meaning; anything else is refused by name, never approximated. Core
 // arithmetic without a failure block still fails to the caller, so it gets a
-// synthesized block that propagates. Slots are zeroed when they come live, as Core
-// requires, through one extra address per slot. Memory operations call runtime import
-// rows: an owned box allocates through `hirsel_core_alloc`; a free tries `hirsel_core_free_small`
+// synthesized block that propagates. A slot that comes live is cleared only where
+// admission does not show that each byte the body reads is written first
+// (`core_direct_slots.hirsel`), through one extra address per slot. Memory operations call
+// runtime import rows: an owned box allocates through `hirsel_core_alloc`; a free tries `hirsel_core_free_small`
 // and then `hirsel_core_free_miss`; a drop of a shape that owns nothing does nothing. Every
 // allocation row returns zeroed storage except a lent frame's. Blocks and calls a
 // translation adds are numbered after the admitted ones.
@@ -51,6 +52,10 @@ type BodyOut {
     // The index in the graph and the site of each call that may record a cause without one.
     reached: List[(u64, u64)],
     held: List[Held],
+    // The pointer to the result this body builds in place.
+    result: Option[u32],
+    spots: List[Option[Spot]],
+    clears: Clears,
     shown: Option[Map[u32, Bytes]],
     programs: List[Bytes],
 }
@@ -77,6 +82,9 @@ fn body_out(raw_blocks: u64, fresh: u32, slot_address: u32, take packets: Packet
         unplaced: map.new(),
         reached: [],
         held: [],
+        result: None,
+        spots: [],
+        clears: [],
         shown: None,
         programs: [],
     )
@@ -1349,24 +1357,8 @@ fn instruction(
             Some(hcompiler.ir.Store(address: address(refs[0]), value: value(refs[1])))
         },
         14 => {
-            let a = hcompiler.ir.AddressId(id: out.slot_address + refs[0].id)
-            let s: u64 = int.widen(refs[0].id)
-            let words: u64 = if s < list.len(b.slot_words) {
-                int.widen(b.slot_words[s])
-            } else {
-                1
-            }
-            if words == 1 {
-                let zero = constant(mut b, mut out.raw, 0)
-                list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
-                Some(hcompiler.ir.Store(address: a, value: zero))
-            } else {
-                list.push(mut b.insts, hcompiler.ir.Place(address: a, fail: None))
-                let p = fresh(mut out.raw)
-                list.push(mut b.insts, hcompiler.ir.Locate(result: p, address: a))
-                clear_block(mut b, mut out, p, words * 8)
-                None
-            }
+            clear_slot(mut b, mut out, refs[0].id)
+            None
         },
         17 => return call_site(
             raw,
@@ -1802,7 +1794,12 @@ fn body(
     out.workers = clone(sites.workers)
     out.shown = clone(sites.shown)
     out.unplaced = clone(sites.unplaced)
+    let dest = result_place(raw, m, f, lb)?
+    if let Some((v, _)) = dest {
+        out.result = Some(v)
+    }
     let lanes = places(raw, m, lb, placements, address_values(m, f, lb), mut b, mut out)?
+    out.clears = slot_clears(raw, m, placements, lb, out.spots, dest)?
     let empty_returns: List[admission.publication.ReturnSpec] = []
     let sig_returns = match view m.tables.signatures[int.widen(f.signature)].outcome {
         admission.publication.Returns(values: values, ..) => values,
@@ -1832,6 +1829,7 @@ fn body(
                 reload(mut b, p, list.slice(taken, keep, list.len(taken)))
             }
             frame_slots(lb, mut b, mut out)?
+            clear_start(lb, mut b, mut out)
         }
         for k in blk.insts.start .. blk.insts.end {
             out.site = if k < list.len(sites.insts) {
