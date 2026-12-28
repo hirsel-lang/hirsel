@@ -2337,11 +2337,13 @@ that the limit or a dependency holds back is answered `Error(Busy)`. It waits, a
 revision records no failure for it. The regular tenant and host budgets still apply. The host checks
 dependencies when admitting a child. A `started` dependency requires a launched serving
 candidate for the upstream operation's selected release. `healthy` requires that the
-candidate also opened the selected Store and reached Ready. A cold selection and a
-serving predecessor do not satisfy these predicates. When an admission or approval
-waits for an installed upstream group that went idle, the host starts that group, as
-for an arriving request. The status identifies a ready Place
-with a public route separately. Public route status records catalog and launcher evidence.
+candidate also opened the selected Store and reached Ready. The host saves which activation
+last reached Ready. A group that then went idle still satisfies both predicates, and the
+status reports it ready, so an idle group never holds back a deploy, an update or a rollback.
+A group whose selected activation never reached Ready, a group whose run failed and a serving
+predecessor do not satisfy them. When an admission or approval waits for an installed upstream
+group that has no run, the host starts that group, as for an arriving request. The status
+identifies a ready Place with a public route separately. Public route status records catalog and launcher evidence.
 Clients can probe external reachability separately.
 
 A root declared as a release job may satisfy `completed-job`. The operator records the
