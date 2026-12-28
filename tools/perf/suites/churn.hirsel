@@ -27,7 +27,7 @@ pub fn subjects() -> List[Subject] {
     [
         Subject(engine: "hirsel", version: None, placement: "packed"),
         Subject(engine: "rivetkit", version: Some("3.1.2"), placement: "dedicated"),
-        Subject(engine: "workerd", version: Some("1.20261202.1"), placement: "dedicated"),
+        Subject(engine: "workerd", version: Some(model.places.WORKERD), placement: "dedicated"),
     ]
 }
 
@@ -35,22 +35,33 @@ pub fn rows() -> List[model.catalog.Row] {
     let f = runners.decl.Family(
         route: ROUTE,
         shard: "churn",
-        cadence: Weekly,
-        owner: "peers",
+        cadence: Nightly,
+        owner: "Packing, Runtime & Fleet",
         host_class: "i9",
         requires: ["reserved-cores", "disk"],
         budget: model.catalog.Budget(wall_s: 1200u64, rss_bytes: 17179869184u64, cpus: 24u64),
     )
-    let metrics: List[
+    let mut metrics: List[
         model.wire.MetricDecl,
     ] = [
         runners.decl.wall_ns("ack_p99_ns"),
         runners.decl.wall_ns("ack_p50_ns"),
         runners.decl.wall_ns("cold_ack_p99_ns"),
         runners.decl.wall_ns("warm_ack_p99_ns"),
+        runners.decl.tally("planned"),
+        runners.decl.tally("opened"),
+        runners.decl.tally("sent"),
+        runners.decl.tally("unsent"),
+        runners.decl.tally("acknowledged"),
+        runners.decl.tally("late"),
+        runners.decl.tally("errors"),
         runners.decl.tally("failed_writes"),
-        runners.decl.size("pss_per_actor_bytes"),
+
+        runners.decl.size("pss_mean_bytes"),
     ]
+    for key in model.places.clocks("create") {
+        list.push(mut metrics, runners.decl.wall_ns(key))
+    }
     let mut r = runners.decl.row(f, ROW, take metrics)
     r.disposition = ReceiptOnly
     [take r]
@@ -97,8 +108,23 @@ fn value(metrics: std.json.Json, name: String) -> Result[f64, std.json.FieldErro
 /// The machine both processes ran on and the processors each was given.
 fn conditions(doc: std.json.Json) -> Result[String, std.json.FieldError] {
     let harness = std.json.object_field(doc, "harness")?
-    let mut out = "harness \(std.json.text_field(harness, "commit")?)"
+    let mut schedule = ""
+    let files = std.json.array_field(doc, "raw")?
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(files), 0u64) {
+        if let Some(f) = std.json.array_get(files, i) {
+            if std.json.text_field(f, "path")? == "plan.jsonl" {
+                schedule = std.json.text_field(f, "sha256")?
+            }
+        }
+    }
+    if !model.measurement.digest(Some(clone(schedule))) {
+        return Error(UnexpectedKind)
+    }
+    let mut out = "plan \(schedule) harness \(std.json.text_field(harness, "commit")?)"
     let nodes = std.json.array_field(std.json.object_field(doc, "host")?, "nodes")?
+    if std.json.array_len(nodes) != Some(2u64) {
+        return Error(UnexpectedKind)
+    }
     for i in 0u64 .. option.unwrap_or(std.json.array_len(nodes), 0u64) {
         if let Some(n) = std.json.array_get(nodes, i) {
             for key in ["role", "cpu_model", "cpuset", "kernel", "storage", "filesystem"] {
@@ -142,7 +168,59 @@ fn identity(
             }
         },
     }
+    let durability = std.json.object_field(doc, "durability")?
+    if std.json.text_field(durability, "arm")? != "local-fsync" {
+        return Ok(Some("unmatched durability"))
+    }
+    let checks = std.json.array_field(std.json.object_field(doc, "gate")?, "checks")?
+    let mut recovered = false
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(checks), 0u64) {
+        if let Some(c) = std.json.array_get(checks, i) {
+            if !std.json.bool_field(c, "pass")? {
+                return Ok(Some("failed a harness check"))
+            }
+            if std.json.text_field(c, "name")? == "local_recovery" {
+                let v = std.json.object_field(c, "value")?
+                recovered = std.json.u64_field(v, "acknowledged_rows")? == 32
+                    && std.json.u64_field(v, "matching_rows")? == 32
+                    && std.json.u64_field(v, "sync_syscalls")? >= 32
+            }
+        }
+    }
+    if !recovered {
+        return Ok(Some("failed durable recovery"))
+    }
+    let m = std.json.object_field(doc, "metrics")?
+    let d = model.places.Delivery(
+        planned: count(m, "planned")?,
+        opened: count(m, "opened")?,
+        admission_errors: if model.live.present(m, "admission_errors") {
+            count(m, "admission_errors")?
+        } else {
+            0
+        },
+        sent: count(m, "sent")?,
+        unsent: count(m, "unsent")?,
+        acknowledged: count(m, "acknowledged")?,
+        late: count(m, "late")?,
+        errors: count(m, "errors")?,
+    )
+    let fraction = value(m, "failed_or_slow_fraction")?
+    if model.places.failure(d) != ""
+        || fraction < 0.0
+        || fraction > 0.01
+        || count(m, "planned_writes")? != d.planned
+        || count(m, "writes_never_sent")? != d.unsent
+        || count(m, "writes_slow")? != d.late
+        || count(m, "writes_error")? != d.errors
+        || count(m, "writes_unacked")? != d.sent - d.acknowledged - d.errors {
+        return Ok(Some("failed delivery \(model.places.counts(d))"))
+    }
     Ok(None)
+}
+
+fn count(m: std.json.Json, key: String) -> Result[u64, std.json.FieldError] {
+    std.json.u64_field(std.json.object_field(m, key)?, "value")
 }
 
 fn reading(doc: std.json.Json, s: Subject) -> Result[Reading, std.json.FieldError] {
@@ -160,10 +238,16 @@ fn reading(doc: std.json.Json, s: Subject) -> Result[Reading, std.json.FieldErro
         list.push(mut metrics, runners.decl.whole(name, whole(value(m, from)? * 1000000.0)?))
     }
     let planned = value(m, "planned_writes")?
-    let failed = whole(value(m, "failed_or_slow_fraction")? * planned)?
+    for k in ["planned", "opened", "sent", "unsent", "acknowledged", "late", "errors"] {
+        list.push(mut metrics, runners.decl.whole(k, count(m, k)?))
+    }
+    let failed = count(m, "planned")? - count(m, "acknowledged")? + count(m, "late")?
     list.push(mut metrics, runners.decl.whole("failed_writes", failed))
-    let pss = whole(value(m, "pss_per_awake_actor_bytes")?)?
-    list.push(mut metrics, runners.decl.whole("pss_per_actor_bytes", pss))
+    let pss = whole(value(m, "pss_mean_bytes")?)?
+    list.push(mut metrics, runners.decl.whole("pss_mean_bytes", pss))
+    for key in model.places.clocks("create") {
+        list.push(mut metrics, runners.decl.whole(key, whole(value(m, key)?)?))
+    }
     let at = match std.time.parse_rfc3339(std.json.text_field(doc, "measured_at")?) {
         Ok((t, _)) => (int.try_narrow(std.time.unix_secs(t)) : Option[u64]),
         Error(_) => None,
@@ -202,13 +286,22 @@ pub fn receipt(s: Subject, raw: String, commit: String) -> Result[Reading, Strin
 pub fn comparison(raws: List[String], commit: String) -> Result[List[Reading], String] {
     let all = subjects()
     if list.len(raws) != list.len(all) {
-        return Error("a comparison has one receipt per subject")
+        return Error(
+            "absent or extra peer: expected hirsel packed, rivetkit dedicated, workerd dedicated",
+        )
     }
     let mut out: List[Reading] = list.new()
     for i in 0u64 .. list.len(all) {
         let x = receipt(all[i], raws[i], commit)?
         if i > 0u64 && x.conditions != out[0u64].conditions {
             return Error("the \(x.engine) receipt ran under other conditions than hirsel's")
+        }
+        if i > 0u64
+            && (
+                int.saturating_sub(x.measured_at, out[0].measured_at) > 3600
+                    || int.saturating_sub(out[0].measured_at, x.measured_at) > 3600
+            ) {
+            return Error("stale \(x.engine) peer outside the same sweep")
         }
         list.push(mut out, take x)
     }

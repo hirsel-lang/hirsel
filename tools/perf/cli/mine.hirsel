@@ -569,6 +569,44 @@ pub fn peer_benches(
     }
     let mut out: List[model.bench.PeerBench] = []
     for id in ids {
+        let suite = model.places.suite_of(id)
+        if model.places.product(suite) {
+            let name = model.places.selection(id)
+            let mut reason = "absent \(name) receipt"
+            let mut matched: Option[model.bench.PeerBench] = None
+            for row in rows {
+                if row.id != id {
+                    continue
+                }
+                reason = "\(row.status) · see Durable Places for delivery and controls"
+                if row.status != "paired" {
+                    continue
+                }
+                for receipt in live {
+                    if receipt.suite == suite
+                        && receipt.qualified
+                        && receipt.measured_at == row.recorded {
+                        let c = model.bench.Case(
+                            workload_id: clone(id),
+                            suite: clone(suite),
+                            row: clone(name),
+                        )
+                        let mut b = model.bench.from_live(c, [clone(receipt)], kit, now)
+                        if let Ok(m) = b.found {
+                            let mut product = clone(m)
+                            product.excess = None
+                            b.found = Ok(take product)
+                            matched = Some(take b)
+                        }
+                    }
+                }
+            }
+            list.push(
+                mut out,
+                option.unwrap_or(matched, model.bench.missing(id, LiveBench, reason)),
+            )
+            continue
+        }
         let mut found: Option[model.bench.PeerBench] = None
         for row in rows {
             if row.id == id {
@@ -591,6 +629,74 @@ pub fn peer_benches(
     take out
 }
 
+fn product_receipt(d: Dir, id: String, raw: String, now: u64) -> Result[MineReceipt, Fail] waits {
+    let mut r = empty_receipt(id, "", now)
+    let suite = model.places.suite_of(id)
+    r.case_name = model.places.selection(id)
+    let live_dir = subdir(d, "live")?
+    let mut body = ""
+    let candidate = model.places.current(raw, id, "hirsel")
+    match candidate {
+        Error(why) => {
+            r.status = "failed"
+            list.push(mut r.diagnostics, clone(why))
+            if suite == "actor-churn" {
+                match model.places.current(raw, id, "workerd") {
+                    Ok(
+                        _,
+                    ) => list.push(mut r.diagnostics, "workerd ran, Hirsel failed. No comparison."),
+                    Error(e) => list.push(mut r.diagnostics, clone(e)),
+                }
+            }
+        },
+        Ok(a) => {
+            r.host = clone(a.host)
+            r.recorded = a.at
+            let key = std
+                .sha256
+                .hex(string.as_bytes("\(id) \(a.host) \(a.definition) \(a.setting)"))
+            let file = "\(id)-\(key).prior.json"
+            let peer = if suite == "actor-churn" {
+                model.places.current(raw, id, "workerd")
+            } else {
+                let last = read_text(d, file, PORTABLE_OUTPUT_MAX)?
+                let mut older = clone(last)
+                let previous = "\(id)-\(key).previous.json"
+                if let Some(v) = last {
+                    if let Ok(b) = model.places.current(v, id, "hirsel") {
+                        if b.commit == a.commit && b.kit == a.kit {
+                            older = read_text(d, previous, PORTABLE_OUTPUT_MAX)?
+                        } else if b.at < a.at
+                            && model.places.prior(a.commit, a.kit, b.commit, b.kit) {
+                            put(d, previous, v)?
+                            put(d, file, raw)?
+                        }
+                    }
+                } else {
+                    put(d, file, raw)?
+                }
+                let prior = match older {
+                    Some(v) => model.places.current(v, id, "hirsel"),
+                    None => Error(
+                        "absent prior Hirsel. Retain this verified row for the next changed kit.",
+                    ),
+                }
+                take prior
+            }
+            let board = model.places.board(id, a, peer)
+            r.status = clone(board.status)
+            r.diagnostics = clone(board.notes)
+            body = clone(board.live_json)
+        },
+    }
+    if body == "" {
+        let why = model.measurement.json(join_mine(r.diagnostics, " "))
+        body = "{\"suite\":\"\(suite)\",\"status\":\"\(r.status)\",\"qualified\":false,\"reason\":\(why),\"rows\":[]}"
+    }
+    put(live_dir, "\(id).json", body)?
+    Ok(take r)
+}
+
 fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] waits {
     let ids: List[
         String,
@@ -603,6 +709,18 @@ fn load_mine(d: Dir) -> Result[List[MineReceipt], Fail] waits {
             return Error(Invalid("invalid or duplicate workload \(id)"))
         }
         list.push(mut seen, clone(id))
+        if model.places.product(model.places.suite_of(id)) {
+            if let (
+                None,
+                Some(raw),
+            ) = (
+                read_text(d, "\(id).json", PORTABLE_OUTPUT_MAX)?,
+                read_text(d, "\(id).result.json", PORTABLE_OUTPUT_MAX)?,
+            ) {
+                list.push(mut rows, product_receipt(d, id, raw, 0)?)
+                continue
+            }
+        }
         let raw = need_text(d, "\(id).json", 67108864)?
         let row: MineReceipt = model.measurement.decode(raw)
             ?=> |_| Invalid("invalid receipt \(id)")
@@ -648,7 +766,31 @@ pub fn mine_markdown(
     let mut table =
         "\n## Live portfolio\n\n| Workload | Host / P-core | Reference | instructions:u ± MAD | cycles:u ± MAD | Paired cycles B/A · MAD | Digest | Peak samples |\n|---|---|---|---:|---:|---|---|---:|\n"
     let mut details = "\n## Evidence\n"
+    let mut products = ""
     for r in rows {
+        if model.places.product(model.places.suite_of(r.id)) {
+            if products == "" {
+                string.push(
+                    mut products,
+                    "\n## Durable Places\n\nSingle product runs. Compare cost only within the stated controls. No PMU leverage.\n",
+                )
+            }
+            string.push(mut products, "\n### \(r.id) [\(r.status)] · \(r.host)\n\n")
+            for msg in r.diagnostics {
+                string.push(mut products, "- \(mine_cell(msg))\n")
+            }
+            if list.is_empty(r.diagnostics) {
+                string.push(
+                    mut products,
+                    "- No product evidence. Check workload staging and host eligibility.\n",
+                )
+            }
+        }
+    }
+    for r in rows {
+        if model.places.product(model.places.suite_of(r.id)) {
+            continue
+        }
         string.push(mut details, "\n### \(r.id) · \(r.status)\n\n")
         if let (Some(b), Some(a), Some(t)) = (r.candidate, r.reference, r.timing) {
             let digest = option.unwrap_or(receipt_digest(b), "—")
@@ -704,7 +846,7 @@ pub fn mine_markdown(
     let veins = model.mine.cluster(findings, benches)
     let json = model.mine.render_veins_json(veins, benches)
     let md = model.mine.render_veins_markdown(veins, benches)
-    ("\(md)\(table)\(details)", json, list.len(veins))
+    ("\(md)\(products)\(table)\(details)", json, list.len(veins))
 }
 
 /// Why `row` has no profile samples, in one short line.
@@ -780,6 +922,44 @@ pub fn coverage_kit(kits: List[String]) -> String {
     best
 }
 
+pub fn nightly_churn(receipts: List[model.live.Receipt], kit: String, now: u64) -> String {
+    let mut out = "\n### Nightly churn · 1,000 actors · Hirsel packed\n\n"
+    for peer in ["rivetkit 3.1.2", "workerd \(model.places.WORKERD)"] {
+        let mut at = 0u64
+        let mut cost: f64 = 0.0
+        for r in receipts {
+            if r.suite != "actor-churn"
+                || r.kit_sha != kit
+                || !r.qualified
+                || r.refusal != ""
+                || r.measured_at > now
+                || now - r.measured_at >= 86400 {
+                continue
+            }
+            for row in r.rows {
+                if row.workload != "churn/local-fsync/1000"
+                    || model.live.lower(row.peer_name) != "\(peer) dedicated" {
+                    continue
+                }
+                if r.measured_at > at || (r.measured_at == at && row.ratio > cost) {
+                    cost = row.ratio
+                    at = r.measured_at
+                }
+            }
+        }
+        if at == 0 {
+            string.push(
+                mut out, "- \(peer) dedicated [unmatched] · Supply a fresh same-schedule peer with admission and kill recovery evidence.\n",
+            )
+        } else {
+            string.push(mut out, "- \(peer) dedicated · worst matched cost ")
+            model.bench.push_ratio(mut out, cost)
+            string.push(mut out, " · epoch \(at)\n")
+        }
+    }
+    take out
+}
+
 fn publish_mine(
     env: RuntimeEnv,
     path: String,
@@ -803,8 +983,17 @@ fn publish_mine(
         }
     }
     let kit = coverage_kit(kits)
-    let benches = peer_benches(rows, ids, live_receipts(live), kit, env.now)
+    let mut receipts = live_receipts(live)
+    for x in live_receipts(result.ok(std.dir.narrow(d, "live"))) {
+        list.push(mut receipts, clone(x))
+    }
+    let benches = peer_benches(rows, ids, receipts, kit, env.now)
     let (md, json, n) = mine_markdown(clone(rows), benches)
+    let nightly = if list.contains(ids, "actor-churn") {
+        nightly_churn(receipts, kit, env.now)
+    } else {
+        ""
+    }
     let ranked = runtime_board(env, d, rows)
     let runtime_json = model.whole_stack.render_json(clone(ranked))
     let runtime_md = model.whole_stack.render_markdown(ranked)
@@ -818,8 +1007,9 @@ fn publish_mine(
         Ok(text) => text,
         Error(_) => "",
     }
-    let md_good = n > 0u64 || !snapshot_is_populated(old_md, "veins")
-    let combined = "\(md)\n\(runtime_md)\n\(compile_md)"
+    let products = string.contains(md, "## Durable Places")
+    let md_good = products || n > 0u64 || !snapshot_is_populated(old_md, "veins")
+    let combined = "\(md)\(nightly)\n\(runtime_md)\n\(compile_md)"
     put(d, "VEINS.md", preserve_snapshot(old_md, combined, "veins"))?
     let mut inputs: List[model.coverage.Workload] = []
     let mut findings: List[model.mine.JoinedFinding] = []
@@ -880,7 +1070,13 @@ fn publish_mine(
         }
     }
     let mut report = said(s)
-    if n == 0 {
+    let mut profiles = false
+    for row in rows {
+        if !model.places.product(model.places.suite_of(row.id)) {
+            profiles = true
+        }
+    }
+    if n == 0 && (!products || profiles) {
         report.refused = Some(Unavailable("no digest-verified findings reached the sample floor"))
     }
     Ok(take report)
@@ -910,6 +1106,15 @@ pub fn snapshot_is_populated(text: String, kind: String) -> bool {
 pub fn preserve_snapshot(previous: String, next: String, kind: String) -> String {
     if snapshot_is_populated(next, kind) || !snapshot_is_populated(previous, kind) {
         return clone(next)
+    }
+    if kind == "veins" {
+        if let Some((_, current)) = string.split_once(next, "\n## Durable Places") {
+            let old = match string.split_once(previous, "\n## Durable Places") {
+                Some((prefix, _)) => string.from(prefix),
+                None => clone(previous),
+            }
+            return "\(old)\n## Durable Places\(current)"
+        }
     }
     clone(previous)
 }
@@ -1369,6 +1574,9 @@ fn portable_workload(w: mine.manifest.Workload) -> bool {
 }
 
 pub fn portable_row_id(id: String) -> String {
+    if model.places.product(model.places.suite_of(id)) {
+        return model.places.selection(id)
+    }
     let mut out = ""
     std.string.push_replaced(mut out, id, "_", "-")
     take out
@@ -1517,7 +1725,9 @@ fn stage_archive(
     let mut wanted: List[String] = ["portable/netload"]
     for w in workloads {
         if let Some(take member) = portable_member(w) {
-            list.push(mut wanted, take member)
+            if !list.contains(wanted, member) {
+                list.push(mut wanted, take member)
+            }
         }
     }
     let mut members = string.from("pkg_v1.Workspace(members: [\"portable\", \"model\", \"host\"")
@@ -1658,9 +1868,12 @@ pub fn row_budget(w: mine.manifest.Workload, sweep: List[mine.manifest.Workload]
         return RowBudget(limit_s: classic_row_timeout_s(w.estimated_wall_s), lock_wait_s: 0)
     }
     let limit_s = portable_row_timeout_s(w.estimated_wall_s)
+    if model.places.product(w.family) {
+        return RowBudget(limit_s: limit_s, lock_wait_s: 0)
+    }
     let mut lock_wait_s = limit_s
     for other in sweep {
-        if portable_workload(other) {
+        if portable_workload(other) && !model.places.product(other.family) {
             lock_wait_s = order.max(lock_wait_s, portable_row_timeout_s(other.estimated_wall_s))
         }
     }
@@ -1738,6 +1951,35 @@ pub fn portable_script(
         #|ln -sfn "$kit_dir/toolchain" "$d/toolchain/toolchain"
         #|cd "$d"
         #|own lock "$h" lock runner/portable --package-store runner/vendor
+        #|case "$row_id" in
+        #|  actor-churn/*|cold-deploy/*|place-objects/*|place-density/*|fleet-deploy/*)
+        #|    test -n "$kit_rev"
+        #|    kit_sha=$(sha256sum "$h" | cut -d' ' -f1)
+        #|    name=$(printf '%s' "$row_id" | cut -d/ -f1)
+        #|    roots="runner/portable/workloads/$name"
+        #|    case "$name" in
+        #|      actor-churn|cold-deploy) roots="workloads/$name workloads/actor-churn workloads/tools" ;;
+        #|    esac
+        #|    test -f "runner/portable/workloads/$name/workload.json" || test -f "workloads/$name/workload.json" || { echo "absent workload $row_id in staged sources"; exit 1; }
+        #|    set -o pipefail
+        #|    stamp=$( { printf '%s\n' "$kit_rev" "$kit_sha" "$row_id"; hostname; grep Cpus_allowed_list /proc/self/status; find $roots runner/portable/*.hirsel runner/model/*.hirsel runner/host/*.hirsel -type f -print0 | LC_ALL=C sort -zu | xargs -0 sha256sum; } | sha256sum | cut -d' ' -f1)
+        #|    printf 'PRODUCT_INPUT %s\n' "$stamp"
+        #|    if test "$stamp" = "$last_product"; then echo PRODUCT_UNCHANGED; exit 0; fi
+        #|    if test "$row_id" = fleet-deploy/full; then
+        #|      test -n "$fleet_peer" || { echo 'absent second unreserved Fleet host'; exit 1; }
+        #|      printf '%s\n' "$fleet_peer" > fleet-peer
+        #|    fi
+        #|    printf '{"commit":"%s","landed_at":%s,"toolchain":"%s"}\n' "$kit_rev" "$(date +%s)" "$kit_sha" > bundle.json
+        #|    rc=0
+        #|    own measure "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --rows "$row_id" || rc=$?
+        #|    test "$kit_sha" = "$(sha256sum "$h" | cut -d' ' -f1)" || exit 1
+        #|    f=$(find "$d/results" -type f -name result.json | sort | tail -1)
+        #|    test -n "$f" || exit 1
+        #|    printf 'PORTABLE_RESULT_JSON_BEGIN\n'
+        #|    cat "$f"
+        #|    printf '\nPORTABLE_RESULT_JSON_END\n'
+        #|    exit "$rc" ;;
+        #|esac
         #|own prepare "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --phase prepare --emit-evidence --rows "$row_id"
         #|w=$(find "$d/work/runs" -type f -name whole_stack.json | sort | head -1 || true)
         #|if test -n "$w"; then
@@ -1775,7 +2017,8 @@ pub type PortableEnd: key = Finished(String) | Refused(String) | Busy(String) | 
 
 /// Reads what a portable attempt printed. A dropped `ssh` exits with 255.
 pub fn portable_end(text: String, termination: Termination, budget: RowBudget) -> PortableEnd {
-    if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN") {
+    if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN")
+        || string.contains(text, "\nPRODUCT_UNCHANGED\n") {
         return Finished(clone(text))
     }
     if let Some(at) = string.find(text, 0u64, ROW_TIMED_OUT) {
@@ -1855,12 +2098,27 @@ fn portable_stream(
         ?=> |e| "cannot resolve portable archive: \(fail_text(e))"
     let mut body = std.file.open(env.data, archive_path, Read)
         ?=> |e| "cannot open portable archive: \(host.durable.io_text(e))"
-    let cmd = portable_script(
+    let mut last = ""
+    if model.places.product(model.places.suite_of(j.id)) {
+        if let Ok(d) = mine_dir(env.data, j.out, false) {
+            if let Some(old) = previous_product(d, j.id) {
+                if old.host == j.box && !mine.driver.due(j.id, old.recorded, env.now, false) {
+                    if let Ok(stamp) = need_text(d, "\(j.id).input", 256) {
+                        if model.measurement.digest(Some(clone(stamp))) {
+                            last = clone(stamp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let script = portable_script(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
         portable_row_id(j.id),
         j.budget,
     )
+    let cmd = "last_product=\(last)\nfleet_peer=\(j.fleet_peer)\n\(script)"
     transport.stream(
         env.e,
         env.c,
@@ -2229,6 +2487,7 @@ type MineJob: send {
     mirror: bool,
     portable: bool,
     portable_archive: String,
+    fleet_peer: String,
     out: String
 }
 
@@ -4003,7 +4262,8 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         return take r
     }
     let active = mine.fanout.parse_reservations(text, core.host.wall_ms(env.c) / 1000)
-    if list.contains(mine.fanout.active_reserved_hosts(active), j.box) {
+    if list.contains(mine.fanout.active_reserved_hosts(active), j.box)
+        || list.contains(mine.fanout.active_reserved_hosts(active), j.fleet_peer) {
         r.elsewhere = true
         list.push(mut r.issues, "host reserved after planning")
         return take r
@@ -4417,6 +4677,15 @@ fn analyze_mine(
     Ok(())
 }
 
+fn previous_product(d: Dir, id: String) -> Option[MineReceipt] waits {
+    let raw = result.ok(need_text(d, "\(id).json", PORTABLE_OUTPUT_MAX))?
+    let old: MineReceipt = result.ok(model.measurement.decode(raw))?
+    if old.id != id || old.case_name != model.places.selection(id) {
+        return None
+    }
+    Some(take old)
+}
+
 fn finish_mine(
     env: RuntimeEnv,
     d: Dir,
@@ -4444,6 +4713,32 @@ fn finish_mine(
             e,
         ) = on_box(env, j.box, "rm -rf -- \"$HOME/.cache/hirsel-scratch/\(j.scratch)\"", 15) {
             list.push(mut r.diagnostics, "scratch cleanup: \(fail_text(e))")
+        }
+    } else if model.places.product(w.family) {
+        if string.contains(remote.portable_raw, "\nPRODUCT_UNCHANGED\n") {
+            if let Some(old) = previous_product(d, j.id) {
+                return clone(old)
+            }
+        }
+        let raw = option.unwrap_or(mine_portable_result_json(remote.portable_raw), "{}")
+        for line in split_mine(remote.portable_raw, "\n") {
+            if let Some(token) = string.strip_prefix(line, "PRODUCT_INPUT ") {
+                if model.measurement.digest(Some(string.from(token))) {
+                    if let Error(e) = put(d, "\(j.id).input", string.from(token)) {
+                        list.push(mut r.diagnostics, fail_text(e))
+                    }
+                }
+            }
+        }
+        match product_receipt(d, j.id, raw, env.now) {
+            Ok(take product) => {
+                r = take product
+                r.host = clone(j.box)
+            },
+            Error(e) => list.push(mut r.diagnostics, fail_text(e)),
+        }
+        if let Error(e) = put(d, "\(j.id).result.json", raw) {
+            list.push(mut r.diagnostics, fail_text(e))
         }
     } else if remote.portable_raw != "" {
         match portable_receipt(w, remote.portable_raw, j.box, j.cpu_model, j.cpu, j.load, env.now) {
@@ -4590,7 +4885,7 @@ fn portable_rows(
             mine.fanout.QueuedRow(
                 id: clone(w.id),
                 estimated_wall_s: w.estimated_wall_s,
-                alone: w.needs_idle_box,
+                alone: w.needs_idle_box || model.places.product(w.family),
                 hosts: take open,
             ),
         )
@@ -4644,9 +4939,19 @@ fn sweep(
     let mut jobs: List[MineJob] = []
     let mut used: Map[String, List[u64]] = map.new()
     let run_id = core.host.mono_ns(env.c)
+    let d = mine_dir(env.data, path, true)?
+    let mut rows: List[MineReceipt] = []
     let mut portable_selected: List[mine.manifest.Workload] = []
     for w in planned.selected_workloads {
         if portable_workload(w) {
+            if model.places.product(w.family) {
+                if let Some(old) = previous_product(d, w.id) {
+                    if !mine.driver.due(w.id, old.recorded, env.now, true) {
+                        list.push(mut rows, clone(old))
+                        continue
+                    }
+                }
+            }
             list.push(mut portable_selected, clone(w))
         }
     }
@@ -4658,9 +4963,7 @@ fn sweep(
     } else {
         portable_archive(env, path, portable_selected)?
     }
-    let d = mine_dir(env.data, path, true)?
     let kept_dir = kept_inputs(env, path)?
-    let mut rows: List[MineReceipt] = []
     for a in planned.fanout.assignments {
         let w = work_case(planned, a.workload_id)?
         if portable_workload(w) {
@@ -4748,6 +5051,7 @@ fn sweep(
                 mirror: w.cross_isa_mirror,
                 portable: false,
                 portable_archive: "",
+                fleet_peer: "",
                 out: clone(path),
             ),
         )
@@ -4799,6 +5103,11 @@ fn sweep(
                 mirror: false,
                 portable: true,
                 portable_archive: clone(portable_archive_path),
+                fleet_peer: if next.row.id == "fleet-deploy-full" {
+                    mine.driver.companion(next.host, next.row.hosts)
+                } else {
+                    ""
+                },
                 out: clone(path),
             )
             start(env, mut pending, job)

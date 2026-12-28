@@ -65,6 +65,43 @@ their committed `main` with one `git archive`, which the `git` profile of `exec.
 has to admit. When staging fails, only the rows of those suites are lost, and each says
 why. `store-peers`, `actor-churn` and `cold-deploy` run this way.
 
+## Durable Places
+
+The same miner schedules each selected portable row in one invocation. The runner keeps
+the driver's JSON in `product_samples` even on a failed exit. This is a product comparison
+with no cycle attribution. The usual paired-sample floor still applies to profiles.
+
+| Series | Fast, on changed inputs or after 30 minutes | Longer runs |
+|---|---|---|
+| Hot durable writes and verified Create versus Wake | `place-objects/small` | `place-objects/full` nightly |
+| Actor churn | `actor-churn/churn-50` against local workerd | External 1,000-actor nightly receipts for RivetKit and workerd |
+| Packed density and verified idle to zero | `place-density/small` | `place-density/full` nightly |
+| Fleet deploy, update, move and failover | `fleet-deploy/small` on loopback | `fleet-deploy/full` every three hours on two machines |
+| Packed startup | | `cold-deploy/packed` nightly, with restart readback |
+
+The regular sweep takes the small row for each built-in workload. Use its `-full` portfolio
+ID to select the longer run. A missing driver or second host produces an explicit refusal.
+The Fleet driver gets the other unreserved host name in `{bundle}/fleet-peer` and must verify
+two-machine service. The full churn producer supplies a new receipt for each peer under
+`--bench-dir` using the same schedule, host, resources and durability. It owns the kill drill.
+
+Each driver reports planned, opened, admission errors, sent, unsent, acknowledged, late and
+errors. An error or missing reply already counts among the unacknowledged writes. Late
+counts only acknowledged writes. Failed admission or more than 1% lost or late disqualifies
+a run. Keep planned-to-ack and send-to-ack p50, p95 and p99 separately. A warm write on
+the existing session does not demonstrate Wake. Wake needs the stored value in the first
+answer. A parked process still consumes resident memory. Zero needs verified eviction and
+a successful Wake. Fleet outage spans the last correct answer before an event through the
+first correct answer after it from a caller that keeps sending.
+
+`mine/live` feeds discovery. The Durable Places section in `VEINS.md` records unmatched
+and failed rows as well as comparable costs. The first verified deployment seeds a baseline.
+On the next distinct kit the miner checks both full revisions and kit digests, the host and
+CPU setting, workload digest, placement, schedule, resources and durability before comparing.
+The warm restart of the deployment under test is only its recovery check.
+
+## Dispatch and scoring
+
 A portable row gets its box when it starts: the longest waiting row goes to the emptiest box
 that accepts it. A box carries two rows, one building while the other holds
 `portable-run.lock` for its profile and measurement. A workload with `needs_idle_box` has its
