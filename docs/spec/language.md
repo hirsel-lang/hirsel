@@ -548,12 +548,10 @@ fn pick(c: bool) -> u64 { let o = if c { Some(1u64) } else { None }; option.unwr
 fn other(c: bool) -> u64 { let o = if c { None } else { Some(1u64) }; option.unwrap(take o) }
 ```
 ```hirsel
-fn pick(c: bool) -> u64 { let o = if c { None } else { None }; 0 }
-                                                          // refused: LANG-12, at the first None: T is open
+fn pick(c: bool) -> u64 { let o = if c { None } else { None }; 0 } // refused: LANG-12, at the first None: T is open
 ```
 ```hirsel
-fn pick(c: bool) -> Option[u64] { let o = None; if c { o } else { Some(1u64) } }
-                                                          // refused: LANG-12, at o: no later statement fixes T
+fn pick(c: bool) -> Option[u64] { let o = None; if c { o } else { Some(1u64) } } // refused: LANG-12, at o: no later statement fixes T
 ```
 ```hirsel
 type N = Num(i64)
@@ -728,12 +726,10 @@ fn f() -> u64 { let h: fn(u64) -> u64 = sized; h(7) }     // refused: LANG-13, a
 fn run(take f: own[shareable] fn() -> u64) -> u64 { f() }   // refused: LANG-13, at shareable
 ```
 ```hirsel
-fn apply(f: fn(u64) -> scoped fn(u64) -> u64, a: u64) -> u64 { let g = f(a); g(1) }
-                                                          // refused: OWN-20, the result names no anchor
+fn apply(f: fn(u64) -> scoped fn(u64) -> u64, a: u64) -> u64 { let g = f(a); g(1) } // refused: OWN-20, the result names no anchor
 ```
 ```hirsel
-fn keep(take s: String) -> fn() -> u64 { fn() -> u64 { string.byte_len(s) } }
-                                                          // refused: LANG-13, captures s
+fn keep(take s: String) -> fn() -> u64 { fn() -> u64 { string.byte_len(s) } } // refused: LANG-13, captures s
 ```
 ```hirsel
 type T { name: String }

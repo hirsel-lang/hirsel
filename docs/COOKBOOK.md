@@ -1311,7 +1311,7 @@ fn rename(mut tx: store.Tx, t: store.Table[u64, u64]) -> Result[(), store.Error]
 ```hirsel
 type Read = Read()
 type Edit = Edit()
-scoped type OnDoc[Op] { id: u64 } // refused: OWN-22
+scoped type OnDoc[Op] { id: u64 }
 fn put(g: OnDoc[Edit]) -> u64 { g.id }
 fn upgrade(g: OnDoc[Read]) -> u64 { put(g) }           // refused: LANG-11, Read is not Edit
 ```
