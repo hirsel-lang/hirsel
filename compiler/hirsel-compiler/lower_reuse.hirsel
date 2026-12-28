@@ -2123,6 +2123,14 @@ fn touched(b: ir.Body, s: Sums, a: ir.AddressId, v: ir.ValueId) -> Option[HeldWo
     if machine.is_wide(b, v) {
         at.width = 16
     }
+    // A word past the first of a frame object lies in the slot below, which may be named too.
+    if at.root >= SLOT_ROOTS && at.index == PR_NONE && list.is_empty(b.slot_words) {
+        let down = at.offset / 8
+        if down <= at.root - SLOT_ROOTS {
+            at.root -= down
+            at.offset %= 8
+        }
+    }
     Some(at)
 }
 
@@ -2222,7 +2230,7 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
         let apart = int.wrapping_sub(y.offset, x.offset)
         return apart < x.width || int.wrapping_sub(0, apart) < y.width
     }
-    if x.root >= SLOT_ROOTS && y.root >= SLOT_ROOTS && whole_slot(x) && whole_slot(y) {
+    if x.root >= SLOT_ROOTS && y.root >= SLOT_ROOTS && within_slot(x) && within_slot(y) {
         return false
     }
     if private_slot(s, x) || private_slot(s, y) {
@@ -2368,6 +2376,10 @@ fn apart(s: Sums, x: HeldWord, y: HeldWord) -> bool {
 
 fn whole_slot(x: HeldWord) -> bool {
     x.index == PR_NONE && x.offset == 0 && x.width == 8
+}
+
+fn within_slot(x: HeldWord) -> bool {
+    x.index == PR_NONE && x.offset < 8 && x.width <= 8 - x.offset
 }
 
 fn private_slot(s: Sums, x: HeldWord) -> bool {
@@ -3431,6 +3443,10 @@ fn reuse_pre_inst(
     mut notes: Option[Asker],
 ) -> Option[ir.Inst] {
     learn(cur, s, to, mut facts, i, mut notes)
+    if let ir.Call(call: c) = cur.insts[i] && makes_f32(cur, i, c) {
+        let made = cur.pool[int.widen(cur.calls[int.widen(c.id)].results.start)]
+        refine(mut facts, ir.value_name(made), 0, 0xffffffff, ~0xffffffff, 0)
+    }
     if let ir.Binary(fail: Some(_), ..) = cur.insts[i] {
         if never_fails(cur, f, k.idom, words_of(s), to, facts, cur.insts[i], i, t, mut notes) {
             return Some(unchecked(cur.insts[i]))
@@ -3470,6 +3486,29 @@ fn narrow_round_trip(at: HeldWord, facts: Facts, value: u64) -> bool {
         facts.top[value] <= high || facts.lo[value] >= ~high
     } else {
         facts.top[value] <= mask
+    }
+}
+
+// How many words of values read whole one body keeps track of.
+const FRAME_PARTS: u64 = 64
+
+// Whether `at` is words of the frame at a place known here.
+fn frame_words(at: HeldWord) -> bool {
+    at.root >= SLOT_ROOTS && at.index == PR_NONE
+}
+
+// Records the narrower words `whole` was just read from, so that storing it elsewhere in the
+// frame is known to put the same words there.
+fn note_parts(held: HeldCache, at: HeldWord, whole: u64, mut parts: List[(u64, HeldWord)]) {
+    if at.width < 8 {
+        return
+    }
+    for x in view held.words {
+        if x.width < at.width && covers(at, x) && list.len(parts) < FRAME_PARTS {
+            let mut part = x
+            part.offset = int.wrapping_sub(x.offset, at.offset)
+            list.push(mut parts, (whole, part))
+        }
     }
 }
 
@@ -3540,6 +3579,14 @@ fn kept_within(b: ir.Body, f: PrFlow, to: List[u64], facts: Facts, value: u64, m
     true
 }
 
+// Whether a call makes the bits of an `f32`, which it leaves alone in the word.
+fn makes_f32(b: ir.Body, at: u64, c: ir.CallId) -> bool {
+    match pr_pure_call(b, at, b.calls[int.widen(c.id)]) {
+        14 | 15 | 16 | 17 | 18 | 22 | 23 | 25 => true,
+        _ => false,
+    }
+}
+
 fn follow_word(mut seen: List[u64], x: u64) {
     if !list.contains(seen, x) {
         list.push(mut seen, x)
@@ -3590,6 +3637,7 @@ fn reuse_main_inst(
     mut uses: List[u64],
     mut held: HeldCache,
     mut narrow: Option[HeldWord],
+    mut parts: List[(u64, HeldWord)],
     i: u64,
     t: u64,
     blk_start: u64,
@@ -3761,6 +3809,9 @@ fn reuse_main_inst(
                     found = x.value
                 }
                 if found == PR_NONE {
+                    if frame_words(at) {
+                        note_parts(held, at, result, mut parts)
+                    }
                     hold_cache_noted(mut held, s, at, result, place_of(cur, i), mut notes)
                 }
             }
@@ -3790,6 +3841,27 @@ fn reuse_main_inst(
                     let mut word = x
                     word.value = value
                     narrow = Some(word)
+                    if frame_words(x) {
+                        hold_cache_noted(mut held, s, x, value, place_of(cur, i), mut notes)
+                    }
+                }
+                if x.width >= 8 && frame_words(x) {
+                    for k in 0u64 .. list.len(parts) {
+                        let (whole, part) = parts[k]
+                        if whole == value {
+                            let mut word = part
+                            word.root = x.root
+                            word.offset = int.wrapping_add(x.offset, part.offset)
+                            hold_cache_noted(
+                                mut held,
+                                s,
+                                word,
+                                part.value,
+                                place_of(cur, i),
+                                mut notes,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -4135,6 +4207,8 @@ fn reuse_results(
     let mut exits_changed = false
     let mut renamed = false
     let mut narrow: Option[HeldWord] = None
+    // The words a value read whole out of the frame was made of, each `offset` bytes into it.
+    let mut parts: List[(u64, HeldWord)] = ir.empty_list()
     let mut previous = PR_NONE
     for t in f.order {
         if t != 0 {
@@ -4306,6 +4380,7 @@ fn reuse_results(
                     mut uses,
                     mut held,
                     mut narrow,
+                    mut parts,
                     i,
                     t,
                     blk_start,
@@ -4329,6 +4404,7 @@ fn reuse_results(
                     mut uses,
                     mut held,
                     mut narrow,
+                    mut parts,
                     i,
                     t,
                     blk_start,
@@ -4964,6 +5040,144 @@ fn half_covered(
     out
 }
 
+// The frame slots something may read: all an address handed on reaches, and from a place not
+// known here every slot up from its own.
+fn read_slots(w: ir.Body, s: Sums) -> List[bool] {
+    let Some(info) = view s.aliases else {
+        return []
+    }
+    let mut read = clone(info.slot_escaped)
+    if !list.contains(read, false) {
+        return take read
+    }
+    for i in 0u64 .. list.len(w.insts) {
+        match w.insts[i] {
+            ir.Read(result: r, address: a) => {
+                if let Some(
+                    at,
+                ) = touched(
+                    w,
+                    s,
+                    a,
+                    r,
+                ) && at.root >= SLOT_ROOTS
+                    && within_slot(at)
+                    && at.root - SLOT_ROOTS < list.len(read) {
+                    read[at.root - SLOT_ROOTS] = true
+                } else {
+                    read_up_from(mut read, frame_slot(w, s, a))
+                }
+            }
+            ir.Drop(address: a, ..) => read_up_from(mut read, frame_slot(w, s, a)),
+            ir.Call(call: c) => {
+                let row = view w.calls[int.widen(c.id)]
+                match row.callee {
+                    ir.Closure(a) => read_up_from(mut read, frame_slot(w, s, a)),
+                    ir.Indirect(v) => read_up_from(mut read, value_slot(s, ir.value_name(v))),
+                    ir.Direct(..) | ir.TaskEntry(..) | ir.Runtime(..) | ir.Import(..) => {}
+                }
+                for k in int.widen(row.args.start) .. ir.end(row.args) {
+                    match w.args[k] {
+                        ir.ByValue(v) => read_up_from(mut read, value_slot(s, ir.value_name(v))),
+                        ir.ByAddress(a) => read_up_from(mut read, frame_slot(w, s, a)),
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    take read
+}
+
+// Whether the block of a store puts a word something reads right beside this one, through the
+// same address. Packing writes the two as one vector, which leaving one out would split.
+fn beside_read(
+    w: ir.Body,
+    s: Sums,
+    read: List[bool],
+    t: u64,
+    a: ir.AddressId,
+    at: HeldWord,
+) -> bool {
+    let base = address_value(w, a)
+    if base == PR_NONE || !whole_word(at) {
+        return false
+    }
+    for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+        if let ir.Store(address: x, value: v) = w.insts[i] {
+            if address_value(w, x) != base {
+                continue
+            }
+            if let Some(to) = touched(w, s, x, v) {
+                if whole_word(to)
+                    && (to.root + 1 == at.root || at.root + 1 == to.root)
+                    && !never_read(read, to) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn frame_slot(w: ir.Body, s: Sums, a: ir.AddressId) -> u64 {
+    let slot = address_slot(w, a)
+    if slot != PR_NONE {
+        return slot
+    }
+    let v = address_value(w, a)
+    if v == PR_NONE {
+        PR_NONE
+    } else {
+        value_slot(s, v)
+    }
+}
+
+// The frame slot a value is an address of, taken to be the last for one made since.
+fn value_slot(s: Sums, v: u64) -> u64 {
+    if v < list.len(s.local_base) {
+        s.local_base[v]
+    } else {
+        PR_NONE - 1
+    }
+}
+
+fn read_up_from(mut read: List[bool], slot: u64) {
+    if slot == PR_NONE {
+        return
+    }
+    for k in 0u64 .. list.len(read) {
+        if k <= slot {
+            read[k] = true
+        }
+    }
+}
+
+// Whether a store puts words in the frame that nothing reads.
+fn never_read(read: List[bool], at: HeldWord) -> bool {
+    if at.root < SLOT_ROOTS || at.index != PR_NONE || at.offset >= 8 {
+        return false
+    }
+    let first = at.root - SLOT_ROOTS
+    let past = (at.offset + at.width - 1) / 8
+    if first >= list.len(read) || past > first {
+        return false
+    }
+    for k in first - past .. first + 1 {
+        if read[k] {
+            return false
+        }
+    }
+    true
+}
+
 fn find_covered(
     w: ir.Body,
     f: PrFlow,
@@ -4980,6 +5194,7 @@ fn find_covered(
     let mut covered: List[HeldWord] = []
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
+    let read = read_slots(w, s)
     let mut any = false
     let mut left = list.len(f.order)
     while left > 0 {
@@ -4998,6 +5213,7 @@ fn find_covered(
             let inst = w.insts[i]
             match inst {
                 ir.Store(address: a, value: v) => if let Some(at) = touched(w, s, a, v) {
+                    gone[i] = never_read(read, at) && !beside_read(w, s, read, t, a, at)
                     for x in view covered {
                         if covers(x, at) {
                             gone[i] = true
