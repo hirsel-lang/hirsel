@@ -97,6 +97,9 @@ address. The numbers are in network order, with the high IPv6 half first.
 
 `net.push_ip` appends dotted IPv4 or RFC 5952 IPv6 spelling, including dotted
 mapped IPv6.
+`net.push_addr` appends the canonical IP and decimal port, using `v4:port` for IPv4
+and `[v6]:port` for IPv6. Its output is accepted by `net.parse_addr` and preserves
+IPv4-mapped IPv6 as a mapped `Ip`.
 `net.parse_canonical_ip` also accepts mapped IPv6 in canonical all-hex
 spelling and performs no heap allocation.
 
