@@ -545,23 +545,72 @@ fn launcher_linker(compiler: CompilerSnapshot, staged: ToolchainStaged) -> Bytes
     sha256_vec(parts)
 }
 
+const LAUNCHER_BODIES: String = "launcher-bodies"
+
+fn launcher_bodies_key(linker: Bytes, driver: Bytes, triple: String) -> (Bytes, Bytes) {
+    (
+        sha256_vec(string.as_bytes(LAUNCHER_BODIES)),
+        sha256_vec(native.launcher_bodies_name(linker, driver, triple)),
+    )
+}
+
+/// The pages that `save_launcher_bodies` left for this compiler and target. They only save time,
+/// so one that is gone is left out.
+pub fn load_launcher_bodies(
+    cache: BuildCache,
+    linker: Bytes,
+    driver: Bytes,
+    triple: String,
+) -> List[Bytes] waits {
+    let (scope, key) = launcher_bodies_key(linker, driver, triple)
+    let Ok(Some((take digests, _))) = cache_lookup_quiet(cache, scope, key) else {
+        return []
+    }
+    let mut pages: List[Bytes] = []
+    for i in 0u64 .. list.len(digests) / 32 {
+        let digest = clone(list.slice(digests, 32 * i, 32 * i + 32))
+        if let Some(take page) = load_content(cache, LAUNCHER_BODIES, digest) {
+            list.push(mut pages, take page)
+        }
+    }
+    take pages
+}
+
+pub fn save_launcher_bodies(
+    cache: BuildCache,
+    linker: Bytes,
+    driver: Bytes,
+    triple: String,
+    pages: List[Bytes],
+) -> Result[(), String] waits {
+    let mut digests: Bytes = []
+    for page in pages {
+        list.append(mut digests, store_content(cache, LAUNCHER_BODIES, content(page))?)
+    }
+    let (scope, key) = launcher_bodies_key(linker, driver, triple)
+    let _ = cache_store(cache, scope, key, digests)?
+    Ok(())
+}
+
 // This command carries the compiler that `boot` fixes, so it links the launcher itself.
 fn own_launcher(
     owner: List[(String, Bytes)],
     take raw: Bytes,
     triple: String,
     driver_digest: Bytes,
-) -> Result[Bytes, String] {
+    take pages: List[Bytes],
+) -> Result[(Bytes, List[Bytes]), String] {
     let (take names, take ends) = unit_ends(owner)
-    let object = native.launcher_program(
+    let made = native.launcher_program_from(
         names,
         take raw,
         take ends,
         triple,
         launcher_identity(triple, driver_digest),
+        take pages,
     )
         ?=> |why| "launcher: \(why)"
-    Ok(take object)
+    Ok(take made)
 }
 
 // The same launcher, bound, with its functions and source lines in sections nothing loads.
@@ -599,16 +648,33 @@ fn start_sealed_launcher(
     raw: Bytes,
     raw_sha: Bytes,
     triple: String,
+    bodies: Option[Bytes],
 ) -> Result[u64, String] waits {
-    let mut argv: List[
-        String,
-    ] = ["launcher-builder", clone(triple), launcher_identity(triple, boot.digest)]
+    let mut argv: List[String] = ["launcher-builder"]
+    if let Some(held) = view bodies {
+        list.push(mut argv, "--bodies=\(list.len(held))")
+    }
+    list.push(mut argv, clone(triple))
+    list.push(mut argv, launcher_identity(triple, boot.digest))
     for (name, data) in owner {
         list.push(mut argv, "\(name):\(list.len(data))")
     }
     let mut payload = clone(raw_sha)
     list.append(mut payload, raw)
+    if let Some(held) = view bodies {
+        list.append(mut payload, held)
+    }
     start_sealed(d, mut pool, "launcher", builder, argv, payload)
+}
+
+// A checkout from before `--bodies` has a builder that does not know it.
+fn builder_keeps_bodies(d: Dir) -> Result[bool, String] waits {
+    let source = read_regular_bounded(
+        d,
+        "tools/self-hosting/launcher_builder.hirsel",
+        SOURCE_FILE_LIMIT_BYTES,
+    )?
+    Ok(std.list.find_bytes(source, 0, b"--bodies=") != None)
 }
 
 fn driver_fixpoint(evidence: BootEvidence) -> String {
@@ -1291,10 +1357,21 @@ pub fn serve_stage(
     } else {
         []
     }
+    let mut bodies: Option[List[Bytes]] = None
+    let mut framed = false
     if !launcher_hit {
+        let pages = if fresh || debug_info {
+            []
+        } else {
+            load_launcher_bodies(cache, linker, boot.digest, triple)
+        }
         if let Some(take run) = take builder {
             let image = match finish_component(mut pool, cache, boot.shell, None, take run) {
                 Ok((take image, _, _)) => take image,
+                Error(msg) => return sh_err(1, msg),
+            }
+            framed = match builder_keeps_bodies(d) {
+                Ok(yes) => yes,
                 Error(msg) => return sh_err(1, msg),
             }
             linking = match start_sealed_launcher(
@@ -1306,19 +1383,29 @@ pub fn serve_stage(
                 raw,
                 raw_sha,
                 triple,
+                if framed {
+                    Some(native.framed_pages(pages))
+                } else {
+                    None
+                },
             ) {
                 Ok(run) => Some(run),
                 Error(msg) => return sh_err(1, msg),
             }
         } else {
-            let linked = if debug_info {
-                named_launcher(owner, take raw, launcher_shell, boot.digest)
+            if debug_info {
+                object = match named_launcher(owner, take raw, launcher_shell, boot.digest) {
+                    Ok(take obj) => take obj,
+                    Error(msg) => return sh_err(1, msg),
+                }
             } else {
-                own_launcher(owner, take raw, triple, boot.digest)
-            }
-            object = match linked {
-                Ok(take obj) => take obj,
-                Error(msg) => return sh_err(1, msg),
+                match own_launcher(owner, take raw, triple, boot.digest, take pages) {
+                    Ok((take obj, take left)) => {
+                        object = take obj
+                        bodies = Some(take left)
+                    },
+                    Error(msg) => return sh_err(1, msg),
+                }
             }
         }
     }
@@ -1348,6 +1435,17 @@ pub fn serve_stage(
             Ok(take obj) => take obj,
             Error(msg) => return sh_err(1, msg),
         }
+        if framed {
+            let mut parts = match native.unframed_pages(object) {
+                Some(take framed_parts) => take framed_parts,
+                None => return sh_err(1, "the launcher builder returned a damaged reply"),
+            }
+            if list.is_empty(parts) {
+                return sh_err(1, "the launcher builder returned no object")
+            }
+            object = list.remove(mut parts, 0)
+            bodies = Some(take parts)
+        }
     }
     let launcher_elf = if object_only || debug_info {
         clone(object)
@@ -1374,6 +1472,11 @@ pub fn serve_stage(
             msg,
         ) = store_built(cache, "launcher", (clone(l_scope), clone(l_key)), held, object) {
             return sh_err(1, msg)
+        }
+        if let Some(pages) = view bodies {
+            if let Error(msg) = save_launcher_bodies(cache, linker, boot.digest, triple, pages) {
+                return sh_err(1, msg)
+            }
         }
     }
     if cross {
