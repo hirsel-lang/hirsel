@@ -572,6 +572,149 @@ fn an_edit_beside_refusals_checks_only_what_it_touched() -> Result[(), ()] {
     Ok(())
 }
 
+// A constant `BROKEN` with `initializer`, beside a generic API whose header asks for a copy and
+// bodies that read the constant.
+fn session_constants(initializer: String, body: String) -> String {
+    "/// The most that fits.\npub const BROKEN: u64 = \(initializer)\npub type Held[T] { item: T }\npkg const NEXT: Option[u64] = Some(BROKEN)\npub fn hold(c: u64) -> Held[u64] { Held(item: c) }\n/// Whether both are one.\npub fn same[T: key](a: T, b: T) -> bool { a == b }\npub fn reads() -> bool { same(Some(BROKEN), NEXT) }\nfn share(n: u64) -> u64 { 10u64 / n }\nfn spin(n: u64) -> u64 { let mut i = 0u64; while i < n * 1000000000000u64 { i += 1u64 }; i }\nfn edited() -> u64 { \(body) }\n"
+}
+
+fn session_constant_files(initializer: String, body: String) -> SessionFiles {
+    [
+        (
+            clone(diagnostics.ROOT_MEMBER),
+            "hirsel.hdata",
+            "pkg_v1.Package(name: \"local/app\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n",
+        ),
+        (clone(diagnostics.ROOT_MEMBER), "main.hirsel", session_constants(initializer, body)),
+    ]
+}
+
+fn session_facts(p: workspace.Provider, files: SessionFiles) -> List[String] {
+    let mut facts: List[String] = []
+    for line in session_answers(p, files) {
+        if !string.starts_with(line, "diagnostic ") {
+            list.push(mut facts, clone(line))
+        }
+    }
+    facts
+}
+
+fn session_refusals(p: workspace.Provider) -> u64 {
+    let mut n = 0u64
+    for member in workspace.diagnostics(p).members {
+        n += list.len(member.diagnostics.rows)
+    }
+    n
+}
+
+fn session_hover_text(p: workspace.Provider, files: SessionFiles, name: String) -> String {
+    let at = d0_find_offset(string.as_bytes(files[1].2), name)
+    match workspace.hover_at(p, "/ws", "/ws/main.hirsel", at) {
+        Some(
+            h,
+        ) => "\(option.unwrap_or(clone(h.signature), "-"))|\(option.unwrap_or(clone(h.doc), "-"))",
+        None => fail("no hover on \(name)"),
+    }
+}
+
+fn session_expect_declared(p: workspace.Provider, files: SessionFiles) {
+    assert(
+        session_hover_text(p, files, "BROKEN: u64") == "pub const BROKEN: u64|The most that fits.",
+    )
+    assert(session_hover_text(p, files, "NEXT) }") == "pkg const NEXT: Option[u64]|-")
+    assert(
+        session_hover_text(p, files, "same[T")
+            == "pub fn same[T: key](a: T, b: T) -> bool|Whether both are one.",
+    )
+}
+
+// Checks the one-member program `files` after an edit to it, and counts the check's work anew.
+fn session_check_to(
+    mut p: workspace.Provider,
+    files: SessionFiles,
+    depth: analysis.workspace.Depth,
+) waits {
+    let mut session = option.unwrap(map.remove(mut p.sessions, diagnostics.ROOT_MEMBER))
+    session.stats = hcompiler.compile_stats.check_stats(true)
+    map.insert(mut p.sessions, clone(diagnostics.ROOT_MEMBER), take session)
+    workspace.apply(mut p, session_edits(files, files))
+    let mut r = protocol.reader()
+    assert(
+        server.check_candidate(
+            mut p,
+            mut r,
+            server.Never,
+            depth,
+            scoped fn(mut stream: protocol.StreamReader) waits {},
+        )
+            == Finished,
+    )
+}
+
+// What an editor shows at a declaration or a use comes from declarations, so a constant whose
+// initializer fails, or runs a refused body, leaves every answer as it is beside one with a value.
+@test
+fn a_constant_without_a_value_leaves_every_hover_in_place() -> Result[(), ()] {
+    let files = session_constant_files("share(0u64)", "1u64")
+    let sound = session_constant_files("share(2u64)", "1u64")
+    let (p, q) = (session_open(files), session_open(sound))
+    assert(session_refusals(p) == 1 && session_refusals(q) == 0)
+    assert(session_facts(p, files) == session_facts(q, sound))
+    session_expect_declared(p, files)
+    let refused = session_constant_files("edited()", "missing")
+    let held = session_open(refused)
+    assert(session_refusals(held) != 0)
+    session_expect_declared(held, refused)
+    Ok(())
+}
+
+// A check of declarations runs no initializer: one that divides by zero is refused by the complete
+// check alone. After an edit of one body it checks that body, and one not accepted yet for it read a
+// refused constant, from the headers it has. The complete check then only runs what was left.
+@test
+fn a_check_of_declarations_runs_no_initializer_and_keeps_headers() -> Result[(), ()] waits {
+    for (initializer, refused) in [("share(2u64)", 0u64), ("share(0u64)", 1u64)] {
+        let files = session_constant_files(initializer, "2u64")
+        let mut p = session_open(session_constant_files(initializer, "1u64"))
+        assert(session_refusals(p) == refused)
+        for (
+            depth,
+            refusals,
+            checked,
+        ) in [
+            (analysis.workspace.Declarations, 0u64, 1u64 + refused),
+            (analysis.workspace.Complete, refused, 0u64),
+            (analysis.workspace.Declarations, 0u64, 0u64),
+        ] {
+            session_check_to(mut p, files, depth)
+            assert(session_refusals(p) == refusals)
+            assert(workspace.last_work_stats(p).0 == checked)
+            session_expect_declared(p, files)
+            let (_, made) = option.unwrap(workspace.current_check(p.cached[0]))
+            let mut handed = false
+            for part in made.stats.sections.done {
+                handed = handed || part.name == "headers_saved"
+                assert(
+                    !string.starts_with(part.name, "headers_anew_")
+                        && !string.starts_with(part.name, "headers_again_")
+                        && part.name != "read_again_templates",
+                    part.name,
+                )
+            }
+            assert(handed, "headers were worked out again")
+        }
+        let sound = session_constant_files("share(2u64)", "2u64")
+        assert(session_facts(p, files) == session_facts(session_open(sound), sound))
+    }
+    // Run, this one uses up its steps and is refused.
+    let costly = session_constant_files("spin(9u64)", "1u64")
+    let mut p = session_open(session_constant_files("spin(0u64)", "1u64"))
+    session_check_to(mut p, costly, analysis.workspace.Declarations)
+    assert(session_refusals(p) == 0)
+    session_expect_declared(p, costly)
+    Ok(())
+}
+
 // A flow stage is judged by the body of the function it names, which that function's signature
 // does not show.
 @test

@@ -176,7 +176,9 @@ fn publish_all(
     Ok(true)
 }
 
-pub type Refresh: key = Overlay | Saved | Reload
+// `Declared` is an `Overlay` that checks declarations alone and publishes nothing. The edits stay
+// dirty for the complete check.
+pub type Refresh: key = Overlay | Declared | Saved | Reload
 
 fn same_saved_inputs(a: workspace.Provider, b: workspace.Provider) -> bool {
     if a.root_manifest != b.root_manifest
@@ -302,6 +304,13 @@ pub fn sync(
         return Ok(false)
     }
     st.projects = replace(mut c.projects, [])
+    if refresh == Declared {
+        for take p in closed {
+            list.push(mut st.projects, take p)
+        }
+        st.declared = Some(st.generation)
+        return Ok(false)
+    }
     st.configs = take configs
     st.dirty = []
     publish_all(out, mut sent, input, mut r, mut st)
@@ -336,8 +345,8 @@ fn previous(take c: Candidates) -> List[Project] {
     take kept
 }
 
-// Checks the changed projects and every open configuration, or returns None when a newer edit
-// arrives first.
+// Checks the changed projects and every open configuration, or returns None when what stops the
+// check arrives first.
 fn check_projects(
     root: Option[Dir],
     input: Option[Stdin],
@@ -347,13 +356,24 @@ fn check_projects(
     changed: Map[String, String],
     mut c: Candidates,
 ) -> Option[List[config.CachedConfig]] waits {
-    let interruptible = !list.is_empty(st.dirty)
+    let stop = if list.is_empty(st.dirty) || refresh == Declared {
+        Never
+    } else if refresh == Overlay && st.declared != Some(st.generation) {
+        ChangeOrHover
+    } else {
+        Change
+    }
+    let depth = if refresh == Declared {
+        analysis.workspace.Declarations
+    } else {
+        analysis.workspace.Complete
+    }
     for i in 0u64 .. list.len(c.projects) {
-        if interruptible && superseded(input, mut r) {
+        if stopped(stop, input, mut r) {
             return None
         }
         // An edit alone does not make a project fit the limit it was refused at.
-        let mut reopen = refresh != Overlay
+        let mut reopen = refresh != Overlay && refresh != Declared
             || !project_opened(c.projects[i]) && !project_over_limit(c.projects[i])
         let mut edits: List[compiler.WorkspaceEdit] = []
         if !reopen && project_opened(c.projects[i]) {
@@ -399,17 +419,27 @@ fn check_projects(
                     c.back[i] = Replaced(take old)
                 }
             }
-        } else if !list.is_empty(edits) {
+        }
+        // A check of declarations alone leaves the rest to the next complete one.
+        let edited = !reopen
+            && project_opened(c.projects[i])
+            && (
+                !list.is_empty(edits)
+                    || depth == analysis.workspace.Complete
+                        && c.projects[i].prov.depth != analysis.workspace.Complete
+            )
+        if edited {
             c.back[i] = Edited(workspace.keep_revision(c.projects[i].prov))
             workspace.apply(mut c.projects[i].prov, edits)
         }
-        if project_opened(c.projects[i]) && (reopen || !list.is_empty(edits)) {
+        if project_opened(c.projects[i]) && (reopen || edited) {
             let mut last = false
             loop {
                 match check_candidate(
                     mut c.projects[i].prov,
                     mut r,
-                    interruptible,
+                    stop,
+                    depth,
                     scoped fn(mut stream: protocol.StreamReader) waits {
                         let _ = poll_input(input, mut stream)
                     },
@@ -451,12 +481,15 @@ fn check_projects(
         }
     }
     let mut next_configs: List[config.CachedConfig] = []
+    if refresh == Declared {
+        return Some(next_configs)
+    }
     for di in 0u64 .. list.len(st.docs) {
         let doc = view st.docs[di]
         if !config.is_config(doc.path) || !owns(st, doc.path) {
             continue
         }
-        if interruptible && superseded(input, mut r) {
+        if stopped(stop, input, mut r) {
             return None
         }
         let prior = if has_string(st.dirty, doc.path) {
@@ -472,7 +505,7 @@ fn check_projects(
                     continue
                 }
                 config.prepare_hooks(mut st.schemas, list.slice(st.docs, di, di + 1))
-                if interruptible && superseded(input, mut r) {
+                if stopped(stop, input, mut r) {
                     return None
                 }
                 config.check_builtin(
@@ -507,7 +540,7 @@ fn check_projects(
                                     continue
                                 }
                             }
-                            if interruptible && superseded(input, mut r) {
+                            if stopped(stop, input, mut r) {
                                 return None
                             }
                             config.check_registered(
@@ -530,7 +563,7 @@ fn check_projects(
         }
         list.push(mut next_configs, take cfg)
     }
-    if interruptible && superseded(input, mut r) {
+    if stopped(stop, input, mut r) {
         return None
     }
     for i in 0u64 .. list.len(c.projects) {
@@ -570,6 +603,43 @@ fn superseded(input: Option[Stdin], mut r: protocol.StreamReader) -> bool waits 
     protocol.change_next(r)
 }
 
+/// What ends a check before it has results.
+pub type Stop: key = Never | Change | ChangeOrHover
+
+fn stop_next(stop: Stop, r: protocol.StreamReader) -> bool {
+    stop != Never && protocol.change_next(r) || stop == ChangeOrHover && protocol.hover_next(r)
+}
+
+fn stopped(stop: Stop, input: Option[Stdin], mut r: protocol.StreamReader) -> bool waits {
+    if stop == Never {
+        return false
+    }
+    let _ = poll_input(input, mut r)
+    stop_next(stop, r)
+}
+
+// Brings the dirty projects up to date and returns whether that was published. A hover that waits
+// is answered from declarations before any initializer runs.
+fn settle(
+    root: Option[Dir],
+    out: Option[Stdout],
+    mut sent: List[String],
+    input: Option[Stdin],
+    mut r: protocol.StreamReader,
+    mut st: State,
+) -> Result[bool, WriteError] waits {
+    if superseded(input, mut r) {
+        return Ok(false)
+    }
+    if protocol.hover_next(r) {
+        if st.declared == Some(st.generation) {
+            return Ok(false)
+        }
+        return sync(root, out, mut sent, input, mut r, mut st, Declared)
+    }
+    sync(root, out, mut sent, input, mut r, mut st, Overlay)
+}
+
 fn defer_publication(input: Option[Stdin], mut r: protocol.StreamReader) -> bool waits {
     let _ = poll_input(input, mut r)
     protocol.defer_publication(r)
@@ -584,7 +654,7 @@ fn cramped() -> bool {
     }
 }
 
-/// How a check ended: with results, stopped by a newer edit, or refused memory. A refused check
+/// How a check ended: with results, stopped as its `Stop` says, or refused memory. A refused check
 /// leaves its candidate empty.
 pub type CheckEnd: key = Finished | Interrupted | OutOfMemory
 
@@ -634,20 +704,21 @@ fn run_stage(mut candidate: workspace.Provider, mut job: workspace.Check) -> Opt
 pub fn check_candidate(
     mut candidate: workspace.Provider,
     mut r: protocol.StreamReader,
-    interruptible: bool,
+    stop: Stop,
+    depth: analysis.workspace.Depth,
     poll: scoped fn(mut protocol.StreamReader) waits,
 ) -> CheckEnd waits {
-    if interruptible {
+    if stop != Never {
         poll(mut r)
-        if protocol.change_next(r) {
+        if stop_next(stop, r) {
             return Interrupted
         }
     }
-    let mut job = workspace.begin(mut candidate)
+    let mut job = workspace.begin(mut candidate, depth)
     loop {
-        if interruptible {
+        if stop != Never {
             poll(mut r)
-            if protocol.change_next(r) {
+            if stop_next(stop, r) {
                 return Interrupted
             }
         }
