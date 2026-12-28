@@ -30,7 +30,10 @@ static Word admit(void) {
     static const uint8_t member[32] = {4}, signature[32] = {5};
     uint8_t key[32];
     Word handle = 0;
-    assert(!hirsel_core_pool_admit(pool, frame.raw, frame.size, frame.digest, key) && !memcmp(key, frame.key, 32));
+    long rc = hirsel_core_pool_admit(pool, frame.raw, frame.size, frame.digest, key);
+    if (rc) fprintf(stderr, "pool admission returned %ld with %u pins held\n", rc, held);
+    assert(!rc);
+    assert(!memcmp(key, frame.key, 32));
     assert(!hirsel_core_code_load(pool, key, member, signature, 0, &handle, NULL, NULL) && handle);
     Word entry = handle + *(Word *)handle;
     hirsel_core_code_drop(handle);

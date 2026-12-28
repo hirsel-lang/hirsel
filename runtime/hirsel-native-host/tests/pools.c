@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "hirsel_rt.h"
+#include "pool_rows.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -100,11 +101,15 @@ int main(void) {
     assert(hirsel_core_os_replay(&os,NULL,NULL,root,"loader.htb",1,"test",tape_pin,tape_pin,NULL,NULL)==2 && runs==1);
     requirements[1].index = 2;
     assert(hirsel_core_os_run(&os,NULL,root) == 103 && runs == 1);
-    for (unsigned i=0;i<541;++i) {
+    for (unsigned i=0;i<=ROW_COUNT+1;++i) {
         Address a = __hirsel_pool_address(i,123);
-        if (i==90) assert(a.present && a.value==123);
-        if (i==4 || i==91 || i==99 || i==111 || i==539) assert(!a.present && !a.value);
-        if (i==5 || i==34 || i==527) assert(a.present && a.value);
+        if (i==row_hirsel_core_data_decode) assert(a.present && a.value==123);
+        if (i==row_hirsel_core_adopt_bindings || i==row_hirsel_core_describe_emit ||
+            i==row_hirsel_core_exec_narrow || i==row_hirsel_core_foreign_cleanup || i>=ROW_COUNT)
+            assert(!a.present && !a.value);
+        if (i==row_hirsel_core_alloc || i==row_hirsel_core_check_cancel ||
+            i==row_hirsel_core_xxh3_short || i==row_roundf)
+            assert(a.present && a.value);
     }
     Frame frames[3];
 #ifdef __aarch64__
@@ -127,8 +132,11 @@ int main(void) {
     admission_bounds(&frames[1]);
     Word first = load(frames);
     Word desc = ((Word *)first)[1];
-    Word *slots = (Word *)(desc-4312);
-    assert(slots[90] == (Word)hirsel_core_data_decode && slots[527] == (Word)hirsel_core_xxh3_short);
+    Word *slots = (Word *)(desc - ROW_COUNT * sizeof(Word));
+    assert(slots[row_hirsel_core_alloc] == (Word)hirsel_core_alloc);
+    assert(slots[row_hirsel_core_check_cancel] == (Word)hirsel_core_check_cancel);
+    assert(slots[row_hirsel_core_data_decode] == (Word)hirsel_core_data_decode);
+    assert(slots[row_hirsel_core_xxh3_short] == (Word)hirsel_core_xxh3_short);
     assert(hirsel_core_code_activate(wrong,0,first,&version)==1 && !version);
     assert(!hirsel_core_code_activate(slot,0,first,&version) && version==1);
     hirsel_core_code_drop(first);
