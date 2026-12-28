@@ -389,6 +389,7 @@ fn guard_write_flag(
     for k in 0u64 .. list.len(dg.binding_slots) {
         if dg.binding_slots[k] == slot {
             now.marks[now.at.bindings + k] = write_halves(now.marks[now.at.bindings + k], halves)
+            now.marks[now.at.asides + k] = write_halves(now.marks[now.at.asides + k], halves)
         }
     }
     for ri in 0u64 .. list.len(dg.reads) {
@@ -443,6 +444,110 @@ fn mark_place(dg: DropGuards, mut now: Flow, q: u64, dropping: bool, strong: boo
             value | old
         }
     }
+    for base in ids_at(dg.bindings, q) {
+        for k in base .. base + list.len(ids_at(dg.pairs, q)) {
+            let old = now.marks[now.at.asides + k]
+            let value = if dropping {
+                guard_dropped(old, true)
+            } else {
+                guard_begun(old)
+            }
+            now.marks[now.at.asides + k] = if strong {
+                value
+            } else {
+                value | old
+            }
+        }
+    }
+}
+
+// What a guard says once what a call may have kept counts as dropped.
+fn settled_guard(g: u8) -> u8 {
+    (g | ((g & UNDECIDED) >> 2)) & 15
+}
+
+// Whether `u` follows the same pointer as `t`, and means `q` wherever `t` does.
+fn follows_too(n: DropNames, q: u64, t: u64, u: u64) -> bool {
+    if t == u {
+        return true
+    }
+    if drop_root(n.words, n.tracked[t]) != drop_root(n.words, n.tracked[u]) {
+        return false
+    }
+    for k in 0u64 .. list.len(ids_at(n.expanded, t)) {
+        if overlaps(n.words, ids_at(n.expanded, t)[k], n.tracked[q])
+            && !overlaps(n.words, ids_at(n.expanded, u)[k], n.tracked[q]) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether a write through `t` writes all of `q` wherever `t` means it.
+fn writes_all(dg: DropGuards, now: Flow, q: u64, t: u64) -> bool {
+    let n = view dg.names
+    let node = n.tracked[q]
+    if !storage_path(n.words, node) || (now.marks[now.at.derived + q] & STRANDED) != 0 {
+        return false
+    }
+    for x in ids_at(n.expanded, t) {
+        if overlaps(n.words, x, node)
+            && (!exact_name(n.words, x) || !drop_path_under(n.words, x, node)) {
+            return false
+        }
+    }
+    true
+}
+
+// A write through a joined pointer starts again the one place that the pointer means. Each
+// place it may mean is then live, or as it was where the pointer means another. A case set
+// through the pointer leaves the parts inside empty.
+fn begin_meant(
+    dg: DropGuards,
+    mut now: Flow,
+    node: u64,
+    fresh: List[u64],
+    emptied: bool,
+    mut spent: u64,
+) -> Result[(), AdmissionError] {
+    let n = view dg.names
+    let DropJoin(_) = drop_root(n.words, node) else {
+        return Ok(())
+    }
+    for t in fresh {
+        for x in ids_at(n.expanded, t) {
+            for q in ids_at(n.below, x) {
+                let Some(base) = binding(dg, q, t) else {
+                    continue
+                }
+                if !writes_all(dg, now, q, t) {
+                    continue
+                }
+                for i in 0u64 .. list.len(ids_at(dg.pairs, q)) {
+                    let p = now.at.guards + ids_at(dg.pairs, q)[i]
+                    let g = now.marks[p]
+                    now.marks[
+                        p
+                    ] = (now.marks[now.at.asides + base + i] & settled_guard(g))
+                        | (guard_begun(g) & 3)
+                }
+                for j in 0u64 .. list.len(ids_at(n.shadow, q)) {
+                    if follows_too(n, q, t, ids_at(n.shadow, q)[j]) {
+                        continue
+                    }
+                    let other = now.at.asides + ids_at(dg.bindings, q)[j]
+                    for k in other .. other + list.len(ids_at(dg.pairs, q)) {
+                        now.marks[k] = now.marks[k] | guard_begun(now.marks[k])
+                    }
+                }
+                if emptied && (n.tracked[t] != node || n.tracked[q] != x) {
+                    now.marks[now.at.derived + q] = now.marks[now.at.derived + q] | EMPTIED
+                }
+                end_routed(dg, mut now, q, t, mut spent)?
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reset_place(dg: DropGuards, mut now: Flow, q: u64, dead: bool) {
@@ -500,6 +605,13 @@ fn masked_binding(dg: DropGuards, now: Flow, k: u64, flag: Option[u32], mask: u8
     now.marks[now.at.bindings + k]
 }
 
+fn masked_aside(dg: DropGuards, now: Flow, k: u64, flag: Option[u32], mask: u8) -> u8 {
+    if let Some(f) = flag && dg.binding_slots[k] == OnFlag(f) {
+        return now.marks[now.at.asides + k] & mask
+    }
+    now.marks[now.at.asides + k]
+}
+
 fn binding_halves(s: u8) -> u8 {
     (s | (s >> 2)) & 3
 }
@@ -523,6 +635,7 @@ fn transfer_places(
         for k in 0u64 .. list.len(dg.binding_slots) {
             if dg.binding_slots[k] == OnFlag(f) {
                 next.marks[next.at.bindings + k] = now.marks[now.at.bindings + k] & mask
+                next.marks[next.at.asides + k] = now.marks[now.at.asides + k] & mask
             }
         }
         links_with_flag(dg, mut next, int.widen(f), int.widen(mask & 3), false, mut spent)?
@@ -538,6 +651,11 @@ fn transfer_places(
             list.push(mut bound, move.target)
         }
         end_links(dg, mut next, bound, mut spent)?
+    }
+    if !list.is_empty(next.routed) {
+        for m in 0u64 .. moves_on(n, edge) {
+            unroute(n, mut next, n.transfers[edge][m].target)
+        }
     }
     for m in 0u64 .. moves_on(n, edge) {
         let move = view n.transfers[edge][m]
@@ -613,10 +731,18 @@ fn transfer_places(
             }
             for i in 0u64 .. list.len(ids_at(dg.pairs, q)) {
                 let halves = binding_halves(masked_binding(dg, now, base + i, flag, mask))
+                let whole = settled_guard(masked(dg, now, ids_at(dg.pairs, q)[i], flag, mask))
                 let mut v = 0u8
+                let mut aside = if list.is_empty(move.sources) {
+                    whole
+                } else {
+                    0u8
+                }
                 for x in move.sources {
                     let mut source: Option[u64] = None
                     let mut under = overlaps(n.words, x, n.tracked[q])
+                    // Where the pointer gets this very place, it means no other.
+                    let meant = under && exact_name(n.words, x) && storage_path(n.words, x)
                     if let DropJoin(_) = drop_root(n.words, x) {
                         for u in ids_at(n.shadow, q) {
                             if n.tracked[u] == x {
@@ -630,7 +756,11 @@ fn transfer_places(
                     }
                     if let Some(src) = source {
                         v = v | masked_binding(dg, now, src + i, flag, mask)
+                        aside = aside | masked_aside(dg, now, src + i, flag, mask)
                     } else {
+                        if !meant {
+                            aside = aside | whole
+                        }
                         v = v
                             | if under {
                                 halves << 2
@@ -639,6 +769,7 @@ fn transfer_places(
                             }
                     }
                 }
+                next.marks[next.at.asides + base + i] = aside
                 next.marks[next.at.bindings + base + i] = if v == 0 {
                     halves
                 } else {
@@ -698,6 +829,23 @@ fn bound_drop(dg: DropGuards, now: Flow, q: u64, base: u64, i: u64) -> u8 {
         & 12
 }
 
+// A drop through one pointer is a drop also where another pointer means another place.
+fn aside_drop(dg: DropGuards, mut now: Flow, q: u64, via: Option[u64], bound: u64) {
+    let n = view dg.names
+    for j in 0u64 .. list.len(ids_at(n.shadow, q)) {
+        if let Some(t) = via && follows_too(n, q, t, ids_at(n.shadow, q)[j]) {
+            continue
+        }
+        let base = ids_at(dg.bindings, q)[j]
+        for i in 0u64 .. list.len(ids_at(dg.pairs, q)) {
+            let old = now.marks[now.at.asides + base + i]
+            now.marks[
+                now.at.asides + base + i
+            ] = old | (guard_dropped(old, true) & now.marks[now.at.bindings + bound + i] & 12)
+        }
+    }
+}
+
 fn drop_under(dg: DropGuards, mut now: Flow, q: u64, via: Option[u64], strong: bool) {
     let mut bound: Option[u64] = None
     if let Some(t) = via {
@@ -711,6 +859,7 @@ fn drop_under(dg: DropGuards, mut now: Flow, q: u64, via: Option[u64], strong: b
             any = any || bits != 0
             now.marks[now.at.guards + p] = now.marks[now.at.guards + p] | bits
         }
+        aside_drop(dg, mut now, q, via, base)
     } else {
         mark_place(dg, mut now, q, true, strong)
         any = true
@@ -838,7 +987,8 @@ fn hand_down(dg: DropGuards, mut now: Flow, from: u64, to: u64) {
     if !may_drop(dg, now, from) {
         return
     }
-    for p in ids_at(dg.pairs, to) {
+    for i in 0u64 .. list.len(ids_at(dg.pairs, to)) {
+        let p = ids_at(dg.pairs, to)[i]
         let mut bits = guard_dropped(now.marks[now.at.guards + p], true)
         for s in ids_at(dg.pairs, from) {
             if (now.marks[now.at.guards + s] & UNDECIDED) != 0 {
@@ -851,6 +1001,12 @@ fn hand_down(dg: DropGuards, mut now: Flow, from: u64, to: u64) {
             }
         }
         now.marks[now.at.guards + p] = now.marks[now.at.guards + p] | bits
+        for base in ids_at(dg.bindings, to) {
+            let old = now.marks[now.at.asides + base + i]
+            now.marks[
+                now.at.asides + base + i
+            ] = old | (guard_dropped(old, true) & settled_guard(bits))
+        }
     }
 }
 

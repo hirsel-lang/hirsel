@@ -1,0 +1,633 @@
+// Small programs over places that own values and pointers that may mean one of several places.
+// `pj_encode` writes one as Core IR. `pj_run` runs it along every path and says what goes
+// wrong, by what each real place holds. It knows nothing of the checker's names, marks or
+// links.
+//
+// Every place but the whole is a `Load { x: Opt, y: Opt }`, so it has two leaves. The whole is
+// a record of three loads, or a variant with a load in each of two cases.
+
+type PjBase: key + plain =
+    PjWhole
+    // A load inside the whole.
+    | PjPart(u8)
+    // A load in a slot of its own.
+    | PjSpot(u8)
+    // The load that a pointer means.
+    | PjThrough(u8)
+
+type PjAt: key + plain {
+    base: PjBase,
+    leaf: Option[u8],
+}
+
+type PjOp: key + plain =
+    PjPoint(u8, PjAt)
+    // Something new is put there.
+    | PjFill(PjAt)
+    // A leaf is set to the case that owns nothing.
+    | PjEmpty(PjAt)
+    | PjMove(from: PjAt, to: PjAt)
+    // Both places hold the one value afterwards.
+    | PjShare(from: PjAt, to: PjAt)
+    | PjDrop(PjAt)
+    | PjLook(PjAt)
+    // A pointer to the place is kept, looked through, and given up.
+    | PjLend(PjAt)
+    // Whether the pointer is to a leaf.
+    | PjLookLent(bool)
+    | PjEndLent
+    | PjFlag(bool)
+
+type PjEdge {
+    to: u8,
+    args: Bytes,
+}
+
+type PjTerm =
+    PjGo(PjEdge)
+    // Either way, by what a call answers.
+    | PjCoin(PjEdge, PjEdge)
+    // By the flag.
+    | PjWhen(PjEdge, PjEdge)
+    // By the whole's case: none, the first, the second.
+    | PjCase(PjEdge, PjEdge, PjEdge)
+    | PjEnd
+
+type PjBlock {
+    params: Bytes,
+    ops: List[PjOp],
+    term: PjTerm,
+}
+
+type PjProgram {
+    // The whole is a variant.
+    cased: bool,
+    blocks: List[PjBlock],
+}
+
+const PJ_PARTS: u64 = 3
+
+const PJ_SPOTS: u64 = 3
+
+fn pj_at(base: PjBase) -> PjAt {
+    PjAt(base: base, leaf: None)
+}
+
+fn pj_leaf(base: PjBase, leaf: u8) -> PjAt {
+    PjAt(base: base, leaf: Some(leaf))
+}
+
+fn pj_to(to: u8, args: Bytes) -> PjEdge {
+    PjEdge(to: to, args: clone(args))
+}
+
+// The blocks that the first one leads to, numbered as a walk down the first way reaches them.
+fn pj_reachable(take blocks: List[PjBlock]) -> List[PjBlock] {
+    let mut names = filled(list.len(blocks), 255)
+    let mut order: List[u64] = []
+    let mut pending: List[u64] = [0]
+    while let Some(i) = list.pop(mut pending) {
+        if names[i] != 255 {
+            continue
+        }
+        names[i] = int.narrow(list.len(order))
+        list.push(mut order, i)
+        let edges = pj_edges(blocks[i].term)
+        for k in 0u64 .. list.len(edges) {
+            list.push(mut pending, int.widen(edges[list.len(edges) - 1 - k].to))
+        }
+    }
+    let mut out: List[PjBlock] = []
+    for i in order {
+        let term = match view blocks[i].term {
+            PjGo(a) => PjGo(pj_named(a, names)),
+            PjCoin(a, b) => PjCoin(pj_named(a, names), pj_named(b, names)),
+            PjWhen(a, b) => PjWhen(pj_named(a, names), pj_named(b, names)),
+            PjCase(a, b, c) => PjCase(pj_named(a, names), pj_named(b, names), pj_named(c, names)),
+            PjEnd => PjEnd,
+        }
+        list.push(
+            mut out,
+            PjBlock(params: clone(blocks[i].params), ops: clone(blocks[i].ops), term: take term),
+        )
+    }
+    out
+}
+
+fn pj_named(e: PjEdge, names: Bytes) -> PjEdge {
+    pj_to(names[int.widen(e.to)], e.args)
+}
+
+fn pj_edges(term: PjTerm) -> List[PjEdge] {
+    match term {
+        PjGo(a) => [clone(a)],
+        PjCoin(a, b) | PjWhen(a, b) => [clone(a), clone(b)],
+        PjCase(a, b, c) => [clone(b), clone(c), clone(a)],
+        PjEnd => [],
+    }
+}
+
+// What a run finds. A value written over while it is live and held nowhere else is lost.
+type PjVerdict: plain + key {
+    wrong: bool,
+    lost: bool,
+}
+
+type PjState {
+    // By leaf, the value it holds, or zero.
+    holds: List[u64],
+    // By value: gone, live, or live and owning nothing.
+    values: Bytes,
+    case: u8,
+    pointers: List[u64],
+    // The leaves a kept pointer is to.
+    lent: List[u64],
+    flag: bool,
+}
+
+// The ways taken so far, each with how many there are.
+type PjWay {
+    taken: List[(u64, u64)],
+    at: u64,
+}
+
+fn pj_choose(mut way: PjWay, n: u64) -> u64 {
+    if way.at == list.len(way.taken) {
+        list.push(mut way.taken, (0, n))
+    }
+    let (pick, _) = way.taken[way.at]
+    way.at += 1
+    pick
+}
+
+fn pj_next(mut way: PjWay) -> bool {
+    way.at = 0
+    while let Some((pick, n)) = list.pop(mut way.taken) {
+        if pick + 1 < n {
+            list.push(mut way.taken, (pick + 1, n))
+            return true
+        }
+    }
+    false
+}
+
+fn pj_leaves(unit: u64, leaf: Option[u8]) -> List[u64] {
+    match leaf {
+        Some(k) => [unit * 2 + int.widen(k)],
+        None => [unit * 2, unit * 2 + 1],
+    }
+}
+
+fn pj_reached(p: PjProgram, s: PjState, at: PjAt) -> List[u64] {
+    match at.base {
+        PjWhole => if !p.cased {
+            [0, 1, 2, 3, 4, 5]
+        } else if s.case == 0 {
+            []
+        } else {
+            pj_leaves(int.widen(s.case) - 1, None)
+        },
+        PjPart(k) => pj_leaves(int.widen(k), at.leaf),
+        PjSpot(k) => pj_leaves(PJ_PARTS + int.widen(k), at.leaf),
+        PjThrough(v) => pj_leaves(s.pointers[int.widen(v)], at.leaf),
+    }
+}
+
+fn pj_put(mut s: PjState, leaf: u64, value: u64, mut out: PjVerdict) {
+    let old = s.holds[leaf]
+    s.holds[leaf] = value
+    if old == 0 || s.values[old] != 1 {
+        return
+    }
+    for held in s.holds {
+        if held == old {
+            return
+        }
+    }
+    out.lost = true
+}
+
+fn pj_new(mut s: PjState, kind: u8) -> u64 {
+    list.push(mut s.values, kind)
+    list.len(s.values) - 1
+}
+
+fn pj_live(s: PjState, leaf: u64) -> bool {
+    s.holds[leaf] != 0 && s.values[s.holds[leaf]] != 0
+}
+
+fn pj_step(p: PjProgram, op: PjOp, mut s: PjState, mut way: PjWay, mut out: PjVerdict) {
+    match op {
+        PjPoint(v, at) => {
+            s.pointers[int.widen(v)] = match at.base {
+                PjPart(k) => int.widen(k),
+                PjSpot(k) => PJ_PARTS + int.widen(k),
+                PjThrough(w) => s.pointers[int.widen(w)],
+                PjWhole => 0,
+            }
+        },
+        PjFill(at) => {
+            if at.base == PjWhole && p.cased {
+                s.case = int.truncate(pj_choose(mut way, 3))
+            }
+            for leaf in pj_reached(p, s, at) {
+                let value = pj_new(mut s, 1)
+                pj_put(mut s, leaf, value, mut out)
+            }
+        },
+        PjEmpty(at) => for leaf in pj_reached(p, s, at) {
+            let value = pj_new(mut s, 2)
+            pj_put(mut s, leaf, value, mut out)
+        },
+        PjMove(from: from, to: to) | PjShare(from: from, to: to) => {
+            let sources = pj_reached(p, s, from)
+            let targets = pj_reached(p, s, to)
+            for i in 0u64 .. list.len(sources) {
+                if !pj_live(s, sources[i]) {
+                    out.wrong = true
+                    return
+                }
+                let value = s.holds[sources[i]]
+                if let PjMove(..) = op {
+                    s.holds[sources[i]] = 0
+                }
+                pj_put(mut s, targets[i], value, mut out)
+            }
+        },
+        PjDrop(at) => for leaf in pj_reached(p, s, at) {
+            if !pj_live(s, leaf) {
+                out.wrong = true
+                return
+            }
+            s.values[s.holds[leaf]] = 0
+            s.holds[leaf] = 0
+        },
+        PjLook(at) => for leaf in pj_reached(p, s, at) {
+            if !pj_live(s, leaf) {
+                out.wrong = true
+            }
+        },
+        PjLend(at) => {
+            s.lent = pj_reached(p, s, at)
+        },
+        PjLookLent(_) => for leaf in s.lent {
+            if !pj_live(s, leaf) {
+                out.wrong = true
+            }
+        },
+        PjEndLent => {
+            s.lent = list.new()
+        },
+        PjFlag(on) => {
+            s.flag = on
+        },
+    }
+}
+
+const PJ_TURNS: u8 = 3
+
+fn pj_path(p: PjProgram, mut way: PjWay, mut out: PjVerdict) {
+    let mut s = PjState(
+        holds: [],
+        values: [0],
+        case: 0,
+        pointers: [0, 0, 0, 0, 0, 0, 0, 0],
+        lent: [],
+        flag: false,
+    )
+    list.fill(mut s.holds, (PJ_PARTS + PJ_SPOTS) * 2, 0)
+    let mut turns = filled(list.len(p.blocks), 0)
+    let mut at = 0u64
+    loop {
+        turns[at] += 1
+        if turns[at] > PJ_TURNS {
+            return
+        }
+        let block = view p.blocks[at]
+        for op in block.ops {
+            pj_step(p, op, mut s, mut way, mut out)
+            if out.wrong {
+                return
+            }
+        }
+        let edge = match view block.term {
+            PjGo(e) => clone(e),
+            PjCoin(yes, no) => if pj_choose(mut way, 2) == 0 {
+                clone(yes)
+            } else {
+                clone(no)
+            },
+            PjWhen(yes, no) => if s.flag {
+                clone(yes)
+            } else {
+                clone(no)
+            },
+            PjCase(none, first, second) => match s.case {
+                0 => clone(none),
+                1 => clone(first),
+                _ => clone(second),
+            },
+            PjEnd => return,
+        }
+        let mut given: List[u64] = []
+        for v in edge.args {
+            list.push(mut given, s.pointers[int.widen(v)])
+        }
+        at = int.widen(edge.to)
+        for i in 0u64 .. list.len(given) {
+            s.pointers[int.widen(p.blocks[at].params[i])] = given[i]
+        }
+    }
+}
+
+fn pj_run(p: PjProgram) -> PjVerdict {
+    let mut way = PjWay(taken: [], at: 0)
+    let mut out = PjVerdict(wrong: false, lost: false)
+    loop {
+        pj_path(p, mut way, mut out)
+        if out.wrong || !pj_next(mut way) {
+            return out
+        }
+    }
+}
+
+type PjEncoder {
+    b: LwBody,
+    cased: bool,
+    opt: u8,
+    load: u8,
+    whole: u8,
+    keep: u8,
+    // By pointer, the value that is it.
+    pointers: Bytes,
+}
+
+const PJ_FLAG: u8 = 5
+
+const PJ_LENT: u8 = 4
+
+fn pj_slot(s: u8, t: u8) -> LwPlace {
+    LwPlace(base: [0, s], steps: [], at: [1, t])
+}
+
+fn pj_place(e: PjEncoder, at: PjAt) -> LwPlace {
+    let base = match at.base {
+        PjWhole => return pj_slot(0, e.whole),
+        PjPart(k) => lw_in(
+            pj_slot(0, e.whole),
+            [
+                if e.cased {
+                    [2, k + 1, 0]
+                } else {
+                    lw_field(k)
+                },
+            ],
+            [1, e.load],
+        ),
+        PjSpot(k) => pj_slot(k + 1, e.load),
+        PjThrough(v) => lw_behind(e.pointers[int.widen(v)], [1, e.load]),
+    }
+    match at.leaf {
+        Some(k) => lw_in(base, [lw_field(k)], [1, e.opt]),
+        None => take base
+    }
+}
+
+fn pj_call(mut b: LwBody, take sig: Bytes, args: Bytes, results: Bytes) {
+    let g = lw_row(mut b.sigs, take sig)
+    let mut f: Option[u8] = None
+    for i in 0u64 .. list.len(b.functions) {
+        if b.functions[i][1] == g {
+            f = Some(int.narrow(i + 1))
+        }
+    }
+    let id = match f {
+        Some(id) => id,
+        None => {
+            let id = lw_count(b.functions) + 1
+            list.push(mut b.functions, [id, g, 0, 0])
+            id
+        },
+    }
+    let c = lw_count(b.calls)
+    let mut row: Bytes = [0, id, g, lw_count(args)]
+    for a in args {
+        list.append(mut row, [1, a])
+    }
+    list.push(mut row, lw_count(results))
+    list.append(mut row, results)
+    list.push(mut row, 0u8)
+    list.push(mut b.calls, take row)
+    lw_inst(mut b, [0x11, c])
+}
+
+fn pj_look(mut b: LwBody, at: LwPlace) {
+    let a = lw_address(mut b, at)
+    pj_call(mut b, [1, 1, 1, at.at[1], 1, 0, 0, 0, 0], [a], [])
+}
+
+fn pj_put_op(mut e: PjEncoder, op: PjOp) {
+    match op {
+        PjPoint(v, at) => {
+            let place = pj_place(e, at)
+            e.pointers[int.widen(v)] = lw_lend(mut e.b, place)
+        },
+        PjFill(at) => {
+            let place = pj_place(e, at)
+            let a = lw_address(mut e.b, place)
+            pj_call(mut e.b, [0, 0, 1, place.at[1], 0, 0], [a], [])
+        },
+        PjEmpty(at) => {
+            let place = pj_place(e, at)
+            let a = lw_address(mut e.b, place)
+            lw_inst(mut e.b, [25, a, 0])
+        },
+        PjMove(from: from, to: to) => {
+            let (from, to) = (pj_place(e, from), pj_place(e, to))
+            lw_copy(mut e.b, to, from, 1)
+        },
+        PjShare(from: from, to: to) => {
+            let (from, to) = (pj_place(e, from), pj_place(e, to))
+            let a = lw_address(mut e.b, to)
+            let c = lw_address(mut e.b, from)
+            lw_inst(mut e.b, [44, a, c, 0])
+        },
+        PjDrop(at) => {
+            let place = pj_place(e, at)
+            let a = lw_address(mut e.b, place)
+            lw_inst(mut e.b, [31, a, place.at[1], 0])
+        },
+        PjLook(at) => {
+            let place = pj_place(e, at)
+            pj_look(mut e.b, place)
+        },
+        PjLend(at) => {
+            let place = pj_place(e, at)
+            let v = lw_lend(mut e.b, place)
+            let point = lw_view(mut e.b, place.at[1])
+            lw_store(
+                mut e.b,
+                lw_in(
+                    pj_slot(PJ_LENT, e.keep),
+                    [
+                        lw_field(
+                            if option.is_some(at.leaf) {
+                                1u8
+                            } else {
+                                0u8
+                            },
+                        ),
+                    ],
+                    [0, 1, point],
+                ),
+                v,
+            )
+        },
+        PjLookLent(leaf) => {
+            let (field, t) = if leaf {
+                (1u8, e.opt)
+            } else {
+                (0u8, e.load)
+            }
+            let point = lw_view(mut e.b, t)
+            let from = lw_in(pj_slot(PJ_LENT, e.keep), [lw_field(field)], [0, 1, point])
+            let v = lw_load(mut e.b, from)
+            pj_look(mut e.b, lw_behind(v, [1, t]))
+        },
+        PjEndLent => lw_inst(mut e.b, [0x0f, PJ_LENT]),
+        PjFlag(on) => {
+            let v = lw_value(mut e.b, [0, 0])
+            lw_inst(
+                mut e.b,
+                cr_const(
+                    v,
+                    if on {
+                        1
+                    } else {
+                        0
+                    },
+                ),
+            )
+            lw_store(mut e.b, LwPlace(base: [0, PJ_FLAG], steps: [], at: [0, 0, 0]), v)
+        },
+    }
+}
+
+fn pj_edge(mut e: PjEncoder, edge: PjEdge) -> u8 {
+    let mut args: Bytes = []
+    for v in edge.args {
+        list.push(mut args, e.pointers[int.widen(v)])
+    }
+    list.push(mut e.b.edges, (Some(edge.to), take args))
+    lw_count(e.b.edges) - 1
+}
+
+fn pj_encode(p: PjProgram) -> Bytes {
+    let mut b = LwBody(
+        types: [],
+        points: [],
+        sigs: [[0, 0, 0, 0, 0]],
+        functions: [],
+        values: [],
+        slots: [],
+        addrs: [],
+        calls: [],
+        edges: [],
+        blocks: [],
+    )
+    let res = lw_type(mut b, "app@1/m/R", 1, [("n", lw_word())])
+    list.push(
+        mut b.types,
+        ("app@1/m/Opt", 0, lw_joined([b"\x01\x02\x04None\x00\x04Some\x01\x01v", [1, res]])),
+    )
+    let opt = lw_count(b.types) - 1
+    let load = lw_type(mut b, "app@1/m/Load", 0, [("x", [1, opt]), ("y", [1, opt])])
+    if p.cased {
+        list.push(
+            mut b.types,
+            (
+                "app@1/m/Msg",
+                0,
+                lw_joined([
+                    b"\x01\x03\x04None\x00\x01A\x01\x01v",
+                    [1, load],
+                    b"\x01B\x01\x01v",
+                    [1, load],
+                ]),
+            ),
+        )
+    } else {
+        let _ = lw_type(
+            mut b,
+            "app@1/m/Whole",
+            0,
+            [("a", [1, load]), ("b", [1, load]), ("c", [1, load])],
+        )
+    }
+    let whole = lw_count(b.types) - 1
+    let of_load = lw_view(mut b, load)
+    let of_opt = lw_view(mut b, opt)
+    let keep = lw_type(mut b, "app@1/m/Keep", 4, [("l", [0x1f, of_load]), ("o", [0x1f, of_opt])])
+    b.slots = [[1, whole], [1, load], [1, load], [1, load], [1, keep], [0, 0, 0]]
+    let mut e = PjEncoder(
+        b: take b,
+        cased: p.cased,
+        opt: opt,
+        load: load,
+        whole: whole,
+        keep: keep,
+        pointers: filled(8, 0),
+    )
+    // A pointer that a block is given has its value before any block is written.
+    for block in p.blocks {
+        for v in block.params {
+            e.pointers[int.widen(v)] = lw_value(mut e.b, [1, of_load])
+        }
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        let block = view p.blocks[i]
+        let mut params: Bytes = []
+        for v in block.params {
+            list.push(mut params, e.pointers[int.widen(v)])
+        }
+        list.push(mut e.b.blocks, LwBlock(params: take params, insts: [], term: []))
+        if i == 0 {
+            for s in 0u8 .. lw_count(e.b.slots) {
+                lw_inst(mut e.b, [0x0e, s])
+            }
+        }
+        for op in block.ops {
+            pj_put_op(mut e, op)
+        }
+        let term: Bytes = match view block.term {
+            PjGo(to) => [0, pj_edge(mut e, to)],
+            PjCoin(yes, no) => {
+                let v = lw_value(mut e.b, [0, 0])
+                pj_call(mut e.b, [0, 1, 0, 0, 0, 0, 0, 0], [], [v])
+                let (a, c) = (pj_edge(mut e, yes), pj_edge(mut e, no))
+                [1, v, a, c]
+            },
+            PjWhen(yes, no) => {
+                let v = lw_load(mut e.b, LwPlace(base: [0, PJ_FLAG], steps: [], at: [0, 0, 0]))
+                let (a, c) = (pj_edge(mut e, yes), pj_edge(mut e, no))
+                [1, v, a, c]
+            },
+            PjCase(none, first, second) => {
+                let v = lw_value(mut e.b, [0, 8])
+                let at = lw_address(mut e.b, pj_slot(0, whole))
+                lw_inst(mut e.b, [24, v, at])
+                let mut row: Bytes = [2, v, 2]
+                cp_push_u64(mut row, 1)
+                list.push(mut row, pj_edge(mut e, first))
+                cp_push_u64(mut row, 2)
+                list.push(mut row, pj_edge(mut e, second))
+                list.push(mut row, pj_edge(mut e, none))
+                take row
+            },
+            PjEnd => [3, 0],
+        }
+        let last = list.len(e.b.blocks) - 1
+        e.b.blocks[last].term = take term
+    }
+    lw_encode(e.b)
+}

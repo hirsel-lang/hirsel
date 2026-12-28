@@ -313,6 +313,7 @@ fn add_value_links(mut now: Flow, mut more: List[u64]) -> Result[(), AdmissionEr
         return Ok(())
     }
     sort_links(mut more)
+    unroute_links(mut now, more)
     if list.len(more) <= 16 {
         for link in more {
             let (a, b) = link_ends(link)
@@ -356,6 +357,170 @@ fn add_value_links(mut now: Flow, mut more: List[u64]) -> Result[(), AdmissionEr
         return Error(too_shared())
     }
     Ok(())
+}
+
+// The name by which one joined pointer gives an operand, where it gives nothing else.
+fn routed_name(n: DropNames, id: u64) -> Option[u64] {
+    let node = only_name(n, id)?
+    let DropJoin(_) = drop_root(n.words, node) else {
+        return None
+    }
+    let t = map.get(n.index, node)?
+    Some(clone(t))
+}
+
+// Whether `q` is a place of its own that `by` covers wherever it means it.
+fn routes(dg: DropGuards, now: Flow, q: u64, by: u64) -> bool {
+    !joined_name(dg.names, q) && option.is_some(binding(dg, q, by)) && writes_all(dg, now, q, by)
+}
+
+// The values the flags of `q` may have where `by` means it.
+fn flags_meant(dg: DropGuards, now: Flow, q: u64, by: u64) -> u64 {
+    let mut out = flags_now(dg, now, q)
+    let Some(base) = binding(dg, q, by) else {
+        return out
+    }
+    for i in 0u64 .. list.len(link_flags(dg, q)) {
+        let met: u64 = int.widen((now.marks[now.at.bindings + base + i + 1] >> 2) & 3)
+        out = out & (ANY_VALUE ^ ((met ^ 3) << (2 * i)))
+    }
+    out
+}
+
+fn routed_entry(q: u64, far: u64, by: u64) -> u64 {
+    (q << 28) | (far << 14) | by
+}
+
+fn routed_parts(entry: u64) -> (u64, u64, u64) {
+    (entry >> 28, (entry >> 14) & 0x3fff, entry & 0x3fff)
+}
+
+fn is_routed(now: Flow, entry: u64) -> bool {
+    result.is_ok(list.binary_search(now.routed, entry))
+}
+
+fn has_link(now: Flow, a: u64, b: u64) -> bool {
+    is_linked(now.link_bits, a)
+        && option.is_some(find_link(now.links[link_bucket(a)], (a << 14) | b))
+}
+
+// Links from a copy out of a joined pointer. Each holds only where the pointer means the
+// place, unless another way joined the two before.
+fn add_routed_links(
+    mut now: Flow,
+    mut own: List[u64],
+    routed: List[u64],
+) -> Result[(), AdmissionError] {
+    if list.is_empty(own) {
+        return Ok(())
+    }
+    let mut entries: List[u64] = list.new()
+    for entry in routed {
+        let (q, far, _) = routed_parts(entry)
+        if !has_link(now, q, far) || is_routed(now, entry) {
+            list.push(mut entries, entry)
+        }
+    }
+    add_value_links(mut now, mut own)?
+    for entry in entries {
+        list.push(mut now.routed, entry)
+    }
+    list.sort_ordered(mut now.routed)
+    Ok(())
+}
+
+fn unroute_links(mut now: Flow, more: List[u64]) {
+    let old = replace(mut now.routed, list.new())
+    for entry in old {
+        let (q, far, _) = routed_parts(entry)
+        let key = if q < far {
+            (q << 14) | far
+        } else {
+            (far << 14) | q
+        }
+        if option.is_none(find_link(more, key)) {
+            list.push(mut now.routed, entry)
+        }
+    }
+}
+
+// The pointer behind `by` is bound again: what it meant before is not what it means now.
+fn unroute(n: DropNames, mut now: Flow, by: u64) {
+    let old = replace(mut now.routed, list.new())
+    for entry in old {
+        let (_, _, was) = routed_parts(entry)
+        if drop_root(n.words, n.tracked[was]) != drop_root(n.words, n.tracked[by]) {
+            list.push(mut now.routed, entry)
+        }
+    }
+}
+
+// `t` was written, and with it `q` where `t` means it. The links that hold only there end.
+fn end_routed(
+    dg: DropGuards,
+    mut now: Flow,
+    q: u64,
+    t: u64,
+    mut spent: u64,
+) -> Result[(), AdmissionError] {
+    if list.is_empty(now.routed) {
+        return Ok(())
+    }
+    spend(mut spent, list.len(now.routed))?
+    let old = replace(mut now.routed, list.new())
+    for entry in old {
+        let (near, far, by) = routed_parts(entry)
+        if near != q || !follows_too(dg.names, q, by, t) {
+            list.push(mut now.routed, entry)
+            continue
+        }
+        let mut ended = false
+        for (a, b) in [(q, far), (far, q)] {
+            if !is_linked(now.link_bits, a) {
+                continue
+            }
+            let Some(at) = find_link(now.links[link_bucket(a)], (a << 14) | b) else {
+                continue
+            }
+            let _ = list.remove(mut now.links[link_bucket(a)], at)
+            if !has_link_for(now.links[link_bucket(a)], a) {
+                clear_linked(mut now.link_bits, a)
+            }
+            ended = true
+        }
+        if ended {
+            now.link_count -= 1
+        }
+    }
+    trim_buckets(mut now.links)
+    Ok(())
+}
+
+// What both states say of a link that both have, and what either says of one that the other
+// does not have.
+fn meet_routed(mut acc: Flow, state: Flow) -> bool {
+    if list.is_empty(acc.routed) && list.is_empty(state.routed) {
+        return false
+    }
+    let mut out: List[u64] = list.new()
+    let mut lost = false
+    for entry in acc.routed {
+        let (q, far, _) = routed_parts(entry)
+        if is_routed(state, entry) || !has_link(state, q, far) {
+            list.push(mut out, entry)
+        } else {
+            lost = true
+        }
+    }
+    for entry in state.routed {
+        let (q, far, _) = routed_parts(entry)
+        if !is_routed(acc, entry) && has_link(state, q, far) && !has_link(acc, q, far) {
+            list.push(mut out, entry)
+        }
+    }
+    list.sort_ordered(mut out)
+    acc.routed = take out
+    lost
 }
 
 fn union_value_links(mut acc: Flow, state: Flow) -> bool {
@@ -560,8 +725,44 @@ fn links_with_flag(
     Ok(())
 }
 
-// A value this place may share is gone, with the flag values given.
-fn drop_linked(dg: DropGuards, mut now: Flow, q: u64, when: u64) {
+// The value that `q` may share with `from` is gone, with the flag values given.
+fn drop_linked(dg: DropGuards, mut now: Flow, from: u64, q: u64, when: u64) {
+    let kept = kept_asides(dg, now, from, q)
+    drop_shared(dg, mut now, q, when)
+    for (at, value) in kept {
+        now.marks[at] = value
+    }
+}
+
+// Where a link holds only where a pointer means `q`, the release of its far end leaves `q`
+// alone where the pointer means another place.
+fn kept_asides(dg: DropGuards, now: Flow, from: u64, q: u64) -> List[(u64, u8)] {
+    let n = view dg.names
+    let mut out: List[(u64, u8)] = list.new()
+    for entry in now.routed {
+        let (near, far, by) = routed_parts(entry)
+        if near != q || far != from {
+            continue
+        }
+        for r in ids_at(n.below, n.tracked[q]) {
+            if !routes(dg, now, r, by) {
+                continue
+            }
+            for j in 0u64 .. list.len(ids_at(n.shadow, r)) {
+                if !follows_too(n, r, by, ids_at(n.shadow, r)[j]) {
+                    continue
+                }
+                let base = now.at.asides + ids_at(dg.bindings, r)[j]
+                for k in base .. base + list.len(ids_at(dg.pairs, r)) {
+                    list.push(mut out, (k, now.marks[k]))
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn drop_shared(dg: DropGuards, mut now: Flow, q: u64, when: u64) {
     if when == ANY_VALUE {
         drop_under(dg, mut now, q, None, false)
         return
@@ -592,5 +793,9 @@ fn drop_when(dg: DropGuards, mut now: Flow, q: u64, when: u64) {
             now.at.guards + pairs[i]
         ] = now.marks[now.at.guards + pairs[i]]
             | (guard_dropped(now.marks[now.at.guards + pairs[i]], true) & bits)
+        for base in ids_at(dg.bindings, q) {
+            let old = now.marks[now.at.asides + base + i]
+            now.marks[now.at.asides + base + i] = old | (guard_dropped(old, true) & bits)
+        }
     }
 }
