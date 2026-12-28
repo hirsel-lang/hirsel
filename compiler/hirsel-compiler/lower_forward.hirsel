@@ -287,7 +287,8 @@ pkg fn forward_choices_groups(
             ir.validate(b, ir.After)?
         }
         for _ in 0u64 .. HOME_ROUND_LIMIT {
-            if !build_in_home(mut b, widths, mut slot_groups) {
+            if !build_in_home(mut b, widths, mut slot_groups)
+                && !return_in_place(mut b, out, widths, mut slot_groups) {
                 break
             }
             ir.validate(b, ir.After)?
@@ -2988,19 +2989,8 @@ fn home_copy(
     Some(HomeCopy(from: y, to: x, words: n))
 }
 
-// The names that point into the slots of `h.from`: their addresses, and every value and address
-// made from one. None when such a pointer may outlive the instruction that uses it.
-fn home_names(b: ir.Body, widths: List[u64], h: HomeCopy) -> Option[List[bool]] {
-    let mut held: List[bool] = []
-    ir.fill(mut held, int.widen::[u32, u64](b.values) + list.len(b.addresses), false)
-    for i in 0u64 .. list.len(b.addresses) {
-        if let ir.SlotBase(s) = b.addresses[i].base {
-            let at: u64 = int.widen(s.id)
-            if at <= h.from && at + h.words > h.from {
-                held[int.widen::[u32, u64](b.values) + i] = true
-            }
-        }
-    }
+// Add to `held` every value and address made from a name in it.
+fn add_pointers(b: ir.Body, mut held: List[bool]) {
     let mut uses: List[u64] = []
     let mut defined: List[u64] = []
     let mut changed = true
@@ -3029,6 +3019,23 @@ fn home_names(b: ir.Body, widths: List[u64], h: HomeCopy) -> Option[List[bool]] 
             }
         }
     }
+}
+
+// The names that point into the slots of `h.from`: their addresses, and every value and address
+// made from one. None when such a pointer may outlive the instruction that uses it.
+fn home_names(b: ir.Body, widths: List[u64], h: HomeCopy) -> Option[List[bool]] {
+    let mut held: List[bool] = []
+    ir.fill(mut held, int.widen::[u32, u64](b.values) + list.len(b.addresses), false)
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let at: u64 = int.widen(s.id)
+            if at <= h.from && at + h.words > h.from {
+                held[int.widen::[u32, u64](b.values) + i] = true
+            }
+        }
+    }
+    add_pointers(b, mut held)
+    let mut uses: List[u64] = []
     for k in 0u64 .. list.len(b.insts) {
         match b.insts[k] {
             ir.Store(value: v, ..) => if held[ir.value_name(v)] {
@@ -3052,6 +3059,11 @@ fn home_names(b: ir.Body, widths: List[u64], h: HomeCopy) -> Option[List[bool]] 
                 } else {
                     false
                 }
+                let lone = if let ir.Direct(_) = row.callee {
+                    row.args.len == 1 && row.results.len == 0
+                } else {
+                    false
+                }
                 match row.callee {
                     ir.Indirect(v) => if held[ir.value_name(v)] {
                         return None
@@ -3066,8 +3078,12 @@ fn home_names(b: ir.Body, widths: List[u64], h: HomeCopy) -> Option[List[bool]] 
                         ir.ByValue(v) => ir.value_name(v),
                         ir.ByAddress(a) => ir.address_name(b, a),
                     }
-                    // A callee keeps no pointer to the words it returns through.
-                    if held[name] && !copies && (i != start || slot_result(b, widths, k) == None) {
+                    // A callee keeps no pointer to the words it returns through, and one that
+                    // is given nothing else and returns nothing has nowhere to keep one.
+                    if held[name]
+                        && !copies
+                        && !lone
+                        && (i != start || slot_result(b, widths, k) == None) {
                         return None
                     }
                 }
@@ -3147,42 +3163,35 @@ fn names_target(
     false
 }
 
-// Let the slots of `h.from` be the slots they are copied into. That holds when no path leads
-// from a use of the target to a use of the source: until the last copy the target holds nothing
-// anyone reads, and after it nothing names the source. `own` receives the copies to remove.
+// Let the slots of `h.from` be the place that the copies in `own` fill from them. That holds when
+// no path leads from a use of the target to a use of the source: until the last copy the target
+// holds nothing anyone reads, and after it nothing names the source. `touches` holds the
+// instructions that use the target.
 fn source_takes_home(
     b: ir.Body,
     info: BodyInfo,
     defs: List[u64],
-    low: List[u64],
     widths: List[u64],
-    groups: List[(u32, u32)],
     h: HomeCopy,
-    mut own: List[u64],
+    own: List[u64],
+    touches: List[bool],
 ) -> bool {
     let Some(take held) = home_names(b, widths, h) else {
         return false
     }
-    let ni = list.len(b.insts)
     let nb = list.len(b.blocks)
-    // The two locates of a copy from the source to its home belong to the copy.
-    let mut part: List[bool] = []
-    ir.fill(mut part, ni, false)
-    ir.clear(mut own)
-    for k in 0u64 .. ni {
-        if home_copy(b, defs, low, groups, k) != Some(h) {
-            continue
-        }
+    for k in own {
         let Some((to, from, _)) = moved_words(b, defs, k) else {
-            continue
+            return false
         }
         if info.val_uses[ir.value_name(to)] != 1 || info.val_uses[ir.value_name(from)] != 1 {
             return false
         }
-        part[defs[ir.value_name(to)]] = true
-        part[defs[ir.value_name(from)]] = true
-        ir.push(mut own, k)
     }
+    // The two locates of a copy from the source to its home belong to the copy.
+    let mut part: List[bool] = []
+    ir.fill(mut part, list.len(b.insts), false)
+    remove_copies(b, defs, own, mut part)
     let mut uses: List[u64] = []
     let mut defined: List[u64] = []
     let mut first: List[u64] = []
@@ -3194,7 +3203,7 @@ fn source_takes_home(
             if first[t] == NO_INDEX {
                 if is_in_list(own, k) {
                     first[t] = k + 1
-                } else if !part[k] && names_target(b, info.slot_low, h, k, mut uses, mut defined) {
+                } else if !part[k] && touches[k] {
                     first[t] = k
                 }
             }
@@ -3275,21 +3284,26 @@ fn build_in_home(mut b: ir.Body, widths: List[u64], mut groups: List[(u32, u32)]
     ir.fill(mut gone, list.len(b.insts), false)
     let mut own: List[u64] = []
     for h in found {
-        if is_in_list(taken, low[h.from])
-            || is_in_list(taken, low[h.to])
-            || !source_takes_home(b, info, defs, low, widths, groups, h, mut own) {
+        if is_in_list(taken, low[h.from]) || is_in_list(taken, low[h.to]) {
+            continue
+        }
+        ir.clear(mut own)
+        let mut uses: List[u64] = []
+        let mut defined: List[u64] = []
+        let mut touches: List[bool] = []
+        for k in 0u64 .. list.len(b.insts) {
+            if home_copy(b, defs, low, groups, k) == Some(h) {
+                ir.push(mut own, k)
+            }
+            ir.push(mut touches, names_target(b, info.slot_low, h, k, mut uses, mut defined))
+        }
+        if !source_takes_home(b, info, defs, widths, h, own, touches) {
             continue
         }
         ir.push(mut taken, low[h.from])
         ir.push(mut taken, low[h.to])
         ir.push(mut homes, h)
-        for k in own {
-            if let Some((to, from, _)) = moved_words(b, defs, k) {
-                gone[k] = true
-                gone[defs[ir.value_name(to)]] = true
-                gone[defs[ir.value_name(from)]] = true
-            }
-        }
+        remove_copies(b, defs, own, mut gone)
     }
     if list.is_empty(homes) {
         return false
@@ -3309,6 +3323,198 @@ fn build_in_home(mut b: ir.Body, widths: List[u64], mut groups: List[(u32, u32)]
     }
     remove_slots(mut b, gone, ranges, mut groups)
     true
+}
+
+// A copy of the whole allocation that ends at slot `from` into the result, from word `to`.
+type ResultCopy: key {
+    from: u64,
+    to: u64,
+    words: u64
+}
+
+fn result_copy(
+    b: ir.Body,
+    defs: List[u64],
+    groups: List[(u32, u32)],
+    out: u32,
+    k: u64,
+) -> Option[ResultCopy] {
+    let (to, from, n) = moved_words(b, defs, k)?
+    if n < LARGE_ARGUMENT || ir.fail_of(b, b.insts[k]) != None {
+        return None
+    }
+    let x: u64 = int.widen(addr_out_field(b, located(b, defs, to)?, out)?)
+    let y: u64 = int.widen(addr_slot(b, located(b, defs, from)?)?)
+    if n > y + 1 || !list.contains(groups, (ir.narrow(y + 1 - n), ir.narrow(n))) {
+        return None
+    }
+    // One field names each word of the slots, so one field names it in the result.
+    for row in b.addresses {
+        if let ir.SlotBase(s) = row.base {
+            let at: u64 = int.widen(s.id)
+            if at <= y && at + n > y && row.steps.len != 0 {
+                return None
+            }
+        }
+    }
+    Some(ResultCopy(from: y, to: x, words: n))
+}
+
+// Whether instruction `k` uses a word of the result that `h` writes, or lets a pointer to the
+// result reach one. `reached` holds the names that point into the result.
+fn names_result(
+    b: ir.Body,
+    defs: List[u64],
+    widths: List[u64],
+    reached: List[bool],
+    out: u32,
+    h: ResultCopy,
+    k: u64,
+    mut uses: List[u64],
+    mut defined: List[u64],
+) -> bool {
+    let (at, n) = match b.insts[k] {
+        // Forming a pointer touches nothing. Its uses count.
+        ir.Place(..) | ir.Locate(..) | ir.Binary(..) => return false,
+        ir.Store(address: a, value: v) => {
+            if reached[ir.value_name(v)] {
+                return true
+            }
+            (addr_out_field(b, a, out), 1u64)
+        }
+        ir.Read(address: a, ..) => (addr_out_field(b, a, out), 1),
+        ir.Call(call: c) => {
+            if let Some((to, from, n)) = moved_words(b, defs, k) {
+                if reached[ir.value_name(from)] {
+                    return true
+                }
+                match located(b, defs, to) {
+                    Some(a) => (addr_out_field(b, a, out), n),
+                    None => (None, 0),
+                }
+            } else {
+                let row = b.calls[int.widen(c.id)]
+                let start: u64 = int.widen(row.args.start)
+                let n = widths[int.widen(c.id)]
+                let mut later = false
+                for i in start + 1 .. ir.end(row.args) {
+                    let name = match b.args[i] {
+                        ir.ByValue(v) => ir.value_name(v),
+                        ir.ByAddress(a) => ir.address_name(b, a),
+                    }
+                    later = later || reached[name]
+                }
+                if later || n < 3 || row.args.len == 0 {
+                    (None, 0)
+                } else if let ir.ByAddress(a) = b.args[start] {
+                    (addr_out_field(b, a, out), n)
+                } else {
+                    (None, 0)
+                }
+            }
+        }
+        ir.Const(..) | ir.Literal(..) | ir.Compare(..) | ir.Drop(..) | ir.Tick(..) => (None, 0),
+    }
+    if let Some(f) = at {
+        let lo: u64 = int.widen(f)
+        return lo < h.to + h.words && h.to < lo + n
+    }
+    ir.clear(mut uses)
+    ir.clear(mut defined)
+    ir.operands(b, b.insts[k], mut uses, mut defined)
+    names_any(reached, uses)
+}
+
+// A function that returns a wide value inside another builds it in slots of its own and copies
+// it into the result. Build it in the result: a caller passes no argument that overlaps the
+// result, and reads none of it when the call fails.
+fn return_in_place(
+    mut b: ir.Body,
+    out: u32,
+    widths: List[u64],
+    mut groups: List[(u32, u32)],
+) -> bool {
+    if out == check.NONE
+        || list.is_empty(groups)
+        || !list.is_empty(b.slot_words)
+        || b.packed.len != 0
+        || !string.contains(b.spelling, "move_bytes") {
+        return false
+    }
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            return false
+        }
+    }
+    let defs = move_defs(b)
+    let mut found: List[ResultCopy] = []
+    for k in 0u64 .. list.len(b.insts) {
+        if let Some(h) = result_copy(b, defs, groups, out, k) && !list.contains(found, h) {
+            ir.push(mut found, h)
+        }
+    }
+    if list.is_empty(found) {
+        return false
+    }
+    let info = analyze(b, check.NONE, groups)
+    let mut reached: List[bool] = []
+    ir.fill(mut reached, int.widen::[u32, u64](b.values) + list.len(b.addresses), false)
+    reached[ir.value_name(ir.ValueId(id: out))] = true
+    add_pointers(b, mut reached)
+    let mut own: List[u64] = []
+    for h in found {
+        ir.clear(mut own)
+        for k in 0u64 .. list.len(b.insts) {
+            if result_copy(b, defs, groups, out, k) == Some(h) {
+                ir.push(mut own, k)
+            }
+        }
+        let mut uses: List[u64] = []
+        let mut defined: List[u64] = []
+        let mut touches: List[bool] = []
+        for k in 0u64 .. list.len(b.insts) {
+            ir.push(
+                mut touches,
+                names_result(b, defs, widths, reached, out, h, k, mut uses, mut defined),
+            )
+        }
+        let source = HomeCopy(from: h.from, to: h.to, words: h.words)
+        if !source_takes_home(b, info, defs, widths, source, own, touches) {
+            continue
+        }
+        let mut gone: List[bool] = []
+        ir.fill(mut gone, list.len(b.insts), false)
+        remove_copies(b, defs, own, mut gone)
+        for i in 0u64 .. list.len(b.addresses) {
+            if let ir.SlotBase(s) = b.addresses[i].base {
+                let at: u64 = int.widen(s.id)
+                if at <= h.from && at + h.words > h.from {
+                    let start: u32 = ir.narrow(list.len(b.steps))
+                    ir.push(mut b.steps, ir.Field(ir.narrow(h.to + h.from - at)))
+                    b.addresses[
+                        i
+                    ] = ir.AddressRow(
+                        base: ir.ValueBase(ir.ValueId(id: out)),
+                        steps: ir.Range(start: start, len: 1),
+                    )
+                }
+            }
+        }
+        remove_slots(mut b, gone, [(h.from + 1 - h.words, h.from)], mut groups)
+        return true
+    }
+    false
+}
+
+// Mark the copies in `own` and the two locates of each.
+fn remove_copies(b: ir.Body, defs: List[u64], own: List[u64], mut gone: List[bool]) {
+    for k in own {
+        if let Some((to, from, _)) = moved_words(b, defs, k) {
+            gone[k] = true
+            gone[defs[ir.value_name(to)]] = true
+            gone[defs[ir.value_name(from)]] = true
+        }
+    }
 }
 
 // The entry's copy at `call` of the argument behind `from` into the slot group ending at `high`.

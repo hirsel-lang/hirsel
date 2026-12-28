@@ -45,6 +45,7 @@ type EmbedExit {
     scope: u64,
     loops: u64,
     target: u64,
+    moved: bool,
     receiver: Option[source.syntax.ExprId],
 }
 
@@ -479,6 +480,18 @@ fn trial_price(take body: ir.Body, cap: u64) -> Result[u64, String] {
     Ok(inline_cost(body))
 }
 
+// Whether a call hands the body a plain value to keep, so an embedded body copies it too.
+fn copies_argument(m: source.syntax.Module, c: check.Checked, sig: check.Signature) -> bool {
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] == source.syntax.TAKE
+            && types.plain(m, c.tys, c.field_ty, sig.params[k])
+            && words(m, c, sig.params[k]) > 0 {
+            return true
+        }
+    }
+    false
+}
+
 // Estimated call-site marshaling cost eliminated by inlining a non-looping leaf callee.
 // Scalar floats cross between the float bank and the ordinary word ABI.
 fn leaf_call_cost(
@@ -664,17 +677,15 @@ fn expr_loop_depth(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -
     }
 }
 
-fn call_loop_depth(
+// The loops around each call of `target` in `e`.
+fn call_depths(
     m: source.syntax.Module,
     c: check.Checked,
     e: source.syntax.ExprId,
     target: u64,
     depth: u64,
-    mut best: u64,
+    mut found: List[u64],
 ) {
-    if best == 0 {
-        return
-    }
     match source.syntax.expr(m, e) {
         Literal(..)
             | Name(..)
@@ -691,92 +702,90 @@ fn call_loop_depth(
             | Repeat(value: x, ..)
             | Ascribe(value: x, ..)
             | Explicit(callee: x, ..)
-            | RegionBlock(body: x, ..) => call_loop_depth(m, c, x, target, depth, mut best),
+            | RegionBlock(body: x, ..) => call_depths(m, c, x, target, depth, mut found),
         Binary(left: a, right: b, ..)
             | Index(base: a, index: b, ..)
             | Interval(low: a, high: b, ..)
             | Bound(size: a, body: b, ..)
             | StepBound(size: a, body: b, ..)
             | TryMap(value: a, mapper: b, ..) => {
-            call_loop_depth(m, c, a, target, depth, mut best)
-            call_loop_depth(m, c, b, target, depth, mut best)
+            call_depths(m, c, a, target, depth, mut found)
+            call_depths(m, c, b, target, depth, mut found)
         }
         Call(callee: f, args: r, ..) => {
             let k: u64 = int.widen(e.index)
             if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
-                if depth < best {
-                    best = depth
-                }
+                ir.push(mut found, depth)
             }
-            call_loop_depth(m, c, f, target, depth, mut best)
+            call_depths(m, c, f, target, depth, mut found)
             for i in check.low(r) .. check.high(r) {
-                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+                call_depths(m, c, m.args[i].value, target, depth, mut found)
             }
         }
         Update(source: f, fields: r, ..) => {
-            call_loop_depth(m, c, f, target, depth, mut best)
+            call_depths(m, c, f, target, depth, mut found)
             for i in check.low(r) .. check.high(r) {
-                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+                call_depths(m, c, m.args[i].value, target, depth, mut found)
             }
         }
         If(condition: x, yes: y, no: n, ..) => {
-            call_loop_depth(m, c, x, target, depth, mut best)
-            call_loop_depth(m, c, y, target, depth, mut best)
+            call_depths(m, c, x, target, depth, mut found)
+            call_depths(m, c, y, target, depth, mut found)
             if let Some(o) = n {
-                call_loop_depth(m, c, o, target, depth, mut best)
+                call_depths(m, c, o, target, depth, mut found)
             }
         }
         Block(stmts: r, tail: tl, ..) => {
             for i in check.low(r) .. check.high(r) {
                 match m.stmts[i] {
                     Let(value: v, ..) | Eval(v) => {
-                        call_loop_depth(m, c, v, target, depth, mut best)
+                        call_depths(m, c, v, target, depth, mut found)
                     }
                     Assign(target: tg, value: v, ..) => {
-                        call_loop_depth(m, c, tg, target, depth, mut best)
-                        call_loop_depth(m, c, v, target, depth, mut best)
+                        call_depths(m, c, tg, target, depth, mut found)
+                        call_depths(m, c, v, target, depth, mut found)
                     }
                 }
             }
             if let Some(x) = tl {
-                call_loop_depth(m, c, x, target, depth, mut best)
+                call_depths(m, c, x, target, depth, mut found)
             }
         }
         Return(value: v, ..) | Break(value: v, ..) => {
             if let Some(x) = v {
-                call_loop_depth(m, c, x, target, depth, mut best)
+                call_depths(m, c, x, target, depth, mut found)
             }
         }
         Loop(body: b, limit: l, ..) => {
             if let Some(x) = l {
-                call_loop_depth(m, c, x, target, depth, mut best)
+                call_depths(m, c, x, target, depth, mut found)
             }
-            call_loop_depth(m, c, b, target, depth + 1, mut best)
+            call_depths(m, c, b, target, depth + 1, mut found)
         }
         While(condition: x, body: b, limit: l, ..) => {
             if let Some(v) = l {
-                call_loop_depth(m, c, v, target, depth, mut best)
+                call_depths(m, c, v, target, depth, mut found)
             }
-            call_loop_depth(m, c, x, target, depth, mut best)
-            call_loop_depth(m, c, b, target, depth + 1, mut best)
+            call_depths(m, c, x, target, depth, mut found)
+            call_depths(m, c, b, target, depth + 1, mut found)
         }
         For(iter: it, body: b, ..) => {
-            call_loop_depth(m, c, it, target, depth, mut best)
-            call_loop_depth(m, c, b, target, depth + 1, mut best)
+            call_depths(m, c, it, target, depth, mut found)
+            call_depths(m, c, b, target, depth + 1, mut found)
         }
         Match(subject: s, arms: r, ..) => {
-            call_loop_depth(m, c, s, target, depth, mut best)
+            call_depths(m, c, s, target, depth, mut found)
             for i in check.low(r) .. check.high(r) {
                 let arm = m.arms[i]
                 if let Some(g) = arm.guard {
-                    call_loop_depth(m, c, g, target, depth, mut best)
+                    call_depths(m, c, g, target, depth, mut found)
                 }
-                call_loop_depth(m, c, arm.body, target, depth, mut best)
+                call_depths(m, c, arm.body, target, depth, mut found)
             }
         }
         Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
             for i in check.low(r) .. check.high(r) {
-                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+                call_depths(m, c, m.args[i].value, target, depth, mut found)
             }
         }
     }
@@ -846,13 +855,40 @@ fn caller_loop_depth(m: source.syntax.Module, c: check.Checked, l: Lower, target
     } else {
         l.exits[0].target
     }
-    let mut best = 1000u64
-    call_loop_depth(m, c, body, root_target, 0, mut best)
-    if best == 1000u64 {
-        inner
-    } else {
-        best + inner
+    let mut found: List[u64] = ir.empty_list()
+    call_depths(m, c, body, root_target, 0, mut found)
+    if list.is_empty(found) {
+        return inner
     }
+    let mut best = found[0]
+    for d in found {
+        best = least(best, d)
+    }
+    best + inner
+}
+
+// Whether embedding `target` moves its only body here: its one call stands in this function, or
+// in a body that moved here itself.
+fn moves_here(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
+    if leaf_facts(m, c, mut l.program, target) & LEAF_SINGLE == 0
+        || list.contains(l.embedded, target)
+        || named_as_value(c, mut l.program, target) {
+        return false
+    }
+    let mut caller = l.law_caller
+    if !list.is_empty(l.exits) {
+        let around = view l.exits[list.len(l.exits) - 1]
+        if !around.moved {
+            return false
+        }
+        caller = around.target
+    }
+    let Some(body) = caller_body(m, c, caller) else {
+        return false
+    }
+    let mut found: List[u64] = ir.empty_list()
+    call_depths(m, c, body, target, 0, mut found)
+    list.len(found) == 1
 }
 
 fn record_helper_signature(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
@@ -902,7 +938,7 @@ fn compact_record_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower
         || !map.is_empty(c.coverage)
         || list.len(l.exits) >= 2
         || list.len(l.inlined) >= INLINE_ROWS
-        || l.growth >= INLINE_GROWTH
+        || l.growth >= INLINE_GROWTH && !moves_here(m, c, mut l, f)
         || !record_helper_signature(m, c, f)
         || check.inline_unread(m, c, f)
         || !ordinary_helper(m, f)
@@ -1135,17 +1171,17 @@ fn profitable_inline(
                 if n > CALLBACK_MAKER {
                     return refuse_inline(mut l, "callback_record_made_outside_loop")
                 }
-                // The only call of a body moves it here, so the caller keeps its budget.
-                if facts & LEAF_SINGLE != 0 {
-                    0
-                } else {
-                    n
-                }
-            } else {
-                n
             }
+            n
         }
-        if l.growth + cost > INLINE_GROWTH {
+        // A body that moves here leaves no copy behind, so the caller keeps its budget.
+        let moved = moves_here(m, c, mut l, target)
+        let spent = if moved {
+            0
+        } else {
+            l.growth
+        }
+        if spent + cost > INLINE_GROWTH {
             if l.program.forward.trace {
                 push_decision(
                     mut l.program.decisions,
@@ -1155,7 +1191,7 @@ fn profitable_inline(
                     "inline",
                     "non_leaf_growth_cap",
                     Profitability,
-                    evidence_cap("estimated_instructions", l.growth + cost, INLINE_GROWTH),
+                    evidence_cap("estimated_instructions", spent + cost, INLINE_GROWTH),
                     6,
                     0,
                     1,
@@ -1166,7 +1202,9 @@ fn profitable_inline(
             }
             return false
         }
-        l.growth += cost
+        if !moved {
+            l.growth += cost
+        }
         return true
     }
     let state = record && c.signatures[target].modes[0] == source.syntax.MUT
@@ -1244,11 +1282,14 @@ fn profitable_inline(
         limit += 32
     }
     // A single caller can keep several small aggregates in SSA instead of
-    // spilling each to pass its address. Still charge the full caller budget.
+    // spilling each to pass its address.
     if homes >= 2 && facts & LEAF_SINGLE != 0 && list.is_empty(l.exits) {
         limit = INLINE_GROWTH
     }
-    let remaining = if l.growth >= INLINE_GROWTH {
+    let moved = moves_here(m, c, mut l, target)
+    let remaining = if moved {
+        INLINE_GROWTH
+    } else if l.growth >= INLINE_GROWTH {
         0u64
     } else {
         INLINE_GROWTH - l.growth
@@ -1281,10 +1322,15 @@ fn profitable_inline(
     }
     let cost = if tier != 0 {
         let call_cost = leaf_call_cost(m, c, target, sig, values)
-        if tier * 3 <= call_cost {
+        if depth == 0 && !moved && copies_argument(m, c, sig) {
+            // The copy stands on both sides of the call, so embedding saves only the call, which
+            // pays once per run here while every site keeps the body.
+            tier * 3 + 6
+        } else if tier * 3 <= call_cost {
             return true
+        } else {
+            tier * 3 - call_cost
         }
-        tier * 3 - call_cost
     } else if cap == 0 {
         1u64
     } else if l.program.tasks && takes_no_step(m, c, mut l.program, target) {
@@ -1303,7 +1349,9 @@ fn profitable_inline(
         cost - least(saved, cost / 2)
     }
     if cost <= cap {
-        l.growth += cost
+        if !moved {
+            l.growth += cost
+        }
         return true
     }
     if l.program.forward.trace {
@@ -2032,7 +2080,7 @@ fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u
         || !map.is_empty(c.coverage)
         || list.len(l.exits) >= 8
         || list.len(l.inlined) >= INLINE_ROWS
-        || l.growth >= INLINE_GROWTH {
+        || l.growth >= INLINE_GROWTH && !moves_here(m, c, mut l, f) {
         return None
     }
     let sig = signature_of(c, mut l.program, f)
@@ -3233,6 +3281,7 @@ fn embed_body(
     }
     let body = embedded_body_of(m, c, mut l.program, target)
     ensure_body_locals(m, c, mut l.program, target)
+    let moved = moves_here(m, c, mut l, target)
     if !list.contains(l.embedded, target) {
         ir.push(mut l.embedded, target)
     }
@@ -3311,6 +3360,7 @@ fn embed_body(
             scope: scope,
             loops: list.len(l.loops),
             target: target,
+            moved: moved,
             receiver: receiver,
         ),
     )

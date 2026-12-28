@@ -1451,17 +1451,38 @@ fn native_block(
                     let borrowed = root < list.len(c.local_view) && c.local_view[root]
                         || c.kind[int.widen(x.index)] == check.VIEW_FIELD
                     let owns = !borrowed && types.owns(m, c.tys, c.field_ty, t, 0)
+                    let flagged = c.kind[int.widen(x.index)] == check.LOCAL
+                        && row_for(w.move_flags, c.target[int.widen(x.index)]) != None
+                    if !flagged && !(owns && fallible(w, layout.row)) {
+                        if let Some(args) = native_moves_over(m, c, w, x, y) {
+                            let old = if owns {
+                                Some(layout.row)
+                            } else {
+                                None
+                            }
+                            let _ = native_invoke(m, c, ids, mut w, y, args, NativeOver(at, old))?
+                            if w.terminated {
+                                break
+                            }
+                            native_finish(mut w, top)
+                            continue
+                        }
+                    }
                     let mut stores: List[source.closed_ops.Inst] = []
                     let mut moves: List[NativeValue] = []
-                    let from = if c.kind[int.widen(x.index)] == check.LOCAL
-                        && (
-                            c.kind[int.widen(y.index)] == check.VARIANT && layout.size > 16
-                                || c.kind[int.widen(y.index)] == check.RECORD
-                                    && !m.records[int.widen(c.target[int.widen(y.index)])]
-                                        .is_resource
-                                    && types.plain(m, c.tys, c.field_ty, t)
-                                    && native_has_inline_storage(m, c, t)
-                        ) {
+                    let from = if c.kind[int.widen(y.index)] == check.VARIANT
+                        && layout.size > 16
+                        && c.types[int.widen(y.index)] == t
+                        && native_root(m, c, x) != check.NONE
+                        || c.kind[int.widen(x.index)] == check.LOCAL
+                            && (
+                                c.kind[int.widen(y.index)] == check.VARIANT && layout.size > 16
+                                    || c.kind[int.widen(y.index)] == check.RECORD
+                                        && !m.records[int.widen(c.target[int.widen(y.index)])]
+                                            .is_resource
+                                        && types.plain(m, c.tys, c.field_ty, t)
+                                        && native_has_inline_storage(m, c, t)
+                            ) {
                         let borrowed = native_fields(
                             m,
                             c,
@@ -2049,7 +2070,105 @@ fn native_lends_ok(m: source.syntax.Module, target: u32) -> bool {
     check.core_type(m, n, "Result") && a.len == 2 && check.direct_view(m, m.type_args[check.low(a)])
 }
 
-type NativeDestination: plain = NativeAuto | PacketWords | NativeAt(u32) | OptionPayload(u32)
+// `NativeOver` holds a value nothing reads again, of the row given with it where it owns
+// anything. The result takes its place once the operands stand.
+type NativeDestination: plain =
+    NativeAuto
+    | PacketWords
+    | NativeAt(u32)
+    | OptionPayload(u32)
+    | NativeOver(u32, Option[u32])
+
+// Whether `x` writes its fields straight into a wide place once all of them are known.
+fn native_stored_after(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let Some(layout) = declared(c, ids, t) else {
+        return false
+    }
+    if layout.size <= 16 || option.is_some(view w.iteration) && native_points_to_headers(m, c, t) {
+        return false
+    }
+    if let Elements(..) = source.syntax.expr(m, x) {
+        return types.inline_parts(c.tys, t) != None && native_inline_word_aligned(c, ids, t)
+    }
+    c.kind[i] == check.VARIANT
+        || c.kind[i] == check.RECORD && !m.records[int.widen(c.target[i])].is_resource
+}
+
+// The arguments of `y` where it is a `replace` whose old value can move straight over `x`: the
+// two places are apart, and the new value is made before either changes.
+fn native_moves_over(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    x: source.syntax.ExprId,
+    y: source.syntax.ExprId,
+) -> Option[source.syntax.Range] {
+    let Call(args: args, ..) = source.syntax.expr(m, y) else {
+        return None
+    }
+    let t = c.types[int.widen(x.index)]
+    if c.kind[int.widen(y.index)] != check.REPLACE
+        || args.len != 2
+        || c.types[int.widen(y.index)] != t
+        || native_packed(m, c, x)
+        || option.is_some(view w.iteration) && native_points_to_headers(m, c, t) {
+        return None
+    }
+    let from = check.arg(m, args, 0).value
+    let to = native_root(m, c, x)
+    let root = native_root(m, c, from)
+    if to == check.NONE || root == check.NONE || to == root && !lower.fields_apart(m, c, x, from) {
+        return None
+    }
+    let given = c.kind[int.widen(check.arg(m, args, 1).value.index)]
+    if given == check.VARIANT || given == check.RECORD || given == check.FUNCTION {
+        return Some(args)
+    }
+    match source.syntax.expr(m, check.arg(m, args, 1).value) {
+        source.syntax.Elements(..) | source.syntax.Repeat(..) => Some(args),
+        source.syntax.Literal(..)
+            | source.syntax.Name(..)
+            | Unit(..)
+            | source.syntax.Unary(..)
+            | source.syntax.Binary(..)
+            | source.syntax.Call(..)
+            | source.syntax.If(..)
+            | source.syntax.Block(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..)
+            | source.syntax.Field(..)
+            | source.syntax.Index(..)
+            | source.syntax.Moved(..) => None,
+    }
+}
 
 fn native_literal_fields(
     m: source.syntax.Module,
@@ -2248,6 +2367,8 @@ fn native_invoke(
     let mut operands: List[source.closed_ops.CallArg] = ir.empty_list()
     let mut moves: List[NativeValue] = ir.empty_list()
     let mut numbers: List[u32] = ir.empty_list()
+    let mut stores: List[source.closed_ops.Inst] = ir.empty_list()
+    let mut stored = false
     let anchored_args = native_anchored_args(m, c, kind, target, t)
     let mut unanchored: List[u32] = ir.empty_list()
     let mut prev_arg: Option[(u64, u64)] = None
@@ -2388,6 +2509,32 @@ fn native_invoke(
             if gives_operands {
                 ir.push(mut modes, 2)
             }
+            continue
+        }
+        if kind == check.REPLACE
+            && k == 1
+            && list.is_empty(writebacks)
+            && native_stored_after(m, c, ids, w, a.value) {
+            // The old value leaves first, so the new one is written where it stays.
+            let to = operands[0].id
+            let borrowed = native_fields(
+                m,
+                c,
+                ids,
+                mut w,
+                a.value,
+                to,
+                true,
+                mut moves,
+                mut stores,
+            )?
+            if w.terminated {
+                return Ok(native_read(check.NONE))
+            }
+            if borrowed {
+                return Error(Layout(ty))
+            }
+            stored = true
             continue
         }
         if direct
@@ -2590,21 +2737,40 @@ fn native_invoke(
             return Ok(native_read(prior))
         }
         let at = operands[0].id
-        let prior = declared_slot(mut w, layout.row, layout.size)
+        let prior = match destination {
+            NativeOver(p, old) => {
+                if let Some(row) = old {
+                    let edge = failure(mut w)
+                    emit_inst(mut w, source.closed_ops.Drop(p, row, edge))
+                }
+                p
+            }
+            NativeAuto | PacketWords | NativeAt(_) | OptionPayload(_) => {
+                declared_slot(mut w, layout.row, layout.size)
+            }
+        }
         if option.is_some(view w.iteration) && native_points_to_headers(m, c, t) {
             native_keep_headers(mut w, prior, at, x, false)
             native_keep_headers(mut w, at, operands[1].id, x, false)
         } else {
             transfer(mut w, prior, at)
-            transfer(mut w, at, operands[1].id)
+            if !stored {
+                transfer(mut w, at, operands[1].id)
+            }
         }
         for place in writebacks {
             native_repack(mut w, place)
         }
-        for v in moves {
+        while let Some(v) = ir.pop(mut moves) {
             native_transfer(mut w, v, checkpoint)?
         }
+        for take store in stores {
+            emit_inst(mut w, take store)
+        }
         native_end_unanchored(mut w, unanchored)
+        if let NativeOver(..) = destination {
+            return Ok(native_read(check.NONE))
+        }
         let ptr = address_of(mut w, prior, layout.row)
         return native_result(m, c, ids, mut w, t, ptr)
     }
@@ -2678,6 +2844,7 @@ fn native_invoke(
             let to = match destination {
                 NativeAuto | PacketWords => native_destination_slot(mut w, x, q),
                 NativeAt(p) | OptionPayload(p) => p,
+                NativeOver(..) => return Error(Expression(x.index)),
             }
             list.insert(mut operands, 0, place_arg(to))
             to
