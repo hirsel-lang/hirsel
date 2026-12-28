@@ -568,11 +568,11 @@ static int through_pipe(void) {
 
 int main(void) {
     for (int i = 0; i < ROWS; i++) {
-        kernels[i] = (Row){.version = i != ABSENT, .inputs = 1, .outputs = 2, .updated = NONE, .disclosed = 1, .stage = 129,
+        kernels[i] = (Row){.version = i == ABSENT ? 0 : 2, .inputs = 1, .outputs = 2, .updated = NONE, .depth = ROOMY, .disclosed = 1, .stage = 129,
                            .steps = 1, .entry = parse, .input = &stream, .output = counted};
         hex(kernels[i].contract, LAB);
     }
-    kernels[SEE] = (Row){.version = 1, .inputs = 1, .updated = NONE, .steps = 1, .entry = observe, .input = &key};
+    kernels[SEE] = (Row){.version = 2, .inputs = 1, .updated = NONE, .depth = ROOMY, .steps = 1, .entry = observe, .input = &key};
     kernels[MIXED].output = fixed;
     Grants all = {3, approved}, none = {0, approved};
     const Word tty = 1 << 28;

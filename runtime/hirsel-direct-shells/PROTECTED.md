@@ -29,7 +29,7 @@ operand points to native u64 words. A cancelled caller gets status 1.
 
 The word at launch input + 248 points to `{count, rows*}` when bit 59 of the word at
 input + 40 is set. Rows are contiguous. Every descriptor passed to mode 0 must be a
-row of this table with version 1. A clear bit, a null pointer or an empty table
+row of this table with version 2. A clear bit, a null pointer or an empty table
 denies, as does a row with version 0, which stands for a kernel the program does not
 link. The table and all it points to must stay read-only for the whole launch.
 
@@ -39,7 +39,7 @@ All records are little-endian and 8-aligned. `ANY` is `u64::MAX`, `NONE` is `u32
 |---:|---|
 | 0, 4 | u32 version, u32 recording class (1 may run while recording) |
 | 8, 12 | u32 input count, u32 output count, at most 4 each |
-| 16, 20 | u32 updated input or `NONE`, zero |
+| 16, 20 | u32 updated input or `NONE`, u32 stack depth, never 0 |
 | 24, 32 | witness bytes, scratch bytes |
 | 40, 48 | disclosed bytes (the end of the stage), stage bytes |
 | 56, 64, 72 | steps, steps for each block, block bytes (0 with 0 steps) |
@@ -74,6 +74,13 @@ The entry is `u8 entry(const View *views)` in the C convention. A View is
 `cap` is 0 for a read-only view and `len` for scratch and stage, which start as
 zeros. The entry makes no host call. It returns 0 on success. Any other value wipes
 the working memory, returns every charge and gives status 1.
+
+The stack depth is the most the entry and all it calls take below the stack pointer of
+their caller. The link computes it from the code it places and refuses a kernel that
+recurses, calls through a pointer or calls a routine whose frame it does not know. When
+the entry returns, whatever it returns, `hirsel_core_secret_forget` clears that much stack
+and every vector and general register that a call may lose. A signal delivered on the same
+stack while the entry runs saves registers below that depth, and those copies stay.
 
 On success `stage_out` gets one u64 Secret handle for each output, 0 if not
 published, and then the disclosed bytes. With variants, stage word 0 is the tag and

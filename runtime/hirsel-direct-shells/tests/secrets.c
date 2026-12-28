@@ -527,11 +527,11 @@ static const Input blended[] = {{.len = 32, .role = "key:mac", .role_len = 7}};
 static const Input compared[] = {{.len = 32, .role = "key:mac", .role_len = 7}, {.len = 32, .role = "key:mac", .role_len = 7}};
 static const Output child[] = {{.len = 32, .rights = SOURCE ":half:open", .rights_len = 74, .parents = 1}};
 static Row rows[] = {
-    {.version = 1, .inputs = 1, .outputs = 1, .updated = NONE, .witness = 32, .scratch = 32, .disclosed = 32,
+    {.version = 2, .inputs = 1, .outputs = 1, .updated = NONE, .depth = ROOMY, .witness = 32, .scratch = 32, .disclosed = 32,
      .stage = 64, .steps = 1, .entry = blend, .input = blended, .output = child},
-    {.version = 1}, {.version = 1},
-    {.version = 1, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared},
-    {.version = 1, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared}
+    {.version = 2}, {.version = 2},
+    {.version = 2, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared},
+    {.version = 2, .inputs = 2, .updated = NONE, .disclosed = 1, .stage = 1, .steps = 1, .input = compared}
 };
 static const Table table = {5, rows};
 
@@ -654,8 +654,8 @@ static void departure(Word *input, Word names) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    rows[3].entry = shipped(argv[1], ACCESS);
-    rows[4].entry = shipped(argv[1], REFRESH);
+    rows[3].entry = shipped(argv[1], ACCESS, &rows[3].depth);
+    rows[4].entry = shipped(argv[1], REFRESH, &rows[4].depth);
     for (int i = 3; i < 5; i++) hex(rows[i].contract, SOURCE);
     hex(rows[0].contract, SOURCE);
     hex(rows[1].contract, ACCESS);

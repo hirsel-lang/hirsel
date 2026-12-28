@@ -1745,6 +1745,8 @@ test programs map those kernels from its file and run that code.
 [protected.c](tests/protected.c) checks the protected calls. An issuer refuses an old
 credential before it compares, so no program reaches an unequal pair. The test calls each
 kernel directly instead: equal values match, and a change to any single bit does not.
+Neither takes more stack than its descriptor states. A kernel that fills its frames and
+registers with a mark leaves none, on success and on refusal.
 
 [secrets.c](tests/secrets.c) runs each key operation with portable code and
 with the CPU's AES and field instructions. On both architectures it searches dead

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 typedef struct { Word ptr, requested, available; } Allocation;
+extern void hirsel_core_secret_forget(Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Word hirsel_core_secret_share(Word, Word);
 extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
@@ -35,6 +36,141 @@ Word __wrap_hirsel_core_host_getrandom(uint8_t *p, Word n, Word flags) {
     draws++;
     memset(p, 0xd7, n);
     return n;
+}
+
+#define MARK 0x5ec7e75ec7e75ec7
+#define SPILLED 8192
+#define BELOW 8192
+#define VECTORS 32
+typedef struct { Word general[18], low[VECTORS], high[VECTORS]; } Left;
+// Writes MARK in each word below its caller's stack pointer, `spilled` bytes deep, and in
+// every register it may lose. Returns the first byte of `a`.
+extern uint8_t spill(const View *);
+// Calls spill, then hirsel_core_secret_forget, and tells what the registers hold.
+extern void spill_and_forget(const View *, Word depth, Left *);
+// Calls a kernel and tells the stack pointer it was called with.
+extern uint8_t called(const View *, Kernel, Word *);
+Word spilled, wide;
+#ifdef __x86_64__
+#define EACH(x) x(0) x(1) x(2) x(3) x(4) x(5) x(6) x(7) x(8) x(9) x(10) x(11) x(12) x(13) x(14) x(15)
+#define FILL(n) "movq %rdx, %xmm" #n "; punpcklqdq %xmm" #n ", %xmm" #n "\n"
+#define WIDEN(n) "vinsertf128 $1, %xmm" #n ", %ymm" #n ", %ymm" #n "\n"
+#define KEEP(n) "movq %xmm" #n ", 144+8*" #n "(%rbx); movhps %xmm" #n ", 400+8*" #n "(%rbx)\n"
+#define KEEP_WIDE(n) "vextractf128 $1, %ymm" #n ", %xmm" #n "; movq %xmm" #n ", 272+8*" #n "(%rbx)\n"
+__asm__(
+    ".text\n.globl spill\nspill:\n"
+    "movq 48(%rdi), %rsi; movzbl (%rsi), %esi\n"
+    "movabsq $0x5ec7e75ec7e75ec7, %rdx\n"
+    "leaq 8(%rsp), %rax; subq spilled(%rip), %rax\n"
+    "1: movq %rdx, (%rax); addq $8, %rax; cmpq %rsp, %rax; jb 1b\n"
+    EACH(FILL)
+    "cmpq $0, wide(%rip); je 2f\n"
+    EACH(WIDEN)
+    "2: movl %esi, %eax\n"
+    "movq %rdx, %rcx; movq %rdx, %rsi; movq %rdx, %rdi\n"
+    "movq %rdx, %r8; movq %rdx, %r9; movq %rdx, %r10; movq %rdx, %r11; ret\n"
+    ".globl spill_and_forget\nspill_and_forget:\n"
+    "pushq %rbx; pushq %r12; pushq %r13\n"
+    "movq %rsi, %r12; movq %rdx, %rbx\n"
+    "call spill; movq %r12, %rdi; call hirsel_core_secret_forget\n"
+    "movq %rax, 0(%rbx); movq %rcx, 8(%rbx); movq %rdx, 16(%rbx); movq %rsi, 24(%rbx)\n"
+    "movq %rdi, 32(%rbx); movq %r8, 40(%rbx); movq %r9, 48(%rbx); movq %r10, 56(%rbx); movq %r11, 64(%rbx)\n"
+    EACH(KEEP)
+    "cmpq $0, wide(%rip); je 1f\n"
+    EACH(KEEP_WIDE)
+    "vzeroupper\n"
+    "1: popq %r13; popq %r12; popq %rbx; ret\n"
+    ".globl called\ncalled:\n"
+    "subq $8, %rsp; movq %rsp, (%rdx); call *%rsi; addq $8, %rsp; ret\n");
+#else
+#define EACH(x) x(0) x(1) x(2) x(3) x(4) x(5) x(6) x(7) x(16) x(17) x(18) x(19) x(20) x(21) x(22) x(23) \
+    x(24) x(25) x(26) x(27) x(28) x(29) x(30) x(31)
+#define UPPER(x) x(8) x(9) x(10) x(11) x(12) x(13) x(14) x(15)
+#define FILL(n) "dup v" #n ".2d, x9\n"
+#define FILL_UPPER(n) "mov v" #n ".d[1], x9\n"
+#define KEEP(n) "str d" #n ", [x19, #144+8*" #n "]; mov x9, v" #n ".d[1]; str x9, [x19, #400+8*" #n "]\n"
+#define KEEP_UPPER(n) "mov x9, v" #n ".d[1]; str x9, [x19, #400+8*" #n "]\n"
+__asm__(
+    ".text\n.globl spill\nspill:\n"
+    "ldr x10, [x0, #48]; ldrb w0, [x10]\n"
+    "adrp x11, spilled; ldr x11, [x11, #:lo12:spilled]\n"
+    "ldr x9, =0x5ec7e75ec7e75ec7\n"
+    "sub x12, sp, x11; mov x13, sp\n"
+    "1: str x9, [x12], #8; cmp x12, x13; b.lo 1b\n"
+    EACH(FILL) UPPER(FILL_UPPER)
+    "mov x1, x9; mov x2, x9; mov x3, x9; mov x4, x9; mov x5, x9; mov x6, x9; mov x7, x9; mov x8, x9\n"
+    "mov x10, x9; mov x11, x9; mov x12, x9; mov x13, x9; mov x14, x9; mov x15, x9; mov x16, x9; mov x17, x9; ret\n"
+    ".globl spill_and_forget\nspill_and_forget:\n"
+    "stp x29, x30, [sp, #-32]!; stp x19, x20, [sp, #16]\n"
+    "mov x20, x1; mov x19, x2\n"
+    "bl spill; mov x0, x20; bl hirsel_core_secret_forget\n"
+    "stp x0, x1, [x19, #0]; stp x2, x3, [x19, #16]; stp x4, x5, [x19, #32]; stp x6, x7, [x19, #48]\n"
+    "stp x8, x9, [x19, #64]; stp x10, x11, [x19, #80]; stp x12, x13, [x19, #96]; stp x14, x15, [x19, #112]\n"
+    "stp x16, x17, [x19, #128]\n"
+    EACH(KEEP) UPPER(KEEP_UPPER)
+    "ldp x19, x20, [sp, #16]; ldp x29, x30, [sp], #32; ret\n"
+    ".globl called\ncalled:\n"
+    "stp x29, x30, [sp, #-16]!; mov x9, sp; str x9, [x2]; blr x1; ldp x29, x30, [sp], #16; ret\n");
+#endif
+
+static __attribute__((always_inline)) inline Word *stack(void) {
+    Word sp;
+#ifdef __x86_64__
+    __asm__ volatile("mov %%rsp, %0" : "=r"(sp));
+#else
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+#endif
+    return (Word *)sp;
+}
+
+// Compares by the complement: a register of this program that held MARK would be found as well.
+static volatile Word unmark = ~MARK;
+static __attribute__((always_inline)) inline int marked(Word w) { return !~(w ^ unmark); }
+
+// Fills the dead stack, runs a statement and counts the words of MARK that it leaves there.
+#define SEARCH(marks, statement) do { \
+    volatile Word *base_ = stack() - BELOW; \
+    for (Word i_ = 0; i_ < BELOW; i_++) base_[i_] = 0; \
+    statement; \
+    marks = 0; \
+    for (Word i_ = 0; i_ < BELOW; i_++) marks += marked(base_[i_]); \
+} while (0)
+
+// The helper clears just what it is told of the stack, and every register a call may lose.
+static void forgets(void) {
+#ifdef __x86_64__
+    wide = __builtin_cpu_supports("avx") != 0;
+#endif
+    static const Word depths[] = {1024, 4096, 40000};
+    uint8_t zero = 0;
+    View v[3] = {[2] = {&zero, 1, 0}};
+    for (unsigned i = 0; i < 3; i++) for (Word extra = 0; extra < 2; extra++) {
+        Left left = {0};
+        unsigned marks;
+        spilled = depths[i] + 8 * extra;
+        SEARCH(marks, spill_and_forget(v, depths[i], &left));
+        const Word *held = left.general;
+        for (Word k = 0; k < sizeof left / 8; k++) {
+            if (marked(held[k])) fprintf(stderr, "register word %lu survives\n", k);
+            assert(!marked(held[k]));
+        }
+        if (marks != extra) fprintf(stderr, "depth %lu leaves %u words\n", depths[i], marks);
+        assert(marks == extra);
+    }
+}
+
+// Runs a compiled kernel and holds the stack it touches to the depth its descriptor states.
+static uint8_t measured(const char *name, Kernel kernel, const View *v, Word depth) {
+    Word sp;
+    volatile Word *base = stack() - BELOW;
+    for (Word i = 0; i < BELOW; i++) base[i] = MARK;
+    uint8_t status = called(v, kernel, &sp);
+    Word at = 0;
+    while (base[at] == MARK) at++;
+    Word used = sp - (Word)&base[at];
+    if (used > depth) fprintf(stderr, "%s takes %lu bytes of stack and states %lu\n", name, used, depth);
+    assert(used <= depth);
+    return status;
 }
 
 // Views: one input, witness, a, b, scratch, stage.
@@ -87,6 +223,7 @@ static uint8_t validate(const View *v) {
 static uint8_t first(const View *v) { memcpy(v[5].data, v[0].data, 32); return 0; }
 static uint8_t second(const View *v) { memcpy(v[5].data, v[0].data + 32, 32); return 0; }
 static Kernel same_access, same_refresh;
+static uint32_t access_depth, refresh_depth;
 static uint8_t compare_access(const View *v) { runs++; return same_access(v); }
 static uint8_t compare_refresh(const View *v) { runs++; return same_refresh(v); }
 
@@ -99,7 +236,7 @@ static uint8_t compare_refresh(const View *v) { runs++; return same_refresh(v); 
 #define BYTES_PAIR "996e23b1ade8ef1ded7dcec8271150831837bcef7488fd99b71fa56d0b6d9f19"
 
 enum { VALIDATE, TAKE_A, TAKE_R, SAME_A, SAME_R, DERIVE, SEE, SPLIT, SEE_LAB, ORPHAN, CANCELLING, SEE_32, SEE_PAIR,
-       SEE_OTHER, UNLINKED, OPERATOR, UPDATE, TAPED, ROWS };
+       SEE_OTHER, UNLINKED, OLD, BOTTOMLESS, SPILL, OPERATOR, UPDATE, TAPED, ROWS };
 static Row rows[ROWS + 1];
 static Table table = {ROWS, rows};
 
@@ -121,6 +258,9 @@ static Input inputs[][2] = {
     [SEE_PAIR] = {{.len = 16, .role = ROLE("half:open"), .issuer = 2}},
     [SEE_OTHER] = {{.len = 16, .role = ROLE("half:open"), .issuer = 2}},
     [UNLINKED] = {{.len = ANY, .role = ROLE("key:mac")}},
+    [OLD] = {{.len = ANY, .role = ROLE("key:mac")}},
+    [BOTTOMLESS] = {{.len = ANY, .role = ROLE("key:mac")}},
+    [SPILL] = {{.len = ANY, .role = ROLE("key:mac")}},
     [OPERATOR] = {{.len = ANY, .role = ROLE("key:mac"), .issuer = 1}},
     [UPDATE] = {{.len = ANY, .role = ROLE("key:mac"), .mode = 1}},
     [TAPED] = {{.len = ANY, .role = ROLE("key:mac")}},
@@ -134,7 +274,7 @@ static const Output halves[2] = {{.at = 8, .len = 16, .rights = ROLE(LAB ":half:
 static const Word masks[] = {1, 3};
 
 static void row(int i, const char *contract, Kernel entry, uint32_t outputs, const Output *output, Word disclosed, Word stage) {
-    rows[i] = (Row){.version = 1, .inputs = 1, .outputs = outputs, .updated = NONE, .disclosed = disclosed, .stage = stage,
+    rows[i] = (Row){.version = 2, .inputs = 1, .outputs = outputs, .updated = NONE, .depth = ROOMY, .disclosed = disclosed, .stage = stage,
                     .steps = 1, .entry = entry, .input = inputs[i], .output = output};
     hex(rows[i].contract, contract);
 }
@@ -165,6 +305,10 @@ static void build(void) {
     rows[CANCELLING].entry = cancelling;
     hex(rows[SEE_OTHER].contract, OTHER);
     rows[UNLINKED].version = 0;
+    rows[OLD].version = 1;
+    rows[BOTTOMLESS].depth = 0;
+    rows[SPILL].entry = spill;
+    rows[SPILL].depth = SPILLED;
     rows[TAPED].record = 1;
     rows[ROWS] = rows[SEE];
 }
@@ -284,6 +428,8 @@ static uint8_t calls(Word ctx, Word cfg, Word unused) {
     refuse(ctx, SEE_32, key, none, 2);
     refuse(ctx, SEE_32, kdf, none, 1);
     refuse(ctx, UNLINKED, key, none, 1);
+    refuse(ctx, OLD, key, none, 1);
+    refuse(ctx, BOTTOMLESS, key, none, 1);
     refuse(ctx, ROWS, key, none, 1);
     refuse(ctx, OPERATOR, key, none, 1);
     refuse(ctx, UPDATE, key, none, 1);
@@ -342,6 +488,18 @@ static uint8_t calls(Word ctx, Word cfg, Word unused) {
         assert(r.value == 64 && r.written == 63);
     }
     hirsel_core_limit_exit(ctx);
+
+    // SECRET-2: a kernel's frames go when it returns, whatever it returns. A word below its
+    // depth stays, which shows that this search finds one.
+    for (Word extra = 0; extra < 2; extra++) for (uint8_t verdict = 0; verdict < 2; verdict++) {
+        spilled = SPILLED + 8 * extra;
+        Outcome r;
+        unsigned marks;
+        SEARCH(marks, r = invoke(ctx, SPILL, &key, (Operands){.a = &verdict, .a_len = 1}, 0));
+        assert(r.status == verdict && !r.error);
+        if (marks != extra) fprintf(stderr, "a kernel that returned %u left %u words\n", verdict, marks);
+        assert(marks == extra);
+    }
 
     // Class 0 refuses while a provider records. Class 1 does not.
     Word *provider = (Word *)(cfg + 40), live = *provider;
@@ -441,14 +599,14 @@ static void crossed(Word ctx, int i, Word key, Word other) {
 
 // An issuer refuses an old credential before it compares, so no program gets an unequal pair
 // this far. One changed bit anywhere must do.
-static int misjudged(const char *name, Kernel same) {
+static int misjudged(const char *name, Kernel same, Word depth) {
     int wrong = 0;
     for (int bit = -1; bit < 256; bit++) {
         uint8_t value[32], reference[32], verdict = 7;
         for (int i = 0; i < 32; i++) value[i] = reference[i] = 37 * i + 11;
         if (bit >= 0) value[bit / 8] ^= 1 << bit % 8;
         View v[7] = {{value, 32, 0}, {reference, 32, 0}, [6] = {&verdict, 1, 1}};
-        if (!same(v) && verdict == (bit < 0)) continue;
+        if (!measured(name, same, v, depth) && verdict == (bit < 0)) continue;
         if (!wrong++) fprintf(stderr, "%s: verdict %u for a difference in bit %d\n", name, verdict, bit);
     }
     return wrong;
@@ -591,10 +749,11 @@ static uint8_t launch(Entry body, const Table *t, Word mask) {
 int main(int argc, char **argv) {
     const Word mark = (Word)1 << 59;
     assert(argc == 2);
-    same_access = shipped(argv[1], ACCESS);
-    same_refresh = shipped(argv[1], REFRESH);
-    int wrong = misjudged("compare_access", same_access);
-    wrong += misjudged("compare_refresh", same_refresh);
+    same_access = shipped(argv[1], ACCESS, &access_depth);
+    same_refresh = shipped(argv[1], REFRESH, &refresh_depth);
+    forgets();
+    int wrong = misjudged("compare_access", same_access, access_depth);
+    wrong += misjudged("compare_refresh", same_refresh, refresh_depth);
     assert(!wrong);
     build();
     assert(!launch(calls, &table, mark));
@@ -607,7 +766,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; i++) {
         rows[needed[i]].version = 0;
         assert(!launch(incomplete, &table, mark));
-        rows[needed[i]].version = 1;
+        rows[needed[i]].version = 2;
     }
     puts("Protected calls and their issuer check every right before any private byte");
 }

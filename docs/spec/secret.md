@@ -130,6 +130,14 @@ length, layout and rights of one child and the inputs whose origin it keeps.
 A call must name a descriptor in that table. A row for a kernel that the image
 does not contain has version 0 and denies access. So does an image without a table.
 
+A descriptor also states the most stack that the kernel entry and all it calls take. The
+link computes it from the machine code it places. A kernel that recurses, calls through a
+pointer or calls a routine whose frame the link does not know is refused. When the entry
+returns, on success or refusal, the runtime clears that much dead stack and every general
+and vector register that a call may lose, and keeps only the status. A row that states no
+depth denies access. A signal handled on the same stack while the kernel runs may leave a
+copy of the registers below that depth.
+
 For Eval and native admission the shared `InputGrant` supplies policy,
 source length and the actual layout identity. Validation takes the total
 requested result length. `ValidatedOutput` includes the result

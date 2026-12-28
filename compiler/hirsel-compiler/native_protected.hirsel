@@ -442,6 +442,204 @@ fn protected_table(
     Ok(())
 }
 
+const STACK_PAGE: u64 = 4096
+
+// The bytes that the instruction at `at` moves the stack pointer down or up.
+fn x86_stack_move(code: Bytes, at: u64) -> (u64, u64) {
+    let first = code[at]
+    let op = if first == 0x41 {
+        code[at + 1]
+    } else {
+        first
+    }
+    if op >= 0x50 && op <= 0x57 && first != 0x55 {
+        return (8, 0)
+    }
+    if op >= 0x58 && op <= 0x5F && first != 0x5D {
+        return (0, 8)
+    }
+    if first != 0x48 || code[at + 1] != 0x81 && code[at + 1] != 0x83 {
+        return (0, 0)
+    }
+    let by: u64 = if code[at + 1] == 0x81 {
+        int.widen(ir.word_le::[u32](code, at + 3))
+    } else {
+        int.widen(code[at + 3])
+    }
+    match code[at + 2] {
+        0xEC => (by, 0),
+        0xC4 => (0, by),
+        _ => (0, 0),
+    }
+}
+
+// Whether only pops and `xor edx, edx` stand between the instruction `from` and a `leave`. Such
+// an exit pops the registers saved at the bottom of its frame.
+fn x86_exit(code: Bytes, insns: List[u64], from: u64) -> bool {
+    for i in from .. list.len(insns) {
+        let at = insns[i]
+        if code[at] == 0xC9 {
+            return true
+        }
+        let (_, up) = x86_stack_move(code, at)
+        if up != 8 && (code[at] != 0x31 || code[at + 1] != 0xD2) {
+            return false
+        }
+    }
+    false
+}
+
+// The pair that holds the frame pointer and the return address belongs to the frame.
+fn arm_stack_move(w: u32) -> (u64, u64) {
+    if w == 0xA9BF7BFD || w == 0xA8C17BFD {
+        return (0, 0)
+    }
+    let pair: u64 = int.widen((w >> 15) & 63)
+    let by: u64 = int.widen((w >> 10) & 0xFFF)
+        << if w & 0x400000 == 0 {
+            0u64
+        } else {
+            12
+        }
+    if w & 0xFFE003E0 == 0xA9A003E0 {
+        // stp with a negative step before it
+        (8 * (64 - pair), 0)
+    } else if w & 0xFFE003E0 == 0xA8C003E0 {
+        (0, 8 * pair)
+    } else if w & 0xFF8003FF == 0xD10003FF {
+        (by, 0)
+    } else if w & 0xFF8003FF == 0x910003FF {
+        (0, by)
+    } else {
+        (0, 0)
+    }
+}
+
+// The stack one activation of `item` takes: its frame and the most it saves below that around
+// a call or in a short sequence. Such code gives back what it takes before the next one.
+fn activation_bytes(item: member.Member) -> Result[u64, String] {
+    let Some(c) = member.code_section(item) else {
+        return Error("code without a section")
+    }
+    let s = item.sections[c]
+    let code = ir.slice_list(item.bytes, s.start, s.start + s.len)
+    let arm = match item.header.target {
+        member.X86_64Linux | member.X86_64Windows => false,
+        member.Aarch64Linux | member.Aarch64Darwin => true,
+    }
+    let n = if arm {
+        list.len(code) / 4
+    } else {
+        list.len(item.exec.insns)
+    }
+    let mut opened = item.exec.frame % STACK_PAGE == 0
+    let mut level = 0u64
+    let mut most = 0u64
+    for i in 0u64 .. n {
+        let (down, up) = if arm {
+            arm_stack_move(ir.word_le::[u32](code, 4 * i))
+        } else {
+            x86_stack_move(code, item.exec.insns[i])
+        }
+        if down == STACK_PAGE && item.exec.frame >= STACK_PAGE {
+            continue
+        }
+        if !opened && down == item.exec.frame % STACK_PAGE {
+            opened = true
+            continue
+        }
+        if up > 0 && level == 0 && !arm && x86_exit(code, item.exec.insns, i) {
+            continue
+        }
+        if up > level {
+            return Error("code that gives back stack it did not take")
+        }
+        level = level + down - up
+        most = order.max(most, level)
+    }
+    if !opened || level != 0 {
+        return Error("code whose stack use is not known")
+    }
+    Ok(item.exec.frame + 16 + most)
+}
+
+/// The most stack that the C entry at `entry` in `members` takes below its caller, with all
+/// that it calls. Refuses a call whose stack use the link can't know. `places` holds the index
+/// of each member.
+pub fn kernel_depth(
+    members: List[member.Member],
+    places: member.SymbolTable,
+    entry: u64,
+) -> Result[u32, String] {
+    let names = direct.runtime_names()
+    let mut queue: List[u64] = [entry]
+    let mut rows: Map[u64, u64] = map.new()
+    map.insert(mut rows, entry, 0)
+    let mut bodies: List[stack_proof.StackBody] = list.new()
+    while list.len(bodies) < list.len(queue) {
+        let item = view members[queue[list.len(bodies)]]
+        let frame = activation_bytes(item)?
+        let mut calls: List[u64] = list.new()
+        let mut known = 0u64
+        for r in item.refs {
+            match r.target {
+                member.Pool(_) => continue,
+                member.Slot(_) => return Error("a call through the loader"),
+                member.Runtime(id) => {
+                    let leaf = id >= direct.FIRST_RUNTIME
+                        && int.widen(id - direct.FIRST_RUNTIME) < list.len(names)
+                        && names[int.widen(id - direct.FIRST_RUNTIME)] == "ct_barrier"
+                    if !leaf {
+                        return Error("a routine without a known frame")
+                    }
+                }
+                member.Function(_) => {}
+            }
+            if names_only(r.kind) {
+                return Error("a call through a pointer")
+            }
+            if list.contains(item.exec.calls, r.insn) {
+                known += 1
+            }
+            let Some(at) = member.symbol_get(places, r.target) else {
+                return Error("a call of code that is not linked")
+            }
+            let row = match ir.map_get(rows, at) {
+                Some(row) => row,
+                None => {
+                    let row = list.len(queue)
+                    ir.push(mut queue, at)
+                    map.insert(mut rows, at, row)
+                    row
+                }
+            }
+            ir.push(mut calls, row)
+        }
+        if known != list.len(item.exec.calls) {
+            return Error("a call through a pointer")
+        }
+        ir.push(
+            mut bodies,
+            stack_proof.StackBody(
+                frame: frame,
+                checked: false,
+                taken: false,
+                calls: take calls,
+                callback: false,
+                dispatches: false,
+                releases: ir.empty_list(),
+            ),
+        )
+    }
+    match stack_proof.prove(bodies) {
+        Ok(depth) => Ok(ir.narrow(depth)),
+        Error(stack_proof.Cycle(..)) => Error("functions that call each other"),
+        Error(stack_proof.Deep(bytes: n, ..)) => Error("a chain of calls that takes \(n) bytes"),
+        Error(stack_proof.Taken(..)) => Error("a call through a pointer"),
+        Error(stack_proof.Missing(..)) => Error("a call of code that is not linked"),
+    }
+}
+
 /// Qualifies the rows whose C entry `link` places and gives each its implementation identity.
 /// Returns each entry word as an offset in the launch pool with the entry's offset in the image.
 pub fn qualify_protected(
@@ -466,6 +664,10 @@ pub fn qualify_protected(
     if count != list.len(rows) {
         return Error("a protected table with other rows")
     }
+    let mut places = member.symbol_table()
+    for i in 0u64 .. list.len(link.members) {
+        member.symbol_set(mut places, link.members[i].header.origin, i)
+    }
     for i in 0u64 .. list.len(link.members) {
         let header = view link.members[i].header
         let member.Runtime(id) = header.origin else {
@@ -482,7 +684,10 @@ pub fn qualify_protected(
         for k in 0u64 .. 32 {
             data[pool + row + 112 + k] = review.implementation[k]
         }
-        ir.set_word_le(mut data, pool + row, 1u32)
+        let depth = kernel_depth(link.members, places, i)
+            ?=> |why| "\(review.name): the stack to clear after it is not known: it has \(why)"
+        ir.set_word_le(mut data, pool + row, 2u32)
+        ir.set_word_le(mut data, pool + row + 20, depth)
         ir.push(mut sites, (row + 144, link.starts[i]))
     }
     Ok(take sites)

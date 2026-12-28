@@ -103,6 +103,7 @@ extern fn hirsel_core_group_arm(group: u64) noalloc
 extern fn hirsel_core_group_close(group: u64) noalloc
 extern fn hirsel_core_aes_mode() -> u64 noalloc
 extern fn hirsel_core_field_mode() -> u64 noalloc
+extern fn hirsel_core_secret_forget(depth: u64) noalloc
 extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
 extern fn hirsel_core_index_lock(slot: u64, mutex: u64, extra: u64) noalloc
 extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc

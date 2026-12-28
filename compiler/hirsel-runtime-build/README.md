@@ -261,6 +261,10 @@ a program cannot need one.
   `__errno_location`. Only this helper adds that libc dependency.
 * `rt.wipe(p, n)` and `rt.zero_volatile(p, n)` emit unconditional REP STOSB
   in source order, including for stack storage with no later reads.
+* `rt.forget(depth, ymm)` clears `depth` bytes below the stack pointer that the caller of this
+  function had, and every vector and general register that a call may lose. `ymm` is 1 when the
+  CPU and the kernel keep YMM state. It clears the function's own frame too, so it must come
+  last in a function without a result.
 * `rt.tls_set(word)` and `rt.tls_get()` use one initially zero, local-exec
   ELF TLS slot per runtime object and thread. Link into an executable with
   initialized TLS. A freestanding launcher must establish its thread pointer.
