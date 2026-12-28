@@ -298,8 +298,11 @@ initializer and result types. The following compile-time forms are reserved:
   ([LANG-12](language.md#lang-12-generics)).
 - **Generated declarations or source text.** No declaration, item or source text comes from
   evaluation; every declaration is in a source file of its package ([PROG-1](programs.md#prog-1-packages)).
-- **Compile-time parameters.** No parameter is evaluated at compile time, so a function has
-  one meaning, not one per argument.
+- **Compile-time parameters.** No parameter takes a value at compile time, so a function has
+  one meaning, not one per argument. A constant declared per type takes types only
+  ([LANG-20](language.md#lang-20-constants)).
+- **Per-type constants outside constants.** A function body cannot name `PLAN::[T]`, so generic code
+  does not reach the value for its own `T`.
 - **Constant `Bytes` and function values.** A constant's type has no `Bytes`, `fn` or `StaticFn`
   at any depth: a `List` is never static, and a function value is code, not data. Static bytes
   are `FrozenBytes`, and LANG-20 lists the static types.

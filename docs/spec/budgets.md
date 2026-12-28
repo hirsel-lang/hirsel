@@ -784,7 +784,8 @@ The constant is refused, and its run ends, at the first of these:
 **package comptime budget**, `package_steps` (u64, default 33,554,432). Each
 constant whose run returns spends the steps that run took, counted as above, the entry
 included; a constant another one reads runs once, and its reader spends only its own steps,
-and a constant of a dependency is its own package's. Taken in the order the package declares
+and a constant of a dependency is its own package's. A constant declared per type spends nothing
+itself: each constant that names `PLAN::[T]` spends the steps it takes there. Taken in the order the package declares
 them (module by module as its index lists them, each module's constants in source order),
 the first constant whose steps bring the total past the budget is refused, with `OutOfTime`
 as its cause, the same refusal as a step past its own root bound; each constant before it

@@ -597,7 +597,8 @@ and `core@1/core/Socket` remain distinct even though both are named `Socket`.
 A definition may take type parameters with bounds, `[T: key + send]`. A generic body is
 checked once and uses only the bounds it declares
 ([OWN-23](ownership.md#own-23-generic-bodies)). A direct call to a named generic function
-may write `path::[T, U](args)`. The list fixes every non-region formal in declaration order;
+may write `path::[T, U](args)`, and a constant declared per type is read as `path::[T, U]`
+([LANG-20](#lang-20-constants)). The list fixes every non-region formal in declaration order;
 region formals are still inferred. Types are resolved at the call, checked against their
 formal's bounds there, and add no value operands. A local callable, field, constructor or
 monomorphic function cannot take this list. Missing or extra types are refused at `]` or
@@ -1137,8 +1138,9 @@ constant stack whatever the depth of the value; a finalizer is an ordinary call.
 
 `const N: T = e` declares a manifest or computed constant. `const _` declares an assertion. Its initialiser
 `e` is a **closed expression**: it names literals, constants, functions and types, and no
-local or parameter. Hirsel has no other compile-time code: no marker on a function, no
-compile-time parameter and no compile-time block ([reserved](reserved.md#not-in-v1)).
+local or parameter. `const N[T]: U = e` declares a constant for each type it is asked for
+(**Constants per type**, below). Hirsel has no other compile-time code: no marker on a function, no
+parameter that takes a compile-time value and no compile-time block ([reserved](reserved.md#not-in-v1)).
 
 **Two kinds of constant, one keyword.** A **manifest constant expression** uses only
 literals, operators, tuples, records, plain values, `Inline` array constructions, manifest constants, the
@@ -1317,6 +1319,27 @@ means its constants reach itself. For a computed constant, it means its initiali
 reach a read of the constant, through any function it can reach and any constant those
 read. Reach is PROG-10's slot reach, so this refusal is decided before anything runs.
 
+**Constants per type.** `const PLAN[T: codec]: U = e` takes type parameters with bounds, as a
+generic function does ([LANG-12](#lang-12-generics)), and `U` and `e` may name them. The
+declaration alone is checked once, for every `T` its bounds admit, whether or not anything reads
+it. It has no value of its own and runs nothing.
+- **Reading one.** `PLAN::[Order]` is its value for `Order`: the path, `::` and a type for every
+  parameter, with no `( )`. A function cannot be read this way, and `PLAN::[Order]()` is refused.
+- **Who may read one.** Only the initialiser of a constant, of an assertion or of another constant
+  per type may. A function body reads the constant that holds the value, as in
+  `const ORDERS: Plan = PLAN::[Order]`, so each per-type value a program holds has a declaration that
+  names its type.
+- **What it means.** `PLAN::[Order]` runs `e` with `T` as `Order` inside the run of the constant that
+  names it, as a call to a function with no parameters would. So that constant is computed, its type
+  must be static, and its run's steps count toward the budgets of the package that declares it,
+  not of the package that declares `PLAN` ([MEM-34](budgets.md#mem-34-constant-budgets)). Two constants
+  that name `PLAN::[Order]` run it twice.
+- **Refusal.** When the whole initialiser is `PLAN::[Order]`, the primary site of a refusal is that
+  expression, and the message names it.
+- **Cycles.** A constant per type whose initialiser names itself, directly or through other constants
+  per type, is refused where it is declared, whatever types it names them for. The refusal gives
+  the path.
+
 **Assertions.** A constant named `_`, `const _: T = e`, is an
 **assertion**. Its initialiser is evaluated like any other constant's, manifest or computed,
 and its value is kept nowhere. `_` names nothing, so a module may declare any number of
@@ -1415,6 +1438,21 @@ const NOTE: Option[String] = note(7)                      // reads as Some("note
 ```hirsel
 fn raw() -> Bytes { list.new() }
 const RAW: Bytes = raw()                                  // refused: LANG-20, a Bytes constant is never static
+```
+```text
+type Order: plain { id: u64, total: u32 }
+type Plan { row: u64, page: u64 }
+fn plan(row: u64) -> Plan { Plan(row: row, page: 4096 / row) }
+const PLAN[T: plain]: Plan = plan(bytes[T])
+const ORDERS: Plan = PLAN::[Order]                        // computed: row 12, page 341
+fn orders_per_page() -> u64 { ORDERS.page }
+```
+```text
+const SIZE[T]: u64 = bytes[T]
+fn size() -> u64 { SIZE::[u32] }                          // refused: LANG-20, only a constant's value reads it
+```
+```text
+const DEPTH[T]: u64 = DEPTH::[Option[T]]                  // refused: LANG-20, DEPTH needs itself
 ```
 ```hirsel
 type Lanes { v: Simd[u32, 4], n: u64 }

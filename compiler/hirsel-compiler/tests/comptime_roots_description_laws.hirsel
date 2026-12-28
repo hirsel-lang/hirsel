@@ -1,0 +1,264 @@
+// LANG-20: constants declared per type.
+const PLANS: String =
+    #|type Order: plain { id: u64, total: u32 }
+    #|type Pair[T: plain]: plain { left: T, right: T }
+    #|const SIZE[T: plain]: u64 = bytes[T]
+    #|const TWICE[T: plain]: u64 = SIZE::[T] * 2 + SIZE::[Pair[T]]
+    #|const LABEL[T: plain]: String = label(bytes[T])
+    #|fn label(n: u64) -> String { "\(n) bytes" }
+    #|const ORDER: u64 = SIZE::[Order]
+    #|const PAIR: u64 = TWICE::[Pair[Order]]
+    #|const NOTE: String = LABEL::[u32]
+    #|
+
+@test
+fn a_constant_declared_per_type_has_the_value_of_each_type_requested() -> Result[(), ()] {
+    // MEM-33: an Order counts 8 + 4 bytes, a pair of them 24 and a pair of those pairs 48.
+    let claim = "ORDER == 12 && PAIR == 96 && NOTE == \"4 bytes\""
+    assert(rn_gave(
+        "\(PLANS)const _: () = assert(\(claim))\nfn main() -> u64 { if \(claim) { 42 } else { 1 } }\n",
+        42,
+        "",
+    ))
+    Ok(())
+}
+
+@test
+fn a_constant_declared_per_type_is_checked_where_it_is_declared() -> Result[(), ()] {
+    for (
+        text,
+        wanted,
+    ) in [
+        ("const BAD[T: key]: u32 = \"no\"\n", "String"),
+        (
+            "fn low[T: ordered](a: T, b: T) -> bool { a < b }\nfn both[T: key](x: Option[T]) -> u32 { 1 }\nconst BAD[T]: u32 = both::[T](None)\n",
+            "key",
+        ),
+        // The request must satisfy the bound that the declaration states.
+        ("type Raw { n: u64 }\nconst ONE[T: key]: u32 = 1\nconst X: u32 = ONE::[Raw]\n", "key"),
+    ] {
+        let Error(message) = checked(text) else {
+            fail("accepted \(text)")
+        }
+        if !string.contains(message, wanted) {
+            fail("\(message) lacks \(wanted)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn only_the_value_of_a_constant_requests_one_per_type() -> Result[(), ()] {
+    let one = "const ONE[T]: u32 = 1\nfn two[T]() -> u32 { 2 }\n"
+    for (
+        text,
+        wanted,
+    ) in [
+        ("fn f() -> u32 { ONE::[u64] }\n", "only the value of a constant reads `ONE`"),
+        ("const X: u32 = ONE::[u64]()\n", "Read it as `ONE::[..]`"),
+        ("const X: u32 = two::[u64]\n", "Call a function with `(..)`"),
+    ] {
+        let Error(message) = checked("\(one)\(text)") else {
+            fail("accepted \(text)")
+        }
+        if !string.contains(message, wanted) {
+            fail("\(message) lacks \(wanted)")
+        }
+    }
+    assert(checked("\(one)const X: u32 = ONE::[u64] + two::[u64]()\n") == Ok(()))
+    Ok(())
+}
+
+@test
+fn constants_declared_per_type_refuse_a_cycle_without_a_request() -> Result[(), ()] {
+    for (
+        text,
+        path,
+    ) in [
+        ("const A[T]: u32 = A::[Option[T]]\n", "`A` -> `A`"),
+        ("const A[T]: u32 = B::[T]\nconst B[T]: u32 = A::[List[T]] + 1\n", "`A` -> `B` -> `A`"),
+    ] {
+        let Error(message) = checked(text) else {
+            fail("accepted \(text)")
+        }
+        if !string.contains(message, "constants depend on each other: \(path)") {
+            fail(message)
+        }
+    }
+    // Reading one twice makes no cycle.
+    assert(
+        checked(
+            "const A[T]: u32 = B::[T] + B::[T]\nconst B[T]: u32 = 1\nconst X: u32 = A::[u8] + B::[u8]\n",
+        )
+            == Ok(()),
+    )
+    // A named constant in the chain.
+    let Error(message) = checked("const A[T]: u32 = X\nconst X: u32 = A::[u8]\n") else {
+        fail("accepted a cycle through X")
+    }
+    assert(string.contains(message, "LANG-20") || string.contains(message, "itself"))
+    Ok(())
+}
+
+// ORDER and LINE request PLAN, and TOTAL reads both.
+fn requested_program() -> String {
+    clone(
+        #|type Order: plain { id: u64, total: u32 }
+        #|type Line: plain { item: u64 }
+        #|const PLAN[T: plain]: u64 = plan(bytes[T])
+        #|const ORDER: u64 = PLAN::[Order]
+        #|const LINE: u64 = PLAN::[Line]
+        #|const TOTAL: u64 = sum(ORDER, LINE)
+        #|const APART: u64 = apart()
+        #|fn plan(size: u64) -> u64 { size }
+        #|fn sum(a: u64, b: u64) -> u64 { a + b }
+        #|fn apart() -> u64 { 5 }
+        #|fn plain() -> u64 { 1 }
+        #|pub fn main() -> Result[(), Exit] { assert(plain() + TOTAL + APART > 0); Ok(()) }
+        #|
+        ,
+    )
+}
+
+@test
+fn an_edit_runs_again_only_the_requests_it_can_change() {
+    let start = requested_program()
+    let mut base = check.no_checkpoint()
+    let m = read_single(start)
+    let (_, first) = proof_within(mut base, clone(m), Some(resumed_entry(m, 16777216)), true)
+    assert(first == 4)
+    for (from, to, runs) in [
+        ("plain() -> u64 { 1 }", "plain() -> u64 { 2 }", 0u64),
+        // Both requests run and give what they gave, so TOTAL stands.
+        ("{ size }", "{ 0 + size }", 2u64),
+        ("{ size }", "{ 1 + size }", 3u64),
+        ("{ 5 }", "{ 6 }", 1u64),
+    ] {
+        let edited = read_single(swap(start, from, to))
+        let mut warm = clone(base)
+        let (
+            _,
+            ran,
+        ) = proof_within(mut warm, clone(edited), Some(resumed_entry(edited, 16777216)), true)
+        if ran != runs {
+            fail("\(ran) runs, not \(runs), after \(to)")
+        }
+        let (_, back) = proof_within(mut warm, clone(m), Some(resumed_entry(m, 16777216)), true)
+        if back != runs {
+            fail("\(back) runs, not \(runs), back from \(to)")
+        }
+    }
+    // An edited declaration gives what a fresh build gives, which `proof_within` checks.
+    for (
+        from,
+        to,
+    ) in [
+        ("= plan(bytes[T])", "= plan(bytes[T]) + 1"),
+        ("total: u32 }", "total: u32, tax: u32, note: u64 }"),
+        ("PLAN::[Line]", "PLAN::[Order]"),
+    ] {
+        let edited = read_single(swap(start, from, to))
+        let mut warm = clone(base)
+        let _ = proof_within(mut warm, clone(edited), Some(resumed_entry(edited, 16777216)), true)
+        let _ = proof_within(mut warm, clone(m), Some(resumed_entry(m, 16777216)), true)
+    }
+}
+
+@test
+fn a_request_past_its_budget_is_refused_at_the_request_in_the_same_order_when_reused() {
+    let text =
+        #|const PLAN[T]: u32 = spin(40)
+        #|const ONE: u32 = PLAN::[u8]
+        #|const TWO: u32 = PLAN::[u8]
+        #|const THREE: u32 = PLAN::[u16]
+        #|fn spin(n: u32) -> u32 { let mut i = 0u32; while i < n { i += 1 }; i }
+        #|pub fn main() -> Result[(), Exit] { assert(ONE + TWO + THREE == 120); Ok(()) }
+        #|
+    let m = read_single(text)
+    let mut low = 0u64
+    let mut limit = 4096u64
+    while low + 1 < limit {
+        let mid = low + (limit - low) / 2
+        let mut blank = check.no_checkpoint()
+        let mut ran = 0u64
+        if list.is_empty(
+            observe_within(mut blank, clone(m), Some(metered_entry(m, mid)), mut ran).errors,
+        ) {
+            limit = mid
+        } else {
+            low = mid
+        }
+    }
+    let mut base = check.no_checkpoint()
+    let _ = proof_within(mut base, clone(m), Some(metered_entry(m, limit)), true)
+    // Every request charges its package, so a third of the budget admits ONE, and two thirds TWO.
+    // `proof_within` holds the warm refusal to the fresh one.
+    for (
+        steps,
+        at,
+    ) in [
+        (limit - 1, "PLAN::[u16]"),
+        (limit / 3 * 2 - 1, "PLAN::[u8]\nconst THREE"),
+        (limit / 3 - 1, "PLAN::[u8]\nconst TWO"),
+    ] {
+        let mut warm = clone(base)
+        let (seen, _) = proof_within(mut warm, clone(m), Some(metered_entry(m, steps)), false)
+        let (message, span, _) = view seen.errors[0]
+        assert(
+            string.contains(message, "PLAN::[")
+                && string.contains(message, "package_steps=\(steps)"),
+        )
+        if span.start != place_of(text, at) {
+            fail("\(steps) steps: refused at \(span.start): \(message)")
+        }
+    }
+}
+
+@test
+fn a_request_from_another_package_charges_the_package_that_asks() {
+    let read = fn() -> source.syntax.Module {
+        let Ok(
+            take m,
+        ) = scope_read(
+            [scope_package("lib@1", "lib", []), scope_package("app@1", "app", [("lib", 2u32)])],
+            ["lib", "app"],
+            [
+                (
+                    2u32,
+                    ["lib"],
+                    "pub const PLAN[T]: u32 = spin(40)\nfn spin(n: u32) -> u32 { let mut i = 0u32; while i < n { i += 1 }; i }\n",
+                ),
+                (
+                    3u32,
+                    ["app"],
+                    "const ONE: u32 = lib.PLAN::[u8]\npub fn main() -> Result[(), Exit] { assert(ONE == 40); Ok(()) }\n",
+                ),
+            ],
+        ) else {
+            fail("unread")
+        }
+        take m
+    }
+    let m = read()
+    for (charged, accepted) in [(2u64, true), (3u64, false)] {
+        let mut entry = resumed_entry(m, 16777216)
+        entry.comptime[charged].package_steps = 1
+        let mut blank = check.no_checkpoint()
+        let mut ran = 0u64
+        let seen = observe_within(mut blank, clone(m), Some(entry), mut ran)
+        assert(list.is_empty(seen.errors) == accepted)
+    }
+}
+
+@test
+fn a_constant_that_holds_bytes_inside_another_type_is_told_to_freeze_that_part() -> Result[(), ()] {
+    for text in ["const X: Option[Bytes] = None\n", "const X: (u8, Bytes) = (1, b\"a\")\n"] {
+        let Error(message) = checked(text) else {
+            fail("accepted \(text)")
+        }
+        assert(string.contains(message, "write FrozenBytes in place of Bytes in the declared type"))
+        // The hint that a whole Bytes constant gets would declare another type here.
+        assert(!string.contains(message, "const X: FrozenBytes"))
+    }
+    Ok(())
+}
