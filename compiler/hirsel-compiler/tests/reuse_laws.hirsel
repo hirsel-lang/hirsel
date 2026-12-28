@@ -6320,3 +6320,135 @@ fn probe_div_rem_reuse() {
         assert(count_div_rem(done, ir.Rem, ty) < 2, graph.print(done))
     }
 }
+
+@test
+fn lower_proof_carrying_facts_replay_invalidation_and_equivalence() {
+    // 1. Effect/CallMemory premise replay across pure constant edit, invalidation on call edit.
+    let (m_a, _, raw_a) = wf_lower(
+        #|fn f_pure(xs: Bytes, n: u64) -> u64 {
+        #|    let mut s = 1u64
+        #|    for i in 0u64 .. n {
+        #|        if i < list.len(xs) { s += int.widen(xs[i]) }
+        #|    }
+        #|    s
+        #|}
+        #|
+        ,
+    )
+    let (m_b, _, raw_b) = wf_lower(
+        #|fn f_pure(xs: Bytes, n: u64) -> u64 {
+        #|    let mut s = 99u64
+        #|    for i in 0u64 .. n {
+        #|        if i < list.len(xs) { s += int.widen(xs[i]) }
+        #|    }
+        #|    s
+        #|}
+        #|
+        ,
+    )
+    let (m_c, _, raw_c) = wf_lower(
+        #|fn f_pure(mut xs: Bytes, n: u64) -> u64 {
+        #|    let mut s = 99u64
+        #|    for i in 0u64 .. n {
+        #|        list.push(mut xs, 1u8)
+        #|        if i < list.len(xs) { s += int.widen(xs[i]) }
+        #|    }
+        #|    s
+        #|}
+        #|
+        ,
+    )
+    let ba = raw_a[wf_fn_index(m_a, "f_pure")]
+    let bb = raw_b[wf_fn_index(m_b, "f_pure")]
+    let bc = raw_c[wf_fn_index(m_c, "f_pure")]
+    let mut cache = lower.empty_lower_fact_cache()
+    let mem_a = lower.effect_memory_summary(ba, mut cache)
+    assert(lower.lower_fact_stats(cache).derived == 1)
+    assert(lower.lower_fact_stats(cache).replayed == 0)
+    // Pure constant edit (1u64 -> 99u64) preserves effect premise and replays in O(1).
+    let mem_b = lower.effect_memory_summary(bb, mut cache)
+    assert(lower.lower_fact_stats(cache).replayed == 1)
+    assert(lower.lower_fact_stats(cache).invalidated == 0)
+    let mut clean_b = lower.empty_lower_fact_cache()
+    assert(mem_b == lower.effect_memory_summary(bb, mut clean_b))
+    assert(mem_a == mem_b)
+    // Adding a mutating `list.push` call changes the effect premise and invalidates.
+    let mem_c = lower.effect_memory_summary(bc, mut cache)
+    assert(lower.lower_fact_stats(cache).invalidated == 1)
+    let mut clean_c = lower.empty_lower_fact_cache()
+    assert(mem_c == lower.effect_memory_summary(bc, mut clean_c))
+
+    // 2. Bounds/room/dom (`LowerBoundWord`) premise replay & invalidation.
+    let (mb1, _, rb1) = wf_lower(
+        #|fn bounded(x: u64) -> u64 {
+        #|    let k = (x & 15u64) + 1u64
+        #|    k
+        #|}
+        #|
+        ,
+    )
+    let (mb2, _, rb2) = wf_lower(
+        #|fn bounded(x: u64) -> u64 {
+        #|    let k = (x & 63u64) + 1u64
+        #|    k
+        #|}
+        #|
+        ,
+    )
+    let b1 = rb1[wf_fn_index(mb1, "bounded")]
+    let b2 = rb2[wf_fn_index(mb2, "bounded")]
+    let mut bcache = lower.empty_lower_fact_cache()
+    let v_last: u64 = int.widen(b1.values) - 1
+    let Some((d1, w1)) = lower.derive_bound_word_for_body(b1, v_last, 0, mut bcache) else {
+        fail("missing first LowerBoundWord")
+    }
+    let Some(
+        (d1_again, w1_again),
+    ) = lower.derive_bound_word_for_body(b1, v_last, 0, mut bcache) else {
+        fail("missing replayed LowerBoundWord")
+    }
+    assert(d1 == d1_again && w1 == w1_again)
+    assert(lower.lower_fact_stats(bcache).replayed >= 1)
+    let v_last2: u64 = int.widen(b2.values) - 1
+    let Some((d2, w2)) = lower.derive_bound_word_for_body(b2, v_last2, 0, mut bcache) else {
+        fail("missing invalidated LowerBoundWord")
+    }
+    assert(d2 != d1)
+    assert(w2.top != w1.top || w2.room != w1.room)
+
+    // 3. Multi-loop retain + reuse cached vs clean equivalence (bit-for-bit identical IR).
+    let (mm, _, rm) = wf_lower(
+        #|fn two_loops(xs: Bytes, ys: Bytes, n: u64) -> u64 {
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n {
+        #|        if i < list.len(xs) { s += int.widen(xs[i]) }
+        #|    }
+        #|    for j in 0u64 .. n {
+        #|        if j < list.len(ys) { s += int.widen(ys[j]) }
+        #|    }
+        #|    s
+        #|}
+        #|
+        ,
+    )
+    let bm = rm[wf_fn_index(mm, "two_loops")]
+    let mut k_clean = lower.nothing_known()
+    let clean_reuse = option.unwrap_or(lower.reuse_words(bm, mut k_clean), clone(bm))
+    let mut k_cached = lower.nothing_known()
+    let mut lcache = lower.empty_lower_fact_cache()
+    let cached_reuse = option.unwrap_or(
+        lower.reuse_words_cached(bm, mut k_cached, mut lcache),
+        clone(bm),
+    )
+    assert(graph.print(cached_reuse) == graph.print(clean_reuse))
+    // Re-running retain_headers_cached on the same body replays loop retain facts in O(1).
+    let mut rk1 = lower.nothing_known()
+    let ret1 = lower.retain_headers_cached(bm, mut rk1, mut lcache)
+    let rep_before = lower.lower_fact_stats(lcache).replayed
+    let mut rk2 = lower.nothing_known()
+    let ret2 = lower.retain_headers_cached(bm, mut rk2, mut lcache)
+    assert(lower.lower_fact_stats(lcache).replayed > rep_before)
+    let p1 = graph.print(option.unwrap_or(ret1, clone(bm)))
+    let p2 = graph.print(option.unwrap_or(ret2, clone(bm)))
+    assert(p1 == p2)
+}

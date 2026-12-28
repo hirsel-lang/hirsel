@@ -2677,3 +2677,1164 @@ fn scoped_answer(
     put_digest(mut buf, extra)
     digest_bytes(buf)
 }
+
+// Proof-carrying optimization facts keyed by exact premise digest.
+// Each fact carries the digest of ONLY the premises that justify it so unrelated edits replay
+// in O(1) while any premise edit deterministically invalidates only affected facts.
+pub type OptFactKind: key + plain =
+    OptNoAlloc
+    | OptEffect
+    | OptBorrowAlias
+    | OptLayoutRange
+    | OptBoundsRoom
+    | OptRetainReuse
+
+pub fn opt_fact_kind_tag(kind: OptFactKind) -> u8 {
+    match kind {
+        OptNoAlloc => 1,
+        OptEffect => 2,
+        OptBorrowAlias => 3,
+        OptLayoutRange => 4,
+        OptBoundsRoom => 5,
+        OptRetainReuse => 6,
+    }
+}
+
+pub fn opt_fact_kind_name(kind: OptFactKind) -> String {
+    match kind {
+        OptNoAlloc => "noalloc",
+        OptEffect => "effect",
+        OptBorrowAlias => "borrow_alias",
+        OptLayoutRange => "layout_range",
+        OptBoundsRoom => "bounds_room",
+        OptRetainReuse => "retain_reuse",
+    }
+}
+
+// Aligned 1:1 with `lower_bounds.hirsel`'s `BoundWord` (`top`, `nonzero`, `length`, `is_start`,
+// `room`, `answers`) plus the dominator-tree digest (`dom_digest`) from `BoundGraph.dom`.
+pub type CarriedBoundWord: plain + key {
+    top: u64,
+    nonzero: bool,
+    length: bool,
+    is_start: bool,
+    room: u64,
+    answers: u32,
+    dom_digest: Digest,
+}
+
+pub fn unconstrained_bound_word(dom_digest: Digest) -> CarriedBoundWord {
+    CarriedBoundWord(
+        top: 18446744073709551615,
+        nonzero: false,
+        length: false,
+        is_start: false,
+        room: 0,
+        answers: 0,
+        dom_digest: dom_digest,
+    )
+}
+
+pub type OptFactPayload: key =
+    NoAllocPayload(noalloc: bool, waits: bool, secret_fn: bool, private_kernel: bool)
+    | EffectPayload(
+        waits: bool,
+        noalloc: bool,
+        callee_count: u32,
+        callees_noalloc: bool,
+        callees_wait: bool,
+    )
+    | BorrowAliasPayload(borrow_digest: Digest, param_count: u32, mut_params: u32, view_params: u32)
+    | LayoutRangePayload(
+        layout_digest: Digest,
+        sealed: bool,
+        ranged_fields: u32,
+        range_digest: Digest,
+    )
+    | BoundsRoomPayload(word: CarriedBoundWord, ordered: bool, minimum: u64)
+    | RetainReusePayload(eligible: bool, loop_count: u32, retained_words: u32, proof_digest: Digest)
+
+pub type OptFactEntry: key {
+    owner: String,
+    kind: OptFactKind,
+    premise_digest: Digest,
+    fact_digest: Digest,
+    payload: OptFactPayload,
+}
+
+pub type OptFactStats: plain + key {
+    replayed: u64,
+    derived: u64,
+    invalidated: u64,
+    dropped: u64,
+}
+
+pub type OptFactStore {
+    entries: List[OptFactEntry],
+    index: Map[String, u64],
+    last: OptFactStats,
+    total: OptFactStats,
+    outline_guard: Digest,
+    outline_context: Digest,
+    fn_count: u64,
+    rec_count: u64,
+    range_digest: Digest,
+    layout_hashes: List[Digest],
+    borrow_hashes: List[Digest],
+}
+
+pub fn zero_opt_fact_stats() -> OptFactStats {
+    OptFactStats(replayed: 0, derived: 0, invalidated: 0, dropped: 0)
+}
+
+pub fn empty_opt_fact_store() -> OptFactStore {
+    OptFactStore(
+        entries: ir.empty_list(),
+        index: map.new(),
+        last: zero_opt_fact_stats(),
+        total: zero_opt_fact_stats(),
+        outline_guard: [0; 8],
+        outline_context: [0; 8],
+        fn_count: 0,
+        rec_count: 0,
+        range_digest: [0; 8],
+        layout_hashes: ir.empty_list(),
+        borrow_hashes: ir.empty_list(),
+    )
+}
+
+fn opt_all_ranges_digest(c: Ctx) -> Digest {
+    if map.len(c.ranges) == 0 {
+        return [0; 8]
+    }
+    let mut keys: List[u64] = list.with_capacity(map.len(c.ranges))
+    for (k, _) in c.ranges {
+        ir.push(mut keys, k)
+    }
+    list.sort(
+        mut keys,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut buf: Bytes = list.with_capacity(16 + list.len(keys) * 24)
+    put_u8(mut buf, 0xA9)
+    put_u64(mut buf, list.len(keys))
+    for k in keys {
+        if let Some(r) = ir.map_get(c.ranges, k) {
+            put_u64(mut buf, k)
+            match opt_limit_value(c, r.lo) {
+                Some(v) => {
+                    put_u8(mut buf, 1)
+                    put_u64(mut buf, v)
+                }
+                None => put_u8(mut buf, 0),
+            }
+            match opt_limit_value(c, r.hi) {
+                Some(v) => {
+                    put_u8(mut buf, 1)
+                    put_u64(mut buf, v)
+                }
+                None => put_u8(mut buf, 0),
+            }
+        }
+    }
+    digest_bytes(buf)
+}
+
+pub fn opt_fact_key(kind: OptFactKind, owner: String) -> String {
+    ir.cat3(opt_fact_kind_name(kind), ":", owner)
+}
+
+pub fn opt_fact_count(store: OptFactStore) -> u64 {
+    list.len(store.entries)
+}
+
+pub fn opt_fact_get(store: OptFactStore, kind: OptFactKind, owner: String) -> Option[OptFactEntry] {
+    let key = opt_fact_key(kind, owner)
+    let slot = name_index(store.index, key)?
+    if slot < list.len(store.entries) {
+        Some(ir.dup(store.entries[slot]))
+    } else {
+        None
+    }
+}
+
+// Replays a carried optimization fact in O(1) ONLY when its exact premise digest matches.
+pub fn opt_fact_lookup(
+    store: OptFactStore,
+    kind: OptFactKind,
+    owner: String,
+    premise_digest: Digest,
+) -> Option[OptFactEntry] {
+    let entry = opt_fact_get(store, kind, owner)?
+    if entry.premise_digest == premise_digest {
+        Some(take entry)
+    } else {
+        None
+    }
+}
+
+fn put_opt_fact_payload(mut buf: Bytes, payload: OptFactPayload) {
+    match payload {
+        NoAllocPayload(noalloc: na, waits: w, secret_fn: sec, private_kernel: pk) => {
+            put_u8(mut buf, 1)
+            put_bool(mut buf, na)
+            put_bool(mut buf, w)
+            put_bool(mut buf, sec)
+            put_bool(mut buf, pk)
+        }
+        EffectPayload(
+            waits: w,
+            noalloc: na,
+            callee_count: cc,
+            callees_noalloc: cna,
+            callees_wait: cw,
+        ) => {
+            put_u8(mut buf, 2)
+            put_bool(mut buf, w)
+            put_bool(mut buf, na)
+            put_u32(mut buf, cc)
+            put_bool(mut buf, cna)
+            put_bool(mut buf, cw)
+        }
+        BorrowAliasPayload(borrow_digest: bd, param_count: pc, mut_params: mp, view_params: vp) => {
+            put_u8(mut buf, 3)
+            put_digest(mut buf, bd)
+            put_u32(mut buf, pc)
+            put_u32(mut buf, mp)
+            put_u32(mut buf, vp)
+        }
+        LayoutRangePayload(layout_digest: ld, sealed: s, ranged_fields: rf, range_digest: rd) => {
+            put_u8(mut buf, 4)
+            put_digest(mut buf, ld)
+            put_bool(mut buf, s)
+            put_u32(mut buf, rf)
+            put_digest(mut buf, rd)
+        }
+        BoundsRoomPayload(word: w, ordered: ord, minimum: min) => {
+            put_u8(mut buf, 5)
+            put_u64(mut buf, w.top)
+            put_bool(mut buf, w.nonzero)
+            put_bool(mut buf, w.length)
+            put_bool(mut buf, w.is_start)
+            put_u64(mut buf, w.room)
+            put_u32(mut buf, w.answers)
+            put_digest(mut buf, w.dom_digest)
+            put_bool(mut buf, ord)
+            put_u64(mut buf, min)
+        }
+        RetainReusePayload(eligible: el, loop_count: lc, retained_words: rw, proof_digest: pd) => {
+            put_u8(mut buf, 6)
+            put_bool(mut buf, el)
+            put_u32(mut buf, lc)
+            put_u32(mut buf, rw)
+            put_digest(mut buf, pd)
+        }
+    }
+}
+
+pub fn opt_fact_payload_digest(kind: OptFactKind, payload: OptFactPayload) -> Digest {
+    let mut buf: Bytes = list.with_capacity(96)
+    put_u8(mut buf, 0xF0)
+    put_u8(mut buf, opt_fact_kind_tag(kind))
+    put_opt_fact_payload(mut buf, payload)
+    digest_bytes(buf)
+}
+
+pub fn opt_fact_digest(
+    owner: String,
+    kind: OptFactKind,
+    premise_digest: Digest,
+    payload: OptFactPayload,
+) -> Digest {
+    let mut buf: Bytes = list.with_capacity(128)
+    put_u8(mut buf, 0xF1)
+    put_u8(mut buf, opt_fact_kind_tag(kind))
+    put_str(mut buf, owner)
+    put_digest(mut buf, premise_digest)
+    put_opt_fact_payload(mut buf, payload)
+    digest_bytes(buf)
+}
+
+pub fn make_opt_fact(
+    owner: String,
+    kind: OptFactKind,
+    premise_digest: Digest,
+    payload: OptFactPayload,
+) -> OptFactEntry {
+    let fact_digest = opt_fact_digest(owner, kind, premise_digest, payload)
+    OptFactEntry(
+        owner: ir.dup(owner),
+        kind: kind,
+        premise_digest: premise_digest,
+        fact_digest: fact_digest,
+        payload: payload,
+    )
+}
+
+fn opt_fact_put(mut store: OptFactStore, take entry: OptFactEntry) {
+    let key = opt_fact_key(entry.kind, entry.owner)
+    if let Some(slot) = name_index(store.index, key) {
+        store.entries[slot] = take entry
+    } else {
+        let slot = list.len(store.entries)
+        index_name(mut store.index, take key, slot)
+        ir.push(mut store.entries, take entry)
+    }
+}
+
+// Canonical order-independent digest of all carried optimization facts for equivalence laws.
+pub fn opt_fact_store_digest(store: OptFactStore) -> Digest {
+    let mut rows: List[(String, Digest, Digest)] = list.with_capacity(list.len(store.entries))
+    for i in 0u64 .. list.len(store.entries) {
+        let e = view store.entries[i]
+        ir.push(mut rows, (opt_fact_key(e.kind, e.owner), e.premise_digest, e.fact_digest))
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: (String, Digest, Digest), b: (String, Digest, Digest)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut buf: Bytes = list.with_capacity(list.len(rows) * 72 + 16)
+    put_u8(mut buf, 0xF2)
+    put_u64(mut buf, list.len(rows))
+    for row in rows {
+        put_str(mut buf, row.0)
+        put_digest(mut buf, row.1)
+        put_digest(mut buf, row.2)
+    }
+    digest_bytes(buf)
+}
+
+fn hash_type_effect_surface(mut buf: Bytes, c: Ctx, ty: u32) {
+    if int.widen(ty) >= list.len(c.tys) {
+        put_u8(mut buf, 0)
+        return
+    }
+    match c.tys[int.widen(ty)] {
+        types.CallableOf(scope: sc, muts: ms, takes: ts, waits: w, noalloc: na, ..) => {
+            put_u8(mut buf, 1)
+            put_u8(mut buf, sc)
+            put_u64(mut buf, ms)
+            put_u64(mut buf, ts)
+            put_bool(mut buf, w)
+            put_bool(mut buf, na)
+        }
+        types.Fixed
+            | types.RecordOf(..)
+            | types.SumOf(..)
+            | types.ListOf(..)
+            | types.ColumnsOf(..)
+            | types.MapOf(..)
+            | types.SimdOf(..)
+            | types.InlineOf(..)
+            | types.OptionOf(..)
+            | types.OptionViewOf(..)
+            | types.ResultOf(..)
+            | types.TupleOf(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.CodeOf(..)
+            | types.StaticFnOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.BoxOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskSetOf(..)
+            | types.TaskOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.FrozenBuffer
+            | types.Formal(..)
+            | types.Applied(..) => put_u8(mut buf, 0),
+    }
+}
+
+fn opt_noalloc_premise(m: source.syntax.Module, c: Ctx, idx: RevIndex, i: u64) -> Digest {
+    let f = m.functions[i]
+    let mut buf: Bytes = list.with_capacity(96)
+    put_u8(mut buf, 0xA1)
+    put_str(mut buf, idx.fn_names[i])
+    put_u8(mut buf, f.visibility)
+    put_bool(mut buf, f.noalloc)
+    put_bool(mut buf, f.waits)
+    put_bool(mut buf, f.secret_fn)
+    put_bool(mut buf, f.private_kernel)
+    if i < list.len(c.signatures) {
+        let sig = view c.signatures[i]
+        put_u64(mut buf, list.len(sig.params))
+        for k in 0u64 .. list.len(sig.params) {
+            put_u8(mut buf, sig.modes[k])
+            hash_type_effect_surface(mut buf, c, sig.params[k])
+        }
+        hash_type_effect_surface(mut buf, c, sig.result)
+    } else {
+        put_u64(mut buf, 0)
+    }
+    digest_bytes(buf)
+}
+
+fn derive_noalloc_fact(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    i: u64,
+    premise: Digest,
+) -> OptFactEntry {
+    let f = m.functions[i]
+    make_opt_fact(
+        idx.fn_names[i],
+        OptNoAlloc,
+        premise,
+        NoAllocPayload(
+            noalloc: f.noalloc,
+            waits: f.waits,
+            secret_fn: f.secret_fn,
+            private_kernel: f.private_kernel,
+        ),
+    )
+}
+
+fn opt_limit_value(c: Ctx, end: Limit) -> Option[u64] {
+    match end {
+        FixedValue(bits) => Some(bits),
+        ConstantRow(i) => if i < list.len(c.const_bits) {
+            Some(c.const_bits[i])
+        } else {
+            None
+        },
+    }
+}
+
+fn opt_layout_range_premise(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    r: u32,
+) -> (Digest, u32, Digest) {
+    let key: u64 = int.widen(r)
+    let row = m.records[key]
+    let layout = private_layout(m, c, r)
+    let mut range_buf: Bytes = list.with_capacity(64)
+    put_u8(mut range_buf, 0xA4)
+    let mut ranged = 0u32
+    for k in low(row.fields) .. high(row.fields) {
+        if let Some(interval) = ir.map_get(c.ranges, k) {
+            ranged += 1
+            put_u32(mut range_buf, ir.narrow(k - low(row.fields)))
+            limit_hash(m, c, mut idx, mut range_buf, interval.lo)
+            limit_hash(m, c, mut idx, mut range_buf, interval.hi)
+        }
+    }
+    let range_digest = digest_bytes(range_buf)
+    let mut buf: Bytes = list.with_capacity(128)
+    put_u8(mut buf, 0xA4)
+    put_str(mut buf, idx.rec_names[key])
+    put_bool(mut buf, row.sealed)
+    put_digest(mut buf, layout)
+    put_u32(mut buf, ranged)
+    put_digest(mut buf, range_digest)
+    if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
+        put_u32(mut buf, row.fields.len)
+        for k in low(row.fields) .. high(row.fields) {
+            if k < list.len(c.field_ty) {
+                hash_resolved_type(mut buf, m, c, mut idx, c.field_ty[k])
+            }
+        }
+    }
+    (digest_bytes(buf), ranged, range_digest)
+}
+
+fn opt_borrow_alias_premise(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    layout_store: OptFactStore,
+) -> (Digest, Digest, u32, u32, u32) {
+    let g: u32 = ir.narrow(i)
+    let borrow_digest = borrow_summary_hash(c, g)
+    let f = m.functions[i]
+    let mut buf: Bytes = list.with_capacity(128)
+    put_u8(mut buf, 0xA3)
+    put_str(mut buf, idx.fn_names[i])
+    put_digest(mut buf, borrow_digest)
+    let mut param_count = 0u32
+    let mut mut_params = 0u32
+    let mut view_params = 0u32
+    if i < list.len(c.signatures) {
+        let sig = view c.signatures[i]
+        param_count = ir.narrow(list.len(sig.params))
+        put_u32(mut buf, param_count)
+        for k in 0u64 .. list.len(sig.params) {
+            let md = sig.modes[k]
+            put_u8(mut buf, md)
+            if md == source.syntax.MUT {
+                mut_params += 1
+            }
+            let ty = sig.params[k]
+            if int.widen(ty) < list.len(c.tys) {
+                if let types.ViewParamOf(..) = c.tys[int.widen(ty)] {
+                    view_params += 1
+                }
+                if let types.RecordOf(rec) = c.tys[int.widen(ty)] {
+                    let rec_i: u64 = int.widen(rec)
+                    if rec_i < list.len(idx.rec_names) {
+                        if let Some(
+                            lf,
+                        ) = opt_fact_get(layout_store, OptLayoutRange, idx.rec_names[rec_i]) {
+                            put_u8(mut buf, 1)
+                            put_digest(mut buf, lf.fact_digest)
+                        } else {
+                            put_u8(mut buf, 2)
+                            put_digest(mut buf, private_layout(m, c, rec))
+                        }
+                    }
+                } else {
+                    put_u8(mut buf, 0)
+                    hash_resolved_type(mut buf, m, c, mut idx, ty)
+                }
+            }
+        }
+    }
+    put_u32(mut buf, f.outlives.len)
+    (digest_bytes(buf), borrow_digest, param_count, mut_params, view_params)
+}
+
+fn cached_callee_names(owner: String, cached: CachedBody) -> List[String] {
+    let mut seen: Map[String, bool] = map.new()
+    let mut names: List[String] = ir.empty_list()
+    for pair in view cached.called {
+        if pair.0 != owner && !ir.map_contains(seen, pair.0) {
+            ir.map_insert(mut seen, ir.dup(pair.0), true)
+            ir.push(mut names, ir.dup(pair.0))
+        }
+    }
+    for decl in view cached.declarations {
+        if decl.0 == DECL_FUNCTION && decl.1 != owner && !ir.map_contains(seen, decl.1) {
+            ir.map_insert(mut seen, ir.dup(decl.1), true)
+            ir.push(mut names, ir.dup(decl.1))
+        }
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    take names
+}
+
+fn opt_effect_premise(
+    owner: String,
+    noalloc_entry: OptFactEntry,
+    cached: CachedBody,
+    noalloc_store: OptFactStore,
+) -> (Digest, u32, bool, bool) {
+    let names = cached_callee_names(owner, cached)
+    let mut buf: Bytes = list.with_capacity(128 + list.len(names) * 40)
+    put_u8(mut buf, 0xA2)
+    put_str(mut buf, owner)
+    put_digest(mut buf, noalloc_entry.fact_digest)
+    put_digest(mut buf, cached.key.body_hash)
+    let mut callees_noalloc = true
+    let mut callees_wait = false
+    put_u64(mut buf, list.len(names))
+    for callee in names {
+        put_str(mut buf, callee)
+        if let Some(cf) = opt_fact_get(noalloc_store, OptNoAlloc, callee) {
+            put_u8(mut buf, 1)
+            put_digest(mut buf, cf.fact_digest)
+            if let NoAllocPayload(noalloc: cna, waits: cw, ..) = cf.payload {
+                if !cna {
+                    callees_noalloc = false
+                }
+                if cw {
+                    callees_wait = true
+                }
+            }
+        } else {
+            put_u8(mut buf, 0)
+            callees_noalloc = false
+        }
+    }
+    (digest_bytes(buf), ir.narrow(list.len(names)), callees_noalloc, callees_wait)
+}
+
+fn bound_word_from_record_ranges(
+    m: source.syntax.Module,
+    c: Ctx,
+    r: u32,
+    dom_digest: Digest,
+) -> (CarriedBoundWord, bool, u64) {
+    let row = m.records[int.widen(r)]
+    let mut word = unconstrained_bound_word(dom_digest)
+    let mut ordered = false
+    let mut minimum = 0u64
+    let mut any_range = false
+    for k in low(row.fields) .. high(row.fields) {
+        let Some(interval) = ir.map_get(c.ranges, k) else {
+            continue
+        }
+        let Some(lo) = opt_limit_value(c, interval.lo) else {
+            continue
+        }
+        let Some(hi) = opt_limit_value(c, interval.hi) else {
+            continue
+        }
+        if !any_range {
+            any_range = true
+            word.top = hi
+            word.nonzero = lo > 0
+            minimum = lo
+            ordered = lo <= hi
+            if hi < 18446744073709551615 {
+                word.room = hi - lo + 1
+            }
+        } else {
+            if hi > word.top {
+                word.top = hi
+            }
+            if lo == 0 {
+                word.nonzero = false
+            }
+            if lo < minimum {
+                minimum = lo
+            }
+            ordered = ordered && lo <= hi
+        }
+    }
+    if any_range && word.nonzero {
+        word.answers = 1
+    }
+    (word, ordered, minimum)
+}
+
+fn opt_bounds_room_premise(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    cached: CachedBody,
+    store: OptFactStore,
+) -> (Digest, CarriedBoundWord, bool, u64) {
+    let body_hash = cached.key.body_hash
+    let sig_digest = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
+    let names = cached_callee_names(idx.fn_names[i], cached)
+    let mut buf: Bytes = list.with_capacity(160 + list.len(names) * 40)
+    put_u8(mut buf, 0xA5)
+    put_str(mut buf, idx.fn_names[i])
+    put_digest(mut buf, sig_digest)
+    put_digest(mut buf, body_hash)
+    let mut dom_buf: Bytes = list.with_capacity(64)
+    put_u8(mut dom_buf, 0xD5)
+    put_digest(mut dom_buf, body_hash)
+    let mut word = unconstrained_bound_word(digest_bytes(dom_buf))
+    let mut ordered = false
+    let mut minimum = 0u64
+    if i < list.len(c.signatures) {
+        let sig = view c.signatures[i]
+        for k in 0u64 .. list.len(sig.params) {
+            let ty = sig.params[k]
+            if int.widen(ty) < list.len(c.tys) {
+                if let types.RecordOf(rec) = c.tys[int.widen(ty)] {
+                    let ri: u64 = int.widen(rec)
+                    if ri < list.len(idx.rec_names) {
+                        if let Some(lf) = opt_fact_get(store, OptLayoutRange, idx.rec_names[ri]) {
+                            put_u8(mut buf, 1)
+                            put_digest(mut buf, lf.fact_digest)
+                        }
+                    }
+                }
+            }
+        }
+        let res = sig.result
+        if int.widen(res) < list.len(c.tys) {
+            if let types.RecordOf(rec) = c.tys[int.widen(res)] {
+                let ri: u64 = int.widen(rec)
+                if ri < list.len(idx.rec_names) {
+                    if let Some(lf) = opt_fact_get(store, OptLayoutRange, idx.rec_names[ri]) {
+                        put_u8(mut buf, 2)
+                        put_digest(mut buf, lf.fact_digest)
+                    }
+                }
+                let (w, ord, min) = bound_word_from_record_ranges(m, c, rec, word.dom_digest)
+                word = w
+                ordered = ord
+                minimum = min
+            }
+        }
+    }
+    put_u64(mut buf, list.len(names))
+    for callee in names {
+        put_str(mut buf, callee)
+        if let Some(ef) = opt_fact_get(store, OptEffect, callee) {
+            put_u8(mut buf, 1)
+            put_digest(mut buf, opt_fact_payload_digest(ef.kind, ef.payload))
+        } else if let Some(nf) = opt_fact_get(store, OptNoAlloc, callee) {
+            put_u8(mut buf, 2)
+            put_digest(mut buf, opt_fact_payload_digest(nf.kind, nf.payload))
+        } else {
+            put_u8(mut buf, 0)
+        }
+    }
+    (digest_bytes(buf), word, ordered, minimum)
+}
+
+fn try_reconcile_opt_facts_delta(
+    mut store: OptFactStore,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    entries: List[CachedBody],
+    entry_index: Map[String, u64],
+    outline_guard: Digest,
+    outline_context: Digest,
+    touched_names: List[String],
+) -> bool {
+    if list.is_empty(store.entries)
+        || outline_guard == [0; 8]
+        || store.outline_guard != outline_guard
+        || store.outline_context != outline_context
+        || store.fn_count != list.len(m.functions)
+        || store.rec_count != list.len(m.records)
+        || store.range_digest != opt_all_ranges_digest(c)
+        || store.layout_hashes != c.layout_hashes
+        || store.borrow_hashes != c.borrow_hashes {
+        return false
+    }
+    let total_entries = list.len(store.entries)
+    if list.is_empty(touched_names) {
+        let stats = OptFactStats(replayed: total_entries, derived: 0, invalidated: 0, dropped: 0)
+        store.last = stats
+        store
+            .total = OptFactStats(
+            replayed: store.total.replayed + stats.replayed,
+            derived: store.total.derived,
+            invalidated: store.total.invalidated,
+            dropped: store.total.dropped,
+        )
+        return true
+    }
+    let mut fn_by_name: Map[String, u64] = map.new()
+    let mut touched_set: Map[String, bool] = map.new()
+    for name in view touched_names {
+        ir.map_insert(mut touched_set, ir.dup(name), true)
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        if i >= list.len(idx.fn_names) {
+            break
+        }
+        if ir.map_contains(touched_set, idx.fn_names[i]) {
+            ir.map_insert(mut fn_by_name, ir.dup(idx.fn_names[i]), i)
+        }
+    }
+    // Verify every touched body has existing OptNoAlloc/OptEffect/OptBoundsRoom slots before mutating.
+    for owner in view touched_names {
+        let Some(i) = ir.map_get(fn_by_name, owner) else {
+            return false
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        if name_index(entry_index, owner) == None
+            || name_index(store.index, opt_fact_key(OptNoAlloc, owner)) == None
+            || name_index(store.index, opt_fact_key(OptEffect, owner)) == None
+            || name_index(store.index, opt_fact_key(OptBoundsRoom, owner)) == None {
+            return false
+        }
+    }
+    let mut derived = 0u64
+    let mut invalidated = 0u64
+    let mut effect_changed: Map[String, bool] = map.new()
+    let mut updated_br: Map[String, bool] = map.new()
+    // Update OptEffect for touched bodies first (so early cutoff is visible to bounds/room pass).
+    for owner in view touched_names {
+        let Some(i) = ir.map_get(fn_by_name, owner) else {
+            continue
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let Some(slot) = name_index(entry_index, owner) else {
+            continue
+        }
+        let Some(na_entry) = opt_fact_get(store, OptNoAlloc, owner) else {
+            continue
+        }
+        let Some(eff_slot) = name_index(store.index, opt_fact_key(OptEffect, owner)) else {
+            continue
+        }
+        let cached = view entries[slot]
+        let (
+            eff_premise,
+            callee_count,
+            callees_noalloc,
+            callees_wait,
+        ) = opt_effect_premise(owner, na_entry, cached, store)
+        if store.entries[eff_slot].premise_digest != eff_premise {
+            let old_payload_digest = opt_fact_payload_digest(
+                store.entries[eff_slot].kind,
+                store.entries[eff_slot].payload,
+            )
+            let entry = make_opt_fact(
+                owner,
+                OptEffect,
+                eff_premise,
+                EffectPayload(
+                    waits: f.waits,
+                    noalloc: f.noalloc,
+                    callee_count: callee_count,
+                    callees_noalloc: callees_noalloc,
+                    callees_wait: callees_wait,
+                ),
+            )
+            let new_payload_digest = opt_fact_payload_digest(entry.kind, entry.payload)
+            if old_payload_digest != new_payload_digest {
+                ir.map_insert(mut effect_changed, ir.dup(owner), true)
+            }
+            store.entries[eff_slot] = take entry
+            invalidated += 1
+            derived += 1
+        }
+    }
+    // Update OptBoundsRoom for touched bodies.
+    for owner in view touched_names {
+        let Some(i) = ir.map_get(fn_by_name, owner) else {
+            continue
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let Some(slot) = name_index(entry_index, owner) else {
+            continue
+        }
+        let Some(br_slot) = name_index(store.index, opt_fact_key(OptBoundsRoom, owner)) else {
+            continue
+        }
+        let cached = view entries[slot]
+        let (
+            br_premise,
+            word,
+            ordered,
+            minimum,
+        ) = opt_bounds_room_premise(m, c, mut idx, i, cached, store)
+        if store.entries[br_slot].premise_digest != br_premise {
+            store.entries[
+                br_slot
+            ] = make_opt_fact(
+                owner,
+                OptBoundsRoom,
+                br_premise,
+                BoundsRoomPayload(word: word, ordered: ordered, minimum: minimum),
+            )
+            invalidated += 1
+            derived += 1
+        }
+        ir.map_insert(mut updated_br, ir.dup(owner), true)
+    }
+    // Early-cutoff propagation: only scan callers if a callee's proven EffectPayload actually changed.
+    if map.len(effect_changed) > 0 {
+        for i in 0u64 .. list.len(m.functions) {
+            if i >= list.len(idx.fn_names) {
+                break
+            }
+            let f = m.functions[i]
+            if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+                continue
+            }
+            let owner = view idx.fn_names[i]
+            if ir.map_contains(updated_br, owner) {
+                continue
+            }
+            let Some(slot) = name_index(entry_index, owner) else {
+                continue
+            }
+            let cached = view entries[slot]
+            let mut depends = false
+            for pair in view cached.called {
+                if ir.map_contains(effect_changed, pair.0) {
+                    depends = true
+                    break
+                }
+            }
+            if !depends {
+                for decl in view cached.declarations {
+                    if decl.0 == DECL_FUNCTION && ir.map_contains(effect_changed, decl.1) {
+                        depends = true
+                        break
+                    }
+                }
+            }
+            if !depends {
+                continue
+            }
+            let Some(br_slot) = name_index(store.index, opt_fact_key(OptBoundsRoom, owner)) else {
+                continue
+            }
+            let (
+                br_premise,
+                word,
+                ordered,
+                minimum,
+            ) = opt_bounds_room_premise(m, c, mut idx, i, cached, store)
+            if store.entries[br_slot].premise_digest != br_premise {
+                store.entries[
+                    br_slot
+                ] = make_opt_fact(
+                    owner,
+                    OptBoundsRoom,
+                    br_premise,
+                    BoundsRoomPayload(word: word, ordered: ordered, minimum: minimum),
+                )
+                invalidated += 1
+                derived += 1
+            }
+        }
+    }
+    let replayed = if total_entries >= invalidated {
+        total_entries - invalidated
+    } else {
+        0u64
+    }
+    let stats = OptFactStats(
+        replayed: replayed,
+        derived: derived,
+        invalidated: invalidated,
+        dropped: 0,
+    )
+    store.last = stats
+    store
+        .total = OptFactStats(
+        replayed: store.total.replayed + stats.replayed,
+        derived: store.total.derived + stats.derived,
+        invalidated: store.total.invalidated + stats.invalidated,
+        dropped: store.total.dropped,
+    )
+    true
+}
+
+fn reconcile_opt_facts(
+    previous: OptFactStore,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    entries: List[CachedBody],
+    entry_index: Map[String, u64],
+    outline_guard: Digest,
+    outline_context: Digest,
+) -> OptFactStore {
+    let mut next = empty_opt_fact_store()
+    next.total = previous.total
+    let mut stats = zero_opt_fact_stats()
+    // Pass 1: Record layout and field-range facts.
+    for r in 0u64 .. list.len(m.records) {
+        if r >= list.len(idx.rec_names) {
+            break
+        }
+        let row = m.records[r]
+        if row.generics.len > 0 {
+            continue
+        }
+        let owner = view idx.rec_names[r]
+        let (premise, ranged, range_digest) = opt_layout_range_premise(m, c, mut idx, ir.narrow(r))
+        if let Some(take carried) = opt_fact_lookup(previous, OptLayoutRange, owner, premise) {
+            stats.replayed += 1
+            opt_fact_put(mut next, take carried)
+        } else {
+            if opt_fact_get(previous, OptLayoutRange, owner) != None {
+                stats.invalidated += 1
+            }
+            stats.derived += 1
+            let layout = private_layout(m, c, ir.narrow(r))
+            let entry = make_opt_fact(
+                owner,
+                OptLayoutRange,
+                premise,
+                LayoutRangePayload(
+                    layout_digest: layout,
+                    sealed: row.sealed,
+                    ranged_fields: ranged,
+                    range_digest: range_digest,
+                ),
+            )
+            opt_fact_put(mut next, take entry)
+        }
+    }
+    // Pass 2: Function noalloc/effect-contract and borrow/alias summary facts.
+    for i in 0u64 .. list.len(m.functions) {
+        if i >= list.len(idx.fn_names) {
+            break
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let owner = view idx.fn_names[i]
+        let na_premise = opt_noalloc_premise(m, c, idx, i)
+        if let Some(take carried) = opt_fact_lookup(previous, OptNoAlloc, owner, na_premise) {
+            stats.replayed += 1
+            opt_fact_put(mut next, take carried)
+        } else {
+            if opt_fact_get(previous, OptNoAlloc, owner) != None {
+                stats.invalidated += 1
+            }
+            stats.derived += 1
+            opt_fact_put(mut next, derive_noalloc_fact(m, idx, i, na_premise))
+        }
+        let (
+            ba_premise,
+            borrow_digest,
+            param_count,
+            mut_params,
+            view_params,
+        ) = opt_borrow_alias_premise(m, c, mut idx, i, next)
+        if let Some(take carried) = opt_fact_lookup(previous, OptBorrowAlias, owner, ba_premise) {
+            stats.replayed += 1
+            opt_fact_put(mut next, take carried)
+        } else {
+            if opt_fact_get(previous, OptBorrowAlias, owner) != None {
+                stats.invalidated += 1
+            }
+            stats.derived += 1
+            let entry = make_opt_fact(
+                owner,
+                OptBorrowAlias,
+                ba_premise,
+                BorrowAliasPayload(
+                    borrow_digest: borrow_digest,
+                    param_count: param_count,
+                    mut_params: mut_params,
+                    view_params: view_params,
+                ),
+            )
+            opt_fact_put(mut next, take entry)
+        }
+    }
+    // Pass 3: Function body + callee effect facts (depends strictly on Pass 2 + cached body_hash).
+    for i in 0u64 .. list.len(m.functions) {
+        if i >= list.len(idx.fn_names) {
+            break
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let owner = view idx.fn_names[i]
+        let Some(slot) = name_index(entry_index, owner) else {
+            continue
+        }
+        if slot >= list.len(entries) {
+            continue
+        }
+        let Some(na_entry) = opt_fact_get(next, OptNoAlloc, owner) else {
+            continue
+        }
+        let cached = view entries[slot]
+        let (
+            eff_premise,
+            callee_count,
+            callees_noalloc,
+            callees_wait,
+        ) = opt_effect_premise(owner, na_entry, cached, next)
+        if let Some(take carried) = opt_fact_lookup(previous, OptEffect, owner, eff_premise) {
+            stats.replayed += 1
+            opt_fact_put(mut next, take carried)
+        } else {
+            if opt_fact_get(previous, OptEffect, owner) != None {
+                stats.invalidated += 1
+            }
+            stats.derived += 1
+            let entry = make_opt_fact(
+                owner,
+                OptEffect,
+                eff_premise,
+                EffectPayload(
+                    waits: f.waits,
+                    noalloc: f.noalloc,
+                    callee_count: callee_count,
+                    callees_noalloc: callees_noalloc,
+                    callees_wait: callees_wait,
+                ),
+            )
+            opt_fact_put(mut next, take entry)
+        }
+    }
+    // Pass 4: Function bounds/room facts (depends strictly on Pass 1 + Pass 3 + own sig/body).
+    for i in 0u64 .. list.len(m.functions) {
+        if i >= list.len(idx.fn_names) {
+            break
+        }
+        let f = m.functions[i]
+        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
+            continue
+        }
+        let owner = view idx.fn_names[i]
+        let Some(slot) = name_index(entry_index, owner) else {
+            continue
+        }
+        if slot >= list.len(entries) {
+            continue
+        }
+        let cached = view entries[slot]
+        let (
+            br_premise,
+            word,
+            ordered,
+            minimum,
+        ) = opt_bounds_room_premise(m, c, mut idx, i, cached, next)
+        if let Some(take carried) = opt_fact_lookup(previous, OptBoundsRoom, owner, br_premise) {
+            stats.replayed += 1
+            opt_fact_put(mut next, take carried)
+        } else {
+            if opt_fact_get(previous, OptBoundsRoom, owner) != None {
+                stats.invalidated += 1
+            }
+            stats.derived += 1
+            let entry = make_opt_fact(
+                owner,
+                OptBoundsRoom,
+                br_premise,
+                BoundsRoomPayload(word: word, ordered: ordered, minimum: minimum),
+            )
+            opt_fact_put(mut next, take entry)
+        }
+    }
+    for i in 0u64 .. list.len(previous.entries) {
+        let e = view previous.entries[i]
+        if opt_fact_get(next, e.kind, e.owner) == None {
+            stats.dropped += 1
+        }
+    }
+    next.last = stats
+    next
+        .total = OptFactStats(
+        replayed: previous.total.replayed + stats.replayed,
+        derived: previous.total.derived + stats.derived,
+        invalidated: previous.total.invalidated + stats.invalidated,
+        dropped: previous.total.dropped + stats.dropped,
+    )
+    next.outline_guard = outline_guard
+    next.outline_context = outline_context
+    next.fn_count = list.len(m.functions)
+    next.rec_count = list.len(m.records)
+    next.range_digest = opt_all_ranges_digest(c)
+    next.layout_hashes = ir.dup(c.layout_hashes)
+    next.borrow_hashes = ir.dup(c.borrow_hashes)
+    take next
+}
