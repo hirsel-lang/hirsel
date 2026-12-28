@@ -297,7 +297,7 @@ A helper in its own process is not sandboxed. A policy profile can start it thro
 - exit without starting the helper when it cannot set up the confinement;
 - pass on no variable, descriptor or option of its caller that its profile does not fix.
 
-**System libraries.** A helper that uses `Foreign` loads libraries of the host. For [`hirsel-confine`](../../runtime/hirsel-confine/README.md), the profile names each one as a fixed argument, such as `Lit("--system=libc.so.6")`. If the profile names any, the build refuses it when the helper needs one that is missing, and prints the arguments to add. The review lists the names and the system's loader as host libraries that nothing pins. A new version of one asks nothing.
+**System libraries.** A helper that uses `Foreign` loads libraries of the host. For [`hirsel-confine`](../../runtime/hirsel-confine/README.md), the profile names each one as a fixed argument, such as `Lit("--system=libc.so.6")`. If the profile names any and has no `--read` argument, the build refuses it when the helper needs one that is missing, and prints the arguments to add. With `--read`, the helper may find a library in a path it can read, so the build does not check. The review lists the names and the system's loader as host libraries that nothing pins. A new version of one asks nothing.
 
 The build writes an installation that only its owner can change, whatever the umask, because a launcher may refuse a helper that others can write to. No one may write the helpers and assets, which `exec.hdata` records, because a [start](exec.md#exec-2-launch-profiles-and-narrowing) refuses a recorded file that anyone can.
 
