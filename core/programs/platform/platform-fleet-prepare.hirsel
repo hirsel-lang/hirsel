@@ -8,7 +8,8 @@ const PREPARE_RESTARTS: u32 = 3u32
 type RecordedPair {
     assembly: Bytes,
     deployment: Bytes,
-    identity: Option[Bytes]
+    identity: Option[Bytes],
+    templates: List[RecordedTemplate],
 }
 
 type PrepareStage =
@@ -90,6 +91,9 @@ fn check_prepare_order(
     if order.place == 0u64 {
         return Error(Denied("the prepare order names no Place"))
     }
+    if order.first && order.upgrade {
+        return Error(Denied("the prepare order cannot be both a first placement and an upgrade"))
+    }
     Ok(())
 }
 
@@ -114,7 +118,10 @@ fn prepare_asked(
         }
         return Ok(prepare_answer(h, order.place))
     }
-    if order.record == prior.order.record && prepare_runs(h, prior) {
+    if order.record == prior.order.record
+        && order.first == prior.order.first
+        && order.upgrade == prior.order.upgrade
+        && prepare_runs(h, prior) {
         let mut next = clone(prior)
         next.order = clone(order)
         map.insert(mut h.preparations, order.place, take next)
@@ -493,6 +500,23 @@ fn unfetched_why(why: launcher.ObjectFault) -> operator.PrepareWhy {
     }
 }
 
+fn template_unfetched_why(class: PlacesId, why: launcher.ObjectFault) -> operator.PrepareWhy {
+    match why {
+        Missing(
+            w,
+        ) => ObjectMissing(prepare_words(
+            "template of Places `\(class.param)` (\(object_name(w)))",
+        )),
+        Damaged(
+            w,
+        ) => ObjectDamaged(prepare_words(
+            "template of Places `\(class.param)` (\(object_name(w)))",
+        )),
+        NoCredential => BucketCredentialMissing,
+        Failed(text) => host_refused("template of Places `\(class.param)`: \(text)"),
+    }
+}
+
 fn object_name(w: launcher.Wanted) -> String {
     if let RecordKey(_) = w {
         return "the admission record"
@@ -539,7 +563,7 @@ fn start_release(
         Error(UnknownFormat) => return Error(RecordInvalid("this host cannot read its format")),
         Error(WrongKey | WrongSignature) => return Error(RecordInvalid("its signature is wrong")),
     }
-    if let Some(why) = host_lacks(h, record) {
+    if let Some(why) = host_lacks(h, order, record) {
         return Error(why)
     }
     let deadline = admission_deadline(h, now)
@@ -574,6 +598,7 @@ fn start_release(
         assembly: clone(record.assembly),
         deployment: clone(record.deployment),
         identity: clone(record.identity),
+        templates: clone(record.templates),
     )
     let stage = PreparingRelease(request: clone(request), pair: take pair)
     set_prepare_stage(mut h, order.place, clone(stage))
@@ -599,15 +624,40 @@ fn start_release(
 }
 
 /// What the record alone shows this host cannot give the release.
-fn host_lacks(h: Host, record: AdmissionRecord) -> Option[operator.PrepareWhy] waits {
+fn host_lacks(
+    h: Host,
+    order: operator.PrepareOrder,
+    record: AdmissionRecord,
+) -> Option[operator.PrepareWhy] waits {
     if record.toolchain != h.toolchain {
         return Some(OtherToolchain)
     }
     if h.policy.bucket_credential == None {
         return Some(BucketCredentialMissing)
     }
-    if !list.is_empty(record.app.classes) || !list.is_empty(record.templates) {
-        return Some(HostRefused("an App that opens Places cannot be prepared yet"))
+    let has_places = !list.is_empty(record.app.classes) || !list.is_empty(record.templates)
+    if has_places {
+        if !order.first && !order.upgrade {
+            return Some(HostRefused("the App's host has not yet recorded its Places"))
+        }
+        if !h.journal.enabled {
+            return Some(StreamListenerMissing)
+        }
+        if let Some(why) = class_refusal(record.app.classes, record.app.fronts) {
+            return Some(host_refused(why))
+        }
+        for c in record.app.classes {
+            let has_site_files = c.asset_bytes != 0u64
+                || match view c.ceiling.front {
+                    Some(BrowserAssets(..)) => true,
+                    Some(WireOnly(..)) | None => false,
+                }
+            if has_site_files {
+                return Some(HostRefused(
+                    "Places `\(c.param)` has template site files that are not in the release bucket",
+                ))
+            }
+        }
     }
     if (record.app.stream_listen != "" || option.is_some(record.readers)) && !h.journal.enabled {
         return Some(StreamListenerMissing)
@@ -708,6 +758,9 @@ fn begin_release(
     busy: bool,
     deadline_ms: u64,
 ) -> Result[PrepareBegun, Refused] waits {
+    let classes = approved_classes(record.app.classes)
+    let opening = places_opening(h)
+    let fleet = option.is_some(fleet_bucket(h))
     let made = {
         let t = view h.t
         store.run(
@@ -720,6 +773,7 @@ fn begin_release(
                 store.copy_env(request),
                 busy,
                 deadline_ms,
+                (store.copy_env(classes), opening, fleet),
             ),
             fn(mut tx, env) -> Result[PrepareBegun, Refused] {
                 let t = view env.0
@@ -765,6 +819,7 @@ fn begin_release(
                         )))
                     }
                     drop_rows(mut tx, t, name, g, false, Keep)?
+                    drop_prepared_places(mut tx, t, name, g)?
                 }
                 if let Some(held) = view seat {
                     leave_seat(mut tx, t, name, held)?
@@ -789,6 +844,17 @@ fn begin_release(
                 let before = option.unwrap_or(st(store.fetch(tx, t.name_generations, name))?, 0u64)
                 st(store.put(mut tx, t.name_generations, name, g.incarnation))?
                 st(store.put(mut tx, t.groups, name, g))?
+                if !list.is_empty(env.6.0) {
+                    g.generation = open_root(mut tx, t, name, env.6.1)?
+                    for (param, line) in env.6.0 {
+                        let id = PlacesId(
+                            root: string.from(name),
+                            generation: g.generation,
+                            param: string.from(param),
+                        )
+                        class_put(mut tx, t, id, line, None, env.6.2)?
+                    }
+                }
                 st(store.put(mut tx, t.prepared_groups, place, group_of(name, g.incarnation)))?
                 let attempt = fresh_attempt(mut tx, t)?
                 let ask: operator.Ask = RegisterAsk(
@@ -908,6 +974,31 @@ fn other_release(
             return Ok(Some("release \(binding.identity:x) instead of \(expected:x)"))
         }
     }
+    for (param, c) in live_classes(h, row.group.name)? {
+        if let Pinned(_) = view c.line.code {
+            if option.is_none(c.image) {
+                return Ok(Some("template of Places `\(param)` is not built"))
+            }
+        }
+    }
+    let built = recorded_templates(h, row.group.name)?
+    if list.len(built) != list.len(pair.templates) {
+        return Ok(Some(
+            "built \(list.len(built):d) class templates instead of \(list.len(pair.templates):d)",
+        ))
+    }
+    for i in 0u64 .. list.len(pair.templates) {
+        let want = view pair.templates[i]
+        let got = view built[i]
+        if got.param != want.param
+            || got.assembly != want.assembly
+            || got.digest != want.digest
+            || plan_bytes(got.executor) != plan_bytes(want.executor) {
+            return Ok(Some(
+                "template of Places `\(want.param)` does not match the recorded release",
+            ))
+        }
+    }
     Ok(None)
 }
 
@@ -997,6 +1088,7 @@ fn remove_prepared(
                     return Ok(None)
                 }
                 drop_rows(mut tx, t, name, g, false, Keep)?
+                drop_prepared_places(mut tx, t, name, g)?
                 Ok(Some((string.from(name), g)))
             },
         )
@@ -1007,6 +1099,25 @@ fn remove_prepared(
         }
         h.node_inventory = None
     }
+    Ok(())
+}
+
+fn drop_prepared_places(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+) -> Result[(), Refused] {
+    if g.generation == 0u64 {
+        return Ok(())
+    }
+    for (k, c) in root_places(tx, t, name, g.generation)? {
+        if c.held != 0u64 || c.draining != 0u32 {
+            return Error(Denied("the prepared App still has created Places"))
+        }
+        let _ = st(store.delete(mut tx, t.place_configs, k))?
+    }
+    let _ = st(store.delete(mut tx, t.places.namespaces, g.generation))?
     Ok(())
 }
 
