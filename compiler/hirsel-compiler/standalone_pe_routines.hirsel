@@ -280,6 +280,75 @@ fn win_kernel(
     ))
 }
 
+// The two words of x * y + z in every lane, of x, y and z in two words each. Without FMA
+// each lane is a call of `single`, the scalar operation.
+fn win_fused_lanes(name: String, wide: bool, single: u64) -> Result[Win64DirectFunction, String] {
+    let op = if wide {
+        machine.PackMulAddF64
+    } else {
+        machine.PackMulAddF32
+    }
+    let (Some(take ask), Some(take fused)) = (x86_64.ask_fma_code(), x86_64.pack_code(op)) else {
+        return Error("no code for \(name)")
+    }
+    let mut a = net_begin([machine.RBX, machine.RSI], 64, 4)?
+    // x, y, z and the caller's xmm15, from RSI up.
+    let (x, y, z) = (64u64, 48u64, 32u64)
+    net_keep(mut a, x, machine.RCX)
+    net_keep(mut a, x - 8, machine.RDX)
+    net_keep(mut a, y, machine.R8)
+    net_keep(mut a, y - 8, machine.R9)
+    net_load(mut a, machine.RAX, machine.RBP, 48)
+    net_keep(mut a, z, machine.RAX)
+    net_load(mut a, machine.RAX, machine.RBP, 56)
+    net_keep(mut a, z - 8, machine.RAX)
+    net_local(mut a, machine.RSI, x)
+    let known = net_label(mut a)
+    let lanes = net_label(mut a)
+    let done = net_label(mut a)
+    emit_direct_lea_data(mut a.code, mut a.relocs, machine.R11, DATA_FMA_PROBE)
+    ir.put_bytes(mut a.code, b"\x41\x8b\x03") // mov eax, [r11]
+    net_branch_zero(mut a, machine.RAX, 0x05u8, known)
+    ir.put_bytes(mut a.code, ask)
+    ir.put_bytes(mut a.code, b"\x41\x89\x03") // mov [r11], eax
+    net_place(mut a, known)
+    net_branch_imm(mut a, machine.RAX, 3, 0x05u8, lanes)
+    // movups [rsi + 48], xmm15; movups xmm2, [rsi]; xmm3, [rsi + 16]; xmm15, [rsi + 32]
+    ir.put_bytes(
+        mut a.code,
+        b"\x44\x0f\x11\x7e\x30\x0f\x10\x16\x0f\x10\x5e\x10\x44\x0f\x10\x7e\x20",
+    )
+    ir.put_bytes(mut a.code, fused)
+    ir.put_bytes(
+        mut a.code,
+        b"\x0f\x11\x26\x44\x0f\x10\x7e\x30",
+    ) // movups [rsi], xmm4; xmm15, [rsi + 48]
+    net_jump(mut a, done)
+    net_place(mut a, lanes)
+    let (size, count) = if wide {
+        (8u64, 2u64)
+    } else {
+        (4u64, 4u64)
+    }
+    for i in 0u64 .. count {
+        for (reg, from) in [(machine.RCX, 0u64), (machine.RDX, 16u64), (machine.R8, 32u64)] {
+            let at = int.truncate::[u64, i64](from + i * size)
+            emit_load_mem(mut a.code, reg, machine.RSI, at, ir.narrow(size), false)
+        }
+        net_call(mut a, single)
+        // mov [rsi + i * size], eax or rax
+        if wide {
+            ir.push(mut a.code, 0x48u8)
+        }
+        ir.put_bytes(mut a.code, b"\x89\x46")
+        ir.push(mut a.code, ir.narrow(i * size))
+    }
+    net_place(mut a, done)
+    net_kept(mut a, machine.RAX, x)
+    net_kept(mut a, machine.R11, x - 8)
+    net_finish(take a, name)
+}
+
 // The names that a program's own library functions answer, compiled only for the
 // programs that call them. Function numbers from here up are theirs.
 const WIN_POLICY_FIRST: u32 = 0xffffff00u32
@@ -293,6 +362,8 @@ fn win_policy_names() -> List[String] {
         "secret_drop",
         "f32_mul_add",
         "f64_mul_add",
+        "v128_mul_add_f32",
+        "v128_mul_add_f64",
     ]
     for op in ir.decimal_ops() {
         ir.push(mut names, ir.dup(op.1))
@@ -353,7 +424,8 @@ fn win_policy_library(
         ir.push(mut library, compile_win64_direct_body("secret_drop", drop, [], statics)?)
     }
     for i in 3u64 .. 5 {
-        if calls_runtime(bodies, reachable, names[i]) {
+        let lanes = calls_runtime(bodies, reachable, names[i + 2])
+        if lanes || calls_runtime(bodies, reachable, names[i]) {
             let at = first + list.len(library)
             ir.push(mut fn_map, (WIN_POLICY_FIRST + int.narrow(i), at))
             let text = native.fused_source(names[i], i == 3)
@@ -361,10 +433,17 @@ fn win_policy_library(
             for take f in take made {
                 ir.push(mut library, take f)
             }
+            if lanes {
+                ir.push(
+                    mut fn_map,
+                    (WIN_POLICY_FIRST + int.narrow(i + 2), first + list.len(library)),
+                )
+                ir.push(mut library, win_fused_lanes(names[i + 2], i == 4, at)?)
+            }
         }
     }
     let mut decimals: List[String] = ir.empty_list()
-    for i in 5u64 .. list.len(names) {
+    for i in 7u64 .. list.len(names) {
         if calls_runtime(bodies, reachable, names[i]) {
             let at = first + list.len(library) + list.len(decimals)
             ir.push(mut fn_map, (WIN_POLICY_FIRST + int.narrow(i), at))
