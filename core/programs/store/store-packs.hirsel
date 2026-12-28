@@ -548,6 +548,14 @@ pkg fn cut_output_buffers(
 // Bound open `.tmp` pack descriptors kept between batched write and `fsync`.
 const PENDING_PACK_BATCH: u64 = 4u64
 
+// The most of a pack one quantum encodes and writes.
+const PACK_QUANTUM: u64 = 524288u64
+
+// A pack reaches the device a chunk at a time. Each chunk waits for the ones
+// before it, so a commit's journal write never queues behind a whole pack.
+// Chunks start on a multiple of this, so no page is written twice.
+const PACK_CHUNK: u64 = 131072u64
+
 // A cut's page emission across quanta (TEND-2): the run (blobs, data pages,
 // list packs) and the pack in it that is owed next, that pack's frames encoded
 // so far, and any written `.tmp` pack handles awaiting batched `fsync` + `rename`
@@ -559,7 +567,6 @@ pkg type CutEmission: send {
     open: Option[PackEmission],
     file: Option[HostFile],
     written: u64,
-    synced: u64,
     emitted: bool,
     pending_packs: List[(u64, u64, HostFile)]
 }
@@ -571,7 +578,6 @@ pkg fn cut_emission() -> CutEmission {
         open: None,
         file: None,
         written: 0,
-        synced: 0,
         emitted: false,
         pending_packs: list.new(),
     )
@@ -603,6 +609,39 @@ pkg fn flush_pending_packs(
     Ok(())
 }
 
+// Writes the encoded bytes that `at` still owes its open pack: whole chunks, and
+// the short last one once the pack is `complete`. An error discards the pack. The
+// system reports a lost write to an open file once, so after `write_behind`
+// has reported it a sync of the same handle can succeed over the loss.
+fn write_pack_chunks(
+    d: Dir,
+    buffers: PackBuffers,
+    mut at: CutEmission,
+    complete: bool,
+) -> Result[(), store.Error] waits {
+    let size = list.len(buffers.out)
+    let stop = order.min(size, at.written + PACK_QUANTUM)
+    let mut file = option.unwrap(replace(mut at.file, None))
+    while at.written < stop limit PACK_QUANTUM / PACK_CHUNK {
+        let end = order.min(size, at.written + PACK_CHUNK)
+        if end - at.written < PACK_CHUNK && !complete {
+            break
+        }
+        let wrote = match host.write(mut file, list.slice(buffers.out, at.written, end)) {
+            Ok(()) => host.write_behind(mut file, at.written, end - at.written),
+            Error(e) => Error(e.error),
+        }
+        if let Error(e) = wrote {
+            let _ = host.close(take file)
+            let _ = host.remove(d, buffers.temporary)
+            return Error(Io(e))
+        }
+        at.written = end
+    }
+    at.file = Some(take file)
+    Ok(())
+}
+
 // The next pack of `layout` owed by `at`: at most `units` of its frames, and
 // at least one (TEND-4). Single-pack cuts write, sync and rename in one pass;
 // multi-pack cuts write `.tmp` packs reusing `buffers.out` and defer `fsync`
@@ -631,35 +670,24 @@ pkg fn pack_units(
         at.file = Some(disk_io(host.open(d, buffers.temporary, Write))?)
     } else if emission.slot == pack.end && at.written == list.len(buffers.out) {
         return publish_emitted_pack(d, mut buffers, mut at, pack.seq, more_packs)
-    } else if at.written - at.synced >= 1048576 {
-        if let Some(mut file) = at.file {
-            disk_io(host.sync(mut file))?
-        }
-        at.synced = at.written
-        at.open = Some(take emission)
-        return Ok(())
     }
     let first = list.len(emission.emitted)
     let before = list.len(buffers.out)
     let mut done = 0u64
     while emission.slot < pack.end
-        && at.written + 524288 > list.len(buffers.out)
+        && at.written + PACK_QUANTUM > list.len(buffers.out)
         && (done < units || done == 0) limit pack.end - pack.first {
         emit_pack_frame_with(id, layout, pack, known, mut emission, mut buffers.out, true)?
         done += 1
-        if list.len(buffers.out) - before >= 524288 {
+        if list.len(buffers.out) - before >= PACK_QUANTUM {
             break
         }
     }
     install_pack_frames(mut known, list.slice(emission.emitted, first, list.len(emission.emitted)))?
-    let end = order.min(list.len(buffers.out), at.written + 524288)
-    if let Some(mut file) = at.file {
-        if let Error(e) = host.write(mut file, list.slice(buffers.out, at.written, end)) {
-            return Error(Io(e.error))
-        }
-    }
-    at.written = end
-    if emission.slot == pack.end && end == list.len(buffers.out) && end <= 524288 {
+    write_pack_chunks(d, buffers, mut at, emission.slot == pack.end)?
+    if emission.slot == pack.end
+        && at.written == list.len(buffers.out)
+        && at.written <= PACK_QUANTUM {
         return publish_emitted_pack(d, mut buffers, mut at, pack.seq, more_packs)
     }
     at.open = Some(take emission)
@@ -686,7 +714,6 @@ fn publish_emitted_pack(
     }
     at.emitted = true
     at.written = 0
-    at.synced = 0
     at.pack += 1
     Ok(())
 }

@@ -565,3 +565,166 @@ fn disk_test_blob_threshold(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result
     check_blob_threshold(disk_test_directory(d), c, r, tasks, 1024)?
     check_blob_threshold(disk_test_directory(d), c, r, tasks, 512)
 }
+
+// Two packs of six blobs. Each is longer than one emission quantum, and no
+// frame ends where a chunk does.
+fn paced_run() -> Result[(manifest.PageLocations, manifest.PackRun), Error] {
+    let mut known = manifest.new_page_locations()
+    let mut frames: List[manifest.PackFrame] = list.with_capacity(12)
+    for stamp in 1u64 .. 13 {
+        let mut body: Bytes = list.with_capacity(100000)
+        list.fill(mut body, 100000, int.truncate(stamp))
+        let size = 8 + list.len(body)
+        let ptr = page_layout.PagePtr(
+            pack: 0,
+            offset: 0,
+            len: int.truncate(size),
+            wire: int.truncate(size),
+            checksum: 0,
+            stamp: stamp,
+        )
+        manifest.add_location(mut known, page_layout.page_frame(ptr), 1, 0, list.new())?
+        list.push(
+            mut frames,
+            manifest.PackFrame(stamp: stamp, size: size, body: BlobBody(arc.new(take body))),
+        )
+    }
+    let run = manifest.layout_packs(take frames, 1, 1, 700000, false)?
+    manifest.apply_pack_layout(mut known, run)?
+    Ok((take known, take run))
+}
+
+// Emits the run a frame at a time, so most quanta end inside a chunk.
+fn paced_emit(d: Dir) -> Result[(), Error] waits {
+    let (take placed, run) = paced_run()?
+    let mut known = take placed
+    let mut buffers = manifest.PackBuffers(
+        out: list.with_capacity(700000),
+        destination: string.with_capacity(22),
+        temporary: string.with_capacity(26),
+    )
+    let mut at = manifest.cut_emission()
+    while at.pack < list.len(run.packs) limit 64 {
+        let more = at.pack + 1 < list.len(run.packs)
+        manifest.pack_units(d, StoreId(hi: 1, lo: 2), run, mut known, mut buffers, mut at, 1, more)?
+    }
+    if list.len(at.pending_packs) != 0 {
+        manifest.flush_pending_packs(d, mut buffers, mut at)?
+    }
+    Ok(())
+}
+
+type PacedTrace: send {
+    done: Result[(), Error],
+    // Whether either name of the first pack and of the second exists.
+    left: List[bool],
+    ops: List[std.sim.fs.ServedOp]
+}
+
+// Emits the run on a fresh image, with `fault` at one served operation.
+fn paced_trace(
+    tasks: Tasks,
+    c: Clock,
+    fault: Option[(u64, std.sim.world.Fault)],
+) -> PacedTrace waits {
+    let mut plan = std.sim.world.plan(0)
+    if let Some((site, kind)) = fault {
+        std.sim.world.script(mut plan, site, kind)
+    }
+    let (
+        d,
+        server,
+    ) = extent_mount(tasks, c, std.sim.fs.new(), take plan, Some(Record(scope: AllOps)))
+    let done = paced_emit(d)
+    let mut left: List[bool] = list.new()
+    for name in ["p-1", "p-2"] {
+        list.push(
+            mut left,
+            result.is_ok(host.stat(d, name)) || result.is_ok(host.stat(d, "\(name).tmp")),
+        )
+    }
+    let image = sim_disk_unmount(take d, take server)
+    PacedTrace(done: take done, left: take left, ops: std.sim.fs.served_ops(image))
+}
+
+// AP16 step 3. A pack never leaves more than 256 KiB for the device to catch up
+// on, and its rename follows a sync of every byte.
+@test
+fn pack_writes_wait_for_the_device(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let PacedTrace(done: take done, ops: take ops, ..) = paced_trace(tasks, c, None)
+    done?
+    for name in ["/p-1", "/p-2"] {
+        let mut written = 0u64
+        let mut started = 0u64
+        let mut settled = 0u64
+        let mut synced = false
+        let mut renamed = false
+        for op in ops {
+            if op.stop.path == name && op.stop.op == "rename" {
+                assert(synced)
+                renamed = true
+            }
+            if op.stop.path != "\(name).tmp" {
+                continue
+            }
+            if op.stop.op == "write" {
+                assert(op.at == written && !synced)
+                written += op.len
+                if written - settled > 262144 {
+                    fail("\(written - settled) bytes of a pack were written without a wait")
+                }
+            } else if op.stop.op == "write_behind" {
+                assert(op.at == started && op.at + op.len == written && !synced)
+                started = written
+                settled = op.at
+            } else if op.stop.op == "sync" {
+                assert(started == written)
+                synced = true
+            }
+        }
+        // A 72-byte HEADER, then six frames with 16-byte heads and 8-byte stamps.
+        assert(renamed && written == 72 + 6 * (16 + 8 + 100000))
+    }
+    Ok(())
+}
+
+// AP16 step 3. The simulated disk, like Linux, reports a lost write to an open
+// file once. After `write_behind` has reported it a sync would succeed, so the
+// pack must go without one.
+@test
+fn pack_writeback_error_discards_the_pack(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let PacedTrace(done: take done, ops: take clean, ..) = paced_trace(tasks, c, None)
+    done?
+    let mut lost = 0u64
+    let mut refused = 0u64
+    for op in clean {
+        let fault: std.sim.world.Fault = if op.stop.op == "write" {
+            lost += 1
+            WritebackError
+        } else if op.stop.op == "write_behind" {
+            refused += 1
+            Eio
+        } else {
+            continue
+        }
+        let trace = paced_trace(tasks, c, Some((op.stop.index, fault)))
+        let Error(Io(Other(5))) = view trace.done else {
+            fail("\(op.stop.op) at \(op.at): the pack outlived its lost bytes")
+        }
+        let slot = if op.stop.path == "/p-1.tmp" {
+            0u64
+        } else {
+            1u64
+        }
+        assert(!trace.left[slot])
+        for after in trace.ops {
+            if after.stop.path == op.stop.path && after.stop.op == "sync" {
+                fail("\(op.stop.op) at \(op.at): a failed pack was synced")
+            }
+        }
+    }
+    assert(lost >= 10 && refused >= 10)
+    Ok(())
+}
