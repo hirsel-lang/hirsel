@@ -1245,7 +1245,19 @@ fn approved_service(
     let snap = store.snapshot(h.db)
     let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
         ?=> |_| Denied("the Place's class is gone")
-    let at = service_index(row, peer.birth) ?=> |_| Denied("the Place is not exposed")
+    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth))
+}
+
+fn approved_service_at(
+    h: Host,
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+    reader: store.Reader,
+    snap: store.Snapshot,
+    row: PlacesRow,
+    index: Option[u64],
+) -> Result[(BirthService, GroupRow, bool), Refused] waits {
+    let at = index ?=> |_| Denied("the Place is not exposed")
     let service = view row.services[at]
     let group = st(store.get(reader, snap, h.t.groups, peer.birth))?
         ?=> |_| Denied("no Place has the requested birth")
@@ -1360,6 +1372,63 @@ fn approved_service_key(
     )
 }
 
+// A publication check needs one service, but the Store keeps every service of the
+// class in one row. Share one decoded row across peers at this Catalog version.
+// Volatile changes still invalidate the per-peer decisions, including cutovers.
+type ClassServices {
+    id: PlacesId,
+    row: PlacesRow,
+    by_birth: Map[String, u64],
+}
+
+fn class_services(id: PlacesId, row: PlacesRow, allowance: u64) -> Option[ClassServices] {
+    // All storage retained by the copy and index stays charged to the host. A
+    // class too large for this allowance is served directly from the Store.
+    let saved = isolate(
+        scoped fn() -> Result[ClassServices, Capacity] {
+            bound bytes allowance {
+                let mut by_birth: Map[String, u64] = map.new()
+                for i in 0u64 .. list.len(row.services) {
+                    map.insert(mut by_birth, string.from(row.services[i].birth), i)
+                }
+                ClassServices(id: clone(id), row: clone(row), by_birth: take by_birth)
+            }
+        },
+    )
+    match take saved {
+        Ok(Ok(Ok(take found))) => Some(take found),
+        Ok(Ok(Error(_))) | Error(_) => None,
+        Ok(Error(take causes)) => {
+            for cause in causes {
+                if let Capacity(_) = cause.kind {
+                    return None
+                }
+            }
+            fail_causes(take causes)
+        },
+    }
+}
+
+fn approved_class_service(
+    mut h: Host,
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+) -> Result[(BirthService, GroupRow, bool), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    if let Some(saved) = view h.serving_cache.class_services {
+        if same_places(scope.class, saved.id) {
+            let at = option.copied(map.get(saved.by_birth, peer.birth))
+            return approved_service_at(h, scope, peer, reader, snap, saved.row, at)
+        }
+    }
+    h.serving_cache.class_services = None
+    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))?
+        ?=> |_| Denied("the Place's class is gone")
+    h.serving_cache.class_services = class_services(scope.class, row, h.policy.metadata_bytes)
+    approved_service_at(h, scope, peer, reader, snap, row, service_index(row, peer.birth))
+}
+
 fn approved_service_cached(
     mut h: Host,
     scope: ServiceScope,
@@ -1370,7 +1439,7 @@ fn approved_service_cached(
     if let Some(found) = map.get(h.serving_cache.approved, key) {
         return clone(found)
     }
-    let result = approved_service(h, scope, peer)
+    let result = approved_class_service(mut h, scope, peer)
     if map.len(h.serving_cache.approved) >= 256u64 {
         h.serving_cache.approved = map.new()
     }
